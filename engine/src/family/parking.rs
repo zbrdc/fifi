@@ -21,6 +21,27 @@ use std::mem::size_of;
 pub(crate) enum ParkProfile {
     F16,
     Q8,
+    AsymmetricQ8KF16,
+}
+
+/// Region of a parked payload being staged through the ping-pong buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StagingRegion {
+    State,
+    KvRows,
+}
+
+/// A single bounded staging chunk for asynchronous H2D/D2H transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StagingChunk {
+    /// Alternating staging buffer slot (`0` or `1`).
+    pub(crate) buffer_slot: u8,
+    /// Whether this chunk belongs to `State` or `KvRows`.
+    pub(crate) region: StagingRegion,
+    /// Byte offset within the payload slice (`state` or `kv_rows`).
+    pub(crate) src_offset: usize,
+    /// Number of bytes in this chunk (`<= stage_bytes`).
+    pub(crate) len: usize,
 }
 
 /// The stable identity half of a park key: everything a restore must
@@ -127,6 +148,131 @@ impl ParkedPayload {
             state: state.to_vec(),
             kv_rows: kv_rows.to_vec(),
         })
+    }
+
+    /// Generates a bounded double-buffer staging plan splitting payload sections
+    /// into chunks of at most `stage_bytes` with alternating ping-pong `buffer_slot` (`0` or `1`).
+    pub(crate) fn staging_chunks(&self, stage_bytes: usize) -> Result<Vec<StagingChunk>, EngError> {
+        if stage_bytes == 0 {
+            return Err(EngError::BadRequest(
+                "staging_chunks requires stage_bytes >= 1".to_string(),
+            ));
+        }
+
+        let mut chunks = Vec::new();
+        let mut slot_toggle = 0u8;
+
+        let mut state_offset = 0;
+        while state_offset < self.state.len() {
+            let chunk_len = std::cmp::min(stage_bytes, self.state.len() - state_offset);
+            chunks.push(StagingChunk {
+                buffer_slot: slot_toggle,
+                region: StagingRegion::State,
+                src_offset: state_offset,
+                len: chunk_len,
+            });
+            slot_toggle = 1 - slot_toggle;
+            state_offset += chunk_len;
+        }
+
+        let mut kv_offset = 0;
+        while kv_offset < self.kv_rows.len() {
+            let chunk_len = std::cmp::min(stage_bytes, self.kv_rows.len() - kv_offset);
+            chunks.push(StagingChunk {
+                buffer_slot: slot_toggle,
+                region: StagingRegion::KvRows,
+                src_offset: kv_offset,
+                len: chunk_len,
+            });
+            slot_toggle = 1 - slot_toggle;
+            kv_offset += chunk_len;
+        }
+
+        Ok(chunks)
+    }
+
+    /// Reassembles `ParkedPayload` from transferred chunks after D2H capture verification,
+    /// verifying exact coverage without gaps, overlaps, invalid buffer slots, or out-of-bounds writes.
+    pub(crate) fn reassemble_from_chunks(
+        state_len: usize,
+        kv_len: usize,
+        chunks: &[(StagingChunk, &[u8])],
+    ) -> Result<Self, EngError> {
+        let mut state = vec![0u8; state_len];
+        let mut kv_rows = vec![0u8; kv_len];
+        let mut state_covered = vec![false; state_len];
+        let mut kv_covered = vec![false; kv_len];
+
+        for (chunk, bytes) in chunks {
+            if chunk.buffer_slot > 1 {
+                return Err(EngError::Checkpoint(format!(
+                    "invalid staging buffer slot {}: expected 0 or 1",
+                    chunk.buffer_slot
+                )));
+            }
+            if bytes.len() != chunk.len {
+                return Err(EngError::Checkpoint(format!(
+                    "staging chunk byte len mismatch: expected {}, got {}",
+                    chunk.len,
+                    bytes.len()
+                )));
+            }
+            match chunk.region {
+                StagingRegion::State => {
+                    let end = chunk.src_offset.checked_add(chunk.len).ok_or_else(|| {
+                        EngError::Checkpoint("state staging chunk offset overflow".to_string())
+                    })?;
+                    if end > state_len {
+                        return Err(EngError::Checkpoint(format!(
+                            "state staging chunk out of bounds: end {end} > state_len {state_len}"
+                        )));
+                    }
+                    for (i, &b) in bytes.iter().enumerate() {
+                        let pos = chunk.src_offset + i;
+                        if state_covered[pos] {
+                            return Err(EngError::Checkpoint(format!(
+                                "state staging chunk overlap at index {pos}"
+                            )));
+                        }
+                        state[pos] = b;
+                        state_covered[pos] = true;
+                    }
+                }
+                StagingRegion::KvRows => {
+                    let end = chunk.src_offset.checked_add(chunk.len).ok_or_else(|| {
+                        EngError::Checkpoint("kv_rows staging chunk offset overflow".to_string())
+                    })?;
+                    if end > kv_len {
+                        return Err(EngError::Checkpoint(format!(
+                            "kv_rows staging chunk out of bounds: end {end} > kv_len {kv_len}"
+                        )));
+                    }
+                    for (i, &b) in bytes.iter().enumerate() {
+                        let pos = chunk.src_offset + i;
+                        if kv_covered[pos] {
+                            return Err(EngError::Checkpoint(format!(
+                                "kv_rows staging chunk overlap at index {pos}"
+                            )));
+                        }
+                        kv_rows[pos] = b;
+                        kv_covered[pos] = true;
+                    }
+                }
+            }
+        }
+
+        if !state_covered.iter().all(|&c| c) {
+            return Err(EngError::Checkpoint(
+                "state payload reassembly has gaps or missing bytes".to_string(),
+            ));
+        }
+        if !kv_covered.iter().all(|&c| c) {
+            return Err(EngError::Checkpoint(
+                "kv_rows payload reassembly has gaps or missing bytes".to_string(),
+            ));
+        }
+
+        Ok(Self { state, kv_rows })
     }
 }
 
@@ -237,6 +383,39 @@ impl ParkStore {
         let matched = entry.key.tokens.len();
         let payload = entry.payload.clone();
         // Reinsert at the MRU end: the restore marks the conversation live.
+        self.entries.push(entry);
+        Some((matched, payload))
+    }
+
+    /// Bounded restore considering only entries where `e.key.tokens.len() + leave_tail <= prompt.len()`
+    /// (`leave_tail >= 1`), picking the longest admissible prefix and updating LRU order.
+    pub(crate) fn restore_bounded(
+        &mut self,
+        prompt: &[u32],
+        identity: &ParkIdentity,
+        leave_tail: usize,
+    ) -> Option<(usize, ParkedPayload)> {
+        if leave_tail == 0 {
+            return None;
+        }
+        let best = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.key.identity == *identity
+                    && e.key
+                        .tokens
+                        .len()
+                        .checked_add(leave_tail)
+                        .is_some_and(|limit| limit <= prompt.len())
+                    && e.key.tokens.iter().zip(prompt).all(|(k, p)| k == p)
+            })
+            .max_by_key(|(_, e)| e.key.tokens.len())
+            .map(|(pos, _)| pos)?;
+        let entry = self.entries.remove(best);
+        let matched = entry.key.tokens.len();
+        let payload = entry.payload.clone();
         self.entries.push(entry);
         Some((matched, payload))
     }
@@ -519,5 +698,93 @@ mod tests {
         let mut truncated = trailing;
         truncated.pop();
         assert!(ParkedPayload::decode(&truncated[..truncated.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn staging_chunks_ping_pong_and_reassembly_round_trip() {
+        let p = ParkedPayload {
+            state: vec![1, 2, 3, 4, 5],
+            kv_rows: vec![10, 20, 30],
+        };
+        let stage_bytes = 2;
+        let chunks = p.staging_chunks(stage_bytes).expect("staging chunks");
+        assert!(!chunks.is_empty());
+
+        // Verify slot alternation (0, 1, 0, 1...) and invalid buffer_slot rejection
+        for (i, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.buffer_slot, (i % 2) as u8);
+        }
+        assert!(
+            ParkedPayload::reassemble_from_chunks(
+                0,
+                0,
+                &[(
+                    StagingChunk {
+                        buffer_slot: 2,
+                        region: StagingRegion::State,
+                        src_offset: 0,
+                        len: 0,
+                    },
+                    &[][..]
+                )]
+            )
+            .is_err()
+        );
+
+        // Collect chunk data for reassembly
+        let chunk_data: Vec<(StagingChunk, Vec<u8>)> = chunks
+            .iter()
+            .map(|c| {
+                let src = match c.region {
+                    StagingRegion::State => &p.state,
+                    StagingRegion::KvRows => &p.kv_rows,
+                };
+                let slice = src[c.src_offset..c.src_offset + c.len].to_vec();
+                (*c, slice)
+            })
+            .collect();
+
+        let chunk_refs: Vec<(StagingChunk, &[u8])> =
+            chunk_data.iter().map(|(c, b)| (*c, b.as_slice())).collect();
+
+        let reassembled =
+            ParkedPayload::reassemble_from_chunks(5, 3, &chunk_refs).expect("reassemble");
+        assert_eq!(reassembled, p);
+    }
+
+    #[test]
+    fn restore_bounded_enforces_leave_tail() {
+        let mut store = ParkStore::new(100_000);
+        // Park snapshot at 1024 tokens and 1800 tokens.
+        assert!(store.park(
+            key(&(0..1024).collect::<Vec<_>>(), ParkProfile::F16),
+            payload(10, 10)
+        ));
+        assert!(store.park(
+            key(&(0..1800).collect::<Vec<_>>(), ParkProfile::F16),
+            payload(20, 20)
+        ));
+        assert_eq!(store.len(), 2);
+
+        let prompt: Vec<u32> = (0..2000).collect();
+        assert!(
+            store
+                .restore_bounded(&prompt, &ident(ParkProfile::F16), 0)
+                .is_none()
+        );
+        // With leave_tail = 576:
+        // - 1800-token park leaves 200 tokens (< 576), so it is skipped.
+        // - 1024-token park leaves 976 tokens (>= 576), so it is selected.
+        let (matched, got) = store
+            .restore_bounded(&prompt, &ident(ParkProfile::F16), 576)
+            .expect("restore_bounded picks valid entry");
+        assert_eq!(matched, 1024);
+        assert_eq!(got, payload(10, 10));
+
+        // With leave_tail = 100: both are eligible, longest wins (1800).
+        let (matched, _) = store
+            .restore_bounded(&prompt, &ident(ParkProfile::F16), 100)
+            .expect("longest valid");
+        assert_eq!(matched, 1800);
     }
 }
