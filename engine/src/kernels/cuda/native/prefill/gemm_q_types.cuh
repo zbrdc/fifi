@@ -822,9 +822,9 @@ gemm_q_type_dp_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     const int n_k256 = k >> 8;
-    const int k_per_split = (n_k256 + split_k - 1) / split_k;
-    const int kb_start = static_cast<int>(blockIdx.z) * k_per_split;
-    const int kb_end = min(n_k256, kb_start + k_per_split);
+    const int z = static_cast<int>(blockIdx.z);
+    const int kb_start = (n_k256 * z) / split_k;
+    const int kb_end = (n_k256 * (z + 1)) / split_k;
     if (kb_start >= kb_end) return;
 
     float *out_base = (split_k == 1)
@@ -975,8 +975,8 @@ inline cudaError_t launch_typed_dp(const uint8_t *w, const int8_t *x_qs, const f
         return err;
     }
     const int m_pad = pad16(m);
-    const dim3 grid(static_cast<unsigned>((rows + BM - 1) / BM),
-                    static_cast<unsigned>((m + BN - 1) / BN),
+    const dim3 grid(static_cast<unsigned>(ceil_div_i64(rows, BM)),
+                    static_cast<unsigned>(ceil_div_i64(m, BN)),
                     static_cast<unsigned>(split_k));
     float *target = (split_k == 1) ? dst : reinterpret_cast<float *>(scratch);
     gemm_q_type_dp_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>
@@ -990,6 +990,23 @@ inline cudaError_t launch_typed_dp(const uint8_t *w, const int8_t *x_qs, const f
         return launch_splitk_reduce(reinterpret_cast<const float *>(scratch), dst, red_ys,
                                     rows, m, ld, split_k, device, stream);
     }
+    return cudaSuccess;
+}
+
+template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+inline cudaError_t typed_streamk_slots(int nsm, int device, int *out_slots) {
+    constexpr size_t smem = type_smem_bytes<WTYPE, BM, BN>();
+    static std::atomic<uint64_t> done_mask{0ULL};
+    static std::atomic<int> active_cache[64];
+    int max_active = 0;
+    cudaError_t err = streamk_active_ctas_per_sm(
+        gemm_q_type_streamk_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>, smem, device,
+        done_mask, active_cache, &max_active);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    const int capped = (max_active < MIN_BLOCKS) ? max_active : MIN_BLOCKS;
+    *out_slots = capped * nsm;
     return cudaSuccess;
 }
 
@@ -1019,8 +1036,8 @@ inline cudaError_t launch_typed_streamk(const uint8_t *w, const int8_t *x_qs, co
         return err;
     }
     const int m_pad = pad16(m);
-    const int tiles_m = (rows + BM - 1) / BM;
-    const int tiles_n = (m + BN - 1) / BN;
+    const int tiles_m = static_cast<int>(ceil_div_i64(rows, BM));
+    const int tiles_n = static_cast<int>(ceil_div_i64(m, BN));
     const uint32_t total_iters = static_cast<uint32_t>(tiles_m) *
                                  static_cast<uint32_t>(tiles_n) *
                                  static_cast<uint32_t>(k >> 8);
@@ -1033,61 +1050,87 @@ inline cudaError_t launch_typed_streamk(const uint8_t *w, const int8_t *x_qs, co
     return cudaGetLastError();
 }
 
-inline size_t typed_required_fixup_bytes(int rows, int k, int m, int nsm) {
+template <WeightType WTYPE>
+inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, int device,
+                                              size_t *out_bytes) {
     const int n_k256 = k >> 8;
-    const int slots = 2 * nsm;
+    const int64_t nsm64 = static_cast<int64_t>(nsm);
+    *out_bytes = 0u;
     if (m <= 16) {
-        const int ntiles = ((rows + 63) / 64) * ((m + 15) / 16);
-        const int waves = (ntiles + slots - 1) / slots;
-        const int eff_pct = (100 * ntiles) / (slots * waves);
-        if (ntiles > slots && eff_pct < 90 &&
-            static_cast<uint32_t>(ntiles) * static_cast<uint32_t>(n_k256) >= static_cast<uint32_t>(slots) * 2u) {
-            return align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
-                   static_cast<size_t>(slots) * 64u * 16u * sizeof(float);
+        const int64_t ntiles = ceil_div_i64(rows, 64) * ceil_div_i64(m, 16);
+        int slots = 0;
+        cudaError_t err = typed_streamk_slots<WTYPE, 64, 16, 4, 2, 2>(nsm, device, &slots);
+        if (err != cudaSuccess) return err;
+        const int64_t slots64 = static_cast<int64_t>(slots);
+        const int64_t waves = ceil_div_i64(ntiles, slots64);
+        const int64_t eff_pct = (100LL * ntiles) / (slots64 * waves);
+        if (ntiles > slots64 && eff_pct < 90LL &&
+            ntiles * static_cast<int64_t>(n_k256) >= slots64 * 2LL) {
+            *out_bytes = align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
+                         static_cast<size_t>(slots) * 64u * 16u * sizeof(float);
+            return cudaSuccess;
         }
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
-        return (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
-                           static_cast<size_t>(rows) * sizeof(float)) : 0u;
+        *out_bytes = (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
+                                 static_cast<size_t>(rows) * sizeof(float)) : 0u;
+        return cudaSuccess;
     } else if (m <= 32) {
-        const int ntiles = ((rows + 63) / 64) * ((m + 31) / 32);
+        const int64_t ntiles = ceil_div_i64(rows, 64) * ceil_div_i64(m, 32);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
-        return (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
-                           static_cast<size_t>(rows) * sizeof(float)) : 0u;
+        *out_bytes = (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
+                                 static_cast<size_t>(rows) * sizeof(float)) : 0u;
+        return cudaSuccess;
     } else if (m <= 64) {
-        const int ntiles = ((rows + 63) / 64) * ((m + 63) / 64);
-        const int waves = (ntiles + slots - 1) / slots;
-        const int eff_pct = (100 * ntiles) / (slots * waves);
-        if (ntiles > slots && eff_pct < 90 &&
-            static_cast<uint32_t>(ntiles) * static_cast<uint32_t>(n_k256) >= static_cast<uint32_t>(slots) * 2u) {
-            return align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
-                   static_cast<size_t>(slots) * 64u * 64u * sizeof(float);
+        const int64_t ntiles = ceil_div_i64(rows, 64) * ceil_div_i64(m, 64);
+        int slots = 0;
+        cudaError_t err = typed_streamk_slots<WTYPE, 64, 64, 4, 2, 2>(nsm, device, &slots);
+        if (err != cudaSuccess) return err;
+        const int64_t slots64 = static_cast<int64_t>(slots);
+        const int64_t waves = ceil_div_i64(ntiles, slots64);
+        const int64_t eff_pct = (100LL * ntiles) / (slots64 * waves);
+        if (ntiles > slots64 && eff_pct < 90LL &&
+            ntiles * static_cast<int64_t>(n_k256) >= slots64 * 2LL) {
+            *out_bytes = align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
+                         static_cast<size_t>(slots) * 64u * 64u * sizeof(float);
+            return cudaSuccess;
         }
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
-        return (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
-                           static_cast<size_t>(rows) * sizeof(float)) : 0u;
+        *out_bytes = (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
+                                 static_cast<size_t>(rows) * sizeof(float)) : 0u;
+        return cudaSuccess;
     } else {
-        const int ntiles = ((rows + 127) / 128) * ((m + 127) / 128);
-        const int total_iters = ntiles * n_k256;
-        if (total_iters < 10 * nsm) {
-            const int ntiles64 = ((rows + 63) / 64) * ((m + 63) / 64);
-            const int waves = (ntiles64 + slots - 1) / slots;
-            const int eff_pct = (100 * ntiles64) / (slots * waves);
-            if (ntiles64 >= nsm && eff_pct < 90 &&
-                static_cast<uint32_t>(ntiles64) * static_cast<uint32_t>(n_k256) >= static_cast<uint32_t>(slots) * 2u) {
-                return align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
-                       static_cast<size_t>(slots) * 64u * 64u * sizeof(float);
+        const int64_t ntiles = ceil_div_i64(rows, 128) * ceil_div_i64(m, 128);
+        const int64_t total_iters = ntiles * static_cast<int64_t>(n_k256);
+        if (total_iters < 10LL * nsm64) {
+            const int64_t ntiles64 = ceil_div_i64(rows, 64) * ceil_div_i64(m, 64);
+            int slots = 0;
+            cudaError_t err = typed_streamk_slots<WTYPE, 64, 64, 4, 2, 2>(nsm, device, &slots);
+            if (err != cudaSuccess) return err;
+            const int64_t slots64 = static_cast<int64_t>(slots);
+            const int64_t waves = ceil_div_i64(ntiles64, slots64);
+            const int64_t eff_pct = (100LL * ntiles64) / (slots64 * waves);
+            if (ntiles64 >= nsm64 && eff_pct < 90LL &&
+                ntiles64 * static_cast<int64_t>(n_k256) >= slots64 * 2LL) {
+                *out_bytes = align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
+                             static_cast<size_t>(slots) * 64u * 64u * sizeof(float);
+                return cudaSuccess;
             }
             const int sk = choose_split_k(ntiles64, n_k256, nsm, 2);
-            return (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
-                               static_cast<size_t>(rows) * sizeof(float)) : 0u;
+            *out_bytes = (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
+                                     static_cast<size_t>(rows) * sizeof(float)) : 0u;
+            return cudaSuccess;
         }
-        const int waves = (ntiles + nsm - 1) / nsm;
-        const int eff_pct = (100 * ntiles) / (nsm * waves);
-        if (eff_pct >= 90) {
-            return 0u;
+        const int64_t waves = ceil_div_i64(ntiles, nsm64);
+        const int64_t eff_pct = (100LL * ntiles) / (nsm64 * waves);
+        if (eff_pct >= 90LL) {
+            return cudaSuccess;
         }
-        return align256(static_cast<size_t>(nsm) * sizeof(uint32_t)) +
-               static_cast<size_t>(nsm) * 128u * 128u * sizeof(float);
+        int slots = 0;
+        cudaError_t err = typed_streamk_slots<WTYPE, 128, 128, 4, 2, 1>(nsm, device, &slots);
+        if (err != cudaSuccess) return err;
+        *out_bytes = align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
+                     static_cast<size_t>(slots) * 128u * 128u * sizeof(float);
+        return cudaSuccess;
     }
 }
 
@@ -1098,15 +1141,19 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
                                       int nsm, int device, cudaStream_t stream) {
     const uint8_t *wb = reinterpret_cast<const uint8_t *>(w);
     const int n_k256 = k >> 8;
+    const int64_t nsm64 = static_cast<int64_t>(nsm);
 
     if (m <= 16) {
         constexpr int BM = 64, BN = 16;
-        const int ntiles = ((rows + BM - 1) / BM) * ((m + BN - 1) / BN);
-        const int slots = 2 * nsm;
-        const int waves = (ntiles + slots - 1) / slots;
-        const int eff_pct = (100 * ntiles) / (slots * waves);
-        if (ntiles > slots && eff_pct < 90 &&
-            static_cast<uint32_t>(ntiles) * static_cast<uint32_t>(n_k256) >= static_cast<uint32_t>(slots) * 2u) {
+        const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
+        int slots = 0;
+        cudaError_t err = typed_streamk_slots<WTYPE, BM, BN, 4, 2, 2>(nsm, device, &slots);
+        if (err != cudaSuccess) return err;
+        const int64_t slots64 = static_cast<int64_t>(slots);
+        const int64_t waves = ceil_div_i64(ntiles, slots64);
+        const int64_t eff_pct = (100LL * ntiles) / (slots64 * waves);
+        if (ntiles > slots64 && eff_pct < 90LL &&
+            ntiles * static_cast<int64_t>(n_k256) >= slots64 * 2LL) {
             return launch_typed_streamk<WTYPE, BM, BN, 4, 2, 2>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, slots, device, stream);
         } else {
@@ -1116,18 +1163,21 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
         }
     } else if (m <= 32) {
         constexpr int BM = 64, BN = 32;
-        const int ntiles = ((rows + BM - 1) / BM) * ((m + BN - 1) / BN);
+        const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
         return launch_typed_dp<WTYPE, BM, BN, 4, 2, 2>(
             wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, sk, device, stream);
     } else if (m <= 64) {
         constexpr int BM = 64, BN = 64;
-        const int ntiles = ((rows + BM - 1) / BM) * ((m + BN - 1) / BN);
-        const int slots = 2 * nsm;
-        const int waves = (ntiles + slots - 1) / slots;
-        const int eff_pct = (100 * ntiles) / (slots * waves);
-        if (ntiles > slots && eff_pct < 90 &&
-            static_cast<uint32_t>(ntiles) * static_cast<uint32_t>(n_k256) >= static_cast<uint32_t>(slots) * 2u) {
+        const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
+        int slots = 0;
+        cudaError_t err = typed_streamk_slots<WTYPE, BM, BN, 4, 2, 2>(nsm, device, &slots);
+        if (err != cudaSuccess) return err;
+        const int64_t slots64 = static_cast<int64_t>(slots);
+        const int64_t waves = ceil_div_i64(ntiles, slots64);
+        const int64_t eff_pct = (100LL * ntiles) / (slots64 * waves);
+        if (ntiles > slots64 && eff_pct < 90LL &&
+            ntiles * static_cast<int64_t>(n_k256) >= slots64 * 2LL) {
             return launch_typed_streamk<WTYPE, BM, BN, 4, 2, 2>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, slots, device, stream);
         } else {
@@ -1137,17 +1187,20 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
         }
     } else {
         constexpr int BM = 128, BN = 128;
-        const int tiles_m = (rows + BM - 1) / BM;
-        const int tiles_n = (m + BN - 1) / BN;
-        const int ntiles = tiles_m * tiles_n;
-        const int total_iters = ntiles * n_k256;
-        if (total_iters < 10 * nsm) {
-            const int ntiles64 = ((rows + 63) / 64) * ((m + 63) / 64);
-            const int slots = 2 * nsm;
-            const int waves = (ntiles64 + slots - 1) / slots;
-            const int eff_pct = (100 * ntiles64) / (slots * waves);
-            if (ntiles64 >= nsm && eff_pct < 90 &&
-                static_cast<uint32_t>(ntiles64) * static_cast<uint32_t>(n_k256) >= static_cast<uint32_t>(slots) * 2u) {
+        const int64_t tiles_m = ceil_div_i64(rows, BM);
+        const int64_t tiles_n = ceil_div_i64(m, BN);
+        const int64_t ntiles = tiles_m * tiles_n;
+        const int64_t total_iters = ntiles * static_cast<int64_t>(n_k256);
+        if (total_iters < 10LL * nsm64) {
+            const int64_t ntiles64 = ceil_div_i64(rows, 64) * ceil_div_i64(m, 64);
+            int slots = 0;
+            cudaError_t err = typed_streamk_slots<WTYPE, 64, 64, 4, 2, 2>(nsm, device, &slots);
+            if (err != cudaSuccess) return err;
+            const int64_t slots64 = static_cast<int64_t>(slots);
+            const int64_t waves = ceil_div_i64(ntiles64, slots64);
+            const int64_t eff_pct = (100LL * ntiles64) / (slots64 * waves);
+            if (ntiles64 >= nsm64 && eff_pct < 90LL &&
+                ntiles64 * static_cast<int64_t>(n_k256) >= slots64 * 2LL) {
                 return launch_typed_streamk<WTYPE, 64, 64, 4, 2, 2>(
                     wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, slots, device, stream);
             } else {
@@ -1156,14 +1209,17 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
                     wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, sk, device, stream);
             }
         } else {
-            const int waves = (ntiles + nsm - 1) / nsm;
-            const int eff_pct = (100 * ntiles) / (nsm * waves);
-            if (eff_pct >= 90) {
+            const int64_t waves = ceil_div_i64(ntiles, nsm64);
+            const int64_t eff_pct = (100LL * ntiles) / (nsm64 * waves);
+            if (eff_pct >= 90LL) {
                 return launch_typed_dp<WTYPE, BM, BN, 4, 2, 1>(
                     wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, 1, device, stream);
             } else {
+                int slots = 0;
+                cudaError_t err = typed_streamk_slots<WTYPE, BM, BN, 4, 2, 1>(nsm, device, &slots);
+                if (err != cudaSuccess) return err;
                 return launch_typed_streamk<WTYPE, BM, BN, 4, 2, 1>(
-                    wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, nsm, device, stream);
+                    wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, slots, device, stream);
             }
         }
     }

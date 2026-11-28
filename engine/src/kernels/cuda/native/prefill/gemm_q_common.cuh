@@ -202,9 +202,10 @@ __device__ __forceinline__ uint32_t e2m1_nibbles_to_s8x4(uint32_t nib) {
     return __vadd4(mag ^ mask, sgn);
 }
 
-/* Exact branchless UE4M3 -> FP32 * 0.5f (cancels the 2x factor in e2m1_nibbles_to_s8x4). */
+/* Exact branchless UE4M3 -> FP32 * 0.5f (cancels the 2x factor in e2m1_nibbles_to_s8x4).
+ * Matches GGUF NVFP4: 0x00 and 0x80 -> 0, 0x7F -> 0, 0xFF -> 240.0f (= 480.0 / 2). */
 __device__ __forceinline__ float ue4m3_to_fp32_half(uint8_t x) {
-    const bool valid = (x != 0u) && ((x & 0x7Fu) != 0x7Fu);
+    const bool valid = (x != 0u) && (x != 0x7Fu);
     const uint32_t exp = (x >> 3) & 0xFu;
     const uint32_t man = x & 0x7u;
     const float normal = __uint_as_float(((exp + 119u) << 23) | (man << 20));
@@ -213,7 +214,7 @@ __device__ __forceinline__ float ue4m3_to_fp32_half(uint8_t x) {
 }
 
 /* ============================================================================
- * Host Helpers (per-device function attributes, sizing, alignment)
+ * Host Helpers (per-device function attributes, occupancy, sizing, alignment)
  * ============================================================================ */
 
 __host__ __device__ __forceinline__ int pad16(int v) {
@@ -224,7 +225,13 @@ __host__ __device__ __forceinline__ size_t align256(size_t v) {
     return (v + 255u) & ~static_cast<size_t>(255u);
 }
 
-/* Sets carveout and opt-in dynamic shared memory once per device for KernelFn. */
+inline int64_t ceil_div_i64(int64_t a, int64_t b) {
+    return (a + b - 1) / b;
+}
+
+/* Sets carveout and opt-in dynamic shared memory once per device for KernelFn.
+ * Setting MaxShared carveout on zero-SMEM helper kernels too avoids Ampere
+ * L1/SMEM carveout-reconfiguration stalls between quantize/reduce and GEMM. */
 template <typename KernelFn>
 inline cudaError_t ensure_kernel_attrs(KernelFn kernel, size_t smem_bytes, int device,
                                        std::atomic<uint64_t> &done_mask) {
@@ -252,6 +259,40 @@ inline cudaError_t ensure_kernel_attrs(KernelFn kernel, size_t smem_bytes, int d
     if (trackable) {
         done_mask.fetch_or(bit, std::memory_order_release);
     }
+    return cudaSuccess;
+}
+
+/* Queries and caches runtime co-resident CTAs/SM for a 256-thread Stream-K kernel
+ * so lock-free 1-hop spin-wait never exceeds hardware co-residency on any cc >= 80 SKU. */
+template <typename KernelFn>
+inline cudaError_t streamk_active_ctas_per_sm(KernelFn kernel, size_t smem_bytes, int device,
+                                              std::atomic<uint64_t> &attr_mask,
+                                              std::atomic<int> cached_blocks[64],
+                                              int *out_blocks) {
+    cudaError_t err = ensure_kernel_attrs(kernel, smem_bytes, device, attr_mask);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    const bool trackable = (device >= 0 && device < 64);
+    if (trackable) {
+        const int cached = cached_blocks[device].load(std::memory_order_acquire);
+        if (cached > 0) {
+            *out_blocks = cached;
+            return cudaSuccess;
+        }
+    }
+    int active = 0;
+    err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, 256, smem_bytes);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    if (active < 1) {
+        return cudaErrorLaunchOutOfResources;
+    }
+    if (trackable) {
+        cached_blocks[device].store(active, std::memory_order_release);
+    }
+    *out_blocks = active;
     return cudaSuccess;
 }
 
@@ -325,6 +366,7 @@ __global__ void quantize_q8_1_kernel(
 inline cudaError_t launch_quantize_q8_1(const float *x, void *y, int k, int row_stride, int m,
                                         int device, cudaStream_t stream) {
     static std::atomic<uint64_t> done_mask{0ULL};
+    /* Keep MaxShared carveout matching GEMM kernels to avoid L1/SMEM carveout-switch stalls. */
     cudaError_t err = ensure_kernel_attrs(quantize_q8_1_kernel, 0u, device, done_mask);
     if (err != cudaSuccess) {
         return err;
@@ -596,45 +638,50 @@ __global__ void splitk_reduce_kernel(
         float * __restrict__ dst,
         const float * __restrict__ y_scale,
         int rows, int m, int ld, int split_k) {
-    const int total = rows * m;
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(m);
     const bool fast_vec4 = (y_scale == nullptr) && (ld == rows) &&
                            ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) &&
-                           ((total & 3) == 0);
+                           ((total & 3u) == 0u);
     if (fast_vec4) {
-        const int idx4 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-        const int off = idx4 * 4;
+        const size_t idx4 = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                            static_cast<size_t>(threadIdx.x);
+        const size_t off = idx4 * 4u;
         if (off >= total) return;
         float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int s = 0; s < split_k; ++s) {
             const float4 v = *reinterpret_cast<const float4 *>(
-                partials + static_cast<size_t>(s) * static_cast<size_t>(total) + off);
+                partials + static_cast<size_t>(s) * total + off);
             acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
         }
         *reinterpret_cast<float4 *>(dst + off) = acc;
     } else {
-        for (int off = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+        const size_t rows_sz = static_cast<size_t>(rows);
+        for (size_t off = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                          static_cast<size_t>(threadIdx.x);
              off < total;
-             off += static_cast<int>(gridDim.x * blockDim.x)) {
-            const int col = off / rows;
-            const int row = off - col * rows;
+             off += stride) {
+            const size_t col = off / rows_sz;
+            const size_t row = off - col * rows_sz;
             float acc = 0.0f;
             for (int s = 0; s < split_k; ++s) {
-                acc += partials[static_cast<size_t>(s) * static_cast<size_t>(total) + off];
+                acc += partials[static_cast<size_t>(s) * total + off];
             }
             if (y_scale != nullptr) {
                 acc *= y_scale[col];
             }
-            dst[static_cast<size_t>(col) * static_cast<size_t>(ld) + row] = acc;
+            dst[col * static_cast<size_t>(ld) + row] = acc;
         }
     }
 }
 
-inline int choose_split_k(int ntiles, int n_k_steps, int nsm, int max_split) {
-    if (ntiles >= nsm) return 1;
+inline int choose_split_k(int64_t ntiles, int n_k_steps, int nsm, int max_split) {
+    const int64_t nsm64 = static_cast<int64_t>(nsm);
+    if (ntiles >= nsm64) return 1;
     int best_s = 1;
     for (int s = 2; s <= max_split; ++s) {
         if (n_k_steps < s * 2) break;
-        if (ntiles * best_s < nsm) {
+        if (ntiles * static_cast<int64_t>(best_s) < nsm64) {
             best_s = s;
         }
     }
@@ -645,21 +692,23 @@ inline cudaError_t launch_splitk_reduce(const float *scratch, float *dst, const 
                                         int rows, int m, int ld, int split_k, int device,
                                         cudaStream_t stream) {
     static std::atomic<uint64_t> done_mask{0ULL};
+    /* Keep MaxShared carveout matching GEMM kernels to avoid L1/SMEM carveout-switch stalls. */
     cudaError_t err = ensure_kernel_attrs(splitk_reduce_kernel, 0u, device, done_mask);
     if (err != cudaSuccess) {
         return err;
     }
-    const int total = rows * m;
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(m);
     const bool fast_vec4 = (y_scale == nullptr) && (ld == rows) &&
                            ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) &&
-                           ((total & 3) == 0);
+                           ((total & 3u) == 0u);
     if (fast_vec4) {
-        const int n4 = total / 4;
-        splitk_reduce_kernel<<<static_cast<unsigned>((n4 + 255) / 256), 256u, 0, stream>>>(
+        const size_t n4 = total / 4u;
+        const unsigned grid_x = static_cast<unsigned>((n4 + 255u) / 256u);
+        splitk_reduce_kernel<<<grid_x, 256u, 0, stream>>>(
             scratch, dst, nullptr, rows, m, ld, split_k);
     } else {
-        const int blocks = (total + 255) / 256;
-        const unsigned grid_x = static_cast<unsigned>(blocks < 4096 ? blocks : 4096);
+        const size_t blocks = (total + 255u) / 256u;
+        const unsigned grid_x = static_cast<unsigned>(blocks < 4096u ? blocks : 4096u);
         splitk_reduce_kernel<<<grid_x, 256u, 0, stream>>>(
             scratch, dst, y_scale, rows, m, ld, split_k);
     }

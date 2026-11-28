@@ -42,7 +42,7 @@ bool aligned_to(const void *p, uintptr_t a) {
 bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
     const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
     const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
-    return (pa + a_bytes <= pb) || (pb + b_bytes <= pa);
+    return (pa <= pb) ? (a_bytes <= pb - pa) : (b_bytes <= pa - pb);
 }
 
 long long ceil_div(long long a, long long b) {
@@ -221,10 +221,33 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
             failure.record(cudaErrorNotSupported, INFERENCE_CUDA_STAGE_LAUNCH);
         }
         if (failure.ok()) {
-            const size_t required = (args->type == INFERENCE_CUDA_TYPE_Q4_K)
-                ? gemm_q_ampere::q4k_required_fixup_bytes(args->n, args->k, args->m, dev.nsm)
-                : gemm_q_ampere::typed_required_fixup_bytes(args->n, args->k, args->m, dev.nsm);
-            if (args->fixup_bytes < required) {
+            size_t required = 0u;
+            cudaError_t req_err = cudaSuccess;
+            switch (args->type) {
+            case INFERENCE_CUDA_TYPE_Q4_K:
+                required = gemm_q_ampere::q4k_required_fixup_bytes(args->n, args->k, args->m, dev.nsm);
+                break;
+            case INFERENCE_CUDA_TYPE_Q8_0:
+                req_err = gemm_q_ampere::typed_required_fixup_bytes<gemm_q_ampere::WeightType::Q8_0>(
+                    args->n, args->k, args->m, dev.nsm, dev.device, &required);
+                break;
+            case INFERENCE_CUDA_TYPE_Q5_0:
+                req_err = gemm_q_ampere::typed_required_fixup_bytes<gemm_q_ampere::WeightType::Q5_0>(
+                    args->n, args->k, args->m, dev.nsm, dev.device, &required);
+                break;
+            case INFERENCE_CUDA_TYPE_Q6_K:
+                req_err = gemm_q_ampere::typed_required_fixup_bytes<gemm_q_ampere::WeightType::Q6_K>(
+                    args->n, args->k, args->m, dev.nsm, dev.device, &required);
+                break;
+            case INFERENCE_CUDA_TYPE_NVFP4:
+                req_err = gemm_q_ampere::typed_required_fixup_bytes<gemm_q_ampere::WeightType::NVFP4>(
+                    args->n, args->k, args->m, dev.nsm, dev.device, &required);
+                break;
+            default:
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            }
+            failure.record(req_err, INFERENCE_CUDA_STAGE_LAUNCH);
+            if (failure.ok() && args->fixup_bytes < required) {
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             }
         }

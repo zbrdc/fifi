@@ -41,6 +41,17 @@ fn d_refusal(
 }
 
 #[test]
+fn gemm_q_type_of_maps_supported_quant_types() {
+    assert_eq!(GemmQType::of(QuantType::Q50), Some(GemmQType::Q50));
+    assert_eq!(GemmQType::of(QuantType::Q80), Some(GemmQType::Q80));
+    assert_eq!(GemmQType::of(QuantType::Q4K), Some(GemmQType::Q4K));
+    assert_eq!(GemmQType::of(QuantType::Q6K), Some(GemmQType::Q6K));
+    assert_eq!(GemmQType::of(QuantType::Q5K), None);
+    assert_eq!(GemmQType::of(QuantType::Q40), None);
+    assert_eq!(GemmQType::of(QuantType::Iq1M), None);
+}
+
+#[test]
 fn gemm_q_act_and_fixup_bytes_match_c_oracle() {
     for k in [256usize, 512, 2048, 4096, 32_768] {
         for m in [1usize, 15, 16, 17, 64, 133, 512, 4096] {
@@ -245,18 +256,45 @@ fn reference_fp64(
     y_scale: Option<&[f32]>,
 ) -> Vec<f64> {
     let weights = dequantize(gguf_of(ty), w).expect("host dequantize");
+    let threads = std::thread::available_parallelism().map_or(4, |t| t.get().min(16));
+    let per = n.div_ceil(threads);
+    let parts: Vec<Vec<f64>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let weights = &weights;
+                scope.spawn(move || {
+                    let lo = (t * per).min(n);
+                    let hi = ((t + 1) * per).min(n);
+                    let mut part = vec![0.0f64; (hi - lo) * m];
+                    for i in lo..hi {
+                        let row = &weights[i * k..(i + 1) * k];
+                        for j in 0..m {
+                            let col = &x[j * row_stride..j * row_stride + k];
+                            let ys = y_scale.map_or(1.0f64, |s| f64::from(s[j]));
+                            let dot: f64 = row
+                                .iter()
+                                .zip(col)
+                                .map(|(&wv, &xv)| f64::from(wv) * f64::from(xv))
+                                .sum();
+                            part[(i - lo) * m + j] = dot * ys;
+                        }
+                    }
+                    part
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("reference thread"))
+            .collect()
+    });
     let mut out = vec![0.0f64; m * n];
-    for j in 0..m {
-        let col = &x[j * row_stride..j * row_stride + k];
-        let ys = y_scale.map_or(1.0f64, |s| f64::from(s[j]));
-        for i in 0..n {
-            let row = &weights[i * k..(i + 1) * k];
-            let dot: f64 = row
-                .iter()
-                .zip(col)
-                .map(|(&wv, &xv)| f64::from(wv) * f64::from(xv))
-                .sum();
-            out[j * n + i] = dot * ys;
+    for (t, part) in parts.iter().enumerate() {
+        for (r, row) in part.chunks_exact(m).enumerate() {
+            let i = t * per + r;
+            for (j, &v) in row.iter().enumerate() {
+                out[j * n + i] = v;
+            }
         }
     }
     out
@@ -273,7 +311,7 @@ fn energy_nmse(got: &[f64], want: &[f64]) -> f64 {
     num / den
 }
 
-fn open_ampere(test_name: &str) -> Option<(CudaContext, DeviceStream, DeviceBuffer, usize)> {
+fn open_ampere(test_name: &str) -> Option<(CudaContext, DeviceStream, DeviceBuffer, usize, usize)> {
     if !testkit::device_present(test_name) {
         return None;
     }
@@ -288,29 +326,34 @@ fn open_ampere(test_name: &str) -> Option<(CudaContext, DeviceStream, DeviceBuff
     }
     let stream = ctx.stream().expect("stream");
     let fixup_bytes = ctx.gemm_q_fixup_bytes().expect("fixup bytes");
-    let mut fixup_host = vec![0xA5u8; fixup_bytes];
-    fixup_host.extend([POISON; CANARY]);
-    let fixup = testkit::upload_bytes(&ctx, &fixup_host);
-    Some((ctx, stream, fixup, fixup_bytes))
+    let fixup = testkit::upload_filled(&ctx, POISON, fixup_bytes + CANARY);
+    Some((ctx, stream, fixup, fixup_bytes, facts.nsm))
 }
 
 #[test]
 fn gemm_q_all_five_types_match_fp64_reference_and_preserve_canaries() {
-    let Some((ctx, stream, fixup, fixup_bytes)) =
+    let Some((ctx, stream, fixup, fixup_bytes, nsm)) =
         open_ampere("gemm_q_all_five_types_match_fp64_reference_and_preserve_canaries")
     else {
         return;
     };
 
-    // Exercises DP (m=16, 32, 64), Split-K (n=131, m=19), Stream-K (n=517, m=133; n=1024, m=256),
-    // odd rows/m, odd col_off & ld, non-trivial quantizer row_stride, and NVFP4 y_scale.
-    let cases: &[(usize, usize, usize, usize, usize, usize, bool)] = &[
-        (512, 131, 19, 528, 138, 3, false),
+    // Dynamically sized so every Ampere/Ada SKU exercises:
+    //   0: BN=16, k=2304 (n_k256=9), split_k=4 (non-divisible K split), odd n/m/col_off/ld
+    //   1: BN=32 DP/Split-K
+    //   2: BN=64 DP/Split-K, odd n/col_off/ld, non-trivial quantizer row_stride
+    //   3: Stream-K 64x64 (total_iters < 10*nsm, ntiles64 >= nsm, eff_pct < 90), odd n/m/col_off/ld
+    //   4: Stream-K 128x128 (total_iters >= 10*nsm, eff_pct < 90), odd n/m/col_off/ld + y_scale
+    let sk64_n = ((nsm * 3) / 4 + 1) * 64 - 3;
+    let sk128_n = (nsm / 2 + 2) * 128 - 5;
+    let cases: [(usize, usize, usize, usize, usize, usize, bool); 5] = [
+        (2304, 67, 13, 2320, 74, 3, true),
         (512, 256, 32, 512, 256, 0, false),
-        (512, 517, 67, 528, 530, 5, true),
-        (1024, 517, 133, 1024, 524, 4, true),
-        (512, 1024, 256, 512, 1024, 0, true),
+        (512, 517, 64, 528, 530, 5, true),
+        (1024, sk64_n, 131, 1040, sk64_n + 7, 3, true),
+        (2560, sk128_n, 131, 2560, sk128_n + 9, 5, true),
     ];
+    let poison_fixup = vec![POISON; fixup_bytes];
 
     for (ci, &(k, n, m, row_stride, ld, col_off, use_yscale)) in cases.iter().enumerate() {
         let x = make_activations(m, k, row_stride, 0x1000_0001 + ci as u64);
@@ -337,6 +380,11 @@ fn gemm_q_all_five_types_match_fp64_reference_and_preserve_canaries() {
             let w_buf = testkit::upload_bytes(&ctx, &w_host);
             let dst_total = m * ld * 4;
             let dst_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+            // Refill fixup with 0xFF (NaN) before every launch so any unwritten Split-K partial
+            // or stale Stream-K flag is caught immediately.
+            fixup
+                .write_at(&stream, 0, &poison_fixup)
+                .expect("poison fixup");
             let ys_opt = (ty == GemmQType::Nvfp4 && use_yscale)
                 .then(|| y_scale_buf.range(0, m * 4).expect("y_scale range"));
 
@@ -417,8 +465,89 @@ fn gemm_q_all_five_types_match_fp64_reference_and_preserve_canaries() {
 }
 
 #[test]
+fn gemm_q_nvfp4_ue4m3_edge_scales_match_dequantize() {
+    let Some((ctx, stream, fixup, fixup_bytes, _nsm)) =
+        open_ampere("gemm_q_nvfp4_ue4m3_edge_scales_match_dequantize")
+    else {
+        return;
+    };
+
+    // Explicitly exercise UE4M3 edge codes: 0x00 (0), 0x01 (subnormal 1/512), 0x7F (0),
+    // 0x80 (0), 0x81 (subnormal 1/512), 0x38 (1.0), 0xFE (448.0), 0xFF (finite 480.0).
+    let edge_scales: [u8; 8] = [0x00, 0x01, 0x7F, 0x80, 0x81, 0x38, 0xFE, 0xFF];
+    let (k, n, m) = (256usize, 8usize, 4usize);
+    let mut w_host = Vec::with_capacity(n * (k / 64) * 36);
+    for &code in &edge_scales {
+        for _blk in 0..(k / 64) {
+            w_host.extend_from_slice(&[code; 4]);
+            // Code 0x22 -> both nibbles are E2M1 code 2 (= +1.0).
+            w_host.extend_from_slice(&[0x22; 32]);
+        }
+    }
+    // Constant activations (+/-1.0) quantize cleanly in Q8_1 with exact scale 1/127.
+    let mut x = vec![1.0f32; m * k];
+    for j in 0..m {
+        if j % 2 == 1 {
+            for v in &mut x[j * k..(j + 1) * k] {
+                *v = -1.0;
+            }
+        }
+    }
+
+    let x_buf = testkit::upload_f32(&ctx, &x);
+    let y_need = gemm_q_act_bytes(k, m).expect("act bytes");
+    let y_buf = testkit::upload_filled(&ctx, POISON, y_need);
+    ctx.gemm_q_quantize(
+        &stream,
+        GemmQQuantizeCall {
+            k,
+            row_stride: k,
+            m,
+            x: x_buf.range(0, x_buf.bytes()).expect("x"),
+            y: y_buf.range(0, y_need).expect("y"),
+        },
+    )
+    .expect("quantize");
+
+    let w_buf = testkit::upload_bytes(&ctx, &w_host);
+    let dst_bytes = m * n * 4;
+    let dst_buf = testkit::upload_filled(&ctx, POISON, dst_bytes);
+    ctx.gemm_q_dense(
+        &stream,
+        GemmQDenseCall {
+            ty: GemmQType::Nvfp4,
+            k,
+            n,
+            m,
+            ld: n,
+            col_off: 0,
+            w: w_buf.range(0, w_host.len()).expect("w"),
+            y: y_buf.range(0, y_need).expect("y"),
+            dst: dst_buf.range(0, dst_bytes).expect("dst"),
+            fixup: fixup.range(0, fixup_bytes).expect("fixup"),
+            y_scale: None,
+        },
+    )
+    .expect("nvfp4 edge scales launch");
+    stream.synchronize().expect("sync");
+
+    let got = testkit::floats(&testkit::read_bytes(&ctx, &dst_buf, dst_bytes));
+    let want = reference_fp64(GemmQType::Nvfp4, &w_host, &x, k, n, k, m, None);
+    for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+        let row = idx % n;
+        let code = edge_scales[row];
+        let diff = (f64::from(g) - w).abs();
+        let tol = 1e-4 * w.abs() + 1e-6;
+        assert!(
+            diff <= tol,
+            "NVFP4 edge scale 0x{code:02X} (idx={idx}): got={g}, want={w}, diff={diff:.3e}"
+        );
+    }
+}
+
+#[test]
 fn gemm_q_matches_or_beats_vendored_mmq_accuracy() {
-    let Some((ctx, stream, fixup, fixup_bytes)) =
+    let Some((ctx, stream, fixup, fixup_bytes, _nsm)) =
         open_ampere("gemm_q_matches_or_beats_vendored_mmq_accuracy")
     else {
         return;
@@ -536,7 +665,8 @@ fn gemm_q_matches_or_beats_vendored_mmq_accuracy() {
 #[test]
 #[ignore = "device throughput A/B benchmark"]
 fn gemm_q_vs_mmq_throughput_ab() {
-    let Some((ctx, stream, fixup, fixup_bytes)) = open_ampere("gemm_q_vs_mmq_throughput_ab") else {
+    let Some((ctx, stream, fixup, fixup_bytes, _nsm)) = open_ampere("gemm_q_vs_mmq_throughput_ab")
+    else {
         return;
     };
     let mmq_fixup_bytes = ctx.mmq_fixup_bytes().expect("mmq fixup bytes");

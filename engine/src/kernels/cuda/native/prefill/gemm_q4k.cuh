@@ -328,9 +328,9 @@ q4k_mma_dp_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     const int n_k256 = k >> 8;
-    const int k256_per_split = (n_k256 + split_k - 1) / split_k;
-    const int kb_start = static_cast<int>(blockIdx.z) * k256_per_split;
-    const int kb_end = min(n_k256, kb_start + k256_per_split);
+    const int z = static_cast<int>(blockIdx.z);
+    const int kb_start = (n_k256 * z) / split_k;
+    const int kb_end = (n_k256 * (z + 1)) / split_k;
     if (kb_start >= kb_end) return;
 
     float *out_base = (split_k == 1)
@@ -490,8 +490,8 @@ inline cudaError_t launch_q4k_dp(const uint8_t *w, const int8_t *x_qs, const flo
         return err;
     }
     const int m_pad = pad16(m);
-    const dim3 grid(static_cast<unsigned>((rows + BM - 1) / BM),
-                    static_cast<unsigned>((m + BN - 1) / BN),
+    const dim3 grid(static_cast<unsigned>(ceil_div_i64(rows, BM)),
+                    static_cast<unsigned>(ceil_div_i64(m, BN)),
                     static_cast<unsigned>(split_k));
     float *target = (split_k == 1) ? dst : reinterpret_cast<float *>(scratch);
     q4k_mma_dp_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>
@@ -521,8 +521,11 @@ inline cudaError_t launch_q4k_streamk(const uint8_t *w, const int8_t *x_qs, cons
     }
     constexpr size_t smem = q4k_smem_bytes<BM, BN>();
     static std::atomic<uint64_t> done_mask{0ULL};
-    cudaError_t err = ensure_kernel_attrs(
-        q4k_mma_streamk_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>, smem, device, done_mask);
+    static std::atomic<int> active_cache[64];
+    int max_active = 0;
+    cudaError_t err = streamk_active_ctas_per_sm(
+        q4k_mma_streamk_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>, smem, device,
+        done_mask, active_cache, &max_active);
     if (err != cudaSuccess) {
         return err;
     }
@@ -533,8 +536,8 @@ inline cudaError_t launch_q4k_streamk(const uint8_t *w, const int8_t *x_qs, cons
         return err;
     }
     const int m_pad = pad16(m);
-    const int tiles_m = (rows + BM - 1) / BM;
-    const int tiles_n = (m + BN - 1) / BN;
+    const int tiles_m = static_cast<int>(ceil_div_i64(rows, BM));
+    const int tiles_n = static_cast<int>(ceil_div_i64(m, BN));
     const uint32_t total_iters = static_cast<uint32_t>(tiles_m) *
                                  static_cast<uint32_t>(tiles_n) *
                                  static_cast<uint32_t>(k >> 8);
@@ -549,33 +552,34 @@ inline cudaError_t launch_q4k_streamk(const uint8_t *w, const int8_t *x_qs, cons
 
 inline size_t q4k_required_fixup_bytes(int rows, int k, int m, int nsm) {
     const int n_k256 = k >> 8;
+    const int64_t nsm64 = static_cast<int64_t>(nsm);
     if (m <= 16) {
-        const int ntiles = ((rows + 63) / 64) * ((m + 15) / 16);
+        const int64_t ntiles = ceil_div_i64(rows, 64) * ceil_div_i64(m, 16);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
         return (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
                            static_cast<size_t>(rows) * sizeof(float)) : 0u;
     } else if (m <= 32) {
-        const int ntiles = ((rows + 63) / 64) * ((m + 31) / 32);
+        const int64_t ntiles = ceil_div_i64(rows, 64) * ceil_div_i64(m, 32);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
         return (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
                            static_cast<size_t>(rows) * sizeof(float)) : 0u;
     } else if (m <= 64) {
-        const int ntiles = ((rows + 63) / 64) * ((m + 63) / 64);
+        const int64_t ntiles = ceil_div_i64(rows, 64) * ceil_div_i64(m, 64);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
         return (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
                            static_cast<size_t>(rows) * sizeof(float)) : 0u;
     } else {
-        const int ntiles = ((rows + 127) / 128) * ((m + 127) / 128);
-        const int total_iters = ntiles * n_k256;
-        if (total_iters < 10 * nsm) {
-            const int ntiles64 = ((rows + 63) / 64) * ((m + 63) / 64);
+        const int64_t ntiles = ceil_div_i64(rows, 128) * ceil_div_i64(m, 128);
+        const int64_t total_iters = ntiles * static_cast<int64_t>(n_k256);
+        if (total_iters < 10LL * nsm64) {
+            const int64_t ntiles64 = ceil_div_i64(rows, 64) * ceil_div_i64(m, 64);
             const int sk = choose_split_k(ntiles64, n_k256, nsm, 2);
             return (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
                                static_cast<size_t>(rows) * sizeof(float)) : 0u;
         }
-        const int waves = (ntiles + nsm - 1) / nsm;
-        const int eff_pct = (100 * ntiles) / (nsm * waves);
-        if (eff_pct >= 90) {
+        const int64_t waves = ceil_div_i64(ntiles, nsm64);
+        const int64_t eff_pct = (100LL * ntiles) / (nsm64 * waves);
+        if (eff_pct >= 90LL) {
             return 0u;
         }
         return align256(static_cast<size_t>(nsm) * sizeof(uint32_t)) +
@@ -589,40 +593,41 @@ inline cudaError_t launch_q4k_dense(const void *w, const int8_t *x_qs, const flo
                                     int nsm, int device, cudaStream_t stream) {
     const uint8_t *wb = reinterpret_cast<const uint8_t *>(w);
     const int n_k256 = k >> 8;
+    const int64_t nsm64 = static_cast<int64_t>(nsm);
 
     if (m <= 16) {
         constexpr int BM = 64, BN = 16;
-        const int ntiles = ((rows + BM - 1) / BM) * ((m + BN - 1) / BN);
+        const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
         return launch_q4k_dp<BM, BN, 4, 2, 2>(
             wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
     } else if (m <= 32) {
         constexpr int BM = 64, BN = 32;
-        const int ntiles = ((rows + BM - 1) / BM) * ((m + BN - 1) / BN);
+        const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
         return launch_q4k_dp<BM, BN, 4, 2, 2>(
             wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
     } else if (m <= 64) {
         constexpr int BM = 64, BN = 64;
-        const int ntiles = ((rows + BM - 1) / BM) * ((m + BN - 1) / BN);
+        const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
         return launch_q4k_dp<BM, BN, 2, 4, 2>(
             wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
     } else {
         constexpr int BM = 128, BN = 128;
-        const int tiles_m = (rows + BM - 1) / BM;
-        const int tiles_n = (m + BN - 1) / BN;
-        const int ntiles = tiles_m * tiles_n;
-        const int total_iters = ntiles * n_k256;
-        if (total_iters < 10 * nsm) {
-            const int ntiles64 = ((rows + 63) / 64) * ((m + 63) / 64);
+        const int64_t tiles_m = ceil_div_i64(rows, BM);
+        const int64_t tiles_n = ceil_div_i64(m, BN);
+        const int64_t ntiles = tiles_m * tiles_n;
+        const int64_t total_iters = ntiles * static_cast<int64_t>(n_k256);
+        if (total_iters < 10LL * nsm64) {
+            const int64_t ntiles64 = ceil_div_i64(rows, 64) * ceil_div_i64(m, 64);
             const int sk = choose_split_k(ntiles64, n_k256, nsm, 2);
             return launch_q4k_dp<64, 64, 2, 4, 2>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
         } else {
-            const int waves = (ntiles + nsm - 1) / nsm;
-            const int eff_pct = (100 * ntiles) / (nsm * waves);
-            if (eff_pct >= 90) {
+            const int64_t waves = ceil_div_i64(ntiles, nsm64);
+            const int64_t eff_pct = (100LL * ntiles) / (nsm64 * waves);
+            if (eff_pct >= 90LL) {
                 return launch_q4k_dp<BM, BN, 4, 2, 1>(
                     wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, 1, device, stream);
             } else {
