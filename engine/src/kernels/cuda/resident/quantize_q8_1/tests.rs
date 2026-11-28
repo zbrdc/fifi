@@ -2,15 +2,17 @@
 //! engine's kernel). Device tests assume `--test-threads=1`.
 //!
 //! The kernel is built with the compiler's default arithmetic, so it is the host model of the
-//! rule, operation for operation: `reference_block` restates it (the fold for the scale, the IEEE
-//! division, a half away from zero in `round`, the warp's fixed order for the sum in xor offsets
-//! 16, 8, 4, 2, 1, and the two half roundings through an exact widening). The device test asserts
-//! the BYTES of every block against it:
+//! active Q8_1 block rule, operation for operation: `reference_block` restates both the default
+//! scale-consistent rounded-sum rule (`FIFI_CUDA_Q8_1_ROUNDED=1`: fp16-rounded `d`, ties-to-even
+//! codes, `s = d * sum(q)`) and the legacy unrounded rule (`FIFI_CUDA_Q8_1_ROUNDED=0`: IEEE `d`,
+//! half-away-from-zero `round`, butterfly warp sum in xor offsets 16, 8, 4, 2, 1). The device test
+//! asserts the BYTES of every block against it:
 //! - the padded tail of every row is exactly zero (the kernel writes it: a value past the live
 //!   width is read as 0, which gives d = 0, q = 0, s = 0), all-zero blocks are exactly zero, and
 //!   nothing beyond `q8_1_bytes` is written (canaries);
 //! - a column of denormals is asserted too: its half scale and half sum both round to zero, its
-//!   codes are 127 as the model gives them, and with a zero scale they dequantize to zero.
+//!   codes are 0 under default rounded mode (127 under `FIFI_CUDA_Q8_1_ROUNDED=0`) as the model
+//!   gives them, and with a zero scale they dequantize to zero.
 //!
 //! Not covered: a scale that overflows the half (a value above 8.3e6), NaN and Inf inputs, a
 //! block whose denormal amax mixes exponents, an all-negative-zero block, and k a multiple of 512.

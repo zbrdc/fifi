@@ -19,26 +19,10 @@
 namespace {
 
 /* k is padded up to this before the launch (MATRIX_ROW_PADDING, the matvecs' row padding). */
-const int64_t kMatrixRowPadding = 512;
+constexpr int64_t kMatrixRowPadding = 512;
 
 /* Threads per block of the launch: 256 threads cover 8 Q8_1 blocks, so every warp is one block. */
 constexpr int kThreads = 256;
-
-__global__ void quantize_q8_1_rounded_k(const float *x, block_q8_1 *y, int k, int64_t blocks) {
-    const int64_t r = blockIdx.y;
-    const int nwarps = (int)blockDim.x / 32;
-    const int warp = (int)threadIdx.x / 32;
-    const int lane = (int)threadIdx.x % 32;
-    const int64_t b = (int64_t)blockIdx.x * nwarps + warp;
-    if (b >= blocks) {
-        return;
-    }
-    const float *xrow = x + r * (int64_t)k;
-    block_q8_1 *yrow = y + r * blocks;
-    const int i = (int)(b * QK8_1) + lane;
-    const float xi = i < k ? xrow[i] : 0.0f;
-    store_q8_1_block_rounded(&yrow[b], xi);
-}
 
 bool aligned(const void *p, size_t alignment) { return (uintptr_t)p % alignment == 0; }
 
@@ -49,16 +33,17 @@ bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
 /* Thread i of row `blockIdx.y` quantizes value i of the row's padded width. A value past the live
  * width is read as 0, so the padded tail is written as zero blocks and a later matvec over the
  * padded width never reads stale bytes. The index is 64 bits, as the vendored kernel's was. */
+template <bool RoundedQ8>
 __global__ void __launch_bounds__(kThreads, 1) quantize_rows_q8_1(const float *__restrict__ x,
                                                                    block_q8_1 *__restrict__ y, int k,
-                                                                   int blocks_per_row) {
+                                                                   int64_t blocks_per_row) {
     const int64_t i = (int64_t)blockIdx.x * kThreads + threadIdx.x;
-    if (i >= (int64_t)blocks_per_row * QK8_1) {
+    if (i >= blocks_per_row * QK8_1) {
         return;
     }
     const int64_t row = blockIdx.y;
     const float xi = i < k ? x[row * k + i] : 0.0f;
-    store_q8_1_block(&y[row * blocks_per_row + i / QK8_1], xi);
+    store_q8_1_block_mode<RoundedQ8>(&y[row * blocks_per_row + i / QK8_1], xi);
 }
 
 template <bool RoundedQ8>
@@ -88,19 +73,10 @@ int launch_quantize_q8_1(const inference_cuda_quantize_q8_1_args *args, void *st
         }
         // One launch over the padded width; the kernel writes the zero tail itself.
         Failure failure;
-        if constexpr (RoundedQ8) {
-            const int nwarps = kThreads / 32;
-            const dim3 grid((unsigned)((blocks + nwarps - 1) / nwarps), (unsigned)ncols);
-            quantize_q8_1_rounded_k<<<grid, kThreads, 0, (cudaStream_t)stream>>>(
-                (const float *)args->x, (block_q8_1 *)args->y, k, blocks);
-            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
-        } else {
-            const dim3 grid((unsigned)((blocks * QK8_1 + kThreads - 1) / kThreads),
-                            (unsigned)ncols);
-            quantize_rows_q8_1<<<grid, dim3(kThreads), 0, (cudaStream_t)stream>>>(
-                (const float *)args->x, (block_q8_1 *)args->y, k, (int)blocks);
-            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
-        }
+        const dim3 grid((unsigned)((blocks * QK8_1 + kThreads - 1) / kThreads), (unsigned)ncols);
+        quantize_rows_q8_1<RoundedQ8><<<grid, dim3(kThreads), 0, (cudaStream_t)stream>>>(
+            (const float *)args->x, (block_q8_1 *)args->y, k, blocks);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
