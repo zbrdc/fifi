@@ -9,6 +9,7 @@
 //! query, key and value have a projection each, low-rank projections write the decay and the
 //! strengths, and every chunk runs the scan.
 
+use super::conv::{self, Ring as ConvRing, StridedRows, Variant as ConvVariant};
 use super::rows::{FEW_ROWS, Map, Out, Rows, StepIo, q8};
 use crate::EngError;
 use crate::kernels::cuda::prefill::gdn_scan_seq::{
@@ -16,13 +17,9 @@ use crate::kernels::cuda::prefill::gdn_scan_seq::{
     ScanShape, ScanWeights,
 };
 use crate::kernels::cuda::resident::block_ops::{BlockOp, RdaInputs, RdaPacked};
-use crate::kernels::cuda::resident::gdn_conv::{ConvCall, ConvShape};
 use crate::kernels::cuda::resident::gdn_delta::{DeltaCall, DeltaShape, DeltaWeights, GDN_EPS};
 use crate::kernels::cuda::resident::quantize_q8_1::QuantizeCall;
 use crate::kernels::cuda::{DeviceBuffer, DeviceRange, NativeWeight};
-
-/// From this many rows a thread of the convolution walks this many rows of its channel.
-const CONV_ROWS_PER_THREAD: usize = 16;
 
 const F32: usize = size_of::<f32>();
 
@@ -349,24 +346,20 @@ pub(crate) fn mix(
         io.project_role_into(role, weight, rows.input, n, out)?;
         col_off += weight.n_rows();
     }
-    let conv_call = ConvCall {
-        shape: ConvShape {
-            m: n,
-            channels: conv_dim,
+    conv::strided_rows(
+        io.ctx,
+        io.stream,
+        ConvVariant::Silu,
+        ConvRing::oldest_first(state.ring, conv_dim, layer.conv_kernel),
+        StridedRows {
+            // One row hands over the convolved columns alone.
+            input: floats(rows.proj, if n == 1 { conv_dim } else { n * ld })?,
+            taps: layer.conv.slice(0, conv_dim * layer.conv_kernel * F32)?,
+            out: floats(rows.conv_out, n * conv_dim)?,
+            rows: n,
             ld,
         },
-        // One row hands over the convolved columns alone.
-        proj: floats(rows.proj, if n == 1 { conv_dim } else { n * ld })?,
-        weights: layer.conv.slice(0, conv_dim * layer.conv_kernel * F32)?,
-        state: state.ring,
-        out: floats(rows.conv_out, n * conv_dim)?,
-    };
-    if n >= CONV_ROWS_PER_THREAD {
-        io.ctx
-            .gdn_conv_rows(io.stream, conv_call, CONV_ROWS_PER_THREAD)?;
-    } else {
-        io.ctx.gdn_conv(io.stream, conv_call)?;
-    }
+    )?;
     let (conv, read) = (
         floats(rows.conv_out, n * conv_dim)?,
         floats(read_f32, n * read_floats)?,

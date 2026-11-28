@@ -31,6 +31,23 @@ use crate::kernels::cuda::{DeviceBuffer, DeviceRange, NativeWeight};
 pub(crate) mod latent;
 pub(crate) mod relative;
 
+pub(crate) use super::recipe::Scoring;
+
+impl Scoring {
+    /// Resolves every tensor the scoring names, so a missing one stops a load and not a step.
+    pub(crate) fn check(&self, map: &Map<'_>, dims: Option<Dims>) -> Result<(), EngError> {
+        match (self, dims) {
+            (Self::Rotary { stem }, Some(dims)) => resolve(map, stem, dims).map(drop),
+            (Self::Rotary { .. }, None) => Err(EngError::BadRequest(format!(
+                "{}: an attention layer needs the attention widths",
+                map.family
+            ))),
+            (Self::Latent(names), _) => names.check(map),
+            (Self::Relative, _) => Ok(()),
+        }
+    }
+}
+
 const F32: usize = size_of::<f32>();
 
 fn floats(buffer: &DeviceBuffer, len: usize) -> Result<DeviceRange<'_>, EngError> {
@@ -403,4 +420,38 @@ pub(crate) fn mix(
         n,
         Out::packed(rows.out, n, hidden)?,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoring_tensors_cover_rotary_latent_and_relative() {
+        let rotary = Scoring::Rotary {
+            stem: "blk.3".into(),
+        };
+        assert_eq!(
+            rotary.tensors(),
+            [
+                "blk.3.attn_q.weight",
+                "blk.3.attn_k.weight",
+                "blk.3.attn_v.weight",
+                "blk.3.attn_output.weight",
+                "blk.3.attn_q_norm.weight",
+                "blk.3.attn_k_norm.weight",
+            ]
+        );
+        let latent = Scoring::Latent(Box::new(latent::Names {
+            query_low: "ql".into(),
+            query_norm: "qn".into(),
+            query: "q".into(),
+            latent: "kv".into(),
+            latent_norm: "kvn".into(),
+            gate: "g".into(),
+            out: "o".into(),
+        }));
+        assert_eq!(latent.tensors(), ["ql", "qn", "q", "kv", "kvn", "g", "o"]);
+        assert!(Scoring::Relative.tensors().is_empty());
+    }
 }

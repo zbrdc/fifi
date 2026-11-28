@@ -415,6 +415,7 @@ impl<'a> Depth<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::family::step::attend::Scoring;
     use crate::family::step::recipe::{Forward, Mixer};
 
     fn layer(seal: bool, repeat: Repeat) -> Layer {
@@ -425,7 +426,10 @@ mod tests {
                 seal,
                 repeat,
             },
-            mixer: Mixer::Relative { slot: 0 },
+            mixer: Mixer::Attend {
+                scoring: Scoring::Relative,
+                slot: 0,
+            },
             forward: Forward::StackedRouted,
         }
     }

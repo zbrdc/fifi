@@ -87,23 +87,58 @@ pub(crate) enum Repeat {
     Leave,
 }
 
+/// How an attention layer scores its queries against cached keys and values.
+pub(crate) enum Scoring {
+    /// Gated full attention with rotary positions, reading the tensors of block `stem`.
+    #[cfg(feature = "native-cuda")]
+    Rotary { stem: String },
+    /// Low-rank latent attention: one cached latent row per position.
+    #[cfg(feature = "native-cuda")]
+    Latent(Box<attend::latent::Names>),
+    /// Relative-position attention over K/V rings with learned distance bias, sinks, output
+    /// gate and K/V/output short convolutions.
+    Relative,
+}
+
+impl Scoring {
+    /// Every tensor the scoring names, in the order a load takes them. Relative attention names
+    /// none here.
+    pub(crate) fn tensors(&self) -> Vec<String> {
+        match self {
+            #[cfg(feature = "native-cuda")]
+            Self::Rotary { stem } => attend::tensors(stem).collect(),
+            #[cfg(feature = "native-cuda")]
+            Self::Latent(latent) => latent.tensors().into_iter().map(str::to_owned).collect(),
+            Self::Relative => Vec::new(),
+        }
+    }
+}
+
 pub(crate) enum Mixer {
     /// The delta rule, carrying its state in slot `slot`.
     #[cfg(feature = "native-cuda")]
     Delta { names: Box<DeltaNames>, slot: usize },
-    /// The gated attention of block `stem`, caching in slot `slot`.
-    #[cfg(feature = "native-cuda")]
-    Attend { stem: String, slot: usize },
-    /// The low-rank attention: one cached latent row per position, the layer's cache and
-    /// factors in slot `slot`.
-    #[cfg(feature = "native-cuda")]
-    Latent {
-        names: Box<attend::latent::Names>,
-        slot: usize,
-    },
-    /// Relative-position attention over K/V rings with learned distance bias, sinks, output
-    /// gate and K/V/output short convolutions, caching in slot `slot`.
-    Relative { slot: usize },
+    /// Attention caching in slot `slot`, under [`Scoring`].
+    Attend { scoring: Scoring, slot: usize },
+}
+
+impl Mixer {
+    /// Relative attention caching in slot `slot`.
+    pub(crate) const fn relative(slot: usize) -> Self {
+        Self::Attend {
+            scoring: Scoring::Relative,
+            slot,
+        }
+    }
+
+    /// The attention scoring when this mixer is [`Mixer::Attend`].
+    pub(crate) fn scoring(&self) -> Option<&Scoring> {
+        match self {
+            Self::Attend { scoring, .. } => Some(scoring),
+            #[cfg(feature = "native-cuda")]
+            Self::Delta { .. } => None,
+        }
+    }
 }
 
 pub(crate) enum Forward {
@@ -147,13 +182,7 @@ impl Layer {
             Mixer::Delta { names: delta, .. } => {
                 names.extend(delta.tensors().into_iter().map(str::to_owned));
             }
-            #[cfg(feature = "native-cuda")]
-            Mixer::Attend { stem, .. } => names.extend(attend::tensors(stem)),
-            #[cfg(feature = "native-cuda")]
-            Mixer::Latent { names: latent, .. } => {
-                names.extend(latent.tensors().into_iter().map(str::to_owned));
-            }
-            Mixer::Relative { .. } => {}
+            Mixer::Attend { scoring, .. } => names.extend(scoring.tensors()),
         }
         match &self.forward {
             Forward::Dense(dense) => names.extend(dense.iter().cloned()),
@@ -206,17 +235,9 @@ impl Layer {
         for name in raws {
             map.raw(name)?;
         }
-        match (&self.mixer, attend) {
-            (Mixer::Delta { names, .. }, _) => drop(names.resolve(map, delta)?),
-            (Mixer::Attend { stem, .. }, Some(dims)) => drop(attend::resolve(map, stem, dims)?),
-            (Mixer::Attend { .. }, None) => {
-                return Err(EngError::BadRequest(format!(
-                    "{}: an attention layer needs the attention widths",
-                    map.family
-                )));
-            }
-            (Mixer::Latent { names, .. }, _) => names.check(map)?,
-            (Mixer::Relative { .. }, _) => {}
+        match &self.mixer {
+            Mixer::Delta { names, .. } => drop(names.resolve(map, delta)?),
+            Mixer::Attend { scoring, .. } => scoring.check(map, attend)?,
         }
         match &self.forward {
             Forward::Dense(names) => names.iter().try_for_each(|n| map.native(n).map(drop)),
@@ -511,17 +532,19 @@ impl<M: Model> Visits for Walk<'_, M> {
                     let state = m.state().delta(*slot, &resolved)?;
                     delta::mix(&io, &resolved, &rows, state, n, p0)?;
                 }
-                Mixer::Attend { stem, slot } => {
-                    let (dims, rows, at) = m.attend(n, p0)?;
-                    let resolved = attend::resolve(&io.map(), stem, dims)?;
-                    let cache = m.state().cache(*slot)?;
-                    attend::mix(&io, &resolved, &rows, cache, n, at)?;
-                }
-                Mixer::Latent { names, slot } => {
-                    let (dims, rows) = m.latent(*slot, n)?;
-                    attend::latent::mix(&io, names, dims, &rows, n, p0)?;
-                }
-                Mixer::Relative { slot } => m.relative(visit, *slot, n, p0)?,
+                Mixer::Attend { scoring, slot } => match scoring {
+                    attend::Scoring::Rotary { stem } => {
+                        let (dims, rows, at) = m.attend(n, p0)?;
+                        let resolved = attend::resolve(&io.map(), stem, dims)?;
+                        let cache = m.state().cache(*slot)?;
+                        attend::mix(&io, &resolved, &rows, cache, n, at)?;
+                    }
+                    attend::Scoring::Latent(names) => {
+                        let (dims, rows) = m.latent(*slot, n)?;
+                        attend::latent::mix(&io, names, dims, &rows, n, p0)?;
+                    }
+                    attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
+                },
             },
             Half::Forward => match &layer.forward {
                 Forward::Dense([gate, up, down]) => {
@@ -634,7 +657,10 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
         let (core, io) = (m.core(), m.io(m.exact(n)));
         match half {
             Half::Mixer => match &layer.mixer {
-                Mixer::Relative { slot } => m.relative(visit, *slot, n, p0)?,
+                Mixer::Attend {
+                    scoring: Scoring::Relative,
+                    slot,
+                } => m.relative(visit, *slot, n, p0)?,
             },
             Half::Forward => match &layer.forward {
                 Forward::Dense([gate, up, down]) => {

@@ -721,11 +721,14 @@ impl<'a> LoopStep<'a> {
                     let resolved = names.resolve(&map, self.delta_dims).expect("a delta layer");
                     weights.extend(resolved.projections());
                 }
-                Mixer::Attend { stem, .. } => {
+                Mixer::Attend {
+                    scoring: attend::Scoring::Rotary { stem },
+                    ..
+                } => {
                     let resolved = attend::resolve(&map, stem, self.attn_dims).expect("a layer");
                     weights.extend(resolved.projections());
                 }
-                Mixer::Latent { .. } | Mixer::Relative { .. } => {}
+                Mixer::Attend { .. } => {}
             }
             if let Forward::Dense(names) = &layer.forward {
                 weights.extend(names.iter().map(|n| map.native(n).expect("a projection")));

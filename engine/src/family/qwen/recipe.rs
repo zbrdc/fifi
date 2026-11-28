@@ -7,9 +7,8 @@
 
 use crate::EngError;
 use crate::family::qwen::sensenova::{LoopShape, RopePlan};
-use crate::family::step::delta::DeltaNames;
-use crate::family::step::moe;
 use crate::family::step::recipe::{Forward, Layer, Mixer, Site};
+use crate::family::step::{attend::Scoring, delta::DeltaNames, moe};
 use crate::weights::{GgufHeader, MetaValue};
 
 /// One visit of the trunk, in the order the walk takes them.
@@ -213,7 +212,7 @@ pub(crate) fn layers(visits: &[Visit], blocks: Blocks) -> (Vec<Layer>, SlotCount
                 } else {
                     attend += 1;
                     Mixer::Attend {
-                        stem: stem.clone(),
+                        scoring: Scoring::Rotary { stem: stem.clone() },
                         slot: attend - 1,
                     }
                 },
@@ -281,7 +280,10 @@ mod tests {
         let caches: Vec<(usize, &str)> = layers
             .iter()
             .filter_map(|layer| match &layer.mixer {
-                Mixer::Attend { stem, slot } => Some((*slot, stem.as_str())),
+                Mixer::Attend {
+                    scoring: Scoring::Rotary { stem },
+                    slot,
+                } => Some((*slot, stem.as_str())),
                 _ => None,
             })
             .collect();

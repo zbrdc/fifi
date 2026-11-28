@@ -29,7 +29,7 @@ pub(super) fn layers(spec: &TextSpec) -> Vec<Layer> {
                     seal: layer.is_multiple_of(spec.n_layers_per_attn_res_block),
                     repeat: marks(visit),
                 },
-                mixer: Mixer::Relative { slot: v.state_slot },
+                mixer: Mixer::relative(v.state_slot),
                 forward: Forward::StackedRouted,
             }
         })
@@ -128,7 +128,7 @@ mod tests {
                     seal: layer.is_multiple_of(block),
                     repeat: marks(visit),
                 },
-                mixer: Mixer::Relative { slot: visit },
+                mixer: Mixer::relative(visit),
                 forward: Forward::StackedRouted,
             })
             .collect()
@@ -213,7 +213,7 @@ mod tests {
                 seal: false,
                 repeat: Repeat::Step,
             },
-            mixer: Mixer::Relative { slot: 0 },
+            mixer: Mixer::relative(0),
             forward: Forward::StackedRouted,
         };
         assert_eq!(named.tensors(), ["q"]);

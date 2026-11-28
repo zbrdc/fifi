@@ -25,8 +25,7 @@ use crate::family::project::cuda::{
     BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, Reserve, WeightLayout, served_admission,
 };
 use crate::family::session::Kept;
-use crate::family::step::attend::latent;
-use crate::family::step::keep;
+use crate::family::step::attend::{Scoring, latent};
 use crate::family::step::recipe::{Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk};
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::{Map, Rows, StepIo};
@@ -35,7 +34,7 @@ use crate::family::step::state::{Slots, State};
 use crate::family::step::stepper::ShortlistIo;
 use crate::family::step::tail::{Tail, f32_bytes, f32_values, read_logits_row};
 use crate::family::step::walk::{self, ChunkStep, Half};
-use crate::family::step::{delta, ffn, head, moe, site};
+use crate::family::step::{delta, ffn, head, keep, moe, site};
 use crate::kernels::cuda::resident::block_ops::{BlockOp, MLA_GROUP};
 use crate::kernels::cuda::resident::step_params::{OFFSET_POS, STEP_PARAMS_BYTES, StepParams};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
@@ -117,9 +116,9 @@ fn layer_recipe(spec: Raon1Spec, hy: &Hyper, layer: usize) -> Layer {
         |stem: &str, tail: &str| ["gate", "up", "down"].map(|t| n(&format!("{stem}{t}{tail}")));
     let site = |name: &str| ["fn", "base", "scale"].map(|t| n(&format!("hc_{name}_{t}.weight")));
     let mixer = if latent {
-        Mixer::Latent {
+        Mixer::Attend {
             slot: ordinal,
-            names: Box::new(latent::Names {
+            scoring: Scoring::Latent(Box::new(latent::Names {
                 query_low: n("attn_q_a.weight"),
                 query_norm: n("attn_q_a_norm.weight"),
                 query: n("attn_q_b.weight"),
@@ -127,7 +126,7 @@ fn layer_recipe(spec: Raon1Spec, hy: &Hyper, layer: usize) -> Layer {
                 latent_norm: n("attn_kv_a_norm.weight"),
                 gate: n("attn_gate.weight"),
                 out: n("attn_output.weight"),
-            }),
+            })),
         }
     } else {
         Mixer::Delta {
@@ -922,7 +921,9 @@ impl Model for Raon1Device {
                 self.snap(&name("attn_norm", "ffn_norm"), &sc.core.normed, n * HIDDEN)
             }
             WalkStage::Branch => {
-                if half == Half::Mixer && matches!(self.layers[layer].mixer, Mixer::Latent { .. }) {
+                if half == Half::Mixer
+                    && matches!(self.layers[layer].mixer.scoring(), Some(Scoring::Latent(_)))
+                {
                     self.snap("mla_out", &sc.mla_out, n * WIDTH)?;
                     self.snap("mla_gate", &sc.g2, n * WIDTH)?;
                 }
