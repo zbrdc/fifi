@@ -176,6 +176,11 @@ size_t inference_cuda_attn_prefill_part_floats(int m, int n_kv_head, int head_di
  * It launches nothing; the Rust wrapper refuses a head_dim 512 call on a 0 before any device
  * write. */
 int inference_cuda_attn_prefill_d512_supported(int *out_supported);
+/* Writes 1 to *out_supported when the calling thread's current device can run the direct Q8
+ * head_dim 256 GQA 8 tensor-core kernel (PTX of at least sm_80 and a per-block shared-memory
+ * opt-in of at least 96 KB), else 0. Launches nothing; unsupported devices keep the scalar Q8
+ * fallback inside attn_prefill_launch. */
+int inference_cuda_attn_prefill_q8_d256_supported(int *out_supported);
 int inference_cuda_attn_prefill_launch(const inference_cuda_attn_prefill_args *args,
                                        void *stream, int *out_stage);
 

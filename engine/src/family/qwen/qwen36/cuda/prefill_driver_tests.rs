@@ -8,9 +8,10 @@ use super::common_tests;
 use super::dims::{KvMode, StepOptions};
 use super::prefill_driver::{
     AdmitFacts, FIXED_ADMISSION_MARGIN, FULL_STAGE_TIER_ROWS, Kv8StagingPlan, LedgerFigures,
-    StageChoice, ZERO_CHUNK, admit_fixed, admit_fixed_staged, admit_guard, admit_m_sess,
-    admit_with_staging, drive_chunks, fixed_chunk_rows, fixed_staging_rows, ledger_line,
-    needs_arena, pieces_of, require_fixed_room, stage_label, wide_stage_candidate, zero_spans,
+    StageChoice, ZERO_CHUNK, admit_fixed, admit_fixed_direct, admit_fixed_staged, admit_guard,
+    admit_m_sess, admit_with_staging, drive_chunks, fixed_chunk_rows, fixed_staging_rows,
+    ledger_line, needs_arena, pieces_of, require_fixed_room, stage_label, wide_stage_candidate,
+    zero_spans,
 };
 use super::prefill_plan::{
     ChunkCost, Extra, M_LADDER, PART_CHARGE, SPARE_MIN, chunk_costs, kv_bytes, state_bytes,
@@ -108,6 +109,40 @@ fn kv8_context_staging_covers_context_and_rejects_invalid_sizes() {
     }
     assert!(Kv8StagingPlan::for_context(0, 2, 256).is_err());
     assert!(Kv8StagingPlan::for_context(usize::MAX, 2, 256).is_err());
+}
+
+#[test]
+fn fixed_direct_kv8_admission_charges_zero_staging_bytes() {
+    let case = fixed_case(262_144);
+    let cost = case
+        .costs
+        .iter()
+        .find(|cost| cost.m == case.facts.cap)
+        .unwrap();
+    let base_budget = case.facts.state_allocated
+        + case.facts.decode_arena
+        + cost.arena
+        + PART_CHARGE.max(cost.part)
+        + case.extras.iter().map(|extra| extra.fixed).sum::<usize>()
+        + SPARE_MIN;
+    let base_live = FIXED_ADMISSION_MARGIN + cost.arena + PART_CHARGE.max(cost.part) + SPARE_MIN;
+    let mut facts = case.facts;
+    facts.budget = base_budget;
+    assert_eq!(
+        admit_fixed_direct(&facts, &case.extras, &case.costs, base_live).unwrap(),
+        *cost
+    );
+    // One byte under budget or live margin refuses.
+    facts.budget = base_budget - 1;
+    assert!(matches!(
+        admit_fixed_direct(&facts, &case.extras, &case.costs, base_live),
+        Err(EngError::MemoryPlan(_))
+    ));
+    facts.budget = base_budget;
+    assert!(matches!(
+        admit_fixed_direct(&facts, &case.extras, &case.costs, base_live - 1),
+        Err(EngError::MemoryPlan(_))
+    ));
 }
 
 #[test]

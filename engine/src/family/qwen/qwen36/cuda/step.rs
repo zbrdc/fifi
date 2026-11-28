@@ -45,9 +45,9 @@ use super::{
     },
     prefill_driver::{
         AdmitFacts, FIXED_ADMISSION_MARGIN, FULL_STAGE_TIER_ROWS, Kv8StagingPlan, LedgerFigures,
-        PrefillArena, PrefillBudget, admit_fixed_staged, admit_guard, admit_with_staging,
-        fixed_chunk_rows, fixed_staging_rows, ledger_line, needs_arena, stage_label,
-        wide_stage_candidate,
+        PrefillArena, PrefillBudget, admit_fixed_direct, admit_fixed_staged, admit_guard,
+        admit_with_staging, fixed_chunk_rows, fixed_staging_rows, ledger_line, needs_arena,
+        stage_label, wide_stage_candidate,
     },
     prefill_plan::{PART_CHARGE, SPARE_MIN, chunk_costs, state_bytes},
     prefix::{CudaPrefillPath, CudaSavedPrefix, PendingPrefix},
@@ -928,7 +928,9 @@ impl<'a> QwenResidentStep<'a> {
                 super::prefill_driver::tiered_large_cost(&self.res.dims, facts.nsm)?,
             );
         }
-        let staging = if kv8 {
+        let direct_kv8 =
+            kv8 && super::prefill::kv8_direct_prefill_active(self.context, &self.res.geometry)?;
+        let staging = if kv8 && !direct_kv8 {
             let a = &self.res.geometry.attn;
             Some(if fixed {
                 Kv8StagingPlan::for_context(
@@ -944,7 +946,15 @@ impl<'a> QwenResidentStep<'a> {
         } else {
             None
         };
-        let (admitted, staging) = if fixed {
+        let (admitted, staging) = if fixed && direct_kv8 {
+            let free = self.context.memory_info()?.free;
+            let cost = admit_fixed_direct(&admit, &budget.extras, &costs, free)?;
+            eprintln!(
+                "q36 cuda: fixed KV8 direct admission, {} rows, 0 stage bytes, {} B margin, {} B live free",
+                cost.m, FIXED_ADMISSION_MARGIN, free
+            );
+            (Some(cost.m), None)
+        } else if fixed {
             let plan = staging.ok_or_else(|| {
                 EngError::MemoryPlan("fixed prefill admission: staging is absent".into())
             })?;
@@ -1072,6 +1082,8 @@ impl<'a> QwenResidentStep<'a> {
                 "q36 cuda: KV8 FP16 attention staging: {} rows, {} bytes",
                 plan.capacity, plan.bytes
             );
+        } else if direct_kv8 {
+            eprintln!("q36 cuda: KV8 direct tensor-core attention (no FP16 staging buffer)");
         } else if kv8 {
             eprintln!("q36 cuda: KV8 16-row attention (staging not admitted)");
         }

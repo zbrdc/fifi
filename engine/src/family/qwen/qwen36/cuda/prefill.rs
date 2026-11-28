@@ -44,7 +44,7 @@ use crate::{
                 AttnKvStorage, AttnPrefillCall, AttnPrefillSegment, AttnPrefillShape,
                 CPF_ATTN_MAX_SPLITS, CPF_ATTN_MIN_KEYS, CPF_ATTN_PART_CAP, CPF_ATTN_Q_TILE,
                 CpfAttnGeometry, CpfAttnPlan, CpfAttnSpan, CpfAttnSplit, cpf_attn_launch_plan,
-                cpf_attn_part_bytes,
+                cpf_attn_part_bytes, kv8_plane_view,
             },
             attn_prep_chunk::{AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode},
             gdn_scan_seq::{GDN_SCAN_EPS, GdnScanSeqCall, ScanShape, ScanWeights},
@@ -2182,6 +2182,78 @@ fn attn_flash_kv8(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<(), 
     Ok(())
 }
 
+/// Whether direct KV8 tensor-core prefill attention is active on this device.
+/// Set `FIFI_Q36_KV8_PREFILL_STAGED=1` to force the legacy FP16 staging path.
+pub(super) fn kv8_direct_prefill_active(
+    ctx: &crate::kernels::cuda::CudaContext,
+    g: &MixerGeometry,
+) -> Result<bool, EngError> {
+    let staged = std::env::var_os("FIFI_Q36_KV8_PREFILL_STAGED").is_some_and(|v| v == "1");
+    Ok(!staged
+        && g.attn.head_dim == 256
+        && g.attn.heads_q == 8 * g.attn.heads_kv
+        && ctx.attn_prefill_q8_d256_supported()?)
+}
+
+fn attn_flash_kv8_direct(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<(), EngError> {
+    let launch = ctx.launch;
+    let (g, status) = (run.model.geometry, ctx.status);
+    let capacity = run.state.layout().kv.capacity;
+    let views = [
+        kv8_plane_view(
+            run.state.kv_plane(ctx.ord, Plane::K)?,
+            run.state.kv_plane(ctx.ord, Plane::KScales)?,
+            capacity,
+            g.attn.head_dim,
+        ),
+        kv8_plane_view(
+            run.state.kv_plane(ctx.ord, Plane::V)?,
+            run.state.kv_plane(ctx.ord, Plane::VScales)?,
+            capacity,
+            g.attn.head_dim,
+        ),
+    ];
+    let query_rows = kv8_segment_query_rows(chunk_attn_geometry(g, run.rows.m()), 1)?;
+    for row in (0..run.rows.m()).step_by(query_rows) {
+        let m = query_rows.min(run.rows.m() - row);
+        let rows = ChunkRows::new(run.rows.p0() + row, m, capacity, run.bufs.m_sess)?;
+        let [q, proj, out] = if row == 0 && m == run.rows.m() {
+            [
+                run.v(ChunkSlot::Q)?,
+                run.v(ChunkSlot::ProjA)?,
+                run.v(ChunkSlot::AttnOut)?,
+            ]
+        } else {
+            kv8_attention_rows(run, row, m)?
+        };
+        let plan = cpf_attn_launch_plan(chunk_attn_geometry(g, m), rows.end(), 0, run.bufs.nsm)?;
+        launch.ctx.attn_prefill(
+            launch.stream,
+            AttnPrefillCall {
+                storage: views[0].layout.storage,
+                kv_views: Some(views),
+                shape: chunk_attn_shape(g, &rows, capacity),
+                span: CpfAttnSpan::FULL,
+                split: CpfAttnSplit {
+                    max_splits: plan.max_splits,
+                    min_keys: plan.min_keys,
+                },
+                q_tile: CPF_ATTN_Q_TILE,
+                scale: g.attn.scale,
+                q,
+                proj: Some(proj),
+                sinks: None,
+                k_cache: views[0].payload,
+                v_cache: views[1].payload,
+                part: run.bufs.part,
+                out,
+                status: Some(status),
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Stage 5a, the flash attention: the launch plan's split, the flat-capped `part`.
 pub(super) fn attn_flash(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<(), EngError> {
     if run.state.layout().kv.mode == KvMode::Int8G32 {
@@ -2197,6 +2269,9 @@ pub(super) fn attn_flash(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resu
             if staging.segmented && kv8_use_segments(run.rows.m()) {
                 return attn_flash_segmented(run, ctx, staging);
             }
+        }
+        if kv8_direct_prefill_active(ctx.launch.ctx, run.model.geometry)? {
+            return attn_flash_kv8_direct(run, ctx);
         }
         return attn_flash_kv8(run, ctx);
     }

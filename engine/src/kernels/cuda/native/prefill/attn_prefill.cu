@@ -613,6 +613,7 @@ __device__ inline float f16_value(const inference_cuda_attn_kv_view &v, int row,
 }
 
 #include "prefill/attn_prefill_d512.cuh"
+#include "prefill/attn_prefill_q8_d256.cuh"
 
 // A launch covers every query row; decode only visible keys, without an F16 cache copy.
 // VIsF16 is the mixed profile ("q8k"): K dequantizes as q8 while V reads f16
@@ -1482,11 +1483,96 @@ static Failure enqueue_q8_d512(const Args &k, inference_cuda_attn_kv_pair views,
     return failure;
 }
 
+/* Whether a head_dim 256, GQA 8 Q8 affine call satisfies the direct tensor-core part kernel's
+ * invariants: both planes Q8 affine, 32-value groups, no bias, and 8-byte aligned payload rows
+ * and heads for uint2 vector loads. */
+bool q8_d256_dsplit_views(const inference_cuda_attn_kv_pair &views, const Args &k) {
+    if (k.head_dim != kHeadDim || k.n_head != kGroup * k.n_kv_head) return false;
+    for (const inference_cuda_attn_kv_view *v : {&views.k, &views.v}) {
+        if (v->storage != INFERENCE_CUDA_ATTN_STORAGE_Q8_AFFINE || v->group_size != 32 ||
+            v->bias != NULL || !aligned_to(v->payload, 8) ||
+            (k.cache_rows > 1 && v->payload_time_stride_bytes % 8 != 0) ||
+            (k.n_kv_head > 1 && v->payload_head_stride_bytes % 8 != 0))
+            return false;
+    }
+    return true;
+}
+
+D512Arm q8_d256_arm(int device) {
+    static std::mutex arms_mutex;
+    static std::map<int, D512Arm> arms;
+    std::lock_guard<std::mutex> lock(arms_mutex);
+    const auto it = arms.find(device);
+    if (it != arms.end()) return it->second;
+    D512Arm arm = {false, cudaSuccess};
+    int limit = 0, device_threads = 0;
+    arm.err = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (arm.err == cudaSuccess)
+        arm.err = cudaDeviceGetAttribute(&device_threads, cudaDevAttrMaxThreadsPerBlock, device);
+    cudaFuncAttributes attr_fast = {}, attr_gen = {};
+    if (arm.err == cudaSuccess)
+        arm.err = cudaFuncGetAttributes(&attr_fast, attn_prefill_part_q8_dsplit_k<true>);
+    if (arm.err == cudaSuccess)
+        arm.err = cudaFuncGetAttributes(&attr_gen, attn_prefill_part_q8_dsplit_k<false>);
+    if (arm.err != cudaSuccess) return arm;
+    arm.ok = attn_prefill_plan::d512_available(attr_fast.ptxVersion, limit > 0 ? size_t(limit) : 0,
+                                               attr_fast.sharedSizeBytes, kSmemBytes,
+                                               device_threads, attr_fast.maxThreadsPerBlock) &&
+             attn_prefill_plan::d512_available(attr_gen.ptxVersion, limit > 0 ? size_t(limit) : 0,
+                                               attr_gen.sharedSizeBytes, kSmemBytes,
+                                               device_threads, attr_gen.maxThreadsPerBlock);
+    if (arm.ok)
+        arm.err = cudaFuncSetAttribute(attn_prefill_part_q8_dsplit_k<true>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       kSmemBytes);
+    if (arm.ok && arm.err == cudaSuccess)
+        arm.err = cudaFuncSetAttribute(attn_prefill_part_q8_dsplit_k<false>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       kSmemBytes);
+    if (arm.err == cudaSuccess) arms.emplace(device, arm);
+    return arm;
+}
+
+/* Direct Q8 tensor-core path for head_dim 256, GQA 8 on sm_80+ with 96 KB opt-in smem; falls back
+ * transparently to the scalar Q8 kernel on older architectures or smaller smem opt-in limits. */
+static Failure enqueue_q8_d256_dsplit(const Args &k, inference_cuda_attn_kv_pair views,
+                                      void *stream) {
+    Failure failure;
+    int device = -1;
+    failure.record(cudaGetDevice(&device), INFERENCE_CUDA_STAGE_LAUNCH);
+    D512Arm arm = {false, cudaSuccess};
+    if (failure.ok()) arm = q8_d256_arm(device);
+    if (failure.ok() && arm.err != cudaSuccess) {
+        failure.record(arm.err, INFERENCE_CUDA_STAGE_LAUNCH);
+        if (cudaPeekAtLastError() == arm.err)
+            (void)cudaGetLastError();  // consume the duplicate of the reported arm failure
+    }
+    if (!failure.ok()) return failure;
+    if (!arm.ok) return enqueue_q8<kHeadDim>(k, views, stream);
+    if (k.mode != 2) {
+        const int q_tiles = (k.m + kQTile - 1) / kQTile;
+        const bool fast_f16 = views.k.q8_signed == 1 && views.v.q8_signed == 1 &&
+                              views.k.scale_dtype == 0 && views.v.scale_dtype == 0;
+        const auto part = fast_f16 ? attn_prefill_part_q8_dsplit_k<true>
+                                   : attn_prefill_part_q8_dsplit_k<false>;
+        part<<<dim3(q_tiles, k.n_kv_head, k.mode == 1 ? 1 : k.max_splits),
+               kThreadsD, kSmemBytes, (cudaStream_t)stream>>>(k, views);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    if (failure.ok() && k.mode != 1) {
+        attn_prefill_combine_k<kHeadDim, kGroup><<<dim3(k.n_head, k.m), kHeadDim, 0,
+                                                   (cudaStream_t)stream>>>(k);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    return failure;
+}
+
 Failure enqueue(const Args &k, void *stream, const inference_cuda_attn_kv_pair *views) {
     if (views != NULL) {
         if (k.head_dim == kD512) return enqueue_q8_d512(k, *views, stream);
         if (k.head_dim == 64) return enqueue_q8<64>(k, *views, stream);
         if (k.head_dim == 128) return enqueue_q8<128>(k, *views, stream);
+        if (q8_d256_dsplit_views(*views, k)) return enqueue_q8_d256_dsplit(k, *views, stream);
         return enqueue_q8<256>(k, *views, stream);
     }
     if (k.head_dim == 128) {
@@ -1657,6 +1743,24 @@ extern "C" int inference_cuda_attn_prefill_d512_supported(int *out_supported) {
         cudaError_t err = cudaGetDevice(&device);
         if (err == cudaSuccess) {
             const D512Arm arm = d512_arm(device);
+            err = arm.err;
+            if (err == cudaSuccess) *out_supported = arm.ok ? 1 : 0;
+        }
+        (void)cudaGetLastError();
+        return (int)err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_attn_prefill_q8_d256_supported(int *out_supported) {
+    try {
+        if (out_supported == NULL) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        *out_supported = 0;
+        int device = -1;
+        cudaError_t err = cudaGetDevice(&device);
+        if (err == cudaSuccess) {
+            const D512Arm arm = q8_d256_arm(device);
             err = arm.err;
             if (err == cudaSuccess) *out_supported = arm.ok ? 1 : 0;
         }

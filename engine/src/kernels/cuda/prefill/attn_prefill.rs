@@ -37,6 +37,7 @@ use crate::kernels::cuda::context::{
 };
 use crate::kernels::cuda::native::prefill::attn_prefill::{
     AttnKvRaw, AttnPrefillLaunch, AttnPrefillRaw, attn_prefill_d512_supported, attn_prefill_launch,
+    attn_prefill_q8_d256_supported,
 };
 use crate::kernels::cuda::resident::attn_prep::{HEAD_DIM, MAX_ROWS, MAX_TOKENS};
 use crate::tensor::Dtype;
@@ -1389,6 +1390,18 @@ impl CudaContext {
         attn_prefill_d512_supported().map_err(|status| {
             crate::kernels::cuda::diagnostic_backend_error(
                 "attn_prefill head_dim 512 device query",
+                status,
+            )
+        })
+    }
+
+    /// Whether the device of this context can run the direct Q8 head_dim 256 GQA 8 tensor-core
+    /// kernel (PTX of at least sm_80 and a shared-memory opt-in of 96 KB per block).
+    pub(crate) fn attn_prefill_q8_d256_supported(&self) -> Result<bool, EngError> {
+        let _dispatch = self.enter()?;
+        attn_prefill_q8_d256_supported().map_err(|status| {
+            crate::kernels::cuda::diagnostic_backend_error(
+                "attn_prefill Q8 head_dim 256 device query",
                 status,
             )
         })

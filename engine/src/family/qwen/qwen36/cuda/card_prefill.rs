@@ -389,6 +389,13 @@ pub(super) fn build_card_chunk_with_stage_rows(
             let context = &stack.contexts()[card];
             let floor = super::pinned::min_free_after_load()?;
             let geometry = MixerGeometry::for_card(dims, stack.table(), card)?;
+            if !persistent_staging && super::prefill::kv8_direct_prefill_active(context, &geometry)?
+            {
+                eprintln!(
+                    "q36 cuda: card {card} KV8 direct tensor-core attention (no FP16 staging buffer)"
+                );
+                continue;
+            }
             let plan = card_staging_plan(
                 options.kv_mode,
                 stage_rows,

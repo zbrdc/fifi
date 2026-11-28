@@ -203,6 +203,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/prefill/attn_prefill.h",
     "src/kernels/cuda/native/prefill/attn_prefill_d512.cuh",
     "src/kernels/cuda/native/prefill/attn_prefill_plan.h",
+    "src/kernels/cuda/native/prefill/attn_prefill_q8_d256.cuh",
     "src/kernels/cuda/native/prefill/gdn_scan_seq.h",
     "src/kernels/cuda/native/prefill/gemm_dq.h",
     "src/kernels/cuda/native/prefill/gemm_dq_decoders.cuh",

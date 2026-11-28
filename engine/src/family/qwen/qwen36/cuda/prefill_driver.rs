@@ -243,6 +243,36 @@ pub(super) fn fixed_staging_rows(capacity: usize) -> usize {
     crate::family::qwen::qwen36::admission_sketch::fixed_staging_rows(capacity)
 }
 
+pub(super) fn admit_fixed_direct(
+    facts: &AdmitFacts,
+    extras: &[Extra],
+    costs: &[ChunkCost],
+    free: usize,
+) -> Result<ChunkCost, EngError> {
+    let cost = costs
+        .iter()
+        .find(|cost| cost.m == facts.cap)
+        .ok_or_else(|| {
+            EngError::BadRequest("fixed prefill admission: unsupported row tier".into())
+        })?;
+    if admit_m_sess(facts, extras, std::slice::from_ref(cost))? != Some(cost.m) {
+        return Err(EngError::MemoryPlan(format!(
+            "fixed prefill admission: {} rows do not fit the budget",
+            cost.m
+        )));
+    }
+    let budget = free.checked_sub(FIXED_ADMISSION_MARGIN).ok_or_else(|| {
+        EngError::MemoryPlan("fixed prefill admission: live VRAM is below the margin".into())
+    })?;
+    if !Admission::qwen36(budget).passes(0, cost)? {
+        return Err(EngError::MemoryPlan(format!(
+            "fixed prefill admission: {free} live bytes cannot retain {} rows and the margin",
+            cost.m
+        )));
+    }
+    Ok(*cost)
+}
+
 pub(super) fn admit_fixed(
     facts: &AdmitFacts,
     extras: &[Extra],

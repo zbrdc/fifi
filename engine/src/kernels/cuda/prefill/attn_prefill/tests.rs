@@ -11,6 +11,7 @@
 
 mod d512;
 mod q8;
+mod q8_d256;
 mod segmented;
 mod shared_rows;
 

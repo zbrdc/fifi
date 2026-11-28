@@ -82,6 +82,9 @@ static_assert(!d512_available(86, 65536, 0, 81920, 1024, 512), "d512 below an 80
 static_assert(!d512_available(86, 101376, 24576, 81920, 1024, 512), "d512 static bytes");
 static_assert(!d512_available(86, 101376, 0, 81920, 256, 512), "d512 device threads");
 static_assert(!d512_available(86, 101376, 0, 81920, 1024, 384), "d512 kernel threads");
+static_assert(d512_available(86, 101376, 0, 98304, 1024, 512), "q8 d256 on the 3090");
+static_assert(!d512_available(75, 65536, 0, 98304, 1024, 512), "q8 d256 on sm_75 falls back");
+static_assert(!d512_available(86, 98303, 0, 98304, 1024, 512), "q8 d256 below 96 KB opt-in");
 
 }  // namespace attn_prefill_plan
 #endif

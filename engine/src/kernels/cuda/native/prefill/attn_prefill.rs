@@ -161,6 +161,8 @@ unsafe extern "C" {
     ) -> usize;
     #[link_name = "inference_cuda_attn_prefill_d512_supported"]
     fn attn_prefill_d512_supported_raw(out_supported: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_attn_prefill_q8_d256_supported"]
+    fn attn_prefill_q8_d256_supported_raw(out_supported: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_attn_prefill_launch"]
     fn attn_prefill_launch_raw(
         args: *const AttnPrefillArgsRaw,
@@ -631,6 +633,21 @@ pub(in crate::kernels::cuda) fn attn_prefill_d512_supported() -> Result<bool, c_
     // and keeps no pointer. It reads device attributes and launches, allocates and copies
     // nothing, and runs under the dispatch guard on the thread that owns the context.
     let status = unsafe { attn_prefill_d512_supported_raw(&mut supported) };
+    if status == 0 {
+        Ok(supported != 0)
+    } else {
+        Err(status)
+    }
+}
+
+/// Whether the calling thread's current device can run the direct Q8 head_dim 256 GQA 8
+/// tensor-core kernel (PTX of at least sm_80 and a shared-memory opt-in of 96 KB per block).
+pub(in crate::kernels::cuda) fn attn_prefill_q8_d256_supported() -> Result<bool, c_int> {
+    let mut supported: c_int = 0;
+    // SAFETY: `supported` is a live, writable `c_int` for the whole call; the entry writes it
+    // and keeps no pointer. It reads device attributes and launches, allocates and copies
+    // nothing, and runs under the dispatch guard on the thread that owns the context.
+    let status = unsafe { attn_prefill_q8_d256_supported_raw(&mut supported) };
     if status == 0 {
         Ok(supported != 0)
     } else {
