@@ -7,6 +7,7 @@ pub mod gemma;
 pub(crate) mod gguf;
 #[cfg(target_pointer_width = "64")]
 pub(crate) mod inkling2;
+pub mod lazy_grammar;
 pub mod nemotron;
 mod output;
 mod pyjson;
@@ -21,6 +22,10 @@ pub use bundle::{
 };
 pub use decode::IncrementalDecoder;
 pub use encode::Tokenizer;
+pub use lazy_grammar::{
+    AllowedTokenSet, ConstraintError, ConstraintMatcher, GrammarPhase, JsonEnvelopeMatcher,
+    LazyGrammarConfig, LazyGrammarController, LogitBitmask,
+};
 pub use output::{DecodeBatch, DecodeFinish, OutputAssembler, OutputDelta};
 pub use stop::{StopHit, StopMatcher};
 pub use template::ChatTemplate;

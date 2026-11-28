@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "365c44f15da3779cb466061092765bf15bdc6ce16937ba0b28fbe6dba7858f81",
+ "x-source-sha256": "420544b260f75082e56c6037a41a4ab5668e23d2720c074bc751614a38611cb8",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -1266,6 +1266,385 @@
      "usage": {
       "$ref": "#/components/schemas/Usage",
       "description": "Present on the final chunk only."
+     }
+    }
+   },
+   "ResponsesRequest": {
+    "type": "object",
+    "required": [
+     "input"
+    ],
+    "properties": {
+     "model": {
+      "type": "string",
+      "description": "Model name from GET /v1/models. Optional when only one engine is configured or when x-engine selects the engine."
+     },
+     "x-engine": {
+      "type": "string",
+      "description": "Server extension selecting a specific engine id."
+     },
+     "x-session": {
+      "type": "string",
+      "description": "Server extension binding requests to one engine."
+     },
+     "input": {
+      "description": "Either a plain string (converted to one user message) or an array of structured input items (message, reasoning, function_call, function_call_output).",
+      "oneOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+         "type": "object"
+        }
+       }
+      ]
+     },
+     "instructions": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "Optional system instruction folded ahead of conversation messages."
+     },
+     "store": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false,
+      "description": "Only stateless requests (false or omitted) are supported. Setting store to true returns 400 bad_request."
+     },
+     "previous_response_id": {
+      "type": [
+       "null"
+      ],
+      "description": "Not supported on this stateless server. Sending a non-null value returns 400 bad_request."
+     },
+     "tools": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "object"
+      },
+      "description": "Tool definitions of type function, custom, or namespace."
+     },
+     "tool_choice": {
+      "description": "none disables tools, auto allows tool calls."
+     },
+     "max_output_tokens": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 1,
+      "default": 2048
+     },
+     "temperature": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "minimum": 0,
+      "maximum": 2
+     },
+     "top_p": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "minimum": 0,
+      "maximum": 1
+     },
+     "top_k": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 0
+     },
+     "stream": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "seed": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "reasoning": {
+      "type": [
+       "object",
+       "null"
+      ],
+      "properties": {
+       "effort": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "enum": [
+         "none",
+         "minimal",
+         "low",
+         "medium",
+         "high",
+         "xhigh",
+         null
+        ]
+       },
+       "summary": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "enum": [
+         "auto",
+         "concise",
+         "detailed",
+         null
+        ]
+       }
+      }
+     },
+     "stop": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "ResponsesUsage": {
+    "type": "object",
+    "required": [
+     "input_tokens",
+     "output_tokens",
+     "total_tokens"
+    ],
+    "properties": {
+     "input_tokens": {
+      "type": "integer"
+     },
+     "output_tokens": {
+      "type": "integer"
+     },
+     "total_tokens": {
+      "type": "integer"
+     },
+     "input_tokens_details": {
+      "type": "object",
+      "required": [
+       "cached_tokens"
+      ],
+      "properties": {
+       "cached_tokens": {
+        "type": "integer"
+       }
+      }
+     }
+    }
+   },
+   "ResponsesOutputItem": {
+    "oneOf": [
+     {
+      "type": "object",
+      "required": [
+       "id",
+       "type",
+       "status",
+       "role",
+       "content"
+      ],
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "type": {
+        "type": "string",
+        "const": "message"
+       },
+       "status": {
+        "type": "string",
+        "enum": [
+         "in_progress",
+         "completed"
+        ]
+       },
+       "role": {
+        "type": "string",
+        "const": "assistant"
+       },
+       "content": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "required": [
+          "type",
+          "text"
+         ],
+         "properties": {
+          "type": {
+           "type": "string",
+           "const": "output_text"
+          },
+          "text": {
+           "type": "string"
+          },
+          "annotations": {
+           "type": "array"
+          }
+         }
+        }
+       }
+      }
+     },
+     {
+      "type": "object",
+      "required": [
+       "id",
+       "type",
+       "status",
+       "summary",
+       "content"
+      ],
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "type": {
+        "type": "string",
+        "const": "reasoning"
+       },
+       "status": {
+        "type": "string",
+        "enum": [
+         "in_progress",
+         "completed"
+        ]
+       },
+       "summary": {
+        "type": "array",
+        "items": {
+         "type": "object"
+        }
+       },
+       "content": {
+        "type": "array",
+        "items": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     {
+      "type": "object",
+      "required": [
+       "id",
+       "type",
+       "status",
+       "call_id",
+       "name",
+       "arguments"
+      ],
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "type": {
+        "type": "string",
+        "const": "function_call"
+       },
+       "status": {
+        "type": "string",
+        "enum": [
+         "in_progress",
+         "completed"
+        ]
+       },
+       "call_id": {
+        "type": "string"
+       },
+       "name": {
+        "type": "string"
+       },
+       "arguments": {
+        "type": "string"
+       }
+      }
+     }
+    ]
+   },
+   "ResponsesObject": {
+    "type": "object",
+    "required": [
+     "id",
+     "object",
+     "created_at",
+     "status",
+     "model",
+     "store",
+     "output",
+     "usage"
+    ],
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "Response identifier prefixed with resp_."
+     },
+     "object": {
+      "type": "string",
+      "const": "response"
+     },
+     "created_at": {
+      "type": "integer",
+      "description": "Unix time in seconds when generation started."
+     },
+     "status": {
+      "type": "string",
+      "enum": [
+       "in_progress",
+       "completed",
+       "incomplete",
+       "failed"
+      ]
+     },
+     "model": {
+      "type": "string"
+     },
+     "engine": {
+      "type": "string",
+      "description": "Server extension naming the serving engine id."
+     },
+     "store": {
+      "type": "boolean",
+      "const": false
+     },
+     "output": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/ResponsesOutputItem"
+      }
+     },
+     "usage": {
+      "$ref": "#/components/schemas/ResponsesUsage"
+     },
+     "incomplete_details": {
+      "type": [
+       "object",
+       "null"
+      ]
      }
     }
    },
@@ -3212,6 +3591,63 @@
           }
          ],
          "description": "Each event is one data line with a Completion as JSON,\nthen a blank line. A text chunk carries the piece in\nchoices[0].text; the final chunk has an empty text, the\nfinish_reason, and the usage. The last event is\ndata: [DONE]. Chunks carry no role. Comment lines keep\nthe connection open between chunks. An error after the\nfirst chunk is one event: error whose body carries the\nError fields beside a usage object with the work the\njob had done, and the stream ends without [DONE]."
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/CapacityConflict"
+     },
+     "422": {
+      "$ref": "#/components/responses/CheckpointFailure"
+     },
+     "500": {
+      "$ref": "#/components/responses/BackendFailure"
+     },
+     "503": {
+      "$ref": "#/components/responses/Overloaded"
+     }
+    }
+   }
+  },
+  "/v1/responses": {
+   "post": {
+    "operationId": "createResponse",
+    "summary": "Stateless OpenAI Responses API",
+    "description": "Stateless OpenAI-compatible Responses endpoint. Only stateless requests\n(`store: false` or omitted, with no `previous_response_id`) are served;\nsending `store: true` or a non-null `previous_response_id` returns 400\n`bad_request`.\n\nAccepts either a plain string `input` or an array of structured input\nitems (`message`, `reasoning`, `function_call`, `function_call_output`)\nwith optional `instructions` folded ahead of conversation messages.\nSet `stream: true` for named Responses API SSE events (`response.created`,\n`response.in_progress`, `response.output_item.added`,\n`response.content_part.added`, `response.output_text.delta` /\n`response.reasoning_text.delta`, `response.output_text.done`,\n`response.content_part.done`, `response.output_item.done`,\n`response.completed`).",
+    "requestBody": {
+     "description": "The body may be at most 16 MiB. A larger body gets 400 bad_request.",
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ResponsesRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "One response object, or a Responses API SSE event stream.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ResponsesObject"
+        }
+       },
+       "text/event-stream": {
+        "schema": {
+         "type": "string",
+         "description": "Named SSE events following the Responses API lifecycle: response.created, response.in_progress, output item and content part added/delta/done events, and response.completed (or response.incomplete on max_output_tokens)."
         }
        }
       }

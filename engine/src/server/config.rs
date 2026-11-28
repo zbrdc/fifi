@@ -247,57 +247,73 @@ impl Config {
     /// family's start reads it, so every family takes one key at the engine. A family that keeps
     /// no on-disk cache refuses the key, and a family whose options also carry it refuses both.
     fn fold_kv_cache(&mut self) -> Result<(), StartupError> {
+        let mut errors = Vec::new();
+        self.fold_kv_cache_collect(&mut errors);
+        match errors.into_iter().next() {
+            Some(first) => Err(StartupError(first)),
+            None => Ok(()),
+        }
+    }
+
+    fn fold_kv_cache_collect(&mut self, errors: &mut Vec<String>) {
         for (index, engine) in self.engines.iter_mut().enumerate() {
             let Some(cache) = engine.kv_cache.take() else {
                 continue;
             };
-            let refuse =
-                |why: &str| StartupError(format!("engines[{index}] sets kv_cache, which {why}"));
+            let refuse = |why: &str| format!("engines[{index}] sets kv_cache, which {why}");
             if engine.family == Q36_FAMILY || engine.family == DENSE_FAMILY {
                 let options = engine.qwen36.get_or_insert_with(Default::default);
                 if options.kv_cache.is_some() {
-                    return Err(refuse("qwen36.kv_cache also names: set it once"));
+                    errors.push(refuse("qwen36.kv_cache also names: set it once"));
+                    continue;
                 }
                 options.kv_cache = Some(cache);
             } else if engine.family == GEMMA4_FAMILY {
                 let options = engine.gemma4.get_or_insert_with(Default::default);
                 if options.kv_cache.is_some() {
-                    return Err(refuse("gemma4.kv_cache also names: set it once"));
+                    errors.push(refuse("gemma4.kv_cache also names: set it once"));
+                    continue;
                 }
                 options.kv_cache = Some(cache);
             } else if engine.family == FLINT_FAMILY {
-                return Err(refuse("the flint family has no GGUF disk tier yet"));
+                errors.push(refuse("the flint family has no GGUF disk tier yet"));
             } else {
-                return Err(refuse(&format!(
+                errors.push(refuse(&format!(
                     "the {} family does not keep an on-disk prefix cache",
                     engine.family
                 )));
             }
         }
-        Ok(())
     }
 
     fn check(&self) -> Result<(), StartupError> {
-        self.listen_address()?;
+        let mut errors = Vec::new();
+        self.collect_check_errors(&mut errors);
+        match errors.into_iter().next() {
+            Some(first) => Err(StartupError(first)),
+            None => Ok(()),
+        }
+    }
+
+    fn collect_check_errors(&self, errors: &mut Vec<String>) {
+        if let Err(error) = self.listen_address() {
+            errors.push(error.0);
+        }
         if self.api_key_env.is_empty() {
-            return Err(StartupError("api_key_env must name a variable".to_string()));
+            errors.push("api_key_env must name a variable".to_string());
         }
         for (tenant, env_var) in &self.tenant_keys_env {
             if tenant.is_empty() {
-                return Err(StartupError(
-                    "tenant_keys_env tenant id must not be empty".to_string(),
-                ));
+                errors.push("tenant_keys_env tenant id must not be empty".to_string());
             }
             if tenant == super::auth::TenantId::DEFAULT_NAME {
-                return Err(StartupError(format!(
+                errors.push(format!(
                     "tenant_keys_env tenant id {} is reserved for api_key_env",
                     super::auth::TenantId::DEFAULT_NAME
-                )));
+                ));
             }
             if env_var.is_empty() {
-                return Err(StartupError(format!(
-                    "tenant_keys_env[{tenant}] must name a variable"
-                )));
+                errors.push(format!("tenant_keys_env[{tenant}] must name a variable"));
             }
         }
         if self
@@ -305,57 +321,46 @@ impl Config {
             .as_ref()
             .is_some_and(|dir| dir.as_os_str().is_empty())
         {
-            return Err(StartupError("web_dir must not be empty".to_string()));
+            errors.push("web_dir must not be empty".to_string());
         }
         if self.engines.is_empty() {
-            return Err(StartupError(
-                "engines must list at least one engine".to_string(),
-            ));
+            errors.push("engines must list at least one engine".to_string());
         }
         for (index, engine) in self.engines.iter().enumerate() {
             if engine.id.is_empty() {
-                return Err(StartupError(format!(
-                    "engines[{index}].id must not be empty"
-                )));
+                errors.push(format!("engines[{index}].id must not be empty"));
             }
             if engine.model.as_deref() == Some("") {
-                return Err(StartupError(format!(
-                    "engines[{index}].model must not be empty"
-                )));
+                errors.push(format!("engines[{index}].model must not be empty"));
             }
             if engine.model_dir.as_os_str().is_empty() {
-                return Err(StartupError(format!(
-                    "engines[{index}].model_dir must not be empty"
-                )));
+                errors.push(format!("engines[{index}].model_dir must not be empty"));
             }
             if self.engines[..index]
                 .iter()
                 .any(|other| other.id == engine.id)
             {
-                return Err(StartupError(format!(
-                    "engine id {} is used twice",
-                    engine.id
-                )));
+                errors.push(format!("engine id {} is used twice", engine.id));
             }
             if engine.context_limit == Some(0) {
-                return Err(StartupError(format!(
+                errors.push(format!(
                     "engines[{index}].context_limit must be greater than 0"
-                )));
+                ));
             }
             for (field, value) in [
                 ("think_replay", engine.think_replay),
                 ("notice_toolwrap", engine.notice_toolwrap),
             ] {
                 if value == Some(true) {
-                    return Err(StartupError(format!(
+                    errors.push(format!(
                         "engines[{index}].{field} can only opt out (false); omit it for the default"
-                    )));
+                    ));
                 }
             }
             if engine.fake.is_some() && engine.family != FAKE_FAMILY {
-                return Err(StartupError(format!(
+                errors.push(format!(
                     "engines[{index}] sets fake, which only the {FAKE_FAMILY} family takes"
-                )));
+                ));
             }
             if engine.context_limit.is_some()
                 && !matches!(
@@ -363,57 +368,57 @@ impl Config {
                     FAKE_FAMILY | INKLING_FAMILY | RAON1_FAMILY
                 )
             {
-                return Err(StartupError(format!(
+                errors.push(format!(
                     "engines[{index}] sets context_limit, which only the {FAKE_FAMILY} family and the {INKLING_FAMILY} family take"
-                )));
+                ));
             }
-            if engine.family == INKLING_FAMILY {
-                crate::family::inkling2_mini::factory::context_limit(engine.context_limit)
-                    .map_err(|error| {
-                        StartupError(format!(
-                            "engines[{index}].context_limit: {}",
-                            error.describe()
-                        ))
-                    })?;
+            if engine.family == INKLING_FAMILY
+                && let Err(error) =
+                    crate::family::inkling2_mini::factory::context_limit(engine.context_limit)
+            {
+                errors.push(format!(
+                    "engines[{index}].context_limit: {}",
+                    error.describe()
+                ));
             }
             if engine.family != FLASH_FAMILY && engine.flash_next.is_some() {
-                return Err(StartupError(format!(
+                errors.push(format!(
                     "engines[{index}] sets flash_next, which only the {FLASH_FAMILY} family takes"
-                )));
+                ));
             }
             if engine.family != Q36_FAMILY
                 && engine.family != DENSE_FAMILY
                 && engine.qwen36.is_some()
             {
-                return Err(StartupError(format!(
+                errors.push(format!(
                     "engines[{index}] sets qwen36, which only the {Q36_FAMILY} family or {DENSE_FAMILY} family takes"
-                )));
+                ));
             }
             if engine.family != GEMMA4_FAMILY && engine.gemma4.is_some() {
-                return Err(StartupError(format!(
+                errors.push(format!(
                     "engines[{index}] sets gemma4, which only the {GEMMA4_FAMILY} family takes"
-                )));
+                ));
             }
             if engine.family != NEMOTRON_FAMILY && engine.nemotron.is_some() {
-                return Err(StartupError(format!(
+                errors.push(format!(
                     "engines[{index}] sets nemotron, which only the {NEMOTRON_FAMILY} family takes"
-                )));
+                ));
             }
-            if engine.family == SENSENOVA_FAMILY {
-                check_sensenova_tokenizer_path(&engine.model_dir, &engine.tokenizer_dir).map_err(
-                    |error| StartupError(format!("engines[{index}].tokenizer_dir: {error}")),
-                )?;
+            if engine.family == SENSENOVA_FAMILY
+                && let Err(error) =
+                    check_sensenova_tokenizer_path(&engine.model_dir, &engine.tokenizer_dir)
+            {
+                errors.push(format!("engines[{index}].tokenizer_dir: {error}"));
             }
             if !FAMILIES.contains(&engine.family.as_str()) {
-                return Err(StartupError(format!(
+                errors.push(format!(
                     "engine {} has family {}, which this build does not support (supported: {})",
                     engine.id,
                     engine.family,
                     FAMILIES.join(", ")
-                )));
+                ));
             }
         }
-        Ok(())
     }
 
     pub(crate) fn listen_address(&self) -> Result<SocketAddr, StartupError> {
@@ -467,6 +472,200 @@ impl Config {
             }
         }
         Ok(resolved)
+    }
+}
+
+/// Concise per-engine summary produced by [`preflight_config`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PreflightEngineSummary {
+    pub id: String,
+    pub family: String,
+    pub model: String,
+    pub model_dir: PathBuf,
+    pub tokenizer_dir: PathBuf,
+}
+
+/// Structured summary produced by [`preflight_config`] when a configuration passes all checks.
+/// Secret values are never included.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PreflightSummary {
+    pub status: &'static str,
+    pub config_path: PathBuf,
+    pub listen: String,
+    pub api_key_env: String,
+    pub tenant_count: usize,
+    pub engines: Vec<PreflightEngineSummary>,
+}
+
+impl PreflightSummary {
+    /// Formats the preflight summary as concise pretty-printed JSON.
+    pub fn format_summary(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| {
+            format!(
+                "ok: {} ({} engine(s), listen {})",
+                self.config_path.display(),
+                self.engines.len(),
+                self.listen
+            )
+        })
+    }
+}
+
+/// Validates a configuration file in preflight mode (`enginesrv --check-config`) without
+/// allocating GPU/device memory or binding a TCP port.
+///
+/// Checks config JSON syntax and schema, loopback listen address, primary and per-tenant key
+/// environment variables (without revealing values), engine definitions, `web_dir` (when set),
+/// and that every configured local `model_dir` and `tokenizer_dir` exists on disk. Returns all
+/// accumulated validation errors on failure.
+pub fn preflight_config_errors(
+    path: &Path,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<PreflightSummary, Vec<String>> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| vec![format!("cannot read {}: {error}", path.display())])?;
+    let mut config: Config = serde_json::from_str(&text)
+        .map_err(|error| vec![format!("cannot parse {}: {error}", path.display())])?;
+
+    let mut errors = Vec::new();
+    config.fold_kv_cache_collect(&mut errors);
+    config.collect_check_errors(&mut errors);
+
+    if !config.api_key_env.is_empty()
+        && let Err(error) = config.api_key(&lookup)
+    {
+        errors.push(error.0);
+    }
+    for (tenant, env_var) in &config.tenant_keys_env {
+        if tenant.is_empty() || tenant == super::auth::TenantId::DEFAULT_NAME || env_var.is_empty()
+        {
+            continue;
+        }
+        match lookup(env_var) {
+            Some(key) if !key.is_empty() => {}
+            _ => errors.push(format!(
+                "environment variable {env_var} for tenant {tenant} is not set or is empty"
+            )),
+        }
+    }
+
+    if let Some(web_dir) = &config.web_dir
+        && !web_dir.as_os_str().is_empty()
+    {
+        if !web_dir.exists() {
+            errors.push(format!("web_dir {} does not exist", web_dir.display()));
+        } else if !web_dir.join("index.html").is_file() {
+            errors.push(format!("web_dir {} has no index.html", web_dir.display()));
+        }
+    }
+
+    for (index, engine) in config.engines.iter().enumerate() {
+        if !engine.model_dir.as_os_str().is_empty() && !engine.model_dir.exists() {
+            errors.push(format!(
+                "engines[{index}] ({}): model_dir {} does not exist",
+                engine.id,
+                engine.model_dir.display()
+            ));
+        }
+        if engine.tokenizer_dir.as_os_str().is_empty() {
+            errors.push(format!(
+                "engines[{index}] ({}): tokenizer_dir must not be empty",
+                engine.id
+            ));
+        } else if !engine.tokenizer_dir.exists() {
+            errors.push(format!(
+                "engines[{index}] ({}): tokenizer_dir {} does not exist",
+                engine.id,
+                engine.tokenizer_dir.display()
+            ));
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let listen = config
+        .listen_address()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| config.listen.clone());
+    Ok(PreflightSummary {
+        status: "ok",
+        config_path: path.to_path_buf(),
+        listen,
+        api_key_env: config.api_key_env.clone(),
+        tenant_count: config.tenant_keys_env.len(),
+        engines: config
+            .engines
+            .iter()
+            .map(|engine| PreflightEngineSummary {
+                id: engine.id.clone(),
+                family: engine.family.clone(),
+                model: engine.model_name(),
+                model_dir: engine.model_dir.clone(),
+                tokenizer_dir: engine.tokenizer_dir.clone(),
+            })
+            .collect(),
+    })
+}
+
+/// Validates a configuration file in preflight mode, formatting every accumulated error into one
+/// [`StartupError`] on failure.
+pub fn preflight_config(
+    path: &Path,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<PreflightSummary, StartupError> {
+    preflight_config_errors(path, lookup).map_err(|errors| {
+        if errors.len() == 1 {
+            StartupError(format!("config preflight failed: {}", errors[0]))
+        } else {
+            StartupError(format!(
+                "config preflight failed with {} errors:\n  - {}",
+                errors.len(),
+                errors.join("\n  - ")
+            ))
+        }
+    })
+}
+
+/// Parses `--check-config` CLI invocations.
+///
+/// Returns `Ok(None)` when `--check-config` is absent so normal CLI dispatch proceeds unchanged.
+/// Accepts:
+/// - `--check-config --config <path>`
+/// - `--config <path> --check-config`
+/// - `--check-config <path>`
+/// - Optional leading `serve` before any of the above.
+pub fn parse_check_config_args(args: &[String]) -> Result<Option<PathBuf>, StartupError> {
+    let check_count = args
+        .iter()
+        .filter(|arg| arg.as_str() == "--check-config")
+        .count();
+    if check_count == 0 {
+        return Ok(None);
+    }
+    let usage = || {
+        StartupError(
+            "usage: enginesrv --check-config --config <path> (or enginesrv --check-config <path>)"
+                .to_string(),
+        )
+    };
+    if check_count > 1 {
+        return Err(usage());
+    }
+    let trimmed = match args.first().map(String::as_str) {
+        Some("serve") => &args[1..],
+        _ => args,
+    };
+    let rest: Vec<&str> = trimmed
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| *arg != "--check-config")
+        .collect();
+    match rest.as_slice() {
+        ["--config", path] if !path.is_empty() => Ok(Some(PathBuf::from(path))),
+        [path] if !path.is_empty() && !path.starts_with('-') => Ok(Some(PathBuf::from(path))),
+        _ => Err(usage()),
     }
 }
 
@@ -1212,5 +1411,134 @@ mod tests {
             r#""api_key_env": "ENGINESRV_KEY", "tenant_keys_env": {"alpha": ""},"#,
         );
         assert!(message(load(&empty_var)).contains("must name a variable"));
+    }
+
+    #[test]
+    fn preflight_config_passes_for_valid_config_without_device_allocation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model_dir = dir.path().join("model");
+        let tok_dir = dir.path().join("tokenizer");
+        std::fs::create_dir(&model_dir).expect("mkdir model");
+        std::fs::create_dir(&tok_dir).expect("mkdir tokenizer");
+        let text = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "PRIMARY_KEY",
+            "tenant_keys_env": {"team_a": "TEAM_A_KEY"},
+            "engines": [{
+                "id": "e1",
+                "model": "demo-model",
+                "family": "fake",
+                "model_dir": model_dir,
+                "tokenizer_dir": tok_dir,
+            }]
+        })
+        .to_string();
+        let path = write(dir.path(), &text);
+        let summary = super::preflight_config(&path, |name| match name {
+            "PRIMARY_KEY" => Some("secret-primary".to_string()),
+            "TEAM_A_KEY" => Some("secret-team-a".to_string()),
+            _ => None,
+        })
+        .expect("preflight must succeed");
+        assert_eq!(summary.status, "ok");
+        assert_eq!(summary.listen, "127.0.0.1:8100");
+        assert_eq!(summary.api_key_env, "PRIMARY_KEY");
+        assert_eq!(summary.tenant_count, 1);
+        assert_eq!(summary.engines.len(), 1);
+        assert_eq!(summary.engines[0].id, "e1");
+        assert_eq!(summary.engines[0].model, "demo-model");
+        let formatted = summary.format_summary();
+        assert!(formatted.contains("127.0.0.1:8100"), "{formatted}");
+        assert!(!formatted.contains("secret-primary"), "key must not leak");
+        assert!(
+            !formatted.contains("secret-team-a"),
+            "tenant key must not leak"
+        );
+    }
+
+    #[test]
+    fn preflight_config_reports_invalid_json_unknown_keys_and_all_missing_paths_and_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Invalid JSON
+        let bad_json = write(dir.path(), "{not json");
+        let err = super::preflight_config(&bad_json, |_| Some("k".into())).expect_err("bad json");
+        assert!(err.to_string().contains("cannot parse"), "{err}");
+
+        // Unknown key rejected
+        let unknown = write(
+            dir.path(),
+            &VALID.replace(r#""listen""#, r#""extra_flag": true, "listen""#),
+        );
+        let err = super::preflight_config(&unknown, |_| Some("k".into())).expect_err("unknown key");
+        assert!(
+            err.to_string().contains("unknown field `extra_flag`"),
+            "{err}"
+        );
+
+        // Multiple errors collected together: missing primary env, missing tenant env, missing model_dir, missing tokenizer_dir
+        let missing_model = dir.path().join("no-such-model");
+        let missing_tok = dir.path().join("no-such-tok");
+        let multi = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "MISSING_PRIMARY",
+            "tenant_keys_env": {"alpha": "MISSING_ALPHA"},
+            "engines": [{
+                "id": "e1",
+                "family": "fake",
+                "model_dir": missing_model,
+                "tokenizer_dir": missing_tok,
+            }]
+        })
+        .to_string();
+        let multi_path = write(dir.path(), &multi);
+        let errors = super::preflight_config_errors(&multi_path, |_| None).expect_err("multi fail");
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        let joined = errors.join("\n");
+        assert!(joined.contains("MISSING_PRIMARY"), "{joined}");
+        assert!(joined.contains("MISSING_ALPHA"), "{joined}");
+        assert!(joined.contains("model_dir"), "{joined}");
+        assert!(joined.contains("tokenizer_dir"), "{joined}");
+    }
+
+    #[test]
+    fn cli_flag_parsing_recognizes_check_config_variants() {
+        let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            super::parse_check_config_args(&args(&["--config", "a.json"])),
+            Ok(None)
+        );
+        assert_eq!(
+            super::parse_check_config_args(&args(&["--check-config", "--config", "a.json"])),
+            Ok(Some(PathBuf::from("a.json")))
+        );
+        assert_eq!(
+            super::parse_check_config_args(&args(&["--config", "a.json", "--check-config"])),
+            Ok(Some(PathBuf::from("a.json")))
+        );
+        assert_eq!(
+            super::parse_check_config_args(&args(&["--check-config", "a.json"])),
+            Ok(Some(PathBuf::from("a.json")))
+        );
+        assert_eq!(
+            super::parse_check_config_args(&args(&[
+                "serve",
+                "--config",
+                "a.json",
+                "--check-config"
+            ])),
+            Ok(Some(PathBuf::from("a.json")))
+        );
+        for bad in [
+            args(&["--check-config"]),
+            args(&["--check-config", "--config"]),
+            args(&["--check-config", "--check-config", "a.json"]),
+            args(&["--check-config", "--unknown", "a.json"]),
+        ] {
+            assert!(
+                super::parse_check_config_args(&bad).is_err(),
+                "expected usage error for {bad:?}"
+            );
+        }
     }
 }

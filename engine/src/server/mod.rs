@@ -31,6 +31,7 @@ mod model_serve;
 mod pieces;
 mod reply;
 mod reqlog;
+mod responses;
 mod route_trace;
 mod router;
 pub(crate) mod run;
@@ -44,5 +45,8 @@ mod tokenize;
 mod validate;
 mod wire;
 
-pub use config::StartupError;
+pub use config::{
+    PreflightEngineSummary, PreflightSummary, StartupError, parse_check_config_args,
+    preflight_config, preflight_config_errors,
+};
 pub use run::run_cli;

@@ -86,6 +86,11 @@ fn purge_kv_caches(_config: &Config) -> Result<(), StartupError> {
 /// leading `serve` is stripped, so `enginesrv serve --config <path>` and
 /// `enginesrv --config <path>` are the same invocation.
 pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
+    if let Some(path) = super::config::parse_check_config_args(args)? {
+        let summary = super::config::preflight_config(&path, |name| std::env::var(name).ok())?;
+        println!("{}", summary.format_summary());
+        return Ok(());
+    }
     if let Some(action) = crate::capability::cli::parse(args) {
         return action
             .and_then(|action| crate::capability::cli::run(&action))

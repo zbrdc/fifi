@@ -1,7 +1,7 @@
 //! The router: the routes of the first server and the authentication layer.
 //!
 //! Routes: `GET /health`, `GET /ready`, `GET /metrics`, `GET /v1/models`, `POST /v1/chat/completions`,
-//! `POST /v1/completions`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, and the server
+//! `POST /v1/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, and the server
 //! extensions `POST /v1/token/encode`, `POST /v1/token/decode`, `POST /v1/apply-template`, and
 //! `GET /v1/recent-requests` (the GUI's live speed panel) and `GET /v1/sampler-trace` (one
 //! reply's armed sampler-trace packet; see `sampler_trace.rs`) and `GET /v1/route-trace` (the
@@ -17,6 +17,7 @@ use super::chat::chat;
 use super::completions::completions;
 use super::error::ServerError;
 use super::metrics::get_metrics;
+use super::responses::responses;
 use super::route_trace::get_route_trace;
 use super::sampler_trace::get_sampler_trace;
 use super::state::AppState;
@@ -45,6 +46,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route("/v1/route-trace", get(get_route_trace))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completions))
+        .route("/v1/responses", post(responses))
         .route("/v1/token/encode", post(encode))
         .route("/v1/token/decode", post(decode))
         .route("/v1/apply-template", post(apply_template))
