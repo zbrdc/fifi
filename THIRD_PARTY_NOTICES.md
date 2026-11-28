@@ -70,11 +70,16 @@ SOFTWARE.
   `engine/src/family/qwen/qwen36/cuda/native_device_rig.rs` call it too;
   and `scale_min_k4` in `engine/src/kernels/cuda/native/resident/k4_scales.cuh` re-expresses
   it in two forms, for bytes in memory and for a block head held in registers; the device
-  dequant tests compare the kernels with the host's statement. The Q8_1
-  quantization rule (`d = amax / 127`, `q = amax == 0 ? 0 : round(x / d)`) in
-  `engine/src/kernels/cuda/native/resident/add_rmsnorm_q8.cu:95` and
-  `engine/src/kernels/cuda/native/resident/swiglu_q8.cu:65` is from `quantize_q8_1` in the
-  vendored `engine/vendor/ggml-cuda-mmq/src/ggml-cuda/quantize.cu:92`.
+  dequant tests compare the kernels with the host's statement. The Q8_1 block
+  rule (`d = amax / 127`, `q = amax == 0 ? 0 : round(x / d)`, `s` the sum of the inputs in the
+  warp's fixed order) is the engine's own statement in
+  `engine/src/kernels/cuda/native/resident/q8_1_store.cuh`, from `quantize_q8_1` in the vendored
+  `engine/vendor/ggml-cuda-mmq/src/ggml-cuda/quantize.cu:92`: the fused producers
+  (`add_rmsnorm_q8.cu`, `swiglu_q8.cu`, `block_ops.cu`) and the row quantizer (`quantize_q8_1.cu`)
+  call it, in IEEE arithmetic. The vendored row entry `quantize_row_q8_1_cuda` has no caller since
+  2026-11-28; the vendored MMQ packing entries (`quantize_mmq_q8_1_cuda_policy` and its scatter
+  twin), under `-use_fast_math`, still run for the prefill's MMQ GEMM activations through
+  `engine/src/kernels/cuda/native/prefill/mmq_quant.cu`, in the `block_q8_1_mmq` layout.
 - Not derived: `dequant_256` in `engine/vendor/xavier-qwen/src/repack.cu:140` repeats no ggml Q4_K or Q6_K value logic. Its Q5_K branch calls `dequant_q5k`, listed above, and its other branches widen F32 and F16 values directly.
 
 ## ggml-cuda-mmq (llama.cpp CUDA MMQ and MMVQ kernels)

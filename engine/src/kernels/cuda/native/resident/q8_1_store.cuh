@@ -1,7 +1,8 @@
-/* The block_q8_1 writer shared by the fused producers (add_rmsnorm_q8, swiglu_q8, block_ops):
- * one warp quantizes one 32-value block with the vendored quantize_q8_1 rule, in IEEE
- * arithmetic: d = amax / 127, q = roundf(x / d) (0 when amax is 0), s the warp sum of the
- * inputs. Lane `threadIdx.x % 32` holds element `lane` of the block; a value past the live
+/* The block_q8_1 writer shared by the fused producers (add_rmsnorm_q8, swiglu_q8, block_ops) and
+ * the row quantizer (quantize_q8_1.cu): one warp quantizes one 32-value block with the engine's
+ * Q8_1 block rule, from ggml's quantize_q8_1 (THIRD_PARTY_NOTICES.md), in IEEE arithmetic: d =
+ * amax / 127, q = roundf(x / d) (0 when amax is 0), s the warp sum of the inputs. Lane
+ * `threadIdx.x % 32` holds element `lane` of the block; a value past the live
  * width is passed as 0 so the padding blocks come out as zeros. The header includes
  * quant_blocks.h, which defines block_q8_1, so the include order is free. */
 #ifndef INFERENCE_CUDA_RESIDENT_Q8_1_STORE_CUH

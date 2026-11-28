@@ -588,8 +588,9 @@ fn build_mmq_glue(archs: &[String], arch_header: &std::path::Path) {
 
 /// Builds the vendored MMQ objects: `-use_fast_math --extended-lambda` like the llama.cpp oracle,
 /// warnings tolerated, no cuBLAS. The archive is compiled after `inference_cuda_native` and the MMQ
-/// glue, so the glue that calls `fifi_mmvq_launch`/`quantize_row_q8_1_cuda`/`mul_mat_q_case`
-/// resolves against it. `__CUDA_ARCH_LIST__` rides in the generated header of [`arch_list_header`].
+/// glue, so the glue's calls (`fifi_mmvq_launch`, `mul_mat_q_case`,
+/// `quantize_mmq_q8_1_cuda_policy`) resolve against it. `__CUDA_ARCH_LIST__` rides in the generated
+/// header of [`arch_list_header`].
 fn build_mmq_vendor(archs: &[String], arch_header: &std::path::Path) {
     let mut vendor = cc::Build::new();
     vendor

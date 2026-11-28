@@ -1,7 +1,7 @@
 /*
- * Launch entry of the vendored quantize_row_q8_1: one kernel that turns f32 activation rows into
- * block_q8_1 (d = amax/127, codes, s = the raw f32 sum of the inputs), in the MATRIX_ROW_PADDING
- * (512) layout MMVQ reads. Launch-only, like the other resident headers: nothing here allocates,
+ * Launch entry of the engine's quantize of f32 activation rows into block_q8_1 (d = amax/127,
+ * codes, s = the raw f32 sum of the inputs), in the MATRIX_ROW_PADDING (512) layout MMVQ reads.
+ * Launch-only, like the other resident headers: nothing here allocates,
  * copies or synchronizes; a fault in queued work surfaces at the next synchronize. Per-kernel
  * header of the layout in kernels/cuda/resident/mod.rs; abi_resident.h stays closed.
  */

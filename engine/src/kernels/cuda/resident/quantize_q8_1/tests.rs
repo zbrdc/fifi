@@ -1,25 +1,21 @@
 //! Tests (3090) of `quantize_q8_1` (seam 1: the Rust wrapper against the C entry against the
-//! vendored `quantize_q8_1` kernel). Device tests assume `--test-threads=1`.
+//! engine's kernel). Device tests assume `--test-threads=1`.
 //!
-//! The vendored objects are built with `-use_fast_math`: the f32 scale `d = amax/127` is computed
-//! with the approximate division (up to 3 ulp from the IEEE value) and codes can differ at
-//! rounding boundaries, and the half rounding happens on that value. The device test therefore
-//! asserts INVARIANTS, not bytes:
-//! - `|q*d - x| <= d/2 + eps` with `eps = 0.07*|d| + 1e-30`: `d/2` is the roundf bound; `eps`
-//!   covers 3 f32 ulp of approximate division scaled by |q| <= 127 and the one half-ulp of
-//!   storing `d` as a half (127 * 2^-11 ~ 0.062 |d|);
-//! - every `q` in [-127, 127];
-//! - the stored half `d` within 1 half-ulp of the IEEE `amax/127` rounded to a half;
-//! - the stored half `s` within 1 half-ulp of the f32 butterfly reference (xor offsets
-//!   16, 8, 4, 2, 1; the kernel's fixed warp_reduce_sum order);
-//! - the padded tail of every row is exactly zero (the kernel writes it: xi = 0 gives d = 0,
-//!   q = 0, s = 0), all-zero blocks are exactly zero, and nothing beyond `q8_1_bytes` is
-//!   written (canaries);
+//! The kernel is built with the compiler's default arithmetic, so it is the host model of the
+//! rule, operation for operation: `reference_block` restates it (the fold for the scale, the IEEE
+//! division, a half away from zero in `round`, the warp's fixed order for the sum in xor offsets
+//! 16, 8, 4, 2, 1, and the two half roundings through an exact widening). The device test asserts
+//! the BYTES of every block against it:
+//! - the padded tail of every row is exactly zero (the kernel writes it: a value past the live
+//!   width is read as 0, which gives d = 0, q = 0, s = 0), all-zero blocks are exactly zero, and
+//!   nothing beyond `q8_1_bytes` is written (canaries);
+//! - a column of denormals is asserted too: its half scale and half sum both round to zero, so
+//!   its codes are inert whatever they are.
 //!
-//! and it REPORTS the share of bit-equal blocks against the IEEE host reference (precedent:
-//! the 0049 quantizer sub-check measured 67 percent bit equal, at most 3 ulp). A denormal-only
-//! column may be flushed to zero by `-ftz` (a legal fast-math outcome): the test accepts the
-//! flushed result or the invariants, and reports which it saw.
+//! Until 2026-11-28 the entry launched the vendored kernel, built with `-use_fast_math`: its f32
+//! scale was up to 3 ulp from the IEEE value and its codes could differ at rounding boundaries,
+//! and this test asserted invariants with a slack of 0.07 of the scale (the 0049 quantizer
+//! sub-check had measured 67 percent bit equal, at most 3 ulp).
 
 use super::{MAX_ROWS, QuantizeCall, q8_1_bytes, quantize_needs};
 use crate::EngError;
@@ -99,8 +95,10 @@ fn parse_block(bytes: &[u8]) -> (f32, f32, [i8; 32]) {
 }
 
 #[test]
-#[ignore = "requires an admitted CUDA device"]
 fn chunked_rows_match_single_row_and_reject_cross_chunk_overlap() {
+    if !testkit::device_present("chunked_rows_match_single_row_and_reject_cross_chunk_overlap") {
+        return;
+    }
     let ctx = CudaContext::new().unwrap();
     let stream = ctx.stream().unwrap();
     let k = 288;
@@ -178,10 +176,6 @@ fn chunked_rows_match_single_row_and_reject_cross_chunk_overlap() {
     ctx.ensure_usable().unwrap();
 }
 
-fn half_codes_away(stored: f32, reference: f32) -> u16 {
-    testkit::f64_to_f16_bits(stored as f64).abs_diff(testkit::f64_to_f16_bits(reference as f64))
-}
-
 #[test]
 fn q8_1_bytes_is_pure_and_exact() {
     assert_eq!(q8_1_bytes(512, 1), Some(16 * 36));
@@ -245,71 +239,24 @@ fn quantize_q8_1_matches_the_host_reference() {
         assert_eq!(*byte, 0xAA, "canary {i} beyond the output was written");
     }
     let blocks_per_row = q8_1_bytes(K, 1).expect("size") / 36;
-    let mut bit_equal = 0usize;
-    let mut total = 0usize;
-    let mut flushed_columns = 0usize;
     for (col, column) in columns.iter().enumerate() {
-        let denormal_column =
-            !column.iter().all(|v| *v == 0.0) && column.iter().all(|v| v.abs() < 1e-38);
         for b in 0..blocks_per_row {
             let live = K.min((b + 1) * 32).saturating_sub(b * 32);
             let block_values: Vec<f32> = (0..32)
                 .map(|i| if i < live { column[b * 32 + i] } else { 0.0 })
                 .collect();
-            let (ref_d, ref_s, ref_qs) = reference_block(&block_values);
             let (d, s, qs) = parse_block(&bytes[(col * blocks_per_row + b) * 36..]);
-            let (ref_df, ref_sf) = (testkit::f16_to_f32(ref_d), testkit::f16_to_f32(ref_s));
-            total += 1;
-            if testkit::f64_to_f16_bits(d as f64) == ref_d
-                && testkit::f64_to_f16_bits(s as f64) == ref_s
-                && qs == ref_qs
-            {
-                bit_equal += 1;
-            }
-            if block_values.iter().all(|v| *v == 0.0) {
-                assert_eq!(
-                    (d, s, qs),
-                    (0.0, 0.0, [0i8; 32]),
-                    "all-zero block {b} of column {col}"
-                );
-                continue;
-            }
-            if denormal_column {
-                let flushed = d == 0.0 && s == 0.0 && qs == [0i8; 32];
-                assert!(
-                    flushed || (half_codes_away(d, ref_df) <= 1 && half_codes_away(s, ref_sf) <= 1),
-                    "denormal block {b}: d={d} s={s} against {ref_df} {ref_sf}"
-                );
-                if flushed {
-                    flushed_columns += 1;
-                }
-                continue;
-            }
-            assert!(
-                half_codes_away(d, ref_df) <= 1,
-                "d {d} vs {ref_df} in block {b}"
+            assert_eq!(
+                (
+                    testkit::f64_to_f16_bits(d as f64),
+                    testkit::f64_to_f16_bits(s as f64),
+                    qs
+                ),
+                reference_block(&block_values),
+                "column {col}, block {b}"
             );
-            assert!(
-                half_codes_away(s, ref_sf) <= 1,
-                "s {s} vs {ref_sf} in block {b}"
-            );
-            let eps = 0.07 * d.abs() + 1e-30;
-            for i in 0..32 {
-                assert!((-127..=127).contains(&qs[i]), "q {} out of range", qs[i]);
-                let input = block_values[i];
-                assert!(
-                    (qs[i] as f32 * d - input).abs() <= d / 2.0 + eps,
-                    "col {col} block {b} i {i}: |{} - {input}| > {}/2 + {eps}",
-                    qs[i] as f32 * d,
-                    d
-                );
-            }
         }
     }
-    println!(
-        "quantize bit-equal blocks: {bit_equal}/{total} ({:.1} percent); denormal flushed blocks: {flushed_columns}",
-        100.0 * bit_equal as f64 / total as f64
-    );
 }
 
 #[derive(Clone, Copy)]
