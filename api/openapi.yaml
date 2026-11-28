@@ -3312,7 +3312,7 @@ paths:
       parameters:
         - name: q
           in: query
-          required: true
+          required: false
           schema:
             type: string
         - name: gguf
@@ -3325,6 +3325,11 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [downloads, likes, lastModified, trendingScore]
         - name: limit
           in: query
           schema:
@@ -3358,6 +3363,10 @@ paths:
                         pipeline_tag:
                           type: string
                           nullable: true
+                        tags:
+                          type: array
+                          items:
+                            type: string
                         gated:
                           type: boolean
         "400":
@@ -3383,6 +3392,10 @@ paths:
                 properties:
                   hub_dir:
                     type: string
+                  free_bytes:
+                    type: integer
+                    nullable: true
+                    description: Free bytes available on the cache volume, or null when unavailable.
                   models:
                     type: array
                     items:
@@ -3533,6 +3546,15 @@ paths:
                 revision:
                   type: string
                   default: main
+                files:
+                  type: array
+                  minItems: 1
+                  description: >-
+                    Optional relative file paths (for example one GGUF quant's shards) to fetch
+                    alongside the revision's non-weight config and tokenizer files. Omit to
+                    download the full revision.
+                  items:
+                    type: string
       responses:
         "202":
           description: The job was registered; poll GET /v1/hf/downloads.

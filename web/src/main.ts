@@ -13,7 +13,7 @@ import {
   telemetryStripFacts,
   type LiveSnapshot,
 } from "./live-store";
-import { MonitorView } from "./monitor";
+import { MonitorView, type MonitorTab } from "./monitor";
 import { ModelsView } from "./models";
 import { noticeList } from "./notices";
 import { chatMarkdown, chatMatchesQuery } from "./history";
@@ -601,7 +601,7 @@ function main(): void {
   };
   const modelsView = new ModelsView(views.models);
 
-  function showView(name: ViewName, monitorTab?: "overview" | "routing"): void {
+  function showView(name: ViewName, monitorTab?: MonitorTab): void {
     currentView = name;
     for (const [key, section] of Object.entries(views) as Array<[ViewName, HTMLElement]>) {
       section.hidden = key !== name;
@@ -629,6 +629,14 @@ function main(): void {
     // Preserve #internals bookmarks by routing directly to Monitor's MoE routing sub-tab.
     if (hash === "internals" || hash === "monitor/routing") {
       showView("monitor", "routing");
+      return;
+    }
+    if (hash === "monitor/requests") {
+      showView("monitor", "requests");
+      return;
+    }
+    if (hash === "monitor/events") {
+      showView("monitor", "events");
       return;
     }
     if (hash === "monitor") {

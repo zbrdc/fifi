@@ -740,8 +740,11 @@ export interface HubSearchRow {
   downloads: number;
   last_modified?: string | null;
   pipeline_tag?: string | null;
+  tags?: string[];
   gated: boolean;
 }
+
+export type HubSearchSort = "downloads" | "likes" | "lastModified" | "trendingScore";
 
 export interface HubCacheRef {
   name: string;
@@ -780,6 +783,7 @@ export interface HubCacheModel {
 
 export interface HubCache {
   hub_dir: string;
+  free_bytes?: number | null;
   models: HubCacheModel[];
 }
 
@@ -807,12 +811,14 @@ export function listEngines(signal?: AbortSignal): Promise<EngineList> {
 
 export function searchHubModels(
   q: string,
-  opts: { gguf?: boolean; exl3?: boolean; limit?: number },
+  opts: { gguf?: boolean; exl3?: boolean; sort?: HubSearchSort | ""; limit?: number },
   signal?: AbortSignal
 ): Promise<{ results: HubSearchRow[] }> {
-  const params = new URLSearchParams({ q });
+  const params = new URLSearchParams();
+  if (q.trim() !== "") params.set("q", q);
   if (opts.gguf === true) params.set("gguf", "true");
   if (opts.exl3 === true) params.set("exl3", "true");
+  if (opts.sort !== undefined && opts.sort !== "") params.set("sort", opts.sort);
   if (opts.limit !== undefined) params.set("limit", String(opts.limit));
   return getJson<{ results: HubSearchRow[] }>(`/v1/hf/search?${params}`, true, signal);
 }
@@ -840,10 +846,14 @@ export function listHubDownloads(
 }
 
 export function startHubDownload(
-  repo: string, revision?: string
+  repo: string,
+  revision?: string,
+  files?: string[]
 ): Promise<{ id: number; repo: string; revision: string }> {
-  return sendJson("POST", "/v1/hf/downloads",
-    revision === undefined ? { repo } : { repo, revision });
+  const payload: { repo: string; revision?: string; files?: string[] } = { repo };
+  if (revision !== undefined) payload.revision = revision;
+  if (files !== undefined && files.length > 0) payload.files = files;
+  return sendJson("POST", "/v1/hf/downloads", payload);
 }
 
 export function cancelHubDownload(

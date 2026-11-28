@@ -651,15 +651,10 @@ impl HfHub {
         query: &str,
         gguf: bool,
         exl3: bool,
+        sort: Option<&str>,
         limit: u32,
     ) -> Result<Vec<serde_json::Value>, String> {
-        let mut path = format!("/api/models?search={}&limit={limit}", urlencode(query));
-        if gguf {
-            path.push_str("&filter=gguf");
-        }
-        if exl3 {
-            path.push_str("&filter=exl3");
-        }
+        let path = build_search_path(query, gguf, exl3, sort, limit);
         let found = self.api_get(&path)?;
         let rows = found
             .as_array()
@@ -667,12 +662,24 @@ impl HfHub {
         Ok(rows
             .iter()
             .map(|row| {
+                let tags: Vec<&str> = row
+                    .get("tags")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .filter(|t| is_useful_search_tag(t))
+                            .take(8)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 serde_json::json!({
                     "id": row["id"],
                     "likes": row.get("likes").and_then(|v| v.as_u64()).unwrap_or(0),
                     "downloads": row.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0),
                     "last_modified": row.get("lastModified").filter(|v| !v.is_null()),
                     "pipeline_tag": row.get("pipelineTag").filter(|v| !v.is_null()),
+                    "tags": tags,
                     // The hub reports `false`, `"auto"`, or `"manual"`;
                     // only a non-false value blocks an anonymous pull.
                     "gated": matches!(
@@ -774,8 +781,13 @@ impl HfHub {
     /// family each complete snapshot would start as.
     pub(crate) fn cache(&self, supervised: bool) -> serde_json::Value {
         let mut models: Vec<serde_json::Value> = Vec::new();
+        let free_bytes = self.free_bytes();
         let Ok(entries) = std::fs::read_dir(&self.hub_dir) else {
-            return serde_json::json!({ "hub_dir": self.hub_dir.display().to_string(), "models": models });
+            return serde_json::json!({
+                "hub_dir": self.hub_dir.display().to_string(),
+                "free_bytes": free_bytes,
+                "models": models,
+            });
         };
         let mut dirs: Vec<PathBuf> = entries
             .filter_map(|entry| entry.ok().map(|e| e.path()))
@@ -804,6 +816,7 @@ impl HfHub {
         }
         serde_json::json!({
             "hub_dir": self.hub_dir.display().to_string(),
+            "free_bytes": free_bytes,
             "models": models,
         })
     }
@@ -848,6 +861,29 @@ impl HfHub {
         self.start_download_selected(repo, revision, &|_| true)
     }
 
+    /// Like [`Self::start_download`], for one explicitly chosen set of weight files (for example
+    /// one GGUF quantization's shard set) plus the revision's non-weight support files (configs,
+    /// tokenizer, templates). Every requested path must appear in the revision.
+    pub(crate) fn start_download_files(
+        self: &Arc<Self>,
+        repo: &str,
+        revision: &str,
+        files: &[String],
+    ) -> Result<Arc<Job>, String> {
+        self.check_slots(repo, revision)?;
+        let mut tree = self.tree(repo, revision)?;
+        let present: std::collections::HashSet<&str> =
+            tree.files.iter().map(|f| f.path.as_str()).collect();
+        if let Some(missing) = files.iter().find(|p| !present.contains(p.as_str())) {
+            return Err(format!("{repo} does not contain file {missing}"));
+        }
+        let wanted: std::collections::HashSet<&str> = files.iter().map(String::as_str).collect();
+        tree.files.retain(|file| {
+            wanted.contains(file.path.as_str()) || is_non_weight_support_file(&file.path)
+        });
+        self.admit_download_tree(repo, revision, tree)
+    }
+
     /// Like [`Self::start_download`], for the files of the revision that `select` keeps: the files
     /// one serve loads, not the whole repo.
     pub(crate) fn start_download_selected(
@@ -859,6 +895,15 @@ impl HfHub {
         self.check_slots(repo, revision)?;
         let mut tree = self.tree(repo, revision)?;
         tree.files.retain(|file| select(file));
+        self.admit_download_tree(repo, revision, tree)
+    }
+
+    fn admit_download_tree(
+        self: &Arc<Self>,
+        repo: &str,
+        revision: &str,
+        tree: Tree,
+    ) -> Result<Arc<Job>, String> {
         if tree.files.is_empty() {
             return Err(format!("{repo} has no file that matches"));
         }
@@ -1741,20 +1786,88 @@ fn urlencode_path(path: &str) -> String {
     path.split('/').map(urlencode).collect::<Vec<_>>().join("/")
 }
 
+/// Accepted Hugging Face model search sort orders.
+fn parse_search_sort(sort: Option<&str>) -> Result<Option<&'static str>, String> {
+    match sort.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some("downloads") => Ok(Some("downloads")),
+        Some("likes") => Ok(Some("likes")),
+        Some("lastModified") => Ok(Some("lastModified")),
+        Some("trendingScore") => Ok(Some("trendingScore")),
+        Some(other) => Err(format!(
+            "unsupported sort {other:?}: use downloads, likes, lastModified, or trendingScore"
+        )),
+    }
+}
+
+fn build_search_path(
+    query: &str,
+    gguf: bool,
+    exl3: bool,
+    sort: Option<&str>,
+    limit: u32,
+) -> String {
+    let mut path = format!("/api/models?limit={limit}");
+    if !query.is_empty() {
+        path.push_str("&search=");
+        path.push_str(&urlencode(query));
+    }
+    if gguf {
+        path.push_str("&filter=gguf");
+    }
+    if exl3 {
+        path.push_str("&filter=exl3");
+    }
+    if let Some(sort) = sort {
+        path.push_str("&sort=");
+        path.push_str(sort);
+        path.push_str("&direction=-1");
+    }
+    path
+}
+
+fn is_useful_search_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 32
+        && !tag.contains(':')
+        && !matches!(
+            tag,
+            "endpoints_compatible"
+                | "autotrain_compatible"
+                | "text-generation-inference"
+                | "custom_code"
+                | "en"
+        )
+}
+
+/// Non-weight revision files (config, tokenizer, templates, cards) that always accompany a
+/// selected weight variant so the resulting cached snapshot is immediately servable.
+fn is_non_weight_support_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    !lower.ends_with(".gguf")
+        && !lower.ends_with(".safetensors")
+        && !lower.ends_with(".bin")
+        && !lower.ends_with(".pt")
+        && !lower.ends_with(".pth")
+        && !lower.ends_with(".onnx")
+        && !lower.ends_with(".exl3")
+}
+
 /// GET /v1/hf/search — the hub's model search, relayed.
 pub(crate) async fn search(
     State(state): State<Arc<AppState>>,
     Query(params): Query<SearchParams>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let query = params.q.trim().to_string();
-    if query.is_empty() {
-        return Err(EngError::BadRequest("q is required".into()).into());
+    let query = params.q.unwrap_or_default().trim().to_string();
+    let sort = parse_search_sort(params.sort.as_deref()).map_err(EngError::BadRequest)?;
+    if query.is_empty() && !params.gguf && !params.exl3 && sort.is_none() {
+        return Err(EngError::BadRequest("q or a filter is required".into()).into());
     }
     let limit = params.limit.unwrap_or(20).min(50);
     let hub = Arc::clone(state.hf());
     let gguf = params.gguf;
     let exl3 = params.exl3;
-    let rows = tokio::task::spawn_blocking(move || hub.search(&query, gguf, exl3, limit))
+    let rows = tokio::task::spawn_blocking(move || hub.search(&query, gguf, exl3, sort, limit))
         .await
         .map_err(|error| EngError::BadRequest(format!("search task failed: {error}")))?
         .map_err(EngError::BadRequest)?;
@@ -1763,11 +1876,12 @@ pub(crate) async fn search(
 
 #[derive(Deserialize)]
 pub(crate) struct SearchParams {
-    q: String,
+    q: Option<String>,
     #[serde(default)]
     gguf: bool,
     #[serde(default)]
     exl3: bool,
+    sort: Option<String>,
     limit: Option<u32>,
 }
 
@@ -1853,13 +1967,27 @@ pub(crate) async fn start_download(
         ))
         .into());
     }
+    if let Some(files) = &body.files {
+        if files.is_empty() {
+            return Err(
+                EngError::BadRequest("files must list at least one file path".into()).into(),
+            );
+        }
+        if let Some(bad) = files.iter().find(|path| !safe_rel_path(path)) {
+            return Err(EngError::BadRequest(format!("unsafe file path: {bad}")).into());
+        }
+    }
     let hub = Arc::clone(state.hf());
     let repo = body.repo.clone();
     let wanted = revision.clone();
-    let job = tokio::task::spawn_blocking(move || hub.start_download(&repo, &wanted))
-        .await
-        .map_err(|_| EngError::BadRequest("the download did not start".into()))?
-        .map_err(EngError::BadRequest)?;
+    let selected = body.files;
+    let job = tokio::task::spawn_blocking(move || match selected {
+        Some(files) => hub.start_download_files(&repo, &wanted, &files),
+        None => hub.start_download(&repo, &wanted),
+    })
+    .await
+    .map_err(|_| EngError::BadRequest("the download did not start".into()))?
+    .map_err(EngError::BadRequest)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({
@@ -1874,6 +2002,8 @@ pub(crate) async fn start_download(
 pub(crate) struct DownloadRequest {
     repo: String,
     revision: Option<String>,
+    #[serde(default)]
+    files: Option<Vec<String>>,
 }
 
 /// DELETE /v1/hf/downloads/{id} — ask a job to stop.
@@ -2058,5 +2188,60 @@ mod tests {
         let missing = dir.path().join("not").join("created").join("yet");
         let free = free_disk_bytes(&missing).expect("a statvfs answer");
         assert!(free > 0);
+    }
+
+    #[test]
+    fn search_sort_and_path_builder_enforce_allowlist() {
+        assert_eq!(parse_search_sort(None).unwrap(), None);
+        assert_eq!(parse_search_sort(Some("  ")).unwrap(), None);
+        assert_eq!(
+            parse_search_sort(Some("downloads")).unwrap(),
+            Some("downloads")
+        );
+        assert_eq!(
+            parse_search_sort(Some("trendingScore")).unwrap(),
+            Some("trendingScore")
+        );
+        assert!(parse_search_sort(Some("arbitrary")).is_err());
+
+        assert_eq!(
+            build_search_path("qwen 3.6", true, false, Some("downloads"), 25),
+            "/api/models?limit=25&search=qwen%203.6&filter=gguf&sort=downloads&direction=-1"
+        );
+        assert_eq!(
+            build_search_path("", true, false, Some("trendingScore"), 20),
+            "/api/models?limit=20&filter=gguf&sort=trendingScore&direction=-1"
+        );
+    }
+
+    #[test]
+    fn non_weight_support_files_keep_configs_and_skip_weights() {
+        for keep in [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "README.md",
+        ] {
+            assert!(is_non_weight_support_file(keep), "{keep}");
+        }
+        for skip in [
+            "model-Q4_K_M.gguf",
+            "model-00001.safetensors",
+            "pytorch_model.bin",
+        ] {
+            assert!(!is_non_weight_support_file(skip), "{skip}");
+        }
+    }
+
+    #[test]
+    fn cache_listing_includes_free_bytes_from_volume() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = HfHub::new(
+            "http://127.0.0.1:1".to_string(),
+            dir.path().to_path_buf(),
+            None,
+        );
+        let listed = hub.cache(false);
+        assert!(listed["free_bytes"].as_u64().is_some_and(|b| b > 0));
     }
 }

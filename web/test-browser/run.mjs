@@ -70,15 +70,15 @@ const stub = (url) => {
   if (url.includes("/v1/telemetry")) return { body: { gpus: [{ index: 0, name: "Test GPU", util_percent: 42, mem_used_bytes: 1073741824, mem_total_bytes: 8589934592, temp_c: 50, power_w: 100 }], source: "nvidia-smi", error: null } };
   if (url.includes("/v1/recent-requests")) return { body: { requests: [ROW], active: [ACTIVE] } };
   if (url.includes("/v1/engines")) return { body: { engines: [] } };
-  if (url.includes("/v1/hf/cache")) return { body: { hub_dir: "/demo/cache", models: [] } };
+  if (url.includes("/v1/hf/cache")) return { body: { hub_dir: "/demo/cache", free_bytes: 50 * 2 ** 30, models: [] } };
   if (url.includes("/v1/hf/downloads")) return { body: { downloads: [
     { id: 1, repo: "org/finished", revision: "main", state: "done" },
     { id: 2, repo: "org/active", revision: "main", state: "downloading" },
   ] } };
   if (url.includes("/v1/hf/search")) return { body: { results: URL.parse(url)?.searchParams.get("gguf") === "true"
     ? [
-      { id: "org/model-gguf", likes: 8, downloads: 12, gated: true, pipeline_tag: "text-generation" },
-      { id: "org/open-gguf", likes: 4, downloads: 9, gated: false },
+      { id: "org/model-gguf", likes: 8, downloads: 12, gated: true, pipeline_tag: "text-generation", tags: ["gguf", "qwen3"] },
+      { id: "org/open-gguf", likes: 4, downloads: 9, gated: false, tags: ["gguf"] },
     ] : [] } };
   if (url.includes("/v1/hf/tree")) return { body: {
     revision: "main", commit: "a".repeat(40), total_bytes: 10 * 2 ** 30,
@@ -207,11 +207,11 @@ try {
   check("large paste chip", await evaluate("document.querySelectorAll('.paste-chip').length === 1"));
   check("textarea not flooded", await evaluate("document.querySelector('#composer-input').value === ''"));
 
-  // Monitor: hero band, active lanes, rates, GPU, detail drawer.
+  // Monitor: 4-col KPI grid, active lanes, structured engines, tabbed Requests & Rates, Events, MoE routing.
   await evaluate("location.hash = '#monitor'; true");
-  await waitFor(() => evaluate("!!document.querySelector('.monitor-hero')"), "hero band");
-  check("hero band shows in-flight count and GPU load", await evaluate(`(() => {
-    const hero = document.querySelector(".monitor-hero").textContent;
+  await waitFor(() => evaluate("!!document.querySelector('.monitor-kpi-grid')"), "monitor KPI grid");
+  check("KPI grid shows in-flight count, waiting, and GPU load", await evaluate(`(() => {
+    const hero = document.querySelector(".monitor-kpi-grid").textContent;
     return hero.includes("in flight") && hero.includes("waiting") && hero.includes("GPU load");
   })()`));
   const liveLane = await waitFor(async () => {
@@ -222,46 +222,41 @@ try {
     return t && t.includes("decode") ? t : null;
   }, "active board lane");
   check("active board lane shows phase, session and context use", liveLane.includes("decode") && liveLane.includes("web-live") && liveLane.includes("%"));
-  const mtext = await waitFor(async () => {
-    const t = await evaluate("document.querySelector('#view-monitor').textContent");
-    return t.includes("Session · web-test") ? t : null;
-  }, "rates card with session group");
-  check("rates groups render", mtext.includes("Session · web-test"), mtext.slice(0, 200));
-  check("GPU table renders", mtext.includes("Test GPU"));
-  check("engine expert placement renders reported tiers",
-    mtext.includes("Disk streaming · VRAM bank 1 KiB · Pinned RAM store 0 B · Disk backing 8.0 GiB · 8 slots/layer"));
-  check("engine scheduler separates live depth from cumulative counters",
-    mtext.includes("Scheduler now: 1 live · 1 queued · max window 4")
-    && mtext.includes("Since start: 9 admitted · 42 windows · 6 pooled sessions reused"));
 
-  await waitFor(() => evaluate("document.querySelector('.log-tail')?.scrollTop > 0"), "event tail follows newest");
-  check("event tail starts at the bottom", await evaluate(`(() => {
-    const tail = document.querySelector(".log-tail");
-    return tail.scrollTop + tail.clientHeight >= tail.scrollHeight - 4;
-  })()`));
-  const eventCount = await evaluate(`(() => {
+  const overviewText = await evaluate("document.querySelector('#view-monitor').textContent");
+  check("GPU card renders on Overview", overviewText.includes("Test GPU"));
+  check("engine expert placement renders reported tiers",
+    overviewText.includes("Disk streaming · VRAM bank 1 KiB · Pinned RAM store 0 B · Disk backing 8.0 GiB · 8 slots/layer"));
+  check("engine scheduler separates live depth from cumulative counters",
+    overviewText.includes("Scheduler now")
+    && overviewText.includes("1 live · 1 queued · max window 4")
+    && overviewText.includes("Since start")
+    && overviewText.includes("9 admitted · 42 windows · 6 pooled sessions reused"));
+
+  await evaluate(`(() => {
     const details = document.querySelector("details.engine-settings");
     if (details) details.open = true;
-    const tail = document.querySelector(".log-tail");
-    tail.scrollTop = 40;
-    tail.focus({ preventScroll: true });
     document.querySelector(".monitor-refresh").click();
-    return tail.childElementCount;
+    return true;
   })()`);
-  await waitFor(() => evaluate(`document.querySelector(".log-tail")?.childElementCount > ${eventCount}`), "new events after refresh");
-  check("event tail preserves reading position and keyboard focus", await evaluate(`(() => {
-    const tail = document.querySelector(".log-tail");
-    return tail.scrollTop === 40 && document.activeElement === tail;
-  })()`));
+  await waitFor(() => evaluate("document.querySelector('.monitor-kpi-grid')?.textContent.includes('25%')"), "second host sample");
   check("monitor preserves expanded engine settings across refresh", await evaluate(
     "document.querySelector('details.engine-settings')?.open === true"
   ));
   check("host CPU and process disk rates render after the next sample", await evaluate(`(() => {
-    const hero = document.querySelector(".monitor-hero").textContent;
-    return hero.includes("25%Host CPU") && hero.includes("↓ ") && hero.includes("/s · ↑ 0 B/sProcess disk");
+    const hero = document.querySelector(".monitor-kpi-grid").textContent;
+    return hero.includes("Host CPU") && hero.includes("25%") && hero.includes("Process disk ↓ ") && hero.includes("/s · ↑ 0 B/s");
   })()`));
 
-  await waitFor(() => evaluate("!!document.querySelector('.req-inspect')"), "request row");
+  // Switch to Monitor -> Requests & Rates tab
+  await evaluate(`document.querySelector('.monitor-tab[data-tab="requests"]').click(); true`);
+  await waitFor(() => evaluate("!!document.querySelector('.spark-grid') && !!document.querySelector('.req-inspect')"), "requests tab");
+  check("labeled sparklines render for decode, prefill, and TTFT", await evaluate(`(() => {
+    const t = document.querySelector('.spark-grid').textContent;
+    return t.includes('Decode median') && t.includes('Prefill median') && t.includes('First token (TTFT)');
+  })()`));
+  await evaluate(`document.querySelector('button[data-rate-group="session"]').click(); true`);
+  check("rates switcher shows session group", await evaluate("document.querySelector('#view-monitor').textContent.includes('Session · web-test')"));
   check("recent requests table shows prompt, output, and prefill inline", await evaluate(`(() => {
     const row = document.querySelector('.req-inspect')?.closest('tr')?.textContent ?? '';
     return row.includes('100 (10 reused)') && row.includes('40 ms');
@@ -274,6 +269,31 @@ try {
   ));
   await evaluate("document.querySelector('#monitor-request-detail button').click(); true");
 
+  // Switch to Monitor -> Events tab
+  await evaluate(`document.querySelector('.monitor-tab[data-tab="events"]').click(); true`);
+  await waitFor(() => evaluate("document.querySelector('.log-tail')?.scrollTop > 0"), "event tail follows newest");
+  check("event tail starts at the bottom", await evaluate(`(() => {
+    const tail = document.querySelector(".log-tail");
+    return tail.scrollTop + tail.clientHeight >= tail.scrollHeight - 4;
+  })()`));
+  const eventCount = await evaluate(`(() => {
+    const tail = document.querySelector(".log-tail");
+    tail.scrollTop = 40;
+    tail.focus({ preventScroll: true });
+    document.querySelector(".monitor-refresh").click();
+    return tail.childElementCount;
+  })()`);
+  await waitFor(() => evaluate(`document.querySelector(".log-tail")?.childElementCount > ${eventCount}`), "new events after refresh");
+  check("event tail preserves reading position and keyboard focus", await evaluate(`(() => {
+    const tail = document.querySelector(".log-tail");
+    return tail.scrollTop === 40 && document.activeElement === tail;
+  })()`));
+  await evaluate(`document.querySelector('button[data-log-filter="downloads"]').click(); true`);
+  check("event category filter narrows to download lines", await evaluate(`(() => {
+    const lines = [...document.querySelectorAll(".log-tail .log-line")].map(el => el.textContent);
+    return lines.length > 0 && lines.every(l => l.includes("Download"));
+  })()`));
+
   // #internals redirects to Monitor's MoE routing tab and defaults to live mode.
   await evaluate('location.hash = "#internals"; true');
   await waitFor(() => evaluate("document.querySelector('.monitor-tab[data-tab=\"routing\"]')?.getAttribute('aria-selected') === 'true'"), "internals redirect");
@@ -282,13 +302,13 @@ try {
     return !!pane && pane.textContent.includes('Load recorded sample');
   })()`));
 
-  // Discovery: a search with no results can be retried with a format filter.
+  // Models: top capacity + engines + downloads band, Discover tab with sort/presets/single-quant download, Installed & Local tab.
   await evaluate('location.hash = "#models"; true');
   await waitFor(() => evaluate('!document.querySelector("#view-models").hidden'), "Models view");
-  await waitFor(() => evaluate('document.querySelector(".models-capacity").innerText.includes("7.0 GiB")'), "server capacity");
-  check("local status is visible without opening a disclosure", await evaluate(`(() => {
-    const headings = [...document.querySelectorAll(".models-local h2")];
-    return ["Server capacity", "Engines", "Local cache"].every(label =>
+  await waitFor(() => evaluate('document.querySelector(".models-capacity").innerText.includes("7.0 GiB") && document.querySelector(".models-capacity").innerText.includes("50.0 GiB")'), "server capacity with free SSD");
+  check("top status band shows capacity with real free SSD and running engines", await evaluate(`(() => {
+    const headings = [...document.querySelectorAll(".models-top-band h2")];
+    return ["Server capacity", "Running engines"].every(label =>
       headings.some(heading => heading.textContent === label && heading.getClientRects().length > 0));
   })()`));
   await waitFor(() => evaluate('!document.querySelector("#models-downloads").hidden && document.querySelector("#models-downloads").textContent.includes("1 active")'), "inline downloads section");
@@ -299,14 +319,14 @@ try {
     return !section.textContent.includes("org/finished") && section.textContent.includes("org/active");
   })()`));
   await evaluate(`(() => {
-    const form = document.querySelector('#view-models form');
+    const form = document.querySelector('#view-models form.models-search');
     form.querySelector("input").value = "test";
     form.requestSubmit();
     return true;
   })()`);
   await waitFor(() => evaluate('document.querySelector("#view-models").textContent.includes("No models match your search.")'), "empty search");
   await evaluate(`(() => {
-    const form = document.querySelector('#view-models form');
+    const form = document.querySelector('#view-models form.models-search');
     form.querySelector("select").value = "gguf";
     form.requestSubmit();
     return true;
@@ -323,12 +343,18 @@ try {
   })()`));
   await evaluate(`document.querySelector('button[aria-controls="models-fit-1"]').click(); true`);
   await waitFor(() => evaluate('document.querySelector("#view-models").textContent.includes("Recommended starting point")'), "quant recommendation");
-  check("model fit contrasts recommended GGUF with the full download", await evaluate(`(() => {
+  check("model fit contrasts recommended GGUF with direct single-quant download", await evaluate(`(() => {
     const view = document.querySelector("#view-models");
-    return view.textContent.includes("VRAM only")
-      && view.textContent.includes("SSD streaming candidate")
+    const hasQuantBtn = !!document.querySelector('button[aria-label="Download model-Q4_K_M for org/open-gguf"]');
+    return hasQuantBtn
+      && view.textContent.includes("VRAM only")
+      && view.textContent.includes("VRAM → RAM → SSD streaming candidate")
       && view.textContent.includes("Download full revision · 10.0 GiB")
       && [...view.querySelectorAll("a")].some(link => link.href.endsWith("/model-Q4_K_M.gguf"));
+  })()`));
+  await evaluate(`document.querySelector('button[data-models-tab="local"]').click(); true`);
+  check("Installed & Local tab exposes local path serve form and cache filter", await evaluate(`(() => {
+    return !!document.querySelector('.models-local-serve') && !!document.querySelector('.models-cache-toolbar');
   })()`));
 } catch (err) {
   check("browser run completed", false, String(err).slice(0, 300));

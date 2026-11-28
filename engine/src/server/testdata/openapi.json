@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "04659174c5e496ac70d79f6b1abf2640f30b2904ba7582b58b1c086930bf79b7",
+ "x-source-sha256": "574f6b79fab676bc1834162edd5c193b3f30be42cae6dccad762b3ddb884a1f8",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -4351,7 +4351,7 @@
      {
       "name": "q",
       "in": "query",
-      "required": true,
+      "required": false,
       "schema": {
        "type": "string"
       }
@@ -4370,6 +4370,19 @@
       "schema": {
        "type": "boolean",
        "default": false
+      }
+     },
+     {
+      "name": "sort",
+      "in": "query",
+      "schema": {
+       "type": "string",
+       "enum": [
+        "downloads",
+        "likes",
+        "lastModified",
+        "trendingScore"
+       ]
       }
      },
      {
@@ -4421,6 +4434,12 @@
               "type": "string",
               "nullable": true
              },
+             "tags": {
+              "type": "array",
+              "items": {
+               "type": "string"
+              }
+             },
              "gated": {
               "type": "boolean"
              }
@@ -4460,6 +4479,11 @@
          "properties": {
           "hub_dir": {
            "type": "string"
+          },
+          "free_bytes": {
+           "type": "integer",
+           "nullable": true,
+           "description": "Free bytes available on the cache volume, or null when unavailable."
           },
           "models": {
            "type": "array",
@@ -4693,6 +4717,14 @@
          "revision": {
           "type": "string",
           "default": "main"
+         },
+         "files": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Optional relative file paths (for example one GGUF quant's shards) to fetch alongside the revision's non-weight config and tokenizer files. Omit to download the full revision.",
+          "items": {
+           "type": "string"
+          }
          }
         }
        }

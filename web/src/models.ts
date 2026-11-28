@@ -1,8 +1,25 @@
 import {
-  type AddEngineRequest, type EngineSummary, type HubCache, type HubDownloadJob,
-  type HubSearchRow, type HubTree, type LaunchFamilyCapabilities, type ResourceEstimate,
-  addEngine, cancelHubDownload, getHubTree, getSystem, getTelemetry, listEngines, listHubCache, listHubDownloads,
-  removeEngine, searchHubModels, startHubDownload,
+  type AddEngineRequest,
+  type EngineSummary,
+  type HubCache,
+  type HubCacheModel,
+  type HubDownloadJob,
+  type HubSearchRow,
+  type HubSearchSort,
+  type HubTree,
+  type LaunchFamilyCapabilities,
+  type ResourceEstimate,
+  addEngine,
+  cancelHubDownload,
+  getHubTree,
+  getSystem,
+  getTelemetry,
+  listEngines,
+  listHubCache,
+  listHubDownloads,
+  removeEngine,
+  searchHubModels,
+  startHubDownload,
 } from "./api.js";
 import { formatBytes, formatDate, formatTokens } from "./format.js";
 import { assessFit, ggufVariants, type Fit, type FitBudget } from "./model-fit.js";
@@ -17,8 +34,29 @@ const tierLabels: Record<Fit, string> = {
   unknown: "Not enough data to estimate fit",
 };
 
+type ModelsTab = "discover" | "local";
+type CacheFilter = "all" | "servable" | "other";
+
+interface SearchPreset {
+  label: string;
+  q: string;
+  format: "" | "gguf" | "exl3";
+  sort: HubSearchSort | "";
+}
+
+const SEARCH_PRESETS: readonly SearchPreset[] = [
+  { label: "Popular GGUF", q: "", format: "gguf", sort: "downloads" },
+  { label: "Trending GGUF", q: "", format: "gguf", sort: "trendingScore" },
+  { label: "Qwen3.6", q: "Qwen3.6", format: "gguf", sort: "downloads" },
+  { label: "Qwen3.8", q: "Qwen3.8", format: "gguf", sort: "downloads" },
+  { label: "Raon", q: "raon", format: "gguf", sort: "downloads" },
+  { label: "SenseNova", q: "SenseNova", format: "gguf", sort: "downloads" },
+  { label: "Inkling", q: "Inkling", format: "gguf", sort: "downloads" },
+  { label: "Gemma 4", q: "gemma-4", format: "gguf", sort: "downloads" },
+];
+
 function available(bytes?: number): string {
-  return bytes === undefined ? "unknown" : formatBytes(bytes);
+  return bytes === undefined ? "Not reported" : formatBytes(bytes);
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -52,7 +90,7 @@ function capacityStrip(budget: FitBudget | null): HTMLDListElement {
   const entries = [
     ["Free GPU VRAM (best card)", budget ? available(budget.vram) : "…"],
     ["Available RAM", budget ? available(budget.ram) : "…"],
-    ["SSD", "Not reported"],
+    ["Free SSD (cache volume)", budget ? available(budget.ssd) : "…"],
   ];
   for (const [label, amount] of entries) {
     const cell = el("div", "", "models-capacity-cell");
@@ -63,7 +101,7 @@ function capacityStrip(budget: FitBudget | null): HTMLDListElement {
 }
 
 function badge(text: string, tone = ""): HTMLSpanElement {
-  return el("span", text, `models-badge ${tone}`);
+  return el("span", text, `models-badge ${tone}`.trim());
 }
 
 function row(title: string | HTMLElement, detail: string, status?: HTMLElement): HTMLElement {
@@ -116,7 +154,6 @@ export function statusOf(job: HubDownloadJob): string {
   }
 }
 
-/** The question before a stop, honest about memory the family keeps. */
 export function stopQuestion(id: string, memoryHeld: boolean): string {
   return memoryHeld
     ? `Stop engine ${id}? Running jobs on it are cancelled. Its card memory is not ` +
@@ -125,7 +162,6 @@ export function stopQuestion(id: string, memoryHeld: boolean): string {
     : `Stop engine ${id}? Running jobs on it are cancelled.`;
 }
 
-/** The line shown after a stop: the server's own note when memory stays held. */
 export function stoppedLine(
   id: string,
   result: { memory_released: boolean; note?: string },
@@ -135,7 +171,6 @@ export function stoppedLine(
     : `Engine ${id} ${result.note ?? "stopped; card memory returns when the server process restarts"}`;
 }
 
-/** What the page says about one cached snapshot, and whether it can be served. */
 export function snapshotStatus(snapshot: {
   complete: boolean;
   servable: boolean;
@@ -146,8 +181,6 @@ export function snapshotStatus(snapshot: {
   return `serves as ${snapshot.families.join(", ")}`;
 }
 
-/** Authoritative runtime launch options for a cached snapshot's families.
- * Never invents options when the server has not advertised them. */
 export function launchCapabilitiesFor(
   families: readonly string[],
   launchFamilies?: Record<string, LaunchFamilyCapabilities>,
@@ -162,12 +195,13 @@ export function launchCapabilitiesFor(
   return { contextLimit: false, kvDtypes: [] };
 }
 
-/** Build a POST /v1/engines request from a snapshot path and optional launch controls. */
 export function buildServeRequest(
   modelDir: string,
-  opts: { contextLimit?: string; kvDtype?: string } = {},
+  opts: { contextLimit?: string; kvDtype?: string; family?: string } = {},
 ): AddEngineRequest {
-  const req: AddEngineRequest = { model_dir: modelDir };
+  const req: AddEngineRequest = { model_dir: modelDir.trim() };
+  const fam = opts.family?.trim() ?? "";
+  if (fam !== "") req.family = fam;
   const rawCtx = opts.contextLimit?.trim() ?? "";
   if (rawCtx !== "") {
     const parsed = Number(rawCtx);
@@ -178,7 +212,6 @@ export function buildServeRequest(
   return req;
 }
 
-/** Summary line for one running engine row. */
 export function engineDetailLine(engine: EngineSummary): string {
   const ctx =
     engine.context_limit !== undefined && engine.context_limit > 0
@@ -192,23 +225,53 @@ export function engineDetailLine(engine: EngineSummary): string {
   return `${engine.id} · ${ctx} · ${origin}`;
 }
 
+export function filterCachedModels(
+  models: readonly HubCacheModel[],
+  filter: CacheFilter,
+  query: string,
+): HubCacheModel[] {
+  const q = query.trim().toLowerCase();
+  return models.filter((model) => {
+    const hasServable = model.snapshots.some((s) => s.complete && s.servable);
+    if (filter === "servable" && !hasServable) return false;
+    if (filter === "other" && hasServable) return false;
+    if (q !== "" && !model.repo.toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
 export class ModelsView {
-  private readonly discovery = card("Find a model", "Search Hugging Face by model name or owner/repository.");
+  private readonly discovery = card("Discover on Hugging Face", "Search by model name, quant, or owner/repository, or pick a family below.");
   private readonly library = card("Local cache");
-  private readonly serving = card("Engines");
+  private readonly serving = card("Running engines");
   private readonly downloadsCard = card("Downloads");
   private readonly queryInput = el("input", "", "text-field");
   private readonly format = el("select", "", "text-field");
+  private readonly sortSelect = el("select", "", "text-field");
   private readonly feedback = el("p", "", "models-feedback");
+  private readonly localFeedback = el("p", "", "models-feedback");
   private readonly searchStatus = el("p", "", "models-muted models-search-status");
   private readonly results = el("div", "", "models-results");
   private readonly capacity = el("div");
   private readonly downloadList = el("div", "", "models-download-list-inline");
   private readonly downloadFeedback = el("p", "", "models-feedback");
   private readonly clearFinishedButton = button("Clear finished", () => this.clearFinishedDownloads());
-  // The server owns downloads and files. Clearing affects this page's list only.
+  private readonly tabDiscoverBtn = el("button", "Discover (Hugging Face)", "monitor-tab");
+  private readonly tabLocalBtn = el("button", "Installed & Local", "monitor-tab");
+  private readonly tabLocalCount = el("span", "", "tab-count");
+  private readonly discoverPane = el("div", "", "models-pane");
+  private readonly localPane = el("div", "", "models-pane");
+  private readonly cacheFilterInput = el("input", "", "text-field monitor-filter-input");
+  private readonly cacheListHost = el("div");
+  private readonly localPathFamily = el("select", "", "text-field");
   private readonly clearedDownloads = new Set<number>();
+  private activeTab: ModelsTab = "discover";
+  private cacheFilter: CacheFilter = "all";
+  private cacheQuery = "";
+  private lastCache: HubCache | null = null;
+  private cachedRepos = new Set<string>();
   private budgetRead: Promise<FitBudget> | null = null;
+  private lastBudget: FitBudget = {};
   private launchFamilies: Record<string, LaunchFamilyCapabilities> | undefined = undefined;
   private engines: EngineSummary[] = [];
   private downloads: HubDownloadJob[] = [];
@@ -218,33 +281,69 @@ export class ModelsView {
   private refreshAgain = false;
 
   constructor(section: HTMLElement) {
+    const header = el("div", "", "panel-head models-page-head");
+    header.append(
+      el("h2", "Models"),
+      button("Refresh", () => {
+        void this.readBudget();
+        void this.refresh(true);
+      }, "Refresh local status"),
+    );
+
     const hardware = card("Server capacity");
     this.capacity.replaceChildren(capacityStrip(null));
     hardware.body.append(this.capacity);
 
     this.feedback.setAttribute("role", "status");
+    this.localFeedback.setAttribute("role", "status");
     this.searchStatus.setAttribute("role", "status");
     this.buildSearch();
     this.buildDownloads();
+    this.buildLocalPane();
 
-    for (const s of [this.library, this.serving]) {
-      s.body.append(empty("Loading…"));
-    }
+    this.serving.body.append(empty("Loading…"));
+    this.cacheListHost.append(empty("Loading…"));
 
-    const local = el("div", "", "models-local");
-    local.setAttribute("aria-label", "Local model status");
-    const refreshRow = el("div", "", "models-local-actions");
-    refreshRow.append(
-      button("Refresh local status", () => {
-        void this.readBudget();
-        void this.refresh(true);
-      }),
-    );
-    local.append(hardware.root, this.serving.root, this.downloadsCard.root, this.library.root, refreshRow);
+    const topBand = el("div", "", "models-top-band");
+    topBand.setAttribute("aria-label", "Server capacity and active models");
+    const statusGrid = el("div", "", "models-status-grid");
+    statusGrid.append(hardware.root, this.serving.root);
+    topBand.append(statusGrid, this.downloadsCard.root);
+
+    const tabs = el("div", "", "monitor-tabs models-tabs");
+    tabs.setAttribute("role", "tablist");
+    tabs.setAttribute("aria-label", "Models workspace sections");
+    this.tabDiscoverBtn.type = "button";
+    this.tabDiscoverBtn.dataset.modelsTab = "discover";
+    this.tabDiscoverBtn.setAttribute("role", "tab");
+    this.tabDiscoverBtn.addEventListener("click", () => this.setTab("discover"));
+
+    this.tabLocalBtn.type = "button";
+    this.tabLocalBtn.dataset.modelsTab = "local";
+    this.tabLocalBtn.setAttribute("role", "tab");
+    this.tabLocalCount.hidden = true;
+    this.tabLocalBtn.append(this.tabLocalCount);
+    this.tabLocalBtn.addEventListener("click", () => this.setTab("local"));
+    tabs.append(this.tabDiscoverBtn, this.tabLocalBtn);
+
+    this.discoverPane.append(this.discovery.root);
+    this.syncTabs();
 
     const content = el("div", "", "models-content");
-    content.append(local, this.discovery.root);
+    content.append(header, topBand, tabs, this.discoverPane, this.localPane);
     section.replaceChildren(content);
+  }
+
+  setTab(tab: ModelsTab): void {
+    this.activeTab = tab;
+    this.syncTabs();
+  }
+
+  private syncTabs(): void {
+    this.tabDiscoverBtn.setAttribute("aria-selected", String(this.activeTab === "discover"));
+    this.tabLocalBtn.setAttribute("aria-selected", String(this.activeTab === "local"));
+    this.discoverPane.hidden = this.activeTab !== "discover";
+    this.localPane.hidden = this.activeTab !== "local";
   }
 
   private buildDownloads(): void {
@@ -287,21 +386,158 @@ export class ModelsView {
     const form = el("form", "", "models-search");
     form.setAttribute("role", "search");
     this.queryInput.type = "search";
-    this.queryInput.placeholder = "e.g. Qwen 3.6 or owner/repository";
+    this.queryInput.placeholder = "e.g. Qwen3.6, unsloth/Qwen3.6-35B-A3B-GGUF, or leave blank with a filter";
     this.queryInput.setAttribute("aria-label", "Search Hugging Face");
-    this.queryInput.required = true;
+
     this.format.setAttribute("aria-label", "Model format");
     for (const [label, value] of [["All formats", ""], ["GGUF", "gguf"], ["EXL3", "exl3"]]) {
       this.format.add(new Option(label, value));
     }
+
+    this.sortSelect.setAttribute("aria-label", "Sort results");
+    for (const [label, value] of [
+      ["Sort: Most downloaded", "downloads"],
+      ["Sort: Trending", "trendingScore"],
+      ["Sort: Most liked", "likes"],
+      ["Sort: Recently updated", "lastModified"],
+      ["Sort: Hub relevance", ""],
+    ]) {
+      this.sortSelect.add(new Option(label, value));
+    }
+
     const search = el("button", "Search", "btn btn-primary");
     search.type = "submit";
-    form.append(this.queryInput, this.format, search);
+    form.append(this.queryInput, this.format, this.sortSelect, search);
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       void this.search();
     });
-    this.discovery.body.append(form, this.feedback, this.searchStatus, this.results);
+
+    const presets = el("div", "", "models-presets");
+    presets.setAttribute("aria-label", "Quick model presets");
+    presets.append(el("span", "Quick browse:", "models-presets-label"));
+    for (const preset of SEARCH_PRESETS) {
+      const chip = el("button", preset.label, "param-chip models-preset-chip");
+      chip.type = "button";
+      chip.addEventListener("click", () => {
+        this.queryInput.value = preset.q;
+        this.format.value = preset.format;
+        this.sortSelect.value = preset.sort;
+        void this.search();
+      });
+      presets.append(chip);
+    }
+
+    this.results.append(
+      empty("Search Hugging Face above or pick a quick browse preset to inspect quants and hardware fit."),
+    );
+    this.discovery.body.append(form, presets, this.feedback, this.searchStatus, this.results);
+  }
+
+  private buildLocalPane(): void {
+    // Serve a local path outside the HF hub cache (e.g. ~/models/...).
+    const localServe = el("details", "", "models-local-serve");
+    localServe.dataset.key = "serve-local-path";
+    const summary = el("summary", "Serve a local model path (GGUF file or directory)");
+    const form = el("form", "", "models-local-form");
+    const pathInput = el("input", "", "text-field");
+    pathInput.type = "text";
+    pathInput.required = true;
+    pathInput.placeholder = "/path/to/model-dir or /path/to/model.gguf";
+    pathInput.setAttribute("aria-label", "Local model path");
+
+    this.localPathFamily.setAttribute("aria-label", "Model family (optional)");
+    this.localPathFamily.add(new Option("Family: auto-detect", ""));
+
+    const ctxInput = el("input", "", "text-field");
+    ctxInput.type = "number";
+    ctxInput.min = "1";
+    ctxInput.placeholder = "Context limit (auto)";
+    ctxInput.setAttribute("aria-label", "Context limit for local path");
+
+    const kvSelect = el("select", "", "text-field");
+    kvSelect.setAttribute("aria-label", "KV dtype for local path");
+    for (const [label, value] of [["KV: auto", ""], ["q8", "q8"], ["bf16", "bf16"], ["f32", "f32"]]) {
+      kvSelect.add(new Option(label, value));
+    }
+
+    const submit = el("button", "Serve path", "btn btn-primary");
+    submit.type = "submit";
+
+    form.append(pathInput, this.localPathFamily, ctxInput, kvSelect, submit);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const modelDir = pathInput.value.trim();
+      if (modelDir === "") return;
+      void this.act(
+        submit,
+        async () => {
+          const req = buildServeRequest(modelDir, {
+            family: this.localPathFamily.value,
+            contextLimit: ctxInput.value,
+            kvDtype: kvSelect.value,
+          });
+          const engine = await addEngine(req);
+          pathInput.value = "";
+          return `Started engine ${engine.id} for ${engine.model}.`;
+        },
+        this.localFeedback,
+      );
+    });
+    localServe.append(summary, form);
+
+    // Filter bar for cached snapshots
+    const filterBar = el("div", "", "models-cache-toolbar");
+    const pills = el("div", "", "segmented monitor-seg");
+    pills.setAttribute("role", "group");
+    pills.setAttribute("aria-label", "Filter cached models");
+    const pillButtons: HTMLButtonElement[] = [];
+    const syncPills = () => {
+      for (const b of pillButtons) {
+        b.setAttribute("aria-pressed", String(b.dataset.cacheFilter === this.cacheFilter));
+      }
+    };
+    for (const [id, label] of [
+      ["all", "All"],
+      ["servable", "Ready to serve"],
+      ["other", "Other / incomplete"],
+    ] as Array<[CacheFilter, string]>) {
+      const b = el("button", label);
+      b.type = "button";
+      b.dataset.cacheFilter = id;
+      b.addEventListener("click", () => {
+        this.cacheFilter = id;
+        syncPills();
+        if (this.lastCache !== null) this.replaceRows(this.cacheListHost, this.cacheRows(this.lastCache));
+      });
+      pillButtons.push(b);
+      pills.append(b);
+    }
+    syncPills();
+
+    this.cacheFilterInput.type = "search";
+    this.cacheFilterInput.placeholder = "Filter cached repositories…";
+    this.cacheFilterInput.setAttribute("aria-label", "Filter cached repositories");
+    this.cacheFilterInput.addEventListener("input", () => {
+      this.cacheQuery = this.cacheFilterInput.value;
+      if (this.lastCache !== null) this.replaceRows(this.cacheListHost, this.cacheRows(this.lastCache));
+    });
+    filterBar.append(pills, this.cacheFilterInput);
+
+    this.library.body.append(localServe, this.localFeedback, filterBar, this.cacheListHost);
+    this.localPane.append(this.library.root);
+  }
+
+  private syncFamilyDropdown(): void {
+    const selected = this.localPathFamily.value;
+    this.localPathFamily.replaceChildren(new Option("Family: auto-detect", ""));
+    const keys = Object.keys(this.launchFamilies ?? {}).sort();
+    for (const fam of keys) {
+      this.localPathFamily.add(new Option(fam, fam));
+    }
+    if (selected !== "" && keys.includes(selected)) {
+      this.localPathFamily.value = selected;
+    }
   }
 
   private readBudget(): Promise<FitBudget> {
@@ -311,6 +547,7 @@ export class ModelsView {
       getTelemetry(signal).catch(() => undefined),
     ]).then(([system, telemetry]) => {
       this.launchFamilies = system?.capabilities?.launch_families;
+      this.syncFamilyDropdown();
       const ram = system?.host?.mem_available_bytes;
       let vram: number | undefined;
       for (const gpu of telemetry?.gpus ?? []) {
@@ -318,7 +555,10 @@ export class ModelsView {
         const free = gpu.mem_total_bytes - gpu.mem_used_bytes;
         if (free >= 0 && (vram === undefined || free > vram)) vram = free;
       }
-      return { vram, ram: typeof ram === "number" ? ram : undefined };
+      const ssd = typeof this.lastCache?.free_bytes === "number" ? this.lastCache.free_bytes : this.lastBudget.ssd;
+      const budget: FitBudget = { vram, ram: typeof ram === "number" ? ram : undefined, ssd };
+      this.lastBudget = budget;
+      return budget;
     });
     this.budgetRead = request;
     void request.then((budget) => {
@@ -335,11 +575,12 @@ export class ModelsView {
     }
     this.refreshing = true;
     try {
-      // Read the cache after the queue so a newly finished job is visible in both.
       await Promise.all([
         this.refreshPanel(this.serving.body, listEngines(AbortSignal.timeout(4_000)), ({ engines }) => {
           this.engines = engines;
-          return engines.length ? engines.map((engine) => this.engineRow(engine)) : [empty("No engines running.")];
+          return engines.length
+            ? [this.enginesGrid(engines)]
+            : [empty("No engines running.")];
         }),
         this.refreshPanel(this.downloadList, listHubDownloads(AbortSignal.timeout(4_000)), ({ downloads }) => {
           this.downloads = downloads;
@@ -351,7 +592,20 @@ export class ModelsView {
         }).then(async () => {
           if (this.budgetRead !== null) await this.budgetRead;
           await this.refreshPanel(
-            this.library.body, listHubCache(AbortSignal.timeout(4_000)), (cache) => this.cacheRows(cache),
+            this.cacheListHost,
+            listHubCache(AbortSignal.timeout(4_000)),
+            (cache) => {
+              this.lastCache = cache;
+              this.cachedRepos = new Set((cache.models ?? []).map((m) => m.repo));
+              if (typeof cache.free_bytes === "number") {
+                this.lastBudget = { ...this.lastBudget, ssd: cache.free_bytes };
+                this.capacity.replaceChildren(capacityStrip(this.lastBudget));
+              }
+              const count = Array.isArray(cache.models) ? cache.models.length : 0;
+              this.tabLocalCount.textContent = String(count);
+              this.tabLocalCount.hidden = count === 0;
+              return this.cacheRows(cache);
+            },
           );
         }),
       ]);
@@ -363,6 +617,12 @@ export class ModelsView {
         void this.refresh();
       }
     }
+  }
+
+  private enginesGrid(engines: EngineSummary[]): HTMLElement {
+    const grid = el("div", "", "models-engines-grid");
+    for (const engine of engines) grid.append(this.engineRow(engine));
+    return grid;
   }
 
   private async refreshPanel<T>(
@@ -407,16 +667,24 @@ export class ModelsView {
 
   private async search(): Promise<void> {
     const query = this.queryInput.value.trim();
-    if (!query) return;
+    const gguf = this.format.value === "gguf";
+    const exl3 = this.format.value === "exl3";
+    const sort = this.sortSelect.value as HubSearchSort | "";
+    if (!query && !gguf && !exl3 && !sort) {
+      this.searchStatus.textContent = "Enter a model name or pick a format/sort filter.";
+      return;
+    }
     this.searchController?.abort();
     const controller = new AbortController();
     this.searchController = controller;
     this.searchStatus.textContent = "Searching Hugging Face…";
     this.results.replaceChildren();
     try {
-      const { results } = await searchHubModels(query, {
-        gguf: this.format.value === "gguf", exl3: this.format.value === "exl3",
-      }, AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]));
+      const { results } = await searchHubModels(
+        query,
+        { gguf, exl3, sort },
+        AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]),
+      );
       if (controller.signal.aborted) return;
       this.searchStatus.textContent = results.length
         ? `${results.length} ${results.length === 1 ? "result" : "results"}`
@@ -442,12 +710,30 @@ export class ModelsView {
       `${formatTokens(model.likes)} likes`,
       Number.isFinite(updated) ? `Updated ${formatDate(updated)}` : "",
     ].filter(Boolean).join(" · ");
-    const node = row(link, stats, model.gated ? badge("Access required", "models-warning") : undefined);
+
+    const statusWrap = el("div", "", "models-result-badges");
+    if (this.cachedRepos.has(model.id)) statusWrap.append(badge("Cached", "models-ready"));
+    if (this.downloads.some((job) => job.repo === model.id && job.state === "downloading")) {
+      statusWrap.append(badge("Downloading", "models-warning"));
+    }
+    if (model.gated) statusWrap.append(badge("Access required", "models-warning"));
+
+    const node = row(link, stats, statusWrap.childElementCount > 0 ? statusWrap : undefined);
     node.classList.add("models-result");
+
+    if (model.tags && model.tags.length > 0) {
+      const tagRow = el("div", "", "models-tags");
+      for (const tag of model.tags.slice(0, 6)) {
+        tagRow.append(el("span", tag, "models-tag"));
+      }
+      node.append(tagRow);
+    }
+
     if (model.gated) {
       node.append(el("p", "Request access on Hugging Face and download with the HF CLI.", "models-muted"));
       return node;
     }
+
     const content = el("div", "", "models-fit");
     content.id = `models-fit-${index}`;
     content.hidden = true;
@@ -461,7 +747,7 @@ export class ModelsView {
     }, this.feedback, () => {
       this.downloadsCard.root.hidden = false;
     }), `Download full revision for ${model.id}`);
-    const compare = button("Compare sizes & fit", (control) => {
+    const compare = button("Inspect quants & fit", (control) => {
       content.hidden = !content.hidden;
       control.setAttribute("aria-expanded", String(!content.hidden));
       if (content.hidden || content.childElementCount) return;
@@ -503,7 +789,11 @@ export class ModelsView {
     disk.type = "number";
     disk.min = "0";
     disk.step = "any";
-    disk.placeholder = "e.g. 64";
+    if (budget.ssd !== undefined) {
+      disk.value = (budget.ssd / GiB).toFixed(1);
+    } else {
+      disk.placeholder = "e.g. 64";
+    }
     const diskLabel = el("label", "Free SSD space (GiB)");
     diskLabel.append(disk);
     const targets = el("div", "", "models-fit-targets");
@@ -520,7 +810,9 @@ export class ModelsView {
     const estimates = el("div");
     const downloadNote = el("p", "", "models-muted");
     const render = (): void => {
-      const ssd = disk.validity.valid && Number.isFinite(disk.valueAsNumber) ? disk.valueAsNumber * GiB : undefined;
+      const ssd = disk.validity.valid && Number.isFinite(disk.valueAsNumber)
+        ? disk.valueAsNumber * GiB
+        : budget.ssd;
       const fits = variants.map((variant) => ({ ...variant, fit: assessFit(variant.bytes, { ...budget, ssd }) }));
       const largestFirst = fits.slice().reverse();
       const pick = largestFirst.find((variant) => variant.fit === "gpu")
@@ -531,6 +823,29 @@ export class ModelsView {
         const name = el("strong", variant.name);
         const size = el("span", formatBytes(variant.bytes), "models-fit-size");
         heading.append(name, size, badge(tierLabels[variant.fit], variant === pick ? "models-ready" : ""));
+        if (variant.files.length > 0) {
+          const dlQuant = button(
+            "Download",
+            (control) => void this.act(
+              control,
+              async () => {
+                if (this.downloads.some((job) => job.repo === repo && job.state === "downloading")) {
+                  return `${repo} is already downloading.`;
+                }
+                const { id } = await startHubDownload(repo, undefined, variant.files);
+                this.clearedDownloads.delete(id);
+                return `Download started for ${repo} (${variant.name}, ${formatBytes(variant.bytes)}).`;
+              },
+              this.feedback,
+              () => {
+                this.downloadsCard.root.hidden = false;
+              },
+            ),
+            `Download ${variant.name} for ${repo}`,
+          );
+          dlQuant.classList.add(variant === pick ? "btn-primary" : "btn-sm");
+          heading.append(dlQuant);
+        }
         item.append(heading);
         if (variant === pick) item.append(badge("Recommended starting point", "models-ready"));
         item.append(el("p", `Target ${formatBytes(Math.ceil(variant.bytes / 0.85))} free VRAM or available RAM.`, "models-muted"));
@@ -540,12 +855,12 @@ export class ModelsView {
       estimates.replaceChildren(...(rows.length ? rows : [empty("No complete weight variant found in this revision.")]));
       const total = formatBytes(tree.total_bytes);
       downloadNote.textContent = ssd !== undefined && ssd < tree.total_bytes
-        ? `Full revision: ${total}. That exceeds the free space you entered.`
-        : `Full revision: ${total}. The server downloads every file in the revision.`;
+        ? `Full revision: ${total} (exceeds free space). Download a single quant above instead.`
+        : `Full revision: ${total}. Downloading a single quant above fetches only its shards plus config and tokenizer files.`;
     };
     panel.append(
       targets,
-      el("p", "The recommendation prefers the largest variant in the fastest memory tier. These weights-only estimates leave 15% memory headroom. Fifi checks backend support, context and cache at load time. Streaming tiers still need GPU working space.", "models-muted"),
+      el("p", "Weights-only estimates leave 15% memory headroom. Fifi checks backend support, context, and KV cache at load time.", "models-muted"),
       estimates,
       downloadNote,
     );
@@ -602,8 +917,21 @@ export class ModelsView {
     if (!Array.isArray(cache.models)) {
       return [empty((cache as { error?: string }).error ?? "Cache scan failed.")];
     }
-    if (!cache.models.length) return [empty("No models cached. Download one from a search result.")];
-    const items = cache.models.map((model) => {
+    const locationText = typeof cache.free_bytes === "number"
+      ? `${cache.hub_dir} (${formatBytes(cache.free_bytes)} free)`
+      : cache.hub_dir;
+    const location = el("details", "", "models-details models-cache-location");
+    location.dataset.key = "cache-path";
+    location.append(el("summary", "Cache location"), el("code", locationText, "mono"));
+
+    if (!cache.models.length) {
+      return [empty("No models cached yet. Download one from Discover or use Serve a local model path above."), location];
+    }
+    const filtered = filterCachedModels(cache.models, this.cacheFilter, this.cacheQuery);
+    if (!filtered.length) {
+      return [empty("No cached models match the current filter."), location];
+    }
+    const items = filtered.map((model) => {
       const node = row(model.repo, `${formatBytes(model.bytes)} on disk`);
       for (const snapshot of model.snapshots) {
         const item = el("div", "", "models-snapshot");
@@ -612,23 +940,29 @@ export class ModelsView {
         revision.title = snapshot.commit;
         let state = "Incomplete";
         if (snapshot.complete) state = snapshot.servable ? "Ready to serve" : "Unsupported";
-        item.append(revision, badge(state, snapshot.complete && snapshot.servable ? "models-ready" : "models-warning"),
-          el("p", snapshotStatus(snapshot), "models-muted"));
+        item.append(
+          revision,
+          badge(state, snapshot.complete && snapshot.servable ? "models-ready" : "models-warning"),
+          el("p", snapshotStatus(snapshot), "models-muted"),
+        );
+        if (snapshot.gguf.length > 0) {
+          item.append(el("p", `GGUF: ${snapshot.gguf.join(", ")}`, "models-muted mono"));
+        }
         if (snapshot.complete && snapshot.servable) {
           const caps = launchCapabilitiesFor(snapshot.families, this.launchFamilies);
           let ctxInput: HTMLInputElement | null = null;
           let kvSelect: HTMLSelectElement | null = null;
           const serveRow = el("div", "", "models-actions");
-          serveRow.append(
-            button("Serve", (control) => void this.act(control, async () => {
-              const req = buildServeRequest(snapshot.path, {
-                contextLimit: ctxInput?.value,
-                kvDtype: kvSelect?.value,
-              });
-              const engine = await addEngine(req);
-              return `Started engine ${engine.id} for ${engine.model}. See Engines for its status.`;
-            }), `Serve ${model.repo} at ${snapshot.commit.slice(0, 8)}`),
-          );
+          const serveBtn = button("Serve", (control) => void this.act(control, async () => {
+            const req = buildServeRequest(snapshot.path, {
+              contextLimit: ctxInput?.value,
+              kvDtype: kvSelect?.value,
+            });
+            const engine = await addEngine(req);
+            return `Started engine ${engine.id} for ${engine.model}. See Running engines above.`;
+          }, this.localFeedback), `Serve ${model.repo} at ${snapshot.commit.slice(0, 8)}`);
+          serveBtn.classList.add("btn-primary");
+          serveRow.append(serveBtn);
           item.append(serveRow);
           if (caps.contextLimit || caps.kvDtypes.length > 0) {
             const launchOpts = el("details", "", "models-details models-launch-opts");
@@ -666,9 +1000,6 @@ export class ModelsView {
       }
       return node;
     });
-    const location = el("details", "", "models-details models-cache-location");
-    location.dataset.key = "cache-path";
-    location.append(el("summary", "Cache location"), el("code", cache.hub_dir, "mono"));
     return [...items, location];
   }
 
@@ -679,6 +1010,7 @@ export class ModelsView {
       engineDetailLine(engine),
       badge(label, engine.state === "ready" ? "models-ready" : ""),
     );
+    node.classList.add("models-engine-item");
     if (engine.error ?? engine.load_stage) {
       node.append(el("p", engine.error?.message ?? engine.load_stage, "models-muted"));
     }

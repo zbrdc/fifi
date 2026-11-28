@@ -3,6 +3,7 @@ import { deepStrictEqual, strictEqual } from "node:assert";
 import {
   buildServeRequest,
   engineDetailLine,
+  filterCachedModels,
   launchCapabilitiesFor,
   statusOf,
   stopQuestion,
@@ -67,7 +68,7 @@ test("download status lines carry the counters the GUI polls", () => {
   );
 });
 
-test("hub search builds the hub's own filter query", async () => {
+test("hub search builds the hub's own filter and sort query", async () => {
   const original = globalThis.fetch;
   let target = "";
   globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -79,12 +80,14 @@ test("hub search builds the hub's own filter query", async () => {
     strictEqual(target, "/v1/hf/search?q=qwen+36&gguf=true");
     await searchHubModels("gpt2", {});
     strictEqual(target, "/v1/hf/search?q=gpt2");
+    await searchHubModels("", { gguf: true, sort: "downloads" });
+    strictEqual(target, "/v1/hf/search?gguf=true&sort=downloads");
   } finally {
     globalThis.fetch = original;
   }
 });
 
-test("a download starts as a POST with the repo only", async () => {
+test("a download starts as a POST with repo or selective quant files", async () => {
   const original = globalThis.fetch;
   let method = "";
   let body = "";
@@ -101,6 +104,9 @@ test("a download starts as a POST with the repo only", async () => {
     strictEqual(method, "POST");
     strictEqual(body, JSON.stringify({ repo: "org/name" }));
     strictEqual(started.id, 7);
+
+    await startHubDownload("org/name", undefined, ["model-Q4_K_M.gguf"]);
+    strictEqual(body, JSON.stringify({ repo: "org/name", files: ["model-Q4_K_M.gguf"] }));
   } finally {
     globalThis.fetch = original;
   }
@@ -199,4 +205,32 @@ test("launchCapabilitiesFor returns only server-advertised options per family", 
     contextLimit: false,
     kvDtypes: [],
   });
+});
+
+test("buildServeRequest includes optional family and trims model_dir", () => {
+  deepStrictEqual(
+    buildServeRequest(" /models/qwen3.6 ", { family: "qwen3_6_35b_a3b", kvDtype: "q8" }),
+    { model_dir: "/models/qwen3.6", family: "qwen3_6_35b_a3b", kv_dtype: "q8" },
+  );
+});
+
+test("filterCachedModels filters by servability and repo substring", () => {
+  const models = [
+    {
+      repo: "unsloth/Qwen3.6-GGUF",
+      bytes: 100,
+      refs: [],
+      snapshots: [{ commit: "a", path: "/a", gguf: ["m.gguf"], complete: true, servable: true, families: ["qwen3_6_35b_a3b"] }],
+    },
+    {
+      repo: "org/incomplete-repo",
+      bytes: 50,
+      refs: [],
+      snapshots: [{ commit: "b", path: "/b", gguf: [], complete: false, servable: false, families: [] }],
+    },
+  ];
+  strictEqual(filterCachedModels(models, "all", "").length, 2);
+  strictEqual(filterCachedModels(models, "servable", "").map((m) => m.repo).join(","), "unsloth/Qwen3.6-GGUF");
+  strictEqual(filterCachedModels(models, "other", "").map((m) => m.repo).join(","), "org/incomplete-repo");
+  strictEqual(filterCachedModels(models, "all", "qwen").map((m) => m.repo).join(","), "unsloth/Qwen3.6-GGUF");
 });
