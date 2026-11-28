@@ -27,6 +27,7 @@ mod host_store;
 ))]
 mod rows;
 mod slab;
+pub(crate) mod step_adapter;
 mod tier;
 
 pub(crate) use config::{KV_CACHE_DEFAULT_ON, KvCacheOptions, KvCacheSettings};
@@ -433,6 +434,15 @@ pub(crate) struct ReadStats {
     pub(crate) ms: f64,
 }
 
+/// Outcome of verifying the in-memory disk index against manifest and object files on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IndexConsistencyReport {
+    pub(crate) verified_entries: usize,
+    pub(crate) dropped_stale_entries: usize,
+    pub(crate) missing_objects: usize,
+    pub(crate) removed_orphan_objects: usize,
+}
+
 /// The cache of one directory.
 pub(crate) struct KvDisk {
     shared: Arc<Shared>,
@@ -795,6 +805,75 @@ impl KvDisk {
                 key_len: record.tokens.len(),
                 capture: record.capture,
             })
+    }
+
+    /// Every stored key of this load that is a strict prefix of `prompt`, longest first.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn lookup_all(&self, prompt: &[u32]) -> Vec<Candidate> {
+        let state = self.shared.lock();
+        let mut found: Vec<Candidate> = state
+            .records
+            .iter()
+            .filter(|record| {
+                record.namespace == self.shared.namespace
+                    && record.tokens.len() < prompt.len()
+                    && prompt.starts_with(&record.tokens)
+            })
+            .map(|record| Candidate {
+                sha: record.sha,
+                key_len: record.tokens.len(),
+                capture: record.capture,
+            })
+            .collect();
+        found.sort_by_key(|candidate| std::cmp::Reverse(candidate.key_len));
+        found
+    }
+
+    /// Verifies every indexed entry against manifest and object files currently present on disk,
+    /// dropping stale keys whose manifest or referenced objects are missing or wrong-sized and
+    /// removing unreferenced orphan objects.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn verify_index_consistency(&self) -> Result<IndexConsistencyReport, String> {
+        let mut state = self.shared.lock();
+        let (objects, _unknown) = self.shared.root.list_objects().map_err(|e| e.to_string())?;
+        let object_sizes: std::collections::HashMap<[u8; 32], u64> =
+            objects.iter().map(|(id, _, size)| (id.0, *size)).collect();
+        let mut report = IndexConsistencyReport::default();
+        let mut stale = Vec::new();
+        for (at, record) in state.records.iter().enumerate() {
+            if Some(record.sha) == state.reading {
+                report.verified_entries += 1;
+                continue;
+            }
+            let manifest_present = self.shared.root.entry_path(&record.sha).is_file();
+            let missing = record
+                .objects
+                .iter()
+                .filter(|(id, expected)| object_sizes.get(&id.0) != Some(expected))
+                .count();
+            if !manifest_present || missing > 0 {
+                stale.push(at);
+                report.missing_objects += missing;
+            } else {
+                report.verified_entries += 1;
+            }
+        }
+        for at in stale.into_iter().rev() {
+            self.shared.remove_record(&mut state, at);
+            report.dropped_stale_entries += 1;
+        }
+        let named: HashSet<[u8; 32]> = state
+            .records
+            .iter()
+            .flat_map(|record| record.objects.iter().map(|(id, _)| id.0))
+            .collect();
+        for (id, _, _) in &objects {
+            if !named.contains(&id.0) && !state.pinned.contains_key(&id.0) {
+                self.shared.root.remove_object(id);
+                report.removed_orphan_objects += 1;
+            }
+        }
+        Ok(report)
     }
 
     /// Streams the entry into `sink(object, offset, bytes)` in object order, every byte verified

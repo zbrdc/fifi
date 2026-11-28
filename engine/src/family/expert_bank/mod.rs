@@ -9,6 +9,7 @@
 //! are stated there.
 
 pub(crate) mod bank_tier;
+pub(crate) mod dense_stream;
 pub(crate) mod doorbell;
 pub(crate) mod extent_read;
 pub(crate) mod host_tier;
