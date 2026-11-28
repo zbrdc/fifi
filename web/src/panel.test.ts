@@ -5,10 +5,12 @@ import {
   engineErrorLines,
   engineStageLine,
   liveSpeeds,
+  mlxExecutionLine,
   pollPlan,
   prefixHitRate,
   refreshRecentRows,
   requestTotals,
+  schedulerLines,
   settingsLines,
   sparkArea,
   sparkPath,
@@ -316,4 +318,45 @@ test("spark paths need two points and stay in the viewBox", () => {
   strictEqual(sparkPath([0, 10]), "M0.00,30.00L100.00,4.00");
   ok(sparkArea([0, 10]).endsWith("L100,32L0,32Z"));
   strictEqual(sparkPath([null, 5]), "M0.00,30.00L100.00,4.00", "nulls count as zero");
+});
+
+test("mlxExecutionLine and schedulerLines format unified engine facts without conflating live vs cumulative", () => {
+  const base = {
+    id: "e1",
+    model: "m",
+    state: "ready" as const,
+    context_limit: 32768,
+    settings: [],
+  };
+  strictEqual(mlxExecutionLine(base), null);
+  strictEqual(
+    mlxExecutionLine({
+      ...base,
+      execution: { backend: "mlx", configured_prefill_rows: 512, prefill_rows: 256, worker_piece_rows: 128 },
+    }),
+    "MLX · prefill rows 256/512 · piece 128"
+  );
+  deepStrictEqual(schedulerLines(base), []);
+  deepStrictEqual(
+    schedulerLines({
+      ...base,
+      scheduler: {
+        live: 2,
+        queued: 1,
+        max_window: 4,
+        windows: 100,
+        sessions_reused: 12,
+        admitted: 20,
+        deferred: 3,
+        rejected: 0,
+        preempted_recompute: 1,
+        preempted_swap: 0,
+      },
+    }),
+    [
+      "Scheduler now: 2 live · 1 queued · max window 4",
+      "Since start: 20 admitted · 100 windows · 12 pooled sessions reused",
+      "Capacity events (since start): 3 deferred · 1 preempted (recompute)",
+    ]
+  );
 });

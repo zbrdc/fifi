@@ -7,8 +7,6 @@ import { type Model } from "./api";
 import { AboutView, applyTheme } from "./about";
 import { ChatView } from "./chat";
 import { Drawer } from "./drawer";
-import { InternalsView } from "./internals";
-import { fixture as routingFixture } from "./internals.fixture";
 import {
   LiveStore,
   formatModelOption,
@@ -36,7 +34,7 @@ import {
   type ThemeChoice,
 } from "./store";
 
-type ViewName = "chat" | "models" | "monitor" | "internals" | "trace" | "about";
+type ViewName = "chat" | "models" | "monitor" | "trace" | "about";
 type PillState = "offline" | "starting" | "ready" | "busy" | "error" | "auth";
 
 const pillLabels: Record<PillState, string> = {
@@ -537,7 +535,6 @@ function main(): void {
     chat: el<HTMLElement>("view-chat"),
     models: el<HTMLElement>("view-models"),
     monitor: el<HTMLElement>("view-monitor"),
-    internals: el<HTMLElement>("view-internals"),
     trace: el<HTMLElement>("view-trace"),
     about: el<HTMLElement>("view-about"),
   };
@@ -545,14 +542,12 @@ function main(): void {
     chat: "Chat",
     models: "Models",
     monitor: "Monitor",
-    internals: "Internals",
     trace: "Token trace",
     about: "About",
   };
-  new InternalsView(views.internals, routingFixture);
   const modelsView = new ModelsView(views.models);
 
-  function showView(name: ViewName): void {
+  function showView(name: ViewName, monitorTab?: "overview" | "routing"): void {
     currentView = name;
     for (const [key, section] of Object.entries(views) as Array<[ViewName, HTMLElement]>) {
       section.hidden = key !== name;
@@ -563,23 +558,37 @@ function main(): void {
     }
     viewTitle.textContent = viewTitles[name];
     drawerButton.hidden = name !== "chat";
-    if (name === "monitor") void monitor.refresh();
-    else monitor.closeRequestDetail();
+    if (name === "monitor") {
+      if (monitorTab !== undefined) monitor.setTab(monitorTab);
+      void monitor.refresh();
+    } else {
+      monitor.deactivate();
+    }
     if (name === "models") void modelsView.refresh();
     else modelsView.closeDownloads();
     if (name === "about") about.updateModels(latestSnapshot?.models ?? null);
     if (name === "chat") el<HTMLTextAreaElement>("composer-input").focus();
   }
 
-  function routeFromHash(): ViewName {
+  function applyHashRoute(): void {
     const hash = window.location.hash.replace(/^#\/?"?/, "");
-    if (hash === "models" || hash === "monitor" || hash === "internals" || hash === "about") {
-      return hash;
+    // Preserve #internals bookmarks by routing directly to Monitor's MoE routing sub-tab.
+    if (hash === "internals" || hash === "monitor/routing") {
+      showView("monitor", "routing");
+      return;
     }
-    return "chat";
+    if (hash === "monitor") {
+      showView("monitor", "overview");
+      return;
+    }
+    if (hash === "models" || hash === "about") {
+      showView(hash);
+      return;
+    }
+    showView("chat");
   }
 
-  window.addEventListener("hashchange", () => showView(routeFromHash()));
+  window.addEventListener("hashchange", applyHashRoute);
 
   drawerButton.addEventListener("click", () => drawer.toggle());
   document.addEventListener("keydown", (e) => drawer.handleKeydown(e));
@@ -607,7 +616,7 @@ function main(): void {
     if (!document.hidden) void triggerRefresh(false);
   });
 
-  showView(routeFromHash());
+  applyHashRoute();
   drawer.restoreDocked(loadSettings().inspectorOpen);
   void renderChatList();
   void triggerRefresh(false);

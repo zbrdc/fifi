@@ -19,9 +19,11 @@ import {
   engineErrorLines,
   engineStageLine,
   liveSpeeds,
+  mlxExecutionLine,
   prefixHitRate,
   refreshRecentRows,
   requestTotals,
+  schedulerLines,
   settingsLines,
   sparkArea,
   sparkPath,
@@ -29,6 +31,8 @@ import {
   type ActiveSnapshot,
   type PanelData,
 } from "./panel";
+import { InternalsView } from "./internals";
+import { fixture as routingFixture } from "./internals.fixture";
 import { byteRate, cpuUtilization, groupSpeed, speedSummary } from "./speed";
 import { appendPoint, HISTORY_KEY, parseHistory, serialize, values, type SparkPoint } from "./sparkstore";
 import { copyText, downloadText, flashCopied } from "./copy";
@@ -70,6 +74,9 @@ export class MonitorView {
   private activeTotalPerSecond = 0;
   private readonly scroll = document.createElement("div");
   private readonly requestDrawer = document.createElement("dialog");
+  private readonly routingHost = document.createElement("div");
+  private readonly routingView: InternalsView;
+  private activeTab: "overview" | "routing" = "overview";
   private requestKey: string | null = null;
   /** GPU telemetry from /v1/telemetry; null when unprobed or down. */
   private telemetry: TelemetryInfo | null = null;
@@ -102,6 +109,8 @@ export class MonitorView {
       (trigger ?? this.scroll.querySelector<HTMLButtonElement>(".monitor-refresh"))?.focus();
     });
     section.replaceChildren(this.scroll, this.requestDrawer);
+    this.routingHost.className = "monitor-routing-pane";
+    this.routingView = new InternalsView(this.routingHost, routingFixture);
     try {
       const stored = parseHistory(window.localStorage.getItem(HISTORY_KEY), Date.now());
       this.decodePoints = stored.decode;
@@ -247,6 +256,18 @@ export class MonitorView {
     if (this.requestDrawer.open) this.requestDrawer.close();
   }
 
+  setTab(tab: "overview" | "routing"): void {
+    this.activeTab = tab;
+    if (tab === "routing") this.routingView.activate();
+    else this.routingView.deactivate();
+    this.render();
+  }
+
+  deactivate(): void {
+    this.closeRequestDetail();
+    this.routingView.deactivate();
+  }
+
   private async refreshLogs(): Promise<void> {
     try {
       this.logs = (await listLogs(AbortSignal.timeout(4000))).events.slice(-200);
@@ -388,7 +409,7 @@ export class MonitorView {
       [queue === null ? "—" : String(queue), "waiting"],
       [inFlight === null || inFlight.length === 0 ? "—" : this.activeTotalPerSecond.toFixed(1), "tok/s now · all requests"],
       [decode === null ? "—" : decode.toFixed(1), "tok/s median · finished"],
-      [load === null ? "—" : Math.round(load) + "%", "GPU load · " + (total === 0 ? "no data" : formatBytes(used) + " / " + formatBytes(total))],
+      [load === null ? "—" : Math.round(load) + "%", "GPU load · VRAM (all procs) " + (total === 0 ? "no data" : formatBytes(used) + " / " + formatBytes(total))],
     ];
     const host = this.data.system?.host;
     const ramUsed = typeof host?.mem_total_bytes === "number" && typeof host?.mem_available_bytes === "number"
@@ -440,6 +461,32 @@ export class MonitorView {
     refresh.addEventListener("click", () => void this.refresh());
     head.append(h2, live, refresh);
     column.append(head);
+
+    const tabs = document.createElement("div");
+    tabs.className = "monitor-tabs";
+    tabs.setAttribute("role", "tablist");
+    tabs.setAttribute("aria-label", "Monitor sections");
+    for (const [id, label] of [
+      ["overview", "Overview"],
+      ["routing", "MoE routing"],
+    ] as const) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "monitor-tab";
+      btn.dataset.tab = id;
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(this.activeTab === id));
+      btn.textContent = label;
+      btn.addEventListener("click", () => this.setTab(id));
+      tabs.append(btn);
+    }
+    column.append(tabs);
+
+    if (this.activeTab === "routing") {
+      column.append(this.routingHost);
+      this.scroll.replaceChildren(column);
+      return;
+    }
 
     if (!this.data.healthOk && this.data.checkedAt !== 0) {
       const alert = document.createElement("div");
@@ -518,7 +565,7 @@ export class MonitorView {
       this.hint(
         body,
         this.data.recentError === "unauthorized"
-          ? "Set the API key in About to see the speed panel."
+          ? "Enter the API key in the top bar to see the speed panel."
           : "The recent-requests route failed: " + this.data.recentError
       );
       return card;
@@ -632,7 +679,7 @@ export class MonitorView {
       this.hint(
         body,
         this.logsError === "unauthorized"
-          ? "Set the API key in About to see server events."
+          ? "Enter the API key in the top bar to see server events."
           : this.logsError === null
             ? "Waiting for the server."
             : "Server events unavailable (" + this.logsError + ")."
@@ -665,12 +712,12 @@ export class MonitorView {
 
   /** The probe runs out of process; its failure is a stated reason, not empty bars. */
   private renderGpuCard(): HTMLElement {
-    const { card, body } = this.card("GPUs", "Per-card utilisation, VRAM, temperature, and power.");
+    const { card, body } = this.card("GPUs", "GPU-wide utilisation, VRAM (all processes), temperature, and power.");
     if (this.telemetryError !== null) {
       this.hint(
         body,
         this.telemetryError === "unauthorized"
-          ? "Set the API key in About to see GPU telemetry."
+          ? "Enter the API key in the top bar to see GPU telemetry."
           : "The telemetry route failed: " + this.telemetryError
       );
       return card;
@@ -694,7 +741,7 @@ export class MonitorView {
         this.bar(block, "Utilisation", Math.round(gpu.util_percent) + "%", gpu.util_percent / 100);
       }
       if (gpu.mem_used_bytes !== null && gpu.mem_total_bytes !== null && gpu.mem_total_bytes > 0) {
-        this.bar(block, "VRAM", formatBytes(gpu.mem_used_bytes) + " / " + formatBytes(gpu.mem_total_bytes),
+        this.bar(block, "GPU VRAM (all processes)", formatBytes(gpu.mem_used_bytes) + " / " + formatBytes(gpu.mem_total_bytes),
           gpu.mem_used_bytes / gpu.mem_total_bytes,
           gpu.mem_used_bytes / gpu.mem_total_bytes > 0.92 ? "danger" : undefined);
       }
@@ -719,7 +766,7 @@ export class MonitorView {
       this.hint(
         body,
         this.data.systemError === "unauthorized"
-          ? "Set the API key in About to see system facts."
+          ? "Enter the API key in the top bar to see system facts."
           : "The system route failed: " + this.data.systemError
       );
       return card;
@@ -757,7 +804,7 @@ export class MonitorView {
       this.hint(
         body,
         this.data.modelsError === "unauthorized"
-          ? "Set the API key in About to see the engines."
+          ? "Enter the API key in the top bar to see the engines."
           : "The models route failed: " + this.data.modelsError
       );
       return card;
@@ -836,7 +883,7 @@ export class MonitorView {
       this.hint(
         body,
         this.data.recentError === "unauthorized"
-          ? "Set the API key in About to see requests."
+          ? "Enter the API key in the top bar to see requests."
           : "The recent-requests route failed: " + this.data.recentError
       );
       return card;
@@ -881,7 +928,7 @@ export class MonitorView {
       this.hint(
         body,
         this.data.recentError === "unauthorized"
-          ? "Set the API key in About to see requests."
+          ? "Enter the API key in the top bar to see requests."
           : "The recent-requests route failed: " + this.data.recentError
       );
       return card;
@@ -904,7 +951,10 @@ export class MonitorView {
       ["Time", false],
       ["Model", false],
       ["Result", false],
+      ["Prompt", true],
+      ["Out", true],
       ["Queue", true],
+      ["Prefill", true],
       ["First token", true],
       ["Decode", true],
     ] as Array<[string, boolean]>) {
@@ -1047,8 +1097,15 @@ export class MonitorView {
       result.append(status);
     }
     tr.append(model, result);
+    const promptCell =
+      row.reused_tokens > 0
+        ? `${formatTokens(row.prompt_tokens)} (${formatTokens(row.reused_tokens)} reused)`
+        : formatTokens(row.prompt_tokens);
     const cells: Array<[string, string]> = [
+      [promptCell, "num"],
+      [formatTokens(row.completion_tokens), "num"],
       [row.queue_wait_ms == null ? "—" : `${Math.round(row.queue_wait_ms)} ms`, "num"],
+      [row.prefill_ms == null ? "—" : `${Math.round(row.prefill_ms)} ms`, "num"],
       [row.time_to_first_token_ms === null ? "—" : Math.round(row.time_to_first_token_ms) + " ms", "num"],
       [row.decode_tokens_per_second === null ? "—" : row.decode_tokens_per_second.toFixed(1) + " tok/s", "num"],
     ];
@@ -1112,9 +1169,24 @@ export class MonitorView {
       if (systemEngine !== null) {
         const ctx = document.createElement("div");
         ctx.className = "cache-facts";
-        ctx.textContent = "context limit " + formatTokens(systemEngine.context_limit) + " tokens" +
+        ctx.textContent =
+          (systemEngine.family ? systemEngine.family + " · " : "") +
+          "context limit " + formatTokens(systemEngine.context_limit) + " tokens" +
           (systemEngine.queued !== undefined ? " · " + systemEngine.queued + " queued" : "");
         block.append(ctx);
+        const execLine = mlxExecutionLine(systemEngine);
+        if (execLine !== null) {
+          const execEl = document.createElement("div");
+          execEl.className = "cache-facts";
+          execEl.textContent = execLine;
+          block.append(execEl);
+        }
+        for (const sLine of schedulerLines(systemEngine)) {
+          const sEl = document.createElement("div");
+          sEl.className = "cache-facts";
+          sEl.textContent = sLine;
+          block.append(sEl);
+        }
         const placement = systemEngine.expert_placement;
         if (placement) {
           const label = { resident: "GPU resident", host_streamed: "RAM streaming", disk_streamed: "Disk streaming" }[placement.mode];

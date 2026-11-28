@@ -1,5 +1,6 @@
 import {
-  type EngineSummary, type HubCache, type HubDownloadJob, type HubSearchRow, type HubTree, type ResourceEstimate,
+  type AddEngineRequest, type EngineSummary, type HubCache, type HubDownloadJob,
+  type HubSearchRow, type HubTree, type ResourceEstimate,
   addEngine, cancelHubDownload, getHubTree, getSystem, getTelemetry, listEngines, listHubCache, listHubDownloads,
   removeEngine, searchHubModels, startHubDownload,
 } from "./api.js";
@@ -63,7 +64,7 @@ function card(title: string, description?: string): { root: HTMLElement; body: H
 function capacityStrip(budget: FitBudget | null): HTMLDListElement {
   const strip = el("dl", "", "models-capacity");
   const entries = [
-    ["Free VRAM", budget ? available(budget.vram) : "…"],
+    ["Free GPU VRAM (best card)", budget ? available(budget.vram) : "…"],
     ["Available RAM", budget ? available(budget.ram) : "…"],
     ["SSD", "Not reported"],
   ];
@@ -159,21 +160,49 @@ export function snapshotStatus(snapshot: {
   return `serves as ${snapshot.families.join(", ")}`;
 }
 
+/** Build a POST /v1/engines request from a snapshot path and optional launch controls. */
+export function buildServeRequest(
+  modelDir: string,
+  opts: { contextLimit?: string; kvDtype?: string } = {},
+): AddEngineRequest {
+  const req: AddEngineRequest = { model_dir: modelDir };
+  const rawCtx = opts.contextLimit?.trim() ?? "";
+  if (rawCtx !== "") {
+    const parsed = Number(rawCtx);
+    if (Number.isInteger(parsed) && parsed > 0) req.context_limit = parsed;
+  }
+  const kv = opts.kvDtype?.trim() ?? "";
+  if (kv !== "") req.kv_dtype = kv;
+  return req;
+}
+
+/** Summary line for one running engine row. */
+export function engineDetailLine(engine: EngineSummary): string {
+  const ctx =
+    engine.context_limit !== undefined && engine.context_limit > 0
+      ? `${formatTokens(engine.context_limit)} token context`
+      : "context pending";
+  const origin = engine.supervised
+    ? "Supervised worker (frees memory on stop)"
+    : engine.runtime_added
+      ? "Runtime"
+      : "Server config";
+  return `${engine.id} · ${ctx} · ${origin}`;
+}
+
 export class ModelsView {
   private readonly discovery = card("Find a model", "Search Hugging Face by model name or owner/repository.");
   private readonly library = card("Local cache");
   private readonly serving = card("Engines");
+  private readonly downloadsCard = card("Downloads");
   private readonly queryInput = el("input", "", "text-field");
   private readonly format = el("select", "", "text-field");
   private readonly feedback = el("p", "", "models-feedback");
   private readonly searchStatus = el("p", "", "models-muted models-search-status");
   private readonly results = el("div", "", "models-results");
   private readonly capacity = el("div");
-  private readonly downloadDrawer = el("dialog", "", "side-drawer models-download-drawer");
-  private readonly downloadList = el("div", "", "models-download-list");
+  private readonly downloadList = el("div", "", "models-download-list-inline");
   private readonly downloadFeedback = el("p", "", "models-feedback");
-  private readonly downloadLauncher = button("Downloads", () => this.openDownloads());
-  private readonly closeDownloadButton = button("Close", () => this.closeDownloads(), "Close downloads");
   private readonly clearFinishedButton = button("Clear finished", () => this.clearFinishedDownloads());
   // The server owns downloads and files. Clearing affects this page's list only.
   private readonly clearedDownloads = new Set<number>();
@@ -194,74 +223,61 @@ export class ModelsView {
     this.searchStatus.setAttribute("role", "status");
     this.buildSearch();
     this.buildDownloads();
-    this.discovery.root.prepend(this.downloadLauncher);
-    for (const section of [this.library, this.serving]) {
-      section.body.append(empty("Loading…"));
+
+    for (const s of [this.library, this.serving]) {
+      s.body.append(empty("Loading…"));
     }
-    const local = el("aside", "", "models-local");
+
+    const local = el("div", "", "models-local");
     local.setAttribute("aria-label", "Local model status");
-    local.append(hardware.root, this.serving.root, this.library.root,
+    const refreshRow = el("div", "", "models-local-actions");
+    refreshRow.append(
       button("Refresh local status", () => {
         void this.readBudget();
         void this.refresh(true);
       }),
     );
+    local.append(hardware.root, this.serving.root, this.downloadsCard.root, this.library.root, refreshRow);
 
     const content = el("div", "", "models-content");
-    content.append(this.discovery.root, local);
-    section.replaceChildren(content, this.downloadDrawer);
+    content.append(local, this.discovery.root);
+    section.replaceChildren(content);
   }
 
   private buildDownloads(): void {
-    const title = el("h2", "Downloads");
-    title.id = "models-download-title";
-    this.downloadDrawer.id = "models-downloads";
-    this.downloadDrawer.setAttribute("aria-labelledby", title.id);
-    this.downloadLauncher.classList.add("models-download-launcher");
-    this.downloadLauncher.setAttribute("aria-haspopup", "dialog");
-    this.downloadLauncher.setAttribute("aria-controls", this.downloadDrawer.id);
-    this.downloadDrawer.addEventListener("close", () => this.downloadLauncher.focus({ preventScroll: true }));
-    this.closeDownloadButton.autofocus = true;
-    const head = el("header", "", "side-drawer-head");
-    head.append(title, this.closeDownloadButton);
-    const tools = el("div", "", "models-download-tools");
-    const hint = el("p", "Clearing the list keeps active downloads and cached files.", "models-muted");
-    tools.append(this.clearFinishedButton, hint, this.downloadFeedback);
+    this.downloadsCard.root.id = "models-downloads";
+    this.downloadsCard.root.hidden = true;
+    const tools = el("div", "", "models-download-tools-inline");
+    const hint = el("p", "Clearing removes finished entries from this view only.", "models-muted");
     this.downloadFeedback.setAttribute("role", "status");
     this.clearFinishedButton.disabled = true;
-    this.downloadList.append(empty("Loading…"));
-    this.downloadDrawer.append(head, tools, this.downloadList);
-  }
-
-  private openDownloads(): void {
-    if (this.downloadDrawer.open) return;
-    this.downloadFeedback.textContent = "";
-    this.downloadDrawer.showModal();
-    void this.refresh();
+    tools.append(this.clearFinishedButton, hint);
+    this.downloadsCard.body.append(tools, this.downloadFeedback, this.downloadList);
   }
 
   closeDownloads(): void {
-    if (this.downloadDrawer.open) this.downloadDrawer.close();
+    // Downloads render inline; kept as a no-op hook for view switching.
   }
 
   private clearFinishedDownloads(): void {
     for (const job of this.downloads) {
       if (job.state !== "downloading") this.clearedDownloads.add(job.id);
     }
-    this.closeDownloadButton.focus();
     this.replaceRows(this.downloadList, this.downloadRows());
     this.downloadFeedback.textContent = "Finished downloads cleared from this view.";
   }
 
   private downloadRows(): HTMLElement[] {
     const activeCount = this.downloads.filter((job) => job.state === "downloading").length;
-    const label = activeCount ? `Downloads · ${activeCount} active` : "Downloads";
-    this.downloadLauncher.textContent = label;
-    this.downloadLauncher.setAttribute("aria-label", label);
     const visible = this.downloads.filter((job) => job.state === "downloading" || !this.clearedDownloads.has(job.id));
     this.clearFinishedButton.disabled = visible.length === activeCount;
     visible.sort((a, b) => Number(b.state === "downloading") - Number(a.state === "downloading") || b.id - a.id);
-    return visible.length ? visible.map((job) => this.downloadRow(job)) : [empty("No downloads to show.")];
+    this.downloadsCard.root.hidden = visible.length === 0;
+    const heading = this.downloadsCard.root.querySelector("h2");
+    if (heading !== null) {
+      heading.textContent = activeCount > 0 ? `Downloads · ${activeCount} active` : "Downloads";
+    }
+    return visible.length ? visible.map((job) => this.downloadRow(job)) : [];
   }
 
   private buildSearch(): void {
@@ -423,7 +439,7 @@ export class ModelsView {
       this.clearedDownloads.delete(id);
       return `Download started for ${model.id}.`;
     }, this.feedback, () => {
-      if (control.closest<HTMLElement>("#view-models")?.hidden === false) this.openDownloads();
+      this.downloadsCard.root.hidden = false;
     }), `Download full revision for ${model.id}`);
     const compare = button("Compare sizes & fit", (control) => {
       content.hidden = !content.hidden;
@@ -472,7 +488,7 @@ export class ModelsView {
     diskLabel.append(disk);
     const targets = el("div", "", "models-fit-targets");
     targets.append(
-      el("span", `${available(budget.vram)} free VRAM (best single GPU)`),
+      el("span", `${available(budget.vram)} free GPU VRAM (best single GPU)`),
       el("span", `${available(budget.ram)} available RAM`),
       diskLabel,
     );
@@ -579,10 +595,38 @@ export class ModelsView {
         item.append(revision, badge(state, snapshot.complete && snapshot.servable ? "models-ready" : "models-warning"),
           el("p", snapshotStatus(snapshot), "models-muted"));
         if (snapshot.complete && snapshot.servable) {
-          item.append(button("Serve", (control) => void this.act(control, async () => {
-            const engine = await addEngine({ model_dir: snapshot.path });
-            return `Started engine ${engine.id} for ${engine.model}. See Engines for its status.`;
-          }), `Serve ${model.repo} at ${snapshot.commit.slice(0, 8)}`));
+          const ctxInput = el("input", "", "text-field");
+          ctxInput.type = "number";
+          ctxInput.min = "1";
+          ctxInput.placeholder = "auto";
+          ctxInput.setAttribute("aria-label", `Context limit for ${model.repo}`);
+          const kvSelect = el("select", "", "text-field");
+          kvSelect.setAttribute("aria-label", `KV dtype for ${model.repo}`);
+          for (const [label, value] of [["KV: auto", ""], ["q8", "q8"], ["bf16", "bf16"], ["f32", "f32"]]) {
+            kvSelect.add(new Option(label, value));
+          }
+          const launchOpts = el("details", "", "models-details models-launch-opts");
+          launchOpts.dataset.key = "launch-" + snapshot.path;
+          const optsGrid = el("div", "", "models-launch-grid");
+          const ctxLabel = el("label", "Context limit");
+          ctxLabel.append(ctxInput);
+          const kvLabel = el("label", "KV dtype");
+          kvLabel.append(kvSelect);
+          optsGrid.append(ctxLabel, kvLabel);
+          launchOpts.append(el("summary", "Launch options"), optsGrid);
+
+          const serveRow = el("div", "", "models-actions");
+          serveRow.append(
+            button("Serve", (control) => void this.act(control, async () => {
+              const req = buildServeRequest(snapshot.path, {
+                contextLimit: ctxInput.value,
+                kvDtype: kvSelect.value,
+              });
+              const engine = await addEngine(req);
+              return `Started engine ${engine.id} for ${engine.model}. See Engines for its status.`;
+            }), `Serve ${model.repo} at ${snapshot.commit.slice(0, 8)}`),
+          );
+          item.append(serveRow, launchOpts);
         }
         if (snapshot.estimate) {
           const estimate = estimateDetails(snapshot.estimate);
@@ -601,8 +645,11 @@ export class ModelsView {
 
   private engineRow(engine: EngineSummary): HTMLElement {
     const label = { loading: "Loading", ready: "Ready", busy: "Busy", error: "Error", stopped: "Stopped", "native-failed": "Failed" }[engine.state];
-    const node = row(engine.model, `${engine.id} · ${formatTokens(engine.context_limit)} token context · ${engine.runtime_added ? "Runtime" : "Server config"}`,
-      badge(label, engine.state === "ready" ? "models-ready" : ""));
+    const node = row(
+      engine.model,
+      engineDetailLine(engine),
+      badge(label, engine.state === "ready" ? "models-ready" : ""),
+    );
     if (engine.error ?? engine.load_stage) {
       node.append(el("p", engine.error?.message ?? engine.load_stage, "models-muted"));
     }

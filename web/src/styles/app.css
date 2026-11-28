@@ -1306,6 +1306,31 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
 .monitor-column { max-width: 1140px; padding: clamp(18px, 3vw, 40px); }
 .monitor-head { flex-wrap: wrap; }
 .monitor-head h2 { font-size: var(--fifi-size-6); letter-spacing: -.03em; }
+.monitor-tabs {
+  display: flex;
+  gap: var(--fifi-space-4);
+  border-bottom: 1px solid var(--fifi-hairline);
+  margin-bottom: var(--fifi-space-2);
+}
+.monitor-tab {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  padding: var(--fifi-space-2) 0;
+  background: none;
+  color: var(--fifi-text-secondary);
+  font-size: var(--fifi-size-2);
+  font-weight: 500;
+  cursor: pointer;
+}
+.monitor-tab:hover { color: var(--fifi-text); }
+.monitor-tab[aria-selected="true"] {
+  border-bottom-color: var(--fifi-accent);
+  color: var(--fifi-text);
+  font-weight: 600;
+}
+.monitor-routing-pane .panel-head { margin-top: var(--fifi-space-3); }
+.monitor-routing-pane .panel-head h3 { margin: 0; font-size: var(--fifi-size-4); font-weight: 650; flex: 1; }
 .monitor-section { min-width: 0; padding-block: var(--fifi-space-4); border-top: 1px solid var(--fifi-hairline); }
 .monitor-section h2 { margin: 0 0 var(--fifi-space-1); font-size: var(--fifi-size-4); font-weight: 650; }
 .monitor-section .sub { margin: 0 0 var(--fifi-space-3); color: var(--fifi-text-secondary); font-size: var(--fifi-size-2); }

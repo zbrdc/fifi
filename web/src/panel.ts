@@ -182,6 +182,41 @@ export function settingsLines(engine: SystemEngineFor): string[] {
   );
 }
 
+/** Startup MLX execution plan summary when published by the worker. */
+export function mlxExecutionLine(engine: SystemEngineFor): string | null {
+  const exec = engine.execution;
+  if (exec === undefined) return null;
+  return (
+    exec.backend.toUpperCase() +
+    " · prefill rows " +
+    exec.prefill_rows +
+    "/" +
+    exec.configured_prefill_rows +
+    " · piece " +
+    exec.worker_piece_rows
+  );
+}
+
+/** Unified batch scheduler facts: separates live/queued depth from cumulative
+ * counters since engine start, and distinguishes session pool reuse from prefix cache hits. */
+export function schedulerLines(engine: SystemEngineFor): string[] {
+  const sched = engine.scheduler;
+  if (sched === undefined) return [];
+  const lines = [
+    `Scheduler now: ${sched.live} live · ${sched.queued} queued · max window ${sched.max_window}`,
+    `Since start: ${sched.admitted} admitted · ${sched.windows} windows · ${sched.sessions_reused} pooled sessions reused`,
+  ];
+  const pressure: string[] = [];
+  if (sched.deferred > 0) pressure.push(`${sched.deferred} deferred`);
+  if (sched.rejected > 0) pressure.push(`${sched.rejected} rejected`);
+  if (sched.preempted_recompute > 0) pressure.push(`${sched.preempted_recompute} preempted (recompute)`);
+  if (sched.preempted_swap > 0) pressure.push(`${sched.preempted_swap} preempted (swap)`);
+  if (pressure.length > 0) {
+    lines.push("Capacity events (since start): " + pressure.join(" · "));
+  }
+  return lines;
+}
+
 export interface RequestTotals {
   total: number;
   ok: number;

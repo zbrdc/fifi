@@ -1,6 +1,13 @@
 import { test } from "node:test";
-import { strictEqual } from "node:assert";
-import { statusOf, stopQuestion, stoppedLine, snapshotStatus } from "./models.js";
+import { deepStrictEqual, strictEqual } from "node:assert";
+import {
+  buildServeRequest,
+  engineDetailLine,
+  statusOf,
+  stopQuestion,
+  stoppedLine,
+  snapshotStatus,
+} from "./models.js";
 import { searchHubModels, startHubDownload, type HubDownloadJob } from "./api.js";
 import { assessFit, ggufVariants } from "./model-fit.js";
 
@@ -128,5 +135,44 @@ test("the page offers Serve only for a complete snapshot of a known family", () 
   strictEqual(
     snapshotStatus({ complete: true, servable: false, families: [] }),
     "no family of this build recognises it",
+  );
+});
+
+test("buildServeRequest omits blank options and passes valid context_limit and kv_dtype", () => {
+  deepStrictEqual(buildServeRequest("/cache/snap"), { model_dir: "/cache/snap" });
+  deepStrictEqual(
+    buildServeRequest("/cache/snap", { contextLimit: "65536", kvDtype: "q8" }),
+    { model_dir: "/cache/snap", context_limit: 65536, kv_dtype: "q8" },
+  );
+  deepStrictEqual(
+    buildServeRequest("/cache/snap", { contextLimit: "-5", kvDtype: "" }),
+    { model_dir: "/cache/snap" },
+  );
+});
+
+test("engineDetailLine distinguishes supervised workers from in-process runtime engines", () => {
+  strictEqual(
+    engineDetailLine({
+      id: "w1",
+      model: "flash",
+      model_dir: "/m",
+      state: "ready",
+      context_limit: 32768,
+      runtime_added: true,
+      memory_held_until_restart: false,
+      supervised: true,
+    }),
+    "w1 · 33k token context · Supervised worker (frees memory on stop)",
+  );
+  strictEqual(
+    engineDetailLine({
+      id: "e1",
+      model: "q36",
+      model_dir: "/m",
+      state: "loading",
+      runtime_added: false,
+      memory_held_until_restart: true,
+    }),
+    "e1 · context pending · Server config",
   );
 });

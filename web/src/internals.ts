@@ -165,11 +165,13 @@ function div(cls: string): HTMLElement {
 export class InternalsView {
   private selectedToken = 0;
   private detail: HTMLElement | null = null;
-  private packet: RoutingTracePacket;
+  private packet: RoutingTracePacket | null = null;
   private readonly fixture: RoutingTracePacket;
   private badge: HTMLElement | null = null;
   private toggle: HTMLButtonElement | null = null;
-  private live = false;
+  private live = true;
+  private active = false;
+  private statusText = "Live — checking routing stage…";
   private polling: number | null = null;
   private fetching = false;
 
@@ -178,25 +180,41 @@ export class InternalsView {
     fixture: RoutingTracePacket
   ) {
     this.fixture = fixture;
-    this.packet = fixture;
     this.render();
   }
 
-  /** Switches to the live routing ring and polls it every 2 s. Errors
-   * keep the last good packet and show the reason in the badge (the
-   * stage-off 404 carries the enabling hint). */
+  /** Start polling the live routing ring when the routing tab is visible. */
+  activate(): void {
+    this.active = true;
+    if (this.live) {
+      this.startPolling();
+      void this.refreshLive();
+    }
+  }
+
+  /** Stop polling when leaving Monitor or switching back to Overview. */
+  deactivate(): void {
+    this.active = false;
+    this.stopPolling();
+  }
+
+  /** Switches to the live routing ring and polls it every 2 s while active. */
   async goLive(): Promise<void> {
     this.live = true;
-    this.startPolling();
+    this.packet = null;
+    this.statusText = "Live — checking routing stage…";
+    this.render();
+    if (this.active) this.startPolling();
     await this.refreshLive();
   }
 
-  /** Back to the recorded fixture; stops the poll. */
+  /** Loads the recorded sample fixture explicitly on demand; stops the poll. */
   useFixture(): void {
     this.live = false;
     this.stopPolling();
     this.packet = this.fixture;
     this.selectedToken = 0;
+    this.statusText = "Recorded sample — not live";
     this.render();
   }
 
@@ -220,25 +238,23 @@ export class InternalsView {
         const live = await getRouteTrace();
         const packet = liveRoutingPacket(live);
         if (packet === null) {
-          // The two null causes say different things: no facts means no
-          // routing stage exists (flag off on a fresh process, or a
-          // non-qwen36-native engine); facts with no steps means the
-          // stage exists but nothing decoded yet.
           const noStage = live.layers === null;
-          this.setBadge(
-            noStage
-              ? "Live \u2014 no routing stage (qwen36 native layout, Q36_ROUTE_STAGE=1)"
-              : "Live \u2014 ring empty (no decode steps yet)"
-          );
+          this.packet = null;
+          this.statusText = noStage
+            ? "Live — no routing stage (qwen36 native layout, Q36_ROUTE_STAGE=1)"
+            : "Live — ring empty (no decode steps yet)";
+          this.render();
         } else {
           this.packet = packet;
           this.selectedToken = Math.min(this.selectedToken, packet.summary.tokens - 1);
+          this.statusText = "Live — last " + packet.summary.tokens + " decode steps";
           this.render();
-          this.setBadge("Live \u2014 last " + packet.summary.tokens + " decode steps");
         }
       } catch (err) {
         const note = err instanceof ApiError ? err.message : "server unreachable";
-        this.setBadge("Live unavailable \u2014 " + note);
+        this.statusText = "Live unavailable — " + note;
+        if (this.packet === null) this.render();
+        else this.setBadge(this.statusText);
       }
     } finally {
       this.fetching = false;
@@ -246,6 +262,7 @@ export class InternalsView {
   }
 
   private setBadge(text: string): void {
+    this.statusText = text;
     if (this.badge !== null) this.badge.textContent = text;
   }
 
@@ -273,26 +290,33 @@ export class InternalsView {
 
   private render(): void {
     this.section.textContent = "";
-    const scroll = div("panel-scroll");
-    const column = div("panel-column");
     const head = div("panel-head");
-    const h2 = document.createElement("h2");
-    h2.textContent = "Internals";
+    const h2 = document.createElement("h3");
+    h2.textContent = "MoE routing ring";
     const badge = document.createElement("span");
     badge.className = "fixture-badge";
-    badge.textContent = "Recorded fixture \u2014 not live";
+    badge.textContent = this.statusText;
     this.badge = badge;
     const toggle = document.createElement("button");
     toggle.type = "button";
     toggle.className = "live-toggle";
-    toggle.textContent = "Go live";
+    toggle.textContent = this.live ? "Load recorded sample" : "Back to live";
     toggle.addEventListener("click", () => {
       if (this.live) this.useFixture();
       else void this.goLive();
     });
     this.toggle = toggle;
     head.append(h2, badge, toggle);
-    column.append(head);
+    this.section.append(head);
+
+    if (this.packet === null) {
+      const empty = document.createElement("p");
+      empty.className = "panel-hint";
+      empty.textContent =
+        "No live routing steps are available from this engine. Start a supported MoE build with Q36_ROUTE_STAGE=1 to inspect live routing, or load the recorded sample to preview the heatmap.";
+      this.section.append(empty);
+      return;
+    }
 
     const { summary } = this.packet;
     const name = this.packet.checkpoint.split("/").pop() ?? this.packet.checkpoint;
@@ -307,22 +331,17 @@ export class InternalsView {
     );
     this.fact(traceBody, "Experts seen", summary.experts_seen + " of " + summary.experts);
     this.fact(traceBody, "Mode", this.packet.step_mode + " step, " + this.packet.routing + " routing");
-    column.append(traceCard);
-
-    column.append(this.histogramCard());
-    column.append(this.routingCard());
+    this.section.append(traceCard, this.histogramCard(), this.routingCard());
 
     const note = document.createElement("p");
     note.className = "panel-hint";
     note.textContent = this.packet.path_note;
-    column.append(note);
-
-    scroll.append(column);
-    this.section.append(scroll);
+    this.section.append(note);
   }
 
   private histogramCard(): HTMLElement {
-    const { summary } = this.packet;
+    const packet = this.packet!;
+    const { summary } = packet;
     const { card, body } = this.card("Most-selected experts");
     const total = totalPicks(summary.expert_histogram);
     const bars = div("expert-bars");
@@ -342,7 +361,8 @@ export class InternalsView {
   }
 
   private routingCard(): HTMLElement {
-    const { summary } = this.packet;
+    const packet = this.packet!;
+    const { summary } = packet;
     const { card, body } = this.card("Routing map — one row per layer, one column per token; click a cell");
     const wrap = div("heat");
     const grid = div("heat-grid");
@@ -350,7 +370,7 @@ export class InternalsView {
     const corner = div("lab");
     corner.textContent = "L";
     grid.append(corner);
-    for (const row of this.packet.layer_rows) {
+    for (const row of packet.layer_rows) {
       const label = div("lab");
       label.textContent = String(row.layer);
       grid.append(label);
@@ -382,13 +402,14 @@ export class InternalsView {
   private renderDetail(): void {
     this.renderToggleState();
     const node = this.detail;
-    if (node === null) return;
+    const packet = this.packet;
+    if (node === null || packet === null) return;
     node.replaceChildren();
     const heading = document.createElement("h4");
     heading.textContent = "Token " + this.selectedToken + " — picks per layer (expert · gate)";
     node.append(heading);
     const layers = div("pick-layers");
-    for (const layer of tokenColumn(this.packet, this.selectedToken)) {
+    for (const layer of tokenColumn(packet, this.selectedToken)) {
       const line = div("pick-line");
       const lab = div("lab");
       lab.textContent = "L" + layer.layer;
@@ -412,13 +433,12 @@ export class InternalsView {
     }
   }
 
-  /** The toggle text follows the mode; called after renders and clicks. */
   private renderToggleState(): void {
     if (this.toggle !== null) {
-      this.toggle.textContent = this.live ? "Back to fixture" : "Go live";
+      this.toggle.textContent = this.live ? "Load recorded sample" : "Back to live";
     }
-    if (!this.live && this.badge !== null) {
-      this.badge.textContent = "Recorded fixture \u2014 not live";
+    if (this.badge !== null) {
+      this.badge.textContent = this.statusText;
     }
   }
 }

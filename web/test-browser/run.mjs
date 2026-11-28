@@ -250,6 +250,10 @@ try {
   })()`));
 
   await waitFor(() => evaluate("!!document.querySelector('.req-inspect')"), "request row");
+  check("recent requests table shows prompt, output, and prefill inline", await evaluate(`(() => {
+    const row = document.querySelector('.req-inspect')?.closest('tr')?.textContent ?? '';
+    return row.includes('100 (10 reused)') && row.includes('40 ms');
+  })()`));
   await evaluate("document.querySelector('.req-inspect').click(); true");
   await waitFor(() => evaluate("document.querySelector('#monitor-request-detail').open"), "detail drawer");
   check("request detail drawer shows request facts", await evaluate("document.querySelector('#monitor-request-detail').textContent.includes('Prompt tokens')"));
@@ -257,6 +261,14 @@ try {
     "document.querySelector('#monitor-request-detail').textContent.includes('4 admit passes · 2 experts moved · 1 KiB queued for copy')"
   ));
   await evaluate("document.querySelector('#monitor-request-detail button').click(); true");
+
+  // #internals redirects to Monitor's MoE routing tab and defaults to live mode.
+  await evaluate('location.hash = "#internals"; true');
+  await waitFor(() => evaluate("document.querySelector('.monitor-tab[data-tab=\"routing\"]')?.getAttribute('aria-selected') === 'true'"), "internals redirect");
+  check("#internals opens Monitor MoE routing in live mode with opt-in sample button", await evaluate(`(() => {
+    const pane = document.querySelector('.monitor-routing-pane');
+    return !!pane && pane.textContent.includes('Load recorded sample');
+  })()`));
 
   // Discovery: a search with no results can be retried with a format filter.
   await evaluate('location.hash = "#models"; true');
@@ -267,15 +279,12 @@ try {
     return ["Server capacity", "Engines", "Local cache"].every(label =>
       headings.some(heading => heading.textContent === label && heading.getClientRects().length > 0));
   })()`));
-  await waitFor(() => evaluate('document.querySelector(".models-download-launcher").textContent.includes("1 active")'), "active download badge");
-  await evaluate('document.querySelector(".models-download-launcher").click(); true');
-  check("download drawer clears finished entries and keeps active entries", await evaluate(`(() => {
-    const drawer = document.querySelector("#models-downloads");
-    if (!drawer.open || !drawer.textContent.includes("org/finished")) return false;
-    [...drawer.querySelectorAll("button")].find(button => button.textContent === "Clear finished").click();
-    const cleared = !drawer.textContent.includes("org/finished") && drawer.textContent.includes("org/active");
-    drawer.querySelector('[aria-label="Close downloads"]').click();
-    return cleared && !drawer.open;
+  await waitFor(() => evaluate('!document.querySelector("#models-downloads").hidden && document.querySelector("#models-downloads").textContent.includes("1 active")'), "inline downloads section");
+  check("inline downloads clear finished entries and keep active entries", await evaluate(`(() => {
+    const section = document.querySelector("#models-downloads");
+    if (section.hidden || !section.textContent.includes("org/finished")) return false;
+    [...section.querySelectorAll("button")].find(button => button.textContent === "Clear finished").click();
+    return !section.textContent.includes("org/finished") && section.textContent.includes("org/active");
   })()`));
   await evaluate(`(() => {
     const form = document.querySelector('#view-models form');

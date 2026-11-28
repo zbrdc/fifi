@@ -49,9 +49,44 @@ export interface ExpertPlacement {
   slots_per_layer?: number;
 }
 
+export interface MlxExecution {
+  backend: string;
+  configured_prefill_rows: number;
+  prefill_rows: number;
+  worker_piece_rows: number;
+  decisions?: unknown[];
+}
+
+export interface EngineSamplingDefaults {
+  temperature: number;
+  top_p: number;
+  top_k: number;
+}
+
+export interface EngineSchedulerInfo {
+  live: number;
+  queued: number;
+  max_window: number;
+  windows: number;
+  sessions_reused: number;
+  admitted: number;
+  deferred: number;
+  rejected: number;
+  preempted_recompute: number;
+  preempted_swap: number;
+}
+
+export interface ServerCapabilities {
+  sample_trace: boolean;
+  supervised_engines: boolean;
+  route_trace: boolean;
+  grammar_constrained: boolean;
+}
+
 export interface SystemEngine {
   id: string;
   model: string;
+  family?: string;
   state: EngineState;
   /** Jobs submitted but not yet dequeued; absent on older builds. */
   queued?: number;
@@ -60,13 +95,20 @@ export interface SystemEngine {
    * them — not a re-resolution. Empty where a family composes no
    * per-key origins. */
   settings: EffectiveSetting[];
+  /** Startup MLX execution plan, when the worker published one. */
+  execution?: MlxExecution;
   /** Startup capacities from the loaded backend, not live occupancy. */
   expert_placement?: ExpertPlacement;
+  /** Engine-owned sampling defaults from generation_config.json. */
+  sampling_defaults?: EngineSamplingDefaults;
+  /** Live + cumulative scheduler counters from the unified batch worker. */
+  scheduler?: EngineSchedulerInfo;
 }
 
 export interface SystemInfo {
   version: string;
   backends_compiled: string[];
+  capabilities?: ServerCapabilities;
   host: {
     cpu_threads: number;
     mem_total_bytes: number | { unavailable: string };
@@ -619,10 +661,12 @@ export interface EngineSummary {
   load_stage?: string;
   /** Present only after a failure: the loader's own refusal. */
   error?: EngineErrorInfo;
-  context_limit: number;
+  context_limit?: number;
   runtime_added: boolean;
   /** Stopping this engine returns no memory until the server restarts. */
   memory_held_until_restart: boolean;
+  /** True when the engine runs in an isolated supervised worker process. */
+  supervised?: boolean;
 }
 
 export interface EngineList {
