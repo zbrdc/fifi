@@ -6,6 +6,7 @@
 //! client's. The registry is bounded and evicts the least recently used
 //! binding, after which the id binds again on its next request.
 
+use super::auth::{KeyTable, TenantId};
 use super::error::ServerError;
 use super::reqlog::{ActiveBoard, RecentRing, Sink, default_sink};
 use super::sampler_trace::{SamplerTraceRing, TraceMeta};
@@ -80,7 +81,7 @@ impl EngineEntry {
 }
 
 pub(crate) struct AppState {
-    api_key: Vec<u8>,
+    keys: KeyTable,
     /// The engines this process serves, as one immutable snapshot:
     /// a runtime add or removal swaps the whole list, so a reader
     /// either sees the old set or the new one, never a half swap.
@@ -215,7 +216,7 @@ impl AppState {
             .map(|entry| (entry.family.clone(), entry.id.clone()))
             .collect();
         Self {
-            api_key: api_key.as_bytes().to_vec(),
+            keys: KeyTable::single(api_key.as_bytes()),
             engines: RwLock::new(engines.into_iter().map(Arc::new).collect()),
             owned: Mutex::new(HashMap::new()),
             derive: super::model_serve::build_config,
@@ -241,6 +242,12 @@ impl AppState {
         }
     }
 
+    /// Builder: adds per-tenant API keys while keeping the primary API key.
+    pub(crate) fn with_tenant_keys(mut self, extra: Vec<(String, String)>) -> Self {
+        self.keys = self.keys.with_tenants(extra);
+        self
+    }
+
     /// Builder: run.rs applies the config's `sample_trace` setting.
     pub(crate) fn with_sample_trace(mut self, on: bool) -> Self {
         self.sample_trace = on;
@@ -251,15 +258,25 @@ impl AppState {
         self.sample_trace
     }
 
-    /// Registers one reply's capture buffer at submit: in-progress captures
-    /// count against the ring's budgets from the first token on.
-    pub(crate) fn register_trace(&self, id: &str, meta: TraceMeta, buffer: CaptureHandle) {
-        self.traces.register(id, meta, buffer);
+    /// Registers one reply's capture buffer at submit, bound to the creating tenant:
+    /// in-progress captures count against the ring's budgets from the first token on.
+    pub(crate) fn register_trace(
+        &self,
+        id: &str,
+        tenant: &TenantId,
+        meta: TraceMeta,
+        buffer: CaptureHandle,
+    ) {
+        self.traces.register(id, tenant, meta, buffer);
     }
 
-    /// One reply's trace metadata and buffer, when the ring still holds it.
-    pub(crate) fn sampler_trace(&self, id: &str) -> Option<(TraceMeta, CaptureHandle)> {
-        self.traces.get(id)
+    /// One reply's trace metadata and buffer, when still retained and owned by `tenant`.
+    pub(crate) fn sampler_trace(
+        &self,
+        id: &str,
+        tenant: &TenantId,
+    ) -> Option<(TraceMeta, CaptureHandle)> {
+        self.traces.get(id, tenant)
     }
 
     pub(crate) fn with_web_dir(mut self, dir: std::path::PathBuf) -> Self {
@@ -344,8 +361,8 @@ impl AppState {
         self.keep_alive
     }
 
-    pub(crate) fn api_key(&self) -> &[u8] {
-        &self.api_key
+    pub(crate) fn keys(&self) -> &KeyTable {
+        &self.keys
     }
 
     pub(crate) fn next_completion_id(&self) -> String {

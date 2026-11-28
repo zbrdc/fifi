@@ -4,21 +4,118 @@
 use super::error::ServerError;
 use axum::http::{HeaderMap, header};
 
-/// An empty key rejects every request, so a misconfigured server never runs open.
-pub(crate) fn check_bearer(headers: &HeaderMap, key: &[u8]) -> Result<(), ServerError> {
+/// Logical tenant identity attached to an authenticated request.
+///
+/// Carries the tenant label (never raw secret key bytes). Single-key servers
+/// authenticate every request as [`TenantId::default_tenant`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TenantId(String);
+
+impl TenantId {
+    /// Logical tenant label for the primary process API key.
+    pub(crate) const DEFAULT_NAME: &'static str = "default";
+
+    pub(crate) fn default_tenant() -> Self {
+        Self(Self::DEFAULT_NAME.to_owned())
+    }
+
+    pub(crate) fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone)]
+struct TenantKey {
+    tenant: TenantId,
+    secret: Vec<u8>,
+}
+
+/// Constant-time API key table mapping bearer/API credentials to [`TenantId`].
+#[derive(Clone)]
+pub(crate) struct KeyTable {
+    entries: Vec<TenantKey>,
+}
+
+impl KeyTable {
+    /// Single-key table matching the primary API key as [`TenantId::default_tenant`].
+    pub(crate) fn single(primary_key: &[u8]) -> Self {
+        Self {
+            entries: vec![TenantKey {
+                tenant: TenantId::default_tenant(),
+                secret: primary_key.to_vec(),
+            }],
+        }
+    }
+
+    /// Adds additional `(tenant_id, secret)` entries while keeping the primary key.
+    pub(crate) fn with_tenants(mut self, extra: Vec<(String, String)>) -> Self {
+        for (tenant, secret) in extra {
+            self.entries.push(TenantKey {
+                tenant: TenantId::new(tenant),
+                secret: secret.into_bytes(),
+            });
+        }
+        self
+    }
+
+    /// Evaluates every configured key in constant time without short-circuiting.
+    /// Empty configured secrets never match.
+    pub(crate) fn authenticate_token(&self, token: &[u8]) -> Result<TenantId, ServerError> {
+        let mut matched: Option<TenantId> = None;
+        for entry in &self.entries {
+            let ok = !entry.secret.is_empty() && constant_time_eq(token, &entry.secret);
+            if ok && matched.is_none() {
+                matched = Some(entry.tenant.clone());
+            }
+        }
+        matched.ok_or(ServerError::Unauthorized)
+    }
+}
+
+/// Extracts and validates an `Authorization: Bearer <token>` credential against `keys`.
+pub(crate) fn authenticate_bearer(
+    headers: &HeaderMap,
+    keys: &KeyTable,
+) -> Result<TenantId, ServerError> {
     let value = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .ok_or(ServerError::Unauthorized)?;
     let (scheme, token) = value.split_once(' ').ok_or(ServerError::Unauthorized)?;
-    if scheme.eq_ignore_ascii_case("bearer")
-        && !key.is_empty()
-        && constant_time_eq(token.as_bytes(), key)
-    {
-        Ok(())
+    if scheme.eq_ignore_ascii_case("bearer") {
+        keys.authenticate_token(token.as_bytes())
     } else {
         Err(ServerError::Unauthorized)
     }
+}
+
+/// Authenticates `/v1/messages` routes via `x-api-key` or `Authorization: Bearer`.
+/// A set `x-api-key` must match with no fallback to bearer.
+pub(crate) fn authenticate_messages(
+    headers: &HeaderMap,
+    keys: &KeyTable,
+) -> Result<TenantId, ServerError> {
+    let api_keys = headers.get_all("x-api-key");
+    if api_keys.iter().count() > 1 {
+        return Err(ServerError::Unauthorized);
+    }
+    if let Some(value) = api_keys.iter().next() {
+        return match value.to_str() {
+            Ok(value) => keys.authenticate_token(value.as_bytes()),
+            Err(_) => Err(ServerError::Unauthorized),
+        };
+    }
+    authenticate_bearer(headers, keys)
+}
+
+/// An empty key rejects every request, so a misconfigured server never runs open.
+#[cfg(test)]
+pub(crate) fn check_bearer(headers: &HeaderMap, key: &[u8]) -> Result<(), ServerError> {
+    authenticate_bearer(headers, &KeyTable::single(key)).map(|_| ())
 }
 
 /// Accepts `/v1/messages`: `x-api-key: <key>` (the Anthropic client header) or the
@@ -26,23 +123,14 @@ pub(crate) fn check_bearer(headers: &HeaderMap, key: &[u8]) -> Result<(), Server
 /// is not valid header text or one of several — with no fallback to the bearer
 /// form, because a client that sends both uses one credential. An empty key
 /// rejects every request.
+#[cfg(test)]
 pub(crate) fn check_messages(headers: &HeaderMap, key: &[u8]) -> Result<(), ServerError> {
-    let api_keys = headers.get_all("x-api-key");
-    if api_keys.iter().count() > 1 {
-        return Err(ServerError::Unauthorized);
-    }
-    if let Some(value) = api_keys.iter().next() {
-        return match value.to_str() {
-            Ok(value) if !key.is_empty() && constant_time_eq(value.as_bytes(), key) => Ok(()),
-            _ => Err(ServerError::Unauthorized),
-        };
-    }
-    check_bearer(headers, key)
+    authenticate_messages(headers, &KeyTable::single(key)).map(|_| ())
 }
 
 /// Compares two byte strings without an early exit on the first difference.
 /// A length difference counts as a difference.
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     let mut difference = left.len() ^ right.len();
     for index in 0..left.len().max(right.len()) {
         let a = left.get(index).copied().unwrap_or(0);
@@ -230,5 +318,41 @@ mod tests {
     fn a_zero_padded_string_differs_from_the_original() {
         assert!(!constant_time_eq(b"ab", b"ab\0"));
         assert!(!constant_time_eq(b"ab\0", b"ab"));
+    }
+
+    #[test]
+    fn key_table_resolves_primary_and_tenant_identities() {
+        use super::{KeyTable, TenantId, authenticate_bearer, authenticate_messages};
+        let keys = KeyTable::single(b"sk-primary").with_tenants(vec![
+            ("alpha".to_owned(), "sk-alpha".to_owned()),
+            ("beta".to_owned(), "sk-beta".to_owned()),
+            ("empty".to_owned(), String::new()),
+        ]);
+        assert_eq!(
+            authenticate_bearer(&headers(Some("Bearer sk-primary")), &keys),
+            Ok(TenantId::default_tenant())
+        );
+        assert_eq!(
+            authenticate_bearer(&headers(Some("Bearer sk-alpha")), &keys),
+            Ok(TenantId::new("alpha"))
+        );
+        assert_eq!(
+            authenticate_bearer(&headers(Some("Bearer sk-beta")), &keys),
+            Ok(TenantId::new("beta"))
+        );
+        assert_eq!(
+            authenticate_bearer(&headers(Some("Bearer ")), &keys),
+            Err(ServerError::Unauthorized)
+        );
+        assert_eq!(
+            authenticate_bearer(&headers(Some("Bearer sk-unknown")), &keys),
+            Err(ServerError::Unauthorized)
+        );
+        let mut msg = HeaderMap::new();
+        msg.insert("x-api-key", HeaderValue::from_static("sk-beta"));
+        assert_eq!(
+            authenticate_messages(&msg, &keys),
+            Ok(TenantId::new("beta"))
+        );
     }
 }

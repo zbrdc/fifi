@@ -528,6 +528,7 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
             .clone()
             .unwrap_or_else(|| DEFAULT_LISTEN.to_string()),
         api_key_env: DEFAULT_API_KEY_ENV.to_string(),
+        tenant_keys_env: Default::default(),
         prefix_reuse: Some(false),
         sample_trace: false,
         supervised_engines: false,

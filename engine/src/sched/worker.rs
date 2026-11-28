@@ -45,6 +45,8 @@ use tokio::sync::mpsc;
 #[path = "batch_worker.rs"]
 mod batch_worker;
 
+pub(crate) use batch_worker::TickSnapshot;
+
 /// The state of one engine. The values follow the `Engine.state` order in `server.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -164,6 +166,8 @@ struct Shared {
     no_prefix_store: AtomicBool,
     /// What the batch worker's ticks and session pool did, as counters a reader snapshots.
     ticks: batch_worker::TickCounters,
+    /// Admission and preemption counters for metrics exposition.
+    admission: crate::sched::admission::AdmissionCounters,
 }
 
 struct ActiveJob {
@@ -187,6 +191,7 @@ impl Shared {
             queued: AtomicUsize::new(0),
             no_prefix_store: AtomicBool::new(false),
             ticks: batch_worker::TickCounters::default(),
+            admission: crate::sched::admission::AdmissionCounters::default(),
         }
     }
 
@@ -361,6 +366,29 @@ impl EngineHandle {
     pub(crate) fn queued(&self) -> usize {
         self.shared.queued.load(Ordering::SeqCst)
     }
+
+    /// Point-in-time scheduler and admission snapshot for metrics scraping.
+    pub(crate) fn metrics_snapshot(&self) -> EngineMetricsSnapshot {
+        let live =
+            lock(&self.shared.active).len() + usize::from(lock(&self.shared.running).is_some());
+        EngineMetricsSnapshot {
+            state: self.state(),
+            live,
+            queued: self.queued(),
+            ticks: self.shared.ticks.snapshot(),
+            admission: self.shared.admission.snapshot(),
+        }
+    }
+}
+
+/// Per-engine metrics snapshot consumed by `GET /metrics`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EngineMetricsSnapshot {
+    pub(crate) state: EngineState,
+    pub(crate) live: usize,
+    pub(crate) queued: usize,
+    pub(crate) ticks: TickSnapshot,
+    pub(crate) admission: crate::sched::admission::AdmissionSnapshot,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -743,6 +771,7 @@ fn work<E, F>(
             generation.cancel.store(true, Ordering::SeqCst);
         }
         shared.set_state(EngineState::Busy);
+        shared.admission.record_admitted();
         send_data(&events, JobEvent::Started);
         let events = current.insert(events);
         let plan = PromptPlan {

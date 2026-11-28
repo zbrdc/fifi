@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "245393d91dbdd857a4328d7c0a876c828d38eed28448d58a9bbe39977d5013dc",
+ "x-source-sha256": "365c44f15da3779cb466061092765bf15bdc6ce16937ba0b28fbe6dba7858f81",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -2845,6 +2845,28 @@
     }
    }
   },
+  "/metrics": {
+   "get": {
+    "operationId": "getMetrics",
+    "summary": "Prometheus metrics (server extension)",
+    "description": "Per-engine live/queued job gauges, batch scheduler tick counters,\nsession pool counters, and admission/preemption totals rendered in\nPrometheus text exposition format 0.0.4. Authenticated with the\nbearer API key and returned with Cache-Control: no-store.",
+    "responses": {
+     "200": {
+      "description": "Prometheus text exposition payload.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     }
+    }
+   }
+  },
   "/v1/models": {
    "get": {
     "operationId": "listModels",
@@ -3357,7 +3379,7 @@
    "get": {
     "operationId": "getSamplerTrace",
     "summary": "Sampler trace of one reply (server extension)",
-    "description": "The capture packet of one reply that armed x-sample-trace on\n/v1/chat/completions. Capture is opt-in twice: the server's\nsample_trace setting must permit it and the request must arm it.\nThe ring keeps the last four replies' traces under a global\nposition budget and drops the oldest first; an unknown or evicted\nid gets 404, so a dropped trace is explicit. The packet carries\nthe reply's generated text: the sampled pieces include reasoning\nand tool-call text, unredacted, and the candidates carry token\nids with their probabilities. One process key guards every API\nroute, so any key holder can read any retained trace, and reply\nids are sequential and guessable. The reply\ncarries Cache-Control: no-store.",
+    "description": "The capture packet of one reply that armed x-sample-trace on\n/v1/chat/completions. Capture is opt-in twice: the server's\nsample_trace setting must permit it and the request must arm it.\nThe ring keeps the last four replies' traces under a global\nposition budget and drops the oldest first; an unknown or evicted\nid gets 404, so a dropped trace is explicit. The packet carries\nthe reply's generated text: the sampled pieces include reasoning\nand tool-call text, unredacted, and the candidates carry token\nids with their probabilities. Each trace entry is bound to the\nauthenticated tenant key that created it; another tenant key\nrequesting that reply id gets 404. Single-key deployments run\nunder the default tenant with no configuration change. The reply\ncarries Cache-Control: no-store.",
     "parameters": [
      {
       "name": "id",

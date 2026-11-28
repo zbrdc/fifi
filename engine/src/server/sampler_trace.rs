@@ -14,22 +14,28 @@
 //! greedy flag, probabilities, and the reply's own generated piece text
 //! with its raw-text byte offset — reasoning and tool-call text included,
 //! since that is what the model emitted. The prompt is never copied.
-//! Authorization is the process API key,
-//! exactly like every other `/v1` route: one key serves the whole process, so
-//! per-user trace isolation is NOT provided — any key holder can read any
-//! reply's trace by id. The position budgets bound memory by the serialized
-//! worst case: a test-verified byte bound per position times the position
-//! counts.
+//! Every trace entry is bound to the authenticated [`TenantId`] that created
+//! it via a per-ring keyed scope digest: one tenant can never read another
+//! tenant's trace by guessing a sequential reply id (mismatched tenants
+//! receive 404). Single-key deployments authenticate under the default tenant
+//! with zero configuration change. The position budgets bound memory by the
+//! serialized worst case: a test-verified byte bound per position times the
+//! position counts.
 
 use std::collections::VecDeque;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::Extension;
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
+use super::auth::{TenantId, constant_time_eq};
 use super::error::ServerError;
 use super::state::AppState;
 use crate::family::sampler::{CaptureBuffer, CaptureHandle};
@@ -59,8 +65,31 @@ pub(crate) struct TraceMeta {
 
 struct TraceEntry {
     id: String,
+    tenant: TenantId,
+    scope_digest: [u8; 32],
     meta: TraceMeta,
     buffer: CaptureHandle,
+}
+
+fn fresh_nonce() -> [u8; 32] {
+    static RING_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut hasher = Sha256::new();
+    hasher.update(RING_COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    for _ in 0..4 {
+        let state = std::collections::hash_map::RandomState::new();
+        hasher.update(state.build_hasher().finish().to_le_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn scope_digest(nonce: &[u8; 32], tenant: &TenantId, reply_id: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(nonce);
+    hasher.update((tenant.as_str().len() as u64).to_le_bytes());
+    hasher.update(tenant.as_str().as_bytes());
+    hasher.update((reply_id.len() as u64).to_le_bytes());
+    hasher.update(reply_id.as_bytes());
+    hasher.finalize().into()
 }
 
 /// Replays the decode batches of one traced reply through an incremental
@@ -152,23 +181,42 @@ impl TraceAligner {
     }
 }
 
-/// The drop-oldest ring of reply id to capture buffer and metadata.
-#[derive(Default)]
+/// The drop-oldest ring of reply id to capture buffer and metadata,
+/// scoped per [`TenantId`] with a per-ring unguessable nonce digest.
 pub(crate) struct SamplerTraceRing {
+    nonce: [u8; 32],
     entries: Mutex<VecDeque<TraceEntry>>,
 }
 
+impl Default for SamplerTraceRing {
+    fn default() -> Self {
+        Self {
+            nonce: fresh_nonce(),
+            entries: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
 impl SamplerTraceRing {
-    /// Registers a capture buffer under its reply id, replacing a same-id
-    /// registration, then evicts oldest entries until both budgets hold.
-    pub(crate) fn register(&self, id: &str, meta: TraceMeta, buffer: CaptureHandle) {
+    /// Registers a capture buffer under its reply id and owning tenant, replacing
+    /// a same-(tenant, id) registration, then evicts oldest entries until both budgets hold.
+    pub(crate) fn register(
+        &self,
+        id: &str,
+        tenant: &TenantId,
+        meta: TraceMeta,
+        buffer: CaptureHandle,
+    ) {
+        let digest = scope_digest(&self.nonce, tenant, id);
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.retain(|entry| entry.id != id);
+        entries.retain(|entry| !(entry.id == id && entry.tenant == *tenant));
         entries.push_back(TraceEntry {
             id: id.to_owned(),
+            tenant: tenant.clone(),
+            scope_digest: digest,
             meta,
             buffer,
         });
@@ -181,15 +229,20 @@ impl SamplerTraceRing {
         }
     }
 
-    /// The capture buffer and metadata of one reply id, when still retained.
-    pub(crate) fn get(&self, id: &str) -> Option<(TraceMeta, CaptureHandle)> {
+    /// The capture buffer and metadata of one reply id, when still retained and owned by `tenant`.
+    pub(crate) fn get(&self, id: &str, tenant: &TenantId) -> Option<(TraceMeta, CaptureHandle)> {
+        let expected = scope_digest(&self.nonce, tenant, id);
         let entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries
             .iter()
-            .find(|entry| entry.id == id)
+            .find(|entry| {
+                entry.id == id
+                    && entry.tenant == *tenant
+                    && constant_time_eq(&entry.scope_digest, &expected)
+            })
             .map(|entry| (entry.meta.clone(), Arc::clone(&entry.buffer)))
     }
 }
@@ -268,15 +321,20 @@ fn packet(reply_id: &str, meta: &TraceMeta, buffer: &CaptureBuffer) -> Value {
 }
 
 /// `GET /v1/sampler-trace?id=<reply id>` — one reply's packet, no-store.
-/// Unknown or evicted ids report not found, so a dropped trace is explicit.
+/// Unknown, evicted, or cross-tenant ids report 404 not found, so a dropped
+/// or other-tenant trace is never disclosed.
 pub(crate) async fn get_sampler_trace(
     State(state): State<Arc<AppState>>,
+    tenant: Option<Extension<TenantId>>,
     Query(query): Query<TraceQuery>,
 ) -> Result<Response, ServerError> {
+    let Some(Extension(tenant)) = tenant else {
+        return Err(ServerError::Unauthorized);
+    };
     let Some(id) = query.id.filter(|id| !id.is_empty()) else {
         return Err(ServerError::NotFound("sampler-trace needs an id".into()));
     };
-    let Some((meta, buffer)) = state.sampler_trace(&id) else {
+    let Some((meta, buffer)) = state.sampler_trace(&id, &tenant) else {
         return Err(ServerError::NotFound(format!(
             "no sampler trace retained for {id}"
         )));
@@ -334,14 +392,23 @@ mod tests {
     #[test]
     fn ring_evicts_oldest_beyond_the_reply_window() {
         let ring = SamplerTraceRing::default();
+        let tenant = TenantId::default_tenant();
         for reply in 0..MAX_RETAINED_REPLIES + 2 {
-            ring.register(&format!("r{reply}"), meta(), filled_handle(0, 100, 200));
+            ring.register(
+                &format!("r{reply}"),
+                &tenant,
+                meta(),
+                filled_handle(0, 100, 200),
+            );
         }
-        assert!(ring.get("r0").is_none(), "older than the reply window");
-        assert!(ring.get("r1").is_none());
-        assert!(ring.get("r2").is_some(), "inside the reply window");
         assert!(
-            ring.get(&format!("r{}", MAX_RETAINED_REPLIES + 1))
+            ring.get("r0", &tenant).is_none(),
+            "older than the reply window"
+        );
+        assert!(ring.get("r1", &tenant).is_none());
+        assert!(ring.get("r2", &tenant).is_some(), "inside the reply window");
+        assert!(
+            ring.get(&format!("r{}", MAX_RETAINED_REPLIES + 1), &tenant)
                 .is_some()
         );
     }
@@ -349,37 +416,64 @@ mod tests {
     #[test]
     fn ring_replaces_a_same_id_registration() {
         let ring = SamplerTraceRing::default();
-        ring.register("dup", meta(), filled_handle(0, 10, 100));
-        ring.register("dup", meta(), filled_handle(100, 5, 100));
-        let (_, handle) = ring.get("dup").expect("replaced entry");
+        let tenant = TenantId::default_tenant();
+        ring.register("dup", &tenant, meta(), filled_handle(0, 10, 100));
+        ring.register("dup", &tenant, meta(), filled_handle(100, 5, 100));
+        let (_, handle) = ring.get("dup", &tenant).expect("replaced entry");
         let buffer = handle.lock().expect("buffer lock");
         assert_eq!(buffer.positions.len(), 5);
         assert_eq!(buffer.positions[0].token, 100);
     }
 
     #[test]
+    fn ring_isolates_entries_by_tenant() {
+        let ring = SamplerTraceRing::default();
+        let tenant_a = TenantId::new("tenant-a");
+        let tenant_b = TenantId::new("tenant-b");
+        ring.register(
+            "chatcmpl-0000000000000001",
+            &tenant_a,
+            meta(),
+            filled_handle(1, 3, 10),
+        );
+        assert!(ring.get("chatcmpl-0000000000000001", &tenant_a).is_some());
+        assert!(
+            ring.get("chatcmpl-0000000000000001", &tenant_b).is_none(),
+            "cross-tenant read must return None"
+        );
+        assert!(
+            ring.get("chatcmpl-0000000000000001", &TenantId::default_tenant())
+                .is_none(),
+            "default tenant must not read another tenant's trace"
+        );
+    }
+
+    #[test]
     fn ring_enforces_the_global_position_budget_on_register() {
         let ring = SamplerTraceRing::default();
+        let tenant = TenantId::default_tenant();
         // Entries at the full per-request size: the global budget fits
         // MAX_RETAINED_REPLIES of them, so registering one more evicts.
         for reply in 0..MAX_RETAINED_REPLIES {
             ring.register(
                 &format!("full{reply}"),
+                &tenant,
                 meta(),
                 filled_handle(0, PER_REQUEST_POSITION_LIMIT, PER_REQUEST_POSITION_LIMIT),
             );
         }
-        assert!(ring.get("full0").is_some());
+        assert!(ring.get("full0", &tenant).is_some());
         ring.register(
             "overflow",
+            &tenant,
             meta(),
             filled_handle(0, 1, PER_REQUEST_POSITION_LIMIT),
         );
         assert!(
-            ring.get("full0").is_none(),
+            ring.get("full0", &tenant).is_none(),
             "the global budget evicts oldest"
         );
-        assert!(ring.get("overflow").is_some());
+        assert!(ring.get("overflow", &tenant).is_some());
     }
 
     #[test]
@@ -716,5 +810,98 @@ mod tests {
         let bare = testkit::get("/v1/sampler-trace", Some(testkit::API_KEY));
         let (status, _h, _b) = testkit::send(&app, bare).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "missing id is explicit");
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_keys_isolate_sampler_traces_across_sequential_ids() {
+        let probes = testkit::probes(std::time::Duration::ZERO);
+        let entry = testkit::entry("e1", "model-a", &probes.engine, 100_000);
+        let state = AppState::new(testkit::API_KEY, vec![entry])
+            .with_sample_trace(true)
+            .with_tenant_keys(vec![
+                ("tenant-a".to_owned(), "sk-tenant-a".to_owned()),
+                ("tenant-b".to_owned(), "sk-tenant-b".to_owned()),
+            ]);
+        let app = router(Arc::new(state));
+
+        let chat_for = |key: &str| {
+            let payload = json!({
+                "model": "model-a",
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0,
+                "max_tokens": 2,
+                "x-sample-trace": true
+            });
+            testkit::post_bytes(
+                "/v1/chat/completions",
+                Some(key),
+                serde_json::to_vec(&payload).expect("serialize"),
+            )
+        };
+
+        // Tenant A creates reply 1.
+        let (status, _h, bytes) = testkit::send(&app, chat_for("sk-tenant-a")).await;
+        assert_eq!(status, StatusCode::OK);
+        let id_a = testkit::json_of(&bytes)["id"]
+            .as_str()
+            .expect("id_a")
+            .to_owned();
+
+        // Tenant B creates reply 2.
+        let (status, _h, bytes) = testkit::send(&app, chat_for("sk-tenant-b")).await;
+        assert_eq!(status, StatusCode::OK);
+        let id_b = testkit::json_of(&bytes)["id"]
+            .as_str()
+            .expect("id_b")
+            .to_owned();
+        assert_ne!(id_a, id_b);
+
+        // Tenant A reads its own trace -> 200 OK.
+        let (status, _h, bytes) = testkit::send(
+            &app,
+            testkit::get(&format!("/v1/sampler-trace?id={id_a}"), Some("sk-tenant-a")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(testkit::json_of(&bytes)["reply_id"], id_a);
+
+        // Tenant B guessing Tenant A's sequential reply id -> 404 Not Found.
+        let (status, _h, _b) = testkit::send(
+            &app,
+            testkit::get(&format!("/v1/sampler-trace?id={id_a}"), Some("sk-tenant-b")),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "tenant B must not read tenant A's trace"
+        );
+
+        // Primary/default key cannot read Tenant A's or Tenant B's trace -> 404 Not Found.
+        let (status, _h, _b) = testkit::send(
+            &app,
+            testkit::get(
+                &format!("/v1/sampler-trace?id={id_a}"),
+                Some(testkit::API_KEY),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Tenant B reads its own trace -> 200 OK; Tenant A gets 404 for Tenant B's trace.
+        let (status, _h, bytes) = testkit::send(
+            &app,
+            testkit::get(&format!("/v1/sampler-trace?id={id_b}"), Some("sk-tenant-b")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(testkit::json_of(&bytes)["reply_id"], id_b);
+
+        let (status, _h, _b) = testkit::send(
+            &app,
+            testkit::get(&format!("/v1/sampler-trace?id={id_b}"), Some("sk-tenant-a")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

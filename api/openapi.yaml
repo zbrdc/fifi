@@ -2120,6 +2120,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /metrics:
+    get:
+      operationId: getMetrics
+      summary: Prometheus metrics (server extension)
+      description: |-
+        Per-engine live/queued job gauges, batch scheduler tick counters,
+        session pool counters, and admission/preemption totals rendered in
+        Prometheus text exposition format 0.0.4. Authenticated with the
+        bearer API key and returned with Cache-Control: no-store.
+      responses:
+        "200":
+          description: Prometheus text exposition payload.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
   /v1/models:
     get:
       operationId: listModels
@@ -2600,9 +2618,10 @@ paths:
         id gets 404, so a dropped trace is explicit. The packet carries
         the reply's generated text: the sampled pieces include reasoning
         and tool-call text, unredacted, and the candidates carry token
-        ids with their probabilities. One process key guards every API
-        route, so any key holder can read any retained trace, and reply
-        ids are sequential and guessable. The reply
+        ids with their probabilities. Each trace entry is bound to the
+        authenticated tenant key that created it; another tenant key
+        requesting that reply id gets 404. Single-key deployments run
+        under the default tenant with no configuration change. The reply
         carries Cache-Control: no-store.
       parameters:
         - name: id

@@ -1,6 +1,6 @@
 //! The router: the routes of the first server and the authentication layer.
 //!
-//! Routes: `GET /health`, `GET /ready`, `GET /v1/models`, `POST /v1/chat/completions`,
+//! Routes: `GET /health`, `GET /ready`, `GET /metrics`, `GET /v1/models`, `POST /v1/chat/completions`,
 //! `POST /v1/completions`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, and the server
 //! extensions `POST /v1/token/encode`, `POST /v1/token/decode`, `POST /v1/apply-template`, and
 //! `GET /v1/recent-requests` (the GUI's live speed panel) and `GET /v1/sampler-trace` (one
@@ -12,10 +12,11 @@
 //! defines no 405. `HEAD` on a `GET` route stays as axum serves it.
 
 use super::anthropic::{count_tokens, messages};
-use super::auth::{check_bearer, check_messages};
+use super::auth::{authenticate_bearer, authenticate_messages};
 use super::chat::chat;
 use super::completions::completions;
 use super::error::ServerError;
+use super::metrics::get_metrics;
 use super::route_trace::get_route_trace;
 use super::sampler_trace::get_sampler_trace;
 use super::state::AppState;
@@ -34,6 +35,7 @@ use std::sync::Arc;
 /// `/health` and `/ready` are public: the contract marks them with an empty `security` array.
 pub(crate) fn router(state: Arc<AppState>) -> Router {
     let bearer_routes = Router::new()
+        .route("/metrics", get(get_metrics))
         .route("/v1/models", get(models))
         .route("/v1/system", get(system))
         .route("/v1/telemetry", get(telemetry))
@@ -161,7 +163,7 @@ async fn web_asset(State(state): State<Arc<AppState>>, Path(path): Path<String>)
 
 async fn require_auth(
     State(state): State<Arc<AppState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if request
@@ -173,8 +175,11 @@ async fn require_auth(
     {
         return ServerError::Unauthorized.into_response();
     }
-    match check_bearer(request.headers(), state.api_key()) {
-        Ok(()) => next.run(request).await,
+    match authenticate_bearer(request.headers(), state.keys()) {
+        Ok(tenant) => {
+            request.extensions_mut().insert(tenant);
+            next.run(request).await
+        }
         Err(error) => error.into_response(),
     }
 }
@@ -183,23 +188,24 @@ async fn require_auth(
 /// Its failures carry the Anthropic error shape, not the chat one.
 async fn require_messages_auth(
     State(state): State<Arc<AppState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let failure = if request
+    if request
         .headers()
         .get_all(axum::http::header::AUTHORIZATION)
         .iter()
         .count()
         > 1
     {
-        Some(ServerError::Unauthorized)
-    } else {
-        check_messages(request.headers(), state.api_key()).err()
-    };
-    match failure {
-        None => next.run(request).await,
-        Some(error) => super::anthropic::error_response(&error),
+        return super::anthropic::error_response(&ServerError::Unauthorized);
+    }
+    match authenticate_messages(request.headers(), state.keys()) {
+        Ok(tenant) => {
+            request.extensions_mut().insert(tenant);
+            next.run(request).await
+        }
+        Err(error) => super::anthropic::error_response(&error),
     }
 }
 
@@ -497,15 +503,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_health_ready_and_metrics_answer_without_the_key() {
+    async fn only_health_and_ready_answer_without_the_key() {
         let (state, _engine) = one_engine_state();
         let app = router(state);
-        for uri in ["/health", "/ready", "/metrics"] {
+        for uri in ["/health", "/ready"] {
             let (status, _headers, _body) = testkit::send(&app, testkit::get(uri, None)).await;
             assert_ne!(status, StatusCode::UNAUTHORIZED, "{uri}");
         }
-        let (status, _headers, _body) = testkit::send(&app, testkit::get("/v1/models", None)).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for uri in ["/metrics", "/v1/models"] {
+            let (status, _headers, _body) = testkit::send(&app, testkit::get(uri, None)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
         let chat = testkit::post_bytes("/v1/chat/completions", None, b"{}".to_vec());
         let (status, _headers, _body) = testkit::send(&app, chat).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -916,7 +924,7 @@ mod tests {
     async fn a_route_that_the_server_does_not_ship_returns_a_json_404() {
         let (state, _engine) = one_engine_state();
         let app = router(state);
-        for uri in ["/v1/sessions", "/metrics", "/nowhere"] {
+        for uri in ["/v1/sessions", "/nowhere"] {
             let (status, _headers, body) =
                 testkit::send(&app, testkit::get(uri, Some(testkit::API_KEY))).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");

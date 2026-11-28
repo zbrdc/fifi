@@ -3,6 +3,7 @@
 //! Request flow: the server design ("Request lifecycle").
 //! The model runs on the engine thread. This module never touches model state.
 
+use super::auth::TenantId;
 use super::error::ServerError;
 use super::messages::bad;
 use super::pieces::ReplyParser;
@@ -21,6 +22,7 @@ use crate::tokenizer::toolcall::{Start, ToolGrammar};
 use crate::tokenizer::{
     IncrementalDecoder, OutputAssembler, PromptBoundaries, TokenizerBundle, ToolSpec,
 };
+use axum::Extension;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -35,8 +37,15 @@ pub(crate) struct Submitted {
     pub(crate) running: RunningJob,
 }
 
-pub(crate) async fn chat(State(state): State<Arc<AppState>>, body: Body) -> Response {
-    match reply(&state, body).await {
+pub(crate) async fn chat(
+    State(state): State<Arc<AppState>>,
+    tenant: Option<Extension<TenantId>>,
+    body: Body,
+) -> Response {
+    let tenant = tenant
+        .map(|Extension(id)| id)
+        .unwrap_or_else(TenantId::default_tenant);
+    match reply(&state, tenant, body).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
@@ -49,12 +58,13 @@ pub(super) async fn read_body(body: Body) -> Result<axum::body::Bytes, ServerErr
         .map_err(|_| bad("the request body is larger than 16 MiB or cannot be read"))
 }
 
-async fn reply(state: &AppState, body: Body) -> Result<Response, ServerError> {
+async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Response, ServerError> {
     let bytes = read_body(body).await?;
     let input = parse_chat(&bytes)?;
     // The stream flag is read before `submit` consumes the input. The headers go out at admission.
     let stream = input.stream;
-    let mut submitted = submit(state, input, "POST", "/v1/chat/completions").await?;
+    let mut submitted =
+        submit_for_tenant(state, input, "POST", "/v1/chat/completions", &tenant).await?;
     if stream {
         let keep_alive = state.keep_alive();
         return Ok(sse::respond(submitted.head, submitted.running, keep_alive));
@@ -79,6 +89,16 @@ pub(crate) async fn submit(
     input: ChatInput,
     method: &'static str,
     endpoint: &'static str,
+) -> Result<Submitted, ServerError> {
+    submit_for_tenant(state, input, method, endpoint, &TenantId::default_tenant()).await
+}
+
+async fn submit_for_tenant(
+    state: &AppState,
+    input: ChatInput,
+    method: &'static str,
+    endpoint: &'static str,
+    tenant: &TenantId,
 ) -> Result<Submitted, ServerError> {
     let stream = input.stream;
     let input_session = input.session.clone();
@@ -187,7 +207,7 @@ pub(crate) async fn submit(
         endpoint,
         session: input_session,
     };
-    admit(state, &entry, admission)
+    admit_for_tenant(state, &entry, admission, tenant)
 }
 
 /// How a reply reads the generated text.
@@ -224,6 +244,15 @@ pub(super) fn admit(
     state: &AppState,
     entry: &EngineEntry,
     admission: Admission,
+) -> Result<Submitted, ServerError> {
+    admit_for_tenant(state, entry, admission, &TenantId::default_tenant())
+}
+
+fn admit_for_tenant(
+    state: &AppState,
+    entry: &EngineEntry,
+    admission: Admission,
+    tenant: &TenantId,
 ) -> Result<Submitted, ServerError> {
     let Admission {
         prompt,
@@ -324,6 +353,7 @@ pub(super) fn admit(
         let buffer = sampler.arm_capture(super::sampler_trace::PER_REQUEST_POSITION_LIMIT);
         state.register_trace(
             &head.id,
+            tenant,
             super::sampler_trace::TraceMeta {
                 model: head.model.clone(),
                 temperature: params.temperature(),

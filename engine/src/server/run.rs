@@ -156,7 +156,8 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     if !cfg!(test) {
         spawn_stage_reporter(&entries);
     }
-    let mut state = AppState::new(&key, entries);
+    let tenant_keys = config.tenant_keys(|name| std::env::var(name).ok())?;
+    let mut state = AppState::new(&key, entries).with_tenant_keys(tenant_keys);
     if !cfg!(test) {
         state.hf().sweep_partials();
     }
@@ -1157,6 +1158,7 @@ mod tests {
         Config {
             listen: "127.0.0.1:0".to_string(),
             api_key_env: "UNUSED".to_string(),
+            tenant_keys_env: Default::default(),
             prefix_reuse,
             sample_trace: false,
             supervised_engines: false,

@@ -16,6 +16,7 @@ use crate::family::{
     },
 };
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -98,6 +99,11 @@ const REFUSED_PORT: u16 = 8788;
 pub(crate) struct Config {
     pub(crate) listen: String,
     pub(crate) api_key_env: String,
+    /// Optional per-tenant API key environment variables (`tenant_id -> ENV_VAR`).
+    /// When omitted, the server operates with the single primary `api_key_env` key
+    /// under the default tenant identity.
+    #[serde(default)]
+    pub(crate) tenant_keys_env: BTreeMap<String, String>,
     /// True when the chat handler marks the last message boundary of each prompt, so that an
     /// engine can save and restore a prefix state. Unset resolves per family at engine
     /// construction: on for the two qualified reuse paths (the Flash-Next CUDA resume and
@@ -276,6 +282,24 @@ impl Config {
         if self.api_key_env.is_empty() {
             return Err(StartupError("api_key_env must name a variable".to_string()));
         }
+        for (tenant, env_var) in &self.tenant_keys_env {
+            if tenant.is_empty() {
+                return Err(StartupError(
+                    "tenant_keys_env tenant id must not be empty".to_string(),
+                ));
+            }
+            if tenant == super::auth::TenantId::DEFAULT_NAME {
+                return Err(StartupError(format!(
+                    "tenant_keys_env tenant id {} is reserved for api_key_env",
+                    super::auth::TenantId::DEFAULT_NAME
+                )));
+            }
+            if env_var.is_empty() {
+                return Err(StartupError(format!(
+                    "tenant_keys_env[{tenant}] must name a variable"
+                )));
+            }
+        }
         if self
             .web_dir
             .as_ref()
@@ -423,6 +447,26 @@ impl Config {
                 self.api_key_env
             ))),
         }
+    }
+
+    /// Resolves optional per-tenant API keys from environment variables.
+    /// Errors name only the environment variable, never the secret value.
+    pub(crate) fn tenant_keys(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Vec<(String, String)>, StartupError> {
+        let mut resolved = Vec::with_capacity(self.tenant_keys_env.len());
+        for (tenant, env_var) in &self.tenant_keys_env {
+            match lookup(env_var) {
+                Some(key) if !key.is_empty() => resolved.push((tenant.clone(), key)),
+                _ => {
+                    return Err(StartupError(format!(
+                        "environment variable {env_var} for tenant {tenant} is not set or is empty"
+                    )));
+                }
+            }
+        }
+        Ok(resolved)
     }
 }
 
@@ -1127,5 +1171,46 @@ mod tests {
             VALID.replace(r#""family": "fake""#, r#""family": "raon1", "qwen36": {}"#);
         let text = message(load(&with_options));
         assert!(text.contains("only the qwen3_6_35b_a3b family"), "{text}");
+    }
+
+    #[test]
+    fn tenant_keys_env_is_optional_validated_and_resolved_from_env() {
+        let bare = load(VALID).expect("valid");
+        assert!(bare.tenant_keys_env.is_empty());
+        assert_eq!(bare.tenant_keys(|_| None), Ok(Vec::new()));
+
+        let with_tenants = VALID.replace(
+            r#""api_key_env": "ENGINESRV_KEY","#,
+            r#""api_key_env": "ENGINESRV_KEY", "tenant_keys_env": {"alpha": "KEY_A", "beta": "KEY_B"},"#,
+        );
+        let config = load(&with_tenants).expect("valid tenants");
+        let resolved = config
+            .tenant_keys(|name| match name {
+                "KEY_A" => Some("secret-a".to_string()),
+                "KEY_B" => Some("secret-b".to_string()),
+                _ => None,
+            })
+            .expect("resolve");
+        assert_eq!(
+            resolved,
+            vec![
+                ("alpha".to_string(), "secret-a".to_string()),
+                ("beta".to_string(), "secret-b".to_string()),
+            ]
+        );
+        let missing = config.tenant_keys(|_| None).expect_err("missing env");
+        assert!(missing.to_string().contains("KEY_A"), "{missing}");
+
+        let reserved = VALID.replace(
+            r#""api_key_env": "ENGINESRV_KEY","#,
+            r#""api_key_env": "ENGINESRV_KEY", "tenant_keys_env": {"default": "KEY_D"},"#,
+        );
+        assert!(message(load(&reserved)).contains("reserved"));
+
+        let empty_var = VALID.replace(
+            r#""api_key_env": "ENGINESRV_KEY","#,
+            r#""api_key_env": "ENGINESRV_KEY", "tenant_keys_env": {"alpha": ""},"#,
+        );
+        assert!(message(load(&empty_var)).contains("must name a variable"));
     }
 }

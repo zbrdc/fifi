@@ -88,18 +88,18 @@ pub(super) struct TickCounters {
 
 /// A copy of the counters at one moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct TickSnapshot {
-    pub(super) ticks: u64,
-    pub(super) windows: u64,
-    pub(super) decode_rows: u64,
-    pub(super) max_window: u64,
-    pub(super) prefill_rows: u64,
-    pub(super) executor_ns: u64,
-    pub(super) host_ns: u64,
-    pub(super) sessions_created: u64,
-    pub(super) sessions_reused: u64,
-    pub(super) sessions_trimmed: u64,
-    pub(super) sessions_dropped: u64,
+pub(crate) struct TickSnapshot {
+    pub(crate) ticks: u64,
+    pub(crate) windows: u64,
+    pub(crate) decode_rows: u64,
+    pub(crate) max_window: u64,
+    pub(crate) prefill_rows: u64,
+    pub(crate) executor_ns: u64,
+    pub(crate) host_ns: u64,
+    pub(crate) sessions_created: u64,
+    pub(crate) sessions_reused: u64,
+    pub(crate) sessions_trimmed: u64,
+    pub(crate) sessions_dropped: u64,
 }
 
 impl TickCounters {
@@ -812,6 +812,7 @@ fn work_loop<E: ExecutorOps>(
             let prompt_len = prompt_tokens(&job.prompt);
             match admit(executor, &mut pool, job, prefill_chunk) {
                 Ok(slot) => {
+                    shared.admission.record_admitted();
                     drop(ticket);
                     slots.push(slot);
                 }
@@ -827,6 +828,7 @@ fn work_loop<E: ExecutorOps>(
                         // The sessions the live slots hold are what the memory is spent on:
                         // the job waits for one to finish instead of failing. Only a lone job
                         // that cannot be admitted at all is refused.
+                        shared.admission.record_deferred();
                         waiting = Some(Waiting {
                             job: *job_back,
                             ticket,
@@ -838,6 +840,14 @@ fn work_loop<E: ExecutorOps>(
                     if matches!(error, EngError::MemoryPlan(_)) && cancel.load(Ordering::SeqCst) {
                         send_cancelled(&events, prompt_len);
                     } else {
+                        if matches!(
+                            error,
+                            EngError::MemoryPlan(_)
+                                | EngError::ContextLimit(_)
+                                | EngError::PromptTooLong { .. }
+                        ) {
+                            shared.admission.record_rejected();
+                        }
                         send_terminal(&events, JobEvent::Error(error));
                     }
                     lock(&shared.active).retain(|entry| !Arc::ptr_eq(&entry.cancel, &cancel));
