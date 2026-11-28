@@ -9,8 +9,11 @@
 //! - the padded tail of every row is exactly zero (the kernel writes it: a value past the live
 //!   width is read as 0, which gives d = 0, q = 0, s = 0), all-zero blocks are exactly zero, and
 //!   nothing beyond `q8_1_bytes` is written (canaries);
-//! - a column of denormals is asserted too: its half scale and half sum both round to zero, so
-//!   its codes are inert whatever they are.
+//! - a column of denormals is asserted too: its half scale and half sum both round to zero, its
+//!   codes are 127 as the model gives them, and with a zero scale they dequantize to zero.
+//!
+//! Not covered: a scale that overflows the half (a value above 8.3e6), NaN and Inf inputs, a
+//! block whose denormal amax mixes exponents, an all-negative-zero block, and k a multiple of 512.
 //!
 //! Until 2026-11-28 the entry launched the vendored kernel, built with `-use_fast_math`: its f32
 //! scale was up to 3 ulp from the IEEE value and its codes could differ at rounding boundaries,
@@ -23,8 +26,8 @@ use crate::kernels::cuda::resident::matvec_q::tests::{Owner, assert_bad_request}
 use crate::kernels::cuda::testkit;
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
 
-/// Values per row of the device test; 2048 needs no padding, so the tail blocks probe the
-/// padding rule with k % 512 != 0 as well (a second run below uses k 2080).
+/// Values per row of the device test; 2080 pads to 2560, so the tail blocks probe the padding
+/// rule with k % 512 != 0 and k % 32 == 0.
 const K: usize = 2080;
 
 /// The kernel's f32 warp reduction order for the stored s (xor offsets 16, 8, 4, 2, 1).

@@ -1,10 +1,10 @@
 /*
  * The engine's quantize of f32 activation rows into block_q8_1 on an explicit stream. One thread
  * per value of the padded rows and one warp per 32-value block, the shape of the vendored kernel
- * this unit launched before 2026-11-28; the block rule is resident/q8_1_store.cuh, the writer the
- * fused producers share, in IEEE arithmetic (this TU is in the warnings-into-errors set). Every
- * exported function has C linkage, takes and returns C types only, and wraps its body in
- * try/catch, like the other resident entries.
+ * this unit launched before 2026-11-28 (CUDA_QUANTIZE_BLOCK_SIZE 256, the vendored quantize.cuh);
+ * the block rule is resident/q8_1_store.cuh, the writer the fused producers share, in IEEE
+ * arithmetic (this TU is in the warnings-into-errors set). Every exported function has C linkage,
+ * takes and returns C types only, and wraps its body in try/catch, like the other resident entries.
  */
 #include <cuda_runtime.h>
 
@@ -48,11 +48,12 @@ bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
 
 /* Thread i of row `blockIdx.y` quantizes value i of the row's padded width. A value past the live
  * width is read as 0, so the padded tail is written as zero blocks and a later matvec over the
- * padded width never reads stale bytes. */
-__global__ void quantize_rows_q8_1(const float *__restrict__ x, block_q8_1 *__restrict__ y, int k,
-                                   int blocks_per_row) {
-    const int i = blockIdx.x * kThreads + threadIdx.x;
-    if (i >= blocks_per_row * QK8_1) {
+ * padded width never reads stale bytes. The index is 64 bits, as the vendored kernel's was. */
+__global__ void __launch_bounds__(kThreads, 1) quantize_rows_q8_1(const float *__restrict__ x,
+                                                                   block_q8_1 *__restrict__ y, int k,
+                                                                   int blocks_per_row) {
+    const int64_t i = (int64_t)blockIdx.x * kThreads + threadIdx.x;
+    if (i >= (int64_t)blocks_per_row * QK8_1) {
         return;
     }
     const int64_t row = blockIdx.y;
