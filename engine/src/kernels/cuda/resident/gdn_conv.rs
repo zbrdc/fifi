@@ -109,14 +109,18 @@ thread_local! {
 /// kernel's 32 CTAs (8,192 channels) are no worse and a decode launch (1 row) or a K-row verify
 /// window never changes kernel.
 pub(crate) const PREFILL_MIN_ROWS: usize = 64;
-/// Rows per thread of `FIFI_GDN_CONV_PREFILL=1`.
+/// Rows per thread of `FIFI_GDN_CONV_PREFILL` when unset or `1`.
 pub(crate) const PREFILL_DEFAULT_ROWS: usize = 32;
 
-/// The value of `FIFI_GDN_CONV_PREFILL`: `1` selects [`PREFILL_DEFAULT_ROWS`] rows per thread, `16`,
-/// `32` and `64` that many (surrounding spaces ignored). Unset and every other value, including
-/// empty and non-UTF-8, keep the original kernel.
+/// The value of `FIFI_GDN_CONV_PREFILL`: unset or `1` selects [`PREFILL_DEFAULT_ROWS`] rows per
+/// thread, and `16`, `32`, or `64` selects that many (surrounding spaces ignored) for launches
+/// of at least [`PREFILL_MIN_ROWS`] rows. `0` and every other explicit value, including empty
+/// and non-UTF-8, disable the prefill kernel and keep the original kernel.
 pub(crate) fn parse_prefill_setting(value: Option<&OsStr>) -> Option<usize> {
-    let text = value?.to_str()?;
+    let Some(value) = value else {
+        return Some(PREFILL_DEFAULT_ROWS);
+    };
+    let text = value.to_str()?;
     let text = if mutated(CONV_NO_TRIM) {
         text
     } else {
@@ -186,8 +190,9 @@ impl CudaContext {
     /// limits, for a range that is short or misaligned, and for a `state` or `out` that overlaps
     /// another range. The state must be zero at the start of a sequence; the caller zeroes it.
     ///
-    /// A launch of at least [`PREFILL_MIN_ROWS`] rows runs on the prefill kernel when
-    /// `FIFI_GDN_CONV_PREFILL` selects it; every other launch, and every launch by default, runs
+    /// A launch of at least [`PREFILL_MIN_ROWS`] rows runs on the prefill kernel by default
+    /// ([`PREFILL_DEFAULT_ROWS`] rows/thread; set `FIFI_GDN_CONV_PREFILL=0` to disable, or
+    /// `16`/`32`/`64` to select rows/thread); launches below [`PREFILL_MIN_ROWS`] always run
     /// `conv_silu_k`. Both write the same bytes.
     pub(crate) fn gdn_conv(
         &self,

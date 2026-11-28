@@ -142,10 +142,12 @@ fn gdn_scan_seq_flash_next_geometry_m_edges() -> Result<(), EngError> {
         let lay = ScanLayout::of(FN_K, FN_V);
         let inp = generate_scan(FN_K, FN_V, m, lay, seed_of(FN_K, FN_V, m, 0xf1));
         assert_constraints(&inp, &[]);
-        let got = {
-            let scan = ScanRig::new(Rig::new()?, &inp)?;
+        let (got, bound) = {
+            let rig = Rig::new()?;
+            let bound = super::routed_bound(&rig.ctx, m);
+            let scan = ScanRig::new(rig, &inp)?;
             scan.run_form(&inp, (m, 0, 0), GdnForm::FLASH_NEXT)?;
-            scan.finish()?
+            (scan.finish()?, bound)
         };
         assert_eq!(got.conv, inp.conv, "the scan changed its conv input rows");
         let label = format!("flash-next M {m}");
@@ -155,8 +157,11 @@ fn gdn_scan_seq_flash_next_geometry_m_edges() -> Result<(), EngError> {
             &label,
             opts_of(GdnForm::FLASH_NEXT),
         );
-        assert!(rows <= E3, "{label}: rows {rows:.3e} above E3 {E3:.3e}");
-        assert!(state <= E3, "{label}: state {state:.3e} above E3 {E3:.3e}");
+        assert!(rows <= bound, "{label}: rows {rows:.3e} above {bound:.3e}");
+        assert!(
+            state <= bound,
+            "{label}: state {state:.3e} above {bound:.3e}"
+        );
     }
     Ok(())
 }

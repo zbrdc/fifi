@@ -1387,8 +1387,22 @@ fn gdn_scan_seq_one_chunk_equals_itself_token_by_token() -> Result<(), EngError>
     Ok(())
 }
 
-/// Test 7: the M edges (1, 7, 8, 9, 63, 65, 127 and 512) against the f64 reference with
-/// test 3's bound; M = 512 keeps the device run a fraction of a second per layer.
+/// Bound of a routed `gdn_scan_seq` / `gdn_scan_seq_form` launch of `m` rows on `ctx`:
+/// `chunk::EC_S` when the chunk-parallel WY kernel runs (`m >= SCAN_MIN_ROWS`, switch enabled,
+/// `sm_80+`), `E3` when the sequential kernel runs.
+fn routed_bound(ctx: &CudaContext, m: usize) -> f64 {
+    if m >= super::SCAN_MIN_ROWS && super::scan_chunk_setting().is_some() && ctx.chunk_scan_hosted()
+    {
+        chunk::EC_S
+    } else {
+        E3
+    }
+}
+
+/// Test 7: the M edges (1, 7, 8, 9, 63, 65, 127 and 512) against the f64 reference with the
+/// active kernel's derived bound (`E3` for sequential, `EC_S` for chunk-parallel WY at
+/// `m >= SCAN_MIN_ROWS` on `sm_80+`), plus an explicit sequential check at `m >= SCAN_MIN_ROWS`
+/// against `E3` so both paths stay pinned across the threshold.
 #[test]
 fn gdn_scan_seq_m_edges() -> Result<(), EngError> {
     if !testkit::device_present("gdn_scan_seq_m_edges") {
@@ -1398,22 +1412,54 @@ fn gdn_scan_seq_m_edges() -> Result<(), EngError> {
         let (nk, nv) = (16, 32);
         let inp = generate_scan(nk, nv, m, ScanLayout::qwen36(), seed_of(nk, nv, m, 0x7));
         assert_constraints(&inp, &[]);
-        let got = {
+        let (got, bound, seq_got) = {
             let rig = Rig::new()?;
+            let bound = routed_bound(&rig.ctx, m);
             let scan = ScanRig::new(rig, &inp)?;
             scan.run(&inp, m, 0, 1024, 0)?;
             let got = scan.finish()?;
-            (got.out, got.state)
+            let seq_got = if m >= super::SCAN_MIN_ROWS {
+                scan.reset_state(&inp)?;
+                scan.poison_out()?;
+                let shape = inp.shape(m, 0, 1024);
+                let need = scan_bytes(shape)?;
+                let mut form = super::GdnForm::QWEN36_GGUF;
+                if crate::kernels::cuda::native::resident::exact_transcendentals() {
+                    form.l2 = super::GdnL2::AddEps;
+                }
+                scan.rig.ctx.gdn_scan_seq_cols(
+                    &scan.rig.stream,
+                    scan.call(shape, &need, 0)?,
+                    form,
+                    None,
+                )?;
+                Some(scan.finish()?)
+            } else {
+                None
+            };
+            ((got.out, got.state), bound, seq_got)
         };
         let (rows, state) = judge_scan(&inp, &got.0, &got.1, &format!("test 7 M {m}"));
         assert!(
-            rows <= E3,
-            "test 7 M {m}: rows {rows:.3e} above E3 {E3:.3e}"
+            rows <= bound,
+            "test 7 M {m}: rows {rows:.3e} above {bound:.3e}"
         );
         assert!(
-            state <= E3,
-            "test 7 M {m}: state {state:.3e} above E3 {E3:.3e}"
+            state <= bound,
+            "test 7 M {m}: state {state:.3e} above {bound:.3e}"
         );
+        if let Some(seq) = seq_got {
+            let (s_rows, s_state) =
+                judge_scan(&inp, &seq.out, &seq.state, &format!("test 7 seq M {m}"));
+            assert!(
+                s_rows <= E3,
+                "test 7 seq M {m}: rows {s_rows:.3e} above E3 {E3:.3e}"
+            );
+            assert!(
+                s_state <= E3,
+                "test 7 seq M {m}: state {s_state:.3e} above E3 {E3:.3e}"
+            );
+        }
     }
     Ok(())
 }
@@ -2412,17 +2458,18 @@ fn gdn_scan_seq_report_ms() -> Result<(), EngError> {
     // timed: one scan of the reference's own conv rows (the f64 reference consumes
     // `inp.conv`; the timed rig feeds the scan K0's output of the same token stream, which
     // the reference does not model), 4 rows x 3 heads against test 3's bound.
-    let (inp, got) = {
+    let (inp, got, bound) = {
         let (nk, nv, m) = (16, 32, 512);
         let inp = generate_scan(nk, nv, m, ScanLayout::qwen36(), seed_of(nk, nv, m, 0x15));
         assert_constraints(&inp, &[]);
-        let got = {
+        let (got, bound) = {
             let rig = Rig::new()?;
+            let bound = routed_bound(&rig.ctx, m);
             let scan = ScanRig::new(rig, &inp)?;
             scan.run(&inp, m, 0, 1024, 0)?;
-            scan.finish()?
+            (scan.finish()?, bound)
         };
-        (inp, got)
+        (inp, got, bound)
     };
     assert_scan_finite("test 15 spot check", &inp, &got.out, &got.state);
     let want = scan_reference(&inp, RefOpts::default());
@@ -2437,12 +2484,12 @@ fn gdn_scan_seq_report_ms() -> Result<(), EngError> {
                 .fold(0.0_f64, |m, (a, b)| m.max((f64::from(*a) - b).abs()))
                 / scale;
             assert!(
-                err <= E3,
-                "spot check t {t} head {h}: {err:.3e} above E3 {E3:.3e}"
+                err <= bound,
+                "spot check t {t} head {h}: {err:.3e} above {bound:.3e}"
             );
         }
     }
-    println!("TIMING spot check: 12 sampled values of the timed run inside E3");
+    println!("TIMING spot check: 12 sampled values of the timed run inside {bound:.3e}");
     Ok(())
 }
 
@@ -2709,17 +2756,18 @@ fn gdn_scan_seq_speed_rows() -> Result<(), EngError> {
     }
     // The correctness spot check, in the same process and against the same entry that was
     // timed (test 15's pattern): 4 rows x 3 heads against E3, in BOTH profiles.
-    let (inp, got) = {
+    let (inp, got, bound) = {
         let (nk, nv, m) = (16, 32, 512);
         let inp = generate_scan(nk, nv, m, ScanLayout::qwen36(), seed_of(nk, nv, m, 0x18));
         assert_constraints(&inp, &[]);
-        let got = {
+        let (got, bound) = {
             let rig = Rig::new()?;
+            let bound = routed_bound(&rig.ctx, m);
             let scan = ScanRig::new(rig, &inp)?;
             scan.run(&inp, m, 0, 1024, 0)?;
-            scan.finish()?
+            (scan.finish()?, bound)
         };
-        (inp, got)
+        (inp, got, bound)
     };
     assert_scan_finite("test 18 spot check", &inp, &got.out, &got.state);
     let want = scan_reference(&inp, RefOpts::default());
@@ -2734,12 +2782,12 @@ fn gdn_scan_seq_speed_rows() -> Result<(), EngError> {
                 .fold(0.0_f64, |m, (a, b)| m.max((f64::from(*a) - b).abs()))
                 / scale;
             assert!(
-                err <= E3,
-                "spot check t {t} head {h}: {err:.3e} above E3 {E3:.3e}"
+                err <= bound,
+                "spot check t {t} head {h}: {err:.3e} above {bound:.3e}"
             );
         }
     }
-    println!("SPEED spot check: 12 sampled values of the timed run inside E3");
+    println!("SPEED spot check: 12 sampled values of the timed run inside {bound:.3e}");
     Ok(())
 }
 

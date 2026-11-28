@@ -52,7 +52,7 @@ const EC: f64 = 2.0 * (C_DOTS + KC) * 128.0 * U;
 /// form; everything else (the decay lemma, the kC solve terms, the cross-sub-chunk growth)
 /// is unchanged. Measured ~7.0e-4 sits ~8× under it, the same worst-case profile the fp32
 /// form has under `EC`; dropping the lo half measured 7.1e-2 (the lo term is load-bearing).
-const EC_S: f64 = 2.0 * (C_DOTS + KC) * 128.0 * (U + 1.0 / 2_097_152.0);
+pub(super) const EC_S: f64 = 2.0 * (C_DOTS + KC) * 128.0 * (U + 1.0 / 2_097_152.0);
 // Below the fp16 normal floor (|x| < 6.1e-5) the hi half turns denormal and the split
 // residual degrades from ~2^-22 relative to an absolute ~2^-25 floor; the tested input
 // profile keeps every element above the floor, and the 8x margin would absorb it anyway.
@@ -330,11 +330,31 @@ fn gdn_scan_chunk_refuses_bad_calls() -> Result<(), EngError> {
     Ok(())
 }
 
-/// The switch routing: `FIFI_GDN_SCAN_CHUNK` set sends launches of at least `SCAN_MIN_ROWS`
-/// rows to the chunk kernel (the thread-local counter) and those bytes equal the direct
-/// chunk launch's; unset, and below the floor, the sequential kernel runs. Below sm_80 the
-/// switch falls back to the sequential kernels (`chunk_scan_hosted`: the tensor-core cubins
-/// are not device-qualified there), so the long rows also expect the sequential kernel.
+#[test]
+fn the_chunk_switch_defaults_on_with_zero_opt_out() {
+    use std::ffi::OsStr;
+
+    use crate::kernels::cuda::prefill::gdn_scan_seq::parse_scan_chunk;
+
+    assert_eq!(parse_scan_chunk(None), Some(()));
+    assert_eq!(parse_scan_chunk(Some(OsStr::new("1"))), Some(()));
+    assert_eq!(parse_scan_chunk(Some(OsStr::new(" 1 "))), Some(()));
+    for off in ["0", " 0 ", "off", "false", "", "2", "on", "true", "yes"] {
+        assert_eq!(parse_scan_chunk(Some(OsStr::new(off))), None, "{off:?}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let not_utf8 = OsStr::from_bytes(&[0x31, 0xff]);
+        assert_eq!(parse_scan_chunk(Some(not_utf8)), None);
+    }
+}
+
+/// The switch routing: `FIFI_GDN_SCAN_CHUNK` enabled (default or `1`) sends launches of at least
+/// `SCAN_MIN_ROWS` rows to the chunk kernel (the thread-local counter) and those bytes equal the
+/// direct chunk launch's; disabled (`0`), and below the floor, the sequential kernel runs. Below
+/// sm_80 the switch falls back to the sequential kernels (`chunk_scan_hosted`: the tensor-core
+/// cubins are not device-qualified there), so the long rows also expect the sequential kernel.
 /// Driven through the explicit-setting seam (the process reads its env once).
 #[test]
 fn the_chunk_switch_routes_only_long_scans() -> Result<(), EngError> {
@@ -387,16 +407,17 @@ fn the_chunk_switch_routes_only_long_scans() -> Result<(), EngError> {
         scan.state.read_at(&scan.rig.stream, 0, &mut state)?;
         Ok((out, state))
     };
-    for (m, wants_chunk) in [
-        (1usize, false),
-        (SCAN_MIN_ROWS - 1, false),
-        (SCAN_MIN_ROWS, true),
+    for (m, setting, wants_chunk) in [
+        (1usize, Some(()), false),
+        (SCAN_MIN_ROWS - 1, Some(()), false),
+        (SCAN_MIN_ROWS, Some(()), true),
+        (SCAN_MIN_ROWS, None, false),
     ] {
         let on_chunk = wants_chunk && hosted;
         let before = super::super::CHUNK_CALLS.with(std::cell::Cell::get);
-        let got = ctx_scan(m, Some(()))?;
+        let got = ctx_scan(m, setting)?;
         let ran = super::super::CHUNK_CALLS.with(std::cell::Cell::get) - before;
-        assert_eq!(ran, usize::from(on_chunk), "m {m}");
+        assert_eq!(ran, usize::from(on_chunk), "m {m} setting {setting:?}");
         if on_chunk {
             let inp = generate_scan(
                 nk,
@@ -454,7 +475,14 @@ fn gdn_scan_chunk_speed_rows() -> Result<(), EngError> {
         for rep in 0..4 {
             scan.reset_state(&inp)?;
             scan.rig.stream.record_timing(&marks[rep * 2])?;
-            scan.run(&inp, m, 0, m, 0)?;
+            let shape = inp.shape(m, 0, m);
+            let need = scan_bytes(shape)?;
+            scan.rig.ctx.gdn_scan_seq_cols(
+                &scan.rig.stream,
+                scan.call(shape, &need, 0)?,
+                GdnForm::QWEN36_GGUF,
+                None,
+            )?;
             scan.rig.stream.record_timing(&marks[rep * 2 + 1])?;
             scan.rig.stream.synchronize()?;
             seq_ms.push(f64::from(
@@ -486,6 +514,134 @@ fn gdn_scan_chunk_speed_rows() -> Result<(), EngError> {
             best(&seq_ms),
             best(&chunk_ms),
             best(&seq_ms) / best(&chunk_ms),
+        );
+    }
+    Ok(())
+}
+
+/// Paired Qwen3.6 prefill benchmark (`m = 512, 1024, 2048`, `heads_k = 16`, `heads_v = 32`,
+/// `head_dim = 128`) under `GdnL2::AddEps`, comparing sequential (`gdn_scan_seq_cols(..., None)`)
+/// vs chunk (`gdn_scan_chunk_form`) with alternating CUDA-event timing and f64 reference parity
+/// (max abs and max rel error for both gated output rows and final state).
+#[test]
+#[ignore = "bench: exclusive timing slot"]
+fn gdn_scan_chunk_256k_bench() -> Result<(), EngError> {
+    use crate::kernels::cuda::TimingEvent;
+    use crate::kernels::cuda::prefill::gdn_scan_seq::GdnL2;
+    if !testkit::device_present("gdn_scan_chunk_256k_bench") {
+        return Ok(());
+    }
+    let form = GdnForm {
+        l2: GdnL2::AddEps,
+        ..GdnForm::QWEN36_GGUF
+    };
+    let opts = RefOpts {
+        decode_norm_form: true,
+        ..Default::default()
+    };
+    let abs_rel = |got: &[f32], want: &[f64]| -> (f64, f64) {
+        let scale = want.iter().fold(1.0_f64, |m, x| m.max(x.abs()));
+        let max_abs = got
+            .iter()
+            .zip(want)
+            .fold(0.0_f64, |m, (a, b)| m.max((f64::from(*a) - *b).abs()));
+        (max_abs, max_abs / scale)
+    };
+    const WARM: usize = 3;
+    const ROUNDS: usize = 11;
+    let (nk, nv) = (16usize, 32);
+    for &m in &[512usize, 1024, 2048] {
+        let inp = generate_scan(nk, nv, m, ScanLayout::qwen36(), seed_of(nk, nv, m, 0x256c));
+        assert_constraints(&inp, &[]);
+        let want = super::scan_reference(&inp, opts);
+        let rig = Rig::new()?;
+        let scan = ScanRig::new(rig, &inp)?;
+        let shape = inp.shape(m, 0, m.max(1024));
+        let need = scan_bytes(shape)?;
+
+        // Parity check: sequential vs f64 reference
+        scan.reset_state(&inp)?;
+        scan.poison_out()?;
+        scan.rig.ctx.gdn_scan_seq_cols(
+            &scan.rig.stream,
+            scan.call(shape, &need, 0)?,
+            form,
+            None,
+        )?;
+        let seq_out = scan.finish()?;
+        assert_scan_finite("bench seq", &inp, &seq_out.out, &seq_out.state);
+        let (seq_out_abs, seq_out_rel) = abs_rel(&seq_out.out, &want.out);
+        let (seq_st_abs, seq_st_rel) = abs_rel(&seq_out.state, &want.state);
+        let (seq_row_rel, seq_st_j) = judge_scan_with(
+            &inp,
+            (&seq_out.out, &seq_out.state),
+            &format!("seq m={m}"),
+            opts,
+        );
+        assert!(seq_row_rel <= super::E3 && seq_st_j <= super::E3);
+
+        // Parity check: chunk vs f64 reference
+        scan.reset_state(&inp)?;
+        scan.poison_out()?;
+        run_chunk_form(&scan, &inp, (m, 0, 0), form)?;
+        let chunk_out = scan.finish()?;
+        assert_scan_finite("bench chunk", &inp, &chunk_out.out, &chunk_out.state);
+        let (chk_out_abs, chk_out_rel) = abs_rel(&chunk_out.out, &want.out);
+        let (chk_st_abs, chk_st_rel) = abs_rel(&chunk_out.state, &want.state);
+        let (chk_row_rel, chk_st_j) = judge_scan_with(
+            &inp,
+            (&chunk_out.out, &chunk_out.state),
+            &format!("chunk m={m}"),
+            opts,
+        );
+        assert!(chk_row_rel <= EC_S && chk_st_j <= EC_S);
+
+        // Paired CUDA-event timing
+        let start: TimingEvent = scan.rig.ctx.event_timing()?;
+        let stop: TimingEvent = scan.rig.ctx.event_timing()?;
+        let mut seq_ms = Vec::with_capacity(ROUNDS);
+        let mut chunk_ms = Vec::with_capacity(ROUNDS);
+        for round in 0..WARM + ROUNDS {
+            let chunk_first = round % 2 == 1;
+            for step in 0..2 {
+                let is_chunk = (step == 0) == chunk_first;
+                scan.reset_state(&inp)?;
+                scan.rig.stream.record_timing(&start)?;
+                if is_chunk {
+                    run_chunk_form(&scan, &inp, (m, 0, 0), form)?;
+                } else {
+                    scan.rig.ctx.gdn_scan_seq_cols(
+                        &scan.rig.stream,
+                        scan.call(shape, &need, 0)?,
+                        form,
+                        None,
+                    )?;
+                }
+                scan.rig.stream.record_timing(&stop)?;
+                scan.rig.stream.synchronize()?;
+                let ms = f64::from(start.elapsed_ms_since(&stop)?);
+                if round >= WARM {
+                    if is_chunk {
+                        chunk_ms.push(ms);
+                    } else {
+                        seq_ms.push(ms);
+                    }
+                }
+            }
+        }
+        seq_ms.sort_by(f64::total_cmp);
+        chunk_ms.sort_by(f64::total_cmp);
+        let seq_p50 = seq_ms[seq_ms.len() / 2];
+        let chunk_p50 = chunk_ms[chunk_ms.len() / 2];
+        println!(
+            "BENCH_SCAN_256K shape=qwen36 nk={nk} nv={nv} d={D} m={m} l2=AddEps \
+             seq_p50_ms={seq_p50:.3} seq_min_ms={:.3} \
+             chunk_p50_ms={chunk_p50:.3} chunk_min_ms={:.3} speedup={:.2}x \
+             seq_err(out_abs={seq_out_abs:.3e},out_rel={seq_out_rel:.3e},row_rel={seq_row_rel:.3e},st_abs={seq_st_abs:.3e},st_rel={seq_st_rel:.3e}) \
+             chunk_err(out_abs={chk_out_abs:.3e},out_rel={chk_out_rel:.3e},row_rel={chk_row_rel:.3e},st_abs={chk_st_abs:.3e},st_rel={chk_st_rel:.3e})",
+            seq_ms[0],
+            chunk_ms[0],
+            seq_p50 / chunk_p50,
         );
     }
     Ok(())

@@ -506,28 +506,39 @@ fn scan_cols_setting() -> Option<usize> {
     })
 }
 
-/// The value of `FIFI_GDN_SCAN_CHUNK`: `1` selects `gdn_scan_chunk_k` (the chunk-parallel
-/// WY scan) for launches of at least [`SCAN_MIN_ROWS`] rows on sm_80+ built architectures;
-/// unset, any other value, a smaller launch, or an older built architecture runs a
-/// sequential kernel. `1` (not `on`) so a misspelt value can never silently enable a
-/// numerics-different kernel.
-fn parse_scan_chunk(raw: Option<&OsStr>) -> Option<()> {
-    let text = raw?.to_str()?;
-    (text.trim() == "1").then_some(())
+/// The value of `FIFI_GDN_SCAN_CHUNK`: unset or `1` (surrounding spaces ignored) selects
+/// `gdn_scan_chunk_k` (the chunk-parallel WY scan) for launches of at least
+/// [`SCAN_MIN_ROWS`] rows on sm_80+ built architectures; `0`, `off`, `false`, and any other
+/// explicit value (including empty and non-UTF-8) disable it and run a sequential kernel.
+/// Launches below [`SCAN_MIN_ROWS`] or on an older built architecture always run a sequential
+/// kernel.
+pub(crate) fn parse_scan_chunk(raw: Option<&OsStr>) -> Option<()> {
+    let Some(raw) = raw else {
+        return Some(());
+    };
+    let text = raw.to_str()?;
+    match text.trim() {
+        "1" => Some(()),
+        "0" | "off" | "false" => None,
+        _ => None,
+    }
 }
 
-/// The chunk-scan setting of this process, read once: restart to change. The first read
-/// logs what was parsed ([`gdn_switch::note`], with `1` standing for "on"), so a misspelt
-/// value is visible in the server log.
+/// The chunk-scan setting of this process, read once: restart to change. When the variable is
+/// explicitly set, the first read logs what was parsed ([`gdn_switch::note`], with `1`
+/// standing for "on"), so an explicit opt-out or misspelt value is visible in the server log;
+/// unset (the default) prints nothing.
 fn scan_chunk_setting() -> Option<()> {
     static SETTING: OnceLock<Option<()>> = OnceLock::new();
     *SETTING.get_or_init(|| {
         let raw = std::env::var_os("FIFI_GDN_SCAN_CHUNK");
         let parsed = parse_scan_chunk(raw.as_deref());
-        if parsed.is_some() {
-            crate::kernels::cuda::gdn_switch::note("FIFI_GDN_SCAN_CHUNK", raw.as_deref(), Some(1));
-        } else if raw.is_some() {
-            crate::kernels::cuda::gdn_switch::note("FIFI_GDN_SCAN_CHUNK", raw.as_deref(), None);
+        if raw.is_some() {
+            crate::kernels::cuda::gdn_switch::note(
+                "FIFI_GDN_SCAN_CHUNK",
+                raw.as_deref(),
+                parsed.map(|()| 1),
+            );
         }
         parsed
     })
@@ -573,15 +584,16 @@ impl CudaContext {
     /// blocks for launches of at least [`SCAN_MIN_ROWS`] rows; every other launch, and every launch
     /// by default, runs the original kernel. Both write the same bytes.
     ///
-    /// `FIFI_GDN_SCAN_CHUNK` (see [`parse_scan_chunk`]) selects the chunk-parallel WY scan
-    /// kernel ([`Self::gdn_scan_chunk_form`]) for launches of at least [`SCAN_MIN_ROWS`]
-    /// rows on sm_80+ built architectures (the kernel's tensor-core form; its sm_72
-    /// fallbacks are compiled but not device-qualified, so below sm_80 the switch falls
-    /// back to the sequential kernels), taking precedence over the cols switch; every
-    /// launch by default, every launch below the row floor, and every launch on an older
-    /// built architecture runs a sequential kernel. The bytes written are the
-    /// same; the scan VALUES differ from the sequential kernel's by rounding only (both are
-    /// pinned to the same f64 reference by the tests, each with its own derived bound).
+    /// `FIFI_GDN_SCAN_CHUNK` (see [`parse_scan_chunk`]) is default-on and selects the
+    /// chunk-parallel WY scan kernel ([`Self::gdn_scan_chunk_form`]) for launches of at least
+    /// [`SCAN_MIN_ROWS`] rows on sm_80+ built architectures (the kernel's tensor-core form; its
+    /// sm_72 fallbacks are compiled but not device-qualified, so below sm_80 the switch falls
+    /// back to the sequential kernels), taking precedence over the cols switch. Set
+    /// `FIFI_GDN_SCAN_CHUNK=0` (or `off`/`false`) to force the sequential kernel; every launch
+    /// below the row floor and every launch on an older built architecture also runs a
+    /// sequential kernel. The bytes written are the same; the scan VALUES differ from the
+    /// sequential kernel's by rounding only (both are pinned to the same f64 reference by the
+    /// tests, each with its own derived bound).
     pub(crate) fn gdn_scan_seq_form(
         &self,
         stream: &DeviceStream,

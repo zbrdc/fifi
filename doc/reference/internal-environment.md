@@ -56,7 +56,8 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `Q36_CUDA_STATE_ONLY_PREFIX` | on | Any value other than `1` turns off the GPU copy of the newest prefix and keeps pinned host copies. |
 | `Q36_CUDA_MIN_FREE_MIB` | admission default | Free-after-load floor (MiB) shared by qualification and server startup. |
 | `INFERENCE_CUDA_KV8_ATTN_V_PREFETCH` | `0` | `1` enables experimental register-V decode attention prefetch kernel (head dim 256 only). |
-| `FIFI_GDN_CONV_PREFILL` | off | `1`, `16`, `32`, or `64`: multi-block causal-conv kernel for DeltaNet chunks >= 64 rows. |
+| `FIFI_GDN_CONV_PREFILL` | on (`32`) | Default on (`32` rows/thread) for DeltaNet chunks >= 64 rows: multi-block causal-conv kernel (`1`, `16`, `32`, or `64`). Set `0` to fall back to `conv_silu_k`. Read once per process. |
+| `FIFI_GDN_SCAN_CHUNK` | on (`sm_80+`) | Default on for DeltaNet chunks >= 64 rows on `sm_80+` built architectures: chunk-parallel WY tensor-core scan (`gdn_scan_chunk_k`). Set `0`, `off`, or `false` to fall back to sequential scan. Read once per process. |
 | `FIFI_GDN_SCAN_COLS` | off | `8`, `16`, or `32`: value columns per block for DeltaNet prefill scans >= 64 rows. |
 | `FIFI_Q36_MMQ_ROUNDED` | on | Default on: packs legacy Qwen3.6 chunked prefill MMQ inputs with `MmqPacking::Rounded`. Set `0` to restore `CpuReference`/`Vendor` packing. Read once per process. |
 | `INFERENCE_QWEN36_SPARSE_ATTN` | `0` | `1` arms sparse decode attention (bounded admission, dense fallback). |

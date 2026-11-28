@@ -30,14 +30,14 @@ fn os(text: &str) -> Option<&OsStr> {
 
 #[test]
 fn the_switch_value_is_strict() {
-    assert_eq!(parse_prefill_setting(None), None);
+    assert_eq!(parse_prefill_setting(None), Some(PREFILL_DEFAULT_ROWS));
     assert_eq!(parse_prefill_setting(os("1")), Some(PREFILL_DEFAULT_ROWS));
     assert_eq!(parse_prefill_setting(os(" 1 ")), Some(PREFILL_DEFAULT_ROWS));
     for rows in [16usize, 32, 64] {
         assert_eq!(parse_prefill_setting(os(&rows.to_string())), Some(rows));
     }
     for other in [
-        "", "0", "2", "8", "128", "on", "true", "yes", "1.0", "-1", "32x",
+        "", "0", " 0 ", "off", "false", "2", "8", "128", "on", "true", "yes", "1.0", "-1", "32x",
     ] {
         assert_eq!(parse_prefill_setting(os(other)), None, "{other:?}");
     }
@@ -658,6 +658,87 @@ fn conv_prefill_kernel_timing() {
                 );
             }
         }
+    }
+}
+
+/// Paired Qwen3.6 prefill benchmark (`m = 512, 1024, 2048`, `channels = 8192`, `ld = 12320`)
+/// comparing `gdn_conv_original` vs `gdn_conv_rows(32)` under IEEE `exact_transcendentals()`,
+/// verifying bitwise equality of both output and carried ring state at every `m`.
+#[test]
+#[ignore = "bench: exclusive timing slot"]
+fn gdn_conv_prefill_256k_bench() {
+    use crate::kernels::cuda::TimingEvent;
+    if !testkit::device_present("gdn_conv_prefill_256k_bench") {
+        return;
+    }
+    assert!(
+        crate::kernels::cuda::native::resident::exact_transcendentals(),
+        "expected default-on IEEE exact_transcendentals"
+    );
+    const WARM: usize = 5;
+    const ROUNDS: usize = 31;
+    let rig = Rig::new();
+    let ctx = &rig.ctx;
+    let (channels, ld) = QWEN36;
+    let start: TimingEvent = ctx.event_timing().expect("start event");
+    let stop: TimingEvent = ctx.event_timing().expect("stop event");
+    for m in [512usize, 1024, 2048] {
+        let inp = inputs(channels, ld, m, 0x6c25_6000 + m as u64);
+        let orig_run = run_pieces(&rig, &inp, &[(m, Kernel::Original)]);
+        let rows_run = run_pieces(&rig, &inp, &[(m, Kernel::Rows(PREFILL_DEFAULT_ROWS))]);
+        assert_same(
+            &format!("qwen36 ieee m={m} rows={PREFILL_DEFAULT_ROWS}"),
+            &rows_run,
+            &orig_run,
+            &inp,
+        );
+        let proj = testkit::upload_f32(ctx, &inp.proj);
+        let w = testkit::upload_f32(ctx, &inp.w);
+        let state = testkit::upload_f32(ctx, &inp.state0);
+        let out = testkit::upload_filled(ctx, SENTINEL, m * channels * 4);
+        let mut orig_us = Vec::with_capacity(ROUNDS);
+        let mut rows_us = Vec::with_capacity(ROUNDS);
+        for round in 0..WARM + ROUNDS {
+            let order = if round % 2 == 0 {
+                [Kernel::Original, Kernel::Rows(PREFILL_DEFAULT_ROWS)]
+            } else {
+                [Kernel::Rows(PREFILL_DEFAULT_ROWS), Kernel::Original]
+            };
+            for kernel in order {
+                let call = piece_call(&inp, (&proj, &w, &state, &out), 0, m);
+                rig.stream.record_timing(&start).expect("record start");
+                match kernel {
+                    Kernel::Original => ctx.gdn_conv_original(&rig.stream, call),
+                    Kernel::Rows(r) => ctx.gdn_conv_rows(&rig.stream, call, r),
+                }
+                .expect("launch");
+                rig.stream.record_timing(&stop).expect("record stop");
+                rig.stream.synchronize().expect("drain");
+                let us = f64::from(start.elapsed_ms_since(&stop).expect("elapsed")) * 1e3;
+                if round >= WARM {
+                    match kernel {
+                        Kernel::Original => orig_us.push(us),
+                        Kernel::Rows(_) => rows_us.push(us),
+                    }
+                }
+            }
+        }
+        orig_us.sort_by(f64::total_cmp);
+        rows_us.sort_by(f64::total_cmp);
+        let bytes = (m * channels * 8) as f64;
+        let orig_p50 = orig_us[orig_us.len() / 2];
+        let rows_p50 = rows_us[rows_us.len() / 2];
+        println!(
+            "BENCH_CONV_256K shape=qwen36 channels={channels} m={m} ieee=true bitwise_equal=true \
+             orig_p50_us={orig_p50:.1} orig_min_us={:.1} orig_gbps={:.0} \
+             rows32_p50_us={rows_p50:.1} rows32_min_us={:.1} rows32_gbps={:.0} \
+             speedup={:.2}x",
+            orig_us[0],
+            bytes / (orig_p50 * 1e-6) / 1e9,
+            rows_us[0],
+            bytes / (rows_p50 * 1e-6) / 1e9,
+            orig_p50 / rows_p50,
+        );
     }
 }
 
