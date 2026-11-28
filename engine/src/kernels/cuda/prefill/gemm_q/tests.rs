@@ -1294,7 +1294,8 @@ fn gemm_q_mmid_all_five_types_match_fp64_reference_and_canaries() {
         return;
     };
 
-    // Exercises BN=16 (gate/up x_div=top_k), BN=64 (down x_div=1, expert >64 cols),
+    // Exercises BN=16 (gate/up x_div=top_k), BN=32 + multi-expert-per-lane find_grouped_tile
+    // (n_experts=40 > 32, tc=800 in (16*40, 32*40]), BN=64 (down x_div=1, expert >64 cols),
     // and BN=128 (large chunk, expert >128 cols), all with skewed loads (0-col, 1-col,
     // and hot experts), odd n/col_off/ld, non-trivial row_stride, and NVFP4 y_scale.
     let configs: &[(
@@ -1320,6 +1321,20 @@ fn gemm_q_mmid_all_five_types_match_fp64_reference_and_canaries() {
             138,
             3,
             true,
+        ),
+        (
+            GemmQIdsShape {
+                n_experts: 40,
+                m: 100,
+                top_k: 8,
+            },
+            512,
+            512,
+            131,
+            8,
+            136,
+            4,
+            false,
         ),
         (
             GemmQIdsShape {

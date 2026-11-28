@@ -173,8 +173,10 @@ __global__ void gemm_q_quantize_gather_kernel(
         return;
     }
 
-    const int src_row = ids_dst[col] / x_div;
-    if (src_row < 0 || src_row >= src_rows) return;
+    const int slot = ids_dst[col];
+    if (slot < 0) return;
+    const int src_row = slot / x_div;
+    if (src_row >= src_rows) return;
 
     const float4 v = *reinterpret_cast<const float4 *>(
         x + static_cast<size_t>(src_row) * static_cast<size_t>(row_stride) + k_base);

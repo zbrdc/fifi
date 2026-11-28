@@ -714,8 +714,12 @@ __device__ __forceinline__ void store_epilogue(
             const int row_in = (idx % (BM / 4)) * 4;
             const int gcol = tile_n + col_in;
             const int grow = tile_m + row_in;
-            const int out_col = SCATTER_DST ? s_dst_col[col_in] : gcol;
-            const bool col_valid = SCATTER_DST ? (out_col >= 0) : (gcol < col_end);
+            int out_col = gcol;
+            bool col_valid = gcol < col_end;
+            if constexpr (SCATTER_DST) {
+                out_col = s_dst_col[col_in];
+                col_valid = out_col >= 0;
+            }
             if (col_valid) {
                 float ys = 1.0f;
                 if constexpr (HAS_Y_SCALE) {
