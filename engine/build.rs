@@ -171,6 +171,7 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/short_conv.cu",
     "src/kernels/cuda/native/resident/head_tile.cu",
     "src/kernels/cuda/native/resident/q6_f32.cu",
+    "src/kernels/cuda/native/resident/matvec_expert_q.cu",
 ];
 
 /// The vendored llama.cpp MMQ sources that compile to objects. Their build group:
@@ -286,6 +287,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/matmul_q5_0.h",
     "src/kernels/cuda/native/resident/matvec_dq.h",
     "src/kernels/cuda/native/resident/matvec_expert.h",
+    "src/kernels/cuda/native/resident/matvec_expert_q.h",
     "src/kernels/cuda/native/resident/matvec_gguf.h",
     "src/kernels/cuda/native/resident/matvec_q.h",
     "src/kernels/cuda/native/resident/matvec_q5k.h",

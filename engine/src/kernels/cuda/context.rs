@@ -167,6 +167,9 @@ pub(crate) struct CudaContext {
     /// The device regions of the pointer-table EXL3 launch, one per stream id: written by a
     /// stream-ordered host copy that never waits on the device, grown when a batch outgrows one.
     exl3_table_regions: RefCell<Vec<(u64, DeviceBuffer)>>,
+    /// Read-only IQ lookup table buffer uploaded once on first use of an in-house IQ1_S/IQ2_*
+    /// routed-expert kernel.
+    iq_expert_tables: RefCell<Option<DeviceBuffer>>,
     /// Workspace allocations made, the first one included; tests compare it.
     #[cfg(test)]
     workspace_allocations: std::cell::Cell<usize>,
@@ -420,6 +423,7 @@ impl CudaContext {
             mmq_facts: MmqFactsCache::default(),
             argmax_scratch: RefCell::new(None),
             exl3_table_regions: RefCell::new(Vec::new()),
+            iq_expert_tables: RefCell::new(None),
             pinned_stage: RefCell::new(None),
             upload_ring: RefCell::new(None),
             #[cfg(test)]
@@ -1308,6 +1312,51 @@ impl CudaContext {
         })?;
         native::resident::copy_h2d_enqueue(range, records, stream_raw).map_err(device_error)?;
         Ok(range.address())
+    }
+
+    /// Ensures the shared read-only IQ lookup tables are resident on this context's device.
+    /// Call before opening a CUDA graph capture if an IQ1_S or IQ2_* in-house expert launch will
+    /// run inside the capture.
+    pub(in crate::kernels::cuda) fn ensure_iq_expert_tables(&self) -> Result<(), EngError> {
+        if self
+            .iq_expert_tables
+            .try_borrow()
+            .map_err(|_| workspace_in_use())?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let bytes = native::resident::matvec_expert_q::build_iq_tables();
+        let buffer = self.upload(&bytes)?;
+        let mut slot = self
+            .iq_expert_tables
+            .try_borrow_mut()
+            .map_err(|_| workspace_in_use())?;
+        if slot.is_none() {
+            *slot = Some(buffer);
+        }
+        Ok(())
+    }
+
+    /// Borrows a sub-range `(offset, bytes)` of the context's read-only IQ lookup table buffer,
+    /// uploading it once on first use.
+    pub(in crate::kernels::cuda) fn with_iq_expert_table<R>(
+        &self,
+        offset: usize,
+        bytes: usize,
+        f: impl FnOnce(native::resident::RawRange<'_>) -> Result<R, EngError>,
+    ) -> Result<R, EngError> {
+        self.ensure_iq_expert_tables()?;
+        let slot = self
+            .iq_expert_tables
+            .try_borrow()
+            .map_err(|_| workspace_in_use())?;
+        let buffer = slot.as_ref().expect("IQ tables were just ensured");
+        let raw = self.owned(buffer)?;
+        let range = native::resident::RawRange::new(raw, offset, bytes).ok_or_else(|| {
+            EngError::BadRequest("CUDA IQ lookup table range out of bounds".to_owned())
+        })?;
+        f(range)
     }
 
     /// The tiles are group-major, so each chunk lands at the byte offset of

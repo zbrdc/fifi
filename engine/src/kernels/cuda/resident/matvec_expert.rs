@@ -34,6 +34,10 @@ use crate::kernels::cuda::context::{
 use crate::kernels::cuda::native::resident::matvec_expert::{
     ExpertMatvecRaw, matvec_expert_launch,
 };
+use crate::kernels::cuda::native::resident::matvec_expert_q::{
+    ExpertQRaw, MAX_USED as INHOUSE_MAX_USED, matvec_expert_q_launch, supports as inhouse_supports,
+    table_layout as inhouse_table_layout,
+};
 use crate::kernels::cuda::native::resident::matvec_gguf::{
     ExpertGgufRaw, MAX_USED, matvec_gguf_expert_launch,
 };
@@ -50,6 +54,11 @@ pub(crate) enum ExpertKernel {
     Vendored,
     /// The in-house window kernel: any row count, up to 32 used slots per launch.
     Window,
+    /// The in-house sub-warp routed-expert kernel (`matvec_expert_q.cu`): any row count, up to
+    /// 32 used slots per launch, serving Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0, IQ1_S, IQ2_XXS,
+    /// IQ2_XS, and IQ2_S.
+    #[allow(dead_code, reason = "staged for post-qualification route flip")]
+    InHouse,
 }
 
 impl ExpertKernel {
@@ -147,23 +156,66 @@ impl CudaContext {
         kernel: ExpertKernel,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
-        if kernel == ExpertKernel::Window {
-            let raw = self.plan_matvec_expert_codebook(&call)?;
-            let row_bytes = q8_1_bytes(call.k, 1).expect("checked in plan");
-            return self.launch_on(stream, |stream_raw| {
-                matvec_gguf_expert_launch(stream_raw, &raw, row_bytes)
-            });
+        match kernel {
+            ExpertKernel::Window => {
+                let raw = self.plan_matvec_expert_codebook(&call)?;
+                let row_bytes = q8_1_bytes(call.k, 1).expect("checked in plan");
+                self.launch_on(stream, |stream_raw| {
+                    matvec_gguf_expert_launch(stream_raw, &raw, row_bytes)
+                })
+            }
+            ExpertKernel::InHouse => {
+                let raw = self.plan_matvec_expert_inhouse(&call)?;
+                let row_bytes = q8_1_bytes(call.k, 1).expect("checked in plan");
+                self.launch_inhouse_expert(stream, raw, row_bytes)
+            }
+            ExpertKernel::Vendored => {
+                let raw = self.plan_matvec_expert(&call)?;
+                self.launch_on(stream, |stream_raw| matvec_expert_launch(stream_raw, &raw))
+            }
         }
-        let raw = self.plan_matvec_expert(&call)?;
-        self.launch_on(stream, |stream_raw| matvec_expert_launch(stream_raw, &raw))
+    }
+
+    fn launch_inhouse_expert(
+        &self,
+        stream: &DeviceStream,
+        raw: ExpertQRaw<'_>,
+        row_bytes: usize,
+    ) -> Result<(), EngError> {
+        if let Some((offset, bytes, _)) = inhouse_table_layout(raw.ty) {
+            self.with_iq_expert_table(offset, bytes, |table_raw| {
+                let with_table = ExpertQRaw {
+                    ty: raw.ty,
+                    w_stack: raw.w_stack,
+                    ids: raw.ids,
+                    x_q8: raw.x_q8,
+                    x_per_slot: raw.x_per_slot,
+                    y: raw.y,
+                    y_slot_stride: raw.y_slot_stride,
+                    k: raw.k,
+                    rows: raw.rows,
+                    n_expert: raw.n_expert,
+                    n_used: raw.n_used,
+                    glu_gate: raw.glu_gate,
+                    table: Some(table_raw),
+                };
+                self.launch_on(stream, |stream_raw| {
+                    matvec_expert_q_launch(stream_raw, &with_table, row_bytes)
+                })
+            })
+        } else {
+            self.launch_on(stream, |stream_raw| {
+                matvec_expert_q_launch(stream_raw, &raw, row_bytes)
+            })
+        }
     }
 
     /// Whether [`Self::matvec_expert`] takes `call`: the checks it makes before queuing.
     pub(crate) fn matvec_expert_takes(&self, call: &ExpertMatvecCall<'_>) -> bool {
-        if ExpertKernel::of(call.ty) == ExpertKernel::Window {
-            self.plan_matvec_expert_codebook(call).is_ok()
-        } else {
-            self.plan_matvec_expert(call).is_ok()
+        match ExpertKernel::of(call.ty) {
+            ExpertKernel::Window => self.plan_matvec_expert_codebook(call).is_ok(),
+            ExpertKernel::InHouse => self.plan_matvec_expert_inhouse(call).is_ok(),
+            ExpertKernel::Vendored => self.plan_matvec_expert(call).is_ok(),
         }
     }
 
@@ -177,6 +229,7 @@ impl CudaContext {
     ) -> Result<(), EngError> {
         enum Plan<'a> {
             Window(ExpertGgufRaw<'a>),
+            InHouse(ExpertQRaw<'a>),
             Vendored(ExpertMatvecRaw<'a>),
         }
         self.ensure_usable()?;
@@ -208,8 +261,12 @@ impl CudaContext {
         }
         let qrow = q8_1_bytes(call.k, 1)
             .ok_or_else(|| EngError::BadRequest("the CUDA expert size overflows".into()))?;
-        let window = ExpertKernel::of(call.ty) == ExpertKernel::Window;
-        let max = if window { MAX_USED } else { VENDORED_MAX_USED };
+        let kernel = ExpertKernel::of(call.ty);
+        let max = match kernel {
+            ExpertKernel::Window => MAX_USED,
+            ExpertKernel::InHouse => INHOUSE_MAX_USED,
+            ExpertKernel::Vendored => VENDORED_MAX_USED,
+        };
         let mut plans = Vec::new();
         for first in (0..call.n_used).step_by(max) {
             let used = (call.n_used - first).min(max);
@@ -242,19 +299,105 @@ impl CudaContext {
                 n_used: used,
                 glu_gate: call.glu_gate,
             };
-            plans.push(if window {
-                Plan::Window(self.plan_matvec_expert_codebook(&chunk)?)
-            } else {
-                Plan::Vendored(self.plan_matvec_expert(&chunk)?)
+            plans.push(match kernel {
+                ExpertKernel::Window => Plan::Window(self.plan_matvec_expert_codebook(&chunk)?),
+                ExpertKernel::InHouse => Plan::InHouse(self.plan_matvec_expert_inhouse(&chunk)?),
+                ExpertKernel::Vendored => Plan::Vendored(self.plan_matvec_expert(&chunk)?),
             });
         }
-        for plan in &plans {
-            self.launch_on(stream, |stream_raw| match plan {
-                Plan::Window(raw) => matvec_gguf_expert_launch(stream_raw, raw, qrow),
-                Plan::Vendored(raw) => matvec_expert_launch(stream_raw, raw),
-            })?;
+        for plan in plans {
+            match plan {
+                Plan::Window(raw) => self.launch_on(stream, |stream_raw| {
+                    matvec_gguf_expert_launch(stream_raw, &raw, qrow)
+                })?,
+                Plan::InHouse(raw) => self.launch_inhouse_expert(stream, raw, qrow)?,
+                Plan::Vendored(raw) => {
+                    self.launch_on(stream, |stream_raw| matvec_expert_launch(stream_raw, &raw))?
+                }
+            }
         }
         Ok(())
+    }
+
+    fn plan_matvec_expert_inhouse<'b>(
+        &self,
+        call: &ExpertMatvecCall<'b>,
+    ) -> Result<ExpertQRaw<'b>, EngError> {
+        if !inhouse_supports(call.ty) {
+            return Err(EngError::BadRequest(format!(
+                "the in-house CUDA expert matvec does not support {:?}",
+                call.ty
+            )));
+        }
+        let (w_raw, ids_raw, x_raw, y_raw) = (
+            self.raw_range(&call.w_stack)?,
+            self.raw_range(&call.ids)?,
+            self.raw_range(&call.x_q8)?,
+            self.raw_range(&call.y)?,
+        );
+        if !call.k.is_multiple_of(call.ty.block_size()) || call.k == 0 {
+            return Err(EngError::BadRequest(format!(
+                "the CUDA expert matvec needs k as a multiple of {}, got {}",
+                call.ty.block_size(),
+                call.k
+            )));
+        }
+        if call.rows == 0 || call.n_expert == 0 {
+            return Err(EngError::BadRequest(
+                "the CUDA expert matvec needs rows and experts above zero".to_owned(),
+            ));
+        }
+        if call.n_used < 1 || call.n_used > INHOUSE_MAX_USED || call.n_used > call.n_expert {
+            return Err(EngError::BadRequest(format!(
+                "the CUDA expert launch takes 1 to {} used slots, got {}",
+                call.n_expert.min(INHOUSE_MAX_USED),
+                call.n_used
+            )));
+        }
+        if call.y_slot_stride < call.rows {
+            return Err(EngError::BadRequest(format!(
+                "the CUDA expert y stride {} is below the {} rows of a slot",
+                call.y_slot_stride, call.rows
+            )));
+        }
+        let need = expert_needs(&call.shape())
+            .ok_or_else(|| EngError::BadRequest("the CUDA expert size overflows".to_owned()))?;
+        require_fit("w_stack", &call.w_stack, need.w_stack, 4)?;
+        require_fit("ids", &call.ids, need.ids, 4)?;
+        require_fit("x_q8", &call.x_q8, need.x_q8, 4)?;
+        require_fit("y", &call.y, need.y, 4)?;
+        let written = Claim::of("y", &call.y, need.y);
+        require_apart(&written, &Claim::of("w_stack", &call.w_stack, need.w_stack))?;
+        require_apart(&written, &Claim::of("ids", &call.ids, need.ids))?;
+        require_apart(&written, &Claim::of("x_q8", &call.x_q8, need.x_q8))?;
+        if let Some(gate) = &call.glu_gate {
+            if call.x_per_slot {
+                return Err(EngError::BadRequest(
+                    "the CUDA expert GLU fusion takes the shared-x view only".to_owned(),
+                ));
+            }
+            require_fit("glu_gate", gate, need.w_stack, 4)?;
+            require_apart(&written, &Claim::of("glu_gate", gate, need.w_stack))?;
+        }
+        Ok(ExpertQRaw {
+            ty: call.ty,
+            w_stack: w_raw,
+            ids: ids_raw,
+            x_q8: x_raw,
+            x_per_slot: call.x_per_slot,
+            y: y_raw,
+            y_slot_stride: call.y_slot_stride,
+            k: call.k,
+            rows: call.rows,
+            n_expert: call.n_expert,
+            n_used: call.n_used,
+            glu_gate: call
+                .glu_gate
+                .as_ref()
+                .map(|g| self.raw_range(g))
+                .transpose()?,
+            table: None,
+        })
     }
 
     fn plan_matvec_expert_codebook<'b>(

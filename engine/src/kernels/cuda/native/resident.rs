@@ -98,6 +98,7 @@ pub(in crate::kernels::cuda) mod matmul_expert;
 pub(in crate::kernels::cuda) mod matmul_q5_0;
 pub(in crate::kernels::cuda) mod matvec_dq;
 pub(in crate::kernels::cuda) mod matvec_expert;
+pub(in crate::kernels::cuda) mod matvec_expert_q;
 pub(in crate::kernels::cuda) mod matvec_gguf;
 pub(in crate::kernels::cuda) mod matvec_q;
 pub(in crate::kernels::cuda) mod matvec_q3k;
