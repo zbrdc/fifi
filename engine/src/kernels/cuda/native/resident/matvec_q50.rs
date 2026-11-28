@@ -90,7 +90,8 @@ pub(in crate::kernels::cuda) fn check_matvec_q50(
         && call.x_q8.offset.is_multiple_of(4)
         && call.y.offset.is_multiple_of(4);
     let y = Span::of(&call.y, rows.saturating_mul(ncols).saturating_mul(4));
-    let apart = y.apart(&Span::of(&call.w, need_w)) && y.apart(&Span::of(&call.x_q8, x_row_bytes));
+    let apart = y.apart(&Span::of(&call.w, need_w))
+        && y.apart(&Span::of(&call.x_q8, x_row_bytes.saturating_mul(ncols)));
     if ints.iter().any(|int| int.is_none())
         || !aligned
         || !apart
@@ -100,7 +101,7 @@ pub(in crate::kernels::cuda) fn check_matvec_q50(
         || call.w.bytes < need_w
         || k == 0
         || rows == 0
-        || !(1..=8).contains(&ncols)
+        || !(1..=16).contains(&ncols)
         || !k.is_multiple_of(32)
     {
         return Err(invalid_argument());

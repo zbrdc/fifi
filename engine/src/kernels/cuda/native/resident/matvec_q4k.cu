@@ -5,24 +5,18 @@
  * code bytes): group g of a block (32 values) takes the low nibbles of the 32 code bytes at
  * 32 * (g / 2) for an even g and the high nibbles for an odd g, and a weight is
  * d * sc * q - dmin * m with the 6-bit scale sc and minimum m of the group (resident/k4_scales.cuh,
- * the one home of the rule). The activation is
- * the shared quantize_q8_1 output (36 bytes per 32 values), and the arithmetic is plain f32.
+ * the one home of the rule). The activation is the shared quantize_q8_1 output (36 bytes per
+ * 32 values), and the arithmetic is plain f32.
  *
- * One warp owns one weight row, or four share it (below), and one lane owns the groups g,
- * g + 32, ... of the row, so
- * the lane's integer work is exact: A = sum q * xq over a group's 32 values (dp4a on the raw
- * nibbles and the int8 activation quants) and B = sum xq (dp4a against ones), on four
- * independent chains. A group's term is xd * (d * sc * A - dmin * m * B), folded with
- * __fmaf_rn in group order with the g & 32 split, and the reduce is a full xor tree. Like
- * matvec_q80, every column repeats the same lane arithmetics: column j of an 8-column launch
- * is bit-identical to a 1-column launch over the same bytes.
- *
- * A launch of few blocks puts four warps on a row (kSharedRowBlocks says how few): a block then
- * covers two rows, each warp takes the groups lane + 32 * share, lane + 32 * share + 128, ...,
- * and the row's first warp adds the four warp sums in share order through shared memory. The
- * one-warp launch keeps the fold above. Either way a group's 32 code bytes are read as two
- * 16-byte loads when w is 16-byte aligned, a row being a whole number of 16-byte pieces, and
- * as sixteen u16 loads otherwise: the same ints.
+ * Four warps form a 128-thread CTA. Sixteen lanes cooperate on one 256-value super-block (two
+ * super-blocks per warp per pass, 512 values): each lane reads 8 contiguous code bytes (one
+ * 8-byte uint2 load when w is 8-byte aligned, two u16-assembled u32 words otherwise), decoding
+ * 8 low-nibble values and 8 high-nibble values for the same chunk, and pairs them via __dp4a
+ * with the matching q8_1 activation words. One, two, or four warps share a row (warps_per_row_for
+ * depends only on (rows, k), never on ncols or RowsPerWarp). At ncols >= 4 each warp reuses the
+ * loaded activations across two adjacent weight rows (RowsPerWarp = 2); at ncols <= 3 each warp
+ * owns one row at a time. Every column executes the same lane arithmetics in the same order:
+ * column j of any 1..16-column launch is bit-identical to a 1-column launch over the same bytes.
  *
  * Every exported function has C linkage, takes and returns C types only, and wraps its body
  * in try/catch, like matvec_q40.cu.
@@ -33,8 +27,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <string.h>
-
 #include "abi.h"
 #include "device.h"
 #include "resident/k4_scales.cuh"
@@ -42,127 +34,165 @@
 
 namespace {
 
-const int kQK = 256;         /* values per Q4_K block */
-const int kBlockBytes = 144;
-const int kGroups = 8;       /* 32-value groups per block */
-const int kXBlock = 36;      /* bytes per q8_1 block of 32 values */
-const int kWarps = 8;        /* warps per CTA */
+constexpr int kQK = 256;          /* values per Q4_K super-block */
+constexpr int kBlockBytes = 144;
+constexpr int kXBlock = 36;       /* bytes per q8_1 block of 32 values */
+constexpr int kWarps = 4;         /* warps per CTA */
+constexpr int kSharedRowLimit = 2048;
 
 __device__ __forceinline__ float half_at(const unsigned char *p) {
     return __half2float(*(const __half *)p);
 }
 
-/* A 32-bit word of the code bytes. The f16 scales of a block put the code at an even offset
- * from w only, so two u16 loads build the int, as in matvec_q80.cu. */
-__device__ __forceinline__ int word2(const unsigned char *p) {
+/* A 32-bit word of the code bytes assembled from two u16 loads when w is only 2-byte aligned. */
+__device__ __forceinline__ uint32_t word2_u32(const unsigned char *p) {
     const uint16_t *q = (const uint16_t *)p;
-    return (int)q[0] | ((int)q[1] << 16);
+    return (uint32_t)q[0] | ((uint32_t)q[1] << 16);
 }
 
-/* Four 256-thread blocks a streaming processor is the ceiling (1024 threads). The one-column
- * kernel takes 48 registers at any bound; the bound of 4 holds the eight-column kernel to 64
- * registers with no spill (128 at 2), so the multi-column path keeps its four blocks. */
-template <int NCols, int WarpsPerRow, bool Wide>
-__global__ void __launch_bounds__(256, 4) matvec_q4k(const unsigned char *__restrict__ w,
-                                                     const unsigned char *__restrict__ x_q8,
-                                                     float *__restrict__ y, int k, int rows,
-                                                     size_t x_row_bytes) {
+template <bool Wide>
+__device__ __forceinline__ void load_q4k_row(const unsigned char *base, int sb, int tid, int chunk,
+                                             int &ql0, int &ql1, int &qh0, int &qh1, float &ds0,
+                                             float &dm0, float &ds1, float &dm1) {
+    const unsigned char *blk = base + (size_t)sb * kBlockBytes;
+    unsigned sc0, mn0, sc1, mn1;
+    scale_min_k4(blk + 4, 2 * chunk, sc0, mn0);
+    scale_min_k4(blk + 4, 2 * chunk + 1, sc1, mn1);
+    const unsigned char *code = blk + 16 + 8 * tid;
+    uint32_t u0, u1;
+    if constexpr (Wide) {
+        /* Launch entry chooses Wide only when w is 8-byte aligned; 144 and 16 + 8*tid are
+         * multiples of 8, so code is always 8-byte aligned here. */
+        const uint2 p = *(const uint2 *)code;
+        u0 = p.x;
+        u1 = p.y;
+    } else {
+        u0 = word2_u32(code);
+        u1 = word2_u32(code + 4);
+    }
+    ql0 = (int)(u0 & 0x0F0F0F0Fu);
+    ql1 = (int)(u1 & 0x0F0F0F0Fu);
+    qh0 = (int)((u0 >> 4) & 0x0F0F0F0Fu);
+    qh1 = (int)((u1 >> 4) & 0x0F0F0F0Fu);
+    const float d = half_at(blk);
+    const float dmin = half_at(blk + 2);
+    ds0 = __fmul_rn(d, (float)sc0);
+    dm0 = -__fmul_rn(dmin, (float)mn0);
+    ds1 = __fmul_rn(d, (float)sc1);
+    dm1 = -__fmul_rn(dmin, (float)mn1);
+}
+
+/* 128-thread CTA: 8 blocks/SM at NCols <= 3 (64 regs/thread budget), 4 blocks/SM at NCols >= 4
+ * (128 regs/thread budget so 2-row x NCols accumulators stay spill-free in registers). */
+template <int NCols, int WarpsPerRow, int RowsPerWarp, bool Wide>
+__global__ void __launch_bounds__(128, (NCols >= 4) ? 4 : 8)
+matvec_q4k(const unsigned char *__restrict__ w, const unsigned char *__restrict__ x_q8,
+           float *__restrict__ y, int rows, int nblocks, size_t x_row_bytes) {
     static_assert(kWarps % WarpsPerRow == 0, "a block's warps divide evenly over its rows");
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
-    const int row = blockIdx.x * (kWarps / WarpsPerRow) + warp / WarpsPerRow;
-    const int share = warp % WarpsPerRow;  /* which of the row's warps this warp is */
-    const bool live = row < rows;
-    /* A warp past the last row has no work. When multiple warps share a row it still has to reach
-     * the block's barrier below, so only a warp that owns its row alone returns here. */
-    if (!live && WarpsPerRow == 1) {
-        return;
+    const int row_group = blockIdx.x * (kWarps / WarpsPerRow) + warp / WarpsPerRow;
+    const int row0 = row_group * RowsPerWarp;
+    const int share = warp % WarpsPerRow;
+    const bool live0 = row0 < rows;
+    if constexpr (WarpsPerRow == 1) {
+        if (!live0) {
+            return;
+        }
     }
-    const unsigned char *wrow = w + (size_t)row * (size_t)(k / kQK) * kBlockBytes;
-    const int groups = (k / kQK) * kGroups;
-    /* One lane per 32-value group of the row, striding 32: the nibbles of the group's eight
-     * code words meet the group's eight activation words in dp4a on four independent chains,
-     * the two integer sums are exact, and the scales fold in once per group. The column count
-     * is a template parameter so the accumulators stay in registers; __fmaf_rn pins the fused
-     * form. */
-    float acc0[NCols] = {}, acc1[NCols] = {};
-    /* The lane's groups: lane + 32 * share, then every 32 * WarpsPerRow. A warp without a row
-     * starts past the end and skips the loop. */
-    for (int g = live ? lane + 32 * share : groups; g < groups; g += 32 * WarpsPerRow) {
-        const unsigned char *blk = wrow + (size_t)(g / kGroups) * kBlockBytes;
-        const int grp = g % kGroups;
-        unsigned sc, mn;
-        scale_min_k4(blk + 4, grp, sc, mn);
-        const unsigned char *code = blk + 16 + 32 * (grp >> 1);
-        int q[8];
-        if (Wide) {
-            /* The launch entry chooses Wide for a 16-byte aligned w only. */
-            const int4 *pieces = (const int4 *)code;
-            const int4 lo = pieces[0], hi = pieces[1];
-            q[0] = lo.x; q[1] = lo.y; q[2] = lo.z; q[3] = lo.w;
-            q[4] = hi.x; q[5] = hi.y; q[6] = hi.z; q[7] = hi.w;
-        } else {
-            #pragma unroll
-            for (int t = 0; t < 8; ++t) {
-                q[t] = word2(code + 4 * t);
+    const bool live1 = (RowsPerWarp == 2) && (row0 + 1 < rows);
+    const size_t row_bytes = (size_t)nblocks * kBlockBytes;
+    const unsigned char *w0 = live0 ? (w + (size_t)row0 * row_bytes) : w;
+    const unsigned char *w1 = live1 ? (w0 + row_bytes) : w0;
+    const int sb_in_warp = lane >> 4;
+    const int tid = lane & 15;
+    const int chunk = tid >> 2;
+    const int pair = tid & 3;
+    float acc[RowsPerWarp][NCols] = {};
+    constexpr int kUnroll = (NCols <= 2 && RowsPerWarp == 1) ? 4 : 1;
+    #pragma unroll kUnroll
+    for (int sb = live0 ? (sb_in_warp + 2 * share) : nblocks; sb < nblocks;
+         sb += 2 * WarpsPerRow) {
+        int ql0_0, ql1_0, qh0_0, qh1_0;
+        float ds0_0, dm0_0, ds1_0, dm1_0;
+        load_q4k_row<Wide>(w0, sb, tid, chunk, ql0_0, ql1_0, qh0_0, qh1_0, ds0_0, dm0_0, ds1_0,
+                           dm1_0);
+        int ql0_1 = 0, ql1_1 = 0, qh0_1 = 0, qh1_1 = 0;
+        float ds0_1 = 0.0f, dm0_1 = 0.0f, ds1_1 = 0.0f, dm1_1 = 0.0f;
+        if constexpr (RowsPerWarp == 2) {
+            if (live1) {
+                load_q4k_row<Wide>(w1, sb, tid, chunk, ql0_1, ql1_1, qh0_1, qh1_1, ds0_1, dm0_1,
+                                   ds1_1, dm1_1);
             }
         }
-        #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            q[t] = (grp & 1) ? ((q[t] >> 4) & 0x0F0F0F0F) : (q[t] & 0x0F0F0F0F);
-        }
-        const float d = half_at(blk), dmin = half_at(blk + 2);
+        const size_t g_off = (size_t)(8 * sb + 2 * chunk) * kXBlock;
         #pragma unroll
         for (int col = 0; col < NCols; ++col) {
-            const unsigned char *act = x_q8 + (size_t)col * x_row_bytes + (size_t)g * kXBlock;
-            const int *a = (const int *)(act + 4);
-            int d0 = 0, d1 = 0, s0 = 0, s1 = 0;
-            #pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                d0 = __dp4a(q[t], a[t], d0);
-                s0 = __dp4a(a[t], 0x01010101, s0);
-                d1 = __dp4a(q[t + 4], a[t + 4], d1);
-                s1 = __dp4a(a[t + 4], 0x01010101, s1);
-            }
-            const float term =
-                __fmaf_rn(__fmul_rn(d, (float)sc), (float)(d0 + d1),
-                          -__fmul_rn(__fmul_rn(dmin, (float)mn), (float)(s0 + s1)));
-            if (g & 32) {
-                acc1[col] = __fmaf_rn(half_at(act), term, acc1[col]);
-            } else {
-                acc0[col] = __fmaf_rn(half_at(act), term, acc0[col]);
+            const unsigned char *act0 = x_q8 + (size_t)col * x_row_bytes + g_off;
+            const unsigned char *act1 = act0 + kXBlock;
+            const int *aq0 = (const int *)(act0 + 4);
+            const int *aq1 = (const int *)(act1 + 4);
+            const int a0 = aq0[2 * pair];
+            const int a1 = aq0[2 * pair + 1];
+            const int a2 = aq1[2 * pair];
+            const int a3 = aq1[2 * pair + 1];
+            const float dx0 = half_at(act0);
+            const float dx1 = half_at(act1);
+            const float sum0 = (float)__dp4a(a1, 0x01010101, __dp4a(a0, 0x01010101, 0));
+            const float sum1 = (float)__dp4a(a3, 0x01010101, __dp4a(a2, 0x01010101, 0));
+            const float dot0_0 = (float)__dp4a(ql1_0, a1, __dp4a(ql0_0, a0, 0));
+            const float dot1_0 = (float)__dp4a(qh1_0, a3, __dp4a(qh0_0, a2, 0));
+            const float t0_0 = __fmaf_rn(ds0_0, dot0_0, __fmul_rn(dm0_0, sum0));
+            const float t1_0 = __fmaf_rn(ds1_0, dot1_0, __fmul_rn(dm1_0, sum1));
+            acc[0][col] = __fmaf_rn(dx1, t1_0, __fmaf_rn(dx0, t0_0, acc[0][col]));
+            if constexpr (RowsPerWarp == 2) {
+                const float dot0_1 = (float)__dp4a(ql1_1, a1, __dp4a(ql0_1, a0, 0));
+                const float dot1_1 = (float)__dp4a(qh1_1, a3, __dp4a(qh0_1, a2, 0));
+                const float t0_1 = __fmaf_rn(ds0_1, dot0_1, __fmul_rn(dm0_1, sum0));
+                const float t1_1 = __fmaf_rn(ds1_1, dot1_1, __fmul_rn(dm1_1, sum1));
+                acc[1][col] = __fmaf_rn(dx1, t1_1, __fmaf_rn(dx0, t0_1, acc[1][col]));
             }
         }
     }
-    __shared__ float warp_sums[kWarps][NCols];
+    __shared__ float ws[kWarps][RowsPerWarp][NCols];
     #pragma unroll
-    for (int col = 0; col < NCols; ++col) {
-        float acc = acc0[col] + acc1[col];
+    for (int r = 0; r < RowsPerWarp; ++r) {
         #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            acc += __shfl_xor_sync(0xffffffffu, acc, o);
-        }
-        if (lane == 0) {
-            if (WarpsPerRow == 1) {
-                y[(size_t)col * rows + row] = acc;
-            } else {
-                warp_sums[warp][col] = acc;
+        for (int col = 0; col < NCols; ++col) {
+            float v = acc[r][col];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                v += __shfl_xor_sync(0xffffffffu, v, o);
+            }
+            if (lane == 0) {
+                if constexpr (WarpsPerRow == 1) {
+                    if (r == 0 || live1) {
+                        y[(size_t)col * rows + row0 + r] = v;
+                    }
+                } else {
+                    ws[warp][r][col] = v;
+                }
             }
         }
     }
-    if (WarpsPerRow > 1) {
-        /* Every thread of the block has left the loop, a warp without a row included, so the
-         * barrier is safe for a block whose second row is past the end. */
+    if constexpr (WarpsPerRow > 1) {
+        /* Every warp in the CTA leaves the loop, so the barrier is safe even when a trailing
+         * row_group has live0 == false. */
         __syncthreads();
-        if (lane == 0 && share == 0 && live) {
+        if (lane == 0 && share == 0 && live0) {
             #pragma unroll
-            for (int col = 0; col < NCols; ++col) {
-                float sum = 0;
-                #pragma unroll
-                for (int s = 0; s < WarpsPerRow; ++s) {
-                    sum += warp_sums[warp + s][col];
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                if (r == 0 || live1) {
+                    #pragma unroll
+                    for (int col = 0; col < NCols; ++col) {
+                        float sum = 0.0f;
+                        #pragma unroll
+                        for (int s = 0; s < WarpsPerRow; ++s) {
+                            sum += ws[warp + s][r][col];
+                        }
+                        y[(size_t)col * rows + row0 + r] = sum;
+                    }
                 }
-                y[(size_t)col * rows + row] = sum;
             }
         }
     }
@@ -174,39 +204,38 @@ bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
     return (uintptr_t)a + a_bytes <= (uintptr_t)b || (uintptr_t)b + b_bytes <= (uintptr_t)a;
 }
 
-/* Up to four warps share a row while the one-warp launch would have at most this many blocks,
- * capped by the number of 32-group warps that actually have work in k (one warp covers 1024
- * values per pass, so k <= 1024 stays on one warp and k <= 2048 takes at most two). The launch
- * bound lets a processor run four such blocks, 328 on the 3090's 82, and a launch below that
- * leaves processors idle. */
-constexpr int kSharedRowBlocks = 256;
-
+/* Up to four warps share a row while rows <= kSharedRowLimit, capped by the number of 512-value
+ * warp passes in k. Depends ONLY on (rows, k) — never on RowsPerWarp or NCols — so column j of
+ * any 1..16-column launch is bit-identical to a 1-column launch. */
 int warps_per_row_for(int rows, int k) {
-    if ((rows + kWarps - 1) / kWarps > kSharedRowBlocks) {
+    if (rows > kSharedRowLimit) {
         return 1;
     }
-    const int groups = (k / kQK) * kGroups;
-    if (groups <= 32) {
+    const int iters = k / 512;
+    if (iters <= 2) {
         return 1;
     }
-    if (groups <= 64) {
+    if (iters <= 4) {
         return 2;
     }
     return 4;
 }
 
 template <int NCols>
-void launch_cols(int warps_per_row, int blocks, const inference_cuda_matvec_q4k_args &args,
+void launch_cols(int warps_per_row, const inference_cuda_matvec_q4k_args &args,
                  size_t x_row_bytes, cudaStream_t stream) {
+    constexpr int kRpw = (NCols >= 4) ? 2 : 1;
+    const int row_groups = (args.rows - 1) / kRpw + 1;
+    const int groups_per_block = kWarps / warps_per_row;
+    const int blocks = (row_groups - 1) / groups_per_block + 1;
+    const int nblocks = args.k / kQK;
     const unsigned char *w = (const unsigned char *)args.w;
     const unsigned char *x_q8 = (const unsigned char *)args.x_q8;
-    /* A row is (k / 256) * 144 bytes, a whole number of 16-byte pieces, so the alignment of w
-     * alone decides whether a group's code bytes can be two 16-byte loads. */
-    const bool wide = aligned(args.w, 16);
+    const bool wide = aligned(args.w, 8);
     dim3 grid(blocks), block(kWarps * 32);
 #define LAUNCH(SHARES, WIDE) \
-    matvec_q4k<NCols, SHARES, WIDE><<<grid, block, 0, stream>>>( \
-        w, x_q8, args.y, args.k, args.rows, x_row_bytes)
+    matvec_q4k<NCols, SHARES, kRpw, WIDE><<<grid, block, 0, stream>>>( \
+        w, x_q8, args.y, args.rows, nblocks, x_row_bytes)
     if (warps_per_row == 1) {
         if (wide) {
             LAUNCH(1, true);
@@ -241,7 +270,10 @@ extern "C" int inference_cuda_matvec_q4k_launch(const inference_cuda_matvec_q4k_
         const int k = args->k;
         const int rows = args->rows;
         const int ncols = args->ncols;
-        if (k <= 0 || k % kQK != 0 || rows <= 0 || ncols <= 0 || ncols > 8) {
+        if (k <= 0 || k % kQK != 0 || rows <= 0 || ncols <= 0 || ncols > 16) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (x_row_bytes < (size_t)(k / 32) * kXBlock) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const size_t w_bytes = (size_t)rows * (size_t)(k / kQK) * kBlockBytes;
@@ -257,11 +289,9 @@ extern "C" int inference_cuda_matvec_q4k_launch(const inference_cuda_matvec_q4k_
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int warps_per_row = warps_per_row_for(rows, k);
-        const int rows_per_block = kWarps / warps_per_row;
-        const int blocks = (rows + rows_per_block - 1) / rows_per_block;
 #define LAUNCH_COLS(N) \
     case N: \
-        launch_cols<N>(warps_per_row, blocks, *args, x_row_bytes, (cudaStream_t)stream); \
+        launch_cols<N>(warps_per_row, *args, x_row_bytes, (cudaStream_t)stream); \
         break;
         switch (ncols) {
             LAUNCH_COLS(1);
@@ -272,6 +302,14 @@ extern "C" int inference_cuda_matvec_q4k_launch(const inference_cuda_matvec_q4k_
             LAUNCH_COLS(6);
             LAUNCH_COLS(7);
             LAUNCH_COLS(8);
+            LAUNCH_COLS(9);
+            LAUNCH_COLS(10);
+            LAUNCH_COLS(11);
+            LAUNCH_COLS(12);
+            LAUNCH_COLS(13);
+            LAUNCH_COLS(14);
+            LAUNCH_COLS(15);
+            LAUNCH_COLS(16);
         }
 #undef LAUNCH_COLS
         Failure failure;

@@ -1,9 +1,9 @@
 /*
  * Launch entry of the in-house Q6_K decode matvec: y = x_q8 . W^T over the file's native
- * 210-byte Q6_K super-blocks (no repack, no vendored code). One warp per weight row, every
- * column, or up to four on a row for a launch of few blocks (the kernel file says how many);
- * f32 arithmetic throughout. Launch-only: nothing here allocates, copies or
- * synchronizes. Per-kernel layout notes in kernels/cuda/resident/matvec_q.rs.
+ * 210-byte Q6_K super-blocks (no repack, no vendored code). One, two, or four warps per weight
+ * row (reusing activations across two rows at ncols >= 4), up to 16 columns; f32 arithmetic
+ * throughout. Launch-only: nothing here allocates, copies or synchronizes. Per-kernel layout
+ * notes in kernels/cuda/resident/matvec_q.rs.
  *
  * Every includer is a C++ TU of the native adapter, so the layout is pinned with a C++
  * static_assert here and with the same numbers by the Rust mirror
@@ -24,7 +24,7 @@ typedef struct inference_cuda_matvec_q6k_args {
     float *y;         /* f32 out [ncols][rows], column j at y + j * rows */
     int k;            /* a positive multiple of 256 */
     int rows;         /* any positive count (the kernel owns whole rows) */
-    int ncols;        /* 1..8 */
+    int ncols;        /* 1..16 */
 } inference_cuda_matvec_q6k_args;
 
 /* One launch on stream (must not be NULL). The weights are read in the file's native block

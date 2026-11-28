@@ -270,8 +270,8 @@ impl CudaContext {
     /// one-column launch over the same bytes, whatever `ncols` is. The vendored MMVQ
     /// launcher does not promise that past four columns (its launch geometry changes with
     /// the column count), so it serves none of the four quant arms that take an in-house
-    /// warp-per-row kernel under this contract; those batch at every width. Q5_K, Q4_0
-    /// and Q3_K are in-house and column-invariant at every width. Callers whose reuse
+    /// warp-per-row kernel under this contract; those batch up to 16 columns. Q5_K, Q4_0
+    /// and Q3_K are in-house and column-invariant up to 8 columns. Callers whose reuse
     /// promise needs a token to compute the same thing whatever batch it rode in (a
     /// prefill batch vs a decode step) select this entry; the default entry keeps the vendored
     /// numerics, so served defaults do not move.
@@ -297,6 +297,12 @@ impl CudaContext {
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
         let raw = self.plan_matvec(&call, invariant)?;
+        if call.ncols > 8 {
+            return Err(EngError::BadRequest(format!(
+                "the CUDA matvec takes 1 to 8 columns, got {}",
+                call.ncols
+            )));
+        }
         let row_bytes = q8_1_bytes(call.k, 1).expect("checked in plan_matvec");
         self.launch_on(stream, |stream_raw| {
             matvec_gguf_launch(
@@ -451,13 +457,15 @@ impl CudaContext {
                 call.k
             )));
         }
+        let in_house_wide = invariant
+            && matches!(
+                call.ty,
+                QuantType::Q80 | QuantType::Q4K | QuantType::Q50 | QuantType::Q6K
+            );
         if call.rows == 0
             || (!(matches!(call.ty, QuantType::Q5K | QuantType::Q40 | QuantType::Q3K)
                 || call.ty.is_codebook()
-                || (matches!(
-                    call.ty,
-                    QuantType::Q80 | QuantType::Q4K | QuantType::Q50 | QuantType::Q6K
-                ) && invariant))
+                || in_house_wide)
                 && !call.rows.is_multiple_of(ROWS_MULTIPLE))
         {
             return Err(EngError::BadRequest(format!(
@@ -465,9 +473,10 @@ impl CudaContext {
                 call.rows
             )));
         }
-        if !(1..=8).contains(&call.ncols) {
+        let max_ncols = if in_house_wide { 16 } else { 8 };
+        if !(1..=max_ncols).contains(&call.ncols) {
             return Err(EngError::BadRequest(format!(
-                "the CUDA matvec takes 1 to 8 columns, got {}",
+                "the CUDA matvec takes 1 to {max_ncols} columns, got {}",
                 call.ncols
             )));
         }

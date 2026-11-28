@@ -2980,17 +2980,19 @@ fn matvec_q6k_matches_the_integer_reference() {
     }
     let ctx = CudaContext::new().expect("context");
     let stream = ctx.stream().expect("stream");
-    let ncols = 2;
     let mut max_ratio = 0.0f64;
-    let shapes = SHAPES
+    let shapes: Vec<(usize, usize, usize)> = SHAPES
         .into_iter()
         .chain([PADDED_SHAPE, (2048, 13)])
         .map(|(k, rows)| {
             // Q6_K reads 256-value super-blocks: k rounds up to the 256 grid.
-            (k.div_ceil(256) * 256, rows)
-        });
-    for (k, rows) in shapes {
-        let seed = 0x5eed_6000u64 + k as u64 + rows as u64;
+            (k.div_ceil(256) * 256, rows, 2usize)
+        })
+        // Small rows with k = 768 / 1024 exercise WarpsPerRow == 2 in both RowsPerWarp = 1 and 2.
+        .chain([(768, 64, 2), (768, 64, 4), (1024, 13, 2), (1024, 13, 4)])
+        .collect();
+    for (k, rows, ncols) in shapes {
+        let seed = 0x5eed_6000u64 + k as u64 + rows as u64 + ncols as u64;
         let (w, x_q8, row_bytes) = rig(&ctx, &stream, QuantType::Q6K, k, rows, ncols, seed);
         let w_bytes_of = QuantType::Q6K.weight_bytes(rows, k).expect("size");
         let y_bytes = rows * ncols * 4;
@@ -3275,13 +3277,12 @@ fn matvec_q40_refuses_bad_shapes_before_the_adapter() {
 }
 
 /// The column-invariant Q8_0 entry over native blocks reproduces, bit for bit, a host replay of its
-/// documented arithmetic at the shapes the Bolt projections launch, at the decode width (one
-/// column) and every batched width through eight: per 32-value block an exact integer dot of the
-/// weight and activation quants, scaled by the product of the two f16 scales and fused into the
-/// running sum of lane `block % 32` (the sum of that lane's even and odd 32-block groups kept
-/// apart), the lanes folded by the xor tree of a warp; at most 2048 rows, four warps split a row's
-/// blocks by `(block / 32) % 4`, each folds its own lanes, and the row's first warp adds the four
-/// warp sums in share order.
+/// documented arithmetic at every launched shape and width through 16: four lanes cooperate on each
+/// 32-value block (`blk_in_warp = lane >> 2`, `sub = lane & 3`, eight values per lane), each
+/// computing an exact integer dot scaled by the product of the two f16 scales and fused into its
+/// lane accumulator, then folded by the xor tree of a warp; up to four warps share a row when
+/// `rows <= 2048`, capped by `k / 256` (1 warp for `<= 2`, 2 for `<= 4`, 4 otherwise), with the
+/// row's first warp adding the warp sums in share order.
 #[test]
 fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
     if !testkit::device_present("the_q8_0_invariant_entry_replays_its_arithmetic") {
@@ -3294,7 +3295,7 @@ fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
             bytes[0], bytes[1],
         ])))
     };
-    let shapes: [(usize, usize); 8] = [
+    let shapes: [(usize, usize); 11] = [
         (2048, 2560),
         (4096, 2560),
         (512, 2560),
@@ -3303,13 +3304,16 @@ fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
         (2560, 4096),
         (256, 2560),
         (2560, 256),
+        (256, 1024),
+        (13, 768),
+        (256, 512),
     ];
     for &(rows, k) in &shapes {
         let mut rng = testkit::Rng::new(0x5eed_0000u64 ^ ((rows as u64) << 16) ^ k as u64);
         let w_bytes = reference::build_weight(QuantType::Q80, rows, k, &mut rng);
         let w = testkit::upload_bytes(&ctx, &w_bytes);
         let blocks = k / 32;
-        for ncols in [1usize, 3, 8] {
+        for ncols in [1usize, 3, 4, 8, 16] {
             let x: Vec<f32> = (0..ncols * k)
                 .map(|_| (rng.normal() as f32) * 0.05)
                 .collect();
@@ -3344,12 +3348,11 @@ fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
             let got = read_f32(&ctx, &y, rows * ncols * 4);
             let act = testkit::read_bytes(&ctx, &x_q8, x_bytes);
             let col_stride = x_bytes / ncols;
-            // The kernel's launch rule (kSharedRowBlocks of native/resident/matvec_q80.cu): up to
-            // four warps share a row while one warp a row would take at most 256 blocks of 8 rows,
-            // capped by the number of 32-block warps that have work in k.
-            let warps = if rows > 8 * 256 || blocks <= 32 {
+            // The kernel's launch rule (warps_per_row_for in native/resident/matvec_q80.cu):
+            // depends only on (rows, k), never on ncols or RowsPerWarp.
+            let warps = if rows > 2048 || k / 256 <= 2 {
                 1
-            } else if blocks <= 64 {
+            } else if k / 256 <= 4 {
                 2
             } else {
                 4
@@ -3360,31 +3363,38 @@ fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
                     for (share, warp) in warp_sum.iter_mut().enumerate().take(warps) {
                         let mut lane_sum = [0f32; 32];
                         for (lane, sum) in lane_sum.iter_mut().enumerate() {
-                            let (mut even, mut odd) = (0f32, 0f32);
-                            for block in (lane + 32 * share..blocks).step_by(32 * warps) {
+                            let blk_in_warp = lane >> 2;
+                            let sub = lane & 3;
+                            let mut acc = 0f32;
+                            for block in (blk_in_warp + 8 * share..blocks).step_by(8 * warps) {
                                 let wb = &w_bytes[(row * blocks + block) * 34..][..34];
                                 let ab = &act[col * col_stride + block * 36..][..36];
-                                let dot: i32 = (0..32)
+                                let dot: i32 = (0..8)
                                     .map(|i| {
-                                        i32::from(wb[2 + i] as i8) * i32::from(ab[4 + i] as i8)
+                                        i32::from(wb[2 + 8 * sub + i] as i8)
+                                            * i32::from(ab[4 + 8 * sub + i] as i8)
                                     })
                                     .sum();
                                 let scale = half(wb) * half(ab);
-                                let acc = if block & 32 != 0 { &mut odd } else { &mut even };
-                                *acc = scale.mul_add(dot as f32, *acc);
+                                acc = scale.mul_add(dot as f32, acc);
                             }
-                            *sum = even + odd;
+                            *sum = acc;
                         }
                         let mut width = 16;
                         while width > 0 {
+                            let prev = lane_sum;
                             for lane in 0..32 {
-                                lane_sum[lane] += lane_sum[lane ^ width];
+                                lane_sum[lane] = prev[lane] + prev[lane ^ width];
                             }
                             width >>= 1;
                         }
                         *warp = lane_sum[0];
                     }
-                    let row_sum = warp_sum[..warps].iter().fold(0f32, |sum, warp| sum + warp);
+                    let row_sum = if warps == 1 {
+                        warp_sum[0]
+                    } else {
+                        warp_sum[..warps].iter().fold(0f32, |sum, warp| sum + warp)
+                    };
                     assert_eq!(
                         got[col * rows + row].to_bits(),
                         row_sum.to_bits(),
@@ -3393,5 +3403,276 @@ fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
                 }
             }
         }
+    }
+}
+
+/// The Q4_K kernel uses 8-byte `uint2` weight loads when `w` is 8-byte aligned (`Wide = true`)
+/// and falls back to 2-byte-aligned `u16`-assembled loads otherwise (`Wide = false`). Offsetting
+/// `w` by 4 bytes passes `plan_matvec`'s 4-byte alignment gate while clearing 8-byte alignment;
+/// both paths must agree bit-for-bit across all `WarpsPerRow` values (1, 2, 4) and both
+/// `RowsPerWarp` modes (1 and 2, including odd row counts).
+#[test]
+fn matvec_q4k_unaligned_weights_match_aligned_bit_for_bit() {
+    if !testkit::device_present("matvec_q4k_unaligned_weights_match_aligned_bit_for_bit") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    for (k, rows) in [(512usize, 13usize), (2048, 65), (4096, 17)] {
+        for ncols in [1usize, 4] {
+            let seed = 0x5eed_4a00u64 + k as u64 + rows as u64 + ncols as u64;
+            let (w_aligned, x_q8, row_bytes) =
+                rig(&ctx, &stream, QuantType::Q4K, k, rows, ncols, seed);
+            let w_bytes_len = QuantType::Q4K.weight_bytes(rows, k).expect("size");
+            let w_host = testkit::read_bytes(&ctx, &w_aligned, w_bytes_len);
+            let mut padded = vec![0x5Au8; w_bytes_len + 4];
+            padded[4..].copy_from_slice(&w_host);
+            let w_unaligned = testkit::upload_bytes(&ctx, &padded);
+            let x_bytes = row_bytes * ncols;
+            let y_bytes = rows * ncols * 4;
+            let y_aligned = testkit::upload_filled(&ctx, 0xAA, y_bytes);
+            let y_unaligned = testkit::upload_filled(&ctx, 0xAA, y_bytes);
+            ctx.matvec_q_invariant(
+                &stream,
+                MatvecCall {
+                    ty: QuantType::Q4K,
+                    w: w_aligned.range(0, w_bytes_len).expect("w aligned"),
+                    x_q8: x_q8.range(0, x_bytes).expect("x"),
+                    y: y_aligned.range(0, y_bytes).expect("y aligned"),
+                    k,
+                    rows,
+                    ncols,
+                },
+            )
+            .expect("aligned q4k");
+            ctx.matvec_q_invariant(
+                &stream,
+                MatvecCall {
+                    ty: QuantType::Q4K,
+                    w: w_unaligned.range(4, w_bytes_len).expect("w unaligned"),
+                    x_q8: x_q8.range(0, x_bytes).expect("x"),
+                    y: y_unaligned.range(0, y_bytes).expect("y unaligned"),
+                    k,
+                    rows,
+                    ncols,
+                },
+            )
+            .expect("unaligned q4k");
+            stream.synchronize().expect("drain");
+            let got_aligned = testkit::read_bytes(&ctx, &y_aligned, y_bytes);
+            let got_unaligned = testkit::read_bytes(&ctx, &y_unaligned, y_bytes);
+            assert_eq!(
+                got_unaligned, got_aligned,
+                "Q4K Wide=false diverged from Wide=true at k {k} rows {rows} ncols {ncols}"
+            );
+        }
+    }
+}
+
+/// Column j of any 1..=16-column invariant launch over Q4_K, Q5_0, Q6_K, or Q8_0 must be
+/// bit-identical to a 1-column launch over the same weight and activation bytes, across
+/// `WarpsPerRow` values 1, 2, and 4, padded activation strides, and odd row counts (testing
+/// `RowsPerWarp = 2` with a trailing lone row). Also verifies `ncols = 17` is refused on the
+/// invariant entry while `ncols = 9` stays refused on the vendored entry.
+#[test]
+fn matvec_invariant_all_widths_1_to_16_match_single_column() {
+    if !testkit::device_present("matvec_invariant_all_widths_1_to_16_match_single_column") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let max_ncols = 16usize;
+    for (ti, ty) in TYPES.into_iter().enumerate() {
+        for (k, rows) in [(1024usize, 13usize), (2304, 33), (2560, 17)] {
+            let seed = 0xB078_0000u64 + (ti as u64) * 10_000 + k as u64 + rows as u64;
+            let (w, x_q8, row_bytes) = rig(&ctx, &stream, ty, k, rows, max_ncols, seed);
+            let w_bytes = ty.weight_bytes(rows, k).expect("size");
+            let mut singles = Vec::with_capacity(max_ncols);
+            for col in 0..max_ncols {
+                let y = testkit::upload_filled(&ctx, 0xAA, rows * 4);
+                ctx.matvec_q_invariant(
+                    &stream,
+                    MatvecCall {
+                        ty,
+                        w: w.range(0, w_bytes).expect("w"),
+                        x_q8: x_q8.range(col * row_bytes, row_bytes).expect("x col"),
+                        y: y.range(0, rows * 4).expect("y"),
+                        k,
+                        rows,
+                        ncols: 1,
+                    },
+                )
+                .expect("single-column invariant matvec");
+                stream.synchronize().expect("drain");
+                singles.push(testkit::read_bytes(&ctx, &y, rows * 4));
+            }
+            for ncols in 1..=max_ncols {
+                let y_bytes = rows * ncols * 4;
+                let y = testkit::upload_filled(&ctx, 0xAA, y_bytes);
+                ctx.matvec_q_invariant(
+                    &stream,
+                    MatvecCall {
+                        ty,
+                        w: w.range(0, w_bytes).expect("w"),
+                        x_q8: x_q8.range(0, row_bytes * ncols).expect("x"),
+                        y: y.range(0, y_bytes).expect("y"),
+                        k,
+                        rows,
+                        ncols,
+                    },
+                )
+                .expect("multi-column invariant matvec");
+                stream.synchronize().expect("drain");
+                let multi = testkit::read_bytes(&ctx, &y, y_bytes);
+                for col in 0..ncols {
+                    let got = &multi[col * rows * 4..(col + 1) * rows * 4];
+                    assert_eq!(
+                        got,
+                        singles[col].as_slice(),
+                        "{ty:?} k {k} rows {rows} ncols {ncols} col {col}: differs from 1-column"
+                    );
+                }
+            }
+        }
+        // Invariant accepts up to 16 columns and refuses 17; vendored refuses 9.
+        let (k, rows) = (512usize, 16usize);
+        let (w, x_q8, _row_bytes) = rig(&ctx, &stream, ty, k, rows, 1, 0xB078_9900 + ti as u64);
+        let y = testkit::upload_filled(&ctx, 0xAA, rows * 4);
+        let w_bytes = ty.weight_bytes(rows, k).expect("size");
+        let over_inv = ctx.matvec_q_invariant(
+            &stream,
+            MatvecCall {
+                ty,
+                w: w.range(0, w_bytes).expect("w"),
+                x_q8: x_q8.range(0, x_q8.bytes()).expect("x"),
+                y: y.range(0, y.bytes()).expect("y"),
+                k,
+                rows,
+                ncols: 17,
+            },
+        );
+        assert_bad_request(over_inv, "invariant 17 columns", "takes 1 to 16 columns");
+        let over_vend = ctx.matvec_q(
+            &stream,
+            MatvecCall {
+                ty,
+                w: w.range(0, w_bytes).expect("w"),
+                x_q8: x_q8.range(0, x_q8.bytes()).expect("x"),
+                y: y.range(0, y.bytes()).expect("y"),
+                k,
+                rows,
+                ncols: 9,
+            },
+        );
+        assert_bad_request(over_vend, "vendored 9 columns", "takes 1 to 8 columns");
+    }
+}
+
+/// All four in-house C launch entries reject an `x_row_bytes` below `(k / 32) * 36` with
+/// `INFERENCE_CUDA_INVALID_ARGUMENT` before queuing any kernel, and accept the exact minimum.
+#[test]
+fn matvec_in_house_c_entries_refuse_short_x_row_bytes() {
+    use crate::kernels::cuda::native::{
+        DeviceFailure, STAGE_NONE, STATUS_INVALID_ARGUMENT,
+        resident::{matvec_q4k, matvec_q6k, matvec_q50, matvec_q80},
+    };
+
+    if !testkit::device_present("matvec_in_house_c_entries_refuse_short_x_row_bytes") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let (k, rows, ncols) = (512usize, 16usize, 2usize);
+    let min_x_row_bytes = (k / 32) * 36;
+    let short_x_row_bytes = min_x_row_bytes - 4;
+    let want_err = Err(DeviceFailure {
+        status: STATUS_INVALID_ARGUMENT,
+        stage: STAGE_NONE,
+    });
+    for (ti, ty) in TYPES.into_iter().enumerate() {
+        let (w, x_q8, _row_bytes) = rig(&ctx, &stream, ty, k, rows, ncols, 0xC000_0000 + ti as u64);
+        let w_bytes = ty.weight_bytes(rows, k).expect("size");
+        let x_bytes = q8_1_bytes(k, ncols).expect("size");
+        let y_bytes = rows * ncols * 4;
+        let y = testkit::upload_filled(&ctx, 0xAB, y_bytes);
+        let w_range = w.range(0, w_bytes).expect("w");
+        let x_range = x_q8.range(0, x_bytes).expect("x");
+        let y_range = y.range(0, y_bytes).expect("y");
+        let invoke = |x_row_bytes: usize| -> Result<(), DeviceFailure> {
+            let w_raw = ctx.raw_range(&w_range).expect("w raw");
+            let x_raw = ctx.raw_range(&x_range).expect("x raw");
+            let y_raw = ctx.raw_range(&y_range).expect("y raw");
+            ctx.launch_on(&stream, |stream_raw| {
+                Ok(match ty {
+                    QuantType::Q4K => matvec_q4k::matvec_q4k_launch(
+                        stream_raw,
+                        &matvec_q4k::MatvecQ4kRaw {
+                            w: w_raw,
+                            x_q8: x_raw,
+                            y: y_raw,
+                            k,
+                            rows,
+                            ncols,
+                        },
+                        x_row_bytes,
+                    ),
+                    QuantType::Q50 => matvec_q50::matvec_q50_launch(
+                        stream_raw,
+                        &matvec_q50::MatvecQ50Raw {
+                            w: w_raw,
+                            x_q8: x_raw,
+                            y: y_raw,
+                            k,
+                            rows,
+                            ncols,
+                        },
+                        x_row_bytes,
+                    ),
+                    QuantType::Q6K => matvec_q6k::matvec_q6k_launch(
+                        stream_raw,
+                        &matvec_q6k::MatvecQ6kRaw {
+                            w: w_raw,
+                            x_q8: x_raw,
+                            y: y_raw,
+                            k,
+                            rows,
+                            ncols,
+                        },
+                        x_row_bytes,
+                    ),
+                    QuantType::Q80 => matvec_q80::matvec_q80_launch(
+                        stream_raw,
+                        &matvec_q80::MatvecQ80Raw {
+                            w: w_raw,
+                            x_q8: x_raw,
+                            y: y_raw,
+                            k,
+                            rows,
+                            ncols,
+                        },
+                        x_row_bytes,
+                    ),
+                    _ => unreachable!(),
+                })
+            })
+            .expect("launch_on")
+        };
+        assert_eq!(
+            invoke(short_x_row_bytes),
+            want_err,
+            "{ty:?}: C entry must refuse x_row_bytes below (k / 32) * 36"
+        );
+        stream.synchronize().expect("drain");
+        let untouched = testkit::read_bytes(&ctx, &y, y_bytes);
+        assert!(
+            untouched.iter().all(|&byte| byte == 0xAB),
+            "{ty:?}: refused launch modified y"
+        );
+        assert_eq!(
+            invoke(min_x_row_bytes),
+            Ok(()),
+            "{ty:?}: C entry must accept exact minimum x_row_bytes"
+        );
+        stream.synchronize().expect("drain");
     }
 }
