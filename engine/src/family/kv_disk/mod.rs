@@ -4,12 +4,13 @@
 //! and the calls into its own prefix store, and takes the policy (when to spill, how long a stop
 //! may wait, the quota and the directory) and the files from here.
 //!
-//! An entry is object 0, the family's fixed state (the recurrent state of a hybrid model), then
-//! one object per attention layer. A family with no fixed state needs a one-line change to
-//! `build_manifest` (see the hand-back list of unwired families).
+//! An entry holds zero or more fixed-state objects (such as recurrent state of a hybrid model)
+//! followed by one or more attention-layer objects (whole-prefix `Pages` or block-aligned
+//! `PageChunk` position frames). Identical objects within an entry or across entries are stored
+//! once under their content digest.
 //!
 //! The module is host-only and holds no CUDA type, so its tests run without the card. An entry is
-//! a fixed list of byte objects (the DeltaNet state first, then one object per attention layer)
+//! a sequence of byte objects (any fixed-state objects first, then attention-layer page objects)
 //! under the record envelope of `expert_bank::disk_store`: staged, fsynced and linked under a
 //! content name, then published by renaming a manifest that carries the exact tokens, the
 //! identity of the load and a CRC32C and SHA256 per object. A read verifies every byte before the
@@ -41,6 +42,11 @@ pub(crate) use host_store::{
 };
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use rows::{cut_rows, pad_rows};
+#[allow(
+    unused_imports,
+    reason = "re-exported frame sizing helpers for families adopting chunked page writes"
+)]
+pub(crate) use slab::{DEFAULT_FRAME_ROWS, effective_frame_rows};
 pub(crate) use slab::{ObjectRole, Put, Run, SlabLayout};
 pub(crate) use tier::{
     DiskTier, Held, Hit, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES, PUMP_PREFILL_BYTES, Reason, SlotBytes,
@@ -944,18 +950,44 @@ impl KvDisk {
                 "the stored tokens are not a prefix of the prompt".into(),
             ));
         }
-        if manifest.dependencies.len() != object_bytes.len()
-            || manifest
-                .dependencies
+        let deps = &manifest.dependencies;
+        let dep_index: std::collections::HashMap<[u8; 32], usize> = deps
+            .iter()
+            .enumerate()
+            .map(|(idx, dep)| (dep.id.0, idx))
+            .collect();
+        let mut logical: Vec<(usize, u64, u64)> =
+            Vec::with_capacity(manifest.fixed_state.len() + manifest.page_versions.len());
+        for fs in &manifest.fixed_state {
+            let Some(&idx) = dep_index.get(&fs.dep.0) else {
+                return Err(DiskMiss::Corrupt(
+                    "fixed state references a missing dependency".into(),
+                ));
+            };
+            logical.push((idx, fs.byte_offset, fs.byte_length));
+        }
+        for pv in &manifest.page_versions {
+            let Some(&idx) = dep_index.get(&pv.dep.0) else {
+                return Err(DiskMiss::Corrupt(
+                    "page version references a missing dependency".into(),
+                ));
+            };
+            logical.push((idx, pv.byte_offset, pv.byte_length));
+        }
+        if logical.len() != object_bytes.len()
+            || logical
                 .iter()
                 .zip(object_bytes)
-                .any(|(dep, &bytes)| dep.file_bytes != bytes)
+                .any(|(&(_, _, byte_length), &bytes)| byte_length != bytes)
         {
             return Err(DiskMiss::Incompatible(
                 "the entry's objects differ from this layout".into(),
             ));
         }
-        let deps = &manifest.dependencies;
+        let mut targets_by_dep: Vec<Vec<(usize, u64, u64)>> = vec![Vec::new(); deps.len()];
+        for (obj_idx, &(dep_idx, byte_offset, byte_length)) in logical.iter().enumerate() {
+            targets_by_dep[dep_idx].push((obj_idx, byte_offset, byte_length));
+        }
         let workers = self.rings.len().min(deps.len());
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
@@ -970,15 +1002,30 @@ impl KvDisk {
             }
             drop(tx);
             // The sink runs on this thread, in the order chunks arrive: out of order across
-            // objects, in order within one.
+            // objects, in order within one. Each unique dependency chunk fans out to every
+            // logical object referencing that dependency.
             for piece in rx {
                 match piece {
-                    Piece::Chunk(object, offset, bytes) => {
-                        if failure.is_none()
-                            && let Err(miss) = sink(object, offset, &bytes)
-                        {
-                            failure = Some(miss);
-                            stop.store(true, Ordering::Relaxed);
+                    Piece::Chunk(dep_idx, dep_offset, bytes) => {
+                        if failure.is_none() {
+                            let chunk_end = dep_offset + bytes.len() as u64;
+                            for &(obj_idx, byte_offset, byte_length) in &targets_by_dep[dep_idx] {
+                                let obj_end = byte_offset + byte_length;
+                                let start = dep_offset.max(byte_offset);
+                                let end = chunk_end.min(obj_end);
+                                if start < end {
+                                    let slice_start = (start - dep_offset) as usize;
+                                    let slice_end = (end - dep_offset) as usize;
+                                    let obj_offset = start - byte_offset;
+                                    if let Err(miss) =
+                                        sink(obj_idx, obj_offset, &bytes[slice_start..slice_end])
+                                    {
+                                        failure = Some(miss);
+                                        stop.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                     Piece::Done(_, Err(miss)) => {
@@ -1004,6 +1051,37 @@ impl KvDisk {
             || spec.object_roles.len() != spec.object_bytes.len()
         {
             return Err(WriteSkip::Invalid);
+        }
+        let p = spec.positions();
+        let mut seen_page = false;
+        for role in &spec.object_roles {
+            match *role {
+                ObjectRole::FixedState { .. } => {
+                    if seen_page {
+                        return Err(WriteSkip::Invalid);
+                    }
+                }
+                ObjectRole::Pages => {
+                    seen_page = true;
+                }
+                ObjectRole::PageChunk {
+                    first_pos,
+                    valid_rows,
+                    ..
+                } => {
+                    seen_page = true;
+                    let Some(end) = first_pos.checked_add(valid_rows) else {
+                        return Err(WriteSkip::Invalid);
+                    };
+                    if valid_rows == 0
+                        || end > p
+                        || !first_pos.is_multiple_of(BLOCK_ROWS)
+                        || (end < p && !valid_rows.is_multiple_of(BLOCK_ROWS))
+                    {
+                        return Err(WriteSkip::Invalid);
+                    }
+                }
+            }
         }
         if (spec.positions() as usize) < MIN_POSITIONS {
             return Err(WriteSkip::Short);
@@ -1364,8 +1442,8 @@ fn feed(
         .root
         .publish_manifest(&manifest)
         .map_err(|e| e.to_string())?;
-    let objects: Vec<(H64, u64)> = job
-        .installed
+    let objects: Vec<(H64, u64)> = manifest
+        .dependencies
         .iter()
         .map(|dep| (dep.id, dep.file_bytes))
         .collect();
@@ -1428,6 +1506,13 @@ fn build_manifest(shared: &Shared, job: &Current) -> Result<Manifest, String> {
     let unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+    let mut seen_deps = HashSet::new();
+    let mut dependencies = Vec::with_capacity(job.installed.len());
+    for dep in &job.installed {
+        if seen_deps.insert(dep.id) {
+            dependencies.push(dep.clone());
+        }
+    }
     let mut manifest = Manifest {
         format: "fifi-kv-v3".to_owned(),
         format_version: 1,
@@ -1454,7 +1539,7 @@ fn build_manifest(shared: &Shared, job: &Current) -> Result<Manifest, String> {
                 skipped_q: Vec::new(),
             },
         },
-        dependencies: job.installed.clone(),
+        dependencies,
         page_versions: Vec::new(),
         fixed_state: Vec::new(),
     };
@@ -1493,6 +1578,35 @@ fn build_manifest(shared: &Shared, job: &Current) -> Result<Manifest, String> {
                     ring_origin: RingOrigin::Null(()),
                 });
                 pages += 1;
+            }
+            ObjectRole::PageChunk {
+                layer,
+                first_pos,
+                valid_rows,
+            } => {
+                let end = first_pos
+                    .checked_add(valid_rows)
+                    .ok_or_else(|| "page chunk range overflows".to_owned())?;
+                if valid_rows == 0
+                    || end > p
+                    || !first_pos.is_multiple_of(BLOCK_ROWS)
+                    || (end < p && !valid_rows.is_multiple_of(BLOCK_ROWS))
+                {
+                    return Err("invalid page chunk bounds".to_owned());
+                }
+                manifest.page_versions.push(PageVersion {
+                    layer,
+                    dep: dep.id,
+                    byte_offset: 0,
+                    byte_length: dep.file_bytes,
+                    first_pos,
+                    valid_rows,
+                    page_rows: BLOCK_ROWS,
+                    tail_rows: u32::try_from(1 + (valid_rows - 1) % BLOCK_ROWS)
+                        .map_err(|_| "tail rows".to_owned())?,
+                    version: disk_store::fresh_entry_id(),
+                    ring_origin: RingOrigin::Null(()),
+                });
             }
         }
     }
@@ -1931,6 +2045,424 @@ pub(crate) fn plan(
             origin,
         }),
         Err(reason) => Ok(Plan::Off(reason)),
+    }
+}
+
+#[cfg(test)]
+mod frame_dedup_tests {
+    use super::*;
+    use crate::EngError;
+
+    fn test_load() -> LoadIdentity {
+        LoadIdentity {
+            weights: "w-frame-dedup".to_owned(),
+            tokenizer: "tok".to_owned(),
+            template: "tpl".to_owned(),
+            numeric_path: "steps-fp16".to_owned(),
+            layout: "attn-frame-test".to_owned(),
+            family: FamilyContract {
+                adapter: "test.adapter",
+                backend: "test.backend",
+                snapshot_schema: "test.state.v1",
+                payload_abi: "test.payload.v1",
+                position_policy: "absolute",
+                render_mode: "chat",
+            },
+        }
+    }
+
+    fn make_tokens(len: usize, seed: u32) -> Vec<u32> {
+        (0..len as u32)
+            .map(|i| i.wrapping_mul(31).wrapping_add(seed))
+            .collect()
+    }
+
+    fn pattern_bytes(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed))
+            .collect()
+    }
+
+    fn write_from_slab(
+        cache: &mut KvDisk,
+        tokens: Vec<u32>,
+        capture: Capture,
+        layout: &SlabLayout,
+        slab: &[u8],
+    ) -> Result<WriteEvent, WriteSkip> {
+        let spec = WriteSpec {
+            tokens,
+            capture,
+            object_bytes: layout.object_bytes(),
+            object_roles: layout.roles.clone(),
+        };
+        let job = cache.begin_write(spec)?;
+        let mut payload = Vec::new();
+        for run in layout.flat() {
+            payload.extend_from_slice(&slab[run.slab..run.slab + run.bytes]);
+        }
+        for chunk in payload.chunks(7_919) {
+            let mut chunk = chunk.to_vec();
+            loop {
+                match cache.push(&job, chunk) {
+                    Push::Sent => break,
+                    Push::Full(back) => {
+                        chunk = back;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Push::Dead => panic!("writer thread stopped"),
+                }
+            }
+        }
+        assert!(cache.wait_idle(Duration::from_secs(120)));
+        let events = cache.poll();
+        assert_eq!(events.len(), 1, "expected one write event: {events:?}");
+        Ok(events.into_iter().next().unwrap())
+    }
+
+    fn read_to_slab(
+        cache: &mut KvDisk,
+        prompt: &[u32],
+        layout: &SlabLayout,
+        slab_len: usize,
+    ) -> (Candidate, ReadStats, Vec<u8>) {
+        let candidate = cache.lookup(prompt).expect("prefix entry present");
+        let mut slab = vec![0u8; slab_len];
+        let mut put = |offset: usize, bytes: &[u8]| -> Result<(), EngError> {
+            slab[offset..offset + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        };
+        let stats = cache
+            .read(
+                &candidate,
+                prompt,
+                &layout.object_bytes(),
+                &mut |object, offset, bytes| {
+                    layout
+                        .scatter(object, offset, bytes, &mut put)
+                        .map_err(|e| DiskMiss::Refused(format!("{e:?}")))
+                },
+            )
+            .expect("verified read succeeds");
+        (candidate, stats, slab)
+    }
+
+    #[test]
+    fn pure_attention_entry_round_trips_through_lookup_read_and_scatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cache, _) = KvDisk::open(&dir.path().join("c"), 1 << 30, &test_load()).unwrap();
+
+        let layout = SlabLayout {
+            objects: vec![
+                vec![
+                    Run {
+                        slab: 0,
+                        bytes: 4_096,
+                    },
+                    Run {
+                        slab: 32_768,
+                        bytes: 2_048,
+                    },
+                ],
+                vec![Run {
+                    slab: 8_192,
+                    bytes: 6_144,
+                }],
+                vec![
+                    Run {
+                        slab: 16_384,
+                        bytes: 5_120,
+                    },
+                    Run {
+                        slab: 40_960,
+                        bytes: 1_024,
+                    },
+                ],
+                vec![Run {
+                    slab: 24_576,
+                    bytes: 7_168,
+                }],
+            ],
+            roles: vec![ObjectRole::Pages; 4],
+        };
+        let slab_len = 42_000;
+        let mut expected_slab = vec![0u8; slab_len];
+        for (idx, run) in layout.flat().iter().enumerate() {
+            let bytes = pattern_bytes(run.bytes, 10 + idx as u8);
+            expected_slab[run.slab..run.slab + run.bytes].copy_from_slice(&bytes);
+        }
+
+        let key = make_tokens(1_025, 11);
+        let event = write_from_slab(
+            &mut cache,
+            key.clone(),
+            Capture::Tip,
+            &layout,
+            &expected_slab,
+        )
+        .expect("begin_write succeeds");
+        assert!(matches!(
+            event,
+            WriteEvent::Done {
+                positions: 1_024,
+                ..
+            }
+        ));
+
+        let mut prompt = key.clone();
+        prompt.extend([99_001, 99_002]);
+        let (candidate, stats, got_slab) = read_to_slab(&mut cache, &prompt, &layout, slab_len);
+        assert_eq!(candidate.key_len, key.len());
+        assert_eq!(stats.bytes, layout.object_bytes().iter().sum::<u64>());
+        assert_eq!(got_slab, expected_slab);
+    }
+
+    #[test]
+    fn begin_write_rejects_fixed_state_after_pages_and_invalid_page_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cache, _) = KvDisk::open(&dir.path().join("c"), 1 << 30, &test_load()).unwrap();
+
+        let fixed_after_pages = WriteSpec {
+            tokens: make_tokens(1_025, 1),
+            capture: Capture::Tip,
+            object_bytes: vec![4_096, 4_096],
+            object_roles: vec![
+                ObjectRole::Pages,
+                ObjectRole::FixedState { kind: "deltanet" },
+            ],
+        };
+        assert_eq!(
+            cache.begin_write(fixed_after_pages).unwrap_err(),
+            WriteSkip::Invalid
+        );
+
+        let bad_chunks = [
+            ObjectRole::PageChunk {
+                layer: 0,
+                first_pos: 0,
+                valid_rows: 0,
+            },
+            ObjectRole::PageChunk {
+                layer: 0,
+                first_pos: 128,
+                valid_rows: 256,
+            },
+            ObjectRole::PageChunk {
+                layer: 0,
+                first_pos: 0,
+                valid_rows: 300,
+            },
+            ObjectRole::PageChunk {
+                layer: 0,
+                first_pos: 768,
+                valid_rows: 512,
+            },
+        ];
+        for role in bad_chunks {
+            let spec = WriteSpec {
+                tokens: make_tokens(1_025, 2),
+                capture: Capture::Tip,
+                object_bytes: vec![4_096],
+                object_roles: vec![role],
+            };
+            assert_eq!(cache.begin_write(spec).unwrap_err(), WriteSkip::Invalid);
+        }
+    }
+
+    #[test]
+    fn intra_entry_identical_objects_deduplicate_and_restore_every_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("c");
+        let (mut cache, _) = KvDisk::open(&cache_dir, 1 << 30, &test_load()).unwrap();
+
+        let layer0 = pattern_bytes(12_288, 1);
+        let shared = pattern_bytes(12_288, 77);
+        let layer2 = pattern_bytes(12_288, 3);
+        let layout = SlabLayout {
+            objects: vec![
+                vec![Run {
+                    slab: 0,
+                    bytes: 12_288,
+                }],
+                vec![Run {
+                    slab: 12_288,
+                    bytes: 12_288,
+                }],
+                vec![Run {
+                    slab: 24_576,
+                    bytes: 12_288,
+                }],
+                vec![Run {
+                    slab: 36_864,
+                    bytes: 12_288,
+                }],
+            ],
+            roles: vec![ObjectRole::Pages; 4],
+        };
+        let mut expected_slab = Vec::with_capacity(49_152);
+        expected_slab.extend_from_slice(&layer0);
+        expected_slab.extend_from_slice(&shared);
+        expected_slab.extend_from_slice(&layer2);
+        expected_slab.extend_from_slice(&shared);
+
+        let key = make_tokens(1_025, 21);
+        let event = write_from_slab(
+            &mut cache,
+            key.clone(),
+            Capture::Tip,
+            &layout,
+            &expected_slab,
+        )
+        .expect("begin_write succeeds");
+        assert!(matches!(
+            event,
+            WriteEvent::Done {
+                positions: 1_024,
+                ..
+            }
+        ));
+
+        let (disk_objects, _) = cache.shared.root.list_objects().unwrap();
+        assert_eq!(
+            disk_objects.len(),
+            3,
+            "identical layer objects must share one file on disk"
+        );
+        let report = cache.verify_index_consistency().unwrap();
+        assert_eq!(
+            report,
+            IndexConsistencyReport {
+                verified_entries: 1,
+                dropped_stale_entries: 0,
+                missing_objects: 0,
+                removed_orphan_objects: 0,
+            }
+        );
+
+        let mut prompt = key.clone();
+        prompt.push(42_424);
+        let (_, stats, got_slab) = read_to_slab(&mut cache, &prompt, &layout, expected_slab.len());
+        assert_eq!(stats.bytes, 3 * 12_288);
+        assert_eq!(got_slab, expected_slab);
+
+        drop(cache);
+        let (mut reopened, open_report) = KvDisk::open(&cache_dir, 1 << 30, &test_load()).unwrap();
+        assert_eq!(open_report.entries, 1);
+        assert_eq!(open_report.dropped, 0);
+        assert_eq!(open_report.orphans, 0);
+        let (_, _, reopened_slab) =
+            read_to_slab(&mut reopened, &prompt, &layout, expected_slab.len());
+        assert_eq!(reopened_slab, expected_slab);
+    }
+
+    #[test]
+    fn multi_turn_comb_frames_deduplicate_and_survive_earlier_turn_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cache, _) = KvDisk::open(&dir.path().join("c"), 1 << 30, &test_load()).unwrap();
+
+        let fixed_bytes = 4_096usize;
+        let row_bytes = 32usize;
+        let frame_rows = 1_024usize;
+        let frame_bytes = frame_rows * row_bytes;
+
+        let build_turn = |rows: usize, fixed_seed: u8| -> (SlabLayout, Vec<u8>) {
+            let frames_per_layer = rows.div_ceil(frame_rows);
+            let total_bytes = fixed_bytes + 2 * frames_per_layer * frame_bytes;
+            let mut slab = vec![0u8; total_bytes];
+            slab[..fixed_bytes].copy_from_slice(&pattern_bytes(fixed_bytes, fixed_seed));
+            let mut cursor = fixed_bytes;
+            let mut layout = SlabLayout {
+                objects: vec![vec![Run {
+                    slab: 0,
+                    bytes: fixed_bytes,
+                }]],
+                roles: vec![ObjectRole::FixedState { kind: "deltanet" }],
+            };
+            for layer in 0..2u32 {
+                layout
+                    .push_framed_linear_layer(layer, rows, frame_rows, |first_pos, valid_rows| {
+                        let len = valid_rows * row_bytes;
+                        let frame_idx = first_pos / frame_rows;
+                        let seed = (layer as u8).wrapping_mul(17).wrapping_add(frame_idx as u8);
+                        slab[cursor..cursor + len].copy_from_slice(&pattern_bytes(len, seed));
+                        let run = Run {
+                            slab: cursor,
+                            bytes: len,
+                        };
+                        cursor += len;
+                        Ok(vec![run])
+                    })
+                    .unwrap();
+            }
+            assert_eq!(cursor, total_bytes);
+            (layout, slab)
+        };
+
+        // Turn 1 (Periodic) at p = 2,048: 1 fixed + 2 layers x 2 frames = 5 objects.
+        let turn1_tokens = make_tokens(2_049, 100);
+        let (t1_layout, t1_slab) = build_turn(2_048, 1);
+        let t1_event = write_from_slab(
+            &mut cache,
+            turn1_tokens.clone(),
+            Capture::Periodic,
+            &t1_layout,
+            &t1_slab,
+        )
+        .expect("turn 1 begins");
+        assert!(matches!(
+            t1_event,
+            WriteEvent::Done {
+                positions: 2_048,
+                ..
+            }
+        ));
+
+        // Turn 2 (Tip) extending the same prefix to p = 3,072: first 2 frames per layer match Turn 1.
+        let mut turn2_tokens = turn1_tokens.clone();
+        turn2_tokens.extend((0..1_024u32).map(|i| 500_000 + i));
+        let (t2_layout, t2_slab) = build_turn(3_072, 2);
+        let t2_event = write_from_slab(
+            &mut cache,
+            turn2_tokens.clone(),
+            Capture::Tip,
+            &t2_layout,
+            &t2_slab,
+        )
+        .expect("turn 2 begins");
+        assert!(matches!(
+            t2_event,
+            WriteEvent::Done {
+                positions: 3_072,
+                ..
+            }
+        ));
+
+        assert_eq!(cache.entry_count(), 2);
+        // Shared first 2 frames x 2 layers (4 frame objects) are charged once across both entries.
+        let manifest_sum: u64 = {
+            let state = cache.shared.lock();
+            state.records.iter().map(|r| r.manifest_bytes).sum()
+        };
+        let expected_unique_objects = 2 * fixed_bytes as u64 + 6 * frame_bytes as u64;
+        assert_eq!(cache.used_bytes(), manifest_sum + expected_unique_objects);
+
+        // Evict Turn 1 (oldest) and verify Turn 2 retains all shared frames and reads back exact.
+        {
+            let mut state = cache.shared.lock();
+            state.quota = state.used() - 1;
+            assert!(cache.shared.evict_for(&mut state, 0));
+        }
+        assert_eq!(cache.entry_count(), 1);
+        assert!(!cache.has_exact(&turn1_tokens));
+        assert!(cache.has_exact(&turn2_tokens));
+
+        let mut prompt = turn2_tokens.clone();
+        prompt.extend([700_001, 700_002]);
+        let (candidate, stats, got_t2_slab) =
+            read_to_slab(&mut cache, &prompt, &t2_layout, t2_slab.len());
+        assert_eq!(candidate.key_len, turn2_tokens.len());
+        assert_eq!(stats.bytes, t2_slab.len() as u64);
+        assert_eq!(got_t2_slab, t2_slab);
     }
 }
 

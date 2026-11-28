@@ -14,14 +14,73 @@ pub(crate) struct Run {
     pub(crate) bytes: usize,
 }
 
+/// Minimum block alignment in rows for chunked attention-layer objects, matching the disk
+/// record envelope's 256-row block size.
+const FRAME_BLOCK_ROWS: usize = 256;
+
+/// Maximum distinct dependency objects a single disk manifest can reference.
+const MANIFEST_DEPENDENCY_MAX: usize = 256;
+
+/// Default target frame height (in committed token rows) for chunked attention-layer objects.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const DEFAULT_FRAME_ROWS: usize = 4_096;
+
 /// What one object of an entry holds, which is what the manifest names it by. The envelope fixes
-/// the page size (256 rows), so a family names only the kind.
+/// the page size (256 rows), so a family names either a constant-size state kind, all rows of a
+/// layer, or one block-aligned row frame of a layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ObjectRole {
     /// State of constant size whatever the length (recurrent state): `kind` names it.
     FixedState { kind: &'static str },
     /// The rows `0..positions` of one attention layer's cache.
     Pages,
+    /// A block-aligned frame `[first_pos, first_pos + valid_rows)` of `layer`'s attention cache.
+    #[cfg_attr(not(test), allow(dead_code))]
+    PageChunk {
+        layer: u32,
+        first_pos: u64,
+        valid_rows: u64,
+    },
+}
+
+/// Chooses the smallest 256-row multiple `>= min_frame_rows.max(256)` such that the total
+/// distinct objects (`fixed_objects + sliding_layers + linear_layers * frames_per_layer`) fits
+/// within the manifest limit of 256 dependencies.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn effective_frame_rows(
+    committed_rows: usize,
+    fixed_objects: usize,
+    linear_layers: usize,
+    sliding_layers: usize,
+    min_frame_rows: usize,
+) -> Result<usize, EngError> {
+    let base_objects = fixed_objects
+        .checked_add(sliding_layers)
+        .ok_or_else(|| EngError::BadRequest("kv disk: object count overflows".into()))?;
+    let min_objects = base_objects
+        .checked_add(linear_layers)
+        .ok_or_else(|| EngError::BadRequest("kv disk: object count overflows".into()))?;
+    if base_objects > MANIFEST_DEPENDENCY_MAX
+        || (committed_rows > 0 && min_objects > MANIFEST_DEPENDENCY_MAX)
+    {
+        return Err(EngError::BadRequest(format!(
+            "kv disk: {min_objects} minimum objects exceed the {MANIFEST_DEPENDENCY_MAX}-dependency manifest limit"
+        )));
+    }
+    let floor = min_frame_rows
+        .max(FRAME_BLOCK_ROWS)
+        .checked_next_multiple_of(FRAME_BLOCK_ROWS)
+        .ok_or_else(|| EngError::BadRequest("kv disk: frame rows overflow usize".into()))?;
+    if committed_rows == 0 || linear_layers == 0 {
+        return Ok(floor);
+    }
+    let budget = MANIFEST_DEPENDENCY_MAX - base_objects;
+    let max_frames_per_layer = budget / linear_layers;
+    let min_for_cap = committed_rows.div_ceil(max_frames_per_layer);
+    floor
+        .max(min_for_cap)
+        .checked_next_multiple_of(FRAME_BLOCK_ROWS)
+        .ok_or_else(|| EngError::BadRequest("kv disk: frame rows overflow usize".into()))
 }
 
 /// The objects of one entry, in file order, each the runs of the slab that make it up back to
@@ -78,6 +137,37 @@ impl SlabLayout {
                 "kv disk: bytes past the end of an object".into(),
             ))
         }
+    }
+
+    /// Slices `0..committed_rows` of `layer` into block-aligned `(first_pos, valid_rows)` frames
+    /// of at most `frame_rows` rows, appending each frame's slab runs and [`ObjectRole::PageChunk`]
+    /// in frame order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn push_framed_linear_layer(
+        &mut self,
+        layer: u32,
+        committed_rows: usize,
+        frame_rows: usize,
+        mut frame_runs: impl FnMut(usize, usize) -> Result<Vec<Run>, EngError>,
+    ) -> Result<(), EngError> {
+        if frame_rows == 0 || !frame_rows.is_multiple_of(FRAME_BLOCK_ROWS) {
+            return Err(EngError::BadRequest(format!(
+                "kv disk: frame_rows ({frame_rows}) must be a positive multiple of {FRAME_BLOCK_ROWS}"
+            )));
+        }
+        let mut first_pos = 0usize;
+        while first_pos < committed_rows {
+            let valid_rows = (committed_rows - first_pos).min(frame_rows);
+            let runs = frame_runs(first_pos, valid_rows)?;
+            self.objects.push(runs);
+            self.roles.push(ObjectRole::PageChunk {
+                layer,
+                first_pos: first_pos as u64,
+                valid_rows: valid_rows as u64,
+            });
+            first_pos += valid_rows;
+        }
+        Ok(())
     }
 }
 
@@ -147,5 +237,73 @@ mod tests {
         assert_eq!(*placed.borrow(), vec![(0, vec![9; 10])]);
         assert!(layout.scatter(2, 6, &[0; 3], &mut put).is_err());
         assert!(layout.scatter(3, 0, &[0], &mut put).is_err());
+    }
+
+    #[test]
+    fn effective_frame_rows_bounds_256k_64_layers_to_manifest_dependency_limit() {
+        let frame_rows = effective_frame_rows(262_144, 0, 64, 0, DEFAULT_FRAME_ROWS).unwrap();
+        assert!(frame_rows.is_multiple_of(FRAME_BLOCK_ROWS));
+        assert!(frame_rows >= DEFAULT_FRAME_ROWS);
+        assert!(64 * 262_144usize.div_ceil(frame_rows) <= MANIFEST_DEPENDENCY_MAX);
+        assert_eq!(frame_rows, 65_536);
+
+        // Smaller layer counts keep the requested floor when within 256 dependencies.
+        assert_eq!(
+            effective_frame_rows(8_192, 1, 8, 2, DEFAULT_FRAME_ROWS).unwrap(),
+            DEFAULT_FRAME_ROWS
+        );
+        // Unaligned or sub-block floors round up to the 256-row block alignment.
+        assert_eq!(effective_frame_rows(1_024, 0, 1, 0, 1).unwrap(), 256);
+        assert_eq!(effective_frame_rows(4_096, 0, 1, 0, 300).unwrap(), 512);
+        // Exceeding 256 base + linear-layer minimum objects fails with BadRequest.
+        assert!(matches!(
+            effective_frame_rows(262_144, 1, 256, 0, DEFAULT_FRAME_ROWS),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn push_framed_linear_layer_slices_frames_and_rejects_unaligned_frame_rows() {
+        let mut layout = SlabLayout {
+            objects: Vec::new(),
+            roles: Vec::new(),
+        };
+        layout
+            .push_framed_linear_layer(3, 2_500, 1_024, |first_pos, valid_rows| {
+                Ok(vec![Run {
+                    slab: first_pos * 16,
+                    bytes: valid_rows * 16,
+                }])
+            })
+            .unwrap();
+        assert_eq!(
+            layout.roles,
+            vec![
+                ObjectRole::PageChunk {
+                    layer: 3,
+                    first_pos: 0,
+                    valid_rows: 1_024,
+                },
+                ObjectRole::PageChunk {
+                    layer: 3,
+                    first_pos: 1_024,
+                    valid_rows: 1_024,
+                },
+                ObjectRole::PageChunk {
+                    layer: 3,
+                    first_pos: 2_048,
+                    valid_rows: 452,
+                },
+            ]
+        );
+        assert_eq!(layout.object_bytes(), vec![16_384, 16_384, 7_232]);
+        assert!(matches!(
+            layout.push_framed_linear_layer(0, 1_024, 0, |_, _| Ok(Vec::new())),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            layout.push_framed_linear_layer(0, 1_024, 300, |_, _| Ok(Vec::new())),
+            Err(EngError::BadRequest(_))
+        ));
     }
 }
