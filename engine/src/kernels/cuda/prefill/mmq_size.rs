@@ -5,7 +5,7 @@
 //! the GEMM and quantize wrappers: `K` is the input width in values, `Kpad` rounds it to 128,
 //! `blocks_per_col = Kpad/128` (one 144-B `block_q8_1_mmq` per 128 values), and the buffer
 //! holds `blocks_per_col * ncols` blocks k-block-major (`ib = k_block*ne1 + column`,
-//! quantize.cu:530-533): `ncols = M` dense, `ncols = ne_get_rows = M*top_k` grouped.
+//! quantize.cu:78-88): `ncols = M` dense, `ncols = ne_get_rows = M*top_k` grouped.
 //!
 //! The J/config tables are MIT-derived constants transcribed from the vendored tree at
 //! llama.cpp pin `acecd56032ddc34bada14a2d978f110d9c987095` (mmq-config-ampere.cuh,

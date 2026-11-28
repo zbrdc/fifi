@@ -52,7 +52,7 @@ fn le_i32(values: &[i32]) -> Vec<u8> {
 }
 
 /// The base byte of block (`k_block`, `column`) in the k-block-major buffer
-/// (`ib = k_block * ncols + column`, quantize.cu:530-533).
+/// (`ib = k_block * ncols + column`, quantize.cu:78-88).
 fn block_at(ncols: usize, k_block: usize, column: usize) -> usize {
     (k_block * ncols + column) * Q8_1_BLOCK_BYTES
 }
@@ -761,7 +761,7 @@ fn ds4_rows(n_rows: usize, k: usize, seed: u64) -> Vec<f32> {
 }
 
 /// The f64 reference of one scale group, defined as the vendored kernel defines it
-/// (quantize.cu:493-521): amax = max |x|, d = amax / 127 and the sum of the 32 values. Also
+/// (quantize.cu:41-63): amax = max |x|, d = amax / 127 and the sum of the 32 values. Also
 /// returns the sum of the magnitudes, which scales the f32 accumulation error of the sum.
 /// f64 holds a sum of 32 floats of this exponent spread without a visible error (its
 /// rounding is below 1e-14 of the sum of magnitudes).
@@ -1017,7 +1017,7 @@ fn mmq_quantize_gathers_the_down_rows() {
 
     // Padded source rows (`row_stride = k + 4`, every pad float huge). The plain and the
     // gathered output must equal those of the tightly packed rows, so a call that ignored the
-    // stride, or read a pad float, fails here (quantize.cu:482, `i01 * s01`).
+    // stride, or read a pad float, fails here (quantize.cu:30, `i01 * s01`).
     let stride = k + 4;
     let packed = rows(src_rows, k, 0x640d_100b, 1.0);
     let padded: Vec<f32> = packed

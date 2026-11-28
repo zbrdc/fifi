@@ -1,19 +1,19 @@
 /* The q8_1 quantize entries of the vendored-MMQ glue. Every MMQ GEMM input is requantized
  * from f32 into `block_q8_1_mmq` (mmq.cuh:28-47: 128 values, 144 B, k-block-major columns,
- * `ib = k_block*ne1 + column`, quantize.cu:530-533), with the D4/DS4 scale layout selected by
+ * `ib = k_block*ne1 + column`, quantize.cu:78-88), with the D4/DS4 scale layout selected by
  * the WEIGHT type the GEMM reads (mmq.cuh:61-101: Q8_0/Q6_K/Q5_0 take D4, Q4_K takes DS4).
  * One header per kernel file; no shared ABI header.
  *
  * Two entries, both asynchronous on the caller's stream, never synchronizing, allocating
  * nothing and reading no status word:
- *   inference_cuda_mmq_quantize         quantize.cu:576-604 `quantize_mmq_q8_1_cuda`.
- *     x f32 [rows][row_stride] (16-byte aligned base, float4 loads, quantize.cu:485-492,
+ *   inference_cuda_mmq_quantize         quantize.cu:113-147 `quantize_mmq_q8_1_cuda_policy`.
+ *     x f32 [rows][row_stride] (16-byte aligned base, float4 loads, quantize.cu:33-40,
  *     zero past ne00) -> y, one column per source row, or - with ids != NULL - one column
  *     per map entry: column j quantizes source row ids[j] (the gather of the down-projection
  *     input; the map VALUES are trusted device indices, guarded upstream by the ids builder).
- *   inference_cuda_mmq_quantize_scatter quantize.cu:607-634 `quantize_scatter_mmq_q8_1_cuda`.
+ *   inference_cuda_mmq_quantize_scatter quantize.cu:149-183 `quantize_scatter_mmq_q8_1_cuda_policy`.
  *     Each token is quantized once and the block written to all `top_k` compact rows its
- *     inverse-map slots name (quantize.cu:524-530); the map values are trusted (the ids
+ *     inverse-map slots name (quantize.cu:78-85); the map values are trusted (the ids
  *     builder guards them).
  *
  * Sizing: y holds `q8_1_bytes(k, ncols)` bytes = `(kread/128)*ncols*144 + 18,432`, kread = k

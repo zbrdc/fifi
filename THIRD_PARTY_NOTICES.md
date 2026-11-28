@@ -73,20 +73,21 @@ SOFTWARE.
   dequant tests compare the kernels with the host's statement. The Q8_1 block
   rule (`d = amax / 127`, `q = amax == 0 ? 0 : round(x / d)`, `s` the sum of the inputs in the
   warp's fixed order) is the engine's own statement in
-  `engine/src/kernels/cuda/native/resident/q8_1_store.cuh`, from `quantize_q8_1` in the vendored
-  `engine/vendor/ggml-cuda-mmq/src/ggml-cuda/quantize.cu:92`: the fused producers
-  (`add_rmsnorm_q8.cu`, `swiglu_q8.cu`, `block_ops.cu`) and the row quantizer (`quantize_q8_1.cu`)
-  call it, in IEEE arithmetic. The vendored row entry `quantize_row_q8_1_cuda` has no caller since
-  2026-11-28; the vendored MMQ packing entries (`quantize_mmq_q8_1_cuda_policy` and its scatter
-  twin), under `-use_fast_math`, still run for the prefill's MMQ GEMM activations through
-  `engine/src/kernels/cuda/native/prefill/mmq_quant.cu`, in the `block_q8_1_mmq` layout.
+  `engine/src/kernels/cuda/native/resident/q8_1_store.cuh`, from the row kernel `quantize_q8_1` of
+  `ggml/src/ggml-cuda/quantize.cu` at the pin of the `ggml-cuda-mmq` section below: the fused
+  producers (`add_rmsnorm_q8.cu`, `swiglu_q8.cu`, `block_ops.cu`) and the row quantizer
+  (`quantize_q8_1.cu`) call it, in IEEE arithmetic. The vendored copy of that kernel left the tree
+  on 2026-11-28 (`V-Q1-quantize-q8-only.patch`) together with its entry `quantize_row_q8_1_cuda`,
+  which had no caller left. The vendored MMQ packing entries (`quantize_mmq_q8_1_cuda_policy` and
+  its scatter twin), under `-use_fast_math`, still run for the prefill's MMQ GEMM activations
+  through `engine/src/kernels/cuda/native/prefill/mmq_quant.cu`, in the `block_q8_1_mmq` layout.
 - Not derived: `dequant_256` in `engine/vendor/xavier-qwen/src/repack.cu:140` repeats no ggml Q4_K or Q6_K value logic. Its Q5_K branch calls `dequant_q5k`, listed above, and its other branches widen F32 and F16 values directly.
 
 ## ggml-cuda-mmq (llama.cpp CUDA MMQ and MMVQ kernels)
 
 - Source: https://github.com/ggml-org/llama.cpp, commit `acecd56032ddc34bada14a2d978f110d9c987095`.
 - Location: `engine/vendor/ggml-cuda-mmq/`. It holds the include closure of the MMQ instances `q4_k`, `q5_0`, `q6_k`, and `q8_0`, of `quantize.cu`, `mmid.cu`, and the MMVQ files `mmvq.cu` and `mmvq.cuh`. These files were imported byte for byte from the commit above and then patched. The MMQ instances `q4_0`, `q2_0`, `q2_k`, `q3_k`, `q5_k`, `iq1_s`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`, `iq4_nl`, and `iq4_xs` were imported later from the same commit, byte for byte and unpatched; the headers already held their cases.
-- Changes: `engine/vendor/ggml-cuda-mmq/patches/` holds twelve stored diffs. Ten change the imported files:
+- Changes: `engine/vendor/ggml-cuda-mmq/patches/` holds thirteen stored diffs. Eleven change the imported files:
   - `V-2-errors.patch`: return errors instead of ending the process.
   - `V-3a-backend-machinery.patch`: remove the ggml backend machinery that no kept source uses.
   - `V-3b-stream-fixup-device-guard.patch`: pass the stream, the fixup range, and the device facts as arguments, and check the device before every launch.
@@ -97,6 +98,7 @@ SOFTWARE.
   - `V-MV2-mmvq-every-type.patch`: restore the upstream MMVQ cases of Q4_0, Q5_0, Q8_0, Q2_0, the K-quants and the IQ types, so the expert matvec takes every type the engine reads.
   - `V-MV3-wpr-launch-rule.patch`: make the warp-per-row Q4_K matvec the launch rule on cc 7.2 for an expert row of at most 8 K-blocks, where it gives the generic kernel's result. Its dense arm and the two environment variables that switched the arms (`INFERENCE_CUDA_MVQ_WPR`, `INFERENCE_CUDA_MVQ_WPR_DENSE`) go.
   - `V-PACK1-reference-packing.patch`: add an opt-in Q8_0 packing policy that matches the CPU reference. The default behavior of the vendor entry points does not change.
+  - `V-Q1-quantize-q8-only.patch`: keep of `quantize.cu` and `quantize.cuh` only the MMQ Q8_1 packing kernel (`quantize_mmq_q8_1`), the two entries the engine calls, `quantize_mmq_q8_1_cuda_policy` and `quantize_scatter_mmq_q8_1_cuda_policy`, and the header's two block-size macros with their static asserts. The row kernel `quantize_q8_1` with its entry, the FP4 packing kernels with their helpers and entries, and the two wrappers kept for the `quantize_cuda_t` alias go. 618 lines are removed and one is added, a comment in the header; no kept line changes.
 - Two stored diffs record a state that was already on the disk when the record was repaired. They change nothing:
   - `V-MV1b-mvq72-warp-per-row.patch`: the warp-per-row Q4_K matvec for cc 7.2 with its test arm and its two arms behind environment variables (both replaced by the launch rule of `V-MV3-wpr-launch-rule.patch`), and the fused gate+up launch of the generic MMVQ (GLU fusion when `vgate` is set; the state after `V-MV1-mmvq.patch` had launched it with no fusion). `V-MV2-mmvq-every-type.patch` was cut against the state after this diff, so it follows it in the patch chain.
   - `V-NVFP4-instance-header.patch`: the MMQ instance nvfp4, described below.

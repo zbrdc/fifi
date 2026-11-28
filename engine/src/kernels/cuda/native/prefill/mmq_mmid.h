@@ -7,7 +7,7 @@
  * outside [0, n_experts) or two of its ids are equal; its copy is {0, 1, ..., top_k - 1}.
  * A single dummy value would itself repeat an id, and vendored mm_ids_helper turns a repeated id
  * into unwritten ids_dst and inverse entries that later serve as store indices (mmid.cu:80,
- * :83, :110, :113; mmq.cuh:470; quantize.cu:529-538). An unflagged row is copied unchanged.
+ * :83, :110, :113; mmq.cuh:470; quantize.cu:83-85). An unflagged row is copied unchanged.
  * Status: a flagged row whose every slot is -1 (the router's fault form, router.rs:24) ORs
  * INFERENCE_CUDA_MMQ_IDS_ROUTER_FAULT (mask 1: route_experts); any other flagged row ORs
  * INFERENCE_CUDA_MMQ_IDS_BAD_ROW (mask 8: prefill_chunk). Mask 8 outranks mask 1
