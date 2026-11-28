@@ -9,24 +9,23 @@
 //! the tree, so this test keeps the tree free of new instances of it.
 //!
 //! Coverage: everything the build compiles as CUDA — `src/kernels/cuda/native/**`
-//! (CUDA_SOURCES and the MMQ glue), `vendor/ggml-cuda-mmq/**` (the vendored
-//! llama.cpp MMQ sources) and `vendor/xavier-qwen/**` (the vendored repack
-//! kernels). Comments are stripped (newlines kept, so line numbers stay true)
-//! and each `__constant__` is scanned to the next `;`, so an initializer any
-//! distance from the declaration — brace on its own line, declares-then-
-//! initializes — is still found. An initializer this test cannot read as
-//! literal floats (a macro, an expression) is flagged, not skipped: what the
-//! guard cannot pin, it refuses.
+//! (CUDA_SOURCES and sparse fast-math sources) and `vendor/xavier-qwen/**` (the
+//! vendored repack kernels). Comments are stripped (newlines kept, so line
+//! numbers stay true) and each `__constant__` is scanned to the next `;`, so an
+//! initializer any distance from the declaration — brace on its own line,
+//! declares-then-initializes — is still found. An initializer this test cannot
+//! read as literal floats (a macro, an expression) is flagged, not skipped: what
+//! the guard cannot pin, it refuses.
 //!
 //! The two landed kE2M1 twins stay allowed, pinned BY FILE AND BY VALUE: if one
 //! twin's sixteen values change, the two tables can disagree again and this guard
 //! fails that file too.
 //!
-//! NOT covered: `static const __device__` tables (the vendored MMQ kernels keep
-//! an IQ4_NL table that way). The observed aliasing was specific to the module
-//! `__constant__` bank, whose at-load layout overlaid per-TU initialized arrays
-//! by position; whether per-TU `__device__` statics can alias the same way was
-//! never probed, and this guard claims nothing about them either way.
+//! NOT covered: `static const __device__` tables. The observed aliasing was
+//! specific to the module `__constant__` bank, whose at-load layout overlaid
+//! per-TU initialized arrays by position; whether per-TU `__device__` statics
+//! can alias the same way was never probed, and this guard claims nothing about
+//! them either way.
 
 /// The only files allowed an initialized `__constant__` array, with the exact
 /// sixteen initializer values the file must carry.
@@ -230,7 +229,6 @@ fn cuda_sources_add_no_initialized_constant_tables() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     cuda_source_files(&manifest.join("src/kernels/cuda/native"), &mut files);
-    cuda_source_files(&manifest.join("vendor/ggml-cuda-mmq"), &mut files);
     cuda_source_files(&manifest.join("vendor/xavier-qwen"), &mut files);
     assert!(
         !files.is_empty(),

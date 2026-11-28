@@ -101,7 +101,6 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/swiglu_pack.cu",
     "src/kernels/cuda/native/resident/add_norm_pack.cu",
     "src/kernels/cuda/native/resident/quantize_q8_1.cu",
-    "src/kernels/cuda/native/resident/mmvq_arch.cu",
     "src/kernels/cuda/native/resident/add_rmsnorm_q8.cu",
     "src/kernels/cuda/native/resident/swiglu_q8.cu",
     "src/kernels/cuda/native/resident/kv8_append.cu",
@@ -175,41 +174,9 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/cert_head_screen.cu",
 ];
 
-/// The vendored llama.cpp MMQ sources that compile to objects. Their build group:
-/// `-use_fast_math --extended-lambda` like the llama.cpp oracle, warnings tolerated (the one
-/// exception to warnings as errors), no cuBLAS. A new vendored `.cu` goes here, not at the end of
-/// `CUDA_SOURCES`; the exception covers exactly this list.
-const MMQ_VENDOR_SOURCES: &[&str] = &[
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/quantize.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/mmid.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-iq1_s.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-iq2_s.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-iq2_xs.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-iq2_xxs.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-iq3_s.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-iq3_xxs.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-iq4_nl.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-iq4_xs.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-nvfp4.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-q2_0.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-q2_k.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-q3_k.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-q4_0.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-q4_k.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-q5_0.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-q5_k.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-q6_k.cu",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-q8_0.cu",
-];
-/// Our glue of the vendored MMQ (`mmq-glue`): the vendor group's flags
-/// (`-use_fast_math --extended-lambda`, the same generated `__CUDA_ARCH_LIST__`), with warnings as
-/// errors. Only the MMQ glue and sparse decode kernels go here; `swiglu_rows`, `router_tiled` and
-/// `moe_combine_rows` stay in `CUDA_SOURCES` without fast math.
-const MMQ_GLUE_SOURCES: &[&str] = &[
-    "src/kernels/cuda/native/prefill/mmq_dense.cu",
-    "src/kernels/cuda/native/prefill/mmq_facts.cu",
-    "src/kernels/cuda/native/prefill/mmq_mmid.cu",
-    "src/kernels/cuda/native/prefill/mmq_quant.cu",
+/// Sparse decode kernels compiled with `-use_fast_math --extended-lambda` and warnings as errors.
+/// `swiglu_rows`, `router_tiled` and `moe_combine_rows` stay in `CUDA_SOURCES` without fast math.
+const SPARSE_FAST_MATH_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/sparse_sketch.cu",
     "src/kernels/cuda/native/resident/sparse_score.cu",
     "src/kernels/cuda/native/resident/sparse_topk.cu",
@@ -242,17 +209,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/prefill/gemm_q4k.cuh",
     "src/kernels/cuda/native/prefill/gemm_q_common.cuh",
     "src/kernels/cuda/native/prefill/gemm_q_types.cuh",
-    "src/kernels/cuda/native/prefill/ggml_shim/ggml-cuda.h",
-    "src/kernels/cuda/native/prefill/ggml_shim/ggml-impl.h",
-    "src/kernels/cuda/native/prefill/ggml_shim/ggml.h",
     "src/kernels/cuda/native/prefill/kv8_dequant.h",
-    "src/kernels/cuda/native/prefill/mmq_cases.cuh",
-    "src/kernels/cuda/native/prefill/mmq_dense.h",
-    "src/kernels/cuda/native/prefill/mmq_facts.h",
-    "src/kernels/cuda/native/prefill/mmq_mmid.h",
-    "src/kernels/cuda/native/prefill/mmq_nvfp4.h",
-    "src/kernels/cuda/native/prefill/mmq_quant.h",
-    "src/kernels/cuda/native/prefill/mmq_types.h",
     "src/kernels/cuda/native/prefill/row_ops.h",
     "src/kernels/cuda/native/expert_math.cuh",
     "src/kernels/cuda/native/prefill/status.h",
@@ -298,7 +255,6 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/matvec_q4k.h",
     "src/kernels/cuda/native/resident/matvec_q50.h",
     "src/kernels/cuda/native/resident/matvec_q6k.h",
-    "src/kernels/cuda/native/resident/mmvq_arch.h",
     "src/kernels/cuda/native/resident/moe_combine.h",
     "src/kernels/cuda/native/resident/pack_rows.h",
     "src/kernels/cuda/native/resident/paged_position.h",
@@ -320,18 +276,6 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/tiered_classify.h",
     "src/kernels/cuda/native/resident/tiered_wait_add.h",
     "src/kernels/cuda/native/resident/top_logits.h",
-    "vendor/ggml-cuda-mmq/src/ggml-common.h",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/common.cuh",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/mma.cuh",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/mmid.cuh",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/mmq-config-ampere.cuh",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/mmq-config-pascal-dp4a.cuh",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/mmq-load-tiles.cuh",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/mmq-vec-dot.cuh",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/mmq.cuh",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/quantize.cuh",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/vecdotq.cuh",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/vendors/cuda.h",
     "vendor/xavier-qwen/src/frag_layout.cuh",
     "vendor/xavier-qwen/src/gemm.cuh",
     "vendor/xavier-qwen/src/kernels.h",
@@ -436,8 +380,7 @@ fn build_cuda() {
     }
     for path in CUDA_SOURCES
         .iter()
-        .chain(MMQ_VENDOR_SOURCES.iter())
-        .chain(MMQ_GLUE_SOURCES.iter())
+        .chain(SPARSE_FAST_MATH_SOURCES.iter())
         .chain(CUDA_HEADERS.iter())
     {
         println!("cargo:rerun-if-changed={path}");
@@ -450,17 +393,11 @@ fn build_cuda() {
         .cuda(true)
         // cc would otherwise emit its own cudart link line. link_static_cudart emits it instead.
         .cudart("none")
-        // The vendored MMQ/MMVQ headers need C++17; nvcc takes its default dialect from the host
-        // compiler, which is C++14 under the Xavier's g++ 9.
+        // The in-house quantized GEMM kernels need C++17 (if constexpr); nvcc takes its default
+        // dialect from the host compiler, which is C++14 under the Xavier's g++ 9.
         .flag("-std=c++17")
         .include("src/kernels/cuda/native")
         .include("vendor/xavier-qwen/src")
-        // The vendored MMQ tree and the ggml shims its headers resolve through. No file name of
-        // these roots shadows one of the two roots above, so the include order of the existing
-        // objects is unchanged.
-        .include("vendor/ggml-cuda-mmq/src")
-        .include("vendor/ggml-cuda-mmq/src/ggml-cuda")
-        .include("src/kernels/cuda/native/prefill/ggml_shim")
         .files(CUDA_SOURCES)
         .warnings_into_errors(true);
     device_code_profile(&mut build);
@@ -499,14 +436,12 @@ fn build_cuda() {
     }
     let archs = cuda_archs();
     gencode(&mut build, &archs);
-    let arch_header = arch_list_header(&archs);
     // Static archives resolve left to right, and each compile() emits its archive's link line, so
-    // the call order is the link order: the MMQ glue (it calls the main archive's arch clamp and
-    // the vendored entries), the main archive, the vendored objects, then the runtime; the Xavier
-    // lib-test link failed with undefined cudart symbols when the runtime came first.
-    build_mmq_glue(&archs, &arch_header);
+    // the call order is the link order: the sparse fast-math archive, the main native archive,
+    // then the runtime; the Xavier lib-test link failed with undefined cudart symbols when the
+    // runtime came first.
+    build_sparse_fast_math(&archs);
     build.compile("inference_cuda_native");
-    build_mmq_vendor(&archs, &arch_header);
     toolkit.link_static_cudart();
 }
 
@@ -541,73 +476,22 @@ fn gencode(build: &mut cc::Build, archs: &[String]) {
     }
 }
 
-/// Writes `__CUDA_ARCH_LIST__` into a generated header the MMQ groups take with `-include`: nvcc
-/// splits comma-valued `-D` when it forwards them to the host compiler, so the define cannot go
-/// on the command line (checked with nvcc 12.2).
-fn arch_list_header(archs: &[String]) -> std::path::PathBuf {
-    let out_dir = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
-    let arch_list = archs
-        .iter()
-        .map(|arch| {
-            let sm: u32 = arch.parse().unwrap_or_else(|error| {
-                panic!("INFERENCE_CUDA_ARCHS entry {arch:?} is not a decimal SM number: {error}")
-            });
-            format!("{}", sm * 10)
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let arch_header = std::path::Path::new(&out_dir).join("fifi_cuda_arch_list.h");
-    std::fs::write(
-        &arch_header,
-        format!("#define __CUDA_ARCH_LIST__ {arch_list}\n"),
-    )
-    .unwrap_or_else(|error| panic!("cannot write {}: {error}", arch_header.display()));
-    arch_header
-}
-
-/// Builds our MMQ glue (`mmq-glue`): the vendored group's flags and generated arch list, warnings
-/// as errors.
-fn build_mmq_glue(archs: &[String], arch_header: &std::path::Path) {
-    let mut glue = cc::Build::new();
-    glue.cuda(true)
-        .cudart("none")
-        .flag("-std=c++17")
-        .include("src/kernels/cuda/native")
-        .include("vendor/ggml-cuda-mmq/src")
-        .include("vendor/ggml-cuda-mmq/src/ggml-cuda")
-        .include("src/kernels/cuda/native/prefill/ggml_shim")
-        .files(MMQ_GLUE_SOURCES)
-        .flag("-use_fast_math")
-        .flag("--extended-lambda")
-        .flag("-include")
-        .flag(arch_header.to_str().expect("OUT_DIR is UTF-8"))
-        .warnings_into_errors(true);
-    device_code_profile(&mut glue);
-    gencode(&mut glue, archs);
-    glue.compile("inference_cuda_mmq_glue");
-}
-
-/// Builds the vendored MMQ objects: `-use_fast_math --extended-lambda` like the llama.cpp oracle,
-/// warnings tolerated, no cuBLAS. The archive is compiled after `inference_cuda_native` and the MMQ
-/// glue, so the glue's calls (`mul_mat_q_case`, `quantize_mmq_q8_1_cuda_policy`) resolve against
-/// it. `__CUDA_ARCH_LIST__` rides in the generated header of [`arch_list_header`].
-fn build_mmq_vendor(archs: &[String], arch_header: &std::path::Path) {
-    let mut vendor = cc::Build::new();
-    vendor
+/// Builds the sparse decode fast-math archive (`-use_fast_math --extended-lambda`), warnings as
+/// errors.
+fn build_sparse_fast_math(archs: &[String]) {
+    let mut sparse = cc::Build::new();
+    sparse
         .cuda(true)
         .cudart("none")
         .flag("-std=c++17")
-        .include("vendor/ggml-cuda-mmq/src")
-        .include("vendor/ggml-cuda-mmq/src/ggml-cuda")
-        .include("src/kernels/cuda/native/prefill/ggml_shim")
-        .files(MMQ_VENDOR_SOURCES)
+        .include("src/kernels/cuda/native")
+        .files(SPARSE_FAST_MATH_SOURCES)
         .flag("-use_fast_math")
         .flag("--extended-lambda")
-        .flag("-include")
-        .flag(arch_header.to_str().expect("OUT_DIR is UTF-8"));
-    device_code_profile(&mut vendor);
-    gencode(&mut vendor, archs);
-    vendor.compile("ggml_cuda_mmq_vendor");
+        .warnings_into_errors(true);
+    device_code_profile(&mut sparse);
+    gencode(&mut sparse, archs);
+    sparse.compile("inference_cuda_sparse_fast_math");
 }
 
 /// One CUDA toolkit: the `nvcc` that compiles and the root whose runtime links.
