@@ -738,6 +738,520 @@ __global__ void __launch_bounds__(256, 2) attn_q8_register_v_prefetch_k(Args a) 
     }
 }
 
+__device__ __forceinline__ void unpack4_f32_exact(unsigned u_raw, float (&out)[4]) {
+    const unsigned magic = 0x4B000000u;
+    const float neg_bias = -8388736.0f;
+    const unsigned u = u_raw ^ 0x80808080u;
+    out[0] = __uint_as_float(__byte_perm(u, magic, 0x7650)) + neg_bias;
+    out[1] = __uint_as_float(__byte_perm(u, magic, 0x7651)) + neg_bias;
+    out[2] = __uint_as_float(__byte_perm(u, magic, 0x7652)) + neg_bias;
+    out[3] = __uint_as_float(__byte_perm(u, magic, 0x7653)) + neg_bias;
+}
+
+__device__ __forceinline__ uint2 ld_cs_u2(const void *ptr) {
+    uint2 r;
+    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(ptr));
+    return r;
+}
+
+__device__ __forceinline__ uint2 ld_cs_u2_4b(const signed char *ptr) {
+    uint2 r;
+    const unsigned int *p = reinterpret_cast<const unsigned int *>(ptr);
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(r.x) : "l"(p));
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(r.y) : "l"(p + 1));
+    return r;
+}
+
+__device__ __forceinline__ unsigned short ld_cs_u16(const unsigned short *ptr) {
+    unsigned short r;
+    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(r) : "l"(ptr));
+    return r;
+}
+
+// Disjoint-register key-parallel peak D=256 kernel (100% FP32, 0 spills, 2 blocks/SM on sm_86).
+// Keeps qv[8][2] (64 regs) and acc_t[8][8] (64 regs) in disjoint lexical scopes across a 1024-key
+// tile so BOTH K and V read 8 contiguous int8 codes/lane via ld.global.cs.v2.u32 (LDG.64, zero
+// LDG.E.S8 byte loads) with exact 0-ULP 0x4B000000 byte-perm FP32 unpack and bank-conflict-free
+// in-place softmax. Enabled by default when register-V and prefetch are on; set
+// INFERENCE_CUDA_KV8_ATTN_PEAK=0 before startup to fall back to the bitwise-equal prefetch kernel.
+template <int D, bool kMany = false>
+__global__ void __launch_bounds__(256, 2) attn_q8_peak_d256_part_k(Args a) {
+    constexpr int G = kGroup;
+    constexpr int kGroups = D / kQuant;
+    constexpr int kPeakTile = 1024;
+    constexpr int kBatch = kMany ? 4 : 8;      // 32 (many-rows) or 64 (single-seq) keys/block
+    constexpr int kBlkShift = kMany ? 5 : 6;   // log2(8 * kBatch)
+    constexpr int kBlkMask = kMany ? ~31 : ~63;
+    constexpr int kFoldH = 4;
+    static_assert(D == 256, "peak key-parallel kernel is specialized for head_dim 256");
+
+    // 8192 (s_acc) + 32 (s_corr) + 32 (s_m_run) + 32 (s_l_run) + 64 (s_meta)
+    // + 256 (s_wm_max) + 256 (s_wm_sum) + 32768 (s_p / s_vred) = 41632 B (< 48 KiB -> 2 blocks/SM).
+    __shared__ __align__(16) unsigned char smem[8192 + 160 + 256 + 256 + kPeakTile * G * 4];
+    float (*s_acc)[D] = reinterpret_cast<float (*)[D]>(smem);
+    float *s_corr = reinterpret_cast<float *>(smem + 8192);
+    float *s_m_run = reinterpret_cast<float *>(smem + 8192 + 32);
+    float *s_l_run = reinterpret_cast<float *>(smem + 8192 + 64);
+    int *s_meta = reinterpret_cast<int *>(smem + 8192 + 96);  // [0]=k_begin, [1]=k_end, [2]=first, [3]=cells
+    float (*s_wm_max)[G] = reinterpret_cast<float (*)[G]>(smem + 8192 + 160);
+    float (*s_wm_sum)[G] = reinterpret_cast<float (*)[G]>(smem + 8192 + 160 + 256);
+    float (*s_p)[G] = reinterpret_cast<float (*)[G]>(smem + 8192 + 160 + 256 + 256);
+    float (*s_vred)[8][D] = reinterpret_cast<float (*)[8][D]>(smem + 8192 + 160 + 256 + 256);
+
+    const int s = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+    if (s == 0 && kvh == 0 && t == 0 && tid == 0) { g_kernel_ran = 3; }
+#endif
+    {
+        const int kv_len = kMany
+            ? *(const int *)((const char *)a.rows[t].step + INFERENCE_CUDA_STEP_KV_LEN_OFFSET)
+            : *a.kv_len;
+        const int rw_cells = kMany ? (int)a.rows[t].cells : a.cells;
+        if (!kv_ok<kMany>(a, kv_len, rw_cells)) {
+            return;
+        }
+        const int n_keys = kMany ? kv_len : kv_len + t;
+        int first, count;
+        visible(a, n_keys, first, count);
+        int chunk, n_active;
+        split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
+        if (s >= n_active) {
+            return;
+        }
+        if (tid == 0) {
+            const int kb = s * chunk;
+            s_meta[0] = kb;
+            s_meta[1] = min(count, kb + chunk);
+            s_meta[2] = first;
+            s_meta[3] = rw_cells;
+        }
+    }
+    if (lane == 0) {
+        s_m_run[warp] = -INFINITY;
+        s_l_run[warp] = 0.f;
+    }
+    __syncthreads();
+
+    for (int base = s_meta[0]; base < s_meta[1]; base += kPeakTile) {
+        // Phase 1: K dots (qv[8][2] and K pointers live strictly inside this scope).
+        {
+            const int nvalid = min(kPeakTile, s_meta[1] - base);
+            const int first = s_meta[2];
+            const int rw_cells = s_meta[3];
+            const bool linear = (a.ring == 0);
+            const signed char *k_codes =
+                kMany ? (const signed char *)a.rows[t].k_codes : a.k_codes;
+            const unsigned short *k_scales =
+                kMany ? (const unsigned short *)a.rows[t].k_scales : a.k_scales;
+            const bool aligned8 = !kMany || (((uintptr_t)k_codes & 7u) == 0u);
+            const bool fast_linear = linear && aligned8;
+            const size_t code_stride = (size_t)rw_cells * D;
+            const size_t scale_stride = (size_t)rw_cells * kGroups;
+            const float *q_kvh =
+                a.q + ((size_t)t * a.n_head + (size_t)kvh * G) * D + 8 * lane;
+            const signed char *kp = k_codes + (size_t)kvh * code_stride + 8 * lane;
+            const unsigned short *ksp = k_scales + (size_t)kvh * scale_stride + (lane >> 2);
+            float4 qv[G][2];
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                const float *qh = q_kvh + (size_t)g * D;
+                float4 qa = __ldg(reinterpret_cast<const float4 *>(qh));
+                float4 qb = __ldg(reinterpret_cast<const float4 *>(qh + 4));
+                qa.x *= a.scale; qa.y *= a.scale; qa.z *= a.scale; qa.w *= a.scale;
+                qb.x *= a.scale; qb.y *= a.scale; qb.z *= a.scale; qb.w *= a.scale;
+                qv[g][0] = qa;
+                qv[g][1] = qb;
+            }
+            const int n_blk = nvalid >> kBlkShift;
+#pragma unroll 1
+            for (int blk = 0; blk < n_blk; ++blk) {
+                uint2 kc[kBatch];
+                unsigned ks_p[kBatch / 2];
+                if (fast_linear) {
+                    const size_t r0 = (size_t)(first + base + (blk << kBlkShift) + warp);
+                    const signed char *kb = kp + r0 * D;
+                    const unsigned short *ksb = ksp + r0 * kGroups;
+#pragma unroll
+                    for (int b = 0; b < kBatch; ++b) {
+                        kc[b] = ld_cs_u2(kb + (size_t)(8 * b) * D);
+                    }
+#pragma unroll
+                    for (int b = 0; b < kBatch / 2; ++b) {
+                        ks_p[b] = (unsigned)ld_cs_u16(ksb + (size_t)(16 * b) * kGroups) |
+                                  ((unsigned)ld_cs_u16(ksb + (size_t)(16 * b + 8) * kGroups) << 16);
+                    }
+                } else {
+#pragma unroll
+                    for (int b = 0; b < kBatch; ++b) {
+                        const int j = (blk << kBlkShift) + warp + 8 * b;
+                        const size_t row = (size_t)(linear ? (first + base + j)
+                                                           : cache_cell(a, first, base + j));
+                        const signed char *kb = kp + row * D;
+                        kc[b] = aligned8 ? ld_cs_u2(kb) : ld_cs_u2_4b(kb);
+                    }
+#pragma unroll
+                    for (int b = 0; b < kBatch / 2; ++b) {
+                        const int j0 = (blk << kBlkShift) + warp + 16 * b;
+                        const int j1 = j0 + 8;
+                        const size_t r0 = (size_t)(linear ? (first + base + j0)
+                                                          : cache_cell(a, first, base + j0));
+                        const size_t r1 = (size_t)(linear ? (first + base + j1)
+                                                          : cache_cell(a, first, base + j1));
+                        ks_p[b] = (unsigned)ld_cs_u16(ksp + r0 * kGroups) |
+                                  ((unsigned)ld_cs_u16(ksp + r1 * kGroups) << 16);
+                    }
+                }
+#pragma unroll
+                for (int b = 0; b < kBatch; ++b) {
+                    const unsigned short sb =
+                        (b & 1) ? (unsigned short)(ks_p[b >> 1] >> 16)
+                                : (unsigned short)(ks_p[b >> 1] & 0xffffu);
+                    const float ksf = h2f(sb);
+                    float dots[G];
+                    {
+                        float kf0[4];
+                        unpack4_f32_exact(kc[b].x, kf0);
+#pragma unroll
+                        for (int g = 0; g < G; ++g) {
+                            float p = qv[g][0].x * kf0[0];
+                            p = fmaf(qv[g][0].y, kf0[1], p);
+                            p = fmaf(qv[g][0].z, kf0[2], p);
+                            p = fmaf(qv[g][0].w, kf0[3], p);
+                            dots[g] = p;
+                        }
+                    }
+                    {
+                        float kf1[4];
+                        unpack4_f32_exact(kc[b].y, kf1);
+#pragma unroll
+                        for (int g = 0; g < G; ++g) {
+                            float p = fmaf(qv[g][1].x, kf1[0], dots[g]);
+                            p = fmaf(qv[g][1].y, kf1[1], p);
+                            p = fmaf(qv[g][1].z, kf1[2], p);
+                            p = fmaf(qv[g][1].w, kf1[3], p);
+                            dots[g] = p * ksf;
+                        }
+                    }
+                    int head;
+                    const float sum = reduce8(dots, lane, head);
+                    if ((lane & 3) == 0) {
+                        s_p[(blk << kBlkShift) + warp + 8 * b][head] = sum;
+                    }
+                }
+            }
+#pragma unroll 1
+            for (int j = (nvalid & kBlkMask) + warp; j < nvalid; j += 8) {
+                const size_t row = (size_t)(linear ? (first + base + j)
+                                                   : cache_cell(a, first, base + j));
+                const signed char *kb = kp + row * D;
+                const uint2 cur_kc = aligned8 ? ld_cs_u2(kb) : ld_cs_u2_4b(kb);
+                const unsigned short cur_ks = ld_cs_u16(ksp + row * kGroups);
+                const float ksf = h2f(cur_ks);
+                float dots[G];
+                {
+                    float kf0[4];
+                    unpack4_f32_exact(cur_kc.x, kf0);
+#pragma unroll
+                    for (int g = 0; g < G; ++g) {
+                        float p = qv[g][0].x * kf0[0];
+                        p = fmaf(qv[g][0].y, kf0[1], p);
+                        p = fmaf(qv[g][0].z, kf0[2], p);
+                        p = fmaf(qv[g][0].w, kf0[3], p);
+                        dots[g] = p;
+                    }
+                }
+                {
+                    float kf1[4];
+                    unpack4_f32_exact(cur_kc.y, kf1);
+#pragma unroll
+                    for (int g = 0; g < G; ++g) {
+                        float p = fmaf(qv[g][1].x, kf1[0], dots[g]);
+                        p = fmaf(qv[g][1].y, kf1[1], p);
+                        p = fmaf(qv[g][1].z, kf1[2], p);
+                        p = fmaf(qv[g][1].w, kf1[3], p);
+                        dots[g] = p * ksf;
+                    }
+                }
+                int head;
+                const float sum = reduce8(dots, lane, head);
+                if ((lane & 3) == 0) {
+                    s_p[j][head] = sum;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Phase 2: Bank-conflict-free in-place softmax (32 contiguous floats = 4 keys x 8 heads/warp).
+        // Separate s_wm_max and s_wm_sum buffers eliminate any WAR hazard between warps.
+        {
+            const int nvalid = min(kPeakTile, s_meta[1] - base);
+            const int h = lane & 7;
+            const int k4 = lane >> 3;
+            const int n_pass = (nvalid + 31) >> 5;
+            float ml_max = -INFINITY;
+            for (int pass = 0; pass < n_pass; ++pass) {
+                const int j = (pass << 5) + (warp << 2) + k4;
+                if (j < nvalid) {
+                    ml_max = fmaxf(ml_max, s_p[j][h]);
+                }
+            }
+            ml_max = fmaxf(ml_max, __shfl_xor_sync(0xffffffffu, ml_max, 8));
+            ml_max = fmaxf(ml_max, __shfl_xor_sync(0xffffffffu, ml_max, 16));
+            if (k4 == 0) {
+                s_wm_max[warp][h] = ml_max;
+            }
+            __syncthreads();
+            float m_new_h = s_m_run[h];
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                m_new_h = fmaxf(m_new_h, s_wm_max[w][h]);
+            }
+            float psum = 0.f;
+            for (int pass = 0; pass < n_pass; ++pass) {
+                const int j = (pass << 5) + (warp << 2) + k4;
+                if (j < nvalid) {
+                    const float p = expf(s_p[j][h] - m_new_h);
+                    s_p[j][h] = p;
+                    psum += p;
+                }
+            }
+            psum += __shfl_xor_sync(0xffffffffu, psum, 8);
+            psum += __shfl_xor_sync(0xffffffffu, psum, 16);
+            if (k4 == 0) {
+                s_wm_sum[warp][h] = psum;
+            }
+            __syncthreads();
+            const float m_new_w = __shfl_sync(0xffffffffu, m_new_h, warp);
+            if (lane == 0) {
+                float ps = 0.f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    ps += s_wm_sum[w][warp];
+                }
+                const float m_old = s_m_run[warp];
+                const float corr = expf(m_old - m_new_w);
+                s_l_run[warp] = s_l_run[warp] * corr + ps;
+                s_m_run[warp] = m_new_w;
+                s_corr[warp] = corr;
+            }
+            // s_p is visible to all warps after the barrier above; s_corr is read only after
+            // the first barrier inside the V-fold below.
+        }
+
+        // Phase 3: Key-parallel V accumulate (acc_t[8][8] and V pointers reuse qv's registers).
+        {
+            float acc_t[G][8];
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc_t[g][i] = 0.f;
+                }
+            }
+            {
+                const int nvalid = min(kPeakTile, s_meta[1] - base);
+                const int first = s_meta[2];
+                const int rw_cells = s_meta[3];
+                const bool linear = (a.ring == 0);
+                const signed char *v_codes =
+                    kMany ? (const signed char *)a.rows[t].v_codes : a.v_codes;
+                const unsigned short *v_scales =
+                    kMany ? (const unsigned short *)a.rows[t].v_scales : a.v_scales;
+                const bool aligned8 = !kMany || (((uintptr_t)v_codes & 7u) == 0u);
+                const bool fast_linear = linear && aligned8;
+                const size_t code_stride = (size_t)rw_cells * D;
+                const size_t scale_stride = (size_t)rw_cells * kGroups;
+                const signed char *vp = v_codes + (size_t)kvh * code_stride + 8 * lane;
+                const unsigned short *vsp =
+                    v_scales + (size_t)kvh * scale_stride + (lane >> 2);
+                const int n_blk = nvalid >> kBlkShift;
+#pragma unroll 1
+                for (int blk = 0; blk < n_blk; ++blk) {
+                    uint2 vc[kBatch];
+                    unsigned vs_p[kBatch / 2];
+                    if (fast_linear) {
+                        const size_t r0 = (size_t)(first + base + (blk << kBlkShift) + warp);
+                        const signed char *vb = vp + r0 * D;
+                        const unsigned short *vsb = vsp + r0 * kGroups;
+#pragma unroll
+                        for (int b = 0; b < kBatch; ++b) {
+                            vc[b] = ld_cs_u2(vb + (size_t)(8 * b) * D);
+                        }
+#pragma unroll
+                        for (int b = 0; b < kBatch / 2; ++b) {
+                            vs_p[b] =
+                                (unsigned)ld_cs_u16(vsb + (size_t)(16 * b) * kGroups) |
+                                ((unsigned)ld_cs_u16(vsb + (size_t)(16 * b + 8) * kGroups) << 16);
+                        }
+                    } else {
+#pragma unroll
+                        for (int b = 0; b < kBatch; ++b) {
+                            const int j = (blk << kBlkShift) + warp + 8 * b;
+                            const size_t row = (size_t)(linear ? (first + base + j)
+                                                               : cache_cell(a, first, base + j));
+                            const signed char *vb = vp + row * D;
+                            vc[b] = aligned8 ? ld_cs_u2(vb) : ld_cs_u2_4b(vb);
+                        }
+#pragma unroll
+                        for (int b = 0; b < kBatch / 2; ++b) {
+                            const int j0 = (blk << kBlkShift) + warp + 16 * b;
+                            const int j1 = j0 + 8;
+                            const size_t r0 = (size_t)(linear ? (first + base + j0)
+                                                              : cache_cell(a, first, base + j0));
+                            const size_t r1 = (size_t)(linear ? (first + base + j1)
+                                                              : cache_cell(a, first, base + j1));
+                            vs_p[b] = (unsigned)ld_cs_u16(vsp + r0 * kGroups) |
+                                      ((unsigned)ld_cs_u16(vsp + r1 * kGroups) << 16);
+                        }
+                    }
+#pragma unroll
+                    for (int b = 0; b < kBatch; ++b) {
+                        const int j = (blk << kBlkShift) + warp + 8 * b;
+                        const unsigned short sb =
+                            (b & 1) ? (unsigned short)(vs_p[b >> 1] >> 16)
+                                    : (unsigned short)(vs_p[b >> 1] & 0xffffu);
+                        const float vsf = h2f(sb);
+                        {
+                            float vf0[4];
+                            unpack4_f32_exact(vc[b].x, vf0);
+                            {
+                                float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
+                                pa.x *= vsf; pa.y *= vsf; pa.z *= vsf; pa.w *= vsf;
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[0][i] = fmaf(pa.x, vf0[i], acc_t[0][i]);
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[1][i] = fmaf(pa.y, vf0[i], acc_t[1][i]);
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[2][i] = fmaf(pa.z, vf0[i], acc_t[2][i]);
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[3][i] = fmaf(pa.w, vf0[i], acc_t[3][i]);
+                            }
+                            {
+                                float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
+                                pb.x *= vsf; pb.y *= vsf; pb.z *= vsf; pb.w *= vsf;
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[4][i] = fmaf(pb.x, vf0[i], acc_t[4][i]);
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[5][i] = fmaf(pb.y, vf0[i], acc_t[5][i]);
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[6][i] = fmaf(pb.z, vf0[i], acc_t[6][i]);
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[7][i] = fmaf(pb.w, vf0[i], acc_t[7][i]);
+                            }
+                        }
+                        {
+                            float vf1[4];
+                            unpack4_f32_exact(vc[b].y, vf1);
+                            {
+                                float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
+                                pa.x *= vsf; pa.y *= vsf; pa.z *= vsf; pa.w *= vsf;
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[0][4 + i] = fmaf(pa.x, vf1[i], acc_t[0][4 + i]);
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[1][4 + i] = fmaf(pa.y, vf1[i], acc_t[1][4 + i]);
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[2][4 + i] = fmaf(pa.z, vf1[i], acc_t[2][4 + i]);
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[3][4 + i] = fmaf(pa.w, vf1[i], acc_t[3][4 + i]);
+                            }
+                            {
+                                float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
+                                pb.x *= vsf; pb.y *= vsf; pb.z *= vsf; pb.w *= vsf;
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[4][4 + i] = fmaf(pb.x, vf1[i], acc_t[4][4 + i]);
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[5][4 + i] = fmaf(pb.y, vf1[i], acc_t[5][4 + i]);
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[6][4 + i] = fmaf(pb.z, vf1[i], acc_t[6][4 + i]);
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) acc_t[7][4 + i] = fmaf(pb.w, vf1[i], acc_t[7][4 + i]);
+                            }
+                        }
+                    }
+                }
+#pragma unroll 1
+                for (int j = (nvalid & kBlkMask) + warp; j < nvalid; j += 8) {
+                    const size_t row = (size_t)(linear ? (first + base + j)
+                                                       : cache_cell(a, first, base + j));
+                    const signed char *vb = vp + row * D;
+                    const uint2 cur_vc = aligned8 ? ld_cs_u2(vb) : ld_cs_u2_4b(vb);
+                    const unsigned short cur_vs = ld_cs_u16(vsp + row * kGroups);
+                    const float vsf = h2f(cur_vs);
+                    float vf[8];
+                    unpack4_f32_exact(cur_vc.x, reinterpret_cast<float (&)[4]>(vf[0]));
+                    unpack4_f32_exact(cur_vc.y, reinterpret_cast<float (&)[4]>(vf[4]));
+                    {
+                        float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
+                        pa.x *= vsf; pa.y *= vsf; pa.z *= vsf; pa.w *= vsf;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            acc_t[0][i] = fmaf(pa.x, vf[i], acc_t[0][i]);
+                            acc_t[1][i] = fmaf(pa.y, vf[i], acc_t[1][i]);
+                            acc_t[2][i] = fmaf(pa.z, vf[i], acc_t[2][i]);
+                            acc_t[3][i] = fmaf(pa.w, vf[i], acc_t[3][i]);
+                        }
+                    }
+                    {
+                        float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
+                        pb.x *= vsf; pb.y *= vsf; pb.z *= vsf; pb.w *= vsf;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            acc_t[4][i] = fmaf(pb.x, vf[i], acc_t[4][i]);
+                            acc_t[5][i] = fmaf(pb.y, vf[i], acc_t[5][i]);
+                            acc_t[6][i] = fmaf(pb.z, vf[i], acc_t[6][i]);
+                            acc_t[7][i] = fmaf(pb.w, vf[i], acc_t[7][i]);
+                        }
+                    }
+                }
+            }
+
+            // Reduce per-warp tile accumulators into s_acc (or directly to a.part on the last tile).
+            const bool is_first = (base == s_meta[0]);
+            const bool is_last = (base + kPeakTile >= s_meta[1]);
+#pragma unroll
+            for (int g0 = 0; g0 < G; g0 += kFoldH) {
+                __syncthreads();
+#pragma unroll
+                for (int h = 0; h < kFoldH; ++h) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        s_vred[h][warp][8 * lane + i] = acc_t[g0 + h][i];
+                    }
+                }
+                __syncthreads();
+#pragma unroll
+                for (int h = 0; h < kFoldH; ++h) {
+                    const float sum =
+                        s_vred[h][0][tid] + s_vred[h][1][tid] + s_vred[h][2][tid] +
+                        s_vred[h][3][tid] + s_vred[h][4][tid] + s_vred[h][5][tid] +
+                        s_vred[h][6][tid] + s_vred[h][7][tid];
+                    const float val =
+                        is_first ? sum : fmaf(s_acc[g0 + h][tid], s_corr[g0 + h], sum);
+                    if (is_last) {
+                        const size_t cell = ((size_t)t * a.n_kv_head + kvh) * a.max_splits + s;
+                        const size_t n_cells = (size_t)a.m * a.n_kv_head * a.max_splits;
+                        float *ac = a.part + n_cells * G * 2 + cell * G * D;
+                        ac[(size_t)(g0 + h) * D + tid] = val;
+                    } else {
+                        s_acc[g0 + h][tid] = val;
+                    }
+                }
+            }
+            if (!is_last) {
+                __syncthreads();
+            }
+        }
+    }
+
+    if (lane == 0) {
+        const size_t cell = ((size_t)t * a.n_kv_head + kvh) * a.max_splits + s;
+        float *ml = a.part + cell * G * 2;
+        ml[warp * 2] = s_m_run[warp];
+        ml[warp * 2 + 1] = s_l_run[warp];
+    }
+}
+
 template <int D, bool kMany = false>
 __global__ void __launch_bounds__(D) attn_q8_combine_k(Args a) {
     constexpr int G = kGroup;
@@ -833,6 +1347,16 @@ bool v_prefetch_enabled() {
     return enabled;
 }
 
+bool peak_enabled() {
+    // Enabled by default; set INFERENCE_CUDA_KV8_ATTN_PEAK=0 before startup to fall back to
+    // the bitwise-equal prefetch register-V kernel. Read ONCE per process.
+    static const bool enabled = [] {
+        const char *value = std::getenv("INFERENCE_CUDA_KV8_ATTN_PEAK");
+        return value == nullptr || !(value[0] == '0' && value[1] == '\0');
+    }();
+    return enabled;
+}
+
 #ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
 // ---- Qualification-only machinery (cargo feature cuda-arms-qualification). Feature-disabled
 // builds compile none of this: the receipt, the forced-arm override, the dispatch tag,
@@ -843,9 +1367,9 @@ bool v_prefetch_enabled() {
 // additionally runs in a child process).
 thread_local int t_force_prefetch = -1;
 
-// Which kernel the LAST register-V launch dispatched: 0 none, 1 the legacy kernel,
-// 2 the prefetch kernel. The fixture reads it after each leg, so a leg that silently
-// resolved to the wrong kernel (or to the original non-register-V kernel) fails.
+// Which kernel the LAST register-V launch dispatched: 0 none, 1 legacy, 2 prefetch, 3 peak.
+// The fixture reads it after each leg, so a leg that silently resolved to the wrong kernel
+// (or to the original non-register-V kernel) fails.
 static std::atomic<int> g_dispatched{0};
 
 // The prefetch kernel's launch receipt: an instantiation with local-memory spills or a
@@ -876,6 +1400,31 @@ bool arm_receipt() {
     }
     return ok;
 }
+
+bool peak_arm_receipt() {
+    static const bool ok = [] {
+        const void *kernel = reinterpret_cast<const void *>(attn_q8_peak_d256_part_k<256>);
+        cudaFuncAttributes attr{};
+        const cudaError_t err = cudaFuncGetAttributes(&attr, kernel);
+        int sms = -1;
+        int device = 0;
+        if (cudaGetDevice(&device) == cudaSuccess) {
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+        }
+        std::fprintf(stderr,
+                     "attn_q8 peak d256 receipt: %s regs=%d smem=%d spill=%d "
+                     "maxThreads=%d SMs=%d\n",
+                     cudaGetErrorString(err), attr.numRegs,
+                     (int)attr.sharedSizeBytes, (int)attr.localSizeBytes,
+                     attr.maxThreadsPerBlock, sms);
+        return err == cudaSuccess && attr.localSizeBytes == 0 && attr.maxThreadsPerBlock >= 256;
+    }();
+    (void)cudaGetLastError();
+    if (!ok) {
+        std::fprintf(stderr, "attn_q8 peak d256 receipt: REFUSING to launch\n");
+    }
+    return ok;
+}
 #endif
 
 template <int D, bool kMany = false>
@@ -883,12 +1432,42 @@ Failure enqueue(const Args &a, cudaStream_t s) {
     Failure failure;
     if constexpr (D == 256) {
         if (register_v_enabled()) {
-            const bool pre =
+            const int arm =
 #ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
-                t_force_prefetch >= 0 ? t_force_prefetch == 1 :
+                t_force_prefetch >= 0 ? t_force_prefetch :
 #endif
-                v_prefetch_enabled();
-            if (pre) {
+                (v_prefetch_enabled() ? (peak_enabled() ? 2 : 1) : 0);
+            const bool peak_aligned =
+                kMany || (aligned_to(a.k_codes, 8) && aligned_to(a.v_codes, 8));
+            if (arm == 2 && peak_aligned) {
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+                if (!peak_arm_receipt()) {
+                    failure.record(cudaErrorLaunchOutOfResources, INFERENCE_CUDA_STAGE_LAUNCH);
+                    return failure;
+                }
+#endif
+                static const bool carved = [] {
+                    cudaFuncSetAttribute(
+                        reinterpret_cast<const void *>(attn_q8_peak_d256_part_k<D, kMany>),
+                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                        cudaSharedmemCarveoutMaxShared);
+                    (void)cudaGetLastError();
+                    return true;
+                }();
+                (void)carved;
+                attn_q8_peak_d256_part_k<D, kMany>
+                    <<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+                g_dispatched.store(3, std::memory_order_relaxed);
+#endif
+                failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+                if (failure.ok()) {
+                    attn_q8_combine_k<D, kMany><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
+                    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+                }
+                return failure;
+            }
+            if (arm >= 1) {
 #ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
                 if (!arm_receipt()) {
                     failure.record(cudaErrorLaunchOutOfResources, INFERENCE_CUDA_STAGE_LAUNCH);
@@ -1034,8 +1613,9 @@ extern "C" int inference_cuda_attn_decode_q8_multi_launch(
 }
 #ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
 // Test/harness-only arm control, on THIS thread only (see t_force_prefetch).
+// -1 follows env flags; 0 legacy, 1 prefetch, 2 peak.
 extern "C" int inference_cuda_attn_decode_q8_set_arms(int prefetch) {
-    if (prefetch < -1 || prefetch > 1) {
+    if (prefetch < -1 || prefetch > 2) {
         return INFERENCE_CUDA_INVALID_ARGUMENT;
     }
     t_force_prefetch = prefetch;
@@ -1044,15 +1624,17 @@ extern "C" int inference_cuda_attn_decode_q8_set_arms(int prefetch) {
 #endif
 
 #ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
-// The register count and static shared-memory bytes of the two register-V kernels: the
+// The register count and static shared-memory bytes of the D=256 register-V/peak kernels: the
 // fixture asserts they are DIFFERENT kernels before comparing their outputs.
 extern "C" int inference_cuda_attn_decode_q8_arm_attrs(int prefetch, int *regs, int *smem) {
-    if (regs == nullptr || smem == nullptr || (prefetch != 0 && prefetch != 1)) {
+    if (regs == nullptr || smem == nullptr || prefetch < 0 || prefetch > 2) {
         return INFERENCE_CUDA_INVALID_ARGUMENT;
     }
-    const void *kernel = prefetch
-                             ? reinterpret_cast<const void *>(attn_q8_register_v_prefetch_k<256>)
-                             : reinterpret_cast<const void *>(attn_q8_register_v_part_k<256>);
+    const void *kernel =
+        prefetch == 2 ? reinterpret_cast<const void *>(attn_q8_peak_d256_part_k<256>)
+        : prefetch == 1
+            ? reinterpret_cast<const void *>(attn_q8_register_v_prefetch_k<256>)
+            : reinterpret_cast<const void *>(attn_q8_register_v_part_k<256>);
     cudaFuncAttributes attr{};
     const cudaError_t err = cudaFuncGetAttributes(&attr, kernel);
     if (err != cudaSuccess) {
@@ -1066,7 +1648,7 @@ extern "C" int inference_cuda_attn_decode_q8_arm_attrs(int prefetch, int *regs, 
     return 0;
 }
 
-// Which kernel the last register-V launch dispatched (0 none, 1 legacy, 2 prefetch).
+// Which kernel the last register-V launch dispatched (0 none, 1 legacy, 2 prefetch, 3 peak).
 extern "C" int inference_cuda_attn_decode_q8_dispatched() {
     return g_dispatched.load(std::memory_order_relaxed);
 }

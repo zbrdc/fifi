@@ -56,6 +56,7 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `Q36_CUDA_STATE_ONLY_PREFIX` | on | Any value other than `1` turns off the GPU copy of the newest prefix and keeps pinned host copies. |
 | `Q36_CUDA_MIN_FREE_MIB` | admission default | Free-after-load floor (MiB) shared by qualification and server startup. |
 | `INFERENCE_CUDA_KV8_ATTN_V_PREFETCH` | `1` | Batched register-V KV8 decode attention kernel (head dim 256, bitwise equal to legacy); set `0` to restore the legacy kernel. |
+| `INFERENCE_CUDA_KV8_ATTN_PEAK` | `1` | Disjoint-register key-parallel `uint2` KV8 decode attention kernel (head dim 256, 100% FP32); set `0` to fall back to the bitwise-equal prefetch kernel. Read once per process. |
 | `FIFI_GDN_CONV_PREFILL` | on (`32`) | Default on (`32` rows/thread) for DeltaNet chunks >= 64 rows: multi-block causal-conv kernel (`1`, `16`, `32`, or `64`). Set `0` to fall back to `conv_silu_k`. Read once per process. |
 | `FIFI_GDN_SCAN_CHUNK` | on (`sm_80+`) | Default on for DeltaNet chunks >= 64 rows on `sm_80+` built architectures: chunk-parallel WY tensor-core scan (`gdn_scan_chunk_k`). Set `0`, `off`, or `false` to fall back to sequential scan. Read once per process. |
 | `FIFI_GDN_SCAN_COLS` | off | `8`, `16`, or `32`: value columns per block for DeltaNet prefill scans >= 64 rows. |

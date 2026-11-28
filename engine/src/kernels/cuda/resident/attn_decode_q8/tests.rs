@@ -2431,8 +2431,9 @@ fn attn_decode_q8_bench_256k() {
 
     let (leg_regs, leg_smem) = attn_decode_q8_arm_attrs(0).expect("legacy attrs");
     let (pre_regs, pre_smem) = attn_decode_q8_arm_attrs(1).expect("prefetch attrs");
+    let (pk_regs, pk_smem) = attn_decode_q8_arm_attrs(2).expect("peak attrs");
     eprintln!(
-        "KV8_256K_ATTRS legacy=({leg_regs}r, {leg_smem}B) prefetch=({pre_regs}r, {pre_smem}B)"
+        "KV8_256K_ATTRS legacy=({leg_regs}r, {leg_smem}B) prefetch=({pre_regs}r, {pre_smem}B) peak=({pk_regs}r, {pk_smem}B)"
     );
 
     let ctx = CudaContext::new().expect("cuda context");
@@ -2511,11 +2512,12 @@ fn attn_decode_q8_bench_256k() {
         let kv_dev = ctx.upload(&(kv_len as i32).to_le_bytes()).expect("kv_len");
         let bytes = (2 * KV * kv_len * (D + GROUPS * 2)) as f64;
         let mut base_med = 0.0_f64;
-        for &splits in &[64usize, 82, 96, 123, 128] {
-            // Parity check at 256K
-            if kv_len == 262_144 && (splits == 64 || splits == 128) {
+        for &splits in &[64usize, 82] {
+            // Parity check at 256K: arm0 vs arm1 bitwise equal; arm2 vs arm0 within E3.
+            if kv_len == 262_144 {
                 let mut a_bytes = vec![0u8; HEADS * D * 4];
                 let mut b_bytes = vec![0u8; HEADS * D * 4];
+                let mut c_bytes = vec![0u8; HEADS * D * 4];
                 run_once(&kv_dev, splits, 0);
                 stream.synchronize().expect("sync 0");
                 ctx.download(&out, &mut a_bytes).expect("dl 0");
@@ -2526,8 +2528,35 @@ fn attn_decode_q8_bench_256k() {
                     a_bytes, b_bytes,
                     "256K arm0 vs arm1 bitwise mismatch at splits={splits}"
                 );
+                run_once(&kv_dev, splits, 2);
+                stream.synchronize().expect("sync 2");
+                ctx.download(&out, &mut c_bytes).expect("dl 2");
+                let a_f = testkit::floats(&a_bytes);
+                let c_f = testkit::floats(&c_bytes);
+                let mut max_abs = 0.0_f64;
+                let mut max_rel = 0.0_f64;
+                for h in 0..HEADS {
+                    let row_a = &a_f[h * D..(h + 1) * D];
+                    let row_c = &c_f[h * D..(h + 1) * D];
+                    let denom = row_a
+                        .iter()
+                        .fold(1.0_f64, |m, &v| m.max(f64::from(v).abs()));
+                    for (&va, &vc) in row_a.iter().zip(row_c) {
+                        assert!(vc.is_finite(), "256K peak output non-finite");
+                        let d = (f64::from(vc) - f64::from(va)).abs();
+                        max_abs = max_abs.max(d);
+                        max_rel = max_rel.max(d / denom);
+                    }
+                }
+                eprintln!(
+                    "KV8_256K_PARITY splits={splits:3} peak_vs_legacy max_abs={max_abs:.2e} max_rel={max_rel:.2e}"
+                );
+                assert!(
+                    max_rel <= E3,
+                    "256K peak vs legacy rel error {max_rel:e} > E3 ({E3:e})"
+                );
             }
-            for &(arm, name) in &[(0, "legacy  "), (1, "prefetch")] {
+            for &(arm, name) in &[(0, "legacy  "), (1, "prefetch"), (2, "peak    ")] {
                 for _ in 0..4 {
                     run_once(&kv_dev, splits, arm);
                 }
@@ -2555,4 +2584,116 @@ fn attn_decode_q8_bench_256k() {
             }
         }
     }
+}
+
+/// Verifies the D=256 peak key-parallel kernel runs on the default path and matches the f64
+/// reference within E3 across edge-case lengths (1, 63, 64, 65, 1024, 1025, 3200), batches
+/// (m=1..16), rings, windows, and gated/ungated projections.
+#[cfg(feature = "cuda-arms-qualification")]
+#[test]
+fn attn_decode_q8_peak_d256_matches_f64_across_edge_cases() {
+    use crate::kernels::cuda::native::resident::attn_decode_q8::{
+        attn_decode_q8_arm_attrs, attn_decode_q8_dispatched, attn_decode_q8_kernel_identity,
+        attn_decode_q8_kernel_identity_reset, attn_decode_q8_set_arms,
+    };
+    if !testkit::device_present("attn_decode_q8_peak_d256_matches_f64_across_edge_cases") {
+        return;
+    }
+    let (pk_regs, pk_smem) = attn_decode_q8_arm_attrs(2).expect("peak attrs");
+    let (pre_regs, pre_smem) = attn_decode_q8_arm_attrs(1).expect("prefetch attrs");
+    assert!(
+        pk_smem > pre_smem,
+        "peak smem ({pk_smem}) must exceed prefetch smem ({pre_smem}); regs=({pk_regs}, {pre_regs})"
+    );
+
+    let specs = vec![
+        Spec::qwen(1, 1),
+        Spec::qwen(1, 63),
+        Spec::qwen(1, 64),
+        Spec::qwen(1, 65),
+        Spec::qwen(1, 1024),
+        Spec::qwen(1, 1025),
+        Spec {
+            split: AttnSplit {
+                max_splits: 1,
+                min_keys: 64,
+            },
+            ..Spec::qwen(1, 3200)
+        },
+        Spec {
+            split: AttnSplit {
+                max_splits: 82,
+                min_keys: 64,
+            },
+            ..Spec::qwen(1, 3200)
+        },
+        Spec {
+            gate: false,
+            ..Spec::qwen(1, 1025)
+        },
+        Spec::qwen(4, 1025),
+        Spec::qwen(16, 1025),
+        Spec {
+            m: 1,
+            kv_len: 1025,
+            ..Spec::other(256, 256, 0, 1200, true)
+        },
+        Spec {
+            m: 3,
+            kv_len: 1200,
+            ..Spec::other(256, 256, 271, 271, true)
+        },
+    ];
+
+    struct ArmRestore;
+    impl Drop for ArmRestore {
+        fn drop(&mut self) {
+            let _ = attn_decode_q8_set_arms(-1);
+        }
+    }
+
+    let phase = || -> Result<Vec<(RunOutcome, i32, i32)>, EngError> {
+        let rig = Rig::new()?;
+        let _restore = ArmRestore;
+        attn_decode_q8_set_arms(-1).map_err(|code| EngError::Backend {
+            operation: "attn_decode_q8_set_arms",
+            message: format!("code {code}"),
+        })?;
+        let mut results = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            attn_decode_q8_kernel_identity_reset().map_err(|code| EngError::Backend {
+                operation: "attn_decode_q8_kernel_identity_reset",
+                message: format!("code {code}"),
+            })?;
+            let outcome = run_all(&rig, spec)?;
+            let tag = attn_decode_q8_dispatched();
+            let ran = attn_decode_q8_kernel_identity().map_err(|code| EngError::Backend {
+                operation: "attn_decode_q8_kernel_identity",
+                message: format!("code {code}"),
+            })?;
+            results.push((outcome, tag, ran));
+        }
+        Ok(results)
+    };
+
+    let results = phase().expect("peak edge-case device phase");
+    let mut worst = 0.0_f64;
+    for (outcome, tag, ran) in &results {
+        assert_eq!(
+            *tag, 3,
+            "{}: default dispatch must select peak (3)",
+            outcome.label
+        );
+        assert_eq!(
+            *ran, 3,
+            "{}: device identity must be peak (3)",
+            outcome.label
+        );
+        assert_case(outcome);
+        worst = worst.max(outcome.error);
+    }
+    println!(
+        "peak_d256_edge_cases: worst_f64_rel_err={worst:e} ({} cases)",
+        results.len()
+    );
 }

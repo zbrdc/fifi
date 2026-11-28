@@ -120,7 +120,7 @@ pub(in crate::kernels::cuda) fn attn_decode_q8_kernel_identity_reset() -> Result
     if code == 0 { Ok(()) } else { Err(code) }
 }
 
-/// Which kernel last wrote its identity ON DEVICE (1 legacy, 2 prefetch): unlike the
+/// Which kernel last wrote its identity ON DEVICE (1 legacy, 2 prefetch, 3 peak): unlike the
 /// host dispatch tag, a launch that resolves to the wrong kernel cannot produce this.
 #[cfg(all(test, feature = "cuda-arms-qualification"))]
 pub(in crate::kernels::cuda) fn attn_decode_q8_kernel_identity() -> Result<i32, i32> {
@@ -164,9 +164,10 @@ pub(in crate::kernels::cuda) fn attn_decode_q8_dispatched() -> i32 {
 }
 
 /// Explicit arm control for the register-V decode attention:
-/// `prefetch` -1 follows `INFERENCE_CUDA_KV8_ATTN_V_PREFETCH` while 0/1 force the
-/// legacy/prefetch arm. A test or harness call site uses this instead of mutating the
-/// environment (edition 2024 denies `set_var` in this crate).
+/// `prefetch` -1 follows env flags (`INFERENCE_CUDA_KV8_ATTN_V_PREFETCH` and
+/// `INFERENCE_CUDA_KV8_ATTN_PEAK`) while 0/1/2 force legacy/prefetch/peak. A test or harness
+/// call site uses this instead of mutating the environment (edition 2024 denies `set_var` in
+/// this crate).
 #[cfg(all(test, feature = "cuda-arms-qualification"))]
 pub(in crate::kernels::cuda) fn attn_decode_q8_set_arms(prefetch: i32) -> Result<(), i32> {
     // Safety: writes one thread-local int; no pointers or device state involved.
