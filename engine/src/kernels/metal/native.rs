@@ -132,6 +132,7 @@ unsafe extern "C" {
         grid: *const usize,
         per_threadgroup: *const usize,
         repeats: usize,
+        threadgroup_bytes: usize,
     ) -> c_int;
     #[link_name = "inference_metal_command_fill"]
     fn bridge_command_fill(
@@ -337,7 +338,12 @@ pub(super) fn command_new(runtime: &RawRuntime) -> Result<RawCommand, c_int> {
 
 /// Encodes `repeats` dispatches of `kernel` back to back into the open command buffer, binds
 /// `bindings` and then `bytes` as the parameters, and ends the encoder. `grid` counts threads
-/// along each axis, `per_threadgroup` the threads of one threadgroup.
+/// along each axis, `per_threadgroup` the threads of one threadgroup, and `threadgroup_bytes`
+/// the threadgroup memory at index 0 for every dispatch, 0 for a kernel without it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a dispatch's parameters and its threadgroup memory"
+)]
 pub(super) fn dispatch(
     command: &RawCommand,
     kernel: &RawKernel,
@@ -346,6 +352,7 @@ pub(super) fn dispatch(
     grid: [usize; 3],
     per_threadgroup: [usize; 3],
     repeats: usize,
+    threadgroup_bytes: usize,
 ) -> Result<(), c_int> {
     let threads = product(grid);
     let group = product(per_threadgroup);
@@ -376,6 +383,7 @@ pub(super) fn dispatch(
             grid.as_ptr(),
             per_threadgroup.as_ptr(),
             repeats,
+            threadgroup_bytes,
         )
     };
     if status != 0 {
@@ -444,6 +452,7 @@ pub(super) fn run(
         grid,
         per_threadgroup,
         repeats,
+        0,
     )
     .and_then(|()| commit(&command))
     .and_then(|()| wait(&command));
@@ -524,6 +533,7 @@ mod tests {
                 GRID,
                 GROUP,
                 repeats,
+                0,
             )
         }
 

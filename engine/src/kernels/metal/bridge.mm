@@ -298,11 +298,13 @@ int inference_metal_command_new(void *runtime, void **out) noexcept {
 }
 
 // One dispatch ends its own compute encoder, so a blit encoder can go between any two. A
-// command buffer takes no dispatch after its commit.
+// command buffer takes no dispatch after its commit. `threadgroup_bytes` is the threadgroup
+// memory of index 0 for every dispatch, 0 for a kernel without it.
 int inference_metal_command_dispatch(void *held, void *kernel, void *const *buffers,
                                      const size_t *offsets, size_t count, const void *bytes,
                                      size_t bytes_len, const size_t *grid,
-                                     const size_t *per_threadgroup, size_t repeats) noexcept {
+                                     const size_t *per_threadgroup, size_t repeats,
+                                     size_t threadgroup_bytes) noexcept {
     return guarded("command_dispatch", [&]() -> int {
         id<MTLCommandBuffer> command = (__bridge id<MTLCommandBuffer>)held;
         id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)kernel;
@@ -316,6 +318,9 @@ int inference_metal_command_dispatch(void *held, void *kernel, void *const *buff
         if (group > static_cast<size_t>(pipeline.maxTotalThreadsPerThreadgroup)) {
             return kStatusInvalid;
         }
+        if (threadgroup_bytes > static_cast<size_t>(pipeline.device.maxThreadgroupMemoryLength)) {
+            return kStatusInvalid;
+        }
         for (size_t i = 0; i < count; ++i) {
             if (buffers[i] == nullptr || offsets[i] % 4 != 0) {
                 return kStatusInvalid;
@@ -327,6 +332,11 @@ int inference_metal_command_dispatch(void *held, void *kernel, void *const *buff
         }
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         [encoder setComputePipelineState:pipeline];
+        // Metal gives a kernel no threadgroup memory unless its length is set: a dispatch
+        // without it runs and reads zeros.
+        if (threadgroup_bytes > 0) {
+            [encoder setThreadgroupMemoryLength:threadgroup_bytes atIndex:0];
+        }
         for (size_t i = 0; i < count; ++i) {
             [encoder setBuffer:(__bridge id<MTLBuffer>)buffers[i] offset:offsets[i] atIndex:i];
         }

@@ -66,7 +66,8 @@ impl Frame {
 
     /// Encodes `repeats` dispatches of `kernel` back to back into the open command buffer,
     /// and commits that buffer when it is full. `bytes` are the kernel's parameters, bound
-    /// after `bindings`.
+    /// after `bindings`. A kernel with threadgroup memory goes through
+    /// [`Self::encode_with_threadgroup`].
     pub(super) fn encode(
         &mut self,
         kernel: &RawKernel,
@@ -75,6 +76,26 @@ impl Frame {
         grid: Grid,
         per_threadgroup: Grid,
         repeats: usize,
+    ) -> Result<(), EngError> {
+        self.encode_with_threadgroup(kernel, bindings, bytes, grid, per_threadgroup, repeats, 0)
+    }
+
+    /// [`Self::encode`] with `threadgroup_bytes` of threadgroup memory at index 0 for every
+    /// dispatch. Metal gives a kernel none unless it is set: a dispatch without it runs and
+    /// reads zeros. The bridge refuses a length above the device's maximum.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a dispatch's parameters and its threadgroup memory"
+    )]
+    pub(super) fn encode_with_threadgroup(
+        &mut self,
+        kernel: &RawKernel,
+        bindings: &[Binding],
+        bytes: &[u8],
+        grid: Grid,
+        per_threadgroup: Grid,
+        repeats: usize,
+        threadgroup_bytes: usize,
     ) -> Result<(), EngError> {
         ensure_usable(&TERMINAL)?;
         let _guard = DispatchGuard::enter(&TERMINAL);
@@ -88,6 +109,7 @@ impl Frame {
                 grid,
                 per_threadgroup,
                 repeats,
+                threadgroup_bytes,
             )
             .map_err(launch_failure)?;
         }
@@ -159,7 +181,8 @@ impl Frame {
 
     /// Encodes one dispatch of `kernel` with the context's non-finite weight flag bound after
     /// `bindings`. The flag is cleared before the frame's first such dispatch and read in
-    /// [`Self::drain`]; one frame of a context carries it at a time.
+    /// [`Self::drain`]; one frame of a context carries it at a time. A kernel with
+    /// threadgroup memory goes through [`Self::encode_flagged_with_threadgroup`].
     pub(super) fn encode_flagged(
         &mut self,
         kernel: &RawKernel,
@@ -167,6 +190,19 @@ impl Frame {
         bytes: &[u8],
         grid: Grid,
         per_threadgroup: Grid,
+    ) -> Result<(), EngError> {
+        self.encode_flagged_with_threadgroup(kernel, bindings, bytes, grid, per_threadgroup, 0)
+    }
+
+    /// [`Self::encode_flagged`] with `threadgroup_bytes` of threadgroup memory at index 0.
+    pub(super) fn encode_flagged_with_threadgroup(
+        &mut self,
+        kernel: &RawKernel,
+        bindings: &[Binding],
+        bytes: &[u8],
+        grid: Grid,
+        per_threadgroup: Grid,
+        threadgroup_bytes: usize,
     ) -> Result<(), EngError> {
         if !self.flagged {
             self.shared.frame_takes_flag(self.id)?;
@@ -178,7 +214,15 @@ impl Frame {
             offset: 0,
         };
         let bound: Vec<Binding> = bindings.iter().copied().chain([flag]).collect();
-        self.encode(kernel, &bound, bytes, grid, per_threadgroup, 1)
+        self.encode_with_threadgroup(
+            kernel,
+            &bound,
+            bytes,
+            grid,
+            per_threadgroup,
+            1,
+            threadgroup_bytes,
+        )
     }
 
     /// Commits the open command buffer, then waits for every command buffer of the frame: their
