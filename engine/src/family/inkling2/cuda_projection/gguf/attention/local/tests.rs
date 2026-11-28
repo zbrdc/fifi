@@ -34,6 +34,7 @@ fn local_decode_updates_raw_and_processed_rows_and_refuses_stale_cursor() {
         }],
         tables: vec![0; table_bytes],
         scratch_bytes: 4096,
+        split_bytes: 0,
         local_workspace: Some(workspace(shape, None, hidden)),
         projected_rows: None,
     }

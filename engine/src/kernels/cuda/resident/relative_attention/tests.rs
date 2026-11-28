@@ -745,3 +745,301 @@ fn compact_kv_rings_match_fp64_reference_in_decode_and_tile() {
         }
     }
 }
+
+#[test]
+fn split_k_matches_single_block_across_formats_and_ring_wrap() {
+    if !device_present("split-k relative attention") {
+        return;
+    }
+    let shape = RelativeAttentionShape {
+        query_heads: 16,
+        kv_heads: 2,
+        relative_dims: 16,
+        relative_extent: 1024,
+        capacity: 1536,
+    };
+    assert_eq!(decode_splits(shape), 32);
+    assert_eq!(
+        decode_splits(RelativeAttentionShape {
+            capacity: 262_144,
+            ..shape
+        }),
+        64
+    );
+    assert_eq!(
+        decode_splits(RelativeAttentionShape {
+            capacity: SPLIT_MIN_COUNT,
+            ..shape
+        }),
+        1
+    );
+    let q_words = shape.query_heads * HEAD_DIM;
+    let kv_words = shape.kv_heads * HEAD_DIM;
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    let q_buf = upload_f32(&ctx, &pattern(q_words, 11));
+    let k_cur = upload_f32(&ctx, &pattern(kv_words, 12));
+    let v_cur = upload_f32(&ctx, &pattern(kv_words, 13));
+    let rel_buf = upload_f32(&ctx, &pattern(shape.query_heads * shape.relative_dims, 14));
+    let table_buf = upload_f32(
+        &ctx,
+        &pattern(shape.relative_dims * shape.relative_extent, 15),
+    );
+    let sinks_buf = upload_f32(
+        &ctx,
+        &pattern(shape.query_heads, 16)
+            .into_iter()
+            .map(|x| x * 6.0)
+            .collect::<Vec<_>>(),
+    );
+    let gates_buf = upload_f32(
+        &ctx,
+        &pattern(q_words, 17)
+            .into_iter()
+            .map(|x| x * 3.0)
+            .collect::<Vec<_>>(),
+    );
+    let total_rows = 1700usize;
+    let ring_keys: Vec<Vec<f32>> = (0..total_rows)
+        .map(|p| pattern(kv_words, 100 + p * 2))
+        .collect();
+    let ring_vals: Vec<Vec<f32>> = (0..total_rows)
+        .map(|p| pattern(kv_words, 101 + p * 2))
+        .collect();
+    fn whole(b: &DeviceBuffer) -> DeviceRange<'_> {
+        b.range(0, b.bytes()).unwrap()
+    }
+    fn make_call<'a>(
+        shape: RelativeAttentionShape,
+        kv_format: RelativeKvFormat,
+        common: [&'a DeviceBuffer; 8],
+        dst: [&'a DeviceBuffer; 4],
+    ) -> RelativeAttentionCall<'a> {
+        let [q, k, v, rel, table, sinks, gates, pos] = common;
+        let [k_c, v_c, out, st] = dst;
+        RelativeAttentionCall {
+            shape,
+            kv_format,
+            q: whole(q),
+            k: whole(k),
+            v: whole(v),
+            relative: whole(rel),
+            table: whole(table),
+            sinks: whole(sinks),
+            gates: whole(gates),
+            k_cache: whole(k_c),
+            v_cache: whole(v_c),
+            out: whole(out),
+            pos: whole(pos),
+            status: whole(st),
+        }
+    }
+
+    for fmt in [
+        RelativeKvFormat::F32,
+        RelativeKvFormat::F16,
+        RelativeKvFormat::Int8,
+    ] {
+        let row_bytes = fmt.row_bytes(shape.kv_heads);
+        let cache_bytes = shape.capacity * row_bytes;
+        let mut init_k = vec![0u8; cache_bytes];
+        let mut init_v = vec![0u8; cache_bytes];
+        for p in 0..total_rows {
+            let at = (p % shape.capacity) * row_bytes;
+            let mut enc_k = Vec::with_capacity(row_bytes);
+            let mut enc_v = Vec::with_capacity(row_bytes);
+            fmt.encode_row(&ring_keys[p], &mut enc_k);
+            fmt.encode_row(&ring_vals[p], &mut enc_v);
+            init_k[at..at + row_bytes].copy_from_slice(&enc_k);
+            init_v[at..at + row_bytes].copy_from_slice(&enc_v);
+        }
+        let k_ref = ctx.upload(&init_k).unwrap();
+        let v_ref = ctx.upload(&init_v).unwrap();
+        let k_sp = ctx.upload(&init_k).unwrap();
+        let v_sp = ctx.upload(&init_v).unwrap();
+        let out_ref = upload_filled(&ctx, 0xff, q_words * 4);
+        let out_sp = upload_filled(&ctx, 0xee, q_words * 4);
+        let status_ref = upload_filled(&ctx, 0, 4);
+        let status_sp = upload_filled(&ctx, 0, 4);
+        let pos_buf = upload_filled(&ctx, 0, 4);
+        let splits = decode_splits(shape);
+        let scratch = upload_filled(
+            &ctx,
+            0x7f,
+            split_scratch_bytes(shape.query_heads, splits).unwrap(),
+        );
+        let common = [
+            &q_buf, &k_cur, &v_cur, &rel_buf, &table_buf, &sinks_buf, &gates_buf, &pos_buf,
+        ];
+        // Short (<= 1024) stays bit-identical; long (> 1024 and wrapped) matches within 1e-5.
+        for (pos, exact) in [(15usize, true), (1023, true), (1024, false), (1699, false)] {
+            pos_buf
+                .write_at(&stream, 0, &(pos as i32).to_le_bytes())
+                .unwrap();
+            status_ref.write_at(&stream, 0, &[0; 4]).unwrap();
+            status_sp.write_at(&stream, 0, &[0; 4]).unwrap();
+            ctx.relative_attention(
+                &stream,
+                make_call(shape, fmt, common, [&k_ref, &v_ref, &out_ref, &status_ref]),
+            )
+            .unwrap();
+            ctx.relative_attention_split(
+                &stream,
+                make_call(shape, fmt, common, [&k_sp, &v_sp, &out_sp, &status_sp]),
+                whole(&scratch),
+                splits,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(read_bytes(&ctx, &status_ref, 4), [0; 4]);
+            assert_eq!(read_bytes(&ctx, &status_sp, 4), [0; 4]);
+            let want_bytes = read_bytes(&ctx, &out_ref, q_words * 4);
+            let got_bytes = read_bytes(&ctx, &out_sp, q_words * 4);
+            if exact {
+                assert_eq!(
+                    got_bytes, want_bytes,
+                    "{fmt:?} pos {pos} must stay bit-exact"
+                );
+            } else {
+                let want = floats(&want_bytes);
+                let got = floats(&got_bytes);
+                let worst = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    worst <= 1e-5,
+                    "{fmt:?} split-k pos {pos}: worst {worst:e} > 1e-5"
+                );
+            }
+            let slot_at = (pos % shape.capacity) * row_bytes;
+            let mut ref_cell = vec![0u8; row_bytes];
+            let mut sp_cell = vec![0u8; row_bytes];
+            k_ref.read_at(&stream, slot_at, &mut ref_cell).unwrap();
+            k_sp.read_at(&stream, slot_at, &mut sp_cell).unwrap();
+            assert_eq!(sp_cell, ref_cell, "{fmt:?} pos {pos} K cell");
+            v_ref.read_at(&stream, slot_at, &mut ref_cell).unwrap();
+            v_sp.read_at(&stream, slot_at, &mut sp_cell).unwrap();
+            assert_eq!(sp_cell, ref_cell, "{fmt:?} pos {pos} V cell");
+        }
+        // Invalid split count is refused before launch.
+        assert!(
+            ctx.relative_attention_split(
+                &stream,
+                make_call(shape, fmt, common, [&k_sp, &v_sp, &out_sp, &status_sp]),
+                whole(&scratch),
+                1,
+            )
+            .is_err()
+        );
+        // Trailing inactive splits (splits = 64 at pos = 1024 -> active = 61 < 64).
+        let scratch64 = upload_filled(
+            &ctx,
+            0x7f,
+            split_scratch_bytes(shape.query_heads, MAX_SPLITS).unwrap(),
+        );
+        pos_buf
+            .write_at(&stream, 0, &(1024i32).to_le_bytes())
+            .unwrap();
+        status_ref.write_at(&stream, 0, &[0; 4]).unwrap();
+        status_sp.write_at(&stream, 0, &[0; 4]).unwrap();
+        ctx.relative_attention(
+            &stream,
+            make_call(shape, fmt, common, [&k_ref, &v_ref, &out_ref, &status_ref]),
+        )
+        .unwrap();
+        ctx.relative_attention_split(
+            &stream,
+            make_call(shape, fmt, common, [&k_sp, &v_sp, &out_sp, &status_sp]),
+            whole(&scratch64),
+            MAX_SPLITS,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(read_bytes(&ctx, &status_sp, 4), [0; 4]);
+        let want64 = floats(&read_bytes(&ctx, &out_ref, q_words * 4));
+        let got64 = floats(&read_bytes(&ctx, &out_sp, q_words * 4));
+        let worst64 = got64
+            .iter()
+            .zip(&want64)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst64 <= 1e-5,
+            "{fmt:?} splits=64 pos 1024: worst {worst64:e} > 1e-5"
+        );
+        // Graph replay crossing the 1024 split-K threshold and bad-position guard.
+        let pins = [
+            &q_buf, &k_cur, &v_cur, &rel_buf, &table_buf, &sinks_buf, &gates_buf, &k_sp, &v_sp,
+            &out_sp, &pos_buf, &status_sp, &scratch,
+        ];
+        let (graph, ()) = ctx
+            .capture(
+                &stream,
+                CapturePlan {
+                    pins: &pins,
+                    holds: Vec::new(),
+                },
+                || {
+                    ctx.relative_attention_split(
+                        &stream,
+                        RelativeAttentionCall {
+                            shape,
+                            kv_format: fmt,
+                            q: whole(&q_buf),
+                            k: whole(&k_cur),
+                            v: whole(&v_cur),
+                            relative: whole(&rel_buf),
+                            table: whole(&table_buf),
+                            sinks: whole(&sinks_buf),
+                            gates: whole(&gates_buf),
+                            k_cache: whole(&k_sp),
+                            v_cache: whole(&v_sp),
+                            out: whole(&out_sp),
+                            pos: whole(&pos_buf),
+                            status: whole(&status_sp),
+                        },
+                        whole(&scratch),
+                        splits,
+                    )
+                },
+            )
+            .unwrap();
+        for pos in [500i32, 1400, -1] {
+            pos_buf.write_at(&stream, 0, &pos.to_le_bytes()).unwrap();
+            status_ref.write_at(&stream, 0, &[0; 4]).unwrap();
+            status_sp.write_at(&stream, 0, &[0; 4]).unwrap();
+            if pos >= 0 {
+                ctx.relative_attention(
+                    &stream,
+                    make_call(shape, fmt, common, [&k_ref, &v_ref, &out_ref, &status_ref]),
+                )
+                .unwrap();
+            }
+            graph.launch(&stream).unwrap();
+            stream.synchronize().unwrap();
+            let st = i32::from_le_bytes(read_bytes(&ctx, &status_sp, 4).try_into().unwrap());
+            if pos < 0 {
+                assert_ne!(st & STATUS_INVALID_STEP_STATE, 0, "{fmt:?} bad pos");
+            } else {
+                assert_eq!(st, 0, "{fmt:?} graph replay pos {pos}");
+                let want_bytes = read_bytes(&ctx, &out_ref, q_words * 4);
+                let got_bytes = read_bytes(&ctx, &out_sp, q_words * 4);
+                if pos < SPLIT_MIN_COUNT as i32 {
+                    assert_eq!(got_bytes, want_bytes, "{fmt:?} replay pos {pos}");
+                } else {
+                    let worst = floats(&got_bytes)
+                        .iter()
+                        .zip(floats(&want_bytes))
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        worst <= 1e-5,
+                        "{fmt:?} replay pos {pos}: worst {worst:e} > 1e-5"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -228,6 +228,7 @@ fn attention(context: &CudaContext, g: Geometry) -> ResidentAttention {
         }],
         tables: vec![0; table_bytes],
         scratch_bytes,
+        split_bytes: 0,
         local_workspace: Some(workspace(shape, Some(g.hidden), g.hidden)),
         projected_rows: Some(g.hidden),
     }

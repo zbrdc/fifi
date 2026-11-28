@@ -10,7 +10,8 @@ use std::mem::{offset_of, size_of};
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 use crate::kernels::cuda::resident::relative_attention::{
-    LogScale, RANGES, RelativeAttentionShape, RelativeAttentionTile, RelativeKvFormat, WRITTEN,
+    LogScale, MAX_SPLITS, RANGES, RelativeAttentionShape, RelativeAttentionTile, RelativeKvFormat,
+    WRITTEN, split_scratch_bytes,
 };
 
 #[repr(C)]
@@ -34,6 +35,14 @@ const _: () = assert!(
 unsafe extern "C" {
     #[link_name = "inference_cuda_relative_attention_launch"]
     fn raw_launch(args: *const Args, stream: *mut c_void, stage: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_relative_attention_split_launch"]
+    fn raw_split_launch(
+        args: *const Args,
+        split_scratch: *mut c_void,
+        splits: c_int,
+        stream: *mut c_void,
+        stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_relative_attention_tile_launch"]
     fn raw_tile_launch(
         args: *const Args,
@@ -135,10 +144,9 @@ pub(in crate::kernels::cuda) struct RelativeAttentionRaw<'a> {
     pub(in crate::kernels::cuda) tile: Option<RelativeAttentionTile>,
 }
 
-pub(in crate::kernels::cuda) fn relative_attention_launch(
-    stream: &RawStream,
-    call: &RelativeAttentionRaw<'_>,
-) -> Result<(), DeviceFailure> {
+fn build_args<'a>(
+    call: &RelativeAttentionRaw<'a>,
+) -> Result<(Args, [Span<'a>; RANGES]), DeviceFailure> {
     let bytes = match call.tile {
         Some(tile) => tile.region_bytes_for(call.shape, call.kv_format),
         None => call.shape.region_bytes_for(call.kv_format),
@@ -163,6 +171,14 @@ pub(in crate::kernels::cuda) fn relative_attention_launch(
         capacity: shape.capacity as c_int,
         kv_format: call.kv_format as c_int,
     };
+    Ok((args, spans))
+}
+
+pub(in crate::kernels::cuda) fn relative_attention_launch(
+    stream: &RawStream,
+    call: &RelativeAttentionRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let (args, _) = build_args(call)?;
     let mut stage = STAGE_NONE;
     // SAFETY: region_bytes bounded the geometry, interval and strides. The checks
     // above prove all touched ranges are aligned and in bounds, with writes disjoint
@@ -181,6 +197,39 @@ pub(in crate::kernels::cuda) fn relative_attention_launch(
             ),
             None => raw_launch(&args, stream.as_ptr(), &mut stage),
         }
+    };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn relative_attention_split_launch(
+    stream: &RawStream,
+    call: &RelativeAttentionRaw<'_>,
+    split_scratch: RawRange<'_>,
+    splits: usize,
+) -> Result<(), DeviceFailure> {
+    if call.tile.is_some() || !(2..=MAX_SPLITS).contains(&splits) {
+        return Err(invalid_argument());
+    }
+    let need = split_scratch_bytes(call.shape.query_heads, splits).ok_or_else(invalid_argument)?;
+    let (args, spans) = build_args(call)?;
+    if split_scratch.bytes() < need || !split_scratch.offset().is_multiple_of(4) {
+        return Err(invalid_argument());
+    }
+    let scratch_span = Span::of(&split_scratch, need);
+    if spans.iter().any(|other| !scratch_span.apart(other)) {
+        return Err(invalid_argument());
+    }
+    let mut stage = STAGE_NONE;
+    // SAFETY: build_args validated all 12 call ranges; split_scratch is aligned,
+    // sized for `query_heads * splits * (2 + HEAD_DIM)` f32s, and disjoint from every call range.
+    let status = unsafe {
+        raw_split_launch(
+            &args,
+            split_scratch.address(),
+            splits as c_int,
+            stream.as_ptr(),
+            &mut stage,
+        )
     };
     checked(status, stage)
 }

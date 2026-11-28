@@ -728,7 +728,7 @@ impl ResidentAttention {
             stream,
             relative::AttendRow {
                 rows: relative::Scored::from_order([q, k, v, relative, sinks, gates]),
-                rings: visit.rings(&self.arena)?,
+                rings: visit.rings(&self.arena, self.split)?,
                 output: relative::Output {
                     weight: projection.weight,
                     dtype: projection.dtype,

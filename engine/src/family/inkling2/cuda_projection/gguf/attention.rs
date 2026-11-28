@@ -21,6 +21,7 @@ use crate::{
             dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape},
             relative_attention::{
                 HEAD_DIM, RelativeAttentionCall, RelativeAttentionShape, RelativeKvFormat,
+                decode_splits, split_scratch_bytes,
             },
             step_params::POS_MAX,
         },
@@ -58,13 +59,20 @@ impl Visit {
     fn rings(
         self,
         arena: &DeviceBuffer,
+        split_span: Option<(usize, usize)>,
     ) -> Result<crate::family::step::attend::relative::Rings<'_>, EngError> {
+        let splits = decode_splits(self.shape);
+        let split = match (splits > 1, split_span) {
+            (true, Some((at, bytes))) => Some((arena.range(at, bytes)?, splits)),
+            _ => None,
+        };
         Ok(crate::family::step::attend::relative::Rings {
             shape: self.shape,
             kv_format: self.kv_format,
             table: arena.range(self.table_at, self.table_bytes)?,
             k: arena.range(self.cache_at, self.cache_bytes)?,
             v: arena.range(self.cache_at + self.cache_bytes, self.cache_bytes)?,
+            split,
         })
     }
 }
@@ -93,6 +101,7 @@ pub(in crate::family::inkling2) struct Plan {
     visits: Vec<Visit>,
     tables: Vec<u8>,
     scratch_bytes: usize,
+    split_bytes: usize,
     local_workspace: Option<(usize, usize)>,
     projected_rows: Option<usize>,
 }
@@ -122,6 +131,7 @@ pub(in crate::family::inkling2) struct ResidentAttention {
     visits: Vec<Visit>,
     arena: DeviceBuffer,
     scratch_at: usize,
+    split: Option<(usize, usize)>,
     local_workspace: Option<(usize, usize)>,
     projected_rows: Option<usize>,
     align_projected_input: bool,
@@ -173,6 +183,7 @@ impl Plan {
         let mut visits = Vec::new();
         let mut cache_at = tables.len();
         let mut scratch_bytes = 0;
+        let mut split_bytes = 0;
         for visit in spec.visits() {
             let Some(shape) = shape(spec, config, visit) else {
                 return Ok(None);
@@ -196,6 +207,13 @@ impl Plan {
             else {
                 return Ok(None);
             };
+            let splits = decode_splits(shape);
+            if splits > 1 {
+                split_bytes = split_bytes.max(
+                    split_scratch_bytes(shape.query_heads, splits)
+                        .ok_or_else(|| bad("CUDA relative attention split scratch overflows"))?,
+                );
+            }
             scratch_bytes =
                 scratch_bytes.max(q + k + v + relative + sinks + gates + pos + status + out);
             if local_enabled && visit.attention == Attention::Local {
@@ -225,6 +243,7 @@ impl Plan {
             visits,
             tables,
             scratch_bytes,
+            split_bytes,
             local_workspace,
             projected_rows,
         }))
@@ -246,10 +265,17 @@ impl Plan {
                 .and_then(|at| at.checked_add(cache_bytes))
                 .ok_or_else(|| bad("CUDA relative attention cache overflows"))?;
         }
-        cache_at
+        let end = cache_at
             .checked_add(self.scratch_bytes)
             .and_then(|n| n.checked_add(if align_projected_input { 12 } else { 0 }))
-            .ok_or_else(|| bad("CUDA relative attention arena overflows"))
+            .ok_or_else(|| bad("CUDA relative attention arena overflows"))?;
+        if self.split_bytes == 0 {
+            Ok(end)
+        } else {
+            end.checked_next_multiple_of(16)
+                .and_then(|at| at.checked_add(self.split_bytes))
+                .ok_or_else(|| bad("CUDA relative attention split scratch overflows"))
+        }
     }
 
     fn apply_kv_format(&mut self, kv_format: RelativeKvFormat) -> Result<usize, EngError> {
@@ -344,10 +370,16 @@ impl Plan {
             bytes,
             chosen_format.name(),
         );
+        let split = (self.split_bytes > 0).then(|| {
+            let at = (scratch_at + self.scratch_bytes + if align_projected_input { 12 } else { 0 })
+                .next_multiple_of(16);
+            (at, self.split_bytes)
+        });
         Ok(Some(ResidentAttention {
             visits: self.visits,
             arena,
             scratch_at,
+            split,
             local_workspace: self.local_workspace,
             projected_rows: self.projected_rows,
             align_projected_input,
@@ -551,7 +583,16 @@ impl ResidentAttention {
                 0,
                 self.arena.range(self.scratch_at, input_bytes)?,
             )?;
-            context.relative_attention(&self.stream, call)?;
+            let splits = decode_splits(visit.shape);
+            match (splits > 1, self.split) {
+                (true, Some((at, bytes))) => context.relative_attention_split(
+                    &self.stream,
+                    call,
+                    self.arena.range(at, bytes)?,
+                    splits,
+                )?,
+                _ => context.relative_attention(&self.stream, call)?,
+            }
             if let Some(projection) = projection {
                 context.dense_gemv(
                     &self.stream,
@@ -913,6 +954,7 @@ mod tests {
                 cache_bytes,
             }],
             tables: vec![0; table_bytes],
+            split_bytes: 0,
             scratch_bytes: q
                 + k
                 + v

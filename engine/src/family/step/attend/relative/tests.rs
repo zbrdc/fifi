@@ -302,6 +302,7 @@ fn run_visit(
         table: table.range(0, table.bytes()).unwrap(),
         k: k_ring.range(0, ring_bytes).unwrap(),
         v: v_ring.range(0, ring_bytes).unwrap(),
+        split: None,
     };
 
     let q_buf = ctx.allocate(q * word).unwrap();

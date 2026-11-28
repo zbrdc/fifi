@@ -12,6 +12,9 @@ extern "C" {
 #define INFERENCE_CUDA_RELATIVE_KV_F32 0
 #define INFERENCE_CUDA_RELATIVE_KV_F16 1
 #define INFERENCE_CUDA_RELATIVE_KV_INT8 2
+#define INFERENCE_CUDA_RELATIVE_MAX_SPLITS 64
+#define INFERENCE_CUDA_RELATIVE_SPLIT_MIN_COUNT 1024
+#define INFERENCE_CUDA_RELATIVE_SPLIT_FLOATS (2 + 128)
 
 typedef struct inference_cuda_relative_attention_args {
     /* The first four ranges are written and must be disjoint from every
@@ -38,6 +41,14 @@ typedef struct inference_cuda_relative_attention_args {
 
 int inference_cuda_relative_attention_launch(
     const inference_cuda_relative_attention_args *args, void *stream, int *out_stage);
+
+/* Split-K decode launch: uses `split_scratch` (`query_heads * splits * 130 * 4` bytes)
+ * to parallelize long-context K/V scans across SMs, then merges partials into `out`.
+ * Positions with visible count <= INFERENCE_CUDA_RELATIVE_SPLIT_MIN_COUNT run the exact
+ * single-block path bit-for-bit. */
+int inference_cuda_relative_attention_split_launch(
+    const inference_cuda_relative_attention_args *args, float *split_scratch,
+    int splits, void *stream, int *out_stage);
 
 /* Reads one certified, immutable pre-tile ring, then commits on the same stream.
  * Output and status are packed. Initialize status before optional query prep;

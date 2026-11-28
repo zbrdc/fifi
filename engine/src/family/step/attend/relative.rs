@@ -116,7 +116,7 @@ pub(crate) fn prep_row(
 }
 
 /// The rings of one visit and its bias table (`[dims][extent]`, distance zero the current
-/// token).
+/// token), plus optional split-K decode scratch `(range, splits)` for long-context rings.
 #[derive(Clone, Copy)]
 pub(crate) struct Rings<'a> {
     pub(crate) shape: RelativeAttentionShape,
@@ -124,6 +124,7 @@ pub(crate) struct Rings<'a> {
     pub(crate) table: DeviceRange<'a>,
     pub(crate) k: DeviceRange<'a>,
     pub(crate) v: DeviceRange<'a>,
+    pub(crate) split: Option<(DeviceRange<'a>, usize)>,
 }
 
 /// The output projection of the attended row and the short convolution after it.
@@ -159,17 +160,16 @@ pub(crate) fn attend_row(
     stream: &DeviceStream,
     row: AttendRow<'_>,
 ) -> Result<(), EngError> {
-    ctx.relative_attention(
+    score_one(
+        ctx,
         stream,
-        attention_call(
-            row.rings,
-            ScoreRow {
-                rows: row.rows,
-                pos: row.pos,
-                status: row.status,
-                out: row.attended,
-            },
-        ),
+        row.rings,
+        ScoreRow {
+            rows: row.rows,
+            pos: row.pos,
+            status: row.status,
+            out: row.attended,
+        },
     )?;
     let output = row.output;
     let query_channels = row.rings.shape.query_heads * HEAD_DIM;
@@ -292,10 +292,23 @@ pub(crate) fn attend_rows(
         }
         ScoredRows::PerRow(calls) => {
             for row in calls {
-                ctx.relative_attention(stream, attention_call(rows.rings, row))?;
+                score_one(ctx, stream, rows.rings, row)?;
             }
             Ok(())
         }
+    }
+}
+
+fn score_one(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    rings: Rings<'_>,
+    row: ScoreRow<'_>,
+) -> Result<(), EngError> {
+    let call = attention_call(rings, row);
+    match rings.split {
+        Some((scratch, splits)) => ctx.relative_attention_split(stream, call, scratch, splits),
+        None => ctx.relative_attention(stream, call),
     }
 }
 

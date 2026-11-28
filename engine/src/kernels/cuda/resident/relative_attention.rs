@@ -18,10 +18,13 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::resident::relative_attention::{
-    RelativeAttentionRaw, clip_queries, relative_attention_launch,
+    RelativeAttentionRaw, clip_queries, relative_attention_launch, relative_attention_split_launch,
 };
 
 pub(crate) const HEAD_DIM: usize = 128;
+pub(crate) const MAX_SPLITS: usize = 64;
+pub(crate) const SPLIT_MIN_COUNT: usize = 1024;
+const SPLIT_FLOATS_PER_HEAD_SPLIT: usize = 2 + HEAD_DIM;
 const INT8_GROUP: usize = 32;
 const INT8_GROUPS: usize = HEAD_DIM / INT8_GROUP;
 const INT8_HEAD_BYTES: usize = HEAD_DIM + INT8_GROUPS * 2;
@@ -269,6 +272,37 @@ pub(crate) struct RelativeAttentionCall<'a> {
 pub(in crate::kernels::cuda) const WRITTEN: usize = 4;
 pub(in crate::kernels::cuda) const RANGES: usize = 12;
 
+/// Scratch bytes needed by [`CudaContext::relative_attention_split`] for `query_heads` and
+/// `splits` (`2..=MAX_SPLITS`).
+pub(crate) fn split_scratch_bytes(query_heads: usize, splits: usize) -> Option<usize> {
+    if !(1..=MAX_HEADS).contains(&query_heads) || !(2..=MAX_SPLITS).contains(&splits) {
+        return None;
+    }
+    query_heads
+        .checked_mul(splits)?
+        .checked_mul(SPLIT_FLOATS_PER_HEAD_SPLIT)?
+        .checked_mul(4)
+}
+
+/// Split-K count for long-context decode (`1` when capacity does not exceed [`SPLIT_MIN_COUNT`]).
+pub(crate) fn decode_splits(shape: RelativeAttentionShape) -> usize {
+    if shape.capacity <= SPLIT_MIN_COUNT
+        || !(1..=MAX_HEADS).contains(&shape.query_heads)
+        || shape.kv_heads == 0
+        || !shape.query_heads.is_multiple_of(shape.kv_heads)
+    {
+        return 1;
+    }
+    let group = shape.query_heads / shape.kv_heads;
+    let head_blocks = (1..=4)
+        .rev()
+        .find(|&h| group.is_multiple_of(h))
+        .unwrap_or(1);
+    let head_groups = (shape.query_heads / head_blocks).max(1);
+    let target_blocks = if shape.capacity >= 65_536 { 256 } else { 128 };
+    (target_blocks / head_groups).clamp(2, MAX_SPLITS)
+}
+
 impl RelativeAttentionShape {
     pub(crate) fn region_bytes(self) -> Option<[usize; RANGES]> {
         self.region_bytes_for(RelativeKvFormat::F32)
@@ -354,7 +388,20 @@ impl CudaContext {
         stream: &DeviceStream,
         call: RelativeAttentionCall<'_>,
     ) -> Result<(), EngError> {
-        self.relative_attention_dispatch(stream, call, None)
+        self.relative_attention_dispatch(stream, call, None, None)
+    }
+
+    /// Split-K decode launch over long-context rings: short visible positions (`<= SPLIT_MIN_COUNT`)
+    /// stay bit-for-bit identical to [`Self::relative_attention`]; longer positions parallelize the
+    /// K/V scan across `splits` blocks per head group using `split_scratch`, then merge into `out`.
+    pub(crate) fn relative_attention_split(
+        &self,
+        stream: &DeviceStream,
+        call: RelativeAttentionCall<'_>,
+        split_scratch: DeviceRange<'_>,
+        splits: usize,
+    ) -> Result<(), EngError> {
+        self.relative_attention_dispatch(stream, call, None, Some((split_scratch, splits)))
     }
 
     /// Queues all queries and then the status-guarded ring commit on one stream.
@@ -367,7 +414,7 @@ impl CudaContext {
         tile: RelativeAttentionTile,
     ) -> Result<(), EngError> {
         self.ensure_uncaptured("a relative attention query tile")?;
-        self.relative_attention_dispatch(stream, call, Some(tile))
+        self.relative_attention_dispatch(stream, call, Some(tile), None)
     }
 
     fn relative_attention_dispatch(
@@ -375,6 +422,7 @@ impl CudaContext {
         stream: &DeviceStream,
         call: RelativeAttentionCall<'_>,
         tile: Option<RelativeAttentionTile>,
+        split: Option<(DeviceRange<'_>, usize)>,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
         let bytes = match tile {
@@ -417,6 +465,20 @@ impl CudaContext {
             kv_format: call.kv_format,
             tile,
         };
+        if let Some((scratch, splits)) = split {
+            let need = split_scratch_bytes(call.shape.query_heads, splits).ok_or_else(|| {
+                EngError::BadRequest("relative attention: invalid split count".into())
+            })?;
+            require_fit("relative attention split scratch", &scratch, need, 4)?;
+            let claim = Claim::of("relative attention split scratch", &scratch, need);
+            for (j, (other, range)) in ranges.iter().enumerate() {
+                require_apart(&claim, &Claim::of(other, range, bytes[j]))?;
+            }
+            let raw_scratch = self.raw_range(&scratch)?;
+            return self.launch_on(stream, |stream| {
+                relative_attention_split_launch(stream, &raw, raw_scratch, splits)
+            });
+        }
         self.launch_on(stream, |stream| relative_attention_launch(stream, &raw))
     }
 }

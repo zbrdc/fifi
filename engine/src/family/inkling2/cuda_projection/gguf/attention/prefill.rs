@@ -990,7 +990,7 @@ impl ResidentAttention {
                     relative::ScoredRows::PerRow(calls)
                 }
             };
-            let rings = visit.rings(&self.arena)?;
+            let rings = visit.rings(&self.arena, None)?;
             relative::attend_rows(
                 context,
                 &self.stream,
