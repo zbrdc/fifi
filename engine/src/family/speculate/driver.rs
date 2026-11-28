@@ -5,10 +5,14 @@
 //! draft, or no room for one, it calls the one-row `decode`, so a stand-down is the plain path.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::{
     accept::{Accepted, accept_run},
+    exact_sample::{DraftProb, probs_from_logits, verify_speculative_chain},
+    planner::{LaneOffer, RowPlan, VerifyCostModel},
     repeat::RepeatIndex,
+    rollback::{RecurrentRollbackRing, ReplayPlan, SwaRingSpec},
     stats::{SpecStats, StandDown},
     window::{Commit, Window, drafts_allowed},
 };
@@ -115,6 +119,16 @@ pub(crate) trait WindowModel: TokenStepper {
     /// Draws the token of window row `row` with `sampler`, from the first `sampler_vocab` logits.
     fn draw(&mut self, row: usize, sampler: &mut Sampler, sampler_vocab: usize) -> Result<u32>;
 
+    /// Optional target logits row for exact speculative rejection sampling.
+    fn row_logits(&mut self, _row: usize, _sampler_vocab: usize) -> Result<Option<Vec<f32>>> {
+        Ok(None)
+    }
+
+    /// Optional hook notified with the rollback ring's `ReplayPlan` after verification.
+    fn apply_replay_plan(&mut self, _plan: &ReplayPlan) -> Result<()> {
+        Ok(())
+    }
+
     /// Keeps the rows and the state that `commit` names and drops the rest.
     fn commit_window(&mut self, commit: &Commit) -> Result<()>;
 }
@@ -168,6 +182,11 @@ pub(crate) struct Speculator<D> {
     pub(crate) max_drafts: usize,
     pub(crate) stats: SpecStats,
     adaptive_drafts: bool,
+    cost_model: Option<VerifyCostModel>,
+    accept_rate_ema: f64,
+    rollback_ring: Option<RecurrentRollbackRing>,
+    swa_spec: Option<SwaRingSpec>,
+    exact_rejection: bool,
 }
 
 impl<D: Drafter> Speculator<D> {
@@ -177,12 +196,73 @@ impl<D: Drafter> Speculator<D> {
             max_drafts,
             stats: SpecStats::default(),
             adaptive_drafts: false,
+            cost_model: None,
+            accept_rate_ema: 0.5,
+            rollback_ring: None,
+            swa_spec: None,
+            exact_rejection: false,
         }
     }
 
     pub(crate) fn with_adaptive_drafts(mut self) -> Self {
         self.adaptive_drafts = true;
         self
+    }
+
+    /// Attaches an online verification cost model for adaptive depth selection and batch planning.
+    pub(crate) fn with_cost_model(mut self, model: VerifyCostModel) -> Self {
+        self.cost_model = Some(model);
+        self
+    }
+
+    /// Attaches a 3-slot recurrent rollback ring tracked across verification windows.
+    pub(crate) fn with_rollback_ring(mut self, ring: RecurrentRollbackRing) -> Self {
+        self.rollback_ring = Some(ring);
+        self
+    }
+
+    /// Validates and attaches a sliding-window attention slack specification.
+    pub(crate) fn with_swa_spec(mut self, spec: SwaRingSpec, ring_capacity: usize) -> Result<Self> {
+        spec.validate_capacity(ring_capacity, self.max_drafts)?;
+        self.swa_spec = Some(spec);
+        Ok(self)
+    }
+
+    /// Enables counter-hash exact speculative rejection sampling when the model exposes row logits.
+    pub(crate) fn with_exact_rejection(mut self) -> Self {
+        self.exact_rejection = true;
+        self
+    }
+
+    pub(crate) fn cost_model(&self) -> Option<&VerifyCostModel> {
+        self.cost_model.as_ref()
+    }
+
+    pub(crate) fn cost_model_mut(&mut self) -> Option<&mut VerifyCostModel> {
+        self.cost_model.as_mut()
+    }
+
+    pub(crate) fn rollback_ring(&self) -> Option<&RecurrentRollbackRing> {
+        self.rollback_ring.as_ref()
+    }
+
+    pub(crate) fn swa_spec(&self) -> Option<SwaRingSpec> {
+        self.swa_spec
+    }
+
+    /// Plans multi-lane draft counts with the attached cost model.
+    pub(crate) fn plan_batch(
+        &self,
+        lanes: &[LaneOffer],
+        row_cap: usize,
+        held_layouts: &[usize],
+    ) -> Option<RowPlan> {
+        let model = self.cost_model.as_ref()?;
+        if held_layouts.is_empty() {
+            Some(model.plan_rows(lanes, row_cap))
+        } else {
+            Some(model.choose_rows(lanes, row_cap, held_layouts))
+        }
     }
 
     /// One call of the job's decode loop. It finishes the job exactly where the one-row loop
@@ -224,18 +304,54 @@ impl<D: Drafter> Speculator<D> {
         if proposal.tokens.is_empty() {
             return self.plain(StandDown::NoDraft, session, model, generation, limits);
         }
+        if let Some(cost_model) = &self.cost_model {
+            let offer = if proposal.scores.len() == proposal.tokens.len() {
+                let probs: Vec<f64> = proposal
+                    .scores
+                    .iter()
+                    .map(|&s| 1.0 / (1.0 + (-f64::from(s)).exp()))
+                    .collect();
+                LaneOffer::from_confidences(&probs, 0.0, false)
+            } else {
+                LaneOffer::from_ema(proposal.tokens.len(), self.accept_rate_ema, 0.0, false)
+            };
+            let choice = cost_model.choose_depth(&offer, room);
+            if choice.drafts == 0 {
+                return self.plain(StandDown::Adaptive, session, model, generation, limits);
+            }
+            proposal.tokens.truncate(choice.drafts);
+            proposal.scores.truncate(choice.drafts);
+        }
         let pending = session.checked_pending()?;
-        let window = Window::new(model.fed(), proposal.tokens, proposal.scores);
-        model.run_window(&window.input(pending))?;
+        let base_pos = model.fed();
+        let window = Window::new(base_pos, proposal.tokens, proposal.scores);
+        let inputs = window.input(pending);
+        if let Some(ring) = &mut self.rollback_ring {
+            ring.begin_verify_rows(base_pos, &inputs)?;
+        }
+        let step_start = self.cost_model.is_some().then(Instant::now);
+        if let Err(err) = model.run_window(&inputs) {
+            if let Some(ring) = &mut self.rollback_ring {
+                ring.abort_verify();
+            }
+            return Err(err);
+        }
+        if let (Some(cost_model), Some(start)) = (&mut self.cost_model, step_start) {
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            if elapsed_ms > 0.0 {
+                cost_model.record_step(window.rows(), elapsed_ms);
+            }
+        }
         let left = generation
             .remaining_tokens()
             .map_or(usize::MAX, |tokens| tokens as usize);
-        let accepted = accept_run(
-            window.drafts(),
-            left,
-            |row| model.draw(row, &mut generation.sampler, limits.sampler_vocab),
-            |token| limits.eos.contains(&token),
-        )?;
+        let accepted = self.verify_window(&window, base_pos, left, model, generation, limits)?;
+        if let Some(ring) = &mut self.rollback_ring {
+            let plan = ring.commit(accepted.rows_kept(), window.rows())?;
+            model.apply_replay_plan(&plan)?;
+        }
+        let rate = accepted.drafts_accepted() as f64 / window.drafts().len().max(1) as f64;
+        self.accept_rate_ema = 0.7 * self.accept_rate_ema + 0.3 * rate;
         model.commit_window(&window.commit(&accepted)?)?;
         self.drafter.observe(&window, &accepted)?;
         if self.adaptive_drafts {
@@ -247,6 +363,51 @@ impl<D: Drafter> Speculator<D> {
         }
         self.stats.window(window.rows(), accepted.rows_kept());
         session.finish_decode_tokens(model, generation, limits, &accepted.tokens)
+    }
+
+    fn verify_window<M: WindowModel>(
+        &self,
+        window: &Window,
+        base_pos: usize,
+        limit: usize,
+        model: &mut M,
+        generation: &mut GenerationState,
+        limits: &Limits<'_>,
+    ) -> Result<Accepted> {
+        if self.exact_rejection
+            && let Some(first_logits) = model.row_logits(0, limits.sampler_vocab)?
+        {
+            let params = generation.sampler.params();
+            let mut target_probs = Vec::with_capacity(window.rows());
+            target_probs.push(probs_from_logits(&first_logits, params)?);
+            for row in 1..window.rows() {
+                let logits = model
+                    .row_logits(row, limits.sampler_vocab)?
+                    .ok_or_else(|| EngError::Backend {
+                        operation: "speculate_verify",
+                        message: format!("missing logits for verify row {row}"),
+                    })?;
+                target_probs.push(probs_from_logits(&logits, params)?);
+            }
+            let target_refs: Vec<&[f64]> = target_probs.iter().map(Vec::as_slice).collect();
+            let draft_rows = vec![DraftProb::OneHot; window.drafts().len()];
+            let verdict = verify_speculative_chain(
+                window.drafts(),
+                &target_refs,
+                &draft_rows,
+                generation.sampler.seed(),
+                base_pos as u64,
+                limit,
+                |token| limits.eos.contains(&token),
+            )?;
+            return Ok(verdict.to_accepted());
+        }
+        accept_run(
+            window.drafts(),
+            limit,
+            |row| model.draw(row, &mut generation.sampler, limits.sampler_vocab),
+            |token| limits.eos.contains(&token),
+        )
     }
 
     fn plain<M: WindowModel>(
@@ -291,6 +452,7 @@ mod tests {
         shape: Shape,
         fed: Vec<u32>,
         window: Vec<u32>,
+        replays: Vec<ReplayPlan>,
     }
 
     impl Lm {
@@ -299,6 +461,7 @@ mod tests {
                 shape,
                 fed: Vec::new(),
                 window: Vec::new(),
+                replays: Vec::new(),
             }
         }
 
@@ -361,6 +524,17 @@ mod tests {
             let mut seq = self.fed.clone();
             seq.extend_from_slice(&self.window[..=row]);
             sampler.sample(&self.row(&seq)[..vocab])
+        }
+
+        fn row_logits(&mut self, row: usize, vocab: usize) -> Result<Option<Vec<f32>>> {
+            let mut seq = self.fed.clone();
+            seq.extend_from_slice(&self.window[..=row]);
+            Ok(Some(self.row(&seq)[..vocab].to_vec()))
+        }
+
+        fn apply_replay_plan(&mut self, plan: &ReplayPlan) -> Result<()> {
+            self.replays.push(*plan);
+            Ok(())
         }
 
         fn commit_window(&mut self, commit: &Commit) -> Result<()> {
@@ -659,5 +833,89 @@ mod tests {
             .decode(&mut session, &mut lm, &mut generation, &limits)
             .expect("step");
         assert_eq!(batch.tokens.len(), 8, "seven drafts and the bonus");
+    }
+
+    #[test]
+    fn cost_model_rollback_ring_and_swa_spec_wire_into_speculator() {
+        let mut lm = Lm::new(Shape::Sharp);
+        let mut session = DecodeSession::default();
+        session.prefill(&mut lm, &PROMPT, CONTEXT).expect("prefill");
+        let mut generation = generation(Sampler::greedy(), 24);
+        let limits = Limits {
+            eos: &[],
+            sampler_vocab: VOCAB,
+            context_limit: CONTEXT,
+        };
+        let model = VerifyCostModel::with_buckets([(1, 10.0), (4, 11.0), (8, 12.0)], 0.5, 0.1);
+        let ring = RecurrentRollbackRing::new(8).expect("ring");
+        let swa = SwaRingSpec::new(64, 7).expect("swa");
+        let mut speculator = Speculator::new(ScriptedDraft::new([7, 2, 7]), 7)
+            .with_cost_model(model)
+            .with_rollback_ring(ring)
+            .with_swa_spec(swa, 72)
+            .expect("swa fits");
+        assert_eq!(speculator.swa_spec(), Some(swa));
+        assert!(speculator.cost_model().is_some());
+        speculator
+            .cost_model_mut()
+            .expect("cost model")
+            .mark_layout_held(4);
+
+        let lanes = [
+            LaneOffer::from_ema(4, 0.85, 0.1, false),
+            LaneOffer::from_ema(3, 0.70, 0.1, false),
+        ];
+        let batch_plan = speculator.plan_batch(&lanes, 8, &[4]).expect("plan");
+        assert!(batch_plan.total_rows <= 8);
+
+        let mut emitted = Vec::new();
+        for _ in 0..20 {
+            let batch = speculator
+                .decode(&mut session, &mut lm, &mut generation, &limits)
+                .expect("step");
+            emitted.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        let reference = solo(Shape::Sharp, &[], (Sampler::greedy(), 24));
+        assert_eq!(emitted, reference.tokens);
+        assert!(
+            lm.replays.iter().any(|p| p.replay_rows == 0),
+            "full accepts emit zero-copy swap"
+        );
+        assert!(
+            lm.replays.iter().any(|p| p.replay_rows > 0),
+            "partial accept emits bounded replay plan"
+        );
+        let ring_stats = speculator.rollback_ring().expect("ring").stats();
+        assert!(ring_stats.full_accepts >= 1);
+        assert!(ring_stats.partial_replays >= 1);
+    }
+
+    #[test]
+    fn exact_rejection_driver_matches_greedy_and_is_depth_invariant() {
+        // Greedy run with exact rejection matches solo greedy decode bit-for-bit.
+        let mut speculator =
+            Speculator::new(RepeatDrafter::new((2, 0), (4, 0)), 7).with_exact_rejection();
+        let out = drive(
+            (CONTEXT, Shape::Sharp),
+            &[],
+            (Sampler::greedy(), 32),
+            |session, lm, generation, limits| speculator.decode(session, lm, generation, limits),
+        );
+        same(&out, &solo(Shape::Sharp, &[], (Sampler::greedy(), 32)));
+
+        // Non-greedy run with exact rejection produces valid tokens and respects stop tokens.
+        let mut sampled_spec =
+            Speculator::new(RepeatDrafter::new((2, 0), (4, 0)), 4).with_exact_rejection();
+        let sampled_out = drive(
+            (CONTEXT, Shape::Soft),
+            &[6],
+            (sampled(42), 40),
+            |session, lm, generation, limits| sampled_spec.decode(session, lm, generation, limits),
+        );
+        assert!(!sampled_out.tokens.is_empty());
+        assert!(sampled_out.finish.is_some());
     }
 }

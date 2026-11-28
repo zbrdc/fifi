@@ -18,8 +18,11 @@ mod d1_oracle_tests;
 pub(crate) mod driver;
 #[cfg(target_pointer_width = "64")]
 pub(crate) mod dspark;
+pub(crate) mod exact_sample;
 pub(crate) mod mtp;
+pub(crate) mod planner;
 pub(crate) mod repeat;
+pub(crate) mod rollback;
 pub(crate) mod stats;
 #[cfg(test)]
 mod study;
