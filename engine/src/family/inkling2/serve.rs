@@ -308,14 +308,7 @@ pub(crate) struct InklingDraft {
 }
 
 /// The longest context whose host state is small enough to start without a host memory plan.
-#[cfg(target_os = "linux")]
 const UNPLANNED_TEXT_CONTEXT: u32 = 128;
-
-struct HostPrefillPlan {
-    prefill_rows: usize,
-    host_reserve: u64,
-    grouped_verify: bool,
-}
 
 impl TextSettings {
     fn prefix_limits(&self) -> StoreLimits {
@@ -335,31 +328,30 @@ impl TextSettings {
             return Ok(super::DEFAULT_TEXT_CONTEXT.min(spec.model_max_length));
         }
         let (limits, visits) = (self.prefix_limits(), spec.visits());
-        let (g, t) = (
-            visits
-                .iter()
-                .filter(|v| v.attention == super::Attention::Global)
-                .count() as u64,
-            visits.len() as u64,
-        );
-        Ok(planned::plan_dual_kv_context(
+        let g = visits
+            .iter()
+            .filter(|v| v.attention == super::Attention::Global)
+            .count() as u64;
+        let t = visits.len() as u64;
+        let shape = planned::DualKvShape {
+            trained: spec.model_max_length,
+            default_ctx: super::DEFAULT_TEXT_CONTEXT,
+            global_visits: g,
+            local_visits: t - g,
+            total_visits: t,
+            kv_heads: spec.num_key_value_heads,
+            head_dim: spec.head_dim,
+            swa_kv_heads: spec.swa_num_key_value_heads,
+            swa_head_dim: spec.swa_head_dim,
+            window: u64::from(spec.sliding_window_size.min(spec.model_max_length)),
+            copies: (1 + limits.roots + limits.entries) as u64,
+            weight_bytes,
+        };
+        Ok(planned::plan_dual_kv_probed(
             super::FAMILY,
-            planned::DualKvShape {
-                trained: spec.model_max_length,
-                default_ctx: super::DEFAULT_TEXT_CONTEXT,
-                global_visits: g,
-                local_visits: t - g,
-                total_visits: t,
-                kv_heads: spec.num_key_value_heads,
-                head_dim: spec.head_dim,
-                swa_kv_heads: spec.swa_num_key_value_heads,
-                swa_head_dim: spec.swa_head_dim,
-                window: u64::from(spec.sliding_window_size.min(spec.model_max_length)),
-                copies: (1 + limits.roots + limits.entries) as u64,
-                weight_bytes,
-            },
-            planned::probe_host_free("Inkling text state", "Inkling"),
-            planned::probe_card_free(),
+            shape,
+            "Inkling text state",
+            "Inkling",
         ))
     }
 
@@ -370,7 +362,7 @@ impl TextSettings {
         requested_rows: usize,
         draft_workspace: u64,
         grouped_verify_requested: bool,
-    ) -> Result<HostPrefillPlan, EngError> {
+    ) -> Result<planned::HostPrefillPlan, EngError> {
         let prefix_limits = self.prefix_limits();
         let copies = (1 + prefix_limits.roots + prefix_limits.entries) as u64;
         let state_bytes = forward
@@ -380,107 +372,52 @@ impl TextSettings {
         // The draft proposal finishes before the target opens its verification window.
         let verify_bytes = forward.window_workspace_bytes()?;
         let window_bytes = verify_bytes.max(draft_workspace);
-        let host_reserve = state_bytes
-            .checked_add(window_bytes)
-            .ok_or_else(|| EngError::MemoryPlan("Inkling host state size overflows".into()))?;
-        let plan = HostPrefillPlan {
-            prefill_rows: 1,
-            host_reserve,
-            grouped_verify: false,
-        };
-        #[cfg(target_os = "linux")]
-        {
-            const LABEL: &str = "Inkling text state";
-            let state_needs_admission =
-                context > UNPLANNED_TEXT_CONTEXT || self.prefix_reuse || window_bytes != 0;
-            if state_needs_admission || requested_rows > 1 {
-                let admission = match crate::family::mem::HostFacts::read(LABEL, "Inkling") {
-                    Ok(admission) => admission,
-                    Err(error) if !state_needs_admission => {
-                        eprintln!("Inkling grouped prefill unavailable: {error:?}");
-                        return Ok(plan);
-                    }
-                    Err(error) => return Err(error),
-                };
-                if state_needs_admission {
-                    admission.admit_payload(host_reserve, LABEL)?;
+        let state_needs_admission =
+            context > UNPLANNED_TEXT_CONTEXT || self.prefix_reuse || window_bytes != 0;
+        let (mut plan, capacity) = planned::admit_host_state(
+            "Inkling text state",
+            "Inkling",
+            state_bytes,
+            window_bytes,
+            state_needs_admission,
+            requested_rows > 1,
+        )?;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Some(capacity) = capacity {
+            if grouped_verify_requested {
+                let extra = forward.grouped_verify_workspace_bytes()?;
+                if let Some(host_reserve) = planned::fit_grouped_verify(
+                    state_bytes,
+                    draft_workspace,
+                    verify_bytes,
+                    extra,
+                    capacity,
+                ) {
+                    plan.grouped_verify = true;
+                    plan.host_reserve = host_reserve;
                 }
-                #[cfg(feature = "native-cuda")]
-                {
-                    let mut plan = plan;
-                    let capacity = admission.payload_spare();
-                    if grouped_verify_requested {
-                        let extra = forward.grouped_verify_workspace_bytes()?;
-                        if let Some(host_reserve) = fit_grouped_verify(
-                            state_bytes,
-                            draft_workspace,
-                            verify_bytes,
-                            extra,
-                            capacity,
-                        ) {
-                            plan.grouped_verify = true;
-                            plan.host_reserve = host_reserve;
-                        }
-                    }
-                    if requested_rows > 1 {
-                        // Pinned and encoded attention staging can outlive prefill.
-                        let fixed =
-                            super::cuda_projection::gguf::attention::prefill::host_reserve();
-                        let base = plan.host_reserve.saturating_add(fixed);
-                        let (prefill_rows, host_reserve) = fit_prefill(
-                            requested_rows,
-                            forward.context,
-                            base,
-                            forward.prefill_workspace_bytes_per_row()?,
-                            capacity,
-                        );
-                        if prefill_rows > 1 {
-                            plan.prefill_rows = prefill_rows;
-                            plan.host_reserve = host_reserve;
-                        }
-                    }
-                    return Ok(plan);
+            }
+            if requested_rows > 1 {
+                // Pinned and encoded attention staging can outlive prefill.
+                let fixed = super::cuda_projection::gguf::attention::prefill::host_reserve();
+                let base = plan.host_reserve.saturating_add(fixed);
+                let (prefill_rows, host_reserve) = planned::fit_prefill(
+                    requested_rows,
+                    forward.context,
+                    base,
+                    forward.prefill_workspace_bytes_per_row()?,
+                    capacity,
+                );
+                if prefill_rows > 1 {
+                    plan.prefill_rows = prefill_rows;
+                    plan.host_reserve = host_reserve;
                 }
             }
         }
-        let _ = (context, requested_rows, grouped_verify_requested);
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        let _ = (&mut plan, capacity, grouped_verify_requested);
         Ok(plan)
     }
-}
-
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-fn fit_grouped_verify(
-    state: u64,
-    draft: u64,
-    verify: u64,
-    extra: u64,
-    capacity: u64,
-) -> Option<u64> {
-    let reserve = state.checked_add(verify.checked_add(extra)?.max(draft))?;
-    (reserve <= capacity).then_some(reserve)
-}
-
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-fn fit_prefill(
-    requested: usize,
-    context: usize,
-    state_bytes: u64,
-    bytes_per_row: u64,
-    capacity: u64,
-) -> (usize, u64) {
-    let fit = capacity
-        .saturating_sub(state_bytes)
-        .checked_div(bytes_per_row)
-        .unwrap_or(0);
-    let rows = requested
-        .min(context)
-        .min(usize::try_from(fit).unwrap_or(usize::MAX));
-    if rows < 2 {
-        return (1, state_bytes);
-    }
-    // The product is bounded by the capacity above. Include it in the
-    // reserve seen by the expert RAM warmer.
-    (rows, state_bytes + rows as u64 * bytes_per_row)
 }
 
 struct TextExecutor {
@@ -624,73 +561,5 @@ impl ExecutorOps for TextExecutor {
             self.forward.restore(state);
             Ok(())
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::planned::{DualKvShape, plan_dual_kv_context};
-    use super::{fit_grouped_verify, fit_prefill};
-
-    #[test]
-    fn planned_inkling_context_respects_host_and_card_budgets() {
-        let shape = DualKvShape {
-            trained: 262_144,
-            default_ctx: 8_192,
-            global_visits: 3,
-            local_visits: 3,
-            total_visits: 6,
-            kv_heads: 2,
-            head_dim: 64,
-            swa_kv_heads: 2,
-            swa_head_dim: 64,
-            window: 512,
-            copies: 1,
-            weight_bytes: 1 << 30,
-        };
-        assert_eq!(
-            plan_dual_kv_context("inkling2_loop", shape, None, None),
-            8_192
-        );
-        // Missing card probe stays at default_ctx instead of over-planning from host RAM alone.
-        assert_eq!(
-            plan_dual_kv_context("inkling2_loop", shape, Some(64 << 30), None),
-            8_192
-        );
-        assert_eq!(
-            plan_dual_kv_context("inkling2_loop", shape, Some(64 << 30), Some(24 << 30)),
-            262_144
-        );
-        let tight = plan_dual_kv_context(
-            "inkling2_loop",
-            shape,
-            Some(64 << 30),
-            Some((1 << 30) + crate::expert_tier::VRAM_HEADROOM_BYTES + (20 << 20)),
-        );
-        assert!(
-            (8_192..262_144).contains(&tight) && tight.is_multiple_of(256),
-            "{tight}"
-        );
-    }
-
-    #[test]
-    fn grouped_prefill_fits_requested_width_and_context() {
-        assert_eq!(fit_prefill(512, 768, 100, 20, 20_000), (512, 10_340));
-        assert_eq!(fit_prefill(usize::MAX, 128, 100, 20, 20_000), (128, 2_660));
-    }
-
-    #[test]
-    fn grouped_prefill_reserves_workspace_and_falls_back_under_pressure() {
-        assert_eq!(fit_prefill(512, 768, 200, 80, 2_999), (34, 2_920));
-        assert_eq!(fit_prefill(512, 768, 200, 80, 359), (1, 200));
-        assert_eq!(fit_prefill(512, 768, 200, 80, 199), (1, 200));
-    }
-
-    #[test]
-    fn grouped_verify_uses_only_the_larger_speculation_workspace() {
-        assert_eq!(fit_grouped_verify(200, 80, 60, 40, 300), Some(300));
-        assert_eq!(fit_grouped_verify(200, 80, 60, 40, 299), None);
-        assert_eq!(fit_grouped_verify(200, 150, 60, 40, 350), Some(350));
-        assert_eq!(fit_grouped_verify(200, 0, u64::MAX, 40, u64::MAX), None);
     }
 }

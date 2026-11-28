@@ -276,6 +276,100 @@ pub(crate) fn plan_dual_kv_context(
     )
 }
 
+/// Probes host and card free memory and plans a dual-tier KV context via [`plan_dual_kv_context`].
+pub(crate) fn plan_dual_kv_probed(
+    family: &str,
+    s: DualKvShape,
+    host_label: &'static str,
+    host_subject: &'static str,
+) -> u32 {
+    plan_dual_kv_context(
+        family,
+        s,
+        probe_host_free(host_label, host_subject),
+        probe_card_free(),
+    )
+}
+
+/// Host prefill and speculation admission result for a planned worker start.
+pub(crate) struct HostPrefillPlan {
+    pub(crate) prefill_rows: usize,
+    pub(crate) host_reserve: u64,
+    pub(crate) grouped_verify: bool,
+}
+
+/// Checks host state reservation against `HostFacts` on Linux and returns the baseline plan plus
+/// remaining payload capacity when available.
+pub(crate) fn admit_host_state(
+    label: &'static str,
+    subject: &'static str,
+    state_bytes: u64,
+    window_bytes: u64,
+    state_needs_admission: bool,
+    want_capacity: bool,
+) -> Result<(HostPrefillPlan, Option<u64>), EngError> {
+    let host_reserve = state_bytes
+        .checked_add(window_bytes)
+        .ok_or_else(|| EngError::MemoryPlan(format!("{subject} host state size overflows")))?;
+    let plan = HostPrefillPlan {
+        prefill_rows: 1,
+        host_reserve,
+        grouped_verify: false,
+    };
+    #[cfg(target_os = "linux")]
+    if state_needs_admission || want_capacity {
+        let admission = match crate::family::mem::HostFacts::read(label, subject) {
+            Ok(admission) => admission,
+            Err(error) if !state_needs_admission => {
+                eprintln!("{subject} grouped prefill unavailable: {error:?}");
+                return Ok((plan, None));
+            }
+            Err(error) => return Err(error),
+        };
+        if state_needs_admission {
+            admission.admit_payload(host_reserve, label)?;
+        }
+        return Ok((plan, Some(admission.payload_spare())));
+    }
+    let _ = (label, state_needs_admission, want_capacity);
+    Ok((plan, None))
+}
+
+/// Fits a grouped speculation verify workspace alongside host state and draft workspace.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) fn fit_grouped_verify(
+    state: u64,
+    draft: u64,
+    verify: u64,
+    extra: u64,
+    capacity: u64,
+) -> Option<u64> {
+    let reserve = state.checked_add(verify.checked_add(extra)?.max(draft))?;
+    (reserve <= capacity).then_some(reserve)
+}
+
+/// Fits a grouped prefill row width into the remaining host payload capacity.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) fn fit_prefill(
+    requested: usize,
+    context: usize,
+    state_bytes: u64,
+    bytes_per_row: u64,
+    capacity: u64,
+) -> (usize, u64) {
+    let fit = capacity
+        .saturating_sub(state_bytes)
+        .checked_div(bytes_per_row)
+        .unwrap_or(0);
+    let rows = requested
+        .min(context)
+        .min(usize::try_from(fit).unwrap_or(usize::MAX));
+    if rows < 2 {
+        return (1, state_bytes);
+    }
+    (rows, state_bytes + rows as u64 * bytes_per_row)
+}
+
 /// Plans the served context across optional host and device memory budgets `(free, fixed, per_pos)`
 /// using [`plan_context`] aligned to 256 positions, falling back to `default_ctx.min(trained)`
 /// when neither memory tier is probed or a tier admits less than the floor.
@@ -606,5 +700,64 @@ mod tests {
         .err()
         .expect("panic before announce");
         assert!(err.describe().contains("dummy start failed"), "{err:?}");
+    }
+
+    #[test]
+    fn plan_dual_kv_context_respects_host_and_card_budgets() {
+        let shape = DualKvShape {
+            trained: 262_144,
+            default_ctx: 8_192,
+            global_visits: 3,
+            local_visits: 3,
+            total_visits: 6,
+            kv_heads: 2,
+            head_dim: 64,
+            swa_kv_heads: 2,
+            swa_head_dim: 64,
+            window: 512,
+            copies: 1,
+            weight_bytes: 1 << 30,
+        };
+        assert_eq!(plan_dual_kv_context("dual_kv", shape, None, None), 8_192);
+        // Missing card probe stays at default_ctx instead of over-planning from host RAM alone.
+        assert_eq!(
+            plan_dual_kv_context("dual_kv", shape, Some(64 << 30), None),
+            8_192
+        );
+        assert_eq!(
+            plan_dual_kv_context("dual_kv", shape, Some(64 << 30), Some(24 << 30)),
+            262_144
+        );
+        let tight = plan_dual_kv_context(
+            "dual_kv",
+            shape,
+            Some(64 << 30),
+            Some((1 << 30) + crate::expert_tier::VRAM_HEADROOM_BYTES + (20 << 20)),
+        );
+        assert!(
+            (8_192..262_144).contains(&tight) && tight.is_multiple_of(256),
+            "{tight}"
+        );
+    }
+
+    #[test]
+    fn grouped_prefill_fits_requested_width_and_context() {
+        assert_eq!(fit_prefill(512, 768, 100, 20, 20_000), (512, 10_340));
+        assert_eq!(fit_prefill(usize::MAX, 128, 100, 20, 20_000), (128, 2_660));
+    }
+
+    #[test]
+    fn grouped_prefill_reserves_workspace_and_falls_back_under_pressure() {
+        assert_eq!(fit_prefill(512, 768, 200, 80, 2_999), (34, 2_920));
+        assert_eq!(fit_prefill(512, 768, 200, 80, 359), (1, 200));
+        assert_eq!(fit_prefill(512, 768, 200, 80, 199), (1, 200));
+    }
+
+    #[test]
+    fn grouped_verify_uses_only_the_larger_speculation_workspace() {
+        assert_eq!(fit_grouped_verify(200, 80, 60, 40, 300), Some(300));
+        assert_eq!(fit_grouped_verify(200, 80, 60, 40, 299), None);
+        assert_eq!(fit_grouped_verify(200, 150, 60, 40, 350), Some(350));
+        assert_eq!(fit_grouped_verify(200, 0, u64::MAX, 40, u64::MAX), None);
     }
 }
