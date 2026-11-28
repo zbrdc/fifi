@@ -40,6 +40,11 @@ int inference_cuda_timing_event_elapsed_ms(void *start, void *end, float *out_ms
 int inference_cuda_stream_wait_event(void *stream, void *event, int *out_stage);
 /* Blocks the host until the event completes. */
 int inference_cuda_event_synchronize(void *event, int *out_stage);
+/* Test support of the matvec microbench: a raw timing event recorded on a stream,
+ * the elapsed milliseconds between two of them, and the destroy. */
+int inference_cuda_event_record_create(void *stream, void **out_event, int *out_stage);
+int inference_cuda_event_elapsed_ms(void *start, void *end, float *out_ms, int *out_stage);
+int inference_cuda_event_destroy_test(void *event, int *out_stage);
 
 /* Page-locks host memory the caller owns and later unregisters before freeing it. */
 int inference_cuda_host_register(void *host, size_t bytes, int *out_stage);

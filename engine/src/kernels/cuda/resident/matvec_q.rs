@@ -1,17 +1,18 @@
-//! The dense MMVQ matvec against native GGUF-layout weights: [`CudaContext::matvec_q`] queues one
-//! launch of the vendored `mul_mat_vec_q` kernel through the vendored host entry and returns when
-//! it is queued. It allocates nothing, copies nothing and never synchronizes.
+//! The dense quantized matvec against native GGUF-layout weights: [`CudaContext::matvec_q`] queues
+//! one launch of the in-house matvec kernel for the format and returns when it is queued. It
+//! allocates nothing, copies nothing and never synchronizes.
 //!
 //! `w` holds the file's native blocks (`[rows][k / block_size]`, one [`QuantType`] for the whole
 //! stack), `x_q8` the padded `quantize_q8_1` output of `ncols` activation rows, `y` the f32 result
-//! with column `j` at `y + j * rows`. The kernel computes column `j` from `x_q8` row `j` alone; the
-//! row-invariance contract (column `j` of an `ncols` launch is bit-identical to the 1-column
-//! launch) is pinned by test 4.
+//! with column `j` at `y + j * rows`. The kernels compute column `j` from `x_q8` row `j` alone
+//! (the column-invariance contract: column `j` of an `ncols` launch is bit-identical to a 1-column
+//! launch).
 //!
 //! Every refusal is a `BadRequest` and happens before any native call. In order: the backend is
-//! usable; `k` is a multiple of the type's block size; `rows` is a positive multiple of 4
-//! ([`ROWS_MULTIPLE`]); `ncols` is in `1..=8`; `w`, `x_q8` and `y` hold the bytes the call uses and
-//! are 4-byte aligned; `y` overlaps neither `w` nor `x_q8`. A refused call changes nothing.
+//! usable; `k` is a positive multiple of the type's block size; `rows` is positive; `ncols` is in
+//! `1..=16` for Q4_K, Q5_0, Q6_K and Q8_0 (or `1..=8` for the other formats); `w`, `x_q8` and `y`
+//! hold the bytes the call uses and are 4-byte aligned; `y` overlaps neither `w` nor `x_q8`. A
+//! refused call changes nothing.
 
 use crate::EngError;
 use crate::kernels::cuda::context::{
@@ -19,8 +20,8 @@ use crate::kernels::cuda::context::{
 };
 #[cfg(test)]
 use crate::kernels::cuda::native;
+use crate::kernels::cuda::native::resident::RawRange;
 use crate::kernels::cuda::native::resident::matvec_gguf::{MatvecGgufRaw, matvec_gguf_launch};
-use crate::kernels::cuda::native::resident::matvec_q::{MatvecRaw, matvec_q_launch};
 use crate::kernels::cuda::native::resident::matvec_q3k::matvec_q3k_launch;
 use crate::kernels::cuda::native::resident::matvec_q4k::matvec_q4k_launch;
 use crate::kernels::cuda::native::resident::matvec_q5k::matvec_q5k_launch;
@@ -34,13 +35,13 @@ use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 #[cfg(test)]
 use crate::kernels::cuda::{ADAPTER_OPERATION, TERMINAL, native_error};
 
-/// The weight formats the matvec serves; [`QuantType::ggml`] is each one's `ggml_type`, the GGUF
-/// tensor type id. The dense matvec runs Q4_K, Q5_0, Q6_K and Q8_0 on the vendored MMVQ (Qwen3.6
-/// and Mellum), Q5_K and Q3_K on the in-house kernels (`native/resident/matvec_q5k.cu`,
-/// `native/resident/matvec_q3k.cu`), and `Iq4Xs`, `Iq4Nl`, `Iq2S`, `Iq3Xxs`, `Iq2Xxs`, `Q20`,
-/// `Iq2Xs`, `Iq3S`, `Q2K`, `Iq1S` and `Iq1M` on the in-house codebook matvec
+/// The weight formats the matvec serves; [`QuantType::ggml`] is each one's GGUF tensor type id.
+/// The dense matvec runs Q4_K, Q5_0, Q6_K, Q8_0, Q5_K, Q4_0 and Q3_K on their in-house kernels
+/// (`native/resident/matvec_q{4k,50,6k,80,5k,40,3k}.cu`), and `Iq4Xs`, `Iq4Nl`, `Iq2S`, `Iq3Xxs`,
+/// `Iq2Xxs`, `Q20`, `Iq2Xs`, `Iq3S`, `Q2K`, `Iq1S` and `Iq1M` on the in-house codebook matvec
 /// (`native/resident/matvec_gguf.cu`), which also has the codebook arms of the dequantizing
-/// GEMM. The routed-expert matvec has a vendored case for every format (`matvec_expert`).
+/// GEMM. The routed-expert matvec routes each format to either the in-house sub-warp kernel
+/// (`matvec_expert_q.cu`) or the in-house window kernel (`matvec_gguf.cu`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuantType {
     Q4K,
@@ -121,12 +122,9 @@ impl QuantType {
     }
 
     /// True for the types whose routed-expert matvec runs the in-house window kernel
-    /// (`matvec_gguf.cu`). The vendored MMVQ has a case for every type and takes the four it
-    /// served first (Q4_K, Q5_0, Q6_K, Q8_0) and the six of the Inkling 2 Mini GGUFs' experts
-    /// (IQ4_NL, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, Q2_0), where it measured faster on the 3090:
-    /// a whole decode token 6% faster on the IQ4_NL model and 5% on the IQ1_M one. The other
-    /// types stay on the window kernel until a measurement moves them; [`ExpertKernel::of`]
-    /// applies the route.
+    /// (`matvec_gguf.cu`). The remaining ten formats (Q4_K, Q5_0, Q6_K, Q8_0, IQ4_NL, Q2_0,
+    /// IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S) run on the in-house sub-warp routed-expert kernel
+    /// (`matvec_expert_q.cu`); [`ExpertKernel::of`] applies the route.
     ///
     /// [`ExpertKernel::of`]: crate::kernels::cuda::resident::matvec_expert::ExpertKernel::of
     pub(crate) fn expert_uses_window(self) -> bool {
@@ -227,9 +225,7 @@ impl QuantType {
     }
 }
 
-/// Rows must be a multiple of this: the MMVQ kernel loads the weight rows of a block as a group of
-/// up to 4 and never receives the row count, so a matrix of other height would be read past its
-/// end. A limitation until a guarded kernel exists; every Qwen3.6 shape is a multiple of 4.
+/// Row-group alignment used by family-level shape checks and padding helpers.
 pub(crate) const ROWS_MULTIPLE: usize = 4;
 
 /// One dense matvec: `y[j * rows + r] = sum_k x_q8[j][k] * w[r][k]`.
@@ -241,6 +237,16 @@ pub(crate) struct MatvecCall<'b> {
     pub(crate) k: usize,
     pub(crate) rows: usize,
     pub(crate) ncols: usize,
+}
+
+/// Validated raw ranges and dimensions of one dense matvec call.
+pub(super) struct PlannedMatvec<'b> {
+    w: RawRange<'b>,
+    x_q8: RawRange<'b>,
+    y: RawRange<'b>,
+    k: usize,
+    rows: usize,
+    ncols: usize,
 }
 
 struct MatvecNeeds {
@@ -263,37 +269,26 @@ impl CudaContext {
         stream: &DeviceStream,
         call: MatvecCall<'_>,
     ) -> Result<(), EngError> {
-        self.matvec_q_impl(stream, call, false)
+        self.matvec_q_impl(stream, call)
     }
 
-    /// The column-invariant contract: column `j` of any launch is bit-identical to a
-    /// one-column launch over the same bytes, whatever `ncols` is. The vendored MMVQ
-    /// launcher does not promise that past four columns (its launch geometry changes with
-    /// the column count), so it serves none of the four quant arms that take an in-house
-    /// warp-per-row kernel under this contract; those batch up to 16 columns. Q5_K, Q4_0
-    /// and Q3_K are in-house and column-invariant up to 8 columns. Callers whose reuse
-    /// promise needs a token to compute the same thing whatever batch it rode in (a
-    /// prefill batch vs a decode step) select this entry; the default entry keeps the vendored
-    /// numerics, so served defaults do not move.
+    /// Column-invariant alias for [`Self::matvec_q`]: every in-house matvec kernel computes
+    /// column `j` identically regardless of `ncols` (`1..=16` for Q4_K, Q5_0, Q6_K, Q8_0;
+    /// `1..=8` for Q5_K, Q4_0, Q3_K, and codebook formats).
     pub(crate) fn matvec_q_invariant(
         &self,
         stream: &DeviceStream,
         call: MatvecCall<'_>,
     ) -> Result<(), EngError> {
-        self.matvec_q_impl(stream, call, true)
+        self.matvec_q_impl(stream, call)
     }
 
-    /// [`Self::matvec_q`] on the in-house window kernel, whatever the type's route. The
-    /// kernel decodes the codebook types and Q4_K, Q5_0, Q6_K and Q8_0, and accumulates with
-    /// `__dp4a` in another order, so its sums differ from the vendored kernel's in the last
-    /// bits.
-    /// shortcut: a type outside the codebook set still plans under the vendored rule of `rows`
-    /// as a multiple of 4, until the window kernel is chosen as its route.
+    /// [`Self::matvec_q`] on the in-house window kernel (`matvec_gguf.cu`), whatever the type's
+    /// default route.
     pub(crate) fn matvec_q_window(
         &self,
         stream: &DeviceStream,
         call: MatvecCall<'_>,
-        invariant: bool,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
         if call.ncols > 8 {
@@ -302,7 +297,7 @@ impl CudaContext {
                 call.ncols
             )));
         }
-        let raw = self.plan_matvec(&call, invariant)?;
+        let raw = self.plan_matvec(&call)?;
         let row_bytes = q8_1_bytes(call.k, 1).expect("checked in plan_matvec");
         self.launch_on(stream, |stream_raw| {
             matvec_gguf_launch(
@@ -321,20 +316,14 @@ impl CudaContext {
         })
     }
 
-    fn matvec_q_impl(
-        &self,
-        stream: &DeviceStream,
-        call: MatvecCall<'_>,
-        invariant: bool,
-    ) -> Result<(), EngError> {
+    fn matvec_q_impl(&self, stream: &DeviceStream, call: MatvecCall<'_>) -> Result<(), EngError> {
         if call.ty.is_codebook() {
-            return self.matvec_q_window(stream, call, invariant);
+            return self.matvec_q_window(stream, call);
         }
         self.ensure_usable()?;
-        let raw = self.plan_matvec(&call, invariant)?;
+        let raw = self.plan_matvec(&call)?;
         let row_bytes = q8_1_bytes(call.k, 1).expect("checked in plan_matvec");
         self.launch_on(stream, |stream_raw| match call.ty {
-            // The in-house Q5_K kernel: its own ABI, native blocks, whole rows.
             QuantType::Q5K => matvec_q5k_launch(
                 stream_raw,
                 &crate::kernels::cuda::native::resident::matvec_q5k::MatvecQ5kRaw {
@@ -359,7 +348,6 @@ impl CudaContext {
                 },
                 row_bytes,
             ),
-            // The in-house Q3_K kernel: its own ABI, native 110-byte blocks, whole rows.
             QuantType::Q3K => matvec_q3k_launch(
                 stream_raw,
                 &crate::kernels::cuda::native::resident::matvec_q3k::MatvecQ3kRaw {
@@ -372,11 +360,7 @@ impl CudaContext {
                 },
                 row_bytes,
             ),
-            // The in-house Q4_K kernel under the column-invariant contract: its own ABI,
-            // native 144-byte super-blocks, whole rows, lane arithmetics independent of ncols.
-            // Without the contract the vendored launcher keeps serving Q4_K, so served
-            // defaults do not move.
-            QuantType::Q4K if invariant => matvec_q4k_launch(
+            QuantType::Q4K => matvec_q4k_launch(
                 stream_raw,
                 &crate::kernels::cuda::native::resident::matvec_q4k::MatvecQ4kRaw {
                     w: raw.w,
@@ -388,11 +372,7 @@ impl CudaContext {
                 },
                 row_bytes,
             ),
-            // The in-house Q5_0 kernel under the column-invariant contract: its own ABI,
-            // native 22-byte blocks, whole rows, lane arithmetics independent of ncols, and
-            // the vendored kernel's raw-sum form. Without the contract the vendored launcher
-            // keeps serving Q5_0, so served defaults do not move.
-            QuantType::Q50 if invariant => matvec_q50_launch(
+            QuantType::Q50 => matvec_q50_launch(
                 stream_raw,
                 &crate::kernels::cuda::native::resident::matvec_q50::MatvecQ50Raw {
                     w: raw.w,
@@ -404,11 +384,7 @@ impl CudaContext {
                 },
                 row_bytes,
             ),
-            // The in-house Q6_K kernel under the column-invariant contract: its own ABI,
-            // native 210-byte super-blocks, whole rows, lane arithmetics independent of ncols,
-            // the exact integer form. Without the contract the vendored launcher keeps serving
-            // Q6_K, so served defaults do not move.
-            QuantType::Q6K if invariant => matvec_q6k_launch(
+            QuantType::Q6K => matvec_q6k_launch(
                 stream_raw,
                 &crate::kernels::cuda::native::resident::matvec_q6k::MatvecQ6kRaw {
                     w: raw.w,
@@ -420,11 +396,7 @@ impl CudaContext {
                 },
                 row_bytes,
             ),
-            // The in-house Q8_0 kernel under the column-invariant contract: its own ABI,
-            // native 34-byte blocks, whole rows, lane arithmetics independent of ncols.
-            // Without the contract the vendored launcher keeps serving Q8_0, so served
-            // defaults do not move.
-            QuantType::Q80 if invariant => matvec_q80_launch(
+            QuantType::Q80 => matvec_q80_launch(
                 stream_raw,
                 &crate::kernels::cuda::native::resident::matvec_q80::MatvecQ80Raw {
                     w: raw.w,
@@ -436,15 +408,24 @@ impl CudaContext {
                 },
                 row_bytes,
             ),
-            _ => matvec_q_launch(stream_raw, &raw),
+            QuantType::Iq4Xs
+            | QuantType::Iq4Nl
+            | QuantType::Iq2S
+            | QuantType::Iq3Xxs
+            | QuantType::Iq2Xxs
+            | QuantType::Q20
+            | QuantType::Iq2Xs
+            | QuantType::Iq3S
+            | QuantType::Q2K
+            | QuantType::Iq1S
+            | QuantType::Iq1M => unreachable!("codebook formats returned via matvec_q_window"),
         })
     }
 
     pub(super) fn plan_matvec<'b>(
         &self,
         call: &MatvecCall<'b>,
-        invariant: bool,
-    ) -> Result<MatvecRaw<'b>, EngError> {
+    ) -> Result<PlannedMatvec<'b>, EngError> {
         let (w_raw, x_raw, y_raw) = (
             self.raw_range(&call.w)?,
             self.raw_range(&call.x_q8)?,
@@ -457,23 +438,19 @@ impl CudaContext {
                 call.k
             )));
         }
-        let in_house_wide = invariant
-            && matches!(
-                call.ty,
-                QuantType::Q80 | QuantType::Q4K | QuantType::Q50 | QuantType::Q6K
-            );
-        if call.rows == 0
-            || (!(matches!(call.ty, QuantType::Q5K | QuantType::Q40 | QuantType::Q3K)
-                || call.ty.is_codebook()
-                || in_house_wide)
-                && !call.rows.is_multiple_of(ROWS_MULTIPLE))
-        {
-            return Err(EngError::BadRequest(format!(
-                "the CUDA matvec needs rows as a positive multiple of {ROWS_MULTIPLE}, got {}",
-                call.rows
-            )));
+        if call.rows == 0 {
+            return Err(EngError::BadRequest(
+                "the CUDA matvec needs rows above zero, got 0".to_owned(),
+            ));
         }
-        let max_ncols = if in_house_wide { 16 } else { 8 };
+        let max_ncols = if matches!(
+            call.ty,
+            QuantType::Q80 | QuantType::Q4K | QuantType::Q50 | QuantType::Q6K
+        ) {
+            16
+        } else {
+            8
+        };
         if !(1..=max_ncols).contains(&call.ncols) {
             return Err(EngError::BadRequest(format!(
                 "the CUDA matvec takes 1 to {max_ncols} columns, got {}",
@@ -488,8 +465,7 @@ impl CudaContext {
         let written = Claim::of("y", &call.y, need.y);
         require_apart(&written, &Claim::of("w", &call.w, need.w))?;
         require_apart(&written, &Claim::of("x_q8", &call.x_q8, need.x_q8))?;
-        Ok(MatvecRaw {
-            ty: call.ty,
+        Ok(PlannedMatvec {
             w: w_raw,
             x_q8: x_raw,
             y: y_raw,
@@ -499,27 +475,26 @@ impl CudaContext {
         })
     }
 
-    /// Test support of the matvec microbench (test 11): records a raw timing event behind the
-    /// work queued on `stream` and returns its opaque handle, for
-    /// [`native::resident::matvec_q::event_elapsed_ms_raw`]. The handle is destroyed by
-    /// [`Self::bench_destroy`]. This rides `launch_on` so the raw stream never leaves the native
-    /// tree; it queues nothing but the event record.
+    /// Test support of the matvec microbench: records a raw timing event behind the work queued on
+    /// `stream` and returns its opaque handle, for [`native::resident::event_elapsed_ms_raw`].
+    /// The handle is destroyed by [`Self::bench_destroy`]. This rides `launch_on` so the raw
+    /// stream never leaves the native tree; it queues nothing but the event record.
     #[cfg(test)]
     pub(crate) fn bench_mark(&self, stream: &DeviceStream) -> Result<usize, EngError> {
         self.launch_on(stream, |raw| {
-            native::resident::matvec_q::event_record_raw(raw).map(|event| event as usize)
+            native::resident::event_record_raw(raw).map(|event| event as usize)
         })
     }
 
     #[cfg(test)]
     pub(crate) fn bench_elapsed_ms(&self, start: usize, end: usize) -> Result<f32, EngError> {
-        native::resident::matvec_q::event_elapsed_ms_raw(start as *mut _, end as *mut _)
+        native::resident::event_elapsed_ms_raw(start as *mut _, end as *mut _)
             .map_err(|failure| native_error(&TERMINAL, ADAPTER_OPERATION, failure.status))
     }
 
     #[cfg(test)]
     pub(crate) fn bench_destroy(&self, event: usize) -> Result<(), EngError> {
-        native::resident::matvec_q::event_destroy_raw(event as *mut _)
+        native::resident::event_destroy_raw(event as *mut _)
             .map_err(|failure| native_error(&TERMINAL, ADAPTER_OPERATION, failure.status))
     }
 }

@@ -7,6 +7,8 @@
 #ifndef INFERENCE_CUDA_ABI_DEVICE_H
 #define INFERENCE_CUDA_ABI_DEVICE_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -27,6 +29,9 @@ int inference_cuda_device_integrated(int *out_integrated);
  * string is an empty one. */
 int inference_cuda_device_attributes(int *out_sm_count, int *out_cc_major,
                                      int *out_cc_minor, char *out_bus_id);
+
+/* Test support: free and total device memory (cudaMemGetInfo). */
+int inference_cuda_mem_info(size_t *out_free, size_t *out_total, int *out_stage);
 
 #ifdef __cplusplus
 }

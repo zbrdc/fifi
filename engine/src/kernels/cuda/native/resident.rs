@@ -97,10 +97,8 @@ pub(in crate::kernels::cuda) mod mailbox;
 pub(in crate::kernels::cuda) mod matmul_expert;
 pub(in crate::kernels::cuda) mod matmul_q5_0;
 pub(in crate::kernels::cuda) mod matvec_dq;
-pub(in crate::kernels::cuda) mod matvec_expert;
 pub(in crate::kernels::cuda) mod matvec_expert_q;
 pub(in crate::kernels::cuda) mod matvec_gguf;
-pub(in crate::kernels::cuda) mod matvec_q;
 pub(in crate::kernels::cuda) mod matvec_q3k;
 pub(in crate::kernels::cuda) mod matvec_q40;
 pub(in crate::kernels::cuda) mod matvec_q4k;
@@ -231,9 +229,9 @@ unsafe extern "C" {
     #[link_name = "inference_cuda_event_create"]
     fn event_create_raw(out_event: *mut *mut c_void, out_stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_event_destroy"]
-    fn event_destroy_raw(event: *mut c_void, out_stage: *mut c_int) -> c_int;
+    fn event_destroy_ffi(event: *mut c_void, out_stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_event_record"]
-    fn event_record_raw(event: *mut c_void, stream: *mut c_void, out_stage: *mut c_int) -> c_int;
+    fn event_record_ffi(event: *mut c_void, stream: *mut c_void, out_stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_event_query"]
     fn event_query_raw(event: *mut c_void, out_done: *mut c_int, out_stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_timing_event_create"]
@@ -245,7 +243,7 @@ unsafe extern "C" {
         out_stage: *mut c_int,
     ) -> c_int;
     #[link_name = "inference_cuda_timing_event_elapsed_ms"]
-    fn event_elapsed_ms_raw(
+    fn event_elapsed_ms_ffi(
         start: *mut c_void,
         end: *mut c_void,
         out_ms: *mut f32,
@@ -386,7 +384,7 @@ pub(in crate::kernels::cuda) fn event_destroy(event: RawEvent) -> Result<(), Dev
     // SAFETY: `event` came from `event_create` and is consumed here, so it is
     // destroyed at most once. CUDA releases an event that is still recorded
     // when its work completes.
-    let status = unsafe { event_destroy_raw(event.0.as_ptr(), &mut stage) };
+    let status = unsafe { event_destroy_ffi(event.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }
 
@@ -397,7 +395,7 @@ pub(in crate::kernels::cuda) fn event_record(
     let mut stage = STAGE_NONE;
     // SAFETY: both handles are live for the whole call and `stage` is a live,
     // writable c_int. The call only queues the record.
-    let status = unsafe { event_record_raw(event.0.as_ptr(), stream.0.as_ptr(), &mut stage) };
+    let status = unsafe { event_record_ffi(event.0.as_ptr(), stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }
 
@@ -450,9 +448,66 @@ pub(in crate::kernels::cuda) fn event_elapsed_ms(
     // SAFETY: both handles are live for the whole call; `ms` and `stage` are
     // live, writable values. Both records must have completed first.
     let status =
-        unsafe { event_elapsed_ms_raw(start.0.as_ptr(), end.0.as_ptr(), &mut ms, &mut stage) };
+        unsafe { event_elapsed_ms_ffi(start.0.as_ptr(), end.0.as_ptr(), &mut ms, &mut stage) };
     checked(status, stage)?;
     Ok(ms)
+}
+
+#[cfg(test)]
+unsafe extern "C" {
+    #[link_name = "inference_cuda_event_record_create"]
+    fn event_record_create_raw(
+        stream: *mut c_void,
+        out_event: *mut *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_event_elapsed_ms"]
+    fn event_elapsed_ms_test_raw(
+        start: *mut c_void,
+        end: *mut c_void,
+        out_ms: *mut f32,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_event_destroy_test"]
+    fn event_destroy_test_raw(event: *mut c_void, out_stage: *mut c_int) -> c_int;
+}
+
+/// Test support of the matvec microbench: a raw timing event recorded on a stream. The handle
+/// is opaque to Rust and consumed by [`event_elapsed_ms_raw`] and [`event_destroy_raw`].
+#[cfg(test)]
+pub(in crate::kernels::cuda) fn event_record_raw(
+    stream: &RawStream,
+) -> Result<*mut c_void, DeviceFailure> {
+    let mut event: *mut c_void = std::ptr::null_mut();
+    let mut stage = STAGE_NONE;
+    // SAFETY: `event` is a live, writable slot for the handle and `stream` is live for the call;
+    // the entry creates one timing event and records it, nothing else.
+    let status = unsafe { event_record_create_raw(stream.0.as_ptr(), &mut event, &mut stage) };
+    checked(status, stage)?;
+    Ok(event)
+}
+
+/// Test support: the milliseconds between two events of [`event_record_raw`].
+#[cfg(test)]
+pub(in crate::kernels::cuda) fn event_elapsed_ms_raw(
+    start: *mut c_void,
+    end: *mut c_void,
+) -> Result<f32, DeviceFailure> {
+    let mut ms: f32 = 0.0;
+    let mut stage = STAGE_NONE;
+    // SAFETY: both handles were created by `event_record_raw` and not destroyed yet; `ms` is a
+    // live, writable f32.
+    let status = unsafe { event_elapsed_ms_test_raw(start, end, &mut ms, &mut stage) };
+    checked(status, stage)?;
+    Ok(ms)
+}
+
+#[cfg(test)]
+pub(in crate::kernels::cuda) fn event_destroy_raw(event: *mut c_void) -> Result<(), DeviceFailure> {
+    let mut stage = STAGE_NONE;
+    // SAFETY: the handle was created by `event_record_raw` and is consumed once here.
+    let status = unsafe { event_destroy_test_raw(event, &mut stage) };
+    checked(status, stage)
 }
 
 pub(in crate::kernels::cuda) fn stream_wait_event(

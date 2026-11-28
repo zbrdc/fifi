@@ -63,3 +63,56 @@ pub(in crate::kernels::cuda) fn mmq_facts() -> Result<MmqFactsRaw, DeviceFailure
         stage: STAGE_NONE,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::c_int;
+
+    unsafe extern "C" {
+        #[link_name = "inference_cuda_mmvq_runnable_arch"]
+        fn mmvq_runnable_arch_raw(cc: c_int, built: *const c_int, n_built: c_int) -> c_int;
+    }
+
+    /// The built architecture a device of `cc` runs on for the list `built` (0: none).
+    fn runnable(cc: c_int, built: &[c_int]) -> c_int {
+        let n_built = c_int::try_from(built.len()).expect("a short list");
+        // SAFETY: `built` is a live slice of `n_built` ints; the entry only reads it.
+        unsafe { mmvq_runnable_arch_raw(cc, built.as_ptr(), n_built) }
+    }
+
+    /// Host only: the wrappers hand the vendored objects the built architecture the device runs on,
+    /// not the device's own cc. An sm_89 GPU with a 72,86 build runs the sm_86 cubin; a Turing GPU
+    /// does not run the sm_72 one; a device below every built architecture runs nothing.
+    #[test]
+    fn mmvq_arch_clamps_to_the_cubin_the_device_runs() {
+        // (built list, device cc, architecture to use; 0 refuses)
+        let table: [(&[c_int], c_int, c_int); 18] = [
+            (&[720, 860], 890, 860),
+            (&[720, 860], 860, 860),
+            (&[720, 860], 870, 860),
+            (&[720, 860], 720, 720),
+            (&[720, 860], 750, 0),
+            (&[720, 860], 710, 0),
+            (&[720, 860], 800, 0),
+            (&[720, 860], 900, 0),
+            (&[720, 860], 0, 0),
+            (&[720, 860], -10, 0),
+            (&[860, 720], 890, 860),
+            (&[860, 890], 890, 890),
+            (&[860, 890], 860, 860),
+            (&[860, 890], 800, 0),
+            (&[860], 890, 860),
+            (&[860], 720, 0),
+            (&[720], 750, 0),
+            (&[], 860, 0),
+        ];
+        for (built, cc, want) in table {
+            assert_eq!(runnable(cc, built), want, "built {built:?}, device cc {cc}");
+        }
+        // SAFETY: a null list is refused before it is read.
+        assert_eq!(
+            unsafe { mmvq_runnable_arch_raw(860, std::ptr::null(), 2) },
+            0
+        );
+    }
+}

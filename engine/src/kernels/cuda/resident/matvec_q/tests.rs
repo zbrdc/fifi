@@ -1,19 +1,17 @@
-//! Device tests (3090) of `matvec_q` (seam 1: the Rust wrapper against the C entry against the
-//! trimmed vendored `mul_mat_vec_q` kernel). Device tests assume `--test-threads=1`.
+//! Device tests of `matvec_q` (the Rust wrapper against the in-house native matvec kernels).
+//! Device tests assume `--test-threads=1`.
 //!
-//! The host reference decodes the native GGUF blocks exactly as `ggml-common.h` lays them out and
-//! the stored `block_q8_1` values exactly as the vendored kernel reads them, and accumulates in
-//! f64. The kernel accumulates f32 in a fixed warp order, so the tolerance of test 2 is
-//! `64 * 2^-24 * sum(|term|)` per output (the stated bound); the max error and the max
+//! The host reference decodes the native GGUF blocks and the stored `block_q8_1` values exactly as
+//! the kernels read them, and accumulates in f64. Each kernel accumulates f32 in a fixed warp
+//! order, so the tolerance is `64 * 2^-24 * sum(|term|)` per output; the max error and the max
 //! error ratio are reported.
 //!
-//! Q5_0 note: the vendored kernel subtracts the q8_1 block's raw f32 input sum `s` (the stored
-//! half) for the -16 offset, not `d * sum(qx)`; the reference mirrors that (vecdotq.cuh's
-//! `vec_dot_q5_0_q8_1_impl`).
+//! Q5_0 note: the in-house kernel subtracts the q8_1 block's stored f16 sum `s` for the -16
+//! offset, not `d * sum(qx)`; the reference mirrors that.
 
 use super::{MatvecCall, QuantType, matvec_needs};
 use crate::EngError;
-use crate::kernels::cuda::native::resident::matvec_q;
+use crate::kernels::cuda::native::device_info;
 use crate::kernels::cuda::resident::matvec_expert::{ExpertKernel, ExpertMatvecCall};
 use crate::kernels::cuda::resident::quantize_q8_1::{MATRIX_ROW_PADDING, QuantizeCall, q8_1_bytes};
 use crate::kernels::cuda::testkit;
@@ -745,7 +743,7 @@ fn matvec_q3k_refuses_bad_shapes_before_the_adapter() {
             "multiple of 256",
         ),
         (2048, 64, 9, "column bound", "1 to 8 columns"),
-        (2048, 0, 1, "zero rows", "positive multiple of 4"),
+        (2048, 0, 1, "zero rows", "rows above zero"),
     ] {
         let result = ctx.matvec_q(
             &stream,
@@ -1100,7 +1098,7 @@ fn matvec_iq4xs_refuses_bad_shapes_before_the_adapter() {
             "multiple of 256",
         ),
         (2048, 64, 9, "column bound", "1 to 8 columns"),
-        (2048, 0, 1, "zero rows", "positive multiple of 4"),
+        (2048, 0, 1, "zero rows", "rows above zero"),
     ] {
         let result = ctx.matvec_q(
             &stream,
@@ -1332,20 +1330,16 @@ fn matvec_q_columns_do_not_depend_on_ncols() {
                     "{ty:?} {k} {rows} {n} {}",
                     first_diff.map_or(-1, |c| c as i64)
                 );
-                if let Some(col) = first_diff
-                    && (2..=4).contains(&n)
-                {
+                if let Some(col) = first_diff {
                     stop_worthy.push((format!("{ty:?}"), k, rows, n, col));
                 }
             }
         }
     }
-    // Columns 2..4 must be bit-identical to the 1-column launch; a difference there fails the
-    // test after the report. Columns 5..8 are reported only (verify windows then run the ncols-1
-    // kernel once per row).
+    // Every column width 2..=8 must be bit-identical to the 1-column launch.
     assert!(
         stop_worthy.is_empty(),
-        "row-invariance failures at n = 2..4: {stop_worthy:?}"
+        "row-invariance failures at n = 2..={ncols_max}: {stop_worthy:?}"
     );
 }
 
@@ -1631,7 +1625,7 @@ fn largest_gap(a: &[f32], b: &[f32]) -> (f32, f32) {
     (gap, gap / peak)
 }
 
-/// The rig of the window-against-vendored benches: the device, the flush before a cold
+/// The rig of the window-against-inhouse benches: the device, the flush before a cold
 /// launch, and the iteration counts of the warm and the cold column.
 struct AbRig<'a> {
     ctx: &'a CudaContext,
@@ -1663,16 +1657,15 @@ impl AbRig<'_> {
 
     /// One row of the table: both routes timed on the same shape, the rate of the weight bytes
     /// each reads, and the largest gap between their outputs. A wrong decode is off by a large
-    /// fraction; the 5 percent bound lets through the known Q5_0 rule difference (the vendored
+    /// fraction; the 5 percent bound lets through the known Q5_0 rule difference (the warp-per-row
     /// kernel subtracts the stored half sum, about a third of a percent) and nothing much larger.
-    /// Returns the two cold times.
     fn report(
         &self,
         label: &str,
         bytes: usize,
         outputs: (&DeviceBuffer, &DeviceBuffer, usize),
         routes: (&dyn Fn(), &dyn Fn()),
-    ) -> (f32, f32) {
+    ) {
         let (v_warm, v_cold) = self.times(routes.0);
         let (w_warm, w_cold) = self.times(routes.1);
         let (y_v, y_w, len) = outputs;
@@ -1685,7 +1678,7 @@ impl AbRig<'_> {
         let (gap, rel) = largest_gap(&a, &b);
         assert!(
             rel < 0.05,
-            "{label}: the window sums are off the vendored ones by {gap} ({rel})"
+            "{label}: the window sums are off the in-house ones by {gap} ({rel})"
         );
         let gbs = |us: f32| bytes as f64 / (us as f64 * 1e-6) / 1e9;
         println!(
@@ -1695,7 +1688,6 @@ impl AbRig<'_> {
             gbs(v_cold),
             gbs(w_cold)
         );
-        (v_cold, w_cold)
     }
 }
 
@@ -1795,14 +1787,13 @@ fn matvec_q_invariant_wide_batch_bench() {
     }
 }
 
-/// The in-house window kernel against the vendored MMVQ on the dense shapes of the design
-/// table, one route after the other on the same buffers; on Q8_0 the in-house warp-per-row
-/// kernel of the invariant entry rides as a third route. An ignored bench: it needs an
-/// exclusive timing slot on the device.
+/// The in-house window kernel against the default in-house warp-per-row matvec on the dense
+/// shapes of the design table, one route after the other on the same buffers. An ignored bench:
+/// it needs an exclusive timing slot on the device.
 #[test]
 #[ignore = "bench: exclusive timing slot"]
-fn matvec_window_vs_vendored_dense_ab_bench() {
-    if !testkit::device_present("matvec_window_vs_vendored_dense_ab_bench") {
+fn matvec_window_vs_inhouse_dense_ab_bench() {
+    if !testkit::device_present("matvec_window_vs_inhouse_dense_ab_bench") {
         return;
     }
     let ctx = CudaContext::new().expect("context");
@@ -1821,7 +1812,7 @@ fn matvec_window_vs_vendored_dense_ab_bench() {
         cold,
     };
     println!(
-        "dense | vendored warm_us cold_us | window warm_us cold_us | cold window/vendored | GB/s cold vendored window | gap abs rel"
+        "dense | inhouse warm_us cold_us | window warm_us cold_us | cold window/inhouse | GB/s cold inhouse window | gap abs rel"
     );
     for ty in [
         QuantType::Q4K,
@@ -1850,7 +1841,7 @@ fn matvec_window_vs_vendored_dense_ab_bench() {
                 x_q8.range(0, x_bytes).expect("x"),
             );
             let (y_v, y_w) = (nan_filled(&ctx, y_bytes), nan_filled(&ctx, y_bytes));
-            let vendored = || {
+            let in_house = || {
                 ctx.matvec_q(
                     &stream,
                     MatvecCall {
@@ -1863,7 +1854,7 @@ fn matvec_window_vs_vendored_dense_ab_bench() {
                         ncols: 1,
                     },
                 )
-                .expect("vendored matvec")
+                .expect("in-house matvec")
             };
             let window = || {
                 ctx.matvec_q_window(
@@ -1877,46 +1868,11 @@ fn matvec_window_vs_vendored_dense_ab_bench() {
                         rows,
                         ncols: 1,
                     },
-                    false,
                 )
                 .expect("window matvec")
             };
             let label = format!("{ty:?} {name}");
-            let (v_cold, _) =
-                ab.report(&label, w_bytes, (&y_v, &y_w, y_bytes), (&vendored, &window));
-            // The invariant entry serves Q4_K, Q5_0, Q6_K and Q8_0 from in-house warp-per-row
-            // kernels: time that route next to the two above.
-            if matches!(
-                ty,
-                QuantType::Q4K | QuantType::Q50 | QuantType::Q6K | QuantType::Q80
-            ) {
-                let y_p = nan_filled(&ctx, y_bytes);
-                let in_house = || {
-                    ctx.matvec_q_invariant(
-                        &stream,
-                        MatvecCall {
-                            ty,
-                            w: w_r,
-                            x_q8: x_r,
-                            y: y_p.range(0, y_bytes).expect("y"),
-                            k,
-                            rows,
-                            ncols: 1,
-                        },
-                    )
-                    .expect("in-house matvec")
-                };
-                let (_, cold) = ab.times(&in_house);
-                let (gap, rel) = largest_gap(
-                    &read_f32(&ctx, &y_p, y_bytes),
-                    &read_f32(&ctx, &y_v, y_bytes),
-                );
-                println!(
-                    "{label:28} in-house {ty:?} cold {cold:9.2} us, {:.0} GB/s, {:.2} of the vendored cold time, gap to vendored abs {gap:.3} rel {rel:.1e}",
-                    w_bytes as f64 / (cold as f64 * 1e-6) / 1e9,
-                    cold / v_cold
-                );
-            }
+            ab.report(&label, w_bytes, (&y_v, &y_w, y_bytes), (&in_house, &window));
         }
     }
 }
@@ -1925,8 +1881,8 @@ fn matvec_window_vs_vendored_dense_ab_bench() {
 /// entry that names the kernel. An ignored bench: it needs an exclusive timing slot.
 #[test]
 #[ignore = "bench: exclusive timing slot"]
-fn matvec_window_vs_vendored_expert_ab_bench() {
-    if !testkit::device_present("matvec_window_vs_vendored_expert_ab_bench") {
+fn matvec_window_vs_inhouse_expert_ab_bench() {
+    if !testkit::device_present("matvec_window_vs_inhouse_expert_ab_bench") {
         return;
     }
     let ctx = CudaContext::new().expect("context");
@@ -1947,7 +1903,7 @@ fn matvec_window_vs_vendored_expert_ab_bench() {
     let mut rng = testkit::Rng::new(0x7100_0002);
     let (n_expert, n_used) = (256, 8);
     println!(
-        "expert | vendored warm_us cold_us | window warm_us cold_us | cold window/vendored | GB/s cold vendored window | gap abs rel"
+        "expert | inhouse warm_us cold_us | window warm_us cold_us | cold window/inhouse | GB/s cold inhouse window | gap abs rel"
     );
     for ty in [QuantType::Q4K, QuantType::Q6K] {
         for (name, k, rows) in [("experts gate/up", 2048, 512), ("experts down", 512, 2048)] {
@@ -1978,7 +1934,7 @@ fn matvec_window_vs_vendored_expert_ab_bench() {
                 .collect();
             let ids_buf = ids_buffer(&ctx, &ids);
             let ids = ids_buf.range(0, n_used * 4).expect("ids");
-            let vendored = || {
+            let in_house = || {
                 ctx.matvec_expert_on(
                     &stream,
                     ExpertMatvecCall {
@@ -1995,9 +1951,9 @@ fn matvec_window_vs_vendored_expert_ab_bench() {
                         n_used,
                         glu_gate: None,
                     },
-                    ExpertKernel::Vendored,
+                    ExpertKernel::InHouse,
                 )
-                .expect("vendored expert matvec")
+                .expect("in-house expert matvec")
             };
             let window = || {
                 ctx.matvec_expert_on(
@@ -2027,7 +1983,7 @@ fn matvec_window_vs_vendored_expert_ab_bench() {
                 &label,
                 read_bytes,
                 (&y_v, &y_w, y_bytes),
-                (&vendored, &window),
+                (&in_house, &window),
             );
         }
     }
@@ -2062,8 +2018,8 @@ fn matvec_report_gbps() {
         ("alpha / beta", QuantType::Q80, 2048, 32),
     ];
     // The lm_head row: 417 MB of Q6_K. Skipped when less than 2 GiB stay free; the free-memory
-    // query rides the test-support entry of the same .cu.
-    let free = matvec_q::free_bytes_raw().unwrap_or(0);
+    // query rides the test-support entry of device_info.
+    let free = device_info::free_bytes_raw().unwrap_or(0);
     if free >= 2 * 1024 * 1024 * 1024 {
         shapes.push(("lm_head (Q6_K)", QuantType::Q6K, 2048, 248_320));
     } else {
@@ -2370,32 +2326,23 @@ fn matvec_q_rejects_unsound_calls_before_launching() {
         w: testkit::upload_filled(&other_ctx, 0, RIG_BYTES),
         _ctx: other_ctx,
     };
-    let cases: [(&str, &str, Spec); 20] = [
+    let cases: [(&str, &str, Spec); 19] = [
         ("k 0", "needs k as a multiple of", Spec { k: 0, ..VALID }),
         (
             "k off the Q4_K grid",
             "needs k as a multiple of",
             Spec { k: 700, ..VALID },
         ),
-        (
-            "no rows",
-            "positive multiple of 4",
-            Spec { rows: 0, ..VALID },
-        ),
-        (
-            "rows 62",
-            "positive multiple of 4",
-            Spec { rows: 62, ..VALID },
-        ),
+        ("no rows", "rows above zero", Spec { rows: 0, ..VALID }),
         (
             "no columns",
-            "takes 1 to 8 columns",
+            "takes 1 to 16 columns",
             Spec { ncols: 0, ..VALID },
         ),
         (
-            "nine columns",
-            "takes 1 to 8 columns",
-            Spec { ncols: 9, ..VALID },
+            "seventeen columns",
+            "takes 1 to 16 columns",
+            Spec { ncols: 17, ..VALID },
         ),
         (
             "rows that overflow the byte count",
@@ -3042,108 +2989,64 @@ fn matvec_q6k_matches_the_integer_reference() {
     println!("matvec q6k: max tolerance ratio {max_ratio:.3}");
 }
 
-/// The in-house Q4_K, Q5_0 and Q6_K arms against the vendored matvec on the same buffers, as
-/// a test that runs wherever a card is; the benches that compare the two are ignored. Each
-/// route holds its own against the f64 oracle within the tolerance the reference tests use, so
-/// the two are held within twice that. The shapes are those the vendored entry serves (rows a
-/// multiple of 4); the row count of 13 stays with the reference tests. Eight columns is the
-/// width at which the vendored launcher changes its geometry.
+/// `matvec_q` and `matvec_q_invariant` route identically to the in-house kernels across all four
+/// primary quant formats and widths, producing bit-identical output on the same buffers.
 #[test]
-fn in_house_arms_match_the_vendored_matvec() {
-    if !testkit::device_present("in_house_arms_match_the_vendored_matvec") {
+fn matvec_q_matches_invariant_entry_bit_for_bit() {
+    if !testkit::device_present("matvec_q_matches_invariant_entry_bit_for_bit") {
         return;
     }
     let ctx = CudaContext::new().expect("context");
     let stream = ctx.stream().expect("stream");
-    let mut max_ratio = 0.0f64;
-    for ty in [QuantType::Q4K, QuantType::Q50, QuantType::Q6K] {
-        for (k, rows) in SHAPES.into_iter().chain([PADDED_SHAPE]) {
+    for ty in TYPES {
+        for (k, rows) in SHAPES.into_iter().chain([PADDED_SHAPE, (2048, 13)]) {
+            let k = k.div_ceil(ty.block_size()) * ty.block_size();
             for ncols in [1usize, 8] {
-                let ratio = two_routes(&ctx, &stream, ty, k, rows, ncols);
-                max_ratio = max_ratio.max(ratio);
+                let seed = 0x5eed_0a0au64 + k as u64 + rows as u64 + ncols as u64;
+                let (w, x_q8, _row_bytes) = rig(&ctx, &stream, ty, k, rows, ncols, seed);
+                let w_bytes = ty.weight_bytes(rows, k).expect("size");
+                let x_bytes = q8_1_bytes(k, ncols).expect("size");
+                let y_bytes = rows * ncols * 4;
+                let (w_r, x_r) = (
+                    w.range(0, w_bytes).expect("w"),
+                    x_q8.range(0, x_bytes).expect("x"),
+                );
+                let (y_def, y_inv) = (nan_filled(&ctx, y_bytes), nan_filled(&ctx, y_bytes));
+                ctx.matvec_q(
+                    &stream,
+                    MatvecCall {
+                        ty,
+                        w: w_r,
+                        x_q8: x_r,
+                        y: y_def.range(0, y_bytes).expect("y"),
+                        k,
+                        rows,
+                        ncols,
+                    },
+                )
+                .expect("default matvec");
+                ctx.matvec_q_invariant(
+                    &stream,
+                    MatvecCall {
+                        ty,
+                        w: w_r,
+                        x_q8: x_r,
+                        y: y_inv.range(0, y_bytes).expect("y"),
+                        k,
+                        rows,
+                        ncols,
+                    },
+                )
+                .expect("invariant matvec");
+                stream.synchronize().expect("drain");
+                assert_eq!(
+                    testkit::read_bytes(&ctx, &y_def, y_bytes),
+                    testkit::read_bytes(&ctx, &y_inv, y_bytes),
+                    "{ty:?} k {k} rows {rows} ncols {ncols}: default and invariant differ"
+                );
             }
         }
     }
-    println!("in-house against vendored: max ratio to one tolerance {max_ratio:.3}");
-}
-
-/// One launch of the vendored entry and one of the invariant entry on the same weight and
-/// activation bytes: the largest ratio of their difference to one reference tolerance.
-fn two_routes(
-    ctx: &CudaContext,
-    stream: &DeviceStream,
-    ty: QuantType,
-    k: usize,
-    rows: usize,
-    ncols: usize,
-) -> f64 {
-    let seed = 0x5eed_0a0au64 + k as u64 + rows as u64 + ncols as u64;
-    let (w, x_q8, row_bytes) = rig(ctx, stream, ty, k, rows, ncols, seed);
-    let w_bytes = ty.weight_bytes(rows, k).expect("size");
-    let x_bytes = q8_1_bytes(k, ncols).expect("size");
-    let y_bytes = rows * ncols * 4;
-    let (w_r, x_r) = (
-        w.range(0, w_bytes).expect("w"),
-        x_q8.range(0, x_bytes).expect("x"),
-    );
-    let (y_v, y_p) = (nan_filled(ctx, y_bytes), nan_filled(ctx, y_bytes));
-    ctx.matvec_q(
-        stream,
-        MatvecCall {
-            ty,
-            w: w_r,
-            x_q8: x_r,
-            y: y_v.range(0, y_bytes).expect("y"),
-            k,
-            rows,
-            ncols,
-        },
-    )
-    .expect("vendored matvec");
-    ctx.matvec_q_invariant(
-        stream,
-        MatvecCall {
-            ty,
-            w: w_r,
-            x_q8: x_r,
-            y: y_p.range(0, y_bytes).expect("y"),
-            k,
-            rows,
-            ncols,
-        },
-    )
-    .expect("in-house matvec");
-    stream.synchronize().expect("drain");
-    let (vendored, in_house) = (read_f32(ctx, &y_v, y_bytes), read_f32(ctx, &y_p, y_bytes));
-    let w_host = testkit::read_bytes(ctx, &w, w_bytes);
-    let x_host = testkit::read_bytes(ctx, &x_q8, row_bytes * ncols);
-    let row_stride = ty.weight_bytes(1, k).expect("row size");
-    let mut max_ratio = 0.0f64;
-    for col in 0..ncols {
-        for row in 0..rows {
-            let (_, abs) = reference::reference_dot(
-                ty,
-                &w_host[row * row_stride..],
-                &x_host[col * row_bytes..],
-                k,
-            );
-            let tolerance = 64.0 * 2f64.powi(-24) * abs;
-            let error =
-                (in_house[col * rows + row] as f64 - vendored[col * rows + row] as f64).abs();
-            let ratio = if tolerance > 0.0 {
-                error / tolerance
-            } else {
-                error
-            };
-            max_ratio = max_ratio.max(ratio);
-            assert!(
-                error <= 2.0 * tolerance,
-                "{ty:?} k {k} rows {rows} col {col} row {row}: in-house and vendored \
-                 {error} apart, over twice the tolerance {tolerance}"
-            );
-        }
-    }
-    max_ratio
 }
 
 /// The fused arithmetic contract, pinned without a card: the host mirror of the
@@ -3534,7 +3437,7 @@ fn matvec_invariant_all_widths_1_to_16_match_single_column() {
                 }
             }
         }
-        // Invariant accepts up to 16 columns and refuses 17; vendored refuses 9.
+        // Both matvec_q_invariant and matvec_q accept up to 16 columns and refuse 17.
         let (k, rows) = (512usize, 16usize);
         let (w, x_q8, _row_bytes) = rig(&ctx, &stream, ty, k, rows, 1, 0xB078_9900 + ti as u64);
         let y = testkit::upload_filled(&ctx, 0xAA, rows * 4);
@@ -3552,7 +3455,7 @@ fn matvec_invariant_all_widths_1_to_16_match_single_column() {
             },
         );
         assert_bad_request(over_inv, "invariant 17 columns", "takes 1 to 16 columns");
-        let over_vend = ctx.matvec_q(
+        let over_default = ctx.matvec_q(
             &stream,
             MatvecCall {
                 ty,
@@ -3561,10 +3464,10 @@ fn matvec_invariant_all_widths_1_to_16_match_single_column() {
                 y: y.range(0, y.bytes()).expect("y"),
                 k,
                 rows,
-                ncols: 9,
+                ncols: 17,
             },
         );
-        assert_bad_request(over_vend, "vendored 9 columns", "takes 1 to 8 columns");
+        assert_bad_request(over_default, "default 17 columns", "takes 1 to 16 columns");
     }
 }
 

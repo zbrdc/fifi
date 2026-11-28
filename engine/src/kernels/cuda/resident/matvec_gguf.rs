@@ -1176,7 +1176,7 @@ fn gguf_matvec_refuses_bad_shapes_before_the_adapter() {
         "k off the block grid",
         "multiple of 256",
     );
-    assert_bad_request(dense(k, 0, 1), "zero rows", "positive multiple of 4");
+    assert_bad_request(dense(k, 0, 1), "zero rows", "rows above zero");
     assert_bad_request(dense(k, rows, 9), "nine columns", "1 to 8 columns");
     assert_bad_request(dense(k, rows, 0), "zero columns", "1 to 8 columns");
     let ids = ids_buffer(&ctx, &[0i32; 40]);

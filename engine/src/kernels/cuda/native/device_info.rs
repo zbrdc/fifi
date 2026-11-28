@@ -91,6 +91,22 @@ pub(in crate::kernels::cuda) fn device_integrated() -> Result<bool, c_int> {
 }
 
 #[cfg(test)]
+unsafe extern "C" {
+    #[link_name = "inference_cuda_mem_info"]
+    fn mem_info_raw(out_free: *mut usize, out_total: *mut usize, out_stage: *mut c_int) -> c_int;
+}
+
+#[cfg(test)]
+pub(in crate::kernels::cuda) fn free_bytes_raw() -> Option<usize> {
+    let (mut free, mut total) = (0usize, 0usize);
+    let mut stage = super::STAGE_NONE;
+    // SAFETY: both slots are live, writable values for the call; the entry only writes them on
+    // success.
+    let status = unsafe { mem_info_raw(&mut free, &mut total, &mut stage) };
+    (status == 0).then_some(free)
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::Path;
 

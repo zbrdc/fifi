@@ -70,3 +70,28 @@ extern "C" int inference_cuda_device_attributes(int *out_sm_count,
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }
+
+/* Test support: free and total device memory, so the microbench can skip large
+ * shapes when the device is nearly full. */
+extern "C" int inference_cuda_mem_info(size_t *out_free, size_t *out_total, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (out_free == NULL || out_total == NULL) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        size_t free_bytes = 0, total_bytes = 0;
+        const cudaError_t err = cudaMemGetInfo(&free_bytes, &total_bytes);
+        // Consume at the handling point: err is surfaced by the return below, so
+        // the slot must not keep it pending for the next entry's prior check.
+        (void)cudaGetLastError();
+        if (err == cudaSuccess) {
+            *out_free = free_bytes;
+            *out_total = total_bytes;
+        }
+        report_stage(out_stage, err == cudaSuccess ? INFERENCE_CUDA_STAGE_NONE
+                                                   : INFERENCE_CUDA_STAGE_SYNCHRONIZE);
+        return (int)err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}

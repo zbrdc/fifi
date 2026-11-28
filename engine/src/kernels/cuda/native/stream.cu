@@ -177,9 +177,7 @@ extern "C" int inference_cuda_event_query(void *event, int *out_done, int *out_s
 }
 
 /* The graph-timer trio: a timing-enabled event, an external-record that a stream capture
- * turns into an event-record node of the captured graph, and the host-side elapsed query. The
- * external-record flag and the node behavior are DeepInfer's graph-timer idea; the elapsed
- * entry follows the bench trio of matvec_q.cu. */
+ * turns into an event-record node of the captured graph, and the host-side elapsed query. */
 extern "C" int inference_cuda_timing_event_create(void **out_event, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
@@ -260,6 +258,61 @@ extern "C" int inference_cuda_event_synchronize(void *event, int *out_stage) {
         Failure failure;
         failure.record(cudaEventSynchronize((cudaEvent_t)event), INFERENCE_CUDA_STAGE_SYNCHRONIZE);
         return finish(failure, out_stage);
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+/* Test support of the matvec microbench: a raw timing event recorded on a stream, the elapsed
+ * milliseconds between two of them, and the destroy. The context tree's DeviceEvent carries no
+ * elapsed query, so the bench times its queued launches through these three entries. */
+extern "C" int inference_cuda_event_record_create(void *stream, void **out_event, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (stream == NULL || out_event == NULL) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        cudaEvent_t event = NULL;
+        cudaError_t err = cudaEventCreate(&event);
+        if (err == cudaSuccess) {
+            err = cudaEventRecord(event, (cudaStream_t)stream);
+        }
+        if (err != cudaSuccess) {
+            (void)cudaEventDestroy(event);
+            report_stage(out_stage, INFERENCE_CUDA_STAGE_LAUNCH);
+            return (int)err;
+        }
+        *out_event = event;
+        return INFERENCE_CUDA_OK;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_event_elapsed_ms(void *start, void *end, float *out_ms,
+                                               int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (start == NULL || end == NULL || out_ms == NULL) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const cudaError_t err = cudaEventElapsedTime(out_ms, (cudaEvent_t)start, (cudaEvent_t)end);
+        report_stage(out_stage, err == cudaSuccess ? INFERENCE_CUDA_STAGE_NONE
+                                                   : INFERENCE_CUDA_STAGE_SYNCHRONIZE);
+        return (int)err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_event_destroy_test(void *event, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (event == NULL) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_SYNCHRONIZE);
+        return (int)cudaEventDestroy((cudaEvent_t)event);
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }

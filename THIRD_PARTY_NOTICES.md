@@ -83,28 +83,24 @@ SOFTWARE.
   through `engine/src/kernels/cuda/native/prefill/mmq_quant.cu`, in the `block_q8_1_mmq` layout.
 - Not derived: `dequant_256` in `engine/vendor/xavier-qwen/src/repack.cu:140` repeats no ggml Q4_K or Q6_K value logic. Its Q5_K branch calls `dequant_q5k`, listed above, and its other branches widen F32 and F16 values directly.
 
-## ggml-cuda-mmq (llama.cpp CUDA MMQ and MMVQ kernels)
+## ggml-cuda-mmq (llama.cpp CUDA MMQ kernels)
 
 - Source: https://github.com/ggml-org/llama.cpp, commit `acecd56032ddc34bada14a2d978f110d9c987095`.
-- Location: `engine/vendor/ggml-cuda-mmq/`. It holds the include closure of the MMQ instances `q4_k`, `q5_0`, `q6_k`, and `q8_0`, of `quantize.cu`, `mmid.cu`, and the MMVQ files `mmvq.cu` and `mmvq.cuh`. These files were imported byte for byte from the commit above and then patched. The MMQ instances `q4_0`, `q2_0`, `q2_k`, `q3_k`, `q5_k`, `iq1_s`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`, `iq4_nl`, and `iq4_xs` were imported later from the same commit, byte for byte and unpatched; the headers already held their cases.
-- Changes: `engine/vendor/ggml-cuda-mmq/patches/` holds thirteen stored diffs. Eleven change the imported files:
+- Location: `engine/vendor/ggml-cuda-mmq/`. It holds the include closure of the MMQ instances `q4_k`, `q5_0`, `q6_k`, and `q8_0`, of `quantize.cu`, and `mmid.cu`. These files were imported byte for byte from the commit above and then patched. The MMQ instances `q4_0`, `q2_0`, `q2_k`, `q3_k`, `q5_k`, `iq1_s`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`, `iq4_nl`, and `iq4_xs` were imported later from the same commit, byte for byte and unpatched; the headers already held their cases. The previously vendored MMVQ files and their patches were removed after dense and routed-expert matvecs moved to in-house kernels.
+- Changes: `engine/vendor/ggml-cuda-mmq/patches/` holds nine stored diffs. Eight change the imported files:
   - `V-2-errors.patch`: return errors instead of ending the process.
   - `V-3a-backend-machinery.patch`: remove the ggml backend machinery that no kept source uses.
   - `V-3b-stream-fixup-device-guard.patch`: pass the stream, the fixup range, and the device facts as arguments, and check the device before every launch.
   - `V-3c-pdl-off.patch`: turn programmatic dependent launch off.
   - `V-4-trim.patch`: trim to the tile configurations for sm_72 and sm_86. Ten whole files (other tile configurations and the HIP and MUSA vendor headers) are removed.
   - `V-5-q4k-tiling-configs.patch`: make the Q4_K configurations for J 8 to 64 tiling configurations instead of stream-k.
-  - `V-MV1-mmvq.patch`: trim MMVQ to a device-only form that returns errors.
-  - `V-MV2-mmvq-every-type.patch`: restore the upstream MMVQ cases of Q4_0, Q5_0, Q8_0, Q2_0, the K-quants and the IQ types, so the expert matvec takes every type the engine reads.
-  - `V-MV3-wpr-launch-rule.patch`: make the warp-per-row Q4_K matvec the launch rule on cc 7.2 for an expert row of at most 8 K-blocks, where it gives the generic kernel's result. Its dense arm and the two environment variables that switched the arms (`INFERENCE_CUDA_MVQ_WPR`, `INFERENCE_CUDA_MVQ_WPR_DENSE`) go.
   - `V-PACK1-reference-packing.patch`: add an opt-in Q8_0 packing policy that matches the CPU reference. The default behavior of the vendor entry points does not change.
   - `V-Q1-quantize-q8-only.patch`: keep of `quantize.cu` and `quantize.cuh` only the MMQ Q8_1 packing kernel (`quantize_mmq_q8_1`), the two entries the engine calls, `quantize_mmq_q8_1_cuda_policy` and `quantize_scatter_mmq_q8_1_cuda_policy`, and the header's two block-size macros with their static asserts. The row kernel `quantize_q8_1` with its entry, the FP4 packing kernels with their helpers and entries, and the two wrappers kept for the `quantize_cuda_t` alias go. 618 lines are removed and one is added, a comment in the header; no kept line changes.
-- Two stored diffs record a state that was already on the disk when the record was repaired. They change nothing:
-  - `V-MV1b-mvq72-warp-per-row.patch`: the warp-per-row Q4_K matvec for cc 7.2 with its test arm and its two arms behind environment variables (both replaced by the launch rule of `V-MV3-wpr-launch-rule.patch`), and the fused gate+up launch of the generic MMVQ (GLU fusion when `vgate` is set; the state after `V-MV1-mmvq.patch` had launched it with no fusion). `V-MV2-mmvq-every-type.patch` was cut against the state after this diff, so it follows it in the patch chain.
+- One stored diff records a state that was already on the disk when the record was repaired. It changes nothing:
   - `V-NVFP4-instance-header.patch`: the MMQ instance nvfp4, described below.
 - `engine/vendor/ggml-cuda-mmq/provenance.json` records, for every imported file, the upstream SHA-256 and the SHA-256 after the last patch. It also records the patch chain and the hashes of the removed files.
 - `src/ggml-cuda/template-instances/mmq-instance-nvfp4.cu` instantiates the vendored MMQ template for `GGML_TYPE_NVFP4`; `engine/build.rs` compiles it. It is the commit's instance file of the same name without its two-line autogenerated header. `provenance.json` lists it as `V-NVFP4-instance-header.patch`: the file at the commit is the state before the patch, and the bytes on the disk are the state after it.
-- Shim headers: `engine/src/kernels/cuda/native/prefill/ggml_shim/` holds `ggml.h`, `ggml-impl.h`, `ggml-cuda.h`, and `unary.cuh`. Each one stands in for the llama.cpp header of the same name, so that the vendored sources compile without the rest of ggml. Most of their text is written for this tree. Lines marked `derived` are copied from the matching llama.cpp header at the commit above (MIT). `provenance.json` lists each shim with its SHA-256 and the SHA-256 of the upstream header.
+- Shim headers: `engine/src/kernels/cuda/native/prefill/ggml_shim/` holds `ggml.h`, `ggml-impl.h`, and `ggml-cuda.h`. Each one stands in for the llama.cpp header of the same name, so that the vendored sources compile without the rest of ggml. Most of their text is written for this tree. Lines marked `derived` are copied from the matching llama.cpp header at the commit above (MIT). `provenance.json` lists each shim with its SHA-256 and the SHA-256 of the upstream header.
 - License: MIT, Copyright (c) 2023-2026 The ggml authors. The license text is the one quoted in the section "llama.cpp / ggml" above. The file `engine/vendor/ggml-cuda-mmq/LICENSE` carries it (sha256 `94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d`).
 
 ## xavier-qwen

@@ -101,8 +101,6 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/swiglu_pack.cu",
     "src/kernels/cuda/native/resident/add_norm_pack.cu",
     "src/kernels/cuda/native/resident/quantize_q8_1.cu",
-    "src/kernels/cuda/native/resident/matvec_q.cu",
-    "src/kernels/cuda/native/resident/matvec_expert.cu",
     "src/kernels/cuda/native/resident/mmvq_arch.cu",
     "src/kernels/cuda/native/resident/add_rmsnorm_q8.cu",
     "src/kernels/cuda/native/resident/swiglu_q8.cu",
@@ -181,7 +179,6 @@ const CUDA_SOURCES: &[&str] = &[
 /// exception to warnings as errors), no cuBLAS. A new vendored `.cu` goes here, not at the end of
 /// `CUDA_SOURCES`; the exception covers exactly this list.
 const MMQ_VENDOR_SOURCES: &[&str] = &[
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/mmvq.cu",
     "vendor/ggml-cuda-mmq/src/ggml-cuda/quantize.cu",
     "vendor/ggml-cuda-mmq/src/ggml-cuda/mmid.cu",
     "vendor/ggml-cuda-mmq/src/ggml-cuda/template-instances/mmq-instance-iq1_s.cu",
@@ -247,7 +244,6 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/prefill/ggml_shim/ggml-cuda.h",
     "src/kernels/cuda/native/prefill/ggml_shim/ggml-impl.h",
     "src/kernels/cuda/native/prefill/ggml_shim/ggml.h",
-    "src/kernels/cuda/native/prefill/ggml_shim/unary.cuh",
     "src/kernels/cuda/native/prefill/kv8_dequant.h",
     "src/kernels/cuda/native/prefill/mmq_cases.cuh",
     "src/kernels/cuda/native/prefill/mmq_dense.h",
@@ -292,10 +288,8 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/matmul_expert.h",
     "src/kernels/cuda/native/resident/matmul_q5_0.h",
     "src/kernels/cuda/native/resident/matvec_dq.h",
-    "src/kernels/cuda/native/resident/matvec_expert.h",
     "src/kernels/cuda/native/resident/matvec_expert_q.h",
     "src/kernels/cuda/native/resident/matvec_gguf.h",
-    "src/kernels/cuda/native/resident/matvec_q.h",
     "src/kernels/cuda/native/resident/matvec_q5k.h",
     "src/kernels/cuda/native/resident/matvec_q40.h",
     "src/kernels/cuda/native/resident/matvec_q80.h",
@@ -333,7 +327,6 @@ const CUDA_HEADERS: &[&str] = &[
     "vendor/ggml-cuda-mmq/src/ggml-cuda/mmq-load-tiles.cuh",
     "vendor/ggml-cuda-mmq/src/ggml-cuda/mmq-vec-dot.cuh",
     "vendor/ggml-cuda-mmq/src/ggml-cuda/mmq.cuh",
-    "vendor/ggml-cuda-mmq/src/ggml-cuda/mmvq.cuh",
     "vendor/ggml-cuda-mmq/src/ggml-cuda/quantize.cuh",
     "vendor/ggml-cuda-mmq/src/ggml-cuda/vecdotq.cuh",
     "vendor/ggml-cuda-mmq/src/ggml-cuda/vendors/cuda.h",
@@ -507,10 +500,8 @@ fn build_cuda() {
     let arch_header = arch_list_header(&archs);
     // Static archives resolve left to right, and each compile() emits its archive's link line, so
     // the call order is the link order: the MMQ glue (it calls the main archive's arch clamp and
-    // the vendored entries), the main archive (its MMVQ glue calls the vendored objects), the
-    // vendored objects, then the runtime; the Xavier lib-test link failed with undefined cudart
-    // symbols when the runtime came first. The main archive precedes the vendored one because the
-    // MMVQ glue lives in it.
+    // the vendored entries), the main archive, the vendored objects, then the runtime; the Xavier
+    // lib-test link failed with undefined cudart symbols when the runtime came first.
     build_mmq_glue(&archs, &arch_header);
     build.compile("inference_cuda_native");
     build_mmq_vendor(&archs, &arch_header);
@@ -596,9 +587,8 @@ fn build_mmq_glue(archs: &[String], arch_header: &std::path::Path) {
 
 /// Builds the vendored MMQ objects: `-use_fast_math --extended-lambda` like the llama.cpp oracle,
 /// warnings tolerated, no cuBLAS. The archive is compiled after `inference_cuda_native` and the MMQ
-/// glue, so the glue's calls (`fifi_mmvq_launch`, `mul_mat_q_case`,
-/// `quantize_mmq_q8_1_cuda_policy`) resolve against it. `__CUDA_ARCH_LIST__` rides in the generated
-/// header of [`arch_list_header`].
+/// glue, so the glue's calls (`mul_mat_q_case`, `quantize_mmq_q8_1_cuda_policy`) resolve against
+/// it. `__CUDA_ARCH_LIST__` rides in the generated header of [`arch_list_header`].
 fn build_mmq_vendor(archs: &[String], arch_header: &std::path::Path) {
     let mut vendor = cc::Build::new();
     vendor

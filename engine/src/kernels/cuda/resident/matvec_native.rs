@@ -39,18 +39,15 @@ impl CudaContext {
             k,
             ncols: 1,
         })?;
-        self.plan_matvec(
-            &MatvecCall {
-                ty: weight.quant(),
-                w,
-                x_q8: scratch,
-                y: output,
-                k,
-                rows: weight.n_rows(),
-                ncols: 1,
-            },
-            false,
-        )?;
+        self.plan_matvec(&MatvecCall {
+            ty: weight.quant(),
+            w,
+            x_q8: scratch,
+            y: output,
+            k,
+            rows: weight.n_rows(),
+            ncols: 1,
+        })?;
         let bytes = q8_1_bytes(k, 1).ok_or_else(|| overflow("a q8_1 row"))?;
         let output_bytes = weight
             .n_rows()
