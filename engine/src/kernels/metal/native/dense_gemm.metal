@@ -99,26 +99,50 @@ static void dense_gemm_body(device const Code *w, device const float *x, device 
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint k = 0; k < kRows; ++k) {
-      const uint row = first + k * kGroups;
-      if (row >= p.rows) continue;
-      device const Code *wrow = w + size_t(row) * p.cols;
-      if (p.vector != 0u) {
-        device const uint4 *wv = reinterpret_cast<device const uint4 *>(wrow);
-        float values[8];
-        widen8(Code(0), wv[base / 8u + lane], values);
+    if (p.vector != 0u) {
+      // The step's codes of the group's rows are widened first, then a row of activations is
+      // loaded once for all of them and the chain of eight is written out. A load from the tile
+      // is the kernel's largest cost, and the written-out chain keeps the one-row product's
+      // order of operations, so its bits.
+      float values[kRows][8];
+      for (uint k = 0; k < kRows; ++k) {
+        if (first + k * kGroups >= p.rows) continue;
+        device const uint4 *wv =
+            reinterpret_cast<device const uint4 *>(w + size_t(first + k * kGroups) * p.cols);
+        widen8(Code(0), wv[base / 8u + lane], values[k]);
         for (uint i = 0; i < 8; ++i) {
-          bad[k] |= !isfinite(values[i]);
+          bad[k] |= !isfinite(values[k][i]);
         }
-        for (uint t = 0; t < M; ++t) {
-          threadgroup const float *xv = tile + t * kColumns + lane * 8u;
+      }
+      for (uint t = 0; t < M; ++t) {
+        threadgroup const float *xv = tile + t * kColumns + lane * 8u;
+        const float x0 = xv[0];
+        const float x1 = xv[1];
+        const float x2 = xv[2];
+        const float x3 = xv[3];
+        const float x4 = xv[4];
+        const float x5 = xv[5];
+        const float x6 = xv[6];
+        const float x7 = xv[7];
+        for (uint k = 0; k < kRows; ++k) {
+          if (first + k * kGroups >= p.rows) continue;
           float a = acc[k][t];
-          for (uint i = 0; i < 8; ++i) {
-            a = fma(values[i], xv[i], a);
-          }
+          a = fma(values[k][0], x0, a);
+          a = fma(values[k][1], x1, a);
+          a = fma(values[k][2], x2, a);
+          a = fma(values[k][3], x3, a);
+          a = fma(values[k][4], x4, a);
+          a = fma(values[k][5], x5, a);
+          a = fma(values[k][6], x6, a);
+          a = fma(values[k][7], x7, a);
           acc[k][t] = a;
         }
-      } else {
+      }
+    } else {
+      for (uint k = 0; k < kRows; ++k) {
+        const uint row = first + k * kGroups;
+        if (row >= p.rows) continue;
+        device const Code *wrow = w + size_t(row) * p.cols;
         for (uint c = base + lane; c < base + kColumns; c += kLanes) {
           const float value = widen(wrow[c]);
           bad[k] |= !isfinite(value);
