@@ -33,13 +33,9 @@ use crate::family::session::TokenStepper;
 use crate::kernels::cuda::prefill::attn_prep_chunk::{
     AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode,
 };
-use crate::kernels::cuda::prefill::mmq_quant::MmqPacking;
-use crate::kernels::cuda::prefill::mmq_quant::anatomy::{
-    CardQ8, Routes, card_products, card_q8_row, cpu_q8_1, dequant_mmq, dequant_q8_1, layout_of,
-};
-use crate::kernels::cuda::prefill::mmq_size::fixup_floats_max;
 use crate::kernels::cuda::resident::attn_prep::RopeParams;
 use crate::kernels::cuda::resident::matvec_q::QuantType;
+use crate::kernels::cuda::resident::quantize_q8_1::cpu_q8_1;
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, NativeWeight, device_present};
 use crate::weights::{GgufLimits, GgufWeights};
 
@@ -2380,44 +2376,6 @@ fn raw<'a>(loaded: &'a CudaWeights, name: &str) -> &'a DeviceBuffer {
     }
 }
 
-/// MMQ's pack against the matvec's bytes for the same f32 row, block by block. If both
-/// quantizers applied one rule every block would match; where they differ, the gap of the two
-/// quantized rows is the quantizers', and the rest is MMQ's arithmetic.
-fn pack_against_matvec(
-    label: &str,
-    pack: &[u8],
-    matvec: &[u8],
-    dq: &[f32],
-    pack_dq: &[f32],
-    q6: bool,
-) {
-    let (mut scales, mut codes, mut first) = (0, 0, String::new());
-    for b in 0..matvec.len() / 36 {
-        let (kb, sb) = (b / 4, b % 4);
-        let block = &pack[144 * kb..144 * (kb + 1)];
-        let pack_scale = if q6 {
-            f32::from_le_bytes(block[4 * sb..4 * sb + 4].try_into().unwrap())
-        } else {
-            le_f16_vec(&block[4 * sb..4 * sb + 2])[0]
-        };
-        let matvec_scale = le_f16_vec(&matvec[36 * b..36 * b + 2])[0];
-        let differing = (0..32)
-            .filter(|i| block[16 + 32 * sb + i] != matvec[36 * b + 4 + i])
-            .count();
-        scales += usize::from(pack_scale != matvec_scale);
-        codes += usize::from(differing > 0);
-        if first.is_empty() && (pack_scale != matvec_scale || differing > 0) {
-            first = format!(
-                "; first at block {b}: scale pack {pack_scale:e} matvec {matvec_scale:e}, {differing} of 32 codes differ"
-            );
-        }
-    }
-    eprintln!(
-        "  {label}: MMQ's pack against the matvec's bytes per 32-value block: scale differs in {scales}, codes in {codes}; the two quantized rows {:.3e} rms apart{first}",
-        relative(dq, pack_dq).0
-    );
-}
-
 /// Anatomy, not a gate: which products carry the batched route's error. From one carried state
 /// (16 tokens on the decoding routes) a 16-row chunk runs quantized with the weights of one
 /// shape and type on the decoding routes, one class per run. Prints the relative error of
@@ -2499,119 +2457,6 @@ fn card_reports_which_products_carry_the_batched_error() {
             errors[errors.len() - 1],
             mean(1),
             mean(0)
-        );
-    }
-}
-
-/// The card's quantize, matvec and MMQ on the rows the position probe saved: each kernel
-/// against the CPU product over the bytes that kernel itself wrote, which needs no model of
-/// the quantizer, and the step each takes from the f32 row. Then the head from the saved final
-/// row, which must give the saved logits row. The row is the visit's input under the mixer's
-/// norm or under the post norm; under the post norm it is a stand-in for the FFN's input, which
-/// the trace does not hold, and on an mHC visit it is a stand-in for the routed mixer input
-/// too, so the FFN lines' step is that of the stand-in row. The kernel
-/// checks hold for any row.
-#[test]
-fn card_projection_kernels_over_their_own_q8_1_bytes() {
-    let Some((ctx, loaded, weights, mut projector)) = open_rig("sensenova projection replay")
-    else {
-        return;
-    };
-    let Ok(dir) = std::env::var("SENSENOVA_PROBE_ROWS") else {
-        eprintln!("skipped: set SENSENOVA_PROBE_ROWS to the position probe's saved rows");
-        return;
-    };
-    let shape = *weights.shape();
-    let (h, plan) = (shape.hidden, weights.plan());
-    let fixup_bytes = 4 * fixup_floats_max(ctx.sm_count() as usize).unwrap();
-    let fixup = ctx.upload(&vec![0u8; fixup_bytes]).unwrap();
-    let mut replay = |label: &str, cpu_weight: &GgufMatrix, weight: &NativeWeight, row: &CardQ8| {
-        let Routes {
-            matvec: y_card,
-            mmq: y_mmq,
-            pack,
-        } = card_products(&ctx, &fixup, weight, row, MmqPacking::CpuReference).unwrap();
-        let dq = dequant_q8_1(&row.bytes, weight.k());
-        let q6 = matches!(weight.quant(), QuantType::Q6K);
-        let pack_dq = dequant_mmq(&pack, weight.k(), 1, layout_of(weight.quant())).remove(0);
-        pack_against_matvec(label, &pack, &row.bytes, &dq, &pack_dq, q6);
-        let exact = projector.linear(cpu_weight, &row.normed).unwrap();
-        let over_dq = projector.linear(cpu_weight, &dq).unwrap();
-        let over_pack = projector.linear(cpu_weight, &pack_dq).unwrap();
-        let [matvec, mmq, step, mmq_step] = [
-            (&over_dq, &y_card),
-            (&over_pack, &y_mmq),
-            (&exact, &over_dq),
-            (&exact, &y_mmq),
-        ]
-        .map(|(a, b)| relative(a, b));
-        // A correct matvec sits at f32 accumulation error against this product; a wrong one is
-        // whole percent off. MMQ takes the block's binary16 value sum for the Q4_K offset term.
-        assert!(
-            matvec.0 < 1e-4,
-            "{label}: the matvec is {:.2e} from the CPU product over its own bytes",
-            matvec.0
-        );
-        assert!(
-            mmq.0 < 2e-2,
-            "{label}: MMQ is {:.2e} from the CPU product over its own pack",
-            mmq.0
-        );
-        eprintln!(
-            "  {label}: matvec against CPU over its bytes {:.2e} rms {:.2e} max; MMQ against CPU over its pack {:.2e} rms {:.2e} max; step from f32: matvec {:.4} rms {:.4} max, MMQ {:.4} rms {:.4} max",
-            matvec.0, matvec.1, mmq.0, mmq.1, step.0, step.1, mmq_step.0, mmq_step.1
-        );
-        y_card
-    };
-    for pos in [16, 14] {
-        let card = load_rows(&dir, &format!("visits-card-{pos}"), h);
-        for il in [10, 11] {
-            let block = plan.block(plan.physical(il));
-            let layer = &weights.layers()[block];
-            for (ffn, norm) in [(false, "attn_norm"), (true, "post_attention_norm")] {
-                let stem = format!("blk.{block}");
-                let row = card_q8_row(
-                    &ctx,
-                    &card[2 * (il - 1) + 1],
-                    raw(&loaded, &format!("{stem}.{norm}.weight")),
-                    shape.eps,
-                );
-                eprintln!(
-                    "pos {pos} visit {il:2} {stem}.{norm}{}: CPU rule equals the card's q8_1 values in {} of {h}",
-                    if ffn {
-                        ", the visit's input, a stand-in row for the FFN"
-                    } else {
-                        ", the visit's input, a stand-in row on an mHC visit"
-                    },
-                    row.equal
-                );
-                for (name, cpu_weight) in row_projections(layer, ffn) {
-                    let weight = native_weight(&loaded, &format!("{stem}.{name}.weight"));
-                    replay(&format!("{stem}.{name}"), cpu_weight, weight, &row);
-                }
-            }
-        }
-        let final_row = load_rows(&dir, &format!("final-card-{pos}"), h).remove(0);
-        let head = card_q8_row(
-            &ctx,
-            &final_row,
-            raw(&loaded, "output_norm.weight"),
-            shape.eps,
-        );
-        eprintln!(
-            "pos {pos} output_norm: CPU rule equals the card's q8_1 values in {} of {h}",
-            head.equal
-        );
-        let y_card = replay(
-            "output.weight",
-            weights.output(),
-            native_weight(&loaded, "output.weight"),
-            &head,
-        );
-        let saved = load_rows(&dir, &format!("logits-card-{pos}"), shape.vocab).remove(0);
-        eprintln!(
-            "pos {pos} head replay against the saved logits row: max abs {:.2e}",
-            max_abs_diff(&saved, &y_card)
         );
     }
 }

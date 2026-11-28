@@ -8,13 +8,6 @@
 //!   of written ranges (`y` for quantize; `dst` and `fixup` for dense) before any native call.
 //! - Both launch entries only enqueue on `stream` and never allocate or synchronize.
 //! - No raw pointer or unsafe function leaves this module.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "staged in-house prefill quantized GEMM pending qualification"
-    )
-)]
 
 use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
@@ -174,10 +167,13 @@ const _: () = assert!(
 );
 
 unsafe extern "C" {
+    #[cfg(test)]
     #[link_name = "inference_cuda_gemm_q_act_bytes"]
     fn gemm_q_act_bytes_raw(k: c_int, m: c_int) -> usize;
+    #[cfg(test)]
     #[link_name = "inference_cuda_gemm_q_fixup_bytes"]
     fn gemm_q_fixup_bytes_raw(nsm: c_int) -> usize;
+    #[cfg(test)]
     #[link_name = "inference_cuda_gemm_q_grouped_act_bytes"]
     fn gemm_q_grouped_act_bytes_raw(k: c_int, total_cols: c_int) -> usize;
     #[link_name = "inference_cuda_gemm_q_quantize"]
@@ -330,12 +326,14 @@ fn check_dense(io: &GemmQDenseRaw<'_>) -> Result<(), DeviceFailure> {
 }
 
 /// Pure host query of the C activation-buffer sizing oracle.
+#[cfg(test)]
 pub(in crate::kernels::cuda) fn gemm_q_act_bytes_c(k: c_int, m: c_int) -> usize {
     // SAFETY: Pure host arithmetic in C with no pointer dereferences or side effects.
     unsafe { gemm_q_act_bytes_raw(k, m) }
 }
 
 /// Pure host query of the C fixup-scratch sizing oracle.
+#[cfg(test)]
 pub(in crate::kernels::cuda) fn gemm_q_fixup_bytes_c(nsm: c_int) -> usize {
     // SAFETY: Pure host arithmetic in C with no pointer dereferences or side effects.
     unsafe { gemm_q_fixup_bytes_raw(nsm) }
@@ -602,6 +600,7 @@ fn check_mmid(io: &GemmQMmidRaw<'_>) -> Result<(), DeviceFailure> {
 }
 
 /// Pure host query of the C grouped activation-buffer sizing oracle.
+#[cfg(test)]
 pub(in crate::kernels::cuda) fn gemm_q_grouped_act_bytes_c(k: c_int, total_cols: c_int) -> usize {
     // SAFETY: Pure host arithmetic in C with no pointer dereferences or side effects.
     unsafe { gemm_q_grouped_act_bytes_raw(k, total_cols) }

@@ -33,12 +33,12 @@ use crate::family::exl3::shapes::{chunk_combine_shape, routed_swiglu, shared_swi
 use crate::family::project::cuda::WeightLayout;
 use crate::family::spec::AttentionKind;
 use crate::family::state_words::Word;
-pub(super) use crate::kernels::cuda::prefill::mmq_mmid::Q8Cursor;
+pub(super) use crate::kernels::cuda::prefill::grouped::Q8Cursor;
 use crate::{
     EngError,
     family::gguf_model::Role,
     kernels::cuda::{
-        ArenaTensor, DeviceArena, DeviceBuffer, DeviceRange, NativeWeight, plan_arena,
+        ArenaTensor, DeviceArena, DeviceBuffer, DeviceFacts, DeviceRange, NativeWeight, plan_arena,
         prefill::{
             attn_prefill::{
                 AttnKvStorage, AttnPrefillCall, AttnPrefillSegment, AttnPrefillShape,
@@ -48,14 +48,12 @@ use crate::{
             },
             attn_prep_chunk::{AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode},
             gdn_scan_seq::{GDN_SCAN_EPS, GdnScanSeqCall, ScanShape, ScanWeights},
-            kv8_dequant::{Kv8DequantCall, Kv8DequantShape},
-            mmq_dense::{MmqDenseCall, MmqDenseInputCall},
-            mmq_facts::MmqFacts,
-            mmq_mmid::{
-                IdsGuardCall, MmidIds, MmidIdsOut, MmidShape, RoutedQuant, RoutedX, routed_gemm,
+            gemm_q::{
+                GemmQBuildIdsCall, GemmQDenseNativeCall, GemmQIds, GemmQIdsOut, GemmQIdsShape,
+                GemmQQuantizeCall, HostIds, M_MAX, dense_gemm_q_serves, gemm_q_fixup_bytes_for_sm,
             },
-            mmq_quant::{MmqPacking, q36_mmq_packing},
-            mmq_size::{NCOLS_LIMIT, fixup_floats_max},
+            grouped::{RoutedQuant, RoutedX, routed_gemm},
+            kv8_dequant::{Kv8DequantCall, Kv8DequantShape},
             swiglu_rows::SwigluRowsCall,
         },
         resident::{
@@ -717,8 +715,8 @@ pub(super) fn chunk_router_shape(dims: &MoeDims, m: usize) -> RouterShape {
 }
 
 /// The grouped-launch shape of the MoE block (stage 11).
-pub(super) fn chunk_mmid_shape(dims: &MoeDims, m: usize) -> MmidShape {
-    MmidShape {
+pub(super) fn chunk_mmid_shape(dims: &MoeDims, m: usize) -> GemmQIdsShape {
+    GemmQIdsShape {
         n_experts: dims.n_expert,
         m,
         top_k: dims.top_k,
@@ -745,13 +743,13 @@ pub(super) struct BufFacts {
     pub(super) fixup_bytes: Option<usize>,
 }
 
-/// Guards, in order: (B1) `m_sess` in `1..=4096` (the chunk cap, `NCOLS_LIMIT`); (B2) `part`
+/// Guards, in order: (B1) `m_sess` in `1..=4096` (the chunk cap, `M_MAX`); (B2) `part`
 /// at least the flat attention cap; (B3) `part` at a 16-byte-aligned offset; (B4) `nsm >= 1`;
 /// (B5) `Fixup` at least the fixup floor of `nsm` SMs.
 pub(super) fn check_bufs(f: &BufFacts) -> Result<(), EngError> {
-    if f.m_sess == 0 || f.m_sess > NCOLS_LIMIT {
+    if f.m_sess == 0 || f.m_sess > M_MAX {
         return Err(EngError::BadRequest(format!(
-            "prefill chunk: m_sess {} is outside 1..={NCOLS_LIMIT}",
+            "prefill chunk: m_sess {} is outside 1..={M_MAX}",
             f.m_sess
         )));
     }
@@ -772,7 +770,7 @@ pub(super) fn check_bufs(f: &BufFacts) -> Result<(), EngError> {
             "prefill chunk: nsm 0 is below 1".to_owned(),
         ));
     }
-    let floor = fixup_floats_max(f.nsm)? * 4;
+    let floor = gemm_q_fixup_bytes_for_sm(f.nsm)?;
     if let Some(bytes) = f.fixup_bytes
         && bytes < floor
     {
@@ -789,7 +787,7 @@ pub(super) struct ChunkBufs<'a> {
     views: ChunkViews<'a>,
     part: DeviceRange<'a>,
     kv8_staging: Option<Kv8Staging<'a>>,
-    /// `MmqFacts.nsm` of the constructor's facts; stage 5a's `sm_count`.
+    /// `DeviceFacts.nsm` of the constructor's facts; stage 5a's `sm_count`.
     nsm: usize,
     m_sess: usize,
 }
@@ -798,7 +796,7 @@ impl<'a> ChunkBufs<'a> {
     pub(super) fn new(
         views: ChunkViews<'a>,
         part: DeviceRange<'a>,
-        facts: MmqFacts,
+        facts: DeviceFacts,
         m_sess: usize,
     ) -> Result<Self, EngError> {
         check_bufs(&BufFacts {
@@ -1279,7 +1277,7 @@ pub(super) fn check_run(f: &RunFacts) -> Result<(), EngError> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ChunkKernelClass {
     #[default]
-    ProductionMmq,
+    Production,
     DenseMmvq,
     AllMmvq,
 }
@@ -1382,7 +1380,7 @@ impl<'r, 'w> ChunkRun<'r, 'w> {
             tiered: None,
             segmented_parts: std::cell::Cell::new(0),
             #[cfg(test)]
-            kernel_class: ChunkKernelClass::ProductionMmq,
+            kernel_class: ChunkKernelClass::Production,
         })
     }
 
@@ -1463,27 +1461,28 @@ impl ChunkRun<'_, '_> {
     fn dense_input(
         &self,
         launch: &Launch<'_>,
-        call: MmqDenseInputCall<'_>,
+        call: GemmQQuantizeCall<'_>,
     ) -> Result<(), EngError> {
         #[cfg(test)]
-        if self.kernel_class != ChunkKernelClass::ProductionMmq {
+        if self.kernel_class != ChunkKernelClass::Production {
             return diagnostic_dense_input(launch, call);
         }
-        launch.ctx.mmq_dense_input(launch.stream, call)
+        launch.ctx.gemm_q_quantize(launch.stream, call)
     }
 
-    fn dense(&self, launch: &Launch<'_>, call: MmqDenseCall<'_>) -> Result<(), EngError> {
+    fn dense(&self, launch: &Launch<'_>, call: GemmQDenseNativeCall<'_>) -> Result<(), EngError> {
         #[cfg(test)]
-        if self.kernel_class != ChunkKernelClass::ProductionMmq {
+        if self.kernel_class != ChunkKernelClass::Production {
             return diagnostic_dense(launch, call);
         }
-        launch.ctx.mmq_dense(launch.stream, call)
+        launch.ctx.gemm_q_dense_native(launch.stream, call)
     }
 }
 
-/// True when the dequantizing GEMM serves the type (see `QuantType::uses_dequantizing_gemm`).
-fn gemm_dq_ty(quant: crate::kernels::cuda::resident::matvec_q::QuantType) -> bool {
-    quant.uses_dequantizing_gemm()
+/// True when the dequantizing GEMM serves `weight` on `ctx`: dequantizing-only types,
+/// pre-Ampere GPUs, or off-grid `k`.
+fn use_gemm_dq(ctx: &crate::kernels::cuda::CudaContext, weight: &NativeWeight) -> bool {
+    weight.quant().uses_dequantizing_gemm() || !dense_gemm_q_serves(ctx, weight)
 }
 
 /// The per-launch FIFI_DELTA_TRACE probe, cached: every projection launch would
@@ -1512,7 +1511,7 @@ fn dense_gemm_dq(
 ) -> Result<bool, EngError> {
     use crate::kernels::cuda::prefill::gemm_dq::GemmDqTypedCall;
     let quant = weight.quant();
-    if !gemm_dq_ty(quant) {
+    if !use_gemm_dq(ctx, weight) {
         return Ok(false);
     }
     // Which-kernel-ran proof: with FIFI_DELTA_TRACE set, every projection the
@@ -1609,7 +1608,7 @@ pub(super) fn quant_a(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<
     };
     let mut rep = None;
     for &role in members {
-        if !gemm_dq_ty(ctx.weights.native(role)?.quant()) {
+        if !use_gemm_dq(ctx.launch.ctx, ctx.weights.native(role)?) {
             rep = Some(role);
             break;
         }
@@ -1622,21 +1621,20 @@ pub(super) fn quant_a(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<
     quantize_q8x(run, ctx, ctx.weights.native(rep)?)
 }
 
-/// Quantizes the layer's shared `Q8X` buffer for the q8_1 layout of `weight`, unless it holds
-/// that layout already.
+/// Quantizes the layer's shared `Q8X` buffer into universal packed Q8_1, unless it is already
+/// quantized for this layer.
 fn quantize_q8x(
     run: &ChunkRun<'_, '_>,
     ctx: &LayerCtx<'_, '_>,
     weight: &NativeWeight,
 ) -> Result<(), EngError> {
-    ctx.q8x.ensure(weight.quant(), || {
+    ctx.q8x.ensure(|| {
         run.dense_input(
             ctx.launch,
-            MmqDenseInputCall {
-                packing: q36_mmq_packing(MmqPacking::CpuReference),
-                weight,
-                m: run.rows.m(),
+            GemmQQuantizeCall {
+                k: weight.k(),
                 row_stride: run.model.geometry.hidden,
+                m: run.rows.m(),
                 x: run.v(ChunkSlot::X)?,
                 y: run.v(ChunkSlot::Q8X)?,
             },
@@ -1713,7 +1711,7 @@ pub(super) fn delta_proj(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resu
             m,
         )? {
             quantize_q8x(run, ctx, weight)?;
-            let call = MmqDenseCall {
+            let call = GemmQDenseNativeCall {
                 weight,
                 w_seg,
                 m,
@@ -1792,17 +1790,16 @@ pub(super) fn delta_scan(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resu
 pub(super) fn quant_d_out(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<(), EngError> {
     let launch = ctx.launch;
     let weight = ctx.weights.native(Role::SsmOut)?;
-    if gemm_dq_ty(weight.quant()) {
+    if use_gemm_dq(launch.ctx, weight) {
         // ssm_out reads the f32 rows through the dequantizing GEMM: Q8OD stays idle.
         return Ok(());
     }
     run.dense_input(
         launch,
-        MmqDenseInputCall {
-            packing: q36_mmq_packing(MmqPacking::CpuReference),
-            weight,
-            m: run.rows.m(),
+        GemmQQuantizeCall {
+            k: weight.k(),
             row_stride: run.model.geometry.delta.value_width,
+            m: run.rows.m(),
             x: run.v(ChunkSlot::OOut)?,
             y: run.v(ChunkSlot::Q8OD)?,
         },
@@ -1827,7 +1824,7 @@ pub(super) fn ssm_out(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<
     )? {
         run.dense(
             launch,
-            MmqDenseCall {
+            GemmQDenseNativeCall {
                 weight: ctx.weights.native(Role::SsmOut)?,
                 w_seg: None,
                 m,
@@ -1863,7 +1860,7 @@ pub(super) fn attn_proj(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resul
             quantize_q8x(run, ctx, weight)?;
             run.dense(
                 launch,
-                MmqDenseCall {
+                GemmQDenseNativeCall {
                     weight,
                     w_seg: None,
                     m,
@@ -2372,17 +2369,16 @@ pub(super) fn attn_flash_fp16(
 pub(super) fn quant_a_out(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<(), EngError> {
     let launch = ctx.launch;
     let weight = ctx.weights.native(Role::AttnOutput)?;
-    if gemm_dq_ty(weight.quant()) {
+    if use_gemm_dq(launch.ctx, weight) {
         // attn_out reads the f32 rows through the dequantizing GEMM: Q8OA stays idle.
         return Ok(());
     }
     run.dense_input(
         launch,
-        MmqDenseInputCall {
-            packing: q36_mmq_packing(MmqPacking::CpuReference),
-            weight,
-            m: run.rows.m(),
+        GemmQQuantizeCall {
+            k: weight.k(),
             row_stride: run.model.geometry.attn.q_width,
+            m: run.rows.m(),
             x: run.v(ChunkSlot::AttnOut)?,
             y: run.v(ChunkSlot::Q8OA)?,
         },
@@ -2407,7 +2403,7 @@ pub(super) fn attn_out(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result
     )? {
         run.dense(
             launch,
-            MmqDenseCall {
+            GemmQDenseNativeCall {
                 weight: ctx.weights.native(Role::AttnOutput)?,
                 w_seg: None,
                 m,
@@ -2653,23 +2649,13 @@ fn run_chunk_tiered(
     let gu = d.get(ChunkSlot::Gu)?;
     let (up_off, up_len) = routed_up_view(gu.bytes(), dims)?;
     let up_dst = gu.buffer().range(gu.offset() + up_off, up_len)?;
-    let launch_mmid = |weight: &NativeWeight,
-                       ids_set: &MmidIds<'_>,
-                       x: &RoutedX<'_, '_>,
-                       ld: usize,
-                       dst: DeviceRange<'_>|
-     -> Result<(), EngError> {
-        routed_gemm(
-            ctx,
-            stream,
-            weight,
-            ids_set,
-            x,
-            ld,
-            dst,
-            d.get(ChunkSlot::Fixup)?,
-        )
-    };
+    let launch_mmid =
+        |weight: &NativeWeight,
+         ids_set: &GemmQIds<'_>,
+         x: &RoutedX<'_, '_>,
+         ld: usize,
+         dst: DeviceRange<'_>|
+         -> Result<(), EngError> { routed_gemm(ctx, stream, weight, ids_set, x, ld, dst) };
     let q8s = RoutedX {
         q8: d.get(ChunkSlot::Q8S)?,
         rows: io.x2,
@@ -2677,8 +2663,6 @@ fn run_chunk_tiered(
         per_slot: false,
         quant: RoutedQuant {
             ids: &ids.combined,
-            gather: false,
-            packing: q36_mmq_packing(MmqPacking::CpuReference),
             cursor: Q8Cursor::default(),
         },
     };
@@ -2707,8 +2691,6 @@ fn run_chunk_tiered(
         per_slot: true,
         quant: RoutedQuant {
             ids: &ids.combined,
-            gather: true,
-            packing: q36_mmq_packing(MmqPacking::Vendor),
             cursor: Q8Cursor::default(),
         },
     };
@@ -2716,7 +2698,7 @@ fn run_chunk_tiered(
         eprintln!(
             "tiered-chunk: gather: k={} ncols={}",
             dims.inter,
-            ids.combined.shape().ne_get_rows()
+            ids.combined.shape().total_cols()
         );
     }
     mark(Stage::MoeGather)?;
@@ -2961,13 +2943,13 @@ pub(super) fn group_tiered_picks(
 /// families). The cold set is `None` when the layer stages no expert (a grouped launch
 /// refuses `n_experts < 1`).
 pub(super) struct TieredLaunchIds<'b> {
-    pub(super) combined: crate::kernels::cuda::prefill::mmq_mmid::MmidIds<'b>,
-    pub(super) bank: crate::kernels::cuda::prefill::mmq_mmid::MmidIds<'b>,
-    pub(super) cold: Option<crate::kernels::cuda::prefill::mmq_mmid::MmidIds<'b>>,
+    pub(super) combined: GemmQIds<'b>,
+    pub(super) bank: GemmQIds<'b>,
+    pub(super) cold: Option<GemmQIds<'b>>,
 }
 
 /// Builds, uploads and wraps the grouped ids from the chunk plan: one dense
-/// `MmidIds::from_host` writes the combined tables (the full permutation), then the
+/// `GemmQIds::from_host` writes the combined tables (the full permutation), then the
 /// bank and cold launches WRAP the same device tables over their column spans — the
 /// bank reads the bounds head, the cold the tail at byte offset `slots * 4`, so no
 /// second upload can race the launches' reads.
@@ -2979,7 +2961,6 @@ fn build_tiered_host_ids<'b>(
     slots: usize,
     d: &'b ChunkViews<'b>,
 ) -> Result<TieredLaunchIds<'b>, EngError> {
-    use crate::kernels::cuda::prefill::mmq_mmid as mmid;
     let groups = group_tiered_picks(
         &plan.slot_ids,
         &plan.device_weights,
@@ -2989,12 +2970,6 @@ fn build_tiered_host_ids<'b>(
         slots,
     )?;
     let (ne, cold_count) = (m * top_k, groups.cold_count);
-    // The cold span pads its channel count to the shape rule's minimum of top_k
-    // (zero-width experts — the kernel's tiles exit immediately on an empty channel),
-    // and the DENSE table must carry that same padding: from_host is the one upload,
-    // so the padded bounds entries [slots+cold_count+1, slots+channels+1) reach the
-    // device here — otherwise the cold launch reads stale scratch bytes as bounds
-    // whenever cold_count < top_k (a small or warm tail piece).
     let channels = if cold_count > 0 {
         cold_count.max(top_k)
     } else {
@@ -3004,57 +2979,52 @@ fn build_tiered_host_ids<'b>(
     dense_bounds.resize(slots + channels + 1, i32::try_from(ne).unwrap_or(i32::MAX));
     let bank_columns = usize::try_from(dense_bounds[slots]).unwrap_or(0);
     let table =
-        |bounds: crate::kernels::cuda::DeviceRange<'b>| -> Result<mmid::MmidIdsOut<'b>, EngError> {
-            Ok(mmid::MmidIdsOut {
+        |bounds: crate::kernels::cuda::DeviceRange<'b>| -> Result<GemmQIdsOut<'b>, EngError> {
+            Ok(GemmQIdsOut {
                 ids_src1: d.get(ChunkSlot::IdsSrc1)?,
                 ids_dst: d.get(ChunkSlot::IdsDst)?,
                 expert_bounds: bounds,
             })
         };
-    // The dense set: every expert of both stacks in one table, a full permutation,
-    // padded to the cold span's channel count.
-    let combined = mmid::MmidIds::from_host(
+    let combined = GemmQIds::from_host(
         stream,
-        mmid::MmidShape {
+        GemmQIdsShape {
             n_experts: slots + channels,
             m,
             top_k,
         },
-        mmid::HostIds {
+        HostIds {
             ids_dst: &groups.ids_dst,
             expert_bounds: &dense_bounds,
         },
         table(d.get(ChunkSlot::ExpertBounds)?)?,
     )?;
-    // The bank span: the bounds head, uploaded by the dense set above.
-    let bank = mmid::MmidIds::wrap(
-        mmid::MmidShape {
+    let bank = GemmQIds::wrap(
+        GemmQIdsShape {
             n_experts: slots,
             m,
             top_k,
         },
-        mmid::HostIds {
+        HostIds {
             ids_dst: &groups.ids_dst,
             expert_bounds: &dense_bounds[..slots + 1],
         },
         (0, bank_columns),
         table(d.get(ChunkSlot::ExpertBounds)?)?,
     )?;
-    // The cold span: the bounds tail at byte offset `slots * 4`, already padded by
-    // the dense table above.
     let cold = if cold_count > 0 {
         let bounds = dense_bounds[slots..].to_vec();
         let whole = d.get(ChunkSlot::ExpertBounds)?;
         let tail = whole
             .buffer()
             .range(whole.offset() + slots * 4, (channels + 1) * 4)?;
-        Some(mmid::MmidIds::wrap(
-            mmid::MmidShape {
+        Some(GemmQIds::wrap(
+            GemmQIdsShape {
                 n_experts: channels,
                 m,
                 top_k,
             },
-            mmid::HostIds {
+            HostIds {
                 ids_dst: &groups.ids_dst,
                 expert_bounds: &bounds,
             },
@@ -3118,22 +3088,21 @@ pub(super) fn run_chunk_shared(
             col_off,
             m,
         )? {
-            q8x2.ensure(weight.quant(), || {
-                ctx.mmq_dense_input(
+            q8x2.ensure(|| {
+                ctx.gemm_q_quantize(
                     stream,
-                    MmqDenseInputCall {
-                        packing: q36_mmq_packing(MmqPacking::CpuReference),
-                        weight,
-                        m,
+                    GemmQQuantizeCall {
+                        k: weight.k(),
                         row_stride: dims.hidden,
+                        m,
                         x: io.x2,
                         y: d.get(ChunkSlot::Q8X2)?,
                     },
                 )
             })?;
-            ctx.mmq_dense(
+            ctx.gemm_q_dense_native(
                 stream,
-                MmqDenseCall {
+                GemmQDenseNativeCall {
                     weight,
                     w_seg: None,
                     m,
@@ -3157,14 +3126,13 @@ pub(super) fn run_chunk_shared(
             act: d.get(ChunkSlot::ActSh)?,
         },
     )?;
-    if !gemm_dq_ty(down_w.quant()) {
-        ctx.mmq_dense_input(
+    if !use_gemm_dq(ctx, down_w) {
+        ctx.gemm_q_quantize(
             stream,
-            MmqDenseInputCall {
-                packing: q36_mmq_packing(MmqPacking::CpuReference),
-                weight: down_w,
-                m,
+            GemmQQuantizeCall {
+                k: down_w.k(),
                 row_stride: dims.shared_inter,
+                m,
                 x: d.get(ChunkSlot::ActSh)?,
                 y: d.get(ChunkSlot::Q8Ash)?,
             },
@@ -3182,9 +3150,9 @@ pub(super) fn run_chunk_shared(
         0,
         m,
     )? {
-        ctx.mmq_dense(
+        ctx.gemm_q_dense_native(
             stream,
-            MmqDenseCall {
+            GemmQDenseNativeCall {
                 weight: down_w,
                 w_seg: None,
                 m,
@@ -3216,18 +3184,16 @@ pub(super) fn run_chunk_routed_timed(
 ) -> Result<(), EngError> {
     let (ctx, stream, m, dims, d) = (launch.ctx, launch.stream, io.m, &io.dims, io.scratch);
     // 11, the ids guard and builder.
-    let ids = ctx.mmq_build_ids(
+    let ids = ctx.gemm_q_build_ids(
         stream,
-        IdsGuardCall {
+        GemmQBuildIdsCall {
             shape: chunk_mmid_shape(dims, m),
             ids: io.ids,
             ids_g: d.get(ChunkSlot::IdsG)?,
-            status: Some(io.status),
-        },
-        MmidIdsOut {
             ids_src1: d.get(ChunkSlot::IdsSrc1)?,
             ids_dst: d.get(ChunkSlot::IdsDst)?,
             expert_bounds: d.get(ChunkSlot::ExpertBounds)?,
+            status: Some(io.status),
         },
     )?;
     // 12, the scatter quantize of the gate/up input, for the stacks that read q8_1.
@@ -3245,16 +3211,7 @@ pub(super) fn run_chunk_routed_timed(
         if let Some(timing) = timing.as_deref_mut() {
             timing.start(index, weight, stream)?;
         }
-        routed_gemm(
-            ctx,
-            stream,
-            weight,
-            &ids,
-            x,
-            ld,
-            dst,
-            d.get(ChunkSlot::Fixup)?,
-        )?;
+        routed_gemm(ctx, stream, weight, &ids, x, ld, dst)?;
         if let Some(timing) = timing.as_deref_mut() {
             timing.finish(index, stream)?;
         }
@@ -3267,8 +3224,6 @@ pub(super) fn run_chunk_routed_timed(
         per_slot: false,
         quant: RoutedQuant {
             ids: &ids,
-            gather: false,
-            packing: q36_mmq_packing(MmqPacking::CpuReference),
             cursor: Q8Cursor::default(),
         },
     };
@@ -3294,8 +3249,6 @@ pub(super) fn run_chunk_routed_timed(
         per_slot: true,
         quant: RoutedQuant {
             ids: &ids,
-            gather: true,
-            packing: q36_mmq_packing(MmqPacking::CpuReference),
             cursor: Q8Cursor::default(),
         },
     };
@@ -3416,7 +3369,7 @@ fn chunk_moe(
         unreachable!("the tiered arm returned above");
     };
     #[cfg(test)]
-    if run.kernel_class != ChunkKernelClass::ProductionMmq {
+    if run.kernel_class != ChunkKernelClass::Production {
         diagnostic_shared(launch, moe, &io)?;
         if run.kernel_class == ChunkKernelClass::AllMmvq {
             diagnostic_routed(launch, moe, &io)?;
@@ -3835,18 +3788,16 @@ pub(super) mod phase_timing {
         marks: &mut PhaseMarks,
     ) -> Result<(), EngError> {
         let (ctx, stream, m, dims, d) = (launch.ctx, launch.stream, io.m, &io.dims, io.scratch);
-        let ids = ctx.mmq_build_ids(
+        let ids = ctx.gemm_q_build_ids(
             stream,
-            IdsGuardCall {
+            GemmQBuildIdsCall {
                 shape: chunk_mmid_shape(dims, m),
                 ids: io.ids,
                 ids_g: d.get(ChunkSlot::IdsG)?,
-                status: Some(io.status),
-            },
-            MmidIdsOut {
                 ids_src1: d.get(ChunkSlot::IdsSrc1)?,
                 ids_dst: d.get(ChunkSlot::IdsDst)?,
                 expert_bounds: d.get(ChunkSlot::ExpertBounds)?,
+                status: Some(io.status),
             },
         )?;
         let gate = native_stack(&mw.gate)?;
@@ -3857,16 +3808,7 @@ pub(super) mod phase_timing {
         let up_dst = gu.buffer().range(gu.offset() + up_off, up_len)?;
         let launch_mmid =
             |weight: &NativeWeight, x: &RoutedX<'_, '_>, ld: usize, dst: DeviceRange<'_>| {
-                routed_gemm(
-                    ctx,
-                    stream,
-                    weight,
-                    &ids,
-                    x,
-                    ld,
-                    dst,
-                    d.get(ChunkSlot::Fixup)?,
-                )
+                routed_gemm(ctx, stream, weight, &ids, x, ld, dst)
             };
         let q8s = RoutedX {
             q8: d.get(ChunkSlot::Q8S)?,
@@ -3875,8 +3817,6 @@ pub(super) mod phase_timing {
             per_slot: false,
             quant: RoutedQuant {
                 ids: &ids,
-                gather: false,
-                packing: q36_mmq_packing(MmqPacking::CpuReference),
                 cursor: Q8Cursor::default(),
             },
         };
@@ -3900,8 +3840,6 @@ pub(super) mod phase_timing {
             per_slot: true,
             quant: RoutedQuant {
                 ids: &ids,
-                gather: true,
-                packing: q36_mmq_packing(MmqPacking::CpuReference),
                 cursor: Q8Cursor::default(),
             },
         };
@@ -4388,9 +4326,9 @@ mod kernel_diagnostics {
 
     pub(super) fn diagnostic_dense_input(
         launch: &Launch<'_>,
-        call: MmqDenseInputCall<'_>,
+        call: GemmQQuantizeCall<'_>,
     ) -> Result<(), EngError> {
-        let k = call.weight.k();
+        let k = call.k;
         let x_stride = product(call.row_stride, 4)?;
         let x_bytes = product(k, 4)?;
         let q_stride = q8_1_bytes(k, 1).ok_or_else(refusal)?;
@@ -4413,13 +4351,13 @@ mod kernel_diagnostics {
 
     pub(super) fn diagnostic_dense(
         launch: &Launch<'_>,
-        call: MmqDenseCall<'_>,
+        call: GemmQDenseNativeCall<'_>,
     ) -> Result<(), EngError> {
         if call.weight.experts().is_some() {
             return Err(refusal());
         }
         // A segmented call reads only its rows of the weight, mirroring the production
-        // w_seg slice of mmq_dense (the GDN fusion).
+        // w_seg slice of gemm_q_dense_native (the GDN fusion).
         let (w_off, n) = call.w_seg.unwrap_or((0, call.weight.n_rows()));
         let k = call.weight.k();
         let q_stride = q8_1_bytes(k, 1).ok_or_else(refusal)?;
@@ -4463,14 +4401,12 @@ mod kernel_diagnostics {
         let gate = native_dense(&mw.shared_gate)?;
         let up = native_dense(&mw.shared_up)?;
         let down = native_dense(&mw.shared_down)?;
-        let packing = q36_mmq_packing(MmqPacking::CpuReference);
         diagnostic_dense_input(
             launch,
-            MmqDenseInputCall {
-                packing,
-                weight: gate,
-                m,
+            GemmQQuantizeCall {
+                k: gate.k(),
                 row_stride: dims.hidden,
+                m,
                 x: io.x2,
                 y: d.get(ChunkSlot::Q8X2)?,
             },
@@ -4478,7 +4414,7 @@ mod kernel_diagnostics {
         for (weight, (ld, col_off)) in [(gate, shared_cols(dims)[0]), (up, shared_cols(dims)[1])] {
             diagnostic_dense(
                 launch,
-                MmqDenseCall {
+                GemmQDenseNativeCall {
                     weight,
                     w_seg: None,
                     m,
@@ -4500,18 +4436,17 @@ mod kernel_diagnostics {
         )?;
         diagnostic_dense_input(
             launch,
-            MmqDenseInputCall {
-                packing,
-                weight: down,
-                m,
+            GemmQQuantizeCall {
+                k: down.k(),
                 row_stride: dims.shared_inter,
+                m,
                 x: d.get(ChunkSlot::ActSh)?,
                 y: d.get(ChunkSlot::Q8Ash)?,
             },
         )?;
         diagnostic_dense(
             launch,
-            MmqDenseCall {
+            GemmQDenseNativeCall {
                 weight: down,
                 w_seg: None,
                 m,
@@ -4586,23 +4521,24 @@ mod kernel_diagnostics {
         // Keep chunk status validation. The native expert kernel reads the original ids,
         // like production decode; valid router output has exactly the same pick order.
         // The guarded copy is not read beyond its arena lifetime (the Ids phase).
-        launch.ctx.mmq_ids_guard(
+        launch.ctx.gemm_q_build_ids(
             launch.stream,
-            IdsGuardCall {
+            GemmQBuildIdsCall {
                 shape: chunk_mmid_shape(dims, m),
                 ids: io.ids,
                 ids_g: d.get(ChunkSlot::IdsG)?,
+                ids_src1: d.get(ChunkSlot::IdsSrc1)?,
+                ids_dst: d.get(ChunkSlot::IdsDst)?,
+                expert_bounds: d.get(ChunkSlot::ExpertBounds)?,
                 status: Some(io.status),
             },
         )?;
-        let packing = q36_mmq_packing(MmqPacking::CpuReference);
         diagnostic_dense_input(
             launch,
-            MmqDenseInputCall {
-                packing,
-                weight: gate,
-                m,
+            GemmQQuantizeCall {
+                k: gate.k(),
                 row_stride: dims.hidden,
+                m,
                 x: io.x2,
                 y: d.get(ChunkSlot::Q8S)?,
             },
@@ -4642,11 +4578,10 @@ mod kernel_diagnostics {
         )?;
         diagnostic_dense_input(
             launch,
-            MmqDenseInputCall {
-                packing,
-                weight: down,
-                m: product(m, dims.top_k)?,
+            GemmQQuantizeCall {
+                k: down.k(),
                 row_stride: dims.inter,
+                m: product(m, dims.top_k)?,
                 x: d.get(ChunkSlot::Act)?,
                 y: d.get(ChunkSlot::Q8Act)?,
             },

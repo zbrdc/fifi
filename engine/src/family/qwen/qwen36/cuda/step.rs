@@ -745,7 +745,7 @@ impl<'a> QwenResidentStep<'a> {
             moe_dims: moe_dims(&res.dims),
             prefill: None,
             #[cfg(test)]
-            chunk_kernel_class: super::prefill::ChunkKernelClass::ProductionMmq,
+            chunk_kernel_class: super::prefill::ChunkKernelClass::Production,
             state,
             word,
             event,
@@ -920,7 +920,7 @@ impl<'a> QwenResidentStep<'a> {
         if fixed {
             admit.cap = fixed_chunk_rows(layout.kv.capacity, admit.cap);
         }
-        let facts = self.context.mmq_device_facts()?;
+        let facts = self.context.device_facts()?;
         let mut costs = chunk_costs(&self.res.dims, facts.nsm)?;
         if admit.cap == 4096 {
             costs.insert(

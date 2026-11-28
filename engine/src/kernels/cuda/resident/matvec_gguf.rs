@@ -1717,9 +1717,8 @@ fn grouped_ids(
 #[test]
 #[ignore = "device: needs the card"]
 fn gguf_grouped_prefill_gemm_matches_the_cpu_reference() {
-    use crate::kernels::cuda::prefill::mmq_mmid::{
-        DqMmidCall, HostIds, MmidIds, MmidIdsOut, MmidShape, MmidWeight,
-    };
+    use crate::kernels::cuda::prefill::gemm_q::{GemmQIds, GemmQIdsOut, GemmQIdsShape, HostIds};
+    use crate::kernels::cuda::prefill::grouped::{DqMmidCall, GroupedWeight};
     if !testkit::device_present("gguf_grouped_prefill_gemm_matches_the_cpu_reference") {
         return;
     }
@@ -1820,24 +1819,24 @@ fn gguf_grouped_prefill_gemm_matches_the_cpu_reference() {
                 let y = testkit::upload_filled(&ctx, 0xAA, y_bytes);
                 let heavy = (case.n_experts >= 64).then_some(5);
                 let (ids_dst, bounds) = grouped_ids(case, &mut rng, *skip_first, heavy);
-                let shape = MmidShape {
+                let shape = GemmQIdsShape {
                     n_experts: case.n_experts,
                     m: case.m,
                     top_k: case.top_k,
                 };
                 let src1 = testkit::upload_filled(&ctx, 0, slots * 4);
-                let dst = testkit::upload_filled(&ctx, 0, (slots + case.m + 127) * 4);
+                let dst = testkit::upload_filled(&ctx, 0, slots * 4);
                 let bnd = testkit::upload_filled(&ctx, 0, (case.n_experts + 1) * 4);
-                let ids = MmidIds::from_host(
+                let ids = GemmQIds::from_host(
                     &stream,
                     shape,
                     HostIds {
                         ids_dst: &ids_dst,
                         expert_bounds: &bounds,
                     },
-                    MmidIdsOut {
+                    GemmQIdsOut {
                         ids_src1: src1.range(0, slots * 4).expect("src1"),
-                        ids_dst: dst.range(0, (slots + case.m + 127) * 4).expect("dst"),
+                        ids_dst: dst.range(0, slots * 4).expect("dst"),
                         expert_bounds: bnd.range(0, (case.n_experts + 1) * 4).expect("bounds"),
                     },
                 )
@@ -1846,7 +1845,7 @@ fn gguf_grouped_prefill_gemm_matches_the_cpu_reference() {
                     &stream,
                     DqMmidCall {
                         shape,
-                        weight: MmidWeight {
+                        weight: GroupedWeight {
                             base: w.range(0, w_bytes.len()).expect("w"),
                             ty,
                             k,
@@ -1927,14 +1926,12 @@ fn dot_ref_f64(w: &[f64], x: &[f64]) -> (f64, f64) {
 /// The grouped GEMM over the three expert stacks of one Qwen3.6-shaped MoE layer (256 experts,
 /// top 8, hidden 2048, expert width 512: gate and up `k 2048, n 512`, down `k 512, n 2048`) at
 /// 1,024, 2,048 and 4,096 tokens, uniform random routing: milliseconds per layer, times 40
-/// layers, and the TFLOP/s of the three launches. The Q4_K row of the vendored grouped MMQ at
-/// the same shapes is `mmq_mmid::tests::speed`.
+/// layers, and the TFLOP/s of the three launches.
 #[test]
 #[ignore = "bench: exclusive timing slot"]
 fn gguf_grouped_prefill_report_layer_ms() {
-    use crate::kernels::cuda::prefill::mmq_mmid::{
-        DqMmidCall, HostIds, MmidIds, MmidIdsOut, MmidShape, MmidWeight,
-    };
+    use crate::kernels::cuda::prefill::gemm_q::{GemmQIds, GemmQIdsOut, GemmQIdsShape, HostIds};
+    use crate::kernels::cuda::prefill::grouped::{DqMmidCall, GroupedWeight};
     if !testkit::device_present("gguf_grouped_prefill_report_layer_ms") {
         return;
     }
@@ -1982,24 +1979,24 @@ fn gguf_grouped_prefill_report_layer_ms() {
             };
             let slots = m * top_k;
             let (ids_dst, bounds) = grouped_ids(&case, &mut rng, false, None);
-            let shape = MmidShape {
+            let shape = GemmQIdsShape {
                 n_experts,
                 m,
                 top_k,
             };
             let src1 = testkit::upload_filled(&ctx, 0, slots * 4);
-            let dst = testkit::upload_filled(&ctx, 0, (slots + m + 127) * 4);
+            let dst = testkit::upload_filled(&ctx, 0, slots * 4);
             let bnd = testkit::upload_filled(&ctx, 0, (n_experts + 1) * 4);
-            let ids = MmidIds::from_host(
+            let ids = GemmQIds::from_host(
                 &stream,
                 shape,
                 HostIds {
                     ids_dst: &ids_dst,
                     expert_bounds: &bounds,
                 },
-                MmidIdsOut {
+                GemmQIdsOut {
                     ids_src1: src1.range(0, slots * 4).expect("src1"),
-                    ids_dst: dst.range(0, (slots + m + 127) * 4).expect("dst"),
+                    ids_dst: dst.range(0, slots * 4).expect("dst"),
                     expert_bounds: bnd.range(0, (n_experts + 1) * 4).expect("bounds"),
                 },
             )
@@ -2019,7 +2016,7 @@ fn gguf_grouped_prefill_report_layer_ms() {
                     &stream,
                     DqMmidCall {
                         shape,
-                        weight: MmidWeight {
+                        weight: GroupedWeight {
                             base: stack.0.range(0, stack.1).expect("w"),
                             ty,
                             k,

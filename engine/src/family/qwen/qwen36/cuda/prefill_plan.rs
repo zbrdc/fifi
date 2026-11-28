@@ -4,7 +4,7 @@
 //! Host arithmetic only: no CUDA call. It sits in `family::qwen::qwen36::cuda`, so it compiles with
 //! that module (`native-cuda` on Linux) and not in the default feature set; it calls the
 //! `kernels::cuda` sizing functions, and `kernels::cuda` never calls back. Every tensor size is
-//! the output of the function that owns the formula (the sister wrappers, `mmq_size`, the
+//! the output of the function that owns the formula (the sister wrappers, `gemm_q`, the
 //! router and norm wrappers, `mixer_geometry`); the offsets come from `plan_arena`. Lifetimes
 //! are phases of one layer, as in `step_plan`: a layer runs the DeltaNet block (`D*`) or the
 //! attention block (`A*`), so their tensors may alias.
@@ -26,9 +26,9 @@ use crate::{
         prefill::{
             attn_prefill::{CPF_ATTN_PART_CAP, CPF_ATTN_Q_TILE, cpf_attn_workspace_bytes_for_sm},
             gdn_scan_seq::{cpf_dn_conv_out_bytes, cpf_dn_scan_out_bytes},
-            mmq_size::{
-                check_ncols_domain, expert_bounds_ints, fixup_floats_max, ids_dst_ints,
-                ids_src1_ints, q8_1_bytes,
+            gemm_q::{
+                check_ncols_domain, expert_bounds_ints, gemm_q_act_bytes,
+                gemm_q_fixup_bytes_for_sm, gemm_q_grouped_act_bytes, ids_dst_ints, ids_src1_ints,
             },
         },
         resident::{
@@ -219,21 +219,16 @@ fn common_rows(g: &MixerGeometry, m: usize, nsm: usize, card: bool) -> Result<Ve
         // mmq protocol (X dead after the QuantA quantize) otherwise allows.
         (S::X, hidden, NormA, AProj),
         (S::XfA, xf, NormA, NormA),
-        (S::Q8X, q8_1_bytes(g.hidden, m)?, QuantA, AProj),
+        (S::Q8X, gemm_q_act_bytes(g.hidden, m)?, QuantA, AProj),
         // A non-primary card reuses Delta for the output of the MoE combine;
         // its routed and shared inputs must remain disjoint from that output.
         // The single-device path combines into Hidden and keeps its shorter lifetime.
         (S::Delta, hidden, DOut, if card { Combine } else { NormF }),
         // X2 stays live through the routed gate and up launches: a stack on the dequantizing
-        // GEMM reads these f32 rows directly (the mmq protocol lets it die after the scatter).
+        // GEMM reads these f32 rows directly.
         (S::X2, hidden, NormF, GateUp),
         (S::XfF, xf, NormF, NormF),
-        (
-            S::Fixup,
-            word_bytes(&[fixup_floats_max(nsm)?])?,
-            Embed,
-            Combine,
-        ),
+        (S::Fixup, gemm_q_fixup_bytes_for_sm(nsm)?, Embed, Combine),
     ])
 }
 
@@ -255,11 +250,11 @@ fn mixer_rows(g: &MixerGeometry, m: usize) -> Result<Vec<Row>, EngError> {
             DScan,
             DOut,
         ),
-        (S::Q8OD, q8_1_bytes(d.value_width, m)?, DQuant, DOut),
+        (S::Q8OD, gemm_q_act_bytes(d.value_width, m)?, DQuant, DOut),
         (S::ProjA, word_bytes(&[m, a.ld])?, AProj, AFlash),
         (S::Q, q_bytes(m, a.heads_q), APrep, AFlash),
         (S::AttnOut, word_bytes(&[m, a.q_width])?, AFlash, AOut),
-        (S::Q8OA, q8_1_bytes(a.q_width, m)?, AQuant, AOut),
+        (S::Q8OA, gemm_q_act_bytes(a.q_width, m)?, AQuant, AOut),
     ])
 }
 
@@ -285,7 +280,7 @@ fn moe_rows_with(
         (S::TopkId, picks, Route, Combine),
         (S::TopkWeight, picks, Route, Combine),
         (S::SharedGate, word_bytes(&[m])?, Route, Combine),
-        (S::Q8X2, q8_1_bytes(h, m)?, Shared, Shared),
+        (S::Q8X2, gemm_q_act_bytes(h, m)?, Shared, Shared),
         (
             S::GuSh,
             word_bytes(&[m, 2 * e.shared_inter])?,
@@ -293,7 +288,12 @@ fn moe_rows_with(
             Shared,
         ),
         (S::ActSh, word_bytes(&[m, e.shared_inter])?, Shared, Shared),
-        (S::Q8Ash, q8_1_bytes(e.shared_inter, m)?, Shared, Shared),
+        (
+            S::Q8Ash,
+            gemm_q_act_bytes(e.shared_inter, m)?,
+            Shared,
+            Shared,
+        ),
         (S::ShOut, word_bytes(&[m, h])?, Shared, Combine),
         (S::IdsG, picks, Ids, Ids),
         (
@@ -302,12 +302,7 @@ fn moe_rows_with(
             Ids,
             Scatter,
         ),
-        (
-            S::IdsDst,
-            word_bytes(&[ids_dst_ints(routed, m)?])?,
-            Ids,
-            Down,
-        ),
+        (S::IdsDst, word_bytes(&[ids_dst_ints(routed)])?, Ids, Down),
         (
             S::ExpertBounds,
             // A tiered chunk layer groups its picks over the bank slots and then the cold
@@ -318,19 +313,29 @@ fn moe_rows_with(
             Ids,
             Down,
         ),
-        (S::Q8S, q8_1_bytes(h, routed)?, Scatter, GateUp),
+        (
+            S::Q8S,
+            gemm_q_grouped_act_bytes(h, routed)?,
+            Scatter,
+            GateUp,
+        ),
         (S::Gu, word_bytes(&[routed, 2 * e.inter])?, GateUp, Swiglu),
         // Act stays live through the down launch: a stack on the dequantizing GEMM reads these f32
         // slot rows directly, so `Down` must not share its arena span.
         (S::Act, word_bytes(&[routed, e.inter])?, Swiglu, Down),
-        (S::Q8Act, q8_1_bytes(e.inter, routed)?, QuantAct, Down),
+        (
+            S::Q8Act,
+            gemm_q_grouped_act_bytes(e.inter, routed)?,
+            QuantAct,
+            Down,
+        ),
         (S::Down, word_bytes(&[routed, h])?, Down, Combine),
     ])
 }
 
 /// The tensors of a chunk of `m` rows, in the order of the plan table, for a device with `nsm`
 /// SMs (the runtime device fact that sizes the fixup range; never a literal here). `m` is in
-/// `1..=4096` (the chunk cap of `mmq_size`). Smaller chunks of a session use prefixes of the
+/// `1..=4096` (the chunk cap of `gemm_q`). Smaller chunks of a session use prefixes of the
 /// tensors planned for its `M_sess`: every slot grows with `m` except the `xf` sinks, whose
 /// planned size carries the 1-row fragment floor because `xf_bytes` is not monotone in `m`.
 pub(crate) fn chunk_tensors(

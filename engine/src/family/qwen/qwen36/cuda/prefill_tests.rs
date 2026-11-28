@@ -16,11 +16,7 @@ use crate::family::project::cuda::WeightLayout;
 use crate::{
     EngError,
     family::spec::AttentionKind,
-    kernels::cuda::{
-        plan_arena,
-        prefill::{mmq_mmid::mmq_type_of, mmq_size::Q8_1Layout},
-        resident::matvec_q::QuantType,
-    },
+    kernels::cuda::{plan_arena, resident::matvec_q::QuantType},
 };
 
 #[test]
@@ -394,48 +390,33 @@ fn prefill_stages_touch_only_live_slots() {
 /// The layout map, and the cursor of a shared q8_1 buffer: a role of the layout the buffer holds
 /// reads it as it is, a role of the other layout quantizes it again first.
 #[test]
-fn a_shared_q8_buffer_is_requantized_when_the_layout_changes() {
-    for (quant, want) in [
-        (QuantType::Q80, Q8_1Layout::D4),
-        (QuantType::Q50, Q8_1Layout::D4),
-        (QuantType::Q6K, Q8_1Layout::D4),
-        (QuantType::Q4K, Q8_1Layout::Ds4),
-    ] {
-        assert_eq!(
-            mmq_type_of(quant).expect("mmq type").q8_1_layout(),
-            want,
-            "{quant:?}"
-        );
-    }
+fn a_shared_q8_buffer_is_quantized_once_for_all_universal_gemm_q_roles() {
     let cursor = Q8Cursor::default();
     let runs = std::cell::Cell::new(0);
-    let role = |quant: QuantType| {
+    let role = || {
         cursor
-            .ensure(quant, || {
+            .ensure(|| {
                 runs.set(runs.get() + 1);
                 Ok(())
             })
             .expect("ensure")
     };
-    role(QuantType::Q80);
-    role(QuantType::Q6K);
-    assert_eq!(runs.get(), 1, "D4 then D4 quantizes once");
-    role(QuantType::Q4K);
-    assert_eq!(runs.get(), 2, "the Ds4 role quantizes the buffer again");
-    role(QuantType::Q4K);
-    assert_eq!(runs.get(), 2);
-    role(QuantType::Q50);
-    assert_eq!(runs.get(), 3, "back to D4");
-    cursor.note(QuantType::Q4K);
-    role(QuantType::Q4K);
+    role();
+    role();
+    assert_eq!(runs.get(), 1, "universal Q8_1 quantizes once per stage");
+    let noted = Q8Cursor::default();
+    noted.note();
+    noted
+        .ensure(|| {
+            runs.set(runs.get() + 1);
+            Ok(())
+        })
+        .expect("ensure noted");
     assert_eq!(
         runs.get(),
-        3,
-        "a buffer noted as Ds4 is not quantized again"
+        1,
+        "a buffer noted as quantized is not quantized again"
     );
-    // A type the mmq pair does not read (IQ1_M, the one native type with no vendored case) has no
-    // layout: the buffer is untouched and the call errs.
-    assert!(cursor.ensure(QuantType::Iq1M, || Ok(())).is_err());
 }
 
 /// A routed stack on the dequantizing GEMM reads the f32 rows, so the stage declares them: `Act`
@@ -642,10 +623,9 @@ fn prefill_stage_needs_fit_the_session_slots() {
         CPF_ATTN_PART_CAP, cpf_attn_launch_plan, cpf_attn_part_bytes,
     };
     use crate::kernels::cuda::prefill::gdn_scan_seq::scan_bytes;
-    use crate::kernels::cuda::prefill::mmq_dense::dense_needs;
-    use crate::kernels::cuda::prefill::mmq_size::q8_1_bytes as q8_1_mmq_bytes;
-    use crate::kernels::cuda::prefill::mmq_size::{
-        expert_bounds_ints, ids_dst_ints, ids_src1_ints,
+    use crate::kernels::cuda::prefill::gemm_q::{
+        GemmQType, expert_bounds_ints, gemm_q_act_bytes, gemm_q_dense_needs,
+        gemm_q_grouped_act_bytes, ids_dst_ints, ids_src1_ints,
     };
     use crate::kernels::cuda::prefill::swiglu_rows::swiglu_rows_needs;
     use crate::kernels::cuda::resident::add_norm_pack::row_bytes;
@@ -678,7 +658,8 @@ fn prefill_stage_needs_fit_the_session_slots() {
             let moe = crate::family::exl3::launch::MoeDims::new(&dims, m);
             let routed = m * moe.top_k;
             let row = |n| row_bytes(m, n).expect("row bytes");
-            let q8 = |k, cols| q8_1_mmq_bytes(k, cols).expect("q8 bytes");
+            let q8 = |k, cols| gemm_q_act_bytes(k, cols).expect("q8 bytes");
+            let q8_g = |k, cols| gemm_q_grouped_act_bytes(k, cols).expect("q8 grouped bytes");
             let fits = |need: usize, slot: super::prefill_plan::ChunkSlot, what: &str| {
                 assert!(
                     need <= planned(slot),
@@ -700,7 +681,7 @@ fn prefill_stage_needs_fit_the_session_slots() {
             fits(q8(h, m), S::Q8X, "QuantA y");
             // 3d DeltaProj.
             for (_role, n, off) in delta_proj_cols(&g) {
-                let needs = dense_needs(QuantType::Q80, h, n, m, d.ld, off).expect("dense");
+                let needs = gemm_q_dense_needs(GemmQType::Q80, h, n, m, d.ld, off).expect("dense");
                 fits(needs.y, S::Q8X, "DeltaProj q8");
                 fits(needs.dst, S::ProjD, "DeltaProj dst");
             }
@@ -714,12 +695,13 @@ fn prefill_stage_needs_fit_the_session_slots() {
             fits(scan.o_out, S::OOut, "scan o_out");
             fits(row(d.value_width), S::OOut, "QuantDOut x");
             fits(q8(d.value_width, m), S::Q8OD, "QuantDOut y");
-            let ssm_out = dense_needs(QuantType::Q80, d.value_width, h, m, h, 0).expect("SsmOut");
+            let ssm_out =
+                gemm_q_dense_needs(GemmQType::Q80, d.value_width, h, m, h, 0).expect("SsmOut");
             fits(ssm_out.y, S::Q8OD, "SsmOut q8");
             fits(ssm_out.dst, S::Delta, "SsmOut dst");
             // 3a, 4a, 5a, 6a, 7a.
             for (_role, n, off) in attn_proj_cols(&g) {
-                let needs = dense_needs(QuantType::Q80, h, n, m, a.ld, off).expect("dense");
+                let needs = gemm_q_dense_needs(GemmQType::Q80, h, n, m, a.ld, off).expect("dense");
                 fits(needs.y, S::Q8X, "AttnProj q8");
                 fits(needs.dst, S::ProjA, "AttnProj dst");
             }
@@ -737,7 +719,8 @@ fn prefill_stage_needs_fit_the_session_slots() {
             fits(row(a.ld), S::ProjA, "flash proj");
             fits(row(a.q_width), S::AttnOut, "QuantAOut x");
             fits(q8(a.q_width, m), S::Q8OA, "QuantAOut y");
-            let attn_out = dense_needs(QuantType::Q80, a.q_width, h, m, h, 0).expect("AttnOut");
+            let attn_out =
+                gemm_q_dense_needs(GemmQType::Q80, a.q_width, h, m, h, 0).expect("AttnOut");
             fits(attn_out.y, S::Q8OA, "AttnOut q8");
             fits(attn_out.dst, S::Delta, "AttnOut dst");
             // 9 Route.
@@ -751,8 +734,8 @@ fn prefill_stage_needs_fit_the_session_slots() {
             fits(q8(h, m), S::Q8X2, "shared quant y");
             fits(row(h), S::X2, "shared quant x");
             for (_, off) in super::prefill::shared_cols(&moe) {
-                let needs = dense_needs(
-                    QuantType::Q80,
+                let needs = gemm_q_dense_needs(
+                    GemmQType::Q80,
                     h,
                     moe.shared_inter,
                     m,
@@ -766,17 +749,13 @@ fn prefill_stage_needs_fit_the_session_slots() {
             fits(shared.gu, S::GuSh, "shared swiglu gu");
             fits(shared.act, S::ActSh, "shared swiglu act");
             fits(q8(moe.shared_inter, m), S::Q8Ash, "shared down quant y");
-            let shared_down =
-                dense_needs(QuantType::Q80, moe.shared_inter, h, m, h, 0).expect("shared down");
+            let shared_down = gemm_q_dense_needs(GemmQType::Q80, moe.shared_inter, h, m, h, 0)
+                .expect("shared down");
             fits(shared_down.dst, S::ShOut, "shared down dst");
             // 11 Ids.
             fits(m * moe.top_k * 4, S::IdsG, "ids guard");
             fits(ids_src1_ints(routed) * 4, S::IdsSrc1, "ids src1");
-            fits(
-                ids_dst_ints(routed, m).expect("ids dst") * 4,
-                S::IdsDst,
-                "ids dst",
-            );
+            fits(ids_dst_ints(routed) * 4, S::IdsDst, "ids dst");
             fits(
                 expert_bounds_ints(moe.n_expert).expect("bounds") * 4,
                 S::ExpertBounds,
@@ -794,7 +773,7 @@ fn prefill_stage_needs_fit_the_session_slots() {
                 }
             }
             // 12 Scatter.
-            fits(q8(h, routed), S::Q8S, "scatter y");
+            fits(q8_g(h, routed), S::Q8S, "scatter y");
             fits(row(h), S::X2, "scatter x");
             // 13a/13b Gate and Up (13b through the derived view).
             let gate_dst = (routed - 1) * (2 * moe.inter) + moe.inter;
@@ -805,12 +784,12 @@ fn prefill_stage_needs_fit_the_session_slots() {
                 up_dst * 4 <= len,
                 "m_sess {m_sess} m {m}: the up view of {off} bytes is short"
             );
-            fits(q8(h, routed), S::Q8S, "gate/up y");
+            fits(q8_g(h, routed), S::Q8S, "gate/up y");
             // 14 Swiglu, 15 GatherQuant, 16 Down, 17 Combine.
             let act = swiglu_rows_needs(&routed_swiglu(m, &moe)).expect("routed swiglu");
             fits(act.gu, S::Gu, "routed swiglu gu");
             fits(act.act, S::Act, "routed swiglu act");
-            fits(q8(moe.inter, routed), S::Q8Act, "gather y");
+            fits(q8_g(moe.inter, routed), S::Q8Act, "gather y");
             fits(
                 row_bytes(routed, moe.inter).expect("rows"),
                 S::Act,
@@ -828,9 +807,9 @@ fn prefill_stage_needs_fit_the_session_slots() {
 fn bufs_refuse_each_guard() {
     use super::prefill::{BufFacts, check_bufs};
     use crate::kernels::cuda::prefill::{
-        attn_prefill::CPF_ATTN_PART_CAP, mmq_size::fixup_floats_max,
+        attn_prefill::CPF_ATTN_PART_CAP, gemm_q::gemm_q_fixup_bytes_for_sm,
     };
-    let floor = fixup_floats_max(82).unwrap() * 4;
+    let floor = gemm_q_fixup_bytes_for_sm(82).unwrap();
     let facts =
         |m_sess: usize, part_bytes: usize, part_offset: usize, nsm: usize, fixup: usize| BufFacts {
             m_sess,

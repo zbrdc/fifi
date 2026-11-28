@@ -459,7 +459,7 @@ fn q6_attention_row_pairs_preserve_reference_bits_and_padding() {
         return;
     }
     let rig = Rig::new();
-    let pairs = rig.ctx.mmq_device_facts().unwrap().cc >= 750;
+    let pairs = rig.ctx.device_attributes().unwrap().compute_capability >= (7, 5);
     let dtype = DenseDtype::PackedGguf(crate::weights::GgufType::Q6K);
     let w = (0..3072 * 9)
         .flat_map(|block| {

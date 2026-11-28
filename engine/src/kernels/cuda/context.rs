@@ -51,11 +51,20 @@ use super::{
 };
 use crate::EngError;
 use crate::kernels::cuda::native::resident::matmul_q5_0::MAX_DENSE_TOKENS;
-use crate::kernels::cuda::prefill::mmq_facts::MmqFactsCache;
 use crate::weights::GgufType;
 use workspace::Workspace;
 
 mod alloc_cache;
+
+/// Static per-device facts used by prefill sizing and kernel selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeviceFacts {
+    /// Compute capability as `major * 100 + minor * 10` (e.g., 860 for sm_86, 720 for sm_72).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) cc: i32,
+    /// Multiprocessor count on the bound device.
+    pub(crate) nsm: usize,
+}
 
 /// Adapter leases held in this process.
 static SLOTS: AtomicUsize = AtomicUsize::new(0);
@@ -160,8 +169,6 @@ pub(crate) struct CudaContext {
     upload_ring: RefCell<Option<native_weight::UploadRing>>,
     /// Whether a call larger than the workspace may grow it.
     growth: Growth,
-    /// The MMQ device facts of this context's device, read at most once.
-    pub(in crate::kernels::cuda) mmq_facts: MmqFactsCache,
     /// Static native device attributes of this context's device, read at most once.
     device_attrs: OnceCell<native::device_info::DeviceAttributes>,
     // Device region of one argmax reduction, allocated on first use.
@@ -422,7 +429,6 @@ impl CudaContext {
             lease,
             workspace: RefCell::new(workspace),
             growth,
-            mmq_facts: MmqFactsCache::default(),
             device_attrs: OnceCell::new(),
             argmax_scratch: RefCell::new(None),
             exl3_table_regions: RefCell::new(Vec::new()),
@@ -504,6 +510,23 @@ impl CudaContext {
     pub(crate) fn sm_count(&self) -> u32 {
         self.device_attributes()
             .map_or(0, |attributes| attributes.sm_count)
+    }
+
+    /// Cached compute capability (as `major * 100 + minor * 10`) and SM count for prefill sizing
+    /// and dispatch. Safe to call on every launch (including inside a CUDA Graph capture window).
+    pub(crate) fn device_facts(&self) -> Result<DeviceFacts, EngError> {
+        let attrs = self.device_attributes_cached()?;
+        let cc =
+            (attrs.compute_capability.0 as i32) * 100 + (attrs.compute_capability.1 as i32) * 10;
+        Ok(DeviceFacts {
+            cc,
+            nsm: attrs.sm_count as usize,
+        })
+    }
+
+    /// Whether the bound device is Ampere (`sm_80`) or newer.
+    pub(crate) fn is_ampere(&self) -> Result<bool, EngError> {
+        Ok(self.device_attributes_cached()?.compute_capability >= (8, 0))
     }
 
     /// The driver's module loading mode: 1 is `CU_MODULE_EAGER_LOADING` and 2 is

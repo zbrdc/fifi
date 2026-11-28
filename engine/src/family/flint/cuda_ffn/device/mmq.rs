@@ -1,6 +1,6 @@
-//! Explicit FFN-only MMQ composition. The Frame entry and its projection method stay unchanged.
+//! Explicit FFN-only dense NVFP4 composition. The Frame entry and its projection method stay unchanged.
 use super::*;
-use crate::kernels::cuda::prefill::mmq_nvfp4::{Nvfp4DenseCall, Nvfp4DensePlan, Nvfp4DenseShape};
+use crate::kernels::cuda::prefill::gemm_q::{Nvfp4DenseCall, Nvfp4DensePlan, Nvfp4DenseShape};
 
 #[derive(Clone, Copy)]
 pub(crate) struct MmqMatrix<'a> {
@@ -25,7 +25,7 @@ impl<'a> MmqMatrix<'a> {
         if self.shape != expected {
             return Err(bad("MMQ source and FFN matrix shapes disagree"));
         }
-        ctx.mmq_nvfp4_dense_plan(self.data, [expected[1], expected[0], rows], self.factor)
+        ctx.gemm_q_nvfp4_dense_plan(self.data, [expected[1], expected[0], rows], self.factor)
     }
 }
 
@@ -45,7 +45,7 @@ impl Frame<'_, '_> {
         let raw = self.allocate(output)?;
         let restored = self.allocate(output)?;
         let q8 = self.keep(self.ctx.allocate(shape.needs.y)?, shape.needs.y);
-        let fixup_bytes = self.ctx.mmq_fixup_bytes()?;
+        let fixup_bytes = self.ctx.gemm_q_fixup_bytes()?;
         let fixup = self.keep(self.ctx.allocate(fixup_bytes)?, fixup_bytes);
         self.ctx.row_pow2(
             self.stream,
@@ -59,13 +59,13 @@ impl Frame<'_, '_> {
                 mode: RowPow2Mode::Normalize,
             },
         )?;
-        self.ctx.mmq_nvfp4_dense_input(
+        self.ctx.gemm_q_nvfp4_dense_input(
             self.stream,
             plan,
             self.range(normalized)?,
             self.range(q8)?,
         )?;
-        self.ctx.mmq_nvfp4_dense(
+        self.ctx.gemm_q_nvfp4_dense(
             self.stream,
             Nvfp4DenseCall {
                 plan,

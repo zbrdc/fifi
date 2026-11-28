@@ -199,9 +199,21 @@ impl CudaContext {
                     x_f32,
                 },
             ),
-            QuantType::Q80 | QuantType::Q50 => Err(EngError::BadRequest(format!(
-                "{quant:?} rides the vendored MMQ pair, not the in-house dequantizing GEMM"
-            ))),
+            QuantType::Q50 | QuantType::Q80 => self.gemm_dq_codebook(
+                stream,
+                quant,
+                GemmDqTypedCall {
+                    w,
+                    x,
+                    y,
+                    k,
+                    rows,
+                    ncols,
+                    x_col_stride,
+                    y_col_stride,
+                    x_f32,
+                },
+            ),
             ty if ty.is_codebook() => self.gemm_dq_codebook(
                 stream,
                 ty,
@@ -249,7 +261,7 @@ impl CudaContext {
             self.raw_range(&call.y)?,
         );
         let unit = ty.block_size().max(64);
-        if !(ty.is_codebook() || matches!(ty, QuantType::Q80 | QuantType::Q6K))
+        if !(ty.is_codebook() || matches!(ty, QuantType::Q50 | QuantType::Q80 | QuantType::Q6K))
             || call.k == 0
             || !call.k.is_multiple_of(unit)
         {

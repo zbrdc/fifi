@@ -404,6 +404,7 @@ int with_decoder(int type, F &&f) {
     switch (type) {
     case kQ4_0: return f(DecoderTag<Q40Decoder>());
     case kQ3K: return f(DecoderTag<Q3kDecoder>());
+    case kQ4K: return f(DecoderTag<Q4kDecoder>());
     case kQ5K: return f(DecoderTag<Q5kDecoder>());
     case kQ5_0: return f(DecoderTag<WindowDecoder<Q5_0>>());
     case kQ8_0: return f(DecoderTag<WindowDecoder<Q8_0>>());
@@ -594,7 +595,7 @@ extern "C" int inference_cuda_gemm_dq_codebook_launch(const inference_cuda_gemm_
         if (args == NULL || stream == NULL || args->w == NULL || args->x == NULL ||
             args->y == NULL || !aligned(args->w, 2) || !aligned(args->x, 2) ||
             !aligned(args->y, 4) || type == gguf::kQ4_0 || type == gguf::kQ3K ||
-            type == gguf::kQ5K) {
+            type == gguf::kQ4K || type == gguf::kQ5K) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         return with_decoder(type, [&](auto tag) {
@@ -618,8 +619,8 @@ extern "C" int inference_cuda_gemm_dq_mmid_launch(const inference_cuda_gemm_dq_m
                                                   int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        /* Q5_K stages 16-byte words of its 176-byte blocks; every other type reads 2-byte fields. */
-        const size_t w_align = type == gguf::kQ5K ? 16 : 2;
+        /* Q4_K and Q5_K stage 16-byte words of their blocks; every other type reads 2-byte fields. */
+        const size_t w_align = (type == gguf::kQ5K || type == gguf::kQ4K) ? 16 : 2;
         if (args == NULL || stream == NULL || args->w == NULL || args->x == NULL ||
             args->y == NULL || args->ids_dst == NULL || args->expert_bounds == NULL ||
             !aligned(args->w, w_align) || !aligned(args->x, 16) || !aligned(args->y, 4) ||

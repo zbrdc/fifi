@@ -14,7 +14,7 @@ use super::rows::{DefaultBuffer, DefaultDevice, Device, Out, Rows, StepIo, q8};
 use super::scratch::Alloc;
 use crate::EngError;
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::prefill::mmq_size::q8_1_bytes as product_q8_bytes;
+use crate::kernels::cuda::prefill::gemm_q::gemm_q_grouped_act_bytes;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::dense_gemv::{
     DenseDtype, GgufMoeCall, GgufMoePicks, GgufMoeSchedule, GgufMoeShape, GgufMoeWeights,
@@ -28,6 +28,14 @@ use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
 /// Rows from which the experts run grouped on backends that support grouped execution.
 const GROUPED_FROM: usize = 9;
+
+#[cfg(feature = "native-cuda")]
+pub(super) fn product_q8_bytes(k: usize, cols: usize) -> Result<usize, EngError> {
+    let k = k
+        .checked_next_multiple_of(256)
+        .ok_or_else(|| EngError::BadRequest("routed q8_1 width overflows".to_owned()))?;
+    gemm_q_grouped_act_bytes(k, cols)
+}
 
 /// The tensors of one routed block by their names in the weight map.
 pub(crate) struct Names {

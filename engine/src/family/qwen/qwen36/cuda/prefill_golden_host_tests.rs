@@ -36,7 +36,7 @@ use crate::family::project::cuda::WeightLayout;
 use crate::kernels::cuda::plan_arena;
 
 /// The SM count the family digests are attributed to: the RTX 3090 of the device arms. The
-/// runtime reads it from the device (`MmqFacts::nsm`); a digest names its input.
+/// runtime reads it from the device (`DeviceFacts::nsm`); a digest names its input.
 const RTX3090_NSM: usize = 82;
 
 /// The chunk sizes every table is digested at: the ladder, the special 16, and 256.

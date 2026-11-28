@@ -4,11 +4,10 @@
 //! the dequantizing GEMM reading slot rows. The outputs are compared with an f64 reference over
 //! the oracle's dequantized weights. Run with `--ignored --test-threads=1`.
 
-use crate::kernels::cuda::prefill::mmq_mmid::{
-    HostIds, MmidIds, MmidIdsOut, MmidShape, Q8Cursor, RoutedQuant, RoutedX, routed_gemm,
+use crate::kernels::cuda::prefill::gemm_q::{
+    GemmQIds, GemmQIdsOut, GemmQIdsShape, HostIds, gemm_q_grouped_act_bytes,
 };
-use crate::kernels::cuda::prefill::mmq_quant::MmqPacking;
-use crate::kernels::cuda::prefill::mmq_size::{fixup_floats_max, q8_1_bytes};
+use crate::kernels::cuda::prefill::grouped::{Q8Cursor, RoutedQuant, RoutedX, routed_gemm};
 use crate::kernels::cuda::{
     CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceStream, NativeWeight, QuantTensor,
 };
@@ -118,7 +117,7 @@ fn reference(weights: &[f32], k: usize, rows: usize, e: usize, x: &[f32]) -> Vec
 
 #[test]
 #[ignore = "device: needs the card"]
-fn a_routed_stage_mixes_the_dequantizing_gemm_and_the_vendored_mmq() {
+fn a_routed_stage_mixes_the_dequantizing_gemm_and_gemm_q() {
     let Ok(ctx) = CudaContext::new() else {
         return;
     };
@@ -153,24 +152,24 @@ fn a_routed_stage_mixes_the_dequantizing_gemm_and_the_vendored_mmq() {
         ids_dst.extend((0..slots).filter(|&s| expert_of[s] == e).map(|s| s as i32));
         bounds.push(ids_dst.len() as i32);
     }
-    let shape = MmidShape {
+    let shape = GemmQIdsShape {
         n_experts: E,
         m: M,
         top_k: TOP_K,
     };
     let src1 = filled(&ctx, 0, slots * 4);
-    let dst = filled(&ctx, 0, (slots + M + 127) * 4);
+    let dst = filled(&ctx, 0, slots * 4);
     let bnd = filled(&ctx, 0, (E + 1) * 4);
-    let ids = MmidIds::from_host(
+    let ids = GemmQIds::from_host(
         &stream,
         shape,
         HostIds {
             ids_dst: &ids_dst,
             expert_bounds: &bounds,
         },
-        MmidIdsOut {
+        GemmQIdsOut {
             ids_src1: src1.range(0, slots * 4).expect("src1"),
-            ids_dst: dst.range(0, (slots + M + 127) * 4).expect("dst"),
+            ids_dst: dst.range(0, slots * 4).expect("dst"),
             expert_bounds: bnd.range(0, (E + 1) * 4).expect("bounds"),
         },
     )
@@ -181,17 +180,22 @@ fn a_routed_stage_mixes_the_dequantizing_gemm_and_the_vendored_mmq() {
         .collect();
     let x2_buf = ctx.upload(&f32_bytes(&x2)).expect("x2");
     let act_buf = ctx.upload(&f32_bytes(&act)).expect("act");
-    let q8s = filled(&ctx, 0x55, q8_1_bytes(HIDDEN, slots).expect("q8s"));
-    let q8act = filled(&ctx, 0x55, q8_1_bytes(INTER, slots).expect("q8act"));
-    let nsm = ctx.mmq_device_facts().expect("facts").nsm;
-    let fixup = filled(&ctx, 0, fixup_floats_max(nsm).expect("fixup") * 4);
+    let q8s = filled(
+        &ctx,
+        0x55,
+        gemm_q_grouped_act_bytes(HIDDEN, slots).expect("q8s"),
+    );
+    let q8act = filled(
+        &ctx,
+        0x55,
+        gemm_q_grouped_act_bytes(INTER, slots).expect("q8act"),
+    );
     let ld_gu = 2 * INTER;
     let gu = filled(&ctx, 0, slots * ld_gu * 4);
     let down_out = filled(&ctx, 0, slots * HIDDEN * 4);
     let gu_up = gu
         .range(INTER * 4, gu.bytes() - INTER * 4)
         .expect("up half");
-    let fixup_range = fixup.range(0, fixup.bytes()).expect("fixup");
     let gate_x = RoutedX {
         q8: q8s.range(0, q8s.bytes()).expect("q8s"),
         rows: x2_buf.range(0, x2_buf.bytes()).expect("x2"),
@@ -199,8 +203,6 @@ fn a_routed_stage_mixes_the_dequantizing_gemm_and_the_vendored_mmq() {
         per_slot: false,
         quant: RoutedQuant {
             ids: &ids,
-            gather: false,
-            packing: MmqPacking::CpuReference,
             cursor: Q8Cursor::default(),
         },
     };
@@ -212,11 +214,9 @@ fn a_routed_stage_mixes_the_dequantizing_gemm_and_the_vendored_mmq() {
         &gate_x,
         ld_gu,
         gu.range(0, gu.bytes()).expect("gate dst"),
-        fixup_range,
     )
     .expect("gate on the dequantizing GEMM");
-    routed_gemm(&ctx, &stream, &up, &ids, &gate_x, ld_gu, gu_up, fixup_range)
-        .expect("up on the vendored MMQ");
+    routed_gemm(&ctx, &stream, &up, &ids, &gate_x, ld_gu, gu_up).expect("up on gemm_q");
     let down_x = RoutedX {
         q8: q8act.range(0, q8act.bytes()).expect("q8act"),
         rows: act_buf.range(0, act_buf.bytes()).expect("act"),
@@ -224,8 +224,6 @@ fn a_routed_stage_mixes_the_dequantizing_gemm_and_the_vendored_mmq() {
         per_slot: true,
         quant: RoutedQuant {
             ids: &ids,
-            gather: true,
-            packing: MmqPacking::CpuReference,
             cursor: Q8Cursor::default(),
         },
     };
@@ -237,7 +235,6 @@ fn a_routed_stage_mixes_the_dequantizing_gemm_and_the_vendored_mmq() {
         &down_x,
         HIDDEN,
         down_out.range(0, down_out.bytes()).expect("down dst"),
-        fixup_range,
     )
     .expect("down on the dequantizing GEMM");
     stream.synchronize().expect("drain");

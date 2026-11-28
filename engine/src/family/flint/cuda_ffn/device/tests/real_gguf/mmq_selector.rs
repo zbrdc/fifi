@@ -1,7 +1,7 @@
 //! Backend-selection witness, not a replacement for S3's original-F64 accuracy gate.
 //! The loader's explicit mode is used for rollback probes; tests never mutate process env.
 use super::*;
-use crate::kernels::cuda::prefill::mmq_nvfp4::{Nvfp4DenseCall, Nvfp4DenseShape};
+use crate::kernels::cuda::prefill::gemm_q::{Nvfp4DenseCall, Nvfp4DenseShape};
 use std::io::Seek;
 
 #[test]
@@ -38,7 +38,7 @@ fn project(frame: &mut Frame<'_, '_>, x: usize, weight: &Raw, rows: usize) -> us
     let [n, k] = weight.shape;
     let sizes = Nvfp4DenseShape::new(k, n, rows).unwrap();
     let plan = ctx
-        .mmq_nvfp4_dense_plan(
+        .gemm_q_nvfp4_dense_plan(
             weight.bytes.range(0, weight.bytes.bytes()).unwrap(),
             [k, n, rows],
             weight.factor,
@@ -50,7 +50,7 @@ fn project(frame: &mut Frame<'_, '_>, x: usize, weight: &Raw, rows: usize) -> us
     let raw = frame.allocate(out_shape).unwrap();
     let restored = frame.allocate(out_shape).unwrap();
     let q8 = frame.keep(ctx.allocate(sizes.needs.y).unwrap(), sizes.needs.y);
-    let fixup_bytes = ctx.mmq_fixup_bytes().unwrap();
+    let fixup_bytes = ctx.gemm_q_fixup_bytes().unwrap();
     let fixup = frame.keep(ctx.allocate(fixup_bytes).unwrap(), fixup_bytes);
     ctx.row_pow2(
         frame.stream,
@@ -65,14 +65,14 @@ fn project(frame: &mut Frame<'_, '_>, x: usize, weight: &Raw, rows: usize) -> us
         },
     )
     .unwrap();
-    ctx.mmq_nvfp4_dense_input(
+    ctx.gemm_q_nvfp4_dense_input(
         frame.stream,
         &plan,
         frame.range(normalized).unwrap(),
         frame.range(q8).unwrap(),
     )
     .unwrap();
-    ctx.mmq_nvfp4_dense(
+    ctx.gemm_q_nvfp4_dense(
         frame.stream,
         Nvfp4DenseCall {
             plan: &plan,

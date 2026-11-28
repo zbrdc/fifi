@@ -148,4 +148,37 @@ impl CudaContext {
 }
 
 #[cfg(test)]
+pub(crate) fn cpu_q8_1(row: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    fn f16_round(v: f32) -> f32 {
+        let exponent = ((v.abs().to_bits() >> 23) & 0xff) as i32 - 127;
+        let ulp = 2f32.powi(exponent.max(-14) - 10);
+        (v / ulp).round_ties_even() * ulp
+    }
+    let mut back = vec![0.0; row.len()];
+    let mut scales = Vec::with_capacity(row.len() / 32);
+    assert_eq!(
+        row.len() % 32,
+        0,
+        "a q8_1 row is whole 32-value blocks, got {}",
+        row.len()
+    );
+    let (blocks, _) = row.as_chunks::<32>();
+    let (outs, _) = back.as_chunks_mut::<32>();
+    for (values, out) in blocks.iter().zip(outs) {
+        let amax = values.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let kept = f16_round(d);
+        scales.push(kept);
+        for (v, o) in values.iter().zip(out) {
+            *o = if amax == 0.0 {
+                0.0
+            } else {
+                kept * (v / d).round()
+            };
+        }
+    }
+    (back, scales)
+}
+
+#[cfg(test)]
 mod tests;

@@ -305,11 +305,12 @@ impl CudaContext {
     ) -> Result<DenseGemvGroupCounts, EngError> {
         self.check_launch_stream(stream)?;
         let panel = panel.as_ref().map(|r| self.raw_range(r)).transpose()?;
+        let cc = self.device_attributes_cached()?.compute_capability;
         let min_wmma_rows = match min_wmma_rows {
-            Some(rows) if self.mmq_device_facts()?.cc >= 700 => Some(rows),
+            Some(rows) if cc >= (7, 0) => Some(rows),
             _ => None,
         };
-        let q6 = reuse.q6 && self.mmq_device_facts()?.cc >= 750;
+        let q6 = reuse.q6 && cc >= (7, 5);
         let planned = calls
             .iter()
             .map(|call| {

@@ -218,8 +218,8 @@ fn upload_native_round_trips_the_file_bytes_of_every_type_and_a_stack() {
 }
 
 #[test]
-fn upload_native_zero_pads_an_off_grid_k_weight() {
-    const NAME: &str = "upload_native_zero_pads_an_off_grid_k_weight";
+fn upload_native_stores_exact_bytes_for_off_grid_k_weight() {
+    const NAME: &str = "upload_native_stores_exact_bytes_for_off_grid_k_weight";
     if !testkit::device_present(NAME) {
         return;
     }
@@ -243,14 +243,10 @@ fn upload_native_zero_pads_an_off_grid_k_weight() {
             Ok(())
         })
         .expect("upload");
-    assert_eq!(weight.buffer().bytes(), source.len() + WEIGHT_TAIL_BYTES);
+    assert_eq!(weight.buffer().bytes(), source.len());
     let mut back = vec![0xffu8; weight.buffer().bytes()];
     ctx.download(weight.buffer(), &mut back).expect("download");
-    assert_eq!(&back[..source.len()], &source[..]);
-    assert!(
-        back[source.len()..].iter().all(|&b| b == 0),
-        "trailing MMQ tail bytes must be zero"
-    );
+    assert_eq!(&back[..], &source[..]);
 }
 
 #[test]

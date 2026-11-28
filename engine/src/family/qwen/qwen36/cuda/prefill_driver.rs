@@ -32,10 +32,9 @@ use crate::{
         project::cuda::WeightLayout,
     },
     kernels::cuda::{
-        ArenaTensor, CudaContext, DeviceArena, DeviceBuffer, DeviceRange, DeviceStream,
-        prefill::{
-            attn_prefill::CPF_ATTN_PART_CAP, kv8_dequant::staging_bytes, mmq_facts::MmqFacts,
-        },
+        ArenaTensor, CudaContext, DeviceArena, DeviceBuffer, DeviceFacts, DeviceRange,
+        DeviceStream,
+        prefill::{attn_prefill::CPF_ATTN_PART_CAP, kv8_dequant::staging_bytes},
     },
 };
 
@@ -59,7 +58,7 @@ pub(super) struct PrefillBudget {
 /// causal-length writes before each attention tile. Neither path copies intermediate
 /// buffers to host or allocates per chunk. The arena zero fill runs once at session build.
 ///
-/// Like `mmq_facts`, these counters use std atomics. A device test reads them after construction
+/// These counters use std atomics. A device test reads them after construction
 /// and after a chunked run. Production does not use these counters.
 #[cfg(test)]
 pub(super) mod io {
@@ -573,8 +572,8 @@ pub(super) struct PrefillArena {
     part: DeviceBuffer,
     kv8_staging: Option<(Kv8StagingPlan, DeviceBuffer, bool)>,
     m_sess: usize,
-    /// The device facts of the admission (`cc`, `nsm`, `smpbo`), kept for the chunk builds.
-    pub(super) facts: MmqFacts,
+    /// The device facts of the admission (`cc`, `nsm`), kept for the chunk builds.
+    pub(super) facts: DeviceFacts,
     /// The admission budget, for the run report.
     budget: usize,
 }
@@ -591,7 +590,7 @@ impl PrefillArena {
         stream: &DeviceStream,
         dims: &StepDims,
         m_sess: usize,
-        facts: MmqFacts,
+        facts: DeviceFacts,
         budget: usize,
     ) -> Result<Self, EngError> {
         let list = chunk_tensors(dims, m_sess, facts.nsm)?;
@@ -602,7 +601,7 @@ impl PrefillArena {
         ctx: &CudaContext,
         stream: &DeviceStream,
         list: Vec<(ChunkSlot, ArenaTensor)>,
-        (m_sess, facts, budget): (usize, MmqFacts, usize),
+        (m_sess, facts, budget): (usize, DeviceFacts, usize),
     ) -> Result<Self, EngError> {
         let tensors: Vec<ArenaTensor> = list.iter().map(|&(_, tensor)| tensor).collect();
         // The fill itself is the shared core's (`family::prefill::arena`): one arena, a whole-arena
@@ -694,7 +693,7 @@ impl PrefillArena {
         &self.part
     }
 
-    pub(super) fn facts(&self) -> MmqFacts {
+    pub(super) fn facts(&self) -> DeviceFacts {
         self.facts
     }
 

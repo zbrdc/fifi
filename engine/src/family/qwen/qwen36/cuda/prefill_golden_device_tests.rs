@@ -430,7 +430,7 @@ fn capture(
     };
     let free = projector.memory_info()?.free;
     // The GPU facts of the record come from the device itself, not the operator's JSON.
-    let facts = projector.context().mmq_device_facts()?;
+    let facts = projector.context().device_facts()?;
     let gpu = json!({ "cc": facts.cc, "nsm": facts.nsm });
 
     let opts = StepOptions {

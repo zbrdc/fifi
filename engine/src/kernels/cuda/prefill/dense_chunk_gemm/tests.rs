@@ -78,47 +78,36 @@ fn the_gemm_matches_the_invariant_matvec_at_the_bolt_shapes() {
         let got = testkit::upload_filled(&ctx, 0, m * rows * 4);
         let want = as_f32(&testkit::read_bytes(&ctx, &want, m * rows * 4));
         let scale = want.iter().fold(0f32, |acc, v| acc.max(v.abs()));
-        // The packing of the activation: the reference rule, and the vendored one for comparison.
-        for packing in [MmqPacking::CpuReference, MmqPacking::Vendor] {
-            ctx.mmq_dense_input(
-                &stream,
-                MmqDenseInputCall {
-                    packing,
-                    weight: &weight,
-                    m,
-                    row_stride: k,
-                    x: x_dev.range(0, m * k * 4).expect("x"),
-                    y: gemm.input.range(0, gemm.input.bytes()).expect("input"),
-                },
-            )
-            .expect("input");
-            gemm.project(
-                &ctx,
-                &stream,
-                &weight,
-                m,
-                got.range(0, m * rows * 4).expect("got"),
-            )
-            .expect("project");
-            stream.synchronize().expect("drain");
-            let got = as_f32(&testkit::read_bytes(&ctx, &got, m * rows * 4));
-            let worst = want
-                .iter()
-                .zip(&got)
-                .fold(0f32, |acc, (a, b)| acc.max((a - b).abs()));
-            eprintln!(
-                "rows {rows} k {k} m {m} {packing:?}: max |dy| {worst:.3e} of max |y| {scale:.3e}"
-            );
-            if packing == MmqPacking::CpuReference {
-                // `quantize_q8_1` (rounded default) quantizes against the stored fp16 `d` of
-                // `block_q8_1`, while MMQ Q8_0 (`DS_LAYOUT_D4`) keeps an f32 scale; boundary ties
-                // shift individual codes by ±1 (~1.5e-3 relative across k = 2560..10240).
-                assert!(
-                    worst <= scale * 2.5e-3,
-                    "rows {rows} k {k} m {m}: {worst} over {scale}"
-                );
-            }
-        }
+        gemm.input(
+            &ctx,
+            &stream,
+            &weight,
+            x_dev.range(0, m * k * 4).expect("x"),
+            m,
+        )
+        .expect("input");
+        gemm.project(
+            &ctx,
+            &stream,
+            &weight,
+            m,
+            got.range(0, m * rows * 4).expect("got"),
+        )
+        .expect("project");
+        stream.synchronize().expect("drain");
+        let got = as_f32(&testkit::read_bytes(&ctx, &got, m * rows * 4));
+        let worst = want
+            .iter()
+            .zip(&got)
+            .fold(0f32, |acc, (a, b)| acc.max((a - b).abs()));
+        eprintln!("rows {rows} k {k} m {m}: max |dy| {worst:.3e} of max |y| {scale:.3e}");
+        // `quantize_q8_1` quantizes against the stored fp16 `d` of `block_q8_1`, while `gemm_q`
+        // keeps an fp32 scale; boundary ties shift individual codes by +-1 (~1.5e-3 relative
+        // across k = 2560..10240).
+        assert!(
+            worst <= scale * 2.5e-3,
+            "rows {rows} k {k} m {m}: {worst} over {scale}"
+        );
     }
 }
 

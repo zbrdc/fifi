@@ -4,7 +4,7 @@
 use super::super::*;
 use crate::family::flint::{cuda_ffn::reference::real::gguf, gguf_weights};
 use crate::kernels::cuda::device_present;
-use crate::kernels::cuda::prefill::mmq_nvfp4::{Nvfp4DenseCall, Nvfp4DensePlan, Nvfp4DenseShape};
+use crate::kernels::cuda::prefill::gemm_q::{Nvfp4DenseCall, Nvfp4DensePlan, Nvfp4DenseShape};
 use crate::weights::{GgufHeader, GgufType, dequantize, repack_nvfp4_into, verify_sha256};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -143,13 +143,13 @@ fn candidate_frame<'c, 's>(
         },
     )?;
     let out = frame.allocate(scratch.output_shape())?;
-    ctx.mmq_nvfp4_dense_input(
+    ctx.gemm_q_nvfp4_dense_input(
         stream,
         plan,
         frame.range(x)?,
         scratch.q8.range(0, scratch.q8.bytes())?,
     )?;
-    ctx.mmq_nvfp4_dense(
+    ctx.gemm_q_nvfp4_dense(
         stream,
         Nvfp4DenseCall {
             plan,
@@ -218,7 +218,7 @@ fn phase(fixture: &Fixture) -> Result<Outcome, EngError> {
     let canonical = ctx.upload(&fixture.packed)?;
     let scales = ctx.upload(&fixture.scales)?;
     let plan =
-        ctx.mmq_nvfp4_dense_plan(weight.range(0, weight.bytes())?, [K, N, M], fixture.factor)?;
+        ctx.gemm_q_nvfp4_dense_plan(weight.range(0, weight.bytes())?, [K, N, M], fixture.factor)?;
     let view = ctx.nvfp4_weight_range(
         canonical.range(0, canonical.bytes())?,
         scales.range(0, scales.bytes())?,
@@ -227,7 +227,7 @@ fn phase(fixture: &Fixture) -> Result<Outcome, EngError> {
     )?;
     let old = ctx.nvfp4_grouped_plan(&[view; M])?;
     let input: Vec<_> = fixture.input.iter().flat_map(|v| v.to_ne_bytes()).collect();
-    let floor = ctx.mmq_fixup_bytes()?;
+    let floor = ctx.gemm_q_fixup_bytes()?;
     let short_floor = floor.checked_sub(1).ok_or_else(|| bad("zero fixup size"))?;
     let scratch = Scratch {
         rows: M,
@@ -253,12 +253,12 @@ fn phase(fixture: &Fixture) -> Result<Outcome, EngError> {
     ];
     let mut refusals = Vec::new();
     refusals.push(
-        ctx.mmq_nvfp4_dense_plan(weight.range(0, weight.bytes())?, [K, N, M], f32::NAN)
+        ctx.gemm_q_nvfp4_dense_plan(weight.range(0, weight.bytes())?, [K, N, M], f32::NAN)
             .err()
             .map(|e| format!("{e:?}")),
     );
     refusals.push(
-        ctx.mmq_nvfp4_dense_input(
+        ctx.gemm_q_nvfp4_dense_input(
             &stream,
             &plan,
             scratch.input.range(0, scratch.input.bytes())?,
@@ -268,7 +268,7 @@ fn phase(fixture: &Fixture) -> Result<Outcome, EngError> {
         .map(|e| format!("{e:?}")),
     );
     refusals.push(
-        ctx.mmq_nvfp4_dense(
+        ctx.gemm_q_nvfp4_dense(
             &stream,
             Nvfp4DenseCall {
                 plan: &plan,
@@ -281,7 +281,7 @@ fn phase(fixture: &Fixture) -> Result<Outcome, EngError> {
         .map(|e| format!("{e:?}")),
     );
     refusals.push(
-        ctx.mmq_nvfp4_dense(
+        ctx.gemm_q_nvfp4_dense(
             &stream,
             Nvfp4DenseCall {
                 plan: &plan,
@@ -294,7 +294,7 @@ fn phase(fixture: &Fixture) -> Result<Outcome, EngError> {
         .map(|e| format!("{e:?}")),
     );
     refusals.push(
-        ctx.mmq_nvfp4_dense(
+        ctx.gemm_q_nvfp4_dense(
             &stream,
             Nvfp4DenseCall {
                 plan: &plan,
@@ -479,11 +479,11 @@ fn bench_phase(fixture: &Fixture, measured: bool) -> Result<Vec<BenchCell>, EngE
         fixture.factor,
         [N, K],
     )?;
-    let floor = ctx.mmq_fixup_bytes()?;
+    let floor = ctx.gemm_q_fixup_bytes()?;
     let mut cells = Vec::new();
     for rows in [5, 64, 128, 144] {
         let shape = Nvfp4DenseShape::new(K, N, rows)?;
-        let plan = ctx.mmq_nvfp4_dense_plan(
+        let plan = ctx.gemm_q_nvfp4_dense_plan(
             weight.range(0, weight.bytes())?,
             [K, N, rows],
             fixture.factor,

@@ -51,7 +51,7 @@ use crate::kernels::cuda::prefill::attn_prefill::{
     WideAttention, WideCall, WideGeometry, WideLoad,
 };
 use crate::kernels::cuda::prefill::dense_chunk_gemm::DenseChunkGemm;
-use crate::kernels::cuda::prefill::mmq_dense::takes;
+use crate::kernels::cuda::prefill::gemm_q::dense_takes;
 use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
 use crate::kernels::cuda::resident::attn_decode_gemma::{
     AttnDecodeGemmaCall, AttnDecodeGemmaSplit,
@@ -94,9 +94,9 @@ pub(crate) const GLOBAL_HEAD: usize = NEMOTRON_BOLT_E4B.global_head_dim as usize
 pub(crate) const PLE: usize = 256;
 pub(crate) const FFN: usize = 10_240;
 /// The fewest prompt rows of a chunk that run on the tensor cores; a shorter chunk keeps the matvec.
-const MMQ_MIN_ROWS: usize = 16;
+const GEMM_MIN_ROWS: usize = 16;
 /// The widest activation a chunk projects.
-const MMQ_K_MAX: usize = FFN;
+const GEMM_K_MAX: usize = FFN;
 
 /// Whether a group of projections over one activation runs on the tensor cores: the chunk is wide
 /// enough and every weight of the group rests in one type the dense product takes by default, since
@@ -105,7 +105,7 @@ fn on_tensor_cores(mut types: impl Iterator<Item = QuantType>, m: usize) -> bool
     let Some(first) = types.next() else {
         return false;
     };
-    m >= MMQ_MIN_ROWS && takes(first) && types.all(|ty| ty == first)
+    m >= GEMM_MIN_ROWS && dense_takes(first) && types.all(|ty| ty == first)
 }
 /// The model's maximum positions: the ceiling of the planned KV cells per physical layer.
 pub(crate) const MAX_CELLS: usize = match NEMOTRON_BOLT_E4B.feed_forward {
@@ -160,7 +160,7 @@ pub(crate) fn scratch_bytes(splits: Option<usize>, wide: bool, rows: usize) -> O
     // The wide prefill attention's partial buffer, present only when the device gate passed; the
     // buffer holds at most 128 splits, so the model maximum bounds it for every planned cell count.
     total = total.checked_add(wide_geometry(MAX_CELLS).charge(wide)?)?;
-    total.checked_add(DenseChunkGemm::bytes(MMQ_K_MAX, rows)?)
+    total.checked_add(DenseChunkGemm::bytes(GEMM_K_MAX, rows)?)
 }
 
 /// The parity dump directory, read from BOLT_TRACE_DIR once. The trace hook
@@ -451,7 +451,7 @@ pub(crate) struct Bolt {
     pub(crate) rope_freqs: Option<Vector>,
     pub(crate) scratch: Scratch,
     /// The tensor-core GEMM of a prompt chunk's projections.
-    mmq: Option<DenseChunkGemm>,
+    gemm: Option<DenseChunkGemm>,
     pub(crate) logits: Vector,
     pub(crate) logits_capped: Vector,
     pub(crate) eps: f32,
@@ -861,7 +861,7 @@ pub(crate) fn load_choosing(
     let logits = vector_filled(&ctx, VOCAB, 0.0)?;
     let logits_capped = vector_filled(&ctx, VOCAB, 0.0)?;
     let wide_prefill = wide_load.build(&ctx, wide_geometry(cells))?;
-    let mmq = DenseChunkGemm::new(&ctx, MMQ_K_MAX, rows)
+    let gemm = DenseChunkGemm::new(&ctx, GEMM_K_MAX, rows)
         .inspect_err(|error| eprintln!("bolt cuda: no tensor-core prefill: {}", error.describe()))
         .ok();
     // The pool was planned from the free memory before the weights went up; what the load
@@ -910,7 +910,7 @@ pub(crate) fn load_choosing(
         out_norm,
         rope_freqs,
         scratch,
-        mmq,
+        gemm,
         logits,
         logits_capped,
         eps,
@@ -1712,7 +1712,7 @@ impl Bolt {
     ) -> Result<(), EngError> {
         let first = group[0].1;
         let wide = on_tensor_cores(group.iter().map(|(_, weight, _)| weight.quant()), m);
-        match self.mmq.as_ref().filter(|_| wide) {
+        match self.gemm.as_ref().filter(|_| wide) {
             Some(gemm) => {
                 let rows = x.buf.range(0, m * first.k() * 4)?;
                 gemm.input(&self.ctx, &self.stream, first, rows, m)?;
@@ -2717,7 +2717,7 @@ mod tests {
     #[test]
     fn a_group_runs_on_the_tensor_cores_only_in_one_type_with_a_dense_case() {
         use QuantType::{Iq4Nl, Q4K, Q6K, Q80};
-        let wide = MMQ_MIN_ROWS;
+        let wide = GEMM_MIN_ROWS;
         assert!(on_tensor_cores([Q80, Q80, Q80].into_iter(), wide));
         assert!(on_tensor_cores([Q4K, Q4K].into_iter(), wide));
         assert!(on_tensor_cores([Q6K].into_iter(), 64));
@@ -2739,7 +2739,7 @@ mod tests {
         let disarmed = scratch_bytes(None, false, 8).expect("the disarmed scratch computes");
         let armed =
             scratch_bytes(Some(ATTN_SPLIT_MAX), false, 8).expect("the armed scratch computes");
-        let gemm = DenseChunkGemm::bytes(MMQ_K_MAX, 8).expect("the gemm charge computes");
+        let gemm = DenseChunkGemm::bytes(GEMM_K_MAX, 8).expect("the gemm charge computes");
         assert_eq!(disarmed, 5_172_748 + gemm);
         assert_eq!(armed, 9_383_436 + gemm);
         assert_eq!(armed - disarmed, attn_part_bytes(ATTN_SPLIT_MAX, 8) as u64);
@@ -3590,7 +3590,7 @@ mod tests {
             // A chunk of 16 rows or more runs on the tensor cores, whose f32 sums add in another
             // order: its logits stay within the distribution tolerance instead of the matvec's.
             let check = |got: &[f32], want: &[f32]| {
-                if width < MMQ_MIN_ROWS {
+                if width < GEMM_MIN_ROWS {
                     return assert_logits(got, want);
                 }
                 let (kl, max_abs, same_top) = compare_logits(want, got);
@@ -3802,9 +3802,9 @@ mod tests {
                     // The two passes differ in the projections only: the matvec, then the tensor cores.
                     model.use_wide_prefill(true);
                     if pass == 0 {
-                        stash = model.mmq.take();
+                        stash = model.gemm.take();
                     } else {
-                        model.mmq = stash.take();
+                        model.gemm = stash.take();
                     }
                 } else {
                     model.use_wide_prefill(wide);

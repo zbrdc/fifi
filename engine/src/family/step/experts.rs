@@ -9,12 +9,12 @@
 
 use super::rows::StepIo;
 use crate::EngError;
-use crate::kernels::cuda::prefill::mmq_mmid::{
-    IdsGuardCall, MmidIds, MmidIdsOut, MmidShape, Q8Cursor, RoutedQuant, RoutedX, routed_gemm,
-    routed_serves,
+use crate::kernels::cuda::prefill::gemm_q::{
+    GemmQBuildIdsCall, GemmQIds, GemmQIdsShape, expert_bounds_ints, ids_dst_ints,
 };
-use crate::kernels::cuda::prefill::mmq_quant::MmqPacking;
-use crate::kernels::cuda::prefill::mmq_size::{expert_bounds_ints, ids_dst_ints};
+use crate::kernels::cuda::prefill::grouped::{
+    Q8Cursor, RoutedQuant, RoutedX, routed_gemm, routed_serves,
+};
 use crate::kernels::cuda::{DeviceBuffer, DeviceRange};
 
 /// The router picks of a model and the scratch their regrouping works in.
@@ -32,30 +32,30 @@ pub(crate) struct Picks<'a> {
 impl<'a> Picks<'a> {
     /// The ints `ids_dst` holds for a chunk of `rows` token rows.
     pub(crate) fn dst_ints(used: usize, rows: usize) -> Result<usize, EngError> {
-        ids_dst_ints(rows * used, rows)
+        rows.checked_mul(used)
+            .map(ids_dst_ints)
+            .ok_or_else(|| EngError::BadRequest("ids_dst capacity overflows".to_owned()))
     }
 
     /// The id tables of `n` token rows, regrouped by expert.
-    pub(crate) fn ids(&self, io: &StepIo<'_>, n: usize) -> Result<MmidIds<'a>, EngError> {
+    pub(crate) fn ids(&self, io: &StepIo<'_>, n: usize) -> Result<GemmQIds<'a>, EngError> {
         let picks = n * self.used * 4;
-        io.ctx.mmq_build_ids(
+        io.ctx.gemm_q_build_ids(
             io.stream,
-            IdsGuardCall {
-                shape: MmidShape {
+            GemmQBuildIdsCall {
+                shape: GemmQIdsShape {
                     n_experts: self.experts,
                     m: n,
                     top_k: self.used,
                 },
                 ids: self.ids.range(0, picks)?,
                 ids_g: self.ids_g.range(0, picks)?,
-                status: None,
-            },
-            MmidIdsOut {
                 ids_src1: self.ids_src1.range(0, picks)?,
                 ids_dst: self.ids_dst.range(0, Self::dst_ints(self.used, n)? * 4)?,
                 expert_bounds: self
                     .expert_bounds
                     .range(0, expert_bounds_ints(self.experts)? * 4)?,
+                status: None,
             },
         )
     }
@@ -69,7 +69,7 @@ pub(crate) fn serves(io: &StepIo<'_>, name: &str) -> bool {
 /// The input of a product every picked expert of a token reads: the f32 token `rows` of `k`
 /// values, and `q8` as the scratch of their quantized columns.
 pub(crate) fn token_rows<'a, 'q>(
-    ids: &'q MmidIds<'q>,
+    ids: &'q GemmQIds<'q>,
     rows: DeviceRange<'a>,
     k: usize,
     q8: DeviceRange<'a>,
@@ -79,7 +79,7 @@ pub(crate) fn token_rows<'a, 'q>(
 
 /// The input of a product that reads one row per pick: the f32 slot `rows` of `k` values.
 pub(crate) fn slot_rows<'a, 'q>(
-    ids: &'q MmidIds<'q>,
+    ids: &'q GemmQIds<'q>,
     rows: DeviceRange<'a>,
     k: usize,
     q8: DeviceRange<'a>,
@@ -88,7 +88,7 @@ pub(crate) fn slot_rows<'a, 'q>(
 }
 
 fn input<'a, 'q>(
-    ids: &'q MmidIds<'q>,
+    ids: &'q GemmQIds<'q>,
     rows: DeviceRange<'a>,
     k: usize,
     q8: DeviceRange<'a>,
@@ -101,8 +101,6 @@ fn input<'a, 'q>(
         per_slot,
         quant: RoutedQuant {
             ids,
-            gather: per_slot,
-            packing: MmqPacking::Rounded,
             cursor: Q8Cursor::default(),
         },
     }
@@ -113,19 +111,10 @@ fn input<'a, 'q>(
 pub(crate) fn grouped(
     io: &StepIo<'_>,
     name: &str,
-    ids: &MmidIds<'_>,
+    ids: &GemmQIds<'_>,
     x: &RoutedX<'_, '_>,
     ld: usize,
     dst: DeviceRange<'_>,
 ) -> Result<(), EngError> {
-    routed_gemm(
-        io.ctx,
-        io.stream,
-        io.native(name)?,
-        ids,
-        x,
-        ld,
-        dst,
-        StepIo::whole(io.fixup)?,
-    )
+    routed_gemm(io.ctx, io.stream, io.native(name)?, ids, x, ld, dst)
 }

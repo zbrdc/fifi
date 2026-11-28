@@ -149,7 +149,7 @@ fn private_arena(step: &mut QwenResidentStep<'_>, budget: usize) -> Result<(), E
         state_allocated: layout.bytes()?,
         cap: ARENA_ROWS,
     };
-    let facts = step.context.mmq_device_facts()?;
+    let facts = step.context.device_facts()?;
     let costs = chunk_costs(&step.res.dims, facts.nsm)?;
     let admitted = admit_m_sess(&admission, &[], &costs)?;
     if admitted != Some(ARENA_ROWS) {
@@ -678,7 +678,7 @@ fn private_kv8_m16_all_layer_rows_match_production_p5() {
         return;
     }
     let ids = canonical_ids().expect("the pinned canonical P5 ids");
-    let observed = match device_phase(&ids, ChunkKernelClass::ProductionMmq) {
+    let observed = match device_phase(&ids, ChunkKernelClass::Production) {
         Ok(observed) => observed,
         Err(error) => panic!("the private CPF KV8 target device phase failed: {error:?}"),
     };
@@ -698,7 +698,7 @@ fn private_kv8_m16_projection_kernel_class_diagnostic_p5() {
     }
     let ids = canonical_ids().expect("the pinned canonical P5 ids");
     for (class, artifact_name) in [
-        (ChunkKernelClass::ProductionMmq, "cpf-target16-mmq"),
+        (ChunkKernelClass::Production, "cpf-target16-prod"),
         (ChunkKernelClass::DenseMmvq, "cpf-target16-dense-mmvq"),
         (ChunkKernelClass::AllMmvq, "cpf-target16-all-mmvq"),
     ] {

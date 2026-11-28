@@ -300,7 +300,7 @@ impl Raon1Device {
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let tensors = crate::family::project::cuda::native_load_bytes(model.weights(), &name_refs)?;
         let mla_factor_bytes = (spec.mla_layers.len() * 2 * HEADS * RANK * HEAD_DIM * 4) as u64;
-        let fixup = ctx.mmq_fixup_bytes()?;
+        let fixup = ctx.gemm_q_fixup_bytes()?;
         let plan = Count::default();
         scratch(&plan, vocab, fixup)?;
         let scratch_bytes = plan.total();
@@ -792,7 +792,7 @@ impl Model for Raon1Device {
             stream: &self.stream,
             weights: &self.weights,
             derived: Some(&self.derived),
-            mmq_q8: &self.sc.core.product_q8,
+            product_q8: &self.sc.core.product_q8,
             fixup: &self.sc.core.fixup,
             exact,
         }

@@ -18,9 +18,9 @@ use crate::family::step::state::State;
 use crate::family::step::walk::{self, Half};
 use crate::family::step::{attend, delta, ffn, head, site};
 use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
-use crate::kernels::cuda::prefill::mmq_size::{fixup_floats_max, q8_1_bytes as mmq_q8_1_bytes};
+use crate::kernels::cuda::prefill::gemm_q::{gemm_q_act_bytes, gemm_q_fixup_bytes_for_sm};
 
-/// Rows of one chunk. The mmq chunk cap is 4096; at 1024 the attention partials fit three
+/// Rows of one chunk. The prefill chunk cap is 4096; at 1024 the attention partials fit three
 /// splits under the 64 MiB part cap, and `row_add` takes a whole chunk's residual add in one
 /// launch.
 pub(crate) const PREFILL_ROWS: usize = 1024;
@@ -86,8 +86,9 @@ pub(super) fn open_rows(
     }
     let a = OnDevice(ctx);
     let floats = |width: usize| a.zeroed(PREFILL_ROWS * width * F32);
-    let mmq =
-        |k: usize| -> Result<DeviceBuffer, EngError> { a.zeroed(mmq_q8_1_bytes(k, PREFILL_ROWS)?) };
+    let act_q8 = |k: usize| -> Result<DeviceBuffer, EngError> {
+        a.zeroed(gemm_q_act_bytes(k, PREFILL_ROWS)?)
+    };
     let core = Core::new(
         &Zeroed(OnDevice(ctx)),
         Widths {
@@ -100,7 +101,7 @@ pub(super) fn open_rows(
             // The widest row a batched product reads.
             product: ff.max(h).max(value_width).max(q_width),
             vocab: shape.vocab,
-            fixup: fixup_floats_max(nsm)? * F32,
+            fixup: gemm_q_fixup_bytes_for_sm(nsm)?,
         },
     )?;
     Ok(Rows {
@@ -115,8 +116,8 @@ pub(super) fn open_rows(
         gu: floats(2 * ff)?,
         act: floats(ff)?,
         q_out: floats(q_width)?,
-        q8a: mmq(q_width)?,
-        q8f: mmq(ff)?,
+        q8a: act_q8(q_width)?,
+        q8f: act_q8(ff)?,
         part: a.zeroed(CPF_ATTN_PART_CAP)?,
         nsm,
     })
@@ -260,7 +261,7 @@ impl Model for LoopStep<'_> {
             stream: &self.stream,
             weights: self.weights,
             derived: None,
-            mmq_q8: &self.rows.core.product_q8,
+            product_q8: &self.rows.core.product_q8,
             fixup: &self.rows.core.fixup,
             exact,
         }

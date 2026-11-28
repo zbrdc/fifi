@@ -16,14 +16,12 @@ use crate::{
     kernels::cuda::{
         CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
         prefill::{
-            mmq_mmid::{
-                GroupedDqRows, HostIds, IdsGuardCall, MmidIds, MmidIdsOut, MmidLaunchCall,
-                MmidQuantCall, MmidShape, MmidWeight, SparseDqCall, grouped_dq_serves,
+            gemm_q::{
+                GemmQBuildIdsCall, GemmQIds, GemmQIdsOut, GemmQIdsShape, GemmQMmidCall,
+                GemmQQuantizeGatherCall, GemmQType, HostIds, K_GRID, K_MAX,
+                gemm_q_grouped_act_bytes, ids_dst_ints,
             },
-            mmq_quant::MmqPacking,
-            mmq_size::{
-                MmqType, WEIGHT_TAIL_BYTES, fixup_floats_max, ids_dst_ints, q8_1_bytes, weight_tail,
-            },
+            grouped::{GroupedDqRows, GroupedWeight, SparseDqCall, grouped_dq_serves},
             row_ops::{ClippedExpertCall, IndexedRankSumCall, RowGatherCall, RowShape},
         },
         resident::{
@@ -50,8 +48,8 @@ struct Geometry {
     grouped_experts: usize,
     /// The router's experts when the rows route on the device, else 0.
     routed_experts: usize,
-    /// The stack's experts when a stage runs on the vendored grouped MMQ, else 0.
-    mmq_experts: usize,
+    /// The stack's experts when a stage runs on grouped `gemm_q_mmid`, else 0.
+    tc_experts: usize,
 }
 
 impl Geometry {
@@ -63,7 +61,7 @@ impl Geometry {
             && self.rank == shape.rank
             && self.grouped_experts >= shape.grouped_experts
             && self.routed_experts >= shape.routed_experts
-            && self.mmq_experts >= shape.mmq_experts
+            && self.tc_experts >= shape.tc_experts
     }
 
     /// The smallest geometry that serves both, for one tensor shape.
@@ -74,7 +72,7 @@ impl Geometry {
         Self {
             grouped_experts: self.grouped_experts.max(shape.grouped_experts),
             routed_experts: self.routed_experts.max(shape.routed_experts),
-            mmq_experts: self.mmq_experts.max(shape.mmq_experts),
+            tc_experts: self.tc_experts.max(shape.tc_experts),
             ..shape
         }
     }
@@ -92,7 +90,7 @@ struct Layout {
     inverse_ids: Range<usize>,
     weights: Range<usize>,
     route: Option<RouteSpans>,
-    mmid: Option<MmidSpans>,
+    grouped_ids: Option<GroupedSpans>,
     output: Range<usize>,
     gathered: Range<usize>,
     gate: Range<usize>,
@@ -100,9 +98,9 @@ struct Layout {
     down: Range<usize>,
 }
 
-/// The ids of a grouped MMQ stage, which reads and writes the slots in their compact order: the
-/// identity maps (`ids_dst` with the stream-k fixup gather pad) and the expert bounds.
-struct MmidSpans {
+/// The ids of a grouped tensor-core stage, which reads and writes the slots in their compact
+/// order: the identity maps (`ids_dst`, `ids_src1`) and the expert bounds.
+struct GroupedSpans {
     ids_dst: Range<usize>,
     ids_src1: Range<usize>,
     bounds: Range<usize>,
@@ -143,11 +141,11 @@ impl Layout {
         } else {
             [0..0, 0..0]
         };
-        let mmid = if shape.mmq_experts > 0 {
-            Some(MmidSpans {
-                ids_dst: span(ids_dst_ints(slots, rows).ok()?, 1)?,
+        let grouped_ids = if shape.tc_experts > 0 {
+            Some(GroupedSpans {
+                ids_dst: span(ids_dst_ints(slots), 1)?,
                 ids_src1: span(slots, 1)?,
-                bounds: span(shape.mmq_experts.checked_add(1)?, 1)?,
+                bounds: span(shape.tc_experts.checked_add(1)?, 1)?,
             })
         } else {
             None
@@ -161,8 +159,7 @@ impl Layout {
                 bias: span(experts, 1)?,
                 status: span(1, 1)?,
                 bounds: span(experts.checked_add(1)?, 1)?,
-                // The grouped launch's fixup gather reads up to `rows + 127` past the slots.
-                ids_dst: span(slots.checked_add(rows)?.checked_add(127)?, 1)?,
+                ids_dst: span(ids_dst_ints(slots), 1)?,
                 picks: span(slots, 1)?,
                 guarded: span(slots, 1)?,
                 logits: span(rows, experts)?,
@@ -170,7 +167,7 @@ impl Layout {
         } else {
             None
         };
-        if shape.grouped_experts > 0 || shape.mmq_experts > 0 {
+        if shape.grouped_experts > 0 || shape.tc_experts > 0 {
             // F32 vector loads in GEMM and the q8_1 gather of a tensor-core stage require packed
             // operands at 16-byte alignment.
             let end = route.as_ref().map_or(weights.end, |spans| spans.logits.end);
@@ -186,7 +183,7 @@ impl Layout {
             inverse_ids,
             weights,
             route,
-            mmid,
+            grouped_ids,
             output: span(rows, shape.hidden)?,
             gathered: span(slots, shape.hidden)?,
             gate: span(slots, shape.middle.checked_mul(2)?)?,
@@ -218,7 +215,7 @@ pub(super) fn device_workspace_bytes(spec: &super::super::TextSpec, context: usi
         rank: usize::try_from(spec.num_experts_per_tok).ok()?,
         grouped_experts: 0,
         routed_experts: usize::try_from(spec.n_routed_experts).ok()?,
-        mmq_experts: if Switch::PrefillTensorCoreExperts.on() {
+        tc_experts: if Switch::PrefillTensorCoreExperts.on() {
             usize::try_from(spec.n_routed_experts).ok()?
         } else {
             0
@@ -240,32 +237,27 @@ pub(super) struct Workspace {
 
 struct Scratch {
     buffer: DeviceBuffer,
-    /// The q8_1 columns and the stream-k fixup of a grouped MMQ stage, when the geometry has one.
-    mmq: Option<MmqScratch>,
+    /// The universal packed Q8_1 columns of a grouped `gemm_q_mmid` stage, when the geometry has one.
+    gemm_q: Option<GemmQScratch>,
     stream: DeviceStream,
     host: PinnedBuf,
     rows: usize,
     geometry: Geometry,
 }
 
-struct MmqScratch {
+struct GemmQScratch {
     buffer: DeviceBuffer,
-    fixup_at: usize,
-    fixup_bytes: usize,
 }
 
-impl MmqScratch {
-    /// The q8_1 columns of `slots` slots of the widest stage input and the fixup of the device.
+impl GemmQScratch {
+    /// The Q8_1 columns of `slots` slots of the widest stage input.
     fn allocate(cuda: &CudaContext, slots: usize, k: usize) -> Result<Self, EngError> {
-        let fixup_at = q8_1_bytes(k, slots)?.next_multiple_of(256);
-        let fixup_bytes = fixup_floats_max(cuda.mmq_device_facts()?.nsm)? * size_of::<f32>();
-        let bytes = fixup_at
-            .checked_add(fixup_bytes)
-            .ok_or_else(|| bad("expert prefill MMQ scratch overflows"))?;
+        let k_grid = k
+            .checked_next_multiple_of(K_GRID)
+            .ok_or_else(|| bad("expert prefill gemm_q scratch width overflows"))?;
+        let bytes = gemm_q_grouped_act_bytes(k_grid, slots)?;
         Ok(Self {
             buffer: cuda.allocate(bytes)?,
-            fixup_at,
-            fixup_bytes,
         })
     }
 }
@@ -328,9 +320,9 @@ struct Projections<'a> {
     dtypes: [DenseDtype; 2],
     min_wmma_rows: [Option<usize>; 2],
     exact_tile: bool,
-    grouped_weights: [Option<MmidWeight<'a, QuantType>>; 2],
-    /// The stacks of the stages that run on the vendored grouped MMQ, over every slot.
-    mmq_weights: [Option<MmidWeight<'a>>; 2],
+    grouped_weights: [Option<GroupedWeight<'a, QuantType>>; 2],
+    /// The stacks of the stages that run on grouped `gemm_q_mmid`, over every slot.
+    tc_weights: [Option<GroupedWeight<'a>>; 2],
     matrices: BTreeMap<ExpertId, [Matrix<'a>; 2]>,
 }
 
@@ -747,31 +739,32 @@ impl GgufCuda {
             return Ok(None);
         }
         let shapes = [[2 * middle, hidden], [hidden, middle]];
-        let (grouped_weights, grouped_experts, mmq_weights, mmq_experts) =
-            if self.device_prefill_grouped_dq && self.device_prefill_wmma {
-                let stacks = self.resident.original_layer(layer)?;
-                let weights = std::array::from_fn(|stage| {
-                    grouped_weight(dtypes[stage], shapes[stage], stacks[stage])
-                });
-                let whole = Switch::PrefillTensorCoreExperts
-                    .on()
-                    .then(|| self.resident.mmq_layer(layer))
-                    .flatten();
-                let mmq = std::array::from_fn(|stage| {
-                    whole.and_then(|stacks| mmq_weight(dtypes[stage], shapes[stage], stacks[stage]))
-                });
-                // A tensor-core stack also holds its tail, which is shorter than one expert.
-                fn experts<T>(weights: &[Option<MmidWeight<'_, T>>; 2]) -> usize {
-                    weights
-                        .iter()
-                        .flatten()
-                        .next()
-                        .map_or(0, |w| w.base.bytes() / w.stride_bytes)
-                }
-                (weights, experts(&weights), mmq, experts(&mmq))
-            } else {
-                ([None, None], 0, [None, None], 0)
-            };
+        let (grouped_weights, grouped_experts, tc_weights, tc_experts) = if self
+            .device_prefill_grouped_dq
+            && self.device_prefill_wmma
+        {
+            let stacks = self.resident.original_layer(layer)?;
+            let weights = std::array::from_fn(|stage| {
+                grouped_weight(dtypes[stage], shapes[stage], stacks[stage])
+            });
+            let ampere = self.context.is_ampere().unwrap_or(false);
+            let whole = (ampere && Switch::PrefillTensorCoreExperts.on())
+                .then(|| self.resident.whole_layer(layer))
+                .flatten();
+            let tc = std::array::from_fn(|stage| {
+                whole.and_then(|stacks| gemm_q_weight(dtypes[stage], shapes[stage], stacks[stage]))
+            });
+            fn experts<T>(weights: &[Option<GroupedWeight<'_, T>>; 2]) -> usize {
+                weights
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map_or(0, |w| w.base.bytes() / w.stride_bytes)
+            }
+            (weights, experts(&weights), tc, experts(&tc))
+        } else {
+            ([None, None], 0, [None, None], 0)
+        };
         Ok(Some(Projections {
             geometry: Geometry {
                 hidden,
@@ -779,13 +772,13 @@ impl GgufCuda {
                 rank,
                 grouped_experts,
                 routed_experts: 0,
-                mmq_experts,
+                tc_experts,
             },
             dtypes,
             min_wmma_rows: WMMA_MIN_ROWS.map(|rows| self.device_prefill_wmma.then_some(rows)),
             exact_tile: self.device_prefill_exact_tile,
             grouped_weights,
-            mmq_weights,
+            tc_weights,
             caps,
             matrices,
         }))
@@ -796,7 +789,7 @@ fn grouped_weight(
     dtype: DenseDtype,
     [n, k]: [usize; 2],
     base: DeviceRange<'_>,
-) -> Option<MmidWeight<'_, QuantType>> {
+) -> Option<GroupedWeight<'_, QuantType>> {
     let DenseDtype::PackedGguf(kind) = dtype else {
         return None;
     };
@@ -811,7 +804,7 @@ fn grouped_weight(
     {
         return None;
     }
-    Some(MmidWeight {
+    Some(GroupedWeight {
         base,
         ty: quant,
         k,
@@ -820,33 +813,30 @@ fn grouped_weight(
     })
 }
 
-/// The stack of one stage on the vendored grouped MMQ: a type with a case (NVFP4 included; its
+/// The stack of one stage on grouped `gemm_q_mmid`: a supported type (NVFP4 included; its
 /// per-expert global scale is a slot scale, applied after the product like every other type's),
-/// a row of whole blocks, and whole expert matrices followed by the zeroed tail (`base` is a
-/// `ResidentExperts::mmq_layer` stack) that a row off the k grid reads into.
-fn mmq_weight(
+/// `k` on the 256-value grid, and whole 16-byte-aligned expert matrices.
+fn gemm_q_weight(
     dtype: DenseDtype,
     [n, k]: [usize; 2],
     base: DeviceRange<'_>,
-) -> Option<MmidWeight<'_>> {
+) -> Option<GroupedWeight<'_>> {
     let ty = match dtype {
-        DenseDtype::PackedGguf(kind) => MmqType::of(QuantType::from_gguf(kind)?)?,
-        DenseDtype::GgufNvfp4 => MmqType::Nvfp4,
+        DenseDtype::PackedGguf(kind) => GemmQType::of(QuantType::from_gguf(kind)?)?,
+        DenseDtype::GgufNvfp4 => GemmQType::Nvfp4,
         _ => return None,
     };
-    if !k.is_multiple_of(ty.block_values())
-        || weight_tail(ty, k).is_none_or(|tail| tail > WEIGHT_TAIL_BYTES)
+    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) {
+        return None;
+    }
+    let stride_bytes = ty.weight_bytes(n, k)?;
+    if stride_bytes == 0
+        || !stride_bytes.is_multiple_of(16)
+        || !base.bytes().is_multiple_of(stride_bytes)
     {
         return None;
     }
-    let stride_bytes = (k / ty.block_values())
-        .checked_mul(ty.block_bytes())?
-        .checked_mul(n)?;
-    let matrices = base.bytes().checked_sub(WEIGHT_TAIL_BYTES)?;
-    if stride_bytes <= WEIGHT_TAIL_BYTES || !matrices.is_multiple_of(stride_bytes) {
-        return None;
-    }
-    Some(MmidWeight {
+    Some(GroupedWeight {
         base,
         ty,
         k,
@@ -873,14 +863,14 @@ struct RoutedWindow {
     upload: Vec<[u8; 4]>,
     groups: ExpertGroups,
     grouped: [Option<GroupedDqRows>; 2],
-    /// The host copy of the grouped MMQ ids the upload carries, when a stage runs there.
-    mmid: Option<MmidHost>,
+    /// The host copy of the grouped ids the upload carries, when a stage runs on `gemm_q_mmid`.
+    grouped_ids: Option<GroupedHost>,
     layout: Layout,
     rows: usize,
 }
 
 /// The compact slots map to themselves; `bounds[e]` is the first slot of expert `e`.
-struct MmidHost {
+struct GroupedHost {
     ids_dst: Vec<i32>,
     bounds: Vec<i32>,
 }
@@ -921,8 +911,8 @@ impl RoutedWindow {
             weight,
         )?;
         let grouped = pack_grouped_rows(projections, &layout, &groups, &mut upload);
-        let mmid = pack_mmid(
-            projections.geometry.mmq_experts,
+        let grouped_ids = pack_grouped_ids(
+            projections.geometry.tc_experts,
             &layout,
             &groups,
             &mut upload,
@@ -931,7 +921,7 @@ impl RoutedWindow {
             upload,
             groups,
             grouped,
-            mmid,
+            grouped_ids,
             layout,
             rows: routes.len(),
         })
@@ -945,7 +935,7 @@ fn pack_grouped_rows(
     upload: &mut [[u8; 4]],
 ) -> [Option<GroupedDqRows>; 2] {
     std::array::from_fn(|stage| {
-        if projections.mmq_weights[stage].is_some() {
+        if projections.tc_weights[stage].is_some() {
             return None;
         }
         projections.grouped_weights[stage]?;
@@ -970,15 +960,15 @@ fn pack_grouped_rows(
     })
 }
 
-/// Writes the grouped MMQ ids of `groups` into `upload`: every slot is its own compact column, so
+/// Writes the grouped ids of `groups` into `upload`: every slot is its own compact column, so
 /// the stage reads its input rows and writes its output rows in the order the other stages use.
-fn pack_mmid(
+fn pack_grouped_ids(
     experts: usize,
     layout: &Layout,
     groups: &[(ExpertId, Range<usize>)],
     upload: &mut [[u8; 4]],
-) -> Result<Option<MmidHost>, EngError> {
-    let Some(spans) = &layout.mmid else {
+) -> Result<Option<GroupedHost>, EngError> {
+    let Some(spans) = &layout.grouped_ids else {
         return Ok(None);
     };
     let slots = spans.ids_src1.len() / 4;
@@ -987,7 +977,7 @@ fn pack_mmid(
         let expert = id.expert as usize;
         if expert >= experts {
             return Err(bad(
-                "CUDA expert prefill routed an expert outside the MMQ stack",
+                "CUDA expert prefill routed an expert outside the expert stack",
             ));
         }
         bounds[expert + 1] = i32::try_from(span.len())
@@ -1013,7 +1003,7 @@ fn pack_mmid(
             *dst = value.to_ne_bytes();
         }
     }
-    Ok(Some(MmidHost { ids_dst, bounds }))
+    Ok(Some(GroupedHost { ids_dst, bounds }))
 }
 
 fn pack_routes(
@@ -1103,9 +1093,9 @@ impl Scratch {
     ) -> Result<Option<Self>, EngError> {
         let allocate = || -> Result<_, EngError> {
             let buffer = cuda.allocate(layout.down.end)?;
-            let mmq = if geometry.mmq_experts > 0 {
+            let gemm_q = if geometry.tc_experts > 0 {
                 let k = geometry.hidden.max(geometry.middle);
-                Some(MmqScratch::allocate(cuda, rows * geometry.rank, k)?)
+                Some(GemmQScratch::allocate(cuda, rows * geometry.rank, k)?)
             } else {
                 None
             };
@@ -1115,7 +1105,7 @@ impl Scratch {
             }
             Ok(Some(Self {
                 buffer,
-                mmq,
+                gemm_q,
                 stream: cuda.stream()?,
                 host: cuda.pinned_buf(layout.output.end)?,
                 rows,
@@ -1195,8 +1185,8 @@ impl Scratch {
             },
         )?;
         let grouped = pack_grouped_rows(projections, &layout, &groups, &mut upload);
-        let mmid = pack_mmid(
-            projections.geometry.mmq_experts,
+        let grouped_ids = pack_grouped_ids(
+            projections.geometry.tc_experts,
             &layout,
             &groups,
             &mut upload,
@@ -1206,7 +1196,7 @@ impl Scratch {
                 upload,
                 groups,
                 grouped,
-                mmid,
+                grouped_ids,
                 layout,
                 rows,
             },
@@ -1262,22 +1252,20 @@ impl Scratch {
                 status,
             },
         )?;
-        cuda.mmq_build_ids(
+        cuda.gemm_q_build_ids(
             &self.stream,
-            IdsGuardCall {
-                shape: MmidShape {
+            GemmQBuildIdsCall {
+                shape: GemmQIdsShape {
                     n_experts: experts,
                     m: rows,
                     top_k: rank,
                 },
                 ids: range(&spans.picks)?,
                 ids_g: range(&spans.guarded)?,
-                status: Some(status),
-            },
-            MmidIdsOut {
                 ids_src1: range(&layout.inverse_ids)?,
                 ids_dst: range(&spans.ids_dst)?,
                 expert_bounds: range(&spans.bounds)?,
+                status: Some(status),
             },
         )?;
         let back = spans.status.start..spans.ids_dst.start + rows * rank * 4;
@@ -1398,37 +1386,37 @@ impl Scratch {
         Ok([gate, down])
     }
 
-    /// One stage over every slot on the vendored grouped MMQ: the compact input rows are quantized
-    /// to q8_1 columns at the layout of the stack, then each expert's columns run through its
-    /// matrix into the compact output rows.
-    fn project_mmq(
+    /// One stage over every slot on grouped `gemm_q_mmid`: the compact input rows are quantized
+    /// to universal Q8_1 columns, then each expert's columns run through its matrix into the
+    /// compact output rows.
+    fn project_gemm_q(
         &self,
         cuda: &CudaContext,
         projections: &Projections<'_>,
         plan: &RoutedWindow,
-        weight: MmidWeight<'_>,
+        weight: GroupedWeight<'_>,
         (x_span, y_span): (&Range<usize>, &Range<usize>),
     ) -> Result<(), EngError> {
-        let missing = || bad("CUDA expert prefill MMQ stage has no ids or scratch");
+        let missing = || bad("CUDA expert prefill gemm_q stage has no ids or scratch");
         let (host, spans, scratch) = (
-            plan.mmid.as_ref().ok_or_else(missing)?,
-            plan.layout.mmid.as_ref().ok_or_else(missing)?,
-            self.mmq.as_ref().ok_or_else(missing)?,
+            plan.grouped_ids.as_ref().ok_or_else(missing)?,
+            plan.layout.grouped_ids.as_ref().ok_or_else(missing)?,
+            self.gemm_q.as_ref().ok_or_else(missing)?,
         );
         let range = |span: &Range<usize>| self.buffer.range(span.start, span.len());
-        let shape = MmidShape {
-            n_experts: projections.geometry.mmq_experts,
+        let shape = GemmQIdsShape {
+            n_experts: projections.geometry.tc_experts,
             m: plan.rows,
             top_k: projections.geometry.rank,
         };
-        let ids = MmidIds::wrap(
+        let ids = GemmQIds::wrap(
             shape,
             HostIds {
                 ids_dst: &host.ids_dst,
                 expert_bounds: &host.bounds,
             },
-            (0, shape.ne_get_rows()),
-            MmidIdsOut {
+            (0, shape.total_cols()),
+            GemmQIdsOut {
                 ids_src1: range(&spans.ids_src1)?,
                 ids_dst: range(&spans.ids_dst)?,
                 expert_bounds: range(&spans.bounds)?,
@@ -1436,31 +1424,33 @@ impl Scratch {
         )?;
         let q8 = scratch
             .buffer
-            .range(0, q8_1_bytes(weight.k, shape.ne_get_rows())?)?;
-        cuda.mmq_quantize_gather_ids(
+            .range(0, gemm_q_grouped_act_bytes(weight.k, shape.total_cols())?)?;
+        cuda.gemm_q_quantize_gather(
             &self.stream,
             &ids,
-            MmidQuantCall {
-                packing: MmqPacking::Rounded,
-                ty: weight.ty,
+            GemmQQuantizeGatherCall {
                 k: weight.k,
                 row_stride: weight.k,
+                x_div: 1,
+                src_rows: shape.total_cols(),
                 x: range(x_span)?,
                 y: q8,
             },
         )?;
-        cuda.mmq_mmid_launch(
+        cuda.gemm_q_mmid(
             &self.stream,
-            MmidLaunchCall {
-                shape,
-                weight,
-                ids: &ids,
+            &ids,
+            GemmQMmidCall {
+                ty: weight.ty,
+                k: weight.k,
+                n: weight.n,
+                expert_stride: weight.stride_bytes,
+                ld: weight.n,
+                col_off: 0,
+                w: weight.base,
                 y: q8,
                 dst: range(y_span)?,
-                ld: weight.n,
-                fixup: scratch
-                    .buffer
-                    .range(scratch.fixup_at, scratch.fixup_bytes)?,
+                y_scale: None,
             },
         )
     }
@@ -1475,8 +1465,8 @@ impl Scratch {
         let l = &plan.layout;
         let pair = [(&l.gathered, &l.gate), (&l.middle, &l.down)][stage];
         let (x_span, y_span) = pair;
-        if let Some(weight) = projections.mmq_weights[stage] {
-            self.project_mmq(cuda, projections, plan, weight, pair)?;
+        if let Some(weight) = projections.tc_weights[stage] {
+            self.project_gemm_q(cuda, projections, plan, weight, pair)?;
             return Ok(DenseGemvGroupCounts::default());
         }
         let minimum = projections.min_wmma_rows[stage];
@@ -1541,23 +1531,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grouped_mmq_ids_map_every_compact_slot_to_itself_within_expert_bounds() {
+    fn grouped_gemm_q_ids_map_every_compact_slot_to_itself_within_expert_bounds() {
         let shape = Geometry {
             hidden: 256,
             middle: 128,
             rank: 2,
             grouped_experts: 4,
             routed_experts: 0,
-            mmq_experts: 4,
+            tc_experts: 4,
         };
         let layout = Layout::new(3, shape).unwrap();
-        let spans = layout.mmid.as_ref().unwrap();
-        assert_eq!(spans.ids_dst.len() / 4, 6 + 3 + 127);
+        let spans = layout.grouped_ids.as_ref().unwrap();
+        assert_eq!(spans.ids_dst.len() / 4, 6);
         assert!(spans.bounds.end <= layout.flag.start);
         let id = |expert| ExpertId { layer: 7, expert };
         let groups = [(id(0), 0..2), (id(2), 2..5), (id(3), 5..6)];
         let mut upload = vec![[0xff; 4]; layout.flag.end / 4];
-        let host = pack_mmid(4, &layout, &groups, &mut upload)
+        let host = pack_grouped_ids(4, &layout, &groups, &mut upload)
             .unwrap()
             .unwrap();
         assert_eq!(host.bounds, [0, 2, 2, 5, 6]);
@@ -1572,13 +1562,13 @@ mod tests {
         assert_eq!(words(&spans.ids_src1, 6), host.ids_dst);
         assert_eq!(words(&spans.bounds, 5), host.bounds);
         let short = [(id(0), 0..2), (id(2), 2..5)];
-        assert!(pack_mmid(4, &layout, &short, &mut upload).is_err());
+        assert!(pack_grouped_ids(4, &layout, &short, &mut upload).is_err());
         let outside = [(id(0), 0..2), (id(4), 2..6)];
-        assert!(pack_mmid(4, &layout, &outside, &mut upload).is_err());
+        assert!(pack_grouped_ids(4, &layout, &outside, &mut upload).is_err());
         let plain = Layout::new(
             3,
             Geometry {
-                mmq_experts: 0,
+                tc_experts: 0,
                 ..shape
             },
         )
@@ -1599,7 +1589,7 @@ mod tests {
             rank: 8,
             grouped_experts: 0,
             routed_experts: 0,
-            mmq_experts: 0,
+            tc_experts: 0,
         };
         for rows in [2, 8, 31, 512] {
             let original = Layout::new(rows, shape).unwrap();
@@ -1625,7 +1615,7 @@ mod tests {
                 rank: 8,
                 grouped_experts: 0,
                 routed_experts,
-                mmq_experts: 128,
+                tc_experts: 128,
             };
             for rows in [1, 2, 3, 7, 31, 255, 256, 511, 512] {
                 let layout = Layout::new(rows, shape).unwrap();
@@ -1649,7 +1639,7 @@ mod tests {
             rank: 8,
             grouped_experts: 0,
             routed_experts: 0,
-            mmq_experts: 0,
+            tc_experts: 0,
         };
         let single = Layout::new(1, shape).unwrap();
         let plan = Layout::new(512, shape).unwrap();
@@ -1673,7 +1663,7 @@ mod tests {
             rank: 8,
             grouped_experts: 128,
             routed_experts: 0,
-            mmq_experts: 0,
+            tc_experts: 0,
         };
         let plain = Geometry {
             grouped_experts: 0,
@@ -1682,7 +1672,7 @@ mod tests {
         assert!(!plain.can_serve(largest));
         let routed = Geometry {
             routed_experts: 128,
-            mmq_experts: 128,
+            tc_experts: 128,
             ..plain
         };
         let both = largest.union(routed);
@@ -1722,7 +1712,7 @@ mod tests {
             rank: 8,
             grouped_experts: 128,
             routed_experts: 0,
-            mmq_experts: 0,
+            tc_experts: 0,
         };
         for rows in [2, 31, 511, 512] {
             let full = Layout::new(rows, shape).unwrap();
@@ -1748,7 +1738,7 @@ mod tests {
             rank: 2,
             grouped_experts: 0,
             routed_experts: 0,
-            mmq_experts: 0,
+            tc_experts: 0,
         };
         let input = [0.0; 2];
         let routes = [
@@ -1811,7 +1801,7 @@ mod tests {
             rank,
             grouped_experts: 0,
             routed_experts: experts,
-            mmq_experts: 0,
+            tc_experts: 0,
         };
         let mut seed = 12345u64;
         let mut next = |bound: usize| {

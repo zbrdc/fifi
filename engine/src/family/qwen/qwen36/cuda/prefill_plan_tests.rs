@@ -22,7 +22,7 @@ use crate::{
             attn_prefill::{
                 CPF_ATTN_Q_TILE, CpfAttnGeometry, cpf_attn_part_bytes, cpf_attn_split_plan,
             },
-            mmq_size::Q8_1_PAD,
+            gemm_q::gemm_q_fixup_bytes_for_sm,
         },
     },
 };
@@ -746,22 +746,22 @@ fn sums_are_checked_not_wrapped_or_saturated() {
 
 // ---- the arena list of one chunk -----------------------------------------------------------
 
-/// The plan's table: per-token bytes at Qwen3.6, the fixed bytes (the constant q8_1 pad, the ids
-/// and expert-bound capacities, the fixup range at 82 SMs) and the phases. The two `xf` sinks sit
-/// outside it: their bytes are not `per-token * m + fixed` (see [`XF_SINKS`]).
+/// The plan's table: per-token bytes at Qwen3.6, the fixed bytes (the ids and expert-bound
+/// capacities, the fixup range at 82 SMs) and the phases. The two `xf` sinks sit outside it:
+/// their bytes are not `per-token * m + fixed` (see [`XF_SINKS`]).
 #[rustfmt::skip]
 const TABLE: [(S, usize, usize, Phase, Phase); 33] = [
     (S::Hidden, 8192, 0, Embed, Combine),
     (S::IdsTok, 4, 0, Embed, Embed),
     (S::X, 8192, 0, NormA, AProj),
     (S::X2, 8192, 0, NormF, GateUp),
-    (S::Q8X, 2304, Q8_1_PAD, QuantA, AProj),
-    (S::Q8X2, 2304, Q8_1_PAD, Shared, Shared),
+    (S::Q8X, 2560, 0, QuantA, AProj),
+    (S::Q8X2, 2560, 0, Shared, Shared),
     (S::ProjD, 49_408, 0, DProj, DScan),
     (S::ConvOut, 32_768, 0, DConv, DScan),
     (S::OOut, 16_384, 0, DScan, DOut),
-    (S::Q8OD, 4608, Q8_1_PAD, DQuant, DOut),
-    (S::Q8OA, 4608, Q8_1_PAD, AQuant, AOut),
+    (S::Q8OD, 5120, 0, DQuant, DOut),
+    (S::Q8OA, 5120, 0, AQuant, AOut),
     (S::ProjA, 36_864, 0, AProj, AFlash),
     (S::Q, 16_384, 0, APrep, AFlash),
     (S::AttnOut, 16_384, 0, AFlash, AOut),
@@ -772,19 +772,19 @@ const TABLE: [(S, usize, usize, Phase, Phase); 33] = [
     (S::SharedGate, 4, 0, Route, Combine),
     (S::GuSh, 4096, 0, Shared, Shared),
     (S::ActSh, 2048, 0, Shared, Shared),
-    (S::Q8Ash, 576, Q8_1_PAD, Shared, Shared),
+    (S::Q8Ash, 640, 0, Shared, Shared),
     (S::ShOut, 8192, 0, Shared, Combine),
     (S::IdsG, 32, 0, Ids, Ids),
     (S::IdsSrc1, 32, 0, Ids, Scatter),
-    (S::IdsDst, 36, 4 * 127, Ids, Down),
+    (S::IdsDst, 32, 0, Ids, Down),
     // Every expert on the card plus the deepest cold staging, and the first: 256 + 78 + 1.
     (S::ExpertBounds, 0, 4 * 335, Ids, Down),
-    (S::Q8S, 18_432, Q8_1_PAD, Scatter, GateUp),
+    (S::Q8S, 20_480, 0, Scatter, GateUp),
     (S::Gu, 32_768, 0, GateUp, Swiglu),
     (S::Act, 16_384, 0, Swiglu, Down),
-    (S::Q8Act, 4608, Q8_1_PAD, QuantAct, Down),
+    (S::Q8Act, 5120, 0, QuantAct, Down),
     (S::Down, 65_536, 0, Down, Combine),
-    (S::Fixup, 0, 4 * NSM * 128 * 128, Embed, Combine),
+    (S::Fixup, 0, 768 + 4 * NSM * 128 * 128, Embed, Combine),
 ];
 
 /// The plan's two `xf` sinks, the one slots whose bytes are not `per-token * m + fixed`: `xf_bytes`
@@ -961,7 +961,10 @@ fn the_fixup_range_and_the_part_buffer_follow_the_device_sm_count() {
     };
     assert_eq!(
         (fixup(82), fixup(40)),
-        (4 * 82 * 128 * 128, 4 * 40 * 128 * 128)
+        (
+            gemm_q_fixup_bytes_for_sm(82).unwrap(),
+            gemm_q_fixup_bytes_for_sm(40).unwrap(),
+        )
     );
     // The split plan fills two blocks per SM: 6 splits at 82 SMs, 3 at 40, for 128 rows.
     let part = |nsm: usize| chunk_cost(&d, 128, nsm).expect("cost").part;
@@ -1083,7 +1086,7 @@ fn fp16_kv_is_capped_near_80k_positions_at_the_2048_row_arena_ceiling() {
     //   2,532 MiB: (2,654,994,432 - 777,223,680 - 2 * 67,108,864 - 65,864,448) / 20,480
     //             = 1,677,688,576 / 20,480 = 81,918 (remainder 7,936).
     let ceiling: usize = tensors_of(2048).iter().map(|(_, t)| t.bytes).sum();
-    assert_eq!(ceiling / (MIB / 10), 7412);
+    assert_eq!(ceiling / (MIB / 10), 7492);
     let cost = ChunkCost {
         m: 2048,
         arena: ceiling,
@@ -1095,8 +1098,8 @@ fn fp16_kv_is_capped_near_80k_positions_at_the_2048_row_arena_ceiling() {
             state_bytes(&d, KvMode::Fp16, window, 1).expect("state")
         })
     };
-    assert_eq!(end(2490), 79_767);
-    assert_eq!(end(2532), 81_918);
+    assert_eq!(end(2490), 79_358);
+    assert_eq!(end(2532), 81_509);
 }
 
 /// The one report this module prints (run with `--nocapture`): v1's `plan_arena` totals beside the

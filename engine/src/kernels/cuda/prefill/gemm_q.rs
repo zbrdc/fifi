@@ -9,17 +9,12 @@
 //!
 //! Every refusal is a `BadRequest` tagged `gemm_q: <rule>` and occurs before any native call so a
 //! bad argument can never latch the CUDA backend.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "staged in-house prefill quantized GEMM pending qualification"
-    )
-)]
 
 use std::ffi::c_int;
 
 use crate::EngError;
+#[cfg(test)]
+use crate::kernels::cuda::context::DeviceBuffer;
 use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
@@ -30,6 +25,7 @@ use crate::kernels::cuda::native::prefill::gemm_q::{
     gemm_q_quantize_gather_launch, gemm_q_quantize_launch,
 };
 use crate::kernels::cuda::resident::matvec_q::QuantType;
+use crate::kernels::cuda::{NativeBlocks, NativeWeight};
 
 /// Minimum reduction dimension and required multiple for all five types.
 pub(crate) const K_GRID: usize = 256;
@@ -44,8 +40,10 @@ pub(crate) const MAX_TOP_K: usize = 32;
 /// Maximum compact columns (`m * top_k`) in a grouped launch.
 pub(crate) const GROUPED_COLS_MAX: usize = M_MAX * MAX_TOP_K;
 /// Prefill status word mask 1: a router fault row (all slots `-1`).
+#[cfg(test)]
 pub(crate) const IDS_ROUTER_FAULT: i32 = 0x1;
 /// Prefill status word mask 8: any other flagged router id row.
+#[cfg(test)]
 pub(crate) const IDS_BAD_ROW: i32 = 0x8;
 /// Maximum input row stride in floats.
 const ROW_STRIDE_MAX: usize = 1 << 30;
@@ -61,10 +59,12 @@ pub(crate) enum GemmQType {
     Q80,
     Q4K,
     Q6K,
+    #[cfg_attr(not(test), allow(dead_code))]
     Nvfp4,
 }
 
 impl GemmQType {
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 5] = [Self::Q50, Self::Q80, Self::Q4K, Self::Q6K, Self::Nvfp4];
 
     /// Maps a [`QuantType`] onto its dense `gemm_q` variant when supported.
@@ -322,6 +322,83 @@ pub(crate) struct GemmQQuantizeCall<'b> {
     pub(crate) y: DeviceRange<'b>,
 }
 
+/// Checks that `ncols` is within the prefill chunk cap `1..=M_MAX`.
+pub(crate) fn check_ncols_domain(ncols: usize) -> Result<(), EngError> {
+    if ncols == 0 || ncols > M_MAX {
+        return Err(rule(
+            "chunk cap",
+            &format!("ncols {ncols} is outside 1..={M_MAX}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Capacity in `i32` elements of `expert_bounds` (`n_experts + 1`).
+pub(crate) fn expert_bounds_ints(n_experts: usize) -> Result<usize, EngError> {
+    n_experts
+        .checked_add(1)
+        .ok_or_else(|| rule("size overflow", "expert_bounds capacity overflows"))
+}
+
+/// Capacity in `i32` elements of `ids_src1` (`total_cols`).
+pub(crate) fn ids_src1_ints(total_cols: usize) -> usize {
+    total_cols
+}
+
+/// Capacity in `i32` elements of `ids_dst` (`total_cols`).
+pub(crate) fn ids_dst_ints(total_cols: usize) -> usize {
+    total_cols
+}
+
+/// Whether `gemm_q` implements the quantized type `ty`.
+pub(crate) fn dense_takes(ty: QuantType) -> bool {
+    GemmQType::of(ty).is_some()
+}
+
+/// Whether the Ampere INT8 Tensor Core dense GEMM serves `weight` on `ctx`.
+pub(crate) fn dense_gemm_q_serves(ctx: &CudaContext, weight: &NativeWeight) -> bool {
+    if !ctx.is_ampere().unwrap_or(false) {
+        return false;
+    }
+    let (quant, k) = (weight.quant(), weight.k());
+    let Some(ty) = GemmQType::of(quant) else {
+        return false;
+    };
+    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) {
+        return false;
+    }
+    ty.weight_bytes(weight.n_rows(), k)
+        .is_some_and(|need| weight.buffer().bytes() >= need)
+}
+
+/// Whether `weight` is served by batched dense prefill (`gemm_q` on Ampere+ with `k % 256 == 0`,
+/// or `gemm_dq` otherwise for supported GGUF types).
+pub(crate) fn dense_serves(ctx: &CudaContext, weight: &NativeWeight) -> bool {
+    if dense_gemm_q_serves(ctx, weight) {
+        return true;
+    }
+    let (quant, k) = (weight.quant(), weight.k());
+    let unit = quant.block_size().max(64);
+    k > 0
+        && k.is_multiple_of(unit)
+        && quant
+            .weight_bytes(weight.n_rows(), k)
+            .is_some_and(|need| weight.buffer().bytes() >= need)
+}
+
+/// Arguments for [`CudaContext::gemm_q_dense_native`], over a [`NativeBlocks`] weight with an
+/// optional `(row_offset, rows)` segment.
+pub(crate) struct GemmQDenseNativeCall<'b, W: ?Sized = NativeWeight> {
+    pub(crate) weight: &'b W,
+    pub(crate) w_seg: Option<(usize, usize)>,
+    pub(crate) m: usize,
+    pub(crate) q8_1: DeviceRange<'b>,
+    pub(crate) dst: DeviceRange<'b>,
+    pub(crate) ld: usize,
+    pub(crate) col_off: usize,
+    pub(crate) fixup: DeviceRange<'b>,
+}
+
 /// Arguments for [`CudaContext::gemm_q_dense`].
 pub(crate) struct GemmQDenseCall<'b> {
     pub(crate) ty: GemmQType,
@@ -445,6 +522,63 @@ impl CudaContext {
             ints,
         };
         self.launch_on(stream, move |stream| gemm_q_dense_launch(stream, raw))
+    }
+
+    /// Enqueues a dense `gemm_q` projection over a [`NativeBlocks`] weight (or a `(row_off, rows)`
+    /// segment of it).
+    pub(crate) fn gemm_q_dense_native<W: NativeBlocks + ?Sized>(
+        &self,
+        stream: &DeviceStream,
+        call: GemmQDenseNativeCall<'_, W>,
+    ) -> Result<(), EngError> {
+        let (quant, k) = (call.weight.quant(), call.weight.k());
+        let ty = GemmQType::of(quant)
+            .ok_or_else(|| rule("type", &format!("{quant:?} has no gemm_q case")))?;
+        let (w_off, n) = match call.w_seg {
+            Some((off, rows)) => {
+                let end = off
+                    .checked_add(rows)
+                    .ok_or_else(|| rule("weight segment", "segment row extent overflows"))?;
+                if rows == 0 || end > call.weight.n_rows() {
+                    return Err(rule(
+                        "weight segment",
+                        &format!(
+                            "rows {rows} at offset {off} leave the weight's {} rows",
+                            call.weight.n_rows()
+                        ),
+                    ));
+                }
+                (off, rows)
+            }
+            None => (0, call.weight.n_rows()),
+        };
+        let row_bytes = ty
+            .weight_bytes(1, k)
+            .ok_or_else(|| rule("size overflow", "row bytes overflow"))?;
+        let w_bytes = ty
+            .weight_bytes(n, k)
+            .ok_or_else(|| rule("size overflow", "weight bytes overflow"))?;
+        let w_start = w_off
+            .checked_mul(row_bytes)
+            .and_then(|start| start.checked_add(call.weight.offset()))
+            .ok_or_else(|| rule("size overflow", "weight offset overflows"))?;
+        let w = call.weight.buffer().range(w_start, w_bytes)?;
+        self.gemm_q_dense(
+            stream,
+            GemmQDenseCall {
+                ty,
+                k,
+                n,
+                m: call.m,
+                ld: call.ld,
+                col_off: call.col_off,
+                w,
+                y: call.q8_1,
+                dst: call.dst,
+                fixup: call.fixup,
+                y_scale: None,
+            },
+        )
     }
 }
 
@@ -746,21 +880,215 @@ pub(crate) struct GemmQBuildIdsCall<'b> {
     pub(crate) status: Option<DeviceRange<'b>>,
 }
 
+/// Device output ranges for host-built or wrapped [`GemmQIds`].
+pub(crate) struct GemmQIdsOut<'b> {
+    pub(crate) ids_src1: DeviceRange<'b>,
+    pub(crate) ids_dst: DeviceRange<'b>,
+    pub(crate) expert_bounds: DeviceRange<'b>,
+}
+
+/// Caller-built routed-expert id tables on the host (`ids_dst` compact-column-to-slot permutation
+/// and `expert_bounds` cumulative counts).
+pub(crate) struct HostIds<'h> {
+    pub(crate) ids_dst: &'h [i32],
+    pub(crate) expert_bounds: &'h [i32],
+}
+
 /// Validated, constructor-only routed-expert id tables produced by
-/// [`CudaContext::gemm_q_build_ids`]. Private fields guarantee `gemm_q_quantize_gather` and
-/// `gemm_q_mmid` never consume unguarded caller-supplied device indices.
+/// [`CudaContext::gemm_q_build_ids`], [`GemmQIds::from_host`], or [`GemmQIds::wrap`].
 pub(crate) struct GemmQIds<'b> {
     shape: GemmQIdsShape,
+    #[cfg_attr(not(test), allow(dead_code))]
     ids_src1: DeviceRange<'b>,
     ids_dst: DeviceRange<'b>,
     expert_bounds: DeviceRange<'b>,
 }
 
+fn check_bounds_span(
+    shape: &GemmQIdsShape,
+    bounds: &[i32],
+    base: usize,
+    end: usize,
+) -> Result<(), EngError> {
+    let (first, last) = (bounds[0], bounds[shape.n_experts]);
+    if usize::try_from(first).ok() != Some(base) || usize::try_from(last).ok() != Some(end) {
+        return Err(rule(
+            "ids values",
+            &format!("expert_bounds runs from {first} to {last}, not from {base} to {end}"),
+        ));
+    }
+    for (expert, pair) in bounds.windows(2).enumerate() {
+        let count = pair[1]
+            .checked_sub(pair[0])
+            .and_then(|d| usize::try_from(d).ok())
+            .ok_or_else(|| {
+                rule(
+                    "ids values",
+                    &format!("expert {expert} bounds fall: {}..{}", pair[0], pair[1]),
+                )
+            })?;
+        if count > shape.m {
+            return Err(rule(
+                "ids values",
+                &format!("expert {expert} holds {count} columns, above m {}", shape.m),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks caller-built host id invariants and returns the derived inverse map `ids_src1`.
+pub(crate) fn check_host_ids(
+    shape: &GemmQIdsShape,
+    host: &HostIds<'_>,
+) -> Result<Vec<i32>, EngError> {
+    let (ne, e) = (shape.total_cols(), shape.n_experts);
+    let (n_dst, n_bounds) = (host.ids_dst.len(), host.expert_bounds.len());
+    if n_dst != ne || n_bounds != e + 1 {
+        return Err(rule(
+            "ids values",
+            &format!(
+                "ids_dst holds {n_dst} entries and expert_bounds {n_bounds}, not {ne} and {}",
+                e + 1
+            ),
+        ));
+    }
+    check_bounds_span(shape, host.expert_bounds, 0, ne)?;
+    let mut inverse = vec![-1i32; ne];
+    for (c, (&slot, column)) in host.ids_dst.iter().zip(0..).enumerate() {
+        let index = usize::try_from(slot)
+            .ok()
+            .filter(|&index| index < ne)
+            .ok_or_else(|| {
+                rule(
+                    "ids values",
+                    &format!("ids_dst[{c}] is {slot}, outside 0..{ne}"),
+                )
+            })?;
+        if inverse[index] != -1 {
+            return Err(rule(
+                "ids values",
+                &format!("ids_dst[{c}] repeats the token slot {slot}"),
+            ));
+        }
+        inverse[index] = column;
+    }
+    Ok(inverse)
+}
+
+fn check_host_ids_span(
+    shape: &GemmQIdsShape,
+    host: &HostIds<'_>,
+    span: (usize, usize),
+) -> Result<(), EngError> {
+    let (ne, e) = (shape.total_cols(), shape.n_experts);
+    let (n_dst, n_bounds) = (host.ids_dst.len(), host.expert_bounds.len());
+    if n_dst != ne || n_bounds != e + 1 {
+        return Err(rule(
+            "ids values",
+            &format!(
+                "ids_dst holds {n_dst} entries and expert_bounds {n_bounds}, not {ne} and {}",
+                e + 1
+            ),
+        ));
+    }
+    check_bounds_span(shape, host.expert_bounds, span.0, span.1)?;
+    let mut seen = vec![false; ne];
+    for (c, &slot) in host.ids_dst.iter().enumerate() {
+        let index = usize::try_from(slot)
+            .ok()
+            .filter(|&index| index < ne)
+            .ok_or_else(|| {
+                rule(
+                    "ids values",
+                    &format!("ids_dst[{c}] is {slot}, outside 0..{ne}"),
+                )
+            })?;
+        if seen[index] {
+            return Err(rule(
+                "ids values",
+                &format!("ids_dst[{c}] repeats the token slot {slot}"),
+            ));
+        }
+        seen[index] = true;
+    }
+    Ok(())
+}
+
+fn ids_out_claims<'a>(
+    out: &'a GemmQIdsOut<'a>,
+    shape: &GemmQIdsShape,
+) -> Result<[Claim<'a>; 3], EngError> {
+    let rows_bytes = shape.total_cols() * 4;
+    let bounds_bytes = (shape.n_experts + 1) * 4;
+    require_fit("ids_src1", &out.ids_src1, rows_bytes, 4)?;
+    require_fit("ids_dst", &out.ids_dst, rows_bytes, 4)?;
+    require_fit("expert_bounds", &out.expert_bounds, bounds_bytes, 4)?;
+    Ok([
+        Claim::of("ids_src1", &out.ids_src1, rows_bytes),
+        Claim::of("ids_dst", &out.ids_dst, rows_bytes),
+        Claim::of("expert_bounds", &out.expert_bounds, bounds_bytes),
+    ])
+}
+
+fn write_ints(
+    stream: &DeviceStream,
+    range: &DeviceRange<'_>,
+    ints: &[i32],
+) -> Result<(), EngError> {
+    let mut bytes = Vec::with_capacity(ints.len() * 4);
+    for &v in ints {
+        bytes.extend_from_slice(&v.to_ne_bytes());
+    }
+    range.buffer().write_at(stream, range.offset(), &bytes)
+}
+
 impl<'b> GemmQIds<'b> {
+    /// Checks host id invariants, derives `ids_src1`, and uploads all three tables on `stream`.
+    pub(crate) fn from_host(
+        stream: &DeviceStream,
+        shape: GemmQIdsShape,
+        host: HostIds<'_>,
+        out: GemmQIdsOut<'b>,
+    ) -> Result<Self, EngError> {
+        check_build_ids_rules(shape)?;
+        let inverse = check_host_ids(&shape, &host)?;
+        require_written_apart(&ids_out_claims(&out, &shape)?, &[])?;
+        write_ints(stream, &out.ids_dst, host.ids_dst)?;
+        write_ints(stream, &out.ids_src1, &inverse)?;
+        write_ints(stream, &out.expert_bounds, host.expert_bounds)?;
+        Ok(Self {
+            shape,
+            ids_src1: out.ids_src1,
+            ids_dst: out.ids_dst,
+            expert_bounds: out.expert_bounds,
+        })
+    }
+
+    /// Validates invariants over `span` without uploading (wrapping an already-uploaded table
+    /// for adjacent bank/cold spans).
+    pub(crate) fn wrap(
+        shape: GemmQIdsShape,
+        host: HostIds<'_>,
+        span: (usize, usize),
+        out: GemmQIdsOut<'b>,
+    ) -> Result<Self, EngError> {
+        check_build_ids_rules(shape)?;
+        check_host_ids_span(&shape, &host, span)?;
+        require_written_apart(&ids_out_claims(&out, &shape)?, &[])?;
+        Ok(Self {
+            shape,
+            ids_src1: out.ids_src1,
+            ids_dst: out.ids_dst,
+            expert_bounds: out.expert_bounds,
+        })
+    }
+
     pub(crate) fn shape(&self) -> GemmQIdsShape {
         self.shape
     }
 
+    #[cfg(test)]
     pub(crate) fn ids_src1(&self) -> &DeviceRange<'b> {
         &self.ids_src1
     }
@@ -983,6 +1311,120 @@ impl CudaContext {
             ints,
         };
         self.launch_on(stream, move |stream| gemm_q_mmid_launch(stream, raw))
+    }
+}
+
+/// Validated shape and exact byte capacities of one dense NVFP4 `gemm_q` projection.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Nvfp4DenseShape {
+    pub(crate) k: usize,
+    pub(crate) n: usize,
+    pub(crate) m: usize,
+    pub(crate) needs: GemmQDenseNeeds,
+}
+
+#[cfg(test)]
+impl Nvfp4DenseShape {
+    pub(crate) fn new(k: usize, n: usize, m: usize) -> Result<Self, EngError> {
+        check_dense_rules(GemmQType::Nvfp4, k, n, m, n, 0, true)?;
+        let needs = gemm_q_dense_needs(GemmQType::Nvfp4, k, n, m, n, 0)?;
+        Ok(Self { k, n, m, needs })
+    }
+}
+
+/// Prepared dense NVFP4 `gemm_q` plan owning the replicated per-row scalar factor buffer.
+#[cfg(test)]
+pub(crate) struct Nvfp4DensePlan<'b> {
+    shape: Nvfp4DenseShape,
+    weight: DeviceRange<'b>,
+    y_scale: DeviceBuffer,
+}
+
+/// Arguments for [`CudaContext::gemm_q_nvfp4_dense`].
+#[cfg(test)]
+pub(crate) struct Nvfp4DenseCall<'a, 'b> {
+    pub(crate) plan: &'a Nvfp4DensePlan<'b>,
+    pub(crate) q8_1: DeviceRange<'b>,
+    pub(crate) dst: DeviceRange<'b>,
+    pub(crate) fixup: DeviceRange<'b>,
+}
+
+#[cfg(test)]
+impl CudaContext {
+    /// Builds a dense NVFP4 `gemm_q` plan over `weight` (`[k, n, m]`) with tensor scale `factor`.
+    pub(crate) fn gemm_q_nvfp4_dense_plan<'b>(
+        &self,
+        weight: DeviceRange<'b>,
+        [k, n, m]: [usize; 3],
+        factor: f32,
+    ) -> Result<Nvfp4DensePlan<'b>, EngError> {
+        self.ensure_usable()?;
+        if !factor.is_finite() {
+            return Err(rule("factor", "NVFP4 tensor scale must be finite"));
+        }
+        let shape = Nvfp4DenseShape::new(k, n, m)?;
+        require_fit("weight", &weight, shape.needs.w, 16)?;
+        let mut scale_bytes = Vec::with_capacity(m * 4);
+        for _ in 0..m {
+            scale_bytes.extend_from_slice(&factor.to_ne_bytes());
+        }
+        let y_scale = self.upload(&scale_bytes)?;
+        Ok(Nvfp4DensePlan {
+            shape,
+            weight,
+            y_scale,
+        })
+    }
+
+    /// Quantizes `[m][k]` FP32 activations into the packed Q8_1 input for `plan`.
+    pub(crate) fn gemm_q_nvfp4_dense_input(
+        &self,
+        stream: &DeviceStream,
+        plan: &Nvfp4DensePlan<'_>,
+        x: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let s = plan.shape;
+        require_apart(
+            &Claim::of("y", &y, s.needs.y),
+            &Claim::of("weight", &plan.weight, s.needs.w),
+        )?;
+        self.gemm_q_quantize(
+            stream,
+            GemmQQuantizeCall {
+                k: s.k,
+                row_stride: s.k,
+                m: s.m,
+                x,
+                y,
+            },
+        )
+    }
+
+    /// Enqueues the dense NVFP4 `gemm_q` projection described by `call`.
+    pub(crate) fn gemm_q_nvfp4_dense(
+        &self,
+        stream: &DeviceStream,
+        call: Nvfp4DenseCall<'_, '_>,
+    ) -> Result<(), EngError> {
+        let s = call.plan.shape;
+        self.gemm_q_dense(
+            stream,
+            GemmQDenseCall {
+                ty: GemmQType::Nvfp4,
+                k: s.k,
+                n: s.n,
+                m: s.m,
+                ld: s.n,
+                col_off: 0,
+                w: call.plan.weight,
+                y: call.q8_1,
+                dst: call.dst,
+                fixup: call.fixup,
+                y_scale: Some(call.plan.y_scale.range(0, s.m * 4)?),
+            },
+        )
     }
 }
 

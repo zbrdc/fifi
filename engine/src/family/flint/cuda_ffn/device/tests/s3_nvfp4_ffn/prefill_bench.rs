@@ -30,7 +30,7 @@ fn bench_weight(
                 .collect::<Vec<_>>(),
         )?;
         let old = ctx.nvfp4_grouped_plan(&vec![view; rows])?;
-        let mmq = ctx.mmq_nvfp4_dense_plan(
+        let mmq = ctx.gemm_q_nvfp4_dense_plan(
             raw.range(0, raw.bytes())?,
             [weight.k, weight.n, rows],
             weight.factor,

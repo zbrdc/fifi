@@ -19,13 +19,9 @@ use crate::family::project::cuda::{CudaWeight, CudaWeights};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::gemm_dq::GemmDqTypedCall;
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::prefill::mmq_dense::{self, MmqDenseCall, MmqDenseInputCall};
-#[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::prefill::mmq_mmid::MmidIds;
-#[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::prefill::mmq_quant::MmqPacking;
-#[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::prefill::mmq_size::q8_1_bytes as mmq_q8_bytes;
+use crate::kernels::cuda::prefill::gemm_q::{
+    self, GemmQDenseNativeCall, GemmQIds, GemmQQuantizeCall, gemm_q_act_bytes,
+};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::swiglu_rows::{SwigluRowsCall, SwigluRowsShape};
 #[cfg(feature = "native-cuda")]
@@ -587,7 +583,7 @@ pub(crate) struct StepIo<'a, D: Device = DefaultDevice> {
     /// Tensors the model derived at load, looked up by name before the load's.
     pub(crate) derived: Option<&'a D::Weights>,
     /// Scratch of the batched product: the q8_1 rows of its input.
-    pub(crate) mmq_q8: &'a D::Buffer,
+    pub(crate) product_q8: &'a D::Buffer,
     /// Scratch of the batched product: its fix-up words.
     pub(crate) fixup: &'a D::Buffer,
     /// Projections of Q4_K and Q6_K weights read the f32 rows and decode every weight value,
@@ -771,7 +767,7 @@ impl Device for Cuda {
     type Range<'b> = DeviceRange<'b>;
     type Weight = NativeWeight;
     type DenseDtype = DenseDtype;
-    type ExpertPicks<'a> = MmidIds<'a>;
+    type ExpertPicks<'a> = GemmQIds<'a>;
     type PrepShape = CudaPrepShape;
     type PrepMath = CudaPrepMath;
     type PrepPos<'a> = DeviceRange<'a>;
@@ -967,31 +963,52 @@ impl Device for Cuda {
         if io.batched(weight, x, n, packed)
             && let Some(f32_rows) = x.f32
         {
-            let q8_range = io.mmq_q8.range(0, mmq_q8_bytes(k, n)?)?;
-            io.ctx.mmq_dense_input(
+            if gemm_q::dense_gemm_q_serves(io.ctx, weight) {
+                let q8_range = io.product_q8.range(0, gemm_q_act_bytes(k, n)?)?;
+                io.ctx.gemm_q_quantize(
+                    io.stream,
+                    GemmQQuantizeCall {
+                        k,
+                        row_stride: k,
+                        m: n,
+                        x: f32_rows.range(0, n * k * 4)?,
+                        y: q8_range,
+                    },
+                )?;
+                return io.ctx.gemm_q_dense_native(
+                    io.stream,
+                    GemmQDenseNativeCall {
+                        weight,
+                        w_seg: None,
+                        m: n,
+                        q8_1: q8_range,
+                        dst: out.dst,
+                        ld: out.ld,
+                        col_off: out.col_off,
+                        fixup: io.fixup.range(0, io.fixup.bytes())?,
+                    },
+                );
+            }
+            let row_bytes = weight
+                .quant()
+                .weight_bytes(1, k)
+                .ok_or_else(|| EngError::BadRequest("batched weight size overflows".to_owned()))?;
+            let dst = out
+                .dst
+                .slice(out.col_off * 4, ((n - 1) * out.ld + rows) * 4)?;
+            return io.ctx.gemm_dq(
                 io.stream,
-                MmqDenseInputCall {
-                    // A scale per 32 values and the sum of the rounded codes: the product
-                    // then reads what the one-row matvec reads.
-                    packing: MmqPacking::Rounded,
-                    weight,
-                    m: n,
-                    row_stride: k,
+                weight.quant(),
+                GemmDqTypedCall {
+                    w: weight.buffer().range(0, rows * row_bytes)?,
                     x: f32_rows.range(0, n * k * 4)?,
-                    y: q8_range,
-                },
-            )?;
-            return io.ctx.mmq_dense(
-                io.stream,
-                MmqDenseCall {
-                    weight,
-                    w_seg: None,
-                    m: n,
-                    q8_1: q8_range,
-                    dst: out.dst,
-                    ld: out.ld,
-                    col_off: out.col_off,
-                    fixup: io.fixup.range(0, io.fixup.bytes())?,
+                    y: dst,
+                    k,
+                    rows,
+                    ncols: n,
+                    x_col_stride: k,
+                    y_col_stride: out.ld,
+                    x_f32: true,
                 },
             );
         }
@@ -1431,7 +1448,7 @@ impl Device for Cuda {
         d: moe::Dims,
         sc: &'a moe::Scratch<DeviceBuffer>,
         n: usize,
-    ) -> Result<MmidIds<'a>, EngError> {
+    ) -> Result<GemmQIds<'a>, EngError> {
         let picks = Picks {
             experts: d.experts,
             used: d.used,
@@ -1448,7 +1465,7 @@ impl Device for Cuda {
         io: &StepIo<'_, Cuda>,
         [gate, up]: [&str; 2],
         d: moe::Dims,
-        picks: &MmidIds<'_>,
+        picks: &GemmQIds<'_>,
         x_f32: DeviceRange<'_>,
         sc: &moe::Scratch<DeviceBuffer>,
         n: usize,
@@ -1459,7 +1476,8 @@ impl Device for Cuda {
             picks,
             x_f32,
             d.hidden,
-            sc.routed_q8.range(0, mmq_q8_bytes(d.hidden, n * d.used)?)?,
+            sc.routed_q8
+                .range(0, moe::product_q8_bytes(d.hidden, n * d.used)?)?,
         );
         for (name, offset) in [(gate, 0), (up, d.inner * 4)] {
             let dst = sc.gate_up.range(offset, n * gu_row - offset)?;
@@ -1472,7 +1490,7 @@ impl Device for Cuda {
         io: &StepIo<'_, Cuda>,
         name: &str,
         d: moe::Dims,
-        picks: &MmidIds<'_>,
+        picks: &GemmQIds<'_>,
         sc: &moe::Scratch<DeviceBuffer>,
         n: usize,
     ) -> Result<(), EngError> {
@@ -1481,7 +1499,7 @@ impl Device for Cuda {
             sc.act.range(0, n * d.used * d.inner * 4)?,
             d.inner,
             sc.act_product_q8
-                .range(0, mmq_q8_bytes(d.inner, n * d.used)?)?,
+                .range(0, moe::product_q8_bytes(d.inner, n * d.used)?)?,
         );
         let dst = sc.down.range(0, n * d.used * d.hidden * 4)?;
         experts::grouped(io, name, picks, &rows, d.hidden, dst)
@@ -1586,7 +1604,7 @@ impl StepIo<'_, Cuda> {
     /// type and the row length allow it and the rows exist as f32.
     fn batched(&self, weight: &NativeWeight, x: Rows<'_, Cuda>, n: usize, packed: bool) -> bool {
         (n > MATVEC_ROWS || (n > FEW_ROWS && !packed))
-            && mmq_dense::serves(weight)
+            && gemm_q::dense_serves(self.ctx, weight)
             && x.f32.is_some()
     }
 
@@ -1602,8 +1620,8 @@ impl StepIo<'_, Cuda> {
     ) -> Result<(), EngError> {
         let (k, rows) = (weight.k(), weight.n_rows());
         let together = n * rows * 4;
-        if n <= FEW_ROWS && together <= self.mmq_q8.bytes() {
-            let spill = self.mmq_q8.range(0, together)?;
+        if n <= FEW_ROWS && together <= self.product_q8.bytes() {
+            let spill = self.product_q8.range(0, together)?;
             self.ctx
                 .matvec_native(self.stream, weight, x.q8.range(0, q8(k, n))?, spill, n)?;
             let segment = PackSegment {

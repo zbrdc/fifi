@@ -2,8 +2,8 @@
 //! [`CudaContext::upload_native`] reads a tensor of any type with a native kernel
 //! (`QuantType::from_gguf`) through a [`BlockReader`] in chunks of WHOLE ROWS and uploads each chunk at its byte offset into ONE
 //! device allocation made up front. No repack runs: the bytes land as the file holds them,
-//! row-major blocks, and the MMVQ kernels (`matvec_q`, `matvec_expert`) and the native
-//! embedding gather read them there.
+//! row-major blocks, and the quantized matvec kernels (`matvec_q`, `matvec_expert`) and the
+//! native embedding gather read them there.
 //!
 //! A chunk holds as many rows as fit `chunk_limit` bytes and at least one, so a row wider than
 //! the limit is its own chunk and the last chunk may be short; host memory stays at one chunk.
@@ -15,7 +15,6 @@
 
 use crate::EngError;
 use crate::kernels::cuda::native;
-use crate::kernels::cuda::prefill::mmq_size::{K_GRID, WEIGHT_TAIL_BYTES};
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use std::{marker::PhantomData, rc::Rc, sync::atomic::Ordering};
 
@@ -271,15 +270,7 @@ impl CudaContext {
             ))
         })?;
         let plan = RowChunkPlan::new(tensor.n_rows, row_bytes, chunk_limit);
-        let tail = if tensor.k >= K_GRID && !tensor.k.is_multiple_of(K_GRID) {
-            WEIGHT_TAIL_BYTES
-        } else {
-            0
-        };
-        let alloc_bytes = tensor.source_len.checked_add(tail).ok_or_else(|| {
-            EngError::Checkpoint(format!("tensor {name} allocation size overflows"))
-        })?;
-        let buffer = self.alloc(alloc_bytes)?;
+        let buffer = self.alloc(tensor.source_len)?;
         let raw = self.owned(&buffer)?;
         let chunk_bytes = plan.per_chunk * row_bytes;
         if !self.upload_through_ring(&buffer, &plan, row_bytes, chunk_bytes, read)? {
@@ -291,10 +282,6 @@ impl CudaContext {
                 let _dispatch = self.enter()?;
                 super::host_write(&buffer, raw, first * row_bytes, part)?;
             }
-        }
-        if tail > 0 {
-            let _dispatch = self.enter()?;
-            super::host_write(&buffer, raw, tensor.source_len, &[0u8; WEIGHT_TAIL_BYTES])?;
         }
         Ok(NativeWeight {
             buffer,

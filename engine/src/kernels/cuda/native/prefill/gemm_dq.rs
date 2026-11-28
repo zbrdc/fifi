@@ -506,7 +506,9 @@ pub(in crate::kernels::cuda) fn gemm_dq_codebook_launch(
     call: &GemmDqCodebookRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let id = gguf_type_id(call.ty).ok_or_else(invalid_argument)?;
-    if !call.ty.is_codebook() && !matches!(call.ty, QuantType::Q80 | QuantType::Q6K) {
+    if !call.ty.is_codebook()
+        && !matches!(call.ty, QuantType::Q50 | QuantType::Q80 | QuantType::Q6K)
+    {
         return Err(invalid_argument());
     }
     check_gemm_dq(
@@ -592,7 +594,9 @@ pub(in crate::kernels::cuda) fn gemm_dq_mmid_type(ty: QuantType) -> bool {
         ty,
         QuantType::Q40
             | QuantType::Q3K
+            | QuantType::Q4K
             | QuantType::Q5K
+            | QuantType::Q6K
             | QuantType::Q50
             | QuantType::Q80
             | QuantType::Iq4Xs
@@ -609,7 +613,11 @@ pub(in crate::kernels::cuda) fn gemm_dq_mmid_launch(
         return Err(invalid_argument());
     }
     let (qk, block_bytes) = (ty.block_size(), ty.block_bytes());
-    let w_align = if ty == QuantType::Q5K { 16 } else { 2 };
+    let w_align = if matches!(ty, QuantType::Q4K | QuantType::Q5K) {
+        16
+    } else {
+        2
+    };
     let row_bytes = (call.k / qk).checked_mul(block_bytes);
     let need_w = row_bytes
         .and_then(|row| row.checked_mul(call.rows))

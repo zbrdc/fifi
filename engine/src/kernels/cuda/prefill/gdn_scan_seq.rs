@@ -633,16 +633,13 @@ impl CudaContext {
         self.gdn_scan_seq_with(stream, call, form, cols)
     }
 
-    /// Whether the built architecture this context runs is sm_80+, the homes of the chunk
-    /// kernel's tensor-core cubins ([`CudaContext::mmq_device_facts`], cached per context;
-    /// `cc` is the BUILT architecture, 860 on the 3090). The sm_72 fallback paths are
-    /// compiled but not device-qualified, so below sm_80 the chunk switch falls back to
-    /// the sequential kernels. A failed facts probe also falls back: the sequential launch
-    /// reports its own error, and the always-correct path needs no facts.
+    /// Whether the device this context runs on is sm_80+, the home of the chunk kernel's
+    /// tensor-core cubins (cached per context via [`CudaContext::is_ampere`]). The sm_72
+    /// fallback paths are compiled but not device-qualified, so below sm_80 the chunk switch
+    /// falls back to the sequential kernels. A failed facts probe also falls back: the
+    /// sequential launch reports its own error, and the always-correct path needs no facts.
     fn chunk_scan_hosted(&self) -> bool {
-        self.mmq_device_facts()
-            .map(|facts| facts.cc >= 800)
-            .unwrap_or(false)
+        self.is_ampere().unwrap_or(false)
     }
 
     /// Queues the chunk-parallel WY scan of `call` on `stream` with the rules of `form`

@@ -144,7 +144,7 @@ fn mixed_body_phase() -> Result<[Snapshot; 5], EngError> {
             ff_fill(&rig.stream, &range, range.bytes())?;
         }
     }
-    let nsm = rig.ctx.mmq_device_facts()?.nsm;
+    let nsm = rig.ctx.device_facts()?.nsm;
     let session = rig_session(&rig, M_SESS, nsm, CPF_ATTN_PART_CAP)?;
     let mixer = rig_mixer(&rig, false)?;
     let moe = rig_moe_slice(&rig, false)?;

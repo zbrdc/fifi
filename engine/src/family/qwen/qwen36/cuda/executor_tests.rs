@@ -10,7 +10,7 @@ use super::step::{ChunkFacts, ChunkVerdict, chunk_verdict};
 use crate::EngError;
 use crate::family::project::cuda::WeightLayout;
 use crate::family::session::{DecodeSession, TokenStepper};
-use crate::kernels::cuda::prefill::mmq_mmid::mmq_type_of;
+use crate::kernels::cuda::prefill::gemm_q::dense_takes;
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::weights::GgufType;
 
@@ -121,15 +121,15 @@ fn kv8_chunking_is_opt_in_and_keeps_the_other_refusals() {
 }
 
 /// The gate has no weight-type refusal because every native type has a chunk kernel: the
-/// vendored grouped MMQ for the four glued types, the dequantizing GEMM for the rest. A type
-/// added to the shared table without either kernel fails here instead of silently taking the
-/// one-token-per-step path.
+/// in-house `gemm_q` for the four Ampere INT8 TC types, and the dequantizing GEMM for the rest.
+/// A type added to the shared table without either kernel fails here instead of silently taking
+/// the one-token-per-step path.
 #[test]
 fn every_native_type_has_a_chunk_kernel() {
     for ty in GgufType::native_types() {
         let quant = QuantType::from_gguf(ty).expect("a native type has a kernel type");
         assert!(
-            quant.uses_dequantizing_gemm() || mmq_type_of(quant).is_ok(),
+            quant.uses_dequantizing_gemm() || dense_takes(quant),
             "{} has no chunk kernel",
             ty.name()
         );

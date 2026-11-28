@@ -29,7 +29,7 @@ fn native_staging_owner() -> Result<[bool; 7], EngError> {
     use std::sync::atomic::Ordering;
     let ctx = CudaContext::new()?;
     let stream = ctx.stream()?;
-    let facts = ctx.mmq_device_facts()?;
+    let facts = ctx.device_facts()?;
     io::reset();
     let mut arena =
         PrefillArena::allocate(&ctx, &stream, &common_tests::dims(), 128, facts, usize::MAX)?;

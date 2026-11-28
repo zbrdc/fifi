@@ -312,7 +312,7 @@ pub(super) fn build_card_chunk_with_stage_rows(
             shared_inter: stack.table().shared_inter(card)?.len(),
             ..dims.shape.moe
         };
-        let facts = context.mmq_device_facts()?;
+        let facts = context.device_facts()?;
         let list = chunk_tensors_for(dims, &geometry, &host_moe, m_chunk, facts.nsm)?;
         let tensors = list.iter().map(|(_, tensor)| *tensor).collect::<Vec<_>>();
         let needed = plan_arena(&tensors)?

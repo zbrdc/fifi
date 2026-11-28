@@ -28,9 +28,12 @@ fn product_q8_bytes(width: usize, rows: usize) -> Result<usize, EngError> {
     if width == 0 {
         return Ok(size_of::<f32>());
     }
+    let k = width
+        .checked_next_multiple_of(256)
+        .ok_or_else(|| EngError::BadRequest("the q8_1 scratch width overflows".to_owned()))?;
     #[cfg(feature = "native-cuda")]
     {
-        crate::kernels::cuda::prefill::mmq_size::q8_1_bytes(width, rows)
+        crate::kernels::cuda::prefill::gemm_q::gemm_q_act_bytes(k, rows)
     }
     #[cfg(not(feature = "native-cuda"))]
     {
@@ -39,12 +42,19 @@ fn product_q8_bytes(width: usize, rows: usize) -> Result<usize, EngError> {
                 "product_q8_bytes requires rows >= 1".to_owned(),
             ));
         }
-        width
-            .checked_next_multiple_of(256)
-            .map(|k| k / 128)
-            .and_then(|blocks| blocks.checked_mul(rows))
-            .and_then(|blocks| blocks.checked_mul(144))
-            .and_then(|bytes| bytes.checked_add(128 * 144))
+        let rows_pad = rows
+            .checked_add(15)
+            .map(|v| v & !15)
+            .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))?;
+        let qs = k
+            .checked_mul(rows)
+            .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))?;
+        let ds = (k / 128)
+            .checked_mul(8)
+            .and_then(|v| v.checked_mul(rows_pad))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))?;
+        qs.checked_add(ds)
             .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))
     }
 }

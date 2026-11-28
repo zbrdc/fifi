@@ -7,7 +7,7 @@ use crate::family::flint::{
     gguf_weights,
 };
 use crate::kernels::cuda::device_present;
-use crate::kernels::cuda::prefill::mmq_nvfp4::{Nvfp4DenseCall, Nvfp4DenseShape};
+use crate::kernels::cuda::prefill::gemm_q::{Nvfp4DenseCall, Nvfp4DenseShape};
 use crate::weights::{GgufHeader, GgufType, dequantize, repack_nvfp4_into, verify_sha256};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -155,7 +155,7 @@ fn phase(weight: &Weight, input: &[f32], rows: usize) -> Result<Outcome, EngErro
     let raw_weight = ctx.upload(&weight.raw)?;
     let packed = ctx.upload(&weight.packed)?;
     let scales = ctx.upload(&weight.scales)?;
-    let plan = ctx.mmq_nvfp4_dense_plan(
+    let plan = ctx.gemm_q_nvfp4_dense_plan(
         raw_weight.range(0, raw_weight.bytes())?,
         [weight.k, weight.n, rows],
         weight.factor,
@@ -174,7 +174,7 @@ fn phase(weight: &Weight, input: &[f32], rows: usize) -> Result<Outcome, EngErro
             .collect::<Vec<_>>(),
     )?;
     let q8 = ctx.upload(&vec![0xff; shape.needs.y])?;
-    let fixup = ctx.upload(&vec![0xff; ctx.mmq_fixup_bytes()?])?;
+    let fixup = ctx.upload(&vec![0xff; ctx.gemm_q_fixup_bytes()?])?;
     let input_shape = RowShape {
         rows,
         columns: weight.k,
@@ -186,13 +186,13 @@ fn phase(weight: &Weight, input: &[f32], rows: usize) -> Result<Outcome, EngErro
     let mut candidate = Frame::new(&ctx, &stream)?;
     let input_index = candidate.input(x.range(0, x.bytes())?, input_shape)?;
     let output = candidate.allocate(output_shape)?;
-    ctx.mmq_nvfp4_dense_input(
+    ctx.gemm_q_nvfp4_dense_input(
         &stream,
         &plan,
         candidate.range(input_index)?,
         q8.range(0, q8.bytes())?,
     )?;
-    ctx.mmq_nvfp4_dense(
+    ctx.gemm_q_nvfp4_dense(
         &stream,
         Nvfp4DenseCall {
             plan: &plan,

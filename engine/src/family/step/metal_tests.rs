@@ -157,7 +157,7 @@ impl Model<Metal> for MiniMetalModel {
             stream: &self.frame,
             weights: &self.weights,
             derived: None,
-            mmq_q8: &self.core.product_q8,
+            product_q8: &self.core.product_q8,
             fixup: &self.core.fixup,
             exact,
         }
@@ -492,7 +492,7 @@ impl Model<Metal> for DepthMetalModel {
             stream: &self.frame,
             weights: &self.weights,
             derived: None,
-            mmq_q8: &self.core.product_q8,
+            product_q8: &self.core.product_q8,
             fixup: &self.core.fixup,
             exact,
         }

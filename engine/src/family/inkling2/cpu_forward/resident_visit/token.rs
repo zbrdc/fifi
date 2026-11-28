@@ -224,7 +224,7 @@ impl Model for ChainStep<'_> {
             stream: self.stream,
             weights: &self.chain.queries,
             derived: None,
-            mmq_q8: &self.chain.core.read_q8,
+            product_q8: &self.chain.core.read_q8,
             fixup: &self.chain.core.fixup,
             exact,
         }
