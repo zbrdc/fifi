@@ -1576,9 +1576,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(plain.mmid.is_none());
+        assert!(plain.grouped_ids.is_none());
         assert!(
-            pack_mmid(0, &plain, &groups, &mut upload)
+            pack_grouped_ids(0, &plain, &groups, &mut upload)
                 .unwrap()
                 .is_none()
         );
