@@ -87,8 +87,10 @@ use crate::kernels::metal::{
     DepthMixStatesCall as MetalDepthMixStatesCall, DepthMixStatesShape as MetalDepthMixStatesShape,
     DepthSealCall as MetalDepthSealCall, DepthStates as MetalDepthStates,
     DepthStreamShape as MetalDepthStreamShape, DeviceBuffer as MetalBuffer,
-    DeviceRange as MetalRange, ExpertMatvecCall as MetalExpertMatvecCall, GEMM_MAX_M, MetalContext,
-    MetalFrame, MetalWeight, MetalWeights, RelativeAttentionCall as MetalRelativeAttentionCall,
+    DeviceRange as MetalRange, ExpertMatvecCall as MetalExpertMatvecCall, GEMM_MAX_M,
+    GgufExpertMatvecCall as MetalGgufExpertMatvecCall, GgufMatvecCall as MetalGgufMatvecCall,
+    MetalContext, MetalFrame, MetalWeight, MetalWeightEncoding, MetalWeights,
+    RelativeAttentionCall as MetalRelativeAttentionCall,
     RelativeAttentionShape as MetalRelativeAttentionShape,
     RelativeKvFormat as MetalRelativeKvFormat, RelativePrepCall as MetalRelativePrepCall,
     RelativePrepMath as MetalRelativePrepMath, RelativePrepShape as MetalRelativePrepShape,
@@ -1816,23 +1818,37 @@ impl Device for Metal {
             let y_off = out.dst.offset() + (at * out.ld + out.col_off) * 4;
             let y_span = ((take - 1) * out.ld + rows) * 4;
             let y_slice = out.dst.buffer().range(y_off, y_span)?;
-            let call = MetalDenseGemvCall {
-                shape: MetalDenseGemvShape {
-                    m: take,
-                    rows,
-                    cols: k,
-                    ld_x: k,
-                    ld_y: out.ld,
-                },
-                dtype: weight.dtype(),
-                w,
-                x: x_slice,
-                y: y_slice,
+            let shape = MetalDenseGemvShape {
+                m: take,
+                rows,
+                cols: k,
+                ld_x: k,
+                ld_y: out.ld,
             };
-            if take == 1 {
-                frame.dense_gemv(call)?;
-            } else {
-                frame.dense_gemm(call)?;
+            match weight.encoding() {
+                MetalWeightEncoding::Dense(dtype) => {
+                    let call = MetalDenseGemvCall {
+                        shape,
+                        dtype,
+                        w,
+                        x: x_slice,
+                        y: y_slice,
+                    };
+                    if take == 1 {
+                        frame.dense_gemv(call)?;
+                    } else {
+                        frame.dense_gemm(call)?;
+                    }
+                }
+                MetalWeightEncoding::Quant(quant) => {
+                    frame.gguf_matvec(MetalGgufMatvecCall {
+                        shape,
+                        quant,
+                        w,
+                        x: x_slice,
+                        y: y_slice,
+                    })?;
+                }
             }
             at += take;
         }
@@ -2150,19 +2166,40 @@ impl Device for Metal {
             )));
         };
         let w_stack = io.weights.weight_range(weight)?;
-        io.stream.borrow_mut().matvec_expert(MetalExpertMatvecCall {
-            dtype: weight.dtype(),
-            w_stack,
-            ids,
-            x,
-            x_per_slot: step.x_per_slot,
-            y,
-            y_slot_stride: step.y_slot_stride,
-            k: step.k,
-            rows: step.rows,
-            n_expert: step.n_expert,
-            n_used: step.n_used,
-        })
+        match weight.encoding() {
+            MetalWeightEncoding::Dense(dtype) => {
+                io.stream.borrow_mut().matvec_expert(MetalExpertMatvecCall {
+                    dtype,
+                    w_stack,
+                    ids,
+                    x,
+                    x_per_slot: step.x_per_slot,
+                    y,
+                    y_slot_stride: step.y_slot_stride,
+                    k: step.k,
+                    rows: step.rows,
+                    n_expert: step.n_expert,
+                    n_used: step.n_used,
+                })
+            }
+            MetalWeightEncoding::Quant(quant) => {
+                io.stream
+                    .borrow_mut()
+                    .gguf_matvec_expert(MetalGgufExpertMatvecCall {
+                        quant,
+                        w_stack,
+                        ids,
+                        x,
+                        x_per_slot: step.x_per_slot,
+                        y,
+                        y_slot_stride: step.y_slot_stride,
+                        k: step.k,
+                        rows: step.rows,
+                        n_expert: step.n_expert,
+                        n_used: step.n_used,
+                    })
+            }
+        }
     }
 
     fn moe_combine(

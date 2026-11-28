@@ -1,0 +1,433 @@
+//! Native GGUF quantized dense and routed-expert matvec kernels on Metal (`Q8_0`, `Q4_0`, `Q5_0`,
+//! `Q4_K`, `Q5_K`, `Q6_K`), reading native file-layout blocks directly over f32 activation rows.
+//!
+//! [`Frame::gguf_matvec`] encodes a dense projection `y[t][r] = W[r] . x[t]`, and
+//! [`Frame::gguf_matvec_expert`] encodes an indexed routed-expert projection over `n_used` slots
+//! with device-read `ids[slot]`. Both use the frame's nonfinite flag for invalid block scales, and
+//! refuse invalid shapes, short/unaligned ranges or overlapping outputs with `BadRequest` before
+//! any native call.
+
+use crate::EngError;
+use crate::weights::GgufType;
+
+use super::super::context::{Grid, Shared};
+use super::super::frame::Frame;
+use super::super::native::Binding;
+use super::super::{DeviceRange, MetalContext};
+use super::dense_gemv::{DenseGemvShape, GEMV_MAX_COLS, GEMV_MAX_LD, GEMV_MAX_M, GEMV_MAX_ROWS};
+use super::{RANGE_ALIGN, overlaps, require_range};
+
+#[cfg(test)]
+mod tests;
+
+const SOURCE: &str = include_str!("../native/gguf_matvec.metal");
+const ROWS_PER_THREADGROUP: usize = 8;
+const THREADGROUP: usize = 256;
+const VALUE_BYTES: usize = 4;
+
+/// GGUF quantized formats served natively by the Metal dequantizing matvec kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MetalQuantType {
+    Q80,
+    Q40,
+    Q50,
+    Q4K,
+    Q5K,
+    Q6K,
+}
+
+impl MetalQuantType {
+    pub(crate) fn from_gguf(ty: GgufType) -> Option<Self> {
+        match ty {
+            GgufType::Q80 => Some(Self::Q80),
+            GgufType::Q40 => Some(Self::Q40),
+            GgufType::Q50 => Some(Self::Q50),
+            GgufType::Q4K => Some(Self::Q4K),
+            GgufType::Q5K => Some(Self::Q5K),
+            GgufType::Q6K => Some(Self::Q6K),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn gguf(self) -> GgufType {
+        match self {
+            Self::Q80 => GgufType::Q80,
+            Self::Q40 => GgufType::Q40,
+            Self::Q50 => GgufType::Q50,
+            Self::Q4K => GgufType::Q4K,
+            Self::Q5K => GgufType::Q5K,
+            Self::Q6K => GgufType::Q6K,
+        }
+    }
+
+    pub(crate) const fn block_size(self) -> usize {
+        match self {
+            Self::Q80 | Self::Q40 | Self::Q50 => 32,
+            Self::Q4K | Self::Q5K | Self::Q6K => 256,
+        }
+    }
+
+    pub(crate) const fn block_bytes(self) -> usize {
+        match self {
+            Self::Q80 => 34,
+            Self::Q40 => 18,
+            Self::Q50 => 22,
+            Self::Q4K => 144,
+            Self::Q5K => 176,
+            Self::Q6K => 210,
+        }
+    }
+
+    pub(crate) fn row_bytes(self, cols: usize) -> Option<usize> {
+        if cols == 0 || !cols.is_multiple_of(self.block_size()) {
+            return None;
+        }
+        (cols / self.block_size()).checked_mul(self.block_bytes())
+    }
+
+    pub(crate) fn weight_bytes(self, rows: usize, cols: usize) -> Option<usize> {
+        self.row_bytes(cols)?.checked_mul(rows)
+    }
+
+    const fn dense_kernel(self) -> &'static str {
+        match self {
+            Self::Q80 => "gguf_matvec_q8_0",
+            Self::Q40 => "gguf_matvec_q4_0",
+            Self::Q50 => "gguf_matvec_q5_0",
+            Self::Q4K => "gguf_matvec_q4_k",
+            Self::Q5K => "gguf_matvec_q5_k",
+            Self::Q6K => "gguf_matvec_q6_k",
+        }
+    }
+
+    const fn expert_kernel(self) -> &'static str {
+        match self {
+            Self::Q80 => "gguf_matvec_expert_q8_0",
+            Self::Q40 => "gguf_matvec_expert_q4_0",
+            Self::Q50 => "gguf_matvec_expert_q5_0",
+            Self::Q4K => "gguf_matvec_expert_q4_k",
+            Self::Q5K => "gguf_matvec_expert_q5_k",
+            Self::Q6K => "gguf_matvec_expert_q6_k",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GgufMatvecCall<'b> {
+    pub(crate) shape: DenseGemvShape,
+    pub(crate) quant: MetalQuantType,
+    pub(crate) w: DeviceRange<'b>,
+    pub(crate) x: DeviceRange<'b>,
+    pub(crate) y: DeviceRange<'b>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GgufExpertMatvecCall<'b> {
+    pub(crate) quant: MetalQuantType,
+    pub(crate) w_stack: DeviceRange<'b>,
+    pub(crate) ids: DeviceRange<'b>,
+    pub(crate) x: DeviceRange<'b>,
+    pub(crate) x_per_slot: bool,
+    pub(crate) y: DeviceRange<'b>,
+    pub(crate) y_slot_stride: usize,
+    pub(crate) k: usize,
+    pub(crate) rows: usize,
+    pub(crate) n_expert: usize,
+    pub(crate) n_used: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GgufDenseParams {
+    m: u32,
+    rows: u32,
+    cols: u32,
+    ld_x: u32,
+    ld_y: u32,
+    row_bytes: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GgufDenseParams>() == 24);
+
+impl GgufDenseParams {
+    fn bytes(self) -> [u8; 24] {
+        let mut out = [0u8; 24];
+        for (slot, val) in [
+            self.m,
+            self.rows,
+            self.cols,
+            self.ld_x,
+            self.ld_y,
+            self.row_bytes,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            out[slot * 4..slot * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        out
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GgufExpertParams {
+    rows: u32,
+    cols: u32,
+    n_expert: u32,
+    n_used: u32,
+    y_slot_stride: u32,
+    x_per_slot: u32,
+    row_bytes: u32,
+    pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GgufExpertParams>() == 32);
+
+impl GgufExpertParams {
+    fn bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (slot, val) in [
+            self.rows,
+            self.cols,
+            self.n_expert,
+            self.n_used,
+            self.y_slot_stride,
+            self.x_per_slot,
+            self.row_bytes,
+            self.pad,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            out[slot * 4..slot * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        out
+    }
+}
+
+struct DensePlan {
+    w: Binding,
+    x: Binding,
+    y: Binding,
+    kernel: &'static str,
+    params: GgufDenseParams,
+    rows: usize,
+    m: usize,
+}
+
+struct ExpertPlan {
+    w_stack: Binding,
+    ids: Binding,
+    x: Binding,
+    y: Binding,
+    kernel: &'static str,
+    params: GgufExpertParams,
+    rows: usize,
+    n_used: usize,
+}
+
+impl MetalContext {
+    pub(crate) fn gguf_matvec(&self, call: GgufMatvecCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.gguf_matvec(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    pub(crate) fn gguf_matvec_expert(
+        &self,
+        call: GgufExpertMatvecCall<'_>,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.gguf_matvec_expert(call)?;
+        frame.drain().map(|_| ())
+    }
+}
+
+impl Frame {
+    pub(crate) fn gguf_matvec(&mut self, call: GgufMatvecCall<'_>) -> Result<(), EngError> {
+        let shared = self.shared();
+        let plan = plan_dense(shared, &call)?;
+        let kernel = shared.kernel(plan.kernel, SOURCE)?;
+        let grid: Grid = [
+            plan.rows.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP,
+            plan.m,
+            1,
+        ];
+        self.encode_flagged(
+            &kernel,
+            &[plan.w, plan.x, plan.y],
+            &plan.params.bytes(),
+            grid,
+            [THREADGROUP, 1, 1],
+        )
+    }
+
+    pub(crate) fn gguf_matvec_expert(
+        &mut self,
+        call: GgufExpertMatvecCall<'_>,
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        let plan = plan_expert(shared, &call)?;
+        let kernel = shared.kernel(plan.kernel, SOURCE)?;
+        let grid: Grid = [
+            plan.rows.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP,
+            plan.n_used,
+            1,
+        ];
+        self.encode_flagged(
+            &kernel,
+            &[plan.w_stack, plan.ids, plan.x, plan.y],
+            &plan.params.bytes(),
+            grid,
+            [THREADGROUP, 1, 1],
+        )
+    }
+}
+
+fn plan_dense(shared: &Shared, call: &GgufMatvecCall<'_>) -> Result<DensePlan, EngError> {
+    let DenseGemvShape {
+        m,
+        rows,
+        cols,
+        ld_x,
+        ld_y,
+    } = call.shape;
+    if m == 0
+        || m > GEMV_MAX_M
+        || rows == 0
+        || rows > GEMV_MAX_ROWS
+        || cols == 0
+        || cols > GEMV_MAX_COLS
+        || ld_x < cols
+        || ld_x > GEMV_MAX_LD
+        || ld_y < rows
+        || ld_y > GEMV_MAX_LD
+    {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal GGUF matvec geometry: {:?}",
+            call.shape
+        )));
+    }
+    let Some(row_bytes) = call.quant.row_bytes(cols) else {
+        return Err(EngError::BadRequest(format!(
+            "Metal {:?} matvec requires cols to be a positive multiple of {}, got {cols}",
+            call.quant,
+            call.quant.block_size()
+        )));
+    };
+    let w_need = row_bytes.checked_mul(rows).ok_or_else(|| {
+        EngError::BadRequest("Metal GGUF matvec weight size overflows".to_owned())
+    })?;
+    let x_need = (m - 1)
+        .checked_mul(ld_x)
+        .and_then(|v| v.checked_add(cols))
+        .and_then(|v| v.checked_mul(VALUE_BYTES))
+        .ok_or_else(|| EngError::BadRequest("Metal GGUF matvec x size overflows".to_owned()))?;
+    let y_need = (m - 1)
+        .checked_mul(ld_y)
+        .and_then(|v| v.checked_add(rows))
+        .and_then(|v| v.checked_mul(VALUE_BYTES))
+        .ok_or_else(|| EngError::BadRequest("Metal GGUF matvec y size overflows".to_owned()))?;
+    require_range(shared, "weight", &call.w, w_need, RANGE_ALIGN)?;
+    require_range(shared, "activation", &call.x, x_need, RANGE_ALIGN)?;
+    require_range(shared, "result", &call.y, y_need, RANGE_ALIGN)?;
+    if overlaps(&call.y, &call.w) || overlaps(&call.y, &call.x) {
+        return Err(EngError::BadRequest(
+            "the Metal GGUF matvec result range overlaps weight or activation".to_owned(),
+        ));
+    }
+    Ok(DensePlan {
+        w: call.w.binding(),
+        x: call.x.binding(),
+        y: call.y.binding(),
+        kernel: call.quant.dense_kernel(),
+        params: GgufDenseParams {
+            m: m as u32,
+            rows: rows as u32,
+            cols: cols as u32,
+            ld_x: ld_x as u32,
+            ld_y: ld_y as u32,
+            row_bytes: row_bytes as u32,
+        },
+        rows,
+        m,
+    })
+}
+
+fn plan_expert(shared: &Shared, call: &GgufExpertMatvecCall<'_>) -> Result<ExpertPlan, EngError> {
+    if call.rows == 0
+        || call.rows > GEMV_MAX_ROWS
+        || call.k == 0
+        || call.k > GEMV_MAX_COLS
+        || call.n_expert == 0
+        || call.n_used == 0
+        || call.n_used > call.n_expert
+        || call.y_slot_stride < call.rows
+        || call.y_slot_stride > GEMV_MAX_LD
+    {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal GGUF expert matvec geometry: rows={}, k={}, n_expert={}, n_used={}, y_slot_stride={}",
+            call.rows, call.k, call.n_expert, call.n_used, call.y_slot_stride
+        )));
+    }
+    let Some(row_bytes) = call.quant.row_bytes(call.k) else {
+        return Err(EngError::BadRequest(format!(
+            "Metal {:?} expert matvec requires k to be a positive multiple of {}, got {}",
+            call.quant,
+            call.quant.block_size(),
+            call.k
+        )));
+    };
+    let w_need = call
+        .rows
+        .checked_mul(call.n_expert)
+        .and_then(|total| total.checked_mul(row_bytes))
+        .ok_or_else(|| EngError::BadRequest("Metal GGUF expert stack size overflows".to_owned()))?;
+    let ids_need = call
+        .n_used
+        .checked_mul(VALUE_BYTES)
+        .ok_or_else(|| EngError::BadRequest("Metal GGUF expert ids size overflows".to_owned()))?;
+    let x_rows = if call.x_per_slot { call.n_used } else { 1 };
+    let x_need = x_rows
+        .checked_mul(call.k)
+        .and_then(|v| v.checked_mul(VALUE_BYTES))
+        .ok_or_else(|| EngError::BadRequest("Metal GGUF expert x size overflows".to_owned()))?;
+    let y_need = call
+        .y_slot_stride
+        .checked_mul(call.n_used - 1)
+        .and_then(|v| v.checked_add(call.rows))
+        .and_then(|v| v.checked_mul(VALUE_BYTES))
+        .ok_or_else(|| EngError::BadRequest("Metal GGUF expert y size overflows".to_owned()))?;
+    require_range(shared, "w_stack", &call.w_stack, w_need, RANGE_ALIGN)?;
+    require_range(shared, "ids", &call.ids, ids_need, RANGE_ALIGN)?;
+    require_range(shared, "x", &call.x, x_need, RANGE_ALIGN)?;
+    require_range(shared, "y", &call.y, y_need, RANGE_ALIGN)?;
+    if overlaps(&call.y, &call.w_stack)
+        || overlaps(&call.y, &call.ids)
+        || overlaps(&call.y, &call.x)
+    {
+        return Err(EngError::BadRequest(
+            "the Metal GGUF expert result range overlaps w_stack, ids or x".to_owned(),
+        ));
+    }
+    Ok(ExpertPlan {
+        w_stack: call.w_stack.binding(),
+        ids: call.ids.binding(),
+        x: call.x.binding(),
+        y: call.y.binding(),
+        kernel: call.quant.expert_kernel(),
+        params: GgufExpertParams {
+            rows: call.rows as u32,
+            cols: call.k as u32,
+            n_expert: call.n_expert as u32,
+            n_used: call.n_used as u32,
+            y_slot_stride: call.y_slot_stride as u32,
+            x_per_slot: u32::from(call.x_per_slot),
+            row_bytes: row_bytes as u32,
+            pad: 0,
+        },
+        rows: call.rows,
+        n_used: call.n_used,
+    })
+}

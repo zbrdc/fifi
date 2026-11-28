@@ -1,0 +1,306 @@
+// Native GGUF quantized dense and routed-expert matvec kernels over f32 activations.
+//
+// Supports six GGUF block formats without an intermediate q8_1 activation quantize pass:
+//   - Q8_0 (32 vals,  34 bytes/block)
+//   - Q4_0 (32 vals,  18 bytes/block)
+//   - Q5_0 (32 vals,  22 bytes/block)
+//   - Q4_K (256 vals, 144 bytes/block)
+//   - Q5_K (256 vals, 176 bytes/block)
+//   - Q6_K (256 vals, 210 bytes/block)
+//
+// One SIMD group (32 lanes) computes one weight row of one activation row (dense) or one active
+// expert slot (routed expert). A threadgroup of eight SIMD groups covers eight weight rows.
+// Non-finite block scales set the frame's nonfinite flag and leave the row unwritten. Out-of-range
+// expert ids (< 0 or >= n_expert) write quiet NaN 0x7fc00000 without touching w_stack.
+
+#include <metal_stdlib>
+using namespace metal;
+
+struct GgufDenseParams {
+  uint m;
+  uint rows;
+  uint cols;
+  uint ld_x;
+  uint ld_y;
+  uint row_bytes;
+};
+
+struct GgufExpertParams {
+  uint rows;
+  uint cols;
+  uint n_expert;
+  uint n_used;
+  uint y_slot_stride;
+  uint x_per_slot;
+  uint row_bytes;
+  uint _pad;
+};
+
+constant constexpr uint kLanes = 32u;
+constant constexpr uint kGroups = 8u;
+constant constexpr uint kQuietNaNBits = 0x7fc00000u;
+
+static inline float rd_half(device const uchar *p) {
+  const ushort bits = ushort(p[0]) | (ushort(p[1]) << 8u);
+  return float(as_type<half>(bits));
+}
+
+static inline uint rd_u32(device const uchar *p) {
+  return uint(p[0]) | (uint(p[1]) << 8u) | (uint(p[2]) << 16u) | (uint(p[3]) << 24u);
+}
+
+static inline void scale_min_k4(device const uchar *scales, uint g, thread uint &sc,
+                                thread uint &mn) {
+  if (g < 4u) {
+    sc = uint(scales[g]) & 63u;
+    mn = uint(scales[g + 4u]) & 63u;
+  } else {
+    sc = (uint(scales[g + 4u]) & 0x0Fu) | ((uint(scales[g - 4u]) >> 6u) << 4u);
+    mn = (uint(scales[g + 4u]) >> 4u) | ((uint(scales[g]) >> 6u) << 4u);
+  }
+}
+
+struct DotQ80 {
+  static inline float dot(device const uchar *wrow, device const float *xrow, uint cols, uint lane,
+                          thread bool &bad) {
+    const uint n_blocks = cols / 32u;
+    float acc = 0.0f;
+    for (uint b = 0u; b < n_blocks; ++b) {
+      device const uchar *blk = wrow + size_t(b) * 34u;
+      const float d = rd_half(blk);
+      bad |= !isfinite(d);
+      const float q = float(as_type<char>(blk[2u + lane]));
+      acc = fma(d * q, xrow[b * 32u + lane], acc);
+    }
+    return acc;
+  }
+};
+
+struct DotQ40 {
+  static inline float dot(device const uchar *wrow, device const float *xrow, uint cols, uint lane,
+                          thread bool &bad) {
+    const uint n_blocks = cols / 32u;
+    const uint byte_idx = lane & 15u;
+    const uint shift = 4u * (lane >> 4u);
+    float acc = 0.0f;
+    for (uint b = 0u; b < n_blocks; ++b) {
+      device const uchar *blk = wrow + size_t(b) * 18u;
+      const float d = rd_half(blk);
+      bad |= !isfinite(d);
+      const uint nib = (uint(blk[2u + byte_idx]) >> shift) & 0x0Fu;
+      const float w = float(int(nib) - 8) * d;
+      acc = fma(w, xrow[b * 32u + lane], acc);
+    }
+    return acc;
+  }
+};
+
+struct DotQ50 {
+  static inline float dot(device const uchar *wrow, device const float *xrow, uint cols, uint lane,
+                          thread bool &bad) {
+    const uint n_blocks = cols / 32u;
+    const uint byte_idx = lane & 15u;
+    const uint shift = 4u * (lane >> 4u);
+    float acc = 0.0f;
+    for (uint b = 0u; b < n_blocks; ++b) {
+      device const uchar *blk = wrow + size_t(b) * 22u;
+      const float d = rd_half(blk);
+      bad |= !isfinite(d);
+      const uint qh = rd_u32(blk + 2u);
+      const uint hi = ((qh >> lane) & 1u) << 4u;
+      const uint lo = (uint(blk[6u + byte_idx]) >> shift) & 0x0Fu;
+      const float w = float(int(lo | hi) - 16) * d;
+      acc = fma(w, xrow[b * 32u + lane], acc);
+    }
+    return acc;
+  }
+};
+
+struct DotQ4K {
+  static inline float dot(device const uchar *wrow, device const float *xrow, uint cols, uint lane,
+                          thread bool &bad) {
+    const uint n_blocks = cols / 256u;
+    const uint sub = lane >> 2u;       // 0..7
+    const uint off = (lane & 3u) * 8u; // 0, 8, 16, 24
+    const uint qs_base = 16u + 32u * (sub >> 1u) + off;
+    const uint nib_shift = 4u * (sub & 1u);
+    float acc = 0.0f;
+    for (uint b = 0u; b < n_blocks; ++b) {
+      device const uchar *blk = wrow + size_t(b) * 144u;
+      const float d = rd_half(blk);
+      const float dmin = rd_half(blk + 2u);
+      bad |= !isfinite(d) || !isfinite(dmin);
+      uint sc = 0u;
+      uint mn = 0u;
+      scale_min_k4(blk + 4u, sub, sc, mn);
+      const float d_sc = d * float(sc);
+      const float d_mn = dmin * float(mn);
+      device const uchar *qs = blk + qs_base;
+      device const float *xp = xrow + b * 256u + sub * 32u + off;
+      float sd = 0.0f;
+      float sx = 0.0f;
+      for (uint i = 0u; i < 8u; ++i) {
+        const float xv = xp[i];
+        const uint q = (uint(qs[i]) >> nib_shift) & 0x0Fu;
+        sd = fma(float(q), xv, sd);
+        sx += xv;
+      }
+      acc = fma(d_sc, sd, acc);
+      acc = fma(-d_mn, sx, acc);
+    }
+    return acc;
+  }
+};
+
+struct DotQ5K {
+  static inline float dot(device const uchar *wrow, device const float *xrow, uint cols, uint lane,
+                          thread bool &bad) {
+    const uint n_blocks = cols / 256u;
+    const uint sub = lane >> 2u;       // 0..7
+    const uint off = (lane & 3u) * 8u; // 0, 8, 16, 24
+    const uint qh_base = 16u + off;
+    const uint qs_base = 48u + 32u * (sub >> 1u) + off;
+    const uint nib_shift = 4u * (sub & 1u);
+    float acc = 0.0f;
+    for (uint b = 0u; b < n_blocks; ++b) {
+      device const uchar *blk = wrow + size_t(b) * 176u;
+      const float d = rd_half(blk);
+      const float dmin = rd_half(blk + 2u);
+      bad |= !isfinite(d) || !isfinite(dmin);
+      uint sc = 0u;
+      uint mn = 0u;
+      scale_min_k4(blk + 4u, sub, sc, mn);
+      const float d_sc = d * float(sc);
+      const float d_mn = dmin * float(mn);
+      device const uchar *qh = blk + qh_base;
+      device const uchar *qs = blk + qs_base;
+      device const float *xp = xrow + b * 256u + sub * 32u + off;
+      float sd = 0.0f;
+      float sx = 0.0f;
+      for (uint i = 0u; i < 8u; ++i) {
+        const float xv = xp[i];
+        const uint lo = (uint(qs[i]) >> nib_shift) & 0x0Fu;
+        const uint hi = ((uint(qh[i]) >> sub) & 1u) << 4u;
+        sd = fma(float(lo | hi), xv, sd);
+        sx += xv;
+      }
+      acc = fma(d_sc, sd, acc);
+      acc = fma(-d_mn, sx, acc);
+    }
+    return acc;
+  }
+};
+
+struct DotQ6K {
+  static inline float dot(device const uchar *wrow, device const float *xrow, uint cols, uint lane,
+                          thread bool &bad) {
+    const uint n_blocks = cols / 256u;
+    const uint sub = lane >> 2u;       // 0..7 (half = sub >> 2, q = sub & 3)
+    const uint off = (lane & 3u) * 8u; // 0, 8, 16, 24
+    const uint h = sub >> 2u;
+    const uint q = sub & 3u;
+    const uint ql_base = 64u * h + 32u * (q & 1u) + off;
+    const uint qh_base = 128u + 32u * h + off;
+    const uint ql_shift = 4u * (q >> 1u);
+    const uint qh_shift = 2u * q;
+    const uint scale_idx = 8u * h + 2u * q + (off >> 4u);
+    float acc = 0.0f;
+    for (uint b = 0u; b < n_blocks; ++b) {
+      device const uchar *blk = wrow + size_t(b) * 210u;
+      const float d = rd_half(blk + 208u);
+      bad |= !isfinite(d);
+      const float scale = d * float(as_type<char>(blk[192u + scale_idx]));
+      device const uchar *ql = blk + ql_base;
+      device const uchar *qh = blk + qh_base;
+      device const float *xp = xrow + b * 256u + sub * 32u + off;
+      float sd = 0.0f;
+      for (uint i = 0u; i < 8u; ++i) {
+        const uint lo = (uint(ql[i]) >> ql_shift) & 0x0Fu;
+        const uint hi = ((uint(qh[i]) >> qh_shift) & 3u) << 4u;
+        sd = fma(float(int(lo | hi) - 32), xp[i], sd);
+      }
+      acc = fma(scale, sd, acc);
+    }
+    return acc;
+  }
+};
+
+template <typename Dot>
+static void gguf_dense_body(device const uchar *w, device const float *x, device float *y,
+                            device atomic_uint *nonfinite, constant GgufDenseParams &p, uint lane,
+                            uint group, uint2 gid) {
+  const uint row = gid.x * kGroups + group;
+  const uint t = gid.y;
+  if (row >= p.rows || t >= p.m) return;
+  device const uchar *wrow = w + size_t(row) * size_t(p.row_bytes);
+  device const float *xrow = x + size_t(t) * size_t(p.ld_x);
+  bool bad = false;
+  float acc = Dot::dot(wrow, xrow, p.cols, lane, bad);
+  bad = simd_any(bad);
+  for (uint mask = kLanes / 2u; mask > 0u; mask >>= 1u) {
+    acc += simd_shuffle_xor(acc, ushort(mask));
+  }
+  if (lane == 0u) {
+    if (bad) {
+      atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+    } else {
+      y[size_t(t) * size_t(p.ld_y) + size_t(row)] = acc;
+    }
+  }
+}
+
+template <typename Dot>
+static void gguf_expert_body(device const uchar *w_stack, device const int *ids,
+                             device const float *x, device float *y, device atomic_uint *nonfinite,
+                             constant GgufExpertParams &p, uint lane, uint group, uint2 gid) {
+  const uint row = gid.x * kGroups + group;
+  const uint slot = gid.y;
+  if (row >= p.rows || slot >= p.n_used) return;
+  const int id = ids[slot];
+  if (id < 0 || uint(id) >= p.n_expert) {
+    if (lane == 0u) {
+      y[size_t(slot) * size_t(p.y_slot_stride) + size_t(row)] = as_type<float>(kQuietNaNBits);
+    }
+    return;
+  }
+  const size_t expert_row = size_t(uint(id)) * size_t(p.rows) + size_t(row);
+  device const uchar *wrow = w_stack + expert_row * size_t(p.row_bytes);
+  device const float *xrow = (p.x_per_slot != 0u) ? (x + size_t(slot) * size_t(p.cols)) : x;
+  bool bad = false;
+  float acc = Dot::dot(wrow, xrow, p.cols, lane, bad);
+  bad = simd_any(bad);
+  for (uint mask = kLanes / 2u; mask > 0u; mask >>= 1u) {
+    acc += simd_shuffle_xor(acc, ushort(mask));
+  }
+  if (lane == 0u) {
+    if (bad) {
+      atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+    } else {
+      y[size_t(slot) * size_t(p.y_slot_stride) + size_t(row)] = acc;
+    }
+  }
+}
+
+#define DEFINE_GGUF_KERNELS(NAME, DOT)                                                             \
+  kernel void gguf_matvec_##NAME(                                                                  \
+      device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],                    \
+      device float *y [[buffer(2)]], device atomic_uint *nonfinite [[buffer(3)]],                  \
+      constant GgufDenseParams &p [[buffer(4)]], uint lane [[thread_index_in_simdgroup]],          \
+      uint group [[simdgroup_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) { \
+    gguf_dense_body<DOT>(w, x, y, nonfinite, p, lane, group, gid);                                 \
+  }                                                                                                \
+  kernel void gguf_matvec_expert_##NAME(                                                           \
+      device const uchar *w_stack [[buffer(0)]], device const int *ids [[buffer(1)]],              \
+      device const float *x [[buffer(2)]], device float *y [[buffer(3)]],                          \
+      device atomic_uint *nonfinite [[buffer(4)]], constant GgufExpertParams &p [[buffer(5)]],     \
+      uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]],      \
+      uint2 gid [[threadgroup_position_in_grid]]) {                                                \
+    gguf_expert_body<DOT>(w_stack, ids, x, y, nonfinite, p, lane, group, gid);                     \
+  }
+
+DEFINE_GGUF_KERNELS(q8_0, DotQ80)
+DEFINE_GGUF_KERNELS(q4_0, DotQ40)
+DEFINE_GGUF_KERNELS(q5_0, DotQ50)
+DEFINE_GGUF_KERNELS(q4_k, DotQ4K)
+DEFINE_GGUF_KERNELS(q5_k, DotQ5K)
+DEFINE_GGUF_KERNELS(q6_k, DotQ6K)

@@ -47,6 +47,7 @@ pub(crate) use resident::depth_attention::{
     MixStatesCall as DepthMixStatesCall, MixStatesShape as DepthMixStatesShape,
     SealCall as DepthSealCall, States as DepthStates, StreamShape as DepthStreamShape,
 };
+pub(crate) use resident::gguf_matvec::{GgufExpertMatvecCall, GgufMatvecCall, MetalQuantType};
 pub(crate) use resident::matvec_expert::ExpertMatvecCall;
 pub(crate) use resident::moe_combine::{
     CombineCall, CombineOut, CombineShape, SharedTerm, combine_down_bytes, combine_row_bytes,
@@ -67,7 +68,7 @@ pub(crate) use resident::row_add::RowAddCall;
 pub(crate) use resident::short_conv::ShortConvCall;
 pub(crate) use resident::softcap::SoftcapCall;
 pub(crate) use resident::swiglu_rows::{SwigluRowsCall, SwigluRowsShape};
-pub(crate) use weights::{MetalWeight, MetalWeights, WeightMap};
+pub(crate) use weights::{MetalWeight, MetalWeightEncoding, MetalWeights, WeightMap};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

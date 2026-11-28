@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::{DenseDtype, DeviceBuffer, DeviceRange, MetalContext};
+use super::{DenseDtype, DeviceBuffer, DeviceRange, MetalContext, MetalQuantType};
 use crate::EngError;
 use crate::family::mapped_file::MappedFile;
 use crate::weights::{GgufHeader, GgufType};
@@ -86,11 +86,18 @@ impl WeightMap {
     }
 }
 
-/// One dense F16/BF16 weight matrix `[rows, cols]` held by [`MetalWeights`].
+/// Storage encoding of a [`MetalWeight`]: dense half-precision or native GGUF quantized blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MetalWeightEncoding {
+    Dense(DenseDtype),
+    Quant(MetalQuantType),
+}
+
+/// One weight matrix or 3-D expert stack `[rows, cols]` held by [`MetalWeights`].
 pub(crate) struct MetalWeight {
     rows: usize,
     cols: usize,
-    dtype: DenseDtype,
+    encoding: MetalWeightEncoding,
     storage: MetalWeightStorage,
 }
 
@@ -112,8 +119,8 @@ impl MetalWeight {
         self.cols
     }
 
-    pub(crate) fn dtype(&self) -> DenseDtype {
-        self.dtype
+    pub(crate) fn encoding(&self) -> MetalWeightEncoding {
+        self.encoding
     }
 }
 
@@ -126,16 +133,19 @@ pub(crate) struct MetalWeights {
 }
 
 impl MetalWeights {
-    /// Indexes every 2-D or 3-D F16/BF16 weight tensor of a mapped GGUF file as a [`MetalWeight`].
-    /// A 3-D expert stack `[cols, rows, n_expert]` is stored with `rows = dims[1] * dims[2]` and
-    /// `cols = dims[0]`, matching CUDA's `NativeWeight` convention.
+    /// Indexes every 2-D or 3-D F16/BF16 or supported GGUF quantized weight tensor of a mapped
+    /// GGUF file as a [`MetalWeight`]. A 3-D expert stack `[cols, rows, n_expert]` is stored with
+    /// `rows = dims[1] * dims[2]` and `cols = dims[0]`, matching CUDA's `NativeWeight` convention.
     pub(crate) fn from_map(map: WeightMap) -> Self {
         let mut dense = HashMap::new();
         for tensor in map.header().tensors() {
-            let dtype = match tensor.ggml_type() {
-                GgufType::F16 => DenseDtype::F16,
-                GgufType::Bf16 => DenseDtype::Bf16,
-                _ => continue,
+            let encoding = match tensor.ggml_type() {
+                GgufType::F16 => MetalWeightEncoding::Dense(DenseDtype::F16),
+                GgufType::Bf16 => MetalWeightEncoding::Dense(DenseDtype::Bf16),
+                other => match MetalQuantType::from_gguf(other) {
+                    Some(quant) => MetalWeightEncoding::Quant(quant),
+                    None => continue,
+                },
             };
             let dims = tensor.dims();
             let (cols, rows) = match dims {
@@ -156,7 +166,7 @@ impl MetalWeights {
                 MetalWeight {
                     rows,
                     cols,
-                    dtype,
+                    encoding,
                     storage: MetalWeightStorage::Mapped {
                         offset: start as usize,
                         bytes,
@@ -189,7 +199,26 @@ impl MetalWeights {
             MetalWeight {
                 rows,
                 cols,
-                dtype,
+                encoding: MetalWeightEncoding::Dense(dtype),
+                storage: MetalWeightStorage::Owned(buffer),
+            },
+        );
+    }
+
+    pub(crate) fn insert_quant(
+        &mut self,
+        name: impl Into<String>,
+        rows: usize,
+        cols: usize,
+        quant: MetalQuantType,
+        buffer: DeviceBuffer,
+    ) {
+        self.dense.insert(
+            name.into(),
+            MetalWeight {
+                rows,
+                cols,
+                encoding: MetalWeightEncoding::Quant(quant),
                 storage: MetalWeightStorage::Owned(buffer),
             },
         );
