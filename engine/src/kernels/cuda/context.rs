@@ -34,7 +34,7 @@
 //! being replaced while a graph uses it.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     ffi::c_int,
     marker::PhantomData,
     rc::Rc,
@@ -162,6 +162,8 @@ pub(crate) struct CudaContext {
     growth: Growth,
     /// The MMQ device facts of this context's device, read at most once.
     pub(in crate::kernels::cuda) mmq_facts: MmqFactsCache,
+    /// Static native device attributes of this context's device, read at most once.
+    device_attrs: OnceCell<native::device_info::DeviceAttributes>,
     // Device region of one argmax reduction, allocated on first use.
     argmax_scratch: RefCell<Option<DeviceBuffer>>,
     /// The device regions of the pointer-table EXL3 launch, one per stream id: written by a
@@ -421,6 +423,7 @@ impl CudaContext {
             workspace: RefCell::new(workspace),
             growth,
             mmq_facts: MmqFactsCache::default(),
+            device_attrs: OnceCell::new(),
             argmax_scratch: RefCell::new(None),
             exl3_table_regions: RefCell::new(Vec::new()),
             iq_expert_tables: RefCell::new(None),
@@ -466,6 +469,23 @@ impl CudaContext {
         })
     }
 
+    /// Cached static device attributes queried at most once through `native/device_info.cu`.
+    /// Safe to read on every launch (including inside a CUDA Graph capture window; the
+    /// underlying query reads static device properties without allocating, copying, or
+    /// touching any stream).
+    pub(in crate::kernels::cuda) fn device_attributes_cached(
+        &self,
+    ) -> Result<&native::device_info::DeviceAttributes, EngError> {
+        self.ensure_usable()?;
+        if let Some(attrs) = self.device_attrs.get() {
+            return Ok(attrs);
+        }
+        let _dispatch = self.enter()?;
+        let attrs = native::device_info::device_attributes()
+            .map_err(|status| diagnostic_backend_error("device attributes", status))?;
+        Ok(self.device_attrs.get_or_init(|| attrs))
+    }
+
     /// The device's static facts for the load-time tuner: multiprocessor
     /// count, compute capability and PCI bus id. A diagnostic: failures
     /// map through the non-latching `diagnostic_backend_error`, so a
@@ -477,9 +497,7 @@ impl CudaContext {
         &self,
     ) -> Result<native::device_info::DeviceAttributes, EngError> {
         graph::ensure_closed("a device query")?;
-        let _dispatch = self.enter()?;
-        native::device_info::device_attributes()
-            .map_err(|status| diagnostic_backend_error("device attributes", status))
+        self.device_attributes_cached().cloned()
     }
 
     /// The device's multiprocessor count, 0 when the driver refuses the query.

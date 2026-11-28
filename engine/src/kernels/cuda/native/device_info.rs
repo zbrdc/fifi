@@ -39,6 +39,7 @@ pub(in crate::kernels::cuda) const BUS_ID_BYTES: usize = 16;
 /// compute capability and the PCI bus id (for the sysfs link read).
 // The production caller is the tuner line in the next commit.
 #[allow(dead_code)]
+#[derive(Debug, Clone)]
 pub(crate) struct DeviceAttributes {
     pub sm_count: u32,
     pub compute_capability: (u32, u32),

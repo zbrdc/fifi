@@ -180,43 +180,7 @@ __global__ void gemm_q_quantize_gather_kernel(
 
     const float4 v = *reinterpret_cast<const float4 *>(
         x + static_cast<size_t>(src_row) * static_cast<size_t>(row_stride) + k_base);
-
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    float sum  = (v.x + v.y) + (v.z + v.w);
-
-    #pragma unroll
-    for (int off = 4; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 8));
-        sum += __shfl_xor_sync(0xffffffffu, sum, off, 8);
-    }
-
-    const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax > 0.0f) ? __fdividef(127.0f, amax) : 0.0f;
-
-    char4 q;
-    q.x = static_cast<int8_t>(__float2int_rn(v.x * inv_d));
-    q.y = static_cast<int8_t>(__float2int_rn(v.y * inv_d));
-    q.z = static_cast<int8_t>(__float2int_rn(v.z * inv_d));
-    q.w = static_cast<int8_t>(__float2int_rn(v.w * inv_d));
-
-    const uint32_t q_u32 = *reinterpret_cast<const uint32_t *>(&q);
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int grp4 = lane & ~3;
-    const uint32_t w0 = __shfl_sync(0xffffffffu, q_u32, grp4 + 0);
-    const uint32_t w1 = __shfl_sync(0xffffffffu, q_u32, grp4 + 1);
-    const uint32_t w2 = __shfl_sync(0xffffffffu, q_u32, grp4 + 2);
-    const uint32_t w3 = __shfl_sync(0xffffffffu, q_u32, grp4 + 3);
-
-    const size_t blk_idx = static_cast<size_t>(k128) * static_cast<size_t>(total_cols) + col;
-    if ((lane & 3) == 0) {
-        *reinterpret_cast<uint4 *>(x_qs + blk_idx * 128u + in128) = make_uint4(w0, w1, w2, w3);
-    }
-    if ((lane & 7) == 0) {
-        const int g = in128 >> 5;
-        const size_t ds_base = static_cast<size_t>(k128) * 8u * static_cast<size_t>(total_cols_pad);
-        x_ds[ds_base + static_cast<size_t>(g) * static_cast<size_t>(total_cols_pad) + col] = d;
-        x_ds[ds_base + static_cast<size_t>(4 + g) * static_cast<size_t>(total_cols_pad) + col] = sum;
-    }
+    gemm_q_ampere::quantize_q8_1_store_4(v, x_qs, x_ds, k128, in128, col, total_cols, total_cols_pad);
 }
 
 /* ============================================================================

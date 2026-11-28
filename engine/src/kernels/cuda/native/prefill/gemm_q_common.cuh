@@ -311,6 +311,60 @@ inline cudaError_t streamk_active_ctas_per_sm(KernelFn kernel, size_t smem_bytes
     return cudaSuccess;
 }
 
+/* Code-consistent Q8_1 quantization of 4 FP32 values per lane (32 values per 8-lane group):
+ * stores int8 codes clamped to [-127, 127], FP32 block scale d = amax / 127, and code-consistent
+ * sum s = d * sum(q_i) so offset terms (-m * s) cancel identically with the quantized activations. */
+__device__ __forceinline__ void quantize_q8_1_store_4(
+        float4 v, int8_t * __restrict__ x_qs, float * __restrict__ x_ds,
+        int k128, int in128, int col, int cols, int cols_pad) {
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 8));
+    }
+
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    const int q0 = max(-127, min(127, __float2int_rn(v.x * inv_d)));
+    const int q1 = max(-127, min(127, __float2int_rn(v.y * inv_d)));
+    const int q2 = max(-127, min(127, __float2int_rn(v.z * inv_d)));
+    const int q3 = max(-127, min(127, __float2int_rn(v.w * inv_d)));
+
+    char4 q;
+    q.x = static_cast<int8_t>(q0);
+    q.y = static_cast<int8_t>(q1);
+    q.z = static_cast<int8_t>(q2);
+    q.w = static_cast<int8_t>(q3);
+
+    int qsum = (q0 + q1) + (q2 + q3);
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        qsum += __shfl_xor_sync(0xffffffffu, qsum, off, 8);
+    }
+    const float sum = d * static_cast<float>(qsum);
+
+    const uint32_t q_u32 = *reinterpret_cast<const uint32_t *>(&q);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int grp4 = lane & ~3;
+    const uint32_t w0 = __shfl_sync(0xffffffffu, q_u32, grp4 + 0);
+    const uint32_t w1 = __shfl_sync(0xffffffffu, q_u32, grp4 + 1);
+    const uint32_t w2 = __shfl_sync(0xffffffffu, q_u32, grp4 + 2);
+    const uint32_t w3 = __shfl_sync(0xffffffffu, q_u32, grp4 + 3);
+
+    const size_t blk_idx = static_cast<size_t>(k128) * static_cast<size_t>(cols) + col;
+    if ((lane & 3) == 0) {
+        *reinterpret_cast<uint4 *>(x_qs + blk_idx * 128u + in128) = make_uint4(w0, w1, w2, w3);
+    }
+    if ((lane & 7) == 0) {
+        const int g = in128 >> 5;
+        const size_t ds_base = static_cast<size_t>(k128) * 8u * static_cast<size_t>(cols_pad);
+        x_ds[ds_base + static_cast<size_t>(g) * static_cast<size_t>(cols_pad) + col] = d;
+        x_ds[ds_base + static_cast<size_t>(4 + g) * static_cast<size_t>(cols_pad) + col] = sum;
+    }
+}
+
 #ifdef GEMM_Q_DEFINE_DENSE_HELPERS
 /* ============================================================================
  * Universal Q8_1 Activation Quantizer (128-bit LDG.128 + STG.128)
@@ -340,43 +394,7 @@ __global__ void quantize_q8_1_kernel(
 
     const float4 v = *reinterpret_cast<const float4 *>(
         x + static_cast<size_t>(col) * static_cast<size_t>(row_stride) + k_base);
-
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    float sum  = (v.x + v.y) + (v.z + v.w);
-
-    #pragma unroll
-    for (int off = 4; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 8));
-        sum += __shfl_xor_sync(0xffffffffu, sum, off, 8);
-    }
-
-    const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax > 0.0f) ? __fdividef(127.0f, amax) : 0.0f;
-
-    char4 q;
-    q.x = static_cast<int8_t>(__float2int_rn(v.x * inv_d));
-    q.y = static_cast<int8_t>(__float2int_rn(v.y * inv_d));
-    q.z = static_cast<int8_t>(__float2int_rn(v.z * inv_d));
-    q.w = static_cast<int8_t>(__float2int_rn(v.w * inv_d));
-
-    const uint32_t q_u32 = *reinterpret_cast<const uint32_t *>(&q);
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int grp4 = lane & ~3;
-    const uint32_t w0 = __shfl_sync(0xffffffffu, q_u32, grp4 + 0);
-    const uint32_t w1 = __shfl_sync(0xffffffffu, q_u32, grp4 + 1);
-    const uint32_t w2 = __shfl_sync(0xffffffffu, q_u32, grp4 + 2);
-    const uint32_t w3 = __shfl_sync(0xffffffffu, q_u32, grp4 + 3);
-
-    const size_t blk_idx = static_cast<size_t>(k128) * static_cast<size_t>(m) + col;
-    if ((lane & 3) == 0) {
-        *reinterpret_cast<uint4 *>(x_qs + blk_idx * 128u + in128) = make_uint4(w0, w1, w2, w3);
-    }
-    if ((lane & 7) == 0) {
-        const int g = in128 >> 5;
-        const size_t ds_base = static_cast<size_t>(k128) * 8u * static_cast<size_t>(m_pad);
-        x_ds[ds_base + static_cast<size_t>(g) * static_cast<size_t>(m_pad) + col] = d;
-        x_ds[ds_base + static_cast<size_t>(4 + g) * static_cast<size_t>(m_pad) + col] = sum;
-    }
+    quantize_q8_1_store_4(v, x_qs, x_ds, k128, in128, col, m, m_pad);
 }
 
 inline cudaError_t launch_quantize_q8_1(const float *x, void *y, int k, int row_stride, int m,

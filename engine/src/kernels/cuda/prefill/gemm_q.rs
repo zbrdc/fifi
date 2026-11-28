@@ -52,7 +52,7 @@ const ROW_STRIDE_MAX: usize = 1 << 30;
 /// Upper bound on total tile-k iterations (`ceil(n/64) * ceil(m/16) * (k/256)`).
 const GRID_LIMIT: usize = 1 << 30;
 /// Minimum compute capability required by the Ampere INT8 Tensor Core kernels.
-const MIN_AMPERE_CC: i32 = 800;
+const MIN_AMPERE_CC: (u32, u32) = (8, 0);
 
 /// Weight formats served by [`CudaContext::gemm_q_dense`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,7 +340,7 @@ pub(crate) struct GemmQDenseCall<'b> {
 impl CudaContext {
     /// Maximum caller-owned fixup scratch size in bytes for [`Self::gemm_q_dense`] on this device.
     pub(crate) fn gemm_q_fixup_bytes(&self) -> Result<usize, EngError> {
-        gemm_q_fixup_bytes_for_sm(self.mmq_device_facts()?.nsm)
+        gemm_q_fixup_bytes_for_sm(self.device_attributes_cached()?.sm_count as usize)
     }
 
     /// Enqueues the universal Q8_1 activation quantizer on `stream`, converting `[m][row_stride]`
@@ -380,13 +380,16 @@ impl CudaContext {
         call: GemmQDenseCall<'_>,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
-        let facts = self.mmq_device_facts()?;
-        if facts.cc < MIN_AMPERE_CC {
+        let attrs = self.device_attributes_cached()?;
+        if attrs.compute_capability < MIN_AMPERE_CC {
             return Err(rule(
                 "arch",
                 &format!(
-                    "compute capability {} is below Ampere ({MIN_AMPERE_CC})",
-                    facts.cc
+                    "compute capability {}.{} is below Ampere ({}.{})",
+                    attrs.compute_capability.0,
+                    attrs.compute_capability.1,
+                    MIN_AMPERE_CC.0,
+                    MIN_AMPERE_CC.1
                 ),
             ));
         }
@@ -400,7 +403,7 @@ impl CudaContext {
             call.y_scale.is_some(),
         )?;
         let need = gemm_q_dense_needs(call.ty, call.k, call.n, call.m, call.ld, call.col_off)?;
-        let fixup_floor = gemm_q_fixup_bytes_for_sm(facts.nsm)?;
+        let fixup_floor = gemm_q_fixup_bytes_for_sm(attrs.sm_count as usize)?;
         let ys_need = call
             .m
             .checked_mul(4)
@@ -903,13 +906,16 @@ impl CudaContext {
         call: GemmQMmidCall<'_>,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
-        let facts = self.mmq_device_facts()?;
-        if facts.cc < MIN_AMPERE_CC {
+        let attrs = self.device_attributes_cached()?;
+        if attrs.compute_capability < MIN_AMPERE_CC {
             return Err(rule(
                 "arch",
                 &format!(
-                    "compute capability {} is below Ampere ({MIN_AMPERE_CC})",
-                    facts.cc
+                    "compute capability {}.{} is below Ampere ({}.{})",
+                    attrs.compute_capability.0,
+                    attrs.compute_capability.1,
+                    MIN_AMPERE_CC.0,
+                    MIN_AMPERE_CC.1
                 ),
             ));
         }

@@ -325,18 +325,18 @@ fn open_ampere(test_name: &str) -> Option<(CudaContext, DeviceStream, DeviceBuff
         return None;
     }
     let ctx = CudaContext::new().expect("cuda context");
-    let facts = ctx.mmq_device_facts().expect("device facts");
-    if facts.cc < 800 {
+    let attrs = ctx.device_attributes().expect("device attributes");
+    if attrs.compute_capability < (8, 0) {
         println!(
-            "SKIPPED {test_name}: cc {} < 800 (Ampere required)",
-            facts.cc
+            "SKIPPED {test_name}: cc {}.{} < 8.0 (Ampere required)",
+            attrs.compute_capability.0, attrs.compute_capability.1
         );
         return None;
     }
     let stream = ctx.stream().expect("stream");
     let fixup_bytes = ctx.gemm_q_fixup_bytes().expect("fixup bytes");
     let fixup = testkit::upload_filled(&ctx, POISON, fixup_bytes + CANARY);
-    Some((ctx, stream, fixup, fixup_bytes, facts.nsm))
+    Some((ctx, stream, fixup, fixup_bytes, attrs.sm_count as usize))
 }
 
 #[test]
