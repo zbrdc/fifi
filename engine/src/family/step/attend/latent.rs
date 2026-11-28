@@ -24,6 +24,8 @@ use crate::kernels::cuda::{DeviceBuffer, DeviceRange};
 
 /// The partial rows a visit may launch at most; the scratch is sized for them.
 pub(crate) const PART_ROWS: usize = 320;
+/// Maximum keys expanded per tile in unabsorbed chunk attention.
+pub(crate) const UNABSORBED_TILE_KEYS: usize = 4096;
 
 /// Token rows of one query tile of the chunk score.
 const TILE_ROWS: usize = 8;
@@ -135,11 +137,7 @@ pub(crate) fn mix(
     n: usize,
     p0: usize,
 ) -> Result<(), EngError> {
-    let (row, query_row, width) = (
-        d.rank + d.rot_dims,
-        d.key_dim + d.rot_dims,
-        d.heads * d.head_dim,
-    );
+    let (row, width) = (d.rank + d.rot_dims, d.heads * d.head_dim);
     io.mv_role("attn_q", &names.query_low, rows.input, rows.query_low, n)?;
     io.norm_rows(
         n,
@@ -188,40 +186,104 @@ pub(crate) fn mix(
             rows.cache,
         )?)?;
     }
-    let shape = MlaShape {
-        n,
-        heads: d.heads,
-        nope: d.key_dim,
-        rope: d.rot_dims,
-        rank: d.rank,
-    };
-    let tiled = !io.exact && n > FEW_ROWS;
-    let unabsorbed_tile_keys = if tiled
-        && (1..=256).contains(&d.heads)
-        && d.key_dim == 128
-        && d.head_dim == 128
-        && d.rank == 512
-        && d.rot_dims == 64
+    attend(io, d, rows, n, p0)?;
+    io.mv_role("attn_gate", &names.gate, rows.input, rows.gate, n)?;
+    io.quantize(n, width, rows.attended, Some(rows.gate), rows.gated)?;
+    io.mv_role("attn_output", &names.out, rows.gated, rows.out, n)
+}
+
+/// Keys per tile for unabsorbed chunk attention, or 0 when the geometry or scratch declines it.
+fn unabsorbed_tile_keys(
+    d: Dims,
+    n: usize,
+    tiled: bool,
+    absorbed_bytes: usize,
+    mixed_bytes: usize,
+    part_buf_bytes: usize,
+) -> usize {
+    if !tiled
+        || !(1..=256).contains(&d.heads)
+        || d.key_dim != 128
+        || d.head_dim != 128
+        || d.rank != 512
+        || d.rot_dims != 64
     {
-        let by_k = rows.absorbed.bytes() / (d.heads * d.key_dim * 2);
-        let by_v = rows.mixed.bytes() / (d.heads * d.head_dim * 2);
-        let ml_need = n.checked_mul(d.heads).and_then(|v| v.checked_mul(8));
-        if ml_need.is_some_and(|need| rows.part.bytes() >= need) {
-            (by_k.min(by_v) / 32 * 32).min(4096)
-        } else {
-            0
-        }
+        return 0;
+    }
+    let by_k = absorbed_bytes / (d.heads * d.key_dim * 2);
+    let by_v = mixed_bytes / (d.heads * d.head_dim * 2);
+    let ml_need = n.checked_mul(d.heads).and_then(|v| v.checked_mul(8));
+    if ml_need.is_some_and(|need| part_buf_bytes >= need) {
+        (by_k.min(by_v) / 32 * 32).min(UNABSORBED_TILE_KEYS)
     } else {
         0
-    };
-    if unabsorbed_tile_keys >= 32 {
+    }
+}
+
+/// Maximum token rows that fit in the absorbed scratch buffers (`absorbed`, `mixed`, `part`) for
+/// one absorbed or exact attention sub-tile.
+fn absorbed_row_cap(
+    d: Dims,
+    absorbed_bytes: usize,
+    mixed_bytes: usize,
+    part_buf_bytes: usize,
+) -> usize {
+    let row = d.rank + d.rot_dims;
+    let q_row = d.heads.saturating_mul(row).saturating_mul(4);
+    let m_row = d.heads.saturating_mul(d.rank).saturating_mul(4);
+    let p_row = part_bytes(d, 1, 1);
+    if q_row == 0 || m_row == 0 || p_row == 0 {
+        return 0;
+    }
+    (absorbed_bytes / q_row)
+        .min(mixed_bytes / m_row)
+        .min(part_buf_bytes / p_row)
+}
+
+/// Runs latent attention over `n` rows at `p0..` from `rows.query` and `rows.cache` into
+/// `rows.attended` (unabsorbed tiled path when eligible, otherwise sub-tiled absorbed path).
+pub(crate) fn attend(
+    io: &StepIo<'_>,
+    d: Dims,
+    rows: &LatentRows<'_>,
+    n: usize,
+    p0: usize,
+) -> Result<(), EngError> {
+    if rows.step_pos.is_some() && (n != 1 || io.exact || !(MLA_GROUP..=256).contains(&d.heads)) {
+        return Err(EngError::BadRequest(format!(
+            "{}: step_pos requires a single non-exact row with 8..=256 heads",
+            io.family
+        )));
+    }
+    let (row, query_row, width) = (
+        d.rank + d.rot_dims,
+        d.key_dim + d.rot_dims,
+        d.heads * d.head_dim,
+    );
+    let tiled = !io.exact && n > FEW_ROWS;
+    let tile_keys = unabsorbed_tile_keys(
+        d,
+        n,
+        tiled,
+        rows.absorbed.bytes(),
+        rows.mixed.bytes(),
+        rows.part.bytes(),
+    );
+    if tile_keys >= 32 {
+        let shape = MlaShape {
+            n,
+            heads: d.heads,
+            nope: d.key_dim,
+            rope: d.rot_dims,
+            rank: d.rank,
+        };
         let total_keys = p0 + n;
         let q_range = rows.query.range(0, n * d.heads * query_row * 4)?;
         let out_range = rows.attended.range(0, n * width * 4)?;
         let ml_range = rows.part.range(0, n * d.heads * 2 * 4)?;
         let mut k_base = 0;
         while k_base < total_keys {
-            let k_len = unabsorbed_tile_keys.min(total_keys - k_base);
+            let k_len = tile_keys.min(total_keys - k_base);
             let k_tile = rows.absorbed.range(0, d.heads * k_len * d.key_dim * 2)?;
             let v_tile = rows.mixed.range(0, d.heads * k_len * d.head_dim * 2)?;
             io.run(BlockOp::mla_kv_expand(
@@ -259,45 +321,71 @@ pub(crate) fn mix(
             )?)?;
             k_base += k_len;
         }
-    } else {
-        let absorb = if tiled {
+        return Ok(());
+    }
+    let max_rows = absorbed_row_cap(
+        d,
+        rows.absorbed.bytes(),
+        rows.mixed.bytes(),
+        rows.part.bytes(),
+    );
+    if max_rows == 0 {
+        return Err(EngError::BadRequest(format!(
+            "{}: absorbed latent scratch cannot hold one row",
+            io.family
+        )));
+    }
+    let q_row_bytes = d.heads * query_row * 4;
+    let out_row_bytes = width * 4;
+    let mut done = 0;
+    while done < n {
+        let piece = (n - done).min(max_rows);
+        let piece_tiled = !io.exact && piece > FEW_ROWS;
+        let piece_shape = MlaShape {
+            n: piece,
+            heads: d.heads,
+            nope: d.key_dim,
+            rope: d.rot_dims,
+            rank: d.rank,
+        };
+        let absorb = if piece_tiled {
             BlockOp::mla_q_absorb_chunk
         } else {
             BlockOp::mla_q_absorb
         };
         io.run(absorb(
-            shape,
-            rows.query.range(0, n * d.heads * query_row * 4)?,
+            piece_shape,
+            rows.query.range(done * q_row_bytes, piece * q_row_bytes)?,
             rows.key_factor,
-            rows.absorbed.range(0, n * d.heads * row * 4)?,
+            rows.absorbed.range(0, piece * d.heads * row * 4)?,
         )?)?;
-        let splits = score(io, d, rows, n, p0)?;
+        let splits = score(io, d, rows, piece, p0 + done)?;
         io.run(BlockOp::mla_reduce(
-            n,
+            piece,
             d.heads,
             d.rank,
             splits,
-            rows.part.range(0, part_bytes(d, n, splits))?,
-            rows.mixed.range(0, n * d.heads * d.rank * 4)?,
+            rows.part.range(0, part_bytes(d, piece, splits))?,
+            rows.mixed.range(0, piece * d.heads * d.rank * 4)?,
         )?)?;
-        let project = if tiled {
+        let project = if piece_tiled {
             BlockOp::mla_project_chunk
         } else {
             BlockOp::mla_project
         };
         io.run(project(
-            n,
+            piece,
             d.heads,
             d.rank,
             d.head_dim,
-            rows.mixed.range(0, n * d.heads * d.rank * 4)?,
+            rows.mixed.range(0, piece * d.heads * d.rank * 4)?,
             rows.value_factor,
-            rows.attended.range(0, n * width * 4)?,
+            rows.attended
+                .range(done * out_row_bytes, piece * out_row_bytes)?,
         )?)?;
+        done += piece;
     }
-    io.mv_role("attn_gate", &names.gate, rows.input, rows.gate, n)?;
-    io.quantize(n, width, rows.attended, Some(rows.gate), rows.gated)?;
-    io.mv_role("attn_output", &names.out, rows.gated, rows.out, n)
+    Ok(())
 }
 
 /// Bytes of the partials of `n` rows over `splits` key splits.
@@ -305,9 +393,30 @@ fn part_bytes(d: Dims, n: usize, splits: usize) -> usize {
     n * (d.heads / MLA_GROUP) * splits * MLA_GROUP * (d.rank + 4) * 4
 }
 
+/// Key splits for the absorbed score of `n` rows over `keys` visible keys.
+fn absorbed_splits(d: Dims, n: usize, keys: usize, tiled: bool, part_buf_bytes: usize) -> usize {
+    let groups = d.heads / MLA_GROUP;
+    let cap = part_buf_bytes / part_bytes(d, n, 1);
+    if tiled {
+        keys.div_ceil(SPLIT_KEYS)
+            .min(SCORE_BLOCKS.div_ceil(n.div_ceil(TILE_ROWS) * groups))
+            .min(MAX_SPLITS)
+            .min(cap)
+            .max(1)
+    } else if n >= 64 {
+        1
+    } else {
+        keys.div_ceil(SPLIT_KEYS)
+            .clamp(1, 32)
+            .min(PART_ROWS / (n * groups))
+            .min(cap)
+            .max(1)
+    }
+}
+
 /// Scores the absorbed queries of `n` rows at `p0..` against the cached rows and leaves one
 /// partial softmax per row, head and key split in [`LatentRows::part`]. Returns the splits.
-pub(crate) fn score(
+fn score(
     io: &StepIo<'_>,
     d: Dims,
     rows: &LatentRows<'_>,
@@ -323,7 +432,6 @@ pub(crate) fn score(
         rank: d.rank,
     };
     let keys = p0 + n;
-    let groups = d.heads / MLA_GROUP;
     // A single non-exact row uses the shared-KV decode kernel (all heads share one KV load per
     // split; fixed split count when reading pos from StepParams for graph capture).
     if rows.step_pos.is_some() && (n != 1 || io.exact || !(MLA_GROUP..=256).contains(&d.heads)) {
@@ -357,20 +465,7 @@ pub(crate) fn score(
     // A few rows keep the bits of a one-row step, and the exact route keeps its queries in f32:
     // both score a row at a time. A larger chunk scores in tiles on tensor cores.
     let tiled = !io.exact && n > FEW_ROWS;
-    let splits = if tiled {
-        keys.div_ceil(SPLIT_KEYS)
-            .min(SCORE_BLOCKS.div_ceil(n.div_ceil(TILE_ROWS) * groups))
-            .min(MAX_SPLITS)
-            .min(rows.part.bytes() / part_bytes(d, n, 1))
-            .max(1)
-    } else if n >= 64 {
-        1
-    } else {
-        keys.div_ceil(SPLIT_KEYS)
-            .clamp(1, 32)
-            .min(PART_ROWS / (n * groups))
-            .max(1)
-    };
+    let splits = absorbed_splits(d, n, keys, tiled, rows.part.bytes());
     let per_split = keys.div_ceil(splits).div_ceil(32) * 32;
     let op = if tiled {
         BlockOp::mla_attn_chunk
@@ -388,4 +483,88 @@ pub(crate) fn score(
         rows.part.range(0, part_bytes(d, n, splits))?,
     )?)?;
     Ok(splits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn standard_dims() -> Dims {
+        Dims {
+            heads: 40,
+            head_dim: 128,
+            key_dim: 128,
+            rank: 512,
+            rot_dims: 64,
+            query_rank: 576,
+            scale: 1.0 / 192.0f32.sqrt(),
+            eps: 1e-6,
+        }
+    }
+
+    #[test]
+    fn unabsorbed_and_absorbed_capacities_match_constant_tile_scratch() {
+        let d = standard_dims();
+        let kv_tile = UNABSORBED_TILE_KEYS * d.heads * d.head_dim * 2;
+        let part = PART_ROWS * MLA_GROUP * (d.rank + 4) * 4;
+
+        // Unabsorbed path fits full 4096-key tiles at n = 1024 with constant-size scratch.
+        assert_eq!(
+            unabsorbed_tile_keys(d, 1024, true, kv_tile, kv_tile, part),
+            UNABSORBED_TILE_KEYS
+        );
+        // Exact or non-tiled calls decline the unabsorbed path.
+        assert_eq!(
+            unabsorbed_tile_keys(d, 1024, false, kv_tile, kv_tile, part),
+            0
+        );
+        // Insufficient ml scratch declines unabsorbed attention cleanly.
+        assert_eq!(
+            unabsorbed_tile_keys(d, 1024, true, kv_tile, kv_tile, 1024 * d.heads * 8 - 1),
+            0
+        );
+
+        // Absorbed sub-tile cap is limited by part (64 rows), while absorbed (455) and mixed (512)
+        // hold more, so decode (1) and few-row (<=4) calls stay single-launch and larger exact
+        // chunks sub-tile in 64-row pieces without overflowing any buffer.
+        let cap = absorbed_row_cap(d, kv_tile, kv_tile, part);
+        assert_eq!(cap, 64);
+        assert!(cap >= FEW_ROWS);
+        assert!(part_bytes(d, cap, 1) <= part);
+        assert!(cap * d.heads * (d.rank + d.rot_dims) * 4 <= kv_tile);
+        assert!(cap * d.heads * d.rank * 4 <= kv_tile);
+
+        // Smaller absorbed or mixed buffers tighten the row cap accordingly.
+        assert_eq!(
+            absorbed_row_cap(d, 10 * d.heads * (d.rank + d.rot_dims) * 4, kv_tile, part),
+            10
+        );
+        assert_eq!(
+            absorbed_row_cap(d, kv_tile, 7 * d.heads * d.rank * 4, part),
+            7
+        );
+        // Sub-row scratch reports zero capacity so the caller refuses before launching.
+        assert_eq!(absorbed_row_cap(d, 1024, kv_tile, part), 0);
+    }
+
+    #[test]
+    fn absorbed_splits_respects_part_capacity_for_exact_and_tiled_subtiles() {
+        let d = standard_dims();
+        let part = PART_ROWS * MLA_GROUP * (d.rank + 4) * 4;
+
+        // 1-row exact/decode and few-row chunks keep full split parallelism up to PART_ROWS.
+        assert_eq!(absorbed_splits(d, 1, 262_144, false, part), 32);
+        assert_eq!(absorbed_splits(d, FEW_ROWS, 262_144, false, part), 16);
+        assert!(part_bytes(d, FEW_ROWS, 16) <= part);
+
+        // Full 64-row sub-tile uses 1 split and fits part exactly.
+        assert_eq!(absorbed_splits(d, 64, 262_144, false, part), 1);
+        assert_eq!(absorbed_splits(d, 64, 262_144, true, part), 1);
+        assert_eq!(part_bytes(d, 64, 1), part);
+
+        // Smaller part buffer caps splits below PART_ROWS / (n * groups).
+        let small_part = part_bytes(d, 4, 3);
+        assert_eq!(absorbed_splits(d, 4, 262_144, false, small_part), 3);
+        assert!(part_bytes(d, 4, 3) <= small_part);
+    }
 }

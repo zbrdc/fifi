@@ -731,31 +731,36 @@ fn the_device_reports_prefill_and_decode_rates() {
         let start = std::time::Instant::now();
         device.feed(&tokens, 0, HeadRows::Last).expect("prefill");
         let prefill = start.elapsed().as_secs_f64();
-        let steps = 32;
-        let start = std::time::Instant::now();
-        for step in 0..steps {
-            device
-                .feed(&[1234 + step as u32], length + step, HeadRows::Last)
-                .expect("decode");
-        }
-        let decode = start.elapsed().as_secs_f64();
-        let pick_rate = if device.takes_tokens() {
+        let decode_steps = 32.min(device.cells().saturating_sub(length));
+        let decode_rate = if decode_steps > 0 {
+            let start = std::time::Instant::now();
+            for step in 0..decode_steps {
+                device
+                    .feed(&[1234 + step as u32], length + step, HeadRows::Last)
+                    .expect("decode");
+            }
+            Some(decode_steps as f64 / start.elapsed().as_secs_f64())
+        } else {
+            None
+        };
+        let pick_steps = 32.min(device.cells().saturating_sub(length + decode_steps));
+        let pick_rate = if device.takes_tokens() && pick_steps > 0 {
             let vocab = device.vocab();
             let start = std::time::Instant::now();
             let mut tok = 1234u32;
-            for step in 0..steps {
+            for step in 0..pick_steps {
                 tok = device
-                    .decode_token(tok, length + steps + step, vocab)
+                    .decode_token(tok, length + decode_steps + step, vocab)
                     .expect("decode_token");
             }
-            Some(steps as f64 / start.elapsed().as_secs_f64())
+            Some(pick_steps as f64 / start.elapsed().as_secs_f64())
         } else {
             None
         };
         eprintln!(
-            "prompt {length}: prefill {:.1} tok/s ({prefill:.2} s) | decode {:.1} tok/s (replay={}) | pick {:?} tok/s (replay={})",
+            "prompt {length}: prefill {:.1} tok/s ({prefill:.2} s) | decode {} tok/s (replay={}) | pick {:?} tok/s (replay={})",
             length as f64 / prefill,
-            steps as f64 / decode,
+            decode_rate.map_or_else(|| "n/a".to_owned(), |r| format!("{r:.1}")),
             device.decode_replayed(),
             pick_rate.map(|r| format!("{r:.1}")),
             device.token_step_replayed()
@@ -872,7 +877,7 @@ fn the_device_times_the_latent_score_of_a_chunk() {
         let exact = device.time_scores(CHUNK, depth, 3).expect("exact score");
         device.set_exact(false);
         eprintln!(
-            "depth {depth}: chunks of {CHUNK} rows {:.1} ms and {:.1} ms | latent score of all layers: served {:.1} ms, exact {:.1} ms | chunk less the served score {:.1} ms",
+            "depth {depth}: chunks of {CHUNK} rows {:.1} ms and {:.1} ms | latent attend of all layers: served {:.1} ms, exact {:.1} ms | chunk less the served attend {:.1} ms",
             chunks[0] * 1e3,
             chunks[1] * 1e3,
             served * 1e3,

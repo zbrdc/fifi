@@ -42,7 +42,7 @@ use crate::weights::GgufType;
 use crate::weights::dequantize;
 
 /// Token rows per chunk: the scratch is sized for this many.
-pub(crate) const CHUNK: usize = 512;
+pub(crate) const CHUNK: usize = 1024;
 
 // The geometry of the checkpoint this device path serves, read from its spec (the opener pins
 // the same fields against the GGUF header). The kernels of `block_ops` fix the head width, the
@@ -658,8 +658,8 @@ impl Raon1Device {
         self.exact.set(on);
     }
 
-    /// Queues the score of `n` rows at `p0..` in every latent layer, over the queries the last
-    /// chunk left, `rounds` times: the seconds one round took. It writes the partials only.
+    /// Queues the latent attention of `n` rows at `p0..` in every latent layer, over the queries
+    /// the last chunk left, `rounds` times: the seconds one round took.
     #[cfg(test)]
     pub(crate) fn time_scores(&self, n: usize, p0: usize, rounds: usize) -> Result<f64, EngError> {
         self.stream.synchronize()?;
@@ -667,7 +667,7 @@ impl Raon1Device {
         for _ in 0..rounds {
             for slot in 0..self.mla.len() {
                 let (dims, rows) = Model::latent(self, slot, n)?;
-                latent::score(&self.io(), dims, &rows, n, p0)?;
+                latent::attend(&self.io(), dims, &rows, n, p0)?;
             }
         }
         self.stream.synchronize()?;
@@ -995,10 +995,10 @@ fn state_bytes(spec: Raon1Spec) -> Result<u64, EngError> {
 /// The scratch of one chunk, declared once: `fixup` is the bytes of the batched product's
 /// fix-up words on this device.
 fn scratch<A: Alloc>(a: &A, vocab: usize, fixup: usize) -> Result<Scratch<A::Buf>, EngError> {
-    let c = CHUNK;
+    let (c, kv_tile) = (CHUNK, latent::UNABSORBED_TILE_KEYS * HEADS * HEAD_DIM * 2);
     let f = |count: usize| a.floats(count);
     let q = |width: usize, rows: usize| a.q8(width, rows);
-    let part = (c * (HEADS / MLA_GROUP)).max(latent::PART_ROWS) * MLA_GROUP * (RANK + 4);
+    let part = (latent::PART_ROWS * MLA_GROUP * (RANK + 4)).max(c * HEADS * 2);
     let core = Core::new(
         a,
         Widths {
@@ -1030,9 +1030,9 @@ fn scratch<A: Alloc>(a: &A, vocab: usize, fixup: usize) -> Result<Scratch<A::Buf
         q8_qa: q(Q_LORA, c)?,
         qb: f(c * HEADS * Q_ROW)?,
         kv: f(c * MLA_ROW)?,
-        qeff: f(c * HEADS * MLA_ROW)?,
+        qeff: a.bytes(kv_tile)?,
         part: f(part)?,
-        mix: f(c * HEADS * RANK)?,
+        mix: a.bytes(kv_tile)?,
         mla_out: f(c * WIDTH)?,
         ffn_gate: f(c * DENSE_INTER)?,
         ffn_up: f(c * DENSE_INTER)?,
