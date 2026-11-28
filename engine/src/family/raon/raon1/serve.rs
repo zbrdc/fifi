@@ -41,11 +41,10 @@ pub(crate) use device::start_raon1_engine;
 #[cfg(feature = "native-cuda")]
 mod device {
     use super::*;
-    use crate::family::executor::SerialDecode;
+    use crate::family::engine_announce::spawn_planned_engine;
     use crate::family::raon::raon1::cuda::{CHUNK, HeadRows, Raon1Device};
-    use crate::family::session::{DecodeSession, Kept};
-    use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo};
-    use crate::sched::worker::spawn_engine_noted;
+    use crate::family::session::Kept;
+    use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo, serial_reuse};
 
     /// The served stepper of Raon-1: shared position/generation/failure tracking over
     /// [`Raon1Device`].
@@ -118,9 +117,8 @@ mod device {
             EngError::Checkpoint("raon1 serve: the vocabulary exceeds usize".into())
         })?;
         let wanted = context_limit.map(|limit| limit as usize);
-        let (announce, resolved) = std::sync::mpsc::sync_channel::<Result<u32, String>>(1);
-        let engine = spawn_engine_noted(CHUNK, ready_note, move |_| {
-            let opened = (|| -> Result<Raon1Device, EngError> {
+        let (engine, context) =
+            spawn_planned_engine(CHUNK, ready_note, "raon1", move |_, announce| {
                 let model = Raon1Device::load(&path, wanted, &mut |_| {})?;
                 if eos.is_empty() || eos.iter().any(|&id| id as usize >= model.vocab()) {
                     return Err(EngError::Checkpoint(
@@ -132,44 +130,16 @@ mod device {
                         "raon1 serve: the tokenizer vocabulary exceeds the checkpoint's".into(),
                     ));
                 }
-                Ok(model)
-            })();
-            let model = match opened {
-                Ok(model) => model,
-                Err(error) => {
-                    let _ = announce.send(Err(error.describe()));
-                    return Err(error);
-                }
-            };
-            let cells = model.cells();
-            let _ = announce.send(Ok(u32::try_from(cells).unwrap_or(u32::MAX)));
-            let budget =
-                crate::family::mem::host_store_budget(crate::family::mem::process_resident_bytes());
-            let executor = SerialDecode::new(RaonStep::over(model), eos, vocab, cells).with_reuse(
-                CHUNK,
-                budget,
-                crate::family::step::keep::admit,
-            );
-            Ok((executor, DecodeSession::default()))
-        })?;
-        let context = match resolved.recv() {
-            Ok(Ok(context)) => context,
-            Ok(Err(cause)) => {
-                let _ = engine.shutdown();
-                return Err(EngError::Checkpoint(format!(
-                    "raon1 start failed before the model was ready: {cause}"
-                )));
-            }
-            Err(_) => {
-                let report = engine.shutdown();
-                return Err(EngError::Checkpoint(format!(
-                    "raon1 start failed before the model was ready: {}",
-                    report
-                        .failure
-                        .unwrap_or_else(|| "the engine thread ended without a cause".into())
-                )));
-            }
-        };
+                let cells = model.cells();
+                announce(u32::try_from(cells).unwrap_or(u32::MAX));
+                Ok(serial_reuse(
+                    RaonStep::over(model),
+                    eos,
+                    vocab,
+                    cells,
+                    CHUNK,
+                ))
+            })?;
         Ok(StartedEngine {
             engine,
             bundle,

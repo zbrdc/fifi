@@ -5,16 +5,18 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) use crate::family::qwen::flash_next::factory::StartedEngine;
 use crate::{
     EngError,
     family::{
+        engine_announce::bounded_context,
         executor::SerialDecode,
         gguf_select,
         project::gguf::GgufProjector,
         session::{DecodeSession, TokenStepper},
     },
-    sched::worker::{Engine, ReadyNote, spawn_engine_noted},
-    tokenizer::{TokenizerBundle, gguf::bundle_from_lone_gguf},
+    sched::worker::{ReadyNote, spawn_engine_noted},
+    tokenizer::gguf::bundle_from_lone_gguf,
     weights::{GgufLimits, GgufWeights, MetaValue, shared_header},
 };
 
@@ -34,12 +36,6 @@ pub(super) const LIMITS: GgufLimits = GgufLimits {
     max_header_bytes: 32 << 20,
     max_tensor_bytes: 8 << 30,
 };
-
-pub(crate) struct StartedEngine {
-    pub(crate) engine: Engine,
-    pub(crate) bundle: TokenizerBundle,
-    pub(crate) context_limit: u32,
-}
 
 /// An explicit file selects its own shard set. In a directory select only the text architecture.
 pub(crate) fn select_gguf(model: &Path) -> Result<PathBuf, EngError> {
@@ -84,67 +80,60 @@ fn trained_context(file: &Path) -> Result<u32, EngError> {
     }
 }
 
-/// The context of the host reference step.
-fn context_limit(file: &Path) -> Result<u32, EngError> {
-    Ok(trained_context(file)?.min(CONTEXT_LIMIT))
-}
-
-/// `FIFI_SENSENOVA_CUDA=1` serves from the card step; without it the host step serves.
-fn card_wanted() -> bool {
-    std::env::var("FIFI_SENSENOVA_CUDA").is_ok_and(|value| value == "1")
-}
-
-pub(crate) fn start_engine(model: &Path, ready_note: ReadyNote) -> Result<StartedEngine, EngError> {
+pub(crate) fn start_engine(
+    model: &Path,
+    requested_context: Option<u32>,
+    ready_note: ReadyNote,
+) -> Result<StartedEngine, EngError> {
     let file = select_gguf(model)?;
     let bundle = bundle_from_lone_gguf(&file)?;
-    let sampler_vocab = bundle.vocab_size() as usize;
-    let eos = bundle.eos_token_ids().to_vec();
-    if card_wanted() {
-        let (engine, context_limit) = start_on_card(file, ready_note, eos, sampler_vocab)?;
-        return Ok(StartedEngine {
-            engine,
-            bundle,
-            context_limit,
-        });
-    }
-    let context_limit = context_limit(&file)?;
-    let engine = spawn_engine_noted(PREFILL_PIECE, ready_note, move |_| {
-        let step = LoopStep::open(&file)?;
-        let executor = SerialDecode::new(step, eos, sampler_vocab, context_limit as usize);
-        Ok((executor, DecodeSession::default()))
-    })?;
+    let (sampler_vocab, eos, trained) = (
+        bundle.vocab_size() as usize,
+        bundle.eos_token_ids().to_vec(),
+        trained_context(&file)?,
+    );
+    let (engine, context_limit) = if std::env::var("FIFI_SENSENOVA_CUDA").is_ok_and(|v| v == "1") {
+        #[cfg(feature = "native-cuda")]
+        {
+            crate::family::qwen::cuda::serve::start(
+                file,
+                LIMITS,
+                ready_note,
+                eos,
+                sampler_vocab,
+                trained,
+                requested_context,
+            )?
+        }
+        #[cfg(not(feature = "native-cuda"))]
+        {
+            let _ = (
+                file,
+                ready_note,
+                eos,
+                sampler_vocab,
+                trained,
+                requested_context,
+            );
+            return Err(EngError::BadRequest(
+                "engine config: FIFI_SENSENOVA_CUDA=1 needs a build with the native-cuda feature"
+                    .into(),
+            ));
+        }
+    } else {
+        let limit = bounded_context("sensenova", requested_context, trained.min(CONTEXT_LIMIT))?;
+        let engine = spawn_engine_noted(PREFILL_PIECE, ready_note, move |_| {
+            let exec =
+                SerialDecode::new(LoopStep::open(&file)?, eos, sampler_vocab, limit as usize);
+            Ok((exec, DecodeSession::default()))
+        })?;
+        (engine, limit)
+    };
     Ok(StartedEngine {
         engine,
         bundle,
         context_limit,
     })
-}
-
-/// The card engine of one file and the context limit it serves under: on a build with
-/// `native-cuda`, a refusal without it.
-#[cfg(feature = "native-cuda")]
-fn start_on_card(
-    file: PathBuf,
-    ready_note: ReadyNote,
-    eos: Vec<u32>,
-    sampler_vocab: usize,
-) -> Result<(Engine, u32), EngError> {
-    let trained = trained_context(&file)?;
-    crate::family::qwen::cuda::serve::start(file, LIMITS, ready_note, eos, sampler_vocab, trained)
-}
-
-#[cfg(not(feature = "native-cuda"))]
-fn start_on_card(
-    file: PathBuf,
-    ready_note: ReadyNote,
-    eos: Vec<u32>,
-    sampler_vocab: usize,
-) -> Result<(Engine, u32), EngError> {
-    let _ = (file, ready_note, eos, sampler_vocab);
-    Err(EngError::BadRequest(
-        "engine config: FIFI_SENSENOVA_CUDA=1 needs a build with the native-cuda feature"
-            .to_string(),
-    ))
 }
 
 pub(super) struct LoopStep {

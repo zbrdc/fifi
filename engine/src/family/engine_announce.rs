@@ -1,4 +1,5 @@
-//! What an engine thread tells its `start` before the weights finish loading.
+//! What an engine thread tells its `start` before the weights finish loading, plus the shared
+//! planned-context sizing and worker-launch seam.
 //!
 //! A start that leaves the context (or another figure) to the card cannot know it until the engine
 //! thread has read the free memory, yet the server's request bound needs it before the engine is
@@ -7,13 +8,19 @@
 //! hanging or reporting a closed channel.
 
 use crate::EngError;
-use std::sync::mpsc::{Receiver, SyncSender};
+use crate::family::executor::ExecutorOps;
+use crate::sched::worker::{Engine, ReadyNote, Stages, spawn_engine_noted};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 /// The choice an engine thread announces, or the failure that ended the start before it.
 pub(crate) type Announcement<T> = Result<T, String>;
 
 /// Waits for the announcement. A closed channel means the thread ended without one; `failure`
 /// then supplies the cause the engine recorded. `what` names the engine in the refusal.
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(dead_code, reason = "legacy announcement callers are CUDA-only")
+)]
 pub(crate) fn await_announced<T>(
     receiver: &Receiver<Announcement<T>>,
     what: &str,
@@ -35,6 +42,10 @@ pub(crate) fn await_announced<T>(
 
 /// Sends the failure of a build that ended before the announcement. After the announcement the
 /// slot is taken (or the receiver has left) and the failure reaches the engine state instead.
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(dead_code, reason = "legacy announcement callers are CUDA-only")
+)]
 pub(crate) fn announce_failure<T, R>(
     built: &Result<R, EngError>,
     announce: Option<&SyncSender<Announcement<T>>>,
@@ -44,10 +55,305 @@ pub(crate) fn announce_failure<T, R>(
     }
 }
 
+/// Pure inputs to the shared planned-context calculation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContextBudget {
+    /// Free bytes available before allocating the context cache.
+    pub(crate) free: u64,
+    /// Fixed bytes that must remain reserved (or allocated before the cache).
+    pub(crate) fixed: u64,
+    /// Cache bytes per context position (`0` means cache does not grow with context).
+    pub(crate) per_position: u64,
+    /// Model's maximum supported context (e.g. GGUF `context_length` or `model_max_length`).
+    pub(crate) trained: usize,
+    /// Explicit operator override (`config.context_limit`), if set.
+    pub(crate) requested: Option<usize>,
+    /// Minimum acceptable context.
+    pub(crate) floor: usize,
+    /// Alignment granularity for auto-sized contexts (`1` for exact, `256` for block-aligned).
+    pub(crate) align: usize,
+}
+
+/// Computes the longest context admitted by `budget` (up to `trained`, aligned to `align`), or
+/// validates an explicit `requested` context against available memory and `floor`.
+pub(crate) fn plan_context(family: &str, budget: ContextBudget) -> Result<usize, EngError> {
+    if budget.trained == 0 || budget.align == 0 {
+        return Err(EngError::BadRequest(format!(
+            "{family}: trained context and alignment must be positive"
+        )));
+    }
+    if let Some(wanted) = budget.requested {
+        if wanted == 0 {
+            return Err(EngError::BadRequest(format!(
+                "{family}: requested context length must be at least 1"
+            )));
+        }
+        if wanted > budget.trained {
+            return Err(EngError::BadRequest(format!(
+                "{family}: requested context {wanted} exceeds model maximum {}",
+                budget.trained
+            )));
+        }
+    }
+    let room = budget.free.checked_sub(budget.fixed).ok_or_else(|| {
+        EngError::MemoryPlan(format!(
+            "{family}: weights, scratch and headroom need {} bytes, available memory has {} free",
+            budget.fixed, budget.free
+        ))
+    })?;
+    let raw_affordable = if budget.per_position == 0 {
+        budget.trained
+    } else {
+        usize::try_from(room / budget.per_position)
+            .unwrap_or(usize::MAX)
+            .min(budget.trained)
+    };
+    let affordable = raw_affordable / budget.align * budget.align;
+    let cells = match budget.requested {
+        Some(wanted) if wanted > affordable => {
+            return Err(EngError::MemoryPlan(format!(
+                "{family}: a context of {wanted} positions needs {} bytes of cache, available \
+                 memory has room for {affordable} positions ({} free, {} reserved, {} bytes/pos)",
+                (wanted as u64).saturating_mul(budget.per_position),
+                budget.free,
+                budget.fixed,
+                budget.per_position,
+            )));
+        }
+        Some(wanted) => wanted,
+        None => affordable,
+    };
+    if cells < budget.floor {
+        return Err(EngError::MemoryPlan(format!(
+            "{family}: available memory has room for {affordable} cached positions ({} free, \
+             {} reserved, {} bytes/pos), below the minimum of {}",
+            budget.free, budget.fixed, budget.per_position, budget.floor,
+        )));
+    }
+    Ok(cells)
+}
+
+/// Validates an optional explicit context limit against `1..=cap`, returning `cap` when unset.
+pub(crate) fn bounded_context(
+    family: &str,
+    requested: Option<u32>,
+    cap: u32,
+) -> Result<u32, EngError> {
+    match requested {
+        Some(0) => Err(EngError::BadRequest(format!(
+            "{family}: requested context length must be at least 1"
+        ))),
+        Some(limit) if limit > cap => Err(EngError::BadRequest(format!(
+            "{family}: context limit supports at most {cap} positions, got {limit}"
+        ))),
+        Some(limit) => Ok(limit),
+        None => Ok(cap),
+    }
+}
+
+/// Probes free CUDA device bytes using the served admission policy, returning `None` when no
+/// CUDA device is compiled or available.
+pub(crate) fn probe_card_free() -> Option<u64> {
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    {
+        crate::kernels::cuda::CudaContext::with_admission(
+            &crate::family::project::cuda::served_admission(),
+        )
+        .ok()
+        .and_then(|ctx| ctx.memory_info().ok())
+        .map(|info| info.free as u64)
+    }
+    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Probes available host payload bytes via `HostFacts` on Linux, returning `None` otherwise.
+pub(crate) fn probe_host_free(label: &str, family: &str) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::family::mem::HostFacts::read(label, family)
+            .ok()
+            .map(|facts| facts.payload_spare())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (label, family);
+        None
+    }
+}
+
+/// Geometry of a model whose KV lives in both host F32 state and a compact Int8 device ring.
+#[derive(Clone, Copy)]
+pub(crate) struct DualKvShape {
+    pub(crate) trained: u32,
+    pub(crate) default_ctx: u32,
+    pub(crate) global_visits: u64,
+    pub(crate) total_visits: u64,
+    pub(crate) kv_heads: u64,
+    pub(crate) head_dim: u64,
+    pub(crate) window_bf16_bytes: u64,
+    pub(crate) copies: u64,
+    pub(crate) weight_bytes: u64,
+}
+
+/// Plans served context across optional host and device free-byte readings for a dual-tier KV
+/// model, aligned to 256 positions via [`plan_dual_context`].
+pub(crate) fn plan_dual_kv_context(
+    family: &str,
+    s: DualKvShape,
+    host_free: Option<u64>,
+    card_free: Option<u64>,
+) -> u32 {
+    let host = host_free.map(|free| {
+        let per_kv = s
+            .global_visits
+            .saturating_mul(8)
+            .saturating_mul(s.kv_heads)
+            .saturating_mul(s.head_dim);
+        let win_kv = s.window_bf16_bytes.saturating_mul(2);
+        let fixed = (win_kv + win_kv / 64)
+            .saturating_add(s.total_visits.saturating_mul(256 * 1024))
+            .saturating_mul(s.copies);
+        (free, fixed, (per_kv + per_kv / 64).saturating_mul(s.copies))
+    });
+    let card = card_free.map(|free| {
+        let per_pos = s
+            .global_visits
+            .saturating_mul(2)
+            .saturating_mul(s.kv_heads)
+            .saturating_mul(s.head_dim.saturating_add(4));
+        let headroom = crate::expert_tier::VRAM_HEADROOM_BYTES;
+        let fixed = if s.weight_bytes.saturating_add(headroom) < free {
+            s.weight_bytes.saturating_add(headroom)
+        } else {
+            free / 2
+        };
+        (free, fixed, per_pos)
+    });
+    plan_dual_context(family, s.trained, s.default_ctx, host, card)
+}
+
+/// Plans the served context across optional host and device memory budgets `(free, fixed, per_pos)`
+/// using [`plan_context`] aligned to 256 positions, falling back to `default_ctx.min(trained)`
+/// when neither memory tier is probed or a tier admits less than the floor.
+pub(crate) fn plan_dual_context(
+    family: &str,
+    trained: u32,
+    default_ctx: u32,
+    host: Option<(u64, u64, u64)>,
+    card: Option<(u64, u64, u64)>,
+) -> u32 {
+    let trained_us = trained as usize;
+    let floor = (default_ctx as usize).min(trained_us);
+    let mut best = trained_us;
+    let mut probed = false;
+    for (free, fixed, per_position) in [host, card].into_iter().flatten() {
+        probed = true;
+        let fit = plan_context(
+            family,
+            ContextBudget {
+                free,
+                fixed,
+                per_position,
+                trained: trained_us,
+                requested: None,
+                floor,
+                align: 256,
+            },
+        )
+        .unwrap_or(floor);
+        best = best.min(fit);
+    }
+    let chosen = if probed { best } else { floor };
+    u32::try_from(chosen).unwrap_or(trained)
+}
+
+/// Spawns an engine worker whose `make` closure plans the served context on the worker thread,
+/// announces that `u32` context via the provided callback, and builds `(executor, session)`.
+/// On any startup error or worker panic before the context is announced, joins the worker cleanly
+/// via `Engine::shutdown` and returns the cause.
+pub(crate) fn spawn_planned_engine<E, F>(
+    prefill_chunk: usize,
+    ready_note: ReadyNote,
+    what: &str,
+    make: F,
+) -> Result<(Engine, u32), EngError>
+where
+    E: ExecutorOps + 'static,
+    F: FnOnce(&mut Stages, &mut dyn FnMut(u32)) -> Result<(E, E::Session), EngError>
+        + Send
+        + 'static,
+{
+    let (announce, resolved) = sync_channel::<Announcement<u32>>(1);
+    let engine = spawn_engine_noted(prefill_chunk, ready_note, move |mut stages| {
+        let mut announced = false;
+        let mut send_context = |context: u32| {
+            if !announced {
+                announced = true;
+                let _ = announce.try_send(Ok(context));
+            }
+        };
+        let built = make(&mut stages, &mut send_context);
+        if let Err(ref error) = built
+            && !announced
+        {
+            let _ = announce.try_send(Err(error.describe()));
+        }
+        built
+    })?;
+    let context = match resolved.recv() {
+        Ok(Ok(context)) => context,
+        Ok(Err(cause)) => {
+            let _ = engine.shutdown();
+            return Err(EngError::Checkpoint(format!(
+                "{what} start failed before the model was ready: {cause}"
+            )));
+        }
+        Err(_) => {
+            let report = engine.shutdown();
+            return Err(EngError::Checkpoint(format!(
+                "{what} start failed before the model was ready: {}",
+                report
+                    .failure
+                    .unwrap_or_else(|| "the engine thread ended without a cause".into())
+            )));
+        }
+    };
+    Ok((engine, context))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::family::executor::GenerationState;
+    use crate::tokenizer::DecodeBatch;
     use std::sync::mpsc::sync_channel;
+
+    struct DummyExec;
+    impl ExecutorOps for DummyExec {
+        type Session = ();
+        fn prefill(
+            &mut self,
+            _session: &mut (),
+            _tokens: &[u32],
+            _generation: &mut GenerationState,
+        ) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn decode(
+            &mut self,
+            _session: &mut (),
+            _generation: &mut GenerationState,
+        ) -> Result<DecodeBatch, EngError> {
+            Ok(DecodeBatch {
+                tokens: Vec::new(),
+                finish: None,
+                top2_margin: None,
+            })
+        }
+    }
 
     #[test]
     fn the_start_takes_what_the_engine_thread_announced() {
@@ -100,5 +406,138 @@ mod tests {
         assert!(matches!(receiver.try_recv(), Ok(Err(_))));
         assert!(receiver.try_recv().is_err());
         announce_failure::<u32, ()>(&failed, None);
+    }
+
+    #[test]
+    fn plan_context_sizes_aligns_and_refuses_cleanly() {
+        let base = ContextBudget {
+            free: 10_000,
+            fixed: 2_000,
+            per_position: 10,
+            trained: 1_024,
+            requested: None,
+            floor: 256,
+            align: 256,
+        };
+        // 8000 / 10 = 800 -> aligned down to 768.
+        assert_eq!(plan_context("test", base).unwrap(), 768);
+        // Exact alignment (align = 1) keeps all 800.
+        assert_eq!(
+            plan_context("test", ContextBudget { align: 1, ..base }).unwrap(),
+            800
+        );
+        // Clamped to trained when memory exceeds trained.
+        assert_eq!(
+            plan_context(
+                "test",
+                ContextBudget {
+                    free: 1_000_000,
+                    ..base
+                }
+            )
+            .unwrap(),
+            1_024
+        );
+        // Explicit request within affordable succeeds; above affordable refuses MemoryPlan.
+        assert_eq!(
+            plan_context(
+                "test",
+                ContextBudget {
+                    requested: Some(512),
+                    ..base
+                }
+            )
+            .unwrap(),
+            512
+        );
+        assert!(matches!(
+            plan_context(
+                "test",
+                ContextBudget {
+                    requested: Some(800),
+                    ..base
+                }
+            ),
+            Err(EngError::MemoryPlan(_))
+        ));
+        // Above trained or zero is BadRequest.
+        assert!(matches!(
+            plan_context(
+                "test",
+                ContextBudget {
+                    requested: Some(0),
+                    ..base
+                }
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            plan_context(
+                "test",
+                ContextBudget {
+                    requested: Some(2_048),
+                    ..base
+                }
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+        // Insufficient free memory or below floor refuses MemoryPlan.
+        assert!(matches!(
+            plan_context(
+                "test",
+                ContextBudget {
+                    free: 1_000,
+                    ..base
+                }
+            ),
+            Err(EngError::MemoryPlan(_))
+        ));
+        assert!(matches!(
+            plan_context(
+                "test",
+                ContextBudget {
+                    free: 3_000,
+                    ..base
+                }
+            ),
+            Err(EngError::MemoryPlan(_))
+        ));
+        // Zero per_position fits up to trained whenever free >= fixed.
+        assert_eq!(
+            plan_context(
+                "test",
+                ContextBudget {
+                    per_position: 0,
+                    ..base
+                }
+            )
+            .unwrap(),
+            1_024
+        );
+    }
+
+    #[test]
+    fn spawn_planned_engine_announces_and_cleans_up_on_error_or_panic() {
+        let (engine, ctx) = spawn_planned_engine(16, None, "dummy", |_stages, announce| {
+            announce(4_096);
+            Ok((DummyExec, ()))
+        })
+        .expect("happy path");
+        assert_eq!(ctx, 4_096);
+        let _ = engine.shutdown();
+
+        let err = spawn_planned_engine::<DummyExec, _>(16, None, "dummy", |_stages, _announce| {
+            Err(EngError::MemoryPlan("no room".into()))
+        })
+        .err()
+        .expect("early error");
+        assert!(err.describe().contains("no room"), "{err:?}");
+
+        let err = spawn_planned_engine::<DummyExec, _>(16, None, "dummy", |_stages, _announce| {
+            panic!("boom before announce");
+        })
+        .err()
+        .expect("panic before announce");
+        assert!(err.describe().contains("dummy start failed"), "{err:?}");
     }
 }

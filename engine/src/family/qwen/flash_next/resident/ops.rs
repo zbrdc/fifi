@@ -297,11 +297,16 @@ mod tests {
             &[0.125],
             "qsa scale",
         );
+        let blocks = (MAX_POSITIONS / 4) as usize;
         let ids = values(&mut kernels, &consts.block_ids).unwrap();
-        assert_eq!(ids.len(), 8192, "block id count");
-        assert_eq!((ids[0], ids[1], ids[8191]), (0.0, 1.0, 8191.0), "block ids");
+        assert_eq!(ids.len(), blocks, "block id count");
+        assert_eq!(
+            (ids[0], ids[1], ids[blocks - 1]),
+            (0.0, 1.0, (blocks - 1) as f32),
+            "block ids"
+        );
         let keep = values(&mut kernels, &consts.rank_keep).unwrap();
-        assert_eq!(keep.len(), 8192, "rank keep count");
+        assert_eq!(keep.len(), blocks, "rank keep count");
         assert_eq!(&keep[..4], &[0.0; 4][..], "ranks that attend");
         assert_eq!(keep[4], MASK_OFF, "first rank that does not attend");
     }

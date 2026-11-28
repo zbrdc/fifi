@@ -16,10 +16,11 @@ use std::path::Path;
 pub(crate) const FAMILY: &str = QWEN3_8_FLASH_NEXT.name;
 
 /// The most tokens of prompt plus completion that the server accepts for this family
-/// (`qsa::MAX_POSITIONS` of the resident decoder). `start.rs` compares it with
-/// `FlashExecutor::context_limit` when the engine thread opens the executor, so a changed
-/// decoder limit stops the load instead of misleading the 409 check.
-pub(crate) const CONTEXT_LIMIT: u32 = 32_768;
+/// (`qsa::MAX_POSITIONS` of the resident decoder, matching the model's 262,144 trained positions
+/// and `settings::MAX_CUDA_CONTEXT`). `start.rs` compares it with `FlashExecutor::context_limit`
+/// when the engine thread opens the executor, so a changed decoder limit stops the load instead of
+/// misleading the 409 check.
+pub(crate) const CONTEXT_LIMIT: u32 = 262_144;
 
 pub(crate) struct StartedEngine {
     /// The engine thread. The caller stops it with `Engine::shutdown`.
@@ -204,7 +205,7 @@ mod tests {
     #[test]
     fn the_family_name_and_the_context_limit_are_the_documented_values() {
         assert_eq!(FAMILY, "qwen3_8_flash_next");
-        assert_eq!(CONTEXT_LIMIT, 32_768);
+        assert_eq!(CONTEXT_LIMIT, 262_144);
     }
 
     #[test]

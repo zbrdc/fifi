@@ -106,10 +106,6 @@ const MIN_CONTEXT: usize = 2048;
 /// The model's trained context.
 const MAX_CONTEXT: usize = 262_144;
 
-fn plan_error(message: String) -> EngError {
-    EngError::MemoryPlan(format!("raon1: {message}"))
-}
-
 /// The recipe entry of layer `layer`.
 fn layer_recipe(spec: Raon1Spec, hy: &Hyper, layer: usize) -> Layer {
     let latent = spec.mla_layers.contains(&layer);
@@ -312,34 +308,18 @@ impl Raon1Device {
         let fixed =
             tensors + mla_factor_bytes + scratch_bytes + state_bytes(spec)? + DEVICE.raon_headroom;
         let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
-        let room = free.checked_sub(fixed).ok_or_else(|| {
-            plan_error(format!(
-                "the weights and scratch need {fixed} bytes with the headroom, the device has \
-                 {free} free"
-            ))
-        })?;
-        let affordable = usize::try_from(room / KV_BYTES_PER_POSITION)
-            .unwrap_or(usize::MAX)
-            .min(MAX_CONTEXT)
-            / 256
-            * 256;
-        let cells = match context_limit {
-            Some(wanted) if wanted > affordable => {
-                return Err(plan_error(format!(
-                    "a context of {wanted} tokens needs {} bytes of cache, the device has room \
-                     for {affordable} tokens",
-                    wanted as u64 * KV_BYTES_PER_POSITION
-                )));
-            }
-            Some(wanted) => wanted,
-            None => affordable,
-        };
-        if cells < MIN_CONTEXT {
-            return Err(plan_error(format!(
-                "the device has room for {affordable} tokens of context after the weights, below \
-                 the minimum of {MIN_CONTEXT}"
-            )));
-        }
+        let cells = crate::family::engine_announce::plan_context(
+            "raon1",
+            crate::family::engine_announce::ContextBudget {
+                free,
+                fixed,
+                per_position: KV_BYTES_PER_POSITION,
+                trained: MAX_CONTEXT,
+                requested: context_limit,
+                floor: MIN_CONTEXT,
+                align: 256,
+            },
+        )?;
         announce(cells);
         let reserve = Reserve {
             kv_cache: cells as u64 * KV_BYTES_PER_POSITION,

@@ -9,10 +9,30 @@
 //! `keep` or `put_back` leave device state intact and do not latch failure.
 
 use crate::EngError;
+use crate::family::executor::SerialDecode;
 use crate::family::sampler::Sampler;
-use crate::family::session::{Kept, TokenStepper, sample_logits};
+use crate::family::session::{DecodeSession, Kept, TokenStepper, sample_logits};
 use crate::family::step::tail::{can_shortlist_sample, read_logits_row, sample_shortlist};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
+
+/// Builds the shared [`SerialDecode`] executor with prompt reuse and its initial [`DecodeSession`]
+/// over a [`DeviceStepper`].
+pub(crate) fn serial_reuse<D: DeviceStep>(
+    stepper: DeviceStepper<D>,
+    eos: Vec<u32>,
+    vocab: usize,
+    context: usize,
+    chunk: usize,
+) -> (SerialDecode<DeviceStepper<D>>, DecodeSession) {
+    let budget =
+        crate::family::mem::host_store_budget(crate::family::mem::process_resident_bytes());
+    let executor = SerialDecode::new(stepper, eos, vocab, context).with_reuse(
+        chunk,
+        budget,
+        crate::family::step::keep::admit,
+    );
+    (executor, DecodeSession::default())
+}
 
 /// Device buffers of a single-token step for logits readback and host-equal shortlist sampling.
 pub(crate) struct ShortlistIo<'a> {

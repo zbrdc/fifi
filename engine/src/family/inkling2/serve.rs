@@ -11,6 +11,10 @@ use super::{
 use crate::{
     EngError,
     family::{
+        engine_announce::{
+            DualKvShape, plan_dual_kv_context, probe_card_free, probe_host_free,
+            spawn_planned_engine,
+        },
         executor::{ExecutorOps, GenerationState},
         sampler::Sampler,
         session::{
@@ -19,7 +23,7 @@ use crate::{
         },
         speculate::{driver::Speculator, dspark::DsparkDrafter},
     },
-    sched::worker::{Engine, ReadyNote, spawn_engine_noted},
+    sched::worker::{Engine, ReadyNote},
     tokenizer::{DecodeBatch, TokenizerBundle},
     weights::dspark_gguf::DsparkGguf,
 };
@@ -30,104 +34,109 @@ pub(crate) fn start_engine(
     tokenizer_dir: &Path,
     settings: TextSettings,
     ready_note: ReadyNote,
-) -> Result<(Engine, TokenizerBundle), EngError> {
+) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     let bundle = crate::tokenizer::inkling2::load(tokenizer_dir)?;
     let vocab_size = bundle.vocab_size();
     let eos = bundle.eos_token_ids().to_vec();
     let model_dir = model_dir.to_path_buf();
     let requested_rows = prefill_rows(backend)?;
     // Leave cancellation and prefix boundaries with the shared worker.
-    let engine = spawn_engine_noted(1, ready_note, move |stages| {
-        stages.begin("weights");
-        let mut forward = CpuForward::open(&model_dir, settings.context as usize)?;
-        let mut settings = settings;
-        let draft_workspace = settings
-            .draft
-            .as_ref()
-            .map_or(0, |draft| draft.workspace_bytes);
-        if let Some(draft) = &mut settings.draft {
-            if draft.width != forward.hidden() || draft.vocab != vocab_size as usize {
-                return Err(super::bad(
-                    "draft hidden width or vocabulary differs from the target",
-                ));
+    let (engine, context_limit) = spawn_planned_engine(
+        1,
+        ready_note,
+        "Inkling",
+        move |stages, announce| {
+            stages.begin("weights");
+            let context = settings.resolve_context(&model_dir, backend)?;
+            let mut draft = super::configured_draft(context as usize)?;
+            let mut forward = CpuForward::open(&model_dir, context as usize)?;
+            let draft_workspace = draft.as_ref().map_or(0, |draft| draft.workspace_bytes);
+            if let Some(draft) = &mut draft {
+                if draft.width != forward.hidden() || draft.vocab != vocab_size as usize {
+                    return Err(super::bad(
+                        "draft hidden width or vocabulary differs from the target",
+                    ));
+                }
+                if draft.cuda && backend != TextBackend::Cuda {
+                    return Err(super::bad("CUDA DSpark requires a CUDA Inkling target"));
+                }
+                forward.prepare_draft(std::mem::take(&mut draft.taps), draft.max_drafts)?;
             }
-            if draft.cuda && backend != TextBackend::Cuda {
-                return Err(super::bad("CUDA DSpark requires a CUDA Inkling target"));
+            let grouped_draft_prefill_requested = backend == TextBackend::Cuda
+                && forward.draft_window_enabled()
+                && std::env::var("FIFI_INKLING_DSPARK_GROUPED_PREFILL").as_deref() == Ok("1");
+            let planning_rows =
+                if forward.draft_window_enabled() && !grouped_draft_prefill_requested {
+                    1
+                } else {
+                    requested_rows
+                };
+            let grouped_verify_requested = backend == TextBackend::Cuda
+                && forward.draft_window_enabled()
+                && Switch::GroupedVerify.on();
+            let plan = settings.host_prefill_plan(
+                &forward,
+                context,
+                planning_rows,
+                draft_workspace,
+                grouped_verify_requested,
+            )?;
+            let prefix = PrefixStore::with_limits(settings.prefix_limits());
+            forward.validate_tokenizer(vocab_size, &eos)?;
+            let mut forward = match backend {
+                TextBackend::Cpu => forward,
+                TextBackend::Cuda => {
+                    stages.begin("CUDA projections");
+                    cuda_forward(forward, plan.host_reserve)?
+                }
+            };
+            let speculator = draft
+                .take()
+                .map(|draft| start_draft(draft, &mut forward))
+                .transpose()?;
+            if grouped_verify_requested {
+                let enabled = plan.grouped_verify && enable_grouped_verify(&mut forward);
+                eprintln!(
+                    "Inkling CUDA grouped verify {}",
+                    serde_json::json!({"enabled": enabled, "host_workspace_admitted": plan.grouped_verify})
+                );
             }
-            forward.prepare_draft(std::mem::take(&mut draft.taps), draft.max_drafts)?;
-        }
-        let grouped_draft_prefill_requested = backend == TextBackend::Cuda
-            && forward.draft_window_enabled()
-            && std::env::var("FIFI_INKLING_DSPARK_GROUPED_PREFILL").as_deref() == Ok("1");
-        let planning_rows = if forward.draft_window_enabled() && !grouped_draft_prefill_requested {
-            1
-        } else {
-            requested_rows
-        };
-        let grouped_verify_requested = backend == TextBackend::Cuda
-            && forward.draft_window_enabled()
-            && Switch::GroupedVerify.on();
-        let plan = settings.host_prefill_plan(
-            &forward,
-            planning_rows,
-            draft_workspace,
-            grouped_verify_requested,
-        )?;
-        let prefix = PrefixStore::with_limits(settings.prefix_limits());
-        forward.validate_tokenizer(vocab_size, &eos)?;
-        let mut forward = match backend {
-            TextBackend::Cpu => forward,
-            TextBackend::Cuda => {
-                stages.begin("CUDA projections");
-                cuda_forward(forward, plan.host_reserve)?
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            if grouped_draft_prefill_requested && plan.prefill_rows > 1 {
+                forward.enable_grouped_draft_prefill();
             }
-        };
-        let speculator = settings
-            .draft
-            .take()
-            .map(|draft| start_draft(draft, &mut forward))
-            .transpose()?;
-        if grouped_verify_requested {
-            let enabled = plan.grouped_verify && enable_grouped_verify(&mut forward);
-            eprintln!(
-                "Inkling CUDA grouped verify {}",
-                serde_json::json!({"enabled": enabled, "host_workspace_admitted": plan.grouped_verify})
-            );
-        }
-        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if grouped_draft_prefill_requested && plan.prefill_rows > 1 {
-            forward.enable_grouped_draft_prefill();
-        }
-        let prefill_rows = if supports_grouped_prefill(&forward) {
-            plan.prefill_rows
-        } else {
-            1
-        };
-        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        forward.plan_prompt_chunk(prefill_rows);
-        if requested_rows > 1 {
-            eprintln!(
-                "Inkling CUDA prefill rows {}",
-                serde_json::json!({
-                    "requested": requested_rows,
-                    "admitted": prefill_rows,
-                    "context": settings.context,
-                    "host_reserve_bytes": plan.host_reserve,
-                })
-            );
-        }
-        Ok((
-            TextExecutor {
-                forward,
-                eos,
-                prefix,
-                prefill_rows,
-                speculator,
-            },
-            DecodeSession::default(),
-        ))
-    })?;
-    Ok((engine, bundle))
+            let prefill_rows = if supports_grouped_prefill(&forward) {
+                plan.prefill_rows
+            } else {
+                1
+            };
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            forward.plan_prompt_chunk(prefill_rows);
+            if requested_rows > 1 {
+                eprintln!(
+                    "Inkling CUDA prefill rows {}",
+                    serde_json::json!({
+                        "requested": requested_rows,
+                        "admitted": prefill_rows,
+                        "context": context,
+                        "host_reserve_bytes": plan.host_reserve,
+                    })
+                );
+            }
+            announce(context);
+            Ok((
+                TextExecutor {
+                    forward,
+                    eos,
+                    prefix,
+                    prefill_rows,
+                    speculator,
+                },
+                DecodeSession::default(),
+            ))
+        },
+    )?;
+    Ok((engine, bundle, context_limit))
 }
 
 fn start_draft(
@@ -283,9 +292,11 @@ impl TokenStepper for CpuForward {
 }
 
 pub(crate) struct TextSettings {
-    pub(crate) context: u32,
+    /// Explicit context override (`config.context_limit` or `FIFI_INKLING_CONTEXT_TOKENS`).
+    /// `None` plans from the model maximum and available memory on CUDA (or `DEFAULT_TEXT_CONTEXT`
+    /// on the CPU reference backend).
+    pub(crate) context: Option<u32>,
     pub(crate) prefix_reuse: bool,
-    pub(crate) draft: Option<InklingDraft>,
 }
 
 pub(crate) struct InklingDraft {
@@ -310,34 +321,54 @@ struct HostPrefillPlan {
     grouped_verify: bool,
 }
 
-impl HostPrefillPlan {
-    fn serial(host_reserve: u64) -> Self {
-        Self {
-            prefill_rows: 1,
-            host_reserve,
-            grouped_verify: false,
-        }
-    }
-}
-
 impl TextSettings {
     fn prefix_limits(&self) -> StoreLimits {
-        if self.prefix_reuse {
-            StoreLimits {
-                roots: 1,
-                entries: 2,
-            }
-        } else {
-            StoreLimits {
-                roots: 0,
-                entries: 0,
-            }
+        let on = usize::from(self.prefix_reuse);
+        StoreLimits {
+            roots: on,
+            entries: on * 2,
         }
+    }
+
+    fn resolve_context(&self, model_dir: &Path, backend: TextBackend) -> Result<u32, EngError> {
+        let (spec, weight_bytes) = CpuForward::inspect_spec(model_dir)?;
+        if let Some(explicit) = self.context {
+            return spec.kv_plan(explicit).map(|_| explicit);
+        }
+        if backend != TextBackend::Cuda {
+            return Ok(super::DEFAULT_TEXT_CONTEXT.min(spec.model_max_length));
+        }
+        let limits = self.prefix_limits();
+        let visits = spec.visits();
+        let global_visits = visits
+            .iter()
+            .filter(|v| v.attention == super::Attention::Global)
+            .count() as u64;
+        let window_bf16_bytes = spec
+            .kv_plan(spec.sliding_window_size.min(spec.model_max_length))
+            .map_or(0, |p| p.windowed_bytes);
+        Ok(plan_dual_kv_context(
+            super::FAMILY,
+            DualKvShape {
+                trained: spec.model_max_length,
+                default_ctx: super::DEFAULT_TEXT_CONTEXT,
+                global_visits,
+                total_visits: visits.len() as u64,
+                kv_heads: spec.num_key_value_heads,
+                head_dim: spec.head_dim,
+                window_bf16_bytes,
+                copies: (1 + limits.roots + limits.entries) as u64,
+                weight_bytes,
+            },
+            probe_host_free("Inkling text state", "Inkling"),
+            probe_card_free(),
+        ))
     }
 
     fn host_prefill_plan(
         &self,
         forward: &CpuForward,
+        context: u32,
         requested_rows: usize,
         draft_workspace: u64,
         grouped_verify_requested: bool,
@@ -354,12 +385,16 @@ impl TextSettings {
         let host_reserve = state_bytes
             .checked_add(window_bytes)
             .ok_or_else(|| EngError::MemoryPlan("Inkling host state size overflows".into()))?;
-        let plan = HostPrefillPlan::serial(host_reserve);
+        let plan = HostPrefillPlan {
+            prefill_rows: 1,
+            host_reserve,
+            grouped_verify: false,
+        };
         #[cfg(target_os = "linux")]
         {
             const LABEL: &str = "Inkling text state";
             let state_needs_admission =
-                self.context > UNPLANNED_TEXT_CONTEXT || self.prefix_reuse || window_bytes != 0;
+                context > UNPLANNED_TEXT_CONTEXT || self.prefix_reuse || window_bytes != 0;
             if state_needs_admission || requested_rows > 1 {
                 let admission = match crate::family::mem::HostFacts::read(LABEL, "Inkling") {
                     Ok(admission) => admission,
@@ -596,7 +631,40 @@ impl ExecutorOps for TextExecutor {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_grouped_verify, fit_prefill};
+    use super::{DualKvShape, fit_grouped_verify, fit_prefill, plan_dual_kv_context};
+
+    #[test]
+    fn planned_inkling_context_respects_host_and_card_budgets() {
+        let shape = DualKvShape {
+            trained: 262_144,
+            default_ctx: 8_192,
+            global_visits: 3,
+            total_visits: 6,
+            kv_heads: 2,
+            head_dim: 64,
+            window_bf16_bytes: 512 * 3 * 4 * 2 * 64,
+            copies: 1,
+            weight_bytes: 1 << 30,
+        };
+        assert_eq!(
+            plan_dual_kv_context("inkling2_loop", shape, None, None),
+            8_192
+        );
+        assert_eq!(
+            plan_dual_kv_context("inkling2_loop", shape, Some(64 << 30), Some(24 << 30)),
+            262_144
+        );
+        let tight = plan_dual_kv_context(
+            "inkling2_loop",
+            shape,
+            Some(64 << 30),
+            Some((1 << 30) + crate::expert_tier::VRAM_HEADROOM_BYTES + (20 << 20)),
+        );
+        assert!(
+            tight >= 8_192 && tight < 262_144 && tight % 256 == 0,
+            "{tight}"
+        );
+    }
 
     #[test]
     fn grouped_prefill_fits_requested_width_and_context() {

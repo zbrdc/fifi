@@ -1775,7 +1775,7 @@ mod tests {
         );
         assert_eq!(executor.prefill_chunk(), None);
         // Independent fixture sizes: one QSA layer, two KV planes of 64 and an index of 32 F32s.
-        let state = 14_336 + 640 * 32_768;
+        let state = 14_336 + 640 * u64::from(MAX_POSITIONS);
         let held = executor.decoder.weights.byte_len().unwrap() + executor.decoder.pool_bytes();
         let reserve = state + 1024 + (1 << 30);
         let four = executor.prefill_cost().unwrap().workspace(4).unwrap();

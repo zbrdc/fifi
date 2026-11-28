@@ -245,40 +245,38 @@ impl<'a> LoopStep<'a> {
         Ok(counted(2)? - counted(1)?)
     }
 
-    /// The executor with the deepest cache the device admits, up to `wanted` positions. It opens
-    /// the step once with a cache of one position, so that everything else the step holds is
-    /// allocated, reads the free memory, and gives the cache what is left after `keep_free`.
-    /// A model's trained context is `wanted`; the device decides how much of it is served.
+    /// The executor with the deepest cache the device admits, up to `trained` (or an explicit
+    /// `requested` limit). It opens the step once with a cache of one position, so that everything
+    /// else the step holds is allocated, reads the free memory, and plans the cache through the
+    /// shared [`crate::family::engine_announce::plan_context`].
     pub(crate) fn open_planned(
         ctx: Rc<CudaContext>,
         weights: &'a CudaWeights,
         model: &Model,
         routing: Routing,
-        wanted: usize,
+        trained: usize,
+        requested: Option<usize>,
         keep_free: u64,
     ) -> Result<Self, EngError> {
-        if wanted == 0 {
-            return Err(EngError::BadRequest(format!(
-                "{}: requested context length must be at least 1",
-                model.family
-            )));
-        }
+        use crate::family::engine_announce::{ContextBudget, plan_context};
+
         let per_position = Self::bytes_per_position(model)?;
         let probe = Self::open_model(Rc::clone(&ctx), weights, model, routing, 1)?;
         let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
         drop(probe);
-        let affordable = free
-            .saturating_sub(keep_free)
-            .checked_div(per_position)
-            .unwrap_or(if free >= keep_free { u64::MAX } else { 0 });
-        let floor = wanted.min(prefill::PREFILL_ROWS);
-        let rows = wanted.min(usize::try_from(affordable).unwrap_or(usize::MAX));
-        if rows < floor {
-            return Err(EngError::MemoryPlan(format!(
-                "{}: the device has {free} bytes free after the step's scratch; with {keep_free} kept free that is {affordable} cached positions of {per_position} bytes, fewer than the minimum {floor}",
-                model.family
-            )));
-        }
+        let floor = requested.unwrap_or(trained).min(prefill::PREFILL_ROWS);
+        let rows = plan_context(
+            model.family,
+            ContextBudget {
+                free,
+                fixed: keep_free,
+                per_position,
+                trained,
+                requested,
+                floor,
+                align: 1,
+            },
+        )?;
         Self::open_model(ctx, weights, model, routing, rows)
     }
 

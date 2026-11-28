@@ -44,10 +44,10 @@ use crate::{
     tensor::ExecutionTensor,
 };
 
-/// The largest context of the resident QSA path: 32,768 positions, the size that the memory plan
-/// covers. A step at this position or beyond returns `ContextLimit`. The load-time block constants
-/// cover exactly this many positions.
-pub(super) const MAX_POSITIONS: u32 = 32_768;
+/// The largest context of the resident QSA path: 262,144 positions, matching the model's trained
+/// context and `settings::MAX_CUDA_CONTEXT`. A step at this position or beyond returns
+/// `ContextLimit`. The load-time block constants cover this many positions.
+pub(super) const MAX_POSITIONS: u32 = 262_144;
 
 pub(super) fn capacity(visible: u32) -> u32 {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -780,7 +780,8 @@ fn start_sensenova(
     _prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    let started = sensenova::serve::start_engine(&config.model_dir, ready_note)?;
+    let started =
+        sensenova::serve::start_engine(&config.model_dir, config.context_limit, ready_note)?;
     Ok(StartedEngine {
         engine: started.engine,
         bundle: Arc::new(started.bundle),
@@ -831,15 +832,14 @@ fn start_inkling2(
         .ok_or_else(|| EngError::BadRequest(inkling2::enable_text_backend()))?;
     #[cfg(target_pointer_width = "64")]
     {
-        let context_limit = inkling2::text_context()?;
-        let (engine, bundle) = inkling2::start_engine(
+        let context = config.context_limit.or(inkling2::env_text_context()?);
+        let (engine, bundle, context_limit) = inkling2::start_engine(
             backend,
             &config.model_dir,
             &config.tokenizer_dir,
             inkling2::TextSettings {
-                context: context_limit,
+                context,
                 prefix_reuse,
-                draft: inkling2::configured_draft(context_limit as usize)?,
             },
             ready_note,
         )?;

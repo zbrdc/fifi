@@ -226,6 +226,17 @@ impl Role {
 }
 
 impl CpuForward {
+    /// Reads the model specification (and GGUF file length, when present) without allocating KV.
+    pub(super) fn inspect_spec(directory: &Path) -> Result<(TextSpec, u64), EngError> {
+        if let Some(path) = gguf_path(directory)? {
+            let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            return Ok((GgufPlan::open(&path)?.spec, file_bytes));
+        }
+        let bytes = fs::read(directory.join("config.json"))
+            .map_err(|error| bad(format!("read text configuration: {error}")))?;
+        Ok((TextSpec::from_config(&bytes)?, 0))
+    }
+
     pub(super) fn open(directory: &Path, context: usize) -> Result<Self, EngError> {
         let (spec, config, weights) = if let Some(path) = gguf_path(directory)? {
             let plan = GgufPlan::open(&path)?;

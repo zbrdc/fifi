@@ -1431,8 +1431,16 @@ fn the_planned_step_takes_the_context_the_device_admits() {
     let keep_free = DEVICE.runtime_overhead_floor;
     let per_position = LoopStep::bytes_per_position(&model).unwrap();
     let before = ctx.memory_info().unwrap().free as u64;
-    let mut card =
-        LoopStep::open_planned(ctx.clone(), &loaded, &model, routing, wanted, keep_free).unwrap();
+    let mut card = LoopStep::open_planned(
+        ctx.clone(),
+        &loaded,
+        &model,
+        routing,
+        wanted,
+        None,
+        keep_free,
+    )
+    .unwrap();
     let rows = card.cache_rows();
     let after = ctx.memory_info().unwrap().free as u64;
     eprintln!(

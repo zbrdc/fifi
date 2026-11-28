@@ -58,15 +58,20 @@ const CUDA_REFERENCE_ENV: &str = "FIFI_INKLING_CUDA_REFERENCE";
 /// implementation takes.
 pub(crate) const DEFAULT_TEXT_CONTEXT: u32 = 8192;
 
-pub(crate) fn text_context() -> Result<u32, EngError> {
+pub(crate) fn env_text_context() -> Result<Option<u32>, EngError> {
     const NAME: &str = "FIFI_INKLING_CONTEXT_TOKENS";
     let Some(raw) = std::env::var_os(NAME) else {
-        return Ok(DEFAULT_TEXT_CONTEXT);
+        return Ok(None);
     };
     raw.to_str()
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&n| n > 0)
+        .map(Some)
         .ok_or_else(|| bad(format!("{NAME} must be a positive token count")))
+}
+
+pub(crate) fn text_context() -> Result<u32, EngError> {
+    Ok(env_text_context()?.unwrap_or(DEFAULT_TEXT_CONTEXT))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

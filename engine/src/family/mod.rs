@@ -10,7 +10,6 @@ pub(crate) mod pooled_sessions;
     reason = "report and cache-form helpers that the CUDA step reaches only under test or tracing"
 )]
 pub(crate) mod decode_step;
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) mod engine_announce;
 #[allow(
     dead_code,
