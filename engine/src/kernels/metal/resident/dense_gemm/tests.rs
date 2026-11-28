@@ -107,6 +107,19 @@ fn assert_inputs_unchanged(c: &Case, w: &Padded, x: &Padded) {
 }
 
 #[test]
+fn default_tiling_is_one_weight_row_a_group() {
+    for m in [2usize, 4, 8, 9, 16] {
+        for rows in [64usize, 1024, 2304, 3072, 200_058] {
+            assert_eq!(
+                Tiling::for_rows(m, rows),
+                Tiling::Rows1,
+                "m={m} rows={rows}: expected Rows1"
+            );
+        }
+    }
+}
+
+#[test]
 fn every_row_has_the_bits_of_the_one_row_product() {
     let rig = Rig::new();
     let mut rng = Rng::new(0x6E_E8_03_01);

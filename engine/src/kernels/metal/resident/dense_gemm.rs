@@ -44,7 +44,9 @@ const _: () = assert!(TILE_BYTES <= 1 << 14);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tiling {
     Rows1,
+    #[cfg(test)]
     Rows2,
+    #[cfg(test)]
     Rows4,
 }
 
@@ -52,22 +54,22 @@ impl Tiling {
     #[cfg(test)]
     const ALL: [Self; 3] = [Self::Rows1, Self::Rows2, Self::Rows4];
 
-    /// The tiling the device's timing test chose (M4 Max, 2026-11-28, the run of
-    /// `dense_gemm_is_timed`): one weight row a group at four rows and under, and at more
-    /// rows over a weight under 3072 rows; two a group at sixteen rows over 3072 rows and
-    /// more, 4 to 7 per cent under one there.
-    const fn for_rows(m: usize, rows: usize) -> Self {
-        if m > 8 && rows >= 3072 {
-            Self::Rows2
-        } else {
-            Self::Rows1
-        }
+    /// The tiling the device's timing test chose on the written-out form (M4 Max,
+    /// 2026-11-28, `dense_gemm_is_timed`): one weight row a group everywhere. At sixteen
+    /// rows it is the fastest on every shape of the battery (191 vs 230 us on 3072x2304,
+    /// 192 vs 253 us on 2304x3072, 40 vs 51 us on 1024x2304, 5955 vs 6752 us on the
+    /// 200058x2304 head, 10078 us at four); at four rows the tilings stay within 11 per
+    /// cent and `Rows1` wins on two of three shapes.
+    const fn for_rows(_m: usize, _rows: usize) -> Self {
+        Self::Rows1
     }
 
     const fn rows(self) -> usize {
         match self {
             Self::Rows1 => 1,
+            #[cfg(test)]
             Self::Rows2 => 2,
+            #[cfg(test)]
             Self::Rows4 => 4,
         }
     }
