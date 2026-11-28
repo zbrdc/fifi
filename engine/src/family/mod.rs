@@ -92,6 +92,16 @@ pub(crate) mod slot_request;
 pub(crate) mod step;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod step_dims;
+#[allow(
+    dead_code,
+    reason = "shared multi-sequence step session pool compiled and tested on host builds; family executors adopt it incrementally"
+)]
+pub(crate) mod step_sessions;
+#[allow(
+    dead_code,
+    reason = "shared YaRN RoPE validation and scaling policy compiled and tested on host builds; family loaders adopt it incrementally"
+)]
+pub(crate) mod yarn_policy;
 // The memory facts and the numbers every host plan shares. The host reader inside is compiled
 // where it has a caller: every Linux build (the admission fits need the cgroup-aware probe)
 // and the test build.

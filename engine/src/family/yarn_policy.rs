@@ -1,0 +1,1179 @@
+//! Shared YaRN rotary position embedding (RoPE) metadata validation and scaling policy.
+//!
+//! Reads rotary and scaling metadata from any [`GgufHeader`] in an architecture-agnostic way
+//! (`<arch>.rope.*`, `<arch>.context_length`) and rejects unsupported scaling schemes, unexpected
+//! frequency-override tensors, or out-of-range parameters loudly at load time.
+//!
+//! All wavelength, correction-boundary, ramp, inverse-frequency, and attention-temperature
+//! calculations execute in `f64` so host verification and device table generation agree to
+//! machine precision.
+
+use std::f64::consts::TAU;
+
+use crate::{
+    EngError,
+    weights::{GgufHeader, MetaValue},
+};
+
+/// Standard RoPE base frequency used when a GGUF header omits `<arch>.rope.freq_base`.
+pub(crate) const DEFAULT_ROPE_FREQ_BASE: f64 = 10_000.0;
+
+/// Default YaRN fast-rotation wavelength threshold (`beta_fast`).
+pub(crate) const DEFAULT_YARN_BETA_FAST: f64 = 32.0;
+
+/// Default YaRN slow-rotation wavelength threshold (`beta_slow`).
+pub(crate) const DEFAULT_YARN_BETA_SLOW: f64 = 1.0;
+
+/// Default YaRN multiplicative attention temperature scale factor (`attn_factor`).
+pub(crate) const DEFAULT_YARN_ATTN_FACTOR: f64 = 1.0;
+
+/// Minimum denominator clamp applied to `(high - low)` in the YaRN linear ramp to avoid
+/// division by zero when correction boundaries coincide.
+const MIN_RAMP_SPAN: f64 = 0.001;
+
+/// Supported RoPE scaling modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RopeScalingKind {
+    /// Standard unscaled RoPE (`base^(-2i/d)`, `mscale = 1.0`).
+    None,
+    /// YaRN NTK-by-parts frequency ramp with attention temperature scaling.
+    Yarn,
+}
+
+/// Optional caller-supplied YaRN scaling override extending context beyond the checkpoint's
+/// trained window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RopeScaleOverride {
+    /// Context extension scale factor (must be finite and `>= 1.0`).
+    pub(crate) factor: f64,
+    /// Optional trained context length override (must be `>= 1` when set; falls back to header).
+    pub(crate) orig_context_len: Option<usize>,
+    /// Optional fast-rotation threshold (`beta_fast`; defaults to header value or `32.0`).
+    pub(crate) beta_fast: Option<f64>,
+    /// Optional slow-rotation threshold (`beta_slow`; defaults to header value or `1.0`).
+    pub(crate) beta_slow: Option<f64>,
+    /// Optional multiplicative attention-temperature factor (defaults to header value or `1.0`).
+    pub(crate) attn_factor: Option<f64>,
+}
+
+impl RopeScaleOverride {
+    /// Builds a YaRN override with an explicit scale factor and standard defaults for the
+    /// remaining parameters.
+    pub(crate) const fn with_factor(factor: f64) -> Self {
+        Self {
+            factor,
+            orig_context_len: None,
+            beta_fast: None,
+            beta_slow: None,
+            attn_factor: None,
+        }
+    }
+}
+
+/// Explicit summary of active RoPE scaling parameters for run reports and scorecards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct YarnReport {
+    /// Whether YaRN frequency scaling is actively extending context (`factor > 1.0`).
+    pub(crate) scaled: bool,
+    /// Active RoPE scale factor (`1.0` when unscaled).
+    pub(crate) factor: f64,
+    /// Original trained context length in tokens.
+    pub(crate) orig_context_len: usize,
+    /// Effective context length in tokens under this policy.
+    pub(crate) effective_context_len: usize,
+    /// Attention temperature multiplier (`1.0` when unscaled with default `attn_factor`).
+    pub(crate) mscale: f64,
+}
+
+/// Validated RoPE scaling policy derived from a GGUF checkpoint header and optional caller
+/// override.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct YarnPolicy {
+    arch: String,
+    kind: RopeScalingKind,
+    rotary_dim: usize,
+    freq_base: f64,
+    factor: f64,
+    orig_context_len: usize,
+    effective_context_len: usize,
+    beta_fast: f64,
+    beta_slow: f64,
+    attn_factor: f64,
+    mscale: f64,
+}
+
+impl YarnPolicy {
+    /// Reads and validates RoPE metadata from `header` using `general.architecture` as the
+    /// metadata prefix, optionally applying a caller [`RopeScaleOverride`].
+    pub(crate) fn from_header(
+        header: &GgufHeader,
+        scale_override: Option<RopeScaleOverride>,
+    ) -> Result<Self, EngError> {
+        let arch = match header.meta("general.architecture") {
+            Some(MetaValue::String(name)) if !name.is_empty() => name.as_str(),
+            Some(MetaValue::String(_)) => {
+                return Err(checkpoint_err("metadata key general.architecture is empty"));
+            }
+            Some(_) => {
+                return Err(checkpoint_err(
+                    "metadata key general.architecture is not a string",
+                ));
+            }
+            None => {
+                return Err(checkpoint_err(
+                    "metadata key general.architecture is missing",
+                ));
+            }
+        };
+        Self::from_header_for_arch(header, arch, scale_override)
+    }
+
+    /// Reads and validates RoPE metadata from `header` under the explicit architecture prefix
+    /// `arch`, optionally applying a caller [`RopeScaleOverride`].
+    pub(crate) fn from_header_for_arch(
+        header: &GgufHeader,
+        arch: &str,
+        scale_override: Option<RopeScaleOverride>,
+    ) -> Result<Self, EngError> {
+        if arch.is_empty() {
+            return Err(bad_request("architecture prefix must be non-empty"));
+        }
+
+        // Refuse unexpected per-dimension frequency override tensors loudly: YaRN scaling
+        // computes inverse frequencies analytically and must not silently ignore stored tables.
+        for tensor in header.tensors() {
+            let name = tensor.name();
+            if name == "rope_freqs.weight" || name.ends_with(".rope_freqs.weight") {
+                return Err(checkpoint_err(format!(
+                    "unsupported frequency-override tensor {name:?} is present in checkpoint"
+                )));
+            }
+        }
+
+        let dim_key = format!("{arch}.rope.dimension_count");
+        let rotary_dim = require_positive_usize(header, &dim_key)?;
+        if !rotary_dim.is_multiple_of(2) {
+            return Err(checkpoint_err(format!(
+                "metadata key {dim_key} is {rotary_dim}, which must be an even positive integer"
+            )));
+        }
+
+        let base_key = format!("{arch}.rope.freq_base");
+        let freq_base = match optional_float(header, &base_key)? {
+            Some(v) => v,
+            None => DEFAULT_ROPE_FREQ_BASE,
+        };
+        if !freq_base.is_finite() || freq_base <= 1.0 {
+            return Err(checkpoint_err(format!(
+                "metadata key {base_key} is {freq_base}, expected a finite value > 1.0"
+            )));
+        }
+
+        let ctx_key = format!("{arch}.context_length");
+        let header_context_len = optional_usize(header, &ctx_key)?;
+        if header_context_len == Some(0) {
+            return Err(checkpoint_err(format!(
+                "metadata key {ctx_key} is 0, expected a positive integer"
+            )));
+        }
+
+        let type_key = format!("{arch}.rope.scaling.type");
+        let header_kind = match header.meta(&type_key) {
+            None => RopeScalingKind::None,
+            Some(MetaValue::String(kind)) if kind == "none" => RopeScalingKind::None,
+            Some(MetaValue::String(kind)) if kind == "yarn" => RopeScalingKind::Yarn,
+            Some(MetaValue::String(other)) => {
+                return Err(checkpoint_err(format!(
+                    "unsupported metadata key {type_key} = {other:?}; only \"none\" and \"yarn\" are supported"
+                )));
+            }
+            Some(_) => {
+                return Err(checkpoint_err(format!(
+                    "metadata key {type_key} must be a string"
+                )));
+            }
+        };
+
+        let factor_key = format!("{arch}.rope.scaling.factor");
+        let header_factor = optional_float(header, &factor_key)?;
+        if let Some(f) = header_factor
+            && (!f.is_finite() || f < 1.0)
+        {
+            return Err(checkpoint_err(format!(
+                "metadata key {factor_key} is {f}, expected a finite value >= 1.0"
+            )));
+        }
+
+        let orig_ctx_key = format!("{arch}.rope.scaling.original_context_length");
+        let header_orig_ctx = optional_usize(header, &orig_ctx_key)?;
+        if header_orig_ctx == Some(0) {
+            return Err(checkpoint_err(format!(
+                "metadata key {orig_ctx_key} is 0, expected a positive integer"
+            )));
+        }
+
+        let beta_fast_key = format!("{arch}.rope.scaling.yarn_beta_fast");
+        let beta_fast_alt = format!("{arch}.rope.scaling.beta_fast");
+        let header_beta_fast = optional_float_pair(header, &beta_fast_key, &beta_fast_alt)?;
+        let beta_slow_key = format!("{arch}.rope.scaling.yarn_beta_slow");
+        let beta_slow_alt = format!("{arch}.rope.scaling.beta_slow");
+        let header_beta_slow = optional_float_pair(header, &beta_slow_key, &beta_slow_alt)?;
+
+        let attn_key = format!("{arch}.rope.scaling.attn_factor");
+        let header_attn_factor = optional_float(header, &attn_key)?;
+        if let Some(a) = header_attn_factor
+            && (!a.is_finite() || a <= 0.0)
+        {
+            return Err(checkpoint_err(format!(
+                "metadata key {attn_key} is {a}, expected a finite positive value"
+            )));
+        }
+
+        // Validate header-internal consistency before applying any caller override.
+        match header_kind {
+            RopeScalingKind::None => {
+                if let Some(f) = header_factor
+                    && (f - 1.0).abs() > f64::EPSILON
+                {
+                    return Err(checkpoint_err(format!(
+                        "metadata key {factor_key} is {f} without {type_key} = \"yarn\""
+                    )));
+                }
+            }
+            RopeScalingKind::Yarn => {
+                if header_factor.is_none() {
+                    return Err(checkpoint_err(format!(
+                        "metadata key {factor_key} is required when {type_key} = \"yarn\""
+                    )));
+                }
+            }
+        }
+
+        let header_bf = header_beta_fast.unwrap_or(DEFAULT_YARN_BETA_FAST);
+        let header_bs = header_beta_slow.unwrap_or(DEFAULT_YARN_BETA_SLOW);
+        if !header_bf.is_finite() || header_bf <= 0.0 {
+            return Err(checkpoint_err(format!(
+                "metadata key {beta_fast_key} is {header_bf}, expected a finite positive value"
+            )));
+        }
+        if !header_bs.is_finite() || header_bs <= 0.0 {
+            return Err(checkpoint_err(format!(
+                "metadata key {beta_slow_key} is {header_bs}, expected a finite positive value"
+            )));
+        }
+        if header_bf <= header_bs {
+            return Err(checkpoint_err(format!(
+                "metadata keys {beta_fast_key} ({header_bf}) must exceed {beta_slow_key} ({header_bs})"
+            )));
+        }
+
+        let base_orig_ctx = header_orig_ctx.or(header_context_len);
+
+        // Resolve final parameters, validating caller overrides with `BadRequest`.
+        let (kind, factor, orig_context_len, beta_fast, beta_slow, attn_factor) = if let Some(ov) =
+            scale_override
+        {
+            if !ov.factor.is_finite() || ov.factor < 1.0 {
+                return Err(bad_request(format!(
+                    "rope scale override factor {} must be finite and >= 1.0",
+                    ov.factor
+                )));
+            }
+            let orig = match ov.orig_context_len {
+                    Some(0) => {
+                        return Err(bad_request(
+                            "rope scale override orig_context_len must be >= 1",
+                        ));
+                    }
+                    Some(n) => n,
+                    None => base_orig_ctx.ok_or_else(|| {
+                        checkpoint_err(format!(
+                            "neither {orig_ctx_key} nor {ctx_key} is present to determine original context length"
+                        ))
+                    })?,
+                };
+            let bf = ov.beta_fast.unwrap_or(header_bf);
+            let bs = ov.beta_slow.unwrap_or(header_bs);
+            if !bf.is_finite() || bf <= 0.0 {
+                return Err(bad_request(format!(
+                    "rope scale override beta_fast {bf} must be finite and > 0.0"
+                )));
+            }
+            if !bs.is_finite() || bs <= 0.0 {
+                return Err(bad_request(format!(
+                    "rope scale override beta_slow {bs} must be finite and > 0.0"
+                )));
+            }
+            if bf <= bs {
+                return Err(bad_request(format!(
+                    "rope scale override beta_fast ({bf}) must exceed beta_slow ({bs})"
+                )));
+            }
+            let af = ov
+                .attn_factor
+                .or(header_attn_factor)
+                .unwrap_or(DEFAULT_YARN_ATTN_FACTOR);
+            if !af.is_finite() || af <= 0.0 {
+                return Err(bad_request(format!(
+                    "rope scale override attn_factor {af} must be finite and > 0.0"
+                )));
+            }
+            let resolved_kind = if ov.factor > 1.0 {
+                RopeScalingKind::Yarn
+            } else {
+                RopeScalingKind::None
+            };
+            (resolved_kind, ov.factor, orig, bf, bs, af)
+        } else {
+            let orig = base_orig_ctx.ok_or_else(|| {
+                    checkpoint_err(format!(
+                        "neither {orig_ctx_key} nor {ctx_key} is present to determine original context length"
+                    ))
+                })?;
+            let af = header_attn_factor.unwrap_or(DEFAULT_YARN_ATTN_FACTOR);
+            match header_kind {
+                RopeScalingKind::None => {
+                    (RopeScalingKind::None, 1.0, orig, header_bf, header_bs, af)
+                }
+                RopeScalingKind::Yarn => (
+                    RopeScalingKind::Yarn,
+                    header_factor.expect("validated above"),
+                    orig,
+                    header_bf,
+                    header_bs,
+                    af,
+                ),
+            }
+        };
+
+        let effective_context_len = match kind {
+            RopeScalingKind::None => orig_context_len,
+            RopeScalingKind::Yarn => {
+                let scaled = ((orig_context_len as f64) * factor).floor();
+                if !scaled.is_finite() || scaled < orig_context_len as f64 {
+                    return Err(bad_request(format!(
+                        "scaled context length ({orig_context_len} * {factor}) is invalid"
+                    )));
+                }
+                if scaled > usize::MAX as f64 {
+                    return Err(bad_request("scaled context length overflows usize"));
+                }
+                scaled as usize
+            }
+        };
+
+        let mscale = compute_mscale(kind, factor, attn_factor);
+
+        Ok(Self {
+            arch: arch.to_owned(),
+            kind,
+            rotary_dim,
+            freq_base,
+            factor,
+            orig_context_len,
+            effective_context_len,
+            beta_fast,
+            beta_slow,
+            attn_factor,
+            mscale,
+        })
+    }
+
+    /// Directly constructs a validated unscaled RoPE policy.
+    pub(crate) fn unscaled(
+        arch: impl Into<String>,
+        rotary_dim: usize,
+        freq_base: f64,
+        context_len: usize,
+    ) -> Result<Self, EngError> {
+        validate_direct_params(
+            rotary_dim,
+            freq_base,
+            1.0,
+            context_len,
+            DEFAULT_YARN_BETA_FAST,
+            DEFAULT_YARN_BETA_SLOW,
+            DEFAULT_YARN_ATTN_FACTOR,
+        )?;
+        Ok(Self {
+            arch: arch.into(),
+            kind: RopeScalingKind::None,
+            rotary_dim,
+            freq_base,
+            factor: 1.0,
+            orig_context_len: context_len,
+            effective_context_len: context_len,
+            beta_fast: DEFAULT_YARN_BETA_FAST,
+            beta_slow: DEFAULT_YARN_BETA_SLOW,
+            attn_factor: DEFAULT_YARN_ATTN_FACTOR,
+            mscale: 1.0,
+        })
+    }
+
+    /// Directly constructs a validated YaRN scaling policy.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn yarn(
+        arch: impl Into<String>,
+        rotary_dim: usize,
+        freq_base: f64,
+        factor: f64,
+        orig_context_len: usize,
+        beta_fast: f64,
+        beta_slow: f64,
+        attn_factor: f64,
+    ) -> Result<Self, EngError> {
+        validate_direct_params(
+            rotary_dim,
+            freq_base,
+            factor,
+            orig_context_len,
+            beta_fast,
+            beta_slow,
+            attn_factor,
+        )?;
+        let kind = if factor > 1.0 {
+            RopeScalingKind::Yarn
+        } else {
+            RopeScalingKind::None
+        };
+        let effective_context_len = if factor > 1.0 {
+            let scaled = ((orig_context_len as f64) * factor).floor();
+            if !scaled.is_finite() || scaled > usize::MAX as f64 {
+                return Err(bad_request("scaled context length overflows usize"));
+            }
+            scaled as usize
+        } else {
+            orig_context_len
+        };
+        let mscale = compute_mscale(kind, factor, attn_factor);
+        Ok(Self {
+            arch: arch.into(),
+            kind,
+            rotary_dim,
+            freq_base,
+            factor,
+            orig_context_len,
+            effective_context_len,
+            beta_fast,
+            beta_slow,
+            attn_factor,
+            mscale,
+        })
+    }
+
+    pub(crate) fn arch(&self) -> &str {
+        &self.arch
+    }
+
+    pub(crate) const fn kind(&self) -> RopeScalingKind {
+        self.kind
+    }
+
+    pub(crate) const fn rotary_dim(&self) -> usize {
+        self.rotary_dim
+    }
+
+    /// Number of rotary dimension pairs (`rotary_dim / 2`).
+    pub(crate) const fn pair_count(&self) -> usize {
+        self.rotary_dim / 2
+    }
+
+    pub(crate) const fn freq_base(&self) -> f64 {
+        self.freq_base
+    }
+
+    pub(crate) const fn factor(&self) -> f64 {
+        self.factor
+    }
+
+    pub(crate) const fn orig_context_len(&self) -> usize {
+        self.orig_context_len
+    }
+
+    pub(crate) const fn effective_context_len(&self) -> usize {
+        self.effective_context_len
+    }
+
+    pub(crate) const fn beta_fast(&self) -> f64 {
+        self.beta_fast
+    }
+
+    pub(crate) const fn beta_slow(&self) -> f64 {
+        self.beta_slow
+    }
+
+    pub(crate) const fn attn_factor(&self) -> f64 {
+        self.attn_factor
+    }
+
+    /// Attention temperature multiplier (`mscale`).
+    pub(crate) const fn mscale(&self) -> f64 {
+        self.mscale
+    }
+
+    /// Whether YaRN scaling is actively extending context (`factor > 1.0`).
+    pub(crate) const fn is_scaled(&self) -> bool {
+        matches!(self.kind, RopeScalingKind::Yarn) && self.factor > 1.0
+    }
+
+    /// Computes the `(low, high)` YaRN correction-band pair indices:
+    /// `low = floor(corr_dim(beta_fast, ...)).max(0.0)` and
+    /// `high = ceil(corr_dim(beta_slow, ...)).min(rotary_dim - 1)`.
+    pub(crate) fn corr_range(&self) -> (f64, f64) {
+        let low = corr_dim(
+            self.beta_fast,
+            self.rotary_dim,
+            self.freq_base,
+            self.orig_context_len,
+        )
+        .floor()
+        .max(0.0);
+        let high = corr_dim(
+            self.beta_slow,
+            self.rotary_dim,
+            self.freq_base,
+            self.orig_context_len,
+        )
+        .ceil()
+        .min((self.rotary_dim - 1) as f64);
+        (low, high)
+    }
+
+    /// Computes the YaRN linear blend ramp `gamma(i)` in `[0.0, 1.0]` for rotary pair `i`.
+    ///
+    /// - `gamma = 0.0` (high-frequency pairs `i <= low`): pure extrapolation (`base^(-2i/d)`).
+    /// - `gamma = 1.0` (low-frequency pairs `i >= high`): full interpolation (`base^(-2i/d) / factor`).
+    /// - Unscaled policies always return `0.0`.
+    pub(crate) fn ramp_gamma(&self, pair_index: usize) -> f64 {
+        if !self.is_scaled() {
+            return 0.0;
+        }
+        let (low, high) = self.corr_range();
+        let span = (high - low).max(MIN_RAMP_SPAN);
+        ((pair_index as f64 - low) / span).clamp(0.0, 1.0)
+    }
+
+    /// Computes the exact per-pair inverse frequency table in `f64` of length `rotary_dim / 2`.
+    ///
+    /// For pair `i`:
+    /// - `extra = base^(-2*i / rotary_dim)`
+    /// - `inter = extra / factor`
+    /// - `inv_freq[i] = extra * (1.0 - gamma(i)) + inter * gamma(i)`
+    pub(crate) fn inv_freqs(&self) -> Vec<f64> {
+        let pairs = self.pair_count();
+        let dim_f = self.rotary_dim as f64;
+        let scaled = self.is_scaled();
+        let (low, high) = if scaled {
+            self.corr_range()
+        } else {
+            (0.0, 0.0)
+        };
+        let span = (high - low).max(MIN_RAMP_SPAN);
+
+        let mut table = Vec::with_capacity(pairs);
+        for i in 0..pairs {
+            let extra = self.freq_base.powf(-2.0 * (i as f64) / dim_f);
+            let freq = if scaled {
+                let gamma = ((i as f64 - low) / span).clamp(0.0, 1.0);
+                let inter = extra / self.factor;
+                extra * (1.0 - gamma) + inter * gamma
+            } else {
+                extra
+            };
+            table.push(freq);
+        }
+        table
+    }
+
+    /// Computes the per-pair inverse frequency table narrowed to `f32` for device upload.
+    pub(crate) fn inv_freqs_f32(&self) -> Vec<f32> {
+        self.inv_freqs().into_iter().map(|v| v as f32).collect()
+    }
+
+    /// Verifies that a candidate inverse-frequency table matches [`Self::inv_freqs`] within
+    /// `abs_tol` on every pair. Detects inverted, shifted, or mis-scaled ramps loudly.
+    pub(crate) fn verify_inv_freqs(&self, candidate: &[f64], abs_tol: f64) -> Result<(), EngError> {
+        if !abs_tol.is_finite() || abs_tol < 0.0 {
+            return Err(bad_request(format!(
+                "verify_inv_freqs tolerance {abs_tol} must be finite and >= 0.0"
+            )));
+        }
+        let expected = self.inv_freqs();
+        if candidate.len() != expected.len() {
+            return Err(bad_request(format!(
+                "yarn inv_freq table length mismatch: got {}, expected {}",
+                candidate.len(),
+                expected.len()
+            )));
+        }
+        for (idx, (&got, &want)) in candidate.iter().zip(expected.iter()).enumerate() {
+            if !got.is_finite() {
+                return Err(bad_request(format!(
+                    "yarn inv_freq[{idx}] is non-finite ({got})"
+                )));
+            }
+            let diff = (got - want).abs();
+            if diff > abs_tol {
+                return Err(bad_request(format!(
+                    "yarn inv_freq[{idx}] mismatch: got {got:.12e}, expected {want:.12e} \
+                     (abs diff {diff:.12e} > tol {abs_tol:.12e})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Produces a [`YarnReport`] tagging whether this run uses YaRN scaling and its exact
+    /// effective context and attention temperature.
+    pub(crate) const fn report(&self) -> YarnReport {
+        YarnReport {
+            scaled: self.is_scaled(),
+            factor: self.factor,
+            orig_context_len: self.orig_context_len,
+            effective_context_len: self.effective_context_len,
+            mscale: self.mscale,
+        }
+    }
+}
+
+/// Exact YaRN correction dimension index for `num_rotations` cycles over `max_pos` positions:
+///
+/// `corr_dim(r, d, b, L) = (d * ln(L / (r * 2*pi))) / (2 * ln(b))`.
+pub(crate) fn corr_dim(num_rotations: f64, dim: usize, base: f64, max_pos: usize) -> f64 {
+    ((dim as f64) * ((max_pos as f64) / (num_rotations * TAU)).ln()) / (2.0 * base.ln())
+}
+
+/// Computes YaRN attention temperature multiplier `mscale`:
+/// `attn_factor * (0.1 * ln(factor) + 1.0)` when scaled, or `attn_factor` (default `1.0`) when
+/// unscaled.
+fn compute_mscale(kind: RopeScalingKind, factor: f64, attn_factor: f64) -> f64 {
+    match kind {
+        RopeScalingKind::None => attn_factor,
+        RopeScalingKind::Yarn if factor > 1.0 => attn_factor * (0.1 * factor.ln() + 1.0),
+        RopeScalingKind::Yarn => attn_factor,
+    }
+}
+
+fn validate_direct_params(
+    rotary_dim: usize,
+    freq_base: f64,
+    factor: f64,
+    orig_context_len: usize,
+    beta_fast: f64,
+    beta_slow: f64,
+    attn_factor: f64,
+) -> Result<(), EngError> {
+    if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
+        return Err(bad_request(format!(
+            "rotary_dim {rotary_dim} must be an even positive integer"
+        )));
+    }
+    if !freq_base.is_finite() || freq_base <= 1.0 {
+        return Err(bad_request(format!(
+            "freq_base {freq_base} must be finite and > 1.0"
+        )));
+    }
+    if !factor.is_finite() || factor < 1.0 {
+        return Err(bad_request(format!(
+            "scale factor {factor} must be finite and >= 1.0"
+        )));
+    }
+    if orig_context_len == 0 {
+        return Err(bad_request("orig_context_len must be >= 1"));
+    }
+    if !beta_fast.is_finite() || beta_fast <= 0.0 {
+        return Err(bad_request(format!(
+            "beta_fast {beta_fast} must be finite and > 0.0"
+        )));
+    }
+    if !beta_slow.is_finite() || beta_slow <= 0.0 {
+        return Err(bad_request(format!(
+            "beta_slow {beta_slow} must be finite and > 0.0"
+        )));
+    }
+    if beta_fast <= beta_slow {
+        return Err(bad_request(format!(
+            "beta_fast ({beta_fast}) must exceed beta_slow ({beta_slow})"
+        )));
+    }
+    if !attn_factor.is_finite() || attn_factor <= 0.0 {
+        return Err(bad_request(format!(
+            "attn_factor {attn_factor} must be finite and > 0.0"
+        )));
+    }
+    Ok(())
+}
+
+fn checkpoint_err(msg: impl Into<String>) -> EngError {
+    EngError::Checkpoint(format!("yarn policy: {}", msg.into()))
+}
+
+fn bad_request(msg: impl Into<String>) -> EngError {
+    EngError::BadRequest(format!("yarn policy: {}", msg.into()))
+}
+
+fn optional_usize(header: &GgufHeader, key: &str) -> Result<Option<usize>, EngError> {
+    let Some(value) = header.meta(key) else {
+        return Ok(None);
+    };
+    let raw: u64 = match *value {
+        MetaValue::U8(v) => u64::from(v),
+        MetaValue::U16(v) => u64::from(v),
+        MetaValue::U32(v) => u64::from(v),
+        MetaValue::U64(v) => v,
+        MetaValue::I8(v) => u64::try_from(v)
+            .map_err(|_| checkpoint_err(format!("metadata key {key} is negative ({v})")))?,
+        MetaValue::I16(v) => u64::try_from(v)
+            .map_err(|_| checkpoint_err(format!("metadata key {key} is negative ({v})")))?,
+        MetaValue::I32(v) => u64::try_from(v)
+            .map_err(|_| checkpoint_err(format!("metadata key {key} is negative ({v})")))?,
+        MetaValue::I64(v) => u64::try_from(v)
+            .map_err(|_| checkpoint_err(format!("metadata key {key} is negative ({v})")))?,
+        _ => {
+            return Err(checkpoint_err(format!(
+                "metadata key {key} must be an integer"
+            )));
+        }
+    };
+    let parsed = usize::try_from(raw)
+        .map_err(|_| checkpoint_err(format!("metadata key {key} ({raw}) overflows usize")))?;
+    Ok(Some(parsed))
+}
+
+fn require_positive_usize(header: &GgufHeader, key: &str) -> Result<usize, EngError> {
+    match optional_usize(header, key)? {
+        None => Err(checkpoint_err(format!("metadata key {key} is missing"))),
+        Some(0) => Err(checkpoint_err(format!(
+            "metadata key {key} is 0, expected a positive integer"
+        ))),
+        Some(n) => Ok(n),
+    }
+}
+
+fn optional_float(header: &GgufHeader, key: &str) -> Result<Option<f64>, EngError> {
+    let Some(value) = header.meta(key) else {
+        return Ok(None);
+    };
+    match *value {
+        MetaValue::F32(v) => Ok(Some(f64::from(v))),
+        MetaValue::F64(v) => Ok(Some(v)),
+        _ => Err(checkpoint_err(format!(
+            "metadata key {key} must be a floating-point number"
+        ))),
+    }
+}
+
+fn optional_float_pair(
+    header: &GgufHeader,
+    primary: &str,
+    fallback: &str,
+) -> Result<Option<f64>, EngError> {
+    let a = optional_float(header, primary)?;
+    let b = optional_float(header, fallback)?;
+    match (a, b) {
+        (Some(va), Some(vb)) => {
+            if (va - vb).abs() > 1e-6 {
+                return Err(checkpoint_err(format!(
+                    "metadata keys {primary} ({va}) and {fallback} ({vb}) disagree"
+                )));
+            }
+            Ok(Some(va))
+        }
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weights::GgufType;
+
+    struct Kv {
+        bytes: Vec<u8>,
+    }
+
+    fn sized(s: &str) -> Vec<u8> {
+        let mut out = (s.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+
+    fn kv_str(key: &str, val: &str) -> Kv {
+        let mut bytes = sized(key);
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&sized(val));
+        Kv { bytes }
+    }
+
+    fn kv_u32(key: &str, val: u32) -> Kv {
+        let mut bytes = sized(key);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&val.to_le_bytes());
+        Kv { bytes }
+    }
+
+    fn kv_f32(key: &str, val: f32) -> Kv {
+        let mut bytes = sized(key);
+        bytes.extend_from_slice(&6u32.to_le_bytes());
+        bytes.extend_from_slice(&val.to_le_bytes());
+        Kv { bytes }
+    }
+
+    fn kv_f64(key: &str, val: f64) -> Kv {
+        let mut bytes = sized(key);
+        bytes.extend_from_slice(&12u32.to_le_bytes());
+        bytes.extend_from_slice(&val.to_le_bytes());
+        Kv { bytes }
+    }
+
+    fn build_header(kvs: &[Kv], tensors: &[(&str, GgufType, &[u64])]) -> GgufHeader {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for kv in kvs {
+            out.extend_from_slice(&kv.bytes);
+        }
+        let mut offset = 0usize;
+        for (name, ty, dims) in tensors {
+            out.extend_from_slice(&sized(name));
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for dim in *dims {
+                out.extend_from_slice(&dim.to_le_bytes());
+            }
+            out.extend_from_slice(&ty.id().to_le_bytes());
+            out.extend_from_slice(&(offset as u64).to_le_bytes());
+            let elems: u64 = dims.iter().product();
+            let payload = ((elems / ty.block_elems()) * ty.block_bytes()) as usize;
+            offset = (offset + payload).div_ceil(32) * 32;
+        }
+        if !tensors.is_empty() {
+            out.resize(out.len().div_ceil(32) * 32, 0);
+            out.resize(out.len() + offset, 0);
+        }
+        GgufHeader::from_bytes(&out, out.len() as u64, 1 << 20).expect("valid synthetic GGUF")
+    }
+
+    #[test]
+    fn unscaled_header_produces_exact_base_frequencies_and_unit_mscale() {
+        let header = build_header(
+            &[
+                kv_str("general.architecture", "qwen35moe"),
+                kv_u32("qwen35moe.rope.dimension_count", 64),
+                kv_f32("qwen35moe.rope.freq_base", 1_000_000.0),
+                kv_u32("qwen35moe.context_length", 32_768),
+            ],
+            &[],
+        );
+
+        let policy = YarnPolicy::from_header(&header, None).expect("unscaled header passes");
+        assert_eq!(policy.arch(), "qwen35moe");
+        assert_eq!(policy.kind(), RopeScalingKind::None);
+        assert!(!policy.is_scaled());
+        assert_eq!(policy.rotary_dim(), 64);
+        assert_eq!(policy.pair_count(), 32);
+        assert_eq!(policy.mscale(), 1.0);
+        assert_eq!(
+            policy.report(),
+            YarnReport {
+                scaled: false,
+                factor: 1.0,
+                orig_context_len: 32_768,
+                effective_context_len: 32_768,
+                mscale: 1.0,
+            }
+        );
+
+        let freqs = policy.inv_freqs();
+        assert_eq!(freqs.len(), 32);
+        for (i, &freq) in freqs.iter().enumerate() {
+            let expected = 1_000_000.0_f64.powf(-2.0 * (i as f64) / 64.0);
+            assert!(
+                (freq - expected).abs() < 1e-15,
+                "pair {i}: got {freq}, expected {expected}"
+            );
+            assert_eq!(policy.ramp_gamma(i), 0.0);
+        }
+        policy.verify_inv_freqs(&freqs, 1e-15).expect("self-verify");
+    }
+
+    #[test]
+    fn yarn_band_math_matches_closed_form_reference_for_factor_2_and_4_and_rejects_wrong_ramps() {
+        let dim = 128usize;
+        let base = 10_000.0_f64;
+        let orig_ctx = 4_096usize;
+
+        for factor in [2.0_f64, 4.0_f64] {
+            let header = build_header(
+                &[
+                    kv_str("general.architecture", "dense_step"),
+                    kv_u32("dense_step.rope.dimension_count", dim as u32),
+                    kv_f64("dense_step.rope.freq_base", base),
+                    kv_u32(
+                        "dense_step.context_length",
+                        (orig_ctx as f64 * factor) as u32,
+                    ),
+                    kv_str("dense_step.rope.scaling.type", "yarn"),
+                    kv_f64("dense_step.rope.scaling.factor", factor),
+                    kv_u32(
+                        "dense_step.rope.scaling.original_context_length",
+                        orig_ctx as u32,
+                    ),
+                ],
+                &[],
+            );
+
+            let policy = YarnPolicy::from_header(&header, None).expect("valid yarn header");
+            assert_eq!(policy.kind(), RopeScalingKind::Yarn);
+            assert!(policy.is_scaled());
+
+            // Closed-form reference calculation.
+            let expected_low = ((dim as f64) * ((orig_ctx as f64) / (32.0 * TAU)).ln()
+                / (2.0 * base.ln()))
+            .floor()
+            .max(0.0);
+            let expected_high = ((dim as f64) * ((orig_ctx as f64) / (1.0 * TAU)).ln()
+                / (2.0 * base.ln()))
+            .ceil()
+            .min((dim - 1) as f64);
+            assert_eq!(policy.corr_range(), (expected_low, expected_high));
+            assert!(expected_low > 0.0 && expected_high > expected_low);
+            assert!((expected_high as usize) < dim / 2);
+
+            let expected_mscale = 0.1 * factor.ln() + 1.0;
+            assert!((policy.mscale() - expected_mscale).abs() < 1e-15);
+            assert_eq!(
+                policy.report(),
+                YarnReport {
+                    scaled: true,
+                    factor,
+                    orig_context_len: orig_ctx,
+                    effective_context_len: (orig_ctx as f64 * factor) as usize,
+                    mscale: expected_mscale,
+                }
+            );
+
+            let freqs = policy.inv_freqs();
+            let mut ref_freqs = Vec::with_capacity(dim / 2);
+            let mut inverted_ramp_freqs = Vec::with_capacity(dim / 2);
+            let mut shifted_ramp_freqs = Vec::with_capacity(dim / 2);
+
+            for (i, &freq) in freqs.iter().enumerate() {
+                let extra = base.powf(-2.0 * (i as f64) / (dim as f64));
+                let inter = extra / factor;
+                let gamma =
+                    (((i as f64) - expected_low) / (expected_high - expected_low)).clamp(0.0, 1.0);
+                let ref_val = extra * (1.0 - gamma) + inter * gamma;
+                ref_freqs.push(ref_val);
+                assert!(
+                    (freq - ref_val).abs() < 1e-15,
+                    "factor={factor} pair={i}: got {freq}, want {ref_val}"
+                );
+
+                // Wrong-ramp counter-cases: inverted ramp (1 - gamma) and +1 shifted ramp.
+                let inv_gamma = 1.0 - gamma;
+                inverted_ramp_freqs.push(extra * (1.0 - inv_gamma) + inter * inv_gamma);
+
+                let shifted_gamma = (((i as f64) + 1.0 - expected_low)
+                    / (expected_high - expected_low))
+                    .clamp(0.0, 1.0);
+                shifted_ramp_freqs.push(extra * (1.0 - shifted_gamma) + inter * shifted_gamma);
+            }
+
+            // High-frequency pair (i = 0) stays extrapolated; low-frequency pair (last) is
+            // fully interpolated.
+            assert!((freqs[0] - 1.0).abs() < 1e-15);
+            let last_extra = base.powf(-2.0 * ((dim / 2 - 1) as f64) / (dim as f64));
+            assert!((freqs[dim / 2 - 1] - last_extra / factor).abs() < 1e-15);
+
+            // Reference matches; wrong ramps are loudly detected and rejected.
+            policy
+                .verify_inv_freqs(&ref_freqs, 1e-14)
+                .expect("reference table matches");
+
+            let inv_err = policy
+                .verify_inv_freqs(&inverted_ramp_freqs, 1e-9)
+                .expect_err("inverted ramp must be rejected");
+            assert!(matches!(inv_err, EngError::BadRequest(_)), "{inv_err:?}");
+            assert!(inv_err.describe().contains("inv_freq[0]"));
+
+            let shift_err = policy
+                .verify_inv_freqs(&shifted_ramp_freqs, 1e-9)
+                .expect_err("shifted ramp must be rejected");
+            assert!(
+                matches!(shift_err, EngError::BadRequest(_)),
+                "{shift_err:?}"
+            );
+            assert!(shift_err.describe().contains("mismatch"));
+        }
+    }
+
+    #[test]
+    fn caller_override_extends_unscaled_checkpoint_and_tags_report() {
+        let header = build_header(
+            &[
+                kv_str("general.architecture", "hybrid_model"),
+                kv_u32("hybrid_model.rope.dimension_count", 64),
+                kv_f32("hybrid_model.rope.freq_base", 500_000.0),
+                kv_u32("hybrid_model.context_length", 32_768),
+            ],
+            &[],
+        );
+
+        let ov = RopeScaleOverride {
+            factor: 4.0,
+            orig_context_len: None,
+            beta_fast: Some(32.0),
+            beta_slow: Some(1.0),
+            attn_factor: Some(1.05),
+        };
+        let policy = YarnPolicy::from_header(&header, Some(ov)).expect("override passes");
+        let report = policy.report();
+        assert!(report.scaled);
+        assert_eq!(report.factor, 4.0);
+        assert_eq!(report.orig_context_len, 32_768);
+        assert_eq!(report.effective_context_len, 131_072);
+        let expected_mscale = 1.05 * (0.1 * 4.0_f64.ln() + 1.0);
+        assert!((report.mscale - expected_mscale).abs() < 1e-15);
+        assert_eq!(policy.inv_freqs_f32().len(), 32);
+    }
+
+    #[test]
+    fn refuses_unsupported_scaling_types_rope_freqs_tensor_and_invalid_parameters() {
+        // 1. Unsupported scaling type "linear" names key and value.
+        let linear = build_header(
+            &[
+                kv_str("general.architecture", "llama"),
+                kv_u32("llama.rope.dimension_count", 64),
+                kv_u32("llama.context_length", 8192),
+                kv_str("llama.rope.scaling.type", "linear"),
+                kv_f32("llama.rope.scaling.factor", 2.0),
+            ],
+            &[],
+        );
+        let err = YarnPolicy::from_header(&linear, None).expect_err("linear must fail");
+        assert!(matches!(err, EngError::Checkpoint(_)), "{err:?}");
+        assert!(err.describe().contains("llama.rope.scaling.type"));
+        assert!(err.describe().contains("linear"));
+
+        // 2. Unsupported scaling type "ntk" and unknown string.
+        let ntk = build_header(
+            &[
+                kv_str("general.architecture", "llama"),
+                kv_u32("llama.rope.dimension_count", 64),
+                kv_u32("llama.context_length", 8192),
+                kv_str("llama.rope.scaling.type", "ntk"),
+            ],
+            &[],
+        );
+        let err = YarnPolicy::from_header(&ntk, None).expect_err("ntk must fail");
+        assert!(matches!(err, EngError::Checkpoint(_)));
+        assert!(err.describe().contains("ntk"));
+
+        // 3. Unexpected rope_freqs.weight tensor presence.
+        let with_freqs = build_header(
+            &[
+                kv_str("general.architecture", "custom"),
+                kv_u32("custom.rope.dimension_count", 64),
+                kv_u32("custom.context_length", 4096),
+            ],
+            &[("rope_freqs.weight", GgufType::F32, &[32])],
+        );
+        let err = YarnPolicy::from_header(&with_freqs, None).expect_err("rope_freqs must fail");
+        assert!(matches!(err, EngError::Checkpoint(_)));
+        assert!(err.describe().contains("rope_freqs.weight"));
+
+        // 4. Scale factor < 1.0 and NaN.
+        let bad_factor = build_header(
+            &[
+                kv_str("general.architecture", "qwen"),
+                kv_u32("qwen.rope.dimension_count", 64),
+                kv_u32("qwen.context_length", 4096),
+                kv_str("qwen.rope.scaling.type", "yarn"),
+                kv_f32("qwen.rope.scaling.factor", 0.5),
+            ],
+            &[],
+        );
+        let err = YarnPolicy::from_header(&bad_factor, None).expect_err("factor < 1 must fail");
+        assert!(matches!(err, EngError::Checkpoint(_)));
+        assert!(err.describe().contains("qwen.rope.scaling.factor"));
+
+        let nan_override = build_header(
+            &[
+                kv_str("general.architecture", "qwen"),
+                kv_u32("qwen.rope.dimension_count", 64),
+                kv_u32("qwen.context_length", 4096),
+            ],
+            &[],
+        );
+        let err = YarnPolicy::from_header(
+            &nan_override,
+            Some(RopeScaleOverride::with_factor(f64::NAN)),
+        )
+        .expect_err("NaN factor must fail");
+        assert!(matches!(err, EngError::BadRequest(_)));
+        assert!(err.describe().contains("factor"));
+
+        // 5. beta_fast <= beta_slow.
+        let bad_beta = build_header(
+            &[
+                kv_str("general.architecture", "qwen"),
+                kv_u32("qwen.rope.dimension_count", 64),
+                kv_u32("qwen.context_length", 4096),
+                kv_str("qwen.rope.scaling.type", "yarn"),
+                kv_f32("qwen.rope.scaling.factor", 2.0),
+                kv_f32("qwen.rope.scaling.yarn_beta_fast", 4.0),
+                kv_f32("qwen.rope.scaling.yarn_beta_slow", 4.0),
+            ],
+            &[],
+        );
+        let err = YarnPolicy::from_header(&bad_beta, None).expect_err("beta_fast <= beta_slow");
+        assert!(matches!(err, EngError::Checkpoint(_)));
+        assert!(err.describe().contains("beta_fast"));
+
+        // 6. Odd rotary dim and zero rotary dim.
+        let odd_dim = build_header(
+            &[
+                kv_str("general.architecture", "qwen"),
+                kv_u32("qwen.rope.dimension_count", 63),
+                kv_u32("qwen.context_length", 4096),
+            ],
+            &[],
+        );
+        let err = YarnPolicy::from_header(&odd_dim, None).expect_err("odd rotary dim");
+        assert!(matches!(err, EngError::Checkpoint(_)));
+        assert!(err.describe().contains("qwen.rope.dimension_count"));
+
+        let zero_dim = build_header(
+            &[
+                kv_str("general.architecture", "qwen"),
+                kv_u32("qwen.rope.dimension_count", 0),
+                kv_u32("qwen.context_length", 4096),
+            ],
+            &[],
+        );
+        let err = YarnPolicy::from_header(&zero_dim, None).expect_err("zero rotary dim");
+        assert!(matches!(err, EngError::Checkpoint(_)));
+        assert!(err.describe().contains("qwen.rope.dimension_count"));
+
+        // 7. Zero original context length.
+        let zero_orig = build_header(
+            &[
+                kv_str("general.architecture", "qwen"),
+                kv_u32("qwen.rope.dimension_count", 64),
+                kv_u32("qwen.context_length", 4096),
+                kv_str("qwen.rope.scaling.type", "yarn"),
+                kv_f32("qwen.rope.scaling.factor", 2.0),
+                kv_u32("qwen.rope.scaling.original_context_length", 0),
+            ],
+            &[],
+        );
+        let err = YarnPolicy::from_header(&zero_orig, None).expect_err("zero orig ctx");
+        assert!(matches!(err, EngError::Checkpoint(_)));
+        assert!(
+            err.describe()
+                .contains("qwen.rope.scaling.original_context_length")
+        );
+    }
+}
