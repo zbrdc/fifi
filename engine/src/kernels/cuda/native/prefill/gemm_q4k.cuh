@@ -12,7 +12,7 @@
 
 namespace gemm_q_ampere {
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, bool TRAILING_SYNC>
+template <int BM, int BN, int WARPS_M, int WARPS_N, bool TRAILING_SYNC, bool GROUPED = false>
 __device__ __forceinline__ void process_q4k_tile(
         uint8_t *smem,
         const uint8_t * __restrict__ w,
@@ -23,7 +23,9 @@ __device__ __forceinline__ void process_q4k_tile(
         uint32_t * __restrict__ sk_flags,
         uint32_t sk_epoch,
         const uint32_t *sk_epi,
-        int rows, int m, int m_pad, int ld,
+        const int * __restrict__ ids_dst,
+        int *s_dst_col,
+        int rows, int col_end, int x_cols, int x_cols_pad, int ld,
         int n_k256_total,
         int tile_m, int tile_n,
         int kb_start, int kb_end) {
@@ -98,7 +100,7 @@ __device__ __forceinline__ void process_q4k_tile(
     }
 
     issue_w(kb_start, 0);
-    issue_x_k128<BN, true>(sxq_ptr(0), sxd_ptr(0), sxs_ptr(0), x_qs, x_ds, kb_start * 2, tile_n, m, m_pad, tx);
+    issue_x_k128<BN, true, GROUPED>(sxq_ptr(0), sxd_ptr(0), sxs_ptr(0), x_qs, x_ds, kb_start * 2, tile_n, col_end, x_cols, x_cols_pad, tx);
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();
@@ -107,7 +109,7 @@ __device__ __forceinline__ void process_q4k_tile(
                             const float dA0[M_TILES], const float dA1[M_TILES],
                             const uint8_t *sxq, const float *sxd,
                             int g_in_half) {
-        constexpr int N_GRP = (N_TILES >= 8) ? (TRAILING_SYNC ? 2 : 4) : N_TILES;
+        constexpr int N_GRP = (N_TILES >= 8) ? ((TRAILING_SYNC || GROUPED) ? 2 : 4) : N_TILES;
         const int ch_ld = g_in_half * 2 + ((lane >> 3) & 1);
 
         #pragma unroll
@@ -209,10 +211,10 @@ __device__ __forceinline__ void process_q4k_tile(
         const bool has_next = (kb + 1) < kb_end;
         const uint8_t *sw = sw_ptr(w_cur);
 
-        if constexpr (TRAILING_SYNC && BM == 128) {
+        if constexpr ((TRAILING_SYNC || GROUPED) && BM == 128) {
             asm volatile("" : "+r"(tile_m), "+r"(tile_n));
         }
-        issue_x_k128<BN, true>(sxq_ptr(1), sxd_ptr(1), sxs_ptr(w_cur * 2 + 1), x_qs, x_ds, kb * 2 + 1, tile_n, m, m_pad, tx);
+        issue_x_k128<BN, true, GROUPED>(sxq_ptr(1), sxd_ptr(1), sxs_ptr(w_cur * 2 + 1), x_qs, x_ds, kb * 2 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
         cp_async_commit();
         if (has_next) {
             issue_w(kb + 1, w_nxt);
@@ -243,7 +245,7 @@ __device__ __forceinline__ void process_q4k_tile(
         __syncthreads();
 
         if (has_next) {
-            issue_x_k128<BN, true>(sxq_ptr(0), sxd_ptr(0), sxs_ptr(w_nxt * 2 + 0), x_qs, x_ds, (kb + 1) * 2, tile_n, m, m_pad, tx);
+            issue_x_k128<BN, true, GROUPED>(sxq_ptr(0), sxd_ptr(0), sxs_ptr(w_nxt * 2 + 0), x_qs, x_ds, (kb + 1) * 2, tile_n, col_end, x_cols, x_cols_pad, tx);
             cp_async_commit();
         }
 
@@ -311,11 +313,23 @@ __device__ __forceinline__ void process_q4k_tile(
         pred_hi = static_cast<int>(static_cast<int16_t>(pr >> 16));
         epi_mode = static_cast<EpiMode>(sk_epi[11]);
     }
-    store_epilogue<BM, BN, M_TILES, N_TILES, TRAILING_SYNC, false>(
+    store_epilogue<BM, BN, M_TILES, N_TILES, TRAILING_SYNC, false, GROUPED>(
         smem, acc, dst, fixup_buf, sk_flags, sk_epoch, pred_lo, pred_hi, epi_mode, nullptr,
-        warp_m, warp_n, group_id, tid, tx, tile_m, tile_n, rows, m, ld);
+        ids_dst, s_dst_col, warp_m, warp_n, group_id, tid, tx, tile_m, tile_n, rows, col_end, ld);
 }
 
+template <int BM, int BN>
+constexpr size_t q4k_smem_bytes() {
+    constexpr size_t smem_main =
+        2u * BM * 144u +
+        2u * BN * 128u +
+        2u * 4u * BN * sizeof(float) +
+        4u * 4u * (BN + 8u) * sizeof(float);
+    constexpr size_t smem_epi = static_cast<size_t>(BM) * static_cast<size_t>(BN) * sizeof(float);
+    return (smem_main > smem_epi) ? smem_main : smem_epi;
+}
+
+#ifdef GEMM_Q_DEFINE_DENSE_HELPERS
 template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 q4k_mma_dp_kernel(
@@ -337,9 +351,9 @@ q4k_mma_dp_kernel(
         ? dst
         : (dst + static_cast<size_t>(blockIdx.z) * static_cast<size_t>(m) * static_cast<size_t>(rows));
     const int out_ld = (split_k == 1) ? ld : rows;
-    process_q4k_tile<BM, BN, WARPS_M, WARPS_N, false>(
-        smem, w, x_qs, x_ds, out_base, nullptr, nullptr, 0u, nullptr,
-        rows, m, m_pad, out_ld, n_k256,
+    process_q4k_tile<BM, BN, WARPS_M, WARPS_N, false, false>(
+        smem, w, x_qs, x_ds, out_base, nullptr, nullptr, 0u, nullptr, nullptr, nullptr,
+        rows, m, m, m_pad, out_ld, n_k256,
         static_cast<int>(blockIdx.x) * BM, static_cast<int>(blockIdx.y) * BN,
         kb_start, kb_end);
 #else
@@ -446,9 +460,9 @@ q4k_mma_streamk_kernel(
         const uint32_t t_cur = sk_st[8];
         const int tm = static_cast<int>(t_cur % static_cast<uint32_t>(tiles_m));
         const int tn = static_cast<int>(t_cur / static_cast<uint32_t>(tiles_m));
-        process_q4k_tile<BM, BN, WARPS_M, WARPS_N, true>(
-            smem, w, x_qs, x_ds, dst, fixup_buf, sk_flags, sk_epoch, sk_st,
-            rows, m, m_pad, ld, static_cast<int>(n_k256),
+        process_q4k_tile<BM, BN, WARPS_M, WARPS_N, true, false>(
+            smem, w, x_qs, x_ds, dst, fixup_buf, sk_flags, sk_epoch, sk_st, nullptr, nullptr,
+            rows, m, m, m_pad, ld, static_cast<int>(n_k256),
             tm * BM, tn * BN,
             static_cast<int>(sk_st[9]), static_cast<int>(sk_st[10]));
     }
@@ -457,17 +471,6 @@ q4k_mma_streamk_kernel(
     (void)sk_flags; (void)sk_epoch; (void)rows; (void)k; (void)m;
     (void)m_pad; (void)ld; (void)tiles_m; (void)sk_q; (void)sk_r;
 #endif
-}
-
-template <int BM, int BN>
-constexpr size_t q4k_smem_bytes() {
-    constexpr size_t smem_main =
-        2u * BM * 144u +
-        2u * BN * 128u +
-        2u * 4u * BN * sizeof(float) +
-        4u * 4u * (BN + 8u) * sizeof(float);
-    constexpr size_t smem_epi = static_cast<size_t>(BM) * static_cast<size_t>(BN) * sizeof(float);
-    return (smem_main > smem_epi) ? smem_main : smem_epi;
 }
 
 template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
@@ -637,5 +640,95 @@ inline cudaError_t launch_q4k_dense(const void *w, const int8_t *x_qs, const flo
         }
     }
 }
+#endif  // GEMM_Q_DEFINE_DENSE_HELPERS
+
+#ifdef GEMM_Q_DEFINE_MMID_HELPERS
+template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+__global__ void __launch_bounds__(256, MIN_BLOCKS)
+q4k_mma_mmid_kernel(
+        const uint8_t * __restrict__ w,
+        const int8_t  * __restrict__ x_qs,
+        const float   * __restrict__ x_ds,
+        const int     * __restrict__ ids_dst,
+        const int     * __restrict__ expert_bounds,
+        float * __restrict__ dst,
+        size_t expert_stride,
+        int rows, int k, int n_experts, int total_cols, int total_cols_pad, int ld,
+        int tiles_m) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(128) uint8_t smem[];
+    __shared__ int grp[3];
+    __shared__ int s_dst_col[BN];
+    const int tm = static_cast<int>(blockIdx.x % static_cast<unsigned>(tiles_m));
+    const int ct = static_cast<int>(blockIdx.x / static_cast<unsigned>(tiles_m));
+    find_grouped_tile(expert_bounds, n_experts, BN, ct, grp);
+    __syncthreads();
+    if (grp[0] < 0) return;
+
+    const uint8_t *w_expert = w + static_cast<size_t>(grp[0]) * expert_stride;
+    const int n_k256 = k >> 8;
+    process_q4k_tile<BM, BN, WARPS_M, WARPS_N, false, true>(
+        smem, w_expert, x_qs, x_ds, dst, nullptr, nullptr, 0u, nullptr, ids_dst, s_dst_col,
+        rows, grp[2], total_cols, total_cols_pad, ld, n_k256,
+        tm * BM, grp[1], 0, n_k256);
+#else
+    (void)w; (void)x_qs; (void)x_ds; (void)ids_dst; (void)expert_bounds;
+    (void)dst; (void)expert_stride; (void)rows; (void)k; (void)n_experts;
+    (void)total_cols; (void)total_cols_pad; (void)ld; (void)tiles_m;
+#endif
+}
+
+template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+inline cudaError_t launch_q4k_mmid_tile(
+        const uint8_t *w, const int8_t *x_qs, const float *x_ds,
+        const int *ids_dst, const int *expert_bounds, float *dst,
+        size_t expert_stride, int rows, int k, int n_experts, int total_cols, int ld,
+        int device, cudaStream_t stream) {
+    constexpr size_t smem = q4k_smem_bytes<BM, BN>();
+    static std::atomic<uint64_t> done_mask{0ULL};
+    cudaError_t err = ensure_kernel_attrs(
+        q4k_mma_mmid_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>, smem, device, done_mask);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    const int total_cols_pad = pad16(total_cols);
+    const int64_t tiles_m = ceil_div_i64(rows, BM);
+    const int64_t active_experts = (total_cols < n_experts) ? total_cols : n_experts;
+    const int64_t max_col_tiles = ceil_div_i64(total_cols, BN) + active_experts;
+    const int64_t total_blocks = tiles_m * max_col_tiles;
+    q4k_mma_mmid_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>
+        <<<static_cast<unsigned>(total_blocks), 256u, smem, stream>>>(
+            w, x_qs, x_ds, ids_dst, expert_bounds, dst, expert_stride,
+            rows, k, n_experts, total_cols, total_cols_pad, ld, static_cast<int>(tiles_m));
+    return cudaGetLastError();
+}
+
+inline cudaError_t launch_q4k_mmid(
+        const void *w, const int8_t *x_qs, const float *x_ds,
+        const int *ids_dst, const int *expert_bounds, float *dst,
+        size_t expert_stride, int rows, int k, int n_experts, int total_cols, int m, int ld,
+        int device, cudaStream_t stream) {
+    const uint8_t *wb = reinterpret_cast<const uint8_t *>(w);
+    const int64_t tc = static_cast<int64_t>(total_cols);
+    const int64_t ne = static_cast<int64_t>(n_experts);
+    if (m <= 16 || tc <= 16LL * ne) {
+        return launch_q4k_mmid_tile<64, 16, 4, 2, 2>(
+            wb, x_qs, x_ds, ids_dst, expert_bounds, dst, expert_stride,
+            rows, k, n_experts, total_cols, ld, device, stream);
+    } else if (m <= 32 || tc <= 32LL * ne) {
+        return launch_q4k_mmid_tile<64, 32, 4, 2, 2>(
+            wb, x_qs, x_ds, ids_dst, expert_bounds, dst, expert_stride,
+            rows, k, n_experts, total_cols, ld, device, stream);
+    } else if (m <= 64 || tc <= 96LL * ne) {
+        return launch_q4k_mmid_tile<64, 64, 2, 4, 2>(
+            wb, x_qs, x_ds, ids_dst, expert_bounds, dst, expert_stride,
+            rows, k, n_experts, total_cols, ld, device, stream);
+    } else {
+        return launch_q4k_mmid_tile<128, 128, 4, 2, 1>(
+            wb, x_qs, x_ds, ids_dst, expert_bounds, dst, expert_stride,
+            rows, k, n_experts, total_cols, ld, device, stream);
+    }
+}
+#endif  // GEMM_Q_DEFINE_MMID_HELPERS
 
 }  // namespace gemm_q_ampere

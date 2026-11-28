@@ -49,6 +49,21 @@ __device__ __forceinline__ void cp_async_cg_16(void *smem_ptr, const void *gmem_
 #endif
 }
 
+__device__ __forceinline__ void cp_async_ca_4(void *smem_ptr, const void *gmem_ptr, bool pred) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t dst = smem_u32(smem_ptr);
+    const int src_bytes = pred ? 4 : 0;
+    asm volatile(
+        "cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
+        :: "r"(dst), "l"(gmem_ptr), "r"(src_bytes)
+    );
+#else
+    (void)smem_ptr;
+    (void)gmem_ptr;
+    (void)pred;
+#endif
+}
+
 __device__ __forceinline__ void cp_async_commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::);
@@ -296,6 +311,7 @@ inline cudaError_t streamk_active_ctas_per_sm(KernelFn kernel, size_t smem_bytes
     return cudaSuccess;
 }
 
+#ifdef GEMM_Q_DEFINE_DENSE_HELPERS
 /* ============================================================================
  * Universal Q8_1 Activation Quantizer (128-bit LDG.128 + STG.128)
  * ============================================================================ */
@@ -380,27 +396,25 @@ inline cudaError_t launch_quantize_q8_1(const float *x, void *y, int k, int row_
     quantize_q8_1_kernel<<<grid, block, 0, stream>>>(x, x_qs, x_ds, k, row_stride, m, m_pad);
     return cudaGetLastError();
 }
+#endif  // GEMM_Q_DEFINE_DENSE_HELPERS
 
 /* ============================================================================
- * Shared Activation Async Loaders
+ * Shared Activation Async Loaders (Dense & Grouped Expert-Contiguous)
  * ============================================================================ */
 
-template <int BN, bool LOAD_SUM>
+template <int BN, bool LOAD_SUM, bool GROUPED = false>
 __device__ __forceinline__ void issue_x_k128(
         uint8_t *dst_xq, float *dst_xd, float *dst_xs,
         const int8_t * __restrict__ x_qs,
         const float * __restrict__ x_ds,
-        int k128, int tile_n, int m, int m_pad, int tx) {
+        int k128, int tile_n, int col_end, int x_cols, int x_cols_pad, int tx) {
     constexpr int TOTAL_XQ_Q = BN * 8;
     constexpr int XQ_STEPS   = (TOTAL_XQ_Q + 255) / 256;
-    constexpr int Q_PER_ROW  = BN / 4;
-    constexpr int TOTAL_DS_Q = 4 * Q_PER_ROW;
-    constexpr int DS_STEPS   = (TOTAL_DS_Q + 255) / 256;
     constexpr int XD_STRIDE  = BN;
     constexpr int XS_STRIDE  = BN + 8;
 
-    const size_t base_blk = static_cast<size_t>(k128) * static_cast<size_t>(m);
-    const size_t ds_base  = static_cast<size_t>(k128) * 8u * static_cast<size_t>(m_pad);
+    const size_t base_blk = static_cast<size_t>(k128) * static_cast<size_t>(x_cols);
+    const size_t ds_base  = static_cast<size_t>(k128) * 8u * static_cast<size_t>(x_cols_pad);
 
     #pragma unroll
     for (int s = 0; s < XQ_STEPS; ++s) {
@@ -409,7 +423,7 @@ __device__ __forceinline__ void issue_x_k128(
             const int c = idx >> 3;
             const int ch = idx & 7;
             const int gcol = tile_n + c;
-            const bool valid = gcol < m;
+            const bool valid = gcol < col_end;
             const int swiz_ch = ch ^ (c & 7);
             const void *src = valid
                 ? static_cast<const void *>(x_qs + (base_blk + gcol) * 128u + ch * 16)
@@ -418,45 +432,71 @@ __device__ __forceinline__ void issue_x_k128(
         }
     }
 
-    #pragma unroll
-    for (int s = 0; s < DS_STEPS; ++s) {
-        const int idx = s * 256 + tx;
-        if (TOTAL_DS_Q % 256 == 0 || idx < TOTAL_DS_Q) {
-            const int g = idx / Q_PER_ROW;
-            const int q = idx - g * Q_PER_ROW;
-            const int c = q * 4;
-            const int gcol = tile_n + c;
-            const bool valid = gcol < m;
-            const void *src_d = valid
-                ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(g) * m_pad + gcol)
-                : static_cast<const void *>(x_ds);
-            cp_async_cg_16(dst_xd + g * XD_STRIDE + c, src_d, valid);
-            if constexpr (LOAD_SUM) {
-                const void *src_s = valid
-                    ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(4 + g) * m_pad + gcol)
+    if constexpr (!GROUPED) {
+        constexpr int Q_PER_ROW  = BN / 4;
+        constexpr int TOTAL_DS_Q = 4 * Q_PER_ROW;
+        constexpr int DS_STEPS   = (TOTAL_DS_Q + 255) / 256;
+        #pragma unroll
+        for (int s = 0; s < DS_STEPS; ++s) {
+            const int idx = s * 256 + tx;
+            if (TOTAL_DS_Q % 256 == 0 || idx < TOTAL_DS_Q) {
+                const int g = idx / Q_PER_ROW;
+                const int q = idx - g * Q_PER_ROW;
+                const int c = q * 4;
+                const int gcol = tile_n + c;
+                const bool valid = gcol < col_end;
+                const void *src_d = valid
+                    ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(g) * x_cols_pad + gcol)
                     : static_cast<const void *>(x_ds);
-                cp_async_cg_16(dst_xs + g * XS_STRIDE + c, src_s, valid);
+                cp_async_cg_16(dst_xd + g * XD_STRIDE + c, src_d, valid);
+                if constexpr (LOAD_SUM) {
+                    const void *src_s = valid
+                        ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(4 + g) * x_cols_pad + gcol)
+                        : static_cast<const void *>(x_ds);
+                    cp_async_cg_16(dst_xs + g * XS_STRIDE + c, src_s, valid);
+                }
+            }
+        }
+    } else {
+        /* Grouped expert_bounds[e] can be arbitrary (not 4-aligned), so use 4-byte cp.async.ca. */
+        constexpr int TOTAL_DS = 4 * BN;
+        constexpr int DS_STEPS = (TOTAL_DS + 255) / 256;
+        #pragma unroll
+        for (int s = 0; s < DS_STEPS; ++s) {
+            const int idx = s * 256 + tx;
+            if (TOTAL_DS % 256 == 0 || idx < TOTAL_DS) {
+                const int g = idx / BN;
+                const int c = idx - g * BN;
+                const int gcol = tile_n + c;
+                const bool valid = gcol < col_end;
+                const void *src_d = valid
+                    ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(g) * x_cols_pad + gcol)
+                    : static_cast<const void *>(x_ds);
+                cp_async_ca_4(dst_xd + g * XD_STRIDE + c, src_d, valid);
+                if constexpr (LOAD_SUM) {
+                    const void *src_s = valid
+                        ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(4 + g) * x_cols_pad + gcol)
+                        : static_cast<const void *>(x_ds);
+                    cp_async_ca_4(dst_xs + g * XS_STRIDE + c, src_s, valid);
+                }
             }
         }
     }
 }
 
-template <int BN>
+template <int BN, bool GROUPED = false>
 __device__ __forceinline__ void issue_x_k64(
         uint8_t *dst_xq, float *dst_xd,
         const int8_t * __restrict__ x_qs,
         const float * __restrict__ x_ds,
-        int k64, int tile_n, int m, int m_pad, int tx) {
+        int k64, int tile_n, int col_end, int x_cols, int x_cols_pad, int tx) {
     constexpr int TOTAL_XQ_Q = BN * 4;
     constexpr int XQ_STEPS   = (TOTAL_XQ_Q + 255) / 256;
-    constexpr int Q_PER_ROW  = BN / 4;
-    constexpr int TOTAL_DS_Q = 2 * Q_PER_ROW;
-    constexpr int DS_STEPS   = (TOTAL_DS_Q + 255) / 256;
 
     const int k128   = k64 >> 1;
     const int half64 = k64 & 1;
-    const size_t base_blk = static_cast<size_t>(k128) * static_cast<size_t>(m);
-    const size_t ds_base  = static_cast<size_t>(k128) * 8u * static_cast<size_t>(m_pad);
+    const size_t base_blk = static_cast<size_t>(k128) * static_cast<size_t>(x_cols);
+    const size_t ds_base  = static_cast<size_t>(k128) * 8u * static_cast<size_t>(x_cols_pad);
 
     #pragma unroll
     for (int s = 0; s < XQ_STEPS; ++s) {
@@ -465,7 +505,7 @@ __device__ __forceinline__ void issue_x_k64(
             const int c = idx >> 2;
             const int ch = idx & 3;
             const int gcol = tile_n + c;
-            const bool valid = gcol < m;
+            const bool valid = gcol < col_end;
             const int swiz_ch = ch ^ ((c >> 1) & 3);
             const void *src = valid
                 ? static_cast<const void *>(x_qs + (base_blk + gcol) * 128u + (half64 * 4 + ch) * 16)
@@ -474,19 +514,91 @@ __device__ __forceinline__ void issue_x_k64(
         }
     }
 
-    #pragma unroll
-    for (int s = 0; s < DS_STEPS; ++s) {
-        const int idx = s * 256 + tx;
-        if (TOTAL_DS_Q % 256 == 0 || idx < TOTAL_DS_Q) {
-            const int g = idx / Q_PER_ROW;
-            const int q = idx - g * Q_PER_ROW;
-            const int c = q * 4;
-            const int gcol = tile_n + c;
-            const bool valid = gcol < m;
-            const void *src_d = valid
-                ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(half64 * 2 + g) * m_pad + gcol)
-                : static_cast<const void *>(x_ds);
-            cp_async_cg_16(dst_xd + g * BN + c, src_d, valid);
+    if constexpr (!GROUPED) {
+        constexpr int Q_PER_ROW  = BN / 4;
+        constexpr int TOTAL_DS_Q = 2 * Q_PER_ROW;
+        constexpr int DS_STEPS   = (TOTAL_DS_Q + 255) / 256;
+        #pragma unroll
+        for (int s = 0; s < DS_STEPS; ++s) {
+            const int idx = s * 256 + tx;
+            if (TOTAL_DS_Q % 256 == 0 || idx < TOTAL_DS_Q) {
+                const int g = idx / Q_PER_ROW;
+                const int q = idx - g * Q_PER_ROW;
+                const int c = q * 4;
+                const int gcol = tile_n + c;
+                const bool valid = gcol < col_end;
+                const void *src_d = valid
+                    ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(half64 * 2 + g) * x_cols_pad + gcol)
+                    : static_cast<const void *>(x_ds);
+                cp_async_cg_16(dst_xd + g * BN + c, src_d, valid);
+            }
+        }
+    } else {
+        constexpr int TOTAL_DS = 2 * BN;
+        constexpr int DS_STEPS = (TOTAL_DS + 255) / 256;
+        #pragma unroll
+        for (int s = 0; s < DS_STEPS; ++s) {
+            const int idx = s * 256 + tx;
+            if (TOTAL_DS % 256 == 0 || idx < TOTAL_DS) {
+                const int g = idx / BN;
+                const int c = idx - g * BN;
+                const int gcol = tile_n + c;
+                const bool valid = gcol < col_end;
+                const void *src_d = valid
+                    ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(half64 * 2 + g) * x_cols_pad + gcol)
+                    : static_cast<const void *>(x_ds);
+                cp_async_ca_4(dst_xd + g * BN + c, src_d, valid);
+            }
+        }
+    }
+}
+
+/* Warp-cooperative grouped tile locator: maps column tile index `tile` into
+ * {expert, tile_col_lo, expert_col_hi}, or out[0] = -1 when past the last tile. */
+__device__ __forceinline__ void find_grouped_tile(
+        const int * __restrict__ bounds, int n_experts, int bn, int tile, int out[3]) {
+    if (threadIdx.x < 32u) {
+        const int lane = static_cast<int>(threadIdx.x);
+        const int per = (n_experts + 31) / 32;
+        const int e0 = min(lane * per, n_experts);
+        const int e1 = min(e0 + per, n_experts);
+        int count = 0;
+        for (int e = e0; e < e1; ++e) {
+            const int ne = bounds[e + 1] - bounds[e];
+            if (ne > 0) {
+                count += (ne + bn - 1) / bn;
+            }
+        }
+        int inclusive = count;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, inclusive, off);
+            if (lane >= off) {
+                inclusive += v;
+            }
+        }
+        const int exclusive = inclusive - count;
+        const unsigned owner = __ballot_sync(0xffffffffu, tile >= exclusive && tile < inclusive);
+        if (owner == 0u) {
+            if (lane == 0) {
+                out[0] = -1;
+            }
+        } else if (lane == __ffs(owner) - 1) {
+            int t = tile - exclusive;
+            for (int e = e0; e < e1; ++e) {
+                const int lo = bounds[e];
+                const int hi = bounds[e + 1];
+                const int ne = hi - lo;
+                if (ne <= 0) continue;
+                const int tiles = (ne + bn - 1) / bn;
+                if (t < tiles) {
+                    out[0] = e;
+                    out[1] = lo + t * bn;
+                    out[2] = hi;
+                    break;
+                }
+                t -= tiles;
+            }
         }
     }
 }
@@ -506,7 +618,8 @@ enum class EpiMode : int {
     ReduceAndDst = 2,
 };
 
-template <int BM, int BN, int M_TILES, int N_TILES, bool TRAILING_SYNC, bool HAS_Y_SCALE = false>
+template <int BM, int BN, int M_TILES, int N_TILES, bool TRAILING_SYNC, bool HAS_Y_SCALE = false,
+          bool SCATTER_DST = false>
 __device__ __forceinline__ void store_epilogue(
         uint8_t *smem,
         const float acc[M_TILES][N_TILES][4],
@@ -517,8 +630,10 @@ __device__ __forceinline__ void store_epilogue(
         int pred_lo, int pred_hi,
         EpiMode epi_mode,
         const float * __restrict__ y_scale,
+        const int * __restrict__ ids_dst,
+        int *s_dst_col,
         int warp_m, int warp_n, int group_id, int tid, int tx,
-        int tile_m, int tile_n, int rows, int m, int ld) {
+        int tile_m, int tile_n, int rows, int col_end, int ld) {
     __syncthreads();
     float *s_out = reinterpret_cast<float *>(smem);
 
@@ -533,6 +648,12 @@ __device__ __forceinline__ void store_epilogue(
             s_out[(c0 + 1) * BM + r0] = acc[mi][ni][1];
             s_out[(c0 + 0) * BM + r1] = acc[mi][ni][2];
             s_out[(c0 + 1) * BM + r1] = acc[mi][ni][3];
+        }
+    }
+    if constexpr (SCATTER_DST) {
+        if (tx < BN) {
+            const int gcol = tile_n + tx;
+            s_dst_col[tx] = (gcol < col_end) ? ids_dst[gcol] : -1;
         }
     }
     __syncthreads();
@@ -593,14 +714,16 @@ __device__ __forceinline__ void store_epilogue(
             const int row_in = (idx % (BM / 4)) * 4;
             const int gcol = tile_n + col_in;
             const int grow = tile_m + row_in;
-            if (gcol < m) {
+            const int out_col = SCATTER_DST ? s_dst_col[col_in] : gcol;
+            const bool col_valid = SCATTER_DST ? (out_col >= 0) : (gcol < col_end);
+            if (col_valid) {
                 float ys = 1.0f;
                 if constexpr (HAS_Y_SCALE) {
                     if (y_scale != nullptr) {
-                        ys = y_scale[gcol];
+                        ys = y_scale[out_col];
                     }
                 }
-                const size_t dst_off = static_cast<size_t>(gcol) * static_cast<size_t>(ld) + grow;
+                const size_t dst_off = static_cast<size_t>(out_col) * static_cast<size_t>(ld) + grow;
                 if (dst_vec4_ok && grow + 3 < rows) {
                     float4 v = *reinterpret_cast<const float4 *>(s_out + col_in * BM + row_in);
                     if constexpr (HAS_Y_SCALE) {
@@ -629,6 +752,7 @@ __device__ __forceinline__ void store_epilogue(
     }
 }
 
+#ifdef GEMM_Q_DEFINE_DENSE_HELPERS
 /* ============================================================================
  * Shared Split-K Reduction Kernel (supports arbitrary ld and optional y_scale)
  * ============================================================================ */
@@ -714,5 +838,6 @@ inline cudaError_t launch_splitk_reduce(const float *scratch, float *dst, const 
     }
     return cudaGetLastError();
 }
+#endif  // GEMM_Q_DEFINE_DENSE_HELPERS
 
 }  // namespace gemm_q_ampere

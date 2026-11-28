@@ -5,6 +5,7 @@
 #include <climits>
 #include <cstdint>
 
+#define GEMM_Q_DEFINE_DENSE_HELPERS
 #include "abi.h"
 #include "device.h"
 #include "prefill/gemm_q.h"

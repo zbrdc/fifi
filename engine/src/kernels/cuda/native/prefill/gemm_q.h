@@ -32,6 +32,14 @@ extern "C" {
 #define INFERENCE_CUDA_TYPE_NVFP4 40
 #endif
 
+#define INFERENCE_CUDA_GEMM_Q_MAX_EXPERTS 65535
+#define INFERENCE_CUDA_GEMM_Q_MAX_TOKENS 4096
+#define INFERENCE_CUDA_GEMM_Q_MAX_TOP_K 32
+/* Mask 1 of the prefill status word: a router fault row (every slot -1). */
+#define INFERENCE_CUDA_GEMM_Q_IDS_ROUTER_FAULT 0x1
+/* Mask 8 of the prefill status word: any other flagged router id row. */
+#define INFERENCE_CUDA_GEMM_Q_IDS_BAD_ROW 0x8
+
 typedef struct inference_cuda_gemm_q_quantize_args {
     /* [m][row_stride] f32 input activations (16-byte aligned). */
     const void *x;
@@ -91,6 +99,99 @@ int inference_cuda_gemm_q_quantize(const inference_cuda_gemm_q_quantize_args *ar
 int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_args *args,
                                 void *stream, int *out_stage);
 
+typedef struct inference_cuda_gemm_q_build_ids_args {
+    /* Router ids [m][top_k], read-only (4-byte aligned). */
+    const int *ids;
+    /* Guarded copy [m][top_k] (4-byte aligned). */
+    int *ids_g;
+    /* Inverse map [m * top_k]: token slot -> compact column (4-byte aligned). */
+    int *ids_src1;
+    /* Forward map [m * top_k]: compact column -> token slot (4-byte aligned). */
+    int *ids_dst;
+    /* Expert column bounds [n_experts + 1] (4-byte aligned). */
+    int *expert_bounds;
+    /* Optional prefill status word (NULL or 4-byte aligned). */
+    int *status;
+    /* Number of experts, in [1, 65535]. */
+    int n_experts;
+    /* Token count, in [1, 4096]. */
+    int m;
+    /* Routed experts per token, in [1, min(n_experts, 32)]. */
+    int top_k;
+    /* Reserved padding; must be 0. */
+    int pad_;
+} inference_cuda_gemm_q_build_ids_args;
+
+typedef struct inference_cuda_gemm_q_quantize_gather_args {
+    /* [src_rows][row_stride] f32 input activations (16-byte aligned). */
+    const void *x;
+    /* [total_cols] compact column -> token slot map (4-byte aligned). */
+    const int *ids_dst;
+    /* Packed [x_qs][x_ds] output buffer (16-byte aligned, sized by grouped_act_bytes). */
+    void *y;
+    /* Reduction dimension: multiple of 256 in [256, 32768]. */
+    int k;
+    /* Floats between rows of x: multiple of 4, in [k, 1 << 30]. */
+    int row_stride;
+    /* Compact columns (= m * top_k), in [1, 4096 * 32]. */
+    int total_cols;
+    /* Divisor applied to ids_dst[col]: top_k for gate/up, 1 for down. */
+    int x_div;
+    /* Logical rows in x, >= total_cols / x_div. */
+    int src_rows;
+    /* Reserved padding; must be 0. */
+    int pad_;
+} inference_cuda_gemm_q_quantize_gather_args;
+
+typedef struct inference_cuda_gemm_q_mmid_args {
+    /* Weight stack base for expert 0 (16-byte aligned). */
+    const void *w;
+    /* Packed [x_qs][x_ds] compact expert-ordered activations (16-byte aligned). */
+    const void *y;
+    /* [total_cols] compact column -> output column map (4-byte aligned). */
+    const int *ids_dst;
+    /* [n_experts + 1] expert column bounds (4-byte aligned). */
+    const int *expert_bounds;
+    /* [total_cols][ld] f32 destination base (4-byte aligned). */
+    void *dst;
+    /* Optional per-output-column f32 scale [total_cols] for NVFP4 (NULL otherwise). */
+    const float *y_scale;
+    /* Byte stride between consecutive experts in w (>= expert weight bytes, 16-byte aligned). */
+    size_t expert_stride;
+    /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 14 (Q6_K), 40 (NVFP4). */
+    int type;
+    /* Reduction dimension: multiple of 256 in [256, 32768]. */
+    int k;
+    /* Output rows per expert, >= 1. */
+    int n;
+    /* Number of experts, in [1, 65535]. */
+    int n_experts;
+    /* Compact columns (= m * top_k), in [1, 4096 * 32]. */
+    int total_cols;
+    /* Token count (upper bound on columns per expert), in [1, 4096]. */
+    int m;
+    /* Floats between columns of dst, >= col_off + n. */
+    int ld;
+    /* Row offset into each column of dst, >= 0. */
+    int col_off;
+} inference_cuda_gemm_q_mmid_args;
+
+/* Exact packed activation buffer size in bytes for grouped (k, total_cols), or 0 if invalid. */
+size_t inference_cuda_gemm_q_grouped_act_bytes(int k, int total_cols);
+
+/* Guards router ids into ids_g and builds compact expert_bounds, ids_dst, and ids_src1. */
+int inference_cuda_gemm_q_build_ids(const inference_cuda_gemm_q_build_ids_args *args,
+                                    void *stream, int *out_stage);
+
+/* Gather-quantizes f32 rows indexed by ids_dst[col] / x_div into expert-contiguous Q8_1. */
+int inference_cuda_gemm_q_quantize_gather(
+    const inference_cuda_gemm_q_quantize_gather_args *args, void *stream, int *out_stage);
+
+/* Enqueues the in-house Ampere INT8 Tensor Core grouped routed-expert GEMM on stream.
+ * Returns cudaErrorNotSupported on devices below compute capability 8.0. */
+int inference_cuda_gemm_q_mmid(const inference_cuda_gemm_q_mmid_args *args,
+                               void *stream, int *out_stage);
+
 #ifdef __cplusplus
 }
 
@@ -135,6 +236,83 @@ static_assert(offsetof(inference_cuda_gemm_q_dense_args, ld) == 64,
               "dense_args.ld offset changed");
 static_assert(offsetof(inference_cuda_gemm_q_dense_args, col_off) == 68,
               "dense_args.col_off offset changed");
+
+static_assert(sizeof(inference_cuda_gemm_q_build_ids_args) == 64,
+              "inference_cuda_gemm_q_build_ids_args size changed");
+static_assert(offsetof(inference_cuda_gemm_q_build_ids_args, ids) == 0,
+              "build_ids_args.ids offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_build_ids_args, ids_g) == 8,
+              "build_ids_args.ids_g offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_build_ids_args, ids_src1) == 16,
+              "build_ids_args.ids_src1 offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_build_ids_args, ids_dst) == 24,
+              "build_ids_args.ids_dst offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_build_ids_args, expert_bounds) == 32,
+              "build_ids_args.expert_bounds offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_build_ids_args, status) == 40,
+              "build_ids_args.status offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_build_ids_args, n_experts) == 48,
+              "build_ids_args.n_experts offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_build_ids_args, m) == 52,
+              "build_ids_args.m offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_build_ids_args, top_k) == 56,
+              "build_ids_args.top_k offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_build_ids_args, pad_) == 60,
+              "build_ids_args.pad_ offset changed");
+
+static_assert(sizeof(inference_cuda_gemm_q_quantize_gather_args) == 48,
+              "inference_cuda_gemm_q_quantize_gather_args size changed");
+static_assert(offsetof(inference_cuda_gemm_q_quantize_gather_args, x) == 0,
+              "quantize_gather_args.x offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_quantize_gather_args, ids_dst) == 8,
+              "quantize_gather_args.ids_dst offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_quantize_gather_args, y) == 16,
+              "quantize_gather_args.y offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_quantize_gather_args, k) == 24,
+              "quantize_gather_args.k offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_quantize_gather_args, row_stride) == 28,
+              "quantize_gather_args.row_stride offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_quantize_gather_args, total_cols) == 32,
+              "quantize_gather_args.total_cols offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_quantize_gather_args, x_div) == 36,
+              "quantize_gather_args.x_div offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_quantize_gather_args, src_rows) == 40,
+              "quantize_gather_args.src_rows offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_quantize_gather_args, pad_) == 44,
+              "quantize_gather_args.pad_ offset changed");
+
+static_assert(sizeof(inference_cuda_gemm_q_mmid_args) == 88,
+              "inference_cuda_gemm_q_mmid_args size changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, w) == 0,
+              "mmid_args.w offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, y) == 8,
+              "mmid_args.y offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, ids_dst) == 16,
+              "mmid_args.ids_dst offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, expert_bounds) == 24,
+              "mmid_args.expert_bounds offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, dst) == 32,
+              "mmid_args.dst offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, y_scale) == 40,
+              "mmid_args.y_scale offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, expert_stride) == 48,
+              "mmid_args.expert_stride offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, type) == 56,
+              "mmid_args.type offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, k) == 60,
+              "mmid_args.k offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, n) == 64,
+              "mmid_args.n offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, n_experts) == 68,
+              "mmid_args.n_experts offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, total_cols) == 72,
+              "mmid_args.total_cols offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, m) == 76,
+              "mmid_args.m offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, ld) == 80,
+              "mmid_args.ld offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, col_off) == 84,
+              "mmid_args.col_off offset changed");
 #endif
 
 #endif /* INFERENCE_CUDA_PREFILL_GEMM_Q_H */

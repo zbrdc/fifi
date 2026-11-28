@@ -173,6 +173,7 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/q6_f32.cu",
     "src/kernels/cuda/native/resident/matvec_expert_q.cu",
     "src/kernels/cuda/native/prefill/gemm_q.cu",
+    "src/kernels/cuda/native/prefill/gemm_q_mmid.cu",
 ];
 
 /// The vendored llama.cpp MMQ sources that compile to objects. Their build group:

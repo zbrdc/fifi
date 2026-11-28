@@ -379,7 +379,8 @@ __host__ __device__ constexpr size_t type_smem_bytes() {
  * Unified K=256 Tile Processor for Q8_0, Q5_0, Q6_K, and NVFP4
  * ============================================================================ */
 
-template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, bool TRAILING_SYNC>
+template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, bool TRAILING_SYNC,
+          bool GROUPED = false>
 __device__ __forceinline__ void process_typed_tile(
         uint8_t *smem,
         const uint8_t * __restrict__ w,
@@ -391,7 +392,9 @@ __device__ __forceinline__ void process_typed_tile(
         uint32_t sk_epoch,
         const uint32_t *sk_epi,
         const float * __restrict__ y_scale,
-        int rows, int m, int m_pad, int ld,
+        const int * __restrict__ ids_dst,
+        int *s_dst_col,
+        int rows, int col_end, int x_cols, int x_cols_pad, int ld,
         int n_k256_total,
         int tile_m, int tile_n,
         int kb_start, int kb_end) {
@@ -435,7 +438,7 @@ __device__ __forceinline__ void process_typed_tile(
 
     if constexpr (WTYPE == WeightType::Q8_0) {
         issue_w_q8_0_k256<BM>(sw_ptr(0), w, kb_start, tile_m, rows, n_k256_total, tx);
-        issue_x_k64<BN>(sxq_ptr(0), sxd_ptr(0), x_qs, x_ds, kb_start * 4, tile_n, m, m_pad, tx);
+        issue_x_k64<BN, GROUPED>(sxq_ptr(0), sxd_ptr(0), x_qs, x_ds, kb_start * 4, tile_n, col_end, x_cols, x_cols_pad, tx);
         cp_async_commit();
         cp_async_wait<0>();
         __syncthreads();
@@ -501,7 +504,7 @@ __device__ __forceinline__ void process_typed_tile(
             const bool has_next = (kb + 1) < kb_end;
             const uint8_t *sw = sw_ptr(w_cur);
 
-            issue_x_k64<BN>(sxq_ptr(1), sxd_ptr(1), x_qs, x_ds, kb * 4 + 1, tile_n, m, m_pad, tx);
+            issue_x_k64<BN, GROUPED>(sxq_ptr(1), sxd_ptr(1), x_qs, x_ds, kb * 4 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
             cp_async_commit();
             if (has_next) {
                 issue_w_q8_0_k256<BM>(sw_ptr(w_nxt), w, kb + 1, tile_m, rows, n_k256_total, tx);
@@ -518,7 +521,7 @@ __device__ __forceinline__ void process_typed_tile(
             for (int q = 1; q < 3; ++q) {
                 const int x_cur = q & 1;
                 const int x_nxt = x_cur ^ 1;
-                issue_x_k64<BN>(sxq_ptr(x_nxt), sxd_ptr(x_nxt), x_qs, x_ds, kb * 4 + q + 1, tile_n, m, m_pad, tx);
+                issue_x_k64<BN, GROUPED>(sxq_ptr(x_nxt), sxd_ptr(x_nxt), x_qs, x_ds, kb * 4 + q + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
                 cp_async_commit();
 
                 run_q8_sub(sw, sxq_ptr(x_cur), sxd_ptr(x_cur), q * 2 + 0, 0, std::true_type{});
@@ -529,7 +532,7 @@ __device__ __forceinline__ void process_typed_tile(
             }
 
             if (has_next) {
-                issue_x_k64<BN>(sxq_ptr(0), sxd_ptr(0), x_qs, x_ds, (kb + 1) * 4, tile_n, m, m_pad, tx);
+                issue_x_k64<BN, GROUPED>(sxq_ptr(0), sxd_ptr(0), x_qs, x_ds, (kb + 1) * 4, tile_n, col_end, x_cols, x_cols_pad, tx);
                 cp_async_commit();
             }
 
@@ -543,7 +546,7 @@ __device__ __forceinline__ void process_typed_tile(
         }
     } else if constexpr (WTYPE == WeightType::Q5_0) {
         issue_w_q5_0_k256<BM>(sw_ptr(0), w, kb_start, tile_m, rows, n_k256_total, tx);
-        issue_x_k128<BN, false>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kb_start * 2, tile_n, m, m_pad, tx);
+        issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kb_start * 2, tile_n, col_end, x_cols, x_cols_pad, tx);
         cp_async_commit();
         cp_async_wait<0>();
         __syncthreads();
@@ -609,7 +612,7 @@ __device__ __forceinline__ void process_typed_tile(
             const bool has_next = (kb + 1) < kb_end;
             const uint8_t *sw = sw_ptr(w_cur);
 
-            issue_x_k128<BN, false>(sxq_ptr(1), sxd_ptr(1), nullptr, x_qs, x_ds, kb * 2 + 1, tile_n, m, m_pad, tx);
+            issue_x_k128<BN, false, GROUPED>(sxq_ptr(1), sxd_ptr(1), nullptr, x_qs, x_ds, kb * 2 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
             cp_async_commit();
             if (has_next) {
                 issue_w_q5_0_k256<BM>(sw_ptr(w_nxt), w, kb + 1, tile_m, rows, n_k256_total, tx);
@@ -626,7 +629,7 @@ __device__ __forceinline__ void process_typed_tile(
             __syncthreads();
 
             if (has_next) {
-                issue_x_k128<BN, false>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, (kb + 1) * 2, tile_n, m, m_pad, tx);
+                issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, (kb + 1) * 2, tile_n, col_end, x_cols, x_cols_pad, tx);
                 cp_async_commit();
             }
 
@@ -706,7 +709,7 @@ __device__ __forceinline__ void process_typed_tile(
         if constexpr (WTYPE == WeightType::NVFP4) {
             uint32_t d4_reg;
             uint2 qs_reg[BM == 128 ? 4 : 2];
-            issue_x_k128<BN, false>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kb_start * 2, tile_n, m, m_pad, tx);
+            issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kb_start * 2, tile_n, col_end, x_cols, x_cols_pad, tx);
             cp_async_commit();
             prefetch_w_nvfp4<BM>(d4_reg, qs_reg, w, kb_start, 0, tile_m, rows, n_k256_total, tx);
             store_w_nvfp4<BM>(reinterpret_cast<uint32_t *>(sw_ptr(0)),
@@ -718,7 +721,7 @@ __device__ __forceinline__ void process_typed_tile(
             for (int kb = kb_start; kb < kb_end; ++kb) {
                 const bool has_next = (kb + 1) < kb_end;
 
-                issue_x_k128<BN, false>(sxq_ptr(1), sxd_ptr(1), nullptr, x_qs, x_ds, kb * 2 + 1, tile_n, m, m_pad, tx);
+                issue_x_k128<BN, false, GROUPED>(sxq_ptr(1), sxd_ptr(1), nullptr, x_qs, x_ds, kb * 2 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
                 cp_async_commit();
                 prefetch_w_nvfp4<BM>(d4_reg, qs_reg, w, kb, 1, tile_m, rows, n_k256_total, tx);
 
@@ -732,7 +735,7 @@ __device__ __forceinline__ void process_typed_tile(
                 __syncthreads();
 
                 if (has_next) {
-                    issue_x_k128<BN, false>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, (kb + 1) * 2, tile_n, m, m_pad, tx);
+                    issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, (kb + 1) * 2, tile_n, col_end, x_cols, x_cols_pad, tx);
                     cp_async_commit();
                     prefetch_w_nvfp4<BM>(d4_reg, qs_reg, w, kb + 1, 0, tile_m, rows, n_k256_total, tx);
                 }
@@ -754,7 +757,7 @@ __device__ __forceinline__ void process_typed_tile(
             uint32_t meta_sc = 0u;
             const int kh_start = kb_start * 2;
             const int kh_end   = kb_end * 2;
-            issue_x_k128<BN, false>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kh_start, tile_n, m, m_pad, tx);
+            issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kh_start, tile_n, col_end, x_cols, x_cols_pad, tx);
             cp_async_commit();
             prefetch_w_q6_k<BM>(ql_reg, qh_reg, meta_d, meta_sc,
                                 w, kh_start >> 1, 0, true, tile_m, rows, n_k256_total, tx);
@@ -774,7 +777,7 @@ __device__ __forceinline__ void process_typed_tile(
                     if constexpr (TRAILING_SYNC && BM == 128) {
                         asm volatile("" : "+r"(tile_m), "+r"(tile_n));
                     }
-                    issue_x_k128<BN, false>(sxq_ptr(nxt), sxd_ptr(nxt), nullptr, x_qs, x_ds, kh_n, tile_n, m, m_pad, tx);
+                    issue_x_k128<BN, false, GROUPED>(sxq_ptr(nxt), sxd_ptr(nxt), nullptr, x_qs, x_ds, kh_n, tile_n, col_end, x_cols, x_cols_pad, tx);
                     cp_async_commit();
                     prefetch_w_q6_k<BM>(ql_reg, qh_reg, meta_d, meta_sc,
                                         w, kh_n >> 1, kh_n & 1, (kh_n & 1) == 0,
@@ -804,11 +807,12 @@ __device__ __forceinline__ void process_typed_tile(
         epi_mode = static_cast<EpiMode>(sk_epi[11]);
     }
     constexpr bool HAS_Y_SCALE = (WTYPE == WeightType::NVFP4);
-    store_epilogue<BM, BN, M_TILES, N_TILES, TRAILING_SYNC, HAS_Y_SCALE>(
+    store_epilogue<BM, BN, M_TILES, N_TILES, TRAILING_SYNC, HAS_Y_SCALE, GROUPED>(
         smem, acc, dst, fixup_buf, sk_flags, sk_epoch, pred_lo, pred_hi, epi_mode, y_scale,
-        warp_m, warp_n, group_id, tid, tx, tile_m, tile_n, rows, m, ld);
+        ids_dst, s_dst_col, warp_m, warp_n, group_id, tid, tx, tile_m, tile_n, rows, col_end, ld);
 }
 
+#ifdef GEMM_Q_DEFINE_DENSE_HELPERS
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 gemm_q_type_dp_kernel(
@@ -832,9 +836,9 @@ gemm_q_type_dp_kernel(
         : (dst + static_cast<size_t>(blockIdx.z) * static_cast<size_t>(m) * static_cast<size_t>(rows));
     const int out_ld = (split_k == 1) ? ld : rows;
     const float *ys = (split_k == 1) ? y_scale : nullptr;
-    process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, false>(
-        smem, w, x_qs, x_ds, out_base, nullptr, nullptr, 0u, nullptr, ys,
-        rows, m, m_pad, out_ld, n_k256,
+    process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, false, false>(
+        smem, w, x_qs, x_ds, out_base, nullptr, nullptr, 0u, nullptr, ys, nullptr, nullptr,
+        rows, m, m, m_pad, out_ld, n_k256,
         static_cast<int>(blockIdx.x) * BM, static_cast<int>(blockIdx.y) * BN,
         kb_start, kb_end);
 #else
@@ -942,9 +946,9 @@ gemm_q_type_streamk_kernel(
         const uint32_t t_cur = sk_st[8];
         const int tm = static_cast<int>(t_cur % static_cast<uint32_t>(tiles_m));
         const int tn = static_cast<int>(t_cur / static_cast<uint32_t>(tiles_m));
-        process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, true>(
-            smem, w, x_qs, x_ds, dst, fixup_buf, sk_flags, sk_epoch, sk_st, y_scale,
-            rows, m, m_pad, ld, static_cast<int>(n_k256),
+        process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, true, false>(
+            smem, w, x_qs, x_ds, dst, fixup_buf, sk_flags, sk_epoch, sk_st, y_scale, nullptr, nullptr,
+            rows, m, m, m_pad, ld, static_cast<int>(n_k256),
             tm * BM, tn * BN,
             static_cast<int>(sk_st[9]), static_cast<int>(sk_st[10]));
     }
@@ -1224,5 +1228,97 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
         }
     }
 }
+#endif  // GEMM_Q_DEFINE_DENSE_HELPERS
+
+#ifdef GEMM_Q_DEFINE_MMID_HELPERS
+template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+__global__ void __launch_bounds__(256, MIN_BLOCKS)
+gemm_q_type_mmid_kernel(
+        const uint8_t * __restrict__ w,
+        const int8_t  * __restrict__ x_qs,
+        const float   * __restrict__ x_ds,
+        const int     * __restrict__ ids_dst,
+        const int     * __restrict__ expert_bounds,
+        float * __restrict__ dst,
+        const float * __restrict__ y_scale,
+        size_t expert_stride,
+        int rows, int k, int n_experts, int total_cols, int total_cols_pad, int ld,
+        int tiles_m) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(128) uint8_t smem[];
+    __shared__ int grp[3];
+    __shared__ int s_dst_col[BN];
+    const int tm = static_cast<int>(blockIdx.x % static_cast<unsigned>(tiles_m));
+    const int ct = static_cast<int>(blockIdx.x / static_cast<unsigned>(tiles_m));
+    find_grouped_tile(expert_bounds, n_experts, BN, ct, grp);
+    __syncthreads();
+    if (grp[0] < 0) return;
+
+    const uint8_t *w_expert = w + static_cast<size_t>(grp[0]) * expert_stride;
+    const int n_k256 = k >> 8;
+    process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, false, true>(
+        smem, w_expert, x_qs, x_ds, dst, nullptr, nullptr, 0u, nullptr, y_scale, ids_dst, s_dst_col,
+        rows, grp[2], total_cols, total_cols_pad, ld, n_k256,
+        tm * BM, grp[1], 0, n_k256);
+#else
+    (void)w; (void)x_qs; (void)x_ds; (void)ids_dst; (void)expert_bounds;
+    (void)dst; (void)y_scale; (void)expert_stride; (void)rows; (void)k;
+    (void)n_experts; (void)total_cols; (void)total_cols_pad; (void)ld; (void)tiles_m;
+#endif
+}
+
+template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+inline cudaError_t launch_typed_mmid_tile(
+        const uint8_t *w, const int8_t *x_qs, const float *x_ds,
+        const int *ids_dst, const int *expert_bounds, float *dst, const float *y_scale,
+        size_t expert_stride, int rows, int k, int n_experts, int total_cols, int ld,
+        int device, cudaStream_t stream) {
+    constexpr size_t smem = type_smem_bytes<WTYPE, BM, BN>();
+    static std::atomic<uint64_t> done_mask{0ULL};
+    cudaError_t err = ensure_kernel_attrs(
+        gemm_q_type_mmid_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>, smem, device, done_mask);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    const int total_cols_pad = pad16(total_cols);
+    const int64_t tiles_m = ceil_div_i64(rows, BM);
+    const int64_t active_experts = (total_cols < n_experts) ? total_cols : n_experts;
+    const int64_t max_col_tiles = ceil_div_i64(total_cols, BN) + active_experts;
+    const int64_t total_blocks = tiles_m * max_col_tiles;
+    gemm_q_type_mmid_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>
+        <<<static_cast<unsigned>(total_blocks), 256u, smem, stream>>>(
+            w, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
+            rows, k, n_experts, total_cols, total_cols_pad, ld, static_cast<int>(tiles_m));
+    return cudaGetLastError();
+}
+
+template <WeightType WTYPE>
+inline cudaError_t launch_typed_mmid(
+        const void *w, const int8_t *x_qs, const float *x_ds,
+        const int *ids_dst, const int *expert_bounds, float *dst, const float *y_scale,
+        size_t expert_stride, int rows, int k, int n_experts, int total_cols, int m, int ld,
+        int device, cudaStream_t stream) {
+    const uint8_t *wb = reinterpret_cast<const uint8_t *>(w);
+    const int64_t tc = static_cast<int64_t>(total_cols);
+    const int64_t ne = static_cast<int64_t>(n_experts);
+    if (m <= 16 || tc <= 16LL * ne) {
+        return launch_typed_mmid_tile<WTYPE, 64, 16, 4, 2, 2>(
+            wb, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
+            rows, k, n_experts, total_cols, ld, device, stream);
+    } else if (m <= 32 || tc <= 32LL * ne) {
+        return launch_typed_mmid_tile<WTYPE, 64, 32, 4, 2, 2>(
+            wb, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
+            rows, k, n_experts, total_cols, ld, device, stream);
+    } else if (m <= 64 || tc <= 96LL * ne) {
+        return launch_typed_mmid_tile<WTYPE, 64, 64, 4, 2, 2>(
+            wb, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
+            rows, k, n_experts, total_cols, ld, device, stream);
+    } else {
+        return launch_typed_mmid_tile<WTYPE, 128, 128, 4, 2, 1>(
+            wb, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
+            rows, k, n_experts, total_cols, ld, device, stream);
+    }
+}
+#endif  // GEMM_Q_DEFINE_MMID_HELPERS
 
 }  // namespace gemm_q_ampere
