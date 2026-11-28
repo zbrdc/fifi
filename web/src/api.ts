@@ -349,6 +349,43 @@ export function getReady(signal?: AbortSignal): Promise<ReadyBody> {
   return getJson<ReadyBody>("/ready", false, signal);
 }
 
+/** Exchanges a bearer key for a loopback HttpOnly session cookie when supported.
+ * Returns "cookie" on 204, "unsupported" when the server does not expose the route (404/403),
+ * and throws ApiError("unauthorized") when the server rejects the key. */
+export async function createWebSession(
+  apiKey: string,
+  signal?: AbortSignal
+): Promise<"cookie" | "unsupported"> {
+  let res: Response;
+  try {
+    res = await fetch("/v1/web-session", {
+      method: "POST",
+      signal,
+      credentials: "same-origin",
+      headers: { Authorization: "Bearer " + apiKey },
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") throw err;
+    throw new ApiError("Server unreachable.", "network", 0);
+  }
+  if (res.status === 204) return "cookie";
+  if (res.status === 404 || res.status === 403) return "unsupported";
+  throw await toApiError(res);
+}
+
+/** Revokes the loopback HttpOnly web session cookie when supported. */
+export async function deleteWebSession(signal?: AbortSignal): Promise<void> {
+  try {
+    await fetch("/v1/web-session", {
+      method: "DELETE",
+      signal,
+      credentials: "same-origin",
+    });
+  } catch {
+    // Best effort: local state still clears even if the server is already offline.
+  }
+}
+
 export function listModels(signal?: AbortSignal): Promise<ModelList> {
   return getJson<ModelList>("/v1/models", true, signal);
 }

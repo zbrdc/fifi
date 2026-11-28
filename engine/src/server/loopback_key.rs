@@ -171,6 +171,10 @@ fn make_private_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
+pub(crate) fn generate_token() -> std::io::Result<String> {
+    generate()
+}
+
 fn generate() -> std::io::Result<String> {
     let mut bytes = [0_u8; KEY_BYTES];
     random_bytes(&mut bytes)?;

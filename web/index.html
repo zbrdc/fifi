@@ -5,14 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
     <title>fifi</title>
-    <script>
-      // Theme before first paint. store.ts owns the persisted value.
-      try {
-        var s = JSON.parse(localStorage.getItem("fifi-settings") || "{}");
-        if (s.theme === "light" || s.theme === "dark")
-          document.documentElement.dataset.theme = s.theme;
-      } catch (e) {}
-    </script>
     <link rel="stylesheet" href="/src/styles/tokens.css" />
     <link rel="stylesheet" href="/src/styles/app.css" />
     <link rel="stylesheet" href="/src/styles/models.css" />

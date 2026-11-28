@@ -3,7 +3,7 @@
  * live telemetry, inline authentication, the model picker, and the chat list.
  */
 
-import { type Model } from "./api";
+import { createWebSession, deleteWebSession, type Model } from "./api";
 import { AboutView, applyTheme } from "./about";
 import { ChatView } from "./chat";
 import { Drawer } from "./drawer";
@@ -143,6 +143,7 @@ function main(): void {
   onStorageError((message) => showNotice(message));
 
   let authManualOpen = false;
+  let webSessionActive = false;
   let lastReplyTokPerSec: number | null = null;
   let streaming = false;
   let latestSnapshot: LiveSnapshot | null = null;
@@ -150,9 +151,13 @@ function main(): void {
   let currentView: ViewName = "chat";
 
   function syncAuthControls(): void {
-    const hasKey = loadApiKey() !== "";
-    authForget.hidden = !hasKey;
-    authTrigger.textContent = hasKey ? "API key · set" : "API key";
+    const hasAuth = loadApiKey() !== "" || webSessionActive;
+    authForget.hidden = !hasAuth;
+    authTrigger.textContent = webSessionActive
+      ? "Session · active"
+      : loadApiKey() !== ""
+        ? "API key · set"
+        : "API key";
   }
 
   function openAuthBar(reason: string, focus = true): void {
@@ -267,13 +272,20 @@ function main(): void {
     }
 
     if (snap.healthOk && snap.unauthorized) {
+      webSessionActive = false;
+      syncAuthControls();
       if (authBar.hidden) {
         authReason.textContent = "API key required";
-        syncAuthControls();
         authBar.hidden = false;
       }
-    } else if (!authManualOpen) {
-      authBar.hidden = true;
+    } else {
+      if (snap.healthOk && !snap.unauthorized && loadApiKey() === "" && snap.models !== null) {
+        webSessionActive = true;
+        syncAuthControls();
+      }
+      if (!authManualOpen) {
+        authBar.hidden = true;
+      }
     }
   }
 
@@ -343,17 +355,36 @@ function main(): void {
     authShow.setAttribute("aria-pressed", String(reveal));
   });
 
-  authBar.addEventListener("submit", (e) => {
+  authBar.addEventListener("submit", async (e) => {
     e.preventDefault();
-    saveApiKey(authInput.value.trim());
+    const key = authInput.value.trim();
+    if (key === "") return;
+    try {
+      const mode = await createWebSession(key);
+      if (mode === "cookie") {
+        // The server holds the HttpOnly session cookie; drop the raw key from JS memory.
+        saveApiKey("");
+        webSessionActive = true;
+      } else {
+        saveApiKey(key);
+        webSessionActive = false;
+      }
+    } catch {
+      authReason.textContent = "The server rejected the API key. Check the key and try again.";
+      authInput.focus();
+      return;
+    }
+    authInput.value = "";
     syncAuthControls();
     closeAuthBar();
     void triggerRefresh(true);
     if (currentView === "models") void modelsView.refresh(true);
   });
 
-  authForget.addEventListener("click", () => {
+  authForget.addEventListener("click", async () => {
+    await deleteWebSession();
     saveApiKey("");
+    webSessionActive = false;
     authInput.value = "";
     syncAuthControls();
     void triggerRefresh(true);
@@ -363,7 +394,14 @@ function main(): void {
 
   authTrigger.addEventListener("click", () => {
     if (!authBar.hidden) closeAuthBar();
-    else openAuthBar("Kept in memory for this page only.", true);
+    else {
+      openAuthBar(
+        webSessionActive
+          ? "Authenticated via loopback HttpOnly session cookie."
+          : "Enter your bearer API key to start a loopback web session.",
+        true
+      );
+    }
     closeSidebar();
   });
 

@@ -166,7 +166,9 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     if !cfg!(test) {
         state.hf().sweep_partials();
     }
-    state = state.with_sample_trace(config.sample_trace);
+    state = state
+        .with_sample_trace(config.sample_trace)
+        .with_loopback_listener(bound.ip().is_loopback());
     state.set_supervised_engines(config.supervised_engines);
     if let Some(web_dir) = &config.web_dir {
         // Refuse at startup, with the path named, rather than serving a
@@ -179,7 +181,7 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
                 web_dir.display()
             )));
         }
-        eprintln!("web UI: serving {} at /", web_dir.display());
+        eprintln!("web UI: serving {} at http://{bound}/", web_dir.display());
         state = state.with_web_dir(web_dir.clone());
     }
     // After every builder: the hub's download events land in the
@@ -1088,10 +1090,13 @@ pub(crate) async fn serve(
             eprintln!("enginesrv: cannot set TCP_NODELAY on an accepted connection: {error}");
         }
     });
-    let served = axum::serve(listener, router(Arc::clone(&state)))
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|error| StartupError(format!("server failure: {error}")));
+    let served = axum::serve(
+        listener,
+        router(Arc::clone(&state)).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .map_err(|error| StartupError(format!("server failure: {error}")));
     served?;
     // The supervised workers are this server's own processes: a server
     // that stops takes their memory off the card with it.

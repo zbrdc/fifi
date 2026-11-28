@@ -43,6 +43,7 @@ pub(crate) mod supervisor;
 mod testkit;
 mod tokenize;
 mod validate;
+mod web_session;
 mod wire;
 
 pub use config::{

@@ -98,6 +98,12 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         app = app
             .route("/", get(web_index))
             .route("/assets/{*path}", get(web_asset));
+        if state.web_sessions_enabled() {
+            app = app.route(
+                "/v1/web-session",
+                post(create_web_session).delete(delete_web_session),
+            );
+        }
     }
     app.fallback(unknown_route)
         .method_not_allowed_fallback(unknown_route)
@@ -147,7 +153,22 @@ async fn web_index(State(state): State<Arc<AppState>>) -> Response {
     match web_file(&state, std::path::Path::new("index.html")) {
         // The shell names the hashed assets, so it is revalidated every
         // load; a rebuilt frontend is never masked by a cached shell.
-        Some((body, content_type)) => web_response(body, content_type, "no-cache"),
+        Some((body, content_type)) => (
+            [
+                (axum::http::header::CONTENT_TYPE, content_type),
+                (axum::http::header::CACHE_CONTROL, "no-cache"),
+                (
+                    axum::http::header::HeaderName::from_static("x-content-type-options"),
+                    "nosniff",
+                ),
+                (
+                    axum::http::header::CONTENT_SECURITY_POLICY,
+                    super::web_session::WEB_CSP,
+                ),
+            ],
+            body,
+        )
+            .into_response(),
         None => unknown_route().await.into_response(),
     }
 }
@@ -163,11 +184,24 @@ async fn web_asset(State(state): State<Arc<AppState>>, Path(path): Path<String>)
     }
 }
 
-async fn require_auth(
-    State(state): State<Arc<AppState>>,
-    mut request: Request,
-    next: Next,
-) -> Response {
+fn peer_addr(request: &Request) -> Option<std::net::SocketAddr> {
+    request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0)
+}
+
+async fn create_web_session(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    use super::web_session::{is_loopback_peer, set_cookie_header, validate_same_origin};
+    if !state.web_sessions_enabled() {
+        return unknown_route().await.into_response();
+    }
+    if !is_loopback_peer(peer_addr(&request)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(status) = validate_same_origin(request.method(), request.headers()) {
+        return status.into_response();
+    }
     if request
         .headers()
         .get_all(axum::http::header::AUTHORIZATION)
@@ -177,13 +211,100 @@ async fn require_auth(
     {
         return ServerError::Unauthorized.into_response();
     }
-    match authenticate_bearer(request.headers(), state.keys()) {
-        Ok(tenant) => {
-            request.extensions_mut().insert(tenant);
-            next.run(request).await
-        }
-        Err(error) => error.into_response(),
+    let tenant = match authenticate_bearer(request.headers(), state.keys()) {
+        Ok(tenant) => tenant,
+        Err(error) => return error.into_response(),
+    };
+    let token = match state
+        .web_sessions()
+        .create(tenant, std::time::Instant::now())
+    {
+        Ok(token) => token,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let cookie = set_cookie_header(&token);
+    let Ok(cookie_val) = axum::http::HeaderValue::from_str(&cookie) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            ),
+            (axum::http::header::SET_COOKIE, cookie_val),
+        ],
+    )
+        .into_response()
+}
+
+async fn delete_web_session(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    use super::web_session::{
+        clear_cookie_header, extract_session_cookie, is_loopback_peer, validate_same_origin,
+    };
+    if !state.web_sessions_enabled() {
+        return unknown_route().await.into_response();
     }
+    if !is_loopback_peer(peer_addr(&request)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(status) = validate_same_origin(request.method(), request.headers()) {
+        return status.into_response();
+    }
+    if let Some(token) = extract_session_cookie(request.headers()) {
+        state.web_sessions().revoke(token);
+    }
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::SET_COOKIE, clear_cookie_header()),
+        ],
+    )
+        .into_response()
+}
+
+async fn require_auth(
+    State(state): State<Arc<AppState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let auth_count = request
+        .headers()
+        .get_all(axum::http::header::AUTHORIZATION)
+        .iter()
+        .count();
+    if auth_count > 1 {
+        return ServerError::Unauthorized.into_response();
+    }
+    if auth_count == 1 {
+        return match authenticate_bearer(request.headers(), state.keys()) {
+            Ok(tenant) => {
+                request.extensions_mut().insert(tenant);
+                next.run(request).await
+            }
+            Err(error) => error.into_response(),
+        };
+    }
+    if state.web_sessions_enabled()
+        && super::web_session::is_loopback_peer(peer_addr(&request))
+        && let Some(token) = super::web_session::extract_session_cookie(request.headers())
+    {
+        if let Err(status) =
+            super::web_session::validate_same_origin(request.method(), request.headers())
+        {
+            return status.into_response();
+        }
+        if let Some(tenant) = state
+            .web_sessions()
+            .verify_and_touch(token, std::time::Instant::now())
+        {
+            request.extensions_mut().insert(tenant);
+            return next.run(request).await;
+        }
+    }
+    ServerError::Unauthorized.into_response()
 }
 
 /// The auth of the `/v1/messages` routes: the Anthropic `x-api-key` header or the bearer form.
@@ -990,9 +1111,185 @@ mod tests {
     #[tokio::test]
     async fn without_a_web_dir_the_root_stays_a_json_404() {
         let (state, _engine) = one_engine_state();
-        let (status, _h, body) = testkit::send(&router(state), testkit::get("/", None)).await;
+        let app = router(state);
+        let (status, _h, body) = testkit::send(&app, testkit::get("/", None)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(testkit::json_of(&body)["error"]["code"], "not_found");
+        // Without web_dir, /v1/web-session stays 404 too.
+        let (status, _h, _b) = testkit::send(
+            &app,
+            testkit::post_bytes("/v1/web-session", Some(testkit::API_KEY), Vec::new()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn loopback_web_session_cookie_lifecycle_and_security_boundaries() {
+        use axum::extract::ConnectInfo;
+        use axum::http::{HeaderValue, header};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("index.html"), "<!doctype html>").expect("index");
+        let engine = testkit::engine(Vec::new());
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let state = Arc::new(
+            AppState::new(testkit::API_KEY, vec![entry])
+                .with_web_dir(dir.path().to_path_buf())
+                .with_loopback_listener(true),
+        );
+        let app = router(state);
+
+        let loopback_peer = ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51234));
+        let remote_peer = ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9)),
+            51234,
+        ));
+
+        // Web index carries strict CSP header.
+        let (status, headers, _body) = testkit::send(&app, testkit::get("/", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.contains("script-src 'self'") && v.contains("frame-ancestors 'none'")
+                })
+        );
+
+        // Non-loopback peer cannot mint a web session.
+        let mut remote_post =
+            testkit::post_bytes("/v1/web-session", Some(testkit::API_KEY), Vec::new());
+        remote_post.extensions_mut().insert(remote_peer);
+        remote_post
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:18791"));
+        remote_post.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:18791"),
+        );
+        let (status, _, _) = testkit::send(&app, remote_post).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Missing Origin on POST /v1/web-session is rejected.
+        let mut no_origin =
+            testkit::post_bytes("/v1/web-session", Some(testkit::API_KEY), Vec::new());
+        no_origin.extensions_mut().insert(loopback_peer);
+        no_origin
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:18791"));
+        let (status, _, _) = testkit::send(&app, no_origin).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Valid loopback same-origin Bearer exchange mints HttpOnly SameSite=Strict cookie.
+        let mut create = testkit::post_bytes("/v1/web-session", Some(testkit::API_KEY), Vec::new());
+        create.extensions_mut().insert(loopback_peer);
+        create
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:18791"));
+        create.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:18791"),
+        );
+        let (status, headers, _) = testkit::send(&app, create).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let set_cookie = headers
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("set-cookie");
+        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
+        let cookie_pair = set_cookie
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .to_string();
+
+        // Cookie authenticates GET /v1/models on loopback same-origin.
+        let mut get_models = testkit::get("/v1/models", None);
+        get_models.extensions_mut().insert(loopback_peer);
+        get_models
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:18791"));
+        get_models
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+        let (status, _, _) = testkit::send(&app, get_models).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Cookie is ignored on non-loopback peer.
+        let mut remote_cookie = testkit::get("/v1/models", None);
+        remote_cookie.extensions_mut().insert(remote_peer);
+        remote_cookie
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:18791"));
+        remote_cookie
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+        let (status, _, _) = testkit::send(&app, remote_cookie).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Cross-site request with valid cookie is rejected with 403.
+        let mut cross_site = testkit::get("/v1/models", None);
+        cross_site.extensions_mut().insert(loopback_peer);
+        cross_site
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:18791"));
+        cross_site
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        cross_site
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+        let (status, _, _) = testkit::send(&app, cross_site).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Explicit bad Bearer header does NOT fall back to a valid cookie.
+        let mut bad_bearer = testkit::get("/v1/models", Some("sk-wrong"));
+        bad_bearer.extensions_mut().insert(loopback_peer);
+        bad_bearer
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:18791"));
+        bad_bearer
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+        let (status, _, _) = testkit::send(&app, bad_bearer).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // DELETE /v1/web-session revokes the session immediately.
+        let mut logout = testkit::request("DELETE", "/v1/web-session", None);
+        logout.extensions_mut().insert(loopback_peer);
+        logout
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:18791"));
+        logout.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:18791"),
+        );
+        logout
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+        let (status, headers, _) = testkit::send(&app, logout).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            headers
+                .get(header::SET_COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("Max-Age=0"))
+        );
+
+        let mut after_logout = testkit::get("/v1/models", None);
+        after_logout.extensions_mut().insert(loopback_peer);
+        after_logout
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("127.0.0.1:18791"));
+        after_logout
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+        let (status, _, _) = testkit::send(&app, after_logout).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

@@ -111,6 +111,8 @@ pub(crate) struct ModelServeArgs {
     pub(crate) context_limit: Option<u32>,
     pub(crate) kv_dtype: Option<String>,
     pub(crate) listen: Option<String>,
+    pub(crate) web_dir: Option<PathBuf>,
+    pub(crate) web_auto: bool,
     pub(crate) print_config: bool,
 }
 
@@ -158,6 +160,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ModelServeArgs, StartupError
                 index += 1;
                 parsed.listen = Some(value("--listen", args, index)?);
             }
+            "--web" => parsed.web_auto = true,
+            "--web-dir" => {
+                index += 1;
+                parsed.web_dir = Some(PathBuf::from(value("--web-dir", args, index)?));
+            }
             "--print-config" => parsed.print_config = true,
             other => {
                 return Err(StartupError(format!(
@@ -171,7 +178,55 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ModelServeArgs, StartupError
     Ok(parsed)
 }
 
-const USAGE: &str = "usage: enginesrv serve [--model <dir|file.gguf|name|org/repo[:QUANT]>] [--tokenizer-dir <dir>] [--family <name>] [--context <n>] [--kv f32|q8|bf16] [--listen <addr>] [--print-config]";
+const USAGE: &str = "usage: enginesrv serve [--model <dir|file.gguf|name|org/repo[:QUANT]>] [--tokenizer-dir <dir>] [--family <name>] [--context <n>] [--kv f32|q8|bf16] [--listen <addr>] [--web | --web-dir <dir>] [--print-config]";
+
+/// Locates a built `web/dist` directory relative to cwd or the running binary when `--web` is passed.
+fn discover_web_dir() -> Result<PathBuf, StartupError> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("web").join("dist"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("web").join("dist"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("web"));
+        let mut ancestor = dir;
+        for _ in 0..4 {
+            candidates.push(ancestor.join("web").join("dist"));
+            let Some(parent) = ancestor.parent() else {
+                break;
+            };
+            ancestor = parent;
+        }
+    }
+    for candidate in &candidates {
+        if candidate.join("index.html").is_file() {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(StartupError(
+        "serve --web: could not find a built web/dist/index.html; run `npm run build` in web/ or pass `--web-dir <path>`"
+            .into(),
+    ))
+}
+
+fn resolve_web_dir(args: &ModelServeArgs) -> Result<Option<PathBuf>, StartupError> {
+    if let Some(dir) = &args.web_dir {
+        if dir.as_os_str().is_empty() {
+            return Err(StartupError(
+                "serve --web-dir: path must not be empty".into(),
+            ));
+        }
+        return Ok(Some(dir.clone()));
+    }
+    if args.web_auto {
+        return Ok(Some(discover_web_dir()?));
+    }
+    Ok(None)
+}
 
 /// What discovery chose: the family, the weight format, and the
 /// options that carry them. Every other option stays the resolver's
@@ -490,13 +545,16 @@ fn vet(args: &ModelServeArgs) -> Result<Vetted, StartupError> {
 /// configuration and any qualification acknowledgement before the
 /// engines start.
 pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError> {
+    // Resolve `--web` / `--web-dir` up front so a missing frontend build fails before any download.
+    let web_dir = resolve_web_dir(args)?;
     // Refused before the resolution: a hub name would download the whole quant first.
     if args.family.as_deref() == Some(sensenova::FAMILY) {
         refuse_non_qwen36_flags(sensenova::FAMILY, args)?;
     }
     // An `org/repo` id names a hub-cache download (the GUI's model
     // page, or `hf download`); a literal existing path always wins.
-    let args = resolve_model_dir(args)?;
+    let mut args = resolve_model_dir(args)?;
+    args.web_dir = web_dir;
     let Vetted {
         args,
         discovered,
@@ -579,7 +637,7 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
         prefix_reuse: Some(false),
         sample_trace: false,
         supervised_engines: false,
-        web_dir: None,
+        web_dir: args.web_dir.clone(),
         engines: vec![EngineConfig {
             id: family.to_string(),
             model_dir: args.model_dir.clone(),
@@ -623,12 +681,15 @@ pub(crate) fn config_json(config: &Config) -> String {
         if let Some(limit) = engine.context_limit {
             entry["context_limit"] = json!(limit);
         }
-        let document = json!({
+        let mut document = json!({
             "listen": config.listen,
             "api_key_env": config.api_key_env,
             "prefix_reuse": config.prefix_reuse,
             "engines": [entry],
         });
+        if let Some(web_dir) = &config.web_dir {
+            document["web_dir"] = json!(web_dir.display().to_string());
+        }
         return serde_json::to_string_pretty(&document).expect("the built config is valid JSON");
     }
     let mut q36 = serde_json::Map::new();
@@ -654,12 +715,15 @@ pub(crate) fn config_json(config: &Config) -> String {
     } else if let Some(context_limit) = engine.context_limit {
         entry["context_limit"] = json!(context_limit);
     }
-    let document = json!({
+    let mut document = json!({
         "listen": config.listen,
         "api_key_env": config.api_key_env,
         "prefix_reuse": config.prefix_reuse,
         "engines": [entry],
     });
+    if let Some(web_dir) = &config.web_dir {
+        document["web_dir"] = json!(web_dir.display().to_string());
+    }
     serde_json::to_string_pretty(&document).expect("the built config is valid JSON")
 }
 
@@ -1855,5 +1919,29 @@ mod tests {
         args.kv_dtype = Some("q8".to_string());
         let error = discover(&args).unwrap_err();
         assert!(error.0.contains("--kv is not an option"), "{}", error.0);
+    }
+
+    #[test]
+    fn web_flags_are_opt_in_and_propagate_to_printed_config() {
+        let bare = parse_args(&[]).expect("default args");
+        assert!(!bare.web_auto);
+        assert!(bare.web_dir.is_none());
+
+        let auto = parse_args(&["--web".to_string()]).expect("web auto");
+        assert!(auto.web_auto);
+        assert!(auto.web_dir.is_none());
+
+        let explicit = parse_args(&["--web-dir".to_string(), "web/dist".to_string()])
+            .expect("explicit web-dir");
+        assert_eq!(explicit.web_dir.as_deref(), Some(Path::new("web/dist")));
+
+        let dir = directory_of_architecture("raon1");
+        let mut args = args_for(dir.path());
+        args.web_dir = Some(PathBuf::from("web/dist"));
+        let discovered = discover(&args).expect("discovers");
+        let config = super::config_from(&discovered, &args);
+        assert_eq!(config.web_dir.as_deref(), Some(Path::new("web/dist")));
+        let printed = super::config_json(&config);
+        assert!(printed.contains(r#""web_dir": "web/dist""#), "{printed}");
     }
 }

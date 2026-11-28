@@ -138,6 +138,10 @@ pub(crate) struct AppState {
     prompt_memory: Arc<Mutex<HashMap<String, Vec<u32>>>>,
     /// The built frontend directory served at `/`, when configured.
     web_dir: Option<std::path::PathBuf>,
+    /// True when the listening socket is bound to a loopback address.
+    loopback_listener: bool,
+    /// In-memory loopback web sessions (revoked automatically on restart).
+    web_sessions: super::web_session::WebSessionStore,
     /// Named-session bindings: session id → engine id and last use
     /// (Unix milliseconds). Bounded by SESSION_CAP with LRU eviction.
     sessions: Mutex<HashMap<String, (String, u64)>>,
@@ -235,6 +239,8 @@ impl AppState {
             traces: SamplerTraceRing::default(),
             prompt_memory: Arc::new(Mutex::new(HashMap::new())),
             web_dir: None,
+            loopback_listener: false,
+            web_sessions: super::web_session::WebSessionStore::new(),
             sessions: Mutex::new(HashMap::new()),
             workers: Arc::new(super::supervisor::WorkerSupervisor::new()),
             supervised_engines: std::sync::atomic::AtomicBool::new(false),
@@ -284,8 +290,22 @@ impl AppState {
         self
     }
 
+    pub(crate) fn with_loopback_listener(mut self, loopback: bool) -> Self {
+        self.loopback_listener = loopback;
+        self
+    }
+
     pub(crate) fn web_dir(&self) -> Option<&std::path::Path> {
         self.web_dir.as_deref()
+    }
+
+    /// Loopback web sessions are active only when `web_dir` is served on a loopback socket.
+    pub(crate) fn web_sessions_enabled(&self) -> bool {
+        self.web_dir.is_some() && self.loopback_listener
+    }
+
+    pub(crate) fn web_sessions(&self) -> &super::web_session::WebSessionStore {
+        &self.web_sessions
     }
 
     pub(crate) fn note_prompt(&self, model: &str, ids: &[u32]) -> u32 {

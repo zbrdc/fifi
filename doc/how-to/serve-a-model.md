@@ -30,6 +30,8 @@ A bare GGUF file selects its family from its architecture: `qwen35moe` is Qwen3.
 | `--context <n>` | Context limit in tokens, for the families that take one. |
 | `--kv f32\|q8\|bf16` | KV cache format, for the families that take one. |
 | `--listen <addr>` | Listen address. It must be on this machine. |
+| `--web` | Serve the built web UI from `web/dist` at `/` (auto-discovered relative to cwd or binary). See [Use the web UI](web-ui.md). |
+| `--web-dir <dir>` | Serve the built web UI from `<dir>` at `/`. |
 | `--print-config` | Print the configuration file that this start is equal to, and exit. |
 
 To change anything else, print the configuration with `--print-config`, edit it, and start with `--config`. See the [configuration reference](../reference/configuration.md).

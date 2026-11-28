@@ -2481,6 +2481,40 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/Model"
+  /v1/web-session:
+    post:
+      operationId: createWebSession
+      summary: Exchange a bearer API key for a loopback HttpOnly web session cookie (server extension)
+      description: >-
+        Active only when `web_dir` is served on a loopback socket. Validates
+        loopback peer, same-origin `Origin` and `Sec-Fetch-Site`, and the
+        `Authorization: Bearer` key, then sets an in-memory `HttpOnly; SameSite=Strict`
+        session cookie (`fifi_session`) with bounded idle (2h) and absolute (8h)
+        lifetimes. Revoked on `DELETE /v1/web-session` or server restart.
+      responses:
+        "204":
+          description: Session cookie set.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Rejected non-loopback or cross-site request.
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      operationId: deleteWebSession
+      summary: Revoke the current loopback web session cookie (server extension)
+      description: >-
+        Active only when `web_dir` is served on a loopback socket. Validates
+        loopback peer and same-origin headers, revokes the active session token
+        from memory, and clears the `fifi_session` cookie.
+      security: []
+      responses:
+        "204":
+          description: Session revoked and cookie cleared.
+        "403":
+          description: Rejected non-loopback or cross-site request.
+        "404":
+          $ref: "#/components/responses/NotFound"
   /v1/system:
     get:
       operationId: getSystem

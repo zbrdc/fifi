@@ -205,6 +205,8 @@ pub(crate) async fn add(
             context_limit: body.context_limit,
             kv_dtype: body.kv_dtype.clone(),
             listen: None,
+            web_dir: None,
+            web_auto: false,
             print_config: false,
         };
         let mut config = match &bare_family {
