@@ -26,7 +26,7 @@ pub(crate) const KV_INT8_G32: KvFormat = KvFormat::Int8 {
 pub(crate) const POISON_BYTE: u8 = 0xA5;
 
 /// Fixed-state object role name used when exporting recurrent buffers into [`SlabLayout`].
-pub(crate) const FIXED_STATE_KIND: &str = "step-delta";
+pub(crate) const FIXED_STATE_KIND: &str = "deltanet";
 
 const CHECKSUM_DOMAIN: &[u8] = b"fifi-step-state-checksum-v1\0";
 const F32_BYTES: usize = size_of::<f32>();
@@ -281,41 +281,234 @@ impl RecurrentLayout {
 /// Geometry of one attention visit's KV planes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AttentionSpec {
-    pub(crate) format: KvFormat,
+    pub(crate) k_format: KvFormat,
+    /// `None` denotes a single-plane latent visit with zero V bytes.
+    pub(crate) v_format: Option<KvFormat>,
     pub(crate) row_shape: KvRowShape,
     pub(crate) sliding: Option<SlidingWindow>,
+}
+
+impl AttentionSpec {
+    /// Two-plane attention visit where keys and values share `format`.
+    pub(crate) fn uniform(
+        format: KvFormat,
+        row_shape: KvRowShape,
+        sliding: Option<SlidingWindow>,
+    ) -> Self {
+        Self {
+            k_format: format,
+            v_format: Some(format),
+            row_shape,
+            sliding,
+        }
+    }
+
+    /// Two-plane attention visit with independent key and value formats.
+    pub(crate) fn asymmetric(
+        k_format: KvFormat,
+        v_format: KvFormat,
+        row_shape: KvRowShape,
+        sliding: Option<SlidingWindow>,
+    ) -> Self {
+        Self {
+            k_format,
+            v_format: Some(v_format),
+            row_shape,
+            sliding,
+        }
+    }
+
+    /// Single-plane latent attention visit (K plane only; 0-byte V plane).
+    pub(crate) fn single_plane(
+        format: KvFormat,
+        row_shape: KvRowShape,
+        sliding: Option<SlidingWindow>,
+    ) -> Self {
+        Self {
+            k_format: format,
+            v_format: None,
+            row_shape,
+            sliding,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlaneMetrics {
+    payload_bytes_per_row: usize,
+    scale_bytes_per_row: usize,
+    codes_bytes: usize,
+    scales_bytes: usize,
+    codes_aligned: usize,
+    scales_aligned: usize,
+    plane_scales_offset: usize,
+    plane_bytes: usize,
+    exact_bytes: usize,
+    slab_bytes: usize,
+}
+
+impl PlaneMetrics {
+    fn empty() -> Self {
+        Self {
+            payload_bytes_per_row: 0,
+            scale_bytes_per_row: 0,
+            codes_bytes: 0,
+            scales_bytes: 0,
+            codes_aligned: 0,
+            scales_aligned: 0,
+            plane_scales_offset: 0,
+            plane_bytes: 0,
+            exact_bytes: 0,
+            slab_bytes: 0,
+        }
+    }
+
+    fn compute(
+        format: KvFormat,
+        row_shape: KvRowShape,
+        physical_rows: usize,
+        batch_slots: usize,
+        align: usize,
+        plane_label: &str,
+    ) -> Result<Self, EngError> {
+        let heads_kv =
+            usize::try_from(row_shape.heads_kv).map_err(|_| mem_overflow("attention kv heads"))?;
+        let head_dim =
+            usize::try_from(row_shape.head_dim).map_err(|_| mem_overflow("attention head dim"))?;
+        if heads_kv == 0 || head_dim == 0 {
+            return Err(EngError::BadRequest(
+                "step state layout: attention kv heads and head_dim must be nonzero".to_owned(),
+            ));
+        }
+        let row_elements = checked_mul(heads_kv, head_dim, "attention row elements")?;
+        let payload_bytes_per_row = usize::try_from(format.payload_bytes(row_shape)?)
+            .map_err(|_| mem_overflow("kv payload bytes per row"))?;
+        let scale_bytes_per_row = usize::try_from(format.scale_bytes(row_shape)?)
+            .map_err(|_| mem_overflow("kv scale bytes per row"))?;
+        let _ = format.plane_position_bytes(row_shape)?;
+
+        // Guard 32-bit CUDA offset products: slot * rows * stride for elements and bytes.
+        let _ = check_i32_index_product(
+            batch_slots,
+            physical_rows,
+            row_elements,
+            "kv plane elements",
+        )?;
+        let _ = check_i32_index_product(
+            batch_slots,
+            physical_rows,
+            payload_bytes_per_row,
+            "kv plane payload bytes",
+        )?;
+        if scale_bytes_per_row > 0 {
+            let _ = check_i32_index_product(
+                batch_slots,
+                physical_rows,
+                scale_bytes_per_row,
+                "kv plane scale bytes",
+            )?;
+        }
+
+        let codes_bytes =
+            checked_mul(physical_rows, payload_bytes_per_row, "kv plane codes bytes")?;
+        let scales_bytes =
+            checked_mul(physical_rows, scale_bytes_per_row, "kv plane scales bytes")?;
+        let codes_aligned = align_up(codes_bytes, align)?;
+        let scales_aligned = align_up(scales_bytes, align)?;
+
+        let (plane_scales_offset, plane_bytes) = if scale_bytes_per_row == 0 {
+            (codes_bytes, codes_bytes)
+        } else {
+            let plane_total =
+                checked_add(codes_aligned, scales_aligned, "quantized kv plane bytes")?;
+            (codes_aligned, plane_total)
+        };
+        // Verify one standalone plane buffer also fits 32-bit CUDA byte indexing.
+        let _ = check_i32_index_product(batch_slots, 1, plane_bytes, plane_label)?;
+
+        let exact_bytes = checked_add(codes_bytes, scales_bytes, "plane exact bytes")?;
+        let slab_bytes = checked_add(codes_aligned, scales_aligned, "plane slab bytes")?;
+        Ok(Self {
+            payload_bytes_per_row,
+            scale_bytes_per_row,
+            codes_bytes,
+            scales_bytes,
+            codes_aligned,
+            scales_aligned,
+            plane_scales_offset,
+            plane_bytes,
+            exact_bytes,
+            slab_bytes,
+        })
+    }
 }
 
 /// Resolved byte layout of one attention visit's K and V planes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AttentionVisitLayout {
-    pub(crate) format: KvFormat,
+    pub(crate) k_format: KvFormat,
+    /// `None` for single-plane latent visits with 0 V bytes.
+    pub(crate) v_format: Option<KvFormat>,
     pub(crate) row_shape: KvRowShape,
     pub(crate) sliding: Option<SlidingWindow>,
     /// Physical rows allocated in each plane (`ring_capacity` for sliding visits, else `rows`).
     pub(crate) physical_rows: usize,
-    pub(crate) payload_bytes_per_row: usize,
-    pub(crate) scale_bytes_per_row: usize,
-    pub(crate) plane_bytes_per_row: usize,
-    /// Offset of the scale sub-region inside a single K or V plane buffer.
-    pub(crate) plane_scales_offset: usize,
-    /// Byte size of one standalone K or V plane buffer (used by [`Slots::plane`]).
-    pub(crate) plane_bytes: usize,
+    pub(crate) k_payload_bytes_per_row: usize,
+    pub(crate) k_scale_bytes_per_row: usize,
+    /// Offset of the scale sub-region inside a standalone K plane buffer.
+    pub(crate) k_plane_scales_offset: usize,
+    /// Byte size of one standalone K plane buffer.
+    pub(crate) k_plane_bytes: usize,
+    pub(crate) v_payload_bytes_per_row: usize,
+    pub(crate) v_scale_bytes_per_row: usize,
+    /// Offset of the scale sub-region inside a standalone V plane buffer (0 when single-plane).
+    pub(crate) v_plane_scales_offset: usize,
+    /// Byte size of one standalone V plane buffer (0 when single-plane).
+    pub(crate) v_plane_bytes: usize,
     /// Regions inside the unified state slab.
     pub(crate) k_codes: ByteSpan,
     pub(crate) k_scales: ByteSpan,
     pub(crate) v_codes: ByteSpan,
     pub(crate) v_scales: ByteSpan,
-    /// Exact payload bytes across K and V (`2 * physical_rows * plane_bytes_per_row`).
+    /// Exact payload + scale bytes across K (and V when present).
     pub(crate) exact_layer_bytes: usize,
     /// Alignment-rounded footprint of K and V in the unified slab.
     pub(crate) slab_layer_bytes: usize,
 }
 
+#[derive(Clone, Copy)]
+struct PlaneSlabSpec {
+    format: KvFormat,
+    codes_base: usize,
+    scales_base: usize,
+    payload_bytes_per_row: usize,
+    scale_bytes_per_row: usize,
+}
+
 impl AttentionVisitLayout {
-    /// Whether this visit stores quantized scale planes alongside code planes.
+    /// Whether this visit allocates only a single K/latent plane (no V plane).
+    pub(crate) fn is_single_plane(&self) -> bool {
+        self.v_format.is_none()
+    }
+
+    /// Returns the shared format when K and V exist and use the same [`KvFormat`].
+    pub(crate) fn uniform_format(&self) -> Option<KvFormat> {
+        self.v_format.filter(|&vf| vf == self.k_format)
+    }
+
+    /// Whether the K plane stores quantized scales alongside code bytes.
+    pub(crate) fn has_k_scales(&self) -> bool {
+        self.k_scale_bytes_per_row > 0
+    }
+
+    /// Whether the V plane exists and stores quantized scales alongside code bytes.
+    pub(crate) fn has_v_scales(&self) -> bool {
+        self.v_scale_bytes_per_row > 0
+    }
+
+    /// Whether either K or V stores quantized scale planes alongside code planes.
     pub(crate) fn has_scales(&self) -> bool {
-        self.scale_bytes_per_row > 0
+        self.has_k_scales() || self.has_v_scales()
     }
 
     /// Logical-order `(start_cell, row_count)` runs for `committed_rows`.
@@ -332,8 +525,83 @@ impl AttentionVisitLayout {
         }
     }
 
+    fn append_plane_runs(
+        &self,
+        runs: &mut Vec<Run>,
+        cell_runs: &[(usize, usize)],
+        plane: PlaneSlabSpec,
+    ) -> Result<(), EngError> {
+        match plane.format {
+            KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32 => {
+                for &(start_cell, row_count) in cell_runs {
+                    let byte_off =
+                        checked_mul(start_cell, plane.payload_bytes_per_row, "kv run offset")?;
+                    let bytes =
+                        checked_mul(row_count, plane.payload_bytes_per_row, "kv run bytes")?;
+                    if bytes > 0 {
+                        runs.push(Run {
+                            slab: checked_add(plane.codes_base, byte_off, "kv slab run")?,
+                            bytes,
+                        });
+                    }
+                }
+            }
+            KvFormat::Int8 { .. } | KvFormat::Affine8 { .. } => {
+                let heads_kv = usize::try_from(self.row_shape.heads_kv)
+                    .map_err(|_| mem_overflow("kv heads"))?;
+                let head_dim = usize::try_from(self.row_shape.head_dim)
+                    .map_err(|_| mem_overflow("head dim"))?;
+                let scale_per_head_row =
+                    plane.scale_bytes_per_row.checked_div(heads_kv).unwrap_or(0);
+                let head_code_stride =
+                    checked_mul(self.physical_rows, head_dim, "head code stride")?;
+                let head_scale_stride =
+                    checked_mul(self.physical_rows, scale_per_head_row, "head scale stride")?;
+                for head in 0..heads_kv {
+                    let head_base = checked_add(
+                        plane.codes_base,
+                        checked_mul(head, head_code_stride, "head code base")?,
+                        "head code slab base",
+                    )?;
+                    for &(start_cell, row_count) in cell_runs {
+                        let off = checked_mul(start_cell, head_dim, "code cell offset")?;
+                        let bytes = checked_mul(row_count, head_dim, "code run bytes")?;
+                        if bytes > 0 {
+                            runs.push(Run {
+                                slab: checked_add(head_base, off, "code slab run")?,
+                                bytes,
+                            });
+                        }
+                    }
+                }
+                if scale_per_head_row > 0 {
+                    for head in 0..heads_kv {
+                        let head_base = checked_add(
+                            plane.scales_base,
+                            checked_mul(head, head_scale_stride, "head scale base")?,
+                            "head scale slab base",
+                        )?;
+                        for &(start_cell, row_count) in cell_runs {
+                            let off =
+                                checked_mul(start_cell, scale_per_head_row, "scale cell offset")?;
+                            let bytes =
+                                checked_mul(row_count, scale_per_head_row, "scale run bytes")?;
+                            if bytes > 0 {
+                                runs.push(Run {
+                                    slab: checked_add(head_base, off, "scale slab run")?,
+                                    bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Slab [`Run`]s for one attention visit at `committed_rows` positions, in export order
-    /// (`K codes`, `K scales`, `V codes`, `V scales`).
+    /// (`K codes`, `K scales`, and when `v_format` is `Some`, `V codes`, `V scales`).
     ///
     /// Float formats store position-major `[position][kv_head][head_dim]`; 8-bit quantized formats
     /// store head-major `[kv_head][cell][head_dim]` codes and `[kv_head][cell][groups]` scales.
@@ -344,81 +612,29 @@ impl AttentionVisitLayout {
             return Ok(Vec::new());
         }
         let mut runs = Vec::new();
-        match self.format {
-            KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32 => {
-                for base in [self.k_codes.offset, self.v_codes.offset] {
-                    for &(start_cell, row_count) in &cell_runs {
-                        let byte_off =
-                            checked_mul(start_cell, self.payload_bytes_per_row, "kv run offset")?;
-                        let bytes =
-                            checked_mul(row_count, self.payload_bytes_per_row, "kv run bytes")?;
-                        if bytes > 0 {
-                            runs.push(Run {
-                                slab: checked_add(base, byte_off, "kv slab run")?,
-                                bytes,
-                            });
-                        }
-                    }
-                }
-            }
-            KvFormat::Int8 { .. } | KvFormat::Affine8 { .. } => {
-                let heads_kv = usize::try_from(self.row_shape.heads_kv)
-                    .map_err(|_| mem_overflow("kv heads"))?;
-                let head_dim = usize::try_from(self.row_shape.head_dim)
-                    .map_err(|_| mem_overflow("head dim"))?;
-                let scale_per_head_row =
-                    self.scale_bytes_per_row.checked_div(heads_kv).unwrap_or(0);
-                let head_code_stride =
-                    checked_mul(self.physical_rows, head_dim, "head code stride")?;
-                let head_scale_stride =
-                    checked_mul(self.physical_rows, scale_per_head_row, "head scale stride")?;
-                for (codes_base, scales_base) in [
-                    (self.k_codes.offset, self.k_scales.offset),
-                    (self.v_codes.offset, self.v_scales.offset),
-                ] {
-                    for head in 0..heads_kv {
-                        let head_base = checked_add(
-                            codes_base,
-                            checked_mul(head, head_code_stride, "head code base")?,
-                            "head code slab base",
-                        )?;
-                        for &(start_cell, row_count) in &cell_runs {
-                            let off = checked_mul(start_cell, head_dim, "code cell offset")?;
-                            let bytes = checked_mul(row_count, head_dim, "code run bytes")?;
-                            if bytes > 0 {
-                                runs.push(Run {
-                                    slab: checked_add(head_base, off, "code slab run")?,
-                                    bytes,
-                                });
-                            }
-                        }
-                    }
-                    if scale_per_head_row > 0 {
-                        for head in 0..heads_kv {
-                            let head_base = checked_add(
-                                scales_base,
-                                checked_mul(head, head_scale_stride, "head scale base")?,
-                                "head scale slab base",
-                            )?;
-                            for &(start_cell, row_count) in &cell_runs {
-                                let off = checked_mul(
-                                    start_cell,
-                                    scale_per_head_row,
-                                    "scale cell offset",
-                                )?;
-                                let bytes =
-                                    checked_mul(row_count, scale_per_head_row, "scale run bytes")?;
-                                if bytes > 0 {
-                                    runs.push(Run {
-                                        slab: checked_add(head_base, off, "scale slab run")?,
-                                        bytes,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        self.append_plane_runs(
+            &mut runs,
+            &cell_runs,
+            PlaneSlabSpec {
+                format: self.k_format,
+                codes_base: self.k_codes.offset,
+                scales_base: self.k_scales.offset,
+                payload_bytes_per_row: self.k_payload_bytes_per_row,
+                scale_bytes_per_row: self.k_scale_bytes_per_row,
+            },
+        )?;
+        if let Some(v_format) = self.v_format {
+            self.append_plane_runs(
+                &mut runs,
+                &cell_runs,
+                PlaneSlabSpec {
+                    format: v_format,
+                    codes_base: self.v_codes.offset,
+                    scales_base: self.v_scales.offset,
+                    payload_bytes_per_row: self.v_payload_bytes_per_row,
+                    scale_bytes_per_row: self.v_scale_bytes_per_row,
+                },
+            )?;
         }
         Ok(runs)
     }
@@ -471,12 +687,27 @@ impl StepStateLayoutBuilder {
         sliding: Option<SlidingWindow>,
     ) -> Self {
         self.attention.reserve(count);
+        let spec = AttentionSpec::uniform(format, row_shape, sliding);
         for _ in 0..count {
-            self.attention.push(AttentionSpec {
-                format,
-                row_shape,
-                sliding,
-            });
+            self.attention.push(spec);
+        }
+        self
+    }
+
+    /// Appends `count` attention visits with independent key and value formats, head geometry and
+    /// sliding policy.
+    pub(crate) fn attention_asymmetric(
+        mut self,
+        count: usize,
+        k_format: KvFormat,
+        v_format: KvFormat,
+        row_shape: KvRowShape,
+        sliding: Option<SlidingWindow>,
+    ) -> Self {
+        self.attention.reserve(count);
+        let spec = AttentionSpec::asymmetric(k_format, v_format, row_shape, sliding);
+        for _ in 0..count {
+            self.attention.push(spec);
         }
         self
     }
@@ -572,94 +803,43 @@ impl StepStateLayoutBuilder {
                 sliding.validate()?;
             }
             let physical_rows = spec.sliding.map_or(self.rows, |s| s.ring_capacity);
-            let heads_kv = usize::try_from(spec.row_shape.heads_kv)
-                .map_err(|_| mem_overflow("attention kv heads"))?;
-            let head_dim = usize::try_from(spec.row_shape.head_dim)
-                .map_err(|_| mem_overflow("attention head dim"))?;
-            if heads_kv == 0 || head_dim == 0 {
-                return Err(EngError::BadRequest(
-                    "step state layout: attention kv heads and head_dim must be nonzero".to_owned(),
-                ));
-            }
-            let row_elements = checked_mul(heads_kv, head_dim, "attention row elements")?;
-            let payload_bytes_per_row = usize::try_from(spec.format.payload_bytes(spec.row_shape)?)
-                .map_err(|_| mem_overflow("kv payload bytes per row"))?;
-            let scale_bytes_per_row = usize::try_from(spec.format.scale_bytes(spec.row_shape)?)
-                .map_err(|_| mem_overflow("kv scale bytes per row"))?;
-            let plane_bytes_per_row =
-                usize::try_from(spec.format.plane_position_bytes(spec.row_shape)?)
-                    .map_err(|_| mem_overflow("kv plane bytes per row"))?;
-
-            // Guard 32-bit CUDA offset products: slot * rows * stride for elements and bytes.
-            let _ = check_i32_index_product(
-                self.batch_slots,
+            let k_metrics = PlaneMetrics::compute(
+                spec.k_format,
+                spec.row_shape,
                 physical_rows,
-                row_elements,
-                "kv plane elements",
-            )?;
-            let _ = check_i32_index_product(
                 self.batch_slots,
-                physical_rows,
-                payload_bytes_per_row,
-                "kv plane payload bytes",
+                self.align,
+                "k standalone plane bytes",
             )?;
-            if scale_bytes_per_row > 0 {
-                let _ = check_i32_index_product(
-                    self.batch_slots,
+            let v_metrics = match spec.v_format {
+                Some(vf) => PlaneMetrics::compute(
+                    vf,
+                    spec.row_shape,
                     physical_rows,
-                    scale_bytes_per_row,
-                    "kv plane scale bytes",
-                )?;
-            }
+                    self.batch_slots,
+                    self.align,
+                    "v standalone plane bytes",
+                )?,
+                None => PlaneMetrics::empty(),
+            };
 
-            let plane_codes_bytes =
-                checked_mul(physical_rows, payload_bytes_per_row, "kv plane codes bytes")?;
-            let plane_scales_bytes =
-                checked_mul(physical_rows, scale_bytes_per_row, "kv plane scales bytes")?;
-
-            let k_codes = ByteSpan::new(cursor, plane_codes_bytes, self.align)?;
+            let k_codes = ByteSpan::new(cursor, k_metrics.codes_bytes, self.align)?;
             cursor = k_codes.aligned_end()?;
-            let k_scales = ByteSpan::new(cursor, plane_scales_bytes, self.align)?;
+            let k_scales = ByteSpan::new(cursor, k_metrics.scales_bytes, self.align)?;
             cursor = k_scales.aligned_end()?;
-            let v_codes = ByteSpan::new(cursor, plane_codes_bytes, self.align)?;
+            let v_codes = ByteSpan::new(cursor, v_metrics.codes_bytes, self.align)?;
             cursor = v_codes.aligned_end()?;
-            let v_scales = ByteSpan::new(cursor, plane_scales_bytes, self.align)?;
+            let v_scales = ByteSpan::new(cursor, v_metrics.scales_bytes, self.align)?;
             cursor = v_scales.aligned_end()?;
 
-            let (plane_scales_offset, plane_bytes) = if scale_bytes_per_row == 0 {
-                (plane_codes_bytes, plane_codes_bytes)
-            } else {
-                let plane_total = checked_add(
-                    k_codes.aligned_bytes,
-                    k_scales.aligned_bytes,
-                    "quantized kv plane bytes",
-                )?;
-                (k_codes.aligned_bytes, plane_total)
-            };
-            // Verify one standalone plane buffer also fits 32-bit CUDA byte indexing.
-            let _ = check_i32_index_product(
-                self.batch_slots,
-                1,
-                plane_bytes,
-                "kv standalone plane bytes",
-            )?;
-
-            let exact_layer_bytes = checked_mul(
-                checked_add(plane_codes_bytes, plane_scales_bytes, "plane exact bytes")?,
-                2,
+            let exact_layer_bytes = checked_add(
+                k_metrics.exact_bytes,
+                v_metrics.exact_bytes,
                 "layer exact kv bytes",
             )?;
             let slab_layer_bytes = checked_add(
-                checked_add(
-                    k_codes.aligned_bytes,
-                    k_scales.aligned_bytes,
-                    "k slab bytes",
-                )?,
-                checked_add(
-                    v_codes.aligned_bytes,
-                    v_scales.aligned_bytes,
-                    "v slab bytes",
-                )?,
+                k_metrics.slab_bytes,
+                v_metrics.slab_bytes,
                 "layer slab bytes",
             )?;
             accumulated_kv_exact =
@@ -668,15 +848,19 @@ impl StepStateLayoutBuilder {
                 checked_add(accumulated_kv_slab, slab_layer_bytes, "total kv slab")?;
 
             attention.push(AttentionVisitLayout {
-                format: spec.format,
+                k_format: spec.k_format,
+                v_format: spec.v_format,
                 row_shape: spec.row_shape,
                 sliding: spec.sliding,
                 physical_rows,
-                payload_bytes_per_row,
-                scale_bytes_per_row,
-                plane_bytes_per_row,
-                plane_scales_offset,
-                plane_bytes,
+                k_payload_bytes_per_row: k_metrics.payload_bytes_per_row,
+                k_scale_bytes_per_row: k_metrics.scale_bytes_per_row,
+                k_plane_scales_offset: k_metrics.plane_scales_offset,
+                k_plane_bytes: k_metrics.plane_bytes,
+                v_payload_bytes_per_row: v_metrics.payload_bytes_per_row,
+                v_scale_bytes_per_row: v_metrics.scale_bytes_per_row,
+                v_plane_scales_offset: v_metrics.plane_scales_offset,
+                v_plane_bytes: v_metrics.plane_bytes,
                 k_codes,
                 k_scales,
                 v_codes,
@@ -793,7 +977,14 @@ impl StepStateLayout {
     pub(crate) fn kv_bytes_per_position(&self) -> Result<u64, EngError> {
         let mut total = 0u64;
         for visit in &self.attention {
-            let per_layer = visit.format.layer_position_bytes(visit.row_shape)?;
+            let k_bytes = visit.k_format.plane_position_bytes(visit.row_shape)?;
+            let v_bytes = match visit.v_format {
+                Some(vf) => vf.plane_position_bytes(visit.row_shape)?,
+                None => 0,
+            };
+            let per_layer = k_bytes
+                .checked_add(v_bytes)
+                .ok_or_else(|| mem_overflow("kv bytes per position"))?;
             total = total
                 .checked_add(per_layer)
                 .ok_or_else(|| mem_overflow("kv bytes per position"))?;
@@ -904,28 +1095,77 @@ impl StepStateLayout {
                     visit.physical_rows, self.rows
                 )));
             }
-            let payload_row = usize::try_from(visit.format.payload_bytes(visit.row_shape)?)
-                .map_err(|_| mem_overflow("verify payload row"))?;
-            let scale_row = usize::try_from(visit.format.scale_bytes(visit.row_shape)?)
-                .map_err(|_| mem_overflow("verify scale row"))?;
-            let layer_row = usize::try_from(visit.format.layer_position_bytes(visit.row_shape)?)
-                .map_err(|_| mem_overflow("verify layer row"))?;
-            let codes = checked_mul(visit.physical_rows, payload_row, "verify codes")?;
-            let scales = checked_mul(visit.physical_rows, scale_row, "verify scales")?;
-            let codes_aligned = align_up(codes, self.align)?;
-            let scales_aligned = align_up(scales, self.align)?;
-            let layer_exact = checked_mul(visit.physical_rows, layer_row, "verify layer exact")?;
-            let layer_slab = checked_mul(
-                checked_add(codes_aligned, scales_aligned, "verify plane slab")?,
-                2,
+
+            let k_metrics = PlaneMetrics::compute(
+                visit.k_format,
+                visit.row_shape,
+                visit.physical_rows,
+                self.batch_slots,
+                self.align,
+                "verify k standalone plane bytes",
+            )?;
+            let v_metrics = match visit.v_format {
+                Some(vf) => PlaneMetrics::compute(
+                    vf,
+                    visit.row_shape,
+                    visit.physical_rows,
+                    self.batch_slots,
+                    self.align,
+                    "verify v standalone plane bytes",
+                )?,
+                None => PlaneMetrics::empty(),
+            };
+
+            if visit.k_payload_bytes_per_row != k_metrics.payload_bytes_per_row
+                || visit.k_scale_bytes_per_row != k_metrics.scale_bytes_per_row
+                || visit.k_plane_scales_offset != k_metrics.plane_scales_offset
+                || visit.k_plane_bytes != k_metrics.plane_bytes
+                || visit.v_payload_bytes_per_row != v_metrics.payload_bytes_per_row
+                || visit.v_scale_bytes_per_row != v_metrics.scale_bytes_per_row
+                || visit.v_plane_scales_offset != v_metrics.plane_scales_offset
+                || visit.v_plane_bytes != v_metrics.plane_bytes
+            {
+                return Err(EngError::MemoryPlan(format!(
+                    "step state layout: visit {idx} per-plane metrics drifted from specs"
+                )));
+            }
+
+            let layer_exact = checked_add(
+                k_metrics.exact_bytes,
+                v_metrics.exact_bytes,
+                "verify layer exact",
+            )?;
+            let layer_slab = checked_add(
+                k_metrics.slab_bytes,
+                v_metrics.slab_bytes,
                 "verify layer slab",
             )?;
 
             for (span, expected_bytes, expected_aligned, name) in [
-                (visit.k_codes, codes, codes_aligned, "k_codes"),
-                (visit.k_scales, scales, scales_aligned, "k_scales"),
-                (visit.v_codes, codes, codes_aligned, "v_codes"),
-                (visit.v_scales, scales, scales_aligned, "v_scales"),
+                (
+                    visit.k_codes,
+                    k_metrics.codes_bytes,
+                    k_metrics.codes_aligned,
+                    "k_codes",
+                ),
+                (
+                    visit.k_scales,
+                    k_metrics.scales_bytes,
+                    k_metrics.scales_aligned,
+                    "k_scales",
+                ),
+                (
+                    visit.v_codes,
+                    v_metrics.codes_bytes,
+                    v_metrics.codes_aligned,
+                    "v_codes",
+                ),
+                (
+                    visit.v_scales,
+                    v_metrics.scales_bytes,
+                    v_metrics.scales_aligned,
+                    "v_scales",
+                ),
             ] {
                 if span.offset != cursor
                     || span.bytes != expected_bytes
@@ -962,24 +1202,36 @@ impl StepStateLayout {
         Ok(())
     }
 
-    /// Derives uniform [`Slots`] directly from this layout. Refuses heterogeneous attention visits
-    /// whose plane sizes or physical row counts differ, because `State` allocates uniform planes.
+    /// Derives uniform [`Slots`] directly from this layout. Refuses single-plane, asymmetric, or
+    /// heterogeneous attention visits because `Slots` represents uniform two-plane K/V buffers.
     pub(crate) fn to_slots(&self) -> Result<Slots, EngError> {
         let (plane, rows) = if let Some(first) = self.attention.first() {
-            for (idx, visit) in self.attention.iter().enumerate().skip(1) {
-                if visit.plane_bytes != first.plane_bytes
-                    || visit.physical_rows != first.physical_rows
+            for (idx, visit) in self.attention.iter().enumerate() {
+                if visit.is_single_plane() {
+                    return Err(EngError::BadRequest(format!(
+                        "step state layout: attention visit {idx} is single-plane; uniform Slots requires two-plane K/V visits"
+                    )));
+                }
+                if visit.k_plane_bytes != visit.v_plane_bytes {
+                    return Err(EngError::BadRequest(format!(
+                        "step state layout: attention visit {idx} has asymmetric K/V planes ({} B vs {} B); uniform Slots requires matching K and V plane sizes",
+                        visit.k_plane_bytes, visit.v_plane_bytes
+                    )));
+                }
+                if idx > 0
+                    && (visit.k_plane_bytes != first.k_plane_bytes
+                        || visit.physical_rows != first.physical_rows)
                 {
                     return Err(EngError::BadRequest(format!(
                         "step state layout: attention visit {idx} ({} B, {} rows) differs from visit 0 ({} B, {} rows); uniform Slots requires matching attention planes",
-                        visit.plane_bytes,
+                        visit.k_plane_bytes,
                         visit.physical_rows,
-                        first.plane_bytes,
+                        first.k_plane_bytes,
                         first.physical_rows
                     )));
                 }
             }
-            (first.plane_bytes, first.physical_rows)
+            (first.k_plane_bytes, first.physical_rows)
         } else {
             (0, self.rows)
         };
@@ -1417,12 +1669,21 @@ mod tests {
             8 * KV_INT8_G32.layer_position_bytes(shape).unwrap()
         );
         // F16: 2*256*2 = 1024 B/plane/row; Int8G32: 512 codes + 32 scales = 544 B/plane/row.
-        assert_eq!(f16.attention()[0].plane_bytes_per_row, 1_024);
-        assert_eq!(q8.attention()[0].plane_bytes_per_row, 544);
-        assert_eq!(q8.attention()[0].payload_bytes_per_row, 512);
-        assert_eq!(q8.attention()[0].scale_bytes_per_row, 32);
+        assert_eq!(f16.attention()[0].uniform_format(), Some(KvFormat::F16));
+        assert_eq!(f16.attention()[0].k_payload_bytes_per_row, 1_024);
+        assert_eq!(f16.attention()[0].k_scale_bytes_per_row, 0);
+        assert_eq!(f16.attention()[0].v_payload_bytes_per_row, 1_024);
+        assert_eq!(q8.attention()[0].uniform_format(), Some(KV_INT8_G32));
+        assert_eq!(q8.attention()[0].k_payload_bytes_per_row, 512);
+        assert_eq!(q8.attention()[0].k_scale_bytes_per_row, 32);
+        assert_eq!(q8.attention()[0].v_payload_bytes_per_row, 512);
+        assert_eq!(q8.attention()[0].v_scale_bytes_per_row, 32);
         assert!(!f16.attention()[0].has_scales());
+        assert!(!f16.attention()[0].has_k_scales());
+        assert!(!f16.attention()[0].has_v_scales());
         assert!(q8.attention()[0].has_scales());
+        assert!(q8.attention()[0].has_k_scales());
+        assert!(q8.attention()[0].has_v_scales());
 
         // Slots derivation matches exact expected geometry for step::State.
         let f16_slots = Slots::from_layout(&f16).unwrap();
@@ -1443,7 +1704,8 @@ mod tests {
         assert_eq!(q8_slots.rows, rows);
         // For 4096 rows, codes = 2 MiB (256-aligned) and scales = 128 KiB (256-aligned).
         assert_eq!(q8_slots.plane, rows * 512 + rows * 32);
-        assert_eq!(q8.attention()[0].plane_scales_offset, rows * 512);
+        assert_eq!(q8.attention()[0].k_plane_scales_offset, rows * 512);
+        assert_eq!(q8.attention()[0].v_plane_scales_offset, rows * 512);
     }
 
     #[test]
@@ -1815,16 +2077,12 @@ mod tests {
     #[test]
     fn heterogeneous_attention_layout_refuses_uniform_slots() {
         let layout = StepStateLayout::builder(2_048)
-            .push_attention(AttentionSpec {
-                format: KvFormat::F16,
-                row_shape: hybrid_row(),
-                sliding: None,
-            })
-            .push_attention(AttentionSpec {
-                format: KV_INT8_G32,
-                row_shape: hybrid_row(),
-                sliding: Some(SlidingWindow::new(512, 16, 528).unwrap()),
-            })
+            .push_attention(AttentionSpec::uniform(KvFormat::F16, hybrid_row(), None))
+            .push_attention(AttentionSpec::uniform(
+                KV_INT8_G32,
+                hybrid_row(),
+                Some(SlidingWindow::new(512, 16, 528).unwrap()),
+            ))
             .finalize()
             .unwrap();
         assert!(matches!(layout.to_slots(), Err(EngError::BadRequest(_))));
@@ -1838,5 +2096,178 @@ mod tests {
                 512 * KV_INT8_G32.layer_position_bytes(hybrid_row()).unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn asymmetric_k_int8_v_f16_layout_and_poison_roundtrip() {
+        let shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        let layout = StepStateLayout::builder(128)
+            .recurrent(2, 16, 32)
+            .attention_asymmetric(1, KV_INT8_G32, KvFormat::F16, shape, None)
+            .finalize()
+            .unwrap();
+        assert!(layout.verify_layout().is_ok());
+
+        let visit = &layout.attention()[0];
+        assert!(!visit.is_single_plane());
+        assert_eq!(visit.uniform_format(), None);
+        assert!(visit.has_k_scales());
+        assert!(!visit.has_v_scales());
+        assert!(visit.has_scales());
+        assert_eq!(visit.k_payload_bytes_per_row, 512);
+        assert_eq!(visit.k_scale_bytes_per_row, 32);
+        assert_eq!(visit.v_payload_bytes_per_row, 1_024);
+        assert_eq!(visit.v_scale_bytes_per_row, 0);
+        assert_eq!(visit.v_scales.bytes, 0);
+        assert_eq!(visit.v_scales.aligned_bytes, 0);
+
+        let expected_pos = KV_INT8_G32.plane_position_bytes(shape).unwrap()
+            + KvFormat::F16.plane_position_bytes(shape).unwrap();
+        assert_eq!(layout.kv_bytes_per_position().unwrap(), expected_pos);
+        assert!(matches!(layout.to_slots(), Err(EngError::BadRequest(_))));
+
+        // Drift in V codes span or K metrics fails closed.
+        let mut drifted = layout.clone();
+        drifted.attention[0].v_codes.offset += STATE_ALIGN;
+        assert!(matches!(
+            drifted.verify_layout(),
+            Err(EngError::MemoryPlan(_))
+        ));
+
+        let committed = 37;
+        let slab_shape = layout.slab_layout(committed).unwrap();
+        assert_eq!(
+            slab_shape.object_bytes(),
+            vec![
+                layout.recurrent_exact_bytes() as u64,
+                committed as u64 * expected_pos,
+            ]
+        );
+
+        let mut src_slab = vec![0u8; layout.total_slab_bytes()];
+        for (i, b) in src_slab.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(29) ^ (i >> 2)) & 0xFF) as u8;
+        }
+        let payloads: Vec<Vec<u8>> = slab_shape
+            .objects
+            .iter()
+            .map(|runs| {
+                let mut out = Vec::new();
+                for run in runs {
+                    out.extend_from_slice(&src_slab[run.slab..run.slab + run.bytes]);
+                }
+                out
+            })
+            .collect();
+        let payload_refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+
+        let mut dst_slab = vec![0u8; layout.total_slab_bytes()];
+        PoisonChecksum::poison_fill(&mut dst_slab);
+        for (obj_idx, payload) in payloads.iter().enumerate() {
+            slab_shape
+                .scatter(obj_idx, 0, payload, &mut |offset, chunk| {
+                    dst_slab[offset..offset + chunk.len()].copy_from_slice(chunk);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        PoisonChecksum::verify_poison_roundtrip(committed, &payload_refs, |dst| {
+            for (obj_idx, runs) in slab_shape.objects.iter().enumerate() {
+                let mut cursor = 0;
+                for run in runs {
+                    let end = cursor + run.bytes;
+                    dst[obj_idx][cursor..end]
+                        .copy_from_slice(&dst_slab[run.slab..run.slab + run.bytes]);
+                    cursor = end;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn single_plane_latent_layout_and_slab_roundtrip() {
+        let shape = KvRowShape {
+            heads_kv: 1,
+            head_dim: 576,
+        };
+        let layout = StepStateLayout::builder(256)
+            .push_attention(AttentionSpec::single_plane(KvFormat::F16, shape, None))
+            .finalize()
+            .unwrap();
+        assert!(layout.verify_layout().is_ok());
+
+        let visit = &layout.attention()[0];
+        assert!(visit.is_single_plane());
+        assert_eq!(visit.uniform_format(), None);
+        assert_eq!(visit.k_plane_bytes, 256 * 576 * 2);
+        assert_eq!(visit.v_plane_bytes, 0);
+        assert_eq!(visit.v_codes.bytes, 0);
+        assert_eq!(visit.v_codes.aligned_bytes, 0);
+        assert_eq!(visit.v_scales.bytes, 0);
+        assert_eq!(visit.v_scales.aligned_bytes, 0);
+        assert_eq!(visit.exact_layer_bytes, 256 * 576 * 2);
+        assert_eq!(layout.kv_bytes_per_position().unwrap(), 576 * 2);
+        assert!(matches!(layout.to_slots(), Err(EngError::BadRequest(_))));
+
+        let committed = 45;
+        let slab_shape = layout.slab_layout(committed).unwrap();
+        assert_eq!(slab_shape.roles, vec![ObjectRole::Pages]);
+        assert_eq!(slab_shape.object_bytes(), vec![45 * 576 * 2]);
+
+        let mut src_slab = vec![0u8; layout.total_slab_bytes()];
+        for (i, b) in src_slab.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(19) ^ (i >> 4)) & 0xFF) as u8;
+        }
+        let mut payload = Vec::new();
+        for run in &slab_shape.objects[0] {
+            payload.extend_from_slice(&src_slab[run.slab..run.slab + run.bytes]);
+        }
+
+        let mut dst_slab = vec![0u8; layout.total_slab_bytes()];
+        PoisonChecksum::poison_fill(&mut dst_slab);
+        slab_shape
+            .scatter(0, 0, &payload, &mut |offset, chunk| {
+                dst_slab[offset..offset + chunk.len()].copy_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        PoisonChecksum::verify_poison_roundtrip(committed, &[payload.as_slice()], |dst| {
+            let mut cursor = 0;
+            for run in &slab_shape.objects[0] {
+                let end = cursor + run.bytes;
+                dst[0][cursor..end].copy_from_slice(&dst_slab[run.slab..run.slab + run.bytes]);
+                cursor = end;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn hybrid_full_and_sliding_layout_byte_savings() {
+        let shape = hybrid_row();
+        let swa = SlidingWindow::new(512, 64, 576).unwrap();
+        let hybrid = StepStateLayout::builder(32_768)
+            .attention_uniform(4, KvFormat::F16, shape, None)
+            .attention_uniform(20, KvFormat::F16, shape, Some(swa))
+            .finalize()
+            .unwrap();
+        let uniform = StepStateLayout::builder(32_768)
+            .attention_uniform(24, KvFormat::F16, shape, None)
+            .finalize()
+            .unwrap();
+        let layer_pos = KvFormat::F16.layer_position_bytes(shape).unwrap() as usize;
+        assert_eq!(hybrid.kv_exact_bytes(), (4 * 32_768 + 20 * 576) * layer_pos);
+        assert_eq!(uniform.kv_exact_bytes(), 24 * 32_768 * layer_pos);
+        assert_eq!(
+            uniform.kv_exact_bytes() - hybrid.kv_exact_bytes(),
+            20 * (32_768 - 576) * layer_pos
+        );
+        assert!(matches!(hybrid.to_slots(), Err(EngError::BadRequest(_))));
     }
 }

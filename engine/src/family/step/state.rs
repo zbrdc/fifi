@@ -8,22 +8,43 @@ use super::attend::Cache;
 #[cfg(feature = "native-cuda")]
 use super::delta::{Delta, DeltaState};
 pub(crate) use super::layout::Slots;
-use super::layout::StepStateLayout;
+use super::layout::{SlidingWindow, StepStateLayout};
 use super::rows::{DefaultBuffer, DefaultDevice, Device};
 use super::scratch::Alloc;
 use crate::EngError;
+use crate::family::kv_format::KvFormat;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::DeviceBuffer;
 
+/// Per-visit KV geometry and scale offsets carried by [`State`].
+#[allow(
+    dead_code,
+    reason = "staged heterogeneous and quantized visit accessors for step::attend"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VisitStateSpec {
+    pub(crate) physical_rows: usize,
+    pub(crate) k_format: KvFormat,
+    pub(crate) v_format: Option<KvFormat>,
+    pub(crate) k_scales_offset: usize,
+    pub(crate) v_scales_offset: usize,
+    pub(crate) sliding: Option<SlidingWindow>,
+}
+
 pub(crate) struct State<B = DefaultBuffer> {
-    slots: Slots,
+    rows: usize,
+    visit_meta: Vec<VisitStateSpec>,
     ring: Option<B>,
     record: Option<B>,
     keys: Vec<B>,
-    values: Vec<B>,
+    values: Vec<Option<B>>,
 }
 
 impl<B> State<B> {
+    fn missing(what: &str) -> EngError {
+        EngError::BadRequest(format!("the step carries no {what} for this visit"))
+    }
+
     /// The zeroed state of `slots`.
     pub(crate) fn new<A: Alloc<Buf = B>>(a: &A, slots: Slots) -> Result<Self, EngError> {
         let delta = |floats: usize| -> Result<Option<B>, EngError> {
@@ -32,19 +53,34 @@ impl<B> State<B> {
             }
             a.zeroed(slots.delta * floats * 4).map(Some)
         };
-        let planes = || -> Result<Vec<B>, EngError> {
-            (0..slots.attend).map(|_| a.zeroed(slots.plane)).collect()
-        };
+        let visit_meta = vec![
+            VisitStateSpec {
+                physical_rows: slots.rows,
+                k_format: KvFormat::F16,
+                v_format: Some(KvFormat::F16),
+                k_scales_offset: slots.plane,
+                v_scales_offset: slots.plane,
+                sliding: None,
+            };
+            slots.attend
+        ];
+        let keys = (0..slots.attend)
+            .map(|_| a.zeroed(slots.plane))
+            .collect::<Result<Vec<_>, _>>()?;
+        let values = (0..slots.attend)
+            .map(|_| a.zeroed(slots.plane).map(Some))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            slots,
+            rows: slots.rows,
+            visit_meta,
             ring: delta(slots.ring)?,
             record: delta(slots.record)?,
-            keys: planes()?,
-            values: planes()?,
+            keys,
+            values,
         })
     }
 
-    /// Allocates the zeroed state described by a validated [`StepStateLayout`].
+    /// Allocates the zeroed per-visit state described by a validated [`StepStateLayout`].
     /// Verifies layout invariants before allocating so planners and state buffers cannot drift.
     #[allow(
         dead_code,
@@ -55,12 +91,88 @@ impl<B> State<B> {
         layout: &StepStateLayout,
     ) -> Result<Self, EngError> {
         layout.verify_layout()?;
-        Self::new(a, layout.to_slots()?)
+        let rec = layout.recurrent();
+        let ring = if rec.slots == 0 {
+            None
+        } else {
+            Some(a.zeroed(rec.rings.bytes)?)
+        };
+        let record = if rec.slots == 0 {
+            None
+        } else {
+            Some(a.zeroed(rec.records.bytes)?)
+        };
+
+        let attention = layout.attention();
+        let mut visit_meta = Vec::with_capacity(attention.len());
+        let mut keys = Vec::with_capacity(attention.len());
+        let mut values = Vec::with_capacity(attention.len());
+        for visit in attention {
+            visit_meta.push(VisitStateSpec {
+                physical_rows: visit.physical_rows,
+                k_format: visit.k_format,
+                v_format: visit.v_format,
+                k_scales_offset: visit.k_plane_scales_offset,
+                v_scales_offset: visit.v_plane_scales_offset,
+                sliding: visit.sliding,
+            });
+            keys.push(a.zeroed(visit.k_plane_bytes)?);
+            let value = if visit.v_format.is_some() {
+                Some(a.zeroed(visit.v_plane_bytes)?)
+            } else {
+                None
+            };
+            values.push(value);
+        }
+
+        Ok(Self {
+            rows: layout.rows(),
+            visit_meta,
+            ring,
+            record,
+            keys,
+            values,
+        })
     }
 
-    /// The number of sequence positions the cache planes hold.
+    /// The number of sequence positions the carried state supports.
     pub(crate) fn rows(&self) -> usize {
-        self.slots.rows
+        self.rows
+    }
+
+    /// Per-visit metadata for attention slot `slot`.
+    #[allow(
+        dead_code,
+        reason = "staged heterogeneous and quantized visit accessors for step::attend"
+    )]
+    pub(crate) fn visit_spec(&self, slot: usize) -> Result<VisitStateSpec, EngError> {
+        self.visit_meta
+            .get(slot)
+            .copied()
+            .ok_or_else(|| Self::missing("attention visit"))
+    }
+
+    /// Key plane buffer for attention slot `slot`.
+    #[allow(
+        dead_code,
+        reason = "staged heterogeneous and quantized visit accessors for step::attend"
+    )]
+    pub(crate) fn key_buffer(&self, slot: usize) -> Result<&B, EngError> {
+        self.keys
+            .get(slot)
+            .ok_or_else(|| Self::missing("attention key plane"))
+    }
+
+    /// Value plane buffer for attention slot `slot` (`None` for single-plane latent visits).
+    #[allow(
+        dead_code,
+        reason = "staged heterogeneous and quantized visit accessors for step::attend"
+    )]
+    pub(crate) fn value_buffer(&self, slot: usize) -> Result<Option<&B>, EngError> {
+        self.values
+            .get(slot)
+            .map(Option::as_ref)
+            .ok_or_else(|| Self::missing("attention value plane"))
     }
 
     /// The buffers a sequence cannot cut back to an earlier position: the rings and the records.
@@ -71,7 +183,9 @@ impl<B> State<B> {
     /// Every carried buffer.
     pub(crate) fn buffers(&self) -> impl Iterator<Item = &B> {
         let delta = self.ring.iter().chain(self.record.iter());
-        delta.chain(self.keys.iter()).chain(self.values.iter())
+        delta
+            .chain(self.keys.iter())
+            .chain(self.values.iter().filter_map(Option::as_ref))
     }
 
     /// Queues the zeros of a new sequence on `stream` for device `D`.
@@ -93,10 +207,6 @@ impl State<DefaultBuffer> {
 
 #[cfg(feature = "native-cuda")]
 impl State<DeviceBuffer> {
-    fn missing(what: &str) -> EngError {
-        EngError::BadRequest(format!("the step carries no {what} for this visit"))
-    }
-
     /// The ring and the record of delta-rule slot `slot`, sized by `layer`.
     pub(crate) fn delta(&self, slot: usize, layer: &Delta<'_>) -> Result<DeltaState<'_>, EngError> {
         let (ring, record) = (layer.ring_floats() * 4, layer.record_floats() * 4);
@@ -106,18 +216,25 @@ impl State<DeviceBuffer> {
         Ok(DeltaState {
             ring: rings.range(slot * ring, ring)?,
             record: records.range(slot * record, record)?,
-            context: self.slots.rows,
+            context: self.rows,
         })
     }
 
     /// The key and value planes of attention slot `slot`.
     pub(crate) fn cache(&self, slot: usize) -> Result<Cache<'_>, EngError> {
-        match (self.keys.get(slot), self.values.get(slot)) {
+        let Some(meta) = self.visit_meta.get(slot) else {
+            return Err(Self::missing("attention cache"));
+        };
+        match (
+            self.keys.get(slot),
+            self.values.get(slot).and_then(Option::as_ref),
+        ) {
             (Some(k), Some(v)) => Ok(Cache {
                 k,
                 v,
-                rows: self.slots.rows,
+                rows: meta.physical_rows,
             }),
+            (Some(_), None) => Err(Self::missing("attention value plane")),
             _ => Err(Self::missing("attention cache")),
         }
     }
@@ -135,8 +252,8 @@ impl State<DeviceBuffer> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family::kv_format::{KvFormat, KvRowShape};
-    use crate::family::step::layout::KV_INT8_G32;
+    use crate::family::kv_format::KvRowShape;
+    use crate::family::step::layout::{AttentionSpec, KV_INT8_G32};
     use crate::family::step::scratch::Count;
 
     #[test]
@@ -163,5 +280,88 @@ mod tests {
                 + 2 * (slots.attend as u64) * (slots.plane as u64);
             assert_eq!(from_layout_count.total(), expected);
         }
+    }
+
+    #[test]
+    fn from_layout_hybrid_full_and_sliding_saves_kv_bytes() {
+        let shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        let swa = SlidingWindow::new(512, 64, 576).unwrap();
+        let layout = StepStateLayout::builder(32_768)
+            .attention_uniform(4, KvFormat::F16, shape, None)
+            .attention_uniform(20, KvFormat::F16, shape, Some(swa))
+            .finalize()
+            .unwrap();
+        assert!(matches!(layout.to_slots(), Err(EngError::BadRequest(_))));
+
+        let count = Count::default();
+        let state = State::from_layout(&count, &layout).unwrap();
+        let row_plane_bytes = KvFormat::F16.plane_position_bytes(shape).unwrap();
+        let expected_hybrid = (4 * 32_768 + 20 * 576) as u64 * 2 * row_plane_bytes;
+        let uniform_full = 24 * 32_768 * 2 * row_plane_bytes;
+        assert_eq!(count.total(), expected_hybrid);
+        assert!(count.total() < uniform_full);
+        assert_eq!(
+            uniform_full - count.total(),
+            20 * (32_768 - 576) * 2 * row_plane_bytes
+        );
+        assert_eq!(state.rows(), 32_768);
+        assert_eq!(state.visit_spec(0).unwrap().physical_rows, 32_768);
+        assert_eq!(state.visit_spec(4).unwrap().physical_rows, 576);
+        assert_eq!(state.visit_spec(4).unwrap().sliding, Some(swa));
+        assert_eq!(state.buffers().count(), 48);
+    }
+
+    #[test]
+    fn from_layout_asymmetric_kv_formats() {
+        let shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        let layout = StepStateLayout::builder(1_024)
+            .attention_asymmetric(1, KV_INT8_G32, KvFormat::F16, shape, None)
+            .finalize()
+            .unwrap();
+        assert!(matches!(layout.to_slots(), Err(EngError::BadRequest(_))));
+
+        let count = Count::default();
+        let state = State::from_layout(&count, &layout).unwrap();
+        let visit = &layout.attention()[0];
+        assert_eq!(
+            count.total(),
+            (visit.k_plane_bytes + visit.v_plane_bytes) as u64
+        );
+        let spec = state.visit_spec(0).unwrap();
+        assert_eq!(spec.k_format, KV_INT8_G32);
+        assert_eq!(spec.v_format, Some(KvFormat::F16));
+        assert_eq!(spec.k_scales_offset, visit.k_plane_scales_offset);
+        assert!(state.key_buffer(0).is_ok());
+        assert!(state.value_buffer(0).unwrap().is_some());
+        assert_eq!(state.buffers().count(), 2);
+    }
+
+    #[test]
+    fn from_layout_single_plane_latent_allocates_keys_only() {
+        let shape = KvRowShape {
+            heads_kv: 1,
+            head_dim: 576,
+        };
+        let layout = StepStateLayout::builder(2_048)
+            .push_attention(AttentionSpec::single_plane(KvFormat::F16, shape, None))
+            .finalize()
+            .unwrap();
+        assert!(matches!(layout.to_slots(), Err(EngError::BadRequest(_))));
+
+        let count = Count::default();
+        let state = State::from_layout(&count, &layout).unwrap();
+        assert_eq!(count.total(), 2_048 * 576 * 2);
+        assert!(state.key_buffer(0).is_ok());
+        assert!(state.value_buffer(0).unwrap().is_none());
+        let spec = state.visit_spec(0).unwrap();
+        assert_eq!(spec.k_format, KvFormat::F16);
+        assert_eq!(spec.v_format, None);
+        assert_eq!(state.buffers().count(), 1);
     }
 }
