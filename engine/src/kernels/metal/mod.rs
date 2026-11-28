@@ -47,6 +47,7 @@ pub(crate) use resident::depth_attention::{
     MixStatesCall as DepthMixStatesCall, MixStatesShape as DepthMixStatesShape,
     SealCall as DepthSealCall, States as DepthStates, StreamShape as DepthStreamShape,
 };
+pub(crate) use resident::matvec_expert::ExpertMatvecCall;
 pub(crate) use resident::moe_combine::{
     CombineCall, CombineOut, CombineShape, SharedTerm, combine_down_bytes, combine_row_bytes,
 };

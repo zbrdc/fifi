@@ -126,7 +126,9 @@ pub(crate) struct MetalWeights {
 }
 
 impl MetalWeights {
-    /// Indexes every 2-D F16/BF16 matrix of a mapped GGUF file as a [`MetalWeight`].
+    /// Indexes every 2-D or 3-D F16/BF16 weight tensor of a mapped GGUF file as a [`MetalWeight`].
+    /// A 3-D expert stack `[cols, rows, n_expert]` is stored with `rows = dims[1] * dims[2]` and
+    /// `cols = dims[0]`, matching CUDA's `NativeWeight` convention.
     pub(crate) fn from_map(map: WeightMap) -> Self {
         let mut dense = HashMap::new();
         for tensor in map.header().tensors() {
@@ -136,10 +138,16 @@ impl MetalWeights {
                 _ => continue,
             };
             let dims = tensor.dims();
-            if dims.len() != 2 {
-                continue;
-            }
-            let (cols, rows) = (dims[0] as usize, dims[1] as usize);
+            let (cols, rows) = match dims {
+                [cols, rows] => (*cols as usize, *rows as usize),
+                [cols, rows, experts] => {
+                    let Some(total_rows) = (*rows as usize).checked_mul(*experts as usize) else {
+                        continue;
+                    };
+                    (*cols as usize, total_rows)
+                }
+                _ => continue,
+            };
             let start = tensor.abs_offset();
             let bytes = tensor.byte_len() as usize;
             let cut_index = map.cut.iter().position(|(offset, _)| *offset == start);

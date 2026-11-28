@@ -13,7 +13,6 @@ use super::attend::{self, At, AttendRows};
 use super::delta::{self, ChannelRows, DeltaNames, DeltaRows};
 use super::depth::{BankRead, DepthSite};
 use super::ffn;
-#[cfg(feature = "native-cuda")]
 use super::moe;
 #[cfg(feature = "native-cuda")]
 use super::rows::raw;
@@ -142,7 +141,6 @@ impl Mixer {
 pub(crate) enum Forward {
     /// The gate, up and down matrices of a gated feed-forward.
     Dense([String; 3]),
-    #[cfg(feature = "native-cuda")]
     Routed(moe::Names),
     /// Routed experts over fused gate-up and down GGUF stacks with per-expert scales and a
     /// host-rounded sigmoid router bias.
@@ -183,7 +181,6 @@ impl Layer {
         }
         match &self.forward {
             Forward::Dense(dense) => names.extend(dense.iter().cloned()),
-            #[cfg(feature = "native-cuda")]
             Forward::Routed(routed) => {
                 names.push(routed.router.clone());
                 names.push(routed.rule.side().to_owned());
@@ -281,6 +278,12 @@ impl Layer {
         }
         match &self.forward {
             Forward::Dense(names) => names.iter().try_for_each(|n| map.native(n).map(drop)),
+            Forward::Routed(names) => {
+                map.raw(&names.router)?;
+                map.raw(names.rule.side())?;
+                let stacks = names.stacks.iter().chain(&names.shared);
+                stacks.into_iter().try_for_each(|n| map.native(n).map(drop))
+            }
             Forward::StackedRouted => Ok(()),
         }
     }
@@ -373,12 +376,18 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     }
     /// The widths, the activation, the scratch and the shared expert's scratch of a routed
     /// feed-forward over `n` rows.
-    #[cfg(feature = "native-cuda")]
     #[allow(clippy::type_complexity)]
     fn routed(
         &self,
         _n: usize,
-    ) -> Result<((moe::Dims, ffn::Join), &moe::Scratch, ffn::Scratch<'_>), EngError> {
+    ) -> Result<
+        (
+            (moe::Dims, ffn::Join),
+            &moe::Scratch<D::Buffer>,
+            ffn::Scratch<'_, D>,
+        ),
+        EngError,
+    > {
         unsupported(self.family(), "a routed feed-forward")
     }
     #[cfg(feature = "native-cuda")]
@@ -712,6 +721,11 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     let weights = ffn::Weights::named(&io, gate, up, down)?;
                     let x = core.normed_rows_for::<D>();
                     ffn::gated(&io, weights, join, x, n, scratch, &core.forward_out)?;
+                }
+                Forward::Routed(names) => {
+                    let (dims, scratch, shared) = m.routed(n)?;
+                    let (x, out) = (core.normed_rows_for::<D>(), &core.forward_out);
+                    moe::forward_on(&io, names, dims, scratch, shared, x, n, out)?;
                 }
                 Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
             },

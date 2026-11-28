@@ -4,30 +4,29 @@
 //! weights. A shared expert runs on every row. Each kept expert runs the gated feed-forward on
 //! its row: its gate and up projections, the activation, its down projection. The block's
 //! output is the shared expert's rows plus the weighted rows of the kept experts. A few rows
-//! go through the experts token by token; a chunk goes grouped by expert where the stacks
-//! allow it, so every expert's weights are read once.
+//! go through the experts token by token; a chunk goes grouped by expert where the backend and
+//! stacks allow it, so every expert's weights are read once.
 
-use super::experts::{self, Picks};
+#[cfg(feature = "native-cuda")]
+use super::experts::Picks;
 use super::ffn;
-use super::rows::{Out, Rows, StepIo, q8};
+use super::rows::{DefaultBuffer, DefaultDevice, Device, Out, Rows, StepIo, q8};
 use super::scratch::Alloc;
 use crate::EngError;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::mmq_size::q8_1_bytes as product_q8_bytes;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::dense_gemv::{
     DenseDtype, GgufMoeCall, GgufMoePicks, GgufMoeSchedule, GgufMoeShape, GgufMoeWeights,
 };
-use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall;
-use crate::kernels::cuda::resident::matvec_gguf_f32::ExpertF32Call;
-use crate::kernels::cuda::resident::moe_combine::{
-    CombineCall, CombineOut, CombineShape, SharedTerm,
-};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::router::{
-    RouterCall, RouterLogitsCall, RouterOut, RouterShape, RouterSigmoidBias, RouterSigmoidCall,
-    RouterWeights,
+    RouterLogitsCall, RouterShape, RouterSigmoidBias, RouterSigmoidCall,
 };
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
-/// Rows from which the experts run grouped.
+/// Rows from which the experts run grouped on backends that support grouped execution.
 const GROUPED_FROM: usize = 9;
 
 /// The tensors of one routed block by their names in the weight map.
@@ -76,29 +75,78 @@ pub(crate) struct Dims {
     pub(crate) gated_shared: bool,
 }
 
+/// Backend-neutral router geometry passed through [`Device`].
+#[derive(Clone, Copy)]
+pub(crate) struct RouteShape {
+    pub(crate) m: usize,
+    pub(crate) hidden: usize,
+    pub(crate) n_expert: usize,
+    pub(crate) top_k: usize,
+}
+
+/// Backend-neutral per-token routed-expert projection geometry passed through [`Device`].
+#[derive(Clone, Copy)]
+pub(crate) struct ExpertStep {
+    pub(crate) x_per_slot: bool,
+    pub(crate) y_slot_stride: usize,
+    pub(crate) rows: usize,
+    pub(crate) k: usize,
+    pub(crate) n_expert: usize,
+    pub(crate) n_used: usize,
+}
+
+/// Backend-neutral weighted expert combine geometry passed through [`Device`].
+#[derive(Clone, Copy)]
+pub(crate) struct CombineDims {
+    pub(crate) m: usize,
+    pub(crate) n: usize,
+    pub(crate) top_k: usize,
+    pub(crate) ld_down: usize,
+}
+
+/// The rows a per-token expert product reads.
+pub(crate) enum ExpertInput<'a, D: Device = DefaultDevice> {
+    Q8(D::Range<'a>),
+    F32(D::Range<'a>),
+}
+
+impl<D: Device> Clone for ExpertInput<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Device> Copy for ExpertInput<'_, D> {}
+
 /// The rows of a routed block, for chunks of up to `rows` token rows.
-pub(crate) struct Scratch<B = DeviceBuffer> {
+pub(crate) struct Scratch<B = DefaultBuffer> {
     logits: B,
     /// The shared expert's gate of every row and the zero rows its sum starts from, for a
     /// router that gates it.
     gated: Option<(B, B)>,
-    status: B,
+    pub(crate) status: B,
     /// The kept experts of every row, i32 `[rows][used]`, and their weights.
     pub(crate) ids: B,
     weights: B,
     /// The `[gate | up]` rows of every kept expert.
-    gate_up: B,
-    act: B,
+    pub(super) gate_up: B,
+    pub(super) act: B,
     act_q8: B,
-    down: B,
+    pub(super) down: B,
     /// The shared expert's output rows.
     shared: B,
-    routed_q8: B,
-    act_product_q8: B,
-    ids_g: B,
-    ids_src1: B,
-    ids_dst: B,
-    expert_bounds: B,
+    #[cfg(feature = "native-cuda")]
+    pub(super) routed_q8: B,
+    #[cfg(feature = "native-cuda")]
+    pub(super) act_product_q8: B,
+    #[cfg(feature = "native-cuda")]
+    pub(super) ids_g: B,
+    #[cfg(feature = "native-cuda")]
+    pub(super) ids_src1: B,
+    #[cfg(feature = "native-cuda")]
+    pub(super) ids_dst: B,
+    #[cfg(feature = "native-cuda")]
+    pub(super) expert_bounds: B,
 }
 
 impl<B> Scratch<B> {
@@ -119,90 +167,50 @@ impl<B> Scratch<B> {
             act_q8: a.q8(d.inner, slots)?,
             down: a.floats(slots * d.hidden)?,
             shared: a.floats(rows * d.hidden)?,
+            #[cfg(feature = "native-cuda")]
             routed_q8: a.bytes(product_q8_bytes(d.hidden, slots)?)?,
+            #[cfg(feature = "native-cuda")]
             act_product_q8: a.bytes(product_q8_bytes(d.inner, slots)?)?,
+            #[cfg(feature = "native-cuda")]
             ids_g: a.floats(slots)?,
+            #[cfg(feature = "native-cuda")]
             ids_src1: a.floats(slots)?,
+            #[cfg(feature = "native-cuda")]
             ids_dst: a.floats(Picks::dst_ints(d.used, rows)?)?,
+            #[cfg(feature = "native-cuda")]
             expert_bounds: a.floats(d.experts + 1)?,
         })
     }
 }
 
-/// The rows a per-token expert product reads.
-#[derive(Clone, Copy)]
-enum Input<'a> {
-    Q8(DeviceRange<'a>),
-    F32(DeviceRange<'a>),
-}
-
-/// One per-token launch through the kept experts of the stack `name`.
-#[allow(clippy::too_many_arguments)]
-fn per_token(
-    io: &StepIo<'_>,
-    d: Dims,
-    name: &str,
-    x: Input<'_>,
-    x_per_slot: bool,
-    ids: DeviceRange<'_>,
-    y: DeviceRange<'_>,
-    (stride, rows, k): (usize, usize, usize),
-) -> Result<(), EngError> {
-    let weight = io.native(name)?;
-    let x_q8 = match x {
-        Input::Q8(rows) => rows,
-        // The exact route: every weight value decoded over the f32 rows.
-        Input::F32(x) => {
-            return io.ctx.matvec_gguf_f32_expert(
-                io.stream,
-                ExpertF32Call {
-                    ty: weight.quant(),
-                    w_stack: StepIo::whole(weight.buffer())?,
-                    ids,
-                    x,
-                    x_per_slot,
-                    y,
-                    y_slot_stride: stride,
-                    k,
-                    rows,
-                    n_expert: d.experts,
-                    n_used: d.used,
-                    glu_gate: None,
-                },
-            );
-        }
-    };
-    io.ctx.matvec_expert(
-        io.stream,
-        ExpertMatvecCall {
-            ty: weight.quant(),
-            w_stack: StepIo::whole(weight.buffer())?,
-            ids,
-            x_q8,
-            x_per_slot,
-            y,
-            y_slot_stride: stride,
-            k,
-            rows,
-            n_expert: d.experts,
-            n_used: d.used,
-            glu_gate: None,
-        },
-    )
-}
-
-/// The block over `n` normed rows `x` into `out`, rows back to back. `join` is the activation
-/// of every expert, `shared` the scratch of the shared expert's feed-forward.
+/// The block over `n` normed rows `x` into `out`, rows back to back, on the build's
+/// [`DefaultDevice`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward(
-    io: &StepIo<'_>,
+    io: &StepIo<'_, DefaultDevice>,
+    names: &Names,
+    dims: (Dims, ffn::Join),
+    sc: &Scratch<DefaultBuffer>,
+    shared: ffn::Scratch<'_, DefaultDevice>,
+    x: Rows<'_, DefaultDevice>,
+    n: usize,
+    out: &DefaultBuffer,
+) -> Result<(), EngError> {
+    forward_on(io, names, dims, sc, shared, x, n, out)
+}
+
+/// The block over `n` normed rows `x` into `out`, rows back to back, on device `D`. `join` is the
+/// activation of every expert, `shared` the scratch of the shared expert's feed-forward.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_on<D: Device>(
+    io: &StepIo<'_, D>,
     names: &Names,
     (d, join): (Dims, ffn::Join),
-    sc: &Scratch,
-    shared: ffn::Scratch<'_>,
-    x: Rows<'_>,
+    sc: &Scratch<D::Buffer>,
+    shared: ffn::Scratch<'_, D>,
+    x: Rows<'_, D>,
     n: usize,
-    out: &DeviceBuffer,
+    out: &D::Buffer,
 ) -> Result<(), EngError> {
     let (hidden, inner, used) = (d.hidden, d.inner, d.used);
     let Some(x_f32) = x.f32 else {
@@ -211,7 +219,7 @@ pub(crate) fn forward(
             io.family
         )));
     };
-    let shape = RouterShape {
+    let shape = RouteShape {
         m: n,
         hidden,
         n_expert: d.experts,
@@ -223,51 +231,37 @@ pub(crate) fn forward(
             io.family
         )));
     }
+    let status = D::buffer_range(&sc.status, 0, D::buffer_bytes(&sc.status))?;
     let gated = match (&names.rule, &sc.gated) {
         (Router::Sigmoid { bias }, _) => {
-            io.ctx.router_logits_rows(
-                io.stream,
-                RouterLogitsCall {
-                    shape,
-                    x: x_f32.range(0, n * hidden * 4)?,
-                    w: io.raw(&names.router)?,
-                    logits: sc.logits.range(0, n * d.experts * 4)?,
-                },
-            )?;
-            io.ctx.router_sigmoid_select_rows(
-                io.stream,
-                RouterSigmoidCall {
-                    shape,
-                    logits: sc.logits.range(0, n * d.experts * 4)?,
-                    ids: sc.ids.range(0, n * used * 4)?,
-                    weights: sc.weights.range(0, n * used * 4)?,
-                    status: StepIo::whole(&sc.status)?,
-                    bias: Some(RouterSigmoidBias::KernelRounded(io.raw(bias)?)),
-                },
+            D::router_sigmoid(
+                io,
+                shape,
+                D::buffer_range(x_f32, 0, n * hidden * 4)?,
+                io.raw(&names.router)?,
+                io.raw(bias)?,
+                D::buffer_range(&sc.logits, 0, n * d.experts * 4)?,
+                D::buffer_range(&sc.ids, 0, n * used * 4)?,
+                D::buffer_range(&sc.weights, 0, n * used * 4)?,
+                status,
             )?;
             None
         }
         (Router::Softmax { shared_gate }, Some((gate, zero))) => {
-            let gate = gate.range(0, n * 4)?;
-            io.ctx.router(
-                io.stream,
-                RouterCall {
-                    shape,
-                    x: x_f32.range(0, n * hidden * 4)?,
-                    weights: RouterWeights {
-                        w: io.raw(&names.router)?,
-                        w_shared: Some(io.raw(shared_gate)?),
-                    },
-                    logits: sc.logits.range(0, n * (d.experts + 1) * 4)?,
-                    out: RouterOut {
-                        ids: sc.ids.range(0, n * used * 4)?,
-                        weights: sc.weights.range(0, n * used * 4)?,
-                        shared_gate: Some(gate),
-                        status: StepIo::whole(&sc.status)?,
-                    },
-                },
+            let gate = D::buffer_range(gate, 0, n * 4)?;
+            D::router_softmax(
+                io,
+                shape,
+                D::buffer_range(x_f32, 0, n * hidden * 4)?,
+                io.raw(&names.router)?,
+                io.raw(shared_gate)?,
+                D::buffer_range(&sc.logits, 0, n * (d.experts + 1) * 4)?,
+                D::buffer_range(&sc.ids, 0, n * used * 4)?,
+                D::buffer_range(&sc.weights, 0, n * used * 4)?,
+                gate,
+                status,
             )?;
-            Some((gate, zero.range(0, n * hidden * 4)?))
+            Some((gate, D::buffer_range(zero, 0, n * hidden * 4)?))
         }
         (Router::Softmax { .. }, None) => {
             return Err(EngError::BadRequest(format!(
@@ -290,51 +284,56 @@ pub(crate) fn forward(
     let [gate, up, down] = &names.stacks;
     let gu_row = used * 2 * inner * 4;
     let stride = 2 * inner;
-    let grouped = |name: &str| !io.exact && n >= GROUPED_FROM && experts::serves(io, name);
+    let grouped = |name: &str| !io.exact && n >= GROUPED_FROM && D::moe_grouped_serves(io, name);
     let gate_up = grouped(gate) && grouped(up);
     let down_grouped = grouped(down);
-    let picks = Picks {
-        experts: d.experts,
-        used,
-        ids: &sc.ids,
-        ids_g: &sc.ids_g,
-        ids_src1: &sc.ids_src1,
-        ids_dst: &sc.ids_dst,
-        expert_bounds: &sc.expert_bounds,
-    };
     let ids = if gate_up || down_grouped {
-        Some(picks.ids(io, n)?)
+        Some(D::moe_grouped_picks(io, d, sc, n)?)
     } else {
         None
     };
+    let expert_f32 = io.exact || D::EXPERT_READS_F32;
     if let Some(ids) = ids.as_ref().filter(|_| gate_up) {
-        let rows = experts::token_rows(
+        D::moe_grouped_gate_up(
+            io,
+            [gate.as_str(), up.as_str()],
+            d,
             ids,
-            x_f32.range(0, n * hidden * 4)?,
-            hidden,
-            sc.routed_q8.range(0, product_q8_bytes(hidden, n * used)?)?,
-        );
-        for (name, offset) in [(gate, 0), (up, inner * 4)] {
-            let dst = sc.gate_up.range(offset, n * gu_row - offset)?;
-            experts::grouped(io, name, ids, &rows, stride, dst)?;
-        }
+            D::buffer_range(x_f32, 0, n * hidden * 4)?,
+            sc,
+            n,
+        )?;
     } else {
         let gu_span = ((used - 1) * stride + inner) * 4;
         let x_stride = q8(hidden, 1);
         for t in 0..n {
-            let ids = sc.ids.range(t * used * 4, used * 4)?;
-            let row = if io.exact {
-                Input::F32(x_f32.range(t * hidden * 4, hidden * 4)?)
+            let slot_ids = D::buffer_range(&sc.ids, t * used * 4, used * 4)?;
+            let row = if expert_f32 {
+                ExpertInput::F32(D::buffer_range(x_f32, t * hidden * 4, hidden * 4)?)
             } else {
-                Input::Q8(x.q8.range(t * x_stride, x_stride)?)
+                ExpertInput::Q8(D::buffer_range(x.q8, t * x_stride, x_stride)?)
             };
             for (name, offset) in [(gate, 0), (up, inner * 4)] {
-                let y = sc.gate_up.range(t * gu_row + offset, gu_span)?;
-                per_token(io, d, name, row, false, ids, y, (stride, inner, hidden))?;
+                let y = D::buffer_range(&sc.gate_up, t * gu_row + offset, gu_span)?;
+                D::matvec_expert(
+                    io,
+                    io.native(name)?,
+                    row,
+                    slot_ids,
+                    y,
+                    ExpertStep {
+                        x_per_slot: false,
+                        y_slot_stride: stride,
+                        rows: inner,
+                        k: hidden,
+                        n_expert: d.experts,
+                        n_used: used,
+                    },
+                )?;
             }
         }
     }
-    let gu = sc.gate_up.range(0, n * gu_row)?;
+    let gu = D::buffer_range(&sc.gate_up, 0, n * gu_row)?;
     let scratch = ffn::Scratch {
         gate: Out {
             dst: gu,
@@ -346,80 +345,81 @@ pub(crate) fn forward(
             ld: stride,
             col_off: inner,
         },
-        // A swiglu writes its f32 rows first; the grouped down product and the exact route
-        // read them too.
-        act: if down_grouped || io.exact || matches!(join, ffn::Join::Swiglu) {
+        // A swiglu writes its f32 rows first; the grouped down product, the exact route and
+        // f32-input backends read them too.
+        act: if down_grouped || expert_f32 || matches!(join, ffn::Join::Swiglu) {
             Rows::both(&sc.act_q8, &sc.act)
         } else {
             Rows::q8(&sc.act_q8)
         },
     };
-    // The grouped down product reads the f32 rows; only the per-token one reads q8_1 rows.
+    // Only the per-token q8_1 route needs quantized expert activations.
     ffn::joined(
         io,
         join,
         (n * used, inner),
         scratch,
-        !down_grouped && !io.exact,
+        !down_grouped && !expert_f32,
     )?;
     let e_stride = q8(inner, 1);
     if let Some(ids) = ids.as_ref().filter(|_| down_grouped) {
-        let rows = experts::slot_rows(
-            ids,
-            sc.act.range(0, n * used * inner * 4)?,
-            inner,
-            sc.act_product_q8
-                .range(0, product_q8_bytes(inner, n * used)?)?,
-        );
-        let dst = sc.down.range(0, n * used * hidden * 4)?;
-        experts::grouped(io, down, ids, &rows, hidden, dst)?;
+        D::moe_grouped_down(io, down, d, ids, sc, n)?;
     } else {
         for t in 0..n {
-            per_token(
+            let input = if expert_f32 {
+                ExpertInput::F32(D::buffer_range(
+                    &sc.act,
+                    t * used * inner * 4,
+                    used * inner * 4,
+                )?)
+            } else {
+                ExpertInput::Q8(D::buffer_range(
+                    &sc.act_q8,
+                    t * used * e_stride,
+                    used * e_stride,
+                )?)
+            };
+            D::matvec_expert(
                 io,
-                d,
-                down,
-                if io.exact {
-                    Input::F32(sc.act.range(t * used * inner * 4, used * inner * 4)?)
-                } else {
-                    Input::Q8(sc.act_q8.range(t * used * e_stride, used * e_stride)?)
+                io.native(down)?,
+                input,
+                D::buffer_range(&sc.ids, t * used * 4, used * 4)?,
+                D::buffer_range(&sc.down, t * used * hidden * 4, used * hidden * 4)?,
+                ExpertStep {
+                    x_per_slot: true,
+                    y_slot_stride: hidden,
+                    rows: hidden,
+                    k: inner,
+                    n_expert: d.experts,
+                    n_used: used,
                 },
-                true,
-                sc.ids.range(t * used * 4, used * 4)?,
-                sc.down.range(t * used * hidden * 4, used * hidden * 4)?,
-                (hidden, hidden, inner),
             )?;
         }
     }
-    let shared_rows = sc.shared.range(0, n * hidden * 4)?;
-    io.ctx.moe_combine(
-        io.stream,
-        CombineCall {
-            shape: CombineShape {
-                m: n,
-                n: hidden,
-                top_k: used,
-                ld_down: hidden,
-            },
-            // A gated shared expert is a term of the sum; an ungated one is what the sum
-            // starts from.
-            res: match gated {
-                Some((_, zero)) => zero,
-                None => shared_rows,
-            },
-            down: sc.down.range(0, n * used * hidden * 4)?,
-            weights: sc.weights.range(0, n * used * 4)?,
-            shared: gated.map(|(gate, _)| SharedTerm {
-                gate,
-                row: shared_rows,
-            }),
-            out: CombineOut::To(out.range(0, n * hidden * 4)?),
+    let shared_rows = D::buffer_range(&sc.shared, 0, n * hidden * 4)?;
+    D::moe_combine(
+        io,
+        CombineDims {
+            m: n,
+            n: hidden,
+            top_k: used,
+            ld_down: hidden,
         },
+        // A gated shared expert is a term of the sum; an ungated one is what the sum starts from.
+        match gated {
+            Some((_, zero)) => zero,
+            None => shared_rows,
+        },
+        D::buffer_range(&sc.down, 0, n * used * hidden * 4)?,
+        D::buffer_range(&sc.weights, 0, n * used * 4)?,
+        gated.map(|(gate, _)| (gate, shared_rows)),
+        D::buffer_range(out, 0, n * hidden * 4)?,
     )
 }
 
 /// One sigmoid router launch with a host-rounded per-expert bias, writing logits, top-k ids and
 /// weights.
+#[cfg(feature = "native-cuda")]
 #[derive(Clone, Copy)]
 pub(crate) struct HostRoundedRoute<'a> {
     pub(crate) shape: RouterShape,
@@ -435,6 +435,7 @@ pub(crate) struct HostRoundedRoute<'a> {
 }
 
 /// Scores experts and picks top-k ids and weights with a host-rounded sigmoid bias.
+#[cfg(feature = "native-cuda")]
 pub(crate) fn route_host_rounded(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -468,6 +469,7 @@ pub(crate) fn route_host_rounded(
 
 /// One routed feed-forward row over fused gate-up and down GGUF stacks with per-expert scales and
 /// a host-rounded sigmoid router bias.
+#[cfg(feature = "native-cuda")]
 pub(crate) struct StackedRow<'a> {
     pub(crate) route: HostRoundedRoute<'a>,
     pub(crate) moe: GgufMoeShape,
@@ -482,6 +484,7 @@ pub(crate) struct StackedRow<'a> {
 
 /// Routes one row with a host-rounded sigmoid bias and runs its kept experts through fused
 /// gate-up and down GGUF stacks with per-expert scales.
+#[cfg(feature = "native-cuda")]
 pub(crate) fn stacked_row(
     ctx: &CudaContext,
     stream: &DeviceStream,

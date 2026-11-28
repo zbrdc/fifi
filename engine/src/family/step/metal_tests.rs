@@ -8,6 +8,7 @@ use super::conv;
 use super::depth::{self, BankMix, BankRead, Depth, DepthSite};
 use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
+use super::moe;
 use super::recipe::{Forward, Layer, Mixer, Model, Repeat, Site, Walk};
 use super::rows::{Metal, Out, Rows, StepIo};
 use super::scratch::{Core, Count, OnMetal, Widths};
@@ -1013,5 +1014,383 @@ fn metal_step_conv_row_advances_ring_adds_state_and_refuses_mismatched_order() {
     }
     for (lag, want_row) in cpu_hist.iter().enumerate() {
         assert_eq!(&got_hist[lag * width..(lag + 1) * width], &want_row[..]);
+    }
+}
+
+struct RoutedMetalModel {
+    ctx: MetalContext,
+    frame: MetalFrame,
+    weights: MetalWeights,
+    core: Core<MetalBuffer>,
+    state: State<MetalBuffer>,
+    moe_scratch: moe::Scratch<MetalBuffer>,
+    shared_gate_up: MetalBuffer,
+    shared_act: MetalBuffer,
+    shared_act_q8: MetalBuffer,
+    mixer_delta: MetalBuffer,
+    layers: Vec<Layer>,
+    dims: moe::Dims,
+    shared_inner: usize,
+    eps: f32,
+}
+
+impl Model<Metal> for RoutedMetalModel {
+    fn family(&self) -> &'static str {
+        "metal-routed-test"
+    }
+
+    fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    fn io(&self, exact: bool) -> StepIo<'_, Metal> {
+        StepIo {
+            family: self.family(),
+            ctx: &self.ctx,
+            stream: &self.frame,
+            weights: &self.weights,
+            derived: None,
+            mmq_q8: &self.core.product_q8,
+            fixup: &self.core.fixup,
+            exact,
+        }
+    }
+
+    fn core(&self) -> &Core<MetalBuffer> {
+        &self.core
+    }
+
+    fn state(&self) -> &State<MetalBuffer> {
+        &self.state
+    }
+
+    fn hidden(&self) -> usize {
+        self.dims.hidden
+    }
+
+    fn eps(&self) -> f32 {
+        self.eps
+    }
+
+    fn relative(&self, _visit: usize, _slot: usize, n: usize, _p0: usize) -> Result<(), EngError> {
+        let len = n * self.dims.hidden;
+        self.frame
+            .borrow_mut()
+            .row_add(crate::kernels::metal::RowAddCall {
+                out: self.core.mix_out.range(0, len * 4)?,
+                x: self.core.normed.range(0, len * 4)?,
+                y: self.mixer_delta.range(0, len * 4)?,
+                n: len,
+                flag: None,
+                fused: false,
+            })
+    }
+
+    fn routed(
+        &self,
+        n: usize,
+    ) -> Result<
+        (
+            (moe::Dims, Join),
+            &moe::Scratch<MetalBuffer>,
+            ffn::Scratch<'_, Metal>,
+        ),
+        EngError,
+    > {
+        let gu = self
+            .shared_gate_up
+            .range(0, n * 2 * self.shared_inner * 4)?;
+        let shared = ffn::Scratch {
+            gate: Out {
+                dst: gu,
+                ld: 2 * self.shared_inner,
+                col_off: 0,
+            },
+            up: Out {
+                dst: gu,
+                ld: 2 * self.shared_inner,
+                col_off: self.shared_inner,
+            },
+            act: Rows::both(&self.shared_act_q8, &self.shared_act),
+        };
+        Ok(((self.dims, Join::Swiglu), &self.moe_scratch, shared))
+    }
+}
+
+fn cpu_swiglu_ffn(
+    x: &[f32],
+    gate_w: &[f32],
+    up_w: &[f32],
+    down_w: &[f32],
+    inner: usize,
+    hidden: usize,
+) -> Vec<f32> {
+    let g = cpu_matvec(gate_w, inner, hidden, x);
+    let u = cpu_matvec(up_w, inner, hidden, x);
+    let act: Vec<f32> = g
+        .iter()
+        .zip(&u)
+        .map(|(&gv, &uv)| (gv / (1.0 + (-gv).exp())) * uv)
+        .collect();
+    cpu_matvec(down_w, hidden, inner, &act)
+}
+
+#[test]
+fn metal_walk_routed_moe_softmax_and_sigmoid_match_cpu_reference() {
+    let hidden = 32usize;
+    let inner = 24usize;
+    let shared_inner = 16usize;
+    let experts = 6usize;
+    let used = 2usize;
+    let eps = 1e-5f32;
+
+    for gated_shared in [true, false] {
+        let dims = moe::Dims {
+            hidden,
+            inner,
+            experts,
+            used,
+            gated_shared,
+        };
+        // Verify scratch accounting runs cleanly on Count.
+        let count = Count::default();
+        moe::Scratch::new(&count, dims, 4).expect("count moe scratch");
+        assert!(count.total() > 0);
+
+        for &n in &[1usize, 4usize] {
+            let ctx = MetalContext::new().expect("Metal context");
+            let mut weights = MetalWeights::default();
+
+            let norm_m: Vec<f32> = (0..hidden).map(|i| 0.9 + (i % 5) as f32 * 0.05).collect();
+            let norm_f: Vec<f32> = (0..hidden).map(|i| 1.1 - (i % 4) as f32 * 0.04).collect();
+            weights.insert_raw("norm.m", ctx.upload(&f32_bytes(&norm_m)).unwrap());
+            weights.insert_raw("norm.f", ctx.upload(&f32_bytes(&norm_f)).unwrap());
+
+            // Router matrix [experts, hidden] with well-separated expert scores per token.
+            let router_w: Vec<f32> = (0..experts * hidden)
+                .map(|i| (((i * 29 + 7) % 31) as f32 - 15.0) * 0.05)
+                .collect();
+            weights.insert_raw("moe.router", ctx.upload(&f32_bytes(&router_w)).unwrap());
+
+            let side_vals: Vec<f32> = if gated_shared {
+                (0..hidden)
+                    .map(|i| (((i * 13 + 3) % 19) as f32 - 9.0) * 0.04)
+                    .collect()
+            } else {
+                (0..experts).map(|e| (e as f32 - 2.5) * 0.15).collect()
+            };
+            let side_name = if gated_shared {
+                "moe.shared_gate"
+            } else {
+                "moe.bias"
+            };
+            weights.insert_raw(side_name, ctx.upload(&f32_bytes(&side_vals)).unwrap());
+
+            let (gate_w, gate_bytes) = bf16_matrix(experts * inner, hidden, 101);
+            let (up_w, up_bytes) = bf16_matrix(experts * inner, hidden, 202);
+            let (down_w, down_bytes) = bf16_matrix(experts * hidden, inner, 303);
+            weights.insert_dense(
+                "moe.gate",
+                experts * inner,
+                hidden,
+                DenseDtype::Bf16,
+                ctx.upload(&gate_bytes).unwrap(),
+            );
+            weights.insert_dense(
+                "moe.up",
+                experts * inner,
+                hidden,
+                DenseDtype::Bf16,
+                ctx.upload(&up_bytes).unwrap(),
+            );
+            weights.insert_dense(
+                "moe.down",
+                experts * hidden,
+                inner,
+                DenseDtype::Bf16,
+                ctx.upload(&down_bytes).unwrap(),
+            );
+
+            let (sg_w, sg_bytes) = bf16_matrix(shared_inner, hidden, 404);
+            let (su_w, su_bytes) = bf16_matrix(shared_inner, hidden, 505);
+            let (sd_w, sd_bytes) = bf16_matrix(hidden, shared_inner, 606);
+            weights.insert_dense(
+                "moe.s_gate",
+                shared_inner,
+                hidden,
+                DenseDtype::Bf16,
+                ctx.upload(&sg_bytes).unwrap(),
+            );
+            weights.insert_dense(
+                "moe.s_up",
+                shared_inner,
+                hidden,
+                DenseDtype::Bf16,
+                ctx.upload(&su_bytes).unwrap(),
+            );
+            weights.insert_dense(
+                "moe.s_down",
+                hidden,
+                shared_inner,
+                DenseDtype::Bf16,
+                ctx.upload(&sd_bytes).unwrap(),
+            );
+
+            let layer = Layer {
+                norms: [Some("norm.m".into()), Some("norm.f".into())],
+                site: Site::Plain,
+                mixer: Mixer::relative(0),
+                forward: Forward::Routed(moe::Names {
+                    router: "moe.router".into(),
+                    rule: if gated_shared {
+                        moe::Router::Softmax {
+                            shared_gate: side_name.into(),
+                        }
+                    } else {
+                        moe::Router::Sigmoid {
+                            bias: side_name.into(),
+                        }
+                    },
+                    stacks: ["moe.gate".into(), "moe.up".into(), "moe.down".into()],
+                    shared: ["moe.s_gate".into(), "moe.s_up".into(), "moe.s_down".into()],
+                }),
+            };
+
+            let on_metal = OnMetal(&ctx);
+            let core = Core::new(
+                &on_metal,
+                Widths {
+                    rows: n,
+                    hidden,
+                    streams: 1,
+                    proj: hidden,
+                    conv: hidden,
+                    read: hidden,
+                    product: 0,
+                    vocab: 16,
+                    fixup: 4,
+                },
+            )
+            .expect("core");
+            let state = State::new(
+                &on_metal,
+                Slots {
+                    delta: 0,
+                    ring: 0,
+                    record: 0,
+                    attend: 0,
+                    plane: 0,
+                    rows: 8,
+                },
+            )
+            .expect("state");
+            let moe_scratch = moe::Scratch::new(&on_metal, dims, n).expect("moe scratch");
+            let shared_gate_up = ctx.allocate(n * 2 * shared_inner * 4).unwrap();
+            let shared_act = ctx.allocate(n * shared_inner * 4).unwrap();
+            let shared_act_q8 = ctx.allocate(super::rows::q8(shared_inner, n)).unwrap();
+
+            let x0: Vec<f32> = (0..n * hidden)
+                .map(|i| (((i * 23 + 11) % 29) as f32 - 14.0) * 0.08)
+                .collect();
+            let mix_delta: Vec<f32> = (0..n * hidden)
+                .map(|i| (((i * 17 + 5) % 19) as f32 - 9.0) * 0.03)
+                .collect();
+            core.resid[0].write(0, &f32_bytes(&x0)).unwrap();
+            let mixer_delta = ctx.upload(&f32_bytes(&mix_delta)).unwrap();
+
+            let frame = MetalFrame::new(ctx.frame());
+            let model = RoutedMetalModel {
+                frame,
+                ctx,
+                weights,
+                core,
+                state,
+                moe_scratch,
+                shared_gate_up,
+                shared_act,
+                shared_act_q8,
+                mixer_delta,
+                layers: vec![layer],
+                dims,
+                shared_inner,
+                eps,
+            };
+            model.layers[0]
+                .check(&model.io(false).map())
+                .expect("Layer::check Forward::Routed");
+
+            walk::visits(&Walk(&model), n, 0, |_, _| Ok(())).expect("walk Forward::Routed");
+            model.frame.drain().expect("drain routed frame");
+
+            let status = read_f32(&model.moe_scratch.status, 1)[0].to_bits();
+            assert_eq!(status, 0, "router status word must stay zero");
+
+            let cur_plane = model.core.cur.get();
+            let got = read_f32(&model.core.resid[cur_plane], n * hidden);
+
+            // Independent CPU reference.
+            for t in 0..n {
+                let row0 = &x0[t * hidden..(t + 1) * hidden];
+                let nm = cpu_rms_norm(row0, &norm_m, eps);
+                let mix_out: Vec<f32> = nm
+                    .iter()
+                    .zip(&mix_delta[t * hidden..(t + 1) * hidden])
+                    .map(|(a, b)| a + b)
+                    .collect();
+                let resid1: Vec<f32> = row0.iter().zip(&mix_out).map(|(a, b)| a + b).collect();
+                let nf = cpu_rms_norm(&resid1, &norm_f, eps);
+
+                let logits = cpu_matvec(&router_w, experts, hidden, &nf);
+                let (picks, pweights, shared_scale): (Vec<usize>, Vec<f32>, f32) = if gated_shared {
+                    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let exps: Vec<f32> = logits.iter().map(|&v| (v - max_l).exp()).collect();
+                    let sum_e: f32 = exps.iter().sum();
+                    let probs: Vec<f32> = exps.iter().map(|&v| v / sum_e).collect();
+                    let mut order: Vec<usize> = (0..experts).collect();
+                    order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then_with(|| a.cmp(&b)));
+                    let top = &order[..used];
+                    let top_sum: f32 = top.iter().map(|&e| probs[e]).sum();
+                    let w: Vec<f32> = top.iter().map(|&e| probs[e] / top_sum).collect();
+                    let sg_logit: f32 = side_vals.iter().zip(&nf).map(|(a, b)| a * b).sum();
+                    let sg = 1.0 / (1.0 + (-sg_logit).exp());
+                    (top.to_vec(), w, sg)
+                } else {
+                    let sigs: Vec<f32> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+                    let scores: Vec<f32> =
+                        sigs.iter().zip(&side_vals).map(|(s, b)| s + b).collect();
+                    let mut order: Vec<usize> = (0..experts).collect();
+                    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+                    let top = &order[..used];
+                    let top_sum: f32 = top.iter().map(|&e| sigs[e]).sum();
+                    let w: Vec<f32> = top.iter().map(|&e| sigs[e] / top_sum).collect();
+                    (top.to_vec(), w, 1.0)
+                };
+
+                let shared_out = cpu_swiglu_ffn(&nf, &sg_w, &su_w, &sd_w, shared_inner, hidden);
+                let mut fwd = vec![0.0f32; hidden];
+                for c in 0..hidden {
+                    fwd[c] = shared_scale * shared_out[c];
+                }
+                for (&e, &pw) in picks.iter().zip(&pweights) {
+                    let g_slice = &gate_w[e * inner * hidden..(e + 1) * inner * hidden];
+                    let u_slice = &up_w[e * inner * hidden..(e + 1) * inner * hidden];
+                    let d_slice = &down_w[e * hidden * inner..(e + 1) * hidden * inner];
+                    let e_out = cpu_swiglu_ffn(&nf, g_slice, u_slice, d_slice, inner, hidden);
+                    for c in 0..hidden {
+                        fwd[c] += pw * e_out[c];
+                    }
+                }
+
+                for c in 0..hidden {
+                    let want = resid1[c] + fwd[c];
+                    let actual = got[t * hidden + c];
+                    let diff = (actual - want).abs();
+                    assert!(
+                        diff <= 1e-4 * want.abs().max(1.0),
+                        "gated_shared={gated_shared} n={n} t={t} c={c}: got={actual} want={want} diff={diff}"
+                    );
+                }
+            }
+        }
     }
 }

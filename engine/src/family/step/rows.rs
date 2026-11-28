@@ -8,7 +8,10 @@
 //! steps share the same walk, sites, feed-forward and head.
 
 use super::depth::{DepthMixJob, DepthMixShape, DepthStates, DepthStreamShape};
+#[cfg(feature = "native-cuda")]
+use super::experts::{self, Picks};
 use super::ffn;
+use super::moe::{self, CombineDims, ExpertInput, ExpertStep, RouteShape};
 use crate::EngError;
 
 #[cfg(feature = "native-cuda")]
@@ -36,13 +39,29 @@ use crate::kernels::cuda::resident::depth_attention::{
     SealCall as CudaDepthSealCall, States as CudaDepthStates, StreamShape as CudaDepthStreamShape,
 };
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::matvec_gguf_f32::DenseF32Call;
+use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall as CudaExpertMatvecCall;
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::matvec_gguf_f32::{
+    DenseF32Call, ExpertF32Call as CudaExpertF32Call,
+};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_q::QuantType;
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::moe_combine::{
+    CombineCall as CudaCombineCall, CombineOut as CudaCombineOut, CombineShape as CudaCombineShape,
+    SharedTerm as CudaSharedTerm,
+};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::pack_rows::{PackRowsCall, PackSegment};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::router::{
+    RouterCall as CudaRouterCall, RouterLogitsCall as CudaRouterLogitsCall,
+    RouterOut as CudaRouterOut, RouterShape as CudaRouterShape,
+    RouterSigmoidBias as CudaRouterSigmoidBias, RouterSigmoidCall as CudaRouterSigmoidCall,
+    RouterWeights as CudaRouterWeights,
+};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::row_add::RowAddCall;
 #[cfg(feature = "native-cuda")]
@@ -52,15 +71,22 @@ use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
 
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use crate::kernels::metal::{
-    DenseDtype as MetalDenseDtype, DenseGemvCall as MetalDenseGemvCall,
-    DenseGemvShape as MetalDenseGemvShape, DepthAddCall as MetalDepthAddCall,
-    DepthMixJob as MetalDepthMixJob, DepthMixStatesCall as MetalDepthMixStatesCall,
-    DepthMixStatesShape as MetalDepthMixStatesShape, DepthSealCall as MetalDepthSealCall,
-    DepthStates as MetalDepthStates, DepthStreamShape as MetalDepthStreamShape,
-    DeviceBuffer as MetalBuffer, DeviceRange as MetalRange, GEMM_MAX_M, MetalContext, MetalFrame,
-    MetalWeight, MetalWeights, RmsNormCall as MetalRmsNormCall, RowAddCall as MetalRowAddCall,
-    ShortConvCall as MetalShortConvCall, SoftcapCall as MetalSoftcapCall,
-    SwigluRowsCall as MetalSwigluRowsCall, SwigluRowsShape as MetalSwigluRowsShape,
+    CombineCall as MetalCombineCall, CombineOut as MetalCombineOut,
+    CombineShape as MetalCombineShape, DenseDtype as MetalDenseDtype,
+    DenseGemvCall as MetalDenseGemvCall, DenseGemvShape as MetalDenseGemvShape,
+    DepthAddCall as MetalDepthAddCall, DepthMixJob as MetalDepthMixJob,
+    DepthMixStatesCall as MetalDepthMixStatesCall, DepthMixStatesShape as MetalDepthMixStatesShape,
+    DepthSealCall as MetalDepthSealCall, DepthStates as MetalDepthStates,
+    DepthStreamShape as MetalDepthStreamShape, DeviceBuffer as MetalBuffer,
+    DeviceRange as MetalRange, ExpertMatvecCall as MetalExpertMatvecCall, GEMM_MAX_M, MetalContext,
+    MetalFrame, MetalWeight, MetalWeights, RmsNormCall as MetalRmsNormCall,
+    RouterCall as MetalRouterCall, RouterLogitsCall as MetalRouterLogitsCall,
+    RouterOut as MetalRouterOut, RouterShape as MetalRouterShape,
+    RouterSigmoidBias as MetalRouterSigmoidBias, RouterSigmoidCall as MetalRouterSigmoidCall,
+    RouterWeights as MetalRouterWeights, RowAddCall as MetalRowAddCall,
+    SharedTerm as MetalSharedTerm, ShortConvCall as MetalShortConvCall,
+    SoftcapCall as MetalSoftcapCall, SwigluRowsCall as MetalSwigluRowsCall,
+    SwigluRowsShape as MetalSwigluRowsShape,
 };
 
 /// The default device backend for step types on this build target.
@@ -88,6 +114,10 @@ pub(crate) trait Device: Copy + 'static {
     type Range<'b>: Copy;
     type Weight;
     type DenseDtype: Copy;
+    type ExpertPicks<'a>;
+
+    /// Whether per-token routed-expert projections read f32 rows directly instead of q8_1 rows.
+    const EXPERT_READS_F32: bool = false;
 
     fn buffer_bytes(buffer: &Self::Buffer) -> usize;
 
@@ -263,6 +293,98 @@ pub(crate) trait Device: Copy + 'static {
         width: usize,
         taps_len: usize,
     ) -> Result<(), EngError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn router_sigmoid(
+        io: &StepIo<'_, Self>,
+        shape: RouteShape,
+        x: Self::Range<'_>,
+        w: Self::Range<'_>,
+        bias: Self::Range<'_>,
+        logits: Self::Range<'_>,
+        ids: Self::Range<'_>,
+        weights: Self::Range<'_>,
+        status: Self::Range<'_>,
+    ) -> Result<(), EngError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn router_softmax(
+        io: &StepIo<'_, Self>,
+        shape: RouteShape,
+        x: Self::Range<'_>,
+        w: Self::Range<'_>,
+        w_shared: Self::Range<'_>,
+        logits: Self::Range<'_>,
+        ids: Self::Range<'_>,
+        weights: Self::Range<'_>,
+        shared_gate: Self::Range<'_>,
+        status: Self::Range<'_>,
+    ) -> Result<(), EngError>;
+
+    fn matvec_expert(
+        io: &StepIo<'_, Self>,
+        weight: &Self::Weight,
+        x: ExpertInput<'_, Self>,
+        ids: Self::Range<'_>,
+        y: Self::Range<'_>,
+        step: ExpertStep,
+    ) -> Result<(), EngError>;
+
+    fn moe_combine(
+        io: &StepIo<'_, Self>,
+        shape: CombineDims,
+        res: Self::Range<'_>,
+        down: Self::Range<'_>,
+        weights: Self::Range<'_>,
+        shared: Option<(Self::Range<'_>, Self::Range<'_>)>,
+        out: Self::Range<'_>,
+    ) -> Result<(), EngError>;
+
+    fn moe_grouped_serves(_io: &StepIo<'_, Self>, _name: &str) -> bool {
+        false
+    }
+
+    fn moe_grouped_picks<'a>(
+        io: &StepIo<'_, Self>,
+        _d: moe::Dims,
+        _sc: &'a moe::Scratch<Self::Buffer>,
+        _n: usize,
+    ) -> Result<Self::ExpertPicks<'a>, EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement grouped expert routing",
+            io.family
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_grouped_gate_up(
+        io: &StepIo<'_, Self>,
+        _names: [&str; 2],
+        _d: moe::Dims,
+        _picks: &Self::ExpertPicks<'_>,
+        _x_f32: Self::Range<'_>,
+        _sc: &moe::Scratch<Self::Buffer>,
+        _n: usize,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement grouped expert projections",
+            io.family
+        )))
+    }
+
+    fn moe_grouped_down(
+        io: &StepIo<'_, Self>,
+        _name: &str,
+        _d: moe::Dims,
+        _picks: &Self::ExpertPicks<'_>,
+        _sc: &moe::Scratch<Self::Buffer>,
+        _n: usize,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement grouped expert projections",
+            io.family
+        )))
+    }
 }
 
 /// Bytes of `rows` q8_1 rows of `width` values.
@@ -592,6 +714,7 @@ impl Device for Cuda {
     type Range<'b> = DeviceRange<'b>;
     type Weight = NativeWeight;
     type DenseDtype = DenseDtype;
+    type ExpertPicks<'a> = experts::Ids<'a>;
 
     fn buffer_bytes(buffer: &DeviceBuffer) -> usize {
         buffer.bytes()
@@ -1082,6 +1205,221 @@ impl Device for Cuda {
             (width, taps_len),
         )
     }
+
+    fn router_sigmoid(
+        io: &StepIo<'_, Cuda>,
+        shape: RouteShape,
+        x: DeviceRange<'_>,
+        w: DeviceRange<'_>,
+        bias: DeviceRange<'_>,
+        logits: DeviceRange<'_>,
+        ids: DeviceRange<'_>,
+        weights: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let shape = CudaRouterShape {
+            m: shape.m,
+            hidden: shape.hidden,
+            n_expert: shape.n_expert,
+            top_k: shape.top_k,
+        };
+        io.ctx.router_logits_rows(
+            io.stream,
+            CudaRouterLogitsCall {
+                shape,
+                x,
+                w,
+                logits,
+            },
+        )?;
+        io.ctx.router_sigmoid_select_rows(
+            io.stream,
+            CudaRouterSigmoidCall {
+                shape,
+                logits,
+                ids,
+                weights,
+                status,
+                bias: Some(CudaRouterSigmoidBias::KernelRounded(bias)),
+            },
+        )
+    }
+
+    fn router_softmax(
+        io: &StepIo<'_, Cuda>,
+        shape: RouteShape,
+        x: DeviceRange<'_>,
+        w: DeviceRange<'_>,
+        w_shared: DeviceRange<'_>,
+        logits: DeviceRange<'_>,
+        ids: DeviceRange<'_>,
+        weights: DeviceRange<'_>,
+        shared_gate: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        io.ctx.router(
+            io.stream,
+            CudaRouterCall {
+                shape: CudaRouterShape {
+                    m: shape.m,
+                    hidden: shape.hidden,
+                    n_expert: shape.n_expert,
+                    top_k: shape.top_k,
+                },
+                x,
+                weights: CudaRouterWeights {
+                    w,
+                    w_shared: Some(w_shared),
+                },
+                logits,
+                out: CudaRouterOut {
+                    ids,
+                    weights,
+                    shared_gate: Some(shared_gate),
+                    status,
+                },
+            },
+        )
+    }
+
+    fn matvec_expert(
+        io: &StepIo<'_, Cuda>,
+        weight: &NativeWeight,
+        x: ExpertInput<'_, Cuda>,
+        ids: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        step: ExpertStep,
+    ) -> Result<(), EngError> {
+        let w_stack = StepIo::whole(weight.buffer())?;
+        match x {
+            ExpertInput::F32(x) => io.ctx.matvec_gguf_f32_expert(
+                io.stream,
+                CudaExpertF32Call {
+                    ty: weight.quant(),
+                    w_stack,
+                    ids,
+                    x,
+                    x_per_slot: step.x_per_slot,
+                    y,
+                    y_slot_stride: step.y_slot_stride,
+                    k: step.k,
+                    rows: step.rows,
+                    n_expert: step.n_expert,
+                    n_used: step.n_used,
+                    glu_gate: None,
+                },
+            ),
+            ExpertInput::Q8(x_q8) => io.ctx.matvec_expert(
+                io.stream,
+                CudaExpertMatvecCall {
+                    ty: weight.quant(),
+                    w_stack,
+                    ids,
+                    x_q8,
+                    x_per_slot: step.x_per_slot,
+                    y,
+                    y_slot_stride: step.y_slot_stride,
+                    k: step.k,
+                    rows: step.rows,
+                    n_expert: step.n_expert,
+                    n_used: step.n_used,
+                    glu_gate: None,
+                },
+            ),
+        }
+    }
+
+    fn moe_combine(
+        io: &StepIo<'_, Cuda>,
+        shape: CombineDims,
+        res: DeviceRange<'_>,
+        down: DeviceRange<'_>,
+        weights: DeviceRange<'_>,
+        shared: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
+        out: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        io.ctx.moe_combine(
+            io.stream,
+            CudaCombineCall {
+                shape: CudaCombineShape {
+                    m: shape.m,
+                    n: shape.n,
+                    top_k: shape.top_k,
+                    ld_down: shape.ld_down,
+                },
+                res,
+                down,
+                weights,
+                shared: shared.map(|(gate, row)| CudaSharedTerm { gate, row }),
+                out: CudaCombineOut::To(out),
+            },
+        )
+    }
+
+    fn moe_grouped_serves(io: &StepIo<'_, Cuda>, name: &str) -> bool {
+        experts::serves(io, name)
+    }
+
+    fn moe_grouped_picks<'a>(
+        io: &StepIo<'_, Cuda>,
+        d: moe::Dims,
+        sc: &'a moe::Scratch<DeviceBuffer>,
+        n: usize,
+    ) -> Result<experts::Ids<'a>, EngError> {
+        let picks = Picks {
+            experts: d.experts,
+            used: d.used,
+            ids: &sc.ids,
+            ids_g: &sc.ids_g,
+            ids_src1: &sc.ids_src1,
+            ids_dst: &sc.ids_dst,
+            expert_bounds: &sc.expert_bounds,
+        };
+        picks.ids(io, n)
+    }
+
+    fn moe_grouped_gate_up(
+        io: &StepIo<'_, Cuda>,
+        [gate, up]: [&str; 2],
+        d: moe::Dims,
+        picks: &experts::Ids<'_>,
+        x_f32: DeviceRange<'_>,
+        sc: &moe::Scratch<DeviceBuffer>,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let gu_row = d.used * 2 * d.inner * 4;
+        let stride = 2 * d.inner;
+        let rows = experts::token_rows(
+            picks,
+            x_f32,
+            d.hidden,
+            sc.routed_q8.range(0, mmq_q8_bytes(d.hidden, n * d.used)?)?,
+        );
+        for (name, offset) in [(gate, 0), (up, d.inner * 4)] {
+            let dst = sc.gate_up.range(offset, n * gu_row - offset)?;
+            experts::grouped(io, name, picks, &rows, stride, dst)?;
+        }
+        Ok(())
+    }
+
+    fn moe_grouped_down(
+        io: &StepIo<'_, Cuda>,
+        name: &str,
+        d: moe::Dims,
+        picks: &experts::Ids<'_>,
+        sc: &moe::Scratch<DeviceBuffer>,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let rows = experts::slot_rows(
+            picks,
+            sc.act.range(0, n * d.used * d.inner * 4)?,
+            d.inner,
+            sc.act_product_q8
+                .range(0, mmq_q8_bytes(d.inner, n * d.used)?)?,
+        );
+        let dst = sc.down.range(0, n * d.used * d.hidden * 4)?;
+        experts::grouped(io, name, picks, &rows, d.hidden, dst)
+    }
 }
 
 #[cfg(feature = "native-cuda")]
@@ -1217,6 +1555,9 @@ impl Device for Metal {
     type Range<'b> = MetalRange<'b>;
     type Weight = MetalWeight;
     type DenseDtype = MetalDenseDtype;
+    type ExpertPicks<'a> = ();
+
+    const EXPERT_READS_F32: bool = true;
 
     fn buffer_bytes(buffer: &MetalBuffer) -> usize {
         buffer.bytes()
@@ -1565,6 +1906,128 @@ impl Device for Metal {
             health,
             width,
             taps: taps_len,
+        })
+    }
+
+    fn router_sigmoid(
+        io: &StepIo<'_, Metal>,
+        shape: RouteShape,
+        x: MetalRange<'_>,
+        w: MetalRange<'_>,
+        bias: MetalRange<'_>,
+        logits: MetalRange<'_>,
+        ids: MetalRange<'_>,
+        weights: MetalRange<'_>,
+        status: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        let shape = MetalRouterShape {
+            m: shape.m,
+            hidden: shape.hidden,
+            n_expert: shape.n_expert,
+            top_k: shape.top_k,
+        };
+        let mut frame = io.stream.borrow_mut();
+        frame.router_logits_rows(MetalRouterLogitsCall {
+            shape,
+            x,
+            w,
+            logits,
+        })?;
+        frame.router_sigmoid_select_rows(MetalRouterSigmoidCall {
+            shape,
+            logits,
+            ids,
+            weights,
+            status,
+            bias: Some(MetalRouterSigmoidBias::KernelRounded(bias)),
+        })
+    }
+
+    fn router_softmax(
+        io: &StepIo<'_, Metal>,
+        shape: RouteShape,
+        x: MetalRange<'_>,
+        w: MetalRange<'_>,
+        w_shared: MetalRange<'_>,
+        logits: MetalRange<'_>,
+        ids: MetalRange<'_>,
+        weights: MetalRange<'_>,
+        shared_gate: MetalRange<'_>,
+        status: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        io.stream.borrow_mut().router(MetalRouterCall {
+            shape: MetalRouterShape {
+                m: shape.m,
+                hidden: shape.hidden,
+                n_expert: shape.n_expert,
+                top_k: shape.top_k,
+            },
+            x,
+            weights: MetalRouterWeights {
+                w,
+                w_shared: Some(w_shared),
+            },
+            logits,
+            out: MetalRouterOut {
+                ids,
+                weights,
+                shared_gate: Some(shared_gate),
+                status,
+            },
+        })
+    }
+
+    fn matvec_expert(
+        io: &StepIo<'_, Metal>,
+        weight: &MetalWeight,
+        x: ExpertInput<'_, Metal>,
+        ids: MetalRange<'_>,
+        y: MetalRange<'_>,
+        step: ExpertStep,
+    ) -> Result<(), EngError> {
+        let ExpertInput::F32(x) = x else {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal routed-expert matvec requires f32 activation rows",
+                io.family
+            )));
+        };
+        let w_stack = io.weights.weight_range(weight)?;
+        io.stream.borrow_mut().matvec_expert(MetalExpertMatvecCall {
+            dtype: weight.dtype(),
+            w_stack,
+            ids,
+            x,
+            x_per_slot: step.x_per_slot,
+            y,
+            y_slot_stride: step.y_slot_stride,
+            k: step.k,
+            rows: step.rows,
+            n_expert: step.n_expert,
+            n_used: step.n_used,
+        })
+    }
+
+    fn moe_combine(
+        io: &StepIo<'_, Metal>,
+        shape: CombineDims,
+        res: MetalRange<'_>,
+        down: MetalRange<'_>,
+        weights: MetalRange<'_>,
+        shared: Option<(MetalRange<'_>, MetalRange<'_>)>,
+        out: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        io.stream.borrow_mut().moe_combine(MetalCombineCall {
+            shape: MetalCombineShape {
+                m: shape.m,
+                n: shape.n,
+                top_k: shape.top_k,
+                ld_down: shape.ld_down,
+            },
+            res,
+            down,
+            weights,
+            shared: shared.map(|(gate, row)| MetalSharedTerm { gate, row }),
+            out: MetalCombineOut::To(out),
         })
     }
 }

@@ -100,7 +100,14 @@ pub(crate) mod layout;
     target_arch = "aarch64"
 ))]
 mod metal_tests;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "staged step seam for Metal families")
+)]
 pub(crate) mod moe;
 #[cfg(any(
     feature = "native-cuda",
