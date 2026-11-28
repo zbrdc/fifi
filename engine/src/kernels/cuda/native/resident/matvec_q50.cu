@@ -48,9 +48,7 @@ const int kXBlock = 36;      /* bytes per q8_1 block of 32 values */
 const int kWarps = 8;        /* warps per CTA */
 
 __device__ __forceinline__ float half_at(const unsigned char *p) {
-    __half raw;
-    memcpy(&raw, p, sizeof(raw));
-    return __half2float(raw);
+    return __half2float(*(const __half *)p);
 }
 
 /* A 32-bit word at an even address, as in matvec_q80.cu: two u16 loads build the int. */
@@ -69,17 +67,18 @@ __device__ __forceinline__ int fifth_bits(int bits) {
  * kernel to 64 registers with no spill (128 at 2), so the multi-column path keeps its four
  * blocks. */
 template <int NCols, int WarpsPerRow>
-__global__ void __launch_bounds__(256, 4) matvec_q50(const unsigned char *w,
-                                                     const unsigned char *x_q8, float *y, int k,
-                                                     int rows, size_t x_row_bytes) {
+__global__ void __launch_bounds__(256, 4) matvec_q50(const unsigned char *__restrict__ w,
+                                                     const unsigned char *__restrict__ x_q8,
+                                                     float *__restrict__ y, int k, int rows,
+                                                     size_t x_row_bytes) {
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
     static_assert(kWarps % WarpsPerRow == 0, "a block's warps divide evenly over its rows");
     const int row = blockIdx.x * (kWarps / WarpsPerRow) + warp / WarpsPerRow;
     const int share = warp % WarpsPerRow;  /* which of the row's warps this warp is */
     const bool live = row < rows;
-    /* A warp past the last row has no work. When four share a row it still has to reach the
-     * block's barrier below, so only a warp that owns its row alone returns here. */
+    /* A warp past the last row has no work. When multiple warps share a row it still has to reach
+     * the block's barrier below, so only a warp that owns its row alone returns here. */
     if (!live && WarpsPerRow == 1) {
         return;
     }
@@ -111,9 +110,10 @@ __global__ void __launch_bounds__(256, 4) matvec_q50(const unsigned char *w,
             s1 = __dp4a(q[5], a[5], s1);
             s2 = __dp4a(q[6], a[6], s2);
             s3 = __dp4a(q[7], a[7], s3);
+            const __half2 ds = *(const __half2 *)act;
             const float inner =
-                __fmaf_rn(-16.0f, half_at(act + 2),
-                          __fmul_rn(half_at(act), (float)((s0 + s1) + (s2 + s3))));
+                __fmaf_rn(-16.0f, __high2float(ds),
+                          __fmul_rn(__low2float(ds), (float)((s0 + s1) + (s2 + s3))));
             if (b & 32) {
                 acc1[col] = __fmaf_rn(d, inner, acc1[col]);
             } else {
@@ -161,15 +161,22 @@ bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
     return (uintptr_t)a + a_bytes <= (uintptr_t)b || (uintptr_t)b + b_bytes <= (uintptr_t)a;
 }
 
-/* Four warps share a row while the one-warp launch would have at most this many blocks; the
- * rule and its reason are with the constant of matvec_q4k.cu. Measured for this kernel on a
- * 3090 against its one-warp launch, on the four bench shapes at 256 blocks and below: 0.85 to
- * 1.00 of its cold time and 0.82 to 0.99 of its warm time. Above 256 blocks it keeps one warp a
- * row, which was measured for Q4_K only. */
+/* Up to four warps share a row while the one-warp launch would have at most this many blocks,
+ * capped by the number of warps that actually have work in k (matvec_q4k.cu). */
 constexpr int kSharedRowBlocks = 256;
 
-int warps_per_row_for(int rows) {
-    return (rows + kWarps - 1) / kWarps <= kSharedRowBlocks ? 4 : 1;
+int warps_per_row_for(int rows, int k) {
+    if ((rows + kWarps - 1) / kWarps > kSharedRowBlocks) {
+        return 1;
+    }
+    const int blocks = k / kQK;
+    if (blocks <= 32) {
+        return 1;
+    }
+    if (blocks <= 64) {
+        return 2;
+    }
+    return 4;
 }
 
 template <int NCols>
@@ -183,6 +190,8 @@ void launch_cols(int warps_per_row, int blocks, const inference_cuda_matvec_q50_
         w, x_q8, args.y, args.k, args.rows, x_row_bytes)
     if (warps_per_row == 1) {
         LAUNCH(1);
+    } else if (warps_per_row == 2) {
+        LAUNCH(2);
     } else {
         LAUNCH(4);
     }
@@ -195,7 +204,7 @@ extern "C" int inference_cuda_matvec_q50_launch(const inference_cuda_matvec_q50_
                                                 size_t x_row_bytes, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        if (args == NULL || stream == NULL || x_row_bytes == 0) {
+        if (args == NULL || stream == NULL || x_row_bytes == 0 || (x_row_bytes & 3u) != 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int k = args->k;
@@ -216,7 +225,7 @@ extern "C" int inference_cuda_matvec_q50_launch(const inference_cuda_matvec_q50_
             !apart(args->x_q8, x_bytes, args->y, y_bytes)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        const int warps_per_row = warps_per_row_for(rows);
+        const int warps_per_row = warps_per_row_for(rows, k);
         const int rows_per_block = kWarps / warps_per_row;
         const int blocks = (rows + rows_per_block - 1) / rows_per_block;
 #define LAUNCH_COLS(N) \

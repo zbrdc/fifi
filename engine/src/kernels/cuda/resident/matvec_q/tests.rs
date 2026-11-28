@@ -3344,9 +3344,16 @@ fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
             let got = read_f32(&ctx, &y, rows * ncols * 4);
             let act = testkit::read_bytes(&ctx, &x_q8, x_bytes);
             let col_stride = x_bytes / ncols;
-            // The kernel's launch rule (kSharedRowBlocks of native/resident/matvec_q4k.cu): four
-            // warps share a row while one warp a row would take at most 256 blocks of 8 rows.
-            let warps = if rows <= 8 * 256 { 4 } else { 1 };
+            // The kernel's launch rule (kSharedRowBlocks of native/resident/matvec_q80.cu): up to
+            // four warps share a row while one warp a row would take at most 256 blocks of 8 rows,
+            // capped by the number of 32-block warps that have work in k.
+            let warps = if rows > 8 * 256 || blocks <= 32 {
+                1
+            } else if blocks <= 64 {
+                2
+            } else {
+                4
+            };
             for col in 0..ncols {
                 for row in 0..rows {
                     let mut warp_sum = [0f32; 4];
