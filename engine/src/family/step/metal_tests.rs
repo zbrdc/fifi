@@ -4,13 +4,14 @@
 
 use half::bf16;
 
+use super::depth::{self, BankMix, BankRead, Depth, DepthSite};
 use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
-use super::recipe::{Forward, Layer, Mixer, Model, Site, Walk};
+use super::recipe::{Forward, Layer, Mixer, Model, Repeat, Site, Walk};
 use super::rows::{Metal, Out, Rows, StepIo};
 use super::scratch::{Core, Count, OnMetal, Widths};
 use super::state::{Slots, State};
-use super::walk;
+use super::walk::{self, Half};
 use crate::EngError;
 use crate::kernels::metal::{
     DenseDtype, DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalWeights,
@@ -396,6 +397,477 @@ fn metal_walk_plain_dense_ffn_and_head_matches_cpu_reference() {
                 (got - want).abs() <= 1e-4,
                 "n={n} logit[{i}]: got={got} want={want}"
             );
+        }
+    }
+}
+
+fn cpu_rms_unit(row: &[f32], eps: f32) -> Vec<f32> {
+    let ss: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    let scale = (ss / row.len() as f64 + f64::from(eps)).sqrt().recip();
+    row.iter().map(|&v| (f64::from(v) * scale) as f32).collect()
+}
+
+fn cpu_depth_mix(
+    state: &[f32],
+    first_block: usize,
+    blocks: usize,
+    width: usize,
+    query: Option<&[f32]>,
+    eps: f32,
+) -> Vec<f32> {
+    let Some(query) = query else {
+        return state[..width].to_vec();
+    };
+    let current = cpu_rms_unit(&state[..width], eps);
+    let mut rows: Vec<&[f32]> = (first_block..blocks)
+        .rev()
+        .map(|b| &state[(b + 1) * width..(b + 2) * width])
+        .collect();
+    rows.push(&current);
+    let inv_sqrt = (width as f64).sqrt().recip();
+    let scores: Vec<f64> = rows
+        .iter()
+        .map(|r| {
+            let dot: f64 = r
+                .iter()
+                .zip(query)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            dot * inv_sqrt
+        })
+        .collect();
+    let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let weights: Vec<f64> = scores.iter().map(|&s| (s - peak).exp()).collect();
+    let mass: f64 = weights.iter().sum();
+    let mut out = vec![0.0f64; width];
+    for (w, r) in weights.iter().zip(&rows) {
+        for (dst, &v) in out.iter_mut().zip(*r) {
+            *dst += w * f64::from(v);
+        }
+    }
+    out.into_iter().map(|v| (v / mass) as f32).collect()
+}
+
+struct DepthMetalModel {
+    ctx: MetalContext,
+    frame: MetalFrame,
+    weights: MetalWeights,
+    layers: Vec<Layer>,
+    core: Core<MetalBuffer>,
+    state: State<MetalBuffer>,
+    depth_planes: [MetalBuffer; 2],
+    depth_mark: MetalBuffer,
+    depth_health: MetalBuffer,
+    depth_input: MetalBuffer,
+    bank_msg_out: MetalBuffer,
+    extra_role_out: MetalBuffer,
+    blocks: Vec<usize>,
+    planes: Vec<usize>,
+    hidden: usize,
+    capacity: usize,
+    eps: f32,
+    use_bank_read: bool,
+    mixer_branch: Vec<MetalBuffer>,
+    forward_branch: Vec<MetalBuffer>,
+}
+
+impl Model<Metal> for DepthMetalModel {
+    fn family(&self) -> &'static str {
+        "metal-depth-test"
+    }
+
+    fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    fn io(&self, exact: bool) -> StepIo<'_, Metal> {
+        StepIo {
+            family: self.family(),
+            ctx: &self.ctx,
+            stream: &self.frame,
+            weights: &self.weights,
+            derived: None,
+            mmq_q8: &self.core.product_q8,
+            fixup: &self.core.fixup,
+            exact,
+        }
+    }
+
+    fn core(&self) -> &Core<MetalBuffer> {
+        &self.core
+    }
+
+    fn state(&self) -> &State<MetalBuffer> {
+        &self.state
+    }
+
+    fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    fn eps(&self) -> f32 {
+        self.eps
+    }
+
+    fn depth_site(&self) -> Result<DepthSite<'_, Metal>, EngError> {
+        Ok(DepthSite {
+            depth: Depth {
+                width: self.hidden,
+                capacity: self.capacity,
+                eps: self.eps,
+                states: &self.depth_planes[0],
+                bank: Some(&self.depth_planes[1]),
+                mark: Some(&self.depth_mark),
+                health: &self.depth_health,
+            },
+            blocks: &self.blocks,
+            planes: &self.planes,
+            input: &self.depth_input,
+        })
+    }
+
+    fn depth_bank(
+        &self,
+        visit: usize,
+        half: Half,
+    ) -> Result<Option<BankRead<'_, Metal>>, EngError> {
+        if !self.use_bank_read || visit != 2 || half != Half::Mixer {
+            return Ok(None);
+        }
+        let io = self.io(false);
+        Ok(Some(BankRead {
+            bank: Some(BankMix {
+                first_block: 0,
+                blocks: 1,
+                roles: vec![(
+                    io.raw("bank.q")?,
+                    self.bank_msg_out.range(0, self.hidden * 4)?,
+                )],
+            }),
+            extra_roles: vec![(
+                io.raw("extra.q")?,
+                self.extra_role_out.range(0, self.hidden * 4)?,
+            )],
+        }))
+    }
+
+    fn relative(&self, visit: usize, _slot: usize, n: usize, _p0: usize) -> Result<(), EngError> {
+        let len = n * self.hidden;
+        self.frame
+            .borrow_mut()
+            .row_add(crate::kernels::metal::RowAddCall {
+                out: self.core.mix_out.range(0, len * 4)?,
+                x: self.depth_input.range(0, len * 4)?,
+                y: self.mixer_branch[visit].range(0, len * 4)?,
+                n: len,
+                flag: None,
+                fused: false,
+            })
+    }
+
+    fn stacked_routed(&self, visit: usize, n: usize, _p0: usize) -> Result<(), EngError> {
+        let len = n * self.hidden;
+        self.frame
+            .borrow_mut()
+            .row_add(crate::kernels::metal::RowAddCall {
+                out: self.core.forward_out.range(0, len * 4)?,
+                x: self.depth_input.range(0, len * 4)?,
+                y: self.forward_branch[visit].range(0, len * 4)?,
+                n: len,
+                flag: None,
+                fused: false,
+            })
+    }
+}
+
+#[test]
+fn metal_walk_depth_attention_with_seal_mark_rewind_and_bank_matches_cpu_reference() {
+    let hidden = 64;
+    let capacity = 3;
+    let eps = 1e-5;
+
+    let make_layers = || {
+        vec![
+            Layer {
+                norms: [None, None],
+                site: Site::DepthAttention {
+                    queries: [None, Some("q0.f".into())],
+                    seal: true,
+                    repeat: Repeat::Mark,
+                },
+                mixer: Mixer::relative(0),
+                forward: Forward::StackedRouted,
+            },
+            Layer {
+                norms: [None, None],
+                site: Site::DepthAttention {
+                    queries: [Some("q1.m".into()), Some("q1.f".into())],
+                    seal: false,
+                    repeat: Repeat::Step,
+                },
+                mixer: Mixer::relative(0),
+                forward: Forward::StackedRouted,
+            },
+            Layer {
+                norms: [None, None],
+                site: Site::DepthAttention {
+                    queries: [Some("q2.m".into()), Some("q2.f".into())],
+                    seal: true,
+                    repeat: Repeat::Rewind,
+                },
+                mixer: Mixer::relative(0),
+                forward: Forward::StackedRouted,
+            },
+            Layer {
+                norms: [None, None],
+                site: Site::DepthAttention {
+                    queries: [Some("q3.m".into()), Some("q3.f".into())],
+                    seal: false,
+                    repeat: Repeat::Leave,
+                },
+                mixer: Mixer::relative(0),
+                forward: Forward::StackedRouted,
+            },
+        ]
+    };
+
+    let sample_layers = make_layers();
+    let blocks = depth::blocks(&sample_layers);
+    let planes = depth::planes(&sample_layers, 2);
+    assert_eq!(blocks, [0, 1, 0, 1]);
+    assert_eq!(planes, [0, 0, 1, 1]);
+
+    for &n in &[1usize, 4usize] {
+        let ctx = MetalContext::new().expect("Metal context");
+        let mut weights = MetalWeights::default();
+        let query_names = [
+            "q0.f", "q1.m", "q1.f", "q2.m", "q2.f", "q3.m", "q3.f", "bank.q", "extra.q",
+        ];
+        let mut queries_cpu = std::collections::HashMap::new();
+        for (idx, &name) in query_names.iter().enumerate() {
+            let vals: Vec<f32> = (0..hidden)
+                .map(|c| (((idx * 37 + c * 11) % 23) as f32 - 11.0) * 0.03)
+                .collect();
+            weights.insert_raw(name, ctx.upload(&f32_bytes(&vals)).expect(name));
+            queries_cpu.insert(name, vals);
+        }
+
+        let on_metal = OnMetal(&ctx);
+        let widths = Widths {
+            rows: n,
+            hidden,
+            streams: 1,
+            proj: hidden,
+            conv: hidden,
+            read: hidden,
+            product: 0,
+            vocab: 32,
+            fixup: 4,
+        };
+        let core = Core::new(&on_metal, widths).expect("core");
+        let state = State::new(
+            &on_metal,
+            Slots {
+                delta: 0,
+                ring: 0,
+                record: 0,
+                attend: 0,
+                plane: 0,
+                rows: 16,
+            },
+        )
+        .expect("state");
+
+        let stride = 1 + capacity;
+        let plane_elems = n * stride * hidden;
+        let mut init_plane0 = vec![0.0f32; plane_elems];
+        for row in 0..n {
+            for c in 0..hidden {
+                init_plane0[row * stride * hidden + c] =
+                    (((row * 19 + c * 7) % 29) as f32 - 14.0) * 0.05;
+            }
+        }
+        let plane0 = ctx.upload(&f32_bytes(&init_plane0)).expect("plane0");
+        let plane1 = ctx
+            .upload(&f32_bytes(&vec![0.0f32; plane_elems]))
+            .expect("plane1");
+        let mark = ctx
+            .upload(&f32_bytes(&vec![0.0f32; plane_elems]))
+            .expect("mark");
+        let health = ctx.upload(&f32_bytes(&[0.0f32])).expect("health");
+        let depth_input = ctx.allocate(n * hidden * 4).expect("depth_input");
+        let bank_msg_out = ctx.allocate(hidden * 4).expect("bank_msg_out");
+        let extra_role_out = ctx.allocate(hidden * 4).expect("extra_role_out");
+
+        let layers = make_layers();
+        let mixer_branch_cpu: Vec<Vec<f32>> = (0..layers.len())
+            .map(|v| {
+                (0..n * hidden)
+                    .map(|i| (((v * 13 + i * 5) % 19) as f32 - 9.0) * 0.02)
+                    .collect()
+            })
+            .collect();
+        let forward_branch_cpu: Vec<Vec<f32>> = (0..layers.len())
+            .map(|v| {
+                (0..n * hidden)
+                    .map(|i| (((v * 17 + i * 3) % 17) as f32 - 8.0) * 0.02)
+                    .collect()
+            })
+            .collect();
+        let mixer_branch: Vec<MetalBuffer> = mixer_branch_cpu
+            .iter()
+            .map(|v| ctx.upload(&f32_bytes(v)).expect("mixer offset"))
+            .collect();
+        let forward_branch: Vec<MetalBuffer> = forward_branch_cpu
+            .iter()
+            .map(|v| ctx.upload(&f32_bytes(v)).expect("forward offset"))
+            .collect();
+        let frame = MetalFrame::new(ctx.frame());
+
+        let model = DepthMetalModel {
+            ctx,
+            frame,
+            weights,
+            layers,
+            core,
+            state,
+            depth_planes: [plane0, plane1],
+            depth_mark: mark,
+            depth_health: health,
+            depth_input,
+            bank_msg_out,
+            extra_role_out,
+            blocks: blocks.clone(),
+            planes: planes.clone(),
+            hidden,
+            capacity,
+            eps,
+            use_bank_read: n == 1,
+            mixer_branch,
+            forward_branch,
+        };
+
+        let io = model.io(false);
+        for layer in &model.layers {
+            layer
+                .check(&io.map())
+                .expect("DepthAttention Layer::check passes");
+        }
+
+        walk::visits(&Walk(&model), n, 0, |_, _| Ok(())).expect("depth walk on Metal");
+        model.frame.drain().expect("drain depth walk frame");
+
+        // CPU reference simulation of the 4-visit walk.
+        let mut cpu_planes = [init_plane0.clone(), vec![0.0f32; plane_elems]];
+        let mut cpu_mark = vec![0.0f32; plane_elems];
+        let mut expected_bank_msg = vec![0.0f32; hidden];
+        let mut expected_extra_role = vec![0.0f32; hidden];
+
+        for (visit, layer) in model.layers.iter().enumerate() {
+            let Site::DepthAttention {
+                queries,
+                seal,
+                repeat,
+            } = &layer.site
+            else {
+                unreachable!()
+            };
+            let plane = planes[visit];
+            let mut cur_blocks = blocks[visit];
+            match repeat {
+                Repeat::Mark => cpu_mark.copy_from_slice(&cpu_planes[plane]),
+                Repeat::Rewind => cpu_planes[plane].copy_from_slice(&cpu_mark),
+                Repeat::Step | Repeat::Leave => {}
+            }
+
+            if n == 1 && visit == 2 {
+                expected_bank_msg = cpu_depth_mix(
+                    &cpu_planes[plane ^ 1],
+                    0,
+                    1,
+                    hidden,
+                    Some(&queries_cpu["bank.q"]),
+                    eps,
+                );
+                expected_extra_role = cpu_depth_mix(
+                    &cpu_planes[plane],
+                    0,
+                    cur_blocks,
+                    hidden,
+                    Some(&queries_cpu["extra.q"]),
+                    eps,
+                );
+            }
+
+            // Mixer half.
+            for row in 0..n {
+                let st_off = row * stride * hidden;
+                let q = queries[0].as_deref().map(|k| queries_cpu[k].as_slice());
+                let mixed = cpu_depth_mix(
+                    &cpu_planes[plane][st_off..st_off + (cur_blocks + 1) * hidden],
+                    0,
+                    cur_blocks,
+                    hidden,
+                    q,
+                    eps,
+                );
+                let branch: Vec<f32> = mixed
+                    .iter()
+                    .enumerate()
+                    .map(|(c, &v)| v + mixer_branch_cpu[visit][row * hidden + c])
+                    .collect();
+                if *seal {
+                    let sealed = cpu_rms_unit(&cpu_planes[plane][st_off..st_off + hidden], eps);
+                    cpu_planes[plane]
+                        [st_off + (cur_blocks + 1) * hidden..st_off + (cur_blocks + 2) * hidden]
+                        .copy_from_slice(&sealed);
+                    cpu_planes[plane][st_off..st_off + hidden].copy_from_slice(&branch);
+                } else {
+                    for c in 0..hidden {
+                        cpu_planes[plane][st_off + c] += branch[c];
+                    }
+                }
+            }
+            cur_blocks += usize::from(*seal);
+
+            // Forward half.
+            for row in 0..n {
+                let st_off = row * stride * hidden;
+                let q = queries[1].as_deref().map(|k| queries_cpu[k].as_slice());
+                let mixed = cpu_depth_mix(
+                    &cpu_planes[plane][st_off..st_off + (cur_blocks + 1) * hidden],
+                    0,
+                    cur_blocks,
+                    hidden,
+                    q,
+                    eps,
+                );
+                for c in 0..hidden {
+                    cpu_planes[plane][st_off + c] +=
+                        mixed[c] + forward_branch_cpu[visit][row * hidden + c];
+                }
+            }
+        }
+
+        assert_eq!(read_f32(&model.depth_health, 1)[0].to_bits(), 0);
+        for (p, want_plane) in cpu_planes.iter().enumerate() {
+            let got = read_f32(&model.depth_planes[p], plane_elems);
+            for (i, (&g, &w)) in got.iter().zip(want_plane).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-4,
+                    "n={n} plane={p} idx={i}: got={g} want={w}"
+                );
+            }
+        }
+        if n == 1 {
+            let got_bank = read_f32(&model.bank_msg_out, hidden);
+            let got_extra = read_f32(&model.extra_role_out, hidden);
+            for (i, (&g, &w)) in got_bank.iter().zip(&expected_bank_msg).enumerate() {
+                assert!((g - w).abs() <= 1e-4, "bank_msg[{i}]: got={g} want={w}");
+            }
+            for (i, (&g, &w)) in got_extra.iter().zip(&expected_extra_role).enumerate() {
+                assert!((g - w).abs() <= 1e-4, "extra_role[{i}]: got={g} want={w}");
+            }
         }
     }
 }

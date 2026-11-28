@@ -42,6 +42,11 @@ pub(crate) use resident::dense_gemm::GEMM_MAX_M;
 pub(crate) use resident::dense_gemv::{
     DenseDtype, DenseGemvBytes, DenseGemvCall, DenseGemvShape, dense_gemv_bytes,
 };
+pub(crate) use resident::depth_attention::{
+    AddCall as DepthAddCall, MAX_MIX_JOBS as DEPTH_MAX_MIX_JOBS, MixJob as DepthMixJob,
+    MixStatesCall as DepthMixStatesCall, MixStatesShape as DepthMixStatesShape,
+    SealCall as DepthSealCall, States as DepthStates, StreamShape as DepthStreamShape,
+};
 pub(crate) use resident::rms_norm::RmsNormCall;
 pub(crate) use resident::row_add::RowAddCall;
 pub(crate) use resident::softcap::SoftcapCall;

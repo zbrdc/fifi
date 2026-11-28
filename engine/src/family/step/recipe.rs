@@ -11,7 +11,6 @@ use std::marker::PhantomData;
 use super::attend::{self, At, AttendRows};
 #[cfg(feature = "native-cuda")]
 use super::delta::{self, ChannelRows, DeltaNames, DeltaRows};
-#[cfg(feature = "native-cuda")]
 use super::depth::{BankRead, DepthSite};
 use super::ffn;
 #[cfg(feature = "native-cuda")]
@@ -64,7 +63,6 @@ pub(crate) enum Site {
     /// attention. `repeat` places the visit in a range of layers the model visits more than
     /// once. A site with no query, no seal and no place in a repeat is [`Site::Plain`], and
     /// [`Layer::check`] refuses it.
-    #[cfg(feature = "native-cuda")]
     DepthAttention {
         queries: [Option<String>; 2],
         seal: bool,
@@ -171,7 +169,6 @@ impl Layer {
             Site::Routed { routers, .. } => names.extend(routers.iter().flatten().cloned()),
             #[cfg(feature = "native-cuda")]
             Site::Mixed { halves } => names.extend(halves.iter().flatten().cloned()),
-            #[cfg(feature = "native-cuda")]
             Site::DepthAttention { queries, .. } => {
                 names.extend(queries.iter().flatten().cloned());
             }
@@ -254,13 +251,32 @@ impl Layer {
     /// Resolves every tensor the layer names against a non-CUDA weight map.
     #[cfg(not(feature = "native-cuda"))]
     pub(crate) fn check<D: Device>(&self, map: &Map<'_, D>) -> Result<(), EngError> {
-        if self.norms.iter().any(Option::is_none) {
+        let site_norms = !matches!(self.site, Site::Plain);
+        if !site_norms && self.norms.iter().any(Option::is_none) {
             return Err(EngError::BadRequest(format!(
                 "{}: a plain site needs the norm of both halves",
                 map.family
             )));
         }
         for name in self.norms.iter().flatten() {
+            map.raw(name)?;
+        }
+        let raws: Vec<&String> = match &self.site {
+            Site::Plain => Vec::new(),
+            Site::DepthAttention {
+                queries: [None, None],
+                seal: false,
+                repeat: Repeat::Step,
+            } => {
+                return Err(EngError::BadRequest(format!(
+                    "{}: a depth-attention site with no query, no seal and no repeat is a plain \
+                     site",
+                    map.family
+                )));
+            }
+            Site::DepthAttention { queries, .. } => queries.iter().flatten().collect(),
+        };
+        for name in raws {
             map.raw(name)?;
         }
         match &self.forward {
@@ -271,8 +287,7 @@ impl Layer {
 }
 
 /// The plane visit `visit` of `site` runs on, and the sealed rows its states hold as it starts.
-#[cfg(feature = "native-cuda")]
-fn site_at(site: &DepthSite<'_>, visit: usize) -> Result<(usize, usize), EngError> {
+fn site_at<D: Device>(site: &DepthSite<'_, D>, visit: usize) -> Result<(usize, usize), EngError> {
     site.planes
         .get(visit)
         .copied()
@@ -344,8 +359,7 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
         unsupported(self.family(), "a relative-attention layer")
     }
     /// Extra bank and role mixes a depth-attention visit batches with its `half` read.
-    #[cfg(feature = "native-cuda")]
-    fn depth_bank(&self, _visit: usize, _half: Half) -> Result<Option<BankRead<'_>>, EngError> {
+    fn depth_bank(&self, _visit: usize, _half: Half) -> Result<Option<BankRead<'_, D>>, EngError> {
         Ok(None)
     }
     /// The stacked routed feed-forward of visit `visit` over `n` rows at `p0`, reading the site's
@@ -375,8 +389,7 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn mixed_site(&self) -> Result<site::Mixed<'_>, EngError> {
         unsupported(self.family(), "a mixed residual site")
     }
-    #[cfg(feature = "native-cuda")]
-    fn depth_site(&self) -> Result<DepthSite<'_>, EngError> {
+    fn depth_site(&self) -> Result<DepthSite<'_, D>, EngError> {
         unsupported(self.family(), "a depth-attention residual site")
     }
     /// Called after every stage of every half.
@@ -618,7 +631,18 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
     }
 
     fn enter(&self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
-        self.0.enter(visit, n, p0)
+        self.0.enter(visit, n, p0)?;
+        let Site::DepthAttention { repeat, .. } = self.layer(visit)?.site else {
+            return Ok(());
+        };
+        let io = self.0.io(false);
+        let site = self.0.depth_site()?;
+        let (plane, _) = site_at(&site, visit)?;
+        match repeat {
+            Repeat::Mark => site.depth.mark(io.ctx, io.stream, plane, n),
+            Repeat::Rewind => site.depth.rewind(io.ctx, io.stream, plane, n),
+            Repeat::Step | Repeat::Leave => Ok(()),
+        }
     }
 
     fn read(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
@@ -632,6 +656,26 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     Half::Forward => Some(D::buffer_range(&core.mix_out, 0, n * h * 4)?),
                 };
                 (D::buffer_range(cur, 0, n * h * 4)?, branch)
+            }
+            Site::DepthAttention { queries, seal, .. } => {
+                let site = m.depth_site()?;
+                let (plane, blocks) = site_at(&site, visit)?;
+                // The forward half reads after the mixer half's seal.
+                let blocks = blocks + usize::from(*seal && half == Half::Forward);
+                let query = match &queries[half as usize] {
+                    Some(name) => Some(D::range_slice(io.raw(name)?, 0, h * 4)?),
+                    None => None,
+                };
+                let extra = m.depth_bank(visit, half)?;
+                site.depth.mix_read(
+                    io.ctx,
+                    io.stream,
+                    (query, D::buffer_range(site.input, 0, n * h * 4)?),
+                    extra,
+                    (plane, blocks),
+                    n,
+                )?;
+                (D::buffer_range(site.input, 0, n * h * 4)?, None)
             }
         };
         if let Some(weight) = &layer.norms[half as usize] {
@@ -688,6 +732,13 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 let x = D::buffer_range(&core.resid[cur], 0, len * 4)?;
                 site::add(&io, out, x, D::buffer_range(branch, 0, len * 4)?, len)?;
                 core.cur.set(next);
+            }
+            Site::DepthAttention { seal, .. } => {
+                let site = m.depth_site()?;
+                let at = site_at(&site, visit)?;
+                let rows = D::buffer_range(branch, 0, n * h * 4)?;
+                site.depth
+                    .apply(io.ctx, io.stream, half, *seal, rows, at, n)?;
             }
         }
         m.tap(visit, half, Stage::Apply)

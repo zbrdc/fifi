@@ -48,7 +48,14 @@ pub(crate) mod cert_head;
 pub(crate) mod conv;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod delta;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "staged step seam for Metal families")
+)]
 pub(crate) mod depth;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod experts;

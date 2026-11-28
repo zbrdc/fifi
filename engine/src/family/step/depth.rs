@@ -19,14 +19,47 @@
 //! same inputs.
 
 use super::recipe::{Layer, Repeat, Site};
+use super::rows::{DefaultDevice, Device};
 use super::walk::Half;
 use crate::EngError;
-use crate::kernels::cuda::resident::depth_attention::{
-    AddCall, MAX_MIX_JOBS, MixJob, MixStatesCall, MixStatesShape, SealCall, States, StreamShape,
-};
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
 const F32: usize = size_of::<f32>();
+const MAX_MIX_JOBS: usize = 8;
+
+/// `rows` stream states, each starting `stride` rows of the width after the previous one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DepthStates {
+    pub(crate) rows: usize,
+    pub(crate) stride: usize,
+}
+
+/// The shape of a multi-state depth-attention mix launch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DepthMixShape {
+    pub(crate) first_block: usize,
+    pub(crate) blocks: usize,
+    pub(crate) width: usize,
+    pub(crate) out_stride: usize,
+    pub(crate) mix_eps: f32,
+    pub(crate) norm_eps: f32,
+}
+
+/// The shape of a depth-attention seal launch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DepthStreamShape {
+    pub(crate) blocks: usize,
+    pub(crate) width: usize,
+    pub(crate) eps: f32,
+}
+
+/// One independent mix job of a batched bank/role read.
+pub(crate) struct DepthMixJob<'s, 'r, D: Device = DefaultDevice> {
+    pub(crate) state: D::Range<'s>,
+    pub(crate) query: D::Range<'r>,
+    pub(crate) out: D::Range<'r>,
+    pub(crate) first_block: usize,
+    pub(crate) blocks: usize,
+}
 
 /// The sealed rows every state holds as each visit of `layers` starts, from no sealed rows: a
 /// seal adds one after the visit's mixer half, a mark keeps the count and a rewind returns to it.
@@ -73,72 +106,101 @@ pub(crate) fn planes(layers: &[Layer], count: usize) -> Vec<usize> {
 }
 
 /// The depth site of a model: its states and the rows a read writes.
-pub(crate) struct Depth<'a> {
+pub(crate) struct Depth<'a, D: Device = DefaultDevice> {
     pub(crate) width: usize,
     /// Sealed rows each state has room for.
     pub(crate) capacity: usize,
     /// The eps of the mix's current-row norm and of a seal's norm.
     pub(crate) eps: f32,
     /// Every row's state, `1 + capacity` rows apart: plane 0.
-    pub(crate) states: &'a DeviceBuffer,
+    pub(crate) states: &'a D::Buffer,
     /// Plane 1, the same shape, for a model that reads the pass before; `None` for one plane.
-    pub(crate) bank: Option<&'a DeviceBuffer>,
+    pub(crate) bank: Option<&'a D::Buffer>,
     /// A copy of the states, as the mark left them; `None` for a model with no repeated range.
-    pub(crate) mark: Option<&'a DeviceBuffer>,
+    pub(crate) mark: Option<&'a D::Buffer>,
     /// One float: left alone, or quiet NaN once a launch saw a value that was not finite.
-    pub(crate) health: &'a DeviceBuffer,
+    pub(crate) health: &'a D::Buffer,
 }
 
 /// The depth site a model gives the walk: the site, the sealed rows at each visit
 /// ([`blocks`] of its layers), the plane of each visit ([`planes`] for the site's plane count)
 /// and the rows a read writes, `width` floats per chunk row.
-pub(crate) struct DepthSite<'a> {
-    pub(crate) depth: Depth<'a>,
+pub(crate) struct DepthSite<'a, D: Device = DefaultDevice> {
+    pub(crate) depth: Depth<'a, D>,
     pub(crate) blocks: &'a [usize],
     pub(crate) planes: &'a [usize],
-    pub(crate) input: &'a DeviceBuffer,
+    pub(crate) input: &'a D::Buffer,
 }
 
 /// What one mix reads besides the states, and where it writes.
-pub(crate) struct Mix<'a> {
+pub(crate) struct Mix<'a, D: Device = DefaultDevice> {
     /// The depth query, `width` floats; without one the output is the raw current row.
-    pub(crate) query: Option<DeviceRange<'a>>,
+    pub(crate) query: Option<D::Range<'a>>,
     /// A norm weight and eps applied to the mix, fused into the same launch.
-    pub(crate) norm: Option<(DeviceRange<'a>, f32)>,
+    pub(crate) norm: Option<(D::Range<'a>, f32)>,
     /// The first sealed row the mix reads.
     pub(crate) first_block: usize,
     /// Row `r` of the output starts `r * stride` floats into `out`.
-    pub(crate) out: DeviceRange<'a>,
+    pub(crate) out: D::Range<'a>,
     pub(crate) stride: usize,
 }
 
 /// Bank-plane mixes a visit reads from the previous pass (`first_block..blocks` of the other
 /// plane), each as `(query, out)`.
-pub(crate) struct BankMix<'a> {
+pub(crate) struct BankMix<'a, D: Device = DefaultDevice> {
     pub(crate) first_block: usize,
     pub(crate) blocks: usize,
-    pub(crate) roles: Vec<(DeviceRange<'a>, DeviceRange<'a>)>,
+    pub(crate) roles: Vec<(D::Range<'a>, D::Range<'a>)>,
 }
 
 /// Extra mixes batched with a depth-attention half's read on one token: previous-pass bank
 /// controller messages and any additional role queries against the active depth plane.
-pub(crate) struct BankRead<'a> {
-    pub(crate) bank: Option<BankMix<'a>>,
-    pub(crate) extra_roles: Vec<(DeviceRange<'a>, DeviceRange<'a>)>,
+pub(crate) struct BankRead<'a, D: Device = DefaultDevice> {
+    pub(crate) bank: Option<BankMix<'a, D>>,
+    pub(crate) extra_roles: Vec<(D::Range<'a>, D::Range<'a>)>,
 }
 
 /// Launches a batched depth-attention mix over `extra` (optional bank-plane roles + extra
-/// current-plane roles) and an optional primary `(query, out)` on the active plane.
+/// current-plane roles) and an optional primary `(query, out)` on the active plane on
+/// [`DefaultDevice`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn mix_bank_jobs(
-    ctx: &CudaContext,
-    stream: &DeviceStream,
-    depth_state: DeviceRange<'_>,
-    bank_state: Option<DeviceRange<'_>>,
-    primary: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
-    extra: Option<BankRead<'_>>,
+pub(crate) fn mix_bank_jobs<'s, 'r>(
+    ctx: &<DefaultDevice as Device>::Context,
+    stream: &<DefaultDevice as Device>::Stream,
+    depth_state: <DefaultDevice as Device>::Range<'s>,
+    bank_state: Option<<DefaultDevice as Device>::Range<'s>>,
+    primary: Option<(
+        <DefaultDevice as Device>::Range<'r>,
+        <DefaultDevice as Device>::Range<'r>,
+    )>,
+    extra: Option<BankRead<'r, DefaultDevice>>,
+    shape: (usize, usize, f32),
+    health: <DefaultDevice as Device>::Range<'_>,
+) -> Result<(), EngError> {
+    mix_bank_jobs_on::<DefaultDevice>(
+        ctx,
+        stream,
+        depth_state,
+        bank_state,
+        primary,
+        extra,
+        shape,
+        health,
+    )
+}
+
+/// Launches a batched depth-attention mix over `extra` and an optional primary `(query, out)` on
+/// device `D`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix_bank_jobs_on<'s, 'r, D: Device>(
+    ctx: &D::Context,
+    stream: &D::Stream,
+    depth_state: D::Range<'s>,
+    bank_state: Option<D::Range<'s>>,
+    primary: Option<(D::Range<'r>, D::Range<'r>)>,
+    extra: Option<BankRead<'r, D>>,
     (blocks, width, eps): (usize, usize, f32),
-    health: DeviceRange<'_>,
+    health: D::Range<'_>,
 ) -> Result<(), EngError> {
     let mut jobs = Vec::with_capacity(MAX_MIX_JOBS);
     if let Some(extra) = extra {
@@ -146,7 +208,7 @@ pub(crate) fn mix_bank_jobs(
             let state = bank_state
                 .ok_or_else(|| EngError::BadRequest("the depth site has no bank plane".into()))?;
             for (query, out) in bm.roles {
-                jobs.push(MixJob {
+                jobs.push(DepthMixJob {
                     state,
                     query,
                     out,
@@ -156,7 +218,7 @@ pub(crate) fn mix_bank_jobs(
             }
         }
         for (query, out) in extra.extra_roles {
-            jobs.push(MixJob {
+            jobs.push(DepthMixJob {
                 state: depth_state,
                 query,
                 out,
@@ -166,7 +228,7 @@ pub(crate) fn mix_bank_jobs(
         }
     }
     if let Some((query, out)) = primary {
-        jobs.push(MixJob {
+        jobs.push(DepthMixJob {
             state: depth_state,
             query,
             out,
@@ -175,14 +237,14 @@ pub(crate) fn mix_bank_jobs(
         });
     }
     if !jobs.is_empty() {
-        ctx.depth_attention_mix_jobs(stream, &jobs, &health, (width, eps))?;
+        D::depth_mix_jobs(ctx, stream, &jobs, health, width, eps)?;
     }
     Ok(())
 }
 
-impl<'a> Depth<'a> {
-    fn states_of(&self, n: usize) -> States {
-        States {
+impl<'a, D: Device> Depth<'a, D> {
+    fn states_of(&self, n: usize) -> DepthStates {
+        DepthStates {
             rows: n,
             stride: 1 + self.capacity,
         }
@@ -194,7 +256,7 @@ impl<'a> Depth<'a> {
     }
 
     /// Plane `plane` of the states.
-    pub(crate) fn plane(&self, plane: usize) -> Result<&'a DeviceBuffer, EngError> {
+    pub(crate) fn plane(&self, plane: usize) -> Result<&'a D::Buffer, EngError> {
         match (plane, self.bank) {
             (0, _) => Ok(self.states),
             (1, Some(bank)) => Ok(bank),
@@ -206,7 +268,7 @@ impl<'a> Depth<'a> {
     }
 
     /// The plane a visit on `plane` does not write: after a rewind, the pass before.
-    pub(crate) fn bank(&self, plane: usize) -> Result<&'a DeviceBuffer, EngError> {
+    pub(crate) fn bank(&self, plane: usize) -> Result<&'a D::Buffer, EngError> {
         self.bank
             .ok_or_else(|| EngError::BadRequest("the depth site has no bank plane".into()))?;
         self.plane(plane ^ 1)
@@ -214,28 +276,28 @@ impl<'a> Depth<'a> {
 
     /// The states of `n` rows of `plane` through `used` rows of the last one: the exact range a
     /// launch takes.
-    fn used(&self, plane: usize, n: usize, used: usize) -> Result<DeviceRange<'_>, EngError> {
+    fn used(&self, plane: usize, n: usize, used: usize) -> Result<D::Range<'a>, EngError> {
         let rows = (n - 1) * (1 + self.capacity) + used;
-        self.plane(plane)?.range(0, rows * self.width * F32)
+        D::buffer_range(self.plane(plane)?, 0, rows * self.width * F32)
     }
 
     /// The whole states of `n` rows.
-    fn whole<'b>(&self, buffer: &'b DeviceBuffer, n: usize) -> Result<DeviceRange<'b>, EngError> {
-        buffer.range(0, n * (1 + self.capacity) * self.width * F32)
+    fn whole<'b>(&self, buffer: &'b D::Buffer, n: usize) -> Result<D::Range<'b>, EngError> {
+        D::buffer_range(buffer, 0, n * (1 + self.capacity) * self.width * F32)
     }
 
-    fn health(&self) -> Result<DeviceRange<'_>, EngError> {
-        self.health.range(0, F32)
+    fn health(&self) -> Result<D::Range<'a>, EngError> {
+        D::buffer_range(self.health, 0, F32)
     }
 
     /// The mix of every one of `n` states of `plane` holding `blocks` sealed rows, batched with
     /// any previous-pass bank mixes and extra role queries when `n == 1`.
-    pub(crate) fn mix_read(
+    pub(crate) fn mix_read<'r>(
         &self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
-        (query, out): (Option<DeviceRange<'_>>, DeviceRange<'_>),
-        extra: Option<BankRead<'_>>,
+        ctx: &D::Context,
+        stream: &D::Stream,
+        (query, out): (Option<D::Range<'r>>, D::Range<'r>),
+        extra: Option<BankRead<'r, D>>,
         (plane, blocks): (usize, usize),
         n: usize,
     ) -> Result<(), EngError> {
@@ -252,11 +314,10 @@ impl<'a> Depth<'a> {
                     .as_ref()
                     .filter(|bm| !bm.roles.is_empty())
                     .map(|bm| {
-                        self.bank(plane)?
-                            .range(0, (bm.blocks + 1) * self.width * F32)
+                        D::buffer_range(self.bank(plane)?, 0, (bm.blocks + 1) * self.width * F32)
                     })
                     .transpose()?;
-                mix_bank_jobs(
+                mix_bank_jobs_on::<D>(
                     ctx,
                     stream,
                     self.used(plane, 1, blocks + 1)?,
@@ -302,23 +363,22 @@ impl<'a> Depth<'a> {
     /// The mix of every one of `n` states of `plane` holding `blocks` sealed rows.
     pub(crate) fn mix(
         &self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
-        mix: Mix<'_>,
+        ctx: &D::Context,
+        stream: &D::Stream,
+        mix: Mix<'_, D>,
         (plane, blocks): (usize, usize),
         n: usize,
     ) -> Result<(), EngError> {
         let (gamma, norm_eps) = mix.norm.unzip();
-        ctx.depth_attention_mix_states(
+        D::depth_mix_states(
+            ctx,
             stream,
-            MixStatesCall {
-                state: self.used(plane, n, blocks + 1)?,
-                query: mix.query,
-                gamma,
-                out: mix.out,
-                health: self.health()?,
-            },
-            MixStatesShape {
+            self.used(plane, n, blocks + 1)?,
+            mix.query,
+            gamma,
+            mix.out,
+            self.health()?,
+            DepthMixShape {
                 first_block: mix.first_block,
                 blocks,
                 width: self.width,
@@ -336,22 +396,21 @@ impl<'a> Depth<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply(
         &self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
+        ctx: &D::Context,
+        stream: &D::Stream,
         half: Half,
         seal: bool,
-        branch: DeviceRange<'_>,
+        branch: D::Range<'_>,
         (plane, blocks): (usize, usize),
         n: usize,
     ) -> Result<(), EngError> {
         if !(seal && half == Half::Mixer) {
-            return ctx.depth_attention_add_states(
+            return D::depth_add_states(
+                ctx,
                 stream,
-                AddCall {
-                    state: self.used(plane, n, 1)?,
-                    row: branch,
-                    health: self.health()?,
-                },
+                self.used(plane, n, 1)?,
+                branch,
+                self.health()?,
                 self.width,
                 self.states_of(n),
             );
@@ -362,14 +421,13 @@ impl<'a> Depth<'a> {
                 self.capacity
             )));
         }
-        ctx.depth_attention_seal_states(
+        D::depth_seal_states(
+            ctx,
             stream,
-            SealCall {
-                state: self.used(plane, n, blocks + 2)?,
-                next: branch,
-                health: self.health()?,
-            },
-            StreamShape {
+            self.used(plane, n, blocks + 2)?,
+            branch,
+            self.health()?,
+            DepthStreamShape {
                 blocks,
                 width: self.width,
                 eps: self.eps,
@@ -378,7 +436,7 @@ impl<'a> Depth<'a> {
         )
     }
 
-    fn marked(&self) -> Result<&DeviceBuffer, EngError> {
+    fn marked(&self) -> Result<&'a D::Buffer, EngError> {
         self.mark.ok_or_else(|| {
             EngError::BadRequest("a depth site with no mark buffer meets a repeat".into())
         })
@@ -387,35 +445,34 @@ impl<'a> Depth<'a> {
     /// The states of `n` rows of `plane` are copied to the mark.
     pub(crate) fn mark(
         &self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
+        ctx: &D::Context,
+        stream: &D::Stream,
         plane: usize,
         n: usize,
     ) -> Result<(), EngError> {
         let mark = self.marked()?;
         let states = self.plane(plane)?;
-        ctx.copy_device(stream, self.whole(states, n)?, self.whole(mark, n)?)
+        D::copy_device(ctx, stream, self.whole(states, n)?, self.whole(mark, n)?)
     }
 
     /// The mark of `n` rows is written into `plane`: the states again, or with a bank the
     /// plane the next pass runs on.
     pub(crate) fn rewind(
         &self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
+        ctx: &D::Context,
+        stream: &D::Stream,
         plane: usize,
         n: usize,
     ) -> Result<(), EngError> {
         let mark = self.marked()?;
         let states = self.plane(plane)?;
-        ctx.copy_device(stream, self.whole(mark, n)?, self.whole(states, n)?)
+        D::copy_device(ctx, stream, self.whole(mark, n)?, self.whole(states, n)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family::step::attend::Scoring;
     use crate::family::step::recipe::{Forward, Mixer};
 
     fn layer(seal: bool, repeat: Repeat) -> Layer {
@@ -426,10 +483,7 @@ mod tests {
                 seal,
                 repeat,
             },
-            mixer: Mixer::Attend {
-                scoring: Scoring::Relative,
-                slot: 0,
-            },
+            mixer: Mixer::relative(0),
             forward: Forward::StackedRouted,
         }
     }

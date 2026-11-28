@@ -7,6 +7,7 @@
 //! `native-cuda`, `Metal` on `native-metal`), so CUDA family callers stay unchanged while Metal
 //! steps share the same walk, sites, feed-forward and head.
 
+use super::depth::{DepthMixJob, DepthMixShape, DepthStates, DepthStreamShape};
 use super::ffn;
 use crate::EngError;
 
@@ -29,6 +30,12 @@ use crate::kernels::cuda::resident::block_ops::{BlockOp, RowOutputs};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape};
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::depth_attention::{
+    AddCall as CudaDepthAddCall, MixJob as CudaDepthMixJob,
+    MixStatesCall as CudaDepthMixStatesCall, MixStatesShape as CudaDepthMixStatesShape,
+    SealCall as CudaDepthSealCall, States as CudaDepthStates, StreamShape as CudaDepthStreamShape,
+};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_gguf_f32::DenseF32Call;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_q::QuantType;
@@ -44,9 +51,12 @@ use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use crate::kernels::metal::{
     DenseDtype as MetalDenseDtype, DenseGemvCall as MetalDenseGemvCall,
-    DenseGemvShape as MetalDenseGemvShape, DeviceBuffer as MetalBuffer, DeviceRange as MetalRange,
-    GEMM_MAX_M, MetalContext, MetalFrame, MetalWeight, MetalWeights,
-    RmsNormCall as MetalRmsNormCall, RowAddCall as MetalRowAddCall,
+    DenseGemvShape as MetalDenseGemvShape, DepthAddCall as MetalDepthAddCall,
+    DepthMixJob as MetalDepthMixJob, DepthMixStatesCall as MetalDepthMixStatesCall,
+    DepthMixStatesShape as MetalDepthMixStatesShape, DepthSealCall as MetalDepthSealCall,
+    DepthStates as MetalDepthStates, DepthStreamShape as MetalDepthStreamShape,
+    DeviceBuffer as MetalBuffer, DeviceRange as MetalRange, GEMM_MAX_M, MetalContext, MetalFrame,
+    MetalWeight, MetalWeights, RmsNormCall as MetalRmsNormCall, RowAddCall as MetalRowAddCall,
     SoftcapCall as MetalSoftcapCall, SwigluRowsCall as MetalSwigluRowsCall,
     SwigluRowsShape as MetalSwigluRowsShape,
 };
@@ -186,6 +196,56 @@ pub(crate) trait Device: Copy + 'static {
         logits: Self::Range<'_>,
         vocab: usize,
         cap: f32,
+    ) -> Result<(), EngError>;
+
+    fn copy_device(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        src: Self::Range<'_>,
+        dst: Self::Range<'_>,
+    ) -> Result<(), EngError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn depth_mix_states(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        state: Self::Range<'_>,
+        query: Option<Self::Range<'_>>,
+        gamma: Option<Self::Range<'_>>,
+        out: Self::Range<'_>,
+        health: Self::Range<'_>,
+        shape: DepthMixShape,
+        states: DepthStates,
+    ) -> Result<(), EngError>;
+
+    fn depth_mix_jobs(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        jobs: &[DepthMixJob<'_, '_, Self>],
+        health: Self::Range<'_>,
+        width: usize,
+        eps: f32,
+    ) -> Result<(), EngError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn depth_seal_states(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        state: Self::Range<'_>,
+        next: Self::Range<'_>,
+        health: Self::Range<'_>,
+        shape: DepthStreamShape,
+        states: DepthStates,
+    ) -> Result<(), EngError>;
+
+    fn depth_add_states(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        state: Self::Range<'_>,
+        row: Self::Range<'_>,
+        health: Self::Range<'_>,
+        width: usize,
+        states: DepthStates,
     ) -> Result<(), EngError>;
 }
 
@@ -867,6 +927,119 @@ impl Device for Cuda {
     ) -> Result<(), EngError> {
         io.ctx.softcap_in_place(io.stream, logits, vocab, cap)
     }
+
+    fn copy_device(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        src: DeviceRange<'_>,
+        dst: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        ctx.copy_device(stream, src, dst)
+    }
+
+    fn depth_mix_states(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: DeviceRange<'_>,
+        query: Option<DeviceRange<'_>>,
+        gamma: Option<DeviceRange<'_>>,
+        out: DeviceRange<'_>,
+        health: DeviceRange<'_>,
+        shape: DepthMixShape,
+        states: DepthStates,
+    ) -> Result<(), EngError> {
+        ctx.depth_attention_mix_states(
+            stream,
+            CudaDepthMixStatesCall {
+                state,
+                query,
+                gamma,
+                out,
+                health,
+            },
+            CudaDepthMixStatesShape {
+                first_block: shape.first_block,
+                blocks: shape.blocks,
+                width: shape.width,
+                out_stride: shape.out_stride,
+                mix_eps: shape.mix_eps,
+                norm_eps: shape.norm_eps,
+            },
+            CudaDepthStates {
+                rows: states.rows,
+                stride: states.stride,
+            },
+        )
+    }
+
+    fn depth_mix_jobs(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        jobs: &[DepthMixJob<'_, '_, Cuda>],
+        health: DeviceRange<'_>,
+        width: usize,
+        eps: f32,
+    ) -> Result<(), EngError> {
+        let cuda_jobs: Vec<CudaDepthMixJob<'_>> = jobs
+            .iter()
+            .map(|job| CudaDepthMixJob {
+                state: job.state,
+                query: job.query,
+                out: job.out,
+                first_block: job.first_block,
+                blocks: job.blocks,
+            })
+            .collect();
+        ctx.depth_attention_mix_jobs(stream, &cuda_jobs, &health, (width, eps))
+    }
+
+    fn depth_seal_states(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: DeviceRange<'_>,
+        next: DeviceRange<'_>,
+        health: DeviceRange<'_>,
+        shape: DepthStreamShape,
+        states: DepthStates,
+    ) -> Result<(), EngError> {
+        ctx.depth_attention_seal_states(
+            stream,
+            CudaDepthSealCall {
+                state,
+                next,
+                health,
+            },
+            CudaDepthStreamShape {
+                blocks: shape.blocks,
+                width: shape.width,
+                eps: shape.eps,
+            },
+            CudaDepthStates {
+                rows: states.rows,
+                stride: states.stride,
+            },
+        )
+    }
+
+    fn depth_add_states(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: DeviceRange<'_>,
+        row: DeviceRange<'_>,
+        health: DeviceRange<'_>,
+        width: usize,
+        states: DepthStates,
+    ) -> Result<(), EngError> {
+        ctx.depth_attention_add_states(
+            stream,
+            CudaDepthAddCall { state, row, health },
+            width,
+            CudaDepthStates {
+                rows: states.rows,
+                stride: states.stride,
+            },
+        )
+    }
 }
 
 #[cfg(feature = "native-cuda")]
@@ -1215,6 +1388,118 @@ impl Device for Metal {
             n: vocab,
             cap,
         })
+    }
+
+    fn copy_device(
+        _ctx: &MetalContext,
+        stream: &MetalFrame,
+        src: MetalRange<'_>,
+        dst: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        stream.borrow_mut().copy_device(src, dst)
+    }
+
+    fn depth_mix_states(
+        _ctx: &MetalContext,
+        stream: &MetalFrame,
+        state: MetalRange<'_>,
+        query: Option<MetalRange<'_>>,
+        gamma: Option<MetalRange<'_>>,
+        out: MetalRange<'_>,
+        health: MetalRange<'_>,
+        shape: DepthMixShape,
+        states: DepthStates,
+    ) -> Result<(), EngError> {
+        stream.borrow_mut().depth_attention_mix_states(
+            MetalDepthMixStatesCall {
+                state,
+                query,
+                gamma,
+                out,
+                health,
+            },
+            MetalDepthMixStatesShape {
+                first_block: shape.first_block,
+                blocks: shape.blocks,
+                width: shape.width,
+                out_stride: shape.out_stride,
+                mix_eps: shape.mix_eps,
+                norm_eps: shape.norm_eps,
+            },
+            MetalDepthStates {
+                rows: states.rows,
+                stride: states.stride,
+            },
+        )
+    }
+
+    fn depth_mix_jobs(
+        _ctx: &MetalContext,
+        stream: &MetalFrame,
+        jobs: &[DepthMixJob<'_, '_, Metal>],
+        health: MetalRange<'_>,
+        width: usize,
+        eps: f32,
+    ) -> Result<(), EngError> {
+        let metal_jobs: Vec<MetalDepthMixJob<'_>> = jobs
+            .iter()
+            .map(|job| MetalDepthMixJob {
+                state: job.state,
+                query: job.query,
+                out: job.out,
+                first_block: job.first_block,
+                blocks: job.blocks,
+            })
+            .collect();
+        stream
+            .borrow_mut()
+            .depth_attention_mix_jobs(&metal_jobs, &health, (width, eps))
+    }
+
+    fn depth_seal_states(
+        _ctx: &MetalContext,
+        stream: &MetalFrame,
+        state: MetalRange<'_>,
+        next: MetalRange<'_>,
+        health: MetalRange<'_>,
+        shape: DepthStreamShape,
+        states: DepthStates,
+    ) -> Result<(), EngError> {
+        stream.borrow_mut().depth_attention_seal_states(
+            MetalDepthSealCall {
+                state,
+                next,
+                health,
+            },
+            MetalDepthStreamShape {
+                blocks: shape.blocks,
+                width: shape.width,
+                eps: shape.eps,
+            },
+            MetalDepthStates {
+                rows: states.rows,
+                stride: states.stride,
+            },
+        )
+    }
+
+    fn depth_add_states(
+        _ctx: &MetalContext,
+        stream: &MetalFrame,
+        state: MetalRange<'_>,
+        row: MetalRange<'_>,
+        health: MetalRange<'_>,
+        width: usize,
+        states: DepthStates,
+    ) -> Result<(), EngError> {
+        stream.borrow_mut().depth_attention_add_states(
+            MetalDepthAddCall { state, row, health },
+            width,
+            MetalDepthStates {
+                rows: states.rows,
+                stride: states.stride,
+            },
+        )
     }
 }
 
