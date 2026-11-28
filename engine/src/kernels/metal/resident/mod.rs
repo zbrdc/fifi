@@ -12,6 +12,7 @@ use super::context::{DeviceRange, Shared};
 
 pub(crate) mod dense_gemv;
 pub(crate) mod relative_attention;
+pub(crate) mod relative_prep;
 pub(crate) mod rms_norm;
 pub(crate) mod row_add;
 pub(crate) mod short_conv;

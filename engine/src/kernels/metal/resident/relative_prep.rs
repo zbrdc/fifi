@@ -1,0 +1,360 @@
+//! The prep of one relative attention row, the contract of the CUDA adapter's resident relative
+//! prep (`kernels/cuda/resident/relative_prep.rs`, `relative_prep_direct`), which is the device
+//! op of `family/step/attend/relative.rs`'s `prep_row`. One threadgroup of 128 threads a head
+//! and plane. The query row is scaled channel by channel and clipped by head to `qk_limit`; the
+//! relative coefficients are scaled channel by channel and clipped by head to `rel_limit`; a
+//! head's scale is `min(1, limit / (sqrt(sum of squares) + 1e-6))`, the sum in the head's
+//! channel order. The raw key and value are convolved with their taps (the newest lag first,
+//! channel-major) and the newest history rows, the raw row is added, the norm `1 / sqrt(5)` is
+//! applied, and the two histories shift in place to the raw rows, dropping the oldest. The key
+//! is clipped by head to `qk_limit`; the value is normed by head, `1 / sqrt(sum / 128 + eps)`.
+//! The query and relative rows are rewritten in place, the key and value rows are written from
+//! the raw rows. Every operation is its own rounding. With a [`LogScale`] and the row's
+//! position, the clipped query and relative values take `1 + alpha * ln((pos + 1) / floor)` more
+//! at a position of at least the floor, and exactly 1 below it. The CUDA kernel computes that
+//! scale on the device, the logarithm in double; Metal has no `double` on Apple's GPUs (the
+//! compile probe of 2026-11-28 on an M4 Max), so the wrapper computes it here in f64, rounded
+//! once to f32, and the kernel takes it as a parameter. The shared status word is stored 0 and
+//! each head and plane its flag: 1 when a gate was not finite, a sink of a query head was not
+//! finite, or a sum, a value or a result of the head was not finite.
+//!
+//! [`Frame::relative_prep`] encodes one kernel into the open command buffer of a frame. The call
+//! allocates nothing and copies nothing. The norm is computed here in f32, as the CUDA kernel
+//! does on the device: `taps + 1`, the square root, the reciprocal, each rounded.
+//!
+//! Every refusal is a `BadRequest` and happens before any native call, because a status from
+//! the native layer other than a missing device latches the backend terminal. A refused call
+//! changes nothing.
+
+use std::mem::size_of;
+
+use crate::EngError;
+
+use super::super::context::{Grid, Shared};
+use super::super::frame::Frame;
+use super::super::native::Binding;
+use super::super::{DeviceRange, MetalContext};
+use super::{RANGE_ALIGN, overlaps, require_range};
+
+#[cfg(test)]
+mod tests;
+
+const SOURCE: &str = include_str!("../native/relative_prep.metal");
+const KERNEL: &str = "relative_prep";
+/// The channels of a head.
+pub(crate) const PREP_WIDTH: usize = 128;
+/// The taps of the key and value convolutions.
+pub(crate) const PREP_TAPS: usize = 4;
+/// The most query heads and the most K/V heads of one call, the CUDA adapter's maximum.
+pub(crate) const PREP_MAX_HEADS: usize = 128;
+/// The greatest position word, on both adapters.
+const MAX_WORD: usize = (1 << 30) - 1;
+/// Threads a threadgroup: one a channel.
+const THREADS: usize = PREP_WIDTH;
+const VALUE_BYTES: usize = 4;
+/// The names of the fifteen ranges, in the kernel's order.
+const NAMES: [&str; 15] = [
+    "query row",
+    "relative row",
+    "raw key row",
+    "raw value row",
+    "key row",
+    "value row",
+    "sink logits",
+    "gate logits",
+    "query scale",
+    "relative scale",
+    "key taps",
+    "value taps",
+    "key history",
+    "value history",
+    "status words",
+];
+
+/// The kernel's parameters, the layout of `PrepParams` in the shader.
+#[derive(Clone, Copy)]
+struct PrepParams {
+    queries: i32,
+    kv: i32,
+    dims: i32,
+    history: i32,
+    qk_limit: f32,
+    rel_limit: f32,
+    eps: f32,
+    position_scale: f32,
+    norm: f32,
+}
+const _: () = assert!(size_of::<PrepParams>() == 36);
+
+/// The heads of one call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PrepShape {
+    pub(crate) queries: usize,
+    pub(crate) kv: usize,
+    /// The relative dimensions of a query head, at most [`PREP_WIDTH`].
+    pub(crate) dims: usize,
+}
+
+impl PrepShape {
+    /// The words of the fifteen ranges, in [`NAMES`] order.
+    fn words(self) -> [usize; 15] {
+        let q = self.queries * PREP_WIDTH;
+        let rel = self.queries * self.dims;
+        let kv = self.kv * PREP_WIDTH;
+        [
+            q,
+            rel,
+            kv,
+            kv,
+            kv,
+            kv,
+            self.queries,
+            q,
+            q,
+            rel,
+            kv * PREP_TAPS,
+            kv * PREP_TAPS,
+            kv * (PREP_TAPS - 1),
+            kv * (PREP_TAPS - 1),
+            1 + 2 * (self.queries + self.kv),
+        ]
+    }
+}
+
+/// The scale of the clipped query and relative coefficients by the row's position, for a visit
+/// that attends over the whole context: `1 + alpha * ln((pos + 1) / floor)` at a position of at
+/// least `floor`, exactly 1 below it. A mirror of the CUDA adapter's `LogScale`, which a Mac
+/// build cannot name; the same fields and the same rule.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LogScale {
+    pub(crate) floor: u32,
+    pub(crate) alpha: f32,
+}
+
+impl LogScale {
+    fn valid(self) -> bool {
+        (1..=MAX_WORD as u32).contains(&self.floor) && self.alpha.is_finite() && self.alpha >= 0.0
+    }
+}
+
+/// The limits and the epsilon of the prep, and the position scale when the visit has one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PrepMath {
+    pub(crate) qk_limit: f32,
+    pub(crate) rel_limit: f32,
+    pub(crate) eps: f32,
+    pub(crate) log: Option<LogScale>,
+}
+
+/// One prep. The query and relative rows are rewritten in place; the key and value rows are
+/// written from the raw rows; the histories are shifted in place. Every pair of ranges shares
+/// no byte.
+#[derive(Clone, Copy)]
+pub(crate) struct PrepCall<'b> {
+    pub(crate) q: DeviceRange<'b>,
+    pub(crate) relative: DeviceRange<'b>,
+    pub(crate) raw_k: DeviceRange<'b>,
+    pub(crate) raw_v: DeviceRange<'b>,
+    pub(crate) k: DeviceRange<'b>,
+    pub(crate) v: DeviceRange<'b>,
+    pub(crate) sinks: DeviceRange<'b>,
+    pub(crate) gates: DeviceRange<'b>,
+    pub(crate) query_scale: DeviceRange<'b>,
+    pub(crate) relative_scale: DeviceRange<'b>,
+    pub(crate) key_taps: DeviceRange<'b>,
+    pub(crate) value_taps: DeviceRange<'b>,
+    pub(crate) key_history: DeviceRange<'b>,
+    pub(crate) value_history: DeviceRange<'b>,
+    pub(crate) status: DeviceRange<'b>,
+    /// The row's position, given exactly when `math.log` is present.
+    pub(crate) position: Option<i32>,
+    pub(crate) shape: PrepShape,
+    /// The history rows the convolution reads: `history` lags, each of `kv * 128` words.
+    pub(crate) history: usize,
+    pub(crate) math: PrepMath,
+}
+
+/// A call after its checks: its bindings in the kernel's order, the shader and its parameters.
+#[derive(Clone, Copy)]
+struct PrepPlan {
+    ranges: [Binding; 15],
+    params: PrepParams,
+}
+
+impl MetalContext {
+    /// One prep: a frame of one dispatch, drained.
+    pub(crate) fn relative_prep(&self, call: PrepCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.relative_prep(call)?;
+        frame.drain().map(|_| ())
+    }
+}
+
+impl Frame {
+    /// Encodes one prep into the frame.
+    pub(super) fn relative_prep(&mut self, call: PrepCall<'_>) -> Result<(), EngError> {
+        let shared = self.shared();
+        let plan = plan_prep(shared, &call)?;
+        let function = shared.kernel(KERNEL, SOURCE)?;
+        let PrepPlan { ranges, params } = plan;
+        let bound: Vec<Binding> = ranges.into_iter().collect();
+        let PrepParams {
+            queries,
+            kv,
+            dims,
+            history,
+            qk_limit,
+            rel_limit,
+            eps,
+            position_scale,
+            norm,
+        } = params;
+        let ints = [queries, kv, dims, history];
+        let floats = [qk_limit, rel_limit, eps, position_scale, norm];
+        let mut bytes = [0u8; 36];
+        for (slot, i) in ints.into_iter().enumerate() {
+            bytes[slot * VALUE_BYTES..slot * VALUE_BYTES + VALUE_BYTES]
+                .copy_from_slice(&i.to_le_bytes());
+        }
+        for (slot, f) in floats.into_iter().enumerate() {
+            let at = (slot + ints.len()) * VALUE_BYTES;
+            bytes[at..at + VALUE_BYTES].copy_from_slice(&f.to_le_bytes());
+        }
+        // One threadgroup a head and plane, 128 threads each.
+        let groups = 2 * (params.queries as usize + params.kv as usize);
+        let grid: Grid = [groups * THREADS, 1, 1];
+        self.encode(&function, &bound, &bytes, grid, [THREADS, 1, 1], 1)
+    }
+}
+
+/// The rules of the CUDA adapter, in its order: the scale and its position, the shape, the
+/// limits, then the fifteen ranges, each of its bytes, and every pair apart.
+fn plan_prep(shared: &Shared, call: &PrepCall<'_>) -> Result<PrepPlan, EngError> {
+    let PrepCall {
+        q,
+        relative,
+        raw_k,
+        raw_v,
+        k,
+        v,
+        sinks,
+        gates,
+        query_scale,
+        relative_scale,
+        key_taps,
+        value_taps,
+        key_history,
+        value_history,
+        status,
+        position,
+        shape,
+        history,
+        math,
+    } = *call;
+    let PrepMath {
+        qk_limit,
+        rel_limit,
+        eps,
+        log,
+    } = math;
+    if log.is_some() != position.is_some() {
+        return Err(EngError::BadRequest(
+            "a relative prep takes the row's position exactly when it scales by it".to_owned(),
+        ));
+    }
+    if log.is_some_and(|scale| !scale.valid()) {
+        let LogScale { floor, alpha } = log.unwrap_or(LogScale {
+            floor: 0,
+            alpha: 0.0,
+        });
+        return Err(EngError::BadRequest(format!(
+            "the position scale takes a floor of 1 to {MAX_WORD} and a finite alpha of at least zero, got floor {floor}, alpha {alpha}"
+        )));
+    }
+    let PrepShape { queries, kv, dims } = shape;
+    if !(1..=PREP_MAX_HEADS).contains(&queries)
+        || !(1..=PREP_MAX_HEADS).contains(&kv)
+        || !(1..=PREP_WIDTH).contains(&dims)
+        || history >= PREP_TAPS
+    {
+        return Err(EngError::BadRequest(format!(
+            "the relative prep takes 1 to {PREP_MAX_HEADS} query heads, 1 to {PREP_MAX_HEADS} K/V heads, 1 to {PREP_WIDTH} relative dimensions and at most {} history rows, got {queries}, {kv}, {dims}, {history}",
+            PREP_TAPS - 1
+        )));
+    }
+    if ![qk_limit, rel_limit, eps]
+        .into_iter()
+        .all(|v| v.is_finite() && v > 0.0)
+    {
+        return Err(EngError::BadRequest(
+            "the relative prep takes finite limits and an epsilon above zero".to_owned(),
+        ));
+    }
+    let ranges = [
+        q,
+        relative,
+        raw_k,
+        raw_v,
+        k,
+        v,
+        sinks,
+        gates,
+        query_scale,
+        relative_scale,
+        key_taps,
+        value_taps,
+        key_history,
+        value_history,
+        status,
+    ];
+    for ((name, range), words) in NAMES.into_iter().zip(&ranges).zip(shape.words()) {
+        require_range(shared, name, range, words * VALUE_BYTES, RANGE_ALIGN)?;
+    }
+    for (i, (a, range)) in NAMES.into_iter().zip(&ranges).enumerate() {
+        if let Some(b) = NAMES[..i]
+            .iter()
+            .zip(&ranges[..i])
+            .find(|(_, other)| overlaps(range, other))
+            .map(|(name, _)| *name)
+        {
+            return Err(EngError::BadRequest(format!(
+                "two ranges of the relative prep overlap: {b} and {a}"
+            )));
+        }
+    }
+    Ok(PrepPlan {
+        ranges: ranges.map(|range| range.binding()),
+        params: PrepParams {
+            queries: queries as i32,
+            kv: kv as i32,
+            dims: dims as i32,
+            history: history as i32,
+            qk_limit,
+            rel_limit,
+            eps,
+            position_scale: match (log, position) {
+                (Some(scale), Some(position)) => position_scale(position, scale),
+                _ => 1.0,
+            },
+            norm: norm(),
+        },
+    })
+}
+
+/// The norm, as the CUDA kernel computes it on the device: `taps + 1` as f32, the square root,
+/// the reciprocal, each rounded to nearest even.
+fn norm() -> f32 {
+    (PREP_TAPS as f32 + 1.0).sqrt().recip()
+}
+
+/// The position scale, the CUDA `log_query_scale` rule on the host: exactly 1 below the floor,
+/// else `1 + alpha * ln((pos + 1) / floor)`, the division, the product and the add each one
+/// rounding, the logarithm in double and rounded once.
+fn position_scale(position: i32, scale: LogScale) -> f32 {
+    if position < scale.floor as i32 {
+        return 1.0;
+    }
+    let n = (i64::from(position) + 1) as f32;
+    let ratio = n / scale.floor as f32;
+    1.0 + scale.alpha * (f64::from(ratio).ln() as f32)
+}
