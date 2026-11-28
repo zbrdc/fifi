@@ -1267,8 +1267,8 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
                      int rows, int k, int n_expert, int n_used, cudaStream_t st) {
     const int64_t total_rows = static_cast<int64_t>(rows) * static_cast<int64_t>(n_used);
     auto grid_for = [&](int lanes) {
-        const int rows_per_cta = 4 * (32 / lanes);
-        return dim3(static_cast<unsigned>((rows + rows_per_cta - 1) / rows_per_cta),
+        const unsigned rows_per_cta = static_cast<unsigned>(4 * (32 / lanes));
+        return dim3(1u + static_cast<unsigned>(rows - 1) / rows_per_cta,
                     static_cast<unsigned>(n_used));
     };
 
@@ -1346,8 +1346,8 @@ void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
                      const int32_t *ids, const unsigned char *x, const void *table,
                      int x_per_slot, size_t x_row_bytes, float *y, int y_slot_stride,
                      int rows, int k, int n_expert, int n_used, cudaStream_t st) {
-    const dim3 grid8(static_cast<unsigned>((rows + 7) / 8), static_cast<unsigned>(n_used));
-    const dim3 grid16(static_cast<unsigned>((rows + 15) / 16), static_cast<unsigned>(n_used));
+    const dim3 grid8(1u + static_cast<unsigned>(rows - 1) / 8u, static_cast<unsigned>(n_used));
+    const dim3 grid16(1u + static_cast<unsigned>(rows - 1) / 16u, static_cast<unsigned>(n_used));
     const bool has_gate = (g != nullptr);
 
     switch (type) {
@@ -1532,7 +1532,6 @@ extern "C" int inference_cuda_matvec_expert_q_launch(
         report_stage(out_stage, failure.stage);
         return static_cast<int>(failure.err);
     } catch (...) {
-        report_stage(out_stage, INFERENCE_CUDA_STAGE_LAUNCH);
-        return static_cast<int>(cudaErrorUnknown);
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }

@@ -1,7 +1,13 @@
 //! The MMVQ expert matvec against a native-layout expert stack: [`CudaContext::matvec_expert`]
 //! queues ONE launch for the used slots, with the per-slot expert ids read on the DEVICE when
 //! the kernel runs (the router's `ids` buffer), and returns when it is queued. It allocates
-//! nothing, copies nothing and never synchronizes.
+//! nothing, copies nothing and never synchronizes — with one lazy exception on
+//! [`ExpertKernel::InHouse`] for the four table-backed codebook formats (`IQ1_S`, `IQ2_XXS`,
+//! `IQ2_XS`, `IQ2_S`): the first launch uploads a shared 22 KiB read-only lookup table buffer
+//! once per [`CudaContext`]. Call [`CudaContext::ensure_iq_expert_tables`] before opening a
+//! CUDA graph capture if any of those four formats will run on [`ExpertKernel::InHouse`] inside
+//! the capture; every subsequent launch (and every non-table format) allocates and copies
+//! nothing.
 //!
 //! `w_stack` holds `n_expert` experts of `rows` x `k` native blocks back to back; `x_q8` holds one
 //! shared padded activation row (`x_per_slot` false, the gate/up view: every slot reads row 0) or

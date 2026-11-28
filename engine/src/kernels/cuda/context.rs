@@ -1317,7 +1317,7 @@ impl CudaContext {
     /// Ensures the shared read-only IQ lookup tables are resident on this context's device.
     /// Call before opening a CUDA graph capture if an IQ1_S or IQ2_* in-house expert launch will
     /// run inside the capture.
-    pub(in crate::kernels::cuda) fn ensure_iq_expert_tables(&self) -> Result<(), EngError> {
+    pub(crate) fn ensure_iq_expert_tables(&self) -> Result<(), EngError> {
         if self
             .iq_expert_tables
             .try_borrow()

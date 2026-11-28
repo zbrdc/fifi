@@ -2447,3 +2447,216 @@ fn inhouse_expert_vs_vendored_bench() {
         );
     }
 }
+
+#[test]
+fn inhouse_expert_covers_padded_stride_unaligned_q4k_and_graph_replay() {
+    use crate::kernels::cuda::resident::matvec_gguf_f32::tests::fixture;
+    if !testkit::device_present(
+        "inhouse_expert_covers_padded_stride_unaligned_q4k_and_graph_replay",
+    ) {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+
+    // (a) Padded activation row stride with x_per_slot = true: k = 768 (24 q8_1 blocks, padded to
+    // 32 blocks so x_row_bytes = 32 * 36 > (k / 32) * 36).
+    {
+        let (k, rows, n_expert, n_used) = (768_usize, 64_usize, N_EXPERT, N_USED);
+        assert!(q8_1_bytes(k, 1).expect("qrow") > (k / 32) * 36);
+        let ids = ids_buffer(&ctx, &IDS);
+        let x_f32: Vec<f32> = (0..n_used * k)
+            .map(|i| ((i * 19 % 31) as f32 - 15.0) * 0.01)
+            .collect();
+        let (x_q8, x_bytes) = quantize_test_rows(&ctx, &stream, &x_f32, k, n_used);
+        let y_bytes = n_used * rows * 4;
+        for (ti, ty) in [QuantType::Q4K, QuantType::Iq1S].into_iter().enumerate() {
+            let (w_bytes, _) = fixture(ty, rows * n_expert, k, 0, 0xF200 + ti as u32);
+            let w_stack = testkit::upload_bytes(&ctx, &w_bytes);
+            let run = |kernel| {
+                let y = testkit::upload_filled(&ctx, 0xAA, y_bytes);
+                ctx.matvec_expert_on(
+                    &stream,
+                    ExpertMatvecCall {
+                        ty,
+                        w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
+                        ids: ids.range(0, n_used * 4).expect("ids"),
+                        x_q8: x_q8.range(0, x_bytes).expect("x"),
+                        x_per_slot: true,
+                        y: y.range(0, y_bytes).expect("y"),
+                        y_slot_stride: rows,
+                        k,
+                        rows,
+                        n_expert,
+                        n_used,
+                        glu_gate: None,
+                    },
+                    kernel,
+                )
+                .unwrap_or_else(|err| panic!("padded {ty:?} {kernel:?}: {err:?}"));
+                stream.synchronize().expect("drain");
+                testkit::read_bytes(&ctx, &y, y_bytes)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect::<Vec<f32>>()
+            };
+            let vend = run(ExpertKernel::Vendored);
+            let ours = run(ExpertKernel::InHouse);
+            check_rel_rms(
+                &format!("padded k=768 per_slot {ty:?}"),
+                &ours,
+                &vend,
+                rows,
+                rows,
+                n_used,
+            );
+        }
+    }
+
+    // (b) 4-byte-offset Q4_K (Aligned16 = false) matches 16-byte-aligned Q4_K bit-for-bit on both
+    // plain (LanesPerRow = 8) and fused GLU (LanesPerRow = 32) paths.
+    for (ci, (k, rows, has_gate)) in [(512_usize, 64_usize, false), (2048, 512, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let n_expert = N_USED;
+        let (w_bytes, _) = fixture(QuantType::Q4K, rows * n_expert, k, 0, 0xF300 + ci as u32);
+        let (g_bytes, _) = fixture(QuantType::Q4K, rows * n_expert, k, 0, 0xF400 + ci as u32);
+        let mut w_shifted_host = vec![0x5Au8; 4 + w_bytes.len()];
+        w_shifted_host[4..].copy_from_slice(&w_bytes);
+        let mut g_shifted_host = vec![0x5Au8; 4 + g_bytes.len()];
+        g_shifted_host[4..].copy_from_slice(&g_bytes);
+
+        let w_aligned = testkit::upload_bytes(&ctx, &w_bytes);
+        let g_aligned = testkit::upload_bytes(&ctx, &g_bytes);
+        let w_shifted = testkit::upload_bytes(&ctx, &w_shifted_host);
+        let g_shifted = testkit::upload_bytes(&ctx, &g_shifted_host);
+
+        let ids_vec: Vec<i32> = (0..N_USED)
+            .map(|i| ((i * 3 + 1) % n_expert) as i32)
+            .collect();
+        let ids = ids_buffer(&ctx, &ids_vec);
+        let x_f32: Vec<f32> = (0..k)
+            .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.005)
+            .collect();
+        let (x_q8, x_bytes) = quantize_test_rows(&ctx, &stream, &x_f32, k, 1);
+        let y_bytes = N_USED * rows * 4;
+
+        let run = |w_buf: &DeviceBuffer, g_buf: &DeviceBuffer, offset: usize| {
+            let y = testkit::upload_filled(&ctx, 0xAA, y_bytes);
+            ctx.matvec_expert_on(
+                &stream,
+                ExpertMatvecCall {
+                    ty: QuantType::Q4K,
+                    w_stack: w_buf.range(offset, w_bytes.len()).expect("w"),
+                    ids: ids.range(0, N_USED * 4).expect("ids"),
+                    x_q8: x_q8.range(0, x_bytes).expect("x"),
+                    x_per_slot: false,
+                    y: y.range(0, y_bytes).expect("y"),
+                    y_slot_stride: rows,
+                    k,
+                    rows,
+                    n_expert,
+                    n_used: N_USED,
+                    glu_gate: has_gate.then(|| g_buf.range(offset, g_bytes.len()).expect("g")),
+                },
+                ExpertKernel::InHouse,
+            )
+            .expect("q4k alignment launch");
+            stream.synchronize().expect("drain");
+            testkit::read_bytes(&ctx, &y, y_bytes)
+        };
+        let aligned_out = run(&w_aligned, &g_aligned, 0);
+        let unaligned_out = run(&w_shifted, &g_shifted, 4);
+        assert_eq!(
+            unaligned_out, aligned_out,
+            "Q4_K 4-byte-offset path differed from 16-byte-aligned path (k={k} rows={rows} glu={has_gate})"
+        );
+    }
+
+    // (c) CUDA graph capture + replay with rewritten ids on ExpertKernel::InHouse, including a
+    // table-backed format (Iq1S) after pre-warming with ensure_iq_expert_tables.
+    ctx.ensure_iq_expert_tables()
+        .expect("pre-warm IQ lookup tables before capture");
+    let (k, rows) = (512_usize, 65_usize);
+    let x_f32: Vec<f32> = (0..k)
+        .map(|i| ((i * 11 % 29) as f32 - 14.0) * 0.01)
+        .collect();
+    let (x_q8, x_bytes) = quantize_test_rows(&ctx, &stream, &x_f32, k, 1);
+    let y_bytes = N_USED * rows * 4;
+    let rotated: [i32; N_USED] = [9, 1, 15, 7, 3, 3, 0, 15];
+    let rotated_bytes: Vec<u8> = rotated.iter().flat_map(|id| id.to_le_bytes()).collect();
+
+    for (ti, ty) in [QuantType::Q4K, QuantType::Iq1S].into_iter().enumerate() {
+        let (w_bytes, _) = fixture(ty, rows * N_EXPERT, k, 0, 0xF500 + ti as u32);
+        let w_stack = testkit::upload_bytes(&ctx, &w_bytes);
+        let ids = ids_buffer(&ctx, &IDS);
+        let cap_y = testkit::upload_filled(&ctx, 0xAA, y_bytes);
+        let plan = CapturePlan {
+            pins: &[],
+            holds: Vec::new(),
+        };
+        let (graph, ()) = ctx
+            .capture(&stream, plan, || {
+                ctx.matvec_expert_on(
+                    &stream,
+                    ExpertMatvecCall {
+                        ty,
+                        w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
+                        ids: ids.range(0, N_USED * 4).expect("ids"),
+                        x_q8: x_q8.range(0, x_bytes).expect("x"),
+                        x_per_slot: false,
+                        y: cap_y.range(0, y_bytes).expect("y"),
+                        y_slot_stride: rows,
+                        k,
+                        rows,
+                        n_expert: N_EXPERT,
+                        n_used: N_USED,
+                        glu_gate: None,
+                    },
+                    ExpertKernel::InHouse,
+                )
+            })
+            .unwrap_or_else(|err| panic!("graph capture {ty:?}: {err:?}"));
+        assert_eq!(
+            graph.nodes(),
+            1,
+            "{ty:?}: expected single expert kernel node"
+        );
+
+        ids.write_at(&stream, 0, &rotated_bytes)
+            .expect("rewrite ids");
+        graph.launch(&stream).expect("replay");
+        stream.synchronize().expect("drain replay");
+        let replay = testkit::read_bytes(&ctx, &cap_y, y_bytes);
+
+        let eager_y = testkit::upload_filled(&ctx, 0x55, y_bytes);
+        ctx.matvec_expert_on(
+            &stream,
+            ExpertMatvecCall {
+                ty,
+                w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
+                ids: ids.range(0, N_USED * 4).expect("ids"),
+                x_q8: x_q8.range(0, x_bytes).expect("x"),
+                x_per_slot: false,
+                y: eager_y.range(0, y_bytes).expect("y"),
+                y_slot_stride: rows,
+                k,
+                rows,
+                n_expert: N_EXPERT,
+                n_used: N_USED,
+                glu_gate: None,
+            },
+            ExpertKernel::InHouse,
+        )
+        .expect("eager ref");
+        stream.synchronize().expect("drain eager");
+        let want = testkit::read_bytes(&ctx, &eager_y, y_bytes);
+        assert_eq!(
+            replay, want,
+            "{ty:?}: graph replay did not follow rewritten ids"
+        );
+    }
+}
