@@ -192,4 +192,5 @@ fn sidecar_write_rows_roundtrips_llr1_layout() {
     assert!(mismatch.push(&rows[1][..280], ids[1]).is_err());
     assert!(mismatch.finish().is_err());
     assert!(!bad_path.exists());
+    assert!(!dir.path().join("w04.rows.tmp").exists());
 }

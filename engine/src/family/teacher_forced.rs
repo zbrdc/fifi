@@ -67,6 +67,8 @@ struct RowsWriter {
     width: Option<usize>,
     path: PathBuf,
     tmp_path: PathBuf,
+    tmp_created: bool,
+    buf: Vec<u8>,
     writer: Option<BufWriter<File>>,
 }
 
@@ -82,6 +84,8 @@ impl RowsWriter {
             width: None,
             path,
             tmp_path,
+            tmp_created: false,
+            buf: Vec::new(),
             writer: None,
         }
     }
@@ -91,14 +95,14 @@ impl RowsWriter {
         if row.is_empty() {
             return Err(bad(format!("window {w}: empty logits row for LLR1")));
         }
-        let width = match self.width {
+        match self.width {
             Some(expected) if expected != row.len() => {
                 return Err(bad(format!(
                     "window {w}: LLR1 row width changed from {expected} to {}",
                     row.len()
                 )));
             }
-            Some(expected) => expected,
+            Some(_) => {}
             None => {
                 let positions_u32 = u32::try_from(self.positions)
                     .map_err(|_| bad(format!("window {w}: LLR1 row count overflows u32")))?;
@@ -112,6 +116,7 @@ impl RowsWriter {
                 }
                 let file = File::create(&self.tmp_path)
                     .map_err(|e| bad(format!("window {w}: create LLR1: {e}")))?;
+                self.tmp_created = true;
                 let mut writer = BufWriter::new(file);
                 writer
                     .write_all(ROWS_MAGIC)
@@ -120,17 +125,17 @@ impl RowsWriter {
                     .and_then(|()| writer.write_all(&0u32.to_le_bytes()))
                     .map_err(|e| bad(format!("window {w}: write LLR1 header: {e}")))?;
                 self.width = Some(row.len());
+                self.buf.reserve(row.len() * 4);
                 self.writer = Some(writer);
-                row.len()
             }
-        };
+        }
         let writer = self.writer.as_mut().expect("LLR1 writer initialized");
-        let mut buf = Vec::with_capacity(width * 4);
+        self.buf.clear();
         for &v in row {
-            buf.extend_from_slice(&v.to_le_bytes());
+            self.buf.extend_from_slice(&v.to_le_bytes());
         }
         writer
-            .write_all(&buf)
+            .write_all(&self.buf)
             .map_err(|e| bad(format!("window {w}: write LLR1 row: {e}")))?;
         self.written += 1;
         Ok(())
@@ -139,8 +144,6 @@ impl RowsWriter {
     fn finish(mut self) -> Result<(), EngError> {
         let w = self.window;
         if self.written != self.positions {
-            let _ = self.writer.take();
-            let _ = std::fs::remove_file(&self.tmp_path);
             return Err(bad(format!(
                 "window {w}: LLR1 wrote {} of {} rows",
                 self.written, self.positions
@@ -153,6 +156,7 @@ impl RowsWriter {
             drop(writer);
             std::fs::rename(&self.tmp_path, &self.path)
                 .map_err(|e| bad(format!("window {w}: rename LLR1: {e}")))?;
+            self.tmp_created = false;
         }
         Ok(())
     }
@@ -160,9 +164,10 @@ impl RowsWriter {
 
 impl Drop for RowsWriter {
     fn drop(&mut self) {
-        if self.writer.is_some() {
-            let _ = self.writer.take();
+        let _ = self.writer.take();
+        if self.tmp_created {
             let _ = std::fs::remove_file(&self.tmp_path);
+            self.tmp_created = false;
         }
     }
 }

@@ -89,15 +89,16 @@ fn rows_file_complete(path: &Path, positions: usize) -> bool {
     if &head[..4] != ROWS_MAGIC {
         return false;
     }
-    let rows = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
-    let width = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
+    let rows = u64::from(u32::from_le_bytes(head[4..8].try_into().unwrap()));
+    let width = u64::from(u32::from_le_bytes(head[8..12].try_into().unwrap()));
     let zero = u32::from_le_bytes(head[12..16].try_into().unwrap());
-    if rows != positions || width == 0 || zero != 0 {
+    if rows != positions as u64 || width == 0 || zero != 0 {
         return false;
     }
-    let expected = ROWS_HEADER_BYTES
-        .checked_add(rows.saturating_mul(width).saturating_mul(4))
-        .map(|n| n as u64);
+    let expected = rows
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|n| n.checked_add(ROWS_HEADER_BYTES as u64));
     expected == Some(meta.len())
 }
 
