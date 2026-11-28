@@ -2264,7 +2264,8 @@ fn inhouse_expert_vs_vendored_bench() {
     }
     let ctx = CudaContext::new().expect("context");
     let stream = ctx.stream().expect("stream");
-    let cases: [(&str, QuantType, usize, usize, usize, usize, bool, bool); 14] = [
+    type BenchCase<'a> = (&'a str, QuantType, usize, usize, usize, usize, bool, bool);
+    let cases: [BenchCase<'_>; 14] = [
         (
             "gu_512x2048",
             QuantType::Q4K,
