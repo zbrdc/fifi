@@ -250,23 +250,66 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         Probe::Measured(bytes) => serde_json::json!(bytes),
         Probe::Unavailable(reason) => serde_json::json!({"unavailable": reason}),
     };
+    let route_trace_enabled = crate::family::qwen::qwen36::route_stage::enabled(
+        std::env::var(crate::family::qwen::qwen36::route_stage::VAR)
+            .ok()
+            .as_deref(),
+    );
+    let mut launch_families = serde_json::Map::new();
+    for (name, context_limit, kv_dtypes) in super::model_serve::runtime_launch_families() {
+        launch_families.insert(
+            name.to_string(),
+            json!({
+                "context_limit": context_limit,
+                "kv_dtypes": kv_dtypes,
+            }),
+        );
+    }
     let engines: Vec<serde_json::Value> = state
         .entries()
         .iter()
         .map(|entry| {
             let status = entry.handle.state();
+            let metrics = entry.handle.metrics_snapshot();
             let settings = if status == crate::sched::worker::EngineState::Loading {
                 &entry.effective
             } else {
                 entry.handle.loaded_effective().unwrap_or(&entry.effective)
             };
+            let prefix_reuse = entry.prefix_reuse && entry.handle.keeps_prefix_store();
+            let engine_route_trace =
+                route_trace_enabled && entry.family == crate::family::qwen::qwen36::factory::FAMILY;
             let mut engine = serde_json::json!({
                 "id": entry.id,
                 "model": entry.model,
+                "family": entry.family,
                 "state": state_name(status),
-                "queued": entry.handle.queued(),
+                "queued": metrics.queued,
                 "context_limit": entry.context_limit,
                 "settings": settings,
+                "sampling_defaults": {
+                    "temperature": entry.defaults.temperature,
+                    "top_p": entry.defaults.top_p,
+                    "top_k": entry.defaults.top_k,
+                },
+                "capabilities": {
+                    "prefix_reuse": prefix_reuse,
+                    "route_trace": engine_route_trace,
+                    "context_limit_override": super::model_serve::supports_runtime_context_limit(&entry.family),
+                    "kv_dtypes": super::model_serve::supported_runtime_kv_dtypes(&entry.family),
+                },
+                "scheduler": {
+                    "live": metrics.live,
+                    "queued": metrics.queued,
+                    "max_window": metrics.ticks.max_window,
+                    "windows": metrics.ticks.windows,
+                    "sessions_reused": metrics.ticks.sessions_reused,
+                    "admitted": metrics.admission.admitted,
+                    "deferred": metrics.admission.deferred,
+                    "rejected": metrics.admission.rejected,
+                    "preempted_recompute": metrics.admission.preempted_recompute,
+                    "preempted_swap": metrics.admission.preempted_swap,
+                },
             });
             if status != crate::sched::worker::EngineState::Loading
                 && let Some(plan) = entry.handle.mlx_execution()
@@ -284,6 +327,13 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "backends_compiled": compiled,
+        "capabilities": {
+            "sample_trace": state.sample_trace_enabled(),
+            "supervised_engines": state.supervised_engines(),
+            "route_trace": route_trace_enabled,
+            "grammar_constrained": false,
+            "launch_families": launch_families,
+        },
         "host": {
             "cpu_threads": host.cpu_threads,
             "mem_total_bytes": probe_json(&host.mem_total_bytes),
@@ -597,7 +647,30 @@ mod tests {
         ));
         assert!(body["host"]["proc_io"].is_object() || body["host"]["proc_io"].is_null());
         assert_eq!(body["engines"][0]["id"], "e1");
+        assert_eq!(body["engines"][0]["family"], "fake");
         assert_eq!(body["engines"][0]["context_limit"], 4_096);
+        assert_eq!(body["capabilities"]["sample_trace"], false);
+        assert_eq!(body["capabilities"]["supervised_engines"], false);
+        assert_eq!(body["capabilities"]["grammar_constrained"], false);
+        assert_eq!(
+            body["capabilities"]["launch_families"]["qwen3_6_35b_a3b"]["kv_dtypes"],
+            serde_json::json!(["f32", "bf16", "q8"])
+        );
+        assert_eq!(
+            body["capabilities"]["launch_families"][crate::server::config::RAON1_FAMILY]["kv_dtypes"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            body["capabilities"]["launch_families"][crate::server::config::RAON1_FAMILY]["context_limit"],
+            true
+        );
+        assert_eq!(
+            body["engines"][0]["sampling_defaults"],
+            serde_json::json!({"temperature": 0.7, "top_p": 1.0, "top_k": 0})
+        );
+        assert_eq!(body["engines"][0]["capabilities"]["prefix_reuse"], false);
+        assert_eq!(body["engines"][0]["scheduler"]["live"], 0);
+        assert_eq!(body["engines"][0]["scheduler"]["admitted"], 0);
         assert!(body["engines"][0].get("expert_placement").is_none());
         // The fake engine publishes no device facts.
         let text = body.to_string();

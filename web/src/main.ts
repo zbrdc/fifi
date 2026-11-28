@@ -236,10 +236,23 @@ function main(): void {
     }
   }
 
+  function syncEngineContext(snap: LiveSnapshot): void {
+    const modelId = loadSettings().model;
+    const engine =
+      snap.system?.engines.find((e) => e.model === modelId) ?? snap.system?.engines[0];
+    const ctx = {
+      defaults: engine?.sampling_defaults ?? null,
+      sampleTraceAllowed: snap.system?.capabilities?.sample_trace ?? null,
+    };
+    drawer.setEngineContext(ctx);
+    chat.setEngineContext(ctx);
+  }
+
   function applySnapshot(snap: LiveSnapshot): void {
     latestSnapshot = snap;
     chat.setOffline(!snap.healthOk);
     renderPicker(snap.models, snap.unauthorized, snap);
+    syncEngineContext(snap);
     renderTelemetryStrip(snap);
     about.updateModels(snap.models);
 
@@ -305,7 +318,10 @@ function main(): void {
 
   modelPicker.addEventListener("change", () => {
     saveSettings({ ...loadSettings(), model: modelPicker.value });
-    if (latestSnapshot !== null) renderTelemetryStrip(latestSnapshot);
+    if (latestSnapshot !== null) {
+      syncEngineContext(latestSnapshot);
+      renderTelemetryStrip(latestSnapshot);
+    }
   });
 
   telemetryStrip.addEventListener("click", () => {

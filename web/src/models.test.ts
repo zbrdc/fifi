@@ -3,6 +3,7 @@ import { deepStrictEqual, strictEqual } from "node:assert";
 import {
   buildServeRequest,
   engineDetailLine,
+  launchCapabilitiesFor,
   statusOf,
   stopQuestion,
   stoppedLine,
@@ -175,4 +176,27 @@ test("engineDetailLine distinguishes supervised workers from in-process runtime 
     }),
     "e1 · context pending · Server config",
   );
+});
+
+test("launchCapabilitiesFor returns only server-advertised options per family", () => {
+  const families = {
+    qwen3_6_35b_a3b: { context_limit: true, kv_dtypes: ["f32", "bf16", "q8"] },
+    raon_1: { context_limit: true, kv_dtypes: [] },
+  };
+  deepStrictEqual(launchCapabilitiesFor(["qwen3_6_35b_a3b"], families), {
+    contextLimit: true,
+    kvDtypes: ["f32", "bf16", "q8"],
+  });
+  deepStrictEqual(launchCapabilitiesFor(["raon_1"], families), {
+    contextLimit: true,
+    kvDtypes: [],
+  });
+  deepStrictEqual(launchCapabilitiesFor(["unknown_family"], families), {
+    contextLimit: false,
+    kvDtypes: [],
+  });
+  deepStrictEqual(launchCapabilitiesFor(["qwen3_6_35b_a3b"], undefined), {
+    contextLimit: false,
+    kvDtypes: [],
+  });
 });

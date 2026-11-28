@@ -124,6 +124,15 @@ test("the request body uses the contract keys and omits unset model-default samp
   };
   const greedySent = JSON.parse(JSON.stringify(buildChatBody(greedy, []))) as Record<string, unknown>;
   strictEqual(greedySent["temperature"], 0);
+
+  // Authoritative server capability sample_trace=false suppresses x-sample-trace even when armed.
+  const traced: Settings = {
+    ...defaultSettings,
+    model: "fifi-8b",
+    drawer: { ...defaultSettings.drawer, recordTrace: true },
+  };
+  strictEqual(buildChatBody(traced, [], { sampleTraceAllowed: true })["x-sample-trace"], true);
+  strictEqual(buildChatBody(traced, [], { sampleTraceAllowed: false })["x-sample-trace"], undefined);
 });
 
 test("a system message and non-empty assistant turns are all kept in order", () => {

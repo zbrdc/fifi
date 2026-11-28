@@ -1,3 +1,4 @@
+import type { EngineSamplingDefaults } from "./api";
 import {
   defaultSettings,
   loadSettings,
@@ -15,6 +16,11 @@ export type InspectorField =
   | "recordTrace"
   | "systemMessage";
 
+export interface InspectorEngineContext {
+  defaults?: EngineSamplingDefaults | null;
+  sampleTraceAllowed?: boolean | null;
+}
+
 export class Drawer {
   private readonly view: HTMLElement;
   private readonly backdrop: HTMLElement;
@@ -23,6 +29,8 @@ export class Drawer {
   private readonly syncOnOpen = new Map<string, () => void>();
   private lastFocus: HTMLElement | null = null;
   private onToggle?: (open: boolean) => void;
+  private engineDefaults: EngineSamplingDefaults | null = null;
+  private sampleTraceAllowed: boolean | null = null;
 
   constructor(view: HTMLElement, host: HTMLElement, opts: { onToggle?: (open: boolean) => void } = {}) {
     this.view = view;
@@ -36,6 +44,13 @@ export class Drawer {
     this.build();
     this.backdrop.addEventListener("click", () => this.close());
     onSettingsChange(() => this.syncFields());
+  }
+
+  /** Update authoritative model sampling defaults and server trace capability. */
+  setEngineContext(ctx: InspectorEngineContext): void {
+    this.engineDefaults = ctx.defaults ?? null;
+    this.sampleTraceAllowed = ctx.sampleTraceAllowed ?? null;
+    this.syncFields();
   }
 
   get isOpen(): boolean {
@@ -159,10 +174,12 @@ export class Drawer {
 
     const sync = () => {
       const current = loadSettings().drawer[key];
+      const modelDefault =
+        key === "temperature" ? this.engineDefaults?.temperature : this.engineDefaults?.top_p;
       if (current === null) {
-        input.value = String(sliderFallback);
+        input.value = String(modelDefault ?? sliderFallback);
         input.dataset.unset = "true";
-        value.textContent = "default";
+        value.textContent = modelDefault !== undefined ? `default (${modelDefault})` : "default";
         clear.hidden = true;
       } else {
         input.value = String(current);
@@ -227,6 +244,13 @@ export class Drawer {
     const sync = () => {
       const cur = loadSettings().drawer[key];
       input.value = cur === null ? "" : String(cur);
+      const modelTopK = this.engineDefaults?.top_k;
+      input.placeholder =
+        modelTopK === undefined
+          ? "Model default"
+          : modelTopK > 0
+            ? `Model default (${modelTopK})`
+            : "Model default (off)";
       clear.hidden = cur === null;
     };
     this.syncOnOpen.set(key, sync);
@@ -310,6 +334,8 @@ export class Drawer {
     syncThinking();
     thinkingRow.append(thinkingLabel, thinkingSelect);
 
+    const traceWrap = document.createElement("div");
+    traceWrap.className = "inspector-field";
     const traceRow = document.createElement("div");
     traceRow.className = "drawer-check";
     traceRow.title =
@@ -321,16 +347,26 @@ export class Drawer {
     traceLabel.className = "field-label";
     traceLabel.htmlFor = traceBox.id;
     traceLabel.textContent = "Trace sampling alternatives";
+    const traceNote = document.createElement("p");
+    traceNote.className = "inspector-note";
+    traceNote.hidden = true;
     traceBox.addEventListener("change", () => {
       this.update({ recordTrace: traceBox.checked });
     });
     const syncTrace = () => {
-      traceBox.checked = loadSettings().drawer.recordTrace;
+      const disabled = this.sampleTraceAllowed === false;
+      traceBox.disabled = disabled;
+      traceBox.checked = !disabled && loadSettings().drawer.recordTrace;
+      traceNote.hidden = !disabled;
+      traceNote.textContent = disabled
+        ? "Unavailable on this server (start with sample_trace: true)."
+        : "";
     };
     this.syncOnOpen.set("recordTrace", syncTrace);
     this.fieldFocus.set("recordTrace", traceBox);
     syncTrace();
     traceRow.append(traceBox, traceLabel);
+    traceWrap.append(traceRow, traceNote);
 
     const systemRow = document.createElement("div");
     systemRow.className = "inspector-field";
@@ -376,7 +412,7 @@ export class Drawer {
       this.optionalInt("Top k", "topK", 1),
       this.number("Max tokens", "maxTokens", 1, "2048"),
       thinkingRow,
-      traceRow,
+      traceWrap,
       systemRow,
       actions
     );

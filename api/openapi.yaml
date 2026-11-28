@@ -281,6 +281,8 @@ components:
             type: string
             enum: [cuda, mlx]
           description: Empty when no GPU backend is compiled in.
+        capabilities:
+          $ref: "#/components/schemas/ServerCapabilities"
         host:
           type: object
           required:
@@ -338,9 +340,15 @@ components:
                 type: string
               model:
                 type: string
+              family:
+                type: string
+                description: Family identifier the engine started as.
               state:
                 type: string
                 enum: [loading, ready, busy, error, stopped, native-failed]
+              queued:
+                type: integer
+                minimum: 0
               context_limit:
                 type: integer
                 minimum: 0
@@ -353,10 +361,127 @@ components:
                   families whose per-key origins are not composed.
                 items:
                   $ref: "#/components/schemas/EffectiveSetting"
+              sampling_defaults:
+                $ref: "#/components/schemas/EngineSamplingDefaults"
+              capabilities:
+                $ref: "#/components/schemas/EngineCapabilities"
+              scheduler:
+                $ref: "#/components/schemas/EngineScheduler"
               execution:
                 $ref: "#/components/schemas/MlxExecution"
               expert_placement:
                 $ref: "#/components/schemas/ExpertPlacement"
+    ServerCapabilities:
+      type: object
+      description: >-
+        Authoritative server-wide capability flags and runtime launch options
+        per derivable family.
+      required:
+        - sample_trace
+        - supervised_engines
+        - route_trace
+        - grammar_constrained
+      properties:
+        sample_trace:
+          type: boolean
+        supervised_engines:
+          type: boolean
+        route_trace:
+          type: boolean
+        grammar_constrained:
+          type: boolean
+        launch_families:
+          type: object
+          additionalProperties:
+            type: object
+            required: [context_limit, kv_dtypes]
+            properties:
+              context_limit:
+                type: boolean
+              kv_dtypes:
+                type: array
+                items:
+                  type: string
+    EngineSamplingDefaults:
+      type: object
+      description: >-
+        Engine-owned sampling defaults resolved from generation_config.json or
+        the contract defaults. Applied whenever a chat request omits a field.
+      required: [temperature, top_p, top_k]
+      properties:
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+        top_p:
+          type: number
+          minimum: 0
+          maximum: 1
+        top_k:
+          type: integer
+          minimum: 0
+    EngineCapabilities:
+      type: object
+      description: Authoritative per-engine runtime capabilities.
+      required: [prefix_reuse, route_trace, context_limit_override, kv_dtypes]
+      properties:
+        prefix_reuse:
+          type: boolean
+        route_trace:
+          type: boolean
+        context_limit_override:
+          type: boolean
+        kv_dtypes:
+          type: array
+          items:
+            type: string
+    EngineScheduler:
+      type: object
+      description: >-
+        Point-in-time live/queued depth alongside cumulative counters since
+        engine start from the batch worker.
+      required:
+        - live
+        - queued
+        - max_window
+        - windows
+        - sessions_reused
+        - admitted
+        - deferred
+        - rejected
+        - preempted_recompute
+        - preempted_swap
+      properties:
+        live:
+          type: integer
+          minimum: 0
+        queued:
+          type: integer
+          minimum: 0
+        max_window:
+          type: integer
+          minimum: 0
+        windows:
+          type: integer
+          minimum: 0
+        sessions_reused:
+          type: integer
+          minimum: 0
+        admitted:
+          type: integer
+          minimum: 0
+        deferred:
+          type: integer
+          minimum: 0
+        rejected:
+          type: integer
+          minimum: 0
+        preempted_recompute:
+          type: integer
+          minimum: 0
+        preempted_swap:
+          type: integer
+          minimum: 0
     ExpertPlacement:
       type: object
       required: [mode]

@@ -76,11 +76,24 @@ export interface EngineSchedulerInfo {
   preempted_swap: number;
 }
 
+export interface LaunchFamilyCapabilities {
+  context_limit: boolean;
+  kv_dtypes: string[];
+}
+
 export interface ServerCapabilities {
   sample_trace: boolean;
   supervised_engines: boolean;
   route_trace: boolean;
   grammar_constrained: boolean;
+  launch_families?: Record<string, LaunchFamilyCapabilities>;
+}
+
+export interface EngineCapabilities {
+  prefix_reuse: boolean;
+  route_trace: boolean;
+  context_limit_override: boolean;
+  kv_dtypes: string[];
 }
 
 export interface SystemEngine {
@@ -101,6 +114,8 @@ export interface SystemEngine {
   expert_placement?: ExpertPlacement;
   /** Engine-owned sampling defaults from generation_config.json. */
   sampling_defaults?: EngineSamplingDefaults;
+  /** Authoritative per-engine capabilities. */
+  capabilities?: EngineCapabilities;
   /** Live + cumulative scheduler counters from the unified batch worker. */
   scheduler?: EngineSchedulerInfo;
 }

@@ -37,7 +37,12 @@ export function noModelNotice(model: string): string | null {
   return "No model is selected yet. Pick one in the model menu; if it is empty, the server has not reported a ready model.";
 }
 
-export function buildChatBody(settings: Settings, messages: ChatMessage[]): ChatRequestBody {
+export function buildChatBody(
+  settings: Settings,
+  messages: ChatMessage[],
+  opts: { sampleTraceAllowed?: boolean | null } = {}
+): ChatRequestBody {
+  const allowTrace = opts.sampleTraceAllowed !== false;
   return {
     model: settings.model === "" ? undefined : settings.model,
     messages,
@@ -49,7 +54,7 @@ export function buildChatBody(settings: Settings, messages: ChatMessage[]): Chat
         : undefined,
     max_tokens: settings.drawer.maxTokens,
     "x-thinking": settings.drawer.thinking,
-    "x-sample-trace": settings.drawer.recordTrace ? true : undefined,
+    "x-sample-trace": allowTrace && settings.drawer.recordTrace ? true : undefined,
   };
 }
 

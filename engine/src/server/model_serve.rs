@@ -41,8 +41,55 @@ pub(crate) const DETECTABLE_FAMILIES: &[(&str, &[&str])] = &[
 
 /// Whether a family's engine entry carries the Qwen3.6 options block (the Qwen3.6 families);
 /// every other family starts from a bare entry.
-fn uses_qwen36_options(family: &str) -> bool {
+pub(crate) fn uses_qwen36_options(family: &str) -> bool {
     matches!(family, Q36_FAMILY | DENSE_FAMILY)
+}
+
+/// Whether `serve --model` and `POST /v1/engines` accept an explicit `context_limit` for `family`.
+pub(crate) fn supports_runtime_context_limit(family: &str) -> bool {
+    uses_qwen36_options(family)
+        || matches!(
+            family,
+            RAON1_FAMILY | sensenova::FAMILY | crate::family::inkling2::FAMILY
+        )
+}
+
+/// The `kv_dtype` values accepted by `serve --model` and `POST /v1/engines` for `family`.
+pub(crate) fn supported_runtime_kv_dtypes(family: &str) -> &'static [&'static str] {
+    if uses_qwen36_options(family) {
+        &["f32", "bf16", "q8"]
+    } else {
+        &[]
+    }
+}
+
+/// Authoritative runtime launch capabilities for every family `serve --model` / `POST /v1/engines`
+/// can derive, keyed by family name for `GET /v1/system`.
+pub(crate) fn runtime_launch_families() -> Vec<(&'static str, bool, &'static [&'static str])> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for (name, _) in DETECTABLE_FAMILIES {
+        if !names.contains(name) {
+            names.push(*name);
+        }
+    }
+    if !names.contains(&sensenova::FAMILY) {
+        names.push(sensenova::FAMILY);
+    }
+    for (_, name) in ARCHITECTURE_FAMILIES {
+        if !names.contains(name) {
+            names.push(*name);
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            (
+                name,
+                supports_runtime_context_limit(name),
+                supported_runtime_kv_dtypes(name),
+            )
+        })
+        .collect()
 }
 
 /// The families that a GGUF `general.architecture` identifies when the directory has no
@@ -696,18 +743,14 @@ pub(crate) fn estimate_tiers(model_dir: &Path, family: &str) -> Option<TierEstim
 /// called before hub resolution for SenseNova, so an unusable combination fails before a
 /// multi-gigabyte download instead of after it.
 fn refuse_non_qwen36_flags(family: &str, args: &ModelServeArgs) -> Result<(), StartupError> {
-    if uses_qwen36_options(family) {
-        return Ok(());
-    }
     for (flag, given) in [
-        ("--kv", args.kv_dtype.is_some()),
+        (
+            "--kv",
+            args.kv_dtype.is_some() && supported_runtime_kv_dtypes(family).is_empty(),
+        ),
         (
             "--context",
-            args.context_limit.is_some()
-                && !matches!(
-                    family,
-                    RAON1_FAMILY | sensenova::FAMILY | crate::family::inkling2::FAMILY
-                ),
+            args.context_limit.is_some() && !supports_runtime_context_limit(family),
         ),
     ] {
         if given {

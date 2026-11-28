@@ -44,14 +44,22 @@ const stub = (url) => {
   if (url.includes("/v1/models")) return { body: { object: "list", data: [{ id: "fake", object: "model", created: 1700000000, owned_by: "fifi", engines: [{ id: "e1", state: "ready", cache: { kv_bytes: 1024, prefix_hits: 3, prefix_misses: 1 } }] }] } };
   if (url.includes("/v1/system")) {
     sample += 1;
-    return { body: { version: "test", backends_compiled: [], host: {
-      cpu_threads: 8, mem_total_bytes: 8589934592, mem_available_bytes: 4294967296,
-      cpu_times: [sample * 25, 0, 0, sample * 75],
-      proc_io: { read_bytes: sample * 10000, write_bytes: 0 },
-    }, engines: [{ id: "e1", model: "fake", state: "ready", queued: 1, context_limit: 4096,
-      settings: [{ key: "kv_dtype", value: "q8", origin: "config_file" }],
-      expert_placement: { mode: "disk_streamed", vram_bytes: 1024, ram_bytes: 0,
-        disk_bytes: 8 * 1024 ** 3, slots_per_layer: 8 } }] } };
+    return { body: { version: "test", backends_compiled: [],
+      capabilities: {
+        sample_trace: false, supervised_engines: false, route_trace: false, grammar_constrained: false,
+        launch_families: { qwen3_6_35b_a3b: { context_limit: true, kv_dtypes: ["f32", "bf16", "q8"] } },
+      },
+      host: {
+        cpu_threads: 8, mem_total_bytes: 8589934592, mem_available_bytes: 4294967296,
+        cpu_times: [sample * 25, 0, 0, sample * 75],
+        proc_io: { read_bytes: sample * 10000, write_bytes: 0 },
+      }, engines: [{ id: "e1", model: "fake", family: "qwen3_6_35b_a3b", state: "ready", queued: 1, context_limit: 4096,
+        settings: [{ key: "kv_dtype", value: "q8", origin: "config_file" }],
+        sampling_defaults: { temperature: 0.6, top_p: 0.95, top_k: 20 },
+        capabilities: { prefix_reuse: true, route_trace: false, context_limit_override: true, kv_dtypes: ["f32", "bf16", "q8"] },
+        scheduler: { live: 1, queued: 1, max_window: 4, windows: 42, sessions_reused: 6, admitted: 9, deferred: 0, rejected: 0, preempted_recompute: 0, preempted_swap: 0 },
+        expert_placement: { mode: "disk_streamed", vram_bytes: 1024, ram_bytes: 0,
+          disk_bytes: 8 * 1024 ** 3, slots_per_layer: 8 } }] } };
   }
   if (url.includes("/v1/logs")) {
     logPoll += 1;
@@ -167,21 +175,22 @@ try {
     const strip = document.querySelector('#telemetry-strip');
     return strip && !strip.hidden && strip.textContent.includes('GPU VRAM 1.0 GiB / 8.0 GiB') && strip.textContent.includes('Prefix 75%');
   })()`));
-  check("inline param bar shows model default temperature and cycles thinking", await evaluate(`(() => {
+  check("inline param bar shows authoritative model default temperature and cycles thinking", await evaluate(`(() => {
     const chips = [...document.querySelectorAll('.param-chip')];
-    const hasTemp = chips.some(c => c.textContent === 'Temp: model default');
+    const hasTemp = chips.some(c => c.textContent === 'Temp: default (0.6)');
     const think = chips.find(c => c.textContent === 'Thinking: default');
     if (!hasTemp || !think) return false;
     think.click();
     return [...document.querySelectorAll('.param-chip')].some(c => c.textContent === 'Thinking: on');
   })()`));
-  check("inspector toggles open and closed cleanly", await evaluate(`(() => {
+  check("inspector gates sample trace off when server capability is false", await evaluate(`(() => {
     const btn = document.querySelector('#drawer-button');
     btn.click();
     const opened = document.querySelector('#view-chat').classList.contains('inspector-open');
+    const traceDisabled = document.querySelector('#drawer-record-trace')?.disabled === true;
     btn.click();
     const closed = !document.querySelector('#view-chat').classList.contains('inspector-open');
-    return opened && closed;
+    return opened && traceDisabled && closed;
   })()`));
   await evaluate("(() => { const i = document.querySelector('#composer-input'); i.focus(); i.value = 'hello'; i.dispatchEvent(new Event('input', {bubbles: true})); return true; })()");
   await waitFor(() => evaluate("!document.querySelector('#send-button').disabled"), "chat send ready");
@@ -221,6 +230,9 @@ try {
   check("GPU table renders", mtext.includes("Test GPU"));
   check("engine expert placement renders reported tiers",
     mtext.includes("Disk streaming · VRAM bank 1 KiB · Pinned RAM store 0 B · Disk backing 8.0 GiB · 8 slots/layer"));
+  check("engine scheduler separates live depth from cumulative counters",
+    mtext.includes("Scheduler now: 1 live · 1 queued · max window 4")
+    && mtext.includes("Since start: 9 admitted · 42 windows · 6 pooled sessions reused"));
 
   await waitFor(() => evaluate("document.querySelector('.log-tail')?.scrollTop > 0"), "event tail follows newest");
   check("event tail starts at the bottom", await evaluate(`(() => {

@@ -1,6 +1,6 @@
 import {
   type AddEngineRequest, type EngineSummary, type HubCache, type HubDownloadJob,
-  type HubSearchRow, type HubTree, type ResourceEstimate,
+  type HubSearchRow, type HubTree, type LaunchFamilyCapabilities, type ResourceEstimate,
   addEngine, cancelHubDownload, getHubTree, getSystem, getTelemetry, listEngines, listHubCache, listHubDownloads,
   removeEngine, searchHubModels, startHubDownload,
 } from "./api.js";
@@ -19,20 +19,6 @@ const tierLabels: Record<Fit, string> = {
 
 function available(bytes?: number): string {
   return bytes === undefined ? "unknown" : formatBytes(bytes);
-}
-
-async function getFitBudget(signal: AbortSignal): Promise<FitBudget> {
-  const [system, telemetry] = await Promise.all([
-    getSystem(signal).catch(() => undefined), getTelemetry(signal).catch(() => undefined),
-  ]);
-  const ram = system?.host?.mem_available_bytes;
-  let vram: number | undefined;
-  for (const gpu of telemetry?.gpus ?? []) {
-    if (gpu.mem_total_bytes == null || gpu.mem_used_bytes == null) continue;
-    const free = gpu.mem_total_bytes - gpu.mem_used_bytes;
-    if (free >= 0 && (vram === undefined || free > vram)) vram = free;
-  }
-  return { vram, ram: typeof ram === "number" ? ram : undefined };
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -160,6 +146,22 @@ export function snapshotStatus(snapshot: {
   return `serves as ${snapshot.families.join(", ")}`;
 }
 
+/** Authoritative runtime launch options for a cached snapshot's families.
+ * Never invents options when the server has not advertised them. */
+export function launchCapabilitiesFor(
+  families: readonly string[],
+  launchFamilies?: Record<string, LaunchFamilyCapabilities>,
+): { contextLimit: boolean; kvDtypes: string[] } {
+  if (launchFamilies === undefined) return { contextLimit: false, kvDtypes: [] };
+  for (const family of families) {
+    const caps = launchFamilies[family];
+    if (caps !== undefined) {
+      return { contextLimit: caps.context_limit, kvDtypes: caps.kv_dtypes };
+    }
+  }
+  return { contextLimit: false, kvDtypes: [] };
+}
+
 /** Build a POST /v1/engines request from a snapshot path and optional launch controls. */
 export function buildServeRequest(
   modelDir: string,
@@ -207,6 +209,7 @@ export class ModelsView {
   // The server owns downloads and files. Clearing affects this page's list only.
   private readonly clearedDownloads = new Set<number>();
   private budgetRead: Promise<FitBudget> | null = null;
+  private launchFamilies: Record<string, LaunchFamilyCapabilities> | undefined = undefined;
   private engines: EngineSummary[] = [];
   private downloads: HubDownloadJob[] = [];
   private searchController: AbortController | null = null;
@@ -302,7 +305,21 @@ export class ModelsView {
   }
 
   private readBudget(): Promise<FitBudget> {
-    const request = getFitBudget(AbortSignal.timeout(4_000));
+    const signal = AbortSignal.timeout(4_000);
+    const request = Promise.all([
+      getSystem(signal).catch(() => undefined),
+      getTelemetry(signal).catch(() => undefined),
+    ]).then(([system, telemetry]) => {
+      this.launchFamilies = system?.capabilities?.launch_families;
+      const ram = system?.host?.mem_available_bytes;
+      let vram: number | undefined;
+      for (const gpu of telemetry?.gpus ?? []) {
+        if (gpu.mem_total_bytes == null || gpu.mem_used_bytes == null) continue;
+        const free = gpu.mem_total_bytes - gpu.mem_used_bytes;
+        if (free >= 0 && (vram === undefined || free > vram)) vram = free;
+      }
+      return { vram, ram: typeof ram === "number" ? ram : undefined };
+    });
     this.budgetRead = request;
     void request.then((budget) => {
       if (this.budgetRead === request) this.capacity.replaceChildren(capacityStrip(budget));
@@ -331,9 +348,12 @@ export class ModelsView {
             if (!finished.has(id)) this.clearedDownloads.delete(id);
           }
           return this.downloadRows();
-        }).then(() => this.refreshPanel(
-          this.library.body, listHubCache(AbortSignal.timeout(4_000)), (cache) => this.cacheRows(cache),
-        )),
+        }).then(async () => {
+          if (this.budgetRead !== null) await this.budgetRead;
+          await this.refreshPanel(
+            this.library.body, listHubCache(AbortSignal.timeout(4_000)), (cache) => this.cacheRows(cache),
+          );
+        }),
       ]);
     } finally {
       this.refreshing = false;
@@ -595,38 +615,47 @@ export class ModelsView {
         item.append(revision, badge(state, snapshot.complete && snapshot.servable ? "models-ready" : "models-warning"),
           el("p", snapshotStatus(snapshot), "models-muted"));
         if (snapshot.complete && snapshot.servable) {
-          const ctxInput = el("input", "", "text-field");
-          ctxInput.type = "number";
-          ctxInput.min = "1";
-          ctxInput.placeholder = "auto";
-          ctxInput.setAttribute("aria-label", `Context limit for ${model.repo}`);
-          const kvSelect = el("select", "", "text-field");
-          kvSelect.setAttribute("aria-label", `KV dtype for ${model.repo}`);
-          for (const [label, value] of [["KV: auto", ""], ["q8", "q8"], ["bf16", "bf16"], ["f32", "f32"]]) {
-            kvSelect.add(new Option(label, value));
-          }
-          const launchOpts = el("details", "", "models-details models-launch-opts");
-          launchOpts.dataset.key = "launch-" + snapshot.path;
-          const optsGrid = el("div", "", "models-launch-grid");
-          const ctxLabel = el("label", "Context limit");
-          ctxLabel.append(ctxInput);
-          const kvLabel = el("label", "KV dtype");
-          kvLabel.append(kvSelect);
-          optsGrid.append(ctxLabel, kvLabel);
-          launchOpts.append(el("summary", "Launch options"), optsGrid);
-
+          const caps = launchCapabilitiesFor(snapshot.families, this.launchFamilies);
+          let ctxInput: HTMLInputElement | null = null;
+          let kvSelect: HTMLSelectElement | null = null;
           const serveRow = el("div", "", "models-actions");
           serveRow.append(
             button("Serve", (control) => void this.act(control, async () => {
               const req = buildServeRequest(snapshot.path, {
-                contextLimit: ctxInput.value,
-                kvDtype: kvSelect.value,
+                contextLimit: ctxInput?.value,
+                kvDtype: kvSelect?.value,
               });
               const engine = await addEngine(req);
               return `Started engine ${engine.id} for ${engine.model}. See Engines for its status.`;
             }), `Serve ${model.repo} at ${snapshot.commit.slice(0, 8)}`),
           );
-          item.append(serveRow, launchOpts);
+          item.append(serveRow);
+          if (caps.contextLimit || caps.kvDtypes.length > 0) {
+            const launchOpts = el("details", "", "models-details models-launch-opts");
+            launchOpts.dataset.key = "launch-" + snapshot.path;
+            const optsGrid = el("div", "", "models-launch-grid");
+            if (caps.contextLimit) {
+              ctxInput = el("input", "", "text-field");
+              ctxInput.type = "number";
+              ctxInput.min = "1";
+              ctxInput.placeholder = "auto";
+              ctxInput.setAttribute("aria-label", `Context limit for ${model.repo}`);
+              const ctxLabel = el("label", "Context limit");
+              ctxLabel.append(ctxInput);
+              optsGrid.append(ctxLabel);
+            }
+            if (caps.kvDtypes.length > 0) {
+              kvSelect = el("select", "", "text-field");
+              kvSelect.setAttribute("aria-label", `KV dtype for ${model.repo}`);
+              kvSelect.add(new Option("KV: auto", ""));
+              for (const dtype of caps.kvDtypes) kvSelect.add(new Option(dtype, dtype));
+              const kvLabel = el("label", "KV dtype");
+              kvLabel.append(kvSelect);
+              optsGrid.append(kvLabel);
+            }
+            launchOpts.append(el("summary", "Launch options"), optsGrid);
+            item.append(launchOpts);
+          }
         }
         if (snapshot.estimate) {
           const estimate = estimateDetails(snapshot.estimate);

@@ -9,6 +9,7 @@ import {
   chatStream,
   describeError,
   type ChatRequestBody,
+  type EngineSamplingDefaults,
   type ToolCallDelta,
   type Usage,
 } from "./api";
@@ -103,6 +104,8 @@ export class ChatView {
   private pendingPastes: string[] = [];
   private pasteTray: HTMLElement | null = null;
   private paramBar: HTMLElement | null = null;
+  private engineDefaults: EngineSamplingDefaults | null = null;
+  private sampleTraceAllowed: boolean | null = null;
   /** Text files held as attachments; sent as fenced blocks. */
   private pendingFiles: { name: string; text: string }[] = [];
   /** Image attachments: previewed, but a text-only engine cannot take
@@ -164,6 +167,16 @@ export class ChatView {
     this.updateSendEnabled();
     if (offline) this.input.placeholder = "The server is unreachable. Sending is disabled.";
     else this.input.placeholder = "Message the model";
+  }
+
+  /** Update authoritative model sampling defaults and server trace capability. */
+  setEngineContext(ctx: {
+    defaults?: EngineSamplingDefaults | null;
+    sampleTraceAllowed?: boolean | null;
+  }): void {
+    this.engineDefaults = ctx.defaults ?? null;
+    this.sampleTraceAllowed = ctx.sampleTraceAllowed ?? null;
+    this.renderParamBar();
   }
 
   private updateSendEnabled(): void {
@@ -294,9 +307,14 @@ export class ChatView {
       return btn;
     };
 
+    const tempDefault = this.engineDefaults?.temperature;
     bar.append(
       chip(
-        d.temperature === null ? "Temp: model default" : "Temp: " + d.temperature,
+        d.temperature === null
+          ? tempDefault !== undefined
+            ? `Temp: default (${tempDefault})`
+            : "Temp: model default"
+          : "Temp: " + d.temperature,
         d.temperature !== null,
         "Temperature — click to edit in inspector",
         () => this.hooks.onOpenInspector?.("temperature")
@@ -349,7 +367,7 @@ export class ChatView {
         () => this.hooks.onOpenInspector?.("systemMessage")
       )
     );
-    if (d.recordTrace) {
+    if (d.recordTrace && this.sampleTraceAllowed !== false) {
       bar.append(
         chip("Trace: on", true, "Sampler trace armed — click to configure", () =>
           this.hooks.onOpenInspector?.("recordTrace")
@@ -659,7 +677,8 @@ export class ChatView {
     const settings = loadSettings();
     const body = buildChatBody(
       settings,
-      buildMessages(settings.drawer.systemMessage, chat.messages)
+      buildMessages(settings.drawer.systemMessage, chat.messages),
+      { sampleTraceAllowed: this.sampleTraceAllowed }
     );
     // One named session per chat: turns stick to one engine, and the
     // monitor groups this chat's rates under its id.
