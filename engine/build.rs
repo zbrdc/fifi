@@ -172,6 +172,7 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/head_tile.cu",
     "src/kernels/cuda/native/resident/q6_f32.cu",
     "src/kernels/cuda/native/resident/matvec_expert_q.cu",
+    "src/kernels/cuda/native/prefill/gemm_q.cu",
 ];
 
 /// The vendored llama.cpp MMQ sources that compile to objects. Their build group:
@@ -238,6 +239,10 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/prefill/gdn_scan_seq.h",
     "src/kernels/cuda/native/prefill/gemm_dq.h",
     "src/kernels/cuda/native/prefill/gemm_dq_decoders.cuh",
+    "src/kernels/cuda/native/prefill/gemm_q.h",
+    "src/kernels/cuda/native/prefill/gemm_q4k.cuh",
+    "src/kernels/cuda/native/prefill/gemm_q_common.cuh",
+    "src/kernels/cuda/native/prefill/gemm_q_types.cuh",
     "src/kernels/cuda/native/prefill/ggml_shim/ggml-cuda.h",
     "src/kernels/cuda/native/prefill/ggml_shim/ggml-impl.h",
     "src/kernels/cuda/native/prefill/ggml_shim/ggml.h",

@@ -1,0 +1,276 @@
+/*
+ * C ABI entry points for the in-house Ampere INT8 Tensor Core dense prefill
+ * quantized GEMM and universal Q8_1 activation quantizer (prefill/gemm_q.h).
+ */
+#include <climits>
+#include <cstdint>
+
+#include "abi.h"
+#include "device.h"
+#include "prefill/gemm_q.h"
+#include "prefill/gemm_q4k.cuh"
+#include "prefill/gemm_q_types.cuh"
+
+namespace {
+
+constexpr int kKGrid = 256;
+constexpr int kKMax = 32768;
+constexpr int kColsMax = 4096;
+constexpr int kRowStrideMax = 1 << 30;
+constexpr long long kGridLimit = 1LL << 30;
+
+struct WeightSpec {
+    int block_values;
+    int block_bytes;
+};
+
+WeightSpec weight_spec(int type) {
+    switch (type) {
+    case INFERENCE_CUDA_TYPE_Q5_0:  return {32, 22};
+    case INFERENCE_CUDA_TYPE_Q8_0:  return {32, 34};
+    case INFERENCE_CUDA_TYPE_Q4_K:  return {256, 144};
+    case INFERENCE_CUDA_TYPE_Q6_K:  return {256, 210};
+    case INFERENCE_CUDA_TYPE_NVFP4: return {64, 36};
+    default:                        return {0, 0};
+    }
+}
+
+bool aligned_to(const void *p, uintptr_t a) {
+    return (reinterpret_cast<uintptr_t>(p) & (a - 1u)) == 0u;
+}
+
+bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+    return (pa + a_bytes <= pb) || (pb + b_bytes <= pa);
+}
+
+long long ceil_div(long long a, long long b) {
+    return (a + b - 1) / b;
+}
+
+size_t act_bytes_unchecked(int k, int m) {
+    const size_t qs_bytes = static_cast<size_t>(k) * static_cast<size_t>(m);
+    const size_t ds_bytes = static_cast<size_t>(k / 128) * 8u *
+                            static_cast<size_t>(gemm_q_ampere::pad16(m)) * sizeof(float);
+    return qs_bytes + ds_bytes;
+}
+
+bool valid_quantize(const inference_cuda_gemm_q_quantize_args *a) {
+    if (a == nullptr || a->x == nullptr || a->y == nullptr || a->pad_ != 0) {
+        return false;
+    }
+    if (a->k < kKGrid || a->k > kKMax || (a->k % kKGrid) != 0) {
+        return false;
+    }
+    if (a->row_stride < a->k || (a->row_stride % 4) != 0 || a->row_stride > kRowStrideMax) {
+        return false;
+    }
+    if (a->m < 1 || a->m > kColsMax) {
+        return false;
+    }
+    if (!aligned_to(a->x, 16u) || !aligned_to(a->y, 16u)) {
+        return false;
+    }
+    const size_t x_bytes =
+        (static_cast<size_t>(a->m - 1) * static_cast<size_t>(a->row_stride) +
+         static_cast<size_t>(a->k)) * sizeof(float);
+    const size_t y_bytes = act_bytes_unchecked(a->k, a->m);
+    return apart(a->x, x_bytes, a->y, y_bytes);
+}
+
+bool valid_dense(const inference_cuda_gemm_q_dense_args *a, WeightSpec spec) {
+    if (a == nullptr || a->w == nullptr || a->y == nullptr || a->dst == nullptr) {
+        return false;
+    }
+    if (spec.block_values == 0) {
+        return false;
+    }
+    if (a->k < kKGrid || a->k > kKMax || (a->k % kKGrid) != 0) {
+        return false;
+    }
+    if (a->n < 1 || a->m < 1 || a->m > kColsMax) {
+        return false;
+    }
+    if (a->col_off < 0 || static_cast<long long>(a->ld) < static_cast<long long>(a->col_off) + a->n) {
+        return false;
+    }
+    if (static_cast<long long>(a->m - 1) * a->ld + a->col_off + a->n > INT_MAX) {
+        return false;
+    }
+    const long long grid = ceil_div(a->n, 64) * ceil_div(a->m, 16) * (a->k / kKGrid);
+    if (grid >= kGridLimit) {
+        return false;
+    }
+    if ((a->fixup == nullptr) != (a->fixup_bytes == 0u)) {
+        return false;
+    }
+    if (a->y_scale != nullptr && a->type != INFERENCE_CUDA_TYPE_NVFP4) {
+        return false;
+    }
+    if (!aligned_to(a->w, 16u) || !aligned_to(a->y, 16u) || !aligned_to(a->dst, 4u)) {
+        return false;
+    }
+    if (a->fixup != nullptr && !aligned_to(a->fixup, 16u)) {
+        return false;
+    }
+    if (a->y_scale != nullptr && !aligned_to(a->y_scale, 4u)) {
+        return false;
+    }
+
+    const size_t w_bytes = static_cast<size_t>(a->n) *
+                           static_cast<size_t>(a->k / spec.block_values) *
+                           static_cast<size_t>(spec.block_bytes);
+    const size_t y_bytes = act_bytes_unchecked(a->k, a->m);
+    const size_t dst_bytes =
+        (static_cast<size_t>(a->m - 1) * static_cast<size_t>(a->ld) +
+         static_cast<size_t>(a->col_off) + static_cast<size_t>(a->n)) * sizeof(float);
+
+    if (!apart(a->dst, dst_bytes, a->w, w_bytes) || !apart(a->dst, dst_bytes, a->y, y_bytes)) {
+        return false;
+    }
+    if (a->y_scale != nullptr) {
+        const size_t ys_bytes = static_cast<size_t>(a->m) * sizeof(float);
+        if (!apart(a->dst, dst_bytes, a->y_scale, ys_bytes)) {
+            return false;
+        }
+        if (a->fixup != nullptr && !apart(a->fixup, a->fixup_bytes, a->y_scale, ys_bytes)) {
+            return false;
+        }
+    }
+    if (a->fixup != nullptr) {
+        if (!apart(a->fixup, a->fixup_bytes, a->w, w_bytes) ||
+            !apart(a->fixup, a->fixup_bytes, a->y, y_bytes) ||
+            !apart(a->fixup, a->fixup_bytes, a->dst, dst_bytes)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct DeviceInfo {
+    int device = 0;
+    int cc_major = 0;
+    int nsm = 0;
+};
+
+cudaError_t query_device_info(DeviceInfo *out) {
+    cudaError_t err = cudaGetDevice(&out->device);
+    if (err != cudaSuccess) return err;
+    err = cudaDeviceGetAttribute(&out->cc_major, cudaDevAttrComputeCapabilityMajor, out->device);
+    if (err != cudaSuccess) return err;
+    err = cudaDeviceGetAttribute(&out->nsm, cudaDevAttrMultiProcessorCount, out->device);
+    return err;
+}
+
+}  // namespace
+
+extern "C" size_t inference_cuda_gemm_q_act_bytes(int k, int m) {
+    if (k < kKGrid || k > kKMax || (k % kKGrid) != 0 || m < 1 || m > kColsMax) {
+        return 0u;
+    }
+    return act_bytes_unchecked(k, m);
+}
+
+extern "C" size_t inference_cuda_gemm_q_fixup_bytes(int nsm) {
+    if (nsm <= 0) {
+        return 0u;
+    }
+    const size_t flags_bytes = gemm_q_ampere::align256(static_cast<size_t>(nsm) * 2u * sizeof(uint32_t));
+    const size_t partials_bytes = static_cast<size_t>(nsm) * 128u * 128u * sizeof(float);
+    return flags_bytes + partials_bytes;
+}
+
+extern "C" int inference_cuda_gemm_q_quantize(const inference_cuda_gemm_q_quantize_args *args,
+                                              void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!valid_quantize(args)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        Failure failure;
+        int device = 0;
+        failure.record(cudaGetDevice(&device), INFERENCE_CUDA_STAGE_LAUNCH);
+        if (failure.ok()) {
+            failure.record(
+                gemm_q_ampere::launch_quantize_q8_1(
+                    reinterpret_cast<const float *>(args->x), args->y,
+                    args->k, args->row_stride, args->m, device,
+                    static_cast<cudaStream_t>(stream)),
+                INFERENCE_CUDA_STAGE_LAUNCH);
+        }
+        report_stage(out_stage, failure.stage);
+        return static_cast<int>(failure.err);
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_args *args,
+                                           void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        const WeightSpec spec = (args != nullptr) ? weight_spec(args->type) : WeightSpec{0, 0};
+        if (!valid_dense(args, spec)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        Failure failure;
+        DeviceInfo dev;
+        failure.record(query_device_info(&dev), INFERENCE_CUDA_STAGE_LAUNCH);
+        if (failure.ok() && (dev.cc_major < 8 || dev.nsm <= 0)) {
+            failure.record(cudaErrorNotSupported, INFERENCE_CUDA_STAGE_LAUNCH);
+        }
+        if (failure.ok()) {
+            const size_t required = (args->type == INFERENCE_CUDA_TYPE_Q4_K)
+                ? gemm_q_ampere::q4k_required_fixup_bytes(args->n, args->k, args->m, dev.nsm)
+                : gemm_q_ampere::typed_required_fixup_bytes(args->n, args->k, args->m, dev.nsm);
+            if (args->fixup_bytes < required) {
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            }
+        }
+        if (failure.ok()) {
+            const size_t qs_bytes = static_cast<size_t>(args->k) * static_cast<size_t>(args->m);
+            const int8_t *x_qs = reinterpret_cast<const int8_t *>(args->y);
+            const float *x_ds = reinterpret_cast<const float *>(
+                reinterpret_cast<const uint8_t *>(args->y) + qs_bytes);
+            float *dst_base = reinterpret_cast<float *>(args->dst) + args->col_off;
+            const cudaStream_t s = static_cast<cudaStream_t>(stream);
+            cudaError_t err = cudaErrorInvalidValue;
+
+            switch (args->type) {
+            case INFERENCE_CUDA_TYPE_Q4_K:
+                err = gemm_q_ampere::launch_q4k_dense(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    args->n, args->k, args->m, args->ld, dev.nsm, dev.device, s);
+                break;
+            case INFERENCE_CUDA_TYPE_Q8_0:
+                err = gemm_q_ampere::launch_typed_dense<gemm_q_ampere::WeightType::Q8_0>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    nullptr, args->n, args->k, args->m, args->ld, dev.nsm, dev.device, s);
+                break;
+            case INFERENCE_CUDA_TYPE_Q5_0:
+                err = gemm_q_ampere::launch_typed_dense<gemm_q_ampere::WeightType::Q5_0>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    nullptr, args->n, args->k, args->m, args->ld, dev.nsm, dev.device, s);
+                break;
+            case INFERENCE_CUDA_TYPE_Q6_K:
+                err = gemm_q_ampere::launch_typed_dense<gemm_q_ampere::WeightType::Q6_K>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    nullptr, args->n, args->k, args->m, args->ld, dev.nsm, dev.device, s);
+                break;
+            case INFERENCE_CUDA_TYPE_NVFP4:
+                err = gemm_q_ampere::launch_typed_dense<gemm_q_ampere::WeightType::NVFP4>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    args->y_scale, args->n, args->k, args->m, args->ld, dev.nsm, dev.device, s);
+                break;
+            default:
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            }
+            failure.record(err, INFERENCE_CUDA_STAGE_LAUNCH);
+        }
+        report_stage(out_stage, failure.stage);
+        return static_cast<int>(failure.err);
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}

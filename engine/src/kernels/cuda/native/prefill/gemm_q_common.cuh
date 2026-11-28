@@ -1,0 +1,669 @@
+/*
+ * Shared Ampere INT8 Tensor Core Prefill Quantized GEMM backbone.
+ *
+ * Infrastructure shared by Q4_K, Q8_0, Q5_0, Q6_K, and NVFP4:
+ *   - Guarded sm_80+ PTX primitives: cp.async.cg (16B), ldmatrix.shared (x2, x4),
+ *     mma.m16n8k32.s8, mma.m16n8k16.s8, mma.m16n8k8.tf32,
+ *     st.release.gpu.global.u32 / ld.acquire.gpu.global.u32
+ *   - Universal Q8_1 activation quantizer (128-bit loads/stores, strided input,
+ *     full FP32 block scale and sum)
+ *   - Compile-time unrolled, bank-conflict-free activation async loaders
+ *   - Zero-LUT E2M1 nibble and UE4M3 scale decoders (no constant-bank tables)
+ *   - Stateless in-kernel 1-hop Stream-K epilogue and strided Split-K reduction
+ */
+#pragma once
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+namespace gemm_q_ampere {
+
+/* ============================================================================
+ * PTX Primitives (Ampere sm_80+; clean no-op stubs for pre-Ampere arch passes)
+ * ============================================================================ */
+
+__device__ __forceinline__ uint32_t smem_u32(const void *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+#else
+    (void)ptr;
+    return 0u;
+#endif
+}
+
+__device__ __forceinline__ void cp_async_cg_16(void *smem_ptr, const void *gmem_ptr, bool pred) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t dst = smem_u32(smem_ptr);
+    const int src_bytes = pred ? 16 : 0;
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+        :: "r"(dst), "l"(gmem_ptr), "r"(src_bytes)
+    );
+#else
+    (void)smem_ptr;
+    (void)gmem_ptr;
+    (void)pred;
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
+
+__device__ __forceinline__ void st_release_u32(uint32_t *ptr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.release.gpu.global.u32 [%0], %1;\n" :: "l"(ptr), "r"(val) : "memory");
+#else
+    (void)ptr;
+    (void)val;
+#endif
+}
+
+__device__ __forceinline__ uint32_t ld_acquire_u32(const uint32_t *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t val;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n" : "=r"(val) : "l"(ptr) : "memory");
+    return val;
+#else
+    (void)ptr;
+    return 0u;
+#endif
+}
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t &r0, uint32_t &r1,
+                                            uint32_t &r2, uint32_t &r3,
+                                            const void *smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t addr = smem_u32(smem_ptr);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(addr)
+    );
+#else
+    (void)smem_ptr;
+    r0 = r1 = r2 = r3 = 0u;
+#endif
+}
+
+__device__ __forceinline__ void ldmatrix_x2(uint32_t &r0, uint32_t &r1,
+                                            const void *smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t addr = smem_u32(smem_ptr);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1)
+        : "r"(addr)
+    );
+#else
+    (void)smem_ptr;
+    r0 = r1 = 0u;
+#endif
+}
+
+__device__ __forceinline__ void mma_m16n8k32_s8(
+        int &d0, int &d1, int &d2, int &d3,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "r"(0), "r"(0), "r"(0), "r"(0)
+    );
+#else
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+    d0 = d1 = d2 = d3 = 0;
+#endif
+}
+
+__device__ __forceinline__ void mma_m16n8k16_s8(
+        int &d0, int &d1, int &d2, int &d3,
+        uint32_t a0, uint32_t a1, uint32_t b0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(b0),
+          "r"(0), "r"(0), "r"(0), "r"(0)
+    );
+#else
+    (void)a0; (void)a1; (void)b0;
+    d0 = d1 = d2 = d3 = 0;
+#endif
+}
+
+__device__ __forceinline__ uint32_t f32_to_tf32(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+#else
+    (void)x;
+    return 0u;
+#endif
+}
+
+__device__ __forceinline__ void mma_m16n8k8_tf32_acc(
+        float &d0, float &d1, float &d2, float &d3,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1)
+    );
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
+__device__ __forceinline__ uint32_t load_u32_b2(const void *ptr) {
+    const uint16_t *p = reinterpret_cast<const uint16_t *>(ptr);
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16);
+}
+
+__device__ __forceinline__ float load_half_b2(const void *ptr) {
+    __half h;
+    *reinterpret_cast<uint16_t *>(&h) = *reinterpret_cast<const uint16_t *>(ptr);
+    return __half2float(h);
+}
+
+/* Zero-LUT E2M1 nibble decoder: 4 nibbles in low-4 bits of each byte -> 4 exact signed int8 (2x E2M1). */
+__device__ __forceinline__ uint32_t e2m1_nibbles_to_s8x4(uint32_t nib) {
+    const uint32_t m = nib & 0x07070707u;
+    const uint32_t sel = (m & 0x7u)
+                       | ((m >> 4) & 0x70u)
+                       | ((m >> 8) & 0x700u)
+                       | ((m >> 12) & 0x7000u);
+    const uint32_t mag = __byte_perm(0x03020100u, 0x0C080604u, sel);
+    const uint32_t sgn = (nib & 0x08080808u) >> 3;
+    const uint32_t mask = sgn * 0xFFu;
+    return __vadd4(mag ^ mask, sgn);
+}
+
+/* Exact branchless UE4M3 -> FP32 * 0.5f (cancels the 2x factor in e2m1_nibbles_to_s8x4). */
+__device__ __forceinline__ float ue4m3_to_fp32_half(uint8_t x) {
+    const bool valid = (x != 0u) && ((x & 0x7Fu) != 0x7Fu);
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const uint32_t man = x & 0x7u;
+    const float normal = __uint_as_float(((exp + 119u) << 23) | (man << 20));
+    const float subn   = static_cast<float>(man) * (1.0f / 1024.0f);
+    return valid ? ((exp == 0u) ? subn : normal) : 0.0f;
+}
+
+/* ============================================================================
+ * Host Helpers (per-device function attributes, sizing, alignment)
+ * ============================================================================ */
+
+__host__ __device__ __forceinline__ int pad16(int v) {
+    return (v + 15) & ~15;
+}
+
+__host__ __device__ __forceinline__ size_t align256(size_t v) {
+    return (v + 255u) & ~static_cast<size_t>(255u);
+}
+
+/* Sets carveout and opt-in dynamic shared memory once per device for KernelFn. */
+template <typename KernelFn>
+inline cudaError_t ensure_kernel_attrs(KernelFn kernel, size_t smem_bytes, int device,
+                                       std::atomic<uint64_t> &done_mask) {
+    const bool trackable = (device >= 0 && device < 64);
+    const uint64_t bit = trackable ? (1ULL << static_cast<unsigned>(device)) : 0ULL;
+    if (trackable && (done_mask.load(std::memory_order_acquire) & bit) != 0ULL) {
+        return cudaSuccess;
+    }
+    cudaError_t err = cudaFuncSetAttribute(
+        kernel,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    if (smem_bytes > 48u * 1024u) {
+        err = cudaFuncSetAttribute(
+            kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(smem_bytes));
+        if (err != cudaSuccess) {
+            return err;
+        }
+    }
+    if (trackable) {
+        done_mask.fetch_or(bit, std::memory_order_release);
+    }
+    return cudaSuccess;
+}
+
+/* ============================================================================
+ * Universal Q8_1 Activation Quantizer (128-bit LDG.128 + STG.128)
+ * ============================================================================ */
+
+__global__ void quantize_q8_1_kernel(
+        const float * __restrict__ x,
+        int8_t * __restrict__ x_qs,
+        float * __restrict__ x_ds,
+        int k, int row_stride, int m, int m_pad) {
+    const int col = static_cast<int>(blockIdx.x);
+    const int k_base = static_cast<int>(blockIdx.y) * 512 + static_cast<int>(threadIdx.x) * 4;
+    if (k_base >= k) return;
+
+    const int k128 = k_base >> 7;
+    const int in128 = k_base & 127;
+
+    if (col >= m) {
+        if ((threadIdx.x & 7u) == 0u) {
+            const int g = in128 >> 5;
+            const size_t ds_base = static_cast<size_t>(k128) * 8u * static_cast<size_t>(m_pad);
+            x_ds[ds_base + static_cast<size_t>(g) * static_cast<size_t>(m_pad) + col] = 0.0f;
+            x_ds[ds_base + static_cast<size_t>(4 + g) * static_cast<size_t>(m_pad) + col] = 0.0f;
+        }
+        return;
+    }
+
+    const float4 v = *reinterpret_cast<const float4 *>(
+        x + static_cast<size_t>(col) * static_cast<size_t>(row_stride) + k_base);
+
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    float sum  = (v.x + v.y) + (v.z + v.w);
+
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 8));
+        sum += __shfl_xor_sync(0xffffffffu, sum, off, 8);
+    }
+
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? __fdividef(127.0f, amax) : 0.0f;
+
+    char4 q;
+    q.x = static_cast<int8_t>(__float2int_rn(v.x * inv_d));
+    q.y = static_cast<int8_t>(__float2int_rn(v.y * inv_d));
+    q.z = static_cast<int8_t>(__float2int_rn(v.z * inv_d));
+    q.w = static_cast<int8_t>(__float2int_rn(v.w * inv_d));
+
+    const uint32_t q_u32 = *reinterpret_cast<const uint32_t *>(&q);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int grp4 = lane & ~3;
+    const uint32_t w0 = __shfl_sync(0xffffffffu, q_u32, grp4 + 0);
+    const uint32_t w1 = __shfl_sync(0xffffffffu, q_u32, grp4 + 1);
+    const uint32_t w2 = __shfl_sync(0xffffffffu, q_u32, grp4 + 2);
+    const uint32_t w3 = __shfl_sync(0xffffffffu, q_u32, grp4 + 3);
+
+    const size_t blk_idx = static_cast<size_t>(k128) * static_cast<size_t>(m) + col;
+    if ((lane & 3) == 0) {
+        *reinterpret_cast<uint4 *>(x_qs + blk_idx * 128u + in128) = make_uint4(w0, w1, w2, w3);
+    }
+    if ((lane & 7) == 0) {
+        const int g = in128 >> 5;
+        const size_t ds_base = static_cast<size_t>(k128) * 8u * static_cast<size_t>(m_pad);
+        x_ds[ds_base + static_cast<size_t>(g) * static_cast<size_t>(m_pad) + col] = d;
+        x_ds[ds_base + static_cast<size_t>(4 + g) * static_cast<size_t>(m_pad) + col] = sum;
+    }
+}
+
+inline cudaError_t launch_quantize_q8_1(const float *x, void *y, int k, int row_stride, int m,
+                                        int device, cudaStream_t stream) {
+    static std::atomic<uint64_t> done_mask{0ULL};
+    cudaError_t err = ensure_kernel_attrs(quantize_q8_1_kernel, 0u, device, done_mask);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    const int m_pad = pad16(m);
+    const size_t qs_bytes = static_cast<size_t>(k) * static_cast<size_t>(m);
+    int8_t *x_qs = reinterpret_cast<int8_t *>(y);
+    float *x_ds = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(y) + qs_bytes);
+    const dim3 grid(static_cast<unsigned>(m_pad), static_cast<unsigned>((k + 511) / 512), 1u);
+    const dim3 block(128u, 1u, 1u);
+    quantize_q8_1_kernel<<<grid, block, 0, stream>>>(x, x_qs, x_ds, k, row_stride, m, m_pad);
+    return cudaGetLastError();
+}
+
+/* ============================================================================
+ * Shared Activation Async Loaders
+ * ============================================================================ */
+
+template <int BN, bool LOAD_SUM>
+__device__ __forceinline__ void issue_x_k128(
+        uint8_t *dst_xq, float *dst_xd, float *dst_xs,
+        const int8_t * __restrict__ x_qs,
+        const float * __restrict__ x_ds,
+        int k128, int tile_n, int m, int m_pad, int tx) {
+    constexpr int TOTAL_XQ_Q = BN * 8;
+    constexpr int XQ_STEPS   = (TOTAL_XQ_Q + 255) / 256;
+    constexpr int Q_PER_ROW  = BN / 4;
+    constexpr int TOTAL_DS_Q = 4 * Q_PER_ROW;
+    constexpr int DS_STEPS   = (TOTAL_DS_Q + 255) / 256;
+    constexpr int XD_STRIDE  = BN;
+    constexpr int XS_STRIDE  = BN + 8;
+
+    const size_t base_blk = static_cast<size_t>(k128) * static_cast<size_t>(m);
+    const size_t ds_base  = static_cast<size_t>(k128) * 8u * static_cast<size_t>(m_pad);
+
+    #pragma unroll
+    for (int s = 0; s < XQ_STEPS; ++s) {
+        const int idx = s * 256 + tx;
+        if (TOTAL_XQ_Q % 256 == 0 || idx < TOTAL_XQ_Q) {
+            const int c = idx >> 3;
+            const int ch = idx & 7;
+            const int gcol = tile_n + c;
+            const bool valid = gcol < m;
+            const int swiz_ch = ch ^ (c & 7);
+            const void *src = valid
+                ? static_cast<const void *>(x_qs + (base_blk + gcol) * 128u + ch * 16)
+                : static_cast<const void *>(x_qs);
+            cp_async_cg_16(dst_xq + c * 128 + swiz_ch * 16, src, valid);
+        }
+    }
+
+    #pragma unroll
+    for (int s = 0; s < DS_STEPS; ++s) {
+        const int idx = s * 256 + tx;
+        if (TOTAL_DS_Q % 256 == 0 || idx < TOTAL_DS_Q) {
+            const int g = idx / Q_PER_ROW;
+            const int q = idx - g * Q_PER_ROW;
+            const int c = q * 4;
+            const int gcol = tile_n + c;
+            const bool valid = gcol < m;
+            const void *src_d = valid
+                ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(g) * m_pad + gcol)
+                : static_cast<const void *>(x_ds);
+            cp_async_cg_16(dst_xd + g * XD_STRIDE + c, src_d, valid);
+            if constexpr (LOAD_SUM) {
+                const void *src_s = valid
+                    ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(4 + g) * m_pad + gcol)
+                    : static_cast<const void *>(x_ds);
+                cp_async_cg_16(dst_xs + g * XS_STRIDE + c, src_s, valid);
+            }
+        }
+    }
+}
+
+template <int BN>
+__device__ __forceinline__ void issue_x_k64(
+        uint8_t *dst_xq, float *dst_xd,
+        const int8_t * __restrict__ x_qs,
+        const float * __restrict__ x_ds,
+        int k64, int tile_n, int m, int m_pad, int tx) {
+    constexpr int TOTAL_XQ_Q = BN * 4;
+    constexpr int XQ_STEPS   = (TOTAL_XQ_Q + 255) / 256;
+    constexpr int Q_PER_ROW  = BN / 4;
+    constexpr int TOTAL_DS_Q = 2 * Q_PER_ROW;
+    constexpr int DS_STEPS   = (TOTAL_DS_Q + 255) / 256;
+
+    const int k128   = k64 >> 1;
+    const int half64 = k64 & 1;
+    const size_t base_blk = static_cast<size_t>(k128) * static_cast<size_t>(m);
+    const size_t ds_base  = static_cast<size_t>(k128) * 8u * static_cast<size_t>(m_pad);
+
+    #pragma unroll
+    for (int s = 0; s < XQ_STEPS; ++s) {
+        const int idx = s * 256 + tx;
+        if (TOTAL_XQ_Q % 256 == 0 || idx < TOTAL_XQ_Q) {
+            const int c = idx >> 2;
+            const int ch = idx & 3;
+            const int gcol = tile_n + c;
+            const bool valid = gcol < m;
+            const int swiz_ch = ch ^ ((c >> 1) & 3);
+            const void *src = valid
+                ? static_cast<const void *>(x_qs + (base_blk + gcol) * 128u + (half64 * 4 + ch) * 16)
+                : static_cast<const void *>(x_qs);
+            cp_async_cg_16(dst_xq + c * 64 + swiz_ch * 16, src, valid);
+        }
+    }
+
+    #pragma unroll
+    for (int s = 0; s < DS_STEPS; ++s) {
+        const int idx = s * 256 + tx;
+        if (TOTAL_DS_Q % 256 == 0 || idx < TOTAL_DS_Q) {
+            const int g = idx / Q_PER_ROW;
+            const int q = idx - g * Q_PER_ROW;
+            const int c = q * 4;
+            const int gcol = tile_n + c;
+            const bool valid = gcol < m;
+            const void *src_d = valid
+                ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(half64 * 2 + g) * m_pad + gcol)
+                : static_cast<const void *>(x_ds);
+            cp_async_cg_16(dst_xd + g * BN + c, src_d, valid);
+        }
+    }
+}
+
+/* ============================================================================
+ * Stateless In-Kernel Lock-Free 1-Hop Stream-K Synchronization & Epilogue
+ * ============================================================================ */
+
+__host__ __device__ __forceinline__ uint32_t sk_iter_at(int b, uint32_t q, uint32_t r) {
+    const uint32_t ub = static_cast<uint32_t>(b);
+    return ub * q + (ub < r ? ub : r);
+}
+
+enum class EpiMode : int {
+    DirectDst = 0,
+    WriteFixup = 1,
+    ReduceAndDst = 2,
+};
+
+template <int BM, int BN, int M_TILES, int N_TILES, bool TRAILING_SYNC, bool HAS_Y_SCALE = false>
+__device__ __forceinline__ void store_epilogue(
+        uint8_t *smem,
+        const float acc[M_TILES][N_TILES][4],
+        float * __restrict__ dst,
+        float * __restrict__ fixup_buf,
+        uint32_t * __restrict__ sk_flags,
+        uint32_t sk_epoch,
+        int pred_lo, int pred_hi,
+        EpiMode epi_mode,
+        const float * __restrict__ y_scale,
+        int warp_m, int warp_n, int group_id, int tid, int tx,
+        int tile_m, int tile_n, int rows, int m, int ld) {
+    __syncthreads();
+    float *s_out = reinterpret_cast<float *>(smem);
+
+    #pragma unroll
+    for (int mi = 0; mi < M_TILES; ++mi) {
+        const int r0 = warp_m + mi * 16 + group_id;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int ni = 0; ni < N_TILES; ++ni) {
+            const int c0 = warp_n + ni * 8 + tid * 2;
+            s_out[(c0 + 0) * BM + r0] = acc[mi][ni][0];
+            s_out[(c0 + 1) * BM + r0] = acc[mi][ni][1];
+            s_out[(c0 + 0) * BM + r1] = acc[mi][ni][2];
+            s_out[(c0 + 1) * BM + r1] = acc[mi][ni][3];
+        }
+    }
+    __syncthreads();
+
+    constexpr int TOTAL_F4 = (BM * BN) / 4;
+    constexpr int F4_STEPS = (TOTAL_F4 + 255) / 256;
+
+    if (epi_mode == EpiMode::WriteFixup) {
+        float *my_fixup = fixup_buf + static_cast<size_t>(blockIdx.x) * (BM * BN);
+        #pragma unroll
+        for (int s = 0; s < F4_STEPS; ++s) {
+            const int idx = s * 256 + tx;
+            if (TOTAL_F4 % 256 == 0 || idx < TOTAL_F4) {
+                *reinterpret_cast<float4 *>(my_fixup + idx * 4) =
+                    *reinterpret_cast<const float4 *>(s_out + idx * 4);
+            }
+        }
+        __syncthreads();
+        if (tx == 0) {
+            st_release_u32(sk_flags + blockIdx.x, sk_epoch);
+        }
+        if constexpr (TRAILING_SYNC) {
+            __syncthreads();
+        }
+        return;
+    }
+
+    if (epi_mode == EpiMode::ReduceAndDst) {
+        if (tx == 0) {
+            for (int p = pred_lo; p <= pred_hi; ++p) {
+                while (ld_acquire_u32(sk_flags + p) != sk_epoch) {}
+            }
+        }
+        __syncthreads();
+        for (int p = pred_lo; p <= pred_hi; ++p) {
+            const float *p_buf = fixup_buf + static_cast<size_t>(p) * (BM * BN);
+            #pragma unroll
+            for (int s = 0; s < F4_STEPS; ++s) {
+                const int idx = s * 256 + tx;
+                if (TOTAL_F4 % 256 == 0 || idx < TOTAL_F4) {
+                    float4 cur = *reinterpret_cast<const float4 *>(s_out + idx * 4);
+                    const float4 pv = *reinterpret_cast<const float4 *>(p_buf + idx * 4);
+                    cur.x += pv.x; cur.y += pv.y; cur.z += pv.z; cur.w += pv.w;
+                    *reinterpret_cast<float4 *>(s_out + idx * 4) = cur;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const bool dst_vec4_ok =
+        ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) && ((ld & 3) == 0);
+    #pragma unroll
+    for (int s = 0; s < F4_STEPS; ++s) {
+        const int idx = s * 256 + tx;
+        if (TOTAL_F4 % 256 == 0 || idx < TOTAL_F4) {
+            const int col_in = idx / (BM / 4);
+            const int row_in = (idx % (BM / 4)) * 4;
+            const int gcol = tile_n + col_in;
+            const int grow = tile_m + row_in;
+            if (gcol < m) {
+                float ys = 1.0f;
+                if constexpr (HAS_Y_SCALE) {
+                    if (y_scale != nullptr) {
+                        ys = y_scale[gcol];
+                    }
+                }
+                const size_t dst_off = static_cast<size_t>(gcol) * static_cast<size_t>(ld) + grow;
+                if (dst_vec4_ok && grow + 3 < rows) {
+                    float4 v = *reinterpret_cast<const float4 *>(s_out + col_in * BM + row_in);
+                    if constexpr (HAS_Y_SCALE) {
+                        if (y_scale != nullptr) {
+                            v.x *= ys; v.y *= ys; v.z *= ys; v.w *= ys;
+                        }
+                    }
+                    *reinterpret_cast<float4 *>(dst + dst_off) = v;
+                } else {
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        if (grow + t < rows) {
+                            float val = s_out[col_in * BM + row_in + t];
+                            if constexpr (HAS_Y_SCALE) {
+                                if (y_scale != nullptr) val *= ys;
+                            }
+                            dst[dst_off + t] = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if constexpr (TRAILING_SYNC) {
+        __syncthreads();
+    }
+}
+
+/* ============================================================================
+ * Shared Split-K Reduction Kernel (supports arbitrary ld and optional y_scale)
+ * ============================================================================ */
+
+__global__ void splitk_reduce_kernel(
+        const float * __restrict__ partials,
+        float * __restrict__ dst,
+        const float * __restrict__ y_scale,
+        int rows, int m, int ld, int split_k) {
+    const int total = rows * m;
+    const bool fast_vec4 = (y_scale == nullptr) && (ld == rows) &&
+                           ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) &&
+                           ((total & 3) == 0);
+    if (fast_vec4) {
+        const int idx4 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        const int off = idx4 * 4;
+        if (off >= total) return;
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int s = 0; s < split_k; ++s) {
+            const float4 v = *reinterpret_cast<const float4 *>(
+                partials + static_cast<size_t>(s) * static_cast<size_t>(total) + off);
+            acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+        }
+        *reinterpret_cast<float4 *>(dst + off) = acc;
+    } else {
+        for (int off = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+             off < total;
+             off += static_cast<int>(gridDim.x * blockDim.x)) {
+            const int col = off / rows;
+            const int row = off - col * rows;
+            float acc = 0.0f;
+            for (int s = 0; s < split_k; ++s) {
+                acc += partials[static_cast<size_t>(s) * static_cast<size_t>(total) + off];
+            }
+            if (y_scale != nullptr) {
+                acc *= y_scale[col];
+            }
+            dst[static_cast<size_t>(col) * static_cast<size_t>(ld) + row] = acc;
+        }
+    }
+}
+
+inline int choose_split_k(int ntiles, int n_k_steps, int nsm, int max_split) {
+    if (ntiles >= nsm) return 1;
+    int best_s = 1;
+    for (int s = 2; s <= max_split; ++s) {
+        if (n_k_steps < s * 2) break;
+        if (ntiles * best_s < nsm) {
+            best_s = s;
+        }
+    }
+    return best_s;
+}
+
+inline cudaError_t launch_splitk_reduce(const float *scratch, float *dst, const float *y_scale,
+                                        int rows, int m, int ld, int split_k, int device,
+                                        cudaStream_t stream) {
+    static std::atomic<uint64_t> done_mask{0ULL};
+    cudaError_t err = ensure_kernel_attrs(splitk_reduce_kernel, 0u, device, done_mask);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    const int total = rows * m;
+    const bool fast_vec4 = (y_scale == nullptr) && (ld == rows) &&
+                           ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) &&
+                           ((total & 3) == 0);
+    if (fast_vec4) {
+        const int n4 = total / 4;
+        splitk_reduce_kernel<<<static_cast<unsigned>((n4 + 255) / 256), 256u, 0, stream>>>(
+            scratch, dst, nullptr, rows, m, ld, split_k);
+    } else {
+        const int blocks = (total + 255) / 256;
+        const unsigned grid_x = static_cast<unsigned>(blocks < 4096 ? blocks : 4096);
+        splitk_reduce_kernel<<<grid_x, 256u, 0, stream>>>(
+            scratch, dst, y_scale, rows, m, ld, split_k);
+    }
+    return cudaGetLastError();
+}
+
+}  // namespace gemm_q_ampere
