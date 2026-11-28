@@ -25,7 +25,9 @@
 //! [`cert_head`] adds lossless certified quantized greedy screening over vocabulary rows.
 //! [`replay`] records one-row or budgeted multi-layout steps and replays them under a session
 //! VRAM limit with generation-based invalidation. [`async_pipe`] tracks a bounded two-round
-//! in-flight decode pipeline with overshoot correction and deferred resource release. [`tail`]
+//! in-flight decode pipeline with overshoot correction and deferred resource release. [`verify`]
+//! wires shared multi-row speculative verification, recurrent rollback, certified greedy draws,
+//! and multi-round coordination over any step backend. [`tail`]
 //! is the token tail of a decode step: the embedding gather before it and the pick after it, on
 //! the device.
 //!
@@ -147,6 +149,11 @@ pub(crate) mod state;
 pub(crate) mod stepper;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod tail;
+#[allow(
+    dead_code,
+    reason = "shared speculative verify adapter adopted incrementally by device families"
+)]
+pub(crate) mod verify;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")

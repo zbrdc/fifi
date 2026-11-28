@@ -26,8 +26,19 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use crate::EngError;
+use crate::family::expert_bank::doorbell::HostSyncGuard;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceStream, GraphExec, is_capture_refusal};
+
+/// Executes `body` inside a [`HostSyncGuard`] no-sync scope so any accidental blocking host
+/// synchronization during graph capture fails closed immediately and unwinds the scope cleanly
+/// on normal return, error, or panic.
+pub(crate) fn run_capture_guarded<T>(
+    body: impl FnOnce() -> Result<T, EngError>,
+) -> Result<T, EngError> {
+    let _guard = HostSyncGuard::enter();
+    body()
+}
 
 /// Default VRAM price assigned to each captured graph node (10 KiB per node).
 pub(crate) const DEFAULT_BYTES_PER_NODE: usize = 10 * 1024;
@@ -259,7 +270,7 @@ impl<T: Copy> Replay<T> {
                     pins: &[],
                     holds: vec![ctx.workspace_hold()?],
                 };
-                match ctx.capture(stream, plan, &mut body) {
+                match ctx.capture(stream, plan, || run_capture_guarded(&mut body)) {
                     Ok((graph, left)) => {
                         graph.launch(stream)?;
                         self.state = State::Recorded(graph);
@@ -397,7 +408,7 @@ impl<K: Eq + Hash + Copy, T: Copy> ReplayTable<K, T> {
                     pins: &[],
                     holds: vec![ctx.workspace_hold()?],
                 };
-                match ctx.capture(stream, plan, &mut body) {
+                match ctx.capture(stream, plan, || run_capture_guarded(&mut body)) {
                     Ok((graph, left)) => {
                         let nodes = graph.nodes();
                         match self.policy.admit(key, nodes) {
@@ -567,5 +578,66 @@ mod tests {
             }
         );
         assert_eq!(policy.len(), 1);
+    }
+
+    #[test]
+    fn capture_guard_blocks_host_sync_and_unwinds_cleanly_on_error_and_panic() {
+        use crate::family::expert_bank::doorbell::check_host_sync;
+
+        assert_eq!(HostSyncGuard::depth(), 0);
+        assert!(check_host_sync("cuda.stream.before").is_ok());
+
+        // Inside the capture guard, blocking host sync fails closed and nesting unwinds cleanly.
+        let value = run_capture_guarded(|| {
+            assert!(HostSyncGuard::is_active());
+            assert_eq!(HostSyncGuard::depth(), 1);
+            let denied = check_host_sync("cuda.stream.sync").unwrap_err();
+            assert!(matches!(
+                denied,
+                EngError::Backend {
+                    operation: "cuda.stream.sync",
+                    ..
+                }
+            ));
+            let nested = run_capture_guarded(|| {
+                assert_eq!(HostSyncGuard::depth(), 2);
+                assert!(check_host_sync("cuda.stream.nested_sync").is_err());
+                Ok(7usize)
+            })?;
+            assert_eq!(HostSyncGuard::depth(), 1);
+            Ok(nested + 1)
+        })
+        .unwrap();
+        assert_eq!(value, 8);
+        assert_eq!(HostSyncGuard::depth(), 0);
+        assert!(check_host_sync("cuda.stream.after_ok").is_ok());
+
+        // Returning Err unwinds the guard cleanly.
+        let err = run_capture_guarded::<()>(|| {
+            assert_eq!(HostSyncGuard::depth(), 1);
+            check_host_sync("cuda.stream.err_sync")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            EngError::Backend {
+                operation: "cuda.stream.err_sync",
+                ..
+            }
+        ));
+        assert_eq!(HostSyncGuard::depth(), 0);
+        assert!(check_host_sync("cuda.stream.after_err").is_ok());
+
+        // Panicking inside the guarded closure still drops the RAII guard and restores depth to 0.
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = run_capture_guarded::<()>(|| {
+                assert_eq!(HostSyncGuard::depth(), 1);
+                panic!("simulated capture body panic");
+            });
+        });
+        assert!(panicked.is_err());
+        assert_eq!(HostSyncGuard::depth(), 0);
+        assert!(check_host_sync("cuda.stream.after_panic").is_ok());
     }
 }

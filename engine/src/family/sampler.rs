@@ -776,7 +776,10 @@ impl Sampler {
     /// the candidates, so an armed sampler draws on the host.
     #[cfg_attr(
         not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        expect(dead_code, reason = "used by the CUDA device samplers")
+        allow(
+            dead_code,
+            reason = "used by the CUDA device samplers and shared step verify adapter"
+        )
     )]
     pub(crate) fn capture_armed(&self) -> bool {
         self.capture.is_some()

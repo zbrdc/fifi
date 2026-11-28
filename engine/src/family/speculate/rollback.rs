@@ -352,6 +352,16 @@ impl SwaRingSpec {
         debug_assert!(ring_capacity >= self.min_ring_capacity());
         abs_pos % ring_capacity
     }
+
+    /// Whether a speculative verify window of `rows` (`1 + drafts`) fits within this ring's
+    /// rollback slack without overwriting the preserved sliding-window tail.
+    ///
+    /// A verify window commits at least one row (the pending token) and discards at most
+    /// `rows - 1` draft rows, so `rows` is admitted when `window > 0`, `rows >= 1`, and
+    /// `rows - 1 <= slack`.
+    pub(crate) fn allows_verify_window(&self, rows: usize) -> bool {
+        self.window > 0 && rows > 0 && rows - 1 <= self.slack
+    }
 }
 
 #[cfg(test)]
@@ -545,5 +555,9 @@ mod tests {
         assert_eq!(spec.prefix_hit_cap(136), 0);
         assert_eq!(spec.prefix_hit_cap(200), 64);
         assert_eq!(spec.ring_slot(136, 200), 64);
+        assert!(!spec.allows_verify_window(0));
+        assert!(spec.allows_verify_window(1));
+        assert!(spec.allows_verify_window(9));
+        assert!(!spec.allows_verify_window(10));
     }
 }
