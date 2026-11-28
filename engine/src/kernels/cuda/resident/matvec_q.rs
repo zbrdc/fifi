@@ -291,7 +291,7 @@ impl CudaContext {
         call: MatvecCall<'_>,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
-        if call.ncols > 8 {
+        if !(1..=8).contains(&call.ncols) {
             return Err(EngError::BadRequest(format!(
                 "the CUDA matvec takes 1 to 8 columns, got {}",
                 call.ncols

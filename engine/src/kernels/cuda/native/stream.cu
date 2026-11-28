@@ -278,7 +278,9 @@ extern "C" int inference_cuda_event_record_create(void *stream, void **out_event
             err = cudaEventRecord(event, (cudaStream_t)stream);
         }
         if (err != cudaSuccess) {
-            (void)cudaEventDestroy(event);
+            if (event != NULL) {
+                (void)cudaEventDestroy(event);
+            }
             report_stage(out_stage, INFERENCE_CUDA_STAGE_LAUNCH);
             return (int)err;
         }
