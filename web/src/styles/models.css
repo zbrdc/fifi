@@ -4,8 +4,7 @@
   background: var(--fifi-page-bg);
 }
 
-#view-models[hidden],
-.app:has(#view-models:not([hidden])) :is(#model-picker, #new-chat, #chat-list-head, .chat-search, #chat-list) {
+#view-models[hidden] {
   display: none;
 }
 

@@ -157,7 +157,7 @@ export class AboutView {
     keyRow.append(input, show, save, forget);
     const keyNote = document.createElement("p");
     keyNote.className = "sub";
-    keyNote.textContent = "Stored in localStorage, readable by any script on this origin. Use Forget when done.";
+    keyNote.textContent = "Kept in memory for this page only. Cleared on reload or when you select Forget.";
 
     const themeLabel = document.createElement("label");
     themeLabel.className = "field-label";

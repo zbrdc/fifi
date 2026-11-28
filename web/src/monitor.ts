@@ -484,7 +484,19 @@ export class MonitorView {
       const atEnd = oldTail.scrollTop + oldTail.clientHeight >= oldTail.scrollHeight - 4;
       this.logOffset = atEnd ? null : oldTail.scrollTop;
     }
+    const openDetails = new Set(
+      Array.from(this.scroll.querySelectorAll<HTMLDetailsElement>("details[data-key][open]"), (d) => d.dataset.key)
+    );
+    const tableScrolls = Array.from(this.scroll.querySelectorAll<HTMLElement>(".req-table-wrap"), (w) => w.scrollLeft);
     this.scroll.replaceChildren(column);
+    for (const details of Array.from(column.querySelectorAll<HTMLDetailsElement>("details[data-key]"))) {
+      details.open = openDetails.has(details.dataset.key);
+    }
+    const newTables = Array.from(column.querySelectorAll<HTMLElement>(".req-table-wrap"));
+    newTables.forEach((wrap, idx) => {
+      const left = tableScrolls[idx];
+      if (left !== undefined && left > 0) wrap.scrollLeft = left;
+    });
     const tail = column.querySelector<HTMLElement>(".log-tail");
     if (tail) {
       tail.scrollTop = this.logOffset ?? tail.scrollHeight;
@@ -1143,6 +1155,7 @@ export class MonitorView {
       if (systemEngine !== null && systemEngine.settings.length > 0) {
         const details = document.createElement("details");
         details.className = "cache-facts engine-settings";
+        details.dataset.key = "settings-" + engine.id;
         const summary = document.createElement("summary");
         summary.textContent = "settings";
         details.append(summary);

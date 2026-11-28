@@ -142,7 +142,7 @@ function main(): void {
       onNotice: (text) => showNotice(text),
       onAnnounce: (text) => announce(text),
       onShowTrace: (message) => {
-        new TraceView(el<HTMLElement>("view-trace"), message);
+        new TraceView(el<HTMLElement>("view-trace"), message, () => showView("chat"));
         showView("trace");
       },
     }
@@ -326,7 +326,7 @@ function main(): void {
         });
         closeSidebar();
       });
-      open.addEventListener("dblclick", () => {
+      const startRename = (): void => {
         const editor = document.createElement("input");
         editor.type = "text";
         editor.className = "chat-rename";
@@ -335,7 +335,10 @@ function main(): void {
         open.replaceWith(editor);
         editor.focus();
         editor.select();
+        let done = false;
         const commit = (save: boolean): void => {
+          if (done) return;
+          done = true;
           if (save && editor.value.trim() !== "") {
             record.title = editor.value.trim();
             void putChat(record).catch(() => showNotice("Could not rename this chat."));
@@ -347,18 +350,30 @@ function main(): void {
           if (ev.key === "Escape") commit(false);
         });
         editor.addEventListener("blur", () => commit(true));
-      });
+      };
+      open.addEventListener("dblclick", startRename);
+      const rename = document.createElement("button");
+      rename.type = "button";
+      rename.className = "chat-action";
+      rename.title = "Rename chat";
+      rename.setAttribute("aria-label", "Rename chat: " + record.title);
+      rename.innerHTML =
+        '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M4 20h4l10-10-4-4L4 16v4zM13 7l4 4" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/></svg>';
+      rename.addEventListener("click", startRename);
       const exp = document.createElement("button");
       exp.type = "button";
-      exp.className = "chat-delete";
+      exp.className = "chat-action";
+      exp.title = "Export chat as markdown";
       exp.setAttribute("aria-label", "Export chat: " + record.title);
-      exp.textContent = "Export";
+      exp.innerHTML =
+        '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>';
       exp.addEventListener("click", () => {
         downloadText("chat.md", chatMarkdown(record), "text/markdown");
       });
       const del = document.createElement("button");
       del.type = "button";
       del.className = "chat-delete";
+      del.title = "Delete chat";
       del.setAttribute("aria-label", "Delete chat: " + record.title);
       del.textContent = "\u2715";
       del.addEventListener("click", async () => {
@@ -378,7 +393,7 @@ function main(): void {
         if (chat.currentChatId() === record.id) chat.newChat();
         await renderChatList();
       });
-      item.append(open, exp, del);
+      item.append(open, rename, exp, del);
       chatList.append(item);
     }
   }

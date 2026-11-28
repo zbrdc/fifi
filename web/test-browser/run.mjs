@@ -48,7 +48,8 @@ const stub = (url) => {
       cpu_threads: 8, mem_total_bytes: 8589934592, mem_available_bytes: 4294967296,
       cpu_times: [sample * 25, 0, 0, sample * 75],
       proc_io: { read_bytes: sample * 10000, write_bytes: 0 },
-    }, engines: [{ id: "e1", model: "fake", state: "ready", queued: 1, context_limit: 4096, settings: [],
+    }, engines: [{ id: "e1", model: "fake", state: "ready", queued: 1, context_limit: 4096,
+      settings: [{ key: "kv_dtype", value: "q8", origin: "config_file" }],
       expert_placement: { mode: "disk_streamed", vram_bytes: 1024, ram_bytes: 0,
         disk_bytes: 8 * 1024 ** 3, slots_per_layer: 8 } }] } };
   }
@@ -206,6 +207,8 @@ try {
     return tail.scrollTop + tail.clientHeight >= tail.scrollHeight - 4;
   })()`));
   const eventCount = await evaluate(`(() => {
+    const details = document.querySelector("details.engine-settings");
+    if (details) details.open = true;
     const tail = document.querySelector(".log-tail");
     tail.scrollTop = 40;
     tail.focus({ preventScroll: true });
@@ -217,6 +220,9 @@ try {
     const tail = document.querySelector(".log-tail");
     return tail.scrollTop === 40 && document.activeElement === tail;
   })()`));
+  check("monitor preserves expanded engine settings across refresh", await evaluate(
+    "document.querySelector('details.engine-settings')?.open === true"
+  ));
   check("host CPU and process disk rates render after the next sample", await evaluate(`(() => {
     const hero = document.querySelector(".monitor-hero").textContent;
     return hero.includes("25%Host CPU") && hero.includes("↓ ") && hero.includes("/s · ↑ 0 B/sProcess disk");

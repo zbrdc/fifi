@@ -52,7 +52,8 @@ function div(cls: string): HTMLElement {
 export class TraceView {
   constructor(
     private readonly section: HTMLElement,
-    private readonly message: UiMessage
+    private readonly message: UiMessage,
+    private readonly onBack?: () => void
   ) {
     this.render();
   }
@@ -72,10 +73,7 @@ export class TraceView {
           : "Could not load the trace: " + (err instanceof ApiError ? describeError(err) : String(err));
       return;
     }
-    column.textContent = "";
-    const head = document.createElement("h2");
-    head.textContent = "Token trace";
-    column.prepend(head);
+    loading.remove();
     column.append(this.factCard(packet), this.positionsCard(packet));
   }
 
@@ -87,6 +85,14 @@ export class TraceView {
     const h2 = document.createElement("h2");
     h2.textContent = title;
     head.append(h2);
+    if (this.onBack !== undefined) {
+      const back = document.createElement("button");
+      back.type = "button";
+      back.className = "btn";
+      back.textContent = "\u2190 Back to chat";
+      back.addEventListener("click", () => this.onBack?.());
+      head.append(back);
+    }
     column.append(head);
     scroll.append(column);
     this.section.append(scroll);
