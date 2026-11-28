@@ -196,7 +196,7 @@ fn cuda_forward(_forward: CpuForward, _host_reserve: u64) -> Result<CpuForward, 
 
 /// The prompt rows a CUDA prefill group requests unless `FIFI_INKLING_CUDA_PREFILL_ROWS` sets
 /// them; the host memory plan admits fewer when the state does not fit.
-const CUDA_PREFILL_ROWS: usize = 512;
+pub(super) const CUDA_PREFILL_ROWS: usize = 512;
 
 pub(super) fn prefill_rows(backend: TextBackend) -> Result<usize, EngError> {
     const NAME: &str = "FIFI_INKLING_CUDA_PREFILL_ROWS";

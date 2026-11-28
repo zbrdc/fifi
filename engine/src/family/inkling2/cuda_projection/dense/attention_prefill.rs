@@ -62,11 +62,14 @@ impl PrefillProjection<'_> {
         input: [&[f32]; 3],
         keep: &[usize],
     ) -> Result<usize, EngError> {
-        self.step
-            .projection_tile_capacity(&Layout::new(input, self.weights, keep), self.scratch)
+        self.step.projection_tile_capacity(
+            &Layout::new(input, self.weights, keep),
+            self.scratch,
+            false,
+        )
     }
 
-    /// [`Self::capacity`] for inputs of these widths.
+    /// [`Self::capacity`] for device-resident inputs of these widths.
     pub(in crate::family::inkling2) fn capacity_for(
         &self,
         widths: [usize; 3],
@@ -75,6 +78,7 @@ impl PrefillProjection<'_> {
         self.step.projection_tile_capacity(
             &Layout::with_widths(widths, self.weights, keep),
             self.scratch,
+            true,
         )
     }
 
@@ -201,7 +205,7 @@ impl DenseStep {
             return Ok(None);
         };
         let layout = Layout::new(*first, weights, &[]);
-        let tile = self.projection_tile_capacity(&layout, None)?;
+        let tile = self.projection_tile_capacity(&layout, None, false)?;
         if tile < 2 || layout.host.iter().all(|&n| n == 0) {
             return Ok(None);
         }
@@ -232,21 +236,28 @@ impl DenseStep {
         q8_row_reuse::project_prompt(context, &self.stream, &self.tensor_core, calls, exact)
     }
 
+    pub(in crate::family::inkling2::cuda_projection) fn output_bytes(&self) -> usize {
+        self.arena
+            .tensor(Slot::Output as usize)
+            .map_or(0, |t| t.bytes())
+    }
+
     fn projection_tile_capacity<const N: usize>(
         &self,
         layout: &Layout<N>,
         scratch: Option<&DeviceBuffer>,
+        device_input: bool,
     ) -> Result<usize, EngError> {
         let capacity = match scratch {
             Some(buffer) => buffer.bytes(),
             None => self.arena.tensor(Slot::Output as usize)?.bytes(),
         } / size_of::<f32>();
-        let per_row = layout
-            .input
-            .iter()
-            .chain(&layout.host)
-            .chain(&layout.side)
-            .sum();
+        let inputs = if device_input {
+            &[][..]
+        } else {
+            &layout.input[..]
+        };
+        let per_row = inputs.iter().chain(&layout.host).chain(&layout.side).sum();
         Ok(capacity
             .checked_div(per_row)
             .unwrap_or(0)
@@ -280,13 +291,19 @@ impl DenseStep {
         }
         let ld_host: usize = layout.host.iter().sum();
         let ld_side: usize = layout.side.iter().sum();
-        let input_words = m * ld_x;
+        let input_words = if matches!(source, Source::Host(_)) {
+            m * ld_x
+        } else {
+            0
+        };
         let side_at = input_words + m * ld_host;
         let range = |offset, len| match scratch {
             Some(buffer) => buffer.range(float_bytes(offset)?, float_bytes(len)?),
             None => self.range(Slot::Output, offset, len),
         };
-        let input = range(0, input_words)?;
+        let input = (input_words > 0)
+            .then(|| range(0, input_words))
+            .transpose()?;
         // Local visits with Q, K and V on the device leave no host output.
         let output = (ld_host > 0)
             .then(|| range(input_words, m * ld_host))
@@ -338,9 +355,9 @@ impl DenseStep {
             });
             self.project_prompt_group(context, &calls, stage)
         };
-        let values = match (source, scratch) {
-            (Source::Device(..), _) => project_and_read(&self.stream, project, output)?,
-            (Source::Host(inputs), Some(buffer)) => {
+        let values = match (source, scratch, input) {
+            (Source::Device(..), _, _) => project_and_read(&self.stream, project, output)?,
+            (Source::Host(inputs), Some(buffer), Some(input)) => {
                 let mut encoded = Vec::with_capacity(input.bytes());
                 for row in inputs.iter().flatten() {
                     if !row.iter().all(|v| v.is_finite()) {
@@ -351,10 +368,11 @@ impl DenseStep {
                 buffer.write_at(&self.stream, input.offset(), &encoded)?;
                 project_and_read(&self.stream, project, output)?
             }
-            (Source::Host(inputs), None) => {
+            (Source::Host(inputs), None, Some(input)) => {
                 let input_rows: Vec<_> = inputs.iter().flatten().copied().collect();
                 self.run_rows_into(context, &self.stream, &input_rows, (input, output), project)?
             }
+            (Source::Host(_), _, None) => return Err(bad("missing CUDA projection input")),
         };
         // run_rows fenced the producer stream; attention may consume this range on its own stream.
         Ok((values, side))
@@ -480,7 +498,7 @@ mod tests {
         let scratch = context.allocate(7 * (3 * 32 + 17) * 4).unwrap();
         let layout = Layout::new(input[0], weights, &[]);
         assert_eq!(
-            step.projection_tile_capacity(&layout, Some(&scratch))
+            step.projection_tile_capacity(&layout, Some(&scratch), false)
                 .unwrap(),
             7
         );

@@ -224,7 +224,10 @@ pub(super) fn device_workspace_bytes(spec: &super::super::TextSpec, context: usi
             0
         },
     };
-    let rows = context.min(DenseGemvShape::MAX_ACTIVATION_ROWS.checked_div(shape.rank)?);
+    use crate::family::inkling2::{TextBackend, serve};
+    let rows = context
+        .min(serve::prefill_rows(TextBackend::Cuda).unwrap_or(serve::CUDA_PREFILL_ROWS))
+        .min(DenseGemvShape::MAX_ACTIVATION_ROWS.checked_div(shape.rank)?);
     u64::try_from(Layout::new(rows, shape)?.down.end).ok()
 }
 

@@ -116,7 +116,7 @@ impl OutputConvShape {
             history,
         } = self;
         let taps = PrepShape::TAPS;
-        if !(1..=512).contains(&rows) || !(1..=4096).contains(&width) || history >= taps {
+        if !(1..=4096).contains(&rows) || !(1..=4096).contains(&width) || history >= taps {
             return None;
         }
         let plane = rows * width;
@@ -224,7 +224,7 @@ pub(crate) struct DepthShape {
 impl DepthShape {
     pub(crate) fn words(self) -> Option<[usize; 4]> {
         let Self { rows, width, depth } = self;
-        if !(1..=512).contains(&rows) || !(1..=4096).contains(&width) || !(1..=16).contains(&depth)
+        if !(1..=4096).contains(&rows) || !(1..=4096).contains(&width) || !(1..=16).contains(&depth)
         {
             return None;
         }
@@ -683,5 +683,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn row_shapes_accept_chunks_up_to_4096() {
+        for rows in [1, 512, 1024, 2048, 4096] {
+            let conv = OutputConvShape {
+                rows,
+                width: 2304,
+                history: 3,
+            };
+            assert_eq!(conv.words().unwrap()[0], rows * 2304);
+            let depth = DepthShape {
+                rows,
+                width: 2304,
+                depth: 8,
+            };
+            assert_eq!(depth.words().unwrap()[3], rows * 2304);
+        }
+        assert!(
+            OutputConvShape {
+                rows: 4097,
+                width: 2304,
+                history: 0
+            }
+            .words()
+            .is_none()
+        );
+        assert!(
+            DepthShape {
+                rows: 4097,
+                width: 2304,
+                depth: 1
+            }
+            .words()
+            .is_none()
+        );
     }
 }

@@ -1043,3 +1043,240 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
         }
     }
 }
+
+#[test]
+fn snapshot_tile_fast_path_matches_reference_across_gqa_and_formats() {
+    if !device_present("snapshot tile fast path") {
+        return;
+    }
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    let (first, count) = (360usize, 70usize);
+    let total = first + count;
+    for (query_heads, kv_heads) in [(6usize, 2usize), (4, 2), (2, 2)] {
+        let shape = RelativeAttentionShape {
+            query_heads,
+            kv_heads,
+            relative_dims: 16,
+            relative_extent: 70,
+            capacity: 300,
+        };
+        let q_w = query_heads * HEAD_DIM;
+        let kv_w = kv_heads * HEAD_DIM;
+        let group = query_heads / kv_heads;
+        let table = pattern(shape.relative_dims * shape.relative_extent, 31 + group);
+        let keys: Vec<Vec<f32>> = (0..total).map(|p| pattern(kv_w, p * 2 + 100)).collect();
+        let values: Vec<Vec<f32>> = (0..total).map(|p| pattern(kv_w, p * 2 + 101)).collect();
+        let q = pattern(count * q_w, 11 + group);
+        let rel = pattern(count * query_heads * shape.relative_dims, 12 + group);
+        let sinks: Vec<f32> = pattern(count * query_heads, 13 + group)
+            .into_iter()
+            .map(|x| x * 4.0)
+            .collect();
+        let gates: Vec<f32> = pattern(count * q_w, 14 + group)
+            .into_iter()
+            .map(|x| x * 3.0)
+            .collect();
+        let pos_bytes: Vec<u8> = (first..total)
+            .flat_map(|p| (p as i32).to_le_bytes())
+            .collect();
+        let table_b = upload_f32(&ctx, &table);
+        let q_b = upload_f32(&ctx, &q);
+        let k_b = upload_f32(&ctx, &keys[first..].concat());
+        let v_b = upload_f32(&ctx, &values[first..].concat());
+        let rel_b = upload_f32(&ctx, &rel);
+        let sink_b = upload_f32(&ctx, &sinks);
+        let gate_b = upload_f32(&ctx, &gates);
+        let pos_b = ctx.upload(&pos_bytes).unwrap();
+
+        // Compute FP64 reference once per (query_heads, kv_heads) for checked rows.
+        let check_rows = [0usize, 15, 31, 63, 64, count - 1];
+        let refs: Vec<Vec<f32>> = check_rows
+            .iter()
+            .map(|&r| {
+                let pos = first + r;
+                let visible = pos.saturating_sub(shape.capacity - 1)..=pos;
+                let mut out = vec![0.0f32; q_w];
+                for head in 0..query_heads {
+                    let q0 = r * q_w + head * HEAD_DIM;
+                    let r0 = (r * query_heads + head) * shape.relative_dims;
+                    let kv0 = (head / group) * HEAD_DIM;
+                    let scores: Vec<f64> = (0..=(pos.min(shape.capacity - 1)))
+                        .map(|dist| {
+                            let qk: f64 = (0..HEAD_DIM)
+                                .map(|d| {
+                                    f64::from(q[q0 + d]) * f64::from(keys[pos - dist][kv0 + d])
+                                })
+                                .sum();
+                            let mut bias = 0.0;
+                            if dist < shape.relative_extent {
+                                for c in 0..shape.relative_dims {
+                                    bias += f64::from(rel[r0 + c])
+                                        * f64::from(table[c * shape.relative_extent + dist]);
+                                }
+                            }
+                            qk / (HEAD_DIM as f64).sqrt() + bias
+                        })
+                        .collect();
+                    let sink = f64::from(sinks[r * query_heads + head]);
+                    let peak = scores.iter().copied().fold(sink, f64::max);
+                    let masses: Vec<f64> = scores.iter().map(|s| (s - peak).exp()).collect();
+                    let denom = (sink - peak).exp() + masses.iter().sum::<f64>();
+                    for d in 0..HEAD_DIM {
+                        let val: f64 = visible
+                            .clone()
+                            .rev()
+                            .zip(&masses)
+                            .map(|(tok, m)| m * f64::from(values[tok][kv0 + d]))
+                            .sum();
+                        let gate = 1.0 / (1.0 + (-f64::from(gates[q0 + d])).exp());
+                        out[head * HEAD_DIM + d] = (val / denom * gate) as f32;
+                    }
+                }
+                out
+            })
+            .collect();
+
+        for (fmt, tol) in [
+            (RelativeKvFormat::F32, 3e-3f32),
+            (RelativeKvFormat::F16, 4e-3f32),
+            (RelativeKvFormat::Int8, 3e-2f32),
+        ] {
+            let row_bytes = fmt.row_bytes(kv_heads);
+            let cache_bytes = shape.capacity * row_bytes;
+            let mut init = [vec![0u8; cache_bytes], vec![0u8; cache_bytes]];
+            for p in first.saturating_sub(shape.capacity)..first {
+                let at = (p % shape.capacity) * row_bytes;
+                let mut ek = Vec::with_capacity(row_bytes);
+                let mut ev = Vec::with_capacity(row_bytes);
+                fmt.encode_row(&keys[p], &mut ek);
+                fmt.encode_row(&values[p], &mut ev);
+                init[0][at..at + row_bytes].copy_from_slice(&ek);
+                init[1][at..at + row_bytes].copy_from_slice(&ev);
+            }
+            let rings = init.each_ref().map(|b| ctx.upload(b).unwrap());
+            let status_b = upload_filled(&ctx, 0, count * 4);
+            let out_b = upload_filled(&ctx, 0xff, count * q_w * 4);
+            ctx.relative_attention_tile(
+                &stream,
+                RelativeAttentionCall {
+                    shape,
+                    kv_format: fmt,
+                    q: whole(&q_b),
+                    k: whole(&k_b),
+                    v: whole(&v_b),
+                    relative: whole(&rel_b),
+                    table: whole(&table_b),
+                    sinks: whole(&sink_b),
+                    gates: whole(&gate_b),
+                    k_cache: whole(&rings[0]),
+                    v_cache: whole(&rings[1]),
+                    out: whole(&out_b),
+                    pos: whole(&pos_b),
+                    status: whole(&status_b),
+                },
+                RelativeAttentionTile {
+                    first,
+                    count,
+                    input_stride: 0,
+                    query_stride: 0,
+                    side_stride: 0,
+                },
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            assert!(
+                read_bytes(&ctx, &status_b, count * 4)
+                    .iter()
+                    .all(|&b| b == 0),
+                "group {group} {fmt:?}: invalid status"
+            );
+            let got = floats(&read_bytes(&ctx, &out_b, count * q_w * 4));
+            for (&r, want) in check_rows.iter().zip(&refs) {
+                let worst = got[r * q_w..][..q_w]
+                    .iter()
+                    .zip(want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    worst <= tol,
+                    "group {group} {fmt:?} row {r}: worst {worst:e} > {tol:e}"
+                );
+            }
+        }
+        // Also cover single-step fast path (n_fast = 1) for F16 cp.async wait_all and NaN status.
+        if query_heads == 6 {
+            let (first1, count1) = (102usize, 8usize);
+            let row_bytes = RelativeKvFormat::F16.row_bytes(kv_heads);
+            let cache_bytes = shape.capacity * row_bytes;
+            let mut init = [vec![0u8; cache_bytes], vec![0u8; cache_bytes]];
+            for p in 0..first1 {
+                let at = (p % shape.capacity) * row_bytes;
+                let mut ek = Vec::with_capacity(row_bytes);
+                let mut ev = Vec::with_capacity(row_bytes);
+                RelativeKvFormat::F16.encode_row(&keys[p], &mut ek);
+                RelativeKvFormat::F16.encode_row(&values[p], &mut ev);
+                init[0][at..at + row_bytes].copy_from_slice(&ek);
+                init[1][at..at + row_bytes].copy_from_slice(&ev);
+            }
+            let rings = init.each_ref().map(|b| ctx.upload(b).unwrap());
+            let mut q1 = q[..count1 * q_w].to_vec();
+            for v in &mut q1[..q_w] {
+                *v = f32::NAN;
+            }
+            let q1_b = upload_f32(&ctx, &q1);
+            let k1_b = upload_f32(&ctx, &keys[first1..first1 + count1].concat());
+            let v1_b = upload_f32(&ctx, &values[first1..first1 + count1].concat());
+            let pos1_b = ctx
+                .upload(
+                    &(first1..first1 + count1)
+                        .flat_map(|p| (p as i32).to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let status1_b = upload_filled(&ctx, 0, count1 * 4);
+            let out1_b = upload_filled(&ctx, 0, count1 * q_w * 4);
+            ctx.relative_attention_tile(
+                &stream,
+                RelativeAttentionCall {
+                    shape,
+                    kv_format: RelativeKvFormat::F16,
+                    q: whole(&q1_b),
+                    k: whole(&k1_b),
+                    v: whole(&v1_b),
+                    relative: rel_b
+                        .range(0, count1 * query_heads * shape.relative_dims * 4)
+                        .unwrap(),
+                    table: whole(&table_b),
+                    sinks: sink_b.range(0, count1 * query_heads * 4).unwrap(),
+                    gates: gate_b.range(0, count1 * q_w * 4).unwrap(),
+                    k_cache: whole(&rings[0]),
+                    v_cache: whole(&rings[1]),
+                    out: whole(&out1_b),
+                    pos: whole(&pos1_b),
+                    status: whole(&status1_b),
+                },
+                RelativeAttentionTile {
+                    first: first1,
+                    count: count1,
+                    input_stride: 0,
+                    query_stride: 0,
+                    side_stride: 0,
+                },
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let st_bytes = read_bytes(&ctx, &status1_b, count1 * 4);
+            let st0 = i32::from_le_bytes(st_bytes[..4].try_into().unwrap());
+            assert_ne!(
+                st0 & STATUS_INVALID_STEP_STATE,
+                0,
+                "all-NaN row 0 must flag INVALID_STEP_STATE"
+            );
+            assert!(
+                st_bytes[4..].iter().all(|&b| b == 0),
+                "finite rows 1..{count1} must succeed on n_fast=1"
+            );
+        }
+    }
+}

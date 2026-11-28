@@ -1140,7 +1140,20 @@ impl GgufCuda {
             return Ok(None);
         }
         let reuse = Switch::PrefillReuseExpertStage.on();
-        if reuse {
+        let fallback = if reuse {
+            self.expert_codes.bytes()
+        } else {
+            self.step.output_bytes()
+        };
+        let wide = self
+            .controlled_attention_step
+            .as_ref()
+            .filter(|s| s.output_bytes() > fallback);
+        let scratch = wide
+            .is_none()
+            .then_some(&self.expert_codes)
+            .filter(|_| reuse);
+        if scratch.is_some() {
             static USED: std::sync::Once = std::sync::Once::new();
             USED.call_once(|| {
                 eprintln!("Inkling CUDA reused expert staging for attention projection")
@@ -1150,9 +1163,9 @@ impl GgufCuda {
         // attention finishes consuming its sidecar before this stage is reused.
         Ok(Some(PrefillProjection {
             context: &self.context,
-            step: &self.step,
+            step: wide.unwrap_or(&self.step),
             weights,
-            scratch: reuse.then_some(&self.expert_codes),
+            scratch,
         }))
     }
 
