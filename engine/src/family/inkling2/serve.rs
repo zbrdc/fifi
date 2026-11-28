@@ -11,10 +11,7 @@ use super::{
 use crate::{
     EngError,
     family::{
-        engine_announce::{
-            DualKvShape, plan_dual_kv_context, probe_card_free, probe_host_free,
-            spawn_planned_engine,
-        },
+        engine_announce as planned,
         executor::{ExecutorOps, GenerationState},
         sampler::Sampler,
         session::{
@@ -41,13 +38,14 @@ pub(crate) fn start_engine(
     let model_dir = model_dir.to_path_buf();
     let requested_rows = prefill_rows(backend)?;
     // Leave cancellation and prefix boundaries with the shared worker.
-    let (engine, context_limit) = spawn_planned_engine(
+    let (engine, context_limit) = planned::spawn_planned_engine(
         1,
         ready_note,
         "Inkling",
         move |stages, announce| {
             stages.begin("weights");
             let context = settings.resolve_context(&model_dir, backend)?;
+            announce(context);
             let mut draft = super::configured_draft(context as usize)?;
             let mut forward = CpuForward::open(&model_dir, context as usize)?;
             let draft_workspace = draft.as_ref().map_or(0, |draft| draft.workspace_bytes);
@@ -123,7 +121,6 @@ pub(crate) fn start_engine(
                     })
                 );
             }
-            announce(context);
             Ok((
                 TextExecutor {
                     forward,
@@ -187,8 +184,7 @@ fn cuda_draft(_: DsparkDrafter, _: &CpuForward) -> Result<DsparkDrafter, EngErro
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn cuda_forward(mut forward: CpuForward, host_reserve: u64) -> Result<CpuForward, EngError> {
-    forward.enable_cuda(host_reserve)?;
-    Ok(forward)
+    forward.enable_cuda(host_reserve).map(|()| forward)
 }
 
 #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
@@ -335,33 +331,35 @@ impl TextSettings {
         if let Some(explicit) = self.context {
             return spec.kv_plan(explicit).map(|_| explicit);
         }
-        if backend != TextBackend::Cuda {
+        if backend != TextBackend::Cuda || std::env::var_os("FIFI_INKLING_DSPARK_GGUF").is_some() {
             return Ok(super::DEFAULT_TEXT_CONTEXT.min(spec.model_max_length));
         }
-        let limits = self.prefix_limits();
-        let visits = spec.visits();
-        let global_visits = visits
-            .iter()
-            .filter(|v| v.attention == super::Attention::Global)
-            .count() as u64;
-        let window_bf16_bytes = spec
-            .kv_plan(spec.sliding_window_size.min(spec.model_max_length))
-            .map_or(0, |p| p.windowed_bytes);
-        Ok(plan_dual_kv_context(
+        let (limits, visits) = (self.prefix_limits(), spec.visits());
+        let (g, t) = (
+            visits
+                .iter()
+                .filter(|v| v.attention == super::Attention::Global)
+                .count() as u64,
+            visits.len() as u64,
+        );
+        Ok(planned::plan_dual_kv_context(
             super::FAMILY,
-            DualKvShape {
+            planned::DualKvShape {
                 trained: spec.model_max_length,
                 default_ctx: super::DEFAULT_TEXT_CONTEXT,
-                global_visits,
-                total_visits: visits.len() as u64,
+                global_visits: g,
+                local_visits: t - g,
+                total_visits: t,
                 kv_heads: spec.num_key_value_heads,
                 head_dim: spec.head_dim,
-                window_bf16_bytes,
+                swa_kv_heads: spec.swa_num_key_value_heads,
+                swa_head_dim: spec.swa_head_dim,
+                window: u64::from(spec.sliding_window_size.min(spec.model_max_length)),
                 copies: (1 + limits.roots + limits.entries) as u64,
                 weight_bytes,
             },
-            probe_host_free("Inkling text state", "Inkling"),
-            probe_card_free(),
+            planned::probe_host_free("Inkling text state", "Inkling"),
+            planned::probe_card_free(),
         ))
     }
 
@@ -373,11 +371,11 @@ impl TextSettings {
         draft_workspace: u64,
         grouped_verify_requested: bool,
     ) -> Result<HostPrefillPlan, EngError> {
-        let limits = self.prefix_limits();
-        // Count every saved state at full size irrespective of shared KV rows.
+        let prefix_limits = self.prefix_limits();
+        let copies = (1 + prefix_limits.roots + prefix_limits.entries) as u64;
         let state_bytes = forward
             .host_state_bytes()?
-            .checked_mul((1 + limits.roots + limits.entries) as u64)
+            .checked_mul(copies)
             .ok_or_else(|| EngError::MemoryPlan("Inkling host state size overflows".into()))?;
         // The draft proposal finishes before the target opens its verification window.
         let verify_bytes = forward.window_workspace_bytes()?;
@@ -445,7 +443,7 @@ impl TextSettings {
                 }
             }
         }
-        let _ = (requested_rows, grouped_verify_requested);
+        let _ = (context, requested_rows, grouped_verify_requested);
         Ok(plan)
     }
 }
@@ -631,7 +629,8 @@ impl ExecutorOps for TextExecutor {
 
 #[cfg(test)]
 mod tests {
-    use super::{DualKvShape, fit_grouped_verify, fit_prefill, plan_dual_kv_context};
+    use super::planned::{DualKvShape, plan_dual_kv_context};
+    use super::{fit_grouped_verify, fit_prefill};
 
     #[test]
     fn planned_inkling_context_respects_host_and_card_budgets() {
@@ -639,15 +638,23 @@ mod tests {
             trained: 262_144,
             default_ctx: 8_192,
             global_visits: 3,
+            local_visits: 3,
             total_visits: 6,
             kv_heads: 2,
             head_dim: 64,
-            window_bf16_bytes: 512 * 3 * 4 * 2 * 64,
+            swa_kv_heads: 2,
+            swa_head_dim: 64,
+            window: 512,
             copies: 1,
             weight_bytes: 1 << 30,
         };
         assert_eq!(
             plan_dual_kv_context("inkling2_loop", shape, None, None),
+            8_192
+        );
+        // Missing card probe stays at default_ctx instead of over-planning from host RAM alone.
+        assert_eq!(
+            plan_dual_kv_context("inkling2_loop", shape, Some(64 << 30), None),
             8_192
         );
         assert_eq!(
@@ -661,7 +668,7 @@ mod tests {
             Some((1 << 30) + crate::expert_tier::VRAM_HEADROOM_BYTES + (20 << 20)),
         );
         assert!(
-            tight >= 8_192 && tight < 262_144 && tight % 256 == 0,
+            (8_192..262_144).contains(&tight) && tight.is_multiple_of(256),
             "{tight}"
         );
     }

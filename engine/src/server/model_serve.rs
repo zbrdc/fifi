@@ -542,9 +542,12 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
                 .unwrap_or_else(|| args.model_dir.clone()),
             family: family.to_string(),
             model: None,
-            context_limit: (family == RAON1_FAMILY)
-                .then_some(args.context_limit)
-                .flatten(),
+            context_limit: matches!(
+                family,
+                RAON1_FAMILY | sensenova::FAMILY | crate::family::inkling2::FAMILY
+            )
+            .then_some(args.context_limit)
+            .flatten(),
             think_replay: None,
             notice_toolwrap: None,
             kv_cache: None,
@@ -700,7 +703,11 @@ fn refuse_non_qwen36_flags(family: &str, args: &ModelServeArgs) -> Result<(), St
         ("--kv", args.kv_dtype.is_some()),
         (
             "--context",
-            args.context_limit.is_some() && family != RAON1_FAMILY,
+            args.context_limit.is_some()
+                && !matches!(
+                    family,
+                    RAON1_FAMILY | sensenova::FAMILY | crate::family::inkling2::FAMILY
+                ),
         ),
     ] {
         if given {
@@ -1048,14 +1055,14 @@ mod tests {
         let args = ModelServeArgs {
             model_dir: PathBuf::from("sensenova/SenseNova-Loop-9B-GGUF"),
             family: Some("sensenova".into()),
-            context_limit: Some(8192),
+            kv_dtype: Some("q8".into()),
             ..ModelServeArgs::default()
         };
         let error = super::build_config(&args).expect_err("refused before resolution");
         assert!(
             error
                 .to_string()
-                .contains("--context is not an option of the sensenova family"),
+                .contains("--kv is not an option of the sensenova family"),
             "{error}"
         );
     }
@@ -1457,8 +1464,13 @@ mod tests {
             assert_eq!(again.engines[0].family, *family);
             let mut with_flag = args_for(dir.path());
             with_flag.context_limit = Some(4096);
-            // raon1 takes --context; every other bare family refuses it.
-            if *family == super::RAON1_FAMILY {
+            // Families on the shared planned-context start take --context; others refuse it.
+            if matches!(
+                *family,
+                super::RAON1_FAMILY
+                    | crate::family::qwen::sensenova::FAMILY
+                    | crate::family::inkling2::FAMILY
+            ) {
                 assert!(discover(&with_flag).is_ok(), "{architecture}: --context");
             } else {
                 let error = discover(&with_flag).unwrap_err().0;
@@ -1608,11 +1620,12 @@ mod tests {
         );
         args.tokenizer_dir = None;
         args.context_limit = Some(1024);
-        assert!(
-            discover(&args)
-                .unwrap_err()
-                .0
-                .contains("--context is not an option")
+        assert_eq!(
+            super::build_config(&args)
+                .expect("sensenova accepts --context")
+                .engines[0]
+                .context_limit,
+            Some(1024)
         );
         args.context_limit = None;
         args.kv_dtype = Some("q8".to_owned());

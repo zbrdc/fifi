@@ -101,19 +101,27 @@ pub(crate) fn plan_context(family: &str, budget: ContextBudget) -> Result<usize,
             budget.fixed, budget.free
         ))
     })?;
-    let raw_affordable = if budget.per_position == 0 {
-        budget.trained
+    let raw_affordable = room
+        .checked_div(budget.per_position)
+        .map_or(budget.trained, |n| {
+            usize::try_from(n).unwrap_or(usize::MAX).min(budget.trained)
+        });
+    let affordable = if raw_affordable >= budget.align {
+        raw_affordable / budget.align * budget.align
     } else {
-        usize::try_from(room / budget.per_position)
-            .unwrap_or(usize::MAX)
-            .min(budget.trained)
+        raw_affordable
     };
-    let affordable = raw_affordable / budget.align * budget.align;
     let cells = match budget.requested {
-        Some(wanted) if wanted > affordable => {
+        Some(wanted) if wanted < budget.floor => {
+            return Err(EngError::BadRequest(format!(
+                "{family}: requested context {wanted} is below the minimum of {}",
+                budget.floor
+            )));
+        }
+        Some(wanted) if wanted > raw_affordable => {
             return Err(EngError::MemoryPlan(format!(
                 "{family}: a context of {wanted} positions needs {} bytes of cache, available \
-                 memory has room for {affordable} positions ({} free, {} reserved, {} bytes/pos)",
+                 memory has room for {raw_affordable} positions ({} free, {} reserved, {} bytes/pos)",
                 (wanted as u64).saturating_mul(budget.per_position),
                 budget.free,
                 budget.fixed,
@@ -121,15 +129,15 @@ pub(crate) fn plan_context(family: &str, budget: ContextBudget) -> Result<usize,
             )));
         }
         Some(wanted) => wanted,
+        None if affordable < budget.floor => {
+            return Err(EngError::MemoryPlan(format!(
+                "{family}: available memory has room for {affordable} cached positions ({} free, \
+                 {} reserved, {} bytes/pos), below the minimum of {}",
+                budget.free, budget.fixed, budget.per_position, budget.floor,
+            )));
+        }
         None => affordable,
     };
-    if cells < budget.floor {
-        return Err(EngError::MemoryPlan(format!(
-            "{family}: available memory has room for {affordable} cached positions ({} free, \
-             {} reserved, {} bytes/pos), below the minimum of {}",
-            budget.free, budget.fixed, budget.per_position, budget.floor,
-        )));
-    }
     Ok(cells)
 }
 
@@ -139,6 +147,11 @@ pub(crate) fn bounded_context(
     requested: Option<u32>,
     cap: u32,
 ) -> Result<u32, EngError> {
+    if cap == 0 {
+        return Err(EngError::BadRequest(format!(
+            "{family}: maximum context length must be at least 1"
+        )));
+    }
     match requested {
         Some(0) => Err(EngError::BadRequest(format!(
             "{family}: requested context length must be at least 1"
@@ -170,7 +183,7 @@ pub(crate) fn probe_card_free() -> Option<u64> {
 }
 
 /// Probes available host payload bytes via `HostFacts` on Linux, returning `None` otherwise.
-pub(crate) fn probe_host_free(label: &str, family: &str) -> Option<u64> {
+pub(crate) fn probe_host_free(label: &'static str, family: &'static str) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         crate::family::mem::HostFacts::read(label, family)
@@ -190,49 +203,77 @@ pub(crate) struct DualKvShape {
     pub(crate) trained: u32,
     pub(crate) default_ctx: u32,
     pub(crate) global_visits: u64,
+    pub(crate) local_visits: u64,
     pub(crate) total_visits: u64,
     pub(crate) kv_heads: u64,
     pub(crate) head_dim: u64,
-    pub(crate) window_bf16_bytes: u64,
+    pub(crate) swa_kv_heads: u64,
+    pub(crate) swa_head_dim: u64,
+    pub(crate) window: u64,
     pub(crate) copies: u64,
     pub(crate) weight_bytes: u64,
 }
 
+fn int8_kv_bytes_per_head(head_dim: u64) -> u64 {
+    // Int8 codes (1 B/elem) + 1 FP16 scale per 32 elements (2 B per 32 elems).
+    head_dim.saturating_add((head_dim / 32).saturating_mul(2))
+}
+
 /// Plans served context across optional host and device free-byte readings for a dual-tier KV
-/// model, aligned to 256 positions via [`plan_dual_context`].
+/// model, aligned to 256 positions via [`plan_dual_context`]. Requires both memory tiers to be
+/// probed before extending past `default_ctx.min(trained)` so an unavailable card probe cannot
+/// over-commit VRAM from host RAM alone.
 pub(crate) fn plan_dual_kv_context(
     family: &str,
     s: DualKvShape,
     host_free: Option<u64>,
     card_free: Option<u64>,
 ) -> u32 {
-    let host = host_free.map(|free| {
-        let per_kv = s
-            .global_visits
-            .saturating_mul(8)
-            .saturating_mul(s.kv_heads)
-            .saturating_mul(s.head_dim);
-        let win_kv = s.window_bf16_bytes.saturating_mul(2);
-        let fixed = (win_kv + win_kv / 64)
-            .saturating_add(s.total_visits.saturating_mul(256 * 1024))
-            .saturating_mul(s.copies);
-        (free, fixed, (per_kv + per_kv / 64).saturating_mul(s.copies))
-    });
-    let card = card_free.map(|free| {
-        let per_pos = s
-            .global_visits
-            .saturating_mul(2)
-            .saturating_mul(s.kv_heads)
-            .saturating_mul(s.head_dim.saturating_add(4));
-        let headroom = crate::expert_tier::VRAM_HEADROOM_BYTES;
-        let fixed = if s.weight_bytes.saturating_add(headroom) < free {
-            s.weight_bytes.saturating_add(headroom)
-        } else {
-            free / 2
-        };
-        (free, fixed, per_pos)
-    });
-    plan_dual_context(family, s.trained, s.default_ctx, host, card)
+    let (Some(host_free), Some(card_free)) = (host_free, card_free) else {
+        return s.default_ctx.min(s.trained);
+    };
+    let per_kv = s
+        .global_visits
+        .saturating_mul(8)
+        .saturating_mul(s.kv_heads)
+        .saturating_mul(s.head_dim);
+    let local_host_kv = s
+        .local_visits
+        .saturating_mul(8)
+        .saturating_mul(s.swa_kv_heads)
+        .saturating_mul(s.swa_head_dim)
+        .saturating_mul(s.window);
+    let host_fixed = local_host_kv
+        .saturating_add(local_host_kv / 64)
+        .saturating_add(s.total_visits.saturating_mul(256 * 1024))
+        .saturating_mul(s.copies);
+    let host_per_pos = per_kv.saturating_add(per_kv / 64).saturating_mul(s.copies);
+
+    let card_per_pos = s
+        .global_visits
+        .saturating_mul(2)
+        .saturating_mul(s.kv_heads)
+        .saturating_mul(int8_kv_bytes_per_head(s.head_dim));
+    let local_card_kv = s
+        .local_visits
+        .saturating_mul(2)
+        .saturating_mul(s.swa_kv_heads)
+        .saturating_mul(int8_kv_bytes_per_head(s.swa_head_dim))
+        .saturating_mul(s.window);
+    let headroom = crate::expert_tier::VRAM_HEADROOM_BYTES;
+    let base_card_fixed = headroom.saturating_add(local_card_kv);
+    let card_fixed = if s.weight_bytes.saturating_add(base_card_fixed) < card_free {
+        s.weight_bytes.saturating_add(base_card_fixed)
+    } else {
+        (card_free / 2).max(base_card_fixed)
+    };
+    plan_dual_context(
+        family,
+        s.trained,
+        s.default_ctx,
+        Some((host_free, host_fixed, host_per_pos)),
+        Some((card_free, card_fixed, card_per_pos)),
+    )
 }
 
 /// Plans the served context across optional host and device memory budgets `(free, fixed, per_pos)`
@@ -282,12 +323,12 @@ pub(crate) fn spawn_planned_engine<E, F>(
 ) -> Result<(Engine, u32), EngError>
 where
     E: ExecutorOps + 'static,
-    F: FnOnce(&mut Stages, &mut dyn FnMut(u32)) -> Result<(E, E::Session), EngError>
+    F: FnOnce(&Stages<'_>, &mut dyn FnMut(u32)) -> Result<(E, E::Session), EngError>
         + Send
         + 'static,
 {
     let (announce, resolved) = sync_channel::<Announcement<u32>>(1);
-    let engine = spawn_engine_noted(prefill_chunk, ready_note, move |mut stages| {
+    let engine = spawn_engine_noted(prefill_chunk, ready_note, move |stages| {
         let mut announced = false;
         let mut send_context = |context: u32| {
             if !announced {
@@ -295,7 +336,7 @@ where
                 let _ = announce.try_send(Ok(context));
             }
         };
-        let built = make(&mut stages, &mut send_context);
+        let built = make(stages, &mut send_context);
         if let Err(ref error) = built
             && !announced
         {
@@ -334,12 +375,13 @@ mod tests {
     struct DummyExec;
     impl ExecutorOps for DummyExec {
         type Session = ();
-        fn prefill(
-            &mut self,
-            _session: &mut (),
-            _tokens: &[u32],
-            _generation: &mut GenerationState,
-        ) -> Result<(), EngError> {
+        fn history<'s>(&self, _st: &'s ()) -> &'s [u32] {
+            &[]
+        }
+        fn reset(&mut self, _st: &mut ()) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn prefill(&mut self, _st: &mut (), _toks: &[u32]) -> Result<(), EngError> {
             Ok(())
         }
         fn decode(
@@ -349,10 +391,11 @@ mod tests {
         ) -> Result<DecodeBatch, EngError> {
             Ok(DecodeBatch {
                 tokens: Vec::new(),
+                text: String::new(),
                 finish: None,
-                top2_margin: None,
             })
         }
+        fn boundary(&mut self, _st: &mut ()) {}
     }
 
     #[test]
@@ -438,28 +481,52 @@ mod tests {
             .unwrap(),
             1_024
         );
-        // Explicit request within affordable succeeds; above affordable refuses MemoryPlan.
+        // Explicit request within raw_affordable (even if unaligned) succeeds; above refuses MemoryPlan.
         assert_eq!(
-            plan_context(
-                "test",
-                ContextBudget {
-                    requested: Some(512),
-                    ..base
-                }
-            )
-            .unwrap(),
-            512
-        );
-        assert!(matches!(
             plan_context(
                 "test",
                 ContextBudget {
                     requested: Some(800),
                     ..base
                 }
+            )
+            .unwrap(),
+            800
+        );
+        assert!(matches!(
+            plan_context(
+                "test",
+                ContextBudget {
+                    requested: Some(801),
+                    ..base
+                }
             ),
             Err(EngError::MemoryPlan(_))
         ));
+        // Explicit request below floor returns BadRequest (not MemoryPlan).
+        assert!(matches!(
+            plan_context(
+                "test",
+                ContextBudget {
+                    requested: Some(128),
+                    ..base
+                }
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+        // Trained smaller than align keeps raw_affordable instead of rounding to 0.
+        assert_eq!(
+            plan_context(
+                "test",
+                ContextBudget {
+                    trained: 128,
+                    floor: 64,
+                    ..base
+                }
+            )
+            .unwrap(),
+            128
+        );
         // Above trained or zero is BadRequest.
         assert!(matches!(
             plan_context(

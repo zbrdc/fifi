@@ -365,7 +365,11 @@ impl Config {
             if engine.context_limit.is_some()
                 && !matches!(
                     engine.family.as_str(),
-                    FAKE_FAMILY | INKLING_FAMILY | RAON1_FAMILY
+                    FAKE_FAMILY
+                        | INKLING_FAMILY
+                        | INKLING2_FAMILY
+                        | RAON1_FAMILY
+                        | SENSENOVA_FAMILY
                 )
             {
                 errors.push(format!(
@@ -967,8 +971,18 @@ mod tests {
         );
         let external = text.replace(r#""tokenizer_dir": "m""#, r#""tokenizer_dir": "t""#);
         assert!(message(load(&external)).contains("embedded GGUF tokenizer"));
+        let with_ctx = text.replace(
+            r#""family": "sensenova""#,
+            r#""family": "sensenova", "context_limit": 2048"#,
+        );
+        assert_eq!(
+            load(&with_ctx)
+                .expect("sensenova takes context_limit")
+                .engines[0]
+                .context_limit,
+            Some(2048)
+        );
         for (member, refusal) in [
-            (r#""context_limit": 99"#, "only the fake family"),
             (
                 r#""kv_cache": {}"#,
                 "sensenova family does not keep an on-disk prefix cache",

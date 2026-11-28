@@ -790,14 +790,11 @@ fn sensenova_checks(
     use crate::tokenizer::gguf::GgufTokenizer;
 
     checks.retain(|check| check.name != "tokenizer files");
-    if candidate.context_limit.is_some()
-        || candidate.kv_dtype.is_some()
-        || candidate.prefill_rows.is_some()
-    {
+    if candidate.kv_dtype.is_some() || candidate.prefill_rows.is_some() {
         checks.push(Check::new(
             "options",
             CheckStatus::Fail,
-            "SenseNova uses fixed host context, KV storage and prefill width".to_string(),
+            "SenseNova uses fixed KV storage and prefill width".to_string(),
         ));
     }
     let built = check_sensenova_tokenizer_path(model, tokenizer)

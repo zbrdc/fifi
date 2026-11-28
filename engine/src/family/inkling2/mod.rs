@@ -60,14 +60,14 @@ pub(crate) const DEFAULT_TEXT_CONTEXT: u32 = 8192;
 
 pub(crate) fn env_text_context() -> Result<Option<u32>, EngError> {
     const NAME: &str = "FIFI_INKLING_CONTEXT_TOKENS";
-    let Some(raw) = std::env::var_os(NAME) else {
-        return Ok(None);
-    };
-    raw.to_str()
-        .and_then(|s| s.parse::<u32>().ok())
-        .filter(|&n| n > 0)
-        .map(Some)
-        .ok_or_else(|| bad(format!("{NAME} must be a positive token count")))
+    std::env::var_os(NAME)
+        .map(|raw| {
+            raw.to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| bad(format!("{NAME} must be a positive token count")))
+        })
+        .transpose()
 }
 
 pub(crate) fn text_context() -> Result<u32, EngError> {

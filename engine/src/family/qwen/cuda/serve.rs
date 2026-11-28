@@ -23,7 +23,7 @@ use std::{
 
 use super::step::{LoopStep, PREFILL_ROWS, Routing, looped};
 use crate::EngError;
-use crate::family::engine_announce::spawn_planned_engine;
+use crate::family::engine_announce::{bounded_context, spawn_planned_engine};
 use crate::family::mem::DEVICE;
 use crate::family::project::Projector;
 use crate::family::project::cuda::{
@@ -93,6 +93,7 @@ pub(crate) fn start(
     trained: u32,
     context_limit: Option<u32>,
 ) -> Result<(Engine, u32), EngError> {
+    bounded_context("card", context_limit, trained)?;
     let mut guard = BuildGuard::acquire()?;
     let requested = context_limit.map(|limit| limit as usize);
     spawn_planned_engine(PREFILL_ROWS, ready_note, "the card", move |_, announce| {

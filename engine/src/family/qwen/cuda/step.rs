@@ -260,11 +260,24 @@ impl<'a> LoopStep<'a> {
     ) -> Result<Self, EngError> {
         use crate::family::engine_announce::{ContextBudget, plan_context};
 
+        let floor = requested.unwrap_or(trained).min(prefill::PREFILL_ROWS);
+        // Reject invalid trained/requested bounds before allocating the 1-row probe.
+        plan_context(
+            model.family,
+            ContextBudget {
+                free: u64::MAX,
+                fixed: 0,
+                per_position: 0,
+                trained,
+                requested,
+                floor,
+                align: 1,
+            },
+        )?;
         let per_position = Self::bytes_per_position(model)?;
         let probe = Self::open_model(Rc::clone(&ctx), weights, model, routing, 1)?;
         let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
         drop(probe);
-        let floor = requested.unwrap_or(trained).min(prefill::PREFILL_ROWS);
         let rows = plan_context(
             model.family,
             ContextBudget {
