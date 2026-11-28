@@ -92,11 +92,11 @@ test("reasoning text is never sent back", () => {
   ]);
 });
 
-test("the request body uses the contract keys", () => {
+test("the request body uses the contract keys and omits unset model-default sampling fields", () => {
   const settings: Settings = {
     ...defaultSettings,
     model: "fifi-8b",
-    drawer: { ...defaultSettings.drawer, topK: 0, thinking: "off" },
+    drawer: { ...defaultSettings.drawer, topK: null, thinking: "off" },
   };
   const body = buildChatBody(settings, buildMessages("", [msg("user", "hi")]));
   const sent = JSON.parse(JSON.stringify(body)) as Record<string, unknown>;
@@ -104,8 +104,6 @@ test("the request body uses the contract keys", () => {
     "max_tokens",
     "messages",
     "model",
-    "temperature",
-    "top_p",
     "x-thinking",
   ]);
   strictEqual(sent["x-thinking"], "off");
@@ -115,10 +113,17 @@ test("the request body uses the contract keys", () => {
   deepStrictEqual(Object.keys(bare).sort(), [
     "max_tokens",
     "messages",
-    "temperature",
-    "top_p",
     "x-thinking",
   ]);
+
+  // Explicit greedy temperature 0 must still be sent verbatim.
+  const greedy: Settings = {
+    ...defaultSettings,
+    model: "fifi-8b",
+    drawer: { ...defaultSettings.drawer, temperature: 0 },
+  };
+  const greedySent = JSON.parse(JSON.stringify(buildChatBody(greedy, []))) as Record<string, unknown>;
+  strictEqual(greedySent["temperature"], 0);
 });
 
 test("a system message and non-empty assistant turns are all kept in order", () => {

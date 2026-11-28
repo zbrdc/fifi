@@ -6,9 +6,12 @@
 import type { FinishReason, ThinkingMode, Usage } from "./api.js";
 
 export interface DrawerSettings {
-  temperature: number;
-  topP: number;
-  topK: number;
+  /** Null omits temperature so the engine applies its generation_config.json default. */
+  temperature: number | null;
+  /** Null omits top_p so the engine applies its generation_config.json default. */
+  topP: number | null;
+  /** Null omits top_k so the engine applies its generation_config.json default. */
+  topK: number | null;
   maxTokens: number;
   thinking: ThinkingMode;
   systemMessage: string;
@@ -22,16 +25,18 @@ export type ThemeChoice = "system" | "light" | "dark";
 export interface Settings {
   theme: ThemeChoice;
   model: string;
+  inspectorOpen: boolean;
   drawer: DrawerSettings;
 }
 
 export const defaultSettings: Settings = {
   theme: "system",
   model: "",
+  inspectorOpen: false,
   drawer: {
-    temperature: 0.7,
-    topP: 1,
-    topK: 0,
+    temperature: null,
+    topP: null,
+    topK: null,
     maxTokens: 2048,
     thinking: "default",
     systemMessage: "",
@@ -66,20 +71,12 @@ export function coerceSettings(raw: unknown): Settings {
   return {
     theme: themeOf(root["theme"]),
     model: stringOf(root["model"], defaultSettings.model),
+    inspectorOpen: root["inspectorOpen"] === true,
     drawer: {
-      temperature: boundedNumberOf(
-        drawer["temperature"],
-        defaultSettings.drawer.temperature,
-        0,
-        2
-      ),
-      topP: boundedNumberOf(drawer["topP"], defaultSettings.drawer.topP, 0, 1),
-      topK: boundedIntegerOf(
-        drawer["topK"],
-        defaultSettings.drawer.topK,
-        0,
-        Number.POSITIVE_INFINITY
-      ),
+      // Preserve explicitly saved numeric overrides (including 0); null/unset falls back to model default.
+      temperature: optionalBoundedNumberOf(drawer["temperature"], 0, 2),
+      topP: optionalBoundedNumberOf(drawer["topP"], 0, 1),
+      topK: optionalTopKOf(drawer["topK"]),
       maxTokens: boundedIntegerOf(
         drawer["maxTokens"],
         defaultSettings.drawer.maxTokens,
@@ -103,9 +100,14 @@ function stringOf(value: unknown, fallback: string): string {
   return typeof value === "string" ? value : fallback;
 }
 
-function boundedNumberOf(value: unknown, fallback: number, min: number, max: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return value < min || value > max ? fallback : value;
+function optionalBoundedNumberOf(value: unknown, min: number, max: number): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return value < min || value > max ? null : value;
+}
+
+function optionalTopKOf(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) return null;
+  return value;
 }
 
 function boundedIntegerOf(value: unknown, fallback: number, min: number, max: number): number {

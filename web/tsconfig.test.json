@@ -23,6 +23,8 @@
     "src/history.test.ts",
     "src/internals.ts",
     "src/internals.test.ts",
+    "src/live-store.ts",
+    "src/live-store.test.ts",
     "src/markdown.ts",
     "src/markdown.test.ts",
     "src/models.ts",

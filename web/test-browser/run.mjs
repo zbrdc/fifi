@@ -155,13 +155,34 @@ try {
   await send("Runtime.enable");
   await send("Fetch.enable", { patterns: [{ urlPattern: BASE + "/v1/*" }, { urlPattern: BASE + "/health" }, { urlPattern: BASE + "/ready" }] });
   await send("Page.addScriptToEvaluateOnNewDocument", {
-    source: "localStorage.setItem('fifi-settings', JSON.stringify({apiKey:'test', theme:'system', model:'fake', drawer:{temperature:0.7,topP:1,topK:0,maxTokens:2048,thinking:'default',systemMessage:'',recordTrace:false}}));",
+    source: "localStorage.setItem('fifi-settings', JSON.stringify({theme:'system', model:'fake', inspectorOpen:false, drawer:{temperature:null,topP:null,topK:null,maxTokens:2048,thinking:'default',systemMessage:'',recordTrace:false}}));",
   });
   await send("Page.navigate", { url: BASE + "/" });
   await waitFor(() => evaluate("!!document.querySelector('#composer-input')"), "composer");
 
-  // Streaming markdown: code box, highlight spans, copy button.
+  // Telemetry strip, model context option, inline param bar, and dockable inspector.
   await waitFor(() => evaluate("document.querySelector('#model-picker').value === 'fake' && !document.querySelector('#model-picker').disabled"), "chat model ready");
+  check("model picker includes context limit", await evaluate("document.querySelector('#model-picker option')?.textContent.includes('4,096 ctx') || document.querySelector('#model-picker option')?.textContent.includes('4.1k ctx')"));
+  check("telemetry strip shows GPU-wide VRAM and prefix hit rate", await evaluate(`(() => {
+    const strip = document.querySelector('#telemetry-strip');
+    return strip && !strip.hidden && strip.textContent.includes('GPU VRAM 1.0 GiB / 8.0 GiB') && strip.textContent.includes('Prefix 75%');
+  })()`));
+  check("inline param bar shows model default temperature and cycles thinking", await evaluate(`(() => {
+    const chips = [...document.querySelectorAll('.param-chip')];
+    const hasTemp = chips.some(c => c.textContent === 'Temp: model default');
+    const think = chips.find(c => c.textContent === 'Thinking: default');
+    if (!hasTemp || !think) return false;
+    think.click();
+    return [...document.querySelectorAll('.param-chip')].some(c => c.textContent === 'Thinking: on');
+  })()`));
+  check("inspector toggles open and closed cleanly", await evaluate(`(() => {
+    const btn = document.querySelector('#drawer-button');
+    btn.click();
+    const opened = document.querySelector('#view-chat').classList.contains('inspector-open');
+    btn.click();
+    const closed = !document.querySelector('#view-chat').classList.contains('inspector-open');
+    return opened && closed;
+  })()`));
   await evaluate("(() => { const i = document.querySelector('#composer-input'); i.focus(); i.value = 'hello'; i.dispatchEvent(new Event('input', {bubbles: true})); return true; })()");
   await waitFor(() => evaluate("!document.querySelector('#send-button').disabled"), "chat send ready");
   await evaluate("document.querySelector('#send-button').click(); true");

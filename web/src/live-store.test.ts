@@ -1,0 +1,137 @@
+import { test } from "node:test";
+import { deepStrictEqual, ok, strictEqual } from "node:assert";
+import { ApiError, type Model, type SystemInfo, type TelemetryInfo } from "./api.js";
+import {
+  EMPTY_SNAPSHOT,
+  LiveStore,
+  formatModelOption,
+  telemetryStripFacts,
+} from "./live-store.js";
+
+const sampleSystem: SystemInfo = {
+  version: "0.2.0",
+  backends_compiled: ["cuda"],
+  host: { cpu_threads: 16, mem_total_bytes: 32e9, mem_available_bytes: 16e9 },
+  engines: [
+    { id: "e1", model: "qwen36", state: "ready", context_limit: 180224, settings: [] },
+  ],
+};
+
+const sampleModels: Model[] = [
+  {
+    id: "qwen36",
+    object: "model",
+    created: 1700000000,
+    owned_by: "fifi",
+    engines: [
+      { id: "e1", model: "qwen36", state: "ready", cache: { kv_bytes: 1024, prefix_hits: 3, prefix_misses: 1 } },
+    ],
+  },
+];
+
+const sampleTelemetry: TelemetryInfo = {
+  gpus: [
+    {
+      index: 0,
+      name: "RTX 3090",
+      util_percent: 40,
+      mem_used_bytes: 2 * 1024 ** 3,
+      mem_total_bytes: 24 * 1024 ** 3,
+      temp_c: 52,
+      power_w: 110,
+    },
+  ],
+  source: "nvidia-smi",
+  error: null,
+};
+
+test("LiveStore replaces the snapshot completely on offline transitions", async () => {
+  let online = true;
+  let clock = 1000;
+  const store = new LiveStore({
+    getHealth: async () => {
+      if (!online) throw new ApiError("down", "network", 0);
+      return { status: "ok" };
+    },
+    getReady: async () => ({ status: "ready" }),
+    listModels: async () => ({ data: sampleModels }),
+    getSystem: async () => sampleSystem,
+    getTelemetry: async () => sampleTelemetry,
+    now: () => (clock += 500),
+  });
+
+  const up = await store.refresh();
+  strictEqual(up.healthOk, true);
+  strictEqual(up.readyOk, true);
+  strictEqual(up.unauthorized, false);
+  strictEqual(up.models?.length, 1);
+
+  online = false;
+  const down = await store.refresh();
+  strictEqual(down.healthOk, false);
+  strictEqual(down.readyOk, false);
+  strictEqual(down.models, null);
+  strictEqual(down.system, null);
+  strictEqual(down.telemetry, null);
+  ok(down.checkedAt > up.checkedAt);
+});
+
+test("LiveStore flags unauthorized without hiding health/readiness", async () => {
+  const unauth = async () => {
+    throw new ApiError("Unauthorized", "unauthorized", 401);
+  };
+  const store = new LiveStore({
+    getHealth: async () => ({ status: "ok" }),
+    getReady: async () => ({ status: "ready" }),
+    listModels: unauth,
+    getSystem: unauth,
+    getTelemetry: unauth,
+    now: () => 2000,
+  });
+
+  const snap = await store.refresh();
+  strictEqual(snap.healthOk, true);
+  strictEqual(snap.readyOk, true);
+  strictEqual(snap.unauthorized, true);
+  strictEqual(snap.modelsError, "unauthorized");
+});
+
+test("formatModelOption appends context limit only when positive", () => {
+  strictEqual(formatModelOption("qwen36", sampleSystem), "qwen36 · 180k ctx");
+  strictEqual(formatModelOption("other", sampleSystem), "other");
+  strictEqual(formatModelOption("qwen36", null), "qwen36");
+});
+
+test("telemetryStripFacts labels GPU-wide VRAM honestly and hides prefix % without lookups", () => {
+  const snap = {
+    ...EMPTY_SNAPSHOT,
+    healthOk: true,
+    readyOk: true,
+    models: sampleModels,
+    system: sampleSystem,
+    telemetry: sampleTelemetry,
+    checkedAt: 1,
+  };
+  const facts = telemetryStripFacts(snap, "qwen36", { kind: "last", tokPerSec: 84.34 });
+  deepStrictEqual(
+    facts.map((f) => f.label),
+    ["Last 84.3 tok/s", "GPU VRAM 2.0 GiB / 24.0 GiB", "Prefix 75%"]
+  );
+  ok(facts[1]!.title.includes("all processes"));
+
+  const noLookups = {
+    ...snap,
+    models: [
+      {
+        ...sampleModels[0]!,
+        engines: [{ id: "e1", model: "qwen36", state: "ready" as const, cache: { kv_bytes: 0, prefix_hits: 0, prefix_misses: 0 } }],
+      },
+    ],
+  };
+  deepStrictEqual(
+    telemetryStripFacts(noLookups, "qwen36", { kind: "live", tokPerSec: 120.0 }).map((f) => f.label),
+    ["Live 120.0 tok/s", "GPU VRAM 2.0 GiB / 24.0 GiB"]
+  );
+
+  deepStrictEqual(telemetryStripFacts({ ...snap, unauthorized: true }, "qwen36"), []);
+});

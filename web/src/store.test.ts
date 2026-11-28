@@ -51,6 +51,7 @@ test("valid stored settings pass through unchanged", () => {
   const raw = {
     theme: "dark",
     model: "fifi-8b",
+    inspectorOpen: true,
     drawer: {
       temperature: 0.2,
       topP: 0.9,
@@ -64,6 +65,7 @@ test("valid stored settings pass through unchanged", () => {
   deepStrictEqual(coerceSettings(raw), {
     theme: "dark",
     model: "fifi-8b",
+    inspectorOpen: true,
     drawer: {
       temperature: 0.2,
       topP: 0.9,
@@ -74,6 +76,18 @@ test("valid stored settings pass through unchanged", () => {
       recordTrace: true,
     },
   });
+});
+
+test("explicitly saved legacy sampling numbers (e.g. temperature 0.7, topP 1) are preserved", () => {
+  const saved = coerceSettings({
+    theme: "system",
+    model: "qwen36",
+    drawer: { temperature: 0.7, topP: 1, topK: 0, maxTokens: 2048, thinking: "default", systemMessage: "" },
+  });
+  strictEqual(saved.drawer.temperature, 0.7);
+  strictEqual(saved.drawer.topP, 1);
+  // Legacy topK 0 meant "unset", so it maps to null (model default).
+  strictEqual(saved.drawer.topK, null);
 });
 
 test("a wrong-typed field falls back to its default", () => {
@@ -162,13 +176,13 @@ test("out-of-contract drawer values fall back to the field default", () => {
 
 test("the exact contract boundary values are accepted", () => {
   const lower = coerceSettings({
-    drawer: { ...baseDrawer, temperature: 0, topP: 0, topK: 0, maxTokens: 1 },
+    drawer: { ...baseDrawer, temperature: 0, topP: 0, topK: 1, maxTokens: 1 },
   });
   deepStrictEqual(lower.drawer, {
     ...baseDrawer,
     temperature: 0,
     topP: 0,
-    topK: 0,
+    topK: 1,
     maxTokens: 1,
   });
   const upper = coerceSettings({ drawer: { ...baseDrawer, temperature: 2, topP: 1 } });

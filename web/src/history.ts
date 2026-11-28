@@ -41,9 +41,12 @@ export function buildChatBody(settings: Settings, messages: ChatMessage[]): Chat
   return {
     model: settings.model === "" ? undefined : settings.model,
     messages,
-    temperature: settings.drawer.temperature,
-    top_p: settings.drawer.topP,
-    top_k: settings.drawer.topK > 0 ? settings.drawer.topK : undefined,
+    temperature: settings.drawer.temperature === null ? undefined : settings.drawer.temperature,
+    top_p: settings.drawer.topP === null ? undefined : settings.drawer.topP,
+    top_k:
+      settings.drawer.topK !== null && settings.drawer.topK > 0
+        ? settings.drawer.topK
+        : undefined,
     max_tokens: settings.drawer.maxTokens,
     "x-thinking": settings.drawer.thinking,
     "x-sample-trace": settings.drawer.recordTrace ? true : undefined,

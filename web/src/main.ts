@@ -1,14 +1,20 @@
 /**
- * Views own their content; this module owns the shell: routing, the
- * status pill, the model picker, the chat list.
+ * Views own their content; this module owns the shell: routing, shared
+ * live telemetry, inline authentication, the model picker, and the chat list.
  */
 
-import { ApiError, getHealth, getReady, listModels, type Model } from "./api";
+import { type Model } from "./api";
 import { AboutView, applyTheme } from "./about";
 import { ChatView } from "./chat";
 import { Drawer } from "./drawer";
 import { InternalsView } from "./internals";
 import { fixture as routingFixture } from "./internals.fixture";
+import {
+  LiveStore,
+  formatModelOption,
+  telemetryStripFacts,
+  type LiveSnapshot,
+} from "./live-store";
 import { MonitorView } from "./monitor";
 import { ModelsView } from "./models";
 import { noticeList } from "./notices";
@@ -19,16 +25,19 @@ import { TraceView } from "./trace";
 import {
   deleteChat,
   listChats,
+  loadApiKey,
   putChat,
   loadSettings,
   onSettingsChange,
   onStorageError,
+  saveApiKey,
   saveSettings,
   type ChatRecord,
+  type ThemeChoice,
 } from "./store";
 
 type ViewName = "chat" | "models" | "monitor" | "internals" | "trace" | "about";
-type PillState = "offline" | "starting" | "ready" | "busy" | "error";
+type PillState = "offline" | "starting" | "ready" | "busy" | "error" | "auth";
 
 const pillLabels: Record<PillState, string> = {
   offline: "Offline",
@@ -36,6 +45,7 @@ const pillLabels: Record<PillState, string> = {
   ready: "Ready",
   busy: "Busy",
   error: "Error",
+  auth: "API key needed",
 };
 
 function el<T extends HTMLElement>(id: string): T {
@@ -43,7 +53,6 @@ function el<T extends HTMLElement>(id: string): T {
   if (found === null) throw new Error("Missing element #" + id);
   return found as T;
 }
-
 
 function announce(text: string): void {
   const region = document.getElementById("live-region");
@@ -60,12 +69,27 @@ function main(): void {
   const newChatButton = el<HTMLButtonElement>("new-chat");
   const viewTitle = el<HTMLElement>("view-title");
   const modelPicker = el<HTMLSelectElement>("model-picker");
-  const pill = el<HTMLElement>("status-pill");
+  const telemetryStrip = el<HTMLButtonElement>("telemetry-strip");
+  const drawerButton = el<HTMLButtonElement>("drawer-button");
+  const pill = el<HTMLButtonElement>("status-pill");
   const pillLabel = el<HTMLElement>("status-label");
+  const authBar = el<HTMLFormElement>("auth-bar");
+  const authReason = el<HTMLElement>("auth-bar-reason");
+  const authInput = el<HTMLInputElement>("auth-bar-input");
+  const authShow = el<HTMLButtonElement>("auth-bar-show");
+  const authForget = el<HTMLButtonElement>("auth-bar-forget");
+  const authClose = el<HTMLButtonElement>("auth-bar-close");
+  const authTrigger = el<HTMLButtonElement>("auth-trigger");
+  const versionLink = el<HTMLAnchorElement>("server-version-link");
 
   const about = new AboutView(el<HTMLElement>("view-about"));
   const monitor = new MonitorView(el<HTMLElement>("view-monitor"));
-  const drawer = new Drawer(el<HTMLElement>("drawer-root"));
+  const drawer = new Drawer(el<HTMLElement>("view-chat"), el<HTMLElement>("chat-inspector-host"), {
+    onToggle: (open) => {
+      drawerButton.setAttribute("aria-expanded", String(open));
+      drawerButton.classList.toggle("is-active", open);
+    },
+  });
 
   const noticeHost = document.createElement("div");
   noticeHost.className = "notice-host";
@@ -120,56 +144,78 @@ function main(): void {
 
   onStorageError((message) => showNotice(message));
 
+  let authManualOpen = false;
+  let lastReplyTokPerSec: number | null = null;
   let streaming = false;
-  const chat = new ChatView(
-    el<HTMLElement>("chat-column"),
-    el<HTMLElement>("chat-scroll"),
-    el<HTMLTextAreaElement>("composer-input"),
-    el<HTMLButtonElement>("send-button"),
-    el<HTMLElement>("send-icon"),
-    el<HTMLElement>("stop-icon"),
-    {
-      onBusyChange: (busy) => {
-        streaming = busy;
-        if (busy) setPill("busy");
-        else setPill(serverReady ? "ready" : serverReachable ? "starting" : "offline");
-      },
-      onUnauthorized: () => {
-        showView("about");
-        about.focusApiKey("The server rejected the API key. Enter the correct key, then send again.");
-      },
-      onChatsChanged: () => void renderChatList(),
-      onNotice: (text) => showNotice(text),
-      onAnnounce: (text) => announce(text),
-      onShowTrace: (message) => {
-        new TraceView(el<HTMLElement>("view-trace"), message, () => showView("chat"));
-        showView("trace");
-      },
-    }
-  );
-
-  let serverReachable = false;
-  let serverReady = false;
+  let latestSnapshot: LiveSnapshot | null = null;
   let currentPill: PillState = "offline";
+  let currentView: ViewName = "chat";
+
+  function syncAuthControls(): void {
+    const hasKey = loadApiKey() !== "";
+    authForget.hidden = !hasKey;
+    authTrigger.textContent = hasKey ? "API key · set" : "API key";
+  }
+
+  function openAuthBar(reason: string, focus = true): void {
+    authManualOpen = true;
+    authReason.textContent = reason;
+    authInput.value = loadApiKey();
+    syncAuthControls();
+    authBar.hidden = false;
+    if (focus) authInput.focus();
+  }
+
+  function closeAuthBar(): void {
+    authManualOpen = false;
+    authBar.hidden = true;
+  }
 
   function setPill(state: PillState): void {
     if (state === currentPill) return;
     currentPill = state;
-    pill.className = "pill pill-" + state;
+    const cssState = state === "auth" ? "busy" : state;
+    pill.className = "pill pill-" + cssState;
     pillLabel.textContent = pillLabels[state];
+    pill.title =
+      state === "auth"
+        ? "Enter API key to unlock the server"
+        : "Open Monitor";
     announce(pillLabels[state]);
   }
 
-  let models: Model[] | null = null;
-  let modelsUnauthorized = false;
-  let currentView: ViewName = "chat";
+  const liveStore = new LiveStore();
 
-  function renderPicker(): void {
+  function renderTelemetryStrip(snap: LiveSnapshot): void {
+    const modelId = loadSettings().model;
+    const speed =
+      lastReplyTokPerSec !== null ? { kind: "last" as const, tokPerSec: lastReplyTokPerSec } : null;
+    const facts = telemetryStripFacts(snap, modelId, speed);
+    telemetryStrip.textContent = "";
+    telemetryStrip.hidden = facts.length === 0;
+    for (let i = 0; i < facts.length; i++) {
+      const fact = facts[i]!;
+      if (i > 0) {
+        const sep = document.createElement("span");
+        sep.className = "strip-sep";
+        sep.setAttribute("aria-hidden", "true");
+        sep.textContent = "\u00b7";
+        telemetryStrip.append(sep);
+      }
+      const span = document.createElement("span");
+      span.className = "strip-item";
+      span.textContent = fact.label;
+      span.title = fact.title;
+      telemetryStrip.append(span);
+    }
+  }
+
+  function renderPicker(models: Model[] | null, unauthorized: boolean, snap: LiveSnapshot): void {
     const settings = loadSettings();
     modelPicker.textContent = "";
     if (models === null || models.length === 0) {
       const option = document.createElement("option");
-      option.textContent = modelsUnauthorized ? "API key needed" : "No models";
+      option.textContent = unauthorized ? "API key needed" : "No models";
       option.value = "";
       modelPicker.append(option);
       modelPicker.disabled = true;
@@ -179,7 +225,7 @@ function main(): void {
     for (const model of models) {
       const option = document.createElement("option");
       option.value = model.id;
-      option.textContent = model.id;
+      option.textContent = formatModelOption(model.id, snap.system);
       if (model.id === settings.model) option.selected = true;
       modelPicker.append(option);
     }
@@ -192,71 +238,153 @@ function main(): void {
     }
   }
 
+  function applySnapshot(snap: LiveSnapshot): void {
+    latestSnapshot = snap;
+    chat.setOffline(!snap.healthOk);
+    renderPicker(snap.models, snap.unauthorized, snap);
+    renderTelemetryStrip(snap);
+    about.updateModels(snap.models);
+
+    if (snap.system?.version) {
+      versionLink.textContent = "v" + snap.system.version;
+    }
+
+    if (!streaming) {
+      if (!snap.healthOk) setPill("offline");
+      else if (snap.unauthorized) setPill("auth");
+      else setPill(snap.readyOk ? "ready" : "starting");
+    }
+
+    if (snap.healthOk && snap.unauthorized) {
+      if (authBar.hidden) {
+        authReason.textContent = "API key required";
+        syncAuthControls();
+        authBar.hidden = false;
+      }
+    } else if (!authManualOpen) {
+      authBar.hidden = true;
+    }
+  }
+
+  liveStore.subscribe(applySnapshot);
+
+  const chat = new ChatView(
+    el<HTMLElement>("chat-column"),
+    el<HTMLElement>("chat-scroll"),
+    el<HTMLTextAreaElement>("composer-input"),
+    el<HTMLButtonElement>("send-button"),
+    el<HTMLElement>("send-icon"),
+    el<HTMLElement>("stop-icon"),
+    {
+      onBusyChange: (busy) => {
+        streaming = busy;
+        if (busy) {
+          setPill("busy");
+        } else if (latestSnapshot !== null) {
+          applySnapshot(latestSnapshot);
+          void triggerRefresh(true);
+        } else {
+          setPill("offline");
+        }
+      },
+      onUnauthorized: () => {
+        openAuthBar("The server rejected the API key. Enter the correct key, then send again.", true);
+      },
+      onChatsChanged: () => void renderChatList(),
+      onNotice: (text) => showNotice(text),
+      onAnnounce: (text) => announce(text),
+      onShowTrace: (message) => {
+        new TraceView(el<HTMLElement>("view-trace"), message, () => showView("chat"));
+        showView("trace");
+      },
+      onOpenInspector: (field) => drawer.open(field),
+      onReplySpeed: (tokPerSec) => {
+        lastReplyTokPerSec = tokPerSec;
+        if (latestSnapshot !== null) renderTelemetryStrip(latestSnapshot);
+      },
+    }
+  );
+
   modelPicker.addEventListener("change", () => {
     saveSettings({ ...loadSettings(), model: modelPicker.value });
+    if (latestSnapshot !== null) renderTelemetryStrip(latestSnapshot);
   });
 
-  async function refreshModels(): Promise<void> {
-    try {
-      // Bound the poll: a hanging /v1/models must not wedge pollOutstanding.
-      const list = await listModels(AbortSignal.timeout(4000));
-      models = list.data;
-      modelsUnauthorized = false;
-    } catch (err) {
-      if (err instanceof ApiError && err.code === "unauthorized") {
-        modelsUnauthorized = true;
-        renderPicker();
-        return;
-      }
-      return; // Keep the last known list on a transient failure.
+  telemetryStrip.addEventListener("click", () => {
+    window.location.hash = "#monitor";
+  });
+
+  pill.addEventListener("click", () => {
+    if (currentPill === "auth") {
+      openAuthBar("Enter the server API key to unlock models and telemetry.", true);
+    } else {
+      window.location.hash = "#monitor";
     }
-    renderPicker();
-    about.updateModels(models);
+  });
+
+  authShow.addEventListener("click", () => {
+    const reveal = authInput.type === "password";
+    authInput.type = reveal ? "text" : "password";
+    authShow.textContent = reveal ? "Hide" : "Show";
+    authShow.setAttribute("aria-pressed", String(reveal));
+  });
+
+  authBar.addEventListener("submit", (e) => {
+    e.preventDefault();
+    saveApiKey(authInput.value.trim());
+    syncAuthControls();
+    closeAuthBar();
+    void triggerRefresh(true);
+    if (currentView === "models") void modelsView.refresh(true);
+  });
+
+  authForget.addEventListener("click", () => {
+    saveApiKey("");
+    authInput.value = "";
+    syncAuthControls();
+    void triggerRefresh(true);
+  });
+
+  authClose.addEventListener("click", closeAuthBar);
+
+  authTrigger.addEventListener("click", () => {
+    if (!authBar.hidden) closeAuthBar();
+    else openAuthBar("Kept in memory for this page only.", true);
+    closeSidebar();
+  });
+
+  const themeButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>("#theme-segmented button[data-theme-choice]")
+  );
+  function syncThemeButtons(choice: ThemeChoice): void {
+    for (const b of themeButtons) {
+      b.setAttribute("aria-pressed", String(b.dataset.themeChoice === choice));
+    }
   }
+  for (const b of themeButtons) {
+    b.addEventListener("click", () => {
+      const choice = b.dataset.themeChoice as ThemeChoice;
+      saveSettings({ ...loadSettings(), theme: choice });
+    });
+  }
+  syncThemeButtons(loadSettings().theme);
+  syncAuthControls();
 
   let pollOutstanding = false;
 
-  async function poll(): Promise<void> {
-    if (pollOutstanding) return; // Skip a tick while a poll is in flight.
+  async function triggerRefresh(force = false): Promise<void> {
+    if (pollOutstanding && !force) return;
     pollOutstanding = true;
     try {
-      // The live speed panel: whenever the Monitor view is on
-      // screen — server up, starting, or down — the poll calls the full
-      // guarded refresh, so health, readiness, models, and the ring move
-      // under one truth and one timestamp; a dead engine can never keep
-      // last-good "runs"/"ready" next to a current time. The decision
-      // lives in the DOM-free panel module (pollPlan) and is table-tested
-      // there, offline row included. The extra fetches per tick are cheap;
-      // correctness beats the saving.
+      const snap = await liveStore.refresh(force);
       if (
         pollPlan({
           monitorVisible: currentView === "monitor",
-          lastKnownServerReady: serverReady,
+          lastKnownServerReady: snap.readyOk,
         }).refreshMonitor
       ) {
         await monitor.refresh();
       }
-      try {
-        await getHealth(AbortSignal.timeout(4000));
-        serverReachable = true;
-      } catch {
-        serverReachable = false;
-      }
-      if (!serverReachable) {
-        serverReady = false;
-        chat.setOffline(true);
-        if (!streaming) setPill("offline");
-        return;
-      }
-      chat.setOffline(false);
-      try {
-        await getReady(AbortSignal.timeout(4000));
-        serverReady = true;
-      } catch {
-        serverReady = false;
-      }
-      if (!streaming) setPill(serverReady ? "ready" : "starting");
-      if (serverReady) await refreshModels();
     } finally {
       pollOutstanding = false;
     }
@@ -324,6 +452,7 @@ function main(): void {
         chat.openChat(record.id).catch(() => {
           // openChat reports read failures through its own notice hook.
         });
+        if (currentView !== "chat") window.location.hash = "#chat";
         closeSidebar();
       });
       const startRename = (): void => {
@@ -382,7 +511,6 @@ function main(): void {
         try {
           await deleteChat(record.id);
         } catch (err) {
-          // The chat still exists; lift the dead mark so replies keep saving.
           chat.unforgetChat(record.id);
           showNotice(
             "Could not delete this chat: " +
@@ -400,6 +528,7 @@ function main(): void {
 
   newChatButton.addEventListener("click", () => {
     chat.newChat();
+    if (currentView !== "chat") window.location.hash = "#chat";
     void renderChatList();
     closeSidebar();
   });
@@ -433,13 +562,12 @@ function main(): void {
       else link.removeAttribute("aria-current");
     }
     viewTitle.textContent = viewTitles[name];
-    const drawerButton = document.getElementById("drawer-button");
-    if (drawerButton !== null) drawerButton.hidden = name !== "chat";
+    drawerButton.hidden = name !== "chat";
     if (name === "monitor") void monitor.refresh();
     else monitor.closeRequestDetail();
     if (name === "models") void modelsView.refresh();
     else modelsView.closeDownloads();
-    if (name === "about") about.updateModels(models);
+    if (name === "about") about.updateModels(latestSnapshot?.models ?? null);
     if (name === "chat") el<HTMLTextAreaElement>("composer-input").focus();
   }
 
@@ -453,7 +581,7 @@ function main(): void {
 
   window.addEventListener("hashchange", () => showView(routeFromHash()));
 
-  el<HTMLButtonElement>("drawer-button").addEventListener("click", () => drawer.open());
+  drawerButton.addEventListener("click", () => drawer.toggle());
   document.addEventListener("keydown", (e) => drawer.handleKeydown(e));
 
   function closeSidebar(): void {
@@ -472,12 +600,20 @@ function main(): void {
 
   onSettingsChange((settings) => {
     applyTheme(settings.theme);
+    syncThemeButtons(settings.theme);
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) void triggerRefresh(false);
   });
 
   showView(routeFromHash());
+  drawer.restoreDocked(loadSettings().inspectorOpen);
   void renderChatList();
-  void poll();
-  window.setInterval(() => void poll(), 5000);
+  void triggerRefresh(false);
+  window.setInterval(() => {
+    if (!document.hidden) void triggerRefresh(false);
+  }, 5000);
 
   void sidebar;
 }

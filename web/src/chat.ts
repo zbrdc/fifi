@@ -17,6 +17,7 @@ import {
   deleteChat,
   getChat,
   loadSettings,
+  onSettingsChange,
   saveSettings,
   newChatRecord,
   newUiMessage,
@@ -25,6 +26,7 @@ import {
   type TraceSeg,
   type UiMessage,
 } from "./store";
+import type { InspectorField } from "./drawer";
 import { formatDuration, formatSpeed, formatTokens } from "./format";
 import { DeadChats } from "./deadchats";
 import { SendGate } from "./sendgate";
@@ -41,6 +43,10 @@ export interface ChatHooks {
   onAnnounce(text: string): void;
   /** The user asked to inspect a reply's sampler trace. */
   onShowTrace(message: UiMessage): void;
+  /** The user clicked an inline parameter chip and wants the inspector focused there. */
+  onOpenInspector?(field?: InspectorField): void;
+  /** Reported after a completed reply with positive decode speed. */
+  onReplySpeed?(tokPerSec: number): void;
 }
 
 const utf8 = new TextEncoder();
@@ -96,6 +102,7 @@ export class ChatView {
   /** Large pastes held as composer attachments until Send. */
   private pendingPastes: string[] = [];
   private pasteTray: HTMLElement | null = null;
+  private paramBar: HTMLElement | null = null;
   /** Text files held as attachments; sent as fenced blocks. */
   private pendingFiles: { name: string; text: string }[] = [];
   /** Image attachments: previewed, but a text-only engine cannot take
@@ -141,8 +148,10 @@ export class ChatView {
       this.updateSendEnabled();
       this.input.focus();
     });
+    this.buildParamBar();
     this.buildPasteTray();
     this.buildAttachButton();
+    onSettingsChange(() => this.renderParamBar());
     this.sendButton.addEventListener("click", () => {
       if (this.controller !== null) this.controller.abort();
       else void this.send();
@@ -249,6 +258,106 @@ export class ChatView {
     this.renderPasteTray();
   }
 
+  /** Inline parameter strip above the composer: shows active settings at a glance
+   * so sampling overrides, thinking mode, and system prompts are never hidden. */
+  private buildParamBar(): void {
+    const wrap = this.input.closest(".composer-wrap");
+    const composer = this.input.closest(".composer");
+    if (wrap === null || composer === null) return;
+    const bar = document.createElement("div");
+    bar.className = "param-bar";
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", "Active request settings");
+    wrap.insertBefore(bar, composer);
+    this.paramBar = bar;
+    this.renderParamBar();
+  }
+
+  private renderParamBar(): void {
+    const bar = this.paramBar;
+    if (bar === null) return;
+    const d = loadSettings().drawer;
+    bar.textContent = "";
+
+    const chip = (
+      label: string,
+      active: boolean,
+      title: string,
+      onClick: () => void
+    ): HTMLButtonElement => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "param-chip" + (active ? " is-active" : "");
+      btn.textContent = label;
+      btn.title = title;
+      btn.addEventListener("click", onClick);
+      return btn;
+    };
+
+    bar.append(
+      chip(
+        d.temperature === null ? "Temp: model default" : "Temp: " + d.temperature,
+        d.temperature !== null,
+        "Temperature — click to edit in inspector",
+        () => this.hooks.onOpenInspector?.("temperature")
+      )
+    );
+    if (d.topP !== null) {
+      bar.append(
+        chip("Top p: " + d.topP, true, "Top p override — click to edit in inspector", () =>
+          this.hooks.onOpenInspector?.("topP")
+        )
+      );
+    }
+    if (d.topK !== null) {
+      bar.append(
+        chip("Top k: " + d.topK, true, "Top k override — click to edit in inspector", () =>
+          this.hooks.onOpenInspector?.("topK")
+        )
+      );
+    }
+    bar.append(
+      chip(
+        "Max: " + d.maxTokens,
+        d.maxTokens !== 2048,
+        "Max output tokens — click to edit in inspector",
+        () => this.hooks.onOpenInspector?.("maxTokens")
+      )
+    );
+    const nextThinking: Record<typeof d.thinking, typeof d.thinking> = {
+      default: "on",
+      on: "off",
+      off: "default",
+    };
+    bar.append(
+      chip(
+        "Thinking: " + d.thinking,
+        d.thinking !== "default",
+        "Click to cycle thinking mode (default → on → off)",
+        () => {
+          const s = loadSettings();
+          saveSettings({ ...s, drawer: { ...s.drawer, thinking: nextThinking[s.drawer.thinking] } });
+        }
+      )
+    );
+    const hasSystem = d.systemMessage.trim() !== "";
+    bar.append(
+      chip(
+        hasSystem ? "System: set" : "System",
+        hasSystem,
+        hasSystem ? "System prompt active — click to edit" : "Add a system prompt",
+        () => this.hooks.onOpenInspector?.("systemMessage")
+      )
+    );
+    if (d.recordTrace) {
+      bar.append(
+        chip("Trace: on", true, "Sampler trace armed — click to configure", () =>
+          this.hooks.onOpenInspector?.("recordTrace")
+        )
+      );
+    }
+  }
+
   /** Attach button and hidden file input at the composer's left edge,
    * plus drag-and-drop onto the composer. */
   private buildAttachButton(): void {
@@ -264,46 +373,6 @@ export class ChatView {
       if (picker.files !== null) void this.addFiles(picker.files);
       picker.value = "";
     });
-    const paramsBtn = document.createElement("button");
-    paramsBtn.type = "button";
-    paramsBtn.className = "attach-btn";
-    paramsBtn.textContent = "Params";
-    paramsBtn.title = "Sampling parameters for the next replies";
-    const panel = document.createElement("div");
-    panel.className = "params-pop";
-    panel.hidden = true;
-    const current = loadSettings().drawer;
-    const numberField = (label: string, value: number, step: string, apply: (n: number) => void): HTMLElement => {
-      const wrap = document.createElement("label");
-      wrap.className = "params-field";
-      const name = document.createElement("span");
-      name.textContent = label;
-      const input = document.createElement("input");
-      input.type = "number";
-      input.step = step;
-      input.value = String(value);
-      input.addEventListener("change", () => {
-        const n = Number(input.value);
-        if (Number.isFinite(n)) apply(n);
-      });
-      wrap.append(name, input);
-      return wrap;
-    };
-    panel.append(
-      numberField("Temperature", current.temperature, "0.1", (n) => {
-        const s = loadSettings();
-        saveSettings({ ...s, drawer: { ...s.drawer, temperature: n } });
-      }),
-      numberField("Max tokens", current.maxTokens, "1", (n) => {
-        const s = loadSettings();
-        saveSettings({ ...s, drawer: { ...s.drawer, maxTokens: Math.max(1, Math.round(n)) } });
-      })
-    );
-    paramsBtn.addEventListener("click", () => {
-      panel.hidden = !panel.hidden;
-    });
-    composer.insertBefore(paramsBtn, this.input);
-    wrap.insertBefore(panel, composer);
     const button = document.createElement("button");
     button.type = "button";
     button.className = "attach-btn";
@@ -752,6 +821,14 @@ export class ChatView {
       assistant.errorMessage = errorMessage;
       if (usage !== undefined) assistant.usage = usage;
       assistant.durationMs = performance.now() - this.startedAt;
+      if (
+        state === "complete" &&
+        assistant.usage !== undefined &&
+        assistant.usage.completion_tokens > 0 &&
+        assistant.durationMs > 0
+      ) {
+        this.hooks.onReplySpeed?.((assistant.usage.completion_tokens / assistant.durationMs) * 1000);
+      }
       if (dom !== null) dom.meta.textContent = this.buildMeta(assistant).textContent;
       if (!this.deadChats.has(chat.id)) {
         chat.updatedAt = Date.now();
