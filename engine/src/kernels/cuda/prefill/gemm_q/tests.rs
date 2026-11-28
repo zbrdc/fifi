@@ -217,6 +217,21 @@ fn gguf_of(ty: GemmQType) -> GgufType {
     }
 }
 
+fn make_q50_weights(n: usize, k: usize, seed: u64) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let blocks = n * (k / 32);
+    let mut out = Vec::with_capacity(blocks * 22);
+    for _ in 0..blocks {
+        // Positive normal FP16 scale in ~[0.0625, 0.5] (bit patterns 0x2c00..=0x3800).
+        let d_bits: u16 = 0x2c00 + (rng.below(0x0c01) as u16);
+        out.extend_from_slice(&d_bits.to_le_bytes());
+        for _ in 0..20 {
+            out.push((rng.next_u64() & 0xff) as u8);
+        }
+    }
+    out
+}
+
 fn make_nvfp4_weights(n: usize, k: usize, seed: u64) -> Vec<u8> {
     let mut rng = Rng::new(seed);
     let blocks = n * (k / 64);
@@ -235,6 +250,7 @@ fn make_nvfp4_weights(n: usize, k: usize, seed: u64) -> Vec<u8> {
 
 fn make_weights(ty: GemmQType, n: usize, k: usize, seed: u64) -> Vec<u8> {
     match ty {
+        GemmQType::Q50 => make_q50_weights(n, k, seed),
         GemmQType::Nvfp4 => make_nvfp4_weights(n, k, seed),
         other => testkit::weight_source(gguf_of(other), n, k),
     }
@@ -1561,7 +1577,7 @@ fn gemm_q_mmid_matches_or_beats_vendored_mmq_mmid_accuracy() {
     // Build vendored mmq_mmid ids and assert bit-identical permutation & bounds
     let mmq_ids_g = testkit::upload_filled(&ctx, 0, tc * 4);
     let mmq_ids_src1 = testkit::upload_filled(&ctx, 0, tc * 4);
-    let mmq_ids_dst_len = ids_dst_ints(shape.m, shape.top_k).expect("ids_dst_ints");
+    let mmq_ids_dst_len = ids_dst_ints(tc, shape.m).expect("ids_dst_ints");
     let mmq_ids_dst = testkit::upload_filled(&ctx, 0, mmq_ids_dst_len * 4);
     let mmq_bounds = testkit::upload_filled(&ctx, 0, (shape.n_experts + 1) * 4);
     let mmq_built = ctx
@@ -1768,7 +1784,7 @@ fn gemm_q_mmid_vs_mmq_mmid_throughput_ab() {
 
     let mmq_ids_g = testkit::upload_filled(&ctx, 0, tc * 4);
     let mmq_ids_src1 = testkit::upload_filled(&ctx, 0, tc * 4);
-    let mmq_ids_dst_len = ids_dst_ints(shape.m, shape.top_k).expect("ids_dst_ints");
+    let mmq_ids_dst_len = ids_dst_ints(tc, shape.m).expect("ids_dst_ints");
     let mmq_ids_dst = testkit::upload_filled(&ctx, 0, mmq_ids_dst_len * 4);
     let mmq_bounds = testkit::upload_filled(&ctx, 0, (shape.n_experts + 1) * 4);
     let mmq_built = ctx
