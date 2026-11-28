@@ -287,7 +287,7 @@ fn metal_walk_plain_dense_ffn_and_head_matches_cpu_reference() {
                 Some("blk.0.ffn_norm.weight".to_owned()),
             ],
             site: Site::Plain,
-            mixer: Mixer::Relative { slot: 0 },
+            mixer: Mixer::relative(0),
             forward: Forward::Dense([
                 "blk.0.ffn_gate.weight".to_owned(),
                 "blk.0.ffn_up.weight".to_owned(),
