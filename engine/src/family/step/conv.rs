@@ -5,12 +5,15 @@
 //! ring states the order its rows are stored in ([`Order`]), so a variant that reads its past
 //! oldest first can share the ring's shape and health word with one that reads newest first.
 
+use super::rows::{DefaultDevice, Device};
 use crate::EngError;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::gdn_conv::{
     ConvCall as GdnConvCall, ConvShape as GdnConvShape,
 };
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::relative_prep::OutputConvShape;
-use crate::kernels::cuda::resident::short_conv::ConvCall;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
 /// From this many rows a thread of [`Variant::Silu`] walks this many rows of its channel.
@@ -78,17 +81,24 @@ fn silu_uses_rows_kernel(rows: usize) -> bool {
 }
 
 /// The past inputs of one convolution: `taps - 1` rows of `width` floats in `order`.
-#[derive(Clone, Copy)]
-pub(crate) struct Ring<'a> {
-    pub(crate) history: DeviceRange<'a>,
+pub(crate) struct Ring<'a, D: Device = DefaultDevice> {
+    pub(crate) history: D::Range<'a>,
     pub(crate) width: usize,
     pub(crate) taps: usize,
     pub(crate) order: Order,
 }
 
-impl<'a> Ring<'a> {
+impl<D: Device> Clone for Ring<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Device> Copy for Ring<'_, D> {}
+
+impl<'a, D: Device> Ring<'a, D> {
     /// A ring of `taps - 1` rows of `width` floats, the newest first.
-    pub(crate) fn newest_first(history: DeviceRange<'a>, width: usize, taps: usize) -> Self {
+    pub(crate) fn newest_first(history: D::Range<'a>, width: usize, taps: usize) -> Self {
         Self {
             history,
             width,
@@ -98,7 +108,7 @@ impl<'a> Ring<'a> {
     }
 
     /// A ring of `taps - 1` rows of `width` floats, the oldest first.
-    pub(crate) fn oldest_first(history: DeviceRange<'a>, width: usize, taps: usize) -> Self {
+    pub(crate) fn oldest_first(history: D::Range<'a>, width: usize, taps: usize) -> Self {
         Self {
             history,
             width,
@@ -112,35 +122,48 @@ impl<'a> Ring<'a> {
 /// channel `c` at `c * taps + t`), the output (exactly the input, or apart from it), a row
 /// the output is added into in the same launch, and the health word a value that is not
 /// finite marks.
-pub(crate) struct Row<'a> {
-    pub(crate) input: DeviceRange<'a>,
-    pub(crate) taps: DeviceRange<'a>,
-    pub(crate) out: DeviceRange<'a>,
-    pub(crate) add: Option<DeviceRange<'a>>,
-    pub(crate) health: DeviceRange<'a>,
+pub(crate) struct Row<'a, D: Device = DefaultDevice> {
+    pub(crate) input: D::Range<'a>,
+    pub(crate) taps: D::Range<'a>,
+    pub(crate) out: D::Range<'a>,
+    pub(crate) add: Option<D::Range<'a>>,
+    pub(crate) health: D::Range<'a>,
 }
 
-/// Convolves one row with `ring`'s past under `variant`, and moves the row into the ring.
+/// Convolves one row with `ring`'s past under `variant`, and moves the row into the ring, on
+/// [`DefaultDevice`].
 pub(crate) fn row(
-    ctx: &CudaContext,
-    stream: &DeviceStream,
+    ctx: &<DefaultDevice as Device>::Context,
+    stream: &<DefaultDevice as Device>::Stream,
     variant: Variant,
-    ring: Ring<'_>,
-    row: Row<'_>,
+    ring: Ring<'_, DefaultDevice>,
+    row: Row<'_, DefaultDevice>,
+) -> Result<(), EngError> {
+    row_on::<DefaultDevice>(ctx, stream, variant, ring, row)
+}
+
+/// Convolves one row with `ring`'s past under `variant`, and moves the row into the ring, on
+/// device `D`.
+pub(crate) fn row_on<D: Device>(
+    ctx: &D::Context,
+    stream: &D::Stream,
+    variant: Variant,
+    ring: Ring<'_, D>,
+    row: Row<'_, D>,
 ) -> Result<(), EngError> {
     check_order(variant, ring.order)?;
     match variant {
-        Variant::Residual => ctx.short_conv(
+        Variant::Residual => D::short_conv_row(
+            ctx,
             stream,
-            ConvCall {
-                input: row.input,
-                kernel: row.taps,
-                history: ring.history,
-                out: row.out,
-                state: row.add,
-                health: row.health,
-            },
-            (ring.width, ring.taps),
+            row.input,
+            row.taps,
+            ring.history,
+            row.out,
+            row.add,
+            row.health,
+            ring.width,
+            ring.taps,
         ),
         Variant::Silu => Err(EngError::BadRequest(
             "a Silu convolution runs through strided_rows, not row".into(),
@@ -151,6 +174,7 @@ pub(crate) fn row(
 /// The planes of a convolved chunk: `shape.rows` contiguous input rows, the `(taps - 1)`
 /// right-aligned oldest-first history rows before row 0, the channel-major taps, the
 /// `shape.rows` output rows, and the per-row status words a value that is not finite marks.
+#[cfg(feature = "native-cuda")]
 pub(crate) struct Rows<'a> {
     pub(crate) input: DeviceRange<'a>,
     pub(crate) history: DeviceRange<'a>,
@@ -159,6 +183,7 @@ pub(crate) struct Rows<'a> {
     pub(crate) status: DeviceRange<'a>,
 }
 
+#[cfg(feature = "native-cuda")]
 impl<'a> Rows<'a> {
     pub(crate) fn from_planes([input, history, taps, out, status]: [DeviceRange<'a>; 5]) -> Self {
         Self {
@@ -173,6 +198,7 @@ impl<'a> Rows<'a> {
 
 /// Convolves a chunk of rows under `variant`, leaving `rows.input` untouched so the caller can
 /// seed the next chunk or decode ring from its tail.
+#[cfg(feature = "native-cuda")]
 pub(crate) fn rows(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -195,6 +221,7 @@ pub(crate) fn rows(
 /// The planes of a strided causal convolution: `rows` input rows spaced `ld` floats apart (the
 /// first `ring.width` columns of each row are convolved), the channel-major taps (`width * taps`
 /// floats), and `rows` packed output rows (`rows * width` floats).
+#[cfg(feature = "native-cuda")]
 pub(crate) struct StridedRows<'a> {
     pub(crate) input: DeviceRange<'a>,
     pub(crate) taps: DeviceRange<'a>,
@@ -205,6 +232,7 @@ pub(crate) struct StridedRows<'a> {
 
 /// Convolves `rows.rows` strided rows with `ring`'s past under `variant`, advancing `ring` in
 /// place.
+#[cfg(feature = "native-cuda")]
 pub(crate) fn strided_rows(
     ctx: &CudaContext,
     stream: &DeviceStream,

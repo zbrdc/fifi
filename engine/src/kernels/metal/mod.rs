@@ -49,6 +49,7 @@ pub(crate) use resident::depth_attention::{
 };
 pub(crate) use resident::rms_norm::RmsNormCall;
 pub(crate) use resident::row_add::RowAddCall;
+pub(crate) use resident::short_conv::ShortConvCall;
 pub(crate) use resident::softcap::SoftcapCall;
 pub(crate) use resident::swiglu_rows::{SwigluRowsCall, SwigluRowsShape};
 pub(crate) use weights::{MetalWeight, MetalWeights, WeightMap};

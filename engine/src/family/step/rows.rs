@@ -46,6 +46,8 @@ use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::row_add::RowAddCall;
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::short_conv::ConvCall as CudaShortConvCall;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight};
 
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -57,8 +59,8 @@ use crate::kernels::metal::{
     DepthStates as MetalDepthStates, DepthStreamShape as MetalDepthStreamShape,
     DeviceBuffer as MetalBuffer, DeviceRange as MetalRange, GEMM_MAX_M, MetalContext, MetalFrame,
     MetalWeight, MetalWeights, RmsNormCall as MetalRmsNormCall, RowAddCall as MetalRowAddCall,
-    SoftcapCall as MetalSoftcapCall, SwigluRowsCall as MetalSwigluRowsCall,
-    SwigluRowsShape as MetalSwigluRowsShape,
+    ShortConvCall as MetalShortConvCall, SoftcapCall as MetalSoftcapCall,
+    SwigluRowsCall as MetalSwigluRowsCall, SwigluRowsShape as MetalSwigluRowsShape,
 };
 
 /// The default device backend for step types on this build target.
@@ -246,6 +248,20 @@ pub(crate) trait Device: Copy + 'static {
         health: Self::Range<'_>,
         width: usize,
         states: DepthStates,
+    ) -> Result<(), EngError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn short_conv_row(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        input: Self::Range<'_>,
+        taps: Self::Range<'_>,
+        history: Self::Range<'_>,
+        out: Self::Range<'_>,
+        add: Option<Self::Range<'_>>,
+        health: Self::Range<'_>,
+        width: usize,
+        taps_len: usize,
     ) -> Result<(), EngError>;
 }
 
@@ -1040,6 +1056,32 @@ impl Device for Cuda {
             },
         )
     }
+
+    fn short_conv_row(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        input: DeviceRange<'_>,
+        taps: DeviceRange<'_>,
+        history: DeviceRange<'_>,
+        out: DeviceRange<'_>,
+        add: Option<DeviceRange<'_>>,
+        health: DeviceRange<'_>,
+        width: usize,
+        taps_len: usize,
+    ) -> Result<(), EngError> {
+        ctx.short_conv(
+            stream,
+            CudaShortConvCall {
+                input,
+                kernel: taps,
+                history,
+                out,
+                state: add,
+                health,
+            },
+            (width, taps_len),
+        )
+    }
 }
 
 #[cfg(feature = "native-cuda")]
@@ -1500,6 +1542,30 @@ impl Device for Metal {
                 stride: states.stride,
             },
         )
+    }
+
+    fn short_conv_row(
+        _ctx: &MetalContext,
+        stream: &MetalFrame,
+        input: MetalRange<'_>,
+        taps: MetalRange<'_>,
+        history: MetalRange<'_>,
+        out: MetalRange<'_>,
+        add: Option<MetalRange<'_>>,
+        health: MetalRange<'_>,
+        width: usize,
+        taps_len: usize,
+    ) -> Result<(), EngError> {
+        stream.borrow_mut().short_conv(MetalShortConvCall {
+            input,
+            kernel: taps,
+            history,
+            out,
+            state: add,
+            health,
+            width,
+            taps: taps_len,
+        })
     }
 }
 

@@ -46,7 +46,14 @@ pub(crate) mod attend;
     reason = "host builds compile and test the certified quantized greedy head; CUDA families adopt it incrementally"
 )]
 pub(crate) mod cert_head;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "staged step seam for Metal families")
+)]
 pub(crate) mod conv;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod delta;

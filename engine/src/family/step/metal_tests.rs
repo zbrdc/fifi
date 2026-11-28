@@ -4,6 +4,7 @@
 
 use half::bf16;
 
+use super::conv;
 use super::depth::{self, BankMix, BankRead, Depth, DepthSite};
 use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
@@ -869,5 +870,148 @@ fn metal_walk_depth_attention_with_seal_mark_rewind_and_bank_matches_cpu_referen
                 assert!((g - w).abs() <= 1e-4, "extra_role[{i}]: got={g} want={w}");
             }
         }
+    }
+}
+
+#[test]
+fn metal_step_conv_row_advances_ring_adds_state_and_refuses_mismatched_order() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let width = 64usize;
+    let taps = 4usize;
+
+    let taps_vals: Vec<f32> = (0..width * taps)
+        .map(|i| (((i * 23 + 7) % 19) as f32 - 9.0) * 0.04)
+        .collect();
+    let step_inputs: Vec<Vec<f32>> = (0..3)
+        .map(|s| {
+            (0..width)
+                .map(|c| (((s * 31 + c * 13) % 29) as f32 - 14.0) * 0.05)
+                .collect()
+        })
+        .collect();
+    let init_state: Vec<f32> = (0..width).map(|c| (c as f32 - 32.0) * 0.02).collect();
+
+    let taps_buf = ctx.upload(&f32_bytes(&taps_vals)).expect("taps");
+    let hist_buf = ctx
+        .upload(&f32_bytes(&vec![0.0f32; (taps - 1) * width]))
+        .expect("history");
+    let out_buf = ctx.allocate(width * 4).expect("out");
+    let state_buf = ctx.upload(&f32_bytes(&init_state)).expect("state");
+    let health_buf = ctx.upload(&f32_bytes(&[0.0f32])).expect("health");
+    let frame = MetalFrame::new(ctx.frame());
+
+    // Refusals before any dispatch: wrong ring order and Silu variant on conv::row.
+    let probe_in = ctx.upload(&f32_bytes(&step_inputs[0])).expect("probe");
+    assert!(matches!(
+        conv::row(
+            &ctx,
+            &frame,
+            conv::Variant::Residual,
+            conv::Ring::oldest_first(
+                hist_buf.range(0, (taps - 1) * width * 4).unwrap(),
+                width,
+                taps,
+            ),
+            conv::Row {
+                input: probe_in.range(0, width * 4).unwrap(),
+                taps: taps_buf.range(0, width * taps * 4).unwrap(),
+                out: out_buf.range(0, width * 4).unwrap(),
+                add: None,
+                health: health_buf.range(0, 4).unwrap(),
+            },
+        ),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        conv::row(
+            &ctx,
+            &frame,
+            conv::Variant::Silu,
+            conv::Ring::oldest_first(
+                hist_buf.range(0, (taps - 1) * width * 4).unwrap(),
+                width,
+                taps,
+            ),
+            conv::Row {
+                input: probe_in.range(0, width * 4).unwrap(),
+                taps: taps_buf.range(0, width * taps * 4).unwrap(),
+                out: out_buf.range(0, width * 4).unwrap(),
+                add: None,
+                health: health_buf.range(0, 4).unwrap(),
+            },
+        ),
+        Err(EngError::BadRequest(_))
+    ));
+
+    // Three sequential steps through conv::row into one frame: last step adds into `state_buf`.
+    let in_bufs: Vec<MetalBuffer> = step_inputs
+        .iter()
+        .map(|row| ctx.upload(&f32_bytes(row)).expect("step input"))
+        .collect();
+    for (idx, in_buf) in in_bufs.iter().enumerate() {
+        conv::row(
+            &ctx,
+            &frame,
+            conv::Variant::Residual,
+            conv::Ring::newest_first(
+                hist_buf.range(0, (taps - 1) * width * 4).unwrap(),
+                width,
+                taps,
+            ),
+            conv::Row {
+                input: in_buf.range(0, width * 4).unwrap(),
+                taps: taps_buf.range(0, width * taps * 4).unwrap(),
+                out: out_buf.range(0, width * 4).unwrap(),
+                add: (idx == 2).then(|| state_buf.range(0, width * 4).unwrap()),
+                health: health_buf.range(0, 4).unwrap(),
+            },
+        )
+        .expect("conv::row on Metal");
+    }
+    frame.drain().expect("drain conv frame");
+
+    // Reference simulation.
+    let norm = (taps as f32 + 1.0).sqrt().recip();
+    let mut cpu_hist = vec![vec![0.0f32; width]; taps - 1];
+    let mut last_out = vec![0.0f32; width];
+    let mut cpu_state = init_state.clone();
+    for (idx, x) in step_inputs.iter().enumerate() {
+        for c in 0..width {
+            let mut acc = taps_vals[c * taps + (taps - 1)] * x[c];
+            for (lag, hist_row) in cpu_hist.iter().enumerate() {
+                acc += taps_vals[c * taps + (taps - 2 - lag)] * hist_row[c];
+            }
+            let y = (acc + x[c]) * norm;
+            last_out[c] = y;
+            if idx == 2 {
+                cpu_state[c] += y;
+            }
+        }
+        for lag in (1..(taps - 1)).rev() {
+            cpu_hist[lag] = cpu_hist[lag - 1].clone();
+        }
+        cpu_hist[0] = x.clone();
+    }
+
+    assert_eq!(read_f32(&health_buf, 1)[0].to_bits(), 0);
+    let got_out = read_f32(&out_buf, width);
+    let got_state = read_f32(&state_buf, width);
+    let got_hist = read_f32(&hist_buf, (taps - 1) * width);
+    for c in 0..width {
+        assert!(
+            (got_out[c] - last_out[c]).abs() <= 1e-5,
+            "out[{c}]: got={} want={}",
+            got_out[c],
+            last_out[c]
+        );
+        assert!(
+            (got_state[c] - cpu_state[c]).abs() <= 1e-5,
+            "state[{c}]: got={} want={}",
+            got_state[c],
+            cpu_state[c]
+        );
+    }
+    for (lag, want_row) in cpu_hist.iter().enumerate() {
+        assert_eq!(&got_hist[lag * width..(lag + 1) * width], &want_row[..]);
     }
 }

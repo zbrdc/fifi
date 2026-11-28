@@ -87,7 +87,7 @@ impl MetalContext {
 
 impl Frame {
     /// Encodes one short convolution into the frame.
-    pub(super) fn short_conv(&mut self, call: ShortConvCall<'_>) -> Result<(), EngError> {
+    pub(crate) fn short_conv(&mut self, call: ShortConvCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let plan = plan_short_conv(shared, &call)?;
         let function = shared.kernel(plan.name, SOURCE)?;
