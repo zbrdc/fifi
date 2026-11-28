@@ -270,6 +270,7 @@ fn make_activations(m: usize, k: usize, row_stride: usize, seed: u64) -> Vec<f32
     x
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reference_fp64(
     ty: GemmQType,
     w: &[u8],
@@ -1155,6 +1156,7 @@ fn make_skewed_router_ids(shape: GemmQIdsShape, seed: u64) -> Vec<i32> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reference_mmid_fp64(
     ty: GemmQType,
     w_stack: &[u8],
@@ -1314,7 +1316,7 @@ fn gemm_q_mmid_all_five_types_match_fp64_reference_and_canaries() {
     // (n_experts=40 > 32, tc=800 in (16*40, 32*40]), BN=64 (down x_div=1, expert >64 cols),
     // and BN=128 (large chunk, expert >128 cols), all with skewed loads (0-col, 1-col,
     // and hot experts), odd n/col_off/ld, non-trivial row_stride, and NVFP4 y_scale.
-    let configs: &[(
+    type MmidTestCase = (
         GemmQIdsShape,
         usize,
         usize,
@@ -1323,7 +1325,8 @@ fn gemm_q_mmid_all_five_types_match_fp64_reference_and_canaries() {
         usize,
         usize,
         bool,
-    )] = &[
+    );
+    let configs: &[MmidTestCase] = &[
         (
             GemmQIdsShape {
                 n_experts: 16,
