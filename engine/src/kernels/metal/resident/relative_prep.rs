@@ -192,7 +192,7 @@ impl MetalContext {
 
 impl Frame {
     /// Encodes one prep into the frame.
-    pub(super) fn relative_prep(&mut self, call: PrepCall<'_>) -> Result<(), EngError> {
+    pub(crate) fn relative_prep(&mut self, call: PrepCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let plan = plan_prep(shared, &call)?;
         let function = shared.kernel(KERNEL, SOURCE)?;

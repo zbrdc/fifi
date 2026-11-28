@@ -4,6 +4,7 @@
 
 use half::bf16;
 
+use super::attend::relative;
 use super::conv;
 use super::depth::{self, BankMix, BankRead, Depth, DepthSite};
 use super::ffn::{self, Join};
@@ -17,6 +18,8 @@ use super::walk::{self, Half};
 use crate::EngError;
 use crate::kernels::metal::{
     DenseDtype, DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalWeights,
+    RELATIVE_HEAD_DIM, RELATIVE_PREP_TAPS, RelativeAttentionShape, RelativeKvFormat,
+    RelativeLogScale, RelativePrepMath, RelativePrepShape,
 };
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
@@ -1390,6 +1393,342 @@ fn metal_walk_routed_moe_softmax_and_sigmoid_match_cpu_reference() {
                         "gated_shared={gated_shared} n={n} t={t} c={c}: got={actual} want={want} diff={diff}"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn metal_step_relative_prep_and_attend_row_matches_cpu_reference() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let queries = 2usize;
+    let kv = 1usize;
+    let dims = 8usize;
+    let extent = 4usize;
+    let capacity = 8usize;
+    let out_rows = 32usize;
+    let q_ch = queries * RELATIVE_HEAD_DIM;
+    let kv_ch = kv * RELATIVE_HEAD_DIM;
+    let taps = RELATIVE_PREP_TAPS;
+    let hist_rows = taps - 1;
+    let qk_limit = 4.0f32;
+    let rel_limit = 2.0f32;
+    let eps = 1e-5f32;
+    let log = RelativeLogScale {
+        floor: 2,
+        alpha: 0.15,
+    };
+
+    let q_scale: Vec<f32> = (0..q_ch).map(|i| 0.8 + (i % 7) as f32 * 0.05).collect();
+    let rel_scale: Vec<f32> = (0..queries * dims)
+        .map(|i| 0.9 + (i % 5) as f32 * 0.04)
+        .collect();
+    let key_taps: Vec<f32> = (0..kv_ch * taps)
+        .map(|i| (((i * 11 + 3) % 13) as f32 - 6.0) * 0.04)
+        .collect();
+    let val_taps: Vec<f32> = (0..kv_ch * taps)
+        .map(|i| (((i * 17 + 5) % 15) as f32 - 7.0) * 0.04)
+        .collect();
+    let table: Vec<f32> = (0..dims * extent)
+        .map(|i| (((i * 23 + 1) % 19) as f32 - 9.0) * 0.05)
+        .collect();
+    let (out_w, out_w_bytes) = bf16_matrix(out_rows, q_ch, 707);
+    let out_taps: Vec<f32> = (0..out_rows * taps)
+        .map(|i| (((i * 13 + 7) % 17) as f32 - 8.0) * 0.05)
+        .collect();
+
+    let q_scale_buf = ctx.upload(&f32_bytes(&q_scale)).unwrap();
+    let rel_scale_buf = ctx.upload(&f32_bytes(&rel_scale)).unwrap();
+    let key_taps_buf = ctx.upload(&f32_bytes(&key_taps)).unwrap();
+    let val_taps_buf = ctx.upload(&f32_bytes(&val_taps)).unwrap();
+    let table_buf = ctx.upload(&f32_bytes(&table)).unwrap();
+    let out_w_buf = ctx.upload(&out_w_bytes).unwrap();
+    let out_taps_buf = ctx.upload(&f32_bytes(&out_taps)).unwrap();
+
+    for kv_format in [RelativeKvFormat::F32, RelativeKvFormat::F16] {
+        let key_hist_buf = ctx
+            .upload(&f32_bytes(&vec![0.0f32; hist_rows * kv_ch]))
+            .unwrap();
+        let val_hist_buf = ctx
+            .upload(&f32_bytes(&vec![0.0f32; hist_rows * kv_ch]))
+            .unwrap();
+        let out_hist_buf = ctx
+            .upload(&f32_bytes(&vec![0.0f32; hist_rows * out_rows]))
+            .unwrap();
+        let k_cache_buf = ctx
+            .upload(&vec![0u8; capacity * kv * kv_format.head_bytes()])
+            .unwrap();
+        let v_cache_buf = ctx
+            .upload(&vec![0u8; capacity * kv * kv_format.head_bytes()])
+            .unwrap();
+
+        let k_out_buf = ctx.allocate(kv_ch * 4).unwrap();
+        let v_out_buf = ctx.allocate(kv_ch * 4).unwrap();
+        let attended_buf = ctx.allocate(q_ch * 4).unwrap();
+        let projected_buf = ctx.allocate(out_rows * 4).unwrap();
+        let out_buf = ctx.allocate(out_rows * 4).unwrap();
+        let prep_status_buf = ctx
+            .upload(&f32_bytes(&vec![0.0f32; 1 + 2 * (queries + kv)]))
+            .unwrap();
+        let attn_status_buf = ctx.upload(&0i32.to_le_bytes()).unwrap();
+        let conv_health_buf = ctx.upload(&0u32.to_le_bytes()).unwrap();
+
+        let mut cpu_k_hist = vec![vec![0.0f32; kv_ch]; hist_rows];
+        let mut cpu_v_hist = vec![vec![0.0f32; kv_ch]; hist_rows];
+        let mut cpu_o_hist = vec![vec![0.0f32; out_rows]; hist_rows];
+        let mut cpu_k_ring: Vec<Vec<f32>> = vec![vec![0.0f32; kv_ch]; capacity];
+        let mut cpu_v_ring: Vec<Vec<f32>> = vec![vec![0.0f32; kv_ch]; capacity];
+        let conv_norm = (taps as f32 + 1.0).sqrt().recip();
+
+        for pos in 0usize..3usize {
+            let q_in: Vec<f32> = (0..q_ch)
+                .map(|i| (((pos * 41 + i * 13 + 3) % 29) as f32 - 14.0) * 0.06)
+                .collect();
+            let rel_in: Vec<f32> = (0..queries * dims)
+                .map(|i| (((pos * 19 + i * 7 + 5) % 23) as f32 - 11.0) * 0.08)
+                .collect();
+            let raw_k: Vec<f32> = (0..kv_ch)
+                .map(|i| (((pos * 31 + i * 11 + 2) % 25) as f32 - 12.0) * 0.07)
+                .collect();
+            let raw_v: Vec<f32> = (0..kv_ch)
+                .map(|i| (((pos * 29 + i * 17 + 9) % 27) as f32 - 13.0) * 0.07)
+                .collect();
+            let sinks: Vec<f32> = (0..queries)
+                .map(|h| -0.25 + (pos + h) as f32 * 0.15)
+                .collect();
+            let gates: Vec<f32> = (0..q_ch)
+                .map(|i| (((pos * 17 + i * 5) % 21) as f32 - 10.0) * 0.08)
+                .collect();
+
+            let q_buf = ctx.upload(&f32_bytes(&q_in)).unwrap();
+            let rel_buf = ctx.upload(&f32_bytes(&rel_in)).unwrap();
+            let raw_k_buf = ctx.upload(&f32_bytes(&raw_k)).unwrap();
+            let raw_v_buf = ctx.upload(&f32_bytes(&raw_v)).unwrap();
+            let sinks_buf = ctx.upload(&f32_bytes(&sinks)).unwrap();
+            let gates_buf = ctx.upload(&f32_bytes(&gates)).unwrap();
+            let pos_buf = ctx.upload(&(pos as i32).to_le_bytes()).unwrap();
+
+            let frame = MetalFrame::new(ctx.frame());
+            let scored = relative::Scored::from_order([
+                q_buf.range(0, q_ch * 4).unwrap(),
+                k_out_buf.range(0, kv_ch * 4).unwrap(),
+                v_out_buf.range(0, kv_ch * 4).unwrap(),
+                rel_buf.range(0, queries * dims * 4).unwrap(),
+                sinks_buf.range(0, queries * 4).unwrap(),
+                gates_buf.range(0, q_ch * 4).unwrap(),
+            ]);
+            relative::prep_row(
+                &ctx,
+                &frame,
+                relative::PrepRow {
+                    shape: RelativePrepShape { queries, kv, dims },
+                    math: RelativePrepMath {
+                        qk_limit,
+                        rel_limit,
+                        eps,
+                        log: Some(log),
+                    },
+                    rows: scored,
+                    raw_k: raw_k_buf.range(0, kv_ch * 4).unwrap(),
+                    raw_v: raw_v_buf.range(0, kv_ch * 4).unwrap(),
+                    weights: relative::PrepWeights {
+                        query_scale: q_scale_buf.range(0, q_ch * 4).unwrap(),
+                        relative_scale: rel_scale_buf.range(0, queries * dims * 4).unwrap(),
+                        key_taps: key_taps_buf.range(0, kv_ch * taps * 4).unwrap(),
+                        value_taps: val_taps_buf.range(0, kv_ch * taps * 4).unwrap(),
+                    },
+                    key_history: key_hist_buf.range(0, hist_rows * kv_ch * 4).unwrap(),
+                    value_history: val_hist_buf.range(0, hist_rows * kv_ch * 4).unwrap(),
+                    status: prep_status_buf
+                        .range(0, (1 + 2 * (queries + kv)) * 4)
+                        .unwrap(),
+                    pos: pos as i32,
+                },
+            )
+            .expect("relative::prep_row on Metal");
+
+            relative::attend_row(
+                &ctx,
+                &frame,
+                relative::AttendRow {
+                    rows: scored,
+                    rings: relative::Rings {
+                        shape: RelativeAttentionShape {
+                            query_heads: queries,
+                            kv_heads: kv,
+                            relative_dims: dims,
+                            relative_extent: extent,
+                            capacity,
+                            format: kv_format,
+                        },
+                        kv_format,
+                        table: table_buf.range(0, dims * extent * 4).unwrap(),
+                        k: k_cache_buf.range(0, k_cache_buf.bytes()).unwrap(),
+                        v: v_cache_buf.range(0, v_cache_buf.bytes()).unwrap(),
+                        split: None,
+                    },
+                    output: relative::Output {
+                        weight: out_w_buf.range(0, out_w_buf.bytes()).unwrap(),
+                        dtype: DenseDtype::Bf16,
+                        rows: out_rows,
+                        conv_taps: out_taps_buf.range(0, out_rows * taps * 4).unwrap(),
+                        conv_history: out_hist_buf.range(0, hist_rows * out_rows * 4).unwrap(),
+                    },
+                    pos: pos_buf.range(0, 4).unwrap(),
+                    status: attn_status_buf.range(0, 4).unwrap(),
+                    conv_health: conv_health_buf.range(0, 4).unwrap(),
+                    attended: attended_buf.range(0, q_ch * 4).unwrap(),
+                    projected: projected_buf.range(0, out_rows * 4).unwrap(),
+                    out: out_buf.range(0, out_rows * 4).unwrap(),
+                },
+            )
+            .expect("relative::attend_row on Metal");
+            frame.drain().expect("drain relative step frame");
+
+            // Verify all status/health words stayed clean.
+            assert!(
+                read_f32(&prep_status_buf, 1 + 2 * (queries + kv))
+                    .iter()
+                    .all(|v| v.to_bits() == 0),
+                "prep_status must stay zero"
+            );
+            assert_eq!(read_f32(&attn_status_buf, 1)[0].to_bits(), 0);
+            assert_eq!(read_f32(&conv_health_buf, 1)[0].to_bits(), 0);
+
+            // Independent CPU reference for this token.
+            let pos_scale = if pos >= log.floor as usize {
+                1.0f32 + log.alpha * (((pos + 1) as f64) / (log.floor as f64)).ln() as f32
+            } else {
+                1.0f32
+            };
+            let mut q_prepped = vec![0.0f32; q_ch];
+            let mut rel_prepped = vec![0.0f32; queries * dims];
+            for h in 0..queries {
+                let mut sq = 0.0f32;
+                for d in 0..RELATIVE_HEAD_DIM {
+                    let v = q_in[h * RELATIVE_HEAD_DIM + d] * q_scale[h * RELATIVE_HEAD_DIM + d];
+                    q_prepped[h * RELATIVE_HEAD_DIM + d] = v;
+                    sq += v * v;
+                }
+                let s = (qk_limit / (sq.sqrt() + 1e-6)).min(1.0);
+                for d in 0..RELATIVE_HEAD_DIM {
+                    q_prepped[h * RELATIVE_HEAD_DIM + d] *= s * pos_scale;
+                }
+                let mut rsq = 0.0f32;
+                for d in 0..dims {
+                    let v = rel_in[h * dims + d] * rel_scale[h * dims + d];
+                    rel_prepped[h * dims + d] = v;
+                    rsq += v * v;
+                }
+                let rs = (rel_limit / (rsq.sqrt() + 1e-6)).min(1.0);
+                for d in 0..dims {
+                    rel_prepped[h * dims + d] *= rs * pos_scale;
+                }
+            }
+            let mut k_conv = vec![0.0f32; kv_ch];
+            let mut v_conv = vec![0.0f32; kv_ch];
+            for c in 0..kv_ch {
+                let mut kc = key_taps[c * taps + (taps - 1)] * raw_k[c];
+                let mut vc = val_taps[c * taps + (taps - 1)] * raw_v[c];
+                for lag in 0..hist_rows {
+                    kc += key_taps[c * taps + (taps - 2 - lag)] * cpu_k_hist[lag][c];
+                    vc += val_taps[c * taps + (taps - 2 - lag)] * cpu_v_hist[lag][c];
+                }
+                k_conv[c] = (kc + raw_k[c]) * conv_norm;
+                v_conv[c] = (vc + raw_v[c]) * conv_norm;
+            }
+            for lag in (1..hist_rows).rev() {
+                cpu_k_hist[lag] = cpu_k_hist[lag - 1].clone();
+                cpu_v_hist[lag] = cpu_v_hist[lag - 1].clone();
+            }
+            cpu_k_hist[0] = raw_k.clone();
+            cpu_v_hist[0] = raw_v.clone();
+
+            let mut k_prepped = k_conv;
+            let mut v_prepped = v_conv;
+            for h in 0..kv {
+                let ksq: f32 = k_prepped[h * RELATIVE_HEAD_DIM..(h + 1) * RELATIVE_HEAD_DIM]
+                    .iter()
+                    .map(|v| v * v)
+                    .sum();
+                let ks = (qk_limit / (ksq.sqrt() + 1e-6)).min(1.0);
+                for d in 0..RELATIVE_HEAD_DIM {
+                    k_prepped[h * RELATIVE_HEAD_DIM + d] *= ks;
+                }
+                let vsq: f32 = v_prepped[h * RELATIVE_HEAD_DIM..(h + 1) * RELATIVE_HEAD_DIM]
+                    .iter()
+                    .map(|v| v * v)
+                    .sum();
+                let vs = (vsq / RELATIVE_HEAD_DIM as f32 + eps).sqrt().recip();
+                for d in 0..RELATIVE_HEAD_DIM {
+                    v_prepped[h * RELATIVE_HEAD_DIM + d] *= vs;
+                }
+            }
+            cpu_k_ring[pos % capacity] = k_prepped;
+            cpu_v_ring[pos % capacity] = v_prepped;
+
+            let inv_sqrt_d = (RELATIVE_HEAD_DIM as f32).sqrt().recip();
+            let mut cpu_attended = vec![0.0f32; q_ch];
+            for h in 0..queries {
+                let kh = h / (queries / kv);
+                let mut scores = Vec::with_capacity(pos + 2);
+                for t in 0..=pos {
+                    let mut dot = 0.0f32;
+                    for d in 0..RELATIVE_HEAD_DIM {
+                        dot += q_prepped[h * RELATIVE_HEAD_DIM + d]
+                            * cpu_k_ring[t % capacity][kh * RELATIVE_HEAD_DIM + d];
+                    }
+                    let dist = pos - t;
+                    let mut bias = 0.0f32;
+                    if dist < extent {
+                        for d in 0..dims {
+                            bias += rel_prepped[h * dims + d] * table[d * extent + dist];
+                        }
+                    }
+                    scores.push(dot * inv_sqrt_d + bias);
+                }
+                scores.push(sinks[h]);
+                let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                let sum_e: f32 = exps.iter().sum();
+                for d in 0..RELATIVE_HEAD_DIM {
+                    let mut acc = 0.0f32;
+                    for t in 0..=pos {
+                        acc += (exps[t] / sum_e)
+                            * cpu_v_ring[t % capacity][kh * RELATIVE_HEAD_DIM + d];
+                    }
+                    let g = 1.0 / (1.0 + (-gates[h * RELATIVE_HEAD_DIM + d]).exp());
+                    cpu_attended[h * RELATIVE_HEAD_DIM + d] = acc * g;
+                }
+            }
+            let cpu_proj = cpu_matvec(&out_w, out_rows, q_ch, &cpu_attended);
+            let mut cpu_out = vec![0.0f32; out_rows];
+            for c in 0..out_rows {
+                let mut acc = out_taps[c * taps + (taps - 1)] * cpu_proj[c];
+                for lag in 0..hist_rows {
+                    acc += out_taps[c * taps + (taps - 2 - lag)] * cpu_o_hist[lag][c];
+                }
+                cpu_out[c] = (acc + cpu_proj[c]) * conv_norm;
+            }
+            for lag in (1..hist_rows).rev() {
+                cpu_o_hist[lag] = cpu_o_hist[lag - 1].clone();
+            }
+            cpu_o_hist[0] = cpu_proj;
+
+            let got_out = read_f32(&out_buf, out_rows);
+            let tol = match kv_format {
+                RelativeKvFormat::F32 => 1e-4,
+                RelativeKvFormat::F16 => 2e-3,
+                RelativeKvFormat::Int8 => 2e-2,
+            };
+            for c in 0..out_rows {
+                let diff = (got_out[c] - cpu_out[c]).abs();
+                assert!(
+                    diff <= tol * cpu_out[c].abs().max(1.0),
+                    "format={kv_format:?} pos={pos} c={c}: got={} want={} diff={diff}",
+                    got_out[c],
+                    cpu_out[c]
+                );
             }
         }
     }

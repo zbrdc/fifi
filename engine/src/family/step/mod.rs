@@ -39,7 +39,14 @@
     reason = "host builds compile and test the shared async decode pipeline; CUDA families adopt it incrementally"
 )]
 pub(crate) mod async_pipe;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "staged step seam for Metal families")
+)]
 pub(crate) mod attend;
 #[allow(
     dead_code,

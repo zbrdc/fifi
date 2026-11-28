@@ -56,6 +56,15 @@ use crate::kernels::cuda::resident::pack_rows::{PackRowsCall, PackSegment};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::relative_attention::{
+    RelativeAttentionCall as CudaRelativeAttentionCall,
+    RelativeAttentionShape as CudaRelativeAttentionShape, RelativeKvFormat as CudaRelativeKvFormat,
+};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::relative_prep::{
+    PrepMath as CudaPrepMath, PrepShape as CudaPrepShape,
+};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::router::{
     RouterCall as CudaRouterCall, RouterLogitsCall as CudaRouterLogitsCall,
     RouterOut as CudaRouterOut, RouterShape as CudaRouterShape,
@@ -79,14 +88,17 @@ use crate::kernels::metal::{
     DepthSealCall as MetalDepthSealCall, DepthStates as MetalDepthStates,
     DepthStreamShape as MetalDepthStreamShape, DeviceBuffer as MetalBuffer,
     DeviceRange as MetalRange, ExpertMatvecCall as MetalExpertMatvecCall, GEMM_MAX_M, MetalContext,
-    MetalFrame, MetalWeight, MetalWeights, RmsNormCall as MetalRmsNormCall,
-    RouterCall as MetalRouterCall, RouterLogitsCall as MetalRouterLogitsCall,
-    RouterOut as MetalRouterOut, RouterShape as MetalRouterShape,
-    RouterSigmoidBias as MetalRouterSigmoidBias, RouterSigmoidCall as MetalRouterSigmoidCall,
-    RouterWeights as MetalRouterWeights, RowAddCall as MetalRowAddCall,
-    SharedTerm as MetalSharedTerm, ShortConvCall as MetalShortConvCall,
-    SoftcapCall as MetalSoftcapCall, SwigluRowsCall as MetalSwigluRowsCall,
-    SwigluRowsShape as MetalSwigluRowsShape,
+    MetalFrame, MetalWeight, MetalWeights, RelativeAttentionCall as MetalRelativeAttentionCall,
+    RelativeAttentionShape as MetalRelativeAttentionShape,
+    RelativeKvFormat as MetalRelativeKvFormat, RelativePrepCall as MetalRelativePrepCall,
+    RelativePrepMath as MetalRelativePrepMath, RelativePrepShape as MetalRelativePrepShape,
+    RmsNormCall as MetalRmsNormCall, RouterCall as MetalRouterCall,
+    RouterLogitsCall as MetalRouterLogitsCall, RouterOut as MetalRouterOut,
+    RouterShape as MetalRouterShape, RouterSigmoidBias as MetalRouterSigmoidBias,
+    RouterSigmoidCall as MetalRouterSigmoidCall, RouterWeights as MetalRouterWeights,
+    RowAddCall as MetalRowAddCall, SharedTerm as MetalSharedTerm,
+    ShortConvCall as MetalShortConvCall, SoftcapCall as MetalSoftcapCall,
+    SwigluRowsCall as MetalSwigluRowsCall, SwigluRowsShape as MetalSwigluRowsShape,
 };
 
 /// The default device backend for step types on this build target.
@@ -115,11 +127,18 @@ pub(crate) trait Device: Copy + 'static {
     type Weight;
     type DenseDtype: Copy;
     type ExpertPicks<'a>;
+    type PrepShape: Copy;
+    type PrepMath: Copy;
+    type PrepPos<'a>: Copy;
+    type RelativeAttentionShape: Copy;
+    type RelativeKvFormat: Copy;
 
     /// Whether per-token routed-expert projections read f32 rows directly instead of q8_1 rows.
     const EXPERT_READS_F32: bool = false;
 
     fn buffer_bytes(buffer: &Self::Buffer) -> usize;
+
+    fn range_bytes(range: Self::Range<'_>) -> usize;
 
     fn buffer_range<'b>(
         buffer: &'b Self::Buffer,
@@ -385,6 +404,40 @@ pub(crate) trait Device: Copy + 'static {
             io.family
         )))
     }
+
+    fn relative_query_heads(shape: Self::RelativeAttentionShape) -> usize;
+
+    #[allow(clippy::too_many_arguments)]
+    fn relative_prep_row<'a>(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        ranges: [Self::Range<'a>; 15],
+        shape: Self::PrepShape,
+        history: usize,
+        math: Self::PrepMath,
+        pos: Self::PrepPos<'a>,
+    ) -> Result<(), EngError>;
+
+    fn relative_attention_row<'a>(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        shape: Self::RelativeAttentionShape,
+        kv_format: Self::RelativeKvFormat,
+        ranges: [Self::Range<'a>; 12],
+        split: Option<(Self::Range<'a>, usize)>,
+    ) -> Result<(), EngError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_matvec_row(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        dtype: Self::DenseDtype,
+        rows: usize,
+        cols: usize,
+        w: Self::Range<'_>,
+        x: Self::Range<'_>,
+        y: Self::Range<'_>,
+    ) -> Result<(), EngError>;
 }
 
 /// Bytes of `rows` q8_1 rows of `width` values.
@@ -715,9 +768,18 @@ impl Device for Cuda {
     type Weight = NativeWeight;
     type DenseDtype = DenseDtype;
     type ExpertPicks<'a> = experts::Ids<'a>;
+    type PrepShape = CudaPrepShape;
+    type PrepMath = CudaPrepMath;
+    type PrepPos<'a> = DeviceRange<'a>;
+    type RelativeAttentionShape = CudaRelativeAttentionShape;
+    type RelativeKvFormat = CudaRelativeKvFormat;
 
     fn buffer_bytes(buffer: &DeviceBuffer) -> usize {
         buffer.bytes()
+    }
+
+    fn range_bytes(range: DeviceRange<'_>) -> usize {
+        range.bytes()
     }
 
     fn buffer_range<'b>(
@@ -1420,6 +1482,93 @@ impl Device for Cuda {
         let dst = sc.down.range(0, n * d.used * d.hidden * 4)?;
         experts::grouped(io, name, picks, &rows, d.hidden, dst)
     }
+
+    fn relative_query_heads(shape: CudaRelativeAttentionShape) -> usize {
+        shape.query_heads
+    }
+
+    fn relative_prep_row<'a>(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        ranges: [DeviceRange<'a>; 15],
+        shape: CudaPrepShape,
+        history: usize,
+        math: CudaPrepMath,
+        pos: DeviceRange<'a>,
+    ) -> Result<(), EngError> {
+        ctx.relative_prep_direct(
+            stream,
+            ranges,
+            shape,
+            history,
+            (math, math.log.map(|_| pos)),
+        )
+    }
+
+    fn relative_attention_row<'a>(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        shape: CudaRelativeAttentionShape,
+        kv_format: CudaRelativeKvFormat,
+        [
+            out,
+            k_cache,
+            v_cache,
+            status,
+            q,
+            k,
+            v,
+            relative,
+            table,
+            sinks,
+            gates,
+            pos,
+        ]: [DeviceRange<'a>; 12],
+        split: Option<(DeviceRange<'a>, usize)>,
+    ) -> Result<(), EngError> {
+        let call = CudaRelativeAttentionCall {
+            shape,
+            kv_format,
+            q,
+            k,
+            v,
+            relative,
+            sinks,
+            gates,
+            out,
+            table,
+            pos,
+            status,
+            k_cache,
+            v_cache,
+        };
+        match split {
+            Some((scratch, splits)) => ctx.relative_attention_split(stream, call, scratch, splits),
+            None => ctx.relative_attention(stream, call),
+        }
+    }
+
+    fn dense_matvec_row(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        dtype: DenseDtype,
+        rows: usize,
+        cols: usize,
+        w: DeviceRange<'_>,
+        x: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        ctx.dense_gemv(
+            stream,
+            DenseGemvCall {
+                shape: DenseGemvShape::packed(1, rows, cols),
+                dtype,
+                w,
+                x,
+                y,
+            },
+        )
+    }
 }
 
 #[cfg(feature = "native-cuda")]
@@ -1556,11 +1705,20 @@ impl Device for Metal {
     type Weight = MetalWeight;
     type DenseDtype = MetalDenseDtype;
     type ExpertPicks<'a> = ();
+    type PrepShape = MetalRelativePrepShape;
+    type PrepMath = MetalRelativePrepMath;
+    type PrepPos<'a> = i32;
+    type RelativeAttentionShape = MetalRelativeAttentionShape;
+    type RelativeKvFormat = MetalRelativeKvFormat;
 
     const EXPERT_READS_F32: bool = true;
 
     fn buffer_bytes(buffer: &MetalBuffer) -> usize {
         buffer.bytes()
+    }
+
+    fn range_bytes(range: MetalRange<'_>) -> usize {
+        range.bytes()
     }
 
     fn buffer_range<'b>(
@@ -2028,6 +2186,120 @@ impl Device for Metal {
             weights,
             shared: shared.map(|(gate, row)| MetalSharedTerm { gate, row }),
             out: MetalCombineOut::To(out),
+        })
+    }
+
+    fn relative_query_heads(shape: MetalRelativeAttentionShape) -> usize {
+        shape.query_heads
+    }
+
+    fn relative_prep_row<'a>(
+        _ctx: &MetalContext,
+        stream: &MetalFrame,
+        [
+            q,
+            relative,
+            raw_k,
+            raw_v,
+            k,
+            v,
+            sinks,
+            gates,
+            query_scale,
+            relative_scale,
+            key_taps,
+            value_taps,
+            key_history,
+            value_history,
+            status,
+        ]: [MetalRange<'a>; 15],
+        shape: MetalRelativePrepShape,
+        history: usize,
+        math: MetalRelativePrepMath,
+        pos: i32,
+    ) -> Result<(), EngError> {
+        stream.borrow_mut().relative_prep(MetalRelativePrepCall {
+            q,
+            relative,
+            raw_k,
+            raw_v,
+            k,
+            v,
+            sinks,
+            gates,
+            query_scale,
+            relative_scale,
+            key_taps,
+            value_taps,
+            key_history,
+            value_history,
+            status,
+            position: math.log.map(|_| pos),
+            shape,
+            history,
+            math,
+        })
+    }
+
+    fn relative_attention_row<'a>(
+        _ctx: &MetalContext,
+        stream: &MetalFrame,
+        shape: MetalRelativeAttentionShape,
+        kv_format: MetalRelativeKvFormat,
+        [
+            out,
+            k_cache,
+            v_cache,
+            status,
+            q,
+            k,
+            v,
+            relative,
+            table,
+            sinks,
+            gates,
+            pos,
+        ]: [MetalRange<'a>; 12],
+        _split: Option<(MetalRange<'a>, usize)>,
+    ) -> Result<(), EngError> {
+        stream
+            .borrow_mut()
+            .relative_attention(MetalRelativeAttentionCall {
+                shape: MetalRelativeAttentionShape {
+                    format: kv_format,
+                    ..shape
+                },
+                out,
+                k_cache,
+                v_cache,
+                status,
+                q,
+                k,
+                v,
+                relative,
+                table,
+                sinks,
+                gates,
+                pos,
+            })
+    }
+
+    fn dense_matvec_row(
+        _ctx: &MetalContext,
+        stream: &MetalFrame,
+        dtype: MetalDenseDtype,
+        rows: usize,
+        cols: usize,
+        w: MetalRange<'_>,
+        x: MetalRange<'_>,
+        y: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        stream.borrow_mut().dense_gemv(MetalDenseGemvCall {
+            shape: MetalDenseGemvShape::packed(1, rows, cols),
+            dtype,
+            w,
+            x,
+            y,
         })
     }
 }

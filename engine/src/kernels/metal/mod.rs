@@ -51,6 +51,13 @@ pub(crate) use resident::matvec_expert::ExpertMatvecCall;
 pub(crate) use resident::moe_combine::{
     CombineCall, CombineOut, CombineShape, SharedTerm, combine_down_bytes, combine_row_bytes,
 };
+pub(crate) use resident::relative_attention::{
+    HEAD_DIM as RELATIVE_HEAD_DIM, RelativeAttentionCall, RelativeAttentionShape, RelativeKvFormat,
+};
+pub(crate) use resident::relative_prep::{
+    LogScale as RelativeLogScale, PREP_TAPS as RELATIVE_PREP_TAPS, PrepCall as RelativePrepCall,
+    PrepMath as RelativePrepMath, PrepShape as RelativePrepShape,
+};
 pub(crate) use resident::rms_norm::RmsNormCall;
 pub(crate) use resident::router::{
     ROUTER_STATUS_BIT, RouterCall, RouterLogitsCall, RouterOut, RouterShape, RouterSigmoidBias,
