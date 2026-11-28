@@ -22,9 +22,7 @@ use super::step::{Carried, LoopStep, bytes_range, floats, le_f32, looped};
 use crate::EngError;
 use crate::family::math::rms_plain;
 use crate::family::project::Projector;
-use crate::family::project::cuda::{
-    BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, WeightLayout,
-};
+use crate::family::project::cuda::{BorrowedLoader, CudaWeights, LoadOptions, WeightLayout};
 use crate::family::project::gguf::{GgufMatrix, GgufProjector};
 use crate::family::qwen::sensenova::step::LoopState;
 use crate::family::qwen::sensenova::step::{logits, trunk_traced};
@@ -36,7 +34,7 @@ use crate::kernels::cuda::prefill::attn_prep_chunk::{
 use crate::kernels::cuda::resident::attn_prep::RopeParams;
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::resident::quantize_q8_1::cpu_q8_1;
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, NativeWeight, device_present};
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, device_present};
 use crate::weights::{GgufLimits, GgufWeights};
 
 /// The smoke prompt's exact ids (the vendor-oracle run of the CPU lane).
@@ -2357,22 +2355,6 @@ fn q8_1_activation_effect_on_the_saved_rows() {
                 }
             }
         }
-    }
-}
-
-/// The device weight of `name` in the Native layout.
-fn native_weight<'a>(loaded: &'a CudaWeights, name: &str) -> &'a NativeWeight {
-    match loaded.get(name) {
-        Some(CudaWeight::Native { weight, .. }) => weight,
-        _ => panic!("the device load is missing {name} in the Native layout"),
-    }
-}
-
-/// The device copy of the F32 tensor `name`.
-fn raw<'a>(loaded: &'a CudaWeights, name: &str) -> &'a DeviceBuffer {
-    match loaded.get(name) {
-        Some(CudaWeight::Raw { buffer, .. }) => buffer,
-        _ => panic!("the device load is missing {name} as a raw F32 tensor"),
     }
 }
 
