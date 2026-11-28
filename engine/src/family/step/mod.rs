@@ -21,16 +21,29 @@
 //! to token: the rings, records and cache planes of its visits. [`keep`] copies the part of it
 //! that cannot be cut back to an earlier position, so a later request can start from that
 //! position. [`scratch`] is where a step's scratch comes from: one declaration both plans and
-//! allocates it. [`head`] is the final norm and the projection onto the vocabulary. [`replay`]
-//! records a one-row step once and replays it, so a decode step is one call. [`tail`] is the
-//! token tail of a decode step: the embedding gather before it and the pick after it, on the
-//! device.
+//! allocates it. [`head`] is the final norm and the projection onto the vocabulary, and
+//! [`cert_head`] adds lossless certified quantized greedy screening over vocabulary rows.
+//! [`replay`] records one-row or budgeted multi-layout steps and replays them under a session
+//! VRAM limit with generation-based invalidation. [`async_pipe`] tracks a bounded two-round
+//! in-flight decode pipeline with overshoot correction and deferred resource release. [`tail`]
+//! is the token tail of a decode step: the embedding gather before it and the pick after it, on
+//! the device.
 //!
 //! [`recipe`] is a model's list of layers, each naming its tensors, and the one walk over them. A
 //! model supplies that list, its widths and the rows it works in.
 
+#[allow(
+    dead_code,
+    reason = "host builds compile and test the shared async decode pipeline; CUDA families adopt it incrementally"
+)]
+pub(crate) mod async_pipe;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod attend;
+#[allow(
+    dead_code,
+    reason = "host builds compile and test the certified quantized greedy head; CUDA families adopt it incrementally"
+)]
+pub(crate) mod cert_head;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod conv;
 #[cfg(feature = "native-cuda")]
@@ -82,7 +95,10 @@ pub(crate) mod moe;
     allow(dead_code, reason = "staged step seam for Metal families")
 )]
 pub(crate) mod recipe;
-#[cfg(feature = "native-cuda")]
+#[allow(
+    dead_code,
+    reason = "host builds compile and test the multi-layout graph budget policy; CUDA families adopt ReplayTable incrementally"
+)]
 pub(crate) mod replay;
 #[cfg(any(
     feature = "native-cuda",

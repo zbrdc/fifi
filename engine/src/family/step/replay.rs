@@ -1,22 +1,217 @@
-//! A one-row step that replays as a captured graph.
+//! Captured graph replay for single-layout and budgeted multi-layout decode steps.
 //!
 //! A decode step is a few thousand small launches, and the host cost of queueing them leaves the
 //! device idle between kernels. A step whose launches do not depend on the position (every
 //! kernel reads the position from device words) is the same sequence every token, so it is
 //! recorded once and replayed with one call.
 //!
-//! [`Replay::run`] takes the body of the step. The first step runs it as it is, which loads
+//! [`Replay::run`] handles one fixed layout. The first step runs the body eagerly, which loads
 //! the kernels a capture may not load. The second records it and replays the record; every
 //! later step replays. A device that refuses the capture runs the body as it is from then on.
 //!
+//! [`GraphBudgetPolicy`] (host-testable on all targets) and [`ReplayTable`] (CUDA) extend replay
+//! to multiple keyed layouts under a fixed session VRAM budget: each captured graph is priced at
+//! `node_count * bytes_per_node` (default 10 KiB/node), least-recently-used graphs are evicted
+//! before the budget is exceeded, graphs larger than the total budget fall back to eager
+//! execution, and changing the memory-residency generation drops every captured graph so no
+//! baked device pointer can outlive its arena.
+//!
 //! The body queues launches only: uploads of the step's inputs come before the call. The graph
 //! holds the addresses of the buffers the body used, so the owner keeps those buffers for as
-//! long as the [`Replay`] and drops the `Replay` first.
+//! long as the replay owner and drops the replay owner first.
+
+#[cfg(feature = "native-cuda")]
+use std::collections::HashMap;
+#[cfg(feature = "native-cuda")]
+use std::hash::Hash;
 
 use crate::EngError;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceStream, GraphExec, is_capture_refusal};
 
+/// Default VRAM price assigned to each captured graph node (10 KiB per node).
+pub(crate) const DEFAULT_BYTES_PER_NODE: usize = 10 * 1024;
+
+/// Decision returned by [`GraphBudgetPolicy::admit`] when pricing a newly captured graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AdmitDecision<K> {
+    /// Graph fits within the session budget after evicting `evicted` in LRU order.
+    Admitted {
+        charged_bytes: usize,
+        evicted: Vec<K>,
+    },
+    /// Graph exceeds the total session budget; callers should drop it and run eagerly.
+    RunEager {
+        required_bytes: usize,
+        budget_bytes: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BudgetEntry<K> {
+    key: K,
+    nodes: usize,
+    bytes: usize,
+}
+
+/// Pure host LRU VRAM budget and generation-invalidation policy for multi-layout graph replay.
+///
+/// Entries are ordered from least-recently-used (front) to most-recently-used (back).
+#[derive(Debug, Clone)]
+pub(crate) struct GraphBudgetPolicy<K> {
+    budget_bytes: usize,
+    bytes_per_node: usize,
+    generation: u64,
+    used_bytes: usize,
+    entries: Vec<BudgetEntry<K>>,
+}
+
+impl<K: Eq + Copy> GraphBudgetPolicy<K> {
+    /// Creates a policy with `budget_bytes` VRAM limit and [`DEFAULT_BYTES_PER_NODE`] pricing.
+    pub(crate) fn new(budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes,
+            bytes_per_node: DEFAULT_BYTES_PER_NODE,
+            generation: 0,
+            used_bytes: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Creates a policy with an explicit non-zero per-node byte price.
+    pub(crate) fn with_bytes_per_node(
+        budget_bytes: usize,
+        bytes_per_node: usize,
+    ) -> Result<Self, EngError> {
+        if bytes_per_node == 0 {
+            return Err(EngError::BadRequest(
+                "graph budget policy: bytes_per_node must be positive".to_owned(),
+            ));
+        }
+        Ok(Self {
+            budget_bytes,
+            bytes_per_node,
+            generation: 0,
+            used_bytes: 0,
+            entries: Vec::new(),
+        })
+    }
+
+    /// Byte cost charged for a graph with `node_count` nodes.
+    pub(crate) fn price_nodes(&self, node_count: usize) -> usize {
+        node_count.saturating_mul(self.bytes_per_node)
+    }
+
+    pub(crate) fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    pub(crate) fn bytes_per_node(&self) -> usize {
+        self.bytes_per_node
+    }
+
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    pub(crate) fn used_nodes(&self) -> usize {
+        self.entries.iter().map(|entry| entry.nodes).sum()
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn contains(&self, key: &K) -> bool {
+        self.entries.iter().any(|entry| entry.key == *key)
+    }
+
+    /// Resident keys ordered from least-recently-used to most-recently-used.
+    pub(crate) fn lru_order(&self) -> Vec<K> {
+        self.entries.iter().map(|entry| entry.key).collect()
+    }
+
+    /// Marks `key` as most-recently-used if resident, returning whether it was found.
+    pub(crate) fn touch(&mut self, key: &K) -> bool {
+        let Some(idx) = self.entries.iter().position(|entry| entry.key == *key) else {
+            return false;
+        };
+        let entry = self.entries.remove(idx);
+        self.entries.push(entry);
+        true
+    }
+
+    /// Removes `key` from budget accounting, returning the bytes reclaimed if it was resident.
+    pub(crate) fn remove(&mut self, key: &K) -> Option<usize> {
+        let idx = self.entries.iter().position(|entry| entry.key == *key)?;
+        let entry = self.entries.remove(idx);
+        self.used_bytes = self.used_bytes.saturating_sub(entry.bytes);
+        Some(entry.bytes)
+    }
+
+    /// Prices `key` with `node_count` nodes against the budget, evicting LRU entries as needed.
+    ///
+    /// If `price_nodes(node_count) > budget_bytes`, leaves other resident graphs untouched and
+    /// returns [`AdmitDecision::RunEager`].
+    pub(crate) fn admit(&mut self, key: K, node_count: usize) -> AdmitDecision<K> {
+        let _ = self.remove(&key);
+        let cost = self.price_nodes(node_count);
+        if cost > self.budget_bytes {
+            return AdmitDecision::RunEager {
+                required_bytes: cost,
+                budget_bytes: self.budget_bytes,
+            };
+        }
+
+        let mut evicted = Vec::new();
+        while self.used_bytes.saturating_add(cost) > self.budget_bytes {
+            if self.entries.is_empty() {
+                break;
+            }
+            let oldest = self.entries.remove(0);
+            self.used_bytes = self.used_bytes.saturating_sub(oldest.bytes);
+            evicted.push(oldest.key);
+        }
+
+        self.entries.push(BudgetEntry {
+            key,
+            nodes: node_count,
+            bytes: cost,
+        });
+        self.used_bytes = self.used_bytes.saturating_add(cost);
+        AdmitDecision::Admitted {
+            charged_bytes: cost,
+            evicted,
+        }
+    }
+
+    /// Drops all tracked graphs when the residency/arena `generation` changes, returning every
+    /// evicted key so the caller can drop the corresponding executable graphs immediately.
+    pub(crate) fn invalidate_if_key_changed(&mut self, generation: u64) -> Vec<K> {
+        if generation == self.generation {
+            return Vec::new();
+        }
+        self.generation = generation;
+        self.clear()
+    }
+
+    /// Drops all tracked graphs without altering the stored generation.
+    pub(crate) fn clear(&mut self) -> Vec<K> {
+        self.used_bytes = 0;
+        self.entries.drain(..).map(|entry| entry.key).collect()
+    }
+}
+
 /// Where a step stands: not run yet, run once and ready to record, recorded, or refused.
+#[cfg(feature = "native-cuda")]
 #[derive(Default)]
 enum State {
     #[default]
@@ -27,11 +222,13 @@ enum State {
 }
 
 /// The record of one step and what the body left behind when it was recorded.
+#[cfg(feature = "native-cuda")]
 pub(crate) struct Replay<T> {
     state: State,
     left: Option<T>,
 }
 
+#[cfg(feature = "native-cuda")]
 impl<T> Default for Replay<T> {
     fn default() -> Self {
         Self {
@@ -41,6 +238,7 @@ impl<T> Default for Replay<T> {
     }
 }
 
+#[cfg(feature = "native-cuda")]
 impl<T: Copy> Replay<T> {
     /// Runs one step on `stream` and returns what `body` returns: the host state the step
     /// leaves, which a replay hands back without running the body.
@@ -94,5 +292,280 @@ impl<T: Copy> Replay<T> {
     #[cfg(test)]
     pub(crate) fn recorded(&self) -> bool {
         matches!(self.state, State::Recorded(_))
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+enum TableSlot<T> {
+    Warm,
+    Recorded { graph: GraphExec<'static>, left: T },
+    OverBudget,
+    Refused,
+}
+
+/// Multi-layout CUDA graph replay table bounded by a [`GraphBudgetPolicy`].
+///
+/// Keys `K` identify distinct graph shapes (for example `(row_bucket, generation_key)`). Each
+/// key warms eagerly once, captures on its second use, prices its captured node count against the
+/// session budget with LRU eviction, falls back to eager execution when a single graph exceeds
+/// the total budget, and drops all captured graphs whenever [`Self::invalidate_if_key_changed`]
+/// observes a new residency generation.
+#[cfg(feature = "native-cuda")]
+#[allow(
+    dead_code,
+    reason = "shared multi-layout graph replay table adopted incrementally by CUDA families"
+)]
+pub(crate) struct ReplayTable<K, T> {
+    policy: GraphBudgetPolicy<K>,
+    slots: HashMap<K, TableSlot<T>>,
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(
+    dead_code,
+    reason = "shared multi-layout graph replay table adopted incrementally by CUDA families"
+)]
+impl<K: Eq + Hash + Copy, T: Copy> ReplayTable<K, T> {
+    /// Creates a replay table with `budget_bytes` session graph VRAM budget at 10 KiB/node.
+    pub(crate) fn new(budget_bytes: usize) -> Self {
+        Self {
+            policy: GraphBudgetPolicy::new(budget_bytes),
+            slots: HashMap::new(),
+        }
+    }
+
+    /// Creates a replay table with a custom per-node byte cost.
+    pub(crate) fn with_bytes_per_node(
+        budget_bytes: usize,
+        bytes_per_node: usize,
+    ) -> Result<Self, EngError> {
+        Ok(Self {
+            policy: GraphBudgetPolicy::with_bytes_per_node(budget_bytes, bytes_per_node)?,
+            slots: HashMap::new(),
+        })
+    }
+
+    pub(crate) fn policy(&self) -> &GraphBudgetPolicy<K> {
+        &self.policy
+    }
+
+    /// Number of captured graphs currently resident in the table.
+    pub(crate) fn recorded_count(&self) -> usize {
+        self.policy.len()
+    }
+
+    /// Drops every captured graph when `generation` differs from the table's current generation,
+    /// returning the number of captured graphs dropped.
+    pub(crate) fn invalidate_if_key_changed(&mut self, generation: u64) -> usize {
+        if generation == self.policy.generation() {
+            return 0;
+        }
+        let evicted = self.policy.invalidate_if_key_changed(generation);
+        self.slots.clear();
+        evicted.len()
+    }
+
+    /// Drops all captured graphs and resets slot states without changing the generation.
+    pub(crate) fn clear(&mut self) {
+        let _ = self.policy.clear();
+        self.slots.clear();
+    }
+
+    /// Runs `body` under layout `key`, replaying a captured graph when cached and within budget.
+    pub(crate) fn run(
+        &mut self,
+        key: K,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        mut body: impl FnMut() -> Result<T, EngError>,
+    ) -> Result<T, EngError> {
+        match self.slots.get(&key) {
+            None => {
+                let left = body()?;
+                self.slots.insert(key, TableSlot::Warm);
+                Ok(left)
+            }
+            Some(TableSlot::Recorded { graph, left }) => {
+                let left = *left;
+                graph.launch(stream)?;
+                let _ = self.policy.touch(&key);
+                Ok(left)
+            }
+            Some(TableSlot::OverBudget | TableSlot::Refused) => body(),
+            Some(TableSlot::Warm) => {
+                let plan = CapturePlan {
+                    pins: &[],
+                    holds: vec![ctx.workspace_hold()?],
+                };
+                match ctx.capture(stream, plan, &mut body) {
+                    Ok((graph, left)) => {
+                        let nodes = graph.nodes();
+                        match self.policy.admit(key, nodes) {
+                            AdmitDecision::Admitted { evicted, .. } => {
+                                for evicted_key in evicted {
+                                    self.slots.remove(&evicted_key);
+                                }
+                                if let Err(err) = graph.launch(stream) {
+                                    let _ = self.policy.remove(&key);
+                                    return Err(err);
+                                }
+                                self.slots.insert(key, TableSlot::Recorded { graph, left });
+                                Ok(left)
+                            }
+                            AdmitDecision::RunEager { .. } => {
+                                drop(graph);
+                                self.slots.insert(key, TableSlot::OverBudget);
+                                body()
+                            }
+                        }
+                    }
+                    Err(refusal) if is_capture_refusal(&refusal) => {
+                        self.slots.insert(key, TableSlot::Refused);
+                        body()
+                    }
+                    Err(failure) => Err(failure),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_policy_evicts_least_recently_used_under_tight_budget() {
+        // Budget holds exactly 20 nodes at 10 KiB/node = 200 KiB.
+        let mut policy: GraphBudgetPolicy<(usize, u64)> =
+            GraphBudgetPolicy::new(20 * DEFAULT_BYTES_PER_NODE);
+        assert_eq!(policy.bytes_per_node(), DEFAULT_BYTES_PER_NODE);
+        assert!(policy.is_empty());
+
+        let k1 = (1usize, 0u64);
+        let k2 = (2usize, 0u64);
+        let k4 = (4usize, 0u64);
+        let k8 = (8usize, 0u64);
+
+        assert_eq!(
+            policy.admit(k1, 8),
+            AdmitDecision::Admitted {
+                charged_bytes: 8 * DEFAULT_BYTES_PER_NODE,
+                evicted: vec![],
+            }
+        );
+        assert_eq!(
+            policy.admit(k2, 7),
+            AdmitDecision::Admitted {
+                charged_bytes: 7 * DEFAULT_BYTES_PER_NODE,
+                evicted: vec![],
+            }
+        );
+        assert_eq!(policy.used_bytes(), 15 * DEFAULT_BYTES_PER_NODE);
+        assert_eq!(policy.lru_order(), vec![k1, k2]);
+
+        // Touch k1 so k2 becomes the least-recently-used entry.
+        assert!(policy.touch(&k1));
+        assert!(!policy.touch(&k4));
+        assert_eq!(policy.lru_order(), vec![k2, k1]);
+
+        // Admitting k4 (10 nodes) needs 15 + 10 = 25 > 20 -> evicts k2 first, leaving 8 + 10 = 18.
+        assert_eq!(
+            policy.admit(k4, 10),
+            AdmitDecision::Admitted {
+                charged_bytes: 10 * DEFAULT_BYTES_PER_NODE,
+                evicted: vec![k2],
+            }
+        );
+        assert_eq!(policy.used_bytes(), 18 * DEFAULT_BYTES_PER_NODE);
+        assert_eq!(policy.lru_order(), vec![k1, k4]);
+        assert!(!policy.contains(&k2));
+
+        // Admitting k8 (15 nodes) needs 18 + 15 = 33 > 20 -> evicts k1 (leaving 10 + 15 = 25 > 20)
+        // and then evicts k4 (leaving 0 + 15 <= 20), in strict LRU order.
+        assert_eq!(
+            policy.admit(k8, 15),
+            AdmitDecision::Admitted {
+                charged_bytes: 15 * DEFAULT_BYTES_PER_NODE,
+                evicted: vec![k1, k4],
+            }
+        );
+        assert_eq!(policy.used_bytes(), 15 * DEFAULT_BYTES_PER_NODE);
+        assert_eq!(policy.lru_order(), vec![k8]);
+    }
+
+    #[test]
+    fn budget_policy_oversized_graph_runs_eagerly_without_evicting_resident_graphs() {
+        let budget = 16 * DEFAULT_BYTES_PER_NODE;
+        let mut policy: GraphBudgetPolicy<usize> = GraphBudgetPolicy::new(budget);
+
+        assert_eq!(
+            policy.admit(1, 10),
+            AdmitDecision::Admitted {
+                charged_bytes: 10 * DEFAULT_BYTES_PER_NODE,
+                evicted: vec![],
+            }
+        );
+
+        // Single graph of 20 nodes exceeds the 16-node total budget -> RunEager, resident key 1 kept.
+        assert_eq!(
+            policy.admit(2, 20),
+            AdmitDecision::RunEager {
+                required_bytes: 20 * DEFAULT_BYTES_PER_NODE,
+                budget_bytes: budget,
+            }
+        );
+        assert_eq!(policy.len(), 1);
+        assert!(policy.contains(&1));
+        assert!(!policy.contains(&2));
+        assert_eq!(policy.used_bytes(), 10 * DEFAULT_BYTES_PER_NODE);
+
+        // Zero budget runs any non-empty graph eagerly.
+        let mut zero_policy: GraphBudgetPolicy<usize> = GraphBudgetPolicy::new(0);
+        assert_eq!(
+            zero_policy.admit(1, 1),
+            AdmitDecision::RunEager {
+                required_bytes: DEFAULT_BYTES_PER_NODE,
+                budget_bytes: 0,
+            }
+        );
+        assert!(GraphBudgetPolicy::<usize>::with_bytes_per_node(1024, 0).is_err());
+    }
+
+    #[test]
+    fn budget_policy_generation_change_invalidates_every_resident_graph() {
+        let mut policy: GraphBudgetPolicy<(usize, u64)> =
+            GraphBudgetPolicy::with_bytes_per_node(100 * 1024, 4096).unwrap();
+        assert_eq!(policy.generation(), 0);
+
+        let a = (1, 0);
+        let b = (2, 0);
+        let c = (4, 0);
+        let _ = policy.admit(a, 5);
+        let _ = policy.admit(b, 6);
+        let _ = policy.admit(c, 7);
+        assert_eq!(policy.len(), 3);
+        assert_eq!(policy.used_bytes(), 18 * 4096);
+
+        // Same generation is a no-op.
+        assert!(policy.invalidate_if_key_changed(0).is_empty());
+        assert_eq!(policy.len(), 3);
+
+        // New residency / arena generation drops every captured graph and resets used bytes.
+        let dropped = policy.invalidate_if_key_changed(1);
+        assert_eq!(dropped, vec![a, b, c]);
+        assert_eq!(policy.generation(), 1);
+        assert!(policy.is_empty());
+        assert_eq!(policy.used_bytes(), 0);
+
+        // Subsequent graphs under generation 1 admit cleanly into the reclaimed budget.
+        assert_eq!(
+            policy.admit((1, 1), 10),
+            AdmitDecision::Admitted {
+                charged_bytes: 10 * 4096,
+                evicted: vec![],
+            }
+        );
+        assert_eq!(policy.len(), 1);
     }
 }
