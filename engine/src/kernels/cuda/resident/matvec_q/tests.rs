@@ -3279,7 +3279,9 @@ fn matvec_q40_refuses_bad_shapes_before_the_adapter() {
 /// column) and every batched width through eight: per 32-value block an exact integer dot of the
 /// weight and activation quants, scaled by the product of the two f16 scales and fused into the
 /// running sum of lane `block % 32` (the sum of that lane's even and odd 32-block groups kept
-/// apart), the lanes folded by the xor tree of a warp.
+/// apart), the lanes folded by the xor tree of a warp; at most 2048 rows, four warps split a row's
+/// blocks by `(block / 32) % 4`, each folds its own lanes, and the row's first warp adds the four
+/// warp sums in share order.
 #[test]
 fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
     if !testkit::device_present("the_q8_0_invariant_entry_replays_its_arithmetic") {
@@ -3342,34 +3344,43 @@ fn the_q8_0_invariant_entry_replays_its_arithmetic_on_every_launched_shape() {
             let got = read_f32(&ctx, &y, rows * ncols * 4);
             let act = testkit::read_bytes(&ctx, &x_q8, x_bytes);
             let col_stride = x_bytes / ncols;
+            // The kernel's launch rule (kSharedRowBlocks of native/resident/matvec_q4k.cu): four
+            // warps share a row while one warp a row would take at most 256 blocks of 8 rows.
+            let warps = if rows <= 8 * 256 { 4 } else { 1 };
             for col in 0..ncols {
                 for row in 0..rows {
-                    let mut lane_sum = [0f32; 32];
-                    for (lane, sum) in lane_sum.iter_mut().enumerate() {
-                        let (mut even, mut odd) = (0f32, 0f32);
-                        for block in (lane..blocks).step_by(32) {
-                            let wb = &w_bytes[(row * blocks + block) * 34..][..34];
-                            let ab = &act[col * col_stride + block * 36..][..36];
-                            let dot: i32 = (0..32)
-                                .map(|i| i32::from(wb[2 + i] as i8) * i32::from(ab[4 + i] as i8))
-                                .sum();
-                            let scale = half(wb) * half(ab);
-                            let acc = if block & 32 != 0 { &mut odd } else { &mut even };
-                            *acc = scale.mul_add(dot as f32, *acc);
+                    let mut warp_sum = [0f32; 4];
+                    for (share, warp) in warp_sum.iter_mut().enumerate().take(warps) {
+                        let mut lane_sum = [0f32; 32];
+                        for (lane, sum) in lane_sum.iter_mut().enumerate() {
+                            let (mut even, mut odd) = (0f32, 0f32);
+                            for block in (lane + 32 * share..blocks).step_by(32 * warps) {
+                                let wb = &w_bytes[(row * blocks + block) * 34..][..34];
+                                let ab = &act[col * col_stride + block * 36..][..36];
+                                let dot: i32 = (0..32)
+                                    .map(|i| {
+                                        i32::from(wb[2 + i] as i8) * i32::from(ab[4 + i] as i8)
+                                    })
+                                    .sum();
+                                let scale = half(wb) * half(ab);
+                                let acc = if block & 32 != 0 { &mut odd } else { &mut even };
+                                *acc = scale.mul_add(dot as f32, *acc);
+                            }
+                            *sum = even + odd;
                         }
-                        *sum = even + odd;
-                    }
-                    let mut width = 16;
-                    while width > 0 {
-                        for lane in 0..32 {
-                            lane_sum[lane] += lane_sum[lane ^ width];
+                        let mut width = 16;
+                        while width > 0 {
+                            for lane in 0..32 {
+                                lane_sum[lane] += lane_sum[lane ^ width];
+                            }
+                            width >>= 1;
                         }
-                        width >>= 1;
+                        *warp = lane_sum[0];
                     }
-                    let _ = &lane_sum;
+                    let row_sum = warp_sum[..warps].iter().fold(0f32, |sum, warp| sum + warp);
                     assert_eq!(
                         got[col * rows + row].to_bits(),
-                        lane_sum[0].to_bits(),
+                        row_sum.to_bits(),
                         "shape {rows}x{k} ncols {ncols} column {col} row {row}"
                     );
                 }

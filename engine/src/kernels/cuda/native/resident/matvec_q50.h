@@ -1,6 +1,7 @@
 /*
  * Launch entry of the in-house Q5_0 decode matvec: y = x_q8 . W^T over the file's native
- * 22-byte Q5_0 blocks (no repack, no vendored code). One warp per weight row, every column;
+ * 22-byte Q5_0 blocks (no repack, no vendored code). One warp per weight row, every column,
+ * or four on a row for a launch of few blocks (the kernel file says how many);
  * f32 arithmetic throughout. Launch-only: nothing here allocates, copies or synchronizes.
  * Per-kernel layout notes in kernels/cuda/resident/matvec_q.rs.
  *
