@@ -250,12 +250,9 @@ struct GemmQScratch {
 }
 
 impl GemmQScratch {
-    /// The Q8_1 columns of `slots` slots of the widest stage input.
+    /// The Q8_1 columns of `slots` slots of the widest `gemm_q`-eligible stage input.
     fn allocate(cuda: &CudaContext, slots: usize, k: usize) -> Result<Self, EngError> {
-        let k_grid = k
-            .checked_next_multiple_of(K_GRID)
-            .ok_or_else(|| bad("expert prefill gemm_q scratch width overflows"))?;
-        let bytes = gemm_q_grouped_act_bytes(k_grid, slots)?;
+        let bytes = gemm_q_grouped_act_bytes(k, slots)?;
         Ok(Self {
             buffer: cuda.allocate(bytes)?,
         })
@@ -826,7 +823,7 @@ fn gemm_q_weight(
         DenseDtype::GgufNvfp4 => GemmQType::Nvfp4,
         _ => return None,
     };
-    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) {
+    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) || !n.is_multiple_of(4) {
         return None;
     }
     let stride_bytes = ty.weight_bytes(n, k)?;
@@ -1094,8 +1091,14 @@ impl Scratch {
         let allocate = || -> Result<_, EngError> {
             let buffer = cuda.allocate(layout.down.end)?;
             let gemm_q = if geometry.tc_experts > 0 {
-                let k = geometry.hidden.max(geometry.middle);
-                Some(GemmQScratch::allocate(cuda, rows * geometry.rank, k)?)
+                let k = [geometry.hidden, geometry.middle]
+                    .into_iter()
+                    .filter(|&k| (K_GRID..=K_MAX).contains(&k) && k.is_multiple_of(K_GRID))
+                    .max();
+                match k {
+                    Some(k) => Some(GemmQScratch::allocate(cuda, rows * geometry.rank, k)?),
+                    None => None,
+                }
             } else {
                 None
             };

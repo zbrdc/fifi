@@ -57,9 +57,12 @@ extern "C" int inference_cuda_device_attributes(int *out_sm_count,
         if (err == cudaSuccess)
             err = cudaDeviceGetAttribute(out_cc_minor,
                                          cudaDevAttrComputeCapabilityMinor, device);
-        if (err == cudaSuccess)
-            err = cudaDeviceGetPCIBusId(out_bus_id, INFERENCE_CUDA_BUS_ID_BYTES,
-                                        device);
+        if (err == cudaSuccess) {
+            if (cudaDeviceGetPCIBusId(out_bus_id, INFERENCE_CUDA_BUS_ID_BYTES, device) !=
+                cudaSuccess) {
+                out_bus_id[0] = '\0';
+            }
+        }
         (void)cudaGetLastError();
         if (err != cudaSuccess) {
             out_bus_id[0] = '\0';

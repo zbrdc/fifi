@@ -1597,7 +1597,7 @@ pub(super) fn norm_a(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<(
 
 /// Stage 2, `QuantA`: one quantize on the group representative role of the kind.
 pub(super) fn quant_a(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<(), EngError> {
-    // The vendored members share one q8_1 buffer; the representative is the first
+    // The gemm_q members share one universal q8_1 buffer; the representative is the first
     // of them, so a gemm_dq member (which reads the f32 rows) never quantizes.
     let members: &[Role] = match ctx.kind {
         AttentionKind::DeltaNet => &[Role::AttnQkv, Role::AttnGate, Role::SsmBeta, Role::SsmAlpha],
@@ -1644,7 +1644,7 @@ fn quantize_q8x(
 
 /// Stage 3d, the four DeltaNet in-projections. With the fusion flag on (the same
 /// `INFERENCE_CUDA_GDN_FUSE_INPROJ` the native loader fuses under) the four weights are ONE wide
-/// qkv matrix, so every launch reads its SEGMENT of that one upload: the vendored MMQ schedules its
+/// qkv matrix, so every launch reads its SEGMENT of that one upload: `gemm_q` schedules its
 /// stream-k blocks from (n, m, k), and one wide launch is NOT bitwise the four narrow ones.
 /// Same-shape launches over the same bytes are, so the prefill keeps four launches and the fusion
 /// keeps its one upload.
@@ -2633,8 +2633,8 @@ fn run_chunk_tiered(
     mark(Stage::MoeStage)?;
     let t_stage = t2.elapsed();
 
-    // Stages 12-16 against the bank stacks and the cold staging stacks: scatter
-    // quantize, grouped MMQ (gate, up, down), swiglu. The launch code mirrors
+    // Stages 12-16 against the bank stacks and the cold staging stacks: gather
+    // quantize, grouped GEMM (gate, up, down), swiglu. The launch code mirrors
     // run_chunk_routed's stages 12-16 with the two span sets over the bank and
     // staging stacks.
     let weights = runtime.layer_weights(layer)?;
@@ -2721,7 +2721,7 @@ fn run_chunk_tiered(
     }
     mark(Stage::MoeColdDown)?;
     if tiered_trace() {
-        eprintln!("tiered-chunk: down MMQ OK");
+        eprintln!("tiered-chunk: down grouped OK");
     }
 
     let t_launches = t3.elapsed();
@@ -2805,7 +2805,7 @@ fn run_chunk_tiered(
 /// bounds) spans the whole domain, so the bank launch reads its head as its own table
 /// and the cold launch its tail (the kernel treats each expert's pair as ABSOLUTE
 /// column offsets into the one full-width q8_1 buffer and the one ids_dst table,
-/// mmq.cuh:962-990). Grouping is two passes: every pick with a slot of its own claims
+/// gemm_q_common.cuh). Grouping is two passes: every pick with a slot of its own claims
 /// its group and marks the row's used slots (a cold pick claims its CHANNEL — distinct
 /// per row, since a row's picks are distinct experts); then the OVERFLOW misses (weight
 /// 0.0, the picks the CPU serves beyond the staging cut) spread round-robin over the
@@ -3071,7 +3071,7 @@ pub(super) fn run_chunk_shared(
         native_dense(&mw.shared_up)?,
         native_dense(&mw.shared_down)?,
     );
-    // The vendored halves share one q8_1 buffer, built for the layout of the half that reads it;
+    // The gemm_q halves share one universal q8_1 buffer;
     // a gemm_dq half reads the f32 rows and imposes nothing on it.
     let q8x2 = Q8Cursor::default();
     let cols = shared_cols(dims);

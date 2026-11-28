@@ -5,6 +5,3 @@
 CompileFlags:
   Add:
     - "-Isrc/kernels/cuda/native"
-    - "-Ivendor/ggml-cuda-mmq/src"
-    - "-Ivendor/ggml-cuda-mmq/src/ggml-cuda"
-    - "-Isrc/kernels/cuda/native/prefill/ggml_shim"

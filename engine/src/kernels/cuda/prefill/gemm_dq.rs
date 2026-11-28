@@ -505,7 +505,7 @@ impl CudaContext {
         .ok_or_else(|| {
             EngError::BadRequest("the Q5_K GEMM size overflows for the layout strides".to_owned())
         })?;
-        require_fit("w", &call.w, need_w, 4)?;
+        require_fit("w", &call.w, need_w, 16)?;
         require_fit("x", &call.x, need_x, if call.x_f32 { 4 } else { 2 })?;
         require_fit("y", &call.y, need_y, 4)?;
         let written = Claim::of("y", &call.y, need_y);
@@ -568,7 +568,7 @@ impl CudaContext {
                 "the {name} GEMM size overflows for the layout strides"
             ))
         })?;
-        require_fit("w", &call.w, need_w, 4)?;
+        require_fit("w", &call.w, need_w, geometry.w_align)?;
         require_fit("x", &call.x, need_x, if call.x_f32 { 4 } else { 2 })?;
         require_fit("y", &call.y, need_y, 4)?;
         let written = Claim::of("y", &call.y, need_y);

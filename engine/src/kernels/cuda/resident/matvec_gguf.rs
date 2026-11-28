@@ -1772,7 +1772,12 @@ fn gguf_grouped_prefill_gemm_matches_the_cpu_reference() {
         ),
     ];
     let mut types: Vec<(QuantType, GgufType)> = EXPERT_TYPES.to_vec();
-    types.push((QuantType::Q5K, GgufType::Q5K));
+    types.extend([
+        (QuantType::Q4K, GgufType::Q4K),
+        (QuantType::Q6K, GgufType::Q6K),
+        (QuantType::Q50, GgufType::Q50),
+        (QuantType::Q80, GgufType::Q80),
+    ]);
     for (ty, gt) in types {
         let mut worst = 0.0f64;
         for (ci, (case, skip_first)) in cases.iter().enumerate() {

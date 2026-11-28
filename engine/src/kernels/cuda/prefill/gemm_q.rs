@@ -59,12 +59,10 @@ pub(crate) enum GemmQType {
     Q80,
     Q4K,
     Q6K,
-    #[cfg_attr(not(test), allow(dead_code))]
     Nvfp4,
 }
 
 impl GemmQType {
-    #[cfg(test)]
     pub(crate) const ALL: [Self; 5] = [Self::Q50, Self::Q80, Self::Q4K, Self::Q6K, Self::Nvfp4];
 
     /// Maps a [`QuantType`] onto its dense `gemm_q` variant when supported.

@@ -1418,6 +1418,7 @@ fn window_q80_q6k_f32_padded_strides_match_fp16_reference() {
     let stream = ctx.stream().expect("stream");
     let (k, rows, ncols, xs, ys) = (256usize, 17usize, 3usize, 272usize, 23usize);
     for (ty, gt, block_bytes) in [
+        (QuantType::Q50, GgufType::Q50, 22usize),
         (QuantType::Q80, GgufType::Q80, 34usize),
         (QuantType::Q6K, GgufType::Q6K, 210usize),
     ] {
@@ -1427,7 +1428,7 @@ fn window_q80_q6k_f32_padded_strides_match_fp16_reference() {
             for byte in block.iter_mut() {
                 *byte = rng.next_u64() as u8;
             }
-            let scale = if ty == QuantType::Q80 { 0 } else { 208 };
+            let scale = if ty == QuantType::Q6K { 208 } else { 0 };
             block[scale..scale + 2].copy_from_slice(&f16_bits(0.01).to_le_bytes());
         }
         let mut input = vec![123.0f32; (ncols - 1) * xs + k];
