@@ -193,7 +193,7 @@ pub(crate) fn gemm_q_fixup_bytes_for_sm(nsm: usize) -> Result<usize, EngError> {
 }
 
 /// Checks scalar rules of [`CudaContext::gemm_q_quantize`].
-pub(crate) fn check_quantize_rules(
+pub(in crate::kernels::cuda) fn check_quantize_rules(
     k: usize,
     row_stride: usize,
     m: usize,
@@ -223,7 +223,7 @@ pub(crate) fn check_quantize_rules(
 }
 
 /// Checks scalar rules of [`CudaContext::gemm_q_dense`].
-pub(crate) fn check_dense_rules(
+pub(in crate::kernels::cuda) fn check_dense_rules(
     ty: GemmQType,
     k: usize,
     n: usize,
@@ -490,7 +490,9 @@ impl GemmQIdsShape {
 }
 
 /// Checks scalar rules of [`CudaContext::gemm_q_build_ids`].
-pub(crate) fn check_build_ids_rules(shape: GemmQIdsShape) -> Result<GemmQBuildIdsInts, EngError> {
+pub(in crate::kernels::cuda) fn check_build_ids_rules(
+    shape: GemmQIdsShape,
+) -> Result<GemmQBuildIdsInts, EngError> {
     if shape.n_experts == 0 || shape.n_experts > MAX_EXPERTS {
         return Err(rule(
             "n_experts",
@@ -518,7 +520,7 @@ pub(crate) fn check_build_ids_rules(shape: GemmQIdsShape) -> Result<GemmQBuildId
 }
 
 /// Checks scalar rules of [`CudaContext::gemm_q_quantize_gather`].
-pub(crate) fn check_quantize_gather_rules(
+pub(in crate::kernels::cuda) fn check_quantize_gather_rules(
     k: usize,
     row_stride: usize,
     total_cols: usize,
@@ -569,7 +571,7 @@ pub(crate) fn check_quantize_gather_rules(
 
 /// Checks scalar rules of [`CudaContext::gemm_q_mmid`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn check_mmid_rules(
+pub(in crate::kernels::cuda) fn check_mmid_rules(
     ty: GemmQType,
     k: usize,
     n: usize,
