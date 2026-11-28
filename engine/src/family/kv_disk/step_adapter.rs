@@ -19,10 +19,11 @@ use crate::{
     EngError,
     family::{
         kv_disk::{
-            Candidate, Capture, DiskTier, Hit, HostFamily, HostStoreDisk, IndexConsistencyReport,
-            ObjectRole, SlabLayout, SlotBytes, SnapshotView, default_host_budget,
+            Candidate, Capture, DiskTier, Held, Hit, HostFamily, HostStoreDisk,
+            IndexConsistencyReport, MIN_POSITIONS, ObjectRole, PUMP_IDLE_BYTES, Reason, SlabLayout,
+            SlotBytes, SnapshotView, default_host_budget, drain_bound,
         },
-        session::{PrefixStore, SaveKind},
+        session::{Kept, PrefixStore, SaveKind},
         step::layout::{
             CheckpointPlan, FIXED_STATE_KIND, POISON_BYTE, PoisonChecksum, StepStateLayout,
         },
@@ -176,6 +177,31 @@ fn slice_objects<'a>(shape: &SlabLayout, packed: &'a [u8]) -> Result<Vec<&'a [u8
     Ok(parts)
 }
 
+/// Slices `packed` into contiguous sub-slices matching `lengths`, failing closed on any overflow
+/// or total length mismatch.
+fn slice_by_lengths<'a>(packed: &'a [u8], lengths: &[usize]) -> Result<Vec<&'a [u8]>, EngError> {
+    let mut expected = 0usize;
+    for &len in lengths {
+        expected = expected.checked_add(len).ok_or_else(|| {
+            EngError::MemoryPlan("step disk adapter: slice lengths overflow usize".to_owned())
+        })?;
+    }
+    if packed.len() != expected {
+        return Err(EngError::Checkpoint(format!(
+            "step disk adapter: packed payload length {} does not match expected {expected}",
+            packed.len()
+        )));
+    }
+    let mut parts = Vec::with_capacity(lengths.len());
+    let mut cursor = 0usize;
+    for &len in lengths {
+        let end = cursor + len;
+        parts.push(&packed[cursor..end]);
+        cursor = end;
+    }
+    Ok(parts)
+}
+
 /// Returns true when a non-empty buffer consists solely of [`POISON_BYTE`].
 fn is_all_poisoned(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.iter().all(|&byte| byte == POISON_BYTE)
@@ -186,6 +212,7 @@ fn is_all_poisoned(bytes: &[u8]) -> bool {
 pub(crate) struct StepDiskSnapshot {
     positions: usize,
     bytes: Rc<Vec<u8>>,
+    object_lengths: Vec<usize>,
     checksum: PoisonChecksum,
     checkpoint_plan: Option<CheckpointPlan>,
 }
@@ -206,13 +233,155 @@ impl StepDiskSnapshot {
                 "step disk adapter: payload consists solely of poison sentinel bytes".to_owned(),
             ));
         }
+        let object_lengths: Vec<usize> = parts.iter().map(|part| part.len()).collect();
         let checksum = PoisonChecksum::compute(positions, &parts);
         Ok(Self {
             positions,
             bytes: Rc::new(bytes),
+            object_lengths,
             checksum,
             checkpoint_plan,
         })
+    }
+
+    /// Attaches [`CheckpointPlan`] metadata to an existing snapshot.
+    pub(crate) fn with_checkpoint_plan(mut self, plan: CheckpointPlan) -> Self {
+        self.checkpoint_plan = Some(plan);
+        self
+    }
+
+    /// Packs a [`Kept`] snapshot (fixed recurrent buffers plus optional attention planes) into a
+    /// checksummed [`StepDiskSnapshot`], validating `kept.rows` and total/per-part byte lengths
+    /// against `layout.slab_layout(kept.rows)`.
+    ///
+    /// Supports both recurrent-only snapshots (when `layout.attention().is_empty()`) and full slab
+    /// snapshots covering fixed state plus every attention visit.
+    pub(crate) fn from_kept(layout: &StepStateLayout, kept: &Kept) -> Result<Self, EngError> {
+        Self::from_kept_with_plan(layout, kept, None)
+    }
+
+    /// Like [`Self::from_kept`], attaching optional [`CheckpointPlan`] metadata.
+    pub(crate) fn from_kept_with_plan(
+        layout: &StepStateLayout,
+        kept: &Kept,
+        checkpoint_plan: Option<CheckpointPlan>,
+    ) -> Result<Self, EngError> {
+        let shape = layout.slab_layout(kept.rows)?;
+        let expected_objects = shape.object_bytes();
+        let expected_total = exact_payload_bytes(&shape)?;
+
+        let mut total = 0usize;
+        for part in &kept.parts {
+            total = total.checked_add(part.len()).ok_or_else(|| {
+                EngError::MemoryPlan("step disk adapter: kept payload overflows usize".to_owned())
+            })?;
+        }
+        if total != expected_total {
+            return Err(EngError::Checkpoint(format!(
+                "step disk adapter: kept payload length {total} B does not match layout total {expected_total} B for {} rows",
+                kept.rows
+            )));
+        }
+
+        let attn_count = layout.attention().len();
+        if attn_count > 0 {
+            if kept.parts.len() == expected_objects.len() {
+                for (idx, (part, &want)) in kept.parts.iter().zip(&expected_objects).enumerate() {
+                    if part.len() as u64 != want {
+                        return Err(EngError::Checkpoint(format!(
+                            "step disk adapter: kept object {idx} length {} B differs from layout {want} B",
+                            part.len()
+                        )));
+                    }
+                }
+            } else if layout.has_recurrent() && kept.parts.len() > expected_objects.len() {
+                let fixed_parts = kept.parts.len() - attn_count;
+                let fixed_len: usize = kept.parts[..fixed_parts].iter().map(Vec::len).sum();
+                if fixed_len as u64 != expected_objects[0] {
+                    return Err(EngError::Checkpoint(format!(
+                        "step disk adapter: kept recurrent prefix length {fixed_len} B differs from layout {} B",
+                        expected_objects[0]
+                    )));
+                }
+                for (idx, (part, &want)) in kept.parts[fixed_parts..]
+                    .iter()
+                    .zip(&expected_objects[1..])
+                    .enumerate()
+                {
+                    if part.len() as u64 != want {
+                        return Err(EngError::Checkpoint(format!(
+                            "step disk adapter: kept attention object {idx} length {} B differs from layout {want} B",
+                            part.len()
+                        )));
+                    }
+                }
+            } else {
+                return Err(EngError::Checkpoint(format!(
+                    "step disk adapter: expected at least {} kept parts for {} rows, got {}",
+                    expected_objects.len(),
+                    kept.rows,
+                    kept.parts.len()
+                )));
+            }
+        }
+
+        let mut packed = Vec::new();
+        packed.try_reserve_exact(total).map_err(|_| {
+            EngError::MemoryPlan(format!(
+                "step disk adapter: packed kept snapshot of {total} B does not fit in host memory"
+            ))
+        })?;
+        for part in &kept.parts {
+            packed.extend_from_slice(part);
+        }
+        Self::from_packed(layout, kept.rows, packed, checkpoint_plan)
+    }
+
+    /// Verifies [`PoisonChecksum`] first and splits the verified bytes cleanly into
+    /// `Kept { rows, parts }` matching `part_lengths`. Fails closed on any bit flip, poison-only
+    /// payload, or length mismatch.
+    pub(crate) fn to_kept(&self, part_lengths: &[usize]) -> Result<Kept, EngError> {
+        if is_all_poisoned(&self.bytes) {
+            return Err(EngError::Checkpoint(
+                "step disk adapter: snapshot payload consists solely of poison sentinel bytes"
+                    .to_owned(),
+            ));
+        }
+        let obj_slices = slice_by_lengths(&self.bytes, &self.object_lengths)?;
+        self.checksum.verify(self.positions, &obj_slices)?;
+
+        let mut requested_total = 0usize;
+        for &len in part_lengths {
+            requested_total = requested_total.checked_add(len).ok_or_else(|| {
+                EngError::MemoryPlan(
+                    "step disk adapter: requested kept part lengths overflow usize".to_owned(),
+                )
+            })?;
+        }
+        if requested_total != self.bytes.len() {
+            return Err(EngError::Checkpoint(format!(
+                "step disk adapter: requested kept part total {requested_total} B differs from snapshot {} B",
+                self.bytes.len()
+            )));
+        }
+
+        let mut parts = Vec::with_capacity(part_lengths.len());
+        let mut cursor = 0usize;
+        for &len in part_lengths {
+            let end = cursor + len;
+            parts.push(self.bytes[cursor..end].to_vec());
+            cursor = end;
+        }
+        Ok(Kept {
+            rows: self.positions,
+            parts,
+        })
+    }
+
+    /// Consumes this snapshot after verifying [`PoisonChecksum`] and splits the verified bytes
+    /// cleanly into `Kept { rows, parts }` matching `part_lengths`.
+    pub(crate) fn into_kept(self, part_lengths: &[usize]) -> Result<Kept, EngError> {
+        self.to_kept(part_lengths)
     }
 
     /// Extracts the active object runs for `positions` from a unified slab buffer (`slab`) into a
@@ -741,6 +910,44 @@ impl StepPrefixPolicy {
         prompt: &[u32],
         host_budget_bytes: u64,
     ) -> PromoteOutcome {
+        self.promote_with_evict_and_shorten_into(
+            disk,
+            family,
+            store,
+            path,
+            prompt,
+            host_budget_bytes,
+            |_| true,
+            StepDiskSnapshot::byte_len,
+            |_| Ok(()),
+            Ok,
+        )
+        .map_or(
+            PromoteOutcome::Miss {
+                evicted_entries: 0,
+                shortened_attempts: 0,
+            },
+            |(outcome, _)| outcome,
+        )
+    }
+
+    /// Core checkpoint-aware evict-and-shorten promotion loop parameterized over the host store's
+    /// snapshot representation `S`, its byte-sizing function, host admission hook, and verified
+    /// snapshot conversion. Returns `(outcome, corrupt_rejects)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn promote_with_evict_and_shorten_into<S, P: PartialEq + Clone>(
+        &self,
+        disk: &mut HostStoreDisk,
+        family: &mut StepHostFamily<P>,
+        store: &mut PrefixStore<S, P>,
+        path: &P,
+        prompt: &[u32],
+        host_budget_bytes: u64,
+        key_len_allowed: impl Fn(usize) -> bool,
+        size_of: impl Fn(&S) -> u64,
+        admit: impl Fn(usize) -> Result<(), EngError>,
+        convert: impl Fn(StepDiskSnapshot) -> Result<S, EngError>,
+    ) -> Result<(PromoteOutcome, u64), EngError> {
         disk.tier.hit = None;
         let ram_best = store.longest_candidate_len(prompt, path).unwrap_or(0);
         let raw_candidates = disk.tier.cache.lookup_all(prompt);
@@ -748,10 +955,17 @@ impl StepPrefixPolicy {
         let mut evicted_entries = 0usize;
         let mut shortened_attempts = 0usize;
         let mut shortened_from: Option<usize> = None;
+        let mut corrupt_rejects = 0u64;
 
-        for candidate in candidates {
+        'candidates: for candidate in candidates {
+            if !key_len_allowed(candidate.key_len) {
+                continue;
+            }
             if ram_best >= candidate.key_len {
-                return PromoteOutcome::RamCovers { key_len: ram_best };
+                return Ok((
+                    PromoteOutcome::RamCovers { key_len: ram_best },
+                    corrupt_rejects,
+                ));
             }
             let positions = candidate.key_len - 1;
             let shape = match family.layout(positions) {
@@ -774,7 +988,7 @@ impl StepPrefixPolicy {
             let pinned_root_bytes: u64 = store
                 .entries_lru()
                 .filter(|(_, kind, _)| *kind == SaveKind::Root)
-                .map(|(_, _, snap)| snap.byte_len())
+                .map(|(_, _, snap)| size_of(snap))
                 .sum();
             let evictable_cap = host_budget_bytes.saturating_sub(pinned_root_bytes);
             if need_bytes > evictable_cap {
@@ -784,7 +998,7 @@ impl StepPrefixPolicy {
             }
 
             // Evict least-valuable LRU entries until `need_bytes` fits inside `host_budget_bytes`.
-            let mut ram_bytes: u64 = store.snapshots().map(StepDiskSnapshot::byte_len).sum();
+            let mut ram_bytes: u64 = store.snapshots().map(&size_of).sum();
             while ram_bytes.saturating_add(need_bytes) > host_budget_bytes
                 && store.entries_len() > 0
             {
@@ -792,12 +1006,30 @@ impl StepPrefixPolicy {
                     break;
                 }
                 evicted_entries += 1;
-                ram_bytes = store.snapshots().map(StepDiskSnapshot::byte_len).sum();
+                ram_bytes = store.snapshots().map(&size_of).sum();
             }
             if ram_bytes.saturating_add(need_bytes) > host_budget_bytes {
                 shortened_attempts += 1;
                 shortened_from.get_or_insert(positions);
                 continue;
+            }
+
+            // Consult live host admission; evict LRU entries on MemoryPlan before shortening.
+            let need_usize = usize::try_from(need_bytes).unwrap_or(usize::MAX);
+            loop {
+                match admit(need_usize) {
+                    Ok(()) => break,
+                    Err(EngError::MemoryPlan(_)) => {
+                        if store.entries_len() > 0 && store.evict_lru_one(None) {
+                            evicted_entries += 1;
+                            continue;
+                        }
+                        shortened_attempts += 1;
+                        shortened_from.get_or_insert(positions);
+                        continue 'candidates;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
 
             let mut landing = match family.begin_landing(&mut disk.tier, positions, &shape) {
@@ -809,10 +1041,13 @@ impl StepPrefixPolicy {
                 }
                 Err(_) => {
                     disk.tier.counters.missed += 1;
-                    return PromoteOutcome::Miss {
-                        evicted_entries,
-                        shortened_attempts,
-                    };
+                    return Ok((
+                        PromoteOutcome::Miss {
+                            evicted_entries,
+                            shortened_attempts,
+                        },
+                        corrupt_rejects,
+                    ));
                 }
             };
 
@@ -823,7 +1058,10 @@ impl StepPrefixPolicy {
                     family.place(&mut landing, slab, part)
                 }) {
                 Ok(stats) => stats,
-                Err(_removed) => {
+                Err(removed) => {
+                    if removed {
+                        corrupt_rejects += 1;
+                    }
                     shortened_attempts += 1;
                     shortened_from.get_or_insert(positions);
                     continue;
@@ -833,6 +1071,26 @@ impl StepPrefixPolicy {
             let snapshot = match family.finish_landing(landing, positions) {
                 Ok(snapshot) => snapshot,
                 Err(_) => {
+                    corrupt_rejects += 1;
+                    disk.tier.counters.missed += 1;
+                    shortened_attempts += 1;
+                    shortened_from.get_or_insert(positions);
+                    continue;
+                }
+            };
+
+            if snapshot.verify(family.state_layout()).is_err() {
+                corrupt_rejects += 1;
+                disk.tier.counters.missed += 1;
+                shortened_attempts += 1;
+                shortened_from.get_or_insert(positions);
+                continue;
+            }
+
+            let converted = match convert(snapshot) {
+                Ok(converted) => converted,
+                Err(_) => {
+                    corrupt_rejects += 1;
                     disk.tier.counters.missed += 1;
                     shortened_attempts += 1;
                     shortened_from.get_or_insert(positions);
@@ -848,7 +1106,7 @@ impl StepPrefixPolicy {
                 pending,
                 path.clone(),
                 save_kind_of(candidate.capture),
-                snapshot,
+                converted,
             ) {
                 Ok(true) => {
                     disk.tier.counters.restored += 1;
@@ -857,13 +1115,16 @@ impl StepPrefixPolicy {
                         bytes: stats.bytes,
                         ms: stats.ms.max(began.elapsed().as_secs_f64() * 1000.0),
                     });
-                    return PromoteOutcome::Promoted {
-                        positions,
-                        key_len: candidate.key_len,
-                        bytes: stats.bytes,
-                        evicted_entries,
-                        shortened_from,
-                    };
+                    return Ok((
+                        PromoteOutcome::Promoted {
+                            positions,
+                            key_len: candidate.key_len,
+                            bytes: stats.bytes,
+                            evicted_entries,
+                            shortened_from,
+                        },
+                        corrupt_rejects,
+                    ));
                 }
                 Ok(false) | Err(_) => {
                     disk.tier.counters.missed += 1;
@@ -874,12 +1135,18 @@ impl StepPrefixPolicy {
         }
 
         if ram_best > 0 {
-            PromoteOutcome::RamCovers { key_len: ram_best }
+            Ok((
+                PromoteOutcome::RamCovers { key_len: ram_best },
+                corrupt_rejects,
+            ))
         } else {
-            PromoteOutcome::Miss {
-                evicted_entries,
-                shortened_attempts,
-            }
+            Ok((
+                PromoteOutcome::Miss {
+                    evicted_entries,
+                    shortened_attempts,
+                },
+                corrupt_rejects,
+            ))
         }
     }
 
@@ -894,6 +1161,317 @@ impl StepPrefixPolicy {
             .cache
             .verify_index_consistency()
             .map_err(EngError::Checkpoint)
+    }
+}
+
+/// Diagnostics counters exposed by [`StepDiskTier`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StepDiskStats {
+    pub(crate) spills: u64,
+    pub(crate) promotions: u64,
+    pub(crate) shortened_promotions: u64,
+    pub(crate) corrupt_rejects: u64,
+}
+
+/// Computes the expected [`Kept::parts`] byte lengths for `positions`, combining any configured
+/// fixed recurrent part split with per-visit attention object lengths from `layout`.
+fn resolve_part_lengths(
+    layout: &StepStateLayout,
+    configured: &[usize],
+    positions: usize,
+) -> Result<Vec<usize>, EngError> {
+    let shape = layout.slab_layout(positions)?;
+    let object_bytes = shape.object_bytes();
+    let expected_total = exact_payload_bytes(&shape)?;
+    if configured.is_empty() {
+        return object_bytes
+            .into_iter()
+            .map(|len| {
+                usize::try_from(len).map_err(|_| {
+                    EngError::MemoryPlan(
+                        "step disk adapter: object length overflows usize".to_owned(),
+                    )
+                })
+            })
+            .collect();
+    }
+    let configured_sum = configured.iter().try_fold(0usize, |acc, &len| {
+        acc.checked_add(len).ok_or_else(|| {
+            EngError::MemoryPlan("step disk adapter: part lengths overflow usize".to_owned())
+        })
+    })?;
+    if configured_sum == expected_total {
+        return Ok(configured.to_vec());
+    }
+    if layout.has_recurrent()
+        && !layout.attention().is_empty()
+        && configured_sum == layout.recurrent_exact_bytes()
+    {
+        let mut parts = Vec::with_capacity(configured.len() + layout.attention().len());
+        parts.extend_from_slice(configured);
+        for &len in &object_bytes[1..] {
+            let bytes = usize::try_from(len).map_err(|_| {
+                EngError::MemoryPlan("step disk adapter: object length overflows usize".to_owned())
+            })?;
+            parts.push(bytes);
+        }
+        return Ok(parts);
+    }
+    Err(EngError::Checkpoint(format!(
+        "step disk adapter: configured part lengths sum to {configured_sum} B, incompatible with layout total {expected_total} B for {positions} positions"
+    )))
+}
+
+/// Opt-in persistent disk tier for [`crate::family::executor::SerialDecode`].
+///
+/// Wraps [`HostStoreDisk`], [`StepHostFamily`], [`StepPrefixPolicy`], [`StepStateLayout`], and
+/// expected `Kept::parts` lengths so any `family::step` model running through `SerialDecode` gains
+/// persistent NVMe prefix spill/restore, checkpoint-aware evict-and-shorten promotion, and startup
+/// disk-index consistency cleanup.
+pub(crate) struct StepDiskTier {
+    disk: HostStoreDisk,
+    family: StepHostFamily<(u64, usize)>,
+    policy: StepPrefixPolicy,
+    layout: StepStateLayout,
+    part_lengths: Vec<usize>,
+    min_positions: usize,
+    host_budget_bytes: Option<u64>,
+    stats: StepDiskStats,
+}
+
+impl StepDiskTier {
+    /// Builds a validated [`StepDiskTier`] around an opened [`HostStoreDisk`],
+    /// [`StepHostFamily`], and [`StepPrefixPolicy`].
+    ///
+    /// `part_lengths` specifies how packed snapshot bytes split into [`Kept::parts`]:
+    /// - pass `Vec::new()` to derive part lengths dynamically from `layout.slab_layout(positions)`;
+    /// - for recurrent-only layouts (`layout.attention().is_empty()`), pass the fixed part lengths
+    ///   summing to `layout.recurrent_exact_bytes()`;
+    /// - for hybrid layouts, pass either `Vec::new()` (one part per slab object) or the fixed
+    ///   recurrent part split (summing to `layout.recurrent_exact_bytes()`), to which dynamic
+    ///   attention object lengths are appended at each position count.
+    pub(crate) fn new(
+        disk: HostStoreDisk,
+        family: StepHostFamily<(u64, usize)>,
+        policy: StepPrefixPolicy,
+        part_lengths: Vec<usize>,
+    ) -> Result<Self, EngError> {
+        let layout = family.state_layout().clone();
+        layout.verify_layout()?;
+        if !part_lengths.is_empty() {
+            let sum = part_lengths.iter().try_fold(0usize, |acc, &len| {
+                acc.checked_add(len).ok_or_else(|| {
+                    EngError::MemoryPlan("step disk tier: part lengths overflow usize".to_owned())
+                })
+            })?;
+            if layout.attention().is_empty() {
+                if sum != layout.recurrent_exact_bytes() {
+                    return Err(EngError::BadRequest(format!(
+                        "step disk tier: part lengths sum to {sum} B, expected recurrent {} B",
+                        layout.recurrent_exact_bytes()
+                    )));
+                }
+            } else if layout.has_recurrent() {
+                if sum != layout.recurrent_exact_bytes() {
+                    return Err(EngError::BadRequest(format!(
+                        "step disk tier: fixed part lengths sum to {sum} B, expected recurrent {} B",
+                        layout.recurrent_exact_bytes()
+                    )));
+                }
+            } else {
+                return Err(EngError::BadRequest(
+                    "step disk tier: pure-attention layouts derive per-position part lengths; pass empty part_lengths".to_owned(),
+                ));
+            }
+        }
+        Ok(Self {
+            disk,
+            family,
+            policy,
+            layout,
+            part_lengths,
+            min_positions: MIN_POSITIONS,
+            host_budget_bytes: None,
+            stats: StepDiskStats::default(),
+        })
+    }
+
+    /// Sets the minimum committed position count required before spilling an entry to disk
+    /// (clamped below at [`MIN_POSITIONS`], which the disk writer enforces).
+    pub(crate) fn with_min_positions(mut self, min_positions: usize) -> Self {
+        self.min_positions = min_positions.max(MIN_POSITIONS);
+        self
+    }
+
+    /// Overrides the host RAM byte budget enforced during disk promotion.
+    pub(crate) fn with_host_budget(mut self, budget: Option<u64>) -> Self {
+        self.host_budget_bytes = budget;
+        self
+    }
+
+    fn effective_host_budget(&self) -> Option<u64> {
+        self.host_budget_bytes
+            .or(self.disk.host_bytes)
+            .or_else(|| self.family.host_budget())
+    }
+
+    /// Runs startup/runtime disk-index consistency cleanup, dropping stale manifests whose
+    /// objects are missing or wrong-sized and removing unreferenced orphan objects.
+    pub(crate) fn verify_startup_index(&mut self) -> Result<IndexConsistencyReport, EngError> {
+        self.policy.verify_disk_index(&self.disk)
+    }
+
+    /// Converts `kept` to a verified [`StepDiskSnapshot`] and enqueues it for background disk
+    /// spill when `kept.rows >= min_positions` and the disk tier admits it. Returns `Ok(false)`
+    /// (non-fatal) when skipped due to minimum positions, duplicate key, paused writer, or quota.
+    pub(crate) fn spill_if_eligible(
+        &mut self,
+        store: &PrefixStore<Kept, (u64, usize)>,
+        key: &[u32],
+        _path: (u64, usize),
+        kind: SaveKind,
+        kept: &Kept,
+    ) -> Result<bool, EngError> {
+        if kept.rows < self.min_positions || key.len() != kept.rows + 1 {
+            return Ok(false);
+        }
+        if self.disk.tier.has(key) || self.disk.tier.paused(Instant::now()) {
+            return Ok(false);
+        }
+        let snapshot =
+            StepDiskSnapshot::from_kept_with_plan(&self.layout, kept, Some(self.policy.plan()))?;
+        let Some(view) = self.family.view(&snapshot) else {
+            return Ok(false);
+        };
+        if view.bytes > self.disk.tier.cache.quota_bytes() {
+            return Ok(false);
+        }
+        let capture = match kind {
+            SaveKind::Tip => Capture::Tip,
+            SaveKind::Root | SaveKind::Periodic | SaveKind::Block => Capture::Periodic,
+        };
+        let store_bytes: u64 = store.snapshots().map(Kept::bytes).sum();
+        let reason = match self.effective_host_budget() {
+            Some(budget) if store_bytes > budget => Reason::Budget,
+            _ => Reason::Watermark,
+        };
+        self.disk.tier.enqueue(Held {
+            reason,
+            slot: view.slot,
+            key: key.to_vec(),
+            capture,
+            positions: view.positions,
+            bytes: view.bytes,
+        });
+        self.stats.spills += 1;
+        Ok(true)
+    }
+
+    /// Promotes the longest admissible disk prefix strictly shorter than `prompt_below`,
+    /// running checkpoint-aware evict-and-shorten under the tier's host budget and `admit`,
+    /// verifying [`PoisonChecksum`] before converting to [`Kept`], and inserting the promoted
+    /// entry into `store`.
+    pub(crate) fn promote_prefix(
+        &mut self,
+        store: &mut PrefixStore<Kept, (u64, usize)>,
+        prompt_below: &[u32],
+        path: (u64, usize),
+        admit: impl Fn(usize) -> Result<(), EngError>,
+    ) -> Result<Option<(usize, Kept)>, EngError> {
+        self.promote_prefix_budgeted(store, prompt_below, path, u64::MAX, admit)
+    }
+
+    /// Like [`Self::promote_prefix`], additionally clamping the host RAM budget by `budget_limit`.
+    pub(crate) fn promote_prefix_budgeted(
+        &mut self,
+        store: &mut PrefixStore<Kept, (u64, usize)>,
+        prompt_below: &[u32],
+        path: (u64, usize),
+        budget_limit: u64,
+        admit: impl Fn(usize) -> Result<(), EngError>,
+    ) -> Result<Option<(usize, Kept)>, EngError> {
+        let effective_budget = self
+            .effective_host_budget()
+            .map_or(budget_limit, |budget| budget.min(budget_limit));
+        let layout = self.layout.clone();
+        let configured_parts = self.part_lengths.clone();
+        let piece = path.1;
+        let (outcome, corrupt_rejects) = self.policy.promote_with_evict_and_shorten_into(
+            &mut self.disk,
+            &mut self.family,
+            store,
+            &path,
+            prompt_below,
+            effective_budget,
+            |key_len| piece <= 1 || key_len.is_multiple_of(piece),
+            Kept::bytes,
+            admit,
+            |snapshot| {
+                let lengths =
+                    resolve_part_lengths(&layout, &configured_parts, snapshot.positions())?;
+                snapshot.into_kept(&lengths)
+            },
+        )?;
+        self.stats.corrupt_rejects += corrupt_rejects;
+        if let PromoteOutcome::Promoted {
+            key_len,
+            shortened_from,
+            ..
+        } = outcome
+        {
+            self.stats.promotions += 1;
+            if shortened_from.is_some() {
+                self.stats.shortened_promotions += 1;
+            }
+            let promoted = store
+                .entries_lru()
+                .find(|(stored_key, _, _)| *stored_key == &prompt_below[..key_len])
+                .map(|(_, _, kept)| Kept {
+                    rows: kept.rows,
+                    parts: kept.parts.clone(),
+                });
+            return Ok(promoted.map(|kept| (key_len, kept)));
+        }
+        Ok(None)
+    }
+
+    /// Advances queued disk writes by at most `budget_bytes` without blocking decode.
+    pub(crate) fn pump_background(&mut self, budget_bytes: usize) {
+        self.disk.pump_with(&self.family, budget_bytes);
+    }
+
+    /// Whether queued or in-flight disk writes remain pending.
+    pub(crate) fn pending(&self) -> bool {
+        self.disk.pending()
+    }
+
+    /// Drains pending disk writes within the tier's stop bound before shutdown.
+    pub(crate) fn drain_pending(&mut self) {
+        if !self.disk.pending() {
+            return;
+        }
+        let (rate, _) = self.disk.tier.cache.write_rate();
+        let bound = drain_bound(u64::MAX, Some(rate));
+        let began = Instant::now();
+        while self.disk.pending() && began.elapsed() < bound {
+            self.disk.pump_with(&self.family, PUMP_IDLE_BYTES);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Diagnostics counters accumulated by this disk tier.
+    pub(crate) fn disk_stats(&self) -> StepDiskStats {
+        self.stats
+    }
+
+    /// Number of entries currently indexed for this load on disk.
+    pub(crate) fn entry_count(&self) -> usize {
+        self.disk.tier.cache.entry_count()
+    }
+
+    /// Whether an entry with exact `key` tokens is persisted on disk.
+    pub(crate) fn has_exact(&self, key: &[u32]) -> bool {
+        self.disk.tier.cache.has_exact(key)
     }
 }
 
@@ -1554,5 +2132,98 @@ mod tests {
         let back = StepDiskSnapshot::from_slab(&layout, positions, &dst_slab, Some(plan)).unwrap();
         assert_eq!(back.checksum(), snap.checksum());
         assert_eq!(back.bytes(), snap.bytes());
+    }
+
+    #[test]
+    fn kept_roundtrip_through_step_disk_snapshot_preserves_bytes_and_rejects_corruption() {
+        // Case 1: recurrent-only layout (attention slots == 0) with multi-part Kept [rings, records].
+        let rec_layout = StepStateLayout::builder(4_096)
+            .recurrent(2, 64, 256)
+            .finalize()
+            .unwrap();
+        assert!(rec_layout.attention().is_empty());
+        let rings_len = rec_layout.recurrent().rings.bytes;
+        let records_len = rec_layout.recurrent().records.bytes;
+        let rec_part_lengths = [rings_len, records_len];
+        let rec_kept = Kept {
+            rows: 1_279,
+            parts: vec![
+                (0..rings_len).map(|i| ((i * 7 + 3) % 251) as u8).collect(),
+                (0..records_len)
+                    .map(|i| ((i * 13 + 11) % 251) as u8)
+                    .collect(),
+            ],
+        };
+        let rec_snap = StepDiskSnapshot::from_kept(&rec_layout, &rec_kept).unwrap();
+        assert_eq!(rec_snap.positions(), rec_kept.rows);
+        let rec_back = rec_snap.to_kept(&rec_part_lengths).unwrap();
+        assert_eq!(rec_back.rows, rec_kept.rows);
+        assert_eq!(rec_back.parts, rec_kept.parts);
+
+        // Wrong part split length fails closed.
+        assert!(matches!(
+            rec_snap.to_kept(&[rings_len + 1, records_len]),
+            Err(EngError::Checkpoint(_))
+        ));
+
+        // 1-bit flip in the snapshot bytes fails closed via PoisonChecksum before returning Kept.
+        let mut corrupted_rec = rec_snap.clone();
+        Rc::make_mut(&mut corrupted_rec.bytes)[17] ^= 0x01;
+        assert!(matches!(
+            corrupted_rec.into_kept(&rec_part_lengths),
+            Err(EngError::Checkpoint(_))
+        ));
+        let rec_owned = rec_snap.into_kept(&rec_part_lengths).unwrap();
+        assert_eq!(rec_owned.parts, rec_kept.parts);
+
+        // Case 2: hybrid layout (fixed recurrent state + attention objects).
+        let hybrid = hybrid_layout(KV_INT8_G32, 4_096);
+        let positions = 1_279;
+        let shape = hybrid.slab_layout(positions).unwrap();
+        let obj_lengths: Vec<usize> = shape
+            .object_bytes()
+            .into_iter()
+            .map(|b| usize::try_from(b).unwrap())
+            .collect();
+        let slab = make_deterministic_slab(&hybrid, 41);
+        let from_slab = StepDiskSnapshot::from_slab(&hybrid, positions, &slab, None).unwrap();
+        let kept_parts: Vec<Vec<u8>> = from_slab
+            .object_slices(&hybrid)
+            .unwrap()
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let hybrid_kept = Kept {
+            rows: positions,
+            parts: kept_parts,
+        };
+        let hybrid_snap = StepDiskSnapshot::from_kept(&hybrid, &hybrid_kept).unwrap();
+        assert_eq!(hybrid_snap.checksum(), from_slab.checksum());
+        let hybrid_back = hybrid_snap.to_kept(&obj_lengths).unwrap();
+        assert_eq!(hybrid_back.rows, hybrid_kept.rows);
+        assert_eq!(hybrid_back.parts, hybrid_kept.parts);
+
+        // Per-part length mismatch on hybrid layout fails closed on from_kept.
+        let mut skewed = Kept {
+            rows: positions,
+            parts: hybrid_kept.parts.clone(),
+        };
+        let moved = skewed.parts[1].pop().unwrap();
+        skewed.parts[2].push(moved);
+        assert!(matches!(
+            StepDiskSnapshot::from_kept(&hybrid, &skewed),
+            Err(EngError::Checkpoint(_))
+        ));
+
+        // 1-bit flip in hybrid snapshot fails closed via PoisonChecksum before returning Kept.
+        let mut corrupted_hybrid = hybrid_snap.clone();
+        let mid = corrupted_hybrid.bytes.len() / 2;
+        Rc::make_mut(&mut corrupted_hybrid.bytes)[mid] ^= 0x80;
+        assert!(matches!(
+            corrupted_hybrid.into_kept(&obj_lengths),
+            Err(EngError::Checkpoint(_))
+        ));
+        let hybrid_owned = hybrid_snap.into_kept(&obj_lengths).unwrap();
+        assert_eq!(hybrid_owned.parts, hybrid_kept.parts);
     }
 }

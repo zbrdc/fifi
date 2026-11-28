@@ -1,6 +1,8 @@
 //! The scripted test fake for the `ExecutorOps` seam lives in `crate::exec_fake`.
 
 use crate::EngError;
+use crate::family::kv_disk::step_adapter::{StepDiskStats, StepDiskTier};
+use crate::family::kv_disk::{PUMP_EMIT_BYTES, PUMP_IDLE_BYTES};
 use crate::family::sampler::Sampler;
 use crate::family::session::{
     self, DecodeSession, Kept, Limits, PrefixStore, SaveKind, SnapshotBudget, StoreLimits,
@@ -376,6 +378,8 @@ struct Reuse {
     admit: HostAdmit,
     /// True while every prefill piece since reset or restore landed on the `piece` lattice.
     on_lattice: bool,
+    /// Opt-in persistent disk tier for spilling and promoting verified step checkpoints.
+    disk_tier: Option<StepDiskTier>,
 }
 
 /// The host admission of one kept state: a `MemoryPlan` refusal skips the save.
@@ -416,9 +420,37 @@ impl<S: TokenStepper> SerialDecode<S> {
                 budget: budget.unwrap_or(u64::MAX),
                 admit,
                 on_lattice: true,
+                disk_tier: None,
             });
         }
         self
+    }
+
+    /// Attaches an opt-in persistent disk tier to an executor whose prompt reuse is enabled.
+    /// Leaves behavior untouched when prompt reuse is off.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_disk_tier(mut self, tier: StepDiskTier) -> Self {
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.disk_tier = Some(tier);
+        }
+        self
+    }
+
+    /// Diagnostics counters of the attached disk tier, or `None` when the disk tier is off.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn disk_tier_stats(&self) -> Option<StepDiskStats> {
+        self.reuse
+            .as_ref()
+            .and_then(|reuse| reuse.disk_tier.as_ref())
+            .map(StepDiskTier::disk_stats)
+    }
+
+    /// Mutable access to the attached disk tier (e.g., startup index consistency cleanup).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn disk_tier_mut(&mut self) -> Option<&mut StepDiskTier> {
+        self.reuse
+            .as_mut()
+            .and_then(|reuse| reuse.disk_tier.as_mut())
     }
 }
 
@@ -437,7 +469,12 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         if let Some(reuse) = self.reuse.as_mut() {
             reuse.on_lattice = true;
         }
-        st.reset(&mut self.step)
+        st.reset(&mut self.step)?;
+        if let Some(reuse) = self.reuse.as_mut() {
+            let path = (self.step.kept_generation(), reuse.piece);
+            reuse.store.retain_path(&path);
+        }
+        Ok(())
     }
 
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
@@ -468,7 +505,45 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         )
     }
 
+    fn after_emit(&mut self) -> Result<()> {
+        if let Some(disk_tier) = self
+            .reuse
+            .as_mut()
+            .and_then(|reuse| reuse.disk_tier.as_mut())
+        {
+            disk_tier.pump_background(PUMP_EMIT_BYTES);
+        }
+        Ok(())
+    }
+
     fn boundary(&mut self, _st: &mut Self::Session) {}
+
+    fn background_pending(&self) -> bool {
+        self.reuse
+            .as_ref()
+            .and_then(|reuse| reuse.disk_tier.as_ref())
+            .is_some_and(StepDiskTier::pending)
+    }
+
+    fn background_step(&mut self) {
+        if let Some(disk_tier) = self
+            .reuse
+            .as_mut()
+            .and_then(|reuse| reuse.disk_tier.as_mut())
+        {
+            disk_tier.pump_background(PUMP_IDLE_BYTES);
+        }
+    }
+
+    fn background_drain(&mut self) {
+        if let Some(disk_tier) = self
+            .reuse
+            .as_mut()
+            .and_then(|reuse| reuse.disk_tier.as_mut())
+        {
+            disk_tier.drain_pending();
+        }
+    }
 
     fn prefix_limits(&self) -> StoreLimits {
         match self.reuse {
@@ -478,7 +553,8 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     }
 
     /// Keeps the state at `key` when a cold start of a longer prompt ends a chunk there. A
-    /// host without the room skips the save; the request is served the same.
+    /// host without the room skips the save; the request is served the same. When an opt-in
+    /// disk tier is attached, eligible saves are queued for non-blocking background spill.
     fn save_prefix(&mut self, st: &Self::Session, key: &[u32], kind: SaveKind) -> Result<bool> {
         let (Some(reuse), Some(incoming)) = (self.reuse.as_mut(), self.step.kept_bytes()) else {
             return Ok(false);
@@ -498,14 +574,28 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         let need = usize::try_from(incoming).unwrap_or(usize::MAX);
         let step = &mut self.step;
         let fed = step.fed();
-        st.save_prefix_budgeted(&mut reuse.store, key, path, fed, kind, budget, || {
-            admit(need)?;
-            step.keep()
-        })
+        let saved =
+            st.save_prefix_budgeted(&mut reuse.store, key, path, fed, kind, budget, || {
+                admit(need)?;
+                step.keep()
+            })?;
+        if saved
+            && let Some(disk_tier) = reuse.disk_tier.as_mut()
+            && let Some(kept) = reuse
+                .store
+                .entries_lru()
+                .find(|(stored_key, _, _)| *stored_key == key)
+                .map(|(_, _, kept)| kept)
+        {
+            let _ = disk_tier.spill_if_eligible(&reuse.store, key, path, kind, kept);
+        }
+        Ok(saved)
     }
 
     /// Puts back the longest kept state whose key the prompt begins with below `tip`, and
     /// drops every longer one: the rest of the prompt is written over the rows those describe.
+    /// When an opt-in disk tier is attached and holds a strictly longer admissible checkpoint
+    /// than RAM, promotes it (with checkpoint-aware evict-and-shorten) before restoring.
     fn restore_prefix_under(
         &mut self,
         st: &mut Self::Session,
@@ -519,6 +609,16 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         let path = (self.step.kept_generation(), reuse.piece);
         reuse.store.retain_path(&path);
         let below = &prompt[..tip.min(prompt.len())];
+        if let Some(disk_tier) = reuse.disk_tier.as_mut() {
+            let admit = reuse.admit;
+            let _ = disk_tier.promote_prefix_budgeted(
+                &mut reuse.store,
+                below,
+                path,
+                reuse.budget,
+                admit,
+            );
+        }
         let step = &mut self.step;
         let restored =
             st.restore_prefix(&mut reuse.store, below, path, |kept| step.put_back(kept))?;
@@ -1185,5 +1285,409 @@ mod tests {
                 .save_prefix(&st, &prompt[..128], SaveKind::Tip)
                 .unwrap()
         );
+    }
+
+    /// Fake stepper backed by a validated [`StepStateLayout`] that produces deterministic,
+    /// non-poison `Kept` snapshots and records every `put_back` payload for exact parity checks.
+    struct LayoutStepper {
+        layout: crate::family::step::layout::StepStateLayout,
+        tokens: Vec<u32>,
+        generation: u64,
+        last_kept: Option<Kept>,
+        last_put_back: Option<Kept>,
+    }
+
+    impl LayoutStepper {
+        fn new(layout: crate::family::step::layout::StepStateLayout) -> Self {
+            Self {
+                layout,
+                tokens: Vec::new(),
+                generation: 0,
+                last_kept: None,
+                last_put_back: None,
+            }
+        }
+
+        fn deterministic_kept(&self) -> Result<Kept, EngError> {
+            let rows = self.tokens.len();
+            let shape = self.layout.slab_layout(rows)?;
+            let mut seed = rows as u64;
+            for &tok in &self.tokens {
+                seed = mix(seed, u64::from(tok));
+            }
+            let mut parts = Vec::with_capacity(shape.objects.len());
+            for (obj_idx, obj_len) in shape.object_bytes().into_iter().enumerate() {
+                let len = usize::try_from(obj_len).expect("usize object length");
+                let mut part = Vec::with_capacity(len);
+                let obj_seed = mix(seed, obj_idx as u64 + 1);
+                for byte_idx in 0..len {
+                    let raw = mix(obj_seed, byte_idx as u64) as u8;
+                    part.push(if raw == crate::family::step::layout::POISON_BYTE {
+                        raw ^ 0x11
+                    } else {
+                        raw
+                    });
+                }
+                parts.push(part);
+            }
+            Ok(Kept { rows, parts })
+        }
+    }
+
+    impl TokenStepper for LayoutStepper {
+        const OPERATION: &'static str = "test_layout_stepper";
+
+        fn feed(&mut self, token: u32) -> Result<(), EngError> {
+            if self.tokens.is_empty() {
+                self.generation += 1;
+            }
+            self.tokens.push(token);
+            Ok(())
+        }
+
+        fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+            self.feed(token)?;
+            Ok(vec![1.0])
+        }
+
+        fn fed(&self) -> usize {
+            self.tokens.len()
+        }
+
+        fn reset(&mut self) -> Result<(), EngError> {
+            self.tokens.clear();
+            Ok(())
+        }
+
+        fn kept_bytes(&self) -> Option<u64> {
+            if self.tokens.is_empty() {
+                return Some(self.layout.recurrent_exact_bytes().max(1) as u64);
+            }
+            let shape = self.layout.slab_layout(self.tokens.len()).ok()?;
+            let total = crate::family::kv_disk::step_adapter::exact_payload_bytes(&shape).ok()?;
+            Some(total as u64)
+        }
+
+        fn keep(&mut self) -> Result<Kept, EngError> {
+            let kept = self.deterministic_kept()?;
+            self.last_kept = Some(Kept {
+                rows: kept.rows,
+                parts: kept.parts.clone(),
+            });
+            Ok(kept)
+        }
+
+        fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+            self.last_put_back = Some(Kept {
+                rows: kept.rows,
+                parts: kept.parts.clone(),
+            });
+            self.tokens.resize(kept.rows, 0);
+            Ok(())
+        }
+
+        fn kept_generation(&self) -> u64 {
+            self.generation
+        }
+    }
+
+    fn test_disk_tier(
+        dir: &std::path::Path,
+        layout: &crate::family::step::layout::StepStateLayout,
+        tag: &str,
+        part_lengths: Vec<usize>,
+    ) -> crate::family::kv_disk::step_adapter::StepDiskTier {
+        use crate::family::kv_disk::step_adapter::{
+            StepDiskTier, StepHostFamily, StepPrefixPolicy,
+        };
+        use crate::family::kv_disk::{FamilyContract, HostStoreDisk, LoadIdentity, Resolved};
+        use crate::family::step::layout::CheckpointPlan;
+
+        let resolved = Resolved {
+            dir: dir.join("cache"),
+            quota_bytes: 1 << 30,
+            host_bytes: None,
+        };
+        let identity = LoadIdentity {
+            weights: format!("weights-{tag}"),
+            tokenizer: format!("tok-{tag}"),
+            template: format!("tpl-{tag}"),
+            numeric_path: format!("step-{tag}"),
+            layout: format!("layout-{tag}"),
+            family: FamilyContract {
+                adapter: "step-host",
+                backend: "host",
+                snapshot_schema: "step.state.v1",
+                payload_abi: "step.payload.v1",
+                position_policy: "absolute",
+                render_mode: "chat",
+            },
+        };
+        let mut disk = HostStoreDisk::open("step-exec-test", &resolved, "test", &identity, 4)
+            .expect("disk tier opens");
+        disk.tier.cache.set_min_free(0);
+        let plan = CheckpointPlan::for_layout(layout, 256, 2, None).expect("checkpoint plan");
+        let family = StepHostFamily::new("step-exec-test", layout.clone())
+            .expect("step host family")
+            .with_checkpoint_plan(plan);
+        let policy = StepPrefixPolicy::new(plan);
+        StepDiskTier::new(disk, family, policy, part_lengths).expect("step disk tier")
+    }
+
+    fn drain_via_after_emit<S: TokenStepper>(exec: &mut SerialDecode<S>) {
+        let began = std::time::Instant::now();
+        while exec.background_pending() {
+            exec.after_emit().expect("after_emit pumps disk writes");
+            assert!(began.elapsed().as_secs() < 120, "disk writer stalled");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn serial_decode_without_disk_tier_preserves_existing_ram_only_reuse() {
+        let log = Arc::new(std::sync::Mutex::new(Chunks::default()));
+        let mut exec = SerialDecode::new(Chunky::new(1024, &log), vec![], 1, 1024).with_reuse(
+            64,
+            None,
+            |_| Ok(()),
+        );
+        assert!(exec.reuse.as_ref().unwrap().disk_tier.is_none());
+        assert_eq!(exec.disk_tier_stats(), None);
+        assert!(!exec.background_pending());
+        exec.after_emit().expect("after_emit is a no-op");
+
+        let prompt = ids(256, 21);
+        let mut st = DecodeSession::default();
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &prompt[..64]).unwrap();
+        assert!(
+            exec.save_prefix(&st, &prompt[..64], SaveKind::Block)
+                .unwrap()
+        );
+        exec.reset(&mut st).unwrap();
+        assert_eq!(
+            exec.restore_prefix_under(&mut st, &prompt, 128).unwrap(),
+            64
+        );
+        assert_eq!(exec.disk_tier_stats(), None);
+    }
+
+    #[test]
+    fn serial_decode_with_disk_tier_spills_survives_ram_eviction_and_promotes_on_restore() {
+        use crate::family::kv_disk::step_adapter::StepDiskStats;
+        use crate::family::kv_format::{KvFormat, KvRowShape};
+        use crate::family::step::layout::StepStateLayout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StepStateLayout::builder(4_096)
+            .recurrent(2, 64, 256)
+            .attention_uniform(
+                2,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            )
+            .finalize()
+            .unwrap();
+        let tier = test_disk_tier(dir.path(), &layout, "spill-promote", Vec::new());
+        let mut exec = SerialDecode::new(LayoutStepper::new(layout), vec![], 1, 4_096)
+            .with_reuse(PIECE, None, |_| Ok(()))
+            .with_disk_tier(tier);
+
+        let saved_len = 1_280; // 1,279 committed positions >= MIN_POSITIONS (1,024)
+        let prompt = ids(2_048, 31);
+        let mut st = DecodeSession::default();
+        exec.reset(&mut st).unwrap();
+        for chunk in prompt[..saved_len].chunks(PIECE) {
+            exec.prefill(&mut st, chunk).unwrap();
+        }
+        assert!(
+            exec.save_prefix(&st, &prompt[..saved_len], SaveKind::Periodic)
+                .unwrap()
+        );
+        let saved_kept = exec.step.last_kept.take().expect("keep captured snapshot");
+        assert_eq!(saved_kept.rows, saved_len - 1);
+        assert_eq!(
+            exec.disk_tier_stats(),
+            Some(StepDiskStats {
+                spills: 1,
+                promotions: 0,
+                shortened_promotions: 0,
+                corrupt_rejects: 0,
+            })
+        );
+
+        // Drain queued spill cleanly via after_emit().
+        drain_via_after_emit(&mut exec);
+        assert!(
+            exec.disk_tier_mut()
+                .unwrap()
+                .has_exact(&prompt[..saved_len])
+        );
+
+        // Evict all RAM entries and confirm RAM PrefixStore is completely empty.
+        {
+            let store = &mut exec.reuse.as_mut().unwrap().store;
+            while store.evict_lru_one(None) {}
+            assert_eq!(store.entries_len(), 0);
+        }
+
+        // Follow-up request must promote the persisted snapshot from disk and restore exact bytes.
+        exec.reset(&mut st).unwrap();
+        let restored = exec
+            .restore_prefix_under(&mut st, &prompt, 1_536)
+            .expect("disk promote and restore");
+        assert_eq!(restored, saved_len);
+        let put_back = exec
+            .step
+            .last_put_back
+            .take()
+            .expect("put_back called with promoted Kept");
+        assert_eq!(put_back.rows, saved_kept.rows);
+        assert_eq!(put_back.parts, saved_kept.parts);
+        assert_eq!(
+            exec.disk_tier_stats(),
+            Some(StepDiskStats {
+                spills: 1,
+                promotions: 1,
+                shortened_promotions: 0,
+                corrupt_rejects: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn serial_decode_disk_tier_shortens_checkpoint_under_tight_ram_admission_and_survives_restart()
+    {
+        use crate::family::kv_disk::step_adapter::StepDiskStats;
+        use crate::family::kv_format::{KvFormat, KvRowShape};
+        use crate::family::step::layout::StepStateLayout;
+        use std::sync::atomic::AtomicUsize;
+
+        static TIGHT_ADMIT_LIMIT: AtomicUsize = AtomicUsize::new(0);
+        fn tight_admit(need: usize) -> Result<(), EngError> {
+            let limit = TIGHT_ADMIT_LIMIT.load(Ordering::SeqCst);
+            if need > limit {
+                return Err(EngError::MemoryPlan(format!(
+                    "tight RAM admission denies {need} B over {limit} B"
+                )));
+            }
+            Ok(())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StepStateLayout::builder(4_096)
+            .recurrent(2, 64, 256)
+            .attention_uniform(
+                2,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            )
+            .finalize()
+            .unwrap();
+
+        let short_len = 1_280;
+        let long_len = 2_560;
+        let prompt = ids(3_200, 47);
+
+        let short_kept;
+        let short_bytes;
+        let long_bytes;
+        {
+            let tier = test_disk_tier(dir.path(), &layout, "shorten-restart", Vec::new());
+            let mut exec = SerialDecode::new(LayoutStepper::new(layout.clone()), vec![], 1, 4_096)
+                .with_reuse(PIECE, None, |_| Ok(()))
+                .with_disk_tier(tier);
+            let mut st = DecodeSession::default();
+            exec.reset(&mut st).unwrap();
+
+            for chunk in prompt[..short_len].chunks(PIECE) {
+                exec.prefill(&mut st, chunk).unwrap();
+            }
+            assert!(
+                exec.save_prefix(&st, &prompt[..short_len], SaveKind::Periodic)
+                    .unwrap()
+            );
+            short_kept = exec.step.last_kept.take().expect("short checkpoint");
+            short_bytes = usize::try_from(short_kept.bytes()).unwrap();
+
+            for chunk in prompt[short_len..long_len].chunks(PIECE) {
+                exec.prefill(&mut st, chunk).unwrap();
+            }
+            assert!(
+                exec.save_prefix(&st, &prompt[..long_len], SaveKind::Tip)
+                    .unwrap()
+            );
+            let long_kept = exec.step.last_kept.take().expect("long checkpoint");
+            long_bytes = usize::try_from(long_kept.bytes()).unwrap();
+            assert!(short_bytes < long_bytes);
+
+            drain_via_after_emit(&mut exec);
+            let disk = exec.disk_tier_mut().unwrap();
+            assert_eq!(disk.entry_count(), 2);
+            assert!(disk.has_exact(&prompt[..short_len]));
+            assert!(disk.has_exact(&prompt[..long_len]));
+        }
+
+        // Reopen after restart with tight RAM admission denying `long_bytes` while admitting
+        // `short_bytes`: restore must shorten cleanly to `short_len` instead of falling back to 0.
+        TIGHT_ADMIT_LIMIT.store(short_bytes + 1_024, Ordering::SeqCst);
+        assert!(short_bytes + 1_024 < long_bytes);
+
+        let reopened_tier = test_disk_tier(dir.path(), &layout, "shorten-restart", Vec::new());
+        let mut reopened = SerialDecode::new(LayoutStepper::new(layout), vec![], 1, 4_096)
+            .with_reuse(PIECE, None, tight_admit)
+            .with_disk_tier(reopened_tier);
+        let mut st = DecodeSession::default();
+        reopened.reset(&mut st).unwrap();
+
+        let restored = reopened
+            .restore_prefix_under(&mut st, &prompt, 3_000)
+            .expect("shortened disk restore");
+        assert_eq!(restored, short_len);
+        let put_back = reopened
+            .step
+            .last_put_back
+            .take()
+            .expect("put_back called with shortened Kept");
+        assert_eq!(put_back.rows, short_kept.rows);
+        assert_eq!(put_back.parts, short_kept.parts);
+        assert_eq!(
+            reopened.disk_tier_stats(),
+            Some(StepDiskStats {
+                spills: 0,
+                promotions: 1,
+                shortened_promotions: 1,
+                corrupt_rejects: 0,
+            })
+        );
+
+        // Delete one object file on disk and confirm startup index verification cleans the stale
+        // manifest cleanly without crashing or dropping intact entries.
+        let objects_dir = dir.path().join("cache").join("objects");
+        let mut object_files: Vec<_> = std::fs::read_dir(&objects_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        object_files.sort();
+        assert!(!object_files.is_empty());
+        std::fs::remove_file(&object_files[0]).unwrap();
+
+        let report = reopened
+            .disk_tier_mut()
+            .unwrap()
+            .verify_startup_index()
+            .expect("startup index consistency check");
+        assert!(report.dropped_stale_entries >= 1);
+        assert!(report.missing_objects >= 1);
+        assert!(reopened.disk_tier_mut().unwrap().entry_count() < 2);
     }
 }
