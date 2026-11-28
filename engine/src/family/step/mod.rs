@@ -1,10 +1,11 @@
-//! The shared resident step on one CUDA device: what a model's forward pass needs that is not its
+//! The shared resident step on one device: what a model's forward pass needs that is not its
 //! own math.
 //!
 //! A step runs a chunk of token rows layer by layer, and decoding is the chunk of one row, so
 //! prefill and decode are one walk. [`walk`] holds that walk around a model's layers: the pieces
-//! of a feed, the bounds and the head rows. [`rows`] holds the activation rows a projection reads
-//! and the projections themselves, chosen by the type of each weight tensor.
+//! of a feed, the bounds and the head rows. [`rows`] holds the [`rows::Device`] seam, the
+//! activation rows a projection reads and the projections themselves, chosen by the type of each
+//! weight tensor.
 //!
 //! [`ffn`] holds the gated feed-forward block over those projections, [`moe`] the routed block
 //! of a router, a shared expert and the kept experts, [`experts`] the routed expert projections
@@ -38,9 +39,23 @@ pub(crate) mod delta;
 pub(crate) mod depth;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod experts;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "staged step seam for Metal families")
+)]
 pub(crate) mod ffn;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "staged step seam for Metal families")
+)]
 pub(crate) mod head;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod keep;
@@ -49,23 +64,72 @@ pub(crate) mod keep;
     reason = "host builds compile and test the shared step state layout; CUDA families adopt it incrementally"
 )]
 pub(crate) mod layout;
+#[cfg(all(
+    test,
+    feature = "native-metal",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+mod metal_tests;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod moe;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "staged step seam for Metal families")
+)]
 pub(crate) mod recipe;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod replay;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "staged step seam for Metal families")
+)]
 pub(crate) mod rows;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "staged step seam for Metal families")
+)]
 pub(crate) mod scratch;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "staged step seam for Metal families")
+)]
 pub(crate) mod site;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "staged step seam for Metal families")
+)]
 pub(crate) mod state;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod stepper;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod tail;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "staged step seam for Metal families")
+)]
 pub(crate) mod walk;

@@ -159,6 +159,28 @@ impl MetalContext {
         self.shared.live_buffers.load(Ordering::Acquire)
     }
 
+    /// A new unwritten buffer of `bytes` bytes on the device.
+    pub(crate) fn allocate(&self, bytes: usize) -> Result<DeviceBuffer, EngError> {
+        if bytes == 0 {
+            return Err(EngError::BadRequest(
+                "a Metal buffer needs at least one byte".to_owned(),
+            ));
+        }
+        ensure_usable(&TERMINAL)?;
+        let raw = {
+            let _guard = DispatchGuard::enter(&TERMINAL);
+            native::buffer_new(&self.shared.runtime, bytes)
+                .map_err(|_| terminal_failure(ALLOCATE_OPERATION))?
+        };
+        self.shared.note(&raw);
+        Ok(DeviceBuffer {
+            raw,
+            shared: Rc::clone(&self.shared),
+            _lease: Rc::clone(&self.lease),
+            read_only: false,
+        })
+    }
+
     /// A new buffer that holds a copy of `bytes`.
     pub(crate) fn upload(&self, bytes: &[u8]) -> Result<DeviceBuffer, EngError> {
         if bytes.is_empty() {
@@ -287,7 +309,7 @@ impl MetalContext {
 
     /// A frame on this context: `DISPATCHES_PER_BUFFER` dispatches a command buffer, one
     /// command buffer ahead, one wait in [`Frame::drain`].
-    pub(super) fn frame(&self) -> Frame {
+    pub(crate) fn frame(&self) -> Frame {
         Frame::new(Rc::clone(&self.shared), DISPATCHES_PER_BUFFER)
     }
 
@@ -615,7 +637,7 @@ impl DeviceBuffer {
     /// the frame encoded before: the next work of the frame reads the zeros. The device fills;
     /// the host neither waits nor copies. `BadRequest` for an empty range and for one past
     /// the buffer; a refused call changes nothing.
-    pub(super) fn zero_at(
+    pub(crate) fn zero_at(
         &self,
         frame: &mut Frame,
         offset: usize,
@@ -667,13 +689,27 @@ impl<'b> DeviceRange<'b> {
         self.bytes
     }
 
-    pub(super) fn offset(&self) -> usize {
+    pub(crate) fn offset(&self) -> usize {
         self.offset
     }
 
     /// The buffer of the range.
-    pub(super) fn buffer(&self) -> &DeviceBuffer {
+    pub(crate) fn buffer(&self) -> &'b DeviceBuffer {
         self.buffer
+    }
+
+    /// A sub-range of `bytes` bytes starting `offset` bytes into this range.
+    pub(crate) fn slice(&self, offset: usize, bytes: usize) -> Result<DeviceRange<'b>, EngError> {
+        let inside = offset
+            .checked_add(bytes)
+            .is_some_and(|end| end <= self.bytes);
+        if bytes == 0 || !inside {
+            return Err(EngError::BadRequest(format!(
+                "the Metal sub-range of {bytes} bytes at offset {offset} does not fit a range of {} bytes",
+                self.bytes
+            )));
+        }
+        self.buffer.range(self.offset + offset, bytes)
     }
 
     /// The identity of the context that owns the buffer.

@@ -5,11 +5,7 @@
 //! ones, so the row count picks their kernels.
 
 use crate::EngError;
-use crate::family::step::rows::{Out, Rows, StepIo, q8};
-use crate::kernels::cuda::prefill::swiglu_rows::{SwigluRowsCall, SwigluRowsShape};
-use crate::kernels::cuda::resident::block_ops::{BlockOp, RowOutputs};
-use crate::kernels::cuda::resident::quantize_q8_1::QuantizeCall;
-use crate::kernels::cuda::{DeviceBuffer, NativeWeight};
+use crate::family::step::rows::{DefaultDevice, Device, Out, Rows, StepIo};
 
 /// How the gate and the up rows join.
 #[derive(Clone, Copy)]
@@ -21,17 +17,24 @@ pub(crate) enum Join {
     Situ { beta: f32, linear_beta: f32 },
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Weights<'w> {
-    pub(crate) gate: &'w NativeWeight,
-    pub(crate) up: &'w NativeWeight,
-    pub(crate) down: &'w NativeWeight,
+pub(crate) struct Weights<'w, D: Device = DefaultDevice> {
+    pub(crate) gate: &'w D::Weight,
+    pub(crate) up: &'w D::Weight,
+    pub(crate) down: &'w D::Weight,
 }
 
-impl<'w> Weights<'w> {
+impl<D: Device> Clone for Weights<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Device> Copy for Weights<'_, D> {}
+
+impl<'w, D: Device> Weights<'w, D> {
     /// The three tensors of a block by name.
     pub(crate) fn named(
-        io: &StepIo<'w>,
+        io: &StepIo<'w, D>,
         gate: &str,
         up: &str,
         down: &str,
@@ -45,21 +48,28 @@ impl<'w> Weights<'w> {
 }
 
 /// The scratch of one block: where the gate and up rows land, and the joined rows the down
-/// projection reads (q8_1 always, f32 when the batched product may read them).
-#[derive(Clone, Copy)]
-pub(crate) struct Scratch<'a> {
-    pub(crate) gate: Out<'a>,
-    pub(crate) up: Out<'a>,
-    pub(crate) act: Rows<'a>,
+/// projection reads (q8_1 always on CUDA, f32 when the batched or dense product reads them).
+pub(crate) struct Scratch<'a, D: Device = DefaultDevice> {
+    pub(crate) gate: Out<'a, D>,
+    pub(crate) up: Out<'a, D>,
+    pub(crate) act: Rows<'a, D>,
 }
 
-impl<'a> Scratch<'a> {
+impl<D: Device> Clone for Scratch<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Device> Copy for Scratch<'_, D> {}
+
+impl<'a, D: Device> Scratch<'a, D> {
     /// The gate and up rows of `n` rows of `width` values back to back in their own buffers.
     pub(crate) fn packed(
-        gate: &'a DeviceBuffer,
-        up: &'a DeviceBuffer,
+        gate: &'a D::Buffer,
+        up: &'a D::Buffer,
         (n, width): (usize, usize),
-        act: Rows<'a>,
+        act: Rows<'a, D>,
     ) -> Result<Self, EngError> {
         Ok(Self {
             gate: Out::packed(gate, n, width)?,
@@ -70,16 +80,16 @@ impl<'a> Scratch<'a> {
 }
 
 /// Runs the block over `n` rows of `x` into `out`, rows back to back.
-pub(crate) fn gated(
-    io: &StepIo<'_>,
-    weights: Weights<'_>,
+pub(crate) fn gated<D: Device>(
+    io: &StepIo<'_, D>,
+    weights: Weights<'_, D>,
     join: Join,
-    x: Rows<'_>,
+    x: Rows<'_, D>,
     n: usize,
-    scratch: Scratch<'_>,
-    out: &DeviceBuffer,
+    scratch: Scratch<'_, D>,
+    out: &D::Buffer,
 ) -> Result<(), EngError> {
-    let width = weights.gate.n_rows();
+    let width = D::weight_rows(weights.gate);
     io.project_into(weights.gate, x, n, scratch.gate)?;
     io.project_into(weights.up, x, n, scratch.up)?;
     let reads_q8 = io.reads_q8(weights.down, scratch.act, n);
@@ -87,75 +97,17 @@ pub(crate) fn gated(
     io.project(weights.down, scratch.act, out, n)
 }
 
-/// Joins `n` gate and up rows of `width` values into the joined rows of `scratch`. `q8` says
+/// Joins `n` gate and up rows of `width` values into the joined rows of `scratch`. `q8_rows` says
 /// whether a reader needs the q8_1 rows of a swiglu (the SiTU kernel always writes them).
-pub(crate) fn joined(
-    io: &StepIo<'_>,
+pub(crate) fn joined<D: Device>(
+    io: &StepIo<'_, D>,
     join: Join,
     (n, width): (usize, usize),
-    scratch: Scratch<'_>,
+    scratch: Scratch<'_, D>,
     q8_rows: bool,
 ) -> Result<(), EngError> {
-    let act = scratch.act;
     match join {
-        Join::Swiglu => {
-            let act_f32 = act.f32.ok_or_else(|| {
-                EngError::BadRequest(format!("{}: the swiglu rows need f32 scratch", io.family))
-            })?;
-            let (gate, up) = (scratch.gate, scratch.up);
-            if gate.ld != up.ld || gate.col_off != 0 || gate.dst.offset() != up.dst.offset() {
-                return Err(EngError::BadRequest(format!(
-                    "{}: the swiglu gate and up rows do not share one buffer",
-                    io.family
-                )));
-            }
-            io.ctx.swiglu_rows(
-                io.stream,
-                SwigluRowsCall {
-                    shape: SwigluRowsShape {
-                        rows: n,
-                        n_ff: width,
-                        up_off: up.col_off,
-                        ld_in: gate.ld,
-                        ld_out: width,
-                    },
-                    gu: gate.dst,
-                    act: act_f32.range(0, n * width * 4)?,
-                },
-            )?;
-            if q8_rows {
-                io.ctx.quantize_q8_1(
-                    io.stream,
-                    QuantizeCall {
-                        x: act_f32.range(0, n * width * 4)?,
-                        y: act.q8.range(0, q8(width, n))?,
-                        k: width,
-                        ncols: n,
-                    },
-                )?;
-            }
-        }
-        Join::Situ { beta, linear_beta } => {
-            let span = |o: &Out<'_>| ((n - 1) * o.ld + width) * 4;
-            let (gate, up) = (scratch.gate, scratch.up);
-            io.run(BlockOp::situ_quant(
-                n,
-                width,
-                gate.ld,
-                up.ld,
-                (beta, linear_beta),
-                gate.dst
-                    .buffer()
-                    .range(gate.dst.offset() + gate.col_off * 4, span(&gate))?,
-                up.dst
-                    .buffer()
-                    .range(up.dst.offset() + up.col_off * 4, span(&up))?,
-                RowOutputs {
-                    q8: Some(act.q8.range(0, q8(width, n))?),
-                    f32: act.f32.map(|b| b.range(0, n * width * 4)).transpose()?,
-                },
-            )?)?;
-        }
+        Join::Swiglu => D::swiglu_join(io, n, width, scratch, q8_rows),
+        Join::Situ { beta, linear_beta } => D::situ_join(io, n, width, beta, linear_beta, scratch),
     }
-    Ok(())
 }

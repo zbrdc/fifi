@@ -16,7 +16,11 @@
 //! the dispatches around it: the reset of a state's buffers goes at the beginning of a frame,
 //! and neither waits nor copies through the host.
 
-use std::{ffi::c_void, rc::Rc};
+use std::{
+    cell::{RefCell, RefMut},
+    ffi::c_void,
+    rc::Rc,
+};
 
 use crate::EngError;
 
@@ -38,7 +42,7 @@ struct Open {
     bound: Vec<*mut c_void>,
 }
 
-pub(super) struct Frame {
+pub(crate) struct Frame {
     shared: Rc<Shared>,
     /// The dispatches one command buffer holds before its commit.
     per_buffer: usize,
@@ -46,6 +50,24 @@ pub(super) struct Frame {
     id: u64,
     /// Whether a dispatch of this frame bound the non-finite weight flag since its last drain.
     flagged: bool,
+}
+
+/// Interior-mutable handle to one [`Frame`], matching the shared-reference stream contract of
+/// `family::step::rows::StepIo`.
+pub(crate) struct MetalFrame(RefCell<Frame>);
+
+impl MetalFrame {
+    pub(crate) fn new(frame: Frame) -> Self {
+        Self(RefCell::new(frame))
+    }
+
+    pub(crate) fn borrow_mut(&self) -> RefMut<'_, Frame> {
+        self.0.borrow_mut()
+    }
+
+    pub(crate) fn drain(&self) -> Result<u64, EngError> {
+        self.0.borrow_mut().drain()
+    }
 }
 
 impl Frame {
@@ -228,7 +250,7 @@ impl Frame {
     /// Commits the open command buffer, then waits for every command buffer of the frame: their
     /// GPU time in nanoseconds, 0 when the device reports none or the frame encoded nothing. A
     /// matvec of the frame that read a weight that is not finite refuses the drain.
-    pub(super) fn drain(&mut self) -> Result<u64, EngError> {
+    pub(crate) fn drain(&mut self) -> Result<u64, EngError> {
         if let Some(open) = self.open.take() {
             self.shared.commit_ahead(open.command, open.bound)?;
         }

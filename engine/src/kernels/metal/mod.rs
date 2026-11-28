@@ -37,6 +37,8 @@ mod testkit;
 mod weights;
 
 pub(crate) use context::{DeviceBuffer, DeviceRange, MetalContext};
+pub(crate) use frame::{Frame, MetalFrame};
+pub(crate) use resident::dense_gemm::GEMM_MAX_M;
 pub(crate) use resident::dense_gemv::{
     DenseDtype, DenseGemvBytes, DenseGemvCall, DenseGemvShape, dense_gemv_bytes,
 };
@@ -44,7 +46,7 @@ pub(crate) use resident::rms_norm::RmsNormCall;
 pub(crate) use resident::row_add::RowAddCall;
 pub(crate) use resident::softcap::SoftcapCall;
 pub(crate) use resident::swiglu_rows::{SwigluRowsCall, SwigluRowsShape};
-pub(crate) use weights::WeightMap;
+pub(crate) use weights::{MetalWeight, MetalWeights, WeightMap};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

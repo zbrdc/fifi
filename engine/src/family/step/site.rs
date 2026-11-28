@@ -9,56 +9,60 @@
 //! ([`Mixed::read`]) and the apply mixes the streams and adds the branch output to each
 //! ([`Mixed::apply`]). Every call takes the row count of the chunk; one row is a decode step.
 
-use super::rows::{Norm, StepIo, q8};
+use super::rows::{Device, StepIo};
+#[cfg(feature = "native-cuda")]
+use super::rows::{Norm, q8};
 use crate::EngError;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::block_ops::BlockOp;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::hyper::{HyperMixApplyCall, HyperShape};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::mhc_route::{MhcAverageCall, MhcMergeCall, MhcRouteCall};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::pack_rows::{PackRowsCall, PackSegment};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::router::{RouterLogitsCall, RouterShape};
-use crate::kernels::cuda::resident::row_add::RowAddCall;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{DeviceBuffer, DeviceRange};
 
+#[cfg(feature = "native-cuda")]
 const F32: usize = size_of::<f32>();
 
 /// Rows of one `pack_rows` launch.
+#[cfg(feature = "native-cuda")]
 const PACK_ROWS: usize = 16;
 
 /// Logits of one router row.
+#[cfg(feature = "native-cuda")]
 const ROUTER_LOGITS: usize = 8;
 
 /// Floats of one route cell.
+#[cfg(feature = "native-cuda")]
 const ROUTE_CELL: usize = 6;
 
 /// Streams of one mixed-site row.
+#[cfg(feature = "native-cuda")]
 const MIXED: usize = 4;
 
+#[cfg(feature = "native-cuda")]
 fn floats(buffer: &DeviceBuffer, at: usize, len: usize) -> Result<DeviceRange<'_>, EngError> {
     buffer.range(at * F32, len * F32)
 }
 
 /// `out = x + y` over `len` floats: the plain residual add. `out` is not `x`.
-pub(crate) fn add(
-    io: &StepIo<'_>,
-    out: DeviceRange<'_>,
-    x: DeviceRange<'_>,
-    y: DeviceRange<'_>,
+pub(crate) fn add<D: Device>(
+    io: &StepIo<'_, D>,
+    out: D::Range<'_>,
+    x: D::Range<'_>,
+    y: D::Range<'_>,
     len: usize,
 ) -> Result<(), EngError> {
-    io.ctx.row_add(
-        io.stream,
-        RowAddCall {
-            out,
-            x,
-            y,
-            n: len,
-            flag: None,
-            fused: false,
-        },
-    )
+    D::row_add(io, out, x, y, len)
 }
 
 /// The two-stream routed site of a model and the buffers it works in.
+#[cfg(feature = "native-cuda")]
 pub(crate) struct Routed<'a> {
     pub(crate) hidden: usize,
     pub(crate) eps: f32,
@@ -79,6 +83,7 @@ pub(crate) struct Routed<'a> {
     pub(crate) cell: &'a DeviceBuffer,
 }
 
+#[cfg(feature = "native-cuda")]
 impl Routed<'_> {
     /// The a and b halves of `n` stream rows.
     fn halves(&self, n: usize) -> Result<(DeviceRange<'_>, DeviceRange<'_>), EngError> {
@@ -218,6 +223,7 @@ impl Routed<'_> {
 
 /// The mixed site of a model: its constants and the rows a read leaves for the branch and for
 /// the matching apply.
+#[cfg(feature = "native-cuda")]
 pub(crate) struct Mixed<'a> {
     pub(crate) hidden: usize,
     pub(crate) eps: f32,
@@ -230,12 +236,14 @@ pub(crate) struct Mixed<'a> {
 }
 
 /// The raw tensors of one mixed site.
+#[cfg(feature = "native-cuda")]
 pub(crate) struct MixWeights<'a> {
     pub(crate) mix: DeviceRange<'a>,
     pub(crate) base: DeviceRange<'a>,
     pub(crate) scale: DeviceRange<'a>,
 }
 
+#[cfg(feature = "native-cuda")]
 impl Mixed<'_> {
     /// The read of `n` rows of the four-stream residual `resid`.
     pub(crate) fn read(

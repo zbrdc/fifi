@@ -82,7 +82,7 @@ impl MetalContext {
 
 impl Frame {
     /// Encodes one cap in place into the frame.
-    pub(super) fn softcap_in_place(&mut self, call: SoftcapCall<'_>) -> Result<(), EngError> {
+    pub(crate) fn softcap_in_place(&mut self, call: SoftcapCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let plan = plan_softcap(shared, &call)?;
         let kernel = shared.kernel(KERNEL, SOURCE)?;

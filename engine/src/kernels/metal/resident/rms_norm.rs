@@ -97,7 +97,7 @@ impl MetalContext {
 
 impl Frame {
     /// Encodes one RMS norm into the frame.
-    pub(super) fn rms_norm(&mut self, call: RmsNormCall<'_>) -> Result<(), EngError> {
+    pub(crate) fn rms_norm(&mut self, call: RmsNormCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let plan = plan_rms_norm(shared, &call)?;
         let kernel = shared.kernel(

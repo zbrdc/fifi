@@ -3,15 +3,19 @@
 //! A delta-rule visit keeps a convolution ring and a record, an attention visit a plane of keys
 //! and one of values. Each visit of a kind owns a slot. A new sequence starts from zeros.
 
+#[cfg(feature = "native-cuda")]
 use super::attend::Cache;
+#[cfg(feature = "native-cuda")]
 use super::delta::{Delta, DeltaState};
 pub(crate) use super::layout::Slots;
 use super::layout::StepStateLayout;
+use super::rows::{DefaultBuffer, DefaultDevice, Device};
 use super::scratch::Alloc;
 use crate::EngError;
-use crate::kernels::cuda::{DeviceBuffer, DeviceStream};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::DeviceBuffer;
 
-pub(crate) struct State<B = DeviceBuffer> {
+pub(crate) struct State<B = DefaultBuffer> {
     slots: Slots,
     ring: Option<B>,
     record: Option<B>,
@@ -53,9 +57,42 @@ impl<B> State<B> {
         layout.verify_layout()?;
         Self::new(a, layout.to_slots()?)
     }
+
+    /// The number of sequence positions the cache planes hold.
+    pub(crate) fn rows(&self) -> usize {
+        self.slots.rows
+    }
+
+    /// The buffers a sequence cannot cut back to an earlier position: the rings and the records.
+    pub(crate) fn running(&self) -> impl Iterator<Item = &B> {
+        self.ring.iter().chain(self.record.iter())
+    }
+
+    /// Every carried buffer.
+    pub(crate) fn buffers(&self) -> impl Iterator<Item = &B> {
+        let delta = self.ring.iter().chain(self.record.iter());
+        delta.chain(self.keys.iter()).chain(self.values.iter())
+    }
+
+    /// Queues the zeros of a new sequence on `stream` for device `D`.
+    pub(crate) fn reset_on<D: Device<Buffer = B>>(
+        &self,
+        stream: &D::Stream,
+    ) -> Result<(), EngError> {
+        self.buffers()
+            .try_for_each(|buffer| D::zero_buffer(buffer, stream))
+    }
 }
 
-impl State {
+impl State<DefaultBuffer> {
+    /// Queues the zeros of a new sequence on `stream`.
+    pub(crate) fn reset(&self, stream: &<DefaultDevice as Device>::Stream) -> Result<(), EngError> {
+        self.reset_on::<DefaultDevice>(stream)
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+impl State<DeviceBuffer> {
     fn missing(what: &str) -> EngError {
         EngError::BadRequest(format!("the step carries no {what} for this visit"))
     }
@@ -92,28 +129,6 @@ impl State {
             (Some(rings), Some(records)) => Ok((rings, records)),
             _ => Err(Self::missing("delta-rule state")),
         }
-    }
-
-    /// The number of sequence positions the cache planes hold.
-    pub(crate) fn rows(&self) -> usize {
-        self.slots.rows
-    }
-
-    /// The buffers a sequence cannot cut back to an earlier position: the rings and the records.
-    pub(crate) fn running(&self) -> impl Iterator<Item = &DeviceBuffer> {
-        self.ring.iter().chain(self.record.iter())
-    }
-
-    /// Every carried buffer.
-    pub(crate) fn buffers(&self) -> impl Iterator<Item = &DeviceBuffer> {
-        let delta = self.ring.iter().chain(self.record.iter());
-        delta.chain(self.keys.iter()).chain(self.values.iter())
-    }
-
-    /// Queues the zeros of a new sequence on `stream`.
-    pub(crate) fn reset(&self, stream: &DeviceStream) -> Result<(), EngError> {
-        self.buffers()
-            .try_for_each(|buffer| buffer.zero_at(stream, 0, buffer.bytes()))
     }
 }
 

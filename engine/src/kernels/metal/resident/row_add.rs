@@ -84,7 +84,7 @@ impl MetalContext {
 
 impl Frame {
     /// Encodes one row add into the frame.
-    pub(super) fn row_add(&mut self, call: RowAddCall<'_>) -> Result<(), EngError> {
+    pub(crate) fn row_add(&mut self, call: RowAddCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let plan = plan_row_add(shared, &call)?;
         let kernel = shared.kernel(plan.kernel, SOURCE)?;

@@ -1,32 +1,217 @@
-//! The activation rows of a chunk and the projections over them.
+//! The device seam, the activation rows of a chunk and the projections over them.
 //!
-//! A projection reads its input as q8_1 rows (the quantized matvec) and, when the producer wrote
-//! them, as f32 rows (the batched matrix product). [`StepIo`] carries what every projection of a
-//! step needs: the context, the stream, the resident weights by name and the scratch of the
-//! batched product. The kernel follows the type of the weight tensor.
+//! [`Device`] is the small backend boundary of the shared resident step: its associated types name
+//! one backend's context, stream/frame, weight map, buffer, range and projection weight, and its
+//! methods carry the backend's norm, projection, residual add, activation join and output head.
+//! [`StepIo`], [`Map`], [`Norm`], [`Rows`] and [`Out`] default to [`DefaultDevice`] (`Cuda` on
+//! `native-cuda`, `Metal` on `native-metal`), so CUDA family callers stay unchanged while Metal
+//! steps share the same walk, sites, feed-forward and head.
 
+use super::ffn;
 use crate::EngError;
+
+#[cfg(feature = "native-cuda")]
 use crate::family::project::cuda::{CudaWeight, CudaWeights};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::gemm_dq::GemmDqTypedCall;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::mmq_dense::{self, MmqDenseCall, MmqDenseInputCall};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::mmq_quant::MmqPacking;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::mmq_size::q8_1_bytes as mmq_q8_bytes;
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::prefill::swiglu_rows::{SwigluRowsCall, SwigluRowsShape};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::block_ops::{BlockOp, RowOutputs};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_gguf_f32::DenseF32Call;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_q::QuantType;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::pack_rows::{PackRowsCall, PackSegment};
-use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::row_add::RowAddCall;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight};
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+use crate::kernels::metal::{
+    DenseDtype as MetalDenseDtype, DenseGemvCall as MetalDenseGemvCall,
+    DenseGemvShape as MetalDenseGemvShape, DeviceBuffer as MetalBuffer, DeviceRange as MetalRange,
+    GEMM_MAX_M, MetalContext, MetalFrame, MetalWeight, MetalWeights,
+    RmsNormCall as MetalRmsNormCall, RowAddCall as MetalRowAddCall,
+    SoftcapCall as MetalSoftcapCall, SwigluRowsCall as MetalSwigluRowsCall,
+    SwigluRowsShape as MetalSwigluRowsShape,
+};
+
+/// The default device backend for step types on this build target.
+#[cfg(feature = "native-cuda")]
+pub(crate) type DefaultDevice = Cuda;
+
+/// The default device backend for step types on this build target.
+#[cfg(all(
+    not(feature = "native-cuda"),
+    feature = "native-metal",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+pub(crate) type DefaultDevice = Metal;
+
+/// Default device buffer type on this build target.
+pub(crate) type DefaultBuffer = <DefaultDevice as Device>::Buffer;
+
+/// Backend boundary of the shared resident step.
+pub(crate) trait Device: Copy + 'static {
+    type Context;
+    type Stream;
+    type Weights;
+    type Buffer: 'static;
+    type Range<'b>: Copy;
+    type Weight;
+    type DenseDtype: Copy;
+
+    fn buffer_bytes(buffer: &Self::Buffer) -> usize;
+
+    fn buffer_range<'b>(
+        buffer: &'b Self::Buffer,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<Self::Range<'b>, EngError>;
+
+    fn range_slice<'b>(
+        range: Self::Range<'b>,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<Self::Range<'b>, EngError>;
+
+    fn zero_buffer(buffer: &Self::Buffer, stream: &Self::Stream) -> Result<(), EngError>;
+
+    fn weight_rows(weight: &Self::Weight) -> usize;
+
+    fn weight_k(weight: &Self::Weight) -> usize;
+
+    fn native<'a>(
+        weights: &'a Self::Weights,
+        family: &str,
+        name: &str,
+    ) -> Result<&'a Self::Weight, EngError>;
+
+    fn raw_range<'a>(
+        weights: &'a Self::Weights,
+        derived: Option<&'a Self::Weights>,
+        family: &str,
+        name: &str,
+    ) -> Result<Self::Range<'a>, EngError>;
+
+    fn norm(
+        io: &StepIo<'_, Self>,
+        n: usize,
+        norm: Norm<'_, '_, Self>,
+        y: Self::Range<'_>,
+        q8_out: Self::Range<'_>,
+    ) -> Result<(), EngError>;
+
+    fn project_role_into(
+        io: &StepIo<'_, Self>,
+        _role: &str,
+        weight: &Self::Weight,
+        x: Rows<'_, Self>,
+        n: usize,
+        out: Out<'_, Self>,
+    ) -> Result<(), EngError> {
+        Self::project_into(io, weight, x, n, out)
+    }
+
+    fn project_into(
+        io: &StepIo<'_, Self>,
+        weight: &Self::Weight,
+        x: Rows<'_, Self>,
+        n: usize,
+        out: Out<'_, Self>,
+    ) -> Result<(), EngError>;
+
+    fn reads_q8(
+        _io: &StepIo<'_, Self>,
+        _weight: &Self::Weight,
+        _x: Rows<'_, Self>,
+        _n: usize,
+    ) -> bool {
+        false
+    }
+
+    fn row_add(
+        io: &StepIo<'_, Self>,
+        out: Self::Range<'_>,
+        x: Self::Range<'_>,
+        y: Self::Range<'_>,
+        len: usize,
+    ) -> Result<(), EngError>;
+
+    fn swiglu_join(
+        io: &StepIo<'_, Self>,
+        n: usize,
+        width: usize,
+        scratch: ffn::Scratch<'_, Self>,
+        q8_rows: bool,
+    ) -> Result<(), EngError>;
+
+    fn situ_join(
+        io: &StepIo<'_, Self>,
+        n: usize,
+        width: usize,
+        beta: f32,
+        linear_beta: f32,
+        scratch: ffn::Scratch<'_, Self>,
+    ) -> Result<(), EngError>;
+
+    fn dense_head(
+        io: &StepIo<'_, Self>,
+        codes: Self::Range<'_>,
+        dtype: Self::DenseDtype,
+        rows: usize,
+        cols: usize,
+        input: Self::Range<'_>,
+        logits: &Self::Buffer,
+    ) -> Result<(), EngError>;
+
+    fn softcap_in_place(
+        io: &StepIo<'_, Self>,
+        logits: Self::Range<'_>,
+        vocab: usize,
+        cap: f32,
+    ) -> Result<(), EngError>;
+}
 
 /// Bytes of `rows` q8_1 rows of `width` values.
 pub(crate) fn q8(width: usize, rows: usize) -> usize {
-    q8_1_bytes(width, rows).expect("a q8_1 row size fits usize")
+    #[cfg(feature = "native-cuda")]
+    {
+        q8_1_bytes(width, rows).expect("a q8_1 row size fits usize")
+    }
+    #[cfg(not(feature = "native-cuda"))]
+    {
+        let blocks = width
+            .checked_add(512 - 1)
+            .expect("a q8_1 row size fits usize")
+            & !(512 - 1);
+        blocks
+            .checked_div(32)
+            .and_then(|b| b.checked_mul(36))
+            .and_then(|b| b.checked_mul(rows))
+            .expect("a q8_1 row size fits usize")
+    }
 }
 
-/// The tensor `name` of a device load, resident in the blocks of its file type. `family` names
-/// the model in the refusal.
+/// The tensor `name` of a CUDA device load, resident in the blocks of its file type. `family`
+/// names the model in the refusal.
+#[cfg(feature = "native-cuda")]
 pub(crate) fn native<'a>(
     weights: &'a CudaWeights,
     family: &str,
@@ -40,7 +225,8 @@ pub(crate) fn native<'a>(
     }
 }
 
-/// The tensor `name` of a device load, resident as its raw bytes.
+/// The tensor `name` of a CUDA device load, resident as its raw bytes.
+#[cfg(feature = "native-cuda")]
 pub(crate) fn raw<'a>(
     weights: &'a CudaWeights,
     family: &str,
@@ -56,27 +242,30 @@ pub(crate) fn raw<'a>(
 
 /// The weight map of a step: the tensors of the device load and the tensors a model derived
 /// from them at load, each under its name. `family` names the model in refusals.
-#[derive(Clone, Copy)]
-pub(crate) struct Map<'a> {
+pub(crate) struct Map<'a, D: Device = DefaultDevice> {
     pub(crate) family: &'static str,
-    pub(crate) weights: &'a CudaWeights,
-    pub(crate) derived: Option<&'a CudaWeights>,
+    pub(crate) weights: &'a D::Weights,
+    pub(crate) derived: Option<&'a D::Weights>,
 }
 
-impl<'a> Map<'a> {
+impl<D: Device> Clone for Map<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Device> Copy for Map<'_, D> {}
+
+impl<'a, D: Device> Map<'a, D> {
     /// The tensor `name`, resident in the blocks of its file type.
-    pub(crate) fn native(&self, name: &str) -> Result<&'a NativeWeight, EngError> {
-        native(self.weights, self.family, name)
+    pub(crate) fn native(&self, name: &str) -> Result<&'a D::Weight, EngError> {
+        D::native(self.weights, self.family, name)
     }
 
     /// The tensor `name`, resident as its raw bytes: a derived tensor when the model made one
     /// under that name.
-    pub(crate) fn raw(&self, name: &str) -> Result<DeviceRange<'a>, EngError> {
-        let buffer = match self.derived {
-            Some(derived) if derived.get(name).is_some() => raw(derived, self.family, name)?,
-            _ => raw(self.weights, self.family, name)?,
-        };
-        buffer.range(0, buffer.bytes())
+    pub(crate) fn raw(&self, name: &str) -> Result<D::Range<'a>, EngError> {
+        D::raw_range(self.weights, self.derived, self.family, name)
     }
 }
 
@@ -89,89 +278,105 @@ impl<'a> Map<'a> {
 pub(crate) const FEW_ROWS: usize = 4;
 /// The most rows the matvec takes for rows that land back to back. From 5 to 8 rows the rows
 /// that land apart take the batched product: the matvec for those too measured slower.
+#[cfg(feature = "native-cuda")]
 const MATVEC_ROWS: usize = 8;
 
 /// Width from which a row's norm takes the wide block, and the most rows of a chunk that do: a
 /// few rows then norm with the bits of a one-row step, and faster than in the narrow block.
+#[cfg(feature = "native-cuda")]
 const WIDE_NORM: usize = 4096;
+#[cfg(feature = "native-cuda")]
 const WIDE_ROWS: usize = 16;
 
 /// One RMS norm: rows of `d` values at `x`, plus the rows at `delta` when given, scaled by
 /// `weight`. With `delta`, the sum also lands back in `x`.
-pub(crate) struct Norm<'a> {
+pub(crate) struct Norm<'x, 'w, D: Device = DefaultDevice> {
     pub(crate) d: usize,
     pub(crate) eps: f32,
-    pub(crate) x: DeviceRange<'a>,
-    pub(crate) delta: Option<DeviceRange<'a>>,
-    pub(crate) weight: DeviceRange<'a>,
+    pub(crate) x: D::Range<'x>,
+    pub(crate) delta: Option<D::Range<'x>>,
+    pub(crate) weight: D::Range<'w>,
 }
 
 /// The activation rows a projection reads: q8_1 rows for the quantized matvec and, when the
-/// producer wrote them, the f32 rows for the batched matrix product.
-#[derive(Clone, Copy)]
-pub(crate) struct Rows<'a> {
-    pub(crate) q8: &'a DeviceBuffer,
-    pub(crate) f32: Option<&'a DeviceBuffer>,
+/// producer wrote them, the f32 rows for the batched matrix product or dense product.
+pub(crate) struct Rows<'a, D: Device = DefaultDevice> {
+    pub(crate) q8: &'a D::Buffer,
+    pub(crate) f32: Option<&'a D::Buffer>,
 }
 
-impl<'a> Rows<'a> {
-    pub(crate) fn q8(q8: &'a DeviceBuffer) -> Self {
+impl<D: Device> Clone for Rows<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Device> Copy for Rows<'_, D> {}
+
+impl<'a, D: Device> Rows<'a, D> {
+    pub(crate) fn q8(q8: &'a D::Buffer) -> Self {
         Self { q8, f32: None }
     }
 
-    pub(crate) fn both(q8: &'a DeviceBuffer, f32: &'a DeviceBuffer) -> Self {
+    pub(crate) fn both(q8: &'a D::Buffer, f32: &'a D::Buffer) -> Self {
         Self { q8, f32: Some(f32) }
     }
 }
 
 /// What the projections of one step share. `family` names the model in refusals.
-#[derive(Clone, Copy)]
-pub(crate) struct StepIo<'a> {
+pub(crate) struct StepIo<'a, D: Device = DefaultDevice> {
     pub(crate) family: &'static str,
-    pub(crate) ctx: &'a CudaContext,
-    pub(crate) stream: &'a DeviceStream,
-    pub(crate) weights: &'a CudaWeights,
+    pub(crate) ctx: &'a D::Context,
+    pub(crate) stream: &'a D::Stream,
+    pub(crate) weights: &'a D::Weights,
     /// Tensors the model derived at load, looked up by name before the load's.
-    pub(crate) derived: Option<&'a CudaWeights>,
+    pub(crate) derived: Option<&'a D::Weights>,
     /// Scratch of the batched product: the q8_1 rows of its input.
-    pub(crate) mmq_q8: &'a DeviceBuffer,
+    pub(crate) mmq_q8: &'a D::Buffer,
     /// Scratch of the batched product: its fix-up words.
-    pub(crate) fixup: &'a DeviceBuffer,
+    pub(crate) fixup: &'a D::Buffer,
     /// Projections of Q4_K and Q6_K weights read the f32 rows and decode every weight value,
     /// with no q8_1 step: slower, and the accuracy reference of the quantized routes.
     pub(crate) exact: bool,
 }
 
+impl<D: Device> Clone for StepIo<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Device> Copy for StepIo<'_, D> {}
+
 /// Where a projection writes: row `t` lands at `col_off` of row `t` of `dst`, whose rows are
 /// `ld` floats apart.
-#[derive(Clone, Copy)]
-pub(crate) struct Out<'b> {
-    pub(crate) dst: DeviceRange<'b>,
+pub(crate) struct Out<'b, D: Device = DefaultDevice> {
+    pub(crate) dst: D::Range<'b>,
     pub(crate) ld: usize,
     pub(crate) col_off: usize,
 }
 
-impl<'b> Out<'b> {
+impl<D: Device> Clone for Out<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Device> Copy for Out<'_, D> {}
+
+impl<'b, D: Device> Out<'b, D> {
     /// `n` rows of `width` floats back to back at the start of `buffer`.
-    pub(crate) fn packed(
-        buffer: &'b DeviceBuffer,
-        n: usize,
-        width: usize,
-    ) -> Result<Self, EngError> {
+    pub(crate) fn packed(buffer: &'b D::Buffer, n: usize, width: usize) -> Result<Self, EngError> {
         Ok(Self {
-            dst: buffer.range(0, n * width * 4)?,
+            dst: D::buffer_range(buffer, 0, n * width * 4)?,
             ld: width,
             col_off: 0,
         })
     }
 }
 
-impl<'a> StepIo<'a> {
-    pub(crate) fn run(&self, op: BlockOp<'_>) -> Result<(), EngError> {
-        self.ctx.block_op(self.stream, op)
-    }
-
-    pub(crate) fn map(&self) -> Map<'a> {
+impl<'a, D: Device> StepIo<'a, D> {
+    pub(crate) fn map(&self) -> Map<'a, D> {
         Map {
             family: self.family,
             weights: self.weights,
@@ -180,26 +385,195 @@ impl<'a> StepIo<'a> {
     }
 
     /// The tensor `name`, resident in the blocks of its file type.
-    pub(crate) fn native(&self, name: &str) -> Result<&'a NativeWeight, EngError> {
+    pub(crate) fn native(&self, name: &str) -> Result<&'a D::Weight, EngError> {
         self.map().native(name)
     }
 
     /// The tensor `name`, resident as its raw bytes.
-    pub(crate) fn raw(&self, name: &str) -> Result<DeviceRange<'a>, EngError> {
+    pub(crate) fn raw(&self, name: &str) -> Result<D::Range<'a>, EngError> {
         self.map().raw(name)
     }
 
-    pub(crate) fn whole<'b>(buffer: &'b DeviceBuffer) -> Result<DeviceRange<'b>, EngError> {
-        buffer.range(0, buffer.bytes())
-    }
-
-    /// The norm of `n` rows: the f32 rows into `y` and their q8_1 rows into `q8_out`, through the
-    /// fused add, norm and quantize kernel. A few wide rows take the kernel's 1024-thread block,
-    /// which sums the squares in another order than the 256-thread block of a larger chunk.
+    /// The norm of `n` rows: the f32 rows into `y` and (on CUDA) their q8_1 rows into `q8_out`.
     pub(crate) fn norm(
         &self,
         n: usize,
-        norm: Norm<'_>,
+        norm: Norm<'_, '_, D>,
+        y: D::Range<'_>,
+        q8_out: D::Range<'_>,
+    ) -> Result<(), EngError> {
+        D::norm(self, n, norm, y, q8_out)
+    }
+
+    /// [`Self::norm`] of whole buffers with no added rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn norm_rows(
+        &self,
+        n: usize,
+        d: usize,
+        eps: f32,
+        x: &D::Buffer,
+        weight: D::Range<'_>,
+        y: &D::Buffer,
+        q8_out: &D::Buffer,
+    ) -> Result<(), EngError> {
+        let x = D::buffer_range(x, 0, n * d * 4)?;
+        let norm = Norm {
+            d,
+            eps,
+            x,
+            delta: None,
+            weight,
+        };
+        self.norm(
+            n,
+            norm,
+            D::buffer_range(y, 0, n * d * 4)?,
+            D::buffer_range(q8_out, 0, q8(d, n))?,
+        )
+    }
+
+    /// `y[t] = W x[t]` for `n` rows of the tensor `name`, tagged with a role for
+    /// `FIFI_CUDA_DECODE_DQ_ROLES` routing.
+    pub(crate) fn mv_role(
+        &self,
+        role: &str,
+        name: &str,
+        x: Rows<'_, D>,
+        y: &D::Buffer,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let weight = self.native(name)?;
+        self.project_role_into(
+            role,
+            weight,
+            x,
+            n,
+            Out::packed(y, n, D::weight_rows(weight))?,
+        )
+    }
+
+    /// `y[t] = W x[t]` for `n` rows, written back to back into `y`.
+    pub(crate) fn project(
+        &self,
+        weight: &D::Weight,
+        x: Rows<'_, D>,
+        y: &D::Buffer,
+        n: usize,
+    ) -> Result<(), EngError> {
+        self.project_into(weight, x, n, Out::packed(y, n, D::weight_rows(weight))?)
+    }
+
+    /// Projection with an explicit role tag for opt-in `FIFI_CUDA_DECODE_DQ_ROLES` routing.
+    pub(crate) fn project_role_into(
+        &self,
+        role: &str,
+        weight: &D::Weight,
+        x: Rows<'_, D>,
+        n: usize,
+        out: Out<'_, D>,
+    ) -> Result<(), EngError> {
+        D::project_role_into(self, role, weight, x, n, out)
+    }
+
+    /// `y[t] = W x[t]` for `n` rows into `out`.
+    pub(crate) fn project_into(
+        &self,
+        weight: &D::Weight,
+        x: Rows<'_, D>,
+        n: usize,
+        out: Out<'_, D>,
+    ) -> Result<(), EngError> {
+        D::project_into(self, weight, x, n, out)
+    }
+
+    /// Whether the projection of `n` rows through `weight`, written back to back, reads the
+    /// q8_1 rows of its input.
+    pub(crate) fn reads_q8(&self, weight: &D::Weight, x: Rows<'_, D>, n: usize) -> bool {
+        D::reads_q8(self, weight, x, n)
+    }
+}
+
+impl StepIo<'_, DefaultDevice> {
+    pub(crate) fn whole<'b>(
+        buffer: &'b DefaultBuffer,
+    ) -> Result<<DefaultDevice as Device>::Range<'b>, EngError> {
+        DefaultDevice::buffer_range(buffer, 0, DefaultDevice::buffer_bytes(buffer))
+    }
+}
+
+/// CUDA backend marker implementing [`Device`].
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy)]
+pub(crate) struct Cuda;
+
+#[cfg(feature = "native-cuda")]
+impl Device for Cuda {
+    type Context = CudaContext;
+    type Stream = DeviceStream;
+    type Weights = CudaWeights;
+    type Buffer = DeviceBuffer;
+    type Range<'b> = DeviceRange<'b>;
+    type Weight = NativeWeight;
+    type DenseDtype = DenseDtype;
+
+    fn buffer_bytes(buffer: &DeviceBuffer) -> usize {
+        buffer.bytes()
+    }
+
+    fn buffer_range<'b>(
+        buffer: &'b DeviceBuffer,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<DeviceRange<'b>, EngError> {
+        buffer.range(offset, bytes)
+    }
+
+    fn range_slice<'b>(
+        range: Self::Range<'b>,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<Self::Range<'b>, EngError> {
+        range.slice(offset, bytes)
+    }
+
+    fn zero_buffer(buffer: &DeviceBuffer, stream: &DeviceStream) -> Result<(), EngError> {
+        buffer.zero_at(stream, 0, buffer.bytes())
+    }
+
+    fn weight_rows(weight: &NativeWeight) -> usize {
+        weight.n_rows()
+    }
+
+    fn weight_k(weight: &NativeWeight) -> usize {
+        weight.k()
+    }
+
+    fn native<'a>(
+        weights: &'a CudaWeights,
+        family: &str,
+        name: &str,
+    ) -> Result<&'a NativeWeight, EngError> {
+        native(weights, family, name)
+    }
+
+    fn raw_range<'a>(
+        weights: &'a CudaWeights,
+        derived: Option<&'a CudaWeights>,
+        family: &str,
+        name: &str,
+    ) -> Result<DeviceRange<'a>, EngError> {
+        let buffer = match derived {
+            Some(derived) if derived.get(name).is_some() => raw(derived, family, name)?,
+            _ => raw(weights, family, name)?,
+        };
+        buffer.range(0, buffer.bytes())
+    }
+
+    fn norm(
+        io: &StepIo<'_, Cuda>,
+        n: usize,
+        norm: Norm<'_, '_, Cuda>,
         y: DeviceRange<'_>,
         q8_out: DeviceRange<'_>,
     ) -> Result<(), EngError> {
@@ -215,79 +589,18 @@ impl<'a> StepIo<'a> {
             rows: n,
         };
         if wide {
-            return self.ctx.add_rmsnorm_q8_wide(self.stream, call);
+            return io.ctx.add_rmsnorm_q8_wide(io.stream, call);
         }
-        self.ctx.add_rmsnorm_q8(self.stream, call)
+        io.ctx.add_rmsnorm_q8(io.stream, call)
     }
 
-    /// [`Self::norm`] of whole buffers with no added rows.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn norm_rows(
-        &self,
-        n: usize,
-        d: usize,
-        eps: f32,
-        x: &DeviceBuffer,
-        weight: DeviceRange<'_>,
-        y: &DeviceBuffer,
-        q8_out: &DeviceBuffer,
-    ) -> Result<(), EngError> {
-        let x = x.range(0, n * d * 4)?;
-        let norm = Norm {
-            d,
-            eps,
-            x,
-            delta: None,
-            weight,
-        };
-        self.norm(n, norm, y.range(0, n * d * 4)?, q8_out.range(0, q8(d, n))?)
-    }
-
-    /// `y[t] = W x[t]` for `n` rows of the tensor `name`, tagged with a role for
-    /// `FIFI_CUDA_DECODE_DQ_ROLES` routing.
-    pub(crate) fn mv_role(
-        &self,
-        role: &str,
-        name: &str,
-        x: Rows<'_>,
-        y: &DeviceBuffer,
-        n: usize,
-    ) -> Result<(), EngError> {
-        let weight = self.native(name)?;
-        self.project_role_into(role, weight, x, n, Out::packed(y, n, weight.n_rows())?)
-    }
-
-    /// `y[t] = W x[t]` for `n` rows, written back to back into `y`.
-    pub(crate) fn project(
-        &self,
-        weight: &NativeWeight,
-        x: Rows<'_>,
-        y: &DeviceBuffer,
-        n: usize,
-    ) -> Result<(), EngError> {
-        self.project_into(weight, x, n, Out::packed(y, n, weight.n_rows())?)
-    }
-
-    /// Whether `n` rows through `weight` take the batched product: a chunk of more than 8 rows,
-    /// or one of more than a few rows whose output rows are not back to back, when the weight
-    /// type and the row length allow it and the rows exist as f32.
-    fn batched(&self, weight: &NativeWeight, x: Rows<'_>, n: usize, packed: bool) -> bool {
-        (n > MATVEC_ROWS || (n > FEW_ROWS && !packed))
-            && mmq_dense::serves(weight)
-            && x.f32.is_some()
-    }
-
-    /// `y[t] = W x[t]` for `n` rows into `out`. One row, and up to 8 rows written back to back,
-    /// use the quantized matvec on the q8_1 rows; other chunks use the batched product on the
-    /// f32 rows. With [`Self::exact`] every weight takes a decoding route over the f32 rows.
-    /// Projection with an explicit role tag for opt-in `FIFI_CUDA_DECODE_DQ_ROLES` routing.
-    pub(crate) fn project_role_into(
-        &self,
+    fn project_role_into(
+        io: &StepIo<'_, Cuda>,
         role: &str,
         weight: &NativeWeight,
-        x: Rows<'_>,
+        x: Rows<'_, Cuda>,
         n: usize,
-        out: Out<'_>,
+        out: Out<'_, Cuda>,
     ) -> Result<(), EngError> {
         let (k, rows) = (weight.k(), weight.n_rows());
         let span = ((n - 1) * out.ld + rows) * 4;
@@ -295,26 +608,26 @@ impl<'a> StepIo<'a> {
             .dst
             .buffer()
             .range(out.dst.offset() + out.col_off * 4, span)?;
-        if !self.exact
+        if !io.exact
             && n == 1
             && crate::kernels::cuda::resident::matvec_dq::decode_dq_role_enabled(role)
             && crate::kernels::cuda::resident::matvec_dq::serves(weight.quant())
             && k.is_multiple_of(256)
             && let Some(f32_rows) = x.f32
         {
-            return self
+            return io
                 .ctx
-                .matvec_dq_native(self.stream, weight, f32_rows.range(0, k * 4)?, y);
+                .matvec_dq_native(io.stream, weight, f32_rows.range(0, k * 4)?, y);
         }
-        self.project_into(weight, x, n, out)
+        Self::project_into(io, weight, x, n, out)
     }
 
-    pub(crate) fn project_into(
-        &self,
+    fn project_into(
+        io: &StepIo<'_, Cuda>,
         weight: &NativeWeight,
-        x: Rows<'_>,
+        x: Rows<'_, Cuda>,
         n: usize,
-        out: Out<'_>,
+        out: Out<'_, Cuda>,
     ) -> Result<(), EngError> {
         let (k, rows) = (weight.k(), weight.n_rows());
         let span = ((n - 1) * out.ld + rows) * 4;
@@ -323,35 +636,32 @@ impl<'a> StepIo<'a> {
             .buffer()
             .range(out.dst.offset() + out.col_off * 4, span)?;
         // A product that would read rounded rows under the exact switch is no reference.
-        if self.exact && x.f32.is_none() {
+        if io.exact && x.f32.is_none() {
             return Err(EngError::BadRequest(format!(
                 "{}: the exact route has no f32 rows for a product of {k} inputs",
-                self.family
+                io.family
             )));
         }
         #[cfg(test)]
-        let exact = self.exact || exact_class::holds(weight);
+        let exact = io.exact || exact_class::holds(weight);
         #[cfg(not(test))]
-        let exact = self.exact;
+        let exact = io.exact;
         if exact
             && crate::kernels::cuda::resident::matvec_dq::serves(weight.quant())
             && k.is_multiple_of(256)
             && let Some(f32_rows) = x.f32
         {
             if n == 1 {
-                return self.ctx.matvec_dq_native(
-                    self.stream,
-                    weight,
-                    f32_rows.range(0, k * 4)?,
-                    y,
-                );
+                return io
+                    .ctx
+                    .matvec_dq_native(io.stream, weight, f32_rows.range(0, k * 4)?, y);
             }
             if matches!(weight.quant(), QuantType::Q4K | QuantType::Q6K) {
                 let row_bytes = weight.quant().weight_bytes(1, k).ok_or_else(|| {
                     EngError::MemoryPlan("the dense projection size overflows".to_owned())
                 })?;
-                return self.ctx.gemm_dq(
-                    self.stream,
+                return io.ctx.gemm_dq(
+                    io.stream,
                     weight.quant(),
                     GemmDqTypedCall {
                         w: weight.buffer().range(0, rows * row_bytes)?,
@@ -373,8 +683,8 @@ impl<'a> StepIo<'a> {
                 EngError::MemoryPlan("the dense projection size overflows".to_owned())
             })?;
             for t in 0..n {
-                self.ctx.matvec_gguf_f32(
-                    self.stream,
+                io.ctx.matvec_gguf_f32(
+                    io.stream,
                     DenseF32Call {
                         ty: weight.quant(),
                         w: weight.buffer().range(0, rows * row_bytes)?,
@@ -389,12 +699,12 @@ impl<'a> StepIo<'a> {
             return Ok(());
         }
         let packed = out.ld == rows && out.col_off == 0;
-        if self.batched(weight, x, n, packed)
+        if io.batched(weight, x, n, packed)
             && let Some(f32_rows) = x.f32
         {
-            let q8_range = self.mmq_q8.range(0, mmq_q8_bytes(k, n)?)?;
-            self.ctx.mmq_dense_input(
-                self.stream,
+            let q8_range = io.mmq_q8.range(0, mmq_q8_bytes(k, n)?)?;
+            io.ctx.mmq_dense_input(
+                io.stream,
                 MmqDenseInputCall {
                     // A scale per 32 values and the sum of the rounded codes: the product
                     // then reads what the one-row matvec reads.
@@ -406,8 +716,8 @@ impl<'a> StepIo<'a> {
                     y: q8_range,
                 },
             )?;
-            return self.ctx.mmq_dense(
-                self.stream,
+            return io.ctx.mmq_dense(
+                io.stream,
                 MmqDenseCall {
                     weight,
                     w_seg: None,
@@ -416,15 +726,162 @@ impl<'a> StepIo<'a> {
                     dst: out.dst,
                     ld: out.ld,
                     col_off: out.col_off,
-                    fixup: Self::whole(self.fixup)?,
+                    fixup: io.fixup.range(0, io.fixup.bytes())?,
                 },
             );
         }
         if n > 1 && !packed {
-            return self.project_apart(weight, x, n, out);
+            return io.project_apart(weight, x, n, out);
         }
-        self.ctx
-            .matvec_native(self.stream, weight, x.q8.range(0, q8(k, n))?, y, n)
+        io.ctx
+            .matvec_native(io.stream, weight, x.q8.range(0, q8(k, n))?, y, n)
+    }
+
+    fn reads_q8(io: &StepIo<'_, Cuda>, weight: &NativeWeight, x: Rows<'_, Cuda>, n: usize) -> bool {
+        let exact = io.exact && x.f32.is_some();
+        !exact && !io.batched(weight, x, n, true)
+    }
+
+    fn row_add(
+        io: &StepIo<'_, Cuda>,
+        out: DeviceRange<'_>,
+        x: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        len: usize,
+    ) -> Result<(), EngError> {
+        io.ctx.row_add(
+            io.stream,
+            RowAddCall {
+                out,
+                x,
+                y,
+                n: len,
+                flag: None,
+                fused: false,
+            },
+        )
+    }
+
+    fn swiglu_join(
+        io: &StepIo<'_, Cuda>,
+        n: usize,
+        width: usize,
+        scratch: ffn::Scratch<'_, Cuda>,
+        q8_rows: bool,
+    ) -> Result<(), EngError> {
+        let act = scratch.act;
+        let act_f32 = act.f32.ok_or_else(|| {
+            EngError::BadRequest(format!("{}: the swiglu rows need f32 scratch", io.family))
+        })?;
+        let (gate, up) = (scratch.gate, scratch.up);
+        if gate.ld != up.ld || gate.col_off != 0 || gate.dst.offset() != up.dst.offset() {
+            return Err(EngError::BadRequest(format!(
+                "{}: the swiglu gate and up rows do not share one buffer",
+                io.family
+            )));
+        }
+        io.ctx.swiglu_rows(
+            io.stream,
+            SwigluRowsCall {
+                shape: SwigluRowsShape {
+                    rows: n,
+                    n_ff: width,
+                    up_off: up.col_off,
+                    ld_in: gate.ld,
+                    ld_out: width,
+                },
+                gu: gate.dst,
+                act: act_f32.range(0, n * width * 4)?,
+            },
+        )?;
+        if q8_rows {
+            io.ctx.quantize_q8_1(
+                io.stream,
+                QuantizeCall {
+                    x: act_f32.range(0, n * width * 4)?,
+                    y: act.q8.range(0, q8(width, n))?,
+                    k: width,
+                    ncols: n,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn situ_join(
+        io: &StepIo<'_, Cuda>,
+        n: usize,
+        width: usize,
+        beta: f32,
+        linear_beta: f32,
+        scratch: ffn::Scratch<'_, Cuda>,
+    ) -> Result<(), EngError> {
+        let act = scratch.act;
+        let span = |o: &Out<'_, Cuda>| ((n - 1) * o.ld + width) * 4;
+        let (gate, up) = (scratch.gate, scratch.up);
+        io.run(BlockOp::situ_quant(
+            n,
+            width,
+            gate.ld,
+            up.ld,
+            (beta, linear_beta),
+            gate.dst
+                .buffer()
+                .range(gate.dst.offset() + gate.col_off * 4, span(&gate))?,
+            up.dst
+                .buffer()
+                .range(up.dst.offset() + up.col_off * 4, span(&up))?,
+            RowOutputs {
+                q8: Some(act.q8.range(0, q8(width, n))?),
+                f32: act.f32.map(|b| b.range(0, n * width * 4)).transpose()?,
+            },
+        )?)
+    }
+
+    fn dense_head(
+        io: &StepIo<'_, Cuda>,
+        codes: DeviceRange<'_>,
+        dtype: DenseDtype,
+        rows: usize,
+        cols: usize,
+        input: DeviceRange<'_>,
+        logits: &DeviceBuffer,
+    ) -> Result<(), EngError> {
+        io.ctx.dense_gemv(
+            io.stream,
+            DenseGemvCall {
+                shape: DenseGemvShape::packed(1, rows, cols),
+                dtype,
+                w: codes,
+                x: input,
+                y: logits.range(0, rows * 4)?,
+            },
+        )
+    }
+
+    fn softcap_in_place(
+        io: &StepIo<'_, Cuda>,
+        logits: DeviceRange<'_>,
+        vocab: usize,
+        cap: f32,
+    ) -> Result<(), EngError> {
+        io.ctx.softcap_in_place(io.stream, logits, vocab, cap)
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+impl StepIo<'_, Cuda> {
+    pub(crate) fn run(&self, op: BlockOp<'_>) -> Result<(), EngError> {
+        self.ctx.block_op(self.stream, op)
+    }
+
+    /// Whether `n` rows through `weight` take the batched product: a chunk of more than 8 rows,
+    /// or one of more than a few rows whose output rows are not back to back, when the weight
+    /// type and the row length allow it and the rows exist as f32.
+    fn batched(&self, weight: &NativeWeight, x: Rows<'_, Cuda>, n: usize, packed: bool) -> bool {
+        (n > MATVEC_ROWS || (n > FEW_ROWS && !packed))
+            && mmq_dense::serves(weight)
+            && x.f32.is_some()
     }
 
     /// [`Self::project_into`] through the matvec for rows that land apart. The matvec writes its
@@ -433,9 +890,9 @@ impl<'a> StepIo<'a> {
     fn project_apart(
         &self,
         weight: &NativeWeight,
-        x: Rows<'_>,
+        x: Rows<'_, Cuda>,
         n: usize,
-        out: Out<'_>,
+        out: Out<'_, Cuda>,
     ) -> Result<(), EngError> {
         let (k, rows) = (weight.k(), weight.n_rows());
         let together = n * rows * 4;
@@ -466,13 +923,6 @@ impl<'a> StepIo<'a> {
                 .matvec_native(self.stream, weight, x.q8.range(t * row, row)?, y, 1)?;
         }
         Ok(())
-    }
-
-    /// Whether the projection of `n` rows through `weight`, written back to back, reads the
-    /// q8_1 rows of its input.
-    pub(crate) fn reads_q8(&self, weight: &NativeWeight, x: Rows<'_>, n: usize) -> bool {
-        let exact = self.exact && x.f32.is_some();
-        !exact && !self.batched(weight, x, n, true)
     }
 
     /// The projection `y[t] = W x[t]` of `n` f32 rows through the F16 matrix `w`, `rows` by
@@ -523,7 +973,7 @@ impl<'a> StepIo<'a> {
         width: usize,
         x: &DeviceBuffer,
         gate: Option<&DeviceBuffer>,
-        out: Rows<'_>,
+        out: Rows<'_, Cuda>,
     ) -> Result<(), EngError> {
         self.run(BlockOp::gated_quant(
             n,
@@ -538,9 +988,239 @@ impl<'a> StepIo<'a> {
     }
 }
 
+/// Metal backend marker implementing [`Device`].
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[derive(Clone, Copy)]
+pub(crate) struct Metal;
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+impl Device for Metal {
+    type Context = MetalContext;
+    type Stream = MetalFrame;
+    type Weights = MetalWeights;
+    type Buffer = MetalBuffer;
+    type Range<'b> = MetalRange<'b>;
+    type Weight = MetalWeight;
+    type DenseDtype = MetalDenseDtype;
+
+    fn buffer_bytes(buffer: &MetalBuffer) -> usize {
+        buffer.bytes()
+    }
+
+    fn buffer_range<'b>(
+        buffer: &'b MetalBuffer,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<MetalRange<'b>, EngError> {
+        buffer.range(offset, bytes)
+    }
+
+    fn range_slice<'b>(
+        range: Self::Range<'b>,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<Self::Range<'b>, EngError> {
+        range.slice(offset, bytes)
+    }
+
+    fn zero_buffer(buffer: &MetalBuffer, stream: &MetalFrame) -> Result<(), EngError> {
+        buffer.zero_at(&mut stream.borrow_mut(), 0, buffer.bytes())
+    }
+
+    fn weight_rows(weight: &MetalWeight) -> usize {
+        weight.n_rows()
+    }
+
+    fn weight_k(weight: &MetalWeight) -> usize {
+        weight.k()
+    }
+
+    fn native<'a>(
+        weights: &'a MetalWeights,
+        family: &str,
+        name: &str,
+    ) -> Result<&'a MetalWeight, EngError> {
+        weights.native(family, name)
+    }
+
+    fn raw_range<'a>(
+        weights: &'a MetalWeights,
+        derived: Option<&'a MetalWeights>,
+        family: &str,
+        name: &str,
+    ) -> Result<MetalRange<'a>, EngError> {
+        match derived {
+            Some(derived) if derived.has_raw(name) => derived.raw(family, name),
+            _ => weights.raw(family, name),
+        }
+    }
+
+    fn norm(
+        io: &StepIo<'_, Metal>,
+        n: usize,
+        norm: Norm<'_, '_, Metal>,
+        y: MetalRange<'_>,
+        _q8_out: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        io.stream.borrow_mut().rms_norm(MetalRmsNormCall {
+            rows: n,
+            n: norm.d,
+            eps: norm.eps,
+            x: norm.x,
+            delta: norm.delta,
+            weight: norm.weight,
+            out: y,
+        })
+    }
+
+    fn project_into(
+        io: &StepIo<'_, Metal>,
+        weight: &MetalWeight,
+        x: Rows<'_, Metal>,
+        n: usize,
+        out: Out<'_, Metal>,
+    ) -> Result<(), EngError> {
+        if n == 0 {
+            return Err(EngError::BadRequest(format!(
+                "{}: a Metal projection needs at least one row",
+                io.family
+            )));
+        }
+        let f32_rows = x.f32.ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "{}: Metal projections require f32 activation rows",
+                io.family
+            ))
+        })?;
+        let (k, rows) = (weight.k(), weight.n_rows());
+        let w = io.weights.weight_range(weight)?;
+        let mut frame = io.stream.borrow_mut();
+        let mut at = 0;
+        while at < n {
+            let take = (n - at).min(GEMM_MAX_M);
+            let x_slice = f32_rows.range(at * k * 4, take * k * 4)?;
+            let y_off = out.dst.offset() + (at * out.ld + out.col_off) * 4;
+            let y_span = ((take - 1) * out.ld + rows) * 4;
+            let y_slice = out.dst.buffer().range(y_off, y_span)?;
+            let call = MetalDenseGemvCall {
+                shape: MetalDenseGemvShape {
+                    m: take,
+                    rows,
+                    cols: k,
+                    ld_x: k,
+                    ld_y: out.ld,
+                },
+                dtype: weight.dtype(),
+                w,
+                x: x_slice,
+                y: y_slice,
+            };
+            if take == 1 {
+                frame.dense_gemv(call)?;
+            } else {
+                frame.dense_gemm(call)?;
+            }
+            at += take;
+        }
+        Ok(())
+    }
+
+    fn row_add(
+        io: &StepIo<'_, Metal>,
+        out: MetalRange<'_>,
+        x: MetalRange<'_>,
+        y: MetalRange<'_>,
+        len: usize,
+    ) -> Result<(), EngError> {
+        io.stream.borrow_mut().row_add(MetalRowAddCall {
+            out,
+            x,
+            y,
+            n: len,
+            flag: None,
+            fused: false,
+        })
+    }
+
+    fn swiglu_join(
+        io: &StepIo<'_, Metal>,
+        n: usize,
+        width: usize,
+        scratch: ffn::Scratch<'_, Metal>,
+        _q8_rows: bool,
+    ) -> Result<(), EngError> {
+        let act_f32 = scratch.act.f32.ok_or_else(|| {
+            EngError::BadRequest(format!("{}: the swiglu rows need f32 scratch", io.family))
+        })?;
+        let (gate, up) = (scratch.gate, scratch.up);
+        if gate.ld != up.ld || gate.col_off != 0 || gate.dst.offset() != up.dst.offset() {
+            return Err(EngError::BadRequest(format!(
+                "{}: the swiglu gate and up rows do not share one buffer",
+                io.family
+            )));
+        }
+        io.stream.borrow_mut().swiglu_rows(MetalSwigluRowsCall {
+            shape: MetalSwigluRowsShape {
+                rows: n,
+                n_ff: width,
+                up_off: up.col_off,
+                ld_in: gate.ld,
+                ld_out: width,
+            },
+            gu: gate.dst,
+            act: act_f32.range(0, n * width * 4)?,
+        })
+    }
+
+    fn situ_join(
+        io: &StepIo<'_, Metal>,
+        _n: usize,
+        _width: usize,
+        _beta: f32,
+        _linear_beta: f32,
+        _scratch: ffn::Scratch<'_, Metal>,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: the Metal step backend does not implement SiTU join",
+            io.family
+        )))
+    }
+
+    fn dense_head(
+        io: &StepIo<'_, Metal>,
+        codes: MetalRange<'_>,
+        dtype: MetalDenseDtype,
+        rows: usize,
+        cols: usize,
+        input: MetalRange<'_>,
+        logits: &MetalBuffer,
+    ) -> Result<(), EngError> {
+        io.stream.borrow_mut().dense_gemv(MetalDenseGemvCall {
+            shape: MetalDenseGemvShape::packed(1, rows, cols),
+            dtype,
+            w: codes,
+            x: input,
+            y: logits.range(0, rows * 4)?,
+        })
+    }
+
+    fn softcap_in_place(
+        io: &StepIo<'_, Metal>,
+        logits: MetalRange<'_>,
+        vocab: usize,
+        cap: f32,
+    ) -> Result<(), EngError> {
+        io.stream.borrow_mut().softcap_in_place(MetalSoftcapCall {
+            x: logits,
+            n: vocab,
+            cap,
+        })
+    }
+}
+
 /// A test's switch: the weights of one shape and type take the decoding routes while every
 /// other weight stays on its own, so an anatomy test can find which products carry an error.
-#[cfg(test)]
+#[cfg(all(test, feature = "native-cuda"))]
 pub(crate) mod exact_class {
     use super::{NativeWeight, QuantType};
     use std::sync::Mutex;

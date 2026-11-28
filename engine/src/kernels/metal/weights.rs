@@ -1,11 +1,12 @@
 //! The tensors of a GGUF file on the device, over the file's pages with no copy.
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use super::{DeviceBuffer, DeviceRange, MetalContext};
+use super::{DenseDtype, DeviceBuffer, DeviceRange, MetalContext};
 use crate::EngError;
 use crate::family::mapped_file::MappedFile;
-use crate::weights::GgufHeader;
+use crate::weights::{GgufHeader, GgufType};
 
 /// The tensors of one mapped GGUF file. The file's whole pages are one device buffer, and a
 /// tensor's bytes are a range of it. A tensor that the last partial page of the file cuts is a
@@ -82,6 +83,161 @@ impl WeightMap {
             return copy.range(0, bytes);
         }
         self.pages.range(start as usize, bytes)
+    }
+}
+
+/// One dense F16/BF16 weight matrix `[rows, cols]` held by [`MetalWeights`].
+pub(crate) struct MetalWeight {
+    rows: usize,
+    cols: usize,
+    dtype: DenseDtype,
+    storage: MetalWeightStorage,
+}
+
+enum MetalWeightStorage {
+    Mapped {
+        offset: usize,
+        bytes: usize,
+        cut_index: Option<usize>,
+    },
+    Owned(DeviceBuffer),
+}
+
+impl MetalWeight {
+    pub(crate) fn n_rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn k(&self) -> usize {
+        self.cols
+    }
+
+    pub(crate) fn dtype(&self) -> DenseDtype {
+        self.dtype
+    }
+}
+
+/// Resident weights for a Metal step: mapped GGUF tensors plus any uploaded raw or dense tensors.
+#[derive(Default)]
+pub(crate) struct MetalWeights {
+    map: Option<WeightMap>,
+    dense: HashMap<String, MetalWeight>,
+    raw: HashMap<String, DeviceBuffer>,
+}
+
+impl MetalWeights {
+    /// Indexes every 2-D F16/BF16 matrix of a mapped GGUF file as a [`MetalWeight`].
+    pub(crate) fn from_map(map: WeightMap) -> Self {
+        let mut dense = HashMap::new();
+        for tensor in map.header().tensors() {
+            let dtype = match tensor.ggml_type() {
+                GgufType::F16 => DenseDtype::F16,
+                GgufType::Bf16 => DenseDtype::Bf16,
+                _ => continue,
+            };
+            let dims = tensor.dims();
+            if dims.len() != 2 {
+                continue;
+            }
+            let (cols, rows) = (dims[0] as usize, dims[1] as usize);
+            let start = tensor.abs_offset();
+            let bytes = tensor.byte_len() as usize;
+            let cut_index = map.cut.iter().position(|(offset, _)| *offset == start);
+            dense.insert(
+                tensor.name().to_owned(),
+                MetalWeight {
+                    rows,
+                    cols,
+                    dtype,
+                    storage: MetalWeightStorage::Mapped {
+                        offset: start as usize,
+                        bytes,
+                        cut_index,
+                    },
+                },
+            );
+        }
+        Self {
+            map: Some(map),
+            dense,
+            raw: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn insert_raw(&mut self, name: impl Into<String>, buffer: DeviceBuffer) {
+        self.raw.insert(name.into(), buffer);
+    }
+
+    pub(crate) fn insert_dense(
+        &mut self,
+        name: impl Into<String>,
+        rows: usize,
+        cols: usize,
+        dtype: DenseDtype,
+        buffer: DeviceBuffer,
+    ) {
+        self.dense.insert(
+            name.into(),
+            MetalWeight {
+                rows,
+                cols,
+                dtype,
+                storage: MetalWeightStorage::Owned(buffer),
+            },
+        );
+    }
+
+    pub(crate) fn native(&self, family: &str, name: &str) -> Result<&MetalWeight, EngError> {
+        self.dense.get(name).ok_or_else(|| {
+            EngError::Checkpoint(format!(
+                "{family}: tensor {name} is not resident as a Metal dense weight"
+            ))
+        })
+    }
+
+    pub(crate) fn raw(&self, family: &str, name: &str) -> Result<DeviceRange<'_>, EngError> {
+        if let Some(buffer) = self.raw.get(name) {
+            return buffer.range(0, buffer.bytes());
+        }
+        if let Some(map) = &self.map {
+            return map.range(name);
+        }
+        Err(EngError::Checkpoint(format!(
+            "{family}: tensor {name} is not resident as a Metal raw tensor"
+        )))
+    }
+
+    pub(crate) fn has_raw(&self, name: &str) -> bool {
+        self.raw.contains_key(name)
+            || self
+                .map
+                .as_ref()
+                .is_some_and(|map| map.header().tensor(name).is_some())
+    }
+
+    /// Storage range of a [`MetalWeight`] owned by this map (or its own uploaded buffer).
+    pub(crate) fn weight_range<'a>(
+        &'a self,
+        weight: &'a MetalWeight,
+    ) -> Result<DeviceRange<'a>, EngError> {
+        match &weight.storage {
+            MetalWeightStorage::Owned(buffer) => buffer.range(0, buffer.bytes()),
+            MetalWeightStorage::Mapped {
+                offset,
+                bytes,
+                cut_index,
+            } => {
+                let map = self.map.as_ref().ok_or_else(|| {
+                    EngError::BadRequest(
+                        "mapped Metal weight used without its backing WeightMap".to_owned(),
+                    )
+                })?;
+                if let Some(index) = *cut_index {
+                    return map.cut[index].1.range(0, *bytes);
+                }
+                map.pages.range(*offset, *bytes)
+            }
+        }
     }
 }
 

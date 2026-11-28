@@ -1,18 +1,53 @@
 //! Where the scratch of a step comes from.
 //!
-//! A model declares its scratch once, as a function of an [`Alloc`]. Run with [`OnDevice`] the
-//! declaration allocates the buffers; run with [`Count`] it only adds up their bytes, so the
-//! memory plan of a load cannot drift from what the load then allocates.
+//! A model declares its scratch once, as a function of an [`Alloc`]. Run with [`OnDevice`] (CUDA)
+//! or [`OnMetal`] (Metal) the declaration allocates the buffers; run with [`Count`] it only adds
+//! up their bytes, so the memory plan of a load cannot drift from what the load then allocates.
 
 use std::cell::Cell;
 
+#[cfg(feature = "native-cuda")]
 use super::delta::DeltaRows;
-use super::rows::{Rows, q8};
+use super::rows::{DefaultBuffer, DefaultDevice, Rows, q8};
+#[cfg(feature = "native-cuda")]
 use super::stepper::ShortlistIo;
 use crate::EngError;
-use crate::kernels::cuda::prefill::mmq_size::q8_1_bytes as product_q8_bytes;
-use crate::kernels::cuda::resident::shortlist;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+use crate::kernels::metal::{DeviceBuffer as MetalBuffer, MetalContext};
+
+/// Bytes of the device shortlist scratch (pinned to `kernels::cuda::resident::shortlist::MASS_SCRATCH_BYTES`).
+const SHORTLIST_SCRATCH_BYTES: usize = 3056;
+#[cfg(feature = "native-cuda")]
+const _: () = assert!(
+    SHORTLIST_SCRATCH_BYTES == crate::kernels::cuda::resident::shortlist::MASS_SCRATCH_BYTES
+);
+
+fn product_q8_bytes(width: usize, rows: usize) -> Result<usize, EngError> {
+    if width == 0 {
+        return Ok(size_of::<f32>());
+    }
+    #[cfg(feature = "native-cuda")]
+    {
+        crate::kernels::cuda::prefill::mmq_size::q8_1_bytes(width, rows)
+    }
+    #[cfg(not(feature = "native-cuda"))]
+    {
+        if rows == 0 {
+            return Err(EngError::BadRequest(
+                "product_q8_bytes requires rows >= 1".to_owned(),
+            ));
+        }
+        width
+            .checked_next_multiple_of(256)
+            .map(|k| k / 128)
+            .and_then(|blocks| blocks.checked_mul(rows))
+            .and_then(|blocks| blocks.checked_mul(144))
+            .and_then(|bytes| bytes.checked_add(128 * 144))
+            .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))
+    }
+}
 
 pub(crate) trait Alloc {
     type Buf;
@@ -34,9 +69,11 @@ pub(crate) trait Alloc {
     }
 }
 
-/// Allocates on the device of a context.
+/// Allocates on a CUDA device context.
+#[cfg(feature = "native-cuda")]
 pub(crate) struct OnDevice<'a>(pub(crate) &'a CudaContext);
 
+#[cfg(feature = "native-cuda")]
 impl Alloc for OnDevice<'_> {
     type Buf = DeviceBuffer;
 
@@ -45,6 +82,23 @@ impl Alloc for OnDevice<'_> {
     }
 
     fn zeroed(&self, bytes: usize) -> Result<DeviceBuffer, EngError> {
+        self.0.upload(&vec![0u8; bytes])
+    }
+}
+
+/// Allocates on a Metal device context.
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) struct OnMetal<'a>(pub(crate) &'a MetalContext);
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+impl Alloc for OnMetal<'_> {
+    type Buf = MetalBuffer;
+
+    fn bytes(&self, bytes: usize) -> Result<MetalBuffer, EngError> {
+        self.0.allocate(bytes)
+    }
+
+    fn zeroed(&self, bytes: usize) -> Result<MetalBuffer, EngError> {
         self.0.upload(&vec![0u8; bytes])
     }
 }
@@ -106,7 +160,7 @@ pub(crate) struct Widths {
     pub(crate) conv: usize,
     /// The widest row a mixer reads back before its output projection.
     pub(crate) read: usize,
-    /// The widest input of a batched product.
+    /// The widest input of a batched product (0 for devices without a batched q8_1 product).
     pub(crate) product: usize,
     pub(crate) vocab: usize,
     /// Bytes of the batched product's fix-up words on the device.
@@ -115,7 +169,7 @@ pub(crate) struct Widths {
 
 /// The rows every step works in: the residual pair, the normed input of a branch, the rows of a
 /// mixer, the scratch of the batched product, the logits row and the shortlist scratch.
-pub(crate) struct Core<B = DeviceBuffer> {
+pub(crate) struct Core<B = DefaultBuffer> {
     pub(crate) resid: [B; 2],
     /// Which plane of the pair holds the residual.
     pub(crate) cur: Cell<usize>,
@@ -154,17 +208,25 @@ impl<B> Core<B> {
             product_q8: a.bytes(product_q8_bytes(w.product, n)?)?,
             fixup: a.bytes(w.fixup)?,
             logits: a.floats(w.vocab)?,
-            shortlist: a.bytes(shortlist::MASS_SCRATCH_BYTES)?,
+            shortlist: a.bytes(SHORTLIST_SCRATCH_BYTES)?,
         })
+    }
+
+    /// The normed input rows of a branch for device `D`.
+    pub(crate) fn normed_rows_for<D: super::rows::Device<Buffer = B>>(&self) -> Rows<'_, D> {
+        Rows::both(&self.normed_q8, &self.normed)
     }
 }
 
-impl Core {
+impl Core<DefaultBuffer> {
     /// The normed input rows of a branch.
-    pub(crate) fn normed_rows(&self) -> Rows<'_> {
-        Rows::both(&self.normed_q8, &self.normed)
+    pub(crate) fn normed_rows(&self) -> Rows<'_, DefaultDevice> {
+        self.normed_rows_for::<DefaultDevice>()
     }
+}
 
+#[cfg(feature = "native-cuda")]
+impl Core<DeviceBuffer> {
     /// The rows of a delta-rule visit.
     pub(crate) fn delta_rows(&self) -> DeltaRows<'_> {
         DeltaRows {

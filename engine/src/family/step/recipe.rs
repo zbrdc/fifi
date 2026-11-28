@@ -5,17 +5,27 @@
 //! residual site, norms it, runs its branch and applies the branch at the site. A model
 //! supplies the list, its widths and the rows it works in; [`Walk`] is the walk every model runs.
 
+use std::marker::PhantomData;
+
+#[cfg(feature = "native-cuda")]
 use super::attend::{self, At, AttendRows};
+#[cfg(feature = "native-cuda")]
 use super::delta::{self, ChannelRows, DeltaNames, DeltaRows};
+#[cfg(feature = "native-cuda")]
 use super::depth::{BankRead, DepthSite};
-use super::rows::{Map, Norm, StepIo, q8, raw};
+use super::ffn;
+#[cfg(feature = "native-cuda")]
+use super::moe;
+#[cfg(feature = "native-cuda")]
+use super::rows::raw;
+use super::rows::{DefaultDevice, Device, Map, Norm, StepIo, q8};
 use super::scratch::Core;
-use super::site::{self, MixWeights};
+use super::site;
+#[cfg(feature = "native-cuda")]
+use super::site::MixWeights;
 use super::state::State;
 use super::walk::{Half, Visits};
-use super::{ffn, moe};
 use crate::EngError;
-use crate::kernels::cuda::DeviceBuffer;
 
 /// One visit of a model.
 pub(crate) struct Layer {
@@ -35,12 +45,14 @@ pub(crate) enum Site {
     /// Two streams a router mixes before each branch and merges after it. `routers` names the
     /// weight and the bias of the router of each half; `fork` starts both streams from the
     /// residual.
+    #[cfg(feature = "native-cuda")]
     Routed {
         routers: [[String; 2]; 2],
         fork: bool,
     },
     /// Four streams mixed by learned weights. `halves` names the mix, base and scale tensors of
     /// each half.
+    #[cfg(feature = "native-cuda")]
     Mixed { halves: [[String; 3]; 2] },
     /// Attention residuals over depth: one current row and an append-only list of sealed,
     /// RMS-normed block rows. Each half reads a softmax mix of the sealed rows and the normed
@@ -52,6 +64,7 @@ pub(crate) enum Site {
     /// attention. `repeat` places the visit in a range of layers the model visits more than
     /// once. A site with no query, no seal and no place in a repeat is [`Site::Plain`], and
     /// [`Layer::check`] refuses it.
+    #[cfg(feature = "native-cuda")]
     DepthAttention {
         queries: [Option<String>; 2],
         seal: bool,
@@ -76,11 +89,14 @@ pub(crate) enum Repeat {
 
 pub(crate) enum Mixer {
     /// The delta rule, carrying its state in slot `slot`.
+    #[cfg(feature = "native-cuda")]
     Delta { names: Box<DeltaNames>, slot: usize },
     /// The gated attention of block `stem`, caching in slot `slot`.
+    #[cfg(feature = "native-cuda")]
     Attend { stem: String, slot: usize },
     /// The low-rank attention: one cached latent row per position, the layer's cache and
     /// factors in slot `slot`.
+    #[cfg(feature = "native-cuda")]
     Latent {
         names: Box<attend::latent::Names>,
         slot: usize,
@@ -93,6 +109,7 @@ pub(crate) enum Mixer {
 pub(crate) enum Forward {
     /// The gate, up and down matrices of a gated feed-forward.
     Dense([String; 3]),
+    #[cfg(feature = "native-cuda")]
     Routed(moe::Names),
     /// Routed experts over fused gate-up and down GGUF stacks with per-expert scales and a
     /// host-rounded sigmoid router bias.
@@ -115,18 +132,24 @@ impl Layer {
     pub(crate) fn tensors(&self) -> Vec<String> {
         let mut names: Vec<String> = self.norms.iter().flatten().cloned().collect();
         match &self.site {
+            #[cfg(feature = "native-cuda")]
             Site::Routed { routers, .. } => names.extend(routers.iter().flatten().cloned()),
+            #[cfg(feature = "native-cuda")]
             Site::Mixed { halves } => names.extend(halves.iter().flatten().cloned()),
+            #[cfg(feature = "native-cuda")]
             Site::DepthAttention { queries, .. } => {
                 names.extend(queries.iter().flatten().cloned());
             }
             Site::Plain => {}
         }
         match &self.mixer {
+            #[cfg(feature = "native-cuda")]
             Mixer::Delta { names: delta, .. } => {
                 names.extend(delta.tensors().into_iter().map(str::to_owned));
             }
+            #[cfg(feature = "native-cuda")]
             Mixer::Attend { stem, .. } => names.extend(attend::tensors(stem)),
+            #[cfg(feature = "native-cuda")]
             Mixer::Latent { names: latent, .. } => {
                 names.extend(latent.tensors().into_iter().map(str::to_owned));
             }
@@ -134,6 +157,7 @@ impl Layer {
         }
         match &self.forward {
             Forward::Dense(dense) => names.extend(dense.iter().cloned()),
+            #[cfg(feature = "native-cuda")]
             Forward::Routed(routed) => {
                 names.push(routed.router.clone());
                 names.push(routed.rule.side().to_owned());
@@ -145,6 +169,7 @@ impl Layer {
     }
 
     /// Resolves every tensor the layer names, so a missing one stops a load and not a step.
+    #[cfg(feature = "native-cuda")]
     pub(crate) fn check(
         &self,
         map: &Map<'_>,
@@ -204,9 +229,28 @@ impl Layer {
             Forward::StackedRouted => Ok(()),
         }
     }
+
+    /// Resolves every tensor the layer names against a non-CUDA weight map.
+    #[cfg(not(feature = "native-cuda"))]
+    pub(crate) fn check<D: Device>(&self, map: &Map<'_, D>) -> Result<(), EngError> {
+        if self.norms.iter().any(Option::is_none) {
+            return Err(EngError::BadRequest(format!(
+                "{}: a plain site needs the norm of both halves",
+                map.family
+            )));
+        }
+        for name in self.norms.iter().flatten() {
+            map.raw(name)?;
+        }
+        match &self.forward {
+            Forward::Dense(names) => names.iter().try_for_each(|n| map.native(n).map(drop)),
+            Forward::StackedRouted => Ok(()),
+        }
+    }
 }
 
 /// The plane visit `visit` of `site` runs on, and the sealed rows its states hold as it starts.
+#[cfg(feature = "native-cuda")]
 fn site_at(site: &DepthSite<'_>, visit: usize) -> Result<(usize, usize), EngError> {
     site.planes
         .get(visit)
@@ -226,17 +270,17 @@ fn unsupported<T>(family: &str, what: &str) -> Result<T, EngError> {
 }
 
 /// What a model gives the walk beside its layers.
-pub(crate) trait Model {
+pub(crate) trait Model<D: Device = DefaultDevice> {
     fn family(&self) -> &'static str;
     fn layers(&self) -> &[Layer];
     /// What the projections share; `exact` puts them on the decoding routes.
-    fn io(&self, exact: bool) -> StepIo<'_>;
+    fn io(&self, exact: bool) -> StepIo<'_, D>;
     /// Whether the branches of an `n`-row chunk take the decoding routes.
     fn exact(&self, _n: usize) -> bool {
         false
     }
-    fn core(&self) -> &Core;
-    fn state(&self) -> &State;
+    fn core(&self) -> &Core<D::Buffer>;
+    fn state(&self) -> &State<D::Buffer>;
     fn hidden(&self) -> usize;
     /// The eps of the norms of both halves.
     fn eps(&self) -> f32;
@@ -250,10 +294,12 @@ pub(crate) trait Model {
         Ok(())
     }
     /// The widths of the delta-rule layers and the rows of the per-channel rule.
+    #[cfg(feature = "native-cuda")]
     fn delta(&self) -> Result<(delta::Dims, Option<ChannelRows<'_>>), EngError> {
         unsupported(self.family(), "a delta-rule layer")
     }
     /// The widths, the rows and the place of an attention visit over `n` rows at `p0`.
+    #[cfg(feature = "native-cuda")]
     fn attend(
         &self,
         _n: usize,
@@ -263,6 +309,7 @@ pub(crate) trait Model {
     }
     /// The widths and the rows of a low-rank attention visit over `n` rows, with the cache and
     /// the factors of slot `slot`.
+    #[cfg(feature = "native-cuda")]
     fn latent(
         &self,
         _slot: usize,
@@ -276,6 +323,7 @@ pub(crate) trait Model {
         unsupported(self.family(), "a relative-attention layer")
     }
     /// Extra bank and role mixes a depth-attention visit batches with its `half` read.
+    #[cfg(feature = "native-cuda")]
     fn depth_bank(&self, _visit: usize, _half: Half) -> Result<Option<BankRead<'_>>, EngError> {
         Ok(None)
     }
@@ -285,11 +333,12 @@ pub(crate) trait Model {
         unsupported(self.family(), "a stacked routed feed-forward")
     }
     /// The activation and the scratch of a dense feed-forward over `n` rows.
-    fn dense(&self, _n: usize) -> Result<(ffn::Join, ffn::Scratch<'_>), EngError> {
+    fn dense(&self, _n: usize) -> Result<(ffn::Join, ffn::Scratch<'_, D>), EngError> {
         unsupported(self.family(), "a dense feed-forward")
     }
     /// The widths, the activation, the scratch and the shared expert's scratch of a routed
     /// feed-forward over `n` rows.
+    #[cfg(feature = "native-cuda")]
     #[allow(clippy::type_complexity)]
     fn routed(
         &self,
@@ -297,12 +346,15 @@ pub(crate) trait Model {
     ) -> Result<((moe::Dims, ffn::Join), &moe::Scratch, ffn::Scratch<'_>), EngError> {
         unsupported(self.family(), "a routed feed-forward")
     }
+    #[cfg(feature = "native-cuda")]
     fn routed_site(&self) -> Result<site::Routed<'_>, EngError> {
         unsupported(self.family(), "a routed residual site")
     }
+    #[cfg(feature = "native-cuda")]
     fn mixed_site(&self) -> Result<site::Mixed<'_>, EngError> {
         unsupported(self.family(), "a mixed residual site")
     }
+    #[cfg(feature = "native-cuda")]
     fn depth_site(&self) -> Result<DepthSite<'_>, EngError> {
         unsupported(self.family(), "a depth-attention residual site")
     }
@@ -312,18 +364,27 @@ pub(crate) trait Model {
     }
 }
 
-/// The walk of a model over its layers.
+/// The walk of a model over its layers on the build's [`DefaultDevice`].
 pub(crate) struct Walk<'m, M>(pub(crate) &'m M);
 
-impl<M: Model> Walk<'_, M> {
-    fn layer(&self, visit: usize) -> Result<&Layer, EngError> {
+/// The walk of a model over its layers on an explicit [`Device`] `D`.
+pub(crate) struct DeviceWalk<'m, M, D: Device = DefaultDevice>(&'m M, PhantomData<D>);
+
+impl<'m, M, D: Device> DeviceWalk<'m, M, D> {
+    pub(crate) fn new(model: &'m M) -> Self {
+        Self(model, PhantomData)
+    }
+}
+
+impl<'m, M: Model<D>, D: Device> DeviceWalk<'m, M, D> {
+    fn layer(&self, visit: usize) -> Result<&'m Layer, EngError> {
         self.0.layers().get(visit).ok_or_else(|| {
             EngError::BadRequest(format!("{}: no layer for visit {visit}", self.0.family()))
         })
     }
 
     /// The rows the branch of `half` writes.
-    fn branch_rows(&self, half: Half) -> &DeviceBuffer {
+    fn branch_rows(&self, half: Half) -> &'m D::Buffer {
         match half {
             Half::Mixer => &self.0.core().mix_out,
             Half::Forward => &self.0.core().forward_out,
@@ -331,6 +392,7 @@ impl<M: Model> Walk<'_, M> {
     }
 }
 
+#[cfg(feature = "native-cuda")]
 impl<M: Model> Visits for Walk<'_, M> {
     fn count(&self) -> usize {
         self.0.layers().len()
@@ -345,7 +407,7 @@ impl<M: Model> Visits for Walk<'_, M> {
     /// last pass's, for a model that reads across passes); then a depth site marks or rewinds.
     fn enter(&self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
         self.0.enter(visit, n, p0)?;
-        let Site::DepthAttention { repeat, .. } = self.layer(visit)?.site else {
+        let Site::DepthAttention { repeat, .. } = DeviceWalk::new(self.0).layer(visit)?.site else {
             return Ok(());
         };
         let io = self.0.io(false);
@@ -361,7 +423,7 @@ impl<M: Model> Visits for Walk<'_, M> {
     /// A plain site reads the residual, and its feed-forward read adds the mixer rows in the
     /// same launch; the other sites read the input their mix writes.
     fn read(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
-        let (m, layer) = (self.0, self.layer(visit)?);
+        let (m, layer) = (self.0, DeviceWalk::new(self.0).layer(visit)?);
         let (core, io, h) = (m.core(), m.io(false), m.hidden());
         let cur = &core.resid[core.cur.get()];
         let (x, delta) = match &layer.site {
@@ -435,7 +497,7 @@ impl<M: Model> Visits for Walk<'_, M> {
     }
 
     fn branch(&self, visit: usize, half: Half, n: usize, p0: usize) -> Result<(), EngError> {
-        let (m, layer) = (self.0, self.layer(visit)?);
+        let (m, layer) = (self.0, DeviceWalk::new(self.0).layer(visit)?);
         let (core, io) = (m.core(), m.io(m.exact(n)));
         match half {
             Half::Mixer => match &layer.mixer {
@@ -483,10 +545,11 @@ impl<M: Model> Visits for Walk<'_, M> {
     /// merges each branch into both streams and ends on their mean. A mixed site writes the
     /// other plane after each branch.
     fn apply(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
-        let (m, layer) = (self.0, self.layer(visit)?);
+        let walk = DeviceWalk::new(self.0);
+        let (m, layer) = (self.0, walk.layer(visit)?);
         let (core, io, h) = (m.core(), m.io(false), m.hidden());
         let (cur, next) = (core.cur.get(), core.cur.get() ^ 1);
-        let branch = self.branch_rows(half);
+        let branch = walk.branch_rows(half);
         match &layer.site {
             Site::Plain if half == Half::Mixer => {}
             Site::Plain => {
@@ -517,5 +580,117 @@ impl<M: Model> Visits for Walk<'_, M> {
             }
         }
         m.tap(visit, half, Stage::Apply)
+    }
+}
+
+#[cfg(not(feature = "native-cuda"))]
+impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
+    fn count(&self) -> usize {
+        self.0.layers().len()
+    }
+
+    fn begin(&self, n: usize) -> Result<(), EngError> {
+        self.0.core().cur.set(0);
+        self.0.begin(n)
+    }
+
+    fn enter(&self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
+        self.0.enter(visit, n, p0)
+    }
+
+    fn read(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
+        let (m, layer) = (self.0, self.layer(visit)?);
+        let (core, io, h) = (m.core(), m.io(false), m.hidden());
+        let cur = &core.resid[core.cur.get()];
+        let (x, delta) = match &layer.site {
+            Site::Plain => {
+                let branch = match half {
+                    Half::Mixer => None,
+                    Half::Forward => Some(D::buffer_range(&core.mix_out, 0, n * h * 4)?),
+                };
+                (D::buffer_range(cur, 0, n * h * 4)?, branch)
+            }
+        };
+        if let Some(weight) = &layer.norms[half as usize] {
+            let norm = Norm {
+                d: h,
+                eps: m.eps(),
+                x,
+                delta,
+                weight: D::range_slice(io.raw(weight)?, 0, h * 4)?,
+            };
+            io.norm(
+                n,
+                norm,
+                D::buffer_range(&core.normed, 0, n * h * 4)?,
+                D::buffer_range(&core.normed_q8, 0, q8(h, n))?,
+            )?;
+        }
+        m.tap(visit, half, Stage::Read)
+    }
+
+    fn branch(&self, visit: usize, half: Half, n: usize, p0: usize) -> Result<(), EngError> {
+        let (m, layer) = (self.0, self.layer(visit)?);
+        let (core, io) = (m.core(), m.io(m.exact(n)));
+        match half {
+            Half::Mixer => match &layer.mixer {
+                Mixer::Relative { slot } => m.relative(visit, *slot, n, p0)?,
+            },
+            Half::Forward => match &layer.forward {
+                Forward::Dense([gate, up, down]) => {
+                    let (join, scratch) = m.dense(n)?;
+                    let weights = ffn::Weights::named(&io, gate, up, down)?;
+                    let x = core.normed_rows_for::<D>();
+                    ffn::gated(&io, weights, join, x, n, scratch, &core.forward_out)?;
+                }
+                Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
+            },
+        }
+        m.tap(visit, half, Stage::Branch)
+    }
+
+    fn apply(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
+        let (m, layer) = (self.0, self.layer(visit)?);
+        let (core, io, h) = (m.core(), m.io(false), m.hidden());
+        let (cur, next) = (core.cur.get(), core.cur.get() ^ 1);
+        let branch = self.branch_rows(half);
+        match &layer.site {
+            Site::Plain if half == Half::Mixer => {}
+            Site::Plain => {
+                let len = n * h;
+                let out = D::buffer_range(&core.resid[next], 0, len * 4)?;
+                let x = D::buffer_range(&core.resid[cur], 0, len * 4)?;
+                site::add(&io, out, x, D::buffer_range(branch, 0, len * 4)?, len)?;
+                core.cur.set(next);
+            }
+        }
+        m.tap(visit, half, Stage::Apply)
+    }
+}
+
+#[cfg(not(feature = "native-cuda"))]
+impl<M: Model<DefaultDevice>> Visits for Walk<'_, M> {
+    fn count(&self) -> usize {
+        DeviceWalk::<M, DefaultDevice>::new(self.0).count()
+    }
+
+    fn begin(&self, n: usize) -> Result<(), EngError> {
+        DeviceWalk::<M, DefaultDevice>::new(self.0).begin(n)
+    }
+
+    fn enter(&self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
+        DeviceWalk::<M, DefaultDevice>::new(self.0).enter(visit, n, p0)
+    }
+
+    fn read(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
+        DeviceWalk::<M, DefaultDevice>::new(self.0).read(visit, half, n)
+    }
+
+    fn branch(&self, visit: usize, half: Half, n: usize, p0: usize) -> Result<(), EngError> {
+        DeviceWalk::<M, DefaultDevice>::new(self.0).branch(visit, half, n, p0)
+    }
+
+    fn apply(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
+        DeviceWalk::<M, DefaultDevice>::new(self.0).apply(visit, half, n)
     }
 }

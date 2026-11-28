@@ -164,7 +164,7 @@ impl MetalContext {
 
 impl Frame {
     /// Encodes one SwiGLU into the frame.
-    pub(super) fn swiglu_rows(&mut self, call: SwigluRowsCall<'_>) -> Result<(), EngError> {
+    pub(crate) fn swiglu_rows(&mut self, call: SwigluRowsCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let plan = plan_swiglu_rows(shared, &call)?;
         let kernel = shared.kernel(KERNEL, SOURCE)?;
