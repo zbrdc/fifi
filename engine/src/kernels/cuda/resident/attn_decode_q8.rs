@@ -407,7 +407,7 @@ pub(crate) struct AttnQ8CombineCall<'b> {
     pub(crate) out: DeviceRange<'b>,
 }
 
-const PAGED_SPLITS: usize = 64;
+pub(crate) const PAGED_SPLITS: usize = 64;
 
 fn paged_ints(
     shape: &AttnQ8Shape,

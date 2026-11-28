@@ -85,20 +85,21 @@ const ROPE: RopeParams = RopeParams {
 
 /// `(K, p, slack)`: a window of `K` rows from position `p` over a cache of `p + K + slack` rows.
 /// Row `t` sees `n_keys = p + 1 + t`. Slack 0 puts the last row in the last cache cell.
-const CASES: [(usize, usize, usize); 17] = [
+const CASES: [(usize, usize, usize); 18] = [
     (4, 0, 2),     // n_keys 1 2 3 4
     (2, 0, 2),     // 1 2
     (4, 30, 2),    // 31 32 33 34
     (3, 31, 2),    // 32 33 34
     (5, 61, 2),    // 62 63 64 65 66 (the KV8 tile edge 64)
-    (4, 2046, 2),  // 2047 2048 2049 2050: the plan changes inside the window
+    (4, 2046, 2),  // 2047 2048 2049 2050: the fp16 plan changes inside the window
     (2, 2047, 2),  // 2048 2049
     (6, 2043, 2),  // 2044 .. 2049
     (8, 2044, 2),  // 2045 .. 2052
     (7, 4091, 2),  // 4092 .. 4098
-    (4, 4094, 2),  // 4095 4096 4097 4098: the KV8 plan changes inside the window
+    (4, 4094, 2),  // 4095 4096 4097 4098
     (3, 4095, 2),  // 4096 4097 4098
     (2, 4095, 2),  // 4096 4097
+    (4, 5246, 2),  // 5247 5248 5249 5250: the KV8 82-split plan changes inside the window
     (16, 2040, 2), // 2041 .. 2056, the most rows a launch takes
     (8, 4090, 2),  // 4091 .. 4098
     (4, 2046, 0),  // 2047 .. 2050, last row in the last cache cell
@@ -785,13 +786,14 @@ fn krow_attention_case_matrix_covers_the_boundary_key_counts() {
         assert!(sizes.contains(&k), "no window of K = {k}");
     }
     let crosses = |split: AttnSplit, tile: usize| {
+        let edge = split.max_splits * tile;
         CASES.iter().any(|&case| {
             let w = Window::of(case);
             let plans: Vec<(usize, usize)> = (w.p + 1..=w.p + w.k)
                 .map(|n| split_plan(n, split, tile))
                 .collect();
             plans.iter().any(|plan| plan.0 != plans[0].0)
-                && (w.p + 1..=w.p + w.k).any(|n| n % 2048 == 0 || n % 4096 == 0)
+                && (w.p + 1..=w.p + w.k).any(|n| n % edge == 0)
         })
     };
     assert!(

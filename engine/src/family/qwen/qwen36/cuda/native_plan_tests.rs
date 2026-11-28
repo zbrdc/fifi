@@ -408,9 +408,9 @@ fn the_int8_native_plan_figures_are_pinned_and_do_not_overlap() {
     let (d, p) = (dims(), int8_plan());
     assert_eq!(
         (p.arena_bytes(), p.unaliased_bytes()),
-        (2_238_724, 6_595_840),
-        "the two rows slots must move these figures or nothing (the hybrid's four fp16 packs move \
-         them the same way as the Fp16 plan's)"
+        (2_238_724, 6_893_056),
+        "the two rows slots and the 82-split Q8 AttnPart must move these figures or nothing \
+         (arena_bytes is unchanged because AttnPart aliases larger slots)"
     );
     assert_eq!(p.tensors().len(), 35);
     let kv_width = d.shape.attn.heads_kv * d.shape.attn.head_dim;
@@ -423,8 +423,15 @@ fn the_int8_native_plan_figures_are_pinned_and_do_not_overlap() {
             "{slot:?}"
         );
     }
-    // The rows slots are the ONLY difference from the Fp16 native plan.
+    // The rows slots and 82-split Q8 AttnPart are the ONLY differences from the Fp16 native plan.
     let fp16 = plan(WeightLayout::Native);
+    let q8_part = attn_q8_part_bytes(
+        1,
+        d.shape.attn.heads_kv,
+        d.shape.attn.head_dim,
+        AttnSplit::Q8.max_splits,
+    )
+    .unwrap();
     let int8: Vec<(Slot, usize, usize, usize)> = p
         .tensors()
         .iter()
@@ -433,7 +440,14 @@ fn the_int8_native_plan_figures_are_pinned_and_do_not_overlap() {
     let mut want: Vec<(Slot, usize, usize, usize)> = fp16
         .tensors()
         .iter()
-        .map(|t| (t.slot, t.bytes, t.first, t.last))
+        .map(|t| {
+            let bytes = if t.slot == Slot::AttnPart {
+                q8_part
+            } else {
+                t.bytes
+            };
+            (t.slot, bytes, t.first, t.last)
+        })
         .collect();
     want.push((
         Slot::KRows,
@@ -466,8 +480,6 @@ fn the_int8_native_plan_figures_are_pinned_and_do_not_overlap() {
 
 /// The KV8 sizing rule: under Int8G32 the scratch sizes `AttnPart` with the KV8 kernel's own
 /// `attn_q8_part_bytes` at `AttnSplit::Q8`, and the plan refuses a scratch of the other mode.
-/// STAGE1 and Q8 share `max_splits` 64, so the byte counts COINCIDE: the split is the observable,
-/// and a scratch sized with STAGE1 under Int8G32 is refused by the plan, not by a size.
 #[test]
 fn int8_attn_part_is_sized_with_the_q8_split() {
     let d = dims();

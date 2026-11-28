@@ -1115,21 +1115,21 @@ fn kv8_attention_part_capacity_is_bounded_and_disjoint() {
     use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
     for m in 1..=4096 {
         let (part, k, v, rows) = kv8_scratch_layout(m, CPF_ATTN_PART_CAP).unwrap();
-        assert_eq!(part, m.min(16) * 2 * 64 * 8 * (2 + 256) * 4);
+        assert_eq!(part, m.min(16) * 2 * 82 * 8 * (2 + 256) * 4);
         assert_eq!(rows, m * 2 * 256 * 4);
         assert_eq!(k, part);
         assert_eq!(v, k + rows);
         assert!(v + rows <= CPF_ATTN_PART_CAP - 4);
     }
     let (part, _, v, rows) = kv8_scratch_layout(512, CPF_ATTN_PART_CAP).unwrap();
-    assert_eq!(part, 16_908_288);
-    assert_eq!(v + rows, 19_005_440);
+    assert_eq!(part, 21_663_744);
+    assert_eq!(v + rows, 23_760_896);
     let (part, _, v, rows) = kv8_scratch_layout(1024, CPF_ATTN_PART_CAP).unwrap();
-    assert_eq!(part, 16_908_288);
-    assert_eq!(v + rows, 21_102_592);
+    assert_eq!(part, 21_663_744);
+    assert_eq!(v + rows, 25_858_048);
     let (part, _, v, rows) = kv8_scratch_layout(2048, CPF_ATTN_PART_CAP).unwrap();
-    assert_eq!(part, 16_908_288);
-    assert_eq!(v + rows, 25_296_896);
+    assert_eq!(part, 21_663_744);
+    assert_eq!(v + rows, 30_052_352);
     assert!(kv8_scratch_layout(1024, CPF_ATTN_PART_CAP - 1).is_err());
     assert!(kv8_scratch_layout(0, CPF_ATTN_PART_CAP).is_err());
     assert!(kv8_scratch_layout(4097, CPF_ATTN_PART_CAP).is_err());

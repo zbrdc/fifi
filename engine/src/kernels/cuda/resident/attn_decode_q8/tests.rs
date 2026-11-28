@@ -2411,3 +2411,148 @@ fn attn_decode_q8_split_plan_device_probe_pins_the_host_mirror() {
         );
     }
 }
+
+#[cfg(feature = "cuda-arms-qualification")]
+#[test]
+#[ignore = "bench: exclusive timing slot"]
+fn attn_decode_q8_bench_256k() {
+    use crate::kernels::cuda::native::resident::attn_decode_q8::{
+        attn_decode_q8_arm_attrs, attn_decode_q8_set_arms,
+    };
+    if !testkit::device_present("attn_decode_q8_bench_256k") {
+        return;
+    }
+    const D: usize = 256;
+    const KV: usize = 2;
+    const HEADS: usize = KV * 8;
+    const CELLS: usize = 262_144;
+    const GROUPS: usize = D / 32;
+    const SCALE: f32 = 0.0625;
+
+    let (leg_regs, leg_smem) = attn_decode_q8_arm_attrs(0).expect("legacy attrs");
+    let (pre_regs, pre_smem) = attn_decode_q8_arm_attrs(1).expect("prefetch attrs");
+    eprintln!(
+        "KV8_256K_ATTRS legacy=({leg_regs}r, {leg_smem}B) prefetch=({pre_regs}r, {pre_smem}B)"
+    );
+
+    let ctx = CudaContext::new().expect("cuda context");
+    let stream = ctx.stream().expect("cuda stream");
+
+    let q_host: Vec<u8> = (0..HEADS * D)
+        .flat_map(|i| ((((i * 37) % 101) as f32 - 50.0) * 0.02).to_le_bytes())
+        .collect();
+    let k_codes_host: Vec<u8> = (0..KV * CELLS * D)
+        .map(|i| (((i.wrapping_mul(131) ^ (i >> 7)) % 127) as i8 - 63) as u8)
+        .collect();
+    let v_codes_host: Vec<u8> = (0..KV * CELLS * D)
+        .map(|i| (((i.wrapping_mul(97) ^ (i >> 5)) % 127) as i8 - 63) as u8)
+        .collect();
+    let scales_host: Vec<u8> = (0..KV * CELLS * GROUPS)
+        .flat_map(|i| {
+            let bits: u16 = match i % 3 {
+                0 => 0x2c00, // 0.0625
+                1 => 0x3000, // 0.125
+                _ => 0x3400, // 0.25
+            };
+            bits.to_le_bytes()
+        })
+        .collect();
+
+    let q = ctx.upload(&q_host).expect("upload q");
+    let k_codes = ctx.upload(&k_codes_host).expect("upload k_codes");
+    let k_scales = ctx.upload(&scales_host).expect("upload k_scales");
+    let v_codes = ctx.upload(&v_codes_host).expect("upload v_codes");
+    let v_scales = ctx.upload(&scales_host).expect("upload v_scales");
+    let part = ctx
+        .allocate(attn_q8_part_bytes(1, KV, D, 128).expect("part bytes"))
+        .expect("alloc part");
+    let out = ctx.allocate(HEADS * D * 4).expect("alloc out");
+
+    struct ResetArms;
+    impl Drop for ResetArms {
+        fn drop(&mut self) {
+            let _ = attn_decode_q8_set_arms(-1);
+        }
+    }
+    let _reset = ResetArms;
+
+    let run_once = |kv_dev: &DeviceBuffer, max_splits: usize, arm: i32| {
+        attn_decode_q8_set_arms(arm).expect("set arm");
+        let part_len = attn_q8_part_bytes(1, KV, D, max_splits).expect("part bytes");
+        let call = AttnDecodeQ8Call {
+            shape: AttnQ8Shape {
+                m: 1,
+                n_head: HEADS,
+                n_kv_head: KV,
+                head_dim: D,
+                cells: CELLS,
+                ld: 0,
+            },
+            span: AttnSpan::FULL,
+            split: AttnSplit {
+                max_splits,
+                min_keys: 64,
+            },
+            scale: SCALE,
+            q: q.range(0, q.bytes()).unwrap(),
+            proj: None,
+            k_codes: k_codes.range(0, k_codes.bytes()).unwrap(),
+            k_scales: k_scales.range(0, k_scales.bytes()).unwrap(),
+            v_codes: v_codes.range(0, v_codes.bytes()).unwrap(),
+            v_scales: v_scales.range(0, v_scales.bytes()).unwrap(),
+            kv_len: kv_dev.range(0, 4).unwrap(),
+            part: part.range(0, part_len).unwrap(),
+            out: out.range(0, out.bytes()).unwrap(),
+        };
+        ctx.attn_decode_q8(&stream, call).expect("launch");
+    };
+
+    for &kv_len in &[32_768usize, 65_536, 131_072, 262_144] {
+        let kv_dev = ctx.upload(&(kv_len as i32).to_le_bytes()).expect("kv_len");
+        let bytes = (2 * KV * kv_len * (D + GROUPS * 2)) as f64;
+        let mut base_med = 0.0_f64;
+        for &splits in &[64usize, 82, 96, 123, 128] {
+            // Parity check at 256K
+            if kv_len == 262_144 && (splits == 64 || splits == 128) {
+                let mut a_bytes = vec![0u8; HEADS * D * 4];
+                let mut b_bytes = vec![0u8; HEADS * D * 4];
+                run_once(&kv_dev, splits, 0);
+                stream.synchronize().expect("sync 0");
+                ctx.download(&out, &mut a_bytes).expect("dl 0");
+                run_once(&kv_dev, splits, 1);
+                stream.synchronize().expect("sync 1");
+                ctx.download(&out, &mut b_bytes).expect("dl 1");
+                assert_eq!(
+                    a_bytes, b_bytes,
+                    "256K arm0 vs arm1 bitwise mismatch at splits={splits}"
+                );
+            }
+            for &(arm, name) in &[(0, "legacy  "), (1, "prefetch")] {
+                for _ in 0..4 {
+                    run_once(&kv_dev, splits, arm);
+                }
+                stream.synchronize().expect("warmup sync");
+                let mut samples = Vec::with_capacity(20);
+                for _ in 0..20 {
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..4 {
+                        run_once(&kv_dev, splits, arm);
+                    }
+                    stream.synchronize().expect("sample sync");
+                    samples.push(t0.elapsed().as_secs_f64() * 1e6 / 4.0);
+                }
+                samples.sort_by(|a, b| a.total_cmp(b));
+                let med = samples[samples.len() / 2];
+                let min_us = samples[0];
+                let bw = bytes / (med * 1e3);
+                if splits == 64 && arm == 0 {
+                    base_med = med;
+                }
+                let speedup = base_med / med;
+                eprintln!(
+                    "KV8_BENCH kv={kv_len:6} splits={splits:3} {name} med={med:7.1}us min={min_us:7.1}us bw={bw:6.1}GB/s vs_base={speedup:.3}x"
+                );
+            }
+        }
+    }
+}

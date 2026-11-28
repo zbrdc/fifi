@@ -510,18 +510,17 @@ __global__ void __launch_bounds__(256, 2) attn_q8_register_v_part_k(Args a) {
     }
 }
 
-// Prefetch variant: a SEPARATE copy of the register-V kernel that
-// keeps the eight GQA heads' query chunks in shared memory (the 4160-byte tile buffers
-// leave ample room) and holds key j+8's raw code words in registers before key j's dot
-// chain, so the latency-bound serial scan (measured 127 regs, 2 blocks/SM) overlaps loads
-// with compute. The multiply/fmaf order per head is unchanged, so it is bitwise-equal to
-// the legacy kernel; INFERENCE_CUDA_KV8_ATTN_V_PREFETCH=1 (exactly "1", read once)
-// selects it. The legacy kernel above is untouched.
+// Batched register-V variant: keeps pre-scaled qv in registers (zero shared-memory LDS
+// traffic for Q), batches all 8 keys/warp in Phase 1 with packed fp16 scale pairs (0 local
+// spills at 128 regs, 2 blocks/SM), and batches 16 raw V code/scale loads in Phase 3 with a
+// hoisted linear-cache fast path. Every multiply/fmaf and ascending-key reduction order is
+// identical to attn_q8_register_v_part_k (bitwise-equal on every output and partial byte).
+// Enabled by default; INFERENCE_CUDA_KV8_ATTN_V_PREFETCH=0 restores the legacy kernel.
 template <int D, bool kMany = false>
 __global__ void __launch_bounds__(256, 2) attn_q8_register_v_prefetch_k(Args a) {
     constexpr int G = kGroup, NCH = D / 128;  // chunks of 4 dims per lane: 2 (D 256) or 1 (D 128)
     static_assert(D == 256, "register V is qualified for head_dim 256");
-    __shared__ float s_sc[G][kTile + 1];      // scores of the tile, head-major, padded
+    __shared__ float s_sc[G][kTile + 2];      // padded scores (distinct smem size from legacy arm)
     __shared__ __align__(16) float s_p[kTile][G];  // probabilities, key-major (float4 reads)
     __shared__ float s_corr[G];
     const int s = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
@@ -547,28 +546,22 @@ __global__ void __launch_bounds__(256, 2) attn_q8_register_v_prefetch_k(Args a) 
     const size_t code_stride = (size_t)rw.cells * D;    // cells of one kv head of codes
     const size_t scale_stride = (size_t)rw.cells * groups;
     const bool own = tid < D;  // one dimension per thread; with D 128 only threads 0..127 own one
+    const bool linear = a.ring == 0;
 
-    // This lane's dims are 4 * lane .. +3, and for D 256 also 128 + 4 * lane .. +3; the group
-    // of chunk c is 4c + lane / 8. q is pre-scaled once. This variant stages every head's
-    // chunk in shared memory (one float4 per lane per chunk, written once); the stored f32
-    // bits are those the register path computes, so the dot chains stay bitwise-identical.
-    __shared__ __align__(16) float s_q[G][NCH][32][4];
-
-    // Warp w fills tile w (G == 8 tiles, 8 warps): distinct smem cells per warp, no
-    // write/write overlap. The values written are identical to the pre-change all-warp
-    // fill, so the syncthreads barrier plus the reads below see the same bits.
-    for (int g = warp; g < G; g += 8) {
+    // Keep pre-scaled qv in registers (zero shared-memory LDS traffic in Phase 1).
+    float4 qv[G][2];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
         const float *qh = a.q + ((size_t)t * a.n_head + (size_t)kvh * G + g) * D;
 #pragma unroll
         for (int c = 0; c < NCH; ++c) {
-            const float4 qq = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
-            s_q[g][c][lane][0] = qq.x * a.scale;
-            s_q[g][c][lane][1] = qq.y * a.scale;
-            s_q[g][c][lane][2] = qq.z * a.scale;
-            s_q[g][c][lane][3] = qq.w * a.scale;
+            qv[g][c] = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
+            qv[g][c].x *= a.scale;
+            qv[g][c].y *= a.scale;
+            qv[g][c].z *= a.scale;
+            qv[g][c].w *= a.scale;
         }
     }
-    __syncthreads();
     float acc[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) {
@@ -576,80 +569,75 @@ __global__ void __launch_bounds__(256, 2) attn_q8_register_v_prefetch_k(Args a) 
     }
     float m_run = -INFINITY, l_run = 0.f;  // head `warp`'s running max and sum, same in every lane
 
+    const signed char *k_head_codes = rw.k_codes + (size_t)kvh * code_stride + 4 * lane;
+    const unsigned short *k_head_scales = rw.k_scales + (size_t)kvh * scale_stride + (lane >> 3);
+    const signed char *vcol = rw.v_codes + (size_t)kvh * code_stride + tid;
+    const unsigned short *vrow = rw.v_scales + (size_t)kvh * scale_stride + (tid / kQuant);
+
     for (int base = k_begin; base < k_end; base += kTile) {
         const int nvalid = min(kTile, k_end - base);
-        // Phase 1: scores. Warp w scores keys w, w + 8, ... of the tile; each lane dequantizes
-        // its 4 dims of each key in registers against the key's stored fp16 scale. This loads
-        // key j+8's raw words before key j's dot chain (the headroom the q move freed); the
-        // arithmetic of both paths is the same multiply-then-fmaf sequence over the same bits.
-
-        int kc_next[NCH] = {};
-        unsigned short ks_next[NCH] = {};
-        {
-            const int j = warp;
-            if (j < nvalid) {
-                const int row = cache_cell(a, first, base + j);
-                const signed char *kc =
-                    rw.k_codes + (size_t)kvh * code_stride + (size_t)row * D;
-                const unsigned short *ks =
-                    rw.k_scales + (size_t)kvh * scale_stride + (size_t)row * groups;
+        // Phase 1: issue all 8 keys/warp in one burst with packed scale pairs (2 x fp16 in u32)
+        // to saturate per-SM memory-level parallelism with zero local spills and bitwise-exact dots.
+        int kc0_b[8], kc1_b[8];
+        unsigned ks_p[8];
+        if (linear && nvalid == kTile) {
+            const size_t r0 = (size_t)(first + base + warp);
+            const signed char *kp = k_head_codes + r0 * D;
+            const unsigned short *sp = k_head_scales + r0 * groups;
 #pragma unroll
-                for (int c = 0; c < NCH; ++c) {
-                    kc_next[c] = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
-                    ks_next[c] = ks[4 * c + (lane >> 3)];
+            for (int b = 0; b < 8; ++b) {
+                const signed char *kc = kp + (size_t)(8 * b) * D;
+                const unsigned short *ks = sp + (size_t)(8 * b) * groups;
+                kc0_b[b] = __ldg(reinterpret_cast<const int *>(kc));
+                kc1_b[b] = __ldg(reinterpret_cast<const int *>(kc + 128));
+                ks_p[b] = (unsigned)__ldg(ks) | ((unsigned)__ldg(ks + 4) << 16);
+            }
+        } else {
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const int j = warp + 8 * b;
+                if (j < nvalid) {
+                    const int row = linear ? (first + base + j) : cache_cell(a, first, base + j);
+                    const signed char *kc = k_head_codes + (size_t)row * D;
+                    const unsigned short *ks = k_head_scales + (size_t)row * groups;
+                    kc0_b[b] = __ldg(reinterpret_cast<const int *>(kc));
+                    kc1_b[b] = __ldg(reinterpret_cast<const int *>(kc + 128));
+                    ks_p[b] = (unsigned)__ldg(ks) | ((unsigned)__ldg(ks + 4) << 16);
+                } else {
+                    kc0_b[b] = 0;
+                    kc1_b[b] = 0;
+                    ks_p[b] = 0;
                 }
             }
         }
-#pragma unroll 1
-        for (int i = 0; i < kTile / 8; ++i) {
-            const int j = warp + 8 * i;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const int j = warp + 8 * b;
             if (j < nvalid) {
-                const bool more = j + 8 < nvalid;
-                int kc_hold[NCH];
-                unsigned short ks_hold[NCH];
-                if (more) {
-                    const int row = cache_cell(a, first, base + j + 8);
-                    const signed char *kc =
-                        rw.k_codes + (size_t)kvh * code_stride + (size_t)row * D;
-                    const unsigned short *ks =
-                        rw.k_scales + (size_t)kvh * scale_stride + (size_t)row * groups;
-#pragma unroll
-                    for (int c = 0; c < NCH; ++c) {
-                        kc_hold[c] = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
-                        ks_hold[c] = ks[4 * c + (lane >> 3)];
-                    }
-                }
+                const float sv0 = h2f((unsigned short)(ks_p[b] & 0xffffu));
+                const float sv1 = h2f((unsigned short)(ks_p[b] >> 16));
+                const int w0 = kc0_b[b];
+                const int w1 = kc1_b[b];
                 float kf[8];
-#pragma unroll
-                for (int c = 0; c < NCH; ++c) {
-                    const float sv = h2f(ks_next[c]);
-                    const int word = kc_next[c];
-                    kf[4 * c] = sv * (float)(signed char)(word & 0xff);
-                    kf[4 * c + 1] = sv * (float)(signed char)((word >> 8) & 0xff);
-                    kf[4 * c + 2] = sv * (float)(signed char)((word >> 16) & 0xff);
-                    kf[4 * c + 3] = sv * (float)(signed char)((word >> 24) & 0xff);
-                }
-                if (more) {
-#pragma unroll
-                    for (int c = 0; c < NCH; ++c) {
-                        kc_next[c] = kc_hold[c];
-                        ks_next[c] = ks_hold[c];
-                    }
-                }
+                kf[0] = sv0 * (float)(signed char)(w0 & 0xff);
+                kf[1] = sv0 * (float)(signed char)((w0 >> 8) & 0xff);
+                kf[2] = sv0 * (float)(signed char)((w0 >> 16) & 0xff);
+                kf[3] = sv0 * (float)(signed char)((w0 >> 24) & 0xff);
+                kf[4] = sv1 * (float)(signed char)(w1 & 0xff);
+                kf[5] = sv1 * (float)(signed char)((w1 >> 8) & 0xff);
+                kf[6] = sv1 * (float)(signed char)((w1 >> 16) & 0xff);
+                kf[7] = sv1 * (float)(signed char)((w1 >> 24) & 0xff);
                 float dots[8];
 #pragma unroll
                 for (int g = 0; g < G; ++g) {
-                    float p = s_q[g][0][lane][0] * kf[0];
-                    p = fmaf(s_q[g][0][lane][1], kf[1], p);
-                    p = fmaf(s_q[g][0][lane][2], kf[2], p);
-                    p = fmaf(s_q[g][0][lane][3], kf[3], p);
-#pragma unroll
-                    for (int c = 1; c < NCH; ++c) {
-                        p = fmaf(s_q[g][c][lane][0], kf[4 * c], p);
-                        p = fmaf(s_q[g][c][lane][1], kf[4 * c + 1], p);
-                        p = fmaf(s_q[g][c][lane][2], kf[4 * c + 2], p);
-                        p = fmaf(s_q[g][c][lane][3], kf[4 * c + 3], p);
-                    }
+                    float p = qv[g][0].x * kf[0];
+                    p = fmaf(qv[g][0].y, kf[1], p);
+                    p = fmaf(qv[g][0].z, kf[2], p);
+                    p = fmaf(qv[g][0].w, kf[3], p);
+                    p = fmaf(qv[g][1].x, kf[4], p);
+                    p = fmaf(qv[g][1].y, kf[5], p);
+                    p = fmaf(qv[g][1].z, kf[6], p);
+                    p = fmaf(qv[g][1].w, kf[7], p);
                     dots[g] = p;
                 }
                 int head;
@@ -691,27 +679,39 @@ __global__ void __launch_bounds__(256, 2) attn_q8_register_v_prefetch_k(Args a) 
         for (int g = 0; g < G; ++g) {
             acc[g] *= s_corr[g];
         }
-        const signed char *vcol = rw.v_codes + (size_t)kvh * code_stride + tid;
-        const unsigned short *vrow =
-            rw.v_scales + (size_t)kvh * scale_stride + (tid / kQuant);
-        // Eight constant-index values fit registers without changing the ascending-key FMA chain.
+        // Issue 16 raw V code/scale loads per batch before dequantizing and accumulating,
+        // keeping the ascending-key FMA chain exact with zero local-memory spills.
 #pragma unroll 1
-        for (int first_j = 0; first_j < kTile; first_j += 8) {
-            float values[8];
+        for (int first_j = 0; first_j < kTile; first_j += 16) {
+            signed char vc[16];
+            unsigned short vs[16];
+            if (own && linear && first_j + 16 <= nvalid) {
+                const size_t r0 = (size_t)(first + base + first_j);
+                const signed char *vp = vcol + r0 * D;
+                const unsigned short *sp = vrow + r0 * groups;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int j = first_j + i;
-                values[i] = 0.f;
-                if (own && j < nvalid) {
-                    const int row = cache_cell(a, first, base + j);
-                    values[i] = h2f(vrow[(size_t)row * groups]) *
-                                (float)vcol[(size_t)row * D];
+                for (int i = 0; i < 16; ++i) {
+                    vc[i] = __ldg(vp + (size_t)i * D);
+                    vs[i] = __ldg(sp + (size_t)i * groups);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    const int j = first_j + i;
+                    if (own && j < nvalid) {
+                        const int row = linear ? (first + base + j) : cache_cell(a, first, base + j);
+                        vc[i] = __ldg(vcol + (size_t)row * D);
+                        vs[i] = __ldg(vrow + (size_t)row * groups);
+                    } else {
+                        vc[i] = 0;
+                        vs[i] = 0;
+                    }
                 }
             }
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < 16; ++i) {
                 const int j = first_j + i;
-                const float v = values[i];
+                const float v = h2f(vs[i]) * (float)vc[i];
                 const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
                 const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
                 acc[0] = fmaf(pa.x, v, acc[0]); acc[1] = fmaf(pa.y, v, acc[1]);
@@ -823,13 +823,12 @@ bool register_v_enabled() {
 }
 
 bool v_prefetch_enabled() {
-    // INFERENCE_CUDA_KV8_ATTN_V_PREFETCH=1 (exactly "1") selects the prefetch kernel.
-    // Read ONCE per process, like register_v_enabled: production pays one getenv at
-    // startup, not one per launch; qualification builds toggle arms per launch through
-    // the thread-local set_arms entry below.
+    // Enabled by default; set INFERENCE_CUDA_KV8_ATTN_V_PREFETCH=0 before startup to restore
+    // the legacy unbatched register-V kernel. Read ONCE per process, like register_v_enabled;
+    // qualification builds toggle arms per launch through t_force_prefetch below.
     static const bool enabled = [] {
         const char *value = std::getenv("INFERENCE_CUDA_KV8_ATTN_V_PREFETCH");
-        return value != nullptr && value[0] == '1' && value[1] == '\0';
+        return value == nullptr || !(value[0] == '0' && value[1] == '\0');
     }();
     return enabled;
 }

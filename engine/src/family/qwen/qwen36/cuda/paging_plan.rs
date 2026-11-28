@@ -5,7 +5,7 @@ use crate::family::decode_step::state_layout::KvPool;
 use crate::{
     EngError,
     family::AttentionKind,
-    kernels::cuda::resident::{attn_decode::AttnSplit, attn_decode_q8::MAX_MIN_KEYS},
+    kernels::cuda::resident::attn_decode_q8::{MAX_MIN_KEYS, PAGED_SPLITS},
 };
 
 const PAGE_POSITIONS: usize = 256;
@@ -68,7 +68,7 @@ impl PagingPlan {
         }
         let group_cells = sized(
             capacity
-                .div_ceil(AttnSplit::Q8.max_splits)
+                .div_ceil(PAGED_SPLITS)
                 .checked_next_multiple_of(PAGE_POSITIONS),
         )?;
         if group_cells > MAX_MIN_KEYS {

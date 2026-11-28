@@ -99,11 +99,11 @@ impl AttnSplit {
     };
 
     /// The KV8 plan of the Int8G32 step: `attn_decode_q8` reads contiguous 64-cell tiles, so its
-    /// `min_keys` is a multiple of 64 and the fp16 `STAGE1` (32) is refused. The `max_splits` is
-    /// STAGE1's own 64, so the part scratch byte count is the same number; the CONSTANT is what
-    /// differs and what the plan must size with.
+    /// `min_keys` is a multiple of 64 and the fp16 `STAGE1` (32) is refused. `max_splits = 82`
+    /// fills 1.00 exact wave on 82-SM `sm_86` GPUs (`82 * 2 kv_heads = 164` CTAs at 2 blocks/SM)
+    /// while staying within `MAX_SPLITS = 128`.
     pub(crate) const Q8: Self = Self {
-        max_splits: 64,
+        max_splits: 82,
         min_keys: 64,
     };
 }

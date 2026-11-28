@@ -111,8 +111,7 @@ pub(crate) struct KernelScratch {
     rows: usize,
     router_logits: usize,
     attn_part: usize,
-    /// The split `attn_part` was sized with: STAGE1 under `Fp16`, `Q8` under `Int8G32`. The two
-    /// constants share `max_splits` 64, so the byte count alone cannot tell them apart; this
+    /// The split `attn_part` was sized with: STAGE1 under `Fp16`, `Q8` under `Int8G32`. This
     /// field is what the plan checks against the KV mode.
     attn_split: AttnSplit,
     argmax_part: usize,
