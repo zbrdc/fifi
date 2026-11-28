@@ -104,3 +104,55 @@ fn the_token_chain_keeps_the_bits_of_its_logits() {
         eprintln!("wrote {} logits to {}", out.len() / 4, file.display());
     }
 }
+
+#[test]
+#[ignore = "requires leased CUDA and fully resident Inkling Mini GGUF"]
+fn greedy_device_pick_and_graph_replay_match_host_argmax() {
+    use crate::family::sampler::{Sampler, SamplingParams};
+    use crate::family::session::TokenStepper;
+
+    let path = std::env::var_os("FIFI_INKLING_MODEL_DIR").unwrap();
+    let open = || {
+        let mut f = CpuForward::open(std::path::Path::new(&path), 768).unwrap();
+        f.enable_cuda(0).unwrap();
+        f
+    };
+    let mut sampler = Sampler::new(SamplingParams::greedy(), 0);
+    let (vocab, sub_vocab, host_tokens) = {
+        let mut host = open();
+        let vocab = host.spec.unpadded_vocab_size as usize;
+        let sub_vocab = vocab - 16;
+        let mut tok = 1u32;
+        let mut picks = Vec::with_capacity(7);
+        for _ in 0..6u32 {
+            let logits = host.token(tok, true).unwrap().expect("logits");
+            tok = host.sample_target(&logits, &mut sampler, vocab).unwrap();
+            picks.push(tok);
+        }
+        assert!(
+            host.resident_token.as_ref().unwrap().replay.recorded(),
+            "logits path should replay captured CUDA graph"
+        );
+        let logits = host.token(tok, true).unwrap().expect("logits");
+        picks.push(
+            host.sample_target(&logits, &mut sampler, sub_vocab)
+                .unwrap(),
+        );
+        (vocab, sub_vocab, picks)
+    };
+    // Open the device-pick instance after dropping `host` so 17 GiB quants fit in 24 GiB VRAM.
+    let mut dev = open();
+    let mut tok_d = 1u32;
+    for (step, &want) in host_tokens[..6].iter().enumerate() {
+        let next_d = dev.next_token(tok_d, &mut sampler, vocab).unwrap();
+        assert_eq!(next_d, want, "greedy pick mismatch at step {step}");
+        tok_d = next_d;
+    }
+    assert!(
+        dev.resident_token.as_ref().unwrap().tail_replay.recorded(),
+        "greedy path should replay captured CUDA graph"
+    );
+    // Changing pick vocabulary resets tail_replay cleanly and matches host argmax.
+    let next_d = dev.next_token(tok_d, &mut sampler, sub_vocab).unwrap();
+    assert_eq!(next_d, host_tokens[6], "sub-vocab greedy pick mismatch");
+}

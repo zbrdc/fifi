@@ -273,6 +273,13 @@ impl TokenStepper for CpuForward {
         sampler: &mut Sampler,
         sampler_vocab: usize,
     ) -> Result<u32, EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if sampler.is_greedy()
+            && !sampler.capture_armed()
+            && let Some(next) = self.greedy_resident_token(token, sampler_vocab)?
+        {
+            return Ok(next);
+        }
         let logits = self.logits(token)?;
         self.sample_target(&logits, sampler, sampler_vocab)
     }

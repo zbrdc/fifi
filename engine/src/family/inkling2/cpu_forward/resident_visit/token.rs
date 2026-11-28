@@ -9,15 +9,21 @@
 mod admission;
 mod shadow;
 use super::*;
+use crate::family::inkling2::switches::Switch;
 use crate::family::project::cuda::{CudaWeight, CudaWeights};
 use crate::family::step::depth::{self as step_depth, Depth, DepthSite};
 use crate::family::step::recipe::{Layer, Model, Walk};
+use crate::family::step::replay::Replay;
 use crate::family::step::rows::StepIo;
 use crate::family::step::scratch::{Core, OnDevice, Widths};
 use crate::family::step::state::{Slots, State};
+use crate::family::step::tail::Tail;
 use crate::family::step::walk;
 use crate::family::step::walk::Half;
 use crate::kernels::cuda::resident::depth_attention::{MixCall, MixShape};
+use crate::kernels::cuda::resident::step_params::{
+    OFFSET_POS, OFFSET_STATUS, RESULT_PAIR_BYTES, ResultPair, STEP_PARAMS_BYTES, StepParams,
+};
 use crate::kernels::cuda::resident::word_rows::MAX_WORD_ROWS;
 use crate::weights::GgufType;
 
@@ -191,7 +197,7 @@ impl ChainStep<'_> {
             shared: Some(Shared {
                 depth: d.range(0, d.bytes())?,
                 bank: b.range(0, b.bytes())?,
-                pos: self.params.range(WORD, WORD)?,
+                pos: self.params.range(OFFSET_POS, WORD)?,
                 walk: Some(WalkRows {
                     input: self.chain.input.range(0, row)?,
                     mix_out: core.mix_out.range(0, row)?,
@@ -272,13 +278,17 @@ impl Model for ChainStep<'_> {
 }
 
 pub(in super::super) struct TokenWorkspace {
+    // Captured CUDA graphs drop first, before any device buffers they reference.
+    replay: Replay<()>,
+    tail_replay: Replay<()>,
+    tail_vocab: usize,
     slots: Vec<Slot>,
     chain: Chain,
     stream: DeviceStream,
     depth: [DeviceBuffer; 2],
     /// The depth site's mark: the states as the first pass's first visit found them.
     prelude: DeviceBuffer,
-    embedding: crate::kernels::cuda::resident::embed::EmbedTable,
+    tail: Tail,
     constants: DeviceBuffer,
     params: DeviceBuffer,
     scratch: DeviceBuffer,
@@ -286,9 +296,15 @@ pub(in super::super) struct TokenWorkspace {
     pinned: PinnedBuf,
     logits: Region,
     health: Region,
+    pick: Region,
     /// Per slot: the arenas hold the histories of the slot's last committed token, so the next
     /// chain token skips the boot upload. Cleared when the host materializes rows.
     warm: Vec<bool>,
+}
+
+enum StepOut {
+    Logits(Vec<f32>),
+    Token(u32),
 }
 
 impl TokenWorkspace {
@@ -356,7 +372,8 @@ impl TokenWorkspace {
         let mut end = 0;
         let logits = reserve(&mut end, vocab);
         let health = reserve(&mut end, 4);
-        let (mut slots, mut depth_bytes, mut cold_bytes) = (Vec::new(), 0, 8);
+        let pick = reserve(&mut end, RESULT_PAIR_BYTES / WORD);
+        let (mut slots, mut depth_bytes, mut cold_bytes) = (Vec::new(), 0, STEP_PARAMS_BYTES);
         for (&visit, (_, _, blocks, bank, _)) in f.visits.iter().zip(geometry) {
             let Some(w) = Workspace::open_geometry(f, cuda, visit, blocks, bank)? else {
                 return declined("a visit workspace declined");
@@ -381,8 +398,7 @@ impl TokenWorkspace {
         }
         let constants = ctx.upload(&c)?;
         let chain = Chain::open(f, ctx, reserve(&mut end, 1))?;
-        // The device word pair: the token id and the position.
-        let params = ctx.upload(&[0; 8])?;
+        let params = ctx.upload(&[0; STEP_PARAMS_BYTES])?;
         let depth = [ctx.allocate(depth_bytes)?, ctx.allocate(depth_bytes)?];
         let prelude = ctx.allocate(depth_bytes)?;
         let journal = ctx.allocate(end)?;
@@ -391,6 +407,7 @@ impl TokenWorkspace {
         let Some(embedding) = weights.resident_embedding(ctx)? else {
             return declined("the embedding table has no device gather or no room");
         };
+        let tail = Tail::new(ctx, embedding)?;
         let stream = ctx.stream()?;
         if ctx.memory_info()?.free
             < cuda
@@ -400,13 +417,16 @@ impl TokenWorkspace {
             return declined("free device memory is under the expert growth reserve");
         }
         Ok(Some(Self {
+            replay: Replay::default(),
+            tail_replay: Replay::default(),
+            tail_vocab: 0,
             warm: vec![false; slots.len()],
             slots,
             chain,
             stream,
             depth,
             prelude,
-            embedding,
+            tail,
             constants,
             params,
             scratch,
@@ -414,6 +434,7 @@ impl TokenWorkspace {
             pinned,
             logits,
             health,
+            pick,
         }))
     }
 
@@ -437,15 +458,45 @@ impl TokenWorkspace {
         states: &[VisitState],
         id: u32,
     ) -> Result<Vec<f32>, EngError> {
+        match self.run_step(f, cuda, states, id, None)? {
+            StepOut::Logits(logits) => Ok(logits),
+            StepOut::Token(_) => unreachable!("logits step returned token"),
+        }
+    }
+
+    pub(in super::super) fn run_greedy(
+        &mut self,
+        f: &CpuForward,
+        cuda: &GgufCuda,
+        states: &[VisitState],
+        id: u32,
+        vocab: usize,
+    ) -> Result<u32, EngError> {
+        match self.run_step(f, cuda, states, id, Some(vocab))? {
+            StepOut::Token(id) => Ok(id),
+            StepOut::Logits(_) => unreachable!("greedy step returned logits"),
+        }
+    }
+
+    fn run_step(
+        &mut self,
+        f: &CpuForward,
+        cuda: &GgufCuda,
+        states: &[VisitState],
+        id: u32,
+        greedy: Option<usize>,
+    ) -> Result<StepOut, EngError> {
+        debug_assert_eq!(self.logits.start, 0);
+        debug_assert_eq!(self.logits.end(), self.health.start);
         let ctx = cuda.context();
-        let stream = &self.stream;
         let h = f.hidden();
         let row = h * WORD;
+        let token_id = i32::try_from(id).map_err(|_| bad("resident token id overflows"))?;
         let pos = i32::try_from(f.position).map_err(|_| bad("resident position overflows"))?;
+        let step_params = StepParams::new(token_id, pos)?;
         let mut boot = Vec::new();
         let mut input = Vec::new();
-        input.extend(id.to_ne_bytes());
-        input.extend(pos.to_ne_bytes());
+        input.extend(step_params.to_bytes());
         for (slot, warm) in self.slots.iter().zip(&mut self.warm) {
             let w = &slot.w;
             let s = &states[w.plan.visit.state_slot];
@@ -479,10 +530,26 @@ impl TokenWorkspace {
             boot.push((w, at, input.len() - at));
         }
         self.pinned.write(0, &input)?;
+        if let Some(vocab) = greedy
+            && self.tail_vocab != vocab
+        {
+            (self.tail_replay, self.tail_vocab) = (Replay::default(), vocab);
+        }
+        let mut replay = if greedy.is_some() {
+            std::mem::take(&mut self.tail_replay)
+        } else {
+            std::mem::take(&mut self.replay)
+        };
+        let stream = &self.stream;
         let params = &self.params;
         let head = |i| self.health.device(&self.journal)?.slice(i * WORD, WORD);
         let queued = (|| {
-            ctx.copy_from_pinned(stream, &mut self.pinned, 0, params.range(0, 8)?)?;
+            ctx.copy_from_pinned(
+                stream,
+                &mut self.pinned,
+                0,
+                params.range(0, STEP_PARAMS_BYTES)?,
+            )?;
             for (w, at, bytes) in boot {
                 ctx.copy_from_pinned(
                     stream,
@@ -491,104 +558,144 @@ impl TokenWorkspace {
                     w.arena.range(w.layout.histories[0].start, bytes)?,
                 )?;
             }
-            // One launch clears the token's health words and every visit's status words before
-            // any chain, and one gathers the status words into the journal after the last.
-            let statuses = self
-                .slots
-                .iter()
-                .map(|s| {
-                    s.w.arena
-                        .range(s.w.layout.attention_status.start, s.status_bytes)
-                })
-                .collect::<Result<Vec<_>, EngError>>()?;
-            let cleared: Vec<_> = std::iter::once(self.health.device(&self.journal))
-                .chain(std::iter::once(self.chain.health.range(0, WORD)))
-                .chain(statuses.iter().copied().map(Ok))
-                .collect::<Result<_, EngError>>()?;
-            for rows in cleared.chunks(MAX_WORD_ROWS) {
-                ctx.zero_word_rows(stream, rows)?;
-            }
-            let raw = self.scratch.range(0, row)?;
-            self.embedding
-                .gather(ctx, stream, [params.range(0, WORD)?, raw, head(0)?], 1)?;
-            ctx.enqueue_row_weighted_norm(
-                stream,
-                [
-                    raw,
-                    self.constants.range(0, row)?,
-                    self.depth[0].range(0, row)?,
-                    head(1)?,
-                ],
-                h,
-                f.math.rms_norm_eps,
-            )?;
-            let step = ChainStep {
-                f,
-                cuda,
-                slots: &self.slots,
-                chain: &self.chain,
-                depth: &self.depth,
-                prelude: &self.prelude,
-                params,
-                stream,
+            let enqueue_body = || -> Result<(), EngError> {
+                let statuses = self
+                    .slots
+                    .iter()
+                    .map(|s| {
+                        s.w.arena
+                            .range(s.w.layout.attention_status.start, s.status_bytes)
+                    })
+                    .collect::<Result<Vec<_>, EngError>>()?;
+                let cleared: Vec<_> = std::iter::once(params.range(OFFSET_STATUS, WORD))
+                    .chain(std::iter::once(self.health.device(&self.journal)))
+                    .chain(std::iter::once(self.chain.health.range(0, WORD)))
+                    .chain(statuses.iter().copied().map(Ok))
+                    .collect::<Result<_, EngError>>()?;
+                for rows in cleared.chunks(MAX_WORD_ROWS) {
+                    ctx.zero_word_rows(stream, rows)?;
+                }
+                let raw = self.scratch.range(0, row)?;
+                self.tail.gather(ctx, stream, params, raw)?;
+                ctx.enqueue_row_weighted_norm(
+                    stream,
+                    [
+                        raw,
+                        self.constants.range(0, row)?,
+                        self.depth[0].range(0, row)?,
+                        head(1)?,
+                    ],
+                    h,
+                    f.math.rms_norm_eps,
+                )?;
+                let step = ChainStep {
+                    f,
+                    cuda,
+                    slots: &self.slots,
+                    chain: &self.chain,
+                    depth: &self.depth,
+                    prelude: &self.prelude,
+                    params,
+                    stream,
+                };
+                walk::visits(&Walk(&step), 1, f.position, |_, _| Ok(()))?;
+                let last = self.slots.last().ok_or_else(|| bad("empty token chain"))?;
+                let plane = *self
+                    .chain
+                    .planes
+                    .last()
+                    .ok_or_else(|| bad("empty token chain"))?;
+                let shape = last.w.plan.shape;
+                let blocks = shape.blocks + usize::from(shape.seal);
+                let normed = self.scratch.range(row, row)?;
+                ctx.depth_attention_mix(
+                    stream,
+                    MixCall {
+                        state: self.depth[plane].range(0, row * (blocks + 1))?,
+                        query: self.constants.range(row, row)?,
+                        out: raw,
+                        health: head(2)?,
+                    },
+                    MixShape {
+                        first_block: 0,
+                        blocks,
+                        width: h,
+                        eps: MIX_EPS,
+                    },
+                )?;
+                ctx.enqueue_row_weighted_norm(
+                    stream,
+                    [raw, self.constants.range(row * 2, row)?, normed, head(3)?],
+                    h,
+                    f.math.rms_norm_eps,
+                )?;
+                cuda.enqueue_resident_head(
+                    stream,
+                    normed,
+                    self.logits.device(&self.journal)?,
+                    f.math.final_logit_softcapping,
+                )?;
+                if let Some(vocab) = greedy {
+                    self.tail.pick(ctx, stream, &self.journal, vocab, params)?;
+                }
+                let mut receipts = self
+                    .slots
+                    .iter()
+                    .zip(&statuses)
+                    .map(|(s, &status)| Ok((status, s.receipt.device(&self.journal)?)))
+                    .chain(std::iter::once(Ok((
+                        self.chain.health.range(0, WORD)?,
+                        self.chain.receipt.device(&self.journal)?,
+                    ))))
+                    .chain(std::iter::once(Ok((
+                        params.range(OFFSET_STATUS, WORD)?,
+                        head(0)?,
+                    ))))
+                    .collect::<Result<Vec<_>, EngError>>()?;
+                if greedy.is_some() {
+                    receipts.push((self.tail.result_range()?, self.pick.device(&self.journal)?));
+                }
+                for pairs in receipts.chunks(MAX_WORD_ROWS) {
+                    ctx.copy_word_rows(stream, pairs)?;
+                }
+                Ok(())
             };
-            walk::visits(&Walk(&step), 1, f.position, |_, _| Ok(()))?;
-            let receipts = self
-                .slots
-                .iter()
-                .zip(&statuses)
-                .map(|(s, &status)| Ok((status, s.receipt.device(&self.journal)?)))
-                .chain(std::iter::once(Ok((
-                    self.chain.health.range(0, WORD)?,
-                    self.chain.receipt.device(&self.journal)?,
-                ))))
-                .collect::<Result<Vec<_>, EngError>>()?;
-            for pairs in receipts.chunks(MAX_WORD_ROWS) {
-                ctx.copy_word_rows(stream, pairs)?;
+            if Switch::ResidentTokenGraph.on() {
+                let mut calls = 0usize;
+                replay.run(ctx, stream, || {
+                    if calls > 0 {
+                        for s in &self.slots {
+                            cuda.set_resident_cursor(s.w.plan.visit, Some(f.position));
+                        }
+                    }
+                    calls += 1;
+                    enqueue_body()
+                })?;
+                if calls == 0 {
+                    for s in &self.slots {
+                        cuda.set_resident_cursor(s.w.plan.visit, None);
+                    }
+                }
+            } else {
+                enqueue_body()?;
             }
-            let last = self.slots.last().ok_or_else(|| bad("empty token chain"))?;
-            let plane = *self
-                .chain
-                .planes
-                .last()
-                .ok_or_else(|| bad("empty token chain"))?;
-            let shape = last.w.plan.shape;
-            let blocks = shape.blocks + usize::from(shape.seal);
-            let normed = self.scratch.range(row, row)?;
-            ctx.depth_attention_mix(
-                stream,
-                MixCall {
-                    state: self.depth[plane].range(0, row * (blocks + 1))?,
-                    query: self.constants.range(row, row)?,
-                    out: raw,
-                    health: head(2)?,
-                },
-                MixShape {
-                    first_block: 0,
-                    blocks,
-                    width: h,
-                    eps: MIX_EPS,
-                },
-            )?;
-            ctx.enqueue_row_weighted_norm(
-                stream,
-                [raw, self.constants.range(row * 2, row)?, normed, head(3)?],
-                h,
-                f.math.rms_norm_eps,
-            )?;
-            cuda.enqueue_resident_head(
-                stream,
-                normed,
-                self.logits.device(&self.journal)?,
-                f.math.final_logit_softcapping,
-            )?;
+            let (read_start, read_len) = if greedy.is_some() {
+                (self.health.start, self.journal.bytes() - self.health.start)
+            } else {
+                (0, self.journal.bytes())
+            };
             ctx.copy_to_pinned(
                 stream,
-                self.journal.range(0, self.journal.bytes())?,
+                self.journal.range(read_start, read_len)?,
                 &mut self.pinned,
-                0,
+                read_start,
             )
         })();
+        if greedy.is_some() {
+            self.tail_replay = replay;
+        } else {
+            self.replay = replay;
+        }
         self.pinned.synchronize_after_enqueue(stream, queued)?;
         let check = |span: Region| -> Result<(), EngError> {
             if span.read(&self.pinned)?.iter().any(|x| x.to_bits() != 0) {
@@ -604,11 +711,19 @@ impl TokenWorkspace {
                 bytes: s.status_bytes,
             })?;
         }
+        if greedy.is_some() {
+            let mut pair = [0u8; RESULT_PAIR_BYTES];
+            self.pinned.read(self.pick.start, &mut pair)?;
+            let picked = ResultPair::from_bytes(pair).into_token()?;
+            let id = u32::try_from(picked)
+                .map_err(|_| bad("resident token pick produced negative id"))?;
+            return Ok(StepOut::Token(id));
+        }
         let logits = self.logits.read(&self.pinned)?;
         if logits.iter().any(|v| !v.is_finite()) {
             return Err(bad("resident head produced nonfinite logits"));
         }
-        Ok(logits)
+        Ok(StepOut::Logits(logits))
     }
 
     /// Makes the device the owner of the committed rows. Call only after `run` returned its

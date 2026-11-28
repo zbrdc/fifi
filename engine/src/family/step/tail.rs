@@ -210,6 +210,11 @@ impl Tail {
         )
     }
 
+    /// The 8-byte result pair written by [`Self::pick`], for callers that coalesce readback.
+    pub(crate) fn result_range(&self) -> Result<DeviceRange<'_>, EngError> {
+        self.result.range(0, RESULT_PAIR_BYTES)
+    }
+
     /// Waits for the step and returns the id it picked; a flagged step is an error.
     pub(crate) fn picked(&self, stream: &DeviceStream) -> Result<u32, EngError> {
         let mut pair = [0u8; RESULT_PAIR_BYTES];

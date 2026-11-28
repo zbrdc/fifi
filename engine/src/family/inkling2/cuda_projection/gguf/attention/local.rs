@@ -567,6 +567,18 @@ impl ResidentAttention {
         state.next_position[slot] = Some(position + 1);
     }
 
+    /// Sets or clears a slot's ring cursor around captured graph replay or refusal retry.
+    pub(in crate::family::inkling2) fn set_resident_cursor(
+        &self,
+        slot: usize,
+        position: Option<usize>,
+    ) {
+        if position.is_none() {
+            self.invalidate_local_aux(slot);
+        }
+        self.state.borrow_mut().next_position[slot] = position;
+    }
+
     /// Launch-only form of `step_local` for rows that stay on the device. `dense` queues
     /// the controller and projection GEMVs into four scratch rows and the caller's log;
     /// the prep then shifts the caller's K/V histories through the aux scratch, the

@@ -68,6 +68,7 @@ crate::family::switch_table::switch_table! {
         ResidentPrefill = "FIFI_INKLING_CUDA_RESIDENT_PREFILL", true;
         ResidentPrefillMlp = "FIFI_INKLING_CUDA_RESIDENT_PREFILL_MLP", true;
         ResidentToken = "FIFI_INKLING_CUDA_RESIDENT_TOKEN", true;
+        ResidentTokenGraph = "FIFI_INKLING_CUDA_RESIDENT_TOKEN_GRAPH", true;
         ResidentVisit = "FIFI_INKLING_CUDA_RESIDENT_VISIT", true;
         StagePrefillControllers = "FIFI_INKLING_CUDA_STAGE_PREFILL_CONTROLLERS", true;
         StreamExperts = "FIFI_INKLING_CUDA_STREAM_EXPERTS", true;

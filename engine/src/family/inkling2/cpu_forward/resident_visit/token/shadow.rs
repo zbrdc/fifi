@@ -28,15 +28,50 @@ impl CpuForward {
             Err(e) => Err(e),
         }
     }
+    pub(in crate::family::inkling2) fn greedy_resident_token(
+        &mut self,
+        id: u32,
+        vocab: usize,
+    ) -> Result<Option<u32>, EngError> {
+        if self.failed {
+            return Err(bad(
+                "a previous CPU forward failed and invalidated the sequence state",
+            ));
+        }
+        if self.position >= self.context || u64::from(id) >= self.spec.unpadded_vocab_size {
+            return Err(bad("token or sequence is outside the Inkling text limits"));
+        }
+        if vocab == 0 || vocab > self.spec.unpadded_vocab_size as usize {
+            return Ok(None);
+        }
+        if !self.admit_resident_token()? {
+            return Ok(None);
+        }
+        self.commit_resident_with(|ws, f, cuda, states| ws.run_greedy(f, cuda, states, id, vocab))
+            .map(Some)
+    }
+
     pub(in crate::family::inkling2::cpu_forward) fn commit_resident_token(
         &mut self,
         id: u32,
     ) -> Result<Vec<f32>, EngError> {
+        self.commit_resident_with(|ws, f, cuda, states| ws.run(f, cuda, states, id))
+    }
+
+    fn commit_resident_with<T>(
+        &mut self,
+        run: impl FnOnce(
+            &mut TokenWorkspace,
+            &CpuForward,
+            &GgufCuda,
+            &[VisitState],
+        ) -> Result<T, EngError>,
+    ) -> Result<T, EngError> {
         self.window = None;
         self.failed = true;
         let mut states = std::mem::take(&mut self.state);
         let mut ws = self.resident_token.take().expect("admitted resident token");
-        let outcome: Result<Vec<f32>, EngError> = (|| {
+        let outcome: Result<T, EngError> = (|| {
             let _span = self.phase_span(Work::ResidentVisit);
             let Weights::Gguf(w) = &self.weights else {
                 unreachable!("admitted GGUF token")
@@ -46,15 +81,15 @@ impl CpuForward {
                 .weights
                 .cuda_projection()
                 .and_then(|p| p.begin_token().map(|start| (p, start)));
-            let logits = ws.run(self, cuda, &states, id)?;
+            let result = run(&mut ws, self, cuda, &states)?;
             ws.commit(self, cuda, &mut states);
             if let Some((p, start)) = profile {
                 p.end_token(start, self.position, true);
             }
-            Ok(logits)
+            Ok(result)
         })();
         self.resident_token = Some(ws);
-        let logits = outcome.inspect_err(|_| self.invalidate_device_attention())?;
+        let result = outcome.inspect_err(|_| self.invalidate_device_attention())?;
         self.state = states;
         self.position += 1;
         self.failed = false;
@@ -65,7 +100,7 @@ impl CpuForward {
                 self.visits.len()
             )
         });
-        Ok(logits)
+        Ok(result)
     }
 }
 

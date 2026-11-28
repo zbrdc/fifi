@@ -151,6 +151,16 @@ impl GgufCuda {
             .publish_resident_cursor(visit.state_slot, position);
     }
 
+    pub(in crate::family::inkling2) fn set_resident_cursor(
+        &self,
+        visit: LayerVisit,
+        position: Option<usize>,
+    ) {
+        if let Some(attention) = &self.resident_attention {
+            attention.set_resident_cursor(visit.state_slot, position);
+        }
+    }
+
     pub(in crate::family::inkling2) fn resident_local_decode_widths(
         &self,
         visit: LayerVisit,

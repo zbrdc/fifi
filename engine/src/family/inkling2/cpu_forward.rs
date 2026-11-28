@@ -121,6 +121,9 @@ impl TextMath {
 pub(super) struct CpuForward {
     pub(super) spec: TextSpec,
     pub(super) math: TextMath,
+    // Drop resident_token (and its captured CUDA graphs) before weights frees device buffers.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    resident_token: Option<resident_visit::TokenWorkspace>,
     pub(super) weights: Weights,
     pub(super) context: usize,
     pub(super) phase_profile: Option<Box<PhaseProfile>>,
@@ -141,8 +144,6 @@ pub(super) struct CpuForward {
     grouped_draft_prefill: bool,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     resident_visit: std::cell::RefCell<Option<resident_visit::Workspace>>,
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    resident_token: Option<resident_visit::TokenWorkspace>,
     #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
     resident_pair: [std::cell::RefCell<Option<resident_visit::Pair>>; 2],
 }

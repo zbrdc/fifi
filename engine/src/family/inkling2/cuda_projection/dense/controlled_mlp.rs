@@ -280,7 +280,7 @@ impl DenseStep {
         // reads them next to the caller's input, message and gamma rows where they live.
         let [gain, forget] = [3, 4].map(|i| work.norm.slice(i * row, row));
         let [gain, forget] = [gain?, forget?];
-        context.copy_device(stream, rows.bias, work.bias)?;
+        context.copy_device_pinned(stream, rows.bias, work.bias)?;
         context.dense_gemv_group(stream, &work.calls)?;
         context.inkling_controller_norm_rows(
             stream,

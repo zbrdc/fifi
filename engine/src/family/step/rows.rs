@@ -934,7 +934,7 @@ impl Device for Cuda {
         src: DeviceRange<'_>,
         dst: DeviceRange<'_>,
     ) -> Result<(), EngError> {
-        ctx.copy_device(stream, src, dst)
+        ctx.copy_device_pinned(stream, src, dst)
     }
 
     fn depth_mix_states(
