@@ -5,22 +5,11 @@
 
 use super::attend::Cache;
 use super::delta::{Delta, DeltaState};
+pub(crate) use super::layout::Slots;
+use super::layout::StepStateLayout;
 use super::scratch::Alloc;
 use crate::EngError;
 use crate::kernels::cuda::{DeviceBuffer, DeviceStream};
-
-/// How much the visits of a model carry.
-#[derive(Clone, Copy)]
-pub(crate) struct Slots {
-    /// Delta-rule slots, and the floats of one ring and of one record.
-    pub(crate) delta: usize,
-    pub(crate) ring: usize,
-    pub(crate) record: usize,
-    /// Attention slots, the bytes of one plane and the rows it holds.
-    pub(crate) attend: usize,
-    pub(crate) plane: usize,
-    pub(crate) rows: usize,
-}
 
 pub(crate) struct State<B = DeviceBuffer> {
     slots: Slots,
@@ -49,6 +38,20 @@ impl<B> State<B> {
             keys: planes()?,
             values: planes()?,
         })
+    }
+
+    /// Allocates the zeroed state described by a validated [`StepStateLayout`].
+    /// Verifies layout invariants before allocating so planners and state buffers cannot drift.
+    #[allow(
+        dead_code,
+        reason = "shared layout constructor for families adopting StepStateLayout"
+    )]
+    pub(crate) fn from_layout<A: Alloc<Buf = B>>(
+        a: &A,
+        layout: &StepStateLayout,
+    ) -> Result<Self, EngError> {
+        layout.verify_layout()?;
+        Self::new(a, layout.to_slots()?)
     }
 }
 
@@ -111,5 +114,39 @@ impl State {
     pub(crate) fn reset(&self, stream: &DeviceStream) -> Result<(), EngError> {
         self.buffers()
             .try_for_each(|buffer| buffer.zero_at(stream, 0, buffer.bytes()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::family::kv_format::{KvFormat, KvRowShape};
+    use crate::family::step::layout::KV_INT8_G32;
+    use crate::family::step::scratch::Count;
+
+    #[test]
+    fn from_layout_matches_new_and_layout_byte_totals() {
+        let shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        for format in [KvFormat::F16, KV_INT8_G32] {
+            let layout = StepStateLayout::builder(1_024)
+                .recurrent(8, 3 * 512, 16 * 64 * 64)
+                .attention_uniform(4, format, shape, None)
+                .finalize()
+                .unwrap();
+            let from_layout_count = Count::default();
+            let _ = State::from_layout(&from_layout_count, &layout).unwrap();
+
+            let slots = layout.to_slots().unwrap();
+            let from_slots_count = Count::default();
+            let _ = State::new(&from_slots_count, slots).unwrap();
+
+            assert_eq!(from_layout_count.total(), from_slots_count.total());
+            let expected = layout.recurrent_exact_bytes() as u64
+                + 2 * (slots.attend as u64) * (slots.plane as u64);
+            assert_eq!(from_layout_count.total(), expected);
+        }
     }
 }

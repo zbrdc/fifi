@@ -36,7 +36,7 @@ pub(crate) enum KvFormat {
 
 /// One K/V plane's row shape (per layer, per position). No `planes` field: mixed-plane
 /// formats exist, so bytes are computed per plane and the caller doubles for K+V.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KvRowShape {
     pub heads_kv: u64,
     pub head_dim: u64,

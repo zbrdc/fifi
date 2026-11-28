@@ -1,0 +1,1842 @@
+//! Shared state layout descriptors, checkpoint interval planning, content checksums and disk
+//! slab layouts for models running on `family::step`.
+//!
+//! Pure host arithmetic with no device types: both host builds and CUDA builds validate the same
+//! byte offsets, 32-bit index bounds, sliding-window ring capacities, recurrent checkpoint cadence
+//! and disk-tier object spans.
+
+use sha2::{Digest, Sha256};
+
+use crate::EngError;
+use crate::family::kv_disk::{ObjectRole, Run, SlabLayout};
+use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::session::Kept;
+
+/// Default byte alignment for slab regions (matches CUDA device allocation alignment).
+pub(crate) const STATE_ALIGN: usize = 256;
+
+/// Packed 8-bit KV storage with one 2-byte fp16 scale per 32-element group.
+pub(crate) const KV_INT8_G32: KvFormat = KvFormat::Int8 {
+    group: 32,
+    scale_bytes: 2,
+};
+
+/// Sentinel byte written into destination buffers before a poison-fill round-trip check so any
+/// unwritten or stale byte causes checksum and equality verification to fail.
+pub(crate) const POISON_BYTE: u8 = 0xA5;
+
+/// Fixed-state object role name used when exporting recurrent buffers into [`SlabLayout`].
+pub(crate) const FIXED_STATE_KIND: &str = "step-delta";
+
+const CHECKSUM_DOMAIN: &[u8] = b"fifi-step-state-checksum-v1\0";
+const F32_BYTES: usize = size_of::<f32>();
+
+/// How much the visits of a model carry in uniform `State` buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Slots {
+    /// Delta-rule slots, and the floats of one ring and of one record.
+    pub(crate) delta: usize,
+    pub(crate) ring: usize,
+    pub(crate) record: usize,
+    /// Attention slots, the bytes of one plane and the rows it holds.
+    pub(crate) attend: usize,
+    pub(crate) plane: usize,
+    pub(crate) rows: usize,
+}
+
+impl Slots {
+    /// Derives uniform [`Slots`] directly from a validated [`StepStateLayout`].
+    pub(crate) fn from_layout(layout: &StepStateLayout) -> Result<Self, EngError> {
+        layout.to_slots()
+    }
+}
+
+fn mem_overflow(what: &str) -> EngError {
+    EngError::MemoryPlan(format!("step state layout: {what} overflows"))
+}
+
+fn checked_mul(a: usize, b: usize, what: &str) -> Result<usize, EngError> {
+    a.checked_mul(b).ok_or_else(|| mem_overflow(what))
+}
+
+fn checked_add(a: usize, b: usize, what: &str) -> Result<usize, EngError> {
+    a.checked_add(b).ok_or_else(|| mem_overflow(what))
+}
+
+/// Rounds `value` up to the next multiple of `align` (which must be a nonzero power of two).
+pub(crate) fn align_up(value: usize, align: usize) -> Result<usize, EngError> {
+    if align == 0 || !align.is_power_of_two() {
+        return Err(EngError::BadRequest(format!(
+            "step state layout: alignment {align} must be a nonzero power of two"
+        )));
+    }
+    value
+        .checked_next_multiple_of(align)
+        .ok_or_else(|| mem_overflow("aligned offset"))
+}
+
+/// Verifies that `slots * rows * stride` neither overflows `usize` nor exceeds `i32::MAX`,
+/// guarding 32-bit signed offset arithmetic in device kernels.
+pub(crate) fn check_i32_index_product(
+    slots: usize,
+    rows: usize,
+    stride: usize,
+    what: &str,
+) -> Result<usize, EngError> {
+    let product = checked_mul(checked_mul(slots, rows, what)?, stride, what)?;
+    if product > i32::MAX as usize {
+        return Err(EngError::MemoryPlan(format!(
+            "step state layout: {what} index product ({slots} * {rows} * {stride} = {product}) exceeds i32::MAX ({})",
+            i32::MAX
+        )));
+    }
+    Ok(product)
+}
+
+/// One byte-aligned region inside a unified state slab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ByteSpan {
+    /// Start offset in bytes from the beginning of the slab.
+    pub(crate) offset: usize,
+    /// Exact payload length in bytes.
+    pub(crate) bytes: usize,
+    /// Alignment-rounded footprint in bytes (`aligned_bytes >= bytes`).
+    pub(crate) aligned_bytes: usize,
+}
+
+impl ByteSpan {
+    fn new(offset: usize, bytes: usize, align: usize) -> Result<Self, EngError> {
+        let aligned_bytes = align_up(bytes, align)?;
+        // Verify end offsets do not overflow.
+        let _ = checked_add(offset, aligned_bytes, "region end")?;
+        Ok(Self {
+            offset,
+            bytes,
+            aligned_bytes,
+        })
+    }
+
+    /// End offset of the alignment-rounded region.
+    pub(crate) fn aligned_end(self) -> Result<usize, EngError> {
+        checked_add(self.offset, self.aligned_bytes, "region aligned end")
+    }
+}
+
+/// Sliding-window ring bounds for an attention visit.
+///
+/// A ring plane must hold at least `window + slack` rows so a query can read its full
+/// `window` while a chunk or backtrack window of `slack` rows is written into the ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlidingWindow {
+    /// Attention window length in tokens (must be nonzero).
+    pub(crate) window: usize,
+    /// Backtrack or in-flight write slack in rows.
+    pub(crate) slack: usize,
+    /// Allocated ring capacity in rows (must satisfy `ring_capacity >= window + slack`).
+    pub(crate) ring_capacity: usize,
+}
+
+impl SlidingWindow {
+    /// Constructs and validates sliding-window ring bounds.
+    pub(crate) fn new(window: usize, slack: usize, ring_capacity: usize) -> Result<Self, EngError> {
+        let spec = Self {
+            window,
+            slack,
+            ring_capacity,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Minimum ring capacity required (`window + slack`).
+    pub(crate) fn min_ring_capacity(self) -> Result<usize, EngError> {
+        checked_add(self.window, self.slack, "sliding window plus slack")
+    }
+
+    /// Validates that `window > 0` and `ring_capacity >= window + slack`.
+    pub(crate) fn validate(self) -> Result<(), EngError> {
+        if self.window == 0 {
+            return Err(EngError::BadRequest(
+                "step state layout: sliding window must be at least 1".to_owned(),
+            ));
+        }
+        let required = self.min_ring_capacity()?;
+        if self.ring_capacity < required {
+            return Err(EngError::BadRequest(format!(
+                "step state layout: sliding ring capacity {} is below window {} + slack {} ({required})",
+                self.ring_capacity, self.window, self.slack
+            )));
+        }
+        Ok(())
+    }
+
+    /// Contiguous `(start_cell, row_count)` runs covering the kept positions at `committed_rows`
+    /// in logical position order (0, 1, or 2 runs depending on wrap-around).
+    pub(crate) fn cell_runs(self, committed_rows: usize) -> Vec<(usize, usize)> {
+        let kept_start = committed_rows.saturating_sub(self.window);
+        let kept_len = committed_rows - kept_start;
+        if kept_len == 0 {
+            return Vec::new();
+        }
+        let first_cell = kept_start % self.ring_capacity;
+        let head_rows = kept_len.min(self.ring_capacity - first_cell);
+        let mut runs = vec![(first_cell, head_rows)];
+        if head_rows < kept_len {
+            runs.push((0, kept_len - head_rows));
+        }
+        runs
+    }
+}
+
+/// Non-pageable recurrent state geometry (delta-rule convolution rings and state records).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecurrentSpec {
+    /// Number of delta-rule slots (0 for pure-attention models).
+    pub(crate) slots: usize,
+    /// Number of f32 elements per convolution ring.
+    pub(crate) ring_floats: usize,
+    /// Number of f32 elements per recurrent matrix record.
+    pub(crate) record_floats: usize,
+}
+
+/// Resolved byte layout of the non-pageable recurrent state slab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecurrentLayout {
+    pub(crate) slots: usize,
+    pub(crate) ring_floats: usize,
+    pub(crate) record_floats: usize,
+    pub(crate) ring_slot_bytes: usize,
+    pub(crate) record_slot_bytes: usize,
+    /// Contiguous rings region inside the unified slab.
+    pub(crate) rings: ByteSpan,
+    /// Contiguous records region inside the unified slab.
+    pub(crate) records: ByteSpan,
+    /// Exact payload bytes across rings and records (`rings.bytes + records.bytes`).
+    pub(crate) total_bytes: usize,
+    /// Alignment-rounded footprint of the recurrent slab.
+    pub(crate) aligned_total_bytes: usize,
+}
+
+impl RecurrentLayout {
+    fn empty() -> Self {
+        let zero = ByteSpan {
+            offset: 0,
+            bytes: 0,
+            aligned_bytes: 0,
+        };
+        Self {
+            slots: 0,
+            ring_floats: 0,
+            record_floats: 0,
+            ring_slot_bytes: 0,
+            record_slot_bytes: 0,
+            rings: zero,
+            records: zero,
+            total_bytes: 0,
+            aligned_total_bytes: 0,
+        }
+    }
+
+    /// Byte offset of `slot` within the contiguous rings buffer.
+    pub(crate) fn ring_slot_offset(&self, slot: usize) -> Result<usize, EngError> {
+        if slot >= self.slots {
+            return Err(EngError::BadRequest(format!(
+                "step state layout: recurrent slot {slot} is outside {} slots",
+                self.slots
+            )));
+        }
+        checked_mul(slot, self.ring_slot_bytes, "ring slot offset")
+    }
+
+    /// Byte offset of `slot` within the contiguous records buffer.
+    pub(crate) fn record_slot_offset(&self, slot: usize) -> Result<usize, EngError> {
+        if slot >= self.slots {
+            return Err(EngError::BadRequest(format!(
+                "step state layout: recurrent slot {slot} is outside {} slots",
+                self.slots
+            )));
+        }
+        checked_mul(slot, self.record_slot_bytes, "record slot offset")
+    }
+
+    /// Byte offset of `slot`'s ring inside the unified state slab.
+    pub(crate) fn slab_ring_slot_offset(&self, slot: usize) -> Result<usize, EngError> {
+        checked_add(
+            self.rings.offset,
+            self.ring_slot_offset(slot)?,
+            "slab ring slot offset",
+        )
+    }
+
+    /// Byte offset of `slot`'s record inside the unified state slab.
+    pub(crate) fn slab_record_slot_offset(&self, slot: usize) -> Result<usize, EngError> {
+        checked_add(
+            self.records.offset,
+            self.record_slot_offset(slot)?,
+            "slab record slot offset",
+        )
+    }
+}
+
+/// Geometry of one attention visit's KV planes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttentionSpec {
+    pub(crate) format: KvFormat,
+    pub(crate) row_shape: KvRowShape,
+    pub(crate) sliding: Option<SlidingWindow>,
+}
+
+/// Resolved byte layout of one attention visit's K and V planes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttentionVisitLayout {
+    pub(crate) format: KvFormat,
+    pub(crate) row_shape: KvRowShape,
+    pub(crate) sliding: Option<SlidingWindow>,
+    /// Physical rows allocated in each plane (`ring_capacity` for sliding visits, else `rows`).
+    pub(crate) physical_rows: usize,
+    pub(crate) payload_bytes_per_row: usize,
+    pub(crate) scale_bytes_per_row: usize,
+    pub(crate) plane_bytes_per_row: usize,
+    /// Offset of the scale sub-region inside a single K or V plane buffer.
+    pub(crate) plane_scales_offset: usize,
+    /// Byte size of one standalone K or V plane buffer (used by [`Slots::plane`]).
+    pub(crate) plane_bytes: usize,
+    /// Regions inside the unified state slab.
+    pub(crate) k_codes: ByteSpan,
+    pub(crate) k_scales: ByteSpan,
+    pub(crate) v_codes: ByteSpan,
+    pub(crate) v_scales: ByteSpan,
+    /// Exact payload bytes across K and V (`2 * physical_rows * plane_bytes_per_row`).
+    pub(crate) exact_layer_bytes: usize,
+    /// Alignment-rounded footprint of K and V in the unified slab.
+    pub(crate) slab_layer_bytes: usize,
+}
+
+impl AttentionVisitLayout {
+    /// Whether this visit stores quantized scale planes alongside code planes.
+    pub(crate) fn has_scales(&self) -> bool {
+        self.scale_bytes_per_row > 0
+    }
+
+    /// Logical-order `(start_cell, row_count)` runs for `committed_rows`.
+    fn cell_runs(&self, committed_rows: usize) -> Vec<(usize, usize)> {
+        match self.sliding {
+            Some(sliding) => sliding.cell_runs(committed_rows),
+            None => {
+                if committed_rows == 0 {
+                    Vec::new()
+                } else {
+                    vec![(0, committed_rows)]
+                }
+            }
+        }
+    }
+
+    /// Slab [`Run`]s for one attention visit at `committed_rows` positions, in export order
+    /// (`K codes`, `K scales`, `V codes`, `V scales`).
+    ///
+    /// Float formats store position-major `[position][kv_head][head_dim]`; 8-bit quantized formats
+    /// store head-major `[kv_head][cell][head_dim]` codes and `[kv_head][cell][groups]` scales.
+    /// In both cases the concatenated object byte length is independent of total capacity.
+    fn slab_runs(&self, committed_rows: usize) -> Result<Vec<Run>, EngError> {
+        let cell_runs = self.cell_runs(committed_rows);
+        if cell_runs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut runs = Vec::new();
+        match self.format {
+            KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32 => {
+                for base in [self.k_codes.offset, self.v_codes.offset] {
+                    for &(start_cell, row_count) in &cell_runs {
+                        let byte_off =
+                            checked_mul(start_cell, self.payload_bytes_per_row, "kv run offset")?;
+                        let bytes =
+                            checked_mul(row_count, self.payload_bytes_per_row, "kv run bytes")?;
+                        if bytes > 0 {
+                            runs.push(Run {
+                                slab: checked_add(base, byte_off, "kv slab run")?,
+                                bytes,
+                            });
+                        }
+                    }
+                }
+            }
+            KvFormat::Int8 { .. } | KvFormat::Affine8 { .. } => {
+                let heads_kv = usize::try_from(self.row_shape.heads_kv)
+                    .map_err(|_| mem_overflow("kv heads"))?;
+                let head_dim = usize::try_from(self.row_shape.head_dim)
+                    .map_err(|_| mem_overflow("head dim"))?;
+                let scale_per_head_row =
+                    self.scale_bytes_per_row.checked_div(heads_kv).unwrap_or(0);
+                let head_code_stride =
+                    checked_mul(self.physical_rows, head_dim, "head code stride")?;
+                let head_scale_stride =
+                    checked_mul(self.physical_rows, scale_per_head_row, "head scale stride")?;
+                for (codes_base, scales_base) in [
+                    (self.k_codes.offset, self.k_scales.offset),
+                    (self.v_codes.offset, self.v_scales.offset),
+                ] {
+                    for head in 0..heads_kv {
+                        let head_base = checked_add(
+                            codes_base,
+                            checked_mul(head, head_code_stride, "head code base")?,
+                            "head code slab base",
+                        )?;
+                        for &(start_cell, row_count) in &cell_runs {
+                            let off = checked_mul(start_cell, head_dim, "code cell offset")?;
+                            let bytes = checked_mul(row_count, head_dim, "code run bytes")?;
+                            if bytes > 0 {
+                                runs.push(Run {
+                                    slab: checked_add(head_base, off, "code slab run")?,
+                                    bytes,
+                                });
+                            }
+                        }
+                    }
+                    if scale_per_head_row > 0 {
+                        for head in 0..heads_kv {
+                            let head_base = checked_add(
+                                scales_base,
+                                checked_mul(head, head_scale_stride, "head scale base")?,
+                                "head scale slab base",
+                            )?;
+                            for &(start_cell, row_count) in &cell_runs {
+                                let off = checked_mul(
+                                    start_cell,
+                                    scale_per_head_row,
+                                    "scale cell offset",
+                                )?;
+                                let bytes =
+                                    checked_mul(row_count, scale_per_head_row, "scale run bytes")?;
+                                if bytes > 0 {
+                                    runs.push(Run {
+                                        slab: checked_add(head_base, off, "scale slab run")?,
+                                        bytes,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(runs)
+    }
+}
+
+/// Builder for a validated [`StepStateLayout`].
+#[derive(Debug, Clone)]
+pub(crate) struct StepStateLayoutBuilder {
+    rows: usize,
+    batch_slots: usize,
+    align: usize,
+    recurrent: Option<RecurrentSpec>,
+    attention: Vec<AttentionSpec>,
+}
+
+impl StepStateLayoutBuilder {
+    /// Sets the slab region byte alignment (defaults to [`STATE_ALIGN`]).
+    pub(crate) fn align(mut self, align: usize) -> Self {
+        self.align = align;
+        self
+    }
+
+    /// Sets the batch slot multiplier guarded by 32-bit index-product checks (defaults to 1).
+    pub(crate) fn batch_slots(mut self, batch_slots: usize) -> Self {
+        self.batch_slots = batch_slots;
+        self
+    }
+
+    /// Declares non-pageable recurrent state slabs (delta-rule conv rings and records).
+    pub(crate) fn recurrent(
+        mut self,
+        slots: usize,
+        ring_floats: usize,
+        record_floats: usize,
+    ) -> Self {
+        self.recurrent = Some(RecurrentSpec {
+            slots,
+            ring_floats,
+            record_floats,
+        });
+        self
+    }
+
+    /// Appends `count` attention visits sharing one format, head geometry and sliding policy.
+    pub(crate) fn attention_uniform(
+        mut self,
+        count: usize,
+        format: KvFormat,
+        row_shape: KvRowShape,
+        sliding: Option<SlidingWindow>,
+    ) -> Self {
+        self.attention.reserve(count);
+        for _ in 0..count {
+            self.attention.push(AttentionSpec {
+                format,
+                row_shape,
+                sliding,
+            });
+        }
+        self
+    }
+
+    /// Appends one attention visit specification.
+    pub(crate) fn push_attention(mut self, spec: AttentionSpec) -> Self {
+        self.attention.push(spec);
+        self
+    }
+
+    /// Validates geometry, 32-bit index bounds and sliding-window slack, accumulates slab offsets,
+    /// and verifies accumulated offsets against independently precomputed totals.
+    pub(crate) fn finalize(self) -> Result<StepStateLayout, EngError> {
+        if self.align == 0 || !self.align.is_power_of_two() {
+            return Err(EngError::BadRequest(format!(
+                "step state layout: alignment {} must be a nonzero power of two",
+                self.align
+            )));
+        }
+        if self.batch_slots == 0 {
+            return Err(EngError::BadRequest(
+                "step state layout: batch_slots must be at least 1".to_owned(),
+            ));
+        }
+
+        // Pass 1: accumulate region offsets through a single slab cursor.
+        let mut cursor = 0usize;
+        let recurrent = match self.recurrent {
+            Some(spec) if spec.slots > 0 => {
+                let ring_slot_bytes = checked_mul(spec.ring_floats, F32_BYTES, "ring slot bytes")?;
+                let record_slot_bytes =
+                    checked_mul(spec.record_floats, F32_BYTES, "record slot bytes")?;
+                // Guard 32-bit CUDA indexing across batch_slots * delta_slots * per_slot_bytes.
+                let _ = check_i32_index_product(
+                    self.batch_slots,
+                    spec.slots,
+                    spec.ring_floats,
+                    "recurrent ring elements",
+                )?;
+                let _ = check_i32_index_product(
+                    self.batch_slots,
+                    spec.slots,
+                    ring_slot_bytes,
+                    "recurrent ring bytes",
+                )?;
+                let _ = check_i32_index_product(
+                    self.batch_slots,
+                    spec.slots,
+                    spec.record_floats,
+                    "recurrent record elements",
+                )?;
+                let _ = check_i32_index_product(
+                    self.batch_slots,
+                    spec.slots,
+                    record_slot_bytes,
+                    "recurrent record bytes",
+                )?;
+                let rings_bytes = checked_mul(spec.slots, ring_slot_bytes, "rings total bytes")?;
+                let records_bytes =
+                    checked_mul(spec.slots, record_slot_bytes, "records total bytes")?;
+                let rings = ByteSpan::new(cursor, rings_bytes, self.align)?;
+                cursor = rings.aligned_end()?;
+                let records = ByteSpan::new(cursor, records_bytes, self.align)?;
+                cursor = records.aligned_end()?;
+                let total_bytes = checked_add(rings_bytes, records_bytes, "recurrent exact bytes")?;
+                let aligned_total_bytes = checked_add(
+                    rings.aligned_bytes,
+                    records.aligned_bytes,
+                    "recurrent aligned bytes",
+                )?;
+                RecurrentLayout {
+                    slots: spec.slots,
+                    ring_floats: spec.ring_floats,
+                    record_floats: spec.record_floats,
+                    ring_slot_bytes,
+                    record_slot_bytes,
+                    rings,
+                    records,
+                    total_bytes,
+                    aligned_total_bytes,
+                }
+            }
+            _ => RecurrentLayout::empty(),
+        };
+        let accumulated_recurrent_slab = cursor;
+
+        let mut attention = Vec::with_capacity(self.attention.len());
+        let mut accumulated_kv_exact = 0usize;
+        let mut accumulated_kv_slab = 0usize;
+
+        for spec in &self.attention {
+            if let Some(sliding) = spec.sliding {
+                sliding.validate()?;
+            }
+            let physical_rows = spec.sliding.map_or(self.rows, |s| s.ring_capacity);
+            let heads_kv = usize::try_from(spec.row_shape.heads_kv)
+                .map_err(|_| mem_overflow("attention kv heads"))?;
+            let head_dim = usize::try_from(spec.row_shape.head_dim)
+                .map_err(|_| mem_overflow("attention head dim"))?;
+            if heads_kv == 0 || head_dim == 0 {
+                return Err(EngError::BadRequest(
+                    "step state layout: attention kv heads and head_dim must be nonzero".to_owned(),
+                ));
+            }
+            let row_elements = checked_mul(heads_kv, head_dim, "attention row elements")?;
+            let payload_bytes_per_row = usize::try_from(spec.format.payload_bytes(spec.row_shape)?)
+                .map_err(|_| mem_overflow("kv payload bytes per row"))?;
+            let scale_bytes_per_row = usize::try_from(spec.format.scale_bytes(spec.row_shape)?)
+                .map_err(|_| mem_overflow("kv scale bytes per row"))?;
+            let plane_bytes_per_row =
+                usize::try_from(spec.format.plane_position_bytes(spec.row_shape)?)
+                    .map_err(|_| mem_overflow("kv plane bytes per row"))?;
+
+            // Guard 32-bit CUDA offset products: slot * rows * stride for elements and bytes.
+            let _ = check_i32_index_product(
+                self.batch_slots,
+                physical_rows,
+                row_elements,
+                "kv plane elements",
+            )?;
+            let _ = check_i32_index_product(
+                self.batch_slots,
+                physical_rows,
+                payload_bytes_per_row,
+                "kv plane payload bytes",
+            )?;
+            if scale_bytes_per_row > 0 {
+                let _ = check_i32_index_product(
+                    self.batch_slots,
+                    physical_rows,
+                    scale_bytes_per_row,
+                    "kv plane scale bytes",
+                )?;
+            }
+
+            let plane_codes_bytes =
+                checked_mul(physical_rows, payload_bytes_per_row, "kv plane codes bytes")?;
+            let plane_scales_bytes =
+                checked_mul(physical_rows, scale_bytes_per_row, "kv plane scales bytes")?;
+
+            let k_codes = ByteSpan::new(cursor, plane_codes_bytes, self.align)?;
+            cursor = k_codes.aligned_end()?;
+            let k_scales = ByteSpan::new(cursor, plane_scales_bytes, self.align)?;
+            cursor = k_scales.aligned_end()?;
+            let v_codes = ByteSpan::new(cursor, plane_codes_bytes, self.align)?;
+            cursor = v_codes.aligned_end()?;
+            let v_scales = ByteSpan::new(cursor, plane_scales_bytes, self.align)?;
+            cursor = v_scales.aligned_end()?;
+
+            let (plane_scales_offset, plane_bytes) = if scale_bytes_per_row == 0 {
+                (plane_codes_bytes, plane_codes_bytes)
+            } else {
+                let plane_total = checked_add(
+                    k_codes.aligned_bytes,
+                    k_scales.aligned_bytes,
+                    "quantized kv plane bytes",
+                )?;
+                (k_codes.aligned_bytes, plane_total)
+            };
+            // Verify one standalone plane buffer also fits 32-bit CUDA byte indexing.
+            let _ = check_i32_index_product(
+                self.batch_slots,
+                1,
+                plane_bytes,
+                "kv standalone plane bytes",
+            )?;
+
+            let exact_layer_bytes = checked_mul(
+                checked_add(plane_codes_bytes, plane_scales_bytes, "plane exact bytes")?,
+                2,
+                "layer exact kv bytes",
+            )?;
+            let slab_layer_bytes = checked_add(
+                checked_add(
+                    k_codes.aligned_bytes,
+                    k_scales.aligned_bytes,
+                    "k slab bytes",
+                )?,
+                checked_add(
+                    v_codes.aligned_bytes,
+                    v_scales.aligned_bytes,
+                    "v slab bytes",
+                )?,
+                "layer slab bytes",
+            )?;
+            accumulated_kv_exact =
+                checked_add(accumulated_kv_exact, exact_layer_bytes, "total kv exact")?;
+            accumulated_kv_slab =
+                checked_add(accumulated_kv_slab, slab_layer_bytes, "total kv slab")?;
+
+            attention.push(AttentionVisitLayout {
+                format: spec.format,
+                row_shape: spec.row_shape,
+                sliding: spec.sliding,
+                physical_rows,
+                payload_bytes_per_row,
+                scale_bytes_per_row,
+                plane_bytes_per_row,
+                plane_scales_offset,
+                plane_bytes,
+                k_codes,
+                k_scales,
+                v_codes,
+                v_scales,
+                exact_layer_bytes,
+                slab_layer_bytes,
+            });
+        }
+
+        let layout = StepStateLayout {
+            rows: self.rows,
+            batch_slots: self.batch_slots,
+            align: self.align,
+            recurrent,
+            attention,
+            kv_exact_bytes: accumulated_kv_exact,
+            kv_slab_bytes: accumulated_kv_slab,
+            total_slab_bytes: cursor,
+        };
+
+        // Pass 2: independently recompute totals and fail closed on any drift.
+        if accumulated_recurrent_slab != layout.recurrent.aligned_total_bytes {
+            return Err(EngError::MemoryPlan(format!(
+                "step state layout: recurrent slab drift (cursor {accumulated_recurrent_slab} != aligned {})",
+                layout.recurrent.aligned_total_bytes
+            )));
+        }
+        layout.verify_layout()?;
+        Ok(layout)
+    }
+}
+
+/// Validated state geometry for a model running on `family::step`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StepStateLayout {
+    rows: usize,
+    batch_slots: usize,
+    align: usize,
+    recurrent: RecurrentLayout,
+    attention: Vec<AttentionVisitLayout>,
+    kv_exact_bytes: usize,
+    kv_slab_bytes: usize,
+    total_slab_bytes: usize,
+}
+
+impl StepStateLayout {
+    /// Begins building a layout with logical sequence capacity `rows`.
+    pub(crate) fn builder(rows: usize) -> StepStateLayoutBuilder {
+        StepStateLayoutBuilder {
+            rows,
+            batch_slots: 1,
+            align: STATE_ALIGN,
+            recurrent: None,
+            attention: Vec::new(),
+        }
+    }
+
+    /// Logical sequence capacity in rows.
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Slab region alignment in bytes.
+    pub(crate) fn align(&self) -> usize {
+        self.align
+    }
+
+    /// Guarded batch slot multiplier.
+    pub(crate) fn batch_slots(&self) -> usize {
+        self.batch_slots
+    }
+
+    /// Whether the model carries non-pageable recurrent state.
+    pub(crate) fn has_recurrent(&self) -> bool {
+        self.recurrent.slots > 0
+    }
+
+    /// Recurrent state slab descriptor.
+    pub(crate) fn recurrent(&self) -> &RecurrentLayout {
+        &self.recurrent
+    }
+
+    /// Per-visit attention KV plane descriptors.
+    pub(crate) fn attention(&self) -> &[AttentionVisitLayout] {
+        &self.attention
+    }
+
+    /// Exact recurrent payload bytes (rings + records, without alignment padding).
+    pub(crate) fn recurrent_exact_bytes(&self) -> usize {
+        self.recurrent.total_bytes
+    }
+
+    /// Alignment-rounded footprint of the recurrent slab.
+    pub(crate) fn recurrent_slab_bytes(&self) -> usize {
+        self.recurrent.aligned_total_bytes
+    }
+
+    /// Exact KV payload bytes across all attention visits (without alignment padding).
+    pub(crate) fn kv_exact_bytes(&self) -> usize {
+        self.kv_exact_bytes
+    }
+
+    /// Alignment-rounded footprint of all KV planes in the unified slab.
+    pub(crate) fn kv_slab_bytes(&self) -> usize {
+        self.kv_slab_bytes
+    }
+
+    /// Total alignment-rounded footprint of the unified state slab (recurrent + KV).
+    pub(crate) fn total_slab_bytes(&self) -> usize {
+        self.total_slab_bytes
+    }
+
+    /// Exact KV bytes per logical position across all attention visits.
+    pub(crate) fn kv_bytes_per_position(&self) -> Result<u64, EngError> {
+        let mut total = 0u64;
+        for visit in &self.attention {
+            let per_layer = visit.format.layer_position_bytes(visit.row_shape)?;
+            total = total
+                .checked_add(per_layer)
+                .ok_or_else(|| mem_overflow("kv bytes per position"))?;
+        }
+        Ok(total)
+    }
+
+    /// Minimum uncached prompt tail required by this layout: at least 1 token, or the widest
+    /// sliding visit's `window + slack`.
+    pub(crate) fn min_leave_tail(&self) -> usize {
+        let mut leave = 1usize;
+        for visit in &self.attention {
+            if let Some(sliding) = visit.sliding {
+                let need = sliding.window.saturating_add(sliding.slack);
+                leave = leave.max(need);
+            }
+        }
+        leave
+    }
+
+    /// Independently recomputes expected recurrent and KV totals from the stored specs and verifies
+    /// every region's offset, alignment, continuity and sum. Fails closed on any drift.
+    pub(crate) fn verify_layout(&self) -> Result<(), EngError> {
+        let mut cursor = 0usize;
+
+        // Independent recurrent precomputation.
+        let expected_ring_bytes = if self.recurrent.slots == 0 {
+            0
+        } else {
+            checked_mul(
+                self.recurrent.slots,
+                checked_mul(self.recurrent.ring_floats, F32_BYTES, "verify ring slot")?,
+                "verify rings total",
+            )?
+        };
+        let expected_record_bytes = if self.recurrent.slots == 0 {
+            0
+        } else {
+            checked_mul(
+                self.recurrent.slots,
+                checked_mul(
+                    self.recurrent.record_floats,
+                    F32_BYTES,
+                    "verify record slot",
+                )?,
+                "verify records total",
+            )?
+        };
+        let expected_rec_exact = checked_add(
+            expected_ring_bytes,
+            expected_record_bytes,
+            "verify recurrent exact",
+        )?;
+        let expected_ring_aligned = align_up(expected_ring_bytes, self.align)?;
+        let expected_record_aligned = align_up(expected_record_bytes, self.align)?;
+        let expected_rec_slab = checked_add(
+            expected_ring_aligned,
+            expected_record_aligned,
+            "verify recurrent slab",
+        )?;
+
+        if self.recurrent.rings.offset != cursor
+            || self.recurrent.rings.bytes != expected_ring_bytes
+            || self.recurrent.rings.aligned_bytes != expected_ring_aligned
+        {
+            return Err(EngError::MemoryPlan(
+                "step state layout: recurrent rings span drifted from expected bounds".to_owned(),
+            ));
+        }
+        cursor = self.recurrent.rings.aligned_end()?;
+        if self.recurrent.records.offset != cursor
+            || self.recurrent.records.bytes != expected_record_bytes
+            || self.recurrent.records.aligned_bytes != expected_record_aligned
+        {
+            return Err(EngError::MemoryPlan(
+                "step state layout: recurrent records span drifted from expected bounds".to_owned(),
+            ));
+        }
+        cursor = self.recurrent.records.aligned_end()?;
+        if self.recurrent.total_bytes != expected_rec_exact
+            || self.recurrent.aligned_total_bytes != expected_rec_slab
+            || cursor != expected_rec_slab
+        {
+            return Err(EngError::MemoryPlan(format!(
+                "step state layout: recurrent totals drifted (exact {} vs {}, slab {} vs {})",
+                self.recurrent.total_bytes,
+                expected_rec_exact,
+                self.recurrent.aligned_total_bytes,
+                expected_rec_slab
+            )));
+        }
+
+        // Independent KV precomputation across all visits.
+        let mut expected_kv_exact = 0usize;
+        let mut expected_kv_slab = 0usize;
+        for (idx, visit) in self.attention.iter().enumerate() {
+            if let Some(sliding) = visit.sliding {
+                sliding.validate()?;
+                if visit.physical_rows != sliding.ring_capacity {
+                    return Err(EngError::MemoryPlan(format!(
+                        "step state layout: sliding visit {idx} rows {} != ring capacity {}",
+                        visit.physical_rows, sliding.ring_capacity
+                    )));
+                }
+            } else if visit.physical_rows != self.rows {
+                return Err(EngError::MemoryPlan(format!(
+                    "step state layout: linear visit {idx} rows {} != layout rows {}",
+                    visit.physical_rows, self.rows
+                )));
+            }
+            let payload_row = usize::try_from(visit.format.payload_bytes(visit.row_shape)?)
+                .map_err(|_| mem_overflow("verify payload row"))?;
+            let scale_row = usize::try_from(visit.format.scale_bytes(visit.row_shape)?)
+                .map_err(|_| mem_overflow("verify scale row"))?;
+            let layer_row = usize::try_from(visit.format.layer_position_bytes(visit.row_shape)?)
+                .map_err(|_| mem_overflow("verify layer row"))?;
+            let codes = checked_mul(visit.physical_rows, payload_row, "verify codes")?;
+            let scales = checked_mul(visit.physical_rows, scale_row, "verify scales")?;
+            let codes_aligned = align_up(codes, self.align)?;
+            let scales_aligned = align_up(scales, self.align)?;
+            let layer_exact = checked_mul(visit.physical_rows, layer_row, "verify layer exact")?;
+            let layer_slab = checked_mul(
+                checked_add(codes_aligned, scales_aligned, "verify plane slab")?,
+                2,
+                "verify layer slab",
+            )?;
+
+            for (span, expected_bytes, expected_aligned, name) in [
+                (visit.k_codes, codes, codes_aligned, "k_codes"),
+                (visit.k_scales, scales, scales_aligned, "k_scales"),
+                (visit.v_codes, codes, codes_aligned, "v_codes"),
+                (visit.v_scales, scales, scales_aligned, "v_scales"),
+            ] {
+                if span.offset != cursor
+                    || span.bytes != expected_bytes
+                    || span.aligned_bytes != expected_aligned
+                {
+                    return Err(EngError::MemoryPlan(format!(
+                        "step state layout: visit {idx} {name} drifted (offset {} expected {cursor}, bytes {} expected {expected_bytes})",
+                        span.offset, span.bytes
+                    )));
+                }
+                cursor = span.aligned_end()?;
+            }
+            if visit.exact_layer_bytes != layer_exact || visit.slab_layer_bytes != layer_slab {
+                return Err(EngError::MemoryPlan(format!(
+                    "step state layout: visit {idx} totals drifted (exact {} vs {layer_exact}, slab {} vs {layer_slab})",
+                    visit.exact_layer_bytes, visit.slab_layer_bytes
+                )));
+            }
+            expected_kv_exact = checked_add(expected_kv_exact, layer_exact, "verify kv exact")?;
+            expected_kv_slab = checked_add(expected_kv_slab, layer_slab, "verify kv slab")?;
+        }
+
+        let expected_total = checked_add(expected_rec_slab, expected_kv_slab, "verify total slab")?;
+        if self.kv_exact_bytes != expected_kv_exact
+            || self.kv_slab_bytes != expected_kv_slab
+            || self.total_slab_bytes != expected_total
+            || cursor != expected_total
+        {
+            return Err(EngError::MemoryPlan(format!(
+                "step state layout: total drift (cursor {cursor}, recorded {}, expected {expected_total})",
+                self.total_slab_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Derives uniform [`Slots`] directly from this layout. Refuses heterogeneous attention visits
+    /// whose plane sizes or physical row counts differ, because `State` allocates uniform planes.
+    pub(crate) fn to_slots(&self) -> Result<Slots, EngError> {
+        let (plane, rows) = if let Some(first) = self.attention.first() {
+            for (idx, visit) in self.attention.iter().enumerate().skip(1) {
+                if visit.plane_bytes != first.plane_bytes
+                    || visit.physical_rows != first.physical_rows
+                {
+                    return Err(EngError::BadRequest(format!(
+                        "step state layout: attention visit {idx} ({} B, {} rows) differs from visit 0 ({} B, {} rows); uniform Slots requires matching attention planes",
+                        visit.plane_bytes,
+                        visit.physical_rows,
+                        first.plane_bytes,
+                        first.physical_rows
+                    )));
+                }
+            }
+            (first.plane_bytes, first.physical_rows)
+        } else {
+            (0, self.rows)
+        };
+        Ok(Slots {
+            delta: self.recurrent.slots,
+            ring: self.recurrent.ring_floats,
+            record: self.recurrent.record_floats,
+            attend: self.attention.len(),
+            plane,
+            rows,
+        })
+    }
+
+    /// Converts `committed_rows` of this layout into a [`SlabLayout`] for `kv_disk::DiskTier`:
+    /// object 0 is `ObjectRole::FixedState` for recurrent buffers (when present), followed by one
+    /// `ObjectRole::Pages` object per attention visit covering its K and V byte spans.
+    pub(crate) fn slab_layout(&self, committed_rows: usize) -> Result<SlabLayout, EngError> {
+        if committed_rows > self.rows {
+            return Err(EngError::ContextLimit(format!(
+                "step state layout: {committed_rows} committed rows exceed capacity {}",
+                self.rows
+            )));
+        }
+        let capacity = usize::from(self.has_recurrent()) + self.attention.len();
+        let mut objects = Vec::with_capacity(capacity);
+        let mut roles = Vec::with_capacity(capacity);
+
+        if self.has_recurrent() {
+            let mut runs = Vec::new();
+            if self.recurrent.rings.bytes > 0 {
+                runs.push(Run {
+                    slab: self.recurrent.rings.offset,
+                    bytes: self.recurrent.rings.bytes,
+                });
+            }
+            if self.recurrent.records.bytes > 0 {
+                runs.push(Run {
+                    slab: self.recurrent.records.offset,
+                    bytes: self.recurrent.records.bytes,
+                });
+            }
+            objects.push(runs);
+            roles.push(ObjectRole::FixedState {
+                kind: FIXED_STATE_KIND,
+            });
+        }
+
+        for visit in &self.attention {
+            objects.push(visit.slab_runs(committed_rows)?);
+            roles.push(ObjectRole::Pages);
+        }
+
+        Ok(SlabLayout { objects, roles })
+    }
+}
+
+/// Separate KV-block and recurrent-state checkpoint cadence plus fine prompt-tail boundary.
+///
+/// Pure-attention models can resume at any matched KV prefix up to `prompt_len - leave_tail`.
+/// Hybrid models with non-pageable recurrent state can only resume at positions where an exact
+/// recurrent state snapshot exists, backing off to the nearest earlier snapshot when KV matches
+/// further than the latest available state snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CheckpointPlan {
+    /// Tokens per KV cache block (e.g. 128 or 1,600).
+    pub(crate) kv_block_tokens: usize,
+    /// Recurrent state snapshot cadence in multiples of `kv_block_tokens` (0 allowed only when
+    /// `has_recurrent` is false).
+    pub(crate) state_interval_blocks: usize,
+    /// Whether the model carries non-pageable recurrent state.
+    pub(crate) has_recurrent: bool,
+    /// Optional fine prompt-tail boundary (e.g. 64 tokens) for capturing a closer tail snapshot.
+    pub(crate) tail_granule: Option<usize>,
+    /// Minimum prompt tokens left uncached at the end (`>= 1`, or `window + slack` for sliding
+    /// attention).
+    pub(crate) leave_tail: usize,
+}
+
+impl CheckpointPlan {
+    /// Validates and constructs a [`CheckpointPlan`].
+    pub(crate) fn new(
+        kv_block_tokens: usize,
+        state_interval_blocks: usize,
+        has_recurrent: bool,
+        tail_granule: Option<usize>,
+        leave_tail: usize,
+    ) -> Result<Self, EngError> {
+        if kv_block_tokens == 0 {
+            return Err(EngError::BadRequest(
+                "checkpoint plan: kv_block_tokens must be at least 1".to_owned(),
+            ));
+        }
+        if has_recurrent {
+            if state_interval_blocks == 0 {
+                return Err(EngError::BadRequest(
+                    "checkpoint plan: state_interval_blocks must be at least 1 for recurrent models"
+                        .to_owned(),
+                ));
+            }
+            let _ = checked_mul(
+                kv_block_tokens,
+                state_interval_blocks,
+                "recurrent checkpoint interval",
+            )?;
+        }
+        if let Some(granule) = tail_granule
+            && granule == 0
+        {
+            return Err(EngError::BadRequest(
+                "checkpoint plan: tail_granule must be at least 1".to_owned(),
+            ));
+        }
+        if leave_tail == 0 {
+            return Err(EngError::BadRequest(
+                "checkpoint plan: leave_tail must be at least 1".to_owned(),
+            ));
+        }
+        Ok(Self {
+            kv_block_tokens,
+            state_interval_blocks,
+            has_recurrent,
+            tail_granule,
+            leave_tail,
+        })
+    }
+
+    /// Builds a [`CheckpointPlan`] with `has_recurrent` and `leave_tail` derived from `layout`.
+    pub(crate) fn for_layout(
+        layout: &StepStateLayout,
+        kv_block_tokens: usize,
+        state_interval_blocks: usize,
+        tail_granule: Option<usize>,
+    ) -> Result<Self, EngError> {
+        Self::new(
+            kv_block_tokens,
+            state_interval_blocks,
+            layout.has_recurrent(),
+            tail_granule,
+            layout.min_leave_tail(),
+        )
+    }
+
+    /// Tokens between periodic recurrent state snapshots, or `None` for pure-attention models.
+    pub(crate) fn state_interval_tokens(&self) -> Option<usize> {
+        if self.has_recurrent {
+            self.kv_block_tokens.checked_mul(self.state_interval_blocks)
+        } else {
+            None
+        }
+    }
+
+    /// Fine tail checkpoint position for a prompt of `prompt_len` tokens: the largest positive
+    /// multiple of `tail_granule` that leaves at least `leave_tail` tokens uncached.
+    pub(crate) fn fine_tail_cut(&self, prompt_len: usize) -> Option<usize> {
+        let granule = self.tail_granule?;
+        let usable = prompt_len.saturating_sub(self.leave_tail);
+        let cut = (usable / granule) * granule;
+        (cut > 0).then_some(cut)
+    }
+
+    /// All planned recurrent checkpoint positions for a prompt of `prompt_len` tokens (periodic
+    /// intervals plus the optional fine tail boundary), in strictly increasing order.
+    pub(crate) fn planned_state_checkpoints(&self, prompt_len: usize) -> Vec<usize> {
+        if !self.has_recurrent {
+            return Vec::new();
+        }
+        let usable = prompt_len.saturating_sub(self.leave_tail);
+        let mut points = self.chunk_breaks(0, usable);
+        if let Some(tail) = self.fine_tail_cut(prompt_len)
+            && tail <= usable
+            && points.last().copied() != Some(tail)
+        {
+            points.push(tail);
+            points.sort_unstable();
+            points.dedup();
+        }
+        points
+    }
+
+    /// Two-part prefix hit selection: largest valid resume position
+    /// `<= min(kv_hit_tokens, prompt_len - leave_tail)`.
+    ///
+    /// Pure-attention models resume directly at `min(kv_hit_tokens, prompt_len - leave_tail)`.
+    /// Models with recurrent layers resume at the largest position in `available_state_positions`
+    /// that does not exceed that ceiling (backing off to an earlier snapshot when needed, or 0
+    /// when none fits).
+    pub(crate) fn valid_hit(
+        &self,
+        kv_hit_tokens: usize,
+        available_state_positions: &[usize],
+        prompt_len: usize,
+    ) -> usize {
+        let ceiling = kv_hit_tokens.min(prompt_len.saturating_sub(self.leave_tail));
+        if ceiling == 0 {
+            return 0;
+        }
+        if !self.has_recurrent {
+            return ceiling;
+        }
+        available_state_positions
+            .iter()
+            .copied()
+            .filter(|&pos| pos > 0 && pos <= ceiling)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Forced chunk boundary positions in `(start_pos, end_pos]` aligned to periodic recurrent
+    /// snapshot points, so cold prefill from 0 and cached prefill from any snapshot point take
+    /// identical chunk cuts over their shared suffix.
+    pub(crate) fn chunk_breaks(&self, start_pos: usize, end_pos: usize) -> Vec<usize> {
+        let Some(stride) = self.state_interval_tokens() else {
+            return Vec::new();
+        };
+        if end_pos <= start_pos {
+            return Vec::new();
+        }
+        let mut breaks = Vec::new();
+        let Some(next_multiple) = (start_pos / stride)
+            .checked_add(1)
+            .and_then(|k| k.checked_mul(stride))
+        else {
+            return breaks;
+        };
+        let mut pos = next_multiple;
+        while pos <= end_pos {
+            breaks.push(pos);
+            match pos.checked_add(stride) {
+                Some(next) => pos = next,
+                None => break,
+            }
+        }
+        breaks
+    }
+
+    /// Like [`Self::chunk_breaks`], also inserting the fine prompt-tail boundary when configured
+    /// and strictly inside `(start_pos, end_pos]`.
+    pub(crate) fn chunk_breaks_for_prompt(
+        &self,
+        start_pos: usize,
+        end_pos: usize,
+        prompt_len: usize,
+    ) -> Vec<usize> {
+        let mut breaks = self.chunk_breaks(start_pos, end_pos);
+        if self.has_recurrent
+            && let Some(tail) = self.fine_tail_cut(prompt_len)
+            && tail > start_pos
+            && tail <= end_pos
+            && !breaks.contains(&tail)
+        {
+            breaks.push(tail);
+            breaks.sort_unstable();
+        }
+        breaks
+    }
+
+    /// Splits `[start_pos, end_pos)` into `(lo, hi)` prefill chunks of at most `max_chunk_rows`
+    /// tokens, forcing a chunk end at every position returned by [`Self::chunk_breaks`].
+    pub(crate) fn chunk_ranges(
+        &self,
+        start_pos: usize,
+        end_pos: usize,
+        max_chunk_rows: usize,
+    ) -> Result<Vec<(usize, usize)>, EngError> {
+        if max_chunk_rows == 0 {
+            return Err(EngError::BadRequest(
+                "checkpoint plan: max_chunk_rows must be at least 1".to_owned(),
+            ));
+        }
+        if end_pos <= start_pos {
+            return Ok(Vec::new());
+        }
+        let mut stops = self.chunk_breaks(start_pos, end_pos);
+        if stops.last().copied() != Some(end_pos) {
+            stops.push(end_pos);
+        }
+        let mut ranges = Vec::new();
+        let mut cursor = start_pos;
+        for stop in stops {
+            while cursor < stop {
+                let next = cursor.saturating_add(max_chunk_rows).min(stop);
+                ranges.push((cursor, next));
+                cursor = next;
+            }
+        }
+        Ok(ranges)
+    }
+}
+
+/// Deterministic SHA-256 content checksum over a kept state's committed rows and byte parts.
+///
+/// Encodes domain tag, row count, part count, and each part's byte length alongside its content so
+/// boundary shifts, truncation, stale bytes, or partial writes always change the digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PoisonChecksum {
+    pub(crate) digest: [u8; 32],
+    pub(crate) total_bytes: u64,
+    pub(crate) rows: usize,
+}
+
+impl PoisonChecksum {
+    /// Computes the checksum of `rows` and `parts`.
+    pub(crate) fn compute(rows: usize, parts: &[&[u8]]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(CHECKSUM_DOMAIN);
+        hasher.update((rows as u64).to_le_bytes());
+        hasher.update((parts.len() as u64).to_le_bytes());
+        let mut total_bytes = 0u64;
+        for part in parts {
+            let len = part.len() as u64;
+            hasher.update(len.to_le_bytes());
+            hasher.update(part);
+            total_bytes = total_bytes.saturating_add(len);
+        }
+        Self {
+            digest: hasher.finalize().into(),
+            total_bytes,
+            rows,
+        }
+    }
+
+    /// Computes the checksum of a [`Kept`] running-state snapshot.
+    pub(crate) fn compute_kept(kept: &Kept) -> Self {
+        let slices: Vec<&[u8]> = kept.parts.iter().map(Vec::as_slice).collect();
+        Self::compute(kept.rows, &slices)
+    }
+
+    /// Verifies that `rows` and `parts` match this checksum.
+    pub(crate) fn verify(&self, rows: usize, parts: &[&[u8]]) -> Result<(), EngError> {
+        let actual = Self::compute(rows, parts);
+        if actual != *self {
+            return Err(EngError::Checkpoint(format!(
+                "step state checksum mismatch: expected rows={} bytes={}, got rows={} bytes={}",
+                self.rows, self.total_bytes, actual.rows, actual.total_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Verifies that `kept` matches this checksum.
+    pub(crate) fn verify_kept(&self, kept: &Kept) -> Result<(), EngError> {
+        let slices: Vec<&[u8]> = kept.parts.iter().map(Vec::as_slice).collect();
+        self.verify(kept.rows, &slices)
+    }
+
+    /// Fills `buf` with [`POISON_BYTE`].
+    pub(crate) fn poison_fill(buf: &mut [u8]) {
+        buf.fill(POISON_BYTE);
+    }
+
+    /// Fills every buffer in `parts` with [`POISON_BYTE`].
+    pub(crate) fn poison_fill_parts(parts: &mut [Vec<u8>]) {
+        for part in parts {
+            Self::poison_fill(part);
+        }
+    }
+
+    /// Poison-fills fresh destination buffers matching `original`'s lengths, invokes `roundtrip` to
+    /// populate them, and verifies both SHA-256 checksum and byte-for-byte equality so zero stale
+    /// or partial bytes can survive unnoticed.
+    pub(crate) fn verify_poison_roundtrip(
+        rows: usize,
+        original: &[&[u8]],
+        mut roundtrip: impl FnMut(&mut [Vec<u8>]) -> Result<(), EngError>,
+    ) -> Result<Self, EngError> {
+        let expected = Self::compute(rows, original);
+        let mut dst: Vec<Vec<u8>> = original
+            .iter()
+            .map(|part| vec![POISON_BYTE; part.len()])
+            .collect();
+        Self::poison_fill_parts(&mut dst);
+        roundtrip(&mut dst)?;
+        let slices: Vec<&[u8]> = dst.iter().map(Vec::as_slice).collect();
+        expected.verify(rows, &slices)?;
+        if slices.len() != original.len()
+            || slices.iter().zip(original).any(|(got, want)| got != want)
+        {
+            return Err(EngError::Checkpoint(
+                "step state poison round-trip bytes differed from original".to_owned(),
+            ));
+        }
+        Ok(expected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hybrid_row() -> KvRowShape {
+        KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        }
+    }
+
+    #[test]
+    fn f16_and_int8_g32_layout_parity_and_to_slots() {
+        let rows = 4_096;
+        let shape = hybrid_row();
+        let f16 = StepStateLayout::builder(rows)
+            .recurrent(24, 3 * 2048, 32 * 128 * 128)
+            .attention_uniform(8, KvFormat::F16, shape, None)
+            .finalize()
+            .unwrap();
+        let q8 = StepStateLayout::builder(rows)
+            .recurrent(24, 3 * 2048, 32 * 128 * 128)
+            .attention_uniform(8, KV_INT8_G32, shape, None)
+            .finalize()
+            .unwrap();
+
+        // Recurrent slab is identical across KV formats.
+        assert_eq!(f16.recurrent(), q8.recurrent());
+        assert_eq!(
+            f16.recurrent_exact_bytes(),
+            24 * (3 * 2048 + 32 * 128 * 128) * 4
+        );
+        assert_eq!(
+            f16.recurrent().ring_slot_offset(5).unwrap(),
+            5 * 3 * 2048 * 4
+        );
+        assert_eq!(
+            f16.recurrent().record_slot_offset(5).unwrap(),
+            5 * 32 * 128 * 128 * 4
+        );
+        assert!(f16.recurrent().ring_slot_offset(24).is_err());
+
+        // Per-position bytes match KvFormat single source of truth.
+        assert_eq!(
+            f16.kv_bytes_per_position().unwrap(),
+            8 * KvFormat::F16.layer_position_bytes(shape).unwrap()
+        );
+        assert_eq!(
+            q8.kv_bytes_per_position().unwrap(),
+            8 * KV_INT8_G32.layer_position_bytes(shape).unwrap()
+        );
+        // F16: 2*256*2 = 1024 B/plane/row; Int8G32: 512 codes + 32 scales = 544 B/plane/row.
+        assert_eq!(f16.attention()[0].plane_bytes_per_row, 1_024);
+        assert_eq!(q8.attention()[0].plane_bytes_per_row, 544);
+        assert_eq!(q8.attention()[0].payload_bytes_per_row, 512);
+        assert_eq!(q8.attention()[0].scale_bytes_per_row, 32);
+        assert!(!f16.attention()[0].has_scales());
+        assert!(q8.attention()[0].has_scales());
+
+        // Slots derivation matches exact expected geometry for step::State.
+        let f16_slots = Slots::from_layout(&f16).unwrap();
+        assert_eq!(
+            f16_slots,
+            Slots {
+                delta: 24,
+                ring: 3 * 2048,
+                record: 32 * 128 * 128,
+                attend: 8,
+                plane: rows * 2 * 256 * 2,
+                rows,
+            }
+        );
+        let q8_slots = q8.to_slots().unwrap();
+        assert_eq!(q8_slots.delta, 24);
+        assert_eq!(q8_slots.attend, 8);
+        assert_eq!(q8_slots.rows, rows);
+        // For 4096 rows, codes = 2 MiB (256-aligned) and scales = 128 KiB (256-aligned).
+        assert_eq!(q8_slots.plane, rows * 512 + rows * 32);
+        assert_eq!(q8.attention()[0].plane_scales_offset, rows * 512);
+    }
+
+    #[test]
+    fn swa_ring_capacity_slack_validation_enforces_window_plus_slack() {
+        // Exact boundary W + B = 512 + 16 = 528 is accepted.
+        let ok = SlidingWindow::new(512, 16, 528).unwrap();
+        let layout = StepStateLayout::builder(32_768)
+            .attention_uniform(4, KV_INT8_G32, hybrid_row(), Some(ok))
+            .finalize()
+            .unwrap();
+        assert_eq!(layout.attention()[0].physical_rows, 528);
+        assert_eq!(layout.rows(), 32_768);
+        assert_eq!(layout.min_leave_tail(), 528);
+
+        // One row short (527 < 512 + 16) is refused.
+        let err = SlidingWindow::new(512, 16, 527).unwrap_err();
+        assert!(matches!(err, EngError::BadRequest(_)));
+
+        // Direct struct passed to builder is also refused by finalize().
+        let bad = SlidingWindow {
+            window: 512,
+            slack: 16,
+            ring_capacity: 527,
+        };
+        let err = StepStateLayout::builder(32_768)
+            .attention_uniform(1, KvFormat::F16, hybrid_row(), Some(bad))
+            .finalize()
+            .unwrap_err();
+        assert!(matches!(err, EngError::BadRequest(_)));
+
+        // Zero window is refused.
+        assert!(matches!(
+            SlidingWindow::new(0, 8, 64),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn finalize_and_verify_layout_detect_drift_fail_closed() {
+        let base = StepStateLayout::builder(1_024)
+            .recurrent(4, 128, 1024)
+            .attention_uniform(2, KV_INT8_G32, hybrid_row(), None)
+            .finalize()
+            .unwrap();
+        assert!(base.verify_layout().is_ok());
+
+        // Drift in total slab bytes.
+        let mut drifted_total = base.clone();
+        drifted_total.total_slab_bytes += STATE_ALIGN;
+        assert!(matches!(
+            drifted_total.verify_layout(),
+            Err(EngError::MemoryPlan(_))
+        ));
+
+        // Drift in a KV plane offset.
+        let mut drifted_kv = base.clone();
+        drifted_kv.attention[1].v_codes.offset += STATE_ALIGN;
+        assert!(matches!(
+            drifted_kv.verify_layout(),
+            Err(EngError::MemoryPlan(_))
+        ));
+
+        // Drift in recurrent records offset.
+        let mut drifted_rec = base;
+        drifted_rec.recurrent.records.offset += STATE_ALIGN;
+        assert!(matches!(
+            drifted_rec.verify_layout(),
+            Err(EngError::MemoryPlan(_))
+        ));
+    }
+
+    #[test]
+    fn i32_index_product_overflow_is_refused() {
+        // Direct guard check: 2^31 exceeds i32::MAX.
+        assert!(matches!(
+            check_i32_index_product(2, 1 << 20, 1 << 10, "test"),
+            Err(EngError::MemoryPlan(_))
+        ));
+        // usize overflow is also refused.
+        assert!(matches!(
+            check_i32_index_product(usize::MAX, 2, 1, "test"),
+            Err(EngError::MemoryPlan(_))
+        ));
+
+        // KV plane whose row * heads * dim * 2 > i32::MAX is refused by finalize().
+        let huge_kv = StepStateLayout::builder(1_000_000)
+            .attention_uniform(
+                1,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 8,
+                    head_dim: 256,
+                },
+                None,
+            )
+            .finalize();
+        assert!(matches!(huge_kv, Err(EngError::MemoryPlan(_))));
+
+        // Recurrent slab whose slots * record_bytes > i32::MAX is refused.
+        let huge_rec = StepStateLayout::builder(1_024)
+            .recurrent(4_096, 64, 262_144)
+            .finalize();
+        assert!(matches!(huge_rec, Err(EngError::MemoryPlan(_))));
+
+        // Multi-batch slot index overflow is caught by batch_slots guard.
+        let huge_batch = StepStateLayout::builder(262_144)
+            .batch_slots(4)
+            .attention_uniform(
+                1,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 4,
+                    head_dim: 256,
+                },
+                None,
+            )
+            .finalize();
+        assert!(matches!(huge_batch, Err(EngError::MemoryPlan(_))));
+    }
+
+    #[test]
+    fn checkpoint_plan_two_part_hit_rule_tail_and_chunk_breaks() {
+        // Hybrid model: KV block = 128, state every 4 blocks (512), fine tail = 64, leave_tail = 1.
+        let plan = CheckpointPlan::new(128, 4, true, Some(64), 1).unwrap();
+        assert_eq!(plan.state_interval_tokens(), Some(512));
+        assert_eq!(plan.fine_tail_cut(1_900), Some(1_856));
+        assert_eq!(
+            plan.planned_state_checkpoints(1_900),
+            vec![512, 1_024, 1_536, 1_856]
+        );
+
+        // Two-part hit rule: KV hits 1,920, snapshots at [512, 1024, 1536, 1856].
+        // Exact fine-tail snapshot 1856 <= min(1920, 1999) is selected.
+        let snaps = [1_536, 512, 1_856, 1_024]; // unsorted input
+        assert_eq!(plan.valid_hit(1_920, &snaps, 2_000), 1_856);
+
+        // Backoff when state snapshot is missing at KV hit (only periodic snapshots exist).
+        let periodic_only = [512, 1_024, 1_536];
+        assert_eq!(plan.valid_hit(1_920, &periodic_only, 2_000), 1_536);
+
+        // Respects prompt_len - leave_tail even when kv_hit_tokens == prompt_len.
+        assert_eq!(plan.valid_hit(1_856, &snaps, 1_856), 1_536);
+
+        // No available snapshot <= ceiling returns 0 (cold prefill).
+        assert_eq!(plan.valid_hit(400, &snaps, 2_000), 0);
+        assert_eq!(plan.valid_hit(1_920, &[], 2_000), 0);
+
+        // SWA leave_tail = W + B: forces leaving at least W + B tokens uncached.
+        let swa_plan = CheckpointPlan::new(128, 4, true, Some(64), 528).unwrap();
+        // prompt_len 2000 -> ceiling = 2000 - 528 = 1472 -> backs off from 1536 to 1024.
+        assert_eq!(swa_plan.valid_hit(1_900, &snaps, 2_000), 1_024);
+
+        // Pure-attention model uses kv_hit_tokens directly up to prompt_len - leave_tail.
+        let attn_only = CheckpointPlan::new(128, 0, false, Some(64), 1).unwrap();
+        assert_eq!(attn_only.state_interval_tokens(), None);
+        assert_eq!(attn_only.valid_hit(1_777, &[], 2_000), 1_777);
+        assert_eq!(attn_only.valid_hit(2_000, &[], 2_000), 1_999);
+        assert!(attn_only.chunk_breaks(0, 2_000).is_empty());
+
+        // Forced chunk breaks align cold prefill and cached prefill on identical cuts.
+        let cold_chunks = plan.chunk_ranges(0, 1_800, 256).unwrap();
+        let cached_chunks = plan.chunk_ranges(512, 1_800, 256).unwrap();
+        assert_eq!(plan.chunk_breaks(0, 1_800), vec![512, 1_024, 1_536]);
+        assert_eq!(plan.chunk_breaks(512, 1_800), vec![1_024, 1_536]);
+        let cold_suffix: Vec<(usize, usize)> = cold_chunks
+            .into_iter()
+            .filter(|&(lo, _)| lo >= 512)
+            .collect();
+        assert_eq!(cold_suffix, cached_chunks);
+
+        // Prompt-aware breaks also include fine tail cut when inside (start, end].
+        assert_eq!(
+            plan.chunk_breaks_for_prompt(512, 1_899, 1_900),
+            vec![1_024, 1_536, 1_856]
+        );
+    }
+
+    #[test]
+    fn slab_layout_exact_byte_accounting_and_capacity_independence() {
+        let shape = hybrid_row();
+        for format in [KvFormat::F16, KV_INT8_G32] {
+            let small = StepStateLayout::builder(2_048)
+                .recurrent(6, 384, 4_096)
+                .attention_uniform(3, format, shape, None)
+                .finalize()
+                .unwrap();
+            let large = StepStateLayout::builder(8_192)
+                .recurrent(6, 384, 4_096)
+                .attention_uniform(3, format, shape, None)
+                .finalize()
+                .unwrap();
+
+            let committed = 1_500;
+            let slab_small = small.slab_layout(committed).unwrap();
+            let slab_large = large.slab_layout(committed).unwrap();
+
+            // Roles: FixedState first, then one Pages object per attention visit.
+            assert_eq!(
+                slab_small.roles,
+                vec![
+                    ObjectRole::FixedState {
+                        kind: FIXED_STATE_KIND
+                    },
+                    ObjectRole::Pages,
+                    ObjectRole::Pages,
+                    ObjectRole::Pages,
+                ]
+            );
+            assert_eq!(slab_small.roles, slab_large.roles);
+
+            // Object sizes are identical across capacities and match KvFormat exactly.
+            assert_eq!(slab_small.object_bytes(), slab_large.object_bytes());
+            let expected_layer_bytes =
+                committed as u64 * format.layer_position_bytes(shape).unwrap();
+            assert_eq!(
+                slab_small.object_bytes(),
+                vec![
+                    small.recurrent_exact_bytes() as u64,
+                    expected_layer_bytes,
+                    expected_layer_bytes,
+                    expected_layer_bytes,
+                ]
+            );
+
+            // Every run is non-overlapping and strictly inside total_slab_bytes.
+            for (layout, slab) in [(&small, &slab_small), (&large, &slab_large)] {
+                let mut runs = slab.flat();
+                runs.sort_by_key(|r| r.slab);
+                for pair in runs.windows(2) {
+                    assert!(pair[0].slab + pair[0].bytes <= pair[1].slab);
+                }
+                let last = runs.last().unwrap();
+                assert!(last.slab + last.bytes <= layout.total_slab_bytes());
+            }
+        }
+
+        // Committed rows beyond capacity are refused with ContextLimit.
+        let layout = StepStateLayout::builder(512)
+            .attention_uniform(1, KvFormat::F16, shape, None)
+            .finalize()
+            .unwrap();
+        assert!(matches!(
+            layout.slab_layout(513),
+            Err(EngError::ContextLimit(_))
+        ));
+
+        // Sliding-window slab wraps cleanly and exports exactly `min(committed, window)` rows.
+        let swa = StepStateLayout::builder(4_096)
+            .attention_uniform(
+                1,
+                KV_INT8_G32,
+                shape,
+                Some(SlidingWindow::new(8, 2, 10).unwrap()),
+            )
+            .finalize()
+            .unwrap();
+        let wrapped = swa.slab_layout(12).unwrap();
+        assert_eq!(wrapped.roles, vec![ObjectRole::Pages]);
+        assert_eq!(
+            wrapped.object_bytes(),
+            vec![8 * KV_INT8_G32.layer_position_bytes(shape).unwrap()]
+        );
+    }
+
+    #[test]
+    fn poison_checksum_roundtrip_and_corruption_detection() {
+        let part0: Vec<u8> = (0u8..=255).cycle().take(512).collect();
+        let part1: Vec<u8> = (17u8..=255).cycle().take(1_024).collect();
+        let original = [part0.as_slice(), part1.as_slice()];
+
+        // Clean full copy passes poison-fill round-trip verification.
+        let checksum = PoisonChecksum::verify_poison_roundtrip(128, &original, |dst| {
+            dst[0].copy_from_slice(&part0);
+            dst[1].copy_from_slice(&part1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(checksum.rows, 128);
+        assert_eq!(checksum.total_bytes, 1_536);
+
+        // Partial copy leaving a single poisoned byte fails verification.
+        let partial = PoisonChecksum::verify_poison_roundtrip(128, &original, |dst| {
+            dst[0].copy_from_slice(&part0);
+            dst[1][..1_023].copy_from_slice(&part1[..1_023]);
+            // Last byte remains POISON_BYTE (original[1][1023] != 0xA5).
+            Ok(())
+        });
+        assert!(matches!(partial, Err(EngError::Checkpoint(_))));
+
+        // Single bit flip in Kept fails verify_kept.
+        let mut kept = Kept {
+            rows: 128,
+            parts: vec![part0.clone(), part1.clone()],
+        };
+        assert!(checksum.verify_kept(&kept).is_ok());
+        kept.parts[1][500] ^= 0x01;
+        assert!(matches!(
+            checksum.verify_kept(&kept),
+            Err(EngError::Checkpoint(_))
+        ));
+
+        // Row count mismatch fails verify_kept even with identical bytes.
+        kept.parts[1][500] ^= 0x01;
+        kept.rows = 129;
+        assert!(matches!(
+            checksum.verify_kept(&kept),
+            Err(EngError::Checkpoint(_))
+        ));
+
+        // End-to-end slab scatter round-trip from a poisoned slab buffer proves zero stale bytes.
+        let layout = StepStateLayout::builder(64)
+            .recurrent(2, 16, 32)
+            .attention_uniform(
+                1,
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            )
+            .finalize()
+            .unwrap();
+        let slab_shape = layout.slab_layout(12).unwrap();
+        let mut src_slab = vec![0u8; layout.total_slab_bytes()];
+        for (i, b) in src_slab.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 3)) & 0xFF) as u8;
+        }
+        // Extract contiguous object payloads from src_slab.
+        let object_payloads: Vec<Vec<u8>> = slab_shape
+            .objects
+            .iter()
+            .map(|runs| {
+                let mut out = Vec::new();
+                for run in runs {
+                    out.extend_from_slice(&src_slab[run.slab..run.slab + run.bytes]);
+                }
+                out
+            })
+            .collect();
+        let payload_refs: Vec<&[u8]> = object_payloads.iter().map(Vec::as_slice).collect();
+
+        // Scatter objects into a poison-filled destination slab, then read them back and verify.
+        let mut dst_slab = vec![0u8; layout.total_slab_bytes()];
+        PoisonChecksum::poison_fill(&mut dst_slab);
+        for (obj_idx, payload) in object_payloads.iter().enumerate() {
+            slab_shape
+                .scatter(obj_idx, 0, payload, &mut |offset, chunk| {
+                    dst_slab[offset..offset + chunk.len()].copy_from_slice(chunk);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        PoisonChecksum::verify_poison_roundtrip(12, &payload_refs, |dst| {
+            for (obj_idx, runs) in slab_shape.objects.iter().enumerate() {
+                let mut cursor = 0;
+                for run in runs {
+                    let end = cursor + run.bytes;
+                    dst[obj_idx][cursor..end]
+                        .copy_from_slice(&dst_slab[run.slab..run.slab + run.bytes]);
+                    cursor = end;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn heterogeneous_attention_layout_refuses_uniform_slots() {
+        let layout = StepStateLayout::builder(2_048)
+            .push_attention(AttentionSpec {
+                format: KvFormat::F16,
+                row_shape: hybrid_row(),
+                sliding: None,
+            })
+            .push_attention(AttentionSpec {
+                format: KV_INT8_G32,
+                row_shape: hybrid_row(),
+                sliding: Some(SlidingWindow::new(512, 16, 528).unwrap()),
+            })
+            .finalize()
+            .unwrap();
+        assert!(matches!(layout.to_slots(), Err(EngError::BadRequest(_))));
+        // Slab layout still works seamlessly for heterogeneous visits.
+        let slab = layout.slab_layout(1_000).unwrap();
+        assert_eq!(slab.roles, vec![ObjectRole::Pages, ObjectRole::Pages]);
+        assert_eq!(
+            slab.object_bytes(),
+            vec![
+                1_000 * KvFormat::F16.layer_position_bytes(hybrid_row()).unwrap(),
+                512 * KV_INT8_G32.layer_position_bytes(hybrid_row()).unwrap(),
+            ]
+        );
+    }
+}

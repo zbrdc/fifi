@@ -9,10 +9,60 @@
 //! The copies are of whole buffers, in the order of [`State::running`], and run behind the work
 //! queued on the step's stream.
 
+use super::layout::PoisonChecksum;
 use super::state::State;
 use crate::EngError;
 use crate::family::session::Kept;
 use crate::kernels::cuda::DeviceStream;
+
+/// A kept running state paired with its deterministic SHA-256 content checksum.
+#[allow(
+    dead_code,
+    reason = "checksummed keep/restore wrapper for families adopting verified state snapshots"
+)]
+pub(crate) struct VerifiedKept {
+    pub(crate) kept: Kept,
+    pub(crate) checksum: PoisonChecksum,
+}
+
+/// Captures the running state after `rows` positions and records its content checksum.
+#[allow(
+    dead_code,
+    reason = "checksummed keep helper for families adopting verified state snapshots"
+)]
+pub(crate) fn keep_verified(
+    state: &State,
+    stream: &DeviceStream,
+    rows: usize,
+) -> Result<VerifiedKept, EngError> {
+    let kept = keep(state, stream, rows)?;
+    let checksum = PoisonChecksum::compute_kept(&kept);
+    Ok(VerifiedKept { kept, checksum })
+}
+
+/// Checks a [`VerifiedKept`] payload against its recorded checksum without touching device memory.
+#[allow(
+    dead_code,
+    reason = "checksum verification helper for families adopting verified state snapshots"
+)]
+pub(crate) fn verify_kept(verified: &VerifiedKept) -> Result<(), EngError> {
+    verified.checksum.verify_kept(&verified.kept)
+}
+
+/// Verifies the checksum of `verified` before enqueueing any device write, then writes the kept
+/// state back. A corrupted or truncated payload is refused with zero device mutation.
+#[allow(
+    dead_code,
+    reason = "checksummed restore helper for families adopting verified state snapshots"
+)]
+pub(crate) fn put_back_verified(
+    state: &State,
+    stream: &DeviceStream,
+    verified: &VerifiedKept,
+) -> Result<(), EngError> {
+    verify_kept(verified)?;
+    put_back(state, stream, &verified.kept)
+}
 
 /// The bytes of one kept state.
 pub(crate) fn bytes(state: &State) -> u64 {

@@ -14,31 +14,58 @@
 //! [`delta`] and [`attend`] are the mixers of a visit: the gated delta rule and the gated full
 //! attention, each over one row or a chunk.
 //!
-//! [`state`] is what a step carries from token to token: the rings, records and cache planes of
-//! its visits. [`keep`] copies the part of it that cannot be cut back to an earlier position, so
-//! a later request can start from that position. [`scratch`] is where a step's scratch comes from: one declaration both plans and allocates
-//! it. [`head`] is the final norm and the projection onto the vocabulary. [`replay`] records a
-//! one-row step once and replays it, so a decode step is one call. [`tail`] is the token tail of
-//! a decode step: the embedding gather before it and the pick after it, on the device.
+//! [`layout`] describes the byte geometry of a step's carried state (attention planes,
+//! non-pageable recurrent slabs, sliding-window ring bounds, checkpoint intervals, checksums and
+//! disk-tier slab spans) using pure host arithmetic. [`state`] is what a step carries from token
+//! to token: the rings, records and cache planes of its visits. [`keep`] copies the part of it
+//! that cannot be cut back to an earlier position, so a later request can start from that
+//! position. [`scratch`] is where a step's scratch comes from: one declaration both plans and
+//! allocates it. [`head`] is the final norm and the projection onto the vocabulary. [`replay`]
+//! records a one-row step once and replays it, so a decode step is one call. [`tail`] is the
+//! token tail of a decode step: the embedding gather before it and the pick after it, on the
+//! device.
 //!
 //! [`recipe`] is a model's list of layers, each naming its tensors, and the one walk over them. A
 //! model supplies that list, its widths and the rows it works in.
 
+#[cfg(feature = "native-cuda")]
 pub(crate) mod attend;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod conv;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod delta;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod depth;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod experts;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod ffn;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod head;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod keep;
+#[allow(
+    dead_code,
+    reason = "host builds compile and test the shared step state layout; CUDA families adopt it incrementally"
+)]
+pub(crate) mod layout;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod moe;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod recipe;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod replay;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod rows;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod scratch;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod site;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod state;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod stepper;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod tail;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod walk;
