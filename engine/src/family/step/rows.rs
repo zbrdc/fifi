@@ -21,6 +21,8 @@ use crate::kernels::cuda::prefill::gemm_dq::GemmDqTypedCall;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::mmq_dense::{self, MmqDenseCall, MmqDenseInputCall};
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::prefill::mmq_mmid::MmidIds;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::mmq_quant::MmqPacking;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::mmq_size::q8_1_bytes as mmq_q8_bytes;
@@ -769,7 +771,7 @@ impl Device for Cuda {
     type Range<'b> = DeviceRange<'b>;
     type Weight = NativeWeight;
     type DenseDtype = DenseDtype;
-    type ExpertPicks<'a> = experts::Ids<'a>;
+    type ExpertPicks<'a> = MmidIds<'a>;
     type PrepShape = CudaPrepShape;
     type PrepMath = CudaPrepMath;
     type PrepPos<'a> = DeviceRange<'a>;
@@ -1429,7 +1431,7 @@ impl Device for Cuda {
         d: moe::Dims,
         sc: &'a moe::Scratch<DeviceBuffer>,
         n: usize,
-    ) -> Result<experts::Ids<'a>, EngError> {
+    ) -> Result<MmidIds<'a>, EngError> {
         let picks = Picks {
             experts: d.experts,
             used: d.used,
@@ -1446,7 +1448,7 @@ impl Device for Cuda {
         io: &StepIo<'_, Cuda>,
         [gate, up]: [&str; 2],
         d: moe::Dims,
-        picks: &experts::Ids<'_>,
+        picks: &MmidIds<'_>,
         x_f32: DeviceRange<'_>,
         sc: &moe::Scratch<DeviceBuffer>,
         n: usize,
@@ -1470,7 +1472,7 @@ impl Device for Cuda {
         io: &StepIo<'_, Cuda>,
         name: &str,
         d: moe::Dims,
-        picks: &experts::Ids<'_>,
+        picks: &MmidIds<'_>,
         sc: &moe::Scratch<DeviceBuffer>,
         n: usize,
     ) -> Result<(), EngError> {

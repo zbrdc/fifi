@@ -16,8 +16,10 @@ use crate::EngError;
 use crate::kernels::cuda::resident::relative_attention::{
     HEAD_DIM as CUDA_HEAD_DIM, LogScale, RelativeAttentionCall, RelativeAttentionTile,
 };
+#[cfg(all(test, feature = "native-cuda"))]
+use crate::kernels::cuda::resident::relative_prep::PrepMath;
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::relative_prep::{KvPrepShape, PrepShape as CudaPrepShape};
+use crate::kernels::cuda::resident::relative_prep::{KvPrepShape, PrepShape};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -27,7 +29,7 @@ const HEAD_DIM: usize = 128;
 const PREP_TAPS: usize = 4;
 
 #[cfg(feature = "native-cuda")]
-const _: () = assert!(HEAD_DIM == CUDA_HEAD_DIM && PREP_TAPS == CudaPrepShape::TAPS);
+const _: () = assert!(HEAD_DIM == CUDA_HEAD_DIM && PREP_TAPS == PrepShape::TAPS);
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 const _: () = assert!(HEAD_DIM == RELATIVE_HEAD_DIM && PREP_TAPS == RELATIVE_PREP_TAPS);
 
@@ -387,11 +389,11 @@ pub(crate) fn attend_rows(
 }
 
 #[cfg(feature = "native-cuda")]
-fn score_one(
+fn score_one<'a>(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    rings: Rings<'_>,
-    row: ScoreRow<'_>,
+    rings: Rings<'a>,
+    row: ScoreRow<'a>,
 ) -> Result<(), EngError> {
     let call = attention_call(rings, row);
     match rings.split {
