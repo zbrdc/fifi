@@ -12,10 +12,16 @@
 //! `Run::from_env` (CUDA builds, beside the legs) reads the stream and the windows from the
 //! environment: `KVQ_IDS` and `KVQ_IDS_SHA` (the little-endian u32 id stream and its SHA-256),
 //! `KVQ_LAYOUT` (the windows), `KVQ_WINDOWS` (`lo:hi`, a range of window indices), `KVQ_OUT`,
-//! and optionally `KVQ_REF`.
+//! optionally `KVQ_REF`, and optionally `KVQ_WRITE_ROWS=1` to also emit full `LLR1` `wNN.rows`
+//! float32 logit matrices alongside each `KVQ1` sidecar.
 
 use crate::EngError;
-use std::time::Instant;
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    path::PathBuf,
+    time::Instant,
+};
 
 #[cfg(feature = "native-cuda")]
 mod run;
@@ -31,9 +37,134 @@ const RECORD_BYTES: usize = 4 + 4 + 4 + TOP_ROWS * 8 + 4 + 4;
 /// Magic, window index, positions, top rows.
 const HEADER_BYTES: usize = 16;
 const MAGIC: &[u8; 4] = b"KVQ1";
+/// LLR1 header: magic `LLR1`, u32 rows, u32 vocab width, u32 0.
+const ROWS_HEADER_BYTES: usize = 16;
+const ROWS_MAGIC: &[u8; 4] = b"LLR1";
 
 fn bad(text: impl std::fmt::Display) -> EngError {
     EngError::BadRequest(format!("teacher-forced scoring: {text}"))
+}
+
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+pub(crate) fn parse_write_rows_flag(raw: Option<&str>) -> Result<bool, EngError> {
+    match raw {
+        None | Some("") | Some("0") => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("false") => Ok(false),
+        Some("1") => Ok(true),
+        Some(v) if v.eq_ignore_ascii_case("true") => Ok(true),
+        Some(other) => Err(bad(format!(
+            "KVQ_WRITE_ROWS must be 0/1/false/true, got {other:?}"
+        ))),
+    }
+}
+
+/// Streams full float32 logit rows to an atomic `LLR1` `wNN.rows` file compatible with
+/// `scripts/kld_vs_llamacpp/scorecard.py` and `build_ref_sidecar.py`.
+struct RowsWriter {
+    window: usize,
+    positions: usize,
+    written: usize,
+    width: Option<usize>,
+    path: PathBuf,
+    tmp_path: PathBuf,
+    writer: Option<BufWriter<File>>,
+}
+
+impl RowsWriter {
+    fn new(window: usize, positions: usize, path: PathBuf) -> Self {
+        let mut tmp_name = path.as_os_str().to_os_string();
+        tmp_name.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_name);
+        Self {
+            window,
+            positions,
+            written: 0,
+            width: None,
+            path,
+            tmp_path,
+            writer: None,
+        }
+    }
+
+    fn push(&mut self, row: &[f32]) -> Result<(), EngError> {
+        let w = self.window;
+        if row.is_empty() {
+            return Err(bad(format!("window {w}: empty logits row for LLR1")));
+        }
+        let width = match self.width {
+            Some(expected) if expected != row.len() => {
+                return Err(bad(format!(
+                    "window {w}: LLR1 row width changed from {expected} to {}",
+                    row.len()
+                )));
+            }
+            Some(expected) => expected,
+            None => {
+                let positions_u32 = u32::try_from(self.positions)
+                    .map_err(|_| bad(format!("window {w}: LLR1 row count overflows u32")))?;
+                let width_u32 = u32::try_from(row.len())
+                    .map_err(|_| bad(format!("window {w}: LLR1 width overflows u32")))?;
+                if let Some(parent) = self.path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| bad(format!("window {w}: LLR1 dir: {e}")))?;
+                }
+                let file = File::create(&self.tmp_path)
+                    .map_err(|e| bad(format!("window {w}: create LLR1: {e}")))?;
+                let mut writer = BufWriter::new(file);
+                writer
+                    .write_all(ROWS_MAGIC)
+                    .and_then(|()| writer.write_all(&positions_u32.to_le_bytes()))
+                    .and_then(|()| writer.write_all(&width_u32.to_le_bytes()))
+                    .and_then(|()| writer.write_all(&0u32.to_le_bytes()))
+                    .map_err(|e| bad(format!("window {w}: write LLR1 header: {e}")))?;
+                self.width = Some(row.len());
+                self.writer = Some(writer);
+                row.len()
+            }
+        };
+        let writer = self.writer.as_mut().expect("LLR1 writer initialized");
+        let mut buf = Vec::with_capacity(width * 4);
+        for &v in row {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        writer
+            .write_all(&buf)
+            .map_err(|e| bad(format!("window {w}: write LLR1 row: {e}")))?;
+        self.written += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), EngError> {
+        let w = self.window;
+        if self.written != self.positions {
+            let _ = self.writer.take();
+            let _ = std::fs::remove_file(&self.tmp_path);
+            return Err(bad(format!(
+                "window {w}: LLR1 wrote {} of {} rows",
+                self.written, self.positions
+            )));
+        }
+        if let Some(mut writer) = self.writer.take() {
+            writer
+                .flush()
+                .map_err(|e| bad(format!("window {w}: flush LLR1: {e}")))?;
+            drop(writer);
+            std::fs::rename(&self.tmp_path, &self.path)
+                .map_err(|e| bad(format!("window {w}: rename LLR1: {e}")))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RowsWriter {
+    fn drop(&mut self) {
+        if self.writer.is_some() {
+            let _ = self.writer.take();
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 /// `ln(sum(exp(row)))` in f64, stable at the max. An all-NaN or empty row
@@ -111,11 +242,23 @@ pub(crate) struct Sidecar {
     scored: usize,
     reference: Option<Vec<u8>>,
     bytes: Vec<u8>,
+    rows_writer: Option<RowsWriter>,
     started: Instant,
 }
 
 impl Sidecar {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(window: usize, positions: usize, reference: Option<Vec<u8>>) -> Result<Self, EngError> {
+        Self::with_rows(window, positions, reference, None)
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    fn with_rows(
+        window: usize,
+        positions: usize,
+        reference: Option<Vec<u8>>,
+        rows_path: Option<PathBuf>,
+    ) -> Result<Self, EngError> {
         let length = HEADER_BYTES + positions * RECORD_BYTES;
         let mut bytes = Vec::with_capacity(length);
         bytes.extend_from_slice(MAGIC);
@@ -129,12 +272,14 @@ impl Sidecar {
                 "window {window}: the reference sidecar is not one of {positions} positions"
             )));
         }
+        let rows_writer = rows_path.map(|path| RowsWriter::new(window, positions, path));
         Ok(Self {
             window,
             positions,
             scored: 0,
             reference,
             bytes,
+            rows_writer,
             started: Instant::now(),
         })
     }
@@ -180,6 +325,9 @@ impl Sidecar {
             }
             None => (0.0, 0.0),
         };
+        if let Some(writer) = &mut self.rows_writer {
+            writer.push(row)?;
+        }
         let out = &mut self.bytes;
         out.extend_from_slice(&true_id.to_le_bytes());
         out.extend_from_slice(&true_logprob.to_le_bytes());
@@ -209,6 +357,9 @@ impl Sidecar {
                 "window {}: {} of {} positions scored",
                 self.window, self.scored, self.positions
             )));
+        }
+        if let Some(writer) = self.rows_writer {
+            writer.finish()?;
         }
         println!(
             "kvq window {} done [{:.0}s]",

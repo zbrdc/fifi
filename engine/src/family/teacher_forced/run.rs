@@ -1,10 +1,14 @@
 //! The run of a quality leg: the id stream, the windows and the output directory read from the
 //! environment, and the window loop over a [`TokenStepper`]. Only the CUDA legs run it.
 
-use super::{HEADER_BYTES, RECORD_BYTES, Sidecar, bad};
+use super::{
+    HEADER_BYTES, RECORD_BYTES, ROWS_HEADER_BYTES, ROWS_MAGIC, Sidecar, bad, parse_write_rows_flag,
+};
 use crate::{EngError, family::session::TokenStepper};
 use sha2::{Digest, Sha256};
 use std::{
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -66,8 +70,35 @@ pub(crate) struct Run {
     range: (usize, usize),
     out: PathBuf,
     reference: Option<PathBuf>,
+    write_rows: bool,
     /// The prompt depths of a timing run (`KVQ_TIMING`, comma separated); empty for a scoring run.
     timing: Vec<usize>,
+}
+
+fn rows_file_complete(path: &Path, positions: usize) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let mut head = [0u8; ROWS_HEADER_BYTES];
+    if file.read_exact(&mut head).is_err() {
+        return false;
+    }
+    if &head[..4] != ROWS_MAGIC {
+        return false;
+    }
+    let rows = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+    let width = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
+    let zero = u32::from_le_bytes(head[12..16].try_into().unwrap());
+    if rows != positions || width == 0 || zero != 0 {
+        return false;
+    }
+    let expected = ROWS_HEADER_BYTES
+        .checked_add(rows.saturating_mul(width).saturating_mul(4))
+        .map(|n| n as u64);
+    expected == Some(meta.len())
 }
 
 impl Run {
@@ -99,6 +130,7 @@ impl Run {
                 .map_err(|e| bad(format!("KVQ_TIMING: {e}")))?,
             Err(_) => Vec::new(),
         };
+        let write_rows = parse_write_rows_flag(std::env::var("KVQ_WRITE_ROWS").ok().as_deref())?;
         let out = PathBuf::from(env("KVQ_OUT")?);
         std::fs::create_dir_all(&out).map_err(|e| bad(format!("KVQ_OUT: {e}")))?;
         Ok(Self {
@@ -108,6 +140,7 @@ impl Run {
             range: (lo, hi),
             out,
             reference: std::env::var("KVQ_REF").ok().map(PathBuf::from),
+            write_rows,
             timing,
         })
     }
@@ -116,14 +149,22 @@ impl Run {
         self.out.join(format!("w{w:02}.kvq"))
     }
 
-    /// The windows of the range whose sidecar is not complete yet.
+    fn rows_path(&self, w: usize) -> PathBuf {
+        self.out.join(format!("w{w:02}.rows"))
+    }
+
+    /// The windows of the range whose sidecar (and LLR1 rows when `KVQ_WRITE_ROWS=1`) is not
+    /// complete yet.
     pub(crate) fn pending(&self) -> Vec<(usize, Window)> {
         (self.range.0..self.range.1)
             .map(|w| (w, self.windows[w]))
             .filter(|&(w, (_, score_lo, hi))| {
-                let done = std::fs::metadata(self.sidecar(w)).is_ok_and(|m| {
-                    m.len() as usize == HEADER_BYTES + (hi - score_lo) * RECORD_BYTES
-                });
+                let positions = hi - score_lo;
+                let sidecar_done = std::fs::metadata(self.sidecar(w))
+                    .is_ok_and(|m| m.len() as usize == HEADER_BYTES + positions * RECORD_BYTES);
+                let rows_done =
+                    !self.write_rows || rows_file_complete(&self.rows_path(w), positions);
+                let done = sidecar_done && rows_done;
                 if done {
                     println!("kvq window {w}: sidecar present, skipping");
                 }
@@ -144,7 +185,8 @@ impl Run {
                     .map_err(|e| bad(format!("window {w}: reference sidecar: {e}")))
             })
             .transpose()?;
-        Sidecar::new(w, hi - score_lo, reference)
+        let rows_path = self.write_rows.then(|| self.rows_path(w));
+        Sidecar::with_rows(w, hi - score_lo, reference, rows_path)
     }
 
     pub(crate) fn finish(&self, sidecar: Sidecar) -> Result<(), EngError> {

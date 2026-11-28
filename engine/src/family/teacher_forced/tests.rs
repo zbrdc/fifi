@@ -146,3 +146,50 @@ fn a_sidecar_refuses_what_it_cannot_pair() {
     long.push(&rows[0], 7).unwrap();
     assert!(long.push(&rows[1], 8).is_err());
 }
+
+/// Opt-in `KVQ_WRITE_ROWS=1` writes an `LLR1` file matching `scorecard.py`'s binary header and
+/// little-endian f32 row layout while leaving the `KVQ1` sidecar bytes unchanged.
+#[test]
+fn sidecar_write_rows_roundtrips_llr1_layout() {
+    assert!(!parse_write_rows_flag(None).unwrap());
+    assert!(!parse_write_rows_flag(Some("0")).unwrap());
+    assert!(!parse_write_rows_flag(Some("false")).unwrap());
+    assert!(parse_write_rows_flag(Some("1")).unwrap());
+    assert!(parse_write_rows_flag(Some("TRUE")).unwrap());
+    assert!(parse_write_rows_flag(Some("yes")).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let rows_path = dir.path().join("w03.rows");
+    let (rows, ids) = (logit_rows(4, 300, 17), [7u32, 0, 299, 42]);
+
+    let expected_kvq = sidecar(&rows, &ids, None);
+    let mut with_rows = Sidecar::with_rows(3, rows.len(), None, Some(rows_path.clone())).unwrap();
+    for (row, &id) in rows.iter().zip(&ids) {
+        with_rows.push(row, id).unwrap();
+    }
+    let got_kvq = with_rows.finish().unwrap();
+    assert_eq!(got_kvq, expected_kvq);
+
+    let raw = std::fs::read(&rows_path).unwrap();
+    assert_eq!(raw.len(), ROWS_HEADER_BYTES + rows.len() * 300 * 4);
+    assert_eq!(&raw[..4], b"LLR1");
+    assert_eq!(u32::from_le_bytes(word(&raw, 4)), rows.len() as u32);
+    assert_eq!(u32::from_le_bytes(word(&raw, 8)), 300u32);
+    assert_eq!(u32::from_le_bytes(word(&raw, 12)), 0u32);
+
+    for (r, expected_row) in rows.iter().enumerate() {
+        for (c, &expected_val) in expected_row.iter().enumerate() {
+            let offset = ROWS_HEADER_BYTES + (r * 300 + c) * 4;
+            let got = f32::from_le_bytes(word(&raw, offset));
+            assert_eq!(got.to_bits(), expected_val.to_bits(), "row {r} col {c}");
+        }
+    }
+
+    // Width mismatch is refused and an incomplete sidecar leaves no final .rows file.
+    let bad_path = dir.path().join("w04.rows");
+    let mut mismatch = Sidecar::with_rows(4, 2, None, Some(bad_path.clone())).unwrap();
+    mismatch.push(&rows[0], ids[0]).unwrap();
+    assert!(mismatch.push(&rows[1][..280], ids[1]).is_err());
+    assert!(mismatch.finish().is_err());
+    assert!(!bad_path.exists());
+}
