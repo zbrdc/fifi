@@ -3456,6 +3456,40 @@ paths:
                                 $ref: "#/components/schemas/ResourceEstimate"
         "401":
           $ref: "#/components/responses/Unauthorized"
+    delete:
+      operationId: removeHubCache
+      summary: Remove a cached repository from the local hub cache (server extension)
+      description: >-
+        Server extension. Deletes one models--<org>--<repo> directory from the
+        local hub cache after verifying that no active download or running engine
+        uses it.
+      parameters:
+        - name: repo
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The cached repository was removed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [repo, removed, freed_bytes]
+                properties:
+                  repo:
+                    type: string
+                  removed:
+                    type: boolean
+                  freed_bytes:
+                    type: integer
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
   /v1/hf/tree:
     get:
       operationId: hubTree

@@ -839,6 +839,12 @@ export function listHubCache(signal?: AbortSignal): Promise<HubCache> {
   return getJson<HubCache>("/v1/hf/cache", true, signal);
 }
 
+export function removeHubCache(
+  repo: string
+): Promise<{ repo: string; removed: boolean; freed_bytes: number }> {
+  return sendJson("DELETE", `/v1/hf/cache?${new URLSearchParams({ repo })}`);
+}
+
 export function listHubDownloads(
   signal?: AbortSignal
 ): Promise<{ downloads: HubDownloadJob[] }> {

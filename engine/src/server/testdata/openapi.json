@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "574f6b79fab676bc1834162edd5c193b3f30be42cae6dccad762b3ddb884a1f8",
+ "x-source-sha256": "496c32f67551b3de1048e85249da26e7fbd4281f0d151c9def4de91657bfe37a",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -4576,6 +4576,58 @@
      },
      "401": {
       "$ref": "#/components/responses/Unauthorized"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "removeHubCache",
+    "summary": "Remove a cached repository from the local hub cache (server extension)",
+    "description": "Server extension. Deletes one models--<org>--<repo> directory from the local hub cache after verifying that no active download or running engine uses it.",
+    "parameters": [
+     {
+      "name": "repo",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The cached repository was removed.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "repo",
+          "removed",
+          "freed_bytes"
+         ],
+         "properties": {
+          "repo": {
+           "type": "string"
+          },
+          "removed": {
+           "type": "boolean"
+          },
+          "freed_bytes": {
+           "type": "integer"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
      }
     }
    }

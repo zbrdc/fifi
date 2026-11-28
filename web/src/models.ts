@@ -18,6 +18,7 @@ import {
   listHubCache,
   listHubDownloads,
   removeEngine,
+  removeHubCache,
   searchHubModels,
   startHubDownload,
 } from "./api.js";
@@ -160,6 +161,10 @@ export function stopQuestion(id: string, memoryHeld: boolean): string {
       "returned until the server process restarts, and this server cannot load another " +
       "engine of this family before then."
     : `Stop engine ${id}? Running jobs on it are cancelled.`;
+}
+
+export function removeCacheQuestion(repo: string, bytes: number): string {
+  return `Remove ${repo} from the local cache? This deletes ${formatBytes(bytes)} from disk.`;
 }
 
 export function stoppedLine(
@@ -932,7 +937,47 @@ export class ModelsView {
       return [empty("No cached models match the current filter."), location];
     }
     const items = filtered.map((model) => {
-      const node = row(model.repo, `${formatBytes(model.bytes)} on disk`);
+      const activeEngine = this.engines.find(
+        (eng) =>
+          eng.state !== "stopped" &&
+          model.snapshots.some(
+            (snap) => eng.model_dir === snap.path || eng.model_dir.startsWith(snap.path + "/"),
+          ),
+      );
+      const isDownloading = this.downloads.some(
+        (job) => job.repo === model.repo && job.state === "downloading",
+      );
+      const removeBtn = button(
+        "Remove",
+        (control) => {
+          if (!window.confirm(removeCacheQuestion(model.repo, model.bytes))) return;
+          void this.act(
+            control,
+            async () => {
+              const res = await removeHubCache(model.repo);
+              return `Removed ${res.repo} from local cache (freed ${formatBytes(res.freed_bytes)}).`;
+            },
+            this.localFeedback,
+            () => {
+              void this.readBudget();
+            },
+          );
+        },
+        `Remove ${model.repo} from local cache`,
+      );
+      removeBtn.classList.add("btn-danger");
+      if (activeEngine) {
+        removeBtn.disabled = true;
+        removeBtn.title = `In use by engine ${activeEngine.id}; stop it before removing.`;
+      } else if (isDownloading) {
+        removeBtn.disabled = true;
+        removeBtn.title = "Download in progress; cancel it before removing.";
+      }
+      const headStatus = el("div", "", "models-result-badges");
+      if (activeEngine) headStatus.append(badge(`Serving (${activeEngine.id})`, "models-ready"));
+      headStatus.append(removeBtn);
+
+      const node = row(model.repo, `${formatBytes(model.bytes)} on disk`, headStatus);
       for (const snapshot of model.snapshots) {
         const item = el("div", "", "models-snapshot");
         const refs = model.refs.filter((ref) => ref.commit === snapshot.commit).map((ref) => ref.name);

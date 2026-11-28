@@ -143,7 +143,7 @@ export class MonitorView {
     this.requestDrawer.addEventListener("close", () => {
       const key = this.requestKey;
       this.requestKey = null;
-      if (section.hidden) return;
+      if (section.hidden || this.activeTab !== "requests") return;
       const trigger = Array.from(this.scroll.querySelectorAll<HTMLButtonElement>(".req-inspect"))
         .find((button) => button.dataset.request === key);
       (trigger ?? this.scroll.querySelector<HTMLButtonElement>(".monitor-refresh"))?.focus();

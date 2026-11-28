@@ -56,7 +56,10 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/engines/{id}", delete(super::engines::remove))
         .route("/v1/hf/search", get(super::hf::search))
-        .route("/v1/hf/cache", get(super::hf::cache))
+        .route(
+            "/v1/hf/cache",
+            get(super::hf::cache).delete(super::hf::remove_cache),
+        )
         .route("/v1/hf/tree", get(super::hf::tree))
         .route(
             "/v1/hf/downloads",
@@ -1396,6 +1399,7 @@ mod tests {
             ("DELETE", "/v1/engines/e1"),
             ("GET", "/v1/hf/search?q=a"),
             ("GET", "/v1/hf/cache"),
+            ("DELETE", "/v1/hf/cache?repo=a/b"),
             ("GET", "/v1/hf/tree?repo=a/b"),
             ("GET", "/v1/hf/downloads"),
             ("POST", "/v1/hf/downloads"),

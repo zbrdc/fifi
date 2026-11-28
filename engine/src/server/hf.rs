@@ -821,6 +821,71 @@ impl HfHub {
         })
     }
 
+    /// Removes one cached repository directory (`models--<org>--<repo>`) from the hub cache,
+    /// returning the reclaimed blob bytes. Refuses while a download for `repo` is active or when
+    /// the target is missing or not a plain directory inside `self.hub_dir`.
+    pub(crate) fn remove_cached_repo(&self, repo: &str) -> Result<u64, RemoveCacheError> {
+        if !valid_repo_id(repo) {
+            return Err(RemoveCacheError::BadRequest(format!(
+                "{repo} is not a hub repo id (org/name)"
+            )));
+        }
+        let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let downloading = jobs.iter().any(|job| {
+                job.repo == repo
+                    && job
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_active()
+            });
+            if downloading {
+                return Err(RemoveCacheError::BadRequest(format!(
+                    "cannot remove {repo}: a download is currently running; cancel it first"
+                )));
+            }
+        }
+        let repo_dir = repo_cache_dir(&self.hub_dir, repo);
+        let valid_child = repo_dir.parent() == Some(self.hub_dir.as_path())
+            && repo_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("models--"));
+        if !valid_child {
+            return Err(RemoveCacheError::BadRequest(format!(
+                "{repo} does not map to a cache directory"
+            )));
+        }
+        let meta = match std::fs::symlink_metadata(&repo_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(RemoveCacheError::NotFound(format!(
+                    "{repo} is not in the local cache"
+                )));
+            }
+            Err(err) => {
+                return Err(RemoveCacheError::BadRequest(format!(
+                    "cannot inspect {}: {err}",
+                    repo_dir.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(RemoveCacheError::BadRequest(format!(
+                "refusing to remove {}: not a plain cache directory",
+                repo_dir.display()
+            )));
+        }
+        let freed = dir_bytes(&repo_dir.join("blobs"));
+        std::fs::remove_dir_all(&repo_dir).map_err(|err| {
+            RemoveCacheError::BadRequest(format!("cannot remove {}: {err}", repo_dir.display()))
+        })?;
+        self.emit(&format!("cache removed {repo} ({freed} B)"));
+        Ok(freed)
+    }
+
     /// Refuses a start that would run beside what already runs: too
     /// many active jobs, or the same repo and revision twice.
     fn check_slots(&self, repo: &str, revision: &str) -> Result<(), String> {
@@ -1377,6 +1442,13 @@ pub(crate) enum CancelOutcome {
     Finished(&'static str),
 }
 
+/// Refusal reasons for removing a repository from the local hub cache.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RemoveCacheError {
+    BadRequest(String),
+    NotFound(String),
+}
+
 /// Drops the oldest finished jobs beyond the keep limit.
 fn prune_finished(jobs: &mut Vec<Arc<Job>>) {
     let finished = jobs
@@ -1897,6 +1969,70 @@ pub(crate) async fn cache(State(state): State<Arc<AppState>>) -> Json<serde_json
     Json(listing)
 }
 
+#[derive(Deserialize)]
+pub(crate) struct RemoveCacheParams {
+    repo: String,
+}
+
+fn engine_uses_repo_dir(model_dir: &Path, repo_dir: &Path) -> bool {
+    if model_dir.starts_with(repo_dir) {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(model_dir),
+        std::fs::canonicalize(repo_dir),
+    ) {
+        (Ok(m), Ok(r)) => m.starts_with(r),
+        _ => false,
+    }
+}
+
+/// DELETE /v1/hf/cache?repo=<org/name> — remove one cached repository from the local hub cache.
+pub(crate) async fn remove_cache(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<RemoveCacheParams>,
+) -> Result<Json<serde_json::Value>, ServerError> {
+    let repo = params.repo.trim().to_string();
+    if !valid_repo_id(&repo) {
+        return Err(EngError::BadRequest(format!("{repo} is not a hub repo id (org/name)")).into());
+    }
+    let hub = Arc::clone(state.hf());
+    let repo_dir = repo_cache_dir(hub.cache_dir(), &repo);
+    for entry in state.entries() {
+        if super::wire::state_name(entry.handle.state()) != "stopped"
+            && engine_uses_repo_dir(&entry.model_dir, &repo_dir)
+        {
+            return Err(EngError::BadRequest(format!(
+                "cannot remove {repo}: engine {} is using it; stop the engine first",
+                entry.id
+            ))
+            .into());
+        }
+    }
+    for worker in state.workers().snapshot() {
+        if worker.status.state != "stopped" && engine_uses_repo_dir(&worker.model_dir, &repo_dir) {
+            return Err(EngError::BadRequest(format!(
+                "cannot remove {repo}: engine {} is using it; stop the engine first",
+                worker.id
+            ))
+            .into());
+        }
+    }
+    let target = repo.clone();
+    let freed_bytes = tokio::task::spawn_blocking(move || hub.remove_cached_repo(&target))
+        .await
+        .map_err(|error| EngError::BadRequest(format!("cache removal failed: {error}")))?
+        .map_err(|err| match err {
+            RemoveCacheError::BadRequest(msg) => ServerError::from(EngError::BadRequest(msg)),
+            RemoveCacheError::NotFound(msg) => ServerError::NotFound(msg),
+        })?;
+    Ok(Json(serde_json::json!({
+        "repo": repo,
+        "removed": true,
+        "freed_bytes": freed_bytes,
+    })))
+}
+
 /// GET /v1/hf/tree — commit and files of one revision.
 pub(crate) async fn tree(
     State(state): State<Arc<AppState>>,
@@ -2243,5 +2379,32 @@ mod tests {
         );
         let listed = hub.cache(false);
         assert!(listed["free_bytes"].as_u64().is_some_and(|b| b > 0));
+    }
+
+    #[test]
+    fn remove_cached_repo_deletes_only_valid_cache_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = HfHub::new(
+            "http://127.0.0.1:1".to_string(),
+            dir.path().to_path_buf(),
+            None,
+        );
+        let repo_dir = repo_cache_dir(dir.path(), "org/model");
+        std::fs::create_dir_all(repo_dir.join("blobs")).expect("blobs");
+        std::fs::write(repo_dir.join("blobs").join("abc"), vec![0_u8; 2048]).expect("blob");
+        assert!(repo_dir.is_dir());
+
+        let freed = hub.remove_cached_repo("org/model").expect("remove");
+        assert_eq!(freed, 2048);
+        assert!(!repo_dir.exists());
+
+        assert!(matches!(
+            hub.remove_cached_repo("org/model"),
+            Err(RemoveCacheError::NotFound(_))
+        ));
+        assert!(matches!(
+            hub.remove_cached_repo("../escape"),
+            Err(RemoveCacheError::BadRequest(_))
+        ));
     }
 }

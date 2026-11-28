@@ -70,7 +70,13 @@ const stub = (url) => {
   if (url.includes("/v1/telemetry")) return { body: { gpus: [{ index: 0, name: "Test GPU", util_percent: 42, mem_used_bytes: 1073741824, mem_total_bytes: 8589934592, temp_c: 50, power_w: 100 }], source: "nvidia-smi", error: null } };
   if (url.includes("/v1/recent-requests")) return { body: { requests: [ROW], active: [ACTIVE] } };
   if (url.includes("/v1/engines")) return { body: { engines: [] } };
-  if (url.includes("/v1/hf/cache")) return { body: { hub_dir: "/demo/cache", free_bytes: 50 * 2 ** 30, models: [] } };
+  if (url.includes("/v1/hf/cache")) return { body: { hub_dir: "/demo/cache", free_bytes: 50 * 2 ** 30, models: [
+    {
+      repo: "org/cached-model", bytes: 4 * 2 ** 30,
+      refs: [{ name: "main", commit: "b".repeat(40) }],
+      snapshots: [{ commit: "b".repeat(40), path: "/demo/cache/models--org--cached-model/snapshots/" + "b".repeat(40), gguf: ["m.gguf"], complete: true, servable: true, families: ["qwen3_6_35b_a3b"] }],
+    },
+  ] } };
   if (url.includes("/v1/hf/downloads")) return { body: { downloads: [
     { id: 1, repo: "org/finished", revision: "main", state: "done" },
     { id: 2, repo: "org/active", revision: "main", state: "downloading" },
@@ -284,10 +290,17 @@ try {
     return tail.childElementCount;
   })()`);
   await waitFor(() => evaluate(`document.querySelector(".log-tail")?.childElementCount > ${eventCount}`), "new events after refresh");
-  check("event tail preserves reading position and keyboard focus", await evaluate(`(() => {
+  const tailCheck = await evaluate(`(() => {
     const tail = document.querySelector(".log-tail");
-    return tail.scrollTop === 40 && document.activeElement === tail;
-  })()`));
+    return {
+      ok: tail.scrollTop === 40 && document.activeElement === tail,
+      scrollTop: tail.scrollTop,
+      scrollHeight: tail.scrollHeight,
+      clientHeight: tail.clientHeight,
+      active: document.activeElement ? document.activeElement.tagName + "." + document.activeElement.className : "null",
+    };
+  })()`);
+  check("event tail preserves reading position and keyboard focus", tailCheck.ok, JSON.stringify(tailCheck));
   await evaluate(`document.querySelector('button[data-log-filter="downloads"]').click(); true`);
   check("event category filter narrows to download lines", await evaluate(`(() => {
     const lines = [...document.querySelectorAll(".log-tail .log-line")].map(el => el.textContent);
@@ -353,8 +366,11 @@ try {
       && [...view.querySelectorAll("a")].some(link => link.href.endsWith("/model-Q4_K_M.gguf"));
   })()`));
   await evaluate(`document.querySelector('button[data-models-tab="local"]').click(); true`);
-  check("Installed & Local tab exposes local path serve form and cache filter", await evaluate(`(() => {
-    return !!document.querySelector('.models-local-serve') && !!document.querySelector('.models-cache-toolbar');
+  check("Installed & Local tab exposes local path serve form, cache filter, and Remove action", await evaluate(`(() => {
+    const removeBtn = document.querySelector('button[aria-label="Remove org/cached-model from local cache"]');
+    return !!document.querySelector('.models-local-serve')
+      && !!document.querySelector('.models-cache-toolbar')
+      && !!removeBtn && !removeBtn.disabled;
   })()`));
 } catch (err) {
   check("browser run completed", false, String(err).slice(0, 300));

@@ -5,12 +5,13 @@ import {
   engineDetailLine,
   filterCachedModels,
   launchCapabilitiesFor,
+  removeCacheQuestion,
   statusOf,
   stopQuestion,
   stoppedLine,
   snapshotStatus,
 } from "./models.js";
-import { searchHubModels, startHubDownload, type HubDownloadJob } from "./api.js";
+import { removeHubCache, searchHubModels, startHubDownload, type HubDownloadJob } from "./api.js";
 import { assessFit, ggufVariants } from "./model-fit.js";
 
 test("GGUF size counts only the complete shard set for each quant", () => {
@@ -233,4 +234,31 @@ test("filterCachedModels filters by servability and repo substring", () => {
   strictEqual(filterCachedModels(models, "servable", "").map((m) => m.repo).join(","), "unsloth/Qwen3.6-GGUF");
   strictEqual(filterCachedModels(models, "other", "").map((m) => m.repo).join(","), "org/incomplete-repo");
   strictEqual(filterCachedModels(models, "all", "qwen").map((m) => m.repo).join(","), "unsloth/Qwen3.6-GGUF");
+});
+
+test("removeHubCache sends DELETE /v1/hf/cache and removeCacheQuestion names size", async () => {
+  strictEqual(
+    removeCacheQuestion("org/model", 2 * 1024 ** 3),
+    "Remove org/model from the local cache? This deletes 2.0 GiB from disk.",
+  );
+  const original = globalThis.fetch;
+  let method = "";
+  let target = "";
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    method = (init?.method ?? "GET").toUpperCase();
+    target = String(input);
+    return new Response(
+      JSON.stringify({ repo: "org/model", removed: true, freed_bytes: 1024 }),
+      { status: 200 },
+    );
+  }) as typeof fetch;
+  try {
+    const res = await removeHubCache("org/model");
+    strictEqual(method, "DELETE");
+    strictEqual(target, "/v1/hf/cache?repo=org%2Fmodel");
+    strictEqual(res.removed, true);
+    strictEqual(res.freed_bytes, 1024);
+  } finally {
+    globalThis.fetch = original;
+  }
 });
