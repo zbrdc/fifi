@@ -3483,7 +3483,7 @@ fn matvec_invariant_all_widths_1_to_16_match_single_column() {
     let stream = ctx.stream().expect("stream");
     let max_ncols = 16usize;
     for (ti, ty) in TYPES.into_iter().enumerate() {
-        for (k, rows) in [(1024usize, 13usize), (2304, 33), (2560, 17)] {
+        for (k, rows) in [(512usize, 13usize), (1024, 13), (2304, 33), (2560, 17)] {
             let seed = 0xB078_0000u64 + (ti as u64) * 10_000 + k as u64 + rows as u64;
             let (w, x_q8, row_bytes) = rig(&ctx, &stream, ty, k, rows, max_ncols, seed);
             let w_bytes = ty.weight_bytes(rows, k).expect("size");

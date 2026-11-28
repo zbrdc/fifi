@@ -296,13 +296,13 @@ impl CudaContext {
         invariant: bool,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
-        let raw = self.plan_matvec(&call, invariant)?;
         if call.ncols > 8 {
             return Err(EngError::BadRequest(format!(
                 "the CUDA matvec takes 1 to 8 columns, got {}",
                 call.ncols
             )));
         }
+        let raw = self.plan_matvec(&call, invariant)?;
         let row_bytes = q8_1_bytes(call.k, 1).expect("checked in plan_matvec");
         self.launch_on(stream, |stream_raw| {
             matvec_gguf_launch(

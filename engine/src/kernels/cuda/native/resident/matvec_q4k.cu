@@ -264,7 +264,8 @@ extern "C" int inference_cuda_matvec_q4k_launch(const inference_cuda_matvec_q4k_
                                                 size_t x_row_bytes, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        if (args == NULL || stream == NULL || x_row_bytes == 0 || (x_row_bytes & 3u) != 0) {
+        if (args == NULL || args->w == NULL || args->x_q8 == NULL || args->y == NULL ||
+            stream == NULL || x_row_bytes == 0 || (x_row_bytes & 3u) != 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int k = args->k;
@@ -273,7 +274,8 @@ extern "C" int inference_cuda_matvec_q4k_launch(const inference_cuda_matvec_q4k_
         if (k <= 0 || k % kQK != 0 || rows <= 0 || ncols <= 0 || ncols > 16) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        if (x_row_bytes < (size_t)(k / 32) * kXBlock) {
+        if (x_row_bytes < (size_t)(k / 32) * kXBlock ||
+            x_row_bytes > SIZE_MAX / (size_t)ncols) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const size_t w_bytes = (size_t)rows * (size_t)(k / kQK) * kBlockBytes;
