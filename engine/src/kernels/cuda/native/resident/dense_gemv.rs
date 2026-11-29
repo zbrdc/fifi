@@ -233,7 +233,7 @@ pub(in crate::kernels::cuda) struct DenseGemvRaw<'a> {
     pub(in crate::kernels::cuda) weight_visit: bool,
     /// The context's split-kernel choice (`DenseGroupPolicy::decode_split`).
     pub(in crate::kernels::cuda) decode_split: bool,
-    /// Opt-in Ampere TF32 Tensor Core prefill GEMM (`FIFI_CUDA_GEMM_FP_TC=1`).
+    /// Ampere TF32 Tensor Core prefill GEMM (default on; `FIFI_CUDA_GEMM_FP_TC=0` rolls back).
     pub(in crate::kernels::cuda) fp_tc: bool,
 }
 

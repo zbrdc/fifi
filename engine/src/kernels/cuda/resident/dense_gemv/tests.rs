@@ -7,9 +7,10 @@
 //! from the magnitudes of its terms (a lane adds `cols / 32` terms, then five butterfly levels).
 //! Every buffer carries 1 KiB of sentinel bytes around the used bytes and every `y` is
 //! pre-filled with a NaN pattern: elements the call must not write (the stride padding) must keep
-//! it, and the inputs must be unchanged. A result must not depend on `m`: token `t` of a call of
-//! `m` rows has the bits of the same row run alone. Each refusal is checked by its error text and
-//! must leave the output untouched. The suite runs with `--test-threads=1`.
+//! it, and the inputs must be unchanged. On the exact SIMT path (few rows, non-Ampere, odd
+//! `cols`, or `FIFI_CUDA_GEMM_FP_TC=0`), token `t` of a call of `m` rows has the bits of the same
+//! row run alone; Ampere TF32 prefill (`m >= 16`) matches within TF32 accuracy. Each refusal is
+//! checked by its error text and must leave the output untouched. The suite runs with `--test-threads=1`.
 
 use super::{DenseDtype, DenseGemvCall, DenseGemvShape, dense_gemv_bytes};
 use crate::EngError;
@@ -313,12 +314,17 @@ fn a_result_does_not_depend_on_the_number_of_rows_of_the_call() {
     let rig = Rig::new();
     let mut rng = Rng::new(0xD3_5E_6E_03);
     let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    let ampere = rig.ctx.is_ampere().unwrap_or(false);
+    let fp_tc = super::fp_tc_enabled();
     // 17 rows span two whole tiles of the row kernel and one partial one; 2563 columns take its
-    // scalar load path. Each row of a many-row call must keep the bits of a one-row call.
+    // scalar load path. Exact SIMT paths keep the bits of a one-row call; on Ampere with TF32
+    // prefill GEMM enabled (m >= 16, cols % 16 == 0), rows match within TF32 accuracy.
     for dtype in [DenseDtype::F16, DenseDtype::Bf16, DenseDtype::F32] {
         for (tokens, cols) in [(5, 2560), (17, 2560), (17, 2563)] {
             let many = Case::new(&mut rng, DenseGemvShape::packed(tokens, 48, cols), dtype);
             let together = run(&rig, &many, (0, 0, 0));
+            let uses_fp_tc = ampere && fp_tc && tokens >= 16 && cols.is_multiple_of(16);
+            let (mut num, mut den) = (0.0f64, 0.0f64);
             for t in 0..tokens {
                 let alone = Case {
                     shape: DenseGemvShape::packed(1, 48, cols),
@@ -327,10 +333,27 @@ fn a_result_does_not_depend_on_the_number_of_rows_of_the_call() {
                     x: many.x[t * cols..(t + 1) * cols].to_vec(),
                 };
                 let single = run(&rig, &alone, (0, 0, 0));
-                assert_eq!(
-                    bits(&single),
-                    bits(&together[t * 48..(t + 1) * 48]),
-                    "{dtype:?}, {tokens} rows of {cols}: row {t}"
+                let slice = &together[t * 48..(t + 1) * 48];
+                if uses_fp_tc {
+                    for (&g, &w) in slice.iter().zip(&single) {
+                        assert!(g.is_finite(), "{dtype:?}, {tokens} rows of {cols}: row {t}");
+                        let d = f64::from(g) - f64::from(w);
+                        num += d * d;
+                        den += f64::from(w) * f64::from(w);
+                    }
+                } else {
+                    assert_eq!(
+                        bits(&single),
+                        bits(slice),
+                        "{dtype:?}, {tokens} rows of {cols}: row {t}"
+                    );
+                }
+            }
+            if uses_fp_tc {
+                let nmse = num / den;
+                assert!(
+                    nmse < 5e-5,
+                    "{dtype:?}, {tokens} rows of {cols}: fp_tc NMSE {nmse:.3e} >= 5e-5"
                 );
             }
         }

@@ -210,6 +210,9 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_INKLING_CUDA_Q8_ACTIVATIONS` | off | `1` enables Q8 activation quantization on CUDA. |
 | `FIFI_INKLING_CUDA_PREFILL_TENSOR_CORE_PROJECTIONS` | on | `0` restores exact kernels instead of tensor-core GEMM for prefill > 8 rows. |
 | `FIFI_INKLING_CUDA_PREFILL_TENSOR_CORE_EXPERTS` | on | `0` restores dequantizing GEMM for device prompt prefill experts. |
+| `FIFI_INKLING_CUDA_PREFILL_ROWS` | auto (`512`–`2048`) | Explicit prompt prefill chunk rows on CUDA; when unset, reserves the `512`-row floor during placement and scales up to `2048` after KV residency when VRAM and host RAM allow. |
+| `FIFI_CUDA_GEMM_Q_CODEBOOK` | on | `0` rolls back codebook/2-bit prefill quant formats (`IQ1`/`IQ2`/`IQ3`/`IQ4`/`Q2_0`) from Ampere INT8 `gemm_q` to `gemm_dq`. |
+| `FIFI_CUDA_GEMM_FP_TC` | on | `0` rolls back `F32`/`BF16`/`F16` prefill projections (`m >= 16`) from Ampere TF32 Tensor Core GEMM to SIMT FP32 `dense_gemv`. |
 | `FIFI_INKLING_CUDA_PREFILL_WEIGHT_WINDOW` | `64` | Prefill weight window size on CUDA. |
 | `FIFI_INKLING_CUDA_PREFILL_ROUTER_INPUT_REUSE` | on | `0` disables gathering resident expert inputs from batched router input. |
 | `FIFI_INKLING_CUDA_PREFILL_Q8_ROW_REUSE` | on | `0` disables paired F32 activation rows for resident Q8_0 attention (SM75+). |

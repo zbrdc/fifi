@@ -97,9 +97,9 @@ impl GemmQType {
 
     /// Maps a default-enabled [`QuantType`] onto its `gemm_q` variant.
     ///
-    /// Codebook types are opt-in via [`Self::of_prefill`] (`FIFI_CUDA_GEMM_Q_CODEBOOK=1`) until
-    /// qualified, keeping callers that assume 16-column matvec fallback (such as `dflash2`) on
-    /// their existing default path.
+    /// Codebook types are enabled for prefill via [`Self::of_prefill`] (default on; set
+    /// `FIFI_CUDA_GEMM_Q_CODEBOOK=0` to roll back), keeping callers of [`Self::of`] that assume
+    /// 16-column matvec fallback (such as `dflash2`) on their existing path.
     pub(crate) fn of(ty: QuantType) -> Option<Self> {
         match ty {
             QuantType::Q50 => Some(Self::Q50),
@@ -128,12 +128,12 @@ impl GemmQType {
         }
     }
 
-    /// Maps a [`QuantType`] onto its `gemm_q` prefill variant, including codebook formats when
-    /// `FIFI_CUDA_GEMM_Q_CODEBOOK=1` is explicitly enabled (default off until qualified).
+    /// Maps a [`QuantType`] onto its `gemm_q` prefill variant, including codebook formats by
+    /// default on Ampere+ (`FIFI_CUDA_GEMM_Q_CODEBOOK=0` rolls back to `gemm_dq`).
     pub(crate) fn of_prefill(ty: QuantType) -> Option<Self> {
         Self::of(ty).or_else(|| {
             let enabled = std::env::var_os("FIFI_CUDA_GEMM_Q_CODEBOOK")
-                .is_some_and(|v| v.to_str() == Some("1"));
+                .is_none_or(|v| v.to_str() != Some("0"));
             enabled.then(|| Self::of_codebook(ty)).flatten()
         })
     }

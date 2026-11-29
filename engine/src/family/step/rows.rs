@@ -2655,7 +2655,7 @@ impl StepIo<'_, Cuda> {
                 y.range(0, n * rows * 4)?,
             )?);
         }
-        self.ctx.dense_gemv(
+        self.ctx.dense_gemv_exact(
             self.stream,
             DenseGemvCall {
                 shape: DenseGemvShape::packed(n, rows, cols),

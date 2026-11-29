@@ -213,8 +213,9 @@ fn the_plane_gemm_matches_the_chunk_gemm_bit_for_bit() {
     }
 }
 
-/// The plane gemm serves non-`gemm_q` quant types (`Q5_K`, `IQ3_XXS`, `IQ4_XS`) via `gemm_dq`
-/// alongside `gemm_q` types (`Q8_0`) across multiple planes while reusing one Q8_1 scratch buffer.
+/// The plane gemm serves non-`gemm_q` quant types (`Q5_K`) via `gemm_dq` alongside `gemm_q`
+/// types (`Q8_0`, `Q4_K`, and codebook formats `IQ3_XXS`, `IQ4_XS`) across multiple planes while
+/// reusing one Q8_1 scratch buffer.
 #[test]
 fn the_plane_gemm_serves_mixed_gemm_q_and_gemm_dq_types() {
     if !testkit::device_present("the_plane_gemm_serves_mixed_gemm_q_and_gemm_dq_types") {
@@ -284,7 +285,7 @@ fn the_plane_gemm_serves_mixed_gemm_q_and_gemm_dq_types() {
     for (i, &(ty, _, _, x)) in cases.iter().enumerate() {
         let w = weights_buf[i].range(0, weights_buf[i].bytes()).expect("w");
         let y = refs[i].range(0, ((m - 1) * ld_y + rows) * 4).expect("ref");
-        if ctx.is_ampere().expect("arch") && GemmQType::of(ty).is_some() {
+        if ctx.is_ampere().expect("arch") && GemmQType::of_prefill(ty).is_some() {
             let mut single = PlaneGemm::default();
             let weight = BorrowedNativeWeight::new(w, ty, k, rows).expect("borrowed");
             single

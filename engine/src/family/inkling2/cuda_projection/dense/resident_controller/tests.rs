@@ -107,11 +107,15 @@ fn outputs_match_host_across_full_and_tail_tiles() {
         shape,
         [(&truncated, DenseDtype::F32), weights[1], weights[2]],
     ));
+    let tf32_on = ctx.is_ampere().unwrap_or(false)
+        && crate::kernels::cuda::resident::dense_gemv::fp_tc_enabled();
     for count in [rows, scratch.tile_rows() + 1, 3] {
         let normalized = scratch
             .run(&ctx, weights, (&x[..count], &msg[..count], &gamma), EPS)
             .unwrap();
         let got = read(&ctx, normalized);
+        let tol = if tf32_on && count >= 16 { 2e-3 } else { 1.5e-5 };
+        let (mut num, mut den) = (0.0f64, 0.0f64);
         for (row, actual) in got.chunks_exact(h).enumerate() {
             let (x, msg) = (&x[row], &msg[row]);
             let inv = [scale(x, EPS.0), scale(msg, EPS.0)];
@@ -133,11 +137,17 @@ fn outputs_match_host_across_full_and_tail_tiles() {
             let inv = scale(&expected, EPS.1);
             for (i, (&actual, value)) in actual.iter().zip(expected).enumerate() {
                 let value = (value * inv) * gamma[i];
+                let diff = actual - value;
                 assert!(
-                    (actual - value).abs() <= 1.5e-5,
-                    "row {row} element {i}: {actual} vs {value}"
+                    actual.is_finite() && diff.abs() <= tol,
+                    "row {row} element {i}: {actual} vs {value} (tol {tol})"
                 );
+                num += f64::from(diff) * f64::from(diff);
+                den += f64::from(value) * f64::from(value);
             }
+        }
+        if tf32_on && count >= 16 {
+            assert!(num / den < 5e-5, "count {count}: TF32 NMSE {}", num / den);
         }
         assert_eq!(got.len(), count * h);
     }

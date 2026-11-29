@@ -182,6 +182,19 @@ impl CudaContext {
         self.launch_on(stream, move |stream_raw| dense_gemv_launch(stream_raw, raw))
     }
 
+    /// Projects `call` without TF32 Tensor Core acceleration, keeping the exact SIMT FP32 path
+    /// for callers on the exact route.
+    pub(crate) fn dense_gemv_exact(
+        &self,
+        stream: &DeviceStream,
+        call: DenseGemvCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let mut raw = self.plan_dense_gemv(&call)?;
+        raw.fp_tc = false;
+        self.launch_on(stream, move |stream_raw| dense_gemv_launch(stream_raw, raw))
+    }
+
     /// Direct opt-in Ampere TF32 Tensor Core launch for unit tests without global env mutation.
     #[cfg(test)]
     pub(crate) fn dense_gemv_fp_tc(
@@ -437,7 +450,7 @@ impl CudaContext {
                 DenseDtype::F32 | DenseDtype::Bf16 | DenseDtype::F16
             )
             && self.is_ampere().unwrap_or(false)
-            && std::env::var_os("FIFI_CUDA_GEMM_FP_TC").is_some_and(|v| v.to_str() == Some("1"));
+            && fp_tc_enabled();
         Ok(DenseGemvRaw {
             dims: call.shape.dims(),
             dtype: call.dtype,
@@ -449,6 +462,12 @@ impl CudaContext {
             fp_tc,
         })
     }
+}
+
+/// Whether Ampere TF32 Tensor Core prefill GEMM is enabled for `F32`/`BF16`/`F16` weights
+/// (`m >= 16`): default on, set `FIFI_CUDA_GEMM_FP_TC=0` to roll back to SIMT FP32.
+pub(crate) fn fp_tc_enabled() -> bool {
+    std::env::var_os("FIFI_CUDA_GEMM_FP_TC").is_none_or(|v| v.to_str() != Some("0"))
 }
 
 mod moe;
