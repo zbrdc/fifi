@@ -550,7 +550,7 @@ mod tests {
         );
 
         // Case-insensitive UUID exact and unique prefix match; ambiguous prefix stops parsing.
-        let by_uuid = filter_visible_devices(sample_gpus(), |g| g, Some("gpu-bbbb, GPU-AAAA-0000"));
+        let by_uuid = filter_visible_devices(sample_gpus(), |g| g, Some("gpu-bbbb, Gpu-AaAa-0000"));
         assert_eq!(
             by_uuid.iter().map(|g| g.index).collect::<Vec<_>>(),
             vec![1, 0]
