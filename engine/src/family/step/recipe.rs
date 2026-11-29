@@ -454,18 +454,18 @@ impl<'m, M: Model<D>, D: Device> DeviceWalk<'m, M, D> {
 
 #[cfg(feature = "native-cuda")]
 impl<M: Model> Visits for Walk<'_, M> {
-    fn count(&self) -> usize {
-        self.0.layers().len()
+    fn range(&self) -> std::ops::Range<usize> {
+        0..self.0.layers().len()
     }
 
-    fn begin(&self, n: usize) -> Result<(), EngError> {
+    fn begin(&mut self, n: usize) -> Result<(), EngError> {
         self.0.core().cur.set(0);
         self.0.begin(n)
     }
 
     /// The model's own entry runs first, so it still sees the states a rewind replaces (the
     /// last pass's, for a model that reads across passes); then a depth site marks or rewinds.
-    fn enter(&self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
+    fn enter(&mut self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
         self.0.enter(visit, n, p0)?;
         let Site::DepthAttention { repeat, .. } = DeviceWalk::new(self.0).layer(visit)?.site else {
             return Ok(());
@@ -482,7 +482,7 @@ impl<M: Model> Visits for Walk<'_, M> {
 
     /// A plain site reads the residual, and its feed-forward read adds the mixer rows in the
     /// same launch; the other sites read the input their mix writes.
-    fn read(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
+    fn read(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
         let (m, layer) = (self.0, DeviceWalk::new(self.0).layer(visit)?);
         let (core, io, h) = (m.core(), m.io(false), m.hidden());
         let cur = &core.resid[core.cur.get()];
@@ -556,7 +556,7 @@ impl<M: Model> Visits for Walk<'_, M> {
         m.tap(visit, half, Stage::Read)
     }
 
-    fn branch(&self, visit: usize, half: Half, n: usize, p0: usize) -> Result<(), EngError> {
+    fn branch(&mut self, visit: usize, half: Half, n: usize, p0: usize) -> Result<(), EngError> {
         let (m, layer) = (self.0, DeviceWalk::new(self.0).layer(visit)?);
         let (core, io) = (m.core(), m.io(m.exact(n)));
         match half {
@@ -606,7 +606,7 @@ impl<M: Model> Visits for Walk<'_, M> {
     /// A plain site adds the feed-forward rows into the other residual plane. A routed site
     /// merges each branch into both streams and ends on their mean. A mixed site writes the
     /// other plane after each branch.
-    fn apply(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
+    fn apply(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
         let walk = DeviceWalk::new(self.0);
         let (m, layer) = (self.0, walk.layer(visit)?);
         let (core, io, h) = (m.core(), m.io(false), m.hidden());
@@ -647,16 +647,16 @@ impl<M: Model> Visits for Walk<'_, M> {
 
 #[cfg(not(feature = "native-cuda"))]
 impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
-    fn count(&self) -> usize {
-        self.0.layers().len()
+    fn range(&self) -> std::ops::Range<usize> {
+        0..self.0.layers().len()
     }
 
-    fn begin(&self, n: usize) -> Result<(), EngError> {
+    fn begin(&mut self, n: usize) -> Result<(), EngError> {
         self.0.core().cur.set(0);
         self.0.begin(n)
     }
 
-    fn enter(&self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
+    fn enter(&mut self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
         self.0.enter(visit, n, p0)?;
         let Site::DepthAttention { repeat, .. } = self.layer(visit)?.site else {
             return Ok(());
@@ -671,7 +671,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
         }
     }
 
-    fn read(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
+    fn read(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
         let (m, layer) = (self.0, self.layer(visit)?);
         let (core, io, h) = (m.core(), m.io(false), m.hidden());
         let cur = &core.resid[core.cur.get()];
@@ -722,7 +722,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
         m.tap(visit, half, Stage::Read)
     }
 
-    fn branch(&self, visit: usize, half: Half, n: usize, p0: usize) -> Result<(), EngError> {
+    fn branch(&mut self, visit: usize, half: Half, n: usize, p0: usize) -> Result<(), EngError> {
         let (m, layer) = (self.0, self.layer(visit)?);
         let (core, io) = (m.core(), m.io(m.exact(n)));
         match half {
@@ -765,7 +765,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
         m.tap(visit, half, Stage::Branch)
     }
 
-    fn apply(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
+    fn apply(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
         let (m, layer) = (self.0, self.layer(visit)?);
         let (core, io, h) = (m.core(), m.io(false), m.hidden());
         let (cur, next) = (core.cur.get(), core.cur.get() ^ 1);
@@ -793,27 +793,27 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
 
 #[cfg(not(feature = "native-cuda"))]
 impl<M: Model<DefaultDevice>> Visits for Walk<'_, M> {
-    fn count(&self) -> usize {
-        DeviceWalk::<M, DefaultDevice>::new(self.0).count()
+    fn range(&self) -> std::ops::Range<usize> {
+        DeviceWalk::<M, DefaultDevice>::new(self.0).range()
     }
 
-    fn begin(&self, n: usize) -> Result<(), EngError> {
+    fn begin(&mut self, n: usize) -> Result<(), EngError> {
         DeviceWalk::<M, DefaultDevice>::new(self.0).begin(n)
     }
 
-    fn enter(&self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
+    fn enter(&mut self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
         DeviceWalk::<M, DefaultDevice>::new(self.0).enter(visit, n, p0)
     }
 
-    fn read(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
+    fn read(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
         DeviceWalk::<M, DefaultDevice>::new(self.0).read(visit, half, n)
     }
 
-    fn branch(&self, visit: usize, half: Half, n: usize, p0: usize) -> Result<(), EngError> {
+    fn branch(&mut self, visit: usize, half: Half, n: usize, p0: usize) -> Result<(), EngError> {
         DeviceWalk::<M, DefaultDevice>::new(self.0).branch(visit, half, n, p0)
     }
 
-    fn apply(&self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
+    fn apply(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
         DeviceWalk::<M, DefaultDevice>::new(self.0).apply(visit, half, n)
     }
 }

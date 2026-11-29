@@ -551,7 +551,7 @@ impl Raon1Device {
                 resid,
             )?;
             self.rows.set(1);
-            walk::visits(&Walk(self), 1, 0, |_, _| Ok(()))?;
+            walk::visits(&mut Walk(self), 1, 0, |_, _| Ok(()))?;
             self.queue_head(0)?;
             if let Some(vocab) = pick_vocab {
                 tail.pick(
@@ -739,7 +739,7 @@ impl Raon1Device {
             self.sc.core.resid[0].write_at(&self.stream, 0, &f32_bytes(&resid))?;
         }
         self.rows.set(n);
-        walk::visits(&Walk(&*self), n, pos0, |_, _| Ok(()))
+        walk::visits(&mut Walk(&*self), n, pos0, |_, _| Ok(()))
     }
 
     fn situ_join(&self) -> ffn::Join {

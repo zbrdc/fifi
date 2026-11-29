@@ -598,7 +598,7 @@ impl TokenWorkspace {
                     params,
                     stream,
                 };
-                walk::visits(&Walk(&step), 1, f.position, |_, _| Ok(()))?;
+                walk::visits(&mut Walk(&step), 1, f.position, |_, _| Ok(()))?;
                 let last = self.slots.last().ok_or_else(|| bad("empty token chain"))?;
                 let plane = *self
                     .chain

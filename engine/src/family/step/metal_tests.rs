@@ -341,7 +341,7 @@ fn metal_walk_plain_dense_ffn_and_head_matches_cpu_reference() {
 
         // Run the shared walk (Plain read + rms_norm, Relative mixer, Dense SwiGLU FFN via
         // dense_gemv for n=1 or dense_gemm for n=4, Plain apply + row_add).
-        walk::visits(&Walk(&model), n, 0, |_, _| Ok(())).expect("shared walk on Metal");
+        walk::visits(&mut Walk(&model), n, 0, |_, _| Ok(())).expect("shared walk on Metal");
 
         let final_plane = &model.core.resid[model.core.cur.get()];
         let last_row = final_plane
@@ -761,7 +761,7 @@ fn metal_walk_depth_attention_with_seal_mark_rewind_and_bank_matches_cpu_referen
                 .expect("DepthAttention Layer::check passes");
         }
 
-        walk::visits(&Walk(&model), n, 0, |_, _| Ok(())).expect("depth walk on Metal");
+        walk::visits(&mut Walk(&model), n, 0, |_, _| Ok(())).expect("depth walk on Metal");
         model.frame.drain().expect("drain depth walk frame");
 
         // CPU reference simulation of the 4-visit walk.
@@ -1324,7 +1324,7 @@ fn metal_walk_routed_moe_softmax_and_sigmoid_match_cpu_reference() {
                 .check(&model.io(false).map())
                 .expect("Layer::check Forward::Routed");
 
-            walk::visits(&Walk(&model), n, 0, |_, _| Ok(())).expect("walk Forward::Routed");
+            walk::visits(&mut Walk(&model), n, 0, |_, _| Ok(())).expect("walk Forward::Routed");
             model.frame.drain().expect("drain routed frame");
 
             let status = read_f32(&model.moe_scratch.status, 1)[0].to_bits();
@@ -2322,7 +2322,7 @@ fn metal_step_hybrid_deltanet_rotary_quantized_moe_decode_and_prefill_match_cpu(
             .write(0, &((p0 + 1) as i32).to_le_bytes())
             .unwrap();
         model.core.resid[0].write(0, &f32_bytes(tok)).unwrap();
-        walk::visits(&Walk(&model), 1, p0, |_, _| Ok(())).expect("decode step");
+        walk::visits(&mut Walk(&model), 1, p0, |_, _| Ok(())).expect("decode step");
         let logits = run_head(&model, 0);
         assert_eq!(read_f32(&model.attn_status, 1)[0].to_bits(), 0);
         assert_eq!(read_f32(&model.moe_scratch.status, 1)[0].to_bits(), 0);
@@ -2336,7 +2336,7 @@ fn metal_step_hybrid_deltanet_rotary_quantized_moe_decode_and_prefill_match_cpu(
     model.core.resid[0]
         .write(0, &f32_bytes(&prefill_flat))
         .unwrap();
-    walk::visits(&Walk(&model), 3, 0, |_, _| Ok(())).expect("chunk prefill");
+    walk::visits(&mut Walk(&model), 3, 0, |_, _| Ok(())).expect("chunk prefill");
     let prefill_tok2_logits = run_head(&model, 2);
 
     model.pos_buf.write(0, &3i32.to_le_bytes()).unwrap();
@@ -2344,7 +2344,7 @@ fn metal_step_hybrid_deltanet_rotary_quantized_moe_decode_and_prefill_match_cpu(
     model.core.resid[0]
         .write(0, &f32_bytes(&tokens[3]))
         .unwrap();
-    walk::visits(&Walk(&model), 1, 3, |_, _| Ok(())).expect("decode after prefill");
+    walk::visits(&mut Walk(&model), 1, 3, |_, _| Ok(())).expect("decode after prefill");
     let prefill_then_decode_logits = run_head(&model, 0);
     assert_eq!(read_f32(&model.attn_status, 1)[0].to_bits(), 0);
 
@@ -2584,7 +2584,7 @@ fn metal_step_hybrid_deltanet_rotary_quantized_moe_decode_and_prefill_match_cpu(
     model.core.resid[0]
         .write(0, &f32_bytes(&prefill_flat))
         .unwrap();
-    walk::visits(&Walk(&model), 3, 0, |_, _| Ok(())).expect("At::Row m=3 prefill");
+    walk::visits(&mut Walk(&model), 3, 0, |_, _| Ok(())).expect("At::Row m=3 prefill");
     let row_multi_logits = run_head(&model, 2);
     for (i, (&got, &want)) in row_multi_logits
         .iter()
