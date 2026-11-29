@@ -147,6 +147,22 @@ pub(crate) trait WindowModel: TokenStepper {
         VerifyStepKind::Replay
     }
 
+    /// Host-memory bytes of the trailing target-feature tap window captured on prefix save.
+    fn tap_snapshot_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Captures the trailing target-feature tap window for prefix reuse when the model records
+    /// conditioning taps.
+    fn snapshot_taps(&self) -> Option<super::taps::TapSnapshot> {
+        None
+    }
+
+    /// Restores a previously captured target-feature tap snapshot after prefix state restore.
+    fn restore_taps(&mut self, _snapshot: &super::taps::TapSnapshot) -> Result<()> {
+        Ok(())
+    }
+
     /// Keeps the rows and the state that `commit` names and drops the rest.
     fn commit_window(&mut self, commit: &Commit) -> Result<()>;
 }

@@ -273,7 +273,7 @@ pub(crate) fn start_with_sessions(
             effective_opts.max_drafts = Some(max_drafts);
             step.enable_verify_spec(max_drafts)?;
             let (head, visits) = (step.head_weight(), step.visit_count());
-            let (spec, active_k) = crate::family::step::spec_host::open_dflash2_executor(
+            let (mut spec, active_k) = crate::family::step::spec_host::open_dflash2_executor(
                 step,
                 Rc::clone(&ctx),
                 head,
@@ -286,9 +286,24 @@ pub(crate) fn start_with_sessions(
                 rows,
                 &effective_opts,
             )?;
+            let prefix_line = match plain_reuse {
+                Some(kept) => {
+                    let budget = crate::family::mem::host_store_budget(
+                        crate::family::mem::process_resident_bytes(),
+                    );
+                    spec = spec.with_reuse_limits(
+                        PREFILL_ROWS,
+                        budget,
+                        crate::family::step::keep::admit,
+                        kept,
+                    );
+                    format!(", prefix_store={}/{}", kept.roots, kept.entries)
+                }
+                None => String::new(),
+            };
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
             eprintln!(
-                "{} cuda: ready in {:.1} s; DFlash2 opt-in (k={active_k}, adaptive={}, tap={:?}) serves {rows} positions",
+                "{} cuda: ready in {:.1} s; DFlash2 opt-in (k={active_k}, adaptive={}, tap={:?}{prefix_line}) serves {rows} positions",
                 model.family,
                 began.elapsed().as_secs_f64(),
                 opts.adaptive,

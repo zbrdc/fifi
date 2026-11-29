@@ -108,6 +108,24 @@ pub(crate) trait StepVerifyBackend {
         None
     }
 
+    /// Host-memory bytes of the trailing target-feature tap window captured on prefix save.
+    fn tap_snapshot_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Captures the trailing target-feature tap window for prefix reuse.
+    fn snapshot_taps(&self) -> Option<crate::family::speculate::taps::TapSnapshot> {
+        None
+    }
+
+    /// Restores a previously captured target-feature tap snapshot after prefix state restore.
+    fn restore_taps(
+        &mut self,
+        _snapshot: &crate::family::speculate::taps::TapSnapshot,
+    ) -> Result<(), EngError> {
+        Ok(())
+    }
+
     /// Notifies the backend of the committed row count after a verify window finishes.
     ///
     /// Pure-attention backends (`kept_bytes() == 0`) do not take a recurrent rollback snapshot;
@@ -615,6 +633,21 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
 
     fn last_verify_step_kind(&self) -> VerifyStepKind {
         self.backend.last_verify_step_kind()
+    }
+
+    fn tap_snapshot_bytes(&self) -> u64 {
+        self.backend.tap_snapshot_bytes()
+    }
+
+    fn snapshot_taps(&self) -> Option<crate::family::speculate::taps::TapSnapshot> {
+        self.backend.snapshot_taps()
+    }
+
+    fn restore_taps(
+        &mut self,
+        snapshot: &crate::family::speculate::taps::TapSnapshot,
+    ) -> Result<(), EngError> {
+        self.backend.restore_taps(snapshot)
     }
 
     fn commit_window(&mut self, commit: &Commit) -> Result<(), EngError> {

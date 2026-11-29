@@ -4893,3 +4893,667 @@ fn loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup()
     assert!(prod.nvme_write_bytes > 0, "expected NVMe spill writes: {prod:?}");
     assert!(prod.nvme_read_bytes > 0, "expected NVMe recall reads: {prod:?}");
 }
+
+/// Multi-turn long-context coding benchmark for SenseNova-Loop-9B + DFlash2 with `PrefixStore`
+/// reuse (recurrent GDN state + trailing 2,112-row `FeatureTapBuffer` snapshots).
+///
+/// Builds realistic 32K, 64K, and 128K code-review/refactoring sessions directly from real Rust
+/// and CUDA source files in this repository, runs 4 turns per context (`Turn 1` cold + `Turns 2-4`
+/// prefix-restored warm, 512-token code outputs by default), verifies exact greedy parity across
+/// every turn (plus optional cold-vs-restored Turn 2 bit-identity check), and records separate
+/// restore, delta-prefill, TTFT, decode, total-turn, graph-replay, embed-cache, VRAM, and epoch
+/// power windows for draft-off, fixed `k=3`, and `adaptive (cap=4)`.
+#[test]
+#[ignore = "requires SENSENOVA_GGUF and FIFI_TEST_SENSENOVA_DFLASH2_GGUF on GPU"]
+fn sensenova_dflash2_multiturn_coding_bench() {
+    use crate::family::executor::{ExecutorOps, GenerationState};
+    use crate::family::session::{DecodeSession, SaveKind, StoreLimits};
+    use crate::family::step::spec_host::{
+        Dflash2ServeOptions, Dflash2TapMode, open_dflash2_executor,
+    };
+    use crate::family::step::stepper::serial_reuse_limits;
+    use crate::tokenizer::IncrementalDecoder;
+    use crate::tokenizer::gguf::bundle_from_gguf;
+
+    const CODING_LIMITS: StoreLimits = StoreLimits {
+        roots: 1,
+        entries: 4,
+    };
+
+    let Some(target_path) = std::env::var_os("SENSENOVA_GGUF") else {
+        panic!("set SENSENOVA_GGUF to SenseNova-Loop-9B GGUF");
+    };
+    let Some(drafter_path) = std::env::var_os("FIFI_TEST_SENSENOVA_DFLASH2_GGUF") else {
+        panic!("set FIFI_TEST_SENSENOVA_DFLASH2_GGUF to SenseNova-Loop-9B DFlash2 GGUF");
+    };
+    if !device_present("sensenova_dflash2_multiturn_coding_bench") {
+        panic!("CUDA device not present");
+    }
+
+    let gen_tokens: u32 = std::env::var("FIFI_CODING_GEN_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512);
+    let num_turns: usize = std::env::var("FIFI_CODING_TURNS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4)
+        .clamp(2, 6);
+    let verify_cold_turn2 = std::env::var("FIFI_CODING_VERIFY_COLD_TURN2")
+        .map_or(true, |v| v != "0");
+    let ctx_lengths: Vec<usize> = std::env::var("FIFI_CODING_CTX_LIST")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .filter_map(|p| p.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 2048)
+                .collect()
+        })
+        .filter(|v: &Vec<usize>| !v.is_empty())
+        .unwrap_or_else(|| vec![32768, 65536, 131072]);
+
+    let repo_src = std::env::var("FIFI_CODING_REPO_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src")));
+    let corpus_files = [
+        "family/executor.rs",
+        "family/step/spec_host.rs",
+        "family/step/verify.rs",
+        "family/speculate/taps.rs",
+        "family/speculate/driver.rs",
+        "family/speculate/planner.rs",
+        "family/project/gguf.rs",
+        "family/qwen/cuda/serve.rs",
+        "kernels/cuda/native/resident/attn_decode_loop.cu",
+        "kernels/cuda/native/resident/dflash2_ops.cu",
+        "family/session.rs",
+    ];
+    let mut repo_bundle = String::from(
+        "System: You are a senior Rust and CUDA systems engineer reviewing and extending an LLM inference engine. Respond with concrete Rust code, invariants, and targeted unit tests.\n\n",
+    );
+    for rel in corpus_files {
+        let full = repo_src.join(rel);
+        let text = std::fs::read_to_string(&full)
+            .unwrap_or_else(|e| panic!("read {}: {e}", full.display()));
+        repo_bundle.push_str(&format!("// ===== FILE: engine/src/{rel} =====\n"));
+        repo_bundle.push_str(&text);
+        repo_bundle.push('\n');
+    }
+
+    let ctx = Rc::new(CudaContext::new().expect("cuda context"));
+    let gguf = Arc::new(
+        GgufWeights::open_any_type(
+            std::path::Path::new(&target_path),
+            GgufLimits {
+                max_header_bytes: 32 << 20,
+                max_tensor_bytes: 8 << 30,
+            },
+            None,
+        )
+        .expect("open target gguf"),
+    );
+    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
+    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    let bundle = bundle_from_gguf(std::path::Path::new(&target_path)).expect("gguf tokenizer");
+    let tok = bundle.tokenizer();
+    let eos = bundle.eos_token_ids().to_vec();
+    let vocab = model.shape.vocab;
+    let hidden = model.shape.hidden;
+
+    let repo_tokens = tok.encode(&repo_bundle).expect("encode repo corpus");
+    let turn1_suffix = tok
+        .encode("\nUser (Turn 1): Audit prefix save/restore invariants across `SerialDecode`, `SpeculativeDecode`, and `FeatureTapBuffer`, then write a concise Rust design and helper implementation ensuring zero stale tap rows after rollback or prefix restore.\n\nAssistant:\n")
+        .expect("encode turn1 suffix");
+    let followup_prompts: Vec<Vec<u32>> = [
+        "\nUser (Turn 2): Now write targeted Rust unit tests covering lattice alignment, trailing tap window pruning across multiple turns, and fail-closed shape mismatch handling.\n\nAssistant:\n",
+        "\nUser (Turn 3): Next, inspect `attn_decode_loop.cu` and `spec_host.rs` in the repository context above and propose concrete guardrails to guarantee bit-exact parity across split-K chunk boundaries and CUDA Graph replay.\n\nAssistant:\n",
+        "\nUser (Turn 4): Finally, summarize the exact host RAM and GPU VRAM budget of multi-turn prefix reuse at 32K, 64K, and 128K context and write a Rust validation checklist function.\n\nAssistant:\n",
+        "\nUser (Turn 5): Add a regression test verifying `drop_above` evicts deeper tips whenever a shorter prefix is restored.\n\nAssistant:\n",
+        "\nUser (Turn 6): Summarize the final review checklist in concise Rust doc comments.\n\nAssistant:\n",
+    ]
+    .iter()
+    .map(|s| tok.encode(s).expect("encode followup"))
+    .collect();
+
+    let epoch_ms = || -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    };
+    let percentile = |samples: &[f64], p: f64| -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let idx =
+            ((p * (sorted.len().saturating_sub(1)) as f64).round() as usize).min(sorted.len() - 1);
+        sorted[idx]
+    };
+
+    let host_rss_mib = || -> f64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find(|line| line.starts_with("VmRSS:"))
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .and_then(|kb| kb.parse::<f64>().ok())
+            })
+            .map_or(0.0, |kb| kb / 1024.0)
+    };
+
+    const PIECE: usize = super::step::PREFILL_ROWS;
+    // Prefills `prompt[start..]` in `PIECE`-sized chunks, returning `(delta_prefill_sec, save_prefix_ms)`
+    // so initial D2H state export + tap snapshot cost is measured separately from prefill compute.
+    let prefill_with_saves =
+        |exec: &mut dyn ExecutorOps<Session = DecodeSession>,
+         st: &mut DecodeSession,
+         prompt: &[u32],
+         start: usize,
+         root_pos: usize|
+         -> (f64, f64) {
+            let mut pos = start;
+            let aligned_tip = (prompt.len() / PIECE) * PIECE;
+            let mut prefill_sec = 0.0f64;
+            let mut save_ms = 0.0f64;
+            while pos < prompt.len() {
+                let next = (pos + PIECE).min(prompt.len());
+                let tp = std::time::Instant::now();
+                exec.prefill(st, &prompt[pos..next]).expect("prefill piece");
+                prefill_sec += tp.elapsed().as_secs_f64();
+                pos = next;
+                if pos == root_pos && pos < prompt.len() {
+                    let ts = std::time::Instant::now();
+                    let _ = exec.save_prefix(st, &prompt[..pos], SaveKind::Root);
+                    save_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                } else if pos == aligned_tip && pos.is_multiple_of(PIECE) {
+                    let ts = std::time::Instant::now();
+                    let _ = exec.save_prefix(st, &prompt[..pos], SaveKind::Tip);
+                    save_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
+            (prefill_sec, save_ms)
+        };
+
+    let mut context_reports = Vec::new();
+    for (ctx_idx, &ctx_len) in ctx_lengths.iter().enumerate() {
+        // Align Turn 1 prompt to a `PIECE` multiple so Turn 1 Tip saves cleanly at `ctx_len`.
+        let aligned_ctx = (ctx_len / PIECE) * PIECE;
+        let need_repo = aligned_ctx.saturating_sub(turn1_suffix.len());
+        let mut turn1_prompt = Vec::with_capacity(aligned_ctx);
+        while turn1_prompt.len() < need_repo {
+            let take = (need_repo - turn1_prompt.len()).min(repo_tokens.len());
+            turn1_prompt.extend_from_slice(&repo_tokens[..take]);
+        }
+        turn1_prompt.extend_from_slice(&turn1_suffix);
+        assert_eq!(turn1_prompt.len(), aligned_ctx);
+
+        let max_total_tokens = aligned_ctx
+            + num_turns * (gen_tokens as usize + 128)
+            + 256;
+        let cache_rows = max_total_tokens;
+        let root_pos = (4096usize.min(aligned_ctx / 2) / PIECE) * PIECE;
+
+        eprintln!(
+            "\n=== Multi-turn coding benchmark: ctx={aligned_ctx} turns={num_turns} gen={gen_tokens} cache_rows={cache_rows} ==="
+        );
+
+        // 1. Draft-off baseline with `SerialDecode` PrefixStore.
+        let (baseline_turn_prompts, baseline_turn_outputs, baseline_turns_json) = {
+            let step = LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
+                .expect("open coding baseline step");
+            let card = CardStep::new(step, &gguf, &model).expect("card step");
+            assert!(card.picks_on_device());
+            let (mut exec, mut st) =
+                serial_reuse_limits(card, eos.clone(), vocab, cache_rows, PIECE, CODING_LIMITS);
+
+            // Warm CUDA graph once on a tiny prefix before Turn 1.
+            {
+                exec.reset(&mut st).unwrap();
+                exec.prefill(&mut st, &turn1_prompt[..64]).unwrap();
+                let mut g = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(8);
+                while exec.decode(&mut st, &mut g).unwrap().finish.is_none() {}
+            }
+
+            let mut history_prompt = turn1_prompt.clone();
+            let mut turn_prompts = Vec::with_capacity(num_turns);
+            let mut turn_outputs = Vec::with_capacity(num_turns);
+            let mut turns_json = Vec::with_capacity(num_turns);
+
+            for turn in 0..num_turns {
+                turn_prompts.push(history_prompt.clone());
+                exec.reset(&mut st).unwrap();
+                let pf_t0_ms = epoch_ms();
+                let t_restore = std::time::Instant::now();
+                let restored = if turn > 0 {
+                    exec.restore_prefix_under(&mut st, &history_prompt, history_prompt.len())
+                        .expect("restore baseline prefix")
+                } else {
+                    0
+                };
+                let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
+                if turn > 0 {
+                    assert!(
+                        restored > 0,
+                        "expected baseline prefix hit on turn {}",
+                        turn + 1
+                    );
+                }
+                let (delta_prefill_sec, save_prefix_ms) =
+                    prefill_with_saves(&mut exec, &mut st, &history_prompt, restored, root_pos);
+                let pf_t1_ms = epoch_ms();
+
+                let mut g =
+                    GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(gen_tokens);
+                let mut out = Vec::new();
+                let mut token_itl_ms = Vec::new();
+                let dec_t0_ms = epoch_ms();
+                let t_dec = std::time::Instant::now();
+                let mut first_step_ms = 0.0f64;
+                loop {
+                    let s0 = std::time::Instant::now();
+                    let batch = exec.decode(&mut st, &mut g).unwrap();
+                    let dt_ms = s0.elapsed().as_secs_f64() * 1000.0;
+                    let n = batch.tokens.len();
+                    if out.is_empty() {
+                        first_step_ms = dt_ms;
+                    } else if n > 0 {
+                        for _ in 0..n {
+                            token_itl_ms.push(dt_ms / n as f64);
+                        }
+                    }
+                    out.extend(batch.tokens);
+                    if batch.finish.is_some() {
+                        break;
+                    }
+                }
+                let decode_sec = t_dec.elapsed().as_secs_f64();
+                let dec_t1_ms = epoch_ms();
+                let ttft_ms =
+                    restore_ms + save_prefix_ms + delta_prefill_sec * 1000.0 + first_step_ms;
+                let total_turn_sec =
+                    (restore_ms + save_prefix_ms) / 1000.0 + delta_prefill_sec + decode_sec;
+                let decode_tok_s = out.len() as f64 / decode_sec.max(1e-9);
+                let info = ctx.memory_info().expect("memory_info");
+                let used_mib = (info.total - info.free) as f64 / (1024.0 * 1024.0);
+                let free_mib = info.free as f64 / (1024.0 * 1024.0);
+                let rss_mib = host_rss_mib();
+                let delta_tokens = history_prompt.len().saturating_sub(restored);
+                let hit_pct = 100.0 * restored as f64 / history_prompt.len().max(1) as f64;
+                eprintln!(
+                    "ctx={aligned_ctx:6} turn={} draft-off : prompt={:6} restored={:6} ({:5.1}%) delta={:5} | restore={restore_ms:5.2}ms save={save_prefix_ms:5.2}ms ttft={ttft_ms:8.1}ms | decode={decode_tok_s:6.2} tok/s (1.000x) itl50={:.2}ms | turn={total_turn_sec:6.2}s | vram={used_mib:.1} MiB rss={rss_mib:.0} MiB",
+                    turn + 1,
+                    history_prompt.len(),
+                    restored,
+                    hit_pct,
+                    delta_tokens,
+                    percentile(&token_itl_ms, 0.50),
+                );
+                let mut turn_obj = serde_json::json!({
+                    "turn": turn + 1,
+                    "prompt_tokens": history_prompt.len(),
+                    "restored_tokens": restored,
+                    "delta_tokens": delta_tokens,
+                    "prefix_hit_pct": hit_pct,
+                    "restore_ms": restore_ms,
+                    "save_prefix_ms": save_prefix_ms,
+                    "delta_prefill_sec": delta_prefill_sec,
+                    "ttft_ms": ttft_ms,
+                    "decode_sec": decode_sec,
+                    "total_turn_sec": total_turn_sec,
+                    "decode_tokens": out.len(),
+                    "decode_tok_s": decode_tok_s,
+                    "speedup_vs_draft_off": 1.0,
+                    "turn_speedup_vs_draft_off": 1.0,
+                });
+                let extra = serde_json::json!({
+                    "itl_p50_ms": percentile(&token_itl_ms, 0.50),
+                    "itl_p95_ms": percentile(&token_itl_ms, 0.95),
+                    "itl_p99_ms": percentile(&token_itl_ms, 0.99),
+                    "peak_vram_mib": used_mib,
+                    "free_vram_mib": free_mib,
+                    "host_rss_mib": rss_mib,
+                    "turn_t0_ms": pf_t0_ms,
+                    "turn_t1_ms": dec_t1_ms,
+                    "prefill_t0_ms": pf_t0_ms,
+                    "prefill_t1_ms": pf_t1_ms,
+                    "decode_t0_ms": dec_t0_ms,
+                    "decode_t1_ms": dec_t1_ms,
+                });
+                turn_obj
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                turns_json.push(turn_obj);
+                turn_outputs.push(out.clone());
+                if turn + 1 < num_turns
+                    && let Some(followup) = followup_prompts.get(turn)
+                {
+                    history_prompt.extend_from_slice(&out);
+                    history_prompt.extend_from_slice(followup);
+                }
+            }
+            (turn_prompts, turn_outputs, turns_json)
+        };
+
+        // 2. Compare DFlash2 fixed `k=3` and `adaptive (cap=4)` with `PrefixStore` + `TapSnapshot`.
+        let mut config_reports = Vec::new();
+        for (label, k, adaptive) in [("k=3", 3usize, false), ("adaptive", 4usize, true)] {
+            let mut step =
+                LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
+                    .expect("open coding spec step");
+            step.enable_verify_spec(k).expect("enable_verify_spec");
+            let head = step.head_weight();
+            let visits = step.visit_count();
+            let opts = Dflash2ServeOptions {
+                drafter_path: std::path::PathBuf::from(&drafter_path),
+                max_drafts: Some(k),
+                adaptive,
+                tap_mode: Dflash2TapMode::Pre,
+                verify_graphs: true,
+            };
+            let (exec, active_k) = open_dflash2_executor(
+                step,
+                Rc::clone(&ctx),
+                head,
+                &gguf,
+                vocab,
+                hidden,
+                visits,
+                eos.clone(),
+                vocab,
+                cache_rows,
+                &opts,
+            )
+            .expect("open_dflash2_executor");
+            assert_eq!(active_k, k);
+            let budget = crate::family::mem::host_store_budget(
+                crate::family::mem::process_resident_bytes(),
+            );
+            let mut exec = exec.with_reuse_limits(
+                PIECE,
+                budget,
+                crate::family::step::keep::admit,
+                CODING_LIMITS,
+            );
+
+            // Short warmup on 64 tokens so kernels/graphs initialize before Turn 1.
+            {
+                let mut st = DecodeSession::default();
+                exec.reset(&mut st).unwrap();
+                exec.prefill(&mut st, &turn1_prompt[..64]).unwrap();
+                let mut g = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(6);
+                while exec.decode(&mut st, &mut g).unwrap().finish.is_none() {}
+            }
+
+            let mut st = DecodeSession::default();
+            let mut turns_json = Vec::with_capacity(num_turns);
+            let mut cold_turn2_verified = false;
+
+            for turn in 0..num_turns {
+                let prompt = &baseline_turn_prompts[turn];
+                let _ = crate::family::step::spec_host::take_verify_graph_counts();
+                exec.speculator_mut().stats = Default::default();
+                exec.speculator_mut().timing = Default::default();
+                let (ec_h0, ec_m0) = exec.model().backend().embed_cache_stats();
+
+                exec.reset(&mut st).unwrap();
+                let pf_t0_ms = epoch_ms();
+                let t_restore = std::time::Instant::now();
+                let restored = if turn > 0 {
+                    exec.restore_prefix_under(&mut st, prompt, prompt.len())
+                        .expect("restore spec prefix")
+                } else {
+                    0
+                };
+                let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
+                if turn > 0 {
+                    assert!(
+                        restored > 0,
+                        "expected DFlash2 prefix hit for {label} on turn {}",
+                        turn + 1
+                    );
+                }
+                let (delta_prefill_sec, save_prefix_ms) =
+                    prefill_with_saves(&mut exec, &mut st, prompt, restored, root_pos);
+                let pf_t1_ms = epoch_ms();
+
+                let mut g =
+                    GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(gen_tokens);
+                let mut out = Vec::new();
+                let mut token_itl_ms = Vec::new();
+                let dec_t0_ms = epoch_ms();
+                let t_dec = std::time::Instant::now();
+                let mut first_step_ms = 0.0f64;
+                loop {
+                    let s0 = std::time::Instant::now();
+                    let batch = exec.decode(&mut st, &mut g).unwrap();
+                    let dt_ms = s0.elapsed().as_secs_f64() * 1000.0;
+                    let n = batch.tokens.len();
+                    if out.is_empty() {
+                        first_step_ms = dt_ms;
+                    } else if n > 0 {
+                        for _ in 0..n {
+                            token_itl_ms.push(dt_ms / n as f64);
+                        }
+                    }
+                    out.extend(batch.tokens);
+                    if batch.finish.is_some() {
+                        break;
+                    }
+                }
+                let decode_sec = t_dec.elapsed().as_secs_f64();
+                let dec_t1_ms = epoch_ms();
+                assert_eq!(
+                    out,
+                    baseline_turn_outputs[turn],
+                    "exact greedy parity mismatch for {label} at ctx={aligned_ctx} turn={}",
+                    turn + 1
+                );
+
+                let stats = &exec.speculator().stats;
+                let timing = exec.speculator().timing();
+                let (verify_captures, verify_replays) =
+                    crate::family::step::spec_host::take_verify_graph_counts();
+                let (ec_h1, ec_m1) = exec.model().backend().embed_cache_stats();
+                let ec_hits = ec_h1.saturating_sub(ec_h0);
+                let ec_misses = ec_m1.saturating_sub(ec_m0);
+                let info = ctx.memory_info().expect("memory_info");
+                let used_mib = (info.total - info.free) as f64 / (1024.0 * 1024.0);
+                let free_mib = info.free as f64 / (1024.0 * 1024.0);
+                let rss_mib = host_rss_mib();
+                let ttft_ms =
+                    restore_ms + save_prefix_ms + delta_prefill_sec * 1000.0 + first_step_ms;
+                let total_turn_sec =
+                    (restore_ms + save_prefix_ms) / 1000.0 + delta_prefill_sec + decode_sec;
+                let decode_tok_s = out.len() as f64 / decode_sec.max(1e-9);
+                let base_dec = baseline_turns_json[turn]["decode_tok_s"]
+                    .as_f64()
+                    .unwrap_or(1.0);
+                let base_turn_sec = baseline_turns_json[turn]["total_turn_sec"]
+                    .as_f64()
+                    .unwrap_or(1.0);
+                let speedup = decode_tok_s / base_dec.max(1e-9);
+                let turn_speedup = base_turn_sec / total_turn_sec.max(1e-9);
+                let tok_per_step = if stats.windows > 0 {
+                    (stats.windows + stats.accepted) as f64 / stats.windows as f64
+                } else {
+                    1.0
+                };
+                let delta_tokens = prompt.len().saturating_sub(restored);
+                let hit_pct = 100.0 * restored as f64 / prompt.len().max(1) as f64;
+                eprintln!(
+                    "ctx={aligned_ctx:6} turn={} {label:9}: prompt={:6} restored={:6} ({:5.1}%) delta={:5} | restore={restore_ms:5.2}ms save={save_prefix_ms:5.2}ms ttft={ttft_ms:8.1}ms | decode={decode_tok_s:6.2} tok/s ({speedup:.3}x) itl50={:.2}ms | t/s={tok_per_step:.2} drft={:.2}ms ver={:.2}ms | g={verify_captures}c/{verify_replays}r ec={ec_hits}h/{ec_misses}m | turn={total_turn_sec:6.2}s ({turn_speedup:.3}x) | vram={used_mib:.1} MiB rss={rss_mib:.0} MiB",
+                    turn + 1,
+                    prompt.len(),
+                    restored,
+                    hit_pct,
+                    delta_tokens,
+                    percentile(&token_itl_ms, 0.50),
+                    timing.mean_draft_ms(),
+                    timing.mean_verify_ms(),
+                );
+                let mut turn_obj = serde_json::json!({
+                    "turn": turn + 1,
+                    "prompt_tokens": prompt.len(),
+                    "restored_tokens": restored,
+                    "delta_tokens": delta_tokens,
+                    "prefix_hit_pct": hit_pct,
+                    "restore_ms": restore_ms,
+                    "save_prefix_ms": save_prefix_ms,
+                    "delta_prefill_sec": delta_prefill_sec,
+                    "ttft_ms": ttft_ms,
+                    "decode_sec": decode_sec,
+                    "total_turn_sec": total_turn_sec,
+                    "decode_tokens": out.len(),
+                    "decode_tok_s": decode_tok_s,
+                    "speedup_vs_draft_off": speedup,
+                    "turn_speedup_vs_draft_off": turn_speedup,
+                    "itl_p50_ms": percentile(&token_itl_ms, 0.50),
+                    "itl_p95_ms": percentile(&token_itl_ms, 0.95),
+                    "itl_p99_ms": percentile(&token_itl_ms, 0.99),
+                    "tokens_per_step": tok_per_step,
+                    "windows": stats.windows,
+                    "drafts_proposed": stats.drafted,
+                    "drafts_accepted": stats.accepted,
+                });
+                let extra = serde_json::json!({
+                    "mean_draft_ms": timing.mean_draft_ms(),
+                    "mean_verify_ms": timing.mean_verify_ms(),
+                    "verify_graph_captures": verify_captures,
+                    "verify_graph_replays": verify_replays,
+                    "embed_cache_hits": ec_hits,
+                    "embed_cache_misses": ec_misses,
+                    "peak_vram_mib": used_mib,
+                    "free_vram_mib": free_mib,
+                    "host_rss_mib": rss_mib,
+                    "exact_parity": true,
+                    "turn_t0_ms": pf_t0_ms,
+                    "turn_t1_ms": dec_t1_ms,
+                    "prefill_t0_ms": pf_t0_ms,
+                    "prefill_t1_ms": pf_t1_ms,
+                    "decode_t0_ms": dec_t0_ms,
+                    "decode_t1_ms": dec_t1_ms,
+                });
+                turn_obj
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                turns_json.push(turn_obj);
+            }
+
+            // Optional cold-vs-restored Turn 2 + branched-from-Root exactness check on first context.
+            let mut branch_verified = false;
+            if verify_cold_turn2 && ctx_idx == 0 && !adaptive {
+                // (a) Branch off Turn 1's earlier Root (dropping deeper Turn 2-4 Tips) vs cold.
+                let mut branch_prompt = turn1_prompt[..root_pos].to_vec();
+                let branch_q = tok
+                    .encode("\nUser (Branched): Rewind to the repository root and list the three most critical safety invariants in `executor.rs` as concise Rust bullet comments.\n\nAssistant:\n")
+                    .expect("encode branch prompt");
+                branch_prompt.extend_from_slice(&branch_q);
+
+                exec.reset(&mut st).unwrap();
+                let br_restored = exec
+                    .restore_prefix_under(&mut st, &branch_prompt, branch_prompt.len())
+                    .expect("restore root for branch");
+                assert_eq!(
+                    br_restored, root_pos,
+                    "branched turn must restore Root@{root_pos} (got {br_restored})"
+                );
+                for chunk in branch_prompt[br_restored..].chunks(PIECE) {
+                    exec.prefill(&mut st, chunk).unwrap();
+                }
+                let mut g_br =
+                    GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(128);
+                let mut br_warm = Vec::new();
+                loop {
+                    let batch = exec.decode(&mut st, &mut g_br).unwrap();
+                    br_warm.extend(batch.tokens);
+                    if batch.finish.is_some() {
+                        break;
+                    }
+                }
+                exec.reset(&mut st).unwrap();
+                for chunk in branch_prompt.chunks(PIECE) {
+                    exec.prefill(&mut st, chunk).unwrap();
+                }
+                let mut g_br_cold =
+                    GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(128);
+                let mut br_cold = Vec::new();
+                loop {
+                    let batch = exec.decode(&mut st, &mut g_br_cold).unwrap();
+                    br_cold.extend(batch.tokens);
+                    if batch.finish.is_some() {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    br_warm, br_cold,
+                    "branched restore off Root@{root_pos} diverged from cold execution"
+                );
+                branch_verified = true;
+                eprintln!(
+                    "ctx={aligned_ctx:6} branched-from-Root@{root_pos} exactness verified ({} tokens bit-identical)",
+                    br_warm.len()
+                );
+
+                // (b) Cold Turn 2 vs prefix-restored Turn 2 bit-identical check.
+                let prompt2 = &baseline_turn_prompts[1];
+                exec.reset(&mut st).unwrap();
+                for chunk in prompt2.chunks(PIECE) {
+                    exec.prefill(&mut st, chunk).unwrap();
+                }
+                let mut g =
+                    GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(gen_tokens);
+                let mut cold_t2 = Vec::new();
+                loop {
+                    let batch = exec.decode(&mut st, &mut g).unwrap();
+                    cold_t2.extend(batch.tokens);
+                    if batch.finish.is_some() {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    cold_t2, baseline_turn_outputs[1],
+                    "cold Turn 2 diverged from prefix-restored Turn 2 at ctx={aligned_ctx}"
+                );
+                cold_turn2_verified = true;
+                eprintln!(
+                    "ctx={aligned_ctx:6} cold-vs-restored Turn 2 exactness verified ({} tokens bit-identical)",
+                    cold_t2.len()
+                );
+            }
+
+            config_reports.push(serde_json::json!({
+                "label": label,
+                "max_drafts": k,
+                "adaptive": adaptive,
+                "cold_turn2_verified": cold_turn2_verified,
+                "branch_verified": branch_verified,
+                "turns": turns_json,
+            }));
+        }
+
+        context_reports.push(serde_json::json!({
+            "context_tokens": aligned_ctx,
+            "cache_rows": cache_rows,
+            "turns": num_turns,
+            "gen_tokens": gen_tokens,
+            "baseline_turns": baseline_turns_json,
+            "configs": config_reports,
+        }));
+    }
+
+    let report = serde_json::json!({
+        "gen_tokens": gen_tokens,
+        "turns": num_turns,
+        "contexts": context_reports,
+    });
+    if let Ok(out_path) = std::env::var("FIFI_CODING_OUT") {
+        std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
+            .expect("write coding benchmark report");
+        eprintln!("wrote multi-turn coding report to {out_path}");
+    }
+}

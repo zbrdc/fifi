@@ -77,6 +77,35 @@ impl TargetTapSpec {
     }
 }
 
+/// Compact, position-aligned snapshot of [`FeatureTapBuffer`]'s retained trailing window.
+///
+/// Prefix rows outside the retained tail are represented by `tail_start` and reconstructed with
+/// the buffer's shared empty placeholder on restore, while the retained tail rows share immutable
+/// `Arc<[f32]>` storage with zero memcpy and zero GPU VRAM overhead.
+#[derive(Clone, Debug)]
+pub(crate) struct TapSnapshot {
+    total_rows: usize,
+    tail_start: usize,
+    row_width: usize,
+    tail_rows: Vec<Arc<[f32]>>,
+    bytes: u64,
+}
+
+impl TapSnapshot {
+    pub(crate) fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_rows(&self) -> usize {
+        self.tail_rows.iter().filter(|row| !row.is_empty()).count()
+    }
+}
+
 /// Position-aligned buffer of committed target feature vectors plus an in-flight chunk staging area.
 ///
 /// When [`Self::with_retain_tail`] is used, committed positions older than the trailing
@@ -244,6 +273,81 @@ impl FeatureTapBuffer {
         Ok(())
     }
 
+    /// Host-memory byte footprint of the non-empty trailing feature rows currently retained.
+    pub(crate) fn snapshot_bytes(&self) -> u64 {
+        let non_empty = self.committed.iter().filter(|row| !row.is_empty()).count();
+        (non_empty as u64)
+            .saturating_mul(self.spec.total_width() as u64)
+            .saturating_mul(std::mem::size_of::<f32>() as u64)
+    }
+
+    /// Captures a compact snapshot of the retained trailing window for prefix reuse.
+    pub(crate) fn snapshot(&self) -> TapSnapshot {
+        let total_rows = self.committed.len();
+        let tail_start = self
+            .committed
+            .iter()
+            .position(|row| !row.is_empty())
+            .unwrap_or(total_rows);
+        let tail_rows: Vec<Arc<[f32]>> = self.committed[tail_start..]
+            .iter()
+            .map(Arc::clone)
+            .collect();
+        let non_empty = tail_rows.iter().filter(|row| !row.is_empty()).count();
+        let row_width = self.spec.total_width();
+        let bytes = (non_empty as u64)
+            .saturating_mul(row_width as u64)
+            .saturating_mul(std::mem::size_of::<f32>() as u64);
+        TapSnapshot {
+            total_rows,
+            tail_start,
+            row_width,
+            tail_rows,
+            bytes,
+        }
+    }
+
+    /// Restores a previously captured [`TapSnapshot`], validating feature width before mutating
+    /// and advancing conditioning lineage so the drafter re-syncs cleanly from the restored tail.
+    pub(crate) fn restore_snapshot(&mut self, snapshot: &TapSnapshot) -> Result<(), EngError> {
+        let expected = self.spec.total_width();
+        if snapshot.row_width != expected {
+            return Err(EngError::BadRequest(format!(
+                "tap snapshot row width {} does not match tap spec width {expected}",
+                snapshot.row_width
+            )));
+        }
+        if snapshot.tail_start.saturating_add(snapshot.tail_rows.len()) != snapshot.total_rows {
+            return Err(EngError::BadRequest(format!(
+                "tap snapshot bounds mismatch: tail_start={} + tail_rows={} != total_rows={}",
+                snapshot.tail_start,
+                snapshot.tail_rows.len(),
+                snapshot.total_rows
+            )));
+        }
+        for row in &snapshot.tail_rows {
+            if !row.is_empty() && row.len() != expected {
+                return Err(EngError::BadRequest(format!(
+                    "tap snapshot row has {} floats, expected {expected}",
+                    row.len()
+                )));
+            }
+        }
+        self.staging.clear();
+        self.staging_mask.fill(false);
+        self.committed.clear();
+        self.committed.reserve(snapshot.total_rows);
+        for _ in 0..snapshot.tail_start {
+            self.committed.push(Arc::clone(&self.empty_row));
+        }
+        for row in &snapshot.tail_rows {
+            self.committed.push(Arc::clone(row));
+        }
+        self.prune_retained();
+        self.bump_lineage();
+        Ok(())
+    }
+
     /// Borrows the committed features as [`TargetConditioning`] for a drafter call.
     pub(crate) fn as_conditioning<'a>(
         &'a self,
@@ -333,5 +437,56 @@ mod tests {
         buf.truncate(7);
         assert_eq!(buf.len(), 7);
         assert_eq!(&*buf.features()[6], &[3.0, 3.1, 3.2, 3.3]);
+    }
+
+    #[test]
+    fn snapshot_and_restore_preserves_trailing_window_and_continues_cleanly() {
+        let spec = TargetTapSpec::new(vec![0, 2], 2, 4).expect("spec");
+        let mut buf = FeatureTapBuffer::with_retain_tail(spec.clone(), 3);
+        buf.push_skipped(4);
+        for step in 0..4usize {
+            let v = step as f32 + 1.0;
+            buf.begin_chunk(1);
+            buf.record_tap(0, &[v, v + 0.1]).expect("tap 0");
+            buf.record_tap(2, &[v + 0.2, v + 0.3]).expect("tap 2");
+            buf.finish_chunk(1).expect("commit");
+        }
+        let expected_bytes = (3 * 4 * std::mem::size_of::<f32>()) as u64;
+        assert_eq!(buf.snapshot_bytes(), expected_bytes);
+        let snap = buf.snapshot();
+        assert_eq!(snap.total_rows(), 8);
+        assert_eq!(snap.retained_rows(), 3);
+        assert_eq!(snap.bytes(), expected_bytes);
+
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let lineage_before = Arc::clone(&buf.lineage);
+
+        buf.reset();
+        assert!(buf.is_empty());
+        buf.restore_snapshot(&snap).expect("restore");
+        assert_eq!(buf.len(), 8);
+        assert!(buf.features()[..5].iter().all(|r| r.is_empty()));
+        assert_eq!(&*buf.features()[5], &[2.0, 2.1, 2.2, 2.3]);
+        assert_eq!(&*buf.features()[6], &[3.0, 3.1, 3.2, 3.3]);
+        assert_eq!(&*buf.features()[7], &[4.0, 4.1, 4.2, 4.3]);
+
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        assert!(!Arc::ptr_eq(&lineage_before, &buf.lineage));
+
+        // Subsequent delta chunks append and prune past the retained tail identically to cold.
+        buf.begin_chunk(1);
+        buf.record_tap(0, &[5.0, 5.1]).expect("tap 0");
+        buf.record_tap(2, &[5.2, 5.3]).expect("tap 2");
+        buf.finish_chunk(1).expect("commit");
+        assert_eq!(buf.len(), 9);
+        assert!(buf.features()[..6].iter().all(|r| r.is_empty()));
+        assert_eq!(&*buf.features()[6], &[3.0, 3.1, 3.2, 3.3]);
+        assert_eq!(&*buf.features()[8], &[5.0, 5.1, 5.2, 5.3]);
+
+        // Width mismatch fails closed without mutating existing buffer contents.
+        let other = TargetTapSpec::new(vec![0, 1, 2], 2, 4).expect("other spec");
+        let mut wrong = FeatureTapBuffer::with_retain_tail(other, 3);
+        assert!(wrong.restore_snapshot(&snap).is_err());
+        assert!(wrong.is_empty());
     }
 }

@@ -1087,6 +1087,22 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
         Some(self.taps.as_conditioning(&self.output))
     }
 
+    fn tap_snapshot_bytes(&self) -> u64 {
+        self.taps.snapshot_bytes()
+    }
+
+    fn snapshot_taps(&self) -> Option<crate::family::speculate::taps::TapSnapshot> {
+        Some(self.taps.snapshot())
+    }
+
+    fn restore_taps(
+        &mut self,
+        snapshot: &crate::family::speculate::taps::TapSnapshot,
+    ) -> Result<(), EngError> {
+        self.pending_window = None;
+        self.taps.restore_snapshot(snapshot)
+    }
+
     fn reset(&mut self) -> Result<(), EngError> {
         self.pending_window = None;
         self.taps.reset();

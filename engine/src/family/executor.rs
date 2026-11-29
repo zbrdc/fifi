@@ -699,6 +699,30 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     }
 }
 
+/// Kept running state plus an optional trailing target-feature tap window for speculative prefix
+/// reuse across multi-turn sessions.
+struct SpecKept {
+    kept: Kept,
+    taps: Option<crate::family::speculate::taps::TapSnapshot>,
+}
+
+impl SpecKept {
+    fn bytes(&self) -> u64 {
+        self.kept
+            .bytes()
+            .saturating_add(self.taps.as_ref().map_or(0, |t| t.bytes()))
+    }
+}
+
+struct SpecReuse {
+    piece: usize,
+    budget: u64,
+    admit: HostAdmit,
+    limits: StoreLimits,
+    store: PrefixStore<SpecKept, (u64, usize)>,
+    on_lattice: bool,
+}
+
 /// Runs one [`WindowModel`] through [`Speculator`], publishing the exact token stream a one-row
 /// [`SerialDecode`] would while advancing up to `max_drafts + 1` tokens per decode call.
 pub(crate) struct SpeculativeDecode<S, D> {
@@ -707,6 +731,7 @@ pub(crate) struct SpeculativeDecode<S, D> {
     eos: Vec<u32>,
     sampler_vocab: usize,
     context_limit: usize,
+    reuse: Option<SpecReuse>,
 }
 
 impl<S: WindowModel, D: Drafter> SpeculativeDecode<S, D> {
@@ -730,7 +755,34 @@ impl<S: WindowModel, D: Drafter> SpeculativeDecode<S, D> {
             eos,
             sampler_vocab,
             context_limit,
+            reuse: None,
         }
+    }
+
+    /// Enables host prefix reuse (recurrent running state + trailing feature-tap window) on
+    /// `piece`-aligned boundaries bounded by `budget`, `admit`, and `limits`.
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(dead_code, reason = "wired by CUDA speculative serving and tests")
+    )]
+    pub(crate) fn with_reuse_limits(
+        mut self,
+        piece: usize,
+        budget: Option<u64>,
+        admit: HostAdmit,
+        limits: StoreLimits,
+    ) -> Self {
+        if piece > 0 && self.model.kept_bytes().is_some() {
+            self.reuse = Some(SpecReuse {
+                piece,
+                budget: budget.unwrap_or(u64::MAX),
+                admit,
+                limits,
+                store: PrefixStore::with_limits(limits),
+                on_lattice: true,
+            });
+        }
+        self
     }
 
     #[cfg(test)]
@@ -747,6 +799,11 @@ impl<S: WindowModel, D: Drafter> SpeculativeDecode<S, D> {
     pub(crate) fn model(&self) -> &S {
         &self.model
     }
+
+    #[cfg(test)]
+    pub(crate) fn model_mut(&mut self) -> &mut S {
+        &mut self.model
+    }
 }
 
 impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
@@ -761,12 +818,28 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
     }
 
     fn reset(&mut self, st: &mut Self::Session) -> Result<()> {
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.on_lattice = true;
+        }
         self.speculator.reset_acceptance();
-        st.reset(&mut self.model)
+        st.reset(&mut self.model)?;
+        if let Some(reuse) = self.reuse.as_mut() {
+            let path = (self.model.kept_generation(), reuse.piece);
+            reuse.store.retain_path(&path);
+        }
+        Ok(())
     }
 
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
-        st.prefill(&mut self.model, toks, self.context_limit)
+        let start = st.history().len();
+        st.prefill(&mut self.model, toks, self.context_limit)?;
+        if let Some(reuse) = self.reuse.as_mut() {
+            let end = st.history().len();
+            if !start.is_multiple_of(reuse.piece) || !end.is_multiple_of(reuse.piece) {
+                reuse.on_lattice = false;
+            }
+        }
+        Ok(())
     }
 
     fn decode(
@@ -797,6 +870,98 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
                 t.mean_verify_ms(),
             );
         }
+    }
+
+    fn prefix_limits(&self) -> StoreLimits {
+        match &self.reuse {
+            Some(reuse) => reuse.limits,
+            None => StoreLimits::default(),
+        }
+    }
+
+    fn save_prefix(&mut self, st: &Self::Session, key: &[u32], kind: SaveKind) -> Result<bool> {
+        let (Some(reuse), Some(kept_bytes)) = (self.reuse.as_mut(), self.model.kept_bytes()) else {
+            return Ok(false);
+        };
+        if !reuse.on_lattice || !key.len().is_multiple_of(reuse.piece) {
+            return Ok(false);
+        }
+        let path = (self.model.kept_generation(), reuse.piece);
+        reuse.store.retain_path(&path);
+        let incoming = kept_bytes.saturating_add(self.model.tap_snapshot_bytes());
+        let budget = SnapshotBudget {
+            limit: reuse.budget,
+            incoming,
+            size: &SpecKept::bytes,
+        };
+        let admit = reuse.admit;
+        let need = usize::try_from(incoming).unwrap_or(usize::MAX);
+        let model = &mut self.model;
+        let fed = model.fed();
+        st.save_prefix_budgeted(&mut reuse.store, key, path, fed, kind, budget, || {
+            admit(need)?;
+            let kept = model.keep()?;
+            let taps = model.snapshot_taps();
+            if let Some(ref snap) = taps
+                && snap.total_rows() != kept.rows
+            {
+                return Err(EngError::BadRequest(format!(
+                    "tap snapshot rows {} differ from kept state rows {}",
+                    snap.total_rows(),
+                    kept.rows
+                )));
+            }
+            Ok(SpecKept { kept, taps })
+        })
+    }
+
+    fn restore_prefix(&mut self, st: &mut Self::Session, prompt: &[u32]) -> Result<usize> {
+        self.restore_prefix_under(st, prompt, prompt.len())
+    }
+
+    fn restore_prefix_under(
+        &mut self,
+        st: &mut Self::Session,
+        prompt: &[u32],
+        tip: usize,
+    ) -> Result<usize> {
+        let Some(reuse) = self.reuse.as_mut() else {
+            return Ok(0);
+        };
+        reuse.on_lattice = true;
+        let path = (self.model.kept_generation(), reuse.piece);
+        reuse.store.retain_path(&path);
+        let below = &prompt[..tip.min(prompt.len())];
+        let model = &mut self.model;
+        let restored = st.restore_prefix(&mut reuse.store, below, path, |entry| {
+            if let Some(ref taps) = entry.taps
+                && taps.total_rows() != entry.kept.rows
+            {
+                return Err(EngError::BadRequest(format!(
+                    "tap snapshot rows {} differ from kept state rows {}",
+                    taps.total_rows(),
+                    entry.kept.rows
+                )));
+            }
+            model.put_back(&entry.kept)?;
+            if let Some(ref taps) = entry.taps {
+                model.restore_taps(taps)?;
+            }
+            Ok(())
+        })?;
+        if restored > 0 {
+            self.speculator.reset_acceptance();
+            reuse.store.drop_above(restored);
+        }
+        Ok(restored)
+    }
+
+    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        let Some(reuse) = self.reuse.as_ref() else {
+            return Vec::new();
+        };
+        let path = (self.model.kept_generation(), reuse.piece);
+        reuse.store.catalog_for_path(&path, |_| None)
     }
 }
 
@@ -2163,5 +2328,400 @@ mod tests {
             assert!(s.speculator().stats.windows > 0);
             assert!(s.speculator().stats.accepted > 0);
         }
+    }
+
+    #[test]
+    fn speculative_decode_prefix_reuse_restores_running_state_and_taps_identically() {
+        use super::{EitherExecutor, SpeculativeDecode};
+        use crate::family::speculate::driver::{
+            DraftOutput, Drafter, Proposal, Speculator, TargetConditioning,
+        };
+        use crate::family::speculate::taps::{FeatureTapBuffer, TapSnapshot, TargetTapSpec};
+        use crate::family::speculate::window::Window;
+        use crate::family::step::verify::{StepVerifyBackend, StepWindowModel};
+
+        struct DummyOutput;
+        impl DraftOutput for DummyOutput {
+            fn embedding(&self, token: u32) -> Result<Vec<f32>, EngError> {
+                Ok(vec![token as f32])
+            }
+            fn project(&self, hidden: &[f32]) -> Result<Vec<f32>, EngError> {
+                Ok(hidden.to_vec())
+            }
+        }
+
+        struct TappedRecurrentBackend {
+            running: u64,
+            rows: Vec<u32>,
+            taps: FeatureTapBuffer,
+            output: DummyOutput,
+            total_fed_rows: usize,
+            fail_next_feed: bool,
+        }
+
+        impl TappedRecurrentBackend {
+            fn new() -> Self {
+                let spec = TargetTapSpec::new(vec![0], 2, 1).expect("spec");
+                Self {
+                    running: 0,
+                    rows: Vec::new(),
+                    // Retain 8 rows (4-row drafter window + 4-row rollback slack), mirroring
+                    // production's `sliding_window + 64`.
+                    taps: FeatureTapBuffer::with_retain_tail(spec, 8),
+                    output: DummyOutput,
+                    total_fed_rows: 0,
+                    fail_next_feed: false,
+                }
+            }
+
+            fn step_one(&mut self, token: u32, pos: usize) -> Vec<f32> {
+                self.running = mix(self.running, (token as u64) ^ ((pos as u64) << 8));
+                if pos < self.rows.len() {
+                    self.rows[pos] = token;
+                } else {
+                    self.rows.resize(pos, 0);
+                    self.rows.push(token);
+                }
+                self.taps.begin_chunk(1);
+                self.taps
+                    .record_tap(0, &[token as f32, (self.running & 0xff) as f32])
+                    .expect("record tap");
+                self.taps.finish_chunk(1).expect("commit tap");
+                self.total_fed_rows += 1;
+                let next = ((self.running ^ (token as u64)) & 3) as usize;
+                let mut logits = vec![0.0f32; 4];
+                logits[next] = 10.0;
+                logits
+            }
+        }
+
+        impl StepVerifyBackend for TappedRecurrentBackend {
+            const OPERATION: &'static str = "test_tapped_prefix";
+
+            fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+                if self.fail_next_feed {
+                    self.fail_next_feed = false;
+                    return Err(EngError::Backend {
+                        operation: Self::OPERATION,
+                        message: "injected feed failure".into(),
+                    });
+                }
+                if pos < self.taps.len() {
+                    self.taps.truncate(pos);
+                }
+                for (i, &tok) in tokens.iter().enumerate() {
+                    let _ = self.step_one(tok, pos + i);
+                }
+                Ok(())
+            }
+
+            fn decode_row_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
+                if pos < self.taps.len() {
+                    self.taps.truncate(pos);
+                }
+                Ok(self.step_one(token, pos))
+            }
+
+            fn verify_rows_logits(
+                &mut self,
+                tokens: &[u32],
+                pos: usize,
+            ) -> Result<Vec<Vec<f32>>, EngError> {
+                if pos < self.taps.len() {
+                    self.taps.truncate(pos);
+                }
+                let mut out = Vec::with_capacity(tokens.len());
+                for (i, &tok) in tokens.iter().enumerate() {
+                    out.push(self.step_one(tok, pos + i));
+                }
+                Ok(out)
+            }
+
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.running = 0;
+                self.rows.clear();
+                self.taps.reset();
+                Ok(())
+            }
+
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                self.running = 0;
+                self.taps.reset();
+                Ok(())
+            }
+
+            fn kept_bytes(&self) -> u64 {
+                8
+            }
+
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                Ok(Kept {
+                    rows,
+                    parts: vec![self.running.to_le_bytes().to_vec()],
+                })
+            }
+
+            fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+                let bytes: [u8; 8] = kept.parts[0]
+                    .as_slice()
+                    .try_into()
+                    .expect("8-byte running state");
+                self.running = u64::from_le_bytes(bytes);
+                self.taps.truncate(kept.rows);
+                Ok(())
+            }
+
+            fn draft_conditioning(&self) -> Option<TargetConditioning<'_>> {
+                Some(self.taps.as_conditioning(&self.output))
+            }
+
+            fn tap_snapshot_bytes(&self) -> u64 {
+                self.taps.snapshot_bytes()
+            }
+
+            fn snapshot_taps(&self) -> Option<TapSnapshot> {
+                Some(self.taps.snapshot())
+            }
+
+            fn restore_taps(&mut self, snapshot: &TapSnapshot) -> Result<(), EngError> {
+                self.taps.restore_snapshot(snapshot)
+            }
+        }
+
+        struct TapCheckingDrafter {
+            seen_tail_rows: Vec<Vec<f32>>,
+        }
+
+        impl Drafter for TapCheckingDrafter {
+            fn propose(&mut self, _history: &[u32], _room: usize) -> Result<Proposal, EngError> {
+                Ok(Proposal::default())
+            }
+
+            fn propose_conditioned(
+                &mut self,
+                history: &[u32],
+                room: usize,
+                target: Option<TargetConditioning<'_>>,
+            ) -> Result<Proposal, EngError> {
+                let ctx = target.expect("target conditioning");
+                let committed = history.len().saturating_sub(1);
+                assert_eq!(ctx.features.len(), committed);
+                let tail_start = committed.saturating_sub(4);
+                for row in &ctx.features[tail_start..] {
+                    assert_eq!(row.len(), 2, "trailing tap row must stay populated");
+                }
+                if self.seen_tail_rows.is_empty() && committed > 0 {
+                    self.seen_tail_rows = ctx.features[tail_start..]
+                        .iter()
+                        .map(|r| r.to_vec())
+                        .collect();
+                }
+                let draft = vec![(history.last().copied().unwrap_or(0) + 1) & 3; room.min(2)];
+                Ok(Proposal {
+                    tokens: draft,
+                    scores: Vec::new(),
+                })
+            }
+
+            fn observe(
+                &mut self,
+                _window: &Window,
+                _accepted: &crate::family::speculate::accept::Accepted,
+            ) -> Result<(), EngError> {
+                Ok(())
+            }
+        }
+
+        let tok_json = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"a":0,"b":1,"c":2,"d":3},"merges":[]}}"#;
+        let tok = Tokenizer::from_bytes(tok_json.as_bytes()).unwrap();
+        let limits = StoreLimits {
+            roots: 1,
+            entries: 4,
+        };
+        let mut exec = EitherExecutor::<SerialDecode<Step>, _>::Spec(
+            SpeculativeDecode::new(
+                StepWindowModel::over(TappedRecurrentBackend::new()),
+                Speculator::new(
+                    TapCheckingDrafter {
+                        seen_tail_rows: Vec::new(),
+                    },
+                    2,
+                ),
+                vec![],
+                4,
+                128,
+            )
+            .with_reuse_limits(4, Some(1024 * 1024), |_| Ok(()), limits),
+        );
+        assert_eq!(exec.prefix_limits(), limits);
+
+        // Turn 1: prefill 8 tokens in piece=4 chunks, saving Root@4 and Tip@8, then decode 4 tokens.
+        let turn1: Vec<u32> = vec![0, 1, 2, 3, 1, 2, 3, 0];
+        let mut st = DecodeSession::default();
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &turn1[..4]).unwrap();
+        assert!(exec.save_prefix(&st, &turn1[..4], SaveKind::Root).unwrap());
+        exec.prefill(&mut st, &turn1[4..8]).unwrap();
+        assert!(exec.save_prefix(&st, &turn1[..8], SaveKind::Tip).unwrap());
+        assert_eq!(exec.prefix_catalog().len(), 2);
+        let mut g1 = GenerationState::new(IncrementalDecoder::new(&tok)).with_max_tokens(4);
+        let mut turn1_out = Vec::new();
+        loop {
+            let batch = exec.decode(&mut st, &mut g1).unwrap();
+            turn1_out.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(turn1_out.len(), 4);
+
+        // Turn 2 (prefix-restored): extend Turn 1 prompt + reply + user suffix (14 tokens total).
+        let mut turn2 = turn1.clone();
+        turn2.extend_from_slice(&turn1_out);
+        turn2.extend_from_slice(&[2, 1]);
+        exec.reset(&mut st).unwrap();
+        if let EitherExecutor::Spec(s) = &mut exec {
+            s.speculator_mut().drafter.seen_tail_rows.clear();
+        }
+        let fed_before_restore = match &exec {
+            EitherExecutor::Spec(s) => s.model().backend().total_fed_rows,
+            _ => unreachable!(),
+        };
+        let restored = exec
+            .restore_prefix_under(&mut st, &turn2, turn2.len())
+            .unwrap();
+        assert_eq!(restored, 8, "must restore Turn 1 Tip at 8 tokens");
+        // Feed only the 6 delta tokens (4 lattice-aligned + 2 tail).
+        exec.prefill(&mut st, &turn2[8..12]).unwrap();
+        assert!(exec.save_prefix(&st, &turn2[..12], SaveKind::Tip).unwrap());
+        exec.prefill(&mut st, &turn2[12..14]).unwrap();
+        let fed_after_delta = match &exec {
+            EitherExecutor::Spec(s) => s.model().backend().total_fed_rows,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            fed_after_delta - fed_before_restore,
+            6,
+            "prefix restore must feed only the 6 delta rows (not the 7 restored prefix rows)"
+        );
+        let mut g2 = GenerationState::new(IncrementalDecoder::new(&tok)).with_max_tokens(8);
+        let mut warm_out = Vec::new();
+        loop {
+            let batch = exec.decode(&mut st, &mut g2).unwrap();
+            warm_out.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        let warm_tail = match &exec {
+            EitherExecutor::Spec(s) => s.speculator().drafter.seen_tail_rows.clone(),
+            _ => unreachable!(),
+        };
+
+        // Cold reference on identical Turn 2 prompt in piece=4 chunks.
+        let mut cold_exec = SpeculativeDecode::new(
+            StepWindowModel::over(TappedRecurrentBackend::new()),
+            Speculator::new(
+                TapCheckingDrafter {
+                    seen_tail_rows: Vec::new(),
+                },
+                2,
+            ),
+            vec![],
+            4,
+            128,
+        );
+        let mut cold_st = DecodeSession::default();
+        cold_exec.reset(&mut cold_st).unwrap();
+        for chunk in turn2.chunks(4) {
+            cold_exec.prefill(&mut cold_st, chunk).unwrap();
+        }
+        let mut g2_cold = GenerationState::new(IncrementalDecoder::new(&tok)).with_max_tokens(8);
+        let mut cold_out = Vec::new();
+        loop {
+            let batch = cold_exec.decode(&mut cold_st, &mut g2_cold).unwrap();
+            cold_out.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        let cold_tail = cold_exec.speculator().drafter.seen_tail_rows.clone();
+        assert_eq!(
+            warm_out, cold_out,
+            "prefix-restored Turn 2 must match cold Turn 2 exactly"
+        );
+        assert_eq!(
+            warm_tail, cold_tail,
+            "restored trailing tap rows must match cold Turn 2 bit-for-bit"
+        );
+
+        // Gate 1 (branch from earlier turn + drop_above): branch off Root@4 with a new suffix.
+        let branch_prompt: Vec<u32> = vec![0, 1, 2, 3, 3, 2, 1, 0, 2, 2];
+        exec.reset(&mut st).unwrap();
+        let restored_branch = exec
+            .restore_prefix_under(&mut st, &branch_prompt, branch_prompt.len())
+            .unwrap();
+        assert_eq!(restored_branch, 4, "branched turn must restore Root@4");
+        // Deeper Tip@12 must have been dropped by `drop_above(4)`.
+        assert_eq!(
+            exec.prefix_catalog().len(),
+            1,
+            "deeper entries above restored branch point must be dropped"
+        );
+        exec.prefill(&mut st, &branch_prompt[4..8]).unwrap();
+        exec.prefill(&mut st, &branch_prompt[8..10]).unwrap();
+        let mut g_br = GenerationState::new(IncrementalDecoder::new(&tok)).with_max_tokens(6);
+        let mut br_out = Vec::new();
+        loop {
+            let batch = exec.decode(&mut st, &mut g_br).unwrap();
+            br_out.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        // Verify branched restore matches a cold run of `branch_prompt` bit-for-bit.
+        cold_exec.reset(&mut cold_st).unwrap();
+        for chunk in branch_prompt.chunks(4) {
+            cold_exec.prefill(&mut cold_st, chunk).unwrap();
+        }
+        let mut g_br_cold = GenerationState::new(IncrementalDecoder::new(&tok)).with_max_tokens(6);
+        let mut br_cold_out = Vec::new();
+        loop {
+            let batch = cold_exec.decode(&mut cold_st, &mut g_br_cold).unwrap();
+            br_cold_out.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            br_out, br_cold_out,
+            "branched restore off Root@4 must match cold execution bit-for-bit"
+        );
+
+        // Gate 3 (isolation & state-change invalidation):
+        // (a) Disjoint prompt / tenant prefix never restores.
+        let other_tenant: Vec<u32> = vec![3, 2, 1, 0, 1, 2, 3, 0];
+        exec.reset(&mut st).unwrap();
+        assert_eq!(
+            exec.restore_prefix_under(&mut st, &other_tenant, other_tenant.len())
+                .unwrap(),
+            0,
+            "disjoint prompt prefix must never match stored entries"
+        );
+        // (b) Backend failure forces full reset with generation bump, invalidating all entries.
+        if let EitherExecutor::Spec(s) = &mut exec {
+            s.model_mut().backend_mut().fail_next_feed = true;
+        }
+        assert!(exec.prefill(&mut st, &other_tenant[..4]).is_err());
+        exec.reset(&mut st).unwrap();
+        assert!(
+            exec.prefix_catalog().is_empty(),
+            "generation bump after failure must invalidate prior prefix entries"
+        );
+        assert_eq!(
+            exec.restore_prefix_under(&mut st, &branch_prompt, branch_prompt.len())
+                .unwrap(),
+            0
+        );
     }
 }
