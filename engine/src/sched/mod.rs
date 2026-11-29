@@ -10,6 +10,12 @@ pub mod paged_pool;
 
 #[allow(
     dead_code,
+    reason = "staged dormant-block residency controller for incremental executor adoption"
+)]
+pub(crate) mod dormant_recall;
+
+#[allow(
+    dead_code,
     reason = "H4 wires the server to the engine handle; until then only tests call the job types"
 )]
 pub(crate) mod job;

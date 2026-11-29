@@ -263,6 +263,51 @@ mod tests {
     }
 
     #[test]
+    fn effective_frame_rows_accepts_256_linear_layers_and_refuses_257_at_256k() {
+        let frame_rows = effective_frame_rows(262_144, 0, 256, 0, DEFAULT_FRAME_ROWS).unwrap();
+        assert_eq!(frame_rows, 262_144);
+        assert_eq!(
+            256 * 262_144usize.div_ceil(frame_rows),
+            MANIFEST_DEPENDENCY_MAX
+        );
+        assert!(matches!(
+            effective_frame_rows(262_144, 0, 257, 0, DEFAULT_FRAME_ROWS),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn effective_frame_rows_enforces_exact_256_dep_limit_with_fixed_and_ring_objects() {
+        let frame_rows = effective_frame_rows(262_144, 3, 249, 4, DEFAULT_FRAME_ROWS).unwrap();
+        assert_eq!(frame_rows, 262_144);
+        assert_eq!(
+            3 + 4 + 249 * 262_144usize.div_ceil(frame_rows),
+            MANIFEST_DEPENDENCY_MAX
+        );
+        assert!(matches!(
+            effective_frame_rows(262_144, 3, 250, 4, DEFAULT_FRAME_ROWS),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn effective_frame_rows_pins_realistic_256k_geometries() {
+        let ten_layer = effective_frame_rows(262_144, 1, 10, 0, DEFAULT_FRAME_ROWS).unwrap();
+        assert_eq!(ten_layer, 10_496);
+        let ten_layer_deps = 1 + 10 * 262_144usize.div_ceil(ten_layer);
+        assert_eq!(ten_layer_deps, 251);
+        assert!(ten_layer_deps <= MANIFEST_DEPENDENCY_MAX);
+
+        let ten_layer_12k = effective_frame_rows(262_144, 1, 10, 0, 12_288).unwrap();
+        assert_eq!(ten_layer_12k, 12_288);
+        assert_eq!(1 + 10 * 262_144usize.div_ceil(ten_layer_12k), 221);
+
+        let sixty_four_layer = effective_frame_rows(262_144, 1, 64, 0, DEFAULT_FRAME_ROWS).unwrap();
+        assert_eq!(sixty_four_layer, 87_552);
+        assert_eq!(1 + 64 * 262_144usize.div_ceil(sixty_four_layer), 193);
+    }
+
+    #[test]
     fn push_framed_linear_layer_slices_frames_and_rejects_unaligned_frame_rows() {
         let mut layout = SlabLayout {
             objects: Vec::new(),
