@@ -30,16 +30,23 @@ pub(in super::super) fn banked_enabled() -> bool {
 }
 
 impl DevicePrompt {
-    /// The banked visits' controller pairs, allocated once; none when they do not fit.
+    /// The banked visits' controller pairs, reused when they fit; none when they do not fit.
     fn controls(&mut self, context: &CudaContext, width: usize) -> Result<bool, EngError> {
-        if self.controls.is_some() {
+        let rows = self.streams.rows();
+        let need_pairs = 3 * rows * 2 * width * WORD;
+        let need_health = 3 * rows * 2 * WORD;
+        if let Some(controls) = &self.controls
+            && controls.pairs.bytes() >= need_pairs
+            && controls.health.bytes() >= need_health
+        {
             return Ok(true);
         }
-        let rows = self.streams.rows();
+        // Drop any undersized pooled controls before allocating a larger slab.
+        self.controls = None;
         let allocate = || {
             Ok::<_, EngError>(Controls {
-                pairs: context.allocate(3 * rows * 2 * width * WORD)?,
-                health: context.allocate(3 * rows * 2 * WORD)?,
+                pairs: context.allocate(need_pairs)?,
+                health: context.allocate(need_health)?,
             })
         };
         match allocate() {
@@ -229,7 +236,7 @@ impl CpuForward {
         prompt.stream.synchronize()?;
         prompt.streams.check(&prompt.stream)?;
         bank.streams.check(&prompt.stream)?;
-        check_health(controls, &prompt.stream)?;
+        check_health(controls, rows, &prompt.stream)?;
         self.publish_prompt_mlp_tail(state, mlp_conv)?;
         static USED: std::sync::Once = std::sync::Once::new();
         USED.call_once(|| eprintln!("Inkling CUDA kept banked prompt visits on the device"));
@@ -237,12 +244,14 @@ impl CpuForward {
     }
 }
 
-/// Fails when a gate the controllers read was not finite.
+/// Fails when a gate the controllers read was not finite. Reads only the active `rows` health
+/// words so an oversized pooled `Controls` buffer never inspects tail bytes from an earlier chunk.
 fn check_health(
     controls: &Controls,
+    rows: usize,
     stream: &crate::kernels::cuda::DeviceStream,
 ) -> Result<(), EngError> {
-    let mut bytes = vec![0; controls.health.bytes()];
+    let mut bytes = vec![0; 3 * rows * 2 * WORD];
     controls.health.read_at(stream, 0, &mut bytes)?;
     if bytes
         .as_chunks::<WORD>()

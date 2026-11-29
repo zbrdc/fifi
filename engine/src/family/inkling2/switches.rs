@@ -62,6 +62,7 @@ crate::family::switch_table::switch_table! {
         PrefillWeightMlp = "FIFI_INKLING_CUDA_PREFILL_WEIGHT_MLP", true;
         PrefillWeightPanels = "FIFI_INKLING_CUDA_PREFILL_WEIGHT_PANELS", true;
         PrefillWeightWide = "FIFI_INKLING_CUDA_PREFILL_WEIGHT_WIDE", true;
+        PrefillWorkspacePool = "FIFI_INKLING_CUDA_PREFILL_WORKSPACE_POOL", true;
         Profile = "FIFI_INKLING_CUDA_PROFILE", false;
         Q8Activations = "FIFI_INKLING_CUDA_Q8_ACTIVATIONS", false;
         ResidentAttention = "FIFI_INKLING_CUDA_RESIDENT_ATTENTION", true;

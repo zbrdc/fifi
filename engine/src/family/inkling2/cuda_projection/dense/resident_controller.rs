@@ -94,6 +94,7 @@ impl ResidentController {
         {
             return Ok(None);
         }
+        let health = 3 * plan.rows * WORD;
         let allocate = || {
             Ok(Self {
                 plan,
@@ -101,7 +102,7 @@ impl ResidentController {
                 input: ctx.allocate(input)?,
                 scratch: ctx.allocate(scratch)?,
                 output: ctx.allocate(output)?,
-                transfer: ctx.pinned_buf(input)?,
+                transfer: ctx.pinned_buf(health)?,
             })
         };
         match allocate() {
@@ -121,6 +122,11 @@ impl ResidentController {
         self.plan.tile
     }
 
+    #[cfg(test)]
+    pub(crate) fn transfer_bytes(&self) -> usize {
+        self.transfer.len()
+    }
+
     pub(in crate::family::inkling2::cuda_projection) fn run(
         &mut self,
         ctx: &CudaContext,
@@ -138,6 +144,9 @@ impl ResidentController {
             return Err(bad("invalid resident Inkling prefill controller shape"));
         }
         let upload = words(&self.input, 0, (2 * m + 1) * h)?;
+        if self.transfer.len() < upload.bytes() {
+            self.transfer = ctx.pinned_buf(upload.bytes())?;
+        }
         self.transfer.fill(upload.bytes(), |bytes| {
             let source = inputs
                 .iter()

@@ -189,3 +189,59 @@ fn separate_gate_and_final_norm_health_and_clean_reuse() {
             .all(|&v| (v - 1.0 / (1.0 + EPS.1).sqrt()).abs() < 1e-6)
     );
 }
+
+#[test]
+fn device_written_path_keeps_health_sized_pinned_transfer_and_host_path_grows_on_demand() {
+    if !device_present("wide Inkling MLP controller right-sized pinned transfer") {
+        return;
+    }
+    let ctx = CudaContext::new().unwrap();
+    let producer = ctx.stream().unwrap();
+    let shape @ [rows, h, rank] = [16, 64, 4];
+    let mut scratch = ResidentController::allocate(&ctx, shape).unwrap().unwrap();
+    let health_bytes = 3 * rows * WORD;
+    assert_eq!(scratch.transfer_bytes(), health_bytes);
+
+    let down = upload(&ctx, &producer, [rank, 2 * h], |_, _| 0.0);
+    let project = upload(&ctx, &producer, [h, rank], |_, _| 0.0);
+    let weights = [&down, &project, &project].map(|w| (w, DenseDtype::F32));
+
+    // Device-written path (`run_written`) must keep the small health-only pinned transfer.
+    let [pairs_dst, gamma_dst] = scratch.inputs(rows).unwrap();
+    let pairs_src = upload(&ctx, &producer, [rows, 2 * h], |_, _| 1.0);
+    let gamma_src = upload(&ctx, &producer, [1, h], |_, _| 1.0);
+    ctx.copy_device(
+        &producer,
+        pairs_src.codes.range(0, pairs_src.codes.bytes()).unwrap(),
+        pairs_dst,
+    )
+    .unwrap();
+    ctx.copy_device(
+        &producer,
+        gamma_src.codes.range(0, gamma_src.codes.bytes()).unwrap(),
+        gamma_dst,
+    )
+    .unwrap();
+    producer.synchronize().unwrap();
+    let written_out = scratch.run_written(&ctx, weights, rows, EPS).unwrap();
+    assert!(
+        read(&ctx, written_out)
+            .iter()
+            .all(|&v| (v - 1.0 / (1.0 + EPS.1).sqrt()).abs() < 1e-6)
+    );
+    assert_eq!(scratch.transfer_bytes(), health_bytes);
+
+    // Host-upload path (`run`) grows the pinned transfer lazily and matches.
+    let input = vec![vec![1.0; h]; rows];
+    let msg = vec![vec![1.0; h]; rows];
+    let gamma = vec![1.0; h];
+    let host_out = scratch
+        .run(&ctx, weights, (&input, &msg, &gamma), EPS)
+        .unwrap();
+    assert!(
+        read(&ctx, host_out)
+            .iter()
+            .all(|&v| (v - 1.0 / (1.0 + EPS.1).sqrt()).abs() < 1e-6)
+    );
+    assert!(scratch.transfer_bytes() >= (2 * rows + 1) * h * WORD);
+}

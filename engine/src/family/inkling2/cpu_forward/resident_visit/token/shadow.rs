@@ -17,8 +17,19 @@ impl CpuForward {
             return Ok(false);
         };
         if let Some(ws) = &self.resident_token {
-            return Ok(ws.ready(cuda, &self.state, self.position));
+            let ready = ws.ready(cuda, &self.state, self.position);
+            self.release_prefill_pool_if_tight(false);
+            return Ok(ready);
         }
+        // Release any retained prefill workspaces before lazy TokenWorkspace allocation so
+        // 512K decode admission never competes with idle prefill buffers.
+        self.release_prefill_pool();
+        let Weights::Gguf(w) = &self.weights else {
+            return Ok(false);
+        };
+        let Some(cuda) = w.cuda() else {
+            return Ok(false);
+        };
         match TokenWorkspace::open(self, cuda, &self.state) {
             Ok(Some(ws)) => {
                 self.resident_token = Some(ws);

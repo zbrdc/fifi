@@ -58,34 +58,90 @@ impl PromptRow<'_> {
     }
 }
 
+/// Retained CUDA prefill workspaces reused across chunks and requests when free VRAM allows.
+/// Released under memory pressure or before lazy decode-workspace allocation so peak and idle
+/// VRAM remain bounded at 512K contexts.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[derive(Default)]
+pub(super) struct PrefillPool {
+    prompt: Option<device_visit::DevicePrompt>,
+    resident_mlp: Option<crate::family::inkling2::cuda_projection::gguf::ResidentController>,
+    idle_checked: bool,
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+impl PrefillPool {
+    pub(super) fn clear(&mut self) {
+        self.prompt = None;
+        self.resident_mlp = None;
+        self.idle_checked = false;
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.prompt.is_none() && self.resident_mlp.is_none()
+    }
+}
+
+/// Minimum free VRAM required to retain pooled prefill workspaces while idle between requests
+/// (during decode or after reset). At 256K (~5.9 GiB free) workspaces stay warm across requests;
+/// at 512K (~1.4–1.7 GiB free) they stay warm across all chunks within a prompt and release when
+/// idle so baseline idle VRAM residency is preserved.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+const PREFILL_POOL_IDLE_FREE_FLOOR: u64 = 2 * 1024 * 1024 * 1024;
+/// Minimum free VRAM required to retain pooled workspaces between consecutive chunks of a prompt.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+const PREFILL_POOL_CHUNK_FREE_FLOOR: u64 = 256 * 1024 * 1024;
+
 /// The device prompt streams of a grouped prefill: open from the first visit through the core
 /// passes and the coda, written back to the host rows when a visit or a pass start declines.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 struct DeviceRun {
     prompt: Option<device_visit::DevicePrompt>,
+    pooled: Option<device_visit::DevicePrompt>,
     enabled: bool,
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 impl DeviceRun {
-    fn new(enabled: bool) -> Self {
+    fn new(enabled: bool, pooled: Option<device_visit::DevicePrompt>) -> Self {
         Self {
             prompt: None,
+            pooled: if enabled { pooled } else { None },
             enabled,
         }
     }
 
     /// The prompt's end: writes the device streams into the rows when the caller reads them
-    /// (`keep`), else only checks them, and drops them.
-    fn finish(&mut self, rows: &mut Vec<PromptRow<'_>>, keep: bool) -> Result<(), EngError> {
+    /// (`keep`), else only checks them. Returns the prompt workspace for pooling when `retain`
+    /// is true, otherwise drops it.
+    fn finish(
+        &mut self,
+        rows: &mut Vec<PromptRow<'_>>,
+        keep: bool,
+        retain: bool,
+    ) -> Result<Option<device_visit::DevicePrompt>, EngError> {
         if keep {
-            return self.materialize(rows, true);
+            let prompt = self.prompt.take();
+            if let Some(mut prompt) = prompt {
+                prompt.materialize(rows)?;
+                if retain {
+                    prompt.park_passes();
+                    return Ok(Some(prompt));
+                }
+            }
+            return Ok(None);
         }
-        if let Some(prompt) = self.prompt.take() {
+        if let Some(mut prompt) = self.prompt.take() {
             prompt.check()?;
+            rows.clear();
+            if retain {
+                prompt.park_passes();
+                return Ok(Some(prompt));
+            }
+            return Ok(None);
         }
         rows.clear();
-        Ok(())
+        Ok(None)
     }
 
     /// Writes the device streams into the rows; `close` also drops them.
@@ -95,6 +151,7 @@ impl DeviceRun {
         }
         if close {
             self.prompt = None;
+            self.pooled = None;
         }
         Ok(())
     }
@@ -146,9 +203,16 @@ impl DeviceRun {
         if self.prompt.is_none() {
             let blocks = rows.first().map_or(0, |row| row.stream.block_count());
             let peak = peak_blocks(forward, index, blocks);
-            self.prompt = device_visit::DevicePrompt::open(forward, weights, rows, peak)?;
+            self.prompt = device_visit::DevicePrompt::open_or_reuse(
+                &mut self.pooled,
+                forward,
+                weights,
+                rows,
+                peak,
+            )?;
         }
         let Some(prompt) = self.prompt.as_mut() else {
+            self.pooled = None;
             self.enabled = false;
             return Ok(false);
         };
@@ -418,10 +482,23 @@ impl CpuForward {
         let core = &self.spec.core;
         let width = core.core_end - core.core_start;
         let end = core.core_start + width * core.num_passes;
+        let pool_enabled =
+            !verify && !self.draft_window_enabled() && Switch::PrefillWorkspacePool.on();
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let pooled = if pool_enabled {
+            std::mem::take(&mut *self.prefill_pool.borrow_mut())
+        } else {
+            self.prefill_pool.borrow_mut().clear();
+            PrefillPool::default()
+        };
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let mut resident_mlp = (!verify && !self.draft_window_enabled() && resident_mlp::enabled())
+            .then(|| resident_mlp::Workspace::from_pooled(pooled.resident_mlp));
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
         let mut resident_mlp = (!verify && !self.draft_window_enabled() && resident_mlp::enabled())
             .then(resident_mlp::Workspace::default);
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        let mut device = DeviceRun::new(!verify && !self.draft_window_enabled());
+        let mut device = DeviceRun::new(!verify && !self.draft_window_enabled(), pooled.prompt);
         for (index, &visit) in self.visits.iter().enumerate() {
             let slot = visit.state_slot;
             let pass_start = (core.core_start..end).contains(&slot)
@@ -474,8 +551,53 @@ impl CpuForward {
         }
         // A plain prefill reads its rows only for taps; verify reads every row.
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        device.finish(&mut rows, verify || !self.taps.is_empty())?;
+        {
+            let retain_ok = pool_enabled
+                && weights
+                    .resident_attention()
+                    .and_then(|(context, _)| context.memory_info().ok())
+                    .is_some_and(|info| info.free as u64 >= PREFILL_POOL_CHUNK_FREE_FLOOR);
+            let prompt = device.finish(&mut rows, verify || !self.taps.is_empty(), retain_ok)?;
+            if retain_ok {
+                let mut pool = self.prefill_pool.borrow_mut();
+                pool.prompt = prompt;
+                pool.resident_mlp = resident_mlp.and_then(resident_mlp::Workspace::into_pooled);
+                pool.idle_checked = false;
+            }
+        }
         Ok(rows)
+    }
+
+    /// Releases any retained CUDA prefill workspaces unconditionally.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn release_prefill_pool(&self) {
+        self.prefill_pool.borrow_mut().clear();
+    }
+
+    /// Releases retained CUDA prefill workspaces when free VRAM is below the idle retention
+    /// floor (such as 512K configurations or under external GPU memory pressure). When `force` is
+    /// false, checks at most once per prefill-to-decode transition so the decode hot path avoids
+    /// per-token `cudaMemGetInfo` calls.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn release_prefill_pool_if_tight(&self, force: bool) {
+        {
+            let pool = self.prefill_pool.borrow();
+            if pool.is_empty() || (!force && pool.idle_checked) {
+                return;
+            }
+        }
+        let tight = match &self.weights {
+            Weights::Gguf(w) => w
+                .resident_attention()
+                .and_then(|(context, _)| context.memory_info().ok())
+                .is_none_or(|info| (info.free as u64) < PREFILL_POOL_IDLE_FREE_FLOOR),
+            _ => true,
+        };
+        if tight {
+            self.release_prefill_pool();
+        } else {
+            self.prefill_pool.borrow_mut().idle_checked = true;
+        }
     }
 
     fn prompt_visit(

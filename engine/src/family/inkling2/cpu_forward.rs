@@ -121,9 +121,11 @@ impl TextMath {
 pub(crate) struct CpuForward {
     pub(super) spec: TextSpec,
     pub(super) math: TextMath,
-    // Drop resident_token (and its captured CUDA graphs) before weights frees device buffers.
+    // Drop resident_token (and its captured CUDA graphs) and prefill_pool before weights frees device buffers.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     resident_token: Option<resident_visit::TokenWorkspace>,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    prefill_pool: std::cell::RefCell<prefill::PrefillPool>,
     pub(super) weights: Weights,
     pub(super) context: usize,
     pub(super) phase_profile: Option<Box<PhaseProfile>>,
@@ -282,6 +284,8 @@ impl CpuForward {
             resident_visit: Default::default(),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             resident_token: None,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            prefill_pool: Default::default(),
             #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
             resident_pair: Default::default(),
         })
@@ -431,7 +435,10 @@ impl CpuForward {
 
     pub(super) fn reset(&mut self) {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        self.invalidate_device_attention();
+        {
+            self.invalidate_device_attention();
+            self.release_prefill_pool_if_tight(true);
+        }
         self.window = None;
         self.features.clear();
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -466,6 +473,8 @@ impl CpuForward {
         if collect_logits && self.admit_resident_token()? {
             return self.commit_resident_token(id).map(Some);
         }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        self.release_prefill_pool_if_tight(false);
         // The host-orchestrated path below reads host rows; a chain token left them on the device.
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         self.materialize_resident()?;

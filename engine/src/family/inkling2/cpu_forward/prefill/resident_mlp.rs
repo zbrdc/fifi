@@ -45,6 +45,20 @@ pub(super) struct Visit<'a> {
 }
 
 impl Workspace {
+    pub(super) fn from_pooled(controller: Option<ResidentController>) -> Self {
+        match controller {
+            Some(controller) => Self::Ready(controller),
+            None => Self::Unallocated,
+        }
+    }
+
+    pub(super) fn into_pooled(self) -> Option<ResidentController> {
+        match self {
+            Self::Ready(controller) => Some(controller),
+            Self::Unallocated | Self::Declined => None,
+        }
+    }
+
     pub(super) fn admit<'a>(
         &'a mut self,
         forward: &'a CpuForward,
@@ -89,6 +103,11 @@ impl Workspace {
             caps,
         )? {
             return Ok(None);
+        }
+        if matches!(self, Self::Ready(scratch) if !scratch.fits(shape)) {
+            // Drop the undersized pooled controller before allocating a larger one so old and
+            // new buffers never coexist in VRAM.
+            *self = Self::Unallocated;
         }
         if matches!(self, Self::Unallocated) {
             *self = match ResidentController::allocate(cuda.context(), shape)? {

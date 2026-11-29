@@ -78,6 +78,8 @@ impl PromptStreams {
             states.write_at_enqueue(stream, index * stride, row)?;
         }
         let health = context.allocate(WORD)?;
+        // `write_at` synchronizes `stream`, guaranteeing the pageable `bytes` staging buffer
+        // above is consumed before it drops.
         health.write_at(stream, 0, &[0; WORD])?;
         Ok(Self {
             states,
@@ -89,6 +91,80 @@ impl PromptStreams {
         })
     }
 
+    /// Bytes of `states` occupied by the active `rows` states at `(capacity, width)`.
+    fn active_bytes(&self) -> usize {
+        self.rows * (1 + self.capacity) * self.width * WORD
+    }
+
+    /// Reuses this device state buffer for `streams` and `capacity` when it fits, avoiding a
+    /// fresh device allocation. Returns false (leaving buffers untouched) when it is too small.
+    pub(super) fn reload(
+        &mut self,
+        stream: &DeviceStream,
+        streams: &[&Stream],
+        capacity: usize,
+    ) -> Result<bool, EngError> {
+        let first = streams
+            .first()
+            .ok_or_else(|| bad("a device prompt needs at least one row"))?;
+        let (width, blocks) = (first.current().len(), first.block_count());
+        if capacity > MAX_BLOCKS
+            || blocks > capacity
+            || width == 0
+            || streams
+                .iter()
+                .any(|s| s.block_count() != blocks || s.current().len() != width)
+        {
+            return Err(bad("prompt rows do not share one device stream shape"));
+        }
+        let stride = (1 + capacity) * width * WORD;
+        let needed = streams.len() * stride;
+        if needed > self.states.bytes() {
+            return Ok(false);
+        }
+        self.states.zero_at(stream, 0, needed)?;
+        let used = (1 + blocks) * width * WORD;
+        let mut bytes = vec![0; streams.len() * used];
+        for (row, out) in streams.iter().zip(bytes.chunks_exact_mut(used)) {
+            row.write_device_state(out);
+        }
+        for (index, row) in bytes.chunks_exact(used).enumerate() {
+            self.states.write_at_enqueue(stream, index * stride, row)?;
+        }
+        // `write_at` synchronizes `stream` before `bytes` drops.
+        self.health.write_at(stream, 0, &[0; WORD])?;
+        self.rows = streams.len();
+        self.width = width;
+        self.blocks = blocks;
+        self.capacity = capacity;
+        Ok(true)
+    }
+
+    /// Copies the active states into `dst` when `dst` has enough backing capacity, avoiding a
+    /// fresh device allocation. Returns false when `dst` is too small.
+    pub(super) fn copy_into(
+        &self,
+        context: &CudaContext,
+        stream: &DeviceStream,
+        dst: &mut Self,
+    ) -> Result<bool, EngError> {
+        let active = self.active_bytes();
+        if active > dst.states.bytes() {
+            return Ok(false);
+        }
+        context.copy_device(
+            stream,
+            self.states.range(0, active)?,
+            dst.states.range(0, active)?,
+        )?;
+        dst.health.zero_at(stream, 0, WORD)?;
+        dst.rows = self.rows;
+        dst.width = self.width;
+        dst.blocks = self.blocks;
+        dst.capacity = self.capacity;
+        Ok(true)
+    }
+
     /// A copy of the states on the device, with its own clean health word: a pass's prelude,
     /// or the restart of a pass from it.
     pub(super) fn duplicate(
@@ -96,14 +172,15 @@ impl PromptStreams {
         context: &CudaContext,
         stream: &DeviceStream,
     ) -> Result<Self, EngError> {
-        let states = context.allocate(self.states.bytes())?;
+        let active = self.active_bytes();
+        let states = context.allocate(active)?;
         context.copy_device(
             stream,
-            self.states.range(0, self.states.bytes())?,
-            states.range(0, states.bytes())?,
+            self.states.range(0, active)?,
+            states.range(0, active)?,
         )?;
         let health = context.allocate(WORD)?;
-        health.write_at(stream, 0, &[0; WORD])?;
+        health.zero_at(stream, 0, WORD)?;
         Ok(Self {
             states,
             health,
@@ -210,7 +287,7 @@ impl PromptStreams {
     /// The host streams the device states hold.
     pub(super) fn download(&self, stream: &DeviceStream) -> Result<Vec<Stream>, EngError> {
         self.check(stream)?;
-        let mut bytes = vec![0; self.states.bytes()];
+        let mut bytes = vec![0; self.active_bytes()];
         self.states.read_at(stream, 0, &mut bytes)?;
         let floats = |bytes: &[u8]| -> Vec<f32> {
             bytes
@@ -462,5 +539,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prompt_streams_reload_and_copy_into_preserve_tail_chunks() {
+        if !device_present("Inkling prompt streams reload and copy_into") {
+            return;
+        }
+        let context = CudaContext::new().unwrap();
+        let stream = context.stream().unwrap();
+        let mut rng = Lcg(42);
+        let width = 128;
+        let full_rows = 16;
+        let tail_rows = 5;
+        let capacity = 4;
+
+        let make_streams = |count: usize, sealed: usize, rng: &mut Lcg| -> Vec<Stream> {
+            (0..count)
+                .map(|_| {
+                    let mut s = Stream::new(rng.row(width));
+                    for _ in 0..sealed {
+                        s.seal(rng.row(width));
+                    }
+                    s
+                })
+                .collect()
+        };
+
+        let full = make_streams(full_rows, 2, &mut rng);
+        let full_refs: Vec<&Stream> = full.iter().collect();
+        let mut pooled = PromptStreams::upload(&context, &stream, &full_refs, capacity).unwrap();
+        let mut spare = pooled.duplicate(&context, &stream).unwrap();
+
+        // Reload with a smaller tail chunk and verify download + copy_into match bit-for-bit.
+        let tail = make_streams(tail_rows, 1, &mut rng);
+        let tail_refs: Vec<&Stream> = tail.iter().collect();
+        assert!(pooled.reload(&stream, &tail_refs, capacity).unwrap());
+        let got_tail = pooled.download(&stream).unwrap();
+        assert_eq!(got_tail.len(), tail_rows);
+        for (r, (got, want)) in got_tail.iter().zip(&tail).enumerate() {
+            assert_eq!(state_bits(got), state_bits(want), "tail row {r}");
+        }
+
+        assert!(pooled.copy_into(&context, &stream, &mut spare).unwrap());
+        let got_copy = spare.download(&stream).unwrap();
+        assert_eq!(got_copy.len(), tail_rows);
+        for (r, (got, want)) in got_copy.iter().zip(&tail).enumerate() {
+            assert_eq!(state_bits(got), state_bits(want), "copied tail row {r}");
+        }
+
+        // Oversized reload must decline cleanly without mutating active state.
+        let oversized = make_streams(full_rows + 1, 0, &mut rng);
+        let oversized_refs: Vec<&Stream> = oversized.iter().collect();
+        assert!(!pooled.reload(&stream, &oversized_refs, capacity).unwrap());
+        assert_eq!(pooled.rows(), tail_rows);
     }
 }

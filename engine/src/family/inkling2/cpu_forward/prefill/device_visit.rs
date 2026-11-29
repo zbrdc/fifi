@@ -36,6 +36,9 @@ pub(super) struct DevicePrompt {
     prelude: Option<PromptStreams>,
     /// The previous pass's streams, which a banked visit's controllers read.
     bank: Option<Bank>,
+    /// Parked prelude/bank backing buffers reused across passes and chunks when workspace pooling is on.
+    spare_prelude: Option<PromptStreams>,
+    spare_bank: Option<PromptStreams>,
     stream: DeviceStream,
     /// Each row's three attention inputs, packed.
     inputs: DeviceBuffer,
@@ -60,9 +63,11 @@ struct Controls {
 }
 
 impl DevicePrompt {
-    /// Uploads the rows' streams, or declines when the device path or one it uses is off, or
-    /// the prompt does not fit. `peak` is the most sealed blocks the coming visits reach.
-    pub(super) fn open(
+    /// Uploads the rows' streams, reusing `pooled` buffers when they fit, or declines when the
+    /// device path or one it uses is off, or the prompt does not fit. `peak` is the most sealed
+    /// blocks the coming visits reach.
+    pub(super) fn open_or_reuse(
+        pooled: &mut Option<Self>,
         forward: &CpuForward,
         weights: &GgufTextWeights,
         rows: &[PromptRow<'_>],
@@ -93,16 +98,36 @@ impl DevicePrompt {
             return Ok(None);
         }
         let width = forward.hidden();
+        let need_inputs = rows.len() * 3 * width * WORD;
+        let need_mlp = rows.len() * width * WORD;
+        let need_constants = CONSTANTS * width * WORD;
+        let streams: Vec<_> = rows.iter().map(|row| &row.stream).collect();
+        if let Some(mut existing) = pooled.take() {
+            existing.park_passes();
+            if existing.inputs.bytes() >= need_inputs
+                && existing.mlp.bytes() >= need_mlp
+                && existing.constants.bytes() >= need_constants
+                && existing
+                    .streams
+                    .reload(&existing.stream, &streams, capacity)?
+            {
+                return Ok(Some(existing));
+            }
+            // Drop the undersized pooled workspace before allocating a larger one so old and new
+            // buffers never coexist in VRAM.
+            drop(existing);
+        }
         let opened = (|| {
             let stream = context.stream()?;
-            let streams: Vec<_> = rows.iter().map(|row| &row.stream).collect();
             Ok::<_, EngError>(Self {
                 streams: PromptStreams::upload(context, &stream, &streams, capacity)?,
                 prelude: None,
                 bank: None,
-                inputs: context.allocate(rows.len() * 3 * width * WORD)?,
-                mlp: context.allocate(rows.len() * width * WORD)?,
-                constants: context.allocate(CONSTANTS * width * WORD)?,
+                spare_prelude: None,
+                spare_bank: None,
+                inputs: context.allocate(need_inputs)?,
+                mlp: context.allocate(need_mlp)?,
+                constants: context.allocate(need_constants)?,
                 controls: None,
                 stream,
             })
@@ -114,6 +139,16 @@ impl DevicePrompt {
         }
     }
 
+    /// Parks any active prelude/bank buffers into spares without freeing device memory.
+    pub(super) fn park_passes(&mut self) {
+        if let Some(prelude) = self.prelude.take() {
+            self.spare_prelude = Some(prelude);
+        }
+        if let Some(bank) = self.bank.take() {
+            self.spare_bank = Some(bank.streams);
+        }
+    }
+
     /// `PromptRow::begin_pass` of every row: the first pass keeps a prelude of the streams,
     /// a later one banks the streams and restarts them from the prelude. A failed allocation
     /// declines, with the streams unchanged.
@@ -122,22 +157,69 @@ impl DevicePrompt {
         context: &CudaContext,
         pass: usize,
     ) -> Result<bool, EngError> {
+        let reuse = Switch::PrefillWorkspacePool.on();
         let begun = if pass == 0 {
-            self.streams
-                .duplicate(context, &self.stream)
-                .map(|prelude| self.prelude = Some(prelude))
+            let copied = if reuse && let Some(mut spare) = self.spare_prelude.take() {
+                if self.streams.copy_into(context, &self.stream, &mut spare)? {
+                    self.prelude = Some(spare);
+                    true
+                } else {
+                    drop(spare);
+                    false
+                }
+            } else {
+                false
+            };
+            if copied {
+                Ok(())
+            } else {
+                self.streams
+                    .duplicate(context, &self.stream)
+                    .map(|prelude| self.prelude = Some(prelude))
+            }
         } else {
             let Some(prelude) = &self.prelude else {
                 return Ok(false);
             };
             let first_block = prelude.blocks() + 1;
-            prelude.duplicate(context, &self.stream).map(|restart| {
-                let streams = std::mem::replace(&mut self.streams, restart);
-                self.bank = Some(Bank {
-                    streams,
-                    first_block,
-                });
-            })
+            let reused = if reuse {
+                if let Some(bank) = self.bank.as_mut() {
+                    if prelude.copy_into(context, &self.stream, &mut bank.streams)? {
+                        std::mem::swap(&mut self.streams, &mut bank.streams);
+                        bank.first_block = first_block;
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(mut dst) = self.spare_bank.take() {
+                    if prelude.copy_into(context, &self.stream, &mut dst)? {
+                        let streams = std::mem::replace(&mut self.streams, dst);
+                        self.bank = Some(Bank {
+                            streams,
+                            first_block,
+                        });
+                        true
+                    } else {
+                        drop(dst);
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if reused {
+                Ok(())
+            } else {
+                prelude.duplicate(context, &self.stream).map(|restart| {
+                    let streams = std::mem::replace(&mut self.streams, restart);
+                    self.bank = Some(Bank {
+                        streams,
+                        first_block,
+                    });
+                })
+            }
         };
         match begun {
             Ok(()) => Ok(true),
@@ -153,8 +235,12 @@ impl DevicePrompt {
 
     /// The coda reads neither the prelude nor the bank.
     pub(super) fn end_passes(&mut self) {
-        self.prelude = None;
-        self.bank = None;
+        if Switch::PrefillWorkspacePool.on() {
+            self.park_passes();
+        } else {
+            self.prelude = None;
+            self.bank = None;
+        }
     }
 
     /// Fails when a launch on the device streams, prelude or bank saw a value that was not
