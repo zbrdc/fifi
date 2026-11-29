@@ -29,10 +29,6 @@
 //! - Graph update (`cudaGraphExecUpdate`, 12.x form `(exec, graph, &resultInfo)`) is not wrapped: a
 //!   changed address means a new arena and new graphs. It would need a second capture and its
 //!   own closed list of non-terminal statuses.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for the resident decode step")
-)]
 
 use std::cell::RefCell;
 use std::marker::PhantomData;

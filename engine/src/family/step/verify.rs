@@ -46,9 +46,30 @@ pub(crate) trait StepVerifyBackend {
     /// Evaluates one decode token at `pos` and returns its host logits row.
     fn decode_row_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError>;
 
+    /// Optional GPU-side greedy argmax for one solo decode token over `sampler_vocab`.
+    fn decode_row_greedy(
+        &mut self,
+        _token: u32,
+        _pos: usize,
+        _sampler_vocab: usize,
+    ) -> Result<Option<u32>, EngError> {
+        Ok(None)
+    }
+
     /// Evaluates `tokens` starting at `pos` and returns one logits row per input token.
     fn verify_rows_logits(&mut self, tokens: &[u32], pos: usize)
     -> Result<Vec<Vec<f32>>, EngError>;
+
+    /// Optional GPU-side greedy argmax across all `tokens` over `sampler_vocab`, avoiding full
+    /// logits D2H on greedy verification.
+    fn verify_rows_greedy(
+        &mut self,
+        _tokens: &[u32],
+        _pos: usize,
+        _sampler_vocab: usize,
+    ) -> Result<Option<Vec<u32>>, EngError> {
+        Ok(None)
+    }
 
     /// Full clear after a failed step: zeroes both running state and position-addressed cache.
     fn reset(&mut self) -> Result<(), EngError>;
@@ -105,6 +126,7 @@ struct ActiveWindow {
     base_pos: usize,
     pending_inputs: Vec<u32>,
     window_logits: Vec<Vec<f32>>,
+    window_greedy: Option<Vec<u32>>,
     pre_window_kept: Option<Kept>,
     ring_opened: bool,
 }
@@ -263,6 +285,31 @@ impl<B: StepVerifyBackend> TokenStepper for StepWindowModel<B> {
         sampler: &mut Sampler,
         sampler_vocab: usize,
     ) -> Result<u32, EngError> {
+        if sampler.is_greedy() && !sampler.capture_armed() {
+            if self.active_window.is_some() {
+                return Err(EngError::BadRequest(
+                    "step verify adapter: cannot decode a solo row while a verify window is active"
+                        .to_owned(),
+                ));
+            }
+            self.begin();
+            let picked = self
+                .backend
+                .decode_row_greedy(token, self.pos, sampler_vocab);
+            if let Some(tok) = self.checked(picked)? {
+                if (tok as usize) >= sampler_vocab {
+                    self.latch_failure();
+                    return Err(EngError::Backend {
+                        operation: B::OPERATION,
+                        message: format!(
+                            "decode_row_greedy returned token {tok} outside sampler_vocab {sampler_vocab}"
+                        ),
+                    });
+                }
+                self.pos += 1;
+                return Ok(tok);
+            }
+        }
         let logits = self.logits(token)?;
         let drawn = sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab);
         self.checked(drawn)
@@ -328,12 +375,12 @@ impl<B: StepVerifyBackend> TokenStepper for StepWindowModel<B> {
     }
 }
 
-impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
-    fn draft_conditioning(&self) -> Option<TargetConditioning<'_>> {
-        self.backend.draft_conditioning()
-    }
-
-    fn run_window(&mut self, inputs: &[u32]) -> Result<(), EngError> {
+impl<B: StepVerifyBackend> StepWindowModel<B> {
+    fn run_window_inner(
+        &mut self,
+        inputs: &[u32],
+        greedy_vocab: Option<usize>,
+    ) -> Result<(), EngError> {
         if inputs.is_empty() {
             return Err(EngError::BadRequest(
                 "step verify adapter: verify window requires at least one input token".to_owned(),
@@ -378,44 +425,92 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
 
         self.begin();
         let start = Instant::now();
-        let window_logits = match self.backend.verify_rows_logits(inputs, self.pos) {
-            Ok(rows) => rows,
-            Err(err) => {
+        let mut window_greedy = None;
+        let mut window_logits = Vec::new();
+        if let Some(vocab) = greedy_vocab {
+            match self.backend.verify_rows_greedy(inputs, self.pos, vocab) {
+                Ok(Some(tokens)) => {
+                    if tokens.len() != inputs.len() || tokens.iter().any(|&t| (t as usize) >= vocab)
+                    {
+                        if ring_opened && let Some(ring) = &mut self.rollback_ring {
+                            ring.abort_verify();
+                        }
+                        self.latch_failure();
+                        return Err(EngError::Backend {
+                            operation: B::OPERATION,
+                            message: format!(
+                                "verify_rows_greedy returned invalid tokens (len={}, expected={}, vocab={vocab})",
+                                tokens.len(),
+                                inputs.len()
+                            ),
+                        });
+                    }
+                    window_greedy = Some(tokens);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if ring_opened && let Some(ring) = &mut self.rollback_ring {
+                        ring.abort_verify();
+                    }
+                    self.latch_failure();
+                    return Err(err);
+                }
+            }
+        }
+        if window_greedy.is_none() {
+            window_logits = match self.backend.verify_rows_logits(inputs, self.pos) {
+                Ok(rows) => rows,
+                Err(err) => {
+                    if ring_opened && let Some(ring) = &mut self.rollback_ring {
+                        ring.abort_verify();
+                    }
+                    self.latch_failure();
+                    return Err(err);
+                }
+            };
+            if window_logits.len() != inputs.len() {
                 if ring_opened && let Some(ring) = &mut self.rollback_ring {
                     ring.abort_verify();
                 }
                 self.latch_failure();
-                return Err(err);
+                return Err(EngError::Backend {
+                    operation: B::OPERATION,
+                    message: format!(
+                        "verify_rows_logits returned {} rows for {} inputs",
+                        window_logits.len(),
+                        inputs.len()
+                    ),
+                });
             }
-        };
+        }
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         if elapsed_ms > 0.0 {
             self.cost_model.record_step(inputs.len(), elapsed_ms);
-        }
-
-        if window_logits.len() != inputs.len() {
-            if ring_opened && let Some(ring) = &mut self.rollback_ring {
-                ring.abort_verify();
-            }
-            self.latch_failure();
-            return Err(EngError::Backend {
-                operation: B::OPERATION,
-                message: format!(
-                    "verify_rows_logits returned {} rows for {} inputs",
-                    window_logits.len(),
-                    inputs.len()
-                ),
-            });
         }
 
         self.active_window = Some(ActiveWindow {
             base_pos: self.pos,
             pending_inputs: inputs.to_vec(),
             window_logits,
+            window_greedy,
             pre_window_kept,
             ring_opened,
         });
         Ok(())
+    }
+}
+
+impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
+    fn draft_conditioning(&self) -> Option<TargetConditioning<'_>> {
+        self.backend.draft_conditioning()
+    }
+
+    fn run_window(&mut self, inputs: &[u32]) -> Result<(), EngError> {
+        self.run_window_inner(inputs, None)
+    }
+
+    fn run_window_greedy(&mut self, inputs: &[u32], sampler_vocab: usize) -> Result<(), EngError> {
+        self.run_window_inner(inputs, Some(sampler_vocab))
     }
 
     fn draw(
@@ -429,14 +524,17 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
                 "step verify adapter: draw called with no active verify window".to_owned(),
             ));
         };
-        if row >= active.window_logits.len() {
+        let total_rows = active.pending_inputs.len();
+        if row >= total_rows {
             return Err(EngError::BadRequest(format!(
-                "step verify adapter: draw row {row} is outside {} window rows",
-                active.window_logits.len()
+                "step verify adapter: draw row {row} is outside {total_rows} window rows"
             )));
         }
 
         if sampler.is_greedy() && !sampler.capture_armed() {
+            if let Some(tokens) = &active.window_greedy {
+                return Ok(tokens[row]);
+            }
             let certified = self.backend.certified_greedy_row(row, sampler_vocab);
             if let Some(token) = self.checked(certified)? {
                 if (token as usize) >= sampler_vocab {
@@ -452,11 +550,18 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
             }
         }
 
-        let logits = &self
+        let Some(logits) = self
             .active_window
             .as_ref()
             .expect("active window checked above")
-            .window_logits[row];
+            .window_logits
+            .get(row)
+        else {
+            return Err(EngError::Backend {
+                operation: B::OPERATION,
+                message: format!("row {row} logits unavailable on greedy-only verify window"),
+            });
+        };
         let drawn = sample_logits(Self::OPERATION, logits, sampler, sampler_vocab);
         self.checked(drawn)
     }

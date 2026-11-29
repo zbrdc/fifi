@@ -18,12 +18,543 @@ use crate::family::speculate::dflash2::Dflash2Drafter;
 use crate::family::speculate::driver::{Speculator, TargetConditioning};
 use crate::family::speculate::planner::VerifyCostModel;
 use crate::family::speculate::taps::{FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec};
+use crate::family::step::replay::ReplayTable;
 use crate::family::step::rows::{Norm, StepIo, q8};
+use crate::family::step::state::{DeltaCheckpoints, State};
 use crate::family::step::verify::{StepVerifyBackend, StepWindowModel};
+use crate::kernels::cuda::resident::argmax_rows::{
+    ArgmaxRowsCall, MAX_ARGMAX_ROWS, argmax_rows_part_bytes, window_result_bytes,
+};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream, NativeWeight};
 use crate::weights::GgufWeights;
 
 const F32: usize = size_of::<f32>();
+/// Default VRAM node budget for multi-layout verify CUDA graphs (10 KiB/node × ~25k nodes).
+const VERIFY_GRAPH_BUDGET_BYTES: usize = 256 << 20;
+
+#[cfg(test)]
+static VERIFY_GRAPH_REPLAYS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static VERIFY_GRAPH_CAPTURES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn take_verify_graph_counts() -> (usize, usize) {
+    use std::sync::atomic::Ordering;
+    (
+        VERIFY_GRAPH_CAPTURES.swap(0, Ordering::Relaxed),
+        VERIFY_GRAPH_REPLAYS.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Reusable per-step GPU state for CUDA-graph-captured speculative verification (`m = 1..=max_rows`):
+///
+/// - Multi-layout CUDA graph cache (`ReplayTable<(usize, usize), usize>`) keyed by `(m, greedy_vocab)`
+///   where `greedy_vocab == 0` denotes full-logits output; placed first so `GraphExec` handles drop
+///   before any device buffers they reference.
+/// - On-device per-row recurrent checkpoints ([`DeltaCheckpoints`]).
+/// - Contiguous device tap-staging buffer (`num_taps * max_rows * hidden * 4`) so tapped visits
+///   enqueue async D2D copies with zero mid-walk host synchronization.
+/// - Multi-row logits buffer and `argmax_rows` scratch/result buffers so greedy verification
+///   downloads only `8 * m` bytes instead of `m * vocab * 4` bytes of pageable logits.
+pub(crate) struct VerifySpecState {
+    replay: ReplayTable<(usize, usize), usize>,
+    tap_visits: Vec<usize>,
+    max_rows: usize,
+    hidden: usize,
+    vocab: usize,
+    ckpts: Option<DeltaCheckpoints>,
+    logits: DeviceBuffer,
+    argmax_part: DeviceBuffer,
+    argmax_res: DeviceBuffer,
+    taps_dev: Option<DeviceBuffer>,
+}
+
+impl VerifySpecState {
+    pub(crate) fn allocate(
+        ctx: &CudaContext,
+        state: &State,
+        max_drafts: usize,
+        hidden: usize,
+        vocab: usize,
+    ) -> Result<Self, EngError> {
+        let max_rows = max_drafts.saturating_add(1).clamp(2, MAX_ARGMAX_ROWS);
+        let ckpts = DeltaCheckpoints::allocate(ctx, state, max_rows - 1)?;
+        let logits = ctx.allocate(max_rows * vocab * F32)?;
+        let argmax_part = ctx.allocate(argmax_rows_part_bytes(max_rows))?;
+        let argmax_res = ctx.allocate(window_result_bytes(max_rows))?;
+        Ok(Self {
+            replay: ReplayTable::new(VERIFY_GRAPH_BUDGET_BYTES),
+            tap_visits: Vec::new(),
+            max_rows,
+            hidden,
+            vocab,
+            ckpts,
+            logits,
+            argmax_part,
+            argmax_res,
+            taps_dev: None,
+        })
+    }
+
+    pub(crate) fn max_rows(&self) -> usize {
+        self.max_rows
+    }
+
+    pub(crate) fn checkpoints(&self) -> Option<&DeltaCheckpoints> {
+        self.ckpts.as_ref()
+    }
+
+    pub(crate) fn clear_graphs(&mut self) {
+        self.replay.clear();
+    }
+
+    pub(crate) fn take_replay(&mut self) -> ReplayTable<(usize, usize), usize> {
+        std::mem::replace(&mut self.replay, ReplayTable::new(0))
+    }
+
+    pub(crate) fn put_replay(&mut self, replay: ReplayTable<(usize, usize), usize>) {
+        self.replay = replay;
+    }
+
+    /// Ensures the contiguous device tap-staging buffer matches `visits`, invalidating cached
+    /// verify graphs only if the tap schedule changed or the buffer was newly allocated.
+    pub(crate) fn ensure_taps(
+        &mut self,
+        ctx: &CudaContext,
+        visits: &[usize],
+    ) -> Result<(), EngError> {
+        if self.taps_dev.is_some() && self.tap_visits == visits {
+            return Ok(());
+        }
+        self.replay.clear();
+        let bytes = visits.len().max(1) * self.max_rows * self.hidden * F32;
+        self.taps_dev = Some(ctx.allocate(bytes)?);
+        self.tap_visits = visits.to_vec();
+        Ok(())
+    }
+
+    /// Async D2D copy of `m` hidden rows from `src` into every slot requesting `visit`.
+    /// Safe inside CUDA graph capture (no host synchronization).
+    pub(crate) fn stage_tap_device(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        src: &DeviceBuffer,
+        visit: usize,
+        m: usize,
+    ) -> Result<(), EngError> {
+        let Some(taps_dev) = &self.taps_dev else {
+            return Ok(());
+        };
+        let chunk_bytes = m * self.hidden * F32;
+        for (slot, &wanted) in self.tap_visits.iter().enumerate() {
+            if wanted == visit {
+                let src_range = src.range(0, chunk_bytes)?;
+                let dst_range = taps_dev.range(slot * chunk_bytes, chunk_bytes)?;
+                ctx.copy_device_pinned(stream, src_range, dst_range)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Enqueues `output_norm`, optional async D2D staging of [`FINAL_NORM_TAP_SENTINEL`], batched
+    /// `matvec_native_invariant` head projection, and (when `greedy_vocab > 0`) GPU `argmax_rows`.
+    /// Safe inside CUDA graph capture (zero host syncs).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_norm_and_head_device(
+        &self,
+        io: &StepIo<'_>,
+        resid: &DeviceBuffer,
+        output_norm: &DeviceBuffer,
+        normed: &DeviceBuffer,
+        normed_q8: &DeviceBuffer,
+        eps: f32,
+        head: &NativeWeight,
+        m: usize,
+        greedy_vocab: usize,
+    ) -> Result<(), EngError> {
+        let norm = Norm {
+            d: self.hidden,
+            eps,
+            x: resid.range(0, m * self.hidden * F32)?,
+            delta: None,
+            weight: StepIo::whole(output_norm)?.slice(0, self.hidden * F32)?,
+        };
+        io.norm(
+            m,
+            norm,
+            normed.range(0, m * self.hidden * F32)?,
+            normed_q8.range(0, q8(self.hidden, m))?,
+        )?;
+        self.stage_tap_device(io.ctx, io.stream, normed, FINAL_NORM_TAP_SENTINEL, m)?;
+        let q8_range = normed_q8.range(0, q8(self.hidden, m))?;
+        let y_range = self.logits.range(0, m * self.vocab * F32)?;
+        io.ctx
+            .matvec_native_invariant(io.stream, head, q8_range, y_range, m)?;
+        if greedy_vocab > 0 {
+            io.ctx.argmax_rows(
+                io.stream,
+                ArgmaxRowsCall {
+                    m,
+                    n: greedy_vocab,
+                    ld: self.vocab,
+                    logits: y_range,
+                    part: self.argmax_part.range(0, argmax_rows_part_bytes(m))?,
+                    result: self.argmax_res.range(0, m * 8)?,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Downloads the `8 * m` bytes of GPU `argmax_rows` results and verifies finite logits and
+    /// in-range token IDs.
+    pub(crate) fn read_greedy_tokens(
+        &self,
+        stream: &DeviceStream,
+        m: usize,
+        greedy_vocab: usize,
+    ) -> Result<Vec<u32>, EngError> {
+        let mut raw = vec![0u8; m * 8];
+        self.argmax_res.read_at(stream, 0, &mut raw)?;
+        let mut tokens = Vec::with_capacity(m);
+        for (row, pair) in raw.as_chunks::<8>().0.iter().enumerate() {
+            let tok = i32::from_le_bytes(pair[0..4].try_into().expect("4 bytes"));
+            let bits = i32::from_le_bytes(pair[4..8].try_into().expect("4 bytes"));
+            if bits != 0 || tok < 0 || (tok as usize) >= greedy_vocab {
+                return Err(EngError::Backend {
+                    operation: "verify_argmax_rows",
+                    message: format!(
+                        "row {row} invalid greedy argmax (token={tok}, bits={bits:#x}, vocab={greedy_vocab})"
+                    ),
+                });
+            }
+            tokens.push(tok as u32);
+        }
+        Ok(tokens)
+    }
+
+    /// Downloads full `[m][vocab]` logits rows for non-greedy verification.
+    pub(crate) fn read_logits_rows(
+        &self,
+        stream: &DeviceStream,
+        m: usize,
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        let flat = read_f32_rows(stream, &self.logits, m * self.vocab)?;
+        Ok(flat.chunks_exact(self.vocab).map(<[f32]>::to_vec).collect())
+    }
+
+    /// Downloads all device-staged taps in one contiguous D2H transfer and populates `taps`.
+    pub(crate) fn read_taps_into(
+        &self,
+        stream: &DeviceStream,
+        m: usize,
+        taps: &mut FeatureTapBuffer,
+    ) -> Result<(), EngError> {
+        let Some(taps_dev) = &self.taps_dev else {
+            return Ok(());
+        };
+        taps.begin_chunk(m);
+        if self.tap_visits.is_empty() {
+            return Ok(());
+        }
+        let per_tap = m * self.hidden;
+        let flat = read_f32_rows(stream, taps_dev, self.tap_visits.len() * per_tap)?;
+        for (slot, &visit) in self.tap_visits.iter().enumerate() {
+            let start = slot * per_tap;
+            taps.record_tap(visit, &flat[start..start + per_tap])?;
+        }
+        Ok(())
+    }
+
+    /// Reads greedy argmax token IDs (`8 * m` bytes) and staged taps after a verify graph run.
+    pub(crate) fn collect_greedy(
+        &self,
+        stream: &DeviceStream,
+        m: usize,
+        greedy_vocab: usize,
+        taps: &mut FeatureTapBuffer,
+    ) -> Result<Vec<u32>, EngError> {
+        let tokens = self.read_greedy_tokens(stream, m, greedy_vocab)?;
+        self.read_taps_into(stream, m, taps)?;
+        Ok(tokens)
+    }
+
+    /// Reads full logits rows and staged taps after a verify graph run.
+    pub(crate) fn collect_logits(
+        &self,
+        stream: &DeviceStream,
+        m: usize,
+        taps: &mut FeatureTapBuffer,
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        let logits = self.read_logits_rows(stream, m)?;
+        self.read_taps_into(stream, m, taps)?;
+        Ok(logits)
+    }
+}
+
+/// Shared host-side driver for any CUDA [`crate::family::step::recipe::Model`] that implements
+/// [`TappedStep`], avoiding per-family duplication of tapped prefill, graphed greedy/logits
+/// verification, and fallback row heads.
+pub(crate) trait StepModelHost: crate::family::step::recipe::Model {
+    fn host_ctx(&self) -> std::rc::Rc<CudaContext>;
+    fn host_stream(&self) -> &DeviceStream;
+    fn host_output_norm(&self) -> &DeviceBuffer;
+    fn host_head(&self) -> &NativeWeight;
+    fn host_vocab(&self) -> usize;
+    fn host_dq(&self) -> bool;
+    fn host_prefill_piece(&self) -> Result<usize, EngError>;
+    fn host_can_graph(&self, pos: usize) -> bool;
+    fn host_ensure_rows(&self, pos: usize, m: usize) -> Result<(), EngError>;
+    fn host_prepare_walk(&mut self);
+    fn host_feed(&self, embed_rows: &[f32], m: usize, pos: usize) -> Result<(), EngError>;
+    fn host_row_head(&self, row: usize) -> Result<(), EngError>;
+    fn host_verify_spec(&self) -> Option<&VerifySpecState>;
+    fn host_verify_spec_mut(&mut self) -> Option<&mut VerifySpecState>;
+    fn host_set_verify_active(&self, active: bool);
+}
+
+fn check_embed_rows(embed_rows: &[f32], h: usize) -> Result<usize, EngError> {
+    if embed_rows.is_empty() || !embed_rows.len().is_multiple_of(h) {
+        return Err(EngError::BadRequest(
+            "embed rows are empty or not whole hidden-wide rows".to_owned(),
+        ));
+    }
+    Ok(embed_rows.len() / h)
+}
+
+fn walk_tapped_host<M: StepModelHost>(
+    model: &mut M,
+    embed_rows: &[f32],
+    m: usize,
+    pos: usize,
+    taps: &mut FeatureTapBuffer,
+    checkpoint: bool,
+) -> Result<(), EngError> {
+    let h = model.hidden();
+    model.host_ensure_rows(pos, m)?;
+    model.host_prepare_walk();
+    model.host_set_verify_active(checkpoint && m > 1);
+    let walked = (|| -> Result<(), EngError> {
+        model.host_feed(embed_rows, m, pos)?;
+        taps.begin_chunk(m);
+        crate::family::step::walk::visits(
+            &mut crate::family::step::recipe::Walk(model),
+            m,
+            pos,
+            |visit, half| {
+                if half == crate::family::step::walk::Half::Forward
+                    && taps.spec().wants_visit(visit)
+                {
+                    let core = model.core();
+                    let resid = &core.resid[core.cur.get()];
+                    let flat = read_f32_rows(model.host_stream(), resid, m * h)?;
+                    taps.record_tap(visit, &flat)?;
+                }
+                Ok(())
+            },
+        )
+    })();
+    model.host_set_verify_active(false);
+    walked
+}
+
+fn run_verify_spec_host<M: StepModelHost>(
+    model: &mut M,
+    embed_rows: &[f32],
+    pos: usize,
+    taps: &mut FeatureTapBuffer,
+    greedy_vocab: usize,
+) -> Result<Option<usize>, EngError> {
+    let m = check_embed_rows(embed_rows, model.hidden())?;
+    if model.host_dq() || !model.host_can_graph(pos) {
+        return Ok(None);
+    }
+    model.host_ensure_rows(pos, m)?;
+    let ctx = model.host_ctx();
+    let Some(spec) = model.host_verify_spec_mut() else {
+        return Ok(None);
+    };
+    if m == 0 || m > 8 || m > spec.max_rows() {
+        return Ok(None);
+    }
+    spec.ensure_taps(&ctx, &taps.spec().visits)?;
+    let mut replay = spec.take_replay();
+    #[cfg(test)]
+    let had_graph = replay.policy().contains(&(m, greedy_vocab));
+    model.host_set_verify_active(true);
+    let run_res = (|| -> Result<usize, EngError> {
+        let model_ref: &M = &*model;
+        let stream = model_ref.host_stream();
+        model_ref.host_feed(embed_rows, m, pos)?;
+        replay.run((m, greedy_vocab), &ctx, stream, || {
+            crate::family::step::walk::visits(
+                &mut crate::family::step::recipe::Walk(model_ref),
+                m,
+                pos,
+                |visit, half| {
+                    if half == crate::family::step::walk::Half::Forward {
+                        let core = model_ref.core();
+                        let resid = &core.resid[core.cur.get()];
+                        model_ref
+                            .host_verify_spec()
+                            .expect("verify_spec present")
+                            .stage_tap_device(&ctx, stream, resid, visit, m)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            let core = model_ref.core();
+            let cur = core.cur.get();
+            model_ref
+                .host_verify_spec()
+                .expect("verify_spec present")
+                .finish_norm_and_head_device(
+                    &model_ref.io(false),
+                    &core.resid[cur],
+                    model_ref.host_output_norm(),
+                    &core.normed,
+                    &core.normed_q8,
+                    model_ref.eps(),
+                    model_ref.host_head(),
+                    m,
+                    greedy_vocab,
+                )?;
+            Ok(cur)
+        })
+    })();
+    model.host_set_verify_active(false);
+    #[cfg(test)]
+    if run_res.is_ok() {
+        use std::sync::atomic::Ordering;
+        let has_graph = replay.policy().contains(&(m, greedy_vocab));
+        if had_graph && has_graph {
+            VERIFY_GRAPH_REPLAYS.fetch_add(1, Ordering::Relaxed);
+        } else if !had_graph && has_graph {
+            VERIFY_GRAPH_CAPTURES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    model
+        .host_verify_spec_mut()
+        .expect("verify_spec present")
+        .put_replay(replay);
+    model.core().cur.set(run_res?);
+    Ok(Some(m))
+}
+
+pub(crate) fn feed_tapped_model<M: StepModelHost>(
+    model: &mut M,
+    embed_rows: &[f32],
+    pos: usize,
+    taps: &mut FeatureTapBuffer,
+) -> Result<(), EngError> {
+    let h = model.hidden();
+    let _ = check_embed_rows(embed_rows, h)?;
+    let piece = model.host_prefill_piece()?;
+    for (chunk, rows) in embed_rows.chunks(piece * h).enumerate() {
+        let m = rows.len() / h;
+        walk_tapped_host(model, rows, m, pos + chunk * piece, taps, false)?;
+        if taps.spec().wants_final_norm() {
+            let core = model.core();
+            let resid = &core.resid[core.cur.get()];
+            norm_verify_rows(
+                &model.io(model.host_dq()),
+                resid,
+                model.host_output_norm(),
+                &core.normed,
+                &core.normed_q8,
+                m,
+                h,
+                model.eps(),
+                Some(taps),
+            )?;
+        }
+        taps.finish_chunk(m)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_tapped_model<M: StepModelHost>(
+    model: &mut M,
+    embed_row: &[f32],
+    pos: usize,
+    taps: &mut FeatureTapBuffer,
+) -> Result<Vec<f32>, EngError> {
+    let mut rows = verify_rows_tapped_model(model, embed_row, pos, taps)?;
+    taps.finish_chunk(1)?;
+    Ok(rows.pop().expect("one decode row"))
+}
+
+pub(crate) fn decode_greedy_tapped_model<M: StepModelHost>(
+    model: &mut M,
+    embed_row: &[f32],
+    pos: usize,
+    taps: &mut FeatureTapBuffer,
+    vocab: usize,
+) -> Result<Option<u32>, EngError> {
+    let Some(mut picked) = verify_rows_greedy_tapped_model(model, embed_row, pos, taps, vocab)?
+    else {
+        return Ok(None);
+    };
+    taps.finish_chunk(1)?;
+    Ok(picked.pop())
+}
+
+pub(crate) fn verify_rows_greedy_tapped_model<M: StepModelHost>(
+    model: &mut M,
+    embed_rows: &[f32],
+    pos: usize,
+    taps: &mut FeatureTapBuffer,
+    vocab: usize,
+) -> Result<Option<Vec<u32>>, EngError> {
+    let Some(m) = run_verify_spec_host(model, embed_rows, pos, taps, vocab)? else {
+        return Ok(None);
+    };
+    let spec = model.host_verify_spec().expect("verify_spec present");
+    Ok(Some(spec.collect_greedy(
+        model.host_stream(),
+        m,
+        vocab,
+        taps,
+    )?))
+}
+
+pub(crate) fn verify_rows_tapped_model<M: StepModelHost>(
+    model: &mut M,
+    embed_rows: &[f32],
+    pos: usize,
+    taps: &mut FeatureTapBuffer,
+) -> Result<Vec<Vec<f32>>, EngError> {
+    if let Some(m) = run_verify_spec_host(model, embed_rows, pos, taps, 0)? {
+        let spec = model.host_verify_spec().expect("verify_spec present");
+        return spec.collect_logits(model.host_stream(), m, taps);
+    }
+    let h = model.hidden();
+    let m = check_embed_rows(embed_rows, h)?;
+    walk_tapped_host(model, embed_rows, m, pos, taps, m > 1)?;
+    let core = model.core();
+    let resid = &core.resid[core.cur.get()];
+    norm_verify_rows(
+        &model.io(model.host_dq()),
+        resid,
+        model.host_output_norm(),
+        &core.normed,
+        &core.normed_q8,
+        m,
+        h,
+        model.eps(),
+        Some(taps),
+    )?;
+    let vocab = model.host_vocab();
+    (0..m)
+        .map(|r| {
+            model.host_row_head(r)?;
+            read_f32_rows(model.host_stream(), &model.core().logits, vocab)
+        })
+        .collect()
+}
 
 /// Reads `count` f32 values from offset 0 of `buffer` on `stream`.
 pub(crate) fn read_f32_rows(
@@ -76,26 +607,6 @@ pub(crate) fn norm_verify_rows(
         taps.record_tap(FINAL_NORM_TAP_SENTINEL, &flat)?;
     }
     Ok(())
-}
-
-/// Projects `m` already-quantized `normed_q8` rows through `head` in one column-invariant launch
-/// into `logits_buf` and reads back `m` host logit rows.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn project_verify_logits(
-    ctx: &CudaContext,
-    stream: &DeviceStream,
-    head: &NativeWeight,
-    normed_q8: &DeviceBuffer,
-    logits_buf: &DeviceBuffer,
-    m: usize,
-    hidden: usize,
-    vocab: usize,
-) -> Result<Vec<Vec<f32>>, EngError> {
-    let q8_range = normed_q8.range(0, q8(hidden, m))?;
-    let y_range = logits_buf.range(0, m * vocab * F32)?;
-    ctx.matvec_native_invariant(stream, head, q8_range, y_range, m)?;
-    let flat = read_f32_rows(stream, logits_buf, m * vocab)?;
-    Ok(flat.chunks_exact(vocab).map(<[f32]>::to_vec).collect())
 }
 
 /// Whether DFlash2 target layer ids tap the residual entering (`Pre`) or leaving (`Post`) each
@@ -223,6 +734,30 @@ pub(crate) trait TappedStep {
         taps: &mut FeatureTapBuffer,
     ) -> Result<Vec<Vec<f32>>, EngError>;
 
+    /// Evaluates one solo decode token at `pos` with on-device greedy argmax over `sampler_vocab`,
+    /// committing its feature tap into `taps` and avoiding full-vocabulary logits D2H.
+    fn decode_greedy_tapped(
+        &mut self,
+        _embed_row: &[f32],
+        _pos: usize,
+        _taps: &mut FeatureTapBuffer,
+        _sampler_vocab: usize,
+    ) -> Result<Option<u32>, EngError> {
+        Ok(None)
+    }
+
+    /// Evaluates a multi-row verify window (`m` rows starting at `pos`) with on-device greedy
+    /// argmax over `sampler_vocab`, staging all `m` feature tap rows without downloading logits.
+    fn verify_rows_greedy_tapped(
+        &mut self,
+        _embed_rows: &[f32],
+        _pos: usize,
+        _taps: &mut FeatureTapBuffer,
+        _sampler_vocab: usize,
+    ) -> Result<Option<Vec<u32>>, EngError> {
+        Ok(None)
+    }
+
     /// Whether on-device per-row recurrent checkpoints are active for verify rollback.
     fn has_verify_checkpoints(&self) -> bool;
 
@@ -288,6 +823,21 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
         self.step.decode_tapped(&row, pos, &mut self.taps)
     }
 
+    fn decode_row_greedy(
+        &mut self,
+        token: u32,
+        pos: usize,
+        sampler_vocab: usize,
+    ) -> Result<Option<u32>, EngError> {
+        self.pending_window = None;
+        if pos < self.taps.len() {
+            self.taps.truncate(pos);
+        }
+        let row = self.projector.rows(&self.embd, &[token])?;
+        self.step
+            .decode_greedy_tapped(&row, pos, &mut self.taps, sampler_vocab)
+    }
+
     fn verify_rows_logits(
         &mut self,
         tokens: &[u32],
@@ -301,6 +851,27 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
         let logits = self.step.verify_rows_tapped(&rows, pos, &mut self.taps)?;
         self.pending_window = Some((pos, tokens.len()));
         Ok(logits)
+    }
+
+    fn verify_rows_greedy(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<u32>>, EngError> {
+        self.pending_window = None;
+        if pos < self.taps.len() {
+            self.taps.truncate(pos);
+        }
+        let rows = self.projector.rows(&self.embd, tokens)?;
+        let Some(picked) =
+            self.step
+                .verify_rows_greedy_tapped(&rows, pos, &mut self.taps, sampler_vocab)?
+        else {
+            return Ok(None);
+        };
+        self.pending_window = Some((pos, tokens.len()));
+        Ok(Some(picked))
     }
 
     fn commit_rows(&mut self, committed_rows: usize) -> Result<(), EngError> {

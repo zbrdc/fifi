@@ -697,6 +697,7 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
     }
 
     fn reset(&mut self, st: &mut Self::Session) -> Result<()> {
+        self.speculator.reset_acceptance();
         st.reset(&mut self.model)
     }
 

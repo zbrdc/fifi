@@ -26,10 +26,15 @@ const MAX_DINKELBACH_ITERS: usize = 64;
 const TIE_EPS: f64 = 1e-12;
 
 /// Fixed-capacity rolling sample window with outlier-resistant median readout.
+///
+/// [`Self::push_filtered`] requires two consecutive samples above `1.5×` the current median before
+/// accepting a jump so one-shot CUDA graph capture or JIT spikes on a newly warmed bucket cannot
+/// poison its steady-state estimate while real regime shifts still converge in two steps.
 #[derive(Clone, Debug)]
 struct RollingMedian {
     samples: VecDeque<f64>,
     capacity: usize,
+    pending_spike: Option<f64>,
 }
 
 impl RollingMedian {
@@ -37,6 +42,7 @@ impl RollingMedian {
         Self {
             samples: VecDeque::with_capacity(capacity),
             capacity: capacity.max(1),
+            pending_spike: None,
         }
     }
 
@@ -54,6 +60,30 @@ impl RollingMedian {
             self.samples.pop_front();
         }
         self.samples.push_back(value);
+    }
+
+    /// Pushes `value` with two-sample confirmation for upward spikes (`> 1.5×` current median).
+    /// Returns `true` when `value` was admitted to the rolling window, `false` when deferred as an
+    /// unconfirmed single-step outlier (e.g. first CUDA graph capture).
+    fn push_filtered(&mut self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        if let Some(med) = self.median()
+            && med > 0.0
+            && value > 1.5 * med
+        {
+            if let Some(prev) = self.pending_spike.take() {
+                self.push(prev);
+                self.push(value);
+                return true;
+            }
+            self.pending_spike = Some(value);
+            return false;
+        }
+        self.pending_spike = None;
+        self.push(value);
+        true
     }
 
     fn median(&self) -> Option<f64> {
@@ -336,6 +366,11 @@ impl VerifyCostModel {
         }
     }
 
+    /// True when `rows` has at least one measured forward step observation.
+    pub(crate) fn has_bucket(&self, rows: usize) -> bool {
+        self.buckets.contains_key(&rows)
+    }
+
     /// True when `rows` is in the tracked held-layout set.
     pub(crate) fn is_layout_held(&self, rows: usize) -> bool {
         self.held_layouts.contains(&rows)
@@ -357,10 +392,14 @@ impl VerifyCostModel {
         let predicted = self.forward_ms(rows);
         self.calibration.observe(predicted, forward_ms);
 
-        self.buckets
+        let admitted = self
+            .buckets
             .entry(rows)
             .or_insert_with(|| RollingMedian::new(MEDIAN_WINDOW))
-            .push(forward_ms);
+            .push_filtered(forward_ms);
+        if !admitted {
+            return;
+        }
 
         if rows > 1 {
             let base = self.base_forward_ms();
@@ -989,5 +1028,73 @@ mod tests {
         assert_eq!(cal.samples, 17);
         assert!(cal.mean_abs_error_ms > 0.0);
         assert!(cal.max_abs_error_ms >= 80.0);
+    }
+
+    #[test]
+    fn capture_spike_on_second_sample_does_not_poison_bucket_or_slope() {
+        let mut model = VerifyCostModel::new(10.0, 0.35, 0.0);
+        model.record_step(1, 16.0);
+        // Sample 1 (warm eager) + sample 2 (CUDA graph capture spike) + sample 3 (graphed replay).
+        model.record_step(4, 30.0);
+        model.record_step(4, 68.0);
+        assert!(
+            (model.forward_ms(4) - 30.0).abs() < 1e-9,
+            "single capture spike must not distort bucket: {}",
+            model.forward_ms(4)
+        );
+        assert!(
+            (model.slope_ms_per_row() - (14.0 / 3.0)).abs() < 1e-9,
+            "single capture spike must not distort slope: {}",
+            model.slope_ms_per_row()
+        );
+        model.record_step(4, 28.0);
+        assert!(
+            (model.forward_ms(4) - 29.0).abs() < 1e-9,
+            "follow-up steady sample averages cleanly with warm sample: {}",
+            model.forward_ms(4)
+        );
+        // A genuine permanent shift (two consecutive high samples) is admitted.
+        model.record_step(4, 55.0);
+        model.record_step(4, 57.0);
+        assert!(
+            model.forward_ms(4) > 40.0,
+            "confirmed regime shift must be admitted: {}",
+            model.forward_ms(4)
+        );
+        // A genuine latency decrease is admitted immediately without waiting for confirmation.
+        let before_drop = model.forward_ms(4);
+        model.record_step(4, 20.0);
+        assert!(
+            model.forward_ms(4) < before_drop,
+            "latency decrease must take effect immediately: before={before_drop}, after={}",
+            model.forward_ms(4)
+        );
+        // New CUDA graph shapes capturing for the first time do not contaminate other buckets or
+        // the shared slope estimator.
+        let stable_slope = model.slope_ms_per_row();
+        let stable_r4 = model.forward_ms(4);
+        model.record_step(3, 25.0);
+        model.record_step(3, 72.0); // one-shot capture spike on new shape m=3
+        model.record_step(5, 34.0);
+        model.record_step(5, 85.0); // one-shot capture spike on new shape m=5
+        assert!(
+            (model.forward_ms(3) - 25.0).abs() < 1e-9,
+            "m=3 capture spike must not distort m=3: {}",
+            model.forward_ms(3)
+        );
+        assert!(
+            (model.forward_ms(5) - 34.0).abs() < 1e-9,
+            "m=5 capture spike must not distort m=5: {}",
+            model.forward_ms(5)
+        );
+        assert!(
+            (model.forward_ms(4) - stable_r4).abs() < 1e-9,
+            "new shape capture spikes must not contaminate m=4"
+        );
+        assert!(
+            model.slope_ms_per_row() <= stable_slope + 1.0,
+            "new shape capture spikes must not blow up slope: before={stable_slope}, after={}",
+            model.slope_ms_per_row()
+        );
     }
 }

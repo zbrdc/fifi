@@ -613,8 +613,10 @@ pub(crate) fn mix_checkpointed(
         if r + 1 < n {
             let (ckpt_ring, ckpt_record) =
                 checkpoints.ranges_for(r, slot, ring_bytes, record_bytes)?;
-            io.ctx.copy_device(io.stream, state.ring, ckpt_ring)?;
-            io.ctx.copy_device(io.stream, state.record, ckpt_record)?;
+            io.ctx
+                .copy_device_pinned(io.stream, state.ring, ckpt_ring)?;
+            io.ctx
+                .copy_device_pinned(io.stream, state.record, ckpt_record)?;
         }
     }
 

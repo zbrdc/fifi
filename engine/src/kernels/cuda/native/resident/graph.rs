@@ -19,10 +19,6 @@
 //!
 //! `cudaGraphExecUpdate` (12.x form `(exec, graph, &resultInfo)`) is a possible future option and is
 //! not declared here: what changes between replays is buffer content, never an address.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for the resident decode step")
-)]
 
 use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;

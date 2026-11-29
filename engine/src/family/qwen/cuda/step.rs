@@ -33,7 +33,8 @@ use crate::family::step::recipe::Layer;
 use crate::family::step::recipe::{Forward, Mixer};
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::Map;
-use crate::family::step::state::{DeltaCheckpoints, State};
+use crate::family::step::spec_host::VerifySpecState;
+use crate::family::step::state::State;
 use crate::family::step::tail::Tail;
 use crate::family::step::{attend, delta, keep};
 use crate::kernels::cuda::resident::embed::EmbedTable;
@@ -91,6 +92,10 @@ pub(crate) struct LoopStep<'a> {
     tail_replay: Replay<usize>,
     /// The ids the recorded pick ranges over: a pick over another count records again.
     tail_vocab: usize,
+    /// Opt-in multi-layout CUDA graph cache, per-row recurrent checkpoints, device-staged taps,
+    /// and GPU argmax state for speculative verification (dropped before buffers).
+    verify_spec: Option<VerifySpecState>,
+    verify_window_active: Cell<bool>,
     ctx: Rc<CudaContext>,
     stream: DeviceStream,
     weights: &'a CudaWeights,
@@ -125,11 +130,6 @@ pub(crate) struct LoopStep<'a> {
     /// The scratch rows of a chunk, sized for `PREFILL_ROWS` rows; a decode step works in
     /// the first row of each.
     rows: prefill::Rows,
-    /// Opt-in on-device per-row recurrent checkpoints and multi-row logits scratch for
-    /// speculative verification (allocated only when [`Self::enable_verify_spec`] is called).
-    verify_ckpts: Option<DeltaCheckpoints>,
-    verify_ckpts_active: Cell<bool>,
-    verify_logits: Option<DeviceBuffer>,
 }
 
 /// How the two-stream range of a model mixes its streams.
@@ -407,10 +407,9 @@ impl<'a> LoopStep<'a> {
             tail: None,
             tail_replay: Replay::default(),
             tail_vocab: 0,
+            verify_spec: None,
+            verify_window_active: Cell::new(false),
             rows: prefill::open_rows(&ctx, shape, ctx.sm_count() as usize, q8_kv)?,
-            verify_ckpts: None,
-            verify_ckpts_active: Cell::new(false),
-            verify_logits: None,
             shape: *shape,
             family,
             routing,
@@ -511,6 +510,9 @@ impl<'a> LoopStep<'a> {
     pub(super) fn forget_records(&mut self) {
         self.replay = Replay::default();
         self.tail_replay = Replay::default();
+        if let Some(spec) = self.verify_spec.as_mut() {
+            spec.clear_graphs();
+        }
     }
 
     /// Gives the step the embedding table of the file, on the device: a decode step can then
@@ -536,12 +538,16 @@ impl<'a> LoopStep<'a> {
         self.layers.len()
     }
 
-    /// Allocates on-device per-row recurrent checkpoints and batched verify logits scratch for
-    /// speculative windows up to `max_drafts + 1` rows.
+    /// Allocates multi-layout CUDA verify graphs, on-device per-row recurrent checkpoints,
+    /// device tap staging, and batched verify logits/argmax scratch up to `max_drafts + 1` rows.
     pub(crate) fn enable_verify_spec(&mut self, max_drafts: usize) -> Result<(), EngError> {
-        let max_rows = max_drafts.saturating_add(1).clamp(2, 16);
-        self.verify_ckpts = DeltaCheckpoints::allocate(&self.ctx, &self.state, max_rows - 1)?;
-        self.verify_logits = Some(self.ctx.allocate(max_rows * self.shape.vocab * F32)?);
+        self.verify_spec = Some(VerifySpecState::allocate(
+            &self.ctx,
+            &self.state,
+            max_drafts,
+            self.shape.hidden,
+            self.shape.vocab,
+        )?);
         Ok(())
     }
 

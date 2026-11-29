@@ -122,6 +122,12 @@ pub(crate) trait WindowModel: TokenStepper {
     /// rows are not committed: `fed` is unchanged until `commit_window`.
     fn run_window(&mut self, inputs: &[u32]) -> Result<()>;
 
+    /// Optional fast path for greedy verification over `sampler_vocab` that keeps logits on
+    /// device and returns only argmax token IDs. Defaults to [`Self::run_window`].
+    fn run_window_greedy(&mut self, inputs: &[u32], _sampler_vocab: usize) -> Result<()> {
+        self.run_window(inputs)
+    }
+
     /// Draws the token of window row `row` with `sampler`, from the first `sampler_vocab` logits.
     fn draw(&mut self, row: usize, sampler: &mut Sampler, sampler_vocab: usize) -> Result<u32>;
 
@@ -213,6 +219,16 @@ impl SpecTiming {
 /// Stand-down streak interval before probing one draft step to let EMA recover.
 const ADAPTIVE_EXPLORE_INTERVAL: u32 = 16;
 
+fn default_pos_reach(max_drafts: usize) -> Vec<f64> {
+    let mut reach = Vec::with_capacity(max_drafts);
+    let mut p = 1.0f64;
+    for _ in 0..max_drafts {
+        p *= 0.70;
+        reach.push(p);
+    }
+    reach
+}
+
 /// The speculative step of one engine: its drafter, the draft ceiling and the counters.
 pub(crate) struct Speculator<D> {
     pub(crate) drafter: D,
@@ -233,12 +249,6 @@ pub(crate) struct Speculator<D> {
 
 impl<D: Drafter> Speculator<D> {
     pub(crate) fn new(drafter: D, max_drafts: usize) -> Self {
-        let mut pos_reach_ema = Vec::with_capacity(max_drafts);
-        let mut p = 1.0f64;
-        for _ in 0..max_drafts {
-            p *= 0.65;
-            pos_reach_ema.push(p);
-        }
         Self {
             drafter,
             max_drafts,
@@ -246,14 +256,22 @@ impl<D: Drafter> Speculator<D> {
             timing: SpecTiming::default(),
             adaptive_drafts: false,
             cost_model: None,
-            accept_rate_ema: 0.5,
-            pos_reach_ema,
+            accept_rate_ema: 0.65,
+            pos_reach_ema: default_pos_reach(max_drafts),
             draft_ms_ema: 0.0,
             standdown_streak: 0,
             rollback_ring: None,
             swa_spec: None,
             exact_rejection: false,
         }
+    }
+
+    /// Resets per-request acceptance state between independent prompts while preserving learned
+    /// hardware verification timings (`cost_model` and `draft_ms_ema`).
+    pub(crate) fn reset_acceptance(&mut self) {
+        self.accept_rate_ema = 0.65;
+        self.pos_reach_ema = default_pos_reach(self.max_drafts);
+        self.standdown_streak = 0;
     }
 
     pub(crate) fn timing(&self) -> SpecTiming {
@@ -351,8 +369,13 @@ impl<D: Drafter> Speculator<D> {
             return self.plain(StandDown::NoRoom, session, model, generation, limits);
         }
         let target_room = if let Some(cost_model) = &self.cost_model {
+            // Measure real T(1) on the first token if no single-row baseline has been observed yet,
+            // preventing a stale prior_base_ms from distorting slope or causing false stand-downs.
+            if !cost_model.has_bucket(1) {
+                return self.plain(StandDown::Adaptive, session, model, generation, limits);
+            }
             let explore = self.standdown_streak >= ADAPTIVE_EXPLORE_INTERVAL;
-            let offer = if self.stats.windows >= 4 {
+            let offer = if self.stats.windows >= 2 {
                 let reach: Vec<f64> = self.pos_reach_ema.iter().copied().take(room).collect();
                 LaneOffer::from_reach(reach, self.draft_ms_ema, explore)
             } else {
@@ -412,7 +435,15 @@ impl<D: Drafter> Speculator<D> {
             ring.begin_verify_rows(base_pos, &inputs)?;
         }
         let verify_start = Instant::now();
-        if let Err(err) = model.run_window(&inputs) {
+        let greedy_fast = generation.sampler.is_greedy()
+            && !generation.sampler.capture_armed()
+            && !self.exact_rejection;
+        let run_res = if greedy_fast {
+            model.run_window_greedy(&inputs, limits.sampler_vocab)
+        } else {
+            model.run_window(&inputs)
+        };
+        if let Err(err) = run_res {
             if let Some(ring) = &mut self.rollback_ring {
                 ring.abort_verify();
             }
@@ -444,7 +475,18 @@ impl<D: Drafter> Speculator<D> {
         }
         for j in 0..n_drafts {
             let survived = if j < n_acc { 1.0 } else { 0.0 };
-            self.pos_reach_ema[j] = 0.85 * self.pos_reach_ema[j] + 0.15 * survived;
+            self.pos_reach_ema[j] = 0.88 * self.pos_reach_ema[j] + 0.12 * survived;
+        }
+        // When every proposed draft is accepted, extrapolate the unobserved tail upward so
+        // adaptive depth selection can expand on high-acceptance workloads (e.g. math/code).
+        if n_acc == n_drafts && n_drafts > 0 && n_drafts < self.pos_reach_ema.len() {
+            let cond = self.pos_reach_ema[n_drafts - 1]
+                .powf(1.0 / n_drafts as f64)
+                .clamp(0.45, 0.92);
+            for j in n_drafts..self.pos_reach_ema.len() {
+                let ext = self.pos_reach_ema[j - 1] * cond;
+                self.pos_reach_ema[j] = 0.88 * self.pos_reach_ema[j] + 0.12 * ext;
+            }
         }
         // Maintain monotonic non-increasing reach curve across all positions.
         for j in 1..self.pos_reach_ema.len() {
@@ -1024,5 +1066,99 @@ mod tests {
         );
         assert!(!sampled_out.tokens.is_empty());
         assert!(sampled_out.finish.is_some());
+    }
+
+    #[test]
+    fn adaptive_calibrates_t1_resets_acceptance_and_uses_greedy_window_path() {
+        struct CountingGreedyLm {
+            inner: Lm,
+            greedy_windows: usize,
+            logits_windows: usize,
+        }
+        impl TokenStepper for CountingGreedyLm {
+            const OPERATION: &'static str = "counting_greedy_lm";
+            fn feed(&mut self, token: u32) -> Result<()> {
+                self.inner.feed(token)
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
+                self.inner.logits(token)
+            }
+            fn fed(&self) -> usize {
+                self.inner.fed()
+            }
+            fn reset(&mut self) -> Result<()> {
+                self.inner.reset()
+            }
+        }
+        impl WindowModel for CountingGreedyLm {
+            fn run_window(&mut self, inputs: &[u32]) -> Result<()> {
+                self.logits_windows += 1;
+                self.inner.run_window(inputs)
+            }
+            fn run_window_greedy(&mut self, inputs: &[u32], _sampler_vocab: usize) -> Result<()> {
+                self.greedy_windows += 1;
+                self.inner.run_window(inputs)
+            }
+            fn draw(&mut self, row: usize, sampler: &mut Sampler, vocab: usize) -> Result<u32> {
+                self.inner.draw(row, sampler, vocab)
+            }
+            fn commit_window(&mut self, commit: &Commit) -> Result<()> {
+                self.inner.commit_window(commit)
+            }
+        }
+
+        let mut lm = CountingGreedyLm {
+            inner: Lm::new(Shape::Sharp),
+            greedy_windows: 0,
+            logits_windows: 0,
+        };
+        let mut session = DecodeSession::default();
+        session.prefill(&mut lm, &PROMPT, CONTEXT).expect("prefill");
+        let mut generation = generation(Sampler::greedy(), 16);
+        let limits = Limits {
+            eos: &[],
+            sampler_vocab: VOCAB,
+            context_limit: CONTEXT,
+        };
+        // Unseeded cost model (no bucket 1 yet): first decode measures T(1) via plain step,
+        // then subsequent greedy steps use `run_window_greedy`. Use zero prior slope so the
+        // microsecond CPU mock is not distorted by a GPU-scale millisecond slope prior.
+        let mut spec = Speculator::new(ScriptedDraft::new([3, 3, 3, 3]), 4)
+            .with_cost_model(VerifyCostModel::new(10.0, 0.0, 0.0));
+        assert!(!spec.cost_model().unwrap().has_bucket(1));
+        let first = spec
+            .decode(&mut session, &mut lm, &mut generation, &limits)
+            .expect("first step");
+        assert_eq!(first.tokens.len(), 1);
+        assert!(spec.cost_model().unwrap().has_bucket(1));
+        assert_eq!(spec.timing().plain_calls, 1);
+
+        let mut emitted = first.tokens;
+        while emitted.len() < 16 {
+            let batch = spec
+                .decode(&mut session, &mut lm, &mut generation, &limits)
+                .expect("step");
+            emitted.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            emitted,
+            solo(Shape::Sharp, &[], (Sampler::greedy(), 16)).tokens
+        );
+        assert!(
+            lm.greedy_windows > 0,
+            "greedy decode must use run_window_greedy"
+        );
+        assert_eq!(lm.logits_windows, 0);
+
+        // `reset_acceptance` clears per-request EMA and standdown streak without dropping learned T(1).
+        spec.standdown_streak = 9;
+        spec.pos_reach_ema.fill(0.05);
+        spec.reset_acceptance();
+        assert_eq!(spec.standdown_streak, 0);
+        assert!(spec.pos_reach_ema[0] > 0.6);
+        assert!(spec.cost_model().unwrap().has_bucket(1));
     }
 }

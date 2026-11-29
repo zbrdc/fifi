@@ -3718,6 +3718,7 @@ fn sensenova_dflash2_depth_sweep() {
         .expect("open_dflash2_executor");
         assert_eq!(active_k, k);
 
+        let _ = crate::family::step::spec_host::take_verify_graph_counts();
         // Short warmup (4 tokens) so CUDA kernels are JIT-warmed before timing.
         {
             let mut st = DecodeSession::default();
@@ -3789,8 +3790,10 @@ fn sensenova_dflash2_depth_sweep() {
             1.0
         };
         let pos_rates = stats.position_acceptance_rates();
+        let (verify_captures, verify_replays) =
+            crate::family::step::spec_host::take_verify_graph_counts();
         eprintln!(
-            "{label:8}: {tok_s:6.2} tok/s ({speedup:.3}x) | tok/step={tok_per_step:.3} | draft={:.2}ms verify={:.2}ms plain={:.2}ms ({} plain) | vram={used_mib:.1} MiB | {}",
+            "{label:8}: {tok_s:6.2} tok/s ({speedup:.3}x) | tok/step={tok_per_step:.3} | draft={:.2}ms verify={:.2}ms plain={:.2}ms ({} plain) | graphs={verify_captures}c/{verify_replays}r | vram={used_mib:.1} MiB | {}",
             timing.mean_draft_ms(),
             timing.mean_verify_ms(),
             if timing.plain_calls > 0 {
@@ -3800,6 +3803,10 @@ fn sensenova_dflash2_depth_sweep() {
             },
             timing.plain_calls,
             stats.position_summary(),
+        );
+        assert!(
+            verify_replays > 0,
+            "expected CUDA verify graph replays for {label}, got captures={verify_captures} replays={verify_replays}"
         );
         results.push(serde_json::json!({
             "label": label,
@@ -3815,6 +3822,8 @@ fn sensenova_dflash2_depth_sweep() {
             "mean_draft_ms": timing.mean_draft_ms(),
             "mean_verify_ms": timing.mean_verify_ms(),
             "mean_plain_ms": if timing.plain_calls > 0 { timing.plain_ms / timing.plain_calls as f64 } else { 0.0 },
+            "verify_graph_captures": verify_captures,
+            "verify_graph_replays": verify_replays,
             "peak_vram_mib": used_mib,
             "pos_acceptance": pos_rates,
             "exact_parity": true,
