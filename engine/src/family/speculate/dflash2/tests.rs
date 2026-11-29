@@ -653,4 +653,93 @@ fn cuda_dflash2_matches_cpu_parity() {
         )
         .unwrap();
     assert_eq!(cpu_prop.tokens, gpu_prop.tokens);
+
+    // Optional real-checkpoint CUDA vs CPU parity + latency check when env var is supplied.
+    for (label, env_key) in [
+        ("sensenova-dflash2", "FIFI_TEST_SENSENOVA_DFLASH2_GGUF"),
+        ("raon1-dflash2", "FIFI_TEST_RAON1_DFLASH2_GGUF"),
+    ] {
+        let Some(real_path) = std::env::var_os(env_key) else {
+            continue;
+        };
+        let mut cpu_real = Dflash2Drafter::open(Path::new(&real_path)).expect(label);
+        let mut gpu_real = Dflash2Drafter::open(Path::new(&real_path)).expect(label);
+        let cfg = cpu_real.config().clone();
+        let t_load = std::time::Instant::now();
+        gpu_real
+            .enable_cuda(&cuda, |_| 256 << 20)
+            .expect("enable cuda on real checkpoint");
+        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        let out_real = CudaMockOutput {
+            hidden: cfg.hidden,
+            vocab: cfg.vocab_size.min(4096),
+            cuda: &cuda,
+        };
+        let real_feats: Vec<Arc<[f32]>> = (0..4)
+            .map(|t| {
+                Arc::<[f32]>::from(
+                    (0..cfg.tap_width())
+                        .map(|i| ((t * 131 + i) as f32 * 0.013).sin() * 0.1)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let real_hist = [1u32, 2, 3, 4, 5];
+        let t_cpu = std::time::Instant::now();
+        let p_cpu = cpu_real
+            .propose_conditioned(
+                &real_hist,
+                cfg.draft_count(),
+                Some(TargetConditioning {
+                    features: &real_feats,
+                    lineage: &lineage,
+                    output: &out_real,
+                }),
+            )
+            .expect("cpu real draft");
+        let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1000.0;
+
+        let t_gpu_cold = std::time::Instant::now();
+        let p_gpu = gpu_real
+            .propose_conditioned(
+                &real_hist,
+                cfg.draft_count(),
+                Some(TargetConditioning {
+                    features: &real_feats,
+                    lineage: &lineage,
+                    output: &out_real,
+                }),
+            )
+            .expect("gpu real draft");
+        let gpu_cold_ms = t_gpu_cold.elapsed().as_secs_f64() * 1000.0;
+
+        // Incremental cached step (+1 new committed row)
+        let mut feats2 = real_feats.clone();
+        feats2.push(Arc::<[f32]>::from(
+            (0..cfg.tap_width())
+                .map(|i| ((4 * 131 + i) as f32 * 0.013).sin() * 0.1)
+                .collect::<Vec<_>>(),
+        ));
+        let hist2 = [1u32, 2, 3, 4, 5, 6];
+        let t_gpu_inc = std::time::Instant::now();
+        let _p_gpu2 = gpu_real
+            .propose_conditioned(
+                &hist2,
+                cfg.draft_count(),
+                Some(TargetConditioning {
+                    features: &feats2,
+                    lineage: &lineage,
+                    output: &out_real,
+                }),
+            )
+            .expect("gpu real incremental draft");
+        let gpu_inc_ms = t_gpu_inc.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "{label}: resident_mb={:.1} load_ms={load_ms:.1} cpu_ms={cpu_ms:.1} gpu_cold_ms={gpu_cold_ms:.1} gpu_inc_ms={gpu_inc_ms:.1} cpu_tokens={:?} gpu_tokens={:?}",
+            gpu_real.cuda_resident_bytes().unwrap() as f64 / (1024.0 * 1024.0),
+            p_cpu.tokens,
+            p_gpu.tokens
+        );
+        assert_eq!(p_cpu.tokens, p_gpu.tokens, "{label} token parity mismatch");
+    }
 }
