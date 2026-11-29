@@ -7,7 +7,7 @@
 //! and workloads are bit-reproducible.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -17,18 +17,40 @@ use sha2::{Digest, Sha256};
 use crate::EngError;
 
 const MIB: u64 = 1024 * 1024;
-const KIB: u64 = 1024;
 
 /// Default block width in tokens (`128` tokens per logical cross-layer KV block).
 pub const DEFAULT_BLOCK_TOKENS: usize = 128;
 /// Default count of full-attention layers interleaved with recurrent GDN+MoE visits.
 pub const DEFAULT_ATTN_LAYERS: usize = 10;
-/// Per-layer KV payload bytes for one `128`-token block (`136 KiB`).
+/// Calibrated `Int8G32` KV footprint per token across all 10 attention layers (`10,880` B/token).
+pub const DEFAULT_KV_BYTES_PER_TOKEN: u64 = 10_880;
+/// Per-layer KV payload bytes for one `128`-token block (`136 KiB` = `139,264` B).
 pub const DEFAULT_PER_LAYER_BLOCK_BYTES: u64 = 139_264;
-/// Cross-layer logical block payload bytes (`10 * 139_264 = 1,392,640 B`, ~`1.328 MiB`).
-pub const DEFAULT_BLOCK_BYTES: u64 = DEFAULT_ATTN_LAYERS as u64 * DEFAULT_PER_LAYER_BLOCK_BYTES;
-/// Recurrent GDN checkpoint state size (`384 KiB`) carried on suffix/fork anchor blocks.
-pub const DEFAULT_GDN_CHECKPOINT_BYTES: u64 = 384 * KIB;
+/// Cross-layer logical KV block payload bytes (`128 * 10_880 = 1,392,640 B`, `1.328125 MiB`).
+pub const DEFAULT_KV_BYTES_PER_BLOCK: u64 =
+    DEFAULT_BLOCK_TOKENS as u64 * DEFAULT_KV_BYTES_PER_TOKEN;
+/// Cross-layer logical block payload bytes (`10 * 139_264 = 1,392,640 B`).
+pub const DEFAULT_BLOCK_BYTES: u64 = DEFAULT_KV_BYTES_PER_BLOCK;
+/// Exact `f32` recurrent GDN + conv snapshot size across 30 DeltaNet layers:
+/// `30 * (8192 * 3 + 32 * 128 * 128) * 4 = 65,863,680 B` (`62.8125 MiB`).
+pub const DEFAULT_GDN_CHECKPOINT_BYTES: u64 = 65_863_680;
+/// Default Semantic GDN Anchor RAM budget (`512 MiB` = `536,870,912 B`, holding `8` exact anchors).
+pub const DEFAULT_GDN_ANCHOR_BUDGET_BYTES: u64 = 512 * MIB;
+/// Calibrated RTX 3090 `CellPool` capacity (`253,271` cells after weights/arenas).
+pub const DEFAULT_CELL_POOL_TOTAL_CELLS: usize = 253_271;
+/// Initial cell lease per active `PooledSessions` slot (`1,024` cells).
+pub const DEFAULT_INITIAL_SESSION_CELLS: usize = 1_024;
+/// Maximum concurrent active slots in `PooledSessions` on RTX 3090.
+pub const DEFAULT_MAX_SEQS: usize = 8;
+
+/// Semantic boundary kind for budgeted recurrent GDN anchors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SemanticAnchorKind {
+    Root,
+    TurnPreThink,
+    PostDecode,
+    Fork,
+}
 
 /// Cryptographic scope digest binding prefix and block lookups to one tenant or
 /// explicitly shared tenant group.
@@ -36,6 +58,9 @@ pub const DEFAULT_GDN_CHECKPOINT_BYTES: u64 = 384 * KIB;
 pub struct TenantCacheScope(pub [u8; 32]);
 
 impl TenantCacheScope {
+    /// Shared global scope used only when `tenant_isolation_enforced == false`.
+    pub const GLOBAL: Self = Self([0u8; 32]);
+
     /// Derives a deterministic `TenantCacheScope` from a tenant or group label via SHA-256.
     pub fn from_label(label: &str) -> Self {
         let mut hasher = Sha256::new();
@@ -43,9 +68,19 @@ impl TenantCacheScope {
         hasher.update(label.as_bytes());
         Self(hasher.finalize().into())
     }
+
+    /// Returns `self` when isolation is enforced, or [`Self::GLOBAL`] when cross-tenant sharing is enabled.
+    pub fn effective(self, tenant_isolation_enforced: bool) -> Self {
+        if tenant_isolation_enforced {
+            self
+        } else {
+            Self::GLOBAL
+        }
+    }
 }
 
-/// Content-addressed lookup key pairing tenant isolation with a rolling prefix/block digest.
+/// Content-addressed lookup key pairing tenant isolation with a rolling causal prefix
+/// and recurrent-basis digest. Dirty versions are tracked separately from [`BlockKey`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BlockKey {
     pub scope: TenantCacheScope,
@@ -60,27 +95,83 @@ impl BlockKey {
         x ^ (x >> 31)
     }
 
-    fn compute(
+    fn zero_basis() -> [u64; 4] {
+        [
+            0x6a09_e667_f3bc_c908,
+            0xbb67_ae85_84ca_a73b,
+            0x3c6e_f372_fe94_f82b,
+            0xa54f_f53a_5f1d_36f1,
+        ]
+    }
+
+    fn zero_chain() -> [u64; 4] {
+        [
+            0x510e_527f_ade6_82d1,
+            0x9b05_688c_2b3e_6c1f,
+            0x1f83_d9ab_fb41_bd6b,
+            0x5be0_cd19_137e_2179,
+        ]
+    }
+
+    /// Advances the rolling prefix chain and recurrent-state basis across one `128`-token block
+    /// and returns `(BlockKey, next_chain, next_basis)`.
+    pub fn compute_causal(
         scope: TenantCacheScope,
+        tenant_isolation_enforced: bool,
+        prefix_seed: u64,
+        block_index: usize,
+        branch_salt: u64,
+        prev_chain: [u64; 4],
+        prev_basis: [u64; 4],
+    ) -> (Self, [u64; 4], [u64; 4]) {
+        let eff_scope = scope.effective(tenant_isolation_enforced);
+        let salt_mix =
+            prefix_seed ^ ((block_index as u64).rotate_left(17)) ^ branch_salt.rotate_left(41);
+        let c0 = Self::splitmix64(prev_chain[0] ^ salt_mix ^ 0x1111_1111_1111_1111);
+        let c1 = Self::splitmix64(prev_chain[1] ^ c0 ^ 0x2222_2222_2222_2222);
+        let c2 = Self::splitmix64(prev_chain[2] ^ c1 ^ 0x3333_3333_3333_3333);
+        let c3 = Self::splitmix64(prev_chain[3] ^ c2 ^ 0x4444_4444_4444_4444);
+        let next_chain = [c0, c1, c2, c3];
+
+        let b0 = Self::splitmix64(prev_basis[0] ^ c0 ^ 0x5555_5555_5555_5555);
+        let b1 = Self::splitmix64(prev_basis[1] ^ c1 ^ 0x6666_6666_6666_6666);
+        let b2 = Self::splitmix64(prev_basis[2] ^ c2 ^ 0x7777_7777_7777_7777);
+        let b3 = Self::splitmix64(prev_basis[3] ^ c3 ^ 0x8888_8888_8888_8888);
+        let next_basis = [b0, b1, b2, b3];
+
+        let mut content_digest = [0u8; 32];
+        content_digest[0..8].copy_from_slice(&(c0 ^ b0).to_le_bytes());
+        content_digest[8..16].copy_from_slice(&(c1 ^ b1).to_le_bytes());
+        content_digest[16..24].copy_from_slice(&(c2 ^ b2).to_le_bytes());
+        content_digest[24..32].copy_from_slice(&(c3 ^ b3).to_le_bytes());
+        (
+            Self {
+                scope: eff_scope,
+                content_digest,
+            },
+            next_chain,
+            next_basis,
+        )
+    }
+
+    /// Convenience constructor deriving a standalone block key (honoring `tenant_isolation_enforced`).
+    pub fn compute_with_isolation(
+        scope: TenantCacheScope,
+        tenant_isolation_enforced: bool,
         prefix_seed: u64,
         block_index: usize,
         branch_salt: u64,
     ) -> Self {
-        let base =
-            prefix_seed ^ ((block_index as u64).rotate_left(17)) ^ branch_salt.rotate_left(41);
-        let w0 = Self::splitmix64(base ^ 0x1111_1111_1111_1111).to_le_bytes();
-        let w1 = Self::splitmix64(base ^ 0x2222_2222_2222_2222).to_le_bytes();
-        let w2 = Self::splitmix64(base ^ 0x3333_3333_3333_3333).to_le_bytes();
-        let w3 = Self::splitmix64(base ^ 0x4444_4444_4444_4444).to_le_bytes();
-        let mut content_digest = [0u8; 32];
-        content_digest[0..8].copy_from_slice(&w0);
-        content_digest[8..16].copy_from_slice(&w1);
-        content_digest[16..24].copy_from_slice(&w2);
-        content_digest[24..32].copy_from_slice(&w3);
-        Self {
+        Self::compute_causal(
             scope,
-            content_digest,
-        }
+            tenant_isolation_enforced,
+            prefix_seed,
+            block_index,
+            branch_salt,
+            Self::zero_chain(),
+            Self::zero_basis(),
+        )
+        .0
     }
 }
 
@@ -100,9 +191,13 @@ pub struct HardwareProfile {
     pub name: String,
     pub block_tokens: usize,
     pub attn_layers: usize,
+    pub kv_bytes_per_token: u64,
     pub per_layer_block_bytes: u64,
     pub block_bytes: u64,
     pub gdn_checkpoint_bytes: u64,
+    pub cell_pool_total_cells: usize,
+    pub initial_session_cells: usize,
+    pub max_seqs: usize,
     pub primary_pool_bytes: u64,
     pub primary_kv_blocks: usize,
     pub peer_pool_bytes: u64,
@@ -117,75 +212,113 @@ pub struct HardwareProfile {
     pub peer_p2p_gb_s: f64,
     pub peer_event_setup_us: f64,
     pub nvme_seq_gb_s: f64,
+    pub nvme_write_gb_s: f64,
     pub nvme_extent_setup_us: f64,
     pub nvme_uncoalesced_setup_us: f64,
     pub prefill_tok_s: f64,
     pub gdn_replay_tok_s: f64,
     pub decode_step_ms: f64,
+    pub idle_power_w: f64,
+    pub downclock_tail_power_w: f64,
+    pub downclock_lag_s: f64,
+    pub decode_power_w: f64,
+    pub prefill_power_w: f64,
+    pub stall_power_w: f64,
 }
 
 impl HardwareProfile {
-    /// Calibrated single RTX 3090 preset (`2,048 MiB` primary KV, `4,096 MiB` RAM `ParkStore`,
-    /// `65,536 MiB` local NVMe `NvmeSpillFile`, no peer GPU).
+    /// Calibrated single RTX 3090 preset (`24 GiB`, Qwen3.6-35B-A3B `Int8G32`,
+    /// `253,271` `CellPool` cells, `3,200 MiB` Host RAM, `65,536 MiB` local NVMe).
     pub fn single_gpu_3090() -> Self {
+        let primary_pool_bytes = DEFAULT_CELL_POOL_TOTAL_CELLS as u64 * DEFAULT_KV_BYTES_PER_TOKEN;
+        let primary_kv_blocks = DEFAULT_CELL_POOL_TOTAL_CELLS / DEFAULT_BLOCK_TOKENS;
+        let ram_pool_bytes = 3200 * MIB;
+        let ram_kv_blocks = (ram_pool_bytes / DEFAULT_BLOCK_BYTES) as usize;
         Self {
             name: "single_gpu_3090".to_string(),
             block_tokens: DEFAULT_BLOCK_TOKENS,
             attn_layers: DEFAULT_ATTN_LAYERS,
+            kv_bytes_per_token: DEFAULT_KV_BYTES_PER_TOKEN,
             per_layer_block_bytes: DEFAULT_PER_LAYER_BLOCK_BYTES,
             block_bytes: DEFAULT_BLOCK_BYTES,
             gdn_checkpoint_bytes: DEFAULT_GDN_CHECKPOINT_BYTES,
-            primary_pool_bytes: 2048 * MIB,
-            primary_kv_blocks: 1505,
+            cell_pool_total_cells: DEFAULT_CELL_POOL_TOTAL_CELLS,
+            initial_session_cells: DEFAULT_INITIAL_SESSION_CELLS,
+            max_seqs: DEFAULT_MAX_SEQS,
+            primary_pool_bytes,
+            primary_kv_blocks,
             peer_pool_bytes: 0,
             peer_kv_blocks: 0,
-            ram_pool_bytes: 4096 * MIB,
-            ram_kv_blocks: 3000,
+            ram_pool_bytes,
+            ram_kv_blocks,
             nvme_pool_bytes: 65536 * MIB,
             nvme_kv_blocks: 48000,
             staging_slots: 32,
-            pcie_h2d_gb_s: 14.0,
-            pcie_dma_setup_us: 80.0,
+            pcie_h2d_gb_s: 18.5,
+            pcie_dma_setup_us: 12.0,
             peer_p2p_gb_s: 0.0,
             peer_event_setup_us: 0.0,
-            nvme_seq_gb_s: 3.5,
+            nvme_seq_gb_s: 3.2,
+            nvme_write_gb_s: 2.4,
             nvme_extent_setup_us: 220.0,
             nvme_uncoalesced_setup_us: 95.0,
-            prefill_tok_s: 3600.0,
+            prefill_tok_s: 4500.0,
             gdn_replay_tok_s: 5200.0,
-            decode_step_ms: 7.3,
+            decode_step_ms: 7.62,
+            idle_power_w: 109.5,
+            downclock_tail_power_w: 185.0,
+            downclock_lag_s: 18.5,
+            decode_power_w: 285.0,
+            prefill_power_w: 316.0,
+            stall_power_w: 185.0,
         }
     }
 
     /// Calibrated dual-GPU preset: RTX 3080 (`1,024 MiB` primary KV) + RTX 3060
-    /// (`6,144 MiB` `PeerKvTier` over PCIe P2P at `12.5 GB/s` and `18 us` `wait_peer_event`).
+    /// (`6,144 MiB` peer KV tier over PCIe P2P at `12.5 GB/s` and `18 us` event wait).
     pub fn dual_gpu_3080_3060_p2p() -> Self {
+        let primary_pool_bytes = 1024 * MIB;
+        let primary_kv_blocks = (primary_pool_bytes / DEFAULT_BLOCK_BYTES) as usize;
+        let cell_pool_total_cells = primary_kv_blocks * DEFAULT_BLOCK_TOKENS;
+        let ram_pool_bytes = 3200 * MIB;
+        let ram_kv_blocks = (ram_pool_bytes / DEFAULT_BLOCK_BYTES) as usize;
         Self {
             name: "dual_gpu_3080_3060_p2p".to_string(),
             block_tokens: DEFAULT_BLOCK_TOKENS,
             attn_layers: DEFAULT_ATTN_LAYERS,
+            kv_bytes_per_token: DEFAULT_KV_BYTES_PER_TOKEN,
             per_layer_block_bytes: DEFAULT_PER_LAYER_BLOCK_BYTES,
             block_bytes: DEFAULT_BLOCK_BYTES,
             gdn_checkpoint_bytes: DEFAULT_GDN_CHECKPOINT_BYTES,
-            primary_pool_bytes: 1024 * MIB,
-            primary_kv_blocks: 752,
+            cell_pool_total_cells,
+            initial_session_cells: DEFAULT_INITIAL_SESSION_CELLS,
+            max_seqs: DEFAULT_MAX_SEQS,
+            primary_pool_bytes,
+            primary_kv_blocks,
             peer_pool_bytes: 6144 * MIB,
             peer_kv_blocks: 4515,
-            ram_pool_bytes: 4096 * MIB,
-            ram_kv_blocks: 3000,
+            ram_pool_bytes,
+            ram_kv_blocks,
             nvme_pool_bytes: 65536 * MIB,
             nvme_kv_blocks: 48000,
             staging_slots: 32,
             pcie_h2d_gb_s: 11.0,
-            pcie_dma_setup_us: 80.0,
+            pcie_dma_setup_us: 18.0,
             peer_p2p_gb_s: 12.5,
             peer_event_setup_us: 18.0,
-            nvme_seq_gb_s: 3.5,
+            nvme_seq_gb_s: 3.2,
+            nvme_write_gb_s: 2.4,
             nvme_extent_setup_us: 220.0,
             nvme_uncoalesced_setup_us: 95.0,
-            prefill_tok_s: 3600.0,
+            prefill_tok_s: 4500.0,
             gdn_replay_tok_s: 5200.0,
-            decode_step_ms: 7.3,
+            decode_step_ms: 7.62,
+            idle_power_w: 109.5,
+            downclock_tail_power_w: 185.0,
+            downclock_lag_s: 18.5,
+            decode_power_w: 285.0,
+            prefill_power_w: 316.0,
+            stall_power_w: 185.0,
         }
     }
 
@@ -197,9 +330,15 @@ impl HardwareProfile {
                     .into(),
             ));
         }
-        if self.primary_pool_bytes < self.block_bytes || self.primary_kv_blocks == 0 {
+        if self.primary_pool_bytes < self.block_bytes
+            || self.primary_kv_blocks == 0
+            || self.cell_pool_total_cells < self.block_tokens
+            || self.initial_session_cells == 0
+            || self.max_seqs == 0
+        {
             return Err(EngError::BadRequest(
-                "HardwareProfile requires at least one primary GPU KV block".into(),
+                "HardwareProfile requires positive GPU KV pool, CellPool cells, and max_seqs"
+                    .into(),
             ));
         }
         if self.ram_pool_bytes < self.block_bytes || self.staging_slots == 0 {
@@ -209,6 +348,7 @@ impl HardwareProfile {
         }
         if self.pcie_h2d_gb_s <= 0.0
             || self.nvme_seq_gb_s <= 0.0
+            || self.nvme_write_gb_s <= 0.0
             || self.prefill_tok_s <= 0.0
             || self.gdn_replay_tok_s <= 0.0
             || self.decode_step_ms <= 0.0
@@ -225,9 +365,17 @@ impl HardwareProfile {
         self.peer_pool_bytes > 0 && self.peer_kv_blocks > 0 && self.peer_p2p_gb_s > 0.0
     }
 
-    /// Compute window per full-attention layer (`decode_step_ms / attn_layers`, `0.73 ms` default).
+    /// Compute window per full-attention layer (`decode_step_ms / attn_layers`, `0.762 ms` default).
     pub fn compute_per_layer_ms(&self) -> f64 {
         self.decode_step_ms / self.attn_layers as f64
+    }
+
+    /// Calibrated batched decode step duration (ms) for `batch_size` concurrent active rows.
+    /// Fitted to RTX 3090 measurements (`7.62 ms @ B=1`, `~12.2 ms @ B=2`, `~21.3 ms @ B=4`, `~39.6 ms @ B=8`).
+    pub fn batched_decode_step_ms(&self, batch_size: usize, kv_footprint_scale: u64) -> f64 {
+        let b = batch_size.max(1) as f64;
+        let kv_scale = 1.0 + 0.25 * (kv_footprint_scale.saturating_sub(1)) as f64;
+        self.decode_step_ms * kv_scale * (1.0 + 0.60 * (b - 1.0))
     }
 
     fn tier_capacity_bytes(&self, tier: StorageTier) -> u64 {
@@ -240,13 +388,8 @@ impl HardwareProfile {
         }
     }
 
-    fn resident_bytes(&self, is_gdn_anchor: bool, kv_footprint_scale: u64) -> u64 {
-        let kv = self.block_bytes * kv_footprint_scale.max(1);
-        if is_gdn_anchor {
-            kv + self.gdn_checkpoint_bytes
-        } else {
-            kv
-        }
+    fn kv_block_bytes(&self, kv_footprint_scale: u64) -> u64 {
+        self.block_bytes * kv_footprint_scale.max(1)
     }
 }
 
@@ -402,6 +545,9 @@ impl PolicyArm {
                 nvme_offload_enabled: false,
                 whole_slot_idle_ram_park: true,
                 kv_footprint_scale: 1,
+                gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
+                session_parking_enabled: false,
+                monolithic_prefix_store: false,
             },
             PolicyArm::RefPreemptRecomputeOnly => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -420,6 +566,9 @@ impl PolicyArm {
                 nvme_offload_enabled: false,
                 whole_slot_idle_ram_park: false,
                 kv_footprint_scale: 1,
+                gdn_anchor_budget_bytes: 0,
+                session_parking_enabled: false,
+                monolithic_prefix_store: false,
             },
             PolicyArm::RefJunctionPinnedLru => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -438,6 +587,9 @@ impl PolicyArm {
                 nvme_offload_enabled: true,
                 whole_slot_idle_ram_park: false,
                 kv_footprint_scale: 1,
+                gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
+                session_parking_enabled: true,
+                monolithic_prefix_store: false,
             },
             PolicyArm::RefStateCostGdsfF16 => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -456,6 +608,9 @@ impl PolicyArm {
                 nvme_offload_enabled: true,
                 whole_slot_idle_ram_park: false,
                 kv_footprint_scale: 2,
+                gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
+                session_parking_enabled: true,
+                monolithic_prefix_store: false,
             },
             PolicyArm::RefStateCostGdsfQ8 => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -474,6 +629,9 @@ impl PolicyArm {
                 nvme_offload_enabled: true,
                 whole_slot_idle_ram_park: false,
                 kv_footprint_scale: 1,
+                gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
+                session_parking_enabled: true,
+                monolithic_prefix_store: false,
             },
             PolicyArm::ArmA_ExistingLru => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -487,11 +645,14 @@ impl PolicyArm {
                 peer_retention: PeerRetentionPolicy::ReactiveDemote,
                 tenant_isolation_enforced: true,
                 admission_shedding_enabled: true,
-                peer_tier_enabled: true,
+                peer_tier_enabled: false,
                 ram_offload_enabled: true,
-                nvme_offload_enabled: true,
+                nvme_offload_enabled: false,
                 whole_slot_idle_ram_park: false,
                 kv_footprint_scale: 1,
+                gdn_anchor_budget_bytes: 0,
+                session_parking_enabled: false,
+                monolithic_prefix_store: true,
             },
             PolicyArm::ArmB_GdnCostEviction => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -510,6 +671,9 @@ impl PolicyArm {
                 nvme_offload_enabled: true,
                 whole_slot_idle_ram_park: false,
                 kv_footprint_scale: 1,
+                gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
+                session_parking_enabled: true,
+                monolithic_prefix_store: false,
             },
             PolicyArm::ArmC_CostPlusPrefetch => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -530,6 +694,9 @@ impl PolicyArm {
                 nvme_offload_enabled: true,
                 whole_slot_idle_ram_park: false,
                 kv_footprint_scale: 1,
+                gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
+                session_parking_enabled: true,
+                monolithic_prefix_store: false,
             },
             PolicyArm::ArmD_CostPlusTierScheduling => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -551,6 +718,9 @@ impl PolicyArm {
                 nvme_offload_enabled: true,
                 whole_slot_idle_ram_park: false,
                 kv_footprint_scale: 1,
+                gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
+                session_parking_enabled: true,
+                monolithic_prefix_store: false,
             },
             PolicyArm::ArmE_CombinedEngineOnly => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -574,6 +744,9 @@ impl PolicyArm {
                 nvme_offload_enabled: true,
                 whole_slot_idle_ram_park: false,
                 kv_footprint_scale: 1,
+                gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
+                session_parking_enabled: true,
+                monolithic_prefix_store: false,
             },
             PolicyArm::ArmF_CombinedWithAgentHints => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -597,6 +770,9 @@ impl PolicyArm {
                 nvme_offload_enabled: true,
                 whole_slot_idle_ram_park: false,
                 kv_footprint_scale: 1,
+                gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
+                session_parking_enabled: true,
+                monolithic_prefix_store: false,
             },
         }
     }
@@ -621,6 +797,9 @@ pub struct HoneycombPolicy {
     pub nvme_offload_enabled: bool,
     pub whole_slot_idle_ram_park: bool,
     pub kv_footprint_scale: u64,
+    pub gdn_anchor_budget_bytes: u64,
+    pub session_parking_enabled: bool,
+    pub monolithic_prefix_store: bool,
 }
 
 impl HoneycombPolicy {
@@ -690,11 +869,21 @@ pub struct SimRequest {
     pub expected_sharers: usize,
     /// Whether this session expects future turns (causal hint for `p_reuse`).
     pub multi_turn_active: bool,
+    /// Optional shared root/system prefix seed preceding session-specific tokens.
+    #[serde(default)]
+    pub shared_prefix_seed: Option<u64>,
+    /// Length in tokens of the shared root/system prefix (`0` when absent).
+    #[serde(default)]
+    pub shared_prefix_tokens: usize,
 }
 
 impl SimRequest {
     fn total_tokens(&self) -> usize {
         self.prefix_tokens + self.new_tokens
+    }
+
+    fn decode_steps(&self) -> usize {
+        (self.new_tokens / 8).clamp(8, 32)
     }
 }
 
@@ -788,7 +977,8 @@ impl WorkloadTrace {
         }
     }
 
-    /// `W1_MultiUserChat`: 16 conversations with `8K–128K` contexts and intermittent inactivity.
+    /// `W1_MultiUserChat`: 16 conversations with realistic `4K–8K` capacity-safe contexts,
+    /// a shared `4,224`-token system prefix per tenant, and intermittent tool-wait inactivity.
     pub fn w1_multi_user_chat(seed: u64) -> Self {
         let mut rng = DeterministicRng::new(seed ^ 0x1111_2222);
         let scopes = tenant_scopes();
@@ -796,19 +986,31 @@ impl WorkloadTrace {
         let mut hints = Vec::new();
         let mut req_id = 0usize;
         let mut hint_id = 0usize;
+        let shared_root_tokens = 4_224usize;
 
         for conv in 0..16usize {
             let tenant_idx = conv % 3;
             let scope = scopes[tenant_idx];
+            let shared_seed = 0x10_CAFE + tenant_idx as u64;
             let prefix_seed = 0x10_0000 + conv as u64;
             let mut t_ms = (conv as u64) * 6_000 + rng.range_u64(0, 400);
-            let mut ctx_tokens = rng.range_usize(24, 64) * 1024;
+            let body_tokens = rng.range_usize(1, 4) * 1024;
+            let mut ctx_tokens = shared_root_tokens + body_tokens;
             let turns = 6usize;
 
             for turn in 0..turns {
-                let delta = rng.range_usize(192, 384);
-                let prefix_tokens = ctx_tokens;
-                ctx_tokens = (ctx_tokens + delta).min(128 * 1024);
+                let (prefix_tokens, new_tokens, ttft_slo_ms) = if turn == 0 {
+                    if conv < 3 {
+                        (0, ctx_tokens, 3_000.0)
+                    } else {
+                        (shared_root_tokens, body_tokens, 3_000.0)
+                    }
+                } else {
+                    let delta = rng.range_usize(192, 384);
+                    let p = ctx_tokens;
+                    ctx_tokens = (ctx_tokens + delta).min(128 * 1024);
+                    (p, delta, 500.0)
+                };
 
                 requests.push(SimRequest {
                     req_id,
@@ -823,13 +1025,15 @@ impl WorkloadTrace {
                     },
                     prefix_seed,
                     prefix_tokens,
-                    new_tokens: delta,
+                    new_tokens,
                     branch_id: 0,
-                    pre_parked_on_nvme: turn == 0,
-                    ttft_slo_ms: if turn == 0 { 1_000.0 } else { 500.0 },
+                    pre_parked_on_nvme: false,
+                    ttft_slo_ms,
                     cancel_after_ms: None,
-                    expected_sharers: 1,
+                    expected_sharers: if turn == 0 && conv < 3 { 5 } else { 1 },
                     multi_turn_active: turn + 1 < turns,
+                    shared_prefix_seed: Some(shared_seed),
+                    shared_prefix_tokens: shared_root_tokens,
                 });
                 req_id += 1;
 
@@ -859,7 +1063,7 @@ impl WorkloadTrace {
         finalize_trace(WorkloadId::W1_MultiUserChat, seed, requests, hints)
     }
 
-    /// `W2_CodingAgents`: 12 coding sessions with `64K–100K` shared repository prefixes,
+    /// `W2_CodingAgents`: 12 coding sessions with `16K–40K` repository contexts,
     /// tool-call pauses, 4-way subagent forks (`fork_len % 128 != 0`), and tenant isolation probes.
     pub fn w2_coding_agents(seed: u64) -> Self {
         let mut rng = DeterministicRng::new(seed ^ 0x3333_4444);
@@ -870,20 +1074,26 @@ impl WorkloadTrace {
         let mut req_id = 0usize;
         let mut hint_id = 0usize;
 
-        // 12 concurrent multi-turn coding sessions (`32K–80K` growing contexts with tool-call pauses).
+        // 12 concurrent multi-turn coding sessions (`8K–20K` growing contexts with tool-call pauses).
         for sess in 0..12usize {
             let tenant_idx = sess % 3;
             let scope = scopes[tenant_idx];
             let prefix_seed = 0x20_0000 + sess as u64;
-            let mut t_ms = (sess as u64) * 6_000 + rng.range_u64(0, 400);
-            let base_ctx = (32 + (sess % 4) * 16) * 1024;
+            let mut t_ms = (sess as u64) * 8_000 + rng.range_u64(0, 400);
+            let base_ctx = (8 + (sess % 4) * 4) * 1024;
             let turns = 4usize;
             let mut cur_ctx = base_ctx;
 
             for idx in 0..turns {
-                let new_tokens = rng.range_usize(192, 384);
-                let prefix_tokens = cur_ctx;
-                cur_ctx += new_tokens;
+                let step_tokens = rng.range_usize(192, 384);
+                let (prefix_tokens, new_tokens, ttft_slo_ms) = if idx == 0 {
+                    cur_ctx += step_tokens;
+                    (0, cur_ctx, 8_000.0)
+                } else {
+                    let p = cur_ctx;
+                    cur_ctx += step_tokens;
+                    (p, step_tokens, 500.0)
+                };
                 requests.push(SimRequest {
                     req_id,
                     session_id: sess,
@@ -899,11 +1109,13 @@ impl WorkloadTrace {
                     prefix_tokens,
                     new_tokens,
                     branch_id: 0,
-                    pre_parked_on_nvme: idx == 0,
-                    ttft_slo_ms: if idx == 0 { 1_500.0 } else { 500.0 },
+                    pre_parked_on_nvme: false,
+                    ttft_slo_ms,
                     cancel_after_ms: None,
                     expected_sharers: 1,
                     multi_turn_active: idx + 1 < turns,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
                 });
                 req_id += 1;
 
@@ -927,15 +1139,15 @@ impl WorkloadTrace {
             }
         }
 
-        // 8 bursts of 4-way subagent forks from `64K–100K` shared repo prefixes
+        // 8 bursts of 4-way subagent forks from `16K–32K` shared repo prefixes
         // with non-block-aligned fork length (`fork_len % 128 != 0`, e.g., +64 tokens).
         for burst in 0..8usize {
             let tenant_idx = burst % 3;
             let scope = scopes[tenant_idx];
             let sess = 100 + burst;
             let prefix_seed = 0x30_0000 + burst as u64;
-            let trunk_ms = 24_000 + (burst as u64) * 12_000;
-            let fork_len = (64 + (burst % 3) * 18) * 1024 + 64; // % 128 == 64
+            let trunk_ms = 98_000 + (burst as u64) * 14_000;
+            let fork_len = (16 + (burst % 3) * 8) * 1024 + 64; // % 128 == 64
 
             requests.push(SimRequest {
                 req_id,
@@ -945,18 +1157,20 @@ impl WorkloadTrace {
                 arrival_ns: trunk_ms * 1_000_000,
                 kind: RequestKind::InteractiveChat,
                 prefix_seed,
-                prefix_tokens: fork_len - 512,
-                new_tokens: 512,
+                prefix_tokens: 0,
+                new_tokens: fork_len,
                 branch_id: 0,
-                pre_parked_on_nvme: true,
-                ttft_slo_ms: 1_500.0,
+                pre_parked_on_nvme: false,
+                ttft_slo_ms: 10_000.0,
                 cancel_after_ms: None,
                 expected_sharers: 4,
                 multi_turn_active: true,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
             });
             req_id += 1;
 
-            let fork_delay_ms = rng.range_u64(1_800, 3_200);
+            let fork_delay_ms = rng.range_u64(7_500, 9_500);
             hints.push(AgentRuntimeHint {
                 hint_id,
                 emit_ns: (trunk_ms + 30) * 1_000_000,
@@ -989,6 +1203,8 @@ impl WorkloadTrace {
                     cancel_after_ms: None,
                     expected_sharers: 4,
                     multi_turn_active: false,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
                 });
                 req_id += 1;
             }
@@ -1006,7 +1222,7 @@ impl WorkloadTrace {
                 session_id: 200 + i,
                 tenant_index: i % 3,
                 scope,
-                arrival_ns: (135_000 + (i as u64) * 2_500) * 1_000_000,
+                arrival_ns: (215_000 + (i as u64) * 2_500) * 1_000_000,
                 kind: RequestKind::TenantIsolationProbe,
                 prefix_seed: probe_seed,
                 prefix_tokens: if i == 0 || i == 2 { 0 } else { probe_len },
@@ -1017,6 +1233,8 @@ impl WorkloadTrace {
                 cancel_after_ms: None,
                 expected_sharers: 1,
                 multi_turn_active: false,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
             });
             req_id += 1;
         }
@@ -1057,6 +1275,8 @@ impl WorkloadTrace {
                 cancel_after_ms: None,
                 expected_sharers: 1,
                 multi_turn_active: false,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
             });
             req_id += 1;
         }
@@ -1092,6 +1312,8 @@ impl WorkloadTrace {
                     cancel_after_ms: None,
                     expected_sharers: 1,
                     multi_turn_active: turn + 1 < 3,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
                 });
                 req_id += 1;
 
@@ -1137,6 +1359,8 @@ impl WorkloadTrace {
                 cancel_after_ms: None,
                 expected_sharers: 1,
                 multi_turn_active: true,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
             });
             req_id += 1;
         }
@@ -1178,6 +1402,8 @@ impl WorkloadTrace {
                 cancel_after_ms: None,
                 expected_sharers: 1,
                 multi_turn_active: true,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
             });
             req_id += 1;
 
@@ -1219,17 +1445,19 @@ impl WorkloadTrace {
                     cancel_after_ms,
                     expected_sharers: 1,
                     multi_turn_active: false,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
                 });
                 req_id += 1;
             }
         }
 
-        // Cold NVMe 192K–256K sessions spaced 3.5 s apart competing with fast 24K hot turns
+        // Cold NVMe 128K–192K sessions spaced 4.5 s apart competing with fast 24K hot turns
         // (`new_tokens = 256`) to stress bounded cold-session starvation (`cold_session_wait_p99_ms`).
         for cold in 0..8usize {
             let tenant_idx = cold % 3;
             let scope = scopes[tenant_idx];
-            let cold_ms = 180_000 + (cold as u64) * 3_500;
+            let cold_ms = 180_000 + (cold as u64) * 4_500;
             requests.push(SimRequest {
                 req_id,
                 session_id: 700 + cold,
@@ -1238,7 +1466,7 @@ impl WorkloadTrace {
                 arrival_ns: cold_ms * 1_000_000,
                 kind: RequestKind::ColdLongContext,
                 prefix_seed: 0x90_0000 + cold as u64,
-                prefix_tokens: rng.range_usize(192, 256) * 1024,
+                prefix_tokens: rng.range_usize(128, 192) * 1024,
                 new_tokens: 256,
                 branch_id: 0,
                 pre_parked_on_nvme: true,
@@ -1246,6 +1474,8 @@ impl WorkloadTrace {
                 cancel_after_ms: None,
                 expected_sharers: 1,
                 multi_turn_active: false,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
             });
             req_id += 1;
         }
@@ -1272,11 +1502,145 @@ impl WorkloadTrace {
                 cancel_after_ms,
                 expected_sharers: 1,
                 multi_turn_active: true,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
             });
             req_id += 1;
         }
 
         finalize_trace(WorkloadId::W4_Adversarial, seed, requests, hints)
+    }
+
+    /// Generates a synthetic multi-user calibration trace mirroring the `capacity_safe`
+    /// (`memory_pressure == false`) or `memory_pressure` (`memory_pressure == true`)
+    /// RTX 3090 regime across `concurrency` (`4`, `8`, `16`) clients.
+    pub fn calibration_multiuser(memory_pressure: bool, concurrency: usize, seed: u64) -> Self {
+        let mut rng = DeterministicRng::new(seed ^ 0xCA11_B4A7);
+        let scopes = tenant_scopes();
+        let mut requests = Vec::new();
+        let mut hints = Vec::new();
+        let mut req_id = 0usize;
+
+        let clients = concurrency.max(4);
+        let ttft_slo_ms = if memory_pressure { 12_000.0 } else { 3_000.0 };
+        let shared_root_seed = 0xCAFE_0001u64;
+        let shared_root_tokens = 4_224usize;
+
+        for (hint_id, client) in (0..clients).enumerate() {
+            let tenant_idx = client % 3;
+            let scope = scopes[tenant_idx];
+            let sess_id = 1000 + client;
+            let base_arr_ms = (client as u64) * 35 + rng.range_u64(0, 20);
+            let client_seed = 0xB0_0000 + client as u64;
+
+            // Turn 1: shared system root + client-unique body (`~26K` under pressure, `~4.8K` safe)
+            let body_tokens = if memory_pressure {
+                rng.range_usize(20, 26) * 1024
+            } else {
+                rng.range_usize(512, 1024)
+            };
+            let turn1_prefix = shared_root_tokens;
+            let turn1_total = turn1_prefix + body_tokens;
+
+            requests.push(SimRequest {
+                req_id,
+                session_id: sess_id,
+                tenant_index: tenant_idx,
+                scope,
+                arrival_ns: base_arr_ms * 1_000_000,
+                kind: RequestKind::InteractiveChat,
+                prefix_seed: client_seed,
+                prefix_tokens: if client == 0 { 0 } else { turn1_prefix },
+                new_tokens: if client == 0 {
+                    turn1_total
+                } else {
+                    body_tokens
+                },
+                branch_id: 0,
+                pre_parked_on_nvme: false,
+                ttft_slo_ms,
+                cancel_after_ms: None,
+                expected_sharers: if client == 0 { clients } else { 1 },
+                multi_turn_active: true,
+                shared_prefix_seed: Some(shared_root_seed),
+                shared_prefix_tokens: shared_root_tokens,
+            });
+            req_id += 1;
+
+            // Turn 2: follow-up / tool-return resuming the client's full Turn 1 context.
+            let pause_ms = if memory_pressure {
+                2_200 + (client as u64) * 120
+            } else {
+                900 + (client as u64) * 80
+            };
+            hints.push(AgentRuntimeHint {
+                hint_id,
+                emit_ns: (base_arr_ms + 30) * 1_000_000,
+                session_id: sess_id,
+                scope,
+                prefix_seed: client_seed,
+                prefix_tokens: turn1_total,
+                event: AgentHintEvent::ToolWait,
+                expected_resume_ms: pause_ms as f64,
+                retain_prefix: true,
+                branch_count: 1,
+            });
+
+            requests.push(SimRequest {
+                req_id,
+                session_id: sess_id,
+                tenant_index: tenant_idx,
+                scope,
+                arrival_ns: (base_arr_ms + pause_ms) * 1_000_000,
+                kind: RequestKind::MultiTurnResume,
+                prefix_seed: client_seed,
+                prefix_tokens: turn1_total,
+                new_tokens: 256,
+                branch_id: 0,
+                pre_parked_on_nvme: false,
+                ttft_slo_ms,
+                cancel_after_ms: None,
+                expected_sharers: 1,
+                multi_turn_active: false,
+                shared_prefix_seed: Some(shared_root_seed),
+                shared_prefix_tokens: shared_root_tokens,
+            });
+            req_id += 1;
+        }
+
+        // One cancelled turn + cold recovery per wave of 4 clients.
+        for g in 0..(clients / 4).max(1) {
+            let tenant_idx = g % 3;
+            let scope = scopes[tenant_idx];
+            let cold_tokens = if memory_pressure { 28 * 1024 } else { 4096 };
+            requests.push(SimRequest {
+                req_id,
+                session_id: 2000 + g,
+                tenant_index: tenant_idx,
+                scope,
+                arrival_ns: (150 + (g as u64) * 100) * 1_000_000,
+                kind: RequestKind::InteractiveChat,
+                prefix_seed: 0xC0_0000 + g as u64,
+                prefix_tokens: 0,
+                new_tokens: cold_tokens,
+                branch_id: 0,
+                pre_parked_on_nvme: false,
+                ttft_slo_ms,
+                cancel_after_ms: Some(15.0),
+                expected_sharers: 1,
+                multi_turn_active: false,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
+            });
+            req_id += 1;
+        }
+
+        let wid = if memory_pressure {
+            WorkloadId::W3_MemoryPressure
+        } else {
+            WorkloadId::W1_MultiUserChat
+        };
+        finalize_trace(wid, seed, requests, hints)
     }
 }
 
@@ -1345,30 +1709,47 @@ pub struct SimulationMetrics {
     pub total_tokens_served: u64,
     pub total_joules: f64,
     pub joules_per_token: f64,
+    pub joules_per_completed_tok: f64,
+    pub joules_per_timely_tok: f64,
     pub tokens_per_joule: f64,
     pub active_compute_joules: f64,
     pub recompute_joules: f64,
     pub gpu_stall_joules: f64,
+    pub idle_tail_joules: f64,
+    pub loaded_idle_joules: f64,
     pub dma_transfer_joules: f64,
     pub wasted_prefetch_joules: f64,
     pub peer_device_idle_joules: f64,
+    pub reclaimed_cells_total: u64,
+    pub dedup_blocks_reused: u64,
+    pub nvme_write_amplification: f64,
+    pub deferred_alloc_failures: u64,
 }
 
-/// Checkpoint cadence in blocks (`16` blocks = `2,048` tokens between recurrent GDN anchors).
-const GDN_CHECKPOINT_STRIDE_BLOCKS: usize = 16;
+const CELL_GRANULE: usize = 1024;
+
+fn grow_target(current: usize, needed: usize, ceiling: usize) -> usize {
+    let wanted = needed.max(current.saturating_add(current / 2));
+    wanted
+        .div_ceil(CELL_GRANULE)
+        .saturating_mul(CELL_GRANULE)
+        .min(ceiling)
+        .max(needed.min(ceiling))
+}
 
 #[derive(Clone, Debug)]
 struct BlockMeta {
     scope: TenantCacheScope,
+    raw_scope: TenantCacheScope,
     prefix_seed: u64,
     block_idx: usize,
-    is_gdn_anchor: bool,
-    next_ckpt_block: usize,
     bytes: u64,
     tier: StorageTier,
     clean_in_peer: bool,
     clean_in_ram: bool,
     clean_in_nvme: bool,
+    dirty: bool,
+    dirty_version: u64,
     last_access_ns: u64,
     active_pins: usize,
     known_sharers: usize,
@@ -1377,6 +1758,37 @@ struct BlockMeta {
     hint_retained_until_ns: u64,
     pending_deadline_ns: Option<u64>,
     prefetched_tag: Option<PrefetchTag>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct AnchorKey {
+    scope: TenantCacheScope,
+    block_digest: [u8; 32],
+    token_pos: usize,
+}
+
+#[derive(Clone, Debug)]
+struct GdnAnchorMeta {
+    kind: SemanticAnchorKind,
+    token_pos: usize,
+    bytes: u64,
+    tier: StorageTier,
+    last_access_ns: u64,
+    known_sharers: usize,
+    multi_turn_active: bool,
+    superseded: bool,
+    clean_in_nvme: bool,
+}
+
+#[derive(Clone, Debug)]
+struct MonolithicSnapshot {
+    scope: TenantCacheScope,
+    prefix_seed: u64,
+    branch_id: usize,
+    token_pos: usize,
+    bytes: u64,
+    last_access_ns: u64,
+    is_root: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1391,7 +1803,8 @@ enum SimEventKind {
     HintEmit(usize),
     HintPrefetchTrigger(usize),
     CausalPrefetchTrigger { session_id: usize, epoch: u64 },
-    GpuStepComplete(usize),
+    FirstTokenComplete(usize),
+    BatchedDecodeComplete,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1410,6 +1823,69 @@ struct RequestExecResult {
     queue_wait_ms: f64,
     cold_wait_ms: Option<f64>,
     met_slo: bool,
+    completed_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotPhase {
+    Prefilling,
+    Decoding,
+    WaitingGrowth,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveSlot {
+    req_id: usize,
+    effective_scope: TenantCacheScope,
+    prefix_seed: u64,
+    branch_id: usize,
+    prompt_tokens: usize,
+    cells_leased: usize,
+    remaining_decode_steps: usize,
+    phase: SlotPhase,
+    pinned_keys: Vec<BlockKey>,
+    all_keys: Vec<(usize, BlockKey, bool)>,
+    shared_root_key: Option<(usize, BlockKey)>,
+    fork_key: Option<(usize, BlockKey)>,
+    pre_think_key: Option<(usize, BlockKey)>,
+    post_decode_key: Option<(usize, BlockKey)>,
+    decode_tokens_total: usize,
+}
+
+#[derive(Clone, Debug)]
+struct IdleSlot {
+    effective_scope: TenantCacheScope,
+    prefix_seed: u64,
+    branch_id: usize,
+    tokens_held: usize,
+    cells_leased: usize,
+    last_used_ns: u64,
+    pinned_keys: Vec<BlockKey>,
+}
+
+struct BlockDesc {
+    block_idx: usize,
+    key: BlockKey,
+    is_newly_generated: bool,
+}
+
+struct PrefixKeySpec {
+    scope: TenantCacheScope,
+    prefix_seed: u64,
+    shared_prefix_seed: Option<u64>,
+    shared_prefix_tokens: usize,
+    full_prefix_blocks: usize,
+    total_blocks: usize,
+    branch_id: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LastSessionPrefix {
+    scope: TenantCacheScope,
+    prefix_seed: u64,
+    shared_prefix_seed: Option<u64>,
+    shared_prefix_tokens: usize,
+    total_blocks: usize,
 }
 
 /// Causal per-session pause-duration history tracker.
@@ -1419,7 +1895,7 @@ struct SessionPauseHistory {
     observed_pauses_ns_by_session: HashMap<usize, VecDeque<u64>>,
     global_observed_pauses_ns: VecDeque<u64>,
     session_gen: HashMap<usize, u64>,
-    last_prefix_by_session: HashMap<usize, (TenantCacheScope, u64, usize)>,
+    last_prefix_by_session: HashMap<usize, LastSessionPrefix>,
 }
 
 impl SessionPauseHistory {
@@ -1448,14 +1924,11 @@ impl SessionPauseHistory {
     fn record_completion(
         &mut self,
         session_id: usize,
-        scope: TenantCacheScope,
-        prefix_seed: u64,
-        total_blocks: usize,
+        prefix: LastSessionPrefix,
         now_ns: u64,
     ) -> u64 {
         self.last_done_ns_by_session.insert(session_id, now_ns);
-        self.last_prefix_by_session
-            .insert(session_id, (scope, prefix_seed, total_blocks));
+        self.last_prefix_by_session.insert(session_id, prefix);
         let epoch = self.session_gen.entry(session_id).or_insert(0);
         *epoch += 1;
         *epoch
@@ -1474,7 +1947,6 @@ impl SessionPauseHistory {
             })?;
         let mut sorted: Vec<u64> = samples.iter().copied().collect();
         sorted.sort_unstable();
-        // 40th percentile conservative trigger avoids firing too late while bounding false leads.
         Some(sorted[(sorted.len() * 2) / 5])
     }
 }
@@ -1489,40 +1961,60 @@ struct Simulator<'a> {
     event_seq: u64,
     events: BinaryHeap<Reverse<SimEvent>>,
 
-    // Tier resident maps and byte accounting.
+    // Block-deduplicated KV storage across tiers.
     blocks: HashMap<BlockKey, BlockMeta>,
     gpu_blocks: HashSet<BlockKey>,
     peer_blocks: HashSet<BlockKey>,
     ram_blocks: HashSet<BlockKey>,
     nvme_blocks: HashSet<BlockKey>,
-    /// Fast surviving checkpoint index per `(scope, prefix_seed)` in GPU / Peer / RAM.
-    surviving_ckpts: HashMap<(TenantCacheScope, u64), BTreeSet<usize>>,
-    /// Tracks content digests ever stored across any tenant to prove `cross_tenant_hits == 0`.
-    content_owner_scope: HashMap<[u8; 32], HashSet<TenantCacheScope>>,
 
+    // Budgeted Semantic GDN Anchor store (Root, TurnPreThink, PostDecode, Fork).
+    anchors: HashMap<AnchorKey, GdnAnchorMeta>,
+    ram_anchors: HashSet<AnchorKey>,
+    nvme_anchors: HashSet<AnchorKey>,
+    ram_anchor_used_bytes: u64,
+
+    // Monolithic PrefixStore snapshots (used when `monolithic_prefix_store == true`).
+    monolithic_snapshots: Vec<MonolithicSnapshot>,
+    monolithic_ram_used_bytes: u64,
+
+    // Whole-slot parked GDN states in Host RAM (used when `whole_slot_idle_ram_park == true`):
+    // maps `(scope, prefix_seed)` -> `(parked_token_pos, gdn_bytes)`.
+    whole_slot_ram_gdn: HashMap<(TenantCacheScope, u64), (usize, u64)>,
+    whole_slot_ram_gdn_bytes: u64,
+
+    // Tier byte accounting & NVMe freelist.
     gpu_used_bytes: u64,
     peer_used_bytes: u64,
-    ram_used_bytes: u64,
+    ram_kv_used_bytes: u64,
     nvme_used_bytes: u64,
+    nvme_freelist_bytes: u64,
+    nvme_file_allocated_bytes: u64,
+    unique_dirty_nvme_keys: HashSet<BlockKey>,
+    unique_anchor_nvme_keys: HashSet<AnchorKey>,
+    unique_dirty_nvme_bytes: u64,
     peak_gpu_bytes: u64,
     peak_ram_bytes: u64,
     gdsf_watermark: [f64; 4],
 
-    // Shared link & compute resource clocks.
+    // PooledSessions + CellPool state.
+    cell_pool_used_cells: usize,
+    active_slots: Vec<ActiveSlot>,
+    idle_slots: Vec<IdleSlot>,
+    decode_tick_scheduled: bool,
+
+    // Shared link, compute, & NVML power clocks.
     gpu_compute_busy_until_ns: u64,
+    last_gpu_active_end_ns: u64,
     pcie_busy_until_ns: u64,
     peer_p2p_busy_until_ns: u64,
     nvme_busy_until_ns: u64,
     staging_slot_free_at_ns: Vec<u64>,
 
-    // Active execution & queue state.
-    running_req_id: Option<usize>,
-    running_pinned_keys: Vec<BlockKey>,
     ready_queue: VecDeque<usize>,
     cancelled_req_ids: HashSet<usize>,
     pause_history: SessionPauseHistory,
     active_hint_for_session: HashMap<usize, AgentRuntimeHint>,
-    /// Causal EWMA of hint/causal prefetch hit precision for the energy break-even gate.
     hint_precision_ewma: f64,
     causal_precision_ewma: f64,
 
@@ -1541,6 +2033,7 @@ struct Simulator<'a> {
     pcie_bytes_transferred: u64,
     nvme_bytes_transferred: u64,
     nvme_bytes_read: u64,
+    nvme_bytes_written: u64,
     nvme_io_ops: u64,
     peer_p2p_bytes_transferred: u64,
     prefetch_hits: u64,
@@ -1548,10 +2041,16 @@ struct Simulator<'a> {
     wasted_prefetch_bytes: u64,
     cross_tenant_hits: u64,
     total_tokens_served: u64,
+    timely_tokens_served: u64,
     active_compute_joules: f64,
     recompute_joules: f64,
     gpu_stall_joules: f64,
+    idle_tail_joules: f64,
+    loaded_idle_joules: f64,
     wasted_prefetch_joules: f64,
+    reclaimed_cells_total: u64,
+    dedup_blocks_reused: u64,
+    deferred_alloc_failures: u64,
 }
 
 /// Public entry point: runs one simulation for (`hw`, `policy`, `trace`).
@@ -1571,6 +2070,7 @@ pub fn run_simulation(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RequestObservation {
     pub req_id: usize,
+    /// First-token emission timestamp (`ttft_done_ns`).
     pub completion_ns: u64,
     pub ttft_ms: f64,
     pub queue_wait_ms: f64,
@@ -1613,7 +2113,7 @@ pub struct AblationEntry {
     pub metrics: SimulationMetrics,
 }
 
-/// Complete ablation report across both calibrated hardware presets, all 4 workloads, and all 6 arms.
+/// Complete ablation report across both calibrated hardware presets, all 4 workloads, and all 11 arms.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AblationSuiteReport {
     pub schema_version: u32,
@@ -1622,7 +2122,7 @@ pub struct AblationSuiteReport {
     pub entries: Vec<AblationEntry>,
 }
 
-/// Runs the full 6-arm x 4-workload x 2-hardware ablation suite deterministically.
+/// Runs the full 11-arm x 4-workload x 2-hardware ablation suite deterministically.
 pub fn run_full_ablation_suite(seed: u64) -> Result<AblationSuiteReport, EngError> {
     let profiles = vec![
         HardwareProfile::single_gpu_3090(),
@@ -1687,12 +2187,12 @@ impl AblationSuiteReport {
                 writeln!(out).ok();
                 writeln!(
                     out,
-                    "| Policy Arm | TTFT P50 (ms) | TTFT P95 (ms) | TTFT P99 (ms) | Goodput (req/s) | Rej / Canc | Recall Fault (%) | Wasted Prefetch (MiB) | PCIe (GiB) | NVMe (GiB) | Peer P2P (GiB) | Peak GPU / RAM (MiB) | Cold Wait P99 (ms) | GDN Replay (ms) | Total (J) | J/tok | tok/J | Stall+Recomp (J) | Cross-Tenant |"
+                    "| Policy Arm | TTFT P50 (ms) | TTFT P95 (ms) | TTFT P99 (ms) | Goodput (req/s) | Rej / Canc | Recall Fault (%) | Wasted Prefetch (MiB) | PCIe (GiB) | NVMe (GiB) | Peer P2P (GiB) | Peak GPU / RAM (MiB) | Cold Wait P99 (ms) | GDN Replay (ms) | Total (J) | J/comp | J/timely | tok/J | Stall+Recomp (J) | Reclaimed Cells | Dedup Reused | NVMe WA | Alloc Fails | Cross-Tenant |"
                 )
                 .ok();
                 writeln!(
                     out,
-                    "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+                    "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
                 )
                 .ok();
 
@@ -1704,7 +2204,7 @@ impl AblationSuiteReport {
                     let m = &entry.metrics;
                     writeln!(
                         out,
-                        "| `{}` | {:.2} | {:.2} | {:.2} | {:.2} | {} / {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.1} / {:.1} | {:.2} | {:.1} | {:.0} | {:.4} | {:.2} | {:.0} | {} |",
+                        "| `{}` | {:.2} | {:.2} | {:.2} | {:.2} | {} / {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.1} / {:.1} | {:.2} | {:.1} | {:.0} | {:.4} | {:.4} | {:.2} | {:.0} | {} | {} | {:.3} | {} | {} |",
                         entry.arm.as_str(),
                         m.ttft_p50_ms,
                         m.ttft_p95_ms,
@@ -1722,9 +2222,14 @@ impl AblationSuiteReport {
                         m.cold_session_wait_p99_ms,
                         m.recurrent_replay_ms,
                         m.total_joules,
-                        m.joules_per_token,
+                        m.joules_per_completed_tok,
+                        m.joules_per_timely_tok,
                         m.tokens_per_joule,
                         m.gpu_stall_joules + m.recompute_joules,
+                        m.reclaimed_cells_total,
+                        m.dedup_blocks_reused,
+                        m.nvme_write_amplification,
+                        m.deferred_alloc_failures,
                         m.cross_tenant_hits,
                     )
                     .ok();
@@ -1760,6 +2265,26 @@ impl AblationSuiteReport {
     }
 }
 
+struct PrefixClassification {
+    lcp_kv_blocks: usize,
+    missing_from_gpu: usize,
+    gap_tokens: usize,
+    prefix_miss_tokens: usize,
+    peer_runs: Vec<(usize, u64)>,
+    ram_runs: Vec<(usize, u64)>,
+    nvme_runs: Vec<(usize, u64)>,
+    anchor_tier: Option<StorageTier>,
+}
+
+struct MaterializedSlotBlocks {
+    pinned: Vec<BlockKey>,
+    slot_keys: Vec<(usize, BlockKey, bool)>,
+    shared_root_key: Option<(usize, BlockKey)>,
+    fork_key: Option<(usize, BlockKey)>,
+    pre_think_key: Option<(usize, BlockKey)>,
+    post_decode_key: Option<(usize, BlockKey)>,
+}
+
 impl<'a> Simulator<'a> {
     fn new(hw: &'a HardwareProfile, policy: &'a HoneycombPolicy, trace: &'a WorkloadTrace) -> Self {
         let mut events = BinaryHeap::new();
@@ -1793,22 +2318,36 @@ impl<'a> Simulator<'a> {
             peer_blocks: HashSet::new(),
             ram_blocks: HashSet::new(),
             nvme_blocks: HashSet::new(),
-            surviving_ckpts: HashMap::new(),
-            content_owner_scope: HashMap::new(),
+            anchors: HashMap::new(),
+            ram_anchors: HashSet::new(),
+            nvme_anchors: HashSet::new(),
+            ram_anchor_used_bytes: 0,
+            monolithic_snapshots: Vec::new(),
+            monolithic_ram_used_bytes: 0,
+            whole_slot_ram_gdn: HashMap::new(),
+            whole_slot_ram_gdn_bytes: 0,
             gpu_used_bytes: 0,
             peer_used_bytes: 0,
-            ram_used_bytes: 0,
+            ram_kv_used_bytes: 0,
             nvme_used_bytes: 0,
+            nvme_freelist_bytes: 0,
+            nvme_file_allocated_bytes: 0,
+            unique_dirty_nvme_keys: HashSet::new(),
+            unique_anchor_nvme_keys: HashSet::new(),
+            unique_dirty_nvme_bytes: 0,
             peak_gpu_bytes: 0,
             peak_ram_bytes: 0,
             gdsf_watermark: [0.0; 4],
+            cell_pool_used_cells: 0,
+            active_slots: Vec::new(),
+            idle_slots: Vec::new(),
+            decode_tick_scheduled: false,
             gpu_compute_busy_until_ns: 0,
+            last_gpu_active_end_ns: 0,
             pcie_busy_until_ns: 0,
             peer_p2p_busy_until_ns: 0,
             nvme_busy_until_ns: 0,
             staging_slot_free_at_ns: vec![0; hw.staging_slots],
-            running_req_id: None,
-            running_pinned_keys: Vec::new(),
             ready_queue: VecDeque::new(),
             cancelled_req_ids: HashSet::new(),
             pause_history: SessionPauseHistory::default(),
@@ -1829,6 +2368,7 @@ impl<'a> Simulator<'a> {
             pcie_bytes_transferred: 0,
             nvme_bytes_transferred: 0,
             nvme_bytes_read: 0,
+            nvme_bytes_written: 0,
             nvme_io_ops: 0,
             peer_p2p_bytes_transferred: 0,
             prefetch_hits: 0,
@@ -1836,10 +2376,16 @@ impl<'a> Simulator<'a> {
             wasted_prefetch_bytes: 0,
             cross_tenant_hits: 0,
             total_tokens_served: 0,
+            timely_tokens_served: 0,
             active_compute_joules: 0.0,
             recompute_joules: 0.0,
             gpu_stall_joules: 0.0,
+            idle_tail_joules: 0.0,
+            loaded_idle_joules: 0.0,
             wasted_prefetch_joules: 0.0,
+            reclaimed_cells_total: 0,
+            dedup_blocks_reused: 0,
+            deferred_alloc_failures: 0,
         }
     }
 
@@ -1850,54 +2396,80 @@ impl<'a> Simulator<'a> {
     }
 
     fn effective_scope(&self, scope: TenantCacheScope) -> TenantCacheScope {
-        if self.policy.tenant_isolation_enforced {
-            scope
-        } else {
-            TenantCacheScope([0u8; 32])
-        }
+        scope.effective(self.policy.tenant_isolation_enforced)
     }
 
-    fn make_block_key(
-        &self,
-        scope: TenantCacheScope,
-        prefix_seed: u64,
-        block_idx: usize,
-        branch_salt: u64,
-    ) -> BlockKey {
-        BlockKey::compute(
-            self.effective_scope(scope),
-            prefix_seed,
-            block_idx,
-            branch_salt,
-        )
+    fn effective_cell_pool_cap(&self) -> usize {
+        (self.hw.cell_pool_total_cells / self.policy.kv_footprint_scale.max(1) as usize).max(1)
     }
 
-    fn keys_for_range(
-        &self,
-        req: &SimRequest,
-        start_block: usize,
-        end_block_excl: usize,
-        full_prefix_blocks: usize,
-    ) -> Vec<(usize, BlockKey, bool, usize)> {
-        let mut out = Vec::with_capacity(end_block_excl.saturating_sub(start_block));
-        let last_block_idx = req.total_tokens().saturating_sub(1) / self.hw.block_tokens;
+    fn cell_pool_free(&self) -> usize {
+        self.effective_cell_pool_cap()
+            .saturating_sub(self.cell_pool_used_cells)
+    }
+
+    fn ram_used_bytes(&self) -> u64 {
+        self.ram_kv_used_bytes
+            + self.ram_anchor_used_bytes
+            + self.monolithic_ram_used_bytes
+            + self.whole_slot_ram_gdn_bytes
+    }
+
+    fn keys_for_params(&self, spec: PrefixKeySpec) -> Vec<BlockDesc> {
+        let mut out = Vec::with_capacity(spec.total_blocks);
         let cow_enabled = self.policy.branch_sharing == BranchSharing::CopyOnWrite;
+        let shared_blocks = if spec.shared_prefix_seed.is_some() {
+            (spec.shared_prefix_tokens / self.hw.block_tokens).min(spec.total_blocks)
+        } else {
+            0
+        };
+        let mut chain = BlockKey::zero_chain();
+        let mut basis = BlockKey::zero_basis();
 
-        for idx in start_block..end_block_excl {
-            let branch_salt = if (!cow_enabled && req.branch_id > 0) || idx >= full_prefix_blocks {
-                req.branch_id as u64
+        for idx in 0..spec.total_blocks {
+            let (seed, branch_salt) = if idx < shared_blocks {
+                (spec.shared_prefix_seed.unwrap_or(spec.prefix_seed), 0)
             } else {
-                0
+                let salt = if (!cow_enabled && spec.branch_id > 0) || idx >= spec.full_prefix_blocks
+                {
+                    spec.branch_id as u64
+                } else {
+                    0
+                };
+                (spec.prefix_seed, salt)
             };
-            let key = self.make_block_key(req.scope, req.prefix_seed, idx, branch_salt);
-            let is_fork_anchor = req.branch_id > 0 && cow_enabled && idx + 1 == full_prefix_blocks;
-            let is_turn_anchor = idx == last_block_idx || (idx % GDN_CHECKPOINT_STRIDE_BLOCKS == 0);
-            let is_gdn_anchor = is_fork_anchor || is_turn_anchor;
-            let prev_ckpt = (idx / GDN_CHECKPOINT_STRIDE_BLOCKS) * GDN_CHECKPOINT_STRIDE_BLOCKS;
-            let next_ckpt = prev_ckpt + GDN_CHECKPOINT_STRIDE_BLOCKS;
-            out.push((idx, key, is_gdn_anchor, next_ckpt));
+            let (key, next_chain, next_basis) = BlockKey::compute_causal(
+                spec.scope,
+                self.policy.tenant_isolation_enforced,
+                seed,
+                idx,
+                branch_salt,
+                chain,
+                basis,
+            );
+            chain = next_chain;
+            basis = next_basis;
+            out.push(BlockDesc {
+                block_idx: idx,
+                key,
+                is_newly_generated: idx >= spec.full_prefix_blocks,
+            });
         }
         out
+    }
+
+    fn keys_for_request(&self, req: &SimRequest) -> Vec<BlockDesc> {
+        let full_prefix_blocks = req.prefix_tokens / self.hw.block_tokens;
+        let total_blocks = req.total_tokens().div_ceil(self.hw.block_tokens);
+        self.keys_for_params(PrefixKeySpec {
+            scope: req.scope,
+            prefix_seed: req.prefix_seed,
+            shared_prefix_seed: req.shared_prefix_seed,
+            shared_prefix_tokens: req.shared_prefix_tokens,
+            full_prefix_blocks,
+            total_blocks,
+            branch_id: req.branch_id,
+        })
     }
 
     fn seed_pre_parked_nvme(&mut self) {
@@ -1910,28 +2482,36 @@ impl<'a> Simulator<'a> {
                 continue;
             }
             let full_prefix_blocks = req.prefix_tokens / self.hw.block_tokens;
-            let descriptors = self.keys_for_range(&req, 0, full_prefix_blocks, full_prefix_blocks);
-            for (idx, key, is_gdn_anchor, next_ckpt) in descriptors {
-                if !seen.insert(key) {
+            let descriptors = self.keys_for_params(PrefixKeySpec {
+                scope: req.scope,
+                prefix_seed: req.prefix_seed,
+                shared_prefix_seed: req.shared_prefix_seed,
+                shared_prefix_tokens: req.shared_prefix_tokens,
+                full_prefix_blocks,
+                total_blocks: full_prefix_blocks,
+                branch_id: req.branch_id,
+            });
+            let block_bytes = self.hw.kv_block_bytes(self.policy.kv_footprint_scale);
+            let eff_scope = self.effective_scope(req.scope);
+            for desc in &descriptors {
+                if !seen.insert(desc.key) {
                     continue;
                 }
-                let bytes = self
-                    .hw
-                    .resident_bytes(is_gdn_anchor, self.policy.kv_footprint_scale);
-                if self.nvme_used_bytes + bytes > self.hw.nvme_pool_bytes {
-                    self.evict_tier_for_bytes(StorageTier::LocalNvme, bytes);
+                if self.nvme_used_bytes + block_bytes > self.hw.nvme_pool_bytes {
+                    self.evict_tier_for_bytes(StorageTier::LocalNvme, block_bytes);
                 }
                 let meta = BlockMeta {
-                    scope: req.scope,
+                    scope: eff_scope,
+                    raw_scope: req.scope,
                     prefix_seed: req.prefix_seed,
-                    block_idx: idx,
-                    is_gdn_anchor,
-                    next_ckpt_block: next_ckpt,
-                    bytes,
+                    block_idx: desc.block_idx,
+                    bytes: block_bytes,
                     tier: StorageTier::LocalNvme,
                     clean_in_peer: false,
                     clean_in_ram: false,
                     clean_in_nvme: true,
+                    dirty: false,
+                    dirty_version: 0,
                     last_access_ns: 0,
                     active_pins: 0,
                     known_sharers: req.expected_sharers.max(1),
@@ -1941,33 +2521,377 @@ impl<'a> Simulator<'a> {
                     pending_deadline_ns: None,
                     prefetched_tag: None,
                 };
-                self.blocks.insert(key, meta);
-                self.insert_into_tier_accounting(key, StorageTier::LocalNvme, bytes);
+                self.blocks.insert(desc.key, meta);
+                self.insert_into_tier_accounting(desc.key, StorageTier::LocalNvme, block_bytes);
+            }
+
+            if let Some(last_desc) = descriptors.last() {
+                let kind = if req.expected_sharers > 1 || req.branch_id > 0 {
+                    SemanticAnchorKind::Fork
+                } else {
+                    SemanticAnchorKind::PostDecode
+                };
+                let token_pos = full_prefix_blocks * self.hw.block_tokens;
+                self.insert_anchor_in_tier(
+                    AnchorKey {
+                        scope: eff_scope,
+                        block_digest: last_desc.key.content_digest,
+                        token_pos,
+                    },
+                    kind,
+                    token_pos,
+                    StorageTier::LocalNvme,
+                    req.expected_sharers.max(1),
+                    req.multi_turn_active,
+                );
+            }
+            if req.shared_prefix_seed.is_some() && req.shared_prefix_tokens >= self.hw.block_tokens
+            {
+                let shared_blocks =
+                    (req.shared_prefix_tokens / self.hw.block_tokens).min(descriptors.len());
+                if shared_blocks > 0 {
+                    let root_desc = &descriptors[shared_blocks - 1];
+                    let root_pos = shared_blocks * self.hw.block_tokens;
+                    self.insert_anchor_in_tier(
+                        AnchorKey {
+                            scope: eff_scope,
+                            block_digest: root_desc.key.content_digest,
+                            token_pos: root_pos,
+                        },
+                        SemanticAnchorKind::Root,
+                        root_pos,
+                        StorageTier::LocalNvme,
+                        req.expected_sharers.max(2),
+                        true,
+                    );
+                }
             }
         }
     }
 
-    fn record_surviving_ckpt(
+    fn insert_anchor_in_tier(
         &mut self,
-        scope: TenantCacheScope,
-        prefix_seed: u64,
-        block_idx: usize,
+        key: AnchorKey,
+        kind: SemanticAnchorKind,
+        token_pos: usize,
+        tier: StorageTier,
+        known_sharers: usize,
+        multi_turn_active: bool,
     ) {
-        if block_idx.is_multiple_of(GDN_CHECKPOINT_STRIDE_BLOCKS) {
-            self.surviving_ckpts
-                .entry((scope, prefix_seed))
-                .or_default()
-                .insert(block_idx);
+        let bytes = self.hw.gdn_checkpoint_bytes;
+        if let Some(existing) = self.anchors.get_mut(&key) {
+            existing.last_access_ns = self.now_ns;
+            existing.known_sharers = existing.known_sharers.max(known_sharers);
+            existing.multi_turn_active |= multi_turn_active;
+            existing.superseded = false;
+            if kind == SemanticAnchorKind::Root || kind == SemanticAnchorKind::Fork {
+                existing.kind = kind;
+            }
+            if existing.tier == StorageTier::HostRam || tier != StorageTier::HostRam {
+                return;
+            }
+        }
+
+        match tier {
+            StorageTier::HostRam => {
+                if self.policy.gdn_anchor_budget_bytes < bytes || self.hw.ram_pool_bytes < bytes {
+                    return;
+                }
+                while self.ram_anchor_used_bytes + bytes > self.policy.gdn_anchor_budget_bytes {
+                    if !self.evict_one_ram_anchor() {
+                        return;
+                    }
+                }
+                if !self.evict_tier_for_bytes(StorageTier::HostRam, bytes) {
+                    return;
+                }
+                if let Some(prev) = self.anchors.get(&key).map(|a| a.tier) {
+                    self.remove_anchor_from_tier(key, prev, bytes);
+                }
+                if self.ram_anchors.insert(key) {
+                    self.pcie_bytes_transferred += bytes;
+                    let dur_ns = self.transfer_duration_ns(
+                        StorageTier::PrimaryGpu,
+                        StorageTier::HostRam,
+                        1,
+                        bytes,
+                    );
+                    let start = self.pcie_busy_until_ns.max(self.now_ns);
+                    self.pcie_busy_until_ns = start + dur_ns;
+                    self.ram_anchor_used_bytes += bytes;
+                    self.peak_ram_bytes = self.peak_ram_bytes.max(self.ram_used_bytes());
+                }
+                self.anchors.insert(
+                    key,
+                    GdnAnchorMeta {
+                        kind,
+                        token_pos,
+                        bytes,
+                        tier: StorageTier::HostRam,
+                        last_access_ns: self.now_ns,
+                        known_sharers,
+                        multi_turn_active,
+                        superseded: false,
+                        clean_in_nvme: false,
+                    },
+                );
+            }
+            StorageTier::LocalNvme => {
+                if !self.policy.nvme_offload_enabled {
+                    return;
+                }
+                if self.nvme_used_bytes + bytes > self.hw.nvme_pool_bytes
+                    && !self.evict_tier_for_bytes(StorageTier::LocalNvme, bytes)
+                {
+                    return;
+                }
+                if self.nvme_anchors.insert(key) {
+                    self.nvme_used_bytes += bytes;
+                }
+                self.anchors.insert(
+                    key,
+                    GdnAnchorMeta {
+                        kind,
+                        token_pos,
+                        bytes,
+                        tier: StorageTier::LocalNvme,
+                        last_access_ns: self.now_ns,
+                        known_sharers,
+                        multi_turn_active,
+                        superseded: false,
+                        clean_in_nvme: true,
+                    },
+                );
+            }
+            _ => {}
         }
     }
 
-    fn remove_surviving_ckpt(&mut self, key: &BlockKey) {
-        if let Some(m) = self.blocks.get(key)
-            && m.block_idx.is_multiple_of(GDN_CHECKPOINT_STRIDE_BLOCKS)
-            && let Some(set) = self.surviving_ckpts.get_mut(&(m.scope, m.prefix_seed))
-        {
-            set.remove(&m.block_idx);
+    fn remove_anchor_from_tier(&mut self, key: AnchorKey, tier: StorageTier, bytes: u64) {
+        match tier {
+            StorageTier::HostRam if self.ram_anchors.remove(&key) => {
+                self.ram_anchor_used_bytes = self.ram_anchor_used_bytes.saturating_sub(bytes);
+            }
+            StorageTier::LocalNvme if self.nvme_anchors.remove(&key) => {
+                self.nvme_used_bytes = self.nvme_used_bytes.saturating_sub(bytes);
+                self.nvme_freelist_bytes += bytes;
+            }
+            _ => {}
         }
+    }
+
+    fn anchor_eviction_score(&self, meta: &GdnAnchorMeta) -> f64 {
+        match self.policy.eviction {
+            EvictionPolicy::Lru => meta.last_access_ns as f64,
+            EvictionPolicy::JunctionPinnedLru => {
+                if meta.known_sharers > 1 || meta.kind == SemanticAnchorKind::Root {
+                    1e18 + meta.last_access_ns as f64
+                } else if meta.superseded {
+                    0.0
+                } else {
+                    meta.last_access_ns as f64
+                }
+            }
+            EvictionPolicy::GreedyDualSizeStateCost | EvictionPolicy::CostAware => {
+                if meta.superseded {
+                    return 0.0;
+                }
+                let idle_s = self.now_ns.saturating_sub(meta.last_access_ns) as f64 / 1e9;
+                let kind_weight = match meta.kind {
+                    SemanticAnchorKind::Root => 4.0,
+                    SemanticAnchorKind::Fork => 3.0,
+                    SemanticAnchorKind::PostDecode => 2.0,
+                    SemanticAnchorKind::TurnPreThink => 1.5,
+                };
+                let fanout = meta.known_sharers.max(1) as f64;
+                let active_boost = if meta.multi_turn_active { 2.0 } else { 1.0 };
+                let replay_ms = (meta.token_pos.max(self.hw.block_tokens) as f64
+                    / self.hw.gdn_replay_tok_s)
+                    * 1000.0;
+                kind_weight * fanout * active_boost * replay_ms * (-idle_s / 20.0).exp()
+            }
+        }
+    }
+
+    fn evict_one_ram_anchor(&mut self) -> bool {
+        let mut best: Option<(f64, u64, AnchorKey)> = None;
+        for &ak in &self.ram_anchors {
+            let Some(meta) = self.anchors.get(&ak) else {
+                continue;
+            };
+            let score = self.anchor_eviction_score(meta);
+            let replace = match best {
+                None => true,
+                Some((bs, bt, bk)) => {
+                    score.total_cmp(&bs) == std::cmp::Ordering::Less
+                        || (score.total_cmp(&bs) == std::cmp::Ordering::Equal
+                            && (meta.last_access_ns, ak) < (bt, bk))
+                }
+            };
+            if replace {
+                best = Some((score, meta.last_access_ns, ak));
+            }
+        }
+        let Some((_, _, victim_key)) = best else {
+            return false;
+        };
+        let Some(meta) = self.anchors.get(&victim_key).cloned() else {
+            return false;
+        };
+        self.remove_anchor_from_tier(victim_key, StorageTier::HostRam, meta.bytes);
+        if self.policy.nvme_offload_enabled
+            && !meta.superseded
+            && self.evict_tier_for_bytes(StorageTier::LocalNvme, meta.bytes)
+        {
+            if !meta.clean_in_nvme {
+                self.nvme_bytes_transferred += meta.bytes;
+                self.nvme_bytes_written += meta.bytes;
+                self.nvme_io_ops += 1;
+                let use_free = self.nvme_freelist_bytes.min(meta.bytes);
+                self.nvme_freelist_bytes -= use_free;
+                self.nvme_file_allocated_bytes += meta.bytes - use_free;
+                if self.unique_anchor_nvme_keys.insert(victim_key) {
+                    self.unique_dirty_nvme_bytes += meta.bytes;
+                }
+                let dur_ns = self.transfer_duration_ns(
+                    StorageTier::HostRam,
+                    StorageTier::LocalNvme,
+                    1,
+                    meta.bytes,
+                );
+                let start = self.nvme_busy_until_ns.max(self.now_ns);
+                self.nvme_busy_until_ns = start + dur_ns;
+            }
+            self.nvme_anchors.insert(victim_key);
+            self.nvme_used_bytes += meta.bytes;
+            if let Some(m) = self.anchors.get_mut(&victim_key) {
+                m.tier = StorageTier::LocalNvme;
+                m.clean_in_nvme = true;
+            }
+        } else if let Some(m) = self.anchors.get_mut(&victim_key) {
+            m.tier = StorageTier::Dropped;
+        }
+        true
+    }
+
+    fn evict_one_nvme_anchor(&mut self) -> bool {
+        let mut best: Option<(f64, u64, AnchorKey)> = None;
+        for &ak in &self.nvme_anchors {
+            let Some(meta) = self.anchors.get(&ak) else {
+                continue;
+            };
+            let score = self.anchor_eviction_score(meta);
+            let replace = match best {
+                None => true,
+                Some((bs, bt, bk)) => {
+                    score.total_cmp(&bs) == std::cmp::Ordering::Less
+                        || (score.total_cmp(&bs) == std::cmp::Ordering::Equal
+                            && (meta.last_access_ns, ak) < (bt, bk))
+                }
+            };
+            if replace {
+                best = Some((score, meta.last_access_ns, ak));
+            }
+        }
+        let Some((_, _, victim_key)) = best else {
+            return false;
+        };
+        let bytes = self
+            .anchors
+            .get(&victim_key)
+            .map_or(self.hw.gdn_checkpoint_bytes, |m| m.bytes);
+        self.remove_anchor_from_tier(victim_key, StorageTier::LocalNvme, bytes);
+        if let Some(m) = self.anchors.get_mut(&victim_key) {
+            m.clean_in_nvme = false;
+            m.tier = if self.ram_anchors.contains(&victim_key) {
+                StorageTier::HostRam
+            } else {
+                StorageTier::Dropped
+            };
+        }
+        true
+    }
+
+    fn save_monolithic_snapshot(
+        &mut self,
+        scope: TenantCacheScope,
+        prefix_seed: u64,
+        branch_id: usize,
+        token_pos: usize,
+        is_root: bool,
+    ) {
+        if !self.policy.ram_offload_enabled || token_pos == 0 {
+            return;
+        }
+        let bytes = self.hw.gdn_checkpoint_bytes + token_pos as u64 * self.hw.kv_bytes_per_token;
+        if bytes > self.hw.ram_pool_bytes {
+            return;
+        }
+        if let Some(existing) = self.monolithic_snapshots.iter_mut().find(|s| {
+            s.scope == scope
+                && s.prefix_seed == prefix_seed
+                && s.branch_id == branch_id
+                && s.token_pos == token_pos
+        }) {
+            existing.last_access_ns = self.now_ns;
+            existing.is_root |= is_root;
+            return;
+        }
+        if is_root {
+            while self
+                .monolithic_snapshots
+                .iter()
+                .filter(|s| s.is_root)
+                .count()
+                >= 2
+            {
+                let Some(victim_idx) = self
+                    .monolithic_snapshots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.is_root)
+                    .min_by_key(|(_, s)| s.last_access_ns)
+                    .map(|(i, _)| i)
+                else {
+                    break;
+                };
+                let removed = self.monolithic_snapshots.swap_remove(victim_idx);
+                self.monolithic_ram_used_bytes =
+                    self.monolithic_ram_used_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        while self.ram_used_bytes() + bytes > self.hw.ram_pool_bytes {
+            if self.monolithic_snapshots.is_empty() {
+                return;
+            }
+            let victim_idx = self
+                .monolithic_snapshots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| (u8::from(s.is_root), s.last_access_ns))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let removed = self.monolithic_snapshots.swap_remove(victim_idx);
+            self.monolithic_ram_used_bytes =
+                self.monolithic_ram_used_bytes.saturating_sub(removed.bytes);
+        }
+        self.pcie_bytes_transferred += bytes;
+        let dur_ns =
+            self.transfer_duration_ns(StorageTier::PrimaryGpu, StorageTier::HostRam, 1, bytes);
+        let start = self.pcie_busy_until_ns.max(self.now_ns);
+        self.pcie_busy_until_ns = start + dur_ns;
+
+        self.monolithic_ram_used_bytes += bytes;
+        self.peak_ram_bytes = self.peak_ram_bytes.max(self.ram_used_bytes());
+        self.monolithic_snapshots.push(MonolithicSnapshot {
+            scope,
+            prefix_seed,
+            branch_id,
+            token_pos,
+            bytes,
+            last_access_ns: self.now_ns,
+            is_root,
+        });
     }
 
     fn insert_into_tier_accounting(&mut self, key: BlockKey, tier: StorageTier, bytes: u64) {
@@ -1976,38 +2900,17 @@ impl<'a> Simulator<'a> {
                 if self.gpu_blocks.insert(key) {
                     self.gpu_used_bytes += bytes;
                     self.peak_gpu_bytes = self.peak_gpu_bytes.max(self.gpu_used_bytes);
-                    if let Some(m) = self
-                        .blocks
-                        .get(&key)
-                        .map(|m| (m.scope, m.prefix_seed, m.block_idx))
-                    {
-                        self.record_surviving_ckpt(m.0, m.1, m.2);
-                    }
                 }
             }
             StorageTier::PeerGpu => {
                 if self.peer_blocks.insert(key) {
                     self.peer_used_bytes += bytes;
-                    if let Some(m) = self
-                        .blocks
-                        .get(&key)
-                        .map(|m| (m.scope, m.prefix_seed, m.block_idx))
-                    {
-                        self.record_surviving_ckpt(m.0, m.1, m.2);
-                    }
                 }
             }
             StorageTier::HostRam => {
                 if self.ram_blocks.insert(key) {
-                    self.ram_used_bytes += bytes;
-                    self.peak_ram_bytes = self.peak_ram_bytes.max(self.ram_used_bytes);
-                    if let Some(m) = self
-                        .blocks
-                        .get(&key)
-                        .map(|m| (m.scope, m.prefix_seed, m.block_idx))
-                    {
-                        self.record_surviving_ckpt(m.0, m.1, m.2);
-                    }
+                    self.ram_kv_used_bytes += bytes;
+                    self.peak_ram_bytes = self.peak_ram_bytes.max(self.ram_used_bytes());
                 }
             }
             StorageTier::LocalNvme => {
@@ -2019,32 +2922,63 @@ impl<'a> Simulator<'a> {
         }
     }
 
+    fn fastest_resident_tier(&self, key: &BlockKey) -> StorageTier {
+        if self.gpu_blocks.contains(key) {
+            StorageTier::PrimaryGpu
+        } else if self.peer_blocks.contains(key) {
+            StorageTier::PeerGpu
+        } else if self.ram_blocks.contains(key) {
+            StorageTier::HostRam
+        } else if self.nvme_blocks.contains(key) {
+            StorageTier::LocalNvme
+        } else {
+            StorageTier::Dropped
+        }
+    }
+
+    fn clear_shadow_copies(&mut self, key: &BlockKey, bytes: u64) {
+        self.remove_from_tier_accounting(key, StorageTier::PeerGpu, bytes);
+        self.remove_from_tier_accounting(key, StorageTier::HostRam, bytes);
+        self.remove_from_tier_accounting(key, StorageTier::LocalNvme, bytes);
+    }
+
     fn remove_from_tier_accounting(&mut self, key: &BlockKey, tier: StorageTier, bytes: u64) {
         match tier {
             StorageTier::PrimaryGpu => {
                 if self.gpu_blocks.remove(key) {
                     self.gpu_used_bytes = self.gpu_used_bytes.saturating_sub(bytes);
-                    self.remove_surviving_ckpt(key);
                 }
             }
             StorageTier::PeerGpu => {
                 if self.peer_blocks.remove(key) {
                     self.peer_used_bytes = self.peer_used_bytes.saturating_sub(bytes);
-                    self.remove_surviving_ckpt(key);
+                }
+                if let Some(m) = self.blocks.get_mut(key) {
+                    m.clean_in_peer = false;
                 }
             }
             StorageTier::HostRam => {
                 if self.ram_blocks.remove(key) {
-                    self.ram_used_bytes = self.ram_used_bytes.saturating_sub(bytes);
-                    self.remove_surviving_ckpt(key);
+                    self.ram_kv_used_bytes = self.ram_kv_used_bytes.saturating_sub(bytes);
+                }
+                if let Some(m) = self.blocks.get_mut(key) {
+                    m.clean_in_ram = false;
                 }
             }
             StorageTier::LocalNvme => {
                 if self.nvme_blocks.remove(key) {
                     self.nvme_used_bytes = self.nvme_used_bytes.saturating_sub(bytes);
+                    self.nvme_freelist_bytes += bytes;
+                }
+                if let Some(m) = self.blocks.get_mut(key) {
+                    m.clean_in_nvme = false;
                 }
             }
             StorageTier::Dropped => {}
+        }
+        let next_tier = self.fastest_resident_tier(key);
+        if let Some(m) = self.blocks.get_mut(key) {
+            m.tier = next_tier;
         }
     }
 
@@ -2052,7 +2986,7 @@ impl<'a> Simulator<'a> {
         match tier {
             StorageTier::PrimaryGpu => self.gpu_used_bytes,
             StorageTier::PeerGpu => self.peer_used_bytes,
-            StorageTier::HostRam => self.ram_used_bytes,
+            StorageTier::HostRam => self.ram_used_bytes(),
             StorageTier::LocalNvme => self.nvme_used_bytes,
             StorageTier::Dropped => 0,
         }
@@ -2071,7 +3005,9 @@ impl<'a> Simulator<'a> {
     fn next_demotion_tier(&self, tier: StorageTier) -> StorageTier {
         match tier {
             StorageTier::PrimaryGpu => {
-                if self.policy.peer_tier_enabled && self.hw.has_peer_tier() {
+                if self.policy.monolithic_prefix_store {
+                    StorageTier::Dropped
+                } else if self.policy.peer_tier_enabled && self.hw.has_peer_tier() {
                     StorageTier::PeerGpu
                 } else if self.policy.ram_offload_enabled {
                     StorageTier::HostRam
@@ -2106,8 +3042,6 @@ impl<'a> Simulator<'a> {
         }
     }
 
-    /// Linear + quadratic rebuild cost calibrated to Qwen3.6-35B-A3B prefill
-    /// across token span `[a_tok, b_tok]` from nearest surviving ancestor checkpoint `a_tok`.
     fn rebuild_cost_ms(&self, a_tok: usize, b_tok: usize) -> f64 {
         let a = a_tok as f64;
         let b = b_tok as f64;
@@ -2116,28 +3050,20 @@ impl<'a> Simulator<'a> {
         d_linear_ms_per_tok * (b - a).max(0.0) + e_quad_ms * ((b * b - a * a).max(0.0) / 200_000.0)
     }
 
-    fn nearest_upstream_ckpt_block(&self, meta: &BlockMeta) -> usize {
-        self.surviving_ckpts
-            .get(&(meta.scope, meta.prefix_seed))
-            .and_then(|set| set.range(..meta.block_idx).next_back().copied())
-            .unwrap_or(0)
-    }
-
     fn block_eviction_score(&self, meta: &BlockMeta, tier: StorageTier) -> f64 {
         match self.policy.eviction {
             EvictionPolicy::Lru => return meta.last_access_ns as f64,
             EvictionPolicy::JunctionPinnedLru => {
-                if meta.is_gdn_anchor && meta.known_sharers > 1 {
+                if meta.known_sharers > 1 {
                     return 1e18 + meta.last_access_ns as f64;
                 }
-                if meta.is_gdn_anchor && meta.superseded {
+                if meta.superseded {
                     return 0.0;
                 }
                 return meta.last_access_ns as f64;
             }
             EvictionPolicy::GreedyDualSizeStateCost => {
-                let upstream_ckpt = self.nearest_upstream_ckpt_block(meta);
-                let a_tok = upstream_ckpt * self.hw.block_tokens;
+                let a_tok = 0usize;
                 let b_tok = (meta.block_idx + 1) * self.hw.block_tokens;
                 let rebuild_ms = self.rebuild_cost_ms(a_tok, b_tok);
                 let l_watermark = self.gdsf_watermark[Self::tier_watermark_idx(tier)];
@@ -2159,59 +3085,47 @@ impl<'a> Simulator<'a> {
             0.20 * (-idle_s / 6.0).exp()
         };
 
-        // Upstream dependency replay span from nearest surviving upstream GDN checkpoint.
-        let upstream_ckpt = self.nearest_upstream_ckpt_block(meta);
-        let upstream_tokens =
-            ((meta.block_idx.saturating_sub(upstream_ckpt)) + 1) * self.hw.block_tokens;
-        let downstream_tokens = if meta.is_gdn_anchor {
-            (meta.next_ckpt_block.saturating_sub(meta.block_idx)) * self.hw.block_tokens
-        } else {
-            0
-        };
         let recompute_cost_ms =
-            ((upstream_tokens + downstream_tokens) as f64 / self.hw.gdn_replay_tok_s) * 1000.0
-                + (self.hw.block_tokens as f64 / self.hw.prefill_tok_s) * 1000.0;
+            ((meta.block_idx + 1) * self.hw.block_tokens) as f64 / self.hw.prefill_tok_s * 1000.0;
 
-        let next_tier = self.next_demotion_tier(tier);
+        let next_tier = if tier == StorageTier::PrimaryGpu && meta.clean_in_peer {
+            StorageTier::PeerGpu
+        } else if (tier == StorageTier::PrimaryGpu || tier == StorageTier::PeerGpu)
+            && meta.clean_in_ram
+        {
+            StorageTier::HostRam
+        } else if matches!(
+            tier,
+            StorageTier::PrimaryGpu | StorageTier::PeerGpu | StorageTier::HostRam
+        ) && meta.clean_in_nvme
+        {
+            StorageTier::LocalNvme
+        } else {
+            self.next_demotion_tier(tier)
+        };
+        let has_clean_shadow = (tier == StorageTier::PrimaryGpu
+            && (meta.clean_in_peer || meta.clean_in_ram || meta.clean_in_nvme))
+            || (tier == StorageTier::PeerGpu && (meta.clean_in_ram || meta.clean_in_nvme))
+            || (tier == StorageTier::HostRam && meta.clean_in_nvme);
         let next_tier_reload_ms = match next_tier {
             StorageTier::PeerGpu => {
-                if self.peer_used_bytes + meta.bytes > self.hw.peer_pool_bytes && meta.is_gdn_anchor
-                {
-                    recompute_cost_ms
-                } else {
-                    (meta.bytes as f64 / (self.hw.peer_p2p_gb_s * 1e9)) * 1000.0
-                        + self.hw.peer_event_setup_us / 1000.0
-                }
+                (meta.bytes as f64 / (self.hw.peer_p2p_gb_s * 1e9)) * 1000.0
+                    + self.hw.peer_event_setup_us / 1000.0
             }
             StorageTier::HostRam => {
-                let ram_reload = (meta.bytes as f64 / (self.hw.pcie_h2d_gb_s * 1e9)) * 1000.0
-                    + self.hw.pcie_dma_setup_us / 1000.0;
-                // Under RAM pressure, evicting an anchor past RAM forces NVMe/re-walk risk.
-                if self.ram_used_bytes + meta.bytes > self.hw.ram_pool_bytes * 9 / 10
-                    && meta.is_gdn_anchor
-                {
-                    ram_reload
-                        + (downstream_tokens.max(512) as f64 / self.hw.gdn_replay_tok_s) * 1000.0
-                } else {
-                    ram_reload
-                }
+                (meta.bytes as f64 / (self.hw.pcie_h2d_gb_s * 1e9)) * 1000.0
+                    + self.hw.pcie_dma_setup_us / 1000.0
             }
             StorageTier::LocalNvme => {
-                let nvme_reload = (meta.bytes as f64 / (self.hw.nvme_seq_gb_s * 1e9)) * 1000.0
-                    + (self.hw.attn_layers as f64 * self.hw.nvme_uncoalesced_setup_us) / 1000.0;
-                if meta.is_gdn_anchor {
-                    // Dropping GDN checkpoint out of GPU+RAM ParkStore exposes downstream replay.
-                    nvme_reload
-                        + (downstream_tokens.max(1024) as f64 / self.hw.gdn_replay_tok_s) * 1000.0
-                } else {
-                    nvme_reload
-                }
+                (meta.bytes as f64 / (self.hw.nvme_seq_gb_s * 1e9)) * 1000.0
+                    + (self.hw.attn_layers as f64 * self.hw.nvme_uncoalesced_setup_us) / 1000.0
             }
             StorageTier::Dropped => recompute_cost_ms,
             StorageTier::PrimaryGpu => 0.0,
         };
 
-        let effective_cost = recompute_cost_ms.min(next_tier_reload_ms);
+        let spill_penalty = if has_clean_shadow { 0.75 } else { 1.0 };
+        let effective_cost = recompute_cost_ms.min(next_tier_reload_ms) * spill_penalty;
         let refcount_boost = 1.0 + 0.5 * (meta.known_sharers.saturating_sub(1)) as f64;
         let deadline_boost = match meta.pending_deadline_ns {
             Some(dl) if dl.saturating_sub(self.now_ns) < 350_000_000 => 2.0,
@@ -2219,12 +3133,9 @@ impl<'a> Simulator<'a> {
             None => 1.0,
         };
 
-        (base_p * effective_cost / resident_mib) * refcount_boost * deadline_boost
+        (base_p * effective_cost / resident_mib.max(1e-6)) * refcount_boost * deadline_boost
     }
 
-    /// Evicts unpinned victims from `tier` until `bytes_needed` fits under capacity,
-    /// freeing a small watermark headroom (`<= 64` blocks) to amortize full-tier scans.
-    /// Returns `true` if space was freed, `false` if only pinned blocks remain.
     fn evict_tier_for_bytes(&mut self, tier: StorageTier, bytes_needed: u64) -> bool {
         let cap = self.hw.tier_capacity_bytes(tier);
         let headroom = (cap / 20).min(64 * self.hw.block_bytes);
@@ -2244,6 +3155,14 @@ impl<'a> Simulator<'a> {
                 scored.push((score, meta.last_access_ns, key));
             }
             if scored.is_empty() {
+                if tier == StorageTier::HostRam
+                    && (self.evict_one_ram_anchor() || self.evict_one_whole_slot_ram_gdn())
+                {
+                    continue;
+                }
+                if tier == StorageTier::LocalNvme && self.evict_one_nvme_anchor() {
+                    continue;
+                }
                 return false;
             }
             let take = target_count.min(scored.len());
@@ -2301,7 +3220,8 @@ impl<'a> Simulator<'a> {
             }
         }
 
-        // Whole-slot idle RAM park drop: when HostRam fills, evict the whole idle slot cleanly.
+        // Whole-slot idle RAM park drop: when HostRam fills, evict the whole idle slot (KV + GDN)
+        // atomically so partial KV without its GDN checkpoint is never left behind.
         if from_tier == StorageTier::HostRam && self.policy.whole_slot_idle_ram_park {
             let slot_keys: Vec<BlockKey> = self
                 .ram_blocks
@@ -2314,11 +3234,15 @@ impl<'a> Simulator<'a> {
                 })
                 .collect();
             for sk in slot_keys {
-                if let Some(sm) = self.blocks.get_mut(&sk) {
-                    let b = sm.bytes;
-                    sm.tier = StorageTier::Dropped;
+                if let Some(b) = self.blocks.get(&sk).map(|m| m.bytes) {
                     self.remove_from_tier_accounting(&sk, StorageTier::HostRam, b);
                 }
+            }
+            if let Some((_, gdn_b)) = self
+                .whole_slot_ram_gdn
+                .remove(&(meta.scope, meta.prefix_seed))
+            {
+                self.whole_slot_ram_gdn_bytes = self.whole_slot_ram_gdn_bytes.saturating_sub(gdn_b);
             }
             return;
         }
@@ -2328,8 +3252,13 @@ impl<'a> Simulator<'a> {
 
         match dest {
             StorageTier::PeerGpu => {
-                if self.evict_tier_for_bytes(StorageTier::PeerGpu, meta.bytes) {
-                    if !meta.clean_in_peer {
+                let bytes_needed = if self.peer_blocks.contains(&key) {
+                    0
+                } else {
+                    meta.bytes
+                };
+                if self.evict_tier_for_bytes(StorageTier::PeerGpu, bytes_needed) {
+                    if !meta.clean_in_peer || meta.dirty {
                         self.peer_p2p_bytes_transferred += meta.bytes;
                         let dur_ns = self.transfer_duration_ns(
                             StorageTier::PrimaryGpu,
@@ -2341,13 +3270,14 @@ impl<'a> Simulator<'a> {
                         self.peer_p2p_busy_until_ns = start + dur_ns;
                     }
                     self.insert_into_tier_accounting(key, StorageTier::PeerGpu, meta.bytes);
+                    let tier_now = self.fastest_resident_tier(&key);
                     if let Some(m) = self.blocks.get_mut(&key) {
-                        m.tier = StorageTier::PeerGpu;
+                        m.tier = tier_now;
                         m.clean_in_peer = true;
+                        m.dirty = false;
                     }
                     return;
                 }
-                // Fall through to HostRam if Peer couldn't make space.
                 self.demote_to_ram_or_below(key, meta);
             }
             StorageTier::HostRam => {
@@ -2357,16 +3287,22 @@ impl<'a> Simulator<'a> {
                 self.demote_to_nvme_or_drop(key, meta);
             }
             StorageTier::Dropped | StorageTier::PrimaryGpu => {
+                let tier_now = self.fastest_resident_tier(&key);
                 if let Some(m) = self.blocks.get_mut(&key) {
-                    m.tier = StorageTier::Dropped;
+                    m.tier = tier_now;
                 }
             }
         }
     }
 
     fn demote_to_ram_or_below(&mut self, key: BlockKey, meta: BlockMeta) {
-        if self.evict_tier_for_bytes(StorageTier::HostRam, meta.bytes) {
-            if !meta.clean_in_ram {
+        let bytes_needed = if self.ram_blocks.contains(&key) {
+            0
+        } else {
+            meta.bytes
+        };
+        if self.evict_tier_for_bytes(StorageTier::HostRam, bytes_needed) {
+            if !meta.clean_in_ram || meta.dirty {
                 self.pcie_bytes_transferred += meta.bytes;
                 let dur_ns = self.transfer_duration_ns(
                     StorageTier::PrimaryGpu,
@@ -2378,9 +3314,11 @@ impl<'a> Simulator<'a> {
                 self.pcie_busy_until_ns = start + dur_ns;
             }
             self.insert_into_tier_accounting(key, StorageTier::HostRam, meta.bytes);
+            let tier_now = self.fastest_resident_tier(&key);
             if let Some(m) = self.blocks.get_mut(&key) {
-                m.tier = StorageTier::HostRam;
+                m.tier = tier_now;
                 m.clean_in_ram = true;
+                m.dirty = false;
             }
         } else {
             self.demote_to_nvme_or_drop(key, meta);
@@ -2388,10 +3326,24 @@ impl<'a> Simulator<'a> {
     }
 
     fn demote_to_nvme_or_drop(&mut self, key: BlockKey, meta: BlockMeta) {
-        if self.evict_tier_for_bytes(StorageTier::LocalNvme, meta.bytes) {
-            if !meta.clean_in_nvme {
+        let bytes_needed = if self.nvme_blocks.contains(&key) {
+            0
+        } else {
+            meta.bytes
+        };
+        if self.evict_tier_for_bytes(StorageTier::LocalNvme, bytes_needed) {
+            if !meta.clean_in_nvme || meta.dirty {
                 self.nvme_bytes_transferred += meta.bytes;
+                self.nvme_bytes_written += meta.bytes;
                 self.nvme_io_ops += self.nvme_ops_for_run(1);
+                if !self.nvme_blocks.contains(&key) {
+                    let use_free = self.nvme_freelist_bytes.min(meta.bytes);
+                    self.nvme_freelist_bytes -= use_free;
+                    self.nvme_file_allocated_bytes += meta.bytes - use_free;
+                }
+                if self.unique_dirty_nvme_keys.insert(key) {
+                    self.unique_dirty_nvme_bytes += meta.bytes;
+                }
                 let dur_ns = self.transfer_duration_ns(
                     StorageTier::HostRam,
                     StorageTier::LocalNvme,
@@ -2402,12 +3354,17 @@ impl<'a> Simulator<'a> {
                 self.nvme_busy_until_ns = start + dur_ns;
             }
             self.insert_into_tier_accounting(key, StorageTier::LocalNvme, meta.bytes);
+            let tier_now = self.fastest_resident_tier(&key);
             if let Some(m) = self.blocks.get_mut(&key) {
-                m.tier = StorageTier::LocalNvme;
+                m.tier = tier_now;
                 m.clean_in_nvme = true;
+                m.dirty = false;
             }
-        } else if let Some(m) = self.blocks.get_mut(&key) {
-            m.tier = StorageTier::Dropped;
+        } else {
+            let tier_now = self.fastest_resident_tier(&key);
+            if let Some(m) = self.blocks.get_mut(&key) {
+                m.tier = tier_now;
+            }
         }
     }
 
@@ -2474,7 +3431,8 @@ impl<'a> Simulator<'a> {
         let bw_gb_s = match (src, dst) {
             (StorageTier::PeerGpu, StorageTier::PrimaryGpu)
             | (StorageTier::PrimaryGpu, StorageTier::PeerGpu) => self.hw.peer_p2p_gb_s,
-            (StorageTier::LocalNvme, _) | (_, StorageTier::LocalNvme) => self.hw.nvme_seq_gb_s,
+            (StorageTier::LocalNvme, _) if dst != StorageTier::LocalNvme => self.hw.nvme_seq_gb_s,
+            (_, StorageTier::LocalNvme) => self.hw.nvme_write_gb_s,
             _ => self.hw.pcie_h2d_gb_s,
         };
         let xfer_us = (per_layer_bytes / (bw_gb_s * 1e9)) * 1e6;
@@ -2521,8 +3479,11 @@ impl<'a> Simulator<'a> {
                 SimEventKind::CausalPrefetchTrigger { session_id, epoch } => {
                     self.handle_causal_prefetch_trigger(session_id, epoch);
                 }
-                SimEventKind::GpuStepComplete(req_id) => {
-                    self.handle_step_complete(req_id);
+                SimEventKind::FirstTokenComplete(req_id) => {
+                    self.handle_first_token_complete(req_id);
+                }
+                SimEventKind::BatchedDecodeComplete => {
+                    self.handle_batched_decode_complete();
                 }
             }
         }
@@ -2538,19 +3499,38 @@ impl<'a> Simulator<'a> {
         if self.policy.eviction == EvictionPolicy::JunctionPinnedLru && req.branch_id == 0 {
             let full_prefix = req.prefix_tokens / self.hw.block_tokens;
             let supersede_limit = full_prefix.saturating_sub(1);
-            for b in 0..supersede_limit {
-                let key = self.make_block_key(req.scope, req.prefix_seed, b, 0);
-                if let Some(m) = self.blocks.get_mut(&key)
+            let descriptors = self.keys_for_params(PrefixKeySpec {
+                scope: req.scope,
+                prefix_seed: req.prefix_seed,
+                shared_prefix_seed: req.shared_prefix_seed,
+                shared_prefix_tokens: req.shared_prefix_tokens,
+                full_prefix_blocks: full_prefix,
+                total_blocks: supersede_limit,
+                branch_id: 0,
+            });
+            let eff_scope = self.effective_scope(req.scope);
+            for desc in descriptors {
+                if let Some(m) = self.blocks.get_mut(&desc.key)
                     && m.known_sharers <= 1
                 {
                     m.superseded = true;
+                }
+                let pos = (desc.block_idx + 1) * self.hw.block_tokens;
+                let ak = AnchorKey {
+                    scope: eff_scope,
+                    block_digest: desc.key.content_digest,
+                    token_pos: pos,
+                };
+                if let Some(a) = self.anchors.get_mut(&ak)
+                    && a.known_sharers <= 1
+                    && a.kind != SemanticAnchorKind::Root
+                {
+                    a.superseded = true;
                 }
             }
         }
 
         if self.policy.admission_shedding_enabled {
-            // Shed extreme queue saturation when backlog exceeds 3.0x request TTFT SLO
-            // (`max_queue_depth` equivalent without dropping uncontended cold turns).
             let est_backlog_ms = self.estimated_queue_backlog_ms();
             let shed_ceiling_ms = (req.ttft_slo_ms * 3.0).max(2_200.0);
             if self.ready_queue.len() >= 14 && est_backlog_ms > shed_ceiling_ms {
@@ -2561,14 +3541,11 @@ impl<'a> Simulator<'a> {
 
         self.ready_queue.push_back(req_id);
 
-        // Queue lookahead / enqueue-time prefetch when enabled and another request is running.
-        if self.running_req_id.is_some() && !matches!(self.policy.prefetch, PrefetchPolicy::Off) {
+        if !self.active_slots.is_empty() && !matches!(self.policy.prefetch, PrefetchPolicy::Off) {
             self.prefetch_queued_request(req_id);
         }
 
-        if self.running_req_id.is_none() {
-            self.try_dispatch_next();
-        }
+        self.dispatch_gpu_work();
     }
 
     fn estimated_queue_backlog_ms(&self) -> f64 {
@@ -2604,9 +3581,17 @@ impl<'a> Simulator<'a> {
             let full_blocks = hint.prefix_tokens / self.hw.block_tokens;
             let retain_until =
                 hint.emit_ns + ((hint.expected_resume_ms + 300.0).max(200.0) * 1e6) as u64;
-            for b in 0..full_blocks {
-                let key = self.make_block_key(hint.scope, hint.prefix_seed, b, 0);
-                if let Some(m) = self.blocks.get_mut(&key) {
+            let descriptors = self.keys_for_params(PrefixKeySpec {
+                scope: hint.scope,
+                prefix_seed: hint.prefix_seed,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
+                full_prefix_blocks: full_blocks,
+                total_blocks: full_blocks,
+                branch_id: 0,
+            });
+            for desc in descriptors {
+                if let Some(m) = self.blocks.get_mut(&desc.key) {
                     m.hint_retained_until_ns = m.hint_retained_until_ns.max(retain_until);
                     m.known_sharers = m.known_sharers.max(hint.branch_count);
                 }
@@ -2630,7 +3615,7 @@ impl<'a> Simulator<'a> {
             return;
         }
         let full_blocks = hint.prefix_tokens / self.hw.block_tokens;
-        self.prefetch_prefix_blocks(hint.scope, hint.prefix_seed, full_blocks);
+        self.prefetch_prefix_blocks(hint.scope, hint.prefix_seed, None, 0, full_blocks);
     }
 
     fn handle_causal_prefetch_trigger(&mut self, session_id: usize, epoch: u64) {
@@ -2643,17 +3628,17 @@ impl<'a> Simulator<'a> {
         if self.pause_history.session_gen.get(&session_id).copied() != Some(epoch) {
             return;
         }
-        if let Some(&(scope, prefix_seed, total_blocks)) =
-            self.pause_history.last_prefix_by_session.get(&session_id)
-        {
-            self.prefetch_prefix_blocks(scope, prefix_seed, total_blocks);
+        if let Some(&last) = self.pause_history.last_prefix_by_session.get(&session_id) {
+            self.prefetch_prefix_blocks(
+                last.scope,
+                last.prefix_seed,
+                last.shared_prefix_seed,
+                last.shared_prefix_tokens,
+                last.total_blocks,
+            );
         }
     }
 
-    /// Energy break-even gate for predictive prefetch (`Arms C, E, F`):
-    /// `p_resume * avoided_stall_joules >= (1.0 - p_resume) * dma_joules`
-    /// where `dma_joules` includes direct DMA transfer energy (`1.5 nJ/B` PCIe/P2P, `2.2 nJ/B` NVMe)
-    /// plus displacement risk under tight pool occupancy.
     fn passes_energy_break_even_gate(
         &self,
         meta: &BlockMeta,
@@ -2678,12 +3663,7 @@ impl<'a> Simulator<'a> {
         let stall_dur_s =
             self.transfer_duration_ns(meta.tier, StorageTier::PrimaryGpu, 1, meta.bytes) as f64
                 / 1e9;
-        let avoided_stall_j = 180.0 * stall_dur_s
-            + if meta.is_gdn_anchor {
-                340.0 * (self.hw.block_tokens as f64 / self.hw.gdn_replay_tok_s)
-            } else {
-                0.0
-            };
+        let avoided_stall_j = self.hw.stall_power_w * stall_dur_s;
 
         p_resume * avoided_stall_j >= (1.0 - p_resume) * effective_dma_j
     }
@@ -2694,15 +3674,22 @@ impl<'a> Simulator<'a> {
         if full_prefix_blocks == 0 {
             return;
         }
-        // Stage up to 64 cold/warm prefix blocks into RAM / Peer while foreground executes.
-        let descriptors = self.keys_for_range(&req, 0, full_prefix_blocks, full_prefix_blocks);
+        let descriptors = self.keys_for_params(PrefixKeySpec {
+            scope: req.scope,
+            prefix_seed: req.prefix_seed,
+            shared_prefix_seed: req.shared_prefix_seed,
+            shared_prefix_tokens: req.shared_prefix_tokens,
+            full_prefix_blocks,
+            total_blocks: full_prefix_blocks,
+            branch_id: req.branch_id,
+        });
         let mut budget = 64usize;
-        for (_idx, key, _is_anchor, _) in descriptors {
+        for desc in descriptors {
             if budget == 0 {
                 break;
             }
-            let Some(meta) = self.blocks.get(&key).cloned() else {
-                continue;
+            let Some(meta) = self.blocks.get(&desc.key).cloned() else {
+                break;
             };
             match meta.tier {
                 StorageTier::LocalNvme => {
@@ -2710,7 +3697,7 @@ impl<'a> Simulator<'a> {
                         break;
                     }
                     if self.passes_energy_break_even_gate(&meta, StorageTier::HostRam, 0.90)
-                        && self.promote_to_ram_background(key, &meta)
+                        && self.promote_to_ram_background(desc.key, &meta)
                     {
                         budget -= 1;
                     }
@@ -2722,11 +3709,12 @@ impl<'a> Simulator<'a> {
                         break;
                     }
                     if self.passes_energy_break_even_gate(&meta, StorageTier::PeerGpu, 0.90)
-                        && self.promote_to_peer_background(key, &meta)
+                        && self.promote_to_peer_background(desc.key, &meta)
                     {
                         budget -= 1;
                     }
                 }
+                StorageTier::Dropped => break,
                 _ => {}
             }
         }
@@ -2736,6 +3724,8 @@ impl<'a> Simulator<'a> {
         &mut self,
         scope: TenantCacheScope,
         prefix_seed: u64,
+        shared_prefix_seed: Option<u64>,
+        shared_prefix_tokens: usize,
         full_blocks: usize,
     ) {
         let p_resume = if matches!(
@@ -2747,15 +3737,21 @@ impl<'a> Simulator<'a> {
             self.causal_precision_ewma
         };
 
-        // Bound speculative promotion to non-saturated bandwidth and at most 64 blocks per burst
-        // so speculative traffic does not evict hot active data or starve foreground work.
+        let descriptors = self.keys_for_params(PrefixKeySpec {
+            scope,
+            prefix_seed,
+            shared_prefix_seed,
+            shared_prefix_tokens,
+            full_prefix_blocks: full_blocks,
+            total_blocks: full_blocks,
+            branch_id: 0,
+        });
         let mut promoted = 0usize;
-        for b in (0..full_blocks).rev() {
+        for desc in descriptors.into_iter().rev() {
             if promoted >= 64 {
                 break;
             }
-            let key = self.make_block_key(scope, prefix_seed, b, 0);
-            let Some(meta) = self.blocks.get(&key).cloned() else {
+            let Some(meta) = self.blocks.get(&desc.key).cloned() else {
                 continue;
             };
             match meta.tier {
@@ -2764,7 +3760,7 @@ impl<'a> Simulator<'a> {
                         break;
                     }
                     if self.passes_energy_break_even_gate(&meta, StorageTier::HostRam, p_resume)
-                        && self.promote_to_ram_background(key, &meta)
+                        && self.promote_to_ram_background(desc.key, &meta)
                     {
                         promoted += 1;
                     }
@@ -2772,7 +3768,7 @@ impl<'a> Simulator<'a> {
                 StorageTier::HostRam => {
                     if self.policy.peer_tier_enabled && self.hw.has_peer_tier() {
                         if self.passes_energy_break_even_gate(&meta, StorageTier::PeerGpu, p_resume)
-                            && self.promote_to_peer_background(key, &meta)
+                            && self.promote_to_peer_background(desc.key, &meta)
                         {
                             promoted += 1;
                         }
@@ -2782,7 +3778,7 @@ impl<'a> Simulator<'a> {
                             StorageTier::PrimaryGpu,
                             p_resume,
                         )
-                        && self.promote_to_gpu_background(key, &meta)
+                        && self.promote_to_gpu_background(desc.key, &meta)
                     {
                         promoted += 1;
                     }
@@ -2794,7 +3790,7 @@ impl<'a> Simulator<'a> {
                             StorageTier::PrimaryGpu,
                             p_resume,
                         )
-                        && self.promote_to_gpu_background(key, &meta) =>
+                        && self.promote_to_gpu_background(desc.key, &meta) =>
                 {
                     promoted += 1;
                 }
@@ -2955,8 +3951,6 @@ impl<'a> Simulator<'a> {
                 ttft_slo_ms,
                 max_cold_deferral_ms,
             } => {
-                // Strict starvation bound: if any queued request has waited >= `max_cold_deferral_ms`
-                // (or near it), dispatch the oldest starved request immediately.
                 for (pos, &qid) in self.ready_queue.iter().enumerate() {
                     let r = &self.trace.requests[qid];
                     let wait_ms = (self.now_ns.saturating_sub(r.arrival_ns)) as f64 / 1e6;
@@ -2965,8 +3959,6 @@ impl<'a> Simulator<'a> {
                     }
                 }
 
-                // Otherwise prefer warm/hot requests that can satisfy `ttft_slo_ms` over cold NVMe
-                // restores, breaking ties by remaining SLO slack and arrival time.
                 let mut best_pos = 0usize;
                 let mut best_key = (u8::MAX, i64::MAX, u64::MAX);
                 for (pos, &qid) in self.ready_queue.iter().enumerate() {
@@ -2976,7 +3968,7 @@ impl<'a> Simulator<'a> {
                     let est_compute_ms = (r.new_tokens as f64 / self.hw.prefill_tok_s) * 1000.0
                         + self.hw.decode_step_ms;
                     let est_total_ms = wait_ms + est_restore_ms + est_compute_ms;
-                    let req_slo = r.ttft_slo_ms.min(ttft_slo_ms.max(r.ttft_slo_ms));
+                    let req_slo = r.ttft_slo_ms.min(ttft_slo_ms);
                     let tier_bucket = if est_restore_ms < 25.0 && est_total_ms <= req_slo {
                         0
                     } else if est_restore_ms < 120.0 && est_total_ms <= req_slo * 1.25 {
@@ -2996,22 +3988,64 @@ impl<'a> Simulator<'a> {
         }
     }
 
+    /// Strict Longest Common Prefix (`LCP`) in warm/hot tiers (`PrimaryGpu`, `PeerGpu`, `HostRam`),
+    /// breaking immediately at the first missing block so interior blocks are never counted.
     fn cached_prefix_match_blocks(&self, req: &SimRequest) -> usize {
         let full_prefix = req.prefix_tokens / self.hw.block_tokens;
         if full_prefix == 0 {
             return 0;
         }
-        let descriptors = self.keys_for_range(req, 0, full_prefix, full_prefix);
+        if self.policy.monolithic_prefix_store {
+            let eff_scope = self.effective_scope(req.scope);
+            let max_pos = req.prefix_tokens.min(req.total_tokens().saturating_sub(1));
+            let idle_match = self
+                .idle_slots
+                .iter()
+                .filter(|s| {
+                    s.effective_scope == eff_scope
+                        && s.prefix_seed == req.prefix_seed
+                        && s.branch_id == req.branch_id
+                })
+                .map(|s| s.tokens_held.min(max_pos))
+                .max()
+                .unwrap_or(0);
+            let snap_match = self
+                .monolithic_snapshots
+                .iter()
+                .filter(|s| {
+                    s.scope == eff_scope
+                        && ((s.prefix_seed == req.prefix_seed && s.branch_id == req.branch_id)
+                            || (req.shared_prefix_seed == Some(s.prefix_seed)
+                                && s.token_pos <= req.shared_prefix_tokens))
+                        && s.token_pos <= max_pos
+                })
+                .map(|s| s.token_pos)
+                .max()
+                .unwrap_or(0);
+            return idle_match.max(snap_match) / self.hw.block_tokens;
+        }
+
+        let descriptors = self.keys_for_params(PrefixKeySpec {
+            scope: req.scope,
+            prefix_seed: req.prefix_seed,
+            shared_prefix_seed: req.shared_prefix_seed,
+            shared_prefix_tokens: req.shared_prefix_tokens,
+            full_prefix_blocks: full_prefix,
+            total_blocks: full_prefix,
+            branch_id: req.branch_id,
+        });
         let mut matched = 0usize;
-        for (_, key, _, _) in descriptors {
-            if self.blocks.get(&key).is_some_and(|m| {
+        for desc in descriptors {
+            let hit = self.blocks.get(&desc.key).is_some_and(|m| {
                 matches!(
                     m.tier,
                     StorageTier::PrimaryGpu | StorageTier::PeerGpu | StorageTier::HostRam
                 )
-            }) {
-                matched += 1;
+            });
+            if !hit {
+                break;
             }
+            matched += 1;
         }
         matched
     }
@@ -3021,92 +4055,387 @@ impl<'a> Simulator<'a> {
         if full_prefix == 0 {
             return 0.0;
         }
-        let descriptors = self.keys_for_range(req, 0, full_prefix, full_prefix);
+        let descriptors = self.keys_for_params(PrefixKeySpec {
+            scope: req.scope,
+            prefix_seed: req.prefix_seed,
+            shared_prefix_seed: req.shared_prefix_seed,
+            shared_prefix_tokens: req.shared_prefix_tokens,
+            full_prefix_blocks: full_prefix,
+            total_blocks: full_prefix,
+            branch_id: req.branch_id,
+        });
         let mut nvme_blocks = 0usize;
         let mut ram_blocks = 0usize;
         let mut peer_blocks = 0usize;
-        for (_, key, _, _) in descriptors {
-            match self.blocks.get(&key).map(|m| m.tier) {
+        let mut hit_gap = false;
+        for desc in descriptors {
+            if hit_gap {
+                nvme_blocks += 1;
+                continue;
+            }
+            match self.blocks.get(&desc.key).map(|m| m.tier) {
                 Some(StorageTier::PrimaryGpu) => {}
                 Some(StorageTier::PeerGpu) => peer_blocks += 1,
                 Some(StorageTier::HostRam) => ram_blocks += 1,
                 Some(StorageTier::LocalNvme) => nvme_blocks += 1,
-                Some(StorageTier::Dropped) | None => nvme_blocks += 1,
+                Some(StorageTier::Dropped) | None => {
+                    hit_gap = true;
+                    nvme_blocks += 1;
+                }
             }
         }
         (peer_blocks as f64 * 0.13) + (ram_blocks as f64 * 0.18) + (nvme_blocks as f64 * 0.70)
     }
 
-    fn try_dispatch_next(&mut self) {
-        self.prune_cancelled_queue_entries();
-        let Some(pos) = self.pick_next_request_pos() else {
-            return;
-        };
-        let req_id = self.ready_queue.remove(pos).expect("valid queue index");
-        self.execute_request(req_id);
+    fn record_gpu_active_interval(&mut self, start_ns: u64, end_ns: u64) {
+        if start_ns > self.last_gpu_active_end_ns {
+            let gap_ns = start_ns - self.last_gpu_active_end_ns;
+            let lag_ns = (self.hw.downclock_lag_s * 1e9) as u64;
+            let tail_ns = gap_ns.min(lag_ns);
+            let settled_ns = gap_ns.saturating_sub(lag_ns);
+            self.idle_tail_joules += self.hw.downclock_tail_power_w * (tail_ns as f64 / 1e9);
+            self.loaded_idle_joules += self.hw.idle_power_w * (settled_ns as f64 / 1e9);
+        }
+        self.last_gpu_active_end_ns = self.last_gpu_active_end_ns.max(end_ns);
     }
 
-    fn execute_request(&mut self, req_id: usize) {
-        let req = self.trace.requests[req_id].clone();
-        self.running_req_id = Some(req_id);
-        self.active_hint_for_session.remove(&req.session_id);
+    fn release_idle_slot(&mut self, slot: IdleSlot) {
+        self.cell_pool_used_cells = self.cell_pool_used_cells.saturating_sub(slot.cells_leased);
+        for key in slot.pinned_keys {
+            if let Some(m) = self.blocks.get_mut(&key) {
+                m.active_pins = m.active_pins.saturating_sub(1);
+                m.last_access_ns = self.now_ns;
+            }
+        }
+    }
 
-        let queue_wait_ms = (self.now_ns.saturating_sub(req.arrival_ns)) as f64 / 1e6;
+    fn evict_one_idle_slot_lru(&mut self) -> bool {
+        if self.idle_slots.is_empty() {
+            return false;
+        }
+        let victim_idx = self
+            .idle_slots
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| s.last_used_ns)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let slot = self.idle_slots.swap_remove(victim_idx);
+        self.release_idle_slot(slot);
+        true
+    }
+
+    /// Implements `Pool::take` for `monolithic_prefix_store`: reuses the retained idle slot
+    /// (preferring an exact `(scope, prefix_seed, branch_id)` match) and resizes it without
+    /// charging a deferred allocation failure unless active + idle cells genuinely overflow `cap`.
+    fn try_lease_cells_for_admission(&mut self, req: &SimRequest) -> Option<(usize, usize)> {
+        let cap = self.effective_cell_pool_cap();
+        let initial = self.hw.initial_session_cells.min(cap);
+        let needed = req.total_tokens().min(cap).max(initial);
+        let target = grow_target(initial, needed, cap);
+
+        if self.policy.monolithic_prefix_store && !self.idle_slots.is_empty() {
+            let eff_scope = self.effective_scope(req.scope);
+            let match_pos = self.idle_slots.iter().position(|s| {
+                s.effective_scope == eff_scope
+                    && s.prefix_seed == req.prefix_seed
+                    && s.branch_id == req.branch_id
+            });
+            let pop_pos = match_pos.unwrap_or(0);
+            let idle_cells = self.idle_slots[pop_pos].cells_leased;
+            if self.cell_pool_free() + idle_cells >= needed {
+                let reused = self.idle_slots.swap_remove(pop_pos);
+                let idle_match_pos = if match_pos.is_some() {
+                    reused.tokens_held.min(req.prefix_tokens)
+                } else {
+                    0
+                };
+                self.release_idle_slot(reused);
+                let lease = if self.cell_pool_free() >= target {
+                    target
+                } else {
+                    needed
+                };
+                self.cell_pool_used_cells += lease;
+                return Some((lease, idle_match_pos));
+            }
+            self.deferred_alloc_failures += 1;
+            return None;
+        }
+
+        if self.cell_pool_free() >= target {
+            self.cell_pool_used_cells += target;
+            return Some((target, 0));
+        }
+        if !self.idle_slots.is_empty() {
+            while self.cell_pool_free() < target && self.evict_one_idle_slot_lru() {}
+            if self.cell_pool_free() >= target {
+                self.cell_pool_used_cells += target;
+                return Some((target, 0));
+            }
+        }
+        if self.cell_pool_free() >= needed {
+            self.cell_pool_used_cells += needed;
+            return Some((needed, 0));
+        }
+        self.deferred_alloc_failures += 1;
+        None
+    }
+
+    fn evict_one_whole_slot_ram_gdn(&mut self) -> bool {
+        let Some(victim_key) = self.whole_slot_ram_gdn.keys().min().copied() else {
+            return false;
+        };
+        if let Some((_, gdn_b)) = self.whole_slot_ram_gdn.remove(&victim_key) {
+            self.whole_slot_ram_gdn_bytes = self.whole_slot_ram_gdn_bytes.saturating_sub(gdn_b);
+            return true;
+        }
+        false
+    }
+
+    fn try_resume_waiting_growth_slots(&mut self) {
+        let cap = self.effective_cell_pool_cap();
+        loop {
+            let mut idx = 0usize;
+            while idx < self.active_slots.len() {
+                if self.active_slots[idx].phase != SlotPhase::WaitingGrowth {
+                    idx += 1;
+                    continue;
+                }
+                let leased = self.active_slots[idx].cells_leased;
+                let needed = (self.active_slots[idx].prompt_tokens
+                    + self.active_slots[idx].decode_tokens_total)
+                    .min(cap);
+                let min_extra = needed.saturating_sub(leased);
+                if self.cell_pool_free() >= min_extra {
+                    let target = grow_target(leased, needed, cap);
+                    let extra = target.saturating_sub(leased);
+                    let alloc = if self.cell_pool_free() >= extra {
+                        extra
+                    } else {
+                        min_extra
+                    };
+                    self.cell_pool_used_cells += alloc;
+                    self.active_slots[idx].cells_leased += alloc;
+                    self.active_slots[idx].phase = SlotPhase::Decoding;
+                }
+                idx += 1;
+            }
+
+            let has_progress = self
+                .active_slots
+                .iter()
+                .any(|s| matches!(s.phase, SlotPhase::Prefilling | SlotPhase::Decoding));
+            if has_progress {
+                break;
+            }
+            let Some(pos) = self
+                .active_slots
+                .iter()
+                .position(|s| s.phase == SlotPhase::WaitingGrowth)
+            else {
+                break;
+            };
+
+            // Deadlock breaker: clamp the oldest waiting slot to its leased cells; if zero decode
+            // steps fit, complete it immediately and loop so remaining waiting slots can resume.
+            let leased = self.active_slots[pos].cells_leased;
+            let prompt = self.active_slots[pos].prompt_tokens;
+            let avail_decode = leased.saturating_sub(prompt);
+            self.active_slots[pos].remaining_decode_steps = self.active_slots[pos]
+                .remaining_decode_steps
+                .min(avail_decode);
+            if self.active_slots[pos].remaining_decode_steps == 0 {
+                let finished = self.active_slots.swap_remove(pos);
+                self.complete_finished_slot(finished);
+                continue;
+            }
+            self.active_slots[pos].phase = SlotPhase::Decoding;
+            break;
+        }
+    }
+
+    fn dispatch_gpu_work(&mut self) {
+        if self.gpu_compute_busy_until_ns > self.now_ns {
+            return;
+        }
+        self.prune_cancelled_queue_entries();
+        self.try_resume_waiting_growth_slots();
+
+        if self.active_slots.len() < self.hw.max_seqs
+            && let Some(pos) = self.pick_next_request_pos()
+        {
+            let req_id = self.ready_queue[pos];
+            let req = self.trace.requests[req_id].clone();
+
+            let slot_ok = if !self.policy.session_parking_enabled
+                && !self.policy.whole_slot_idle_ram_park
+                && self.active_slots.len() + self.idle_slots.len() >= self.hw.max_seqs
+            {
+                if !self.idle_slots.is_empty() {
+                    self.evict_one_idle_slot_lru()
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+
+            if slot_ok
+                && let Some((leased_cells, idle_match_pos)) =
+                    self.try_lease_cells_for_admission(&req)
+            {
+                self.ready_queue.remove(pos);
+                self.execute_prefill_and_first_token(req_id, leased_cells, idle_match_pos);
+                return;
+            }
+        }
+
+        if !self.decode_tick_scheduled
+            && self
+                .active_slots
+                .iter()
+                .any(|s| s.phase == SlotPhase::Decoding)
+        {
+            self.launch_batched_decode_window();
+        }
+    }
+
+    fn classify_monolithic_prefix(
+        &mut self,
+        req: &SimRequest,
+        eff_scope: TenantCacheScope,
+        idle_match_pos: usize,
+    ) -> PrefixClassification {
         let full_prefix_blocks = req.prefix_tokens / self.hw.block_tokens;
-        let total_tokens = req.total_tokens();
-        let total_blocks = total_tokens.div_ceil(self.hw.block_tokens);
+        let max_pos = req.prefix_tokens.min(req.total_tokens().saturating_sub(1));
+        let bounded_idle = idle_match_pos.min(max_pos);
 
-        let prefix_desc = self.keys_for_range(&req, 0, full_prefix_blocks, full_prefix_blocks);
-        let new_desc =
-            self.keys_for_range(&req, full_prefix_blocks, total_blocks, full_prefix_blocks);
+        let snap_idx_opt = self
+            .monolithic_snapshots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.scope == eff_scope
+                    && ((s.prefix_seed == req.prefix_seed && s.branch_id == req.branch_id)
+                        || (req.shared_prefix_seed == Some(s.prefix_seed)
+                            && s.token_pos <= req.shared_prefix_tokens))
+                    && s.token_pos <= max_pos
+            })
+            .max_by_key(|(_, s)| s.token_pos)
+            .map(|(i, _)| i);
 
-        // Classify prefix blocks and check cross-tenant isolation.
+        let snap_match_pos = snap_idx_opt
+            .map(|i| self.monolithic_snapshots[i].token_pos)
+            .unwrap_or(0);
+        let matched_tokens = bounded_idle.max(snap_match_pos).min(req.prefix_tokens);
+        let matched_blocks = (matched_tokens / self.hw.block_tokens).min(full_prefix_blocks);
+        self.total_prefix_blocks_requested += full_prefix_blocks as u64;
+
+        let mut ram_runs = Vec::new();
+        let mut missing_from_gpu = 0usize;
+        if bounded_idle >= snap_match_pos && bounded_idle > 0 {
+            self.gpu_hits += matched_blocks as u64;
+        } else if let Some(si) = snap_idx_opt {
+            self.monolithic_snapshots[si].last_access_ns = self.now_ns;
+            let snap_bytes = self.monolithic_snapshots[si].bytes;
+            self.ram_hits += matched_blocks as u64;
+            missing_from_gpu += matched_blocks;
+            ram_runs.push((matched_blocks.max(1), snap_bytes));
+        }
+        missing_from_gpu += full_prefix_blocks.saturating_sub(matched_blocks);
+        let prefix_miss_tokens = req.prefix_tokens.saturating_sub(matched_tokens);
+        PrefixClassification {
+            lcp_kv_blocks: matched_blocks,
+            missing_from_gpu,
+            gap_tokens: 0,
+            prefix_miss_tokens,
+            peer_runs: Vec::new(),
+            ram_runs,
+            nvme_runs: Vec::new(),
+            anchor_tier: None,
+        }
+    }
+
+    fn classify_block_dedup_prefix(
+        &mut self,
+        req: &SimRequest,
+        all_descs: &[BlockDesc],
+        eff_scope: TenantCacheScope,
+        block_bytes: u64,
+    ) -> PrefixClassification {
+        let full_prefix_blocks = req.prefix_tokens / self.hw.block_tokens;
+        let max_anchor_pos = req.prefix_tokens.min(req.total_tokens().saturating_sub(1));
         let mut peer_runs: Vec<(usize, u64)> = Vec::new();
         let mut ram_runs: Vec<(usize, u64)> = Vec::new();
         let mut nvme_runs: Vec<(usize, u64)> = Vec::new();
-        let mut dropped_blocks = 0usize;
-        let mut missing_from_gpu = 0usize;
-        let mut gdn_replay_tokens = 0usize;
-
         let mut last_tier: Option<StorageTier> = None;
         let mut last_idx: Option<usize> = None;
+        let mut hit_gap = false;
+        let mut lcp_kv_blocks = 0usize;
+        let mut missing_from_gpu = 0usize;
+        let mut deepest_anchor_pos = 0usize;
+        let mut deepest_anchor_tier: Option<StorageTier> = None;
 
-        for (idx, key, is_gdn_anchor, _) in &prefix_desc {
+        for desc in all_descs.iter().take(full_prefix_blocks) {
             self.total_prefix_blocks_requested += 1;
-
-            // Cross-tenant aliasing check.
-            let owners = self
-                .content_owner_scope
-                .entry(key.content_digest)
-                .or_default();
-            if !self.policy.tenant_isolation_enforced && owners.iter().any(|&s| s != req.scope) {
-                self.cross_tenant_hits += 1;
+            if hit_gap {
+                missing_from_gpu += 1;
+                continue;
             }
-            owners.insert(req.scope);
-
-            let meta_opt = self.blocks.get(key).cloned();
+            let meta_opt = self.blocks.get(&desc.key).cloned();
             let tier = meta_opt.as_ref().map_or(StorageTier::Dropped, |m| m.tier);
-            let bytes = self
-                .hw
-                .resident_bytes(*is_gdn_anchor, self.policy.kv_footprint_scale);
+            if tier == StorageTier::Dropped {
+                hit_gap = true;
+                missing_from_gpu += 1;
+                last_tier = None;
+                last_idx = None;
+                continue;
+            }
 
-            if let Some(m) = &meta_opt
-                && let Some(tag) = m.prefetched_tag
-                && !tag.accounted
-            {
-                self.prefetch_hits += 1;
-                if let Some(mut_m) = self.blocks.get_mut(key)
-                    && let Some(t) = mut_m.prefetched_tag.as_mut()
-                {
-                    t.accounted = true;
+            lcp_kv_blocks += 1;
+            if let Some(m) = &meta_opt {
+                if m.raw_scope != req.scope && !self.policy.tenant_isolation_enforced {
+                    self.cross_tenant_hits += 1;
                 }
-                if matches!(
-                    self.policy.prefetch,
-                    PrefetchPolicy::CausalPlusAgentHints { .. }
-                ) {
-                    self.hint_precision_ewma = 0.90 * self.hint_precision_ewma + 0.10;
-                } else {
-                    self.causal_precision_ewma = 0.90 * self.causal_precision_ewma + 0.10;
+                if m.last_access_ns < self.now_ns || desc.block_idx < full_prefix_blocks {
+                    self.dedup_blocks_reused += 1;
+                }
+                if let Some(tag) = m.prefetched_tag
+                    && !tag.accounted
+                {
+                    self.prefetch_hits += 1;
+                    if let Some(mut_m) = self.blocks.get_mut(&desc.key)
+                        && let Some(t) = mut_m.prefetched_tag.as_mut()
+                    {
+                        t.accounted = true;
+                    }
+                    if matches!(
+                        self.policy.prefetch,
+                        PrefetchPolicy::CausalPlusAgentHints { .. }
+                    ) {
+                        self.hint_precision_ewma = 0.90 * self.hint_precision_ewma + 0.10;
+                    } else {
+                        self.causal_precision_ewma = 0.90 * self.causal_precision_ewma + 0.10;
+                    }
+                }
+            }
+
+            let block_end_pos = (desc.block_idx + 1) * self.hw.block_tokens;
+            if block_end_pos <= max_anchor_pos {
+                let ak = AnchorKey {
+                    scope: eff_scope,
+                    block_digest: desc.key.content_digest,
+                    token_pos: block_end_pos,
+                };
+                if let Some(a) = self.anchors.get_mut(&ak)
+                    && a.tier != StorageTier::Dropped
+                {
+                    a.last_access_ns = self.now_ns;
+                    if a.token_pos >= deepest_anchor_pos {
+                        deepest_anchor_pos = a.token_pos;
+                        deepest_anchor_tier = Some(a.tier);
+                    }
                 }
             }
 
@@ -3124,8 +4453,8 @@ impl<'a> Simulator<'a> {
                         &mut last_tier,
                         &mut last_idx,
                         tier,
-                        *idx,
-                        bytes,
+                        desc.block_idx,
+                        block_bytes,
                     );
                 }
                 StorageTier::HostRam => {
@@ -3136,8 +4465,8 @@ impl<'a> Simulator<'a> {
                         &mut last_tier,
                         &mut last_idx,
                         tier,
-                        *idx,
-                        bytes,
+                        desc.block_idx,
+                        block_bytes,
                     );
                 }
                 StorageTier::LocalNvme => {
@@ -3148,51 +4477,207 @@ impl<'a> Simulator<'a> {
                         &mut last_tier,
                         &mut last_idx,
                         tier,
-                        *idx,
-                        bytes,
+                        desc.block_idx,
+                        block_bytes,
                     );
                 }
-                StorageTier::Dropped => {
-                    missing_from_gpu += 1;
-                    dropped_blocks += 1;
-                    last_tier = None;
-                    last_idx = None;
-                }
+                StorageTier::Dropped => {}
             }
         }
-        self.recall_fault_blocks += missing_from_gpu as u64;
 
-        // Check recurrent GDN checkpoint & interior block dependency-chain survival!
-        // Moving a block to Peer/RAM/NVMe preserves its exact KV+state bytes without GDN replay;
-        // ANY Dropped block (interior, anchor, or suffix) forces forward replay across
-        // `[surviving_ckpt_block ..= idx]` from the nearest surviving upstream anchor.
-        if full_prefix_blocks > 0 && dropped_blocks > 0 {
-            let mut replayed = vec![false; full_prefix_blocks];
-            let mut nearest_surviving_ckpt = 0usize;
-            for (idx, key, is_anchor, _) in &prefix_desc {
-                let tier = self
-                    .blocks
-                    .get(key)
-                    .map_or(StorageTier::Dropped, |m| m.tier);
-                if *is_anchor && tier != StorageTier::Dropped {
-                    nearest_surviving_ckpt = *idx;
-                }
-                if tier == StorageTier::Dropped {
-                    for slot in &mut replayed[nearest_surviving_ckpt..=*idx] {
-                        *slot = true;
+        let lcp_kv_tokens = lcp_kv_blocks * self.hw.block_tokens;
+        if self.policy.whole_slot_idle_ram_park
+            && lcp_kv_blocks > 0
+            && let Some(&(parked_pos, _)) =
+                self.whole_slot_ram_gdn.get(&(eff_scope, req.prefix_seed))
+        {
+            let bounded_pos = parked_pos.min(lcp_kv_tokens);
+            if bounded_pos > deepest_anchor_pos {
+                deepest_anchor_pos = bounded_pos;
+                deepest_anchor_tier = Some(StorageTier::HostRam);
+            }
+        }
+
+        let gap_tokens = lcp_kv_tokens.saturating_sub(deepest_anchor_pos);
+        let prefix_miss_tokens = req.prefix_tokens.saturating_sub(lcp_kv_tokens);
+        let anchor_tier = (deepest_anchor_pos > 0)
+            .then_some(deepest_anchor_tier)
+            .flatten();
+        PrefixClassification {
+            lcp_kv_blocks,
+            missing_from_gpu,
+            gap_tokens,
+            prefix_miss_tokens,
+            peer_runs,
+            ram_runs,
+            nvme_runs,
+            anchor_tier,
+        }
+    }
+
+    fn materialize_gpu_blocks(
+        &mut self,
+        req: &SimRequest,
+        eff_scope: TenantCacheScope,
+        all_descs: &[BlockDesc],
+        lcp_kv_blocks: usize,
+        block_bytes: u64,
+    ) -> MaterializedSlotBlocks {
+        let total_tokens = req.total_tokens();
+        let full_prefix_blocks = req.prefix_tokens / self.hw.block_tokens;
+        let mut pinned = Vec::with_capacity(all_descs.len());
+        let mut unpin_cursor = 0usize;
+        let mut slot_keys = Vec::with_capacity(all_descs.len());
+        let mut shared_root_key = None;
+        let mut fork_key = None;
+        let mut pre_think_key = None;
+        let mut post_decode_key = None;
+
+        let shared_blocks = if req.shared_prefix_seed.is_some() {
+            (req.shared_prefix_tokens / self.hw.block_tokens).min(all_descs.len())
+        } else {
+            0
+        };
+        let full_end_blocks = (total_tokens / self.hw.block_tokens).min(all_descs.len());
+
+        for desc in all_descs {
+            let key = desc.key;
+            let idx = desc.block_idx;
+            let newly_generated = desc.is_newly_generated || idx >= lcp_kv_blocks;
+            slot_keys.push((idx, key, newly_generated));
+            if shared_blocks > 0 && idx + 1 == shared_blocks {
+                shared_root_key = Some(((idx + 1) * self.hw.block_tokens, key));
+            }
+            if (req.expected_sharers > 1 || req.branch_id > 0)
+                && full_prefix_blocks > 0
+                && idx + 1 == full_prefix_blocks
+            {
+                fork_key = Some(((idx + 1) * self.hw.block_tokens, key));
+            } else if full_prefix_blocks > 0 && idx + 1 == full_prefix_blocks {
+                pre_think_key = Some(((idx + 1) * self.hw.block_tokens, key));
+            }
+            if full_end_blocks > 0 && idx + 1 == full_end_blocks {
+                post_decode_key = Some(((idx + 1) * self.hw.block_tokens, key));
+            }
+
+            if newly_generated && let Some(old_bytes) = self.blocks.get(&key).map(|m| m.bytes) {
+                self.clear_shadow_copies(&key, old_bytes);
+            }
+
+            if !self.gpu_blocks.contains(&key) {
+                while !self.evict_tier_for_bytes(StorageTier::PrimaryGpu, block_bytes) {
+                    while unpin_cursor < pinned.len() {
+                        let old_key = pinned[unpin_cursor];
+                        unpin_cursor += 1;
+                        if let Some(m) = self.blocks.get_mut(&old_key)
+                            && m.active_pins > 0
+                        {
+                            m.active_pins -= 1;
+                            break;
+                        }
+                    }
+                    if unpin_cursor >= pinned.len() {
+                        break;
                     }
                 }
+                if self.gpu_used_bytes + block_bytes <= self.hw.primary_pool_bytes {
+                    self.insert_into_tier_accounting(key, StorageTier::PrimaryGpu, block_bytes);
+                }
             }
-            let covered_blocks = replayed.into_iter().filter(|&r| r).count();
-            gdn_replay_tokens = covered_blocks * self.hw.block_tokens;
-        }
 
-        // Compute per-layer transfer durations across peer, RAM, and NVMe runs.
+            let tier_now = self.fastest_resident_tier(&key);
+            let in_gpu = self.gpu_blocks.contains(&key);
+            if let Some(m) = self.blocks.get_mut(&key) {
+                if in_gpu {
+                    m.bytes = block_bytes;
+                    m.active_pins += 1;
+                    if newly_generated {
+                        m.dirty = true;
+                        m.dirty_version += 1;
+                    }
+                }
+                m.tier = tier_now;
+                m.last_access_ns = self.now_ns;
+                m.known_sharers = m.known_sharers.max(req.expected_sharers);
+                m.multi_turn_active = req.multi_turn_active;
+                m.superseded = false;
+            } else {
+                self.blocks.insert(
+                    key,
+                    BlockMeta {
+                        scope: eff_scope,
+                        raw_scope: req.scope,
+                        prefix_seed: req.prefix_seed,
+                        block_idx: idx,
+                        bytes: block_bytes,
+                        tier: tier_now,
+                        clean_in_peer: false,
+                        clean_in_ram: false,
+                        clean_in_nvme: false,
+                        dirty: newly_generated,
+                        dirty_version: 1,
+                        last_access_ns: self.now_ns,
+                        active_pins: usize::from(in_gpu),
+                        known_sharers: req.expected_sharers.max(1),
+                        multi_turn_active: req.multi_turn_active,
+                        superseded: false,
+                        hint_retained_until_ns: 0,
+                        pending_deadline_ns: None,
+                        prefetched_tag: None,
+                    },
+                );
+            }
+            if in_gpu {
+                pinned.push(key);
+            }
+        }
+        MaterializedSlotBlocks {
+            pinned,
+            slot_keys,
+            shared_root_key,
+            fork_key,
+            pre_think_key,
+            post_decode_key,
+        }
+    }
+
+    fn execute_prefill_and_first_token(
+        &mut self,
+        req_id: usize,
+        leased_cells: usize,
+        idle_match_pos: usize,
+    ) {
+        let req = self.trace.requests[req_id].clone();
+        self.active_hint_for_session.remove(&req.session_id);
+
+        let queue_wait_ms = (self.now_ns.saturating_sub(req.arrival_ns)) as f64 / 1e6;
+        let total_tokens = req.total_tokens();
+        let all_descs = self.keys_for_request(&req);
+        let eff_scope = self.effective_scope(req.scope);
+        let block_bytes = self.hw.kv_block_bytes(self.policy.kv_footprint_scale);
+
+        let cls = if self.policy.monolithic_prefix_store {
+            self.classify_monolithic_prefix(&req, eff_scope, idle_match_pos)
+        } else {
+            self.classify_block_dedup_prefix(&req, &all_descs, eff_scope, block_bytes)
+        };
+        let lcp_kv_blocks = cls.lcp_kv_blocks;
+        let gap_tokens = cls.gap_tokens;
+        let prefix_miss_tokens = cls.prefix_miss_tokens;
+        let peer_runs = cls.peer_runs;
+        let ram_runs = cls.ram_runs;
+        let nvme_runs = cls.nvme_runs;
+        let anchor_transfer_tier = cls.anchor_tier;
+        self.recall_fault_blocks += cls.missing_from_gpu as u64;
+
         let mut per_layer_ns = vec![0u64; self.hw.attn_layers];
         let mut total_peer_bytes = 0u64;
         let mut total_pcie_bytes = 0u64;
         let mut total_nvme_read_bytes = 0u64;
         let mut total_nvme_ops = 0u64;
+        let mut peer_xfer_ns = 0u64;
+        let mut pcie_xfer_ns = 0u64;
+        let mut nvme_xfer_ns = 0u64;
 
         for (run_blocks, run_bytes) in &peer_runs {
             total_peer_bytes += *run_bytes;
@@ -3202,6 +4687,7 @@ impl<'a> Simulator<'a> {
                 *run_blocks,
                 *run_bytes,
             );
+            peer_xfer_ns += pl * self.hw.attn_layers as u64;
             for slot in &mut per_layer_ns {
                 *slot += pl;
             }
@@ -3214,6 +4700,7 @@ impl<'a> Simulator<'a> {
                 *run_blocks,
                 *run_bytes,
             );
+            pcie_xfer_ns += pl * self.hw.attn_layers as u64;
             for slot in &mut per_layer_ns {
                 *slot += pl;
             }
@@ -3234,17 +4721,64 @@ impl<'a> Simulator<'a> {
                 *run_blocks,
                 *run_bytes,
             );
+            nvme_xfer_ns += pl_nvme * self.hw.attn_layers as u64;
+            pcie_xfer_ns += pl_pcie * self.hw.attn_layers as u64;
             for slot in &mut per_layer_ns {
                 *slot += pl_nvme + pl_pcie;
             }
         }
 
-        let total_transfer_ns: u64 = per_layer_ns.iter().sum();
-        let link_delay_ns = self
-            .nvme_busy_until_ns
-            .max(self.pcie_busy_until_ns)
-            .max(self.peer_p2p_busy_until_ns)
-            .saturating_sub(self.now_ns);
+        let mut anchor_restore_ns = 0u64;
+        if let Some(a_tier) = anchor_transfer_tier {
+            let a_bytes = self.hw.gdn_checkpoint_bytes;
+            match a_tier {
+                StorageTier::HostRam => {
+                    total_pcie_bytes += a_bytes;
+                    let dur = self.transfer_duration_ns(
+                        StorageTier::HostRam,
+                        StorageTier::PrimaryGpu,
+                        1,
+                        a_bytes,
+                    );
+                    pcie_xfer_ns += dur;
+                    anchor_restore_ns = dur;
+                }
+                StorageTier::LocalNvme => {
+                    total_nvme_read_bytes += a_bytes;
+                    total_pcie_bytes += a_bytes;
+                    total_nvme_ops += 1;
+                    let d_nvme = self.transfer_duration_ns(
+                        StorageTier::LocalNvme,
+                        StorageTier::HostRam,
+                        1,
+                        a_bytes,
+                    );
+                    let d_pcie = self.transfer_duration_ns(
+                        StorageTier::HostRam,
+                        StorageTier::PrimaryGpu,
+                        1,
+                        a_bytes,
+                    );
+                    nvme_xfer_ns += d_nvme;
+                    pcie_xfer_ns += d_pcie;
+                    anchor_restore_ns = d_nvme + d_pcie;
+                }
+                _ => {}
+            }
+        }
+
+        let total_transfer_ns: u64 = per_layer_ns.iter().sum::<u64>() + anchor_restore_ns;
+        let mut link_delay_ns = 0u64;
+        if total_peer_bytes > 0 {
+            link_delay_ns =
+                link_delay_ns.max(self.peer_p2p_busy_until_ns.saturating_sub(self.now_ns));
+        }
+        if total_pcie_bytes > 0 {
+            link_delay_ns = link_delay_ns.max(self.pcie_busy_until_ns.saturating_sub(self.now_ns));
+        }
+        if total_nvme_read_bytes > 0 {
+            link_delay_ns = link_delay_ns.max(self.nvme_busy_until_ns.saturating_sub(self.now_ns));
+        }
 
         // Mid-transfer or mid-step cancellation check (`W4_Adversarial`).
         let transfer_wall_ns = link_delay_ns + total_transfer_ns;
@@ -3268,27 +4802,65 @@ impl<'a> Simulator<'a> {
                 self.nvme_bytes_read += wasted_nvme;
                 self.nvme_io_ops += (total_nvme_ops as f64 * frac).ceil() as u64;
                 self.peer_p2p_bytes_transferred += wasted_peer;
+                if wasted_peer > 0 {
+                    self.peer_p2p_busy_until_ns = self.peer_p2p_busy_until_ns.max(self.now_ns)
+                        + (peer_xfer_ns as f64 * frac) as u64;
+                }
+                if wasted_pcie > 0 {
+                    self.pcie_busy_until_ns = self.pcie_busy_until_ns.max(self.now_ns)
+                        + (pcie_xfer_ns as f64 * frac) as u64;
+                }
+                if wasted_nvme > 0 {
+                    self.nvme_busy_until_ns = self.nvme_busy_until_ns.max(self.now_ns)
+                        + (nvme_xfer_ns as f64 * frac) as u64;
+                }
                 self.wasted_prefetch_bytes += wasted_pcie + wasted_peer + wasted_nvme;
                 self.wasted_prefetch_joules +=
                     1.5e-9 * (wasted_pcie + wasted_peer) as f64 + 2.2e-9 * wasted_nvme as f64;
                 self.cancelled_req_ids.insert(req_id);
                 self.cancelled_requests += 1;
                 let abort_done_ns = cancel_at_ns.max(self.now_ns + 500_000);
+                self.record_gpu_active_interval(self.now_ns, abort_done_ns);
                 self.gpu_compute_busy_until_ns = abort_done_ns;
-                self.push_event(abort_done_ns, SimEventKind::GpuStepComplete(req_id));
+                self.active_slots.push(ActiveSlot {
+                    req_id,
+                    effective_scope: eff_scope,
+                    prefix_seed: req.prefix_seed,
+                    branch_id: req.branch_id,
+                    prompt_tokens: total_tokens,
+                    cells_leased: leased_cells,
+                    remaining_decode_steps: 0,
+                    phase: SlotPhase::Prefilling,
+                    pinned_keys: Vec::new(),
+                    all_keys: Vec::new(),
+                    shared_root_key: None,
+                    fork_key: None,
+                    pre_think_key: None,
+                    post_decode_key: None,
+                    decode_tokens_total: 0,
+                });
+                self.push_event(abort_done_ns, SimEventKind::FirstTokenComplete(req_id));
                 return;
             }
         }
 
-        // Charge completed transfers.
+        // Charge completed transfers and advance busy clocks for the links used.
         self.peer_p2p_bytes_transferred += total_peer_bytes;
         self.pcie_bytes_transferred += total_pcie_bytes;
         self.nvme_bytes_transferred += total_nvme_read_bytes;
         self.nvme_bytes_read += total_nvme_read_bytes;
         self.nvme_io_ops += total_nvme_ops;
+        if peer_xfer_ns > 0 {
+            self.peer_p2p_busy_until_ns =
+                self.peer_p2p_busy_until_ns.max(self.now_ns) + peer_xfer_ns;
+        }
+        if pcie_xfer_ns > 0 {
+            self.pcie_busy_until_ns = self.pcie_busy_until_ns.max(self.now_ns) + pcie_xfer_ns;
+        }
+        if nvme_xfer_ns > 0 {
+            self.nvme_busy_until_ns = self.nvme_busy_until_ns.max(self.now_ns) + nvme_xfer_ns;
+        }
 
-        // 16-bit KV footprint (`kv_footprint_scale == 2`) takes 1.25x longer decode step per token
-        // than Int8G32 KV due to 2x KV HBM bandwidth.
         let decode_step_scale =
             1.0 + 0.25 * (self.policy.kv_footprint_scale.saturating_sub(1)) as f64;
         let effective_decode_step_ms = self.hw.decode_step_ms * decode_step_scale;
@@ -3297,260 +4869,489 @@ impl<'a> Simulator<'a> {
         let restore_plus_step_ns = match self.policy.restore {
             RestoreMode::BulkBarrier => total_transfer_ns + (effective_decode_step_ms * 1e6) as u64,
             RestoreMode::LayerPipelined => {
-                // Stall on layer 0 transfer + compute/transfer overlap for layers 1..9.
                 let mut ns = per_layer_ns[0];
                 for &pl in &per_layer_ns[1..] {
                     ns += compute_layer_ns.max(pl);
                 }
-                ns + compute_layer_ns
+                ns + compute_layer_ns + anchor_restore_ns
             }
         };
         let restore_stall_only_ns =
             restore_plus_step_ns.saturating_sub((effective_decode_step_ms * 1e6) as u64);
 
-        // Charge recurrent GDN replay + new-token prefill (including partial fork tail copy).
-        let partial_fork_tail_tokens =
-            if req.branch_id > 0 && !req.prefix_tokens.is_multiple_of(self.hw.block_tokens) {
-                req.prefix_tokens % self.hw.block_tokens
-            } else {
-                0
-            };
-        let unshared_fork_penalty_tokens =
-            if self.policy.branch_sharing == BranchSharing::Disabled && req.branch_id > 0 {
-                full_prefix_blocks * self.hw.block_tokens
-            } else {
-                0
-            };
-
-        let gdn_replay_ms = (gdn_replay_tokens as f64 / self.hw.gdn_replay_tok_s) * 1000.0;
-        let base_prefill_tokens = req.new_tokens + partial_fork_tail_tokens;
-        let recompute_prefill_tokens = unshared_fork_penalty_tokens;
+        let gdn_replay_ms = (gap_tokens as f64 / self.hw.gdn_replay_tok_s) * 1000.0;
+        let base_prefill_tokens = req.new_tokens;
+        let recompute_prefill_tokens = prefix_miss_tokens;
         let prefill_tokens = base_prefill_tokens + recompute_prefill_tokens;
         let new_prefill_ms = (prefill_tokens as f64 / self.hw.prefill_tok_s) * 1000.0;
 
-        self.recompute_tokens += (gdn_replay_tokens + unshared_fork_penalty_tokens) as u64;
+        self.recompute_tokens += (gap_tokens + prefix_miss_tokens) as u64;
         self.recurrent_replay_ms += gdn_replay_ms;
         self.total_tokens_served += req.new_tokens as u64;
 
-        // Energy accounting (Joules):
-        // - Active compute (~320 W): normal new-token prefill + effective decode step
-        // - Recompute (~340 W): recurrent GDN checkpoint replay + unshared/dropped prefill recompute
-        // - GPU foreground stall (~180 W): unoverlapped restore + link wait
         let active_compute_s = (base_prefill_tokens as f64 / self.hw.prefill_tok_s)
             + (effective_decode_step_ms / 1000.0);
         let recompute_s =
             (gdn_replay_ms / 1000.0) + (recompute_prefill_tokens as f64 / self.hw.prefill_tok_s);
         let stall_s = (link_delay_ns + restore_stall_only_ns) as f64 / 1e9;
-        self.active_compute_joules += 320.0 * active_compute_s;
-        self.recompute_joules += 340.0 * recompute_s;
-        self.gpu_stall_joules += 180.0 * stall_s;
+        self.active_compute_joules += self.hw.prefill_power_w * active_compute_s;
+        self.recompute_joules += self.hw.prefill_power_w * recompute_s;
+        self.gpu_stall_joules += self.hw.stall_power_w * stall_s;
 
-        // Materialize & pin all needed blocks in Primary GPU, respecting strict VRAM cap!
-        let mut pinned = Vec::with_capacity(prefix_desc.len() + new_desc.len());
-        let mut unpin_cursor = 0usize;
-        for (idx, key, is_gdn_anchor, next_ckpt) in prefix_desc.into_iter().chain(new_desc) {
-            let bytes = self
-                .hw
-                .resident_bytes(is_gdn_anchor, self.policy.kv_footprint_scale);
-            let existing = self.blocks.get(&key).map(|m| (m.tier, m.bytes));
-            if existing.map(|(t, _)| t) != Some(StorageTier::PrimaryGpu) {
-                if let Some((et, old_bytes)) = existing {
-                    self.remove_from_tier_accounting(&key, et, old_bytes);
-                }
-                while !self.evict_tier_for_bytes(StorageTier::PrimaryGpu, bytes) {
-                    // Sequence working set exceeds total Primary GPU capacity (e.g., 256K or
-                    // 16-bit KV footprint on 1,024 MiB card): release oldest rolled window pins
-                    // so completed earlier chunks can demote cleanly while obeying the VRAM cap.
-                    while unpin_cursor < pinned.len() {
-                        let old_key = pinned[unpin_cursor];
-                        unpin_cursor += 1;
-                        if let Some(m) = self.blocks.get_mut(&old_key)
-                            && m.active_pins > 0
-                        {
-                            m.active_pins -= 1;
-                            break;
-                        }
-                    }
-                    if unpin_cursor >= pinned.len() {
-                        break;
-                    }
-                }
-                if self.gpu_used_bytes + bytes <= self.hw.primary_pool_bytes {
-                    self.insert_into_tier_accounting(key, StorageTier::PrimaryGpu, bytes);
-                }
-            }
-            if self.gpu_blocks.contains(&key)
-                && let Some((StorageTier::PrimaryGpu, old_bytes)) =
-                    self.blocks.get(&key).map(|m| (m.tier, m.bytes))
-                && old_bytes != bytes
-            {
-                let diff = bytes as i64 - old_bytes as i64;
-                if diff > 0 {
-                    let extra = diff as u64;
-                    while !self.evict_tier_for_bytes(StorageTier::PrimaryGpu, extra) {
-                        while unpin_cursor < pinned.len() {
-                            let old_key = pinned[unpin_cursor];
-                            unpin_cursor += 1;
-                            if old_key != key
-                                && let Some(m) = self.blocks.get_mut(&old_key)
-                                && m.active_pins > 0
-                            {
-                                m.active_pins -= 1;
-                                break;
-                            }
-                        }
-                        if unpin_cursor >= pinned.len() {
-                            break;
-                        }
-                    }
-                    if self.gpu_used_bytes + extra <= self.hw.primary_pool_bytes {
-                        self.gpu_used_bytes += extra;
-                    } else {
-                        self.remove_from_tier_accounting(&key, StorageTier::PrimaryGpu, old_bytes);
-                    }
-                } else {
-                    self.gpu_used_bytes = self.gpu_used_bytes.saturating_sub((-diff) as u64);
-                }
-                self.peak_gpu_bytes = self.peak_gpu_bytes.max(self.gpu_used_bytes);
-            }
-            if let Some(m) = self.blocks.get_mut(&key) {
-                if self.gpu_blocks.contains(&key) {
-                    m.bytes = bytes;
-                    m.tier = StorageTier::PrimaryGpu;
-                    m.active_pins += 1;
-                } else {
-                    m.tier = StorageTier::Dropped;
-                }
-                m.last_access_ns = self.now_ns;
-                m.known_sharers = m.known_sharers.max(req.expected_sharers);
-                m.multi_turn_active = req.multi_turn_active;
-                m.superseded = false;
-            } else {
-                let inserted_gpu = self.gpu_blocks.contains(&key);
-                self.blocks.insert(
-                    key,
-                    BlockMeta {
-                        scope: req.scope,
-                        prefix_seed: req.prefix_seed,
-                        block_idx: idx,
-                        is_gdn_anchor,
-                        next_ckpt_block: next_ckpt,
-                        bytes,
-                        tier: if inserted_gpu {
-                            StorageTier::PrimaryGpu
-                        } else {
-                            StorageTier::Dropped
-                        },
-                        clean_in_peer: false,
-                        clean_in_ram: false,
-                        clean_in_nvme: false,
-                        last_access_ns: self.now_ns,
-                        active_pins: usize::from(inserted_gpu),
-                        known_sharers: req.expected_sharers.max(1),
-                        multi_turn_active: req.multi_turn_active,
-                        superseded: false,
-                        hint_retained_until_ns: 0,
-                        pending_deadline_ns: None,
-                        prefetched_tag: None,
-                    },
-                );
-                if inserted_gpu {
-                    self.record_surviving_ckpt(req.scope, req.prefix_seed, idx);
-                }
-            }
-            if self.gpu_blocks.contains(&key) {
-                pinned.push(key);
-            }
-        }
-        self.running_pinned_keys = pinned;
+        let mat =
+            self.materialize_gpu_blocks(&req, eff_scope, &all_descs, lcp_kv_blocks, block_bytes);
 
         let gdn_replay_ns = (gdn_replay_ms * 1e6) as u64;
         let new_prefill_ns = (new_prefill_ms * 1e6) as u64;
         let exec_dur_ns = link_delay_ns + restore_plus_step_ns + gdn_replay_ns + new_prefill_ns;
-        let done_ns = self.now_ns + exec_dur_ns;
-        self.gpu_compute_busy_until_ns = done_ns;
+        let ttft_done_ns = self.now_ns + exec_dur_ns;
+        self.record_gpu_active_interval(self.now_ns, ttft_done_ns);
+        self.gpu_compute_busy_until_ns = ttft_done_ns;
 
         let restore_stall_ms = (link_delay_ns + restore_stall_only_ns) as f64 / 1e6 + gdn_replay_ms;
         let ttft_ms = queue_wait_ms + (exec_dur_ns as f64 / 1e6);
         let met_slo = ttft_ms <= req.ttft_slo_ms;
+        let decode_steps = req.decode_steps();
+        let completed_tokens = (req.new_tokens + decode_steps) as u64;
+        if met_slo {
+            self.timely_tokens_served += completed_tokens;
+        }
 
         self.results.push(RequestExecResult {
             req_id,
-            completion_ns: done_ns,
+            completion_ns: ttft_done_ns,
             ttft_ms,
             resume_stall_ms: (req.prefix_tokens > 0).then_some(restore_stall_ms),
             queue_wait_ms,
             cold_wait_ms: (req.kind == RequestKind::ColdLongContext).then_some(queue_wait_ms),
             met_slo,
+            completed_tokens,
         });
 
-        self.push_event(done_ns, SimEventKind::GpuStepComplete(req_id));
+        self.active_slots.push(ActiveSlot {
+            req_id,
+            effective_scope: eff_scope,
+            prefix_seed: req.prefix_seed,
+            branch_id: req.branch_id,
+            prompt_tokens: total_tokens,
+            cells_leased: leased_cells,
+            remaining_decode_steps: decode_steps,
+            phase: SlotPhase::Prefilling,
+            pinned_keys: mat.pinned,
+            all_keys: mat.slot_keys,
+            shared_root_key: mat.shared_root_key,
+            fork_key: mat.fork_key,
+            pre_think_key: mat.pre_think_key,
+            post_decode_key: mat.post_decode_key,
+            decode_tokens_total: decode_steps,
+        });
+
+        self.push_event(ttft_done_ns, SimEventKind::FirstTokenComplete(req_id));
     }
 
-    fn handle_step_complete(&mut self, req_id: usize) {
-        for key in self.running_pinned_keys.drain(..) {
-            if let Some(m) = self.blocks.get_mut(&key) {
-                m.active_pins = m.active_pins.saturating_sub(1);
-                m.last_access_ns = self.now_ns;
+    fn handle_first_token_complete(&mut self, req_id: usize) {
+        if self.cancelled_req_ids.contains(&req_id) {
+            if let Some(pos) = self.active_slots.iter().position(|s| s.req_id == req_id) {
+                let slot = self.active_slots.swap_remove(pos);
+                self.cell_pool_used_cells =
+                    self.cell_pool_used_cells.saturating_sub(slot.cells_leased);
+                for key in slot.pinned_keys {
+                    if let Some(m) = self.blocks.get_mut(&key) {
+                        m.active_pins = m.active_pins.saturating_sub(1);
+                    }
+                }
             }
+            self.dispatch_gpu_work();
+            return;
         }
-        self.running_req_id = None;
 
-        if !self.cancelled_req_ids.contains(&req_id) {
-            let req = &self.trace.requests[req_id];
-            let total_blocks = req.total_tokens() / self.hw.block_tokens;
-            let epoch = self.pause_history.record_completion(
-                req.session_id,
-                req.scope,
-                req.prefix_seed,
-                total_blocks,
-                self.now_ns,
-            );
-
-            // Schedule causal telemetry-only predictive prefetch from session pause history!
-            if req.multi_turn_active
-                && let PrefetchPolicy::CausalTelemetry { lead_time_ms }
-                | PrefetchPolicy::CausalPlusAgentHints { lead_time_ms } = self.policy.prefetch
-                && let Some(pred_pause_ns) = self.pause_history.predict_pause_ns(req.session_id)
-            {
-                let lead_ns = (lead_time_ms * 1e6) as u64;
-                let delay_ns = pred_pause_ns.saturating_sub(lead_ns).max(10_000_000);
-                self.push_event(
-                    self.now_ns + delay_ns,
-                    SimEventKind::CausalPrefetchTrigger {
-                        session_id: req.session_id,
-                        epoch,
-                    },
-                );
-            }
-
-            // Dual-GPU PredictiveWarmCache: proactively mirror tail/suffix blocks to Peer GPU
-            // when spare peer bandwidth and space exist.
-            if self.policy.peer_tier_enabled
-                && self.hw.has_peer_tier()
-                && self.policy.peer_retention == PeerRetentionPolicy::PredictiveWarmCache
-                && req.multi_turn_active
-            {
-                let warm_count = total_blocks.min(32);
-                let start_b = total_blocks.saturating_sub(warm_count);
-                for b in start_b..total_blocks {
-                    let key = self.make_block_key(req.scope, req.prefix_seed, b, 0);
-                    if let Some(m) = self.blocks.get_mut(&key)
-                        && !m.clean_in_peer
-                        && self.peer_used_bytes + m.bytes <= self.hw.peer_pool_bytes
-                    {
-                        m.clean_in_peer = true;
-                        self.peer_p2p_bytes_transferred += m.bytes;
+        let cap = self.effective_cell_pool_cap();
+        if let Some(pos) = self.active_slots.iter().position(|s| s.req_id == req_id) {
+            let leased = self.active_slots[pos].cells_leased;
+            let prompt_cells = self.active_slots[pos].prompt_tokens;
+            let dec_total = self.active_slots[pos].decode_tokens_total;
+            let needed = (prompt_cells + dec_total).min(cap);
+            if needed <= leased {
+                self.active_slots[pos].phase = SlotPhase::Decoding;
+            } else {
+                let target = grow_target(leased, needed, cap);
+                let extra = target.saturating_sub(leased);
+                if self.cell_pool_free() >= extra {
+                    self.cell_pool_used_cells += extra;
+                    self.active_slots[pos].cells_leased += extra;
+                    self.active_slots[pos].phase = SlotPhase::Decoding;
+                } else {
+                    let min_extra = needed.saturating_sub(leased);
+                    if self.cell_pool_free() >= min_extra {
+                        self.cell_pool_used_cells += min_extra;
+                        self.active_slots[pos].cells_leased += min_extra;
+                        self.active_slots[pos].phase = SlotPhase::Decoding;
+                    } else {
+                        self.deferred_alloc_failures += 1;
+                        self.active_slots[pos].phase = SlotPhase::WaitingGrowth;
                     }
                 }
             }
         }
+        self.dispatch_gpu_work();
+    }
 
-        self.try_dispatch_next();
+    fn launch_batched_decode_window(&mut self) {
+        let decoding_slots: Vec<usize> = self
+            .active_slots
+            .iter()
+            .filter(|s| s.phase == SlotPhase::Decoding && s.remaining_decode_steps > 0)
+            .map(|s| s.remaining_decode_steps)
+            .collect();
+        if decoding_slots.is_empty() {
+            return;
+        }
+        let batch_size = decoding_slots.len();
+        let min_rem = decoding_slots.into_iter().min().unwrap_or(1);
+        let steps = min_rem.min(8);
+        let step_ms = self
+            .hw
+            .batched_decode_step_ms(batch_size, self.policy.kv_footprint_scale);
+        let window_dur_ns = (steps as f64 * step_ms * 1e6).ceil() as u64;
+        let done_ns = self.now_ns + window_dur_ns;
+
+        self.record_gpu_active_interval(self.now_ns, done_ns);
+        self.gpu_compute_busy_until_ns = done_ns;
+        self.decode_tick_scheduled = true;
+        self.active_compute_joules += self.hw.decode_power_w * (window_dur_ns as f64 / 1e9);
+        self.total_tokens_served += (batch_size * steps) as u64;
+
+        for slot in &mut self.active_slots {
+            if slot.phase == SlotPhase::Decoding {
+                slot.remaining_decode_steps = slot.remaining_decode_steps.saturating_sub(steps);
+            }
+        }
+        self.push_event(done_ns, SimEventKind::BatchedDecodeComplete);
+    }
+
+    fn handle_batched_decode_complete(&mut self) {
+        self.decode_tick_scheduled = false;
+        let mut finished = Vec::new();
+        let mut idx = 0;
+        while idx < self.active_slots.len() {
+            if self.active_slots[idx].phase == SlotPhase::Decoding
+                && self.active_slots[idx].remaining_decode_steps == 0
+            {
+                finished.push(self.active_slots.swap_remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        for slot in finished {
+            self.complete_finished_slot(slot);
+        }
+        self.dispatch_gpu_work();
+    }
+
+    fn complete_finished_slot(&mut self, slot: ActiveSlot) {
+        let req = self.trace.requests[slot.req_id].clone();
+        let total_blocks = req.total_tokens() / self.hw.block_tokens;
+
+        if self.policy.session_parking_enabled {
+            // Immediate Honeycomb session parking: park ONLY newly-written/dirty blocks
+            // into HostRam (evicting cold RAM entries to NVMe when full), save Semantic GDN Anchors,
+            // and return 100% of CellLease cells to CellPool.
+            if self.policy.ram_offload_enabled {
+                for &(_, key, newly_generated) in &slot.all_keys {
+                    let Some(meta) = self.blocks.get(&key).cloned() else {
+                        continue;
+                    };
+                    if !newly_generated && meta.clean_in_ram {
+                        continue;
+                    }
+                    let bytes_needed = if self.ram_blocks.contains(&key) {
+                        0
+                    } else {
+                        meta.bytes
+                    };
+                    if self.evict_tier_for_bytes(StorageTier::HostRam, bytes_needed) {
+                        if !meta.clean_in_ram || newly_generated {
+                            let bytes = meta.bytes;
+                            self.pcie_bytes_transferred += bytes;
+                            let dur_ns = self.transfer_duration_ns(
+                                StorageTier::PrimaryGpu,
+                                StorageTier::HostRam,
+                                1,
+                                bytes,
+                            );
+                            let start = self.pcie_busy_until_ns.max(self.now_ns);
+                            self.pcie_busy_until_ns = start + dur_ns;
+                            self.insert_into_tier_accounting(key, StorageTier::HostRam, bytes);
+                        }
+                        let tier_now = self.fastest_resident_tier(&key);
+                        if let Some(m) = self.blocks.get_mut(&key) {
+                            m.clean_in_ram = self.ram_blocks.contains(&key);
+                            m.dirty = false;
+                            m.tier = tier_now;
+                        }
+                    }
+                }
+            }
+
+            if self.policy.ram_offload_enabled && self.policy.gdn_anchor_budget_bytes > 0 {
+                if let Some((pos, key)) = slot.shared_root_key {
+                    self.insert_anchor_in_tier(
+                        AnchorKey {
+                            scope: slot.effective_scope,
+                            block_digest: key.content_digest,
+                            token_pos: pos,
+                        },
+                        SemanticAnchorKind::Root,
+                        pos,
+                        StorageTier::HostRam,
+                        req.expected_sharers.max(2),
+                        true,
+                    );
+                }
+                if let Some((pos, key)) = slot.fork_key {
+                    self.insert_anchor_in_tier(
+                        AnchorKey {
+                            scope: slot.effective_scope,
+                            block_digest: key.content_digest,
+                            token_pos: pos,
+                        },
+                        SemanticAnchorKind::Fork,
+                        pos,
+                        StorageTier::HostRam,
+                        req.expected_sharers.max(2),
+                        req.multi_turn_active,
+                    );
+                } else if let Some((pos, key)) = slot.pre_think_key {
+                    self.insert_anchor_in_tier(
+                        AnchorKey {
+                            scope: slot.effective_scope,
+                            block_digest: key.content_digest,
+                            token_pos: pos,
+                        },
+                        SemanticAnchorKind::TurnPreThink,
+                        pos,
+                        StorageTier::HostRam,
+                        req.expected_sharers.max(1),
+                        req.multi_turn_active,
+                    );
+                }
+                if let Some((pos, key)) = slot.post_decode_key {
+                    self.insert_anchor_in_tier(
+                        AnchorKey {
+                            scope: slot.effective_scope,
+                            block_digest: key.content_digest,
+                            token_pos: pos,
+                        },
+                        SemanticAnchorKind::PostDecode,
+                        pos,
+                        StorageTier::HostRam,
+                        req.expected_sharers.max(1),
+                        req.multi_turn_active,
+                    );
+                }
+            }
+
+            for key in slot.pinned_keys {
+                if let Some(m) = self.blocks.get_mut(&key) {
+                    m.active_pins = m.active_pins.saturating_sub(1);
+                    m.last_access_ns = self.now_ns;
+                }
+            }
+            self.cell_pool_used_cells = self.cell_pool_used_cells.saturating_sub(slot.cells_leased);
+            self.reclaimed_cells_total += slot.cells_leased as u64;
+        } else if self.policy.monolithic_prefix_store {
+            // Baseline `ArmA`: saves `SaveKind::Root` (up to 2) + full monolithic RAM snapshot
+            // and retains at most 1 idle slot in `Pool::free` (`idle_trim: None`), immediately
+            // dropping any excess finished session.
+            if let Some(root_seed) = req.shared_prefix_seed
+                && req.shared_prefix_tokens > 0
+            {
+                self.save_monolithic_snapshot(
+                    slot.effective_scope,
+                    root_seed,
+                    0,
+                    req.shared_prefix_tokens,
+                    true,
+                );
+            }
+            self.save_monolithic_snapshot(
+                slot.effective_scope,
+                slot.prefix_seed,
+                slot.branch_id,
+                req.total_tokens(),
+                false,
+            );
+            if self.idle_slots.is_empty() {
+                self.idle_slots.push(IdleSlot {
+                    effective_scope: slot.effective_scope,
+                    prefix_seed: slot.prefix_seed,
+                    branch_id: slot.branch_id,
+                    tokens_held: req.total_tokens(),
+                    cells_leased: slot.cells_leased,
+                    last_used_ns: self.now_ns,
+                    pinned_keys: slot.pinned_keys,
+                });
+            } else {
+                for key in slot.pinned_keys {
+                    if let Some(m) = self.blocks.get_mut(&key) {
+                        m.active_pins = m.active_pins.saturating_sub(1);
+                        m.last_access_ns = self.now_ns;
+                    }
+                }
+                self.cell_pool_used_cells =
+                    self.cell_pool_used_cells.saturating_sub(slot.cells_leased);
+            }
+        } else if self.policy.whole_slot_idle_ram_park {
+            // `RefIdleSlotRamPark`: parks whole slot KV blocks and GDN state into HostRam,
+            // charging PCIe D2H and releasing all `CellLease` cells.
+            if self.policy.ram_offload_enabled {
+                for &(_, key, newly_generated) in &slot.all_keys {
+                    let Some(meta) = self.blocks.get(&key).cloned() else {
+                        continue;
+                    };
+                    if !newly_generated && meta.clean_in_ram {
+                        continue;
+                    }
+                    let bytes_needed = if self.ram_blocks.contains(&key) {
+                        0
+                    } else {
+                        meta.bytes
+                    };
+                    if self.evict_tier_for_bytes(StorageTier::HostRam, bytes_needed) {
+                        let bytes = meta.bytes;
+                        self.pcie_bytes_transferred += bytes;
+                        let dur_ns = self.transfer_duration_ns(
+                            StorageTier::PrimaryGpu,
+                            StorageTier::HostRam,
+                            1,
+                            bytes,
+                        );
+                        let start = self.pcie_busy_until_ns.max(self.now_ns);
+                        self.pcie_busy_until_ns = start + dur_ns;
+                        self.insert_into_tier_accounting(key, StorageTier::HostRam, bytes);
+                        let tier_now = self.fastest_resident_tier(&key);
+                        if let Some(m) = self.blocks.get_mut(&key) {
+                            m.clean_in_ram = self.ram_blocks.contains(&key);
+                            m.dirty = false;
+                            m.tier = tier_now;
+                        }
+                    }
+                }
+                let gdn_bytes = self.hw.gdn_checkpoint_bytes;
+                let parked_pos = (req.total_tokens() / self.hw.block_tokens) * self.hw.block_tokens;
+                let gdn_key = (slot.effective_scope, slot.prefix_seed);
+                let gdn_needed = if self.whole_slot_ram_gdn.contains_key(&gdn_key) {
+                    0
+                } else {
+                    gdn_bytes
+                };
+                if self.evict_tier_for_bytes(StorageTier::HostRam, gdn_needed)
+                    && self.ram_used_bytes() + gdn_needed <= self.hw.ram_pool_bytes
+                {
+                    self.pcie_bytes_transferred += gdn_bytes;
+                    let dur_ns = self.transfer_duration_ns(
+                        StorageTier::PrimaryGpu,
+                        StorageTier::HostRam,
+                        1,
+                        gdn_bytes,
+                    );
+                    let start = self.pcie_busy_until_ns.max(self.now_ns);
+                    self.pcie_busy_until_ns = start + dur_ns;
+                    if self
+                        .whole_slot_ram_gdn
+                        .insert(gdn_key, (parked_pos, gdn_bytes))
+                        .is_none()
+                    {
+                        self.whole_slot_ram_gdn_bytes += gdn_bytes;
+                    }
+                    self.peak_ram_bytes = self.peak_ram_bytes.max(self.ram_used_bytes());
+                }
+            }
+            for key in slot.pinned_keys {
+                if let Some(m) = self.blocks.get_mut(&key) {
+                    m.active_pins = m.active_pins.saturating_sub(1);
+                    m.last_access_ns = self.now_ns;
+                }
+            }
+            self.cell_pool_used_cells = self.cell_pool_used_cells.saturating_sub(slot.cells_leased);
+            self.reclaimed_cells_total += slot.cells_leased as u64;
+        } else {
+            // `RefPreemptRecomputeOnly`: release slot cells cleanly without offloading.
+            for key in slot.pinned_keys {
+                if let Some(m) = self.blocks.get_mut(&key) {
+                    m.active_pins = m.active_pins.saturating_sub(1);
+                    m.last_access_ns = self.now_ns;
+                }
+            }
+            self.cell_pool_used_cells = self.cell_pool_used_cells.saturating_sub(slot.cells_leased);
+        }
+
+        let epoch = self.pause_history.record_completion(
+            req.session_id,
+            LastSessionPrefix {
+                scope: req.scope,
+                prefix_seed: req.prefix_seed,
+                shared_prefix_seed: req.shared_prefix_seed,
+                shared_prefix_tokens: req.shared_prefix_tokens,
+                total_blocks,
+            },
+            self.now_ns,
+        );
+
+        if req.multi_turn_active
+            && let PrefetchPolicy::CausalTelemetry { lead_time_ms }
+            | PrefetchPolicy::CausalPlusAgentHints { lead_time_ms } = self.policy.prefetch
+            && let Some(pred_pause_ns) = self.pause_history.predict_pause_ns(req.session_id)
+        {
+            let lead_ns = (lead_time_ms * 1e6) as u64;
+            let delay_ns = pred_pause_ns.saturating_sub(lead_ns).max(10_000_000);
+            self.push_event(
+                self.now_ns + delay_ns,
+                SimEventKind::CausalPrefetchTrigger {
+                    session_id: req.session_id,
+                    epoch,
+                },
+            );
+        }
+
+        if self.policy.peer_tier_enabled
+            && self.hw.has_peer_tier()
+            && self.policy.peer_retention == PeerRetentionPolicy::PredictiveWarmCache
+            && req.multi_turn_active
+        {
+            let descs = self.keys_for_request(&req);
+            let warm_count = descs.len().min(32);
+            let start_b = descs.len().saturating_sub(warm_count);
+            for desc in &descs[start_b..] {
+                let Some(meta) = self.blocks.get(&desc.key).cloned() else {
+                    continue;
+                };
+                if meta.clean_in_peer {
+                    continue;
+                }
+                if self.evict_tier_for_bytes(StorageTier::PeerGpu, meta.bytes) {
+                    let dur_ns = self.transfer_duration_ns(
+                        StorageTier::PrimaryGpu,
+                        StorageTier::PeerGpu,
+                        1,
+                        meta.bytes,
+                    );
+                    let start = self.peer_p2p_busy_until_ns.max(self.now_ns);
+                    self.peer_p2p_busy_until_ns = start + dur_ns;
+                    self.peer_p2p_bytes_transferred += meta.bytes;
+                    self.insert_into_tier_accounting(desc.key, StorageTier::PeerGpu, meta.bytes);
+                    let tier_now = self.fastest_resident_tier(&desc.key);
+                    if let Some(m) = self.blocks.get_mut(&desc.key) {
+                        m.clean_in_peer = true;
+                        m.tier = tier_now;
+                    }
+                }
+            }
+        }
     }
 
     fn finish_metrics(&mut self) -> SimulationMetrics {
-        // Any remaining unaccounted prefetched blocks at simulation end count as wasted prefetch.
+        // Account for any remaining unaccounted prefetched blocks at simulation end.
         for meta in self.blocks.values() {
             if let Some(tag) = meta.prefetched_tag
                 && !tag.accounted
@@ -3559,6 +5360,8 @@ impl<'a> Simulator<'a> {
                 self.wasted_prefetch_joules += 1.5e-9 * tag.bytes as f64;
             }
         }
+        // Account for trailing GPU idle/downclock window up to simulation end.
+        self.record_gpu_active_interval(self.now_ns, self.now_ns);
 
         let mut ttfts: Vec<f64> = self.results.iter().map(|r| r.ttft_ms).collect();
         let mut stalls: Vec<f64> = self
@@ -3613,11 +5416,24 @@ impl<'a> Simulator<'a> {
         let total_joules = self.active_compute_joules
             + self.recompute_joules
             + self.gpu_stall_joules
+            + self.idle_tail_joules
+            + self.loaded_idle_joules
             + dma_transfer_joules
-            + self.wasted_prefetch_joules
             + peer_device_idle_joules;
+        let completed_tokens: u64 = self.results.iter().map(|r| r.completed_tokens).sum();
         let joules_per_token = total_joules / self.total_tokens_served.max(1) as f64;
+        let joules_per_completed_tok = total_joules / completed_tokens.max(1) as f64;
+        let joules_per_timely_tok = if self.timely_tokens_served > 0 {
+            total_joules / self.timely_tokens_served as f64
+        } else {
+            f64::INFINITY
+        };
         let tokens_per_joule = self.total_tokens_served as f64 / total_joules.max(1e-9);
+        let nvme_write_amplification = if self.nvme_bytes_written == 0 {
+            0.0
+        } else {
+            self.nvme_bytes_written as f64 / self.unique_dirty_nvme_bytes.max(1) as f64
+        };
 
         SimulationMetrics {
             policy_name: self.policy.name.clone(),
@@ -3660,13 +5476,21 @@ impl<'a> Simulator<'a> {
             total_tokens_served: self.total_tokens_served,
             total_joules,
             joules_per_token,
+            joules_per_completed_tok,
+            joules_per_timely_tok,
             tokens_per_joule,
             active_compute_joules: self.active_compute_joules,
             recompute_joules: self.recompute_joules,
             gpu_stall_joules: self.gpu_stall_joules,
+            idle_tail_joules: self.idle_tail_joules,
+            loaded_idle_joules: self.loaded_idle_joules,
             dma_transfer_joules,
             wasted_prefetch_joules: self.wasted_prefetch_joules,
             peer_device_idle_joules,
+            reclaimed_cells_total: self.reclaimed_cells_total,
+            dedup_blocks_reused: self.dedup_blocks_reused,
+            nvme_write_amplification,
+            deferred_alloc_failures: self.deferred_alloc_failures,
         }
     }
 }
@@ -3711,11 +5535,18 @@ mod tests {
     fn hardware_profiles_validate_and_match_calibrated_constants() {
         let single = HardwareProfile::single_gpu_3090();
         single.validate().expect("single_gpu_3090 valid");
-        assert_eq!(single.primary_kv_blocks, 1505);
+        assert_eq!(single.primary_kv_blocks, 1978);
         assert_eq!(single.block_bytes, 1_392_640);
-        assert_eq!(single.gdn_checkpoint_bytes, 384 * 1024);
+        assert_eq!(single.kv_bytes_per_token, 10_880);
+        assert_eq!(single.gdn_checkpoint_bytes, 65_863_680);
+        assert_eq!(single.cell_pool_total_cells, 253_271);
+        assert_eq!(single.initial_session_cells, 1_024);
+        assert_eq!(single.max_seqs, 8);
         assert!(!single.has_peer_tier());
-        assert!((single.compute_per_layer_ms() - 0.73).abs() < 1e-9);
+        assert!((single.compute_per_layer_ms() - 0.762).abs() < 1e-9);
+        assert!((single.idle_power_w - 109.5).abs() < 1e-9);
+        assert!((single.downclock_lag_s - 18.5).abs() < 1e-9);
+        assert!((single.batched_decode_step_ms(1, 1) - 7.62).abs() < 1e-9);
 
         let dual = HardwareProfile::dual_gpu_3080_3060_p2p();
         dual.validate().expect("dual_gpu_3080_3060_p2p valid");
@@ -3761,6 +5592,8 @@ mod tests {
                     cancel_after_ms: None,
                     expected_sharers: 1,
                     multi_turn_active: false,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
                 },
                 SimRequest {
                     req_id: 1,
@@ -3778,6 +5611,8 @@ mod tests {
                     cancel_after_ms: None,
                     expected_sharers: 1,
                     multi_turn_active: false,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
                 },
                 SimRequest {
                     req_id: 2,
@@ -3795,6 +5630,8 @@ mod tests {
                     cancel_after_ms: None,
                     expected_sharers: 1,
                     multi_turn_active: false,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
                 },
                 SimRequest {
                     req_id: 3,
@@ -3812,6 +5649,8 @@ mod tests {
                     cancel_after_ms: None,
                     expected_sharers: 1,
                     multi_turn_active: false,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
                 },
             ],
             hints: vec![],
@@ -3901,11 +5740,20 @@ mod tests {
     #[test]
     fn dependency_chain_replay_charges_recurrent_replay_ms_when_unbacked_or_preempted() {
         let hw = HardwareProfile::single_gpu_3090();
-        let trace = WorkloadTrace::generate(WorkloadId::W3_MemoryPressure, 333);
-        let m_recompute = run_simulation(&hw, &PolicyArm::RefPreemptRecomputeOnly.policy(), &trace)
-            .expect("RefPreemptRecomputeOnly");
-        assert!(m_recompute.recurrent_replay_ms > 0.0);
-        assert!(m_recompute.recompute_tokens > 0);
+        // When KV blocks fit in GPU VRAM (`W1_MultiUserChat`) without GDN anchor checkpoints
+        // (`RefPreemptRecomputeOnly`), resumes hit KV cache and must pay forward GDN replay.
+        let w1_trace = WorkloadTrace::generate(WorkloadId::W1_MultiUserChat, 333);
+        let m_w1 = run_simulation(&hw, &PolicyArm::RefPreemptRecomputeOnly.policy(), &w1_trace)
+            .expect("RefPreemptRecomputeOnly W1");
+        assert!(m_w1.gpu_hit_rate_pct > 0.0);
+        assert!(m_w1.recurrent_replay_ms > 0.0);
+        assert!(m_w1.recompute_tokens > 0);
+
+        // Under memory pressure (`W3_MemoryPressure`), evicted KV requires full prefill recompute.
+        let w3_trace = WorkloadTrace::generate(WorkloadId::W3_MemoryPressure, 333);
+        let m_w3 = run_simulation(&hw, &PolicyArm::RefPreemptRecomputeOnly.policy(), &w3_trace)
+            .expect("RefPreemptRecomputeOnly W3");
+        assert!(m_w3.recompute_tokens > 0);
     }
 
     #[test]
@@ -3929,6 +5777,8 @@ mod tests {
             cancel_after_ms: None,
             expected_sharers: 4,
             multi_turn_active: true,
+            shared_prefix_seed: None,
+            shared_prefix_tokens: 0,
         }];
         for b in 1..=4usize {
             requests.push(SimRequest {
@@ -3947,6 +5797,8 @@ mod tests {
                 cancel_after_ms: None,
                 expected_sharers: 4,
                 multi_turn_active: false,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
             });
         }
         let trace = WorkloadTrace {
@@ -3988,6 +5840,8 @@ mod tests {
                 cancel_after_ms: None,
                 expected_sharers: 1,
                 multi_turn_active: false,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
             }],
             hints: vec![],
         };
@@ -4181,5 +6035,630 @@ mod tests {
                 .write_to_dir(Path::new(&dir))
                 .expect("write ablation reports");
         }
+    }
+
+    #[test]
+    fn strict_lcp_never_counts_interior_blocks_and_couples_gdn_anchor_gap() {
+        let hw = HardwareProfile::single_gpu_3090();
+        let policy = PolicyArm::ArmE_CombinedEngineOnly.policy();
+        let scope = TenantCacheScope::from_label("lcp-tenant");
+        let trace = WorkloadTrace {
+            workload_id: WorkloadId::W1_MultiUserChat,
+            seed: 19,
+            requests: vec![SimRequest {
+                req_id: 0,
+                session_id: 1,
+                tenant_index: 0,
+                scope,
+                arrival_ns: 0,
+                kind: RequestKind::MultiTurnResume,
+                prefix_seed: 1111,
+                prefix_tokens: 32 * 128,
+                new_tokens: 256,
+                branch_id: 0,
+                pre_parked_on_nvme: false,
+                ttft_slo_ms: 500.0,
+                cancel_after_ms: None,
+                expected_sharers: 1,
+                multi_turn_active: false,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
+            }],
+            hints: vec![],
+        };
+
+        // Case 1: Block 0 is missing while blocks 1..32 are in HostRam -> LCP must be 0.
+        let mut sim_gap = Simulator::new(&hw, &policy, &trace);
+        let descs = sim_gap.keys_for_request(&trace.requests[0]);
+        for desc in descs.iter().skip(1).take(31) {
+            sim_gap.blocks.insert(
+                desc.key,
+                BlockMeta {
+                    scope: sim_gap.effective_scope(scope),
+                    raw_scope: scope,
+                    prefix_seed: 1111,
+                    block_idx: desc.block_idx,
+                    bytes: hw.block_bytes,
+                    tier: StorageTier::HostRam,
+                    clean_in_peer: false,
+                    clean_in_ram: true,
+                    clean_in_nvme: false,
+                    dirty: false,
+                    dirty_version: 0,
+                    last_access_ns: 0,
+                    active_pins: 0,
+                    known_sharers: 1,
+                    multi_turn_active: false,
+                    superseded: false,
+                    hint_retained_until_ns: 0,
+                    pending_deadline_ns: None,
+                    prefetched_tag: None,
+                },
+            );
+            sim_gap.insert_into_tier_accounting(desc.key, StorageTier::HostRam, hw.block_bytes);
+        }
+        assert_eq!(sim_gap.cached_prefix_match_blocks(&trace.requests[0]), 0);
+        sim_gap.run();
+        let m_gap = sim_gap.finish_metrics();
+        assert_eq!(m_gap.ram_hit_rate_pct, 0.0);
+        assert_eq!(m_gap.recompute_tokens, 32 * 128);
+
+        // Case 2: All 32 KV blocks exist in HostRam, but deepest GDN anchor is at 8 * 128 = 1024 ->
+        // gap (4096 - 1024 = 3072 tokens) must require forward GDN replay.
+        let mut sim_partial_anchor = Simulator::new(&hw, &policy, &trace);
+        let eff_scope = sim_partial_anchor.effective_scope(scope);
+        for desc in descs.iter().take(32) {
+            sim_partial_anchor.blocks.insert(
+                desc.key,
+                BlockMeta {
+                    scope: eff_scope,
+                    raw_scope: scope,
+                    prefix_seed: 1111,
+                    block_idx: desc.block_idx,
+                    bytes: hw.block_bytes,
+                    tier: StorageTier::HostRam,
+                    clean_in_peer: false,
+                    clean_in_ram: true,
+                    clean_in_nvme: false,
+                    dirty: false,
+                    dirty_version: 0,
+                    last_access_ns: 0,
+                    active_pins: 0,
+                    known_sharers: 1,
+                    multi_turn_active: false,
+                    superseded: false,
+                    hint_retained_until_ns: 0,
+                    pending_deadline_ns: None,
+                    prefetched_tag: None,
+                },
+            );
+            sim_partial_anchor.insert_into_tier_accounting(
+                desc.key,
+                StorageTier::HostRam,
+                hw.block_bytes,
+            );
+        }
+        sim_partial_anchor.insert_anchor_in_tier(
+            AnchorKey {
+                scope: eff_scope,
+                block_digest: descs[7].key.content_digest,
+                token_pos: 8 * 128,
+            },
+            SemanticAnchorKind::Root,
+            8 * 128,
+            StorageTier::HostRam,
+            1,
+            true,
+        );
+        assert_eq!(
+            sim_partial_anchor.cached_prefix_match_blocks(&trace.requests[0]),
+            32
+        );
+        sim_partial_anchor.run();
+        let m_partial = sim_partial_anchor.finish_metrics();
+        assert_eq!(m_partial.ram_hit_rate_pct, 100.0);
+        assert_eq!(m_partial.recompute_tokens, 24 * 128);
+
+        // Case 3: Adding a PostDecode anchor at 32 * 128 = 4096 eliminates GDN replay completely.
+        let mut sim_exact_anchor = Simulator::new(&hw, &policy, &trace);
+        for desc in descs.iter().take(32) {
+            sim_exact_anchor.blocks.insert(
+                desc.key,
+                BlockMeta {
+                    scope: eff_scope,
+                    raw_scope: scope,
+                    prefix_seed: 1111,
+                    block_idx: desc.block_idx,
+                    bytes: hw.block_bytes,
+                    tier: StorageTier::HostRam,
+                    clean_in_peer: false,
+                    clean_in_ram: true,
+                    clean_in_nvme: false,
+                    dirty: false,
+                    dirty_version: 0,
+                    last_access_ns: 0,
+                    active_pins: 0,
+                    known_sharers: 1,
+                    multi_turn_active: false,
+                    superseded: false,
+                    hint_retained_until_ns: 0,
+                    pending_deadline_ns: None,
+                    prefetched_tag: None,
+                },
+            );
+            sim_exact_anchor.insert_into_tier_accounting(
+                desc.key,
+                StorageTier::HostRam,
+                hw.block_bytes,
+            );
+        }
+        sim_exact_anchor.insert_anchor_in_tier(
+            AnchorKey {
+                scope: eff_scope,
+                block_digest: descs[31].key.content_digest,
+                token_pos: 32 * 128,
+            },
+            SemanticAnchorKind::PostDecode,
+            32 * 128,
+            StorageTier::HostRam,
+            1,
+            true,
+        );
+        sim_exact_anchor.run();
+        let m_exact = sim_exact_anchor.finish_metrics();
+        assert_eq!(m_exact.recompute_tokens, 0);
+    }
+
+    #[test]
+    fn block_key_honors_tenant_isolation_toggle_on_shared_system_prefix() {
+        let tenant_a = TenantCacheScope::from_label("client-alpha");
+        let tenant_b = TenantCacheScope::from_label("client-beta");
+        let shared_root_tokens = 4_224usize;
+        let shared_seed = 0xCAFE_BEEFu64;
+
+        // With isolation OFF, shared prefix blocks map to GLOBAL [0u8; 32].
+        let k_a_off = BlockKey::compute_with_isolation(tenant_a, false, shared_seed, 0, 0);
+        let k_b_off = BlockKey::compute_with_isolation(tenant_b, false, shared_seed, 0, 0);
+        assert_eq!(k_a_off.scope, TenantCacheScope::GLOBAL);
+        assert_eq!(k_a_off, k_b_off);
+
+        // With isolation ON, distinct tenants produce strictly disjoint BlockKeys.
+        let k_a_on = BlockKey::compute_with_isolation(tenant_a, true, shared_seed, 0, 0);
+        let k_b_on = BlockKey::compute_with_isolation(tenant_b, true, shared_seed, 0, 0);
+        assert_ne!(k_a_on, k_b_on);
+
+        let hw = HardwareProfile::single_gpu_3090();
+        let trace = WorkloadTrace {
+            workload_id: WorkloadId::W1_MultiUserChat,
+            seed: 91,
+            requests: vec![
+                SimRequest {
+                    req_id: 0,
+                    session_id: 1,
+                    tenant_index: 0,
+                    scope: tenant_a,
+                    arrival_ns: 0,
+                    kind: RequestKind::InteractiveChat,
+                    prefix_seed: 1001,
+                    prefix_tokens: 0,
+                    new_tokens: shared_root_tokens + 512,
+                    branch_id: 0,
+                    pre_parked_on_nvme: false,
+                    ttft_slo_ms: 1_000.0,
+                    cancel_after_ms: None,
+                    expected_sharers: 2,
+                    multi_turn_active: false,
+                    shared_prefix_seed: Some(shared_seed),
+                    shared_prefix_tokens: shared_root_tokens,
+                },
+                SimRequest {
+                    req_id: 1,
+                    session_id: 2,
+                    tenant_index: 1,
+                    scope: tenant_b,
+                    arrival_ns: 5_000_000_000,
+                    kind: RequestKind::InteractiveChat,
+                    prefix_seed: 2002,
+                    prefix_tokens: shared_root_tokens,
+                    new_tokens: 512,
+                    branch_id: 0,
+                    pre_parked_on_nvme: false,
+                    ttft_slo_ms: 1_000.0,
+                    cancel_after_ms: None,
+                    expected_sharers: 1,
+                    multi_turn_active: false,
+                    shared_prefix_seed: Some(shared_seed),
+                    shared_prefix_tokens: shared_root_tokens,
+                },
+            ],
+            hints: vec![],
+        };
+
+        let m_iso_on = run_simulation(&hw, &PolicyArm::ArmE_CombinedEngineOnly.policy(), &trace)
+            .expect("iso on");
+        assert_eq!(m_iso_on.cross_tenant_hits, 0);
+        assert_eq!(m_iso_on.gpu_hit_rate_pct, 0.0);
+
+        let mut shared_policy = PolicyArm::ArmE_CombinedEngineOnly.policy();
+        shared_policy.tenant_isolation_enforced = false;
+        let m_iso_off = run_simulation(&hw, &shared_policy, &trace).expect("iso off");
+        assert_eq!(m_iso_off.gpu_hit_rate_pct, 100.0);
+        assert!(m_iso_off.dedup_blocks_reused >= 33);
+    }
+
+    #[test]
+    fn pooled_sessions_and_session_parking_eliminate_idle_cell_starvation() {
+        let hw = HardwareProfile::single_gpu_3090();
+        let scopes = tenant_scopes();
+
+        // Part A: 16 sequential 32K requests reuse `ArmA`'s 1 retained idle slot via `Pool::take`
+        // (`deferred_alloc_failures == 0`), while `ArmE` parks immediately reclaiming all cells.
+        let mut seq_requests = Vec::new();
+        for i in 0..16usize {
+            seq_requests.push(SimRequest {
+                req_id: i,
+                session_id: i,
+                tenant_index: i % 3,
+                scope: scopes[i % 3],
+                arrival_ns: (i as u64) * 8_500_000_000,
+                kind: RequestKind::InteractiveChat,
+                prefix_seed: 0xD000 + i as u64,
+                prefix_tokens: 0,
+                new_tokens: 32 * 1024,
+                branch_id: 0,
+                pre_parked_on_nvme: false,
+                ttft_slo_ms: 10_000.0,
+                cancel_after_ms: None,
+                expected_sharers: 1,
+                multi_turn_active: true,
+                shared_prefix_seed: None,
+                shared_prefix_tokens: 0,
+            });
+        }
+        let seq_trace = WorkloadTrace {
+            workload_id: WorkloadId::W3_MemoryPressure,
+            seed: 44,
+            requests: seq_requests,
+            hints: vec![],
+        };
+        let seq_a =
+            run_simulation(&hw, &PolicyArm::ArmA_ExistingLru.policy(), &seq_trace).expect("ArmA");
+        let seq_e = run_simulation(
+            &hw,
+            &PolicyArm::ArmE_CombinedEngineOnly.policy(),
+            &seq_trace,
+        )
+        .expect("ArmE");
+        assert_eq!(seq_a.deferred_alloc_failures, 0);
+        assert_eq!(seq_a.reclaimed_cells_total, 0);
+        assert_eq!(seq_e.deferred_alloc_failures, 0);
+        assert!(seq_e.reclaimed_cells_total > 0);
+
+        // Part B: When live concurrent demand exceeds `cell_pool_total_cells` (`253,271`), admission
+        // genuinely defers without overcommitting `CellPool`, while `ArmE` reclaims cells immediately
+        // upon each completion.
+        let pressure_trace = WorkloadTrace {
+            workload_id: WorkloadId::W3_MemoryPressure,
+            seed: 45,
+            requests: vec![
+                SimRequest {
+                    req_id: 0,
+                    session_id: 0,
+                    tenant_index: 0,
+                    scope: scopes[0],
+                    arrival_ns: 0,
+                    kind: RequestKind::InteractiveChat,
+                    prefix_seed: 0xE000,
+                    prefix_tokens: 0,
+                    new_tokens: 130 * 1024,
+                    branch_id: 0,
+                    pre_parked_on_nvme: false,
+                    ttft_slo_ms: 40_000.0,
+                    cancel_after_ms: None,
+                    expected_sharers: 1,
+                    multi_turn_active: false,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
+                },
+                SimRequest {
+                    req_id: 1,
+                    session_id: 1,
+                    tenant_index: 1,
+                    scope: scopes[1],
+                    arrival_ns: 1_000_000_000,
+                    kind: RequestKind::InteractiveChat,
+                    prefix_seed: 0xE001,
+                    prefix_tokens: 0,
+                    new_tokens: 130 * 1024,
+                    branch_id: 0,
+                    pre_parked_on_nvme: false,
+                    ttft_slo_ms: 80_000.0,
+                    cancel_after_ms: None,
+                    expected_sharers: 1,
+                    multi_turn_active: false,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
+                },
+            ],
+            hints: vec![],
+        };
+        let ov_a = run_simulation(&hw, &PolicyArm::ArmA_ExistingLru.policy(), &pressure_trace)
+            .expect("overlap ArmA");
+        let ov_e = run_simulation(
+            &hw,
+            &PolicyArm::ArmE_CombinedEngineOnly.policy(),
+            &pressure_trace,
+        )
+        .expect("overlap ArmE");
+        assert!(ov_a.deferred_alloc_failures > 0);
+        assert!(ov_e.deferred_alloc_failures > 0);
+        assert_eq!(ov_a.reclaimed_cells_total, 0);
+        assert!(ov_e.reclaimed_cells_total > 0);
+    }
+
+    #[test]
+    fn downclock_hysteresis_charges_18_5s_tail_and_109_5w_loaded_idle() {
+        let hw = HardwareProfile::single_gpu_3090();
+        let scope = TenantCacheScope::from_label("idle-power");
+        let trace = WorkloadTrace {
+            workload_id: WorkloadId::W1_MultiUserChat,
+            seed: 3,
+            requests: vec![
+                SimRequest {
+                    req_id: 0,
+                    session_id: 1,
+                    tenant_index: 0,
+                    scope,
+                    arrival_ns: 0,
+                    kind: RequestKind::InteractiveChat,
+                    prefix_seed: 1,
+                    prefix_tokens: 0,
+                    new_tokens: 512,
+                    branch_id: 0,
+                    pre_parked_on_nvme: false,
+                    ttft_slo_ms: 2_000.0,
+                    cancel_after_ms: None,
+                    expected_sharers: 1,
+                    multi_turn_active: false,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
+                },
+                SimRequest {
+                    req_id: 1,
+                    session_id: 2,
+                    tenant_index: 0,
+                    scope,
+                    arrival_ns: 30_000_000_000, // 30 s later -> 18.5s tail + ~11.3s settled idle
+                    kind: RequestKind::InteractiveChat,
+                    prefix_seed: 2,
+                    prefix_tokens: 0,
+                    new_tokens: 512,
+                    branch_id: 0,
+                    pre_parked_on_nvme: false,
+                    ttft_slo_ms: 2_000.0,
+                    cancel_after_ms: None,
+                    expected_sharers: 1,
+                    multi_turn_active: false,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
+                },
+            ],
+            hints: vec![],
+        };
+
+        let m = run_simulation(&hw, &PolicyArm::ArmE_CombinedEngineOnly.policy(), &trace)
+            .expect("idle power");
+        // 18.5s * 185W = 3,422.5 J
+        assert!((m.idle_tail_joules - 18.5 * 185.0).abs() < 1e-3);
+        // Remaining ~11s at 109.5W (~1,200 J)
+        assert!(m.loaded_idle_joules > 1_150.0 && m.loaded_idle_joules < 1_300.0);
+    }
+
+    #[test]
+    fn rtx3090_calibration_reproduces_capacity_safe_vs_memory_pressure_split() {
+        let hw = HardwareProfile::single_gpu_3090();
+        let arm_a = PolicyArm::ArmA_ExistingLru.policy();
+        let arm_e = PolicyArm::ArmE_CombinedEngineOnly.policy();
+
+        for conc in [4usize, 8, 16] {
+            let safe_trace = WorkloadTrace::calibration_multiuser(false, conc, 2026);
+            let safe_a = run_simulation(&hw, &arm_a, &safe_trace).expect("safe ArmA");
+            let safe_e = run_simulation(&hw, &arm_e, &safe_trace).expect("safe ArmE");
+            assert!(safe_a.slo_goodput_rps > 0.0);
+            assert!(safe_e.slo_goodput_rps >= safe_a.slo_goodput_rps * 0.95);
+
+            let pressure_trace = WorkloadTrace::calibration_multiuser(true, conc, 2026);
+            let pres_a = run_simulation(&hw, &arm_a, &pressure_trace).expect("pressure ArmA");
+            let pres_e = run_simulation(&hw, &arm_e, &pressure_trace).expect("pressure ArmE");
+
+            // Under memory pressure, Honeycomb session parking + Semantic GDN Anchors reclaims
+            // 100% of idle CellLeases and improves SLO goodput & energy efficiency.
+            assert!(
+                pres_e.deferred_alloc_failures <= pres_a.deferred_alloc_failures,
+                "conc={conc}: expected ArmE alloc failures ({}) <= ArmA ({})",
+                pres_e.deferred_alloc_failures,
+                pres_a.deferred_alloc_failures
+            );
+            assert!(
+                pres_e.reclaimed_cells_total > pres_a.reclaimed_cells_total,
+                "conc={conc}: expected ArmE reclaimed cells > ArmA"
+            );
+            assert!(
+                pres_e.dedup_blocks_reused > 0,
+                "conc={conc}: expected positive block dedup reuse"
+            );
+            assert!(
+                pres_e.nvme_write_amplification >= 1.0 && pres_e.nvme_write_amplification <= 2.5,
+                "conc={conc}: expected bounded NVMe WA in [1.0, 2.5], got {}",
+                pres_e.nvme_write_amplification
+            );
+            assert!(
+                pres_e.slo_goodput_rps >= pres_a.slo_goodput_rps,
+                "conc={conc}: expected ArmE goodput ({:.3}) >= ArmA ({:.3})",
+                pres_e.slo_goodput_rps,
+                pres_a.slo_goodput_rps
+            );
+            assert!(
+                pres_e.joules_per_timely_tok <= pres_a.joules_per_timely_tok,
+                "conc={conc}: expected ArmE J/timely_tok ({:.3}) <= ArmA ({:.3})",
+                pres_e.joules_per_timely_tok,
+                pres_a.joules_per_timely_tok
+            );
+        }
+    }
+
+    #[test]
+    fn waiting_growth_loop_completes_multiple_zero_slack_slots_with_empty_queue() {
+        let hw = HardwareProfile::single_gpu_3090();
+        let policy = PolicyArm::ArmE_CombinedEngineOnly.policy();
+        let scope = TenantCacheScope::from_label("wait-growth");
+        let cap = hw.cell_pool_total_cells;
+        let lease_a = 126_635usize;
+        let lease_b = cap - lease_a;
+        assert_eq!(lease_a + lease_b, cap);
+
+        // Subcase 1: two concurrent `WaitingGrowth` slots both at `avail_decode == 0` with an empty
+        // `ready_queue`. Both must drain without stalling and return `cell_pool_used_cells` to 0.
+        let trace_two = WorkloadTrace {
+            workload_id: WorkloadId::W3_MemoryPressure,
+            seed: 99,
+            requests: (0..2usize)
+                .map(|i| SimRequest {
+                    req_id: i,
+                    session_id: i,
+                    tenant_index: 0,
+                    scope,
+                    arrival_ns: 0,
+                    kind: RequestKind::InteractiveChat,
+                    prefix_seed: 0xF000 + i as u64,
+                    prefix_tokens: 0,
+                    new_tokens: if i == 0 { lease_a } else { lease_b },
+                    branch_id: 0,
+                    pre_parked_on_nvme: false,
+                    ttft_slo_ms: 60_000.0,
+                    cancel_after_ms: None,
+                    expected_sharers: 1,
+                    multi_turn_active: false,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
+                })
+                .collect(),
+            hints: vec![],
+        };
+
+        let mut sim = Simulator::new(&hw, &policy, &trace_two);
+        sim.events.clear();
+        sim.ready_queue.clear();
+        sim.cell_pool_used_cells = cap;
+        for (i, leased) in [lease_a, lease_b].into_iter().enumerate() {
+            sim.results.push(RequestExecResult {
+                req_id: i,
+                completion_ns: 1_000_000,
+                ttft_ms: 1.0,
+                resume_stall_ms: None,
+                queue_wait_ms: 0.0,
+                cold_wait_ms: None,
+                met_slo: true,
+                completed_tokens: (leased + 16) as u64,
+            });
+            sim.active_slots.push(ActiveSlot {
+                req_id: i,
+                effective_scope: scope,
+                prefix_seed: 0xF000 + i as u64,
+                branch_id: 0,
+                prompt_tokens: leased,
+                cells_leased: leased,
+                remaining_decode_steps: 16,
+                phase: SlotPhase::WaitingGrowth,
+                pinned_keys: Vec::new(),
+                all_keys: Vec::new(),
+                shared_root_key: None,
+                fork_key: None,
+                pre_think_key: None,
+                post_decode_key: None,
+                decode_tokens_total: 16,
+            });
+        }
+
+        sim.dispatch_gpu_work();
+        sim.run();
+        assert!(sim.active_slots.is_empty());
+        assert_eq!(sim.cell_pool_used_cells, 0);
+        let m = sim.finish_metrics();
+        assert_eq!(m.completed_requests, m.total_requests);
+
+        // Subcase 2: 3 `WaitingGrowth` slots at `avail_decode == 0` where completing Slot 0 frees
+        // cells for Slots 1 and 2 to resume into `Decoding` and complete cleanly.
+        let trace_three = WorkloadTrace {
+            workload_id: WorkloadId::W3_MemoryPressure,
+            seed: 100,
+            requests: (0..3usize)
+                .map(|i| SimRequest {
+                    req_id: i,
+                    session_id: i,
+                    tenant_index: 0,
+                    scope,
+                    arrival_ns: 0,
+                    kind: RequestKind::InteractiveChat,
+                    prefix_seed: 0xF100 + i as u64,
+                    prefix_tokens: 0,
+                    new_tokens: match i {
+                        0 | 1 => 100_000,
+                        _ => cap - 200_000,
+                    },
+                    branch_id: 0,
+                    pre_parked_on_nvme: false,
+                    ttft_slo_ms: 60_000.0,
+                    cancel_after_ms: None,
+                    expected_sharers: 1,
+                    multi_turn_active: false,
+                    shared_prefix_seed: None,
+                    shared_prefix_tokens: 0,
+                })
+                .collect(),
+            hints: vec![],
+        };
+        let mut sim3 = Simulator::new(&hw, &policy, &trace_three);
+        sim3.events.clear();
+        sim3.ready_queue.clear();
+        sim3.cell_pool_used_cells = cap;
+        for (i, leased) in [100_000usize, 100_000, cap - 200_000]
+            .into_iter()
+            .enumerate()
+        {
+            sim3.results.push(RequestExecResult {
+                req_id: i,
+                completion_ns: 1_000_000,
+                ttft_ms: 1.0,
+                resume_stall_ms: None,
+                queue_wait_ms: 0.0,
+                cold_wait_ms: None,
+                met_slo: true,
+                completed_tokens: (leased + 16) as u64,
+            });
+            sim3.active_slots.push(ActiveSlot {
+                req_id: i,
+                effective_scope: scope,
+                prefix_seed: 0xF100 + i as u64,
+                branch_id: 0,
+                prompt_tokens: leased,
+                cells_leased: leased,
+                remaining_decode_steps: 16,
+                phase: SlotPhase::WaitingGrowth,
+                pinned_keys: Vec::new(),
+                all_keys: Vec::new(),
+                shared_root_key: None,
+                fork_key: None,
+                pre_think_key: None,
+                post_decode_key: None,
+                decode_tokens_total: 16,
+            });
+        }
+        sim3.dispatch_gpu_work();
+        sim3.run();
+        assert!(sim3.active_slots.is_empty());
+        assert_eq!(sim3.cell_pool_used_cells, 0);
+        let m3 = sim3.finish_metrics();
+        assert_eq!(m3.completed_requests, m3.total_requests);
     }
 }
