@@ -77,6 +77,7 @@ pub(in crate::kernels::cuda) mod attn_decode_loop;
 pub(in crate::kernels::cuda) mod attn_decode_q8;
 pub(in crate::kernels::cuda) mod attn_prep;
 pub(in crate::kernels::cuda) mod block_ops;
+pub(in crate::kernels::cuda) mod cert_head_screen;
 pub(in crate::kernels::cuda) mod correct_draft_logits_bf16;
 pub(in crate::kernels::cuda) mod dense_gemv;
 pub(in crate::kernels::cuda) mod depth_attention;

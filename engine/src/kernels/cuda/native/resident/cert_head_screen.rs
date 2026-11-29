@@ -1,0 +1,203 @@
+//! Raw FFI to `inference_cuda_cert_head_screen_launch` of `native/resident/cert_head_screen.cu`
+//! (declared in `native/resident/cert_head_screen.h`). Child of `native::resident`.
+//!
+//! Safety invariants this module relies on:
+//! - `RawRange::new` proved every range inside its live device allocation. This module re-proves
+//!   the dimension limits, byte sizes, alignments, and that all four written spans (`bounds_out`,
+//!   `state`, `cand_ids`, `cand_count`) are mutually disjoint and disjoint from all five read
+//!   spans (`w_q`, `row_scale`, `err_l2`, `err_linf`, `x`). The C entry repeats these checks on
+//!   the raw device addresses before any CUDA call.
+//! - Launch-only: a fault in queued work surfaces at the next synchronize; allocations stay valid
+//!   until then because `inference_cuda_free` synchronizes the device first.
+//! - Every call runs under the process dispatch guard on the thread that owns the context. No raw
+//!   pointer and no unsafe function leaves this module.
+
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "staged for the resident decode step")
+)]
+
+use std::ffi::{c_int, c_void};
+use std::mem::{offset_of, size_of};
+
+use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
+
+/// Byte footprint of `inference_cuda_cert_head_screen_state`.
+pub(in crate::kernels::cuda) const STATE_BYTES: usize = 32;
+/// Maximum vocabulary size accepted by the kernel (`2^30`).
+pub(in crate::kernels::cuda) const MAX_VOCAB: usize = 1 << 30;
+/// Maximum hidden width accepted by the kernel (`2^24`).
+pub(in crate::kernels::cuda) const MAX_HIDDEN: usize = 1 << 24;
+
+unsafe extern "C" {
+    #[link_name = "inference_cuda_cert_head_screen_launch"]
+    fn cert_head_screen_launch_raw(
+        args: *const CertHeadScreenArgsRepr,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+}
+
+/// Mirror of `inference_cuda_cert_head_screen_args`, field for field.
+#[repr(C)]
+struct CertHeadScreenArgsRepr {
+    w_q: *const c_void,
+    row_scale: *const c_void,
+    err_l2: *const c_void,
+    err_linf: *const c_void,
+    x: *const c_void,
+    bounds_out: *mut c_void,
+    state: *mut c_void,
+    cand_ids: *mut c_void,
+    cand_count: *mut c_void,
+    vocab: usize,
+    hidden: usize,
+    max_candidates: usize,
+}
+
+const _: () = assert!(
+    size_of::<CertHeadScreenArgsRepr>() == 96
+        && offset_of!(CertHeadScreenArgsRepr, w_q) == 0
+        && offset_of!(CertHeadScreenArgsRepr, row_scale) == 8
+        && offset_of!(CertHeadScreenArgsRepr, err_l2) == 16
+        && offset_of!(CertHeadScreenArgsRepr, err_linf) == 24
+        && offset_of!(CertHeadScreenArgsRepr, x) == 32
+        && offset_of!(CertHeadScreenArgsRepr, bounds_out) == 40
+        && offset_of!(CertHeadScreenArgsRepr, state) == 48
+        && offset_of!(CertHeadScreenArgsRepr, cand_ids) == 56
+        && offset_of!(CertHeadScreenArgsRepr, cand_count) == 64
+        && offset_of!(CertHeadScreenArgsRepr, vocab) == 72
+        && offset_of!(CertHeadScreenArgsRepr, hidden) == 80
+        && offset_of!(CertHeadScreenArgsRepr, max_candidates) == 88
+);
+
+pub(in crate::kernels::cuda) struct CertHeadScreenRaw<'a> {
+    pub(in crate::kernels::cuda) w_q: RawRange<'a>,
+    pub(in crate::kernels::cuda) row_scale: RawRange<'a>,
+    pub(in crate::kernels::cuda) err_l2: RawRange<'a>,
+    pub(in crate::kernels::cuda) err_linf: RawRange<'a>,
+    pub(in crate::kernels::cuda) x: RawRange<'a>,
+    pub(in crate::kernels::cuda) bounds_out: RawRange<'a>,
+    pub(in crate::kernels::cuda) state: RawRange<'a>,
+    pub(in crate::kernels::cuda) cand_ids: RawRange<'a>,
+    pub(in crate::kernels::cuda) cand_count: RawRange<'a>,
+    pub(in crate::kernels::cuda) vocab: usize,
+    pub(in crate::kernels::cuda) hidden: usize,
+    pub(in crate::kernels::cuda) max_candidates: usize,
+}
+
+fn check_cert_head_screen(call: &CertHeadScreenRaw<'_>) -> Result<(), DeviceFailure> {
+    if !(1..=MAX_VOCAB).contains(&call.vocab)
+        || !(1..=MAX_HIDDEN).contains(&call.hidden)
+        || !(1..=MAX_VOCAB).contains(&call.max_candidates)
+    {
+        return Err(invalid_argument());
+    }
+
+    let w_q_bytes = call
+        .vocab
+        .checked_mul(call.hidden)
+        .ok_or_else(invalid_argument)?;
+    let scale_bytes = call
+        .vocab
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(invalid_argument)?;
+    let err_bytes = call
+        .vocab
+        .checked_mul(size_of::<f64>())
+        .ok_or_else(invalid_argument)?;
+    let x_bytes = call
+        .hidden
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(invalid_argument)?;
+    let bounds_bytes = call
+        .vocab
+        .checked_mul(2 * size_of::<f64>())
+        .ok_or_else(invalid_argument)?;
+    let cand_ids_bytes = call
+        .max_candidates
+        .checked_mul(size_of::<u32>())
+        .ok_or_else(invalid_argument)?;
+    let cand_count_bytes = size_of::<u32>();
+
+    let sized = call.w_q.bytes >= w_q_bytes
+        && call.row_scale.bytes >= scale_bytes
+        && call.err_l2.bytes >= err_bytes
+        && call.err_linf.bytes >= err_bytes
+        && call.x.bytes >= x_bytes
+        && call.bounds_out.bytes >= bounds_bytes
+        && call.state.bytes >= STATE_BYTES
+        && call.cand_ids.bytes >= cand_ids_bytes
+        && call.cand_count.bytes >= cand_count_bytes;
+
+    let aligned = call.row_scale.offset.is_multiple_of(4)
+        && call.err_l2.offset.is_multiple_of(8)
+        && call.err_linf.offset.is_multiple_of(8)
+        && call.x.offset.is_multiple_of(4)
+        && call.bounds_out.offset.is_multiple_of(8)
+        && call.state.offset.is_multiple_of(8)
+        && call.cand_ids.offset.is_multiple_of(4)
+        && call.cand_count.offset.is_multiple_of(4);
+
+    if !(sized && aligned) {
+        return Err(invalid_argument());
+    }
+
+    let outputs = [
+        Span::of(&call.bounds_out, bounds_bytes),
+        Span::of(&call.state, STATE_BYTES),
+        Span::of(&call.cand_ids, cand_ids_bytes),
+        Span::of(&call.cand_count, cand_count_bytes),
+    ];
+    let inputs = [
+        Span::of(&call.w_q, w_q_bytes),
+        Span::of(&call.row_scale, scale_bytes),
+        Span::of(&call.err_l2, err_bytes),
+        Span::of(&call.err_linf, err_bytes),
+        Span::of(&call.x, x_bytes),
+    ];
+
+    for (i, out) in outputs.iter().enumerate() {
+        for other_out in &outputs[i + 1..] {
+            if !out.apart(other_out) {
+                return Err(invalid_argument());
+            }
+        }
+        for inp in &inputs {
+            if !out.apart(inp) {
+                return Err(invalid_argument());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(in crate::kernels::cuda) fn cert_head_screen_launch(
+    stream: &RawStream,
+    call: &CertHeadScreenRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    check_cert_head_screen(call)?;
+    let args = CertHeadScreenArgsRepr {
+        w_q: call.w_q.address().cast_const(),
+        row_scale: call.row_scale.address().cast_const(),
+        err_l2: call.err_l2.address().cast_const(),
+        err_linf: call.err_linf.address().cast_const(),
+        x: call.x.address().cast_const(),
+        bounds_out: call.bounds_out.address(),
+        state: call.state.address(),
+        cand_ids: call.cand_ids.address(),
+        cand_count: call.cand_count.address(),
+        vocab: call.vocab,
+        hidden: call.hidden,
+        max_candidates: call.max_candidates,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: `check_cert_head_screen` proved every range inside its live allocation,
+    // large enough, aligned, and all written spans mutually disjoint and disjoint from
+    // all read spans; the C entry repeats the checks on the addresses. Allocations stay
+    // valid until queued work finishes because `inference_cuda_free` synchronizes first.
+    let status =
+        unsafe { cert_head_screen_launch_raw(&raw const args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}

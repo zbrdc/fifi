@@ -85,6 +85,7 @@ pub(crate) mod attn_decode_loop;
 pub(crate) mod attn_decode_q8;
 pub(crate) mod attn_prep;
 pub(crate) mod block_ops;
+pub(crate) mod cert_head_screen;
 pub(crate) mod correct_draft_logits_bf16;
 pub(crate) mod dense_gemv;
 pub(crate) mod depth_attention;
