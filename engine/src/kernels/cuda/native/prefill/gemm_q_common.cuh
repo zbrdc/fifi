@@ -232,6 +232,26 @@ __device__ __forceinline__ float ue4m3_to_fp32_half(uint8_t x) {
  * Host Helpers (per-device function attributes, occupancy, sizing, alignment)
  * ============================================================================ */
 
+/* L2-aware super-tile CTA rasterization: exact bijection pid in [0, tiles_m * tiles_n) <-> (tm, tn).
+ * Groups GROUP_M adjacent M-tiles across all N-tiles so concurrent CTAs share weight rows in L2
+ * without tail-group skew when tiles_m is not a multiple of GROUP_M. */
+template <int GROUP_M>
+__device__ __forceinline__ void swizzle_tile_2d(
+        int pid, int tiles_m, int tiles_n, int &tm, int &tn) {
+    if constexpr (GROUP_M <= 1) {
+        tn = pid / tiles_m;
+        tm = pid - tn * tiles_m;
+    } else {
+        const int group_size = GROUP_M * tiles_n;
+        const int gid = pid / group_size;
+        const int first_tm = gid * GROUP_M;
+        const int gm = min(GROUP_M, tiles_m - first_tm);
+        const int in_g = pid - gid * group_size;
+        tm = first_tm + (in_g % gm);
+        tn = in_g / gm;
+    }
+}
+
 __host__ __device__ __forceinline__ int pad16(int v) {
     return (v + 15) & ~15;
 }

@@ -351,10 +351,16 @@ q4k_mma_dp_kernel(
         ? dst
         : (dst + static_cast<size_t>(blockIdx.z) * static_cast<size_t>(m) * static_cast<size_t>(rows));
     const int out_ld = (split_k == 1) ? ld : rows;
+    const int tiles_m = static_cast<int>(gridDim.x);
+    const int tiles_n = static_cast<int>(gridDim.y);
+    int tm, tn;
+    swizzle_tile_2d<4>(
+        static_cast<int>(blockIdx.x) + static_cast<int>(blockIdx.y) * tiles_m,
+        tiles_m, tiles_n, tm, tn);
     process_q4k_tile<BM, BN, WARPS_M, WARPS_N, false, false>(
         smem, w, x_qs, x_ds, out_base, nullptr, nullptr, 0u, nullptr, nullptr, nullptr,
         rows, m, m, m_pad, out_ld, n_k256,
-        static_cast<int>(blockIdx.x) * BM, static_cast<int>(blockIdx.y) * BN,
+        tm * BM, tn * BN,
         kb_start, kb_end);
 #else
     (void)w; (void)x_qs; (void)x_ds; (void)dst;
