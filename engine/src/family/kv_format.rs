@@ -12,6 +12,7 @@
 //! | `F32` | `heads*dim*4` | — |
 //! | `Bf16` | `heads*dim*2` | — |
 //! | `Int8 { group, scale_bytes }` | `heads*dim` | `heads*(dim/group)*scale_bytes` |
+//! | `Int4 { group, scale_bytes }` | `heads*(dim/2)` | `heads*(dim/group)*scale_bytes` |
 //! | `Affine8 { group, param_bytes }` | `heads*dim` | `heads*(dim/group)*param_bytes*2` |
 //!
 //! The two Int8 shapes are byte-equal at `{ group: 32, scale_bytes: 1 }` vs
@@ -30,6 +31,12 @@ pub(crate) enum KvFormat {
     Bf16,
     /// 1-byte codes, `scale_bytes` of scale per group of `group` elements.
     Int8 { group: u32, scale_bytes: u32 },
+    /// 4-bit packed codes (2 elements per byte), `scale_bytes` of scale per group of `group` elements.
+    #[allow(
+        dead_code,
+        reason = "KV-format-agnostic layout variant exercised by dormant block tests and staged 4-bit kernels"
+    )]
+    Int4 { group: u32, scale_bytes: u32 },
     /// 1-byte affine codes, a scale AND a bias of `param_bytes` each per group.
     Affine8 { group: u32, param_bytes: u32 },
 }
@@ -57,12 +64,20 @@ impl KvFormat {
     /// position, checked.
     pub(crate) fn payload_bytes(self, row: KvRowShape) -> Result<u64, EngError> {
         let elements = checked_mul2(row.heads_kv, row.head_dim)?;
-        let element_bytes = match self {
-            Self::F16 | Self::Bf16 => 2,
-            Self::F32 => 4,
-            Self::Int8 { .. } | Self::Affine8 { .. } => 1,
-        };
-        checked_mul2(elements, element_bytes)
+        match self {
+            Self::F16 | Self::Bf16 => checked_mul2(elements, 2),
+            Self::F32 => checked_mul2(elements, 4),
+            Self::Int8 { .. } | Self::Affine8 { .. } => Ok(elements),
+            Self::Int4 { .. } => {
+                if !row.head_dim.is_multiple_of(2) {
+                    return Err(EngError::BadRequest(format!(
+                        "kv format: Int4 requires even head_dim, got {}",
+                        row.head_dim
+                    )));
+                }
+                checked_mul2(row.heads_kv, row.head_dim / 2)
+            }
+        }
     }
 
     /// Scale (or scale-and-bias) bytes of one plane of one layer for one position:
@@ -70,7 +85,7 @@ impl KvFormat {
     pub(crate) fn scale_bytes(self, row: KvRowShape) -> Result<u64, EngError> {
         match self {
             Self::F16 | Self::F32 | Self::Bf16 => Ok(0),
-            Self::Int8 { group, scale_bytes } => {
+            Self::Int8 { group, scale_bytes } | Self::Int4 { group, scale_bytes } => {
                 let span = group_span(group, row.head_dim)?;
                 let groups = checked_mul2(row.heads_kv, row.head_dim / span)?;
                 checked_mul2(groups, u64::from(scale_bytes))
@@ -161,6 +176,29 @@ mod tests {
                 param_bytes: 1,
             }
             .scale_bytes(row)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn int4_g32_byte_counts_and_odd_head_dim_refusal() {
+        let row = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        let int4 = KvFormat::Int4 {
+            group: 32,
+            scale_bytes: 2,
+        };
+        assert_eq!(int4.payload_bytes(row).unwrap(), 256);
+        assert_eq!(int4.scale_bytes(row).unwrap(), 32);
+        assert_eq!(int4.plane_position_bytes(row).unwrap(), 288);
+        assert_eq!(int4.layer_position_bytes(row).unwrap(), 576);
+        assert!(
+            int4.payload_bytes(KvRowShape {
+                heads_kv: 2,
+                head_dim: 255,
+            })
             .is_err()
         );
     }

@@ -1,0 +1,603 @@
+//! Shared sparse-attention device resources, geometry admission, and projection basis.
+//!
+//! The sketch plane tracks the committed K state on the same append boundary as KV writes.
+//! Selection validity against the cache basis (prefix-restore rewind, plane allocation) is
+//! enforced by [`sketch_binding::SketchPrefix`]: the launch gate refuses any row whose visible
+//! keys exceed the session's contiguous sketch prefix.
+//!
+//! Admission is explicit and fail-closed: [`SparseExec::new`] computes the exact device bytes
+//! of every plane, requires `memory_info` headroom on top, and returns `BadRequest` rather than
+//! shrinking rank, capacity, or context length silently.
+
+use crate::EngError;
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange};
+
+/// Kernel bounds mirrored here so admission fails before allocation rather than on the first launch.
+mod bound {
+    pub(crate) const MAX_N_KV_HEAD: usize = 64;
+    pub(crate) const MAX_GROUP: usize = 16;
+    pub(crate) const MAX_PROJECTION: usize = 4096;
+    pub(crate) const MIN_HEAD_DIM: usize = 32;
+    pub(crate) const MAX_HEAD_DIM: usize = 1024;
+    /// Strictest member of the sparse chain: the decode wrapper only accepts `[128, 256]`.
+    pub(crate) const DECODE_HEAD_DIMS: [usize; 2] = [128, 256];
+    pub(crate) const MIN_RANK: usize = 2;
+}
+
+/// The attention geometry one sparse executor instance is sized for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SparseGeometry {
+    pub(crate) n_q_head: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) head_dim: usize,
+    /// Sparse-eligible (full-attention) layers; sliding layers stay dense.
+    pub(crate) layers: usize,
+    /// KV plane cells per head (linear-cache capacity).
+    pub(crate) capacity: usize,
+}
+
+/// Sparse selection policy parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SparseConfig {
+    pub(crate) rank: usize,
+    pub(crate) top_k: usize,
+    pub(crate) sink: usize,
+    pub(crate) recent: usize,
+}
+
+impl Default for SparseConfig {
+    fn default() -> Self {
+        Self {
+            rank: 16,
+            top_k: 256,
+            sink: 4,
+            recent: 64,
+        }
+    }
+}
+
+fn rule(detail: String) -> EngError {
+    EngError::BadRequest(format!("sparse exec: {detail}"))
+}
+
+impl SparseGeometry {
+    /// Query lanes per KV head required to divide `n_q_head` evenly.
+    pub(crate) fn group(&self) -> usize {
+        self.n_q_head / self.n_kv_head
+    }
+
+    /// Sparse plane index for `full_ordinal` within `0..layers`.
+    pub(crate) fn plane_of(&self, full_ordinal: usize) -> Option<usize> {
+        (full_ordinal < self.layers).then_some(full_ordinal)
+    }
+
+    pub(crate) fn check(&self, cfg: &SparseConfig) -> Result<(), EngError> {
+        let g = self.group();
+        if g == 0 || g > bound::MAX_GROUP || g * self.n_kv_head != self.n_q_head {
+            return Err(rule(format!(
+                "n_q_head {} over n_kv_head {} is not a group of 1 to {}",
+                self.n_q_head,
+                self.n_kv_head,
+                bound::MAX_GROUP
+            )));
+        }
+        if self.n_kv_head < 1 || self.n_kv_head > bound::MAX_N_KV_HEAD {
+            return Err(rule(format!("n_kv_head {} out of 1..=64", self.n_kv_head)));
+        }
+        if !self.head_dim.is_multiple_of(bound::MIN_HEAD_DIM)
+            || !(bound::MIN_HEAD_DIM..=bound::MAX_HEAD_DIM).contains(&self.head_dim)
+            || !bound::DECODE_HEAD_DIMS.contains(&self.head_dim)
+        {
+            return Err(rule(format!(
+                "head_dim {} invalid (chain supports {:?})",
+                self.head_dim,
+                bound::DECODE_HEAD_DIMS
+            )));
+        }
+        if self.layers < 1 || self.capacity < 1 {
+            return Err(rule("layers and capacity must be nonzero".into()));
+        }
+        if cfg.rank < bound::MIN_RANK || cfg.rank > self.head_dim {
+            return Err(rule(format!("rank {} out of 2..=head_dim", cfg.rank)));
+        }
+        if g * cfg.rank > bound::MAX_PROJECTION {
+            return Err(rule(format!(
+                "group {g} * rank {} exceeds the projection budget {}",
+                cfg.rank,
+                bound::MAX_PROJECTION
+            )));
+        }
+        if cfg.top_k < 1 || cfg.sink + cfg.recent >= self.capacity {
+            return Err(rule(format!(
+                "top_k {} / sink {} / recent {} leave no candidate of capacity {}",
+                cfg.top_k, cfg.sink, cfg.recent, self.capacity
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Exact device bytes of the persistent sparse planes plus the readback word.
+pub(crate) fn plane_bytes(geom: &SparseGeometry, cfg: &SparseConfig) -> u64 {
+    let (n_kv_head, layers, capacity) = (geom.n_kv_head, geom.layers, geom.capacity);
+    let sketch = layers as u64 * n_kv_head as u64 * capacity as u64 * cfg.rank as u64 * 2;
+    let basis = n_kv_head as u64 * cfg.rank as u64 * geom.head_dim as u64 * 4;
+    let scores = n_kv_head as u64 * capacity as u64 * 4;
+    let row = cfg.row();
+    let indices = n_kv_head as u64 * row as u64 * 4;
+    let counts = n_kv_head as u64 * 4;
+    sketch + basis + scores + indices + counts + 4
+}
+
+impl SparseConfig {
+    /// Selection row length written by top-K: picks plus forced sinks and recent cells.
+    pub(crate) fn row(&self) -> usize {
+        self.top_k + self.sink + self.recent
+    }
+
+    /// True when `visible_keys` exceeds the forced sink+recent bands, leaving at least one candidate.
+    pub(crate) fn basis_valid_for(&self, visible_keys: usize) -> bool {
+        visible_keys > self.sink + self.recent
+    }
+}
+
+/// Deterministic per-KV-head orthonormal projection basis (`rank` rows of `head_dim` f32s).
+pub(crate) fn projection_basis(n_kv_head: usize, head_dim: usize, rank: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; n_kv_head * rank * head_dim];
+    for head in 0..n_kv_head {
+        let mut state = splitmix64(head as u64 ^ 0x5eed_c0de);
+        let base = head * rank * head_dim;
+        for r in 0..rank {
+            let mut row = vec![0.0f32; head_dim];
+            for v in row.iter_mut() {
+                *v = normal(&mut state);
+            }
+            for p in 0..r {
+                let prev = &out[base + p * head_dim..base + (p + 1) * head_dim];
+                let dot: f32 = row.iter().zip(prev).map(|(a, b)| a * b).sum();
+                for (v, b) in row.iter_mut().zip(prev) {
+                    *v -= dot * b;
+                }
+            }
+            let norm: f32 = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for v in row.iter_mut() {
+                    *v /= norm;
+                }
+            }
+            out[base + r * head_dim..base + (r + 1) * head_dim].copy_from_slice(&row);
+        }
+    }
+    out
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Box-Muller sample from two uniform draws of the SplitMix stream.
+fn normal(state: &mut u64) -> f32 {
+    loop {
+        let a = splitmix64_next(state) as f64 / u64::MAX as f64;
+        let b = splitmix64_next(state) as f64 / u64::MAX as f64;
+        if a > f64::EPSILON {
+            return ((-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32;
+        }
+    }
+}
+
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Contiguous sketch-validity prefix of one session: selection may only consume cells
+/// appended by this session. Gapped appends or fresh checkpoint imports leave the prefix
+/// behind, keeping the sparse chain fail-closed.
+mod sketch_binding {
+    use std::cell::Cell;
+
+    pub(super) struct SketchPrefix(Cell<usize>);
+
+    impl SketchPrefix {
+        pub(super) const fn new() -> Self {
+            Self(Cell::new(0))
+        }
+
+        pub(super) fn get(&self) -> usize {
+            self.0.get()
+        }
+
+        pub(super) fn note_appended(&self, pos: usize) {
+            if pos == self.0.get() {
+                self.0.set(pos + 1);
+            }
+        }
+
+        pub(super) fn note_prefill(&self, p0: usize, rows: usize) {
+            if p0 == self.0.get() {
+                self.0.set(p0 + rows);
+            }
+        }
+
+        pub(super) fn note_restore(&self, pos: usize) {
+            self.0.set(self.0.get().min(pos));
+        }
+    }
+}
+
+/// Persistent sparse-attention device resources for one session executor instance.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct SparseExec {
+    basis: DeviceBuffer,
+    sketch: DeviceBuffer,
+    scores: DeviceBuffer,
+    indices: DeviceBuffer,
+    counts: DeviceBuffer,
+    status: DeviceBuffer,
+    fallbacks: std::cell::Cell<u64>,
+    launches: Vec<std::cell::Cell<u64>>,
+    sketch_prefix: sketch_binding::SketchPrefix,
+    geom: SparseGeometry,
+    cfg: SparseConfig,
+    /// Admitted device bytes for receipts and teardown logs.
+    pub(crate) admitted_bytes: u64,
+}
+
+#[cfg(feature = "native-cuda")]
+impl SparseExec {
+    /// Allocates every plane after an explicit fail-closed VRAM admission check requiring
+    /// `headroom` free bytes after the planes land.
+    pub(crate) fn new(
+        context: &CudaContext,
+        geom: SparseGeometry,
+        cfg: SparseConfig,
+        headroom: u64,
+    ) -> Result<Self, EngError> {
+        geom.check(&cfg)?;
+        let bytes = plane_bytes(&geom, &cfg);
+        let info = context.memory_info()?;
+        if (info.free as u64) < bytes.saturating_add(headroom) {
+            return Err(rule(format!(
+                "not admitted: needs {bytes} B with {headroom} B headroom, {} B free",
+                info.free
+            )));
+        }
+        let host_basis = projection_basis(geom.n_kv_head, geom.head_dim, cfg.rank);
+        let mut basis_bytes = Vec::with_capacity(host_basis.len() * 4);
+        for v in &host_basis {
+            basis_bytes.extend_from_slice(&v.to_ne_bytes());
+        }
+        let basis = context.upload(&basis_bytes)?;
+        let plane = geom.n_kv_head as u64 * geom.capacity as u64;
+        let sketch = context.allocate(
+            usize::try_from(plane * geom.layers as u64 * cfg.rank as u64 * 2)
+                .map_err(|_| rule("sketch plane above usize".into()))?,
+        )?;
+        let scores = context
+            .allocate(usize::try_from(plane * 4).map_err(|_| rule("scores above usize".into()))?)?;
+        let row = cfg.row() as u64;
+        let indices = context.allocate(
+            usize::try_from(geom.n_kv_head as u64 * row * 4)
+                .map_err(|_| rule("indices above usize".into()))?,
+        )?;
+        let counts = context.allocate(geom.n_kv_head * 4)?;
+        let status = context.allocate(4)?;
+        Ok(Self {
+            basis,
+            sketch,
+            scores,
+            indices,
+            counts,
+            status,
+            fallbacks: std::cell::Cell::new(0),
+            launches: vec![std::cell::Cell::new(0); geom.layers],
+            sketch_prefix: sketch_binding::SketchPrefix::new(),
+            geom,
+            cfg,
+            admitted_bytes: bytes,
+        })
+    }
+
+    /// Projection basis range for a scoring launch.
+    pub(crate) fn basis_range(&self) -> Result<DeviceRange<'_>, EngError> {
+        let bytes = self.geom.n_kv_head * self.cfg.rank * self.geom.head_dim * 4;
+        self.basis.range(0, bytes)
+    }
+
+    /// Sketch plane of `layer`, disjoint per layer so planes never alias.
+    pub(crate) fn sketch_plane(&self, layer: usize) -> Result<DeviceRange<'_>, EngError> {
+        if layer >= self.geom.layers {
+            return Err(rule(format!(
+                "layer {layer} is not one of 0..{}",
+                self.geom.layers
+            )));
+        }
+        let stride = self.geom.n_kv_head * self.geom.capacity * self.cfg.rank * 2;
+        self.sketch.range(layer * stride, stride)
+    }
+
+    /// Score plane for a scoring launch: `f32 [n_kv_head][capacity]`.
+    pub(crate) fn scores_range(&self) -> Result<DeviceRange<'_>, EngError> {
+        let bytes = self.geom.n_kv_head * self.geom.capacity * 4;
+        self.scores.range(0, bytes)
+    }
+
+    /// Selection row output: `u32 [n_kv_head][top_k + sink + recent]`.
+    pub(crate) fn indices_range(&self) -> Result<DeviceRange<'_>, EngError> {
+        let bytes = self.geom.n_kv_head * self.cfg.row() * 4;
+        self.indices.range(0, bytes)
+    }
+
+    /// Per-KV-head pick counts: `u32 [n_kv_head]`.
+    pub(crate) fn counts_range(&self) -> Result<DeviceRange<'_>, EngError> {
+        self.counts.range(0, self.geom.n_kv_head * 4)
+    }
+
+    /// Private decode status word (`u32` mask; read via `sparse_decode::status_refused`).
+    pub(crate) fn status_range(&self) -> Result<DeviceRange<'_>, EngError> {
+        self.status.range(0, 4)
+    }
+
+    pub(crate) fn cfg(&self) -> &SparseConfig {
+        &self.cfg
+    }
+
+    /// Sparse plane index for `full_ordinal` within the admitted plane count.
+    pub(crate) fn plane_of(&self, full_ordinal: usize) -> Option<usize> {
+        self.geom.plane_of(full_ordinal)
+    }
+
+    pub(crate) fn rank(&self) -> usize {
+        self.cfg.rank
+    }
+
+    pub(crate) fn cells(&self) -> usize {
+        self.geom.capacity
+    }
+
+    pub(crate) fn n_kv_head(&self) -> usize {
+        self.geom.n_kv_head
+    }
+
+    pub(crate) fn n_head(&self) -> usize {
+        self.geom.n_q_head
+    }
+
+    pub(crate) fn head_dim(&self) -> usize {
+        self.geom.head_dim
+    }
+
+    pub(crate) fn sink(&self) -> usize {
+        self.cfg.sink
+    }
+
+    pub(crate) fn recent(&self) -> usize {
+        self.cfg.recent
+    }
+
+    pub(crate) fn top_k(&self) -> usize {
+        self.cfg.top_k
+    }
+
+    pub(crate) fn row(&self) -> usize {
+        self.cfg.row()
+    }
+
+    /// Clears the chain status word ahead of a queued `score -> topk -> decode` chain on `stream`.
+    pub(crate) fn clear_status(
+        &self,
+        stream: &crate::kernels::cuda::DeviceStream,
+    ) -> Result<(), EngError> {
+        self.status.write_at(stream, 0, &[0u8; 4])
+    }
+
+    /// Stream-ordered blocking read of the chain status word to detect post-launch refusal.
+    pub(crate) fn decode_refused(
+        &self,
+        stream: &crate::kernels::cuda::DeviceStream,
+    ) -> Result<bool, EngError> {
+        let mut word = [0u8; 4];
+        self.status.read_at(stream, 0, &mut word)?;
+        let refused =
+            crate::kernels::cuda::resident::sparse_decode::status_refused(u32::from_le_bytes(word));
+        if refused {
+            self.fallbacks.set(self.fallbacks.get() + 1);
+        }
+        Ok(refused)
+    }
+
+    /// Count of post-launch dense fallbacks taken by this session.
+    pub(crate) fn fallbacks(&self) -> u64 {
+        self.fallbacks.get()
+    }
+
+    /// Per-plane host chain-launch counts recorded by this session.
+    pub(crate) fn plane_launches(&self) -> Vec<u64> {
+        self.launches.iter().map(|c| c.get()).collect()
+    }
+
+    pub(crate) fn note_launch(&self, plane: usize) {
+        if let Some(counter) = self.launches.get(plane) {
+            counter.set(counter.get() + 1);
+        }
+    }
+
+    /// Advances the sketch-valid prefix after appending one row at `pos`.
+    pub(crate) fn note_appended(&self, pos: usize) {
+        self.sketch_prefix.note_appended(pos);
+    }
+
+    /// Advances the sketch-valid prefix after committing `rows` prefill tokens starting at `p0`.
+    pub(crate) fn note_prefill(&self, p0: usize, rows: usize) {
+        self.sketch_prefix.note_prefill(p0, rows);
+    }
+
+    /// Clamps the sketch-valid prefix to `tokens` on checkpoint restore or reset.
+    pub(crate) fn note_restore(&self, tokens: usize) {
+        self.sketch_prefix.note_restore(tokens);
+    }
+
+    /// True when `[0..visible_keys)` is covered by this session's sketch prefix.
+    pub(crate) fn sketch_covers(&self, visible_keys: usize) -> bool {
+        visible_keys <= self.sketch_prefix.get()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn geom() -> SparseGeometry {
+        SparseGeometry {
+            n_q_head: 32,
+            n_kv_head: 8,
+            head_dim: 128,
+            layers: 28,
+            capacity: 1 << 17,
+        }
+    }
+
+    #[test]
+    fn plane_of_maps_ordinals_within_layers() {
+        let mut g = geom();
+        g.layers = 10;
+        for ordinal in 0..10 {
+            assert_eq!(g.plane_of(ordinal), Some(ordinal));
+        }
+        assert_eq!(g.plane_of(10), None);
+    }
+
+    #[test]
+    fn head_dim_admission_matches_the_decode_wrapper() {
+        let mut g = geom();
+        g.head_dim = 64;
+        assert!(g.check(&SparseConfig::default()).is_err());
+        g.head_dim = 128;
+        assert!(g.check(&SparseConfig::default()).is_ok());
+        g.head_dim = 256;
+        assert!(g.check(&SparseConfig::default()).is_ok());
+    }
+
+    #[test]
+    fn basis_valid_for_requires_the_sink_recent_window() {
+        let cfg = SparseConfig::default();
+        let need = cfg.sink + cfg.recent;
+        assert!(!cfg.basis_valid_for(need - 1));
+        assert!(!cfg.basis_valid_for(need));
+        assert!(cfg.basis_valid_for(need + 1));
+    }
+
+    #[test]
+    fn sketch_prefix_grows_only_over_the_contiguous_session_appends() {
+        let p = sketch_binding::SketchPrefix::new();
+        assert_eq!(p.get(), 0, "a fresh session has no valid sketch");
+        p.note_appended(0);
+        p.note_appended(1);
+        assert_eq!(p.get(), 2, "contiguous appends grow the prefix");
+        p.note_appended(60);
+        assert_eq!(p.get(), 2, "an append past a hole never grows the prefix");
+        p.note_appended(2);
+        assert_eq!(
+            p.get(),
+            3,
+            "the prefix resumes growing only when contiguous"
+        );
+    }
+
+    #[test]
+    fn sketch_prefix_rewinds_with_a_restore() {
+        let p = sketch_binding::SketchPrefix::new();
+        for pos in 0..100 {
+            p.note_appended(pos);
+        }
+        p.note_restore(60);
+        assert_eq!(p.get(), 60);
+        p.note_appended(60);
+        assert_eq!(p.get(), 61, "re-appends grow the rewound prefix again");
+        let q = sketch_binding::SketchPrefix::new();
+        q.note_restore(60);
+        assert_eq!(q.get(), 0);
+        q.note_appended(60);
+        assert_eq!(q.get(), 0);
+    }
+
+    #[test]
+    fn sketch_prefix_grows_only_over_committed_contiguous_prefill() {
+        let p = sketch_binding::SketchPrefix::new();
+        p.note_prefill(0, 2048);
+        assert_eq!(p.get(), 2048, "a prefill from zero commits its rows");
+        p.note_prefill(2048, 512);
+        assert_eq!(p.get(), 2560);
+        p.note_prefill(4096, 512);
+        assert_eq!(p.get(), 2560);
+        p.note_prefill(1024, 512);
+        assert_eq!(p.get(), 2560);
+        p.note_appended(2560);
+        assert_eq!(p.get(), 2561);
+        p.note_restore(2048);
+        assert_eq!(p.get(), 2048);
+        p.note_prefill(4096, 512);
+        assert_eq!(p.get(), 2048, "a prefill past the hole stays fail-closed");
+        p.note_prefill(2048, 256);
+        assert_eq!(p.get(), 2304);
+    }
+
+    #[test]
+    fn plane_bytes_matches_the_hand_formula() {
+        let cfg = SparseConfig::default();
+        let bytes = plane_bytes(&geom(), &cfg);
+        let sketch = 28.0 * 8.0 * (1 << 17) as f64 * 16.0 * 2.0;
+        assert!((bytes as f64 - sketch).abs() > 1.0, "sketch must dominate");
+        assert_eq!(
+            bytes,
+            939_524_096 + 8 * 16 * 128 * 4 + 8 * (1 << 17) * 4 + 8 * 324 * 4 + 32 + 4
+        );
+    }
+
+    #[test]
+    fn geometry_refusals() {
+        let cfg = SparseConfig::default();
+        let mut g = geom();
+        g.n_q_head = 30;
+        assert!(g.check(&cfg).is_err());
+        let mut g = geom();
+        g.head_dim = 100;
+        assert!(g.check(&cfg).is_err());
+        let mut g = geom();
+        g.capacity = 60;
+        assert!(g.check(&cfg).is_err());
+        let bad = SparseConfig { rank: 512, ..cfg };
+        assert!(geom().check(&bad).is_err());
+    }
+
+    #[test]
+    fn basis_is_deterministic_and_orthonormal() {
+        let (h, d, r) = (4usize, 64usize, 6usize);
+        let a = projection_basis(h, d, r);
+        let b = projection_basis(h, d, r);
+        assert_eq!(a, b, "same seed, same bits");
+        for head in 0..h {
+            let base = head * r * d;
+            for i in 0..r {
+                for j in 0..r {
+                    let dot: f32 = (0..d)
+                        .map(|k| a[base + i * d + k] * a[base + j * d + k])
+                        .sum();
+                    let want = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (dot - want).abs() < 1e-4,
+                        "head {head} rows {i},{j} dot {dot}"
+                    );
+                }
+            }
+        }
+    }
+}

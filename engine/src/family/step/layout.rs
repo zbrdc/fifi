@@ -548,15 +548,17 @@ impl AttentionVisitLayout {
                     }
                 }
             }
-            KvFormat::Int8 { .. } | KvFormat::Affine8 { .. } => {
+            KvFormat::Int8 { .. } | KvFormat::Int4 { .. } | KvFormat::Affine8 { .. } => {
                 let heads_kv = usize::try_from(self.row_shape.heads_kv)
                     .map_err(|_| mem_overflow("kv heads"))?;
-                let head_dim = usize::try_from(self.row_shape.head_dim)
-                    .map_err(|_| mem_overflow("head dim"))?;
+                let code_per_head_row = plane
+                    .payload_bytes_per_row
+                    .checked_div(heads_kv)
+                    .unwrap_or(0);
                 let scale_per_head_row =
                     plane.scale_bytes_per_row.checked_div(heads_kv).unwrap_or(0);
                 let head_code_stride =
-                    checked_mul(self.physical_rows, head_dim, "head code stride")?;
+                    checked_mul(self.physical_rows, code_per_head_row, "head code stride")?;
                 let head_scale_stride =
                     checked_mul(self.physical_rows, scale_per_head_row, "head scale stride")?;
                 for head in 0..heads_kv {
@@ -566,8 +568,8 @@ impl AttentionVisitLayout {
                         "head code slab base",
                     )?;
                     for &(start_cell, row_count) in cell_runs {
-                        let off = checked_mul(start_cell, head_dim, "code cell offset")?;
-                        let bytes = checked_mul(row_count, head_dim, "code run bytes")?;
+                        let off = checked_mul(start_cell, code_per_head_row, "code cell offset")?;
+                        let bytes = checked_mul(row_count, code_per_head_row, "code run bytes")?;
                         if bytes > 0 {
                             runs.push(Run {
                                 slab: checked_add(head_base, off, "code slab run")?,

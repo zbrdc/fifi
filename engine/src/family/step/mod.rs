@@ -80,6 +80,11 @@ pub(crate) mod delta;
     allow(dead_code, reason = "staged step seam for Metal families")
 )]
 pub(crate) mod depth;
+#[allow(
+    dead_code,
+    reason = "host builds compile and test dormant recall layout and adaptive top-k policy; CUDA families adopt DormantRecallStage incrementally"
+)]
+pub(crate) mod dormant_stage;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod experts;
 #[cfg(any(
@@ -167,6 +172,11 @@ pub(crate) mod scratch;
     allow(dead_code, reason = "staged step seam for Metal families")
 )]
 pub(crate) mod site;
+#[allow(
+    dead_code,
+    reason = "host builds compile and test the shared sparse geometry and basis; CUDA builds expose diagnostic receipts and counters for tests and incremental family adoption"
+)]
+pub(crate) mod sparse_exec;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
