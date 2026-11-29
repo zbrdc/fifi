@@ -313,14 +313,21 @@ impl CudaContext {
         Self::build_on(device, admission.caps()?, admission.growth)
     }
 
+    /// Opens a lightweight secondary KV storage context on `device` with a minimal
+    /// fixed activation workspace so almost all device VRAM stays available for KV slabs.
+    pub(crate) fn peer_storage_on(device: usize) -> Result<Self, EngError> {
+        let admission = Admission {
+            shapes: vec![WorkspaceShape {
+                n_rows: TILE_ROWS,
+                k: native::TILE_COLS,
+                tokens: 1,
+            }],
+            growth: Growth::Fixed,
+        };
+        Self::with_admission_on(device, &admission)
+    }
+
     /// The CUDA device ordinal this context and all its owners live on.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "staged for the multi-device loader, which builds one context per device"
-        )
-    )]
     pub(crate) fn device(&self) -> usize {
         usize::try_from(self.lease.device()).unwrap_or(0)
     }

@@ -11,9 +11,10 @@
 //!   calling thread's current device, which is why they must never run outside
 //!   the guard: another thread's launches would observe the wrong device.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 
 use super::STATUS_OK;
+use super::resident::{RawRange, RawStream};
 
 unsafe extern "C" {
     #[link_name = "inference_cuda_set_device"]
@@ -37,6 +38,15 @@ unsafe extern "C" {
         out_multiprocessors: *mut c_int,
         out_bus_width: *mut c_int,
         out_memory_clock_hz: *mut u64,
+    ) -> c_int;
+    #[link_name = "inference_cuda_copy_peer_async"]
+    fn copy_peer_async_raw(
+        dst: *mut c_void,
+        dst_device: c_int,
+        src: *const c_void,
+        src_device: c_int,
+        bytes: usize,
+        stream: *mut c_void,
     ) -> c_int;
 }
 
@@ -158,6 +168,45 @@ pub(in crate::kernels::cuda) fn peer_enable(device: c_int, peer: c_int) -> Resul
     }
 }
 
+/// Enqueues an asynchronous peer copy of `src.bytes()` bytes from `src` (on `src_device`)
+/// to `dst` (on `dst_device`) on `stream`.
+pub(in crate::kernels::cuda) fn copy_peer_async(
+    dst: RawRange<'_>,
+    dst_device: c_int,
+    src: RawRange<'_>,
+    src_device: c_int,
+    stream: &RawStream,
+) -> Result<(), c_int> {
+    if dst_device < 0 || src_device < 0 || dst.bytes() != src.bytes() || dst.bytes() == 0 {
+        return Err(super::STATUS_INVALID_ARGUMENT);
+    }
+    if dst_device == src_device {
+        let d = dst.address() as usize;
+        let s = src.address() as usize;
+        if d.abs_diff(s) < dst.bytes() {
+            return Err(super::STATUS_INVALID_ARGUMENT);
+        }
+    }
+    // SAFETY: `RawRange` guarantees both device ranges are non-zero and in bounds of live
+    // allocations; `stream` is live for the call; same-device overlap is rejected above and
+    // in the native entry.
+    let status = unsafe {
+        copy_peer_async_raw(
+            dst.address(),
+            dst_device,
+            src.address().cast_const(),
+            src_device,
+            dst.bytes(),
+            stream.as_ptr(),
+        )
+    };
+    if status == STATUS_OK {
+        Ok(())
+    } else {
+        Err(status)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::STATUS_INVALID_ARGUMENT;
@@ -225,5 +274,70 @@ mod tests {
         assert_eq!(get_device().expect("get device"), 0);
         let (major, minor) = device_cc(0).expect("compute capability");
         assert!(major > 0 && minor >= 0, "cc {major}.{minor}");
+    }
+
+    #[test]
+    fn copy_peer_async_rejects_invalid_arguments_before_cuda() {
+        let mut dst_buf = [0u8; 32];
+        let src_buf = [1u8; 32];
+        let mut fake_stream = 0u8;
+        let dst = dst_buf.as_mut_ptr().cast::<c_void>();
+        let src = src_buf.as_ptr().cast::<c_void>();
+        let stream = std::ptr::from_mut(&mut fake_stream).cast::<c_void>();
+
+        // SAFETY: all rejected by the adapter's argument validation before any CUDA call.
+        unsafe {
+            assert_eq!(
+                copy_peer_async_raw(std::ptr::null_mut(), 0, src, 0, 8, stream),
+                STATUS_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                copy_peer_async_raw(dst, 0, std::ptr::null(), 0, 8, stream),
+                STATUS_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                copy_peer_async_raw(dst, 0, src, 0, 8, std::ptr::null_mut()),
+                STATUS_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                copy_peer_async_raw(dst, 0, src, 0, 0, stream),
+                STATUS_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                copy_peer_async_raw(dst, -1, src, 0, 8, stream),
+                STATUS_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                copy_peer_async_raw(dst, 0, src, -1, 8, stream),
+                STATUS_INVALID_ARGUMENT
+            );
+            // Overlapping ranges on the same device must be rejected.
+            assert_eq!(
+                copy_peer_async_raw(dst, 0, dst.cast_const(), 0, 8, stream),
+                STATUS_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                copy_peer_async_raw(
+                    dst,
+                    0,
+                    dst.cast::<u8>().add(4).cast_const().cast(),
+                    0,
+                    8,
+                    stream
+                ),
+                STATUS_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                copy_peer_async_raw(
+                    dst.cast::<u8>().add(4).cast(),
+                    0,
+                    dst.cast_const(),
+                    0,
+                    8,
+                    stream
+                ),
+                STATUS_INVALID_ARGUMENT
+            );
+        }
     }
 }

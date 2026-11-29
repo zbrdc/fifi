@@ -30,8 +30,8 @@ use super::graph::ensure_closed;
 use super::stream::{DeviceStream, same_adapter};
 use super::{CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceRange, device_error, enter_on};
 use crate::EngError;
-use crate::kernels::cuda::native::DeviceFailure;
 use crate::kernels::cuda::native::resident::{self, RawRange, RawStream};
+use crate::kernels::cuda::native::{self, DeviceFailure};
 use crate::kernels::cuda::{TERMINAL, ensure_usable};
 
 /// Successful public allocation and ranged copy requests, not physical CUDA calls.
@@ -182,6 +182,110 @@ impl CudaContext {
         self.launch_on(stream, |raw| {
             resident::copy_d2d_async(source, destination, raw)
         })
+    }
+
+    /// Queues an asynchronous cross-context peer copy between `self` and `peer_ctx` on `stream`
+    /// (closed during CUDA graph capture). Supports both `self -> peer_ctx` and `peer_ctx -> self`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "bidirectional cross-context peer copy helper; peer_tier uses directional copy_to_peer and copy_from_peer"
+        )
+    )]
+    pub(crate) fn copy_peer_device(
+        &self,
+        peer_ctx: &CudaContext,
+        stream: &DeviceStream,
+        source: DeviceRange<'_>,
+        destination: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        if std::rc::Rc::ptr_eq(&self.lease, &source.buffer().lease) {
+            self.enqueue_peer_copy(peer_ctx, self, peer_ctx, stream, source, destination)
+        } else if std::rc::Rc::ptr_eq(&peer_ctx.lease, &source.buffer().lease) {
+            self.enqueue_peer_copy(peer_ctx, peer_ctx, self, stream, source, destination)
+        } else {
+            Err(EngError::BadRequest(
+                "the CUDA source buffer belongs to another adapter".to_owned(),
+            ))
+        }
+    }
+
+    /// Queues an asynchronous peer copy from `source` (owned by `self`) into `destination`
+    /// (owned by `peer_ctx`) on `stream`.
+    pub(crate) fn copy_to_peer(
+        &self,
+        peer_ctx: &CudaContext,
+        stream: &DeviceStream,
+        source: DeviceRange<'_>,
+        destination: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.enqueue_peer_copy(peer_ctx, self, peer_ctx, stream, source, destination)
+    }
+
+    /// Queues an asynchronous peer copy from `source` (owned by `peer_ctx`) into `destination`
+    /// (owned by `self`) on `stream`.
+    pub(crate) fn copy_from_peer(
+        &self,
+        peer_ctx: &CudaContext,
+        stream: &DeviceStream,
+        source: DeviceRange<'_>,
+        destination: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.enqueue_peer_copy(peer_ctx, peer_ctx, self, stream, source, destination)
+    }
+
+    fn enqueue_peer_copy(
+        &self,
+        peer_ctx: &CudaContext,
+        src_ctx: &CudaContext,
+        dst_ctx: &CudaContext,
+        stream: &DeviceStream,
+        source: DeviceRange<'_>,
+        destination: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        peer_ctx.ensure_usable()?;
+        ensure_closed("a peer device copy")?;
+        if source.bytes() == 0 || source.bytes() != destination.bytes() {
+            return Err(EngError::BadRequest(
+                "peer device copies need equal non-zero byte ranges".into(),
+            ));
+        }
+        if std::ptr::eq(source.buffer(), destination.buffer()) {
+            return Err(EngError::BadRequest(
+                "peer device copies need distinct allocations".into(),
+            ));
+        }
+        if !std::rc::Rc::ptr_eq(&self.lease, stream.lease())
+            && !std::rc::Rc::ptr_eq(&peer_ctx.lease, stream.lease())
+        {
+            return Err(EngError::BadRequest(
+                "the CUDA stream belongs to another adapter".to_owned(),
+            ));
+        }
+        let src_raw = src_ctx.raw_range(&source)?;
+        let dst_raw = dst_ctx.raw_range(&destination)?;
+        stream.next_enqueue()?;
+        let stream_raw = stream.raw()?;
+        let _dispatch = enter_on(stream.lease().device())?;
+        native::peer_probe::copy_peer_async(
+            dst_raw,
+            dst_ctx.lease.device(),
+            src_raw,
+            src_ctx.lease.device(),
+            stream_raw,
+        )
+        .map_err(|status| {
+            let stage = if status < 0 {
+                native::STAGE_NONE
+            } else {
+                native::STAGE_COPY
+            };
+            device_error(DeviceFailure { status, stage })
+        })?;
+        stream.note_enqueue();
+        Ok(())
     }
 
     /// Allocates `bytes` of uninitialized device memory that shares this context's lease.

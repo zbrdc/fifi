@@ -25,6 +25,8 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_KV_DORMANT_COMPACT_VRAM` | `1` | `1`/`true` compacts `sparse` mode GPU KV buffers into a bounded hot-slot pool past high watermark. |
 | `FIFI_KV_DORMANT_PARK_MIB` | `256` | Per-session host RAM `ParkStore` budget in MiB (`FIFI_KV_DORMANT_PARK_KIB` overrides in KiB). |
 | `FIFI_KV_DORMANT_NVME_DIR` | unset | Optional local directory for `NvmeSpillFile` `.slab` backing when blocks spill past host `ParkStore`. |
+| `FIFI_KV_DORMANT_PEER_DEVICE` | unset | CUDA device ordinal for the secondary peer GPU KV-cache tier (opt-in; unset disables the peer GPU tier). |
+| `FIFI_KV_DORMANT_PEER_MIB` | `4096` | Secondary peer GPU KV-cache slab budget in MiB when `FIFI_KV_DORMANT_PEER_DEVICE` is set. |
 | `FIFI_STEP_KV_FORMAT` | `q8` on Qwen3.6 `LoopStep`; `f16` on all other shared-step families | Selects shared-step attention KV cache format (`q8`/`int8` for `Int8G32`, `f16`/`fp16` for `F16`) on compatible layers (`group = 8`, `head_dim = 256`; other shapes stay on `F16`). Qualified Qwen3.6 (`qwen35moe`) `LoopStep` defaults to `q8` with explicit `FIFI_STEP_KV_FORMAT=f16` override; other model families stay default `f16` until qualified. |
 | `FIFI_Q36_SHARED_STEP` | off | `1` routes Qwen3.6 CUDA serving in `enginesrv` to the shared `LoopStep` executor (`family/qwen/cuda/serve.rs`) instead of the specialist `QwenResidentStep`. Default off (`0` or unset). |
 

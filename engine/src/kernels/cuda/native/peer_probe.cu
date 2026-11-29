@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <stdint.h>
 
 #include <cuda_runtime.h>
 
@@ -161,6 +162,35 @@ extern "C" int inference_cuda_device_profile(
             }
         }
         return finish(err);
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_copy_peer_async(
+    void *dst,
+    int dst_device,
+    const void *src,
+    int src_device,
+    size_t bytes,
+    void *stream) {
+    try {
+        if (dst == NULL || src == NULL || stream == NULL || bytes == 0 ||
+            dst_device < 0 || src_device < 0) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (dst_device == src_device) {
+            const uintptr_t dst_addr = (uintptr_t)dst;
+            const uintptr_t src_addr = (uintptr_t)src;
+            const size_t diff = dst_addr >= src_addr ? (size_t)(dst_addr - src_addr)
+                                                     : (size_t)(src_addr - dst_addr);
+            if (diff < bytes) {
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            }
+        }
+        (void)cudaGetLastError();
+        return finish(cudaMemcpyPeerAsync(
+            dst, dst_device, src, src_device, bytes, (cudaStream_t)stream));
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }

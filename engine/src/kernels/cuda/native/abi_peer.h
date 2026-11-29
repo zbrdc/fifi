@@ -11,6 +11,8 @@
 #ifndef INFERENCE_CUDA_ABI_PEER_H
 #define INFERENCE_CUDA_ABI_PEER_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -54,6 +56,19 @@ int inference_cuda_device_profile(
     int *out_multiprocessors,
     int *out_bus_width,
     unsigned long long *out_memory_clock_hz);
+
+/* Enqueues an asynchronous peer device-to-device copy of `bytes` from `src`
+ * (on `src_device`) to `dst` (on `dst_device`) on `stream`
+ * (cudaMemcpyPeerAsync). Launch-only: validates non-null pointers, non-zero
+ * `bytes`, non-negative device ordinals, and disjoint ranges when
+ * `dst_device == src_device`. */
+int inference_cuda_copy_peer_async(
+    void *dst,
+    int dst_device,
+    const void *src,
+    int src_device,
+    size_t bytes,
+    void *stream);
 
 #ifdef __cplusplus
 }

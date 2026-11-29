@@ -133,6 +133,11 @@ mod metal_tests;
     allow(dead_code, reason = "staged step seam for Metal families")
 )]
 pub(crate) mod moe;
+#[allow(
+    dead_code,
+    reason = "host builds compile and test peer tier config, slot LRU, and layout accounting; CUDA builds exercise PeerKvTier incrementally"
+)]
+pub(crate) mod peer_tier;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")

@@ -451,3 +451,89 @@ fn pageable_staging_is_bounded_even_for_a_maximum_size_request() {
     assert!(staging.capacity() <= super::CHUNK_LIMIT);
     assert!(staging.iter().all(|byte| *byte == 0));
 }
+
+#[test]
+fn peer_device_copy_validates_owners_and_round_trips_loopback() {
+    if !testkit::device_present("peer_device_copy_validates_owners_and_round_trips_loopback") {
+        return;
+    }
+    let primary = CudaContext::new().expect("primary context");
+    let peer = CudaContext::peer_storage_on(0).expect("peer storage context");
+    assert_eq!(peer.device(), 0);
+    let primary_stream = primary.stream().expect("primary stream");
+    let peer_stream = peer.stream().expect("peer stream");
+
+    let src = primary.allocate(128).expect("primary src");
+    let dst_peer = peer.allocate(128).expect("peer dst");
+    let dst_primary = primary.allocate(128).expect("primary dst");
+    let data = pattern(128);
+    src.write_at(&primary_stream, 0, &data).unwrap();
+    primary_stream.synchronize().unwrap();
+
+    // Reject unequal ranges, same allocation, and wrong-direction buffers.
+    assert_bad_request(
+        primary.copy_peer_device(
+            &peer,
+            &peer_stream,
+            src.range(0, 64).unwrap(),
+            dst_peer.range(0, 32).unwrap(),
+        ),
+        "unequal peer ranges",
+        "equal",
+    );
+    assert_bad_request(
+        primary.copy_peer_device(
+            &peer,
+            &peer_stream,
+            src.range(0, 32).unwrap(),
+            src.range(32, 32).unwrap(),
+        ),
+        "same allocation peer copy",
+        "distinct",
+    );
+    assert_bad_request(
+        primary.copy_to_peer(
+            &peer,
+            &peer_stream,
+            dst_peer.range(0, 32).unwrap(),
+            dst_primary.range(0, 32).unwrap(),
+        ),
+        "wrong direction for copy_to_peer",
+        "another adapter",
+    );
+    assert_bad_request(
+        primary.copy_from_peer(
+            &peer,
+            &peer_stream,
+            src.range(0, 32).unwrap(),
+            dst_peer.range(0, 32).unwrap(),
+        ),
+        "wrong direction for copy_from_peer",
+        "another adapter",
+    );
+
+    // Round-trip primary -> peer -> primary via copy_peer_device on peer_stream.
+    primary
+        .copy_peer_device(
+            &peer,
+            &peer_stream,
+            src.range(16, 64).unwrap(),
+            dst_peer.range(32, 64).unwrap(),
+        )
+        .expect("primary -> peer copy");
+    primary
+        .copy_peer_device(
+            &peer,
+            &peer_stream,
+            dst_peer.range(32, 64).unwrap(),
+            dst_primary.range(8, 64).unwrap(),
+        )
+        .expect("peer -> primary copy");
+    peer_stream.synchronize().unwrap();
+
+    let mut got = vec![0u8; 64];
+    dst_primary.read_at(&primary_stream, 8, &mut got).unwrap();
+    assert_eq!(got, data[16..80]);
+    primary.ensure_usable().unwrap();
+    peer.ensure_usable().unwrap();
+}
