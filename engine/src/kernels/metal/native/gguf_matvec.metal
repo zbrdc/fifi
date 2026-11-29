@@ -378,24 +378,25 @@ struct DotQ4K {
                              uint cols, uint lane, thread float (&acc)[NR],
                              thread bool (&bad)[NR]) {
     const uint n_blocks = cols / 256u;
-    const uint sub = lane >> 2u;
-    const uint off = (lane & 3u) * 8u;
-    const uint qs_base = 16u + 32u * (sub >> 1u) + off;
-    const uint nib_shift = 4u * (sub & 1u);
-    const uint x_lane_off = sub * 32u + off;
-    for (uint b = 0u; b < n_blocks; ++b) {
-      device const float *xp = xrow + b * 256u + x_lane_off;
-      const float4 x0 = float4(*(device const packed_float4 *)xp);
-      const float4 x1 = float4(*(device const packed_float4 *)(xp + 4u));
-      float sx = 0.0f;
-      sx += x0.x;
-      sx += x0.y;
-      sx += x0.z;
-      sx += x0.w;
-      sx += x1.x;
-      sx += x1.y;
-      sx += x1.z;
-      sx += x1.w;
+    const uint blk_in_step = lane >> 4u;
+    const uint l16 = lane & 15u;
+    const uint pair = l16 >> 2u;       // 0..3 -> sub-blocks (2*pair, 2*pair + 1)
+    const uint off = (l16 & 3u) * 8u;  // 0, 8, 16, 24
+    const uint qs_base = 16u + 32u * pair + off;
+    const uint x_lo_off = (2u * pair) * 32u + off;
+    const uint x_hi_off = x_lo_off + 32u;
+    const bool upper_pair = (pair >= 2u);
+    const uint sh0 = 16u * (pair & 1u);
+    for (uint b = blk_in_step; b < n_blocks; b += 2u) {
+      device const float *xb = xrow + b * 256u;
+      const float4 x_lo0 = float4(*(device const packed_float4 *)(xb + x_lo_off));
+      const float4 x_lo1 = float4(*(device const packed_float4 *)(xb + x_lo_off + 4u));
+      const float4 x_hi0 = float4(*(device const packed_float4 *)(xb + x_hi_off));
+      const float4 x_hi1 = float4(*(device const packed_float4 *)(xb + x_hi_off + 4u));
+      const float sx_lo =
+          ((x_lo0.x + x_lo0.y) + (x_lo0.z + x_lo0.w)) + ((x_lo1.x + x_lo1.y) + (x_lo1.z + x_lo1.w));
+      const float sx_hi =
+          ((x_hi0.x + x_hi0.y) + (x_hi0.z + x_hi0.w)) + ((x_hi1.x + x_hi1.y) + (x_hi1.z + x_hi1.w));
       const size_t blk_off = size_t(b) * 144u;
       for (uint r = 0u; r < NR; ++r) {
         device const uchar *blk = wrows[r] + blk_off;
@@ -404,23 +405,38 @@ struct DotQ4K {
         const float dmin = float(dd.y);
         bad[r] |= !isfinite(d) || !isfinite(dmin);
         device const uint *sc32 = (device const uint *)(blk + 4u);
-        uint sc = 0u;
-        uint mn = 0u;
-        scale_min_k4_vec(sc32[0], sc32[1], sc32[2], sub, sc, mn);
-        const float d_sc = d * float(sc);
-        const float d_mn = dmin * float(mn);
+        const uint s0 = sc32[0];
+        const uint s1 = sc32[1];
+        uint sc_lo, mn_lo, sc_hi, mn_hi;
+        if (!upper_pair) {
+          sc_lo = (s0 >> sh0) & 63u;
+          sc_hi = (s0 >> (sh0 + 8u)) & 63u;
+          mn_lo = (s1 >> sh0) & 63u;
+          mn_hi = (s1 >> (sh0 + 8u)) & 63u;
+        } else {
+          const uint s2 = sc32[2];
+          const uint b0_lo = (s0 >> sh0) & 0xFFu;
+          const uint b0_hi = (s0 >> (sh0 + 8u)) & 0xFFu;
+          const uint b1_lo = (s1 >> sh0) & 0xFFu;
+          const uint b1_hi = (s1 >> (sh0 + 8u)) & 0xFFu;
+          const uint b2_lo = (s2 >> sh0) & 0xFFu;
+          const uint b2_hi = (s2 >> (sh0 + 8u)) & 0xFFu;
+          sc_lo = (b2_lo & 0x0Fu) | ((b0_lo >> 6u) << 4u);
+          mn_lo = (b2_lo >> 4u) | ((b1_lo >> 6u) << 4u);
+          sc_hi = (b2_hi & 0x0Fu) | ((b0_hi >> 6u) << 4u);
+          mn_hi = (b2_hi >> 4u) | ((b1_hi >> 6u) << 4u);
+        }
         const uint2 q2 = uint2(*(device const packed_uint2 *)(blk + qs_base));
-        float sd = 0.0f;
-        sd = fma(float((q2.x >> (nib_shift + 0u)) & 0x0Fu), x0.x, sd);
-        sd = fma(float((q2.x >> (nib_shift + 8u)) & 0x0Fu), x0.y, sd);
-        sd = fma(float((q2.x >> (nib_shift + 16u)) & 0x0Fu), x0.z, sd);
-        sd = fma(float((q2.x >> (nib_shift + 24u)) & 0x0Fu), x0.w, sd);
-        sd = fma(float((q2.y >> (nib_shift + 0u)) & 0x0Fu), x1.x, sd);
-        sd = fma(float((q2.y >> (nib_shift + 8u)) & 0x0Fu), x1.y, sd);
-        sd = fma(float((q2.y >> (nib_shift + 16u)) & 0x0Fu), x1.z, sd);
-        sd = fma(float((q2.y >> (nib_shift + 24u)) & 0x0Fu), x1.w, sd);
-        acc[r] = fma(d_sc, sd, acc[r]);
-        acc[r] = fma(-d_mn, sx, acc[r]);
+        const uchar4 bl0 = as_type<uchar4>(q2.x & 0x0F0F0F0Fu);
+        const uchar4 bl1 = as_type<uchar4>(q2.y & 0x0F0F0F0Fu);
+        const uchar4 bh0 = as_type<uchar4>((q2.x >> 4u) & 0x0F0F0F0Fu);
+        const uchar4 bh1 = as_type<uchar4>((q2.y >> 4u) & 0x0F0F0F0Fu);
+        const float sd_lo = metal::dot(float4(bl0), x_lo0) + metal::dot(float4(bl1), x_lo1);
+        const float sd_hi = metal::dot(float4(bh0), x_hi0) + metal::dot(float4(bh1), x_hi1);
+        acc[r] = fma(d * float(sc_lo), sd_lo, acc[r]);
+        acc[r] = fma(-dmin * float(mn_lo), sx_lo, acc[r]);
+        acc[r] = fma(d * float(sc_hi), sd_hi, acc[r]);
+        acc[r] = fma(-dmin * float(mn_hi), sx_hi, acc[r]);
       }
     }
   }
@@ -653,43 +669,52 @@ struct DotQ6K {
                              uint cols, uint lane, thread float (&acc)[NR],
                              thread bool (&bad)[NR]) {
     const uint n_blocks = cols / 256u;
-    const uint sub = lane >> 2u;
-    const uint off = (lane & 3u) * 8u;
-    const uint h = sub >> 2u;
-    const uint q = sub & 3u;
-    const uint ql_base = 64u * h + 32u * (q & 1u) + off;
+    const uint blk_in_step = lane >> 4u;
+    const uint l16 = lane & 15u;
+    const uint h = l16 >> 3u;
+    const uint q01 = (l16 >> 2u) & 1u;
+    const uint off = (l16 & 3u) * 8u;
+    const uint ql_base = 64u * h + 32u * q01 + off;
     const uint qh_base = 128u + 32u * h + off;
-    const uint ql_shift = 4u * (q >> 1u);
-    const uint qh_shift = 2u * q;
-    const uint scale_idx = 8u * h + 2u * q + (off >> 4u);
-    const uint x_lane_off = sub * 32u + off;
-    for (uint b = 0u; b < n_blocks; ++b) {
-      device const float *xp = xrow + b * 256u + x_lane_off;
-      const float4 x0 = float4(*(device const packed_float4 *)xp);
-      const float4 x1 = float4(*(device const packed_float4 *)(xp + 4u));
+    const uint qh_shift_lo = 2u * q01;
+    const uint qh_shift_hi = 2u * (q01 + 2u);
+    const uint scale_idx_lo = 8u * h + 2u * q01 + (off >> 4u);
+    const uint scale_idx_hi = scale_idx_lo + 4u;
+    const uint x_lo_off = (4u * h + q01) * 32u + off;
+    const uint x_hi_off = x_lo_off + 64u;
+    for (uint b = blk_in_step; b < n_blocks; b += 2u) {
+      device const float *xb = xrow + b * 256u;
+      const float4 x_lo0 = float4(*(device const packed_float4 *)(xb + x_lo_off));
+      const float4 x_lo1 = float4(*(device const packed_float4 *)(xb + x_lo_off + 4u));
+      const float4 x_hi0 = float4(*(device const packed_float4 *)(xb + x_hi_off));
+      const float4 x_hi1 = float4(*(device const packed_float4 *)(xb + x_hi_off + 4u));
       const size_t blk_off = size_t(b) * 210u;
       for (uint r = 0u; r < NR; ++r) {
         device const uchar *blk = wrows[r] + blk_off;
         const float d = float(*(device const half *)(blk + 208u));
         bad[r] |= !isfinite(d);
-        const float scale = d * float(as_type<char>(blk[192u + scale_idx]));
+        const float scale_lo = d * float(as_type<char>(blk[192u + scale_idx_lo]));
+        const float scale_hi = d * float(as_type<char>(blk[192u + scale_idx_hi]));
         const ushort4 ql4 = ushort4(*(device const packed_ushort4 *)(blk + ql_base));
         const ushort4 qh4 = ushort4(*(device const packed_ushort4 *)(blk + qh_base));
-        float sd = 0.0f;
-        const ushort qls[4] = {ql4.x, ql4.y, ql4.z, ql4.w};
-        const ushort qhs[4] = {qh4.x, qh4.y, qh4.z, qh4.w};
-        const float xvs[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-        for (uint p = 0u; p < 4u; ++p) {
-          const uint qlp = uint(qls[p]);
-          const uint qhp = uint(qhs[p]);
-          const uint lo0 = ((qlp & 0xFFu) >> ql_shift) & 0x0Fu;
-          const uint hi0 = (((qhp & 0xFFu) >> qh_shift) & 3u) << 4u;
-          sd = fma(float(int(lo0 | hi0) - 32), xvs[2u * p], sd);
-          const uint lo1 = ((qlp >> 8u) >> ql_shift) & 0x0Fu;
-          const uint hi1 = (((qhp >> 8u) >> qh_shift) & 3u) << 4u;
-          sd = fma(float(int(lo1 | hi1) - 32), xvs[2u * p + 1u], sd);
-        }
-        acc[r] = fma(scale, sd, acc[r]);
+        const uint ql_u0 = uint(ql4.x) | (uint(ql4.y) << 16u);
+        const uint ql_u1 = uint(ql4.z) | (uint(ql4.w) << 16u);
+        const uint qh_u0 = uint(qh4.x) | (uint(qh4.y) << 16u);
+        const uint qh_u1 = uint(qh4.z) | (uint(qh4.w) << 16u);
+        const uchar4 bl0 = as_type<uchar4>(
+            (ql_u0 & 0x0F0F0F0Fu) | (((qh_u0 >> qh_shift_lo) & 0x03030303u) << 4u));
+        const uchar4 bl1 = as_type<uchar4>(
+            (ql_u1 & 0x0F0F0F0Fu) | (((qh_u1 >> qh_shift_lo) & 0x03030303u) << 4u));
+        const uchar4 bh0 = as_type<uchar4>(
+            ((ql_u0 >> 4u) & 0x0F0F0F0Fu) | (((qh_u0 >> qh_shift_hi) & 0x03030303u) << 4u));
+        const uchar4 bh1 = as_type<uchar4>(
+            ((ql_u1 >> 4u) & 0x0F0F0F0Fu) | (((qh_u1 >> qh_shift_hi) & 0x03030303u) << 4u));
+        const float sd_lo =
+            metal::dot(float4(bl0) - 32.0f, x_lo0) + metal::dot(float4(bl1) - 32.0f, x_lo1);
+        const float sd_hi =
+            metal::dot(float4(bh0) - 32.0f, x_hi0) + metal::dot(float4(bh1) - 32.0f, x_hi1);
+        acc[r] = fma(scale_lo, sd_lo, acc[r]);
+        acc[r] = fma(scale_hi, sd_hi, acc[r]);
       }
     }
   }
@@ -1200,7 +1225,7 @@ static void gguf_expert_grouped_body(device const uchar *w_stack,
       device float *act [[buffer(4)]], device atomic_uint *nonfinite [[buffer(5)]],                \
       constant GgufExpertParams &p [[buffer(6)]], uint lane [[thread_index_in_simdgroup]],         \
       uint group [[simdgroup_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) { \
-    gguf_expert_swiglu_body<DOT, 2u>(w_gate, w_up, ids, x, act, nonfinite, p, lane, group, gid);   \
+    gguf_expert_swiglu_body<DOT, 1u>(w_gate, w_up, ids, x, act, nonfinite, p, lane, group, gid);   \
   }                                                                                                \
   kernel void gguf_gemm_expert_grouped_##NAME(                                                     \
       device const uchar *w_stack [[buffer(0)]], device const uint *expert_bounds [[buffer(1)]],   \

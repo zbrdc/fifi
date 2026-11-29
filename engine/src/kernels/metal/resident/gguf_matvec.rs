@@ -46,10 +46,10 @@ impl MatvecDecodeMode {
         *MODE.get_or_init(
             || match std::env::var("FIFI_METAL_MATVEC_MODE").as_deref() {
                 Ok("scalar") => Self::Scalar,
-                Ok("vec1") => Self::Vec1,
+                Ok("vec1") | Err(_) => Self::Vec1,
                 Ok("vec2") => Self::Vec2,
-                Ok("vec4") | Err(_) => Self::Vec4,
-                Ok(_) => Self::Vec4,
+                Ok("vec4") => Self::Vec4,
+                Ok(_) => Self::Vec1,
             },
         )
     }
@@ -565,7 +565,7 @@ impl Frame {
             row_bytes: row_bytes as u32,
             pad: 0,
         };
-        let tg_size = 128usize;
+        let tg_size = 256usize;
         let kernel = shared.kernel(call.quant.expert_swiglu_kernel(), SOURCE)?;
         let grid: Grid = [
             call.rows.div_ceil(ROWS_PER_THREADGROUP) * tg_size,
