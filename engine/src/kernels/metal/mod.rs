@@ -38,7 +38,10 @@ mod weights;
 
 pub(crate) use context::{DeviceBuffer, DeviceRange, MetalContext};
 pub(crate) use frame::{Frame, MetalFrame};
-pub(crate) use resident::attn_decode::{AttnDecodeCall, AttnDecodeChunkCall, AttnShape, AttnSpan};
+pub(crate) use resident::attn_decode::{
+    AttnDecodeCall, AttnDecodeChunkCall, AttnDecodeChunkSplitCall, AttnDecodeSplitCall, AttnShape,
+    AttnSpan, attn_decode_part_bytes,
+};
 pub(crate) use resident::attn_prep::{
     ATTN_PREP_MAX_TOKENS, ATTN_STATUS_INVALID_STEP_STATE, AttnPrepCall, AttnPrepChunkCall,
     AttnPrepShape, RopeParams, SlotMode,

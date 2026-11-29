@@ -129,7 +129,25 @@ impl Dims {
                 _ => attn_part_bytes(n, self.kv_heads, self.head_dim, self.row_splits),
             }
         }
-        #[cfg(not(feature = "native-cuda"))]
+        #[cfg(all(
+            not(feature = "native-cuda"),
+            feature = "native-metal",
+            target_os = "macos",
+            target_arch = "aarch64"
+        ))]
+        {
+            let _ = n;
+            crate::kernels::metal::attn_decode_part_bytes(
+                1,
+                self.heads,
+                self.head_dim,
+                self.row_splits.max(1),
+            )
+        }
+        #[cfg(not(any(
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )))]
         {
             Ok(n.max(1) * F32)
         }

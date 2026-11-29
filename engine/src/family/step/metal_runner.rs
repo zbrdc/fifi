@@ -120,7 +120,7 @@ impl MetalStepRunner {
             eps: s.eps,
             rot_dims: model.rope.dims,
             freq_base: model.rope.freq_base,
-            row_splits: 1,
+            row_splits: 32,
         };
 
         let alloc = Zeroed(OnMetal(&ctx));
@@ -359,7 +359,7 @@ impl MetalStepRunner {
             eps,
             rot_dims,
             freq_base,
-            row_splits: 1,
+            row_splits: 16,
         };
         let swa_dims = attend::Dims {
             heads: heads_q,
@@ -369,7 +369,7 @@ impl MetalStepRunner {
             eps,
             rot_dims,
             freq_base: freq_base_swa,
-            row_splits: 1,
+            row_splits: 16,
         };
 
         let mut layers = Vec::with_capacity(block_count);

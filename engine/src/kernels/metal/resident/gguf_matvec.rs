@@ -89,14 +89,52 @@ impl MetalQuantType {
         self.row_bytes(cols)?.checked_mul(rows)
     }
 
-    const fn dense_kernel(self) -> &'static str {
-        match self {
-            Self::Q80 => "gguf_matvec_q8_0",
-            Self::Q40 => "gguf_matvec_q4_0",
-            Self::Q50 => "gguf_matvec_q5_0",
-            Self::Q4K => "gguf_matvec_q4_k",
-            Self::Q5K => "gguf_matvec_q5_k",
-            Self::Q6K => "gguf_matvec_q6_k",
+    const fn dense_kernel(self, m: usize) -> (&'static str, usize) {
+        match m {
+            0..=1 => (
+                match self {
+                    Self::Q80 => "gguf_matvec_q8_0",
+                    Self::Q40 => "gguf_matvec_q4_0",
+                    Self::Q50 => "gguf_matvec_q5_0",
+                    Self::Q4K => "gguf_matvec_q4_k",
+                    Self::Q5K => "gguf_matvec_q5_k",
+                    Self::Q6K => "gguf_matvec_q6_k",
+                },
+                1,
+            ),
+            2..=4 => (
+                match self {
+                    Self::Q80 => "gguf_gemm4_q8_0",
+                    Self::Q40 => "gguf_gemm4_q4_0",
+                    Self::Q50 => "gguf_gemm4_q5_0",
+                    Self::Q4K => "gguf_gemm4_q4_k",
+                    Self::Q5K => "gguf_gemm4_q5_k",
+                    Self::Q6K => "gguf_gemm4_q6_k",
+                },
+                4,
+            ),
+            5..=8 => (
+                match self {
+                    Self::Q80 => "gguf_gemm8_q8_0",
+                    Self::Q40 => "gguf_gemm8_q4_0",
+                    Self::Q50 => "gguf_gemm8_q5_0",
+                    Self::Q4K => "gguf_gemm8_q4_k",
+                    Self::Q5K => "gguf_gemm8_q5_k",
+                    Self::Q6K => "gguf_gemm8_q6_k",
+                },
+                8,
+            ),
+            _ => (
+                match self {
+                    Self::Q80 => "gguf_gemm16_q8_0",
+                    Self::Q40 => "gguf_gemm16_q4_0",
+                    Self::Q50 => "gguf_gemm16_q5_0",
+                    Self::Q4K => "gguf_gemm16_q4_k",
+                    Self::Q5K => "gguf_gemm16_q5_k",
+                    Self::Q6K => "gguf_gemm16_q6_k",
+                },
+                16,
+            ),
         }
     }
 
@@ -211,6 +249,7 @@ struct DensePlan {
     x: Binding,
     y: Binding,
     kernel: &'static str,
+    tile_m: usize,
     params: GgufDenseParams,
     rows: usize,
     m: usize,
@@ -251,7 +290,7 @@ impl Frame {
         let kernel = shared.kernel(plan.kernel, SOURCE)?;
         let grid: Grid = [
             plan.rows.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP,
-            plan.m,
+            plan.m.div_ceil(plan.tile_m),
             1,
         ];
         self.encode_flagged(
@@ -337,11 +376,13 @@ fn plan_dense(shared: &Shared, call: &GgufMatvecCall<'_>) -> Result<DensePlan, E
             "the Metal GGUF matvec result range overlaps weight or activation".to_owned(),
         ));
     }
+    let (kernel, tile_m) = call.quant.dense_kernel(m);
     Ok(DensePlan {
         w: call.w.binding(),
         x: call.x.binding(),
         y: call.y.binding(),
-        kernel: call.quant.dense_kernel(),
+        kernel,
+        tile_m,
         params: GgufDenseParams {
             m: m as u32,
             rows: rows as u32,

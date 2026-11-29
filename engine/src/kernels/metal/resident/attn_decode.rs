@@ -15,12 +15,39 @@ mod tests;
 
 const SOURCE: &str = include_str!("../native/attn_decode.metal");
 const KERNEL: &str = "attn_decode";
+const KERNEL_SPLIT: &str = "attn_decode_split";
+const KERNEL_REDUCE: &str = "attn_decode_reduce";
 
 const MAX_TOKENS: usize = 65_535;
 const MAX_HEADS: usize = 256;
 const MAX_KV_HEADS: usize = 64;
 const MAX_ROWS: usize = (1 << 30) - 1;
+const MAX_SPLITS: usize = 64;
 const SCALE_LIMIT: f32 = 1e30;
+
+/// Scratch bytes required by split-KV attention for `m` rows, `n_head` query heads, `head_dim`
+/// channels, and `n_splits` KV partitions.
+pub(crate) fn attn_decode_part_bytes(
+    m: usize,
+    n_head: usize,
+    head_dim: usize,
+    n_splits: usize,
+) -> Result<usize, EngError> {
+    if m == 0
+        || n_head == 0
+        || !matches!(head_dim, 64 | 128 | 256)
+        || !(1..=MAX_SPLITS).contains(&n_splits)
+    {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal attn_decode_part_bytes geometry: m={m} n_head={n_head} head_dim={head_dim} n_splits={n_splits}"
+        )));
+    }
+    m.checked_mul(n_head)
+        .and_then(|v| v.checked_mul(n_splits))
+        .and_then(|v| v.checked_mul(head_dim + 2))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| EngError::BadRequest("Metal attn_decode part size overflows".to_owned()))
+}
 
 const FLAG_GATE: u32 = 1 << 0;
 const FLAG_SINKS: u32 = 1 << 1;
@@ -76,6 +103,23 @@ pub(crate) struct AttnDecodeChunkCall<'b> {
     pub(crate) out: DeviceRange<'b>,
 }
 
+/// Split-KV variant of [`AttnDecodeCall`] distributing the KV span across `n_splits` threadgroups
+/// into `part`, followed by a reduction pass into `out`.
+#[derive(Clone, Copy)]
+pub(crate) struct AttnDecodeSplitCall<'b> {
+    pub(crate) call: AttnDecodeCall<'b>,
+    pub(crate) part: DeviceRange<'b>,
+    pub(crate) n_splits: usize,
+}
+
+/// Split-KV variant of [`AttnDecodeChunkCall`].
+#[derive(Clone, Copy)]
+pub(crate) struct AttnDecodeChunkSplitCall<'b> {
+    pub(crate) call: AttnDecodeChunkCall<'b>,
+    pub(crate) part: DeviceRange<'b>,
+    pub(crate) n_splits: usize,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct AttnDecodeParams {
@@ -90,7 +134,7 @@ struct AttnDecodeParams {
     flags: u32,
     scale: f32,
     imm_kv_len: i32,
-    pad1: u32,
+    n_splits: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<AttnDecodeParams>() == 48);
@@ -110,7 +154,7 @@ impl AttnDecodeParams {
             self.flags,
             self.scale.to_bits(),
             self.imm_kv_len as u32,
-            self.pad1,
+            self.n_splits,
         ];
         for (slot, word) in words.into_iter().enumerate() {
             out[slot * 4..slot * 4 + 4].copy_from_slice(&word.to_le_bytes());
@@ -138,6 +182,13 @@ impl MetalContext {
         frame.attn_decode(call)?;
         frame.drain().map(|_| ())
     }
+
+    #[cfg(test)]
+    pub(crate) fn attn_decode_split(&self, call: AttnDecodeSplitCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.attn_decode_split(call)?;
+        frame.drain().map(|_| ())
+    }
 }
 
 impl Frame {
@@ -154,8 +205,51 @@ impl Frame {
             KvLenSource::Device(call.kv_len),
             call.sinks,
             call.out,
+            1,
         )?;
         self.encode_attn_decode(plan)
+    }
+
+    pub(crate) fn attn_decode_split(
+        &mut self,
+        call: AttnDecodeSplitCall<'_>,
+    ) -> Result<(), EngError> {
+        if call.n_splits <= 1 {
+            return self.attn_decode(call.call);
+        }
+        let c = call.call;
+        let part_need =
+            attn_decode_part_bytes(c.shape.m, c.shape.n_head, c.shape.head_dim, call.n_splits)?;
+        require_range(self.shared(), "part", &call.part, part_need, RANGE_ALIGN)?;
+        for other in [c.q, c.k_cache, c.v_cache, c.kv_len, c.out] {
+            if overlaps(&call.part, &other) {
+                return Err(EngError::BadRequest(
+                    "Metal attn_decode_split part overlaps another buffer".to_owned(),
+                ));
+            }
+        }
+        for opt in [c.proj, c.sinks].into_iter().flatten() {
+            if overlaps(&call.part, &opt) {
+                return Err(EngError::BadRequest(
+                    "Metal attn_decode_split part overlaps proj or sinks".to_owned(),
+                ));
+            }
+        }
+        let plan = plan_attn_decode(
+            self.shared(),
+            c.shape,
+            c.span,
+            c.scale,
+            c.q,
+            c.proj,
+            c.k_cache,
+            c.v_cache,
+            KvLenSource::Device(c.kv_len),
+            c.sinks,
+            c.out,
+            call.n_splits,
+        )?;
+        self.encode_attn_decode_split(plan, call.part.binding(), call.n_splits)
     }
 
     pub(crate) fn attn_decode_chunk(
@@ -174,8 +268,51 @@ impl Frame {
             KvLenSource::Immediate(call.kv_len),
             call.sinks,
             call.out,
+            1,
         )?;
         self.encode_attn_decode(plan)
+    }
+
+    pub(crate) fn attn_decode_chunk_split(
+        &mut self,
+        call: AttnDecodeChunkSplitCall<'_>,
+    ) -> Result<(), EngError> {
+        if call.n_splits <= 1 {
+            return self.attn_decode_chunk(call.call);
+        }
+        let c = call.call;
+        let part_need =
+            attn_decode_part_bytes(c.shape.m, c.shape.n_head, c.shape.head_dim, call.n_splits)?;
+        require_range(self.shared(), "part", &call.part, part_need, RANGE_ALIGN)?;
+        for other in [c.q, c.k_cache, c.v_cache, c.out] {
+            if overlaps(&call.part, &other) {
+                return Err(EngError::BadRequest(
+                    "Metal attn_decode_chunk_split part overlaps another buffer".to_owned(),
+                ));
+            }
+        }
+        for opt in [c.proj, c.sinks].into_iter().flatten() {
+            if overlaps(&call.part, &opt) {
+                return Err(EngError::BadRequest(
+                    "Metal attn_decode_chunk_split part overlaps proj or sinks".to_owned(),
+                ));
+            }
+        }
+        let plan = plan_attn_decode(
+            self.shared(),
+            c.shape,
+            c.span,
+            c.scale,
+            c.q,
+            c.proj,
+            c.k_cache,
+            c.v_cache,
+            KvLenSource::Immediate(c.kv_len),
+            c.sinks,
+            c.out,
+            call.n_splits,
+        )?;
+        self.encode_attn_decode_split(plan, call.part.binding(), call.n_splits)
     }
 
     fn encode_attn_decode(&mut self, plan: DecodePlan) -> Result<(), EngError> {
@@ -186,6 +323,48 @@ impl Frame {
             &plan.bindings,
             &plan.params.bytes(),
             grid,
+            [plan.head_dim, 1, 1],
+            1,
+        )
+    }
+
+    fn encode_attn_decode_split(
+        &mut self,
+        plan: DecodePlan,
+        part: Binding,
+        n_splits: usize,
+    ) -> Result<(), EngError> {
+        let split_kernel = self.shared().kernel(KERNEL_SPLIT, SOURCE)?;
+        let reduce_kernel = self.shared().kernel(KERNEL_REDUCE, SOURCE)?;
+        let params = plan.params.bytes();
+        // bindings: [q(0), proj(1), k_cache(2), v_cache(3), kv_len(4), sinks(5), out(6)]
+        let split_bindings = [
+            plan.bindings[0],
+            plan.bindings[2],
+            plan.bindings[3],
+            plan.bindings[4],
+            part,
+        ];
+        self.encode(
+            &split_kernel,
+            &split_bindings,
+            &params,
+            [plan.n_head * plan.head_dim, plan.m, n_splits],
+            [plan.head_dim, 1, 1],
+            1,
+        )?;
+        let reduce_bindings = [
+            part,
+            plan.bindings[1],
+            plan.bindings[4],
+            plan.bindings[5],
+            plan.bindings[6],
+        ];
+        self.encode(
+            &reduce_kernel,
+            &reduce_bindings,
+            &params,
+            [plan.n_head * plan.head_dim, plan.m, 1],
             [plan.head_dim, 1, 1],
             1,
         )
@@ -205,6 +384,7 @@ fn plan_attn_decode(
     kv_len_source: KvLenSource<'_>,
     sinks: Option<DeviceRange<'_>>,
     out: DeviceRange<'_>,
+    n_splits: usize,
 ) -> Result<DecodePlan, EngError> {
     if !matches!(s.head_dim, 64 | 128 | 256) {
         return Err(EngError::BadRequest(format!(
@@ -356,7 +536,7 @@ fn plan_attn_decode(
             flags,
             scale,
             imm_kv_len,
-            pad1: 0,
+            n_splits: n_splits as u32,
         },
         n_head: s.n_head,
         m: s.m,

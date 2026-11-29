@@ -225,3 +225,85 @@ fn gguf_matvec_expert_matches_oracle_and_guards_ids_and_nonfinite_scales() {
         .expect_err("nonfinite Q4_K scale must fail drain");
     assert!(matches!(err, EngError::BadRequest(_)), "got {err:?}");
 }
+
+#[test]
+fn gguf_gemm_tiled_matches_single_row_matvec_bit_for_bit_for_all_six_formats() {
+    let ctx = MetalContext::new().expect("Metal context");
+    for (idx, &quant) in ALL_FORMATS.iter().enumerate() {
+        let cols = if quant.block_size() == 32 { 288 } else { 512 };
+        let rows = 13usize;
+        let w_bytes = make_blocks(quant, rows, cols, 7777 + idx as u64 * 131);
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+
+        for m in [3usize, 7, 19] {
+            let ld_x = cols + 4;
+            let ld_y = rows + 3;
+            let x: Vec<f32> = (0..m * ld_x)
+                .map(|i| (((i * 37 + 13) % 41) as f32 - 20.0) * 0.05)
+                .collect();
+            let x_buf = upload_f32s(&ctx, &x);
+            let y_tiled = upload_f32s(&ctx, &vec![-99.0f32; m * ld_y]);
+            let y_span = ((m - 1) * ld_y + rows) * 4;
+
+            ctx.gguf_matvec(GgufMatvecCall {
+                shape: DenseGemvShape {
+                    m,
+                    rows,
+                    cols,
+                    ld_x,
+                    ld_y,
+                },
+                quant,
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                x: x_buf.range(0, ((m - 1) * ld_x + cols) * 4).unwrap(),
+                y: y_tiled.range(0, y_span).unwrap(),
+            })
+            .expect("tiled gguf_matvec");
+
+            let got_tiled = read_f32s(&y_tiled, m * ld_y);
+            let y_single = upload_f32s(&ctx, &vec![0.0f32; rows]);
+            for t in 0..m {
+                ctx.gguf_matvec(GgufMatvecCall {
+                    shape: DenseGemvShape::packed(1, rows, cols),
+                    quant,
+                    w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                    x: x_buf.range(t * ld_x * 4, cols * 4).unwrap(),
+                    y: y_single.range(0, rows * 4).unwrap(),
+                })
+                .expect("single-row gguf_matvec");
+                let want = read_f32s(&y_single, rows);
+                for r in 0..rows {
+                    let g = got_tiled[t * ld_y + r];
+                    let w = want[r];
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "{quant:?} m={m} t={t} r={r}: tiled={g} ({:#x}) vs single={w} ({:#x})",
+                        g.to_bits(),
+                        w.to_bits()
+                    );
+                }
+                for pad in rows..ld_y {
+                    assert_eq!(got_tiled[t * ld_y + pad], -99.0);
+                }
+            }
+        }
+    }
+
+    // Non-finite scale in tiled m=16 path must also fail drain cleanly.
+    let mut poisoned = make_blocks(MetalQuantType::Q4K, 9, 256, 4242);
+    poisoned[0..2].copy_from_slice(&0x7e00u16.to_le_bytes());
+    let w_buf = ctx.upload(&poisoned).unwrap();
+    let x_buf = upload_f32s(&ctx, &vec![1.0f32; 16 * 256]);
+    let y_buf = upload_f32s(&ctx, &vec![0.0f32; 16 * 9]);
+    let err = ctx
+        .gguf_matvec(GgufMatvecCall {
+            shape: DenseGemvShape::packed(16, 9, 256),
+            quant: MetalQuantType::Q4K,
+            w: w_buf.range(0, w_buf.bytes()).unwrap(),
+            x: x_buf.range(0, x_buf.bytes()).unwrap(),
+            y: y_buf.range(0, y_buf.bytes()).unwrap(),
+        })
+        .expect_err("nonfinite Q4_K scale in tiled gemm16 must fail drain");
+    assert!(matches!(err, EngError::BadRequest(_)), "got {err:?}");
+}

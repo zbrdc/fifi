@@ -131,16 +131,18 @@ use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use crate::kernels::metal::{
     AttnDecodeCall as MetalAttnDecodeCall, AttnDecodeChunkCall as MetalAttnDecodeChunkCall,
-    AttnPrepCall as MetalAttnPrepCall, AttnPrepChunkCall as MetalAttnPrepChunkCall,
-    AttnPrepShape as MetalAttnPrepShape, AttnShape as MetalAttnShape, AttnSpan as MetalAttnSpan,
-    CombineCall as MetalCombineCall, CombineOut as MetalCombineOut,
-    CombineShape as MetalCombineShape, DenseDtype as MetalDenseDtype,
-    DenseGemvCall as MetalDenseGemvCall, DenseGemvShape as MetalDenseGemvShape,
-    DepthAddCall as MetalDepthAddCall, DepthMixJob as MetalDepthMixJob,
-    DepthMixStatesCall as MetalDepthMixStatesCall, DepthMixStatesShape as MetalDepthMixStatesShape,
-    DepthSealCall as MetalDepthSealCall, DepthStates as MetalDepthStates,
-    DepthStreamShape as MetalDepthStreamShape, DeviceBuffer as MetalBuffer,
-    DeviceRange as MetalRange, ExpertMatvecCall as MetalExpertMatvecCall, GDN_EPS as METAL_GDN_EPS,
+    AttnDecodeChunkSplitCall as MetalAttnDecodeChunkSplitCall,
+    AttnDecodeSplitCall as MetalAttnDecodeSplitCall, AttnPrepCall as MetalAttnPrepCall,
+    AttnPrepChunkCall as MetalAttnPrepChunkCall, AttnPrepShape as MetalAttnPrepShape,
+    AttnShape as MetalAttnShape, AttnSpan as MetalAttnSpan, CombineCall as MetalCombineCall,
+    CombineOut as MetalCombineOut, CombineShape as MetalCombineShape,
+    DenseDtype as MetalDenseDtype, DenseGemvCall as MetalDenseGemvCall,
+    DenseGemvShape as MetalDenseGemvShape, DepthAddCall as MetalDepthAddCall,
+    DepthMixJob as MetalDepthMixJob, DepthMixStatesCall as MetalDepthMixStatesCall,
+    DepthMixStatesShape as MetalDepthMixStatesShape, DepthSealCall as MetalDepthSealCall,
+    DepthStates as MetalDepthStates, DepthStreamShape as MetalDepthStreamShape,
+    DeviceBuffer as MetalBuffer, DeviceRange as MetalRange,
+    ExpertMatvecCall as MetalExpertMatvecCall, GDN_EPS as METAL_GDN_EPS,
     GDN_HEAD_DIM as METAL_GDN_HEAD_DIM, GEMM_MAX_M, GdnConvCall as MetalGdnConvCall,
     GdnConvShape as MetalGdnConvShape, GdnDeltaCall as MetalGdnDeltaCall,
     GdnDeltaShape as MetalGdnDeltaShape, GdnDeltaWeights as MetalGdnDeltaWeights,
@@ -158,6 +160,7 @@ use crate::kernels::metal::{
     ShortConvCall as MetalShortConvCall, SlotMode as MetalSlotMode,
     SoftcapCall as MetalSoftcapCall, SwigluRowsCall as MetalSwigluRowsCall,
     SwigluRowsShape as MetalSwigluRowsShape,
+    attn_decode_part_bytes as metal_attn_decode_part_bytes,
 };
 
 /// The default device backend for step types on this build target.
@@ -2686,24 +2689,42 @@ impl Device for Metal {
         let (k, rows) = (weight.k(), weight.n_rows());
         let w = io.weights.weight_range(weight)?;
         let mut frame = io.stream.borrow_mut();
-        let mut at = 0;
-        while at < n {
-            let take = (n - at).min(GEMM_MAX_M);
-            let x_slice = f32_rows.range(at * k * 4, take * k * 4)?;
-            let y_off = out.dst.offset() + (at * out.ld + out.col_off) * 4;
-            let y_span = ((take - 1) * out.ld + rows) * 4;
-            let y_slice = out.dst.buffer().range(y_off, y_span)?;
-            let shape = MetalDenseGemvShape {
-                m: take,
-                rows,
-                cols: k,
-                ld_x: k,
-                ld_y: out.ld,
-            };
-            match weight.encoding() {
-                MetalWeightEncoding::Dense(dtype) => {
+        match weight.encoding() {
+            MetalWeightEncoding::Quant(quant) => {
+                let x_slice = f32_rows.range(0, n * k * 4)?;
+                let y_off = out.dst.offset() + out.col_off * 4;
+                let y_span = ((n - 1) * out.ld + rows) * 4;
+                let y_slice = out.dst.buffer().range(y_off, y_span)?;
+                frame.gguf_matvec(MetalGgufMatvecCall {
+                    shape: MetalDenseGemvShape {
+                        m: n,
+                        rows,
+                        cols: k,
+                        ld_x: k,
+                        ld_y: out.ld,
+                    },
+                    quant,
+                    w,
+                    x: x_slice,
+                    y: y_slice,
+                })?;
+            }
+            MetalWeightEncoding::Dense(dtype) => {
+                let mut at = 0;
+                while at < n {
+                    let take = (n - at).min(GEMM_MAX_M);
+                    let x_slice = f32_rows.range(at * k * 4, take * k * 4)?;
+                    let y_off = out.dst.offset() + (at * out.ld + out.col_off) * 4;
+                    let y_span = ((take - 1) * out.ld + rows) * 4;
+                    let y_slice = out.dst.buffer().range(y_off, y_span)?;
                     let call = MetalDenseGemvCall {
-                        shape,
+                        shape: MetalDenseGemvShape {
+                            m: take,
+                            rows,
+                            cols: k,
+                            ld_x: k,
+                            ld_y: out.ld,
+                        },
                         dtype,
                         w,
                         x: x_slice,
@@ -2714,18 +2735,9 @@ impl Device for Metal {
                     } else {
                         frame.dense_gemm(call)?;
                     }
-                }
-                MetalWeightEncoding::Quant(quant) => {
-                    frame.gguf_matvec(MetalGgufMatvecCall {
-                        shape,
-                        quant,
-                        w,
-                        x: x_slice,
-                        y: y_slice,
-                    })?;
+                    at += take;
                 }
             }
-            at += take;
         }
         Ok(())
     }
@@ -3283,7 +3295,7 @@ impl Device for Metal {
         k_norm: MetalRange<'_>,
         inv_freq: MetalRange<'_>,
         query: MetalRange<'_>,
-        _part: &MetalBuffer,
+        part: &MetalBuffer,
         attended: MetalRange<'_>,
     ) -> Result<(), EngError> {
         if q8.is_some() {
@@ -3345,7 +3357,7 @@ impl Device for Metal {
                     pos,
                     status,
                 })?;
-                frame.attn_decode(MetalAttnDecodeCall {
+                let call = MetalAttnDecodeCall {
                     shape: decode_shape,
                     span,
                     scale: dims.scale,
@@ -3356,7 +3368,19 @@ impl Device for Metal {
                     kv_len,
                     sinks: None,
                     out: attended,
-                })
+                };
+                let n_splits = (dims.row_splits / n).max(1);
+                if n_splits > 1 {
+                    let part_bytes =
+                        metal_attn_decode_part_bytes(n, dims.heads, dims.head_dim, n_splits)?;
+                    frame.attn_decode_split(MetalAttnDecodeSplitCall {
+                        call,
+                        part: part.range(0, part_bytes)?,
+                        n_splits,
+                    })
+                } else {
+                    frame.attn_decode(call)
+                }
             }
             attend::At::Chunk { p0, .. } => {
                 frame.attn_prep_chunk(MetalAttnPrepChunkCall {
@@ -3371,7 +3395,7 @@ impl Device for Metal {
                     v_cache,
                     q: query,
                 })?;
-                frame.attn_decode_chunk(MetalAttnDecodeChunkCall {
+                let call = MetalAttnDecodeChunkCall {
                     shape: decode_shape,
                     span,
                     scale: dims.scale,
@@ -3382,7 +3406,23 @@ impl Device for Metal {
                     v_cache,
                     sinks: None,
                     out: attended,
-                })
+                };
+                let n_splits = if p0 + n >= 256 {
+                    (dims.row_splits / n).max(1)
+                } else {
+                    1
+                };
+                if n_splits > 1 {
+                    let part_bytes =
+                        metal_attn_decode_part_bytes(n, dims.heads, dims.head_dim, n_splits)?;
+                    frame.attn_decode_chunk_split(MetalAttnDecodeChunkSplitCall {
+                        call,
+                        part: part.range(0, part_bytes)?,
+                        n_splits,
+                    })
+                } else {
+                    frame.attn_decode_chunk(call)
+                }
             }
         }
     }

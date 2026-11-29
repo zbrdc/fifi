@@ -1,7 +1,10 @@
 use half::f16;
 
 use super::super::super::{DeviceBuffer, MetalContext};
-use super::{AttnDecodeCall, AttnDecodeChunkCall, AttnShape, AttnSpan};
+use super::{
+    AttnDecodeCall, AttnDecodeChunkCall, AttnDecodeSplitCall, AttnShape, AttnSpan,
+    attn_decode_part_bytes,
+};
 
 fn upload_f32s(ctx: &MetalContext, values: &[f32]) -> DeviceBuffer {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -322,4 +325,175 @@ fn attn_decode_chunk_matches_device_kv_len_bit_for_bit() {
         out_imm.read(0, out_imm.bytes()).unwrap(),
         out_dev.read(0, out_dev.bytes()).unwrap()
     );
+}
+
+#[test]
+fn attn_decode_split_matches_cpu_reference_across_long_short_window_and_bad_len() {
+    let ctx = MetalContext::new().expect("Metal context");
+
+    // 1. Long odd kv_len=513, gated head_dim=256, n_splits=32 (exercises 8-key tiles + tail + splits).
+    {
+        let shape = AttnShape {
+            m: 1,
+            n_head: 16,
+            n_kv_head: 2,
+            head_dim: 256,
+            cache_rows: 520,
+            ld: 16 * 2 * 256 + 2 * 2 * 256,
+        };
+        let kv_len = 513usize;
+        let n_splits = 32usize;
+        let scale = (shape.head_dim as f32).sqrt().recip();
+        let q: Vec<f32> = (0..shape.n_head * shape.head_dim)
+            .map(|i| (((i * 19 + 7) % 31) as f32 - 15.0) * 0.05)
+            .collect();
+        let proj: Vec<f32> = (0..shape.ld)
+            .map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.07)
+            .collect();
+        let k_raw: Vec<f32> = (0..shape.cache_rows * shape.n_kv_head * shape.head_dim)
+            .map(|i| (((i * 23 + 11) % 27) as f32 - 13.0) * 0.05)
+            .collect();
+        let v_raw: Vec<f32> = (0..shape.cache_rows * shape.n_kv_head * shape.head_dim)
+            .map(|i| (((i * 29 + 3) % 25) as f32 - 12.0) * 0.05)
+            .collect();
+
+        let q_buf = upload_f32s(&ctx, &q);
+        let proj_buf = upload_f32s(&ctx, &proj);
+        let (k_buf, k_ref) = upload_f16s(&ctx, &k_raw);
+        let (v_buf, v_ref) = upload_f16s(&ctx, &v_raw);
+        let kv_len_buf = ctx.upload(&(kv_len as i32).to_le_bytes()).unwrap();
+        let part_bytes = attn_decode_part_bytes(1, shape.n_head, shape.head_dim, n_splits).unwrap();
+        let part_buf = ctx.allocate(part_bytes).unwrap();
+        let out_buf = ctx.allocate(q.len() * 4).unwrap();
+
+        ctx.attn_decode_split(AttnDecodeSplitCall {
+            call: AttnDecodeCall {
+                shape,
+                span: AttnSpan::FULL,
+                scale,
+                q: q_buf.range(0, q_buf.bytes()).unwrap(),
+                proj: Some(proj_buf.range(0, proj_buf.bytes()).unwrap()),
+                k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+                v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+                kv_len: kv_len_buf.range(0, 4).unwrap(),
+                sinks: None,
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            },
+            part: part_buf.range(0, part_bytes).unwrap(),
+            n_splits,
+        })
+        .expect("attn_decode_split long 513");
+
+        let got = read_f32s(&out_buf, q.len());
+        let want = cpu_attn_decode(
+            shape,
+            AttnSpan::FULL,
+            scale,
+            &q,
+            Some(&proj),
+            &k_ref,
+            &v_ref,
+            kv_len,
+            None,
+        );
+        for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (g - w).abs() <= 1e-4,
+                "split long 513 idx={idx}: {g} vs {w}"
+            );
+        }
+
+        // Bad kv_len = 0 writes quiet NaN on the split path too.
+        let bad_len = ctx.upload(&0i32.to_le_bytes()).unwrap();
+        ctx.attn_decode_split(AttnDecodeSplitCall {
+            call: AttnDecodeCall {
+                shape,
+                span: AttnSpan::FULL,
+                scale,
+                q: q_buf.range(0, q_buf.bytes()).unwrap(),
+                proj: Some(proj_buf.range(0, proj_buf.bytes()).unwrap()),
+                k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+                v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+                kv_len: bad_len.range(0, 4).unwrap(),
+                sinks: None,
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            },
+            part: part_buf.range(0, part_bytes).unwrap(),
+            n_splits,
+        })
+        .expect("attn_decode_split bad kv_len");
+        let nan_out = read_f32s(&out_buf, q.len());
+        assert!(nan_out.iter().all(|v| v.to_bits() == 0x7fc0_0000));
+    }
+
+    // 2. Short kv_len=3 < n_splits=16 (mostly empty splits) + sinks + sliding window=3 on ring=5.
+    {
+        let shape = AttnShape {
+            m: 1,
+            n_head: 8,
+            n_kv_head: 2,
+            head_dim: 128,
+            cache_rows: 5,
+            ld: 0,
+        };
+        let span = AttnSpan { window: 3, ring: 5 };
+        let kv_len = 3usize;
+        let n_splits = 16usize;
+        let scale = (shape.head_dim as f32).sqrt().recip();
+        let q: Vec<f32> = (0..shape.n_head * shape.head_dim)
+            .map(|i| (((i * 11 + 2) % 23) as f32 - 11.0) * 0.06)
+            .collect();
+        let k_raw: Vec<f32> = (0..shape.cache_rows * shape.n_kv_head * shape.head_dim)
+            .map(|i| (((i * 7 + 5) % 19) as f32 - 9.0) * 0.06)
+            .collect();
+        let v_raw: Vec<f32> = (0..shape.cache_rows * shape.n_kv_head * shape.head_dim)
+            .map(|i| (((i * 17 + 1) % 21) as f32 - 10.0) * 0.06)
+            .collect();
+        let sinks: Vec<f32> = (0..shape.n_head)
+            .map(|h| -0.5 + 0.25 * (h as f32))
+            .collect();
+
+        let q_buf = upload_f32s(&ctx, &q);
+        let (k_buf, k_ref) = upload_f16s(&ctx, &k_raw);
+        let (v_buf, v_ref) = upload_f16s(&ctx, &v_raw);
+        let sinks_buf = upload_f32s(&ctx, &sinks);
+        let kv_len_buf = ctx.upload(&(kv_len as i32).to_le_bytes()).unwrap();
+        let part_bytes = attn_decode_part_bytes(1, shape.n_head, shape.head_dim, n_splits).unwrap();
+        let part_buf = ctx.allocate(part_bytes).unwrap();
+        let out_buf = ctx.allocate(q.len() * 4).unwrap();
+
+        ctx.attn_decode_split(AttnDecodeSplitCall {
+            call: AttnDecodeCall {
+                shape,
+                span,
+                scale,
+                q: q_buf.range(0, q_buf.bytes()).unwrap(),
+                proj: None,
+                k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+                v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+                kv_len: kv_len_buf.range(0, 4).unwrap(),
+                sinks: Some(sinks_buf.range(0, sinks_buf.bytes()).unwrap()),
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            },
+            part: part_buf.range(0, part_bytes).unwrap(),
+            n_splits,
+        })
+        .expect("attn_decode_split short empty splits");
+
+        let got = read_f32s(&out_buf, q.len());
+        let want = cpu_attn_decode(
+            shape,
+            span,
+            scale,
+            &q,
+            None,
+            &k_ref,
+            &v_ref,
+            kv_len,
+            Some(&sinks),
+        );
+        for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert!((g - w).abs() <= 1e-4, "split short 3 idx={idx}: {g} vs {w}");
+        }
+    }
 }
