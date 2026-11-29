@@ -267,6 +267,9 @@ impl Drop for QueueTicket {
 #[allow(clippy::large_enum_variant)]
 enum Message {
     Job(Job, QueueTicket, crate::sched::slo::PrefillReserve),
+    /// Non-blocking wake signal sent when a live SLO config change is staged so
+    /// an idle/just-finishing worker never strands `pending_config` in `recv()`.
+    ReconcileSlo,
     /// Ends the loop after the jobs ahead of it. `shutdown` sends it so that the thread stops
     /// while other handles are still alive.
     Stop,
@@ -340,18 +343,62 @@ impl EngineHandle {
         (!self.shared.failure_reported.swap(true, Ordering::Relaxed)).then_some(failure)
     }
 
-    /// Configures opt-in SLO admission, observation, and prefill chunk bounding.
-    ///
-    /// Applies immediately when idle (no active, running, or queued jobs); when
-    /// jobs are live or queued, stages the config for consistent live-job
-    /// snapshot reconciliation on the worker's next tick.
-    pub(crate) fn configure_slo(&self, config: crate::sched::slo::SloConfig) {
+    fn is_idle_now(&self) -> bool {
         // Read `queued == 0` BEFORE `active`/`running` to mirror the worker's
         // write order (register `active`/`running` first, then drop `ticket`).
-        let is_idle = self.shared.queued.load(Ordering::SeqCst) == 0
+        self.shared.queued.load(Ordering::SeqCst) == 0
             && lock(&self.shared.active).is_empty()
-            && lock(&self.shared.running).is_none();
-        self.shared.slo.stage_live_config(config, is_idle);
+            && lock(&self.shared.running).is_none()
+    }
+
+    /// Configures opt-in SLO admission, observation, and prefill chunk bounding.
+    ///
+    /// Evaluates idle status while holding `SloState`'s mutex; applies immediately
+    /// when idle (`true`) or stages for live worker reconciliation (`false`) and
+    /// sends a non-blocking wake signal so a sleeping worker never strands it.
+    pub(crate) fn configure_slo(
+        &self,
+        config: crate::sched::slo::SloConfig,
+    ) -> (bool, crate::sched::slo::SloInspect) {
+        let (immediate, inspect) = self
+            .shared
+            .slo
+            .stage_live_config(config, || self.is_idle_now());
+        if !immediate {
+            let _ = self.queue.try_send(Message::ReconcileSlo);
+        }
+        (immediate, inspect)
+    }
+
+    /// Atomically transforms and applies/stages a partial SLO configuration update.
+    pub(crate) fn update_slo<F>(
+        &self,
+        transform: F,
+    ) -> Result<
+        (
+            crate::sched::slo::SloConfig,
+            bool,
+            crate::sched::slo::SloInspect,
+        ),
+        String,
+    >
+    where
+        F: FnOnce(crate::sched::slo::SloConfig) -> Result<crate::sched::slo::SloConfig, String>,
+    {
+        let (next, immediate, inspect) = self
+            .shared
+            .slo
+            .update_live_config(|| self.is_idle_now(), transform)?;
+        if !immediate {
+            let _ = self.queue.try_send(Message::ReconcileSlo);
+        }
+        Ok((next, immediate, inspect))
+    }
+
+    /// Atomic inspection of the engine's active SLO config, any staged pending
+    /// config, and live SLO telemetry counters/gauges.
+    pub(crate) fn slo_inspect(&self) -> crate::sched::slo::SloInspect {
+        self.shared.slo.inspect()
     }
 
     /// Queues a job without waiting. A refused job is dropped, and its channel closes.
@@ -789,8 +836,10 @@ fn work<E, F>(
                 Err(_) => break,
             }
         };
-        let Message::Job(job, ticket, mut reserve) = message else {
-            break;
+        let (job, ticket, mut reserve) = match message {
+            Message::Job(job, ticket, reserve) => (job, ticket, reserve),
+            Message::ReconcileSlo => continue,
+            Message::Stop => break,
         };
         if shared.state() == EngineState::NativeFailed {
             drop(ticket);

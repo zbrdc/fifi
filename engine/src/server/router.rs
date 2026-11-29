@@ -88,10 +88,24 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             require_messages_auth,
         ));
+    // Runtime SLO control routes sit behind `require_auth` and `ensure_no_store`,
+    // intentionally OUTSIDE `proxy_to_worker` so no body-routed request can bypass
+    // operator authorization, exceed the 8 KiB body cap, or hijack to a worker.
+    let slo_routes = Router::new()
+        .route("/v1/slo", get(super::slo_api::list))
+        .route(
+            "/v1/engines/{id}/slo",
+            get(super::slo_api::get_engine)
+                .put(super::slo_api::put_engine)
+                .patch(super::slo_api::patch_engine),
+        )
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .route_layer(middleware::from_fn(super::slo_api::ensure_no_store));
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .merge(bearer_routes)
+        .merge(slo_routes)
         .merge(messages_routes);
     if state.web_dir().is_some() {
         // The frontend shell, like `/health`, is public: it is static

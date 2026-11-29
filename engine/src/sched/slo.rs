@@ -267,6 +267,9 @@ impl SloConfig {
                 "slo.itl_target_ms must be finite and >= {MIN_ITL_TARGET_MS}, got {ms}"
             ));
         }
+        if self.itl_target_ms.is_some() && !self.adaptive_chunk {
+            return Err("slo.itl_target_ms requires slo.adaptive_chunk=true".to_string());
+        }
         if self.mode == SloMode::Off && self.adaptive_chunk {
             return Err(
                 "slo.adaptive_chunk requires slo.mode='observe', 'enforce', or 'auto' (cannot combine with 'off')"
@@ -394,6 +397,14 @@ pub struct SloSnapshot {
     pub adaptive_chunk_tokens: u64,
     /// Total adaptive chunk state transitions / retunes.
     pub adaptive_chunk_transitions: u64,
+}
+
+/// Atomic operator inspection view of an engine's SLO configuration and live status.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SloInspect {
+    pub(crate) config: SloConfig,
+    pub(crate) pending_config: Option<SloConfig>,
+    pub(crate) snapshot: SloSnapshot,
 }
 
 #[derive(Clone, Debug)]
@@ -846,7 +857,7 @@ impl SloTracker {
 
     fn publish_atomics(&self, config: &SloConfig, has_pending: bool) {
         self.tracking_enabled
-            .store(config.tracking_enabled(), Ordering::Release);
+            .store(config.tracking_enabled(), Ordering::SeqCst);
         self.adaptive_enabled
             .store(config.adaptive_chunk, Ordering::Release);
         self.prefill_chunk_cap
@@ -854,20 +865,7 @@ impl SloTracker {
         self.pending_reconcile.store(has_pending, Ordering::Release);
     }
 
-    /// Lock-free check for whether adaptive prefill chunking is currently enabled.
-    pub(crate) fn adaptive_enabled(&self) -> bool {
-        self.adaptive_enabled.load(Ordering::Acquire)
-    }
-
-    /// Configures SLO parameters before startup (or when idle).
-    ///
-    /// Bumps the configuration generation and clears any entries from prior
-    /// generations so stale reservations become harmless no-ops. When the engine
-    /// has live or queued jobs, prefer [`Self::stage_live_config`] + worker
-    /// [`Self::apply_pending_config`] so live slots are snapshotted consistently
-    /// before enforcing a new policy.
-    pub(crate) fn configure(&self, config: SloConfig) {
-        let mut state = self.lock();
+    fn apply_idle_locked(&self, state: &mut SloState, config: SloConfig) {
         state.config_gen = state.config_gen.wrapping_add(1).max(1);
         state.config = config;
         state.pending_config = None;
@@ -882,18 +880,73 @@ impl SloTracker {
         self.publish_atomics(&config, false);
     }
 
+    /// Lock-free check for whether adaptive prefill chunking is currently enabled.
+    pub(crate) fn adaptive_enabled(&self) -> bool {
+        self.adaptive_enabled.load(Ordering::Acquire)
+    }
+
+    /// Configures SLO parameters before startup (or when idle).
+    ///
+    /// Bumps the configuration generation and clears any entries from prior
+    /// generations so stale reservations become harmless no-ops. When the engine
+    /// has live or queued jobs, prefer [`Self::stage_live_config`] + worker
+    /// [`Self::apply_pending_config`] so live slots are snapshotted consistently
+    /// before enforcing a new policy.
+    #[cfg(test)]
+    pub(crate) fn configure(&self, config: SloConfig) {
+        let mut state = self.lock();
+        self.apply_idle_locked(&mut state, config);
+    }
+
     /// Stages a live configuration change to be reconciled atomically on the worker's
     /// next tick with a consistent snapshot of all live slots and waiting jobs.
     ///
-    /// When `is_idle` is true (no active, running, or queued jobs), applies immediately.
-    pub(crate) fn stage_live_config(&self, config: SloConfig, is_idle: bool) {
-        if is_idle {
-            self.configure(config);
-            return;
-        }
+    /// Evaluates `state.entries.is_empty() && is_idle()` **while holding `SloState`'s
+    /// mutex** so concurrent submissions cannot slip between the idle check and
+    /// `apply_idle_locked`. Returns `(applied_immediately, inspect)` atomically.
+    pub(crate) fn stage_live_config(
+        &self,
+        config: SloConfig,
+        is_idle: impl FnOnce() -> bool,
+    ) -> (bool, SloInspect) {
         let mut state = self.lock();
-        state.pending_config = Some(config);
-        self.pending_reconcile.store(true, Ordering::Release);
+        let immediate = if state.entries.is_empty() && is_idle() {
+            self.apply_idle_locked(&mut state, config);
+            true
+        } else {
+            state.pending_config = Some(config);
+            self.pending_reconcile.store(true, Ordering::Release);
+            false
+        };
+        let inspect = Self::inspect_locked(&mut state, Instant::now());
+        (immediate, inspect)
+    }
+
+    /// Atomically transforms the current effective SLO config (`pending_config` if
+    /// staged, else active `config`) under `SloState`'s mutex, validates it, and
+    /// applies immediately (`true`) when idle or stages (`false`) when busy.
+    pub(crate) fn update_live_config<F>(
+        &self,
+        is_idle: impl FnOnce() -> bool,
+        transform: F,
+    ) -> Result<(SloConfig, bool, SloInspect), String>
+    where
+        F: FnOnce(SloConfig) -> Result<SloConfig, String>,
+    {
+        let mut state = self.lock();
+        let base = state.pending_config.unwrap_or(state.config);
+        let next = transform(base)?;
+        next.validate()?;
+        let immediate = if state.entries.is_empty() && is_idle() {
+            self.apply_idle_locked(&mut state, next);
+            true
+        } else {
+            state.pending_config = Some(next);
+            self.pending_reconcile.store(true, Ordering::Release);
+            false
+        };
+        let inspect = Self::inspect_locked(&mut state, Instant::now());
+        Ok((next, immediate, inspect))
     }
 
     /// Lock-free check for whether a staged live config awaits worker reconciliation.
@@ -1202,7 +1255,7 @@ impl SloTracker {
         prompt_tokens: usize,
         max_output_tokens: Option<u32>,
     ) -> Result<PrefillReserve, SloReject> {
-        if !self.tracking_enabled.load(Ordering::Acquire) {
+        if !self.tracking_enabled.load(Ordering::SeqCst) {
             return Ok(PrefillReserve::disabled());
         }
         self.try_admit_at(prompt_tokens, max_output_tokens, Instant::now())
@@ -1433,7 +1486,20 @@ impl SloTracker {
     }
 
     pub(crate) fn snapshot_at(&self, now: Instant) -> SloSnapshot {
+        self.inspect_at(now).snapshot
+    }
+
+    /// Atomic inspection of active config, any staged pending config, and live telemetry.
+    pub(crate) fn inspect(&self) -> SloInspect {
+        self.inspect_at(Instant::now())
+    }
+
+    pub(crate) fn inspect_at(&self, now: Instant) -> SloInspect {
         let mut state = self.lock();
+        Self::inspect_locked(&mut state, now)
+    }
+
+    fn inspect_locked(state: &mut SloState, now: Instant) -> SloInspect {
         if state.config.mode == SloMode::Auto && state.auto.enforcing {
             let recovered = state.is_auto_load_recovered();
             state.auto.maybe_disengage(now, recovered);
@@ -1442,7 +1508,7 @@ impl SloTracker {
         let active_decode_sessions = state.entries.iter().filter(|e| e.decoding).count() as u64;
         let prefill_rate = state.est_prefill_tok_per_s();
         let queue_wait_ms = state.est_slot_wait_ms(prefill_rate, None);
-        SloSnapshot {
+        let snapshot = SloSnapshot {
             mode: u64::from(state.config.mode.as_u8()),
             enforcing_active: u64::from(state.enforcing_active()),
             auto_transitions: state.auto.transitions,
@@ -1460,6 +1526,11 @@ impl SloTracker {
                 .max(0.0) as u64,
             adaptive_chunk_tokens: state.adaptive.active_tokens(),
             adaptive_chunk_transitions: state.adaptive.transitions,
+        };
+        SloInspect {
+            config: state.config,
+            pending_config: state.pending_config,
+            snapshot,
         }
     }
 }

@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "496c32f67551b3de1048e85249da26e7fbd4281f0d151c9def4de91657bfe37a",
+ "x-source-sha256": "8c2ab2f81ea73dbbe2316112dfc10b66b17e99c0b0d16265d2c12319000365b1",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -4335,6 +4335,259 @@
      },
      "401": {
       "$ref": "#/components/responses/Unauthorized"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     }
+    }
+   }
+  },
+  "/v1/slo": {
+   "get": {
+    "operationId": "listEngineSlo",
+    "summary": "Inspect runtime SLO configuration and status for all engines (server extension)",
+    "description": "Operator-only extension (primary API key required; tenant keys receive 403). Returns the active SLO configuration, any staged pending configuration, and point-in-time scheduler SLO telemetry for every in-process engine.",
+    "responses": {
+     "200": {
+      "description": "Current SLO configuration and telemetry for every engine.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "engines"
+         ],
+         "properties": {
+          "engines": {
+           "type": "array",
+           "items": {
+            "type": "object"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "description": "Primary operator API key required."
+     }
+    }
+   }
+  },
+  "/v1/engines/{id}/slo": {
+   "get": {
+    "operationId": "getEngineSlo",
+    "summary": "Inspect runtime SLO configuration and status for one engine (server extension)",
+    "description": "Operator-only extension (primary API key required; tenant keys receive 403). Returns the engine's active SLO configuration, staged pending configuration when a live update awaits worker reconciliation, and live SLO telemetry.",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Engine SLO configuration and live telemetry.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "description": "Primary operator API key required."
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     }
+    }
+   },
+   "put": {
+    "operationId": "replaceEngineSlo",
+    "summary": "Replace runtime SLO configuration for one engine (server extension)",
+    "description": "Operator-only extension (primary API key required; tenant keys receive 403). Validates and replaces the engine's SLO configuration atomically. Applies immediately when the engine is idle; when jobs are active or queued, stages the update for generation-safe live reconciliation on the worker's next tick.",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "mode": {
+          "type": "string",
+          "enum": [
+           "off",
+           "observe",
+           "enforce",
+           "auto"
+          ]
+         },
+         "ttft_ms": {
+          "type": [
+           "number",
+           "null"
+          ]
+         },
+         "tpot_ms": {
+          "type": [
+           "number",
+           "null"
+          ]
+         },
+         "prefill_chunk": {
+          "type": [
+           "integer",
+           "null"
+          ]
+         },
+         "adaptive_chunk": {
+          "type": "boolean"
+         },
+         "itl_target_ms": {
+          "type": [
+           "number",
+           "null"
+          ]
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Updated engine SLO configuration and telemetry.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "description": "Primary operator API key required."
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     }
+    }
+   },
+   "patch": {
+    "operationId": "patchEngineSlo",
+    "summary": "Partially update runtime SLO configuration for one engine (server extension)",
+    "description": "Operator-only extension (primary API key required; tenant keys receive 403). Atomically merges specified fields onto the engine's current effective SLO configuration (pending_config if staged, else active config), validates the result, and applies immediately when idle or stages for worker reconciliation.",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "mode": {
+          "type": "string",
+          "enum": [
+           "off",
+           "observe",
+           "enforce",
+           "auto"
+          ]
+         },
+         "ttft_ms": {
+          "type": [
+           "number",
+           "null"
+          ]
+         },
+         "tpot_ms": {
+          "type": [
+           "number",
+           "null"
+          ]
+         },
+         "prefill_chunk": {
+          "type": [
+           "integer",
+           "null"
+          ]
+         },
+         "adaptive_chunk": {
+          "type": "boolean"
+         },
+         "itl_target_ms": {
+          "type": [
+           "number",
+           "null"
+          ]
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Updated engine SLO configuration and telemetry.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "description": "Primary operator API key required."
      },
      "404": {
       "$ref": "#/components/responses/NotFound"

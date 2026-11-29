@@ -826,9 +826,13 @@ fn work_loop<E: ExecutorOps>(
                         }
                         break;
                     };
-                    let Message::Job(job, ticket, reserve) = message else {
-                        shared.stop.store(true, Ordering::SeqCst);
-                        break;
+                    let (job, ticket, reserve) = match message {
+                        Message::Job(job, ticket, reserve) => (job, ticket, reserve),
+                        Message::ReconcileSlo => break,
+                        Message::Stop => {
+                            shared.stop.store(true, Ordering::SeqCst);
+                            break;
+                        }
                     };
                     (job, ticket, reserve, true)
                 }
@@ -929,6 +933,9 @@ fn work_loop<E: ExecutorOps>(
         }
         if shared.stop.load(Ordering::SeqCst) {
             break;
+        }
+        if slots.is_empty() {
+            continue;
         }
         let mut tick = TickTimer::new(&shared.ticks);
         // A decode row advances one sequence. A prefill row feeds one prompt token.

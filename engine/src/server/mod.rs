@@ -36,6 +36,7 @@ mod route_trace;
 mod router;
 pub(crate) mod run;
 mod sampler_trace;
+mod slo_api;
 mod sse;
 mod state;
 pub(crate) mod supervisor;
