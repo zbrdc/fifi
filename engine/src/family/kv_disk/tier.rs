@@ -582,8 +582,10 @@ pub(crate) fn stop_picks(entries: &[Stored<'_>]) -> Vec<usize> {
         .collect()
 }
 
-/// Whether the host's memory is short: its available budget (the cgroup-clamped figure the
-/// start plan reads) is under `reserve` (the headroom the start plan keeps) plus one more entry.
+/// Whether the host's memory is short: `available`, the host memory a stored entry may still
+/// take as the family reads it (`HostFamily::host_available`: the cgroup-clamped budget, or for
+/// the shared card step the room a save is admitted against), is under `reserve` (the headroom
+/// the start plan keeps) plus one more entry.
 /// A host whose memory cannot be read counts as short, so no entry is lost for lack of a look.
 pub(crate) fn host_memory_is_short(available: Option<u64>, reserve: u64, entry_bytes: u64) -> bool {
     available.is_none_or(|available| available < reserve.saturating_add(entry_bytes))

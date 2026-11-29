@@ -307,8 +307,9 @@ impl PrefixSource {
 /// wall time of the read (verification included). The `disk_written_*`, `disk_dropped`,
 /// `disk_missed` and `disk_failed` fields are lifetime totals of the disk tier since the engine
 /// started: entries and bytes written (when pinned memory ran short or at a stop), spills dropped
-/// because their slot was needed, stored entries that served no restore (damaged, gone, or
-/// without host memory to land in; the prompt was prefilled), and writes that failed.
+/// because their slot was needed, stored entries that served no restore (damaged, gone, without
+/// host memory to land in, or read but not kept by the store; the prompt was prefilled), and
+/// writes that failed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PrefixTier {
     pub(crate) source: PrefixSource,

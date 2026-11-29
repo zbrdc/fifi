@@ -216,8 +216,8 @@ fn render(entry: &Entry<'_>) -> String {
         object.insert("prefix_disk_ms".to_string(), json!(prefix.tier.disk_ms));
         // What the disk tier has done since the engine started (lifetime totals): entries and
         // bytes written because pinned memory ran short or at a stop, spills dropped, stored
-        // entries that served no restore (damaged, gone, or no host memory to land in), and
-        // writes that failed.
+        // entries that served no restore (damaged, gone, no host memory to land in, or read but
+        // not kept by the store), and writes that failed.
         object.insert(
             "prefix_disk_written_entries".to_string(),
             json!(prefix.tier.disk_written_entries),
