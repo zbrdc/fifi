@@ -163,6 +163,7 @@ use crate::kernels::metal::{
     SoftcapCall as MetalSoftcapCall, SwigluRowsCall as MetalSwigluRowsCall,
     SwigluRowsShape as MetalSwigluRowsShape,
     attn_decode_part_bytes as metal_attn_decode_part_bytes,
+    moe_bounds_u32_len as metal_moe_bounds_u32_len,
 };
 
 /// The default device backend for step types on this build target.
@@ -3291,7 +3292,8 @@ impl Device for Metal {
     ) -> Result<MetalExpertPicks<'a>, EngError> {
         let slots = n * d.used;
         let ids = sc.ids.range(0, slots * 4)?;
-        let expert_bounds = sc.expert_bounds.range(0, (d.experts + 1) * 4)?;
+        let bounds_ints = metal_moe_bounds_u32_len(d.experts, slots)?;
+        let expert_bounds = sc.expert_bounds.range(0, bounds_ints * 4)?;
         let ids_src = sc.ids_src1.range(0, slots * 4)?;
         let ids_dst = sc.ids_dst.range(0, slots * 4)?;
         io.stream

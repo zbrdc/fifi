@@ -43,7 +43,7 @@ struct GgufMoeGroupParams {
   uint n_tokens;
   uint top_k;
   uint n_expert;
-  uint _pad;
+  uint max_tiles;
 };
 
 struct GgufGroupedExpertParams {
@@ -54,7 +54,7 @@ struct GgufGroupedExpertParams {
   uint y_col_off;
   uint x_per_slot;
   uint row_bytes;
-  uint _pad;
+  uint max_tiles;
 };
 
 constant constexpr uint kLanes = 32u;
@@ -1768,10 +1768,32 @@ static void gguf_expert_swiglu_body(device const uchar *w_gate, device const uch
   }
 }
 
+static inline void emit_moe_work_tiles(device uint *tiles, uint max_tiles, uint e, uint off,
+                                       uint c, thread uint &w0, thread uint &w1, thread uint &w2) {
+  if (c == 0u) return;
+  for (uint base = 0u; base < c; base += 32u) {
+    const uint cnt = min(32u, c - base);
+    uint pos;
+    if (cnt > 16u) {
+      pos = w0++;
+    } else if (cnt >= 5u) {
+      pos = w1++;
+    } else {
+      pos = w2++;
+    }
+    if (pos < max_tiles) {
+      tiles[pos * 2u] = (e << 6u) | cnt;
+      tiles[pos * 2u + 1u] = off + base;
+    }
+  }
+}
+
 // Groups `n_tokens * top_k` routed-expert assignments by expert id on the device into CSR ranges
-// `expert_bounds[0..n_expert+1]`, source token indices `ids_src[slot]`, and destination slot
-// indices `ids_dst[slot]`. Parallelized across 256 threads in threadgroup memory for
-// `n_expert <= 512`, with a serial fallback for larger expert counts.
+// `expert_bounds[0..n_expert+1]`, source token indices `ids_src[slot]`, destination slot indices
+// `ids_dst[slot]`, and LPT-ordered flat `BM = 32` work tiles at `expert_bounds[n_expert+1..]`
+// (`total_tiles`, followed by `(expert << 6 | count, base)` pairs ordered 17..32, 5..16, 1..4).
+// Parallelized across 256 threads in threadgroup memory for `n_expert <= 512`, with a serial
+// fallback for larger expert counts.
 kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
                                device uint *expert_bounds [[buffer(1)]],
                                device uint *ids_src [[buffer(2)]],
@@ -1780,9 +1802,11 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
                                constant GgufMoeGroupParams &p [[buffer(5)]],
                                uint tid [[thread_index_in_threadgroup]]) {
   const uint n_slots = p.n_tokens * p.top_k;
+  device uint *tiles = expert_bounds + p.n_expert + 2u;
   if (p.n_expert <= 512u) {
     threadgroup atomic_uint tg_counts[512];
     threadgroup uint tg_sg_sums[16];
+    threadgroup uint tg_b_sums[24];
     threadgroup atomic_uint tg_bad;
 
     if (tid == 0u) {
@@ -1806,6 +1830,7 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
     if (atomic_load_explicit(&tg_bad, memory_order_relaxed) != 0u) {
       if (tid == 0u) {
         atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+        expert_bounds[p.n_expert + 1u] = 0u;
       }
       for (uint e = tid; e <= p.n_expert; e += 256u) {
         expert_bounds[e] = 0u;
@@ -1833,17 +1858,19 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
       tg_sg_sums[8u] = run;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint off0 = 0u;
     if (tid < p.n_expert) {
-      const uint off = pre0 + tg_sg_sums[sg];
-      expert_bounds[tid] = off;
-      atomic_store_explicit(&tg_counts[tid], off, memory_order_relaxed);
+      off0 = pre0 + tg_sg_sums[sg];
+      expert_bounds[tid] = off0;
+      atomic_store_explicit(&tg_counts[tid], off0, memory_order_relaxed);
     }
 
     // Second pass for experts 256..n_expert when n_expert > 256.
+    uint c1 = 0u;
+    uint off1 = 0u;
     if (p.n_expert > 256u) {
       const uint e1 = 256u + tid;
-      const uint c1 =
-          (e1 < p.n_expert) ? atomic_load_explicit(&tg_counts[e1], memory_order_relaxed) : 0u;
+      c1 = (e1 < p.n_expert) ? atomic_load_explicit(&tg_counts[e1], memory_order_relaxed) : 0u;
       const uint pre1 = simd_prefix_exclusive_sum(c1);
       if (lane == 31u) {
         tg_sg_sums[sg] = pre1 + c1;
@@ -1859,16 +1886,51 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (e1 < p.n_expert) {
-        const uint off = pre1 + tg_sg_sums[sg];
-        expert_bounds[e1] = off;
-        atomic_store_explicit(&tg_counts[e1], off, memory_order_relaxed);
+        off1 = pre1 + tg_sg_sums[sg];
+        expert_bounds[e1] = off1;
+        atomic_store_explicit(&tg_counts[e1], off1, memory_order_relaxed);
       }
     }
 
     if (tid == 0u) {
       expert_bounds[p.n_expert] = n_slots;
     }
+
+    // Deterministic LPT work-tile prefix sum: bucket 0 (17..32), bucket 1 (5..16), bucket 2 (1..4).
+    const uint r0 = c0 & 31u;
+    const uint r1 = c1 & 31u;
+    const uint b0 = (c0 >> 5u) + ((r0 > 16u) ? 1u : 0u) + (c1 >> 5u) + ((r1 > 16u) ? 1u : 0u);
+    const uint b1 = ((r0 >= 5u && r0 <= 16u) ? 1u : 0u) + ((r1 >= 5u && r1 <= 16u) ? 1u : 0u);
+    const uint b2 = ((r0 >= 1u && r0 <= 4u) ? 1u : 0u) + ((r1 >= 1u && r1 <= 4u) ? 1u : 0u);
+    const uint p0 = simd_prefix_exclusive_sum(b0);
+    const uint p1 = simd_prefix_exclusive_sum(b1);
+    const uint p2 = simd_prefix_exclusive_sum(b2);
+    if (lane == 31u) {
+      tg_b_sums[sg] = p0 + b0;
+      tg_b_sums[8u + sg] = p1 + b1;
+      tg_b_sums[16u + sg] = p2 + b2;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      uint run = 0u;
+      for (uint g = 0u; g < 24u; ++g) {
+        const uint v = tg_b_sums[g];
+        tg_b_sums[g] = run;
+        run += v;
+      }
+      expert_bounds[p.n_expert + 1u] = min(run, p.max_tiles);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint w0 = tg_b_sums[sg] + p0;
+    uint w1 = tg_b_sums[8u + sg] + p1;
+    uint w2 = tg_b_sums[16u + sg] + p2;
+    if (tid < p.n_expert) {
+      emit_moe_work_tiles(tiles, p.max_tiles, tid, off0, c0, w0, w1, w2);
+    }
+    if (p.n_expert > 256u && 256u + tid < p.n_expert) {
+      emit_moe_work_tiles(tiles, p.max_tiles, 256u + tid, off1, c1, w0, w1, w2);
+    }
 
     for (uint s = tid; s < n_slots; s += 256u) {
       const uint e = uint(ids[s]);
@@ -1897,6 +1959,7 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
     for (uint e = 0u; e <= p.n_expert; ++e) {
       expert_bounds[e] = 0u;
     }
+    expert_bounds[p.n_expert + 1u] = 0u;
     return;
   }
   for (uint e = 1u; e <= p.n_expert; ++e) {
@@ -1913,6 +1976,24 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
     expert_bounds[e] = expert_bounds[e - 1u];
   }
   expert_bounds[0u] = 0u;
+
+  uint out_tile = 0u;
+  for (uint bucket = 0u; bucket < 3u; ++bucket) {
+    for (uint e = 0u; e < p.n_expert; ++e) {
+      const uint start = expert_bounds[e];
+      const uint end = expert_bounds[e + 1u];
+      for (uint base = start; base < end; base += 32u) {
+        const uint cnt = min(32u, end - base);
+        const uint b = (cnt > 16u) ? 0u : ((cnt >= 5u) ? 1u : 2u);
+        if (b == bucket && out_tile < p.max_tiles) {
+          tiles[out_tile * 2u] = (e << 6u) | cnt;
+          tiles[out_tile * 2u + 1u] = base;
+          out_tile += 1u;
+        }
+      }
+    }
+  }
+  expert_bounds[p.n_expert + 1u] = out_tile;
 }
 
 template <typename Dot>
@@ -1987,10 +2068,13 @@ static void gguf_expert_grouped_body(device const uchar *w_stack,
   }
 }
 
-// Hybrid grouped routed-expert GEMM (BN = 32 rows, BM = 32 tokens, 128 threads/TG):
+// Hybrid flat work-tile grouped routed-expert GEMM (BN = 32 rows, BM = 32 tokens, 128 threads/TG):
+// - Consumes LPT-ordered flat `(expert, base, count)` tiles emitted by `gguf_moe_group_ids`, so
+//   empty experts launch zero work, hot experts with count > 32 run in parallel across multiple
+//   threadgroups, and heavy 17..32 tiles schedule before short 1..4 tails.
 // - Keeps `tg_src[32]` / `tg_dst[32]` in threadgroup memory (zero per-thread dynamic-index spills).
-// - When a bucket has count <= 4 tokens, runs a superblock-tiled (BK = 256) zero-`w_tile` register
-//   path with 8x fewer barriers, single superblock header load, and single `qs` load per pair.
+// - When count <= 4 tokens, runs a superblock-tiled (BK = 256) zero-`w_tile` register path with
+//   8x fewer barriers, single superblock header load, and single `qs` load per pair.
 // - When count is 5..16, runs 4x1 `simdgroup_float8x8` MMA (each SG owns 8 rows x 16 tokens) with
 //   superblock-cached Q4_K header and `qs` pair.
 // - When count is 17..32, runs 2x2 `simdgroup_float8x8` MMA (each SG owns 16 rows x 16 tokens),
@@ -2005,11 +2089,15 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
                                          threadgroup float *smem,
                                          threadgroup uint *tg_src, threadgroup uint *tg_dst,
                                          threadgroup uint *sg_bad, uint tid, uint sg, uint2 gid) {
-  const uint e = gid.y;
-  if (e >= p.n_expert) return;
-  const uint start = expert_bounds[e];
-  const uint end = expert_bounds[e + 1u];
-  if (start >= end) return;
+  const uint total_tiles = min(expert_bounds[p.n_expert + 1u], p.max_tiles);
+  const uint tile_id = gid.y;
+  if (tile_id >= total_tiles) return;
+  const uint tile_off = p.n_expert + 2u + tile_id * 2u;
+  const uint meta0 = expert_bounds[tile_off];
+  const uint base = expert_bounds[tile_off + 1u];
+  const uint e = meta0 >> 6u;
+  const uint count = meta0 & 63u;
+  if (e >= p.n_expert || count == 0u || count > 32u) return;
 
   const uint r_base = gid.x * 32u;
   if (r_base >= p.rows) return;
@@ -2024,104 +2112,109 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
   const size_t expert_row = size_t(e) * size_t(p.rows) + size_t(r_idx);
   device const uchar *w_row = r_valid ? (w_stack + expert_row * size_t(p.row_bytes)) : w_stack;
 
-  for (uint base = start; base < end; base += 32u) {
-    const uint count = min(32u, end - base);
-    if (tid < count) {
-      const uint slot = ids_dst[base + tid];
-      tg_src[tid] = (p.x_per_slot != 0u) ? slot : ids_src[base + tid];
-      tg_dst[tid] = slot;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < count) {
+    const uint slot = ids_dst[base + tid];
+    tg_src[tid] = (p.x_per_slot != 0u) ? slot : ids_src[base + tid];
+    tg_dst[tid] = slot;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (count <= 4u) {
-      // Superblock-tiled (BK = 256) register path for 1..4 tokens (zero w_tile traffic).
-      float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      bool bad = false;
-      const uint row_in_pair = tid >> 6u;     // 0 or 1
-      const uint col4 = (tid & 63u) * 4u;     // 0, 4, ..., 252
-      for (uint col_base = 0u; col_base < p.cols; col_base += 256u) {
-        const uint col_rem = min(256u, p.cols - col_base);
-        for (uint t0 = 0u; t0 < count; t0 += 2u) {
-          const uint t = t0 + row_in_pair;
-          if (t < count && col4 < col_rem) {
-            const float4 xv = float4(*(device const packed_float4 *)(
-                x + size_t(tg_src[t]) * size_t(p.cols) + size_t(col_base + col4)));
-            threadgroup float *xd = x_tile + t * 256u + col4;
-            xd[0] = xv.x;
-            xd[1] = xv.y;
-            xd[2] = xv.z;
-            xd[3] = xv.w;
-          }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (r_valid) {
-          Dot::accum_small_tile(w_row, col_base, col_rem, sub, count, x_tile, acc, bad);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-
-      if (r_valid) {
-        uint rb = bad ? 1u : 0u;
-        rb |= simd_shuffle_xor(rb, ushort(2));
-        rb |= simd_shuffle_xor(rb, ushort(1));
-        for (uint t = 0u; t < count; ++t) {
-          float s = acc[t];
-          s += simd_shuffle_xor(s, ushort(2));
-          s += simd_shuffle_xor(s, ushort(1));
-          acc[t] = s;
-        }
-        if (sub == 0u) {
-          if (rb != 0u) {
-            atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
-          } else {
-            for (uint t = 0u; t < count; ++t) {
-              y[size_t(tg_dst[t]) * size_t(p.y_slot_stride) + size_t(p.y_col_off) +
-                size_t(r_idx)] = acc[t];
-            }
-          }
+  if (count <= 4u) {
+    // Superblock-tiled (BK = 256) register path for 1..4 tokens (zero w_tile traffic).
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool bad = false;
+    const uint row_in_pair = tid >> 6u;  // 0 or 1
+    const uint col4 = (tid & 63u) * 4u;  // 0, 4, ..., 252
+    for (uint col_base = 0u; col_base < p.cols; col_base += 256u) {
+      const uint col_rem = min(256u, p.cols - col_base);
+      for (uint t0 = 0u; t0 < count; t0 += 2u) {
+        const uint t = t0 + row_in_pair;
+        if (t < count && col4 < col_rem) {
+          const float4 xv = float4(*(device const packed_float4 *)(
+              x + size_t(tg_src[t]) * size_t(p.cols) + size_t(col_base + col4)));
+          threadgroup float *xd = x_tile + t * 256u + col4;
+          xd[0] = xv.x;
+          xd[1] = xv.y;
+          xd[2] = xv.z;
+          xd[3] = xv.w;
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-    } else if (count <= 16u) {
-      // Hardware simdgroup_float8x8 MMA path for 5..16 tokens: 4 SGs each own 8 rows x 16 tokens.
-      const uint n0 = sg * 8u;
-      simdgroup_float8x8 C0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-      simdgroup_float8x8 C1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-      bool bad = false;
-      typename Dot::MmaCache mma_cache;
 
-      const uint xm = tid >> 3u;           // 0..15
-      const uint xk = (tid & 7u) * 4u;     // 0, 4, ..., 28
-      const bool xm_valid = (xm < count);
-      device const float *x_src = xm_valid ? (x + size_t(tg_src[xm]) * size_t(p.cols)) : x;
+      if (r_valid) {
+        Dot::accum_small_tile(w_row, col_base, col_rem, sub, count, x_tile, acc, bad);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
-      for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
-        threadgroup float *xdst = x_tile + xm * 36u + xk;
-        if (xm_valid) {
-          const float4 xv = float4(*(device const packed_float4 *)(x_src + k_base + xk));
-          xdst[0] = xv.x;
-          xdst[1] = xv.y;
-          xdst[2] = xv.z;
-          xdst[3] = xv.w;
+    if (r_valid) {
+      uint rb = bad ? 1u : 0u;
+      rb |= simd_shuffle_xor(rb, ushort(2));
+      rb |= simd_shuffle_xor(rb, ushort(1));
+      for (uint t = 0u; t < count; ++t) {
+        float s = acc[t];
+        s += simd_shuffle_xor(s, ushort(2));
+        s += simd_shuffle_xor(s, ushort(1));
+        acc[t] = s;
+      }
+      if (sub == 0u) {
+        if (rb != 0u) {
+          atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
         } else {
-          xdst[0] = 0.0f;
-          xdst[1] = 0.0f;
-          xdst[2] = 0.0f;
-          xdst[3] = 0.0f;
+          for (uint t = 0u; t < count; ++t) {
+            y[size_t(tg_dst[t]) * size_t(p.y_slot_stride) + size_t(p.y_col_off) +
+              size_t(r_idx)] = acc[t];
+          }
         }
+      }
+    }
+  } else if (count <= 16u) {
+    // Hardware simdgroup_float8x8 MMA path for 5..16 tokens: 4 SGs each own 8 rows x 16 tokens.
+    const uint n0 = sg * 8u;
+    simdgroup_float8x8 C0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    bool bad = false;
+    typename Dot::MmaCache mma_cache;
 
-        threadgroup float *wdst = w_tile + rn * 36u + sub * 8u;
-        if (r_valid) {
-          float wv[8];
-          Dot::dequant8_cached(w_row, k_base, p.cols, sub, mma_cache, wv, bad);
-          for (uint i = 0u; i < 8u; ++i) wdst[i] = wv[i];
-        } else {
-          for (uint i = 0u; i < 8u; ++i) wdst[i] = 0.0f;
+    const uint xm = tid >> 3u;        // 0..15
+    const uint xk = (tid & 7u) * 4u;  // 0, 4, ..., 28
+    const bool xm_valid = (xm < count);
+    device const float *x_src = xm_valid ? (x + size_t(tg_src[xm]) * size_t(p.cols)) : x;
+
+    for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
+      threadgroup float *xdst = x_tile + xm * 36u + xk;
+      if (xm_valid) {
+        const float4 xv = float4(*(device const packed_float4 *)(x_src + k_base + xk));
+        xdst[0] = xv.x;
+        xdst[1] = xv.y;
+        xdst[2] = xv.z;
+        xdst[3] = xv.w;
+      } else {
+        xdst[0] = 0.0f;
+        xdst[1] = 0.0f;
+        xdst[2] = 0.0f;
+        xdst[3] = 0.0f;
+      }
+
+      threadgroup float *wdst = w_tile + rn * 36u + sub * 8u;
+      if (r_valid) {
+        float wv[8];
+        Dot::dequant8_cached(w_row, k_base, p.cols, sub, mma_cache, wv, bad);
+        for (uint i = 0u; i < 8u; ++i) wdst[i] = wv[i];
+      } else {
+        for (uint i = 0u; i < 8u; ++i) wdst[i] = 0.0f;
+      }
+
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (count <= 8u) {
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+          simdgroup_float8x8 A0, B;
+          simdgroup_load(A0, x_tile + 0u * 36u + kk, 36u, ulong2(0, 0), false);
+          simdgroup_load(B, w_tile + n0 * 36u + kk, 36u, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(C0, A0, B, C0);
         }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
+      } else {
         for (uint kk = 0u; kk < 32u; kk += 8u) {
           simdgroup_float8x8 A0, A1, B;
           simdgroup_load(A0, x_tile + 0u * 36u + kk, 36u, ulong2(0, 0), false);
@@ -2130,130 +2223,130 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
           simdgroup_multiply_accumulate(C0, A0, B, C0);
           simdgroup_multiply_accumulate(C1, A1, B, C1);
         }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
       }
 
-      const bool sbad = simd_any(bad);
-      if ((tid & 31u) == 0u) {
-        sg_bad[sg] = sbad ? 1u : 0u;
-      }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if ((sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3]) != 0u) {
-        if (tid == 0u) {
-          atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
-        }
-        return;
-      }
+    }
 
-      simdgroup_store(C0, w_tile + 0u * 32u + n0, 32u);
+    const bool sbad = simd_any(bad);
+    if ((tid & 31u) == 0u) {
+      sg_bad[sg] = sbad ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3]) != 0u) {
+      if (tid == 0u) {
+        atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+      }
+      return;
+    }
+
+    simdgroup_store(C0, w_tile + 0u * 32u + n0, 32u);
+    if (count > 8u) {
       simdgroup_store(C1, w_tile + 8u * 32u + n0, 32u);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      const uint ym = tid >> 3u;        // 0..15
-      const uint yr0 = (tid & 7u) * 4u; // 0..28
-      if (ym < count) {
-        device float *ydst = y + size_t(tg_dst[ym]) * size_t(p.y_slot_stride) +
-                             size_t(p.y_col_off) + size_t(r_base + yr0);
-        threadgroup const float *src = w_tile + ym * 32u + yr0;
-        for (uint i = 0u; i < 4u; ++i) {
-          if (r_base + yr0 + i < p.rows) {
-            ydst[i] = src[i];
-          }
+    const uint ym = tid >> 3u;         // 0..15
+    const uint yr0 = (tid & 7u) * 4u;  // 0..28
+    if (ym < count) {
+      device float *ydst = y + size_t(tg_dst[ym]) * size_t(p.y_slot_stride) +
+                           size_t(p.y_col_off) + size_t(r_base + yr0);
+      threadgroup const float *src = w_tile + ym * 32u + yr0;
+      for (uint i = 0u; i < 4u; ++i) {
+        if (r_base + yr0 + i < p.rows) {
+          ydst[i] = src[i];
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    } else {
-      // Hardware simdgroup_float8x8 MMA path for 17..32 tokens: 2x2 SGs each own 16 rows x 16
-      // tokens, halving weight DRAM reads on hot experts.
-      const uint sg_m = sg & 1u;
-      const uint sg_n = sg >> 1u;
-      const uint m0 = sg_m * 16u;
-      const uint n0 = sg_n * 16u;
-      simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-      simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-      simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-      simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-      bool bad = false;
-      typename Dot::MmaCache mma_cache;
+    }
+  } else {
+    // Hardware simdgroup_float8x8 MMA path for 17..32 tokens: 2x2 SGs each own 16 rows x 16
+    // tokens, halving weight DRAM reads on hot experts.
+    const uint sg_m = sg & 1u;
+    const uint sg_n = sg >> 1u;
+    const uint m0 = sg_m * 16u;
+    const uint n0 = sg_n * 16u;
+    simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    bool bad = false;
+    typename Dot::MmaCache mma_cache;
 
-      const bool xm_valid = (rn < count);
-      device const float *x_src = xm_valid ? (x + size_t(tg_src[rn]) * size_t(p.cols)) : x;
+    const bool xm_valid = (rn < count);
+    device const float *x_src = xm_valid ? (x + size_t(tg_src[rn]) * size_t(p.cols)) : x;
 
-      for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
-        const uint k_off = k_base + sub * 8u;
-        threadgroup float *xdst = x_tile + rn * 36u + sub * 8u;
-        if (xm_valid) {
-          const float4 x0 = float4(*(device const packed_float4 *)(x_src + k_off));
-          const float4 x1 = float4(*(device const packed_float4 *)(x_src + k_off + 4u));
-          xdst[0] = x0.x;
-          xdst[1] = x0.y;
-          xdst[2] = x0.z;
-          xdst[3] = x0.w;
-          xdst[4] = x1.x;
-          xdst[5] = x1.y;
-          xdst[6] = x1.z;
-          xdst[7] = x1.w;
-        } else {
-          for (uint i = 0u; i < 8u; ++i) xdst[i] = 0.0f;
-        }
-
-        threadgroup float *wdst = w_tile + rn * 36u + sub * 8u;
-        if (r_valid) {
-          float wv[8];
-          Dot::dequant8_cached(w_row, k_base, p.cols, sub, mma_cache, wv, bad);
-          for (uint i = 0u; i < 8u; ++i) wdst[i] = wv[i];
-        } else {
-          for (uint i = 0u; i < 8u; ++i) wdst[i] = 0.0f;
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint kk = 0u; kk < 32u; kk += 8u) {
-          simdgroup_float8x8 A0, A1, B0, B1;
-          simdgroup_load(A0, x_tile + (m0 + 0u) * 36u + kk, 36u, ulong2(0, 0), false);
-          simdgroup_load(A1, x_tile + (m0 + 8u) * 36u + kk, 36u, ulong2(0, 0), false);
-          simdgroup_load(B0, w_tile + (n0 + 0u) * 36u + kk, 36u, ulong2(0, 0), true);
-          simdgroup_load(B1, w_tile + (n0 + 8u) * 36u + kk, 36u, ulong2(0, 0), true);
-          simdgroup_multiply_accumulate(C00, A0, B0, C00);
-          simdgroup_multiply_accumulate(C01, A0, B1, C01);
-          simdgroup_multiply_accumulate(C10, A1, B0, C10);
-          simdgroup_multiply_accumulate(C11, A1, B1, C11);
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-
-      const bool sbad = simd_any(bad);
-      if ((tid & 31u) == 0u) {
-        sg_bad[sg] = sbad ? 1u : 0u;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if ((sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3]) != 0u) {
-        if (tid == 0u) {
-          atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
-        }
-        return;
-      }
-
-      simdgroup_store(C00, x_tile + (m0 + 0u) * 32u + (n0 + 0u), 32u);
-      simdgroup_store(C01, x_tile + (m0 + 0u) * 32u + (n0 + 8u), 32u);
-      simdgroup_store(C10, x_tile + (m0 + 8u) * 32u + (n0 + 0u), 32u);
-      simdgroup_store(C11, x_tile + (m0 + 8u) * 32u + (n0 + 8u), 32u);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
+      const uint k_off = k_base + sub * 8u;
+      threadgroup float *xdst = x_tile + rn * 36u + sub * 8u;
       if (xm_valid) {
-        const uint yr0 = sub * 8u;
-        device float *ydst = y + size_t(tg_dst[rn]) * size_t(p.y_slot_stride) +
-                             size_t(p.y_col_off) + size_t(r_base + yr0);
-        threadgroup const float *src = x_tile + rn * 32u + yr0;
-        for (uint i = 0u; i < 8u; ++i) {
-          if (r_base + yr0 + i < p.rows) {
-            ydst[i] = src[i];
-          }
+        const float4 x0 = float4(*(device const packed_float4 *)(x_src + k_off));
+        const float4 x1 = float4(*(device const packed_float4 *)(x_src + k_off + 4u));
+        xdst[0] = x0.x;
+        xdst[1] = x0.y;
+        xdst[2] = x0.z;
+        xdst[3] = x0.w;
+        xdst[4] = x1.x;
+        xdst[5] = x1.y;
+        xdst[6] = x1.z;
+        xdst[7] = x1.w;
+      } else {
+        for (uint i = 0u; i < 8u; ++i) xdst[i] = 0.0f;
+      }
+
+      threadgroup float *wdst = w_tile + rn * 36u + sub * 8u;
+      if (r_valid) {
+        float wv[8];
+        Dot::dequant8_cached(w_row, k_base, p.cols, sub, mma_cache, wv, bad);
+        for (uint i = 0u; i < 8u; ++i) wdst[i] = wv[i];
+      } else {
+        for (uint i = 0u; i < 8u; ++i) wdst[i] = 0.0f;
+      }
+
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      for (uint kk = 0u; kk < 32u; kk += 8u) {
+        simdgroup_float8x8 A0, A1, B0, B1;
+        simdgroup_load(A0, x_tile + (m0 + 0u) * 36u + kk, 36u, ulong2(0, 0), false);
+        simdgroup_load(A1, x_tile + (m0 + 8u) * 36u + kk, 36u, ulong2(0, 0), false);
+        simdgroup_load(B0, w_tile + (n0 + 0u) * 36u + kk, 36u, ulong2(0, 0), true);
+        simdgroup_load(B1, w_tile + (n0 + 8u) * 36u + kk, 36u, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(C00, A0, B0, C00);
+        simdgroup_multiply_accumulate(C01, A0, B1, C01);
+        simdgroup_multiply_accumulate(C10, A1, B0, C10);
+        simdgroup_multiply_accumulate(C11, A1, B1, C11);
+      }
+
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const bool sbad = simd_any(bad);
+    if ((tid & 31u) == 0u) {
+      sg_bad[sg] = sbad ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3]) != 0u) {
+      if (tid == 0u) {
+        atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+      }
+      return;
+    }
+
+    simdgroup_store(C00, x_tile + (m0 + 0u) * 32u + (n0 + 0u), 32u);
+    simdgroup_store(C01, x_tile + (m0 + 0u) * 32u + (n0 + 8u), 32u);
+    simdgroup_store(C10, x_tile + (m0 + 8u) * 32u + (n0 + 0u), 32u);
+    simdgroup_store(C11, x_tile + (m0 + 8u) * 32u + (n0 + 8u), 32u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (xm_valid) {
+      const uint yr0 = sub * 8u;
+      device float *ydst = y + size_t(tg_dst[rn]) * size_t(p.y_slot_stride) +
+                           size_t(p.y_col_off) + size_t(r_base + yr0);
+      threadgroup const float *src = x_tile + rn * 32u + yr0;
+      for (uint i = 0u; i < 8u; ++i) {
+        if (r_base + yr0 + i < p.rows) {
+          ydst[i] = src[i];
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
 }

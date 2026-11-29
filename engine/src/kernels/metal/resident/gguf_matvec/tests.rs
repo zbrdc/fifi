@@ -2,8 +2,9 @@ use half::f16;
 
 use super::super::super::{DeviceBuffer, MetalContext, SwigluRowsCall, SwigluRowsShape};
 use super::{
-    DenseGemvShape, GgufExpertMatvecCall, GgufExpertSwigluCall, GgufGroupedExpertCall,
-    GgufMatvecCall, GgufMoeGroupCall, MatvecDecodeMode, MetalQuantType,
+    DenseGemvShape, GROUPED_MMA_TILE_M, GgufExpertMatvecCall, GgufExpertSwigluCall,
+    GgufGroupedExpertCall, GgufMatvecCall, GgufMoeGroupCall, MatvecDecodeMode, MetalQuantType,
+    moe_bounds_u32_len, moe_max_work_tiles,
 };
 use crate::EngError;
 use crate::weights::dequantize;
@@ -344,7 +345,8 @@ fn gguf_grouped_expert_gemm_matches_per_token_matvec_bit_for_bit_for_all_six_for
         ids.push(((t * 3 + 2) % 6) as i32);
     }
     let ids_buf = upload_i32s(&ctx, &ids);
-    let bounds_buf = ctx.allocate((n_expert + 1) * 4).unwrap();
+    let bounds_bytes = moe_bounds_u32_len(n_expert, slots).unwrap() * 4;
+    let bounds_buf = ctx.allocate(bounds_bytes).unwrap();
     let src_buf = ctx.allocate(slots * 4).unwrap();
     let dst_buf = ctx.allocate(slots * 4).unwrap();
 
@@ -368,7 +370,7 @@ fn gguf_grouped_expert_gemm_matches_per_token_matvec_bit_for_bit_for_all_six_for
             frame
                 .gguf_moe_group_ids(GgufMoeGroupCall {
                     ids: ids_buf.range(0, slots * 4).unwrap(),
-                    expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+                    expert_bounds: bounds_buf.range(0, bounds_bytes).unwrap(),
                     ids_src: src_buf.range(0, slots * 4).unwrap(),
                     ids_dst: dst_buf.range(0, slots * 4).unwrap(),
                     n_tokens,
@@ -381,7 +383,7 @@ fn gguf_grouped_expert_gemm_matches_per_token_matvec_bit_for_bit_for_all_six_for
                     GgufGroupedExpertCall {
                         quant,
                         w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
-                        expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+                        expert_bounds: bounds_buf.range(0, bounds_bytes).unwrap(),
                         ids_src: src_buf.range(0, slots * 4).unwrap(),
                         ids_dst: dst_buf.range(0, slots * 4).unwrap(),
                         x: x_buf.range(0, x_buf.bytes()).unwrap(),
@@ -1009,7 +1011,8 @@ fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_six_formats() {
         ids.push(second);
     }
     let ids_buf = upload_i32s(&ctx, &ids);
-    let bounds_buf = ctx.allocate((n_expert + 1) * 4).unwrap();
+    let bounds_bytes = moe_bounds_u32_len(n_expert, slots).unwrap() * 4;
+    let bounds_buf = ctx.allocate(bounds_bytes).unwrap();
     let src_buf = ctx.allocate(slots * 4).unwrap();
     let dst_buf = ctx.allocate(slots * 4).unwrap();
 
@@ -1033,7 +1036,7 @@ fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_six_formats() {
             let mut f = ctx.frame();
             f.gguf_moe_group_ids(GgufMoeGroupCall {
                 ids: ids_buf.range(0, slots * 4).unwrap(),
-                expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+                expert_bounds: bounds_buf.range(0, bounds_bytes).unwrap(),
                 ids_src: src_buf.range(0, slots * 4).unwrap(),
                 ids_dst: dst_buf.range(0, slots * 4).unwrap(),
                 n_tokens,
@@ -1045,7 +1048,7 @@ fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_six_formats() {
                 GgufGroupedExpertCall {
                     quant,
                     w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
-                    expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+                    expert_bounds: bounds_buf.range(0, bounds_bytes).unwrap(),
                     ids_src: src_buf.range(0, slots * 4).unwrap(),
                     ids_dst: dst_buf.range(0, slots * 4).unwrap(),
                     x: x_buf.range(0, x_buf.bytes()).unwrap(),
@@ -1066,7 +1069,7 @@ fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_six_formats() {
                 GgufGroupedExpertCall {
                     quant,
                     w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
-                    expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+                    expert_bounds: bounds_buf.range(0, bounds_bytes).unwrap(),
                     ids_src: src_buf.range(0, slots * 4).unwrap(),
                     ids_dst: dst_buf.range(0, slots * 4).unwrap(),
                     x: x_buf.range(0, x_buf.bytes()).unwrap(),
@@ -1123,20 +1126,30 @@ fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_six_formats() {
     }
 
     // 3. Parallel gguf_moe_group_ids: exercise 2nd pass (n_expert=300) and serial fallback (520),
-    //    plus bad-id refusal.
+    //    LPT work-tile emission (including hot expert >64 tokens = 3 tiles), plus bad-id refusal.
     for &n_exp in &[300usize, 520usize] {
-        let nt = 32usize;
+        let nt = 80usize;
         let tk = 4usize;
         let ns = nt * tk;
-        let raw_ids: Vec<i32> = (0..ns).map(|s| ((s * 73 + 19) % n_exp) as i32).collect();
+        let mut raw_ids: Vec<i32> = (0..ns).map(|s| ((s * 73 + 19) % n_exp) as i32).collect();
+        // Force a hot expert (id = n_exp - 1, exercising 2nd pass / serial tail) with 75 tokens
+        // (3 tiles: 32, 32, 11) and another with 19 tokens (1 big tile).
+        for slot in raw_ids.iter_mut().take(75) {
+            *slot = (n_exp - 1) as i32;
+        }
+        for slot in raw_ids.iter_mut().skip(75).take(19) {
+            *slot = 3;
+        }
         let ib = upload_i32s(&ctx, &raw_ids);
-        let bb = ctx.allocate((n_exp + 1) * 4).unwrap();
+        let b_u32 = moe_bounds_u32_len(n_exp, ns).unwrap();
+        let b_bytes = b_u32 * 4;
+        let bb = ctx.allocate(b_bytes).unwrap();
         let sb = ctx.allocate(ns * 4).unwrap();
         let db = ctx.allocate(ns * 4).unwrap();
         let mut f = ctx.frame();
         f.gguf_moe_group_ids(GgufMoeGroupCall {
             ids: ib.range(0, ns * 4).unwrap(),
-            expert_bounds: bb.range(0, (n_exp + 1) * 4).unwrap(),
+            expert_bounds: bb.range(0, b_bytes).unwrap(),
             ids_src: sb.range(0, ns * 4).unwrap(),
             ids_dst: db.range(0, ns * 4).unwrap(),
             n_tokens: nt,
@@ -1147,7 +1160,7 @@ fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_six_formats() {
         f.drain().expect("drain group ids");
 
         let bounds: Vec<u32> = bb
-            .read(0, (n_exp + 1) * 4)
+            .read(0, b_bytes)
             .unwrap()
             .as_chunks::<4>()
             .0
@@ -1173,10 +1186,12 @@ fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_six_formats() {
         assert_eq!(bounds[0], 0);
         assert_eq!(bounds[n_exp] as usize, ns);
         let mut seen = vec![false; ns];
+        let mut expected_tiles = 0usize;
         for e in 0..n_exp {
             let s0 = bounds[e] as usize;
             let s1 = bounds[e + 1] as usize;
             assert!(s0 <= s1);
+            expected_tiles += (s1 - s0).div_ceil(GROUPED_MMA_TILE_M);
             for pos in s0..s1 {
                 let slot = dsts[pos] as usize;
                 assert!(!seen[slot], "duplicate slot {slot} for n_exp={n_exp}");
@@ -1186,18 +1201,51 @@ fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_six_formats() {
             }
         }
         assert!(seen.iter().all(|&v| v));
+
+        // Verify flat LPT work-tile metadata covers every slot exactly once in LPT bucket order.
+        let total_tiles = bounds[n_exp + 1] as usize;
+        assert_eq!(total_tiles, expected_tiles, "tile count for n_exp={n_exp}");
+        assert!(total_tiles <= moe_max_work_tiles(n_exp, ns));
+        let mut prev_bucket = 0u8;
+        let mut tile_seen = vec![false; ns];
+        for t in 0..total_tiles {
+            let w0 = bounds[n_exp + 2 + 2 * t];
+            let base = bounds[n_exp + 2 + 2 * t + 1] as usize;
+            let e = (w0 >> 6) as usize;
+            let cnt = (w0 & 63) as usize;
+            assert!(e < n_exp && (1..=32).contains(&cnt));
+            let bucket = if cnt > 16 {
+                0
+            } else if cnt >= 5 {
+                1
+            } else {
+                2
+            };
+            assert!(
+                bucket >= prev_bucket,
+                "LPT order violated at tile {t} (cnt={cnt}, bucket={bucket}, prev={prev_bucket})"
+            );
+            prev_bucket = bucket;
+            assert!(base >= bounds[e] as usize && base + cnt <= bounds[e + 1] as usize);
+            for (pos, seen_slot) in tile_seen.iter_mut().enumerate().skip(base).take(cnt) {
+                assert!(!*seen_slot, "duplicate tile coverage at pos {pos}");
+                *seen_slot = true;
+            }
+        }
+        assert!(tile_seen.iter().all(|&v| v));
     }
 
     // Bad expert id in parallel group_ids must fail drain.
     {
         let ib = upload_i32s(&ctx, &[0, 5, 256, 1]);
-        let bb = ctx.allocate(257 * 4).unwrap();
+        let b_bytes = moe_bounds_u32_len(256, 4).unwrap() * 4;
+        let bb = ctx.allocate(b_bytes).unwrap();
         let sb = ctx.allocate(16).unwrap();
         let db = ctx.allocate(16).unwrap();
         let mut f = ctx.frame();
         f.gguf_moe_group_ids(GgufMoeGroupCall {
             ids: ib.range(0, 16).unwrap(),
-            expert_bounds: bb.range(0, 257 * 4).unwrap(),
+            expert_bounds: bb.range(0, b_bytes).unwrap(),
             ids_src: sb.range(0, 16).unwrap(),
             ids_dst: db.range(0, 16).unwrap(),
             n_tokens: 2,
@@ -1324,7 +1372,8 @@ fn gguf_gemm_mma64_and_grouped_mma_wide_buckets_match_cpu_for_all_six_formats() 
         ids.push(second);
     }
     let ids_buf = upload_i32s(&ctx, &ids);
-    let bounds_buf = ctx.allocate((n_expert + 1) * 4).unwrap();
+    let bounds_bytes = moe_bounds_u32_len(n_expert, slots).unwrap() * 4;
+    let bounds_buf = ctx.allocate(bounds_bytes).unwrap();
     let src_buf = ctx.allocate(slots * 4).unwrap();
     let dst_buf = ctx.allocate(slots * 4).unwrap();
 
@@ -1344,7 +1393,7 @@ fn gguf_gemm_mma64_and_grouped_mma_wide_buckets_match_cpu_for_all_six_formats() 
         let mut f = ctx.frame();
         f.gguf_moe_group_ids(GgufMoeGroupCall {
             ids: ids_buf.range(0, slots * 4).unwrap(),
-            expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+            expert_bounds: bounds_buf.range(0, bounds_bytes).unwrap(),
             ids_src: src_buf.range(0, slots * 4).unwrap(),
             ids_dst: dst_buf.range(0, slots * 4).unwrap(),
             n_tokens,
@@ -1356,7 +1405,7 @@ fn gguf_gemm_mma64_and_grouped_mma_wide_buckets_match_cpu_for_all_six_formats() 
             GgufGroupedExpertCall {
                 quant,
                 w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
-                expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+                expert_bounds: bounds_buf.range(0, bounds_bytes).unwrap(),
                 ids_src: src_buf.range(0, slots * 4).unwrap(),
                 ids_dst: dst_buf.range(0, slots * 4).unwrap(),
                 x: x_buf.range(0, x_buf.bytes()).unwrap(),

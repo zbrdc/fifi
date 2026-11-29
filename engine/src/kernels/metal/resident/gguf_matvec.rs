@@ -32,9 +32,34 @@ const MMA64_ROWS_PER_THREADGROUP: usize = 32;
 const MMA64_TILE_M: usize = 64;
 const MMA64_THREADGROUP: usize = 128;
 const GROUPED_MMA_ROWS_PER_THREADGROUP: usize = 32;
+const GROUPED_MMA_TILE_M: usize = 32;
 const GROUPED_MMA_THREADGROUP: usize = 128;
 const MOE_GROUP_THREADGROUP: usize = 256;
+const MOE_MAX_EXPERTS: usize = (1 << 26) - 1;
 const VALUE_BYTES: usize = 4;
+
+/// Tight upper bound on active `BM = 32` grouped MoE work tiles across `n_expert` experts and
+/// `n_slots = n_tokens * top_k` routed assignments.
+pub(crate) const fn moe_max_work_tiles(n_expert: usize, n_slots: usize) -> usize {
+    if n_slots <= n_expert {
+        n_slots
+    } else {
+        n_expert + (n_slots - n_expert) / GROUPED_MMA_TILE_M
+    }
+}
+
+/// Number of `u32` elements required in Metal's `expert_bounds` buffer:
+/// - `[0 .. n_expert + 1)`: CSR `expert_bounds`
+/// - `[n_expert + 1]`: `total_tiles` (active work-tile count, `<= max_tiles`)
+/// - `[n_expert + 2 .. n_expert + 2 + 2 * max_tiles)`: flat LPT-ordered work tiles
+///   `(word0, word1)` where `word0 = (expert << 6) | count` (`count` in `1..=32`) and `word1 = base`.
+pub(crate) fn moe_bounds_u32_len(n_expert: usize, n_slots: usize) -> Result<usize, EngError> {
+    let max_tiles = moe_max_work_tiles(n_expert, n_slots);
+    n_expert
+        .checked_add(2)
+        .and_then(|base| max_tiles.checked_mul(2).and_then(|tw| base.checked_add(tw)))
+        .ok_or_else(|| EngError::BadRequest("Metal GGUF MoE bounds length overflow".to_owned()))
+}
 
 fn prefill_mma_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -679,7 +704,11 @@ impl Frame {
         call: GgufMoeGroupCall<'_>,
     ) -> Result<(), EngError> {
         let shared = self.shared();
-        if call.n_tokens == 0 || call.top_k == 0 || call.n_expert == 0 {
+        if call.n_tokens == 0
+            || call.top_k == 0
+            || call.n_expert == 0
+            || call.n_expert > MOE_MAX_EXPERTS
+        {
             return Err(EngError::BadRequest(format!(
                 "invalid Metal GGUF MoE group shape: n_tokens={} top_k={} n_expert={}",
                 call.n_tokens, call.top_k, call.n_expert
@@ -692,7 +721,8 @@ impl Frame {
         let slot_bytes = n_slots
             .checked_mul(VALUE_BYTES)
             .ok_or_else(|| EngError::BadRequest("Metal GGUF MoE slot bytes overflow".to_owned()))?;
-        let bounds_bytes = (call.n_expert + 1)
+        let max_tiles = moe_max_work_tiles(call.n_expert, n_slots);
+        let bounds_bytes = moe_bounds_u32_len(call.n_expert, n_slots)?
             .checked_mul(VALUE_BYTES)
             .ok_or_else(|| {
                 EngError::BadRequest("Metal GGUF MoE bounds bytes overflow".to_owned())
@@ -727,7 +757,7 @@ impl Frame {
             call.n_tokens as u32,
             call.top_k as u32,
             call.n_expert as u32,
-            0u32,
+            max_tiles as u32,
         ]
         .into_iter()
         .enumerate()
@@ -767,6 +797,7 @@ impl Frame {
             || call.k == 0
             || call.k > GEMV_MAX_COLS
             || call.n_expert == 0
+            || call.n_expert > MOE_MAX_EXPERTS
             || call.n_tokens == 0
             || call.top_k == 0
             || call
@@ -798,7 +829,15 @@ impl Frame {
             .ok_or_else(|| {
                 EngError::BadRequest("Metal grouped expert w_stack overflow".to_owned())
             })?;
-        let bounds_need = (call.n_expert + 1) * VALUE_BYTES;
+        let max_tiles = moe_max_work_tiles(call.n_expert, n_slots);
+        let bounds_u32 = if use_mma {
+            moe_bounds_u32_len(call.n_expert, n_slots)?
+        } else {
+            call.n_expert + 1
+        };
+        let bounds_need = bounds_u32.checked_mul(VALUE_BYTES).ok_or_else(|| {
+            EngError::BadRequest("Metal grouped expert bounds overflow".to_owned())
+        })?;
         let idx_need = n_slots * VALUE_BYTES;
         let x_rows = if call.x_per_slot {
             n_slots
@@ -848,28 +887,30 @@ impl Frame {
             call.y_col_off as u32,
             u32::from(call.x_per_slot),
             row_bytes as u32,
-            0u32,
+            max_tiles as u32,
         ]
         .into_iter()
         .enumerate()
         {
             params[slot * 4..slot * 4 + 4].copy_from_slice(&val.to_le_bytes());
         }
-        let (kernel_name, rows_per_tg, tg_size) = if use_mma {
+        let (kernel_name, rows_per_tg, tg_size, grid_y) = if use_mma {
             (
                 call.quant.grouped_expert_mma_kernel(),
                 GROUPED_MMA_ROWS_PER_THREADGROUP,
                 GROUPED_MMA_THREADGROUP,
+                max_tiles,
             )
         } else {
             (
                 call.quant.grouped_expert_kernel(),
                 ROWS_PER_THREADGROUP,
                 THREADGROUP,
+                call.n_expert,
             )
         };
         let kernel = shared.kernel(kernel_name, SOURCE)?;
-        let grid: Grid = [call.rows.div_ceil(rows_per_tg) * tg_size, call.n_expert, 1];
+        let grid: Grid = [call.rows.div_ceil(rows_per_tg) * tg_size, grid_y, 1];
         self.encode_flagged(
             &kernel,
             &[

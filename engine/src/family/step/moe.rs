@@ -194,9 +194,12 @@ impl<B> Scratch<B> {
             target_os = "macos",
             target_arch = "aarch64"
         ))]
-        let dst_ints = slots;
+        let (dst_ints, bounds_ints) = (
+            slots,
+            crate::kernels::metal::moe_bounds_u32_len(d.experts, slots)?,
+        );
         #[cfg(feature = "native-cuda")]
-        let dst_ints = Picks::dst_ints(d.used, rows)?;
+        let (dst_ints, bounds_ints) = (Picks::dst_ints(d.used, rows)?, d.experts + 1);
         Ok(Self {
             logits: a.floats(rows * (d.experts + 1))?,
             gated: if d.gated_shared {
@@ -232,7 +235,7 @@ impl<B> Scratch<B> {
                 feature = "native-cuda",
                 all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
             ))]
-            expert_bounds: a.floats(d.experts + 1)?,
+            expert_bounds: a.floats(bounds_ints)?,
             #[cfg(all(
                 feature = "native-metal",
                 feature = "native-ane",
