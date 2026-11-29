@@ -274,7 +274,13 @@ pub(crate) async fn list(
             inspect_json(&entry, inspect, None)
         })
         .collect();
-    (StatusCode::OK, Json(json!({ "engines": engines }))).into_response()
+    let mut body = json!({ "engines": engines });
+    if let Some(nvml) = state.nvml_telemetry()
+        && let Some(map) = body.as_object_mut()
+    {
+        map.insert("gpu_telemetry".to_string(), json!(nvml.snapshot()));
+    }
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 /// `GET /v1/engines/{id}/slo` — inspect one engine's active/pending SLO config and live status.

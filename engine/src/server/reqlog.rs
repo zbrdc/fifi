@@ -578,6 +578,11 @@ pub(crate) struct RequestLog {
     /// handler wired one. The row lives from admission to the written
     /// line, so the panel sees queue, prefill, and decode as they happen.
     active: Option<ActiveBoard>,
+    /// Lock-free serving token/timing counters and active SLO contract snapshot.
+    serving_counters: Option<(
+        std::sync::Arc<super::nvml::ServingTokenCounters>,
+        Option<crate::sched::slo::SloConfig>,
+    )>,
 }
 
 impl RequestLog {
@@ -621,6 +626,7 @@ impl RequestLog {
             digests: None,
             ring: None,
             active: None,
+            serving_counters: None,
         }
     }
 
@@ -630,6 +636,14 @@ impl RequestLog {
 
     pub(crate) fn set_active(&mut self, board: ActiveBoard) {
         self.active = Some(board);
+    }
+
+    pub(crate) fn set_serving_counters(
+        &mut self,
+        counters: std::sync::Arc<super::nvml::ServingTokenCounters>,
+        slo: Option<crate::sched::slo::SloConfig>,
+    ) {
+        self.serving_counters = Some((counters, slo));
     }
 
     pub(crate) fn set_prompt_digests(&mut self, ids: &[u32], lcp_prev_request: u32) {
@@ -842,6 +856,20 @@ impl RequestLog {
         }
         if let (Some(board), Some(id)) = (&self.active, self.request_id.as_deref()) {
             board.remove(id);
+        }
+        if outcome == Outcome::Ok
+            && finish_reason.is_some()
+            && let Some((counters, slo)) = &self.serving_counters
+        {
+            counters.record_completed(super::nvml::CompletedRequestStats {
+                prompt_tokens: self.prompt_tokens,
+                reused_tokens,
+                completion_tokens: self.completion_tokens,
+                prefill,
+                decode,
+                first_token,
+                slo: *slo,
+            });
         }
         let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
         // A failed write must not fail the request.

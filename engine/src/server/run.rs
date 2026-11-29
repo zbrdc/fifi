@@ -96,6 +96,9 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
             .and_then(|action| crate::capability::cli::run(&action))
             .map_err(StartupError);
     }
+    // Validate opt-in NVML telemetry flag early before model loading or port binding.
+    let _ =
+        super::nvml::read_nvml_telemetry_env().map_err(|error| StartupError(error.describe()))?;
     // Configure CUDA device scheduling before `build_config` (which can probe CUDA memory
     // for hub model selection) or `start_engines` initializes any primary context.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -193,6 +196,23 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     // monitor's ring from the first job on.
     state.wire_hub_events();
     let state = Arc::new(state);
+    {
+        let weak = Arc::downgrade(&state);
+        let has_active_work = Arc::new(move || {
+            weak.upgrade().is_some_and(|st| {
+                st.entries().into_iter().any(|entry| {
+                    let snap = entry.handle.metrics_snapshot();
+                    snap.live > 0 || snap.queued > 0
+                })
+            })
+        });
+        if let Some(sampler) =
+            super::nvml::NvmlSampler::start_from_env(state.serving_counters(), has_active_work)
+                .map_err(|error| StartupError(error.describe()))?
+        {
+            state.attach_nvml_telemetry(sampler);
+        }
+    }
     // One boot line for the warm-turn flip: the effective state and how to
     // roll it back. The polarity comes from the SAME function the request
     // path uses, so the banner can never disagree with the requests.

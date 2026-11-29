@@ -28,6 +28,7 @@ mod loopback_key;
 mod messages;
 mod metrics;
 mod model_serve;
+mod nvml;
 mod pieces;
 mod reply;
 mod reqlog;

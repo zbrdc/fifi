@@ -283,6 +283,12 @@ fn admit_for_tenant(
     // board rides the same lifecycle calls the timings come from.
     log.set_ring(state.recent_ring());
     log.set_active(state.active_board());
+    if state.nvml_telemetry().is_some() {
+        log.set_serving_counters(
+            state.serving_counters(),
+            Some(entry.handle.slo_inspect().config),
+        );
+    }
     log.set_engine(&entry.id);
     log.set_cap_source(cap_source);
     if let Some(id) = &session {

@@ -12,6 +12,7 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+use super::nvml::{GpuIdentity, NvmlTelemetrySnapshot};
 use super::state::AppState;
 use super::wire::state_name;
 use crate::sched::worker::{EngineMetricsSnapshot, EngineState};
@@ -348,7 +349,377 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
         |s| s.slo.adaptive_chunk_transitions,
     );
 
+    if let Some(nvml) = state.nvml_telemetry() {
+        render_nvml_metrics(&mut out, &nvml.snapshot());
+    }
+
     out
+}
+
+fn gpu_labels(id: &GpuIdentity) -> String {
+    format!(
+        "gpu_uuid=\"{}\",gpu_index=\"{}\",gpu_name=\"{}\",pci_bus_id=\"{}\"",
+        escape_label(&id.uuid),
+        id.index,
+        escape_label(&id.name),
+        escape_label(&id.pci_bus_id),
+    )
+}
+
+fn write_opt_gpu_f64(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    kind: &str,
+    snap: &NvmlTelemetrySnapshot,
+    value: impl Fn(&super::nvml::GpuSnapshot) -> Option<f64>,
+) {
+    let items: Vec<(&GpuIdentity, f64)> = snap
+        .gpus
+        .iter()
+        .filter_map(|g| value(g).filter(|v| v.is_finite()).map(|v| (&g.identity, v)))
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    for (id, v) in items {
+        let _ = writeln!(out, "{name}{{{}}} {v:.6}", gpu_labels(id));
+    }
+}
+
+fn write_opt_gpu_u64(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    kind: &str,
+    snap: &NvmlTelemetrySnapshot,
+    value: impl Fn(&super::nvml::GpuSnapshot) -> Option<u64>,
+) {
+    let items: Vec<(&GpuIdentity, u64)> = snap
+        .gpus
+        .iter()
+        .filter_map(|g| value(g).map(|v| (&g.identity, v)))
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    for (id, v) in items {
+        let _ = writeln!(out, "{name}{{{}}} {v}", gpu_labels(id));
+    }
+}
+
+fn write_scalar_u64(out: &mut String, name: &str, help: &str, kind: &str, value: u64) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {value}");
+}
+
+fn write_scalar_f64(out: &mut String, name: &str, help: &str, kind: &str, value: f64) {
+    if !value.is_finite() {
+        return;
+    }
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {value:.6}");
+}
+
+fn render_nvml_metrics(out: &mut String, snap: &NvmlTelemetrySnapshot) {
+    write_scalar_u64(
+        out,
+        "fifi_nvml_telemetry_available",
+        "Whether read-only native NVML GPU telemetry is active (1=available, 0=unavailable).",
+        "gauge",
+        u64::from(snap.available),
+    );
+    write_scalar_u64(
+        out,
+        "fifi_nvml_samples_total",
+        "Total background NVML telemetry samples collected since startup.",
+        "counter",
+        snap.samples_total,
+    );
+
+    if !snap.gpus.is_empty() {
+        write_opt_gpu_f64(
+            out,
+            "fifi_gpu_power_watts",
+            "Current GPU board power draw in watts (NVML).",
+            "gauge",
+            snap,
+            |g| g.power_watts,
+        );
+        write_opt_gpu_f64(
+            out,
+            "fifi_gpu_power_limit_watts",
+            "Current enforced GPU power limit in watts (NVML).",
+            "gauge",
+            snap,
+            |g| g.power_limit_watts,
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP fifi_gpu_energy_joules_total Cumulative GPU energy consumed since NVML telemetry startup in joules."
+        );
+        let _ = writeln!(out, "# TYPE fifi_gpu_energy_joules_total counter");
+        for g in &snap.gpus {
+            let _ = writeln!(
+                out,
+                "fifi_gpu_energy_joules_total{{{},energy_source=\"{}\"}} {:.6}",
+                gpu_labels(&g.identity),
+                g.energy_source.as_str(),
+                g.energy_joules_total,
+            );
+        }
+        write_opt_gpu_f64(
+            out,
+            "fifi_gpu_active_energy_joules_total",
+            "Cumulative GPU energy consumed during active serving ticks in joules.",
+            "counter",
+            snap,
+            |g| Some(g.active_energy_joules_total),
+        );
+        write_opt_gpu_f64(
+            out,
+            "fifi_gpu_idle_energy_joules_total",
+            "Cumulative GPU energy consumed during idle standby ticks in joules.",
+            "counter",
+            snap,
+            |g| Some(g.idle_energy_joules_total),
+        );
+        write_opt_gpu_u64(
+            out,
+            "fifi_gpu_temperature_celsius",
+            "Current GPU die temperature in degrees Celsius (NVML).",
+            "gauge",
+            snap,
+            |g| g.temperature_celsius.map(u64::from),
+        );
+        write_opt_gpu_f64(
+            out,
+            "fifi_gpu_utilization_ratio",
+            "Current GPU compute utilization ratio in [0, 1] (NVML).",
+            "gauge",
+            snap,
+            |g| g.gpu_utilization_pct.map(|p| f64::from(p) / 100.0),
+        );
+        write_opt_gpu_f64(
+            out,
+            "fifi_gpu_memory_utilization_ratio",
+            "Current GPU memory controller utilization ratio in [0, 1] (NVML).",
+            "gauge",
+            snap,
+            |g| g.memory_utilization_pct.map(|p| f64::from(p) / 100.0),
+        );
+        write_opt_gpu_u64(
+            out,
+            "fifi_gpu_clock_graphics_mhz",
+            "Current GPU graphics clock in MHz (NVML).",
+            "gauge",
+            snap,
+            |g| g.clock_graphics_mhz.map(u64::from),
+        );
+        write_opt_gpu_u64(
+            out,
+            "fifi_gpu_clock_memory_mhz",
+            "Current GPU memory clock in MHz (NVML).",
+            "gauge",
+            snap,
+            |g| g.clock_memory_mhz.map(u64::from),
+        );
+        write_opt_gpu_u64(
+            out,
+            "fifi_gpu_memory_used_bytes",
+            "Current GPU memory used in bytes (NVML).",
+            "gauge",
+            snap,
+            |g| g.memory_used_bytes,
+        );
+        write_opt_gpu_u64(
+            out,
+            "fifi_gpu_memory_total_bytes",
+            "Total physical GPU memory in bytes (NVML).",
+            "gauge",
+            snap,
+            |g| g.memory_total_bytes,
+        );
+        write_opt_gpu_u64(
+            out,
+            "fifi_gpu_throttle_reasons_mask",
+            "Raw NVML clock throttle reason bitmask.",
+            "gauge",
+            snap,
+            |g| g.throttle.as_ref().map(|t| t.raw_mask),
+        );
+        write_opt_gpu_u64(
+            out,
+            "fifi_gpu_power_thermal_throttled",
+            "Whether GPU clocks are currently throttled by power cap or thermal limits (1=yes, 0=no).",
+            "gauge",
+            snap,
+            |g| {
+                g.throttle
+                    .as_ref()
+                    .map(|t| u64::from(t.power_or_thermal_throttled))
+            },
+        );
+    }
+
+    let eff = &snap.serving_efficiency;
+    let tok = &eff.tokens;
+    write_scalar_u64(
+        out,
+        "fifi_serving_completed_requests_total",
+        "Total completed inference requests across served routes.",
+        "counter",
+        tok.completed_requests,
+    );
+    write_scalar_u64(
+        out,
+        "fifi_serving_prompt_tokens_total",
+        "Total prompt tokens across completed inference requests (including prefix reuse).",
+        "counter",
+        tok.prompt_tokens,
+    );
+    write_scalar_u64(
+        out,
+        "fifi_serving_prefill_tokens_total",
+        "Total freshly prefilled prompt tokens (prompt_tokens - reused_tokens) across completed requests.",
+        "counter",
+        tok.prefill_tokens,
+    );
+    write_scalar_u64(
+        out,
+        "fifi_serving_decode_tokens_total",
+        "Total generated decode tokens across completed inference requests.",
+        "counter",
+        tok.decode_tokens,
+    );
+    write_scalar_u64(
+        out,
+        "fifi_serving_timely_decode_tokens_total",
+        "Total generated decode tokens on completed requests that met an explicit SLO contract.",
+        "counter",
+        tok.timely_decode_tokens,
+    );
+    write_scalar_f64(
+        out,
+        "fifi_serving_prefill_seconds_total",
+        "Cumulative request prefill time in seconds across completed requests.",
+        "counter",
+        (tok.prefill_time_us as f64) / 1_000_000.0,
+    );
+    write_scalar_f64(
+        out,
+        "fifi_serving_decode_seconds_total",
+        "Cumulative request decode time in seconds across completed requests.",
+        "counter",
+        (tok.decode_time_us as f64) / 1_000_000.0,
+    );
+
+    if let Some(v) = eff.joules_per_completed_request {
+        write_scalar_f64(
+            out,
+            "fifi_serving_gpu_joules_per_completed_request",
+            "Request-level cumulative GPU joules per completed request (includes prefill, decode, and idle).",
+            "gauge",
+            v,
+        );
+    }
+    if let Some(v) = eff.joules_per_total_token {
+        write_scalar_f64(
+            out,
+            "fifi_serving_gpu_joules_per_total_token",
+            "Request-level cumulative GPU joules per total processed token (prefill + decode).",
+            "gauge",
+            v,
+        );
+    }
+    if let Some(v) = eff.total_tokens_per_joule {
+        write_scalar_f64(
+            out,
+            "fifi_serving_gpu_total_tokens_per_joule",
+            "Request-level total processed tokens (prefill + decode) per GPU joule.",
+            "gauge",
+            v,
+        );
+    }
+    if let Some(v) = eff.joules_per_decode_token_request_level {
+        write_scalar_f64(
+            out,
+            "fifi_serving_gpu_joules_per_decode_token_request_level",
+            "Request-level cumulative GPU joules divided by generated decode tokens (includes prefill energy).",
+            "gauge",
+            v,
+        );
+    }
+    if let Some(v) = eff.decode_tokens_per_joule_request_level {
+        write_scalar_f64(
+            out,
+            "fifi_serving_gpu_decode_tokens_per_joule_request_level",
+            "Request-level generated decode tokens per total GPU joule (includes prefill energy).",
+            "gauge",
+            v,
+        );
+    }
+    if let Some(v) = eff.joules_per_prefill_token_phase_est {
+        write_scalar_f64(
+            out,
+            "fifi_serving_gpu_joules_per_prefill_token_phase_est",
+            "Phase-attributed estimate of active GPU joules per freshly prefilled token (time-share weighted).",
+            "gauge",
+            v,
+        );
+    }
+    if let Some(v) = eff.prefill_tokens_per_joule_phase_est {
+        write_scalar_f64(
+            out,
+            "fifi_serving_gpu_prefill_tokens_per_joule_phase_est",
+            "Phase-attributed estimate of freshly prefilled tokens per active GPU joule (time-share weighted).",
+            "gauge",
+            v,
+        );
+    }
+    if let Some(v) = eff.joules_per_decode_token_phase_est {
+        write_scalar_f64(
+            out,
+            "fifi_serving_gpu_joules_per_decode_token_phase_est",
+            "Phase-attributed estimate of active GPU joules per decode token (time-share weighted).",
+            "gauge",
+            v,
+        );
+    }
+    if let Some(v) = eff.decode_tokens_per_joule_phase_est {
+        write_scalar_f64(
+            out,
+            "fifi_serving_gpu_decode_tokens_per_joule_phase_est",
+            "Phase-attributed estimate of decode tokens per active GPU joule (time-share weighted).",
+            "gauge",
+            v,
+        );
+    }
+    if let Some(v) = eff.timely_decode_tokens_per_joule {
+        write_scalar_f64(
+            out,
+            "fifi_serving_gpu_timely_decode_tokens_per_joule",
+            "SLO-timely generated decode tokens per total GPU joule.",
+            "gauge",
+            v,
+        );
+    }
+    if let Some(v) = eff.joules_per_timely_decode_token {
+        write_scalar_f64(
+            out,
+            "fifi_serving_gpu_joules_per_timely_decode_token",
+            "Total GPU joules per SLO-timely generated decode token.",
+            "gauge",
+            v,
+        );
+    }
 }
 
 /// `GET /metrics` — authenticated Prometheus metrics scrape endpoint.
@@ -452,6 +823,132 @@ mod tests {
             "fifi_sched_slo_predicted_queue_wait_ms{engine=\"e1\",model=\"model-a\"} 0",
             "fifi_sched_slo_adaptive_chunk_tokens{engine=\"e1\",model=\"model-a\"} 0",
             "fifi_sched_slo_adaptive_chunk_transitions_total{engine=\"e1\",model=\"model-a\"} 0",
+        ] {
+            assert!(text.contains(expected), "missing `{expected}` in:\n{text}");
+        }
+        // Default-off: no NVML GPU metrics emitted when FIFI_NVML_TELEMETRY is off.
+        assert!(!text.contains("fifi_nvml_telemetry_available"));
+        assert!(!text.contains("fifi_gpu_power_watts"));
+    }
+
+    #[tokio::test]
+    async fn nvml_metrics_render_when_attached_and_slo_list_exposes_gpu_telemetry() {
+        use crate::server::nvml::{DEFAULT_SAMPLE_INTERVAL, NvmlSampler};
+
+        let engine = testkit::engine(testkit::script("hello"));
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let state = Arc::new(AppState::new(testkit::API_KEY, vec![entry]));
+        let sampler = NvmlSampler::unavailable(
+            "test-unavailable".to_string(),
+            DEFAULT_SAMPLE_INTERVAL,
+            state.serving_counters(),
+        );
+        state.attach_nvml_telemetry(sampler);
+        let app = router(state);
+
+        // Complete one request so serving counters increment via reqlog.
+        let req = testkit::post_json(
+            "/v1/chat/completions",
+            &json!({"model": "model-a", "messages": [{"role": "user", "content": "hi"}]}),
+        );
+        let (st, _, _) = testkit::send(&app, req).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, body) =
+            testkit::send(&app, testkit::get("/metrics", Some(testkit::API_KEY))).await;
+        assert_eq!(st, StatusCode::OK);
+        let text = String::from_utf8(body.to_vec()).expect("utf8");
+        assert!(text.contains("fifi_nvml_telemetry_available 0"));
+        assert!(text.contains("fifi_serving_completed_requests_total 1"));
+        assert!(text.contains("fifi_serving_decode_tokens_total "));
+
+        let (st, _, raw) =
+            testkit::send(&app, testkit::get("/v1/slo", Some(testkit::API_KEY))).await;
+        assert_eq!(st, StatusCode::OK);
+        let doc: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(doc["gpu_telemetry"]["available"], false);
+        assert_eq!(
+            doc["gpu_telemetry"]["unavailable_reason"],
+            "test-unavailable"
+        );
+        assert_eq!(
+            doc["gpu_telemetry"]["serving_efficiency"]["tokens"]["completed_requests"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn nvml_metrics_render_per_gpu_uuid_labels_and_efficiency_families() {
+        use crate::server::nvml::{
+            EnergySource, GpuIdentity, GpuSnapshot, NvmlSampler, decode_throttle_reasons,
+        };
+
+        let engine = testkit::engine(testkit::script("hello world"));
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let state = Arc::new(AppState::new(testkit::API_KEY, vec![entry]));
+        let gpu = GpuSnapshot {
+            identity: GpuIdentity {
+                index: 0,
+                uuid: "GPU-1234-abcd".to_string(),
+                name: "NVIDIA GeForce RTX 3090".to_string(),
+                pci_bus_id: "00000000:01:00.0".to_string(),
+            },
+            power_watts: Some(305.5),
+            power_limit_watts: Some(325.0),
+            energy_joules_total: 250.0,
+            active_energy_joules_total: 200.0,
+            idle_energy_joules_total: 50.0,
+            energy_source: EnergySource::HardwareCounter,
+            temperature_celsius: Some(67),
+            gpu_utilization_pct: Some(98),
+            memory_utilization_pct: Some(85),
+            clock_graphics_mhz: Some(1710),
+            clock_memory_mhz: Some(9751),
+            memory_used_bytes: Some(21_000_000_000),
+            memory_total_bytes: Some(25_769_803_776),
+            throttle: Some(decode_throttle_reasons(0x004)),
+        };
+        state.attach_nvml_telemetry(NvmlSampler::from_static_snapshot_for_test(
+            vec![gpu],
+            12,
+            state.serving_counters(),
+        ));
+        let app = router(state);
+
+        let req = testkit::post_json(
+            "/v1/chat/completions",
+            &json!({"model": "model-a", "messages": [{"role": "user", "content": "hi"}]}),
+        );
+        let (st, _, _) = testkit::send(&app, req).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, body) =
+            testkit::send(&app, testkit::get("/metrics", Some(testkit::API_KEY))).await;
+        assert_eq!(st, StatusCode::OK);
+        let text = String::from_utf8(body.to_vec()).expect("utf8");
+        let lbl = "gpu_uuid=\"GPU-1234-abcd\",gpu_index=\"0\",gpu_name=\"NVIDIA GeForce RTX 3090\",pci_bus_id=\"00000000:01:00.0\"";
+        for expected in [
+            "fifi_nvml_telemetry_available 1",
+            "fifi_nvml_samples_total 12",
+            &format!("fifi_gpu_power_watts{{{lbl}}} 305.500000"),
+            &format!("fifi_gpu_power_limit_watts{{{lbl}}} 325.000000"),
+            &format!(
+                "fifi_gpu_energy_joules_total{{{lbl},energy_source=\"hardware_counter\"}} 250.000000"
+            ),
+            &format!("fifi_gpu_active_energy_joules_total{{{lbl}}} 200.000000"),
+            &format!("fifi_gpu_idle_energy_joules_total{{{lbl}}} 50.000000"),
+            &format!("fifi_gpu_temperature_celsius{{{lbl}}} 67"),
+            &format!("fifi_gpu_utilization_ratio{{{lbl}}} 0.980000"),
+            &format!("fifi_gpu_clock_graphics_mhz{{{lbl}}} 1710"),
+            &format!("fifi_gpu_clock_memory_mhz{{{lbl}}} 9751"),
+            &format!("fifi_gpu_memory_used_bytes{{{lbl}}} 21000000000"),
+            &format!("fifi_gpu_throttle_reasons_mask{{{lbl}}} 4"),
+            &format!("fifi_gpu_power_thermal_throttled{{{lbl}}} 1"),
+            "fifi_serving_completed_requests_total 1",
+            "fifi_serving_gpu_joules_per_completed_request 250.000000",
+            "fifi_serving_gpu_joules_per_decode_token_request_level ",
         ] {
             assert!(text.contains(expected), "missing `{expected}` in:\n{text}");
         }

@@ -34,6 +34,7 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_STEP_BATCHED_WINDOW` | on | Default on: runs batched multi-sequence decode windows (up to 16 concurrent sequences per trunk pass) in pooled shared `LoopStep`. Set `0`/`false`/`off`/`no` to time-slice pooled sessions one row at a time. |
 | `FIFI_CUDA_FUSED_MOE_SWIGLU` | on | Default on: fuses routed-expert `gate` + `up` + SwiGLU into one `matvec_expert` (`glu_gate`) launch in shared `family::step::moe` on CUDA. Set `0` to fall back to separate `gate`, `up`, and `swiglu_q8` launches. Read once per process. |
 | `FIFI_CUDA_BLOCKING_SYNC` | `0` | Opt-in (`0` or `1`; other values refused at startup). `1` requests `cudaDeviceScheduleBlockingSync` before primary CUDA context initialization (preserving non-schedule device flags) and sets `cudaEventBlockingSync` on host-synchronized events, leaving GPU-side stream waits and CUDA Graph edges unchanged. |
+| `FIFI_NVML_TELEMETRY` | `0` | Opt-in (`0` or `1`; other values refused at startup). `1` starts a read-only 1 Hz background NVML sampler (`libnvidia-ml.so.1`, off the token hot path) exposing per-GPU power, hardware cumulative energy, temperature, utilization, clocks, memory, throttle reasons, and request-level/phase-estimated/timely serving efficiency on `/metrics` and `/v1/slo`. Degrades gracefully if NVML is unavailable. |
 
 ## Server and CPU diagnostics
 

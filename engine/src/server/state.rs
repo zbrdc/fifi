@@ -149,6 +149,10 @@ pub(crate) struct AppState {
     /// monitor polls every 5 s; the subprocess probe is cached so the
     /// poll cannot spawn it more than once per TELEMETRY_TTL.
     telemetry: Mutex<Option<(std::time::Instant, serde_json::Value)>>,
+    /// Lock-free completed-request token & phase-time counters for serving energy efficiency.
+    serving_counters: Arc<super::nvml::ServingTokenCounters>,
+    /// Opt-in 1 Hz read-only NVML sampler (`FIFI_NVML_TELEMETRY=1`), set once at startup.
+    nvml: std::sync::OnceLock<Arc<super::nvml::NvmlSampler>>,
 }
 
 /// How long a GPU telemetry snapshot stays fresh.
@@ -245,6 +249,8 @@ impl AppState {
             workers: Arc::new(super::supervisor::WorkerSupervisor::new()),
             supervised_engines: std::sync::atomic::AtomicBool::new(false),
             telemetry: Mutex::new(None),
+            serving_counters: Arc::new(super::nvml::ServingTokenCounters::new()),
+            nvml: std::sync::OnceLock::new(),
         }
     }
 
@@ -337,6 +343,21 @@ impl AppState {
     /// The monitor's active-request board: one per state, like the ring.
     pub(crate) fn active_board(&self) -> ActiveBoard {
         self.active.clone()
+    }
+
+    /// Lock-free serving token & phase-time counters shared across all served routes.
+    pub(crate) fn serving_counters(&self) -> Arc<super::nvml::ServingTokenCounters> {
+        Arc::clone(&self.serving_counters)
+    }
+
+    /// Attaches the opt-in 1 Hz NVML telemetry sampler once at startup.
+    pub(crate) fn attach_nvml_telemetry(&self, sampler: Arc<super::nvml::NvmlSampler>) {
+        let _ = self.nvml.set(sampler);
+    }
+
+    /// Returns the active opt-in NVML sampler, or `None` when `FIFI_NVML_TELEMETRY` is off.
+    pub(crate) fn nvml_telemetry(&self) -> Option<&Arc<super::nvml::NvmlSampler>> {
+        self.nvml.get()
     }
 
     #[cfg(test)]
