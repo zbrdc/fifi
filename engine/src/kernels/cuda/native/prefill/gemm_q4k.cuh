@@ -12,7 +12,8 @@
 
 namespace gemm_q_ampere {
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, bool TRAILING_SYNC, bool GROUPED = false>
+template <int BM, int BN, int WARPS_M, int WARPS_N, bool TRAILING_SYNC, bool GROUPED = false,
+          bool W_EVICT_FIRST = false>
 __device__ __forceinline__ void process_q4k_tile(
         uint8_t *smem,
         const uint8_t * __restrict__ w,
@@ -79,7 +80,12 @@ __device__ __forceinline__ void process_q4k_tile(
                 const uint8_t *src = valid
                     ? (w + static_cast<size_t>(grow) * w_row_bytes + static_cast<size_t>(kb) * 144u + q * 16)
                     : w;
-                cp_async_cg_16(dst_w + r * 144 + q * 16, src, valid);
+                if constexpr (W_EVICT_FIRST) {
+                    cp_async_cg_16_evict_first(dst_w + r * 144 + q * 16, src, valid,
+                                               l2_policy_evict_first());
+                } else {
+                    cp_async_cg_16(dst_w + r * 144 + q * 16, src, valid);
+                }
                 r += 28;
                 q += 4;
                 if (q >= 9) { q -= 9; r += 1; }
@@ -330,7 +336,7 @@ constexpr size_t q4k_smem_bytes() {
 }
 
 #ifdef GEMM_Q_DEFINE_DENSE_HELPERS
-template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool W_EVICT_FIRST = false>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 q4k_mma_dp_kernel(
         const uint8_t * __restrict__ w,
@@ -357,7 +363,7 @@ q4k_mma_dp_kernel(
     swizzle_tile_2d<4>(
         static_cast<int>(blockIdx.x) + static_cast<int>(blockIdx.y) * tiles_m,
         tiles_m, tiles_n, tm, tn);
-    process_q4k_tile<BM, BN, WARPS_M, WARPS_N, false, false>(
+    process_q4k_tile<BM, BN, WARPS_M, WARPS_N, false, false, W_EVICT_FIRST>(
         smem, w, x_qs, x_ds, out_base, nullptr, nullptr, 0u, nullptr, nullptr, nullptr,
         rows, m, m, m_pad, out_ld, n_k256,
         tm * BM, tn * BN,
@@ -479,7 +485,7 @@ q4k_mma_streamk_kernel(
 #endif
 }
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool W_EVICT_FIRST = false>
 inline cudaError_t launch_q4k_dp(const uint8_t *w, const int8_t *x_qs, const float *x_ds,
                                  float *dst, void *scratch, size_t scratch_bytes,
                                  int rows, int k, int m, int ld, int split_k,
@@ -494,7 +500,8 @@ inline cudaError_t launch_q4k_dp(const uint8_t *w, const int8_t *x_qs, const flo
     constexpr size_t smem = q4k_smem_bytes<BM, BN>();
     static std::atomic<uint64_t> done_mask{0ULL};
     cudaError_t err = ensure_kernel_attrs(
-        q4k_mma_dp_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>, smem, device, done_mask);
+        q4k_mma_dp_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>,
+        smem, device, done_mask);
     if (err != cudaSuccess) {
         return err;
     }
@@ -503,7 +510,7 @@ inline cudaError_t launch_q4k_dp(const uint8_t *w, const int8_t *x_qs, const flo
                     static_cast<unsigned>(ceil_div_i64(m, BN)),
                     static_cast<unsigned>(split_k));
     float *target = (split_k == 1) ? dst : reinterpret_cast<float *>(scratch);
-    q4k_mma_dp_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>
+    q4k_mma_dp_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>
         <<<grid, 256u, smem, stream>>>(w, x_qs, x_ds, target, rows, k, m, m_pad, ld, split_k);
     err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -604,24 +611,35 @@ inline cudaError_t launch_q4k_dense(const void *w, const int8_t *x_qs, const flo
     const int n_k256 = k >> 8;
     const int64_t nsm64 = static_cast<int64_t>(nsm);
 
+    const bool ef = gemm_q_weight_evict_first_enabled();
+
     if (m <= 16) {
         constexpr int BM = 64, BN = 16;
         const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
-        return launch_q4k_dp<BM, BN, 4, 2, 2>(
-            wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
+        return ef
+            ? launch_q4k_dp<BM, BN, 4, 2, 2, true>(
+                wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream)
+            : launch_q4k_dp<BM, BN, 4, 2, 2, false>(
+                wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
     } else if (m <= 32) {
         constexpr int BM = 64, BN = 32;
         const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
-        return launch_q4k_dp<BM, BN, 4, 2, 2>(
-            wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
+        return ef
+            ? launch_q4k_dp<BM, BN, 4, 2, 2, true>(
+                wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream)
+            : launch_q4k_dp<BM, BN, 4, 2, 2, false>(
+                wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
     } else if (m <= 64) {
         constexpr int BM = 64, BN = 64;
         const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
-        return launch_q4k_dp<BM, BN, 2, 4, 2>(
-            wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
+        return ef
+            ? launch_q4k_dp<BM, BN, 2, 4, 2, true>(
+                wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream)
+            : launch_q4k_dp<BM, BN, 2, 4, 2, false>(
+                wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
     } else {
         constexpr int BM = 128, BN = 128;
         const int64_t tiles_m = ceil_div_i64(rows, BM);

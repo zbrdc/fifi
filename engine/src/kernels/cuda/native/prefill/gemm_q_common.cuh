@@ -18,6 +18,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace gemm_q_ampere {
 
@@ -46,6 +48,33 @@ __device__ __forceinline__ void cp_async_cg_16(void *smem_ptr, const void *gmem_
     (void)smem_ptr;
     (void)gmem_ptr;
     (void)pred;
+#endif
+}
+
+__device__ __forceinline__ uint64_t l2_policy_evict_first() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ void cp_async_cg_16_evict_first(
+        void *smem_ptr, const void *gmem_ptr, bool pred, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t dst = smem_u32(smem_ptr);
+    const int src_bytes = pred ? 16 : 0;
+    asm volatile(
+        "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
+        :: "r"(dst), "l"(gmem_ptr), "r"(src_bytes), "l"(policy)
+    );
+#else
+    (void)smem_ptr;
+    (void)gmem_ptr;
+    (void)pred;
+    (void)policy;
 #endif
 }
 
@@ -250,6 +279,19 @@ __device__ __forceinline__ void swizzle_tile_2d(
         tm = first_tm + (in_g % gm);
         tn = in_g / gm;
     }
+}
+
+/* Single-N-tile (m <= 64) dense weight loads have zero cross-CTA reuse, so
+ * deprioritizing streamed weights via L2::evict_first keeps activations hot in
+ * L2 with zero persisting carve-out. Defaults to enabled; set
+ * FIFI_CUDA_GEMM_Q_WEIGHT_EVICT_FIRST=0 to roll back to plain L2-normal loads.
+ * Read once per process. */
+inline bool gemm_q_weight_evict_first_enabled() {
+    static const bool enabled = []() {
+        const char *env = std::getenv("FIFI_CUDA_GEMM_Q_WEIGHT_EVICT_FIRST");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
 }
 
 __host__ __device__ __forceinline__ int pad16(int v) {

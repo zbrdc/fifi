@@ -561,6 +561,172 @@ fn gemm_q_nvfp4_ue4m3_edge_scales_match_dequantize() {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+struct SingleTileDigest {
+    ty: GemmQType,
+    k: usize,
+    n: usize,
+    m: usize,
+    hash: u64,
+}
+
+fn compute_single_tile_evict_first_digests() -> Option<Vec<SingleTileDigest>> {
+    let (ctx, stream, fixup, fixup_bytes, nsm) =
+        open_ampere("gemm_q_dense_weight_evict_first_matches_rollback_bitwise")?;
+
+    // Cover Split-K + odd tail (k >= 1024), DP, and guaranteed Stream-K across
+    // m <= 16, 32, 64 on any Ampere+ SM count (ntiles = 2*nsm + 1 > slots, eff < 90%).
+    let sk_n = (2 * nsm + 1) * 64 - 3;
+    let shapes: [(usize, usize, usize); 5] = [
+        (2304, 131, 16),
+        (1024, 256, 32),
+        (512, 4096, 64),
+        (1024, sk_n, 16),
+        (1024, sk_n, 64),
+    ];
+    let types = [GemmQType::Q4K, GemmQType::Q50, GemmQType::Q80];
+    let mut digests = Vec::with_capacity(shapes.len() * types.len());
+
+    for (si, &(k, n, m)) in shapes.iter().enumerate() {
+        let x = make_activations(m, k, k, 0xEFEF_0001 + si as u64 * 97);
+        let x_buf = testkit::upload_f32(&ctx, &x);
+        let y_need = gemm_q_act_bytes(k, m).expect("act bytes");
+        let y_buf = testkit::upload_filled(&ctx, POISON, y_need);
+        ctx.gemm_q_quantize(
+            &stream,
+            GemmQQuantizeCall {
+                k,
+                row_stride: k,
+                m,
+                x: x_buf.range(0, x_buf.bytes()).expect("x"),
+                y: y_buf.range(0, y_need).expect("y"),
+            },
+        )
+        .expect("quantize");
+
+        let dst_bytes = m * n * 4;
+        for ty in types {
+            let w_host = make_weights(ty, n, k, 0xBEEF_1001 + si as u64 * 31 + ty.ggml() as u64);
+            let w_buf = testkit::upload_bytes(&ctx, &w_host);
+            let dst_buf = testkit::upload_filled(&ctx, POISON, dst_bytes);
+            ctx.gemm_q_dense(
+                &stream,
+                GemmQDenseCall {
+                    ty,
+                    k,
+                    n,
+                    m,
+                    ld: n,
+                    col_off: 0,
+                    w: w_buf.range(0, w_host.len()).expect("w"),
+                    y: y_buf.range(0, y_need).expect("y"),
+                    dst: dst_buf.range(0, dst_bytes).expect("dst"),
+                    fixup: fixup.range(0, fixup_bytes).expect("fixup"),
+                    y_scale: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("{ty:?} k={k} n={n} m={m}: {e:?}"));
+            stream.synchronize().expect("sync");
+            let raw = testkit::read_bytes(&ctx, &dst_buf, dst_bytes);
+            digests.push(SingleTileDigest {
+                ty,
+                k,
+                n,
+                m,
+                hash: fnv1a_64(&raw),
+            });
+        }
+    }
+    Some(digests)
+}
+
+#[test]
+fn gemm_q_dense_weight_evict_first_matches_rollback_bitwise() {
+    const CHILD_FLAG: &str = "GEMM_Q_EF_ROLLBACK_CHILD";
+    const ROLLBACK_ENV: &str = "FIFI_CUDA_GEMM_Q_WEIGHT_EVICT_FIRST";
+
+    if std::env::var_os(CHILD_FLAG).is_some() {
+        let Some(digests) = compute_single_tile_evict_first_digests() else {
+            return;
+        };
+        for d in digests {
+            println!(
+                "EF_ROLLBACK_DIGEST:{}:{}:{}:{}:{:016x}",
+                d.ty.ggml(),
+                d.k,
+                d.n,
+                d.m,
+                d.hash
+            );
+        }
+        return;
+    }
+
+    let Some(parent_digests) = compute_single_tile_evict_first_digests() else {
+        return;
+    };
+
+    let exe = std::env::current_exe().expect("current test exe");
+    let test_path = format!(
+        "{}::gemm_q_dense_weight_evict_first_matches_rollback_bitwise",
+        module_path!()
+            .split_once("::")
+            .expect("crate-qualified module path")
+            .1
+    );
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([&test_path, "--exact", "--nocapture", "--test-threads=1"]);
+    cmd.env(CHILD_FLAG, "1");
+    if std::env::var(ROLLBACK_ENV).ok().as_deref() == Some("0") {
+        cmd.env_remove(ROLLBACK_ENV);
+    } else {
+        cmd.env(ROLLBACK_ENV, "0");
+    }
+    let output = cmd.output().expect("spawn rollback child");
+    assert!(
+        output.status.success(),
+        "rollback child failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let child_digests: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.starts_with("EF_ROLLBACK_DIGEST:"))
+        .collect();
+    assert_eq!(
+        child_digests.len(),
+        parent_digests.len(),
+        "expected {} digests from rollback child, got {}:\n{stdout}",
+        parent_digests.len(),
+        child_digests.len()
+    );
+    for (d, &got_line) in parent_digests.iter().zip(&child_digests) {
+        let want_line = format!(
+            "EF_ROLLBACK_DIGEST:{}:{}:{}:{}:{:016x}",
+            d.ty.ggml(),
+            d.k,
+            d.n,
+            d.m,
+            d.hash
+        );
+        assert_eq!(
+            got_line, want_line,
+            "weight_evict_first vs rollback=0 bitwise mismatch for {:?} k={} n={} m={}",
+            d.ty, d.k, d.n, d.m
+        );
+    }
+}
+
 // ============================================================================
 // Grouped Routed-Expert (`mmid`) Host & Device Tests
 // ============================================================================
