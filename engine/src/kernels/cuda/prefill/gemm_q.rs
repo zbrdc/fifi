@@ -2,11 +2,12 @@
 //! (`native/prefill/gemm_q.cu`): [`CudaContext::gemm_q_quantize`] and
 //! [`CudaContext::gemm_q_dense`].
 //!
-//! All supported weight formats (`Q5_0`, `Q8_0`, `Q4_K`, `Q6_K`, `NVFP4`, and the `K=256`
-//! codebook types `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ4_XS`) read native GGUF
-//! block layouts directly without repacking and share ONE universal packed Q8_1 activation buffer
-//! produced by [`CudaContext::gemm_q_quantize`]. Both launches allocate no device memory, hold no
-//! mutable global device state, and are safe under CUDA Graph capture.
+//! All supported weight formats (`Q5_0`, `Q8_0`, `Q4_K`, `Q6_K`, `NVFP4`, the `K=256` codebook
+//! types `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `IQ1_M`, and the
+//! `K=128` types `IQ4_NL`, `Q2_0`) read native GGUF block layouts directly without repacking and
+//! share ONE universal packed Q8_1 activation buffer produced by [`CudaContext::gemm_q_quantize`].
+//! Both launches allocate no device memory, hold no mutable global device state, and are safe
+//! under CUDA Graph capture.
 //!
 //! Every refusal is a `BadRequest` tagged `gemm_q: <rule>` and occurs before any native call so a
 //! bad argument can never latch the CUDA backend.
@@ -28,7 +29,9 @@ use crate::kernels::cuda::native::prefill::gemm_q::{
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::{NativeBlocks, NativeWeight};
 
-/// Minimum reduction dimension and required multiple for all five types.
+/// Minimum reduction dimension and required multiple for universal Q8_1 activations and `K=128` types.
+pub(crate) const K_ACT_GRID: usize = 128;
+/// Minimum reduction dimension and required multiple for `K=256` weight types.
 pub(crate) const K_GRID: usize = 256;
 /// Maximum reduction dimension (`MAX_DIM`).
 pub(crate) const K_MAX: usize = 32_768;
@@ -48,7 +51,7 @@ pub(crate) const IDS_ROUTER_FAULT: i32 = 0x1;
 pub(crate) const IDS_BAD_ROW: i32 = 0x8;
 /// Maximum input row stride in floats.
 const ROW_STRIDE_MAX: usize = 1 << 30;
-/// Upper bound on total tile-k iterations (`ceil(n/64) * ceil(m/16) * (k/256)`).
+/// Upper bound on total tile-k iterations (`ceil(n/64) * ceil(m/16) * (k / ty.k_grid())`).
 const GRID_LIMIT: usize = 1 << 30;
 /// Minimum compute capability required by the Ampere INT8 Tensor Core kernels.
 const MIN_AMPERE_CC: (u32, u32) = (8, 0);
@@ -64,13 +67,17 @@ pub(crate) enum GemmQType {
     Iq2Xxs,
     Iq2Xs,
     Iq3Xxs,
+    Iq1S,
+    Iq4Nl,
     Iq3S,
     Iq2S,
     Iq4Xs,
+    Iq1M,
+    Q20,
 }
 
 impl GemmQType {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::Q50,
         Self::Q80,
         Self::Q4K,
@@ -79,9 +86,13 @@ impl GemmQType {
         Self::Iq2Xxs,
         Self::Iq2Xs,
         Self::Iq3Xxs,
+        Self::Iq1S,
+        Self::Iq4Nl,
         Self::Iq3S,
         Self::Iq2S,
         Self::Iq4Xs,
+        Self::Iq1M,
+        Self::Q20,
     ];
 
     /// Maps a default-enabled [`QuantType`] onto its `gemm_q` variant.
@@ -99,15 +110,20 @@ impl GemmQType {
         }
     }
 
-    /// Maps a `K=256` zero-add/zero-min codebook [`QuantType`] onto its `gemm_q` variant.
+    /// Maps a codebook / 2-bit [`QuantType`] served by `gemm_q_codebook.cuh` onto its `gemm_q`
+    /// variant.
     pub(crate) fn of_codebook(ty: QuantType) -> Option<Self> {
         match ty {
             QuantType::Iq2Xxs => Some(Self::Iq2Xxs),
             QuantType::Iq2Xs => Some(Self::Iq2Xs),
             QuantType::Iq3Xxs => Some(Self::Iq3Xxs),
+            QuantType::Iq1S => Some(Self::Iq1S),
+            QuantType::Iq4Nl => Some(Self::Iq4Nl),
             QuantType::Iq3S => Some(Self::Iq3S),
             QuantType::Iq2S => Some(Self::Iq2S),
             QuantType::Iq4Xs => Some(Self::Iq4Xs),
+            QuantType::Iq1M => Some(Self::Iq1M),
+            QuantType::Q20 => Some(Self::Q20),
             _ => None,
         }
     }
@@ -122,6 +138,21 @@ impl GemmQType {
         })
     }
 
+    /// Minimum reduction dimension and required multiple for this weight format (`128` for
+    /// `IQ4_NL`/`Q2_0`, `256` for all other formats).
+    pub(crate) fn k_grid(self) -> usize {
+        match self {
+            Self::Iq4Nl | Self::Q20 => K_ACT_GRID,
+            _ => K_GRID,
+        }
+    }
+
+    /// Whether `k` lies on this weight format's valid reduction grid (`k_grid..=K_MAX`).
+    pub(crate) fn k_valid(self, k: usize) -> bool {
+        let g = self.k_grid();
+        (g..=K_MAX).contains(&k) && k.is_multiple_of(g)
+    }
+
     /// GGUF / `ggml_type` discriminant.
     pub(crate) fn ggml(self) -> c_int {
         match self {
@@ -133,25 +164,31 @@ impl GemmQType {
             Self::Iq2Xxs => 16,
             Self::Iq2Xs => 17,
             Self::Iq3Xxs => 18,
+            Self::Iq1S => 19,
+            Self::Iq4Nl => 20,
             Self::Iq3S => 21,
             Self::Iq2S => 22,
             Self::Iq4Xs => 23,
+            Self::Iq1M => 29,
+            Self::Q20 => 42,
         }
     }
 
     /// Values per native weight block.
     pub(crate) fn block_values(self) -> usize {
         match self {
-            Self::Q50 | Self::Q80 => 32,
+            Self::Q50 | Self::Q80 | Self::Iq4Nl => 32,
             Self::Q4K
             | Self::Q6K
             | Self::Iq2Xxs
             | Self::Iq2Xs
             | Self::Iq3Xxs
+            | Self::Iq1S
             | Self::Iq3S
             | Self::Iq2S
-            | Self::Iq4Xs => 256,
-            Self::Nvfp4 => 64,
+            | Self::Iq4Xs
+            | Self::Iq1M => 256,
+            Self::Nvfp4 | Self::Q20 => 64,
         }
     }
 
@@ -166,9 +203,12 @@ impl GemmQType {
             Self::Iq2Xxs => 66,
             Self::Iq2Xs => 74,
             Self::Iq3Xxs => 98,
+            Self::Iq1S => 50,
+            Self::Iq4Nl | Self::Q20 => 18,
             Self::Iq3S => 110,
             Self::Iq2S => 82,
             Self::Iq4Xs => 136,
+            Self::Iq1M => 56,
         }
     }
 
@@ -211,10 +251,10 @@ fn align256(v: usize) -> Option<usize> {
 /// Layout: `[0 .. k * m)` holds `int8_t x_qs`, followed by
 /// `(k / 128) * 8 * pad16(m) * 4` bytes of FP32 `x_ds` (`d` and `s`).
 pub(crate) fn gemm_q_act_bytes(k: usize, m: usize) -> Result<usize, EngError> {
-    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) {
+    if !(K_ACT_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_ACT_GRID) {
         return Err(rule(
             "K",
-            &format!("k is {k}, must be a multiple of {K_GRID} in {K_GRID}..={K_MAX}"),
+            &format!("k is {k}, must be a multiple of {K_ACT_GRID} in {K_ACT_GRID}..={K_MAX}"),
         ));
     }
     if m == 0 || m > M_MAX {
@@ -261,10 +301,10 @@ pub(in crate::kernels::cuda) fn check_quantize_rules(
     row_stride: usize,
     m: usize,
 ) -> Result<GemmQQuantizeInts, EngError> {
-    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) {
+    if !(K_ACT_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_ACT_GRID) {
         return Err(rule(
             "K",
-            &format!("k is {k}, must be a multiple of {K_GRID} in {K_GRID}..={K_MAX}"),
+            &format!("k is {k}, must be a multiple of {K_ACT_GRID} in {K_ACT_GRID}..={K_MAX}"),
         ));
     }
     if row_stride < k || !row_stride.is_multiple_of(4) || row_stride > ROW_STRIDE_MAX {
@@ -295,10 +335,11 @@ pub(in crate::kernels::cuda) fn check_dense_rules(
     col_off: usize,
     has_y_scale: bool,
 ) -> Result<GemmQDenseInts, EngError> {
-    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) {
+    let k_grid = ty.k_grid();
+    if !(k_grid..=K_MAX).contains(&k) || !k.is_multiple_of(k_grid) {
         return Err(rule(
             "K",
-            &format!("k is {k}, must be a multiple of {K_GRID} in {K_GRID}..={K_MAX}"),
+            &format!("k is {k}, must be a multiple of {k_grid} in {k_grid}..={K_MAX}"),
         ));
     }
     if n == 0 {
@@ -329,7 +370,7 @@ pub(in crate::kernels::cuda) fn check_dense_rules(
     let grid = n
         .div_ceil(64)
         .checked_mul(m.div_ceil(16))
-        .and_then(|tiles| tiles.checked_mul(k / K_GRID))
+        .and_then(|tiles| tiles.checked_mul(k / k_grid))
         .ok_or_else(|| rule("grid limit", "tile grid product overflows"))?;
     if grid >= GRID_LIMIT {
         return Err(rule(
@@ -648,10 +689,10 @@ impl CudaContext {
 
 /// Exact packed Q8_1 activation buffer size in bytes for grouped `(k, total_cols)`.
 pub(crate) fn gemm_q_grouped_act_bytes(k: usize, total_cols: usize) -> Result<usize, EngError> {
-    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) {
+    if !(K_ACT_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_ACT_GRID) {
         return Err(rule(
             "K",
-            &format!("k is {k}, must be a multiple of {K_GRID} in {K_GRID}..={K_MAX}"),
+            &format!("k is {k}, must be a multiple of {K_ACT_GRID} in {K_ACT_GRID}..={K_MAX}"),
         ));
     }
     if total_cols == 0 || total_cols > GROUPED_COLS_MAX {
@@ -725,10 +766,10 @@ pub(in crate::kernels::cuda) fn check_quantize_gather_rules(
     x_div: usize,
     src_rows: usize,
 ) -> Result<GemmQQuantizeGatherInts, EngError> {
-    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) {
+    if !(K_ACT_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_ACT_GRID) {
         return Err(rule(
             "K",
-            &format!("k is {k}, must be a multiple of {K_GRID} in {K_GRID}..={K_MAX}"),
+            &format!("k is {k}, must be a multiple of {K_ACT_GRID} in {K_ACT_GRID}..={K_MAX}"),
         ));
     }
     if row_stride < k || !row_stride.is_multiple_of(4) || row_stride > ROW_STRIDE_MAX {
@@ -781,10 +822,11 @@ pub(in crate::kernels::cuda) fn check_mmid_rules(
     col_off: usize,
     has_y_scale: bool,
 ) -> Result<GemmQMmidInts, EngError> {
-    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) {
+    let k_grid = ty.k_grid();
+    if !(k_grid..=K_MAX).contains(&k) || !k.is_multiple_of(k_grid) {
         return Err(rule(
             "K",
-            &format!("k is {k}, must be a multiple of {K_GRID} in {K_GRID}..={K_MAX}"),
+            &format!("k is {k}, must be a multiple of {k_grid} in {k_grid}..={K_MAX}"),
         ));
     }
     if n == 0 {

@@ -18,7 +18,7 @@ use crate::{
         prefill::{
             gemm_q::{
                 GemmQBuildIdsCall, GemmQIds, GemmQIdsOut, GemmQIdsShape, GemmQMmidCall,
-                GemmQQuantizeGatherCall, GemmQType, HostIds, K_GRID, K_MAX,
+                GemmQQuantizeGatherCall, GemmQType, HostIds, K_ACT_GRID, K_MAX,
                 gemm_q_grouped_act_bytes, ids_dst_ints,
             },
             grouped::{DqMmidCall, GroupedDqRows, GroupedWeight, SparseDqCall, grouped_dq_serves},
@@ -844,7 +844,7 @@ fn grouped_weight(
 
 /// The stack of one stage on grouped `gemm_q_mmid`: a supported type (NVFP4 included; its
 /// per-expert global scale is a slot scale, applied after the product like every other type's),
-/// `k` on the 256-value grid, and whole 16-byte-aligned expert matrices.
+/// `k` on the type's reduction grid, and whole 16-byte-aligned expert matrices.
 fn gemm_q_weight(
     dtype: DenseDtype,
     [n, k]: [usize; 2],
@@ -855,7 +855,7 @@ fn gemm_q_weight(
         DenseDtype::GgufNvfp4 => GemmQType::Nvfp4,
         _ => return None,
     };
-    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) || !n.is_multiple_of(4) {
+    if !ty.k_valid(k) || !n.is_multiple_of(4) {
         return None;
     }
     let stride_bytes = ty.weight_bytes(n, k)?;
@@ -1125,7 +1125,7 @@ impl Scratch {
             let gemm_q = if geometry.tc_experts > 0 {
                 let k = [geometry.hidden, geometry.middle]
                     .into_iter()
-                    .filter(|&k| (K_GRID..=K_MAX).contains(&k) && k.is_multiple_of(K_GRID))
+                    .filter(|&k| (K_ACT_GRID..=K_MAX).contains(&k) && k.is_multiple_of(K_ACT_GRID))
                     .max();
                 match k {
                     Some(k) => Some(GemmQScratch::allocate(cuda, rows * geometry.rank, k)?),

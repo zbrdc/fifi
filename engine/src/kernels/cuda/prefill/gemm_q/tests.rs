@@ -4,7 +4,7 @@
 use super::{
     GROUPED_COLS_MAX, GemmQBuildIdsCall, GemmQDenseCall, GemmQDenseNeeds, GemmQIdsShape,
     GemmQMmidCall, GemmQMmidNeeds, GemmQQuantizeCall, GemmQQuantizeGatherCall, GemmQType,
-    IDS_BAD_ROW, IDS_ROUTER_FAULT, K_GRID, K_MAX, M_MAX, MAX_EXPERTS, MAX_TOP_K,
+    IDS_BAD_ROW, IDS_ROUTER_FAULT, K_ACT_GRID, K_MAX, M_MAX, MAX_EXPERTS, MAX_TOP_K,
     check_build_ids_rules, check_dense_rules, check_mmid_rules, check_quantize_gather_rules,
     check_quantize_rules, gemm_q_act_bytes, gemm_q_dense_needs, gemm_q_fixup_bytes_for_sm,
     gemm_q_grouped_act_bytes, gemm_q_mmid_needs,
@@ -48,6 +48,10 @@ fn gemm_q_type_of_maps_supported_quant_types() {
     assert_eq!(GemmQType::of(QuantType::Iq2Xxs), None);
     assert_eq!(GemmQType::of(QuantType::Iq3S), None);
     assert_eq!(GemmQType::of(QuantType::Iq4Xs), None);
+    assert_eq!(GemmQType::of(QuantType::Iq4Nl), None);
+    assert_eq!(GemmQType::of(QuantType::Q20), None);
+    assert_eq!(GemmQType::of(QuantType::Iq1S), None);
+    assert_eq!(GemmQType::of(QuantType::Iq1M), None);
     assert_eq!(
         GemmQType::of_codebook(QuantType::Iq2Xxs),
         Some(GemmQType::Iq2Xxs)
@@ -61,6 +65,14 @@ fn gemm_q_type_of_maps_supported_quant_types() {
         Some(GemmQType::Iq3Xxs)
     );
     assert_eq!(
+        GemmQType::of_codebook(QuantType::Iq1S),
+        Some(GemmQType::Iq1S)
+    );
+    assert_eq!(
+        GemmQType::of_codebook(QuantType::Iq4Nl),
+        Some(GemmQType::Iq4Nl)
+    );
+    assert_eq!(
         GemmQType::of_codebook(QuantType::Iq3S),
         Some(GemmQType::Iq3S)
     );
@@ -72,15 +84,19 @@ fn gemm_q_type_of_maps_supported_quant_types() {
         GemmQType::of_codebook(QuantType::Iq4Xs),
         Some(GemmQType::Iq4Xs)
     );
+    assert_eq!(
+        GemmQType::of_codebook(QuantType::Iq1M),
+        Some(GemmQType::Iq1M)
+    );
+    assert_eq!(GemmQType::of_codebook(QuantType::Q20), Some(GemmQType::Q20));
     assert_eq!(GemmQType::of_codebook(QuantType::Q4K), None);
     assert_eq!(GemmQType::of(QuantType::Q5K), None);
     assert_eq!(GemmQType::of(QuantType::Q40), None);
-    assert_eq!(GemmQType::of(QuantType::Iq1M), None);
 }
 
 #[test]
 fn gemm_q_act_and_fixup_bytes_match_c_oracle() {
-    for k in [256usize, 512, 2048, 4096, 32_768] {
+    for k in [128usize, 256, 384, 512, 1152, 2048, 4096, 32_768] {
         for m in [1usize, 15, 16, 17, 64, 133, 512, 4096] {
             let rust_bytes = gemm_q_act_bytes(k, m).expect("valid act_bytes");
             let c_bytes = gemm_q_act_bytes_c(k as i32, m as i32);
@@ -90,9 +106,9 @@ fn gemm_q_act_and_fixup_bytes_match_c_oracle() {
     }
     for (k, m) in [
         (0, 16),
-        (128, 16),
-        (384, 16),
-        (33_024, 16),
+        (64, 16),
+        (192, 16),
+        (32_896, 16),
         (256, 0),
         (256, 4097),
     ] {
@@ -114,8 +130,10 @@ fn gemm_q_act_and_fixup_bytes_match_c_oracle() {
 fn gemm_q_quantize_rules_accept_valid_and_refuse_invalid() {
     let ok = check_quantize_rules(2048, 2064, 133).expect("valid quantize");
     assert_eq!((ok.k, ok.row_stride, ok.m), (2048, 2064, 133));
+    let ok128 = check_quantize_rules(1152, 1152, 16).expect("valid k=1152 quantize");
+    assert_eq!((ok128.k, ok128.row_stride, ok128.m), (1152, 1152, 16));
 
-    for k in [0usize, 128, 384, K_MAX + K_GRID] {
+    for k in [0usize, 64, 192, K_MAX + K_ACT_GRID] {
         let text = q_refusal(check_quantize_rules(k, 2048, 16));
         assert!(text.contains("gemm_q: K"), "k={k}: {text}");
     }
@@ -143,9 +161,13 @@ fn gemm_q_dense_rules_and_needs_pin_every_guard() {
         (GemmQType::Iq2Xxs, 16),
         (GemmQType::Iq2Xs, 17),
         (GemmQType::Iq3Xxs, 18),
+        (GemmQType::Iq1S, 19),
+        (GemmQType::Iq4Nl, 20),
         (GemmQType::Iq3S, 21),
         (GemmQType::Iq2S, 22),
         (GemmQType::Iq4Xs, 23),
+        (GemmQType::Iq1M, 29),
+        (GemmQType::Q20, 42),
     ] {
         let ints = check_dense_rules(ty, 4096, 131, 67, 200, 13, ty == GemmQType::Nvfp4)
             .expect("valid dense");
@@ -154,6 +176,22 @@ fn gemm_q_dense_rules_and_needs_pin_every_guard() {
             (ggml, 4096, 131, 67, 200, 13)
         );
     }
+    for ty in [GemmQType::Iq4Nl, GemmQType::Q20] {
+        assert!(check_dense_rules(ty, 1152, 64, 16, 64, 0, false).is_ok());
+        assert!(d_refusal(check_dense_rules(ty, 192, 64, 16, 64, 0, false)).contains("gemm_q: K"));
+    }
+    assert!(
+        d_refusal(check_dense_rules(
+            GemmQType::Iq3S,
+            1152,
+            64,
+            16,
+            64,
+            0,
+            false
+        ))
+        .contains("gemm_q: K")
+    );
 
     assert!(
         d_refusal(check_dense_rules(GemmQType::Q4K, 384, 64, 16, 64, 0, false))
@@ -239,9 +277,13 @@ fn gguf_of(ty: GemmQType) -> GgufType {
         GemmQType::Iq2Xxs => GgufType::Iq2Xxs,
         GemmQType::Iq2Xs => GgufType::Iq2Xs,
         GemmQType::Iq3Xxs => GgufType::Iq3Xxs,
+        GemmQType::Iq1S => GgufType::Iq1S,
+        GemmQType::Iq4Nl => GgufType::Iq4Nl,
         GemmQType::Iq3S => GgufType::Iq3S,
         GemmQType::Iq2S => GgufType::Iq2S,
         GemmQType::Iq4Xs => GgufType::Iq4Xs,
+        GemmQType::Iq1M => GgufType::Iq1M,
+        GemmQType::Q20 => GgufType::Q20,
     }
 }
 
@@ -253,9 +295,22 @@ fn make_codebook_weights(ty: GemmQType, n: usize, k: usize, seed: u64) -> Vec<u8
     for _ in 0..blocks {
         // Positive normal FP16 super-block scale in ~[0.0156, 0.125] (0x2400..=0x3000).
         let d_bits: u16 = 0x2400 + (rng.below(0x0c01) as u16);
-        out.extend_from_slice(&d_bits.to_le_bytes());
-        for _ in 2..bbytes {
-            out.push((rng.next_u64() & 0xff) as u8);
+        if ty == GemmQType::Iq1M {
+            // IQ1_M packs f16 d across the top nibbles of the 4 u16 scale words at bytes 48..56.
+            for _ in 0..48 {
+                out.push((rng.next_u64() & 0xff) as u8);
+            }
+            for s in 0..4u16 {
+                let nib = (d_bits >> (4 * s)) & 0x0f;
+                let lo = (rng.next_u64() & 0x0fff) as u16;
+                let word = lo | (nib << 12);
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        } else {
+            out.extend_from_slice(&d_bits.to_le_bytes());
+            for _ in 2..bbytes {
+                out.push((rng.next_u64() & 0xff) as u8);
+            }
         }
     }
     out
@@ -299,9 +354,13 @@ fn make_weights(ty: GemmQType, n: usize, k: usize, seed: u64) -> Vec<u8> {
         GemmQType::Iq2Xxs
         | GemmQType::Iq2Xs
         | GemmQType::Iq3Xxs
+        | GemmQType::Iq1S
+        | GemmQType::Iq4Nl
         | GemmQType::Iq3S
         | GemmQType::Iq2S
-        | GemmQType::Iq4Xs => make_codebook_weights(ty, n, k, seed),
+        | GemmQType::Iq4Xs
+        | GemmQType::Iq1M
+        | GemmQType::Q20 => make_codebook_weights(ty, n, k, seed),
         other => testkit::weight_source(gguf_of(other), n, k),
     }
 }
@@ -793,7 +852,7 @@ fn gemm_q_dense_weight_evict_first_matches_rollback_bitwise() {
 
 #[test]
 fn gemm_q_grouped_act_bytes_match_c_oracle() {
-    for k in [256usize, 512, 2048, 4096, 32_768] {
+    for k in [128usize, 256, 384, 512, 1152, 2048, 4096, 32_768] {
         for total_cols in [1usize, 15, 16, 133, 4096, 16_384, GROUPED_COLS_MAX] {
             let rust_bytes = gemm_q_grouped_act_bytes(k, total_cols).expect("valid grouped act");
             let c_bytes = gemm_q_grouped_act_bytes_c(k as i32, total_cols as i32);
@@ -803,8 +862,9 @@ fn gemm_q_grouped_act_bytes_match_c_oracle() {
     }
     for (k, tc) in [
         (0, 16),
-        (384, 16),
-        (33_024, 16),
+        (64, 16),
+        (192, 16),
+        (32_896, 16),
         (256, 0),
         (256, GROUPED_COLS_MAX + 1),
     ] {
@@ -891,10 +951,11 @@ fn gemm_q_mmid_rules_and_needs_pin_every_guard() {
     assert!(
         format!(
             "{:?}",
-            check_quantize_gather_rules(384, 512, 64, 1, 64).unwrap_err()
+            check_quantize_gather_rules(192, 512, 64, 1, 64).unwrap_err()
         )
         .contains("gemm_q: K")
     );
+    assert!(check_quantize_gather_rules(1152, 1152, 64, 1, 64).is_ok());
     assert!(
         format!(
             "{:?}",
@@ -930,6 +991,44 @@ fn gemm_q_mmid_rules_and_needs_pin_every_guard() {
         .next_multiple_of(16);
     let mi = check_mmid_rules(GemmQType::Q4K, 512, 131, 16, stride, 64, 16, 140, 3, false)
         .expect("valid mmid");
+    let q20_stride = GemmQType::Q20
+        .weight_bytes(131, 1152)
+        .unwrap()
+        .next_multiple_of(16);
+    assert!(
+        check_mmid_rules(
+            GemmQType::Q20,
+            1152,
+            131,
+            16,
+            q20_stride,
+            64,
+            16,
+            140,
+            3,
+            false
+        )
+        .is_ok()
+    );
+    assert!(
+        format!(
+            "{:?}",
+            check_mmid_rules(
+                GemmQType::Iq3S,
+                1152,
+                131,
+                16,
+                q20_stride,
+                64,
+                16,
+                140,
+                3,
+                false
+            )
+            .unwrap_err()
+        )
+        .contains("gemm_q: K")
+    );
     assert_eq!(
         (
             mi.ty,
@@ -1478,5 +1577,206 @@ fn gemm_q_mmid_all_five_types_match_fp64_reference_and_canaries() {
             let err = energy_nmse(&got, &want);
             assert!(err < 5e-4, "mmid {ty:?} case {ci}: NMSE {err:.3e} >= 5e-4");
         }
+    }
+}
+
+#[test]
+fn gemm_q_k128_types_match_fp64_reference_at_k1152() {
+    let Some((ctx, stream, fixup, fixup_bytes, _nsm)) =
+        open_ampere("gemm_q_k128_types_match_fp64_reference_at_k1152")
+    else {
+        return;
+    };
+
+    // Exercises k = 1152 (9 * 128, non-multiple of 256 — Inkling ffn_down_exps geometry) across
+    // dense (BN=16/32/64/128) and grouped mmid (x_div=1, odd n/col_off/ld, skewed experts).
+    let k = 1152usize;
+    let poison_fixup = vec![POISON; fixup_bytes];
+    for &(n, m, row_stride, ld, col_off) in &[
+        (67usize, 13usize, 1168usize, 74usize, 3usize),
+        (131, 32, 1152, 136, 4),
+        (133, 64, 1168, 142, 5),
+        (261, 131, 1152, 268, 3),
+    ] {
+        let x = make_activations(m, k, row_stride, 0x5100_0001 + m as u64);
+        let x_buf = testkit::upload_f32(&ctx, &x);
+        let y_need = gemm_q_act_bytes(k, m).expect("k=1152 act bytes");
+        let y_buf = testkit::upload_filled(&ctx, POISON, y_need + CANARY);
+        ctx.gemm_q_quantize(
+            &stream,
+            GemmQQuantizeCall {
+                k,
+                row_stride,
+                m,
+                x: x_buf.range(0, x_buf.bytes()).expect("x"),
+                y: y_buf.range(0, y_need).expect("y"),
+            },
+        )
+        .expect("k=1152 quantize");
+
+        for ty in [GemmQType::Iq4Nl, GemmQType::Q20] {
+            let w_host = make_weights(ty, n, k, 0x5200_0001 + m as u64 * 13 + ty.ggml() as u64);
+            let w_buf = testkit::upload_bytes(&ctx, &w_host);
+            let dst_total = m * ld * 4;
+            let dst_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+            fixup
+                .write_at(&stream, 0, &poison_fixup)
+                .expect("poison fixup");
+            ctx.gemm_q_dense(
+                &stream,
+                GemmQDenseCall {
+                    ty,
+                    k,
+                    n,
+                    m,
+                    ld,
+                    col_off,
+                    w: w_buf.range(0, w_host.len()).expect("w"),
+                    y: y_buf.range(0, y_need).expect("y"),
+                    dst: dst_buf.range(0, dst_total).expect("dst"),
+                    fixup: fixup.range(0, fixup_bytes).expect("fixup"),
+                    y_scale: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("k=1152 dense {ty:?} m={m}: {e:?}"));
+            stream.synchronize().expect("sync");
+
+            let dst_bytes = testkit::read_bytes(&ctx, &dst_buf, dst_total + CANARY);
+            assert!(
+                dst_bytes[dst_total..].iter().all(|&b| b == POISON),
+                "k=1152 dense {ty:?} m={m}: dst canary corrupted"
+            );
+            let dst_f32 = testkit::floats(&dst_bytes[..dst_total]);
+            let mut got = Vec::with_capacity(m * n);
+            for j in 0..m {
+                for i in 0..ld {
+                    let v = dst_f32[j * ld + i];
+                    if (col_off..col_off + n).contains(&i) {
+                        assert!(v.is_finite(), "k=1152 dense {ty:?}: non-finite");
+                        got.push(f64::from(v));
+                    } else {
+                        assert_eq!(v.to_bits(), 0xffff_ffff);
+                    }
+                }
+            }
+            let want = reference_fp64(ty, &w_host, &x, row_stride, n, k, m, None);
+            let err = energy_nmse(&got, &want);
+            assert!(
+                err < 5e-4,
+                "k=1152 dense {ty:?} m={m}: NMSE {err:.3e} >= 5e-4"
+            );
+        }
+    }
+
+    // Grouped mmid at k = 1152 (x_div = 1, covering BN=16/64/128).
+    let shape = GemmQIdsShape {
+        n_experts: 8,
+        m: 133,
+        top_k: 4,
+    };
+    let tc = shape.total_cols();
+    let (n, row_stride, ld, col_off) = (133usize, 1168usize, 142usize, 5usize);
+    let raw_ids = make_skewed_router_ids(shape, 0x5300_0001);
+    let (guarded_ids, _, _, _, _) = host_guard_and_sort(shape, &raw_ids);
+    let ids_buf = testkit::upload_bytes(&ctx, &le_i32(&raw_ids));
+    let ids_g_buf = testkit::upload_filled(&ctx, 0xA5, tc * 4);
+    let ids_src1_buf = testkit::upload_filled(&ctx, 0xA5, tc * 4);
+    let ids_dst_buf = testkit::upload_filled(&ctx, 0xA5, tc * 4);
+    let bounds_buf = testkit::upload_filled(&ctx, 0xA5, (shape.n_experts + 1) * 4);
+    let built = ctx
+        .gemm_q_build_ids(
+            &stream,
+            GemmQBuildIdsCall {
+                shape,
+                ids: ids_buf.range(0, tc * 4).expect("ids"),
+                ids_g: ids_g_buf.range(0, tc * 4).expect("ids_g"),
+                ids_src1: ids_src1_buf.range(0, tc * 4).expect("ids_src1"),
+                ids_dst: ids_dst_buf.range(0, tc * 4).expect("ids_dst"),
+                expert_bounds: bounds_buf
+                    .range(0, (shape.n_experts + 1) * 4)
+                    .expect("bounds"),
+                status: None,
+            },
+        )
+        .expect("k=1152 build_ids");
+    let x = make_activations(tc, k, row_stride, 0x5400_0001);
+    let x_buf = testkit::upload_f32(&ctx, &x);
+    let y_need = gemm_q_grouped_act_bytes(k, tc).expect("k=1152 grouped act");
+    let y_buf = testkit::upload_filled(&ctx, POISON, y_need + CANARY);
+    ctx.gemm_q_quantize_gather(
+        &stream,
+        &built,
+        GemmQQuantizeGatherCall {
+            k,
+            row_stride,
+            x_div: 1,
+            src_rows: tc,
+            x: x_buf.range(0, x_buf.bytes()).expect("x"),
+            y: y_buf.range(0, y_need).expect("y"),
+        },
+    )
+    .expect("k=1152 quantize_gather");
+
+    for ty in [GemmQType::Iq4Nl, GemmQType::Q20] {
+        let one_e = ty.weight_bytes(n, k).expect("one expert");
+        let expert_stride = one_e.next_multiple_of(16) + 32;
+        let mut w_stack = vec![0u8; (shape.n_experts - 1) * expert_stride + one_e];
+        for e in 0..shape.n_experts {
+            let w_e = make_weights(ty, n, k, 0x5500_0001 + e as u64 * 19 + ty.ggml() as u64);
+            let off = e * expert_stride;
+            w_stack[off..off + one_e].copy_from_slice(&w_e);
+        }
+        let w_buf = testkit::upload_bytes(&ctx, &w_stack);
+        let dst_total = tc * ld * 4;
+        let dst_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+        ctx.gemm_q_mmid(
+            &stream,
+            &built,
+            GemmQMmidCall {
+                ty,
+                k,
+                n,
+                expert_stride,
+                ld,
+                col_off,
+                w: w_buf.range(0, w_stack.len()).expect("w"),
+                y: y_buf.range(0, y_need).expect("y"),
+                dst: dst_buf.range(0, dst_total).expect("dst"),
+                y_scale: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("k=1152 mmid {ty:?}: {e:?}"));
+        stream.synchronize().expect("sync");
+
+        let dst_bytes = testkit::read_bytes(&ctx, &dst_buf, dst_total + CANARY);
+        assert!(dst_bytes[dst_total..].iter().all(|&b| b == POISON));
+        let dst_f32 = testkit::floats(&dst_bytes[..dst_total]);
+        let mut got = Vec::with_capacity(tc * n);
+        for slot in 0..tc {
+            for i in 0..ld {
+                let v = dst_f32[slot * ld + i];
+                if (col_off..col_off + n).contains(&i) {
+                    assert!(v.is_finite());
+                    got.push(f64::from(v));
+                } else {
+                    assert_eq!(v.to_bits(), 0xffff_ffff);
+                }
+            }
+        }
+        let want = reference_mmid_fp64(
+            ty,
+            &w_stack,
+            expert_stride,
+            &x,
+            row_stride,
+            1,
+            &guarded_ids,
+            n,
+            k,
+            shape.n_experts,
+            None,
+        );
+        let err = energy_nmse(&got, &want);
+        assert!(err < 5e-4, "k=1152 mmid {ty:?}: NMSE {err:.3e} >= 5e-4");
     }
 }

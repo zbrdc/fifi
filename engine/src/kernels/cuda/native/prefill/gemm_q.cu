@@ -15,6 +15,7 @@
 
 namespace {
 
+constexpr int kKActGrid = 128;
 constexpr int kKGrid = 256;
 constexpr int kKMax = 32768;
 constexpr int kColsMax = 4096;
@@ -24,23 +25,28 @@ constexpr long long kGridLimit = 1LL << 30;
 struct WeightSpec {
     int block_values;
     int block_bytes;
+    int k_grid;
     size_t table_bytes;
 };
 
 WeightSpec weight_spec(int type) {
     switch (type) {
-    case INFERENCE_CUDA_TYPE_Q5_0:  return {32, 22, 0u};
-    case INFERENCE_CUDA_TYPE_Q8_0:  return {32, 34, 0u};
-    case INFERENCE_CUDA_TYPE_Q4_K:  return {256, 144, 0u};
-    case INFERENCE_CUDA_TYPE_Q6_K:  return {256, 210, 0u};
-    case INFERENCE_CUDA_TYPE_NVFP4: return {64, 36, 0u};
-    case gguf::kIq2Xxs:             return {256, gguf::Iq2Xxs::kBlockBytes, 4u * gguf::Iq2Xxs::kHostTabWords};
-    case gguf::kIq2Xs:              return {256, gguf::Iq2Xs::kBlockBytes, 4u * gguf::Iq2Xs::kHostTabWords};
-    case gguf::kIq3Xxs:             return {256, gguf::Iq3Xxs::kBlockBytes, 4u * gguf::Iq3Xxs::kHostTabWords};
-    case gguf::kIq3S:               return {256, gguf::Iq3S::kBlockBytes, 4u * gguf::Iq3S::kHostTabWords};
-    case gguf::kIq2S:               return {256, gguf::Iq2S::kBlockBytes, 4u * gguf::Iq2S::kHostTabWords};
-    case gguf::kIq4Xs:              return {256, gguf::Iq4Xs::kBlockBytes, 4u * gguf::Iq4Xs::kHostTabWords};
-    default:                        return {0, 0, 0u};
+    case INFERENCE_CUDA_TYPE_Q5_0:  return {32, 22, kKGrid, 0u};
+    case INFERENCE_CUDA_TYPE_Q8_0:  return {32, 34, kKGrid, 0u};
+    case INFERENCE_CUDA_TYPE_Q4_K:  return {256, 144, kKGrid, 0u};
+    case INFERENCE_CUDA_TYPE_Q6_K:  return {256, 210, kKGrid, 0u};
+    case INFERENCE_CUDA_TYPE_NVFP4: return {64, 36, kKGrid, 0u};
+    case gguf::kIq2Xxs:             return {256, gguf::Iq2Xxs::kBlockBytes, kKGrid, 4u * gguf::Iq2Xxs::kHostTabWords};
+    case gguf::kIq2Xs:              return {256, gguf::Iq2Xs::kBlockBytes, kKGrid, 4u * gguf::Iq2Xs::kHostTabWords};
+    case gguf::kIq3Xxs:             return {256, gguf::Iq3Xxs::kBlockBytes, kKGrid, 4u * gguf::Iq3Xxs::kHostTabWords};
+    case gguf::kIq1S:               return {256, gguf::Iq1S::kBlockBytes, kKGrid, 4u * gguf::Iq1S::kHostTabWords};
+    case gguf::kIq4Nl:              return {32, gguf::Iq4Nl::kBlockBytes, kKActGrid, 4u * gguf::Iq4Nl::kHostTabWords};
+    case gguf::kIq3S:               return {256, gguf::Iq3S::kBlockBytes, kKGrid, 4u * gguf::Iq3S::kHostTabWords};
+    case gguf::kIq2S:               return {256, gguf::Iq2S::kBlockBytes, kKGrid, 4u * gguf::Iq2S::kHostTabWords};
+    case gguf::kIq4Xs:              return {256, gguf::Iq4Xs::kBlockBytes, kKGrid, 4u * gguf::Iq4Xs::kHostTabWords};
+    case gguf::kIq1M:               return {256, gguf::Iq1M::kBlockBytes, kKGrid, 4u * gguf::Iq1M::kHostTabWords};
+    case gguf::kQ2_0:               return {64, gguf::Q2_0::kBlockBytes, kKActGrid, 4u * gguf::Q2_0::kHostTabWords};
+    default:                        return {0, 0, 0, 0u};
     }
 }
 
@@ -69,7 +75,7 @@ bool valid_quantize(const inference_cuda_gemm_q_quantize_args *a) {
     if (a == nullptr || a->x == nullptr || a->y == nullptr || a->pad_ != 0) {
         return false;
     }
-    if (a->k < kKGrid || a->k > kKMax || (a->k % kKGrid) != 0) {
+    if (a->k < kKActGrid || a->k > kKMax || (a->k % kKActGrid) != 0) {
         return false;
     }
     if (a->row_stride < a->k || (a->row_stride % 4) != 0 || a->row_stride > kRowStrideMax) {
@@ -95,7 +101,7 @@ bool valid_dense(const inference_cuda_gemm_q_dense_args *a, WeightSpec spec) {
     if (spec.block_values == 0) {
         return false;
     }
-    if (a->k < kKGrid || a->k > kKMax || (a->k % kKGrid) != 0) {
+    if (a->k < spec.k_grid || a->k > kKMax || (a->k % spec.k_grid) != 0) {
         return false;
     }
     if (a->n < 1 || a->m < 1 || a->m > kColsMax) {
@@ -107,7 +113,7 @@ bool valid_dense(const inference_cuda_gemm_q_dense_args *a, WeightSpec spec) {
     if (static_cast<long long>(a->m - 1) * a->ld + a->col_off + a->n > INT_MAX) {
         return false;
     }
-    const long long grid = ceil_div(a->n, 64) * ceil_div(a->m, 16) * (a->k / kKGrid);
+    const long long grid = ceil_div(a->n, 64) * ceil_div(a->m, 16) * (a->k / spec.k_grid);
     if (grid >= kGridLimit) {
         return false;
     }
@@ -179,7 +185,7 @@ cudaError_t query_device_info(DeviceInfo *out) {
 }  // namespace
 
 extern "C" size_t inference_cuda_gemm_q_act_bytes(int k, int m) {
-    if (k < kKGrid || k > kKMax || (k % kKGrid) != 0 || m < 1 || m > kColsMax) {
+    if (k < kKActGrid || k > kKMax || (k % kKActGrid) != 0 || m < 1 || m > kColsMax) {
         return 0u;
     }
     return act_bytes_unchecked(k, m);
@@ -223,7 +229,7 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
                                            void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        const WeightSpec spec = (args != nullptr) ? weight_spec(args->type) : WeightSpec{0, 0, 0u};
+        const WeightSpec spec = (args != nullptr) ? weight_spec(args->type) : WeightSpec{0, 0, 0, 0u};
         if (!valid_dense(args, spec)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
@@ -259,10 +265,16 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
             case gguf::kIq2Xxs:
             case gguf::kIq2Xs:
             case gguf::kIq3Xxs:
+            case gguf::kIq1S:
             case gguf::kIq3S:
             case gguf::kIq2S:
             case gguf::kIq4Xs:
-                required = gemm_q_ampere::cb_required_fixup_bytes(args->n, args->k, args->m, dev.nsm);
+            case gguf::kIq1M:
+                required = gemm_q_ampere::cb_required_fixup_bytes(args->n, args->k, args->m, dev.nsm, false);
+                break;
+            case gguf::kIq4Nl:
+            case gguf::kQ2_0:
+                required = gemm_q_ampere::cb_required_fixup_bytes(args->n, args->k, args->m, dev.nsm, true);
                 break;
             default:
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -339,6 +351,30 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
                 break;
             case gguf::kIq4Xs:
                 err = gemm_q_ampere::launch_codebook_dense<gguf::Iq4Xs>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    args->table, args->table_bytes, args->n, args->k, args->m, args->ld,
+                    dev.nsm, dev.device, s);
+                break;
+            case gguf::kIq4Nl:
+                err = gemm_q_ampere::launch_codebook_dense<gguf::Iq4Nl>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    args->table, args->table_bytes, args->n, args->k, args->m, args->ld,
+                    dev.nsm, dev.device, s);
+                break;
+            case gguf::kQ2_0:
+                err = gemm_q_ampere::launch_codebook_dense<gguf::Q2_0>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    args->table, args->table_bytes, args->n, args->k, args->m, args->ld,
+                    dev.nsm, dev.device, s);
+                break;
+            case gguf::kIq1S:
+                err = gemm_q_ampere::launch_codebook_dense<gguf::Iq1S>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    args->table, args->table_bytes, args->n, args->k, args->m, args->ld,
+                    dev.nsm, dev.device, s);
+                break;
+            case gguf::kIq1M:
+                err = gemm_q_ampere::launch_codebook_dense<gguf::Iq1M>(
                     args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
                     args->table, args->table_bytes, args->n, args->k, args->m, args->ld,
                     dev.nsm, dev.device, s);

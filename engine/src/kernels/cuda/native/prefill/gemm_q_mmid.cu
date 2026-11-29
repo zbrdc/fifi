@@ -16,6 +16,7 @@
 
 namespace {
 
+constexpr int kKActGrid = 128;
 constexpr int kKGrid = 256;
 constexpr int kKMax = 32768;
 constexpr int kColsMax = INFERENCE_CUDA_GEMM_Q_MAX_TOKENS * INFERENCE_CUDA_GEMM_Q_MAX_TOP_K;
@@ -26,23 +27,28 @@ constexpr long long kGridLimit = 1LL << 30;
 struct WeightSpec {
     int block_values;
     int block_bytes;
+    int k_grid;
     size_t table_bytes;
 };
 
 WeightSpec weight_spec(int type) {
     switch (type) {
-    case INFERENCE_CUDA_TYPE_Q5_0:  return {32, 22, 0u};
-    case INFERENCE_CUDA_TYPE_Q8_0:  return {32, 34, 0u};
-    case INFERENCE_CUDA_TYPE_Q4_K:  return {256, 144, 0u};
-    case INFERENCE_CUDA_TYPE_Q6_K:  return {256, 210, 0u};
-    case INFERENCE_CUDA_TYPE_NVFP4: return {64, 36, 0u};
-    case gguf::kIq2Xxs:             return {256, gguf::Iq2Xxs::kBlockBytes, 4u * gguf::Iq2Xxs::kHostTabWords};
-    case gguf::kIq2Xs:              return {256, gguf::Iq2Xs::kBlockBytes, 4u * gguf::Iq2Xs::kHostTabWords};
-    case gguf::kIq3Xxs:             return {256, gguf::Iq3Xxs::kBlockBytes, 4u * gguf::Iq3Xxs::kHostTabWords};
-    case gguf::kIq3S:               return {256, gguf::Iq3S::kBlockBytes, 4u * gguf::Iq3S::kHostTabWords};
-    case gguf::kIq2S:               return {256, gguf::Iq2S::kBlockBytes, 4u * gguf::Iq2S::kHostTabWords};
-    case gguf::kIq4Xs:              return {256, gguf::Iq4Xs::kBlockBytes, 4u * gguf::Iq4Xs::kHostTabWords};
-    default:                        return {0, 0, 0u};
+    case INFERENCE_CUDA_TYPE_Q5_0:  return {32, 22, kKGrid, 0u};
+    case INFERENCE_CUDA_TYPE_Q8_0:  return {32, 34, kKGrid, 0u};
+    case INFERENCE_CUDA_TYPE_Q4_K:  return {256, 144, kKGrid, 0u};
+    case INFERENCE_CUDA_TYPE_Q6_K:  return {256, 210, kKGrid, 0u};
+    case INFERENCE_CUDA_TYPE_NVFP4: return {64, 36, kKGrid, 0u};
+    case gguf::kIq2Xxs:             return {256, gguf::Iq2Xxs::kBlockBytes, kKGrid, 4u * gguf::Iq2Xxs::kHostTabWords};
+    case gguf::kIq2Xs:              return {256, gguf::Iq2Xs::kBlockBytes, kKGrid, 4u * gguf::Iq2Xs::kHostTabWords};
+    case gguf::kIq3Xxs:             return {256, gguf::Iq3Xxs::kBlockBytes, kKGrid, 4u * gguf::Iq3Xxs::kHostTabWords};
+    case gguf::kIq1S:               return {256, gguf::Iq1S::kBlockBytes, kKGrid, 4u * gguf::Iq1S::kHostTabWords};
+    case gguf::kIq4Nl:              return {32, gguf::Iq4Nl::kBlockBytes, kKActGrid, 4u * gguf::Iq4Nl::kHostTabWords};
+    case gguf::kIq3S:               return {256, gguf::Iq3S::kBlockBytes, kKGrid, 4u * gguf::Iq3S::kHostTabWords};
+    case gguf::kIq2S:               return {256, gguf::Iq2S::kBlockBytes, kKGrid, 4u * gguf::Iq2S::kHostTabWords};
+    case gguf::kIq4Xs:              return {256, gguf::Iq4Xs::kBlockBytes, kKGrid, 4u * gguf::Iq4Xs::kHostTabWords};
+    case gguf::kIq1M:               return {256, gguf::Iq1M::kBlockBytes, kKGrid, 4u * gguf::Iq1M::kHostTabWords};
+    case gguf::kQ2_0:               return {64, gguf::Q2_0::kBlockBytes, kKActGrid, 4u * gguf::Q2_0::kHostTabWords};
+    default:                        return {0, 0, 0, 0u};
     }
 }
 
@@ -230,7 +236,7 @@ bool valid_quantize_gather(const inference_cuda_gemm_q_quantize_gather_args *a) 
     if (a == nullptr || a->pad_ != 0 || a->x == nullptr || a->ids_dst == nullptr || a->y == nullptr) {
         return false;
     }
-    if (a->k < kKGrid || a->k > kKMax || (a->k % kKGrid) != 0) {
+    if (a->k < kKActGrid || a->k > kKMax || (a->k % kKActGrid) != 0) {
         return false;
     }
     if (a->row_stride < a->k || (a->row_stride % 4) != 0 || a->row_stride > kRowStrideMax) {
@@ -266,7 +272,7 @@ bool valid_mmid(const inference_cuda_gemm_q_mmid_args *a, WeightSpec spec) {
     if (spec.block_values == 0) {
         return false;
     }
-    if (a->k < kKGrid || a->k > kKMax || (a->k % kKGrid) != 0) {
+    if (a->k < spec.k_grid || a->k > kKMax || (a->k % spec.k_grid) != 0) {
         return false;
     }
     if (a->n < 1 || a->n_experts < 1 || a->n_experts > INFERENCE_CUDA_GEMM_Q_MAX_EXPERTS) {
@@ -357,7 +363,7 @@ cudaError_t query_device_info(DeviceInfo *out) {
 }  // namespace
 
 extern "C" size_t inference_cuda_gemm_q_grouped_act_bytes(int k, int total_cols) {
-    if (k < kKGrid || k > kKMax || (k % kKGrid) != 0 || total_cols < 1 || total_cols > kColsMax) {
+    if (k < kKActGrid || k > kKMax || (k % kKActGrid) != 0 || total_cols < 1 || total_cols > kColsMax) {
         return 0u;
     }
     return grouped_act_bytes_unchecked(k, total_cols);
@@ -431,7 +437,7 @@ extern "C" int inference_cuda_gemm_q_mmid(const inference_cuda_gemm_q_mmid_args 
                                           void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        const WeightSpec spec = (args != nullptr) ? weight_spec(args->type) : WeightSpec{0, 0, 0u};
+        const WeightSpec spec = (args != nullptr) ? weight_spec(args->type) : WeightSpec{0, 0, 0, 0u};
         if (!valid_mmid(args, spec)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
@@ -513,6 +519,30 @@ extern "C" int inference_cuda_gemm_q_mmid(const inference_cuda_gemm_q_mmid_args 
                 break;
             case gguf::kIq4Xs:
                 err = gemm_q_ampere::launch_codebook_mmid<gguf::Iq4Xs>(
+                    args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
+                    args->table, args->table_bytes, args->expert_stride, args->n, args->k,
+                    args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
+                break;
+            case gguf::kIq4Nl:
+                err = gemm_q_ampere::launch_codebook_mmid<gguf::Iq4Nl>(
+                    args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
+                    args->table, args->table_bytes, args->expert_stride, args->n, args->k,
+                    args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
+                break;
+            case gguf::kQ2_0:
+                err = gemm_q_ampere::launch_codebook_mmid<gguf::Q2_0>(
+                    args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
+                    args->table, args->table_bytes, args->expert_stride, args->n, args->k,
+                    args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
+                break;
+            case gguf::kIq1S:
+                err = gemm_q_ampere::launch_codebook_mmid<gguf::Iq1S>(
+                    args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
+                    args->table, args->table_bytes, args->expert_stride, args->n, args->k,
+                    args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
+                break;
+            case gguf::kIq1M:
+                err = gemm_q_ampere::launch_codebook_mmid<gguf::Iq1M>(
                     args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
                     args->table, args->table_bytes, args->expert_stride, args->n, args->k,
                     args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);

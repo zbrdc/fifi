@@ -375,10 +375,18 @@ fn table_for(ty: GemmQType) -> (*const c_void, usize) {
         GemmQType::Iq2Xxs => matvec_gguf::table_of(QuantType::Iq2Xxs),
         GemmQType::Iq2Xs => matvec_gguf::table_of(QuantType::Iq2Xs),
         GemmQType::Iq3Xxs => matvec_gguf::table_of(QuantType::Iq3Xxs),
+        GemmQType::Iq1S => matvec_gguf::table_of(QuantType::Iq1S),
+        GemmQType::Iq4Nl => matvec_gguf::table_of(QuantType::Iq4Nl),
         GemmQType::Iq3S => matvec_gguf::table_of(QuantType::Iq3S),
         GemmQType::Iq2S => matvec_gguf::table_of(QuantType::Iq2S),
         GemmQType::Iq4Xs => matvec_gguf::table_of(QuantType::Iq4Xs),
-        GemmQType::Q50 | GemmQType::Q80 | GemmQType::Q4K | GemmQType::Q6K | GemmQType::Nvfp4 => &[],
+        GemmQType::Iq1M => matvec_gguf::table_of(QuantType::Iq1M),
+        GemmQType::Q50
+        | GemmQType::Q80
+        | GemmQType::Q4K
+        | GemmQType::Q6K
+        | GemmQType::Nvfp4
+        | GemmQType::Q20 => &[],
     };
     if slice.is_empty() {
         (std::ptr::null(), 0)
