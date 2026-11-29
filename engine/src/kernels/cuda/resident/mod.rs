@@ -101,6 +101,7 @@ pub(crate) mod hyper;
 pub(crate) mod inkling_controller;
 pub(crate) mod kv8_append;
 pub(crate) mod kv_f16_append;
+pub(crate) mod logit_mask;
 pub(crate) mod matmul_expert;
 pub(crate) mod matvec_dq;
 pub(crate) mod matvec_expert;

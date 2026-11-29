@@ -14,12 +14,14 @@ use crate::family::mem::DEVICE;
 use crate::family::sampler::Sampler;
 use crate::kernels::cuda::resident::block_ops::BlockOp;
 use crate::kernels::cuda::resident::embed::{EmbedTable, check_host_ids};
+use crate::kernels::cuda::resident::logit_mask::{LogitMaskCall, plan_geometry};
 use crate::kernels::cuda::resident::shortlist::{self, ShortlistCall, ShortlistMassCall};
 use crate::kernels::cuda::resident::step_params::{
     ARGMAX_PART_BYTES, ArgmaxCall, OFFSET_STATUS, OFFSET_TOKEN_ID, RESULT_PAIR_BYTES, ResultPair,
     STEP_PARAMS_BYTES,
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+use crate::tokenizer::lazy_grammar::LogitBitmask;
 use crate::weights::GgufWeights;
 
 /// The tensor `name` of `file` as an embedding table of `rows` by `k` on the device, when a
@@ -372,6 +374,62 @@ pub(crate) fn sample_shortlist(
     sampler.sample_shortlist(&candidates, sampler_vocab)
 }
 
+/// Serializes packed `u32` logit-mask words as little-endian bytes for device upload.
+#[allow(
+    dead_code,
+    reason = "staged for CUDA step families adopting on-device grammar masking"
+)]
+pub(crate) fn bitmask_word_bytes(words: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(std::mem::size_of_val(words));
+    for &word in words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
+/// Uploads `bitmask` into `mask_buf` on `stream` and queues the in-place GPU logit masking
+/// kernel over the first `vocab` f32 values of `logits` before on-device `argmax` or `shortlist`.
+#[allow(
+    dead_code,
+    reason = "staged for CUDA step families adopting on-device grammar masking"
+)]
+pub(crate) fn apply_logit_bitmask(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: &DeviceBuffer,
+    mask_buf: &DeviceBuffer,
+    bitmask: &LogitBitmask,
+    vocab: usize,
+) -> Result<(), EngError> {
+    let geom = plan_geometry(1, vocab)?;
+    if bitmask.vocab < vocab || bitmask.as_words().len() < geom.mask_words {
+        return Err(EngError::BadRequest(format!(
+            "logit bitmask covers {} tokens ({} words), but vocab {vocab} needs {} words",
+            bitmask.vocab,
+            bitmask.as_words().len(),
+            geom.mask_words
+        )));
+    }
+    if std::ptr::eq(logits, mask_buf) {
+        return Err(EngError::BadRequest(
+            "logit mask logits and bitmask buffers must be distinct".to_owned(),
+        ));
+    }
+    let logits_range = logits.range(0, geom.logits_bytes)?;
+    let mask_range = mask_buf.range(0, geom.mask_bytes)?;
+    let bytes = bitmask_word_bytes(&bitmask.as_words()[..geom.mask_words]);
+    mask_buf.write_at(stream, 0, &bytes)?;
+    ctx.logit_mask(
+        stream,
+        LogitMaskCall {
+            logits: logits_range,
+            bitmask: mask_range,
+            rows: 1,
+            vocab,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,5 +493,67 @@ mod tests {
         }
         assert_eq!(decode_shortlist(&ok, 2).unwrap(), entries[..2]);
         assert_eq!(decode_shortlist(&ok, 3).unwrap(), entries);
+    }
+
+    #[test]
+    fn bitmask_word_bytes_encodes_little_endian_words() {
+        assert!(bitmask_word_bytes(&[]).is_empty());
+        assert_eq!(
+            bitmask_word_bytes(&[0x0102_0304, 0xaabb_ccdd]),
+            vec![0x04, 0x03, 0x02, 0x01, 0xdd, 0xcc, 0xbb, 0xaa]
+        );
+        let mut mask = LogitBitmask::empty(35);
+        mask.set(0, true);
+        mask.set(31, true);
+        mask.set(33, true);
+        assert_eq!(
+            bitmask_word_bytes(mask.as_words()),
+            vec![0x01, 0x00, 0x00, 0x80, 0x02, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn apply_logit_bitmask_matches_host_reference_and_rejects_bad_args() {
+        if !crate::kernels::cuda::device_present(
+            "apply_logit_bitmask_matches_host_reference_and_rejects_bad_args",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let vocab = 37usize;
+        let mask_words = LogitBitmask::word_count(vocab);
+        let initial: Vec<f32> = (0..vocab).map(|i| (i as f32) * 0.25 - 4.0).collect();
+        let logits_buf = ctx.upload(&f32_bytes(&initial)).expect("upload logits");
+        let mask_buf = ctx.allocate(mask_words * 4).expect("alloc mask");
+
+        let mut bitmask = LogitBitmask::empty(vocab);
+        for tok in [0u32, 5, 31, 32, 36] {
+            bitmask.set(tok, true);
+        }
+
+        // Reject vocab == 0, undersized bitmask, and aliased buffers before touching logits.
+        assert!(matches!(
+            apply_logit_bitmask(&ctx, &stream, &logits_buf, &mask_buf, &bitmask, 0),
+            Err(EngError::BadRequest(_))
+        ));
+        let short_mask = LogitBitmask::all_allowed(vocab - 1);
+        assert!(matches!(
+            apply_logit_bitmask(&ctx, &stream, &logits_buf, &mask_buf, &short_mask, vocab),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            apply_logit_bitmask(&ctx, &stream, &logits_buf, &logits_buf, &bitmask, vocab),
+            Err(EngError::BadRequest(_))
+        ));
+
+        apply_logit_bitmask(&ctx, &stream, &logits_buf, &mask_buf, &bitmask, vocab)
+            .expect("apply_logit_bitmask");
+        let got = read_logits_row(&stream, &logits_buf, vocab).expect("read logits");
+        let mut expected = initial;
+        bitmask.apply_to_logits(&mut expected);
+        for (idx, (&a, &b)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "idx={idx}: got {a:?} vs {b:?}");
+        }
     }
 }
