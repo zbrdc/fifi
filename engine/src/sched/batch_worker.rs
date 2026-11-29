@@ -842,17 +842,19 @@ fn work_loop<E: ExecutorOps>(
                 drop(reserve);
                 continue;
             }
-            // Bind jobs that were queued prior to a live SLO config generation bump.
-            shared.slo.refresh_reserve_if_stale(
+            // Bind dequeued job to the worker's live reservation set (upgrading
+            // any retained queued entry or refreshing stale pre-reload reserves).
+            shared.slo.bind_dequeued_reserve(
                 &mut reserve,
                 job.prompt.len(),
                 job.generation.remaining_tokens(),
             );
-            if let Some(reject) =
-                shared
-                    .slo
-                    .check_queue_deadline(job.arrived_at, job.prompt.len(), reserve.job_id())
-            {
+            if let Some(reject) = shared.slo.check_queue_deadline(
+                job.arrived_at,
+                job.prompt.len(),
+                reserve.job_id(),
+                fresh,
+            ) {
                 if !fresh {
                     unregister(shared, &job);
                 }
@@ -966,22 +968,23 @@ fn work_loop<E: ExecutorOps>(
         };
         // Opt-in static or adaptive prefill chunk cap while decode streams are active
         // bounds inter-token latency spikes without penalizing uncontended/solo TTFT.
-        let (max_slot_remaining, earliest_cold) = if prompt_slots > 0 {
-            let mut max_rem = 0usize;
-            let mut earliest: Option<(Instant, usize)> = None;
-            for slot in &slots {
-                if !slot.ready {
-                    let rem = slot.job.prompt.len().saturating_sub(slot.cursor);
-                    max_rem = max_rem.max(rem);
-                    if earliest.is_none_or(|(t, _)| slot.job.arrived_at < t) {
-                        earliest = Some((slot.job.arrived_at, rem));
+        let (max_slot_remaining, earliest_cold) =
+            if prompt_slots > 0 && shared.slo.adaptive_enabled() {
+                let mut max_rem = 0usize;
+                let mut earliest: Option<(Instant, usize)> = None;
+                for slot in &slots {
+                    if !slot.ready {
+                        let rem = slot.job.prompt.len().saturating_sub(slot.cursor);
+                        max_rem = max_rem.max(rem);
+                        if earliest.is_none_or(|(t, _)| slot.job.arrived_at < t) {
+                            earliest = Some((slot.job.arrived_at, rem));
+                        }
                     }
                 }
-            }
-            (max_rem, earliest)
-        } else {
-            (0, None)
-        };
+                (max_rem, earliest)
+            } else {
+                (0, None)
+            };
         let chunk_cap =
             shared
                 .slo
@@ -1014,13 +1017,21 @@ fn work_loop<E: ExecutorOps>(
             prompt_rows = prompt_rows.min(cap.max(1));
         }
         // Pieces are whole: the tick's budget only counts how many each cold slot is dealt, and
-        // the slots that get none this tick take the next turn.
+        // the slots that get none this tick take the next turn. When a decode-protecting chunk
+        // cap is active, focus the limited tick budget on the oldest cold slot (FIFO) so cold
+        // prompts finish one-by-one instead of round-robin convoying every cold request's TTFT.
         let piece = executor
             .prefill_piece()
             .unwrap_or(active_chunk)
             .min(active_chunk);
+        let fifo_cold = decode_rows > 0 && chunk_cap.is_some();
         let grants = if prompt_slots == 0 {
             Vec::new()
+        } else if fifo_cold {
+            let total = (prompt_rows / piece.max(1)).max(1);
+            let mut g = vec![0usize; prompt_slots];
+            g[0] = total;
+            g
         } else {
             piece_grants(
                 prompt_slots,
@@ -1031,7 +1042,7 @@ fn work_loop<E: ExecutorOps>(
             )
         };
         let mut cold = 0;
-        if prompt_slots > 0 {
+        if prompt_slots > 0 && !fifo_cold {
             turn = turn.wrapping_add(1);
         }
         let mut index = 0;
@@ -1044,6 +1055,10 @@ fn work_loop<E: ExecutorOps>(
                 let pieces = grants[cold];
                 cold += 1;
                 if remove_cancelled(&mut slots, index, shared, &mut pool) {
+                    continue;
+                }
+                if pieces == 0 {
+                    index += 1;
                     continue;
                 }
                 let cursor = slots[index].cursor;

@@ -19,7 +19,7 @@
 //! prefill (`decode_rows == 0`), and relaxes the chunk size whenever tightening would
 //! violate an admitted cold slot's TTFT deadline.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -226,6 +226,12 @@ impl SloConfig {
                 "slo.itl_target_ms must be finite and >= {MIN_ITL_TARGET_MS}, got {ms}"
             ));
         }
+        if self.mode == SloMode::Off && self.adaptive_chunk {
+            return Err(
+                "slo.adaptive_chunk requires slo.mode='observe' or 'enforce' (cannot combine with 'off')"
+                    .to_string(),
+            );
+        }
         if self.mode == SloMode::Enforce && self.ttft_slo_ms.is_none() && self.tpot_slo_ms.is_none()
         {
             return Err(
@@ -346,10 +352,15 @@ pub struct SloSnapshot {
 #[derive(Clone, Debug)]
 struct TrackedJob {
     id: u64,
+    generation: u64,
     remaining_prefill: usize,
     remaining_decode: usize,
     min_remaining_decode: usize,
     decoding: bool,
+    /// True while queued in the submission channel prior to worker dequeue.
+    /// Retained across live config snapshots so queued-in-channel jobs are
+    /// never dropped when active slots saturate `max_seqs`.
+    queued: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -618,18 +629,22 @@ impl SloState {
         remaining_decode: usize,
         min_remaining_decode: usize,
         decoding: bool,
+        queued: bool,
     ) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
+        let generation = self.config_gen;
         self.pending_prefill_tokens = self
             .pending_prefill_tokens
             .saturating_add(remaining_prefill);
         self.entries.push(TrackedJob {
             id,
+            generation,
             remaining_prefill,
             remaining_decode,
             min_remaining_decode,
             decoding,
+            queued,
         });
         id
     }
@@ -642,13 +657,10 @@ impl SloState {
 /// short-lived O(N) (`N <= max_seqs + QUEUE_CAPACITY`) CPU-only arithmetic when
 /// active, never touching or synchronizing the GPU.
 pub(crate) struct SloTracker {
-    mode: AtomicU8,
     tracking_enabled: AtomicBool,
-    enforcing_enabled: AtomicBool,
     adaptive_enabled: AtomicBool,
     pending_reconcile: AtomicBool,
     prefill_chunk_cap: AtomicUsize,
-    config_gen: AtomicU64,
     inner: Arc<Mutex<SloState>>,
 }
 
@@ -661,13 +673,10 @@ impl Default for SloTracker {
 impl SloTracker {
     pub(crate) fn new(config: SloConfig) -> Self {
         Self {
-            mode: AtomicU8::new(config.mode.as_u8()),
             tracking_enabled: AtomicBool::new(config.tracking_enabled()),
-            enforcing_enabled: AtomicBool::new(config.admission_enabled()),
             adaptive_enabled: AtomicBool::new(config.adaptive_chunk),
             pending_reconcile: AtomicBool::new(false),
             prefill_chunk_cap: AtomicUsize::new(config.prefill_chunk_cap.unwrap_or(0)),
-            config_gen: AtomicU64::new(1),
             inner: Arc::new(Mutex::new(SloState::new(config))),
         }
     }
@@ -678,13 +687,9 @@ impl SloTracker {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn publish_atomics(&self, config: &SloConfig, generation: u64, has_pending: bool) {
-        self.config_gen.store(generation, Ordering::Release);
-        self.mode.store(config.mode.as_u8(), Ordering::Release);
+    fn publish_atomics(&self, config: &SloConfig, has_pending: bool) {
         self.tracking_enabled
             .store(config.tracking_enabled(), Ordering::Release);
-        self.enforcing_enabled
-            .store(config.admission_enabled(), Ordering::Release);
         self.adaptive_enabled
             .store(config.adaptive_chunk, Ordering::Release);
         self.prefill_chunk_cap
@@ -692,32 +697,35 @@ impl SloTracker {
         self.pending_reconcile.store(has_pending, Ordering::Release);
     }
 
+    /// Lock-free check for whether adaptive prefill chunking is currently enabled.
+    pub(crate) fn adaptive_enabled(&self) -> bool {
+        self.adaptive_enabled.load(Ordering::Acquire)
+    }
+
     /// Configures SLO parameters before startup (or when idle).
     ///
-    /// Bumps the configuration generation so any stale reservations from a prior
-    /// generation become harmless no-ops. When the engine has live jobs, prefer
-    /// [`Self::stage_live_config`] + worker [`Self::apply_pending_config`] so live
-    /// slots are snapshotted consistently before enforcing a new policy.
+    /// Bumps the configuration generation and clears any entries from prior
+    /// generations so stale reservations become harmless no-ops. When the engine
+    /// has live or queued jobs, prefer [`Self::stage_live_config`] + worker
+    /// [`Self::apply_pending_config`] so live slots are snapshotted consistently
+    /// before enforcing a new policy.
     pub(crate) fn configure(&self, config: SloConfig) {
         let mut state = self.lock();
         state.config_gen = state.config_gen.wrapping_add(1).max(1);
         state.config = config;
         state.pending_config = None;
-        if !config.tracking_enabled() {
-            state.entries.clear();
-            state.pending_prefill_tokens = 0;
-        }
+        state.entries.clear();
+        state.pending_prefill_tokens = 0;
         if !config.adaptive_chunk {
             state.adaptive.reset();
         }
-        let generation = state.config_gen;
-        self.publish_atomics(&config, generation, false);
+        self.publish_atomics(&config, false);
     }
 
     /// Stages a live configuration change to be reconciled atomically on the worker's
     /// next tick with a consistent snapshot of all live slots and waiting jobs.
     ///
-    /// When `is_idle` is true (no active/running jobs), applies immediately.
+    /// When `is_idle` is true (no active, running, or queued jobs), applies immediately.
     pub(crate) fn stage_live_config(&self, config: SloConfig, is_idle: bool) {
         if is_idle {
             self.configure(config);
@@ -770,19 +778,25 @@ impl SloTracker {
         state.config_gen = state.config_gen.wrapping_add(1).max(1);
         let generation = state.config_gen;
         state.config = config;
-        state.entries.clear();
-        state.pending_prefill_tokens = 0;
         if !config.adaptive_chunk {
             state.adaptive.reset();
         }
         let mut reserves = Vec::with_capacity(live.len());
         if config.tracking_enabled() {
+            // Preserve queued-in-channel entries (still holding their original
+            // generation-tagged reserves in `mpsc`), placing fresh worker-owned
+            // (`!queued`) live slots first (`0..live.len()`) and retained queued
+            // entries behind them so `.take(cap)` / `.skip(cap)` slot-wait math
+            // always sees active slots ahead of queued jobs.
+            let retained: Vec<TrackedJob> = state.entries.drain(..).filter(|e| e.queued).collect();
+            state.pending_prefill_tokens = 0;
             for snap in live {
                 let id = state.insert_entry(
                     snap.remaining_prefill,
                     snap.remaining_decode,
                     snap.min_remaining_decode,
                     snap.decoding,
+                    false,
                 );
                 reserves.push(PrefillReserve {
                     inner: Some(Arc::clone(&self.inner)),
@@ -791,40 +805,67 @@ impl SloTracker {
                     remaining_prefill: snap.remaining_prefill,
                 });
             }
+            for entry in retained {
+                state.pending_prefill_tokens = state
+                    .pending_prefill_tokens
+                    .saturating_add(entry.remaining_prefill);
+                state.entries.push(entry);
+            }
         } else {
+            state.entries.clear();
+            state.pending_prefill_tokens = 0;
             for _ in live {
                 reserves.push(PrefillReserve::disabled());
             }
         }
-        self.publish_atomics(&config, generation, false);
+        self.publish_atomics(&config, false);
         reserves
     }
 
-    /// Registers a dequeued job whose ingress reservation predates a live config
-    /// generation bump (e.g., queued while `Off`, dequeued after `Observe`/`Enforce`).
-    pub(crate) fn refresh_reserve_if_stale(
+    /// Binds a dequeued job's reservation to the worker's live set (`queued = false`),
+    /// upgrading any retained queued entry to the current generation or registering
+    /// a fresh entry if the job was queued while tracking was off or cleared.
+    pub(crate) fn bind_dequeued_reserve(
         &self,
         reserve: &mut PrefillReserve,
         remaining_prefill: usize,
         max_output_tokens: Option<u32>,
     ) {
         if !self.tracking_enabled.load(Ordering::Acquire) {
-            return;
-        }
-        let cur_gen = self.config_gen.load(Ordering::Acquire);
-        if reserve.is_current(cur_gen) {
+            if reserve.inner.is_some() {
+                *reserve = PrefillReserve::disabled();
+            }
             return;
         }
         let mut state = self.lock();
         if !state.config.tracking_enabled() {
+            drop(state);
+            *reserve = PrefillReserve::disabled();
             return;
         }
         let generation = state.config_gen;
-        if reserve.is_current(generation) {
+        if reserve.inner.is_some()
+            && let Some(entry) = state
+                .entries
+                .iter_mut()
+                .find(|e| e.id == reserve.id && e.generation == reserve.generation)
+        {
+            entry.generation = generation;
+            entry.queued = false;
+            reserve.generation = generation;
+            reserve.remaining_prefill = entry.remaining_prefill;
             return;
         }
         let (est_output, min_remaining_decode) = estimate_output_tokens(max_output_tokens);
-        let id = state.insert_entry(remaining_prefill, est_output, min_remaining_decode, false);
+        let id = state.insert_entry(
+            remaining_prefill,
+            est_output,
+            min_remaining_decode,
+            false,
+            false,
+        );
+        // Disarm any stale inner handle before replacing `*reserve` while `state` is locked.
+        reserve.inner = None;
         *reserve = PrefillReserve {
             inner: Some(Arc::clone(&self.inner)),
             generation,
@@ -896,10 +937,10 @@ impl SloTracker {
 
         match state.adaptive.phase {
             AdaptivePhase::Normal => {
-                if pred_pause_ms > target_ms * ADAPTIVE_ENGAGE_RATIO
-                    && candidate < base_chunk
-                    && state.adaptive.dwell_satisfied(now)
-                {
+                // Engage immediately when predicted unchunked pause exceeds the
+                // engage threshold so a sudden long arrival after a pure-decode
+                // quiet period never executes an uncapped spike.
+                if pred_pause_ms > target_ms * ADAPTIVE_ENGAGE_RATIO && candidate < base_chunk {
                     state.adaptive.phase = AdaptivePhase::Tight { chunk: candidate };
                     state.adaptive.low_streak = 0;
                     state.adaptive.last_transition = Some(now);
@@ -907,7 +948,14 @@ impl SloTracker {
                 }
             }
             AdaptivePhase::Tight { chunk } => {
-                if pred_pause_ms < target_ms * ADAPTIVE_DISENGAGE_RATIO {
+                if candidate >= base_chunk {
+                    if state.adaptive.dwell_satisfied(now) {
+                        state.adaptive.phase = AdaptivePhase::Normal;
+                        state.adaptive.low_streak = 0;
+                        state.adaptive.last_transition = Some(now);
+                        state.adaptive.transitions = state.adaptive.transitions.saturating_add(1);
+                    }
+                } else if pred_pause_ms < target_ms * ADAPTIVE_DISENGAGE_RATIO {
                     state.adaptive.low_streak = state.adaptive.low_streak.saturating_add(1);
                     if state.adaptive.low_streak >= ADAPTIVE_DISENGAGE_STREAK
                         && state.adaptive.dwell_satisfied(now)
@@ -919,8 +967,7 @@ impl SloTracker {
                     }
                 } else {
                     state.adaptive.low_streak = 0;
-                    if candidate < base_chunk
-                        && candidate.abs_diff(chunk) >= ADAPTIVE_RETUNE_DELTA_TOKENS
+                    if candidate.abs_diff(chunk) >= ADAPTIVE_RETUNE_DELTA_TOKENS
                         && state.adaptive.dwell_satisfied(now)
                     {
                         state.adaptive.phase = AdaptivePhase::Tight { chunk: candidate };
@@ -937,7 +984,9 @@ impl SloTracker {
         };
 
         // Deadline protection: never force a tighter chunk if its interleaved decode
-        // overhead would push an admitted cold slot past its configured TTFT budget.
+        // overhead would push an admitted cold slot past a still-achievable TTFT
+        // budget. If the deadline is already impossible even unchunked
+        // (`proj_base > ttft_budget`), keep active-decode ITL protection intact.
         if let (Some(tight), Some(ttft_budget), Some((arrived_at, rem_tokens))) =
             (adaptive_cap, state.config.ttft_slo_ms, ctx.earliest_cold)
             && tight < base_chunk
@@ -946,10 +995,13 @@ impl SloTracker {
             let elapsed_ms = now.saturating_duration_since(arrived_at).as_secs_f64() * 1_000.0;
             let pf_ms = (rem_tokens as f64 / prefill_rate) * 1_000.0;
             let step_ms = state.est_decode_step_ms(ctx.decode_rows);
+            let proj_base = elapsed_ms
+                + pf_ms
+                + (rem_tokens.div_ceil(base_chunk).saturating_sub(1) as f64) * step_ms;
             let proj_tight = elapsed_ms
                 + pf_ms
                 + (rem_tokens.div_ceil(tight).saturating_sub(1) as f64) * step_ms;
-            if proj_tight > ttft_budget {
+            if proj_base <= ttft_budget && proj_tight > ttft_budget {
                 let relaxed = relax_chunk_for_deadline(
                     tight,
                     base_chunk,
@@ -999,7 +1051,7 @@ impl SloTracker {
 
         let (est_output, min_remaining_decode) = estimate_output_tokens(max_output_tokens);
         let generation = state.config_gen;
-        let id = state.insert_entry(prompt_tokens, est_output, min_remaining_decode, false);
+        let id = state.insert_entry(prompt_tokens, est_output, min_remaining_decode, false, true);
         Ok(PrefillReserve {
             inner: Some(Arc::clone(&self.inner)),
             generation,
@@ -1011,13 +1063,16 @@ impl SloTracker {
     /// Queue-head deadline check run immediately before GPU admission (`admit()`).
     ///
     /// - `Off`: lock-free `None`.
-    /// - `Observe`: increments `shadow_would_reject` if deadline already missed, returns `None`.
+    /// - `Observe`: increments `shadow_would_reject` (when `count_shadow` is true,
+    ///   avoiding double-counting retried `Waiting` jobs) if deadline already missed,
+    ///   returns `None`.
     /// - `Enforce`: increments `rejected_deadline` and returns `Some(SloReject)`.
     pub(crate) fn check_queue_deadline(
         &self,
         arrived_at: Instant,
         remaining_prefill_tokens: usize,
         exclude_id: Option<u64>,
+        count_shadow: bool,
     ) -> Option<SloReject> {
         if !self.tracking_enabled.load(Ordering::Acquire) {
             return None;
@@ -1037,7 +1092,9 @@ impl SloTracker {
         let projected_ttft_ms = elapsed_ms + own_prefill_ms + decode_interference_ms;
         if projected_ttft_ms > budget {
             if !state.config.admission_enabled() {
-                state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
+                if count_shadow {
+                    state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
+                }
                 return None;
             }
             let retry_after_ms = clamp_retry_ms(
@@ -1170,29 +1227,27 @@ impl PrefillReserve {
         self.inner.as_ref().map(|_| self.id)
     }
 
-    pub(crate) fn is_current(&self, current_gen: u64) -> bool {
-        self.inner.is_some() && self.generation == current_gen
-    }
-
     /// Decrements reserved pending prefill tokens after `fed` prompt tokens complete
     /// (or after a prefix restore skips `fed` tokens).
     pub(crate) fn consume_prefill(&mut self, fed: usize) {
         let Some(inner) = &self.inner else {
             return;
         };
-        let delta = fed.min(self.remaining_prefill);
-        if delta == 0 {
+        if fed == 0 || self.remaining_prefill == 0 {
             return;
         }
         let mut state = inner.lock().unwrap_or_else(|p| p.into_inner());
-        if state.config_gen != self.generation {
+        let Some(entry) = state
+            .entries
+            .iter_mut()
+            .find(|e| e.id == self.id && e.generation == self.generation)
+        else {
             return;
-        }
-        self.remaining_prefill -= delta;
+        };
+        let delta = fed.min(entry.remaining_prefill);
+        entry.remaining_prefill -= delta;
+        self.remaining_prefill = entry.remaining_prefill;
         state.pending_prefill_tokens = state.pending_prefill_tokens.saturating_sub(delta);
-        if let Some(entry) = state.entries.iter_mut().find(|e| e.id == self.id) {
-            entry.remaining_prefill = self.remaining_prefill;
-        }
     }
 
     /// Adjusts reserved pending prefill tokens after a slot eviction restart resets
@@ -1202,20 +1257,25 @@ impl PrefillReserve {
             return;
         };
         let mut state = inner.lock().unwrap_or_else(|p| p.into_inner());
-        if state.config_gen != self.generation {
+        let Some(entry) = state
+            .entries
+            .iter_mut()
+            .find(|e| e.id == self.id && e.generation == self.generation)
+        else {
             return;
-        }
-        if remaining >= self.remaining_prefill {
-            let add = remaining - self.remaining_prefill;
-            state.pending_prefill_tokens = state.pending_prefill_tokens.saturating_add(add);
-        } else {
-            let sub = self.remaining_prefill - remaining;
-            state.pending_prefill_tokens = state.pending_prefill_tokens.saturating_sub(sub);
-        }
+        };
+        let prev = entry.remaining_prefill;
+        entry.remaining_prefill = remaining;
+        entry.decoding = false;
         self.remaining_prefill = remaining;
-        if let Some(entry) = state.entries.iter_mut().find(|e| e.id == self.id) {
-            entry.remaining_prefill = remaining;
-            entry.decoding = false;
+        if remaining >= prev {
+            state.pending_prefill_tokens = state
+                .pending_prefill_tokens
+                .saturating_add(remaining - prev);
+        } else {
+            state.pending_prefill_tokens = state
+                .pending_prefill_tokens
+                .saturating_sub(prev - remaining);
         }
     }
 
@@ -1225,16 +1285,18 @@ impl PrefillReserve {
             return;
         };
         let mut state = inner.lock().unwrap_or_else(|p| p.into_inner());
-        if state.config_gen != self.generation {
+        let Some(entry) = state
+            .entries
+            .iter_mut()
+            .find(|e| e.id == self.id && e.generation == self.generation)
+        else {
             return;
-        }
-        let rem = self.remaining_prefill;
+        };
+        let rem = entry.remaining_prefill;
+        entry.remaining_prefill = 0;
+        entry.decoding = true;
         self.remaining_prefill = 0;
         state.pending_prefill_tokens = state.pending_prefill_tokens.saturating_sub(rem);
-        if let Some(entry) = state.entries.iter_mut().find(|e| e.id == self.id) {
-            entry.remaining_prefill = 0;
-            entry.decoding = true;
-        }
     }
 }
 
@@ -1244,17 +1306,17 @@ impl Drop for PrefillReserve {
             return;
         };
         let mut state = inner.lock().unwrap_or_else(|p| p.into_inner());
-        if state.config_gen != self.generation {
-            self.remaining_prefill = 0;
-            return;
+        if let Some(pos) = state
+            .entries
+            .iter()
+            .position(|e| e.id == self.id && e.generation == self.generation)
+        {
+            let removed = state.entries.remove(pos);
+            state.pending_prefill_tokens = state
+                .pending_prefill_tokens
+                .saturating_sub(removed.remaining_prefill);
         }
-        state.pending_prefill_tokens = state
-            .pending_prefill_tokens
-            .saturating_sub(self.remaining_prefill);
         self.remaining_prefill = 0;
-        if let Some(pos) = state.entries.iter().position(|e| e.id == self.id) {
-            state.entries.remove(pos);
-        }
     }
 }
 
@@ -1339,7 +1401,7 @@ mod tests {
         assert_eq!(snap.in_flight_jobs, 0);
         assert!(
             tracker
-                .check_queue_deadline(Instant::now(), 8_192, None)
+                .check_queue_deadline(Instant::now(), 8_192, None, true)
                 .is_none()
         );
     }
@@ -1373,10 +1435,21 @@ mod tests {
         assert_eq!(snap.pending_prefill_tokens, 14_000);
         assert!(snap.predicted_queue_wait_ms > 0);
 
-        // Stale queue-head check in Observe records shadow_would_reject, never returns Some.
+        // Stale queue-head check in Observe records shadow_would_reject when count_shadow=true,
+        // skips duplicate counting when count_shadow=false, and never returns Some.
         let before = snap.shadow_would_reject;
         let stale = Instant::now() - Duration::from_millis(1_500);
-        assert!(tracker.check_queue_deadline(stale, 2_000, None).is_none());
+        assert!(
+            tracker
+                .check_queue_deadline(stale, 2_000, None, true)
+                .is_none()
+        );
+        assert_eq!(tracker.snapshot().shadow_would_reject, before + 1);
+        assert!(
+            tracker
+                .check_queue_deadline(stale, 2_000, None, false)
+                .is_none()
+        );
         assert_eq!(tracker.snapshot().shadow_would_reject, before + 1);
         assert_eq!(tracker.snapshot().rejected_deadline, 0);
 
@@ -1565,12 +1638,177 @@ mod tests {
 
         // Stale in-transit queued reserve refreshed cleanly on dequeue.
         let mut stale_queued = PrefillReserve::disabled();
-        tracker.refresh_reserve_if_stale(&mut stale_queued, 800, Some(32));
+        tracker.bind_dequeued_reserve(&mut stale_queued, 800, Some(32));
         assert_eq!(tracker.snapshot().pending_prefill_tokens, 800);
         assert_eq!(tracker.snapshot().in_flight_jobs, 1);
         drop(stale_queued);
         assert_eq!(tracker.snapshot().pending_prefill_tokens, 0);
         assert_eq!(tracker.snapshot().in_flight_jobs, 0);
+    }
+
+    #[test]
+    fn queued_jobs_survive_live_reconciliation_and_configure_clears_stale_entries() {
+        let observe = SloConfig {
+            mode: SloMode::Observe,
+            ttft_slo_ms: Some(2_000.0),
+            tpot_slo_ms: None,
+            prefill_chunk_cap: None,
+            adaptive_chunk: true,
+            itl_target_ms: Some(120.0),
+        };
+        let tracker = SloTracker::new(observe);
+        tracker.set_max_seqs(2);
+
+        // Two jobs dequeued into live slots (`queued = false`), plus two queued in mpsc (`queued = true`).
+        let mut live0 = tracker.try_admit(1_000, Some(64)).expect("live0");
+        let mut live1 = tracker.try_admit(0, Some(64)).expect("live1");
+        tracker.bind_dequeued_reserve(&mut live0, 1_000, Some(64));
+        tracker.bind_dequeued_reserve(&mut live1, 0, Some(64));
+        live1.mark_decoding();
+
+        let mut queued0 = tracker.try_admit(1_200, Some(64)).expect("queued0");
+        let queued1 = tracker.try_admit(800, Some(64)).expect("queued1");
+        assert_eq!(tracker.snapshot().in_flight_jobs, 4);
+        assert_eq!(tracker.snapshot().pending_prefill_tokens, 3_000);
+
+        // Live toggle Observe -> Enforce while slots are full and 2 jobs remain queued in mpsc!
+        let enforce = enforce_config(Some(2_000.0), Some(50.0));
+        let fresh_live = tracker.reconcile_live_jobs(
+            enforce,
+            &[
+                LiveJobSnapshot::from_job_state(600, Some(64), false),
+                LiveJobSnapshot::from_job_state(0, Some(64), true),
+            ],
+        );
+        // Old live0/live1 reserves dropped after swap -> must NOT affect reconciled entries.
+        drop((live0, live1));
+        let snap = tracker.snapshot();
+        // 2 reconciled live slots (600 + 0) ahead of 2 retained queued entries (1200 + 800) = 4 jobs, 2600 tokens!
+        assert_eq!(snap.in_flight_jobs, 4, "snap={snap:?}");
+        assert_eq!(snap.pending_prefill_tokens, 2_600, "snap={snap:?}");
+        {
+            let st = tracker.lock();
+            assert!(!st.entries[0].queued && !st.entries[1].queued);
+            assert!(st.entries[2].queued && st.entries[3].queued);
+        }
+
+        // Dropping a queued job while still in mpsc cleanly releases its retained entry!
+        drop(queued1);
+        assert_eq!(tracker.snapshot().in_flight_jobs, 3);
+        assert_eq!(tracker.snapshot().pending_prefill_tokens, 1_800);
+
+        // Dequeuing the other queued job upgrades its entry in place without deadlocking or duplicating!
+        tracker.bind_dequeued_reserve(&mut queued0, 1_200, Some(64));
+        assert_eq!(tracker.snapshot().in_flight_jobs, 3);
+        assert_eq!(tracker.snapshot().pending_prefill_tokens, 1_800);
+        queued0.consume_prefill(500);
+        assert_eq!(tracker.snapshot().pending_prefill_tokens, 1_300);
+
+        // Idle/direct `configure()` always clears stale entries and drops become harmless no-ops.
+        tracker.configure(observe);
+        assert_eq!(tracker.snapshot().in_flight_jobs, 0);
+        assert_eq!(tracker.snapshot().pending_prefill_tokens, 0);
+        drop((fresh_live, queued0));
+        assert_eq!(tracker.snapshot().in_flight_jobs, 0);
+        assert_eq!(tracker.snapshot().pending_prefill_tokens, 0);
+    }
+
+    #[test]
+    fn adaptive_chunk_reengages_immediately_exits_on_high_rate_and_keeps_protection_on_impossible_ttft()
+     {
+        let tracker = SloTracker::new(SloConfig {
+            mode: SloMode::Observe,
+            ttft_slo_ms: Some(1_500.0),
+            tpot_slo_ms: None,
+            prefill_chunk_cap: None,
+            adaptive_chunk: true,
+            itl_target_ms: Some(120.0),
+        });
+        tracker.set_max_seqs(8);
+        tracker.record_prefill_sample(2_000, Duration::from_millis(333)); // ~6,006 tok/s
+        tracker.record_decode_window(4, Duration::from_millis(12));
+
+        let t0 = Instant::now();
+        // Engage tight (704) at t0.
+        assert_eq!(
+            tracker.effective_prefill_chunk_cap_at(
+                PrefillTickContext {
+                    decode_rows: 4,
+                    base_chunk: 2_048,
+                    max_slot_remaining: 8_192,
+                    earliest_cold: Some((t0, 8_192)),
+                },
+                t0,
+            ),
+            Some(704)
+        );
+
+        // Disengage after 4 pure-decode ticks + >= 250 ms dwell.
+        for k in 1..=4 {
+            let _ = tracker.effective_prefill_chunk_cap_at(
+                PrefillTickContext {
+                    decode_rows: 4,
+                    base_chunk: 2_048,
+                    max_slot_remaining: 0,
+                    earliest_cold: None,
+                },
+                t0 + Duration::from_millis(k * 75),
+            );
+        }
+        assert_eq!(tracker.snapshot().adaptive_chunk_tokens, 0);
+
+        // 1) Sudden 8K cold arrival just 10 ms after disengage MUST re-engage immediately (no 250 ms lockout!).
+        let t_reengage = t0 + Duration::from_millis(310);
+        let reengaged = tracker.effective_prefill_chunk_cap_at(
+            PrefillTickContext {
+                decode_rows: 4,
+                base_chunk: 2_048,
+                max_slot_remaining: 8_192,
+                earliest_cold: Some((t_reengage, 8_192)),
+            },
+            t_reengage,
+        );
+        assert_eq!(reengaged, Some(704));
+
+        // 2) Already-impossible TTFT deadline (`elapsed = 1,000 ms`, `rem = 8,192` -> `proj_base ~ 2,400 ms > 1,500 ms`):
+        // must NOT relax tight chunk because even base_chunk cannot save the deadline!
+        let kept_tight = tracker.effective_prefill_chunk_cap_at(
+            PrefillTickContext {
+                decode_rows: 4,
+                base_chunk: 2_048,
+                max_slot_remaining: 8_192,
+                earliest_cold: Some((t_reengage - Duration::from_millis(1_000), 8_192)),
+            },
+            t_reengage + Duration::from_millis(20),
+        );
+        assert_eq!(kept_tight, Some(704));
+
+        // 3) Throughput rises enough that candidate >= base_chunk inside deadband [0.80x, 1.15x]:
+        // after dwell elapses, Tight must cleanly exit back to Normal.
+        for _ in 0..16 {
+            tracker.record_prefill_sample(2_048, Duration::from_millis(105)); // ~19,500 tok/s -> 2048 fits in 105ms (<120ms, >96ms!)
+        }
+        let exited = tracker.effective_prefill_chunk_cap_at(
+            PrefillTickContext {
+                decode_rows: 4,
+                base_chunk: 2_048,
+                max_slot_remaining: 8_192,
+                earliest_cold: None,
+            },
+            t_reengage + Duration::from_millis(300),
+        );
+        assert_eq!(exited, None);
+        assert_eq!(tracker.snapshot().adaptive_chunk_tokens, 0);
+    }
+
+    #[test]
+    fn validate_rejects_off_mode_with_adaptive_chunk() {
+        let invalid = SloConfig {
+            mode: SloMode::Off,
+            adaptive_chunk: true,
+            ..SloConfig::disabled()
+        };
+        assert!(invalid.validate().is_err());
     }
 
     #[test]
@@ -1702,14 +1940,14 @@ mod tests {
         tracker.record_prefill_sample(2_000, Duration::from_millis(333));
         let arrived = Instant::now() - Duration::from_millis(300);
         let expired = tracker
-            .check_queue_deadline(arrived, 2_000, None)
+            .check_queue_deadline(arrived, 2_000, None, true)
             .expect("must expire at queue head");
         assert_eq!(expired.kind, SloRejectKind::QueueDeadline);
         assert!(expired.est_ms > 500.0);
         assert_eq!(tracker.snapshot().rejected_deadline, 1);
         assert!(
             tracker
-                .check_queue_deadline(Instant::now(), 500, None)
+                .check_queue_deadline(Instant::now(), 500, None, true)
                 .is_none()
         );
     }

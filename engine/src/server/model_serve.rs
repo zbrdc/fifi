@@ -2083,4 +2083,53 @@ mod tests {
         let printed = super::config_json(&config);
         assert!(printed.contains(r#""web_dir": "web/dist""#), "{printed}");
     }
+
+    #[test]
+    fn slo_cli_flags_parse_validate_and_round_trip_printed_config() {
+        let parsed = parse_args(&[
+            "--slo-mode".to_string(),
+            "observe".to_string(),
+            "--slo-ttft-ms".to_string(),
+            "2000".to_string(),
+            "--slo-tpot-ms".to_string(),
+            "50".to_string(),
+            "--slo-adaptive-chunk".to_string(),
+            "--slo-itl-target-ms".to_string(),
+            "120".to_string(),
+        ])
+        .expect("valid observe+adaptive flags");
+        assert_eq!(parsed.slo_mode.as_deref(), Some("observe"));
+        assert!(parsed.slo_adaptive_chunk);
+        assert_eq!(parsed.slo_itl_target_ms, Some(120.0));
+
+        // Contradictory CLI combinations fail up front.
+        assert!(parse_args(&["--slo-mode".to_string(), "enforce".to_string()]).is_err());
+        assert!(
+            parse_args(&[
+                "--slo-mode".to_string(),
+                "off".to_string(),
+                "--slo-adaptive-chunk".to_string(),
+            ])
+            .is_err()
+        );
+
+        // Round-trip through `--print-config` JSON and `Config::from_file`.
+        let dir = directory_of_architecture("raon1");
+        let mut args = args_for(dir.path());
+        args.slo_mode = Some("observe".to_string());
+        args.slo_ttft_ms = Some(2_000.0);
+        args.slo_adaptive_chunk = true;
+        args.slo_itl_target_ms = Some(120.0);
+        let discovered = discover(&args).expect("discovers");
+        let config = super::config_from(&discovered, &args);
+        let printed = super::config_json(&config);
+        let path = dir.path().join("printed-slo.json");
+        std::fs::write(&path, &printed).expect("write");
+        let reloaded = Config::from_file(&path).expect("printed SLO config reloads cleanly");
+        let slo = reloaded.engines[0].slo_config();
+        assert_eq!(slo.mode, crate::sched::slo::SloMode::Observe);
+        assert!(slo.adaptive_chunk);
+        assert_eq!(slo.ttft_slo_ms, Some(2_000.0));
+        assert_eq!(slo.itl_target_ms, Some(120.0));
+    }
 }

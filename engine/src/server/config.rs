@@ -1617,4 +1617,70 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn slo_options_resolve_modes_and_reject_invalid_combinations() {
+        use crate::sched::slo::SloMode;
+
+        // Default empty options stay Off.
+        let off = super::SloOptions::default()
+            .try_to_slo_config()
+            .expect("empty slo options");
+        assert_eq!(off.mode, SloMode::Off);
+        assert!(!off.adaptive_chunk);
+
+        // Backward compatibility: deadlines without explicit mode default to Enforce.
+        let legacy = super::SloOptions {
+            ttft_ms: Some(2_000.0),
+            ..Default::default()
+        }
+        .try_to_slo_config()
+        .expect("legacy enforce");
+        assert_eq!(legacy.mode, SloMode::Enforce);
+        assert!(legacy.admission_enabled());
+
+        // Adaptive chunking without deadlines defaults to Observe (never 503).
+        let adaptive = super::SloOptions {
+            adaptive_chunk: true,
+            itl_target_ms: Some(120.0),
+            ..Default::default()
+        }
+        .try_to_slo_config()
+        .expect("adaptive observe");
+        assert_eq!(adaptive.mode, SloMode::Observe);
+        assert!(adaptive.adaptive_chunk);
+        assert!(!adaptive.admission_enabled());
+
+        // Explicit observe with deadlines stays observe.
+        let observe = super::SloOptions {
+            mode: Some("observe".to_string()),
+            ttft_ms: Some(2_000.0),
+            tpot_ms: Some(50.0),
+            adaptive_chunk: true,
+            ..Default::default()
+        }
+        .try_to_slo_config()
+        .expect("explicit observe");
+        assert_eq!(observe.mode, SloMode::Observe);
+        assert!(!observe.admission_enabled());
+
+        // Invalid combinations are rejected.
+        assert!(
+            super::SloOptions {
+                mode: Some("enforce".to_string()),
+                ..Default::default()
+            }
+            .try_to_slo_config()
+            .is_err()
+        );
+        assert!(
+            super::SloOptions {
+                mode: Some("off".to_string()),
+                adaptive_chunk: true,
+                ..Default::default()
+            }
+            .try_to_slo_config()
+            .is_err()
+        );
+    }
 }

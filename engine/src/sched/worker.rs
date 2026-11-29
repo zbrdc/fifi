@@ -342,10 +342,15 @@ impl EngineHandle {
 
     /// Configures opt-in SLO admission, observation, and prefill chunk bounding.
     ///
-    /// Applies immediately when idle; when jobs are live, stages the config for
-    /// consistent live-job snapshot reconciliation on the worker's next tick.
+    /// Applies immediately when idle (no active, running, or queued jobs); when
+    /// jobs are live or queued, stages the config for consistent live-job
+    /// snapshot reconciliation on the worker's next tick.
     pub(crate) fn configure_slo(&self, config: crate::sched::slo::SloConfig) {
-        let is_idle = lock(&self.shared.active).is_empty() && lock(&self.shared.running).is_none();
+        // Read `queued == 0` BEFORE `active`/`running` to mirror the worker's
+        // write order (register `active`/`running` first, then drop `ticket`).
+        let is_idle = self.shared.queued.load(Ordering::SeqCst) == 0
+            && lock(&self.shared.active).is_empty()
+            && lock(&self.shared.running).is_none();
         self.shared.slo.stage_live_config(config, is_idle);
     }
 
@@ -371,6 +376,9 @@ impl EngineHandle {
             EngineState::Stopped => return Err(SubmitError::Unavailable),
             EngineState::Loading | EngineState::Ready | EngineState::Busy => {}
         }
+        // Reserve the queue ticket before `try_admit` so `queued > 0` is visible
+        // to any concurrent `configure_slo` call before an SLO entry is created.
+        let ticket = QueueTicket::reserve(&self.shared);
         let reserve = self
             .shared
             .slo
@@ -379,7 +387,6 @@ impl EngineHandle {
                 self.shared.admission.record_rejected();
                 SubmitError::SloOverloaded(reject)
             })?;
-        let ticket = QueueTicket::reserve(&self.shared);
         publish(&self.queue, Message::Job(job, ticket, reserve))
     }
 
@@ -762,6 +769,9 @@ fn work<E, F>(
         return;
     }
     loop {
+        if shared.slo.has_pending_config() {
+            let _ = shared.slo.apply_pending_config(&[]);
+        }
         // An executor with background work (a disk write-behind) wakes between jobs to advance
         // it; one without blocks on the queue as before.
         let message = if executor.background_pending() {
@@ -782,8 +792,8 @@ fn work<E, F>(
         let Message::Job(job, ticket, mut reserve) = message else {
             break;
         };
-        drop(ticket);
         if shared.state() == EngineState::NativeFailed {
+            drop(ticket);
             reject(job);
             continue;
         }
@@ -791,19 +801,22 @@ fn work<E, F>(
             let _ = shared.slo.apply_pending_config(&[]);
         }
         if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
+            drop(ticket);
             cancel_unstarted(job);
             continue;
         }
-        shared.slo.refresh_reserve_if_stale(
+        shared.slo.bind_dequeued_reserve(
             &mut reserve,
             job.prompt.len(),
             job.generation.remaining_tokens(),
         );
-        if let Some(reject) =
-            shared
-                .slo
-                .check_queue_deadline(job.arrived_at, job.prompt.len(), reserve.job_id())
-        {
+        if let Some(reject) = shared.slo.check_queue_deadline(
+            job.arrived_at,
+            job.prompt.len(),
+            reserve.job_id(),
+            true,
+        ) {
+            drop(ticket);
             shared.admission.record_rejected();
             send_terminal(
                 &job.events,
@@ -825,6 +838,7 @@ fn work<E, F>(
         // Register the cancel flag first and read `stop` second. `shutdown` sets `stop` first
         // and reads the flag second, so one of the two sees the other.
         *lock(&shared.running) = Some(Arc::clone(&generation.cancel));
+        drop(ticket);
         if shared.stop.load(Ordering::SeqCst) {
             generation.cancel.store(true, Ordering::SeqCst);
         }

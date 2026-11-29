@@ -426,6 +426,13 @@ mod tests {
             "fifi_sched_rejected_total{engine=\"e1\",model=\"model-a\"} 0",
             "fifi_sched_preempted_recompute_total{engine=\"e1\",model=\"model-a\"} 0",
             "fifi_sched_preempted_swap_total{engine=\"e1\",model=\"model-a\"} 0",
+            "fifi_sched_slo_mode{engine=\"e1\",model=\"model-a\"} 0",
+            "fifi_sched_slo_config_generation{engine=\"e1\",model=\"model-a\"} 1",
+            "fifi_sched_slo_shadow_would_reject_total{engine=\"e1\",model=\"model-a\"} 0",
+            "fifi_sched_slo_active_decode_sessions{engine=\"e1\",model=\"model-a\"} 0",
+            "fifi_sched_slo_predicted_queue_wait_ms{engine=\"e1\",model=\"model-a\"} 0",
+            "fifi_sched_slo_adaptive_chunk_tokens{engine=\"e1\",model=\"model-a\"} 0",
+            "fifi_sched_slo_adaptive_chunk_transitions_total{engine=\"e1\",model=\"model-a\"} 0",
         ] {
             assert!(text.contains(expected), "missing `{expected}` in:\n{text}");
         }

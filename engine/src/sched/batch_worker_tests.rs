@@ -3756,3 +3756,66 @@ fn slo_adaptive_chunk_tightens_under_decode_and_stays_unchunked_when_solo() {
     );
     engine.shutdown();
 }
+
+#[test]
+fn slo_chunk_cap_uses_fifo_cold_slot_priority_to_avoid_round_robin_convoy() {
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 4;
+    fake.window_delay = Some(Duration::from_millis(2));
+    let (engine, release) = start_with_budget(fake, 2_048);
+    engine.configure_slo(crate::sched::slo::SloConfig {
+        mode: crate::sched::slo::SloMode::Observe,
+        ttft_slo_ms: None,
+        tpot_slo_ms: None,
+        prefill_chunk_cap: Some(4),
+        adaptive_chunk: false,
+        itl_target_ms: None,
+    });
+    release.send(()).expect("release");
+
+    // Start 1 long decode stream so chunk capping is active.
+    let (active, active_h) = job(&[1], 300);
+    engine.handle().try_submit(active).expect("active");
+    wait(|| !lock(&log).windows.is_empty());
+    let windows_before = lock(&log).windows.len();
+
+    // Submit two 12-token cold prompts back-to-back (3 chunks of 4 each).
+    // With FIFO cold-slot priority, cold_a gets 3 consecutive 4-token chunks
+    // and reaches decode (2-row window) in 3 ticks — NOT 5 ticks as round-robin would.
+    let prompt_a = vec![10u32; 12];
+    let prompt_b = vec![20u32; 12];
+    let (cold_a, cold_a_h) = job(&prompt_a, 1);
+    let (cold_b, cold_b_h) = job(&prompt_b, 1);
+    engine.handle().try_submit(cold_a).expect("cold_a");
+    engine.handle().try_submit(cold_b).expect("cold_b");
+
+    let ev_a = collect(cold_a_h);
+    let ev_b = collect(cold_b_h);
+    assert_eq!(usage(&ev_a).completion_tokens, 1);
+    assert_eq!(usage(&ev_b).completion_tokens, 1);
+
+    let after_lens: Vec<usize> = lock(&log).windows[windows_before..]
+        .iter()
+        .map(Vec::len)
+        .collect();
+    let first_two = after_lens
+        .iter()
+        .position(|&len| len >= 2)
+        .expect("cold_a joins 2-row decode window");
+    let second_two = after_lens[first_two + 1..]
+        .iter()
+        .position(|&len| len >= 2)
+        .expect("cold_b joins 2-row decode window");
+    // Under FIFO, cold_b finishes 3 ticks after cold_a (2 single-row windows between them),
+    // never on the immediately following tick as round-robin convoy produces.
+    assert!(
+        second_two >= 2,
+        "expected FIFO separation (>=2 ticks) between cold_a and cold_b decode entry; lens={after_lens:?}"
+    );
+
+    active_h.cancel();
+    collect(active_h);
+    wait(|| engine.handle().metrics_snapshot().slo.in_flight_jobs == 0);
+    engine.shutdown();
+}
