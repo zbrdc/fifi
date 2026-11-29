@@ -77,6 +77,7 @@ pub(crate) struct LoopPart {
     tail_replay: Replay<usize>,
     state: State,
     params: DeviceBuffer,
+    dormant_session: Option<DormantSessionGuard>,
     cache_rows: usize,
     pub(crate) fed: usize,
     pub(crate) failed: bool,
@@ -367,9 +368,12 @@ impl LoopStep<'_> {
 
     /// Whether this step can host multiple sessions through [`crate::family::pooled_sessions::PooledSessions`].
     pub(crate) fn check_sessions(&self) -> Result<(), EngError> {
-        if self.dormant.is_some() {
+        if let Some(d) = &self.dormant
+            && d.mode() != DormantMode::Exact
+        {
             return Err(EngError::BadRequest(
-                "engine config: max_seqs above 1 is not supported with dormant KV recall".into(),
+                "engine config: max_seqs above 1 with dormant KV recall requires FIFI_KV_DORMANT_MODE=exact"
+                    .into(),
             ));
         }
         for layer in &self.layers {
@@ -406,11 +410,17 @@ impl LoopStep<'_> {
         self.check_sessions()?;
         let state = State::new(&Zeroed(OnDevice(&self.ctx)), self.slots_for(cells))?;
         let params = self.ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
+        let dormant_session = self
+            .dormant
+            .as_ref()
+            .map(StepDormantExecutor::new_session_guard)
+            .transpose()?;
         Ok(LoopPart {
             replay: Replay::default(),
             tail_replay: Replay::default(),
             state,
             params,
+            dormant_session,
             cache_rows: cells,
             fed: 0,
             failed: false,
@@ -423,13 +433,36 @@ impl LoopStep<'_> {
         std::mem::swap(&mut self.tail_replay, &mut part.tail_replay);
         std::mem::swap(&mut self.state, &mut part.state);
         std::mem::swap(&mut self.params, &mut part.params);
+        std::mem::swap(&mut self.active_dormant_session, &mut part.dormant_session);
         std::mem::swap(&mut self.cache_rows, &mut part.cache_rows);
+        if let Some(d) = &self.dormant {
+            let sid = self
+                .active_dormant_session
+                .as_ref()
+                .map_or(0, DormantSessionGuard::session_id);
+            let res = d.select_session(sid);
+            debug_assert!(res.is_ok(), "swap_part select_session({sid}) failed: {res:?}");
+        }
     }
 
     /// Grows an inactive sequence `part` to `cells` KV positions, preserving its delta-rule state
     /// and first `part.fed` KV positions. Drops any recorded graphs that baked the old addresses.
     pub(crate) fn grow_part(&mut self, part: &mut LoopPart, cells: usize) -> Result<(), EngError> {
         self.check_sessions()?;
+        if let Some(d) = &self.dormant
+            && part.fed > 0
+        {
+            let prev_sid = d.active_session_id();
+            let part_sid = part
+                .dormant_session
+                .as_ref()
+                .map_or(0, DormantSessionGuard::session_id);
+            d.select_session(part_sid)?;
+            let res = d.ensure_hot_through_state(&self.ctx, &self.stream, &part.state, part.fed);
+            let restore_res = d.select_session(prev_sid);
+            res?;
+            restore_res?;
+        }
         self.stream.synchronize()?;
         let slots = self.slots_for(cells);
         let grown = part.state.grow_cuda(
@@ -526,6 +559,17 @@ impl LoopStep<'_> {
     /// Exports the active sequence's delta-rule buffers and first `fed` KV positions into a
     /// self-contained host [`StateSnapshot`].
     pub(crate) fn export_snapshot(&self, fed: usize) -> Result<StateSnapshot, EngError> {
+        if let Some(d) = &self.dormant {
+            if d.is_compacted() {
+                return Err(EngError::BadRequest(
+                    "prefix snapshot export is not supported while dormant KV pool is compacted"
+                        .into(),
+                ));
+            }
+            if fed > 0 {
+                d.ensure_hot_through_state(&self.ctx, &self.stream, &self.state, fed)?;
+            }
+        }
         self.state.export_cuda_snapshot(
             &self.stream,
             self.spec.heads_kv,
@@ -535,9 +579,19 @@ impl LoopStep<'_> {
         )
     }
 
-    /// Restores a host [`StateSnapshot`] into the active sequence's device buffers. Buffer
-    /// addresses do not change, so recorded single-token graphs remain valid.
-    pub(crate) fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<(), EngError> {
+    /// Restores a host [`StateSnapshot`] into the active sequence's device buffers, optionally
+    /// recording the restored prefix `tokens` into the active dormant causal chain so future
+    /// demotions keep content-addressed chunk identity.
+    pub(crate) fn import_snapshot(
+        &mut self,
+        snap: &StateSnapshot,
+        tokens: Option<&[u32]>,
+    ) -> Result<(), EngError> {
+        if let Some(d) = &self.dormant
+            && d.is_compacted()
+        {
+            d.reset(&self.ctx, &self.stream, &mut self.state)?;
+        }
         self.state.import_cuda_snapshot(
             &self.stream,
             self.spec.heads_kv,
@@ -545,6 +599,16 @@ impl LoopStep<'_> {
             self.q8_kv,
             snap,
         )?;
+        if let Some(d) = &self.dormant {
+            d.note_imported_snapshot(
+                &self.ctx,
+                &self.stream,
+                &mut self.state,
+                tokens,
+                snap.fed(),
+            )?;
+            self.forget_records();
+        }
         self.rows.core.cur.set(0);
         Ok(())
     }
@@ -627,6 +691,7 @@ impl LoopStep<'_> {
             let chunk_embeds = gather_embeds(&tokens[start..start + len])?;
             let chunk = self.step_window_sub(
                 &mut parts[start..start + len],
+                &tokens[start..start + len],
                 &chunk_embeds,
                 &positions[start..start + len],
                 &step_params[start..start + len],
@@ -638,9 +703,11 @@ impl LoopStep<'_> {
         Ok(drawn)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_window_sub(
         &mut self,
         parts: &mut [&mut LoopPart],
+        tokens: &[u32],
         embeds: &[f32],
         positions: &[usize],
         step_params: &[StepParams],
@@ -666,6 +733,34 @@ impl LoopStep<'_> {
         for (part, params) in parts.iter_mut().zip(step_params) {
             part.params
                 .write_at_enqueue(&self.stream, 0, &params.to_bytes())?;
+        }
+
+        if let Some(d) = &self.dormant {
+            let prev_sid = d.active_session_id();
+            let mut recall_err = None;
+            for (part, (&tok, &pos)) in parts.iter_mut().zip(tokens.iter().zip(positions)) {
+                let part_sid = part
+                    .dormant_session
+                    .as_ref()
+                    .map_or(0, DormantSessionGuard::session_id);
+                if let Err(err) = d
+                    .select_session(part_sid)
+                    .and_then(|()| {
+                        d.note_tokens(&self.ctx, &self.stream, &mut part.state, pos, &[tok])
+                    })
+                    .and_then(|()| {
+                        d.ensure_hot_through_state(&self.ctx, &self.stream, &part.state, pos + 1)
+                    })
+                {
+                    recall_err = Some(err);
+                    break;
+                }
+            }
+            let restore_res = d.select_session(prev_sid);
+            if let Some(err) = recall_err {
+                return Err(err);
+            }
+            restore_res?;
         }
 
         let window = self.window.as_ref().expect("ensured in caller");
@@ -796,6 +891,27 @@ impl LoopStep<'_> {
         }
         for part in parts.iter_mut() {
             part.fed += 1;
+        }
+        if let Some(d) = &self.dormant {
+            let prev_sid = d.active_session_id();
+            let mut step_err = None;
+            for (part, &pos) in parts.iter_mut().zip(positions) {
+                let part_sid = part
+                    .dormant_session
+                    .as_ref()
+                    .map_or(0, DormantSessionGuard::session_id);
+                if let Err(err) = d.select_session(part_sid).and_then(|()| {
+                    d.after_decode_step(&self.ctx, &self.stream, &mut part.state, pos)
+                }) {
+                    step_err = Some(err);
+                    break;
+                }
+            }
+            let restore_res = d.select_session(prev_sid);
+            if let Some(err) = step_err {
+                return Err(err);
+            }
+            restore_res?;
         }
         Ok(drawn)
     }

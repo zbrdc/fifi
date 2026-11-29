@@ -5,7 +5,7 @@
 //! Arm C (`sparse`) vs Arm D (`exact`) execution modes.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
@@ -111,7 +111,6 @@ pub(crate) enum DormantMode {
 }
 
 impl DormantMode {
-    #[cfg(test)]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Sparse => "sparse",
@@ -323,6 +322,8 @@ impl DormantStepReport {
     }
 }
 
+const MAX_RECALL_SAMPLES: usize = 4096;
+
 #[derive(Default)]
 struct DormantTelemetry {
     blocks_demoted: u64,
@@ -331,7 +332,7 @@ struct DormantTelemetry {
     zero_fault_visits: u64,
     chosen_topk_sum: u64,
     chosen_topk_samples: u64,
-    recall_us: Vec<f64>,
+    recall_us: VecDeque<f64>,
     decode_steps: u64,
 }
 
@@ -356,7 +357,10 @@ impl DormantTelemetry {
         }
         self.chosen_topk_sum += chosen_top_k as u64;
         self.chosen_topk_samples += 1;
-        self.recall_us.push(recall_us);
+        if self.recall_us.len() >= MAX_RECALL_SAMPLES {
+            self.recall_us.pop_front();
+        }
+        self.recall_us.push_back(recall_us);
     }
 }
 
@@ -430,10 +434,37 @@ pub(crate) type DormantParts<'a> = (
     &'a StepDormantExecutor,
 );
 
+struct ExecSessionState {
+    prefix_chain: RollingPrefixChain,
+    initial_recurrent_basis: [u8; 32],
+    explicit_token_range: (usize, usize),
+    pending_running_reset: bool,
+}
+
+/// RAII ownership handle tying one [`crate::family::qwen::cuda::step::sessions::LoopPart`]
+/// sequence to its per-session dormant tracker and prefix chain so dropping a part (cancel,
+/// trim, eviction, or shutdown) always releases unshared cold-tier blocks.
+pub(crate) struct DormantSessionGuard {
+    exec: Rc<StepDormantExecutor>,
+    session_id: u64,
+}
+
+impl DormantSessionGuard {
+    pub(crate) fn session_id(&self) -> u64 {
+        self.session_id
+    }
+}
+
+impl Drop for DormantSessionGuard {
+    fn drop(&mut self) {
+        self.exec.release_session(self.session_id);
+    }
+}
+
 /// Shared dormant recall executor wired into [`LoopStep`].
 pub(crate) struct StepDormantExecutor {
     config: DormantExecConfig,
-    sparse: SparseExec,
+    sparse: Option<SparseExec>,
     stages: RefCell<Vec<DormantRecallStage>>,
     compact: RefCell<Option<Vec<CompactSlot>>>,
     slot_scratch: Vec<SlotScratch>,
@@ -444,6 +475,9 @@ pub(crate) struct StepDormantExecutor {
     phys_indices_host: RefCell<Vec<u32>>,
     phys_upload_bytes: RefCell<Vec<u8>>,
     current_top_k: RefCell<usize>,
+    active_session_id: Cell<u64>,
+    next_session_id: Cell<u64>,
+    exec_sessions: RefCell<HashMap<u64, ExecSessionState>>,
     prefix_chain: RefCell<RollingPrefixChain>,
     initial_recurrent_basis: RefCell<[u8; 32]>,
     delta_slots: usize,
@@ -474,7 +508,6 @@ fn kv_planes_with_bases<'a>(
     [(k, 0), (k, scales_offset), (v, 0), (v, scales_offset)]
 }
 
-#[cfg(test)]
 fn percentile(sorted: &[f64], q: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -546,20 +579,24 @@ impl StepDormantExecutor {
             parse_usize_env("FIFI_KV_DORMANT_EXPAND_BLOCKS", EXPAND_HOT_BLOCKS_DEFAULT)?
                 .min(config.low_watermark_blocks);
 
-        let geom = SparseGeometry {
-            n_q_head: heads_q,
-            n_kv_head: heads_kv,
-            head_dim,
-            layers,
-            capacity,
+        let sparse = if config.mode == DormantMode::Sparse {
+            let geom = SparseGeometry {
+                n_q_head: heads_q,
+                n_kv_head: heads_kv,
+                head_dim,
+                layers,
+                capacity,
+            };
+            let sparse_cfg = SparseConfig {
+                rank: config.rank,
+                top_k: config.max_top_k,
+                sink: config.sink,
+                recent: config.recent,
+            };
+            Some(SparseExec::new(ctx, geom, sparse_cfg, 0)?)
+        } else {
+            None
         };
-        let sparse_cfg = SparseConfig {
-            rank: config.rank,
-            top_k: config.max_top_k,
-            sink: config.sink,
-            recent: config.recent,
-        };
-        let sparse = SparseExec::new(ctx, geom, sparse_cfg, 0)?;
 
         let layout = BlockPlaneLayout::symmetric(
             q8_format(),
@@ -590,9 +627,10 @@ impl StepDormantExecutor {
             nvme_max_bytes: per_layer_nvme,
             peer: None,
         };
+        let is_sparse = config.mode == DormantMode::Sparse;
         let mut stages = Vec::with_capacity(layers);
-        let mut slot_scratch = Vec::with_capacity(layers);
-        let mut reuse = Vec::with_capacity(layers);
+        let mut slot_scratch = Vec::with_capacity(if is_sparse { layers } else { 0 });
+        let mut reuse = Vec::with_capacity(if is_sparse { layers } else { 0 });
         let max_row = config.max_top_k + config.sink + config.recent;
         let exp_max_row = max_row + select_every + expand_hot_blocks * config.block_tokens;
         for slot in 0..layers {
@@ -605,20 +643,22 @@ impl StepDormantExecutor {
                 (slot as u64) + 1,
             )?;
             stages.push(stage);
-            slot_scratch.push(SlotScratch {
-                phys_pos: ctx.allocate(4)?,
-                phys_indices: ctx.allocate(heads_kv * exp_max_row * 4)?,
-                phys_counts: ctx.allocate(heads_kv * 4)?,
-            });
-            reuse.push(SlotReuseCache {
-                valid: false,
-                cached_cand_hi: 0,
-                gpu_written_up_to: 0,
-                steps_since_select: 0,
-                mid_phys: (0..heads_kv)
-                    .map(|_| Vec::with_capacity(exp_max_row))
-                    .collect(),
-            });
+            if is_sparse {
+                slot_scratch.push(SlotScratch {
+                    phys_pos: ctx.allocate(4)?,
+                    phys_indices: ctx.allocate(heads_kv * exp_max_row * 4)?,
+                    phys_counts: ctx.allocate(heads_kv * 4)?,
+                });
+                reuse.push(SlotReuseCache {
+                    valid: false,
+                    cached_cand_hi: 0,
+                    gpu_written_up_to: 0,
+                    steps_since_select: 0,
+                    mid_phys: (0..heads_kv)
+                        .map(|_| Vec::with_capacity(exp_max_row))
+                        .collect(),
+                });
+            }
         }
         let session_peer_cap = config.peer.map(|p| p.budget_bytes()).transpose()?;
         let active_peer_pool = if let Some(pool) = peer_pool {
@@ -661,11 +701,30 @@ impl StepDormantExecutor {
             slot_scratch,
             reuse: RefCell::new(reuse),
             host_scores_raw: RefCell::new(Vec::new()),
-            host_indices: RefCell::new(vec![0; heads_kv * max_row]),
-            host_counts: RefCell::new(vec![0; heads_kv]),
-            phys_indices_host: RefCell::new(vec![0; heads_kv * exp_max_row]),
-            phys_upload_bytes: RefCell::new(vec![0; heads_kv * exp_max_row * 4]),
+            host_indices: RefCell::new(if is_sparse {
+                vec![0; heads_kv * max_row]
+            } else {
+                Vec::new()
+            }),
+            host_counts: RefCell::new(if is_sparse {
+                vec![0; heads_kv]
+            } else {
+                Vec::new()
+            }),
+            phys_indices_host: RefCell::new(if is_sparse {
+                vec![0; heads_kv * exp_max_row]
+            } else {
+                Vec::new()
+            }),
+            phys_upload_bytes: RefCell::new(if is_sparse {
+                vec![0; heads_kv * exp_max_row * 4]
+            } else {
+                Vec::new()
+            }),
             current_top_k: RefCell::new(current_top_k),
+            active_session_id: Cell::new(0),
+            next_session_id: Cell::new(1),
+            exec_sessions: RefCell::new(HashMap::new()),
             prefix_chain: RefCell::new(prefix_chain),
             initial_recurrent_basis: RefCell::new(gdn_zero_basis()),
             delta_slots,
@@ -741,6 +800,112 @@ impl StepDormantExecutor {
         }
     }
 
+    pub(crate) fn mode(&self) -> DormantMode {
+        self.config.mode
+    }
+
+    pub(crate) fn active_session_id(&self) -> u64 {
+        self.active_session_id.get()
+    }
+
+    pub(crate) fn root_session_guard(self: &Rc<Self>) -> DormantSessionGuard {
+        DormantSessionGuard {
+            exec: Rc::clone(self),
+            session_id: 0,
+        }
+    }
+
+    pub(crate) fn new_session_guard(self: &Rc<Self>) -> Result<DormantSessionGuard, EngError> {
+        let sid = self.next_session_id.get();
+        self.next_session_id.set(sid.checked_add(1).ok_or_else(|| {
+            bad_request("dormant session id counter exhausted")
+        })?);
+        let ns = self.prefix_chain.borrow().namespace();
+        let chain = RollingPrefixChain::new(ns, self.config.block_tokens)?;
+        {
+            let mut stages = self.stages.borrow_mut();
+            for (idx, stage) in stages.iter_mut().enumerate() {
+                if let Err(err) = stage.create_session(sid) {
+                    for prev in stages.iter_mut().take(idx) {
+                        prev.release_session(sid);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.exec_sessions.borrow_mut().insert(
+            sid,
+            ExecSessionState {
+                prefix_chain: chain,
+                initial_recurrent_basis: gdn_zero_basis(),
+                explicit_token_range: (0, 0),
+                pending_running_reset: false,
+            },
+        );
+        Ok(DormantSessionGuard {
+            exec: Rc::clone(self),
+            session_id: sid,
+        })
+    }
+
+    pub(crate) fn select_session(&self, session_id: u64) -> Result<(), EngError> {
+        let prev_sid = self.active_session_id.get();
+        if session_id == prev_sid {
+            return Ok(());
+        }
+        let next_exec = self
+            .exec_sessions
+            .borrow_mut()
+            .remove(&session_id)
+            .ok_or_else(|| bad_request(format!("unknown dormant session_id {session_id}")))?;
+        {
+            let mut stages = self.stages.borrow_mut();
+            for (idx, stage) in stages.iter_mut().enumerate() {
+                if let Err(err) = stage.switch_session(session_id) {
+                    for prev in stages.iter_mut().take(idx) {
+                        let _ = prev.switch_session(prev_sid);
+                    }
+                    self.exec_sessions.borrow_mut().insert(session_id, next_exec);
+                    return Err(err);
+                }
+            }
+        }
+        let prev_exec = ExecSessionState {
+            prefix_chain: std::mem::replace(
+                &mut *self.prefix_chain.borrow_mut(),
+                next_exec.prefix_chain,
+            ),
+            initial_recurrent_basis: std::mem::replace(
+                &mut *self.initial_recurrent_basis.borrow_mut(),
+                next_exec.initial_recurrent_basis,
+            ),
+            explicit_token_range: self
+                .explicit_token_range
+                .replace(next_exec.explicit_token_range),
+            pending_running_reset: self
+                .pending_running_reset
+                .replace(next_exec.pending_running_reset),
+        };
+        self.exec_sessions.borrow_mut().insert(prev_sid, prev_exec);
+        self.active_session_id.set(session_id);
+        self.invalidate_all_reuse();
+        Ok(())
+    }
+
+    pub(crate) fn release_session(&self, session_id: u64) {
+        if session_id == self.active_session_id.get() {
+            self.prefix_chain.borrow_mut().reset();
+            *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
+            self.explicit_token_range.set((0, 0));
+            self.pending_running_reset.set(false);
+        } else {
+            self.exec_sessions.borrow_mut().remove(&session_id);
+        }
+        for stage in self.stages.borrow_mut().iter_mut() {
+            stage.release_session(session_id);
+        }
+    }
+
     /// Replaces the namespace for this executor, clearing staged caches so old-namespace blocks
     /// can never be matched or restored under the new model/tokenizer/adapter/tenant identity.
     pub(crate) fn set_namespace(&self, ns: CausalChunkNamespace) -> Result<(), EngError> {
@@ -748,6 +913,9 @@ impl StepDormantExecutor {
             return Ok(());
         }
         self.prefix_chain.borrow_mut().set_namespace(ns);
+        for sess in self.exec_sessions.borrow_mut().values_mut() {
+            sess.prefix_chain.set_namespace(ns);
+        }
         self.explicit_token_range.set((0, 0));
         self.invalidate_all_reuse();
         for stage in self.stages.borrow_mut().iter_mut() {
@@ -862,7 +1030,9 @@ impl StepDormantExecutor {
         }
         self.pending_running_reset.set(false);
         self.invalidate_all_reuse();
-        self.sparse.note_restore(0);
+        if let Some(sparse) = &self.sparse {
+            sparse.note_restore(0);
+        }
         self.explicit_token_range.set((0, 0));
         *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
         self.prefix_chain.borrow_mut().reset();
@@ -951,10 +1121,12 @@ impl StepDormantExecutor {
     }
 
     pub(crate) fn note_prefill_chunk(&self, p0: usize, rows: usize) {
-        self.sparse.note_prefill(p0, rows);
+        if let Some(sparse) = &self.sparse {
+            sparse.note_prefill(p0, rows);
+        }
     }
 
-    /// Runs `sparse_sketch_chunk` for `cache.slot`.
+    /// Runs `sparse_sketch_chunk` for `cache.slot` when `SparseExec` is allocated (`Sparse` mode).
     pub(crate) fn sketch_chunk(
         &self,
         ctx: &CudaContext,
@@ -964,7 +1136,10 @@ impl StepDormantExecutor {
         p0: usize,
         n: usize,
     ) -> Result<(), EngError> {
-        let Some(plane_idx) = self.sparse.plane_of(slot) else {
+        let Some(sparse) = &self.sparse else {
+            return Ok(());
+        };
+        let Some(plane_idx) = sparse.plane_of(slot) else {
             return Err(bad_request(format!("attention slot {slot} out of range")));
         };
         ctx.sparse_sketch_chunk(
@@ -978,8 +1153,8 @@ impl StepDormantExecutor {
             },
             SparseSketchData {
                 k: k_rows,
-                basis: self.sparse.basis_range()?,
-                sketch: self.sparse.sketch_plane(plane_idx)?,
+                basis: sparse.basis_range()?,
+                sketch: sparse.sketch_plane(plane_idx)?,
             },
             p0,
         )
@@ -994,13 +1169,45 @@ impl StepDormantExecutor {
         slot: usize,
         k: &DeviceBuffer,
         v: &DeviceBuffer,
+        cache_rows: usize,
         p0: usize,
         n: usize,
     ) -> Result<(), EngError> {
         let visible_keys = p0 + n;
-        self.ensure_hot_through(ctx, stream, slot, k, v, visible_keys)
+        self.ensure_hot_through(ctx, stream, slot, k, v, cache_rows, visible_keys)
     }
 
+    /// Restores any `CappedStub` blocks overlapping `[0..visible_keys)` across every attention
+    /// layer of `state` (used before `grow_part`, `export_snapshot`, and batched `step_window_sub`).
+    pub(crate) fn ensure_hot_through_state(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &State,
+        visible_keys: usize,
+    ) -> Result<(), EngError> {
+        if self.is_compacted() {
+            return Err(bad_request(
+                "cannot recall logical state blocks while dormant KV pool is compacted",
+            ));
+        }
+        let n_slots = self.stages.borrow().len();
+        for slot in 0..n_slots {
+            let cache = state.cache(slot)?;
+            self.ensure_hot_through(
+                ctx,
+                stream,
+                slot,
+                cache.k,
+                cache.v,
+                cache.rows,
+                visible_keys,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn ensure_hot_through(
         &self,
         ctx: &CudaContext,
@@ -1008,6 +1215,7 @@ impl StepDormantExecutor {
         slot: usize,
         k: &DeviceBuffer,
         v: &DeviceBuffer,
+        cache_rows: usize,
         visible_keys: usize,
     ) -> Result<(), EngError> {
         let mut stages = self.stages.borrow_mut();
@@ -1015,6 +1223,9 @@ impl StepDormantExecutor {
             .get_mut(slot)
             .ok_or_else(|| bad_request(format!("attention slot {slot} out of range")))?;
         if stage.tracker().capped_blocks() == 0 {
+            if visible_keys > 0 && stage.tracker().num_blocks() > 0 {
+                self.telemetry.borrow_mut().zero_fault_visits += 1;
+            }
             return Ok(());
         }
         let bt = self.config.block_tokens;
@@ -1026,9 +1237,12 @@ impl StepDormantExecutor {
             }
         }
         if capped.is_empty() {
+            if visible_keys > 0 {
+                self.telemetry.borrow_mut().zero_fault_visits += 1;
+            }
             return Ok(());
         }
-        let scales_offset = plane_scales_offset(self.full_cache_rows, self.heads_kv, self.head_dim);
+        let scales_offset = plane_scales_offset(cache_rows, self.heads_kv, self.head_dim);
         let planes = kv_planes_with_bases(k, v, scales_offset);
         let plan = crate::sched::dormant_recall::RecallPlan {
             promotions: capped.clone(),
@@ -1045,7 +1259,7 @@ impl StepDormantExecutor {
             ctx,
             stream,
             &planes,
-            self.full_cache_rows,
+            cache_rows,
             committed.min(visible_keys.max(need_blocks)),
             &plan,
             |b| b,
@@ -1093,6 +1307,11 @@ impl StepDormantExecutor {
         };
         let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
         let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
+        let prep_rows = if self.is_compacted() {
+            self.full_cache_rows
+        } else {
+            cache.rows
+        };
         io.ctx.attn_prep_rows(
             io.stream,
             AttnPrepRowsCall {
@@ -1104,7 +1323,7 @@ impl StepDormantExecutor {
                     n_rot: dims.rot_dims,
                     has_gate: true,
                     slot: SlotMode::Position,
-                    rows: self.full_cache_rows,
+                    rows: prep_rows,
                     ld,
                 },
                 rope,
@@ -1155,12 +1374,13 @@ impl StepDormantExecutor {
                 status_word,
             )?;
         } else {
-            let code_bytes = self.full_cache_rows * hkv * hd;
-            let scale_bytes = self.full_cache_rows * hkv * (hd / 32) * 2;
-            let scales_offset = plane_scales_offset(self.full_cache_rows, hkv, hd);
+            let cells = cache.rows;
+            let code_bytes = cells * hkv * hd;
+            let scale_bytes = cells * hkv * (hd / 32) * 2;
+            let scales_offset = plane_scales_offset(cells, hkv, hd);
             io.ctx.kv8_append(
                 io.stream,
-                Kv8Shape::linear(n, hkv, hd, self.full_cache_rows, Kv8CodeScale::StoredHalf),
+                Kv8Shape::linear(n, hkv, hd, cells, Kv8CodeScale::StoredHalf),
                 Kv8Data {
                     k: k_rows,
                     v: v_rows,
@@ -1174,30 +1394,39 @@ impl StepDormantExecutor {
             )?;
         }
 
-        let plane_idx = self
-            .sparse
-            .plane_of(cache.slot)
-            .ok_or_else(|| bad_request(format!("attention slot {} out of range", cache.slot)))?;
-        io.ctx.sparse_sketch(
-            io.stream,
-            SparseSketchShape {
-                rows: n,
-                n_kv_head: hkv,
-                head_dim: hd,
-                rank: self.config.rank,
-                cells: self.full_cache_rows,
-            },
-            SparseSketchData {
-                k: k_rows,
-                basis: self.sparse.basis_range()?,
-                sketch: self.sparse.sketch_plane(plane_idx)?,
-            },
-            pos_word,
-            status_word,
-        )?;
+        if let Some(sparse) = &self.sparse {
+            let plane_idx = sparse
+                .plane_of(cache.slot)
+                .ok_or_else(|| bad_request(format!("attention slot {} out of range", cache.slot)))?;
+            io.ctx.sparse_sketch(
+                io.stream,
+                SparseSketchShape {
+                    rows: n,
+                    n_kv_head: hkv,
+                    head_dim: hd,
+                    rank: self.config.rank,
+                    cells: self.full_cache_rows,
+                },
+                SparseSketchData {
+                    k: k_rows,
+                    basis: sparse.basis_range()?,
+                    sketch: sparse.sketch_plane(plane_idx)?,
+                },
+                pos_word,
+                status_word,
+            )?;
+        }
 
         if n > 1 {
-            self.ensure_hot_through(io.ctx, io.stream, cache.slot, cache.k, cache.v, p0 + n)?;
+            self.ensure_hot_through(
+                io.ctx,
+                io.stream,
+                cache.slot,
+                cache.k,
+                cache.v,
+                cache.rows,
+                p0 + n,
+            )?;
             return self.launch_dense_q8_decode(
                 io,
                 dims,
@@ -1221,6 +1450,7 @@ impl StepDormantExecutor {
                 cache.slot,
                 cache.k,
                 cache.v,
+                cache.rows,
                 visible_keys,
             )?;
             return self.launch_dense_q8_decode(
@@ -1245,6 +1475,7 @@ impl StepDormantExecutor {
                     cache.slot,
                     cache.k,
                     cache.v,
+                    cache.rows,
                     visible_keys,
                 )?;
                 self.launch_dense_q8_decode(
@@ -1267,7 +1498,11 @@ impl StepDormantExecutor {
                         self.config.sink + self.config.recent
                     )));
                 }
-                if !self.sparse.sketch_covers(p0) {
+                let sparse = self
+                    .sparse
+                    .as_ref()
+                    .ok_or_else(|| bad_request("sparse executor unavailable"))?;
+                if !sparse.sketch_covers(p0) {
                     if self.is_compacted() {
                         return Err(bad_request(format!(
                             "sketch prefix does not cover position {p0} while compacted"
@@ -1279,6 +1514,7 @@ impl StepDormantExecutor {
                         cache.slot,
                         cache.k,
                         cache.v,
+                        cache.rows,
                         visible_keys,
                     )?;
                     return self.launch_dense_q8_decode(
@@ -1624,7 +1860,9 @@ impl StepDormantExecutor {
         self.telemetry
             .borrow_mut()
             .record_visit(0, 0, chosen_top_k, us);
-        self.sparse.note_launch(plane_idx);
+        if let Some(sparse) = &self.sparse {
+            sparse.note_launch(plane_idx);
+        }
 
         let (cells, scales_offset) = target_cells_and_scales;
         let code_bytes = cells * hkv * hd;
@@ -1676,8 +1914,11 @@ impl StepDormantExecutor {
         let sink = self.config.sink;
         let recent = self.config.recent;
         let bt = self.config.block_tokens;
-        let plane_idx = self
+        let sparse = self
             .sparse
+            .as_ref()
+            .ok_or_else(|| bad_request("sparse executor unavailable"))?;
+        let plane_idx = sparse
             .plane_of(cache.slot)
             .ok_or_else(|| bad_request(format!("attention slot {} out of range", cache.slot)))?;
         if self.try_launch_reused_sparse_decode(
@@ -1693,7 +1934,7 @@ impl StepDormantExecutor {
         )? {
             return Ok(());
         }
-        let scores_range = self.sparse.scores_range()?;
+        let scores_range = sparse.scores_range()?;
 
         // Variance-preserving scale for unit-norm orthonormal projection basis:
         // E[||B q||^2] = (rank / head_dim) ||q||^2, so scaling by sqrt(head_dim / rank)
@@ -1713,8 +1954,8 @@ impl StepDormantExecutor {
             },
             SparseScoreData {
                 q: query,
-                basis: self.sparse.basis_range()?,
-                sketch: self.sparse.sketch_plane(plane_idx)?,
+                basis: sparse.basis_range()?,
+                sketch: sparse.sketch_plane(plane_idx)?,
                 scores: scores_range,
             },
             pos_word,
@@ -1738,11 +1979,10 @@ impl StepDormantExecutor {
             sink,
             recent,
         };
-        let idx_range = self
-            .sparse
+        let idx_range = sparse
             .indices_range()?
             .slice(0, topk_shape.index_bytes())?;
-        let cnt_range = self.sparse.counts_range()?;
+        let cnt_range = sparse.counts_range()?;
         io.ctx.sparse_topk(
             io.stream,
             topk_shape,
@@ -1758,10 +1998,10 @@ impl StepDormantExecutor {
         // Read indices + counts (<= 8.5 KiB) for physical slot remap and cluster detection.
         let mut host_idx_bytes = vec![0u8; topk_shape.index_bytes()];
         let mut host_cnt_bytes = vec![0u8; topk_shape.count_bytes()];
-        self.sparse
+        sparse
             .indices_buffer()
             .read_at(io.stream, 0, &mut host_idx_bytes)?;
-        self.sparse
+        sparse
             .counts_buffer()
             .read_at(io.stream, 0, &mut host_cnt_bytes)?;
 
@@ -1810,7 +2050,7 @@ impl StepDormantExecutor {
             if raw.len() < need_raw {
                 raw.resize(need_raw, 0);
             }
-            let scores_buf = self.sparse.scores_buffer();
+            let scores_buf = sparse.scores_buffer();
             let mut per_block_f64 = vec![0.0_f64; num_blocks];
             for kvh in 0..hkv {
                 let dev_off = (kvh * self.full_cache_rows + sink) * 4;
@@ -2184,7 +2424,7 @@ impl StepDormantExecutor {
                 chosen_top_k,
                 us,
             );
-            self.sparse.note_launch(plane_idx);
+            sparse.note_launch(plane_idx);
 
             let code_bytes = cs.hot_cells * hkv * hd;
             let scale_bytes = cs.hot_cells * hkv * (hd / 32) * 2;
@@ -2360,7 +2600,7 @@ impl StepDormantExecutor {
             chosen_top_k,
             us,
         );
-        self.sparse.note_launch(plane_idx);
+        sparse.note_launch(plane_idx);
 
         let code_bytes = self.full_cache_rows * hkv * hd;
         let scale_bytes = self.full_cache_rows * hkv * (hd / 32) * 2;
@@ -2422,7 +2662,9 @@ impl StepDormantExecutor {
         if p0 == 0 {
             self.handle_pending_running_reset_at_zero(ctx, stream, state)?;
         }
-        self.sparse.note_prefill(p0, total_rows);
+        if let Some(sparse) = &self.sparse {
+            sparse.note_prefill(p0, total_rows);
+        }
         self.force_adaptive_next.set(true);
         self.invalidate_all_reuse();
         let committed = p0 + total_rows;
@@ -2441,7 +2683,9 @@ impl StepDormantExecutor {
         if pos == 0 {
             self.handle_pending_running_reset_at_zero(ctx, stream, state)?;
         }
-        self.sparse.note_appended(pos);
+        if let Some(sparse) = &self.sparse {
+            sparse.note_appended(pos);
+        }
         self.force_adaptive_next.set(false);
         self.telemetry.borrow_mut().decode_steps += 1;
         let visible_keys = pos + 1;
@@ -2476,7 +2720,6 @@ impl StepDormantExecutor {
         self.invalidate_all_reuse();
         let recency = recency_masses(num_blocks);
         let chain = self.prefix_chain.borrow();
-        let scales_offset = plane_scales_offset(self.full_cache_rows, self.heads_kv, self.head_dim);
         let mut stages = self.stages.borrow_mut();
         for (slot, stage) in stages.iter_mut().enumerate() {
             let tracker_snap = stage.tracker().snapshot();
@@ -2507,12 +2750,13 @@ impl StepDormantExecutor {
                 continue;
             }
             let cache = state.cache(slot)?;
+            let scales_offset = plane_scales_offset(cache.rows, self.heads_kv, self.head_dim);
             let planes = kv_planes_with_bases(cache.k, cache.v, scales_offset);
             let stats = match stage.execute_plan_at_versioned(
                 ctx,
                 stream,
                 &planes,
-                self.full_cache_rows,
+                cache.rows,
                 committed,
                 &plan,
                 |b| b,
@@ -2774,13 +3018,65 @@ impl StepDormantExecutor {
         self.pending_running_reset.set(false);
         self.force_adaptive_next.set(true);
         self.invalidate_all_reuse();
-        self.sparse.note_restore(0);
+        if let Some(sparse) = &self.sparse {
+            sparse.note_restore(0);
+        }
         *self.current_top_k.borrow_mut() = self.config.top_k;
         *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
         self.prefix_chain.borrow_mut().reset();
-        self.telemetry.borrow_mut().reset();
+        if self.exec_sessions.borrow().is_empty() {
+            self.telemetry.borrow_mut().reset();
+        }
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.reset()?;
+        }
+        Ok(())
+    }
+
+    /// Synchronizes the active session's dormant tracker and causal prefix chain after a host
+    /// `StateSnapshot` is imported directly onto device KV buffers (all `[0..fed)` are resident).
+    pub(crate) fn note_imported_snapshot(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &mut State,
+        tokens: Option<&[u32]>,
+        fed: usize,
+    ) -> Result<(), EngError> {
+        self.explicit_token_range.set((0, 0));
+        self.pending_running_reset.set(false);
+        self.force_adaptive_next.set(true);
+        self.invalidate_all_reuse();
+        if let Some(sparse) = &self.sparse {
+            sparse.note_restore(fed);
+        }
+        *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
+        self.prefix_chain.borrow_mut().reset();
+        for stage in self.stages.borrow_mut().iter_mut() {
+            stage.reset()?;
+        }
+        if fed == 0 {
+            return Ok(());
+        }
+        let Some(toks) = tokens.filter(|t| t.len() >= fed) else {
+            return Err(bad_request(format!(
+                "imported snapshot of {fed} tokens requires at least {fed} prefix tokens for causal dormant identity"
+            )));
+        };
+        let atoms: Vec<SequenceAtom> = toks[..fed]
+            .iter()
+            .copied()
+            .map(SequenceAtom::TokenId)
+            .collect();
+        self.write_chain_atoms(0, &atoms)?;
+        let bt = self.config.block_tokens;
+        let num_blocks = fed.div_ceil(bt);
+        for stage in self.stages.borrow_mut().iter_mut() {
+            stage.tracker_mut().seed_hot(fed);
+        }
+        if self.config.mode == DormantMode::Exact && num_blocks > self.config.high_watermark_blocks
+        {
+            self.demote_cold_uncompacted(ctx, stream, state, fed)?;
         }
         Ok(())
     }
@@ -2870,7 +3166,9 @@ impl StepDormantExecutor {
                 .prefix_chain
                 .borrow_mut()
                 .rewind_to(kept_rows, |b, prev| self.basis_for_block(b, prev));
-            self.sparse.note_restore(kept_rows);
+            if let Some(sparse) = &self.sparse {
+                sparse.note_restore(kept_rows);
+            }
             return Ok(());
         }
 
@@ -2894,7 +3192,7 @@ impl StepDormantExecutor {
                         stage.tracker().residency(full_blocks)
                     {
                         let scales_offset =
-                            plane_scales_offset(self.full_cache_rows, self.heads_kv, self.head_dim);
+                            plane_scales_offset(cache.rows, self.heads_kv, self.head_dim);
                         let planes = kv_planes_with_bases(cache.k, cache.v, scales_offset);
                         let chain = self.prefix_chain.borrow();
                         let plan = crate::sched::dormant_recall::RecallPlan {
@@ -2909,7 +3207,7 @@ impl StepDormantExecutor {
                             ctx,
                             stream,
                             &planes,
-                            self.full_cache_rows,
+                            cache.rows,
                             kept_rows,
                             &plan,
                             |b| b,
@@ -2934,8 +3232,82 @@ impl StepDormantExecutor {
                 stage.tracker_mut().mark_hot(full_blocks);
             }
         }
-        self.sparse.note_restore(kept_rows);
+        if let Some(sparse) = &self.sparse {
+            sparse.note_restore(kept_rows);
+        }
         self.demote_and_maybe_compact(ctx, stream, state, kept_rows)
+    }
+
+    /// Builds a portable production telemetry snapshot across all layers and active sessions.
+    pub(crate) fn production_report(&self, state: &State) -> crate::sched::job::DormantReport {
+        let stages = self.stages.borrow();
+        let tel = self.telemetry.borrow();
+        let compacted = self.is_compacted();
+        let dense_plane =
+            plane_bytes(self.full_cache_rows, self.heads_kv, self.head_dim, true) as u64;
+        let dense_kv_bytes = (stages.len() as u64) * 2 * dense_plane;
+        let hot_kv_bytes = if compacted {
+            (0..stages.len())
+                .filter_map(|slot| state.cache(slot).ok())
+                .map(|c| (c.k.bytes() + c.v.bytes()) as u64)
+                .sum()
+        } else {
+            let bt = self.config.block_tokens;
+            let block_bytes = stages
+                .first()
+                .and_then(|s| s.layout().block_payload_bytes(bt).ok())
+                .unwrap_or(0) as u64;
+            stages
+                .iter()
+                .map(|s| (s.total_hot_blocks() as u64) * block_bytes)
+                .sum()
+        };
+        let peak_park_bytes: u64 = stages.iter().map(DormantRecallStage::peak_park_bytes).sum();
+        let nvme_write_bytes: u64 = stages
+            .iter()
+            .map(DormantRecallStage::nvme_write_bytes)
+            .sum();
+        let nvme_read_bytes: u64 = stages.iter().map(DormantRecallStage::nvme_read_bytes).sum();
+        let mut peer = crate::sched::job::PeerTierReport::default();
+        for stage in stages.iter() {
+            if let Some(pt) = stage.peer_telemetry() {
+                peer.blocks_parked = peer.blocks_parked.saturating_add(pt.blocks_parked_peer);
+                peer.blocks_recalled = peer.blocks_recalled.saturating_add(pt.blocks_recalled_peer);
+                peer.blocks_spilled = peer
+                    .blocks_spilled
+                    .saturating_add(pt.blocks_spilled_from_peer);
+                peer.bytes_h2p = peer.bytes_h2p.saturating_add(pt.bytes_h2p);
+                peer.bytes_p2h = peer.bytes_p2h.saturating_add(pt.bytes_p2h);
+                peer.bytes_spilled = peer
+                    .bytes_spilled
+                    .saturating_add(pt.bytes_spilled_from_peer);
+            }
+        }
+        let mut sorted: Vec<f64> = tel.recall_us.iter().copied().collect();
+        sorted.sort_by(f64::total_cmp);
+        let recall_us_mean = if sorted.is_empty() {
+            0.0
+        } else {
+            sorted.iter().sum::<f64>() / (sorted.len() as f64)
+        };
+        crate::sched::job::DormantReport {
+            mode: self.config.mode.as_str(),
+            compacted,
+            hot_kv_bytes,
+            dense_kv_bytes,
+            peak_park_bytes,
+            nvme_write_bytes,
+            nvme_read_bytes,
+            blocks_demoted: tel.blocks_demoted,
+            blocks_promoted: tel.blocks_promoted,
+            fault_visits: tel.fault_visits,
+            zero_fault_visits: tel.zero_fault_visits,
+            recall_us_p50: percentile(&sorted, 0.50).round().max(0.0) as u64,
+            recall_us_p95: percentile(&sorted, 0.95).round().max(0.0) as u64,
+            recall_us_p99: percentile(&sorted, 0.99).round().max(0.0) as u64,
+            recall_us_mean: recall_us_mean.round().max(0.0) as u64,
+            peer,
+        }
     }
 
     #[cfg(test)]
@@ -2959,7 +3331,7 @@ impl StepDormantExecutor {
                 .unwrap_or(0) as u64;
             stages
                 .iter()
-                .map(|s| (s.tracker().hot_blocks() as u64) * block_bytes)
+                .map(|s| (s.total_hot_blocks() as u64) * block_bytes)
                 .sum()
         };
         let peak_park_bytes: u64 = stages.iter().map(DormantRecallStage::peak_park_bytes).sum();
@@ -2979,7 +3351,7 @@ impl StepDormantExecutor {
         } else {
             0.0
         };
-        let mut sorted = tel.recall_us.clone();
+        let mut sorted: Vec<f64> = tel.recall_us.iter().copied().collect();
         sorted.sort_by(f64::total_cmp);
         let recall_us_mean = if sorted.is_empty() {
             0.0
@@ -2991,7 +3363,7 @@ impl StepDormantExecutor {
             compacted,
             hot_kv_bytes,
             dense_kv_bytes,
-            sparse_plane_bytes: self.sparse.admitted_bytes,
+            sparse_plane_bytes: self.sparse.as_ref().map_or(0, |s| s.admitted_bytes),
             peak_park_bytes,
             nvme_write_bytes,
             nvme_read_bytes,
@@ -3005,7 +3377,7 @@ impl StepDormantExecutor {
             recall_us_p95: percentile(&sorted, 0.95),
             recall_us_p99: percentile(&sorted, 0.99),
             recall_us_mean,
-            fallbacks: self.sparse.fallbacks(),
+            fallbacks: self.sparse.as_ref().map_or(0, SparseExec::fallbacks),
         }
     }
 }
@@ -3259,7 +3631,11 @@ pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngErr
         ));
     }
     let sparse_per_pos = dormant.as_ref().map_or(0, |c| {
-        StepDormantExecutor::per_position_bytes(spec.attend_slots, spec.heads_kv, c.rank)
+        if c.mode == DormantMode::Exact {
+            0
+        } else {
+            StepDormantExecutor::per_position_bytes(spec.attend_slots, spec.heads_kv, c.rank)
+        }
     });
     let counted = |rows: usize| -> Result<u64, EngError> {
         let count = Count::default();
@@ -3310,7 +3686,11 @@ pub(crate) fn plan_step_rows<P>(
     );
     let dormant = DormantExecConfig::from_env()?;
     let dormant_fixed = dormant.as_ref().map_or(0, |c| {
-        StepDormantExecutor::fixed_bytes(spec.heads_kv, spec.head_dim, c)
+        if c.mode == DormantMode::Exact {
+            0
+        } else {
+            StepDormantExecutor::fixed_bytes(spec.heads_kv, spec.head_dim, c)
+        }
     });
     let probe = probe_open(q8)?;
     let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);

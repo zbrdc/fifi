@@ -4375,3 +4375,491 @@ fn sensenova_dflash2_long_context_sweep() {
         eprintln!("wrote long-context report to {out_path}");
     }
 }
+
+#[test]
+fn loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup() {
+    use crate::family::project::cuda::{CudaWeight, CudaWeights};
+    use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends};
+    use crate::family::qwen::sensenova::RopePlan;
+    use crate::family::qwen::sensenova::weights::LoopShape;
+    use crate::family::sampler::{Sampler, SamplingParams};
+    use crate::family::step::dormant_exec::{DormantExecConfig, DormantMode};
+    use crate::kernels::cuda::QuantTensor;
+    use crate::weights::GgufType;
+
+    if !device_present("loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup") {
+        return;
+    }
+
+    const HIDDEN: usize = 256;
+    const FF: usize = 512;
+    const HQ: usize = 16;
+    const HKV: usize = 2;
+    const HD: usize = 256;
+    const VOCAB: usize = 256;
+    const CEILING_ROWS: usize = 1536;
+    const INITIAL_PART_ROWS: usize = 1024;
+    const GROWN_PART_ROWS: usize = 1536;
+
+    fn lcg_f32(state: &mut u64) -> f32 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((*state >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+    }
+
+    fn q8_0_weight(
+        ctx: &CudaContext,
+        name: &str,
+        rows: usize,
+        k: usize,
+        seed: u64,
+        scale: f32,
+    ) -> CudaWeight {
+        let blocks_per_row = k / 32;
+        let row_bytes = blocks_per_row * 34;
+        let source_len = rows * row_bytes;
+        let mut data = vec![0u8; source_len];
+        let mut rng = seed;
+        let scale_bits = half::f16::from_f32(scale).to_le_bytes();
+        for row in 0..rows {
+            for blk in 0..blocks_per_row {
+                let off = row * row_bytes + blk * 34;
+                data[off..off + 2].copy_from_slice(&scale_bits);
+                for j in 0..32 {
+                    let q = (lcg_f32(&mut rng) * 48.0).round().clamp(-64.0, 63.0) as i8;
+                    data[off + 2 + j] = q as u8;
+                }
+            }
+        }
+        let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+            dst.copy_from_slice(&data[at..at + dst.len()]);
+            Ok(())
+        };
+        let weight = ctx
+            .upload_native(
+                QuantTensor {
+                    name: "synth",
+                    ty: GgufType::Q80,
+                    n_rows: rows,
+                    k,
+                    source_len,
+                },
+                1 << 20,
+                &mut read,
+            )
+            .unwrap();
+        CudaWeight::Native {
+            name: name.to_owned(),
+            weight,
+        }
+    }
+
+    fn raw_f32(ctx: &CudaContext, name: &str, vals: &[f32]) -> CudaWeight {
+        let bytes = le_f32(vals);
+        CudaWeight::Raw {
+            name: name.to_owned(),
+            ty: GgufType::F32,
+            buffer: ctx.upload(&bytes).unwrap(),
+        }
+    }
+
+    let ctx = Rc::new(CudaContext::new().unwrap());
+    let shape = LoopShape {
+        hidden: HIDDEN,
+        feed_forward: FF,
+        heads_q: HQ,
+        heads_kv: HKV,
+        head_dim: HD,
+        delta_key_heads: 2,
+        delta_key_dim: 128,
+        delta_value_heads: 4,
+        delta_value_dim: 128,
+        conv_kernel: 4,
+        vocab: VOCAB,
+        context: CEILING_ROWS,
+        eps: 1e-6,
+    };
+    let visits: Vec<Visit> = every_nth_attends(4, 4);
+    let model = Model {
+        family: "sensenova",
+        shape,
+        visits,
+        blocks: Blocks {
+            split_delta_inputs: false,
+            experts: false,
+        },
+        experts: None,
+        rope: RopePlan {
+            dims: 64,
+            sections: [32, 0, 0, 0],
+            freq_base: 10_000.0,
+            factor: 1.0,
+            original_context: CEILING_ROWS,
+        },
+    };
+    let routing = super::step::Routing {
+        pre_scale: 1.0,
+        iterations: 1,
+        fixed_identity: false,
+    };
+    let ones_h = vec![1.0_f32; HIDDEN];
+    let ones_hd = vec![1.0_f32; HD];
+    let ones_vd = vec![1.0_f32; shape.delta_value_dim];
+    let mut weights_vec = vec![
+        raw_f32(&ctx, "output_norm.weight", &ones_h),
+        q8_0_weight(&ctx, "output.weight", VOCAB, HIDDEN, 101, 0.01),
+    ];
+    for b in 0..4usize {
+        let stem = format!("blk.{b}");
+        weights_vec.push(raw_f32(&ctx, &format!("{stem}.attn_norm.weight"), &ones_h));
+        weights_vec.push(raw_f32(
+            &ctx,
+            &format!("{stem}.post_attention_norm.weight"),
+            &ones_h,
+        ));
+        weights_vec.push(q8_0_weight(
+            &ctx,
+            &format!("{stem}.ffn_gate.weight"),
+            FF,
+            HIDDEN,
+            200 + b as u64,
+            0.002,
+        ));
+        weights_vec.push(q8_0_weight(
+            &ctx,
+            &format!("{stem}.ffn_up.weight"),
+            FF,
+            HIDDEN,
+            300 + b as u64,
+            0.002,
+        ));
+        weights_vec.push(q8_0_weight(
+            &ctx,
+            &format!("{stem}.ffn_down.weight"),
+            HIDDEN,
+            FF,
+            400 + b as u64,
+            0.002,
+        ));
+        if b != 3 {
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_qkv_gate.weight"),
+                shape.qkvz_dim(),
+                HIDDEN,
+                500 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.ssm_beta_alpha.weight"),
+                2 * shape.delta_value_heads,
+                HIDDEN,
+                600 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.ssm_out.weight"),
+                HIDDEN,
+                shape.delta_inner(),
+                700 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.ssm_conv1d.weight"),
+                &vec![0.1_f32; shape.conv_dim() * shape.conv_kernel],
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.ssm_a"),
+                &vec![-0.2_f32; shape.delta_value_heads],
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.ssm_dt.bias"),
+                &vec![0.05_f32; shape.delta_value_heads],
+            ));
+            weights_vec.push(raw_f32(&ctx, &format!("{stem}.ssm_norm.weight"), &ones_vd));
+        } else {
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_q.weight"),
+                2 * HQ * HD,
+                HIDDEN,
+                801,
+                0.0015,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_k.weight"),
+                HKV * HD,
+                HIDDEN,
+                802,
+                0.0015,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_v.weight"),
+                HKV * HD,
+                HIDDEN,
+                803,
+                0.0015,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_output.weight"),
+                HIDDEN,
+                HQ * HD,
+                804,
+                0.001,
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.attn_q_norm.weight"),
+                &ones_hd,
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.attn_k_norm.weight"),
+                &ones_hd,
+            ));
+        }
+    }
+    let loaded = CudaWeights::from_weights(weights_vec).unwrap();
+
+    // Deterministic synthetic embedding table indexed by token id (0..VOCAB).
+    let mut rng = 0x1357_2468_ABCD_EF01_u64;
+    let emb_table: Vec<f32> = (0..VOCAB * HIDDEN)
+        .map(|_| 0.25 * lcg_f32(&mut rng))
+        .collect();
+    let gather = |toks: &[u32]| -> Vec<f32> {
+        let mut out = Vec::with_capacity(toks.len() * HIDDEN);
+        for &t in toks {
+            let idx = (t as usize) % VOCAB;
+            out.extend_from_slice(&emb_table[idx * HIDDEN..(idx + 1) * HIDDEN]);
+        }
+        out
+    };
+
+    let spill_dir = tempfile::tempdir().unwrap();
+    let cfg_exact = DormantExecConfig {
+        mode: DormantMode::Exact,
+        block_tokens: 128,
+        sink_blocks: 1,
+        recent_blocks: 2,
+        low_watermark_blocks: 4,
+        high_watermark_blocks: 6,
+        top_k: 128,
+        adaptive_every: 0,
+        min_top_k: 128,
+        max_top_k: 512,
+        target_mass: 0.97,
+        rank: 16,
+        sink: 4,
+        recent: 64,
+        ema_decay: 0.75,
+        stall_threshold: 0.10,
+        zero_evicted: true,
+        compact_vram: false,
+        park_budget_bytes: 256 * 1024,
+        nvme_dir: Some(spill_dir.path().to_path_buf()),
+        nvme_max_bytes: None,
+        peer: None,
+    };
+
+    // 1. Sparse mode must STILL refuse multi-session serving (`check_sessions()`).
+    let mut cfg_sparse = cfg_exact.clone();
+    cfg_sparse.mode = DormantMode::Sparse;
+    let sparse_step = LoopStep::open_model_with_dormant(
+        ctx.clone(),
+        &loaded,
+        &model,
+        routing,
+        CEILING_ROWS,
+        true,
+        Some(cfg_sparse),
+    )
+    .unwrap();
+    assert!(
+        sparse_step.check_sessions().is_err(),
+        "DormantMode::Sparse must remain single-session"
+    );
+    drop(sparse_step);
+
+    // 2. Dense vs Exact multi-session LoopStep.
+    let mut dense = LoopStep::open_model_with_dormant(
+        ctx.clone(),
+        &loaded,
+        &model,
+        routing,
+        CEILING_ROWS,
+        true,
+        None,
+    )
+    .unwrap();
+    let mut exact = LoopStep::open_model_with_dormant(
+        ctx.clone(),
+        &loaded,
+        &model,
+        routing,
+        CEILING_ROWS,
+        true,
+        Some(cfg_exact),
+    )
+    .unwrap();
+    exact.check_sessions().unwrap();
+    assert!(exact.can_batch_window());
+
+    // Two concurrent sessions sharing a 256-token prefix, diverging for the remaining 764 tokens
+    // (total 1020 tokens -> 8 blocks > high_watermark=6, triggering eviction + zeroing + NVMe spill).
+    let mut toks_a = Vec::with_capacity(1020);
+    let mut toks_b = Vec::with_capacity(1020);
+    for i in 0..1020u32 {
+        if i < 256 {
+            let t = (i * 7 + 3) % (VOCAB as u32);
+            toks_a.push(t);
+            toks_b.push(t);
+        } else {
+            toks_a.push((i * 11 + 5) % (VOCAB as u32));
+            toks_b.push((i * 19 + 13) % (VOCAB as u32));
+        }
+    }
+
+    // Allocate parts with dynamic `INITIAL_PART_ROWS = 1024 < CEILING_ROWS = 1536`.
+    let mut pa_d = dense.new_part(INITIAL_PART_ROWS).unwrap();
+    let mut pb_d = dense.new_part(INITIAL_PART_ROWS).unwrap();
+    let mut pa_e = exact.new_part(INITIAL_PART_ROWS).unwrap();
+    let mut pb_e = exact.new_part(INITIAL_PART_ROWS).unwrap();
+
+    // Prefill Session A on dense and exact, then export snapshot from exact (must recall capped blocks!).
+    let embeds_a = gather(&toks_a);
+    dense.swap_part(&mut pa_d);
+    dense.prefill(&embeds_a, 0).unwrap();
+    dense.swap_part(&mut pa_d);
+    pa_d.fed = toks_a.len();
+
+    exact.swap_part(&mut pa_e);
+    exact.note_dormant_tokens(0, &toks_a).unwrap();
+    exact.prefill(&embeds_a, 0).unwrap();
+    let snap_a_exact = exact.export_snapshot(toks_a.len()).unwrap();
+    exact.swap_part(&mut pa_e);
+    pa_e.fed = toks_a.len();
+
+    // Prefill Session B on dense and exact (triggers cross-session RAM->NVMe cascade).
+    let embeds_b = gather(&toks_b);
+    dense.swap_part(&mut pb_d);
+    dense.prefill(&embeds_b, 0).unwrap();
+    dense.swap_part(&mut pb_d);
+    pb_d.fed = toks_b.len();
+
+    exact.swap_part(&mut pb_e);
+    exact.note_dormant_tokens(0, &toks_b).unwrap();
+    exact.prefill(&embeds_b, 0).unwrap();
+    exact.swap_part(&mut pb_e);
+    pb_e.fed = toks_b.len();
+
+    // Grow both parts from 1024 -> 1536 while Session B still has capped blocks!
+    dense.grow_part(&mut pa_d, GROWN_PART_ROWS).unwrap();
+    dense.grow_part(&mut pb_d, GROWN_PART_ROWS).unwrap();
+    exact.grow_part(&mut pa_e, GROWN_PART_ROWS).unwrap();
+    exact.grow_part(&mut pb_e, GROWN_PART_ROWS).unwrap();
+
+    // Batched multi-session decode for 12 steps (crossing 1024 block boundary -> re-evict + recall).
+    let greedy = Sampler::new(SamplingParams::greedy(), 0);
+    let mut cur_a = 42u32;
+    let mut cur_b = 99u32;
+    for step_idx in 0..12usize {
+        let drawn_d = dense
+            .step_parts_drawn(
+                &mut [&mut pa_d, &mut pb_d],
+                &[cur_a, cur_b],
+                &[&greedy, &greedy],
+                VOCAB,
+                |t| Ok(gather(t)),
+            )
+            .unwrap();
+        let drawn_e = exact
+            .step_parts_drawn(
+                &mut [&mut pa_e, &mut pb_e],
+                &[cur_a, cur_b],
+                &[&greedy, &greedy],
+                VOCAB,
+                |t| Ok(gather(t)),
+            )
+            .unwrap();
+        assert_eq!(
+            drawn_d, drawn_e,
+            "batched multi-session Exact Honeycomb token mismatch at step {step_idx}"
+        );
+        cur_a = drawn_d[0];
+        cur_b = drawn_d[1];
+    }
+
+    // Drop Session B (simulate cancellation -> DormantSessionGuard::drop -> release_session)
+    // and verify Session A continues with bitwise-exact logits!
+    drop(pb_d);
+    drop(pb_e);
+
+    dense.swap_part(&mut pa_d);
+    exact.swap_part(&mut pa_e);
+    for step_idx in 0..4usize {
+        let p = 1032 + step_idx;
+        let row = gather(&[cur_a]);
+        dense.decode(&row, p).unwrap();
+        exact.note_dormant_tokens(p, &[cur_a]).unwrap();
+        exact.decode(&row, p).unwrap();
+        let ld = drain_row(&ctx, &dense);
+        let le = drain_row(&ctx, &exact);
+        assert_eq!(
+            max_abs_diff(&ld, &le),
+            0.0,
+            "Session A logits diverged after Session B drop at pos {p}"
+        );
+        cur_a = (cur_a + 1) % (VOCAB as u32);
+    }
+    dense.swap_part(&mut pa_d);
+    exact.swap_part(&mut pa_e);
+
+    // Import exported snapshot into fresh Session C: missing prefix tokens must fail closed,
+    // while matching prefix tokens restore with bitwise parity vs dense at pos 1020.
+    let mut pc_e = exact.new_part(GROWN_PART_ROWS).unwrap();
+    exact.swap_part(&mut pc_e);
+    assert!(
+        exact.import_snapshot(&snap_a_exact, None).is_err(),
+        "importing a non-empty snapshot without prefix tokens must fail closed under dormant recall"
+    );
+    exact.import_snapshot(&snap_a_exact, Some(&toks_a)).unwrap();
+    let probe_row = gather(&[17]);
+    exact.note_dormant_tokens(1020, &[17]).unwrap();
+    exact.decode(&probe_row, 1020).unwrap();
+    let le_snap = drain_row(&ctx, &exact);
+    exact.swap_part(&mut pc_e);
+
+    // Compare against a fresh dense part prefilled identically with toks_a.
+    let mut pc_d = dense.new_part(GROWN_PART_ROWS).unwrap();
+    dense.swap_part(&mut pc_d);
+    dense.prefill(&embeds_a, 0).unwrap();
+    dense.decode(&probe_row, 1020).unwrap();
+    let ld_snap = drain_row(&ctx, &dense);
+    dense.swap_part(&mut pc_d);
+    assert_eq!(
+        max_abs_diff(&ld_snap, &le_snap),
+        0.0,
+        "exported/imported snapshot diverged under Exact Honeycomb"
+    );
+
+    // Verify production telemetry report populated cleanly.
+    let prod = exact
+        .dormant_production_report()
+        .expect("armed exact step must emit production DormantReport");
+    assert_eq!(prod.mode, "exact");
+    assert!(!prod.compacted);
+    assert!(prod.blocks_demoted > 0, "expected demotions: {prod:?}");
+    assert!(prod.blocks_promoted > 0, "expected recalls: {prod:?}");
+    assert!(prod.peak_park_bytes > 0, "expected RAM park bytes: {prod:?}");
+    assert!(prod.nvme_write_bytes > 0, "expected NVMe spill writes: {prod:?}");
+    assert!(prod.nvme_read_bytes > 0, "expected NVMe recall reads: {prod:?}");
+}

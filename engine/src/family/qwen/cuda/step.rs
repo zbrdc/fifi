@@ -49,8 +49,8 @@ use crate::family::qwen::sensenova::step::yarn_inv_freq;
 use crate::family::qwen::sensenova::weights::LoopShape;
 use crate::family::qwen::sensenova::{LoopPlan, RopePlan};
 use crate::family::step::dormant_exec::{
-    DormantExecConfig, StepDormantExecutor, StepPlanSpec, open_step_moe,
-    open_step_state_and_dormant, plan_step_rows,
+    DormantExecConfig, DormantMode, DormantSessionGuard, StepDormantExecutor, StepPlanSpec,
+    open_step_moe, open_step_state_and_dormant, plan_step_rows,
 };
 #[cfg(test)]
 use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_position};
@@ -125,7 +125,9 @@ pub(crate) struct LoopStep<'a> {
     /// Scratch f32 k/v row buffers for F16 batched windows when `rows.kv_q8` is absent.
     window_kv_scratch: Option<(DeviceBuffer, DeviceBuffer)>,
     /// Opt-in dormant KV block recall executor (`FIFI_KV_DORMANT_RECALL=1`).
-    dormant: Option<StepDormantExecutor>,
+    dormant: Option<Rc<StepDormantExecutor>>,
+    /// RAII session handle for whichever sequence is currently loaded in `self.state`.
+    active_dormant_session: Option<DormantSessionGuard>,
     /// The projections' route: the f32 decode matvec over f32 rows, or the matvec over q8_1.
     dq: bool,
     /// The same choice for chunks of several rows.
@@ -251,7 +253,7 @@ impl<'a> LoopStep<'a> {
     }
 
     pub(crate) fn configure_dormant_identity(&mut self, h: &crate::weights::GgufHeader, card: bool) -> Result<(), EngError> {
-        self.spec.sync_gguf_identity(self.dormant.as_ref(), h, card)
+        self.spec.sync_gguf_identity(self.dormant.as_deref(), h, card)
     }
 
     /// The device bytes each cached position of `model` takes: the key and value planes of its
@@ -387,6 +389,8 @@ impl<'a> LoopStep<'a> {
         let dg = [d.key_dim, d.value_dim, d.conv_kernel, h, ff, a.row_splits];
         let (state, dormant) =
             open_step_state_and_dormant(&ctx, &spec, dg, cache_rows, q8_kv, dormant_cfg)?;
+        let dormant = dormant.map(Rc::new);
+        let active_dormant_session = dormant.as_ref().map(StepDormantExecutor::root_session_guard);
         Ok(Self {
             stream: ctx.stream()?,
             layers,
@@ -417,6 +421,7 @@ impl<'a> LoopStep<'a> {
             window: None,
             window_kv_scratch: None,
             dormant,
+            active_dormant_session,
             dq: decode_dq(),
             exact_chunks: prefill::exact_gemm(),
             ctx,
@@ -664,6 +669,12 @@ impl<'a> LoopStep<'a> {
         self.rows
             .core
             .shortlist_io(&self.ctx, &self.stream, self.shape.vocab)
+    }
+
+    pub(crate) fn dormant_production_report(&self) -> Option<crate::sched::job::DormantReport> {
+        self.dormant
+            .as_ref()
+            .map(|d| d.production_report(&self.state))
     }
 
     #[cfg(test)]

@@ -2404,7 +2404,7 @@ impl Device for Cuda {
                     Some(q8_cfg) => {
                         if let Some((exec, _)) = q8_cfg.dormant {
                             exec.prepare_chunk(
-                                io.ctx, io.stream, cache.slot, cache.k, cache.v, p0, n,
+                                io.ctx, io.stream, cache.slot, cache.k, cache.v, cache_rows, p0, n,
                             )?;
                         }
                         let code_bytes = cache_rows * hkv * hd;

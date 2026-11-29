@@ -360,7 +360,7 @@ impl Model for LoopStep<'_> {
                     k_rows,
                     v_rows,
                     scales_offset,
-                    dormant: self.dormant.as_ref().map(|exec| (exec, p0)),
+                    dormant: self.dormant.as_deref().map(|exec| (exec, p0)),
                 }),
         };
         Ok((self.attn_dims, attend_rows, at))
@@ -477,7 +477,7 @@ impl StepModelHost for LoopStep<'static> {
         &mut self,
     ) -> Option<crate::family::step::dormant_exec::DormantParts<'_>> {
         self.dormant
-            .as_ref()
+            .as_deref()
             .map(|d| (&*self.ctx, &self.stream, &mut self.state, d))
     }
 }

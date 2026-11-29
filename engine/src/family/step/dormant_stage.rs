@@ -913,6 +913,30 @@ impl NvmeSpillFile {
         kv_rows: &[u8],
         digest: &[u8],
     ) -> Result<(), EngError> {
+        self.write_block_inner(block_idx, chunk_id, valid_tokens, kv_rows, digest, true)
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn write_chunk(
+        &mut self,
+        block_idx: usize,
+        chunk_id: ChunkId,
+        valid_tokens: usize,
+        kv_rows: &[u8],
+        digest: &[u8],
+    ) -> Result<(), EngError> {
+        self.write_block_inner(block_idx, chunk_id, valid_tokens, kv_rows, digest, false)
+    }
+
+    fn write_block_inner(
+        &mut self,
+        block_idx: usize,
+        chunk_id: ChunkId,
+        valid_tokens: usize,
+        kv_rows: &[u8],
+        digest: &[u8],
+        replace_block: bool,
+    ) -> Result<(), EngError> {
         if digest.len() != 32 {
             return Err(EngError::Checkpoint(
                 "dormant_stage: NVMe spill block digest must be 32 bytes".to_owned(),
@@ -935,12 +959,17 @@ impl NvmeSpillFile {
         let mut fixed_digest = [0u8; 32];
         fixed_digest.copy_from_slice(digest);
 
-        let old_keys: Vec<(usize, ChunkId)> = self
-            .slots
-            .keys()
-            .filter(|&&(b, _)| b == block_idx)
-            .copied()
-            .collect();
+        let old_keys: Vec<(usize, ChunkId)> = if replace_block {
+            self.slots
+                .keys()
+                .filter(|&&(b, _)| b == block_idx)
+                .copied()
+                .collect()
+        } else if self.slots.contains_key(&(block_idx, chunk_id)) {
+            vec![(block_idx, chunk_id)]
+        } else {
+            Vec::new()
+        };
         let has_spare_slot = !self.free_slots.is_empty()
             || self.max_slots.is_none_or(|max| self.high_water_slots < max);
 
@@ -1259,9 +1288,19 @@ fn simulate_admissible_demotions(
     admitted
 }
 
+#[cfg(feature = "native-cuda")]
+struct SessionStageState {
+    tracker: DormantBlockTracker,
+    parked: BTreeMap<usize, ParkedBlockMeta>,
+    chunk_to_block: HashMap<ChunkId, usize>,
+    pending_peer_promotions: BTreeSet<ChunkId>,
+}
+
 /// CUDA-side dormant KV block eviction and stream-ordered recall staging runtime.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct DormantRecallStage {
+    active_session: u64,
+    sessions: HashMap<u64, SessionStageState>,
     tracker: DormantBlockTracker,
     store: ParkStore,
     #[cfg(unix)]
@@ -1357,6 +1396,8 @@ impl DormantRecallStage {
         let copy_stream = ctx.stream()?;
         let sync_event = ctx.event()?;
         Ok(Self {
+            active_session: 0,
+            sessions: HashMap::new(),
             tracker,
             store: ParkStore::new(storage.park_budget_bytes),
             #[cfg(unix)]
@@ -1464,8 +1505,150 @@ impl DormantRecallStage {
         }
     }
 
+    pub(crate) fn total_hot_blocks(&self) -> usize {
+        self.tracker.hot_blocks()
+            + self
+                .sessions
+                .values()
+                .map(|s| s.tracker.hot_blocks())
+                .sum::<usize>()
+    }
+
+    pub(crate) fn create_session(&mut self, session_id: u64) -> Result<(), EngError> {
+        if session_id == self.active_session || self.sessions.contains_key(&session_id) {
+            return Ok(());
+        }
+        let cfg = *self.tracker.config();
+        self.sessions.insert(
+            session_id,
+            SessionStageState {
+                tracker: DormantBlockTracker::new(cfg)?,
+                parked: BTreeMap::new(),
+                chunk_to_block: HashMap::new(),
+                pending_peer_promotions: BTreeSet::new(),
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn switch_session(&mut self, session_id: u64) -> Result<(), EngError> {
+        if session_id == self.active_session {
+            return Ok(());
+        }
+        self.drain_pinned_if_pending()?;
+        let next = self.sessions.remove(&session_id).ok_or_else(|| {
+            bad_request(format!("unknown dormant stage session_id {session_id}"))
+        })?;
+        let prev = SessionStageState {
+            tracker: std::mem::replace(&mut self.tracker, next.tracker),
+            parked: std::mem::replace(&mut self.parked, next.parked),
+            chunk_to_block: std::mem::replace(&mut self.chunk_to_block, next.chunk_to_block),
+            pending_peer_promotions: std::mem::replace(
+                &mut self.pending_peer_promotions,
+                next.pending_peer_promotions,
+            ),
+        };
+        self.sessions.insert(self.active_session, prev);
+        self.active_session = session_id;
+        Ok(())
+    }
+
+    pub(crate) fn release_session(&mut self, session_id: u64) {
+        if session_id == self.active_session {
+            let doomed: Vec<(usize, ParkedBlockMeta)> =
+                std::mem::take(&mut self.parked).into_iter().collect();
+            self.chunk_to_block.clear();
+            self.pending_peer_promotions.clear();
+            self.tracker.reset();
+            for (b, meta) in doomed {
+                self.remove_cold_backing_if_unreferenced(b, meta);
+            }
+            return;
+        }
+        if let Some(removed) = self.sessions.remove(&session_id) {
+            for (b, meta) in removed.parked {
+                self.remove_cold_backing_if_unreferenced(b, meta);
+            }
+        }
+    }
+
+    fn is_multi_session(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
+    fn any_session_tracks_chunk(&self, chunk_id: ChunkId) -> bool {
+        self.chunk_to_block.contains_key(&chunk_id)
+            || self
+                .sessions
+                .values()
+                .any(|s| s.chunk_to_block.contains_key(&chunk_id))
+    }
+
+    fn any_other_session_needs_chunk(&self, block_idx: usize, chunk_id: ChunkId) -> bool {
+        self.sessions.values().any(|s| {
+            s.parked
+                .get(&block_idx)
+                .is_some_and(|m| m.chunk_id == chunk_id)
+                && (!matches!(s.tracker.residency(block_idx), Some(BlockResidency::Hot))
+                    || s.pending_peer_promotions.contains(&chunk_id))
+        })
+    }
+
+    fn any_session_needs_chunk(
+        &self,
+        block_idx: usize,
+        chunk_id: ChunkId,
+    ) -> Option<ParkedBlockMeta> {
+        if let Some(meta) = self.parked.get(&block_idx).copied()
+            && meta.chunk_id == chunk_id
+            && (!matches!(self.tracker.residency(block_idx), Some(BlockResidency::Hot))
+                || self.pending_peer_promotions.contains(&chunk_id))
+        {
+            return Some(meta);
+        }
+        for s in self.sessions.values() {
+            if let Some(meta) = s.parked.get(&block_idx).copied()
+                && meta.chunk_id == chunk_id
+                && (!matches!(s.tracker.residency(block_idx), Some(BlockResidency::Hot))
+                    || s.pending_peer_promotions.contains(&chunk_id))
+            {
+                return Some(meta);
+            }
+        }
+        None
+    }
+
+    fn find_session_block_for_chunk(&self, chunk_id: ChunkId) -> Option<(usize, ParkedBlockMeta)> {
+        if let Some(&b) = self.chunk_to_block.get(&chunk_id)
+            && let Some(meta) = self.parked.get(&b).copied()
+            && meta.chunk_id == chunk_id
+        {
+            return Some((b, meta));
+        }
+        for s in self.sessions.values() {
+            if let Some(&b) = s.chunk_to_block.get(&chunk_id)
+                && let Some(meta) = s.parked.get(&b).copied()
+                && meta.chunk_id == chunk_id
+            {
+                return Some((b, meta));
+            }
+        }
+        None
+    }
+
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
         self.drain_pinned_if_pending()?;
+        if self.is_multi_session() {
+            let doomed: Vec<(usize, ParkedBlockMeta)> =
+                std::mem::take(&mut self.parked).into_iter().collect();
+            self.chunk_to_block.clear();
+            self.pending_peer_promotions.clear();
+            self.tracker.reset();
+            for (b, meta) in doomed {
+                self.remove_cold_backing_if_unreferenced(b, meta);
+            }
+            return Ok(());
+        }
         self.tracker.reset();
         self.store = ParkStore::new(self.store.budget_bytes());
         self.parked.clear();
@@ -1482,8 +1665,23 @@ impl DormantRecallStage {
         Ok(())
     }
 
-    fn remove_cold_backing(&mut self, block_idx: usize, meta: ParkedBlockMeta) {
-        self.chunk_to_block.remove(&meta.chunk_id);
+    fn remove_cold_backing_if_unreferenced(&mut self, block_idx: usize, meta: ParkedBlockMeta) {
+        if self.any_session_tracks_chunk(meta.chunk_id) {
+            if self
+                .any_session_needs_chunk(block_idx, meta.chunk_id)
+                .is_none()
+                && let Ok(key) = block_park_key(
+                    self.entry_id,
+                    block_idx,
+                    meta.chunk_id,
+                    &self.layout,
+                    meta.valid_tokens,
+                )
+            {
+                let _ = self.store.set_clean_shadow(&key, true);
+            }
+            return;
+        }
         if let Some((_, tier)) = &mut self.peer {
             tier.remove(&meta.chunk_id);
         }
@@ -1498,15 +1696,20 @@ impl DormantRecallStage {
         }
         #[cfg(unix)]
         if let Some(spill) = &mut self.nvme_spill {
-            let _ = spill.remove_block(block_idx);
+            let _ = spill.remove_chunk(block_idx, meta.chunk_id);
         }
+    }
+
+    fn remove_cold_backing(&mut self, block_idx: usize, meta: ParkedBlockMeta) {
+        self.chunk_to_block.remove(&meta.chunk_id);
+        self.remove_cold_backing_if_unreferenced(block_idx, meta);
     }
 
     /// Invalidates any parked cold copy for `block_idx` across RAM, peer, and NVMe tiers.
     pub(crate) fn invalidate_block(&mut self, block_idx: usize) {
         if let Some(meta) = self.parked.remove(&block_idx) {
             self.remove_cold_backing(block_idx, meta);
-        } else {
+        } else if !self.is_multi_session() {
             #[cfg(unix)]
             if let Some(spill) = &mut self.nvme_spill {
                 let _ = spill.invalidate_block(block_idx);
@@ -1527,14 +1730,27 @@ impl DormantRecallStage {
             self.remove_cold_backing(b, meta);
         }
         self.chunk_to_block.retain(|_, &mut b| b < drop_from);
-        #[cfg(unix)]
-        if let Some(spill) = &mut self.nvme_spill {
-            spill.drop_blocks_from(drop_from);
+        if !self.is_multi_session() {
+            #[cfg(unix)]
+            if let Some(spill) = &mut self.nvme_spill {
+                spill.drop_blocks_from(drop_from);
+            }
         }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn clear_capping_for_running_reset(&mut self) {
+        if self.is_multi_session() {
+            let doomed: Vec<(usize, ParkedBlockMeta)> =
+                std::mem::take(&mut self.parked).into_iter().collect();
+            self.chunk_to_block.clear();
+            self.pending_peer_promotions.clear();
+            self.tracker.reset();
+            for (b, meta) in doomed {
+                self.remove_cold_backing_if_unreferenced(b, meta);
+            }
+            return;
+        }
         self.tracker.reset();
         self.store = ParkStore::new(self.store.budget_bytes());
         self.parked.clear();
@@ -1756,23 +1972,7 @@ impl DormantRecallStage {
     }
 
     fn cleanup_replaced_chunk(&mut self, block_idx: usize, prev: ParkedBlockMeta) {
-        self.chunk_to_block.remove(&prev.chunk_id);
-        if let Some((_, tier)) = &mut self.peer {
-            let _ = tier.remove(&prev.chunk_id);
-        }
-        if let Ok(old_key) = block_park_key(
-            self.entry_id,
-            block_idx,
-            prev.chunk_id,
-            &self.layout,
-            prev.valid_tokens,
-        ) {
-            let _ = self.store.remove(&old_key);
-        }
-        #[cfg(unix)]
-        if let Some(spill) = &mut self.nvme_spill {
-            let _ = spill.remove_chunk(block_idx, prev.chunk_id);
-        }
+        self.remove_cold_backing(block_idx, prev);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1939,20 +2139,16 @@ impl DormantRecallStage {
     }
 
     fn cascade_spilled_peer_block(&mut self, spilled: SpilledPeerBlock) -> Result<(), EngError> {
-        let Some(victim_block) = self.chunk_to_block.get(&spilled.chunk_id).copied() else {
-            return Ok(());
-        };
-        let Some(meta) = self.parked.get(&victim_block).copied() else {
+        let Some((victim_block, meta)) = self.find_session_block_for_chunk(spilled.chunk_id) else {
             return Ok(());
         };
         if meta.chunk_id != spilled.chunk_id || meta.valid_tokens != spilled.valid_tokens {
             return Ok(());
         }
-        let is_hot = matches!(
-            self.tracker.residency(victim_block),
-            Some(BlockResidency::Hot)
-        );
-        if is_hot && !self.pending_peer_promotions.contains(&spilled.chunk_id) {
+        if self
+            .any_session_needs_chunk(victim_block, spilled.chunk_id)
+            .is_none()
+        {
             return Ok(());
         }
         let total_bytes = spilled.payload.len();
@@ -1970,20 +2166,42 @@ impl DormantRecallStage {
         &mut self,
         evicted: &[(ParkKey, ParkedPayload, bool)],
     ) -> Result<(), EngError> {
-        let mut spilled_blocks = Vec::new();
+        let mut spilled_chunks = Vec::new();
         let mut stale_hot_blocks = Vec::new();
         for (ev_key, ev_payload, _) in evicted {
             let ev_block = ev_key.tokens.first().copied().unwrap_or(0) as usize;
             let ev_chunk = ev_key.identity.model;
-            let Some(meta) = self.parked.get(&ev_block).copied() else {
-                continue;
-            };
-            if meta.chunk_id != ev_chunk {
-                continue;
-            }
-            let is_hot = matches!(self.tracker.residency(ev_block), Some(BlockResidency::Hot))
-                && !self.pending_peer_promotions.contains(&ev_chunk);
-            if is_hot {
+            if let Some(meta) = self.any_session_needs_chunk(ev_block, ev_chunk) {
+                if self
+                    .peer
+                    .as_ref()
+                    .is_some_and(|(_, tier)| tier.contains(&ev_chunk))
+                {
+                    continue;
+                }
+                #[cfg(unix)]
+                if self.nvme_spill.as_ref().is_some_and(|s| {
+                    s.contains_exact(ev_block, ev_chunk, meta.valid_tokens, &ev_payload.state)
+                }) {
+                    continue;
+                }
+                if let Err(err) = self.spill_to_nvme_or_err(
+                    ev_block,
+                    ev_chunk,
+                    meta.valid_tokens,
+                    ev_payload,
+                    ev_payload.kv_rows.len(),
+                ) {
+                    #[cfg(unix)]
+                    if let Some(spill) = &mut self.nvme_spill {
+                        for (b, cid) in spilled_chunks {
+                            let _ = spill.remove_chunk(b, cid);
+                        }
+                    }
+                    return Err(err);
+                }
+                spilled_chunks.push((ev_block, ev_chunk));
+            } else {
                 let in_peer = self
                     .peer
                     .as_ref()
@@ -1998,30 +2216,7 @@ impl DormantRecallStage {
                 if !in_peer && !in_nvme {
                     stale_hot_blocks.push((ev_block, ev_chunk));
                 }
-                continue;
             }
-            #[cfg(unix)]
-            if self.nvme_spill.as_ref().is_some_and(|s| {
-                s.contains_exact(ev_block, ev_chunk, meta.valid_tokens, &ev_payload.state)
-            }) {
-                continue;
-            }
-            if let Err(err) = self.spill_to_nvme_or_err(
-                ev_block,
-                ev_chunk,
-                meta.valid_tokens,
-                ev_payload,
-                ev_payload.kv_rows.len(),
-            ) {
-                #[cfg(unix)]
-                if let Some(spill) = &mut self.nvme_spill {
-                    for b in spilled_blocks {
-                        let _ = spill.remove_block(b);
-                    }
-                }
-                return Err(err);
-            }
-            spilled_blocks.push(ev_block);
         }
         for (ev_block, ev_chunk) in stale_hot_blocks {
             if self
@@ -2031,6 +2226,15 @@ impl DormantRecallStage {
             {
                 self.parked.remove(&ev_block);
                 self.chunk_to_block.remove(&ev_chunk);
+            }
+            for s in self.sessions.values_mut() {
+                if s.parked
+                    .get(&ev_block)
+                    .is_some_and(|m| m.chunk_id == ev_chunk)
+                {
+                    s.parked.remove(&ev_block);
+                    s.chunk_to_block.remove(&ev_chunk);
+                }
             }
         }
         Ok(())
@@ -2045,14 +2249,27 @@ impl DormantRecallStage {
         total_bytes: usize,
     ) -> Result<(), EngError> {
         #[cfg(unix)]
-        if let Some(spill) = &mut self.nvme_spill {
-            return spill.write_block(
-                block_idx,
-                chunk_id,
-                valid_tokens,
-                &payload.kv_rows,
-                &payload.state,
-            );
+        {
+            let multi = self.is_multi_session();
+            if let Some(spill) = &mut self.nvme_spill {
+                return if multi {
+                    spill.write_chunk(
+                        block_idx,
+                        chunk_id,
+                        valid_tokens,
+                        &payload.kv_rows,
+                        &payload.state,
+                    )
+                } else {
+                    spill.write_block(
+                        block_idx,
+                        chunk_id,
+                        valid_tokens,
+                        &payload.kv_rows,
+                        &payload.state,
+                    )
+                };
+            }
         }
         Err(EngError::MemoryPlan(format!(
             "dormant_stage: ParkStore refused or evicted capped block {block_idx} ({total_bytes} B) without NVMe spill backing"
@@ -2333,7 +2550,18 @@ impl DormantRecallStage {
             Ok(stats) => {
                 for key in &promoted_ram_keys {
                     let _ = self.store.set_pinned(key, false);
-                    let _ = self.store.set_clean_shadow(key, true);
+                    let ev_block = key.tokens.first().copied().unwrap_or(0) as usize;
+                    let ev_chunk = key.identity.model;
+                    #[cfg(unix)]
+                    let in_nvme = self
+                        .nvme_spill
+                        .as_ref()
+                        .is_some_and(|s| s.contains(ev_block, ev_chunk));
+                    #[cfg(not(unix))]
+                    let in_nvme = false;
+                    if in_nvme || !self.any_other_session_needs_chunk(ev_block, ev_chunk) {
+                        let _ = self.store.set_clean_shadow(key, true);
+                    }
                 }
                 Ok(stats)
             }
@@ -4959,5 +5187,159 @@ mod cuda_tests {
                 .unwrap();
             assert_eq!(got, expected2[idx]);
         }
+    }
+
+    #[cfg(all(feature = "native-cuda", unix))]
+    #[test]
+    fn multi_session_stage_isolation_nvme_cascade_and_shared_prefix_refcount() {
+        let Ok(ctx) = CudaContext::new() else {
+            return;
+        };
+        let compute_stream = ctx.stream().unwrap();
+        let layout = BlockPlaneLayout::symmetric(
+            KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            },
+            KvRowShape {
+                heads_kv: 2,
+                head_dim: 256,
+            },
+            512,
+            128,
+        )
+        .unwrap();
+        let block_bytes = layout.block_payload_bytes(128).unwrap();
+        let key_overhead = block_park_key(1, 0, [0; 32], &layout, 128)
+            .unwrap()
+            .byte_len();
+        // Fit exactly one block in RAM ParkStore so the 2nd & 3rd blocks force cross-session NVMe cascade.
+        let one_block_budget = key_overhead + 32 + block_bytes as u64 + 64;
+        let spill_dir = tempfile::tempdir().unwrap();
+        let tracker_cfg = DormantBlockConfig {
+            block_tokens: 128,
+            sink_blocks: 1,
+            recent_blocks: 1,
+            low_watermark_blocks: 2,
+            high_watermark_blocks: 3,
+            ema_decay: 0.75,
+            dormant_mass_stall_threshold: 0.1,
+        };
+        let mut stage = DormantRecallStage::new_with_spill(
+            &ctx,
+            DormantBlockTracker::new(tracker_cfg).unwrap(),
+            layout.clone(),
+            one_block_budget,
+            Some(spill_dir.path()),
+            1,
+        )
+        .unwrap();
+        stage.create_session(1).unwrap();
+
+        let alloc_planes = || -> Vec<DeviceBuffer> {
+            layout
+                .planes()
+                .iter()
+                .map(|spec| ctx.allocate(spec.total_bytes).unwrap())
+                .collect()
+        };
+        let fill_block = |bufs: &[DeviceBuffer], block_idx: usize, seed: u8| -> Vec<Vec<u8>> {
+            let mut expected = Vec::new();
+            for (idx, s) in layout.slice_ranges(block_idx, 128).unwrap().iter().enumerate() {
+                let data: Vec<u8> = (0..s.byte_len)
+                    .map(|i| seed.wrapping_add(((i + idx * 17) % 251) as u8))
+                    .collect();
+                bufs[s.plane_idx]
+                    .write_at_enqueue(&compute_stream, s.byte_offset, &data)
+                    .unwrap();
+                expected.push(data);
+            }
+            compute_stream.synchronize().unwrap();
+            expected
+        };
+
+        let bufs_s0 = alloc_planes();
+        let bufs_s1 = alloc_planes();
+        let planes_s0: Vec<(&DeviceBuffer, usize)> = bufs_s0.iter().map(|b| (b, 0)).collect();
+        let planes_s1: Vec<(&DeviceBuffer, usize)> = bufs_s1.iter().map(|b| (b, 0)).collect();
+
+        let shared_cid: ChunkId = [0xAA; 32];
+        let s0_cid: ChunkId = [0x10; 32];
+        let s1_cid: ChunkId = [0x20; 32];
+
+        // Session 0 fills & demotes shared block 0 + private block 1 (zeroed on device).
+        let exp_shared = fill_block(&bufs_s0, 0, 0x31);
+        let exp_s0 = fill_block(&bufs_s0, 1, 0x57);
+        stage.tracker_mut().seed_hot(256);
+        stage
+            .demote_block_at(&ctx, &compute_stream, &planes_s0, 512, 0, 0, 128, shared_cid, true)
+            .unwrap();
+        stage.tracker_mut().mark_capped(0, shared_cid);
+        stage
+            .demote_block_at(&ctx, &compute_stream, &planes_s0, 512, 1, 1, 128, s0_cid, true)
+            .unwrap();
+        stage.tracker_mut().mark_capped(1, s0_cid);
+
+        // Session 1 fills & demotes the SAME shared block 0 + its OWN private block 1,
+        // cascading Session 0's inactive block 1 out of RAM to NVMe without clobbering it.
+        stage.switch_session(1).unwrap();
+        let _ = fill_block(&bufs_s1, 0, 0x31);
+        let exp_s1 = fill_block(&bufs_s1, 1, 0x99);
+        stage.tracker_mut().seed_hot(256);
+        stage
+            .demote_block_at(&ctx, &compute_stream, &planes_s1, 512, 0, 0, 128, shared_cid, true)
+            .unwrap();
+        stage.tracker_mut().mark_capped(0, shared_cid);
+        stage
+            .demote_block_at(&ctx, &compute_stream, &planes_s1, 512, 1, 1, 128, s1_cid, true)
+            .unwrap();
+        stage.tracker_mut().mark_capped(1, s1_cid);
+        assert!(stage.nvme_write_bytes() > 0, "cross-session RAM eviction must spill to NVMe");
+
+        // Recall Session 1's private block 1 and verify bitwise parity.
+        let plan_s1 = RecallPlan {
+            promotions: vec![(1, s1_cid)],
+            demotions: Vec::new(),
+            stall_for_recall: true,
+            dormant_mass_share: 1.0,
+            hot_blocks: 1,
+            capped_blocks: 1,
+        };
+        stage
+            .execute_plan_at(&ctx, &compute_stream, &planes_s1, 512, 256, &plan_s1, |b| b, |b| b, true, true)
+            .unwrap();
+        for (idx, s) in layout.slice_ranges(1, 128).unwrap().iter().enumerate() {
+            let mut got = vec![0u8; s.byte_len];
+            planes_s1[s.plane_idx].0.read_at(&compute_stream, s.byte_offset, &mut got).unwrap();
+            assert_eq!(got, exp_s1[idx], "session 1 block 1 mismatch");
+        }
+
+        // Switch back to Session 0 and release Session 1 (cancellation): shared_cid MUST survive
+        // for Session 0, and Session 0's private s0_cid on NVMe MUST NOT have been clobbered!
+        stage.switch_session(0).unwrap();
+        stage.release_session(1);
+
+        let plan_s0 = RecallPlan {
+            promotions: vec![(0, shared_cid), (1, s0_cid)],
+            demotions: Vec::new(),
+            stall_for_recall: true,
+            dormant_mass_share: 1.0,
+            hot_blocks: 2,
+            capped_blocks: 0,
+        };
+        stage
+            .execute_plan_at(&ctx, &compute_stream, &planes_s0, 512, 256, &plan_s0, |b| b, |b| b, true, true)
+            .unwrap();
+        for (idx, s) in layout.slice_ranges(0, 128).unwrap().iter().enumerate() {
+            let mut got = vec![0u8; s.byte_len];
+            planes_s0[s.plane_idx].0.read_at(&compute_stream, s.byte_offset, &mut got).unwrap();
+            assert_eq!(got, exp_shared[idx], "session 0 shared prefix block 0 corrupted after session 1 drop");
+        }
+        for (idx, s) in layout.slice_ranges(1, 128).unwrap().iter().enumerate() {
+            let mut got = vec![0u8; s.byte_len];
+            planes_s0[s.plane_idx].0.read_at(&compute_stream, s.byte_offset, &mut got).unwrap();
+            assert_eq!(got, exp_s0[idx], "session 0 private block 1 clobbered by session 1 NVMe spill");
+        }
+        assert!(stage.nvme_read_bytes() > 0, "session 0 recall must read cascaded blocks from NVMe");
     }
 }

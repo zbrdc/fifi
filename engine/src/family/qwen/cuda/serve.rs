@@ -625,8 +625,13 @@ impl ExecutorOps for CardHost {
         let path = self.stepper.device().step.prefix_path();
         let mut slot = std::mem::take(&mut self.prefix);
         let covered = st.restore_prefix(&mut slot, prompt, path, |saved| {
-            self.stepper.device_mut().step.import_snapshot(saved)?;
-            self.stepper.set_restored_pos(saved.fed());
+            let fed = saved.fed();
+            let restored_tokens = prompt.get(..fed);
+            self.stepper
+                .device_mut()
+                .step
+                .import_snapshot(saved, restored_tokens)?;
+            self.stepper.set_restored_pos(fed);
             Ok(())
         });
         self.prefix = slot;
@@ -652,6 +657,10 @@ impl ExecutorOps for CardHost {
     /// A graceful stop: writes the tips that exist only in host memory, within the tier's bound.
     fn background_drain(&mut self) {
         self.drain_disk();
+    }
+
+    fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
+        self.stepper.device().step.dormant_production_report()
     }
 }
 
@@ -817,6 +826,10 @@ impl DeviceStep for CardDevice {
 
     fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
         Some(self.step.shortlist_io())
+    }
+
+    fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
+        self.step.dormant_production_report()
     }
 
     fn takes_tokens(&self) -> bool {
