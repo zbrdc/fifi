@@ -1,6 +1,6 @@
 /* The f16 tensor-core primitives the attention and scan kernels share: the shared-memory
  * address of a pointer, the 8x8 ldmatrix loads, the m16n8k16 MMA with f32 accumulation, the
- * 16-byte asynchronous copy into shared memory and the named barrier of four warps.
+ * 8-byte and 16-byte asynchronous copies into shared memory and the named barrier of four warps.
  * They exist for sm_75 and later only, so no older device pass sees one; a caller guards its
  * uses the same way. */
 #ifndef INFERENCE_CUDA_MMA_F16_CUH
@@ -63,6 +63,17 @@ __device__ inline void cp_async16(unsigned dst, const void *src, int src_bytes) 
     // reuse and publish these synchronous, aligned vector copies.
     auto *out = reinterpret_cast<uint4 *>(__cvta_shared_to_generic(dst));
     *out = src_bytes ? *reinterpret_cast<const uint4 *>(src) : make_uint4(0, 0, 0, 0);
+#endif
+}
+
+/* 8 bytes global -> shared (cache all levels); src_bytes 0 reads nothing and writes zeros. */
+__device__ inline void cp_async8(unsigned dst, const void *src, int src_bytes) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(dst), "l"(src),
+                 "r"(src_bytes));
+#else
+    auto *out = reinterpret_cast<uint2 *>(__cvta_shared_to_generic(dst));
+    *out = src_bytes ? *reinterpret_cast<const uint2 *>(src) : make_uint2(0, 0);
 #endif
 }
 

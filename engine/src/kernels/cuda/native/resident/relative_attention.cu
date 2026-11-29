@@ -426,7 +426,7 @@ __global__ void snapshot_queries(Args a, int first, int input_stride, int query_
 // over every key any of them sees, 32 keys a step. Q, K, V, the probabilities, the relative
 // coefficients and the bias table enter the MMAs rounded to f16; scores, the online softmax, the
 // sink and the outputs stay f32. Bias-free prefix tiles (d_lo >= relative_extent) skip the bias
-// table, bias MMAs and causal masks, and double-buffer F16 ring tiles via cp.async on sm_80+.
+// table, bias MMAs and causal masks, and pipeline F16/Int8 ring tiles via cp.async on sm_80+.
 constexpr int kTileQueries = 64;
 constexpr int kTileKeys = 32;
 constexpr int kHeadWarps = kTileQueries / 16;
@@ -441,18 +441,27 @@ struct KvStage {
     __half v[kTileKeys][kKeyPitch];
 };
 
+struct RawInt8Stage {
+    unsigned char k[kTileKeys][kInt8HeadBytes];
+    unsigned char v[kTileKeys][kInt8HeadBytes];
+};
+static_assert(kInt8HeadBytes % 8 == 0, "RawInt8Stage rows must stay 8-byte aligned for cp_async8");
+static_assert(kInt8Group % 8 == 0, "unpack_int8_8 requires 8-element chunks inside one scale group");
+
 template <int H>
 struct TileSmem {
     static constexpr int kBiasSlots = H == 3 ? 6 : 4;
     KvStage kv0;
     union {
         KvStage kv1;
+        RawInt8Stage raw_int8;
         struct {
             __half table[kSliceRows][kRelPitch];  // distance-major, relative dim contiguous
             float bias[kBiasSlots][16][kBiasCols];
         } rel;
     };
 };
+static_assert(sizeof(TileSmem<3>) <= 48 * 1024, "TileSmem<3> must fit in 48 KiB static smem");
 
 constexpr int tile_block_heads(int group) {
     if (group % 3 == 0) return 3;
@@ -462,6 +471,7 @@ constexpr int tile_block_heads(int group) {
 
 #if __CUDA_ARCH__ >= 750
 using inference::mma::cp_async16;
+using inference::mma::cp_async8;
 using inference::mma::cp_async_commit;
 using inference::mma::cp_async_wait_all;
 using inference::mma::cp_async_wait_one;
@@ -519,9 +529,54 @@ __device__ __forceinline__ uint2 load_tile_half4(const void *ring, size_t slot, 
     }
 }
 
+__device__ __forceinline__ uint4 unpack_int8_8(const unsigned char *row, int c) {
+    const uint2 packed = *reinterpret_cast<const uint2 *>(row + c);
+    const float s = __half2float(reinterpret_cast<const __half *>(row + kHeadDim)[c / kInt8Group]);
+    const float v0 = float(static_cast<int8_t>(packed.x & 0xffu)) * s;
+    const float v1 = float(static_cast<int8_t>((packed.x >> 8) & 0xffu)) * s;
+    const float v2 = float(static_cast<int8_t>((packed.x >> 16) & 0xffu)) * s;
+    const float v3 = float(static_cast<int8_t>((packed.x >> 24) & 0xffu)) * s;
+    const float v4 = float(static_cast<int8_t>(packed.y & 0xffu)) * s;
+    const float v5 = float(static_cast<int8_t>((packed.y >> 8) & 0xffu)) * s;
+    const float v6 = float(static_cast<int8_t>((packed.y >> 16) & 0xffu)) * s;
+    const float v7 = float(static_cast<int8_t>((packed.y >> 24) & 0xffu)) * s;
+    return make_uint4(pack_half2(v0, v1), pack_half2(v2, v3), pack_half2(v4, v5),
+                      pack_half2(v6, v7));
+}
+
 template <int Fmt, int Threads>
 __device__ __forceinline__ void load_kv_sync(KvStage &dst, const Args &a, int k0, int first,
                                              int last, int kv_head, int kv_stride) {
+    if (k0 + kTileKeys - 1 < first) {
+        if constexpr (Fmt == kKvF16) {
+            if (((uintptr_t(a.keys) | uintptr_t(a.values)) & 15u) == 0) {
+                for (int i = threadIdx.x; i < kTileKeys * (kHeadDim / 8); i += Threads) {
+                    const int key = i / (kHeadDim / 8), c = 8 * (i % (kHeadDim / 8));
+                    const size_t slot = size_t((k0 + key) % a.capacity);
+                    const size_t elem = (slot * a.kv_heads + kv_head) * kHeadDim + c;
+                    *reinterpret_cast<uint4 *>(&dst.k[key][c]) =
+                        *reinterpret_cast<const uint4 *>(static_cast<const __half *>(a.keys) + elem);
+                    *reinterpret_cast<uint4 *>(&dst.v[key][c]) =
+                        *reinterpret_cast<const uint4 *>(static_cast<const __half *>(a.values) +
+                                                         elem);
+                }
+                return;
+            }
+        } else if constexpr (Fmt == kKvInt8) {
+            if (((uintptr_t(a.keys) | uintptr_t(a.values)) & 7u) == 0) {
+                for (int i = threadIdx.x; i < kTileKeys * (kHeadDim / 8); i += Threads) {
+                    const int key = i / (kHeadDim / 8), c = 8 * (i % (kHeadDim / 8));
+                    const size_t slot = size_t((k0 + key) % a.capacity);
+                    const size_t base = (slot * a.kv_heads + kv_head) * kInt8HeadBytes;
+                    *reinterpret_cast<uint4 *>(&dst.k[key][c]) =
+                        unpack_int8_8(static_cast<const unsigned char *>(a.keys) + base, c);
+                    *reinterpret_cast<uint4 *>(&dst.v[key][c]) =
+                        unpack_int8_8(static_cast<const unsigned char *>(a.values) + base, c);
+                }
+                return;
+            }
+        }
+    }
     for (int i = threadIdx.x; i < kTileKeys * (kHeadDim / 4); i += Threads) {
         const int key = i / (kHeadDim / 4), c = 4 * (i % (kHeadDim / 4)), kp = k0 + key;
         uint2 kh = make_uint2(0u, 0u), vh = make_uint2(0u, 0u);
@@ -552,6 +607,28 @@ __device__ __forceinline__ void load_kv_f16_async(KvStage &dst, const Args &a, i
         const size_t elem = (slot * a.kv_heads + kv_head) * kHeadDim + c;
         cp_async16(smem_addr(&dst.k[key][c]), static_cast<const __half *>(a.keys) + elem, 16);
         cp_async16(smem_addr(&dst.v[key][c]), static_cast<const __half *>(a.values) + elem, 16);
+    }
+}
+
+template <int Threads>
+__device__ __forceinline__ void load_kv_int8_async(RawInt8Stage &dst, const Args &a, int k0,
+                                                   int kv_head) {
+    constexpr int kChunks = kInt8HeadBytes / 8;  // 16 code chunks + 1 packed 4-scale chunk
+    for (int i = threadIdx.x; i < kTileKeys * kChunks; i += Threads) {
+        const int key = i / kChunks, off = 8 * (i % kChunks);
+        const size_t slot = size_t((k0 + key) % a.capacity);
+        const size_t base = (slot * a.kv_heads + kv_head) * kInt8HeadBytes + off;
+        cp_async8(smem_addr(&dst.k[key][off]), static_cast<const char *>(a.keys) + base, 8);
+        cp_async8(smem_addr(&dst.v[key][off]), static_cast<const char *>(a.values) + base, 8);
+    }
+}
+
+template <int Threads>
+__device__ __forceinline__ void unpack_kv_int8_smem(KvStage &dst, const RawInt8Stage &src) {
+    for (int i = threadIdx.x; i < kTileKeys * (kHeadDim / 8); i += Threads) {
+        const int key = i / (kHeadDim / 8), c = 8 * (i % (kHeadDim / 8));
+        *reinterpret_cast<uint4 *>(&dst.k[key][c]) = unpack_int8_8(src.k[key], c);
+        *reinterpret_cast<uint4 *>(&dst.v[key][c]) = unpack_int8_8(src.v[key], c);
     }
 }
 
@@ -713,8 +790,11 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
 #if __CUDA_ARCH__ >= 800
         const bool f16_async =
             (Fmt == kKvF16) && (((uintptr_t(a.keys) | uintptr_t(a.values)) & 15u) == 0);
+        const bool int8_async =
+            (Fmt == kKvInt8) && (((uintptr_t(a.keys) | uintptr_t(a.values)) & 7u) == 0);
 #else
         const bool f16_async = false;
+        const bool int8_async = false;
 #endif
         if (f16_async) {
             load_kv_f16_async<kTileThreads>(sm.kv0, a, oldest, kv_head);
@@ -733,6 +813,29 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
                 __syncthreads();
                 run_fast_stage(use0 ? sm.kv0 : sm.kv1, k0);
                 __syncthreads();
+            }
+        } else if (int8_async) {
+            load_kv_int8_async<kTileThreads>(sm.raw_int8, a, oldest, kv_head);
+            cp_async_commit();
+            cp_async_wait_all();
+            __syncthreads();
+            unpack_kv_int8_smem<kTileThreads>(sm.kv0, sm.raw_int8);
+            __syncthreads();
+            for (int step = 0; step < n_fast; ++step) {
+                const int k0 = oldest + step * kTileKeys;
+                if (step + 1 < n_fast) {
+                    load_kv_int8_async<kTileThreads>(sm.raw_int8, a, k0 + kTileKeys, kv_head);
+                    cp_async_commit();
+                }
+                run_fast_stage(sm.kv0, k0);
+                if (step + 1 < n_fast) {
+                    cp_async_wait_all();
+                    __syncthreads();
+                    unpack_kv_int8_smem<kTileThreads>(sm.kv0, sm.raw_int8);
+                    __syncthreads();
+                } else {
+                    __syncthreads();
+                }
             }
         } else {
             for (int step = 0; step < n_fast; ++step) {

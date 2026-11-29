@@ -1204,79 +1204,81 @@ fn snapshot_tile_fast_path_matches_reference_across_gqa_and_formats() {
                 );
             }
         }
-        // Also cover single-step fast path (n_fast = 1) for F16 cp.async wait_all and NaN status.
+        // Also cover single-step fast path (n_fast = 1) for F16 & Int8 cp.async wait_all and NaN status.
         if query_heads == 6 {
-            let (first1, count1) = (102usize, 8usize);
-            let row_bytes = RelativeKvFormat::F16.row_bytes(kv_heads);
-            let cache_bytes = shape.capacity * row_bytes;
-            let mut init = [vec![0u8; cache_bytes], vec![0u8; cache_bytes]];
-            for p in 0..first1 {
-                let at = (p % shape.capacity) * row_bytes;
-                let mut ek = Vec::with_capacity(row_bytes);
-                let mut ev = Vec::with_capacity(row_bytes);
-                RelativeKvFormat::F16.encode_row(&keys[p], &mut ek);
-                RelativeKvFormat::F16.encode_row(&values[p], &mut ev);
-                init[0][at..at + row_bytes].copy_from_slice(&ek);
-                init[1][at..at + row_bytes].copy_from_slice(&ev);
-            }
-            let rings = init.each_ref().map(|b| ctx.upload(b).unwrap());
-            let mut q1 = q[..count1 * q_w].to_vec();
-            for v in &mut q1[..q_w] {
-                *v = f32::NAN;
-            }
-            let q1_b = upload_f32(&ctx, &q1);
-            let k1_b = upload_f32(&ctx, &keys[first1..first1 + count1].concat());
-            let v1_b = upload_f32(&ctx, &values[first1..first1 + count1].concat());
-            let pos1_b = ctx
-                .upload(
-                    &(first1..first1 + count1)
-                        .flat_map(|p| (p as i32).to_le_bytes())
-                        .collect::<Vec<_>>(),
+            for fmt in [RelativeKvFormat::F16, RelativeKvFormat::Int8] {
+                let (first1, count1) = (102usize, 8usize);
+                let row_bytes = fmt.row_bytes(kv_heads);
+                let cache_bytes = shape.capacity * row_bytes;
+                let mut init = [vec![0u8; cache_bytes], vec![0u8; cache_bytes]];
+                for p in 0..first1 {
+                    let at = (p % shape.capacity) * row_bytes;
+                    let mut ek = Vec::with_capacity(row_bytes);
+                    let mut ev = Vec::with_capacity(row_bytes);
+                    fmt.encode_row(&keys[p], &mut ek);
+                    fmt.encode_row(&values[p], &mut ev);
+                    init[0][at..at + row_bytes].copy_from_slice(&ek);
+                    init[1][at..at + row_bytes].copy_from_slice(&ev);
+                }
+                let rings = init.each_ref().map(|b| ctx.upload(b).unwrap());
+                let mut q1 = q[..count1 * q_w].to_vec();
+                for v in &mut q1[..q_w] {
+                    *v = f32::NAN;
+                }
+                let q1_b = upload_f32(&ctx, &q1);
+                let k1_b = upload_f32(&ctx, &keys[first1..first1 + count1].concat());
+                let v1_b = upload_f32(&ctx, &values[first1..first1 + count1].concat());
+                let pos1_b = ctx
+                    .upload(
+                        &(first1..first1 + count1)
+                            .flat_map(|p| (p as i32).to_le_bytes())
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+                let status1_b = upload_filled(&ctx, 0, count1 * 4);
+                let out1_b = upload_filled(&ctx, 0, count1 * q_w * 4);
+                ctx.relative_attention_tile(
+                    &stream,
+                    RelativeAttentionCall {
+                        shape,
+                        kv_format: fmt,
+                        q: whole(&q1_b),
+                        k: whole(&k1_b),
+                        v: whole(&v1_b),
+                        relative: rel_b
+                            .range(0, count1 * query_heads * shape.relative_dims * 4)
+                            .unwrap(),
+                        table: whole(&table_b),
+                        sinks: sink_b.range(0, count1 * query_heads * 4).unwrap(),
+                        gates: gate_b.range(0, count1 * q_w * 4).unwrap(),
+                        k_cache: whole(&rings[0]),
+                        v_cache: whole(&rings[1]),
+                        out: whole(&out1_b),
+                        pos: whole(&pos1_b),
+                        status: whole(&status1_b),
+                    },
+                    RelativeAttentionTile {
+                        first: first1,
+                        count: count1,
+                        input_stride: 0,
+                        query_stride: 0,
+                        side_stride: 0,
+                    },
                 )
                 .unwrap();
-            let status1_b = upload_filled(&ctx, 0, count1 * 4);
-            let out1_b = upload_filled(&ctx, 0, count1 * q_w * 4);
-            ctx.relative_attention_tile(
-                &stream,
-                RelativeAttentionCall {
-                    shape,
-                    kv_format: RelativeKvFormat::F16,
-                    q: whole(&q1_b),
-                    k: whole(&k1_b),
-                    v: whole(&v1_b),
-                    relative: rel_b
-                        .range(0, count1 * query_heads * shape.relative_dims * 4)
-                        .unwrap(),
-                    table: whole(&table_b),
-                    sinks: sink_b.range(0, count1 * query_heads * 4).unwrap(),
-                    gates: gate_b.range(0, count1 * q_w * 4).unwrap(),
-                    k_cache: whole(&rings[0]),
-                    v_cache: whole(&rings[1]),
-                    out: whole(&out1_b),
-                    pos: whole(&pos1_b),
-                    status: whole(&status1_b),
-                },
-                RelativeAttentionTile {
-                    first: first1,
-                    count: count1,
-                    input_stride: 0,
-                    query_stride: 0,
-                    side_stride: 0,
-                },
-            )
-            .unwrap();
-            stream.synchronize().unwrap();
-            let st_bytes = read_bytes(&ctx, &status1_b, count1 * 4);
-            let st0 = i32::from_le_bytes(st_bytes[..4].try_into().unwrap());
-            assert_ne!(
-                st0 & STATUS_INVALID_STEP_STATE,
-                0,
-                "all-NaN row 0 must flag INVALID_STEP_STATE"
-            );
-            assert!(
-                st_bytes[4..].iter().all(|&b| b == 0),
-                "finite rows 1..{count1} must succeed on n_fast=1"
-            );
+                stream.synchronize().unwrap();
+                let st_bytes = read_bytes(&ctx, &status1_b, count1 * 4);
+                let st0 = i32::from_le_bytes(st_bytes[..4].try_into().unwrap());
+                assert_ne!(
+                    st0 & STATUS_INVALID_STEP_STATE,
+                    0,
+                    "{fmt:?}: all-NaN row 0 must flag INVALID_STEP_STATE"
+                );
+                assert!(
+                    st_bytes[4..].iter().all(|&b| b == 0),
+                    "{fmt:?}: finite rows 1..{count1} must succeed on n_fast=1"
+                );
+            }
         }
     }
 }

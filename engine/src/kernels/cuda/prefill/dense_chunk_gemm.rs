@@ -6,10 +6,10 @@
 
 use crate::EngError;
 use crate::kernels::cuda::context::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
-use crate::kernels::cuda::prefill::gemm_dq::GemmDqTypedCall;
+use crate::kernels::cuda::prefill::gemm_dq::{GemmDqTypedCall, gemm_dq_layout_spans};
 use crate::kernels::cuda::prefill::gemm_q::{
-    GemmQDenseNativeCall, GemmQQuantizeCall, GemmQType, check_dense_rules, dense_takes,
-    gemm_q_act_bytes, gemm_q_dense_needs,
+    GemmQDenseNativeCall, GemmQQuantizeCall, GemmQType, check_dense_rules, gemm_q_act_bytes,
+    gemm_q_dense_needs,
 };
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::{BorrowedNativeWeight, NativeBlocks, NativeWeight};
@@ -92,12 +92,14 @@ impl DenseChunkGemm {
 }
 
 /// The prompt-chunk GEMM of a family whose chunk rows pack several activation planes and whose
-/// weights rest as native blocks in its own buffers: one universal Q8_1 input per plane and the
-/// stream-k fixup range on Ampere+, falling back to `gemm_dq` on pre-Ampere devices.
+/// weights rest as native blocks in its own buffers: one reusable universal Q8_1 scratch buffer
+/// (shared sequentially across planes on the same stream to bound VRAM) and the stream-k fixup
+/// range on Ampere+ for `gemm_q`-supported types, falling back to `gemm_dq` for other quant
+/// types, off-grid shapes, and pre-Ampere devices.
 #[derive(Default)]
 pub(crate) struct PlaneGemm {
     fixup: Option<DeviceBuffer>,
-    inputs: Vec<(usize, DeviceBuffer)>,
+    input: Option<DeviceBuffer>,
 }
 
 /// One projection of [`PlaneGemm::project`]: `weight` over the rows of activation plane `plane`
@@ -111,10 +113,82 @@ pub(crate) struct PlaneProjection<'a> {
     pub(crate) ld_y: usize,
 }
 
+fn gemm_dq_fits(
+    quant: QuantType,
+    codes: &DeviceRange<'_>,
+    [rows, cols]: [usize; 2],
+    (m, ld_x, ld_y): (usize, usize, usize),
+) -> bool {
+    let unit = quant.block_size().max(64);
+    let w_align = if matches!(quant, QuantType::Q4K | QuantType::Q5K) {
+        16
+    } else {
+        2
+    };
+    if cols == 0
+        || !cols.is_multiple_of(unit)
+        || rows == 0
+        || m == 0
+        || !codes.offset().is_multiple_of(w_align)
+    {
+        return false;
+    }
+    let Some(need_w) = quant.weight_bytes(rows, cols) else {
+        return false;
+    };
+    codes.bytes() >= need_w && gemm_dq_layout_spans(cols, rows, m, ld_x, ld_y, true).is_some()
+}
+
+fn gemm_q_fits(call: &PlaneProjection<'_>, m: usize) -> bool {
+    let Some(gemm_ty) = GemmQType::of(call.weight.quant()) else {
+        return false;
+    };
+    call.weight.offset().is_multiple_of(16)
+        && check_dense_rules(
+            gemm_ty,
+            call.weight.k(),
+            call.weight.n_rows(),
+            m,
+            call.ld_y,
+            0,
+            false,
+        )
+        .is_ok()
+}
+
+fn launch_dq(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    call: &PlaneProjection<'_>,
+    m: usize,
+) -> Result<(), EngError> {
+    let w_bytes = call
+        .weight
+        .quant()
+        .weight_bytes(call.weight.n_rows(), call.weight.k())
+        .ok_or_else(|| EngError::BadRequest("the plane GEMM weight size overflows".to_owned()))?;
+    let w = call.weight.buffer().range(call.weight.offset(), w_bytes)?;
+    ctx.gemm_dq(
+        stream,
+        call.weight.quant(),
+        GemmDqTypedCall {
+            w,
+            x: call.x,
+            y: call.y,
+            k: call.weight.k(),
+            rows: call.weight.n_rows(),
+            ncols: m,
+            x_col_stride: call.ld_x,
+            y_col_stride: call.ld_y,
+            x_f32: true,
+        },
+    )
+}
+
 impl PlaneGemm {
-    /// The weight of `rows` rows of `cols` values of `ty` at the start of `codes`, when the GEMM
-    /// has a case for its type and shape over `m` rows and the rows at `x` are whole 16-byte
-    /// copies.
+    /// The weight of `rows` rows of `cols` values of `ty` at the start of `codes`, when either
+    /// `gemm_q` or `gemm_dq` has a case for its type and shape over `m` rows and the rows at `x`
+    /// are whole 16-byte copies.
     pub(crate) fn weight<'a>(
         codes: DeviceRange<'a>,
         ty: GgufType,
@@ -122,24 +196,27 @@ impl PlaneGemm {
         (m, x, ld_x): (usize, &DeviceRange<'_>, usize),
         ld_y: usize,
     ) -> Option<BorrowedNativeWeight<'a>> {
-        let quant = QuantType::from_gguf(ty).filter(|&quant| dense_takes(quant))?;
-        let gemm_ty = GemmQType::of(quant)?;
-        let aligned = codes.offset().is_multiple_of(16)
-            && x.offset().is_multiple_of(16)
-            && ld_x.is_multiple_of(4);
-        if !aligned || check_dense_rules(gemm_ty, cols, rows, m, ld_y, 0, false).is_err() {
+        let quant = QuantType::from_gguf(ty)?;
+        let aligned_x = x.offset().is_multiple_of(16) && ld_x.is_multiple_of(4);
+        if !aligned_x {
             return None;
         }
-        let need = gemm_q_dense_needs(gemm_ty, cols, rows, m, ld_y, 0).ok()?;
-        if codes.bytes() < need.w {
+        let fits_gemm_q = GemmQType::of(quant).is_some_and(|gemm_ty| {
+            codes.offset().is_multiple_of(16)
+                && check_dense_rules(gemm_ty, cols, rows, m, ld_y, 0, false).is_ok()
+                && gemm_q_dense_needs(gemm_ty, cols, rows, m, ld_y, 0)
+                    .is_ok_and(|need| codes.bytes() >= need.w)
+        });
+        if !fits_gemm_q && !gemm_dq_fits(quant, &codes, [rows, cols], (m, ld_x, ld_y)) {
             return None;
         }
         BorrowedNativeWeight::new(codes, quant, cols, rows).ok()
     }
 
-    /// Queues `calls` over `m` rows on `stream`: on Ampere+, each activation plane is quantized
-    /// to universal Q8_1 once and read by every `gemm_q` projection over that plane; on
-    /// pre-Ampere GPUs, each projection runs directly through `gemm_dq`.
+    /// Queues `calls` over `m` rows on `stream`: on Ampere+, `gemm_q`-eligible projections are
+    /// grouped by activation plane so each plane is quantized once into the single reusable
+    /// universal Q8_1 buffer, while other quant types and off-grid shapes run directly through
+    /// `gemm_dq`; on pre-Ampere GPUs, every projection runs directly through `gemm_dq`.
     pub(crate) fn project(
         &mut self,
         ctx: &CudaContext,
@@ -147,83 +224,67 @@ impl PlaneGemm {
         calls: &[PlaneProjection<'_>],
         m: usize,
     ) -> Result<(), EngError> {
-        if !ctx.is_ampere()? {
-            for call in calls {
-                let w_bytes = call
-                    .weight
-                    .quant()
-                    .weight_bytes(call.weight.n_rows(), call.weight.k())
-                    .ok_or_else(|| {
-                        EngError::BadRequest("the plane GEMM weight size overflows".to_owned())
-                    })?;
-                let w = call.weight.buffer().range(call.weight.offset(), w_bytes)?;
-                ctx.gemm_dq(
-                    stream,
-                    call.weight.quant(),
-                    GemmDqTypedCall {
-                        w,
-                        x: call.x,
-                        y: call.y,
-                        k: call.weight.k(),
-                        rows: call.weight.n_rows(),
-                        ncols: m,
-                        x_col_stride: call.ld_x,
-                        y_col_stride: call.ld_y,
-                        x_f32: true,
-                    },
-                )?;
+        let ampere = ctx.is_ampere()?;
+        let mut planes: Vec<usize> = Vec::new();
+        for call in calls {
+            if ampere && gemm_q_fits(call, m) {
+                if !planes.contains(&call.plane) {
+                    planes.push(call.plane);
+                }
+            } else {
+                launch_dq(ctx, stream, call, m)?;
             }
+        }
+        if planes.is_empty() {
             return Ok(());
         }
         if self.fixup.is_none() {
             self.fixup = Some(ctx.allocate(ctx.gemm_q_fixup_bytes()?)?);
         }
-        let mut quantized = Vec::new();
-        for call in calls {
-            let key = call.plane;
-            let need = gemm_q_act_bytes(call.weight.k(), m)?;
-            let index = match self.inputs.iter().position(|(held, _)| *held == key) {
-                Some(index) if self.inputs[index].1.bytes() >= need => index,
-                Some(index) => {
-                    self.inputs[index].1 = ctx.allocate(need)?;
-                    index
-                }
-                None => {
-                    self.inputs.push((key, ctx.allocate(need)?));
-                    self.inputs.len() - 1
-                }
+        for plane in planes {
+            let mut group = calls
+                .iter()
+                .filter(|call| call.plane == plane && gemm_q_fits(call, m));
+            let Some(first) = group.next() else {
+                continue;
             };
-            let input = &self.inputs[index].1;
-            let q8_1 = input.range(0, input.bytes())?;
-            if !quantized.contains(&key) {
-                ctx.gemm_q_quantize(
-                    stream,
-                    GemmQQuantizeCall {
-                        k: call.weight.k(),
-                        row_stride: call.ld_x,
-                        m,
-                        x: call.x,
-                        y: q8_1,
-                    },
-                )?;
-                quantized.push(key);
+            let need = gemm_q_act_bytes(first.weight.k(), m)?;
+            if self.input.as_ref().is_none_or(|buf| buf.bytes() < need) {
+                self.input = Some(ctx.allocate(need)?);
             }
+            let input = self.input.as_ref().ok_or_else(|| {
+                EngError::BadRequest("the plane GEMM lost its q8_1 range".to_owned())
+            })?;
+            let q8_1 = input.range(0, input.bytes())?;
+            ctx.gemm_q_quantize(
+                stream,
+                GemmQQuantizeCall {
+                    k: first.weight.k(),
+                    row_stride: first.ld_x,
+                    m,
+                    x: first.x,
+                    y: q8_1,
+                },
+            )?;
             let fixup = self.fixup.as_ref().ok_or_else(|| {
                 EngError::BadRequest("the plane GEMM lost its fixup range".to_owned())
             })?;
-            ctx.gemm_q_dense_native(
-                stream,
-                GemmQDenseNativeCall {
-                    weight: &call.weight,
-                    w_seg: None,
-                    m,
-                    q8_1,
-                    dst: call.y,
-                    ld: call.ld_y,
-                    col_off: 0,
-                    fixup: fixup.range(0, fixup.bytes())?,
-                },
-            )?;
+            let fixup_range = fixup.range(0, fixup.bytes())?;
+            for call in std::iter::once(first).chain(group) {
+                ctx.gemm_q_dense_native(
+                    stream,
+                    GemmQDenseNativeCall {
+                        weight: &call.weight,
+                        w_seg: None,
+                        m,
+                        q8_1,
+                        dst: call.y,
+                        ld: call.ld_y,
+                        col_off: 0,
+                        fixup: fixup_range,
+                    },
+                )?;
+            }
         }
         Ok(())
     }

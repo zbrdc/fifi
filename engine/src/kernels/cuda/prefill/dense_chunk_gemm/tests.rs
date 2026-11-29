@@ -212,3 +212,119 @@ fn the_plane_gemm_matches_the_chunk_gemm_bit_for_bit() {
         }
     }
 }
+
+/// The plane gemm serves non-`gemm_q` quant types (`Q5_K`, `IQ3_XXS`, `IQ4_XS`) via `gemm_dq`
+/// alongside `gemm_q` types (`Q8_0`) across multiple planes while reusing one Q8_1 scratch buffer.
+#[test]
+fn the_plane_gemm_serves_mixed_gemm_q_and_gemm_dq_types() {
+    if !testkit::device_present("the_plane_gemm_serves_mixed_gemm_q_and_gemm_dq_types") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let mut rng = testkit::Rng::new(29);
+    let mut planes = PlaneGemm::default();
+    let (rows, k, m) = (256usize, 512usize, 33usize);
+    let ld_x = k + 64;
+    let ld_y = rows + 4;
+    let x0: Vec<f32> = (0..m * ld_x).map(|_| (rng.normal() as f32) * 0.4).collect();
+    let x1: Vec<f32> = (0..m * ld_x).map(|_| (rng.normal() as f32) * 0.4).collect();
+    let x0_dev = testkit::upload_f32(&ctx, &x0);
+    let x1_dev = testkit::upload_f32(&ctx, &x1);
+    let x0_range = x0_dev.range(0, ((m - 1) * ld_x + k) * 4).expect("x0");
+    let x1_range = x1_dev.range(0, ((m - 1) * ld_x + k) * 4).expect("x1");
+
+    let cases = [
+        (QuantType::Q80, GgufType::Q80, 0usize, x0_range),
+        (QuantType::Q5K, GgufType::Q5K, 0usize, x0_range),
+        (QuantType::Iq3Xxs, GgufType::Iq3Xxs, 1usize, x1_range),
+        (QuantType::Iq4Xs, GgufType::Iq4Xs, 1usize, x1_range),
+        (QuantType::Q4K, GgufType::Q4K, 1usize, x1_range),
+    ];
+    let weights_buf: Vec<_> = cases
+        .iter()
+        .map(|&(ty, _, _, _)| {
+            let bytes = reference::build_weight(ty, rows, k, &mut rng);
+            testkit::upload_bytes(&ctx, &bytes)
+        })
+        .collect();
+    let outs: Vec<_> = cases
+        .iter()
+        .map(|_| testkit::upload_filled(&ctx, 0x5a, m * ld_y * 4))
+        .collect();
+    let refs: Vec<_> = cases
+        .iter()
+        .map(|_| testkit::upload_filled(&ctx, 0x5a, m * ld_y * 4))
+        .collect();
+
+    let calls: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, gguf, plane, x))| {
+            let whole = weights_buf[i]
+                .range(0, weights_buf[i].bytes())
+                .expect("codes");
+            let y = outs[i].range(0, ((m - 1) * ld_y + rows) * 4).expect("y");
+            let weight = PlaneGemm::weight(whole, gguf, [rows, k], (m, &x, ld_x), ld_y)
+                .expect("plane gemm accepts weight");
+            PlaneProjection {
+                weight,
+                plane,
+                x,
+                y,
+                ld_x,
+                ld_y,
+            }
+        })
+        .collect();
+    planes
+        .project(&ctx, &stream, &calls, m)
+        .expect("mixed plane project");
+
+    for (i, &(ty, _, _, x)) in cases.iter().enumerate() {
+        let w = weights_buf[i].range(0, weights_buf[i].bytes()).expect("w");
+        let y = refs[i].range(0, ((m - 1) * ld_y + rows) * 4).expect("ref");
+        if ctx.is_ampere().expect("arch") && GemmQType::of(ty).is_some() {
+            let mut single = PlaneGemm::default();
+            let weight = BorrowedNativeWeight::new(w, ty, k, rows).expect("borrowed");
+            single
+                .project(
+                    &ctx,
+                    &stream,
+                    &[PlaneProjection {
+                        weight,
+                        plane: 0,
+                        x,
+                        y,
+                        ld_x,
+                        ld_y,
+                    }],
+                    m,
+                )
+                .expect("single plane project");
+        } else {
+            ctx.gemm_dq(
+                &stream,
+                ty,
+                GemmDqTypedCall {
+                    w,
+                    x,
+                    y,
+                    k,
+                    rows,
+                    ncols: m,
+                    x_col_stride: ld_x,
+                    y_col_stride: ld_y,
+                    x_f32: true,
+                },
+            )
+            .expect("direct gemm_dq");
+        }
+    }
+    stream.synchronize().expect("drain");
+    for (i, &(ty, _, _, _)) in cases.iter().enumerate() {
+        let got = testkit::read_bytes(&ctx, &outs[i], m * ld_y * 4);
+        let want = testkit::read_bytes(&ctx, &refs[i], m * ld_y * 4);
+        assert_eq!(got, want, "{ty:?} plane gemm differs from reference");
+    }
+}

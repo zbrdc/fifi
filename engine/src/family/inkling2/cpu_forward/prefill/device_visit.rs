@@ -15,6 +15,7 @@ use crate::family::inkling2::{
 };
 use crate::kernels::cuda::{
     CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
+    prefill::gemm_q::M_MAX,
     resident::depth_attention::{MAX_BLOCKS, MAX_STATES},
 };
 
@@ -213,7 +214,7 @@ impl DevicePrompt {
 fn projection_rows(left: usize, capacity: usize, tensor_core: bool) -> usize {
     let rows = left.min(capacity);
     if tensor_core {
-        return rows;
+        return rows.min(M_MAX);
     }
     PROMPT_TILES
         .into_iter()
@@ -239,6 +240,8 @@ fn exact_projections_take_whole_visit_tiles() {
     assert_eq!(runs(30, 1024, false), [30]);
     assert_eq!(runs(512, 1024, true), [512]);
     assert_eq!(runs(512, 300, true), [300, 212]);
+    assert_eq!(runs(2048, 2048, true), [2048]);
+    assert_eq!(runs(5000, 5000, true), [M_MAX, 5000 - M_MAX]);
 }
 
 fn constant(
@@ -336,7 +339,11 @@ impl CpuForward {
         let mut first = 0;
         while first < rows {
             // The attention splits each projected run into its own tiles.
-            let count = projection_rows(rows - first, projected, false);
+            let count = projection_rows(
+                rows - first,
+                projected,
+                Switch::PrefillTensorCoreProjections.on(),
+            );
             let x = prompt
                 .inputs
                 .range(first * row_words * WORD, count * row_words * WORD)?;

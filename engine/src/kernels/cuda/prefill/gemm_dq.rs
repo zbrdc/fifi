@@ -94,7 +94,7 @@ pub(crate) struct GemmDqQ40Call<'b> {
 
 /// The activation and output spans for either layout: row-major packs the full logical
 /// rectangle, token rows need the last column's full stride head plus its tail.
-fn gemm_dq_layout_spans(
+pub(in crate::kernels::cuda::prefill) fn gemm_dq_layout_spans(
     k: usize,
     rows: usize,
     ncols: usize,
