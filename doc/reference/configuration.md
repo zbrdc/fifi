@@ -21,8 +21,8 @@ Example files live in [`engine/config`](../../engine/config/README.md).
 | --- | --- | --- |
 | `id` | yes | Unique engine name. Clients select it with `x-engine`. |
 | `family` | yes | Model family name. See [Models](models.md). |
-| `model_dir` | yes | Checkpoint directory on local storage. See [Local storage](#local-storage). |
-| `tokenizer_dir` | yes | Directory holding `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, and `generation_config.json`. |
+| `model_dir` | yes | Checkpoint directory or `.gguf` file on local storage. See [Local storage](#local-storage). |
+| `tokenizer_dir` | no (for embedded GGUF) | Directory holding `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, and `generation_config.json`, or a `.gguf` file with an embedded vocabulary. May be omitted when `model_dir` is a `.gguf` file or a directory holding a GGUF with an embedded tokenizer (resolves to `model_dir` or its first shard); required otherwise. An explicit `""` is always refused. |
 | `model` | no | Public model name in `/v1/models` and requests. Defaults to `family`. |
 | `qwen36` | no | [Qwen3.6 options](#qwen36). |
 | `nemotron` | `nemotron35` only | [Nemotron options](#nemotron). |

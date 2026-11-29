@@ -800,8 +800,12 @@ fn gguf_tokenizer_check(inspection: &ModelInspection, checks: &mut Vec<Check>) {
         return;
     };
     checks.retain(|check| check.name != "tokenizer files");
-    let built = crate::tokenizer::gguf::GgufTokenizer::read(&path)
-        .and_then(|tokenizer| tokenizer.parts().map(|_| ()));
+    let reader = if crate::family::gguf_select::is_gguf_file(&inspection.weights_path) {
+        crate::tokenizer::gguf::GgufTokenizer::read_alone
+    } else {
+        crate::tokenizer::gguf::GgufTokenizer::read
+    };
+    let built = reader(&path).and_then(|tokenizer| tokenizer.parts().map(|_| ()));
     let file = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

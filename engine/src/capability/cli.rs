@@ -249,7 +249,7 @@ pub fn run(action: &Action) -> Result<(), String> {
             candidate,
             json,
         } => {
-            let default_tokenizer = crate::family::gguf_select::directory_of(model_dir);
+            let default_tokenizer = crate::server::config::default_tokenizer_dir(model_dir);
             let tokenizer = tokenizer_dir.as_deref().unwrap_or(&default_tokenizer);
             let facts = super::probe::probe();
             let report = super::preflight::preflight(model_dir, tokenizer, candidate, &facts)

@@ -29,6 +29,7 @@ use crate::family::qwen::qwen36::{
 use crate::family::qwen::sensenova;
 use crate::server::config::{
     Config, EngineConfig, RAON1_FAMILY, StartupError, check_sensenova_tokenizer_path,
+    default_tokenizer_dir,
 };
 
 /// Families detected from `config.json` model types. GGUF-only families are
@@ -331,24 +332,6 @@ pub(crate) struct Discovered {
     pub(crate) weight_format: &'static str,
     pub(crate) qwen36: Option<Q36Options>,
     pub(crate) tokenizer_dir: PathBuf,
-}
-
-/// Where the tokenizer is read from when `--tokenizer-dir` is not given: the model directory; for
-/// a model path that is one GGUF file, the file itself, whose header carries the vocabulary and the
-/// chat template. A sibling `tokenizer.json` is never taken for a lone file, because it may belong
-/// to another model in the same directory: pass the directory to use its files.
-fn default_tokenizer_dir(model: &Path) -> PathBuf {
-    if crate::family::gguf_select::is_gguf_file(model) {
-        let first = crate::family::gguf_select::first_shard(model);
-        // An Inkling text checkpoint reads its sidecars from the parent; every other
-        // bare GGUF is its own tokenizer.
-        if crate::capability::inspect::gguf_is_inkling(&first) {
-            return crate::family::gguf_select::directory_of(&first);
-        }
-        first
-    } else {
-        model.to_path_buf()
-    }
 }
 
 /// Inspect the model path and choose family, format, and options.

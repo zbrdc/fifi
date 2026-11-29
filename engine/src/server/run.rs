@@ -415,10 +415,10 @@ pub(crate) fn start_one(
             describe(&error)
         ))
     })?;
-    // A Raon-1 directory has no `generation_config.json`: its sampling defaults come
-    // from the weights file's header, and the start line names that file.
-    let (loaded, defaults_directory) = if let Some((file, values)) = header_defaults(config)
-        .map_err(|error| {
+    // A Raon-1 directory or GGUF without `generation_config.json` reads sampling defaults
+    // from the weights file's header, and the start line names that file directly.
+    let (loaded, defaults_source) = if let Some((file, values)) =
+        header_defaults(config).map_err(|error| {
             StartupError(format!(
                 "engine {} failed to start: {}",
                 config.id,
@@ -437,16 +437,18 @@ pub(crate) fn start_one(
     {
         (
             SamplingDefaults::of_lone_file(),
-            crate::family::gguf_select::directory_of(&config.model_dir),
+            crate::family::gguf_select::directory_of(&config.model_dir)
+                .join("generation_config.json"),
         )
     } else {
-        load_sampling_defaults(config).map_err(|error| {
+        let (loaded, directory) = load_sampling_defaults(config).map_err(|error| {
             StartupError(format!(
                 "engine {} failed to start: {}",
                 config.id,
                 describe(&error)
             ))
-        })?
+        })?;
+        (loaded, directory.join("generation_config.json"))
     };
     // Resolve the flag once, before anything consumes it: Flint's env
     // opt-in is checked first (it only reads the engine's own options),
@@ -518,12 +520,16 @@ pub(crate) fn start_one(
     // The env rollback (ENGINESRV_THINK_REPLAY=0) resolved inside
     // the template already wins over anything set here.
     apply_replay_overrides(&config.id, &mut bundle, config)?;
-    let generation = defaults_directory.join("generation_config.json");
     // The label comes from the loader result, not from a second `exists` call, so the file
     // cannot change between the read and the log line.
     eprintln!(
         "{}",
-        defaults_line(&config.id, &generation, &loaded.values, loaded.from_file)
+        defaults_line(
+            &config.id,
+            &defaults_source,
+            &loaded.values,
+            loaded.from_file
+        )
     );
     if config.family == flint::FAMILY {
         eprintln!(
@@ -586,9 +592,9 @@ fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
 }
 
 /// The sampling defaults that the weights file of a family carries in its header, with the file
-/// they came from. A Raon-1 entry reads its file; any other GGUF directory without a
-/// `generation_config.json` reads the first GGUF that carries a vocabulary. `None` when there is
-/// no such file.
+/// they came from. A Raon-1 entry reads its file; a lone GGUF file reads its own first shard
+/// without scanning siblings; any other GGUF directory without a `generation_config.json` reads
+/// the first GGUF that carries a vocabulary. `None` when there is no such file.
 fn header_defaults(
     config: &EngineConfig,
 ) -> Result<Option<(std::path::PathBuf, SamplingDefaults)>, EngError> {
@@ -596,9 +602,16 @@ fn header_defaults(
         crate::family::gguf_select::of_architecture(&config.model_dir, RAON1_ARCHITECTURE)?[0]
             .path
             .clone()
+    } else if crate::family::gguf_select::is_gguf_file(&config.model_dir) {
+        let first = crate::family::gguf_select::first_shard(&config.model_dir);
+        match crate::tokenizer::gguf::vocabulary_gguf(&first)? {
+            Some(file) => file,
+            None => return Ok(None),
+        }
+    } else if config.model_dir.join("generation_config.json").is_file() {
+        return Ok(None);
     } else {
-        let directory = crate::family::gguf_select::directory_of(&config.model_dir);
-        match crate::tokenizer::gguf::vocabulary_gguf(&directory)? {
+        match crate::tokenizer::gguf::vocabulary_gguf(&config.model_dir)? {
             Some(file) => file,
             None => return Ok(None),
         }
@@ -2097,6 +2110,46 @@ mod tests {
             absent,
             "engine e1: sampling defaults temperature 0.7, top_p 1, top_k 0 \
              (unused/generation_config.json absent; contract defaults)"
+        );
+    }
+
+    #[test]
+    fn header_defaults_reads_lone_gguf_without_scanning_siblings() {
+        use crate::tokenizer::gguf::tests::tiny_gguf;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sibling = dir.path().join("a_sibling.gguf");
+        let target = dir.path().join("b_target.gguf");
+        // tiny_gguf embeds temp=0.8; write a valid vocab GGUF at both paths so we can distinguish
+        // which exact file header_defaults selects.
+        let bytes = tiny_gguf("qwen35moe", "gpt2", "qwen2");
+        std::fs::write(&sibling, &bytes).expect("write sibling");
+        std::fs::write(&target, &bytes).expect("write target");
+
+        let mut cfg = engine_of("qwen3_6_35b_a3b", None);
+        cfg.model_dir = target.clone();
+        cfg.tokenizer_dir = target.clone();
+        let (file, defaults) = super::header_defaults(&cfg)
+            .expect("header_defaults")
+            .expect("lone gguf yields header defaults");
+        assert_eq!(
+            file, target,
+            "lone GGUF must read its own header, not alphabetically-earlier sibling"
+        );
+        assert!((defaults.temperature - 0.8).abs() < 1e-6);
+
+        // A directory with generation_config.json lets load_sampling_defaults take precedence.
+        cfg.model_dir = dir.path().to_path_buf();
+        cfg.tokenizer_dir = dir.path().to_path_buf();
+        std::fs::write(
+            dir.path().join("generation_config.json"),
+            r#"{"temperature": 0.6}"#,
+        )
+        .expect("write generation_config");
+        assert!(
+            super::header_defaults(&cfg)
+                .expect("header_defaults with generation_config")
+                .is_none()
         );
     }
 

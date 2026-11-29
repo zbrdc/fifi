@@ -142,6 +142,10 @@ pub(crate) struct Config {
 pub(crate) struct EngineConfig {
     pub(crate) id: String,
     pub(crate) model_dir: PathBuf,
+    /// Directory or GGUF file holding the tokenizer. May be omitted (or `null`) when
+    /// `model_dir` is a `.gguf` file or a directory containing a GGUF with an embedded
+    /// vocabulary; an explicit empty string `""` is always refused.
+    #[serde(default, deserialize_with = "deserialize_tokenizer_dir")]
     pub(crate) tokenizer_dir: PathBuf,
     pub(crate) family: String,
     pub(crate) model: Option<String>,
@@ -228,6 +232,39 @@ pub(crate) struct FakeOptions {
     pub(crate) token_delay_ms: u64,
 }
 
+/// Rejects an explicit `"tokenizer_dir": ""` while allowing omitted or `null` values to resolve
+/// against an embedded-tokenizer GGUF in [`Config::resolve_tokenizer_dirs_collect`].
+fn deserialize_tokenizer_dir<'de, D>(deserializer: D) -> Result<PathBuf, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<PathBuf>::deserialize(deserializer)? {
+        None => Ok(PathBuf::new()),
+        Some(path) if path.as_os_str().is_empty() => {
+            Err(serde::de::Error::custom("tokenizer_dir must not be empty"))
+        }
+        Some(path) => Ok(path),
+    }
+}
+
+/// Where the tokenizer is read from when `tokenizer_dir` / `--tokenizer-dir` is omitted:
+/// for a GGUF file path (`.gguf` or GGUF magic), the first shard itself so its embedded header
+/// supplies the vocabulary and chat template without reading unrelated sibling files (except
+/// Inkling text checkpoints, which keep sidecars in their parent directory); for a directory,
+/// the directory itself.
+pub(crate) fn default_tokenizer_dir(model: &Path) -> PathBuf {
+    if crate::family::gguf_select::is_gguf_file(model) || crate::family::gguf_select::is_gguf(model)
+    {
+        let first = crate::family::gguf_select::first_shard(model);
+        if crate::capability::inspect::gguf_is_inkling(&first) {
+            return crate::family::gguf_select::directory_of(&first);
+        }
+        first
+    } else {
+        model.to_path_buf()
+    }
+}
+
 /// SenseNova always builds the tokenizer from the GGUF it loads. Accept the model path itself
 /// (the normal config convention), or the first shard for a file in a split set.
 pub(crate) fn check_sensenova_tokenizer_path(
@@ -295,9 +332,87 @@ impl Config {
             .map_err(|error| StartupError(format!("cannot read {}: {error}", path.display())))?;
         let mut config: Config = serde_json::from_str(&text)
             .map_err(|error| StartupError(format!("cannot parse {}: {error}", path.display())))?;
+        config.resolve_tokenizer_dirs()?;
         config.fold_kv_cache()?;
         config.check()?;
         Ok(config)
+    }
+
+    fn resolve_tokenizer_dirs(&mut self) -> Result<(), StartupError> {
+        let mut errors = Vec::new();
+        self.resolve_tokenizer_dirs_collect(&mut errors);
+        match errors.into_iter().next() {
+            Some(first) => Err(StartupError(first)),
+            None => Ok(()),
+        }
+    }
+
+    /// Resolves omitted (`None`) `tokenizer_dir` entries to `model_dir` (or its first GGUF shard)
+    /// only when the entry is a GGUF file or a directory holding a GGUF with an embedded
+    /// vocabulary. Non-GGUF entries and the `fake` family still require an explicit
+    /// `tokenizer_dir`.
+    fn resolve_tokenizer_dirs_collect(&mut self, errors: &mut Vec<String>) {
+        for (index, engine) in self.engines.iter_mut().enumerate() {
+            if !engine.tokenizer_dir.as_os_str().is_empty()
+                || engine.model_dir.as_os_str().is_empty()
+            {
+                continue;
+            }
+            if engine.family == FAKE_FAMILY {
+                errors.push(format!(
+                    "engines[{index}].tokenizer_dir is required for the {FAKE_FAMILY} family"
+                ));
+                continue;
+            }
+            let gguf_path = crate::family::gguf_select::is_gguf_file(&engine.model_dir)
+                || crate::family::gguf_select::is_gguf(&engine.model_dir);
+            if gguf_path {
+                let resolved = default_tokenizer_dir(&engine.model_dir);
+                if engine.model_dir.exists()
+                    && (crate::family::gguf_select::is_gguf_file(&resolved)
+                        || crate::family::gguf_select::is_gguf(&resolved))
+                {
+                    match crate::tokenizer::gguf::vocabulary_gguf(&resolved) {
+                        Ok(Some(_)) => engine.tokenizer_dir = resolved,
+                        Ok(None) => errors.push(format!(
+                            "engines[{index}].tokenizer_dir was omitted, but {} has no embedded GGUF vocabulary and chat template; pass tokenizer_dir explicitly",
+                            resolved.display()
+                        )),
+                        Err(error) => errors.push(format!(
+                            "engines[{index}].tokenizer_dir was omitted and {} could not be inspected: {}",
+                            resolved.display(),
+                            error.describe()
+                        )),
+                    }
+                } else {
+                    engine.tokenizer_dir = resolved;
+                }
+                continue;
+            }
+            if engine.model_dir.is_dir() {
+                match crate::tokenizer::gguf::vocabulary_gguf(&engine.model_dir) {
+                    Ok(Some(_)) => {
+                        engine.tokenizer_dir = engine.model_dir.clone();
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        errors.push(format!(
+                            "engines[{index}].tokenizer_dir was omitted and {} could not be inspected: {}",
+                            engine.model_dir.display(),
+                            error.describe()
+                        ));
+                        continue;
+                    }
+                }
+            } else if engine.family == SENSENOVA_FAMILY && !engine.model_dir.exists() {
+                engine.tokenizer_dir = engine.model_dir.clone();
+                continue;
+            }
+            errors.push(format!(
+                "engines[{index}].tokenizer_dir is required unless model_dir is a .gguf file or a directory holding a GGUF with an embedded tokenizer"
+            ));
+        }
     }
 
     /// Moves each engine's `kv_cache` into the options object of its family, which is where the
@@ -471,6 +586,7 @@ impl Config {
                 ));
             }
             if engine.family == SENSENOVA_FAMILY
+                && !engine.tokenizer_dir.as_os_str().is_empty()
                 && let Err(error) =
                     check_sensenova_tokenizer_path(&engine.model_dir, &engine.tokenizer_dir)
             {
@@ -594,6 +710,7 @@ pub fn preflight_config_errors(
         .map_err(|error| vec![format!("cannot parse {}: {error}", path.display())])?;
 
     let mut errors = Vec::new();
+    config.resolve_tokenizer_dirs_collect(&mut errors);
     config.fold_kv_cache_collect(&mut errors);
     config.collect_check_errors(&mut errors);
 
@@ -626,19 +743,18 @@ pub fn preflight_config_errors(
     }
 
     for (index, engine) in config.engines.iter().enumerate() {
-        if !engine.model_dir.as_os_str().is_empty() && !engine.model_dir.exists() {
+        let model_missing = !engine.model_dir.as_os_str().is_empty() && !engine.model_dir.exists();
+        if model_missing {
             errors.push(format!(
                 "engines[{index}] ({}): model_dir {} does not exist",
                 engine.id,
                 engine.model_dir.display()
             ));
         }
-        if engine.tokenizer_dir.as_os_str().is_empty() {
-            errors.push(format!(
-                "engines[{index}] ({}): tokenizer_dir must not be empty",
-                engine.id
-            ));
-        } else if !engine.tokenizer_dir.exists() {
+        if !engine.tokenizer_dir.as_os_str().is_empty()
+            && !engine.tokenizer_dir.exists()
+            && !(model_missing && engine.tokenizer_dir == engine.model_dir)
+        {
             errors.push(format!(
                 "engines[{index}] ({}): tokenizer_dir {} does not exist",
                 engine.id,
@@ -1704,5 +1820,166 @@ mod tests {
             .try_to_slo_config()
             .is_err()
         );
+    }
+
+    #[test]
+    fn omitted_tokenizer_dir_resolves_for_embedded_gguf_and_refuses_non_gguf() {
+        use crate::tokenizer::gguf::tests::{gguf_file, tiny_gguf};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vocab_bytes = tiny_gguf("qwen35moe", "gpt2", "qwen2");
+
+        // 1. Lone .gguf file with embedded vocabulary resolves tokenizer_dir to itself.
+        let lone = dir.path().join("community-q4.gguf");
+        std::fs::write(&lone, &vocab_bytes).expect("write lone gguf");
+        let cfg_text = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "engines": [{
+                "id": "q36",
+                "family": "qwen3_6_35b_a3b",
+                "model_dir": lone,
+            }]
+        })
+        .to_string();
+        let cfg_path = write(dir.path(), &cfg_text);
+        let parsed = Config::from_file(&cfg_path).expect("lone gguf without tokenizer_dir");
+        assert_eq!(parsed.engines[0].tokenizer_dir, lone);
+        let summary = super::preflight_config(&cfg_path, |_| Some("secret".into()))
+            .expect("preflight accepts omitted tokenizer_dir on embedded gguf");
+        assert_eq!(summary.engines[0].tokenizer_dir, lone);
+
+        // 2. Explicit null resolves identically to omitted.
+        let null_text = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "engines": [{
+                "id": "q36",
+                "family": "qwen3_6_35b_a3b",
+                "model_dir": lone,
+                "tokenizer_dir": serde_json::Value::Null,
+            }]
+        })
+        .to_string();
+        let parsed_null = load(&null_text).expect("null tokenizer_dir on embedded gguf");
+        assert_eq!(parsed_null.engines[0].tokenizer_dir, lone);
+
+        // 3. Directory holding an embedded-vocab GGUF resolves tokenizer_dir to the directory.
+        let gguf_dir = dir.path().join("gguf-dir");
+        std::fs::create_dir(&gguf_dir).expect("mkdir gguf_dir");
+        std::fs::write(gguf_dir.join("weights.gguf"), &vocab_bytes).expect("write dir gguf");
+        let dir_text = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "engines": [{
+                "id": "bolt",
+                "family": "gemma4",
+                "model_dir": gguf_dir,
+            }]
+        })
+        .to_string();
+        let dir_cfg = write(dir.path(), &dir_text);
+        let parsed_dir = Config::from_file(&dir_cfg).expect("gguf dir without tokenizer_dir");
+        assert_eq!(parsed_dir.engines[0].tokenizer_dir, gguf_dir);
+        let summary_dir = super::preflight_config(&dir_cfg, |_| Some("secret".into()))
+            .expect("preflight accepts gguf dir without tokenizer_dir");
+        assert_eq!(summary_dir.engines[0].tokenizer_dir, gguf_dir);
+
+        // 4. Split GGUF shard 2 resolves tokenizer_dir to shard 1 (which carries the header).
+        let split_dir = dir.path().join("split");
+        std::fs::create_dir(&split_dir).expect("mkdir split");
+        let shard1 = split_dir.join("model-00001-of-00002.gguf");
+        let shard2 = split_dir.join("model-00002-of-00002.gguf");
+        std::fs::write(&shard1, &vocab_bytes).expect("write shard1");
+        std::fs::write(&shard2, gguf_file(&[])).expect("write shard2");
+        let split_text = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "engines": [{
+                "id": "q36",
+                "family": "qwen3_6_35b_a3b",
+                "model_dir": shard2,
+            }]
+        })
+        .to_string();
+        let parsed_split = load(&split_text).expect("split shard2 resolves to shard1");
+        assert_eq!(parsed_split.engines[0].tokenizer_dir, shard1);
+
+        // 5. Explicit empty string "" is always refused, even on a valid embedded GGUF.
+        let empty_tok = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "engines": [{
+                "id": "q36",
+                "family": "qwen3_6_35b_a3b",
+                "model_dir": lone,
+                "tokenizer_dir": "",
+            }]
+        })
+        .to_string();
+        let empty_err = message(load(&empty_tok));
+        assert!(
+            empty_err.contains("tokenizer_dir must not be empty"),
+            "{empty_err}"
+        );
+
+        // 6. A GGUF file on disk with no embedded vocabulary is refused when tokenizer_dir is omitted.
+        let bare_gguf = dir.path().join("no-vocab.gguf");
+        std::fs::write(&bare_gguf, gguf_file(&[])).expect("write bare gguf");
+        let novocab_text = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "engines": [{
+                "id": "q36",
+                "family": "qwen3_6_35b_a3b",
+                "model_dir": bare_gguf,
+            }]
+        })
+        .to_string();
+        let novocab_err = message(load(&novocab_text));
+        assert!(
+            novocab_err.contains("no embedded GGUF vocabulary"),
+            "{novocab_err}"
+        );
+
+        // 7. Fake family and non-GGUF directories still refuse omitted tokenizer_dir.
+        let fake_omitted = VALID.replace(r#""tokenizer_dir": "t", "#, "");
+        let fake_err = message(load(&fake_omitted));
+        assert!(
+            fake_err.contains("required for the fake family"),
+            "{fake_err}"
+        );
+
+        let plain_dir = dir.path().join("safetensors-only");
+        std::fs::create_dir(&plain_dir).expect("mkdir plain_dir");
+        let plain_text = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "engines": [{
+                "id": "q36",
+                "family": "qwen3_6_35b_a3b",
+                "model_dir": plain_dir,
+            }]
+        })
+        .to_string();
+        let plain_err = message(load(&plain_text));
+        assert!(
+            plain_err.contains("required unless model_dir is a .gguf file"),
+            "{plain_err}"
+        );
+
+        // 8. SenseNova with omitted tokenizer_dir on an embedded GGUF resolves cleanly.
+        let sn_text = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "engines": [{
+                "id": "sn",
+                "family": "sensenova",
+                "model_dir": lone,
+            }]
+        })
+        .to_string();
+        let sn = load(&sn_text).expect("sensenova omitted tokenizer_dir");
+        assert_eq!(sn.engines[0].tokenizer_dir, lone);
     }
 }
