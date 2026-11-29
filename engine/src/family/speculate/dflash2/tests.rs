@@ -706,39 +706,61 @@ fn cuda_dflash2_matches_cpu_parity() {
         cuda: &cuda,
     };
     let lineage = Arc::new(());
-    let features: Vec<Arc<[f32]>> = (0..5)
-        .map(|t| {
-            Arc::<[f32]>::from(
-                (0..32)
-                    .map(|i| ((t * 32 + i) as f32 * 0.07).sin())
-                    .collect::<Vec<_>>(),
+    let make_feat = |t: usize, salt: f32| -> Arc<[f32]> {
+        Arc::<[f32]>::from(
+            (0..32)
+                .map(|i| ((t * 32 + i) as f32 * 0.07 + salt).sin())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut features: Vec<Arc<[f32]>> = (0..5).map(|t| make_feat(t, 0.0)).collect();
+    let mut history = vec![1, 2, 3, 4, 5, 6];
+    for (stage, extra, rollback) in [
+        ("cold", 0usize, false),
+        ("incremental", 3, false),
+        ("ring_wrap", 16, false),
+        ("rollback", 0, true),
+    ] {
+        let lin = if rollback {
+            features.truncate(7);
+            history.truncate(8);
+            features[6] = make_feat(6, 1.3);
+            Arc::new(())
+        } else {
+            let base = features.len();
+            for dt in 0..extra {
+                features.push(make_feat(base + dt, 0.0));
+                history.push(((base + dt + 2) % 30) as u32);
+            }
+            Arc::clone(&lineage)
+        };
+        let cpu_prop = cpu
+            .propose_conditioned(
+                &history,
+                3,
+                Some(TargetConditioning {
+                    features: &features,
+                    lineage: &lin,
+                    output: &output,
+                }),
             )
-        })
-        .collect();
-    let history = [1, 2, 3, 4, 5, 6];
-    let cpu_prop = cpu
-        .propose_conditioned(
-            &history,
-            3,
-            Some(TargetConditioning {
-                features: &features,
-                lineage: &lineage,
-                output: &output,
-            }),
-        )
-        .unwrap();
-    let gpu_prop = gpu
-        .propose_conditioned(
-            &history,
-            3,
-            Some(TargetConditioning {
-                features: &features,
-                lineage: &lineage,
-                output: &output,
-            }),
-        )
-        .unwrap();
-    assert_eq!(cpu_prop.tokens, gpu_prop.tokens);
+            .unwrap();
+        let gpu_prop = gpu
+            .propose_conditioned(
+                &history,
+                3,
+                Some(TargetConditioning {
+                    features: &features,
+                    lineage: &lin,
+                    output: &output,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            cpu_prop.tokens, gpu_prop.tokens,
+            "CUDA vs CPU mismatch at {stage}"
+        );
+    }
 
     // Optional real-checkpoint CUDA vs CPU parity + latency check when env var is supplied.
     for (label, env_key) in [

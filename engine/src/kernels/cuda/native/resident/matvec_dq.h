@@ -34,6 +34,22 @@ typedef struct inference_cuda_matvec_dq_args {
 int inference_cuda_matvec_dq_launch(const inference_cuda_matvec_dq_args *args,
                                     void *stream, int *out_stage);
 
+typedef struct inference_cuda_matvec_dq_cols_args {
+    const void *w; /* native blocks [rows][k / 256], 16-byte aligned */
+    const void *x; /* f32 in [ncols][k], 16-byte aligned */
+    float *y;      /* f32 out [ncols][y_ld] (first rows elements per col), 4-byte aligned */
+    int k;         /* a positive multiple of 256 */
+    int rows;      /* any positive count (the kernel owns whole rows) */
+    int ncols;     /* 1..=8 */
+    int y_ld;      /* stride between output columns in f32 elements (>= rows) */
+    int type;      /* INFERENCE_CUDA_TYPE_Q4_K, Q5_K, Q6_K or Q8_0 */
+} inference_cuda_matvec_dq_cols_args;
+
+/* Batched multi-column decode dq matvec (ncols 1..=8), reading each weight block once across
+ * columns and matching inference_cuda_matvec_dq_launch bit-for-bit per column. */
+int inference_cuda_matvec_dq_cols_launch(const inference_cuda_matvec_dq_cols_args *args,
+                                         void *stream, int *out_stage);
+
 #ifdef __cplusplus
 }
 static_assert(sizeof(inference_cuda_matvec_dq_args) == 40 &&
@@ -44,6 +60,16 @@ static_assert(sizeof(inference_cuda_matvec_dq_args) == 40 &&
                   offsetof(inference_cuda_matvec_dq_args, rows) == 28 &&
                   offsetof(inference_cuda_matvec_dq_args, type) == 32,
               "inference_cuda_matvec_dq_args layout");
+static_assert(sizeof(inference_cuda_matvec_dq_cols_args) == 48 &&
+                  offsetof(inference_cuda_matvec_dq_cols_args, w) == 0 &&
+                  offsetof(inference_cuda_matvec_dq_cols_args, x) == 8 &&
+                  offsetof(inference_cuda_matvec_dq_cols_args, y) == 16 &&
+                  offsetof(inference_cuda_matvec_dq_cols_args, k) == 24 &&
+                  offsetof(inference_cuda_matvec_dq_cols_args, rows) == 28 &&
+                  offsetof(inference_cuda_matvec_dq_cols_args, ncols) == 32 &&
+                  offsetof(inference_cuda_matvec_dq_cols_args, y_ld) == 36 &&
+                  offsetof(inference_cuda_matvec_dq_cols_args, type) == 40,
+              "inference_cuda_matvec_dq_cols_args layout");
 #endif
 
 #endif /* INFERENCE_CUDA_RESIDENT_MATVEC_DQ_H */

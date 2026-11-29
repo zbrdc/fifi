@@ -167,6 +167,10 @@ impl Dflash2Drafter {
     /// Drops cached committed K/V rows (e.g. on session reset).
     pub(crate) fn invalidate_cache(&mut self) {
         self.kv_cache.invalidate();
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Some(device) = self.device.as_mut() {
+            device.invalidate_cache();
+        }
     }
 
     pub(crate) fn config(&self) -> &Dflash2Config {

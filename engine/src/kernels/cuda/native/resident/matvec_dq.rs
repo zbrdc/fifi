@@ -43,6 +43,30 @@ const _: () = assert!(
         && offset_of!(MatvecDqArgsRepr, ty) == 32
 );
 
+#[repr(C)]
+struct MatvecDqColsArgsRepr {
+    w: *const c_void,
+    x: *const c_void,
+    y: *mut f32,
+    k: c_int,
+    rows: c_int,
+    ncols: c_int,
+    y_ld: c_int,
+    ty: c_int,
+}
+
+const _: () = assert!(
+    size_of::<MatvecDqColsArgsRepr>() == 48
+        && offset_of!(MatvecDqColsArgsRepr, w) == 0
+        && offset_of!(MatvecDqColsArgsRepr, x) == 8
+        && offset_of!(MatvecDqColsArgsRepr, y) == 16
+        && offset_of!(MatvecDqColsArgsRepr, k) == 24
+        && offset_of!(MatvecDqColsArgsRepr, rows) == 28
+        && offset_of!(MatvecDqColsArgsRepr, ncols) == 32
+        && offset_of!(MatvecDqColsArgsRepr, y_ld) == 36
+        && offset_of!(MatvecDqColsArgsRepr, ty) == 40
+);
+
 unsafe extern "C" {
     #[link_name = "inference_cuda_matvec_dq_launch"]
     fn matvec_dq_launch_raw(
@@ -50,6 +74,92 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_matvec_dq_cols_launch"]
+    fn matvec_dq_cols_launch_raw(
+        args: *const MatvecDqColsArgsRepr,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+}
+
+/// Multi-column decode dq matvec (`ncols` in `1..=8`, strided output columns `y_ld >= rows`).
+pub(in crate::kernels::cuda) struct MatvecDqColsRaw<'a> {
+    pub(in crate::kernels::cuda) ty: QuantType,
+    pub(in crate::kernels::cuda) w: RawRange<'a>,
+    pub(in crate::kernels::cuda) x: RawRange<'a>,
+    pub(in crate::kernels::cuda) y: RawRange<'a>,
+    pub(in crate::kernels::cuda) k: usize,
+    pub(in crate::kernels::cuda) rows: usize,
+    pub(in crate::kernels::cuda) ncols: usize,
+    pub(in crate::kernels::cuda) y_ld: usize,
+}
+
+fn check_matvec_dq_cols(call: &MatvecDqColsRaw<'_>) -> Result<(), DeviceFailure> {
+    let (k, rows, ncols, y_ld) = (call.k, call.rows, call.ncols, call.y_ld);
+    if !crate::kernels::cuda::resident::matvec_dq::serves(call.ty)
+        || !(1..=8).contains(&ncols)
+        || y_ld < rows
+    {
+        return Err(invalid_argument());
+    }
+    let need_w = call.ty.weight_bytes(rows, k);
+    let need_x = ncols.checked_mul(k).and_then(|n| n.checked_mul(4));
+    let need_y = (ncols - 1)
+        .checked_mul(y_ld)
+        .and_then(|n| n.checked_add(rows))
+        .and_then(|n| n.checked_mul(4));
+    let ints = [
+        c_int::try_from(k).ok(),
+        c_int::try_from(rows).ok(),
+        c_int::try_from(ncols).ok(),
+        c_int::try_from(y_ld).ok(),
+    ];
+    let Some(need_w) = need_w else {
+        return Err(invalid_argument());
+    };
+    let Some((need_x, need_y)) = need_x.zip(need_y) else {
+        return Err(invalid_argument());
+    };
+    let aligned = call.w.offset.is_multiple_of(16)
+        && call.x.offset.is_multiple_of(16)
+        && call.y.offset.is_multiple_of(4);
+    let y = Span::of(&call.y, need_y);
+    let apart = y.apart(&Span::of(&call.w, need_w)) && y.apart(&Span::of(&call.x, need_x));
+    if ints.iter().any(|int| int.is_none())
+        || !aligned
+        || !apart
+        || call.w.bytes < need_w
+        || call.x.bytes < need_x
+        || call.y.bytes < need_y
+        || k == 0
+        || !k.is_multiple_of(256)
+        || rows == 0
+    {
+        return Err(invalid_argument());
+    }
+    Ok(())
+}
+
+pub(in crate::kernels::cuda) fn matvec_dq_cols_launch(
+    stream: &RawStream,
+    call: &MatvecDqColsRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    check_matvec_dq_cols(call)?;
+    let mut stage = STAGE_NONE;
+    // SAFETY: `check_matvec_dq_cols` proved `w`, `x`, and `y` in-bounds, aligned, and `y`
+    // disjoint from `w` and `x`; the native entry repeats these checks on the addresses.
+    let args = MatvecDqColsArgsRepr {
+        w: call.w.address().cast_const(),
+        x: call.x.address().cast_const(),
+        y: call.y.address().cast::<f32>(),
+        k: c_int::try_from(call.k).map_err(|_| invalid_argument())?,
+        rows: c_int::try_from(call.rows).map_err(|_| invalid_argument())?,
+        ncols: c_int::try_from(call.ncols).map_err(|_| invalid_argument())?,
+        y_ld: c_int::try_from(call.y_ld).map_err(|_| invalid_argument())?,
+        ty: call.ty.ggml(),
+    };
+    let status = unsafe { matvec_dq_cols_launch_raw(&args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
 }
 
 /// The decode dq matvec call: `w` native blocks of Q4_K or Q6_K, `x` f32 with `k` values at a

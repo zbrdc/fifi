@@ -81,6 +81,7 @@ pub(in crate::kernels::cuda) mod cert_head_screen;
 pub(in crate::kernels::cuda) mod correct_draft_logits_bf16;
 pub(in crate::kernels::cuda) mod dense_gemv;
 pub(in crate::kernels::cuda) mod depth_attention;
+pub(in crate::kernels::cuda) mod dflash2_ops;
 pub(in crate::kernels::cuda) mod draft_attention_bf16;
 pub(in crate::kernels::cuda) mod embed;
 pub(in crate::kernels::cuda) mod exl3;

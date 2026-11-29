@@ -1,27 +1,34 @@
-//! CUDA linear projection backend for the shared DFlash2 drafter.
+//! GPU-resident CUDA execution backend for the shared DFlash2 block drafter.
 //!
-//! Uploads the `2 + 9 * block_count` dense projection matrices (`fc.weight`, `selector_hidden.weight`,
-//! and per-layer attention/FFN/conv projections) in their native GGUF quantization (`Q8_0`, `BF16`,
-//! `F16`, `F32`) and executes them through the shared `dense_gemv` kernel. Wide matrices such as
-//! `fc.weight` (whose concatenated target taps exceed `dense_gemv`'s 12,288-column kernel cap, e.g.
-//! `20,480` on SenseNova-Loop and `51,200` on Raon-1) are transparently split along columns into
-//! block-aligned slices and summed across slices. Selector codebooks (`selector_predecessor.weight`,
-//! `selector_successor.weight`) remain on host because only `1 + selector_top_k` rows are read per
-//! draft position.
+//! Uploads all `2 + 9 * block_count` projection matrices (`fc.weight`, `selector_hidden.weight`,
+//! and per-layer attention/FFN/conv projections) plus the `2 + 6 * block_count` F32 norm and
+//! `conv_base` tensors, along with per-layer device ring KV caches and reusable scratch buffers.
+//! [`Dflash2Cuda::forward_hidden_and_selector_cached`] runs the full multi-layer DFlash2 forward
+//! pass and `selector_hidden` projection on a single CUDA stream with zero inter-layer host
+//! round-trips, downloading only the final draft hidden states and selector projections.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use super::{Dflash2Config, bad, block::Rows};
+use super::{
+    Dflash2Config, bad,
+    block::{Rows, row_fingerprint},
+};
 use crate::{
     EngError,
+    family::speculate::driver::TargetConditioning,
     kernels::cuda::{
-        BorrowedNativeWeight, CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceStream,
+        BorrowedNativeWeight, CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
         prefill::gemm_q::{
             self, GemmQDenseNativeCall, GemmQQuantizeCall, gemm_q_act_bytes,
             gemm_q_fixup_bytes_for_sm,
         },
         resident::{
             dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape, dense_gemv_bytes},
+            dflash2_ops::{
+                Dflash2AddInplaceCall, Dflash2AttendCall, Dflash2ConvCall, Dflash2KvAppendCall,
+                Dflash2RmsNormCall, Dflash2RopeCall, Dflash2SliceColsCall, Dflash2SwigluCall,
+            },
             matvec_q::{MatvecCall, QuantType},
             quantize_q8_1::{QuantizeCall, q8_1_bytes},
         },
@@ -35,6 +42,7 @@ const MAX_DENSE_COL_CHUNK: usize = 8192;
 const MAX_NATIVE_COL_CHUNK: usize = 24_576;
 /// Maximum columns handled in one `matvec_q_invariant` launch.
 const MAX_INVARIANT_COLS: usize = 16;
+const F32: usize = size_of::<f32>();
 
 struct MatrixChunk {
     col_start: usize,
@@ -50,9 +58,96 @@ struct DeviceMatrix {
     chunks: Vec<MatrixChunk>,
 }
 
-/// Resident CUDA projection matrices and reusable activation scratch for one DFlash2 drafter.
+struct DeviceLayerKv {
+    k: DeviceBuffer,
+    v: DeviceBuffer,
+}
+
+struct DeviceKvState {
+    cap: usize,
+    ring_start: usize,
+    start: usize,
+    through: usize,
+    head_fingerprint: u64,
+    tail_fingerprint: u64,
+    lineage: Option<Arc<()>>,
+}
+
+impl DeviceKvState {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            ring_start: 0,
+            start: 0,
+            through: 0,
+            head_fingerprint: 0,
+            tail_fingerprint: 0,
+            lineage: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.ring_start = 0;
+        self.start = 0;
+        self.through = 0;
+        self.head_fingerprint = 0;
+        self.tail_fingerprint = 0;
+        self.lineage = None;
+    }
+
+    fn is_valid_prefix(&self, ctx: &TargetConditioning<'_>, new_start: usize) -> bool {
+        if self.through == 0 || self.through > ctx.features.len() || self.start > new_start {
+            return false;
+        }
+        if self
+            .lineage
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, ctx.lineage))
+        {
+            return false;
+        }
+        if new_start >= self.through {
+            return false;
+        }
+        row_fingerprint(&ctx.features[self.start]) == self.head_fingerprint
+            && row_fingerprint(&ctx.features[self.through - 1]) == self.tail_fingerprint
+    }
+
+    fn trim_before(&mut self, new_start: usize) {
+        if new_start > self.start {
+            let drop_n = new_start - self.start;
+            self.ring_start = (self.ring_start + drop_n) % self.cap;
+            self.start = new_start;
+        }
+    }
+}
+
+struct DeviceScratch {
+    taps: DeviceBuffer,
+    new_ctx: DeviceBuffer,
+    new_k: DeviceBuffer,
+    new_v: DeviceBuffer,
+    x: DeviceBuffer,
+    y: DeviceBuffer,
+    a: DeviceBuffer,
+    b: DeviceBuffer,
+    d: DeviceBuffer,
+    q: DeviceBuffer,
+    dk: DeviceBuffer,
+    dv: DeviceBuffer,
+    attn_out: DeviceBuffer,
+    gate: DeviceBuffer,
+    up: DeviceBuffer,
+    sel: DeviceBuffer,
+}
+
+/// Resident CUDA weights, ring KV cache, and reusable workspace for one DFlash2 drafter.
 pub(crate) struct Dflash2Cuda {
     matrices: HashMap<String, DeviceMatrix>,
+    small: HashMap<String, DeviceBuffer>,
+    kv: Vec<DeviceLayerKv>,
+    kv_state: DeviceKvState,
+    ws: DeviceScratch,
     scratch_x: DeviceBuffer,
     scratch_q8: DeviceBuffer,
     scratch_y: DeviceBuffer,
@@ -65,7 +160,7 @@ pub(crate) struct Dflash2Cuda {
 
 impl Dflash2Cuda {
     /// Validates geometry and VRAM headroom against `reserve_floor`, then uploads all DFlash2
-    /// projection matrices onto `cuda`.
+    /// projection matrices, F32 norms/conv bases, and allocates device KV & scratch buffers.
     pub(crate) fn load(
         cuda: &CudaContext,
         weights: &GgufWeights,
@@ -127,7 +222,16 @@ impl Dflash2Cuda {
             ));
         }
 
-        let row_bytes = size_of::<f32>() * max_width;
+        let small_names = small_tensor_names(config.block_count);
+        let mut small_bytes = 0u128;
+        for name in &small_names {
+            let tensor = h
+                .tensor(name)
+                .ok_or_else(|| bad(format!("missing DFlash2 tensor {name}")))?;
+            small_bytes += tensor.byte_len() as u128;
+        }
+
+        let row_bytes = F32 * max_width;
         let max_tile = DenseGemvShape::MAX_ACTIVATION_ROWS.min((CHUNK_LIMIT / row_bytes).max(1));
         let tile_rows = config.block_size.max(64).min(max_tile);
         let scratch_bytes = tile_rows * row_bytes;
@@ -141,8 +245,38 @@ impl Dflash2Cuda {
         };
         let q8_bytes = q8_matvec.max(q8_gemm);
         let fixup_bytes = gemm_q_fixup_bytes_for_sm(cuda.sm_count() as usize)?;
-        let total_bytes =
-            weight_bytes + 2 * scratch_bytes as u128 + q8_bytes as u128 + fixup_bytes as u128;
+
+        let kv_cap = config.sliding_window.max(1);
+        let kv_layer_bytes = kv_cap * config.kv_width() * F32;
+        let kv_total_bytes = 2u128 * config.block_count as u128 * kv_layer_bytes as u128;
+
+        let m = config.block_size;
+        let taps_bytes = tile_rows * config.tap_width() * F32;
+        let new_ctx_bytes = tile_rows * config.hidden * F32;
+        let new_kv_bytes = tile_rows * config.kv_width() * F32;
+        let hid_bytes = m * config.hidden * F32;
+        let d_bytes = m * config.conv_proj_width() * F32;
+        let q_bytes = m * config.q_width() * F32;
+        let dkv_bytes = m * config.kv_width() * F32;
+        let ffn_bytes = m * config.ffn_hidden * F32;
+        let sel_bytes = m * config.selector_rank * F32;
+        let ws_bytes = (taps_bytes
+            + new_ctx_bytes
+            + 2 * new_kv_bytes
+            + 4 * hid_bytes
+            + d_bytes
+            + 2 * q_bytes
+            + 2 * dkv_bytes
+            + 2 * ffn_bytes
+            + sel_bytes) as u128;
+
+        let total_bytes = weight_bytes
+            + small_bytes
+            + kv_total_bytes
+            + ws_bytes
+            + 2 * scratch_bytes as u128
+            + q8_bytes as u128
+            + fixup_bytes as u128;
         let total_bytes = usize::try_from(total_bytes)
             .map_err(|_| EngError::MemoryPlan("CUDA DFlash2 allocation size overflows".into()))?;
 
@@ -197,6 +331,46 @@ impl Dflash2Cuda {
             );
         }
 
+        let mut small = HashMap::with_capacity(small_names.len());
+        for name in small_names {
+            let (ty, raw) = weights.read_tensor(&name)?;
+            let buf = if ty == GgufType::F32 {
+                upload_buffer(cuda, &raw)?
+            } else {
+                let vals = crate::weights::dequantize(ty, &raw)?;
+                let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                upload_buffer(cuda, &bytes)?
+            };
+            small.insert(name, buf);
+        }
+
+        let mut kv = Vec::with_capacity(config.block_count);
+        for _ in 0..config.block_count {
+            kv.push(DeviceLayerKv {
+                k: cuda.allocate(kv_layer_bytes)?,
+                v: cuda.allocate(kv_layer_bytes)?,
+            });
+        }
+
+        let ws = DeviceScratch {
+            taps: cuda.allocate(taps_bytes)?,
+            new_ctx: cuda.allocate(new_ctx_bytes)?,
+            new_k: cuda.allocate(new_kv_bytes)?,
+            new_v: cuda.allocate(new_kv_bytes)?,
+            x: cuda.allocate(hid_bytes)?,
+            y: cuda.allocate(hid_bytes)?,
+            a: cuda.allocate(hid_bytes)?,
+            b: cuda.allocate(hid_bytes)?,
+            d: cuda.allocate(d_bytes)?,
+            q: cuda.allocate(q_bytes)?,
+            dk: cuda.allocate(dkv_bytes)?,
+            dv: cuda.allocate(dkv_bytes)?,
+            attn_out: cuda.allocate(q_bytes)?,
+            gate: cuda.allocate(ffn_bytes)?,
+            up: cuda.allocate(ffn_bytes)?,
+            sel: cuda.allocate(sel_bytes)?,
+        };
+
         let scratch_x = cuda.allocate(scratch_bytes)?;
         let scratch_q8 = cuda.allocate(q8_bytes)?;
         let scratch_y = cuda.allocate(scratch_bytes)?;
@@ -214,6 +388,10 @@ impl Dflash2Cuda {
 
         Ok(Self {
             matrices,
+            small,
+            kv,
+            kv_state: DeviceKvState::new(kv_cap),
+            ws,
             scratch_x,
             scratch_q8,
             scratch_y,
@@ -229,6 +407,602 @@ impl Dflash2Cuda {
         self.resident_bytes
     }
 
+    pub(crate) fn invalidate_cache(&mut self) {
+        self.kv_state.invalidate();
+    }
+
+    fn small_range(&self, name: &str) -> Result<DeviceRange<'_>, EngError> {
+        let buf = self
+            .small
+            .get(name)
+            .ok_or_else(|| bad(format!("CUDA DFlash2 missing resident F32 tensor {name}")))?;
+        buf.range(0, buf.bytes())
+    }
+
+    /// Launches a single chunk projection `[m, chunk.cols] -> [m, mat.rows]` on `self.stream`.
+    fn launch_chunk(
+        &self,
+        cuda: &CudaContext,
+        mat: &DeviceMatrix,
+        chunk: &MatrixChunk,
+        m: usize,
+        x_range: DeviceRange<'_>,
+        y_range: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let w_range = chunk.weights.range(0, chunk.weights.bytes())?;
+        if let Some(quant) = mat.quant {
+            if m > MAX_INVARIANT_COLS
+                && self.ampere
+                && gemm_q::dense_takes(quant)
+                && chunk.cols.is_multiple_of(256)
+            {
+                let q8_len = gemm_q_act_bytes(chunk.cols, m)?;
+                let q8_range = self.scratch_q8.range(0, q8_len)?;
+                cuda.gemm_q_quantize(
+                    &self.stream,
+                    GemmQQuantizeCall {
+                        k: chunk.cols,
+                        row_stride: chunk.cols,
+                        m,
+                        x: x_range,
+                        y: q8_range,
+                    },
+                )?;
+                let weight = BorrowedNativeWeight::new(w_range, quant, chunk.cols, mat.rows)?;
+                cuda.gemm_q_dense_native(
+                    &self.stream,
+                    GemmQDenseNativeCall {
+                        weight: &weight,
+                        w_seg: None,
+                        m,
+                        q8_1: q8_range,
+                        dst: y_range,
+                        ld: mat.rows,
+                        col_off: 0,
+                        fixup: self.fixup.range(0, self.fixup.bytes())?,
+                    },
+                )?;
+            } else {
+                let row_q8 = q8_1_bytes(chunk.cols, 1)
+                    .ok_or_else(|| bad("CUDA DFlash2 q8_1 row size overflows"))?;
+                let q8_range = self.scratch_q8.range(0, row_q8 * m)?;
+                cuda.quantize_q8_1(
+                    &self.stream,
+                    QuantizeCall {
+                        x: x_range,
+                        y: q8_range,
+                        k: chunk.cols,
+                        ncols: m,
+                    },
+                )?;
+                for first in (0..m).step_by(MAX_INVARIANT_COLS) {
+                    let n = MAX_INVARIANT_COLS.min(m - first);
+                    cuda.matvec_q_invariant(
+                        &self.stream,
+                        MatvecCall {
+                            ty: quant,
+                            w: w_range,
+                            x_q8: self.scratch_q8.range(first * row_q8, n * row_q8)?,
+                            y: y_range.slice(first * mat.rows * F32, n * mat.rows * F32)?,
+                            k: chunk.cols,
+                            rows: mat.rows,
+                            ncols: n,
+                        },
+                    )?;
+                }
+            }
+        } else {
+            let shape = DenseGemvShape::packed(m, mat.rows, chunk.cols);
+            cuda.dense_gemv(
+                &self.stream,
+                DenseGemvCall {
+                    shape,
+                    dtype: mat.dtype,
+                    w: w_range,
+                    x: x_range,
+                    y: y_range,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Projects `[m, mat.cols]` in `x_buf` into `[m, mat.rows]` in `y_buf` on `self.stream`
+    /// without synchronizing. Requires `m <= self.tile_rows` and distinct `x_buf`, `y_buf`.
+    fn project_device(
+        &self,
+        cuda: &CudaContext,
+        name: &str,
+        x_buf: &DeviceBuffer,
+        m: usize,
+        y_buf: &DeviceBuffer,
+    ) -> Result<(), EngError> {
+        let mat = self
+            .matrices
+            .get(name)
+            .ok_or_else(|| bad(format!("CUDA DFlash2 missing resident matrix {name}")))?;
+        let x_bytes = m * mat.cols * F32;
+        let y_bytes = m * mat.rows * F32;
+        let x_full = x_buf.range(0, x_bytes)?;
+        let y_out = y_buf.range(0, y_bytes)?;
+        if mat.chunks.len() == 1 {
+            return self.launch_chunk(cuda, mat, &mat.chunks[0], m, x_full, y_out);
+        }
+        for (chunk_idx, chunk) in mat.chunks.iter().enumerate() {
+            let chunk_x_bytes = m * chunk.cols * F32;
+            let chunk_x = self.scratch_x.range(0, chunk_x_bytes)?;
+            cuda.dflash2_slice_cols(
+                &self.stream,
+                Dflash2SliceColsCall {
+                    src: x_full,
+                    dst: chunk_x,
+                    rows: m,
+                    full_cols: mat.cols,
+                    col_start: chunk.col_start,
+                    chunk_cols: chunk.cols,
+                },
+            )?;
+            if chunk_idx == 0 {
+                self.launch_chunk(cuda, mat, chunk, m, chunk_x, y_out)?;
+            } else {
+                let partial_y = self.scratch_y.range(0, y_bytes)?;
+                self.launch_chunk(cuda, mat, chunk, m, chunk_x, partial_y)?;
+                cuda.dflash2_add_inplace(
+                    &self.stream,
+                    Dflash2AddInplaceCall {
+                        dst: y_out,
+                        src: partial_y,
+                        n: m * mat.rows,
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the full GPU-resident DFlash2 forward pass with incremental device KV caching and
+    /// computes `selector_hidden` for the `count` draft positions (`1..=count`), returning
+    /// `(draft_hidden[1..=count], selector_proj[1..=count])` after a single stream drain.
+    pub(crate) fn forward_hidden_and_selector_cached(
+        &mut self,
+        cuda: &CudaContext,
+        config: &Dflash2Config,
+        ctx: &TargetConditioning<'_>,
+        noise: &Rows,
+        start: usize,
+        count: usize,
+    ) -> Result<(Rows, Rows), EngError> {
+        let committed_len = ctx.features.len();
+        let m = noise.len();
+        if m != config.block_size || count >= m {
+            return Err(bad("CUDA DFlash2 noise/count mismatch"));
+        }
+        let new_from = if self.kv_state.is_valid_prefix(ctx, start) {
+            self.kv_state.trim_before(start);
+            self.kv_state.through
+        } else {
+            self.kv_state.invalidate();
+            self.kv_state.start = start;
+            self.kv_state.through = start;
+            start
+        };
+
+        let cap = self.kv_state.cap;
+        let kv_width = config.kv_width();
+        let q_width = config.q_width();
+        let hidden = config.hidden;
+        let ffn = config.ffn_hidden;
+
+        // 1. Incrementally encode any newly committed target taps into per-layer device ring KV.
+        let mut tile_start = new_from;
+        while tile_start < committed_len {
+            let tile_n = (committed_len - tile_start).min(self.tile_rows);
+            let mut tap_bytes = Vec::with_capacity(tile_n * config.tap_width() * F32);
+            for row in &ctx.features[tile_start..tile_start + tile_n] {
+                for &v in row.iter() {
+                    tap_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            self.ws.taps.write_at_enqueue(&self.stream, 0, &tap_bytes)?;
+            self.project_device(cuda, "fc.weight", &self.ws.taps, tile_n, &self.ws.new_ctx)?;
+            cuda.dflash2_rmsnorm(
+                &self.stream,
+                Dflash2RmsNormCall {
+                    x: self.ws.new_ctx.range(0, tile_n * hidden * F32)?,
+                    w: self.small_range("enc.output_norm.weight")?,
+                    y: self.ws.new_ctx.range(0, tile_n * hidden * F32)?,
+                    rows: tile_n,
+                    width: hidden,
+                    group_len: hidden,
+                    eps: config.rms_eps,
+                },
+            )?;
+            let write_pos = (self.kv_state.ring_start + (tile_start - self.kv_state.start)) % cap;
+            for i in 0..config.block_count {
+                let p = format!("blk.{i}");
+                self.project_device(
+                    cuda,
+                    &format!("{p}.attn_k.weight"),
+                    &self.ws.new_ctx,
+                    tile_n,
+                    &self.ws.new_k,
+                )?;
+                let new_k_range = self.ws.new_k.range(0, tile_n * kv_width * F32)?;
+                cuda.dflash2_rmsnorm(
+                    &self.stream,
+                    Dflash2RmsNormCall {
+                        x: new_k_range,
+                        w: self.small_range(&format!("{p}.attn_k_norm.weight"))?,
+                        y: new_k_range,
+                        rows: tile_n,
+                        width: kv_width,
+                        group_len: config.head_dim,
+                        eps: config.rms_eps,
+                    },
+                )?;
+                cuda.dflash2_rope(
+                    &self.stream,
+                    Dflash2RopeCall {
+                        x: new_k_range,
+                        rows: tile_n,
+                        n_heads: config.heads_kv,
+                        head_dim: config.head_dim,
+                        pos_start: tile_start,
+                        theta: config.rope_theta,
+                    },
+                )?;
+                cuda.dflash2_kv_append(
+                    &self.stream,
+                    Dflash2KvAppendCall {
+                        src: new_k_range,
+                        ring: self.kv[i].k.range(0, cap * kv_width * F32)?,
+                        n_new: tile_n,
+                        kv_width,
+                        cap,
+                        write_pos,
+                    },
+                )?;
+                self.project_device(
+                    cuda,
+                    &format!("{p}.attn_v.weight"),
+                    &self.ws.new_ctx,
+                    tile_n,
+                    &self.ws.new_v,
+                )?;
+                cuda.dflash2_kv_append(
+                    &self.stream,
+                    Dflash2KvAppendCall {
+                        src: self.ws.new_v.range(0, tile_n * kv_width * F32)?,
+                        ring: self.kv[i].v.range(0, cap * kv_width * F32)?,
+                        n_new: tile_n,
+                        kv_width,
+                        cap,
+                        write_pos,
+                    },
+                )?;
+            }
+            tile_start += tile_n;
+        }
+
+        let ctx_len = committed_len.saturating_sub(self.kv_state.start);
+        let ring_start = self.kv_state.ring_start;
+
+        // 2. Upload anchor + mask embeddings and run all DFlash2 blocks entirely on GPU.
+        let mut noise_bytes = Vec::with_capacity(m * hidden * F32);
+        for row in noise {
+            if row.len() != hidden {
+                return Err(bad("CUDA DFlash2 noise width mismatch"));
+            }
+            for &v in row {
+                noise_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        self.ws.x.write_at_enqueue(&self.stream, 0, &noise_bytes)?;
+
+        let x_bytes = m * hidden * F32;
+        let d_bytes = m * config.conv_proj_width() * F32;
+        let q_bytes = m * q_width * F32;
+        let dkv_bytes = m * kv_width * F32;
+        let ffn_bytes = m * ffn * F32;
+
+        for i in 0..config.block_count {
+            let p = format!("blk.{i}");
+            // Attention sub-block
+            let attn_base = format!("{p}.attn_conv_base");
+            cuda.dflash2_rmsnorm(
+                &self.stream,
+                Dflash2RmsNormCall {
+                    x: self.ws.x.range(0, x_bytes)?,
+                    w: self.small_range(&format!("{p}.attn_norm.weight"))?,
+                    y: self.ws.y.range(0, x_bytes)?,
+                    rows: m,
+                    width: hidden,
+                    group_len: hidden,
+                    eps: config.rms_eps,
+                },
+            )?;
+            self.project_device(
+                cuda,
+                &format!("{p}.attn_conv_proj.weight"),
+                &self.ws.y,
+                m,
+                &self.ws.d,
+            )?;
+            cuda.dflash2_conv(
+                &self.stream,
+                Dflash2ConvCall {
+                    x: self.ws.y.range(0, x_bytes)?,
+                    d: self.ws.d.range(0, d_bytes)?,
+                    base: self.small_range(&attn_base)?,
+                    out: self.ws.a.range(0, x_bytes)?,
+                    rows: m,
+                    hidden,
+                    ck: config.conv_kernel_size,
+                    group_size: config.conv_group_size,
+                    side: 0,
+                    accumulate: false,
+                },
+            )?;
+            self.project_device(
+                cuda,
+                &format!("{p}.attn_q.weight"),
+                &self.ws.a,
+                m,
+                &self.ws.q,
+            )?;
+            self.project_device(
+                cuda,
+                &format!("{p}.attn_k.weight"),
+                &self.ws.a,
+                m,
+                &self.ws.dk,
+            )?;
+            self.project_device(
+                cuda,
+                &format!("{p}.attn_v.weight"),
+                &self.ws.a,
+                m,
+                &self.ws.dv,
+            )?;
+            let q_range = self.ws.q.range(0, q_bytes)?;
+            let dk_range = self.ws.dk.range(0, dkv_bytes)?;
+            let dv_range = self.ws.dv.range(0, dkv_bytes)?;
+            cuda.dflash2_rmsnorm(
+                &self.stream,
+                Dflash2RmsNormCall {
+                    x: q_range,
+                    w: self.small_range(&format!("{p}.attn_q_norm.weight"))?,
+                    y: q_range,
+                    rows: m,
+                    width: q_width,
+                    group_len: config.head_dim,
+                    eps: config.rms_eps,
+                },
+            )?;
+            cuda.dflash2_rmsnorm(
+                &self.stream,
+                Dflash2RmsNormCall {
+                    x: dk_range,
+                    w: self.small_range(&format!("{p}.attn_k_norm.weight"))?,
+                    y: dk_range,
+                    rows: m,
+                    width: kv_width,
+                    group_len: config.head_dim,
+                    eps: config.rms_eps,
+                },
+            )?;
+            cuda.dflash2_rope(
+                &self.stream,
+                Dflash2RopeCall {
+                    x: q_range,
+                    rows: m,
+                    n_heads: config.heads_q,
+                    head_dim: config.head_dim,
+                    pos_start: committed_len,
+                    theta: config.rope_theta,
+                },
+            )?;
+            cuda.dflash2_rope(
+                &self.stream,
+                Dflash2RopeCall {
+                    x: dk_range,
+                    rows: m,
+                    n_heads: config.heads_kv,
+                    head_dim: config.head_dim,
+                    pos_start: committed_len,
+                    theta: config.rope_theta,
+                },
+            )?;
+            cuda.dflash2_attend(
+                &self.stream,
+                Dflash2AttendCall {
+                    q: q_range,
+                    ctx_k: self.kv[i].k.range(0, cap * kv_width * F32)?,
+                    ctx_v: self.kv[i].v.range(0, cap * kv_width * F32)?,
+                    draft_k: dk_range,
+                    draft_v: dv_range,
+                    out: self.ws.attn_out.range(0, q_bytes)?,
+                    m,
+                    ctx_len,
+                    ring_start,
+                    cap,
+                    heads_q: config.heads_q,
+                    heads_kv: config.heads_kv,
+                    head_dim: config.head_dim,
+                    causal: config.causal,
+                    sliding: config.sliding_window_pattern[i],
+                    sliding_window: config.sliding_window,
+                },
+            )?;
+            self.project_device(
+                cuda,
+                &format!("{p}.attn_output.weight"),
+                &self.ws.attn_out,
+                m,
+                &self.ws.b,
+            )?;
+            cuda.dflash2_conv(
+                &self.stream,
+                Dflash2ConvCall {
+                    x: self.ws.b.range(0, x_bytes)?,
+                    d: self.ws.d.range(0, d_bytes)?,
+                    base: self.small_range(&attn_base)?,
+                    out: self.ws.x.range(0, x_bytes)?,
+                    rows: m,
+                    hidden,
+                    ck: config.conv_kernel_size,
+                    group_size: config.conv_group_size,
+                    side: 1,
+                    accumulate: true,
+                },
+            )?;
+
+            // FFN sub-block
+            let ffn_base = format!("{p}.ffn_conv_base");
+            cuda.dflash2_rmsnorm(
+                &self.stream,
+                Dflash2RmsNormCall {
+                    x: self.ws.x.range(0, x_bytes)?,
+                    w: self.small_range(&format!("{p}.ffn_norm.weight"))?,
+                    y: self.ws.y.range(0, x_bytes)?,
+                    rows: m,
+                    width: hidden,
+                    group_len: hidden,
+                    eps: config.rms_eps,
+                },
+            )?;
+            self.project_device(
+                cuda,
+                &format!("{p}.ffn_conv_proj.weight"),
+                &self.ws.y,
+                m,
+                &self.ws.d,
+            )?;
+            cuda.dflash2_conv(
+                &self.stream,
+                Dflash2ConvCall {
+                    x: self.ws.y.range(0, x_bytes)?,
+                    d: self.ws.d.range(0, d_bytes)?,
+                    base: self.small_range(&ffn_base)?,
+                    out: self.ws.a.range(0, x_bytes)?,
+                    rows: m,
+                    hidden,
+                    ck: config.conv_kernel_size,
+                    group_size: config.conv_group_size,
+                    side: 0,
+                    accumulate: false,
+                },
+            )?;
+            self.project_device(
+                cuda,
+                &format!("{p}.ffn_gate.weight"),
+                &self.ws.a,
+                m,
+                &self.ws.gate,
+            )?;
+            self.project_device(
+                cuda,
+                &format!("{p}.ffn_up.weight"),
+                &self.ws.a,
+                m,
+                &self.ws.up,
+            )?;
+            cuda.dflash2_swiglu(
+                &self.stream,
+                Dflash2SwigluCall {
+                    gate: self.ws.gate.range(0, ffn_bytes)?,
+                    up: self.ws.up.range(0, ffn_bytes)?,
+                    n: m * ffn,
+                },
+            )?;
+            self.project_device(
+                cuda,
+                &format!("{p}.ffn_down.weight"),
+                &self.ws.gate,
+                m,
+                &self.ws.b,
+            )?;
+            cuda.dflash2_conv(
+                &self.stream,
+                Dflash2ConvCall {
+                    x: self.ws.b.range(0, x_bytes)?,
+                    d: self.ws.d.range(0, d_bytes)?,
+                    base: self.small_range(&ffn_base)?,
+                    out: self.ws.x.range(0, x_bytes)?,
+                    rows: m,
+                    hidden,
+                    ck: config.conv_kernel_size,
+                    group_size: config.conv_group_size,
+                    side: 1,
+                    accumulate: true,
+                },
+            )?;
+        }
+
+        // 3. Final norm + selector_hidden projection on GPU before the single readback.
+        cuda.dflash2_rmsnorm(
+            &self.stream,
+            Dflash2RmsNormCall {
+                x: self.ws.x.range(0, x_bytes)?,
+                w: self.small_range("output_norm.weight")?,
+                y: self.ws.x.range(0, x_bytes)?,
+                rows: m,
+                width: hidden,
+                group_len: hidden,
+                eps: config.rms_eps,
+            },
+        )?;
+        self.project_device(cuda, "selector_hidden.weight", &self.ws.x, m, &self.ws.sel)?;
+
+        // Update device KV cache metadata now that all work is queued.
+        if start < committed_len {
+            self.kv_state.start = start;
+            self.kv_state.through = committed_len;
+            self.kv_state.head_fingerprint = row_fingerprint(&ctx.features[start]);
+            self.kv_state.tail_fingerprint = row_fingerprint(&ctx.features[committed_len - 1]);
+            self.kv_state.lineage = Some(Arc::clone(ctx.lineage));
+        } else {
+            self.kv_state.invalidate();
+        }
+
+        // 4. Single readback of draft rows [1..=count] and their selector projections.
+        if count == 0 {
+            self.stream.synchronize()?;
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut raw_hidden = vec![0u8; count * hidden * F32];
+        self.ws
+            .x
+            .read_at(&self.stream, hidden * F32, &mut raw_hidden)?;
+        let mut raw_sel = vec![0u8; count * config.selector_rank * F32];
+        self.ws
+            .sel
+            .read_at(&self.stream, config.selector_rank * F32, &mut raw_sel)?;
+
+        let draft_hidden = raw_hidden
+            .chunks_exact(hidden * F32)
+            .map(|row| {
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| f32::from_le_bytes(b))
+                    .collect()
+            })
+            .collect();
+        let selector_proj = raw_sel
+            .chunks_exact(config.selector_rank * F32)
+            .map(|row| {
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| f32::from_le_bytes(b))
+                    .collect()
+            })
+            .collect();
+        Ok((draft_hidden, selector_proj))
+    }
+
+    #[cfg(test)]
     pub(crate) fn project(
         &self,
         cuda: &CudaContext,
@@ -251,7 +1025,7 @@ impl Dflash2Cuda {
                 )));
             }
             let mut accum = vec![vec![0.0f32; mat.rows]; tile.len()];
-            let mut raw_out = vec![0u8; tile.len() * mat.rows * 4];
+            let mut raw_out = vec![0u8; tile.len() * mat.rows * F32];
             for (chunk_idx, chunk) in mat.chunks.iter().enumerate() {
                 let m = tile.len();
                 let col_end = chunk.col_start + chunk.cols;
@@ -263,86 +1037,10 @@ impl Dflash2Cuda {
                 self.scratch_x.write_at_enqueue(&self.stream, 0, &input)?;
                 let x_range = self.scratch_x.range(0, input.len())?;
                 let y_range = self.scratch_y.range(0, raw_out.len())?;
-                let w_range = chunk.weights.range(0, chunk.weights.bytes())?;
-                if let Some(quant) = mat.quant {
-                    if m > MAX_INVARIANT_COLS
-                        && self.ampere
-                        && gemm_q::dense_takes(quant)
-                        && chunk.cols.is_multiple_of(256)
-                    {
-                        let q8_len = gemm_q_act_bytes(chunk.cols, m)?;
-                        let q8_range = self.scratch_q8.range(0, q8_len)?;
-                        cuda.gemm_q_quantize(
-                            &self.stream,
-                            GemmQQuantizeCall {
-                                k: chunk.cols,
-                                row_stride: chunk.cols,
-                                m,
-                                x: x_range,
-                                y: q8_range,
-                            },
-                        )?;
-                        let weight =
-                            BorrowedNativeWeight::new(w_range, quant, chunk.cols, mat.rows)?;
-                        cuda.gemm_q_dense_native(
-                            &self.stream,
-                            GemmQDenseNativeCall {
-                                weight: &weight,
-                                w_seg: None,
-                                m,
-                                q8_1: q8_range,
-                                dst: y_range,
-                                ld: mat.rows,
-                                col_off: 0,
-                                fixup: self.fixup.range(0, self.fixup.bytes())?,
-                            },
-                        )?;
-                    } else {
-                        let row_q8 = q8_1_bytes(chunk.cols, 1)
-                            .ok_or_else(|| bad("CUDA DFlash2 q8_1 row size overflows"))?;
-                        let q8_range = self.scratch_q8.range(0, row_q8 * m)?;
-                        cuda.quantize_q8_1(
-                            &self.stream,
-                            QuantizeCall {
-                                x: x_range,
-                                y: q8_range,
-                                k: chunk.cols,
-                                ncols: m,
-                            },
-                        )?;
-                        for first in (0..m).step_by(MAX_INVARIANT_COLS) {
-                            let n = MAX_INVARIANT_COLS.min(m - first);
-                            cuda.matvec_q_invariant(
-                                &self.stream,
-                                MatvecCall {
-                                    ty: quant,
-                                    w: w_range,
-                                    x_q8: self.scratch_q8.range(first * row_q8, n * row_q8)?,
-                                    y: self
-                                        .scratch_y
-                                        .range(first * mat.rows * 4, n * mat.rows * 4)?,
-                                    k: chunk.cols,
-                                    rows: mat.rows,
-                                    ncols: n,
-                                },
-                            )?;
-                        }
-                    }
-                } else {
-                    let shape = DenseGemvShape::packed(m, mat.rows, chunk.cols);
-                    cuda.dense_gemv(
-                        &self.stream,
-                        DenseGemvCall {
-                            shape,
-                            dtype: mat.dtype,
-                            w: w_range,
-                            x: x_range,
-                            y: y_range,
-                        },
-                    )?;
-                }
+                self.launch_chunk(cuda, mat, chunk, m, x_range, y_range)?;
                 self.scratch_y.read_at(&self.stream, 0, &mut raw_out)?;
-                for (dst_row, row_bytes) in accum.iter_mut().zip(raw_out.chunks_exact(mat.rows * 4))
+                for (dst_row, row_bytes) in
+                    accum.iter_mut().zip(raw_out.chunks_exact(mat.rows * F32))
                 {
                     if chunk_idx == 0 {
                         for (dst, &b) in dst_row.iter_mut().zip(row_bytes.as_chunks::<4>().0) {
@@ -410,6 +1108,25 @@ fn projection_names(block_count: usize) -> Vec<String> {
             "ffn_conv_proj",
         ] {
             names.push(format!("blk.{i}.{suffix}.weight"));
+        }
+    }
+    names
+}
+
+fn small_tensor_names(block_count: usize) -> Vec<String> {
+    let mut names = Vec::with_capacity(2 + block_count * 6);
+    names.push("enc.output_norm.weight".to_owned());
+    names.push("output_norm.weight".to_owned());
+    for i in 0..block_count {
+        for suffix in [
+            "attn_norm.weight",
+            "ffn_norm.weight",
+            "attn_q_norm.weight",
+            "attn_k_norm.weight",
+            "attn_conv_base",
+            "ffn_conv_base",
+        ] {
+            names.push(format!("blk.{i}.{suffix}"));
         }
     }
     names

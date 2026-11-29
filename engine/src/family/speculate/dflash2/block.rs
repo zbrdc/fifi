@@ -117,7 +117,7 @@ impl CachedDraftKv {
     }
 }
 
-fn row_fingerprint(row: &[f32]) -> u64 {
+pub(super) fn row_fingerprint(row: &[f32]) -> u64 {
     // Fast 64-bit FNV-1a over sampled + boundary words to catch rollbacks even without lineage.
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let step = (row.len() / 32).max(1);
@@ -137,11 +137,6 @@ fn row_fingerprint(row: &[f32]) -> u64 {
 enum LinearEngine<'a> {
     Host,
     Accelerator(&'a mut dyn Dflash2Accelerator),
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    Cuda {
-        device: &'a super::cuda::Dflash2Cuda,
-        cuda: &'a crate::kernels::cuda::CudaContext,
-    },
 }
 
 impl Drafter for Dflash2Drafter {
@@ -177,30 +172,57 @@ impl Drafter for Dflash2Drafter {
         }
         let mut noise = vec![ctx.output.embedding(c.mask_token_id)?; c.block_size];
         noise[0] = ctx.output.embedding(anchor)?;
+        let count = room.min(c.block_size.saturating_sub(1));
+        let profile = dflash2_profile_enabled();
+        let t_all = profile.then(std::time::Instant::now);
 
-        let engine = {
-            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-            {
-                if let Some(device) = &self.device {
-                    let cuda = ctx
-                        .output
-                        .cuda_context()
-                        .ok_or_else(|| bad("CUDA DFlash2 requires the target CUDA context"))?;
-                    LinearEngine::Cuda { device, cuda }
-                } else if let Some(accel) = self.accelerator.as_deref_mut() {
-                    LinearEngine::Accelerator(accel)
-                } else {
-                    LinearEngine::Host
-                }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Some(device) = self.device.as_mut() {
+            let cuda = ctx
+                .output
+                .cuda_context()
+                .ok_or_else(|| bad("CUDA DFlash2 requires the target CUDA context"))?;
+            let (draft_rows, selector_proj) =
+                device.forward_hidden_and_selector_cached(cuda, c, &ctx, &noise, start, count)?;
+            let t_after_hidden = profile.then(std::time::Instant::now);
+            let head_ms = std::cell::Cell::new(0.0f64);
+            let block = Block {
+                weights: &self.weights,
+                config: c,
+                preloaded: Some(&self.preloaded),
+                engine: LinearEngine::Host,
+                linear_ms: 0.0,
+                linear_calls: 0,
+            };
+            let selected =
+                block.select_with_proj(&draft_rows, &selector_proj, anchor as usize, |rows| {
+                    let t_h = profile.then(std::time::Instant::now);
+                    let out = ctx.output.project_batch(rows)?;
+                    if let Some(t) = t_h {
+                        head_ms.set(head_ms.get() + t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    Ok(out)
+                })?;
+            if let (Some(ta), Some(th)) = (t_all, t_after_hidden) {
+                let hidden_ms = th.duration_since(ta).as_secs_f64() * 1000.0;
+                let total_ms = ta.elapsed().as_secs_f64() * 1000.0;
+                let h_ms = head_ms.get();
+                let select_ms = (total_ms - hidden_ms - h_ms).max(0.0);
+                eprintln!(
+                    "dflash2_prof: total={total_ms:.2}ms hidden={hidden_ms:.2}ms (gpu_resident=1) head={h_ms:.2}ms select={select_ms:.2}ms (ctx={} count={count})",
+                    ctx.features.len(),
+                );
             }
-            #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-            {
-                if let Some(accel) = self.accelerator.as_deref_mut() {
-                    LinearEngine::Accelerator(accel)
-                } else {
-                    LinearEngine::Host
-                }
-            }
+            return Ok(Proposal {
+                tokens: selected.into_iter().map(|(id, _)| id as u32).collect(),
+                scores: Vec::new(),
+            });
+        }
+
+        let engine = if let Some(accel) = self.accelerator.as_deref_mut() {
+            LinearEngine::Accelerator(accel)
+        } else {
+            LinearEngine::Host
         };
 
         let mut block = Block {
@@ -211,11 +233,8 @@ impl Drafter for Dflash2Drafter {
             linear_ms: 0.0,
             linear_calls: 0,
         };
-        let profile = dflash2_profile_enabled();
-        let t_all = profile.then(std::time::Instant::now);
         let hidden = block.hidden_cached(&ctx, &noise, start, &mut self.kv_cache)?;
         let t_after_hidden = profile.then(std::time::Instant::now);
-        let count = room.min(hidden.len().saturating_sub(1));
         let head_ms = std::cell::Cell::new(0.0f64);
         let selected = block.select_batch(&hidden[..=count], anchor as usize, |rows| {
             let t_h = profile.then(std::time::Instant::now);
@@ -345,8 +364,6 @@ impl<'a> Block<'a> {
                     .collect())
             }
             LinearEngine::Accelerator(accel) => accel.project(name, x),
-            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-            LinearEngine::Cuda { device, cuda } => device.project(cuda, name, x),
         };
         if let Some(t) = t0 {
             self.linear_ms += t.elapsed().as_secs_f64() * 1000.0;
@@ -594,17 +611,30 @@ impl<'a> Block<'a> {
     pub(super) fn select_batch(
         &mut self,
         x: &[Vec<f32>],
-        mut anchor: usize,
+        anchor: usize,
         project_batch: impl Fn(&[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError>,
     ) -> Result<Vec<Selection>, EngError> {
         if x.len() <= 1 {
             return Ok(Vec::new());
         }
-        let c = self.config;
         let draft_rows = &x[1..];
         let proj = self.linear(&draft_rows.to_vec(), "selector_hidden.weight")?;
+        self.select_with_proj(draft_rows, &proj, anchor, project_batch)
+    }
+
+    pub(super) fn select_with_proj(
+        &self,
+        draft_rows: &[Vec<f32>],
+        proj: &[Vec<f32>],
+        mut anchor: usize,
+        project_batch: impl Fn(&[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError>,
+    ) -> Result<Vec<Selection>, EngError> {
+        if draft_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let c = self.config;
         let batch_logits = project_batch(draft_rows)?;
-        if batch_logits.len() != draft_rows.len() {
+        if batch_logits.len() != draft_rows.len() || proj.len() != draft_rows.len() {
             return Err(bad(format!(
                 "project_batch returned {} rows for {} draft positions",
                 batch_logits.len(),

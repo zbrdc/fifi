@@ -1165,7 +1165,7 @@ impl Device for Cuda {
         if io.exact {
             return false;
         }
-        let dq = n == 1
+        let dq = n <= MATVEC_ROWS
             && crate::kernels::cuda::resident::matvec_dq::decode_dq_role_enabled(role)
             && crate::kernels::cuda::resident::matvec_dq::serves(weight.quant())
             && weight.k().is_multiple_of(256);
@@ -1188,16 +1188,19 @@ impl Device for Cuda {
             && k.is_multiple_of(256)
             && let Some(f32_rows) = x.f32
         {
-            for t in 0..n {
-                let yt = out.dst.slice((t * out.ld + out.col_off) * 4, rows * 4)?;
-                io.ctx.matvec_dq_native(
-                    io.stream,
-                    weight,
-                    f32_rows.range(t * k * 4, k * 4)?,
-                    yt,
-                )?;
-            }
-            return Ok(());
+            let span = ((n - 1) * out.ld + rows) * 4;
+            let y = out
+                .dst
+                .buffer()
+                .range(out.dst.offset() + out.col_off * 4, span)?;
+            return io.ctx.matvec_dq_cols_native(
+                io.stream,
+                weight,
+                f32_rows.range(0, n * k * 4)?,
+                y,
+                n,
+                out.ld,
+            );
         }
         Self::project_into(io, weight, x, n, out)
     }

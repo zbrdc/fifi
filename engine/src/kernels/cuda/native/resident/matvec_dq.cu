@@ -327,6 +327,280 @@ matvec_dq_q80_kernel(const unsigned char *__restrict__ w, const float *__restric
     }
 }
 
+/* Decode Q4_K/Q5_K header scales and mins once for a super-block chunk, matching apply_k4_head. */
+__device__ __forceinline__ void k4_head_factors(const unsigned char *blk, int chunk, float &ds0,
+                                                float &dm0, float &ds1, float &dm1) {
+    const uint4 head = load_line(blk);
+    unsigned sc0, mn0, sc1, mn1;
+    scale_min_k4(head, 2 * chunk, sc0, mn0);
+    scale_min_k4(head, 2 * chunk + 1, sc1, mn1);
+    const float d = __half2float(__ushort_as_half((unsigned short)head.x));
+    const float dmin = __half2float(__ushort_as_half((unsigned short)(head.x >> 16)));
+    ds0 = d * code_f(sc0);
+    dm0 = -(dmin * code_f(mn0));
+    ds1 = d * code_f(sc1);
+    dm1 = -(dmin * code_f(mn1));
+}
+
+template <int N>
+__global__ void __launch_bounds__(kWarps * 32, 4)
+matvec_dq_q4k_cols_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
+                          float *__restrict__ y, int rows, int blocks, int y_ld) {
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31u);
+    const int row = (int)blockIdx.x * kWarps + warp;
+    if (row >= rows) {
+        return;
+    }
+    const int sb_in_warp = lane >> 3;
+    const int tid = lane & 7;
+    const int chunk = tid >> 1;
+    const int half_c = tid & 1;
+    const int x_off0 = 64 * chunk + 16 * half_c;
+    const int x_off1 = x_off0 + 32;
+    const size_t k = (size_t)blocks * kQK;
+    const unsigned char *wrow = w + (size_t)row * (size_t)blocks * kQ4kBlockBytes;
+
+    float acc[N];
+    #pragma unroll
+    for (int c = 0; c < N; ++c) {
+        acc[c] = 0.0f;
+    }
+    for (int b = sb_in_warp; b < blocks; b += 4) {
+        const unsigned char *blk = wrow + (size_t)b * kQ4kBlockBytes;
+        const uint4 qs = *reinterpret_cast<const uint4 *>(blk + 16 + 16 * tid);
+        const uint32_t qv[4] = {qs.x, qs.y, qs.z, qs.w};
+        float ds0, dm0, ds1, dm1;
+        k4_head_factors(blk, chunk, ds0, dm0, ds1, dm1);
+        const size_t bx0 = (size_t)b * kQK + x_off0;
+        const size_t bx1 = (size_t)b * kQK + x_off1;
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            const float *xb0 = x + (size_t)c * k + bx0;
+            const float *xb1 = x + (size_t)c * k + bx1;
+            float s0 = 0.0f, sx0 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 xv = *reinterpret_cast<const float4 *>(xb0 + 4 * i);
+                sx0 += sum4(xv);
+                s0 += dot4_u(qv[i] & 0x0F0F0F0Fu, xv);
+            }
+            float s1 = 0.0f, sx1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 xv = *reinterpret_cast<const float4 *>(xb1 + 4 * i);
+                sx1 += sum4(xv);
+                s1 += dot4_u((qv[i] >> 4) & 0x0F0F0F0Fu, xv);
+            }
+            acc[c] += fmaf(ds0, s0, dm0 * sx0) + fmaf(ds1, s1, dm1 * sx1);
+        }
+    }
+    #pragma unroll
+    for (int bit = 16; bit > 0; bit >>= 1) {
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            acc[c] += __shfl_xor_sync(0xffffffffu, acc[c], bit);
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            y[(size_t)c * (size_t)y_ld + (size_t)row] = acc[c];
+        }
+    }
+}
+
+template <int N>
+__global__ void __launch_bounds__(kWarps * 32, 4)
+matvec_dq_q5k_cols_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
+                          float *__restrict__ y, int rows, int blocks, int y_ld) {
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31u);
+    const int row = (int)blockIdx.x * kWarps + warp;
+    if (row >= rows) {
+        return;
+    }
+    const int sb_in_warp = lane >> 4;
+    const int tid = lane & 15;
+    const int chunk = tid >> 2;
+    const int pair = tid & 3;
+    const int x_off0 = 64 * chunk + 8 * pair;
+    const int x_off1 = x_off0 + 32;
+    const unsigned bit0 = 2u * (unsigned)chunk;
+    const size_t k = (size_t)blocks * kQK;
+    const unsigned char *wrow = w + (size_t)row * (size_t)blocks * kQ5kBlockBytes;
+
+    float acc[N];
+    #pragma unroll
+    for (int c = 0; c < N; ++c) {
+        acc[c] = 0.0f;
+    }
+    for (int b = sb_in_warp; b < blocks; b += 2) {
+        const unsigned char *blk = wrow + (size_t)b * kQ5kBlockBytes;
+        const uint2 qs = *reinterpret_cast<const uint2 *>(blk + 48 + 8 * tid);
+        const uint2 qh = *reinterpret_cast<const uint2 *>(blk + 16 + 8 * pair);
+        const uint32_t h0 = qh.x >> bit0;
+        const uint32_t h1 = qh.y >> bit0;
+        const uint32_t p0a = (qs.x & 0x0F0F0F0Fu) | ((h0 & 0x01010101u) << 4);
+        const uint32_t p0b = (qs.y & 0x0F0F0F0Fu) | ((h1 & 0x01010101u) << 4);
+        const uint32_t p1a = ((qs.x >> 4) & 0x0F0F0F0Fu) | ((h0 & 0x02020202u) << 3);
+        const uint32_t p1b = ((qs.y >> 4) & 0x0F0F0F0Fu) | ((h1 & 0x02020202u) << 3);
+        float ds0, dm0, ds1, dm1;
+        k4_head_factors(blk, chunk, ds0, dm0, ds1, dm1);
+        const size_t bx = (size_t)b * kQK;
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            const float *xb = x + (size_t)c * k + bx;
+            const float4 x0a = *reinterpret_cast<const float4 *>(xb + x_off0);
+            const float4 x0b = *reinterpret_cast<const float4 *>(xb + x_off0 + 4);
+            const float s0 = dot4_u(p0a, x0a) + dot4_u(p0b, x0b);
+            const float sx0 = sum4(x0a) + sum4(x0b);
+
+            const float4 x1a = *reinterpret_cast<const float4 *>(xb + x_off1);
+            const float4 x1b = *reinterpret_cast<const float4 *>(xb + x_off1 + 4);
+            const float s1 = dot4_u(p1a, x1a) + dot4_u(p1b, x1b);
+            const float sx1 = sum4(x1a) + sum4(x1b);
+
+            acc[c] += fmaf(ds0, s0, dm0 * sx0) + fmaf(ds1, s1, dm1 * sx1);
+        }
+    }
+    #pragma unroll
+    for (int bit = 16; bit > 0; bit >>= 1) {
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            acc[c] += __shfl_xor_sync(0xffffffffu, acc[c], bit);
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            y[(size_t)c * (size_t)y_ld + (size_t)row] = acc[c];
+        }
+    }
+}
+
+template <int N>
+__global__ void __launch_bounds__(kWarps * 32, 4)
+matvec_dq_q6k_cols_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
+                          float *__restrict__ y, int rows, int blocks, int y_ld) {
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31u);
+    const int row = (int)blockIdx.x * kWarps + warp;
+    if (row >= rows) {
+        return;
+    }
+    const int half = lane >> 4;
+    const int q_bit = (lane >> 3) & 1;
+    const int word = lane & 7;
+    const int qh_shift = 2 * q_bit;
+    const int sc_off = 192 + 8 * half + 2 * q_bit + (word >> 2);
+    const int x_off0 = 128 * half + 32 * q_bit + 4 * word;
+    const int x_off1 = x_off0 + 64;
+    const size_t k = (size_t)blocks * kQK;
+    const unsigned char *wrow = w + (size_t)row * (size_t)blocks * kQ6kBlockBytes;
+
+    float acc[N];
+    #pragma unroll
+    for (int c = 0; c < N; ++c) {
+        acc[c] = 0.0f;
+    }
+    for (int b = 0; b < blocks; ++b) {
+        const unsigned char *blk = wrow + (size_t)b * kQ6kBlockBytes;
+        const uint32_t vl = word2_u32(blk + 4 * lane);
+        const uint32_t vh = word2_u32(blk + 128 + 32 * half + 4 * word) >> qh_shift;
+        const float d = half_at(blk + 208);
+        const float ds0 = d * (float)(signed char)blk[sc_off];
+        const float ds1 = d * (float)(signed char)blk[sc_off + 4];
+        const uint32_t p0 = (vl & 0x0F0F0F0Fu) | ((vh << 4) & 0x30303030u);
+        const uint32_t p1 = ((vl >> 4) & 0x0F0F0F0Fu) | (vh & 0x30303030u);
+        const size_t bx0 = (size_t)b * kQK + x_off0;
+        const size_t bx1 = (size_t)b * kQK + x_off1;
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            const float4 x0 = *reinterpret_cast<const float4 *>(x + (size_t)c * k + bx0);
+            const float4 x1 = *reinterpret_cast<const float4 *>(x + (size_t)c * k + bx1);
+            acc[c] = fmaf(ds0, dot4_q6k(p0, x0), fmaf(ds1, dot4_q6k(p1, x1), acc[c]));
+        }
+    }
+    #pragma unroll
+    for (int bit = 16; bit > 0; bit >>= 1) {
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            acc[c] += __shfl_xor_sync(0xffffffffu, acc[c], bit);
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            y[(size_t)c * (size_t)y_ld + (size_t)row] = acc[c];
+        }
+    }
+}
+
+template <int N>
+__global__ void __launch_bounds__(kWarps * 32, 4)
+matvec_dq_q80_cols_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
+                          float *__restrict__ y, int rows, int w_blocks, int y_ld) {
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31u);
+    const int row = (int)blockIdx.x * kWarps + warp;
+    if (row >= rows) {
+        return;
+    }
+    const int blk_in_warp = lane >> 3;
+    const int sub = lane & 7;
+    const size_t k = (size_t)w_blocks * 32;
+    const unsigned char *wrow = w + (size_t)row * (size_t)w_blocks * kQ80BlockBytes;
+
+    float acc[N];
+    #pragma unroll
+    for (int c = 0; c < N; ++c) {
+        acc[c] = 0.0f;
+    }
+    for (int b = blk_in_warp; b < w_blocks; b += 4) {
+        const unsigned char *wb = wrow + (size_t)b * kQ80BlockBytes;
+        const uint32_t v = word2_u32(wb + 2 + 4 * sub) ^ 0x80808080u;
+        const float d = half_at(wb);
+        const size_t bx = (size_t)b * 32 + 4 * sub;
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            const float4 xv = *reinterpret_cast<const float4 *>(x + (size_t)c * k + bx);
+            acc[c] = fmaf(d, dot4_s8(v, xv), acc[c]);
+        }
+    }
+    #pragma unroll
+    for (int bit = 16; bit > 0; bit >>= 1) {
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            acc[c] += __shfl_xor_sync(0xffffffffu, acc[c], bit);
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            y[(size_t)c * (size_t)y_ld + (size_t)row] = acc[c];
+        }
+    }
+}
+
+template <int N>
+void launch_cols_n(int type, const unsigned char *w, const float *x, float *y, int k, int rows,
+                   int y_ld, cudaStream_t stream) {
+    const unsigned int grid = (unsigned int)(((size_t)rows + kWarps - 1) / kWarps);
+    const int blocks = k / kQK;
+    if (type == INFERENCE_CUDA_TYPE_Q4_K) {
+        matvec_dq_q4k_cols_kernel<N><<<grid, kWarps * 32, 0, stream>>>(w, x, y, rows, blocks, y_ld);
+    } else if (type == INFERENCE_CUDA_TYPE_Q5_K) {
+        matvec_dq_q5k_cols_kernel<N><<<grid, kWarps * 32, 0, stream>>>(w, x, y, rows, blocks, y_ld);
+    } else if (type == INFERENCE_CUDA_TYPE_Q6_K) {
+        matvec_dq_q6k_cols_kernel<N><<<grid, kWarps * 32, 0, stream>>>(w, x, y, rows, blocks, y_ld);
+    } else {
+        const int w_blocks = k / 32;
+        matvec_dq_q80_cols_kernel<N>
+            <<<grid, kWarps * 32, 0, stream>>>(w, x, y, rows, w_blocks, y_ld);
+    }
+}
+
 bool aligned(const void *p, size_t alignment) { return (uintptr_t)p % alignment == 0; }
 
 bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
@@ -386,6 +660,81 @@ extern "C" int inference_cuda_matvec_dq_launch(const inference_cuda_matvec_dq_ar
                 matvec_dq_q80_kernel<<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y, rows,
                                                                           w_blocks);
             }
+        }
+        Failure failure;
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_matvec_dq_cols_launch(
+    const inference_cuda_matvec_dq_cols_args *args, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (args == NULL || stream == NULL) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const int k = args->k;
+        const int rows = args->rows;
+        const int ncols = args->ncols;
+        const int y_ld = args->y_ld;
+        const bool q4k = args->type == INFERENCE_CUDA_TYPE_Q4_K;
+        const bool q5k = args->type == INFERENCE_CUDA_TYPE_Q5_K;
+        const bool q6k = args->type == INFERENCE_CUDA_TYPE_Q6_K;
+        const bool q80 = args->type == INFERENCE_CUDA_TYPE_Q8_0;
+        if (args->w == NULL || args->x == NULL || args->y == NULL || k <= 0 || k % kQK != 0 ||
+            rows <= 0 || ncols < 1 || ncols > 8 || y_ld < rows || !(q4k || q5k || q6k || q80)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (ncols == 1) {
+            const inference_cuda_matvec_dq_args single = {
+                args->w, args->x, args->y, k, rows, args->type,
+            };
+            return inference_cuda_matvec_dq_launch(&single, stream, out_stage);
+        }
+        const size_t blocks = (size_t)k / kQK;
+        const int block_bytes = q4k ? kQ4kBlockBytes
+                              : q5k ? kQ5kBlockBytes
+                              : q6k ? kQ6kBlockBytes
+                                    : 8 * kQ80BlockBytes;
+        const size_t w_bytes = (size_t)rows * blocks * (size_t)block_bytes;
+        const size_t x_bytes = (size_t)ncols * (size_t)k * sizeof(float);
+        const size_t y_bytes = ((size_t)(ncols - 1) * (size_t)y_ld + (size_t)rows) * sizeof(float);
+        if (!aligned(args->w, 16) || !aligned(args->x, 16) || !aligned(args->y, 4) ||
+            !apart(args->y, y_bytes, args->w, w_bytes) ||
+            !apart(args->y, y_bytes, args->x, x_bytes)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const unsigned char *w = (const unsigned char *)args->w;
+        const float *x = (const float *)args->x;
+        cudaStream_t cu_stream = (cudaStream_t)stream;
+        switch (ncols) {
+            case 2:
+                launch_cols_n<2>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                break;
+            case 3:
+                launch_cols_n<3>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                break;
+            case 4:
+                launch_cols_n<4>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                break;
+            case 5:
+                launch_cols_n<5>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                break;
+            case 6:
+                launch_cols_n<6>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                break;
+            case 7:
+                launch_cols_n<7>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                break;
+            case 8:
+                launch_cols_n<8>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                break;
+            default:
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);

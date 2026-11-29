@@ -26,7 +26,9 @@ use crate::kernels::cuda::NativeWeight;
 use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
-use crate::kernels::cuda::native::resident::matvec_dq::{MatvecDqRaw, matvec_dq_launch};
+use crate::kernels::cuda::native::resident::matvec_dq::{
+    MatvecDqColsRaw, MatvecDqRaw, matvec_dq_cols_launch, matvec_dq_launch,
+};
 use crate::kernels::cuda::resident::matvec_q::{MatvecCall, QuantType};
 
 const F32: usize = size_of::<f32>();
@@ -116,6 +118,18 @@ pub(crate) struct MatvecDqCall<'b> {
     pub(crate) rows: usize,
 }
 
+/// `ncols` (1..=8) f32 rows through one native weight into strided output columns (`y_ld >= rows`).
+pub(crate) struct MatvecDqColsCall<'b> {
+    pub(crate) ty: QuantType,
+    pub(crate) w: DeviceRange<'b>,
+    pub(crate) x: DeviceRange<'b>,
+    pub(crate) y: DeviceRange<'b>,
+    pub(crate) k: usize,
+    pub(crate) rows: usize,
+    pub(crate) ncols: usize,
+    pub(crate) y_ld: usize,
+}
+
 impl CudaContext {
     /// `x` (k floats) through `w` (`rows` rows of native blocks) into `y` (rows floats).
     pub(crate) fn matvec_dq(
@@ -126,6 +140,43 @@ impl CudaContext {
         self.ensure_usable()?;
         let raw = self.plan_matvec_dq(&call)?;
         self.launch_on(stream, |stream_raw| matvec_dq_launch(stream_raw, &raw))
+    }
+
+    /// `ncols` (1..=8) f32 rows through `w` into `y[c * y_ld + r]`, bit-identical to `matvec_dq`
+    /// per column while streaming each weight block from device memory once.
+    pub(crate) fn matvec_dq_cols(
+        &self,
+        stream: &DeviceStream,
+        call: MatvecDqColsCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let raw = self.plan_matvec_dq_cols(&call)?;
+        self.launch_on(stream, |stream_raw| matvec_dq_cols_launch(stream_raw, &raw))
+    }
+
+    /// Multi-column (`ncols` in `1..=8`) decode dq matvec over a resident [`NativeWeight`].
+    pub(crate) fn matvec_dq_cols_native(
+        &self,
+        stream: &DeviceStream,
+        weight: &NativeWeight,
+        x: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        ncols: usize,
+        y_ld: usize,
+    ) -> Result<(), EngError> {
+        self.matvec_dq_cols(
+            stream,
+            MatvecDqColsCall {
+                ty: weight.quant(),
+                w: weight.buffer().range(0, weight.buffer().bytes())?,
+                x,
+                y,
+                k: weight.k(),
+                rows: weight.n_rows(),
+                ncols,
+                y_ld,
+            },
+        )
     }
 
     /// One f32 row (k floats) through the resident `weight` into `y` (rows floats): the call
@@ -262,6 +313,54 @@ impl CudaContext {
             y: self.raw_range(&call.y)?,
             k,
             rows,
+        })
+    }
+
+    fn plan_matvec_dq_cols<'b>(
+        &self,
+        call: &MatvecDqColsCall<'b>,
+    ) -> Result<MatvecDqColsRaw<'b>, EngError> {
+        let (k, rows, ncols, y_ld) = (call.k, call.rows, call.ncols, call.y_ld);
+        let shape = || {
+            EngError::BadRequest(
+                "matvec_dq_cols needs a Q4_K, Q5_K, Q6_K or Q8_0 weight, k a positive multiple of 256, rows > 0, ncols in 1..=8, and y_ld >= rows"
+                    .to_owned(),
+            )
+        };
+        if !serves(call.ty)
+            || k == 0
+            || !k.is_multiple_of(256)
+            || rows == 0
+            || !(1..=8).contains(&ncols)
+            || y_ld < rows
+        {
+            return Err(shape());
+        }
+        let w_bytes = call.ty.weight_bytes(rows, k).ok_or_else(shape)?;
+        let x_bytes = ncols
+            .checked_mul(k)
+            .and_then(|n| n.checked_mul(F32))
+            .ok_or_else(shape)?;
+        let y_bytes = (ncols - 1)
+            .checked_mul(y_ld)
+            .and_then(|n| n.checked_add(rows))
+            .and_then(|n| n.checked_mul(F32))
+            .ok_or_else(shape)?;
+        require_fit("matvec_dq_cols w", &call.w, w_bytes, 16)?;
+        require_fit("matvec_dq_cols x", &call.x, x_bytes, 16)?;
+        require_fit("matvec_dq_cols y", &call.y, y_bytes, 4)?;
+        let y = Claim::of("matvec_dq_cols y", &call.y, y_bytes);
+        require_apart(&y, &Claim::of("matvec_dq_cols w", &call.w, w_bytes))?;
+        require_apart(&y, &Claim::of("matvec_dq_cols x", &call.x, x_bytes))?;
+        Ok(MatvecDqColsRaw {
+            ty: call.ty,
+            w: self.raw_range(&call.w)?,
+            x: self.raw_range(&call.x)?,
+            y: self.raw_range(&call.y)?,
+            k,
+            rows,
+            ncols,
+            y_ld,
         })
     }
 }

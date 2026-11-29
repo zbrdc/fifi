@@ -4,7 +4,7 @@
 
 use crate::kernels::cuda::NativeWeight;
 use crate::kernels::cuda::context::{CudaContext, DeviceStream};
-use crate::kernels::cuda::resident::matvec_dq::MatvecDqCall;
+use crate::kernels::cuda::resident::matvec_dq::{MatvecDqCall, MatvecDqColsCall};
 use crate::kernels::cuda::resident::matvec_q::MatvecCall;
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::resident::matvec_q::tests::{assert_bad_request, reference};
@@ -335,6 +335,83 @@ fn matvec_dq_native_refuses_a_weight_the_kernel_does_not_serve() {
     stream.synchronize().expect("drain");
     let y = testkit::floats(&testkit::read_bytes(&ctx, &y, rows * F32));
     assert!(y.iter().all(|&v| v == 0.0), "a launch wrote y: {y:?}");
+}
+
+/// Multi-column `matvec_dq_cols` matches single-column `matvec_dq` bit-for-bit across all four
+/// served quant types and `ncols = 1..=8`, preserving strided `y_ld` gap sentinels.
+#[test]
+fn matvec_dq_cols_matches_single_column_bit_exact() {
+    if !testkit::device_present("matvec_dq_cols_matches_single_column_bit_exact") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let (k, rows, y_ld) = (1024, 37, 48);
+    for (ti, ty) in TYPES.into_iter().enumerate() {
+        let mut rng = testkit::Rng::new(0xD4_0000 + ti as u64);
+        let w_bytes = reference::build_weight(ty, rows, k, &mut rng);
+        let w = testkit::upload_bytes(&ctx, &w_bytes);
+        let x_all: Vec<f32> = (0..8 * k).map(|_| rng.normal() as f32).collect();
+        let x_dev = testkit::upload_f32(&ctx, &x_all);
+
+        let mut single_cols = Vec::with_capacity(8);
+        for c in 0..8 {
+            let y = testkit::upload_filled(&ctx, 0, rows * F32);
+            ctx.matvec_dq(
+                &stream,
+                MatvecDqCall {
+                    ty,
+                    w: w.range(0, w_bytes.len()).expect("w"),
+                    x: x_dev.range(c * k * F32, k * F32).expect("x"),
+                    y: y.range(0, rows * F32).expect("y"),
+                    k,
+                    rows,
+                },
+            )
+            .expect("single-col matvec_dq");
+            stream.synchronize().expect("drain");
+            single_cols.push(testkit::floats(&testkit::read_bytes(&ctx, &y, rows * F32)));
+        }
+
+        for ncols in 1..=8 {
+            let span_elems = (ncols - 1) * y_ld + rows;
+            let total_elems = ncols * y_ld;
+            let y = testkit::upload_filled(&ctx, 0xA5, total_elems * F32);
+            ctx.matvec_dq_cols(
+                &stream,
+                MatvecDqColsCall {
+                    ty,
+                    w: w.range(0, w_bytes.len()).expect("w"),
+                    x: x_dev.range(0, ncols * k * F32).expect("x"),
+                    y: y.range(0, span_elems * F32).expect("y"),
+                    k,
+                    rows,
+                    ncols,
+                    y_ld,
+                },
+            )
+            .expect("matvec_dq_cols");
+            stream.synchronize().expect("drain");
+            let got = testkit::floats(&testkit::read_bytes(&ctx, &y, total_elems * F32));
+            for (c, want) in single_cols.iter().enumerate().take(ncols) {
+                for (r, &w_val) in want.iter().enumerate() {
+                    let g_val = got[c * y_ld + r];
+                    assert_eq!(
+                        g_val.to_bits(),
+                        w_val.to_bits(),
+                        "{ty:?} ncols={ncols} col={c} row={r}: batched {g_val} != single {w_val}"
+                    );
+                }
+                for r in rows..y_ld {
+                    assert_eq!(
+                        got[c * y_ld + r].to_bits(),
+                        0xA5A5_A5A5,
+                        "{ty:?} ncols={ncols} col={c} gap {r} overwritten"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Stage 2's decider on the first shape that made the dq route slow: k 4096, 12288 rows, Q6_K

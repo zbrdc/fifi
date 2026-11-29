@@ -1017,6 +1017,8 @@ impl CpuForward {
 
     /// Records a route's experts for the streamed expert cache.
     fn observe_route(&self, layer: usize, selected: &[usize]) {
+        #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+        quality_run::record_route(layer, selected);
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if let Weights::Gguf(weights) = &self.weights {
             weights.observe_experts(layer, selected);
