@@ -12,7 +12,9 @@
 
 #![allow(unsafe_code)]
 
-use super::{GpuIdentity, NvmlBackend, RawGpuReading};
+use super::NvmlBackend;
+#[cfg(target_os = "linux")]
+use super::{GpuIdentity, RawGpuReading};
 
 #[cfg(target_os = "linux")]
 mod linux {
