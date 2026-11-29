@@ -24,6 +24,7 @@ const SCALE_LIMIT: f32 = 1e30;
 
 const FLAG_GATE: u32 = 1 << 0;
 const FLAG_SINKS: u32 = 1 << 1;
+const FLAG_IMM_KV_LEN: u32 = 1 << 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AttnShape {
@@ -59,6 +60,22 @@ pub(crate) struct AttnDecodeCall<'b> {
     pub(crate) out: DeviceRange<'b>,
 }
 
+/// Chunk variant of [`AttnDecodeCall`] taking an immediate `kv_len` (for causal prefill starting
+/// at `p0`, `kv_len = p0 + 1` so token `t` attends over `0..=p0 + t`).
+#[derive(Clone, Copy)]
+pub(crate) struct AttnDecodeChunkCall<'b> {
+    pub(crate) shape: AttnShape,
+    pub(crate) span: AttnSpan,
+    pub(crate) scale: f32,
+    pub(crate) kv_len: usize,
+    pub(crate) q: DeviceRange<'b>,
+    pub(crate) proj: Option<DeviceRange<'b>>,
+    pub(crate) k_cache: DeviceRange<'b>,
+    pub(crate) v_cache: DeviceRange<'b>,
+    pub(crate) sinks: Option<DeviceRange<'b>>,
+    pub(crate) out: DeviceRange<'b>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct AttnDecodeParams {
@@ -72,7 +89,7 @@ struct AttnDecodeParams {
     ring: u32,
     flags: u32,
     scale: f32,
-    pad0: u32,
+    imm_kv_len: i32,
     pad1: u32,
 }
 
@@ -92,7 +109,7 @@ impl AttnDecodeParams {
             self.ring,
             self.flags,
             self.scale.to_bits(),
-            self.pad0,
+            self.imm_kv_len as u32,
             self.pad1,
         ];
         for (slot, word) in words.into_iter().enumerate() {
@@ -110,6 +127,11 @@ struct DecodePlan {
     head_dim: usize,
 }
 
+enum KvLenSource<'b> {
+    Device(DeviceRange<'b>),
+    Immediate(usize),
+}
+
 impl MetalContext {
     pub(crate) fn attn_decode(&self, call: AttnDecodeCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
@@ -120,9 +142,44 @@ impl MetalContext {
 
 impl Frame {
     pub(crate) fn attn_decode(&mut self, call: AttnDecodeCall<'_>) -> Result<(), EngError> {
-        let shared = self.shared();
-        let plan = plan_attn_decode(shared, &call)?;
-        let kernel = shared.kernel(KERNEL, SOURCE)?;
+        let plan = plan_attn_decode(
+            self.shared(),
+            call.shape,
+            call.span,
+            call.scale,
+            call.q,
+            call.proj,
+            call.k_cache,
+            call.v_cache,
+            KvLenSource::Device(call.kv_len),
+            call.sinks,
+            call.out,
+        )?;
+        self.encode_attn_decode(plan)
+    }
+
+    pub(crate) fn attn_decode_chunk(
+        &mut self,
+        call: AttnDecodeChunkCall<'_>,
+    ) -> Result<(), EngError> {
+        let plan = plan_attn_decode(
+            self.shared(),
+            call.shape,
+            call.span,
+            call.scale,
+            call.q,
+            call.proj,
+            call.k_cache,
+            call.v_cache,
+            KvLenSource::Immediate(call.kv_len),
+            call.sinks,
+            call.out,
+        )?;
+        self.encode_attn_decode(plan)
+    }
+
+    fn encode_attn_decode(&mut self, plan: DecodePlan) -> Result<(), EngError> {
+        let kernel = self.shared().kernel(KERNEL, SOURCE)?;
         let grid: Grid = [plan.n_head * plan.head_dim, plan.m, 1];
         self.encode(
             &kernel,
@@ -135,9 +192,20 @@ impl Frame {
     }
 }
 
-fn plan_attn_decode(shared: &Shared, call: &AttnDecodeCall<'_>) -> Result<DecodePlan, EngError> {
-    let s = call.shape;
-    let span = call.span;
+#[allow(clippy::too_many_arguments)]
+fn plan_attn_decode(
+    shared: &Shared,
+    s: AttnShape,
+    span: AttnSpan,
+    scale: f32,
+    q: DeviceRange<'_>,
+    proj: Option<DeviceRange<'_>>,
+    k_cache: DeviceRange<'_>,
+    v_cache: DeviceRange<'_>,
+    kv_len_source: KvLenSource<'_>,
+    sinks: Option<DeviceRange<'_>>,
+    out: DeviceRange<'_>,
+) -> Result<DecodePlan, EngError> {
     if !matches!(s.head_dim, 64 | 128 | 256) {
         return Err(EngError::BadRequest(format!(
             "Metal attn_decode requires head_dim in {{64, 128, 256}}, got {}",
@@ -164,10 +232,9 @@ fn plan_attn_decode(shared: &Shared, call: &AttnDecodeCall<'_>) -> Result<Decode
             s.cache_rows, s.m
         )));
     }
-    if !call.scale.is_finite() || call.scale <= 0.0 || call.scale >= SCALE_LIMIT {
+    if !scale.is_finite() || scale <= 0.0 || scale >= SCALE_LIMIT {
         return Err(EngError::BadRequest(format!(
-            "Metal attn_decode scale must be finite in (0, {SCALE_LIMIT}), got {}",
-            call.scale
+            "Metal attn_decode scale must be finite in (0, {SCALE_LIMIT}), got {scale}"
         )));
     }
 
@@ -183,14 +250,13 @@ fn plan_attn_decode(shared: &Shared, call: &AttnDecodeCall<'_>) -> Result<Decode
         .and_then(|v| v.checked_mul(2))
         .ok_or_else(|| EngError::BadRequest("Metal attn_decode cache size overflows".to_owned()))?;
 
-    require_range(shared, "q", &call.q, q_need, RANGE_ALIGN)?;
-    require_range(shared, "k_cache", &call.k_cache, cache_need, RANGE_ALIGN)?;
-    require_range(shared, "v_cache", &call.v_cache, cache_need, RANGE_ALIGN)?;
-    require_range(shared, "kv_len", &call.kv_len, 4, RANGE_ALIGN)?;
-    require_range(shared, "out", &call.out, q_need, RANGE_ALIGN)?;
+    require_range(shared, "q", &q, q_need, RANGE_ALIGN)?;
+    require_range(shared, "k_cache", &k_cache, cache_need, RANGE_ALIGN)?;
+    require_range(shared, "v_cache", &v_cache, cache_need, RANGE_ALIGN)?;
+    require_range(shared, "out", &out, q_need, RANGE_ALIGN)?;
 
     let mut flags = 0u32;
-    let (proj_range, ld) = match call.proj {
+    let (proj_range, ld) = match proj {
         Some(proj) => {
             let min_ld = s.n_head * 2 * s.head_dim;
             if s.ld < min_ld {
@@ -210,26 +276,58 @@ fn plan_attn_decode(shared: &Shared, call: &AttnDecodeCall<'_>) -> Result<Decode
             flags |= FLAG_GATE;
             (proj, s.ld)
         }
-        None => (call.q, 0),
+        None => (q, 0),
     };
-    let sinks_range = match call.sinks {
+    let sinks_range = match sinks {
         Some(sinks) => {
             require_range(shared, "sinks", &sinks, s.n_head * 4, RANGE_ALIGN)?;
             flags |= FLAG_SINKS;
             sinks
         }
-        None => call.q,
+        None => q,
     };
 
-    for inp in [call.q, call.k_cache, call.v_cache, call.kv_len] {
-        if overlaps(&call.out, &inp) {
+    let (kv_len_binding, imm_kv_len) = match kv_len_source {
+        KvLenSource::Device(kv_len) => {
+            require_range(shared, "kv_len", &kv_len, 4, RANGE_ALIGN)?;
+            if overlaps(&out, &kv_len) {
+                return Err(EngError::BadRequest(
+                    "Metal attn_decode out overlaps kv_len".to_owned(),
+                ));
+            }
+            (kv_len.binding(), 0i32)
+        }
+        KvLenSource::Immediate(kv_len) => {
+            let kv_len_i32 = i32::try_from(kv_len).map_err(|_| {
+                EngError::BadRequest(format!(
+                    "Metal attn_decode_chunk kv_len {kv_len} exceeds i32::MAX"
+                ))
+            })?;
+            let valid = (1..(1usize << 30)).contains(&kv_len)
+                && (span.ring != 0
+                    || kv_len
+                        .checked_add(s.m - 1)
+                        .is_some_and(|end| end <= s.cache_rows));
+            if !valid {
+                return Err(EngError::BadRequest(format!(
+                    "Metal attn_decode_chunk kv_len {kv_len} invalid for m={}, cache_rows={}",
+                    s.m, s.cache_rows
+                )));
+            }
+            flags |= FLAG_IMM_KV_LEN;
+            (q.binding(), kv_len_i32)
+        }
+    };
+
+    for inp in [q, k_cache, v_cache] {
+        if overlaps(&out, &inp) {
             return Err(EngError::BadRequest(
                 "Metal attn_decode out overlaps an input range".to_owned(),
             ));
         }
     }
-    for opt in [call.proj, call.sinks].into_iter().flatten() {
-        if overlaps(&call.out, &opt) {
+    for opt in [proj, sinks].into_iter().flatten() {
+        if overlaps(&out, &opt) {
             return Err(EngError::BadRequest(
                 "Metal attn_decode out overlaps proj or sinks".to_owned(),
             ));
@@ -238,13 +336,13 @@ fn plan_attn_decode(shared: &Shared, call: &AttnDecodeCall<'_>) -> Result<Decode
 
     Ok(DecodePlan {
         bindings: [
-            call.q.binding(),
+            q.binding(),
             proj_range.binding(),
-            call.k_cache.binding(),
-            call.v_cache.binding(),
-            call.kv_len.binding(),
+            k_cache.binding(),
+            v_cache.binding(),
+            kv_len_binding,
             sinks_range.binding(),
-            call.out.binding(),
+            out.binding(),
         ],
         params: AttnDecodeParams {
             m: s.m as u32,
@@ -256,8 +354,8 @@ fn plan_attn_decode(shared: &Shared, call: &AttnDecodeCall<'_>) -> Result<Decode
             window: span.window as u32,
             ring: span.ring as u32,
             flags,
-            scale: call.scale,
-            pad0: 0,
+            scale,
+            imm_kv_len,
             pad1: 0,
         },
         n_head: s.n_head,

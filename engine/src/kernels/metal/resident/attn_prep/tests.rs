@@ -1,7 +1,10 @@
 use half::f16;
 
 use super::super::super::{DeviceBuffer, MetalContext};
-use super::{ATTN_STATUS_INVALID_STEP_STATE, AttnPrepCall, AttnPrepShape, RopeParams, SlotMode};
+use super::{
+    ATTN_STATUS_INVALID_STEP_STATE, AttnPrepCall, AttnPrepChunkCall, AttnPrepShape, RopeParams,
+    SlotMode,
+};
 
 fn upload_f32s(ctx: &MetalContext, values: &[f32]) -> DeviceBuffer {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -297,4 +300,101 @@ fn attn_prep_out_of_range_pos_marks_status_poisons_q_and_skips_kv() {
     }
     assert_eq!(k_cache.read(0, k_init.len()).unwrap(), k_init);
     assert_eq!(v_cache.read(0, k_init.len()).unwrap(), k_init);
+}
+
+#[test]
+fn attn_prep_chunk_matches_device_pos_bit_for_bit() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let (m, n_head, n_kv_head, head_dim, n_rot, rows, p0) = (3, 4, 2, 64, 32, 16, 5);
+    let ld = n_head * 2 * head_dim + n_kv_head * 2 * head_dim + 16;
+    let proj: Vec<f32> = (0..m * ld)
+        .map(|i| (((i * 19 + 7) % 31) as f32 - 15.0) * 0.06)
+        .collect();
+    let q_norm: Vec<f32> = (0..head_dim).map(|i| 0.8 + (i % 7) as f32 * 0.05).collect();
+    let k_norm: Vec<f32> = (0..head_dim).map(|i| 0.9 + (i % 5) as f32 * 0.04).collect();
+    let inv_freq: Vec<f32> = (0..n_rot / 2)
+        .map(|i| 10_000.0f32.powf(-(2.0 * i as f32) / n_rot as f32))
+        .collect();
+
+    let proj_buf = upload_f32s(&ctx, &proj);
+    let qn_buf = upload_f32s(&ctx, &q_norm);
+    let kn_buf = upload_f32s(&ctx, &k_norm);
+    let inv_buf = upload_f32s(&ctx, &inv_freq);
+
+    let shape = AttnPrepShape {
+        m,
+        n_head,
+        n_kv_head,
+        head_dim,
+        n_rot,
+        has_gate: true,
+        slot: SlotMode::Position,
+        rows,
+        ld,
+    };
+    let rope = RopeParams {
+        eps: 1e-6,
+        rope_base: 10_000.0,
+    };
+
+    let k_dev = ctx
+        .upload(&vec![0u8; rows * n_kv_head * head_dim * 2])
+        .unwrap();
+    let v_dev = ctx
+        .upload(&vec![0u8; rows * n_kv_head * head_dim * 2])
+        .unwrap();
+    let q_dev = upload_f32s(&ctx, &vec![0.0f32; m * n_head * head_dim]);
+    let pos_buf = ctx.upload(&(p0 as i32).to_le_bytes()).unwrap();
+    let status_buf = ctx.upload(&0i32.to_le_bytes()).unwrap();
+    ctx.attn_prep(AttnPrepCall {
+        shape,
+        rope,
+        proj: proj_buf.range(0, proj_buf.bytes()).unwrap(),
+        q_norm: Some(qn_buf.range(0, qn_buf.bytes()).unwrap()),
+        k_norm: Some(kn_buf.range(0, kn_buf.bytes()).unwrap()),
+        inv_freq: Some(inv_buf.range(0, inv_buf.bytes()).unwrap()),
+        k_cache: k_dev.range(0, k_dev.bytes()).unwrap(),
+        v_cache: v_dev.range(0, v_dev.bytes()).unwrap(),
+        q: q_dev.range(0, q_dev.bytes()).unwrap(),
+        pos: pos_buf.range(0, 4).unwrap(),
+        status: status_buf.range(0, 4).unwrap(),
+    })
+    .expect("attn_prep device pos");
+
+    let k_imm = ctx
+        .upload(&vec![0u8; rows * n_kv_head * head_dim * 2])
+        .unwrap();
+    let v_imm = ctx
+        .upload(&vec![0u8; rows * n_kv_head * head_dim * 2])
+        .unwrap();
+    let q_imm = upload_f32s(&ctx, &vec![0.0f32; m * n_head * head_dim]);
+    let mut frame = ctx.frame();
+    frame
+        .attn_prep_chunk(AttnPrepChunkCall {
+            shape,
+            rope,
+            p0,
+            proj: proj_buf.range(0, proj_buf.bytes()).unwrap(),
+            q_norm: Some(qn_buf.range(0, qn_buf.bytes()).unwrap()),
+            k_norm: Some(kn_buf.range(0, kn_buf.bytes()).unwrap()),
+            inv_freq: Some(inv_buf.range(0, inv_buf.bytes()).unwrap()),
+            k_cache: k_imm.range(0, k_imm.bytes()).unwrap(),
+            v_cache: v_imm.range(0, v_imm.bytes()).unwrap(),
+            q: q_imm.range(0, q_imm.bytes()).unwrap(),
+        })
+        .expect("attn_prep_chunk");
+    frame.drain().expect("drain chunk prep");
+
+    assert_eq!(
+        q_imm.read(0, q_imm.bytes()).unwrap(),
+        q_dev.read(0, q_dev.bytes()).unwrap()
+    );
+    assert_eq!(
+        k_imm.read(0, k_imm.bytes()).unwrap(),
+        k_dev.read(0, k_dev.bytes()).unwrap()
+    );
+    assert_eq!(
+        v_imm.read(0, v_imm.bytes()).unwrap(),
+        v_dev.read(0, v_dev.bytes()).unwrap()
+    );
 }

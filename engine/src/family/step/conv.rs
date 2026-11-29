@@ -8,16 +8,12 @@
 use super::rows::{DefaultDevice, Device};
 use crate::EngError;
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::gdn_conv::{
-    ConvCall as GdnConvCall, ConvShape as GdnConvShape,
-};
-#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::relative_prep::OutputConvShape;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
 /// From this many rows a thread of [`Variant::Silu`] walks this many rows of its channel.
-const SILU_ROWS_PER_THREAD: usize = 16;
+pub(crate) const SILU_ROWS_PER_THREAD: usize = 16;
 
 /// Kernel width of [`Variant::Silu`]: three past inputs in the ring plus the current row.
 const SILU_TAPS: usize = 4;
@@ -76,7 +72,7 @@ fn check_silu_taps(taps: usize) -> Result<(), EngError> {
     Ok(())
 }
 
-fn silu_uses_rows_kernel(rows: usize) -> bool {
+pub(crate) fn silu_uses_rows_kernel(rows: usize) -> bool {
     rows >= SILU_ROWS_PER_THREAD
 }
 
@@ -221,45 +217,38 @@ pub(crate) fn rows(
 /// The planes of a strided causal convolution: `rows` input rows spaced `ld` floats apart (the
 /// first `ring.width` columns of each row are convolved), the channel-major taps (`width * taps`
 /// floats), and `rows` packed output rows (`rows * width` floats).
-#[cfg(feature = "native-cuda")]
-pub(crate) struct StridedRows<'a> {
-    pub(crate) input: DeviceRange<'a>,
-    pub(crate) taps: DeviceRange<'a>,
-    pub(crate) out: DeviceRange<'a>,
+pub(crate) struct StridedRows<'i, 't, 'o, D: Device = DefaultDevice> {
+    pub(crate) input: D::Range<'i>,
+    pub(crate) taps: D::Range<'t>,
+    pub(crate) out: D::Range<'o>,
     pub(crate) rows: usize,
     pub(crate) ld: usize,
 }
 
 /// Convolves `rows.rows` strided rows with `ring`'s past under `variant`, advancing `ring` in
-/// place.
-#[cfg(feature = "native-cuda")]
-pub(crate) fn strided_rows(
-    ctx: &CudaContext,
-    stream: &DeviceStream,
+/// place, on device `D`.
+pub(crate) fn strided_rows<D: Device>(
+    ctx: &D::Context,
+    stream: &D::Stream,
     variant: Variant,
-    ring: Ring<'_>,
-    rows: StridedRows<'_>,
+    ring: Ring<'_, D>,
+    rows: StridedRows<'_, '_, '_, D>,
 ) -> Result<(), EngError> {
     check_order(variant, ring.order)?;
     match variant {
         Variant::Silu => {
             check_silu_taps(ring.taps)?;
-            let call = GdnConvCall {
-                shape: GdnConvShape {
-                    m: rows.rows,
-                    channels: ring.width,
-                    ld: rows.ld,
-                },
-                proj: rows.input,
-                weights: rows.taps,
-                state: ring.history,
-                out: rows.out,
-            };
-            if silu_uses_rows_kernel(rows.rows) {
-                ctx.gdn_conv_rows(stream, call, SILU_ROWS_PER_THREAD)
-            } else {
-                ctx.gdn_conv(stream, call)
-            }
+            D::gdn_conv_strided(
+                ctx,
+                stream,
+                rows.rows,
+                ring.width,
+                rows.ld,
+                rows.input,
+                rows.taps,
+                ring.history,
+                rows.out,
+            )
         }
         Variant::Residual => Err(EngError::BadRequest(
             "a Residual convolution runs through row or rows, not strided_rows".into(),

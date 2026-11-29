@@ -6,7 +6,6 @@
 
 use std::cell::Cell;
 
-#[cfg(feature = "native-cuda")]
 use super::delta::DeltaRows;
 use super::rows::{DefaultBuffer, DefaultDevice, Rows, q8};
 #[cfg(feature = "native-cuda")]
@@ -226,21 +225,11 @@ impl<B> Core<B> {
     pub(crate) fn normed_rows_for<D: super::rows::Device<Buffer = B>>(&self) -> Rows<'_, D> {
         Rows::both(&self.normed_q8, &self.normed)
     }
-}
 
-impl Core<DefaultBuffer> {
-    /// The normed input rows of a branch.
-    pub(crate) fn normed_rows(&self) -> Rows<'_, DefaultDevice> {
-        self.normed_rows_for::<DefaultDevice>()
-    }
-}
-
-#[cfg(feature = "native-cuda")]
-impl Core<DeviceBuffer> {
-    /// The rows of a delta-rule visit.
-    pub(crate) fn delta_rows(&self) -> DeltaRows<'_> {
+    /// The rows of a delta-rule visit for device `D`.
+    pub(crate) fn delta_rows_for<D: super::rows::Device<Buffer = B>>(&self) -> DeltaRows<'_, D> {
         DeltaRows {
-            input: self.normed_rows(),
+            input: self.normed_rows_for::<D>(),
             proj: &self.proj,
             conv_out: &self.conv_out,
             read: Rows::both(&self.read_q8, &self.read),
@@ -248,7 +237,22 @@ impl Core<DeviceBuffer> {
             channel: None,
         }
     }
+}
 
+impl Core<DefaultBuffer> {
+    /// The normed input rows of a branch.
+    pub(crate) fn normed_rows(&self) -> Rows<'_, DefaultDevice> {
+        self.normed_rows_for::<DefaultDevice>()
+    }
+
+    /// The rows of a delta-rule visit.
+    pub(crate) fn delta_rows(&self) -> DeltaRows<'_, DefaultDevice> {
+        self.delta_rows_for::<DefaultDevice>()
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+impl Core<DeviceBuffer> {
     /// Device buffers for logits readback and host-equal shortlist sampling.
     pub(crate) fn shortlist_io<'a>(
         &'a self,

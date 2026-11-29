@@ -3,9 +3,7 @@
 //! A delta-rule visit keeps a convolution ring and a record, an attention visit a plane of keys
 //! and one of values. Each visit of a kind owns a slot. A new sequence starts from zeros.
 
-#[cfg(feature = "native-cuda")]
 use super::attend::Cache;
-#[cfg(feature = "native-cuda")]
 use super::delta::{Delta, DeltaState};
 pub(crate) use super::layout::Slots;
 use super::layout::{SlidingWindow, StepStateLayout};
@@ -13,8 +11,6 @@ use super::rows::{DefaultBuffer, DefaultDevice, Device};
 use super::scratch::Alloc;
 use crate::EngError;
 use crate::family::kv_format::KvFormat;
-#[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::DeviceBuffer;
 
 /// Per-visit KV geometry and scale offsets carried by [`State`].
 #[allow(
@@ -196,32 +192,29 @@ impl<B> State<B> {
         self.buffers()
             .try_for_each(|buffer| D::zero_buffer(buffer, stream))
     }
-}
 
-impl State<DefaultBuffer> {
-    /// Queues the zeros of a new sequence on `stream`.
-    pub(crate) fn reset(&self, stream: &<DefaultDevice as Device>::Stream) -> Result<(), EngError> {
-        self.reset_on::<DefaultDevice>(stream)
-    }
-}
-
-#[cfg(feature = "native-cuda")]
-impl State<DeviceBuffer> {
-    /// The ring and the record of delta-rule slot `slot`, sized by `layer`.
-    pub(crate) fn delta(&self, slot: usize, layer: &Delta<'_>) -> Result<DeltaState<'_>, EngError> {
+    /// The ring and the record of delta-rule slot `slot`, sized by `layer`, on device `D`.
+    pub(crate) fn delta_for<D: Device<Buffer = B>>(
+        &self,
+        slot: usize,
+        layer: &Delta<'_, D>,
+    ) -> Result<DeltaState<'_, D>, EngError> {
         let (ring, record) = (layer.ring_floats() * 4, layer.record_floats() * 4);
         let (Some(rings), Some(records)) = (&self.ring, &self.record) else {
             return Err(Self::missing("delta-rule state"));
         };
         Ok(DeltaState {
-            ring: rings.range(slot * ring, ring)?,
-            record: records.range(slot * record, record)?,
+            ring: D::buffer_range(rings, slot * ring, ring)?,
+            record: D::buffer_range(records, slot * record, record)?,
             context: self.rows,
         })
     }
 
-    /// The key and value planes of attention slot `slot`.
-    pub(crate) fn cache(&self, slot: usize) -> Result<Cache<'_>, EngError> {
+    /// The key and value planes of attention slot `slot`, on device `D`.
+    pub(crate) fn cache_for<D: Device<Buffer = B>>(
+        &self,
+        slot: usize,
+    ) -> Result<Cache<'_, D>, EngError> {
         let Some(meta) = self.visit_meta.get(slot) else {
             return Err(Self::missing("attention cache"));
         };
@@ -238,10 +231,31 @@ impl State<DeviceBuffer> {
             _ => Err(Self::missing("attention cache")),
         }
     }
+}
+
+impl State<DefaultBuffer> {
+    /// Queues the zeros of a new sequence on `stream`.
+    pub(crate) fn reset(&self, stream: &<DefaultDevice as Device>::Stream) -> Result<(), EngError> {
+        self.reset_on::<DefaultDevice>(stream)
+    }
+
+    /// The ring and the record of delta-rule slot `slot`, sized by `layer`.
+    pub(crate) fn delta(
+        &self,
+        slot: usize,
+        layer: &Delta<'_, DefaultDevice>,
+    ) -> Result<DeltaState<'_, DefaultDevice>, EngError> {
+        self.delta_for::<DefaultDevice>(slot, layer)
+    }
+
+    /// The key and value planes of attention slot `slot`.
+    pub(crate) fn cache(&self, slot: usize) -> Result<Cache<'_, DefaultDevice>, EngError> {
+        self.cache_for::<DefaultDevice>(slot)
+    }
 
     /// The buffer of every ring and the buffer of every record.
     #[cfg(test)]
-    pub(crate) fn delta_buffers(&self) -> Result<(&DeviceBuffer, &DeviceBuffer), EngError> {
+    pub(crate) fn delta_buffers(&self) -> Result<(&DefaultBuffer, &DefaultBuffer), EngError> {
         match (&self.ring, &self.record) {
             (Some(rings), Some(records)) => Ok((rings, records)),
             _ => Err(Self::missing("delta-rule state")),

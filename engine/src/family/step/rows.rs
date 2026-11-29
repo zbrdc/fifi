@@ -7,6 +7,10 @@
 //! `native-cuda`, `Metal` on `native-metal`), so CUDA family callers stay unchanged while Metal
 //! steps share the same walk, sites, feed-forward and head.
 
+use super::attend;
+#[cfg(feature = "native-cuda")]
+use super::conv;
+use super::delta;
 use super::depth::{DepthMixJob, DepthMixShape, DepthStates, DepthStreamShape};
 #[cfg(feature = "native-cuda")]
 use super::experts::{self, Picks};
@@ -16,6 +20,20 @@ use crate::EngError;
 
 #[cfg(feature = "native-cuda")]
 use crate::family::project::cuda::{CudaWeight, CudaWeights};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::prefill::attn_prefill::{
+    AttnKvStorage, AttnPrefillCall, AttnPrefillShape, CPF_ATTN_Q_TILE, CpfAttnGeometry,
+    CpfAttnSpan, CpfAttnSplit, cpf_attn_launch_plan,
+};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::prefill::attn_prep_chunk::{
+    AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode,
+};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::prefill::gdn_scan_seq::{
+    GDN_SCAN_EPS, GdnChannelScanCall, GdnForm, GdnGate, GdnKeyHeads, GdnL2, GdnScanSeqCall,
+    ScanShape, ScanWeights,
+};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::gemm_dq::GemmDqTypedCall;
 #[cfg(feature = "native-cuda")]
@@ -27,7 +45,21 @@ use crate::kernels::cuda::prefill::swiglu_rows::{SwigluRowsCall, SwigluRowsShape
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::block_ops::{BlockOp, RowOutputs};
+use crate::kernels::cuda::resident::attn_decode::{
+    AttnDecodeCall as CudaAttnDecodeCall, AttnShape as CudaAttnShape, AttnSpan as CudaAttnSpan,
+    AttnSplit, attn_part_bytes,
+};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::attn_decode_loop::{
+    AttnDecodeLoopCall, AttnLoopShape, attn_loop_part_bytes,
+};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::attn_prep::{
+    AttnPrepCall as CudaAttnPrepCall, AttnPrepShape as CudaAttnPrepShape,
+    RopeParams as CudaRopeParams, SlotMode as CudaSlotMode,
+};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::block_ops::{BlockOp, RdaInputs, RdaPacked, RowOutputs};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape};
 #[cfg(feature = "native-cuda")]
@@ -35,6 +67,15 @@ use crate::kernels::cuda::resident::depth_attention::{
     AddCall as CudaDepthAddCall, MixJob as CudaDepthMixJob,
     MixStatesCall as CudaDepthMixStatesCall, MixStatesShape as CudaDepthMixStatesShape,
     SealCall as CudaDepthSealCall, States as CudaDepthStates, StreamShape as CudaDepthStreamShape,
+};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::gdn_conv::{
+    ConvCall as CudaGdnConvCall, ConvShape as CudaGdnConvShape,
+};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::gdn_delta::{
+    DeltaCall as CudaDeltaCall, DeltaShape as CudaDeltaShape, DeltaWeights as CudaDeltaWeights,
+    GDN_EPS as CUDA_GDN_EPS,
 };
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall as CudaExpertMatvecCall;
@@ -78,6 +119,9 @@ use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
 
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use crate::kernels::metal::{
+    AttnDecodeCall as MetalAttnDecodeCall, AttnDecodeChunkCall as MetalAttnDecodeChunkCall,
+    AttnPrepCall as MetalAttnPrepCall, AttnPrepChunkCall as MetalAttnPrepChunkCall,
+    AttnPrepShape as MetalAttnPrepShape, AttnShape as MetalAttnShape, AttnSpan as MetalAttnSpan,
     CombineCall as MetalCombineCall, CombineOut as MetalCombineOut,
     CombineShape as MetalCombineShape, DenseDtype as MetalDenseDtype,
     DenseGemvCall as MetalDenseGemvCall, DenseGemvShape as MetalDenseGemvShape,
@@ -85,20 +129,24 @@ use crate::kernels::metal::{
     DepthMixStatesCall as MetalDepthMixStatesCall, DepthMixStatesShape as MetalDepthMixStatesShape,
     DepthSealCall as MetalDepthSealCall, DepthStates as MetalDepthStates,
     DepthStreamShape as MetalDepthStreamShape, DeviceBuffer as MetalBuffer,
-    DeviceRange as MetalRange, ExpertMatvecCall as MetalExpertMatvecCall, GEMM_MAX_M,
+    DeviceRange as MetalRange, ExpertMatvecCall as MetalExpertMatvecCall, GDN_EPS as METAL_GDN_EPS,
+    GDN_HEAD_DIM as METAL_GDN_HEAD_DIM, GEMM_MAX_M, GdnConvCall as MetalGdnConvCall,
+    GdnConvShape as MetalGdnConvShape, GdnDeltaCall as MetalGdnDeltaCall,
+    GdnDeltaShape as MetalGdnDeltaShape, GdnDeltaWeights as MetalGdnDeltaWeights,
     GgufExpertMatvecCall as MetalGgufExpertMatvecCall, GgufMatvecCall as MetalGgufMatvecCall,
     MetalContext, MetalFrame, MetalWeight, MetalWeightEncoding, MetalWeights,
     RelativeAttentionCall as MetalRelativeAttentionCall,
     RelativeAttentionShape as MetalRelativeAttentionShape,
     RelativeKvFormat as MetalRelativeKvFormat, RelativePrepCall as MetalRelativePrepCall,
     RelativePrepMath as MetalRelativePrepMath, RelativePrepShape as MetalRelativePrepShape,
-    RmsNormCall as MetalRmsNormCall, RouterCall as MetalRouterCall,
+    RmsNormCall as MetalRmsNormCall, RopeParams as MetalRopeParams, RouterCall as MetalRouterCall,
     RouterLogitsCall as MetalRouterLogitsCall, RouterOut as MetalRouterOut,
     RouterShape as MetalRouterShape, RouterSigmoidBias as MetalRouterSigmoidBias,
     RouterSigmoidCall as MetalRouterSigmoidCall, RouterWeights as MetalRouterWeights,
     RowAddCall as MetalRowAddCall, SharedTerm as MetalSharedTerm,
-    ShortConvCall as MetalShortConvCall, SoftcapCall as MetalSoftcapCall,
-    SwigluRowsCall as MetalSwigluRowsCall, SwigluRowsShape as MetalSwigluRowsShape,
+    ShortConvCall as MetalShortConvCall, SlotMode as MetalSlotMode,
+    SoftcapCall as MetalSoftcapCall, SwigluRowsCall as MetalSwigluRowsCall,
+    SwigluRowsShape as MetalSwigluRowsShape,
 };
 
 /// The default device backend for step types on this build target.
@@ -438,6 +486,94 @@ pub(crate) trait Device: Copy + 'static {
         x: Self::Range<'_>,
         y: Self::Range<'_>,
     ) -> Result<(), EngError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_conv_strided(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        m: usize,
+        channels: usize,
+        ld: usize,
+        proj: Self::Range<'_>,
+        weights: Self::Range<'_>,
+        state: Self::Range<'_>,
+        out: Self::Range<'_>,
+    ) -> Result<(), EngError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_delta_heads(
+        io: &StepIo<'_, Self>,
+        shape: delta::HeadsShape,
+        conv: Self::Range<'_>,
+        proj: Self::Range<'_>,
+        a: Self::Range<'_>,
+        dt_bias: Self::Range<'_>,
+        norm_w: Self::Range<'_>,
+        state: Self::Range<'_>,
+        out: Self::Range<'_>,
+    ) -> Result<(), EngError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_delta_channels(
+        io: &StepIo<'_, Self>,
+        _layer: &delta::Delta<'_, Self>,
+        _c: delta::Channels<'_, Self>,
+        _input: Rows<'_, Self>,
+        _x_f32: &Self::Buffer,
+        _rows: delta::ChannelRows<'_, Self>,
+        _conv: Self::Range<'_>,
+        _a: Self::Range<'_>,
+        _norm_w: Self::Range<'_>,
+        _record: Self::Range<'_>,
+        _context: usize,
+        _read: Self::Range<'_>,
+        _n: usize,
+        _p0: usize,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement the per-channel delta rule",
+            io.family
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rotary_attend(
+        io: &StepIo<'_, Self>,
+        dims: attend::Dims,
+        cache_rows: usize,
+        ld: usize,
+        n: usize,
+        at: attend::At<'_, Self>,
+        proj: Self::Range<'_>,
+        q_norm: Self::Range<'_>,
+        k_norm: Self::Range<'_>,
+        inv_freq: Self::Range<'_>,
+        k_cache: Self::Range<'_>,
+        v_cache: Self::Range<'_>,
+        query: Self::Range<'_>,
+        part: &Self::Buffer,
+        attended: Self::Range<'_>,
+    ) -> Result<(), EngError>;
+
+    fn quantize_q8_1_rows(
+        _io: &StepIo<'_, Self>,
+        _x: Self::Range<'_>,
+        _y: &Self::Buffer,
+        _width: usize,
+        _n: usize,
+    ) -> Result<(), EngError> {
+        Ok(())
+    }
+
+    fn quantize_gated_q8(
+        _io: &StepIo<'_, Self>,
+        _n: usize,
+        _width: usize,
+        _x: &Self::Buffer,
+        _q8_out: &Self::Buffer,
+    ) -> Result<(), EngError> {
+        Ok(())
+    }
 }
 
 /// Bytes of `rows` q8_1 rows of `width` values.
@@ -1591,6 +1727,382 @@ impl Device for Cuda {
             },
         )
     }
+
+    fn gdn_conv_strided(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        m: usize,
+        channels: usize,
+        ld: usize,
+        proj: DeviceRange<'_>,
+        weights: DeviceRange<'_>,
+        state: DeviceRange<'_>,
+        out: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let call = CudaGdnConvCall {
+            shape: CudaGdnConvShape { m, channels, ld },
+            proj,
+            weights,
+            state,
+            out,
+        };
+        if conv::silu_uses_rows_kernel(m) {
+            ctx.gdn_conv_rows(stream, call, conv::SILU_ROWS_PER_THREAD)
+        } else {
+            ctx.gdn_conv(stream, call)
+        }
+    }
+
+    fn gdn_delta_heads(
+        io: &StepIo<'_, Cuda>,
+        shape: delta::HeadsShape,
+        conv: DeviceRange<'_>,
+        proj: DeviceRange<'_>,
+        a: DeviceRange<'_>,
+        dt_bias: DeviceRange<'_>,
+        norm_w: DeviceRange<'_>,
+        state: DeviceRange<'_>,
+        out: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        // A few rows run the one-step rule row after row, so each has the bits of a step of its
+        // own.
+        if shape.m <= FEW_ROWS {
+            io.ctx.gdn_delta(
+                io.stream,
+                CudaDeltaCall {
+                    shape: CudaDeltaShape {
+                        m: shape.m,
+                        n_k_heads: shape.key_heads,
+                        n_v_heads: shape.value_heads,
+                        conv_ld: shape.conv_ld,
+                        ld: shape.ld,
+                        z_off: shape.z_off,
+                        beta_off: shape.beta_off,
+                        alpha_off: shape.alpha_off,
+                    },
+                    eps: CUDA_GDN_EPS,
+                    conv,
+                    proj,
+                    weights: CudaDeltaWeights { a, dt_bias, norm_w },
+                    state,
+                    out,
+                },
+            )
+        } else {
+            io.ctx.gdn_scan_seq(
+                io.stream,
+                GdnScanSeqCall {
+                    shape: ScanShape {
+                        m: shape.m,
+                        p0: shape.p0 as i64,
+                        ctx_tokens: shape.context,
+                        n_k_heads: shape.key_heads,
+                        n_v_heads: shape.value_heads,
+                        head_dim: shape.value_dim,
+                        conv_ld: shape.conv_ld,
+                        ld: shape.ld,
+                        z_off: shape.z_off,
+                        beta_off: shape.beta_off,
+                        alpha_off: shape.alpha_off,
+                    },
+                    eps: GDN_SCAN_EPS,
+                    conv,
+                    proj,
+                    weights: ScanWeights { a, dt_bias, norm_w },
+                    state,
+                    o_out: out,
+                    status: None,
+                },
+            )
+        }
+    }
+
+    fn gdn_delta_channels(
+        io: &StepIo<'_, Cuda>,
+        layer: &delta::Delta<'_, Cuda>,
+        c: delta::Channels<'_, Cuda>,
+        input: Rows<'_, Cuda>,
+        x_f32: &DeviceBuffer,
+        r: delta::ChannelRows<'_, Cuda>,
+        conv: DeviceRange<'_>,
+        a: DeviceRange<'_>,
+        norm_w: DeviceRange<'_>,
+        record: DeviceRange<'_>,
+        context: usize,
+        read: DeviceRange<'_>,
+        n: usize,
+        p0: usize,
+    ) -> Result<(), EngError> {
+        let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
+        let (width, in_dim) = (vh * vd, c.q.k());
+        io.project(c.gate, input, r.gate_in, n)?;
+        io.f16_project(c.decay_a, x_f32, r.low, n, c.rank, in_dim)?;
+        io.f16_project(c.decay_b, r.low, r.decay_in, n, width, c.rank)?;
+        io.f16_project(c.beta, x_f32, r.beta, n, vh, in_dim)?;
+        io.f16_project(c.delta, x_f32, r.delta, n, vh, in_dim)?;
+        let (decay, strengths) = (
+            r.decay.range(0, n * width * 4)?,
+            r.strengths.range(0, n * (width + vh) * 4)?,
+        );
+        io.run(BlockOp::rda_pack(
+            n,
+            vh,
+            vd,
+            c.lower_bound,
+            RdaInputs {
+                g1: r.decay_in.range(0, n * width * 4)?,
+                dt_bias: layer.dt_bias.slice(0, width * 4)?,
+                a,
+                beta: r.beta.range(0, n * vh * 4)?,
+                delta: r.delta.range(0, n * vh * 4)?,
+                g2: r.gate_in.range(0, n * width * 4)?,
+            },
+            RdaPacked {
+                qkv: conv,
+                decay,
+                proj: strengths,
+            },
+        )?)?;
+        // The q and k L2 norms in the ggml form, a sigmoid output gate over the per-head RMS norm.
+        io.ctx.gdn_scan_seq_channel_decay(
+            io.stream,
+            GdnChannelScanCall {
+                shape: ScanShape {
+                    m: n,
+                    p0: p0 as i64,
+                    ctx_tokens: context,
+                    n_k_heads: layer.key_heads,
+                    n_v_heads: vh,
+                    head_dim: vd,
+                    conv_ld: conv_dim,
+                    ld: width + vh,
+                    z_off: 0,
+                    beta_off: width,
+                    alpha_off: width,
+                },
+                eps: GDN_SCAN_EPS,
+                norm_eps: c.norm_eps,
+                conv,
+                proj: strengths,
+                decay,
+                norm_w,
+                state: record,
+                o_out: read,
+                status: None,
+            },
+            GdnForm {
+                key_heads: GdnKeyHeads::Tiled,
+                l2: GdnL2::Ggml,
+                gate: GdnGate::Sigmoid,
+            },
+        )
+    }
+
+    fn rotary_attend(
+        io: &StepIo<'_, Cuda>,
+        dims: attend::Dims,
+        cache_rows: usize,
+        ld: usize,
+        n: usize,
+        at: attend::At<'_, Cuda>,
+        proj: DeviceRange<'_>,
+        q_norm: DeviceRange<'_>,
+        k_norm: DeviceRange<'_>,
+        inv_freq: DeviceRange<'_>,
+        k_cache: DeviceRange<'_>,
+        v_cache: DeviceRange<'_>,
+        query: DeviceRange<'_>,
+        part: &DeviceBuffer,
+        attended: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let rope = CudaRopeParams {
+            eps: dims.eps,
+            rope_base: dims.freq_base,
+        };
+        let inv_freq = Some(inv_freq);
+        match at {
+            attend::At::Row {
+                pos,
+                kv_len,
+                status,
+            } => {
+                io.ctx.attn_prep(
+                    io.stream,
+                    CudaAttnPrepCall {
+                        shape: CudaAttnPrepShape {
+                            m: n,
+                            n_head: hq,
+                            n_kv_head: hkv,
+                            head_dim: hd,
+                            n_rot: dims.rot_dims,
+                            has_gate: true,
+                            slot: CudaSlotMode::Position,
+                            rows: cache_rows,
+                            ld,
+                        },
+                        rope,
+                        admit_pos: 0,
+                        proj,
+                        q_norm,
+                        k_norm,
+                        k_cache,
+                        v_cache,
+                        q: query,
+                        pos,
+                        status,
+                        inv_freq,
+                    },
+                )?;
+                // The kernel is chosen by the query heads that share a kv head.
+                match hq / hkv {
+                    4 if hd == 256 => io.ctx.attn_decode_loop(
+                        io.stream,
+                        AttnDecodeLoopCall {
+                            shape: AttnLoopShape {
+                                m: n,
+                                n_head: hq,
+                                n_kv_head: hkv,
+                                cache_rows,
+                                ld,
+                            },
+                            split: AttnSplit::STAGE1,
+                            scale: dims.scale,
+                            q: query,
+                            proj: Some(proj),
+                            k_cache,
+                            v_cache,
+                            kv_len,
+                            part: part.range(0, attn_loop_part_bytes(n, hkv, dims.row_splits)?)?,
+                            out: attended,
+                        },
+                    ),
+                    8 => io.ctx.attn_decode(
+                        io.stream,
+                        CudaAttnDecodeCall {
+                            shape: CudaAttnShape {
+                                m: n,
+                                n_head: hq,
+                                n_kv_head: hkv,
+                                head_dim: hd,
+                                cache_rows,
+                                ld,
+                            },
+                            span: CudaAttnSpan::FULL,
+                            split: AttnSplit::STAGE1,
+                            scale: dims.scale,
+                            q: query,
+                            proj: Some(proj),
+                            k_cache,
+                            v_cache,
+                            kv_len,
+                            part: part.range(0, attn_part_bytes(n, hkv, hd, dims.row_splits)?)?,
+                            out: attended,
+                        },
+                    ),
+                    group => Err(EngError::BadRequest(format!(
+                        "{}: no one-row attention for {group} query heads per kv head of {hd} dims",
+                        io.family
+                    ))),
+                }
+            }
+            attend::At::Chunk { p0, sm_count } => {
+                io.ctx.attn_prep_chunk(
+                    io.stream,
+                    AttnPrepChunkCall {
+                        shape: AttnPrepChunkShape {
+                            m: n,
+                            n_head: hq,
+                            n_kv_head: hkv,
+                            head_dim: hd,
+                            n_rot: dims.rot_dims,
+                            rows: cache_rows,
+                            ld,
+                            p0: p0 as i64,
+                        },
+                        rope,
+                        proj,
+                        q_norm,
+                        k_norm,
+                        q: query,
+                        mode: PrepChunkMode::AppendFp16 { k_cache, v_cache },
+                        status: None,
+                        inv_freq,
+                    },
+                )?;
+                let plan = cpf_attn_launch_plan(
+                    CpfAttnGeometry {
+                        m: n,
+                        n_head: hq,
+                        n_kv_head: hkv,
+                        head_dim: hd,
+                    },
+                    p0 + n,
+                    0,
+                    sm_count,
+                )?;
+                io.ctx.attn_prefill(
+                    io.stream,
+                    AttnPrefillCall {
+                        storage: AttnKvStorage::F16,
+                        kv_views: None,
+                        shape: AttnPrefillShape {
+                            m: n,
+                            n_head: hq,
+                            n_kv_head: hkv,
+                            head_dim: hd,
+                            cache_rows,
+                            ld,
+                            p0: p0 as i64,
+                        },
+                        span: CpfAttnSpan::FULL,
+                        split: CpfAttnSplit {
+                            max_splits: plan.max_splits,
+                            min_keys: plan.min_keys,
+                        },
+                        q_tile: CPF_ATTN_Q_TILE,
+                        scale: dims.scale,
+                        q: query,
+                        proj: Some(proj),
+                        sinks: None,
+                        k_cache,
+                        v_cache,
+                        part: part.range(0, part.bytes())?,
+                        out: attended,
+                        status: None,
+                    },
+                )
+            }
+        }
+    }
+
+    fn quantize_q8_1_rows(
+        io: &StepIo<'_, Cuda>,
+        x: DeviceRange<'_>,
+        y: &DeviceBuffer,
+        width: usize,
+        n: usize,
+    ) -> Result<(), EngError> {
+        io.ctx.quantize_q8_1(
+            io.stream,
+            QuantizeCall {
+                x,
+                y: y.range(0, q8(width, n))?,
+                k: width,
+                ncols: n,
+            },
+        )
+    }
+
+    fn quantize_gated_q8(
+        io: &StepIo<'_, Cuda>,
+        n: usize,
+        width: usize,
+        x: &DeviceBuffer,
+        q8_out: &DeviceBuffer,
+    ) -> Result<(), EngError> {
+        io.quantize(n, width, x, None, Rows::q8(q8_out))
+    }
 }
 
 #[cfg(feature = "native-cuda")]
@@ -2358,6 +2870,166 @@ impl Device for Metal {
             x,
             y,
         })
+    }
+
+    fn gdn_conv_strided(
+        _ctx: &MetalContext,
+        stream: &MetalFrame,
+        m: usize,
+        channels: usize,
+        ld: usize,
+        proj: MetalRange<'_>,
+        weights: MetalRange<'_>,
+        state: MetalRange<'_>,
+        out: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        stream.borrow_mut().gdn_conv(MetalGdnConvCall {
+            shape: MetalGdnConvShape { m, channels, ld },
+            proj,
+            weights,
+            state,
+            out,
+        })
+    }
+
+    fn gdn_delta_heads(
+        io: &StepIo<'_, Metal>,
+        shape: delta::HeadsShape,
+        conv: MetalRange<'_>,
+        proj: MetalRange<'_>,
+        a: MetalRange<'_>,
+        dt_bias: MetalRange<'_>,
+        norm_w: MetalRange<'_>,
+        state: MetalRange<'_>,
+        out: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        if shape.value_dim != METAL_GDN_HEAD_DIM {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal gdn_delta requires value_dim == {METAL_GDN_HEAD_DIM}, got {}",
+                io.family, shape.value_dim
+            )));
+        }
+        io.stream.borrow_mut().gdn_delta(MetalGdnDeltaCall {
+            shape: MetalGdnDeltaShape {
+                m: shape.m,
+                n_k_heads: shape.key_heads,
+                n_v_heads: shape.value_heads,
+                conv_ld: shape.conv_ld,
+                ld: shape.ld,
+                z_off: shape.z_off,
+                beta_off: shape.beta_off,
+                alpha_off: shape.alpha_off,
+                grouped_key_heads: false,
+            },
+            eps: METAL_GDN_EPS,
+            conv,
+            proj,
+            weights: MetalGdnDeltaWeights { a, dt_bias, norm_w },
+            state,
+            out,
+        })
+    }
+
+    fn rotary_attend(
+        io: &StepIo<'_, Metal>,
+        dims: attend::Dims,
+        cache_rows: usize,
+        ld: usize,
+        n: usize,
+        at: attend::At<'_, Metal>,
+        proj: MetalRange<'_>,
+        q_norm: MetalRange<'_>,
+        k_norm: MetalRange<'_>,
+        inv_freq: MetalRange<'_>,
+        k_cache: MetalRange<'_>,
+        v_cache: MetalRange<'_>,
+        query: MetalRange<'_>,
+        _part: &MetalBuffer,
+        attended: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        let prep_shape = MetalAttnPrepShape {
+            m: n,
+            n_head: dims.heads,
+            n_kv_head: dims.kv_heads,
+            head_dim: dims.head_dim,
+            n_rot: dims.rot_dims,
+            has_gate: true,
+            slot: MetalSlotMode::Position,
+            rows: cache_rows,
+            ld,
+        };
+        let rope = MetalRopeParams {
+            eps: dims.eps,
+            rope_base: dims.freq_base,
+        };
+        let decode_shape = MetalAttnShape {
+            m: n,
+            n_head: dims.heads,
+            n_kv_head: dims.kv_heads,
+            head_dim: dims.head_dim,
+            cache_rows,
+            ld,
+        };
+        let mut frame = io.stream.borrow_mut();
+        match at {
+            attend::At::Row {
+                pos,
+                kv_len,
+                status,
+            } => {
+                frame.attn_prep(MetalAttnPrepCall {
+                    shape: prep_shape,
+                    rope,
+                    proj,
+                    q_norm: Some(q_norm),
+                    k_norm: Some(k_norm),
+                    inv_freq: Some(inv_freq),
+                    k_cache,
+                    v_cache,
+                    q: query,
+                    pos,
+                    status,
+                })?;
+                frame.attn_decode(MetalAttnDecodeCall {
+                    shape: decode_shape,
+                    span: MetalAttnSpan::FULL,
+                    scale: dims.scale,
+                    q: query,
+                    proj: Some(proj),
+                    k_cache,
+                    v_cache,
+                    kv_len,
+                    sinks: None,
+                    out: attended,
+                })
+            }
+            attend::At::Chunk { p0, .. } => {
+                frame.attn_prep_chunk(MetalAttnPrepChunkCall {
+                    shape: prep_shape,
+                    rope,
+                    p0,
+                    proj,
+                    q_norm: Some(q_norm),
+                    k_norm: Some(k_norm),
+                    inv_freq: Some(inv_freq),
+                    k_cache,
+                    v_cache,
+                    q: query,
+                })?;
+                frame.attn_decode_chunk(MetalAttnDecodeChunkCall {
+                    shape: decode_shape,
+                    span: MetalAttnSpan::FULL,
+                    scale: dims.scale,
+                    kv_len: p0 + 1,
+                    q: query,
+                    proj: Some(proj),
+                    k_cache,
+                    v_cache,
+                    sinks: None,
+                    out: attended,
+                })
+            }
+        }
     }
 }
 

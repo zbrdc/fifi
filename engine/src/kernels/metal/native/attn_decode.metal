@@ -18,14 +18,15 @@ struct AttnDecodeParams {
   uint cache_rows;
   uint window;
   uint ring;
-  uint flags; // bit 0: has_gate, bit 1: has_sinks
+  uint flags; // bit 0: has_gate, bit 1: has_sinks, bit 2: imm_kv_len
   float scale;
-  uint _pad0;
+  int imm_kv_len;
   uint _pad1;
 };
 
 constant constexpr uint kFlagGate = 1u << 0u;
 constant constexpr uint kFlagSinks = 1u << 1u;
+constant constexpr uint kFlagImmKvLen = 1u << 2u;
 constant constexpr uint kQuietNaNBits = 0x7fc00000u;
 constant constexpr uint kMaxKvLen = 0x40000000u;
 
@@ -60,7 +61,7 @@ kernel void attn_decode(device const float *q [[buffer(0)]],
   if (tid >= p.head_dim || h >= p.n_head || t >= p.m) return;
 
   const size_t out_off = (size_t(t) * size_t(p.n_head) + size_t(h)) * size_t(p.head_dim) + size_t(tid);
-  const int kv_len_val = kv_len[0];
+  const int kv_len_val = ((p.flags & kFlagImmKvLen) != 0u) ? p.imm_kv_len : kv_len[0];
   const bool bad_len = (kv_len_val < 1) || (uint(kv_len_val) >= kMaxKvLen)
                        || (p.ring == 0u && uint(kv_len_val) + p.m - 1u > p.cache_rows);
   if (bad_len) {

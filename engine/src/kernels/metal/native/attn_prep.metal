@@ -20,16 +20,17 @@ struct AttnPrepParams {
   uint ld;
   uint rows;
   uint ring;
-  uint flags; // bit 0: has_gate, bit 1: has_q_norm, bit 2: has_k_norm, bit 3: has_inv_freq
+  uint flags; // bit 0: has_gate, bit 1: has_q_norm, bit 2: has_k_norm, bit 3: has_inv_freq, bit 4: imm_pos
   float eps;
   float rope_base;
-  uint _pad;
+  int imm_pos;
 };
 
 constant constexpr uint kFlagGate = 1u << 0u;
 constant constexpr uint kFlagQNorm = 1u << 1u;
 constant constexpr uint kFlagKNorm = 1u << 2u;
 constant constexpr uint kFlagInvFreq = 1u << 3u;
+constant constexpr uint kFlagImmPos = 1u << 4u;
 constant constexpr uint kStatusInvalidStepState = 4u;
 constant constexpr uint kQuietNaNBits = 0x7fc00000u;
 constant constexpr uint kMaxPos = 0x40000000u;
@@ -66,11 +67,11 @@ kernel void attn_prep(device const float *proj [[buffer(0)]],
   const uint t = gid.y;
   if (tid >= p.head_dim || t >= p.m) return;
 
-  const int p0 = pos[0];
+  const int p0 = ((p.flags & kFlagImmPos) != 0u) ? p.imm_pos : pos[0];
   const bool bad_pos =
       (p0 < 0) || (p.ring == 0u ? (uint(p0) + p.m > p.rows) : (uint(p0) >= kMaxPos));
   if (bad_pos) {
-    if (head_slot == 0u && t == 0u && tid == 0u) {
+    if ((p.flags & kFlagImmPos) == 0u && head_slot == 0u && t == 0u && tid == 0u) {
       atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
     }
     if (head_slot < p.n_head) {

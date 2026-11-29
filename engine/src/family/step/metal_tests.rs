@@ -2,10 +2,11 @@
 //! state reset, shared [`Walk`] over [`Site::Plain`] + [`Forward::Dense`] (single-row `dense_gemv`
 //! and multi-row `dense_gemm`), and [`Head::logits`] with softcap.
 
-use half::bf16;
+use half::{bf16, f16};
 
-use super::attend::relative;
+use super::attend::{self, At, AttendRows, Scoring, relative};
 use super::conv;
+use super::delta::{self, DeltaNames};
 use super::depth::{self, BankMix, BankRead, Depth, DepthSite};
 use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
@@ -17,10 +18,11 @@ use super::state::{Slots, State};
 use super::walk::{self, Half};
 use crate::EngError;
 use crate::kernels::metal::{
-    DenseDtype, DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalWeights,
-    RELATIVE_HEAD_DIM, RELATIVE_PREP_TAPS, RelativeAttentionShape, RelativeKvFormat,
+    DenseDtype, DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalQuantType,
+    MetalWeights, RELATIVE_HEAD_DIM, RELATIVE_PREP_TAPS, RelativeAttentionShape, RelativeKvFormat,
     RelativeLogScale, RelativePrepMath, RelativePrepShape,
 };
+use crate::weights::dequantize;
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -1731,5 +1733,867 @@ fn metal_step_relative_prep_and_attend_row_matches_cpu_reference() {
                 );
             }
         }
+    }
+}
+
+fn make_quant_matrix(
+    quant: MetalQuantType,
+    rows: usize,
+    cols: usize,
+    seed: u64,
+) -> (Vec<f32>, Vec<u8>) {
+    let row_bytes = quant.row_bytes(cols).expect("valid quant cols");
+    let mut state = seed;
+    let mut next_byte = || -> u8 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 24) as u8
+    };
+    let mut bytes = vec![0u8; rows * row_bytes];
+    let n_blocks = cols / quant.block_size();
+    let blk_bytes = quant.block_bytes();
+    for r in 0..rows {
+        for b in 0..n_blocks {
+            let off = r * row_bytes + b * blk_bytes;
+            let blk = &mut bytes[off..off + blk_bytes];
+            for byte in blk.iter_mut() {
+                *byte = next_byte();
+            }
+            let d = f16::from_f32((((r * 13 + b * 7 + seed as usize) % 19) as f32 - 9.0) * 0.004);
+            let dmin =
+                f16::from_f32((((r * 11 + b * 5 + seed as usize) % 13) as f32 + 1.0) * 0.002);
+            match quant {
+                MetalQuantType::Q80 | MetalQuantType::Q40 | MetalQuantType::Q50 => {
+                    blk[0..2].copy_from_slice(&d.to_bits().to_le_bytes());
+                }
+                MetalQuantType::Q4K | MetalQuantType::Q5K => {
+                    blk[0..2].copy_from_slice(&d.to_bits().to_le_bytes());
+                    blk[2..4].copy_from_slice(&dmin.to_bits().to_le_bytes());
+                }
+                MetalQuantType::Q6K => {
+                    blk[208..210].copy_from_slice(&d.to_bits().to_le_bytes());
+                }
+            }
+        }
+    }
+    let decoded = dequantize(quant.gguf(), &bytes).expect("dequantize test weights");
+    assert_eq!(decoded.len(), rows * cols);
+    (decoded, bytes)
+}
+
+struct HybridMetalModel {
+    ctx: MetalContext,
+    frame: MetalFrame,
+    weights: MetalWeights,
+    core: Core<MetalBuffer>,
+    state: State<MetalBuffer>,
+    moe_scratch: moe::Scratch<MetalBuffer>,
+    shared_gate_up: MetalBuffer,
+    shared_act: MetalBuffer,
+    shared_act_q8: MetalBuffer,
+    attn_query: MetalBuffer,
+    attn_part: MetalBuffer,
+    inv_freq: MetalBuffer,
+    pos_buf: MetalBuffer,
+    kv_len_buf: MetalBuffer,
+    attn_status: MetalBuffer,
+    layers: Vec<Layer>,
+    delta_dims: delta::Dims,
+    attn_dims: attend::Dims,
+    moe_dims: moe::Dims,
+    shared_inner: usize,
+    eps: f32,
+    use_chunk_for_multi: bool,
+}
+
+impl Model<Metal> for HybridMetalModel {
+    fn family(&self) -> &'static str {
+        "metal-hybrid-test"
+    }
+
+    fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    fn io(&self, exact: bool) -> StepIo<'_, Metal> {
+        StepIo {
+            family: self.family(),
+            ctx: &self.ctx,
+            stream: &self.frame,
+            weights: &self.weights,
+            derived: None,
+            product_q8: &self.core.product_q8,
+            fixup: &self.core.fixup,
+            exact,
+        }
+    }
+
+    fn core(&self) -> &Core<MetalBuffer> {
+        &self.core
+    }
+
+    fn state(&self) -> &State<MetalBuffer> {
+        &self.state
+    }
+
+    fn hidden(&self) -> usize {
+        self.moe_dims.hidden
+    }
+
+    fn eps(&self) -> f32 {
+        self.eps
+    }
+
+    fn delta(&self) -> Result<(delta::Dims, Option<delta::ChannelRows<'_, Metal>>), EngError> {
+        Ok((self.delta_dims, None))
+    }
+
+    fn attend(
+        &self,
+        n: usize,
+        p0: usize,
+    ) -> Result<(attend::Dims, AttendRows<'_, Metal>, At<'_, Metal>), EngError> {
+        let rows = AttendRows {
+            input: self.core.normed_rows(),
+            proj: &self.core.proj,
+            query: &self.attn_query,
+            attended: Rows::both(&self.core.read_q8, &self.core.read),
+            part: &self.attn_part,
+            inv_freq: &self.inv_freq,
+            out: &self.core.mix_out,
+        };
+        let at = if self.use_chunk_for_multi && n > 1 {
+            At::Chunk { p0, sm_count: 1 }
+        } else {
+            At::Row {
+                pos: self.pos_buf.range(0, 4)?,
+                kv_len: self.kv_len_buf.range(0, 4)?,
+                status: self.attn_status.range(0, 4)?,
+            }
+        };
+        Ok((self.attn_dims, rows, at))
+    }
+
+    fn routed(
+        &self,
+        n: usize,
+    ) -> Result<
+        (
+            (moe::Dims, Join),
+            &moe::Scratch<MetalBuffer>,
+            ffn::Scratch<'_, Metal>,
+        ),
+        EngError,
+    > {
+        let ld = 2 * self.shared_inner;
+        let dst = self.shared_gate_up.range(0, n * ld * 4)?;
+        let shared = ffn::Scratch {
+            gate: Out {
+                dst,
+                ld,
+                col_off: 0,
+            },
+            up: Out {
+                dst,
+                ld,
+                col_off: self.shared_inner,
+            },
+            act: Rows::both(&self.shared_act_q8, &self.shared_act),
+        };
+        Ok(((self.moe_dims, Join::Swiglu), &self.moe_scratch, shared))
+    }
+}
+
+#[test]
+fn metal_step_hybrid_deltanet_rotary_quantized_moe_decode_and_prefill_match_cpu() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let hidden = 256usize;
+    let vocab = 64usize;
+    let eps = 1e-6f32;
+    let max_rows = 8usize;
+    let max_chunk = 4usize;
+
+    let delta_dims = delta::Dims {
+        key_heads: 1,
+        key_dim: 128,
+        value_heads: 2,
+        value_dim: 128,
+        conv_kernel: 4,
+        conv_dim: (2 + 2) * 128,
+    };
+    let attn_dims = attend::Dims {
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 64,
+        scale: (64.0f32).sqrt().recip(),
+        eps,
+        rot_dims: 32,
+        freq_base: 10_000.0,
+        row_splits: 1,
+    };
+    let moe_dims = moe::Dims {
+        hidden,
+        inner: 256,
+        experts: 4,
+        used: 2,
+        gated_shared: true,
+    };
+    let shared_inner = 256usize;
+
+    let mut weights = MetalWeights::default();
+
+    let add_quant = |weights: &mut MetalWeights,
+                     name: &str,
+                     quant: MetalQuantType,
+                     rows: usize,
+                     cols: usize,
+                     seed: u64|
+     -> Vec<f32> {
+        let (decoded, bytes) = make_quant_matrix(quant, rows, cols, seed);
+        weights.insert_quant(name, rows, cols, quant, ctx.upload(&bytes).unwrap());
+        decoded
+    };
+    let add_raw = |weights: &mut MetalWeights, name: &str, vals: &[f32]| {
+        weights.insert_raw(name, ctx.upload(&f32_bytes(vals)).unwrap());
+    };
+
+    // Layer 0: DeltaNet + Softmax MoE.
+    let norm0_m: Vec<f32> = (0..hidden).map(|i| 0.9 + (i % 7) as f32 * 0.03).collect();
+    let norm0_f: Vec<f32> = (0..hidden).map(|i| 0.85 + (i % 5) as f32 * 0.04).collect();
+    add_raw(&mut weights, "blk.0.attn_norm.weight", &norm0_m);
+    add_raw(&mut weights, "blk.0.post_attention_norm.weight", &norm0_f);
+
+    let qkv_gate_w = add_quant(
+        &mut weights,
+        "blk.0.attn_qkv_gate.weight",
+        MetalQuantType::Q4K,
+        delta_dims.conv_dim + delta_dims.value_heads * delta_dims.value_dim,
+        hidden,
+        101,
+    );
+    let beta_alpha_w = add_quant(
+        &mut weights,
+        "blk.0.ssm_beta_alpha.weight",
+        MetalQuantType::Q80,
+        2 * delta_dims.value_heads,
+        hidden,
+        102,
+    );
+    let ssm_out_w = add_quant(
+        &mut weights,
+        "blk.0.ssm_out.weight",
+        MetalQuantType::Q6K,
+        hidden,
+        delta_dims.value_heads * delta_dims.value_dim,
+        103,
+    );
+    let conv_w: Vec<f32> = (0..delta_dims.conv_dim * delta_dims.conv_kernel)
+        .map(|i| (((i * 11 + 3) % 17) as f32 - 8.0) * 0.04)
+        .collect();
+    let ssm_a = vec![-0.45f32, -0.75f32];
+    let ssm_dt_bias = vec![0.15f32, -0.20f32];
+    let ssm_norm_w: Vec<f32> = (0..delta_dims.value_dim)
+        .map(|i| 0.95 + (i % 9) as f32 * 0.02)
+        .collect();
+    add_raw(&mut weights, "blk.0.ssm_conv1d.weight", &conv_w);
+    add_raw(&mut weights, "blk.0.ssm_a", &ssm_a);
+    add_raw(&mut weights, "blk.0.ssm_dt.bias", &ssm_dt_bias);
+    add_raw(&mut weights, "blk.0.ssm_norm.weight", &ssm_norm_w);
+
+    // Layer 1: Rotary GQA + Softmax MoE.
+    let norm1_m: Vec<f32> = (0..hidden).map(|i| 0.92 + (i % 6) as f32 * 0.03).collect();
+    let norm1_f: Vec<f32> = (0..hidden).map(|i| 0.88 + (i % 8) as f32 * 0.02).collect();
+    add_raw(&mut weights, "blk.1.attn_norm.weight", &norm1_m);
+    add_raw(&mut weights, "blk.1.post_attention_norm.weight", &norm1_f);
+
+    let attn_q_w = add_quant(
+        &mut weights,
+        "blk.1.attn_q.weight",
+        MetalQuantType::Q4K,
+        attn_dims.heads * 2 * attn_dims.head_dim,
+        hidden,
+        201,
+    );
+    let attn_k_w = add_quant(
+        &mut weights,
+        "blk.1.attn_k.weight",
+        MetalQuantType::Q4K,
+        attn_dims.kv_heads * attn_dims.head_dim,
+        hidden,
+        202,
+    );
+    let attn_v_w = add_quant(
+        &mut weights,
+        "blk.1.attn_v.weight",
+        MetalQuantType::Q6K,
+        attn_dims.kv_heads * attn_dims.head_dim,
+        hidden,
+        203,
+    );
+    let attn_o_w = add_quant(
+        &mut weights,
+        "blk.1.attn_output.weight",
+        MetalQuantType::Q6K,
+        hidden,
+        attn_dims.heads * attn_dims.head_dim,
+        204,
+    );
+    let q_norm_w: Vec<f32> = (0..attn_dims.head_dim)
+        .map(|i| 0.9 + (i % 7) as f32 * 0.03)
+        .collect();
+    let k_norm_w: Vec<f32> = (0..attn_dims.head_dim)
+        .map(|i| 0.85 + (i % 5) as f32 * 0.04)
+        .collect();
+    add_raw(&mut weights, "blk.1.attn_q_norm.weight", &q_norm_w);
+    add_raw(&mut weights, "blk.1.attn_k_norm.weight", &k_norm_w);
+
+    // MoE weights for both layers (quantized experts + shared expert).
+    struct CpuMoe {
+        router_w: Vec<f32>,
+        shared_gate_w: Vec<f32>,
+        gate_w: Vec<f32>,
+        up_w: Vec<f32>,
+        down_w: Vec<f32>,
+        sg_w: Vec<f32>,
+        su_w: Vec<f32>,
+        sd_w: Vec<f32>,
+    }
+    let mut cpu_moes = Vec::new();
+    for (idx, stem) in ["blk.0", "blk.1"].into_iter().enumerate() {
+        let base = 300 + (idx as u64) * 50;
+        let router_w: Vec<f32> = (0..moe_dims.experts * hidden)
+            .map(|i| (((i * 19 + idx * 13 + 5) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let shared_gate_w: Vec<f32> = (0..hidden)
+            .map(|i| (((i * 17 + idx * 7 + 3) % 19) as f32 - 9.0) * 0.04)
+            .collect();
+        add_raw(
+            &mut weights,
+            &format!("{stem}.ffn_gate_inp.weight"),
+            &router_w,
+        );
+        add_raw(
+            &mut weights,
+            &format!("{stem}.ffn_gate_inp_shexp.weight"),
+            &shared_gate_w,
+        );
+
+        let gate_w = add_quant(
+            &mut weights,
+            &format!("{stem}.ffn_gate_exps.weight"),
+            MetalQuantType::Q4K,
+            moe_dims.experts * moe_dims.inner,
+            hidden,
+            base + 1,
+        );
+        let up_w = add_quant(
+            &mut weights,
+            &format!("{stem}.ffn_up_exps.weight"),
+            MetalQuantType::Q4K,
+            moe_dims.experts * moe_dims.inner,
+            hidden,
+            base + 2,
+        );
+        let down_w = add_quant(
+            &mut weights,
+            &format!("{stem}.ffn_down_exps.weight"),
+            MetalQuantType::Q6K,
+            moe_dims.experts * hidden,
+            moe_dims.inner,
+            base + 3,
+        );
+        let sg_w = add_quant(
+            &mut weights,
+            &format!("{stem}.ffn_gate_shexp.weight"),
+            MetalQuantType::Q80,
+            shared_inner,
+            hidden,
+            base + 4,
+        );
+        let su_w = add_quant(
+            &mut weights,
+            &format!("{stem}.ffn_up_shexp.weight"),
+            MetalQuantType::Q80,
+            shared_inner,
+            hidden,
+            base + 5,
+        );
+        let sd_w = add_quant(
+            &mut weights,
+            &format!("{stem}.ffn_down_shexp.weight"),
+            MetalQuantType::Q80,
+            hidden,
+            shared_inner,
+            base + 6,
+        );
+        cpu_moes.push(CpuMoe {
+            router_w,
+            shared_gate_w,
+            gate_w,
+            up_w,
+            down_w,
+            sg_w,
+            su_w,
+            sd_w,
+        });
+    }
+
+    // Final norm and quantized output head.
+    let output_norm_w: Vec<f32> = (0..hidden).map(|i| 0.9 + (i % 11) as f32 * 0.02).collect();
+    add_raw(&mut weights, "output_norm.weight", &output_norm_w);
+    let output_w = add_quant(
+        &mut weights,
+        "output.weight",
+        MetalQuantType::Q6K,
+        vocab,
+        hidden,
+        501,
+    );
+
+    let softmax_moe = |stem: &str| moe::Names {
+        router: format!("{stem}.ffn_gate_inp.weight"),
+        rule: moe::Router::Softmax {
+            shared_gate: format!("{stem}.ffn_gate_inp_shexp.weight"),
+        },
+        stacks: [
+            format!("{stem}.ffn_gate_exps.weight"),
+            format!("{stem}.ffn_up_exps.weight"),
+            format!("{stem}.ffn_down_exps.weight"),
+        ],
+        shared: [
+            format!("{stem}.ffn_gate_shexp.weight"),
+            format!("{stem}.ffn_up_shexp.weight"),
+            format!("{stem}.ffn_down_shexp.weight"),
+        ],
+    };
+    let layers = vec![
+        Layer {
+            norms: [
+                Some("blk.0.attn_norm.weight".into()),
+                Some("blk.0.post_attention_norm.weight".into()),
+            ],
+            site: Site::Plain,
+            mixer: Mixer::Delta {
+                names: Box::new(DeltaNames::fused("blk.0")),
+                slot: 0,
+            },
+            forward: Forward::Routed(softmax_moe("blk.0")),
+        },
+        Layer {
+            norms: [
+                Some("blk.1.attn_norm.weight".into()),
+                Some("blk.1.post_attention_norm.weight".into()),
+            ],
+            site: Site::Plain,
+            mixer: Mixer::Attend {
+                scoring: Scoring::Rotary {
+                    stem: "blk.1".into(),
+                },
+                slot: 0,
+            },
+            forward: Forward::Routed(softmax_moe("blk.1")),
+        },
+    ];
+
+    let on_metal = OnMetal(&ctx);
+    let proj_w = (delta_dims.conv_dim + delta_dims.value_heads * (delta_dims.value_dim + 2)).max(
+        attn_dims.heads * 2 * attn_dims.head_dim + 2 * attn_dims.kv_heads * attn_dims.head_dim,
+    );
+    let read_w =
+        (delta_dims.value_heads * delta_dims.value_dim).max(attn_dims.heads * attn_dims.head_dim);
+    let core = Core::new(
+        &on_metal,
+        Widths {
+            rows: max_chunk,
+            hidden,
+            streams: 1,
+            proj: proj_w,
+            conv: delta_dims.conv_dim,
+            read: read_w,
+            product: 0,
+            vocab,
+            fixup: 4,
+        },
+    )
+    .expect("hybrid Core");
+    let state = State::new(
+        &on_metal,
+        Slots {
+            delta: 1,
+            ring: delta_dims.conv_dim * (delta_dims.conv_kernel - 1),
+            record: delta_dims.value_heads * delta_dims.key_dim * delta_dims.value_dim,
+            attend: 1,
+            plane: max_rows * attn_dims.kv_heads * attn_dims.head_dim * 2,
+            rows: max_rows,
+        },
+    )
+    .expect("hybrid State");
+    let moe_scratch = moe::Scratch::new(&on_metal, moe_dims, max_chunk).expect("moe scratch");
+    let shared_gate_up = ctx.allocate(max_chunk * 2 * shared_inner * 4).unwrap();
+    let shared_act = ctx.allocate(max_chunk * shared_inner * 4).unwrap();
+    let shared_act_q8 = ctx
+        .allocate(super::rows::q8(shared_inner, max_chunk))
+        .unwrap();
+    let attn_query = ctx
+        .allocate(max_chunk * attn_dims.heads * attn_dims.head_dim * 4)
+        .unwrap();
+    let attn_part = ctx
+        .allocate(attn_dims.row_part_bytes(max_chunk).unwrap())
+        .unwrap();
+    let inv_freq_vals: Vec<f32> = (0..attn_dims.rot_dims / 2)
+        .map(|i| {
+            attn_dims
+                .freq_base
+                .powf(-(2.0 * i as f32) / attn_dims.rot_dims as f32)
+        })
+        .collect();
+    let inv_freq = ctx.upload(&f32_bytes(&inv_freq_vals)).unwrap();
+    let pos_buf = ctx.upload(&0i32.to_le_bytes()).unwrap();
+    let kv_len_buf = ctx.upload(&1i32.to_le_bytes()).unwrap();
+    let attn_status = ctx.upload(&0i32.to_le_bytes()).unwrap();
+
+    let mut model = HybridMetalModel {
+        frame: MetalFrame::new(ctx.frame()),
+        ctx,
+        weights,
+        core,
+        state,
+        moe_scratch,
+        shared_gate_up,
+        shared_act,
+        shared_act_q8,
+        attn_query,
+        attn_part,
+        inv_freq,
+        pos_buf,
+        kv_len_buf,
+        attn_status,
+        layers,
+        delta_dims,
+        attn_dims,
+        moe_dims,
+        shared_inner,
+        eps,
+        use_chunk_for_multi: true,
+    };
+
+    for layer in &model.layers {
+        layer
+            .check_with(&model.io(false).map(), Some(delta_dims), Some(attn_dims))
+            .expect("Layer::check_with hybrid");
+    }
+
+    // 4 distinct input token embeddings.
+    let tokens: Vec<Vec<f32>> = (0..4)
+        .map(|t| {
+            (0..hidden)
+                .map(|i| (((t * 37 + i * 13 + 7) % 29) as f32 - 14.0) * 0.08)
+                .collect()
+        })
+        .collect();
+
+    let run_head = |m: &HybridMetalModel, row_idx: usize| -> Vec<f32> {
+        let io = m.io(false);
+        let cur = m.core.cur.get();
+        let x = m.core.resid[cur]
+            .range(row_idx * hidden * 4, hidden * 4)
+            .unwrap();
+        let head = Head {
+            norm: Some(io.raw("output_norm.weight").unwrap()),
+            eps,
+            weight: HeadWeight::Native(io.native("output.weight").unwrap()),
+            softcap: None,
+            normed: m.core.normed_rows(),
+            logits: &m.core.logits,
+        };
+        head.logits(&io, x).expect("head.logits");
+        m.frame.drain().expect("drain frame");
+        read_f32(&m.core.logits, vocab)
+    };
+
+    // Path A: 4 sequential single-token decode steps (At::Row).
+    let mut seq_logits = Vec::with_capacity(4);
+    for (p0, tok) in tokens.iter().enumerate() {
+        model.pos_buf.write(0, &(p0 as i32).to_le_bytes()).unwrap();
+        model
+            .kv_len_buf
+            .write(0, &((p0 + 1) as i32).to_le_bytes())
+            .unwrap();
+        model.core.resid[0].write(0, &f32_bytes(tok)).unwrap();
+        walk::visits(&Walk(&model), 1, p0, |_, _| Ok(())).expect("decode step");
+        let logits = run_head(&model, 0);
+        assert_eq!(read_f32(&model.attn_status, 1)[0].to_bits(), 0);
+        assert_eq!(read_f32(&model.moe_scratch.status, 1)[0].to_bits(), 0);
+        seq_logits.push(logits);
+    }
+
+    // Path B: Reset state, run 3-token chunk prefill (At::Chunk), then 1-token decode at p0=3.
+    model.state.reset(&model.frame).expect("reset state");
+    model.frame.drain().expect("drain reset");
+    let prefill_flat: Vec<f32> = tokens[0..3].iter().flatten().copied().collect();
+    model.core.resid[0]
+        .write(0, &f32_bytes(&prefill_flat))
+        .unwrap();
+    walk::visits(&Walk(&model), 3, 0, |_, _| Ok(())).expect("chunk prefill");
+    let prefill_tok2_logits = run_head(&model, 2);
+
+    model.pos_buf.write(0, &3i32.to_le_bytes()).unwrap();
+    model.kv_len_buf.write(0, &4i32.to_le_bytes()).unwrap();
+    model.core.resid[0]
+        .write(0, &f32_bytes(&tokens[3]))
+        .unwrap();
+    walk::visits(&Walk(&model), 1, 3, |_, _| Ok(())).expect("decode after prefill");
+    let prefill_then_decode_logits = run_head(&model, 0);
+    assert_eq!(read_f32(&model.attn_status, 1)[0].to_bits(), 0);
+
+    // Independent CPU reference over the 4 tokens.
+    let mut conv_ring = vec![vec![0.0f32; delta_dims.conv_dim]; delta_dims.conv_kernel - 1];
+    let mut delta_rec =
+        vec![vec![0.0f32; delta_dims.key_dim * delta_dims.value_dim]; delta_dims.value_heads];
+    let mut k_cache = vec![vec![0.0f32; attn_dims.kv_heads * attn_dims.head_dim]; max_rows];
+    let mut v_cache = vec![vec![0.0f32; attn_dims.kv_heads * attn_dims.head_dim]; max_rows];
+
+    let cpu_moe_step = |x: &[f32], cm: &CpuMoe| -> Vec<f32> {
+        let logits = cpu_matvec(&cm.router_w, moe_dims.experts, hidden, x);
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = logits.iter().map(|&v| (v - max_l).exp()).collect();
+        let sum_e: f32 = exps.iter().sum();
+        let probs: Vec<f32> = exps.iter().map(|&v| v / sum_e).collect();
+        let mut order: Vec<usize> = (0..moe_dims.experts).collect();
+        order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then_with(|| a.cmp(&b)));
+        let top = &order[..moe_dims.used];
+        let top_sum: f32 = top.iter().map(|&e| probs[e]).sum();
+        let sg_logit: f32 = cm.shared_gate_w.iter().zip(x).map(|(a, b)| a * b).sum();
+        let sg = 1.0 / (1.0 + (-sg_logit).exp());
+        let shared_out = cpu_swiglu_ffn(x, &cm.sg_w, &cm.su_w, &cm.sd_w, shared_inner, hidden);
+        let mut out: Vec<f32> = shared_out.iter().map(|&v| sg * v).collect();
+        for &e in top {
+            let pw = probs[e] / top_sum;
+            let g = &cm.gate_w[e * moe_dims.inner * hidden..(e + 1) * moe_dims.inner * hidden];
+            let u = &cm.up_w[e * moe_dims.inner * hidden..(e + 1) * moe_dims.inner * hidden];
+            let d = &cm.down_w[e * hidden * moe_dims.inner..(e + 1) * hidden * moe_dims.inner];
+            let e_out = cpu_swiglu_ffn(x, g, u, d, moe_dims.inner, hidden);
+            for c in 0..hidden {
+                out[c] += pw * e_out[c];
+            }
+        }
+        out
+    };
+
+    for (pos, tok) in tokens.iter().enumerate() {
+        // Layer 0: DeltaNet.
+        let nm0 = cpu_rms_norm(tok, &norm0_m, eps);
+        let qkv_z = cpu_matvec(
+            &qkv_gate_w,
+            delta_dims.conv_dim + delta_dims.value_heads * delta_dims.value_dim,
+            hidden,
+            &nm0,
+        );
+        let ba = cpu_matvec(&beta_alpha_w, 2 * delta_dims.value_heads, hidden, &nm0);
+        let mut conv_out = vec![0.0f32; delta_dims.conv_dim];
+        for c in 0..delta_dims.conv_dim {
+            let acc = conv_w[c * 4] * conv_ring[0][c]
+                + conv_w[c * 4 + 1] * conv_ring[1][c]
+                + conv_w[c * 4 + 2] * conv_ring[2][c]
+                + conv_w[c * 4 + 3] * qkv_z[c];
+            conv_out[c] = cpu_silu(acc);
+        }
+        conv_ring[0] = conv_ring[1].clone();
+        conv_ring[1] = conv_ring[2].clone();
+        conv_ring[2] = qkv_z[..delta_dims.conv_dim].to_vec();
+
+        let q_raw = &conv_out[0..128];
+        let k_raw = &conv_out[128..256];
+        let q_scale = (q_raw.iter().map(|v| v * v).sum::<f32>() + 1e-6)
+            .sqrt()
+            .recip()
+            * (128.0f32).sqrt().recip();
+        let k_scale = (k_raw.iter().map(|v| v * v).sum::<f32>() + 1e-6)
+            .sqrt()
+            .recip();
+        let q_n: Vec<f32> = q_raw.iter().map(|v| v * q_scale).collect();
+        let k_n: Vec<f32> = k_raw.iter().map(|v| v * k_scale).collect();
+        let mut read = vec![0.0f32; delta_dims.value_heads * delta_dims.value_dim];
+        for h in 0..delta_dims.value_heads {
+            let v_h = &conv_out[256 + h * 128..256 + (h + 1) * 128];
+            let z_h = &qkv_z[delta_dims.conv_dim + h * 128..delta_dims.conv_dim + (h + 1) * 128];
+            let beta = 1.0 / (1.0 + (-ba[h]).exp());
+            let x_a = ba[delta_dims.value_heads + h] + ssm_dt_bias[h];
+            let sp = if x_a > 20.0 {
+                x_a
+            } else {
+                (1.0 + x_a.exp()).ln()
+            };
+            let decay = (sp * ssm_a[h]).exp();
+            let rec = &mut delta_rec[h];
+            for v in rec.iter_mut() {
+                *v *= decay;
+            }
+            let mut pred = [0.0f32; 128];
+            for i in 0..128 {
+                let ki = k_n[i];
+                for j in 0..128 {
+                    pred[j] += rec[i * 128 + j] * ki;
+                }
+            }
+            for i in 0..128 {
+                let ki = k_n[i];
+                for j in 0..128 {
+                    rec[i * 128 + j] += ki * (v_h[j] - pred[j]) * beta;
+                }
+            }
+            let mut o_raw = [0.0f32; 128];
+            for i in 0..128 {
+                let qi = q_n[i];
+                for j in 0..128 {
+                    o_raw[j] += rec[i * 128 + j] * qi;
+                }
+            }
+            let o_norm = cpu_rms_norm(&o_raw, &ssm_norm_w, 1e-6);
+            for j in 0..128 {
+                read[h * 128 + j] = o_norm[j] * cpu_silu(z_h[j]);
+            }
+        }
+        let mix0 = cpu_matvec(&ssm_out_w, hidden, read.len(), &read);
+        let resid0: Vec<f32> = tok.iter().zip(&mix0).map(|(a, b)| a + b).collect();
+        let nf0 = cpu_rms_norm(&resid0, &norm0_f, eps);
+        let fwd0 = cpu_moe_step(&nf0, &cpu_moes[0]);
+        let resid1: Vec<f32> = resid0.iter().zip(&fwd0).map(|(a, b)| a + b).collect();
+
+        // Layer 1: Rotary GQA.
+        let nm1 = cpu_rms_norm(&resid1, &norm1_m, eps);
+        let qg = cpu_matvec(
+            &attn_q_w,
+            attn_dims.heads * 2 * attn_dims.head_dim,
+            hidden,
+            &nm1,
+        );
+        let k_proj = cpu_matvec(
+            &attn_k_w,
+            attn_dims.kv_heads * attn_dims.head_dim,
+            hidden,
+            &nm1,
+        );
+        let v_proj = cpu_matvec(
+            &attn_v_w,
+            attn_dims.kv_heads * attn_dims.head_dim,
+            hidden,
+            &nm1,
+        );
+
+        let hd = attn_dims.head_dim;
+        let half_rot = attn_dims.rot_dims / 2;
+        let apply_rope = |vec: &mut [f32]| {
+            for j in 0..half_rot {
+                let ang = pos as f32 * inv_freq_vals[j];
+                let (s, c) = ang.sin_cos();
+                let a = vec[j];
+                let b = vec[j + half_rot];
+                vec[j] = a * c - b * s;
+                vec[j + half_rot] = a * s + b * c;
+            }
+        };
+
+        let mut q_rot = vec![0.0f32; attn_dims.heads * hd];
+        for h in 0..attn_dims.heads {
+            let mut qh = cpu_rms_norm(&qg[h * 2 * hd..h * 2 * hd + hd], &q_norm_w, eps);
+            apply_rope(&mut qh);
+            q_rot[h * hd..(h + 1) * hd].copy_from_slice(&qh);
+        }
+        for kh in 0..attn_dims.kv_heads {
+            let mut k_h = cpu_rms_norm(&k_proj[kh * hd..(kh + 1) * hd], &k_norm_w, eps);
+            apply_rope(&mut k_h);
+            for d in 0..hd {
+                k_cache[pos][kh * hd + d] = f16::from_f32(k_h[d]).to_f32();
+                v_cache[pos][kh * hd + d] = f16::from_f32(v_proj[kh * hd + d]).to_f32();
+            }
+        }
+        let group = attn_dims.heads / attn_dims.kv_heads;
+        let mut attended = vec![0.0f32; attn_dims.heads * hd];
+        for h in 0..attn_dims.heads {
+            let kh = h / group;
+            let scores: Vec<f32> = (0..=pos)
+                .map(|p| {
+                    let dot: f32 = (0..hd)
+                        .map(|d| q_rot[h * hd + d] * k_cache[p][kh * hd + d])
+                        .sum();
+                    dot * attn_dims.scale
+                })
+                .collect();
+            let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+            let sum_e: f32 = exps.iter().sum();
+            for d in 0..hd {
+                let mut acc = 0.0f32;
+                for p in 0..=pos {
+                    acc += (exps[p] / sum_e) * v_cache[p][kh * hd + d];
+                }
+                let g = qg[h * 2 * hd + hd + d];
+                attended[h * hd + d] = acc / (1.0 + (-g).exp());
+            }
+        }
+        let mix1 = cpu_matvec(&attn_o_w, hidden, attended.len(), &attended);
+        let resid2: Vec<f32> = resid1.iter().zip(&mix1).map(|(a, b)| a + b).collect();
+        let nf1 = cpu_rms_norm(&resid2, &norm1_f, eps);
+        let fwd1 = cpu_moe_step(&nf1, &cpu_moes[1]);
+        let resid3: Vec<f32> = resid2.iter().zip(&fwd1).map(|(a, b)| a + b).collect();
+
+        let final_n = cpu_rms_norm(&resid3, &output_norm_w, eps);
+        let want_logits = cpu_matvec(&output_w, vocab, hidden, &final_n);
+
+        for (i, (&got, &want)) in seq_logits[pos].iter().zip(&want_logits).enumerate() {
+            let diff = (got - want).abs();
+            assert!(
+                diff <= 2e-3 * want.abs().max(1.0),
+                "seq decode pos={pos} vocab={i}: got={got} want={want} diff={diff}"
+            );
+        }
+    }
+
+    // Verify chunk prefill token 2 and post-prefill decode token 3 match sequential decode closely.
+    for (i, (&got, &want)) in prefill_tok2_logits.iter().zip(&seq_logits[2]).enumerate() {
+        let diff = (got - want).abs();
+        assert!(
+            diff <= 5e-4 * want.abs().max(1.0),
+            "prefill tok2 vs seq decode vocab={i}: got={got} want={want} diff={diff}"
+        );
+    }
+    for (i, (&got, &want)) in prefill_then_decode_logits
+        .iter()
+        .zip(&seq_logits[3])
+        .enumerate()
+    {
+        let diff = (got - want).abs();
+        assert!(
+            diff <= 5e-4 * want.abs().max(1.0),
+            "prefill+decode tok3 vs seq decode vocab={i}: got={got} want={want} diff={diff}"
+        );
+    }
+
+    // Also keep `use_chunk_for_multi = false` exercised via At::Row multi-token call.
+    model.use_chunk_for_multi = false;
+    model
+        .state
+        .reset(&model.frame)
+        .expect("reset for row multi");
+    model.frame.drain().expect("drain reset 2");
+    model.pos_buf.write(0, &0i32.to_le_bytes()).unwrap();
+    model.kv_len_buf.write(0, &1i32.to_le_bytes()).unwrap();
+    model.core.resid[0]
+        .write(0, &f32_bytes(&prefill_flat))
+        .unwrap();
+    walk::visits(&Walk(&model), 3, 0, |_, _| Ok(())).expect("At::Row m=3 prefill");
+    let row_multi_logits = run_head(&model, 2);
+    for (i, (&got, &want)) in row_multi_logits
+        .iter()
+        .zip(&prefill_tok2_logits)
+        .enumerate()
+    {
+        let diff = (got - want).abs();
+        assert!(
+            diff <= 1e-5,
+            "At::Row m=3 vs At::Chunk m=3 vocab={i}: got={got} want={want} diff={diff}"
+        );
     }
 }

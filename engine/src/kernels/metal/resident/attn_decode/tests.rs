@@ -1,7 +1,7 @@
 use half::f16;
 
 use super::super::super::{DeviceBuffer, MetalContext};
-use super::{AttnDecodeCall, AttnShape, AttnSpan};
+use super::{AttnDecodeCall, AttnDecodeChunkCall, AttnShape, AttnSpan};
 
 fn upload_f32s(ctx: &MetalContext, values: &[f32]) -> DeviceBuffer {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -250,4 +250,76 @@ fn attn_decode_invalid_kv_len_writes_quiet_nan() {
     for v in read_f32s(&out_buf, 2 * 2 * 64) {
         assert_eq!(v.to_bits(), 0x7fc0_0000);
     }
+}
+
+#[test]
+fn attn_decode_chunk_matches_device_kv_len_bit_for_bit() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let (m, n_head, n_kv_head, head_dim, cache_rows, kv_len) = (3, 4, 2, 64, 16, 5);
+    let ld = n_head * 2 * head_dim;
+    let shape = AttnShape {
+        m,
+        n_head,
+        n_kv_head,
+        head_dim,
+        cache_rows,
+        ld,
+    };
+    let q: Vec<f32> = (0..m * n_head * head_dim)
+        .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.08)
+        .collect();
+    let proj: Vec<f32> = (0..m * ld)
+        .map(|i| (((i * 23 + 5) % 27) as f32 - 13.0) * 0.07)
+        .collect();
+    let k_raw: Vec<f32> = (0..cache_rows * n_kv_head * head_dim)
+        .map(|i| (((i * 11 + 9) % 25) as f32 - 12.0) * 0.06)
+        .collect();
+    let v_raw: Vec<f32> = (0..cache_rows * n_kv_head * head_dim)
+        .map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.06)
+        .collect();
+
+    let q_buf = upload_f32s(&ctx, &q);
+    let proj_buf = upload_f32s(&ctx, &proj);
+    let (k_buf, _) = upload_f16s(&ctx, &k_raw);
+    let (v_buf, _) = upload_f16s(&ctx, &v_raw);
+    let kv_len_buf = ctx.upload(&(kv_len as i32).to_le_bytes()).unwrap();
+    let out_dev = upload_f32s(&ctx, &vec![0.0f32; q.len()]);
+    let out_imm = upload_f32s(&ctx, &vec![0.0f32; q.len()]);
+    let scale = (head_dim as f32).sqrt().recip();
+
+    ctx.attn_decode(AttnDecodeCall {
+        shape,
+        span: AttnSpan::FULL,
+        scale,
+        q: q_buf.range(0, q_buf.bytes()).unwrap(),
+        proj: Some(proj_buf.range(0, proj_buf.bytes()).unwrap()),
+        k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+        v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+        kv_len: kv_len_buf.range(0, 4).unwrap(),
+        sinks: None,
+        out: out_dev.range(0, out_dev.bytes()).unwrap(),
+    })
+    .expect("attn_decode device kv_len");
+
+    let mut frame = ctx.frame();
+    frame
+        .attn_decode_chunk(AttnDecodeChunkCall {
+            shape,
+            span: AttnSpan::FULL,
+            scale,
+            kv_len,
+            q: q_buf.range(0, q_buf.bytes()).unwrap(),
+            proj: Some(proj_buf.range(0, proj_buf.bytes()).unwrap()),
+            k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+            v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+            sinks: None,
+            out: out_imm.range(0, out_imm.bytes()).unwrap(),
+        })
+        .expect("attn_decode_chunk");
+    frame.drain().expect("drain chunk decode");
+
+    assert_eq!(
+        out_imm.read(0, out_imm.bytes()).unwrap(),
+        out_dev.read(0, out_dev.bytes()).unwrap()
+    );
 }

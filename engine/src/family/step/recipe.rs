@@ -7,9 +7,7 @@
 
 use std::marker::PhantomData;
 
-#[cfg(feature = "native-cuda")]
 use super::attend::{self, At, AttendRows};
-#[cfg(feature = "native-cuda")]
 use super::delta::{self, ChannelRows, DeltaNames, DeltaRows};
 use super::depth::{BankRead, DepthSite};
 use super::ffn;
@@ -87,7 +85,6 @@ pub(crate) enum Repeat {
 /// How an attention layer scores its queries against cached keys and values.
 pub(crate) enum Scoring {
     /// Gated full attention with rotary positions, reading the tensors of block `stem`.
-    #[cfg(feature = "native-cuda")]
     Rotary { stem: String },
     /// Low-rank latent attention: one cached latent row per position.
     #[cfg(feature = "native-cuda")]
@@ -102,7 +99,6 @@ impl Scoring {
     /// none here.
     pub(crate) fn tensors(&self) -> Vec<String> {
         match self {
-            #[cfg(feature = "native-cuda")]
             Self::Rotary { stem } => attend::tensors(stem).collect(),
             #[cfg(feature = "native-cuda")]
             Self::Latent(latent) => latent.tensors().into_iter().map(str::to_owned).collect(),
@@ -113,7 +109,6 @@ impl Scoring {
 
 pub(crate) enum Mixer {
     /// The delta rule, carrying its state in slot `slot`.
-    #[cfg(feature = "native-cuda")]
     Delta { names: Box<DeltaNames>, slot: usize },
     /// Attention caching in slot `slot`, under [`Scoring`].
     Attend { scoring: Scoring, slot: usize },
@@ -132,7 +127,6 @@ impl Mixer {
     pub(crate) fn scoring(&self) -> Option<&Scoring> {
         match self {
             Self::Attend { scoring, .. } => Some(scoring),
-            #[cfg(feature = "native-cuda")]
             Self::Delta { .. } => None,
         }
     }
@@ -173,7 +167,6 @@ impl Layer {
             Site::Plain => {}
         }
         match &self.mixer {
-            #[cfg(feature = "native-cuda")]
             Mixer::Delta { names: delta, .. } => {
                 names.extend(delta.tensors().into_iter().map(str::to_owned));
             }
@@ -230,7 +223,9 @@ impl Layer {
             map.raw(name)?;
         }
         match &self.mixer {
-            Mixer::Delta { names, .. } => drop(names.resolve(map, delta)?),
+            Mixer::Delta { names, .. } => {
+                let _ = names.resolve(map, delta)?;
+            }
             Mixer::Attend { scoring, .. } => scoring.check(map, attend)?,
         }
         match &self.forward {
@@ -248,6 +243,18 @@ impl Layer {
     /// Resolves every tensor the layer names against a non-CUDA weight map.
     #[cfg(not(feature = "native-cuda"))]
     pub(crate) fn check<D: Device>(&self, map: &Map<'_, D>) -> Result<(), EngError> {
+        self.check_with(map, None, None)
+    }
+
+    /// Resolves every tensor the layer names against a non-CUDA weight map, including delta-rule
+    /// and rotary attention layers when their widths are provided.
+    #[cfg(not(feature = "native-cuda"))]
+    pub(crate) fn check_with<D: Device>(
+        &self,
+        map: &Map<'_, D>,
+        delta: Option<delta::Dims>,
+        attend: Option<attend::Dims>,
+    ) -> Result<(), EngError> {
         let site_norms = !matches!(self.site, Site::Plain);
         if !site_norms && self.norms.iter().any(Option::is_none) {
             return Err(EngError::BadRequest(format!(
@@ -275,6 +282,18 @@ impl Layer {
         };
         for name in raws {
             map.raw(name)?;
+        }
+        match &self.mixer {
+            Mixer::Delta { names, .. } => {
+                let Some(dims) = delta else {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: a delta-rule layer needs the delta widths",
+                        map.family
+                    )));
+                };
+                let _ = names.resolve_on(map, dims)?;
+            }
+            Mixer::Attend { scoring, .. } => scoring.check_on(map, attend)?,
         }
         match &self.forward {
             Forward::Dense(names) => names.iter().try_for_each(|n| map.native(n).map(drop)),
@@ -333,17 +352,15 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
         Ok(())
     }
     /// The widths of the delta-rule layers and the rows of the per-channel rule.
-    #[cfg(feature = "native-cuda")]
-    fn delta(&self) -> Result<(delta::Dims, Option<ChannelRows<'_>>), EngError> {
+    fn delta(&self) -> Result<(delta::Dims, Option<ChannelRows<'_, D>>), EngError> {
         unsupported(self.family(), "a delta-rule layer")
     }
     /// The widths, the rows and the place of an attention visit over `n` rows at `p0`.
-    #[cfg(feature = "native-cuda")]
     fn attend(
         &self,
         _n: usize,
         _p0: usize,
-    ) -> Result<(attend::Dims, AttendRows<'_>, At<'_>), EngError> {
+    ) -> Result<(attend::Dims, AttendRows<'_, D>, At<'_, D>), EngError> {
         unsupported(self.family(), "an attention layer")
     }
     /// The widths and the rows of a low-rank attention visit over `n` rows, with the cache and
@@ -710,10 +727,25 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
         let (core, io) = (m.core(), m.io(m.exact(n)));
         match half {
             Half::Mixer => match &layer.mixer {
-                Mixer::Attend {
-                    scoring: Scoring::Relative,
-                    slot,
-                } => m.relative(visit, *slot, n, p0)?,
+                Mixer::Delta { names, slot } => {
+                    let (dims, channel) = m.delta()?;
+                    let resolved = names.resolve_on(&io.map(), dims)?;
+                    let rows = DeltaRows {
+                        channel,
+                        ..core.delta_rows_for::<D>()
+                    };
+                    let state = m.state().delta_for::<D>(*slot, &resolved)?;
+                    delta::mix(&io, &resolved, &rows, state, n, p0)?;
+                }
+                Mixer::Attend { scoring, slot } => match scoring {
+                    attend::Scoring::Rotary { stem } => {
+                        let (dims, rows, at) = m.attend(n, p0)?;
+                        let resolved = attend::resolve_on(&io.map(), stem, dims)?;
+                        let cache = m.state().cache_for::<D>(*slot)?;
+                        attend::mix(&io, &resolved, &rows, cache, n, at)?;
+                    }
+                    attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
+                },
             },
             Half::Forward => match &layer.forward {
                 Forward::Dense([gate, up, down]) => {
