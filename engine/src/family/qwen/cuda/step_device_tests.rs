@@ -1632,7 +1632,8 @@ fn card_reports_where_an_exact_chunk_leaves_the_exact_row() {
     let prefix = ids.len() / 2;
     let mut carried = |rows: usize| -> Vec<Vec<f32>> {
         let mut card =
-            LoopStep::open_model(ctx.clone(), &loaded, &model, routing, ids.len() + 1).unwrap();
+            LoopStep::open_model_with_kv(ctx.clone(), &loaded, &model, routing, ids.len() + 1, false)
+                .unwrap();
         card.set_exact(true);
         for (pos, &token) in ids[..prefix].iter().enumerate() {
             let row = projector.rows(&embd, &[token]).unwrap();

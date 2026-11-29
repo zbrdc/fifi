@@ -223,12 +223,26 @@ impl<'a> LoopStep<'a> {
         Self::open_model(ctx, weights, &model, plan.routing(), cache_rows)
     }
 
+    /// Whether `model` uses `Int8G32` KV caches under the current `FIFI_STEP_KV_FORMAT` policy.
+    /// Qualified Qwen3.6 (`qwen35moe`, `family == "qwen"` with routed experts) defaults to `q8`
+    /// with explicit `FIFI_STEP_KV_FORMAT=f16` override; all other models stay default `f16`.
+    pub(crate) fn default_q8_kv(model: &Model) -> bool {
+        let shape = &model.shape;
+        let qualified_default = model.family == "qwen" && model.experts.is_some();
+        attend::step_q8_kv_enabled_with_default(
+            shape.heads_q,
+            shape.heads_kv,
+            shape.head_dim,
+            qualified_default,
+        )
+    }
+
     /// The device bytes each cached position of `model` takes: the key and value planes of its
     /// attention visits. Counted from the state's own declaration, so it is what an open
     /// allocates per row.
     pub(crate) fn bytes_per_position(model: &Model) -> Result<u64, EngError> {
         let shape = &model.shape;
-        let q8 = attend::step_q8_kv_enabled(shape.heads_q, shape.heads_kv, shape.head_dim);
+        let q8 = Self::default_q8_kv(model);
         let (_, slots) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
         let counted = |rows: usize| -> Result<u64, EngError> {
             let count = Count::default();
@@ -309,11 +323,30 @@ impl<'a> LoopStep<'a> {
         routing: Routing,
         cache_rows: usize,
     ) -> Result<Self, EngError> {
+        Self::open_model_with_kv(
+            ctx,
+            weights,
+            model,
+            routing,
+            cache_rows,
+            Self::default_q8_kv(model),
+        )
+    }
+
+    /// Like [`Self::open_model`] with an explicit KV cache format selection (`q8_kv = false`
+    /// keeps exact `KVQ_EXACT` reference runs on `F16` regardless of the served default).
+    pub(crate) fn open_model_with_kv(
+        ctx: Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        model: &Model,
+        routing: Routing,
+        cache_rows: usize,
+        q8_kv: bool,
+    ) -> Result<Self, EngError> {
         let (shape, rope, family) = (&model.shape, &model.rope, model.family);
         let h = shape.hidden;
         let rec_floats = shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim;
         let ring_floats = shape.conv_dim() * (shape.conv_kernel - 1);
-        let q8_kv = attend::step_q8_kv_enabled(shape.heads_q, shape.heads_kv, shape.head_dim);
         let cache_bytes = attend::plane_bytes(cache_rows, shape.heads_kv, shape.head_dim, q8_kv);
         // One Phys per PHYSICAL layer (a loop revisit reads the same weights through its
         // own visit state); `recurrent` is block-indexed, so the mixer test goes through

@@ -238,15 +238,65 @@ fn q8_kv_geometry_ok(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
     kv_heads > 0 && heads == 8 * kv_heads && head_dim == 256
 }
 
-/// `FIFI_STEP_KV_FORMAT=q8` (or `int8`) enables `Int8G32` KV caches on compatible attention
-/// layers (`group = 8`, `head_dim = 256`). Read once per process; default off (`F16`).
-pub(crate) fn step_q8_kv_enabled(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
-    static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let armed = *ARMED.get_or_init(|| {
-        std::env::var("FIFI_STEP_KV_FORMAT")
-            .is_ok_and(|v| v.eq_ignore_ascii_case("q8") || v.eq_ignore_ascii_case("int8"))
-    });
-    armed && q8_kv_geometry_ok(heads, kv_heads, head_dim)
+/// Parses an explicit `FIFI_STEP_KV_FORMAT` override: `Some(true)` for `q8`/`int8`/`1`/`on`/`true`,
+/// `Some(false)` for `f16`/`fp16`/`0`/`off`/`false`, or `None` when unset/unrecognized.
+fn parse_step_kv_format_override(raw: Option<&str>) -> Option<bool> {
+    let v = raw?.trim();
+    if v.eq_ignore_ascii_case("q8")
+        || v.eq_ignore_ascii_case("int8")
+        || v == "1"
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+    {
+        Some(true)
+    } else if v.eq_ignore_ascii_case("f16")
+        || v.eq_ignore_ascii_case("fp16")
+        || v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolves whether `Int8G32` KV caches are enabled given an optional env override and a
+/// model-specific `default_on` policy, subject to [`q8_kv_geometry_ok`].
+fn resolve_step_q8_kv(
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    env_override: Option<bool>,
+    default_on: bool,
+) -> bool {
+    env_override.unwrap_or(default_on) && q8_kv_geometry_ok(heads, kv_heads, head_dim)
+}
+
+/// Cached `FIFI_STEP_KV_FORMAT` override, read once per process.
+fn step_kv_format_override() -> Option<bool> {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("FIFI_STEP_KV_FORMAT").ok();
+        parse_step_kv_format_override(raw.as_deref())
+    })
+}
+
+/// Resolves `Int8G32` KV cache activation on compatible attention layers (`group = 8`,
+/// `head_dim = 256`) using `FIFI_STEP_KV_FORMAT` when explicitly set, otherwise `default_on`.
+pub(crate) fn step_q8_kv_enabled_with_default(
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    default_on: bool,
+) -> bool {
+    resolve_step_q8_kv(
+        heads,
+        kv_heads,
+        head_dim,
+        step_kv_format_override(),
+        default_on,
+    )
 }
 
 /// Byte offset of the fp16 scale sub-plane inside a packed `Int8G32` K or V `Cache` buffer.
@@ -445,6 +495,25 @@ mod tests {
         assert_eq!(b1, 512 + 2 * 8 * 2);
         assert_eq!(b2 - b1, b1);
         assert_eq!(plane_bytes(3, 2, 256, false), 3 * 2 * 256 * 2);
+
+        // Explicit env overrides take precedence over model defaults; geometry gate always applies.
+        assert_eq!(parse_step_kv_format_override(None), None);
+        assert_eq!(parse_step_kv_format_override(Some("q8")), Some(true));
+        assert_eq!(parse_step_kv_format_override(Some("INT8")), Some(true));
+        assert_eq!(parse_step_kv_format_override(Some("f16")), Some(false));
+        assert_eq!(parse_step_kv_format_override(Some("FP16")), Some(false));
+        assert_eq!(parse_step_kv_format_override(Some("0")), Some(false));
+        assert_eq!(parse_step_kv_format_override(Some("bogus")), None);
+
+        // Qualified Qwen3.6 default-on is active when unset, reversible via explicit f16.
+        assert!(resolve_step_q8_kv(16, 2, 256, None, true));
+        assert!(!resolve_step_q8_kv(16, 2, 256, Some(false), true));
+        // Unqualified families stay F16 by default unless explicitly opted in.
+        assert!(!resolve_step_q8_kv(16, 2, 256, None, false));
+        assert!(resolve_step_q8_kv(16, 2, 256, Some(true), false));
+        // Incompatible geometry stays F16 regardless of default or override.
+        assert!(!resolve_step_q8_kv(16, 4, 256, Some(true), true));
+        assert!(!resolve_step_q8_kv(16, 2, 128, None, true));
     }
 
     #[cfg(feature = "native-cuda")]

@@ -14,7 +14,7 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_CUDA_DECODE_DQ_ROLES` | `attn_q,attn_k,attn_v,attn_qkv,attn_gate,ssm_alpha,ssm_beta` | Comma-separated projection roles (`attn_q`, `attn_k`, `attn_v`, `attn_output`, `attn_qkv`, `attn_gate`, `ssm_alpha`, `ssm_beta`, `delta_inputs`, `delta_logits`, `all`) routed to FP32-activation `matvec_dq` on 1-row decode (`Q4_K`/`Q6_K`/`Q8_0`). Set `0`, `off`, or `none` to disable. Read once per process. |
 | `FIFI_CUDA_POISON_ALLOC` | off (switch) | Debug fill: fills every device allocation from the allocator or cache with `0xFF` in 64 MiB chunks to catch uninitialized reads. |
 | `FIFI_KV_DORMANT_RECALL` | off | `1` arms shared dormant KV block residency tracking and recall staging. Read once per process. |
-| `FIFI_STEP_KV_FORMAT` | `f16` (off) | Opt-in `q8` or `int8` stores shared-step attention KV caches in `Int8G32` (group 8, head_dim 256 only; other shapes stay on `F16`). Read once per process. |
+| `FIFI_STEP_KV_FORMAT` | `q8` on Qwen3.6 `LoopStep`; `f16` on all other shared-step families | Selects shared-step attention KV cache format (`q8`/`int8` for `Int8G32`, `f16`/`fp16` for `F16`) on compatible layers (`group = 8`, `head_dim = 256`; other shapes stay on `F16`). Qualified Qwen3.6 (`qwen35moe`) `LoopStep` defaults to `q8` with explicit `FIFI_STEP_KV_FORMAT=f16` override; other model families stay default `f16` until qualified. Read once per process. |
 | `FIFI_Q36_SHARED_STEP` | off | `1` routes Qwen3.6 CUDA serving in `enginesrv` to the shared `LoopStep` executor (`family/qwen/cuda/serve.rs`) instead of the specialist `QwenResidentStep`. Default off (`0` or unset). |
 
 ## Server and CPU diagnostics

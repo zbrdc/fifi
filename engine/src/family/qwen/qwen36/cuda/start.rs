@@ -896,10 +896,11 @@ pub(crate) fn start_shared_step(
     )?;
     let mut served = settings.clone();
     served.context_limit = admitted;
-    if crate::family::step::attend::step_q8_kv_enabled(
+    if crate::family::step::attend::step_q8_kv_enabled_with_default(
         settings.spec.heads_q as usize,
         settings.spec.heads_kv as usize,
         settings.spec.head_dim as usize,
+        true,
     ) {
         served.kv = KvDtype::Q8;
     } else {

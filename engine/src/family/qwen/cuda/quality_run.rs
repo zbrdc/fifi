@@ -92,12 +92,18 @@ fn lineage_quality_leg() {
     let (model, routing) = super::serve::model_of(&file).expect("a model of the lineage");
     let ctx = Rc::new(CudaContext::new().expect("context"));
     let loaded = super::serve::load_model(&ctx, &file, &model).expect("load");
-    let mut step =
-        LoopStep::open_model(ctx.clone(), &loaded, &model, routing, run.context + 1).expect("step");
     // `KVQ_EXACT=chunks` puts the prompt pieces of two rows or more on the decoding routes,
     // `=rows` the one-row steps (the scored positions, and a prompt's last piece when it is one
-    // row); any other value puts both.
+    // row); any other value puts both. Exact reference runs always keep `F16` KV caches.
     let exact = std::env::var("KVQ_EXACT").ok();
+    let q8_kv = if exact.is_some() {
+        false
+    } else {
+        LoopStep::default_q8_kv(&model)
+    };
+    let mut step =
+        LoopStep::open_model_with_kv(ctx.clone(), &loaded, &model, routing, run.context + 1, q8_kv)
+            .expect("step");
     let (rows, chunks) = match exact.as_deref() {
         None => (false, false),
         Some("chunks") => (false, true),
@@ -105,7 +111,10 @@ fn lineage_quality_leg() {
         Some(_) => (true, true),
     };
     step.set_exact_routes(rows, chunks);
-    println!("kvq lineage leg: {} exact={exact:?}", model.family);
+    println!(
+        "kvq lineage leg: {} exact={exact:?} q8_kv={q8_kv}",
+        model.family
+    );
     let shape = model.shape;
     // `KVQ_EXACT_CLASS` puts one class of products of the looped Q4_K_M file on the decoding
     // routes in every step and chunk, the others staying on the served ones: the distance from
