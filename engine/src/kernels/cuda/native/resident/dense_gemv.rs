@@ -108,10 +108,12 @@ struct DenseGemvArgsRaw {
 
 /// `INFERENCE_CUDA_DENSE_GEMV_DECODE_SPLIT` in dense_gemv.h.
 const DECODE_SPLIT: c_int = 1;
+/// `INFERENCE_CUDA_DENSE_GEMV_FP_TC` in dense_gemv.h.
+const FP_TC: c_int = 2;
 
 /// The native flag bits of a call.
 fn flags(call: &DenseGemvRaw<'_>) -> c_int {
-    if call.decode_split { DECODE_SPLIT } else { 0 }
+    (if call.decode_split { DECODE_SPLIT } else { 0 }) | (if call.fp_tc { FP_TC } else { 0 })
 }
 
 const _: () = assert!(
@@ -231,6 +233,8 @@ pub(in crate::kernels::cuda) struct DenseGemvRaw<'a> {
     pub(in crate::kernels::cuda) weight_visit: bool,
     /// The context's split-kernel choice (`DenseGroupPolicy::decode_split`).
     pub(in crate::kernels::cuda) decode_split: bool,
+    /// Opt-in Ampere TF32 Tensor Core prefill GEMM (`FIFI_CUDA_GEMM_FP_TC=1`).
+    pub(in crate::kernels::cuda) fp_tc: bool,
 }
 
 /// Bytes each range of a launch must hold.
@@ -346,7 +350,7 @@ pub(in crate::kernels::cuda) fn dense_gemv_launch(
     let down = call.dtype == DenseDtype::F32
         && (n, k) == (64, 4608)
         && matches!(m, 7 | 8 | 21 | 63 | 64 | 127 | 128 | 255 | 256);
-    let entry = if down && call.weight_visit {
+    let entry = if down && call.weight_visit && !call.fp_tc {
         ProjectionEntry::ControllerDown
     } else if (attn || expert) && call.weight_visit {
         ProjectionEntry::PackedVisit(3)
@@ -577,7 +581,9 @@ pub(in crate::kernels::cuda) fn try_controller_pair(
     a: &DenseGemvRaw<'_>,
     b: &DenseGemvRaw<'_>,
 ) -> Result<bool, DeviceFailure> {
-    if a.dtype != DenseDtype::F32
+    if a.fp_tc
+        || b.fp_tc
+        || a.dtype != DenseDtype::F32
         || b.dtype != a.dtype
         || a.dims.cols != 64
         || a.dims.rows != 2304

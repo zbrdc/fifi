@@ -182,6 +182,19 @@ impl CudaContext {
         self.launch_on(stream, move |stream_raw| dense_gemv_launch(stream_raw, raw))
     }
 
+    /// Direct opt-in Ampere TF32 Tensor Core launch for unit tests without global env mutation.
+    #[cfg(test)]
+    pub(crate) fn dense_gemv_fp_tc(
+        &self,
+        stream: &DeviceStream,
+        call: DenseGemvCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let mut raw = self.plan_dense_gemv(&call)?;
+        raw.fp_tc = true;
+        self.launch_on(stream, move |stream_raw| dense_gemv_launch(stream_raw, raw))
+    }
+
     /// Sets the dense matvec kernels of this context.
     pub(crate) fn set_dense_group_policy(&self, policy: DenseGroupPolicy) {
         self.dense_group_policy.set(policy);
@@ -418,6 +431,13 @@ impl CudaContext {
         let y = Claim::of("y", &call.y, need.y);
         require_apart(&y, &Claim::of("w", &call.w, need.w))?;
         require_apart(&y, &Claim::of("x", &call.x, need.x))?;
+        let fp_tc = call.shape.m >= 16
+            && matches!(
+                call.dtype,
+                DenseDtype::F32 | DenseDtype::Bf16 | DenseDtype::F16
+            )
+            && self.is_ampere().unwrap_or(false)
+            && std::env::var_os("FIFI_CUDA_GEMM_FP_TC").is_some_and(|v| v.to_str() == Some("1"));
         Ok(DenseGemvRaw {
             dims: call.shape.dims(),
             dtype: call.dtype,
@@ -426,6 +446,7 @@ impl CudaContext {
             y: self.raw_range(&call.y)?,
             weight_visit: self.dense_group_policy().weight_visit,
             decode_split: self.dense_group_policy().decode_split,
+            fp_tc,
         })
     }
 }

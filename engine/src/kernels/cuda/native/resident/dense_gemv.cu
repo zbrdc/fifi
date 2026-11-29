@@ -14,6 +14,7 @@
 
 #include "abi.h"
 #include "device.h"
+#include "prefill/gemm_fp_tc.cuh"
 #include "resident/dense_gemv.h"
 #include "resident/gguf_gemv.cuh"
 #include "resident/k4_scales.cuh"
@@ -685,6 +686,14 @@ void launch(const inference_cuda_dense_gemv_args &a, cudaStream_t s, Failure &fa
         if constexpr (std::is_same_v<W,float>) decode_controller_down_exact<<<a.rows,256,0,s>>>(a);
         else decode_bf16_exact<<<a.rows,32,0,s>>>(a);
     } else if (a.m > 1) {
+        if ((a.flags & INFERENCE_CUDA_DENSE_GEMV_FP_TC) != 0) {
+            cudaError_t tc_err = cudaSuccess;
+            if (gemm_fp_tc::try_launch_fp_tc<W>(a.w, a.x, a.y, a.rows, a.cols, a.m, a.ld_x,
+                                                a.ld_y, s, &tc_err)) {
+                failure.record(tc_err, INFERENCE_CUDA_STAGE_LAUNCH);
+                return;
+            }
+        }
         if (vector && a.m >= 16) {
             constexpr int kStagedT = std::is_same_v<W, float> ? 32 : 16;
             const dim3 tiles((a.rows + kWarps - 1) / kWarps, (a.m + kStagedT - 1) / kStagedT);

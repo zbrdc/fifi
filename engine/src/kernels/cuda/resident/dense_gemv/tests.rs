@@ -1132,3 +1132,140 @@ fn indexed_gguf_experts_match_ordered_cpu_projection() {
         );
     }
 }
+
+#[test]
+fn dense_gemv_fp_tc_matches_fp64_reference_and_sentinels() {
+    if !testkit::device_present("dense_gemv_fp_tc_matches_fp64_reference_and_sentinels") {
+        return;
+    }
+    let rig = Rig::new();
+    if !rig.ctx.is_ampere().unwrap_or(false) {
+        return;
+    }
+
+    // Covers all 3 tile configs (16x32, 32x64, 64x64), Inkling F32 controller and BF16 attn_rel
+    // shapes, odd m/rows tails, cols % 32 == 16, and non-trivial ld_x/ld_y strides.
+    let shapes = [
+        DenseGemvShape {
+            m: 37,
+            rows: 19,
+            cols: 48,
+            ld_x: 52,
+            ld_y: 27,
+        },
+        DenseGemvShape {
+            m: 131,
+            rows: 137,
+            cols: 80,
+            ld_x: 84,
+            ld_y: 149,
+        },
+        DenseGemvShape {
+            m: 19,
+            rows: 643,
+            cols: 112,
+            ld_x: 116,
+            ld_y: 651,
+        },
+        DenseGemvShape {
+            m: 512,
+            rows: 64,
+            cols: 4608,
+            ld_x: 4608,
+            ld_y: 64,
+        },
+        DenseGemvShape {
+            m: 512,
+            rows: 2304,
+            cols: 64,
+            ld_x: 64,
+            ld_y: 4608,
+        },
+        DenseGemvShape {
+            m: 512,
+            rows: 384,
+            cols: 2304,
+            ld_x: 2304,
+            ld_y: 384,
+        },
+    ];
+
+    for (si, &shape) in shapes.iter().enumerate() {
+        let mut rng = Rng::new(0x7F32_0001 + si as u64 * 97);
+        let x_len = (shape.m - 1) * shape.ld_x + shape.cols;
+        let x_host = draw(&mut rng, x_len, 0.5);
+        let x_pad = Padded::new(&rig.ctx, &f32_bytes(&x_host), 0);
+
+        for dtype in [DenseDtype::F32, DenseDtype::Bf16, DenseDtype::F16] {
+            // Skip oversized combinations beyond the targeted shapes to keep test runtime fast.
+            if si >= 3
+                && !matches!(
+                    (si, dtype),
+                    (3 | 4, DenseDtype::F32) | (5, DenseDtype::Bf16) | (5, DenseDtype::F16)
+                )
+            {
+                continue;
+            }
+            let w_f32 = draw(&mut rng, shape.rows * shape.cols, 0.25);
+            let codes = narrow(dtype, &w_f32);
+            let w_ref = widen(dtype, &codes);
+            let w_pad = Padded::new(&rig.ctx, &code_bytes(&codes), 0);
+            let y_len = (shape.m - 1) * shape.ld_y + shape.rows;
+            let y_pad = Padded::new(&rig.ctx, &sentinel(y_len * 4), 0);
+
+            rig.ctx
+                .dense_gemv_fp_tc(
+                    &rig.stream,
+                    DenseGemvCall {
+                        shape,
+                        dtype,
+                        w: w_pad.all(),
+                        x: x_pad.all(),
+                        y: y_pad.all(),
+                    },
+                )
+                .unwrap_or_else(|e| panic!("fp_tc {dtype:?} {shape:?} launch failed: {e:?}"));
+            rig.stream.synchronize().expect("sync");
+
+            let _ = w_pad.read(&rig.ctx, "fp_tc weight");
+            let _ = x_pad.read(&rig.ctx, "fp_tc input");
+            let y_bytes = y_pad.read(&rig.ctx, "fp_tc output");
+            let y_got = testkit::floats(&y_bytes);
+
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for t in 0..shape.m {
+                let x_row = &x_host[t * shape.ld_x..t * shape.ld_x + shape.cols];
+                for r in 0..shape.rows {
+                    let g = f64::from(y_got[t * shape.ld_y + r]);
+                    assert!(
+                        g.is_finite(),
+                        "fp_tc {dtype:?} {shape:?}: non-finite at ({t},{r})"
+                    );
+                    let w_row = &w_ref[r * shape.cols..(r + 1) * shape.cols];
+                    let want: f64 = w_row
+                        .iter()
+                        .zip(x_row)
+                        .map(|(&wv, &xv)| wv * f64::from(xv))
+                        .sum();
+                    let d = g - want;
+                    num += d * d;
+                    den += want * want;
+                }
+                if t + 1 < shape.m {
+                    for r in shape.rows..shape.ld_y {
+                        assert_eq!(
+                            y_got[t * shape.ld_y + r].to_bits(),
+                            u32::from_le_bytes(SENT),
+                            "fp_tc {dtype:?} {shape:?}: corrupted ld_y padding at ({t},{r})"
+                        );
+                    }
+                }
+            }
+            let nmse = num / den;
+            assert!(
+                nmse < 5e-5,
+                "fp_tc {dtype:?} {shape:?}: NMSE {nmse:.3e} >= 5e-5"
+            );
+        }
+    }
+}
