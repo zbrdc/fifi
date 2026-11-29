@@ -449,6 +449,7 @@ pub(crate) struct QwenResidentStep<'a> {
     /// and refused again when the device rollback is armed, which orders its copies on one stream).
     forked_experts: bool,
     pending_prefix: Option<PendingPrefix>,
+    pub(super) park: Option<crate::family::session_park::SessionParkStore>,
 }
 
 pub(super) use crate::family::decode_step::ChunkVerdict;
@@ -725,6 +726,13 @@ impl<'a> QwenResidentStep<'a> {
             pinned.push(stage.buffer);
         }
         let pins: &'a [&'a DeviceBuffer] = Box::leak(pinned.into_boxed_slice());
+        let park = crate::family::session_park::SessionParkStore::from_qwen36_env(
+            context,
+            state.layout(),
+            res.dims.shape.attn.rotary_dim,
+            res.dims.shape.attn.theta,
+            &PrefixIdentity::default(),
+        )?;
         let step = Self {
             pins,
             graph: None,
@@ -797,6 +805,7 @@ impl<'a> QwenResidentStep<'a> {
             device_tip: None,
             forked_experts: options.forked_experts,
             pending_prefix: None,
+            park,
         };
         let mut step = step;
         step.refill_prefill_report();

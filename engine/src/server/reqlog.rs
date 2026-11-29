@@ -8,6 +8,7 @@
 use super::error::ServerError;
 use super::wire::{FinishReason, Usage};
 use crate::EngError;
+use crate::family::session_park::SessionParkReport;
 use crate::sched::job::{PrefillBankReport, PrefillPieces, PrefixReport};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -118,6 +119,7 @@ struct Entry<'a> {
     /// selected token (no runner-up logit); zero means the top two tied. A small value
     /// flags the flip risk behind greedy divergence between serving paths.
     first_token_margin: Option<f32>,
+    session_park: Option<SessionParkReport>,
 }
 
 /// Milliseconds with one decimal.
@@ -400,6 +402,58 @@ fn render(entry: &Entry<'_>) -> String {
             );
         }
     }
+    if let Some(sp) = entry.session_park.as_ref()
+        && let Some(object) = line.as_object_mut()
+    {
+        object.insert(
+            "session_park_gdn_anchors_live".to_string(),
+            json!(sp.gdn_anchors_live),
+        );
+        object.insert(
+            "session_park_gdn_anchors_bytes".to_string(),
+            json!(sp.gdn_anchors_bytes),
+        );
+        object.insert(
+            "session_park_gdn_anchors_evicted".to_string(),
+            json!(sp.gdn_anchors_evicted_total),
+        );
+        object.insert(
+            "session_park_block_dedup_reused".to_string(),
+            json!(sp.block_dedup_reused_total),
+        );
+        object.insert(
+            "session_park_block_writes".to_string(),
+            json!(sp.block_writes_total),
+        );
+        object.insert(
+            "session_park_reclaimed_vram_bytes".to_string(),
+            json!(sp.reclaimed_vram_bytes_total),
+        );
+        object.insert(
+            "session_park_reclaimed_cells".to_string(),
+            json!(sp.reclaimed_cells_total),
+        );
+        object.insert(
+            "session_park_restore_peer".to_string(),
+            json!(sp.restore_count_peer),
+        );
+        object.insert(
+            "session_park_restore_host_ram".to_string(),
+            json!(sp.restore_count_host_ram),
+        );
+        object.insert(
+            "session_park_restore_nvme".to_string(),
+            json!(sp.restore_count_nvme),
+        );
+        object.insert(
+            "session_park_peak_allocated_cells".to_string(),
+            json!(sp.peak_allocated_cells),
+        );
+        object.insert(
+            "session_park_alloc_deferrals".to_string(),
+            json!(sp.alloc_deferrals_total),
+        );
+    }
     line.to_string()
 }
 
@@ -651,6 +705,7 @@ pub(crate) struct RequestLog {
     dormant: Option<crate::sched::job::DormantReport>,
     prefill_pieces: PrefillPieces,
     first_token_margin: Option<f32>,
+    session_park: Option<SessionParkReport>,
     /// The HTTP method and path that produced this request, and the prompt
     /// digests of the rendered prompt. Set by the handlers before any line
     /// is written; a log built by a test may leave them unset.
@@ -708,6 +763,7 @@ impl RequestLog {
             dormant: None,
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
+            session_park: None,
             method: Some(method),
             endpoint: Some(endpoint),
             digests: None,
@@ -822,6 +878,10 @@ impl RequestLog {
     /// Records the cumulative dormant KV recall telemetry snapshot for this request line.
     pub(crate) fn set_dormant(&mut self, dormant: Option<crate::sched::job::DormantReport>) {
         self.dormant = dormant;
+    }
+
+    pub(crate) fn set_session_park(&mut self, report: Option<SessionParkReport>) {
+        self.session_park = report;
     }
 
     /// The report lands in the line's `prefix_*` keys only when the request had a boundary and
@@ -941,6 +1001,7 @@ impl RequestLog {
             dormant: self.dormant,
             prefill_pieces: self.prefill_pieces,
             first_token_margin: self.first_token_margin,
+            session_park: self.session_park,
         };
         let mut line = render(&entry);
         line.push('\n');
@@ -1702,7 +1763,41 @@ mod tests {
             prefill_bank: None,
             dormant: None,
             prefill_pieces: PrefillPieces::default(),
+            session_park: None,
         }
+    }
+
+    #[test]
+    fn the_session_park_keys_render_only_with_a_report() {
+        let mut entry = empty_entry();
+        let bare: Value = serde_json::from_str(&render(&entry)).expect("json");
+        assert!(bare.get("session_park_gdn_anchors_live").is_none());
+        entry.session_park = Some(super::SessionParkReport {
+            gdn_anchors_live: 3,
+            gdn_anchors_bytes: 12_288,
+            gdn_anchors_evicted_total: 1,
+            block_dedup_reused_total: 4,
+            block_writes_total: 2,
+            reclaimed_vram_bytes_total: 65_536,
+            reclaimed_cells_total: 1024,
+            restore_count_peer: 0,
+            restore_count_host_ram: 2,
+            restore_count_nvme: 1,
+            peak_allocated_cells: 2048,
+            alloc_deferrals_total: 0,
+        });
+        let line: Value = serde_json::from_str(&render(&entry)).expect("json");
+        assert_eq!(line["session_park_gdn_anchors_live"], 3);
+        assert_eq!(line["session_park_gdn_anchors_bytes"], 12_288);
+        assert_eq!(line["session_park_gdn_anchors_evicted"], 1);
+        assert_eq!(line["session_park_block_dedup_reused"], 4);
+        assert_eq!(line["session_park_block_writes"], 2);
+        assert_eq!(line["session_park_reclaimed_vram_bytes"], 65_536);
+        assert_eq!(line["session_park_reclaimed_cells"], 1024);
+        assert_eq!(line["session_park_restore_host_ram"], 2);
+        assert_eq!(line["session_park_restore_nvme"], 1);
+        assert_eq!(line["session_park_peak_allocated_cells"], 2048);
+        assert_eq!(line["session_park_alloc_deferrals"], 0);
     }
 
     #[test]

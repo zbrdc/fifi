@@ -638,6 +638,33 @@ impl ResidentState {
     fn clear_words(&self, stream: &DeviceStream) -> Result<(), EngError> {
         self.words.zero_at(stream, 0, self.layout.words.total)
     }
+
+    pub(crate) fn park_kv_and_delta(
+        &self,
+    ) -> Result<(&DeviceBuffer, &DeviceBuffer, StateLayout, usize), EngError> {
+        Ok((
+            self.resident_kv()?,
+            &self.delta,
+            self.layout,
+            self.book.tokens(),
+        ))
+    }
+
+    pub(crate) fn park_begin_export(&self, stream: &DeviceStream) -> Result<(), EngError> {
+        self.book.begin_export(stream.id())
+    }
+
+    pub(crate) fn park_begin_import(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
+        self.resident_kv()?;
+        self.book.begin_import(stream.id(), true)?;
+        self.resident_tip = None;
+        self.clear_words(stream)?;
+        self.clear_delta(stream, 1)
+    }
+
+    pub(crate) fn park_finish_import(&mut self, tokens: usize) {
+        self.book.finish_overwrite(tokens);
+    }
 }
 
 /// The byte ranges [`ResidentState::clear_delta`] zeroes for slots `first_slot..`:

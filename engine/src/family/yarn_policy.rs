@@ -127,6 +127,34 @@ pub(crate) fn scaled_context_ceiling(trained: u32, override_opt: Option<RopeScal
     (scaled as u64).min(u64::from(HARD_CAP)) as u32
 }
 
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(dead_code, reason = "called by CUDA card serving")
+)]
+pub(crate) fn validate_routed_yarn_override(
+    file: &std::path::Path,
+    max_header_bytes: u64,
+    arch: &str,
+    has_override: bool,
+) -> Result<(), EngError> {
+    if !has_override {
+        return Ok(());
+    }
+    let header = crate::weights::shared_header(file, max_header_bytes)?;
+    let is_routed =
+        header.meta("general.architecture") == Some(&MetaValue::String(arch.to_owned()));
+    let has_yarn = matches!(
+        header.meta(&format!("{arch}.rope.scaling.type")),
+        Some(MetaValue::String(kind)) if kind == "yarn"
+    );
+    if !is_routed || has_yarn {
+        return Err(EngError::BadRequest(format!(
+            "FIFI_STEP_YARN_FACTOR applies only to unscaled {arch} checkpoints"
+        )));
+    }
+    Ok(())
+}
+
 /// Builds and validates a [`YarnPolicy`] from an explicit optional [`RopeScaleOverride`].
 /// Returns `Ok(None)` when `override_opt` is `None` (default unscaled path).
 pub(crate) fn policy_for_override(

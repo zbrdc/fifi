@@ -245,6 +245,130 @@ impl crate::family::pooled_sessions::PartHost for QwenResidentStep<'static> {
     ) -> Result<Vec<u32>, EngError> {
         self.step_parts_drawn_impl(parts, tokens, samplers)
     }
+
+    fn session_parking_armed(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(|p| p.session_parking_armed())
+    }
+
+    fn semantic_anchors_armed(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(|p| p.semantic_anchors_armed())
+    }
+
+    fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
+        self.stream.synchronize()
+    }
+
+    fn peek_semantic_anchor_len(&self, prompt: &[u32], limit: usize) -> usize {
+        self.park
+            .as_ref()
+            .map_or(0, |p| p.longest_match_len(prompt, limit))
+    }
+
+    fn save_semantic_anchor(
+        &mut self,
+        _st: &crate::family::session::DecodeSession,
+        key: &[u32],
+        kind: crate::family::session_park::AnchorKind,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EngError> {
+        let Some(mut park) = self.park.take() else {
+            return Ok(false);
+        };
+        let res = self.state.park_begin_export(&self.stream).and_then(|()| {
+            let (kv, delta, layout, fed) = self.state.park_kv_and_delta()?;
+            park.save_qwen36_anchor(
+                self.context,
+                &self.stream,
+                kv,
+                delta,
+                &layout,
+                fed,
+                key,
+                kind,
+                cancel,
+            )
+        });
+        self.park = Some(park);
+        res
+    }
+
+    fn restore_semantic_anchor(
+        &mut self,
+        st: &mut crate::family::session::DecodeSession,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        let Some(mut park) = self.park.take() else {
+            return Ok(0);
+        };
+        let cap = self.state.layout().kv.capacity;
+        let prep = match park.find_and_load_longest(prompt, limit.min(cap)) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                self.park = Some(park);
+                return Ok(0);
+            }
+            Err(e) => {
+                self.park = Some(park);
+                return Err(e);
+            }
+        };
+        let (idx, anchor, loaded) = prep;
+        let res = self.state.park_begin_import(&self.stream).and_then(|()| {
+            let (kv, delta, layout, _) = self.state.park_kv_and_delta()?;
+            park.apply_qwen36_anchor(
+                self.context,
+                &self.stream,
+                kv,
+                delta,
+                &layout,
+                &anchor,
+                &loaded,
+            )
+        });
+        let timings = match res {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = self.reset_state();
+                self.park = Some(park);
+                return Err(e);
+            }
+        };
+        park.commit_loaded_restore(idx, &anchor, timings);
+        self.park = Some(park);
+        let n = anchor.key.len();
+        if let Some(pool) = self.prefix_pins.as_mut()
+            && let Err(e) = pool.invalidate()
+        {
+            let _ = self.reset_state();
+            return Err(e);
+        }
+        if n > 0 {
+            self.state.park_finish_import(n - 1);
+            if let Some(sp) = self.res.sparse.as_ref() {
+                sp.note_restore(n - 1);
+            }
+            self.refill_prefill_report();
+            st.apply_restored_prefix(&prompt[..n]);
+        }
+        Ok(n)
+    }
+
+    fn prefix_store_match_len(&self, prompt: &[u32]) -> usize {
+        self.prefix
+            .longest_candidate_len(prompt, &self.prefill_path())
+            .unwrap_or(0)
+    }
+
+    fn session_park_telemetry(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::family::session_park::SessionParkTelemetry>> {
+        self.park.as_ref().map(|p| p.telemetry_arc())
+    }
 }
 
 #[cfg(test)]

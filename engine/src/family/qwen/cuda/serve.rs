@@ -14,10 +14,7 @@
 use std::{
     path::PathBuf,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -26,52 +23,52 @@ use super::step::{
     step_pooled_sessions_from_env,
 };
 use crate::EngError;
-use crate::family::decode_step::run_report::prefix_lookup;
-use crate::family::engine_announce::{bounded_context, spawn_planned_engine};
-use crate::family::executor::{EitherExecutor, ExecutorOps, GenerationState, SerialDecode};
-use crate::family::kv_disk::{DiskOwner, DiskParts, HostStoreDisk, PUMP_EMIT_BYTES, Resolved};
-use crate::family::mem::DEVICE;
-use crate::family::pooled_sessions::{PartHost, PooledSessions};
-use crate::family::project::Projector;
-use crate::family::project::cuda::{
-    BorrowedLoader, CudaWeights, LoadOptions, WeightLayout, served_admission,
+use crate::family::{
+    decode_step::run_report::prefix_lookup,
+    engine_announce::{bounded_context, spawn_planned_engine},
+    executor::{EitherExecutor, ExecutorOps, GenerationState, SerialDecode},
+    kv_disk::{DiskOwner, DiskParts, HostStoreDisk, PUMP_EMIT_BYTES, Resolved},
+    pooled_sessions::{PartHost, PooledSessions},
+    project::Projector,
+    project::cuda::{BorrowedLoader, CudaWeights, served_admission},
+    qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors},
+    qwen::sensenova::RopePlan,
+    sampler::Sampler,
+    session::{
+        DecodeSession, Kept, Limits, PrefixIdentity, PrefixStore, SaveKind, StoreLimits,
+        TokenStepper, shadow_block_lcp_enabled,
+    },
+    session_park::{AnchorKind, SessionParkStore, SessionParkTelemetry, SingleEngineGuard},
+    step::state::{SnapshotShape, StateSnapshot},
+    step::state_disk::{StateFamily, TIER_LABEL},
+    step::stepper::{DeviceStep, DeviceStepper, ShortlistIo},
 };
-use crate::family::project::gguf::{GgufMatrix, GgufProjector};
-use crate::family::qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors};
-use crate::family::qwen::sensenova::RopePlan;
-use crate::family::qwen::sensenova::weights::LoopWeights;
-use crate::family::sampler::Sampler;
-use crate::family::session::{
-    DecodeSession, Kept, Limits, PrefixIdentity, PrefixStore, SaveKind, StoreLimits, TokenStepper,
-    check_prompt, shadow_block_lcp_enabled,
-};
-use crate::family::step::spec_host::{Dflash2ServeOptions, open_dflash2_executor};
-use crate::family::step::state::{SnapshotShape, StateSnapshot};
-use crate::family::step::state_disk::{self, StateFamily, TIER_LABEL};
-use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo, serial_reuse_limits};
-use crate::family::step::tail::device_table;
 use crate::kernels::cuda::CudaContext;
-use crate::kernels::cuda::resident::embed::EmbedTable;
-use crate::sched::job::{PrefixReport, PrefixTier};
-use crate::sched::worker::{Engine, ReadyNote};
-use crate::tokenizer::DecodeBatch;
-use crate::weights::{GgufLimits, GgufWeights, MetaValue};
+use crate::sched::{
+    job::{PrefixReport, PrefixTier},
+    worker::{Engine, ReadyNote},
+};
+use crate::weights::{GgufLimits, GgufWeights};
 
 /// The model of the lineage a file holds and the routing of its two-stream range: the
 /// routed-expert model by its architecture name, the looped model otherwise (its own reader
 /// refuses a header that is neither).
 pub(crate) fn model_of(file: &Arc<GgufWeights>) -> Result<(Model, Routing), EngError> {
-    let routed = MetaValue::String(ROUTED_EXPERTS.to_owned());
-    if file.header().meta("general.architecture") == Some(&routed) {
-        // One residual stream: the routing of a two-stream range is unused.
-        let routing = Routing {
-            pre_scale: 1.0,
-            iterations: 1,
-            fixed_identity: true,
-        };
-        return Ok((routed_experts(file.header())?, routing));
+    if file.header().meta("general.architecture")
+        == Some(&crate::weights::MetaValue::String(
+            ROUTED_EXPERTS.to_owned(),
+        ))
+    {
+        return Ok((
+            routed_experts(file.header())?,
+            Routing {
+                pre_scale: 1.0,
+                iterations: 1,
+                fixed_identity: true,
+            },
+        ));
     }
-    let host = LoopWeights::open(Arc::clone(file))?;
+    let host = crate::family::qwen::sensenova::weights::LoopWeights::open(Arc::clone(file))?;
     Ok((
         looped(host.shape(), host.plan(), host.rope()),
         host.plan().routing(),
@@ -86,17 +83,8 @@ pub(crate) fn load_model(
     model: &Model,
 ) -> Result<CudaWeights, EngError> {
     let (model_layers, _) = layers(&model.visits, model.blocks);
-    let (names, dense) = (
-        tensors(&model_layers),
-        crate::family::step::recipe::dense_tensors(&model_layers, Some("output.weight")),
-    );
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let dense_refs: Vec<&str> = dense.iter().map(String::as_str).collect();
-    let opts = LoadOptions {
-        layout: WeightLayout::Native,
-        ..LoadOptions::default()
-    };
-    BorrowedLoader::new(ctx)?.load_sliced_dense(file, &refs, &dense_refs, opts, &[], 0)
+    let dense = crate::family::step::recipe::dense_tensors(&model_layers, Some("output.weight"));
+    BorrowedLoader::load_native_dense(ctx, file, &tensors(&model_layers), &dense)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -106,52 +94,38 @@ fn load_card_step(
     effective_trained: u32,
     requested: Option<usize>,
     dflash2: bool,
-    guard: &mut BuildGuard,
+    guard: &mut SingleEngineGuard,
 ) -> Result<(Rc<CudaContext>, Arc<GgufWeights>, Model, LoopStep<'static>), EngError> {
     let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
     let gguf = Arc::new(GgufWeights::open_any_type(file, limits, None)?);
     let (model, routing) = model_of(&gguf)?;
-    let planned_trained = (effective_trained as usize).min(model.shape.context);
     let loaded = load_model(&ctx, &gguf, &model)?;
-    // Past this point the load is the process's: see the module note.
     guard.commit();
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
-    // What the step still takes after its cache is sized: the embedding table of the
-    // token tail (when the device gather reads its stored type) and the allocations a
-    // serving process makes after it measures. If keeping room for the table leaves too
-    // little cache, fall back to host embeddings rather than refusing to start.
-    let table = if dflash2 {
-        0
-    } else {
-        gguf.header()
-            .tensor("token_embd.weight")
-            .filter(|tensor| EmbedTable::gathers(tensor.ggml_type()))
-            .map_or(0, |tensor| tensor.byte_len())
-    };
-    let spec_reserve: u64 = if dflash2 { 2 * 1024 * 1024 * 1024 } else { 0 };
-    let base_free = DEVICE
+    let table = (!dflash2)
+        .then(|| gguf.header().tensor("token_embd.weight"))
+        .flatten()
+        .filter(|t| crate::kernels::cuda::resident::embed::EmbedTable::gathers(t.ggml_type()))
+        .map_or(0, |t| t.byte_len());
+    let dev_mem = crate::family::mem::DEVICE;
+    let base_free = dev_mem
         .runtime_overhead_floor
-        .max(DEVICE.embedding_table_reserve)
-        .saturating_add(spec_reserve);
-    let mut step = match LoopStep::open_planned(
-        Rc::clone(&ctx),
-        loaded,
-        &model,
-        routing,
-        planned_trained,
-        requested,
-        base_free.saturating_add(table),
-    ) {
-        Ok(step) => step,
-        Err(EngError::MemoryPlan(_)) if table > 0 => LoopStep::open_planned(
+        .max(dev_mem.embedding_table_reserve)
+        + if dflash2 { 2 << 30 } else { 0 };
+    let open = |res: u64| {
+        LoopStep::open_planned(
             Rc::clone(&ctx),
             loaded,
             &model,
             routing,
-            planned_trained,
+            (effective_trained as usize).min(model.shape.context),
             requested,
-            DEVICE.runtime_overhead_floor,
-        )?,
+            res,
+        )
+    };
+    let mut step = match open(base_free.saturating_add(table)) {
+        Ok(step) => step,
+        Err(EngError::MemoryPlan(_)) if table > 0 => open(dev_mem.runtime_overhead_floor)?,
         Err(error) => return Err(error),
     };
     step.configure_dormant_identity(gguf.header(), true)?;
@@ -170,6 +144,10 @@ pub(crate) fn start(
     trained: u32,
     context_limit: Option<u32>,
 ) -> Result<(Engine, u32), EngError> {
+    let none_limits = StoreLimits {
+        roots: 0,
+        entries: 0,
+    };
     start_with_sessions(
         file,
         limits,
@@ -180,10 +158,7 @@ pub(crate) fn start(
         context_limit,
         None,
         true,
-        StoreLimits {
-            roots: 0,
-            entries: 0,
-        },
+        none_limits,
         Some(crate::family::executor::KEPT_LIMITS),
         None,
     )
@@ -226,25 +201,17 @@ pub(crate) fn start_with_sessions(
     disk: Option<CardDisk>,
 ) -> Result<(Engine, u32), EngError> {
     let yarn_override = crate::family::yarn_policy::env_scale_override()?;
-    if yarn_override.is_some() {
-        let header = crate::weights::shared_header(&file, limits.max_header_bytes)?;
-        let is_routed = header.meta("general.architecture")
-            == Some(&MetaValue::String(ROUTED_EXPERTS.to_owned()));
-        let has_yarn = matches!(
-            header.meta(&format!("{ROUTED_EXPERTS}.rope.scaling.type")),
-            Some(MetaValue::String(kind)) if kind == "yarn"
-        );
-        if !is_routed || has_yarn {
-            return Err(EngError::BadRequest(
-                "FIFI_STEP_YARN_FACTOR applies only to unscaled qwen35moe checkpoints".into(),
-            ));
-        }
-    }
+    crate::family::yarn_policy::validate_routed_yarn_override(
+        &file,
+        limits.max_header_bytes,
+        ROUTED_EXPERTS,
+        yarn_override.is_some(),
+    )?;
     let effective_trained =
         crate::family::yarn_policy::scaled_context_ceiling(trained, yarn_override);
     bounded_context("card", context_limit, effective_trained)?;
-    let dflash2 = Dflash2ServeOptions::from_env()?;
-    let mut guard = BuildGuard::acquire()?;
+    let dflash2 = crate::family::step::spec_host::Dflash2ServeOptions::from_env()?;
+    let mut guard = acquire_card_guard()?;
     let requested = context_limit.map(|limit| limit as usize);
     let pooled_seqs = max_seqs.filter(|_| pools_sessions(max_seqs, dflash2.is_some()));
     if let Some(seqs) = pooled_seqs {
@@ -259,6 +226,7 @@ pub(crate) fn start_with_sessions(
                 &mut guard,
             )?;
             let rows = step.cache_rows();
+            let park = step.open_session_park()?;
             let card = CardStep::new(step, &gguf, &model)?;
             let batched = card.device().step.can_batch_window();
             let shape = card.device().step.snapshot_shape();
@@ -272,6 +240,7 @@ pub(crate) fn start_with_sessions(
                 shape,
                 disk: None,
                 prefix_tier: PrefixTier::default(),
+                park,
             };
             if let Some(plan) = &disk {
                 host.open_disk(plan, &model.rope);
@@ -312,9 +281,8 @@ pub(crate) fn start_with_sessions(
             let mut effective_opts = opts.clone();
             effective_opts.max_drafts = Some(max_drafts);
             step.enable_verify_spec(max_drafts)?;
-            let head = step.head_weight();
-            let visits = step.visit_count();
-            let (spec, active_k) = open_dflash2_executor(
+            let (head, visits) = (step.head_weight(), step.visit_count());
+            let (spec, active_k) = crate::family::step::spec_host::open_dflash2_executor(
                 step,
                 Rc::clone(&ctx),
                 head,
@@ -333,28 +301,36 @@ pub(crate) fn start_with_sessions(
                 model.family,
                 began.elapsed().as_secs_f64(),
                 opts.adaptive,
-                opts.tap_mode,
+                opts.tap_mode
             );
             return Ok((EitherExecutor::Spec(spec), DecodeSession::default()));
         }
         let card = CardStep::new(step, &gguf, &model)?;
         announce(u32::try_from(rows).unwrap_or(u32::MAX));
-        let prefix_line = match plain_reuse {
-            Some(kept) => format!("prefix_store={}/{}", kept.roots, kept.entries),
-            None => "prefix reuse off".to_owned(),
+        let (prefix_line, plain, session) = match plain_reuse {
+            Some(kept) => {
+                let msg = format!("prefix_store={}/{}", kept.roots, kept.entries);
+                let (p, s) = crate::family::step::stepper::serial_reuse_limits(
+                    card,
+                    eos,
+                    sampler_vocab,
+                    rows,
+                    PREFILL_ROWS,
+                    kept,
+                );
+                (msg, p, s)
+            }
+            None => (
+                "prefix reuse off".to_owned(),
+                SerialDecode::new(card, eos, sampler_vocab, rows),
+                DecodeSession::default(),
+            ),
         };
         eprintln!(
             "{} cuda: ready in {:.1} s; the card step ({prefix_line}) serves {rows} positions",
             model.family,
             began.elapsed().as_secs_f64()
         );
-        let (plain, session) = match plain_reuse {
-            Some(kept) => serial_reuse_limits(card, eos, sampler_vocab, rows, PREFILL_ROWS, kept),
-            None => (
-                SerialDecode::new(card, eos, sampler_vocab, rows),
-                DecodeSession::default(),
-            ),
-        };
         Ok((EitherExecutor::Plain(plain), session))
     })
 }
@@ -367,57 +343,57 @@ struct CardHost {
     prefill_piece: usize,
     prefix: PrefixStore<StateSnapshot, LoopPrefixPath>,
     prefix_lookup: PrefixReport,
-    /// The parts of this step's prefix snapshots, as the disk tier lays them out.
     shape: SnapshotShape,
-    /// The disk tier behind the prefix store, when it is on.
     disk: Option<HostStoreDisk>,
-    /// Where the last restore came from and what a disk read cost.
     prefix_tier: PrefixTier,
+    park: Option<SessionParkStore>,
+}
+
+macro_rules! fwd_field {
+    ($field:ident => $(fn $name:ident(&mut self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
+        $(fn $name(&mut self $(, $arg: $ty)*) -> $ret { self.$field.$name($($arg),*) })*
+    };
+    (ref $field:ident => $(fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
+        $(fn $name(&self $(, $arg: $ty)*) -> $ret { self.$field.$name($($arg),*) })*
+    };
+    (step_ref => $(fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty => $target:ident;)*) => {
+        $(fn $name(&self $(, $arg: $ty)*) -> $ret { self.stepper.device().step.$target($($arg),*) })*
+    };
+    (step_mut => $(fn $name:ident(&mut self $(, $arg:ident : $ty:ty)*) -> $ret:ty => $target:ident;)*) => {
+        $(fn $name(&mut self $(, $arg: $ty)*) -> $ret { self.stepper.device_mut().step.$target($($arg),*) })*
+    };
 }
 
 impl CardHost {
-    /// Opens the disk tier behind the prefix store, or logs why it stays off. A directory that
-    /// cannot be used never fails the start.
     fn open_disk(&mut self, plan: &CardDisk, rope: &RopePlan) {
-        let limits = self.prefix.limits();
         let step = &self.stepper.device().step;
-        let off = if limits.entries == 0 && limits.roots == 0 {
-            Some("prefix reuse is off")
-        } else if !plan.identity.is_persistable() {
-            Some("the load has no weights, tokenizer and template digest to name its entries")
-        } else if step.dormant_recall() {
-            Some("dormant KV recall keeps part of the cache outside a prefix snapshot")
-        } else {
-            None
-        };
-        if let Some(reason) = off {
-            eprintln!("{TIER_LABEL}: kv disk tier off: {reason}");
-            return;
-        }
-        let load = state_disk::load_identity(&plan.identity, &self.shape, numeric_path(step, rope));
-        self.disk = HostStoreDisk::open(
-            TIER_LABEL,
+        self.disk = crate::family::session_park::open_card_disk(
+            self.prefix.limits(),
+            &plan.identity,
+            step.dormant_recall(),
+            &self.shape,
             &plan.resolved,
             plan.origin,
-            &load,
-            (limits.roots + limits.entries).max(1),
+            &step.numeric_path(),
+            step.can_batch_window(),
+            rope,
         );
         self.log_host_budget();
     }
-}
 
-/// What names the numbers a card load computes: the step's own choices, the rotary plan, whether
-/// decode rows run in batched windows, the prefill GEMM routes and the kernel switches of this
-/// process. Two loads that differ in any of them never read each other's entries.
-fn numeric_path(step: &LoopStep<'_>, rope: &RopePlan) -> String {
-    format!(
-        "card step: {}; rope {rope:?}; batched window {}; prefill float gemm tf32 {}; prefill codebook gemm_q {}; {}",
-        step.numeric_path(),
-        step.can_batch_window(),
-        crate::kernels::cuda::resident::dense_gemv::fp_tc_enabled(),
-        crate::kernels::cuda::prefill::gemm_q::codebook_prefill_enabled(),
-        crate::kernels::cuda::numeric_switches(),
-    )
+    fn step(&self) -> &LoopStep<'static> {
+        &self.stepper.device().step
+    }
+
+    fn require_healthy(&self, operation: &'static str, detail: &str) -> Result<(), EngError> {
+        if self.stepper.is_failed() {
+            return Err(EngError::Backend {
+                operation,
+                message: detail.into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl DiskOwner for CardHost {
@@ -429,17 +405,13 @@ impl DiskOwner for CardHost {
     fn disk_ref(&self) -> Option<&HostStoreDisk> {
         self.disk.as_ref()
     }
-
     fn disk_mut(&mut self) -> Option<&mut HostStoreDisk> {
         self.disk.as_mut()
     }
-
     fn disk_parts(
         &mut self,
         _restore: Option<()>,
     ) -> Option<DiskParts<'_, StateFamily<'_, LoopPrefixPath>>> {
-        // The most positions any session can reach, not the cells of the part in the step now:
-        // a write or a stop runs while another session's (shorter) part is resident.
         let longest = self.stepper.device().step.ceiling_cells();
         let disk = self.disk.as_mut()?;
         Some(DiskParts {
@@ -448,7 +420,6 @@ impl DiskOwner for CardHost {
             store: &mut self.prefix,
         })
     }
-
     fn restore_path(&self) -> LoopPrefixPath {
         self.stepper.device().step.prefix_path()
     }
@@ -456,50 +427,26 @@ impl DiskOwner for CardHost {
 
 impl TokenStepper for CardHost {
     const OPERATION: &'static str = <CardStep as TokenStepper>::OPERATION;
+    fwd_field!(stepper =>
+        fn feed(&mut self, token: u32) -> Result<(), EngError>;
+        fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError>;
+        fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError>;
+        fn next_token(&mut self, token: u32, sampler: &mut Sampler, sampler_vocab: usize) -> Result<u32, EngError>;
+        fn reset(&mut self) -> Result<(), EngError>;
+        fn keep(&mut self) -> Result<Kept, EngError>;
+        fn put_back(&mut self, kept: &Kept) -> Result<(), EngError>;
+    );
+    fwd_field!(ref stepper =>
+        fn fed(&self) -> usize;
+        fn kept_bytes(&self) -> Option<u64>;
+        fn kept_generation(&self) -> u64;
+    );
+}
 
-    fn feed(&mut self, token: u32) -> Result<(), EngError> {
-        self.stepper.feed(token)
-    }
-
-    fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
-        self.stepper.feed_rows(tokens)
-    }
-
-    fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
-        self.stepper.logits(token)
-    }
-
-    fn next_token(
-        &mut self,
-        token: u32,
-        sampler: &mut Sampler,
-        sampler_vocab: usize,
-    ) -> Result<u32, EngError> {
-        self.stepper.next_token(token, sampler, sampler_vocab)
-    }
-
-    fn fed(&self) -> usize {
-        self.stepper.fed()
-    }
-
-    fn reset(&mut self) -> Result<(), EngError> {
-        self.stepper.reset()
-    }
-
-    fn kept_bytes(&self) -> Option<u64> {
-        self.stepper.kept_bytes()
-    }
-
-    fn keep(&mut self) -> Result<Kept, EngError> {
-        self.stepper.keep()
-    }
-
-    fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
-        self.stepper.put_back(kept)
-    }
-
-    fn kept_generation(&self) -> u64 {
-        self.stepper.kept_generation()
+impl CardHost {
+    fn has_prefix(&self) -> bool {
+        let l = self.prefix.limits();
+        l.entries > 0 || l.roots > 0
     }
 }
 
@@ -507,22 +454,21 @@ impl ExecutorOps for CardHost {
     type Session = DecodeSession;
 
     fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
-        check_prompt(prompt_tokens, self.stepper.device().step.ceiling_cells())
+        crate::family::session::check_prompt(
+            prompt_tokens,
+            self.stepper.device().step.ceiling_cells(),
+        )
     }
 
     fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
         st.history()
     }
-
     fn reset(&mut self, st: &mut DecodeSession) -> Result<(), EngError> {
         st.reset(self)
     }
-
     fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<(), EngError> {
-        let context_limit = self.stepper.device().step.cache_rows();
-        st.prefill(self, toks, context_limit)
+        st.prefill(self, toks, self.stepper.device().step.cache_rows())
     }
-
     fn prefill_piece(&self) -> Option<usize> {
         Some(self.prefill_piece)
     }
@@ -531,7 +477,7 @@ impl ExecutorOps for CardHost {
         &mut self,
         st: &mut DecodeSession,
         generation: &mut GenerationState,
-    ) -> Result<DecodeBatch, EngError> {
+    ) -> Result<crate::tokenizer::DecodeBatch, EngError> {
         let eos = Arc::clone(&self.eos);
         let limits = Limits {
             eos: &eos,
@@ -548,14 +494,9 @@ impl ExecutorOps for CardHost {
     }
 
     fn prefix_report(&self) -> Option<PrefixReport> {
-        let limits = self.prefix.limits();
-        (limits.entries > 0 || limits.roots > 0).then(|| PrefixReport {
-            entries: u32::try_from(
-                self.prefix
-                    .entries_len()
-                    .saturating_add(self.prefix.roots_len()),
-            )
-            .unwrap_or(u32::MAX),
+        self.has_prefix().then(|| PrefixReport {
+            entries: u32::try_from(self.prefix.entries_len() + self.prefix.roots_len())
+                .unwrap_or(u32::MAX),
             bytes: self
                 .prefix
                 .snapshots()
@@ -567,12 +508,14 @@ impl ExecutorOps for CardHost {
     }
 
     fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
-        let limits = self.prefix.limits();
-        if limits.entries == 0 && limits.roots == 0 {
-            return Vec::new();
-        }
-        let path = self.stepper.device().step.prefix_path();
-        self.prefix.catalog_for_path(&path, |_| None)
+        let mut out = if self.has_prefix() {
+            self.prefix
+                .catalog_for_path(&self.stepper.device().step.prefix_path(), |_| None)
+        } else {
+            Vec::new()
+        };
+        crate::family::session_park::merge_park_catalog(&mut out, self.park.as_ref());
+        out
     }
 
     fn save_prefix(
@@ -581,27 +524,22 @@ impl ExecutorOps for CardHost {
         key: &[u32],
         kind: SaveKind,
     ) -> Result<bool, EngError> {
-        let limits = self.prefix.limits();
-        if limits.entries == 0 && limits.roots == 0 {
+        if !self.has_prefix() {
             return Ok(false);
         }
-        if self.stepper.is_failed() {
-            return Err(EngError::Backend {
-                operation: "qwen_cuda_prefix",
-                message: "cannot save prefix from a failed card session".into(),
-            });
-        }
+        self.require_healthy(
+            "qwen_cuda_prefix",
+            "cannot save prefix from a failed card session",
+        )?;
         let fed = self.stepper.fed();
-        let path = self.stepper.device().step.prefix_path();
+        let path = self.step().prefix_path();
         let mut slot = std::mem::take(&mut self.prefix);
-        let admit = || -> Result<bool, EngError> {
-            let Ok(bytes) = self.stepper.device().step.snapshot_bytes(fed) else {
-                return Ok(false);
-            };
+        let admit = || {
+            let bytes = self.step().snapshot_bytes(fed)?;
             Ok(crate::family::step::keep::admit(bytes).is_ok())
         };
         let saved = st.save_prefix_if(&mut slot, key, path, fed, kind, Some(&admit), || {
-            self.stepper.device().step.export_snapshot(fed)
+            self.step().export_snapshot(fed)
         });
         self.prefix = slot;
         if matches!(saved, Ok(true)) {
@@ -615,22 +553,19 @@ impl ExecutorOps for CardHost {
         st: &mut DecodeSession,
         prompt: &[u32],
     ) -> Result<usize, EngError> {
-        let limits = self.prefix.limits();
-        if limits.entries == 0 && limits.roots == 0 {
+        if !self.has_prefix() {
             return Ok(0);
         }
         self.prefix.set_shadow_enabled(shadow_block_lcp_enabled());
-        // The host store missed or holds a shorter prefix: the disk may hold a longer one.
         self.promote_from_disk((), prompt);
-        let path = self.stepper.device().step.prefix_path();
+        let path = self.step().prefix_path();
         let mut slot = std::mem::take(&mut self.prefix);
         let covered = st.restore_prefix(&mut slot, prompt, path, |saved| {
             let fed = saved.fed();
-            let restored_tokens = prompt.get(..fed);
             self.stepper
                 .device_mut()
                 .step
-                .import_snapshot(saved, restored_tokens)?;
+                .import_snapshot(saved, prompt.get(..fed))?;
             self.stepper.set_restored_pos(fed);
             Ok(())
         });
@@ -667,22 +602,19 @@ impl ExecutorOps for CardHost {
 impl PartHost for CardHost {
     type Part = LoopPart;
     const LABEL: &'static str = "qwen cuda";
-
-    fn check_sessions(&self) -> Result<(), EngError> {
-        self.stepper.device().step.check_sessions()
-    }
-
-    fn context_cells(&self) -> usize {
-        self.stepper.device().step.cache_rows()
-    }
-
-    fn ceiling_cells(&self) -> usize {
-        self.stepper.device().step.ceiling_cells()
-    }
-
-    fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError> {
-        self.stepper.device().step.new_part(cells)
-    }
+    fwd_field!(step_ref =>
+        fn check_sessions(&self) -> Result<(), EngError> => check_sessions;
+        fn context_cells(&self) -> usize => cache_rows;
+        fn ceiling_cells(&self) -> usize => ceiling_cells;
+        fn part_bytes_at(&self, cells: usize) -> u64 => part_bytes_at;
+        fn free_device_bytes(&self) -> Option<u64> => free_device_bytes;
+        fn embedding_rows(&self) -> usize => vocab;
+        fn batched(&self) -> bool => can_batch_window;
+    );
+    fwd_field!(step_mut =>
+        fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError> => new_part;
+        fn sync_for_reclaim(&mut self) -> Result<(), EngError> => sync_for_reclaim;
+    );
 
     fn swap_part(&mut self, part: &mut Self::Part) {
         self.stepper
@@ -702,34 +634,12 @@ impl PartHost for CardHost {
         part.fed()
     }
 
-    fn part_bytes_at(&self, cells: usize) -> u64 {
-        self.stepper.device().step.part_bytes_at(cells)
-    }
-
-    fn free_device_bytes(&self) -> Option<u64> {
-        self.stepper.device().step.free_device_bytes()
-    }
-
-    fn finish_save(&mut self) -> Result<(), EngError> {
-        Ok(())
-    }
-
-    fn discard_save(&mut self) {}
-
     fn eos_ids(&self) -> Arc<[u32]> {
         Arc::clone(&self.eos)
     }
 
     fn sampler_vocab(&self) -> usize {
         self.sampler_vocab
-    }
-
-    fn embedding_rows(&self) -> usize {
-        self.stepper.device().step.vocab()
-    }
-
-    fn batched(&self) -> bool {
-        self.stepper.device().step.can_batch_window()
     }
 
     fn step_parts_drawn(
@@ -740,12 +650,79 @@ impl PartHost for CardHost {
     ) -> Result<Vec<u32>, EngError> {
         let vocab = self.sampler_vocab;
         let dev = self.stepper.device_mut();
-        let embd = &dev.embd;
-        let projector = &mut dev.projector;
+        let (embd, proj) = (&dev.embd, &mut dev.projector);
         dev.step
-            .step_parts_drawn(parts, tokens, samplers, vocab, |toks| {
-                projector.rows(embd, toks)
-            })
+            .step_parts_drawn(parts, tokens, samplers, vocab, |toks| proj.rows(embd, toks))
+    }
+
+    fn session_parking_armed(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(SessionParkStore::session_parking_armed)
+    }
+
+    fn semantic_anchors_armed(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(SessionParkStore::semantic_anchors_armed)
+    }
+
+    fn peek_semantic_anchor_len(&self, prompt: &[u32], limit: usize) -> usize {
+        self.park
+            .as_ref()
+            .map_or(0, |p| p.longest_match_len(prompt, limit))
+    }
+
+    fn save_semantic_anchor(
+        &mut self,
+        _st: &DecodeSession,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        self.require_healthy("qwen_cuda_park", "cannot save anchor on failed card")?;
+        match self.park.as_mut() {
+            Some(park) if self.stepper.fed() + 1 == key.len() => self
+                .stepper
+                .device()
+                .step
+                .park_save_anchor(park, key, kind, cancel),
+            _ => Ok(false),
+        }
+    }
+
+    fn restore_semantic_anchor(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        let Some(park) = self.park.as_mut() else {
+            return Ok(0);
+        };
+        let n = self
+            .stepper
+            .device_mut()
+            .step
+            .park_restore_anchor(park, prompt, limit)
+            .inspect_err(|_| {
+                let _ = self.stepper.reset();
+            })?;
+        if n > 0 {
+            self.stepper.set_restored_pos(n - 1);
+            st.apply_restored_prefix(&prompt[..n]);
+        }
+        Ok(n)
+    }
+
+    fn prefix_store_match_len(&self, prompt: &[u32]) -> usize {
+        self.prefix
+            .longest_candidate_len(prompt, &self.stepper.device().step.prefix_path())
+            .unwrap_or(0)
+    }
+
+    fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
+        self.park.as_ref().map(SessionParkStore::telemetry_arc)
     }
 }
 
@@ -753,8 +730,8 @@ impl PartHost for CardHost {
 /// table (it feeds the rows from the host when no device table is resident).
 pub(crate) struct CardDevice {
     step: LoopStep<'static>,
-    embd: GgufMatrix,
-    projector: GgufProjector,
+    embd: crate::family::project::gguf::GgufMatrix,
+    projector: crate::family::project::gguf::GgufProjector,
 }
 
 /// The served stepper of the Qwen lineage: shared position/generation/failure tracking over
@@ -770,15 +747,23 @@ impl CardStep {
         let (vocab, hidden) = (model.shape.vocab, model.shape.hidden);
         // With the table on the device a greedy step picks its token there and the host reads
         // eight bytes; without it the host gathers the row and reads the logits.
-        if let Some(table) =
-            device_table(step.context(), file, "token_embd.weight", (vocab, hidden))?
-        {
+        if let Some(table) = crate::family::step::tail::device_table(
+            step.context(),
+            file,
+            "token_embd.weight",
+            (vocab, hidden),
+        )? {
             step.set_embedding(table)?;
         }
         Ok(DeviceStepper::over(CardDevice {
             step,
-            embd: GgufMatrix::new(file.header(), "token_embd.weight", vocab, hidden)?,
-            projector: GgufProjector::new(Arc::clone(file)),
+            embd: crate::family::project::gguf::GgufMatrix::new(
+                file.header(),
+                "token_embd.weight",
+                vocab,
+                hidden,
+            )?,
+            projector: crate::family::project::gguf::GgufProjector::new(Arc::clone(file)),
         }))
     }
 
@@ -827,78 +812,29 @@ impl DeviceStep for CardDevice {
     fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
         Some(self.step.shortlist_io())
     }
-
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         self.step.dormant_production_report()
     }
-
-    fn takes_tokens(&self) -> bool {
-        self.step.takes_tokens()
-    }
-
-    fn decode_token(
-        &mut self,
-        token: u32,
-        pos: usize,
-        sampler_vocab: usize,
-    ) -> Result<u32, EngError> {
-        self.step.decode_token(token, pos, sampler_vocab)
-    }
-
-    fn reset(&mut self) -> Result<(), EngError> {
-        self.step.reset()
-    }
-
-    fn reset_running(&mut self) -> Result<(), EngError> {
-        self.step.reset_running()
-    }
-
-    fn kept_bytes(&self) -> u64 {
-        self.step.kept_bytes()
-    }
-
-    fn keep(&self, rows: usize) -> Result<Kept, EngError> {
-        self.step.keep(rows)
-    }
-
-    fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
-        self.step.put_back(kept)
-    }
+    fwd_field!(step =>
+        fn decode_token(&mut self, token: u32, pos: usize, sampler_vocab: usize) -> Result<u32, EngError>;
+        fn reset(&mut self) -> Result<(), EngError>;
+        fn reset_running(&mut self) -> Result<(), EngError>;
+        fn put_back(&mut self, kept: &Kept) -> Result<(), EngError>;
+    );
+    fwd_field!(ref step =>
+        fn takes_tokens(&self) -> bool;
+        fn kept_bytes(&self) -> u64;
+        fn keep(&self, rows: usize) -> Result<Kept, EngError>;
+    );
 }
 
 static CARD_ENGINE_BUILT: AtomicBool = AtomicBool::new(false);
 
-/// Takes the one-engine flag; released on drop unless committed (a failure before the first
-/// leak owns nothing on the card).
-#[derive(Debug)]
-struct BuildGuard {
-    committed: bool,
-}
-
-impl BuildGuard {
-    fn acquire() -> Result<Self, EngError> {
-        CARD_ENGINE_BUILT
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| {
-                EngError::BadRequest(
-                    "engine config: the card step of this lineage builds one engine per process: its weights are leaked for the process lifetime; configure a single entry served by it and restart the process to reload"
-                        .to_string(),
-                )
-            })?;
-        Ok(Self { committed: false })
-    }
-
-    fn commit(&mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for BuildGuard {
-    fn drop(&mut self) {
-        if !self.committed {
-            CARD_ENGINE_BUILT.store(false, Ordering::Release);
-        }
-    }
+fn acquire_card_guard() -> Result<SingleEngineGuard, EngError> {
+    SingleEngineGuard::acquire(
+        &CARD_ENGINE_BUILT,
+        "engine config: the card step of this lineage builds one engine per process: its weights are leaked for the process lifetime; configure a single entry served by it and restart the process to reload",
+    )
 }
 
 #[cfg(test)]
@@ -909,9 +845,10 @@ mod tests {
     /// engine, and the store puts it back for the rest of the run.
     #[test]
     fn a_committed_guard_keeps_the_flag_and_an_uncommitted_one_releases_it() {
+        use std::sync::atomic::Ordering;
         assert!(!CARD_ENGINE_BUILT.load(Ordering::Acquire));
-        let uncommitted = BuildGuard::acquire().expect("the first build takes the flag");
-        let refused = BuildGuard::acquire().expect_err("a second build in one process");
+        let uncommitted = acquire_card_guard().expect("the first build takes the flag");
+        let refused = acquire_card_guard().expect_err("a second build in one process");
         assert!(
             refused.describe().contains("one engine per process"),
             "{refused:?}"
@@ -919,7 +856,7 @@ mod tests {
         drop(uncommitted);
         assert!(!CARD_ENGINE_BUILT.load(Ordering::Acquire));
 
-        let mut committed = BuildGuard::acquire().expect("the flag was released");
+        let mut committed = acquire_card_guard().expect("the flag was released");
         committed.commit();
         drop(committed);
         assert!(CARD_ENGINE_BUILT.load(Ordering::Acquire));

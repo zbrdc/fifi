@@ -1,0 +1,3978 @@
+//! Session-pool-independent idle-session parking, block-deduplicated KV storage, and budgeted
+//! semantic GDN anchors.
+//!
+//! Host builds compile and test [`SessionParkConfig`], [`FreelistSpillStore`],
+//! [`SessionParkStore`], [`SessionParkTelemetry`], and [`TierThroughputEstimator`]. Under
+//! `native-cuda`, bounded ping-pong pinned staging transfers missing 128-token KV blocks, tail KV
+//! rows, and exact byte-for-byte DeltaNet/conv buffers between GPU device memory and the tiered
+//! host/peer/NVMe store.
+
+#![cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "CUDA session parking hosts construct and drive SessionParkStore under native-cuda"
+    )
+)]
+
+use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
+use std::fs::{File, OpenOptions};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use sha2::{Digest, Sha256};
+
+use crate::EngError;
+use crate::family::kv_format::{KvFormat, KvRowShape};
+#[cfg(any(feature = "native-cuda", test))]
+use crate::family::parking::{PARK_FORMAT_VERSION, ParkProfile};
+use crate::family::parking::{ParkIdentity, ParkKey, ParkStore, ParkedPayload};
+use crate::family::step::chunk_identity::{
+    CausalChunkNamespace, RollingPrefixChain, SequenceAtom, advance_recurrent_basis, gdn_zero_basis,
+};
+#[cfg(any(feature = "native-cuda", test))]
+use crate::family::step::chunk_identity::{CausalNamespaceSpec, RopeAndLayoutSpec};
+use crate::family::step::dormant_stage::{BlockPlaneLayout, ChunkId};
+use crate::family::step::peer_tier::PeerTierConfig;
+
+#[cfg(feature = "native-cuda")]
+use crate::family::decode_step::state_layout::{KvPool, StateLayout};
+#[cfg(feature = "native-cuda")]
+use crate::family::session::PrefixIdentity;
+#[cfg(feature = "native-cuda")]
+use crate::family::step::attend::plane_scales_offset;
+#[cfg(feature = "native-cuda")]
+use crate::family::step::dormant_exec::StepPlanSpec;
+#[cfg(feature = "native-cuda")]
+use crate::family::step::state::State;
+#[cfg(feature = "native-cuda")]
+use crate::family::step_dims::KvMode;
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceStream, PinnedBuf};
+
+pub(crate) const BLOCK_TOKENS: usize = 128;
+pub(crate) const DEFAULT_ANCHOR_MAX_ENTRIES: usize = 8;
+pub(crate) const DEFAULT_GDN_ANCHOR_BUDGET_MIB: u64 = 512;
+pub(crate) const DEFAULT_PARK_BUDGET_MIB: u64 = 2048;
+pub(crate) const DEFAULT_STAGING_SLOT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STAGING_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+const DEFAULT_PEER_BPS: f64 = 20.0e9;
+const DEFAULT_HOST_RAM_BPS: f64 = 18.0e9;
+const DEFAULT_NVME_BPS: f64 = 3.0e9;
+const EWMA_ALPHA: f64 = 0.25;
+
+fn bad_request(detail: impl Into<String>) -> EngError {
+    EngError::BadRequest(format!("session_park: {}", detail.into()))
+}
+
+fn parse_bool_str(name: &str, raw: Option<&str>, default: bool) -> Result<bool, EngError> {
+    let Some(v) = raw else {
+        return Ok(default);
+    };
+    let trimmed = v.trim();
+    if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("on")
+    {
+        Ok(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Ok(false)
+    } else {
+        Err(bad_request(format!("invalid {name}={v:?}")))
+    }
+}
+
+fn parse_env_opt(name: &str) -> Result<Option<String>, EngError> {
+    match std::env::var(name) {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(bad_request(format!("{name}: {e}"))),
+    }
+}
+
+/// Host-memory sizing and guard helpers shared across CUDA backends.
+#[derive(Debug)]
+pub(crate) struct SingleEngineGuard {
+    flag: &'static AtomicBool,
+    committed: bool,
+}
+
+impl SingleEngineGuard {
+    pub(crate) fn acquire(flag: &'static AtomicBool, message: &str) -> Result<Self, EngError> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| EngError::BadRequest(message.to_owned()))?;
+        Ok(Self {
+            flag,
+            committed: false,
+        })
+    }
+
+    pub(crate) fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SingleEngineGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) const HOST_HEADROOM: usize = crate::family::mem::HOST_HEADROOM_BYTES as usize;
+
+#[cfg(feature = "native-cuda")]
+fn prefix_size_overflow() -> EngError {
+    EngError::MemoryPlan("prefix entry: a size overflows".to_owned())
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn export_bytes(
+    layout: &StateLayout,
+    positions: usize,
+) -> Result<(usize, usize), EngError> {
+    let pool = layout.delta;
+    let per_layer = pool
+        .rec_values
+        .checked_add(pool.conv_values)
+        .and_then(|values| values.checked_mul(size_of::<f32>()))
+        .and_then(|bytes| bytes.checked_mul(pool.layers))
+        .ok_or_else(prefix_size_overflow)?;
+    let mut total = per_layer;
+    let mut temporary = if pool.layers == 0 {
+        0
+    } else {
+        pool.rec_values
+            .max(pool.conv_values)
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(prefix_size_overflow)?
+    };
+    for ordinal in 0..layout.kv.layers {
+        for range in layout.kv.prefix_ranges(ordinal, positions)? {
+            total = total
+                .checked_add(range.bytes)
+                .ok_or_else(prefix_size_overflow)?;
+            temporary = temporary.max(range.bytes.min(crate::kernels::CHUNK_LIMIT));
+        }
+    }
+    Ok((total, temporary))
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn entry_bytes(layout: &StateLayout, positions: usize) -> Result<usize, EngError> {
+    Ok(export_bytes(layout, positions)?.0)
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn pageable_required<'a>(
+    states: impl Iterator<Item = (&'a StateLayout, usize)>,
+) -> Result<usize, EngError> {
+    let mut payload = 0usize;
+    let mut peak = 0;
+    for (layout, positions) in states {
+        let (bytes, temporary) = export_bytes(layout, positions)?;
+        payload = payload
+            .checked_add(bytes)
+            .ok_or_else(prefix_size_overflow)?;
+        peak = peak.max(
+            payload
+                .checked_add(temporary)
+                .ok_or_else(prefix_size_overflow)?,
+        );
+    }
+    peak.checked_add(HOST_HEADROOM)
+        .ok_or_else(prefix_size_overflow)
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn admit_pageable<'a>(
+    states: impl Iterator<Item = (&'a StateLayout, usize)>,
+) -> Result<bool, EngError> {
+    let required = pageable_required(states)?;
+    let available = match crate::family::mem::HostFacts::read(
+        "q36 pageable prefix",
+        "q36 pageable prefix",
+    ) {
+        Ok(host) => usize::try_from(host.budget()).unwrap_or(usize::MAX),
+        Err(error) => {
+            eprintln!(
+                "q36 cuda: pageable prefix host budget: probe unavailable ({}); proceeding without the check",
+                error.describe()
+            );
+            return Ok(true);
+        }
+    };
+    Ok(admit_or_log(required, available))
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn admit_or_log(required: usize, available: usize) -> bool {
+    if required > available {
+        eprintln!(
+            "q36 cuda: pageable prefix host budget: skip save (need {required} bytes, have {available} bytes); the request is unaffected"
+        );
+        return false;
+    }
+    true
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn byte_limit(
+    name: &str,
+    value: Option<&std::ffi::OsStr>,
+) -> Result<Option<usize>, EngError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let bytes = value
+        .to_str()
+        .and_then(|value| value.trim().parse().ok())
+        .ok_or_else(|| EngError::BadRequest(format!("{name} must be an unsigned byte count")))?;
+    Ok(Some(bytes))
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn default_pin_bytes(
+    checkpoint: usize,
+    available: Option<usize>,
+    max_retained: usize,
+) -> usize {
+    let full = checkpoint.saturating_mul(max_retained + 1);
+    full.min(available.unwrap_or(0) / 2)
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn planned_entries(
+    checkpoint: usize,
+    limit: usize,
+    available: Option<usize>,
+    max_retained: usize,
+) -> usize {
+    if checkpoint == 0 {
+        return 0;
+    }
+    let retained = (limit / checkpoint).saturating_sub(1).min(max_retained);
+    if retained == 0 {
+        return 0;
+    }
+    for retained in (1..=retained).rev() {
+        let required = checkpoint
+            .checked_mul(retained + 1)
+            .and_then(|bytes| bytes.checked_add(HOST_HEADROOM));
+        if required.is_some_and(|bytes| available.is_some_and(|free| free >= bytes)) {
+            return retained;
+        }
+    }
+    0
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn admission_budget(probe: &'static str, refused: &str) -> Option<usize> {
+    crate::family::mem::HostFacts::read(probe, "Qwen36")
+        .map(|admission| usize::try_from(admission.budget()).ok())
+        .inspect_err(|error| {
+            eprintln!("q36 cuda: {probe} host probe failed ({error:?}); {refused}")
+        })
+        .ok()
+        .flatten()
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn second_tiered_entry_refusal(
+    payload: usize,
+    capacity: usize,
+    extra_budget: usize,
+    available: Option<usize>,
+) -> Option<&'static str> {
+    if payload == 0 {
+        return Some("the checkpoint payload is zero");
+    }
+    let Some(key) = capacity
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(size_of::<u32>()))
+    else {
+        return Some("the full-context token key overflows");
+    };
+    let Some(entry) = payload.checked_add(key) else {
+        return Some("the entry size overflows");
+    };
+    if entry > extra_budget {
+        return Some("the extra budget is below the entry size");
+    }
+    match entry
+        .checked_mul(2)
+        .and_then(|both| both.checked_add(HOST_HEADROOM))
+    {
+        Some(required) if available.is_some_and(|free| free >= required) => None,
+        _ => Some("available host memory is below two entries plus headroom"),
+    }
+}
+
+/// Reason a pooled session was parked and its GPU resources reclaimed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParkReason {
+    IdleTurnEnd,
+    Cancelled,
+    MemoryPressure,
+    SeedIdle,
+}
+
+/// Storage tier currently holding a parked 128-token KV block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BlockTier {
+    Peer,
+    HostRam,
+    Nvme,
+}
+
+/// Semantic boundary kind of a stored GDN anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnchorKind {
+    Root,
+    TurnPreThink,
+    PostDecode,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "constructed by branch fork callers and tests")
+    )]
+    Fork,
+}
+
+/// Configuration for idle-session parking and budgeted semantic GDN anchors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionParkConfig {
+    pub(crate) session_park: bool,
+    pub(crate) semantic_anchors: bool,
+    pub(crate) max_entries: usize,
+    pub(crate) gdn_budget_bytes: u64,
+    pub(crate) park_budget_bytes: u64,
+    pub(crate) nvme_dir: Option<PathBuf>,
+    pub(crate) nvme_max_bytes: Option<u64>,
+    pub(crate) peer: Option<PeerTierConfig>,
+    pub(crate) block_tokens: usize,
+    pub(crate) staging_slot_bytes: usize,
+}
+
+impl Default for SessionParkConfig {
+    fn default() -> Self {
+        Self {
+            session_park: false,
+            semantic_anchors: false,
+            max_entries: DEFAULT_ANCHOR_MAX_ENTRIES,
+            gdn_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_MIB * 1024 * 1024,
+            park_budget_bytes: DEFAULT_PARK_BUDGET_MIB * 1024 * 1024,
+            nvme_dir: None,
+            nvme_max_bytes: None,
+            peer: None,
+            block_tokens: BLOCK_TOKENS,
+            staging_slot_bytes: DEFAULT_STAGING_SLOT_BYTES,
+        }
+    }
+}
+
+impl SessionParkConfig {
+    pub(crate) fn from_env() -> Result<Self, EngError> {
+        let park_raw = parse_env_opt("FIFI_HONEYCOMB_SESSION_PARK")?;
+        let anchors_raw = parse_env_opt("FIFI_SEMANTIC_GDN_ANCHORS")?;
+        let max_entries_raw = parse_env_opt("FIFI_GDN_ANCHOR_MAX_ENTRIES")?;
+        let gdn_mib_raw = parse_env_opt("FIFI_GDN_ANCHOR_BUDGET_MIB")?;
+        let park_mib_raw = parse_env_opt("FIFI_HONEYCOMB_PARK_BUDGET_MIB")?;
+        let nvme_dir_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
+        let nvme_max_mib_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_MAX_MIB")?;
+        let peer = PeerTierConfig::from_env()?;
+        Self::from_raw(
+            park_raw.as_deref(),
+            anchors_raw.as_deref(),
+            max_entries_raw.as_deref(),
+            gdn_mib_raw.as_deref(),
+            park_mib_raw.as_deref(),
+            nvme_dir_raw.as_deref(),
+            nvme_max_mib_raw.as_deref(),
+            peer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_raw(
+        session_park_raw: Option<&str>,
+        semantic_anchors_raw: Option<&str>,
+        max_entries_raw: Option<&str>,
+        gdn_mib_raw: Option<&str>,
+        park_mib_raw: Option<&str>,
+        nvme_dir_raw: Option<&str>,
+        nvme_max_mib_raw: Option<&str>,
+        peer: Option<PeerTierConfig>,
+    ) -> Result<Self, EngError> {
+        let session_park = parse_bool_str("FIFI_HONEYCOMB_SESSION_PARK", session_park_raw, false)?;
+        let semantic_flag =
+            parse_bool_str("FIFI_SEMANTIC_GDN_ANCHORS", semantic_anchors_raw, false)?;
+        let semantic_anchors = session_park || semantic_flag;
+
+        let max_entries = match max_entries_raw {
+            None => DEFAULT_ANCHOR_MAX_ENTRIES,
+            Some(raw) => raw.trim().parse::<usize>().map_err(|e| {
+                bad_request(format!("invalid FIFI_GDN_ANCHOR_MAX_ENTRIES={raw:?}: {e}"))
+            })?,
+        };
+        let gdn_mib = match gdn_mib_raw {
+            None => DEFAULT_GDN_ANCHOR_BUDGET_MIB,
+            Some(raw) => raw.trim().parse::<u64>().map_err(|e| {
+                bad_request(format!("invalid FIFI_GDN_ANCHOR_BUDGET_MIB={raw:?}: {e}"))
+            })?,
+        };
+        let park_mib = match park_mib_raw {
+            None => DEFAULT_PARK_BUDGET_MIB,
+            Some(raw) => raw.trim().parse::<u64>().map_err(|e| {
+                bad_request(format!(
+                    "invalid FIFI_HONEYCOMB_PARK_BUDGET_MIB={raw:?}: {e}"
+                ))
+            })?,
+        };
+        let nvme_dir = nvme_dir_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let nvme_max_bytes = match nvme_max_mib_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw) => {
+                let mib = raw.parse::<u64>().map_err(|e| {
+                    bad_request(format!("invalid FIFI_HONEYCOMB_NVME_MAX_MIB={raw:?}: {e}"))
+                })?;
+                Some(
+                    mib.checked_mul(1024 * 1024)
+                        .ok_or_else(|| bad_request("FIFI_HONEYCOMB_NVME_MAX_MIB overflows u64"))?,
+                )
+            }
+        };
+
+        let gdn_budget_bytes = gdn_mib
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| bad_request("FIFI_GDN_ANCHOR_BUDGET_MIB overflows u64"))?;
+        let park_budget_bytes = park_mib
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| bad_request("FIFI_HONEYCOMB_PARK_BUDGET_MIB overflows u64"))?;
+
+        let cfg = Self {
+            session_park,
+            semantic_anchors,
+            max_entries,
+            gdn_budget_bytes,
+            park_budget_bytes,
+            nvme_dir,
+            nvme_max_bytes,
+            peer,
+            block_tokens: BLOCK_TOKENS,
+            staging_slot_bytes: DEFAULT_STAGING_SLOT_BYTES,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub(crate) fn any_armed(&self) -> bool {
+        self.session_park || self.semantic_anchors
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), EngError> {
+        if self.block_tokens == 0 || !self.block_tokens.is_power_of_two() {
+            return Err(bad_request(format!(
+                "block_tokens ({}) must be a positive power of two",
+                self.block_tokens
+            )));
+        }
+        if self.staging_slot_bytes == 0
+            || self.staging_slot_bytes.saturating_mul(2) > MAX_STAGING_TOTAL_BYTES
+        {
+            return Err(bad_request(format!(
+                "staging_slot_bytes ({}) * 2 must be in 1..={MAX_STAGING_TOTAL_BYTES}",
+                self.staging_slot_bytes
+            )));
+        }
+        if !self.any_armed() {
+            return Ok(());
+        }
+        if self.max_entries == 0 {
+            return Err(bad_request(
+                "FIFI_GDN_ANCHOR_MAX_ENTRIES must be >= 1 when armed",
+            ));
+        }
+        if self.gdn_budget_bytes == 0 {
+            return Err(bad_request(
+                "FIFI_GDN_ANCHOR_BUDGET_MIB must be > 0 when armed",
+            ));
+        }
+        if self.park_budget_bytes == 0 {
+            return Err(bad_request(
+                "FIFI_HONEYCOMB_PARK_BUDGET_MIB must be > 0 when armed",
+            ));
+        }
+        if let Some(dir) = &self.nvme_dir {
+            crate::storage_guard::require_local(dir, "session park NVMe spill directory")?;
+        }
+        if self.nvme_max_bytes == Some(0) {
+            return Err(bad_request("FIFI_HONEYCOMB_NVME_MAX_MIB must be > 0"));
+        }
+        if let Some(peer) = &self.peer {
+            let _ = peer.budget_bytes()?;
+        }
+        Ok(())
+    }
+}
+
+/// Atomic counters and gauges for idle-session parking and semantic GDN anchors.
+#[derive(Default)]
+pub(crate) struct SessionParkTelemetry {
+    armed: AtomicBool,
+    park_idle_turn_end: AtomicU64,
+    park_cancelled: AtomicU64,
+    park_memory_pressure: AtomicU64,
+    park_seed_idle: AtomicU64,
+    parked_blocks_peer: AtomicU64,
+    parked_blocks_host_ram: AtomicU64,
+    parked_blocks_nvme: AtomicU64,
+    reclaimed_vram_bytes_total: AtomicU64,
+    reclaimed_cells_total: AtomicU64,
+    block_dedup_reused_total: AtomicU64,
+    block_writes_total: AtomicU64,
+    restore_count_peer: AtomicU64,
+    restore_count_host_ram: AtomicU64,
+    restore_count_nvme: AtomicU64,
+    restore_duration_ns_peer: AtomicU64,
+    restore_duration_ns_host_ram: AtomicU64,
+    restore_duration_ns_nvme: AtomicU64,
+    gdn_anchors_live: AtomicU64,
+    gdn_anchors_bytes: AtomicU64,
+    gdn_anchors_evicted_total: AtomicU64,
+    peak_allocated_cells: AtomicU64,
+    live_allocated_cells: AtomicU64,
+    reclaim_duration_ns_total: AtomicU64,
+    reclaim_count_total: AtomicU64,
+    alloc_deferrals_total: AtomicU64,
+    anchor_hits_root: AtomicU64,
+    anchor_hits_turn_pre_think: AtomicU64,
+    anchor_hits_post_decode: AtomicU64,
+    anchor_hits_fork: AtomicU64,
+    cell_pool: OnceLock<Arc<crate::family::cell_pool::CellPool>>,
+}
+
+impl SessionParkTelemetry {
+    pub(crate) fn attach_cell_pool(&self, pool: &Arc<crate::family::cell_pool::CellPool>) {
+        let _ = self.cell_pool.set(Arc::clone(pool));
+    }
+
+    pub(crate) fn set_armed(&self, armed: bool) {
+        self.armed.store(armed, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_park(&self, reason: ParkReason, vram_freed: u64, cells_freed: usize) {
+        let counter = match reason {
+            ParkReason::IdleTurnEnd => &self.park_idle_turn_end,
+            ParkReason::Cancelled => &self.park_cancelled,
+            ParkReason::MemoryPressure => &self.park_memory_pressure,
+            ParkReason::SeedIdle => &self.park_seed_idle,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.reclaimed_vram_bytes_total
+            .fetch_add(vram_freed, Ordering::Relaxed);
+        self.reclaimed_cells_total
+            .fetch_add(cells_freed as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_dedup_reused(&self, count: u64) {
+        if count > 0 {
+            self.block_dedup_reused_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_block_writes(&self, count: u64) {
+        if count > 0 {
+            self.block_writes_total.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_restore(&self, tier: BlockTier, duration_ns: u64) {
+        match tier {
+            BlockTier::Peer => {
+                self.restore_count_peer.fetch_add(1, Ordering::Relaxed);
+                self.restore_duration_ns_peer
+                    .fetch_add(duration_ns, Ordering::Relaxed);
+            }
+            BlockTier::HostRam => {
+                self.restore_count_host_ram.fetch_add(1, Ordering::Relaxed);
+                self.restore_duration_ns_host_ram
+                    .fetch_add(duration_ns, Ordering::Relaxed);
+            }
+            BlockTier::Nvme => {
+                self.restore_count_nvme.fetch_add(1, Ordering::Relaxed);
+                self.restore_duration_ns_nvme
+                    .fetch_add(duration_ns, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn set_tier_counts(&self, peer: u64, host_ram: u64, nvme: u64) {
+        self.parked_blocks_peer.store(peer, Ordering::Relaxed);
+        self.parked_blocks_host_ram
+            .store(host_ram, Ordering::Relaxed);
+        self.parked_blocks_nvme.store(nvme, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_anchor_gauges(&self, live: u64, bytes: u64) {
+        self.gdn_anchors_live.store(live, Ordering::Relaxed);
+        self.gdn_anchors_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn inc_anchors_evicted(&self, count: u64) {
+        if count > 0 {
+            self.gdn_anchors_evicted_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn set_allocated_cells(&self, live: usize) {
+        let live_u64 = live as u64;
+        self.live_allocated_cells.store(live_u64, Ordering::Relaxed);
+        self.peak_allocated_cells
+            .fetch_max(live_u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_reclaim_duration(&self, duration_ns: u64) {
+        self.reclaim_count_total.fetch_add(1, Ordering::Relaxed);
+        self.reclaim_duration_ns_total
+            .fetch_add(duration_ns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_alloc_deferral(&self) {
+        self.alloc_deferrals_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_anchor_hit(&self, kind: AnchorKind) {
+        let counter = match kind {
+            AnchorKind::Root => &self.anchor_hits_root,
+            AnchorKind::TurnPreThink => &self.anchor_hits_turn_pre_think,
+            AnchorKind::PostDecode => &self.anchor_hits_post_decode,
+            AnchorKind::Fork => &self.anchor_hits_fork,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> SessionParkSnapshot {
+        let r = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let live_cells = self.cell_pool.get().map_or_else(
+            || r(&self.live_allocated_cells),
+            |pool| pool.total().saturating_sub(pool.free()) as u64,
+        );
+        let peak_cells = self
+            .peak_allocated_cells
+            .fetch_max(live_cells, Ordering::Relaxed)
+            .max(live_cells);
+        SessionParkSnapshot {
+            armed: self.armed.load(Ordering::Relaxed),
+            park_idle_turn_end: r(&self.park_idle_turn_end),
+            park_cancelled: r(&self.park_cancelled),
+            park_memory_pressure: r(&self.park_memory_pressure),
+            park_seed_idle: r(&self.park_seed_idle),
+            parked_blocks_peer: r(&self.parked_blocks_peer),
+            parked_blocks_host_ram: r(&self.parked_blocks_host_ram),
+            parked_blocks_nvme: r(&self.parked_blocks_nvme),
+            reclaimed_vram_bytes_total: r(&self.reclaimed_vram_bytes_total),
+            reclaimed_cells_total: r(&self.reclaimed_cells_total),
+            block_dedup_reused_total: r(&self.block_dedup_reused_total),
+            block_writes_total: r(&self.block_writes_total),
+            restore_count_peer: r(&self.restore_count_peer),
+            restore_count_host_ram: r(&self.restore_count_host_ram),
+            restore_count_nvme: r(&self.restore_count_nvme),
+            restore_duration_ns_peer: r(&self.restore_duration_ns_peer),
+            restore_duration_ns_host_ram: r(&self.restore_duration_ns_host_ram),
+            restore_duration_ns_nvme: r(&self.restore_duration_ns_nvme),
+            gdn_anchors_live: r(&self.gdn_anchors_live),
+            gdn_anchors_bytes: r(&self.gdn_anchors_bytes),
+            gdn_anchors_evicted_total: r(&self.gdn_anchors_evicted_total),
+            peak_allocated_cells: peak_cells,
+            live_allocated_cells: live_cells,
+            reclaim_duration_ns_total: r(&self.reclaim_duration_ns_total),
+            reclaim_count_total: r(&self.reclaim_count_total),
+            alloc_deferrals_total: r(&self.alloc_deferrals_total),
+            anchor_hits_root: r(&self.anchor_hits_root),
+            anchor_hits_turn_pre_think: r(&self.anchor_hits_turn_pre_think),
+            anchor_hits_post_decode: r(&self.anchor_hits_post_decode),
+            anchor_hits_fork: r(&self.anchor_hits_fork),
+        }
+    }
+}
+
+/// Point-in-time snapshot of [`SessionParkTelemetry`] for `/metrics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SessionParkSnapshot {
+    pub(crate) armed: bool,
+    pub(crate) park_idle_turn_end: u64,
+    pub(crate) park_cancelled: u64,
+    pub(crate) park_memory_pressure: u64,
+    pub(crate) park_seed_idle: u64,
+    pub(crate) parked_blocks_peer: u64,
+    pub(crate) parked_blocks_host_ram: u64,
+    pub(crate) parked_blocks_nvme: u64,
+    pub(crate) reclaimed_vram_bytes_total: u64,
+    pub(crate) reclaimed_cells_total: u64,
+    pub(crate) block_dedup_reused_total: u64,
+    pub(crate) block_writes_total: u64,
+    pub(crate) restore_count_peer: u64,
+    pub(crate) restore_count_host_ram: u64,
+    pub(crate) restore_count_nvme: u64,
+    pub(crate) restore_duration_ns_peer: u64,
+    pub(crate) restore_duration_ns_host_ram: u64,
+    pub(crate) restore_duration_ns_nvme: u64,
+    pub(crate) gdn_anchors_live: u64,
+    pub(crate) gdn_anchors_bytes: u64,
+    pub(crate) gdn_anchors_evicted_total: u64,
+    pub(crate) peak_allocated_cells: u64,
+    pub(crate) live_allocated_cells: u64,
+    pub(crate) reclaim_duration_ns_total: u64,
+    pub(crate) reclaim_count_total: u64,
+    pub(crate) alloc_deferrals_total: u64,
+    pub(crate) anchor_hits_root: u64,
+    pub(crate) anchor_hits_turn_pre_think: u64,
+    pub(crate) anchor_hits_post_decode: u64,
+    pub(crate) anchor_hits_fork: u64,
+}
+
+impl SessionParkSnapshot {
+    pub(crate) fn any_nonzero(&self) -> bool {
+        self.park_idle_turn_end
+            | self.park_cancelled
+            | self.park_memory_pressure
+            | self.park_seed_idle
+            | self.parked_blocks_peer
+            | self.parked_blocks_host_ram
+            | self.parked_blocks_nvme
+            | self.reclaimed_vram_bytes_total
+            | self.reclaimed_cells_total
+            | self.block_dedup_reused_total
+            | self.block_writes_total
+            | self.restore_count_peer
+            | self.restore_count_host_ram
+            | self.restore_count_nvme
+            | self.gdn_anchors_live
+            | self.gdn_anchors_evicted_total
+            | self.peak_allocated_cells
+            | self.live_allocated_cells
+            | self.reclaim_count_total
+            | self.alloc_deferrals_total
+            | self.anchor_hits_root
+            | self.anchor_hits_turn_pre_think
+            | self.anchor_hits_post_decode
+            | self.anchor_hits_fork
+            != 0
+    }
+}
+
+/// Compact per-request report carried in `JobUsage` / `reqlog` when parking or semantic anchors
+/// are active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SessionParkReport {
+    pub(crate) gdn_anchors_live: u64,
+    pub(crate) gdn_anchors_bytes: u64,
+    pub(crate) gdn_anchors_evicted_total: u64,
+    pub(crate) block_dedup_reused_total: u64,
+    pub(crate) block_writes_total: u64,
+    pub(crate) reclaimed_vram_bytes_total: u64,
+    pub(crate) reclaimed_cells_total: u64,
+    pub(crate) restore_count_peer: u64,
+    pub(crate) restore_count_host_ram: u64,
+    pub(crate) restore_count_nvme: u64,
+    pub(crate) peak_allocated_cells: u64,
+    pub(crate) alloc_deferrals_total: u64,
+}
+
+impl From<SessionParkSnapshot> for SessionParkReport {
+    fn from(s: SessionParkSnapshot) -> Self {
+        Self {
+            gdn_anchors_live: s.gdn_anchors_live,
+            gdn_anchors_bytes: s.gdn_anchors_bytes,
+            gdn_anchors_evicted_total: s.gdn_anchors_evicted_total,
+            block_dedup_reused_total: s.block_dedup_reused_total,
+            block_writes_total: s.block_writes_total,
+            reclaimed_vram_bytes_total: s.reclaimed_vram_bytes_total,
+            reclaimed_cells_total: s.reclaimed_cells_total,
+            restore_count_peer: s.restore_count_peer,
+            restore_count_host_ram: s.restore_count_host_ram,
+            restore_count_nvme: s.restore_count_nvme,
+            peak_allocated_cells: s.peak_allocated_cells,
+            alloc_deferrals_total: s.alloc_deferrals_total,
+        }
+    }
+}
+
+/// Rolling observed EWMA throughput per tier for restore latency hint estimation.
+#[derive(Clone, Debug)]
+pub(crate) struct TierThroughputEstimator {
+    peer_bps: f64,
+    host_ram_bps: f64,
+    nvme_bps: f64,
+}
+
+impl Default for TierThroughputEstimator {
+    fn default() -> Self {
+        Self {
+            peer_bps: DEFAULT_PEER_BPS,
+            host_ram_bps: DEFAULT_HOST_RAM_BPS,
+            nvme_bps: DEFAULT_NVME_BPS,
+        }
+    }
+}
+
+impl TierThroughputEstimator {
+    pub(crate) fn record(&mut self, tier: BlockTier, bytes: u64, duration_ns: u64) {
+        if bytes == 0 || duration_ns == 0 {
+            return;
+        }
+        let sample_bps = (bytes as f64) / ((duration_ns as f64) / 1.0e9);
+        if !sample_bps.is_finite() || sample_bps <= 0.0 {
+            return;
+        }
+        let slot = match tier {
+            BlockTier::Peer => &mut self.peer_bps,
+            BlockTier::HostRam => &mut self.host_ram_bps,
+            BlockTier::Nvme => &mut self.nvme_bps,
+        };
+        *slot = (1.0 - EWMA_ALPHA) * (*slot) + EWMA_ALPHA * sample_bps;
+    }
+
+    pub(crate) fn rate_bps(&self, tier: BlockTier) -> f64 {
+        match tier {
+            BlockTier::Peer => self.peer_bps,
+            BlockTier::HostRam => self.host_ram_bps,
+            BlockTier::Nvme => self.nvme_bps,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SpillSlotMeta {
+    slot_idx: usize,
+    len: usize,
+    digest: [u8; 32],
+}
+
+#[cfg(unix)]
+static PARK_SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+fn write_exact_at(file: &File, mut offset: u64, mut bytes: &[u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        let n = file.write_at(bytes, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "zero-byte write_at to session park NVMe spill file",
+            ));
+        }
+        offset += n as u64;
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, mut offset: u64, mut bytes: &mut [u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        let n = file.read_at(bytes, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading session park NVMe spill file",
+            ));
+        }
+        offset += n as u64;
+        bytes = &mut bytes[n..];
+    }
+    Ok(())
+}
+
+/// Bounded reusable freelist NVMe spill file for cold 128-token KV blocks with SHA-256 verification.
+pub(crate) struct FreelistSpillStore {
+    #[cfg(unix)]
+    file: File,
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(not(unix))]
+    mem_slots: Vec<Vec<u8>>,
+    slot_stride_bytes: usize,
+    max_slots: Option<usize>,
+    free_slots: Vec<usize>,
+    high_water_slots: usize,
+    slots: HashMap<ChunkId, SpillSlotMeta>,
+    lru: VecDeque<ChunkId>,
+    #[cfg(test)]
+    inject_write_failure: bool,
+}
+
+impl FreelistSpillStore {
+    pub(crate) fn open(
+        dir: &Path,
+        slot_stride_bytes: usize,
+        max_bytes: Option<u64>,
+    ) -> Result<Self, EngError> {
+        if slot_stride_bytes == 0 {
+            return Err(bad_request("NVMe spill slot_stride_bytes must be nonzero"));
+        }
+        let max_slots = match max_bytes {
+            None => None,
+            Some(0) => return Err(bad_request("NVMe spill max_bytes must be nonzero")),
+            Some(b) => {
+                let stride_u64 = slot_stride_bytes as u64;
+                if b < stride_u64 {
+                    return Err(EngError::MemoryPlan(format!(
+                        "session_park: NVMe max_bytes ({b}) is below one block stride ({slot_stride_bytes} B)"
+                    )));
+                }
+                Some(usize::try_from(b / stride_u64).unwrap_or(usize::MAX))
+            }
+        };
+        #[cfg(unix)]
+        let (file, path) = {
+            crate::storage_guard::require_local(dir, "session park NVMe spill directory")?;
+            std::fs::create_dir_all(dir).map_err(|e| {
+                EngError::Checkpoint(format!(
+                    "session_park: failed to create NVMe spill dir {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            crate::storage_guard::require_local(dir, "session park NVMe spill directory")?;
+            let seq = PARK_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let path = dir.join(format!("fifi-session-park-{pid}-{seq}.slab"));
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| {
+                    EngError::Checkpoint(format!(
+                        "session_park: failed to open NVMe spill file {}: {e}",
+                        path.display()
+                    ))
+                })?;
+            (file, path)
+        };
+        #[cfg(not(unix))]
+        let _ = dir;
+        Ok(Self {
+            #[cfg(unix)]
+            file,
+            #[cfg(unix)]
+            path,
+            #[cfg(not(unix))]
+            mem_slots: Vec::new(),
+            slot_stride_bytes,
+            max_slots,
+            free_slots: Vec::new(),
+            high_water_slots: 0,
+            slots: HashMap::new(),
+            lru: VecDeque::new(),
+            #[cfg(test)]
+            inject_write_failure: false,
+        })
+    }
+
+    pub(crate) fn contains(&self, chunk_id: &ChunkId) -> bool {
+        self.slots.contains_key(chunk_id)
+    }
+
+    pub(crate) fn touch(&mut self, chunk_id: &ChunkId) -> bool {
+        if !self.slots.contains_key(chunk_id) {
+            return false;
+        }
+        if let Some(pos) = self.lru.iter().position(|id| id == chunk_id) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(*chunk_id);
+        true
+    }
+
+    fn alloc_slot(&mut self) -> Result<(usize, bool), EngError> {
+        if let Some(slot_idx) = self.free_slots.pop() {
+            return Ok((slot_idx, true));
+        }
+        if let Some(max) = self.max_slots
+            && self.high_water_slots >= max
+        {
+            return Err(EngError::MemoryPlan(format!(
+                "session_park: NVMe spill capacity reached ({max} slots)"
+            )));
+        }
+        let slot_idx = self.high_water_slots;
+        self.high_water_slots += 1;
+        Ok((slot_idx, false))
+    }
+
+    fn release_slot_alloc(&mut self, slot_idx: usize, from_free: bool) {
+        if from_free {
+            self.free_slots.push(slot_idx);
+        } else if self.high_water_slots == slot_idx + 1 {
+            self.high_water_slots -= 1;
+        } else {
+            self.free_slots.push(slot_idx);
+        }
+    }
+
+    fn compact_if_empty(&mut self) {
+        if self.slots.is_empty() {
+            self.high_water_slots = 0;
+            self.free_slots.clear();
+            #[cfg(unix)]
+            let _ = self.file.set_len(0);
+            #[cfg(not(unix))]
+            self.mem_slots.clear();
+        }
+    }
+
+    pub(crate) fn write_block(
+        &mut self,
+        chunk_id: ChunkId,
+        bytes: &[u8],
+        digest: [u8; 32],
+    ) -> Result<(), EngError> {
+        if bytes.len() > self.slot_stride_bytes {
+            return Err(bad_request(format!(
+                "NVMe spill block ({} B) exceeds slot_stride_bytes ({})",
+                bytes.len(),
+                self.slot_stride_bytes
+            )));
+        }
+        if let Some(existing) = self.slots.get(&chunk_id)
+            && existing.len == bytes.len()
+            && existing.digest == digest
+        {
+            self.touch(&chunk_id);
+            return Ok(());
+        }
+        let (slot_idx, from_free) = self.alloc_slot()?;
+        #[cfg(test)]
+        if self.inject_write_failure {
+            self.release_slot_alloc(slot_idx, from_free);
+            return Err(EngError::Checkpoint(
+                "session_park: injected NVMe spill write failure".to_owned(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let offset = (slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
+            if let Err(e) = write_exact_at(&self.file, offset, bytes) {
+                self.release_slot_alloc(slot_idx, from_free);
+                return Err(EngError::Checkpoint(format!(
+                    "session_park: NVMe spill write failed: {e}"
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if slot_idx >= self.mem_slots.len() {
+                self.mem_slots
+                    .resize_with(slot_idx + 1, || vec![0u8; self.slot_stride_bytes]);
+            }
+            self.mem_slots[slot_idx][..bytes.len()].copy_from_slice(bytes);
+        }
+        if let Some(old) = self.slots.insert(
+            chunk_id,
+            SpillSlotMeta {
+                slot_idx,
+                len: bytes.len(),
+                digest,
+            },
+        ) {
+            self.free_slots.push(old.slot_idx);
+        }
+        self.touch(&chunk_id);
+        Ok(())
+    }
+
+    pub(crate) fn read_verified(
+        &mut self,
+        chunk_id: &ChunkId,
+    ) -> Result<Option<Vec<u8>>, EngError> {
+        let Some(meta) = self.slots.get(chunk_id).copied() else {
+            return Ok(None);
+        };
+        let mut buf = vec![0u8; meta.len];
+        #[cfg(unix)]
+        {
+            let offset = (meta.slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
+            read_exact_at(&self.file, offset, &mut buf).map_err(|e| {
+                EngError::Checkpoint(format!("session_park: NVMe spill read failed: {e}"))
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            buf.copy_from_slice(&self.mem_slots[meta.slot_idx][..meta.len]);
+        }
+        let actual: [u8; 32] = Sha256::digest(&buf).into();
+        if actual != meta.digest {
+            self.remove(chunk_id);
+            return Err(EngError::Checkpoint(
+                "session_park: NVMe spill block failed sha256 verification".to_owned(),
+            ));
+        }
+        self.touch(chunk_id);
+        Ok(Some(buf))
+    }
+
+    pub(crate) fn remove(&mut self, chunk_id: &ChunkId) -> bool {
+        let Some(meta) = self.slots.remove(chunk_id) else {
+            return false;
+        };
+        if let Some(pos) = self.lru.iter().position(|id| id == chunk_id) {
+            self.lru.remove(pos);
+        }
+        self.free_slots.push(meta.slot_idx);
+        self.compact_if_empty();
+        true
+    }
+
+    pub(crate) fn pop_lru_unpinned(
+        &mut self,
+        is_pinned: impl Fn(&ChunkId) -> bool,
+    ) -> Option<ChunkId> {
+        let pos = self.lru.iter().position(|id| !is_pinned(id))?;
+        let victim = self.lru.remove(pos)?;
+        if let Some(meta) = self.slots.remove(&victim) {
+            self.free_slots.push(meta.slot_idx);
+            self.compact_if_empty();
+        }
+        Some(victim)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_slot_for_test(&mut self, chunk_id: &ChunkId) -> bool {
+        let Some(&meta) = self.slots.get(chunk_id) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            let offset = (meta.slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
+            let mut byte = [0u8; 1];
+            if read_exact_at(&self.file, offset, &mut byte).is_err() {
+                return false;
+            }
+            byte[0] ^= 0xFF;
+            write_exact_at(&self.file, offset, &byte).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            self.mem_slots[meta.slot_idx][0] ^= 0xFF;
+            true
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_inject_write_failure(&mut self, fail: bool) {
+        self.inject_write_failure = fail;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FreelistSpillStore {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Exact byte-for-byte GDN recurrent and convolution state snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GdnSnapshot {
+    /// Raw little-endian f32 buffers (for `LoopStep`: `[ring, record]`; for `ResidentState`:
+    /// `[layer0_rec, layer0_conv, ...]`).
+    pub(crate) buffers: Vec<Vec<u8>>,
+}
+
+impl GdnSnapshot {
+    pub(crate) fn byte_len(&self) -> u64 {
+        self.buffers.iter().map(|b| b.len() as u64).sum()
+    }
+}
+
+/// Anchored prefix checkpoint holding references to deduplicated 128-token KV blocks, tail KV
+/// rows (`< 128`), and exact byte-for-byte GDN recurrent/conv state.
+#[derive(Clone, Debug)]
+pub(crate) struct SemanticGdnAnchor {
+    pub(crate) key: Arc<[u32]>,
+    pub(crate) kind: AnchorKind,
+    pub(crate) full_blocks: usize,
+    pub(crate) block_chunks: Vec<ChunkId>,
+    pub(crate) tail_rows: usize,
+    pub(crate) tail_kv: Vec<Vec<u8>>,
+    pub(crate) gdn: GdnSnapshot,
+    pub(crate) last_used_seq: u64,
+}
+
+impl SemanticGdnAnchor {
+    pub(crate) fn gdn_plus_tail_bytes(&self) -> u64 {
+        let tail_bytes: u64 = self.tail_kv.iter().map(|v| v.len() as u64).sum();
+        self.gdn.byte_len().saturating_add(tail_bytes)
+    }
+}
+
+/// Fallible zeroed host allocation helper shared by state export and session parking.
+pub(crate) fn host_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|error| {
+        EngError::MemoryPlan(format!("session_park: {len} host bytes: {error}"))
+    })?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+pub(crate) fn f32_from_le(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+pub(crate) fn f32_to_le(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn chunk_id_to_tokens(id: &ChunkId) -> Vec<u32> {
+    id.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect()
+}
+
+fn tokens_to_chunk_id(tokens: &[u32]) -> Option<ChunkId> {
+    if tokens.len() != 8 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (dst, &w) in out.as_chunks_mut::<4>().0.iter_mut().zip(tokens) {
+        dst.copy_from_slice(&w.to_le_bytes());
+    }
+    Some(out)
+}
+
+fn compute_block_chunks(
+    namespace: CausalChunkNamespace,
+    block_tokens: usize,
+    attend_slots: usize,
+    delta_slots: usize,
+    committed_tokens: &[u32],
+) -> Result<Vec<ChunkId>, EngError> {
+    let full_blocks = committed_tokens.len() / block_tokens;
+    if full_blocks == 0 || attend_slots == 0 {
+        return Ok(Vec::new());
+    }
+    let prefix_len = full_blocks * block_tokens;
+    let atoms: Vec<SequenceAtom> = committed_tokens[..prefix_len]
+        .iter()
+        .copied()
+        .map(SequenceAtom::TokenId)
+        .collect();
+    let mut chain = RollingPrefixChain::new(namespace, block_tokens)?;
+    chain.write_atoms_at(0, &atoms, |_, prev| match prev {
+        None => gdn_zero_basis(),
+        Some(entry) => {
+            advance_recurrent_basis(entry.recurrent_basis, entry.rolling_digest, delta_slots)
+        }
+    })?;
+    let mut out = Vec::with_capacity(full_blocks * attend_slots);
+    for b in 0..full_blocks {
+        let entry = chain
+            .block(b)
+            .ok_or_else(|| bad_request(format!("missing rolling prefix block {b}")))?;
+        for layer_slot in 0..attend_slots {
+            out.push(entry.chunk_id(layer_slot));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) struct PingPongStaging {
+    slots: [PinnedBuf; 2],
+    events: [DeviceEvent; 2],
+    slot_bytes: usize,
+    next: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+impl PingPongStaging {
+    pub(crate) fn new(ctx: &CudaContext, slot_bytes: usize) -> Result<Self, EngError> {
+        let slot_bytes = slot_bytes.max(1);
+        if slot_bytes.saturating_mul(2) > MAX_STAGING_TOTAL_BYTES {
+            return Err(bad_request("ping-pong staging exceeds 4 MiB cap"));
+        }
+        Ok(Self {
+            slots: [ctx.pinned_buf(slot_bytes)?, ctx.pinned_buf(slot_bytes)?],
+            events: [ctx.host_sync_event()?, ctx.host_sync_event()?],
+            slot_bytes,
+            next: 0,
+        })
+    }
+
+    fn drain_all(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
+        for i in 0..2 {
+            if self.slots[i].pending_stream().is_some() {
+                self.slots[i].synchronize(stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads `bytes` starting at `offset` from `buf` into a newly allocated host `Vec<u8>` via
+    /// the bounded `<= 4 MiB` ping-pong pinned staging pair. Returns `Ok(None)` if `cancel` fires.
+    pub(crate) fn read_device_chunked(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        buf: &DeviceBuffer,
+        offset: usize,
+        bytes: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<u8>>, EngError> {
+        if bytes == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut out = host_zeroed(bytes)?;
+        if !self.read_into_chunked(ctx, stream, buf, offset, &mut out, cancel)? {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
+    pub(crate) fn read_into_chunked(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        buf: &DeviceBuffer,
+        offset: usize,
+        dst: &mut [u8],
+        cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        if dst.is_empty() {
+            return Ok(true);
+        }
+        let total = dst.len();
+        let mut cursor = 0usize;
+        let mut pending: [Option<(usize, usize)>; 2] = [None, None];
+        while cursor < total || pending[0].is_some() || pending[1].is_some() {
+            let slot_idx = self.next;
+            self.next = 1 - self.next;
+            if let Some((dst_off, len)) = pending[slot_idx].take() {
+                self.slots[slot_idx].wait(&self.events[slot_idx])?;
+                self.slots[slot_idx].read(0, &mut dst[dst_off..dst_off + len])?;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                let _ = self.drain_all(stream);
+                return Ok(false);
+            }
+            if cursor < total {
+                let chunk_len = self.slot_bytes.min(total - cursor);
+                let range = buf.range(offset + cursor, chunk_len)?;
+                if let Err(e) = ctx.copy_to_pinned(stream, range, &mut self.slots[slot_idx], 0) {
+                    let _ = self.drain_all(stream);
+                    return Err(e);
+                }
+                if let Err(e) = stream.record(&self.events[slot_idx]) {
+                    let _ = self.drain_all(stream);
+                    return Err(e);
+                }
+                pending[slot_idx] = Some((cursor, chunk_len));
+                cursor += chunk_len;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Writes `src` into `buf` at `offset` via the bounded `<= 4 MiB` ping-pong pinned staging pair.
+    pub(crate) fn write_device_chunked(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        buf: &DeviceBuffer,
+        offset: usize,
+        src: &[u8],
+    ) -> Result<(), EngError> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let mut cursor = 0usize;
+        while cursor < src.len() {
+            let slot_idx = self.next;
+            self.next = 1 - self.next;
+            if self.slots[slot_idx].pending_stream().is_some() {
+                self.slots[slot_idx].wait(&self.events[slot_idx])?;
+            }
+            let chunk_len = self.slot_bytes.min(src.len() - cursor);
+            self.slots[slot_idx].write(0, &src[cursor..cursor + chunk_len])?;
+            let range = buf.range(offset + cursor, chunk_len)?;
+            if let Err(e) = ctx.copy_from_pinned(stream, &mut self.slots[slot_idx], 0, range) {
+                let _ = self.drain_all(stream);
+                return Err(e);
+            }
+            if let Err(e) = stream.record(&self.events[slot_idx]) {
+                let _ = self.drain_all(stream);
+                return Err(e);
+            }
+            cursor += chunk_len;
+        }
+        self.drain_all(stream)?;
+        Ok(())
+    }
+}
+
+struct SaveTransaction {
+    ram_snap: crate::family::parking::ParkStoreSnapshot,
+    prev_block_tier: HashMap<ChunkId, BlockTier>,
+    prev_digests: HashMap<ChunkId, [u8; 32]>,
+    prev_refcount: HashMap<ChunkId, usize>,
+    spilled_to_nvme: Vec<ChunkId>,
+    nvme_evicted: Vec<ChunkId>,
+    temp_pinned: Vec<ChunkId>,
+}
+
+/// Session-pool-independent block-deduplicated KV and semantic GDN anchor store.
+pub(crate) struct SessionParkStore {
+    config: SessionParkConfig,
+    instance_id: u64,
+    namespace: CausalChunkNamespace,
+    park_identity: ParkIdentity,
+    attend_slots: usize,
+    delta_slots: usize,
+    heads_kv: usize,
+    head_dim: usize,
+    q8_kv: bool,
+    full_block_bytes: usize,
+    ram: ParkStore,
+    block_tier: HashMap<ChunkId, BlockTier>,
+    chunk_digests: HashMap<ChunkId, [u8; 32]>,
+    chunk_refcount: HashMap<ChunkId, usize>,
+    nvme: Option<FreelistSpillStore>,
+    #[cfg(feature = "native-cuda")]
+    staging: Option<PingPongStaging>,
+    anchors: Vec<SemanticGdnAnchor>,
+    anchor_seq: u64,
+    throughput: TierThroughputEstimator,
+    telemetry: Arc<SessionParkTelemetry>,
+}
+
+static NEXT_STORE_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) type LoadedBlock = (BlockTier, Vec<u8>, u64);
+pub(crate) type AnchorRestorePlan = (usize, SemanticGdnAnchor, Vec<LoadedBlock>);
+
+impl SessionParkStore {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_host(
+        config: SessionParkConfig,
+        namespace: CausalChunkNamespace,
+        park_identity: ParkIdentity,
+        attend_slots: usize,
+        delta_slots: usize,
+        heads_kv: usize,
+        head_dim: usize,
+        q8_kv: bool,
+    ) -> Result<Self, EngError> {
+        config.validate()?;
+        let full_block_bytes =
+            Self::compute_block_bytes(config.block_tokens, heads_kv, head_dim, q8_kv)?;
+        let nvme = match &config.nvme_dir {
+            Some(dir) if config.any_armed() => Some(FreelistSpillStore::open(
+                dir,
+                full_block_bytes.max(1),
+                config.nvme_max_bytes,
+            )?),
+            _ => None,
+        };
+        let telemetry = Arc::new(SessionParkTelemetry::default());
+        telemetry.set_armed(config.any_armed());
+        let ram_budget = if config.any_armed() {
+            config.park_budget_bytes
+        } else {
+            0
+        };
+        Ok(Self {
+            config,
+            instance_id: NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            namespace,
+            park_identity,
+            attend_slots,
+            delta_slots,
+            heads_kv,
+            head_dim,
+            q8_kv,
+            full_block_bytes,
+            ram: ParkStore::new(ram_budget),
+            block_tier: HashMap::new(),
+            chunk_digests: HashMap::new(),
+            chunk_refcount: HashMap::new(),
+            nvme,
+            #[cfg(feature = "native-cuda")]
+            staging: None,
+            anchors: Vec::new(),
+            anchor_seq: 0,
+            throughput: TierThroughputEstimator::default(),
+            telemetry,
+        })
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_cuda(
+        ctx: &CudaContext,
+        config: SessionParkConfig,
+        namespace: CausalChunkNamespace,
+        park_identity: ParkIdentity,
+        attend_slots: usize,
+        delta_slots: usize,
+        heads_kv: usize,
+        head_dim: usize,
+        q8_kv: bool,
+    ) -> Result<Self, EngError> {
+        let mut store = Self::new_host(
+            config,
+            namespace,
+            park_identity,
+            attend_slots,
+            delta_slots,
+            heads_kv,
+            head_dim,
+            q8_kv,
+        )?;
+        if store.config.any_armed() {
+            store.staging = Some(PingPongStaging::new(ctx, store.config.staging_slot_bytes)?);
+        }
+        Ok(store)
+    }
+
+    fn compute_block_bytes(
+        block_tokens: usize,
+        heads_kv: usize,
+        head_dim: usize,
+        q8_kv: bool,
+    ) -> Result<usize, EngError> {
+        if heads_kv == 0 || head_dim == 0 {
+            return Ok(0);
+        }
+        if q8_kv {
+            let fmt = KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            };
+            let shape = KvRowShape {
+                heads_kv: heads_kv as u64,
+                head_dim: head_dim as u64,
+            };
+            let layout = BlockPlaneLayout::symmetric(fmt, shape, block_tokens, block_tokens)?;
+            layout.block_payload_bytes(block_tokens)
+        } else {
+            block_tokens
+                .checked_mul(heads_kv)
+                .and_then(|n| n.checked_mul(head_dim))
+                .and_then(|n| n.checked_mul(4)) // K(f16) + V(f16)
+                .ok_or_else(|| bad_request("F16 block byte size overflows usize"))
+        }
+    }
+
+    pub(crate) fn session_parking_armed(&self) -> bool {
+        self.config.session_park
+    }
+
+    pub(crate) fn semantic_anchors_armed(&self) -> bool {
+        self.config.semantic_anchors
+    }
+
+    pub(crate) fn telemetry_arc(&self) -> &Arc<SessionParkTelemetry> {
+        &self.telemetry
+    }
+
+    pub(crate) fn set_identity(&mut self, namespace: CausalChunkNamespace, identity: ParkIdentity) {
+        self.namespace = namespace;
+        self.park_identity = identity;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn anchors(&self) -> &[SemanticGdnAnchor] {
+        &self.anchors
+    }
+
+    pub(crate) fn total_gdn_bytes(&self) -> u64 {
+        self.anchors
+            .iter()
+            .map(SemanticGdnAnchor::gdn_plus_tail_bytes)
+            .sum()
+    }
+
+    pub(crate) fn has_block(&self, chunk_id: &ChunkId) -> bool {
+        self.block_tier.contains_key(chunk_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_tier(&self, chunk_id: &ChunkId) -> Option<BlockTier> {
+        self.block_tier.get(chunk_id).copied()
+    }
+
+    pub(crate) fn longest_match_len(&self, prompt: &[u32], limit: usize) -> usize {
+        if !self.config.semantic_anchors || prompt.len() < 2 {
+            return 0;
+        }
+        let max_len = limit.min(prompt.len() - 1);
+        self.anchors
+            .iter()
+            .filter(|a| a.key.len() <= max_len && prompt.starts_with(&a.key))
+            .map(|a| a.key.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nvme_mut(&mut self) -> Option<&mut FreelistSpillStore> {
+        self.nvme.as_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ram_used_bytes(&self) -> u64 {
+        self.ram.used_bytes()
+    }
+
+    fn park_key_for(&self, chunk_id: &ChunkId) -> ParkKey {
+        ParkKey {
+            identity: self.park_identity.clone(),
+            tokens: chunk_id_to_tokens(chunk_id),
+        }
+    }
+
+    fn is_chunk_pinned(&self, chunk_id: &ChunkId) -> bool {
+        self.chunk_refcount.get(chunk_id).copied().unwrap_or(0) > 0
+    }
+
+    fn sync_tier_gauges(&self) {
+        let (mut peer, mut ram, mut nvme) = (0u64, 0u64, 0u64);
+        for &tier in self.block_tier.values() {
+            match tier {
+                BlockTier::Peer => peer += 1,
+                BlockTier::HostRam => ram += 1,
+                BlockTier::Nvme => nvme += 1,
+            }
+        }
+        self.telemetry.set_tier_counts(peer, ram, nvme);
+        self.telemetry
+            .set_anchor_gauges(self.anchors.len() as u64, self.total_gdn_bytes());
+    }
+
+    fn touch_block(&mut self, chunk_id: &ChunkId) {
+        let Some(tier) = self.block_tier.get(chunk_id).copied() else {
+            return;
+        };
+        match tier {
+            BlockTier::Peer => {}
+            BlockTier::HostRam => {
+                let key = self.park_key_for(chunk_id);
+                let _ = self.ram.restore(&key.tokens, &key.identity);
+            }
+            BlockTier::Nvme => {
+                if let Some(nvme) = &mut self.nvme {
+                    nvme.touch(chunk_id);
+                }
+            }
+        }
+    }
+
+    fn begin_tx(&self) -> SaveTransaction {
+        SaveTransaction {
+            ram_snap: self.ram.snapshot(),
+            prev_block_tier: self.block_tier.clone(),
+            prev_digests: self.chunk_digests.clone(),
+            prev_refcount: self.chunk_refcount.clone(),
+            spilled_to_nvme: Vec::new(),
+            nvme_evicted: Vec::new(),
+            temp_pinned: Vec::new(),
+        }
+    }
+
+    fn temp_pin(&mut self, tx: &mut SaveTransaction, chunk_id: ChunkId) {
+        tx.temp_pinned.push(chunk_id);
+        self.pin_anchor_chunks(&[chunk_id]);
+    }
+
+    fn pin_anchor_chunks(&mut self, block_chunks: &[ChunkId]) {
+        let has_nvme = self.nvme.is_some();
+        for &cid in block_chunks {
+            *self.chunk_refcount.entry(cid).or_insert(0) += 1;
+            let key = self.park_key_for(&cid);
+            self.ram.set_clean_shadow(&key, false);
+            if !has_nvme {
+                self.ram.set_pinned(&key, true);
+            }
+        }
+    }
+
+    fn release_anchor_chunks(&mut self, block_chunks: &[ChunkId]) {
+        let has_nvme = self.nvme.is_some();
+        for &cid in block_chunks {
+            let next = if let Some(count) = self.chunk_refcount.get_mut(&cid) {
+                *count = count.saturating_sub(1);
+                Some(*count)
+            } else {
+                None
+            };
+            if let Some(count) = next {
+                let key = self.park_key_for(&cid);
+                if count == 0 {
+                    self.chunk_refcount.remove(&cid);
+                    self.ram.set_pinned(&key, false);
+                    self.ram.set_clean_shadow(&key, true);
+                } else if has_nvme {
+                    self.ram.set_pinned(&key, false);
+                }
+            }
+        }
+    }
+
+    fn insert_ram_block_transactional(
+        &mut self,
+        chunk_id: ChunkId,
+        bytes: Vec<u8>,
+        spilled_out: &mut Vec<ChunkId>,
+        dropped_out: &mut Vec<ChunkId>,
+    ) -> Result<(), EngError> {
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let key = self.park_key_for(&chunk_id);
+        let payload = ParkedPayload {
+            state: Vec::new(),
+            kv_rows: bytes,
+        };
+        let charge = key.byte_len() + payload.byte_len();
+        if charge > self.ram.budget_bytes() {
+            return Err(EngError::MemoryPlan(format!(
+                "session_park: single KV block ({charge} B) exceeds park budget ({} B)",
+                self.ram.budget_bytes()
+            )));
+        }
+        let ram_snap = self.ram.snapshot();
+        let clean_shadow = !self.is_chunk_pinned(&chunk_id);
+        let evicted = match self
+            .ram
+            .park_with_evictions_shadow(key.clone(), payload, clean_shadow)
+        {
+            Ok(ev) => ev,
+            Err(_) => {
+                self.ram.restore_snapshot(ram_snap);
+                return Err(EngError::MemoryPlan(
+                    "session_park: Host RAM park store full of pinned blocks".to_owned(),
+                ));
+            }
+        };
+        if self.nvme.is_none() && self.is_chunk_pinned(&chunk_id) {
+            self.ram.set_pinned(&key, true);
+        }
+
+        let mut spilled_to_nvme = Vec::new();
+        let mut nvme_dropped = Vec::new();
+        let mut ram_dropped = Vec::new();
+        for (ev_key, ev_payload, _was_clean) in evicted {
+            let Some(ev_cid) = tokens_to_chunk_id(&ev_key.tokens) else {
+                continue;
+            };
+            let ev_pinned = self.is_chunk_pinned(&ev_cid);
+            if let Some(nvme) = &mut self.nvme {
+                let ev_digest = self
+                    .chunk_digests
+                    .get(&ev_cid)
+                    .copied()
+                    .unwrap_or_else(|| Sha256::digest(&ev_payload.kv_rows).into());
+                let res = nvme.write_block(ev_cid, &ev_payload.kv_rows, ev_digest);
+                let res = match res {
+                    Err(EngError::MemoryPlan(_)) => {
+                        let refcounts = &self.chunk_refcount;
+                        while let Some(dropped_nvme) =
+                            nvme.pop_lru_unpinned(|id| refcounts.get(id).copied().unwrap_or(0) > 0)
+                        {
+                            nvme_dropped.push(dropped_nvme);
+                            if nvme
+                                .write_block(ev_cid, &ev_payload.kv_rows, ev_digest)
+                                .is_ok()
+                            {
+                                break;
+                            }
+                        }
+                        if nvme.contains(&ev_cid) {
+                            Ok(())
+                        } else {
+                            Err(EngError::MemoryPlan(
+                                "session_park: NVMe spill full of pinned blocks".to_owned(),
+                            ))
+                        }
+                    }
+                    other => other,
+                };
+                if let Err(err) = res {
+                    if ev_pinned {
+                        for rolled in spilled_to_nvme {
+                            nvme.remove(&rolled);
+                        }
+                        self.ram.restore_snapshot(ram_snap);
+                        for dropped in &nvme_dropped {
+                            self.block_tier.remove(dropped);
+                            self.chunk_digests.remove(dropped);
+                        }
+                        dropped_out.extend(nvme_dropped);
+                        return Err(err);
+                    } else {
+                        ram_dropped.push(ev_cid);
+                    }
+                } else {
+                    spilled_to_nvme.push(ev_cid);
+                }
+            } else {
+                if ev_pinned {
+                    self.ram.restore_snapshot(ram_snap);
+                    return Err(EngError::MemoryPlan(
+                        "session_park: cannot evict pinned block without NVMe spill".to_owned(),
+                    ));
+                }
+                ram_dropped.push(ev_cid);
+            }
+        }
+        for ev_cid in &spilled_to_nvme {
+            self.block_tier.insert(*ev_cid, BlockTier::Nvme);
+        }
+        for dropped in nvme_dropped.iter().chain(ram_dropped.iter()) {
+            self.block_tier.remove(dropped);
+            self.chunk_digests.remove(dropped);
+        }
+        spilled_out.extend(spilled_to_nvme);
+        dropped_out.extend(nvme_dropped);
+        self.chunk_digests.insert(chunk_id, digest);
+        self.block_tier.insert(chunk_id, BlockTier::HostRam);
+        Ok(())
+    }
+
+    fn evict_anchor_at(&mut self, index: usize) {
+        let evicted = self.anchors.remove(index);
+        self.telemetry.inc_anchors_evicted(1);
+        self.release_anchor_chunks(&evicted.block_chunks);
+    }
+
+    fn pick_anchor_victim(&self, new_kind: AnchorKind) -> Option<usize> {
+        let oldest_of = |pred: &dyn Fn(&SemanticGdnAnchor) -> bool| -> Option<usize> {
+            self.anchors
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| pred(a))
+                .min_by_key(|(_, a)| a.last_used_seq)
+                .map(|(i, _)| i)
+        };
+        let _ = new_kind;
+        oldest_of(&|a| a.kind == AnchorKind::PostDecode)
+            .or_else(|| {
+                oldest_of(&|a| matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::Fork))
+            })
+            .or_else(|| oldest_of(&|a| a.kind == AnchorKind::Root))
+    }
+
+    fn commit_anchor(&mut self, mut anchor: SemanticGdnAnchor) -> Result<bool, EngError> {
+        let new_bytes = anchor.gdn_plus_tail_bytes();
+        if new_bytes > self.config.gdn_budget_bytes {
+            return Ok(false);
+        }
+        self.anchor_seq = self.anchor_seq.wrapping_add(1);
+        anchor.last_used_seq = self.anchor_seq;
+
+        if let Some(pos) = self
+            .anchors
+            .iter()
+            .position(|a| a.key.as_ref() == anchor.key.as_ref())
+        {
+            if self.anchors[pos].kind == AnchorKind::Root {
+                anchor.kind = AnchorKind::Root;
+            }
+            let old = self.anchors.remove(pos);
+            self.release_anchor_chunks(&old.block_chunks);
+        }
+
+        if anchor.kind == AnchorKind::PostDecode {
+            let mut idx = 0;
+            while idx < self.anchors.len() {
+                if self.anchors[idx].kind == AnchorKind::PostDecode
+                    && anchor.key.starts_with(&self.anchors[idx].key)
+                {
+                    self.evict_anchor_at(idx);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+
+        while self.anchors.len() >= self.config.max_entries
+            || self.total_gdn_bytes().saturating_add(new_bytes) > self.config.gdn_budget_bytes
+        {
+            let Some(victim) = self.pick_anchor_victim(anchor.kind) else {
+                return Ok(false);
+            };
+            self.evict_anchor_at(victim);
+        }
+
+        self.pin_anchor_chunks(&anchor.block_chunks);
+        self.anchors.push(anchor);
+        self.sync_tier_gauges();
+        Ok(true)
+    }
+
+    /// Saves a [`SemanticGdnAnchor`] with strict 128-token block deduplication. Only missing blocks
+    /// invoke `read_block`. Returns `Ok(false)` if unarmed, `fed == 0`, cancelled, or over budget.
+    pub(crate) fn save_anchor_with_blocks(
+        &mut self,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+        mut read_block: impl FnMut(usize, usize) -> Result<Option<Vec<u8>>, EngError>,
+        mut read_tail_and_gdn: impl FnMut() -> Result<Option<(Vec<Vec<u8>>, GdnSnapshot)>, EngError>,
+    ) -> Result<bool, EngError> {
+        if !self.config.semantic_anchors || key.len() < 2 || cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let fed = key.len() - 1;
+        let full_blocks = fed / self.config.block_tokens;
+        let tail_rows = fed % self.config.block_tokens;
+        let block_chunks = compute_block_chunks(
+            self.namespace,
+            self.config.block_tokens,
+            self.attend_slots,
+            self.delta_slots,
+            &key[..fed],
+        )?;
+
+        let mut tx = self.begin_tx();
+        let mut reused = 0u64;
+        let mut written = 0u64;
+
+        for b in 0..full_blocks {
+            for layer_slot in 0..self.attend_slots {
+                if cancel.load(Ordering::SeqCst) {
+                    self.rollback_save(tx);
+                    return Ok(false);
+                }
+                let cid = block_chunks[b * self.attend_slots + layer_slot];
+                if self.has_block(&cid) {
+                    self.touch_block(&cid);
+                    self.temp_pin(&mut tx, cid);
+                    reused += 1;
+                    continue;
+                }
+                let Some(bytes) = read_block(b, layer_slot)? else {
+                    self.rollback_save(tx);
+                    return Ok(false);
+                };
+                if let Err(err) = self.insert_ram_block_transactional(
+                    cid,
+                    bytes,
+                    &mut tx.spilled_to_nvme,
+                    &mut tx.nvme_evicted,
+                ) {
+                    self.rollback_save(tx);
+                    if self.nvme.is_none()
+                        && matches!(err, EngError::MemoryPlan(_))
+                        && !self.anchors.is_empty()
+                        && let Some(victim) = self.pick_anchor_victim(kind)
+                    {
+                        self.evict_anchor_at(victim);
+                        return self.save_anchor_with_blocks(
+                            key,
+                            kind,
+                            cancel,
+                            read_block,
+                            read_tail_and_gdn,
+                        );
+                    }
+                    return Err(err);
+                }
+                self.temp_pin(&mut tx, cid);
+                written += 1;
+            }
+        }
+
+        let Some((tail_kv, gdn)) = read_tail_and_gdn()? else {
+            self.rollback_save(tx);
+            return Ok(false);
+        };
+        if cancel.load(Ordering::SeqCst) {
+            self.rollback_save(tx);
+            return Ok(false);
+        }
+
+        let anchor = SemanticGdnAnchor {
+            key: Arc::from(key),
+            kind,
+            full_blocks,
+            block_chunks,
+            tail_rows,
+            tail_kv,
+            gdn,
+            last_used_seq: 0,
+        };
+        if !self.commit_anchor(anchor)? {
+            self.rollback_save(tx);
+            return Ok(false);
+        }
+        self.release_anchor_chunks(&tx.temp_pinned);
+        self.telemetry.record_dedup_reused(reused);
+        self.telemetry.record_block_writes(written);
+        self.sync_tier_gauges();
+        Ok(true)
+    }
+
+    fn rollback_save(&mut self, tx: SaveTransaction) {
+        self.ram.restore_snapshot(tx.ram_snap);
+        if let Some(nvme) = &mut self.nvme {
+            for cid in &tx.spilled_to_nvme {
+                nvme.remove(cid);
+            }
+        }
+        self.block_tier = tx.prev_block_tier;
+        self.chunk_digests = tx.prev_digests;
+        self.chunk_refcount = tx.prev_refcount;
+        for dropped in &tx.nvme_evicted {
+            self.block_tier.remove(dropped);
+            self.chunk_digests.remove(dropped);
+        }
+        self.sync_tier_gauges();
+    }
+
+    /// Reads and verifies all blocks for `anchor` from their current tiers BEFORE mutating device
+    /// memory. Returns `Err` if any block is missing or fails SHA-256 verification.
+    fn load_verified_blocks(
+        &mut self,
+        anchor: &SemanticGdnAnchor,
+    ) -> Result<Vec<LoadedBlock>, EngError> {
+        let mut out = Vec::with_capacity(anchor.block_chunks.len());
+        for &cid in &anchor.block_chunks {
+            let tier = self.block_tier.get(&cid).copied().ok_or_else(|| {
+                EngError::Checkpoint("session_park: anchor block missing from tier index".into())
+            })?;
+            let began = Instant::now();
+            let bytes = match tier {
+                BlockTier::HostRam => {
+                    let key = self.park_key_for(&cid);
+                    let (_, payload) =
+                        self.ram
+                            .restore(&key.tokens, &key.identity)
+                            .ok_or_else(|| {
+                                EngError::Checkpoint("session_park: HostRam block missing".into())
+                            })?;
+                    if let Some(&expected) = self.chunk_digests.get(&cid) {
+                        let actual: [u8; 32] = Sha256::digest(&payload.kv_rows).into();
+                        if actual != expected {
+                            return Err(EngError::Checkpoint(
+                                "session_park: HostRam block sha256 mismatch".into(),
+                            ));
+                        }
+                    }
+                    payload.kv_rows
+                }
+                BlockTier::Nvme => {
+                    let nvme = self.nvme.as_mut().ok_or_else(|| {
+                        EngError::Checkpoint("session_park: NVMe store absent".into())
+                    })?;
+                    nvme.read_verified(&cid)?.ok_or_else(|| {
+                        EngError::Checkpoint("session_park: NVMe block missing".into())
+                    })?
+                }
+                BlockTier::Peer => {
+                    return Err(EngError::Checkpoint(
+                        "session_park: peer tier inactive".into(),
+                    ));
+                }
+            };
+            let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            out.push((tier, bytes, ns));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn find_and_load_longest(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<Option<AnchorRestorePlan>, EngError> {
+        if !self.config.semantic_anchors || prompt.len() < 2 {
+            return Ok(None);
+        }
+        let max_len = limit.min(prompt.len() - 1);
+        loop {
+            let mut best: Option<(usize, usize)> = None;
+            for (idx, anchor) in self.anchors.iter().enumerate() {
+                if anchor.key.len() <= max_len
+                    && prompt.starts_with(&anchor.key)
+                    && best.is_none_or(|(_, best_len)| anchor.key.len() > best_len)
+                {
+                    best = Some((idx, anchor.key.len()));
+                }
+            }
+            let Some((idx, _)) = best else {
+                return Ok(None);
+            };
+            let anchor_snapshot = self.anchors[idx].clone();
+            match self.load_verified_blocks(&anchor_snapshot) {
+                Ok(blocks) => return Ok(Some((idx, anchor_snapshot, blocks))),
+                Err(_) => {
+                    self.evict_anchor_at(idx);
+                    self.sync_tier_gauges();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn commit_loaded_restore(
+        &mut self,
+        idx: usize,
+        anchor: &SemanticGdnAnchor,
+        timings: Vec<(BlockTier, u64, u64)>,
+    ) {
+        self.anchor_seq = self.anchor_seq.wrapping_add(1);
+        if let Some(slot) = self.anchors.get_mut(idx) {
+            slot.last_used_seq = self.anchor_seq;
+        }
+        for (tier, bytes, ns) in timings {
+            self.telemetry.record_restore(tier, ns);
+            self.throughput.record(tier, bytes, ns);
+        }
+        self.telemetry.record_anchor_hit(anchor.kind);
+        self.sync_tier_gauges();
+    }
+
+    /// Finds the longest valid stored [`SemanticGdnAnchor`] covering a strict prefix of `prompt`
+    /// (`key.len() <= limit && key.len() < prompt.len()`), verifies every block before calling
+    /// `apply`, and drops any corrupted/stale anchor to fall back cleanly to the next-longest one.
+    pub(crate) fn restore_longest_prefix(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        mut apply: impl FnMut(
+            &SemanticGdnAnchor,
+            &[LoadedBlock],
+        ) -> Result<Vec<(BlockTier, u64, u64)>, EngError>,
+    ) -> Result<usize, EngError> {
+        let Some((idx, anchor_snapshot, loaded)) = self.find_and_load_longest(prompt, limit)?
+        else {
+            return Ok(0);
+        };
+        let timings = apply(&anchor_snapshot, &loaded)?;
+        self.commit_loaded_restore(idx, &anchor_snapshot, timings);
+        Ok(anchor_snapshot.key.len())
+    }
+
+    /// Estimates restoration latency in milliseconds for `anchor` using rolling tier throughput.
+    pub(crate) fn estimate_restore_ms(&self, anchor: &SemanticGdnAnchor) -> f64 {
+        let mut peer_bytes = 0u64;
+        let mut ram_bytes = anchor.gdn_plus_tail_bytes();
+        let mut nvme_bytes = 0u64;
+        let blk = self.full_block_bytes as u64;
+        for cid in &anchor.block_chunks {
+            match self
+                .block_tier
+                .get(cid)
+                .copied()
+                .unwrap_or(BlockTier::HostRam)
+            {
+                BlockTier::Peer => peer_bytes = peer_bytes.saturating_add(blk),
+                BlockTier::HostRam => ram_bytes = ram_bytes.saturating_add(blk),
+                BlockTier::Nvme => nvme_bytes = nvme_bytes.saturating_add(blk),
+            }
+        }
+        let secs = (peer_bytes as f64) / self.throughput.rate_bps(BlockTier::Peer)
+            + (ram_bytes as f64) / self.throughput.rate_bps(BlockTier::HostRam)
+            + (nvme_bytes as f64) / self.throughput.rate_bps(BlockTier::Nvme);
+        secs * 1000.0
+    }
+
+    /// Exposes `(key, is_root, restore_ms_hint)` for prefix-aware SLO routing integration.
+    pub(crate) fn catalog_hints(&self) -> Vec<(Arc<[u32]>, bool, f64)> {
+        self.anchors
+            .iter()
+            .map(|a| {
+                (
+                    Arc::clone(&a.key),
+                    a.kind == AnchorKind::Root,
+                    self.estimate_restore_ms(a),
+                )
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn merge_park_catalog(
+    out: &mut Vec<crate::sched::slo::PrefixCatalogEntry>,
+    park: Option<&SessionParkStore>,
+) {
+    if let Some(park) = park {
+        for (key, pinned, ms) in park.catalog_hints() {
+            out.push(crate::sched::slo::PrefixCatalogEntry {
+                key,
+                pinned,
+                restore_ms_hint: Some(ms),
+            });
+        }
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_card_disk(
+    limits: crate::family::session::StoreLimits,
+    identity: &crate::family::session::PrefixIdentity,
+    dormant: bool,
+    shape: &crate::family::step::state::SnapshotShape,
+    resolved: &crate::family::kv_disk::Resolved,
+    origin: &'static str,
+    step_numeric_path: &str,
+    batched_window: bool,
+    rope: &crate::family::qwen::sensenova::RopePlan,
+) -> Option<crate::family::kv_disk::HostStoreDisk> {
+    let off = if limits.entries == 0 && limits.roots == 0 {
+        Some("prefix reuse is off")
+    } else if !identity.is_persistable() {
+        Some("the load has no weights, tokenizer and template digest to name its entries")
+    } else if dormant {
+        Some("dormant KV recall keeps part of the cache outside a prefix snapshot")
+    } else {
+        None
+    };
+    if let Some(reason) = off {
+        eprintln!(
+            "{}: kv disk tier off: {reason}",
+            crate::family::step::state_disk::TIER_LABEL
+        );
+        return None;
+    }
+    let num = format!(
+        "card step: {step_numeric_path}; rope {rope:?}; batched window {batched_window}; prefill float gemm tf32 {}; prefill codebook gemm_q {}; {}",
+        crate::kernels::cuda::resident::dense_gemv::fp_tc_enabled(),
+        crate::kernels::cuda::prefill::gemm_q::codebook_prefill_enabled(),
+        crate::kernels::cuda::numeric_switches(),
+    );
+    let load = crate::family::step::state_disk::load_identity(identity, shape, num);
+    crate::family::kv_disk::HostStoreDisk::open(
+        crate::family::step::state_disk::TIER_LABEL,
+        resolved,
+        origin,
+        &load,
+        (limits.roots + limits.entries).max(1),
+    )
+}
+
+#[cfg(feature = "native-cuda")]
+fn q8_block_layout(
+    heads_kv: usize,
+    head_dim: usize,
+    capacity: usize,
+    block_tokens: usize,
+) -> Result<BlockPlaneLayout, EngError> {
+    BlockPlaneLayout::symmetric(
+        KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        },
+        KvRowShape {
+            heads_kv: heads_kv as u64,
+            head_dim: head_dim as u64,
+        },
+        capacity,
+        block_tokens,
+    )
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn read_q8_slices_chunked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    layout: &BlockPlaneLayout,
+    planes: &[(&DeviceBuffer, usize)],
+    block_idx: usize,
+    valid_tokens: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>, EngError> {
+    let slices = layout.slice_ranges(block_idx, valid_tokens)?;
+    let total = layout.block_payload_bytes(valid_tokens)?;
+    let mut out = host_zeroed(total)?;
+    let mut cursor = 0usize;
+    for slice in slices {
+        let (buf, base) = planes[slice.plane_idx];
+        let dst = &mut out[cursor..cursor + slice.byte_len];
+        if !staging.read_into_chunked(ctx, stream, buf, base + slice.byte_offset, dst, cancel)? {
+            return Ok(None);
+        }
+        cursor += slice.byte_len;
+    }
+    Ok(Some(out))
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn write_q8_slices_chunked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    layout: &BlockPlaneLayout,
+    planes: &[(&DeviceBuffer, usize)],
+    block_idx: usize,
+    valid_tokens: usize,
+    payload: &[u8],
+) -> Result<(), EngError> {
+    let slices = layout.slice_ranges(block_idx, valid_tokens)?;
+    let unpacked = layout.unpack_block_slices(valid_tokens, payload)?;
+    for (slice, (_, _, src)) in slices.into_iter().zip(unpacked) {
+        let (buf, base) = planes[slice.plane_idx];
+        staging.write_device_chunked(ctx, stream, buf, base + slice.byte_offset, src)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn read_f16_span_chunked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    k_buf: (&DeviceBuffer, usize),
+    v_buf: (&DeviceBuffer, usize),
+    start_row: usize,
+    rows: usize,
+    row_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>, EngError> {
+    if rows == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let plane_len = rows * row_bytes;
+    let mut out = host_zeroed(plane_len * 2)?;
+    let off = start_row * row_bytes;
+    if !staging.read_into_chunked(
+        ctx,
+        stream,
+        k_buf.0,
+        k_buf.1 + off,
+        &mut out[..plane_len],
+        cancel,
+    )? {
+        return Ok(None);
+    }
+    if !staging.read_into_chunked(
+        ctx,
+        stream,
+        v_buf.0,
+        v_buf.1 + off,
+        &mut out[plane_len..],
+        cancel,
+    )? {
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn write_f16_span_chunked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    k_buf: (&DeviceBuffer, usize),
+    v_buf: (&DeviceBuffer, usize),
+    start_row: usize,
+    rows: usize,
+    row_bytes: usize,
+    payload: &[u8],
+) -> Result<(), EngError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let plane_len = rows * row_bytes;
+    if payload.len() != plane_len * 2 {
+        return Err(bad_request("F16 span payload length mismatch"));
+    }
+    let off = start_row * row_bytes;
+    staging.write_device_chunked(ctx, stream, k_buf.0, k_buf.1 + off, &payload[..plane_len])?;
+    staging.write_device_chunked(ctx, stream, v_buf.0, v_buf.1 + off, &payload[plane_len..])?;
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+impl SessionParkStore {
+    pub(crate) fn from_loop_step_env(
+        ctx: &CudaContext,
+        spec: &StepPlanSpec,
+        q8_kv: bool,
+    ) -> Result<Option<Self>, EngError> {
+        let cfg = SessionParkConfig::from_env()?;
+        if !cfg.any_armed() {
+            return Ok(None);
+        }
+        Self::from_loop_step_config(ctx, spec, q8_kv, cfg).map(Some)
+    }
+
+    pub(crate) fn from_loop_step_config(
+        ctx: &CudaContext,
+        spec: &StepPlanSpec,
+        q8_kv: bool,
+        cfg: SessionParkConfig,
+    ) -> Result<Self, EngError> {
+        let (ns, ident) = namespace_for_loop_step(spec, q8_kv, cfg.block_tokens);
+        Self::new_cuda(
+            ctx,
+            cfg,
+            ns,
+            ident,
+            spec.attend_slots,
+            spec.delta_slots,
+            spec.heads_kv,
+            spec.head_dim,
+            q8_kv,
+        )
+    }
+
+    pub(crate) fn from_qwen36_env(
+        ctx: &CudaContext,
+        layout: &StateLayout,
+        rotary_dim: usize,
+        theta: f32,
+        identity: &PrefixIdentity,
+    ) -> Result<Option<Self>, EngError> {
+        let cfg = SessionParkConfig::from_env()?;
+        if !cfg.any_armed() {
+            return Ok(None);
+        }
+        Self::from_qwen36_config(ctx, layout, rotary_dim, theta, identity, cfg).map(Some)
+    }
+
+    pub(crate) fn from_qwen36_config(
+        ctx: &CudaContext,
+        layout: &StateLayout,
+        rotary_dim: usize,
+        theta: f32,
+        identity: &PrefixIdentity,
+        cfg: SessionParkConfig,
+    ) -> Result<Self, EngError> {
+        let q8_kv = layout.kv.mode == KvMode::Int8G32;
+        let instance_id = NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let (ns, ident) = namespace_for_qwen36(
+            layout,
+            rotary_dim,
+            theta,
+            identity,
+            cfg.block_tokens,
+            instance_id,
+        );
+        let mut store = Self::new_cuda(
+            ctx,
+            cfg,
+            ns,
+            ident,
+            layout.kv.layers,
+            layout.delta.layers,
+            layout.kv.kv_heads,
+            layout.kv.head_dim,
+            q8_kv,
+        )?;
+        store.instance_id = instance_id;
+        Ok(store)
+    }
+
+    pub(crate) fn set_qwen36_identity(
+        &mut self,
+        layout: &StateLayout,
+        rotary_dim: usize,
+        theta: f32,
+        identity: &PrefixIdentity,
+    ) {
+        let (ns, ident) = namespace_for_qwen36(
+            layout,
+            rotary_dim,
+            theta,
+            identity,
+            self.config.block_tokens,
+            self.instance_id,
+        );
+        self.set_identity(ns, ident);
+    }
+
+    /// Saves a semantic GDN anchor from a [`LoopStep`] [`State`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_loop_step_anchor(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &State,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        if !self.config.semantic_anchors || key.len() < 2 || cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let fed = key.len() - 1;
+        if fed > state.rows() {
+            return Err(bad_request(format!(
+                "loop step anchor fed {fed} exceeds state capacity {}",
+                state.rows()
+            )));
+        }
+        let capacity = state.rows();
+        let full_blocks = fed / self.config.block_tokens;
+        let tail_rows = fed % self.config.block_tokens;
+        let (hkv, hd, q8) = (self.heads_kv, self.head_dim, self.q8_kv);
+        let attend_slots = self.attend_slots;
+        let block_tokens = self.config.block_tokens;
+        let staging = std::cell::RefCell::new(
+            self.staging
+                .take()
+                .ok_or_else(|| bad_request("ping-pong staging uninitialized"))?,
+        );
+        let layout = if q8 {
+            Some(q8_block_layout(hkv, hd, capacity, block_tokens)?)
+        } else {
+            None
+        };
+        let so = if q8 {
+            plane_scales_offset(capacity, hkv, hd)
+        } else {
+            0
+        };
+        let row_bytes = hkv * hd * 2;
+        let tail_start_block = full_blocks;
+
+        let res = self.save_anchor_with_blocks(
+            key,
+            kind,
+            cancel,
+            |b, slot| {
+                let k = state.key_buffer(slot)?;
+                let v = state
+                    .value_buffer(slot)?
+                    .ok_or_else(|| bad_request("missing attention value plane"))?;
+                let mut stg = staging.borrow_mut();
+                if let Some(layout) = &layout {
+                    let planes = [(k, 0), (k, so), (v, 0), (v, so)];
+                    read_q8_slices_chunked(
+                        ctx,
+                        stream,
+                        &mut stg,
+                        layout,
+                        &planes,
+                        b,
+                        block_tokens,
+                        cancel,
+                    )
+                } else {
+                    read_f16_span_chunked(
+                        ctx,
+                        stream,
+                        &mut stg,
+                        (k, 0),
+                        (v, 0),
+                        b * block_tokens,
+                        block_tokens,
+                        row_bytes,
+                        cancel,
+                    )
+                }
+            },
+            || {
+                let mut stg = staging.borrow_mut();
+                let mut tail_kv = Vec::with_capacity(attend_slots);
+                if tail_rows > 0 {
+                    for slot in 0..attend_slots {
+                        let k = state.key_buffer(slot)?;
+                        let v = state
+                            .value_buffer(slot)?
+                            .ok_or_else(|| bad_request("missing attention value plane"))?;
+                        let bytes = if let Some(layout) = &layout {
+                            read_q8_slices_chunked(
+                                ctx,
+                                stream,
+                                &mut stg,
+                                layout,
+                                &[(k, 0), (k, so), (v, 0), (v, so)],
+                                tail_start_block,
+                                tail_rows,
+                                cancel,
+                            )?
+                        } else {
+                            read_f16_span_chunked(
+                                ctx,
+                                stream,
+                                &mut stg,
+                                (k, 0),
+                                (v, 0),
+                                tail_start_block * block_tokens,
+                                tail_rows,
+                                row_bytes,
+                                cancel,
+                            )?
+                        };
+                        let Some(bytes) = bytes else {
+                            return Ok(None);
+                        };
+                        tail_kv.push(bytes);
+                    }
+                }
+                let mut buffers = Vec::new();
+                if let Some((ring, record)) = state.delta_buffers_opt() {
+                    let Some(ring_bytes) =
+                        stg.read_device_chunked(ctx, stream, ring, 0, ring.bytes(), cancel)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(rec_bytes) =
+                        stg.read_device_chunked(ctx, stream, record, 0, record.bytes(), cancel)?
+                    else {
+                        return Ok(None);
+                    };
+                    buffers.push(ring_bytes);
+                    buffers.push(rec_bytes);
+                }
+                Ok(Some((tail_kv, GdnSnapshot { buffers })))
+            },
+        );
+        self.staging = Some(staging.into_inner());
+        res
+    }
+
+    /// Restores the longest valid [`SemanticGdnAnchor`] into a [`LoopStep`] [`State`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_loop_step_anchor(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &State,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        if !self.config.semantic_anchors || prompt.len() < 2 {
+            return Ok(0);
+        }
+        let capacity = state.rows();
+        let (hkv, hd, q8) = (self.heads_kv, self.head_dim, self.q8_kv);
+        let attend_slots = self.attend_slots;
+        let block_tokens = self.config.block_tokens;
+        let mut staging = self
+            .staging
+            .take()
+            .ok_or_else(|| bad_request("ping-pong staging uninitialized"))?;
+        let layout = if q8 {
+            Some(q8_block_layout(hkv, hd, capacity, block_tokens)?)
+        } else {
+            None
+        };
+        let so = if q8 {
+            plane_scales_offset(capacity, hkv, hd)
+        } else {
+            0
+        };
+        let row_bytes = hkv * hd * 2;
+
+        let res = self.restore_longest_prefix(prompt, limit.min(capacity), |anchor, loaded| {
+            let fed = anchor.key.len() - 1;
+            if fed > capacity {
+                return Err(bad_request("anchor exceeds session capacity"));
+            }
+            if let Some((ring, record)) = state.delta_buffers_opt()
+                && (anchor.gdn.buffers.len() != 2
+                    || anchor.gdn.buffers[0].len() != ring.bytes()
+                    || anchor.gdn.buffers[1].len() != record.bytes())
+            {
+                return Err(EngError::Checkpoint(
+                    "LoopStep GDN snapshot buffer length mismatch".into(),
+                ));
+            }
+            let h2d_began = Instant::now();
+            state.reset(stream)?;
+            let apply_res = (|| -> Result<Vec<(BlockTier, u64, u64)>, EngError> {
+                if let Some((ring, record)) = state.delta_buffers_opt() {
+                    staging.write_device_chunked(ctx, stream, ring, 0, &anchor.gdn.buffers[0])?;
+                    staging.write_device_chunked(ctx, stream, record, 0, &anchor.gdn.buffers[1])?;
+                }
+                let mut timings = Vec::with_capacity(loaded.len());
+                for (idx, (tier, bytes, read_ns)) in loaded.iter().enumerate() {
+                    let b = idx / attend_slots;
+                    let slot = idx % attend_slots;
+                    let k = state.key_buffer(slot)?;
+                    let v = state
+                        .value_buffer(slot)?
+                        .ok_or_else(|| bad_request("missing attention value plane"))?;
+                    let copy_began = Instant::now();
+                    if let Some(layout) = &layout {
+                        write_q8_slices_chunked(
+                            ctx,
+                            stream,
+                            &mut staging,
+                            layout,
+                            &[(k, 0), (k, so), (v, 0), (v, so)],
+                            b,
+                            block_tokens,
+                            bytes,
+                        )?;
+                    } else {
+                        write_f16_span_chunked(
+                            ctx,
+                            stream,
+                            &mut staging,
+                            (k, 0),
+                            (v, 0),
+                            b * block_tokens,
+                            block_tokens,
+                            row_bytes,
+                            bytes,
+                        )?;
+                    }
+                    let copy_ns =
+                        u64::try_from(copy_began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    timings.push((*tier, bytes.len() as u64, read_ns.saturating_add(copy_ns)));
+                }
+                if anchor.tail_rows > 0 {
+                    for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
+                        let k = state.key_buffer(slot)?;
+                        let v = state
+                            .value_buffer(slot)?
+                            .ok_or_else(|| bad_request("missing attention value plane"))?;
+                        if let Some(layout) = &layout {
+                            write_q8_slices_chunked(
+                                ctx,
+                                stream,
+                                &mut staging,
+                                layout,
+                                &[(k, 0), (k, so), (v, 0), (v, so)],
+                                anchor.full_blocks,
+                                anchor.tail_rows,
+                                tail_bytes,
+                            )?;
+                        } else {
+                            write_f16_span_chunked(
+                                ctx,
+                                stream,
+                                &mut staging,
+                                (k, 0),
+                                (v, 0),
+                                anchor.full_blocks * block_tokens,
+                                anchor.tail_rows,
+                                row_bytes,
+                                tail_bytes,
+                            )?;
+                        }
+                    }
+                }
+                stream.synchronize()?;
+                let _ = h2d_began;
+                Ok(timings)
+            })();
+            if apply_res.is_err() {
+                let _ = state.reset(stream);
+            }
+            apply_res
+        });
+        self.staging = Some(staging);
+        res
+    }
+
+    /// Saves a semantic GDN anchor from a [`QwenResidentStep`] `ResidentState`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_qwen36_anchor(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        kv_buf: &DeviceBuffer,
+        delta_buf: &DeviceBuffer,
+        layout: &StateLayout,
+        fed: usize,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        if !self.config.semantic_anchors || key.len() < 2 || cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if fed + 1 != key.len() || fed > layout.kv.capacity {
+            return Err(bad_request("qwen36 anchor position mismatch"));
+        }
+        let block_tokens = self.config.block_tokens;
+        let full_blocks = fed / block_tokens;
+        let tail_rows = fed % block_tokens;
+        let q8 = layout.kv.mode == KvMode::Int8G32;
+        let blk_layout = if q8 {
+            Some(q8_block_layout(
+                self.heads_kv,
+                self.head_dim,
+                layout.kv.capacity,
+                block_tokens,
+            )?)
+        } else {
+            None
+        };
+        let staging = std::cell::RefCell::new(
+            self.staging
+                .take()
+                .ok_or_else(|| bad_request("ping-pong staging uninitialized"))?,
+        );
+        let row_bytes = self.heads_kv * self.head_dim * 2;
+        let attend_slots = layout.kv.layers;
+        let pool = layout.delta;
+
+        let res = self.save_anchor_with_blocks(
+            key,
+            kind,
+            cancel,
+            |b, ordinal| {
+                let planes = qwen36_plane_offsets(&layout.kv, ordinal)?;
+                let mut stg = staging.borrow_mut();
+                if let Some(bl) = &blk_layout {
+                    let refs = [
+                        (kv_buf, planes[0]),
+                        (kv_buf, planes[1]),
+                        (kv_buf, planes[2]),
+                        (kv_buf, planes[3]),
+                    ];
+                    read_q8_slices_chunked(
+                        ctx,
+                        stream,
+                        &mut stg,
+                        bl,
+                        &refs,
+                        b,
+                        block_tokens,
+                        cancel,
+                    )
+                } else {
+                    read_f16_span_chunked(
+                        ctx,
+                        stream,
+                        &mut stg,
+                        (kv_buf, planes[0]),
+                        (kv_buf, planes[1]),
+                        b * block_tokens,
+                        block_tokens,
+                        row_bytes,
+                        cancel,
+                    )
+                }
+            },
+            || {
+                let mut stg = staging.borrow_mut();
+                let mut tail_kv = Vec::with_capacity(attend_slots);
+                if tail_rows > 0 {
+                    for ordinal in 0..attend_slots {
+                        let planes = qwen36_plane_offsets(&layout.kv, ordinal)?;
+                        let bytes = if let Some(bl) = &blk_layout {
+                            let refs = [
+                                (kv_buf, planes[0]),
+                                (kv_buf, planes[1]),
+                                (kv_buf, planes[2]),
+                                (kv_buf, planes[3]),
+                            ];
+                            read_q8_slices_chunked(
+                                ctx,
+                                stream,
+                                &mut stg,
+                                bl,
+                                &refs,
+                                full_blocks,
+                                tail_rows,
+                                cancel,
+                            )?
+                        } else {
+                            read_f16_span_chunked(
+                                ctx,
+                                stream,
+                                &mut stg,
+                                (kv_buf, planes[0]),
+                                (kv_buf, planes[1]),
+                                full_blocks * block_tokens,
+                                tail_rows,
+                                row_bytes,
+                                cancel,
+                            )?
+                        };
+                        let Some(bytes) = bytes else {
+                            return Ok(None);
+                        };
+                        tail_kv.push(bytes);
+                    }
+                }
+                let mut buffers = Vec::with_capacity(pool.layers * 2);
+                for ordinal in 0..pool.layers {
+                    let Some(rec) = stg.read_device_chunked(
+                        ctx,
+                        stream,
+                        delta_buf,
+                        pool.rec_offset(0, ordinal)?,
+                        pool.rec_values * 4,
+                        cancel,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(conv) = stg.read_device_chunked(
+                        ctx,
+                        stream,
+                        delta_buf,
+                        pool.conv_offset(0, ordinal)?,
+                        pool.conv_values * 4,
+                        cancel,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    buffers.push(rec);
+                    buffers.push(conv);
+                }
+                Ok(Some((tail_kv, GdnSnapshot { buffers })))
+            },
+        );
+        self.staging = Some(staging.into_inner());
+        res
+    }
+
+    /// Applies an already-verified [`SemanticGdnAnchor`] into a [`QwenResidentStep`] `ResidentState`
+    /// after `begin_import`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_qwen36_anchor(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        kv_buf: &DeviceBuffer,
+        delta_buf: &DeviceBuffer,
+        layout: &StateLayout,
+        anchor: &SemanticGdnAnchor,
+        loaded: &[LoadedBlock],
+    ) -> Result<Vec<(BlockTier, u64, u64)>, EngError> {
+        let capacity = layout.kv.capacity;
+        let q8 = layout.kv.mode == KvMode::Int8G32;
+        let block_tokens = self.config.block_tokens;
+        let pool = layout.delta;
+        if anchor.gdn.buffers.len() != pool.layers * 2 {
+            return Err(EngError::Checkpoint("corrupt qwen36 GDN snapshot".into()));
+        }
+        for ordinal in 0..pool.layers {
+            if anchor.gdn.buffers[ordinal * 2].len() != pool.rec_values * 4
+                || anchor.gdn.buffers[ordinal * 2 + 1].len() != pool.conv_values * 4
+            {
+                return Err(EngError::Checkpoint(
+                    "qwen36 GDN snapshot buffer length mismatch".into(),
+                ));
+            }
+        }
+        let blk_layout = if q8 {
+            Some(q8_block_layout(
+                self.heads_kv,
+                self.head_dim,
+                capacity,
+                block_tokens,
+            )?)
+        } else {
+            None
+        };
+        let mut staging = self
+            .staging
+            .take()
+            .ok_or_else(|| bad_request("ping-pong staging uninitialized"))?;
+        let row_bytes = self.heads_kv * self.head_dim * 2;
+        let attend_slots = layout.kv.layers;
+
+        let apply_res = (|| -> Result<Vec<(BlockTier, u64, u64)>, EngError> {
+            for ordinal in 0..pool.layers {
+                staging.write_device_chunked(
+                    ctx,
+                    stream,
+                    delta_buf,
+                    pool.rec_offset(0, ordinal)?,
+                    &anchor.gdn.buffers[ordinal * 2],
+                )?;
+                staging.write_device_chunked(
+                    ctx,
+                    stream,
+                    delta_buf,
+                    pool.conv_offset(0, ordinal)?,
+                    &anchor.gdn.buffers[ordinal * 2 + 1],
+                )?;
+            }
+            let mut timings = Vec::with_capacity(loaded.len());
+            for (idx, (tier, bytes, read_ns)) in loaded.iter().enumerate() {
+                let b = idx / attend_slots;
+                let ordinal = idx % attend_slots;
+                let planes = qwen36_plane_offsets(&layout.kv, ordinal)?;
+                let copy_began = Instant::now();
+                if let Some(bl) = &blk_layout {
+                    let refs = [
+                        (kv_buf, planes[0]),
+                        (kv_buf, planes[1]),
+                        (kv_buf, planes[2]),
+                        (kv_buf, planes[3]),
+                    ];
+                    write_q8_slices_chunked(
+                        ctx,
+                        stream,
+                        &mut staging,
+                        bl,
+                        &refs,
+                        b,
+                        block_tokens,
+                        bytes,
+                    )?;
+                } else {
+                    write_f16_span_chunked(
+                        ctx,
+                        stream,
+                        &mut staging,
+                        (kv_buf, planes[0]),
+                        (kv_buf, planes[1]),
+                        b * block_tokens,
+                        block_tokens,
+                        row_bytes,
+                        bytes,
+                    )?;
+                }
+                let copy_ns = u64::try_from(copy_began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                timings.push((*tier, bytes.len() as u64, read_ns.saturating_add(copy_ns)));
+            }
+            if anchor.tail_rows > 0 {
+                for (ordinal, tail_bytes) in anchor.tail_kv.iter().enumerate() {
+                    let planes = qwen36_plane_offsets(&layout.kv, ordinal)?;
+                    if let Some(bl) = &blk_layout {
+                        let refs = [
+                            (kv_buf, planes[0]),
+                            (kv_buf, planes[1]),
+                            (kv_buf, planes[2]),
+                            (kv_buf, planes[3]),
+                        ];
+                        write_q8_slices_chunked(
+                            ctx,
+                            stream,
+                            &mut staging,
+                            bl,
+                            &refs,
+                            anchor.full_blocks,
+                            anchor.tail_rows,
+                            tail_bytes,
+                        )?;
+                    } else {
+                        write_f16_span_chunked(
+                            ctx,
+                            stream,
+                            &mut staging,
+                            (kv_buf, planes[0]),
+                            (kv_buf, planes[1]),
+                            anchor.full_blocks * block_tokens,
+                            anchor.tail_rows,
+                            row_bytes,
+                            tail_bytes,
+                        )?;
+                    }
+                }
+            }
+            stream.synchronize()?;
+            Ok(timings)
+        })();
+        self.staging = Some(staging);
+        apply_res
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+fn qwen36_plane_offsets(kv: &KvPool, ordinal: usize) -> Result<Vec<usize>, EngError> {
+    let mut out = Vec::with_capacity(4);
+    for &plane in kv.planes() {
+        let (off, _) = kv.plane_extent(ordinal, plane)?;
+        out.push(off);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "native-cuda")]
+fn namespace_for_loop_step(
+    spec: &StepPlanSpec,
+    q8_kv: bool,
+    block_tokens: usize,
+) -> (CausalChunkNamespace, ParkIdentity) {
+    let fmt = if q8_kv {
+        KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        }
+    } else {
+        KvFormat::F16
+    };
+    let (rot_dims, rope_sections, freq_base, rope_factor, original_context) = spec.rope_params;
+    let layout_digest = RopeAndLayoutSpec {
+        k_format: fmt,
+        v_format: fmt,
+        heads_kv: spec.heads_kv,
+        head_dim: spec.head_dim,
+        block_tokens,
+        attend_slots: spec.attend_slots,
+        delta_slots: spec.delta_slots,
+        rot_dims,
+        rope_sections,
+        freq_base,
+        rope_factor,
+        original_context,
+    }
+    .digest();
+    let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+        model_digest: spec.model_digest,
+        tokenizer_digest: spec.tokenizer_digest,
+        adapter_digest: spec.adapter_digest,
+        rope_and_layout_digest: layout_digest,
+        tenant_scope: spec.tenant_scope,
+    });
+    let ident = ParkIdentity {
+        model: spec.model_digest,
+        template: spec.tokenizer_digest,
+        cache_config: layout_digest,
+        format: PARK_FORMAT_VERSION,
+        profile: if q8_kv {
+            ParkProfile::Q8
+        } else {
+            ParkProfile::F16
+        },
+        images: Vec::new(),
+    };
+    (ns, ident)
+}
+
+#[cfg(feature = "native-cuda")]
+fn namespace_for_qwen36(
+    layout: &StateLayout,
+    rotary_dim: usize,
+    theta: f32,
+    identity: &PrefixIdentity,
+    block_tokens: usize,
+    instance_id: u64,
+) -> (CausalChunkNamespace, ParkIdentity) {
+    let fmt = layout.kv.mode.format();
+    let layout_digest = RopeAndLayoutSpec {
+        k_format: fmt,
+        v_format: fmt,
+        heads_kv: layout.kv.kv_heads,
+        head_dim: layout.kv.head_dim,
+        block_tokens,
+        attend_slots: layout.kv.layers,
+        delta_slots: layout.delta.layers,
+        rot_dims: rotary_dim,
+        rope_sections: [0; 4],
+        freq_base: theta,
+        rope_factor: 1.0,
+        original_context: 0,
+    }
+    .digest();
+    let mut scope_hasher = Sha256::new();
+    scope_hasher.update(b"fifi-qwen36-tenant-v1");
+    scope_hasher.update(instance_id.to_le_bytes());
+    let tenant_scope: [u8; 32] = scope_hasher.finalize().into();
+    let hash_str = |s: &str| -> [u8; 32] { Sha256::digest(s.as_bytes()).into() };
+    let weights_digest = hash_str(&identity.weights);
+    let tokenizer_digest = hash_str(&identity.tokenizer);
+    let template_digest = hash_str(&identity.template);
+    let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+        model_digest: weights_digest,
+        tokenizer_digest,
+        adapter_digest: template_digest,
+        rope_and_layout_digest: layout_digest,
+        tenant_scope,
+    });
+    let ident = ParkIdentity {
+        model: weights_digest,
+        template: tokenizer_digest,
+        cache_config: layout_digest,
+        format: PARK_FORMAT_VERSION,
+        profile: if layout.kv.mode == KvMode::Int8G32 {
+            ParkProfile::Q8
+        } else {
+            ParkProfile::F16
+        },
+        images: Vec::new(),
+    };
+    (ns, ident)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn test_ns_and_ident() -> (CausalChunkNamespace, ParkIdentity) {
+        let model = [1u8; 32];
+        let tok = [2u8; 32];
+        let adapter = [3u8; 32];
+        let layout = RopeAndLayoutSpec {
+            k_format: KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            },
+            v_format: KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            },
+            heads_kv: 2,
+            head_dim: 256,
+            block_tokens: 128,
+            attend_slots: 1,
+            delta_slots: 1,
+            rot_dims: 64,
+            rope_sections: [0; 4],
+            freq_base: 10_000.0,
+            rope_factor: 1.0,
+            original_context: 0,
+        }
+        .digest();
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: model,
+            tokenizer_digest: tok,
+            adapter_digest: adapter,
+            rope_and_layout_digest: layout,
+            tenant_scope: [4u8; 32],
+        });
+        let ident = ParkIdentity {
+            model,
+            template: tok,
+            cache_config: layout,
+            format: PARK_FORMAT_VERSION,
+            profile: ParkProfile::Q8,
+            images: Vec::new(),
+        };
+        (ns, ident)
+    }
+
+    fn temp_nvme_dir(tag: &str) -> PathBuf {
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!(
+            "fifi-session-park-test-{}-{tag}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create test nvme dir");
+        dir
+    }
+
+    #[test]
+    fn config_defaults_off_and_implies_semantic_anchors_when_armed() {
+        let off = SessionParkConfig::from_raw(None, None, None, None, None, None, None, None)
+            .expect("default config");
+        assert!(!off.session_park);
+        assert!(!off.semantic_anchors);
+        assert!(!off.any_armed());
+
+        let parked =
+            SessionParkConfig::from_raw(Some("1"), None, None, None, None, None, None, None)
+                .expect("parked config");
+        assert!(parked.session_park);
+        assert!(parked.semantic_anchors);
+        assert_eq!(parked.max_entries, 8);
+        assert_eq!(parked.gdn_budget_bytes, 512 * 1024 * 1024);
+        assert_eq!(parked.park_budget_bytes, 2048 * 1024 * 1024);
+
+        let anchors_only = SessionParkConfig::from_raw(
+            None,
+            Some("1"),
+            Some("4"),
+            Some("256"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("anchors only");
+        assert!(!anchors_only.session_park);
+        assert!(anchors_only.semantic_anchors);
+        assert_eq!(anchors_only.max_entries, 4);
+        assert_eq!(anchors_only.gdn_budget_bytes, 256 * 1024 * 1024);
+
+        assert!(
+            SessionParkConfig::from_raw(Some("1"), None, Some("0"), None, None, None, None, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dedup_writes_unique_blocks_only_across_turns_and_sessions() {
+        let (ns, ident) = test_ns_and_ident();
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 64 * 1024 * 1024,
+            park_budget_bytes: 512 * 1024 * 1024,
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let cancel = AtomicBool::new(false);
+        let blk_bytes = 2 * 128 * (256 + 16) * 2;
+        let d2h_reads = Cell::new(0usize);
+
+        // 4 turns growing 512 -> 640 -> 768 -> 896 committed rows (+1 pending each).
+        for len in [513usize, 641, 769, 897] {
+            let key: Vec<u32> = (0..len as u32).collect();
+            let saved = store
+                .save_anchor_with_blocks(
+                    &key,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |b, slot| {
+                        d2h_reads.set(d2h_reads.get() + 1);
+                        Ok(Some(vec![((b + slot) as u8).wrapping_add(1); blk_bytes]))
+                    },
+                    || {
+                        Ok(Some((
+                            Vec::new(),
+                            GdnSnapshot {
+                                buffers: vec![vec![len as u8; 1024]],
+                            },
+                        )))
+                    },
+                )
+                .unwrap();
+            assert!(saved);
+        }
+        // Only 7 unique 128-token blocks (896 / 128 = 7) should ever be read from GPU, NOT 4+5+6+7=22!
+        assert_eq!(d2h_reads.get(), 7);
+        let snap = store.telemetry_arc().snapshot();
+        assert_eq!(snap.block_writes_total, 7);
+        assert_eq!(snap.block_dedup_reused_total, 4 + 5 + 6);
+
+        // Second session sharing 512-token system prefix reuses all 4 blocks with 0 GPU reads.
+        let mut sess2_key: Vec<u32> = (0..512u32).collect();
+        sess2_key.extend(10_000..10_129u32); // 640 committed + 1 pending
+        let saved2 = store
+            .save_anchor_with_blocks(
+                &sess2_key,
+                AnchorKind::TurnPreThink,
+                &cancel,
+                |b, slot| {
+                    d2h_reads.set(d2h_reads.get() + 1);
+                    Ok(Some(vec![((b + slot) as u8).wrapping_add(9); blk_bytes]))
+                },
+                || {
+                    Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0x55; 1024]],
+                        },
+                    )))
+                },
+            )
+            .unwrap();
+        assert!(saved2);
+        // Only block 4 (tokens 512..640) was missing; blocks 0..4 were reused!
+        assert_eq!(d2h_reads.get(), 8);
+        assert_eq!(
+            store.telemetry_arc().snapshot().block_dedup_reused_total,
+            19
+        );
+    }
+
+    #[test]
+    fn budgeted_gdn_eviction_preserves_root_and_turn_pre_think_and_caps_bytes() {
+        let (ns, ident) = test_ns_and_ident();
+        let gdn_size = 1024u64;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 4,
+            gdn_budget_bytes: 3 * gdn_size,
+            park_budget_bytes: 64 * 1024 * 1024,
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let cancel = AtomicBool::new(false);
+        let blk_bytes = 2 * 128 * (256 + 16) * 2;
+        let save = |store: &mut SessionParkStore, key: &[u32], kind: AnchorKind| {
+            store
+                .save_anchor_with_blocks(
+                    key,
+                    kind,
+                    &cancel,
+                    |b, _| Ok(Some(vec![b as u8; blk_bytes])),
+                    || {
+                        Ok(Some((
+                            Vec::new(),
+                            GdnSnapshot {
+                                buffers: vec![vec![0x11; gdn_size as usize]],
+                            },
+                        )))
+                    },
+                )
+                .unwrap()
+        };
+
+        let root: Vec<u32> = (0..129).collect();
+        let pre_think: Vec<u32> = (0..257).collect();
+        let post_1: Vec<u32> = (0..385).collect();
+        let post_2: Vec<u32> = (0..513).collect();
+        let fork: Vec<u32> = (0..129).chain(900..1028).collect();
+
+        assert!(save(&mut store, &root, AnchorKind::Root));
+        assert!(save(&mut store, &pre_think, AnchorKind::TurnPreThink));
+        assert!(save(&mut store, &post_1, AnchorKind::PostDecode));
+        assert!(store.total_gdn_bytes() <= 3 * gdn_size);
+
+        // Superseding PostDecode retires post_1 while preserving Root and TurnPreThink.
+        assert!(save(&mut store, &post_2, AnchorKind::PostDecode));
+        assert!(store.anchors().iter().any(|a| a.kind == AnchorKind::Root));
+        assert!(
+            store
+                .anchors()
+                .iter()
+                .any(|a| a.kind == AnchorKind::TurnPreThink)
+        );
+        assert!(
+            store
+                .anchors()
+                .iter()
+                .any(|a| a.key.as_ref() == post_2.as_slice())
+        );
+        assert!(
+            !store
+                .anchors()
+                .iter()
+                .any(|a| a.key.as_ref() == post_1.as_slice())
+        );
+        assert!(store.total_gdn_bytes() <= 3 * gdn_size);
+
+        // Adding Fork must evict PostDecode before TurnPreThink or Root.
+        assert!(save(&mut store, &fork, AnchorKind::Fork));
+        assert!(store.anchors().iter().any(|a| a.kind == AnchorKind::Root));
+        assert!(
+            store
+                .anchors()
+                .iter()
+                .any(|a| a.kind == AnchorKind::TurnPreThink)
+        );
+        assert!(store.anchors().iter().any(|a| a.kind == AnchorKind::Fork));
+        assert!(store.total_gdn_bytes() <= 3 * gdn_size);
+
+        // <think>-stripped continuation still hits TurnPreThink!
+        let mut stripped_prompt = pre_think.clone();
+        stripped_prompt.extend(5000..5050);
+        let restored = store
+            .restore_longest_prefix(&stripped_prompt, stripped_prompt.len() - 1, |a, _| {
+                assert_eq!(a.kind, AnchorKind::TurnPreThink);
+                Ok(vec![(BlockTier::HostRam, 1024, 1000)])
+            })
+            .unwrap();
+        assert_eq!(restored, pre_think.len());
+    }
+
+    #[test]
+    fn nvme_freelist_spill_and_corruption_fallback_stay_safe() {
+        let dir = temp_nvme_dir("spill");
+        let (ns, ident) = test_ns_and_ident();
+        let blk_bytes = 2 * 128 * (256 + 16) * 2;
+        // Fit 1 block in HostRAM ParkStore so the 2nd block spills to NVMe.
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 64 * 1024 * 1024,
+            park_budget_bytes: (blk_bytes + 256) as u64,
+            nvme_dir: Some(dir.clone()),
+            nvme_max_bytes: Some((blk_bytes * 4) as u64),
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let k1: Vec<u32> = (0..129).collect();
+        let k2: Vec<u32> = (0..257).collect();
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &k1,
+                    AnchorKind::Root,
+                    &cancel,
+                    |b, _| Ok(Some(vec![(b + 1) as u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![1; 64]]
+                        }
+                    ))),
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &k2,
+                    AnchorKind::TurnPreThink,
+                    &cancel,
+                    |b, _| Ok(Some(vec![(b + 1) as u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![2; 64]]
+                        }
+                    ))),
+                )
+                .unwrap()
+        );
+
+        // Block 0 spilled from HostRam to NVMe; Block 1 sits in HostRam.
+        let c0 = store.anchors()[0].block_chunks[0];
+        let c1 = store.anchors()[1].block_chunks[1];
+        assert_eq!(store.block_tier(&c0), Some(BlockTier::Nvme));
+        assert_eq!(store.block_tier(&c1), Some(BlockTier::HostRam));
+        assert!(store.estimate_restore_ms(&store.anchors()[1]) > 0.0);
+        assert_eq!(store.catalog_hints().len(), 2);
+
+        // Corrupt block 1's sibling on NVMe (c0) and verify TurnPreThink (which needs c0+c1)
+        // cleanly drops and returns 0 without calling apply, and NVMe corruption is caught.
+        assert!(store.nvme_mut().unwrap().corrupt_slot_for_test(&c0));
+        let mut apply_called = false;
+        let prompt: Vec<u32> = (0..300).collect();
+        let restored = store
+            .restore_longest_prefix(&prompt, prompt.len() - 1, |_, _| {
+                apply_called = true;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        assert_eq!(restored, 0);
+        assert!(!apply_called, "corrupted NVMe block must never reach apply");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvme_spill_failure_rolls_back_ram_store_transactionally() {
+        let dir = temp_nvme_dir("rollback");
+        let (ns, ident) = test_ns_and_ident();
+        let blk_bytes = 2 * 128 * (256 + 16) * 2;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 64 * 1024 * 1024,
+            park_budget_bytes: (blk_bytes + 256) as u64,
+            nvme_dir: Some(dir.clone()),
+            nvme_max_bytes: Some((blk_bytes * 2) as u64),
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let k1: Vec<u32> = (0..129).collect();
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &k1,
+                    AnchorKind::Root,
+                    &cancel,
+                    |b, _| Ok(Some(vec![(b + 7) as u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![7; 64]]
+                        }
+                    ))),
+                )
+                .unwrap()
+        );
+        let c0 = store.anchors()[0].block_chunks[0];
+        let ram_used_before = store.ram_used_bytes();
+
+        // Inject NVMe failure when spilling c0 to admit c1.
+        store.nvme_mut().unwrap().set_inject_write_failure(true);
+        let k2: Vec<u32> = (0..257).collect();
+        let err = store
+            .save_anchor_with_blocks(
+                &k2,
+                AnchorKind::TurnPreThink,
+                &cancel,
+                |b, _| Ok(Some(vec![(b + 8) as u8; blk_bytes])),
+                || {
+                    Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![8; 64]],
+                        },
+                    )))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, EngError::Checkpoint(_)));
+        assert_eq!(store.anchors().len(), 1);
+        assert_eq!(store.block_tier(&c0), Some(BlockTier::HostRam));
+        assert_eq!(store.ram_used_bytes(), ram_used_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellation_mid_transfer_aborts_without_publishing_partial_anchor() {
+        let (ns, ident) = test_ns_and_ident();
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let cancel = AtomicBool::new(false);
+        let blk_bytes = 2 * 128 * (256 + 16) * 2;
+        let key: Vec<u32> = (0..257).collect();
+        let saved = store
+            .save_anchor_with_blocks(
+                &key,
+                AnchorKind::PostDecode,
+                &cancel,
+                |b, _| {
+                    if b == 1 {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    Ok(Some(vec![1u8; blk_bytes]))
+                },
+                || {
+                    Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![1; 64]],
+                        },
+                    )))
+                },
+            )
+            .unwrap();
+        assert!(!saved);
+        assert!(store.anchors().is_empty());
+        assert_eq!(store.ram_used_bytes(), 0);
+    }
+
+    #[test]
+    fn coding_100_turns_with_4_branching_subagents_and_nvme_spill_holds_budgets() {
+        let dir = std::env::temp_dir().join(format!(
+            "fifi_sp_100turns_{}_{}",
+            std::process::id(),
+            PARK_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (ns, ident) = test_ns_and_ident();
+        let blk_bytes = 2 * 128 * (256 + 16) * 2;
+        let gdn_size = 512u64;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 8 * gdn_size + 4096,
+            park_budget_bytes: 6 * (blk_bytes as u64 + 256),
+            nvme_dir: Some(dir.clone()),
+            nvme_max_bytes: Some(1024 * 1024),
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 256, true).unwrap();
+        let cancel = AtomicBool::new(false);
+        let d2h_reads = std::cell::Cell::new(0u64);
+
+        let block_bytes_for = |b: usize, key: &[u32]| -> Vec<u8> {
+            let tag = key[b * 128] as u8;
+            vec![tag ^ (b as u8); blk_bytes]
+        };
+        let gdn_for = |key: &[u32]| -> GdnSnapshot {
+            let sig = key.iter().fold(0u8, |acc, &x| acc.wrapping_add(x as u8));
+            GdnSnapshot {
+                buffers: vec![vec![sig; gdn_size as usize]],
+            }
+        };
+
+        // Shared 128-token repo prefix + 1 pending token.
+        let repo_root: Vec<u32> = (10..139u32).collect();
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &repo_root,
+                    AnchorKind::Root,
+                    &cancel,
+                    |b, _| {
+                        d2h_reads.set(d2h_reads.get() + 1);
+                        Ok(Some(block_bytes_for(b, &repo_root)))
+                    },
+                    || Ok(Some((Vec::new(), gdn_for(&repo_root)))),
+                )
+                .unwrap()
+        );
+
+        let mut prompt = repo_root.clone();
+        for turn in 1..=100u32 {
+            // Append user prompt segment (8 tokens), anchor TurnPreThink, simulate <think>+answer.
+            let seg: Vec<u32> = (0..8).map(|i| turn * 16 + i).collect();
+            prompt.extend_from_slice(&seg);
+            let pre_think_key = prompt.clone();
+
+            // Mid-stream cancel on turn 50 must not corrupt existing anchors.
+            if turn == 50 {
+                let c_flag = AtomicBool::new(true);
+                let res = store
+                    .save_anchor_with_blocks(
+                        &pre_think_key,
+                        AnchorKind::TurnPreThink,
+                        &c_flag,
+                        |b, _| Ok(Some(block_bytes_for(b, &pre_think_key))),
+                        || Ok(Some((Vec::new(), gdn_for(&pre_think_key)))),
+                    )
+                    .unwrap();
+                assert!(!res);
+            }
+
+            let d2h_before = d2h_reads.get();
+            assert!(
+                store
+                    .save_anchor_with_blocks(
+                        &pre_think_key,
+                        AnchorKind::TurnPreThink,
+                        &cancel,
+                        |b, _| {
+                            d2h_reads.set(d2h_reads.get() + 1);
+                            Ok(Some(block_bytes_for(b, &pre_think_key)))
+                        },
+                        || Ok(Some((Vec::new(), gdn_for(&pre_think_key)))),
+                    )
+                    .unwrap()
+            );
+            // Block 0 (repo_root) is already cached and never re-read from GPU!
+            let full_blocks = (pre_think_key.len() - 1) / 128;
+            assert!(d2h_reads.get() - d2h_before <= full_blocks as u64);
+
+            // Simulate assistant <think> + tool-call tokens & PostDecode save.
+            let mut post_key = pre_think_key.clone();
+            post_key.extend_from_slice(&[9000 + turn, 9500 + turn]);
+            assert!(
+                store
+                    .save_anchor_with_blocks(
+                        &post_key,
+                        AnchorKind::PostDecode,
+                        &cancel,
+                        |b, _| {
+                            d2h_reads.set(d2h_reads.get() + 1);
+                            Ok(Some(block_bytes_for(b, &post_key)))
+                        },
+                        || Ok(Some((Vec::new(), gdn_for(&post_key)))),
+                    )
+                    .unwrap()
+            );
+
+            // Next turn strips <think> and checks exact TurnPreThink restore.
+            let mut next_probe = pre_think_key.clone();
+            next_probe.push(777);
+            let matched = store
+                .restore_longest_prefix(&next_probe, next_probe.len() - 1, |anchor, loaded| {
+                    assert_eq!(anchor.key.as_ref(), pre_think_key.as_slice());
+                    assert_eq!(anchor.gdn, gdn_for(&pre_think_key));
+                    for (b, (_, bytes, _)) in loaded.iter().enumerate() {
+                        assert_eq!(bytes, &block_bytes_for(b, &pre_think_key));
+                    }
+                    Ok(vec![(BlockTier::HostRam, blk_bytes as u64, 1_000)])
+                })
+                .unwrap();
+            assert_eq!(matched, pre_think_key.len());
+
+            if turn % 25 == 0 {
+                // 4 branching subagents share repo_root while parent is parked.
+                for branch in 0..4u32 {
+                    let mut fork_key = repo_root.clone();
+                    fork_key.extend((0..128).map(|i| 50_000 + branch * 1000 + i));
+                    let sub_matched = store
+                        .restore_longest_prefix(&fork_key, fork_key.len() - 1, |anchor, loaded| {
+                            assert!(fork_key.starts_with(&anchor.key));
+                            for (b, (_, bytes, _)) in loaded.iter().enumerate() {
+                                assert_eq!(bytes, &block_bytes_for(b, &fork_key));
+                            }
+                            Ok(vec![(BlockTier::HostRam, blk_bytes as u64, 1_000)])
+                        })
+                        .unwrap();
+                    assert!(sub_matched >= repo_root.len());
+                    assert!(
+                        store
+                            .save_anchor_with_blocks(
+                                &fork_key,
+                                AnchorKind::Fork,
+                                &cancel,
+                                |b, _| {
+                                    d2h_reads.set(d2h_reads.get() + 1);
+                                    Ok(Some(block_bytes_for(b, &fork_key)))
+                                },
+                                || Ok(Some((Vec::new(), gdn_for(&fork_key)))),
+                            )
+                            .unwrap()
+                    );
+                }
+            }
+
+            assert!(store.anchors().len() <= 8);
+            assert!(store.total_gdn_bytes() <= 8 * gdn_size + 4096);
+            prompt = pre_think_key;
+        }
+
+        let snap = store.telemetry_arc().snapshot();
+        assert!(snap.block_dedup_reused_total >= 100);
+        assert!(snap.gdn_anchors_evicted_total > 0);
+        assert!(snap.anchor_hits_turn_pre_think >= 90);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn intra_tx_temp_pin_protects_clean_shadow_and_same_key_overwrite_checks_budget() {
+        let (ns, ident) = test_ns_and_ident();
+        let blk_bytes = 256usize;
+        // Budget holds 2 blocks cleanly; block 0 is a clean shadow from an evicted anchor.
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 4,
+            gdn_budget_bytes: 512,
+            park_budget_bytes: 2 * (blk_bytes as u64 + 64),
+            block_tokens: 128,
+            ..SessionParkConfig::default()
+        };
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).expect("store");
+        let cancel = AtomicBool::new(false);
+        let k1: Vec<u32> = (1..=129).collect();
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &k1,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |_, _| Ok(Some(vec![1u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0u8; 256]]
+                        }
+                    ))),
+                )
+                .unwrap()
+        );
+        // Same-key overwrite exceeding gdn_budget_bytes returns Ok(false) and preserves existing anchor.
+        assert!(
+            !store
+                .save_anchor_with_blocks(
+                    &k1,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |_, _| Ok(Some(vec![1u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0u8; 1024]]
+                        }
+                    ))),
+                )
+                .unwrap()
+        );
+        assert_eq!(store.anchors().len(), 1);
+
+        // Zero-block anchor restore must not increment restore_count_host_ram.
+        let k_short: Vec<u32> = vec![10, 11, 12, 13];
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &k_short,
+                    AnchorKind::Root,
+                    &cancel,
+                    |_, _| Ok(None),
+                    || Ok(Some((
+                        vec![vec![9u8; 8]],
+                        GdnSnapshot {
+                            buffers: vec![vec![0u8; 64]]
+                        }
+                    ))),
+                )
+                .unwrap()
+        );
+        let before_ram = store.telemetry_arc().snapshot().restore_count_host_ram;
+        let restored = store
+            .restore_longest_prefix(&[10, 11, 12, 13, 14], 5, |_, _| Ok(Vec::new()))
+            .unwrap();
+        assert_eq!(restored, 4);
+        assert_eq!(
+            store.telemetry_arc().snapshot().restore_count_host_ram,
+            before_ram
+        );
+    }
+
+    #[test]
+    fn rollback_preserves_unpinned_host_ram_block_evicted_before_cancel() {
+        let (ns, ident) = test_ns_and_ident();
+        let blk_bytes = 256usize;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 1,
+            gdn_budget_bytes: 512,
+            // Holds exactly 1 encoded block (389 B) so a 2nd evicts the unpinned HostRam shadow.
+            park_budget_bytes: (blk_bytes * 2) as u64,
+            nvme_dir: None,
+            block_tokens: 128,
+            ..SessionParkConfig::default()
+        };
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).expect("store");
+        let cancel = AtomicBool::new(false);
+
+        let k1: Vec<u32> = (1..=129).collect();
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &k1,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |_, _| Ok(Some(vec![1u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0u8; 64]]
+                        }
+                    ))),
+                )
+                .unwrap()
+        );
+        let c1 = store.anchors()[0].block_chunks[0];
+        // Evict anchor k1 (leaving c1 in HostRam as an unpinned clean shadow).
+        store.evict_anchor_at(0);
+        assert!(store.has_block(&c1));
+        let ram_before = store.ram_used_bytes();
+
+        // Save k2 (which inserts block c2 evicting unpinned c1), then cancel before commit.
+        let k2: Vec<u32> = (1001..=1129).collect();
+        let saved = store
+            .save_anchor_with_blocks(
+                &k2,
+                AnchorKind::PostDecode,
+                &cancel,
+                |_, _| Ok(Some(vec![2u8; blk_bytes])),
+                || {
+                    cancel.store(true, Ordering::SeqCst);
+                    Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0u8; 64]],
+                        },
+                    )))
+                },
+            )
+            .unwrap();
+        assert!(!saved);
+        assert!(store.has_block(&c1));
+        assert_eq!(store.block_tier(&c1), Some(BlockTier::HostRam));
+        assert_eq!(store.ram_used_bytes(), ram_before);
+    }
+}

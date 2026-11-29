@@ -11,6 +11,7 @@ use super::reqlog::RequestLog;
 use super::sampler_trace::TraceAligner;
 use super::wire::{FinishReason, ReplyParts, ToolCall, Usage};
 use crate::EngError;
+use crate::family::session_park::SessionParkReport;
 use crate::sched::job::{
     JobEvent, JobHandle, JobUsage, PrefillBankReport, PrefillPieces, PrefixReport,
 };
@@ -59,6 +60,7 @@ pub(crate) struct RunningJob {
     /// The top-two logit margin at the first decode position, read from the same `Finished`
     /// event (log-only); `None` when no draw happened or the pump never read the event.
     first_token_margin: Option<f32>,
+    session_park: Option<SessionParkReport>,
     calls: u32,
     /// The alignment replay of a traced reply: fed every batch's tokens,
     /// finished at `Done`. `None` on every request that did not arm capture.
@@ -97,6 +99,7 @@ impl RunningJob {
             dormant: None,
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
+            session_park: None,
             calls: 0,
             trace,
             log,
@@ -169,6 +172,7 @@ impl RunningJob {
                         self.dormant = usage.dormant.map(|d| *d);
                         self.prefill_pieces = usage.prefill_pieces;
                         self.first_token_margin = usage.first_token_margin;
+                        self.session_park = usage.session_park.as_deref().copied();
                     }
                     if let Some(step) = self.on_batch(&batch)? {
                         return Ok(step);
@@ -212,6 +216,7 @@ impl RunningJob {
                 dormant: None,
                 prefill_pieces: PrefillPieces::default(),
                 first_token_margin: None,
+                session_park: None,
             }),
         }
     }
@@ -252,6 +257,7 @@ impl RunningJob {
         };
         let usage = Usage::new(self.prompt_tokens, self.produced, self.reused);
         self.log.set_dormant(self.dormant);
+        self.log.set_session_park(self.session_park);
         self.log.done(
             finish,
             &usage,
@@ -579,6 +585,7 @@ mod tests {
                 dormant: None,
                 prefill_pieces: PrefillPieces::default(),
                 first_token_margin: None,
+                session_park: None,
             }))
             .expect("usage");
         drop(sender);
@@ -923,6 +930,7 @@ mod tests {
                 dormant: None,
                 prefill_pieces: PrefillPieces::default(),
                 first_token_margin: None,
+                session_park: None,
             }))
             .expect("usage");
         sender

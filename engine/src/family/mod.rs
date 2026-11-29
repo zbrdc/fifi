@@ -88,6 +88,7 @@ pub mod raon;
     reason = "the interface of the shared resident step: a family reaches it through its recipe as each family moves onto the step"
 )]
 pub(crate) mod recipe;
+pub(crate) mod session_park;
 pub(crate) mod slot_request;
 pub(crate) mod step;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]

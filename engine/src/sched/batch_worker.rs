@@ -17,6 +17,7 @@ use super::{
 use crate::EngError;
 use crate::family::executor::ExecutorOps;
 use crate::family::session::SaveKind;
+use crate::family::session_park::{AnchorKind, ParkReason, SessionParkReport};
 use crate::sched::job::{
     Job, JobEvent, JobUsage, PrefillPieces, QUEUE_CAPACITY, send_cancelled, send_data,
     send_terminal,
@@ -24,7 +25,7 @@ use crate::sched::job::{
 use crate::tokenizer::{DecodeBatch, DecodeFinish};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -341,11 +342,23 @@ fn cancelled<S>(slot: &mut Slot<S>) {
     }
 }
 
-fn remove_cancelled<S>(
-    slots: &mut Vec<Slot<S>>,
+fn park_and_give<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    mut session: E::Session,
+    reason: ParkReason,
+    cancel: &AtomicBool,
+) {
+    let _ = executor.park_idle_session(&mut session, reason, cancel);
+    pool.give(session);
+}
+
+fn remove_cancelled<E: ExecutorOps>(
+    executor: &mut E,
+    slots: &mut Vec<Slot<E::Session>>,
     index: usize,
     shared: &Shared,
-    pool: &mut Pool<'_, S>,
+    pool: &mut Pool<'_, E::Session>,
 ) -> bool {
     if !slots[index].job.generation.cancel.load(Ordering::SeqCst) {
         return false;
@@ -353,7 +366,13 @@ fn remove_cancelled<S>(
     let mut slot = slots.remove(index);
     cancelled(&mut slot);
     unregister(shared, &slot.job);
-    pool.give(slot.session);
+    park_and_give(
+        executor,
+        pool,
+        slot.session,
+        ParkReason::Cancelled,
+        &slot.job.generation.cancel,
+    );
     true
 }
 
@@ -374,9 +393,12 @@ fn setup_slot<E: ExecutorOps>(
         slot.job.prefix_boundary.is_some(),
     )?;
     let restore_started = Instant::now();
-    let restored = match slot.job.prefix_boundary {
-        Some(tip) => executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, tip)?,
-        None => 0,
+    let restored = if let Some(tip) = slot.job.prefix_boundary {
+        executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, tip)?
+    } else if executor.semantic_anchors_armed() {
+        executor.restore_prefix(&mut slot.session, &slot.job.prompt)?
+    } else {
+        0
     };
     if restored > 0 {
         shared
@@ -459,6 +481,7 @@ fn build_slot<E: ExecutorOps>(
             dormant: None,
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
+            session_park: None,
         },
         ready: false,
         finished: false,
@@ -617,11 +640,28 @@ fn prefill<E: ExecutorOps>(
         return Ok(());
     }
     if let Some((_, kind)) = slot.points.pop_front_if(|point| point.0 == end) {
-        executor.save_prefix(&slot.session, span(&slot.job.prompt, 0, end)?, kind)?;
+        let span_toks = span(&slot.job.prompt, 0, end)?;
+        executor.save_prefix(&slot.session, span_toks, kind)?;
+        if kind == SaveKind::Root && executor.semantic_anchors_armed() {
+            let _ = executor.save_semantic_anchor(
+                &slot.session,
+                span_toks,
+                AnchorKind::Root,
+                &slot.job.generation.cancel,
+            )?;
+        }
         sync_prefix_catalog(shared, executor);
     }
     refresh_report(executor, slot);
     if slot.cursor == slot.job.prompt.len() {
+        if executor.semantic_anchors_armed() && !slot.retried {
+            let _ = executor.save_semantic_anchor(
+                &slot.session,
+                &slot.job.prompt,
+                AnchorKind::TurnPreThink,
+                &slot.job.generation.cancel,
+            )?;
+        }
         slot.usage.prefill_bank = slot.prefill_bank.take();
     }
     Ok(())
@@ -1088,7 +1128,7 @@ fn work_loop<E: ExecutorOps>(
                 }
                 let pieces = grants[cold];
                 cold += 1;
-                if remove_cancelled(&mut slots, index, shared, &mut pool) {
+                if remove_cancelled(executor, &mut slots, index, shared, &mut pool) {
                     continue;
                 }
                 if pieces == 0 {
@@ -1184,7 +1224,7 @@ fn work_loop<E: ExecutorOps>(
                             }
                         }
                         if terminal {
-                            if remove_cancelled(&mut slots, index, shared, &mut pool) {
+                            if remove_cancelled(executor, &mut slots, index, shared, &mut pool) {
                                 continue;
                             }
                             // Classify only when the ceiling PROVES the piece cannot fit
@@ -1209,7 +1249,13 @@ fn work_loop<E: ExecutorOps>(
                                 );
                                 send_terminal(&slot.job.events, JobEvent::Error(error));
                                 unregister(shared, &slot.job);
-                                pool.give(slot.session);
+                                park_and_give(
+                                    executor,
+                                    &mut pool,
+                                    slot.session,
+                                    ParkReason::Cancelled,
+                                    &slot.job.generation.cancel,
+                                );
                                 continue;
                             }
                             // The ONE no-save recovery after exhaustion: record it, so the
@@ -1249,7 +1295,8 @@ fn work_loop<E: ExecutorOps>(
                                 return;
                             }
                             Err(EngError::MemoryPlan(message)) => {
-                                if remove_cancelled(&mut slots, index, shared, &mut pool) {
+                                if remove_cancelled(executor, &mut slots, index, shared, &mut pool)
+                                {
                                     continue;
                                 }
                                 let slot = slots.remove(index);
@@ -1261,14 +1308,26 @@ fn work_loop<E: ExecutorOps>(
                                 );
                                 send_terminal(&slot.job.events, JobEvent::Error(error));
                                 unregister(shared, &slot.job);
-                                pool.give(slot.session);
+                                park_and_give(
+                                    executor,
+                                    &mut pool,
+                                    slot.session,
+                                    ParkReason::Cancelled,
+                                    &slot.job.generation.cancel,
+                                );
                                 continue;
                             }
                             Err(other) => {
                                 let slot = slots.remove(index);
                                 send_terminal(&slot.job.events, JobEvent::Error(other));
                                 unregister(shared, &slot.job);
-                                pool.give(slot.session);
+                                park_and_give(
+                                    executor,
+                                    &mut pool,
+                                    slot.session,
+                                    ParkReason::Cancelled,
+                                    &slot.job.generation.cancel,
+                                );
                                 continue;
                             }
                         }
@@ -1280,7 +1339,13 @@ fn work_loop<E: ExecutorOps>(
                         let slot = slots.remove(index);
                         send_terminal(&slot.job.events, JobEvent::Error(error));
                         unregister(shared, &slot.job);
-                        pool.give(slot.session);
+                        park_and_give(
+                            executor,
+                            &mut pool,
+                            slot.session,
+                            ParkReason::Cancelled,
+                            &slot.job.generation.cancel,
+                        );
                         continue;
                     }
                 }
@@ -1415,7 +1480,13 @@ fn work_loop<E: ExecutorOps>(
             })
             .collect();
         for slot in refused {
-            pool.give(slot.session);
+            park_and_give(
+                executor,
+                &mut pool,
+                slot.session,
+                ParkReason::Cancelled,
+                &slot.job.generation.cancel,
+            );
         }
         if !emitted {
             continue;
@@ -1433,20 +1504,34 @@ fn work_loop<E: ExecutorOps>(
             continue;
         }
         let done: Vec<Slot<E::Session>> = slots
-            .extract_if(.., |slot| {
-                if slot.slow || slot.finished {
-                    if !slot.slow {
-                        slot.usage.dormant = dormant_snapshot.map(Box::new);
-                        send_terminal(&slot.job.events, JobEvent::Finished(slot.usage.clone()));
-                    }
-                    unregister(shared, &slot.job);
-                    true
-                } else {
-                    false
-                }
-            })
+            .extract_if(.., |slot| slot.slow || slot.finished)
             .collect();
-        for slot in done {
+        for mut slot in done {
+            if !slot.slow {
+                slot.usage.dormant = dormant_snapshot.map(Box::new);
+                if let Err(error) = executor.park_idle_session(
+                    &mut slot.session,
+                    ParkReason::IdleTurnEnd,
+                    &slot.job.generation.cancel,
+                ) && matches!(error, EngError::Backend { .. })
+                {
+                    native_failed(shared, jobs, &error);
+                    return;
+                }
+                if executor.session_parking_armed() || executor.semantic_anchors_armed() {
+                    slot.usage.session_park = executor
+                        .session_park_telemetry_arc()
+                        .map(|tel| Box::new(SessionParkReport::from(tel.snapshot())));
+                }
+                send_terminal(&slot.job.events, JobEvent::Finished(slot.usage.clone()));
+                unregister(shared, &slot.job);
+            } else {
+                let _ = executor.park_idle_session(
+                    &mut slot.session,
+                    ParkReason::Cancelled,
+                    &slot.job.generation.cancel,
+                );
+            }
             pool.give(slot.session);
         }
     }

@@ -8,10 +8,13 @@ use super::super::{
 };
 use super::QwenResidentStep;
 use crate::family::kv_disk::DiskOwner;
+use crate::family::session_park::{
+    admission_budget, byte_limit, default_pin_bytes as shared_default_pin_bytes,
+    planned_entries as shared_planned_entries, second_tiered_entry_refusal,
+};
 use crate::family::{executor::ExecutorOps, graph_state::book::Health};
 use crate::{
     EngError,
-    family::mem::HostFacts,
     family::session::{
         DecodeSession, PrefixIdentity, PrefixSlot, SaveKind, StoreLimits, shadow_block_lcp_enabled,
     },
@@ -21,17 +24,6 @@ use std::time::Instant;
 const TIERED_EXTRA_BYTES_ENV: &str = "Q36_TIERED_PREFIX_EXTRA_BYTES";
 const PIN_BYTES_ENV: &str = "Q36_CUDA_PINNED_PREFIX_BYTES";
 
-fn byte_limit(name: &str, value: Option<&std::ffi::OsStr>) -> Result<Option<usize>, EngError> {
-    let Some(value) = value else { return Ok(None) };
-    let bytes = value
-        .to_str()
-        .and_then(|value| value.trim().parse().ok())
-        .ok_or_else(|| EngError::BadRequest(format!("{name} must be an unsigned byte count")))?;
-    Ok(Some(bytes))
-}
-
-// Production reads the admission budget instead; this parser stays as the pinned-prefix
-// test seam for the malformed-figure refusals below.
 #[cfg(test)]
 fn mem_available(contents: &str) -> Option<usize> {
     let value = contents
@@ -45,80 +37,12 @@ fn mem_available(contents: &str) -> Option<usize> {
     kib.checked_mul(1024)
 }
 
-/// The default pinned-pool byte cap: every retained entry up to `MAX_RETAINED` plus the staging
-/// slot, and never more than half of the admission budget, which stays for the weights' host
-/// tier and the pageable paths. No budget (a failed probe) plans no pool.
 fn default_pin_bytes(checkpoint: usize, available: Option<usize>) -> usize {
-    let full = checkpoint.saturating_mul(MAX_RETAINED + 1);
-    full.min(available.unwrap_or(0) / 2)
+    shared_default_pin_bytes(checkpoint, available, MAX_RETAINED)
 }
 
-/// The retained entries (`1..=MAX_RETAINED`) that `limit` bytes and the host budget can hold
-/// beside one staging slot and `HOST_HEADROOM`, or 0 when not even one fits.
 fn planned_entries(checkpoint: usize, limit: usize, available: Option<usize>) -> usize {
-    if checkpoint == 0 {
-        return 0;
-    }
-    let retained = (limit / checkpoint).saturating_sub(1).min(MAX_RETAINED);
-    if retained == 0 {
-        return 0;
-    }
-    for retained in (1..=retained).rev() {
-        let required = checkpoint
-            .checked_mul(retained + 1)
-            .and_then(|bytes| bytes.checked_add(HOST_HEADROOM));
-        if required.is_some_and(|bytes| available.is_some_and(|free| free >= bytes)) {
-            return retained;
-        }
-    }
-    0
-}
-
-/// The admission probe's available budget in bytes, shared by the pinned-prefix and
-/// tiered-prefix planners. A failed probe logs `refused` (each planner states its own
-/// fallback) and reads as no budget.
-fn admission_budget(probe: &'static str, refused: &str) -> Option<usize> {
-    HostFacts::read(probe, "Qwen36")
-        .map(|admission| usize::try_from(admission.budget()).ok())
-        .inspect_err(|error| {
-            eprintln!("q36 cuda: {probe} host probe failed ({error:?}); {refused}")
-        })
-        .ok()
-        .flatten()
-}
-
-/// The budget must cover the additional pageable snapshot payload and its token key at full
-/// context, and host memory must fit both entries plus headroom because neither has been
-/// allocated at startup. Returns the refusal cause for the one-entry log, or `None` when the
-/// second entry fits.
-fn second_tiered_entry_refusal(
-    payload: usize,
-    capacity: usize,
-    extra_budget: usize,
-    available: Option<usize>,
-) -> Option<&'static str> {
-    if payload == 0 {
-        return Some("the checkpoint payload is zero");
-    }
-    let Some(key) = capacity
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(size_of::<u32>()))
-    else {
-        return Some("the full-context token key overflows");
-    };
-    let Some(entry) = payload.checked_add(key) else {
-        return Some("the entry size overflows");
-    };
-    if entry > extra_budget {
-        return Some("the extra budget is below the entry size");
-    }
-    match entry
-        .checked_mul(2)
-        .and_then(|both| both.checked_add(HOST_HEADROOM))
-    {
-        Some(required) if available.is_some_and(|free| free >= required) => None,
-        _ => Some("available host memory is below two entries plus headroom"),
-    }
+    shared_planned_entries(checkpoint, limit, available, MAX_RETAINED)
 }
 
 impl QwenResidentStep<'_> {
@@ -126,6 +50,15 @@ impl QwenResidentStep<'_> {
     /// written to disk and nothing is read from it.
     pub(crate) fn set_prefix_identity(&mut self, identity: crate::family::session::PrefixIdentity) {
         self.prefix_identity = identity;
+        if let Some(park) = &mut self.park {
+            let attn = &self.res.dims.shape.attn;
+            park.set_qwen36_identity(
+                self.state.layout(),
+                attn.rotary_dim,
+                attn.theta,
+                &self.prefix_identity,
+            );
+        }
     }
 
     pub(crate) fn prefix_identity(&self) -> crate::family::session::PrefixIdentity {

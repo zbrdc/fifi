@@ -613,6 +613,24 @@ impl LoopStep<'_> {
         Ok(())
     }
 
+    pub(crate) fn open_session_park(&self) -> Result<Option<crate::family::session_park::SessionParkStore>, EngError> {
+        crate::family::session_park::SessionParkStore::from_loop_step_env(&self.ctx, &self.spec, self.q8_kv)
+    }
+
+    pub(crate) fn sync_for_reclaim(&self) -> Result<(), EngError> { self.stream.synchronize() }
+
+    pub(crate) fn park_save_anchor(&self, park: &mut crate::family::session_park::SessionParkStore, key: &[u32], kind: crate::family::session_park::AnchorKind, cancel: &std::sync::atomic::AtomicBool) -> Result<bool, EngError> {
+        if self.dormant.is_some() { return Ok(false); }
+        park.save_loop_step_anchor(&self.ctx, &self.stream, &self.state, key, kind, cancel)
+    }
+
+    pub(crate) fn park_restore_anchor(&mut self, park: &mut crate::family::session_park::SessionParkStore, prompt: &[u32], limit: usize) -> Result<usize, EngError> {
+        if self.dormant.is_some() { return Ok(0); }
+        let n = park.restore_loop_step_anchor(&self.ctx, &self.stream, &self.state, prompt, limit)?;
+        if n > 0 { self.rows.core.cur.set(0); }
+        Ok(n)
+    }
+
     /// Whether this step can run batched multi-sequence decode windows (up to 16 rows in one trunk
     /// pass). Opt out with `FIFI_STEP_BATCHED_WINDOW=0`.
     pub(crate) fn can_batch_window(&self) -> bool {

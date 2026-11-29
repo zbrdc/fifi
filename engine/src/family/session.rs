@@ -200,6 +200,18 @@ impl DecodeSession {
         self.restored_prefix
     }
 
+    /// Updates token-side session state after restoring a semantic GDN anchor covering `key`.
+    pub(crate) fn apply_restored_prefix(&mut self, key: &[u32]) {
+        if let Some(&pending) = key.last() {
+            self.history.clear();
+            self.history.extend_from_slice(key);
+            self.prompt_len = key.len();
+            self.pending = Some(pending);
+            self.finished = false;
+            self.restored_prefix = None;
+        }
+    }
+
     /// Consumes one non-empty prompt chunk. It rejects a prompt of `context_limit` tokens or more
     /// before it feeds a token. The last token of the chunk stays pending.
     pub(crate) fn prefill(

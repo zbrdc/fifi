@@ -543,6 +543,21 @@ impl<'a> BorrowedLoader<'a> {
             host_expert_bytes,
         )
     }
+
+    pub(crate) fn load_native_dense(
+        ctx: &'a std::rc::Rc<CudaContext>,
+        weights: &GgufWeights,
+        names: &[String],
+        dense: &[String],
+    ) -> Result<CudaWeights, EngError> {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let drefs: Vec<&str> = dense.iter().map(String::as_str).collect();
+        let opts = LoadOptions {
+            layout: WeightLayout::Native,
+            ..LoadOptions::default()
+        };
+        Self::new(ctx)?.load_sliced_dense(weights, &refs, &drefs, opts, &[], 0)
+    }
 }
 
 impl CudaProjector {

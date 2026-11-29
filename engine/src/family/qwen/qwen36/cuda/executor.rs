@@ -286,11 +286,13 @@ impl ExecutorOps for QwenResidentStep<'_> {
 
     fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
         let limits = self.prefix_limits();
-        if limits.entries == 0 && limits.roots == 0 {
-            return Vec::new();
-        }
-        let path = self.prefill_path();
-        self.prefix.catalog_for_path(&path, |_| None)
+        let mut out = if limits.entries > 0 || limits.roots > 0 {
+            self.prefix.catalog_for_path(&self.prefill_path(), |_| None)
+        } else {
+            Vec::new()
+        };
+        crate::family::session_park::merge_park_catalog(&mut out, self.park.as_ref());
+        out
     }
 
     /// Copies the saved entry into the reset state when the session rules accept the prompt.
@@ -339,7 +341,7 @@ impl QwenResidentStep<'_> {
 
     /// The numeric path with the load identity: a state restores only under the path and the
     /// load that saved it.
-    fn prefill_path(&self) -> (CudaPrefillPath, PrefixIdentity) {
+    pub(super) fn prefill_path(&self) -> (CudaPrefillPath, PrefixIdentity) {
         (
             CudaPrefillPath::Steps(self.state_layout().kv.mode),
             self.prefix_identity(),

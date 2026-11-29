@@ -14,6 +14,7 @@
 use crate::EngError;
 use crate::family::executor::GenerationState;
 use crate::family::session::SaveKind;
+use crate::family::session_park::SessionParkReport;
 use crate::tokenizer::{DecodeBatch, DecodeFinish};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,6 +61,9 @@ pub(crate) struct JobUsage {
     /// recorded only the selected token id (no runner-up logit). A small value is the flip
     /// risk behind greedy divergence between serving paths.
     pub(crate) first_token_margin: Option<f32>,
+    /// Session parking and semantic GDN anchor facts for the request (log-only, `None` when
+    /// unarmed).
+    pub(crate) session_park: Option<Box<SessionParkReport>>,
 }
 
 /// The prefill piece shape of one request, for the request log's `prefill_pieces` and
@@ -330,6 +334,10 @@ impl Default for PrefixReport {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "JobUsage is boxed-reported once on finish while Batch stays lean"
+)]
 #[derive(Debug, PartialEq)]
 pub(crate) enum JobEvent {
     /// The engine thread dequeued the job and started work on it. Lets
@@ -479,6 +487,7 @@ pub(super) fn send_cancelled(events: &mpsc::Sender<JobEvent>, prompt_tokens: u32
             dormant: None,
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
+            session_park: None,
         }),
     );
 }
@@ -511,6 +520,7 @@ mod tests {
             dormant: None,
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
+            session_park: None,
         })
     }
 

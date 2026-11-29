@@ -8,6 +8,7 @@ use crate::family::session::{
     self, DecodeSession, Kept, Limits, PrefixStore, SaveKind, SnapshotBudget, StoreLimits,
     TokenStepper,
 };
+use crate::family::session_park::{AnchorKind, ParkReason, SessionParkTelemetry};
 use crate::family::speculate::budget::DraftBudget;
 use crate::family::speculate::driver::{Drafter, Speculator, WindowModel};
 use crate::sched::job::{PrefillBankReport, PrefixReport};
@@ -338,6 +339,37 @@ pub(crate) trait ExecutorOps {
     fn background_step(&mut self) {}
     /// Finishes the background work before the engine thread ends, within a bound.
     fn background_drain(&mut self) {}
+    /// Whether idle-session parking with physical VRAM and lease reclamation is armed.
+    fn session_parking_armed(&self) -> bool {
+        false
+    }
+    /// Whether budgeted semantic GDN anchors are armed.
+    fn semantic_anchors_armed(&self) -> bool {
+        false
+    }
+    /// Anchors exact KV blocks and GDN state at a semantic turn/root boundary.
+    fn save_semantic_anchor(
+        &mut self,
+        _st: &Self::Session,
+        _key: &[u32],
+        _kind: AnchorKind,
+        _cancel: &AtomicBool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    /// Parks an idle session, optionally anchoring `PostDecode` and reclaiming GPU buffers + cell leases.
+    fn park_idle_session(
+        &mut self,
+        _st: &mut Self::Session,
+        _reason: ParkReason,
+        _cancel: &AtomicBool,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Shared atomic telemetry handle for `/metrics`, when parking or semantic anchors are armed.
+    fn session_park_telemetry_arc(&self) -> Option<Arc<SessionParkTelemetry>> {
+        None
+    }
     /// The largest prompt, in tokens, that the session budget could still admit for a fresh attempt
     /// of `st`: the pool-derived effective ceiling, not the configured context limit. The worker
     /// reports it as `PromptTooLong::limit_tokens` when an admission cannot be served even after

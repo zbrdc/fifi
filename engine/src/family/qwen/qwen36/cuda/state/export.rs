@@ -144,35 +144,7 @@ pub(crate) fn plane_sizes(
         .collect())
 }
 
-/// A zeroed host buffer of `len` bytes. `try_reserve_exact` returns an error (a capacity overflow
-/// or an allocation failure) where `vec![0u8; len]` and `Vec::resize` abort the process, so a huge
-/// or denied export becomes a `MemoryPlan` refusal -- which a prefix save turns into `Ok(false)`
-/// instead of killing the engine. `f32_from_le` and `f32_to_le` stay as they are: they allocate at
-/// most one layer's vectors (about 2 MB per layer) from bytes the caller already holds.
-pub(crate) fn host_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).map_err(|error| {
-        EngError::MemoryPlan(format!("export_state: {len} host bytes: {error}"))
-    })?;
-    bytes.resize(len, 0);
-    Ok(bytes)
-}
-
-pub(crate) fn f32_from_le(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<F32>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect()
-}
-
-pub(crate) fn f32_to_le(values: &[f32]) -> Vec<u8> {
-    values
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect()
-}
+pub(crate) use crate::family::session_park::{f32_from_le, f32_to_le, host_zeroed};
 
 impl ResidentState {
     /// Copies the committed state (slot 0 and the first `tokens` KV positions) to the host.
@@ -260,11 +232,30 @@ impl ResidentState {
         self.clear_delta(stream, 1)?;
         let pool = self.layout.delta;
         for (ordinal, layer) in exported.delta.iter().enumerate() {
-            self.write_f32(stream, pool.rec_offset(0, ordinal)?, &layer.recurrent)?;
-            self.write_f32(stream, pool.conv_offset(0, ordinal)?, &layer.conv)?;
+            self.delta.write_at(
+                stream,
+                pool.rec_offset(0, ordinal)?,
+                &f32_to_le(&layer.recurrent),
+            )?;
+            self.delta.write_at(
+                stream,
+                pool.conv_offset(0, ordinal)?,
+                &f32_to_le(&layer.conv),
+            )?;
         }
         for (ordinal, layer) in exported.kv.iter().enumerate() {
-            self.import_kv(stream, ordinal, exported.tokens, layer)?;
+            let ranges = self.layout.kv.prefix_ranges(ordinal, exported.tokens)?;
+            for (&plane, bytes) in self.layout.kv.planes().iter().zip(&layer.planes) {
+                let mut at = 0;
+                for r in ranges.iter().filter(|r| r.plane == plane && r.bytes > 0) {
+                    self.resident_kv()?.write_at(
+                        stream,
+                        r.device_offset,
+                        &bytes[at..at + r.bytes],
+                    )?;
+                    at += r.bytes;
+                }
+            }
         }
         self.book.finish_overwrite(exported.tokens);
         Ok(())
@@ -273,48 +264,24 @@ impl ResidentState {
         let ranges = self.layout.kv.prefix_ranges(ordinal, self.book.tokens())?;
         let mut planes = Vec::new();
         for &plane in self.layout.kv.planes() {
-            // One fallible allocation per plane: the runs fill it at their offsets.
             let total: usize = ranges
                 .iter()
-                .filter(|range| range.plane == plane)
-                .map(|range| range.bytes)
+                .filter(|r| r.plane == plane)
+                .map(|r| r.bytes)
                 .sum();
             let mut bytes = host_zeroed(total)?;
             let mut at = 0;
-            for range in ranges.iter().filter(|range| range.plane == plane) {
-                if range.bytes > 0 {
-                    self.resident_kv()?.read_at(
-                        stream,
-                        range.device_offset,
-                        &mut bytes[at..at + range.bytes],
-                    )?;
-                }
-                at += range.bytes;
+            for r in ranges.iter().filter(|r| r.plane == plane && r.bytes > 0) {
+                self.resident_kv()?.read_at(
+                    stream,
+                    r.device_offset,
+                    &mut bytes[at..at + r.bytes],
+                )?;
+                at += r.bytes;
             }
             planes.push(bytes);
         }
         Ok(KvExport { planes })
-    }
-    fn import_kv(
-        &self,
-        stream: &DeviceStream,
-        ordinal: usize,
-        tokens: usize,
-        layer: &KvExport,
-    ) -> Result<(), EngError> {
-        let ranges = self.layout.kv.prefix_ranges(ordinal, tokens)?;
-        for (&plane, bytes) in self.layout.kv.planes().iter().zip(&layer.planes) {
-            let mut at = 0;
-            for range in ranges.iter().filter(|range| range.plane == plane) {
-                if range.bytes > 0 {
-                    let part = &bytes[at..at + range.bytes];
-                    self.resident_kv()?
-                        .write_at(stream, range.device_offset, part)?;
-                }
-                at += range.bytes;
-            }
-        }
-        Ok(())
     }
     fn read_f32(
         &self,
@@ -322,19 +289,11 @@ impl ResidentState {
         offset: usize,
         values: usize,
     ) -> Result<Vec<f32>, EngError> {
-        let byte_len = values.checked_mul(F32).ok_or_else(|| {
+        let len = values.checked_mul(F32).ok_or_else(|| {
             EngError::MemoryPlan(format!("export_state: {values} f32 values overflow usize"))
         })?;
-        let mut bytes = host_zeroed(byte_len)?;
+        let mut bytes = host_zeroed(len)?;
         self.delta.read_at(stream, offset, &mut bytes)?;
         Ok(f32_from_le(&bytes))
-    }
-    fn write_f32(
-        &self,
-        stream: &DeviceStream,
-        offset: usize,
-        values: &[f32],
-    ) -> Result<(), EngError> {
-        self.delta.write_at(stream, offset, &f32_to_le(values))
     }
 }

@@ -172,6 +172,8 @@ struct Shared {
     slo: crate::sched::slo::SloTracker,
     /// Opt-in dormant KV recall telemetry snapshot (`None` when dormant recall is inactive).
     dormant: Mutex<Option<crate::sched::job::DormantReport>>,
+    /// Optional telemetry for idle-session parking and semantic GDN anchors.
+    session_park: OnceLock<Arc<crate::family::session_park::SessionParkTelemetry>>,
 }
 
 struct ActiveJob {
@@ -198,6 +200,7 @@ impl Shared {
             admission: crate::sched::admission::AdmissionCounters::default(),
             slo: crate::sched::slo::SloTracker::default(),
             dormant: Mutex::new(None),
+            session_park: OnceLock::new(),
         }
     }
 
@@ -469,6 +472,7 @@ impl EngineHandle {
             admission: self.shared.admission.snapshot(),
             slo: self.shared.slo.snapshot(),
             dormant: *lock(&self.shared.dormant),
+            session_park: self.shared.session_park.get().map(|tel| tel.snapshot()),
         }
     }
 }
@@ -483,6 +487,7 @@ pub(crate) struct EngineMetricsSnapshot {
     pub(crate) admission: crate::sched::admission::AdmissionSnapshot,
     pub(crate) slo: crate::sched::slo::SloSnapshot,
     pub(crate) dormant: Option<crate::sched::job::DormantReport>,
+    pub(crate) session_park: Option<crate::family::session_park::SessionParkSnapshot>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -807,6 +812,9 @@ fn work<E, F>(
         let _ = shared.effective.set(rows);
     }
     shared.update_dormant(executor.dormant_report());
+    if let Some(tel) = executor.session_park_telemetry_arc() {
+        let _ = shared.session_park.set(tel);
+    }
     shared.set_state(EngineState::Ready);
     shared.clear_load_stage();
     // The engine reports its own prefix capability to the one-shot note: the
@@ -1381,6 +1389,7 @@ fn run_job<E: ExecutorOps>(
                     dormant: dormant.map(Box::new),
                     prefill_pieces: pieces,
                     first_token_margin: generation.sampler.first_top2_margin(),
+                    session_park: None,
                 }),
             );
             return EngineState::Ready;
@@ -2336,6 +2345,7 @@ mod tests {
             dormant: None,
             prefill_pieces: pieces,
             first_token_margin: None,
+            session_park: None,
         })
     }
 
@@ -2867,6 +2877,7 @@ mod tests {
                     dormant: None,
                     prefill_pieces: PrefillPieces::default(),
                     first_token_margin: None,
+                    session_park: None,
                 }),
             ]
         );

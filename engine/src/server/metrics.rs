@@ -350,6 +350,13 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
     );
 
     render_dormant_metrics(&mut out, &rows);
+    if rows.iter().any(|r| {
+        r.snapshot
+            .session_park
+            .is_some_and(|sp| sp.armed || sp.any_nonzero())
+    }) {
+        render_session_park_metrics(&mut out, &rows);
+    }
 
     if let Some(nvml) = state.nvml_telemetry() {
         render_nvml_metrics(&mut out, &nvml.snapshot());
@@ -540,6 +547,246 @@ fn render_dormant_metrics(out: &mut String, rows: &[EngineRow]) {
             |d| d.peer.bytes_spilled,
         );
     }
+}
+
+fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
+    let active_rows: Vec<&EngineRow> = rows
+        .iter()
+        .filter(|r| {
+            r.snapshot
+                .session_park
+                .is_some_and(|sp| sp.armed || sp.any_nonzero())
+        })
+        .collect();
+    if active_rows.is_empty() {
+        return;
+    }
+
+    fn write_sp_scalar<T: std::fmt::Display>(
+        out: &mut String,
+        name: &str,
+        help: &str,
+        kind: &str,
+        rows: &[&EngineRow],
+        value: impl Fn(&crate::family::session_park::SessionParkSnapshot) -> T,
+    ) {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        for row in rows {
+            if let Some(sp) = &row.snapshot.session_park {
+                let _ = writeln!(
+                    out,
+                    "{name}{{{}}} {}",
+                    labels(&row.id, &row.model),
+                    value(sp)
+                );
+            }
+        }
+    }
+
+    fn write_sp_labeled<const N: usize, T: std::fmt::Display>(
+        out: &mut String,
+        name: &str,
+        help: &str,
+        kind: &str,
+        label_key: &str,
+        rows: &[&EngineRow],
+        series: impl Fn(&crate::family::session_park::SessionParkSnapshot) -> [(&'static str, T); N],
+    ) {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        for row in rows {
+            if let Some(sp) = &row.snapshot.session_park {
+                let base = labels(&row.id, &row.model);
+                for (lval, val) in series(sp) {
+                    let _ = writeln!(out, "{name}{{{base},{label_key}=\"{lval}\"}} {val}");
+                }
+            }
+        }
+    }
+
+    write_sp_labeled(
+        out,
+        "fifi_honeycomb_parked_sessions_total",
+        "Idle sessions parked with physical GPU state reclamation, by park reason.",
+        "counter",
+        "reason",
+        &active_rows,
+        |sp| {
+            [
+                ("idle_turn_end", sp.park_idle_turn_end),
+                ("cancelled", sp.park_cancelled),
+                ("memory_pressure", sp.park_memory_pressure),
+                ("seed_idle", sp.park_seed_idle),
+            ]
+        },
+    );
+    write_sp_labeled(
+        out,
+        "fifi_honeycomb_parked_blocks",
+        "Currently parked 128-token KV blocks resident in each storage tier.",
+        "gauge",
+        "tier",
+        &active_rows,
+        |sp| {
+            [
+                ("peer", sp.parked_blocks_peer),
+                ("host_ram", sp.parked_blocks_host_ram),
+                ("nvme", sp.parked_blocks_nvme),
+            ]
+        },
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_reclaimed_vram_bytes_total",
+        "Cumulative device KV and GDN buffer bytes reclaimed by session parking.",
+        "counter",
+        &active_rows,
+        |sp| sp.reclaimed_vram_bytes_total,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_reclaimed_cells_total",
+        "Cumulative CellPool cells released by idle-session parking.",
+        "counter",
+        &active_rows,
+        |sp| sp.reclaimed_cells_total,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_reclaim_duration_seconds_sum",
+        "Cumulative wall time spent syncing and reclaiming parked session resources in seconds.",
+        "counter",
+        &active_rows,
+        |sp| format!("{:.9}", (sp.reclaim_duration_ns_total as f64) / 1.0e9),
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_reclaim_count_total",
+        "Total idle-session resource reclamation operations completed.",
+        "counter",
+        &active_rows,
+        |sp| sp.reclaim_count_total,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_peak_allocated_cells",
+        "High-water mark of simultaneously leased GPU CellPool cells.",
+        "gauge",
+        &active_rows,
+        |sp| sp.peak_allocated_cells,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_live_allocated_cells",
+        "Currently leased GPU CellPool cells across active sessions.",
+        "gauge",
+        &active_rows,
+        |sp| sp.live_allocated_cells,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_alloc_deferrals_total",
+        "Total session admission or growth refusals caused by exhausted CellPool or VRAM capacity.",
+        "counter",
+        &active_rows,
+        |sp| sp.alloc_deferrals_total,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_block_dedup_reused_total",
+        "Cumulative 128-token KV blocks skipped during parking because identical content-addressed blocks already existed.",
+        "counter",
+        &active_rows,
+        |sp| sp.block_dedup_reused_total,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_honeycomb_block_writes_total",
+        "Cumulative new 128-token KV blocks written to host/tier storage during parking.",
+        "counter",
+        &active_rows,
+        |sp| sp.block_writes_total,
+    );
+    write_sp_labeled(
+        out,
+        "fifi_honeycomb_restore_count_total",
+        "Cumulative 128-token KV block restorations by source tier.",
+        "counter",
+        "tier",
+        &active_rows,
+        |sp| {
+            [
+                ("peer", sp.restore_count_peer),
+                ("host_ram", sp.restore_count_host_ram),
+                ("nvme", sp.restore_count_nvme),
+            ]
+        },
+    );
+    write_sp_labeled(
+        out,
+        "fifi_honeycomb_restore_duration_seconds_sum",
+        "Cumulative block restoration duration by source tier in seconds.",
+        "counter",
+        "tier",
+        &active_rows,
+        |sp| {
+            [
+                (
+                    "peer",
+                    format!("{:.9}", (sp.restore_duration_ns_peer as f64) / 1.0e9),
+                ),
+                (
+                    "host_ram",
+                    format!("{:.9}", (sp.restore_duration_ns_host_ram as f64) / 1.0e9),
+                ),
+                (
+                    "nvme",
+                    format!("{:.9}", (sp.restore_duration_ns_nvme as f64) / 1.0e9),
+                ),
+            ]
+        },
+    );
+    write_sp_scalar(
+        out,
+        "fifi_gdn_anchors_live",
+        "Currently retained semantic GDN anchors in Host RAM.",
+        "gauge",
+        &active_rows,
+        |sp| sp.gdn_anchors_live,
+    );
+    write_sp_scalar(
+        out,
+        "fifi_gdn_anchors_bytes",
+        "Total Host RAM bytes held by retained semantic GDN recurrent/conv state and tail rows.",
+        "gauge",
+        &active_rows,
+        |sp| sp.gdn_anchors_bytes,
+    );
+    write_sp_labeled(
+        out,
+        "fifi_gdn_anchor_hits_total",
+        "Total semantic GDN anchor restoration hits by anchor kind.",
+        "counter",
+        "kind",
+        &active_rows,
+        |sp| {
+            [
+                ("root", sp.anchor_hits_root),
+                ("turn_pre_think", sp.anchor_hits_turn_pre_think),
+                ("post_decode", sp.anchor_hits_post_decode),
+                ("fork", sp.anchor_hits_fork),
+            ]
+        },
+    );
+    write_sp_scalar(
+        out,
+        "fifi_gdn_anchors_evicted_total",
+        "Cumulative semantic GDN anchors retired or evicted under anchor count/byte budgets.",
+        "counter",
+        &active_rows,
+        |sp| sp.gdn_anchors_evicted_total,
+    );
 }
 
 fn gpu_labels(id: &GpuIdentity) -> String {
@@ -1044,6 +1291,7 @@ mod tests {
             admission: Default::default(),
             slo: Default::default(),
             dormant: None,
+            session_park: None,
         };
         let mut out = String::new();
         render_dormant_metrics(
@@ -1304,5 +1552,59 @@ mod tests {
         assert!(!text.contains("fifi_gpu_idle_energy_joules_total"));
         assert!(!text.contains("fifi_serving_gpu_total_tokens_per_joule"));
         assert!(!text.contains("fifi_serving_gpu_decode_tokens_per_joule_request_level"));
+        assert!(!text.contains("fifi_honeycomb_"));
+        assert!(!text.contains("fifi_gdn_anchor"));
+    }
+
+    #[test]
+    fn session_park_metrics_render_when_armed_and_omit_when_absent() {
+        let mut row = EngineRow {
+            id: "e1".into(),
+            model: "qwen36".into(),
+            snapshot: crate::sched::worker::EngineMetricsSnapshot {
+                state: EngineState::Ready,
+                live: 0,
+                queued: 0,
+                ticks: Default::default(),
+                admission: Default::default(),
+                slo: Default::default(),
+                dormant: None,
+                session_park: None,
+            },
+        };
+        let mut out = String::new();
+        render_session_park_metrics(&mut out, std::slice::from_ref(&row));
+        assert!(out.is_empty());
+
+        let tel = crate::family::session_park::SessionParkTelemetry::default();
+        tel.set_armed(true);
+        tel.record_park(
+            crate::family::session_park::ParkReason::IdleTurnEnd,
+            4096,
+            128,
+        );
+        tel.record_reclaim_duration(2_500_000);
+        tel.set_allocated_cells(256);
+        tel.set_allocated_cells(64);
+        tel.record_anchor_hit(crate::family::session_park::AnchorKind::TurnPreThink);
+        tel.set_anchor_gauges(3, 12_288);
+        row.snapshot.session_park = Some(tel.snapshot());
+
+        render_session_park_metrics(&mut out, &[row]);
+        for expected in [
+            "fifi_honeycomb_parked_sessions_total{engine=\"e1\",model=\"qwen36\",reason=\"idle_turn_end\"} 1",
+            "fifi_honeycomb_reclaimed_vram_bytes_total{engine=\"e1\",model=\"qwen36\"} 4096",
+            "fifi_honeycomb_reclaimed_cells_total{engine=\"e1\",model=\"qwen36\"} 128",
+            "fifi_honeycomb_reclaim_duration_seconds_sum{engine=\"e1\",model=\"qwen36\"} 0.002500000",
+            "fifi_honeycomb_reclaim_count_total{engine=\"e1\",model=\"qwen36\"} 1",
+            "fifi_honeycomb_peak_allocated_cells{engine=\"e1\",model=\"qwen36\"} 256",
+            "fifi_honeycomb_live_allocated_cells{engine=\"e1\",model=\"qwen36\"} 64",
+            "fifi_honeycomb_alloc_deferrals_total{engine=\"e1\",model=\"qwen36\"} 0",
+            "fifi_gdn_anchors_live{engine=\"e1\",model=\"qwen36\"} 3",
+            "fifi_gdn_anchors_bytes{engine=\"e1\",model=\"qwen36\"} 12288",
+            "fifi_gdn_anchor_hits_total{engine=\"e1\",model=\"qwen36\",kind=\"turn_pre_think\"} 1",
+        ] {
+            assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+        }
     }
 }

@@ -8,6 +8,8 @@ mod quality_run;
 mod reuse_device_tests;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod serve;
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod session_park_device_tests;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod step;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]

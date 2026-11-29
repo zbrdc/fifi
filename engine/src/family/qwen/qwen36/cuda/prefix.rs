@@ -5,12 +5,11 @@ use super::state::{
     export::ExportedState,
     pinned::{PendingPinned, PinnedSnapshot},
 };
-use crate::family::decode_step::state_layout::StateLayout;
-use crate::{
-    EngError,
-    family::session::{DecodeSession, PrefixIdentity, PrefixSlot, SaveKind},
-    sched::job::PrefixReport,
-};
+use crate::family::session::{DecodeSession, PrefixIdentity, PrefixSlot, SaveKind};
+pub(super) use crate::family::session_park::{HOST_HEADROOM, admit_pageable, entry_bytes};
+#[cfg(test)]
+pub(super) use crate::family::session_park::{admit_or_log, pageable_required};
+use crate::sched::job::PrefixReport;
 
 pub(crate) enum CudaSavedPrefix {
     Pageable(ExportedState),
@@ -77,96 +76,4 @@ pub(crate) enum CudaPrefillPath {
     /// Diagnostic identity only. The production chunk path still disables reuse.
     #[cfg(test)]
     ChunkedForTest(KvMode, usize),
-}
-
-fn overflow() -> EngError {
-    EngError::MemoryPlan("prefix entry: a size overflows".to_owned())
-}
-
-/// Host bytes of one saved entry at `positions` committed positions: the DeltaNet export
-/// (recurrent plus convolution, f32, one layer's worth per DeltaNet layer) plus the exported KV
-/// planes of the first `positions` rows of every attention layer. Checked arithmetic only: an
-/// absurd count is a `MemoryPlan` refusal, never a panic.
-pub(super) fn entry_bytes(layout: &StateLayout, positions: usize) -> Result<usize, EngError> {
-    Ok(export_bytes(layout, positions)?.0)
-}
-
-// A pageable export retains the committed payload plus one live temporary. DeltaNet
-// converts each byte vector to f32. KV readback stages one transfer range at a time.
-fn export_bytes(layout: &StateLayout, positions: usize) -> Result<(usize, usize), EngError> {
-    let pool = layout.delta;
-    let per_layer = pool
-        .rec_values
-        .checked_add(pool.conv_values)
-        .and_then(|values| values.checked_mul(size_of::<f32>()))
-        .and_then(|bytes| bytes.checked_mul(pool.layers))
-        .ok_or_else(overflow)?;
-    let mut total = per_layer;
-    let mut temporary = if pool.layers == 0 {
-        0
-    } else {
-        pool.rec_values
-            .max(pool.conv_values)
-            .checked_mul(size_of::<f32>())
-            .ok_or_else(overflow)?
-    };
-    for ordinal in 0..layout.kv.layers {
-        for range in layout.kv.prefix_ranges(ordinal, positions)? {
-            total = total.checked_add(range.bytes).ok_or_else(overflow)?;
-            temporary = temporary.max(range.bytes.min(crate::kernels::CHUNK_LIMIT));
-        }
-    }
-    Ok((total, temporary))
-}
-
-pub(super) const HOST_HEADROOM: usize = crate::family::mem::HOST_HEADROOM_BYTES as usize;
-
-pub(super) fn pageable_required<'a>(
-    states: impl Iterator<Item = (&'a StateLayout, usize)>,
-) -> Result<usize, EngError> {
-    let mut payload = 0usize;
-    let mut peak = 0;
-    for (layout, positions) in states {
-        let (bytes, temporary) = export_bytes(layout, positions)?;
-        payload = payload.checked_add(bytes).ok_or_else(overflow)?;
-        // Card exports run in order. Only earlier exports remain live beside this shard.
-        peak = peak.max(payload.checked_add(temporary).ok_or_else(overflow)?);
-    }
-    peak.checked_add(HOST_HEADROOM).ok_or_else(overflow)
-}
-
-pub(super) fn admit_pageable<'a>(
-    states: impl Iterator<Item = (&'a StateLayout, usize)>,
-) -> Result<bool, EngError> {
-    let required = pageable_required(states)?;
-    // The cgroup-aware figure the other admissions size from (the bare
-    // MemAvailable figure when the cgroup tree cannot be verified). Only a host whose
-    // meminfo cannot be read proceeds without the check, so an optional save does not
-    // take a feature away.
-    let available = match crate::family::mem::HostFacts::read(
-        "q36 pageable prefix",
-        "q36 pageable prefix",
-    ) {
-        Ok(host) => usize::try_from(host.budget()).unwrap_or(usize::MAX),
-        Err(error) => {
-            eprintln!(
-                "q36 cuda: pageable prefix host budget: probe unavailable ({}); proceeding without the check",
-                error.describe()
-            );
-            return Ok(true);
-        }
-    };
-    Ok(admit_or_log(required, available))
-}
-
-/// The save decision: one logged line states what a shortfall skip costs -
-/// nothing for the request - because the save is optional infrastructure.
-pub(super) fn admit_or_log(required: usize, available: usize) -> bool {
-    if required > available {
-        eprintln!(
-            "q36 cuda: pageable prefix host budget: skip save (need {required} bytes, have {available} bytes); the request is unaffected"
-        );
-        return false;
-    }
-    true
 }

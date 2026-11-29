@@ -1,0 +1,771 @@
+//! CUDA device verification for idle-session parking, VRAM/CellPool reclamation,
+//! block-deduplicated KV transfer, NVMe spill fallback, and budgeted semantic GDN anchors.
+
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use super::step::{LoopPart, LoopStep, Routing, le_f32};
+use crate::EngError;
+use crate::family::executor::{ExecutorOps, GenerationState};
+use crate::family::pooled_sessions::{PartHost, PooledSessions};
+use crate::family::project::cuda::{CudaWeight, CudaWeights};
+use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends, layers};
+use crate::family::qwen::sensenova::RopePlan;
+use crate::family::qwen::sensenova::weights::LoopShape;
+use crate::family::session::{DecodeSession, Kept, Limits, TokenStepper};
+use crate::family::session_park::{
+    AnchorKind, ParkReason, SessionParkConfig, SessionParkStore, SessionParkTelemetry,
+};
+use crate::family::step::dormant_exec::StepPlanSpec;
+use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo};
+use crate::kernels::cuda::{CudaContext, QuantTensor, device_present};
+use crate::tokenizer::{IncrementalDecoder, Tokenizer};
+use crate::weights::GgufType;
+
+const HIDDEN: usize = 256;
+const FF: usize = 512;
+const HQ: usize = 16;
+const HKV: usize = 2;
+const HD: usize = 256;
+const VOCAB: usize = 256;
+const EOS: u32 = 9999;
+
+fn lcg_f32(state: &mut u64) -> f32 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    ((*state >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+}
+
+fn q8_0_weight(
+    ctx: &CudaContext,
+    name: &str,
+    rows: usize,
+    k: usize,
+    seed: u64,
+    scale: f32,
+) -> CudaWeight {
+    let blocks_per_row = k / 32;
+    let row_bytes = blocks_per_row * 34;
+    let source_len = rows * row_bytes;
+    let mut data = vec![0u8; source_len];
+    let mut rng = seed;
+    let scale_bits = half::f16::from_f32(scale).to_le_bytes();
+    for row in 0..rows {
+        for blk in 0..blocks_per_row {
+            let off = row * row_bytes + blk * 34;
+            data[off..off + 2].copy_from_slice(&scale_bits);
+            for j in 0..32 {
+                let q = (lcg_f32(&mut rng) * 48.0).round().clamp(-64.0, 63.0) as i8;
+                data[off + 2 + j] = q as u8;
+            }
+        }
+    }
+    let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+        dst.copy_from_slice(&data[at..at + dst.len()]);
+        Ok(())
+    };
+    let weight = ctx
+        .upload_native(
+            QuantTensor {
+                name: "synth",
+                ty: GgufType::Q80,
+                n_rows: rows,
+                k,
+                source_len,
+            },
+            1 << 20,
+            &mut read,
+        )
+        .expect("upload q8_0");
+    CudaWeight::Native {
+        name: name.to_owned(),
+        weight,
+    }
+}
+
+fn raw_f32(ctx: &CudaContext, name: &str, vals: &[f32]) -> CudaWeight {
+    CudaWeight::Raw {
+        name: name.to_owned(),
+        ty: GgufType::F32,
+        buffer: ctx.upload(&le_f32(vals)).expect("upload raw f32"),
+    }
+}
+
+fn build_synthetic_model(
+    ctx: &Rc<CudaContext>,
+    cache_rows: usize,
+) -> (Model, Routing, CudaWeights, Arc<Vec<f32>>) {
+    let shape = LoopShape {
+        hidden: HIDDEN,
+        feed_forward: FF,
+        heads_q: HQ,
+        heads_kv: HKV,
+        head_dim: HD,
+        delta_key_heads: 2,
+        delta_key_dim: 128,
+        delta_value_heads: 4,
+        delta_value_dim: 128,
+        conv_kernel: 4,
+        vocab: VOCAB,
+        context: cache_rows,
+        eps: 1e-6,
+    };
+    let visits: Vec<Visit> = every_nth_attends(4, 4);
+    let model = Model {
+        family: "sensenova",
+        shape,
+        visits,
+        blocks: Blocks {
+            split_delta_inputs: false,
+            experts: false,
+        },
+        experts: None,
+        rope: RopePlan {
+            dims: 64,
+            sections: [32, 0, 0, 0],
+            freq_base: 10000.0,
+            factor: 1.0,
+            original_context: cache_rows,
+        },
+    };
+    let routing = Routing {
+        pre_scale: 1.0,
+        iterations: 1,
+        fixed_identity: false,
+    };
+
+    let mut weights_vec = Vec::new();
+    let ones_h = vec![1.0_f32; HIDDEN];
+    let ones_hd = vec![1.0_f32; HD];
+    let ones_vd = vec![1.0_f32; shape.delta_value_dim];
+    weights_vec.push(q8_0_weight(ctx, "output.weight", VOCAB, HIDDEN, 101, 0.01));
+    weights_vec.push(raw_f32(ctx, "output_norm.weight", &ones_h));
+    for b in 0..4usize {
+        let stem = format!("blk.{b}");
+        weights_vec.push(raw_f32(ctx, &format!("{stem}.attn_norm.weight"), &ones_h));
+        weights_vec.push(raw_f32(
+            ctx,
+            &format!("{stem}.post_attention_norm.weight"),
+            &ones_h,
+        ));
+        weights_vec.push(q8_0_weight(
+            ctx,
+            &format!("{stem}.ffn_gate.weight"),
+            FF,
+            HIDDEN,
+            200 + b as u64,
+            0.002,
+        ));
+        weights_vec.push(q8_0_weight(
+            ctx,
+            &format!("{stem}.ffn_up.weight"),
+            FF,
+            HIDDEN,
+            300 + b as u64,
+            0.002,
+        ));
+        weights_vec.push(q8_0_weight(
+            ctx,
+            &format!("{stem}.ffn_down.weight"),
+            HIDDEN,
+            FF,
+            400 + b as u64,
+            0.002,
+        ));
+        if b < 3 {
+            weights_vec.push(q8_0_weight(
+                ctx,
+                &format!("{stem}.attn_qkv_gate.weight"),
+                shape.qkvz_dim(),
+                HIDDEN,
+                500 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(q8_0_weight(
+                ctx,
+                &format!("{stem}.ssm_beta_alpha.weight"),
+                2 * shape.delta_value_heads,
+                HIDDEN,
+                600 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(q8_0_weight(
+                ctx,
+                &format!("{stem}.ssm_out.weight"),
+                HIDDEN,
+                shape.delta_inner(),
+                700 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(raw_f32(
+                ctx,
+                &format!("{stem}.ssm_conv1d.weight"),
+                &vec![0.1_f32; shape.conv_dim() * shape.conv_kernel],
+            ));
+            weights_vec.push(raw_f32(
+                ctx,
+                &format!("{stem}.ssm_a"),
+                &vec![-0.2_f32; shape.delta_value_heads],
+            ));
+            weights_vec.push(raw_f32(
+                ctx,
+                &format!("{stem}.ssm_dt.bias"),
+                &vec![0.05_f32; shape.delta_value_heads],
+            ));
+            weights_vec.push(raw_f32(ctx, &format!("{stem}.ssm_norm.weight"), &ones_vd));
+        } else {
+            weights_vec.push(q8_0_weight(
+                ctx,
+                &format!("{stem}.attn_q.weight"),
+                2 * HQ * HD,
+                HIDDEN,
+                801,
+                0.0015,
+            ));
+            weights_vec.push(q8_0_weight(
+                ctx,
+                &format!("{stem}.attn_k.weight"),
+                HKV * HD,
+                HIDDEN,
+                802,
+                0.0015,
+            ));
+            weights_vec.push(q8_0_weight(
+                ctx,
+                &format!("{stem}.attn_v.weight"),
+                HKV * HD,
+                HIDDEN,
+                803,
+                0.0015,
+            ));
+            weights_vec.push(q8_0_weight(
+                ctx,
+                &format!("{stem}.attn_output.weight"),
+                HIDDEN,
+                HQ * HD,
+                804,
+                0.001,
+            ));
+            weights_vec.push(raw_f32(
+                ctx,
+                &format!("{stem}.attn_q_norm.weight"),
+                &ones_hd,
+            ));
+            weights_vec.push(raw_f32(
+                ctx,
+                &format!("{stem}.attn_k_norm.weight"),
+                &ones_hd,
+            ));
+        }
+    }
+    let loaded = CudaWeights::from_weights(weights_vec).expect("weights");
+    let mut rng = 0x51a7_3311_9922_7744_u64;
+    let embeds: Vec<f32> = (0..VOCAB * HIDDEN)
+        .map(|_| 0.25 * lcg_f32(&mut rng))
+        .collect();
+    (model, routing, loaded, Arc::new(embeds))
+}
+
+fn test_tokenizer() -> Tokenizer {
+    let vocab: Vec<String> = (0..VOCAB).map(|id| format!("\"t{id}\":{id}")).collect();
+    let json = format!(
+        r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}},"post_processor":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}},"decoder":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}},"model":{{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{{{}}},"merges":[]}}}}"#,
+        vocab.join(",")
+    );
+    Tokenizer::from_bytes(json.as_bytes()).expect("tokenizer")
+}
+
+fn gather_rows(embeds: &[f32], tokens: &[u32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(tokens.len() * HIDDEN);
+    for &tok in tokens {
+        let idx = (tok as usize) % VOCAB;
+        out.extend_from_slice(&embeds[idx * HIDDEN..(idx + 1) * HIDDEN]);
+    }
+    out
+}
+
+struct SynthDevice<'a> {
+    step: LoopStep<'a>,
+    embeds: Arc<Vec<f32>>,
+}
+
+impl DeviceStep for SynthDevice<'_> {
+    const OPERATION: &'static str = "synth_park";
+
+    fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+        let mut cursor = pos;
+        for chunk in tokens.chunks(64) {
+            let rows = gather_rows(&self.embeds, chunk);
+            self.step.prefill(&rows, cursor)?;
+            cursor += chunk.len();
+        }
+        Ok(())
+    }
+
+    fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
+        let row = gather_rows(&self.embeds, &[token]);
+        self.step.decode(&row, pos)
+    }
+
+    fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
+        Some(self.step.shortlist_io())
+    }
+
+    fn takes_tokens(&self) -> bool {
+        self.step.takes_tokens()
+    }
+
+    fn decode_token(
+        &mut self,
+        token: u32,
+        pos: usize,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        self.step.decode_token(token, pos, sampler_vocab)
+    }
+
+    fn reset(&mut self) -> Result<(), EngError> {
+        self.step.reset()
+    }
+
+    fn reset_running(&mut self) -> Result<(), EngError> {
+        self.step.reset_running()
+    }
+
+    fn kept_bytes(&self) -> u64 {
+        self.step.kept_bytes()
+    }
+
+    fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+        self.step.keep(rows)
+    }
+
+    fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        self.step.put_back(kept)
+    }
+}
+
+struct SynthHost<'a> {
+    stepper: DeviceStepper<SynthDevice<'a>>,
+    eos: Arc<[u32]>,
+    park: Option<SessionParkStore>,
+}
+
+impl TokenStepper for SynthHost<'_> {
+    const OPERATION: &'static str = "synth_park_host";
+
+    fn feed(&mut self, token: u32) -> Result<(), EngError> {
+        self.stepper.feed(token)
+    }
+    fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        self.stepper.feed_rows(tokens)
+    }
+    fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+        self.stepper.logits(token)
+    }
+    fn fed(&self) -> usize {
+        self.stepper.fed()
+    }
+    fn reset(&mut self) -> Result<(), EngError> {
+        self.stepper.reset()
+    }
+}
+
+impl ExecutorOps for SynthHost<'_> {
+    type Session = DecodeSession;
+
+    fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
+        st.history()
+    }
+    fn reset(&mut self, st: &mut DecodeSession) -> Result<(), EngError> {
+        st.reset(self)
+    }
+    fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<(), EngError> {
+        let rows = self.stepper.device().step.cache_rows();
+        st.prefill(self, toks, rows)
+    }
+    fn decode(
+        &mut self,
+        st: &mut DecodeSession,
+        generation: &mut GenerationState,
+    ) -> Result<crate::tokenizer::DecodeBatch, EngError> {
+        let eos = Arc::clone(&self.eos);
+        let limits = Limits {
+            eos: &eos,
+            sampler_vocab: VOCAB,
+            context_limit: self.stepper.device().step.cache_rows(),
+        };
+        st.decode(self, generation, &limits)
+    }
+    fn boundary(&mut self, _st: &mut DecodeSession) {}
+
+    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        let mut out = Vec::new();
+        crate::family::session_park::merge_park_catalog(&mut out, self.park.as_ref());
+        out
+    }
+}
+
+impl<'a> PartHost for SynthHost<'a> {
+    type Part = LoopPart;
+    const LABEL: &'static str = "synth cuda";
+
+    fn check_sessions(&self) -> Result<(), EngError> {
+        self.stepper.device().step.check_sessions()
+    }
+    fn context_cells(&self) -> usize {
+        self.stepper.device().step.cache_rows()
+    }
+    fn ceiling_cells(&self) -> usize {
+        self.stepper.device().step.ceiling_cells()
+    }
+    fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError> {
+        self.stepper.device().step.new_part(cells)
+    }
+    fn swap_part(&mut self, part: &mut Self::Part) {
+        self.stepper
+            .swap_part_cursor(&mut part.fed, &mut part.failed);
+        self.stepper.device_mut().step.swap_part(part);
+    }
+    fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<(), EngError> {
+        self.stepper.device_mut().step.grow_part(part, cells)
+    }
+    fn part_cells(part: &Self::Part) -> usize {
+        part.cells()
+    }
+    fn part_fed(part: &Self::Part) -> usize {
+        part.fed()
+    }
+    fn part_bytes_at(&self, cells: usize) -> u64 {
+        self.stepper.device().step.part_bytes_at(cells)
+    }
+    fn free_device_bytes(&self) -> Option<u64> {
+        self.stepper.device().step.free_device_bytes()
+    }
+    fn eos_ids(&self) -> Arc<[u32]> {
+        Arc::clone(&self.eos)
+    }
+    fn sampler_vocab(&self) -> usize {
+        VOCAB
+    }
+    fn embedding_rows(&self) -> usize {
+        VOCAB
+    }
+    fn session_parking_armed(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(SessionParkStore::session_parking_armed)
+    }
+    fn semantic_anchors_armed(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(SessionParkStore::semantic_anchors_armed)
+    }
+    fn peek_semantic_anchor_len(&self, prompt: &[u32], limit: usize) -> usize {
+        self.park
+            .as_ref()
+            .map_or(0, |p| p.longest_match_len(prompt, limit))
+    }
+    fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
+        self.stepper.device().step.sync_for_reclaim()
+    }
+    fn save_semantic_anchor(
+        &mut self,
+        _st: &DecodeSession,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        match self.park.as_mut() {
+            Some(park) => self
+                .stepper
+                .device()
+                .step
+                .park_save_anchor(park, key, kind, cancel),
+            None => Ok(false),
+        }
+    }
+    fn restore_semantic_anchor(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        let Some(park) = self.park.as_mut() else {
+            return Ok(0);
+        };
+        let n = self
+            .stepper
+            .device_mut()
+            .step
+            .park_restore_anchor(park, prompt, limit)?;
+        if n > 0 {
+            self.stepper.set_restored_pos(n - 1);
+            st.apply_restored_prefix(&prompt[..n]);
+        }
+        Ok(n)
+    }
+    fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
+        self.park.as_ref().map(SessionParkStore::telemetry_arc)
+    }
+}
+
+fn greedy_gen(tok: &Tokenizer, max_tokens: u32) -> GenerationState {
+    GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(max_tokens)
+}
+
+fn cold_greedy_walk(
+    step: &mut LoopStep<'_>,
+    embeds: &[f32],
+    prompt: &[u32],
+    decode_tokens: usize,
+) -> (Vec<u32>, Vec<u8>) {
+    step.reset().expect("reset");
+    let fed = prompt.len() - 1;
+    step.prefill(&gather_rows(embeds, &prompt[..fed]), 0)
+        .expect("cold prefill");
+    let mut cur = prompt[fed];
+    let mut drawn = Vec::with_capacity(decode_tokens);
+    let mut last_logits = Vec::new();
+    for step_idx in 0..decode_tokens {
+        let pos = fed + step_idx;
+        step.decode(&gather_rows(embeds, &[cur]), pos)
+            .expect("cold decode");
+        let logits_buf = step.logits_row();
+        let mut bytes = vec![0u8; logits_buf.bytes()];
+        logits_buf.read_at(step.stream(), 0, &mut bytes).unwrap();
+        let floats: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let next = floats[..VOCAB]
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i as u32)
+            .unwrap();
+        drawn.push(next);
+        cur = next;
+        last_logits = bytes;
+    }
+    (drawn, last_logits)
+}
+
+#[test]
+fn cuda_session_parking_exact_resume_think_strip_vram_reclaim_dedup_and_nvme_fallback() {
+    const NAME: &str =
+        "cuda_session_parking_exact_resume_think_strip_vram_reclaim_dedup_and_nvme_fallback";
+    if !device_present(NAME) {
+        return;
+    }
+    const CACHE_ROWS: usize = 4096;
+    let ctx = Rc::new(CudaContext::new().unwrap());
+    let (model, routing, loaded, embeds) = build_synthetic_model(&ctx, CACHE_ROWS);
+    let spec = {
+        let (s, r) = (&model.shape, &model.rope);
+        let (_, sl) = layers(&model.visits, model.blocks);
+        let rp = (
+            r.dims,
+            r.sections,
+            r.freq_base,
+            r.factor,
+            r.original_context,
+        );
+        let rec = s.delta_value_heads * s.delta_key_dim * s.delta_value_dim;
+        let a = [sl.delta, s.conv_dim() * (s.conv_kernel - 1), rec, sl.attend];
+        StepPlanSpec::from_parts(
+            model.family,
+            a,
+            [s.heads_q, s.heads_kv, s.head_dim],
+            true,
+            rp,
+        )
+    };
+    let tok = test_tokenizer();
+
+    let spill_dir = tempfile::tempdir().unwrap();
+    let blk_bytes = spec.heads_kv * 128 * (spec.head_dim + 16) * 2;
+    let cfg = SessionParkConfig {
+        session_park: true,
+        semantic_anchors: true,
+        max_entries: 8,
+        gdn_budget_bytes: 512 * 1024 * 1024,
+        // Small RAM cap so older blocks cascade to NVMe freelist.
+        park_budget_bytes: 4 * (blk_bytes as u64 + 512),
+        nvme_dir: Some(spill_dir.path().to_path_buf()),
+        nvme_max_bytes: Some(32 * 1024 * 1024),
+        ..SessionParkConfig::default()
+    };
+
+    let park = SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg).unwrap();
+    let step = LoopStep::open_model_with_dormant(
+        Rc::clone(&ctx),
+        &loaded,
+        &model,
+        routing,
+        CACHE_ROWS,
+        true,
+        None,
+    )
+    .unwrap();
+    let baseline_free = step.free_device_bytes().unwrap();
+
+    let host = SynthHost {
+        stepper: DeviceStepper::over(SynthDevice {
+            step,
+            embeds: Arc::clone(&embeds),
+        }),
+        eos: Arc::from(vec![EOS]),
+        park: Some(park),
+    };
+    let (mut pooled, mut s1) =
+        PooledSessions::new(host, DecodeSession::default(), 4, false).expect("pooled");
+
+    // SeedIdle parking leaves 0 leased cells and reclaims VRAM.
+    let tel_arc = pooled.session_park_telemetry_arc().expect("telemetry");
+    assert_eq!(tel_arc.snapshot().park_seed_idle, 1);
+    assert_eq!(tel_arc.snapshot().live_allocated_cells, 0);
+
+    let cancel = AtomicBool::new(false);
+
+    // 1. Multi-turn parent: prefill 512-tok Root, save AnchorKind::Root, then 513th tok -> TurnPreThink, decode 4, park IdleTurnEnd.
+    let turn1_pre: Vec<u32> = (0..513u32)
+        .map(|i| (i * 7 + 3) % (VOCAB as u32 - 1))
+        .collect();
+    pooled
+        .reset_for_request(&mut s1, turn1_pre.len() + 16, Some(8), true)
+        .unwrap();
+    pooled.prefill(&mut s1, &turn1_pre[..512]).unwrap();
+    assert!(
+        pooled
+            .save_semantic_anchor(&s1, &turn1_pre[..512], AnchorKind::Root, &cancel)
+            .unwrap()
+    );
+    pooled.prefill(&mut s1, &turn1_pre[512..513]).unwrap();
+    assert!(
+        pooled
+            .save_semantic_anchor(&s1, &turn1_pre, AnchorKind::TurnPreThink, &cancel)
+            .unwrap()
+    );
+    assert!(
+        pooled
+            .prefix_catalog()
+            .iter()
+            .any(|e| e.pinned && e.restore_ms_hint.is_some())
+    );
+    let mut g1 = greedy_gen(&tok, 4);
+    let mut t1_out = Vec::new();
+    for _ in 0..4 {
+        t1_out.extend(pooled.decode(&mut s1, &mut g1).unwrap().tokens);
+    }
+    pooled
+        .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+        .unwrap();
+
+    let after_park_free = ctx.memory_info().unwrap().free as u64;
+    assert!(
+        after_park_free * 100 >= baseline_free * 80,
+        "free VRAM after park ({after_park_free}) must be >= 80% of baseline ({baseline_free})"
+    );
+
+    // 2. <think>-stripped continuation: resume from TurnPreThink + 1 new user suffix -> bit-exact vs cold baseline!
+    let mut turn2_strip = turn1_pre.clone();
+    turn2_strip.extend((0..16u32).map(|i| (i * 11 + 19) % (VOCAB as u32 - 1)));
+    pooled
+        .reset_for_request(&mut s1, turn2_strip.len() + 16, Some(8), true)
+        .unwrap();
+    let restored = pooled.restore_prefix(&mut s1, &turn2_strip).unwrap();
+    assert_eq!(restored, turn1_pre.len());
+    pooled.prefill(&mut s1, &turn2_strip[restored..]).unwrap();
+    let mut g2 = greedy_gen(&tok, 4);
+    let mut resumed_out = Vec::new();
+    for _ in 0..4 {
+        resumed_out.extend(pooled.decode(&mut s1, &mut g2).unwrap().tokens);
+    }
+
+    let mut oracle = LoopStep::open_model_with_dormant(
+        Rc::clone(&ctx),
+        &loaded,
+        &model,
+        routing,
+        CACHE_ROWS,
+        true,
+        None,
+    )
+    .unwrap();
+    let (cold_out, _) = cold_greedy_walk(&mut oracle, &embeds, &turn2_strip, 4);
+    assert_eq!(
+        resumed_out, cold_out,
+        "resumed <think>-stripped decode must equal cold baseline"
+    );
+
+    // 3. Block dedup check across 512->640->768->896 and Session 2 sharing prefix.
+    for len in [641usize, 769, 897] {
+        let grow: Vec<u32> = (0..len as u32)
+            .map(|i| (i * 7 + 3) % (VOCAB as u32 - 1))
+            .collect();
+        pooled
+            .reset_for_request(&mut s1, len + 8, Some(4), true)
+            .unwrap();
+        let r = pooled.restore_prefix(&mut s1, &grow).unwrap();
+        pooled.prefill(&mut s1, &grow[r..]).unwrap();
+        pooled
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .unwrap();
+    }
+    let snap = tel_arc.snapshot();
+    assert!(
+        snap.block_dedup_reused_total >= 4,
+        "expected block dedup reuse across growing turns, got {:?}",
+        snap
+    );
+    assert!(snap.restore_count_host_ram + snap.restore_count_nvme > 0);
+    assert_eq!(snap.alloc_deferrals_total, 0);
+
+    // 4. 4 concurrent branching subagent sessions share 512-token prefix while parent s1 stays parked.
+    let mut subs = Vec::new();
+    for branch in 0..4u32 {
+        let mut sub = pooled.new_session().unwrap();
+        let mut sub_prompt: Vec<u32> = (0..512u32)
+            .map(|i| (i * 7 + 3) % (VOCAB as u32 - 1))
+            .collect();
+        sub_prompt.extend((0..32u32).map(|i| (i * 13 + branch * 17 + 5) % (VOCAB as u32 - 1)));
+        pooled
+            .reset_for_request(&mut sub, sub_prompt.len() + 8, Some(4), true)
+            .unwrap();
+        let r = pooled.restore_prefix(&mut sub, &sub_prompt).unwrap();
+        assert!(r >= 512);
+        pooled.prefill(&mut sub, &sub_prompt[r..]).unwrap();
+        let mut gs = greedy_gen(&tok, 3);
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.extend(pooled.decode(&mut sub, &mut gs).unwrap().tokens);
+        }
+        let (want, _) = cold_greedy_walk(&mut oracle, &embeds, &sub_prompt, 3);
+        assert_eq!(got, want, "subagent {branch} must match cold decode");
+        subs.push(sub);
+    }
+    for mut sub in subs {
+        pooled
+            .park_idle_session(&mut sub, ParkReason::IdleTurnEnd, &cancel)
+            .unwrap();
+    }
+
+    // Check cancelled session releases resources without saving partial anchor.
+    pooled
+        .reset_for_request(&mut s1, 32, Some(4), false)
+        .unwrap();
+    pooled.prefill(&mut s1, &[1, 2, 3, 4]).unwrap();
+    let c_flag = AtomicBool::new(true);
+    pooled
+        .park_idle_session(&mut s1, ParkReason::Cancelled, &c_flag)
+        .unwrap();
+    let final_snap = tel_arc.snapshot();
+    assert_eq!(final_snap.park_cancelled, 1);
+    assert_eq!(final_snap.live_allocated_cells, 0);
+    assert!(final_snap.reclaimed_vram_bytes_total > 0);
+}
