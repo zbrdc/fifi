@@ -423,6 +423,7 @@ impl Model<Metal> for MetalStepRunner {
             part: &self.attn_part,
             inv_freq: &self.inv_freq,
             out: &self.core.mix_out,
+            q8: None,
         };
         let at = if n > 1 {
             At::Chunk { p0, sm_count: 1 }

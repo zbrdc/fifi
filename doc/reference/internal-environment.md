@@ -13,6 +13,7 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_CUDA_Q8_1_ROUNDED` | on | Default on: routes decode `block_q8_1` producers (`quantize_q8_1`, `add_rmsnorm_q8`, `swiglu_q8`, `block_ops`) to fp16-scale-consistent quantization with rounded `ds.y = d * sum(q)`. Set `0` to restore legacy `sum(x)`. Read once per process. |
 | `FIFI_CUDA_DECODE_DQ_ROLES` | `attn_q,attn_k,attn_v,attn_qkv,attn_gate,ssm_alpha,ssm_beta` | Comma-separated projection roles (`attn_q`, `attn_k`, `attn_v`, `attn_output`, `attn_qkv`, `attn_gate`, `ssm_alpha`, `ssm_beta`, `delta_inputs`, `delta_logits`, `all`) routed to FP32-activation `matvec_dq` on 1-row decode (`Q4_K`/`Q6_K`/`Q8_0`). Set `0`, `off`, or `none` to disable. Read once per process. |
 | `FIFI_CUDA_POISON_ALLOC` | off (switch) | Debug fill: fills every device allocation from the allocator or cache with `0xFF` in 64 MiB chunks to catch uninitialized reads. |
+| `FIFI_STEP_KV_FORMAT` | `f16` (off) | Opt-in `q8` or `int8` stores shared-step attention KV caches in `Int8G32` (group 8, head_dim 256 only; other shapes stay on `F16`). Read once per process. |
 
 ## Server and CPU diagnostics
 

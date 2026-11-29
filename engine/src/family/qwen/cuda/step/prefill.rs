@@ -59,6 +59,7 @@ pub(super) struct Rows {
     pub(super) q8a: DeviceBuffer,
     pub(super) q8f: DeviceBuffer,
     pub(super) part: DeviceBuffer,
+    kv_q8: Option<(DeviceBuffer, DeviceBuffer)>,
     /// The SM count the attention launch plan fills.
     nsm: usize,
 }
@@ -73,6 +74,7 @@ pub(super) fn open_rows(
     ctx: &CudaContext,
     shape: &LoopShape,
     nsm: usize,
+    q8_kv: bool,
 ) -> Result<Rows, EngError> {
     let (h, ff) = (shape.hidden, shape.feed_forward);
     let value_width = shape.delta_value_heads * shape.delta_value_dim;
@@ -119,6 +121,12 @@ pub(super) fn open_rows(
         q8a: act_q8(q_width)?,
         q8f: act_q8(ff)?,
         part: a.zeroed(CPF_ATTN_PART_CAP)?,
+        kv_q8: q8_kv
+            .then(|| {
+                let w = shape.heads_kv * shape.head_dim;
+                Ok::<_, EngError>((floats(w)?, floats(w)?))
+            })
+            .transpose()?,
         nsm,
     })
 }
@@ -319,6 +327,8 @@ impl Model for LoopStep<'_> {
                 sm_count: rows.nsm,
             }
         };
+        let scales_offset =
+            attend::plane_scales_offset(self.cache_rows, self.shape.heads_kv, self.shape.head_dim);
         let attend_rows = attend::AttendRows {
             input: rows.core.normed_rows(),
             proj: &rows.core.proj,
@@ -327,6 +337,15 @@ impl Model for LoopStep<'_> {
             part: &rows.part,
             inv_freq: &self.inv_freq,
             out: &rows.core.mix_out,
+            q8: rows
+                .kv_q8
+                .as_ref()
+                .filter(|_| self.q8_kv)
+                .map(|(k_rows, v_rows)| attend::Q8Attend {
+                    k_rows,
+                    v_rows,
+                    scales_offset,
+                }),
         };
         Ok((self.attn_dims, attend_rows, at))
     }

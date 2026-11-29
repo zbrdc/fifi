@@ -1862,6 +1862,7 @@ impl Model<Metal> for HybridMetalModel {
             part: &self.attn_part,
             inv_freq: &self.inv_freq,
             out: &self.core.mix_out,
+            q8: None,
         };
         let at = if self.use_chunk_for_multi && n > 1 {
             At::Chunk { p0, sm_count: 1 }

@@ -23,7 +23,7 @@ use crate::family::project::cuda::{CudaWeight, CudaWeights};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::attn_prefill::{
     AttnKvStorage, AttnPrefillCall, AttnPrefillShape, CPF_ATTN_Q_TILE, CpfAttnGeometry,
-    CpfAttnSpan, CpfAttnSplit, cpf_attn_launch_plan,
+    CpfAttnSpan, CpfAttnSplit, cpf_attn_launch_plan, kv8_plane_view,
 };
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::prefill::attn_prep_chunk::{
@@ -54,9 +54,13 @@ use crate::kernels::cuda::resident::attn_decode_loop::{
     AttnDecodeLoopCall, AttnLoopShape, attn_loop_part_bytes,
 };
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::attn_decode_q8::{
+    AttnDecodeQ8Call, AttnQ8Shape, attn_q8_part_bytes,
+};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::attn_prep::{
-    AttnPrepCall as CudaAttnPrepCall, AttnPrepShape as CudaAttnPrepShape,
-    RopeParams as CudaRopeParams, SlotMode as CudaSlotMode,
+    AttnPrepCall as CudaAttnPrepCall, AttnPrepRowsCall as CudaAttnPrepRowsCall,
+    AttnPrepShape as CudaAttnPrepShape, RopeParams as CudaRopeParams, SlotMode as CudaSlotMode,
 };
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::block_ops::{BlockOp, RdaInputs, RdaPacked, RowOutputs};
@@ -77,6 +81,8 @@ use crate::kernels::cuda::resident::gdn_delta::{
     DeltaCall as CudaDeltaCall, DeltaShape as CudaDeltaShape, DeltaWeights as CudaDeltaWeights,
     GDN_EPS as CUDA_GDN_EPS,
 };
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall as CudaExpertMatvecCall;
 #[cfg(feature = "native-cuda")]
@@ -540,7 +546,8 @@ pub(crate) trait Device: Copy + 'static {
     fn rotary_attend(
         io: &StepIo<'_, Self>,
         dims: attend::Dims,
-        cache_rows: usize,
+        cache: attend::Cache<'_, Self>,
+        q8: Option<attend::Q8Attend<'_, Self>>,
         ld: usize,
         n: usize,
         at: attend::At<'_, Self>,
@@ -548,8 +555,6 @@ pub(crate) trait Device: Copy + 'static {
         q_norm: Self::Range<'_>,
         k_norm: Self::Range<'_>,
         inv_freq: Self::Range<'_>,
-        k_cache: Self::Range<'_>,
-        v_cache: Self::Range<'_>,
         query: Self::Range<'_>,
         part: &Self::Buffer,
         attended: Self::Range<'_>,
@@ -1965,7 +1970,8 @@ impl Device for Cuda {
     fn rotary_attend(
         io: &StepIo<'_, Cuda>,
         dims: attend::Dims,
-        cache_rows: usize,
+        cache: attend::Cache<'_, Cuda>,
+        q8: Option<attend::Q8Attend<'_, Cuda>>,
         ld: usize,
         n: usize,
         at: attend::At<'_, Cuda>,
@@ -1973,12 +1979,11 @@ impl Device for Cuda {
         q_norm: DeviceRange<'_>,
         k_norm: DeviceRange<'_>,
         inv_freq: DeviceRange<'_>,
-        k_cache: DeviceRange<'_>,
-        v_cache: DeviceRange<'_>,
         query: DeviceRange<'_>,
         part: &DeviceBuffer,
         attended: DeviceRange<'_>,
     ) -> Result<(), EngError> {
+        let cache_rows = cache.rows;
         let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
         let rope = CudaRopeParams {
             eps: dims.eps,
@@ -1991,6 +1996,97 @@ impl Device for Cuda {
                 kv_len,
                 status,
             } => {
+                if let Some(q8_cfg) = q8 {
+                    if hq != 8 * hkv {
+                        return Err(EngError::BadRequest(format!(
+                            "{}: no one-row q8 attention for {hq} query heads per {hkv} kv heads",
+                            io.family
+                        )));
+                    }
+                    let code_bytes = cache_rows * hkv * hd;
+                    let scale_bytes = cache_rows * hkv * (hd / 32) * 2;
+                    let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
+                    let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
+                    let k_codes = cache.k.range(0, code_bytes)?;
+                    let k_scales = cache.k.range(q8_cfg.scales_offset, scale_bytes)?;
+                    let v_codes = cache.v.range(0, code_bytes)?;
+                    let v_scales = cache.v.range(q8_cfg.scales_offset, scale_bytes)?;
+                    io.ctx.attn_prep_rows(
+                        io.stream,
+                        CudaAttnPrepRowsCall {
+                            shape: CudaAttnPrepShape {
+                                m: n,
+                                n_head: hq,
+                                n_kv_head: hkv,
+                                head_dim: hd,
+                                n_rot: dims.rot_dims,
+                                has_gate: true,
+                                slot: CudaSlotMode::Position,
+                                rows: cache_rows,
+                                ld,
+                            },
+                            rope,
+                            admit_pos: 0,
+                            proj,
+                            q_norm,
+                            k_norm,
+                            k_rows,
+                            v_rows,
+                            q: query,
+                            pos,
+                            status,
+                            inv_freq,
+                        },
+                    )?;
+                    io.ctx.kv8_append(
+                        io.stream,
+                        Kv8Shape::linear(n, hkv, hd, cache_rows, Kv8CodeScale::StoredHalf),
+                        Kv8Data {
+                            k: k_rows,
+                            v: v_rows,
+                            k_codes,
+                            k_scales,
+                            v_codes,
+                            v_scales,
+                        },
+                        pos,
+                        status,
+                    )?;
+                    let split = AttnSplit {
+                        max_splits: dims.row_splits,
+                        min_keys: AttnSplit::Q8.min_keys,
+                    };
+                    return io.ctx.attn_decode_q8(
+                        io.stream,
+                        AttnDecodeQ8Call {
+                            shape: AttnQ8Shape {
+                                m: n,
+                                n_head: hq,
+                                n_kv_head: hkv,
+                                head_dim: hd,
+                                cells: cache_rows,
+                                ld,
+                            },
+                            span: CudaAttnSpan::FULL,
+                            split,
+                            scale: dims.scale,
+                            q: query,
+                            proj: Some(proj),
+                            k_codes,
+                            k_scales,
+                            v_codes,
+                            v_scales,
+                            kv_len,
+                            part: part
+                                .range(0, attn_q8_part_bytes(n, hkv, hd, dims.row_splits)?)?,
+                            out: attended,
+                        },
+                    );
+                }
+                let (k_cache, v_cache) = (
+                    cache.k.range(0, cache.k.bytes())?,
+                    cache.v.range(0, cache.v.bytes())?,
+                );
                 io.ctx.attn_prep(
                     io.stream,
                     CudaAttnPrepCall {
@@ -2071,29 +2167,96 @@ impl Device for Cuda {
                 }
             }
             attend::At::Chunk { p0, sm_count } => {
-                io.ctx.attn_prep_chunk(
-                    io.stream,
-                    AttnPrepChunkCall {
-                        shape: AttnPrepChunkShape {
-                            m: n,
-                            n_head: hq,
-                            n_kv_head: hkv,
-                            head_dim: hd,
-                            n_rot: dims.rot_dims,
-                            rows: cache_rows,
-                            ld,
-                            p0: p0 as i64,
-                        },
-                        rope,
-                        proj,
-                        q_norm,
-                        k_norm,
-                        q: query,
-                        mode: PrepChunkMode::AppendFp16 { k_cache, v_cache },
-                        status: None,
-                        inv_freq,
-                    },
-                )?;
+                let (storage, kv_views, k_cache, v_cache) = match q8 {
+                    Some(q8_cfg) => {
+                        let code_bytes = cache_rows * hkv * hd;
+                        let scale_bytes = cache_rows * hkv * (hd / 32) * 2;
+                        let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
+                        let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
+                        let k_codes = cache.k.range(0, code_bytes)?;
+                        let k_scales = cache.k.range(q8_cfg.scales_offset, scale_bytes)?;
+                        let v_codes = cache.v.range(0, code_bytes)?;
+                        let v_scales = cache.v.range(q8_cfg.scales_offset, scale_bytes)?;
+                        io.ctx.attn_prep_chunk(
+                            io.stream,
+                            AttnPrepChunkCall {
+                                shape: AttnPrepChunkShape {
+                                    m: n,
+                                    n_head: hq,
+                                    n_kv_head: hkv,
+                                    head_dim: hd,
+                                    n_rot: dims.rot_dims,
+                                    rows: cache_rows,
+                                    ld,
+                                    p0: p0 as i64,
+                                },
+                                rope,
+                                proj,
+                                q_norm,
+                                k_norm,
+                                q: query,
+                                mode: PrepChunkMode::RowsOut { k_rows, v_rows },
+                                status: None,
+                                inv_freq,
+                            },
+                        )?;
+                        io.ctx.kv8_chunk(
+                            io.stream,
+                            Kv8Shape::linear(n, hkv, hd, cache_rows, Kv8CodeScale::StoredHalf),
+                            Kv8Data {
+                                k: k_rows,
+                                v: v_rows,
+                                k_codes,
+                                k_scales,
+                                v_codes,
+                                v_scales,
+                            },
+                            p0,
+                        )?;
+                        (
+                            AttnKvStorage::Q8Affine {
+                                group_size: 32,
+                                signed: true,
+                            },
+                            Some([
+                                kv8_plane_view(k_codes, k_scales, cache_rows, hd),
+                                kv8_plane_view(v_codes, v_scales, cache_rows, hd),
+                            ]),
+                            k_codes,
+                            v_codes,
+                        )
+                    }
+                    None => {
+                        let (k_cache, v_cache) = (
+                            cache.k.range(0, cache.k.bytes())?,
+                            cache.v.range(0, cache.v.bytes())?,
+                        );
+                        io.ctx.attn_prep_chunk(
+                            io.stream,
+                            AttnPrepChunkCall {
+                                shape: AttnPrepChunkShape {
+                                    m: n,
+                                    n_head: hq,
+                                    n_kv_head: hkv,
+                                    head_dim: hd,
+                                    n_rot: dims.rot_dims,
+                                    rows: cache_rows,
+                                    ld,
+                                    p0: p0 as i64,
+                                },
+                                rope,
+                                proj,
+                                q_norm,
+                                k_norm,
+                                q: query,
+                                mode: PrepChunkMode::AppendFp16 { k_cache, v_cache },
+                                status: None,
+                                inv_freq,
+                            },
+                        )?;
+                        (AttnKvStorage::F16, None, k_cache, v_cache)
+                    }
+                };
                 let plan = cpf_attn_launch_plan(
                     CpfAttnGeometry {
                         m: n,
@@ -2108,8 +2271,8 @@ impl Device for Cuda {
                 io.ctx.attn_prefill(
                     io.stream,
                     AttnPrefillCall {
-                        storage: AttnKvStorage::F16,
-                        kv_views: None,
+                        storage,
+                        kv_views,
                         shape: AttnPrefillShape {
                             m: n,
                             n_head: hq,
@@ -2997,7 +3160,8 @@ impl Device for Metal {
     fn rotary_attend(
         io: &StepIo<'_, Metal>,
         dims: attend::Dims,
-        cache_rows: usize,
+        cache: attend::Cache<'_, Metal>,
+        q8: Option<attend::Q8Attend<'_, Metal>>,
         ld: usize,
         n: usize,
         at: attend::At<'_, Metal>,
@@ -3005,12 +3169,21 @@ impl Device for Metal {
         q_norm: MetalRange<'_>,
         k_norm: MetalRange<'_>,
         inv_freq: MetalRange<'_>,
-        k_cache: MetalRange<'_>,
-        v_cache: MetalRange<'_>,
         query: MetalRange<'_>,
         _part: &MetalBuffer,
         attended: MetalRange<'_>,
     ) -> Result<(), EngError> {
+        if q8.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal Q8 rotary attention is not implemented",
+                io.family
+            )));
+        }
+        let cache_rows = cache.rows;
+        let (k_cache, v_cache) = (
+            cache.k.range(0, cache.k.bytes())?,
+            cache.v.range(0, cache.v.bytes())?,
+        );
         let prep_shape = MetalAttnPrepShape {
             m: n,
             n_head: dims.heads,

@@ -30,11 +30,6 @@
 //! `require_fit` and `require_apart` with their own texts. The mode/NULL consistency rule is
 //! carried by [`PrepChunkMode`]: the unused pointer pair cannot be given from Rust.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for the chunked-prefill driver")
-)]
-
 use std::ffi::c_int;
 
 use crate::EngError;

@@ -101,6 +101,8 @@ pub(crate) struct LoopStep<'a> {
     /// The widths and the rows of a routed feed-forward, for a model that has one.
     moe: Option<(moe::Dims, moe::Scratch)>,
     cache_rows: usize,
+    /// Whether attention layers carry `Int8G32` KV caches (`FIFI_STEP_KV_FORMAT=q8`).
+    q8_kv: bool,
     /// The projections' route: the f32 decode matvec over f32 rows, or the matvec over q8_1.
     dq: bool,
     /// The same choice for chunks of several rows.
@@ -226,6 +228,7 @@ impl<'a> LoopStep<'a> {
     /// allocates per row.
     pub(crate) fn bytes_per_position(model: &Model) -> Result<u64, EngError> {
         let shape = &model.shape;
+        let q8 = attend::step_q8_kv_enabled(shape.heads_q, shape.heads_kv, shape.head_dim);
         let (_, slots) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
         let counted = |rows: usize| -> Result<u64, EngError> {
             let count = Count::default();
@@ -236,7 +239,7 @@ impl<'a> LoopStep<'a> {
                     ring: shape.conv_dim() * (shape.conv_kernel - 1),
                     record: shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim,
                     attend: slots.attend,
-                    plane: rows * shape.heads_kv * shape.head_dim * 2,
+                    plane: attend::plane_bytes(rows, shape.heads_kv, shape.head_dim, q8),
                     rows,
                 },
             )?;
@@ -310,7 +313,8 @@ impl<'a> LoopStep<'a> {
         let h = shape.hidden;
         let rec_floats = shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim;
         let ring_floats = shape.conv_dim() * (shape.conv_kernel - 1);
-        let cache_bytes = cache_rows * shape.heads_kv * shape.head_dim * 2;
+        let q8_kv = attend::step_q8_kv_enabled(shape.heads_q, shape.heads_kv, shape.head_dim);
+        let cache_bytes = attend::plane_bytes(cache_rows, shape.heads_kv, shape.head_dim, q8_kv);
         // One Phys per PHYSICAL layer (a loop revisit reads the same weights through its
         // own visit state); `recurrent` is block-indexed, so the mixer test goes through
         // `block(p)` exactly as the load template does.
@@ -381,12 +385,13 @@ impl<'a> LoopStep<'a> {
             tail: None,
             tail_replay: Replay::default(),
             tail_vocab: 0,
-            rows: prefill::open_rows(&ctx, shape, ctx.sm_count() as usize)?,
+            rows: prefill::open_rows(&ctx, shape, ctx.sm_count() as usize, q8_kv)?,
             shape: *shape,
             family,
             routing,
             moe,
             cache_rows,
+            q8_kv,
             dq: decode_dq(),
             exact_chunks: prefill::exact_gemm(),
             ctx,

@@ -26,10 +26,6 @@ fn floats<D: Device>(buffer: &D::Buffer, len: usize) -> Result<D::Range<'_>, Eng
     D::buffer_range(buffer, 0, len * F32)
 }
 
-fn whole<D: Device>(buffer: &D::Buffer) -> Result<D::Range<'_>, EngError> {
-    D::buffer_range(buffer, 0, D::buffer_bytes(buffer))
-}
-
 impl Scoring {
     /// Resolves every tensor the scoring names, so a missing one stops a load and not a step.
     #[cfg(feature = "native-cuda")]
@@ -212,6 +208,52 @@ impl<'a, D: Device> Attend<'a, D> {
     }
 }
 
+/// Scratch and plane layout for `Int8G32` attention visits: post-rope f32 `k_rows`
+/// and `v_rows` (`[m][kv_heads][head_dim]`) plus the byte offset of the fp16 scale sub-plane
+/// inside each `Cache` buffer (`codes` at `0..`, `scales` at `scales_offset..`).
+pub(crate) struct Q8Attend<'a, D: Device = DefaultDevice> {
+    pub(crate) k_rows: &'a D::Buffer,
+    pub(crate) v_rows: &'a D::Buffer,
+    pub(crate) scales_offset: usize,
+}
+
+impl<D: Device> Clone for Q8Attend<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Device> Copy for Q8Attend<'_, D> {}
+
+/// Pure geometry gate for `Int8G32` step attention: group 8 and head dimension 256.
+fn q8_kv_geometry_ok(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
+    kv_heads > 0 && heads == 8 * kv_heads && head_dim == 256
+}
+
+/// `FIFI_STEP_KV_FORMAT=q8` (or `int8`) enables `Int8G32` KV caches on compatible attention
+/// layers (`group = 8`, `head_dim = 256`). Read once per process; default off (`F16`).
+pub(crate) fn step_q8_kv_enabled(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
+    static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let armed = *ARMED.get_or_init(|| {
+        std::env::var("FIFI_STEP_KV_FORMAT")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("q8") || v.eq_ignore_ascii_case("int8"))
+    });
+    armed && q8_kv_geometry_ok(heads, kv_heads, head_dim)
+}
+
+/// Byte offset of the fp16 scale sub-plane inside a packed `Int8G32` K or V `Cache` buffer.
+pub(crate) fn plane_scales_offset(rows: usize, kv_heads: usize, head_dim: usize) -> usize {
+    (rows * kv_heads * head_dim).next_multiple_of(16)
+}
+
+/// Total device bytes of one K or V `Cache` buffer for `rows` positions.
+pub(crate) fn plane_bytes(rows: usize, kv_heads: usize, head_dim: usize, q8: bool) -> usize {
+    if !q8 {
+        return rows * kv_heads * head_dim * 2;
+    }
+    plane_scales_offset(rows, kv_heads, head_dim) + rows * kv_heads * (head_dim / 32) * 2
+}
+
 /// The rows an attention visit works in.
 pub(crate) struct AttendRows<'a, D: Device = DefaultDevice> {
     /// The normed input rows.
@@ -226,6 +268,8 @@ pub(crate) struct AttendRows<'a, D: Device = DefaultDevice> {
     pub(crate) inv_freq: &'a D::Buffer,
     /// The mixer output rows, hidden wide.
     pub(crate) out: &'a D::Buffer,
+    /// Opt-in `Int8G32` scratch and scale-plane layout (`None` keeps `F16`).
+    pub(crate) q8: Option<Q8Attend<'a, D>>,
 }
 
 impl<D: Device> Clone for AttendRows<'_, D> {
@@ -314,11 +358,11 @@ pub(crate) fn mix<D: Device>(
         floats::<D>(rows.query, n * width)?,
         floats::<D>(attended_f32, n * width)?,
     );
-    let (k_cache, v_cache) = (whole::<D>(cache.k)?, whole::<D>(cache.v)?);
     D::rotary_attend(
         io,
         layer.dims(),
-        cache.rows,
+        cache,
+        rows.q8,
         ld,
         n,
         at,
@@ -326,8 +370,6 @@ pub(crate) fn mix<D: Device>(
         q_norm,
         k_norm,
         inv_freq,
-        k_cache,
-        v_cache,
         query,
         rows.part,
         attended,
@@ -378,5 +420,458 @@ mod tests {
             assert_eq!(latent.tensors(), ["ql", "qn", "q", "kv", "kvn", "g", "o"]);
         }
         assert!(Scoring::Relative.tensors().is_empty());
+    }
+    #[test]
+    fn q8_layout_and_geometry_gate() {
+        assert!(q8_kv_geometry_ok(16, 2, 256));
+        assert!(q8_kv_geometry_ok(32, 4, 256));
+        assert!(!q8_kv_geometry_ok(16, 4, 256));
+        assert!(!q8_kv_geometry_ok(16, 2, 128));
+        assert!(!q8_kv_geometry_ok(0, 0, 256));
+
+        let off1 = plane_scales_offset(1, 2, 256);
+        assert_eq!(off1, 512);
+        assert_eq!(off1 % 16, 0);
+        let b1 = plane_bytes(1, 2, 256, true);
+        let b2 = plane_bytes(2, 2, 256, true);
+        assert_eq!(b1, 512 + 2 * 8 * 2);
+        assert_eq!(b2 - b1, b1);
+        assert_eq!(plane_bytes(3, 2, 256, false), 3 * 2 * 256 * 2);
+    }
+
+    #[cfg(feature = "native-cuda")]
+    mod cuda_tests {
+        use super::*;
+        use crate::family::project::cuda::CudaWeights;
+        use crate::family::step::replay::Replay;
+        use crate::family::step::rows::q8;
+        use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
+        use crate::kernels::cuda::prefill::gemm_q::{gemm_q_act_bytes, gemm_q_fixup_bytes_for_sm};
+        use crate::kernels::cuda::resident::quantize_q8_1::QuantizeCall;
+        use crate::kernels::cuda::resident::step_params::{
+            OFFSET_KV_LEN, OFFSET_POS, OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams,
+        };
+        use crate::kernels::cuda::{CudaContext, DeviceStream, QuantTensor, device_present};
+        use crate::kernels::cuda::{DeviceBuffer, NativeWeight};
+        use crate::weights::GgufType;
+
+        const HQ: usize = 16;
+        const HKV: usize = 2;
+        const HD: usize = 256;
+        const HIDDEN: usize = 512;
+        const ROT_DIMS: usize = 64;
+        const CACHE_ROWS: usize = 128;
+        const CHUNK_ROWS: usize = 96;
+
+        fn le_f32(values: &[f32]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+
+        fn from_le_f32(bytes: &[u8]) -> Vec<f32> {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        }
+
+        fn lcg_next(state: &mut u64) -> f32 {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((*state >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+        }
+
+        fn synth_q8_0_weight(
+            ctx: &CudaContext,
+            name: &'static str,
+            rows: usize,
+            k: usize,
+            seed: u64,
+            scale: f32,
+        ) -> Result<NativeWeight, EngError> {
+            let blocks_per_row = k / 32;
+            let row_bytes = blocks_per_row * 34;
+            let source_len = rows * row_bytes;
+            let mut data = vec![0u8; source_len];
+            let mut rng = seed;
+            let scale_bits = half::f16::from_f32(scale).to_le_bytes();
+            for row in 0..rows {
+                for blk in 0..blocks_per_row {
+                    let off = row * row_bytes + blk * 34;
+                    data[off..off + 2].copy_from_slice(&scale_bits);
+                    for j in 0..32 {
+                        let q = (lcg_next(&mut rng) * 48.0).round().clamp(-64.0, 63.0) as i8;
+                        data[off + 2 + j] = q as u8;
+                    }
+                }
+            }
+            let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+                dst.copy_from_slice(&data[at..at + dst.len()]);
+                Ok(())
+            };
+            ctx.upload_native(
+                QuantTensor {
+                    name,
+                    ty: GgufType::Q80,
+                    n_rows: rows,
+                    k,
+                    source_len,
+                },
+                1 << 20,
+                &mut read,
+            )
+        }
+
+        fn parity_metrics(a: &[f32], b: &[f32]) -> (f64, f64, f32) {
+            assert_eq!(a.len(), b.len());
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut err2 = 0.0f64;
+            let mut max_diff = 0.0f32;
+            for (&x, &y) in a.iter().zip(b) {
+                assert!(x.is_finite() && y.is_finite(), "non-finite output");
+                let (xf, yf) = (f64::from(x), f64::from(y));
+                dot += xf * yf;
+                na += xf * xf;
+                nb += yf * yf;
+                err2 += (xf - yf) * (xf - yf);
+                max_diff = max_diff.max((x - y).abs());
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            let rel_l2 = err2.sqrt() / na.sqrt();
+            (cos, rel_l2, max_diff)
+        }
+
+        struct Fixture {
+            ctx: CudaContext,
+            stream: DeviceStream,
+            empty_weights: CudaWeights,
+            wq: NativeWeight,
+            wk: NativeWeight,
+            wv: NativeWeight,
+            wo: NativeWeight,
+            q_norm: DeviceBuffer,
+            k_norm: DeviceBuffer,
+            inv_freq: DeviceBuffer,
+            in_f32: DeviceBuffer,
+            in_q8: DeviceBuffer,
+            proj: DeviceBuffer,
+            query: DeviceBuffer,
+            att_f32: DeviceBuffer,
+            att_q8: DeviceBuffer,
+            part: DeviceBuffer,
+            out: DeviceBuffer,
+            product_q8: DeviceBuffer,
+            fixup: DeviceBuffer,
+            params: DeviceBuffer,
+            k_rows: DeviceBuffer,
+            v_rows: DeviceBuffer,
+            host_inputs: Vec<f32>,
+        }
+
+        impl Fixture {
+            fn open() -> Result<Self, EngError> {
+                let ctx = CudaContext::new()?;
+                let stream = ctx.stream()?;
+                let sm_count = ctx.sm_count() as usize;
+                let wq = synth_q8_0_weight(&ctx, "attn_q", 2 * HQ * HD, HIDDEN, 11, 0.0015)?;
+                let wk = synth_q8_0_weight(&ctx, "attn_k", HKV * HD, HIDDEN, 23, 0.0015)?;
+                let wv = synth_q8_0_weight(&ctx, "attn_v", HKV * HD, HIDDEN, 37, 0.0015)?;
+                let wo = synth_q8_0_weight(&ctx, "attn_output", HIDDEN, HQ * HD, 53, 0.0005)?;
+                let mut rng = 97u64;
+                let qn: Vec<f32> = (0..HD).map(|_| 1.0 + 0.1 * lcg_next(&mut rng)).collect();
+                let kn: Vec<f32> = (0..HD).map(|_| 1.0 + 0.1 * lcg_next(&mut rng)).collect();
+                let inv: Vec<f32> = (0..ROT_DIMS / 2)
+                    .map(|i| 10000.0_f32.powf(-((2 * i) as f32) / ROT_DIMS as f32))
+                    .collect();
+                let host_inputs: Vec<f32> = (0..CACHE_ROWS * HIDDEN)
+                    .map(|_| 0.5 * lcg_next(&mut rng))
+                    .collect();
+                let width = HQ * HD;
+                let ld = 2 * width + 2 * HKV * HD;
+                Ok(Self {
+                    q_norm: ctx.upload(&le_f32(&qn))?,
+                    k_norm: ctx.upload(&le_f32(&kn))?,
+                    inv_freq: ctx.upload(&le_f32(&inv))?,
+                    in_f32: ctx.allocate(CHUNK_ROWS * HIDDEN * F32)?,
+                    in_q8: ctx.allocate(q8(HIDDEN, CHUNK_ROWS))?,
+                    proj: ctx.allocate(CHUNK_ROWS * ld * F32)?,
+                    query: ctx.allocate(CHUNK_ROWS * width * F32)?,
+                    att_f32: ctx.allocate(CHUNK_ROWS * width * F32)?,
+                    att_q8: ctx.allocate(q8(width, CHUNK_ROWS))?,
+                    part: ctx.allocate(CPF_ATTN_PART_CAP)?,
+                    out: ctx.allocate(CHUNK_ROWS * HIDDEN * F32)?,
+                    product_q8: ctx.allocate(gemm_q_act_bytes(width, CHUNK_ROWS)?)?,
+                    fixup: ctx.allocate(gemm_q_fixup_bytes_for_sm(sm_count)?)?,
+                    params: ctx.upload(&[0u8; STEP_PARAMS_BYTES])?,
+                    k_rows: ctx.allocate(CHUNK_ROWS * HKV * HD * F32)?,
+                    v_rows: ctx.allocate(CHUNK_ROWS * HKV * HD * F32)?,
+                    empty_weights: CudaWeights::from_weights(Vec::new())?,
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    ctx,
+                    stream,
+                    host_inputs,
+                })
+            }
+
+            fn layer(&self) -> Result<Attend<'_>, EngError> {
+                Ok(Attend {
+                    q: &self.wq,
+                    k: &self.wk,
+                    v: &self.wv,
+                    o: &self.wo,
+                    q_norm: self.q_norm.range(0, HD * F32)?,
+                    k_norm: self.k_norm.range(0, HD * F32)?,
+                    heads: HQ,
+                    kv_heads: HKV,
+                    head_dim: HD,
+                    scale: 1.0 / (HD as f32).sqrt(),
+                    eps: 1e-6,
+                    rot_dims: ROT_DIMS,
+                    freq_base: 10000.0,
+                    row_splits: 64,
+                })
+            }
+
+            fn io(&self) -> StepIo<'_> {
+                StepIo {
+                    family: "attend_test",
+                    ctx: &self.ctx,
+                    stream: &self.stream,
+                    weights: &self.empty_weights,
+                    derived: None,
+                    product_q8: &self.product_q8,
+                    fixup: &self.fixup,
+                    exact: false,
+                }
+            }
+
+            fn rows(&self, use_q8: bool) -> AttendRows<'_> {
+                AttendRows {
+                    input: Rows::both(&self.in_q8, &self.in_f32),
+                    proj: &self.proj,
+                    query: &self.query,
+                    attended: Rows::both(&self.att_q8, &self.att_f32),
+                    part: &self.part,
+                    inv_freq: &self.inv_freq,
+                    out: &self.out,
+                    q8: use_q8.then(|| Q8Attend {
+                        k_rows: &self.k_rows,
+                        v_rows: &self.v_rows,
+                        scales_offset: plane_scales_offset(CACHE_ROWS, HKV, HD),
+                    }),
+                }
+            }
+
+            fn alloc_cache(&self, use_q8: bool) -> Result<(DeviceBuffer, DeviceBuffer), EngError> {
+                let bytes = plane_bytes(CACHE_ROWS, HKV, HD, use_q8);
+                Ok((
+                    self.ctx.upload(&vec![0u8; bytes])?,
+                    self.ctx.upload(&vec![0u8; bytes])?,
+                ))
+            }
+
+            fn run_chunk(
+                &self,
+                k: &DeviceBuffer,
+                v: &DeviceBuffer,
+                use_q8: bool,
+                p0: usize,
+                n: usize,
+            ) -> Result<Vec<f32>, EngError> {
+                let slice = &self.host_inputs[p0 * HIDDEN..(p0 + n) * HIDDEN];
+                self.in_f32
+                    .write_at_enqueue(&self.stream, 0, &le_f32(slice))?;
+                let io = self.io();
+                let rows = self.rows(use_q8);
+                if io.reads_q8(&self.wq, rows.input, n) {
+                    self.ctx.quantize_q8_1(
+                        &self.stream,
+                        QuantizeCall {
+                            x: self.in_f32.range(0, n * HIDDEN * F32)?,
+                            y: self.in_q8.range(0, q8(HIDDEN, n))?,
+                            k: HIDDEN,
+                            ncols: n,
+                        },
+                    )?;
+                }
+                let sm_count = self.ctx.sm_count() as usize;
+                mix(
+                    &io,
+                    &self.layer()?,
+                    &rows,
+                    Cache {
+                        k,
+                        v,
+                        rows: CACHE_ROWS,
+                    },
+                    n,
+                    At::Chunk { p0, sm_count },
+                )?;
+                self.stream.synchronize()?;
+                let mut bytes = vec![0u8; n * HIDDEN * F32];
+                self.out.read_at(&self.stream, 0, &mut bytes)?;
+                Ok(from_le_f32(&bytes))
+            }
+
+            fn run_row(
+                &self,
+                k: &DeviceBuffer,
+                v: &DeviceBuffer,
+                use_q8: bool,
+                pos: usize,
+                replay: Option<&mut Replay<()>>,
+            ) -> Result<Vec<f32>, EngError> {
+                let slice = &self.host_inputs[pos * HIDDEN..(pos + 1) * HIDDEN];
+                self.in_f32
+                    .write_at_enqueue(&self.stream, 0, &le_f32(slice))?;
+                let params = StepParams::new(0, pos as i32)?;
+                self.params
+                    .write_at_enqueue(&self.stream, 0, &params.to_bytes())?;
+                let body = || -> Result<(), EngError> {
+                    self.ctx
+                        .step_begin(&self.stream, self.params.range(0, STEP_PARAMS_BYTES)?)?;
+                    self.ctx.quantize_q8_1(
+                        &self.stream,
+                        QuantizeCall {
+                            x: self.in_f32.range(0, HIDDEN * F32)?,
+                            y: self.in_q8.range(0, q8(HIDDEN, 1))?,
+                            k: HIDDEN,
+                            ncols: 1,
+                        },
+                    )?;
+                    mix(
+                        &self.io(),
+                        &self.layer()?,
+                        &self.rows(use_q8),
+                        Cache {
+                            k,
+                            v,
+                            rows: CACHE_ROWS,
+                        },
+                        1,
+                        At::Row {
+                            pos: self.params.range(OFFSET_POS, 4)?,
+                            kv_len: self.params.range(OFFSET_KV_LEN, 4)?,
+                            status: self.params.range(OFFSET_STATUS, 4)?,
+                        },
+                    )
+                };
+                match replay {
+                    Some(rep) => rep.run(&self.ctx, &self.stream, body)?,
+                    None => body()?,
+                }
+                self.stream.synchronize()?;
+                let mut bytes = vec![0u8; HIDDEN * F32];
+                self.out.read_at(&self.stream, 0, &mut bytes)?;
+                Ok(from_le_f32(&bytes))
+            }
+        }
+
+        #[test]
+        fn chunk_prefill_and_decode_q8_matches_f16_with_graph_replay() {
+            if !device_present("step::attend q8 chunk + decode parity") {
+                return;
+            }
+            let (f16_chunk, f16_steps, q8_chunk, q8_steps, q8_eager_98, rec1, rec2) =
+                (|| -> Result<_, EngError> {
+                    let fix = Fixture::open()?;
+                    let (kf16, vf16) = fix.alloc_cache(false)?;
+                    let f16_chunk = fix.run_chunk(&kf16, &vf16, false, 0, CHUNK_ROWS)?;
+                    let mut f16_steps = Vec::new();
+                    for pos in CHUNK_ROWS..CHUNK_ROWS + 3 {
+                        f16_steps.push(fix.run_row(&kf16, &vf16, false, pos, None)?);
+                    }
+
+                    let (kq8, vq8) = fix.alloc_cache(true)?;
+                    let q8_chunk = fix.run_chunk(&kq8, &vq8, true, 0, CHUNK_ROWS)?;
+                    let mut replay = Replay::default();
+                    let mut q8_steps = Vec::new();
+                    q8_steps.push(fix.run_row(&kq8, &vq8, true, CHUNK_ROWS, Some(&mut replay))?);
+                    q8_steps.push(fix.run_row(
+                        &kq8,
+                        &vq8,
+                        true,
+                        CHUNK_ROWS + 1,
+                        Some(&mut replay),
+                    )?);
+                    let rec1 = replay.recorded();
+                    q8_steps.push(fix.run_row(
+                        &kq8,
+                        &vq8,
+                        true,
+                        CHUNK_ROWS + 2,
+                        Some(&mut replay),
+                    )?);
+                    let rec2 = replay.recorded();
+                    // Re-running the same position eagerly over the same cache must match bit-for-bit.
+                    let q8_eager_98 = fix.run_row(&kq8, &vq8, true, CHUNK_ROWS + 2, None)?;
+                    drop(replay);
+                    Ok((
+                        f16_chunk,
+                        f16_steps,
+                        q8_chunk,
+                        q8_steps,
+                        q8_eager_98,
+                        rec1,
+                        rec2,
+                    ))
+                })()
+                .unwrap();
+
+            assert!(
+                rec1,
+                "second decode step must capture and launch CUDA graph"
+            );
+            assert!(rec2, "third decode step must replay captured CUDA graph");
+            assert_eq!(
+                q8_steps[2], q8_eager_98,
+                "replayed Q8 decode step must be bit-identical to eager execution"
+            );
+            let (cos_chunk, rel_chunk, diff_chunk) = parity_metrics(&f16_chunk, &q8_chunk);
+            assert!(
+                cos_chunk > 0.9998 && rel_chunk < 2e-2 && diff_chunk < 5e-2,
+                "96-row chunk Q8 vs F16 mismatch: cos={cos_chunk:.6} rel_l2={rel_chunk:.6} max_diff={diff_chunk:.6}"
+            );
+            for (i, (f16_row, q8_row)) in f16_steps.iter().zip(&q8_steps).enumerate() {
+                let (cos, rel, diff) = parity_metrics(f16_row, q8_row);
+                assert!(
+                    cos > 0.9998 && rel < 2e-2 && diff < 5e-2,
+                    "decode step {i} Q8 vs F16 mismatch: cos={cos:.6} rel_l2={rel:.6} max_diff={diff:.6}"
+                );
+            }
+        }
+
+        #[test]
+        fn q8_step_by_step_matches_q8_chunk_prefill() {
+            if !device_present("step::attend q8 step-by-step vs chunk") {
+                return;
+            }
+            let (chunk_out, step_out) = (|| -> Result<_, EngError> {
+                let fix = Fixture::open()?;
+                let (kc, vc) = fix.alloc_cache(true)?;
+                let chunk_out = fix.run_chunk(&kc, &vc, true, 0, CHUNK_ROWS)?;
+
+                let (ks, vs) = fix.alloc_cache(true)?;
+                let mut step_out = Vec::with_capacity(CHUNK_ROWS * HIDDEN);
+                for pos in 0..CHUNK_ROWS {
+                    step_out.extend(fix.run_row(&ks, &vs, true, pos, None)?);
+                }
+                Ok((chunk_out, step_out))
+            })()
+            .unwrap();
+
+            let (cos, rel, diff) = parity_metrics(&chunk_out, &step_out);
+            assert!(
+                cos > 0.9998 && rel < 2e-2 && diff < 5e-2,
+                "Q8 chunk vs 96x 1-row Q8 mismatch: cos={cos:.6} rel_l2={rel:.6} max_diff={diff:.6}"
+            );
+        }
     }
 }
