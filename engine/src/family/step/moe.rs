@@ -161,17 +161,35 @@ pub(crate) struct Scratch<B = DefaultBuffer> {
     pub(super) act_product_q8: B,
     #[cfg(feature = "native-cuda")]
     pub(super) ids_g: B,
-    #[cfg(feature = "native-cuda")]
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     pub(super) ids_src1: B,
-    #[cfg(feature = "native-cuda")]
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     pub(super) ids_dst: B,
-    #[cfg(feature = "native-cuda")]
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
     pub(super) expert_bounds: B,
 }
 
 impl<B> Scratch<B> {
     pub(crate) fn new<A: Alloc<Buf = B>>(a: &A, d: Dims, rows: usize) -> Result<Self, EngError> {
         let slots = rows * d.used;
+        #[cfg(all(
+            not(feature = "native-cuda"),
+            feature = "native-metal",
+            target_os = "macos",
+            target_arch = "aarch64"
+        ))]
+        let dst_ints = slots;
+        #[cfg(feature = "native-cuda")]
+        let dst_ints = Picks::dst_ints(d.used, rows)?;
         Ok(Self {
             logits: a.floats(rows * (d.experts + 1))?,
             gated: if d.gated_shared {
@@ -193,11 +211,20 @@ impl<B> Scratch<B> {
             act_product_q8: a.bytes(product_q8_bytes(d.inner, slots)?)?,
             #[cfg(feature = "native-cuda")]
             ids_g: a.floats(slots)?,
-            #[cfg(feature = "native-cuda")]
+            #[cfg(any(
+                feature = "native-cuda",
+                all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+            ))]
             ids_src1: a.floats(slots)?,
-            #[cfg(feature = "native-cuda")]
-            ids_dst: a.floats(Picks::dst_ints(d.used, rows)?)?,
-            #[cfg(feature = "native-cuda")]
+            #[cfg(any(
+                feature = "native-cuda",
+                all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+            ))]
+            ids_dst: a.floats(dst_ints)?,
+            #[cfg(any(
+                feature = "native-cuda",
+                all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+            ))]
             expert_bounds: a.floats(d.experts + 1)?,
         })
     }

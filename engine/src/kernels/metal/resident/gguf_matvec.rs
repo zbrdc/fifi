@@ -148,6 +148,49 @@ impl MetalQuantType {
             Self::Q6K => "gguf_matvec_expert_q6_k",
         }
     }
+
+    const fn grouped_expert_kernel(self) -> &'static str {
+        match self {
+            Self::Q80 => "gguf_gemm_expert_grouped_q8_0",
+            Self::Q40 => "gguf_gemm_expert_grouped_q4_0",
+            Self::Q50 => "gguf_gemm_expert_grouped_q5_0",
+            Self::Q4K => "gguf_gemm_expert_grouped_q4_k",
+            Self::Q5K => "gguf_gemm_expert_grouped_q5_k",
+            Self::Q6K => "gguf_gemm_expert_grouped_q6_k",
+        }
+    }
+}
+
+const KERNEL_MOE_GROUP: &str = "gguf_moe_group_ids";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GgufMoeGroupCall<'b> {
+    pub(crate) ids: DeviceRange<'b>,
+    pub(crate) expert_bounds: DeviceRange<'b>,
+    pub(crate) ids_src: DeviceRange<'b>,
+    pub(crate) ids_dst: DeviceRange<'b>,
+    pub(crate) n_tokens: usize,
+    pub(crate) top_k: usize,
+    pub(crate) n_expert: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GgufGroupedExpertCall<'b> {
+    pub(crate) quant: MetalQuantType,
+    pub(crate) w_stack: DeviceRange<'b>,
+    pub(crate) expert_bounds: DeviceRange<'b>,
+    pub(crate) ids_src: DeviceRange<'b>,
+    pub(crate) ids_dst: DeviceRange<'b>,
+    pub(crate) x: DeviceRange<'b>,
+    pub(crate) x_per_slot: bool,
+    pub(crate) y: DeviceRange<'b>,
+    pub(crate) y_slot_stride: usize,
+    pub(crate) y_col_off: usize,
+    pub(crate) k: usize,
+    pub(crate) rows: usize,
+    pub(crate) n_expert: usize,
+    pub(crate) n_tokens: usize,
+    pub(crate) top_k: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +361,201 @@ impl Frame {
             &kernel,
             &[plan.w_stack, plan.ids, plan.x, plan.y],
             &plan.params.bytes(),
+            grid,
+            [THREADGROUP, 1, 1],
+        )
+    }
+
+    pub(crate) fn gguf_moe_group_ids(
+        &mut self,
+        call: GgufMoeGroupCall<'_>,
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        if call.n_tokens == 0 || call.top_k == 0 || call.n_expert == 0 {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal GGUF MoE group shape: n_tokens={} top_k={} n_expert={}",
+                call.n_tokens, call.top_k, call.n_expert
+            )));
+        }
+        let n_slots = call
+            .n_tokens
+            .checked_mul(call.top_k)
+            .ok_or_else(|| EngError::BadRequest("Metal GGUF MoE slots overflow".to_owned()))?;
+        let slot_bytes = n_slots
+            .checked_mul(VALUE_BYTES)
+            .ok_or_else(|| EngError::BadRequest("Metal GGUF MoE slot bytes overflow".to_owned()))?;
+        let bounds_bytes = (call.n_expert + 1)
+            .checked_mul(VALUE_BYTES)
+            .ok_or_else(|| {
+                EngError::BadRequest("Metal GGUF MoE bounds bytes overflow".to_owned())
+            })?;
+        require_range(shared, "ids", &call.ids, slot_bytes, RANGE_ALIGN)?;
+        require_range(
+            shared,
+            "expert_bounds",
+            &call.expert_bounds,
+            bounds_bytes,
+            RANGE_ALIGN,
+        )?;
+        require_range(shared, "ids_src", &call.ids_src, slot_bytes, RANGE_ALIGN)?;
+        require_range(shared, "ids_dst", &call.ids_dst, slot_bytes, RANGE_ALIGN)?;
+        for out_r in [call.expert_bounds, call.ids_src, call.ids_dst] {
+            if overlaps(&out_r, &call.ids) {
+                return Err(EngError::BadRequest(
+                    "Metal GGUF MoE group output overlaps ids".to_owned(),
+                ));
+            }
+        }
+        if overlaps(&call.expert_bounds, &call.ids_src)
+            || overlaps(&call.expert_bounds, &call.ids_dst)
+            || overlaps(&call.ids_src, &call.ids_dst)
+        {
+            return Err(EngError::BadRequest(
+                "Metal GGUF MoE group outputs overlap".to_owned(),
+            ));
+        }
+        let mut params = [0u8; 16];
+        for (slot, val) in [
+            call.n_tokens as u32,
+            call.top_k as u32,
+            call.n_expert as u32,
+            0u32,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            params[slot * 4..slot * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        let kernel = shared.kernel(KERNEL_MOE_GROUP, SOURCE)?;
+        self.encode_flagged(
+            &kernel,
+            &[
+                call.ids.binding(),
+                call.expert_bounds.binding(),
+                call.ids_src.binding(),
+                call.ids_dst.binding(),
+            ],
+            &params,
+            [1, 1, 1],
+            [1, 1, 1],
+        )
+    }
+
+    pub(crate) fn gguf_matvec_expert_grouped(
+        &mut self,
+        call: GgufGroupedExpertCall<'_>,
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        if call.rows == 0
+            || call.rows > GEMV_MAX_ROWS
+            || call.k == 0
+            || call.k > GEMV_MAX_COLS
+            || call.n_expert == 0
+            || call.n_tokens == 0
+            || call.top_k == 0
+            || call
+                .y_col_off
+                .checked_add(call.rows)
+                .is_none_or(|end| end > call.y_slot_stride)
+            || call.y_slot_stride > GEMV_MAX_LD
+        {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal GGUF grouped expert geometry: rows={} k={} n_expert={} n_tokens={} top_k={}",
+                call.rows, call.k, call.n_expert, call.n_tokens, call.top_k
+            )));
+        }
+        let Some(row_bytes) = call.quant.row_bytes(call.k) else {
+            return Err(EngError::BadRequest(format!(
+                "Metal {:?} grouped expert requires k multiple of {}, got {}",
+                call.quant,
+                call.quant.block_size(),
+                call.k
+            )));
+        };
+        let n_slots = call.n_tokens.checked_mul(call.top_k).ok_or_else(|| {
+            EngError::BadRequest("Metal grouped expert slots overflow".to_owned())
+        })?;
+        let w_need = call
+            .rows
+            .checked_mul(call.n_expert)
+            .and_then(|v| v.checked_mul(row_bytes))
+            .ok_or_else(|| {
+                EngError::BadRequest("Metal grouped expert w_stack overflow".to_owned())
+            })?;
+        let bounds_need = (call.n_expert + 1) * VALUE_BYTES;
+        let idx_need = n_slots * VALUE_BYTES;
+        let x_rows = if call.x_per_slot {
+            n_slots
+        } else {
+            call.n_tokens
+        };
+        let x_need = x_rows
+            .checked_mul(call.k)
+            .and_then(|v| v.checked_mul(VALUE_BYTES))
+            .ok_or_else(|| EngError::BadRequest("Metal grouped expert x overflow".to_owned()))?;
+        let y_need = (n_slots - 1)
+            .checked_mul(call.y_slot_stride)
+            .and_then(|v| v.checked_add(call.y_col_off + call.rows))
+            .and_then(|v| v.checked_mul(VALUE_BYTES))
+            .ok_or_else(|| EngError::BadRequest("Metal grouped expert y overflow".to_owned()))?;
+        require_range(shared, "w_stack", &call.w_stack, w_need, RANGE_ALIGN)?;
+        require_range(
+            shared,
+            "expert_bounds",
+            &call.expert_bounds,
+            bounds_need,
+            RANGE_ALIGN,
+        )?;
+        require_range(shared, "ids_src", &call.ids_src, idx_need, RANGE_ALIGN)?;
+        require_range(shared, "ids_dst", &call.ids_dst, idx_need, RANGE_ALIGN)?;
+        require_range(shared, "x", &call.x, x_need, RANGE_ALIGN)?;
+        require_range(shared, "y", &call.y, y_need, RANGE_ALIGN)?;
+        for inp in [
+            call.w_stack,
+            call.expert_bounds,
+            call.ids_src,
+            call.ids_dst,
+            call.x,
+        ] {
+            if overlaps(&call.y, &inp) {
+                return Err(EngError::BadRequest(
+                    "Metal grouped expert y overlaps an input range".to_owned(),
+                ));
+            }
+        }
+        let mut params = [0u8; 32];
+        for (slot, val) in [
+            call.rows as u32,
+            call.k as u32,
+            call.n_expert as u32,
+            call.y_slot_stride as u32,
+            call.y_col_off as u32,
+            u32::from(call.x_per_slot),
+            row_bytes as u32,
+            0u32,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            params[slot * 4..slot * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        let kernel = shared.kernel(call.quant.grouped_expert_kernel(), SOURCE)?;
+        let grid: Grid = [
+            call.rows.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP,
+            call.n_expert,
+            1,
+        ];
+        self.encode_flagged(
+            &kernel,
+            &[
+                call.w_stack.binding(),
+                call.expert_bounds.binding(),
+                call.ids_src.binding(),
+                call.ids_dst.binding(),
+                call.x.binding(),
+                call.y.binding(),
+            ],
+            &params,
             grid,
             [THREADGROUP, 1, 1],
         )

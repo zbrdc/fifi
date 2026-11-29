@@ -38,6 +38,24 @@ struct GgufExpertParams {
   uint _pad;
 };
 
+struct GgufMoeGroupParams {
+  uint n_tokens;
+  uint top_k;
+  uint n_expert;
+  uint _pad;
+};
+
+struct GgufGroupedExpertParams {
+  uint rows;
+  uint cols;
+  uint n_expert;
+  uint y_slot_stride;
+  uint y_col_off;
+  uint x_per_slot;
+  uint row_bytes;
+  uint _pad;
+};
+
 constant constexpr uint kLanes = 32u;
 constant constexpr uint kGroups = 8u;
 constant constexpr uint kTileCols = 256u;
@@ -515,6 +533,128 @@ static void gguf_expert_body(device const uchar *w_stack, device const int *ids,
   }
 }
 
+// Groups `n_tokens * top_k` routed-expert assignments by expert id on the device (single thread,
+// < 5 us for typical prefill chunks) into CSR ranges `expert_bounds[0..n_expert+1]`, source token
+// indices `ids_src[slot]`, and destination slot indices `ids_dst[slot]`. Out-of-range expert ids
+// set `nonfinite` so the frame fails closed on drain without reading out-of-bounds weights.
+kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
+                               device uint *expert_bounds [[buffer(1)]],
+                               device uint *ids_src [[buffer(2)]],
+                               device uint *ids_dst [[buffer(3)]],
+                               device atomic_uint *nonfinite [[buffer(4)]],
+                               constant GgufMoeGroupParams &p [[buffer(5)]],
+                               uint tid [[thread_position_in_grid]]) {
+  if (tid != 0u) return;
+  const uint n_slots = p.n_tokens * p.top_k;
+  for (uint e = 0u; e <= p.n_expert; ++e) {
+    expert_bounds[e] = 0u;
+  }
+  bool bad = false;
+  for (uint s = 0u; s < n_slots; ++s) {
+    const int id = ids[s];
+    if (id < 0 || uint(id) >= p.n_expert) {
+      bad = true;
+    } else {
+      expert_bounds[uint(id) + 1u] += 1u;
+    }
+  }
+  if (bad) {
+    atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+    for (uint e = 0u; e <= p.n_expert; ++e) {
+      expert_bounds[e] = 0u;
+    }
+    return;
+  }
+  // Prefix sum in-place: expert_bounds[e] becomes start offset of expert e.
+  for (uint e = 1u; e <= p.n_expert; ++e) {
+    expert_bounds[e] += expert_bounds[e - 1u];
+  }
+  // Scatter into ids_src / ids_dst using expert_bounds[e] as running cursor, then restore bounds.
+  for (uint s = 0u; s < n_slots; ++s) {
+    const uint e = uint(ids[s]);
+    const uint pos = expert_bounds[e];
+    expert_bounds[e] = pos + 1u;
+    ids_src[pos] = s / p.top_k;
+    ids_dst[pos] = s;
+  }
+  for (uint e = p.n_expert; e > 0u; --e) {
+    expert_bounds[e] = expert_bounds[e - 1u];
+  }
+  expert_bounds[0u] = 0u;
+}
+
+template <typename Dot>
+static void gguf_expert_grouped_body(device const uchar *w_stack,
+                                     device const uint *expert_bounds,
+                                     device const uint *ids_src, device const uint *ids_dst,
+                                     device const float *x, device float *y,
+                                     device atomic_uint *nonfinite,
+                                     constant GgufGroupedExpertParams &p,
+                                     threadgroup float *x_tile, uint lane, uint group, uint tid,
+                                     uint2 gid) {
+  const uint e = gid.y;
+  if (e >= p.n_expert) return;
+  const uint start = expert_bounds[e];
+  const uint end = expert_bounds[e + 1u];
+  if (start >= end) return;
+
+  const uint row = gid.x * kGroups + group;
+  const bool row_valid = (row < p.rows);
+  const size_t expert_row = size_t(e) * size_t(p.rows) + size_t(row);
+  device const uchar *wrow = row_valid ? (w_stack + expert_row * size_t(p.row_bytes)) : w_stack;
+
+  for (uint base = start; base < end; base += 8u) {
+    const uint count = min(8u, end - base);
+    uint src_idx[8];
+    uint dst_idx[8];
+    for (uint t = 0u; t < count; ++t) {
+      const uint slot = ids_dst[base + t];
+      src_idx[t] = (p.x_per_slot != 0u) ? slot : ids_src[base + t];
+      dst_idx[t] = slot;
+    }
+
+    float acc[8];
+    for (uint t = 0u; t < 8u; ++t) {
+      acc[t] = 0.0f;
+    }
+    bool bad = false;
+
+    for (uint col_base = 0u; col_base < p.cols; col_base += kTileCols) {
+      const uint col_rem = min(kTileCols, p.cols - col_base);
+      for (uint t = 0u; t < 8u; ++t) {
+        x_tile[t * kTileCols + tid] =
+            (t < count && tid < col_rem)
+                ? x[size_t(src_idx[t]) * size_t(p.cols) + size_t(col_base + tid)]
+                : 0.0f;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (row_valid) {
+        Dot::template accum_tile<8u>(wrow, col_base, col_rem, lane, x_tile, acc, bad);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row_valid) {
+      bad = simd_any(bad);
+      for (uint t = 0u; t < count; ++t) {
+        for (uint mask = kLanes / 2u; mask > 0u; mask >>= 1u) {
+          acc[t] += simd_shuffle_xor(acc[t], ushort(mask));
+        }
+      }
+      if (lane == 0u) {
+        if (bad) {
+          atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+        } else {
+          for (uint t = 0u; t < count; ++t) {
+            y[size_t(dst_idx[t]) * size_t(p.y_slot_stride) + size_t(p.y_col_off) + size_t(row)] =
+                acc[t];
+          }
+        }
+      }
+    }
+  }
+}
+
 #define DEFINE_GGUF_KERNELS(NAME, DOT)                                                             \
   kernel void gguf_matvec_##NAME(                                                                  \
       device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],                    \
@@ -557,6 +697,18 @@ static void gguf_expert_body(device const uchar *w_stack, device const int *ids,
       uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]],      \
       uint2 gid [[threadgroup_position_in_grid]]) {                                                \
     gguf_expert_body<DOT>(w_stack, ids, x, y, nonfinite, p, lane, group, gid);                     \
+  }                                                                                                \
+  kernel void gguf_gemm_expert_grouped_##NAME(                                                     \
+      device const uchar *w_stack [[buffer(0)]], device const uint *expert_bounds [[buffer(1)]],   \
+      device const uint *ids_src [[buffer(2)]], device const uint *ids_dst [[buffer(3)]],          \
+      device const float *x [[buffer(4)]], device float *y [[buffer(5)]],                          \
+      device atomic_uint *nonfinite [[buffer(6)]],                                                 \
+      constant GgufGroupedExpertParams &p [[buffer(7)]],                                           \
+      uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]],      \
+      uint tid [[thread_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) {      \
+    threadgroup float x_tile[8u * kTileCols];                                                      \
+    gguf_expert_grouped_body<DOT>(w_stack, expert_bounds, ids_src, ids_dst, x, y, nonfinite, p,    \
+                                  x_tile, lane, group, tid, gid);                                  \
   }
 
 DEFINE_GGUF_KERNELS(q8_0, DotQ80)

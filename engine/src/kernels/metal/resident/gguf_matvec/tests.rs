@@ -1,7 +1,10 @@
 use half::f16;
 
 use super::super::super::{DeviceBuffer, MetalContext};
-use super::{DenseGemvShape, GgufExpertMatvecCall, GgufMatvecCall, MetalQuantType};
+use super::{
+    DenseGemvShape, GgufExpertMatvecCall, GgufGroupedExpertCall, GgufMatvecCall, GgufMoeGroupCall,
+    MetalQuantType,
+};
 use crate::EngError;
 use crate::weights::dequantize;
 
@@ -306,4 +309,113 @@ fn gguf_gemm_tiled_matches_single_row_matvec_bit_for_bit_for_all_six_formats() {
         })
         .expect_err("nonfinite Q4_K scale in tiled gemm16 must fail drain");
     assert!(matches!(err, EngError::BadRequest(_)), "got {err:?}");
+}
+
+#[test]
+fn gguf_grouped_expert_gemm_matches_per_token_matvec_bit_for_bit_for_all_six_formats() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let n_tokens = 12usize;
+    let top_k = 3usize;
+    let n_expert = 7usize;
+    let slots = n_tokens * top_k;
+    // Skewed routing: expert 0 gets >8 slots (exercises multi-tile BM=8 loop), expert 6 gets 0 slots.
+    let mut ids = Vec::with_capacity(slots);
+    for t in 0..n_tokens {
+        ids.push(0i32);
+        ids.push(((t % 4) + 1) as i32);
+        ids.push(((t * 3 + 2) % 6) as i32);
+    }
+    let ids_buf = upload_i32s(&ctx, &ids);
+    let bounds_buf = ctx.allocate((n_expert + 1) * 4).unwrap();
+    let src_buf = ctx.allocate(slots * 4).unwrap();
+    let dst_buf = ctx.allocate(slots * 4).unwrap();
+
+    for (idx, &quant) in ALL_FORMATS.iter().enumerate() {
+        let k = if quant.block_size() == 32 { 288 } else { 512 };
+        let rows = 11usize;
+        let w_bytes = make_blocks(quant, n_expert * rows, k, 9001 + idx as u64 * 53);
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+
+        for (x_per_slot, y_slot_stride, y_col_off) in [(false, 2 * rows, rows), (true, rows + 3, 0)]
+        {
+            let x_rows = if x_per_slot { slots } else { n_tokens };
+            let x: Vec<f32> = (0..x_rows * k)
+                .map(|i| (((i * 23 + 5) % 37) as f32 - 18.0) * 0.05)
+                .collect();
+            let x_buf = upload_f32s(&ctx, &x);
+            let y_grouped = upload_f32s(&ctx, &vec![-44.0f32; slots * y_slot_stride]);
+            let y_ref = upload_f32s(&ctx, &vec![-44.0f32; slots * y_slot_stride]);
+
+            let mut frame = ctx.frame();
+            frame
+                .gguf_moe_group_ids(GgufMoeGroupCall {
+                    ids: ids_buf.range(0, slots * 4).unwrap(),
+                    expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+                    ids_src: src_buf.range(0, slots * 4).unwrap(),
+                    ids_dst: dst_buf.range(0, slots * 4).unwrap(),
+                    n_tokens,
+                    top_k,
+                    n_expert,
+                })
+                .expect("group ids");
+            frame
+                .gguf_matvec_expert_grouped(GgufGroupedExpertCall {
+                    quant,
+                    w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
+                    expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+                    ids_src: src_buf.range(0, slots * 4).unwrap(),
+                    ids_dst: dst_buf.range(0, slots * 4).unwrap(),
+                    x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                    x_per_slot,
+                    y: y_grouped.range(0, y_grouped.bytes()).unwrap(),
+                    y_slot_stride,
+                    y_col_off,
+                    k,
+                    rows,
+                    n_expert,
+                    n_tokens,
+                    top_k,
+                })
+                .expect("grouped expert gemm");
+            frame.drain().expect("drain grouped expert");
+
+            // Reference: per-token gguf_matvec_expert.
+            for t in 0..n_tokens {
+                let x_off = if x_per_slot {
+                    t * top_k * k * 4
+                } else {
+                    t * k * 4
+                };
+                let x_bytes = if x_per_slot { top_k * k * 4 } else { k * 4 };
+                let y_off = (t * top_k * y_slot_stride + y_col_off) * 4;
+                let y_bytes = ((top_k - 1) * y_slot_stride + rows) * 4;
+                ctx.gguf_matvec_expert(GgufExpertMatvecCall {
+                    quant,
+                    w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
+                    ids: ids_buf.range(t * top_k * 4, top_k * 4).unwrap(),
+                    x: x_buf.range(x_off, x_bytes).unwrap(),
+                    x_per_slot,
+                    y: y_ref.range(y_off, y_bytes).unwrap(),
+                    y_slot_stride,
+                    k,
+                    rows,
+                    n_expert,
+                    n_used: top_k,
+                })
+                .expect("ref per-token expert");
+            }
+
+            let got = read_f32s(&y_grouped, slots * y_slot_stride);
+            let want = read_f32s(&y_ref, slots * y_slot_stride);
+            for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "{quant:?} x_per_slot={x_per_slot} idx={i}: grouped={g} ({:#x}) vs ref={w} ({:#x})",
+                    g.to_bits(),
+                    w.to_bits()
+                );
+            }
+        }
+    }
 }

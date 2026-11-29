@@ -146,9 +146,10 @@ use crate::kernels::metal::{
     GDN_HEAD_DIM as METAL_GDN_HEAD_DIM, GEMM_MAX_M, GdnConvCall as MetalGdnConvCall,
     GdnConvShape as MetalGdnConvShape, GdnDeltaCall as MetalGdnDeltaCall,
     GdnDeltaShape as MetalGdnDeltaShape, GdnDeltaWeights as MetalGdnDeltaWeights,
-    GgufExpertMatvecCall as MetalGgufExpertMatvecCall, GgufMatvecCall as MetalGgufMatvecCall,
-    MetalContext, MetalFrame, MetalWeight, MetalWeightEncoding, MetalWeights,
-    RelativeAttentionCall as MetalRelativeAttentionCall,
+    GgufExpertMatvecCall as MetalGgufExpertMatvecCall,
+    GgufGroupedExpertCall as MetalGgufGroupedExpertCall, GgufMatvecCall as MetalGgufMatvecCall,
+    GgufMoeGroupCall as MetalGgufMoeGroupCall, MetalContext, MetalFrame, MetalWeight,
+    MetalWeightEncoding, MetalWeights, RelativeAttentionCall as MetalRelativeAttentionCall,
     RelativeAttentionShape as MetalRelativeAttentionShape,
     RelativeKvFormat as MetalRelativeKvFormat, RelativePrepCall as MetalRelativePrepCall,
     RelativePrepMath as MetalRelativePrepMath, RelativePrepShape as MetalRelativePrepShape,
@@ -2575,6 +2576,14 @@ impl StepIo<'_, Cuda> {
 #[derive(Clone, Copy)]
 pub(crate) struct Metal;
 
+/// Grouped expert CSR index ranges produced on the Metal device for chunked MoE prefill.
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) struct MetalExpertPicks<'a> {
+    expert_bounds: MetalRange<'a>,
+    ids_src: MetalRange<'a>,
+    ids_dst: MetalRange<'a>,
+}
+
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 impl Device for Metal {
     type Context = MetalContext;
@@ -2584,7 +2593,7 @@ impl Device for Metal {
     type Range<'b> = MetalRange<'b>;
     type Weight = MetalWeight;
     type DenseDtype = MetalDenseDtype;
-    type ExpertPicks<'a> = ();
+    type ExpertPicks<'a> = MetalExpertPicks<'a>;
     type PrepShape = MetalRelativePrepShape;
     type PrepMath = MetalRelativePrepMath;
     type PrepPos<'a> = i32;
@@ -3084,6 +3093,124 @@ impl Device for Metal {
                     })
             }
         }
+    }
+
+    fn moe_grouped_serves(io: &StepIo<'_, Metal>, name: &str) -> bool {
+        io.native(name)
+            .is_ok_and(|w| matches!(w.encoding(), MetalWeightEncoding::Quant(_)))
+    }
+
+    fn moe_grouped_picks<'a>(
+        io: &StepIo<'_, Metal>,
+        d: moe::Dims,
+        sc: &'a moe::Scratch<MetalBuffer>,
+        n: usize,
+    ) -> Result<MetalExpertPicks<'a>, EngError> {
+        let slots = n * d.used;
+        let ids = sc.ids.range(0, slots * 4)?;
+        let expert_bounds = sc.expert_bounds.range(0, (d.experts + 1) * 4)?;
+        let ids_src = sc.ids_src1.range(0, slots * 4)?;
+        let ids_dst = sc.ids_dst.range(0, slots * 4)?;
+        io.stream
+            .borrow_mut()
+            .gguf_moe_group_ids(MetalGgufMoeGroupCall {
+                ids,
+                expert_bounds,
+                ids_src,
+                ids_dst,
+                n_tokens: n,
+                top_k: d.used,
+                n_expert: d.experts,
+            })?;
+        Ok(MetalExpertPicks {
+            expert_bounds,
+            ids_src,
+            ids_dst,
+        })
+    }
+
+    fn moe_grouped_gate_up(
+        io: &StepIo<'_, Metal>,
+        names: [&str; 2],
+        d: moe::Dims,
+        picks: &MetalExpertPicks<'_>,
+        x_f32: MetalRange<'_>,
+        sc: &moe::Scratch<MetalBuffer>,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let slots = n * d.used;
+        let stride = 2 * d.inner;
+        let y = sc.gate_up.range(0, slots * stride * 4)?;
+        for (name, y_col_off) in [(names[0], 0usize), (names[1], d.inner)] {
+            let weight = io.native(name)?;
+            let MetalWeightEncoding::Quant(quant) = weight.encoding() else {
+                return Err(EngError::BadRequest(format!(
+                    "{}: Metal grouped gate/up requires quantized expert weights for {name}",
+                    io.family
+                )));
+            };
+            let w_stack = io.weights.weight_range(weight)?;
+            io.stream
+                .borrow_mut()
+                .gguf_matvec_expert_grouped(MetalGgufGroupedExpertCall {
+                    quant,
+                    w_stack,
+                    expert_bounds: picks.expert_bounds,
+                    ids_src: picks.ids_src,
+                    ids_dst: picks.ids_dst,
+                    x: x_f32,
+                    x_per_slot: false,
+                    y,
+                    y_slot_stride: stride,
+                    y_col_off,
+                    k: d.hidden,
+                    rows: d.inner,
+                    n_expert: d.experts,
+                    n_tokens: n,
+                    top_k: d.used,
+                })?;
+        }
+        Ok(())
+    }
+
+    fn moe_grouped_down(
+        io: &StepIo<'_, Metal>,
+        name: &str,
+        d: moe::Dims,
+        picks: &MetalExpertPicks<'_>,
+        sc: &moe::Scratch<MetalBuffer>,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let slots = n * d.used;
+        let weight = io.native(name)?;
+        let MetalWeightEncoding::Quant(quant) = weight.encoding() else {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal grouped down requires quantized expert weights for {name}",
+                io.family
+            )));
+        };
+        let w_stack = io.weights.weight_range(weight)?;
+        let x = sc.act.range(0, slots * d.inner * 4)?;
+        let y = sc.down.range(0, slots * d.hidden * 4)?;
+        io.stream
+            .borrow_mut()
+            .gguf_matvec_expert_grouped(MetalGgufGroupedExpertCall {
+                quant,
+                w_stack,
+                expert_bounds: picks.expert_bounds,
+                ids_src: picks.ids_src,
+                ids_dst: picks.ids_dst,
+                x,
+                x_per_slot: true,
+                y,
+                y_slot_stride: d.hidden,
+                y_col_off: 0,
+                k: d.inner,
+                rows: d.hidden,
+                n_expert: d.experts,
+                n_tokens: n,
+                top_k: d.used,
+            })
     }
 
     fn moe_combine(

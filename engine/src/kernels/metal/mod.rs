@@ -60,7 +60,9 @@ pub(crate) use resident::gdn_conv::{GdnConvCall, GdnConvShape};
 pub(crate) use resident::gdn_delta::{
     GDN_EPS, GDN_HEAD_DIM, GdnDeltaCall, GdnDeltaShape, GdnDeltaWeights,
 };
-pub(crate) use resident::gguf_matvec::{GgufExpertMatvecCall, GgufMatvecCall, MetalQuantType};
+pub(crate) use resident::gguf_matvec::{
+    GgufExpertMatvecCall, GgufGroupedExpertCall, GgufMatvecCall, GgufMoeGroupCall, MetalQuantType,
+};
 pub(crate) use resident::matvec_expert::ExpertMatvecCall;
 pub(crate) use resident::moe_combine::{
     CombineCall, CombineOut, CombineShape, SharedTerm, combine_down_bytes, combine_row_bytes,
