@@ -1,6 +1,7 @@
 use inference_engine::{
     EngError,
-    tokenizer::{PromptMessage, Role, Thinking, TokenizerBundle, TokenizerPin, nemotron},
+    family::chat_protocols::load_nemotron35_tokenizer,
+    tokenizer::{PromptMessage, Role, Thinking, TokenizerBundle, TokenizerPin},
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -142,7 +143,7 @@ fn nemotron35_model_bundle_loads_and_renders_the_trailing_user_turn() {
             .unwrap_or_else(|error| panic!("{} must be readable: {error}", path.display()));
     }
 
-    let bundle = nemotron::load(&model_dir).expect("Nemotron bundle loads");
+    let bundle = load_nemotron35_tokenizer(&model_dir).expect("Nemotron bundle loads");
     assert_eq!(bundle.vocab_size(), 131_072);
     assert_eq!(bundle.eos_token_id(), 11);
 
@@ -228,7 +229,7 @@ fn nemotron35_fixture_bundle_uses_the_same_constructor_path() {
 #[test]
 fn nemotron35_missing_bundle_member_returns_checkpoint_error() {
     let dir = tempfile::tempdir().expect("missing bundle directory");
-    let error = match nemotron::load(dir.path()) {
+    let error = match load_nemotron35_tokenizer(dir.path()) {
         Err(error) => error,
         Ok(_) => panic!("empty directory unexpectedly loaded"),
     };

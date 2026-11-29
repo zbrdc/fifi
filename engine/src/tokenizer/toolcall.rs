@@ -33,10 +33,7 @@
 
 use super::{
     ToolSpec,
-    protocol::{
-        CallGrammar, ChatProtocol, INKLING_END, INKLING_TEXT, INKLING_THINKING, ProtocolKind,
-        ReasoningFraming,
-    },
+    protocol::{CallGrammar, ChatProtocol, ReasoningFraming},
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -45,18 +42,12 @@ use std::collections::{HashMap, HashSet};
 #[path = "toolcall_flint_tests.rs"]
 mod flint_tests;
 
-const THINK_OPEN: &str = "<think>";
-const THINK_CLOSE: &str = "</think>";
-const GEMMA_THOUGHT_OPEN: &str = "<|channel>thought";
-const GEMMA_THOUGHT_CLOSE: &str = "<channel|>";
-const CALL_OPEN: &str = "<tool_call>";
-const GEMMA_CALL_OPEN: &str = "<|tool_call>";
-const GEMMA_QUOTE: &str = "<|\"|>";
+const COLON_BRACE_QUOTE: &str = "<|\"|>";
 const FUNCTION_OPEN: &str = "<function=";
 const FUNCTION_CLOSE: &str = "</function>";
 const PARAMETER_OPEN: &str = "<parameter=";
 const PARAMETER_CLOSE: &str = "</parameter>";
-const MAX_GEMMA_NESTING: usize = 64;
+const MAX_COLON_BRACE_NESTING: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
@@ -161,24 +152,21 @@ pub struct ToolCallParser {
     calls: usize,
     reasoning: bool,
     in_call: bool,
+    in_turn_header: bool,
     buffer: String,
     leading: bool,
     held: String,
 }
 
 impl ToolCallParser {
-    /// Creates a Qwen-profile parser. Call ids are `id_prefix` followed by 0, 1, and so on.
+    /// Creates an XML-think parser (`ChatProtocol::XML_THINK_DEFAULT`). Call ids are `id_prefix`
+    /// followed by 0, 1, and so on.
     pub fn new(start: Start, schemas: ToolSchemas, id_prefix: &str) -> Self {
-        Self::for_protocol(
-            start,
-            schemas,
-            id_prefix,
-            ChatProtocol::for_kind(ProtocolKind::Qwen),
-        )
+        Self::for_protocol(start, schemas, id_prefix, ChatProtocol::XML_THINK_DEFAULT)
     }
 
     /// Creates a parser configured by the bundle's [`ChatProtocol`]. Never infer syntax from
-    /// output: a malformed call of one family must not become a valid call of another.
+    /// output: a malformed call of one protocol must not become a valid call of another.
     pub fn for_protocol(
         start: Start,
         schemas: ToolSchemas,
@@ -203,6 +191,7 @@ impl ToolCallParser {
             calls: 0,
             reasoning: start == Start::Reasoning,
             in_call: false,
+            in_turn_header: false,
             buffer: String::new(),
             leading: true,
             held: String::new(),
@@ -228,9 +217,10 @@ impl ToolCallParser {
                 error: ToolCallError::Unterminated,
                 raw: rest,
             }));
-        } else {
+        } else if !self.in_turn_header {
             self.text(&mut events, &rest);
         }
+        self.in_turn_header = false;
         self.held.clear();
         events
     }
@@ -253,7 +243,8 @@ impl ToolCallParser {
                 events.push(self.call_event(body));
                 continue;
             }
-            let markers: &[&str] = active_markers(self.framing, self.calls_grammar, self.reasoning);
+            let active = active_markers(self.framing, self.calls_grammar, self.reasoning);
+            let markers = active.as_slice();
             let hit = markers
                 .iter()
                 .filter_map(|marker| self.buffer.find(marker).map(|at| (at, *marker)))
@@ -262,20 +253,49 @@ impl ToolCallParser {
                 let keep = partial_marker_len(&self.buffer, markers);
                 let cut = self.buffer.len() - keep;
                 let safe = take_front(&mut self.buffer, cut);
-                self.text(events, &safe);
+                if !self.in_turn_header {
+                    self.text(events, &safe);
+                }
                 return;
             };
             let before = take_front(&mut self.buffer, position);
             take_front(&mut self.buffer, marker.len());
-            self.text(events, &before);
+            if !self.in_turn_header {
+                self.text(events, &before);
+            }
             self.held.clear();
             self.leading = true;
-            match marker {
-                THINK_CLOSE | GEMMA_THOUGHT_CLOSE | INKLING_TEXT | INKLING_END => {
-                    self.reasoning = false
+            if self.calls_grammar.open_marker() == Some(marker) {
+                self.in_turn_header = false;
+                self.reasoning = false;
+                self.in_call = true;
+                continue;
+            }
+            match self.framing {
+                ReasoningFraming::Delimited { open, close, .. } => {
+                    if marker == open {
+                        self.reasoning = true;
+                    } else if marker == close {
+                        self.reasoning = false;
+                    }
                 }
-                THINK_OPEN | GEMMA_THOUGHT_OPEN | INKLING_THINKING => self.reasoning = true,
-                _ => self.in_call = true,
+                ReasoningFraming::SectionTagged {
+                    turn_header,
+                    thinking,
+                    content,
+                    end,
+                } => {
+                    if turn_header == Some(marker) {
+                        self.in_turn_header = true;
+                        self.reasoning = false;
+                    } else if marker == thinking {
+                        self.in_turn_header = false;
+                        self.reasoning = true;
+                    } else if marker == content || marker == end {
+                        self.in_turn_header = false;
+                        self.reasoning = false;
+                    }
+                }
             }
         }
     }
@@ -308,10 +328,11 @@ impl ToolCallParser {
 
     fn call_event(&mut self, body: String) -> ToolEvent {
         let parsed = match self.calls_grammar {
-            CallGrammar::QwenXml => parse_body(&body, &self.schemas),
-            CallGrammar::FlintArgs => parse_flint_body(&body, &self.schemas),
-            CallGrammar::GemmaCall => parse_gemma_body(&body, &self.schemas),
-            CallGrammar::None => Err(ToolCallError::MissingFunction),
+            CallGrammar::XmlFunction => parse_xml_function_body(&body, &self.schemas),
+            CallGrammar::XmlArgPairs => parse_xml_arg_pairs_body(&body, &self.schemas),
+            CallGrammar::ColonBrace => parse_colon_brace_body(&body, &self.schemas),
+            CallGrammar::JsonEnvelope { .. } => parse_json_envelope_body(&body, &self.schemas),
+            CallGrammar::Disabled => Err(ToolCallError::MissingFunction),
         };
         match parsed {
             Ok((name, arguments)) => {
@@ -328,40 +349,62 @@ impl ToolCallParser {
     }
 }
 
-fn active_markers(
-    framing: ReasoningFraming,
-    calls: CallGrammar,
-    reasoning: bool,
-) -> &'static [&'static str] {
-    match (framing, calls, reasoning) {
-        (ReasoningFraming::ThinkTag { .. }, _, true) => &[THINK_CLOSE],
-        (
-            ReasoningFraming::ThinkTag { .. },
-            CallGrammar::QwenXml | CallGrammar::FlintArgs,
-            false,
-        ) => &[THINK_OPEN, CALL_OPEN],
-        (ReasoningFraming::ThinkTag { .. }, CallGrammar::GemmaCall, false) => {
-            &[THINK_OPEN, GEMMA_CALL_OPEN]
-        }
-        (ReasoningFraming::ThinkTag { .. }, CallGrammar::None, false) => &[THINK_OPEN],
-        (ReasoningFraming::GemmaChannel, _, true) => &[GEMMA_THOUGHT_CLOSE],
-        (ReasoningFraming::GemmaChannel, CallGrammar::GemmaCall, false) => {
-            &[GEMMA_THOUGHT_OPEN, GEMMA_CALL_OPEN]
-        }
-        (ReasoningFraming::GemmaChannel, CallGrammar::QwenXml | CallGrammar::FlintArgs, false) => {
-            &[GEMMA_THOUGHT_OPEN, CALL_OPEN]
-        }
-        (ReasoningFraming::GemmaChannel, CallGrammar::None, false) => &[GEMMA_THOUGHT_OPEN],
-        (ReasoningFraming::InklingSections, CallGrammar::None, _) => {
-            &[INKLING_TEXT, INKLING_THINKING, INKLING_END]
-        }
-        (ReasoningFraming::InklingSections, CallGrammar::QwenXml | CallGrammar::FlintArgs, _) => {
-            &[INKLING_TEXT, INKLING_THINKING, INKLING_END, CALL_OPEN]
-        }
-        (ReasoningFraming::InklingSections, CallGrammar::GemmaCall, _) => {
-            &[INKLING_TEXT, INKLING_THINKING, INKLING_END, GEMMA_CALL_OPEN]
+struct ActiveMarkers {
+    items: [&'static str; 6],
+    len: usize,
+}
+
+impl ActiveMarkers {
+    fn new() -> Self {
+        Self {
+            items: [""; 6],
+            len: 0,
         }
     }
+
+    fn push(&mut self, marker: &'static str) {
+        if !marker.is_empty() && !self.items[..self.len].contains(&marker) {
+            self.items[self.len] = marker;
+            self.len += 1;
+        }
+    }
+
+    fn as_slice(&self) -> &[&'static str] {
+        &self.items[..self.len]
+    }
+}
+
+fn active_markers(framing: ReasoningFraming, calls: CallGrammar, reasoning: bool) -> ActiveMarkers {
+    let mut out = ActiveMarkers::new();
+    match framing {
+        ReasoningFraming::Delimited { open, close, .. } => {
+            if reasoning {
+                out.push(close);
+            } else {
+                out.push(open);
+                if let Some(call_open) = calls.open_marker() {
+                    out.push(call_open);
+                }
+            }
+        }
+        ReasoningFraming::SectionTagged {
+            turn_header,
+            thinking,
+            content,
+            end,
+        } => {
+            if let Some(header) = turn_header {
+                out.push(header);
+            }
+            out.push(thinking);
+            out.push(content);
+            out.push(end);
+            if let Some(call_open) = calls.open_marker() {
+                out.push(call_open);
+            }
+        }
+    }
+    out
 }
 
 /// Removes and returns the first `count` bytes. `count` must end on a character boundary.
@@ -392,7 +435,7 @@ fn check_name(name: &str) -> Result<(), ToolCallError> {
     Ok(())
 }
 
-fn parse_body(
+fn parse_xml_function_body(
     body: &str,
     schemas: &ToolSchemas,
 ) -> Result<(String, Map<String, Value>), ToolCallError> {
@@ -441,9 +484,9 @@ fn argument_value(schemas: &ToolSchemas, name: &str, key: &str, value: &str) -> 
     }
 }
 
-/// Parses only the Flint body. Argument values preserve their bytes (unlike Qwen,
-/// Flint has no newline separators to remove). The first closing value marker wins.
-fn parse_flint_body(
+/// Parses `<arg_key>K</arg_key><arg_value>V</arg_value>` call bodies. Argument values preserve
+/// their bytes without stripping surrounding newlines.
+fn parse_xml_arg_pairs_body(
     body: &str,
     schemas: &ToolSchemas,
 ) -> Result<(String, Map<String, Value>), ToolCallError> {
@@ -480,7 +523,7 @@ fn parse_flint_body(
     }
 }
 
-fn check_gemma_name(name: &str) -> Result<(), ToolCallError> {
+fn check_colon_brace_name(name: &str) -> Result<(), ToolCallError> {
     if name.is_empty()
         || name.contains(char::is_whitespace)
         || name.contains(['<', '>', '{', '}', '[', ']', ',', ':'])
@@ -490,8 +533,8 @@ fn check_gemma_name(name: &str) -> Result<(), ToolCallError> {
     Ok(())
 }
 
-/// Parses a Gemma 4 / Bolt E4B tool-call body (`call:NAME{k1:<|"|>v<|"|>,k2:1}`).
-fn parse_gemma_body(
+/// Parses a `call:NAME{k1:<|"|>v<|"|>,k2:1}` tool-call body.
+fn parse_colon_brace_body(
     body: &str,
     schemas: &ToolSchemas,
 ) -> Result<(String, Map<String, Value>), ToolCallError> {
@@ -501,20 +544,20 @@ fn parse_gemma_body(
         .ok_or(ToolCallError::MissingFunction)?;
     let (name, mut cursor) = rest.split_once('{').ok_or(ToolCallError::UnclosedTag)?;
     let name = name.trim();
-    check_gemma_name(name)?;
-    let arguments = parse_gemma_object(&mut cursor, Some((schemas, name)), 0)?;
+    check_colon_brace_name(name)?;
+    let arguments = parse_colon_brace_object(&mut cursor, Some((schemas, name)), 0)?;
     if !cursor.trim().is_empty() {
         return Err(ToolCallError::UnexpectedText);
     }
     Ok((name.to_string(), arguments))
 }
 
-fn parse_gemma_object(
+fn parse_colon_brace_object(
     cursor: &mut &str,
     top_schema: Option<(&ToolSchemas, &str)>,
     depth: usize,
 ) -> Result<Map<String, Value>, ToolCallError> {
-    if depth > MAX_GEMMA_NESTING {
+    if depth > MAX_COLON_BRACE_NESTING {
         return Err(ToolCallError::UnexpectedText);
     }
     *cursor = cursor.trim_start();
@@ -532,9 +575,9 @@ fn parse_gemma_object(
     let mut map = Map::new();
     loop {
         *cursor = cursor.trim_start();
-        let key = if let Some(after) = cursor.strip_prefix(GEMMA_QUOTE) {
+        let key = if let Some(after) = cursor.strip_prefix(COLON_BRACE_QUOTE) {
             let (quoted, rest) = after
-                .split_once(GEMMA_QUOTE)
+                .split_once(COLON_BRACE_QUOTE)
                 .ok_or(ToolCallError::UnclosedTag)?;
             if quoted.is_empty() {
                 return Err(ToolCallError::InvalidName);
@@ -548,14 +591,14 @@ fn parse_gemma_object(
         } else {
             let (bare, rest) = cursor.split_once(':').ok_or(ToolCallError::UnclosedTag)?;
             let bare = bare.trim();
-            check_gemma_name(bare)?;
+            check_colon_brace_name(bare)?;
             *cursor = rest;
             bare
         };
         if map.contains_key(key) {
             return Err(ToolCallError::DuplicateParameter(key.to_string()));
         }
-        let mut value = parse_gemma_value(cursor, depth + 1)?;
+        let mut value = parse_colon_brace_value(cursor, depth + 1)?;
         if let Some((schemas, fn_name)) = top_schema
             && schemas.is_string(fn_name, key)
         {
@@ -587,21 +630,21 @@ fn parse_gemma_object(
     }
 }
 
-fn parse_gemma_value(cursor: &mut &str, depth: usize) -> Result<Value, ToolCallError> {
-    if depth > MAX_GEMMA_NESTING {
+fn parse_colon_brace_value(cursor: &mut &str, depth: usize) -> Result<Value, ToolCallError> {
+    if depth > MAX_COLON_BRACE_NESTING {
         return Err(ToolCallError::UnexpectedText);
     }
     *cursor = cursor.trim_start();
-    if let Some(after) = cursor.strip_prefix(GEMMA_QUOTE) {
+    if let Some(after) = cursor.strip_prefix(COLON_BRACE_QUOTE) {
         let (text, rest) = after
-            .split_once(GEMMA_QUOTE)
+            .split_once(COLON_BRACE_QUOTE)
             .ok_or(ToolCallError::UnclosedParameter)?;
         *cursor = rest;
         return Ok(Value::String(text.to_string()));
     }
     if let Some(after) = cursor.strip_prefix('{') {
         *cursor = after;
-        let map = parse_gemma_object(cursor, None, depth + 1)?;
+        let map = parse_colon_brace_object(cursor, None, depth + 1)?;
         return Ok(Value::Object(map));
     }
     if let Some(after) = cursor.strip_prefix('[') {
@@ -612,7 +655,7 @@ fn parse_gemma_value(cursor: &mut &str, depth: usize) -> Result<Value, ToolCallE
         }
         let mut items = Vec::new();
         loop {
-            items.push(parse_gemma_value(cursor, depth + 1)?);
+            items.push(parse_colon_brace_value(cursor, depth + 1)?);
             *cursor = cursor.trim_start();
             if let Some(rest) = cursor.strip_prefix(',') {
                 *cursor = rest.trim_start();
@@ -644,20 +687,54 @@ fn parse_gemma_value(cursor: &mut &str, depth: usize) -> Result<Value, ToolCallE
     }
 }
 
-/// Formats a JSON value using Gemma 4's `format_argument(escape_keys=False)` template syntax.
-pub(crate) fn format_gemma_value(value: &Value) -> String {
+/// Parses a JSON-envelope tool-call body (`{"name": "NAME", "args": {...}}`).
+fn parse_json_envelope_body(
+    body: &str,
+    schemas: &ToolSchemas,
+) -> Result<(String, Map<String, Value>), ToolCallError> {
+    let value: Value =
+        serde_json::from_str(body.trim()).map_err(|_| ToolCallError::UnexpectedText)?;
+    let obj = value.as_object().ok_or(ToolCallError::UnexpectedText)?;
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(ToolCallError::MissingFunction)?;
+    check_name(name)?;
+    let raw_args = obj
+        .get("args")
+        .or_else(|| obj.get("arguments"))
+        .ok_or(ToolCallError::UnclosedParameter)?;
+    let args_obj = raw_args.as_object().ok_or(ToolCallError::UnexpectedText)?;
+    let mut arguments = Map::new();
+    for (key, val) in args_obj {
+        let coerced = if schemas.is_string(name, key) {
+            match val {
+                Value::Number(num) => Value::String(num.to_string()),
+                Value::Bool(flag) => Value::String(flag.to_string()),
+                other => other.clone(),
+            }
+        } else {
+            val.clone()
+        };
+        arguments.insert(key.clone(), coerced);
+    }
+    Ok((name.to_string(), arguments))
+}
+
+/// Formats a JSON value using `<|"|>`-delimited `ColonBrace` syntax.
+pub(crate) fn format_colon_brace_value(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(flag) => if *flag { "true" } else { "false" }.to_string(),
         Value::Number(num) => num.to_string(),
-        Value::String(text) => format!("{GEMMA_QUOTE}{text}{GEMMA_QUOTE}"),
+        Value::String(text) => format!("{COLON_BRACE_QUOTE}{text}{COLON_BRACE_QUOTE}"),
         Value::Array(items) => {
             let mut out = String::from("[");
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
                     out.push(',');
                 }
-                out.push_str(&format_gemma_value(item));
+                out.push_str(&format_colon_brace_value(item));
             }
             out.push(']');
             out
@@ -670,7 +747,7 @@ pub(crate) fn format_gemma_value(value: &Value) -> String {
                 }
                 out.push_str(key);
                 out.push(':');
-                out.push_str(&format_gemma_value(val));
+                out.push_str(&format_colon_brace_value(val));
             }
             out.push('}');
             out
@@ -712,7 +789,7 @@ pub fn parse_complete(
         start,
         schemas,
         id_prefix,
-        ChatProtocol::for_kind(ProtocolKind::Qwen),
+        ChatProtocol::XML_THINK_DEFAULT,
     )
 }
 
@@ -1301,27 +1378,34 @@ mod tests {
 }
 
 #[cfg(test)]
-mod inkling_tests {
+mod section_tagged_tests {
     use super::*;
 
     #[test]
-    fn inkling_text_and_reasoning_channels_split_across_batches() {
+    fn section_tagged_reasoning_content_and_json_envelope_split_across_batches() {
         let mut parser = ToolCallParser::for_protocol(
             Start::Content,
             ToolSchemas::default(),
-            "inkling_",
-            ChatProtocol::for_kind(ProtocolKind::Inkling { default_off: false }),
+            "call_",
+            crate::family::INKLING_MINI_PROTOCOL,
         );
-        let mut events = parser.push("<|content_think");
+        let mut events = parser.push("<|message_model|><|content_think");
         assert!(events.is_empty());
         events.extend(parser.push("ing|>private"));
-        events.extend(parser.push("<|end_message|><|content_text|>answer"));
+        events.extend(parser.push(
+            "<|end_message|><|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"q\":\"fifi\"}}<|end_message|><|message_model|><|content_text|>answer",
+        ));
         events.extend(parser.finish());
         assert_eq!(
             events,
             vec![
                 ToolEvent::Reasoning("private".into()),
-                ToolEvent::Content("answer".into())
+                ToolEvent::Call(ToolCall {
+                    id: "call_0".into(),
+                    name: "lookup".into(),
+                    arguments: "{\"q\":\"fifi\"}".into(),
+                }),
+                ToolEvent::Content("answer".into()),
             ]
         );
     }

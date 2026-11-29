@@ -523,6 +523,17 @@ pub(crate) fn start_one(
             describe(&error)
         ))
     })?;
+    if let Some(expected_protocol) = crate::family::protocol_for_family(&config.family)
+        && bundle.protocol() != expected_protocol
+    {
+        return Err(StartupError(format!(
+            "engine {} ({}): starter bound protocol {:?}, expected {:?}",
+            config.id,
+            config.family,
+            bundle.protocol().name,
+            expected_protocol.name,
+        )));
+    }
     let slo = config.slo_config();
     if slo.any_enabled() {
         engine.configure_slo(slo);
@@ -866,8 +877,7 @@ fn start_raon1(
         );
     }
     let file = &files[0].path;
-    let bundle =
-        crate::tokenizer::gguf::bundle_from_gguf_for(file, crate::tokenizer::ProtocolKind::Raon1)?;
+    let bundle = crate::tokenizer::gguf::bundle_from_gguf_for(file, crate::family::RAON1_PROTOCOL)?;
     let started = raon1::serve::start_raon1_engine(file, config.context_limit, bundle, ready_note)?;
     Ok(StartedEngine {
         engine: started.engine,

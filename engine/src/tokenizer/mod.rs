@@ -3,10 +3,8 @@
 mod bundle;
 mod decode;
 mod encode;
-pub mod gemma;
 pub(crate) mod gguf;
 pub mod lazy_grammar;
-pub mod nemotron;
 mod output;
 pub mod protocol;
 mod pyjson;
@@ -27,9 +25,8 @@ pub use lazy_grammar::{
 };
 pub use output::{DecodeBatch, DecodeFinish, OutputAssembler, OutputDelta};
 pub use protocol::{
-    CallGrammar, ChatProtocol, HistoryPolicy, PreservedMarkers, ProtocolKind, ReasoningEffort,
+    CallGrammar, ChatProtocol, HistoryPolicy, LoadVerification, PreservedMarkers, ReasoningEffort,
     ReasoningFraming, ThinkingCapability, ThinkingControl, ThinkingMode, ThinkingSchema,
-    load_inkling_bundle,
 };
 pub use stop::{StopHit, StopMatcher};
 pub use template::ChatTemplate;

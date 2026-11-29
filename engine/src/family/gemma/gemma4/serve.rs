@@ -735,7 +735,10 @@ mod device {
     ) -> Result<StartedEngine, EngError> {
         let tier_plan = kv_cache::plan_tier(kv_cache.as_ref(), "gemma4", TIER_LABEL)?;
         let files = super::bolt_files(model_path)?;
-        let bundle = crate::tokenizer::gemma::load_bolt(tokenizer_dir)?;
+        let bundle = crate::tokenizer::TokenizerBundle::load_observed_for(
+            tokenizer_dir,
+            crate::family::GEMMA4_PROTOCOL,
+        )?;
         let text_identity = *bundle.identity();
         let eos = bundle.eos_token_ids().to_vec();
         if eos.is_empty() || eos.iter().any(|&id| id as usize >= VOCAB) {

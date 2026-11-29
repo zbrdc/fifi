@@ -53,7 +53,7 @@ pub(crate) fn context_limit(context: Option<u32>) -> Result<u32, EngError> {
 }
 
 pub(crate) fn load_tokenizer(dir: &Path) -> Result<TokenizerBundle, EngError> {
-    crate::tokenizer::load_inkling_bundle(dir, false)
+    crate::family::chat_protocols::load_inkling_tokenizer(dir, crate::family::INKLING_MINI_PROTOCOL)
 }
 
 pub(crate) fn start_engine(

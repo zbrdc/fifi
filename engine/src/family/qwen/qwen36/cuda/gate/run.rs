@@ -23,7 +23,7 @@ use super::{
 use crate::{
     EngError,
     family::{
-        QWEN3_6_35B_A3B,
+        QWEN_PROTOCOL, QWEN3_6_35B_A3B,
         gguf_model::{Inventory, open_qwen3_6_35b_a3b},
         project::cuda::{CudaProjector, CudaWeights, LoadOptions, Reserve, WeightLayout},
         qwen::qwen36::{
@@ -482,7 +482,7 @@ pub(super) fn device_gate(s: &GateSettings) -> Result<GateReport, EngError> {
     refuse_sync_each(sync_each)?;
     let head_rows = head_rows_of()?;
     let dir = bundle_dir(&s.gguf)?;
-    let bundle = TokenizerBundle::load_qwen(&dir, &tokenizer_pin()?)?;
+    let bundle = TokenizerBundle::load_for(&dir, &tokenizer_pin()?, QWEN_PROTOCOL)?;
     let vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| bad("the tokenizer vocabulary exceeds usize"))?;
     let (rules, _) = rules_from_bundle(bundle.eos_token_ids(), vocab, head_rows, &s.gguf)?;

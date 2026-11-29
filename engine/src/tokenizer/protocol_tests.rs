@@ -1,16 +1,24 @@
-//! Protocol validation, frozen token-ID parity, preserved-marker decoding, and `Start` derivation
-//! tests for [`super::protocol::ChatProtocol`].
+//! Protocol validation, frozen token-ID parity, preserved-marker decoding, `Start` derivation,
+//! streaming chunk equivalence, and model-agnostic architectural boundary tests for
+//! [`super::protocol::ChatProtocol`].
 
 use super::{
-    ChatProtocol, ChatTemplate, IncrementalDecoder, PromptMessage, ProtocolKind, ReasoningEffort,
-    Role, Thinking, ThinkingControl, TokenizerBundle, TokenizerParts, ToolCallSpec, ToolSpec,
-    WarmTurnCache, gemma, load_inkling_bundle, nemotron,
+    ChatProtocol, ChatTemplate, IncrementalDecoder, PromptMessage, ReasoningEffort, Role, Thinking,
+    ThinkingControl, TokenizerBundle, TokenizerParts, ToolCallSpec, ToolSpec, WarmTurnCache,
     toolcall::{
         MalformedCall, ParsedOutput, Start, ToolCall, ToolCallError, ToolCallParser, ToolSchemas,
         parse_complete_for_protocol,
     },
 };
-use crate::EngError;
+use crate::{
+    EngError,
+    family::{
+        FLASH_NEXT_PROTOCOL, FLINT_PROTOCOL, GEMMA4_PROTOCOL, INKLING_LOOP_PROTOCOL,
+        INKLING_MINI_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL, RAON1_PROTOCOL,
+        chat_protocols::{load_inkling_tokenizer, load_nemotron35_tokenizer},
+        protocol_for_family,
+    },
+};
 use serde_json::json;
 use std::path::Path;
 
@@ -20,9 +28,17 @@ const GEMMA4_TEMPLATE: &str = include_str!("../../testdata/gemma4/chat_template.
 const INKLING_SYNTHETIC_TEMPLATE: &str = concat!(
     "{%- set effort = reasoning_effort if reasoning_effort is defined else 'high' -%}",
     "{%- set num = '0' if effort == 'none' else ('0.9' if effort == 'high' else effort) -%}",
+    "{%- if tools -%}<|message_system|>tool_declare<|content_xml|>{{ tools | tojson }}<|end_message|>{%- endif -%}",
     "<|message_system|><|content_text|>Thinking effort level: {{ num }}<|end_message|>",
-    "{%- for m in messages -%}<|message_user|><|content_text|>{{ m.content }}<|end_message|>{%- endfor -%}",
-    "{%- if add_generation_prompt -%}<|message_model|>{%- endif -%}",
+    "{%- for m in messages -%}",
+    "{%- if m.role == 'assistant' and m.tool_calls -%}",
+    "{%- for tc in m.tool_calls -%}",
+    "<|message_model|>{{ tc.function.name }}<|content_invoke_tool_json|>{\"name\":{{ tc.function.name | tojson }},\"args\":{{ tc.function.arguments | tojson }}}<|end_message|>",
+    "{%- endfor -%}",
+    "{%- else -%}",
+    "<|message_user|><|content_text|>{{ m.content }}<|end_message|>",
+    "{%- endif -%}",
+    "{%- endfor -%}",
 );
 
 fn msg(role: Role, content: &str) -> PromptMessage {
@@ -157,26 +173,77 @@ fn expect_checkpoint_err(res: Result<TokenizerBundle, EngError>) -> String {
 }
 
 #[test]
-fn load_validation_accepts_valid_bundles_for_every_protocol_kind() {
+fn tokenizer_production_modules_are_model_agnostic_and_every_family_binds_a_protocol() {
+    // 1. Every canonical family identifier resolves a declarative `ChatProtocol`.
+    for family in [
+        "qwen3_6_35b_a3b",
+        "qwen3_8_27b_dense",
+        "qwen3_8_flash_next",
+        "sensenova",
+        "nemotron35",
+        "raon1",
+        "flint",
+        "gemma4",
+        "inkling2_mini",
+        "inkling2_loop",
+        "fake",
+    ] {
+        assert!(
+            protocol_for_family(family).is_some(),
+            "missing ChatProtocol entry for served family {family}"
+        );
+    }
+    assert!(protocol_for_family("unknown_family").is_none());
+
+    // 2. No per-lineage files (`gemma.rs`, `nemotron.rs`, `inkling2.rs`) or model-specific
+    // identifiers exist inside `src/tokenizer/protocol.rs`!
+    let tokenizer_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tokenizer");
+    for removed in ["gemma.rs", "nemotron.rs", "inkling2.rs"] {
+        assert!(
+            !tokenizer_dir.join(removed).exists(),
+            "per-model file src/tokenizer/{removed} must not exist"
+        );
+    }
+    let protocol_src = std::fs::read_to_string(tokenizer_dir.join("protocol.rs")).unwrap();
+    for forbidden in [
+        "qwen",
+        "flint",
+        "gemma",
+        "bolt",
+        "nemotron",
+        "raon",
+        "inkling",
+        "sensenova",
+    ] {
+        assert!(
+            !protocol_src.to_ascii_lowercase().contains(forbidden),
+            "src/tokenizer/protocol.rs must stay model-agnostic (found {forbidden:?})"
+        );
+    }
+}
+
+#[test]
+fn load_validation_accepts_valid_bundles_for_every_declared_protocol() {
     let qwen_tokens = [
         ("<think>", false),
         ("</think>", false),
         ("<tool_call>", false),
         ("</tool_call>", false),
     ];
-    for kind in [
-        ProtocolKind::Generic,
-        ProtocolKind::Qwen,
-        ProtocolKind::QwenFlashNext,
-        ProtocolKind::Nemotron35,
+    for proto in [
+        ChatProtocol::GENERIC,
+        QWEN_PROTOCOL,
+        FLASH_NEXT_PROTOCOL,
+        NEMOTRON_35_PROTOCOL,
     ] {
         let parts = build_synthetic_parts(&qwen_tokens, QWEN_TEMPLATE, "<|im_end|>");
-        let bundle = TokenizerBundle::from_parts_for(parts, None, Vec::new(), kind)
-            .unwrap_or_else(|e| panic!("{kind:?} failed to load: {e:?}"));
-        assert_eq!(bundle.protocol().kind, kind);
+        let bundle = TokenizerBundle::from_parts_for(parts, None, Vec::new(), proto)
+            .unwrap_or_else(|e| panic!("{} failed to load: {e:?}", proto.name));
+        assert_eq!(bundle.protocol(), proto);
         assert!(
             bundle.preserved_markers().is_empty(),
-            "{kind:?} non-special markers need no preservation override"
+            "{} non-special markers need no preservation override",
+            proto.name
         );
     }
 
@@ -188,7 +255,7 @@ fn load_validation_accepts_valid_bundles_for_every_protocol_kind() {
         ("</tool_call>", true),
     ];
     let raon_parts = build_synthetic_parts(&raon_tokens, QWEN_TEMPLATE, "<|im_end|>");
-    let raon = TokenizerBundle::from_parts_for(raon_parts, None, Vec::new(), ProtocolKind::Raon1)
+    let raon = TokenizerBundle::from_parts_for(raon_parts, None, Vec::new(), RAON1_PROTOCOL)
         .expect("raon1 bundle loads");
     assert!(!raon.preserved_markers().is_empty());
 
@@ -205,9 +272,9 @@ fn load_validation_accepts_valid_bundles_for_every_protocol_kind() {
         ("<|assistant|>", true),
     ];
     let flint_parts = build_synthetic_parts(&flint_tokens, FLINT_TEMPLATE, "<|im_end|>");
-    let flint = TokenizerBundle::from_parts_for(flint_parts, None, Vec::new(), ProtocolKind::Flint)
+    let flint = TokenizerBundle::from_parts_for(flint_parts, None, Vec::new(), FLINT_PROTOCOL)
         .expect("flint bundle loads");
-    assert_eq!(flint.protocol().kind, ProtocolKind::Flint);
+    assert_eq!(flint.protocol(), FLINT_PROTOCOL);
 
     // Gemma 4 requires channel/tool/turn tokens + `<|think|>` injection on `Thinking::On`.
     let gemma_tokens = [
@@ -221,62 +288,55 @@ fn load_validation_accepts_valid_bundles_for_every_protocol_kind() {
         ("<turn|>", true),
     ];
     let gemma_parts = build_synthetic_parts(&gemma_tokens, GEMMA4_TEMPLATE, "<turn|>");
-    let gemma =
-        TokenizerBundle::from_parts_for(gemma_parts, None, Vec::new(), ProtocolKind::Gemma4)
-            .expect("gemma4 bundle loads");
-    assert_eq!(gemma.protocol().kind, ProtocolKind::Gemma4);
+    let gemma = TokenizerBundle::from_parts_for(gemma_parts, None, Vec::new(), GEMMA4_PROTOCOL)
+        .expect("gemma4 bundle loads");
+    assert_eq!(gemma.protocol(), GEMMA4_PROTOCOL);
     assert!(!gemma.preserved_markers().is_empty());
 
-    // Inkling requires special section tokens + Thinking effort level render.
+    // Inkling requires special section + tool-invoke tokens + Thinking effort level + tool round-trip.
     let inkling_tokens = [
+        ("<|message_model|>", true),
         ("<|content_text|>", true),
         ("<|content_thinking|>", true),
+        ("<|content_invoke_tool_json|>", true),
         ("<|end_message|>", true),
         ("<|message_system|>", true),
         ("<|message_user|>", true),
-        ("<|message_model|>", true),
-        ("<|end_of_turn|>", true),
+        ("<|content_xml|>", true),
+        ("<|content_model_end_sampling|>", true),
     ];
-    for default_off in [false, true] {
+    for proto in [INKLING_MINI_PROTOCOL, INKLING_LOOP_PROTOCOL] {
         let inkling_parts = build_synthetic_parts(
             &inkling_tokens,
             INKLING_SYNTHETIC_TEMPLATE,
-            "<|end_of_turn|>",
+            "<|content_model_end_sampling|>",
         );
-        let inkling = TokenizerBundle::from_parts_for(
-            inkling_parts,
-            None,
-            Vec::new(),
-            ProtocolKind::Inkling { default_off },
-        )
-        .expect("inkling bundle loads");
-        assert_eq!(
-            inkling.protocol().kind,
-            ProtocolKind::Inkling { default_off }
-        );
+        let inkling = TokenizerBundle::from_parts_for(inkling_parts, None, Vec::new(), proto)
+            .expect("inkling bundle loads");
+        assert_eq!(inkling.protocol(), proto);
     }
 }
 
 #[test]
 fn load_validation_rejects_missing_tokens_and_mismatched_templates() {
-    // 1. Missing required vocab tokens fail with Checkpoint across every real ProtocolKind.
-    for kind in [
-        ProtocolKind::Qwen,
-        ProtocolKind::QwenFlashNext,
-        ProtocolKind::Nemotron35,
-        ProtocolKind::Raon1,
-        ProtocolKind::Flint,
-        ProtocolKind::Gemma4,
-        ProtocolKind::Inkling { default_off: false },
+    // 1. Missing required vocab tokens fail with Checkpoint across every verified protocol.
+    for proto in [
+        QWEN_PROTOCOL,
+        FLASH_NEXT_PROTOCOL,
+        NEMOTRON_35_PROTOCOL,
+        RAON1_PROTOCOL,
+        FLINT_PROTOCOL,
+        GEMMA4_PROTOCOL,
+        INKLING_MINI_PROTOCOL,
     ] {
         let bare = build_synthetic_parts(&[], "{{ messages[0].content }}", "<|im_end|>");
         let msg = expect_checkpoint_err(TokenizerBundle::from_parts_for(
             bare,
             None,
             Vec::new(),
-            kind,
+            proto,
         ));
-        assert!(msg.contains("requires token"), "{kind:?}: {msg}");
+        assert!(msg.contains("requires token"), "{}: {msg}", proto.name);
     }
 
     // 2. Qwen family with a stripped community template that ignores `enable_thinking`.
@@ -295,9 +355,9 @@ fn load_validation_rejects_missing_tokens_and_mismatched_templates() {
         stripped_qwen,
         None,
         Vec::new(),
-        ProtocolKind::Qwen,
+        QWEN_PROTOCOL,
     ));
-    assert!(msg.contains("enable_thinking"), "{msg}");
+    assert!(msg.contains("identical output"), "{msg}");
 
     // 3. Flint bound to a Qwen toggleable template fails load.
     let flint_tokens = [
@@ -316,9 +376,9 @@ fn load_validation_rejects_missing_tokens_and_mismatched_templates() {
         wrong_flint,
         None,
         Vec::new(),
-        ProtocolKind::Flint,
+        FLINT_PROTOCOL,
     ));
-    assert!(msg.contains("flint protocol chat template"), "{msg}");
+    assert!(msg.contains("model-controlled"), "{msg}");
 
     // 4. Gemma 4 bound to a template without `<|think|>` fails load.
     let gemma_tokens = [
@@ -333,21 +393,23 @@ fn load_validation_rejects_missing_tokens_and_mismatched_templates() {
     ];
     let wrong_gemma = build_synthetic_parts(
         &gemma_tokens,
-        "{% for m in messages %}<|turn>user\n{{ m.content }}<turn|>{% endfor %}<|turn>model\n",
+        "{% for m in messages %}<|turn>user\n{{ m.content }}<turn|>{% endfor %}<|turn>model\n{% if enable_thinking %}on{% endif %}",
         "<turn|>",
     );
     let msg = expect_checkpoint_err(TokenizerBundle::from_parts_for(
         wrong_gemma,
         None,
         Vec::new(),
-        ProtocolKind::Gemma4,
+        GEMMA4_PROTOCOL,
     ));
     assert!(msg.contains("<|think|>"), "{msg}");
 
     // 5. Inkling with non-special section token fails load.
     let non_special_inkling = [
+        ("<|message_model|>", true),
         ("<|content_text|>", false),
         ("<|content_thinking|>", true),
+        ("<|content_invoke_tool_json|>", true),
         ("<|end_message|>", true),
     ];
     let bad_inkling = build_synthetic_parts(
@@ -359,7 +421,7 @@ fn load_validation_rejects_missing_tokens_and_mismatched_templates() {
         bad_inkling,
         None,
         Vec::new(),
-        ProtocolKind::Inkling { default_off: false },
+        INKLING_MINI_PROTOCOL,
     ));
     assert!(msg.contains("special token"), "{msg}");
 }
@@ -373,17 +435,15 @@ fn preserved_markers_emit_special_protocol_tokens_while_skipping_eos_and_turn_sp
         ("</tool_call>", true),
     ];
     let parts = build_synthetic_parts(&raon_tokens, QWEN_TEMPLATE, "<|im_end|>");
-    let bundle = TokenizerBundle::from_parts_for(parts, None, Vec::new(), ProtocolKind::Raon1)
+    let bundle = TokenizerBundle::from_parts_for(parts, None, Vec::new(), RAON1_PROTOCOL)
         .expect("raon1 bundle");
     let text = "<think>\nhi\n</think>\n<tool_call>\nprobe\n</tool_call><|im_end|>";
     let ids = bundle.tokenizer().encode(text).expect("encode");
 
-    // Plain Tokenizer::decode (used by /v1/token/decode) still strips special tokens as documented.
     let plain = bundle.tokenizer().decode(&ids).expect("plain decode");
     assert!(!plain.contains("<think>"), "{plain:?}");
     assert!(!plain.contains("<tool_call>"), "{plain:?}");
 
-    // Chat decoder preserves protocol markers while still skipping `<|im_end|>`.
     let mut chat_dec = bundle.chat_decoder();
     let mut out = String::new();
     for id in ids {
@@ -395,7 +455,6 @@ fn preserved_markers_emit_special_protocol_tokens_while_skipping_eos_and_turn_sp
         "<think>\nhi\n</think>\n<tool_call>\nprobe\n</tool_call>"
     );
 
-    // Non-special IncrementalDecoder::new skips specials as before.
     let mut raw_dec = IncrementalDecoder::new(bundle.tokenizer());
     let mut stripped = String::new();
     for id in bundle.tokenizer().encode(text).unwrap() {
@@ -417,12 +476,10 @@ fn rendered_suffix_initial_start_handles_all_five_edge_case_classes() {
         build_synthetic_parts(&qwen_tokens, QWEN_TEMPLATE, "<|im_end|>"),
         None,
         Vec::new(),
-        ProtocolKind::Raon1,
+        RAON1_PROTOCOL,
     )
     .expect("raon1");
 
-    // Edge case 1 & 2: Special-token boundaries (`TYPE_CONTROL` `<think>`) + multi-byte UTF-8
-    // ("🔥 héllo 日本") right before the generation prompt.
     let utf8_turns = [msg(Role::User, "🔥 héllo 日本")];
     let mut cache = WarmTurnCache::new();
     let (ids_on, _bounds_on, start_on) = raon
@@ -434,15 +491,12 @@ fn rendered_suffix_initial_start_handles_all_five_edge_case_classes() {
         .expect("cold on");
     assert_eq!(ids_on, ids_cold);
     assert_eq!(start_cold, Start::Reasoning);
-    // Resend hit preserves `Start::Reasoning` from `LastTurn`.
     let (ids_resend, _, start_resend) = raon
         .encode_prompt_warm_with_start(&mut cache, &utf8_turns, &[], Thinking::On)
         .expect("warm resend");
     assert_eq!(ids_resend, ids_on);
     assert_eq!(start_resend, Start::Reasoning);
 
-    // Edge case 3: Literal `<think>\n` inside user or assistant history when `Thinking::Off`
-    // must NEVER cause a false-positive `Start::Reasoning` (both with `head` and without `head`).
     let poisoned_history = [
         msg(Role::User, "What does <think>\n mean?"),
         msg(Role::Assistant, "<think>\n"),
@@ -465,11 +519,7 @@ fn rendered_suffix_initial_start_handles_all_five_edge_case_classes() {
         .expect("derived off");
     assert_eq!(start_derived_off, Start::Content);
 
-    // Edge case 4: Tool-response continuations on Gemma 4:
-    // - User turn with `Thinking::On` ends with `<|turn>model\n` -> `Start::Content` (model emits `<|channel>thought\n`).
-    // - Tool response continuation with `Thinking::On` ends with `<tool_response|><|channel>thought\n` -> `Start::Reasoning`!
-    let gemma_tmpl =
-        ChatTemplate::for_protocol(GEMMA4_TEMPLATE, ProtocolKind::Gemma4).expect("gemma4");
+    let gemma_tmpl = ChatTemplate::for_protocol(GEMMA4_TEMPLATE, GEMMA4_PROTOCOL).expect("gemma4");
     let user_only = [msg(Role::User, "check weather")];
     let user_full = gemma_tmpl
         .render(&user_only, &[], Thinking::On)
@@ -537,9 +587,7 @@ fn rendered_suffix_initial_start_handles_all_five_edge_case_classes() {
         Start::Reasoning
     );
 
-    // Edge case 5: Templates opening directly into content (Flint & Inkling) always return Start::Content.
-    let flint_tmpl =
-        ChatTemplate::for_protocol(FLINT_TEMPLATE, ProtocolKind::Flint).expect("flint");
+    let flint_tmpl = ChatTemplate::for_protocol(FLINT_TEMPLATE, FLINT_PROTOCOL).expect("flint");
     let flint_rendered = flint_tmpl
         .render(&poisoned_history, &[], Thinking::Default)
         .expect("flint render");
@@ -547,27 +595,24 @@ fn rendered_suffix_initial_start_handles_all_five_edge_case_classes() {
         flint_tmpl.protocol.initial_start(&flint_rendered, None),
         Start::Content
     );
-    let inkling_proto = ChatProtocol::for_kind(ProtocolKind::Inkling { default_off: false });
     assert_eq!(
-        inkling_proto.initial_start("<|message_model|><|content_thinking|>", None),
+        INKLING_MINI_PROTOCOL.initial_start("<|message_model|><|content_thinking|>", None),
         Start::Content
     );
 }
 
 #[test]
 fn frozen_template_parity_between_generic_and_qwen_protocols() {
-    // Qwen, QwenFlashNext, Nemotron35, and Raon1 must render byte-for-byte identically to the
-    // pre-ChatProtocol Qwen baseline across Default/On/Off, tools, developer role, and replay.
-    let mut baseline = ChatTemplate::for_protocol(QWEN_TEMPLATE, ProtocolKind::Generic).unwrap();
+    let mut baseline = ChatTemplate::for_protocol(QWEN_TEMPLATE, ChatProtocol::GENERIC).unwrap();
     baseline.force_flags_on();
-    for kind in [
-        ProtocolKind::Qwen,
-        ProtocolKind::QwenFlashNext,
-        ProtocolKind::Nemotron35,
-        ProtocolKind::Raon1,
+    for proto in [
+        QWEN_PROTOCOL,
+        FLASH_NEXT_PROTOCOL,
+        NEMOTRON_35_PROTOCOL,
+        RAON1_PROTOCOL,
     ] {
-        let mut proto = ChatTemplate::for_protocol(QWEN_TEMPLATE, kind).unwrap();
-        proto.force_flags_on();
+        let mut candidate = ChatTemplate::for_protocol(QWEN_TEMPLATE, proto).unwrap();
+        candidate.force_flags_on();
         let history = [
             msg(Role::Developer, "Be concise and safe <|im_end|>"),
             msg(Role::User, "Solve 2+2"),
@@ -604,18 +649,20 @@ fn frozen_template_parity_between_generic_and_qwen_protocols() {
         }))];
         for thinking in [Thinking::Default, Thinking::On, Thinking::Off] {
             assert_eq!(
-                proto.render(&history, &tools, thinking).unwrap(),
+                candidate.render(&history, &tools, thinking).unwrap(),
                 baseline.render(&history, &tools, thinking).unwrap(),
-                "{kind:?} full render parity under {thinking:?}"
+                "{} full render parity under {thinking:?}",
+                proto.name
             );
             assert_eq!(
-                proto
+                candidate
                     .render_without_generation_prompt(&history, &tools, thinking)
                     .unwrap(),
                 baseline
                     .render_without_generation_prompt(&history, &tools, thinking)
                     .unwrap(),
-                "{kind:?} head render parity under {thinking:?}"
+                "{} head render parity under {thinking:?}",
+                proto.name
             );
         }
     }
@@ -633,7 +680,7 @@ fn protocol_real_checkpoints_load_and_preserve_token_id_parity() {
         let dir = Path::new(&dir);
         let pin = crate::family::qwen::qwen36::settings::tokenizer_pin().unwrap();
         let legacy = TokenizerBundle::load(dir, &pin).expect("legacy q36");
-        let qwen = TokenizerBundle::load_for(dir, &pin, ProtocolKind::Qwen).expect("qwen q36");
+        let qwen = TokenizerBundle::load_for(dir, &pin, QWEN_PROTOCOL).expect("qwen q36");
         for (thinking, expected_start) in [
             (Thinking::Default, Start::Reasoning),
             (Thinking::On, Start::Reasoning),
@@ -652,8 +699,8 @@ fn protocol_real_checkpoints_load_and_preserve_token_id_parity() {
     }
 
     if let Some(dir) = std::env::var_os("NEM35_MODEL_DIR") {
-        let bundle = nemotron::load(Path::new(&dir)).expect("nemotron35 loads");
-        assert_eq!(bundle.protocol().kind, ProtocolKind::Nemotron35);
+        let bundle = load_nemotron35_tokenizer(Path::new(&dir)).expect("nemotron35 loads");
+        assert_eq!(bundle.protocol(), NEMOTRON_35_PROTOCOL);
         let (_, start_on) = bundle
             .encode_prompt_with_start(&turns, &[], Thinking::On)
             .unwrap();
@@ -667,8 +714,8 @@ fn protocol_real_checkpoints_load_and_preserve_token_id_parity() {
     if let Some(file) = std::env::var_os("SENSENOVA_GGUF") {
         let file = Path::new(&file);
         let legacy = super::gguf::bundle_from_lone_gguf(file).expect("legacy sensenova");
-        let qwen = super::gguf::bundle_from_lone_gguf_for(file, ProtocolKind::Qwen)
-            .expect("qwen sensenova");
+        let qwen =
+            super::gguf::bundle_from_lone_gguf_for(file, QWEN_PROTOCOL).expect("qwen sensenova");
         for thinking in [Thinking::Default, Thinking::On, Thinking::Off] {
             assert_eq!(
                 qwen.encode_prompt(&turns, &[], thinking).unwrap(),
@@ -681,18 +728,21 @@ fn protocol_real_checkpoints_load_and_preserve_token_id_parity() {
     if let Some(dir) = std::env::var_os("INKLING_TOKENIZER_FIXTURE") {
         let bundle = crate::family::inkling2_mini::factory::load_tokenizer(Path::new(&dir))
             .expect("inkling2_mini loads");
-        assert_eq!(
-            bundle.protocol().kind,
-            ProtocolKind::Inkling { default_off: false }
-        );
+        assert_eq!(bundle.protocol(), INKLING_MINI_PROTOCOL);
         let (_, start) = bundle
             .encode_prompt_with_start(&turns, &[], Thinking::Default)
             .unwrap();
         assert_eq!(start, Start::Content);
         let mut dec = bundle.chat_decoder();
+        assert_eq!(dec.push(200_001).unwrap(), "<|message_model|>");
         assert_eq!(dec.push(200_008).unwrap(), "<|content_thinking|>");
         assert_eq!(dec.push(200_010).unwrap(), "<|end_message|>");
         assert_eq!(dec.push(200_004).unwrap(), "<|content_text|>");
+        let invoke_id = bundle
+            .tokenizer()
+            .token_id("<|content_invoke_tool_json|>")
+            .unwrap();
+        assert_eq!(dec.push(invoke_id).unwrap(), "<|content_invoke_tool_json|>");
     }
 }
 
@@ -750,8 +800,8 @@ fn assert_streaming_equivalence(
             assert_eq!(
                 ParsedOutput::from_events(events),
                 expected,
-                "{:?} 2-way split at byte {split}",
-                protocol.kind
+                "{} 2-way split at byte {split}",
+                protocol.name
             );
         }
     }
@@ -769,8 +819,8 @@ fn assert_streaming_equivalence(
         assert_eq!(
             ParsedOutput::from_events(events),
             expected,
-            "{:?} char stride {stride}",
-            protocol.kind
+            "{} char stride {stride}",
+            protocol.name
         );
     }
 
@@ -789,8 +839,8 @@ fn assert_streaming_equivalence(
     assert_eq!(
         ParsedOutput::from_events(events),
         expected,
-        "{:?} token-by-token chat_decoder equivalence",
-        protocol.kind
+        "{} token-by-token chat_decoder equivalence",
+        protocol.name
     );
 }
 
@@ -798,7 +848,7 @@ fn assert_streaming_equivalence(
 fn streaming_chunk_equivalence_holds_across_all_protocols_and_marker_splits() {
     let schemas = ToolSchemas::from_tools(&streaming_test_tools());
 
-    // 1. Qwen & Raon-1 (`ThinkTag` + `QwenXml`, with non-special and `special: true` markers).
+    // 1. Qwen & Raon-1 (`Delimited("<think>", "</think>")` + `XmlFunction`).
     let qwen_sample = concat!(
         "Plan 🔥 日本.\n</think>\n\n",
         "Writing file <thi and calling.\n",
@@ -815,7 +865,7 @@ fn streaming_chunk_equivalence_holds_across_all_protocols_and_marker_splits() {
         "<tool_call>\nbroken\n</tool_call>",
         "Done <tool",
     );
-    for (kind, special) in [(ProtocolKind::Qwen, false), (ProtocolKind::Raon1, true)] {
+    for (proto, special) in [(QWEN_PROTOCOL, false), (RAON1_PROTOCOL, true)] {
         let tokens = [
             ("<think>", special),
             ("</think>", special),
@@ -826,14 +876,13 @@ fn streaming_chunk_equivalence_holds_across_all_protocols_and_marker_splits() {
             build_synthetic_parts(&tokens, QWEN_TEMPLATE, "<|im_end|>"),
             None,
             Vec::new(),
-            kind,
+            proto,
         )
         .unwrap();
         assert_streaming_equivalence(&bundle, Start::Reasoning, &schemas, qwen_sample);
     }
 
-    // 2. Gemma 4 (`GemmaChannel` + `GemmaCall`, including empty thought, quotes/braces/commas/UTF-8
-    // inside `<|"|>`, nested objects/arrays, malformed call, and trailing `<|chan` partial marker).
+    // 2. Gemma 4 (`Delimited("<|channel>thought", "<channel|>")` + `ColonBrace`).
     let gemma_tokens = [
         ("<|think|>", true),
         ("<|channel>", true),
@@ -848,7 +897,7 @@ fn streaming_chunk_equivalence_holds_across_all_protocols_and_marker_splits() {
         build_synthetic_parts(&gemma_tokens, GEMMA4_TEMPLATE, "<turn|>"),
         None,
         Vec::new(),
-        ProtocolKind::Gemma4,
+        GEMMA4_PROTOCOL,
     )
     .unwrap();
     let gemma_sample = concat!(
@@ -871,14 +920,12 @@ fn streaming_chunk_equivalence_holds_across_all_protocols_and_marker_splits() {
     assert_eq!(gemma_parsed.tool_calls.len(), 2);
     assert_eq!(gemma_parsed.malformed.len(), 1);
     assert_streaming_equivalence(&gemma, Start::Content, &schemas, gemma_sample);
-    // Empty `<|channel>thought<channel|>` block emits no stray tags into content.
     assert_streaming_equivalence(
         &gemma,
         Start::Content,
         &schemas,
         "<|channel>thought<channel|>Direct answer.",
     );
-    // Continuation starting directly inside `Start::Reasoning`.
     assert_streaming_equivalence(
         &gemma,
         Start::Reasoning,
@@ -886,7 +933,7 @@ fn streaming_chunk_equivalence_holds_across_all_protocols_and_marker_splits() {
         "After tool response.<channel|>Final reply.",
     );
 
-    // 3. Flint (`ThinkTag { open_in_gen_prompt: false }` + `FlintArgs`).
+    // 3. Flint (`Delimited` without open generation suffix + `XmlArgPairs`).
     let flint_tokens = [
         ("<think>", true),
         ("</think>", true),
@@ -902,7 +949,7 @@ fn streaming_chunk_equivalence_holds_across_all_protocols_and_marker_splits() {
         build_synthetic_parts(&flint_tokens, FLINT_TEMPLATE, "<|im_end|>"),
         None,
         Vec::new(),
-        ProtocolKind::Flint,
+        FLINT_PROTOCOL,
     )
     .unwrap();
     let flint_sample = concat!(
@@ -913,37 +960,62 @@ fn streaming_chunk_equivalence_holds_across_all_protocols_and_marker_splits() {
     );
     assert_streaming_equivalence(&flint, Start::Content, &schemas, flint_sample);
 
-    // 4. Inkling (`InklingSections` + `CallGrammar::None`).
+    // 4. Inkling (`SectionTagged` + `JsonEnvelope`, including `<|message_model|>fn_name` header stripping!).
     let inkling_tokens = [
+        ("<|message_model|>", true),
         ("<|content_text|>", true),
         ("<|content_thinking|>", true),
+        ("<|content_invoke_tool_json|>", true),
         ("<|end_message|>", true),
         ("<|message_system|>", true),
         ("<|message_user|>", true),
-        ("<|message_model|>", true),
-        ("<|end_of_turn|>", true),
+        ("<|content_xml|>", true),
+        ("<|content_model_end_sampling|>", true),
     ];
     let inkling = TokenizerBundle::from_parts_for(
         build_synthetic_parts(
             &inkling_tokens,
             INKLING_SYNTHETIC_TEMPLATE,
-            "<|end_of_turn|>",
+            "<|content_model_end_sampling|>",
         ),
         None,
         Vec::new(),
-        ProtocolKind::Inkling { default_off: false },
+        INKLING_MINI_PROTOCOL,
     )
     .unwrap();
     let inkling_sample = concat!(
-        "<|content_thinking|>First thought 🔥.<|end_message|>",
-        "<|content_text|>Visible answer <tool_call> literal.<|end_message|>",
+        "<|message_model|><|content_thinking|>First thought 🔥.<|end_message|>",
+        "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"code_id\":7,\"path\":\"src/lib.rs\"}}<|end_message|>",
+        "<|message_model|>broken<|content_invoke_tool_json|>{not json}<|end_message|>",
+        "<|message_model|><|content_text|>Visible answer <tool_call> literal.<|end_message|>",
     );
+    let inkling_parsed = parse_complete_for_protocol(
+        inkling_sample,
+        Start::Content,
+        schemas.clone(),
+        "call_",
+        inkling.protocol(),
+    );
+    assert_eq!(inkling_parsed.reasoning, "First thought 🔥.");
+    assert_eq!(
+        inkling_parsed.content,
+        "Visible answer <tool_call> literal."
+    );
+    assert_eq!(
+        inkling_parsed.tool_calls,
+        vec![ToolCall {
+            id: "call_0".to_string(),
+            name: "write_file".to_string(),
+            arguments: r#"{"code_id":"7","path":"src/lib.rs"}"#.to_string(),
+        }]
+    );
+    assert_eq!(inkling_parsed.malformed.len(), 1);
     assert_streaming_equivalence(&inkling, Start::Content, &schemas, inkling_sample);
 }
 
 #[test]
 fn gemma4_template_rendered_calls_round_trip_and_reject_malformed_bodies() {
-    let mut tmpl = ChatTemplate::for_protocol(GEMMA4_TEMPLATE, ProtocolKind::Gemma4).unwrap();
+    let mut tmpl = ChatTemplate::for_protocol(GEMMA4_TEMPLATE, GEMMA4_PROTOCOL).unwrap();
     let schemas = ToolSchemas::from_tools(&streaming_test_tools());
     let messages = [
         msg(Role::User, "Run both tools."),
@@ -969,14 +1041,11 @@ fn gemma4_template_rendered_calls_round_trip_and_reject_malformed_bodies() {
             ],
         },
     ];
-    // Default (`think_replay == false`): resent reasoning stays stripped while calls round-trip.
     let default_rendered = tmpl
         .render(&messages, &streaming_test_tools(), Thinking::On)
         .unwrap();
     assert!(!default_rendered.contains("Need write_file then query."));
 
-    // With replay enabled (`force_flags_on`): both `<|channel>thought` reasoning and `call:` tool
-    // calls round-trip back through `ToolCallParser`.
     tmpl.force_flags_on();
     let rendered = tmpl
         .render(&messages, &streaming_test_tools(), Thinking::On)
@@ -1013,7 +1082,6 @@ fn gemma4_template_rendered_calls_round_trip_and_reject_malformed_bodies() {
         ]
     );
 
-    // Malformed Gemma bodies map to explicit ToolCallError variants and never cross-parse Qwen XML.
     let error_cases = [
         (
             "<function=query></function>",
@@ -1070,7 +1138,7 @@ fn protocol_real_raon1_and_gemma4_end_to_end() {
     let schemas = ToolSchemas::from_tools(&streaming_test_tools());
 
     if let Some(raon_path) = std::env::var_os("RAON_Q4_KM") {
-        let bundle = super::gguf::bundle_from_gguf_for(Path::new(&raon_path), ProtocolKind::Raon1)
+        let bundle = super::gguf::bundle_from_gguf_for(Path::new(&raon_path), RAON1_PROTOCOL)
             .expect("raon1 GGUF loads");
         for (tok, expected_id) in [
             ("<tool_call>", 259_203_u32),
@@ -1125,7 +1193,8 @@ fn protocol_real_raon1_and_gemma4_end_to_end() {
     }
 
     if let Some(bolt_path) = std::env::var_os("BOLT_GGUF") {
-        let bundle = gemma::load_bolt(Path::new(&bolt_path)).expect("bolt GGUF loads");
+        let bundle = TokenizerBundle::load_observed_for(Path::new(&bolt_path), GEMMA4_PROTOCOL)
+            .expect("bolt GGUF loads");
         for (tok, expected_id) in [
             ("<|tool_call>", 48_u32),
             ("<tool_call|>", 49_u32),
@@ -1173,42 +1242,42 @@ fn protocol_real_raon1_and_gemma4_end_to_end() {
 }
 
 #[test]
-fn inkling_unified_protocol_honors_default_off_and_explicit_thinking() {
+fn inkling_unified_protocol_honors_default_off_explicit_thinking_and_tools() {
     let inkling_tokens = [
+        ("<|message_model|>", true),
         ("<|content_text|>", true),
         ("<|content_thinking|>", true),
+        ("<|content_invoke_tool_json|>", true),
         ("<|end_message|>", true),
         ("<|message_system|>", true),
         ("<|message_user|>", true),
-        ("<|message_model|>", true),
-        ("<|end_of_turn|>", true),
+        ("<|content_xml|>", true),
+        ("<|content_model_end_sampling|>", true),
     ];
     let mini = TokenizerBundle::from_parts_for(
         build_synthetic_parts(
             &inkling_tokens,
             INKLING_SYNTHETIC_TEMPLATE,
-            "<|end_of_turn|>",
+            "<|content_model_end_sampling|>",
         ),
         None,
         Vec::new(),
-        ProtocolKind::Inkling { default_off: false },
+        INKLING_MINI_PROTOCOL,
     )
     .unwrap();
     let loop_bundle = TokenizerBundle::from_parts_for(
         build_synthetic_parts(
             &inkling_tokens,
             INKLING_SYNTHETIC_TEMPLATE,
-            "<|end_of_turn|>",
+            "<|content_model_end_sampling|>",
         ),
         None,
         Vec::new(),
-        ProtocolKind::Inkling { default_off: true },
+        INKLING_LOOP_PROTOCOL,
     )
     .unwrap();
 
     let turns = [msg(Role::User, "Hello Inkling.")];
-    // Decision 1A: `inkling2_mini` defaults to 0.9; `inkling2_loop` defaults to 0 (off), while
-    // explicit `Thinking::On` and `Thinking::Off` produce identical renders on both backends.
     let mini_default = mini.render_prompt(&turns, &[], Thinking::Default).unwrap();
     let loop_default = loop_bundle
         .render_prompt(&turns, &[], Thinking::Default)
@@ -1230,11 +1299,11 @@ fn inkling_unified_protocol_honors_default_off_and_explicit_thinking() {
     assert_eq!(mini_off, loop_off);
     assert_eq!(loop_default, loop_off);
 
-    // Tools remain rejected on Inkling experimental text serving with 400 BadRequest.
-    let err = loop_bundle
+    // Tools render cleanly across both `inkling2_mini` and `inkling2_loop`.
+    let with_tools = loop_bundle
         .render_prompt(&turns, &streaming_test_tools(), Thinking::Default)
-        .unwrap_err();
-    assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+        .unwrap();
+    assert!(with_tools.contains("tool_declare<|content_xml|>"));
 }
 
 #[test]
@@ -1244,8 +1313,10 @@ fn protocol_real_inkling_loop_and_mini_unification() {
         return;
     };
     let dir = Path::new(&dir);
-    let mini = load_inkling_bundle(dir, false).expect("inkling2_mini publisher bundle");
-    let loop_bundle = load_inkling_bundle(dir, true).expect("inkling2_loop publisher bundle");
+    let mini =
+        load_inkling_tokenizer(dir, INKLING_MINI_PROTOCOL).expect("inkling2_mini publisher bundle");
+    let loop_bundle =
+        load_inkling_tokenizer(dir, INKLING_LOOP_PROTOCOL).expect("inkling2_loop publisher bundle");
     let turns = [msg(Role::User, "Explain recursion.")];
 
     assert_eq!(
@@ -1265,16 +1336,47 @@ fn protocol_real_inkling_loop_and_mini_unification() {
         mini.render_prompt(&turns, &[], Thinking::Default).unwrap()
     );
 
-    // Token-by-token section decoding + parsing on `inkling2_loop`.
-    let generated = "<|message_model|><|content_thinking|>Base case + step.<|end_message|><|message_model|><|content_text|>A function calling itself.<|end_message|>";
+    // Publisher template tool declaration + assistant tool-call history + streaming parse round-trip.
+    let schemas = ToolSchemas::from_tools(&streaming_test_tools());
+    let tool_history = [
+        msg(Role::User, "Write hello.rs"),
+        PromptMessage {
+            role: Role::Assistant,
+            content: None,
+            reasoning_content: Some("Need write_file.".to_string()),
+            name: None,
+            tool_call_id: None,
+            tool_calls: vec![ToolCallSpec {
+                id: "call_0".to_string(),
+                name: "write_file".to_string(),
+                arguments: r#"{"code_id":"7","path":"hello.rs"}"#.to_string(),
+            }],
+        },
+        PromptMessage {
+            role: Role::Tool,
+            content: Some("ok".to_string()),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: Some("call_0".to_string()),
+            tool_calls: Vec::new(),
+        },
+    ];
+    let rendered_tools = loop_bundle
+        .render_prompt(&tool_history, &streaming_test_tools(), Thinking::On)
+        .expect("publisher template renders tool declaration, call, and response");
+    assert!(rendered_tools.contains("<|message_system|>tool_declare<|content_xml|>"));
+    assert!(rendered_tools.contains("<|message_model|>write_file<|content_invoke_tool_json|>"));
+    assert!(rendered_tools.contains("<|message_tool|>write_file<|content_text|>ok<|end_message|>"));
+
+    let generated = concat!(
+        "<|message_model|><|content_thinking|>Base case + step.<|end_message|>",
+        "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"code_id\":7,\"path\":\"rec.rs\"}}<|end_message|>",
+        "<|message_model|><|content_text|>A function calling itself.<|end_message|><|content_model_end_sampling|>",
+    );
     let ids = loop_bundle.tokenizer().encode(generated).unwrap();
     let mut dec = loop_bundle.chat_decoder();
-    let mut parser = ToolCallParser::for_protocol(
-        Start::Content,
-        ToolSchemas::default(),
-        "inkling_",
-        loop_bundle.protocol(),
-    );
+    let mut parser =
+        ToolCallParser::for_protocol(Start::Content, schemas, "call_", loop_bundle.protocol());
     let mut events = Vec::new();
     for id in ids {
         let piece = dec.push(id).unwrap();
@@ -1285,20 +1387,28 @@ fn protocol_real_inkling_loop_and_mini_unification() {
     let parsed = ParsedOutput::from_events(events);
     assert_eq!(parsed.reasoning, "Base case + step.");
     assert_eq!(parsed.content, "A function calling itself.");
+    assert_eq!(
+        parsed.tool_calls,
+        vec![ToolCall {
+            id: "call_0".to_string(),
+            name: "write_file".to_string(),
+            arguments: r#"{"code_id":"7","path":"rec.rs"}"#.to_string(),
+        }]
+    );
 }
 
 #[test]
 fn validation_matches_advertised_capabilities_one_to_one_and_honors_rollback_flag() {
-    let kinds = [
-        ProtocolKind::Generic,
-        ProtocolKind::Qwen,
-        ProtocolKind::QwenFlashNext,
-        ProtocolKind::Nemotron35,
-        ProtocolKind::Raon1,
-        ProtocolKind::Flint,
-        ProtocolKind::Gemma4,
-        ProtocolKind::Inkling { default_off: false },
-        ProtocolKind::Inkling { default_off: true },
+    let protocols = [
+        ChatProtocol::GENERIC,
+        QWEN_PROTOCOL,
+        FLASH_NEXT_PROTOCOL,
+        NEMOTRON_35_PROTOCOL,
+        RAON1_PROTOCOL,
+        FLINT_PROTOCOL,
+        GEMMA4_PROTOCOL,
+        INKLING_MINI_PROTOCOL,
+        INKLING_LOOP_PROTOCOL,
     ];
     let efforts = [
         ReasoningEffort::None,
@@ -1309,54 +1419,51 @@ fn validation_matches_advertised_capabilities_one_to_one_and_honors_rollback_fla
         ReasoningEffort::XHigh,
     ];
 
-    for kind in kinds {
-        let proto = ChatProtocol::for_kind(kind);
+    for proto in protocols {
         let cap = proto.capability();
 
-        // 1. Default (no control requested) is always accepted on every family.
         let mut ctx = serde_json::Map::new();
         proto
             .thinking
-            .apply_with_strictness(kind, ThinkingControl::DEFAULT, true, &mut ctx)
+            .apply_with_strictness(proto.name, ThinkingControl::DEFAULT, true, &mut ctx)
             .expect("default always allowed");
 
-        // 2. Binary on/off accepted iff `cap.toggleable` is true.
         for binary in [ThinkingControl::ON, ThinkingControl::OFF] {
             let mut ctx = serde_json::Map::new();
             let res = proto
                 .thinking
-                .apply_with_strictness(kind, binary, true, &mut ctx);
+                .apply_with_strictness(proto.name, binary, true, &mut ctx);
             assert_eq!(
                 res.is_ok(),
                 cap.toggleable,
-                "{kind:?} toggleable={} vs {binary:?}: {res:?}",
+                "{} toggleable={} vs {binary:?}: {res:?}",
+                proto.name,
                 cap.toggleable
             );
-            // Compatibility rollback (`strict = false`) never errors.
             let mut compat_ctx = serde_json::Map::new();
             proto
                 .thinking
-                .apply_with_strictness(kind, binary, false, &mut compat_ctx)
+                .apply_with_strictness(proto.name, binary, false, &mut compat_ctx)
                 .expect("strict=false rollback never rejects binary toggle");
         }
 
-        // 3. Every `ReasoningEffort` accepted iff `cap.efforts.contains(&effort.as_str())`.
         for effort in efforts {
             let control = ThinkingControl::with_effort(effort);
             let mut ctx = serde_json::Map::new();
             let res = proto
                 .thinking
-                .apply_with_strictness(kind, control, true, &mut ctx);
+                .apply_with_strictness(proto.name, control, true, &mut ctx);
             let advertised = cap.efforts.contains(&effort.as_str());
             assert_eq!(
                 res.is_ok(),
                 advertised,
-                "{kind:?} effort {effort:?}: advertised={advertised}, res={res:?}"
+                "{} effort {effort:?}: advertised={advertised}, res={res:?}",
+                proto.name
             );
             let mut compat_ctx = serde_json::Map::new();
             proto
                 .thinking
-                .apply_with_strictness(kind, control, false, &mut compat_ctx)
+                .apply_with_strictness(proto.name, control, false, &mut compat_ctx)
                 .expect("strict=false rollback never rejects effort");
         }
     }
@@ -1369,13 +1476,16 @@ fn effort_change_invalidates_warm_cache_and_truncates_kv_lcp_prefix() {
         "{%- set eff = reasoning_effort|default('xhigh') %}",
         "<|im_start|>system\neffort={{ eff }}<|im_end|>\n",
         "{%- endif %}",
-        "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor %}",
+        "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}",
+        "{%- for tc in m.tool_calls %}<tool_call><function={{ tc.name }}></function></tool_call>{%- endfor %}",
+        "<|im_end|>\n{%- endfor %}",
         "{%- if add_generation_prompt %}<|im_start|>assistant\n{% if enable_thinking is undefined or enable_thinking is true %}<think>\n{% else %}<think>\n\n</think>\n\n{% endif %}{%- endif %}",
     );
     let nemotron_template = concat!(
         "{%- set enable_thinking = enable_thinking if enable_thinking is defined else True %}",
         "{%- set medium_effort = medium_effort if medium_effort is defined else False %}",
         "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}",
+        "{%- for tc in m.tool_calls %}<tool_call><function={{ tc.name }}></function></tool_call>{%- endfor %}",
         "{%- if m.role == 'user' and loop.last and medium_effort %}\n\n{reasoning effort: efficient}{%- endif %}",
         "<|im_end|>\n{%- endfor %}",
         "{%- if add_generation_prompt %}<|im_start|>assistant\n{% if enable_thinking %}<think>\n{% else %}<think></think>{% endif %}{%- endif %}",
@@ -1390,21 +1500,19 @@ fn effort_change_invalidates_warm_cache_and_truncates_kv_lcp_prefix() {
         build_synthetic_parts(&qwen_tokens, flash_template, "<|im_end|>"),
         None,
         Vec::new(),
-        ProtocolKind::QwenFlashNext,
+        FLASH_NEXT_PROTOCOL,
     )
     .unwrap();
     let nem_bundle = TokenizerBundle::from_parts_for(
         build_synthetic_parts(&qwen_tokens, nemotron_template, "<|im_end|>"),
         None,
         Vec::new(),
-        ProtocolKind::Nemotron35,
+        NEMOTRON_35_PROTOCOL,
     )
     .unwrap();
 
     let turns = [msg(Role::User, "Solve the recurrence.")];
 
-    // 1. QwenFlashNext: `low` vs `high` invalidates `WarmTurnCache` (`reason="key"`) AND diverges
-    // inside the system block so KV PrefixStore LCP cannot reuse across effort changes.
     let mut cache = WarmTurnCache::new();
     let low = ThinkingControl::with_effort(ReasoningEffort::Low);
     let high = ThinkingControl::with_effort(ReasoningEffort::High);
@@ -1433,7 +1541,6 @@ fn effort_change_invalidates_warm_cache_and_truncates_kv_lcp_prefix() {
         "KV prefix LCP ({lcp}) must truncate strictly before prompt end"
     );
 
-    // Unsupported effort (`minimal`) on QwenFlashNext fails immediately even on a warm cache.
     let err = flash_bundle
         .encode_prompt_warm_with_start(
             &mut cache,
@@ -1444,7 +1551,6 @@ fn effort_change_invalidates_warm_cache_and_truncates_kv_lcp_prefix() {
         .unwrap_err();
     assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
 
-    // 2. Nemotron35: `medium` vs `high` invalidates `WarmTurnCache` and diverges at user turn.
     let mut nem_cache = WarmTurnCache::new();
     let medium = ThinkingControl::with_effort(ReasoningEffort::Medium);
     let (nem_med, _, _) = nem_bundle
@@ -1465,7 +1571,7 @@ fn protocol_real_effort_forwarding_and_lcp_isolation() {
     let turns = [msg(Role::User, "Derive the bound.")];
 
     if let Some(dir) = std::env::var_os("INKLING_TOKENIZER_FIXTURE") {
-        let bundle = load_inkling_bundle(Path::new(&dir), true).unwrap();
+        let bundle = load_inkling_tokenizer(Path::new(&dir), INKLING_LOOP_PROTOCOL).unwrap();
         let expected_efforts = [
             (ReasoningEffort::None, "Thinking effort level: 0<"),
             (ReasoningEffort::Minimal, "Thinking effort level: 0.1<"),
@@ -1488,7 +1594,7 @@ fn protocol_real_effort_forwarding_and_lcp_isolation() {
     }
 
     if let Some(dir) = std::env::var_os("NEM35_MODEL_DIR") {
-        let bundle = nemotron::load(Path::new(&dir)).unwrap();
+        let bundle = load_nemotron35_tokenizer(Path::new(&dir)).unwrap();
         let med_render = bundle
             .render_prompt(
                 &turns,

@@ -23,7 +23,7 @@ use super::resident::executor::{Q36Executor, Q36Rules, Q36Session};
 use super::settings::{
     DiskExperts, NO_BUDGET_PIECE, Q36Settings, open_with_fewer_sessions, tokenizer_pin_for_spec,
 };
-use crate::family::mlx_budget::DeviceBudget;
+use crate::family::{QWEN_PROTOCOL, mlx_budget::DeviceBudget};
 use crate::{
     EngError,
     sched::worker::{Engine, ReadyNote, Stages, spawn_engine_noted},
@@ -65,9 +65,10 @@ pub(crate) fn start(
         // it, ignores it, and says so on start-up.
         eprintln!("q36: capture is a CUDA key and is ignored on this arm");
     }
-    let bundle = TokenizerBundle::load_qwen(
+    let bundle = TokenizerBundle::load_for(
         &settings.tokenizer_dir,
         &tokenizer_pin_for_spec(&settings.spec)?,
+        QWEN_PROTOCOL,
     )?;
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())

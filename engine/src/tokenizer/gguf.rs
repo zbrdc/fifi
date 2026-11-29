@@ -602,33 +602,33 @@ fn serialize(value: &serde_json::Value) -> Result<Vec<u8>, EngError> {
 /// The tokenizer bundle of the GGUF at `path`, built from its own header.
 #[cfg(test)]
 pub(crate) fn bundle_from_gguf(path: &Path) -> Result<TokenizerBundle, EngError> {
-    bundle_from_gguf_for(path, super::protocol::ProtocolKind::Generic)
+    bundle_from_gguf_for(path, super::protocol::ChatProtocol::GENERIC)
 }
 
 pub(crate) fn bundle_from_gguf_for(
     path: &Path,
-    kind: super::protocol::ProtocolKind,
+    protocol: super::protocol::ChatProtocol,
 ) -> Result<TokenizerBundle, EngError> {
-    bundle_of(GgufTokenizer::read(path)?, path, kind)
+    bundle_of(GgufTokenizer::read(path)?, path, protocol)
 }
 
 /// The tokenizer bundle of one GGUF file named alone: its header and nothing beside it.
 #[cfg(test)]
 pub(crate) fn bundle_from_lone_gguf(path: &Path) -> Result<TokenizerBundle, EngError> {
-    bundle_from_lone_gguf_for(path, super::protocol::ProtocolKind::Generic)
+    bundle_from_lone_gguf_for(path, super::protocol::ChatProtocol::GENERIC)
 }
 
 pub(crate) fn bundle_from_lone_gguf_for(
     path: &Path,
-    kind: super::protocol::ProtocolKind,
+    protocol: super::protocol::ChatProtocol,
 ) -> Result<TokenizerBundle, EngError> {
-    bundle_of(GgufTokenizer::read_alone(path)?, path, kind)
+    bundle_of(GgufTokenizer::read_alone(path)?, path, protocol)
 }
 
 fn bundle_of(
     tokenizer: GgufTokenizer,
     path: &Path,
-    kind: super::protocol::ProtocolKind,
+    protocol: super::protocol::ChatProtocol,
 ) -> Result<TokenizerBundle, EngError> {
     let note = format!(
         "tokenizer: built from the metadata of {} (pre-tokenizer {}, {} tokens, {} merges)",
@@ -639,7 +639,7 @@ fn bundle_of(
     );
     let mut notes = vec![note];
     notes.extend(tokenizer.template_note.clone());
-    TokenizerBundle::from_parts_for(tokenizer.parts()?, None, notes, kind)
+    TokenizerBundle::from_parts_for(tokenizer.parts()?, None, notes, protocol)
 }
 
 /// The first GGUF file of `dir`, by name, whose header carries a vocabulary and a chat template (or
@@ -1066,7 +1066,7 @@ pub(crate) mod tests {
         std::fs::copy(&first, &a).expect("copy");
         std::fs::copy(&second, &b).expect("copy");
         let sizes = |path: &std::path::Path| {
-            crate::tokenizer::gemma::load(path)
+            crate::tokenizer::TokenizerBundle::load_observed(path)
                 .expect("a file is its own tokenizer")
                 .vocab_size()
         };
@@ -1117,8 +1117,8 @@ pub(crate) mod tests {
         );
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("model.gguf"), gguf_file(&kvs)).expect("write");
-        let bundle =
-            crate::tokenizer::gemma::load(dir.path()).expect("the header is the tokenizer");
+        let bundle = crate::tokenizer::TokenizerBundle::load_observed(dir.path())
+            .expect("the header is the tokenizer");
         assert_eq!(bundle.tokenizer().encode("a b").expect("encode"), [4, 7]);
         assert!(
             bundle

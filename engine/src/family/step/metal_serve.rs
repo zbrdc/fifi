@@ -151,15 +151,12 @@ pub(crate) fn start_qwen36_entry(
         resolve_metal_prefill_chunk(env_chunk.as_deref(), options.and_then(|o| o.prefill_chunk))?;
 
     let bundle = if tokenizer_dir.as_os_str().is_empty() {
-        crate::tokenizer::gguf::bundle_from_lone_gguf_for(
-            &gguf_path,
-            crate::tokenizer::ProtocolKind::Qwen,
-        )?
+        crate::tokenizer::gguf::bundle_from_lone_gguf_for(&gguf_path, crate::family::QWEN_PROTOCOL)?
     } else {
         TokenizerBundle::load_for(
             tokenizer_dir,
             &tokenizer_pin()?,
-            crate::tokenizer::ProtocolKind::Qwen,
+            crate::family::QWEN_PROTOCOL,
         )?
     };
     let eos = bundle.eos_token_ids().to_vec();

@@ -32,7 +32,10 @@ pub(crate) fn start_engine(
     settings: TextSettings,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
-    let bundle = crate::tokenizer::load_inkling_bundle(tokenizer_dir, true)?;
+    let bundle = crate::family::chat_protocols::load_inkling_tokenizer(
+        tokenizer_dir,
+        crate::family::INKLING_LOOP_PROTOCOL,
+    )?;
     let vocab_size = bundle.vocab_size();
     let eos = bundle.eos_token_ids().to_vec();
     let model_dir = model_dir.to_path_buf();

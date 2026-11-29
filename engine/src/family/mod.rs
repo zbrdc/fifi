@@ -1,6 +1,7 @@
 pub(crate) mod admission_sketch;
 pub(crate) mod card_fit;
 pub(crate) mod cell_pool;
+pub mod chat_protocols;
 mod config;
 pub(crate) mod pooled_sessions;
 // Gated with the CUDA families: the step's result pair and kernels are device types.
@@ -194,6 +195,11 @@ pub mod weight_plan;
 )]
 pub(crate) mod window;
 
+pub use chat_protocols::{
+    FLASH_NEXT_PROTOCOL, FLINT_PROTOCOL, GEMMA4_PROTOCOL, INKLING_LOOP_PROTOCOL,
+    INKLING_MINI_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL, RAON1_PROTOCOL,
+    protocol_for_family,
+};
 pub use keys::{KeyTier, TierAssignment};
 pub use layer_weights::{
     AttentionWeights, DeltaWeights, ExpertStack, FeedForwardWeights, LayerWeights, MixerWeights,

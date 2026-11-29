@@ -271,7 +271,7 @@ pub(crate) fn tokenizer_pin() -> crate::tokenizer::TokenizerPin {
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 pub(super) fn load_tokenizer(dir: &Path) -> Result<TokenizerBundle, EngError> {
-    TokenizerBundle::load_for(dir, &tokenizer_pin(), crate::tokenizer::ProtocolKind::Flint)
+    TokenizerBundle::load_for(dir, &tokenizer_pin(), crate::family::FLINT_PROTOCOL)
 }
 
 #[cfg(any(
@@ -356,7 +356,7 @@ mod tests {
         assert_eq!(bundle.eos_token_ids(), [150001, 150003, 150005, 150018]);
         assert_eq!(
             bundle.protocol().calls,
-            crate::tokenizer::CallGrammar::FlintArgs
+            crate::tokenizer::CallGrammar::XmlArgPairs
         );
     }
 }

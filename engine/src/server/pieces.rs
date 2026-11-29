@@ -7,9 +7,9 @@
 
 use crate::tokenizer::toolcall::{
     MalformedCall, Start, ToolCall, ToolCallError, ToolCallParser, ToolEvent, ToolSchemas,
-    format_gemma_value,
+    format_colon_brace_value,
 };
-use crate::tokenizer::{CallGrammar, ChatProtocol, ProtocolKind, ToolSpec};
+use crate::tokenizer::{CallGrammar, ChatProtocol, ToolSpec};
 use serde_json::Value;
 
 /// The adapter never returns an empty text part.
@@ -35,12 +35,7 @@ impl ReplyParser {
     /// `start` is `Start::Reasoning` when the prompt ended inside a think block.
     #[cfg(test)]
     pub(crate) fn new(start: Start, tools: &[ToolSpec], call_prefix: &str) -> Self {
-        Self::for_protocol(
-            start,
-            tools,
-            call_prefix,
-            ChatProtocol::for_kind(ProtocolKind::Qwen),
-        )
+        Self::for_protocol(start, tools, call_prefix, ChatProtocol::XML_THINK_DEFAULT)
     }
 
     pub(crate) fn for_protocol(
@@ -67,12 +62,7 @@ impl ReplyParser {
     pub(crate) fn raw() -> Self {
         Self {
             raw: true,
-            ..Self::for_protocol(
-                Start::Content,
-                &[],
-                "",
-                ChatProtocol::for_kind(ProtocolKind::Qwen),
-            )
+            ..Self::for_protocol(Start::Content, &[], "", ChatProtocol::XML_THINK_DEFAULT)
         }
     }
 
@@ -125,8 +115,8 @@ impl ReplyParser {
 /// form, so the separators of non-string values can differ from the template output too.
 fn call_text(call: &ToolCall, calls: CallGrammar) -> String {
     match calls {
-        CallGrammar::None => String::new(),
-        CallGrammar::QwenXml => {
+        CallGrammar::Disabled => String::new(),
+        CallGrammar::XmlFunction => {
             let mut text = format!("<tool_call>\n<function={}>\n", call.name);
             if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
                 for (key, value) in arguments {
@@ -140,7 +130,7 @@ fn call_text(call: &ToolCall, calls: CallGrammar) -> String {
             text.push_str("</function>\n</tool_call>");
             text
         }
-        CallGrammar::FlintArgs => {
+        CallGrammar::XmlArgPairs => {
             let mut text = format!("<tool_call>{}", call.name);
             if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
                 for (key, value) in arguments {
@@ -156,7 +146,7 @@ fn call_text(call: &ToolCall, calls: CallGrammar) -> String {
             text.push_str("</tool_call>");
             text
         }
-        CallGrammar::GemmaCall => {
+        CallGrammar::ColonBrace => {
             let mut text = format!("<|tool_call>call:{}{{", call.name);
             if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
                 for (idx, (key, value)) in arguments.iter().enumerate() {
@@ -165,11 +155,19 @@ fn call_text(call: &ToolCall, calls: CallGrammar) -> String {
                     }
                     text.push_str(key);
                     text.push(':');
-                    text.push_str(&format_gemma_value(value));
+                    text.push_str(&format_colon_brace_value(value));
                 }
             }
             text.push_str("}<tool_call|>");
             text
+        }
+        CallGrammar::JsonEnvelope { open, close } => {
+            let name_json =
+                serde_json::to_string(&call.name).unwrap_or_else(|_| format!("\"{}\"", call.name));
+            format!(
+                "{open}{{\"name\":{name_json},\"args\":{}}}{close}",
+                call.arguments
+            )
         }
     }
 }
@@ -404,8 +402,7 @@ mod tests {
 
     #[test]
     fn gemma4_reply_parser_extracts_thought_and_calls_or_reformats_when_tools_absent() {
-        use crate::tokenizer::{ChatProtocol, ProtocolKind};
-        let proto = ChatProtocol::for_kind(ProtocolKind::Gemma4);
+        let proto = crate::family::GEMMA4_PROTOCOL;
         let wire = concat!(
             "<|channel>thought\nLet me add.\n<channel|>",
             "Computing.\n",

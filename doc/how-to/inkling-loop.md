@@ -1,7 +1,7 @@
 # Run Inkling 2 Mini on CPU or CUDA
 
 The `inkling2_loop` family runs Inkling 2 Mini on one CUDA device or on the CPU.
-It serves raw completions and text chat with one active sequence, using the unmodified publisher chat template with thinking default-off (`Thinking effort level: 0`) and optional explicit thinking (`x-thinking: on` or `reasoning_effort`).
+It serves raw completions, chat, and tool calls with one active sequence, using the unmodified publisher chat template with thinking default-off (`Thinking effort level: 0`) and optional explicit thinking (`x-thinking: on` or `reasoning_effort`).
 For Apple Silicon, see [Run Inkling 2 Mini on a Mac](inkling.md).
 
 ## Start

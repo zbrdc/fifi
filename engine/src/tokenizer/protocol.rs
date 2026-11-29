@@ -1,111 +1,22 @@
-//! Declarative chat protocol descriptors owned by [`super::TokenizerBundle`].
+//! Model-agnostic declarative chat protocol descriptors owned by [`super::TokenizerBundle`].
 //!
-//! Each served family binds its [`ProtocolKind`] explicitly at load time. Load validates both the
-//! vocabulary markers and the rendered template contract, resolves special markup IDs into
-//! [`PreservedMarkers`] for [`super::IncrementalDecoder`], and derives initial [`Start`] states
-//! from rendered prompt suffixes without token-tail decoding or output sniffing.
+//! A [`ChatProtocol`] specifies four orthogonal contracts as pure data:
+//! - [`ThinkingSchema`]: how [`ThinkingControl`] maps onto chat-template context variables and
+//!   which capabilities are advertised on `GET /v1/system`.
+//! - [`ReasoningFraming`]: how reasoning and content spans are delimited in rendered suffixes and
+//!   decoded token streams.
+//! - [`CallGrammar`]: how structured tool invocations are framed and parsed in assistant output.
+//! - [`HistoryPolicy`]: how multi-turn message histories and tool calls normalize before rendering.
+//!
+//! Nothing in `engine/src/tokenizer` names a model family. Concrete family protocol constants live
+//! alongside [`crate::family::FamilySpec`] in [`crate::family::chat_protocols`].
 
 use super::{
-    ChatTemplate, PromptMessage, Role, Thinking, Tokenizer, TokenizerBundle, TokenizerPin,
-    toolcall::Start,
+    ChatTemplate, PromptMessage, Role, Thinking, Tokenizer, ToolCallSpec, toolcall::Start,
 };
 use crate::EngError;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::path::Path;
-
-pub(crate) const INKLING_TEXT: &str = "<|content_text|>";
-pub(crate) const INKLING_THINKING: &str = "<|content_thinking|>";
-pub(crate) const INKLING_END: &str = "<|end_message|>";
-
-// thinkingmachines/Inkling-2-Mini, revision ed40e7da625f594fc9c4990f5f66be24873c22d7.
-const INKLING_PUBLISHER_PIN: TokenizerPin = TokenizerPin {
-    tokenizer_json: hex_digest(b"7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"),
-    tokenizer_config_json: hex_digest(
-        b"bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636",
-    ),
-    chat_template_jinja: hex_digest(
-        b"53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
-    ),
-    generation_config_json: hex_digest(
-        b"a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
-    ),
-    vocab_size: 200_058,
-};
-
-const fn hex_digest(hex: &[u8; 64]) -> [u8; 32] {
-    const fn digit(byte: u8) -> u8 {
-        match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'a'..=b'f' => byte - b'a' + 10,
-            _ => panic!("invalid tokenizer digest"),
-        }
-    }
-    let mut digest = [0; 32];
-    let mut index = 0;
-    while index < digest.len() {
-        digest[index] = digit(hex[2 * index]) * 16 + digit(hex[2 * index + 1]);
-        index += 1;
-    }
-    digest
-}
-
-/// Loads the pinned publisher Inkling 2 Mini tokenizer and unmodified chat template.
-///
-/// `default_off` is `false` on `inkling2_mini` (preserving the publisher's `0.9` default) and
-/// `true` on `inkling2_loop` (keeping thinking default-off until qualified while supporting
-/// explicit `on` / `off` / `reasoning_effort` requests).
-pub fn load_inkling_bundle(dir: &Path, default_off: bool) -> Result<TokenizerBundle, EngError> {
-    crate::storage_guard::require_local(dir, "Inkling tokenizer")?;
-    let bundle = TokenizerBundle::load_for(
-        dir,
-        &INKLING_PUBLISHER_PIN,
-        ProtocolKind::Inkling { default_off },
-    )?;
-    if !bundle.load_notes().is_empty() {
-        return Err(EngError::Checkpoint(
-            "Inkling 2 Mini requires the pinned publisher tokenizer bundle".into(),
-        ));
-    }
-    Ok(bundle)
-}
-
-/// Explicit protocol profile bound to a [`super::TokenizerBundle`] at load time.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ProtocolKind {
-    /// Untyped or synthetic test bundle (`fake` family and standalone unit fixtures).
-    #[default]
-    Generic,
-    /// Qwen3.6-35B-A3B, Qwen3.8-27B, and SenseNova-Loop-9B.
-    Qwen,
-    /// Qwen3.8-Flash-Next (Qwen framing + `reasoning_effort` `low`/`medium`/`xhigh`).
-    QwenFlashNext,
-    /// Nemotron 3.5 Super (Qwen framing + `medium_effort`).
-    Nemotron35,
-    /// Raon-1-mini-preview (Qwen XML framing with `TYPE_CONTROL` markup tokens in GGUF).
-    Raon1,
-    /// Flint (model-controlled `<think>`/`</think>` + `<arg_key>`/`<arg_value>` tool calls).
-    Flint,
-    /// Gemma 4 / Nemotron Bolt E4B (`<|channel>thought\n...<channel|>` + Gemma tool calls).
-    Gemma4,
-    /// Inkling 2 Mini (`reasoning_effort` + `<|content_thinking|>` / `<|content_text|>`).
-    Inkling { default_off: bool },
-}
-
-impl ProtocolKind {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Generic => "generic",
-            Self::Qwen => "qwen",
-            Self::QwenFlashNext => "qwen_flash_next",
-            Self::Nemotron35 => "nemotron35",
-            Self::Raon1 => "raon1",
-            Self::Flint => "flint",
-            Self::Gemma4 => "gemma4",
-            Self::Inkling { .. } => "inkling",
-        }
-    }
-}
 
 /// Binary thinking mode requested by a client.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -228,18 +139,28 @@ impl From<Thinking> for ThinkingControl {
     }
 }
 
+/// Authoritative per-engine thinking capability descriptor exposed on `GET /v1/system`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ThinkingCapability {
+    pub supported: bool,
+    pub toggleable: bool,
+    pub default: &'static str,
+    pub efforts: &'static [&'static str],
+}
+
 /// How [`ThinkingControl`] maps onto chat-template context variables.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ThinkingSchema {
     /// Sets `enable_thinking: bool` when `mode != Default`.
-    EnableThinking { default_on: bool },
-    /// Sets `enable_thinking: bool` and optional `reasoning_effort` (`low`/`medium`/`xhigh`).
-    EnableThinkingAndEffort { default_on: bool },
-    /// Sets `enable_thinking: bool` and optional `medium_effort: true`.
-    EnableThinkingAndMediumFlag { default_on: bool },
-    /// Sets `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`).
-    InklingEffort { default_off: bool },
-    /// Template does not expose a thinking toggle (`Flint`).
+    BooleanFlag { default_on: bool },
+    /// Sets `enable_thinking: bool` and optional `reasoning_effort` (`"low"`/`"medium"`/`"xhigh"`).
+    FlagAndEffort { default_on: bool },
+    /// Sets `enable_thinking: bool` and optional `medium_effort: bool`.
+    FlagAndMediumBool { default_on: bool },
+    /// Sets `reasoning_effort` (`"none"`/`"minimal"`/`"low"`/`"medium"`/`"high"`/`"xhigh"`) and
+    /// `enable_thinking: bool`. When `default_off` is true, `Default` renders `"none"`.
+    EffortSpectrum { default_off: bool },
+    /// Template exposes no thinking toggle; reasoning is model-controlled.
     ModelControlled,
 }
 
@@ -250,19 +171,53 @@ pub fn strict_thinking_enabled() -> bool {
 }
 
 impl ThinkingSchema {
-    /// Validates `control` against this schema and inserts the family's template variables.
+    pub const fn capability(self) -> ThinkingCapability {
+        match self {
+            Self::BooleanFlag { default_on } => ThinkingCapability {
+                supported: true,
+                toggleable: true,
+                default: if default_on { "on" } else { "off" },
+                efforts: &["none", "high"],
+            },
+            Self::FlagAndEffort { default_on } => ThinkingCapability {
+                supported: true,
+                toggleable: true,
+                default: if default_on { "on" } else { "off" },
+                efforts: &["none", "low", "medium", "high", "xhigh"],
+            },
+            Self::FlagAndMediumBool { default_on } => ThinkingCapability {
+                supported: true,
+                toggleable: true,
+                default: if default_on { "on" } else { "off" },
+                efforts: &["none", "medium", "high"],
+            },
+            Self::EffortSpectrum { default_off } => ThinkingCapability {
+                supported: true,
+                toggleable: true,
+                default: if default_off { "off" } else { "on" },
+                efforts: &["none", "minimal", "low", "medium", "high", "xhigh"],
+            },
+            Self::ModelControlled => ThinkingCapability {
+                supported: true,
+                toggleable: false,
+                default: "model",
+                efforts: &[],
+            },
+        }
+    }
+
+    /// Validates `control` against this schema and inserts template context variables.
     ///
     /// When `strict` is true (default; `ENGINESRV_STRICT_THINKING=0` opts out during migration),
     /// explicitly unsupported toggles or effort levels fail with `EngError::BadRequest` (HTTP 400),
-    /// matching [`ChatProtocol::capability`] 1-to-1.
+    /// matching [`Self::capability`] 1-to-1.
     pub fn apply_with_strictness(
         self,
-        kind: ProtocolKind,
+        label: &'static str,
         control: ThinkingControl,
         strict: bool,
         context: &mut Map<String, Value>,
     ) -> Result<(), EngError> {
-        let label = kind.name();
         match self {
             Self::ModelControlled => {
                 if !control.is_default() && strict {
@@ -272,7 +227,7 @@ impl ThinkingSchema {
                 }
                 Ok(())
             }
-            Self::EnableThinking { .. } => {
+            Self::BooleanFlag { .. } => {
                 if let Some(effort) = control.effort
                     && !matches!(effort, ReasoningEffort::None | ReasoningEffort::High)
                     && strict
@@ -291,7 +246,7 @@ impl ThinkingSchema {
                 }
                 Ok(())
             }
-            Self::EnableThinkingAndEffort { .. } => {
+            Self::FlagAndEffort { .. } => {
                 if control.effort == Some(ReasoningEffort::Minimal) && strict {
                     return Err(EngError::BadRequest(format!(
                         "{label} supports reasoning_effort none, low, medium, high, or xhigh, not minimal"
@@ -315,7 +270,7 @@ impl ThinkingSchema {
                 }
                 Ok(())
             }
-            Self::EnableThinkingAndMediumFlag { .. } => {
+            Self::FlagAndMediumBool { .. } => {
                 if let Some(effort) = control.effort
                     && matches!(
                         effort,
@@ -346,7 +301,7 @@ impl ThinkingSchema {
                 }
                 Ok(())
             }
-            Self::InklingEffort { default_off } => {
+            Self::EffortSpectrum { default_off } => {
                 match (control.mode, control.effort) {
                     (ThinkingMode::Off, _) | (_, Some(ReasoningEffort::None)) => {
                         context.insert("reasoning_effort".to_string(), json!("none"));
@@ -373,72 +328,89 @@ impl ThinkingSchema {
 }
 
 /// How reasoning spans are delimited in decoded text and generation suffixes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReasoningFraming {
-    /// `<think>` ... `</think>`. `open_in_gen_prompt` is false for Flint.
-    ThinkTag { open_in_gen_prompt: bool },
-    /// Gemma 4 / Bolt E4B: `<|channel>thought\n` ... `<channel|>`.
-    GemmaChannel,
-    /// Inkling 2 Mini: `<|content_thinking|>`, `<|content_text|>`, `<|end_message|>`.
-    InklingSections,
+    /// Paired open/close tags (`<think>`...`</think>`, `<|channel>thought`...`<channel|>`, etc.).
+    /// When `generation_open_suffix` is `Some(s)`, a rendered prompt whose generation suffix ends
+    /// with `s` begins decoding in [`Start::Reasoning`].
+    Delimited {
+        open: &'static str,
+        close: &'static str,
+        generation_open_suffix: Option<&'static str>,
+    },
+    /// Section-tagged assistant messages (`<|content_thinking|>`, `<|content_text|>`, `<|end_message|>`),
+    /// with an optional role/name header token (`turn_header`, e.g. `"<|message_model|>"`) stripped
+    /// before the next section or tool-call opener.
+    SectionTagged {
+        turn_header: Option<&'static str>,
+        thinking: &'static str,
+        content: &'static str,
+        end: &'static str,
+    },
 }
 
 impl ReasoningFraming {
     pub const fn opens_in_generation_prompt(self) -> bool {
-        match self {
-            Self::ThinkTag { open_in_gen_prompt } => open_in_gen_prompt,
-            Self::GemmaChannel => true,
-            Self::InklingSections => false,
-        }
+        matches!(
+            self,
+            Self::Delimited {
+                generation_open_suffix: Some(_),
+                ..
+            }
+        )
     }
 
     pub const fn open_suffix(self) -> Option<&'static str> {
         match self {
-            Self::ThinkTag {
-                open_in_gen_prompt: true,
-            } => Some("<think>\n"),
-            Self::GemmaChannel => Some("<|channel>thought\n"),
-            Self::ThinkTag {
-                open_in_gen_prompt: false,
-            }
-            | Self::InklingSections => None,
+            Self::Delimited {
+                generation_open_suffix,
+                ..
+            } => generation_open_suffix,
+            Self::SectionTagged { .. } => None,
         }
     }
 }
 
 /// Tool-call wire syntax inside assistant output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CallGrammar {
-    /// `<tool_call>\n<function=NAME><parameter=K>V</parameter></function>\n</tool_call>`
-    QwenXml,
+    /// `<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>`
+    XmlFunction,
     /// `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`
-    FlintArgs,
+    XmlArgPairs,
     /// `<|tool_call>call:NAME{k:<|"|>v<|"|>}<tool_call|>`
-    GemmaCall,
-    /// Plain-text serving with no tool-call parser (Inkling text serving).
-    None,
+    ColonBrace,
+    /// `<open>{"name":"NAME","args":{...}}<close>`
+    JsonEnvelope {
+        open: &'static str,
+        close: &'static str,
+    },
+    /// Tool-call parsing disabled.
+    Disabled,
 }
 
 impl CallGrammar {
     pub const fn open_marker(self) -> Option<&'static str> {
         match self {
-            Self::QwenXml | Self::FlintArgs => Some("<tool_call>"),
-            Self::GemmaCall => Some("<|tool_call>"),
-            Self::None => None,
+            Self::XmlFunction | Self::XmlArgPairs => Some("<tool_call>"),
+            Self::ColonBrace => Some("<|tool_call>"),
+            Self::JsonEnvelope { open, .. } => Some(open),
+            Self::Disabled => None,
         }
     }
 
     pub const fn close_marker(self) -> Option<&'static str> {
         match self {
-            Self::QwenXml | Self::FlintArgs => Some("</tool_call>"),
-            Self::GemmaCall => Some("<tool_call|>"),
-            Self::None => None,
+            Self::XmlFunction | Self::XmlArgPairs => Some("</tool_call>"),
+            Self::ColonBrace => Some("<tool_call|>"),
+            Self::JsonEnvelope { close, .. } => Some(close),
+            Self::Disabled => None,
         }
     }
 }
 
 /// Message-history normalization rules owned by [`ChatProtocol`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HistoryPolicy {
     pub developer_as_system: bool,
     pub escape_chatml: bool,
@@ -447,13 +419,15 @@ pub struct HistoryPolicy {
     pub openai_tool_call_shape: bool,
 }
 
-/// Authoritative per-engine thinking capability descriptor exposed on `GET /v1/system`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ThinkingCapability {
-    pub supported: bool,
-    pub toggleable: bool,
-    pub default: &'static str,
-    pub efforts: &'static [&'static str],
+/// Load-time vocabulary and behavioral template contract checked when a bundle opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LoadVerification {
+    pub enabled: bool,
+    pub required_tokens: &'static [&'static str],
+    pub require_special_markers: bool,
+    pub expected_generation_suffix: Option<&'static str>,
+    pub thinking_on_marker: Option<&'static str>,
+    pub thinking_off_marker: Option<&'static str>,
 }
 
 /// Special-token IDs that [`super::IncrementalDecoder`] emits as literal markup instead of
@@ -465,7 +439,7 @@ pub struct PreservedMarkers {
 
 impl PreservedMarkers {
     /// Resolves `markers` against `tokenizer`, retaining only IDs marked `special: true`.
-    /// Non-special added tokens (such as Qwen3.6's `<think>`) already decode through normal BPE.
+    /// Non-special added tokens already decode through normal BPE.
     pub(crate) fn resolve(tokenizer: &Tokenizer, markers: &[&'static str]) -> Self {
         let mut entries = Vec::new();
         for &marker in markers {
@@ -492,250 +466,84 @@ impl PreservedMarkers {
     }
 }
 
-/// Complete declarative chat protocol attached to a [`super::TokenizerBundle`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Complete model-agnostic declarative chat protocol attached to a [`super::TokenizerBundle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChatProtocol {
-    pub kind: ProtocolKind,
+    pub name: &'static str,
     pub thinking: ThinkingSchema,
     pub framing: ReasoningFraming,
     pub calls: CallGrammar,
     pub history: HistoryPolicy,
+    pub preserved_markers: &'static [&'static str],
+    pub verification: LoadVerification,
 }
 
-const QWEN_MARKERS: &[&str] = &["<think>", "</think>", "<tool_call>", "</tool_call>"];
-const FLINT_PRESERVED: &[&str] = &[
-    "<think>",
-    "</think>",
-    "<tool_call>",
-    "</tool_call>",
-    "<arg_key>",
-    "</arg_key>",
-    "<arg_value>",
-    "</arg_value>",
-];
-const FLINT_MARKERS: &[&str] = &[
-    "<think>",
-    "</think>",
-    "<tool_call>",
-    "</tool_call>",
-    "<arg_key>",
-    "</arg_key>",
-    "<arg_value>",
-    "</arg_value>",
-    "<|assistant|>",
-];
-const GEMMA4_MARKERS: &[&str] = &[
-    "<|think|>",
-    "<|channel>",
-    "<channel|>",
-    "<|tool_call>",
-    "<tool_call|>",
-    "<|\"|>",
-    "<|turn>",
-    "<turn|>",
-];
-const GEMMA4_PRESERVED: &[&str] = &[
-    "<|channel>",
-    "<channel|>",
-    "<|tool_call>",
-    "<tool_call|>",
-    "<|\"|>",
-];
-const INKLING_MARKERS: &[&str] = &[INKLING_TEXT, INKLING_THINKING, INKLING_END];
+impl Default for ChatProtocol {
+    fn default() -> Self {
+        Self::GENERIC
+    }
+}
 
 impl ChatProtocol {
-    pub const fn for_kind(kind: ProtocolKind) -> Self {
-        match kind {
-            ProtocolKind::Generic => Self {
-                kind,
-                thinking: ThinkingSchema::EnableThinking { default_on: false },
-                framing: ReasoningFraming::ThinkTag {
-                    open_in_gen_prompt: true,
-                },
-                calls: CallGrammar::QwenXml,
-                history: HistoryPolicy {
-                    developer_as_system: true,
-                    escape_chatml: true,
-                    strip_reasoning_unless_replay: true,
-                    allow_tools: true,
-                    openai_tool_call_shape: false,
-                },
-            },
-            ProtocolKind::Qwen => Self {
-                kind,
-                thinking: ThinkingSchema::EnableThinking { default_on: true },
-                framing: ReasoningFraming::ThinkTag {
-                    open_in_gen_prompt: true,
-                },
-                calls: CallGrammar::QwenXml,
-                history: HistoryPolicy {
-                    developer_as_system: true,
-                    escape_chatml: true,
-                    strip_reasoning_unless_replay: true,
-                    allow_tools: true,
-                    openai_tool_call_shape: false,
-                },
-            },
-            ProtocolKind::QwenFlashNext => Self {
-                kind,
-                thinking: ThinkingSchema::EnableThinkingAndEffort { default_on: true },
-                framing: ReasoningFraming::ThinkTag {
-                    open_in_gen_prompt: true,
-                },
-                calls: CallGrammar::QwenXml,
-                history: HistoryPolicy {
-                    developer_as_system: true,
-                    escape_chatml: true,
-                    strip_reasoning_unless_replay: true,
-                    allow_tools: true,
-                    openai_tool_call_shape: false,
-                },
-            },
-            ProtocolKind::Nemotron35 => Self {
-                kind,
-                thinking: ThinkingSchema::EnableThinkingAndMediumFlag { default_on: true },
-                framing: ReasoningFraming::ThinkTag {
-                    open_in_gen_prompt: true,
-                },
-                calls: CallGrammar::QwenXml,
-                history: HistoryPolicy {
-                    developer_as_system: true,
-                    escape_chatml: true,
-                    strip_reasoning_unless_replay: true,
-                    allow_tools: true,
-                    openai_tool_call_shape: false,
-                },
-            },
-            ProtocolKind::Raon1 => Self {
-                kind,
-                thinking: ThinkingSchema::EnableThinking { default_on: true },
-                framing: ReasoningFraming::ThinkTag {
-                    open_in_gen_prompt: true,
-                },
-                calls: CallGrammar::QwenXml,
-                history: HistoryPolicy {
-                    developer_as_system: true,
-                    escape_chatml: true,
-                    strip_reasoning_unless_replay: true,
-                    allow_tools: true,
-                    openai_tool_call_shape: false,
-                },
-            },
-            ProtocolKind::Flint => Self {
-                kind,
-                thinking: ThinkingSchema::ModelControlled,
-                framing: ReasoningFraming::ThinkTag {
-                    open_in_gen_prompt: false,
-                },
-                calls: CallGrammar::FlintArgs,
-                history: HistoryPolicy {
-                    developer_as_system: false,
-                    escape_chatml: false,
-                    strip_reasoning_unless_replay: false,
-                    allow_tools: true,
-                    openai_tool_call_shape: false,
-                },
-            },
-            ProtocolKind::Gemma4 => Self {
-                kind,
-                thinking: ThinkingSchema::EnableThinking { default_on: false },
-                framing: ReasoningFraming::GemmaChannel,
-                calls: CallGrammar::GemmaCall,
-                history: HistoryPolicy {
-                    developer_as_system: true,
-                    escape_chatml: false,
-                    strip_reasoning_unless_replay: true,
-                    allow_tools: true,
-                    openai_tool_call_shape: true,
-                },
-            },
-            ProtocolKind::Inkling { default_off } => Self {
-                kind,
-                thinking: ThinkingSchema::InklingEffort { default_off },
-                framing: ReasoningFraming::InklingSections,
-                calls: CallGrammar::None,
-                history: HistoryPolicy {
-                    developer_as_system: true,
-                    escape_chatml: false,
-                    strip_reasoning_unless_replay: false,
-                    allow_tools: false,
-                    openai_tool_call_shape: true,
-                },
-            },
-        }
-    }
+    /// Untyped fallback protocol used by `fake` engines and standalone synthetic unit fixtures.
+    pub const GENERIC: Self = Self {
+        name: "generic",
+        thinking: ThinkingSchema::BooleanFlag { default_on: false },
+        framing: ReasoningFraming::Delimited {
+            open: "<think>",
+            close: "</think>",
+            generation_open_suffix: Some("<think>\n"),
+        },
+        calls: CallGrammar::XmlFunction,
+        history: HistoryPolicy {
+            developer_as_system: true,
+            escape_chatml: true,
+            strip_reasoning_unless_replay: true,
+            allow_tools: true,
+            openai_tool_call_shape: false,
+        },
+        preserved_markers: &[],
+        verification: LoadVerification {
+            enabled: false,
+            required_tokens: &[],
+            require_special_markers: false,
+            expected_generation_suffix: None,
+            thinking_on_marker: None,
+            thinking_off_marker: None,
+        },
+    };
 
-    pub const fn preserved_marker_candidates(self) -> &'static [&'static str] {
-        match self.kind {
-            ProtocolKind::Generic => &[],
-            ProtocolKind::Qwen
-            | ProtocolKind::QwenFlashNext
-            | ProtocolKind::Nemotron35
-            | ProtocolKind::Raon1 => QWEN_MARKERS,
-            ProtocolKind::Flint => FLINT_PRESERVED,
-            ProtocolKind::Gemma4 => GEMMA4_PRESERVED,
-            ProtocolKind::Inkling { .. } => INKLING_MARKERS,
-        }
-    }
-
-    pub const fn required_vocab_tokens(self) -> &'static [&'static str] {
-        match self.kind {
-            ProtocolKind::Generic => &[],
-            ProtocolKind::Qwen
-            | ProtocolKind::QwenFlashNext
-            | ProtocolKind::Nemotron35
-            | ProtocolKind::Raon1 => QWEN_MARKERS,
-            ProtocolKind::Flint => FLINT_MARKERS,
-            ProtocolKind::Gemma4 => GEMMA4_MARKERS,
-            ProtocolKind::Inkling { .. } => INKLING_MARKERS,
-        }
-    }
+    /// Standard `<think>`/`</think>` + `<tool_call><function=...>` protocol used as the default
+    /// standalone parser profile when no bundle is involved.
+    pub const XML_THINK_DEFAULT: Self = Self {
+        name: "xml_think",
+        thinking: ThinkingSchema::BooleanFlag { default_on: true },
+        framing: ReasoningFraming::Delimited {
+            open: "<think>",
+            close: "</think>",
+            generation_open_suffix: Some("<think>\n"),
+        },
+        calls: CallGrammar::XmlFunction,
+        history: HistoryPolicy {
+            developer_as_system: true,
+            escape_chatml: true,
+            strip_reasoning_unless_replay: true,
+            allow_tools: true,
+            openai_tool_call_shape: false,
+        },
+        preserved_markers: &["<think>", "</think>", "<tool_call>", "</tool_call>"],
+        verification: LoadVerification {
+            enabled: false,
+            required_tokens: &[],
+            require_special_markers: false,
+            expected_generation_suffix: None,
+            thinking_on_marker: None,
+            thinking_off_marker: None,
+        },
+    };
 
     pub const fn capability(self) -> ThinkingCapability {
-        match self.kind {
-            ProtocolKind::Generic => ThinkingCapability {
-                supported: true,
-                toggleable: true,
-                default: "off",
-                efforts: &["none", "high"],
-            },
-            ProtocolKind::Qwen | ProtocolKind::Raon1 => ThinkingCapability {
-                supported: true,
-                toggleable: true,
-                default: "on",
-                efforts: &["none", "high"],
-            },
-            ProtocolKind::QwenFlashNext => ThinkingCapability {
-                supported: true,
-                toggleable: true,
-                default: "on",
-                efforts: &["none", "low", "medium", "high", "xhigh"],
-            },
-            ProtocolKind::Nemotron35 => ThinkingCapability {
-                supported: true,
-                toggleable: true,
-                default: "on",
-                efforts: &["none", "medium", "high"],
-            },
-            ProtocolKind::Flint => ThinkingCapability {
-                supported: true,
-                toggleable: false,
-                default: "model",
-                efforts: &[],
-            },
-            ProtocolKind::Gemma4 => ThinkingCapability {
-                supported: true,
-                toggleable: true,
-                default: "off",
-                efforts: &["none", "high"],
-            },
-            ProtocolKind::Inkling { default_off } => ThinkingCapability {
-                supported: true,
-                toggleable: true,
-                default: if default_off { "off" } else { "on" },
-                efforts: &["none", "minimal", "low", "medium", "high", "xhigh"],
-            },
-        }
+        self.thinking.capability()
     }
 
     /// Derives the initial parser state directly from the rendered prompt text.
@@ -761,7 +569,7 @@ impl ChatProtocol {
     pub fn validate_thinking(self, control: ThinkingControl) -> Result<(), EngError> {
         let mut scratch = Map::new();
         self.thinking.apply_with_strictness(
-            self.kind,
+            self.name,
             control,
             strict_thinking_enabled(),
             &mut scratch,
@@ -774,38 +582,34 @@ impl ChatProtocol {
         context: &mut Map<String, Value>,
     ) -> Result<(), EngError> {
         self.thinking
-            .apply_with_strictness(self.kind, control, strict_thinking_enabled(), context)
+            .apply_with_strictness(self.name, control, strict_thinking_enabled(), context)
     }
 
-    /// Verifies at load time that `tokenizer` and `template` satisfy this protocol's contract.
+    /// Verifies at load time that `tokenizer` and `template` satisfy this protocol's declarative
+    /// vocabulary, thinking, and tool-call rendering contract.
     pub(crate) fn validate_loaded(
         self,
         template: &ChatTemplate,
         tokenizer: &Tokenizer,
     ) -> Result<(), EngError> {
-        if self.kind == ProtocolKind::Generic {
+        let check = self.verification;
+        if !check.enabled {
             return Ok(());
         }
-        let label = self.kind.name();
-        for &token in self.required_vocab_tokens() {
-            if tokenizer.token_id(token).is_none() {
+        let label = self.name;
+        for &token in check.required_tokens {
+            let Some(id) = tokenizer.token_id(token) else {
                 return Err(EngError::Checkpoint(format!(
                     "{label} protocol requires token {token:?} in the tokenizer vocabulary"
                 )));
+            };
+            if check.require_special_markers && !tokenizer.is_special_token_id(id) {
+                return Err(EngError::Checkpoint(format!(
+                    "{label} protocol requires {token:?} to be a special token"
+                )));
             }
         }
-        if matches!(self.kind, ProtocolKind::Inkling { .. }) {
-            for &marker in INKLING_MARKERS {
-                let Some(id) = tokenizer.token_id(marker) else {
-                    continue;
-                };
-                if !tokenizer.is_special_token_id(id) {
-                    return Err(EngError::Checkpoint(format!(
-                        "inkling protocol requires {marker:?} to be a special token"
-                    )));
-                }
-            }
-        }
+
         let probe = [PromptMessage {
             role: Role::User,
             content: Some("probe".to_string()),
@@ -814,12 +618,13 @@ impl ChatProtocol {
             tool_call_id: None,
             tool_calls: Vec::new(),
         }];
-        if self.kind == ProtocolKind::Flint {
+
+        if matches!(self.thinking, ThinkingSchema::ModelControlled) {
             let on = template
                 .render_load_probe(&probe, Some(true))
                 .map_err(|error| {
                     EngError::Checkpoint(format!(
-                        "flint protocol chat template failed load probe: {}",
+                        "{label} protocol chat template failed load probe: {}",
                         error.describe()
                     ))
                 })?;
@@ -827,66 +632,113 @@ impl ChatProtocol {
                 .render_load_probe(&probe, Some(false))
                 .map_err(|error| {
                     EngError::Checkpoint(format!(
-                        "flint protocol chat template failed load probe: {}",
+                        "{label} protocol chat template failed load probe: {}",
                         error.describe()
                     ))
                 })?;
-            if on != off || !on.ends_with("<|assistant|>") {
-                return Err(EngError::Checkpoint(
-                    "flint protocol chat template must be model-controlled and end with <|assistant|>"
-                        .to_string(),
-                ));
+            if on != off {
+                return Err(EngError::Checkpoint(format!(
+                    "{label} protocol declares model-controlled thinking, but its template varies on enable_thinking"
+                )));
             }
-            return Ok(());
-        }
-        let on = template
-            .render(&probe, &[], ThinkingControl::ON)
-            .map_err(|error| {
-                EngError::Checkpoint(format!(
-                    "{label} protocol chat template failed thinking-on load probe: {}",
-                    error.describe()
-                ))
-            })?;
-        let off = template
-            .render(&probe, &[], ThinkingControl::OFF)
-            .map_err(|error| {
-                EngError::Checkpoint(format!(
-                    "{label} protocol chat template failed thinking-off load probe: {}",
-                    error.describe()
-                ))
-            })?;
-        match self.kind {
-            ProtocolKind::Generic | ProtocolKind::Flint => {}
-            ProtocolKind::Qwen
-            | ProtocolKind::QwenFlashNext
-            | ProtocolKind::Nemotron35
-            | ProtocolKind::Raon1 => {
-                if on == off || !on.ends_with("<think>\n") || off.ends_with("<think>\n") {
+            if let Some(suffix) = check.expected_generation_suffix
+                && !on.ends_with(suffix)
+            {
+                return Err(EngError::Checkpoint(format!(
+                    "{label} protocol chat template must end generation prompts with {suffix:?}"
+                )));
+            }
+        } else {
+            let on = template
+                .render(&probe, &[], ThinkingControl::ON)
+                .map_err(|error| {
+                    EngError::Checkpoint(format!(
+                        "{label} protocol chat template failed thinking-on load probe: {}",
+                        error.describe()
+                    ))
+                })?;
+            let off = template
+                .render(&probe, &[], ThinkingControl::OFF)
+                .map_err(|error| {
+                    EngError::Checkpoint(format!(
+                        "{label} protocol chat template failed thinking-off load probe: {}",
+                        error.describe()
+                    ))
+                })?;
+            if on == off {
+                return Err(EngError::Checkpoint(format!(
+                    "{label} protocol chat template produced identical output for thinking on and off"
+                )));
+            }
+            if let Some(open_suffix) = self.framing.open_suffix()
+                && check.thinking_on_marker == Some(open_suffix)
+            {
+                if !on.ends_with(open_suffix) || off.ends_with(open_suffix) {
                     return Err(EngError::Checkpoint(format!(
-                        "{label} protocol chat template does not honor enable_thinking with an open <think>\\n generation suffix"
+                        "{label} protocol chat template does not honor open suffix {open_suffix:?} under thinking toggle"
+                    )));
+                }
+            } else if let Some(on_marker) = check.thinking_on_marker {
+                if !on.contains(on_marker) {
+                    return Err(EngError::Checkpoint(format!(
+                        "{label} protocol chat template does not emit {on_marker:?} when thinking is on"
+                    )));
+                }
+                if check.thinking_off_marker.is_none() && off.contains(on_marker) {
+                    return Err(EngError::Checkpoint(format!(
+                        "{label} protocol chat template still emits {on_marker:?} when thinking is off"
                     )));
                 }
             }
-            ProtocolKind::Gemma4 => {
-                if on == off || !on.contains("<|think|>") || off.contains("<|think|>") {
-                    return Err(EngError::Checkpoint(
-                        "gemma4 protocol chat template does not inject <|think|> under enable_thinking"
-                            .to_string(),
-                    ));
-                }
-            }
-            ProtocolKind::Inkling { .. } => {
-                if on == off
-                    || !on.contains("Thinking effort level:")
-                    || !off.contains("Thinking effort level: 0")
-                {
-                    return Err(EngError::Checkpoint(
-                        "inkling protocol chat template does not render Thinking effort level"
-                            .to_string(),
-                    ));
-                }
+            if let Some(off_marker) = check.thinking_off_marker
+                && !off.contains(off_marker)
+            {
+                return Err(EngError::Checkpoint(format!(
+                    "{label} protocol chat template does not emit {off_marker:?} when thinking is off"
+                )));
             }
         }
+
+        if self.history.allow_tools
+            && let Some(call_open) = self.calls.open_marker()
+        {
+            let tool_probe = [
+                PromptMessage {
+                    role: Role::User,
+                    content: Some("probe".to_string()),
+                    reasoning_content: None,
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                },
+                PromptMessage {
+                    role: Role::Assistant,
+                    content: None,
+                    reasoning_content: None,
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: vec![ToolCallSpec {
+                        id: "call_probe0".to_string(),
+                        name: "probe_fn".to_string(),
+                        arguments: "{}".to_string(),
+                    }],
+                },
+            ];
+            let rendered = template
+                .render_without_generation_prompt(&tool_probe, &[], ThinkingControl::DEFAULT)
+                .map_err(|error| {
+                    EngError::Checkpoint(format!(
+                        "{label} protocol chat template failed tool-call history probe: {}",
+                        error.describe()
+                    ))
+                })?;
+            if !rendered.contains(call_open) {
+                return Err(EngError::Checkpoint(format!(
+                    "{label} protocol chat template did not emit expected tool-call opener {call_open:?}"
+                )));
+            }
+        }
+
         Ok(())
     }
 }

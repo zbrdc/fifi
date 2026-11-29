@@ -1197,7 +1197,10 @@ pub(crate) fn inspect_cpu_config(
     tokenizer_dir: &Path,
 ) -> Result<(), EngError> {
     let config = CpuConfig::parse(bytes, spec, context as usize)?;
-    let bundle = crate::tokenizer::load_inkling_bundle(tokenizer_dir, true)?;
+    let bundle = crate::family::chat_protocols::load_inkling_tokenizer(
+        tokenizer_dir,
+        crate::family::INKLING_LOOP_PROTOCOL,
+    )?;
     validate_tokenizer(
         spec.unpadded_vocab_size as u32,
         config.eos_token_id,
@@ -1212,7 +1215,10 @@ pub(crate) fn inspect_gguf_config(
     tokenizer_dir: &Path,
 ) -> Result<(), EngError> {
     let config = CpuConfig::from_gguf(plan, context as usize)?;
-    let bundle = crate::tokenizer::load_inkling_bundle(tokenizer_dir, true)?;
+    let bundle = crate::family::chat_protocols::load_inkling_tokenizer(
+        tokenizer_dir,
+        crate::family::INKLING_LOOP_PROTOCOL,
+    )?;
     validate_tokenizer(
         plan.spec.unpadded_vocab_size as u32,
         config.eos_token_id,

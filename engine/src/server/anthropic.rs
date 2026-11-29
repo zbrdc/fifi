@@ -1781,10 +1781,10 @@ mod tests {
     /// render exactly.
     #[test]
     fn the_gate_keeps_flint_bytes_free_of_resent_reasoning() {
-        use crate::tokenizer::{ChatTemplate, ProtocolKind};
+        use crate::tokenizer::ChatTemplate;
         let template = ChatTemplate::for_protocol(
             include_str!("../../testdata/flint/tokenizer/chat_template.jinja"),
-            ProtocolKind::Flint,
+            crate::family::FLINT_PROTOCOL,
         )
         .expect("real flint template");
         let request = parsed(&serde_json::json!({

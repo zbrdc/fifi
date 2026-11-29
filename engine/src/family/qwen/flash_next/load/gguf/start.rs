@@ -31,6 +31,7 @@ use super::{
 use crate::{
     EngError,
     family::{
+        FLASH_NEXT_PROTOCOL,
         expert_bank::bank_tier::TierChoice,
         mem::Facts,
         project::cuda::CudaProjector,
@@ -173,7 +174,7 @@ fn serve_gguf(
         input.env,
     )?;
     let pin = load_pin(&settings.manifest, settings.tokenizer_vocab_size)?;
-    let bundle = TokenizerBundle::load_flash_next(input.tokenizer_dir, &pin)?;
+    let bundle = TokenizerBundle::load_for(input.tokenizer_dir, &pin, FLASH_NEXT_PROTOCOL)?;
     let head_vocab = model.config().model_shape()?.vocab;
     let rules = gguf_start::cuda_rules(&bundle, head_vocab)?;
     let identity = gguf_identity(&model, &pin)?;
@@ -377,13 +378,9 @@ pub(in crate::family::qwen::flash_next) fn start(
     }
 
     let vocab = model.config().model_shape()?.vocab;
-    let bundle = TokenizerBundle::load_flash_next(
-        tokenizer_dir,
-        &observed_pin(
-            tokenizer_dir,
-            u32::try_from(vocab).map_err(|_| refuse("the vocabulary overflows u32"))?,
-        )?,
-    )?;
+    let vocab_u32 = u32::try_from(vocab).map_err(|_| refuse("the vocabulary overflows u32"))?;
+    let pin = observed_pin(tokenizer_dir, vocab_u32)?;
+    let bundle = TokenizerBundle::load_for(tokenizer_dir, &pin, FLASH_NEXT_PROTOCOL)?;
     let sampler_vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| refuse("the tokenizer vocabulary overflows usize"))?;
     if sampler_vocab == 0 || sampler_vocab > vocab {

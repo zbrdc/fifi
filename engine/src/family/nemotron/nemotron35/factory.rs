@@ -94,7 +94,7 @@ pub(crate) fn start_engine(
 ) -> Result<StartedEngine, EngError> {
     let options = options.ok_or_else(|| config_error("this entry needs options"))?;
     options.check()?;
-    let bundle = crate::tokenizer::nemotron::load(tokenizer_dir)?;
+    let bundle = crate::family::chat_protocols::load_nemotron35_tokenizer(tokenizer_dir)?;
     let eos = bundle.eos_token_ids().to_vec();
     let bundle_vocab = bundle.vocab_size();
     let piece = usize::try_from(options.prefill_chunk)

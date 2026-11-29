@@ -2,7 +2,10 @@
 
 use std::{path::Path, time::Instant};
 
-use inference_engine::{EngError, family::nemotron::nemotron35::runner, tokenizer::nemotron};
+use inference_engine::{
+    EngError,
+    family::{chat_protocols::load_nemotron35_tokenizer, nemotron::nemotron35::runner},
+};
 
 const PROMPT: &str = "The quick brown fox";
 
@@ -20,7 +23,7 @@ fn generates_from_the_pinned_real_model_when_configured() {
     }
     let dir = Path::new(&dir);
     let started = Instant::now();
-    let bundle = nemotron::load(dir).expect("load pinned tokenizer bundle");
+    let bundle = load_nemotron35_tokenizer(dir).expect("load pinned tokenizer bundle");
     let tokenizer_load_seconds = started.elapsed().as_secs_f64();
 
     let started = Instant::now();

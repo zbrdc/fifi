@@ -1,7 +1,7 @@
 use super::{
     ChatTemplate, IncrementalDecoder, PromptMessage, Role, Tokenizer, ToolSpec,
     encode::ByteOffsets,
-    protocol::{ChatProtocol, PreservedMarkers, ProtocolKind, ThinkingControl},
+    protocol::{ChatProtocol, PreservedMarkers, ThinkingControl},
     toolcall::Start,
 };
 use crate::{EngError, checkpoint_json::UniqueValue};
@@ -390,19 +390,15 @@ impl TokenizerBundle {
     /// executors compare the vocabulary with the model's own head size and refuse a larger one.
     /// `tokenizer.json` and `tokenizer_config.json` are required.
     pub fn load(dir: &Path, pin: &TokenizerPin) -> Result<Self, EngError> {
-        Self::load_for(dir, pin, ProtocolKind::Generic)
+        Self::load_for(dir, pin, ChatProtocol::GENERIC)
     }
 
-    pub fn load_for(dir: &Path, pin: &TokenizerPin, kind: ProtocolKind) -> Result<Self, EngError> {
-        Self::load_checked(dir, Some(pin), kind)
-    }
-
-    pub fn load_qwen(dir: &Path, pin: &TokenizerPin) -> Result<Self, EngError> {
-        Self::load_for(dir, pin, ProtocolKind::Qwen)
-    }
-
-    pub fn load_flash_next(dir: &Path, pin: &TokenizerPin) -> Result<Self, EngError> {
-        Self::load_for(dir, pin, ProtocolKind::QwenFlashNext)
+    pub fn load_for(
+        dir: &Path,
+        pin: &TokenizerPin,
+        protocol: ChatProtocol,
+    ) -> Result<Self, EngError> {
+        Self::load_checked(dir, Some(pin), protocol)
     }
 
     /// Loads the tokenizer files of `dir` as they are: no pin, so no digest or vocabulary
@@ -410,30 +406,30 @@ impl TokenizerBundle {
     /// bundle's identity is the digests of the bytes it read. A directory of GGUF weights with no
     /// `tokenizer.json` starts from the vocabulary in the GGUF header, as `load` does.
     pub fn load_observed(dir: &Path) -> Result<Self, EngError> {
-        Self::load_observed_for(dir, ProtocolKind::Generic)
+        Self::load_observed_for(dir, ChatProtocol::GENERIC)
     }
 
-    pub fn load_observed_for(dir: &Path, kind: ProtocolKind) -> Result<Self, EngError> {
-        Self::load_checked(dir, None, kind)
+    pub fn load_observed_for(dir: &Path, protocol: ChatProtocol) -> Result<Self, EngError> {
+        Self::load_checked(dir, None, protocol)
     }
 
     fn load_checked(
         dir: &Path,
         pin: Option<&TokenizerPin>,
-        kind: ProtocolKind,
+        protocol: ChatProtocol,
     ) -> Result<Self, EngError> {
         // A GGUF file named as the tokenizer source is its own vocabulary: its header builds it.
         if crate::family::gguf_select::is_gguf_file(dir) {
-            return super::gguf::bundle_from_lone_gguf_for(dir, kind);
+            return super::gguf::bundle_from_lone_gguf_for(dir, protocol);
         }
         // A directory of GGUF weights with no tokenizer.json starts from the vocabulary in the
         // GGUF header. The pin names files that are not there, so it does not apply.
         if !dir.join("tokenizer.json").is_file()
             && let Some(file) = super::gguf::vocabulary_gguf(dir)?
         {
-            return super::gguf::bundle_from_gguf_for(&file, kind);
+            return super::gguf::bundle_from_gguf_for(&file, protocol);
         }
-        Self::load_with_template(dir, pin, |text| ChatTemplate::for_protocol(text, kind))
+        Self::load_with_template(dir, pin, |text| ChatTemplate::for_protocol(text, protocol))
     }
 
     fn load_with_template(
@@ -523,17 +519,17 @@ impl TokenizerBundle {
         pinned_vocab: Option<u32>,
         notes: Vec<String>,
     ) -> Result<Self, EngError> {
-        Self::from_parts_for(parts, pinned_vocab, notes, ProtocolKind::Generic)
+        Self::from_parts_for(parts, pinned_vocab, notes, ChatProtocol::GENERIC)
     }
 
     pub fn from_parts_for(
         parts: TokenizerParts,
         pinned_vocab: Option<u32>,
         notes: Vec<String>,
-        kind: ProtocolKind,
+        protocol: ChatProtocol,
     ) -> Result<Self, EngError> {
         Self::from_parts_with_template(parts, pinned_vocab, notes, |text| {
-            ChatTemplate::for_protocol(text, kind)
+            ChatTemplate::for_protocol(text, protocol)
         })
     }
 
@@ -563,8 +559,7 @@ impl TokenizerBundle {
             .map_err(|_| EngError::Checkpoint("chat_template.jinja is not UTF-8".to_string()))?;
         let template = parse(template_text)?;
         template.protocol.validate_loaded(&template, &tokenizer)?;
-        let preserved =
-            PreservedMarkers::resolve(&tokenizer, template.protocol.preserved_marker_candidates());
+        let preserved = PreservedMarkers::resolve(&tokenizer, template.protocol.preserved_markers);
         for note in &notes {
             eprintln!("{note}");
         }
@@ -622,7 +617,7 @@ impl TokenizerBundle {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.identity.hash(&mut hasher);
-        self.template.protocol.kind.hash(&mut hasher);
+        self.template.protocol.hash(&mut hasher);
         self.template.think_replay.hash(&mut hasher);
         self.template.notice_toolwrap.hash(&mut hasher);
         hasher.finish()

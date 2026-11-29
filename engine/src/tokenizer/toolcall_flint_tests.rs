@@ -21,7 +21,7 @@ fn parse(parts: &[&str], protocol: ChatProtocol) -> ParsedOutput {
 
 #[test]
 fn flint_all_marker_and_argument_splits_share_the_same_framing() {
-    let flint_proto = ChatProtocol::for_kind(ProtocolKind::Flint);
+    let flint_proto = crate::family::FLINT_PROTOCOL;
     let text = concat!(
         "<think>Check λ.</think>Running.",
         "<tool_call>run<arg_key>code</arg_key><arg_value>  print(\"🌍\")\n </arg_value>",
@@ -64,7 +64,7 @@ fn flint_all_marker_and_argument_splits_share_the_same_framing() {
 
 #[test]
 fn flint_rejects_malformed_arguments_without_reinterpreting_qwen() {
-    let flint_proto = ChatProtocol::for_kind(ProtocolKind::Flint);
+    let flint_proto = crate::family::FLINT_PROTOCOL;
     let bodies = [
         ("", ToolCallError::InvalidName),
         ("run<arg_key>", ToolCallError::UnclosedTag),
@@ -118,7 +118,7 @@ fn flint_rejects_malformed_arguments_without_reinterpreting_qwen() {
 
 #[test]
 fn flint_truncation_and_reasoning_start_keep_existing_finish_rules() {
-    let flint_proto = ChatProtocol::for_kind(ProtocolKind::Flint);
+    let flint_proto = crate::family::FLINT_PROTOCOL;
     let raw = "run<arg_key>code</arg_key><arg_value>λ";
     let output = parse(&["ok<tool_", "call>", raw], flint_proto);
     assert_eq!(output.content, "ok");

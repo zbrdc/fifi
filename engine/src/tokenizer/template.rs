@@ -1,6 +1,6 @@
 use super::{
     PromptMessage, ToolSpec,
-    protocol::{ChatProtocol, ProtocolKind, ThinkingControl},
+    protocol::{ChatProtocol, ThinkingControl},
     pyjson, pystr,
 };
 use crate::EngError;
@@ -41,16 +41,16 @@ const RENDER_FUEL: u64 = 20_000_000;
 impl ChatTemplate {
     #[cfg(test)]
     pub(crate) fn from_str(source: &str) -> Result<Self, EngError> {
-        Self::for_protocol(source, ProtocolKind::Generic)
+        Self::for_protocol(source, ChatProtocol::GENERIC)
     }
 
-    pub(crate) fn for_protocol(source: &str, kind: ProtocolKind) -> Result<Self, EngError> {
-        Self::build(source, ChatProtocol::for_kind(kind), true)
+    pub(crate) fn for_protocol(source: &str, protocol: ChatProtocol) -> Result<Self, EngError> {
+        Self::build(source, protocol, true)
     }
 
     /// The same template without the load line, for a probe that renders it once.
     pub(crate) fn probe(source: &str) -> Result<Self, EngError> {
-        Self::build(source, ChatProtocol::for_kind(ProtocolKind::Generic), false)
+        Self::build(source, ChatProtocol::GENERIC, false)
     }
 
     fn build(source: &str, protocol: ChatProtocol, announce: bool) -> Result<Self, EngError> {
@@ -396,9 +396,10 @@ fn build_context(
                 .iter()
                 .any(|msg| !msg.tool_calls.is_empty() || matches!(msg.role, super::Role::Tool)))
     {
-        return Err(EngError::BadRequest(
-            "Inkling 2 Mini experimental serving accepts text chat without tools".into(),
-        ));
+        return Err(EngError::BadRequest(format!(
+            "{} protocol does not accept tool definitions or tool messages",
+            template.protocol.name
+        )));
     }
     let mut context = serde_json::Map::new();
     let mut messages = message_context(msgs, openai_calls || history.openai_tool_call_shape)?;

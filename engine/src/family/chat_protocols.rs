@@ -1,0 +1,306 @@
+//! Declarative [`ChatProtocol`] catalog for every model family served by the engine.
+//!
+//! Mirrors [`super::spec`] (`FamilySpec`) for the chat-protocol layer: `engine/src/tokenizer`
+//! owns only model-agnostic mechanisms, while each served family binds a static [`ChatProtocol`]
+//! descriptor declared here.
+
+use crate::{
+    EngError,
+    tokenizer::{
+        CallGrammar, ChatProtocol, HistoryPolicy, LoadVerification, ReasoningFraming,
+        ThinkingSchema, TokenizerBundle, TokenizerPin,
+    },
+};
+use std::path::Path;
+
+const XML_THINK_TOKENS: &[&str] = &["<think>", "</think>", "<tool_call>", "</tool_call>"];
+
+const FLINT_PRESERVED_TOKENS: &[&str] = &[
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<arg_key>",
+    "</arg_key>",
+    "<arg_value>",
+    "</arg_value>",
+];
+
+const FLINT_REQUIRED_TOKENS: &[&str] = &[
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<arg_key>",
+    "</arg_key>",
+    "<arg_value>",
+    "</arg_value>",
+    "<|assistant|>",
+];
+
+const GEMMA4_PRESERVED_TOKENS: &[&str] = &[
+    "<|channel>",
+    "<channel|>",
+    "<|tool_call>",
+    "<tool_call|>",
+    "<|\"|>",
+];
+
+const GEMMA4_REQUIRED_TOKENS: &[&str] = &[
+    "<|think|>",
+    "<|channel>",
+    "<channel|>",
+    "<|tool_call>",
+    "<tool_call|>",
+    "<|\"|>",
+    "<|turn>",
+    "<turn|>",
+];
+
+const INKLING_SECTION_TOKENS: &[&str] = &[
+    "<|message_model|>",
+    "<|content_text|>",
+    "<|content_thinking|>",
+    "<|content_invoke_tool_json|>",
+    "<|end_message|>",
+];
+
+/// Qwen3.6-35B-A3B, Qwen3.8-27B, and SenseNova-Loop-9B.
+pub const QWEN_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "qwen",
+    thinking: ThinkingSchema::BooleanFlag { default_on: true },
+    framing: ReasoningFraming::Delimited {
+        open: "<think>",
+        close: "</think>",
+        generation_open_suffix: Some("<think>\n"),
+    },
+    calls: CallGrammar::XmlFunction,
+    history: HistoryPolicy {
+        developer_as_system: true,
+        escape_chatml: true,
+        strip_reasoning_unless_replay: true,
+        allow_tools: true,
+        openai_tool_call_shape: false,
+    },
+    preserved_markers: XML_THINK_TOKENS,
+    verification: LoadVerification {
+        enabled: true,
+        required_tokens: XML_THINK_TOKENS,
+        require_special_markers: false,
+        expected_generation_suffix: None,
+        thinking_on_marker: Some("<think>\n"),
+        thinking_off_marker: None,
+    },
+};
+
+/// Qwen3.8-Flash-Next (`enable_thinking` + `reasoning_effort` `low`/`medium`/`xhigh`).
+pub const FLASH_NEXT_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "qwen_flash_next",
+    thinking: ThinkingSchema::FlagAndEffort { default_on: true },
+    framing: QWEN_PROTOCOL.framing,
+    calls: CallGrammar::XmlFunction,
+    history: QWEN_PROTOCOL.history,
+    preserved_markers: XML_THINK_TOKENS,
+    verification: QWEN_PROTOCOL.verification,
+};
+
+/// Nemotron 3.5 Super (`enable_thinking` + `medium_effort: bool`).
+pub const NEMOTRON_35_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "nemotron35",
+    thinking: ThinkingSchema::FlagAndMediumBool { default_on: true },
+    framing: QWEN_PROTOCOL.framing,
+    calls: CallGrammar::XmlFunction,
+    history: QWEN_PROTOCOL.history,
+    preserved_markers: XML_THINK_TOKENS,
+    verification: QWEN_PROTOCOL.verification,
+};
+
+/// Raon-1-mini-preview (GGUF `TYPE_CONTROL` markup tokens preserved through `preserved_markers`).
+pub const RAON1_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "raon1",
+    thinking: ThinkingSchema::BooleanFlag { default_on: true },
+    framing: QWEN_PROTOCOL.framing,
+    calls: CallGrammar::XmlFunction,
+    history: QWEN_PROTOCOL.history,
+    preserved_markers: XML_THINK_TOKENS,
+    verification: QWEN_PROTOCOL.verification,
+};
+
+/// Flint (model-controlled `<think>`/`</think>` + `<arg_key>`/`<arg_value>` tool calls).
+pub const FLINT_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "flint",
+    thinking: ThinkingSchema::ModelControlled,
+    framing: ReasoningFraming::Delimited {
+        open: "<think>",
+        close: "</think>",
+        generation_open_suffix: None,
+    },
+    calls: CallGrammar::XmlArgPairs,
+    history: HistoryPolicy {
+        developer_as_system: false,
+        escape_chatml: false,
+        strip_reasoning_unless_replay: false,
+        allow_tools: true,
+        openai_tool_call_shape: false,
+    },
+    preserved_markers: FLINT_PRESERVED_TOKENS,
+    verification: LoadVerification {
+        enabled: true,
+        required_tokens: FLINT_REQUIRED_TOKENS,
+        require_special_markers: false,
+        expected_generation_suffix: Some("<|assistant|>"),
+        thinking_on_marker: None,
+        thinking_off_marker: None,
+    },
+};
+
+/// Gemma 4 / Nemotron Bolt E4B (`<|channel>thought`...`<channel|>` + `call:NAME{...}`).
+pub const GEMMA4_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "gemma4",
+    thinking: ThinkingSchema::BooleanFlag { default_on: false },
+    framing: ReasoningFraming::Delimited {
+        open: "<|channel>thought",
+        close: "<channel|>",
+        generation_open_suffix: Some("<|channel>thought\n"),
+    },
+    calls: CallGrammar::ColonBrace,
+    history: HistoryPolicy {
+        developer_as_system: true,
+        escape_chatml: false,
+        strip_reasoning_unless_replay: true,
+        allow_tools: true,
+        openai_tool_call_shape: true,
+    },
+    preserved_markers: GEMMA4_PRESERVED_TOKENS,
+    verification: LoadVerification {
+        enabled: true,
+        required_tokens: GEMMA4_REQUIRED_TOKENS,
+        require_special_markers: false,
+        expected_generation_suffix: None,
+        thinking_on_marker: Some("<|think|>"),
+        thinking_off_marker: None,
+    },
+};
+
+const fn inkling_protocol(default_off: bool) -> ChatProtocol {
+    ChatProtocol {
+        name: "inkling",
+        thinking: ThinkingSchema::EffortSpectrum { default_off },
+        framing: ReasoningFraming::SectionTagged {
+            turn_header: Some("<|message_model|>"),
+            thinking: "<|content_thinking|>",
+            content: "<|content_text|>",
+            end: "<|end_message|>",
+        },
+        calls: CallGrammar::JsonEnvelope {
+            open: "<|content_invoke_tool_json|>",
+            close: "<|end_message|>",
+        },
+        history: HistoryPolicy {
+            developer_as_system: true,
+            escape_chatml: false,
+            strip_reasoning_unless_replay: false,
+            allow_tools: true,
+            openai_tool_call_shape: true,
+        },
+        preserved_markers: INKLING_SECTION_TOKENS,
+        verification: LoadVerification {
+            enabled: true,
+            required_tokens: INKLING_SECTION_TOKENS,
+            require_special_markers: true,
+            expected_generation_suffix: None,
+            thinking_on_marker: Some("Thinking effort level: 0.9"),
+            thinking_off_marker: Some("Thinking effort level: 0"),
+        },
+    }
+}
+
+/// Inkling 2 Mini (`inkling2_mini`: publisher default effort `0.9` on `Default`).
+pub const INKLING_MINI_PROTOCOL: ChatProtocol = inkling_protocol(false);
+
+/// Inkling 2 Loop (`inkling2_loop`: thinking default-off until qualified, explicit toggles/efforts active).
+pub const INKLING_LOOP_PROTOCOL: ChatProtocol = inkling_protocol(true);
+
+/// Resolves the authoritative [`ChatProtocol`] for any canonical `enginesrv` family identifier.
+pub fn protocol_for_family(family: &str) -> Option<ChatProtocol> {
+    match family {
+        "qwen3_6_35b_a3b" | "qwen3_8_27b_dense" | "sensenova" => Some(QWEN_PROTOCOL),
+        "qwen3_8_flash_next" => Some(FLASH_NEXT_PROTOCOL),
+        "nemotron35" => Some(NEMOTRON_35_PROTOCOL),
+        "raon1" => Some(RAON1_PROTOCOL),
+        "flint" => Some(FLINT_PROTOCOL),
+        "gemma4" => Some(GEMMA4_PROTOCOL),
+        "inkling2_mini" => Some(INKLING_MINI_PROTOCOL),
+        "inkling2_loop" => Some(INKLING_LOOP_PROTOCOL),
+        "fake" => Some(ChatProtocol::GENERIC),
+        _ => None,
+    }
+}
+
+const fn hex_digest(hex: &[u8; 64]) -> [u8; 32] {
+    const fn digit(byte: u8) -> u8 {
+        match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => panic!("invalid tokenizer digest"),
+        }
+    }
+    let mut digest = [0; 32];
+    let mut index = 0;
+    while index < digest.len() {
+        digest[index] = digit(hex[2 * index]) * 16 + digit(hex[2 * index + 1]);
+        index += 1;
+    }
+    digest
+}
+
+// nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4@8a115b9d.
+pub const NEMOTRON_35_PIN: TokenizerPin = TokenizerPin {
+    tokenizer_json: hex_digest(b"d0432ad8b1c2984a2e2dca82e1933e3fd5628df6e95c51fba4c3ee9950dce299"),
+    tokenizer_config_json: hex_digest(
+        b"89fa70d31734c0c75ffdcee4114449f8cf8abd64bc233d420b58e25763f91aba",
+    ),
+    chat_template_jinja: hex_digest(
+        b"1369e90b19976f99ce2070eb21ade8fcb4af640f008e14e82af5c5e89a9cc816",
+    ),
+    generation_config_json: hex_digest(
+        b"c67c90fcadf0e7ef78b663eb159664b36a35ffb9dd2523096e226e5c3d1b0e5f",
+    ),
+    vocab_size: 131_072,
+};
+
+// thinkingmachines/Inkling-2-Mini@ed40e7da625f594fc9c4990f5f66be24873c22d7.
+pub const INKLING_PUBLISHER_PIN: TokenizerPin = TokenizerPin {
+    tokenizer_json: hex_digest(b"7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"),
+    tokenizer_config_json: hex_digest(
+        b"bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636",
+    ),
+    chat_template_jinja: hex_digest(
+        b"53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+    ),
+    generation_config_json: hex_digest(
+        b"a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+    ),
+    vocab_size: 200_058,
+};
+
+/// Loads the pinned Nemotron 3.5 Super tokenizer bundle bound to [`NEMOTRON_35_PROTOCOL`].
+pub fn load_nemotron35_tokenizer(dir: &Path) -> Result<TokenizerBundle, EngError> {
+    TokenizerBundle::load_for(dir, &NEMOTRON_35_PIN, NEMOTRON_35_PROTOCOL)
+}
+
+/// Loads the pinned publisher Inkling 2 Mini tokenizer bundle bound to `protocol`
+/// ([`INKLING_MINI_PROTOCOL`] or [`INKLING_LOOP_PROTOCOL`]).
+pub fn load_inkling_tokenizer(
+    dir: &Path,
+    protocol: ChatProtocol,
+) -> Result<TokenizerBundle, EngError> {
+    crate::storage_guard::require_local(dir, "Inkling tokenizer")?;
+    let bundle = TokenizerBundle::load_for(dir, &INKLING_PUBLISHER_PIN, protocol)?;
+    if !bundle.load_notes().is_empty() {
+        return Err(EngError::Checkpoint(
+            "Inkling 2 Mini requires the pinned publisher tokenizer bundle".into(),
+        ));
+    }
+    Ok(bundle)
+}
