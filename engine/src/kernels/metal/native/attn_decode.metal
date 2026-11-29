@@ -43,6 +43,7 @@ static inline float block_reduce_sum(float val, uint tid, uint threads, threadgr
   for (uint i = 0u; i < n_simds; ++i) {
     total += partials[i];
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   return total;
 }
 

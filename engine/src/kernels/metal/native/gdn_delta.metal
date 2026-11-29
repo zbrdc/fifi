@@ -44,7 +44,9 @@ static inline float reduce_sum_128(float val, uint tid, threadgroup float *parti
     partials[simd_id] = val;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  return partials[0] + partials[1] + partials[2] + partials[3];
+  const float total = partials[0] + partials[1] + partials[2] + partials[3];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return total;
 }
 
 static inline float softplus_f32(float x) {
