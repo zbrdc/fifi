@@ -121,6 +121,11 @@ use crate::kernels::cuda::resident::row_add::RowAddCall;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::short_conv::ConvCall as CudaShortConvCall;
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::swiglu_q8::{
+    FF_UNIT as SWIGLU_Q8_UNIT, MAX_FF as SWIGLU_Q8_MAX_FF, MAX_SLOTS as SWIGLU_Q8_MAX_SLOTS,
+    SwigluQ8Call, swiglu_q8_needs,
+};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight};
 
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -1296,6 +1301,9 @@ impl Device for Cuda {
     }
 
     fn reads_q8(io: &StepIo<'_, Cuda>, weight: &NativeWeight, x: Rows<'_, Cuda>, n: usize) -> bool {
+        #[cfg(test)]
+        let exact = (io.exact || exact_class::holds(weight)) && x.f32.is_some();
+        #[cfg(not(test))]
         let exact = io.exact && x.f32.is_some();
         !exact && !io.batched(weight, x, n, true)
     }
@@ -1328,9 +1336,6 @@ impl Device for Cuda {
         q8_rows: bool,
     ) -> Result<(), EngError> {
         let act = scratch.act;
-        let act_f32 = act.f32.ok_or_else(|| {
-            EngError::BadRequest(format!("{}: the swiglu rows need f32 scratch", io.family))
-        })?;
         let (gate, up) = (scratch.gate, scratch.up);
         if gate.ld != up.ld || gate.col_off != 0 || gate.dst.offset() != up.dst.offset() {
             return Err(EngError::BadRequest(format!(
@@ -1338,6 +1343,33 @@ impl Device for Cuda {
                 io.family
             )));
         }
+        // When the downstream projection reads q8_1 rows directly (not exact / batched / f32)
+        // and the shape fits `swiglu_q8`'s layout, fuse SwiGLU + q8_1 quantization into one
+        // launch, skipping the intermediate f32 buffer write and read.
+        if can_fuse_swiglu_q8(
+            q8_rows,
+            io.exact,
+            n,
+            width,
+            up.col_off,
+            gate.ld,
+            gate.dst.bytes(),
+        ) {
+            return io.ctx.swiglu_q8(
+                io.stream,
+                SwigluQ8Call {
+                    gu: gate.dst,
+                    q8: act.q8.range(0, q8(width, n))?,
+                    n_ff: width,
+                    y_slot_stride: gate.ld,
+                    slots: n,
+                    glu_done: false,
+                },
+            );
+        }
+        let act_f32 = act.f32.ok_or_else(|| {
+            EngError::BadRequest(format!("{}: the swiglu rows need f32 scratch", io.family))
+        })?;
         io.ctx.swiglu_rows(
             io.stream,
             SwigluRowsCall {
@@ -3373,5 +3405,205 @@ pub(crate) mod exact_class {
 
     pub(super) fn holds(weight: &NativeWeight) -> bool {
         *CLASS.lock().unwrap() == Some((weight.n_rows(), weight.k(), weight.quant()))
+    }
+}
+
+/// Whether `Cuda::swiglu_join` can fuse `swiglu_rows` + `quantize_q8_1` into a single
+/// `swiglu_q8` launch without writing intermediate f32 rows.
+#[cfg(feature = "native-cuda")]
+fn can_fuse_swiglu_q8(
+    q8_rows: bool,
+    exact: bool,
+    n: usize,
+    width: usize,
+    up_col_off: usize,
+    ld: usize,
+    gu_bytes: usize,
+) -> bool {
+    if !q8_rows || exact {
+        return false;
+    }
+    if !(1..=SWIGLU_Q8_MAX_SLOTS).contains(&n)
+        || !(SWIGLU_Q8_UNIT..=SWIGLU_Q8_MAX_FF).contains(&width)
+        || !width.is_multiple_of(SWIGLU_Q8_UNIT)
+        || up_col_off != width
+        || ld < 2 * width
+    {
+        return false;
+    }
+    let Some(need) = swiglu_q8_needs(width, ld, n) else {
+        return false;
+    };
+    gu_bytes >= need.gu
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod swiglu_fusion_tests {
+    use super::*;
+
+    #[test]
+    fn can_fuse_swiglu_q8_gates_layout_and_exact_mode() {
+        // Shared expert (n=1, width=512) and routed experts (n=8, width=512) fuse cleanly.
+        assert!(can_fuse_swiglu_q8(true, false, 1, 512, 512, 1024, 1024 * 4));
+        assert!(can_fuse_swiglu_q8(
+            true,
+            false,
+            8,
+            512,
+            512,
+            1024,
+            8 * 1024 * 4
+        ));
+        // Wide dense FFN (n=1, width=12288) and padded non-512 width (n=8, width=896) fuse.
+        assert!(can_fuse_swiglu_q8(
+            true,
+            false,
+            1,
+            12_288,
+            12_288,
+            24_576,
+            24_576 * 4
+        ));
+        assert!(can_fuse_swiglu_q8(
+            true,
+            false,
+            8,
+            896,
+            896,
+            2048,
+            (7 * 2048 + 2 * 896) * 4
+        ));
+        // Exact mode, f32-only (q8_rows=false), prefill chunks > 8, mismatched up_col_off,
+        // non-multiple-of-32 width, and undersized gu buffers fall back to unfused swiglu_rows.
+        assert!(!can_fuse_swiglu_q8(
+            false,
+            false,
+            1,
+            512,
+            512,
+            1024,
+            1024 * 4
+        ));
+        assert!(!can_fuse_swiglu_q8(true, true, 1, 512, 512, 1024, 1024 * 4));
+        assert!(!can_fuse_swiglu_q8(
+            true,
+            false,
+            9,
+            512,
+            512,
+            1024,
+            9 * 1024 * 4
+        ));
+        assert!(!can_fuse_swiglu_q8(
+            true,
+            false,
+            1,
+            512,
+            520,
+            1040,
+            1040 * 4
+        ));
+        assert!(!can_fuse_swiglu_q8(
+            true,
+            false,
+            1,
+            500,
+            500,
+            1000,
+            1000 * 4
+        ));
+        assert!(!can_fuse_swiglu_q8(true, false, 1, 512, 512, 1024, 512 * 4));
+    }
+
+    #[test]
+    fn swiglu_q8_matches_unfused_swiglu_rows_plus_quantize_bit_exact() {
+        let Ok(ctx) = CudaContext::new() else {
+            return;
+        };
+        let stream = ctx.stream().expect("stream");
+        let mut state: u64 = 0x5187_f05e_1234_5678;
+        let mut next_f32 = |scale: f32| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+
+        for (n, width, ld, label) in [
+            (1usize, 512usize, 1024usize, "shared n=1 width=512"),
+            (8, 512, 1024, "routed n=8 width=512"),
+            (8, 896, 2048, "padded n=8 width=896"),
+            (1, 12_288, 24_576, "dense n=1 width=12288"),
+        ] {
+            let need = swiglu_q8_needs(width, ld, n).expect("needs");
+            let gu_floats = need.gu / 4;
+            let mut gu_host = vec![0.0f32; gu_floats];
+            for slot in 0..n {
+                let base = slot * ld;
+                for i in 0..width {
+                    gu_host[base + i] = next_f32(3.5);
+                    gu_host[base + width + i] = next_f32(1.5);
+                }
+            }
+            let gu_bytes: Vec<u8> = gu_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let gu_dev = ctx.upload(&gu_bytes).expect("upload gu");
+            let act_f32 = ctx.upload(&vec![0xA5u8; n * width * 4]).expect("act");
+            let q8_unfused = ctx.upload(&vec![0xA5u8; need.q8]).expect("q8_unfused");
+            let q8_fused = ctx.upload(&vec![0xA5u8; need.q8]).expect("q8_fused");
+
+            // Reference: swiglu_rows + quantize_q8_1 (previous Cuda::swiglu_join path).
+            ctx.swiglu_rows(
+                &stream,
+                SwigluRowsCall {
+                    shape: SwigluRowsShape {
+                        rows: n,
+                        n_ff: width,
+                        up_off: width,
+                        ld_in: ld,
+                        ld_out: width,
+                    },
+                    gu: gu_dev.range(0, need.gu).expect("gu"),
+                    act: act_f32.range(0, n * width * 4).expect("act"),
+                },
+            )
+            .expect("swiglu_rows");
+            ctx.quantize_q8_1(
+                &stream,
+                QuantizeCall {
+                    x: act_f32.range(0, n * width * 4).expect("act"),
+                    y: q8_unfused.range(0, need.q8).expect("q8_unfused"),
+                    k: width,
+                    ncols: n,
+                },
+            )
+            .expect("quantize_q8_1");
+
+            // Fused: swiglu_q8 (new Cuda::swiglu_join path).
+            ctx.swiglu_q8(
+                &stream,
+                SwigluQ8Call {
+                    gu: gu_dev.range(0, need.gu).expect("gu"),
+                    q8: q8_fused.range(0, need.q8).expect("q8_fused"),
+                    n_ff: width,
+                    y_slot_stride: ld,
+                    slots: n,
+                    glu_done: false,
+                },
+            )
+            .expect("swiglu_q8");
+
+            stream.synchronize().expect("sync");
+            let mut ref_bytes = vec![0u8; need.q8];
+            let mut got_bytes = vec![0u8; need.q8];
+            q8_unfused
+                .read_at(&stream, 0, &mut ref_bytes)
+                .expect("read ref");
+            q8_fused
+                .read_at(&stream, 0, &mut got_bytes)
+                .expect("read got");
+            assert_eq!(
+                got_bytes, ref_bytes,
+                "{label}: fused swiglu_q8 must match unfused swiglu_rows + quantize_q8_1 bit-exact"
+            );
+        }
     }
 }

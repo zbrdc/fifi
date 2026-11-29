@@ -40,25 +40,31 @@ __device__ __forceinline__ float silu(float x) {
   }
 }
 
-/* The batched producer: one block per slot, one warp per 32-value block of the padded width.
+/* The batched producer: 2D grid (x = Q8 block tiles of 8 warps, y = slot), one warp per
+ * 32-value block of the padded width. Scaling grid.x keeps wide dense FFNs (n_ff = 10240..32768)
+ * parallel across SMs while narrow MoE slots (n_ff = 512) run 1 block/warp with zero loop.
  * With glu_done set the first half of each slot row already holds the activation (the fused
  * gate+up matvec wrote it), so only the quantize applies. */
 template <bool ExactExp, bool RoundedQ8>
-__global__ void swiglu_q8_k(const float *gu, int n_ff, int64_t slot_stride, block_q8_1 *y,
-                            int glu_done) {
-  const float *g = gu + (int64_t)blockIdx.x * slot_stride;
+__global__ void swiglu_q8_k(const float *__restrict__ gu, int n_ff, int64_t slot_stride,
+                            block_q8_1 *__restrict__ y, int glu_done) {
   const int64_t padded =
       ((int64_t)n_ff + kMatrixRowPadding - 1) / kMatrixRowPadding * kMatrixRowPadding;
+  const int64_t nblocks = padded / kQk8_1;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t b = (int64_t)blockIdx.x * (kThreads / 32) + warp;
+  if (b >= nblocks) {
+    return;
+  }
+  const int64_t slot = blockIdx.y;
+  const float *g = gu + slot * slot_stride;
   // Slot s writes its own padded row of padded / 32 blocks: without the offset every slot wrote
   // the first row (the first 4050 run: slot 0 changed with slot 3, replays differed).
-  block_q8_1 *row = y + (int64_t)blockIdx.x * (padded / kQk8_1);
-  const int nwarps = (int)blockDim.x / 32;
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  for (int64_t b = warp; b < padded / kQk8_1; b += nwarps) {
-    const int i = (int)(b * kQk8_1) + lane;
-    const float xi = i < n_ff ? (glu_done ? g[i] : silu<ExactExp>(g[i]) * g[n_ff + i]) : 0.0f;
-    store_q8_1_block_mode<RoundedQ8>(&row[b], xi);
-  }
+  block_q8_1 *row = y + slot * nblocks;
+  const int i = (int)(b * kQk8_1) + lane;
+  const float xi = i < n_ff ? (glu_done ? g[i] : silu<ExactExp>(g[i]) * g[n_ff + i]) : 0.0f;
+  store_q8_1_block_mode<RoundedQ8>(&row[b], xi);
 }
 
 bool aligned(const void *p, size_t alignment) { return (uintptr_t)p % alignment == 0; }
@@ -98,17 +104,20 @@ extern "C" int inference_cuda_swiglu_q8_launch_mode(const inference_cuda_swiglu_
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const cudaStream_t s = (cudaStream_t)stream;
+        const int64_t nblocks = padded / kQk8_1;
+        const unsigned blocks_x = (unsigned)((nblocks + (kThreads / 32) - 1) / (kThreads / 32));
+        const dim3 grid(blocks_x, (unsigned)slots);
         if (exact_exp && rounded_q8) {
-            swiglu_q8_k<true, true><<<slots, kThreads, 0, s>>>(
+            swiglu_q8_k<true, true><<<grid, kThreads, 0, s>>>(
                 (const float *)args->gu, n_ff, stride, (block_q8_1 *)args->q8, args->glu_done);
         } else if (exact_exp) {
-            swiglu_q8_k<true, false><<<slots, kThreads, 0, s>>>(
+            swiglu_q8_k<true, false><<<grid, kThreads, 0, s>>>(
                 (const float *)args->gu, n_ff, stride, (block_q8_1 *)args->q8, args->glu_done);
         } else if (rounded_q8) {
-            swiglu_q8_k<false, true><<<slots, kThreads, 0, s>>>(
+            swiglu_q8_k<false, true><<<grid, kThreads, 0, s>>>(
                 (const float *)args->gu, n_ff, stride, (block_q8_1 *)args->q8, args->glu_done);
         } else {
-            swiglu_q8_k<false, false><<<slots, kThreads, 0, s>>>(
+            swiglu_q8_k<false, false><<<grid, kThreads, 0, s>>>(
                 (const float *)args->gu, n_ff, stride, (block_q8_1 *)args->q8, args->glu_done);
         }
         Failure failure;
