@@ -228,6 +228,17 @@ impl MetalQuantType {
         (name, mode.threadgroup_size())
     }
 
+    const fn expert_swiglu_kernel(self) -> &'static str {
+        match self {
+            Self::Q80 => "gguf_matvec_expert_swiglu_q8_0",
+            Self::Q40 => "gguf_matvec_expert_swiglu_q4_0",
+            Self::Q50 => "gguf_matvec_expert_swiglu_q5_0",
+            Self::Q4K => "gguf_matvec_expert_swiglu_q4_k",
+            Self::Q5K => "gguf_matvec_expert_swiglu_q5_k",
+            Self::Q6K => "gguf_matvec_expert_swiglu_q6_k",
+        }
+    }
+
     const fn grouped_expert_kernel(self) -> &'static str {
         match self {
             Self::Q80 => "gguf_gemm_expert_grouped_q8_0",
@@ -251,6 +262,22 @@ pub(crate) struct GgufMoeGroupCall<'b> {
     pub(crate) n_tokens: usize,
     pub(crate) top_k: usize,
     pub(crate) n_expert: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GgufExpertSwigluCall<'b> {
+    pub(crate) quant: MetalQuantType,
+    pub(crate) w_gate: DeviceRange<'b>,
+    pub(crate) w_up: DeviceRange<'b>,
+    pub(crate) ids: DeviceRange<'b>,
+    pub(crate) x: DeviceRange<'b>,
+    pub(crate) x_per_slot: bool,
+    pub(crate) act: DeviceRange<'b>,
+    pub(crate) act_slot_stride: usize,
+    pub(crate) k: usize,
+    pub(crate) rows: usize,
+    pub(crate) n_expert: usize,
+    pub(crate) n_used: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,6 +487,103 @@ impl Frame {
             &plan.params.bytes(),
             grid,
             [plan.tg_size, 1, 1],
+        )
+    }
+
+    /// Fused routed-expert `act = silu(w_gate * x) * (w_up * x)` for decode (`NR = 2`, 128 threads/TG).
+    pub(crate) fn gguf_matvec_expert_swiglu(
+        &mut self,
+        call: GgufExpertSwigluCall<'_>,
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        if call.rows == 0
+            || call.rows > GEMV_MAX_ROWS
+            || call.k == 0
+            || call.k > GEMV_MAX_COLS
+            || call.n_expert == 0
+            || call.n_used == 0
+            || call.n_used > call.n_expert
+            || call.act_slot_stride < call.rows
+            || call.act_slot_stride > GEMV_MAX_LD
+        {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal GGUF fused expert SwiGLU geometry: rows={}, k={}, n_expert={}, n_used={}, act_slot_stride={}",
+                call.rows, call.k, call.n_expert, call.n_used, call.act_slot_stride
+            )));
+        }
+        let Some(row_bytes) = call.quant.row_bytes(call.k) else {
+            return Err(EngError::BadRequest(format!(
+                "Metal {:?} fused expert SwiGLU requires k multiple of {}, got {}",
+                call.quant,
+                call.quant.block_size(),
+                call.k
+            )));
+        };
+        let w_need = call
+            .rows
+            .checked_mul(call.n_expert)
+            .and_then(|total| total.checked_mul(row_bytes))
+            .ok_or_else(|| {
+                EngError::BadRequest("Metal fused expert stack size overflows".to_owned())
+            })?;
+        let ids_need = call
+            .n_used
+            .checked_mul(VALUE_BYTES)
+            .ok_or_else(|| EngError::BadRequest("Metal fused expert ids overflow".to_owned()))?;
+        let x_rows = if call.x_per_slot { call.n_used } else { 1 };
+        let x_need = x_rows
+            .checked_mul(call.k)
+            .and_then(|v| v.checked_mul(VALUE_BYTES))
+            .ok_or_else(|| EngError::BadRequest("Metal fused expert x overflow".to_owned()))?;
+        let act_need = call
+            .act_slot_stride
+            .checked_mul(call.n_used - 1)
+            .and_then(|v| v.checked_add(call.rows))
+            .and_then(|v| v.checked_mul(VALUE_BYTES))
+            .ok_or_else(|| EngError::BadRequest("Metal fused expert act overflow".to_owned()))?;
+        require_range(shared, "w_gate", &call.w_gate, w_need, RANGE_ALIGN)?;
+        require_range(shared, "w_up", &call.w_up, w_need, RANGE_ALIGN)?;
+        require_range(shared, "ids", &call.ids, ids_need, RANGE_ALIGN)?;
+        require_range(shared, "x", &call.x, x_need, RANGE_ALIGN)?;
+        require_range(shared, "act", &call.act, act_need, RANGE_ALIGN)?;
+        if overlaps(&call.act, &call.w_gate)
+            || overlaps(&call.act, &call.w_up)
+            || overlaps(&call.act, &call.ids)
+            || overlaps(&call.act, &call.x)
+        {
+            return Err(EngError::BadRequest(
+                "the Metal fused expert SwiGLU output overlaps an input range".to_owned(),
+            ));
+        }
+        let params = GgufExpertParams {
+            rows: call.rows as u32,
+            cols: call.k as u32,
+            n_expert: call.n_expert as u32,
+            n_used: call.n_used as u32,
+            y_slot_stride: call.act_slot_stride as u32,
+            x_per_slot: u32::from(call.x_per_slot),
+            row_bytes: row_bytes as u32,
+            pad: 0,
+        };
+        let tg_size = 128usize;
+        let kernel = shared.kernel(call.quant.expert_swiglu_kernel(), SOURCE)?;
+        let grid: Grid = [
+            call.rows.div_ceil(ROWS_PER_THREADGROUP) * tg_size,
+            call.n_used,
+            1,
+        ];
+        self.encode_flagged(
+            &kernel,
+            &[
+                call.w_gate.binding(),
+                call.w_up.binding(),
+                call.ids.binding(),
+                call.x.binding(),
+                call.act.binding(),
+            ],
+            &params.bytes(),
+            grid,
+            [tg_size, 1, 1],
         )
     }
 

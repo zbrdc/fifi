@@ -147,6 +147,7 @@ use crate::kernels::metal::{
     GdnConvShape as MetalGdnConvShape, GdnDeltaCall as MetalGdnDeltaCall,
     GdnDeltaShape as MetalGdnDeltaShape, GdnDeltaWeights as MetalGdnDeltaWeights,
     GgufExpertMatvecCall as MetalGgufExpertMatvecCall,
+    GgufExpertSwigluCall as MetalGgufExpertSwigluCall,
     GgufGroupedExpertCall as MetalGgufGroupedExpertCall, GgufMatvecCall as MetalGgufMatvecCall,
     GgufMoeGroupCall as MetalGgufMoeGroupCall, MetalContext, MetalFrame, MetalWeight,
     MetalWeightEncoding, MetalWeights, RelativeAttentionCall as MetalRelativeAttentionCall,
@@ -443,6 +444,26 @@ pub(crate) trait Device: Copy + 'static {
         shared: Option<(Self::Range<'_>, Self::Range<'_>)>,
         out: Self::Range<'_>,
     ) -> Result<(), EngError>;
+
+    fn moe_fused_swiglu_serves(_io: &StepIo<'_, Self>, _gate: &str, _up: &str) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_expert_swiglu(
+        io: &StepIo<'_, Self>,
+        _gate: &Self::Weight,
+        _up: &Self::Weight,
+        _x: Self::Range<'_>,
+        _ids: Self::Range<'_>,
+        _act: Self::Range<'_>,
+        _step: moe::ExpertStep,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement fused expert gate+up+SwiGLU",
+            io.family
+        )))
+    }
 
     fn moe_grouped_serves(_io: &StepIo<'_, Self>, _name: &str) -> bool {
         false
@@ -3093,6 +3114,66 @@ impl Device for Metal {
                     })
             }
         }
+    }
+
+    fn moe_fused_swiglu_serves(io: &StepIo<'_, Metal>, gate: &str, up: &str) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED
+            .get_or_init(|| std::env::var("FIFI_METAL_FUSED_MOE_SWIGLU").as_deref() != Ok("0"));
+        if !enabled {
+            return false;
+        }
+        matches!(
+            (
+                io.native(gate).map(|w| w.encoding()),
+                io.native(up).map(|w| w.encoding()),
+            ),
+            (
+                Ok(MetalWeightEncoding::Quant(q_gate)),
+                Ok(MetalWeightEncoding::Quant(q_up)),
+            ) if q_gate == q_up
+        )
+    }
+
+    fn matvec_expert_swiglu(
+        io: &StepIo<'_, Metal>,
+        gate: &MetalWeight,
+        up: &MetalWeight,
+        x: MetalRange<'_>,
+        ids: MetalRange<'_>,
+        act: MetalRange<'_>,
+        step: moe::ExpertStep,
+    ) -> Result<(), EngError> {
+        let (MetalWeightEncoding::Quant(q_gate), MetalWeightEncoding::Quant(q_up)) =
+            (gate.encoding(), up.encoding())
+        else {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal fused expert SwiGLU requires quantized gate and up weights",
+                io.family
+            )));
+        };
+        if q_gate != q_up {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal fused expert SwiGLU requires matching quant types ({q_gate:?} vs {q_up:?})",
+                io.family
+            )));
+        }
+        io.stream
+            .borrow_mut()
+            .gguf_matvec_expert_swiglu(MetalGgufExpertSwigluCall {
+                quant: q_gate,
+                w_gate: io.weights.weight_range(gate)?,
+                w_up: io.weights.weight_range(up)?,
+                ids,
+                x,
+                x_per_slot: step.x_per_slot,
+                act,
+                act_slot_stride: step.y_slot_stride,
+                k: step.k,
+                rows: step.rows,
+                n_expert: step.n_expert,
+                n_used: step.n_used,
+            })
     }
 
     fn moe_grouped_serves(io: &StepIo<'_, Metal>, name: &str) -> bool {

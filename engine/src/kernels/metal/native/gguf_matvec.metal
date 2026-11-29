@@ -143,14 +143,26 @@ struct DotQ80 {
                                 thread bool &bad) {
     const uint b_base = col_base / 32u;
     const uint n_sub = col_rem / 32u;
-    for (uint sb = 0u; sb < n_sub; ++sb) {
+    const uint blk_in_step = lane >> 3u;
+    const uint q_off = (lane & 7u) * 4u;
+    for (uint sb = blk_in_step; sb < n_sub; sb += 4u) {
       device const uchar *blk = wrow + size_t(b_base + sb) * 34u;
-      const float d = rd_half(blk);
+      const float d = float(*(device const half *)blk);
       bad |= !isfinite(d);
-      const float dq = d * float(as_type<char>(blk[2u + lane]));
-      const uint x_col = sb * 32u + lane;
+      const ushort2 q16 = ushort2(*(device const packed_ushort2 *)(blk + 2u + q_off));
+      const char4 q4 = as_type<char4>(q16);
+      const float q0 = float(q4.x);
+      const float q1 = float(q4.y);
+      const float q2 = float(q4.z);
+      const float q3 = float(q4.w);
+      const uint x_col = sb * 32u + q_off;
       for (uint t = 0u; t < BM; ++t) {
-        acc[t] = fma(dq, x_tile[t * kTileCols + x_col], acc[t]);
+        threadgroup const float *xp = x_tile + t * kTileCols + x_col;
+        float s = q3 * xp[3];
+        s = fma(q2, xp[2], s);
+        s = fma(q1, xp[1], s);
+        s = fma(q0, xp[0], s);
+        acc[t] = fma(d, s, acc[t]);
       }
     }
   }
@@ -208,17 +220,27 @@ struct DotQ40 {
                                 thread bool &bad) {
     const uint b_base = col_base / 32u;
     const uint n_sub = col_rem / 32u;
-    const uint byte_idx = lane & 15u;
-    const uint shift = 4u * (lane >> 4u);
-    for (uint sb = 0u; sb < n_sub; ++sb) {
+    const uint blk_in_step = lane >> 3u;
+    const uint k = lane & 7u;
+    for (uint sb = blk_in_step; sb < n_sub; sb += 4u) {
       device const uchar *blk = wrow + size_t(b_base + sb) * 18u;
-      const float d = rd_half(blk);
+      const float d = float(*(device const half *)blk);
       bad |= !isfinite(d);
-      const uint nib = (uint(blk[2u + byte_idx]) >> shift) & 0x0Fu;
-      const float w = float(int(nib) - 8) * d;
-      const uint x_col = sb * 32u + lane;
+      const uint q16 = uint(*(device const ushort *)(blk + 2u + 2u * k));
+      const uint b0 = q16 & 0xFFu;
+      const uint b1 = q16 >> 8u;
+      const float w0 = float(int(b0 & 0x0Fu) - 8);
+      const float w1 = float(int(b1 & 0x0Fu) - 8);
+      const float w2 = float(int(b0 >> 4u) - 8);
+      const float w3 = float(int(b1 >> 4u) - 8);
+      const uint x_base = sb * 32u + 2u * k;
       for (uint t = 0u; t < BM; ++t) {
-        acc[t] = fma(w, x_tile[t * kTileCols + x_col], acc[t]);
+        threadgroup const float *xb = x_tile + t * kTileCols + x_base;
+        float s = w0 * xb[0];
+        s = fma(w1, xb[1], s);
+        s = fma(w2, xb[16], s);
+        s = fma(w3, xb[17], s);
+        acc[t] = fma(d, s, acc[t]);
       }
     }
   }
@@ -286,19 +308,31 @@ struct DotQ50 {
                                 thread bool &bad) {
     const uint b_base = col_base / 32u;
     const uint n_sub = col_rem / 32u;
-    const uint byte_idx = lane & 15u;
-    const uint shift = 4u * (lane >> 4u);
-    for (uint sb = 0u; sb < n_sub; ++sb) {
+    const uint blk_in_step = lane >> 3u;
+    const uint k = lane & 7u;
+    const uint lo_bit = 2u * k;
+    const uint hi_bit = 16u + 2u * k;
+    for (uint sb = blk_in_step; sb < n_sub; sb += 4u) {
       device const uchar *blk = wrow + size_t(b_base + sb) * 22u;
-      const float d = rd_half(blk);
+      const float d = float(*(device const half *)blk);
       bad |= !isfinite(d);
-      const uint qh = rd_u32(blk + 2u);
-      const uint hi = ((qh >> lane) & 1u) << 4u;
-      const uint lo = (uint(blk[6u + byte_idx]) >> shift) & 0x0Fu;
-      const float w = float(int(lo | hi) - 16) * d;
-      const uint x_col = sb * 32u + lane;
+      const ushort2 qh16 = ushort2(*(device const packed_ushort2 *)(blk + 2u));
+      const uint qh = uint(qh16.x) | (uint(qh16.y) << 16u);
+      const uint q16 = uint(*(device const ushort *)(blk + 6u + 2u * k));
+      const uint b0 = q16 & 0xFFu;
+      const uint b1 = q16 >> 8u;
+      const float w0 = float(int((b0 & 0x0Fu) | (((qh >> lo_bit) & 1u) << 4u)) - 16);
+      const float w1 = float(int((b1 & 0x0Fu) | (((qh >> (lo_bit + 1u)) & 1u) << 4u)) - 16);
+      const float w2 = float(int((b0 >> 4u) | (((qh >> hi_bit) & 1u) << 4u)) - 16);
+      const float w3 = float(int((b1 >> 4u) | (((qh >> (hi_bit + 1u)) & 1u) << 4u)) - 16);
+      const uint x_base = sb * 32u + lo_bit;
       for (uint t = 0u; t < BM; ++t) {
-        acc[t] = fma(w, x_tile[t * kTileCols + x_col], acc[t]);
+        threadgroup const float *xb = x_tile + t * kTileCols + x_base;
+        float s = w0 * xb[0];
+        s = fma(w1, xb[1], s);
+        s = fma(w2, xb[16], s);
+        s = fma(w3, xb[17], s);
+        acc[t] = fma(d, s, acc[t]);
       }
     }
   }
@@ -889,6 +923,67 @@ static void gguf_expert_vec_body(device const uchar *w_stack, device const int *
   }
 }
 
+static inline float gguf_silu(float gate) {
+  return precise::divide(gate, 1.0f + precise::exp(-gate));
+}
+
+// Fused routed-expert gate + up + SwiGLU for single-token decode: reads each x vector once across
+// NR gate rows and NR up rows (2*NR total rows per simdgroup), applies exact SwiGLU in registers,
+// and writes directly to `act`, eliminating two dispatches and all gate_up intermediate traffic.
+template <typename Dot, uint NR>
+static void gguf_expert_swiglu_body(device const uchar *w_gate, device const uchar *w_up,
+                                    device const int *ids, device const float *x,
+                                    device float *act, device atomic_uint *nonfinite,
+                                    constant GgufExpertParams &p, uint lane, uint group,
+                                    uint2 gid) {
+  const uint row0 = gid.x * kGroups + group * NR;
+  const uint slot = gid.y;
+  if (row0 >= p.rows || slot >= p.n_used) return;
+  const uint n_valid = min(NR, p.rows - row0);
+  const int id = ids[slot];
+  if (id < 0 || uint(id) >= p.n_expert) {
+    if (lane == 0u) {
+      for (uint r = 0u; r < n_valid; ++r) {
+        act[size_t(slot) * size_t(p.y_slot_stride) + size_t(row0 + r)] =
+            as_type<float>(kQuietNaNBits);
+      }
+    }
+    return;
+  }
+  const size_t expert_base = size_t(uint(id)) * size_t(p.rows);
+  device const uchar *wrows[2u * NR];
+  float acc[2u * NR];
+  bool bad[2u * NR];
+  for (uint r = 0u; r < NR; ++r) {
+    const size_t row_off = (expert_base + size_t(row0 + min(r, n_valid - 1u))) * size_t(p.row_bytes);
+    wrows[r] = w_gate + row_off;
+    wrows[NR + r] = w_up + row_off;
+    acc[r] = 0.0f;
+    acc[NR + r] = 0.0f;
+    bad[r] = false;
+    bad[NR + r] = false;
+  }
+  device const float *xrow = (p.x_per_slot != 0u) ? (x + size_t(slot) * size_t(p.cols)) : x;
+  Dot::template dot_vec<2u * NR>(wrows, xrow, p.cols, lane, acc, bad);
+  for (uint r = 0u; r < NR; ++r) {
+    if (r >= n_valid) break;
+    const bool row_bad = simd_any(bad[r] || bad[NR + r]);
+    float g = acc[r];
+    float u = acc[NR + r];
+    for (uint mask = kLanes / 2u; mask > 0u; mask >>= 1u) {
+      g += simd_shuffle_xor(g, ushort(mask));
+      u += simd_shuffle_xor(u, ushort(mask));
+    }
+    if (lane == 0u) {
+      if (row_bad) {
+        atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+      } else {
+        act[size_t(slot) * size_t(p.y_slot_stride) + size_t(row0 + r)] = gguf_silu(g) * u;
+      }
+    }
+  }
+}
+
 // Groups `n_tokens * top_k` routed-expert assignments by expert id on the device (single thread,
 // < 5 us for typical prefill chunks) into CSR ranges `expert_bounds[0..n_expert+1]`, source token
 // indices `ids_src[slot]`, and destination slot indices `ids_dst[slot]`. Out-of-range expert ids
@@ -1098,6 +1193,14 @@ static void gguf_expert_grouped_body(device const uchar *w_stack,
       uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]],      \
       uint2 gid [[threadgroup_position_in_grid]]) {                                                \
     gguf_expert_vec_body<DOT, 4u>(w_stack, ids, x, y, nonfinite, p, lane, group, gid);             \
+  }                                                                                                \
+  kernel void gguf_matvec_expert_swiglu_##NAME(                                                    \
+      device const uchar *w_gate [[buffer(0)]], device const uchar *w_up [[buffer(1)]],            \
+      device const int *ids [[buffer(2)]], device const float *x [[buffer(3)]],                    \
+      device float *act [[buffer(4)]], device atomic_uint *nonfinite [[buffer(5)]],                \
+      constant GgufExpertParams &p [[buffer(6)]], uint lane [[thread_index_in_simdgroup]],         \
+      uint group [[simdgroup_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) { \
+    gguf_expert_swiglu_body<DOT, 2u>(w_gate, w_up, ids, x, act, nonfinite, p, lane, group, gid);   \
   }                                                                                                \
   kernel void gguf_gemm_expert_grouped_##NAME(                                                     \
       device const uchar *w_stack [[buffer(0)]], device const uint *expert_bounds [[buffer(1)]],   \

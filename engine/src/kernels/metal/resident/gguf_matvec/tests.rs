@@ -1,9 +1,9 @@
 use half::f16;
 
-use super::super::super::{DeviceBuffer, MetalContext};
+use super::super::super::{DeviceBuffer, MetalContext, SwigluRowsCall, SwigluRowsShape};
 use super::{
-    DenseGemvShape, GgufExpertMatvecCall, GgufGroupedExpertCall, GgufMatvecCall, GgufMoeGroupCall,
-    MatvecDecodeMode, MetalQuantType,
+    DenseGemvShape, GgufExpertMatvecCall, GgufExpertSwigluCall, GgufGroupedExpertCall,
+    GgufMatvecCall, GgufMoeGroupCall, MatvecDecodeMode, MetalQuantType,
 };
 use crate::EngError;
 use crate::weights::dequantize;
@@ -276,7 +276,7 @@ fn gguf_gemm_tiled_matches_single_row_matvec_bit_for_bit_for_all_six_formats() {
                             x: x_buf.range(t * ld_x * 4, cols * 4).unwrap(),
                             y: y_single.range(0, rows * 4).unwrap(),
                         },
-                        MatvecDecodeMode::Scalar,
+                        MatvecDecodeMode::Vec4,
                     )
                     .expect("single-row gguf_matvec");
                 ref_frame.drain().expect("drain single-row gguf_matvec");
@@ -411,7 +411,7 @@ fn gguf_grouped_expert_gemm_matches_per_token_matvec_bit_for_bit_for_all_six_for
                             n_expert,
                             n_used: top_k,
                         },
-                        MatvecDecodeMode::Scalar,
+                        MatvecDecodeMode::Vec4,
                     )
                     .expect("ref per-token expert");
                 ref_frame.drain().expect("drain ref per-token expert");
@@ -692,7 +692,139 @@ fn gguf_matvec_decode_ab_bandwidth() {
             let gpu_ns = frame.drain().unwrap();
             let us = (gpu_ns as f64 / iters as f64) / 1e3;
             let gbps = (bytes_moved / (us * 1e-6)) / 1e9;
-            println!("MATVEC_AB case={label} mode={mname:6s} gpu_us={us:8.1} eff_gbps={gbps:6.1}");
+            println!("MATVEC_AB case={label} mode={mname:6} gpu_us={us:8.1} eff_gbps={gbps:6.1}");
+        }
+    }
+}
+
+#[test]
+fn all_six_formats_fused_expert_swiglu_matches_separate_gate_up_swiglu() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let n_expert = 5usize;
+    let n_used = 4usize;
+    // 12 is a multiple of 4 (required by swiglu_rows) and not a multiple of 8 (exercises tail).
+    let rows = 12usize;
+    let ids_buf = upload_i32s(&ctx, &[2, 0, 99, 4]);
+
+    for (idx, &quant) in ALL_FORMATS.iter().enumerate() {
+        let k = if quant.block_size() == 32 { 160 } else { 512 };
+        let w_gate = ctx
+            .upload(&make_blocks(
+                quant,
+                n_expert * rows,
+                k,
+                3101 + idx as u64 * 29,
+            ))
+            .unwrap();
+        let w_up = ctx
+            .upload(&make_blocks(
+                quant,
+                n_expert * rows,
+                k,
+                6203 + idx as u64 * 37,
+            ))
+            .unwrap();
+        let x: Vec<f32> = (0..k)
+            .map(|i| (((i * 17 + 11) % 31) as f32 - 15.0) * 0.04)
+            .collect();
+        let x_buf = upload_f32s(&ctx, &x);
+
+        // Reference: separate gate + up (Vec2, matching NR=2 dot_vec) + swiglu_rows.
+        let gu_stride = 2 * rows;
+        let gu_buf = upload_f32s(&ctx, &vec![0.0f32; n_used * gu_stride]);
+        let act_ref = upload_f32s(&ctx, &vec![-33.0f32; n_used * rows]);
+        let mut f_ref = ctx.frame();
+        let gu_span = ((n_used - 1) * gu_stride + rows) * 4;
+        f_ref
+            .gguf_matvec_expert_mode(
+                GgufExpertMatvecCall {
+                    quant,
+                    w_stack: w_gate.range(0, w_gate.bytes()).unwrap(),
+                    ids: ids_buf.range(0, n_used * 4).unwrap(),
+                    x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                    x_per_slot: false,
+                    y: gu_buf.range(0, gu_span).unwrap(),
+                    y_slot_stride: gu_stride,
+                    k,
+                    rows,
+                    n_expert,
+                    n_used,
+                },
+                MatvecDecodeMode::Vec2,
+            )
+            .expect("ref gate");
+        f_ref
+            .gguf_matvec_expert_mode(
+                GgufExpertMatvecCall {
+                    quant,
+                    w_stack: w_up.range(0, w_up.bytes()).unwrap(),
+                    ids: ids_buf.range(0, n_used * 4).unwrap(),
+                    x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                    x_per_slot: false,
+                    y: gu_buf.range(rows * 4, gu_span).unwrap(),
+                    y_slot_stride: gu_stride,
+                    k,
+                    rows,
+                    n_expert,
+                    n_used,
+                },
+                MatvecDecodeMode::Vec2,
+            )
+            .expect("ref up");
+        f_ref
+            .swiglu_rows(SwigluRowsCall {
+                shape: SwigluRowsShape {
+                    rows: n_used,
+                    n_ff: rows,
+                    up_off: rows,
+                    ld_in: gu_stride,
+                    ld_out: rows,
+                },
+                gu: gu_buf.range(0, gu_buf.bytes()).unwrap(),
+                act: act_ref.range(0, act_ref.bytes()).unwrap(),
+            })
+            .expect("ref swiglu");
+        f_ref.drain().expect("drain ref");
+        let want = read_f32s(&act_ref, n_used * rows);
+
+        // Fused single-dispatch gate + up + SwiGLU.
+        let act_fused = upload_f32s(&ctx, &vec![-33.0f32; n_used * rows]);
+        let mut f_fused = ctx.frame();
+        f_fused
+            .gguf_matvec_expert_swiglu(GgufExpertSwigluCall {
+                quant,
+                w_gate: w_gate.range(0, w_gate.bytes()).unwrap(),
+                w_up: w_up.range(0, w_up.bytes()).unwrap(),
+                ids: ids_buf.range(0, n_used * 4).unwrap(),
+                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                x_per_slot: false,
+                act: act_fused.range(0, act_fused.bytes()).unwrap(),
+                act_slot_stride: rows,
+                k,
+                rows,
+                n_expert,
+                n_used,
+            })
+            .expect("fused expert swiglu");
+        f_fused.drain().expect("drain fused");
+        let got = read_f32s(&act_fused, n_used * rows);
+
+        for slot in 0..n_used {
+            for r in 0..rows {
+                let g = got[slot * rows + r];
+                let w = want[slot * rows + r];
+                if slot == 2 {
+                    assert_eq!(g.to_bits(), 0x7fc0_0000, "{quant:?} bad id must write qNaN");
+                } else {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "fused expert swiglu {quant:?} slot={slot} r={r}: got={g} ({:#x}) vs ref={w} ({:#x})",
+                        g.to_bits(),
+                        w.to_bits()
+                    );
+                }
+            }
         }
     }
 }

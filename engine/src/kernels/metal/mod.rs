@@ -61,7 +61,8 @@ pub(crate) use resident::gdn_delta::{
     GDN_EPS, GDN_HEAD_DIM, GdnDeltaCall, GdnDeltaShape, GdnDeltaWeights,
 };
 pub(crate) use resident::gguf_matvec::{
-    GgufExpertMatvecCall, GgufGroupedExpertCall, GgufMatvecCall, GgufMoeGroupCall, MetalQuantType,
+    GgufExpertMatvecCall, GgufExpertSwigluCall, GgufGroupedExpertCall, GgufMatvecCall,
+    GgufMoeGroupCall, MetalQuantType,
 };
 pub(crate) use resident::matvec_expert::ExpertMatvecCall;
 pub(crate) use resident::moe_combine::{

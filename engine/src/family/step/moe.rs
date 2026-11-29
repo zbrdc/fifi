@@ -349,74 +349,104 @@ pub(crate) fn forward_on<D: Device>(
         None
     };
     let expert_f32 = io.exact || D::EXPERT_READS_F32;
-    if let Some(ids) = ids.as_ref().filter(|_| gate_up) {
-        D::moe_grouped_gate_up(
-            io,
-            [gate.as_str(), up.as_str()],
-            d,
-            ids,
-            D::buffer_range(x_f32, 0, n * hidden * 4)?,
-            sc,
-            n,
-        )?;
-    } else {
-        let gu_span = ((used - 1) * stride + inner) * 4;
-        let x_stride = q8(hidden, 1);
+    let fused_swiglu = !gate_up
+        && !io.exact
+        && expert_f32
+        && matches!(join, ffn::Join::Swiglu)
+        && D::moe_fused_swiglu_serves(io, gate, up);
+    if fused_swiglu {
+        let act_row = used * inner * 4;
         for t in 0..n {
             let slot_ids = D::buffer_range(&sc.ids, t * used * 4, used * 4)?;
-            let row = if expert_f32 {
-                ExpertInput::F32(D::buffer_range(x_f32, t * hidden * 4, hidden * 4)?)
-            } else {
-                ExpertInput::Q8(D::buffer_range(x.q8, t * x_stride, x_stride)?)
-            };
-            for (name, offset) in [(gate, 0), (up, inner * 4)] {
-                let y = D::buffer_range(&sc.gate_up, t * gu_row + offset, gu_span)?;
-                D::matvec_expert(
-                    io,
-                    io.native(name)?,
-                    row,
-                    slot_ids,
-                    y,
-                    ExpertStep {
-                        x_per_slot: false,
-                        y_slot_stride: stride,
-                        rows: inner,
-                        k: hidden,
-                        n_expert: d.experts,
-                        n_used: used,
-                    },
-                )?;
+            let x_row = D::buffer_range(x_f32, t * hidden * 4, hidden * 4)?;
+            let act_out = D::buffer_range(&sc.act, t * act_row, act_row)?;
+            D::matvec_expert_swiglu(
+                io,
+                io.native(gate)?,
+                io.native(up)?,
+                x_row,
+                slot_ids,
+                act_out,
+                ExpertStep {
+                    x_per_slot: false,
+                    y_slot_stride: inner,
+                    rows: inner,
+                    k: hidden,
+                    n_expert: d.experts,
+                    n_used: used,
+                },
+            )?;
+        }
+    } else {
+        if let Some(ids) = ids.as_ref().filter(|_| gate_up) {
+            D::moe_grouped_gate_up(
+                io,
+                [gate.as_str(), up.as_str()],
+                d,
+                ids,
+                D::buffer_range(x_f32, 0, n * hidden * 4)?,
+                sc,
+                n,
+            )?;
+        } else {
+            let gu_span = ((used - 1) * stride + inner) * 4;
+            let x_stride = q8(hidden, 1);
+            for t in 0..n {
+                let slot_ids = D::buffer_range(&sc.ids, t * used * 4, used * 4)?;
+                let row = if expert_f32 {
+                    ExpertInput::F32(D::buffer_range(x_f32, t * hidden * 4, hidden * 4)?)
+                } else {
+                    ExpertInput::Q8(D::buffer_range(x.q8, t * x_stride, x_stride)?)
+                };
+                for (name, offset) in [(gate, 0), (up, inner * 4)] {
+                    let y = D::buffer_range(&sc.gate_up, t * gu_row + offset, gu_span)?;
+                    D::matvec_expert(
+                        io,
+                        io.native(name)?,
+                        row,
+                        slot_ids,
+                        y,
+                        ExpertStep {
+                            x_per_slot: false,
+                            y_slot_stride: stride,
+                            rows: inner,
+                            k: hidden,
+                            n_expert: d.experts,
+                            n_used: used,
+                        },
+                    )?;
+                }
             }
         }
+        let gu = D::buffer_range(&sc.gate_up, 0, n * gu_row)?;
+        let scratch = ffn::Scratch {
+            gate: Out {
+                dst: gu,
+                ld: stride,
+                col_off: 0,
+            },
+            up: Out {
+                dst: gu,
+                ld: stride,
+                col_off: inner,
+            },
+            // A swiglu writes its f32 rows first; the grouped down product, the exact route and
+            // f32-input backends read them too.
+            act: if down_grouped || expert_f32 || matches!(join, ffn::Join::Swiglu) {
+                Rows::both(&sc.act_q8, &sc.act)
+            } else {
+                Rows::q8(&sc.act_q8)
+            },
+        };
+        // Only the per-token q8_1 route needs quantized expert activations.
+        ffn::joined(
+            io,
+            join,
+            (n * used, inner),
+            scratch,
+            !down_grouped && !expert_f32,
+        )?;
     }
-    let gu = D::buffer_range(&sc.gate_up, 0, n * gu_row)?;
-    let scratch = ffn::Scratch {
-        gate: Out {
-            dst: gu,
-            ld: stride,
-            col_off: 0,
-        },
-        up: Out {
-            dst: gu,
-            ld: stride,
-            col_off: inner,
-        },
-        // A swiglu writes its f32 rows first; the grouped down product, the exact route and
-        // f32-input backends read them too.
-        act: if down_grouped || expert_f32 || matches!(join, ffn::Join::Swiglu) {
-            Rows::both(&sc.act_q8, &sc.act)
-        } else {
-            Rows::q8(&sc.act_q8)
-        },
-    };
-    // Only the per-token q8_1 route needs quantized expert activations.
-    ffn::joined(
-        io,
-        join,
-        (n * used, inner),
-        scratch,
-        !down_grouped && !expert_f32,
-    )?;
     let e_stride = q8(inner, 1);
     if let Some(ids) = ids.as_ref().filter(|_| down_grouped) {
         D::moe_grouped_down(io, down, d, ids, sc, n)?;
