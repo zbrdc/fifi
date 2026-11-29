@@ -634,6 +634,25 @@ impl YarnPolicy {
             mscale: self.mscale,
         }
     }
+
+    /// Validates that `rotary_dim` fits within a head of width `head_dim` and that narrowed `f32`
+    /// rotary parameters remain finite and in range for device table construction.
+    pub(crate) fn checked_for_head_dim(&self, head_dim: usize, arch: &str) -> Result<(), EngError> {
+        if head_dim == 0 || self.rotary_dim > head_dim {
+            return Err(EngError::Checkpoint(format!(
+                "{arch}: rope.dimension_count ({}) exceeds head_dim ({head_dim})",
+                self.rotary_dim
+            )));
+        }
+        let freq_base = self.freq_base as f32;
+        let factor = self.factor as f32;
+        if !freq_base.is_finite() || freq_base <= 1.0 || !factor.is_finite() || factor < 1.0 {
+            return Err(EngError::Checkpoint(format!(
+                "{arch}: rotary parameters are out of f32 range"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Exact YaRN correction dimension index for `num_rotations` cycles over `max_pos` positions:
@@ -1175,5 +1194,126 @@ mod tests {
             err.describe()
                 .contains("qwen.rope.scaling.original_context_length")
         );
+    }
+
+    #[test]
+    fn checked_for_head_dim_enforces_head_width_and_f32_range() {
+        let policy = YarnPolicy::unscaled("qwen35moe", 64, 1_000_000.0, 32_768).expect("unscaled");
+        policy
+            .checked_for_head_dim(64, "qwen35moe")
+            .expect("exact head dim fits");
+        policy
+            .checked_for_head_dim(128, "qwen35moe")
+            .expect("partial rotary fits wider head");
+
+        let too_wide = policy
+            .checked_for_head_dim(32, "qwen35moe")
+            .expect_err("rotary_dim > head_dim must fail");
+        assert!(matches!(too_wide, EngError::Checkpoint(_)), "{too_wide:?}");
+        assert!(too_wide.describe().contains("qwen35moe"));
+
+        let zero_head = policy
+            .checked_for_head_dim(0, "qwen35moe")
+            .expect_err("zero head dim must fail");
+        assert!(matches!(zero_head, EngError::Checkpoint(_)));
+
+        let huge_base = YarnPolicy::unscaled("qwen35moe", 64, 1e300, 32_768).expect("huge f64");
+        let overflow = huge_base
+            .checked_for_head_dim(64, "qwen35moe")
+            .expect_err("f32 overflow must fail");
+        assert!(matches!(overflow, EngError::Checkpoint(_)));
+    }
+
+    #[cfg(feature = "native-cuda")]
+    fn kv_str_array(key: &str, items: &[&str]) -> Kv {
+        let mut bytes = sized(key);
+        bytes.extend_from_slice(&9u32.to_le_bytes()); // GGUF_TYPE_ARRAY
+        bytes.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+        bytes.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for item in items {
+            bytes.extend_from_slice(&sized(item));
+        }
+        Kv { bytes }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    fn qwen35moe_base_kvs() -> Vec<Kv> {
+        vec![
+            kv_str("general.architecture", "qwen35moe"),
+            kv_u32("qwen35moe.ssm.time_step_rank", 8),
+            kv_u32("qwen35moe.ssm.inner_size", 64),
+            kv_u32("qwen35moe.expert_feed_forward_length", 128),
+            kv_u32("qwen35moe.expert_shared_feed_forward_length", 128),
+            kv_u32("qwen35moe.attention.key_length", 64),
+            kv_u32("qwen35moe.attention.value_length", 64),
+            kv_str_array("tokenizer.ggml.tokens", &["a", "b", "c", "d"]),
+            kv_u32("qwen35moe.context_length", 32_768),
+            kv_u32("qwen35moe.embedding_length", 256),
+            kv_u32("qwen35moe.attention.head_count", 4),
+            kv_u32("qwen35moe.attention.head_count_kv", 2),
+            kv_u32("qwen35moe.ssm.group_count", 2),
+            kv_u32("qwen35moe.ssm.state_size", 16),
+            kv_u32("qwen35moe.ssm.conv_kernel", 4),
+            kv_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6),
+            kv_u32("qwen35moe.block_count", 8),
+            kv_u32("qwen35moe.full_attention_interval", 4),
+            kv_u32("qwen35moe.expert_count", 8),
+            kv_u32("qwen35moe.expert_used_count", 2),
+            kv_u32("qwen35moe.rope.dimension_count", 64),
+            kv_f32("qwen35moe.rope.freq_base", 1_000_000.0),
+        ]
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn qwen_routed_experts_accepts_unscaled_and_yarn_and_rejects_unsupported_rope() {
+        use crate::family::qwen::recipe::routed_experts;
+
+        // 1. Unscaled qwen35moe header produces identical RopePlan defaults.
+        let unscaled = build_header(&qwen35moe_base_kvs(), &[]);
+        let model = routed_experts(&unscaled).expect("unscaled qwen35moe loads");
+        assert_eq!(model.rope.dims, 64);
+        assert_eq!(model.rope.sections, [32, 0, 0, 0]);
+        assert_eq!(model.rope.freq_base, 1_000_000.0);
+        assert_eq!(model.rope.factor, 1.0);
+        assert_eq!(model.rope.original_context, 32_768);
+
+        // 2. YaRN-scaled qwen35moe header propagates exact factor and original_context.
+        let mut yarn_kvs = qwen35moe_base_kvs();
+        yarn_kvs.push(kv_str("qwen35moe.rope.scaling.type", "yarn"));
+        yarn_kvs.push(kv_f32("qwen35moe.rope.scaling.factor", 4.0));
+        yarn_kvs.push(kv_u32(
+            "qwen35moe.rope.scaling.original_context_length",
+            8_192,
+        ));
+        let yarn_header = build_header(&yarn_kvs, &[]);
+        let yarn_model = routed_experts(&yarn_header).expect("yarn qwen35moe loads");
+        assert_eq!(yarn_model.rope.dims, 64);
+        assert_eq!(yarn_model.rope.sections, [32, 0, 0, 0]);
+        assert_eq!(yarn_model.rope.freq_base, 1_000_000.0);
+        assert_eq!(yarn_model.rope.factor, 4.0);
+        assert_eq!(yarn_model.rope.original_context, 8_192);
+
+        // 3. Unsupported scaling type "linear" fails loud with EngError::Checkpoint.
+        let mut linear_kvs = qwen35moe_base_kvs();
+        linear_kvs.push(kv_str("qwen35moe.rope.scaling.type", "linear"));
+        linear_kvs.push(kv_f32("qwen35moe.rope.scaling.factor", 2.0));
+        let linear_header = build_header(&linear_kvs, &[]);
+        let err = routed_experts(&linear_header)
+            .err()
+            .expect("linear scaling must fail");
+        assert!(matches!(err, EngError::Checkpoint(_)), "{err:?}");
+        assert!(err.describe().contains("linear"));
+
+        // 4. Unexpected rope_freqs.weight tensor fails loud with EngError::Checkpoint.
+        let freqs_header = build_header(
+            &qwen35moe_base_kvs(),
+            &[("rope_freqs.weight", GgufType::F32, &[32])],
+        );
+        let err = routed_experts(&freqs_header)
+            .err()
+            .expect("rope_freqs.weight must fail");
+        assert!(matches!(err, EngError::Checkpoint(_)), "{err:?}");
+        assert!(err.describe().contains("rope_freqs.weight"));
     }
 }

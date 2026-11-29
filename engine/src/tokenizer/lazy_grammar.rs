@@ -186,6 +186,28 @@ pub trait ConstraintMatcher: Send {
     fn reset(&mut self);
 }
 
+impl ConstraintMatcher for Box<dyn ConstraintMatcher> {
+    fn fill_bitmask(&mut self, mask: &mut LogitBitmask) -> Result<(), ConstraintError> {
+        (**self).fill_bitmask(mask)
+    }
+
+    fn accept_token(&mut self, token_id: u32) -> Result<bool, ConstraintError> {
+        (**self).accept_token(token_id)
+    }
+
+    fn checkpoint(&mut self) -> Result<(), ConstraintError> {
+        (**self).checkpoint()
+    }
+
+    fn rollback(&mut self, depth: usize) -> Result<(), ConstraintError> {
+        (**self).rollback(depth)
+    }
+
+    fn reset(&mut self) {
+        (**self).reset();
+    }
+}
+
 /// Configuration for [`LazyGrammarController`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LazyGrammarConfig {
@@ -267,7 +289,7 @@ fn build_kmp_lps(pattern: &[u32]) -> Vec<usize> {
 }
 
 /// Per-request lazy trigger/bound grammar controller.
-pub struct LazyGrammarController<M: ConstraintMatcher> {
+pub struct LazyGrammarController<M: ConstraintMatcher = Box<dyn ConstraintMatcher>> {
     vocab: usize,
     eos_token_id: u32,
     trigger_tokens: Vec<u32>,
@@ -307,9 +329,36 @@ impl<M: ConstraintMatcher> LazyGrammarController<M> {
         }
     }
 
+    /// Type-erases the underlying matcher so the controller can be stored without a concrete
+    /// matcher type parameter.
+    pub fn into_boxed(self) -> LazyGrammarController<Box<dyn ConstraintMatcher>>
+    where
+        M: 'static,
+    {
+        LazyGrammarController {
+            vocab: self.vocab,
+            eos_token_id: self.eos_token_id,
+            trigger_tokens: self.trigger_tokens,
+            lps: self.lps,
+            bound_token_id: self.bound_token_id,
+            reenter_after_span: self.reenter_after_span,
+            max_checkpoints: self.max_checkpoints,
+            phase: self.phase,
+            kmp_state: self.kmp_state,
+            checkpoints: self.checkpoints,
+            matcher: Box::new(self.matcher),
+        }
+    }
+
     /// Current controller phase.
     pub fn phase(&self) -> &GrammarPhase {
         &self.phase
+    }
+
+    /// Whether the next decode step requires logit masking (i.e. not in
+    /// [`GrammarPhase::Unconstrained`]).
+    pub fn is_constraining(&self) -> bool {
+        !matches!(self.phase, GrammarPhase::Unconstrained)
     }
 
     /// Current KMP prefix-match length (0 while outside or at start of trigger matching).
@@ -603,7 +652,6 @@ impl ConstraintMatcher for AllowedTokenSet {
 
     fn reset(&mut self) {
         self.accepted = 0;
-        self.checkpoints.clear();
     }
 }
 
@@ -756,7 +804,6 @@ impl ConstraintMatcher for JsonEnvelopeMatcher {
 
     fn reset(&mut self) {
         self.state = JsonEnvelopeState::default();
-        self.checkpoints.clear();
     }
 }
 

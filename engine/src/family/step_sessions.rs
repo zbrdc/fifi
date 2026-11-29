@@ -12,10 +12,12 @@
 //!   [`GraphCacheKey`] invalidation)
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::EngError;
 use crate::family::mem::elastic_arena::{ElasticArena, GraphCacheKey, LendReport, ReclaimReport};
+use crate::family::sampler::Sampler;
 use crate::family::step::layout::{CheckpointPlan, StepStateLayout};
 use crate::sched::admission::{
     AdmissionConfig, AdmissionCounters, AdmissionPolicy, AdmissionSnapshot, AdmitVerdict,
@@ -194,7 +196,7 @@ pub(crate) struct StepSessionPool {
     layout: StepStateLayout,
     checkpoint_plan: CheckpointPlan,
     admission: AdmissionPolicy,
-    counters: AdmissionCounters,
+    counters: Arc<AdmissionCounters>,
     block_size: usize,
     max_seqs: usize,
     allow_preempt: bool,
@@ -261,7 +263,7 @@ impl StepSessionPool {
             layout,
             checkpoint_plan,
             admission,
-            counters: AdmissionCounters::default(),
+            counters: Arc::new(AdmissionCounters::default()),
             block_size,
             max_seqs,
             allow_preempt: true,
@@ -271,6 +273,18 @@ impl StepSessionPool {
             elastic_arena,
             sessions: BTreeMap::new(),
         })
+    }
+
+    /// Attaches a shared [`AdmissionCounters`] instance so admission verdicts and preemptions
+    /// increment the engine's live `/metrics` counters directly.
+    pub(crate) fn with_counters(mut self, counters: Arc<AdmissionCounters>) -> Self {
+        self.counters = counters;
+        self
+    }
+
+    /// Borrows the shared [`AdmissionCounters`] backing this session pool.
+    pub(crate) fn shared_counters(&self) -> &Arc<AdmissionCounters> {
+        &self.counters
     }
 
     /// Replaces the default [`CheckpointPlan`] after validating that its `kv_block_tokens` matches
@@ -954,6 +968,162 @@ impl StepSessionPool {
     }
 }
 
+/// Shared serving coordinator wrapping [`StepSessionPool`] and an [`Arc<AdmissionCounters>`]
+/// so admission verdicts, grammar-protected deferrals, and preemptions flow directly into
+/// Prometheus `/metrics` with consistent counter accounting and clean idle reclamation.
+pub(crate) struct StepBatchCoordinator {
+    pool: StepSessionPool,
+    counters: Arc<AdmissionCounters>,
+    step_mix: StepMixPolicy,
+}
+
+impl StepBatchCoordinator {
+    /// Creates a coordinator over `pool` that records every admission verdict and preemption
+    /// into `counters`, using `step_mix` to budget mixed decode/prefill ticks.
+    pub(crate) fn new(
+        pool: StepSessionPool,
+        counters: Arc<AdmissionCounters>,
+        step_mix: StepMixPolicy,
+    ) -> Self {
+        let pool = pool.with_counters(Arc::clone(&counters));
+        Self {
+            pool,
+            counters,
+            step_mix,
+        }
+    }
+
+    pub(crate) fn counters(&self) -> &Arc<AdmissionCounters> {
+        &self.counters
+    }
+
+    pub(crate) fn counters_snapshot(&self) -> AdmissionSnapshot {
+        self.counters.snapshot()
+    }
+
+    pub(crate) fn pool(&self) -> &StepSessionPool {
+        &self.pool
+    }
+
+    pub(crate) fn pool_mut(&mut self) -> &mut StepSessionPool {
+        &mut self.pool
+    }
+
+    pub(crate) const fn step_mix(&self) -> StepMixPolicy {
+        self.step_mix
+    }
+
+    pub(crate) fn set_step_mix(&mut self, step_mix: StepMixPolicy) {
+        self.step_mix = step_mix;
+    }
+
+    /// Evaluates whole-context admission for `seq_id`, protecting grammar-constrained sessions
+    /// (`constrained_output == true`) from preemption and updating [`AdmissionCounters`].
+    pub(crate) fn admit_sequence(
+        &mut self,
+        seq_id: u64,
+        prompt_len: usize,
+        max_output: usize,
+        constrained_output: bool,
+        now: Instant,
+    ) -> Result<AdmitOutcome, EngError> {
+        self.pool
+            .admit_sequence(seq_id, prompt_len, max_output, constrained_output, now)
+    }
+
+    /// Evaluates whole-context admission using `sampler.is_constrained()` to automatically
+    /// protect grammar-constrained requests from preemption.
+    pub(crate) fn admit_for_sampler(
+        &mut self,
+        seq_id: u64,
+        prompt_len: usize,
+        max_output: usize,
+        sampler: &Sampler,
+        now: Instant,
+    ) -> Result<AdmitOutcome, EngError> {
+        self.admit_sequence(
+            seq_id,
+            prompt_len,
+            max_output,
+            sampler.is_constrained(),
+            now,
+        )
+    }
+
+    pub(crate) fn fork_prefix(
+        &mut self,
+        parent_seq_id: u64,
+        child_seq_id: u64,
+        max_output: usize,
+        constrained_output: bool,
+    ) -> Result<ForkHandle, EngError> {
+        self.pool
+            .fork_prefix(parent_seq_id, child_seq_id, max_output, constrained_output)
+    }
+
+    pub(crate) fn complete_fork_copy(
+        &mut self,
+        unpin_token: DeferredUnpin,
+    ) -> Result<usize, EngError> {
+        self.pool.complete_fork_copy(unpin_token)
+    }
+
+    pub(crate) fn append_decoded_token(&mut self, seq_id: u64) -> Result<AppendStep, EngError> {
+        self.pool.append_decoded_token(seq_id)
+    }
+
+    pub(crate) fn append_decoded_token_at(
+        &mut self,
+        seq_id: u64,
+        now: Instant,
+    ) -> Result<AppendStep, EngError> {
+        self.pool.append_decoded_token_at(seq_id, now)
+    }
+
+    /// Plans one mixed decode/prefill scheduler tick using the configured [`StepMixPolicy`].
+    pub(crate) fn plan_step_tick(
+        &self,
+        active_decode_seqs: &[u64],
+        cold_seqs: &[u64],
+    ) -> Result<TickPlan, EngError> {
+        self.pool
+            .plan_tick(active_decode_seqs, cold_seqs, self.step_mix)
+    }
+
+    /// Releases a completed sequence and triggers idle elastic reclamation when eligible.
+    pub(crate) fn finish_sequence(&mut self, seq_id: u64) -> Result<ReleaseReport, EngError> {
+        self.pool.release_sequence(seq_id)
+    }
+
+    /// Releases a completed sequence at an injected timestamp `now`.
+    pub(crate) fn finish_sequence_at(
+        &mut self,
+        seq_id: u64,
+        now: Instant,
+    ) -> Result<ReleaseReport, EngError> {
+        self.pool.release_sequence_at(seq_id, now)
+    }
+
+    /// Cancels an active sequence, freeing all blocks and its state slot cleanly.
+    pub(crate) fn cancel_sequence(&mut self, seq_id: u64) -> Result<ReleaseReport, EngError> {
+        self.pool.cancel_sequence(seq_id)
+    }
+
+    /// Cancels an active sequence at an injected timestamp `now`.
+    pub(crate) fn cancel_sequence_at(
+        &mut self,
+        seq_id: u64,
+        now: Instant,
+    ) -> Result<ReleaseReport, EngError> {
+        self.pool.cancel_sequence_at(seq_id, now)
+    }
+
+    /// Verifies that no active sessions, block references, unpin fences, or state slots leaked.
+    pub(crate) fn assert_clean_idle(&self) -> Result<(), EngError> {
+        self.pool.assert_clean_idle()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1350,5 +1520,115 @@ mod tests {
             .expect("release seq 1");
         mgr.assert_clean_idle().expect("clean idle");
         assert_eq!(mgr.counters().preempted_swap, 1);
+    }
+
+    #[test]
+    fn batch_coordinator_updates_admission_counters_and_protects_constrained_sessions() {
+        use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
+
+        // 10 usable blocks (12 MiB - 2 MiB graph pool = 10 MiB, 1 MiB/block), block_size = 16,
+        // max_context_tokens = 128 (8 blocks == 80% of 10 usable blocks).
+        // Hybrid layout (recurrent = true) -> preemption action is Recompute.
+        let layout = sample_layout(128, true);
+        let cfg = AdmissionConfig::with_default_fraction(16, 12 * MIB, 2 * MIB, MIB, 128);
+        let pool = StepSessionPool::new(layout, cfg, 16, 11, 4, None).expect("pool");
+        let shared_counters = Arc::new(AdmissionCounters::default());
+        let mix = StepMixPolicy {
+            max_tick_rows: 256,
+            min_prefill_rows: 8,
+            max_prefill_rows_with_decode: 128,
+            decode_row_weight: 16,
+        };
+        let mut coord = StepBatchCoordinator::new(pool, Arc::clone(&shared_counters), mix);
+        let t0 = Instant::now();
+
+        // Constrained sampler (even while lazy trigger has not fired yet -> is_constrained == true).
+        let grammar_ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(32, 31, vec![10, 11]),
+            AllowedTokenSet::new(vec![1, 2], vec![3]),
+        )
+        .into_boxed();
+        let constrained_sampler = Sampler::greedy().with_lazy_grammar(grammar_ctrl);
+        let unconstrained_sampler = Sampler::greedy();
+
+        // 1. Admit constrained seq 1 (64 prompt = 4 blocks, max_output 32 -> 6 blocks whole-ctx).
+        assert!(matches!(
+            coord
+                .admit_for_sampler(1, 64, 32, &constrained_sampler, t0)
+                .expect("admit seq 1"),
+            AdmitOutcome::Admitted { .. }
+        ));
+        // Advance seq 1 by 10 tokens so it has longer generated output than seq 2 below.
+        for _ in 0..10 {
+            coord.append_decoded_token_at(1, t0).expect("decode seq 1");
+        }
+        // seq 1 now holds 5 blocks (74 tokens), 5 blocks free.
+
+        // 2. Admit unconstrained seq 2 (64 prompt = 4 blocks, max_output 16 -> 5 blocks whole-ctx).
+        assert!(matches!(
+            coord
+                .admit_for_sampler(2, 64, 16, &unconstrained_sampler, t0)
+                .expect("admit seq 2"),
+            AdmitOutcome::Admitted { .. }
+        ));
+        for _ in 0..2 {
+            coord.append_decoded_token_at(2, t0).expect("decode seq 2");
+        }
+        // seq 1 holds 5 blocks (gen=10, constrained), seq 2 holds 5 blocks (gen=2, unconstrained) -> 0 free.
+
+        // Plan a mixed tick while both sequences are live.
+        let tick = coord.plan_step_tick(&[1, 2], &[99]).expect("plan tick");
+        assert_eq!(tick.active_decode_slots.len(), 2);
+        assert_eq!(tick.prefill_row_budget, mix.prefill_row_budget(2));
+
+        // 3. Admit constrained seq 3 needing 5 blocks (64 prompt + 16 output = 5 blocks).
+        //    Pool has 0 free blocks -> must preempt unconstrained seq 2 (reclaiming 5 blocks),
+        //    STRICTLY protecting constrained seq 1 despite seq 1 having longer output (10 > 2)!
+        let s3 = coord
+            .admit_sequence(3, 64, 16, true, t0)
+            .expect("admit seq 3 via preemption");
+        match s3 {
+            AdmitOutcome::Admitted { preempted, .. } => {
+                assert_eq!(preempted.len(), 1);
+                assert_eq!(preempted[0].seq_id, 2);
+                assert_eq!(preempted[0].action, PreemptAction::Recompute);
+            }
+            other => panic!("expected Admitted after preempting seq 2, got {other:?}"),
+        }
+        assert!(coord.pool().session(1).is_some());
+        assert!(coord.pool().session(2).is_none());
+        assert!(coord.pool().session(3).is_some());
+
+        // 4. Admit seq 4 needing 4 blocks while ONLY constrained sessions (1 and 3) hold blocks:
+        //    neither can be preempted -> must Defer cleanly (`Later`)!
+        let s4 = coord
+            .admit_sequence(4, 64, 0, false, t0)
+            .expect("defer seq 4");
+        assert!(matches!(s4, AdmitOutcome::Deferred { .. }), "got {s4:?}");
+
+        // 5. Admit seq 5 exceeding max_context_tokens (128) -> permanently Rejected (`Never`)!
+        let s5 = coord
+            .admit_sequence(5, 100, 50, false, t0)
+            .expect("reject seq 5");
+        assert!(matches!(s5, AdmitOutcome::Rejected { .. }), "got {s5:?}");
+
+        // Verify shared Arc<AdmissionCounters> matches coordinator and pool snapshots identically.
+        let expected = AdmissionSnapshot {
+            admitted: 3,
+            deferred: 1,
+            rejected: 1,
+            preempted_recompute: 1,
+            preempted_swap: 0,
+        };
+        assert_eq!(shared_counters.snapshot(), expected);
+        assert_eq!(coord.counters_snapshot(), expected);
+        assert_eq!(coord.pool().counters(), expected);
+
+        // 6. Finish seq 1 and cancel seq 3 -> clean idle with zero leaks!
+        let fin = coord.finish_sequence_at(1, t0).expect("finish seq 1");
+        assert!(!fin.cancelled);
+        let canc = coord.cancel_sequence_at(3, t0).expect("cancel seq 3");
+        assert!(canc.cancelled);
+        coord.assert_clean_idle().expect("clean idle");
     }
 }

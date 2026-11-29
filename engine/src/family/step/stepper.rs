@@ -198,10 +198,12 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
     }
 
     /// A greedy pick is made on the device when the step holds the embedding table (after the
-    /// first token records its top-2 margin). Non-greedy requests with `top_k` in `1..=20` or
-    /// open-vocabulary `top_k == 0` draw via the host-equal device shortlist (+ softmax-mass
-    /// certificate), reading only 176–240 bytes unless an open draw is uncertified. Requests with
-    /// capture armed or `top_k > 20` take the full logits row to the host sampler.
+    /// first token records its top-2 margin) and no grammar bitmask is active. Non-greedy requests
+    /// with `top_k` in `1..=20` or open-vocabulary `top_k == 0` draw via the host-equal device
+    /// shortlist (+ softmax-mass certificate) when no grammar bitmask is active, reading only
+    /// 176–240 bytes unless an open draw is uncertified. Pre-trigger device picks advance the
+    /// lazy grammar trigger detector; requests with capture armed, an active grammar mask, or
+    /// `top_k > 20` take the full logits row to the host sampler.
     fn next_token(
         &mut self,
         token: u32,
@@ -211,6 +213,7 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         let greedy_on_device = self.device.takes_tokens()
             && sampler.is_greedy()
             && !sampler.capture_armed()
+            && !sampler.is_grammar_mask_active()
             && sampler.first_top2_margin().is_some();
         if greedy_on_device {
             self.begin();
@@ -218,15 +221,27 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
             let picked = self.checked(picked)?;
             self.pos += 1;
             sampler.record_device_greedy(picked);
+            if sampler.is_constrained() {
+                let observed = sampler.observe_external_token(picked);
+                self.checked(observed)?;
+            }
             return Ok(picked);
         }
-        if self.device.takes_shortlist() && can_shortlist_sample(sampler) {
+        if self.device.takes_shortlist()
+            && !sampler.is_grammar_mask_active()
+            && can_shortlist_sample(sampler)
+        {
             self.begin();
             let decoded = self.device.decode_to_logits(token, self.pos);
             self.checked(decoded)?;
             self.pos += 1;
             let picked = self.device.sample_from_logits(sampler, sampler_vocab);
-            return self.checked(picked);
+            let picked = self.checked(picked)?;
+            if sampler.is_constrained() {
+                let observed = sampler.observe_external_token(picked);
+                self.checked(observed)?;
+            }
+            return Ok(picked);
         }
         let logits = self.logits(token)?;
         let drawn = sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab);
@@ -588,5 +603,66 @@ mod tests {
         step.reset().unwrap();
         assert_eq!(step.device().full_resets, 2);
         assert_eq!(step.kept_generation(), gen1 + 1);
+    }
+
+    #[test]
+    fn device_stepper_routes_active_grammar_to_host_masking_and_tracks_pre_trigger_device_picks() {
+        use crate::tokenizer::{
+            AllowedTokenSet, GrammarPhase, LazyGrammarConfig, LazyGrammarController,
+        };
+
+        // FakeDevice returns logits [0.0, 2.0, 1.0] (argmax = 1) and decode_token() = 1.
+        // Trigger = [1, 1]; once triggered, only token 0 is allowed (disallowing argmax token 1).
+        let mut step = DeviceStepper::over(FakeDevice {
+            takes_tokens: true,
+            takes_shortlist: true,
+            ..FakeDevice::default()
+        });
+        let cfg = LazyGrammarConfig::new(3, 2, vec![1, 1]);
+        let ctrl =
+            LazyGrammarController::new(cfg, AllowedTokenSet::new(vec![0], vec![])).into_boxed();
+        let mut greedy = Sampler::greedy().with_lazy_grammar(ctrl);
+
+        assert!(greedy.is_constrained());
+        assert!(!greedy.is_grammar_mask_active());
+
+        // Token 0: first_top2_margin is None -> host logits picks 1, advancing trigger KMP 0 -> 1.
+        assert_eq!(step.next_token(0, &mut greedy, 3).unwrap(), 1);
+        assert_eq!(step.device().host_logits, 1);
+        assert_eq!(step.device().device_picks, 0);
+        assert!(!greedy.is_grammar_mask_active());
+
+        // Token 1: still pre-trigger -> runs greedy on device, picks 1, observe_external_token
+        // completes trigger [1, 1] and activates grammar masking!
+        assert_eq!(step.next_token(1, &mut greedy, 3).unwrap(), 1);
+        assert_eq!(step.device().host_logits, 1);
+        assert_eq!(step.device().device_picks, 1);
+        assert!(greedy.is_grammar_mask_active());
+        assert_eq!(greedy.grammar_phase(), Some(&GrammarPhase::Constrained));
+
+        // Token 2: grammar mask is active -> must bypass device greedy and route to host logits,
+        // masking disallowed tokens 1 and 2 so token 0 is picked despite having the lowest logit!
+        assert_eq!(step.next_token(1, &mut greedy, 3).unwrap(), 0);
+        assert_eq!(step.device().host_logits, 2);
+        assert_eq!(step.device().device_picks, 1);
+
+        // Non-greedy shortlist path: pre-trigger uses device shortlist and tracks emitted token;
+        // once active, bypasses shortlist and routes to host masking.
+        let shortlist_cfg = LazyGrammarConfig::new(3, 2, vec![1]);
+        let shortlist_ctrl =
+            LazyGrammarController::new(shortlist_cfg, AllowedTokenSet::new(vec![0], vec![]))
+                .into_boxed();
+        let mut bounded = Sampler::new(SamplingParams::new(0.8, 0.9, 1).unwrap(), 7)
+            .with_lazy_grammar(shortlist_ctrl);
+        // top_k = 1 always picks top token 1 on the shortlist, firing trigger [1]!
+        assert_eq!(step.next_token(0, &mut bounded, 3).unwrap(), 1);
+        assert_eq!(step.device().shortlist_decodes, 1);
+        assert_eq!(step.device().host_logits, 2);
+        assert!(bounded.is_grammar_mask_active());
+
+        // Next step bypasses shortlist and routes to host logits where only token 0 is allowed.
+        assert_eq!(step.next_token(1, &mut bounded, 3).unwrap(), 0);
+        assert_eq!(step.device().shortlist_decodes, 1);
+        assert_eq!(step.device().host_logits, 3);
     }
 }

@@ -25,6 +25,7 @@
 
 use crate::EngError;
 use crate::checkpoint_json::UniqueValue;
+use crate::tokenizer::{ConstraintError, GrammarPhase, LazyGrammarController};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fs;
@@ -515,6 +516,9 @@ pub(crate) type CaptureHandle = std::sync::Arc<std::sync::Mutex<CaptureBuffer>>;
 pub(crate) struct Sampler {
     params: SamplingParams,
     capture: Option<CaptureHandle>,
+    /// Optional per-request lazy grammar controller (`None` for unconstrained requests, keeping
+    /// zero allocation and zero overhead on the default path).
+    grammar: Option<LazyGrammarController>,
     /// The top-two logit margin of this sampler's first draw (log-only): the raw row gap
     /// before temperature, top-k and top-p. `None` until the first `sample` succeeds,
     /// `Some(top1 - top2)` from that draw alone afterwards. One sampler belongs to one
@@ -531,10 +535,80 @@ impl Sampler {
         Self {
             params,
             capture: None,
+            grammar: None,
             first_top2_margin: None,
             seed,
             rng: SplitMix64::new(seed),
         }
+    }
+
+    /// Attaches an opt-in lazy grammar controller to this sampler.
+    pub(crate) fn with_lazy_grammar(mut self, controller: LazyGrammarController) -> Self {
+        self.grammar = Some(controller);
+        self
+    }
+
+    /// Replaces or clears the attached lazy grammar controller.
+    pub(crate) fn set_lazy_grammar(&mut self, controller: Option<LazyGrammarController>) {
+        self.grammar = controller;
+    }
+
+    /// Whether this request carries a grammar constraint (including while waiting for a lazy
+    /// trigger prefix, so preemption protects the request and committed tokens feed the trigger).
+    pub(crate) fn is_constrained(&self) -> bool {
+        self.grammar.is_some()
+    }
+
+    /// Whether the next decode step must apply a grammar bitmask. Returns `false` for
+    /// unconstrained requests and while a lazy controller is still in `GrammarPhase::Unconstrained`.
+    pub(crate) fn is_grammar_mask_active(&self) -> bool {
+        self.grammar
+            .as_ref()
+            .is_some_and(LazyGrammarController::is_constraining)
+    }
+
+    /// Current phase of the attached lazy grammar controller, if any.
+    pub(crate) fn grammar_phase(&self) -> Option<&GrammarPhase> {
+        self.grammar.as_ref().map(LazyGrammarController::phase)
+    }
+
+    /// Pushes a speculative verification rollback checkpoint onto the grammar controller,
+    /// returning the new checkpoint stack depth (`0` when unconstrained).
+    pub(crate) fn checkpoint_grammar(&mut self) -> Result<usize, EngError> {
+        let Some(ctrl) = self.grammar.as_mut() else {
+            return Ok(0);
+        };
+        ctrl.checkpoint().map_err(grammar_err)?;
+        Ok(ctrl.checkpoint_depth())
+    }
+
+    /// Rolls back `depth` speculative checkpoints on the grammar controller.
+    pub(crate) fn rollback_grammar(&mut self, depth: usize) -> Result<(), EngError> {
+        let Some(ctrl) = self.grammar.as_mut() else {
+            if depth == 0 {
+                return Ok(());
+            }
+            return Err(EngError::BadRequest(
+                "cannot roll back grammar checkpoints on an unconstrained sampler".to_owned(),
+            ));
+        };
+        ctrl.rollback(depth).map_err(grammar_err)
+    }
+
+    /// Clears saved speculative checkpoints after a verification round commits.
+    pub(crate) fn clear_grammar_checkpoints(&mut self) {
+        if let Some(ctrl) = self.grammar.as_mut() {
+            ctrl.clear_checkpoints();
+        }
+    }
+
+    /// Advances the attached lazy grammar controller with a token emitted outside `Sampler::sample`
+    /// (such as a pre-trigger device greedy or shortlist pick).
+    pub(crate) fn observe_external_token(&mut self, token: u32) -> Result<(), EngError> {
+        let Some(ctrl) = self.grammar.as_mut() else {
+            return Ok(());
+        };
+        ctrl.accept_token(token).map_err(grammar_err)
     }
 
     /// A sampler seeded once from system randomness. The server uses this for each job.
@@ -583,21 +657,76 @@ impl Sampler {
     /// forward pass produced invalid numbers.
     ///
     /// An armed sampler also records the decision (see [`Sampler::arm_capture`]);
-    /// arming changes no decision and no draw.
+    /// arming changes no decision and no draw. When an opt-in lazy grammar controller is
+    /// attached, unconstrained phases sample directly from `logits` with zero bitmask allocation
+    /// while active phases mask disallowed logits to `-inf` before sampling and advance the
+    /// controller with the picked token.
     pub(crate) fn sample(&mut self, logits: &[f32]) -> Result<u32, EngError> {
-        let token = if self.capture.is_some() {
-            let (token, obs) = self.sample_observed(logits)?;
-            self.record(&obs);
-            token
-        } else {
-            self.sample_with_keep(logits)?.0
+        if self.grammar.is_none() {
+            let token = self.sample_unmasked(logits)?;
+            // Latch the request's first-decode margin after the row proved valid (empty or
+            // non-finite rows fail above and leave the latch untouched).
+            if self.first_top2_margin.is_none() {
+                self.first_top2_margin = top2_margin(logits);
+            }
+            return Ok(token);
+        }
+
+        check_logits(logits)?;
+        let mask = self
+            .grammar
+            .as_mut()
+            .expect("checked Some above")
+            .next_bitmask()
+            .map_err(grammar_err)?;
+        let token = match mask {
+            None => self.sample_unmasked(logits)?,
+            Some(bitmask) => {
+                let mut masked = logits.to_vec();
+                bitmask.apply_to_logits(&mut masked);
+                if masked.len() > bitmask.vocab {
+                    masked[bitmask.vocab..].fill(f32::NEG_INFINITY);
+                }
+                self.sample_masked(&masked)?
+            }
         };
-        // Latch the request's first-decode margin after the row proved valid (empty or
-        // non-finite rows fail above and leave the latch untouched).
         if self.first_top2_margin.is_none() {
             self.first_top2_margin = top2_margin(logits);
         }
+        self.grammar
+            .as_mut()
+            .expect("checked Some above")
+            .accept_token(token)
+            .map_err(grammar_err)?;
         Ok(token)
+    }
+
+    fn sample_unmasked(&mut self, logits: &[f32]) -> Result<u32, EngError> {
+        if self.capture.is_some() {
+            let (token, obs) = self.sample_observed(logits)?;
+            self.record(&obs);
+            Ok(token)
+        } else {
+            Ok(self.sample_with_keep(logits)?.0)
+        }
+    }
+
+    fn sample_masked(&mut self, masked_logits: &[f32]) -> Result<u32, EngError> {
+        if self.capture.is_some() {
+            let mut obs = SampleObservation::default();
+            let rng = &mut self.rng;
+            let (token, _) = pick_row_masked(
+                self.params,
+                masked_logits,
+                || rng.next_unit(),
+                Some(&mut obs),
+            )?;
+            self.record(&obs);
+            Ok(token)
+        } else {
+            let rng = &mut self.rng;
+            Ok(pick_row_masked(self.params, masked_logits, || rng.next_unit(), None)?.0)
+        }
     }
 
     /// The next token id and the number of kept candidates. `sample` keeps only the token; the
@@ -744,6 +873,11 @@ impl Sampler {
         vocab: usize,
         obs: Option<&mut SampleObservation>,
     ) -> Result<(u32, usize), EngError> {
+        if self.is_grammar_mask_active() {
+            return Err(EngError::BadRequest(
+                "device shortlist cannot run while grammar mask is active".to_owned(),
+            ));
+        }
         if self.params.is_greedy() || !(1..=20).contains(&self.params.top_k) {
             return Err(EngError::BadRequest(
                 "device shortlist requires non-greedy top_k 1 through 20".to_owned(),
@@ -794,7 +928,10 @@ impl Sampler {
         expect(dead_code, reason = "used by the CUDA device sampler")
     )]
     pub(crate) fn open_draw_on_device(&self) -> bool {
-        self.capture.is_none() && !self.params.is_greedy() && self.params.top_k == 0
+        self.capture.is_none()
+            && !self.is_grammar_mask_active()
+            && !self.params.is_greedy()
+            && self.params.top_k == 0
     }
 
     /// Draws one token of an open-vocabulary row from its device top-20 and the softmax mass of
@@ -1009,6 +1146,59 @@ fn pick_row(
     };
     let (weights, total) = ranked_weights(&ranked, top, temperature);
     draw_kept(params, &ranked, &weights, total, draw, obs)
+}
+
+/// Samples from a pre-validated logits row where grammar-disallowed entries have been set to
+/// `f32::NEG_INFINITY`. Fails cleanly if every vocabulary position is masked out.
+fn pick_row_masked(
+    params: SamplingParams,
+    masked_logits: &[f32],
+    draw: impl FnOnce() -> f64,
+    mut obs: Option<&mut SampleObservation>,
+) -> Result<(u32, usize), EngError> {
+    if params.is_greedy() {
+        let mut best: Option<(usize, f32)> = None;
+        for (index, &logit) in masked_logits.iter().enumerate() {
+            if logit.is_finite() && best.is_none_or(|(_, best_val)| logit > best_val) {
+                best = Some((index, logit));
+            }
+        }
+        let Some((best_index, _)) = best else {
+            return Err(EngError::BadRequest(
+                "grammar constraint masked out all vocabulary tokens".to_owned(),
+            ));
+        };
+        let token = best_index as u32;
+        if let Some(obs) = &mut obs {
+            obs.fill_greedy(token);
+        }
+        return Ok((token, 1));
+    }
+
+    let mut ranked: Vec<(u32, f32)> = masked_logits
+        .iter()
+        .enumerate()
+        .filter(|&(_, &logit)| logit.is_finite())
+        .map(|(index, &logit)| (index as u32, logit))
+        .collect();
+    if ranked.is_empty() {
+        return Err(EngError::BadRequest(
+            "grammar constraint masked out all vocabulary tokens".to_owned(),
+        ));
+    }
+    ranked.sort_unstable_by_key(ranked_key);
+    ranked.reverse();
+    let top_k = usize::try_from(params.top_k).unwrap_or(usize::MAX);
+    if top_k > 0 && ranked.len() > top_k {
+        ranked.truncate(top_k);
+    }
+    let top = f64::from(ranked[0].1);
+    let (weights, total) = ranked_weights(&ranked, top, params.temperature);
+    draw_kept(params, &ranked, &weights, total, draw, obs)
+}
+
+fn grammar_err(err: ConstraintError) -> EngError {
+    EngError::BadRequest(format!("grammar constraint: {err}"))
 }
 
 /// The one keep and cumulative walk every path draws through: `weights` are the weights of
@@ -3873,5 +4063,152 @@ mod open_draw_tests {
                 .sample_open_shortlist(&ranked, VOCAB, 0.0, || Ok(row.clone()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn sampler_without_grammar_matches_unconstrained_fast_path_and_reports_unconstrained() {
+        let mut greedy = Sampler::greedy();
+        assert!(!greedy.is_constrained());
+        assert!(!greedy.is_grammar_mask_active());
+        assert_eq!(greedy.grammar_phase(), None);
+        assert_eq!(greedy.checkpoint_grammar().unwrap(), 0);
+        greedy.rollback_grammar(0).unwrap();
+        assert!(greedy.rollback_grammar(1).is_err());
+        greedy.observe_external_token(2).unwrap();
+        assert_eq!(greedy.sample(&[0.2, 1.5, 0.8]).unwrap(), 1);
+
+        let settings = SamplingParams::new(0.8, 0.9, 0).unwrap();
+        let mut a = Sampler::new(settings, 12345);
+        let mut b = Sampler::new(settings, 12345);
+        b.set_lazy_grammar(None);
+        let row = [0.1_f32, 2.4, 1.9, -0.5, 1.1];
+        for _ in 0..32 {
+            assert_eq!(a.sample(&row).unwrap(), b.sample(&row).unwrap());
+        }
+        assert_eq!(a.rng_state(), b.rng_state());
+        assert_eq!(a.first_top2_margin(), b.first_top2_margin());
+    }
+
+    #[test]
+    fn sampler_lazy_grammar_waits_for_trigger_masks_disallowed_tokens_and_supports_speculative_rollback()
+     {
+        use crate::EngError;
+        use crate::tokenizer::{
+            AllowedTokenSet, GrammarPhase, LazyGrammarConfig, LazyGrammarController,
+        };
+
+        let vocab = 32usize;
+        let eos = 31u32;
+
+        // 1. Greedy sampler with bound-locked multi-token trigger [10, 11, 12] -> allowed {20, 21}
+        //    and close token 22.
+        let cfg = LazyGrammarConfig::new(vocab, eos, vec![10, 11, 12])
+            .with_bound_token(10)
+            .with_max_drafts(4);
+        let ctrl = LazyGrammarController::new(cfg, AllowedTokenSet::new(vec![20, 21], vec![22]))
+            .into_boxed();
+        let mut greedy = Sampler::greedy().with_lazy_grammar(ctrl);
+
+        assert!(greedy.is_constrained());
+        assert!(!greedy.is_grammar_mask_active());
+        assert_eq!(greedy.grammar_phase(), Some(&GrammarPhase::Unconstrained));
+
+        // Pre-trigger prose runs unmasked.
+        let mut logits = vec![-10.0_f32; vocab];
+        logits[3] = 5.0;
+        assert_eq!(greedy.sample(&logits).unwrap(), 3);
+        assert!(!greedy.is_grammar_mask_active());
+
+        // External pick can also advance the trigger (bound token 10 locks forcing trigger [11, 12]).
+        greedy.observe_external_token(10).unwrap();
+        assert!(greedy.is_grammar_mask_active());
+        assert_eq!(
+            greedy.grammar_phase(),
+            Some(&GrammarPhase::ForcingTrigger { next_idx: 1 })
+        );
+
+        // Even though token 0 has a huge logit (+100), forcing trigger masks it out and forces 11, then 12.
+        logits.fill(-10.0);
+        logits[0] = 100.0;
+        logits[11] = -2.0;
+        assert_eq!(greedy.sample(&logits).unwrap(), 11);
+        assert_eq!(
+            greedy.grammar_phase(),
+            Some(&GrammarPhase::ForcingTrigger { next_idx: 2 })
+        );
+        logits[12] = -3.0;
+        assert_eq!(greedy.sample(&logits).unwrap(), 12);
+        assert_eq!(greedy.grammar_phase(), Some(&GrammarPhase::Constrained));
+        assert!(greedy.is_grammar_mask_active());
+
+        // Checkpoint before speculative draft tokens inside Constrained phase.
+        assert_eq!(greedy.checkpoint_grammar().unwrap(), 1);
+        logits.fill(-10.0);
+        logits[1] = 99.0; // disallowed high logit
+        logits[20] = 1.5; // allowed
+        logits[21] = 3.0; // allowed highest
+        assert_eq!(greedy.sample(&logits).unwrap(), 21);
+
+        // Speculatively emit close token 22 (transitions back to Unconstrained).
+        assert_eq!(greedy.checkpoint_grammar().unwrap(), 2);
+        logits.fill(-10.0);
+        logits[22] = 4.0;
+        assert_eq!(greedy.sample(&logits).unwrap(), 22);
+        assert_eq!(greedy.grammar_phase(), Some(&GrammarPhase::Unconstrained));
+        assert!(!greedy.is_grammar_mask_active());
+
+        // Reject both draft tokens -> rollback depth 2 restores exact Constrained state!
+        greedy.rollback_grammar(2).unwrap();
+        assert_eq!(greedy.grammar_phase(), Some(&GrammarPhase::Constrained));
+        assert!(greedy.is_grammar_mask_active());
+
+        // Disallowed token 1 (+99.0) is still masked out after rollback; allowed token 20 wins.
+        logits.fill(-10.0);
+        logits[1] = 99.0;
+        logits[20] = 2.5;
+        assert_eq!(greedy.sample(&logits).unwrap(), 20);
+
+        // Emitting EOS transitions to Finished and forces EOS-only even when another token has +100.
+        greedy.observe_external_token(eos).unwrap();
+        assert_eq!(greedy.grammar_phase(), Some(&GrammarPhase::Finished));
+        assert!(greedy.is_grammar_mask_active());
+        logits.fill(-10.0);
+        logits[0] = 100.0;
+        logits[eos as usize] = -5.0;
+        assert_eq!(greedy.sample(&logits).unwrap(), eos);
+
+        // 2. Non-greedy stochastic sampler respects active bitmask across every draw and fails cleanly
+        //    if the mask allows zero tokens.
+        let stoch_cfg = LazyGrammarConfig::new(vocab, eos, vec![]);
+        let stoch_ctrl =
+            LazyGrammarController::new(stoch_cfg, AllowedTokenSet::new(vec![4, 5], vec![6]))
+                .into_boxed();
+        let mut stoch = Sampler::new(SamplingParams::new(1.0, 1.0, 0).unwrap(), 77)
+            .with_lazy_grammar(stoch_ctrl);
+        assert!(stoch.is_grammar_mask_active());
+        assert!(!stoch.open_draw_on_device());
+        logits.fill(50.0); // every disallowed token has giant logit 50.0
+        logits[4] = 0.0;
+        logits[5] = 0.5;
+        logits[6] = -100.0; // keep close token negligible so we stay Constrained
+        for _ in 0..16 {
+            let tok = stoch.sample(&logits).unwrap();
+            assert!(matches!(tok, 4..=6), "disallowed token {tok} drawn");
+            if tok == 6 {
+                break;
+            }
+        }
+
+        // Empty allowed set fails cleanly with BadRequest.
+        let empty_ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab, eos, vec![]),
+            AllowedTokenSet::new(vec![], vec![]),
+        )
+        .into_boxed();
+        let mut empty_sampler = Sampler::greedy().with_lazy_grammar(empty_ctrl);
+        let err = empty_sampler
+            .sample(&logits)
+            .expect_err("all-masked logits must fail");
+        assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
     }
 }

@@ -90,7 +90,8 @@ pub(crate) const ROUTED_EXPERTS: &str = "qwen35moe";
 
 /// The routed-expert model of `header`: every `full_attention_interval`-th block attends, the
 /// delta inputs are stored apart, the feed-forward is a block of experts beside a gated shared
-/// expert, and the rotary table has no scaling. Refuses a header of another architecture.
+/// expert, and rotary parameters (including optional YaRN scaling) are validated through
+/// [`crate::family::yarn_policy::YarnPolicy`]. Refuses a header of another architecture.
 pub(crate) fn routed_experts(header: &GgufHeader) -> Result<Model, EngError> {
     let arch = ROUTED_EXPERTS;
     let reject = |what: String| EngError::Checkpoint(format!("{arch}: {what}"));
@@ -146,12 +147,8 @@ pub(crate) fn routed_experts(header: &GgufHeader) -> Result<Model, EngError> {
         context,
         eps: real("attention.layer_norm_rms_epsilon")?,
     };
-    let dims = count("rope.dimension_count")?;
-    if !dims.is_multiple_of(2) || dims > head_dim {
-        return Err(reject(
-            "rope.dimension_count is odd or wider than a head".to_owned(),
-        ));
-    }
+    let yarn = crate::family::yarn_policy::YarnPolicy::from_header_for_arch(header, arch, None)?;
+    yarn.checked_for_head_dim(head_dim, arch)?;
     Ok(Model {
         family: "qwen",
         shape,
@@ -161,13 +158,12 @@ pub(crate) fn routed_experts(header: &GgufHeader) -> Result<Model, EngError> {
             experts: true,
         },
         experts: Some((count("expert_count")?, count("expert_used_count")?)),
-        // No scaling: a factor of one leaves every frequency as the base gives it.
         rope: RopePlan {
-            dims,
-            sections: [dims / 2, 0, 0, 0],
-            freq_base: real("rope.freq_base")?,
-            factor: 1.0,
-            original_context: context,
+            dims: yarn.rotary_dim(),
+            sections: [yarn.pair_count(), 0, 0, 0],
+            freq_base: yarn.freq_base() as f32,
+            factor: yarn.factor() as f32,
+            original_context: yarn.orig_context_len(),
         },
     })
 }
