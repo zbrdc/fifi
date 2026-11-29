@@ -40,6 +40,8 @@ pub(crate) use host_store::object_per_part;
 pub(crate) use host_store::{
     DiskOwner, DiskParts, HostFamily, HostStoreDisk, SnapshotView, VecFamily, plan_tier,
 };
+#[cfg(feature = "native-cuda")]
+pub(crate) use host_store::{place_in_vec, vec_landing};
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use rows::{cut_rows, pad_rows};
 #[allow(

@@ -29,6 +29,7 @@ use crate::EngError;
 use crate::family::decode_step::run_report::prefix_lookup;
 use crate::family::engine_announce::{bounded_context, spawn_planned_engine};
 use crate::family::executor::{EitherExecutor, ExecutorOps, GenerationState, SerialDecode};
+use crate::family::kv_disk::{DiskOwner, DiskParts, HostStoreDisk, PUMP_EMIT_BYTES, Resolved};
 use crate::family::mem::DEVICE;
 use crate::family::pooled_sessions::{PartHost, PooledSessions};
 use crate::family::project::Projector;
@@ -37,19 +38,21 @@ use crate::family::project::cuda::{
 };
 use crate::family::project::gguf::{GgufMatrix, GgufProjector};
 use crate::family::qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors};
+use crate::family::qwen::sensenova::RopePlan;
 use crate::family::qwen::sensenova::weights::LoopWeights;
 use crate::family::sampler::Sampler;
 use crate::family::session::{
-    DecodeSession, Kept, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper, check_prompt,
-    shadow_block_lcp_enabled,
+    DecodeSession, Kept, Limits, PrefixIdentity, PrefixStore, SaveKind, StoreLimits, TokenStepper,
+    check_prompt, shadow_block_lcp_enabled,
 };
 use crate::family::step::spec_host::{Dflash2ServeOptions, open_dflash2_executor};
-use crate::family::step::state::StateSnapshot;
+use crate::family::step::state::{SnapshotShape, StateSnapshot};
+use crate::family::step::state_disk::{self, StateFamily, TIER_LABEL};
 use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo, serial_reuse_limits};
 use crate::family::step::tail::device_table;
 use crate::kernels::cuda::CudaContext;
 use crate::kernels::cuda::resident::embed::EmbedTable;
-use crate::sched::job::PrefixReport;
+use crate::sched::job::{PrefixReport, PrefixTier};
 use crate::sched::worker::{Engine, ReadyNote};
 use crate::tokenizer::DecodeBatch;
 use crate::weights::{GgufLimits, GgufWeights, MetaValue};
@@ -182,13 +185,31 @@ pub(crate) fn start(
             entries: 0,
         },
         Some(crate::family::executor::KEPT_LIMITS),
+        None,
     )
+}
+
+/// Whether a card start of `max_seqs` sessions hosts them in [`PooledSessions`]: more than one
+/// session, `FIFI_STEP_POOLED_SESSIONS` not off, and no DFlash2 speculation, which runs the
+/// single-session executor.
+pub(crate) fn pools_sessions(max_seqs: Option<usize>, dflash2: bool) -> bool {
+    !dflash2 && step_pooled_sessions_from_env() && max_seqs.is_some_and(|n| n > 1)
+}
+
+/// What a pooled card start needs to keep its saved prefixes on disk: the tier's directory and
+/// bounds, why it is on, and the checkpoint, tokenizer and template digests its entries are named
+/// by.
+pub(crate) struct CardDisk {
+    pub(crate) resolved: Resolved,
+    pub(crate) origin: &'static str,
+    pub(crate) identity: PrefixIdentity,
 }
 
 /// Like [`start`], optionally hosting up to `max_seqs` concurrent sessions through
 /// [`PooledSessions`] with batched multi-sequence decode windows and a host [`PrefixStore`]
-/// bounded by `prefix_limits`. The single-session card executor keeps prompt states under
-/// `plain_reuse`, or keeps none when it is `None` (prefix reuse off).
+/// bounded by `prefix_limits`, with the disk tier of `disk` behind it. The single-session card
+/// executor keeps prompt states under `plain_reuse`, or keeps none when it is `None` (prefix
+/// reuse off), and keeps none on disk.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_with_sessions(
     file: PathBuf,
@@ -202,6 +223,7 @@ pub(crate) fn start_with_sessions(
     allow_single: bool,
     prefix_limits: StoreLimits,
     plain_reuse: Option<StoreLimits>,
+    disk: Option<CardDisk>,
 ) -> Result<(Engine, u32), EngError> {
     let yarn_override = crate::family::yarn_policy::env_scale_override()?;
     if yarn_override.is_some() {
@@ -224,9 +246,7 @@ pub(crate) fn start_with_sessions(
     let dflash2 = Dflash2ServeOptions::from_env()?;
     let mut guard = BuildGuard::acquire()?;
     let requested = context_limit.map(|limit| limit as usize);
-    let pooled_seqs = (dflash2.is_none() && step_pooled_sessions_from_env())
-        .then(|| max_seqs.filter(|&n| n > 1))
-        .flatten();
+    let pooled_seqs = max_seqs.filter(|_| pools_sessions(max_seqs, dflash2.is_some()));
     if let Some(seqs) = pooled_seqs {
         return spawn_planned_engine(PREFILL_ROWS, ready_note, "the card", move |_, announce| {
             let began = Instant::now();
@@ -241,14 +261,21 @@ pub(crate) fn start_with_sessions(
             let rows = step.cache_rows();
             let card = CardStep::new(step, &gguf, &model)?;
             let batched = card.device().step.can_batch_window();
-            let host = CardHost {
+            let shape = card.device().step.snapshot_shape();
+            let mut host = CardHost {
                 stepper: card,
                 eos: Arc::from(eos),
                 sampler_vocab,
                 prefill_piece: PREFILL_ROWS,
                 prefix: PrefixStore::with_limits(prefix_limits).with_recent_longer_protection(),
                 prefix_lookup: PrefixReport::default(),
+                shape,
+                disk: None,
+                prefix_tier: PrefixTier::default(),
             };
+            if let Some(plan) = &disk {
+                host.open_disk(plan, &model.rope);
+            }
             let (pooled, session) =
                 PooledSessions::new(host, DecodeSession::default(), seqs, allow_single)?;
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
@@ -273,6 +300,11 @@ pub(crate) fn start_with_sessions(
             &mut guard,
         )?;
         let rows = step.cache_rows();
+        if disk.is_some() {
+            eprintln!(
+                "{TIER_LABEL}: kv disk tier off: the single-session card step keeps its prompt states in host memory only"
+            );
+        }
         if let Some(opts) = &dflash2 {
             // Model-specific default cap (k=4) trims ~360 MiB of unused GDN checkpoint VRAM on
             // SenseNova while explicit `FIFI_SENSENOVA_DFLASH2_MAX_DRAFTS` still allows up to 7.
@@ -335,6 +367,87 @@ struct CardHost {
     prefill_piece: usize,
     prefix: PrefixStore<StateSnapshot, LoopPrefixPath>,
     prefix_lookup: PrefixReport,
+    /// The parts of this step's prefix snapshots, as the disk tier lays them out.
+    shape: SnapshotShape,
+    /// The disk tier behind the prefix store, when it is on.
+    disk: Option<HostStoreDisk>,
+    /// Where the last restore came from and what a disk read cost.
+    prefix_tier: PrefixTier,
+}
+
+impl CardHost {
+    /// Opens the disk tier behind the prefix store, or logs why it stays off. A directory that
+    /// cannot be used never fails the start.
+    fn open_disk(&mut self, plan: &CardDisk, rope: &RopePlan) {
+        let limits = self.prefix.limits();
+        let step = &self.stepper.device().step;
+        let off = if limits.entries == 0 && limits.roots == 0 {
+            Some("prefix reuse is off")
+        } else if !plan.identity.is_persistable() {
+            Some("the load has no weights, tokenizer and template digest to name its entries")
+        } else if step.dormant_recall() {
+            Some("dormant KV recall keeps part of the cache outside a prefix snapshot")
+        } else {
+            None
+        };
+        if let Some(reason) = off {
+            eprintln!("{TIER_LABEL}: kv disk tier off: {reason}");
+            return;
+        }
+        let load = state_disk::load_identity(&plan.identity, &self.shape, numeric_path(step, rope));
+        self.disk = HostStoreDisk::open(
+            TIER_LABEL,
+            &plan.resolved,
+            plan.origin,
+            &load,
+            (limits.roots + limits.entries).max(1),
+        );
+        self.log_host_budget();
+    }
+}
+
+/// What names the numbers a card load computes: the step's own choices, the rotary plan, and the
+/// prefill GEMM routes the kernels take in this process. Two loads that differ in any of them
+/// never read each other's entries.
+fn numeric_path(step: &LoopStep<'_>, rope: &RopePlan) -> String {
+    format!(
+        "card step: {}; rope {rope:?}; prefill float gemm tf32 {}; prefill codebook gemm_q {}",
+        step.numeric_path(),
+        crate::kernels::cuda::resident::dense_gemv::fp_tc_enabled(),
+        crate::kernels::cuda::prefill::gemm_q::codebook_prefill_enabled(),
+    )
+}
+
+impl DiskOwner for CardHost {
+    type Snapshot = StateSnapshot;
+    type Path = LoopPrefixPath;
+    type Family<'a> = StateFamily<'a, LoopPrefixPath>;
+    type Restore = ();
+
+    fn disk_ref(&self) -> Option<&HostStoreDisk> {
+        self.disk.as_ref()
+    }
+
+    fn disk_mut(&mut self) -> Option<&mut HostStoreDisk> {
+        self.disk.as_mut()
+    }
+
+    fn disk_parts(
+        &mut self,
+        _restore: Option<()>,
+    ) -> Option<DiskParts<'_, StateFamily<'_, LoopPrefixPath>>> {
+        let longest = self.stepper.device().step.cache_rows();
+        let disk = self.disk.as_mut()?;
+        Some(DiskParts {
+            disk,
+            family: StateFamily::new(&self.shape, longest),
+            store: &mut self.prefix,
+        })
+    }
+
+    fn restore_path(&self) -> LoopPrefixPath {
+        self.stepper.device().step.prefix_path()
+    }
 }
 
 impl TokenStepper for CardHost {
@@ -444,6 +557,7 @@ impl ExecutorOps for CardHost {
                 .snapshots()
                 .map(StateSnapshot::payload_bytes)
                 .sum(),
+            tier: self.prefix_tier,
             ..self.prefix_lookup
         })
     }
@@ -477,6 +591,9 @@ impl ExecutorOps for CardHost {
             self.stepper.device().step.export_snapshot(fed)
         });
         self.prefix = slot;
+        if matches!(saved, Ok(true)) {
+            self.spill_after_save();
+        }
         saved
     }
 
@@ -490,6 +607,8 @@ impl ExecutorOps for CardHost {
             return Ok(0);
         }
         self.prefix.set_shadow_enabled(shadow_block_lcp_enabled());
+        // The host store missed or holds a shorter prefix: the disk may hold a longer one.
+        self.promote_from_disk((), prompt);
         let path = self.stepper.device().step.prefix_path();
         let mut slot = std::mem::take(&mut self.prefix);
         let covered = st.restore_prefix(&mut slot, prompt, path, |saved| {
@@ -500,7 +619,26 @@ impl ExecutorOps for CardHost {
         self.prefix = slot;
         let covered = covered?;
         self.prefix_lookup = prefix_lookup(&self.prefix, prompt, covered);
+        if self.disk.is_some() {
+            self.prefix_tier = self.restore_tier_of(covered, None);
+        }
         Ok(covered)
+    }
+
+    /// Whether the disk tier has saves the engine thread should advance while it waits.
+    fn background_pending(&self) -> bool {
+        DiskOwner::disk_pending(self)
+    }
+
+    /// Copies a bounded part of the pending saves to the writer: a few MiB per call, which the
+    /// pooled worker makes between ticks and while idle.
+    fn background_step(&mut self) {
+        self.pump_disk(PUMP_EMIT_BYTES);
+    }
+
+    /// A graceful stop: writes the tips that exist only in host memory, within the tier's bound.
+    fn background_drain(&mut self) {
+        self.drain_disk();
     }
 }
 

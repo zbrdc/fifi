@@ -737,10 +737,19 @@ pub(crate) struct Dflash2ServeOptions {
     pub(crate) verify_graphs: bool,
 }
 
+/// Whether the environment asks for DFlash2 speculation: `FIFI_SENSENOVA_DFLASH2_GGUF` names a
+/// draft file. Read without parsing the other settings or opening the file.
+pub(crate) fn dflash2_requested() -> bool {
+    std::env::var_os("FIFI_SENSENOVA_DFLASH2_GGUF").is_some_and(|path| !path.is_empty())
+}
+
 impl Dflash2ServeOptions {
     /// Reads opt-in DFlash2 serving variables. Returns `Ok(None)` when
     /// `FIFI_SENSENOVA_DFLASH2_GGUF` is unset or empty (default-off).
     pub(crate) fn from_env() -> Result<Option<Self>, EngError> {
+        if !dflash2_requested() {
+            return Ok(None);
+        }
         let Some(raw_path) = std::env::var_os("FIFI_SENSENOVA_DFLASH2_GGUF") else {
             return Ok(None);
         };

@@ -132,9 +132,9 @@ impl GemmQType {
     /// default on Ampere+ (`FIFI_CUDA_GEMM_Q_CODEBOOK=0` rolls back to `gemm_dq`).
     pub(crate) fn of_prefill(ty: QuantType) -> Option<Self> {
         Self::of(ty).or_else(|| {
-            let enabled = std::env::var_os("FIFI_CUDA_GEMM_Q_CODEBOOK")
-                .is_none_or(|v| v.to_str() != Some("0"));
-            enabled.then(|| Self::of_codebook(ty)).flatten()
+            codebook_prefill_enabled()
+                .then(|| Self::of_codebook(ty))
+                .flatten()
         })
     }
 
@@ -228,6 +228,12 @@ pub(crate) struct GemmQDenseNeeds {
     pub(crate) w: usize,
     pub(crate) y: usize,
     pub(crate) dst: usize,
+}
+
+/// Whether codebook weight formats take the `gemm_q` prefill path: default on Ampere+, and
+/// `FIFI_CUDA_GEMM_Q_CODEBOOK=0` rolls back to `gemm_dq`.
+pub(crate) fn codebook_prefill_enabled() -> bool {
+    std::env::var_os("FIFI_CUDA_GEMM_Q_CODEBOOK").is_none_or(|v| v.to_str() != Some("0"))
 }
 
 fn rule(tag: &str, detail: &str) -> EngError {

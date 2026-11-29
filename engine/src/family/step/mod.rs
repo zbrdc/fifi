@@ -229,6 +229,8 @@ pub(crate) mod spec_host;
 )]
 pub(crate) mod state;
 #[cfg(feature = "native-cuda")]
+pub(crate) mod state_disk;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod stepper;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod tail;

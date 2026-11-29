@@ -27,7 +27,7 @@ use crate::family::step::delta::{DeltaNames, Rule as DeltaRule, RuleNames as Del
 use crate::family::step::recipe::{Layer, Mixer, Site, Walk};
 use crate::family::step::rows::{Cuda as CudaDev, Device, Out as StepOut, Rows as StepRows};
 use crate::family::step::scratch::{Alloc, OnDevice, Zeroed};
-use crate::family::step::state::{Slots, StateSnapshot};
+use crate::family::step::state::{Slots, SnapshotShape, StateSnapshot};
 use crate::family::step::walk::{self, Half, Visits};
 use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
@@ -487,6 +487,40 @@ impl LoopStep<'_> {
     pub(crate) fn snapshot_bytes(&self, fed: usize) -> Result<usize, EngError> {
         self.state
             .snapshot_bytes(self.spec.heads_kv, self.spec.head_dim, self.q8_kv, fed)
+    }
+
+    /// The parts of a prefix snapshot of this step and their sizes.
+    pub(crate) fn snapshot_shape(&self) -> SnapshotShape {
+        self.state
+            .snapshot_shape(self.spec.heads_kv, self.spec.head_dim, self.q8_kv)
+    }
+
+    /// The choices this step resolved at open that change the numbers it computes, in words:
+    /// the cache form, the projection routes of a decode row and of a prefill chunk, the rows of
+    /// a chunk and the routing of a two-stream range. A prefix kept outside the process is named
+    /// by them, so a load that computes otherwise never reads one.
+    pub(crate) fn numeric_path(&self) -> String {
+        format!(
+            "kv {}; decode projections {}; chunk projections {}; prefill rows {PREFILL_ROWS}; routing {:?}",
+            if self.q8_kv { "int8-g32" } else { "f16" },
+            if self.dq {
+                "f32 decode matvec"
+            } else {
+                "q8_1 matvec"
+            },
+            if self.exact_chunks {
+                "dequantizing gemm"
+            } else {
+                "mmq"
+            },
+            self.routing,
+        )
+    }
+
+    /// Whether dormant KV recall runs: it keeps part of the cache in places a prefix snapshot
+    /// does not copy.
+    pub(crate) fn dormant_recall(&self) -> bool {
+        self.dormant.is_some()
     }
 
     /// Exports the active sequence's delta-rule buffers and first `fed` KV positions into a

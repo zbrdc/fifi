@@ -109,7 +109,7 @@ Environment overrides: `FIFI_KV_CACHE` (`0`/`1`), `FIFI_KV_CACHE_DIR`, `FIFI_KV_
 Legacy `Q36_KV_CACHE_*` names also work.
 Run `enginesrv --config <file> --purge-kv-cache` to clear existing cache directories before starting.
 
-While the cache is effectively on (by default, with prefix reuse on), Qwen3.6 starts on the resident CUDA path that writes it, and the startup log says so. `FIFI_KV_CACHE=0` or `"enabled": false` keeps the shared step, which reuses prefixes from host memory only.
+While the cache is effectively on (by default, with prefix reuse on), Qwen3.6 starts on the resident CUDA path that writes it, and the startup log says so. `FIFI_KV_CACHE=0` or `"enabled": false` keeps the shared step, which then reuses prefixes from host memory only. The pooled shared step has a disk tier of its own, under the same directory and quota; until it is qualified it runs only when `FIFI_Q36_SHARED_STEP=1` asks for the shared step.
 
 Entries hold exact tokens and state, verified on read with CRC32C, SHA-256, and load-identity digests.
 Writes occur only under host memory pressure or on graceful shutdown (`SIGINT`/`SIGTERM`), skipping entries under 1,024 positions and keeping 512 MiB free on disk.

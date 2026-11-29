@@ -362,16 +362,29 @@ impl State<DefaultBuffer> {
         Ok(grown)
     }
 
-    /// Exact host byte size of a full CUDA state snapshot (delta-rule buffers plus the first
-    /// `fed` positions of every attention key/value plane).
+    /// The parts of a snapshot of this state, in the order its buffer holds them (see
+    /// [`SnapshotShape`]).
     #[cfg(feature = "native-cuda")]
-    pub(crate) fn snapshot_bytes(
+    pub(crate) fn snapshot_shape(
         &self,
         kv_heads: usize,
         head_dim: usize,
         q8_kv: bool,
-        fed: usize,
-    ) -> Result<usize, EngError> {
+    ) -> SnapshotShape {
+        SnapshotShape {
+            ring: self.ring.as_ref().map(|buffer| buffer.bytes()),
+            record: self.record.as_ref().map(|buffer| buffer.bytes()),
+            values: self.values.iter().map(Option::is_some).collect(),
+            kv_heads,
+            head_dim,
+            q8_kv,
+        }
+    }
+
+    /// Refuses a snapshot of `fed` positions that this state cannot give: more positions than it
+    /// holds, or an int8 cache whose head width the 32-value scale groups do not divide.
+    #[cfg(feature = "native-cuda")]
+    fn check_snapshot(&self, head_dim: usize, q8_kv: bool, fed: usize) -> Result<(), EngError> {
         if fed > self.rows {
             return Err(EngError::BadRequest(format!(
                 "step state snapshot: fed {fed} exceeds capacity {} rows",
@@ -383,30 +396,32 @@ impl State<DefaultBuffer> {
                 "step state snapshot: q8 head_dim {head_dim} must be a multiple of 32"
             )));
         }
-        let plane = snapshot_plane_bytes(fed, kv_heads, head_dim, q8_kv)?;
-        let mut total = self
-            .ring
-            .as_ref()
-            .map_or(0usize, |b| b.bytes())
-            .checked_add(self.record.as_ref().map_or(0usize, |b| b.bytes()))
-            .ok_or_else(|| EngError::MemoryPlan("step state snapshot size overflows".into()))?;
-        for (k, v) in self.keys.iter().zip(&self.values) {
-            let _ = k;
-            total = total
-                .checked_add(plane)
-                .ok_or_else(|| EngError::MemoryPlan("step state snapshot size overflows".into()))?;
-            if v.is_some() {
-                total = total.checked_add(plane).ok_or_else(|| {
-                    EngError::MemoryPlan("step state snapshot size overflows".into())
-                })?;
-            }
+        if self.keys.len() != self.values.len() {
+            return Err(EngError::BadRequest(
+                "step state snapshot: attention visit count mismatch".into(),
+            ));
         }
-        Ok(total)
+        Ok(())
+    }
+
+    /// Exact host byte size of a full CUDA state snapshot (delta-rule buffers plus the first
+    /// `fed` positions of every attention key/value plane).
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn snapshot_bytes(
+        &self,
+        kv_heads: usize,
+        head_dim: usize,
+        q8_kv: bool,
+        fed: usize,
+    ) -> Result<usize, EngError> {
+        self.check_snapshot(head_dim, q8_kv, fed)?;
+        self.snapshot_shape(kv_heads, head_dim, q8_kv).bytes(fed)
     }
 
     /// Exports the delta-rule buffers and the first `fed` positions of every attention key/value
     /// plane into a self-contained host [`StateSnapshot`], independent of `self.rows` so it can be
-    /// restored into any pooled session whose capacity is at least `fed`.
+    /// restored into any pooled session whose capacity is at least `fed`. Every part is read into
+    /// one allocation, in the order [`SnapshotShape`] names.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn export_cuda_snapshot(
         &self,
@@ -416,23 +431,14 @@ impl State<DefaultBuffer> {
         q8_kv: bool,
         fed: usize,
     ) -> Result<StateSnapshot, EngError> {
-        let _ = self.snapshot_bytes(kv_heads, head_dim, q8_kv, fed)?;
-        let read_full = |buf: &DefaultBuffer| -> Result<Vec<u8>, EngError> {
-            let mut out = try_alloc_zeroed(buf.bytes())?;
-            if !out.is_empty() {
-                buf.read_at(stream, 0, &mut out)?;
-            }
-            Ok(out)
-        };
-        let ring = self.ring.as_ref().map(read_full).transpose()?;
-        let record = self.record.as_ref().map(read_full).transpose()?;
-
+        self.check_snapshot(head_dim, q8_kv, fed)?;
+        let shape = self.snapshot_shape(kv_heads, head_dim, q8_kv);
+        let mut data = try_alloc_zeroed(shape.bytes(fed)?)?;
         let plane_len = snapshot_plane_bytes(fed, kv_heads, head_dim, q8_kv)?;
-        let read_plane = |buf: &DefaultBuffer| -> Result<Vec<u8>, EngError> {
+        let read_plane = |buf: &DefaultBuffer, out: &mut [u8]| -> Result<(), EngError> {
             if fed == 0 {
-                return Ok(Vec::new());
+                return Ok(());
             }
-            let mut out = try_alloc_zeroed(plane_len)?;
             if q8_kv {
                 let code_row = head_dim;
                 let code_len = fed * code_row;
@@ -455,32 +461,29 @@ impl State<DefaultBuffer> {
                     )?;
                 }
             } else {
-                buf.read_at(stream, 0, &mut out)?;
+                buf.read_at(stream, 0, out)?;
             }
-            Ok(out)
+            Ok(())
         };
-
-        let mut kv_planes = Vec::with_capacity(self.keys.len());
-        for (k, v) in self.keys.iter().zip(&self.values) {
-            let k_bytes = read_plane(k)?;
-            let v_bytes = v.as_ref().map(read_plane).transpose()?;
-            kv_planes.push((k_bytes, v_bytes));
+        let mut rest: &mut [u8] = &mut data;
+        for buf in [&self.ring, &self.record].into_iter().flatten() {
+            let out = take_front(&mut rest, buf.bytes())?;
+            if !out.is_empty() {
+                buf.read_at(stream, 0, out)?;
+            }
         }
-
-        Ok(StateSnapshot {
-            fed,
-            kv_heads,
-            head_dim,
-            q8_kv,
-            ring,
-            record,
-            kv_planes,
-        })
+        for (k, v) in self.keys.iter().zip(&self.values) {
+            read_plane(k, take_front(&mut rest, plane_len)?)?;
+            if let Some(v) = v {
+                read_plane(v, take_front(&mut rest, plane_len)?)?;
+            }
+        }
+        StateSnapshot::from_parts(shape, fed, data)
     }
 
-    /// Restores a host [`StateSnapshot`] into this device state on `stream`. Validates all shapes
-    /// and byte lengths before enqueueing any device write, and zeroes the state if a write fails
-    /// mid-way so partial bytes cannot be observed.
+    /// Restores a host [`StateSnapshot`] into this device state on `stream`. Checks the
+    /// snapshot's parts against this state's before enqueueing any device write, and zeroes the
+    /// state if a write fails mid-way so partial bytes cannot be observed.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn import_cuda_snapshot(
         &self,
@@ -496,45 +499,13 @@ impl State<DefaultBuffer> {
                 snap.fed, self.rows
             )));
         }
-        if snap.kv_heads != kv_heads || snap.head_dim != head_dim || snap.q8_kv != q8_kv {
+        self.check_snapshot(head_dim, q8_kv, snap.fed)?;
+        if snap.shape != self.snapshot_shape(kv_heads, head_dim, q8_kv) {
             return Err(EngError::BadRequest(
-                "step state restore: snapshot KV geometry does not match session".into(),
+                "step state restore: the snapshot's parts do not match the session's".into(),
             ));
         }
-        let check_opt =
-            |dst: &Option<DefaultBuffer>, src: &Option<Vec<u8>>, what: &str| -> Result<(), EngError> {
-                match (dst, src) {
-                    (Some(b), Some(v)) if b.bytes() == v.len() => Ok(()),
-                    (None, None) => Ok(()),
-                    _ => Err(EngError::BadRequest(format!(
-                        "step state restore: mismatched {what} buffer shape"
-                    ))),
-                }
-            };
-        check_opt(&self.ring, &snap.ring, "delta ring")?;
-        check_opt(&self.record, &snap.record, "delta record")?;
-        if snap.kv_planes.len() != self.keys.len() || self.keys.len() != self.values.len() {
-            return Err(EngError::BadRequest(
-                "step state restore: attention visit count mismatch".into(),
-            ));
-        }
-        let expected_plane = snapshot_plane_bytes(snap.fed, kv_heads, head_dim, q8_kv)?;
-        for ((sk, sv), dv) in snap.kv_planes.iter().zip(&self.values) {
-            if sk.len() != expected_plane {
-                return Err(EngError::BadRequest(
-                    "step state restore: key plane byte length mismatch".into(),
-                ));
-            }
-            match (sv, dv) {
-                (Some(v), Some(_)) if v.len() == expected_plane => {}
-                (None, None) => {}
-                _ => {
-                    return Err(EngError::BadRequest(
-                        "step state restore: value plane shape mismatch".into(),
-                    ));
-                }
-            }
-        }
+        let parts = snap.parts()?;
 
         let write_plane = |buf: &DefaultBuffer, src: &[u8]| -> Result<(), EngError> {
             if snap.fed == 0 {
@@ -568,21 +539,15 @@ impl State<DefaultBuffer> {
         };
 
         let result = (|| -> Result<(), EngError> {
-            if let (Some(dst), Some(src)) = (&self.ring, &snap.ring)
-                && !src.is_empty()
-            {
-                dst.write_at_enqueue(stream, 0, src)?;
+            for (dst, src) in [(&self.ring, parts.ring), (&self.record, parts.record)] {
+                if let (Some(dst), Some(src)) = (dst, src)
+                    && !src.is_empty()
+                {
+                    dst.write_at_enqueue(stream, 0, src)?;
+                }
             }
-            if let (Some(dst), Some(src)) = (&self.record, &snap.record)
-                && !src.is_empty()
-            {
-                dst.write_at_enqueue(stream, 0, src)?;
-            }
-            for ((k_dst, v_dst), (k_src, v_src)) in self
-                .keys
-                .iter()
-                .zip(&self.values)
-                .zip(&snap.kv_planes)
+            for ((k_dst, v_dst), (k_src, v_src)) in
+                self.keys.iter().zip(&self.values).zip(&parts.planes)
             {
                 write_plane(k_dst, k_src)?;
                 if let (Some(vd), Some(vs)) = (v_dst, v_src) {
@@ -607,38 +572,247 @@ impl State<DefaultBuffer> {
     }
 }
 
-/// Self-contained host snapshot of a CUDA [`State`] at `fed` committed positions, including both
-/// delta-rule recurrent buffers and the first `fed` positions of every attention key/value plane.
+/// What a [`StateSnapshot`] holds, in the order of its buffer: the delta-rule ring and the record
+/// (when the state carries them, each whole), then for every attention visit the first `fed`
+/// positions of its key plane and, when the visit keeps one apart, of its value plane. A plane of
+/// `fed` positions is `fed * kv_heads * head_dim` f16 values cell-major, or for the int8 cache the
+/// codes of every head (`fed * head_dim` each) followed by the f16 scales of every head (one per 32
+/// values).
 #[cfg(feature = "native-cuda")]
-pub(crate) struct StateSnapshot {
-    fed: usize,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotShape {
+    ring: Option<usize>,
+    record: Option<usize>,
+    /// One per attention visit: whether it keeps a value plane apart from its keys.
+    values: Vec<bool>,
     kv_heads: usize,
     head_dim: usize,
     q8_kv: bool,
-    ring: Option<Vec<u8>>,
-    record: Option<Vec<u8>>,
-    kv_planes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+/// What one part of a [`StateSnapshot`]'s buffer holds.
+#[cfg(feature = "native-cuda")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartKind {
+    /// The delta-rule convolution rings: the same size at any length.
+    Ring,
+    /// The delta-rule recurrent records: the same size at any length.
+    Record,
+    /// One attention visit's keys of the stored positions.
+    Keys,
+    /// One attention visit's values of the stored positions.
+    Values,
+}
+
+/// One part of a [`StateSnapshot`]'s buffer and its bytes.
+#[cfg(feature = "native-cuda")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SnapshotPart {
+    pub(crate) kind: PartKind,
+    pub(crate) bytes: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+impl SnapshotShape {
+    /// A shape of the given parts, for the tests of the code that lays snapshots out.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        ring: Option<usize>,
+        record: Option<usize>,
+        values: Vec<bool>,
+        kv_heads: usize,
+        head_dim: usize,
+        q8_kv: bool,
+    ) -> Self {
+        Self {
+            ring,
+            record,
+            values,
+            kv_heads,
+            head_dim,
+            q8_kv,
+        }
+    }
+
+    /// The parts of a snapshot of `fed` positions, in the order its buffer holds them.
+    pub(crate) fn parts(&self, fed: usize) -> Result<Vec<SnapshotPart>, EngError> {
+        let plane = snapshot_plane_bytes(fed, self.kv_heads, self.head_dim, self.q8_kv)?;
+        let mut parts = Vec::with_capacity(2 + 2 * self.values.len());
+        let fixed = [(PartKind::Ring, self.ring), (PartKind::Record, self.record)];
+        for (kind, bytes) in fixed {
+            if let Some(bytes) = bytes {
+                parts.push(SnapshotPart { kind, bytes });
+            }
+        }
+        for &has_values in &self.values {
+            parts.push(SnapshotPart {
+                kind: PartKind::Keys,
+                bytes: plane,
+            });
+            if has_values {
+                parts.push(SnapshotPart {
+                    kind: PartKind::Values,
+                    bytes: plane,
+                });
+            }
+        }
+        Ok(parts)
+    }
+
+    /// The bytes of a snapshot of `fed` positions.
+    pub(crate) fn bytes(&self, fed: usize) -> Result<usize, EngError> {
+        self.parts(fed)?
+            .iter()
+            .try_fold(0usize, |total, part| total.checked_add(part.bytes))
+            .ok_or_else(|| EngError::MemoryPlan("step state snapshot size overflows".into()))
+    }
+
+    /// The shape in words, for the name of the entries a load keeps outside the process: two
+    /// loads whose snapshots are laid out differently never share one.
+    pub(crate) fn describe(&self) -> String {
+        let visits: String = self
+            .values
+            .iter()
+            .map(|&has_values| if has_values { 'b' } else { 'k' })
+            .collect();
+        let planes = if self.q8_kv {
+            "int8 codes of every head then f16 scales per 32 values"
+        } else {
+            "f16 cell-major"
+        };
+        format!(
+            "ring {:?} B; record {:?} B; attention visits {visits} (b keys and values, k keys only); {} kv heads of {} values, {planes}",
+            self.ring, self.record, self.kv_heads, self.head_dim
+        )
+    }
+}
+
+/// Self-contained host snapshot of a CUDA [`State`] at `fed` committed positions: the delta-rule
+/// buffers and the first `fed` positions of every attention key/value plane, back to back in one
+/// buffer in the order [`SnapshotShape`] names. The buffer has a second owner while the disk
+/// tier's writer copies it out, so a spill reads it in place and a disk read becomes it whole.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct StateSnapshot {
+    fed: usize,
+    shape: SnapshotShape,
+    data: std::rc::Rc<Vec<u8>>,
+}
+
+/// The parts of a [`StateSnapshot`]'s buffer.
+#[cfg(feature = "native-cuda")]
+struct SnapshotParts<'a> {
+    ring: Option<&'a [u8]>,
+    record: Option<&'a [u8]>,
+    planes: Vec<(&'a [u8], Option<&'a [u8]>)>,
 }
 
 #[cfg(feature = "native-cuda")]
 impl StateSnapshot {
+    /// The snapshot of `fed` positions whose buffer is `data`, laid out as `shape` says; refuses
+    /// a buffer of another length.
+    pub(crate) fn from_parts(
+        shape: SnapshotShape,
+        fed: usize,
+        data: Vec<u8>,
+    ) -> Result<Self, EngError> {
+        let want = shape.bytes(fed)?;
+        if data.len() != want {
+            return Err(EngError::BadRequest(format!(
+                "step state snapshot: {fed} positions hold {want} B, not {}",
+                data.len()
+            )));
+        }
+        Ok(Self {
+            fed,
+            shape,
+            data: std::rc::Rc::new(data),
+        })
+    }
+
     /// Committed sequence positions stored in this snapshot.
     pub(crate) fn fed(&self) -> usize {
         self.fed
     }
 
+    /// How the buffer is laid out.
+    pub(crate) fn shape(&self) -> &SnapshotShape {
+        &self.shape
+    }
+
     /// Total host payload bytes owned by this snapshot.
     pub(crate) fn payload_bytes(&self) -> u64 {
-        let mut total = self.ring.as_ref().map_or(0u64, |v| v.len() as u64);
-        total = total.saturating_add(self.record.as_ref().map_or(0u64, |v| v.len() as u64));
-        for (k, v) in &self.kv_planes {
-            total = total.saturating_add(k.len() as u64);
-            if let Some(v) = v {
-                total = total.saturating_add(v.len() as u64);
-            }
-        }
-        total
+        self.data.len() as u64
     }
+
+    /// A second owner of the buffer, for a writer that copies it out after the store lets go.
+    pub(crate) fn hold(&self) -> std::rc::Rc<Vec<u8>> {
+        std::rc::Rc::clone(&self.data)
+    }
+
+    /// The buffer, for the tests of the code that writes and reads it.
+    #[cfg(test)]
+    pub(crate) fn buffer(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The buffer cut into its parts.
+    fn parts(&self) -> Result<SnapshotParts<'_>, EngError> {
+        let shape = &self.shape;
+        let plane = snapshot_plane_bytes(self.fed, shape.kv_heads, shape.head_dim, shape.q8_kv)?;
+        let mut rest: &[u8] = &self.data;
+        let ring = shape
+            .ring
+            .map(|len| split_front(&mut rest, len))
+            .transpose()?;
+        let record = shape
+            .record
+            .map(|len| split_front(&mut rest, len))
+            .transpose()?;
+        let mut planes = Vec::with_capacity(shape.values.len());
+        for &has_values in &shape.values {
+            let keys = split_front(&mut rest, plane)?;
+            let values = has_values
+                .then(|| split_front(&mut rest, plane))
+                .transpose()?;
+            planes.push((keys, values));
+        }
+        if !rest.is_empty() {
+            return Err(EngError::BadRequest(
+                "step state snapshot: the buffer is longer than its parts".into(),
+            ));
+        }
+        Ok(SnapshotParts {
+            ring,
+            record,
+            planes,
+        })
+    }
+}
+
+/// The first `len` bytes of `rest`, which then starts after them.
+#[cfg(feature = "native-cuda")]
+fn take_front<'a>(rest: &mut &'a mut [u8], len: usize) -> Result<&'a mut [u8], EngError> {
+    if len > rest.len() {
+        return Err(EngError::MemoryPlan(
+            "step state snapshot: a part runs past the buffer".into(),
+        ));
+    }
+    let (front, back) = std::mem::take(rest).split_at_mut(len);
+    *rest = back;
+    Ok(front)
+}
+
+/// [`take_front`] of a buffer that is only read.
+#[cfg(feature = "native-cuda")]
+fn split_front<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a [u8], EngError> {
+    if len > rest.len() {
+        return Err(EngError::BadRequest(
+            "step state snapshot: a part runs past the buffer".into(),
+        ));
+    }
+    let (front, back) = std::mem::take(rest).split_at(len);
+    *rest = back;
+    Ok(front)
 }
 
 #[cfg(feature = "native-cuda")]
