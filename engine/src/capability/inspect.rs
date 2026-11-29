@@ -72,6 +72,38 @@ pub struct ModelInspection {
 }
 
 impl ModelInspection {
+    /// Identifies a candidate family from `config.json` `model_type` metadata when exactly one
+    /// registered family matches. Conflicting evidence returns `None` rather than choosing by row
+    /// order; only that family's loader establishes compatibility or memory fit.
+    pub(crate) fn detected_family(&self) -> Option<&'static str> {
+        use crate::family::{QWEN3_6_35B_A3B, QWEN3_8_27B_DENSE, QWEN3_8_FLASH_NEXT};
+        let families: &[(&str, &[&str])] = &[
+            (QWEN3_6_35B_A3B.name, QWEN3_6_35B_A3B.model_types),
+            (QWEN3_8_27B_DENSE.name, QWEN3_8_27B_DENSE.model_types),
+            (QWEN3_8_FLASH_NEXT.name, QWEN3_8_FLASH_NEXT.model_types),
+            (crate::family::flint::FAMILY, &["flint"]),
+            (
+                crate::family::nemotron::nemotron35::factory::FAMILY,
+                &["nemotron_h_omni"],
+            ),
+            (
+                crate::family::gemma::gemma4::FAMILY,
+                &["gemma4_unified", "gemma4_unified_text"],
+            ),
+            (
+                crate::family::inkling2::FAMILY,
+                &[crate::family::inkling2::FAMILY],
+            ),
+        ];
+        let mut matches = families.iter().filter(|(_, types)| {
+            self.config_model_types
+                .iter()
+                .any(|seen| types.contains(&seen.as_str()))
+        });
+        let (family, _) = matches.next()?;
+        matches.next().is_none().then_some(*family)
+    }
+
     pub(crate) fn has_inkling_safetensors(&self) -> bool {
         self.safetensors_files > 0
             && self

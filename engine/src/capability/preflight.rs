@@ -703,51 +703,14 @@ fn identify_family(
         ));
         return None;
     }
-    if inspection
-        .config_model_types
-        .iter()
-        .any(|model| model == crate::family::inkling2::FAMILY)
-    {
+    // Inference, deliberately narrow: only an unambiguous `config.json`
+    // model_type that exactly one registered family accepts. Conflicting
+    // evidence asks the user to name the family rather than guessing.
+    if let Some(family) = inspection.detected_family() {
         checks.push(Check::new(
             "family",
             CheckStatus::Pass,
-            "config.json model_type matches inkling2_loop".to_string(),
-        ));
-        return Some(crate::family::inkling2::FAMILY.to_string());
-    }
-    // Inference, deliberately narrow: only a `config.json` model_type that
-    // a family's spec itself accepts. Anything else asks the user to name
-    // the family rather than guessing at GB-scale consequences.
-    let spec = crate::family::spec::QWEN3_6_35B_A3B;
-    if inspection
-        .config_model_types
-        .iter()
-        .any(|t| spec.model_types.contains(&t.as_str()))
-    {
-        checks.push(Check::new(
-            "family",
-            CheckStatus::Pass,
-            format!(
-                "config.json model_type matches {}",
-                crate::family::qwen::qwen36::factory::FAMILY
-            ),
-        ));
-        return Some(crate::family::qwen::qwen36::factory::FAMILY.to_string());
-    }
-    let by_architecture = inspection.gguf_files.iter().find_map(|fact| {
-        crate::server::config::GGUF_ARCHITECTURE_FAMILIES
-            .iter()
-            .find(|(architecture, _)| fact.architecture.as_deref() == Some(*architecture))
-            .map(|&(architecture, family)| (fact, architecture, family))
-    });
-    if let Some((fact, architecture, family)) = by_architecture {
-        checks.push(Check::new(
-            "family",
-            CheckStatus::Pass,
-            format!(
-                "{} has architecture {architecture}, which is the {family} family",
-                fact.file
-            ),
+            format!("config.json model_type matches {family}"),
         ));
         return Some(family.to_string());
     }
@@ -2904,5 +2867,52 @@ mod tests {
         let (check, bytes) = super::gguf_admission_check(&first, None);
         assert_eq!(check.status, CheckStatus::Pass);
         assert_eq!(bytes, Some(7));
+    }
+
+    #[test]
+    fn preflight_identifies_each_real_registered_family_without_claiming_device_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in crate::capability::inspect::TOKENIZER_FILES {
+            std::fs::write(root.join(name), "{}").unwrap();
+        }
+        std::fs::write(root.join("model.safetensors"), b"fixture").unwrap();
+        for (kind, family) in [
+            ("flint", "flint"),
+            ("nemotron_h_omni", "nemotron35"),
+            ("qwen3_5_text", "qwen3_8_27b_dense"),
+            ("qwen3_5_moe", "qwen3_6_35b_a3b"),
+            ("qwen4_exp", "qwen3_8_flash_next"),
+            ("gemma4_unified", "gemma4"),
+            ("inkling2_loop", "inkling2_mini"),
+        ] {
+            std::fs::write(
+                root.join("config.json"),
+                serde_json::json!({"model_type": kind}).to_string(),
+            )
+            .unwrap();
+            let report = super::preflight(
+                root,
+                root,
+                &super::Candidate::default(),
+                &cuda_facts(1 << 30),
+            )
+            .unwrap();
+            assert_eq!(report.family.as_deref(), Some(family));
+        }
+        std::fs::write(
+            root.join("config.json"),
+            r#"{"model_type":"qwen3_5_moe","text_config":{"model_type":"qwen4_exp"}}"#,
+        )
+        .unwrap();
+        let report = super::preflight(
+            root,
+            root,
+            &super::Candidate::default(),
+            &cuda_facts(1 << 30),
+        )
+        .unwrap();
+        assert!(report.family.is_none());
+        assert_eq!(report.verdict, Verdict::Unsupported);
     }
 }
