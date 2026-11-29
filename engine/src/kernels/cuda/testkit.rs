@@ -179,6 +179,92 @@ pub(crate) fn device_present(test: &str) -> bool {
     }
 }
 
+/// The environment marker of a latching test's child run (see `latching_test_in_child`).
+#[cfg(feature = "cuda-arms-qualification")]
+const LATCHING_CHILD: &str = "INFERENCE_CUDA_LATCHING_CHILD";
+
+/// A latching test's child must finish within this long; on expiry the helper kills the child
+/// and fails the test. It is the same bound the other child helpers use (`resident_ops.rs:1612`,
+/// `step.rs:769`).
+#[cfg(feature = "cuda-arms-qualification")]
+const LATCHING_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Drains a child's pipe on its own thread, so a full pipe buffer cannot deadlock the parent
+/// (the pattern of `resident_ops.rs:1614`).
+#[cfg(feature = "cuda-arms-qualification")]
+fn drain<R: std::io::Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
+/// Runs a test whose body deliberately triggers a native refusal in a child process of the test
+/// executable. A native refusal latches the CUDA backend terminal for the whole process
+/// (`native.rs`), so in a one-process suite run every later device test would fail on the
+/// latch. The pattern is `fault.rs:105`'s `run_child`
+/// (CUDA) and `resident_ops.rs:1624`'s `delegated_to_child` (MLX): re-run the test executable on
+/// this one test.
+///
+/// `path` is the test's full path below the crate. Returns `true` in the child, where the caller
+/// runs its body. In the parent it runs the child with `--exact path` under a deadline, checks
+/// that the child passed and printed every string of `expect` (the refusal text), prints the
+/// child's output so the text reaches the suite log, and returns `false`.
+#[cfg(feature = "cuda-arms-qualification")]
+pub(super) fn latching_test_in_child(path: &str, expect: &[&str]) -> bool {
+    if std::env::var(LATCHING_CHILD).is_ok_and(|name| name == path) {
+        return true;
+    }
+    let exe = std::env::current_exe().expect("the test executable");
+    let mut child = std::process::Command::new(exe)
+        .args(["--exact", path, "--test-threads=1", "--nocapture"])
+        .env(LATCHING_CHILD, path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the latching test's child process");
+    let stdout = drain(child.stdout.take().expect("the child's stdout pipe"));
+    let stderr = drain(child.stderr.take().expect("the child's stderr pipe"));
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the child's status") {
+            break Some(status);
+        }
+        if started.elapsed() >= LATCHING_DEADLINE {
+            child.kill().expect("kill the latching test's child");
+            child.wait().expect("reap the latching test's child");
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let captured = format!(
+        "{} {}",
+        stdout.join().expect("the child's stdout reader"),
+        stderr.join().expect("the child's stderr reader")
+    );
+    let Some(status) = status else {
+        panic!(
+            "the latching test's child did not finish within {LATCHING_DEADLINE:?} and was \
+             killed:\n{captured}"
+        );
+    };
+    // A renamed test makes the child run nothing and exit 0, so require libtest's summary of
+    // exactly one passed test (the MLX helpers' "1 passed" check, narrowed).
+    assert!(
+        status.success() && captured.contains("test result: ok. 1 passed"),
+        "the latching test must pass in its child: {captured}"
+    );
+    for text in expect {
+        assert!(
+            captured.contains(text),
+            "the child must print {text:?}: {captured}"
+        );
+    }
+    println!("latching test child {path}:\n{captured}");
+    false
+}
+
 /// Deterministic xorshift64* generator for the test data of the resident kernels. The
 /// kernel test modules draw from it instead of keeping local copies; one seed always gives one
 /// sequence, so a failing case replays.
