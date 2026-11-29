@@ -70,6 +70,63 @@ impl RopeScaleOverride {
     }
 }
 
+/// Maximum opt-in YaRN factor admitted via `FIFI_STEP_YARN_FACTOR`.
+const MAX_ENV_YARN_FACTOR: f64 = 4.0;
+
+/// Parses a `FIFI_STEP_YARN_FACTOR` value into an optional [`RopeScaleOverride`].
+/// Returns `Ok(None)` for `1.0` (unscaled) and refuses non-finite or out-of-range (`< 1.0` or
+/// `> 4.0`) values loudly.
+pub(crate) fn parse_scale_override(raw: &str) -> Result<Option<RopeScaleOverride>, EngError> {
+    let trimmed = raw.trim();
+    let factor = trimmed.parse::<f64>().map_err(|_| {
+        EngError::BadRequest(format!(
+            "FIFI_STEP_YARN_FACTOR={raw:?} is not a valid floating-point factor"
+        ))
+    })?;
+    if !factor.is_finite() || !(1.0..=MAX_ENV_YARN_FACTOR).contains(&factor) {
+        return Err(EngError::BadRequest(format!(
+            "FIFI_STEP_YARN_FACTOR={factor} must be finite and in 1.0..={MAX_ENV_YARN_FACTOR}"
+        )));
+    }
+    if (factor - 1.0).abs() <= f64::EPSILON {
+        return Ok(None);
+    }
+    Ok(Some(RopeScaleOverride::with_factor(factor)))
+}
+
+/// Reads optional `FIFI_STEP_YARN_FACTOR` (default unset / off) for opt-in YaRN context
+/// extension across unified `family/step` models.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "read by CUDA recipe and serve paths; parser is unit-tested on all targets"
+    )
+)]
+pub(crate) fn env_scale_override() -> Result<Option<RopeScaleOverride>, EngError> {
+    let Some(raw) = std::env::var_os("FIFI_STEP_YARN_FACTOR") else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| EngError::BadRequest("FIFI_STEP_YARN_FACTOR must be UTF-8".into()))?;
+    parse_scale_override(text)
+}
+
+/// Scales a checkpoint's trained context ceiling by an optional [`RopeScaleOverride`], capped at
+/// `1_048_576` tokens (`1M`). Returns `trained` unchanged when `override_opt` is `None`.
+pub(crate) fn scaled_context_ceiling(trained: u32, override_opt: Option<RopeScaleOverride>) -> u32 {
+    const HARD_CAP: u32 = 1_048_576;
+    let Some(ov) = override_opt else {
+        return trained;
+    };
+    let scaled = (f64::from(trained) * ov.factor).floor();
+    if !scaled.is_finite() || scaled <= f64::from(trained) {
+        return trained;
+    }
+    (scaled as u64).min(u64::from(HARD_CAP)) as u32
+}
+
 /// Explicit summary of active RoPE scaling parameters for run reports and scorecards.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct YarnReport {
@@ -1315,5 +1372,46 @@ mod tests {
             .expect("rope_freqs.weight must fail");
         assert!(matches!(err, EngError::Checkpoint(_)), "{err:?}");
         assert!(err.describe().contains("rope_freqs.weight"));
+
+        // 5. Opt-in override extends unscaled qwen35moe and refuses built-in YaRN.
+        use crate::family::qwen::recipe::routed_experts_with_override;
+        let ext =
+            routed_experts_with_override(&unscaled, Some(RopeScaleOverride::with_factor(2.0)))
+                .expect("unscaled qwen35moe accepts 2x YaRN override");
+        assert_eq!(ext.rope.factor, 2.0);
+        assert_eq!(ext.shape.context, 65_536);
+        let err =
+            routed_experts_with_override(&yarn_header, Some(RopeScaleOverride::with_factor(2.0)))
+                .err()
+                .expect("override on built-in YaRN must fail closed");
+        assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+    }
+
+    #[test]
+    fn parse_scale_override_and_context_ceiling_pin_bounds() {
+        assert_eq!(parse_scale_override("1.0").unwrap(), None);
+        assert_eq!(
+            parse_scale_override("2.0").unwrap(),
+            Some(RopeScaleOverride::with_factor(2.0))
+        );
+        assert_eq!(
+            parse_scale_override(" 4 ").unwrap(),
+            Some(RopeScaleOverride::with_factor(4.0))
+        );
+        for bad in ["0.5", "0", "-2", "4.1", "NaN", "inf", "abc", ""] {
+            assert!(
+                matches!(parse_scale_override(bad), Err(EngError::BadRequest(_))),
+                "expected BadRequest for {bad:?}"
+            );
+        }
+        assert_eq!(scaled_context_ceiling(262_144, None), 262_144);
+        assert_eq!(
+            scaled_context_ceiling(262_144, Some(RopeScaleOverride::with_factor(2.0))),
+            524_288
+        );
+        assert_eq!(
+            scaled_context_ceiling(524_288, Some(RopeScaleOverride::with_factor(4.0))),
+            1_048_576
+        );
     }
 }

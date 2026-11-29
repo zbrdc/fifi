@@ -93,6 +93,13 @@ pub(crate) const ROUTED_EXPERTS: &str = "qwen35moe";
 /// expert, and rotary parameters (including optional YaRN scaling) are validated through
 /// [`crate::family::yarn_policy::YarnPolicy`]. Refuses a header of another architecture.
 pub(crate) fn routed_experts(header: &GgufHeader) -> Result<Model, EngError> {
+    routed_experts_with_override(header, crate::family::yarn_policy::env_scale_override()?)
+}
+
+pub(crate) fn routed_experts_with_override(
+    header: &GgufHeader,
+    scale_override: Option<crate::family::yarn_policy::RopeScaleOverride>,
+) -> Result<Model, EngError> {
     let arch = ROUTED_EXPERTS;
     let reject = |what: String| EngError::Checkpoint(format!("{arch}: {what}"));
     if header.meta("general.architecture") != Some(&MetaValue::String(arch.to_owned())) {
@@ -147,8 +154,26 @@ pub(crate) fn routed_experts(header: &GgufHeader) -> Result<Model, EngError> {
         context,
         eps: real("attention.layer_norm_rms_epsilon")?,
     };
-    let yarn = crate::family::yarn_policy::YarnPolicy::from_header_for_arch(header, arch, None)?;
+    if scale_override.is_some()
+        && matches!(
+            header.meta(&format!("{arch}.rope.scaling.type")),
+            Some(MetaValue::String(kind)) if kind == "yarn"
+        )
+    {
+        return Err(EngError::BadRequest(format!(
+            "FIFI_STEP_YARN_FACTOR cannot override {arch} checkpoints with built-in YaRN scaling"
+        )));
+    }
+    let yarn =
+        crate::family::yarn_policy::YarnPolicy::from_header_for_arch(header, arch, scale_override)?;
     yarn.checked_for_head_dim(head_dim, arch)?;
+    let mut shape = shape;
+    if scale_override.is_some() {
+        shape.context = crate::family::yarn_policy::scaled_context_ceiling(
+            u32::try_from(context).unwrap_or(u32::MAX),
+            scale_override,
+        ) as usize;
+    }
     Ok(Model {
         family: "qwen",
         shape,

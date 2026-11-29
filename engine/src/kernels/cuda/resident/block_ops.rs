@@ -275,7 +275,7 @@ impl<'b> BlockOp<'b> {
         if n != 1
             || !(MLA_GROUP..=256).contains(&heads)
             || !heads.is_multiple_of(MLA_GROUP)
-            || !(1..=64).contains(&splits)
+            || !(1..=128).contains(&splits)
             || cells == 0
             || (pos_word.is_none() && pos >= cells)
         {

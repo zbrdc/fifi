@@ -93,7 +93,24 @@ pub(crate) fn start(
     trained: u32,
     context_limit: Option<u32>,
 ) -> Result<(Engine, u32), EngError> {
-    bounded_context("card", context_limit, trained)?;
+    let yarn_override = crate::family::yarn_policy::env_scale_override()?;
+    if yarn_override.is_some() {
+        let header = crate::weights::shared_header(&file, limits.max_header_bytes)?;
+        let is_routed = header.meta("general.architecture")
+            == Some(&MetaValue::String(ROUTED_EXPERTS.to_owned()));
+        let has_yarn = matches!(
+            header.meta(&format!("{ROUTED_EXPERTS}.rope.scaling.type")),
+            Some(MetaValue::String(kind)) if kind == "yarn"
+        );
+        if !is_routed || has_yarn {
+            return Err(EngError::BadRequest(
+                "FIFI_STEP_YARN_FACTOR applies only to unscaled qwen35moe checkpoints".into(),
+            ));
+        }
+    }
+    let effective_trained =
+        crate::family::yarn_policy::scaled_context_ceiling(trained, yarn_override);
+    bounded_context("card", context_limit, effective_trained)?;
     let mut guard = BuildGuard::acquire()?;
     let requested = context_limit.map(|limit| limit as usize);
     spawn_planned_engine(PREFILL_ROWS, ready_note, "the card", move |_, announce| {
@@ -101,6 +118,7 @@ pub(crate) fn start(
         let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
         let gguf = Arc::new(GgufWeights::open_any_type(&file, limits, None)?);
         let (model, routing) = model_of(&gguf)?;
+        let planned_trained = (effective_trained as usize).min(model.shape.context);
         let loaded = load_model(&ctx, &gguf, &model)?;
         // Past this point the load is the process's: see the module note.
         guard.commit();
@@ -122,7 +140,7 @@ pub(crate) fn start(
             loaded,
             &model,
             routing,
-            trained as usize,
+            planned_trained,
             requested,
             base_free.saturating_add(table),
         ) {
@@ -132,7 +150,7 @@ pub(crate) fn start(
                 loaded,
                 &model,
                 routing,
-                trained as usize,
+                planned_trained,
                 requested,
                 DEVICE.runtime_overhead_floor,
             )?,

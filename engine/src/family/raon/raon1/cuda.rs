@@ -104,6 +104,32 @@ const KV_BYTES_PER_POSITION: u64 = SPEC.mla_layers.len() as u64 * MLA_ROW as u64
 const MIN_CONTEXT: usize = 2048;
 /// The model's trained context.
 const MAX_CONTEXT: usize = 262_144;
+/// Opt-in NoPE MLA extended context ceiling (`FIFI_RAON_MAX_CONTEXT`, default off).
+const EXTENDED_MAX_CONTEXT: usize = 524_288;
+
+fn parse_max_context(raw: &str) -> Result<usize, EngError> {
+    let val = raw.trim().parse::<usize>().map_err(|_| {
+        EngError::BadRequest(format!(
+            "FIFI_RAON_MAX_CONTEXT={raw:?} is not a valid integer"
+        ))
+    })?;
+    if !(MIN_CONTEXT..=EXTENDED_MAX_CONTEXT).contains(&val) || !val.is_multiple_of(256) {
+        return Err(EngError::BadRequest(format!(
+            "FIFI_RAON_MAX_CONTEXT={val} must be a multiple of 256 in {MIN_CONTEXT}..={EXTENDED_MAX_CONTEXT}"
+        )));
+    }
+    Ok(val)
+}
+
+fn planned_max_context() -> Result<usize, EngError> {
+    let Some(raw) = std::env::var_os("FIFI_RAON_MAX_CONTEXT") else {
+        return Ok(MAX_CONTEXT);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| EngError::BadRequest("FIFI_RAON_MAX_CONTEXT must be UTF-8".into()))?;
+    parse_max_context(text)
+}
 
 /// The recipe entry of layer `layer`.
 fn layer_recipe(spec: Raon1Spec, hy: &Hyper, layer: usize) -> Layer {
@@ -307,13 +333,14 @@ impl Raon1Device {
         let fixed =
             tensors + mla_factor_bytes + scratch_bytes + state_bytes(spec)? + DEVICE.raon_headroom;
         let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
+        let max_context = planned_max_context()?;
         let cells = crate::family::engine_announce::plan_context(
             "raon1",
             crate::family::engine_announce::ContextBudget {
                 free,
                 fixed,
                 per_position: KV_BYTES_PER_POSITION,
-                trained: MAX_CONTEXT,
+                trained: max_context,
                 requested: context_limit,
                 floor: MIN_CONTEXT,
                 align: 256,
@@ -371,7 +398,9 @@ impl Raon1Device {
         layers.iter().try_for_each(|l| l.check(&map, DELTA, None))?;
         let sc = scratch(&OnDevice(&ctx), vocab, fixup)?;
         let state = State::new(&Zeroed(OnDevice(&ctx)), slots(spec, cells))?;
-        let cache = ctx.upload(&vec![0u8; spec.mla_layers.len() * cells * MLA_ROW * 2])?;
+        let cache_bytes = spec.mla_layers.len() * cells * MLA_ROW * 2;
+        let cache = ctx.allocate(cache_bytes)?;
+        cache.zero_at(&stream, 0, cache_bytes)?;
         let params = ctx.allocate(STEP_PARAMS_BYTES)?;
         let tail = Tail::open_chunks(
             &ctx,
@@ -1041,4 +1070,20 @@ fn scratch<A: Alloc>(a: &A, vocab: usize, fixup: usize) -> Result<Scratch<A::Buf
         mla_gated: f(c * WIDTH)?,
         act_ffn: f(c * DENSE_INTER)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_max_context_pins_bounds() {
+        assert_eq!(parse_max_context("2048").unwrap(), 2048);
+        assert_eq!(parse_max_context("262144").unwrap(), 262_144);
+        assert_eq!(parse_max_context(" 524288 ").unwrap(), 524_288);
+        assert!(parse_max_context("1024").is_err());
+        assert!(parse_max_context("2049").is_err());
+        assert!(parse_max_context("524544").is_err());
+        assert!(parse_max_context("abc").is_err());
+    }
 }

@@ -990,7 +990,9 @@ fn the_decode_latent_score_and_step_kv_prep_match_the_row_path() {
         (16, 300, 32, false),
         (40, 1500, 16, true),
         (40, 1500, 64, true),
+        (40, 1500, 128, true),
         (64, 128, 16, true),
+        (64, 4100, 128, true),
         (72, 200, 16, true),
     ] {
         let shape = MlaShape {

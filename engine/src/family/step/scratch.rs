@@ -91,7 +91,11 @@ impl Alloc for OnDevice<'_> {
     }
 
     fn zeroed(&self, bytes: usize) -> Result<DeviceBuffer, EngError> {
-        self.0.upload(&vec![0u8; bytes])
+        let buf = self.0.allocate(bytes)?;
+        let stream = self.0.stream()?;
+        buf.zero_at(&stream, 0, bytes)?;
+        stream.synchronize()?;
+        Ok(buf)
     }
 }
 

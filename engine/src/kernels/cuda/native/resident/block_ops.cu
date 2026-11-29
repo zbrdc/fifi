@@ -820,7 +820,7 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
             const long long heads = i[0], rank = i[1], rope = i[2], splits = i[3];
             const long long pos = i[4], cells = i[5];
             if (heads < kMlaGroup || heads > 256 || heads % kMlaGroup != 0 || rank != kMlaRank ||
-                rope != kMlaRope || splits < 1 || splits > 64 || cells < 1 ||
+                rope != kMlaRope || splits < 1 || splits > 128 || cells < 1 ||
                 (p[3] == NULL && (pos < 0 || pos >= cells)))
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             slots.use(0, heads * (rank + rope) * 4, false);
@@ -887,7 +887,7 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
             const long long n = i[0], heads = i[1], rank = i[2], rope = i[3], pos0 = i[4];
             const long long splits = i[5], kps = i[6];
             if (n < 1 || n > 65536 || heads < kMlaGroup || heads > 256 || heads % kMlaGroup != 0 ||
-                rank != kMlaRank || rope != kMlaRope || pos0 < 0 || splits < 1 || splits > 64 ||
+                rank != kMlaRank || rope != kMlaRope || pos0 < 0 || splits < 1 || splits > 128 ||
                 kps < 32 || kps % 32 != 0 || splits * kps < pos0 + n)
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             slots.use(0, n * heads * (rank + rope) * 4, false);
@@ -957,7 +957,7 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
         case INFERENCE_CUDA_BLOCK_OP_MLA_REDUCE: {
             const long long n = i[0], heads = i[1], rank = i[2], splits = i[3];
             if (n < 1 || n > 65536 || heads < kMlaGroup || heads > 256 || heads % kMlaGroup != 0 ||
-                rank != kMlaRank || splits < 1 || splits > 64)
+                rank != kMlaRank || splits < 1 || splits > 128)
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             slots.use(0, n * (heads / kMlaGroup) * splits * kMlaGroup * kMlaPartStride * 4, false);
             slots.use(1, n * heads * rank * 4, true);

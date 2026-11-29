@@ -22,8 +22,9 @@ use crate::EngError;
 use crate::kernels::cuda::resident::block_ops::{BlockOp, MLA_GROUP, MlaShape};
 use crate::kernels::cuda::{DeviceBuffer, DeviceRange};
 
-/// The partial rows a visit may launch at most; the scratch is sized for them.
-pub(crate) const PART_ROWS: usize = 320;
+/// The partial rows a visit may launch at most; the scratch is sized for them (`1024 = 128`
+/// splits × 8 head groups, covering up to 64-head × 128-split decode in `16.125 MiB`).
+pub(crate) const PART_ROWS: usize = 1024;
 /// Maximum keys expanded per tile in unabsorbed chunk attention.
 pub(crate) const UNABSORBED_TILE_KEYS: usize = 4096;
 
@@ -35,7 +36,7 @@ const SPLIT_KEYS: usize = 1024;
 /// splits its keys so that every multiprocessor of a large card has a block.
 const SCORE_BLOCKS: usize = 160;
 /// The most key splits a score takes.
-const MAX_SPLITS: usize = 64;
+const MAX_SPLITS: usize = 128;
 
 /// The tensors of one layer.
 pub(crate) struct Names {
@@ -524,15 +525,20 @@ mod tests {
             0
         );
 
-        // Absorbed sub-tile cap is limited by part (64 rows), while absorbed (455) and mixed (512)
-        // hold more, so decode (1) and few-row (<=4) calls stay single-launch and larger exact
-        // chunks sub-tile in 64-row pieces without overflowing any buffer.
+        // Absorbed sub-tile cap is limited by part (204 rows for 40 heads / 5 groups at
+        // PART_ROWS = 1024), while absorbed (455) and mixed (512) hold more, so decode (1) and
+        // few-row (<=4) calls stay single-launch and larger exact chunks sub-tile without
+        // overflowing any buffer.
         let cap = absorbed_row_cap(d, kv_tile, kv_tile, part);
-        assert_eq!(cap, 64);
+        assert_eq!(cap, 204);
         assert!(cap >= FEW_ROWS);
         assert!(part_bytes(d, cap, 1) <= part);
         assert!(cap * d.heads * (d.rank + d.rot_dims) * 4 <= kv_tile);
         assert!(cap * d.heads * d.rank * 4 <= kv_tile);
+
+        // 64-head (8-group) decode fits all MAX_SPLITS = 128 splits inside PART_ROWS = 1024.
+        let d64 = Dims { heads: 64, ..d };
+        assert_eq!(part / part_bytes(d64, 1, 1), MAX_SPLITS);
 
         // Smaller absorbed or mixed buffers tighten the row cap accordingly.
         assert_eq!(
@@ -554,13 +560,15 @@ mod tests {
 
         // 1-row exact/decode and few-row chunks keep full split parallelism up to PART_ROWS.
         assert_eq!(absorbed_splits(d, 1, 262_144, false, part), 32);
-        assert_eq!(absorbed_splits(d, FEW_ROWS, 262_144, false, part), 16);
-        assert!(part_bytes(d, FEW_ROWS, 16) <= part);
+        assert_eq!(absorbed_splits(d, FEW_ROWS, 262_144, false, part), 32);
+        assert!(part_bytes(d, FEW_ROWS, 32) <= part);
 
-        // Full 64-row sub-tile uses 1 split and fits part exactly.
+        // 64-row exact sub-tile stays at 1 split; tiled sub-tile uses 3 splits within PART_ROWS.
         assert_eq!(absorbed_splits(d, 64, 262_144, false, part), 1);
-        assert_eq!(absorbed_splits(d, 64, 262_144, true, part), 1);
-        assert_eq!(part_bytes(d, 64, 1), part);
+        assert_eq!(absorbed_splits(d, 64, 262_144, true, part), 3);
+        assert!(part_bytes(d, 64, 3) <= part);
+        assert_eq!(absorbed_splits(d, 204, 262_144, false, part), 1);
+        assert!(part_bytes(d, 204, 1) <= part);
 
         // Smaller part buffer caps splits below PART_ROWS / (n * groups).
         let small_part = part_bytes(d, 4, 3);

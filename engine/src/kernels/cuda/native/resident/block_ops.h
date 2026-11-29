@@ -70,7 +70,7 @@ extern "C" {
  *             (8B aligned); p1 cache f16 [cells][576] (16B aligned); p2 part f32
  *             [heads/8][splits][8][516] (W, 8B aligned); p3 optional pos_ptr i32 [1] (when
  *             non-null, reads pos from device memory). i0 heads (8..=256, multiple of 8);
- *             i1 rank (512); i2 rope (64); i3 splits (1..=64); i4 pos (used when p3 is null);
+ *             i1 rank (512); i2 rope (64); i3 splits (1..=128); i4 pos (used when p3 is null);
  *             i5 cells; f0 scale.
  * 19 MLA_KV_PREP_STEP single-row MLA_KV_PREP reading pos from device i32 word p3 (for graph
  *             capture). p0 kv f32 [576]; p1 w f32 [512]; p2 cache f16 [cells][576] (W);

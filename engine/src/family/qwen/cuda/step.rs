@@ -55,7 +55,7 @@ pub(crate) use prefill::PREFILL_ROWS;
 
 const F32: usize = size_of::<f32>();
 const ATTN_SCALE: f32 = 0.0625; // 1/sqrt(256)
-const MAX_SPLITS: usize = 64;
+const MAX_SPLITS: usize = 128;
 
 /// A piece of the trunk's carried state, for the parity rigs; the visit index is what
 /// names a row of their tables, through the derived `Debug` alone.
@@ -421,6 +421,23 @@ impl<'a> LoopStep<'a> {
         }
         if !s.hidden.is_multiple_of(256) || !s.feed_forward.is_multiple_of(32) {
             return refuse("hidden or feed_forward breaks the norm or swiglu units");
+        }
+        let part_need = if s.heads_q == 8 * s.heads_kv {
+            crate::kernels::cuda::resident::attn_decode::attn_part_bytes(
+                crate::family::step::rows::FEW_ROWS,
+                s.heads_kv,
+                s.head_dim,
+                self.attn_dims.row_splits,
+            )?
+        } else {
+            crate::kernels::cuda::resident::attn_decode_loop::attn_loop_part_bytes(
+                crate::family::step::rows::FEW_ROWS,
+                s.heads_kv,
+                self.attn_dims.row_splits,
+            )?
+        };
+        if part_need > crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP {
+            return refuse("attention split partials exceed the 64 MiB part cap");
         }
         Ok(())
     }

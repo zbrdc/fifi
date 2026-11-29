@@ -2115,6 +2115,10 @@ impl Device for Cuda {
                     },
                 )?;
                 // The kernel is chosen by the query heads that share a kv head.
+                let split = AttnSplit {
+                    max_splits: dims.row_splits,
+                    min_keys: AttnSplit::STAGE1.min_keys,
+                };
                 match hq / hkv {
                     4 if hd == 256 => io.ctx.attn_decode_loop(
                         io.stream,
@@ -2126,7 +2130,7 @@ impl Device for Cuda {
                                 cache_rows,
                                 ld,
                             },
-                            split: AttnSplit::STAGE1,
+                            split,
                             scale: dims.scale,
                             q: query,
                             proj: Some(proj),
@@ -2149,7 +2153,7 @@ impl Device for Cuda {
                                 ld,
                             },
                             span: CudaAttnSpan::FULL,
-                            split: AttnSplit::STAGE1,
+                            split,
                             scale: dims.scale,
                             q: query,
                             proj: Some(proj),
