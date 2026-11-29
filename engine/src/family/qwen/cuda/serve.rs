@@ -21,11 +21,12 @@ use std::{
     time::Instant,
 };
 
-use super::step::{LoopStep, PREFILL_ROWS, Routing, looped};
+use super::step::{LoopPart, LoopStep, PREFILL_ROWS, Routing, looped, step_pooled_sessions_from_env};
 use crate::EngError;
 use crate::family::engine_announce::{bounded_context, spawn_planned_engine};
-use crate::family::executor::EitherExecutor;
+use crate::family::executor::{EitherExecutor, ExecutorOps, GenerationState};
 use crate::family::mem::DEVICE;
+use crate::family::pooled_sessions::{PartHost, PooledSessions};
 use crate::family::project::Projector;
 use crate::family::project::cuda::{
     BorrowedLoader, CudaWeights, LoadOptions, WeightLayout, served_admission,
@@ -33,13 +34,15 @@ use crate::family::project::cuda::{
 use crate::family::project::gguf::{GgufMatrix, GgufProjector};
 use crate::family::qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors};
 use crate::family::qwen::sensenova::weights::LoopWeights;
-use crate::family::session::{DecodeSession, Kept};
+use crate::family::sampler::Sampler;
+use crate::family::session::{DecodeSession, Kept, Limits, TokenStepper, check_prompt};
 use crate::family::step::spec_host::{Dflash2ServeOptions, open_dflash2_executor};
 use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo, serial_reuse};
 use crate::family::step::tail::device_table;
 use crate::kernels::cuda::CudaContext;
 use crate::kernels::cuda::resident::embed::EmbedTable;
 use crate::sched::worker::{Engine, ReadyNote};
+use crate::tokenizer::DecodeBatch;
 use crate::weights::{GgufLimits, GgufWeights, MetaValue};
 
 /// The model of the lineage a file holds and the routing of its two-stream range: the
@@ -84,6 +87,68 @@ pub(crate) fn load_model(
     BorrowedLoader::new(ctx)?.load_sliced_dense(file, &refs, &dense_refs, opts, &[], 0)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn load_card_step(
+    file: &std::path::Path,
+    limits: GgufLimits,
+    effective_trained: u32,
+    requested: Option<usize>,
+    dflash2: bool,
+    guard: &mut BuildGuard,
+) -> Result<(Rc<CudaContext>, Arc<GgufWeights>, Model, LoopStep<'static>), EngError> {
+    let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
+    let gguf = Arc::new(GgufWeights::open_any_type(file, limits, None)?);
+    let (model, routing) = model_of(&gguf)?;
+    let planned_trained = (effective_trained as usize).min(model.shape.context);
+    let loaded = load_model(&ctx, &gguf, &model)?;
+    // Past this point the load is the process's: see the module note.
+    guard.commit();
+    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    // What the step still takes after its cache is sized: the embedding table of the
+    // token tail (when the device gather reads its stored type) and the allocations a
+    // serving process makes after it measures. If keeping room for the table leaves too
+    // little cache, fall back to host embeddings rather than refusing to start.
+    let table = if dflash2 {
+        0
+    } else {
+        gguf.header()
+            .tensor("token_embd.weight")
+            .filter(|tensor| EmbedTable::gathers(tensor.ggml_type()))
+            .map_or(0, |tensor| tensor.byte_len())
+    };
+    let spec_reserve: u64 = if dflash2 {
+        2 * 1024 * 1024 * 1024
+    } else {
+        0
+    };
+    let base_free = DEVICE
+        .runtime_overhead_floor
+        .max(DEVICE.embedding_table_reserve)
+        .saturating_add(spec_reserve);
+    let step = match LoopStep::open_planned(
+        Rc::clone(&ctx),
+        loaded,
+        &model,
+        routing,
+        planned_trained,
+        requested,
+        base_free.saturating_add(table),
+    ) {
+        Ok(step) => step,
+        Err(EngError::MemoryPlan(_)) if table > 0 => LoopStep::open_planned(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            planned_trained,
+            requested,
+            DEVICE.runtime_overhead_floor,
+        )?,
+        Err(error) => return Err(error),
+    };
+    Ok((ctx, gguf, model, step))
+}
+
 /// Starts the card engine of one GGUF file and returns it with the context it serves: the
 /// model's `trained` context (or explicit `context_limit`), cut to the positions the device
 /// admits once the weights and the step's scratch are on it.
@@ -95,6 +160,33 @@ pub(crate) fn start(
     sampler_vocab: usize,
     trained: u32,
     context_limit: Option<u32>,
+) -> Result<(Engine, u32), EngError> {
+    start_with_sessions(
+        file,
+        limits,
+        ready_note,
+        eos,
+        sampler_vocab,
+        trained,
+        context_limit,
+        None,
+        true,
+    )
+}
+
+/// Like [`start`], optionally hosting up to `max_seqs` concurrent sessions through
+/// [`PooledSessions`] with batched multi-sequence decode windows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_with_sessions(
+    file: PathBuf,
+    limits: GgufLimits,
+    ready_note: ReadyNote,
+    eos: Vec<u32>,
+    sampler_vocab: usize,
+    trained: u32,
+    context_limit: Option<u32>,
+    max_seqs: Option<usize>,
+    allow_single: bool,
 ) -> Result<(Engine, u32), EngError> {
     let yarn_override = crate::family::yarn_policy::env_scale_override()?;
     if yarn_override.is_some() {
@@ -117,58 +209,50 @@ pub(crate) fn start(
     let dflash2 = Dflash2ServeOptions::from_env()?;
     let mut guard = BuildGuard::acquire()?;
     let requested = context_limit.map(|limit| limit as usize);
+    let pooled_seqs = (dflash2.is_none() && step_pooled_sessions_from_env())
+        .then(|| max_seqs.filter(|&n| n > 1))
+        .flatten();
+    if let Some(seqs) = pooled_seqs {
+        return spawn_planned_engine(PREFILL_ROWS, ready_note, "the card", move |_, announce| {
+            let began = Instant::now();
+            let (_ctx, gguf, model, step) = load_card_step(
+                &file,
+                limits,
+                effective_trained,
+                requested,
+                false,
+                &mut guard,
+            )?;
+            let rows = step.cache_rows();
+            let card = CardStep::new(step, &gguf, &model)?;
+            let batched = card.device().step.can_batch_window();
+            let host = CardHost {
+                stepper: card,
+                eos: Arc::from(eos),
+                sampler_vocab,
+                prefill_piece: PREFILL_ROWS,
+            };
+            let (pooled, session) =
+                PooledSessions::new(host, DecodeSession::default(), seqs, allow_single)?;
+            announce(u32::try_from(rows).unwrap_or(u32::MAX));
+            eprintln!(
+                "{} cuda: ready in {:.1} s; pooled card step (up to {seqs} sessions, batched_window={batched}) serves {rows} positions",
+                model.family,
+                began.elapsed().as_secs_f64()
+            );
+            Ok((pooled, session))
+        });
+    }
     spawn_planned_engine(PREFILL_ROWS, ready_note, "the card", move |_, announce| {
         let began = Instant::now();
-        let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
-        let gguf = Arc::new(GgufWeights::open_any_type(&file, limits, None)?);
-        let (model, routing) = model_of(&gguf)?;
-        let planned_trained = (effective_trained as usize).min(model.shape.context);
-        let loaded = load_model(&ctx, &gguf, &model)?;
-        // Past this point the load is the process's: see the module note.
-        guard.commit();
-        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
-        // What the step still takes after its cache is sized: the embedding table of the
-        // token tail (when the device gather reads its stored type) and the allocations a
-        // serving process makes after it measures. If keeping room for the table leaves too
-        // little cache, fall back to host embeddings rather than refusing to start.
-        let table = if dflash2.is_some() {
-            0
-        } else {
-            gguf.header()
-                .tensor("token_embd.weight")
-                .filter(|tensor| EmbedTable::gathers(tensor.ggml_type()))
-                .map_or(0, |tensor| tensor.byte_len())
-        };
-        let spec_reserve: u64 = if dflash2.is_some() {
-            2 * 1024 * 1024 * 1024
-        } else {
-            0
-        };
-        let base_free = DEVICE
-            .runtime_overhead_floor
-            .max(DEVICE.embedding_table_reserve)
-            .saturating_add(spec_reserve);
-        let mut step = match LoopStep::open_planned(
-            Rc::clone(&ctx),
-            loaded,
-            &model,
-            routing,
-            planned_trained,
+        let (ctx, gguf, model, mut step) = load_card_step(
+            &file,
+            limits,
+            effective_trained,
             requested,
-            base_free.saturating_add(table),
-        ) {
-            Ok(step) => step,
-            Err(EngError::MemoryPlan(_)) if table > 0 => LoopStep::open_planned(
-                Rc::clone(&ctx),
-                loaded,
-                &model,
-                routing,
-                planned_trained,
-                requested,
-                DEVICE.runtime_overhead_floor,
-            )?,
-            Err(error) => return Err(error),
-        };
+            dflash2.is_some(),
+            &mut guard,
+        )?;
         let rows = step.cache_rows();
         if let Some(opts) = &dflash2 {
             let max_drafts = opts.max_drafts.unwrap_or(7).clamp(1, 7);
@@ -208,6 +292,188 @@ pub(crate) fn start(
         let (plain, session) = serial_reuse(card, eos, sampler_vocab, rows, PREFILL_ROWS);
         Ok((EitherExecutor::Plain(plain), session))
     })
+}
+
+/// Multi-session [`PartHost`] adapter around [`CardStep`].
+struct CardHost {
+    stepper: CardStep,
+    eos: Arc<[u32]>,
+    sampler_vocab: usize,
+    prefill_piece: usize,
+}
+
+impl TokenStepper for CardHost {
+    const OPERATION: &'static str = <CardStep as TokenStepper>::OPERATION;
+
+    fn feed(&mut self, token: u32) -> Result<(), EngError> {
+        self.stepper.feed(token)
+    }
+
+    fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        self.stepper.feed_rows(tokens)
+    }
+
+    fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+        self.stepper.logits(token)
+    }
+
+    fn next_token(
+        &mut self,
+        token: u32,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        self.stepper.next_token(token, sampler, sampler_vocab)
+    }
+
+    fn fed(&self) -> usize {
+        self.stepper.fed()
+    }
+
+    fn reset(&mut self) -> Result<(), EngError> {
+        self.stepper.reset()
+    }
+
+    fn kept_bytes(&self) -> Option<u64> {
+        self.stepper.kept_bytes()
+    }
+
+    fn keep(&mut self) -> Result<Kept, EngError> {
+        self.stepper.keep()
+    }
+
+    fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        self.stepper.put_back(kept)
+    }
+
+    fn kept_generation(&self) -> u64 {
+        self.stepper.kept_generation()
+    }
+}
+
+impl ExecutorOps for CardHost {
+    type Session = DecodeSession;
+
+    fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
+        check_prompt(prompt_tokens, self.stepper.device().step.ceiling_cells())
+    }
+
+    fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
+        st.history()
+    }
+
+    fn reset(&mut self, st: &mut DecodeSession) -> Result<(), EngError> {
+        st.reset(self)
+    }
+
+    fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<(), EngError> {
+        let context_limit = self.stepper.device().step.cache_rows();
+        st.prefill(self, toks, context_limit)
+    }
+
+    fn prefill_piece(&self) -> Option<usize> {
+        Some(self.prefill_piece)
+    }
+
+    fn decode(
+        &mut self,
+        st: &mut DecodeSession,
+        generation: &mut GenerationState,
+    ) -> Result<DecodeBatch, EngError> {
+        let eos = Arc::clone(&self.eos);
+        let limits = Limits {
+            eos: &eos,
+            sampler_vocab: self.sampler_vocab,
+            context_limit: self.stepper.device().step.cache_rows(),
+        };
+        st.decode(self, generation, &limits)
+    }
+
+    fn boundary(&mut self, _st: &mut DecodeSession) {}
+}
+
+impl PartHost for CardHost {
+    type Part = LoopPart;
+    const LABEL: &'static str = "qwen cuda";
+
+    fn check_sessions(&self) -> Result<(), EngError> {
+        self.stepper.device().step.check_sessions()
+    }
+
+    fn context_cells(&self) -> usize {
+        self.stepper.device().step.cache_rows()
+    }
+
+    fn ceiling_cells(&self) -> usize {
+        self.stepper.device().step.ceiling_cells()
+    }
+
+    fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError> {
+        self.stepper.device().step.new_part(cells)
+    }
+
+    fn swap_part(&mut self, part: &mut Self::Part) {
+        self.stepper.swap_part_cursor(&mut part.fed, &mut part.failed);
+        self.stepper.device_mut().step.swap_part(part);
+    }
+
+    fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<(), EngError> {
+        self.stepper.device_mut().step.grow_part(part, cells)
+    }
+
+    fn part_cells(part: &Self::Part) -> usize {
+        part.cells()
+    }
+
+    fn part_fed(part: &Self::Part) -> usize {
+        part.fed()
+    }
+
+    fn part_bytes_at(&self, cells: usize) -> u64 {
+        self.stepper.device().step.part_bytes_at(cells)
+    }
+
+    fn free_device_bytes(&self) -> Option<u64> {
+        self.stepper.device().step.free_device_bytes()
+    }
+
+    fn finish_save(&mut self) -> Result<(), EngError> {
+        Ok(())
+    }
+
+    fn discard_save(&mut self) {}
+
+    fn eos_ids(&self) -> Arc<[u32]> {
+        Arc::clone(&self.eos)
+    }
+
+    fn sampler_vocab(&self) -> usize {
+        self.sampler_vocab
+    }
+
+    fn embedding_rows(&self) -> usize {
+        self.stepper.device().step.vocab()
+    }
+
+    fn batched(&self) -> bool {
+        self.stepper.device().step.can_batch_window()
+    }
+
+    fn step_parts_drawn(
+        &mut self,
+        parts: &mut [&mut Self::Part],
+        tokens: &[u32],
+        samplers: &[&Sampler],
+    ) -> Result<Vec<u32>, EngError> {
+        let vocab = self.sampler_vocab;
+        let dev = self.stepper.device_mut();
+        let embd = &dev.embd;
+        let projector = &mut dev.projector;
+        dev.step
+            .step_parts_drawn(parts, tokens, samplers, vocab, |toks| {
+                projector.rows(embd, toks)
+            })
+    }
 }
 
 /// The model side of one session: the card step over the leaked load and the file's embedding

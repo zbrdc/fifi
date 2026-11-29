@@ -154,9 +154,18 @@ impl<D> DeviceStepper<D> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn device(&self) -> &D {
         &self.device
+    }
+
+    pub(crate) fn device_mut(&mut self) -> &mut D {
+        &mut self.device
+    }
+
+    /// Swaps the stepper's logical position and failure latch with an inactive sequence part.
+    pub(crate) fn swap_part_cursor(&mut self, fed: &mut usize, failed: &mut bool) {
+        std::mem::swap(&mut self.pos, fed);
+        std::mem::swap(&mut self.failed, failed);
     }
 
     /// Before a step at the stepper's position: a step at position 0 starts a sequence that

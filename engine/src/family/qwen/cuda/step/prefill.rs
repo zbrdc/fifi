@@ -54,7 +54,7 @@ pub(super) struct Rows {
     pub(super) router_logits: DeviceBuffer,
     pub(super) route_cell: DeviceBuffer,
     /// The attention context rows of the chunk, before the o projection.
-    attn_out: DeviceBuffer,
+    pub(super) attn_out: DeviceBuffer,
     pub(super) gu: DeviceBuffer,
     /// The activation rows; the decode FFN borrows the first row (the column-split SwiGLU
     /// writes it, the vendored quantize reads it).
@@ -63,9 +63,15 @@ pub(super) struct Rows {
     pub(super) q8a: DeviceBuffer,
     pub(super) q8f: DeviceBuffer,
     pub(super) part: DeviceBuffer,
-    kv_q8: Option<(DeviceBuffer, DeviceBuffer)>,
+    pub(super) kv_q8: Option<(DeviceBuffer, DeviceBuffer)>,
     /// The SM count the attention launch plan fills.
     nsm: usize,
+}
+
+impl Rows {
+    pub(super) fn attn_out(&self) -> &DeviceBuffer {
+        &self.attn_out
+    }
 }
 
 /// The resident q8_1 bytes of `rows` rows of `k` values.

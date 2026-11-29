@@ -57,8 +57,10 @@ use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_positi
 use crate::family::step::moe;
 
 mod prefill;
+mod sessions;
 
 pub(crate) use prefill::PREFILL_ROWS;
+pub(crate) use sessions::{LoopPart, step_pooled_sessions_from_env};
 
 const F32: usize = size_of::<f32>();
 const ATTN_SCALE: f32 = 0.0625; // 1/sqrt(256)
@@ -111,9 +113,17 @@ pub(crate) struct LoopStep<'a> {
     routing: Routing,
     /// The widths and the rows of a routed feed-forward, for a model that has one.
     moe: Option<(moe::Dims, moe::Scratch)>,
+    spec: StepPlanSpec,
     cache_rows: usize,
+    ceiling_cells: usize,
     /// Whether attention layers carry `Int8G32` KV caches (`FIFI_STEP_KV_FORMAT=q8`).
     q8_kv: bool,
+    /// Whether batched multi-sequence decode windows are enabled (`FIFI_STEP_BATCHED_WINDOW`).
+    batched_window: bool,
+    /// Reusable device scratch for batched multi-sequence decode windows (allocated lazily).
+    window: Option<crate::family::decode_step::window::WindowScratch>,
+    /// Scratch f32 k/v row buffers for F16 batched windows when `rows.kv_q8` is absent.
+    window_kv_scratch: Option<(DeviceBuffer, DeviceBuffer)>,
     /// Opt-in dormant KV block recall executor (`FIFI_KV_DORMANT_RECALL=1`).
     dormant: Option<StepDormantExecutor>,
     /// The projections' route: the f32 decode matvec over f32 rows, or the matvec over q8_1.
@@ -414,8 +424,13 @@ impl<'a> LoopStep<'a> {
             family,
             routing,
             moe,
+            spec,
             cache_rows,
+            ceiling_cells: cache_rows,
             q8_kv,
+            batched_window: sessions::step_batched_window_from_env(),
+            window: None,
+            window_kv_scratch: None,
             dormant,
             dq: decode_dq(),
             exact_chunks: prefill::exact_gemm(),

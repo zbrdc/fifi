@@ -891,7 +891,10 @@ pub(crate) fn shared_step_unsupported_reasons(
     if device_first {
         reasons.push("device-first paged KV");
     }
-    if settings.max_seqs_set && settings.max_seqs > 1 {
+    if settings.max_seqs_set
+        && settings.max_seqs > 1
+        && !crate::family::qwen::cuda::step::step_pooled_sessions_from_env()
+    {
         reasons.push("multi-sequence batching (max_seqs > 1)");
     }
     if !settings.kv_auto && settings.kv != KvDtype::Q8 {
@@ -994,7 +997,9 @@ pub(crate) fn start_shared_step(
             EngError::Checkpoint("qwen35moe: invalid or missing context_length".into())
         })?;
     let requested = (!settings.context_auto).then_some(settings.context_limit);
-    let (engine, admitted) = crate::family::qwen::cuda::serve::start(
+    let sessions = session_plan(settings, false);
+    let allow_single = !settings.max_seqs_set;
+    let (engine, admitted) = crate::family::qwen::cuda::serve::start_with_sessions(
         gguf,
         limits,
         ready_note,
@@ -1002,6 +1007,8 @@ pub(crate) fn start_shared_step(
         sampler_vocab,
         trained,
         requested,
+        sessions,
+        allow_single,
     )?;
     let mut served = settings.clone();
     served.context_limit = admitted;
@@ -3074,8 +3081,8 @@ mod check_choice_tests {
         let mut multi_seq = base.clone();
         multi_seq.max_seqs_set = true;
         multi_seq.max_seqs = 4;
-        assert!(!shared_step_supports(&multi_seq));
-        assert!(shared_step_selected(Some("1"), &multi_seq).is_err());
+        assert!(shared_step_supports(&multi_seq));
+        assert!(shared_step_selected(Some("1"), &multi_seq).expect("pooled multi-seq allowed"));
 
         let mut pinned_sha = base.clone();
         pinned_sha.gguf_sha256 = Some("0".repeat(64));

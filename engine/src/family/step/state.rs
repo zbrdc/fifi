@@ -292,6 +292,76 @@ impl State<DefaultBuffer> {
         }
     }
 
+    /// Reallocates the carried state to `slots.rows` positions (`>= fed`), preserving the
+    /// delta-rule rings/records and the first `fed` positions of every attention key/value plane
+    /// (both code and scale sub-planes when `q8_kv` is enabled). Slack above `fed` is zeroed.
+    #[cfg(feature = "native-cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn grow_cuda(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        slots: Slots,
+        kv_heads: usize,
+        head_dim: usize,
+        q8_kv: bool,
+        fed: usize,
+    ) -> Result<Self, EngError> {
+        let old_rows = self.rows;
+        let new_rows = slots.rows;
+        if fed > old_rows || fed > new_rows {
+            return Err(EngError::BadRequest(format!(
+                "step state grow: fed {fed} exceeds old {old_rows} or new {new_rows} rows"
+            )));
+        }
+        let grown = Self::new(&super::scratch::Zeroed(super::scratch::OnDevice(ctx)), slots)?;
+        if let (Some(src), Some(dst)) = (&self.ring, &grown.ring) {
+            ctx.copy_device(stream, src.range(0, src.bytes())?, dst.range(0, dst.bytes())?)?;
+        }
+        if let (Some(src), Some(dst)) = (&self.record, &grown.record) {
+            ctx.copy_device(stream, src.range(0, src.bytes())?, dst.range(0, dst.bytes())?)?;
+        }
+        if fed == 0 {
+            return Ok(grown);
+        }
+        let copy_plane = |src: &DefaultBuffer, dst: &DefaultBuffer| -> Result<(), EngError> {
+            if q8_kv {
+                let code_row = head_dim;
+                let code_len = fed * code_row;
+                let old_so = super::attend::plane_scales_offset(old_rows, kv_heads, head_dim);
+                let new_so = super::attend::plane_scales_offset(new_rows, kv_heads, head_dim);
+                let scale_row = (head_dim / 32) * size_of::<u16>();
+                let scale_len = fed * scale_row;
+                for h in 0..kv_heads {
+                    ctx.copy_device(
+                        stream,
+                        src.range(h * old_rows * code_row, code_len)?,
+                        dst.range(h * new_rows * code_row, code_len)?,
+                    )?;
+                    ctx.copy_device(
+                        stream,
+                        src.range(old_so + h * old_rows * scale_row, scale_len)?,
+                        dst.range(new_so + h * new_rows * scale_row, scale_len)?,
+                    )?;
+                }
+            } else {
+                // F16 KV planes are cell-major `[cache_rows][kv_heads][head_dim]`.
+                let f16_len = fed * kv_heads * head_dim * size_of::<u16>();
+                ctx.copy_device(stream, src.range(0, f16_len)?, dst.range(0, f16_len)?)?;
+            }
+            Ok(())
+        };
+        for (src_k, dst_k) in self.keys.iter().zip(&grown.keys) {
+            copy_plane(src_k, dst_k)?;
+        }
+        for (src_v, dst_v) in self.values.iter().zip(&grown.values) {
+            if let (Some(sv), Some(dv)) = (src_v, dst_v) {
+                copy_plane(sv, dv)?;
+            }
+        }
+        Ok(grown)
+    }
+
     /// The buffer of every ring and the buffer of every record.
     #[cfg(test)]
     pub(crate) fn delta_buffers(&self) -> Result<(&DefaultBuffer, &DefaultBuffer), EngError> {
@@ -523,5 +593,103 @@ mod tests {
         assert_eq!(spec.k_format, KvFormat::F16);
         assert_eq!(spec.v_format, None);
         assert_eq!(state.buffers().count(), 1);
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn grow_cuda_preserves_q8_and_f16_planes_and_delta_state() {
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let (kv_heads, head_dim) = (2usize, 64usize);
+        let (old_rows, new_rows, fed) = (8usize, 24usize, 5usize);
+        for q8_kv in [false, true] {
+            let old_plane =
+                crate::family::step::attend::plane_bytes(old_rows, kv_heads, head_dim, q8_kv);
+            let new_plane =
+                crate::family::step::attend::plane_bytes(new_rows, kv_heads, head_dim, q8_kv);
+            let old_slots = Slots {
+                delta: 1,
+                ring: 16,
+                record: 32,
+                attend: 1,
+                plane: old_plane,
+                rows: old_rows,
+            };
+            let new_slots = Slots {
+                plane: new_plane,
+                rows: new_rows,
+                ..old_slots
+            };
+            let state = State::new(
+                &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+                old_slots,
+            )
+            .expect("alloc old");
+            let ring_bytes: Vec<u8> = (0..(16 * 4)).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+            let rec_bytes: Vec<u8> = (0..(32 * 4)).map(|i| ((i * 11 + 5) & 0xff) as u8).collect();
+            let (ring_buf, rec_buf) = state.delta_buffers().expect("delta");
+            ring_buf
+                .write_at_enqueue(&stream, 0, &ring_bytes)
+                .expect("write ring");
+            rec_buf
+                .write_at_enqueue(&stream, 0, &rec_bytes)
+                .expect("write rec");
+            let k_src: Vec<u8> = (0..old_plane).map(|i| ((i * 13 + 1) & 0xff) as u8).collect();
+            let v_src: Vec<u8> = (0..old_plane).map(|i| ((i * 17 + 2) & 0xff) as u8).collect();
+            let cache = state.cache(0).expect("cache");
+            cache.k.write_at_enqueue(&stream, 0, &k_src).expect("write k");
+            cache.v.write_at_enqueue(&stream, 0, &v_src).expect("write v");
+
+            let grown = state
+                .grow_cuda(&ctx, &stream, new_slots, kv_heads, head_dim, q8_kv, fed)
+                .expect("grow_cuda");
+            stream.synchronize().expect("sync");
+
+            let (g_ring, g_rec) = grown.delta_buffers().expect("grown delta");
+            let mut got_ring = vec![0u8; ring_bytes.len()];
+            let mut got_rec = vec![0u8; rec_bytes.len()];
+            ctx.download(g_ring, &mut got_ring).expect("dl ring");
+            ctx.download(g_rec, &mut got_rec).expect("dl rec");
+            assert_eq!(got_ring, ring_bytes);
+            assert_eq!(got_rec, rec_bytes);
+
+            let g_cache = grown.cache(0).expect("grown cache");
+            let mut got_k = vec![0u8; new_plane];
+            let mut got_v = vec![0u8; new_plane];
+            ctx.download(g_cache.k, &mut got_k).expect("dl k");
+            ctx.download(g_cache.v, &mut got_v).expect("dl v");
+            if q8_kv {
+                let old_so =
+                    crate::family::step::attend::plane_scales_offset(old_rows, kv_heads, head_dim);
+                let new_so =
+                    crate::family::step::attend::plane_scales_offset(new_rows, kv_heads, head_dim);
+                let srow = (head_dim / 32) * 2;
+                for h in 0..kv_heads {
+                    assert_eq!(
+                        &got_k[h * new_rows * head_dim..h * new_rows * head_dim + fed * head_dim],
+                        &k_src[h * old_rows * head_dim..h * old_rows * head_dim + fed * head_dim]
+                    );
+                    assert!(
+                        got_k[h * new_rows * head_dim + fed * head_dim..(h + 1) * new_rows * head_dim]
+                            .iter()
+                            .all(|&b| b == 0)
+                    );
+                    assert_eq!(
+                        &got_k[new_so + h * new_rows * srow..new_so + h * new_rows * srow + fed * srow],
+                        &k_src[old_so + h * old_rows * srow..old_so + h * old_rows * srow + fed * srow]
+                    );
+                    assert_eq!(
+                        &got_v[h * new_rows * head_dim..h * new_rows * head_dim + fed * head_dim],
+                        &v_src[h * old_rows * head_dim..h * old_rows * head_dim + fed * head_dim]
+                    );
+                }
+            } else {
+                let f16_len = fed * kv_heads * head_dim * 2;
+                assert_eq!(&got_k[..f16_len], &k_src[..f16_len]);
+                assert!(got_k[f16_len..].iter().all(|&b| b == 0));
+                assert_eq!(&got_v[..f16_len], &v_src[..f16_len]);
+                assert!(got_v[f16_len..].iter().all(|&b| b == 0));
+            }
+        }
     }
 }
