@@ -847,9 +847,10 @@ fn runtime_modes(settings: &Q36Settings) -> Result<RuntimeModes, EngError> {
 /// executor (`family/qwen/cuda/serve.rs`) or the specialist `QwenResidentStep`.
 pub(crate) const SHARED_STEP_VAR: &str = "FIFI_Q36_SHARED_STEP";
 
-/// Parses [`SHARED_STEP_VAR`]: unset returns `None` (default on when [`shared_step_supports`] the
-/// entry's settings), `"1"` forces the shared `LoopStep` executor, `"0"` opts out to the
-/// specialist `QwenResidentStep`, and any other value is refused.
+/// Parses [`SHARED_STEP_VAR`]: unset returns `None` (default on when
+/// [`shared_step_unsupported_reasons`] is empty), `"1"` forces the shared `LoopStep` executor
+/// (refusing unsupported settings), `"0"` opts out to the specialist `QwenResidentStep`, and any
+/// other value is refused.
 pub(crate) fn shared_step_wanted(value: Option<&str>) -> Result<Option<bool>, EngError> {
     match value {
         None => Ok(None),
@@ -861,27 +862,109 @@ pub(crate) fn shared_step_wanted(value: Option<&str>) -> Result<Option<bool>, En
     }
 }
 
-/// Whether `settings` uses the single-card resident configuration handled by [`start_shared_step`].
-/// Specialist-only options (multi-GPU, tiered experts, host KV offload, on-disk prefix cache,
-/// config-level speculation, explicit GGUF SHA-256 pin, multi-sequence batching, or non-Q8
-/// explicit `kv_dtype`) stay on the specialist `QwenResidentStep` unless [`SHARED_STEP_VAR`]=1.
-pub(crate) fn shared_step_supports(settings: &Q36Settings) -> bool {
-    settings.cuda_devices.len() <= 1
-        && settings.tiered.is_none()
-        && settings.kv_offload_host_bytes.is_none()
-        && settings.kv_cache.is_none()
-        && !settings.speculation.enabled()
-        && settings.gguf_sha256.is_none()
-        && (!settings.max_seqs_set || settings.max_seqs <= 1)
-        && (settings.kv_auto || settings.kv == KvDtype::Q8)
+/// Lists every requested setting not supported by [`start_shared_step`].
+/// An empty list means the configuration is fully handled by the shared `LoopStep` executor.
+pub(crate) fn shared_step_unsupported_reasons(
+    settings: &Q36Settings,
+    verify_sha256: bool,
+    device_first: bool,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if settings.cuda_devices.len() > 1 {
+        reasons.push("multi-GPU (cuda_devices)");
+    }
+    if settings.tiered.is_some() {
+        reasons.push("tiered experts");
+    }
+    if settings.kv_offload_host_bytes.is_some() {
+        reasons.push("host KV offload");
+    }
+    if settings.kv_cache.is_some() {
+        reasons.push("on-disk prefix cache (kv_cache)");
+    }
+    if settings.speculation.enabled() {
+        reasons.push("config-level speculation");
+    }
+    if settings.gguf_sha256.is_some() || verify_sha256 {
+        reasons.push("GGUF SHA-256 verification");
+    }
+    if device_first {
+        reasons.push("device-first paged KV");
+    }
+    if settings.max_seqs_set && settings.max_seqs > 1 {
+        reasons.push("multi-sequence batching (max_seqs > 1)");
+    }
+    if !settings.kv_auto && settings.kv != KvDtype::Q8 {
+        reasons.push("explicit non-Q8 kv_dtype");
+    }
+    reasons
 }
 
-/// Resolves whether Qwen3.6 CUDA serving routes to [`start_shared_step`].
+/// Whether `settings` uses the single-card resident configuration handled by [`start_shared_step`].
+#[cfg(test)]
+pub(crate) fn shared_step_supports(settings: &Q36Settings) -> bool {
+    shared_step_unsupported_reasons(settings, false, false).is_empty()
+}
+
+/// Resolves whether Qwen3.6 CUDA serving routes to [`start_shared_step`], enforcing the
+/// three-outcome capability contract:
+/// - Unset (`None`): selects shared `LoopStep` when fully supported, otherwise automatically
+///   selects the specialist `QwenResidentStep`.
+/// - Explicit `"0"`: selects the specialist `QwenResidentStep`.
+/// - Explicit `"1"`: selects shared `LoopStep` when supported, or rejects with `BadRequest`
+///   naming every unsupported setting rather than silently dropping requested behavior.
+pub(crate) fn shared_step_selected_with_env(
+    value: Option<&str>,
+    verify_sha256: bool,
+    device_first: bool,
+    settings: &Q36Settings,
+) -> Result<bool, EngError> {
+    let reasons = shared_step_unsupported_reasons(settings, verify_sha256, device_first);
+    match shared_step_wanted(value)? {
+        Some(false) => Ok(false),
+        Some(true) => {
+            if reasons.is_empty() {
+                Ok(true)
+            } else {
+                Err(EngError::BadRequest(format!(
+                    "engine config: {SHARED_STEP_VAR}=1 requested shared LoopStep, which does not support {}; unset {SHARED_STEP_VAR} to auto-select the specialist backend or set {SHARED_STEP_VAR}=0",
+                    reasons.join(", ")
+                )))
+            }
+        }
+        None => {
+            if reasons.is_empty() {
+                Ok(true)
+            } else {
+                eprintln!(
+                    "q36 cuda: routing to specialist QwenResidentStep (shared LoopStep does not support: {})",
+                    reasons.join(", ")
+                );
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// Resolves [`SHARED_STEP_VAR`] from the live process environment together with the CUDA startup
+/// verification and device-first toggles.
+pub(crate) fn shared_step_selected_from_env(settings: &Q36Settings) -> Result<bool, EngError> {
+    let verify_sha256 = sha256_wanted(std::env::var(VERIFY_SHA256_VAR).ok().as_deref())?;
+    let device_first = device_first_wanted(std::env::var_os(DEVICE_FIRST_VAR).as_deref())?;
+    shared_step_selected_with_env(
+        std::env::var(SHARED_STEP_VAR).ok().as_deref(),
+        verify_sha256,
+        device_first,
+        settings,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn shared_step_selected(
     value: Option<&str>,
     settings: &Q36Settings,
 ) -> Result<bool, EngError> {
-    Ok(shared_step_wanted(value)?.unwrap_or_else(|| shared_step_supports(settings)))
+    shared_step_selected_with_env(value, false, false, settings)
 }
 
 /// Starts the shared `LoopStep` card executor (`family/qwen/cuda/serve.rs`) for a Qwen3.6 GGUF
@@ -2962,29 +3045,54 @@ mod check_choice_tests {
         multi_gpu.cuda_devices = vec![0, 1];
         assert!(!shared_step_supports(&multi_gpu));
         assert!(!shared_step_selected(None, &multi_gpu).expect("fallback"));
-        assert!(shared_step_selected(Some("1"), &multi_gpu).expect("override"));
+        assert!(!shared_step_selected(Some("0"), &multi_gpu).expect("explicit specialist"));
+        let err = shared_step_selected(Some("1"), &multi_gpu)
+            .expect_err("explicit shared_step=1 refuses unsupported multi-GPU");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("multi-GPU"), "{msg}");
+        assert!(msg.contains(SHARED_STEP_VAR), "{msg}");
 
         let mut host_offload = base.clone();
         host_offload.kv_offload_host_bytes = Some(1 << 30);
         assert!(!shared_step_supports(&host_offload));
+        assert!(shared_step_selected(Some("1"), &host_offload).is_err());
 
         let mut explicit_f32 = base.clone();
         explicit_f32.kv_auto = false;
         explicit_f32.kv = KvDtype::F32;
         assert!(!shared_step_supports(&explicit_f32));
+        let err = shared_step_selected(Some("1"), &explicit_f32)
+            .expect_err("explicit non-Q8 kv_dtype refused");
+        assert!(format!("{err:?}").contains("explicit non-Q8 kv_dtype"));
 
         let mut explicit_q8 = base.clone();
         explicit_q8.kv_auto = false;
         explicit_q8.kv = KvDtype::Q8;
         assert!(shared_step_supports(&explicit_q8));
+        assert!(shared_step_selected(Some("1"), &explicit_q8).expect("explicit Q8 allowed"));
 
         let mut multi_seq = base.clone();
         multi_seq.max_seqs_set = true;
         multi_seq.max_seqs = 4;
         assert!(!shared_step_supports(&multi_seq));
+        assert!(shared_step_selected(Some("1"), &multi_seq).is_err());
 
         let mut pinned_sha = base.clone();
         pinned_sha.gguf_sha256 = Some("0".repeat(64));
         assert!(!shared_step_supports(&pinned_sha));
+        assert!(shared_step_selected(Some("1"), &pinned_sha).is_err());
+
+        assert!(!shared_step_selected_with_env(None, true, false, &base).expect("verify fallback"));
+        let err = shared_step_selected_with_env(Some("1"), true, false, &base)
+            .expect_err("verify_sha256 refused when forced");
+        assert!(format!("{err:?}").contains("GGUF SHA-256 verification"));
+
+        assert!(
+            !shared_step_selected_with_env(None, false, true, &base)
+                .expect("device_first fallback")
+        );
+        let err = shared_step_selected_with_env(Some("1"), false, true, &base)
+            .expect_err("device_first refused when forced");
+        assert!(format!("{err:?}").contains("device-first paged KV"));
     }
 }
