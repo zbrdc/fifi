@@ -3487,3 +3487,125 @@ fn a_restored_prompt_with_its_tail_in_shared_pieces_reaches_the_cold_rows_tokens
         "the cold run restored nothing"
     );
 }
+
+#[test]
+fn slo_ingress_sheds_excess_burst_and_releases_reservations_on_cancel_and_finish() {
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 4;
+    let (engine, release) = start(fake);
+    engine.configure_slo(crate::sched::slo::SloConfig {
+        ttft_slo_ms: Some(1_000.0),
+        tpot_slo_ms: None,
+        prefill_chunk_cap: None,
+    });
+    // Hold worker load while submitting a burst of 2,000-token prompts:
+    // warmup rate = 3,500 tok/s -> 1st prompt = 571 ms <= 1,000 ms (accepted),
+    // 2nd prompt = 1,143 ms > 1,000 ms (shed at ingress with Retry-After >= 1s).
+    let long_prompt = vec![1u32; 2_000];
+    let (j1, h1) = job(&long_prompt, 2);
+    engine.handle().try_submit(j1).expect("first fits budget");
+    let (j2, _h2) = job(&long_prompt, 2);
+    let err = engine
+        .handle()
+        .try_submit(j2)
+        .expect_err("second must be shed at ingress");
+    match err {
+        super::super::SubmitError::SloOverloaded(reject) => {
+            assert_eq!(reject.kind, crate::sched::slo::SloRejectKind::IngressTtft);
+            assert!(reject.retry_after_secs() >= 1);
+        }
+        other => panic!("expected SloOverloaded, got {other:?}"),
+    }
+    let snap = engine.handle().metrics_snapshot();
+    assert_eq!(snap.slo.rejected_ingress, 1);
+    assert_eq!(snap.slo.pending_prefill_tokens, 2_000);
+    assert_eq!(snap.slo.in_flight_jobs, 1);
+
+    // Release the worker and cancel j1 before it finishes: all reservations must return to 0.
+    h1.cancel();
+    release.send(()).expect("release");
+    collect(h1);
+    wait(|| engine.handle().metrics_snapshot().slo.in_flight_jobs == 0);
+    let after = engine.handle().metrics_snapshot();
+    assert_eq!(after.slo.pending_prefill_tokens, 0);
+    assert_eq!(after.slo.in_flight_jobs, 0);
+    engine.shutdown();
+}
+
+#[test]
+fn slo_queue_head_expires_stale_job_before_prefill() {
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 4;
+    let (engine, release) = start(fake);
+    engine.configure_slo(crate::sched::slo::SloConfig {
+        ttft_slo_ms: Some(1_000.0),
+        tpot_slo_ms: None,
+        prefill_chunk_cap: None,
+    });
+    // Submit a job whose arrival timestamp is already 1,200 ms in the past: ingress
+    // checks backlog (fits), then queue-head deadline check expires it BEFORE prefill!
+    let (j, h) = job(&[1, 2, 3, 4], 2);
+    let stale = j.with_arrived_at(Instant::now() - Duration::from_millis(1_200));
+    engine.handle().try_submit(stale).expect("passes ingress");
+    release.send(()).expect("release");
+    let events = collect(h);
+    assert!(
+        events.iter().any(
+            |e| matches!(e, JobEvent::Overloaded { retry_after_secs, .. } if *retry_after_secs >= 1)
+        ),
+        "expected queue-head Overloaded event, got {events:?}"
+    );
+    assert!(
+        lock(&log)
+            .calls
+            .iter()
+            .all(|call| !call.starts_with("prefill:")),
+        "expired job must not consume GPU prefill: {:?}",
+        lock(&log).calls
+    );
+    let snap = engine.handle().metrics_snapshot();
+    assert_eq!(snap.slo.rejected_deadline, 1);
+    assert_eq!(snap.slo.pending_prefill_tokens, 0);
+    assert_eq!(snap.slo.in_flight_jobs, 0);
+    engine.shutdown();
+}
+
+#[test]
+fn slo_prefill_chunk_cap_bounds_cold_piece_while_decoding() {
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 4;
+    fake.window_delay = Some(Duration::from_millis(2));
+    let (engine, release) = start_with_budget(fake, 16);
+    engine.configure_slo(crate::sched::slo::SloConfig {
+        ttft_slo_ms: None,
+        tpot_slo_ms: None,
+        prefill_chunk_cap: Some(3),
+    });
+    release.send(()).expect("release");
+    // Start a long-decoding stream first so decode_rows > 0 when the second prompt arrives.
+    let (active, active_h) = job(&[1], 200);
+    engine.handle().try_submit(active).expect("active");
+    wait(|| !lock(&log).windows.is_empty());
+
+    let (cold, cold_h) = job(&[10, 11, 12, 13, 14, 15, 16, 17, 18], 1);
+    engine.handle().try_submit(cold).expect("cold");
+    let events = collect(cold_h);
+    assert_eq!(usage(&events).completion_tokens, 1);
+    active_h.cancel();
+    collect(active_h);
+    engine.shutdown();
+
+    let prefills: Vec<usize> = lock(&log)
+        .calls
+        .iter()
+        .filter_map(|c| c.strip_prefix("prefill:"))
+        .map(|n| n.parse::<usize>().expect("rows"))
+        .collect();
+    assert!(
+        prefills.iter().all(|&rows| rows <= 3),
+        "prefill_chunk_cap=3 must cap cold pieces while decoding; got {prefills:?}"
+    );
+}

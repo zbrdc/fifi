@@ -45,6 +45,7 @@ fn request(engine: &crate::sched::worker::Engine, prompt: &[u32], boundary: usiz
             Ok(JobEvent::Started) | Ok(JobEvent::Batch(_)) => {}
             Ok(JobEvent::Finished(usage)) => break usage,
             Ok(JobEvent::Error(error)) => panic!("the job failed: {error:?}"),
+            Ok(JobEvent::Overloaded { message, .. }) => panic!("the job overloaded: {message}"),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                 std::thread::sleep(Duration::from_millis(5))
             }

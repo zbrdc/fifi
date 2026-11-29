@@ -49,6 +49,8 @@ struct Slot<S> {
     /// ceiling, exactly one bounded recovery. Any successful eviction resets it, so
     /// contention that frees entries keeps its sized restarts.
     exhausted_restart: bool,
+    /// RAII SLO prefill/in-flight reservation; dropping the slot releases all reserved tokens.
+    reserve: crate::sched::slo::PrefillReserve,
 }
 
 impl<S> Slot<S> {
@@ -260,6 +262,7 @@ const WAIT_RETRY: Duration = Duration::from_secs(1);
 struct Waiting {
     job: Job,
     ticket: QueueTicket,
+    reserve: crate::sched::slo::PrefillReserve,
     /// The live slots at the refusal: the job asks again when fewer are live.
     live: usize,
     /// The time of its next timed retry.
@@ -452,6 +455,7 @@ fn build_slot<E: ExecutorOps>(
         prefill_bank: None,
         retried: false,
         exhausted_restart: false,
+        reserve: crate::sched::slo::PrefillReserve::disabled(),
     };
     match setup_slot(executor, &mut slot, prefill_chunk) {
         Ok(()) => Ok(slot),
@@ -732,16 +736,18 @@ fn work_loop<E: ExecutorOps>(
             }
             // A job that capacity refused waits at the head of the line, ahead of the queue. It
             // asks again when a slot has freed since its refusal and once a second otherwise.
-            let (job, ticket, fresh) = match waiting.take() {
+            let (job, ticket, mut reserve, fresh) = match waiting.take() {
                 // A slot has freed since the refusal: its session is in the pool, or its memory is back.
-                Some(held) if slots.len() < held.live => (held.job, held.ticket, false),
+                Some(held) if slots.len() < held.live => {
+                    (held.job, held.ticket, held.reserve, false)
+                }
                 // The timed retry asks the executor first: an allocation that cannot fit would
                 // stall the live streams for nothing.
                 Some(held)
                     if Instant::now() >= held.retry_at
                         && (!pool.free.is_empty() || executor.can_admit_session()) =>
                 {
-                    (held.job, held.ticket, false)
+                    (held.job, held.ticket, held.reserve, false)
                 }
                 Some(mut held) => {
                     if Instant::now() >= held.retry_at {
@@ -786,11 +792,11 @@ fn work_loop<E: ExecutorOps>(
                         }
                         break;
                     };
-                    let Message::Job(job, ticket) = message else {
+                    let Message::Job(job, ticket, reserve) = message else {
                         shared.stop.store(true, Ordering::SeqCst);
                         break;
                     };
-                    (job, ticket, true)
+                    (job, ticket, reserve, true)
                 }
             };
             if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
@@ -799,6 +805,26 @@ fn work_loop<E: ExecutorOps>(
                 }
                 cancel_unstarted(job);
                 drop(ticket);
+                drop(reserve);
+                continue;
+            }
+            if let Some(reject) = shared
+                .slo
+                .check_queue_deadline(job.arrived_at, job.prompt.len())
+            {
+                if !fresh {
+                    unregister(shared, &job);
+                }
+                shared.admission.record_rejected();
+                send_terminal(
+                    &job.events,
+                    JobEvent::Overloaded {
+                        message: reject.message(),
+                        retry_after_secs: reject.retry_after_secs(),
+                    },
+                );
+                drop(ticket);
+                drop(reserve);
                 continue;
             }
             if fresh {
@@ -811,9 +837,11 @@ fn work_loop<E: ExecutorOps>(
             let cancel = Arc::clone(&job.generation.cancel);
             let prompt_len = prompt_tokens(&job.prompt);
             match admit(executor, &mut pool, job, prefill_chunk) {
-                Ok(slot) => {
+                Ok(mut slot) => {
                     shared.admission.record_admitted();
                     drop(ticket);
+                    reserve.consume_prefill(slot.cursor);
+                    slot.reserve = reserve;
                     slots.push(slot);
                 }
                 Err((error, job_back)) => {
@@ -832,6 +860,7 @@ fn work_loop<E: ExecutorOps>(
                         waiting = Some(Waiting {
                             job: *job_back,
                             ticket,
+                            reserve,
                             live: slots.len(),
                             retry_at: Instant::now() + WAIT_RETRY,
                         });
@@ -850,6 +879,7 @@ fn work_loop<E: ExecutorOps>(
                         }
                         send_terminal(&events, JobEvent::Error(error));
                     }
+                    drop(reserve);
                     lock(&shared.active).retain(|entry| !Arc::ptr_eq(&entry.cancel, &cancel));
                 }
             }
@@ -863,13 +893,27 @@ fn work_loop<E: ExecutorOps>(
         // One row per live slot is the minimum that guarantees progress in both phases.
         let mut prompt_slots = 0;
         for slot in &mut slots {
+            let was_ready = slot.ready;
             slot.ready |= slot.can_start_decode();
+            if slot.ready && !was_ready {
+                slot.reserve.mark_decoding();
+            }
             prompt_slots += usize::from(!slot.ready);
         }
         // One decode row per ready slot: the budget counts every non-prefilling
         // slot as exactly one decode row this tick, so decode_rows is the number
         // of ready slots, never a per-slot row count a family could raise.
         let decode_rows = slots.len() - prompt_slots;
+        // Opt-in prefill chunk cap while decode streams are active bounds inter-token
+        // latency spikes during concurrent prefill without penalizing idle/solo TTFT.
+        let active_chunk = if decode_rows > 0 {
+            shared
+                .slo
+                .prefill_chunk_cap()
+                .map_or(prefill_chunk, |cap| prefill_chunk.min(cap.max(1)))
+        } else {
+            prefill_chunk
+        };
         // With no stream decoding nothing waits on the tick, so an executor that opts in
         // (`BatchPolicy::idle_pieces`) has each cold prompt take a whole piece, up to that many
         // prompts per tick, which bounds the wait of a cancellation: a prompt that arrives alone
@@ -887,17 +931,22 @@ fn work_loop<E: ExecutorOps>(
         // at most one each, and they take turns.
         let decoding_share = share
             .filter(|_| decode_rows > 0)
-            .map(|rows| rows.max(prefill_chunk));
+            .map(|rows| rows.max(active_chunk));
         let mut prompt_rows = match decoding_share {
             Some(rows) => rows.max(prompt_slots),
             None => tick_rows.max(slots.len()) - decode_rows,
         };
+        if decode_rows > 0
+            && let Some(cap) = shared.slo.prefill_chunk_cap()
+        {
+            prompt_rows = prompt_rows.min(cap.max(1));
+        }
         // Pieces are whole: the tick's budget only counts how many each cold slot is dealt, and
         // the slots that get none this tick take the next turn.
         let piece = executor
             .prefill_piece()
-            .unwrap_or(prefill_chunk)
-            .min(prefill_chunk);
+            .unwrap_or(active_chunk)
+            .min(active_chunk);
         let grants = if prompt_slots == 0 {
             Vec::new()
         } else {
@@ -927,13 +976,14 @@ fn work_loop<E: ExecutorOps>(
                 }
                 let cursor = slots[index].cursor;
                 let called = Instant::now();
-                let result = prefill_pieces(executor, &mut slots[index], prefill_chunk, pieces);
+                let result = prefill_pieces(executor, &mut slots[index], active_chunk, pieces);
+                let pf_elapsed = called.elapsed();
                 tick.executor_call(called);
                 if result.is_ok() {
-                    TickCounters::add(
-                        &shared.ticks.prefill_rows,
-                        (slots[index].cursor - cursor) as u64,
-                    );
+                    let fed = slots[index].cursor.saturating_sub(cursor);
+                    TickCounters::add(&shared.ticks.prefill_rows, fed as u64);
+                    slots[index].reserve.consume_prefill(fed);
+                    shared.slo.record_prefill_sample(fed, pf_elapsed);
                 }
                 // A denied call can already have fed rows. Charge its grant and retry
                 // on a later tick. Successful short pieces return unused rows immediately.
@@ -1058,7 +1108,14 @@ fn work_loop<E: ExecutorOps>(
                             retried = setup_slot(executor, &mut slots[index], prefill_chunk);
                         }
                         match retried {
-                            Ok(()) => {}
+                            Ok(()) => {
+                                let rem = slots[index]
+                                    .job
+                                    .prompt
+                                    .len()
+                                    .saturating_sub(slots[index].cursor);
+                                slots[index].reserve.set_remaining_prefill(rem);
+                            }
                             Err(native @ EngError::Backend { .. }) => {
                                 native_failed(shared, jobs, &native);
                                 return;
@@ -1110,6 +1167,7 @@ fn work_loop<E: ExecutorOps>(
             }
             if !slot.ready && slot.can_start_decode() {
                 slot.ready = true;
+                slot.reserve.mark_decoding();
                 prompt_rows -= 1;
             }
         }
@@ -1133,7 +1191,11 @@ fn work_loop<E: ExecutorOps>(
                 .unzip();
             executor.decode_window(&mut sessions, &mut generations)
         };
+        let dec_elapsed = called.elapsed();
         tick.executor_call(called);
+        if batches.is_ok() {
+            shared.slo.record_decode_window(count, dec_elapsed);
+        }
         let batches = match batches {
             Ok(batches) if batches.len() == count => batches,
             Ok(_) => {

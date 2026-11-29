@@ -431,6 +431,7 @@ impl Served {
                 }
                 JobEvent::Finished(usage) => reused = Some(usage.reused_tokens as usize),
                 JobEvent::Error(error) => panic!("{error:?}"),
+                JobEvent::Overloaded { message, .. } => panic!("overloaded: {message}"),
                 JobEvent::Started => {}
             }
         }

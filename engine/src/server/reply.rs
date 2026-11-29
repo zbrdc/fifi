@@ -170,6 +170,15 @@ impl RunningJob {
                         return Ok(step);
                     }
                 }
+                JobEvent::Overloaded {
+                    message,
+                    retry_after_secs,
+                } => {
+                    return Err(ServerError::OverloadedRetry {
+                        message,
+                        retry_after_secs,
+                    });
+                }
                 JobEvent::Error(error) => return Err(boundary_error(error)),
                 JobEvent::Finished(_) => {}
             }
@@ -182,6 +191,13 @@ impl RunningJob {
     async fn read_finished(&mut self) -> Result<JobUsage, ServerError> {
         match self.handle.events.recv().await {
             Some(JobEvent::Finished(usage)) => Ok(usage),
+            Some(JobEvent::Overloaded {
+                message,
+                retry_after_secs,
+            }) => Err(ServerError::OverloadedRetry {
+                message,
+                retry_after_secs,
+            }),
             Some(JobEvent::Error(error)) => Err(boundary_error(error)),
             _ => Ok(JobUsage {
                 prompt_tokens: 0,

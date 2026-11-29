@@ -124,6 +124,7 @@ fn generate(
                 }));
             }
             JobEvent::Error(error) => return Err(error),
+            JobEvent::Overloaded { message, .. } => return Err(bad(message)),
         }
     }
     Err(bad("event channel closed without usage"))

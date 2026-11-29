@@ -1023,6 +1023,9 @@ mod tests {
                         reused = Some(usage.reused_tokens);
                     }
                     crate::sched::job::JobEvent::Error(error) => panic!("{error:?}"),
+                    crate::sched::job::JobEvent::Overloaded { message, .. } => {
+                        panic!("overloaded: {message}")
+                    }
                     crate::sched::job::JobEvent::Started => {}
                 }
             }

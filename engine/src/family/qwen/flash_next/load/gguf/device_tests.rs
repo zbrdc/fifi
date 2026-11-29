@@ -330,6 +330,7 @@ fn an_engine_started_on_the_small_gguf_serves_the_greedy_tokens_of_the_host_forw
         match event {
             JobEvent::Batch(batch) => got.extend(batch.tokens),
             JobEvent::Error(error) => panic!("{error:?}"),
+            JobEvent::Overloaded { message, .. } => panic!("overloaded: {message}"),
             JobEvent::Started | JobEvent::Finished(_) => {}
         }
     }

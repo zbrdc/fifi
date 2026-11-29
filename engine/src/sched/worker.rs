@@ -168,6 +168,8 @@ struct Shared {
     ticks: batch_worker::TickCounters,
     /// Admission and preemption counters for metrics exposition.
     admission: crate::sched::admission::AdmissionCounters,
+    /// Opt-in SLO admission predictor, queue-head deadline checker, and prefill chunk cap.
+    slo: crate::sched::slo::SloTracker,
 }
 
 struct ActiveJob {
@@ -192,6 +194,7 @@ impl Shared {
             no_prefix_store: AtomicBool::new(false),
             ticks: batch_worker::TickCounters::default(),
             admission: crate::sched::admission::AdmissionCounters::default(),
+            slo: crate::sched::slo::SloTracker::default(),
         }
     }
 
@@ -228,10 +231,12 @@ impl Shared {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SubmitError {
     /// The server maps this to `Overloaded`.
     QueueFull,
+    /// Opt-in SLO admission predicted a TTFT or TPOT violation at ingress.
+    SloOverloaded(crate::sched::slo::SloReject),
     /// A native failure or an executor panic stopped the engine. The server maps this to `Backend`.
     NativeFailed,
     /// The server maps this to `Backend`, like `NativeFailed`.
@@ -261,7 +266,7 @@ impl Drop for QueueTicket {
 // queue stays flat rather than boxing every job.
 #[allow(clippy::large_enum_variant)]
 enum Message {
-    Job(Job, QueueTicket),
+    Job(Job, QueueTicket, crate::sched::slo::PrefillReserve),
     /// Ends the loop after the jobs ahead of it. `shutdown` sends it so that the thread stops
     /// while other handles are still alive.
     Stop,
@@ -335,6 +340,11 @@ impl EngineHandle {
         (!self.shared.failure_reported.swap(true, Ordering::Relaxed)).then_some(failure)
     }
 
+    /// Configures opt-in SLO admission and prefill chunk bounding for this engine.
+    pub(crate) fn configure_slo(&self, config: crate::sched::slo::SloConfig) {
+        self.shared.slo.configure(config);
+    }
+
     /// Queues a job without waiting. A refused job is dropped, and its channel closes.
     ///
     /// A job that a concurrent failure or stop catches in the queue can also end with a closed
@@ -357,8 +367,16 @@ impl EngineHandle {
             EngineState::Stopped => return Err(SubmitError::Unavailable),
             EngineState::Loading | EngineState::Ready | EngineState::Busy => {}
         }
+        let reserve = self
+            .shared
+            .slo
+            .try_admit(job.prompt.len(), job.generation.remaining_tokens())
+            .map_err(|reject| {
+                self.shared.admission.record_rejected();
+                SubmitError::SloOverloaded(reject)
+            })?;
         let ticket = QueueTicket::reserve(&self.shared);
-        publish(&self.queue, Message::Job(job, ticket))
+        publish(&self.queue, Message::Job(job, ticket, reserve))
     }
 
     /// Jobs waiting to be dequeued or currently attempting submission.
@@ -377,6 +395,7 @@ impl EngineHandle {
             queued: self.queued(),
             ticks: self.shared.ticks.snapshot(),
             admission: self.shared.admission.snapshot(),
+            slo: self.shared.slo.snapshot(),
         }
     }
 }
@@ -389,6 +408,7 @@ pub(crate) struct EngineMetricsSnapshot {
     pub(crate) queued: usize,
     pub(crate) ticks: TickSnapshot,
     pub(crate) admission: crate::sched::admission::AdmissionSnapshot,
+    pub(crate) slo: crate::sched::slo::SloSnapshot,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -406,6 +426,10 @@ pub(crate) struct Engine {
 impl Engine {
     pub(crate) fn handle(&self) -> EngineHandle {
         self.handle.clone()
+    }
+
+    pub(crate) fn configure_slo(&self, config: crate::sched::slo::SloConfig) {
+        self.handle.configure_slo(config);
     }
 
     /// Stops the engine. The running job and every queued job are cancelled, so each owner gets
@@ -581,8 +605,9 @@ fn cancel_unstarted(job: Job) {
 
 fn drain(jobs: &Receiver<Message>, finish: fn(Job)) {
     while let Ok(message) = jobs.try_recv() {
-        if let Message::Job(job, ticket) = message {
+        if let Message::Job(job, ticket, reserve) = message {
             drop(ticket);
+            drop(reserve);
             finish(job);
         }
     }
@@ -719,6 +744,7 @@ fn work<E, F>(
         }));
     }
     let max_seqs = executor.max_seqs();
+    shared.slo.set_max_seqs(max_seqs);
     if max_seqs > 1 {
         batch_worker::work(
             &mut executor,
@@ -749,7 +775,7 @@ fn work<E, F>(
                 Err(_) => break,
             }
         };
-        let Message::Job(job, ticket) = message else {
+        let Message::Job(job, ticket, _reserve) = message else {
             break;
         };
         drop(ticket);
@@ -757,10 +783,25 @@ fn work<E, F>(
             reject(job);
             continue;
         }
+        if let Some(reject) = shared
+            .slo
+            .check_queue_deadline(job.arrived_at, job.prompt.len())
+        {
+            shared.admission.record_rejected();
+            send_terminal(
+                &job.events,
+                JobEvent::Overloaded {
+                    message: reject.message(),
+                    retry_after_secs: reject.retry_after_secs(),
+                },
+            );
+            continue;
+        }
         let Job {
             prompt,
             generation,
             events,
+            arrived_at: _,
             prefix_boundary,
             root_boundary,
         } = job;
@@ -2301,7 +2342,8 @@ mod tests {
             .try_submit_with(job, |queue, message| {
                 assert_eq!(handle.queued(), 1, "reserve before publication");
                 super::publish_job(queue, message)?;
-                let super::Message::Job(_job, ticket) = receiver.try_recv().expect("job") else {
+                let super::Message::Job(_job, ticket, _reserve) = receiver.try_recv().expect("job")
+                else {
                     panic!("expected job");
                 };
                 drop(ticket);
@@ -3461,6 +3503,9 @@ mod tests {
                     break;
                 }
                 JobEvent::Error(error) => panic!("generation failed: {error:?}"),
+                JobEvent::Overloaded { message, .. } => {
+                    panic!("unexpected overload: {message}")
+                }
             }
         }
         assert_eq!(batches, TOKENS + 1);
@@ -3595,6 +3640,7 @@ mod tests {
             .send(super::Message::Job(
                 late,
                 super::QueueTicket::reserve(&handle.shared),
+                crate::sched::slo::PrefillReserve::disabled(),
             ))
             .unwrap_or_else(|_| panic!("the queue refused the job"));
         release_tx.send(()).expect("release the load");

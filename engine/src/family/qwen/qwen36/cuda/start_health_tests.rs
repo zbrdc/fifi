@@ -357,6 +357,7 @@ fn cuda_engine_streams_the_gate_tokens() {
             }
             JobEvent::Finished(_) => break,
             JobEvent::Error(error) => panic!("the stream job failed: {error:?}"),
+            JobEvent::Overloaded { message, .. } => panic!("the stream job overloaded: {message}"),
         }
     }
     // The terminal event of a job can arrive before the worker leaves Busy: wait for Ready
@@ -432,6 +433,7 @@ fn cuda_engine_streams_the_gate_tokens() {
             JobEvent::Finished(_) => break,
             // An error is a FAILURE, not an end.
             JobEvent::Error(error) => panic!("the long job failed: {error:?}"),
+            JobEvent::Overloaded { message, .. } => panic!("the long job overloaded: {message}"),
         }
     }
     assert_eq!(
@@ -455,6 +457,7 @@ fn cuda_engine_streams_the_gate_tokens() {
             JobEvent::Finished(_) => break,
             // "The next request works" is ASSERTED, not assumed: an error fails the test.
             JobEvent::Error(error) => panic!("the next job failed: {error:?}"),
+            JobEvent::Overloaded { message, .. } => panic!("the next job overloaded: {message}"),
         }
     }
     assert!(next_tokens >= 1, "the next job produced no tokens");

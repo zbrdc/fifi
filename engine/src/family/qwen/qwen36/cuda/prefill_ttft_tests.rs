@@ -80,6 +80,7 @@ fn time_served_job(
                 ));
             }
             JobEvent::Error(error) => return Err(error),
+            JobEvent::Overloaded { message, .. } => return Err(ttft_error(message)),
         }
     }
     Err(ttft_error("TTFT event channel closed without usage"))

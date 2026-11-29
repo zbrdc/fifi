@@ -254,6 +254,7 @@ fn admit_for_tenant(
     admission: Admission,
     tenant: &TenantId,
 ) -> Result<Submitted, ServerError> {
+    let arrived_at = std::time::Instant::now();
     let Admission {
         prompt,
         boundaries,
@@ -370,6 +371,7 @@ fn admit_for_tenant(
     let generation = GenerationState::with_sampler(decoder, sampler).with_max_tokens(max_tokens);
     let (mut job, handle) =
         Job::new(prompt, generation).map_err(|error| failed(&mut log, error))?;
+    job = job.with_arrived_at(arrived_at);
     if let Some(boundary) = boundaries.tip {
         // The tokenizer returns a boundary inside the prompt, so a refusal here is a defect.
         job = job.with_prefix_boundary(boundary).map_err(|error| {
@@ -467,6 +469,10 @@ fn reply_start(bundle: &TokenizerBundle, prompt: &[u32]) -> Start {
 fn refusal(error: SubmitError) -> ServerError {
     match error {
         SubmitError::QueueFull => ServerError::Overloaded("the engine queue is full".to_string()),
+        SubmitError::SloOverloaded(reject) => ServerError::OverloadedRetry {
+            message: reject.message(),
+            retry_after_secs: reject.retry_after_secs(),
+        },
         SubmitError::Unavailable => {
             ServerError::Overloaded("the engine is not available".to_string())
         }

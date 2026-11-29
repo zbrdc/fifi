@@ -114,6 +114,9 @@ pub(crate) struct ModelServeArgs {
     pub(crate) web_dir: Option<PathBuf>,
     pub(crate) web_auto: bool,
     pub(crate) print_config: bool,
+    pub(crate) slo_ttft_ms: Option<f64>,
+    pub(crate) slo_tpot_ms: Option<f64>,
+    pub(crate) slo_prefill_chunk: Option<usize>,
 }
 
 /// Parse the arguments of the simplified startup (`serve`, with or without `--model`).
@@ -166,6 +169,51 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ModelServeArgs, StartupError
                 parsed.web_dir = Some(PathBuf::from(value("--web-dir", args, index)?));
             }
             "--print-config" => parsed.print_config = true,
+            "--slo-ttft-ms" => {
+                index += 1;
+                let text = value("--slo-ttft-ms", args, index)?;
+                let ms: f64 = text.parse().map_err(|_| {
+                    StartupError(format!(
+                        "serve --model: --slo-ttft-ms needs a positive number of ms, got {text:?}"
+                    ))
+                })?;
+                if !ms.is_finite() || ms <= 0.0 {
+                    return Err(StartupError(format!(
+                        "serve --model: --slo-ttft-ms must be positive and finite, got {text:?}"
+                    )));
+                }
+                parsed.slo_ttft_ms = Some(ms);
+            }
+            "--slo-tpot-ms" => {
+                index += 1;
+                let text = value("--slo-tpot-ms", args, index)?;
+                let ms: f64 = text.parse().map_err(|_| {
+                    StartupError(format!(
+                        "serve --model: --slo-tpot-ms needs a positive number of ms, got {text:?}"
+                    ))
+                })?;
+                if !ms.is_finite() || ms <= 0.0 {
+                    return Err(StartupError(format!(
+                        "serve --model: --slo-tpot-ms must be positive and finite, got {text:?}"
+                    )));
+                }
+                parsed.slo_tpot_ms = Some(ms);
+            }
+            "--slo-prefill-chunk" => {
+                index += 1;
+                let text = value("--slo-prefill-chunk", args, index)?;
+                let chunk: usize = text.parse().map_err(|_| {
+                    StartupError(format!(
+                        "serve --model: --slo-prefill-chunk needs a positive token count, got {text:?}"
+                    ))
+                })?;
+                if chunk == 0 {
+                    return Err(StartupError(
+                        "serve --model: --slo-prefill-chunk must be at least 1".to_string(),
+                    ));
+                }
+                parsed.slo_prefill_chunk = Some(chunk);
+            }
             other => {
                 return Err(StartupError(format!(
                     "serve --model: unknown flag {other:?}\n{USAGE}"
@@ -178,7 +226,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ModelServeArgs, StartupError
     Ok(parsed)
 }
 
-const USAGE: &str = "usage: enginesrv serve [--model <dir|file.gguf|name|org/repo[:QUANT]>] [--tokenizer-dir <dir>] [--family <name>] [--context <n>] [--kv f32|q8|bf16] [--listen <addr>] [--web | --web-dir <dir>] [--print-config]";
+const USAGE: &str = "usage: enginesrv serve [--model <dir|file.gguf|name|org/repo[:QUANT]>] [--tokenizer-dir <dir>] [--family <name>] [--context <n>] [--kv f32|q8|bf16] [--listen <addr>] [--slo-ttft-ms <ms>] [--slo-tpot-ms <ms>] [--slo-prefill-chunk <n>] [--web | --web-dir <dir>] [--print-config]";
 
 /// Locates a built `web/dist` directory relative to cwd or the running binary when `--web` is passed.
 fn discover_web_dir() -> Result<PathBuf, StartupError> {
@@ -656,6 +704,14 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
             think_replay: None,
             notice_toolwrap: None,
             kv_cache: None,
+            slo: (args.slo_ttft_ms.is_some()
+                || args.slo_tpot_ms.is_some()
+                || args.slo_prefill_chunk.is_some())
+            .then_some(crate::server::config::SloOptions {
+                ttft_ms: args.slo_ttft_ms,
+                tpot_ms: args.slo_tpot_ms,
+                prefill_chunk: args.slo_prefill_chunk,
+            }),
             fake: None,
             flash_next: None,
             qwen36: None,
@@ -680,6 +736,21 @@ pub(crate) fn config_json(config: &Config) -> String {
         });
         if let Some(limit) = engine.context_limit {
             entry["context_limit"] = json!(limit);
+        }
+        if let Some(slo) = &engine.slo {
+            let mut slo_obj = serde_json::Map::new();
+            if let Some(v) = slo.ttft_ms {
+                slo_obj.insert("ttft_ms".into(), json!(v));
+            }
+            if let Some(v) = slo.tpot_ms {
+                slo_obj.insert("tpot_ms".into(), json!(v));
+            }
+            if let Some(v) = slo.prefill_chunk {
+                slo_obj.insert("prefill_chunk".into(), json!(v));
+            }
+            if !slo_obj.is_empty() {
+                entry["slo"] = json!(slo_obj);
+            }
         }
         let mut document = json!({
             "listen": config.listen,
@@ -714,6 +785,21 @@ pub(crate) fn config_json(config: &Config) -> String {
         entry["qwen36"] = json!(q36);
     } else if let Some(context_limit) = engine.context_limit {
         entry["context_limit"] = json!(context_limit);
+    }
+    if let Some(slo) = &engine.slo {
+        let mut slo_obj = serde_json::Map::new();
+        if let Some(v) = slo.ttft_ms {
+            slo_obj.insert("ttft_ms".into(), json!(v));
+        }
+        if let Some(v) = slo.tpot_ms {
+            slo_obj.insert("tpot_ms".into(), json!(v));
+        }
+        if let Some(v) = slo.prefill_chunk {
+            slo_obj.insert("prefill_chunk".into(), json!(v));
+        }
+        if !slo_obj.is_empty() {
+            entry["slo"] = json!(slo_obj);
+        }
     }
     let mut document = json!({
         "listen": config.listen,

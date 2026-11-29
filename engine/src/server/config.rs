@@ -169,6 +169,28 @@ pub(crate) struct EngineConfig {
     /// prefixes in memory takes (`dir`, `quota_bytes`, `enabled`). A family whose options object
     /// also names it (`qwen36.kv_cache`, `gemma4.kv_cache`) is refused when both are set.
     pub(crate) kv_cache: Option<crate::family::kv_disk::KvCacheOptions>,
+    /// Opt-in SLO-aware admission control and prefill chunk bounding (default: disabled).
+    #[serde(default)]
+    pub(crate) slo: Option<SloOptions>,
+}
+
+/// Per-engine opt-in SLO admission and prefill-chunking configuration.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SloOptions {
+    pub(crate) ttft_ms: Option<f64>,
+    pub(crate) tpot_ms: Option<f64>,
+    pub(crate) prefill_chunk: Option<usize>,
+}
+
+impl SloOptions {
+    pub(crate) fn to_slo_config(&self) -> crate::sched::slo::SloConfig {
+        crate::sched::slo::SloConfig {
+            ttft_slo_ms: self.ttft_ms,
+            tpot_slo_ms: self.tpot_ms,
+            prefill_chunk_cap: self.prefill_chunk,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -195,6 +217,14 @@ pub(crate) fn check_sensenova_tokenizer_path(
 }
 
 impl EngineConfig {
+    /// Returns the resolved [`crate::sched::slo::SloConfig`] (disabled when `slo` is omitted).
+    pub(crate) fn slo_config(&self) -> crate::sched::slo::SloConfig {
+        self.slo.as_ref().map_or_else(
+            crate::sched::slo::SloConfig::disabled,
+            SloOptions::to_slo_config,
+        )
+    }
+
     /// The on-disk prefix cache object of this engine, whichever family's options carry it, and
     /// the subdirectory of the default location that family keeps its cache in. `None` for a
     /// family that has no such cache.
@@ -346,6 +376,11 @@ impl Config {
                 errors.push(format!(
                     "engines[{index}].context_limit must be greater than 0"
                 ));
+            }
+            if let Some(slo) = &engine.slo
+                && let Err(reason) = slo.to_slo_config().validate()
+            {
+                errors.push(format!("engines[{index}].{reason}"));
             }
             for (field, value) in [
                 ("think_replay", engine.think_replay),

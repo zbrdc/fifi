@@ -978,6 +978,7 @@ mod tests {
             think_replay: None,
             notice_toolwrap: None,
             kv_cache: None,
+            slo: None,
         };
         (dir, engine)
     }
@@ -1138,6 +1139,7 @@ mod tests {
             think_replay: None,
             notice_toolwrap: None,
             kv_cache: None,
+            slo: None,
         };
         // Deterministic env injection (the parity-test value), never the
         // process environment: tests must not depend on Q36_CACHE_LIMIT.

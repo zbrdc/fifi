@@ -181,6 +181,14 @@ pub(crate) fn error_response(error: &ServerError) -> Response {
         ServerError::Eng(EngError::Checkpoint(_)) => StatusCode::INTERNAL_SERVER_ERROR,
         other => other.status(),
     };
+    if let Some(secs) = error.retry_after_secs() {
+        return (
+            status,
+            [(axum::http::header::RETRY_AFTER, secs.to_string())],
+            Json(anthropic_error_body(error)),
+        )
+            .into_response();
+    }
     (status, Json(anthropic_error_body(error))).into_response()
 }
 
@@ -194,7 +202,7 @@ fn anthropic_error_body(error: &ServerError) -> Value {
         ServerError::Eng(EngError::Backend { .. } | EngError::Checkpoint(_)) => "api_error",
         ServerError::Unauthorized => "authentication_error",
         ServerError::NotFound(_) => "not_found_error",
-        ServerError::Overloaded(_) => "overloaded_error",
+        ServerError::Overloaded(_) | ServerError::OverloadedRetry { .. } => "overloaded_error",
         ServerError::Eng(
             EngError::BadRequest(_)
             | EngError::MemoryPlan(_)

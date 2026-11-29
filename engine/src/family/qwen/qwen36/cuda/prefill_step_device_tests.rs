@@ -449,6 +449,10 @@ fn the_worker_feeds_m_sess_tokens_per_piece() {
                 errors += 1;
                 eprintln!("JOB_ERROR {e:?}");
             }
+            JobEvent::Overloaded { ref message, .. } => {
+                errors += 1;
+                eprintln!("JOB_OVERLOADED {message}");
+            }
             JobEvent::Finished(_) => {
                 finished += 1;
                 break;

@@ -208,6 +208,9 @@ pub(crate) async fn add(
             web_dir: None,
             web_auto: false,
             print_config: false,
+            slo_ttft_ms: None,
+            slo_tpot_ms: None,
+            slo_prefill_chunk: None,
         };
         let mut config = match &bare_family {
             Some(family) => {

@@ -7,6 +7,7 @@ use crate::EngError;
 
 pub mod admission;
 pub mod paged_pool;
+pub mod slo;
 
 #[allow(
     dead_code,

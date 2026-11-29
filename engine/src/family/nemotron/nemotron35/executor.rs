@@ -654,6 +654,7 @@ mod tests {
                     JobEvent::Batch(batch) => batches.push(batch),
                     JobEvent::Finished(value) => usage = Some(value),
                     JobEvent::Error(error) => panic!("job failed: {error:?}"),
+                    JobEvent::Overloaded { message, .. } => panic!("job overloaded: {message}"),
                 }
             }
             assert_eq!(batches[0].tokens, [1]);

@@ -192,6 +192,7 @@ mod tests {
             think_replay: None,
             notice_toolwrap: None,
             kv_cache: None,
+            slo: None,
             model: None,
             context_limit: None,
             fake: options,

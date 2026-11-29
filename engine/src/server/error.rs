@@ -3,7 +3,7 @@
 use super::wire::Usage;
 use crate::EngError;
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
@@ -20,6 +20,11 @@ pub(crate) enum ServerError {
     NotFound(String),
     /// The bounded queue or the engine state refuses the job.
     Overloaded(String),
+    /// SLO admission or queue-head deadline shed the job with a Retry-After hint.
+    OverloadedRetry {
+        message: String,
+        retry_after_secs: u64,
+    },
 }
 
 impl From<EngError> for ServerError {
@@ -43,7 +48,9 @@ impl ServerError {
             ServerError::Eng(EngError::Backend { .. }) => StatusCode::INTERNAL_SERVER_ERROR,
             ServerError::Unauthorized => StatusCode::UNAUTHORIZED,
             ServerError::NotFound(_) => StatusCode::NOT_FOUND,
-            ServerError::Overloaded(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ServerError::Overloaded(_) | ServerError::OverloadedRetry { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 
@@ -52,7 +59,17 @@ impl ServerError {
             ServerError::Eng(error) => error.code(),
             ServerError::Unauthorized => "unauthorized",
             ServerError::NotFound(_) => "not_found",
-            ServerError::Overloaded(_) => "overloaded",
+            ServerError::Overloaded(_) | ServerError::OverloadedRetry { .. } => "overloaded",
+        }
+    }
+
+    /// Optional `Retry-After` header value in whole seconds for overload responses.
+    pub(crate) fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            ServerError::OverloadedRetry {
+                retry_after_secs, ..
+            } => Some((*retry_after_secs).max(1)),
+            _ => None,
         }
     }
 
@@ -64,7 +81,8 @@ impl ServerError {
             | ServerError::Eng(EngError::ContextLimit(message))
             | ServerError::Eng(EngError::Checkpoint(message))
             | ServerError::NotFound(message)
-            | ServerError::Overloaded(message) => message.clone(),
+            | ServerError::Overloaded(message)
+            | ServerError::OverloadedRetry { message, .. } => message.clone(),
             ServerError::Eng(EngError::PromptTooLong {
                 prompt_tokens,
                 limit_tokens,
@@ -102,6 +120,14 @@ impl ServerError {
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         self.log();
+        if let Some(secs) = self.retry_after_secs() {
+            return (
+                self.status(),
+                [(header::RETRY_AFTER, secs.to_string())],
+                Json(self.body()),
+            )
+                .into_response();
+        }
         (self.status(), Json(self.body())).into_response()
     }
 }
@@ -241,6 +267,24 @@ mod tests {
         assert_eq!(
             parsed,
             json!({"error": {"message": "no engine named e9", "code": "not_found"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn overloaded_retry_sets_503_retry_after_and_matches_error_schema() {
+        let error = ServerError::OverloadedRetry {
+            message: "SLO admission rejected: predicted TTFT 2400 ms exceeds 2000 ms budget; retry after 2s".into(),
+            retry_after_secs: 2,
+        };
+        assert_schema("Error", &error.body());
+        assert_eq!(error.code(), "overloaded");
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()[header::RETRY_AFTER]
+                .to_str()
+                .expect("retry-after header"),
+            "2"
         );
     }
 }

@@ -496,6 +496,14 @@ pub(crate) fn start_one(
             describe(&error)
         ))
     })?;
+    let slo = config.slo_config();
+    if slo.admission_enabled() || slo.prefill_chunk_cap.is_some() {
+        engine.configure_slo(slo);
+        eprintln!(
+            "engine {}: SLO admission enabled (ttft_ms={:?}, tpot_ms={:?}, prefill_chunk={:?})",
+            config.id, slo.ttft_slo_ms, slo.tpot_slo_ms, slo.prefill_chunk_cap
+        );
+    }
     // The env rollback (ENGINESRV_THINK_REPLAY=0) resolved inside
     // the template already wins over anything set here.
     apply_replay_overrides(&config.id, &mut bundle, config)?;
@@ -1187,6 +1195,7 @@ mod tests {
             think_replay: None,
             notice_toolwrap: None,
             kv_cache: None,
+            slo: None,
             model: Some("demo".to_string()),
             context_limit: Some(512),
             fake: options,
@@ -1260,6 +1269,7 @@ mod tests {
             think_replay: None,
             notice_toolwrap: None,
             kv_cache: None,
+            slo: None,
             model: None,
             context_limit: None,
             fake: None,

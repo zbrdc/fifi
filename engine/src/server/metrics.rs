@@ -243,6 +243,38 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
         &rows,
         |s| s.admission.preempted_swap,
     );
+    write_family(
+        &mut out,
+        "fifi_sched_slo_rejected_ingress_total",
+        "Jobs rejected at ingress by opt-in SLO admission control.",
+        "counter",
+        &rows,
+        |s| s.slo.rejected_ingress,
+    );
+    write_family(
+        &mut out,
+        "fifi_sched_slo_rejected_deadline_total",
+        "Jobs expired at queue head before GPU admission by SLO deadline control.",
+        "counter",
+        &rows,
+        |s| s.slo.rejected_deadline,
+    );
+    write_family(
+        &mut out,
+        "fifi_sched_slo_pending_prefill_tokens",
+        "Reserved prompt tokens currently awaiting prefill across queued and live jobs.",
+        "gauge",
+        &rows,
+        |s| s.slo.pending_prefill_tokens,
+    );
+    write_family(
+        &mut out,
+        "fifi_sched_slo_est_prefill_tok_per_s",
+        "EWMA prefill throughput estimate (tokens/s) used by SLO admission.",
+        "gauge",
+        &rows,
+        |s| s.slo.est_prefill_tok_per_s,
+    );
 
     out
 }

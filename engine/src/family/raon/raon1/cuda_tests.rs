@@ -1322,6 +1322,7 @@ fn a_reused_turn_has_the_bits_of_its_cold_start_with_the_same_boundary_mark() {
                 }
                 JobEvent::Finished(usage) => reused = Some(usage.reused_tokens as usize),
                 JobEvent::Error(error) => panic!("{error:?}"),
+                JobEvent::Overloaded { message, .. } => panic!("overloaded: {message}"),
                 JobEvent::Started => {}
             }
         }

@@ -17,6 +17,7 @@ use crate::family::session::SaveKind;
 use crate::tokenizer::{DecodeBatch, DecodeFinish};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 /// Capacity of the bounded queue in front of one engine (scheduler.md, item 4).
@@ -287,6 +288,11 @@ pub(crate) enum JobEvent {
     /// The batch with `finish` set is the last one.
     Batch(DecodeBatch),
     Finished(JobUsage),
+    /// The scheduler shed this job at queue head because its SLO deadline expired.
+    Overloaded {
+        message: String,
+        retry_after_secs: u64,
+    },
     Error(EngError),
 }
 
@@ -294,6 +300,8 @@ pub(crate) struct Job {
     pub(super) prompt: Vec<u32>,
     pub(super) generation: GenerationState,
     pub(super) events: mpsc::Sender<JobEvent>,
+    /// Arrival timestamp recorded at request ingress so SLO deadlines include queueing.
+    pub(super) arrived_at: Instant,
     /// The number of leading prompt tokens that end at the last message boundary. `None` turns
     /// prefix reuse off for this job.
     pub(super) prefix_boundary: Option<usize>,
@@ -322,6 +330,7 @@ impl Job {
                 prompt,
                 generation,
                 events,
+                arrived_at: Instant::now(),
                 prefix_boundary: None,
                 root_boundary: None,
             },
@@ -365,6 +374,12 @@ impl Job {
         }
         self.root_boundary = Some(root);
         Ok(self)
+    }
+
+    /// Overrides the arrival timestamp (recorded at HTTP request entry or in tests).
+    pub(crate) fn with_arrived_at(mut self, arrived_at: Instant) -> Self {
+        self.arrived_at = arrived_at;
+        self
     }
 }
 
