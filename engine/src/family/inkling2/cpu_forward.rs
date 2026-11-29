@@ -857,6 +857,28 @@ impl CpuForward {
         bank: Option<&MessageBank>,
     ) -> Result<[Vec<f32>; 3], EngError> {
         let local = visit.attention == Attention::Local;
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let (Some(bank), Some((metal, meta, bytes))) = (bank, self.weights.metal_ref()) {
+            let mut inputs: Vec<Vec<f32>> = (0..3)
+                .map(|i| self.attention_input(visit, stream, i))
+                .collect::<Result<_, _>>()?;
+            let ctrls: Vec<_> = ATTENTION_ROLES
+                .iter()
+                .enumerate()
+                .map(|(i, &(r, _))| self.control_input(&inputs[i], bank, visit.weight_layer, r))
+                .collect::<Result<_, _>>()?;
+            let names = ATTENTION_ROLES.map(|(role, _)| control_names(layer, role));
+            let refs = names.each_ref().map(|t| t.each_ref().map(String::as_str));
+            let gates = [ctrls[0].gate.as_slice(), &ctrls[1].gate, &ctrls[2].gate];
+            let shape = [self.spec.core.gate_rank as usize, self.hidden()];
+            if let Some(projs) = metal.controllers_batch(meta, bytes, refs, gates, shape)? {
+                for (i, (c, p)) in ctrls.into_iter().zip(projs).enumerate() {
+                    apply_control(&mut inputs[i], c.message, p);
+                    self.norm_attention_input(&mut inputs[i], layer, local, i)?;
+                }
+                return Ok(inputs.try_into().expect("3 attention inputs"));
+            }
+        }
         let mut inputs = [Vec::new(), Vec::new(), Vec::new()];
         for (i, (role, _)) in ATTENTION_ROLES.into_iter().enumerate() {
             if local && i > 0 && bank.is_none() {

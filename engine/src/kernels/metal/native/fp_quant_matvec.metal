@@ -34,6 +34,30 @@ struct WeightedAddParams {
 };
 
 constant constexpr uint kFpGroups = 8u;
+constant constexpr uint kMaxMoeExperts = 32u;
+
+struct FpQuantMoeEntry {
+  uint expert_id;
+  float w13_outer;
+  float w2_outer;
+  float route_weight;
+};
+
+struct FpQuantMoeParams {
+  uint n_pairs;
+  uint hidden;
+  uint n_used;
+  uint mode;
+  uint codes_off;
+  uint scales_off;
+  uint expert_code_stride;
+  uint expert_scale_stride;
+  float gate_cap;
+  float up_cap;
+  uint _pad0;
+  uint _pad1;
+  FpQuantMoeEntry entries[kMaxMoeExperts];
+};
 
 constant float kE2M1[16] = {
     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
@@ -147,4 +171,202 @@ kernel void fp_quant_weighted_add(device float *dst [[buffer(0)]],
                                   uint tid [[thread_position_in_grid]]) {
   if (tid >= p.len) return;
   dst[tid] = fma(p.scale, src[tid], dst[tid]);
+}
+
+// Fused parallel multi-expert w13 + softcap SwiGLU: grid = (ceil(n_pairs/8)*256, n_used, 1).
+// Each simdgroup computes one (gate = 2*pair, up = 2*pair+1) row pair in a single pass over x.
+kernel void fp_quant_moe_w13_swiglu(device const uchar *codes_base [[buffer(0)]],
+                                    device const uchar *scales_base [[buffer(1)]],
+                                    device const float *x [[buffer(2)]],
+                                    device float *mid [[buffer(3)]],
+                                    constant FpQuantMoeParams &p [[buffer(4)]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint group [[simdgroup_index_in_threadgroup]],
+                                    uint2 gid [[threadgroup_position_in_grid]]) {
+  const uint pair = gid.x * kFpGroups + group;
+  const uint slot = gid.y;
+  if (pair >= p.n_pairs || slot >= p.n_used) return;
+  const FpQuantMoeEntry e = p.entries[slot];
+  if (e.w13_outer == 0.0f || e.w2_outer == 0.0f || e.route_weight == 0.0f) {
+    if (lane == 0u) {
+      mid[size_t(slot) * size_t(p.n_pairs) + size_t(pair)] = 0.0f;
+    }
+    return;
+  }
+  device const uchar *codes =
+      codes_base + size_t(p.codes_off) + size_t(e.expert_id) * size_t(p.expert_code_stride);
+  device const uchar *scales =
+      scales_base + size_t(p.scales_off) + size_t(e.expert_id) * size_t(p.expert_scale_stride);
+  const uint row_g = 2u * pair;
+  const uint row_u = row_g + 1u;
+  float acc_g = 0.0f;
+  float acc_u = 0.0f;
+
+  if (p.mode == 0u) {
+    const uint n_groups = p.hidden >> 4u;
+    const size_t row_cbytes = size_t(p.hidden >> 1u);
+    const size_t rg_c = size_t(row_g) * row_cbytes;
+    const size_t ru_c = size_t(row_u) * row_cbytes;
+    const size_t rg_s = size_t(row_g) * size_t(n_groups);
+    const size_t ru_s = size_t(row_u) * size_t(n_groups);
+    for (uint g = lane; g < n_groups; g += 32u) {
+      device const float *xp = x + (g << 4u);
+      const float4 x0 = float4(*(device const packed_float4 *)(xp + 0u));
+      const float4 x1 = float4(*(device const packed_float4 *)(xp + 4u));
+      const float4 x2 = float4(*(device const packed_float4 *)(xp + 8u));
+      const float4 x3 = float4(*(device const packed_float4 *)(xp + 12u));
+      const size_t goff = size_t(g) * 8u;
+
+      {
+        const float sc = decode_e4m3(scales[rg_s + size_t(g)]);
+        const uchar4 c0 = uchar4(*(device const packed_uchar4 *)(codes + rg_c + goff));
+        const uchar4 c1 = uchar4(*(device const packed_uchar4 *)(codes + rg_c + goff + 4u));
+        const float4 w0 = float4(kE2M1[c0.x & 0x0fu], kE2M1[c0.x >> 4u],
+                                 kE2M1[c0.y & 0x0fu], kE2M1[c0.y >> 4u]);
+        const float4 w1 = float4(kE2M1[c0.z & 0x0fu], kE2M1[c0.z >> 4u],
+                                 kE2M1[c0.w & 0x0fu], kE2M1[c0.w >> 4u]);
+        const float4 w2 = float4(kE2M1[c1.x & 0x0fu], kE2M1[c1.x >> 4u],
+                                 kE2M1[c1.y & 0x0fu], kE2M1[c1.y >> 4u]);
+        const float4 w3 = float4(kE2M1[c1.z & 0x0fu], kE2M1[c1.z >> 4u],
+                                 kE2M1[c1.w & 0x0fu], kE2M1[c1.w >> 4u]);
+        const float gdot = (metal::dot(w0, x0) + metal::dot(w1, x1)) +
+                           (metal::dot(w2, x2) + metal::dot(w3, x3));
+        acc_g = fma(sc, gdot, acc_g);
+      }
+      {
+        const float sc = decode_e4m3(scales[ru_s + size_t(g)]);
+        const uchar4 c0 = uchar4(*(device const packed_uchar4 *)(codes + ru_c + goff));
+        const uchar4 c1 = uchar4(*(device const packed_uchar4 *)(codes + ru_c + goff + 4u));
+        const float4 w0 = float4(kE2M1[c0.x & 0x0fu], kE2M1[c0.x >> 4u],
+                                 kE2M1[c0.y & 0x0fu], kE2M1[c0.y >> 4u]);
+        const float4 w1 = float4(kE2M1[c0.z & 0x0fu], kE2M1[c0.z >> 4u],
+                                 kE2M1[c0.w & 0x0fu], kE2M1[c0.w >> 4u]);
+        const float4 w2 = float4(kE2M1[c1.x & 0x0fu], kE2M1[c1.x >> 4u],
+                                 kE2M1[c1.y & 0x0fu], kE2M1[c1.y >> 4u]);
+        const float4 w3 = float4(kE2M1[c1.z & 0x0fu], kE2M1[c1.z >> 4u],
+                                 kE2M1[c1.w & 0x0fu], kE2M1[c1.w >> 4u]);
+        const float gdot = (metal::dot(w0, x0) + metal::dot(w1, x1)) +
+                           (metal::dot(w2, x2) + metal::dot(w3, x3));
+        acc_u = fma(sc, gdot, acc_u);
+      }
+    }
+  } else {
+    const uint n_groups = p.hidden >> 5u;
+    const size_t rg_c = size_t(row_g) * size_t(p.hidden);
+    const size_t ru_c = size_t(row_u) * size_t(p.hidden);
+    const size_t rg_s = size_t(row_g) * size_t(n_groups);
+    const size_t ru_s = size_t(row_u) * size_t(n_groups);
+    for (uint g = lane; g < n_groups; g += 32u) {
+      const float sc_g = decode_e8m0(scales[rg_s + size_t(g)]);
+      const float sc_u = decode_e8m0(scales[ru_s + size_t(g)]);
+      const size_t goff = size_t(g) * 32u;
+      const uint x_off = g << 5u;
+      float dg = 0.0f;
+      float du = 0.0f;
+      for (uint i = 0u; i < 32u; ++i) {
+        const float xv = x[x_off + i];
+        dg = fma(decode_e4m3(codes[rg_c + goff + size_t(i)]), xv, dg);
+        du = fma(decode_e4m3(codes[ru_c + goff + size_t(i)]), xv, du);
+      }
+      acc_g = fma(sc_g, dg, acc_g);
+      acc_u = fma(sc_u, du, acc_u);
+    }
+  }
+
+  const float gate = simd_sum(acc_g) * e.w13_outer;
+  const float up = simd_sum(acc_u) * e.w13_outer;
+  if (lane == 0u) {
+    const float sig = precise::divide(1.0f, 1.0f + precise::exp(-gate));
+    mid[size_t(slot) * size_t(p.n_pairs) + size_t(pair)] =
+        inkling_softcap(gate, p.gate_cap) * sig * inkling_softcap(up, p.up_cap);
+  }
+}
+
+// Parallel multi-expert w2: grid = (ceil(hidden/8)*256, n_used, 1).
+kernel void fp_quant_moe_w2(device const uchar *codes_base [[buffer(0)]],
+                            device const uchar *scales_base [[buffer(1)]],
+                            device const float *mid [[buffer(2)]],
+                            device float *y_slots [[buffer(3)]],
+                            constant FpQuantMoeParams &p [[buffer(4)]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint group [[simdgroup_index_in_threadgroup]],
+                            uint2 gid [[threadgroup_position_in_grid]]) {
+  const uint row = gid.x * kFpGroups + group;
+  const uint slot = gid.y;
+  if (row >= p.hidden || slot >= p.n_used) return;
+  const FpQuantMoeEntry e = p.entries[slot];
+  if (e.w13_outer == 0.0f || e.w2_outer == 0.0f || e.route_weight == 0.0f) {
+    if (lane == 0u) {
+      y_slots[size_t(slot) * size_t(p.hidden) + size_t(row)] = 0.0f;
+    }
+    return;
+  }
+  device const uchar *codes =
+      codes_base + size_t(p.codes_off) + size_t(e.expert_id) * size_t(p.expert_code_stride);
+  device const uchar *scales =
+      scales_base + size_t(p.scales_off) + size_t(e.expert_id) * size_t(p.expert_scale_stride);
+  device const float *xs = mid + size_t(slot) * size_t(p.n_pairs);
+  float acc = 0.0f;
+
+  if (p.mode == 0u) {
+    const uint n_groups = p.n_pairs >> 4u;
+    const size_t row_code_off = size_t(row) * size_t(p.n_pairs >> 1u);
+    const size_t row_scale_off = size_t(row) * size_t(n_groups);
+    for (uint g = lane; g < n_groups; g += 32u) {
+      const float sc = decode_e4m3(scales[row_scale_off + size_t(g)]);
+      const size_t c_off = row_code_off + size_t(g) * 8u;
+      const uchar4 c0 = uchar4(*(device const packed_uchar4 *)(codes + c_off));
+      const uchar4 c1 = uchar4(*(device const packed_uchar4 *)(codes + c_off + 4u));
+      device const float *xp = xs + (g << 4u);
+      const float4 x0 = float4(*(device const packed_float4 *)(xp + 0u));
+      const float4 x1 = float4(*(device const packed_float4 *)(xp + 4u));
+      const float4 x2 = float4(*(device const packed_float4 *)(xp + 8u));
+      const float4 x3 = float4(*(device const packed_float4 *)(xp + 12u));
+      const float4 w0 = float4(kE2M1[c0.x & 0x0fu], kE2M1[c0.x >> 4u],
+                               kE2M1[c0.y & 0x0fu], kE2M1[c0.y >> 4u]);
+      const float4 w1 = float4(kE2M1[c0.z & 0x0fu], kE2M1[c0.z >> 4u],
+                               kE2M1[c0.w & 0x0fu], kE2M1[c0.w >> 4u]);
+      const float4 w2 = float4(kE2M1[c1.x & 0x0fu], kE2M1[c1.x >> 4u],
+                               kE2M1[c1.y & 0x0fu], kE2M1[c1.y >> 4u]);
+      const float4 w3 = float4(kE2M1[c1.z & 0x0fu], kE2M1[c1.z >> 4u],
+                               kE2M1[c1.w & 0x0fu], kE2M1[c1.w >> 4u]);
+      const float gdot = (metal::dot(w0, x0) + metal::dot(w1, x1)) +
+                         (metal::dot(w2, x2) + metal::dot(w3, x3));
+      acc = fma(sc, gdot, acc);
+    }
+  } else {
+    const uint n_groups = p.n_pairs >> 5u;
+    const size_t row_code_off = size_t(row) * size_t(p.n_pairs);
+    const size_t row_scale_off = size_t(row) * size_t(n_groups);
+    for (uint g = lane; g < n_groups; g += 32u) {
+      const float sc = decode_e8m0(scales[row_scale_off + size_t(g)]);
+      const size_t c_off = row_code_off + size_t(g) * 32u;
+      const uint x_off = g << 5u;
+      float gdot = 0.0f;
+      for (uint i = 0u; i < 32u; ++i) {
+        gdot = fma(decode_e4m3(codes[c_off + size_t(i)]), xs[x_off + i], gdot);
+      }
+      acc = fma(sc, gdot, acc);
+    }
+  }
+
+  const float sum = simd_sum(acc);
+  if (lane == 0u) {
+    y_slots[size_t(slot) * size_t(p.hidden) + size_t(row)] = sum * e.w2_outer;
+  }
+}
+
+// Deterministic slot-ordered weighted reduction across active experts.
+kernel void fp_quant_moe_reduce(device const float *y_slots [[buffer(0)]],
+                                device float *out [[buffer(1)]],
+                                constant FpQuantMoeParams &p [[buffer(2)]],
+                                uint tid [[thread_position_in_grid]]) {
+  if (tid >= p.hidden) return;
+  float acc = 0.0f;
+  for (uint s = 0u; s < p.n_used; ++s) {
+    const FpQuantMoeEntry e = p.entries[s];
+    if (e.w13_outer == 0.0f || e.w2_outer == 0.0f || e.route_weight == 0.0f) continue;
+    acc = fma(e.route_weight, y_slots[size_t(s) * size_t(p.hidden) + size_t(tid)], acc);
+  }
+  out[tid] = acc;
 }

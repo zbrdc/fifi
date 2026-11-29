@@ -13,18 +13,37 @@ use std::sync::OnceLock;
 
 use crate::EngError;
 use crate::kernels::metal::{
-    DenseDtype, DenseGemvCall, DenseGemvShape, DeviceBuffer, FpQuantMatvecCall, FpQuantMode,
-    MetalContext,
+    DenseDtype, DenseGemvCall, DenseGemvShape, DeviceBuffer, FP_QUANT_MAX_MOE_EXPERTS,
+    FpQuantMatvecCall, FpQuantMode, FpQuantMoeCall, FpQuantMoeSlot, MetalContext,
 };
 use crate::weights::nemotron_shards::NemotronShardReader;
 
 const INITIAL_X_FLOATS: usize = 16_384;
 const INITIAL_Y_FLOATS: usize = 204_800;
-const INITIAL_MID_FLOATS: usize = 8_192;
+const INITIAL_MID_FLOATS: usize = 32_768;
 
 pub(crate) fn batch_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_BATCH").as_deref() != Ok("0"))
+}
+
+pub(crate) fn fused_moe_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_FUSED_MOE").as_deref() != Ok("0"))
+}
+
+/// Cached 3D safetensors expert weight stack descriptor (populated once per layer).
+#[derive(Clone)]
+struct MoeStackMeta {
+    mode: FpQuantMode,
+    n_experts: usize,
+    rows: usize,
+    cols: usize,
+    codes_abs: usize,
+    code_bytes_total: usize,
+    scales_abs: usize,
+    scale_bytes_total: usize,
+    outer_scales: Vec<f32>,
 }
 
 /// One BF16 projection in a batched `MetalFrame` dispatch.
@@ -60,6 +79,12 @@ pub(crate) struct MetalSafetensorsProjection {
     pages: DeviceBuffer,
     /// Fallback copies for tensors cut by the last partial page or misaligned BF16 offsets.
     copies: RefCell<HashMap<(usize, usize), DeviceBuffer>>,
+    /// Cached BF16 matrix file offsets `(name, rows, cols) -> Option<abs_start>`.
+    bf16_cache: RefCell<HashMap<(String, usize, usize), Option<usize>>>,
+    /// Cached 3D MoE expert stack descriptors `name -> MoeStackMeta`.
+    moe_cache: RefCell<HashMap<String, MoeStackMeta>>,
+    /// Reusable host byte staging buffer for `write_x` / batch uploads.
+    scratch_bytes: RefCell<Vec<u8>>,
     x_buf: RefCell<DeviceBuffer>,
     y_buf: RefCell<DeviceBuffer>,
     mid_buf: RefCell<DeviceBuffer>,
@@ -88,6 +113,9 @@ impl MetalSafetensorsProjection {
             ctx,
             pages,
             copies: RefCell::new(HashMap::new()),
+            bf16_cache: RefCell::new(HashMap::new()),
+            moe_cache: RefCell::new(HashMap::new()),
+            scratch_bytes: RefCell::new(Vec::with_capacity(INITIAL_X_FLOATS * 4)),
             x_buf: RefCell::new(x_buf),
             y_buf: RefCell::new(y_buf),
             mid_buf: RefCell::new(mid_buf),
@@ -117,7 +145,12 @@ impl MetalSafetensorsProjection {
     }
 
     fn write_x(&self, x: &[f32]) -> Result<(), EngError> {
-        let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut bytes = self.scratch_bytes.borrow_mut();
+        bytes.clear();
+        bytes.reserve(x.len() * 4);
+        for &v in x {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
         self.x_buf.borrow().write(0, &bytes)
     }
 
@@ -325,7 +358,7 @@ impl MetalSafetensorsProjection {
         let mut x_floats = 0usize;
         for (i, inp) in inputs.iter().enumerate() {
             in_offs[i] = x_floats;
-            x_floats += inp.len();
+            x_floats += inp.len().next_multiple_of(4);
         }
         let mut out_offs = [0usize; N];
         let mut y_floats = 0usize;
@@ -347,13 +380,18 @@ impl MetalSafetensorsProjection {
             return Ok(std::array::from_fn(|_| Vec::new()));
         }
         self.ensure_scratch(x_floats, y_floats)?;
-        let mut x_bytes = Vec::with_capacity(x_floats * 4);
-        for inp in inputs {
-            for &v in inp {
-                x_bytes.extend_from_slice(&v.to_le_bytes());
+        {
+            let mut x_bytes = self.scratch_bytes.borrow_mut();
+            x_bytes.clear();
+            x_bytes.resize(x_floats * 4, 0);
+            for (i, inp) in inputs.iter().enumerate() {
+                let base = in_offs[i] * 4;
+                for (j, &v) in inp.iter().enumerate() {
+                    x_bytes[base + j * 4..base + j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
             }
+            self.x_buf.borrow().write(0, &x_bytes)?;
         }
-        self.x_buf.borrow().write(0, &x_bytes)?;
 
         let x_buf = self.x_buf.borrow();
         let y_buf = self.y_buf.borrow();
@@ -462,6 +500,113 @@ impl MetalSafetensorsProjection {
 
         let both = self.read_y(2 * hidden)?;
         Ok([both[..hidden].to_vec(), both[hidden..].to_vec()])
+    }
+
+    /// Encodes up to 3 independent cross-pass controllers (`Query`, `Key`, `Value`) into ONE
+    /// `MetalFrame` (9 BF16 projections, 1 GPU sync instead of 3).
+    pub(crate) fn controllers_batch(
+        &self,
+        metadata: &NemotronShardReader,
+        file_bytes: &[u8],
+        names: [[&str; 3]; 3],
+        inputs: [&[f32]; 3],
+        [rank, hidden]: [usize; 2],
+    ) -> Result<Option<[[Vec<f32>; 2]; 3]>, EngError> {
+        if !batch_enabled() {
+            return Ok(None);
+        }
+        let mut abs = [[0usize; 3]; 3];
+        let mut in_offs = [0usize; 3];
+        let mut x_floats = 0usize;
+        let rank_stride = rank.next_multiple_of(4);
+        for c in 0..3 {
+            let x_len = inputs[c].len();
+            in_offs[c] = x_floats;
+            x_floats += x_len.next_multiple_of(4);
+            let (Some(d), Some(g), Some(f)) = (
+                self.cached_bf16_start(metadata, names[c][0], rank, x_len)?,
+                self.cached_bf16_start(metadata, names[c][1], hidden, rank)?,
+                self.cached_bf16_start(metadata, names[c][2], hidden, rank)?,
+            ) else {
+                return Ok(None);
+            };
+            self.ensure_bf16_copy(file_bytes, d, rank * x_len * 2)?;
+            self.ensure_bf16_copy(file_bytes, g, hidden * rank * 2)?;
+            self.ensure_bf16_copy(file_bytes, f, hidden * rank * 2)?;
+            abs[c] = [d, g, f];
+        }
+        self.ensure_scratch(x_floats, 6 * hidden)?;
+        self.ensure_aux(3 * rank_stride, 1)?;
+        {
+            let mut x_bytes = self.scratch_bytes.borrow_mut();
+            x_bytes.clear();
+            x_bytes.resize(x_floats * 4, 0);
+            for (c, inp) in inputs.iter().enumerate() {
+                let base = in_offs[c] * 4;
+                for (j, &v) in inp.iter().enumerate() {
+                    x_bytes[base + j * 4..base + j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            self.x_buf.borrow().write(0, &x_bytes)?;
+        }
+
+        let x_buf = self.x_buf.borrow();
+        let y_buf = self.y_buf.borrow();
+        let mid_buf = self.mid_buf.borrow();
+        let copies = self.copies.borrow();
+        let mut frame = self.ctx.frame();
+        let range_of = |a: usize, bytes: usize| {
+            if a.is_multiple_of(4) && a + bytes <= self.pages.bytes() {
+                self.pages.range(a, bytes)
+            } else {
+                copies
+                    .get(&(a, bytes))
+                    .expect("cached BF16 copy")
+                    .range(0, bytes)
+            }
+        };
+        let up_bytes = hidden * rank * 2;
+        for c in 0..3 {
+            let x_len = inputs[c].len();
+            let down_bytes = rank * x_len * 2;
+            let mid_off = c * rank_stride * 4;
+            let y_off = c * 2 * hidden * 4;
+            frame.dense_gemv(DenseGemvCall {
+                shape: DenseGemvShape::packed(1, rank, x_len),
+                dtype: DenseDtype::Bf16,
+                w: range_of(abs[c][0], down_bytes)?,
+                x: x_buf.range(in_offs[c] * 4, x_len * 4)?,
+                y: mid_buf.range(mid_off, rank * 4)?,
+            })?;
+            frame.dense_gemv(DenseGemvCall {
+                shape: DenseGemvShape::packed(1, hidden, rank),
+                dtype: DenseDtype::Bf16,
+                w: range_of(abs[c][1], up_bytes)?,
+                x: mid_buf.range(mid_off, rank * 4)?,
+                y: y_buf.range(y_off, hidden * 4)?,
+            })?;
+            frame.dense_gemv(DenseGemvCall {
+                shape: DenseGemvShape::packed(1, hidden, rank),
+                dtype: DenseDtype::Bf16,
+                w: range_of(abs[c][2], up_bytes)?,
+                x: mid_buf.range(mid_off, rank * 4)?,
+                y: y_buf.range(y_off + hidden * 4, hidden * 4)?,
+            })?;
+        }
+        frame.drain()?;
+        drop(copies);
+        drop(mid_buf);
+        drop(x_buf);
+        drop(y_buf);
+
+        let all = self.read_y(6 * hidden)?;
+        Ok(Some(std::array::from_fn(|c| {
+            let base = c * 2 * hidden;
+            [
+                all[base..base + hidden].to_vec(),
+                all[base + hidden..base + 2 * hidden].to_vec(),
+            ]
+        })))
     }
 
     /// Encodes all routed experts (`w13` -> softcap SwiGLU -> `w2` -> weighted sum) into one
@@ -701,6 +846,114 @@ impl MetalSafetensorsProjection {
         Ok((mode, codes_abs, scales_abs, rows, cols, outer))
     }
 
+    /// Cached version of [`Self::bf16_start`].
+    fn cached_bf16_start(
+        &self,
+        metadata: &NemotronShardReader,
+        name: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Option<usize>, EngError> {
+        let key = (name.to_owned(), rows, cols);
+        if let Some(&cached) = self.bf16_cache.borrow().get(&key) {
+            return Ok(cached);
+        }
+        let val = Self::bf16_start(metadata, name, rows, cols)?;
+        self.bf16_cache.borrow_mut().insert(key, val);
+        Ok(val)
+    }
+
+    fn cached_moe_stack(
+        &self,
+        metadata: &NemotronShardReader,
+        file_bytes: &[u8],
+        name: &str,
+    ) -> Result<MoeStackMeta, EngError> {
+        if let Some(meta) = self.moe_cache.borrow().get(name) {
+            return Ok(meta.clone());
+        }
+        let tensor = metadata
+            .tensor(name)
+            .ok_or_else(|| EngError::BadRequest(format!("missing {name}")))?;
+        let [experts, rows, stored_cols] = tensor.shape() else {
+            return Err(EngError::BadRequest(format!(
+                "{name} must have expert, row and column axes"
+            )));
+        };
+        let n_experts = *experts as usize;
+        let rows = *rows as usize;
+        let (mode, cols, outer_scales) = match tensor.dtype() {
+            "U8" => {
+                let divisor = Self::read_scalar(
+                    metadata,
+                    file_bytes,
+                    &format!("{name}_outer_scale_denominator"),
+                    0,
+                )?;
+                if !divisor.is_finite() || divisor <= 0.0 {
+                    return Err(EngError::BadRequest(format!(
+                        "invalid NVFP4 outer scale denominator for {name}"
+                    )));
+                }
+                let amax_name = format!("{name}_amax");
+                let mut scales = Vec::with_capacity(n_experts);
+                for e in 0..n_experts {
+                    let amax = Self::read_scalar(metadata, file_bytes, &amax_name, e)?;
+                    let scale = amax / divisor;
+                    if !amax.is_finite()
+                        || amax < 0.0
+                        || !scale.is_finite()
+                        || (scale == 0.0 && amax != 0.0)
+                    {
+                        return Err(EngError::BadRequest(format!(
+                            "invalid NVFP4 outer scale for {name}"
+                        )));
+                    }
+                    scales.push(scale);
+                }
+                (FpQuantMode::Nvfp4, (*stored_cols as usize) * 2, scales)
+            }
+            "F8_E4M3" => (
+                FpQuantMode::Mxfp8,
+                *stored_cols as usize,
+                vec![1.0; n_experts],
+            ),
+            _ => {
+                return Err(EngError::BadRequest(format!(
+                    "unsupported expert precision for {name}"
+                )));
+            }
+        };
+        let Some((code_len, scale_len)) = mode.byte_lengths(rows, cols) else {
+            return Err(EngError::BadRequest(format!(
+                "invalid packed expert geometry for {name}"
+            )));
+        };
+        let codes_abs = metadata
+            .absolute_range(name)
+            .ok_or_else(|| EngError::BadRequest(format!("missing {name}")))?
+            .start;
+        let scales_abs = metadata
+            .absolute_range(&format!("{name}_scale"))
+            .ok_or_else(|| EngError::BadRequest(format!("missing {name}_scale")))?
+            .start;
+        let meta = MoeStackMeta {
+            mode,
+            n_experts,
+            rows,
+            cols,
+            codes_abs,
+            code_bytes_total: n_experts * code_len,
+            scales_abs,
+            scale_bytes_total: n_experts * scale_len,
+            outer_scales,
+        };
+        self.moe_cache
+            .borrow_mut()
+            .insert(name.to_owned(), meta.clone());
+        Ok(meta)
+    }
+
     /// Batched BF16 attention projections driven directly from shard metadata (1 MetalFrame sync).
     pub(crate) fn attention_projections<const N: usize>(
         &self,
@@ -718,7 +971,7 @@ impl MetalSafetensorsProjection {
                 continue;
             };
             let cols = inputs[input_idx].len();
-            let Some(abs_start) = Self::bf16_start(metadata, name, rows, cols)? else {
+            let Some(abs_start) = self.cached_bf16_start(metadata, name, rows, cols)? else {
                 return Ok(None);
             };
             items[i] = Some(Bf16BatchItem {
@@ -744,9 +997,9 @@ impl MetalSafetensorsProjection {
             return Ok(None);
         }
         let (Some(d), Some(g), Some(f)) = (
-            Self::bf16_start(metadata, down, rank, x.len())?,
-            Self::bf16_start(metadata, gain, hidden, rank)?,
-            Self::bf16_start(metadata, forget, hidden, rank)?,
+            self.cached_bf16_start(metadata, down, rank, x.len())?,
+            self.cached_bf16_start(metadata, gain, hidden, rank)?,
+            self.cached_bf16_start(metadata, forget, hidden, rank)?,
         ) else {
             return Ok(None);
         };
@@ -793,6 +1046,100 @@ impl MetalSafetensorsProjection {
     ) -> Result<Option<Vec<f32>>, EngError> {
         if !batch_enabled() {
             return Ok(None);
+        }
+        if selected.is_empty() {
+            return Ok(Some(vec![0.0; hidden]));
+        }
+        if fused_moe_enabled() && selected.len() <= FP_QUANT_MAX_MOE_EXPERTS {
+            let w13 = self.cached_moe_stack(metadata, file_bytes, gate_up)?;
+            let w2 = self.cached_moe_stack(metadata, file_bytes, down)?;
+            if input.len() != w13.cols
+                || w13.rows != 2 * w2.cols
+                || w2.rows != hidden
+                || w13.n_experts != w2.n_experts
+            {
+                return Err(EngError::BadRequest(format!(
+                    "invalid Inkling expert shapes for {gate_up}/{down}"
+                )));
+            }
+            let c13_base = w13.codes_abs & !3usize;
+            let c13_off = w13.codes_abs & 3usize;
+            let c13_span = (c13_off + w13.code_bytes_total).next_multiple_of(4);
+            let s13_base = w13.scales_abs & !3usize;
+            let s13_off = w13.scales_abs & 3usize;
+            let s13_span = (s13_off + w13.scale_bytes_total).next_multiple_of(4);
+            let c2_base = w2.codes_abs & !3usize;
+            let c2_off = w2.codes_abs & 3usize;
+            let c2_span = (c2_off + w2.code_bytes_total).next_multiple_of(4);
+            let s2_base = w2.scales_abs & !3usize;
+            let s2_off = w2.scales_abs & 3usize;
+            let s2_span = (s2_off + w2.scale_bytes_total).next_multiple_of(4);
+            let pb = self.pages.bytes();
+            if c13_base + c13_span <= pb
+                && s13_base + s13_span <= pb
+                && c2_base + c2_span <= pb
+                && s2_base + s2_span <= pb
+            {
+                let mut slots = Vec::with_capacity(selected.len());
+                for &id in selected {
+                    if id >= w13.n_experts {
+                        return Err(EngError::BadRequest(format!(
+                            "expert {id} escapes {gate_up}"
+                        )));
+                    }
+                    slots.push(FpQuantMoeSlot {
+                        expert_id: id as u32,
+                        w13_outer: w13.outer_scales[id],
+                        w2_outer: w2.outer_scales[id],
+                        route_weight: weight_of(id),
+                    });
+                }
+                let n_used = slots.len();
+                let n_pairs = w2.cols;
+                self.ensure_scratch(input.len(), n_used * hidden)?;
+                self.ensure_aux(n_used * n_pairs, hidden)?;
+                self.write_x(input)?;
+
+                let x_buf = self.x_buf.borrow();
+                let y_buf = self.y_buf.borrow();
+                let mid_buf = self.mid_buf.borrow();
+                let acc_buf = self.acc_buf.borrow();
+                let mut frame = self.ctx.frame();
+                frame.fp_quant_moe(FpQuantMoeCall {
+                    w13_mode: w13.mode,
+                    w13_codes: self.pages.range(c13_base, c13_span)?,
+                    w13_codes_off: c13_off,
+                    w13_scales: self.pages.range(s13_base, s13_span)?,
+                    w13_scales_off: s13_off,
+                    w2_mode: w2.mode,
+                    w2_codes: self.pages.range(c2_base, c2_span)?,
+                    w2_codes_off: c2_off,
+                    w2_scales: self.pages.range(s2_base, s2_span)?,
+                    w2_scales_off: s2_off,
+                    n_experts: w13.n_experts,
+                    n_pairs,
+                    hidden,
+                    caps,
+                    slots: &slots,
+                    x: x_buf.range(0, hidden * 4)?,
+                    mid: mid_buf.range(0, n_used * n_pairs * 4)?,
+                    y_slots: y_buf.range(0, n_used * hidden * 4)?,
+                    out: acc_buf.range(0, hidden * 4)?,
+                })?;
+                frame.drain()?;
+                let raw = acc_buf.read(0, hidden * 4)?;
+                drop(acc_buf);
+                drop(mid_buf);
+                drop(x_buf);
+                drop(y_buf);
+                return Ok(Some(
+                    raw.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect(),
+                ));
+            }
         }
         let mut items = Vec::with_capacity(selected.len());
         for &id in selected {

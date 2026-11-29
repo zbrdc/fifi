@@ -15,8 +15,12 @@ const SOURCE: &str = include_str!("../native/fp_quant_matvec.metal");
 const KERNEL: &str = "fp_quant_matvec";
 const KERNEL_ACT: &str = "fp_quant_softcap_swiglu";
 const KERNEL_WADD: &str = "fp_quant_weighted_add";
+const KERNEL_MOE_W13: &str = "fp_quant_moe_w13_swiglu";
+const KERNEL_MOE_W2: &str = "fp_quant_moe_w2";
+const KERNEL_MOE_REDUCE: &str = "fp_quant_moe_reduce";
 const ROWS_PER_THREADGROUP: usize = 8;
 const THREADGROUP_WIDTH: usize = 256;
+pub(crate) const FP_QUANT_MAX_MOE_EXPERTS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FpQuantMode {
@@ -52,6 +56,79 @@ impl FpQuantMode {
         let scale_bytes = elems / group;
         Some((code_bytes, scale_bytes))
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FpQuantMoeSlot {
+    pub(crate) expert_id: u32,
+    pub(crate) w13_outer: f32,
+    pub(crate) w2_outer: f32,
+    pub(crate) route_weight: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FpQuantMoeCall<'b> {
+    pub(crate) w13_mode: FpQuantMode,
+    pub(crate) w13_codes: DeviceRange<'b>,
+    pub(crate) w13_codes_off: usize,
+    pub(crate) w13_scales: DeviceRange<'b>,
+    pub(crate) w13_scales_off: usize,
+    pub(crate) w2_mode: FpQuantMode,
+    pub(crate) w2_codes: DeviceRange<'b>,
+    pub(crate) w2_codes_off: usize,
+    pub(crate) w2_scales: DeviceRange<'b>,
+    pub(crate) w2_scales_off: usize,
+    pub(crate) n_experts: usize,
+    pub(crate) n_pairs: usize,
+    pub(crate) hidden: usize,
+    pub(crate) caps: [f32; 2],
+    pub(crate) slots: &'b [FpQuantMoeSlot],
+    pub(crate) x: DeviceRange<'b>,
+    pub(crate) mid: DeviceRange<'b>,
+    pub(crate) y_slots: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+}
+
+const MOE_PARAMS_BYTES: usize = 48 + FP_QUANT_MAX_MOE_EXPERTS * 16;
+
+#[allow(clippy::too_many_arguments)]
+fn pack_moe_params(
+    n_pairs: u32,
+    hidden: u32,
+    mode: u32,
+    codes_off: u32,
+    scales_off: u32,
+    expert_code_stride: u32,
+    expert_scale_stride: u32,
+    caps: [f32; 2],
+    slots: &[FpQuantMoeSlot],
+) -> [u8; MOE_PARAMS_BYTES] {
+    let mut out = [0u8; MOE_PARAMS_BYTES];
+    let header = [
+        n_pairs,
+        hidden,
+        slots.len() as u32,
+        mode,
+        codes_off,
+        scales_off,
+        expert_code_stride,
+        expert_scale_stride,
+        caps[0].to_bits(),
+        caps[1].to_bits(),
+        0u32,
+        0u32,
+    ];
+    for (i, word) in header.into_iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    for (i, slot) in slots.iter().enumerate() {
+        let base = 48 + i * 16;
+        out[base..base + 4].copy_from_slice(&slot.expert_id.to_le_bytes());
+        out[base + 4..base + 8].copy_from_slice(&slot.w13_outer.to_bits().to_le_bytes());
+        out[base + 8..base + 12].copy_from_slice(&slot.w2_outer.to_bits().to_le_bytes());
+        out[base + 12..base + 16].copy_from_slice(&slot.route_weight.to_bits().to_le_bytes());
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -211,6 +288,187 @@ impl Frame {
             &params,
             grid,
             [tg, 1, 1],
+            1,
+        )
+    }
+
+    /// Encodes all active MoE experts (`w13+softcap_swiglu`, `w2`, `reduce`) in 3 parallel
+    /// multi-expert dispatches over the contiguous 3D safetensors weight stacks.
+    pub(crate) fn fp_quant_moe(&mut self, call: FpQuantMoeCall<'_>) -> Result<(), EngError> {
+        let n_used = call.slots.len();
+        if n_used == 0
+            || n_used > FP_QUANT_MAX_MOE_EXPERTS
+            || call.n_experts == 0
+            || call.n_pairs == 0
+            || call.hidden == 0
+            || !call.caps[0].is_finite()
+            || call.caps[0] <= 0.0
+            || !call.caps[1].is_finite()
+            || call.caps[1] <= 0.0
+        {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal fp_quant_moe geometry: n_used={n_used} n_experts={} n_pairs={} hidden={} caps={:?}",
+                call.n_experts, call.n_pairs, call.hidden, call.caps
+            )));
+        }
+        let Some((w13_cstride, w13_sstride)) =
+            call.w13_mode.byte_lengths(call.n_pairs * 2, call.hidden)
+        else {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal fp_quant_moe w13 geometry {:?} {}x{}",
+                call.w13_mode,
+                call.n_pairs * 2,
+                call.hidden
+            )));
+        };
+        let Some((w2_cstride, w2_sstride)) = call.w2_mode.byte_lengths(call.hidden, call.n_pairs)
+        else {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal fp_quant_moe w2 geometry {:?} {}x{}",
+                call.w2_mode, call.hidden, call.n_pairs
+            )));
+        };
+        for slot in call.slots {
+            if (slot.expert_id as usize) >= call.n_experts
+                || !slot.w13_outer.is_finite()
+                || !slot.w2_outer.is_finite()
+                || !slot.route_weight.is_finite()
+            {
+                return Err(EngError::BadRequest(format!(
+                    "invalid Metal fp_quant_moe slot: id={} n_experts={}",
+                    slot.expert_id, call.n_experts
+                )));
+            }
+        }
+        let w13_cneed = call
+            .w13_codes_off
+            .checked_add(w13_cstride.checked_mul(call.n_experts).ok_or_else(|| {
+                EngError::BadRequest("fp_quant_moe w13 codes overflow".to_owned())
+            })?)
+            .ok_or_else(|| {
+                EngError::BadRequest("fp_quant_moe w13 codes off overflow".to_owned())
+            })?;
+        let w13_sneed = call
+            .w13_scales_off
+            .checked_add(w13_sstride.checked_mul(call.n_experts).ok_or_else(|| {
+                EngError::BadRequest("fp_quant_moe w13 scales overflow".to_owned())
+            })?)
+            .ok_or_else(|| {
+                EngError::BadRequest("fp_quant_moe w13 scales off overflow".to_owned())
+            })?;
+        let w2_cneed = call
+            .w2_codes_off
+            .checked_add(
+                w2_cstride.checked_mul(call.n_experts).ok_or_else(|| {
+                    EngError::BadRequest("fp_quant_moe w2 codes overflow".to_owned())
+                })?,
+            )
+            .ok_or_else(|| EngError::BadRequest("fp_quant_moe w2 codes off overflow".to_owned()))?;
+        let w2_sneed = call
+            .w2_scales_off
+            .checked_add(w2_sstride.checked_mul(call.n_experts).ok_or_else(|| {
+                EngError::BadRequest("fp_quant_moe w2 scales overflow".to_owned())
+            })?)
+            .ok_or_else(|| {
+                EngError::BadRequest("fp_quant_moe w2 scales off overflow".to_owned())
+            })?;
+        let x_need = call.hidden * 4;
+        let mid_need = n_used * call.n_pairs * 4;
+        let yslots_need = n_used * call.hidden * 4;
+        let out_need = call.hidden * 4;
+
+        let shared = self.shared();
+        require_range(shared, "w13_codes", &call.w13_codes, w13_cneed, RANGE_ALIGN)?;
+        require_range(
+            shared,
+            "w13_scales",
+            &call.w13_scales,
+            w13_sneed,
+            RANGE_ALIGN,
+        )?;
+        require_range(shared, "w2_codes", &call.w2_codes, w2_cneed, RANGE_ALIGN)?;
+        require_range(shared, "w2_scales", &call.w2_scales, w2_sneed, RANGE_ALIGN)?;
+        require_range(shared, "x", &call.x, x_need, RANGE_ALIGN)?;
+        require_range(shared, "mid", &call.mid, mid_need, RANGE_ALIGN)?;
+        require_range(shared, "y_slots", &call.y_slots, yslots_need, RANGE_ALIGN)?;
+        require_range(shared, "out", &call.out, out_need, RANGE_ALIGN)?;
+        if overlaps(&call.mid, &call.x)
+            || overlaps(&call.y_slots, &call.mid)
+            || overlaps(&call.out, &call.y_slots)
+        {
+            return Err(EngError::BadRequest(
+                "Metal fp_quant_moe scratch/output buffers overlap".to_owned(),
+            ));
+        }
+
+        let w13_params = pack_moe_params(
+            call.n_pairs as u32,
+            call.hidden as u32,
+            call.w13_mode.code(),
+            call.w13_codes_off as u32,
+            call.w13_scales_off as u32,
+            w13_cstride as u32,
+            w13_sstride as u32,
+            call.caps,
+            call.slots,
+        );
+        let w2_params = pack_moe_params(
+            call.n_pairs as u32,
+            call.hidden as u32,
+            call.w2_mode.code(),
+            call.w2_codes_off as u32,
+            call.w2_scales_off as u32,
+            w2_cstride as u32,
+            w2_sstride as u32,
+            call.caps,
+            call.slots,
+        );
+
+        let k_w13 = shared.kernel(KERNEL_MOE_W13, SOURCE)?;
+        let k_w2 = shared.kernel(KERNEL_MOE_W2, SOURCE)?;
+        let k_red = shared.kernel(KERNEL_MOE_REDUCE, SOURCE)?;
+
+        self.encode(
+            &k_w13,
+            &[
+                call.w13_codes.binding(),
+                call.w13_scales.binding(),
+                call.x.binding(),
+                call.mid.binding(),
+            ],
+            &w13_params,
+            [
+                call.n_pairs.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP_WIDTH,
+                n_used,
+                1,
+            ],
+            [THREADGROUP_WIDTH, 1, 1],
+            1,
+        )?;
+        self.encode(
+            &k_w2,
+            &[
+                call.w2_codes.binding(),
+                call.w2_scales.binding(),
+                call.mid.binding(),
+                call.y_slots.binding(),
+            ],
+            &w2_params,
+            [
+                call.hidden.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP_WIDTH,
+                n_used,
+                1,
+            ],
+            [THREADGROUP_WIDTH, 1, 1],
+            1,
+        )?;
+        let tg_red = 256usize.min(call.hidden.next_multiple_of(32));
+        self.encode(
+            &k_red,
+            &[call.y_slots.binding(), call.out.binding()],
+            &w2_params,
+            [call.hidden.div_ceil(tg_red) * tg_red, 1, 1],
+            [tg_red, 1, 1],
             1,
         )
     }
@@ -468,6 +726,190 @@ mod tests {
                 "weighted_add[{i}]: got {} want {want_dst}",
                 got_dst[i]
             );
+        }
+    }
+
+    #[test]
+    fn metal_fp_quant_moe_fused_matches_per_expert_bit_for_bit() {
+        let ctx = MetalContext::new().expect("metal context");
+        let n_experts = 5usize;
+        let hidden = 128usize;
+        let n_pairs = 64usize;
+        let caps = [30.0f32, 25.0f32];
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| (((i * 19 + 3) % 29) as f32 - 14.0) * 0.08)
+            .collect();
+        let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x_buf = ctx.upload(&x_bytes).expect("upload x");
+
+        let slots = [
+            FpQuantMoeSlot {
+                expert_id: 3,
+                w13_outer: 0.25,
+                w2_outer: 0.5,
+                route_weight: 0.4,
+            },
+            FpQuantMoeSlot {
+                expert_id: 0,
+                w13_outer: 0.0, // skipped zero-outer slot
+                w2_outer: 0.5,
+                route_weight: 0.2,
+            },
+            FpQuantMoeSlot {
+                expert_id: 4,
+                w13_outer: 0.375,
+                w2_outer: 0.125,
+                route_weight: 0.35,
+            },
+            FpQuantMoeSlot {
+                expert_id: 1,
+                w13_outer: 0.5,
+                w2_outer: 0.25,
+                route_weight: 0.25,
+            },
+        ];
+
+        for mode in [FpQuantMode::Nvfp4, FpQuantMode::Mxfp8] {
+            let (w13_cs, w13_ss) = mode.byte_lengths(n_pairs * 2, hidden).unwrap();
+            let (w2_cs, w2_ss) = mode.byte_lengths(hidden, n_pairs).unwrap();
+            let mut state = 0x1234_5678_9abc_def0u64 ^ (mode.code() as u64);
+            let mut next_u8 = || -> u8 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 24) as u8
+            };
+            let mut make_stack = |n_bytes: usize, off: usize, is_scale: bool| {
+                let mut v = vec![0u8; off];
+                for _ in 0..n_bytes {
+                    let b = next_u8();
+                    v.push(if is_scale {
+                        match mode {
+                            FpQuantMode::Nvfp4 => 0x28 + (b % 28),
+                            FpQuantMode::Mxfp8 => 124 + (b % 7),
+                        }
+                    } else if mode == FpQuantMode::Mxfp8 {
+                        0x18 + (b % 48)
+                    } else {
+                        b
+                    });
+                }
+                v.resize(v.len().next_multiple_of(4), 0);
+                v
+            };
+
+            let w13_c = ctx
+                .upload(&make_stack(n_experts * w13_cs, 3, false))
+                .unwrap();
+            let w13_s = ctx
+                .upload(&make_stack(n_experts * w13_ss, 1, true))
+                .unwrap();
+            let w2_c = ctx
+                .upload(&make_stack(n_experts * w2_cs, 2, false))
+                .unwrap();
+            let w2_s = ctx.upload(&make_stack(n_experts * w2_ss, 3, true)).unwrap();
+
+            // Reference: sequential per-expert dispatches.
+            let ref_pairs = ctx.allocate(n_pairs * 8).unwrap();
+            let ref_mid = ctx.allocate(n_pairs * 4).unwrap();
+            let ref_y = ctx.allocate(hidden * 4).unwrap();
+            let ref_acc = ctx.allocate(hidden * 4).unwrap();
+            let mut f_ref = ctx.frame();
+            f_ref.zero(&ref_acc.range(0, hidden * 4).unwrap()).unwrap();
+            for s in &slots {
+                if s.w13_outer == 0.0 || s.w2_outer == 0.0 || s.route_weight == 0.0 {
+                    continue;
+                }
+                let e = s.expert_id as usize;
+                f_ref
+                    .fp_quant_matvec(FpQuantMatvecCall {
+                        mode,
+                        rows: n_pairs * 2,
+                        cols: hidden,
+                        codes: w13_c.range(0, w13_c.bytes()).unwrap(),
+                        codes_off: 3 + e * w13_cs,
+                        scales: w13_s.range(0, w13_s.bytes()).unwrap(),
+                        scales_off: 1 + e * w13_ss,
+                        outer: s.w13_outer,
+                        x: x_buf.range(0, hidden * 4).unwrap(),
+                        y: ref_pairs.range(0, n_pairs * 8).unwrap(),
+                    })
+                    .unwrap();
+                f_ref
+                    .fp_quant_softcap_swiglu(
+                        ref_pairs.range(0, n_pairs * 8).unwrap(),
+                        ref_mid.range(0, n_pairs * 4).unwrap(),
+                        n_pairs,
+                        caps[0],
+                        caps[1],
+                    )
+                    .unwrap();
+                f_ref
+                    .fp_quant_matvec(FpQuantMatvecCall {
+                        mode,
+                        rows: hidden,
+                        cols: n_pairs,
+                        codes: w2_c.range(0, w2_c.bytes()).unwrap(),
+                        codes_off: 2 + e * w2_cs,
+                        scales: w2_s.range(0, w2_s.bytes()).unwrap(),
+                        scales_off: 3 + e * w2_ss,
+                        outer: s.w2_outer,
+                        x: ref_mid.range(0, n_pairs * 4).unwrap(),
+                        y: ref_y.range(0, hidden * 4).unwrap(),
+                    })
+                    .unwrap();
+                f_ref
+                    .fp_quant_weighted_add(
+                        ref_acc.range(0, hidden * 4).unwrap(),
+                        ref_y.range(0, hidden * 4).unwrap(),
+                        hidden,
+                        s.route_weight,
+                    )
+                    .unwrap();
+            }
+            f_ref.drain().unwrap();
+            let want = read_f32(&ref_acc, hidden);
+
+            // Fused 3-dispatch parallel multi-expert MoE.
+            let fused_mid = ctx.allocate(slots.len() * n_pairs * 4).unwrap();
+            let fused_ys = ctx.allocate(slots.len() * hidden * 4).unwrap();
+            let fused_out = ctx.allocate(hidden * 4).unwrap();
+            let mut f_fused = ctx.frame();
+            f_fused
+                .fp_quant_moe(FpQuantMoeCall {
+                    w13_mode: mode,
+                    w13_codes: w13_c.range(0, w13_c.bytes()).unwrap(),
+                    w13_codes_off: 3,
+                    w13_scales: w13_s.range(0, w13_s.bytes()).unwrap(),
+                    w13_scales_off: 1,
+                    w2_mode: mode,
+                    w2_codes: w2_c.range(0, w2_c.bytes()).unwrap(),
+                    w2_codes_off: 2,
+                    w2_scales: w2_s.range(0, w2_s.bytes()).unwrap(),
+                    w2_scales_off: 3,
+                    n_experts,
+                    n_pairs,
+                    hidden,
+                    caps,
+                    slots: &slots,
+                    x: x_buf.range(0, hidden * 4).unwrap(),
+                    mid: fused_mid.range(0, slots.len() * n_pairs * 4).unwrap(),
+                    y_slots: fused_ys.range(0, slots.len() * hidden * 4).unwrap(),
+                    out: fused_out.range(0, hidden * 4).unwrap(),
+                })
+                .unwrap();
+            f_fused.drain().unwrap();
+            let got = read_f32(&fused_out, hidden);
+
+            for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "fused fp_quant_moe {mode:?} row {i}: got={g} ({:#x}) vs ref={w} ({:#x})",
+                    g.to_bits(),
+                    w.to_bits()
+                );
+            }
         }
     }
 }
