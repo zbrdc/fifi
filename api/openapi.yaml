@@ -2448,8 +2448,10 @@ paths:
       description: |-
         Per-engine live/queued job gauges, batch scheduler tick counters,
         session pool counters, and admission/preemption totals rendered in
-        Prometheus text exposition format 0.0.4. Authenticated with the
-        bearer API key and returned with Cache-Control: no-store.
+        Prometheus text exposition format 0.0.4. When `FIFI_NVML_TELEMETRY=1`
+        is set at startup, also appends per-GPU read-only NVML telemetry and
+        serving energy-efficiency metrics. Authenticated with the bearer API
+        key and returned with Cache-Control: no-store.
       responses:
         "200":
           description: Prometheus text exposition payload.
@@ -3308,7 +3310,9 @@ paths:
       description: >-
         Operator-only extension (primary API key required; tenant keys receive 403).
         Returns the active SLO configuration, any staged pending configuration, and
-        point-in-time scheduler SLO telemetry for every in-process engine.
+        point-in-time scheduler SLO telemetry for every in-process engine. When
+        `FIFI_NVML_TELEMETRY=1` is enabled at startup, includes an optional
+        `gpu_telemetry` object with per-GPU NVML readings and serving efficiency.
       responses:
         "200":
           description: Current SLO configuration and telemetry for every engine.
@@ -3322,6 +3326,12 @@ paths:
                     type: array
                     items:
                       type: object
+                  gpu_telemetry:
+                    type: object
+                    description: >-
+                      Present only when `FIFI_NVML_TELEMETRY=1` is enabled at startup.
+                      Contains availability status, per-GPU NVML snapshots, and serving
+                      energy-efficiency metrics.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":

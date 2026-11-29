@@ -461,36 +461,49 @@ fn render_nvml_metrics(out: &mut String, snap: &NvmlTelemetrySnapshot) {
             |g| g.power_limit_watts,
         );
 
-        let _ = writeln!(
-            out,
-            "# HELP fifi_gpu_energy_joules_total Cumulative GPU energy consumed since NVML telemetry startup in joules."
-        );
-        let _ = writeln!(out, "# TYPE fifi_gpu_energy_joules_total counter");
-        for g in &snap.gpus {
+        let energy_gpus: Vec<_> = snap
+            .gpus
+            .iter()
+            .filter(|g| g.energy_source != super::nvml::EnergySource::Unavailable)
+            .collect();
+        if !energy_gpus.is_empty() {
             let _ = writeln!(
                 out,
-                "fifi_gpu_energy_joules_total{{{},energy_source=\"{}\"}} {:.6}",
-                gpu_labels(&g.identity),
-                g.energy_source.as_str(),
-                g.energy_joules_total,
+                "# HELP fifi_gpu_energy_joules_total Cumulative GPU energy consumed since NVML telemetry startup in joules."
+            );
+            let _ = writeln!(out, "# TYPE fifi_gpu_energy_joules_total counter");
+            for g in &energy_gpus {
+                let _ = writeln!(
+                    out,
+                    "fifi_gpu_energy_joules_total{{{},energy_source=\"{}\"}} {:.6}",
+                    gpu_labels(&g.identity),
+                    g.energy_source.as_str(),
+                    g.energy_joules_total,
+                );
+            }
+            write_opt_gpu_f64(
+                out,
+                "fifi_gpu_active_energy_joules_total",
+                "Cumulative GPU energy consumed during active serving ticks in joules.",
+                "counter",
+                snap,
+                |g| {
+                    (g.energy_source != super::nvml::EnergySource::Unavailable)
+                        .then_some(g.active_energy_joules_total)
+                },
+            );
+            write_opt_gpu_f64(
+                out,
+                "fifi_gpu_idle_energy_joules_total",
+                "Cumulative GPU energy consumed during idle standby ticks in joules.",
+                "counter",
+                snap,
+                |g| {
+                    (g.energy_source != super::nvml::EnergySource::Unavailable)
+                        .then_some(g.idle_energy_joules_total)
+                },
             );
         }
-        write_opt_gpu_f64(
-            out,
-            "fifi_gpu_active_energy_joules_total",
-            "Cumulative GPU energy consumed during active serving ticks in joules.",
-            "counter",
-            snap,
-            |g| Some(g.active_energy_joules_total),
-        );
-        write_opt_gpu_f64(
-            out,
-            "fifi_gpu_idle_energy_joules_total",
-            "Cumulative GPU energy consumed during idle standby ticks in joules.",
-            "counter",
-            snap,
-            |g| Some(g.idle_energy_joules_total),
-        );
         write_opt_gpu_u64(
             out,
             "fifi_gpu_temperature_celsius",
@@ -952,5 +965,54 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing `{expected}` in:\n{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn nvml_metrics_omit_unavailable_energy_source_and_idle_zero_token_ratios() {
+        use crate::server::nvml::{EnergySource, GpuIdentity, GpuSnapshot, NvmlSampler};
+
+        let engine = testkit::engine(testkit::script("ok"));
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let state = Arc::new(AppState::new(testkit::API_KEY, vec![entry]));
+        let gpu_no_energy = GpuSnapshot {
+            identity: GpuIdentity {
+                index: 0,
+                uuid: "GPU-no-energy".to_string(),
+                name: "Test GPU".to_string(),
+                pci_bus_id: "00000000:01:00.0".to_string(),
+            },
+            power_watts: None,
+            power_limit_watts: None,
+            energy_joules_total: 0.0,
+            active_energy_joules_total: 0.0,
+            idle_energy_joules_total: 0.0,
+            energy_source: EnergySource::Unavailable,
+            temperature_celsius: Some(42),
+            gpu_utilization_pct: Some(0),
+            memory_utilization_pct: Some(0),
+            clock_graphics_mhz: None,
+            clock_memory_mhz: None,
+            memory_used_bytes: None,
+            memory_total_bytes: None,
+            throttle: None,
+        };
+        state.attach_nvml_telemetry(NvmlSampler::from_static_snapshot_for_test(
+            vec![gpu_no_energy],
+            2,
+            state.serving_counters(),
+        ));
+        let app = router(state);
+
+        let (st, _, body) =
+            testkit::send(&app, testkit::get("/metrics", Some(testkit::API_KEY))).await;
+        assert_eq!(st, StatusCode::OK);
+        let text = String::from_utf8(body.to_vec()).expect("utf8");
+        assert!(text.contains("fifi_gpu_temperature_celsius{"));
+        assert!(!text.contains("fifi_gpu_energy_joules_total"));
+        assert!(!text.contains("fifi_gpu_active_energy_joules_total"));
+        assert!(!text.contains("fifi_gpu_idle_energy_joules_total"));
+        assert!(!text.contains("fifi_serving_gpu_total_tokens_per_joule"));
+        assert!(!text.contains("fifi_serving_gpu_decode_tokens_per_joule_request_level"));
     }
 }

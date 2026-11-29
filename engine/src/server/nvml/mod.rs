@@ -356,23 +356,25 @@ pub(crate) fn compute_efficiency(
         idle_gpu_energy_joules: idle_j,
         joules_per_completed_request: has_energy.then(|| ratio(total_j, completed)).flatten(),
         joules_per_total_token: has_energy.then(|| ratio(total_j, total_tokens)).flatten(),
-        total_tokens_per_joule: has_energy.then(|| ratio(total_tokens, total_j)).flatten(),
+        total_tokens_per_joule: (has_energy && total_tokens > 0.0)
+            .then(|| ratio(total_tokens, total_j))
+            .flatten(),
         joules_per_decode_token_request_level: has_energy
             .then(|| ratio(total_j, decode_tokens))
             .flatten(),
-        decode_tokens_per_joule_request_level: has_energy
+        decode_tokens_per_joule_request_level: (has_energy && decode_tokens > 0.0)
             .then(|| ratio(decode_tokens, total_j))
             .flatten(),
         joules_per_prefill_token_phase_est: (prefill_j_est > 0.0)
             .then(|| ratio(prefill_j_est, prefill_tokens))
             .flatten(),
-        prefill_tokens_per_joule_phase_est: (prefill_j_est > 0.0)
+        prefill_tokens_per_joule_phase_est: (prefill_j_est > 0.0 && prefill_tokens > 0.0)
             .then(|| ratio(prefill_tokens, prefill_j_est))
             .flatten(),
         joules_per_decode_token_phase_est: (decode_j_est > 0.0)
             .then(|| ratio(decode_j_est, decode_tokens))
             .flatten(),
-        decode_tokens_per_joule_phase_est: (decode_j_est > 0.0)
+        decode_tokens_per_joule_phase_est: (decode_j_est > 0.0 && decode_tokens > 0.0)
             .then(|| ratio(decode_tokens, decode_j_est))
             .flatten(),
         timely_decode_tokens_per_joule: (has_energy && timely_tokens > 0.0)
@@ -602,26 +604,37 @@ impl NvmlSampler {
         let counters_bg = Arc::clone(&counters);
         let stop_bg = Arc::clone(&stop);
 
-        let handle = std::thread::Builder::new()
+        let handle = match std::thread::Builder::new()
             .name("nvml-telemetry".to_string())
             .spawn(move || {
                 let mut samples_total: u64 = 1;
+                let mut next_tick = now + interval;
                 loop {
                     {
                         let (lock, cv) = &*stop_bg;
-                        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                        if *guard {
-                            break;
-                        }
-                        let (guard, _) = cv
-                            .wait_timeout(guard, interval)
-                            .unwrap_or_else(PoisonError::into_inner);
-                        if *guard {
-                            break;
+                        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        loop {
+                            if *guard {
+                                return;
+                            }
+                            let remaining = next_tick.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            let (next_guard, _) = cv
+                                .wait_timeout(guard, remaining)
+                                .unwrap_or_else(PoisonError::into_inner);
+                            guard = next_guard;
                         }
                     }
 
                     let tick_now = Instant::now();
+                    // Advance fixed cadence without runaway catch-up if a tick overran.
+                    next_tick = if tick_now >= next_tick + interval {
+                        tick_now + interval
+                    } else {
+                        next_tick + interval
+                    };
                     let cur_tokens = counters_bg.snapshot();
                     let counters_advanced = cur_tokens.completed_requests
                         != prev_tokens.completed_requests
@@ -659,8 +672,21 @@ impl NvmlSampler {
                     let mut slot = latest_bg.write().unwrap_or_else(PoisonError::into_inner);
                     *slot = next;
                 }
-            })
-            .ok();
+            }) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                let reason = format!("failed to spawn nvml-telemetry thread: {err}");
+                eprintln!(
+                    "nvml: {NVML_TELEMETRY_VAR}=1 unavailable ({reason}); continuing without GPU telemetry"
+                );
+                let mut slot = latest.write().unwrap_or_else(PoisonError::into_inner);
+                slot.available = false;
+                slot.unavailable_reason = Some(reason);
+                slot.samples_total = 0;
+                slot.gpus.clear();
+                None
+            }
+        };
 
         Arc::new(Self {
             latest,
@@ -1049,5 +1075,103 @@ mod tests {
         let s3 = acc.update(&r3_hw, t0 + Duration::from_secs(3), true);
         assert!((s3.energy_joules_total - 600.0).abs() < 1e-3);
         assert_eq!(s3.energy_source, EnergySource::HardwareCounter);
+    }
+
+    #[test]
+    fn compute_efficiency_keeps_reciprocal_pairs_symmetric_when_tokens_are_zero() {
+        // Idle server: energy accumulated, zero requests / zero tokens served.
+        let idle = compute_efficiency(ServingTokenSnapshot::default(), 120.0, 0.0, 120.0);
+        assert!(idle.joules_per_completed_request.is_none());
+        assert!(idle.joules_per_total_token.is_none());
+        assert!(idle.total_tokens_per_joule.is_none());
+        assert!(idle.joules_per_decode_token_request_level.is_none());
+        assert!(idle.decode_tokens_per_joule_request_level.is_none());
+        assert!(idle.joules_per_prefill_token_phase_est.is_none());
+        assert!(idle.prefill_tokens_per_joule_phase_est.is_none());
+        assert!(idle.joules_per_decode_token_phase_est.is_none());
+        assert!(idle.decode_tokens_per_joule_phase_est.is_none());
+        assert!(idle.timely_decode_tokens_per_joule.is_none());
+        assert!(idle.joules_per_timely_decode_token.is_none());
+
+        // 100% prefix-reused request: prefill_tokens == 0 with non-zero prefill_time_us.
+        let reused_only = compute_efficiency(
+            ServingTokenSnapshot {
+                completed_requests: 1,
+                prompt_tokens: 500,
+                prefill_tokens: 0,
+                decode_tokens: 100,
+                timely_decode_tokens: 100,
+                prefill_time_us: 10_000,
+                decode_time_us: 90_000,
+            },
+            200.0,
+            180.0,
+            20.0,
+        );
+        assert!(reused_only.joules_per_prefill_token_phase_est.is_none());
+        assert!(reused_only.prefill_tokens_per_joule_phase_est.is_none());
+        let dc_j = reused_only.joules_per_decode_token_phase_est.unwrap();
+        let dc_tj = reused_only.decode_tokens_per_joule_phase_est.unwrap();
+        assert!((dc_j * dc_tj - 1.0).abs() < 1e-12);
+        let req_j = reused_only.joules_per_decode_token_request_level.unwrap();
+        let req_tj = reused_only.decode_tokens_per_joule_request_level.unwrap();
+        assert!((req_j * req_tj - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn timely_decode_accounting_handles_slo_modes_and_breaches() {
+        let slo_auto = SloConfig {
+            mode: crate::sched::slo::SloMode::Auto,
+            ttft_slo_ms: Some(500.0),
+            tpot_slo_ms: Some(20.0),
+            prefill_chunk_cap: None,
+            adaptive_chunk: false,
+            itl_target_ms: None,
+        };
+        // Meets both TTFT (400ms <= 500ms) and TPOT (10ms <= 20ms).
+        assert!(is_timely(
+            slo_auto,
+            Some(Duration::from_millis(400)),
+            Some((10, Duration::from_millis(100))),
+        ));
+        // Breaches TTFT (600ms > 500ms).
+        assert!(!is_timely(
+            slo_auto,
+            Some(Duration::from_millis(600)),
+            Some((10, Duration::from_millis(100))),
+        ));
+        // Missing TTFT with explicit TTFT budget fails closed.
+        assert!(!is_timely(
+            slo_auto,
+            None,
+            Some((10, Duration::from_millis(100))),
+        ));
+        // Breaches TPOT (25ms > 20ms).
+        assert!(!is_timely(
+            slo_auto,
+            Some(Duration::from_millis(200)),
+            Some((10, Duration::from_millis(250))),
+        ));
+        // Single-token reply (no inter-token decode step) passes when TTFT passes.
+        assert!(is_timely(
+            slo_auto,
+            Some(Duration::from_millis(200)),
+            Some((0, Duration::ZERO)),
+        ));
+
+        // SloMode::Off does not credit timely_decode_tokens even when budgets are populated.
+        let counters = ServingTokenCounters::new();
+        let mut slo_off = slo_auto;
+        slo_off.mode = crate::sched::slo::SloMode::Off;
+        counters.record_completed(CompletedRequestStats {
+            prompt_tokens: 100,
+            reused_tokens: 0,
+            completion_tokens: 40,
+            prefill: Some(Duration::from_millis(50)),
+            decode: Some((39, Duration::from_millis(390))),
+            first_token: Some(Duration::from_millis(60)),
+            slo: Some(slo_off),
+        });
+        assert_eq!(counters.snapshot().timely_decode_tokens, 0);
     }
 }

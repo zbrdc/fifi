@@ -12,9 +12,107 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(any(target_os = "linux", test))]
+use super::GpuIdentity;
 use super::NvmlBackend;
 #[cfg(target_os = "linux")]
-use super::{GpuIdentity, RawGpuReading};
+use super::RawGpuReading;
+
+/// Filters discovered physical NVML devices according to `CUDA_VISIBLE_DEVICES`.
+///
+/// Follows CUDA runtime parsing semantics:
+/// - Unset (`None`): all physical GPUs are visible in NVML index order.
+/// - Empty or whitespace-only: hides all GPUs (returns an empty `Vec`).
+/// - Comma-separated list parsed left-to-right; each token selects either a
+///   physical NVML device index (`0`, `1`, ...) or a GPU UUID / unique UUID
+///   prefix (`GPU-...`, matched case-insensitively).
+/// - A negative integer (`-1`) or unrecognized token terminates parsing (matching
+///   CUDA runtime behavior). Duplicate selections keep only the first occurrence.
+#[cfg(any(target_os = "linux", test))]
+fn filter_visible_devices<T>(
+    devices: Vec<T>,
+    identity: impl Fn(&T) -> &GpuIdentity,
+    cuda_visible_devices: Option<&str>,
+) -> Vec<T> {
+    let Some(raw) = cuda_visible_devices else {
+        return devices;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut remaining: Vec<Option<T>> = devices.into_iter().map(Some).collect();
+    let mut selected = Vec::new();
+    let mut seen = Vec::<usize>::new();
+
+    for token in trimmed.split(',') {
+        let tok = token.trim();
+        if tok.is_empty() {
+            break;
+        }
+        let matched_pos = if let Ok(idx) = tok.parse::<i64>() {
+            if idx < 0 {
+                break;
+            }
+            let Ok(target_idx) = u32::try_from(idx) else {
+                break;
+            };
+            remaining.iter().enumerate().find_map(|(pos, slot)| {
+                slot.as_ref()
+                    .is_some_and(|d| identity(d).index == target_idx)
+                    .then_some(pos)
+            })
+        } else if tok.len() >= 4 && tok[..4].eq_ignore_ascii_case("GPU-") {
+            let needle = tok.to_ascii_lowercase();
+            let mut matches = remaining.iter().enumerate().filter_map(|(pos, slot)| {
+                let d = slot.as_ref()?;
+                let uuid_lower = identity(d).uuid.to_ascii_lowercase();
+                (uuid_lower == needle || uuid_lower.starts_with(&needle)).then_some(pos)
+            });
+            match (matches.next(), matches.next()) {
+                (Some(pos), None) => Some(pos),
+                _ => None,
+            }
+        } else {
+            break;
+        };
+
+        let Some(pos) = matched_pos else {
+            // Check whether the token matched an already-selected device (deduplicate) vs invalid.
+            let already_seen = seen
+                .iter()
+                .copied()
+                .any(|prev_pos| prev_pos < remaining.len());
+            if !already_seen {
+                break;
+            }
+            // If an explicit index or UUID matched a previously moved slot, skip duplicate;
+            // otherwise CUDA stops parsing at the first invalid entry.
+            let dup = if let Ok(idx) = tok.parse::<u32>() {
+                selected.iter().any(|d| identity(d).index == idx)
+            } else if tok.len() >= 4 && tok[..4].eq_ignore_ascii_case("GPU-") {
+                let needle = tok.to_ascii_lowercase();
+                selected.iter().any(|d| {
+                    let u = identity(d).uuid.to_ascii_lowercase();
+                    u == needle || u.starts_with(&needle)
+                })
+            } else {
+                false
+            };
+            if dup {
+                continue;
+            }
+            break;
+        };
+        if let Some(dev) = remaining[pos].take() {
+            seen.push(pos);
+            selected.push(dev);
+        }
+    }
+
+    selected
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -173,8 +271,9 @@ mod linux {
                 unsafe { load_opt(lib.0, b"nvmlDeviceGetUUID\0") };
             let get_name: Option<FnDeviceGetString> =
                 unsafe { load_opt(lib.0, b"nvmlDeviceGetName\0") };
-            let get_pci_v3: Option<FnDeviceGetPciInfo> =
-                unsafe { load_opt(lib.0, b"nvmlDeviceGetPciInfo_v3\0") };
+            let get_pci: Option<FnDeviceGetPciInfo> =
+                unsafe { load_opt(lib.0, b"nvmlDeviceGetPciInfo_v3\0") }
+                    .or_else(|| unsafe { load_opt(lib.0, b"nvmlDeviceGetPciInfo_v2\0") });
             let get_power_usage: Option<FnDeviceGetUint> =
                 unsafe { load_opt(lib.0, b"nvmlDeviceGetPowerUsage\0") };
             let get_enforced_power_limit: Option<FnDeviceGetUint> =
@@ -253,7 +352,7 @@ mod linux {
                     })
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "NVIDIA GPU".to_string());
-                let pci_bus_id = get_pci_v3
+                let pci_bus_id = get_pci
                     .and_then(|f| {
                         let mut pci = MaybeUninit::<NvmlPciInfo>::zeroed();
                         // SAFETY: `pci` matches `nvmlPciInfo_t` layout.
@@ -284,6 +383,13 @@ mod linux {
 
             if nvml.devices.is_empty() {
                 return Err("NVML reported GPUs but no device handles could be opened".to_string());
+            }
+            if let Ok(visible) = std::env::var("CUDA_VISIBLE_DEVICES") {
+                let discovered = std::mem::take(&mut nvml.devices);
+                nvml.devices = filter_visible_devices(discovered, |d| &d.identity, Some(&visible));
+                if nvml.devices.is_empty() {
+                    return Err("CUDA_VISIBLE_DEVICES hides all GPUs".to_string());
+                }
             }
             Ok(nvml)
         }
@@ -330,7 +436,11 @@ mod linux {
                     let mut u = MaybeUninit::<NvmlUtilization>::zeroed();
                     if unsafe { f(handle, u.as_mut_ptr()) } == NVML_SUCCESS {
                         let u = unsafe { u.assume_init() };
-                        Some((Some(u.gpu), Some(u.memory)))
+                        // Filter out `NVML_VALUE_NOT_AVAILABLE` (`u32::MAX`) or out-of-range values.
+                        Some((
+                            (u.gpu <= 100).then_some(u.gpu),
+                            (u.memory <= 100).then_some(u.memory),
+                        ))
                     } else {
                         None
                     }
@@ -386,4 +496,75 @@ pub(super) fn open_system_nvml() -> Result<Box<dyn NvmlBackend>, String> {
 #[cfg(not(target_os = "linux"))]
 pub(super) fn open_system_nvml() -> Result<Box<dyn NvmlBackend>, String> {
     Err("NVML telemetry is only supported on Linux".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_gpus() -> Vec<GpuIdentity> {
+        vec![
+            GpuIdentity {
+                index: 0,
+                uuid: "GPU-aaaa-0000".to_string(),
+                name: "RTX 3090".to_string(),
+                pci_bus_id: "00000000:01:00.0".to_string(),
+            },
+            GpuIdentity {
+                index: 1,
+                uuid: "GPU-bbbb-1111".to_string(),
+                name: "RTX 3090".to_string(),
+                pci_bus_id: "00000000:02:00.0".to_string(),
+            },
+            GpuIdentity {
+                index: 2,
+                uuid: "GPU-bbcc-2222".to_string(),
+                name: "RTX 3090".to_string(),
+                pci_bus_id: "00000000:03:00.0".to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn cuda_visible_devices_filter_handles_unset_empty_indices_uuids_and_truncation() {
+        // Unset keeps all GPUs in order.
+        let all = filter_visible_devices(sample_gpus(), |g| g, None);
+        assert_eq!(
+            all.iter().map(|g| g.index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        // Empty or whitespace hides all GPUs.
+        assert!(filter_visible_devices(sample_gpus(), |g| g, Some("")).is_empty());
+        assert!(filter_visible_devices(sample_gpus(), |g| g, Some("   ")).is_empty());
+        assert!(filter_visible_devices(sample_gpus(), |g| g, Some("-1")).is_empty());
+
+        // Single index and reordered multi-index with deduplication.
+        let single = filter_visible_devices(sample_gpus(), |g| g, Some("1"));
+        assert_eq!(single.iter().map(|g| g.index).collect::<Vec<_>>(), vec![1]);
+
+        let reordered = filter_visible_devices(sample_gpus(), |g| g, Some("2, 0, 2"));
+        assert_eq!(
+            reordered.iter().map(|g| g.index).collect::<Vec<_>>(),
+            vec![2, 0]
+        );
+
+        // Case-insensitive UUID exact and unique prefix match; ambiguous prefix stops parsing.
+        let by_uuid = filter_visible_devices(sample_gpus(), |g| g, Some("gpu-bbbb, GPU-AAAA-0000"));
+        assert_eq!(
+            by_uuid.iter().map(|g| g.index).collect::<Vec<_>>(),
+            vec![1, 0]
+        );
+        let ambiguous = filter_visible_devices(sample_gpus(), |g| g, Some("GPU-bb"));
+        assert!(ambiguous.is_empty());
+
+        // Negative or invalid token terminates parsing (CUDA semantics).
+        let truncated = filter_visible_devices(sample_gpus(), |g| g, Some("1,-1,0"));
+        assert_eq!(
+            truncated.iter().map(|g| g.index).collect::<Vec<_>>(),
+            vec![1]
+        );
+        let invalid = filter_visible_devices(sample_gpus(), |g| g, Some("0,bogus,2"));
+        assert_eq!(invalid.iter().map(|g| g.index).collect::<Vec<_>>(), vec![0]);
+    }
 }
