@@ -1664,10 +1664,32 @@ mod tests {
         assert_eq!(observe.mode, SloMode::Observe);
         assert!(!observe.admission_enabled());
 
+        // Explicit auto with contract succeeds and enables dynamic admission.
+        let auto_cfg = super::SloOptions {
+            mode: Some("auto".to_string()),
+            ttft_ms: Some(2_000.0),
+            tpot_ms: Some(50.0),
+            adaptive_chunk: true,
+            ..Default::default()
+        }
+        .try_to_slo_config()
+        .expect("explicit auto with contract");
+        assert_eq!(auto_cfg.mode, SloMode::Auto);
+        assert!(auto_cfg.admission_enabled());
+        assert!(auto_cfg.adaptive_chunk);
+
         // Invalid combinations are rejected.
         assert!(
             super::SloOptions {
                 mode: Some("enforce".to_string()),
+                ..Default::default()
+            }
+            .try_to_slo_config()
+            .is_err()
+        );
+        assert!(
+            super::SloOptions {
+                mode: Some("auto".to_string()),
                 ..Default::default()
             }
             .try_to_slo_config()

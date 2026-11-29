@@ -1,16 +1,21 @@
 //! Opt-in SLO-aware admission control, observe-only tracking, queue-head
 //! deadline expiration, and adaptive time-budgeted prefill chunking.
 //!
-//! Operates in three explicit modes (default [`SloMode::Off`]):
+//! Operates in four explicit modes (default [`SloMode::Off`]):
 //! - [`SloMode::Off`]: zero-lock disabled fast-path (`AtomicBool`/`AtomicUsize`)
 //!   preserving existing queueing and scheduling behavior verbatim.
 //! - [`SloMode::Observe`]: maintains continuous lightweight telemetry (pending
 //!   prefill tokens, active decode sessions, EWMA prefill throughput, decode-step
 //!   latency by concurrency bucket, predicted queue wait, and shadow would-reject
 //!   counters) without ever rejecting requests.
-//! - [`SloMode::Enforce`]: everything in `Observe` plus HTTP `503` ingress
+//! - [`SloMode::Enforce`]: everything in `Observe` plus always-on HTTP `503` ingress
 //!   admission shedding and queue-head deadline expiration against configured
 //!   `ttft_slo_ms` / `tpot_slo_ms` contracts.
+//! - [`SloMode::Auto`]: dynamic admission control requiring an explicit `ttft_slo_ms`
+//!   or `tpot_slo_ms` contract; starts in `Observe` behavior (absorbing momentary
+//!   single-request jitter with zero 503s), engages HTTP `503` enforcement only on
+//!   sustained or severe overload, and automatically disengages back to observing
+//!   after minimum dwell and load recovery.
 //!
 //! Adaptive prefill chunking (`adaptive_chunk: true`) runs independently of HTTP
 //! rejection: when decode streams are active (`decode_rows > 0`), it computes a
@@ -58,6 +63,30 @@ const ADAPTIVE_MIN_DWELL: Duration = Duration::from_millis(250);
 
 /// Minimum token delta before retuning an already-active tight chunk size.
 const ADAPTIVE_RETUNE_DELTA_TOKENS: usize = 128;
+
+/// Consecutive overload breaches within `AUTO_BREACH_WINDOW` required to engage
+/// dynamic admission shedding (`Observing -> Enforcing`) in [`SloMode::Auto`].
+const AUTO_ENGAGE_BREACHES: u32 = 2;
+
+/// Recency window for counting consecutive overload breaches in [`SloMode::Auto`].
+const AUTO_BREACH_WINDOW: Duration = Duration::from_secs(5);
+
+/// Severe overload multiplier (`est_ms >= budget_ms * AUTO_SEVERE_RATIO`) that
+/// engages [`SloMode::Auto`] immediately rather than admitting doomed overload.
+const AUTO_SEVERE_RATIO: f64 = 1.50;
+
+/// Minimum dwell time in `Enforcing` before [`SloMode::Auto`] may disengage back
+/// to `Observing`, preventing per-request flapping under active bursts.
+const AUTO_MIN_DWELL: Duration = Duration::from_secs(2);
+
+/// Quiet period without overload breaches required before [`SloMode::Auto`]
+/// disengages back to `Observing`.
+const AUTO_QUIET_RECOVERY: Duration = Duration::from_secs(2);
+
+/// Headroom ratios below which [`SloMode::Auto`] treats backlog/decode latency as
+/// recovered enough to disengage enforcement back to observing.
+const AUTO_DISENGAGE_TTFT_RATIO: f64 = 0.70;
+const AUTO_DISENGAGE_TPOT_RATIO: f64 = 0.80;
 
 /// Conservative remaining output-token assumption when a request has no explicit
 /// `max_tokens` cap.
@@ -119,9 +148,13 @@ pub enum SloMode {
     /// throughput, bucketed decode latency, queue wait, and shadow would-reject
     /// counts without ever returning HTTP 503.
     Observe = 1,
-    /// Enforcement mode: full tracking plus HTTP 503 ingress shedding and queue-head
-    /// deadline expiration against configured TTFT/TPOT deadlines.
+    /// Enforcement mode: full tracking plus always-on HTTP 503 ingress shedding and
+    /// queue-head deadline expiration against configured TTFT/TPOT deadlines.
     Enforce = 2,
+    /// Dynamic admission mode (requires explicit TTFT/TPOT contract): starts in
+    /// observing behavior, engages HTTP 503 enforcement only on sustained/severe
+    /// overload, and disengages back to observing after minimum dwell and recovery.
+    Auto = 3,
 }
 
 impl SloMode {
@@ -134,6 +167,7 @@ impl SloMode {
             Self::Off => "off",
             Self::Observe => "observe",
             Self::Enforce => "enforce",
+            Self::Auto => "auto",
         }
     }
 
@@ -142,8 +176,9 @@ impl SloMode {
             "off" | "disabled" => Ok(Self::Off),
             "observe" | "shadow" => Ok(Self::Observe),
             "enforce" | "on" => Ok(Self::Enforce),
+            "auto" | "dynamic" => Ok(Self::Auto),
             other => Err(format!(
-                "slo.mode must be 'off', 'observe', or 'enforce', got '{other}'"
+                "slo.mode must be 'off', 'observe', 'enforce', or 'auto', got '{other}'"
             )),
         }
     }
@@ -154,7 +189,7 @@ impl SloMode {
 /// All fields default to disabled (`SloMode::Off`, `adaptive_chunk: false`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SloConfig {
-    /// Tracking/enforcement mode (`Off`, `Observe`, or `Enforce`).
+    /// Tracking/enforcement mode (`Off`, `Observe`, `Enforce`, or `Auto`).
     pub mode: SloMode,
     /// Target time-to-first-token deadline from request arrival (ms).
     pub ttft_slo_ms: Option<f64>,
@@ -182,14 +217,20 @@ impl SloConfig {
     }
 
     /// True when the tracker actively maintains live reservations and EWMA telemetry
-    /// (`Observe`, `Enforce`, or when adaptive chunking requires throughput estimates).
+    /// (`Observe`, `Enforce`, `Auto`, or when adaptive chunking requires throughput estimates).
     pub fn tracking_enabled(&self) -> bool {
         self.mode != SloMode::Off || self.adaptive_chunk
     }
 
-    /// True when HTTP 503 admission shedding / queue-head expiration is active.
+    /// True when an explicit TTFT or TPOT deadline contract is configured.
+    pub fn has_deadline(&self) -> bool {
+        self.ttft_slo_ms.is_some() || self.tpot_slo_ms.is_some()
+    }
+
+    /// True when HTTP 503 admission shedding / queue-head expiration may trigger
+    /// (`Enforce` unconditionally, or `Auto` dynamically under sustained overload).
     pub fn admission_enabled(&self) -> bool {
-        self.mode == SloMode::Enforce && (self.ttft_slo_ms.is_some() || self.tpot_slo_ms.is_some())
+        matches!(self.mode, SloMode::Enforce | SloMode::Auto) && self.has_deadline()
     }
 
     /// True when any SLO feature (tracking, enforcement, static cap, or adaptive chunking) is on.
@@ -228,15 +269,15 @@ impl SloConfig {
         }
         if self.mode == SloMode::Off && self.adaptive_chunk {
             return Err(
-                "slo.adaptive_chunk requires slo.mode='observe' or 'enforce' (cannot combine with 'off')"
+                "slo.adaptive_chunk requires slo.mode='observe', 'enforce', or 'auto' (cannot combine with 'off')"
                     .to_string(),
             );
         }
-        if self.mode == SloMode::Enforce && self.ttft_slo_ms.is_none() && self.tpot_slo_ms.is_none()
-        {
-            return Err(
-                "slo.mode='enforce' requires slo.ttft_ms or slo.tpot_ms to be set".to_string(),
-            );
+        if matches!(self.mode, SloMode::Enforce | SloMode::Auto) && !self.has_deadline() {
+            return Err(format!(
+                "slo.mode='{}' requires slo.ttft_ms or slo.tpot_ms to be set",
+                self.mode.as_str()
+            ));
         }
         Ok(())
     }
@@ -289,7 +330,7 @@ impl SloReject {
 }
 
 /// Consistent snapshot of one live job provided by the worker during a live
-/// configuration transition (`Off -> Observe/Enforce` or config reload).
+/// configuration transition (`Off -> Observe/Enforce/Auto` or config reload).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LiveJobSnapshot {
     pub remaining_prefill: usize,
@@ -328,13 +369,19 @@ pub(crate) struct PrefillTickContext {
 /// counters/gauges for `/metrics`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SloSnapshot {
-    /// Active mode: `0` = off, `1` = observe, `2` = enforce.
+    /// Active mode: `0` = off, `1` = observe, `2` = enforce, `3` = auto.
     pub mode: u64,
+    /// `1` when HTTP 503 admission enforcement is currently active (`Enforce`, or
+    /// `Auto` while engaged under overload), `0` otherwise.
+    pub enforcing_active: u64,
+    /// Total `Observing <-> Enforcing` state transitions in `Auto` mode.
+    pub auto_transitions: u64,
     /// Monotonic configuration generation number.
     pub config_generation: u64,
     pub rejected_ingress: u64,
     pub rejected_deadline: u64,
-    /// Requests that would have been shed if `Enforce` were active (populated in `Observe`).
+    /// Requests that would have been shed if `Enforce` were active (populated in
+    /// `Observe` and while `Auto` is in its observing phase).
     pub shadow_would_reject: u64,
     pub pending_prefill_tokens: u64,
     pub in_flight_jobs: u64,
@@ -361,6 +408,10 @@ struct TrackedJob {
     /// Retained across live config snapshots so queued-in-channel jobs are
     /// never dropped when active slots saturate `max_seqs`.
     queued: bool,
+    /// True when this job already recorded an ingress SLO breach in `Observe` or
+    /// `Auto::Observing`, preventing queue-head checks on the same job from
+    /// double-counting `shadow_would_reject` or self-tripping `breach_streak`.
+    ingress_breached: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -407,6 +458,72 @@ impl AdaptiveChunkController {
     }
 }
 
+#[derive(Default)]
+struct AutoAdmissionController {
+    enforcing: bool,
+    breach_streak: u32,
+    last_breach: Option<Instant>,
+    last_transition: Option<Instant>,
+    transitions: u64,
+}
+
+impl AutoAdmissionController {
+    fn reset(&mut self) {
+        self.enforcing = false;
+        self.breach_streak = 0;
+        self.last_breach = None;
+        self.last_transition = None;
+    }
+
+    fn dwell_satisfied(&self, now: Instant) -> bool {
+        self.last_transition
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= AUTO_MIN_DWELL)
+    }
+
+    fn quiet_satisfied(&self, now: Instant) -> bool {
+        self.last_breach
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= AUTO_QUIET_RECOVERY)
+    }
+
+    fn maybe_disengage(&mut self, now: Instant, recovered: bool) {
+        if self.enforcing && recovered && self.dwell_satisfied(now) && self.quiet_satisfied(now) {
+            self.enforcing = false;
+            self.breach_streak = 0;
+            self.last_transition = Some(now);
+            self.transitions = self.transitions.saturating_add(1);
+        }
+    }
+
+    fn on_healthy(&mut self, recovered: bool) {
+        if !self.enforcing && recovered {
+            self.breach_streak = 0;
+        }
+    }
+
+    /// Records an overload breach and returns `true` when enforcement should shed
+    /// this request (`503`), or `false` when still observing mild transient jitter.
+    fn on_breach(&mut self, now: Instant, est_ms: f64, budget_ms: f64) -> bool {
+        if let Some(prev) = self.last_breach
+            && now.saturating_duration_since(prev) > AUTO_BREACH_WINDOW
+        {
+            self.breach_streak = 0;
+        }
+        self.last_breach = Some(now);
+        self.breach_streak = self.breach_streak.saturating_add(1);
+        if self.enforcing {
+            return true;
+        }
+        let severe = budget_ms > 0.0 && est_ms >= budget_ms * AUTO_SEVERE_RATIO;
+        if severe || self.breach_streak >= AUTO_ENGAGE_BREACHES {
+            self.enforcing = true;
+            self.last_transition = Some(now);
+            self.transitions = self.transitions.saturating_add(1);
+            return true;
+        }
+        false
+    }
+}
+
 struct SloState {
     config: SloConfig,
     /// Staged configuration waiting for worker live-job snapshot reconciliation.
@@ -422,6 +539,7 @@ struct SloState {
     /// Per-concurrency-bucket decode-step latency EWMA (ms).
     ewma_decode_by_bucket: [Option<f64>; DECODE_BUCKETS],
     adaptive: AdaptiveChunkController,
+    auto: AutoAdmissionController,
     rejected_ingress: u64,
     rejected_deadline: u64,
     shadow_would_reject: u64,
@@ -442,10 +560,47 @@ impl SloState {
             ewma_decode_rows: 1.0,
             ewma_decode_by_bucket: [None; DECODE_BUCKETS],
             adaptive: AdaptiveChunkController::default(),
+            auto: AutoAdmissionController::default(),
             rejected_ingress: 0,
             rejected_deadline: 0,
             shadow_would_reject: 0,
         }
+    }
+
+    fn enforcing_active(&self) -> bool {
+        match self.config.mode {
+            SloMode::Off | SloMode::Observe => false,
+            SloMode::Enforce => self.config.has_deadline(),
+            SloMode::Auto => self.config.has_deadline() && self.auto.enforcing,
+        }
+    }
+
+    fn is_auto_load_recovered(&self) -> bool {
+        if self.entries.is_empty() {
+            return true;
+        }
+        let cap = self.max_seqs.max(1);
+        if self.entries.len() >= cap {
+            return false;
+        }
+        let prefill_rate = self.est_prefill_tok_per_s();
+        let active_decoding = self.entries.iter().filter(|e| e.decoding).count();
+        if let Some(ttft_budget) = self.config.ttft_slo_ms {
+            let backlog_ms = (self.pending_prefill_tokens as f64 / prefill_rate) * 1_000.0
+                + self.est_decode_interference_ms(self.pending_prefill_tokens, active_decoding);
+            if backlog_ms > ttft_budget * AUTO_DISENGAGE_TTFT_RATIO {
+                return false;
+            }
+        }
+        if let Some(tpot_budget) = self.config.tpot_slo_ms
+            && self.ewma_decode_step_ms.is_some()
+        {
+            let active_rows = self.entries.len().clamp(1, cap);
+            if self.est_decode_step_ms(active_rows) > tpot_budget * AUTO_DISENGAGE_TPOT_RATIO {
+                return false;
+            }
+        }
+        true
     }
 
     fn est_prefill_tok_per_s(&self) -> f64 {
@@ -630,6 +785,7 @@ impl SloState {
         min_remaining_decode: usize,
         decoding: bool,
         queued: bool,
+        ingress_breached: bool,
     ) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
@@ -645,6 +801,7 @@ impl SloState {
             min_remaining_decode,
             decoding,
             queued,
+            ingress_breached,
         });
         id
     }
@@ -719,6 +876,9 @@ impl SloTracker {
         if !config.adaptive_chunk {
             state.adaptive.reset();
         }
+        if config.mode != SloMode::Auto {
+            state.auto.reset();
+        }
         self.publish_atomics(&config, false);
     }
 
@@ -781,6 +941,9 @@ impl SloTracker {
         if !config.adaptive_chunk {
             state.adaptive.reset();
         }
+        if config.mode != SloMode::Auto {
+            state.auto.reset();
+        }
         let mut reserves = Vec::with_capacity(live.len());
         if config.tracking_enabled() {
             // Preserve queued-in-channel entries (still holding their original
@@ -796,6 +959,7 @@ impl SloTracker {
                     snap.remaining_decode,
                     snap.min_remaining_decode,
                     snap.decoding,
+                    false,
                     false,
                 );
                 reserves.push(PrefillReserve {
@@ -861,6 +1025,7 @@ impl SloTracker {
             remaining_prefill,
             est_output,
             min_remaining_decode,
+            false,
             false,
             false,
         );
@@ -1029,6 +1194,9 @@ impl SloTracker {
     /// - `SloMode::Observe`: records reservation and increments shadow would-reject
     ///   counters if deadlines would be violated, but ALWAYS returns `Ok(...)`.
     /// - `SloMode::Enforce`: rejects with `Err(SloReject)` if deadlines are violated.
+    /// - `SloMode::Auto`: starts in observing behavior, engages HTTP 503 enforcement
+    ///   only on sustained or severe overload, and automatically disengages after
+    ///   minimum dwell and load recovery.
     pub(crate) fn try_admit(
         &self,
         prompt_tokens: usize,
@@ -1037,21 +1205,61 @@ impl SloTracker {
         if !self.tracking_enabled.load(Ordering::Acquire) {
             return Ok(PrefillReserve::disabled());
         }
+        self.try_admit_at(prompt_tokens, max_output_tokens, Instant::now())
+    }
+
+    pub(crate) fn try_admit_at(
+        &self,
+        prompt_tokens: usize,
+        max_output_tokens: Option<u32>,
+        now: Instant,
+    ) -> Result<PrefillReserve, SloReject> {
         let mut state = self.lock();
         if !state.config.tracking_enabled() {
             return Ok(PrefillReserve::disabled());
         }
-        if let Err(reject) = state.evaluate_ingress(prompt_tokens) {
-            if state.config.admission_enabled() {
-                state.rejected_ingress = state.rejected_ingress.saturating_add(1);
-                return Err(reject);
+        if state.config.mode == SloMode::Auto && state.auto.enforcing {
+            let recovered = state.is_auto_load_recovered();
+            state.auto.maybe_disengage(now, recovered);
+        }
+        let mut ingress_breached = false;
+        match state.evaluate_ingress(prompt_tokens) {
+            Ok(()) => {
+                if state.config.mode == SloMode::Auto && !state.auto.enforcing {
+                    let recovered = state.is_auto_load_recovered();
+                    state.auto.on_healthy(recovered);
+                }
             }
-            state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
+            Err(reject) => match state.config.mode {
+                SloMode::Enforce if state.config.has_deadline() => {
+                    state.rejected_ingress = state.rejected_ingress.saturating_add(1);
+                    return Err(reject);
+                }
+                SloMode::Auto if state.config.has_deadline() => {
+                    if state.auto.on_breach(now, reject.est_ms, reject.budget_ms) {
+                        state.rejected_ingress = state.rejected_ingress.saturating_add(1);
+                        return Err(reject);
+                    }
+                    ingress_breached = true;
+                    state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
+                }
+                _ => {
+                    ingress_breached = true;
+                    state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
+                }
+            },
         }
 
         let (est_output, min_remaining_decode) = estimate_output_tokens(max_output_tokens);
         let generation = state.config_gen;
-        let id = state.insert_entry(prompt_tokens, est_output, min_remaining_decode, false, true);
+        let id = state.insert_entry(
+            prompt_tokens,
+            est_output,
+            min_remaining_decode,
+            false,
+            true,
+            ingress_breached,
+        );
         Ok(PrefillReserve {
             inner: Some(Arc::clone(&self.inner)),
             generation,
@@ -1067,6 +1275,8 @@ impl SloTracker {
     ///   avoiding double-counting retried `Waiting` jobs) if deadline already missed,
     ///   returns `None`.
     /// - `Enforce`: increments `rejected_deadline` and returns `Some(SloReject)`.
+    /// - `Auto`: records breach hysteresis and returns `Some(SloReject)` once
+    ///   enforcement is engaged; otherwise increments `shadow_would_reject`.
     pub(crate) fn check_queue_deadline(
         &self,
         arrived_at: Instant,
@@ -1077,10 +1287,27 @@ impl SloTracker {
         if !self.tracking_enabled.load(Ordering::Acquire) {
             return None;
         }
+        self.check_queue_deadline_at(
+            arrived_at,
+            remaining_prefill_tokens,
+            exclude_id,
+            count_shadow,
+            Instant::now(),
+        )
+    }
+
+    pub(crate) fn check_queue_deadline_at(
+        &self,
+        arrived_at: Instant,
+        remaining_prefill_tokens: usize,
+        exclude_id: Option<u64>,
+        count_shadow: bool,
+        now: Instant,
+    ) -> Option<SloReject> {
         let mut state = self.lock();
         let budget = state.config.ttft_slo_ms?;
         let prefill_rate = state.est_prefill_tok_per_s();
-        let elapsed_ms = arrived_at.elapsed().as_secs_f64() * 1_000.0;
+        let elapsed_ms = now.saturating_duration_since(arrived_at).as_secs_f64() * 1_000.0;
         let own_prefill_ms = (remaining_prefill_tokens as f64 / prefill_rate) * 1_000.0;
         let active_decoding = state
             .entries
@@ -1091,8 +1318,34 @@ impl SloTracker {
             state.est_decode_interference_ms(remaining_prefill_tokens, active_decoding);
         let projected_ttft_ms = elapsed_ms + own_prefill_ms + decode_interference_ms;
         if projected_ttft_ms > budget {
-            if !state.config.admission_enabled() {
-                if count_shadow {
+            let already_breached = exclude_id.is_some_and(|id| {
+                state
+                    .entries
+                    .iter()
+                    .any(|e| e.id == id && e.ingress_breached)
+            });
+            let should_reject = match state.config.mode {
+                SloMode::Enforce => true,
+                SloMode::Auto => {
+                    if count_shadow && !already_breached {
+                        state.auto.on_breach(now, projected_ttft_ms, budget)
+                    } else if count_shadow
+                        && already_breached
+                        && !state.auto.enforcing
+                        && budget > 0.0
+                        && projected_ttft_ms >= budget * AUTO_SEVERE_RATIO
+                    {
+                        // Realized queue wait pushed a previously mild request into severe
+                        // overload (>= 1.50x): engage enforcement now rather than burning GPU.
+                        state.auto.on_breach(now, projected_ttft_ms, budget)
+                    } else {
+                        state.auto.enforcing
+                    }
+                }
+                SloMode::Observe | SloMode::Off => false,
+            };
+            if !should_reject {
+                if count_shadow && !already_breached {
                     state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
                 }
                 return None;
@@ -1176,13 +1429,23 @@ impl SloTracker {
 
     /// Point-in-time counters and predictor gauges for `/metrics`.
     pub(crate) fn snapshot(&self) -> SloSnapshot {
-        let state = self.lock();
+        self.snapshot_at(Instant::now())
+    }
+
+    pub(crate) fn snapshot_at(&self, now: Instant) -> SloSnapshot {
+        let mut state = self.lock();
+        if state.config.mode == SloMode::Auto && state.auto.enforcing {
+            let recovered = state.is_auto_load_recovered();
+            state.auto.maybe_disengage(now, recovered);
+        }
         let active_rows = state.entries.len().clamp(1, state.max_seqs.max(1));
         let active_decode_sessions = state.entries.iter().filter(|e| e.decoding).count() as u64;
         let prefill_rate = state.est_prefill_tok_per_s();
         let queue_wait_ms = state.est_slot_wait_ms(prefill_rate, None);
         SloSnapshot {
             mode: u64::from(state.config.mode.as_u8()),
+            enforcing_active: u64::from(state.enforcing_active()),
+            auto_transitions: state.auto.transitions,
             config_generation: state.config_gen,
             rejected_ingress: state.rejected_ingress,
             rejected_deadline: state.rejected_deadline,
@@ -1315,6 +1578,10 @@ impl Drop for PrefillReserve {
             state.pending_prefill_tokens = state
                 .pending_prefill_tokens
                 .saturating_sub(removed.remaining_prefill);
+            if state.config.mode == SloMode::Auto && state.auto.enforcing {
+                let recovered = state.is_auto_load_recovered();
+                state.auto.maybe_disengage(Instant::now(), recovered);
+            }
         }
         self.remaining_prefill = 0;
     }
@@ -2039,5 +2306,263 @@ mod tests {
         assert_eq!(obs.snapshot().pending_prefill_tokens, 0);
         // Even in unoptimized debug builds, observe+adaptive must stay well under 50 us/cycle.
         assert!(obs_ns_per_op < 50_000.0, "obs_ns_per_op={obs_ns_per_op}");
+    }
+
+    #[test]
+    fn auto_mode_requires_explicit_slo_contract() {
+        let missing = SloConfig {
+            mode: SloMode::Auto,
+            ..SloConfig::disabled()
+        };
+        assert!(missing.validate().is_err());
+
+        let valid = SloConfig {
+            mode: SloMode::Auto,
+            ttft_slo_ms: Some(2_000.0),
+            tpot_slo_ms: Some(50.0),
+            adaptive_chunk: true,
+            ..SloConfig::disabled()
+        };
+        assert!(valid.validate().is_ok());
+    }
+
+    #[test]
+    fn auto_mode_absorbs_transient_jitter_engages_on_sustained_overload_and_disengages() {
+        let tracker = SloTracker::new(SloConfig {
+            mode: SloMode::Auto,
+            ttft_slo_ms: Some(2_000.0),
+            tpot_slo_ms: None,
+            prefill_chunk_cap: None,
+            adaptive_chunk: false,
+            itl_target_ms: None,
+        });
+        tracker.set_max_seqs(8);
+        // 6,000 tok/s -> 2,000 tokens = 333.3 ms -> 6 prompts = 2,000 ms, 7th = 2,333 ms (1.17x mild!).
+        tracker.record_prefill_sample(2_000, Duration::from_millis(333));
+
+        let t0 = Instant::now();
+        let mut wave = Vec::new();
+        for _ in 0..6 {
+            wave.push(tracker.try_admit_at(2_000, Some(64), t0).expect("fits"));
+        }
+        assert_eq!(tracker.snapshot_at(t0).mode, 3);
+        assert_eq!(tracker.snapshot_at(t0).enforcing_active, 0);
+        assert_eq!(tracker.snapshot_at(t0).auto_transitions, 0);
+
+        // Breach #1 (mild 1.17x < 1.50x severe): stays Observing, absorbs jitter without 503!
+        let mild1 = tracker
+            .try_admit_at(2_000, Some(64), t0 + Duration::from_millis(10))
+            .expect("single mild breach must be absorbed in observing state");
+        let s1 = tracker.snapshot_at(t0 + Duration::from_millis(10));
+        assert_eq!(s1.enforcing_active, 0);
+        assert_eq!(s1.rejected_ingress, 0);
+        assert_eq!(s1.shadow_would_reject, 1);
+
+        // Load clears -> healthy request resets breach_streak so another single mild breach
+        // still does not falsely trigger enforcement.
+        drop((wave, mild1));
+        let mut wave2 = Vec::new();
+        for _ in 0..6 {
+            wave2.push(
+                tracker
+                    .try_admit_at(2_000, Some(64), t0 + Duration::from_millis(50))
+                    .expect("healthy wave2"),
+            );
+        }
+        let mild2 = tracker
+            .try_admit_at(2_000, Some(64), t0 + Duration::from_millis(60))
+            .expect("breach #1 after healthy reset must still observe");
+        assert_eq!(
+            tracker
+                .snapshot_at(t0 + Duration::from_millis(60))
+                .enforcing_active,
+            0
+        );
+
+        // Breach #2 within 5s window -> transitions Observing -> Enforcing and sheds 503!
+        let err = tracker
+            .try_admit_at(2_000, Some(64), t0 + Duration::from_millis(70))
+            .err()
+            .expect("sustained breach #2 must engage auto enforcement and shed");
+        assert_eq!(err.kind, SloRejectKind::IngressTtft);
+        let s_eng = tracker.snapshot_at(t0 + Duration::from_millis(70));
+        assert_eq!(s_eng.enforcing_active, 1);
+        assert_eq!(s_eng.auto_transitions, 1);
+        assert_eq!(s_eng.rejected_ingress, 1);
+
+        // Drain all jobs: during < 2s minimum dwell, enforcement stays engaged (no flapping).
+        drop((wave2, mild2));
+        assert_eq!(
+            tracker
+                .snapshot_at(t0 + Duration::from_millis(1_000))
+                .enforcing_active,
+            1
+        );
+
+        // After >= 2s dwell and >= 2s quiet recovery, cleanly disengages back to Observing!
+        let s_rec = tracker.snapshot_at(t0 + Duration::from_millis(2_200));
+        assert_eq!(s_rec.enforcing_active, 0);
+        assert_eq!(s_rec.auto_transitions, 2);
+        assert_eq!(s_rec.in_flight_jobs, 0);
+        assert_eq!(s_rec.pending_prefill_tokens, 0);
+    }
+
+    #[test]
+    fn auto_mode_engages_immediately_on_severe_overload_and_resets_on_mode_change() {
+        let tracker = SloTracker::new(SloConfig {
+            mode: SloMode::Auto,
+            ttft_slo_ms: Some(1_000.0),
+            tpot_slo_ms: None,
+            prefill_chunk_cap: None,
+            adaptive_chunk: false,
+            itl_target_ms: None,
+        });
+        tracker.set_max_seqs(8);
+        tracker.record_prefill_sample(2_000, Duration::from_millis(333)); // ~6,000 tok/s
+
+        let t0 = Instant::now();
+        let g0 = tracker
+            .try_admit_at(6_000, Some(64), t0)
+            .expect("idle admits first");
+        // Second 6K prompt predicts 2,000 ms = 2.0x budget (>= 1.5x severe) -> sheds immediately!
+        let err = tracker
+            .try_admit_at(6_000, Some(64), t0 + Duration::from_millis(5))
+            .err()
+            .expect("severe overload must engage auto enforcement immediately");
+        assert_eq!(err.kind, SloRejectKind::IngressTtft);
+        assert_eq!(
+            tracker
+                .snapshot_at(t0 + Duration::from_millis(5))
+                .enforcing_active,
+            1
+        );
+
+        // Switching mode away from Auto resets auto enforcing state cleanly.
+        drop(g0);
+        tracker.configure(SloConfig {
+            mode: SloMode::Observe,
+            ttft_slo_ms: Some(1_000.0),
+            ..SloConfig::disabled()
+        });
+        let snap = tracker.snapshot();
+        assert_eq!(snap.mode, 1);
+        assert_eq!(snap.enforcing_active, 0);
+    }
+
+    #[test]
+    fn auto_mode_queue_head_does_not_self_trip_single_mild_request() {
+        let tracker = SloTracker::new(SloConfig {
+            mode: SloMode::Auto,
+            ttft_slo_ms: Some(2_000.0),
+            tpot_slo_ms: None,
+            prefill_chunk_cap: None,
+            adaptive_chunk: false,
+            itl_target_ms: None,
+        });
+        tracker.set_max_seqs(1);
+        // 6,000 tok/s -> 1,000 tokens = 166.7 ms; 1 decoding slot with 64 tokens @ 25 ms = 1,600 ms.
+        tracker.record_prefill_sample(2_000, Duration::from_millis(333));
+        tracker.record_decode_window(1, Duration::from_millis(25));
+
+        let t0 = Instant::now();
+        let mut active = tracker.try_admit_at(1_000, Some(64), t0).expect("active");
+        tracker.bind_dequeued_reserve(&mut active, 1_000, Some(64));
+        active.mark_decoding();
+
+        // Single mild breaching request (est ~1,767 ms wait + 500 ms own = ~2,267 ms, 1.13x < 1.50x):
+        // admitted at ingress in Observing (`ingress_breached = true`, `shadow_would_reject = 1`).
+        let mut mild = tracker
+            .try_admit_at(3_000, Some(64), t0)
+            .expect("mild breach absorbed at ingress");
+        assert_eq!(tracker.snapshot_at(t0).enforcing_active, 0);
+        assert_eq!(tracker.snapshot_at(t0).shadow_would_reject, 1);
+
+        // Worker dequeues that same mild job at t0 + 1,700 ms (projected ~2,200 ms, 1.10x < 1.50x):
+        // must NOT self-trip `breach_streak >= 2` or double-count `shadow_would_reject`!
+        let t_deq = t0 + Duration::from_millis(1_700);
+        tracker.bind_dequeued_reserve(&mut mild, 3_000, Some(64));
+        let q = tracker.check_queue_deadline_at(t0, 3_000, mild.job_id(), true, t_deq);
+        assert!(
+            q.is_none(),
+            "single mild job must not self-trip at queue head: {q:?}"
+        );
+        assert_eq!(tracker.snapshot_at(t_deq).enforcing_active, 0);
+        assert_eq!(tracker.snapshot_at(t_deq).shadow_would_reject, 1);
+
+        // If realized queue wait becomes severe (>= 1.50x = 3,000 ms), queue head DOES engage & shed!
+        let t_severe = t0 + Duration::from_millis(2_600);
+        let q_sev = tracker
+            .check_queue_deadline_at(t0, 3_000, mild.job_id(), true, t_severe)
+            .expect("severe queue starvation must engage auto and expire");
+        assert_eq!(q_sev.kind, SloRejectKind::QueueDeadline);
+        assert_eq!(tracker.snapshot_at(t_severe).enforcing_active, 1);
+        drop((active, mild));
+    }
+
+    #[test]
+    fn auto_mode_live_reconcile_and_tpot_only_contract_behave_cleanly() {
+        let auto_tpot = SloConfig {
+            mode: SloMode::Auto,
+            ttft_slo_ms: None,
+            tpot_slo_ms: Some(20.0),
+            prefill_chunk_cap: None,
+            adaptive_chunk: false,
+            itl_target_ms: None,
+        };
+        let tracker = SloTracker::new(auto_tpot);
+        tracker.set_max_seqs(4);
+        // Observed 24 ms decode step at concurrency 2 (1.20x mild overshoot over 20 ms budget).
+        tracker.record_decode_window(2, Duration::from_millis(24));
+
+        let t0 = Instant::now();
+        let mut g0 = tracker
+            .try_admit_at(256, Some(64), t0)
+            .expect("idle admits");
+        tracker.bind_dequeued_reserve(&mut g0, 256, Some(64));
+        g0.mark_decoding();
+
+        // Mild TPOT breach #1 -> Observing absorbs.
+        let g1 = tracker
+            .try_admit_at(256, Some(64), t0 + Duration::from_millis(10))
+            .expect("mild tpot #1 absorbed");
+        assert_eq!(
+            tracker
+                .snapshot_at(t0 + Duration::from_millis(10))
+                .enforcing_active,
+            0
+        );
+
+        // Mild TPOT breach #2 -> engages Enforcing!
+        let err = tracker
+            .try_admit_at(256, Some(64), t0 + Duration::from_millis(20))
+            .err()
+            .expect("sustained tpot breach #2 must engage auto");
+        assert_eq!(err.kind, SloRejectKind::IngressTpot);
+        assert_eq!(
+            tracker
+                .snapshot_at(t0 + Duration::from_millis(20))
+                .enforcing_active,
+            1
+        );
+
+        // Live reconcile Auto -> Observe while g0 is active and g1 is queued:
+        // resets `enforcing_active` to 0 and preserves both active + queued entries with 0 leaks!
+        let fresh = tracker.reconcile_live_jobs(
+            SloConfig {
+                mode: SloMode::Observe,
+                tpot_slo_ms: Some(20.0),
+                ..SloConfig::disabled()
+            },
+            &[LiveJobSnapshot::from_job_state(0, Some(64), true)],
+        );
+        drop(g0);
+        let snap = tracker.snapshot();
+        assert_eq!(snap.mode, 1);
+        assert_eq!(snap.enforcing_active, 0);
+        assert_eq!(snap.in_flight_jobs, 2);
+        assert_eq!(snap.pending_prefill_tokens, 256);
+        drop((fresh, g1));
+        assert_eq!(tracker.snapshot().in_flight_jobs, 0);
+        assert_eq!(tracker.snapshot().pending_prefill_tokens, 0);
     }
 }

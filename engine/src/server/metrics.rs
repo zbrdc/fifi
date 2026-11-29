@@ -246,10 +246,26 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
     write_family(
         &mut out,
         "fifi_sched_slo_mode",
-        "SLO controller mode (0=off, 1=observe, 2=enforce).",
+        "SLO controller mode (0=off, 1=observe, 2=enforce, 3=auto).",
         "gauge",
         &rows,
         |s| s.slo.mode,
+    );
+    write_family(
+        &mut out,
+        "fifi_sched_slo_enforcing_active",
+        "Whether SLO HTTP 503 admission enforcement is currently active (1=enforcing, 0=observing/off).",
+        "gauge",
+        &rows,
+        |s| s.slo.enforcing_active,
+    );
+    write_family(
+        &mut out,
+        "fifi_sched_slo_auto_transitions_total",
+        "Total Observing<->Enforcing transitions in dynamic auto SLO mode.",
+        "counter",
+        &rows,
+        |s| s.slo.auto_transitions,
     );
     write_family(
         &mut out,
@@ -383,6 +399,7 @@ mod tests {
         );
         let (status, _h, _b) = testkit::send(&app, req).await;
         assert_eq!(status, StatusCode::OK);
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
 
         // Authenticated scrape succeeds with Prometheus 0.0.4 text format.
         let (status, headers, body) =
@@ -427,6 +444,8 @@ mod tests {
             "fifi_sched_preempted_recompute_total{engine=\"e1\",model=\"model-a\"} 0",
             "fifi_sched_preempted_swap_total{engine=\"e1\",model=\"model-a\"} 0",
             "fifi_sched_slo_mode{engine=\"e1\",model=\"model-a\"} 0",
+            "fifi_sched_slo_enforcing_active{engine=\"e1\",model=\"model-a\"} 0",
+            "fifi_sched_slo_auto_transitions_total{engine=\"e1\",model=\"model-a\"} 0",
             "fifi_sched_slo_config_generation{engine=\"e1\",model=\"model-a\"} 1",
             "fifi_sched_slo_shadow_would_reject_total{engine=\"e1\",model=\"model-a\"} 0",
             "fifi_sched_slo_active_decode_sessions{engine=\"e1\",model=\"model-a\"} 0",

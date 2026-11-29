@@ -272,7 +272,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ModelServeArgs, StartupError
     Ok(parsed)
 }
 
-const USAGE: &str = "usage: enginesrv serve [--model <dir|file.gguf|name|org/repo[:QUANT]>] [--tokenizer-dir <dir>] [--family <name>] [--context <n>] [--kv f32|q8|bf16] [--listen <addr>] [--slo-mode off|observe|enforce] [--slo-ttft-ms <ms>] [--slo-tpot-ms <ms>] [--slo-prefill-chunk <n>] [--slo-adaptive-chunk] [--slo-itl-target-ms <ms>] [--web | --web-dir <dir>] [--print-config]";
+const USAGE: &str = "usage: enginesrv serve [--model <dir|file.gguf|name|org/repo[:QUANT]>] [--tokenizer-dir <dir>] [--family <name>] [--context <n>] [--kv f32|q8|bf16] [--listen <addr>] [--slo-mode off|observe|enforce|auto] [--slo-ttft-ms <ms>] [--slo-tpot-ms <ms>] [--slo-prefill-chunk <n>] [--slo-adaptive-chunk] [--slo-itl-target-ms <ms>] [--web | --web-dir <dir>] [--print-config]";
 
 /// Locates a built `web/dist` directory relative to cwd or the running binary when `--web` is passed.
 fn discover_web_dir() -> Result<PathBuf, StartupError> {
@@ -2104,6 +2104,7 @@ mod tests {
 
         // Contradictory CLI combinations fail up front.
         assert!(parse_args(&["--slo-mode".to_string(), "enforce".to_string()]).is_err());
+        assert!(parse_args(&["--slo-mode".to_string(), "auto".to_string()]).is_err());
         assert!(
             parse_args(&[
                 "--slo-mode".to_string(),
@@ -2112,6 +2113,17 @@ mod tests {
             ])
             .is_err()
         );
+
+        let parsed_auto = parse_args(&[
+            "--slo-mode".to_string(),
+            "auto".to_string(),
+            "--slo-ttft-ms".to_string(),
+            "2000".to_string(),
+            "--slo-adaptive-chunk".to_string(),
+        ])
+        .expect("valid auto+contract flags");
+        assert_eq!(parsed_auto.slo_mode.as_deref(), Some("auto"));
+        assert!(parsed_auto.slo_adaptive_chunk);
 
         // Round-trip through `--print-config` JSON and `Config::from_file`.
         let dir = directory_of_architecture("raon1");

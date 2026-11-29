@@ -3819,3 +3819,58 @@ fn slo_chunk_cap_uses_fifo_cold_slot_priority_to_avoid_round_robin_convoy() {
     wait(|| engine.handle().metrics_snapshot().slo.in_flight_jobs == 0);
     engine.shutdown();
 }
+
+#[test]
+fn slo_auto_mode_engages_under_overload_and_drains_cleanly() {
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 2;
+    fake.window_delay = Some(Duration::from_millis(2));
+    let (engine, release) = start_with_budget(fake, 2_048);
+    engine.configure_slo(crate::sched::slo::SloConfig {
+        mode: crate::sched::slo::SloMode::Auto,
+        ttft_slo_ms: Some(1_000.0),
+        tpot_slo_ms: None,
+        prefill_chunk_cap: None,
+        adaptive_chunk: false,
+        itl_target_ms: None,
+    });
+    // Idle starts observing (mode == 3, enforcing_active == 0).
+    let s0 = engine.handle().metrics_snapshot().slo;
+    assert_eq!(s0.mode, 3);
+    assert_eq!(s0.enforcing_active, 0);
+
+    // Submit both while the worker gate is held so `j1` stays pending at ingress.
+    // First long prompt (3,000 tokens, warmup 3,500 tok/s -> 857 ms) fits cleanly.
+    let long = vec![9u32; 3_000];
+    let (j1, h1) = job(&long, 200);
+    engine.handle().try_submit(j1).expect("first fits");
+
+    // Second 3,000-token prompt while first is pending predicts ~1,714 ms (> 1.5x 1,000 ms)
+    // -> immediately engages Auto enforcement and returns SloOverloaded!
+    let (j2, _h2) = job(&long, 16);
+    let err = engine
+        .handle()
+        .try_submit(j2)
+        .expect_err("severe overload must engage auto enforcement");
+    assert!(matches!(err, SubmitError::SloOverloaded(_)));
+
+    let s1 = engine.handle().metrics_snapshot().slo;
+    assert_eq!(s1.enforcing_active, 1);
+    assert_eq!(s1.auto_transitions, 1);
+    assert_eq!(s1.rejected_ingress, 1);
+
+    release.send(()).expect("release");
+    h1.cancel();
+    collect(h1);
+    wait(|| engine.handle().metrics_snapshot().slo.in_flight_jobs == 0);
+    assert_eq!(
+        engine
+            .handle()
+            .metrics_snapshot()
+            .slo
+            .pending_prefill_tokens,
+        0
+    );
+    engine.shutdown();
+}
