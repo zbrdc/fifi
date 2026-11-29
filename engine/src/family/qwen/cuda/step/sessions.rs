@@ -50,12 +50,20 @@ pub(crate) const STEP_BATCHED_WINDOW_VAR: &str = "FIFI_STEP_BATCHED_WINDOW";
 /// (enabled by default; set `FIFI_STEP_POOLED_SESSIONS=0`/`false`/`off`/`no` for `serial_reuse`).
 pub(crate) const STEP_POOLED_SESSIONS_VAR: &str = "FIFI_STEP_POOLED_SESSIONS";
 
+/// Opt-out switch for bounded double-buffered pinned host staging on [`LoopStep`] prefix
+/// snapshot export/import (enabled by default; set `FIFI_STEP_PINNED_STAGE=0` for pageable A/B).
+pub(crate) const STEP_PINNED_STAGE_VAR: &str = "FIFI_STEP_PINNED_STAGE";
+
 pub(super) fn step_batched_window_from_env() -> bool {
     batched_window_enabled(std::env::var(STEP_BATCHED_WINDOW_VAR).ok().as_deref())
 }
 
 pub(crate) fn step_pooled_sessions_from_env() -> bool {
     batched_window_enabled(std::env::var(STEP_POOLED_SESSIONS_VAR).ok().as_deref())
+}
+
+pub(super) fn step_pinned_stage_from_env() -> bool {
+    batched_window_enabled(std::env::var(STEP_PINNED_STAGE_VAR).ok().as_deref())
 }
 
 /// Numerical path identity for host prefix snapshots captured from a [`LoopStep`].
@@ -556,8 +564,27 @@ impl LoopStep<'_> {
         self.dormant.is_some()
     }
 
+    /// Lazily initializes the bounded 16 MiB pinned staging buffer when enabled; falls back to
+    /// pageable transfers if pinned host allocation fails under tight host memory.
+    fn with_snapshot_stage<T>(
+        &self,
+        f: impl FnOnce(&mut crate::family::step::state::SnapshotStage) -> Result<T, EngError>,
+    ) -> Option<Result<T, EngError>> {
+        if !self.pinned_stage_enabled {
+            return None;
+        }
+        let mut slot = self.snapshot_stage.borrow_mut();
+        if slot.is_none() {
+            match crate::family::step::state::SnapshotStage::new(&self.ctx) {
+                Ok(stage) => *slot = Some(stage),
+                Err(_) => return None,
+            }
+        }
+        slot.as_mut().map(f)
+    }
+
     /// Exports the active sequence's delta-rule buffers and first `fed` KV positions into a
-    /// self-contained host [`StateSnapshot`].
+    /// self-contained host [`StateSnapshot`], using bounded pinned async staging when available.
     pub(crate) fn export_snapshot(&self, fed: usize) -> Result<StateSnapshot, EngError> {
         if let Some(d) = &self.dormant {
             if d.is_compacted() {
@@ -570,6 +597,19 @@ impl LoopStep<'_> {
                 d.ensure_hot_through_state(&self.ctx, &self.stream, &self.state, fed)?;
             }
         }
+        if let Some(res) = self.with_snapshot_stage(|stage| {
+            self.state.export_cuda_snapshot_staged(
+                &self.ctx,
+                &self.stream,
+                stage,
+                self.spec.heads_kv,
+                self.spec.head_dim,
+                self.q8_kv,
+                fed,
+            )
+        }) {
+            return res;
+        }
         self.state.export_cuda_snapshot(
             &self.stream,
             self.spec.heads_kv,
@@ -579,9 +619,9 @@ impl LoopStep<'_> {
         )
     }
 
-    /// Restores a host [`StateSnapshot`] into the active sequence's device buffers, optionally
-    /// recording the restored prefix `tokens` into the active dormant causal chain so future
-    /// demotions keep content-addressed chunk identity.
+    /// Restores a host [`StateSnapshot`] into the active sequence's device buffers using bounded
+    /// pinned async staging when available, optionally recording the restored prefix `tokens` into
+    /// the active dormant causal chain so future demotions keep content-addressed chunk identity.
     pub(crate) fn import_snapshot(
         &mut self,
         snap: &StateSnapshot,
@@ -592,13 +632,27 @@ impl LoopStep<'_> {
         {
             d.reset(&self.ctx, &self.stream, &mut self.state)?;
         }
-        self.state.import_cuda_snapshot(
-            &self.stream,
-            self.spec.heads_kv,
-            self.spec.head_dim,
-            self.q8_kv,
-            snap,
-        )?;
+        if let Some(res) = self.with_snapshot_stage(|stage| {
+            self.state.import_cuda_snapshot_staged(
+                &self.ctx,
+                &self.stream,
+                stage,
+                self.spec.heads_kv,
+                self.spec.head_dim,
+                self.q8_kv,
+                snap,
+            )
+        }) {
+            res?;
+        } else {
+            self.state.import_cuda_snapshot(
+                &self.stream,
+                self.spec.heads_kv,
+                self.spec.head_dim,
+                self.q8_kv,
+                snap,
+            )?;
+        }
         if let Some(d) = &self.dormant {
             d.note_imported_snapshot(
                 &self.ctx,

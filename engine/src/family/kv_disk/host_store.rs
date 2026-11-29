@@ -212,6 +212,14 @@ pub(crate) fn plan_tier(
     }
 }
 
+/// Conservative NVMe read throughput fallback (bytes/ms = 400 MB/s) before the first observed
+/// verified disk restore completes, plus fixed manifest/open/verification overhead (ms).
+const WARMUP_DISK_READ_BYTES_PER_MS: f64 = 400_000.0;
+const DISK_READ_BASE_OVERHEAD_MS: f64 = 12.0;
+const DISK_READ_EWMA_ALPHA: f64 = 0.30;
+const MIN_DISK_READ_BYTES_PER_MS: f64 = 50_000.0;
+const MAX_DISK_READ_BYTES_PER_MS: f64 = 20_000_000.0;
+
 /// The disk tier of one engine whose prefixes live in a host store.
 pub(crate) struct HostStoreDisk {
     pub(crate) tier: DiskTier,
@@ -219,6 +227,8 @@ pub(crate) struct HostStoreDisk {
     /// An operator's bound on the bytes of snapshots the host store holds, which replaces the
     /// family's own (`FIFI_KV_CACHE_HOST_BYTES`).
     pub(crate) host_bytes: Option<u64>,
+    /// Observed verified NVMe read throughput EWMA (bytes/ms), for tier-aware SLO admission.
+    ewma_read_bytes_per_ms: Option<f64>,
 }
 
 impl HostStoreDisk {
@@ -245,6 +255,7 @@ impl HostStoreDisk {
                     tier: DiskTier::new(label, cache, retained),
                     label,
                     host_bytes,
+                    ewma_read_bytes_per_ms: None,
                 })
             }
             Err(error) => {
@@ -255,6 +266,36 @@ impl HostStoreDisk {
                 None
             }
         }
+    }
+
+    /// Validated disk-resident catalog entries for this load's namespace whose manifest and
+    /// object files exist on disk with exact expected sizes and fit `max_positions`.
+    pub(crate) fn verified_catalog_entries(
+        &self,
+        max_positions: usize,
+    ) -> Vec<(std::sync::Arc<[u32]>, u64)> {
+        self.tier.cache.verified_catalog_entries(max_positions)
+    }
+
+    /// Estimates verified NVMe read latency (ms) for an entry of `bytes` using observed read
+    /// throughput when calibrated or a conservative fallback (400 MB/s + 12 ms) beforehand.
+    pub(crate) fn estimate_read_ms(&self, bytes: u64) -> f64 {
+        let rate = self
+            .ewma_read_bytes_per_ms
+            .unwrap_or(WARMUP_DISK_READ_BYTES_PER_MS)
+            .clamp(MIN_DISK_READ_BYTES_PER_MS, MAX_DISK_READ_BYTES_PER_MS);
+        DISK_READ_BASE_OVERHEAD_MS + (bytes as f64) / rate
+    }
+
+    fn record_read_sample(&mut self, bytes: u64, ms: f64) {
+        if bytes == 0 || !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        let sample = ((bytes as f64) / ms).clamp(MIN_DISK_READ_BYTES_PER_MS, MAX_DISK_READ_BYTES_PER_MS);
+        self.ewma_read_bytes_per_ms = Some(match self.ewma_read_bytes_per_ms {
+            Some(prev) => DISK_READ_EWMA_ALPHA * sample + (1.0 - DISK_READ_EWMA_ALPHA) * prev,
+            None => sample,
+        });
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -485,6 +526,7 @@ impl HostStoreDisk {
                     stats.ms,
                     began.elapsed().as_secs_f64() * 1000.0
                 );
+                self.record_read_sample(stats.bytes, stats.ms);
             }
             Ok(false) => {
                 tier.counters.missed += 1;

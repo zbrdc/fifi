@@ -837,6 +837,44 @@ impl KvDisk {
         found
     }
 
+    /// Validated disk-resident catalog entries for this load's namespace whose manifest and
+    /// referenced object files are present on disk with exact expected sizes and whose position
+    /// count fits `max_positions`. Never advertises foreign, stale, or corrupt disk entries.
+    pub(crate) fn verified_catalog_entries(
+        &self,
+        max_positions: usize,
+    ) -> Vec<(std::sync::Arc<[u32]>, u64)> {
+        let state = self.shared.lock();
+        let mut entries = Vec::new();
+        for record in &state.records {
+            if record.namespace != self.shared.namespace {
+                continue;
+            }
+            if record.tokens.len() <= 1 || record.tokens.len() - 1 > max_positions {
+                continue;
+            }
+            if !self.shared.root.entry_path(&record.sha).is_file() {
+                continue;
+            }
+            let mut total_bytes = 0u64;
+            let mut valid = true;
+            for (obj_id, expected_bytes) in &record.objects {
+                let ok = std::fs::metadata(self.shared.root.object_path(obj_id))
+                    .map(|m| m.is_file() && m.len() == *expected_bytes)
+                    .unwrap_or(false);
+                if !ok {
+                    valid = false;
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(*expected_bytes);
+            }
+            if valid && total_bytes > 0 {
+                entries.push((Arc::clone(&record.tokens), total_bytes));
+            }
+        }
+        entries
+    }
+
     /// Verifies every indexed entry against manifest and object files currently present on disk,
     /// dropping stale keys whose manifest or referenced objects are missing or wrong-sized and
     /// removing unreferenced orphan objects.

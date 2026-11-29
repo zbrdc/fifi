@@ -693,4 +693,50 @@ mod tests {
             assert_eq!(Rc::strong_count(buffer), 1 + upgrades);
         }
     }
+
+    #[test]
+    fn verified_catalog_advertises_valid_entries_excludes_corrupt_and_tracks_read_rate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shape = shape(true);
+        let fed = 1_500usize;
+        let tip = written(dir.path(), &shape, fed, 17);
+
+        // Reopen on the same identity: entry persists and is advertised with exact byte size.
+        let mut disk = open(dir.path(), &shape, NUMERIC).expect("reopen matching load");
+        let entries = disk.verified_catalog_entries(1 << 20);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.as_ref(), tip.as_slice());
+        let expected_bytes = shape.bytes(fed).expect("shape bytes") as u64;
+        assert_eq!(entries[0].1, expected_bytes);
+
+        // Entries exceeding the session ceiling are never advertised.
+        assert!(disk.verified_catalog_entries(fed - 1).is_empty());
+
+        // Conservative estimate before first observed read, then updated after verified promote.
+        let warmup_ms = disk.estimate_read_ms(expected_bytes);
+        assert!(warmup_ms > 12.0, "warmup estimate must include base overhead");
+        let mut family = StateFamily::<u8>::new(&shape, 1 << 20);
+        let mut st = store();
+        disk.promote(&mut family, &mut st, &0u8, &longer(&tip));
+        assert_eq!(disk.tier.counters.restored, 1);
+        let observed_ms = disk.estimate_read_ms(expected_bytes);
+        assert!(observed_ms.is_finite() && observed_ms > 12.0);
+        drop(disk);
+
+        // Different numeric path (foreign namespace) must never advertise this entry.
+        let foreign = open(dir.path(), &shape, "card-step kv f16; rope other").expect("foreign");
+        assert!(foreign.verified_catalog_entries(1 << 20).is_empty());
+        drop(foreign);
+
+        // Corrupting/deleting a stored object removes the entry from verified_catalog_entries.
+        let disk2 = open(dir.path(), &shape, NUMERIC).expect("reopen");
+        assert_eq!(disk2.verified_catalog_entries(1 << 20).len(), 1);
+        let objs = object_files(dir.path());
+        assert!(!objs.is_empty());
+        std::fs::remove_file(&objs[0]).expect("remove object");
+        assert!(
+            disk2.verified_catalog_entries(1 << 20).is_empty(),
+            "missing object must prevent advertising disk entry to SLO"
+        );
+    }
 }

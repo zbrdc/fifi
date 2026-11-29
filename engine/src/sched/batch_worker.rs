@@ -400,10 +400,17 @@ fn setup_slot<E: ExecutorOps>(
     } else {
         0
     };
-    if restored > 0 {
+    let restore_elapsed = restore_started.elapsed();
+    // Restore reporting belongs to this job. Another slot can reset or restore next.
+    let prefix = executor.prefix_report();
+    if restored > 0
+        && prefix
+            .as_ref()
+            .is_none_or(|p| p.tier.source != crate::sched::job::PrefixSource::Disk)
+    {
         shared
             .slo
-            .record_prefix_restore_sample(restored, restore_started.elapsed());
+            .record_prefix_restore_sample(restored, restore_elapsed);
     }
     sync_prefix_catalog(shared, executor);
     if restored >= slot.job.prompt.len() {
@@ -412,8 +419,6 @@ fn setup_slot<E: ExecutorOps>(
         ));
     }
     executor.boundary(&mut slot.session);
-    // Restore reporting belongs to this job. Another slot can reset or restore next.
-    let prefix = executor.prefix_report();
     let plan = PromptPlan {
         tokens: &slot.job.prompt,
         boundary: slot.job.prefix_boundary,
@@ -779,6 +784,9 @@ fn work_loop<E: ExecutorOps>(
         // streams run; with none running the idle wait below drives it.
         if !slots.is_empty() && executor.background_pending() {
             executor.background_step();
+            if !executor.background_pending() {
+                sync_prefix_catalog(shared, executor);
+            }
         }
         // A waiting job whose client has gone is cancelled now, not at its next retry.
         if let Some(held) =
@@ -868,6 +876,9 @@ fn work_loop<E: ExecutorOps>(
                                 Err(RecvTimeoutError::Timeout) => {
                                     if background {
                                         executor.background_step();
+                                        if !executor.background_pending() {
+                                            sync_prefix_catalog(shared, executor);
+                                        }
                                     }
                                     pool.trim(Instant::now(), 1);
                                     continue;

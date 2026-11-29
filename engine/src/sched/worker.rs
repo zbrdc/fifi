@@ -853,6 +853,9 @@ fn work<E, F>(
                 Ok(message) => message,
                 Err(RecvTimeoutError::Timeout) => {
                     executor.background_step();
+                    if !executor.background_pending() {
+                        sync_prefix_catalog(shared, &executor);
+                    }
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -1467,10 +1470,15 @@ fn start<E: ExecutorOps>(
         Some(tip) => executor.restore_prefix_under(session, plan.tokens, tip)?,
         None => 0,
     };
-    if restored > 0 {
+    let restore_elapsed = restore_started.elapsed();
+    if restored > 0
+        && executor
+            .prefix_report()
+            .is_none_or(|p| p.tier.source != crate::sched::job::PrefixSource::Disk)
+    {
         shared
             .slo
-            .record_prefix_restore_sample(restored, restore_started.elapsed());
+            .record_prefix_restore_sample(restored, restore_elapsed);
     }
     sync_prefix_catalog(shared, executor);
     if restored >= plan.tokens.len() {

@@ -124,6 +124,11 @@ pub(crate) struct LoopStep<'a> {
     window: Option<crate::family::decode_step::window::WindowScratch>,
     /// Scratch f32 k/v row buffers for F16 batched windows when `rows.kv_q8` is absent.
     window_kv_scratch: Option<(DeviceBuffer, DeviceBuffer)>,
+    /// Reusable bounded double-buffered pinned host stage (16 MiB total) for async snapshot DMA
+    /// (lazily allocated on first prefix save/restore unless `FIFI_STEP_PINNED_STAGE=0`).
+    snapshot_stage: std::cell::RefCell<Option<crate::family::step::state::SnapshotStage>>,
+    /// Whether pinned async staging is enabled (`FIFI_STEP_PINNED_STAGE`, default ON).
+    pinned_stage_enabled: bool,
     /// Opt-in dormant KV block recall executor (`FIFI_KV_DORMANT_RECALL=1`).
     dormant: Option<Rc<StepDormantExecutor>>,
     /// RAII session handle for whichever sequence is currently loaded in `self.state`.
@@ -420,6 +425,8 @@ impl<'a> LoopStep<'a> {
             batched_window: sessions::step_batched_window_from_env(),
             window: None,
             window_kv_scratch: None,
+            snapshot_stage: std::cell::RefCell::new(None),
+            pinned_stage_enabled: sessions::step_pinned_stage_from_env(),
             dormant,
             active_dormant_session,
             dq: decode_dq(),
