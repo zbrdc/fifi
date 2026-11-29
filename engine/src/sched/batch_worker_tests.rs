@@ -702,8 +702,8 @@ fn prefill_bank_counts_only_the_slots_own_pieces() {
     let first = usage(&collect(first_events));
     let second = usage(&collect(second_events));
     assert_eq!(
-        first.prefill_bank,
-        Some(PrefillBankReport {
+        first.prefill_bank.as_deref(),
+        Some(&PrefillBankReport {
             passes: 2,
             misses: 6,
             miss_histogram: vec![2, 6],
@@ -714,8 +714,8 @@ fn prefill_bank_counts_only_the_slots_own_pieces() {
         "only the first slot's two pieces"
     );
     assert_eq!(
-        second.prefill_bank,
-        Some(PrefillBankReport {
+        second.prefill_bank.as_deref(),
+        Some(&PrefillBankReport {
             passes: 3,
             misses: 10,
             miss_histogram: vec![3, 10],

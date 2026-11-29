@@ -1353,7 +1353,7 @@ fn run_job<E: ExecutorOps>(
     // The expert-bank counters after the prefill, for the request log's `prefill_bank_*` keys
     // (log-only; `None` is the report of an executor without an expert bank).
     let prefill_bank = match (executor.prefill_bank_report(), bank_before) {
-        (Some(after), Some(before)) => Some(after.saturating_sub(&before)),
+        (Some(after), Some(before)) => Some(Box::new(after.saturating_sub(&before))),
         _ => None,
     };
     let mut completion_tokens: u32 = 0;
@@ -2108,7 +2108,7 @@ mod tests {
         let report = events
             .iter()
             .find_map(|event| match event {
-                JobEvent::Finished(usage) => usage.prefill_bank.as_ref(),
+                JobEvent::Finished(usage) => usage.prefill_bank.as_deref(),
                 _ => None,
             })
             .expect("the finished usage carries the report");

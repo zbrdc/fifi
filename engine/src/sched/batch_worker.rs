@@ -662,7 +662,7 @@ fn prefill<E: ExecutorOps>(
                 &slot.job.generation.cancel,
             )?;
         }
-        slot.usage.prefill_bank = slot.prefill_bank.take();
+        slot.usage.prefill_bank = slot.prefill_bank.take().map(Box::new);
     }
     Ok(())
 }

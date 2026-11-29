@@ -43,8 +43,9 @@ pub(crate) struct JobUsage {
     pub(crate) prefix: Option<PrefixReport>,
     /// The expert-bank counters of the prefill pass (log-only diagnostics; the delta
     /// between the samples taken around the request, or `None` when the executor keeps
-    /// no report — the default of `ExecutorOps::prefill_bank_report`).
-    pub(crate) prefill_bank: Option<PrefillBankReport>,
+    /// no report — the default of `ExecutorOps::prefill_bank_report`). Boxed, as the dormant
+    /// report is, so `JobEvent` stays lean on the token channel.
+    pub(crate) prefill_bank: Option<Box<PrefillBankReport>>,
     /// Cumulative dormant KV recall and tiering snapshot when `FIFI_KV_DORMANT_RECALL=1`
     /// is armed on this engine (`None` when dormant recall is inactive). Boxed so `JobEvent`
     /// stays lean on the token channel when dormant recall is off.

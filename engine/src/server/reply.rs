@@ -168,7 +168,7 @@ impl RunningJob {
                         let usage = self.read_finished().await?;
                         self.reused = usage.reused_tokens;
                         self.prefix = usage.prefix;
-                        self.prefill_bank = usage.prefill_bank;
+                        self.prefill_bank = usage.prefill_bank.map(|bank| *bank);
                         self.dormant = usage.dormant.map(|d| *d);
                         self.prefill_pieces = usage.prefill_pieces;
                         self.first_token_margin = usage.first_token_margin;
@@ -574,14 +574,14 @@ mod tests {
                 completion_tokens: 1,
                 reused_tokens: 0,
                 prefix: None,
-                prefill_bank: Some(PrefillBankReport {
+                prefill_bank: Some(Box::new(PrefillBankReport {
                     passes: 4,
                     misses: 7,
                     miss_histogram: vec![1, 2, 3],
                     route_histogram: vec![5, 6],
                     upload_bytes: 123_456,
                     upload_ns: 789,
-                }),
+                })),
                 dormant: None,
                 prefill_pieces: PrefillPieces::default(),
                 first_token_margin: None,
