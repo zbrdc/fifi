@@ -2,6 +2,7 @@
 //! 10 GB RTX 3080 and 12 GB RTX 3060 pair), overcommitment refusal, and
 //! conservative tie-breaks. No GPU needed: profiles are injected.
 
+use super::card_load::ModelWeights;
 use super::dims::{KvMode, StepDims};
 use crate::EngError;
 use crate::family::decode_step::shard::{ShardRuns, ShardTable, VALUE_BLOCK};
@@ -67,16 +68,28 @@ fn plan_for(
     profiles: &[DeviceProfile],
     quant: GgufType,
 ) -> Result<PlacementPlan, EngError> {
+    plan_at(spec, profiles, quant, 4096, KvMode::Int8G32, 4)
+}
+
+fn plan_at(
+    spec: &FamilySpec,
+    profiles: &[DeviceProfile],
+    quant: GgufType,
+    context: u32,
+    mode: KvMode,
+    slots: usize,
+) -> Result<PlacementPlan, EngError> {
     let shape = HostShape::from_spec(spec, 64)?;
     let inventory = Inventory::for_spec(spec)?;
     let policy = PlacementPolicy::default();
+    let dims = StepDims::new(&shape, &inventory)?;
+    let weights = ModelWeights::uniform(&inventory, quant)?;
     let request = PlacementRequest {
-        dims: &StepDims::new(&shape, &inventory).unwrap(),
-        kv_mode: KvMode::Int8G32,
-        inventory: &inventory,
-        quant,
-        kv_capacity_rows: 4096,
-        delta_slots: 4,
+        dims: &dims,
+        weights: &weights,
+        kv_mode: mode,
+        kv_capacity_rows: context as usize,
+        delta_slots: slots,
         profiles,
         policy: &policy,
     };
@@ -429,25 +442,21 @@ fn unequal_bandwidth_reports_geometry_cap() {
 fn the_real_shape_deals_rows_the_native_matvec_accepts() {
     use crate::family::qwen::qwen36::cuda::pinned::ROTARY_DIM;
     let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, ROTARY_DIM).expect("shape");
-    let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).expect("inventory");
     // The deployed pair with tonight's host-expert relief folded in.
     let mut p0 = rtx_3060_12g(11_292 * MIB);
     p0.free_bytes += 1_342_177_280;
     let mut p1 = rtx_3080_10g(9_060 * MIB);
     p1.free_bytes += 3_489_660_928;
     let profiles = [p0, p1];
-    let policy = PlacementPolicy::default();
-    let req = PlacementRequest {
-        dims: &StepDims::new(&shape, &inventory).unwrap(),
-        kv_mode: KvMode::Int8G32,
-        inventory: &inventory,
-        quant: GgufType::Q4K,
-        kv_capacity_rows: 131072,
-        delta_slots: 1,
-        profiles: &profiles,
-        policy: &policy,
-    };
-    let PlacementPlan { runs, table, .. } = plan_placement(&req).expect("a feasible plan");
+    let PlacementPlan { runs, table, .. } = plan_at(
+        &QWEN3_6_35B_A3B,
+        &profiles,
+        GgufType::Q4K,
+        131072,
+        KvMode::Int8G32,
+        1,
+    )
+    .expect("a feasible plan");
     // Every dealt dimension covers its whole total exactly, and the two
     // dimensions whose rows resolve through the native matvec move in
     // multiples of four rows on every card.
@@ -493,6 +502,7 @@ fn long_context_receipt_charges_the_kv_heads_held_by_each_card() {
     let shape = HostShape::from_spec(&spec, 64).unwrap();
     let inventory = Inventory::for_spec(&spec).unwrap();
     let dims = StepDims::new(&shape, &inventory).unwrap();
+    let weights = ModelWeights::uniform(&inventory, GgufType::Q80).unwrap();
     let profiles = [rtx_3080_10g(16 * GIB), rtx_3060_12g(16 * GIB)].map(|p| DeviceProfile {
         total_bytes: 24 * GIB,
         name: "test GPU".into(),
@@ -502,8 +512,7 @@ fn long_context_receipt_charges_the_kv_heads_held_by_each_card() {
         for capacity in [2_049, 262_144] {
             let req = PlacementRequest {
                 dims: &dims,
-                inventory: &inventory,
-                quant: GgufType::Q80,
+                weights: &weights,
                 kv_mode: mode,
                 kv_capacity_rows: capacity,
                 delta_slots: 1,
@@ -531,12 +540,12 @@ fn peer_placement_admits_when_each_local_cache_fits_the_card_exactly() {
     let shape = HostShape::from_spec(&spec, 64).unwrap();
     let inventory = Inventory::for_spec(&spec).unwrap();
     let dims = StepDims::new(&shape, &inventory).unwrap();
+    let weights = ModelWeights::uniform(&inventory, GgufType::Q4K).unwrap();
     let profiles = [rtx_3060_12g(11_000 * MIB), rtx_3060_12g(11_000 * MIB)];
     let policy = PlacementPolicy::default();
     let request = |profiles| PlacementRequest {
         dims: &dims,
-        inventory: &inventory,
-        quant: GgufType::Q4K,
+        weights: &weights,
         kv_mode: KvMode::Int8G32,
         kv_capacity_rows: 262_144,
         delta_slots: 1,
@@ -569,15 +578,16 @@ fn the_35b_256k_plan_charges_1360_mib_of_kv_per_peer() {
     let spec = QWEN3_6_35B_A3B;
     let shape = HostShape::from_spec(&spec, 64).unwrap();
     let inventory = Inventory::for_spec(&spec).unwrap();
+    let dims = StepDims::new(&shape, &inventory).unwrap();
+    let weights = ModelWeights::uniform(&inventory, GgufType::Q4K).unwrap();
     let profiles = [rtx_3080_10g(20 * GIB), rtx_3060_12g(20 * GIB)].map(|p| DeviceProfile {
         total_bytes: 24 * GIB,
         name: "test GPU".into(),
         ..p
     });
     let request = PlacementRequest {
-        dims: &StepDims::new(&shape, &inventory).unwrap(),
-        inventory: &inventory,
-        quant: GgufType::Q4K,
+        dims: &dims,
+        weights: &weights,
         kv_mode: KvMode::Int8G32,
         kv_capacity_rows: 262_144,
         delta_slots: 1,
@@ -589,4 +599,94 @@ fn the_35b_256k_plan_charges_1360_mib_of_kv_per_peer() {
         assert_eq!(card.kv_cache_bytes, 1360 * MIB);
     }
     assert_no_overcommit(&plan);
+}
+
+#[test]
+fn mixed_tensor_types_determine_cut_alignment_and_match_the_upload_manifest() {
+    let spec = scaled_spec();
+    let inventory = Inventory::for_spec(&spec).unwrap();
+    let shape = HostShape::from_spec(&spec, 64).unwrap();
+    let dims = StepDims::new(&shape, &inventory).unwrap();
+    let weights = ModelWeights::from_types(&inventory, |name, allowed| {
+        let ty = if name.ends_with("ffn_down_exps.weight") {
+            GgufType::Q6K
+        } else {
+            GgufType::Q80
+        };
+        Ok(if allowed.contains(&ty) {
+            ty
+        } else {
+            allowed[0]
+        })
+    })
+    .unwrap();
+    assert_eq!(
+        weights.get("blk.0.ffn_gate_exps.weight").unwrap().ty,
+        GgufType::Q80
+    );
+    assert_eq!(
+        weights.get("blk.0.ffn_down_exps.weight").unwrap().ty,
+        GgufType::Q6K
+    );
+    assert_eq!(weights.column_block, 256);
+    let plan = plan_placement(&PlacementRequest {
+        dims: &dims,
+        weights: &weights,
+        kv_mode: KvMode::Int8G32,
+        kv_capacity_rows: 2048,
+        delta_slots: 1,
+        profiles: &[rtx_3080_10g(10 * GIB), rtx_3060_12g(12 * GIB)],
+        policy: &PlacementPolicy::default(),
+    })
+    .unwrap();
+    let uploads = super::card_load::checkpoint_card_loads(&plan.table, &weights).unwrap();
+    for (card, manifest) in plan.receipt.cards.iter().zip(uploads) {
+        assert_eq!(card.sliced_weights_bytes, manifest.sliced_bytes);
+        assert_eq!(card.replicated_weights_bytes, manifest.whole_bytes);
+        assert_eq!(card.embedding_bytes, manifest.solo_bytes);
+    }
+}
+
+#[test]
+#[ignore = "requires the Qwen3.6 35B GGUF checkpoint on disk; CPU only"]
+fn checkpoint_placement_matches_the_two_card_manifest_at_256k() {
+    let dir = std::env::var_os("FIFI_QWEN36_MODEL_DIR").expect("set the model directory");
+    let (model, _) =
+        super::start::open_gguf(std::path::Path::new(&dir), false, false, None).unwrap();
+    let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).unwrap();
+    let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, 64).unwrap();
+    let dims = StepDims::new(&shape, &inventory).unwrap();
+    let weights = ModelWeights::from_checkpoint(&inventory, model.weights.header()).unwrap();
+    let profiles = [
+        DeviceProfile {
+            total_bytes: 24 * GIB,
+            ..rtx_3080_10g(22 * GIB)
+        },
+        DeviceProfile {
+            total_bytes: 24 * GIB,
+            ..rtx_3060_12g(22 * GIB)
+        },
+    ];
+    let plan = plan_placement(&PlacementRequest {
+        dims: &dims,
+        weights: &weights,
+        kv_mode: KvMode::Int8G32,
+        kv_capacity_rows: 262_144,
+        delta_slots: 1,
+        profiles: &profiles,
+        policy: &PlacementPolicy::default(),
+    })
+    .unwrap();
+    let manifests = super::card_load::checkpoint_card_loads(&plan.table, &weights).unwrap();
+    for (i, (card, manifest)) in plan.receipt.cards.iter().zip(manifests).enumerate() {
+        assert_eq!(card.kv_cache_bytes, 1_426_063_360);
+        assert_eq!(card.sliced_weights_bytes, manifest.sliced_bytes);
+        assert_eq!(card.replicated_weights_bytes, manifest.whole_bytes);
+        assert_eq!(card.embedding_bytes, manifest.solo_bytes);
+        println!(
+            "card {i} checkpoint upload {} bytes, KV {} bytes",
+            manifest.upload_bytes(),
+            card.kv_cache_bytes
+        );
+    }
 }

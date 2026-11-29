@@ -77,7 +77,7 @@ fn admission_text() -> String {
             let _ = writeln!(text, "window {window} {label} kv_bytes={bytes}");
         }
     }
-    for context in [4_096usize, 32_768, 262_144] {
+    for context in [2_049usize, 4_096, 32_768, 262_144] {
         for (label, mode) in [("fp16", KvMode::Fp16), ("int8g32", KvMode::Int8G32)] {
             let bytes = start::kv_cache_bytes(context, mode).unwrap();
             let _ = writeln!(text, "context {context} {label} kv_cache_bytes={bytes}");
@@ -88,16 +88,17 @@ fn admission_text() -> String {
 
 /// The placement cache charge for a whole model and for one card of an even split.
 fn placement_text() -> String {
+    use super::card_load::ModelWeights;
     let mut text = String::new();
     let dims = dims();
     let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).unwrap();
+    let weights = ModelWeights::uniform(&inventory, GgufType::Q4K).unwrap();
     for cards in [1, 2] {
         let table = ShardTable::new(&dims.shape, cards, 256).unwrap();
         for capacity in [16_384, 45_056] {
             let req = PlacementRequest {
                 dims: &dims,
-                inventory: &inventory,
-                quant: GgufType::Q4K,
+                weights: &weights,
                 kv_mode: KvMode::Int8G32,
                 kv_capacity_rows: capacity,
                 delta_slots: 1,

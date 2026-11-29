@@ -10,16 +10,16 @@
 //! evidence class behind its choice; no estimate here is ever labeled a
 //! measurement.
 
+use super::card_load::ModelWeights;
 use super::dims::{KvMode, StepDims};
 use crate::EngError;
 use crate::family::decode_step::shard::{
     ATTN_Q_PER_KV_HEAD, ShardLoad, ShardRuns, ShardTable, VALUE_BLOCK, shard_loads,
 };
 use crate::family::decode_step::state_layout::{DeltaPool, KvPool};
-use crate::family::gguf_model::{Inventory, Role};
+use crate::family::gguf_model::Role;
 use crate::family::qwen::qwen36::host::HostShape;
 use crate::kernels::cuda::peer::DeviceFacts;
-use crate::weights::GgufType;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -140,12 +140,10 @@ impl Default for PlacementPolicy {
     }
 }
 
-/// Everything the planner needs, borrowed. `quant` is the type the file
-/// is planned as; the load-time check owns the file's real types.
+/// Model geometry, per-tensor checkpoint sizes, and the device set observed at load.
 pub(crate) struct PlacementRequest<'a> {
     pub(crate) dims: &'a StepDims,
-    pub(crate) inventory: &'a Inventory,
-    pub(crate) quant: GgufType,
+    pub(super) weights: &'a ModelWeights<'a>,
     pub(crate) kv_mode: KvMode,
     /// Positions reserved in each card's local KV planes.
     pub(crate) kv_capacity_rows: usize,
@@ -381,45 +379,20 @@ impl PlacementRequest<'_> {
     }
 }
 
-/// The type a tensor is planned at: the file quant where the role allows
-/// it, else the role's first allowed type (norms and per-head vectors are
-/// never block-quantized). The load-time check owns the file's real
-/// types; this is the planning assumption the receipt stands behind.
-pub(crate) fn plan_type(allowed: &[GgufType], quant: GgufType) -> GgufType {
-    if allowed.contains(&quant) {
-        quant
-    } else {
-        allowed[0]
-    }
-}
-
 /// Exact weight bytes one card holds under `table`: what its load plan
-/// covers, at each tensor's planning type. Returns (sliced, replicated,
+/// covers, at each tensor's checkpoint type. Returns (sliced, replicated,
 /// embedding).
 fn card_weight_bytes(
     table: &ShardTable,
-    inventory: &Inventory,
-    quant: GgufType,
+    weights: &ModelWeights,
     card: usize,
 ) -> Result<(u64, u64, u64), EngError> {
-    let lengths: Vec<(String, u64, [u64; 2])> = inventory
-        .tensors()
-        .iter()
-        .map(|tensor| {
-            let bytes = tensor.byte_len(plan_type(tensor.allowed_types(), quant))?;
-            let dims = [tensor.dims[0], tensor.dims.get(1).copied().unwrap_or(1)];
-            Ok((tensor.name.clone(), bytes, dims))
-        })
-        .collect::<Result<_, EngError>>()?;
     let mut sliced = 0u64;
     let mut replicated = 0u64;
     let mut embedding = 0u64;
-    for (name, load) in shard_loads(table, inventory, card)? {
-        let (bytes, dims) = lengths
-            .iter()
-            .find(|(n, _, _)| n == &name)
-            .map(|(_, b, d)| (*b, *d))
-            .ok_or_else(|| refuse(format!("inventory lost tensor {name}")))?;
+    for (name, load) in shard_loads(table, weights.inventory, card)? {
+        let weight = weights.get(&name)?;
+        let bytes = weight.bytes;
         match load {
             ShardLoad::Whole => replicated += bytes,
             ShardLoad::CardZeroOnly => embedding += u64::from(card == 0) * bytes,
@@ -431,7 +404,7 @@ fn card_weight_bytes(
                     .iter()
                     .map(|r| (r.end - r.start) as u128)
                     .sum::<u128>();
-                let full = dims[0] as u128 * dims[1] as u128;
+                let full = u128::from(weight.cols) * u128::from(weight.rows);
                 sliced += (bytes as u128 * cols * rows / full) as u64;
             }
         }
@@ -705,7 +678,7 @@ fn realize(
     caps: &[u64],
     dim_masses: &[u64; 6],
 ) -> Result<(ShardTable, ShardRuns, Vec<u64>), String> {
-    let dims = dims(&req.dims.shape, req.quant.block_elems() as usize);
+    let dims = dims(&req.dims.shape, req.weights.column_block);
     let mut counts: Vec<Vec<usize>> = Vec::with_capacity(dims.len());
     for (di, dim) in dims.iter().enumerate() {
         // K/V rows are not dealt independently: the card holding a
@@ -738,12 +711,10 @@ fn realize(
             &counts[0], &counts[1], &counts[2], &counts[3], &counts[4], &counts[5],
         ];
         let runs = runs_from_counts(refs);
-        let table = ShardTable::from_runs(&req.dims.shape, req.quant.block_elems() as usize, &runs)
+        let table = ShardTable::from_runs(&req.dims.shape, req.weights.column_block, &runs)
             .map_err(|e| format!("runs rejected: {e:?}"))?;
         let sliced: Vec<u64> = (0..cand.shares.len())
-            .map(|card| {
-                card_weight_bytes(&table, req.inventory, req.quant, card).map(|(s, _, _)| s)
-            })
+            .map(|card| card_weight_bytes(&table, req.weights, card).map(|(s, _, _)| s))
             .collect::<Result<_, _>>()
             .map_err(|e| format!("accounting failed: {e:?}"))?;
         let used: Vec<u64> = sliced
@@ -842,34 +813,37 @@ pub(crate) fn plan_placement(req: &PlacementRequest) -> Result<PlacementPlan, En
         return Err(refuse("the inventory holds no layers".to_owned()));
     }
     let delta = DeltaPool::new(req.dims, req.delta_slots)?.total as u64;
+    let minimum_kv =
+        KvPool::new_with_heads(req.dims, req.kv_mode, req.kv_capacity_rows, 1)?.total as u64;
 
     // Per-card budgets for sliced weights and local KV: free minus the fixed costs,
     // the reserve, and card 0's embedding. The even table is only the
     // accounting reference here.
-    let even_table = ShardTable::new(&req.dims.shape, n, req.quant.block_elems() as usize)?;
+    let even_table = ShardTable::new(&req.dims.shape, n, req.weights.column_block)?;
     let per_card: Vec<(u64, u64, u64)> = (0..n)
-        .map(|card| card_weight_bytes(&even_table, req.inventory, req.quant, card))
+        .map(|card| card_weight_bytes(&even_table, req.weights, card))
         .collect::<Result<_, EngError>>()?;
     let caps: Vec<u64> = (0..n)
         .map(|i| {
             let (_, replicated, embed) = per_card[i];
-            profiles[i].free_bytes.saturating_sub(
-                replicated
-                    + delta
-                    + req.policy.cuda_overhead_bytes
-                    + req.policy.safety_reserve_bytes
-                    + if i == 0 { embed } else { 0 },
-            )
+            profiles[i]
+                .free_bytes
+                .saturating_sub(replicated)
+                .saturating_sub(if i == 0 { embed } else { 0 })
+                .saturating_sub(delta)
+                .saturating_sub(req.policy.cuda_overhead_bytes)
+                .saturating_sub(req.policy.safety_reserve_bytes)
         })
         .collect();
     for i in 0..n {
-        if caps[i] == 0 {
+        if caps[i] < minimum_kv {
             return Err(refuse(format!(
-                "device {} ({}) has no room for sliced weights: free {} against replicated {} + delta {} + overhead {} + reserve {}{}",
+                "device {} ({}) has no room for sliced weights: free {} against replicated {} + minimum KV {} + delta {} + overhead {} + reserve {}{}",
                 profiles[i].device,
                 profiles[i].name,
                 mib(profiles[i].free_bytes),
                 mib(per_card[i].1),
+                mib(minimum_kv),
                 mib(delta),
                 mib(req.policy.cuda_overhead_bytes),
                 mib(req.policy.safety_reserve_bytes),
@@ -884,12 +858,14 @@ pub(crate) fn plan_placement(req: &PlacementRequest) -> Result<PlacementPlan, En
 
     // Sliceable mass: the even table's per-card slices sum to the total.
     let mass: u64 = per_card.iter().map(|(s, _, _)| *s).sum();
+    let available: u128 = caps.iter().map(|&bytes| u128::from(bytes)).sum();
+    if u128::from(mass) + n as u128 * u128::from(minimum_kv) > available {
+        return Err(refuse("no feasible placement: sliced weights and the minimum KV caches exceed the combined device budgets".into()));
+    }
     // Global per-dim masses, only to order repair moves.
     let mut dim_masses = [0u64; 6];
-    for tensor in req.inventory.tensors() {
-        let bytes = tensor
-            .byte_len(plan_type(tensor.allowed_types(), req.quant))
-            .unwrap_or(0);
+    for tensor in req.weights.inventory.tensors() {
+        let bytes = req.weights.get(&tensor.name)?.bytes;
         let di = match tensor.role {
             Role::Output => 5,
             Role::AttnQ | Role::AttnOutput => 1,
@@ -1031,7 +1007,7 @@ fn finish(
     let total_sliced: u64 = sliced.iter().sum();
     let cards: Vec<CardCommitment> = (0..req.profiles.len())
         .map(|i| {
-            let (s, r, e) = card_weight_bytes(&table, req.inventory, req.quant, i)?;
+            let (s, r, e) = card_weight_bytes(&table, req.weights, i)?;
             let kv = req.kv_bytes(&table, i)?;
             let planned = s + r + e + kv + delta + req.policy.cuda_overhead_bytes;
             // A card is capacity-clamped when waterfill clamped it OR its
@@ -1058,7 +1034,7 @@ fn finish(
                 planned_bytes: planned,
                 memory_bandwidth_bytes: req.profiles[i].memory_bandwidth_bytes,
                 share: if cand.shares.len() > 1 {
-                    Some(sliced[i] as f64 / sliced.iter().sum::<u64>() as f64)
+                    Some(realized)
                 } else {
                     None
                 },
@@ -1075,7 +1051,7 @@ fn finish(
     // of share is far beyond any block rounding the fine-grained dims can
     // produce, and well inside the 0.18 a forced two-group 50/50 sits from
     // a 0.68 bandwidth target.
-    let dims = dims(&req.dims.shape, req.quant.block_elems() as usize);
+    let dims = dims(&req.dims.shape, req.weights.column_block);
     let run_lens: [Vec<usize>; 6] = [
         runs.value_heads.iter().map(|r| r.len()).collect(),
         runs.query_heads.iter().map(|r| r.len()).collect(),
