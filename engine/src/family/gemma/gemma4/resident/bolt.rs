@@ -51,7 +51,7 @@ use crate::kernels::cuda::prefill::attn_prefill::{
     WideAttention, WideCall, WideGeometry, WideLoad,
 };
 use crate::kernels::cuda::prefill::dense_chunk_gemm::DenseChunkGemm;
-use crate::kernels::cuda::prefill::gemm_q::dense_takes;
+use crate::kernels::cuda::prefill::gemm_q::{dense_gemm_q_serves, dense_takes};
 use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
 use crate::kernels::cuda::resident::attn_decode_gemma::{
     AttnDecodeGemmaCall, AttnDecodeGemmaSplit,
@@ -101,13 +101,13 @@ const GEMM_MIN_ROWS: usize = 16;
 const GEMM_K_MAX: usize = FFN;
 
 /// Whether a group of projections over one activation runs on the tensor cores: the chunk is wide
-/// enough and every weight of the group rests in one type the dense product takes by default, since
-/// one quantized activation serves one layout.
+/// enough and every weight of the group rests in a type `gemm_q` serves, since `DenseChunkGemm`
+/// quantizes one universal `Q8_1` activation layout shared across all supported weight types.
 fn on_tensor_cores(mut types: impl Iterator<Item = QuantType>, m: usize) -> bool {
     let Some(first) = types.next() else {
         return false;
     };
-    m >= GEMM_MIN_ROWS && dense_takes(first) && types.all(|ty| ty == first)
+    m >= GEMM_MIN_ROWS && dense_takes(first) && types.all(dense_takes)
 }
 /// The model's maximum positions: the ceiling of the planned KV cells per physical layer.
 pub(crate) const MAX_CELLS: usize = match NEMOTRON_BOLT_E4B.feed_forward {
@@ -1703,8 +1703,8 @@ impl Bolt {
 
     /// The projections of one group over one activation, `x` as f32 rows and `x_q8` as q8_1 rows:
     /// one `(weight, y)` per projection. A chunk of 16 rows or more runs the group on the tensor
-    /// cores when every weight of it rests in one type that has a dense case, since one quantized
-    /// activation serves one layout; any other group runs each weight through the matvec.
+    /// cores when every weight independently satisfies `gemm_q` type, shape, and layout rules over
+    /// the shared activation width `k`; any other group stays on the existing matvec fallback.
     fn project_group(
         &self,
         group: &[(&str, &NativeWeight, &Vector)],
@@ -1713,7 +1713,10 @@ impl Bolt {
         m: usize,
     ) -> Result<(), EngError> {
         let first = group[0].1;
-        let wide = on_tensor_cores(group.iter().map(|(_, weight, _)| weight.quant()), m);
+        let wide = on_tensor_cores(group.iter().map(|(_, weight, _)| weight.quant()), m)
+            && group.iter().all(|(_, weight, _)| {
+                weight.k() == first.k() && dense_gemm_q_serves(&self.ctx, weight)
+            });
         match self.gemm.as_ref().filter(|_| wide) {
             Some(gemm) => {
                 let rows = x.buf.range(0, m * first.k() * 4)?;
@@ -2708,16 +2711,18 @@ mod tests {
     }
 
     #[test]
-    fn a_group_runs_on_the_tensor_cores_only_in_one_type_with_a_dense_case() {
+    fn a_group_runs_on_the_tensor_cores_when_every_weight_has_a_dense_case() {
         use QuantType::{Iq4Nl, Q4K, Q6K, Q80};
         let wide = GEMM_MIN_ROWS;
+        // Homogeneous groups remain on tensor cores.
         assert!(on_tensor_cores([Q80, Q80, Q80].into_iter(), wide));
         assert!(on_tensor_cores([Q4K, Q4K].into_iter(), wide));
         assert!(on_tensor_cores([Q6K].into_iter(), 64));
-        // A mixed group keeps each weight on the matvec: one activation layout serves one type.
-        assert!(!on_tensor_cores([Q4K, Q6K, Q6K].into_iter(), wide));
-        assert!(!on_tensor_cores([Q80, Q4K].into_iter(), wide));
-        // A short chunk, a type without a dense case and an empty group never do.
+        // Mixed groups of supported gemm_q types share the universal Q8_1 activation layout.
+        assert!(on_tensor_cores([Q4K, Q4K, Q6K].into_iter(), wide));
+        assert!(on_tensor_cores([Q80, Q4K].into_iter(), wide));
+        // Any unsupported member, short chunk, or empty group stays on the matvec fallback.
+        assert!(!on_tensor_cores([Q4K, Q4K, Iq4Nl].into_iter(), wide));
         assert!(!on_tensor_cores([Q80, Q80].into_iter(), wide - 1));
         assert!(!on_tensor_cores([Iq4Nl].into_iter(), wide));
         assert!(!on_tensor_cores(std::iter::empty(), wide));

@@ -329,3 +329,160 @@ fn the_plane_gemm_serves_mixed_gemm_q_and_gemm_dq_types() {
         assert_eq!(got, want, "{ty:?} plane gemm differs from reference");
     }
 }
+
+/// A mixed Q4_K / Q4_K / Q6_K projection group (matching Bolt E4B Q4_K_M's Q/K/V layers) shares
+/// one universal `DenseChunkGemm::input` call bit-for-bit with separate per-weight quantization
+/// and matches `matvec_q_invariant` across Bolt sliding and global attention geometries.
+#[test]
+fn mixed_q4k_q4k_q6k_group_shares_universal_input_and_matches_matvec() {
+    if !testkit::device_present("mixed_q4k_q4k_q6k_group_shares_universal_input_and_matches_matvec")
+    {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    if !ctx.is_ampere().expect("arch") {
+        return;
+    }
+    let stream = ctx.stream().expect("stream");
+    let gemm = DenseChunkGemm::new(&ctx, 2560, 64).expect("scratch");
+    let mut rng = testkit::Rng::new(0x4b6a_0042);
+
+    let upload_native = |ty: QuantType, gguf: GgufType, rows: usize, k: usize, bytes: &[u8]| {
+        let tensor = QuantTensor {
+            name: "mixed_qkv",
+            ty: gguf,
+            n_rows: rows,
+            k,
+            source_len: bytes.len(),
+        };
+        let weight = ctx
+            .upload_native(tensor, 1 << 20, &mut |at, part| {
+                part.copy_from_slice(&bytes[at..at + part.len()]);
+                Ok(())
+            })
+            .expect("native weight");
+        assert_eq!(weight.quant(), ty);
+        weight
+    };
+
+    for (label, q_rows, kv_rows) in [("sliding", 2048usize, 512usize), ("global", 4096, 1024)] {
+        let k = 2560usize;
+        let specs = [
+            ("attn_q", QuantType::Q4K, GgufType::Q4K, q_rows),
+            ("attn_k", QuantType::Q4K, GgufType::Q4K, kv_rows),
+            ("attn_v", QuantType::Q6K, GgufType::Q6K, kv_rows),
+        ];
+        let raw_weights: Vec<Vec<u8>> = specs
+            .iter()
+            .map(|&(_, ty, _, rows)| reference::build_weight(ty, rows, k, &mut rng))
+            .collect();
+        let dev_raw: Vec<DeviceBuffer> = raw_weights
+            .iter()
+            .map(|b| testkit::upload_bytes(&ctx, b))
+            .collect();
+        let native_weights: Vec<NativeWeight> = specs
+            .iter()
+            .zip(&raw_weights)
+            .map(|(&(_, ty, gguf, rows), b)| upload_native(ty, gguf, rows, k, b))
+            .collect();
+
+        for m in [16usize, 33, 64] {
+            let x: Vec<f32> = (0..m * k).map(|_| (rng.normal() as f32) * 0.5).collect();
+            let x_dev = testkit::upload_f32(&ctx, &x);
+            let q8_bytes = decode_q8_1_bytes(k, m).expect("q8 bytes");
+            let q8 = testkit::upload_filled(&ctx, 0, q8_bytes);
+            ctx.quantize_q8_1(
+                &stream,
+                QuantizeCall {
+                    x: x_dev.range(0, m * k * 4).expect("x"),
+                    y: q8.range(0, q8_bytes).expect("q8"),
+                    k,
+                    ncols: m,
+                },
+            )
+            .expect("quantize");
+
+            // Shared single input quantization followed by mixed Q4_K / Q4_K / Q6_K projections.
+            gemm.input(
+                &ctx,
+                &stream,
+                &native_weights[0],
+                x_dev.range(0, m * k * 4).expect("x"),
+                m,
+            )
+            .expect("shared input");
+            let shared_outs: Vec<DeviceBuffer> = specs
+                .iter()
+                .zip(&native_weights)
+                .map(|(&(_, _, _, rows), w)| {
+                    let out = testkit::upload_filled(&ctx, 0, m * rows * 4);
+                    gemm.project(&ctx, &stream, w, m, out.range(0, m * rows * 4).expect("y"))
+                        .expect("shared project");
+                    out
+                })
+                .collect();
+
+            // Separate per-weight input quantization + matvec_q_invariant references.
+            for (idx, &(role, ty, _, rows)) in specs.iter().enumerate() {
+                let solo = testkit::upload_filled(&ctx, 0, m * rows * 4);
+                gemm.input(
+                    &ctx,
+                    &stream,
+                    &native_weights[idx],
+                    x_dev.range(0, m * k * 4).expect("x"),
+                    m,
+                )
+                .expect("solo input");
+                gemm.project(
+                    &ctx,
+                    &stream,
+                    &native_weights[idx],
+                    m,
+                    solo.range(0, m * rows * 4).expect("solo y"),
+                )
+                .expect("solo project");
+
+                let want = testkit::upload_filled(&ctx, 0, m * rows * 4);
+                let row_bytes = decode_q8_1_bytes(k, 1).expect("row bytes");
+                for first in (0..m).step_by(8) {
+                    let cols = 8.min(m - first);
+                    ctx.matvec_q_invariant(
+                        &stream,
+                        MatvecCall {
+                            ty,
+                            w: dev_raw[idx].range(0, raw_weights[idx].len()).expect("w"),
+                            x_q8: q8.range(first * row_bytes, cols * row_bytes).expect("q8"),
+                            y: want.range(first * rows * 4, cols * rows * 4).expect("want"),
+                            k,
+                            rows,
+                            ncols: cols,
+                        },
+                    )
+                    .expect("matvec");
+                }
+                stream.synchronize().expect("drain");
+
+                let shared_bytes = testkit::read_bytes(&ctx, &shared_outs[idx], m * rows * 4);
+                let solo_bytes = testkit::read_bytes(&ctx, &solo, m * rows * 4);
+                assert_eq!(
+                    shared_bytes, solo_bytes,
+                    "{label} {role} ({ty:?}) m={m}: shared universal input must match solo bit-for-bit"
+                );
+                let got = as_f32(&shared_bytes);
+                let want = as_f32(&testkit::read_bytes(&ctx, &want, m * rows * 4));
+                let scale = want.iter().fold(0f32, |acc, v| acc.max(v.abs()));
+                let worst = want
+                    .iter()
+                    .zip(&got)
+                    .fold(0f32, |acc, (a, b)| acc.max((a - b).abs()));
+                eprintln!(
+                    "{label} {role} ({ty:?}) m={m}: max |dy| {worst:.3e} of max |y| {scale:.3e}"
+                );
+                assert!(
+                    worst <= scale * 2.5e-3,
+                    "{label} {role} ({ty:?}) m={m}: {worst} over {scale}"
+                );
+            }
+        }
+    }
+}
