@@ -1392,7 +1392,8 @@ inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, i
                                  static_cast<size_t>(rows) * sizeof(float)) : 0u;
         return cudaSuccess;
     } else {
-        const int64_t ntiles = ceil_div_i64(rows, 128) * ceil_div_i64(m, 128);
+        const int64_t tiles_n = ceil_div_i64(m, 128);
+        const int64_t ntiles = ceil_div_i64(rows, 128) * tiles_n;
         const int64_t total_iters = ntiles * static_cast<int64_t>(n_k256);
         if (total_iters < 10LL * nsm64) {
             const int64_t ntiles64 = ceil_div_i64(rows, 64) * ceil_div_i64(m, 64);
@@ -1419,7 +1420,9 @@ inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, i
             return cudaSuccess;
         }
         int slots = 0;
-        cudaError_t err = typed_streamk_slots<WTYPE, 128, 128, 4, 2, 1>(nsm, device, &slots);
+        cudaError_t err = (tiles_n == 1)
+            ? typed_single_tile_streamk_slots<WTYPE, 128, 128, 4, 2, 1>(nsm, device, &slots)
+            : typed_streamk_slots<WTYPE, 128, 128, 4, 2, 1>(nsm, device, &slots);
         if (err != cudaSuccess) return err;
         *out_bytes = align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
                      static_cast<size_t>(slots) * 128u * 128u * sizeof(float);
@@ -1505,14 +1508,22 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
             const int64_t waves = ceil_div_i64(ntiles, nsm64);
             const int64_t eff_pct = (100LL * ntiles) / (nsm64 * waves);
             if (eff_pct >= 90LL) {
-                return launch_typed_dp<WTYPE, BM, BN, 4, 2, 1>(
-                    wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, 1, device, stream);
+                return (tiles_n == 1)
+                    ? launch_typed_single_tile_dp<WTYPE, BM, BN, 4, 2, 1>(
+                        wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, 1, device, stream)
+                    : launch_typed_dp<WTYPE, BM, BN, 4, 2, 1>(
+                        wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, 1, device, stream);
             } else {
                 int slots = 0;
-                cudaError_t err = typed_streamk_slots<WTYPE, BM, BN, 4, 2, 1>(nsm, device, &slots);
+                cudaError_t err = (tiles_n == 1)
+                    ? typed_single_tile_streamk_slots<WTYPE, BM, BN, 4, 2, 1>(nsm, device, &slots)
+                    : typed_streamk_slots<WTYPE, BM, BN, 4, 2, 1>(nsm, device, &slots);
                 if (err != cudaSuccess) return err;
-                return launch_typed_streamk<WTYPE, BM, BN, 4, 2, 1>(
-                    wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, slots, device, stream);
+                return (tiles_n == 1)
+                    ? launch_typed_single_tile_streamk<WTYPE, BM, BN, 4, 2, 1>(
+                        wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, slots, device, stream)
+                    : launch_typed_streamk<WTYPE, BM, BN, 4, 2, 1>(
+                        wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, slots, device, stream);
             }
         }
     }

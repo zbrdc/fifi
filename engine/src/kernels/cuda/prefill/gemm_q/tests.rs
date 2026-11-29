@@ -702,14 +702,18 @@ fn compute_single_tile_evict_first_digests() -> Option<Vec<SingleTileDigest>> {
         open_ampere("gemm_q_dense_weight_evict_first_matches_rollback_bitwise")?;
 
     // Cover Split-K + odd tail (k >= 1024), DP, and guaranteed Stream-K across
-    // m <= 16, 32, 64 on any Ampere+ SM count (ntiles = 2*nsm + 1 > slots, eff < 90%).
-    let sk_n = (2 * nsm + 1) * 64 - 3;
-    let shapes: [(usize, usize, usize); 5] = [
+    // all single-N-tile paths: m <= 16, 32, 64 (BN <= 64) and 65 <= m <= 128 (128x128).
+    let sk_n64 = (2 * nsm + 1) * 64 - 3;
+    let dp_n128 = nsm * 128;
+    let sk_n128 = (nsm + 1) * 128 - 3;
+    let shapes: [(usize, usize, usize); 7] = [
         (2304, 131, 16),
         (1024, 256, 32),
         (512, 4096, 64),
-        (1024, sk_n, 16),
-        (1024, sk_n, 64),
+        (1024, sk_n64, 16),
+        (1024, sk_n64, 64),
+        (2560, dp_n128, 128),
+        (2560, sk_n128, 128),
     ];
     let types = [GemmQType::Q4K, GemmQType::Q50, GemmQType::Q80];
     let mut digests = Vec::with_capacity(shapes.len() * types.len());

@@ -374,7 +374,7 @@ q4k_mma_dp_kernel(
 #endif
 }
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool W_EVICT_FIRST = false>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 q4k_mma_streamk_kernel(
         const uint8_t * __restrict__ w,
@@ -472,7 +472,7 @@ q4k_mma_streamk_kernel(
         const uint32_t t_cur = sk_st[8];
         const int tm = static_cast<int>(t_cur % static_cast<uint32_t>(tiles_m));
         const int tn = static_cast<int>(t_cur / static_cast<uint32_t>(tiles_m));
-        process_q4k_tile<BM, BN, WARPS_M, WARPS_N, true, false>(
+        process_q4k_tile<BM, BN, WARPS_M, WARPS_N, true, false, W_EVICT_FIRST>(
             smem, w, x_qs, x_ds, dst, fixup_buf, sk_flags, sk_epoch, sk_st, nullptr, nullptr,
             rows, m, m, m_pad, ld, static_cast<int>(n_k256),
             tm * BM, tn * BN,
@@ -523,7 +523,7 @@ inline cudaError_t launch_q4k_dp(const uint8_t *w, const int8_t *x_qs, const flo
     return cudaSuccess;
 }
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool W_EVICT_FIRST = false>
 inline cudaError_t launch_q4k_streamk(const uint8_t *w, const int8_t *x_qs, const float *x_ds,
                                       float *dst, void *fixup, size_t fixup_bytes,
                                       int rows, int k, int m, int ld,
@@ -540,7 +540,7 @@ inline cudaError_t launch_q4k_streamk(const uint8_t *w, const int8_t *x_qs, cons
     static std::atomic<int> active_cache[64];
     int max_active = 0;
     cudaError_t err = streamk_active_ctas_per_sm(
-        q4k_mma_streamk_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>, smem, device,
+        q4k_mma_streamk_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>, smem, device,
         done_mask, active_cache, &max_active);
     if (err != cudaSuccess) {
         return err;
@@ -559,7 +559,7 @@ inline cudaError_t launch_q4k_streamk(const uint8_t *w, const int8_t *x_qs, cons
                                  static_cast<uint32_t>(k >> 8);
     const uint32_t sk_q = total_iters / static_cast<uint32_t>(n_blocks);
     const uint32_t sk_r = total_iters % static_cast<uint32_t>(n_blocks);
-    q4k_mma_streamk_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>
+    q4k_mma_streamk_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>
         <<<static_cast<unsigned>(n_blocks), 256u, smem, stream>>>(
             w, x_qs, x_ds, dst, fixup_partials, sk_flags, 1u,
             rows, k, m, m_pad, ld, tiles_m, sk_q, sk_r);
@@ -654,12 +654,19 @@ inline cudaError_t launch_q4k_dense(const void *w, const int8_t *x_qs, const flo
         } else {
             const int64_t waves = ceil_div_i64(ntiles, nsm64);
             const int64_t eff_pct = (100LL * ntiles) / (nsm64 * waves);
+            const bool single_tile_ef = (tiles_n == 1) && ef;
             if (eff_pct >= 90LL) {
-                return launch_q4k_dp<BM, BN, 4, 2, 1>(
-                    wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, 1, device, stream);
+                return single_tile_ef
+                    ? launch_q4k_dp<BM, BN, 4, 2, 1, true>(
+                        wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, 1, device, stream)
+                    : launch_q4k_dp<BM, BN, 4, 2, 1, false>(
+                        wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, 1, device, stream);
             } else {
-                return launch_q4k_streamk<BM, BN, 4, 2, 1>(
-                    wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, nsm, device, stream);
+                return single_tile_ef
+                    ? launch_q4k_streamk<BM, BN, 4, 2, 1, true>(
+                        wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, nsm, device, stream)
+                    : launch_q4k_streamk<BM, BN, 4, 2, 1, false>(
+                        wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, nsm, device, stream);
             }
         }
     }

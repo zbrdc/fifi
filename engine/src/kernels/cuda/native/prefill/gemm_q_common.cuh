@@ -281,11 +281,11 @@ __device__ __forceinline__ void swizzle_tile_2d(
     }
 }
 
-/* Single-N-tile (m <= 64) dense weight loads have zero cross-CTA reuse, so
- * deprioritizing streamed weights via L2::evict_first keeps activations hot in
- * L2 with zero persisting carve-out. Defaults to enabled; set
- * FIFI_CUDA_GEMM_Q_WEIGHT_EVICT_FIRST=0 to roll back to plain L2-normal loads.
- * Read once per process. */
+/* Single-N-tile (tiles_n == 1: m <= 64, and 65 <= m <= 128 on the 128x128 path)
+ * dense weight loads have zero cross-CTA reuse, so deprioritizing streamed
+ * weights via L2::evict_first keeps activations hot in L2 with zero persisting
+ * carve-out. Defaults to enabled; set FIFI_CUDA_GEMM_Q_WEIGHT_EVICT_FIRST=0 to
+ * roll back to plain L2-normal loads. Read once per process. */
 inline bool gemm_q_weight_evict_first_enabled() {
     static const bool enabled = []() {
         const char *env = std::getenv("FIFI_CUDA_GEMM_Q_WEIGHT_EVICT_FIRST");
