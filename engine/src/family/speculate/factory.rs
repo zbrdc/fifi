@@ -73,7 +73,7 @@ impl UnifiedDrafter {
                     kind,
                     target_layers: c.target_visits.clone(),
                     max_drafts: c.draft_count(),
-                    width: c.hidden,
+                    width: c.target_hidden_size,
                     vocab: c.vocab_size,
                 };
                 Ok((Self::Dflash2(Box::new(drafter)), spec))
@@ -215,10 +215,12 @@ fn detect_dflash_kind(path: &Path) -> Result<DflashKind, EngError> {
             "DFlash sidecar: general.architecture must be \"dflash\"".into(),
         ));
     }
-    if matches!(
-        h.meta("dflash.selector_softcap_after_correction"),
-        Some(MetaValue::Bool(true))
-    ) {
+    let is_dflash2 = h.meta_u32("dflash.selector_top_k").is_some_and(|k| k > 0)
+        || matches!(
+            h.meta("dflash.selector_softcap_after_correction"),
+            Some(MetaValue::Bool(true))
+        );
+    if is_dflash2 {
         Ok(DflashKind::Dflash2)
     } else {
         Ok(DflashKind::Dspark)

@@ -121,17 +121,31 @@ impl GgufBuilder {
 }
 
 pub(in crate::family::speculate) fn synthetic_dflash2_gguf(target_key: &str) -> Vec<u8> {
+    synthetic_dflash2_gguf_with(target_key, Some(30.0), None)
+}
+
+fn synthetic_dflash2_gguf_with(
+    target_key: &str,
+    softcap: Option<f32>,
+    target_hidden_size: Option<usize>,
+) -> Vec<u8> {
     let mut b = GgufBuilder::new();
     let (hid, ffn, hq, hkv, hd, rank, vocab, ck, cg) = (16usize, 32, 4, 2, 4, 8, 32, 2, 4);
+    let target_hid = target_hidden_size.unwrap_or(hid);
     let q = hq * hd;
     let kv = hkv * hd;
     let cp = 2 * ck * (hid / cg);
-    let tap = 2 * hid;
+    let tap = 2 * target_hid;
 
     b.kv_str("general.architecture", "dflash");
-    b.kv_bool("dflash.selector_softcap_after_correction", true);
+    if softcap.is_some() {
+        b.kv_bool("dflash.selector_softcap_after_correction", true);
+    }
     b.kv_u32("dflash.block_count", 1);
     b.kv_u32("dflash.embedding_length", hid as u32);
+    if let Some(th) = target_hidden_size {
+        b.kv_u32("dflash.target_hidden_size", th as u32);
+    }
     b.kv_u32("dflash.feed_forward_length", ffn as u32);
     b.kv_u32("dflash.attention.head_count", hq as u32);
     b.kv_u32("dflash.attention.head_count_kv", hkv as u32);
@@ -144,7 +158,9 @@ pub(in crate::family::speculate) fn synthetic_dflash2_gguf(target_key: &str) -> 
     b.kv_u32("dflash.selector_rank", rank as u32);
     b.kv_u32("dflash.conv_kernel_size", ck as u32);
     b.kv_u32("dflash.conv_group_size", cg as u32);
-    b.kv_f32("dflash.final_logit_softcapping", 30.0);
+    if let Some(cap) = softcap {
+        b.kv_f32("dflash.final_logit_softcapping", cap);
+    }
     b.kv_f32("dflash.rope.freq_base", 10000.0);
     b.kv_f32("dflash.attention.layer_norm_rms_epsilon", 1e-6);
     b.kv_bool("dflash.attention.causal", false);
@@ -347,4 +363,80 @@ fn block_oracle() {
     }
     println!("max selector error {delta}");
     assert!(delta < 1e-3);
+}
+
+#[test]
+fn opens_unsoftcapped_and_wider_target_hidden_dflash2() {
+    let dir = tempfile::tempdir().unwrap();
+    // Mimics Raon-1 / SenseNova-Loop DFlash2 checkpoints: no softcap metadata, and
+    // target_hidden_size wider than drafter embedding_length (e.g. 4-stream mHC).
+    let path = dir.path().join("mhc_dflash2.gguf");
+    std::fs::write(
+        &path,
+        synthetic_dflash2_gguf_with("dflash.target_layers", None, Some(32)),
+    )
+    .unwrap();
+    let mut drafter = Dflash2Drafter::open(&path).unwrap();
+    assert_eq!(drafter.config().softcap, None);
+    assert_eq!(drafter.config().hidden, 16);
+    assert_eq!(drafter.config().target_hidden_size, 32);
+    assert_eq!(drafter.config().tap_width(), 64);
+
+    let features: Vec<Arc<[f32]>> = (0..2)
+        .map(|t| {
+            Arc::<[f32]>::from(
+                (0..64)
+                    .map(|i| ((t * 64 + i) as f32 * 0.05).sin())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let output = MockOutput {
+        hidden: 16,
+        vocab: 32,
+    };
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    let lineage = Arc::new(());
+    let cond = TargetConditioning {
+        features: &features,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        lineage: &lineage,
+        output: &output,
+    };
+    let prop = drafter
+        .propose_conditioned(&[1, 2, 7], 3, Some(cond))
+        .unwrap();
+    assert_eq!(prop.tokens.len(), 3);
+    assert!(prop.tokens.iter().all(|&t| (t as usize) < 32));
+}
+
+#[test]
+#[ignore = "requires FIFI_TEST_SENSENOVA_DFLASH2_GGUF and/or FIFI_TEST_RAON1_DFLASH2_GGUF"]
+fn opens_real_local_dflash2_checkpoints() {
+    let sensenova = std::env::var_os("FIFI_TEST_SENSENOVA_DFLASH2_GGUF");
+    let raon = std::env::var_os("FIFI_TEST_RAON1_DFLASH2_GGUF");
+    assert!(
+        sensenova.is_some() || raon.is_some(),
+        "set FIFI_TEST_SENSENOVA_DFLASH2_GGUF and/or FIFI_TEST_RAON1_DFLASH2_GGUF"
+    );
+    if let Some(path) = sensenova {
+        let d = Dflash2Drafter::open(Path::new(&path)).expect("open SenseNova-Loop DFlash2");
+        assert_eq!(d.config().block_count, 5);
+        assert_eq!(d.config().hidden, 4096);
+        assert_eq!(d.config().target_hidden_size, 4096);
+        assert_eq!(d.config().softcap, None);
+        assert_eq!(d.target_visits(), &[4, 28, 52, 55, 1000]);
+        assert_eq!(d.draft_count(), 7);
+    }
+
+    if let Some(path) = raon {
+        let d = Dflash2Drafter::open(Path::new(&path)).expect("open Raon-1 DFlash2");
+        assert_eq!(d.config().block_count, 5);
+        assert_eq!(d.config().hidden, 2560);
+        assert_eq!(d.config().target_hidden_size, 10240);
+        assert_eq!(d.config().tap_width(), 51200);
+        assert_eq!(d.config().softcap, None);
+        assert_eq!(d.target_visits(), &[2, 7, 12, 17, 22]);
+        assert_eq!(d.draft_count(), 7);
+    }
 }

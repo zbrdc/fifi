@@ -81,6 +81,15 @@ pub(crate) trait StepVerifyBackend {
     fn draft_conditioning(&self) -> Option<TargetConditioning<'_>> {
         None
     }
+
+    /// Notifies the backend of the committed row count after a verify window finishes.
+    ///
+    /// Pure-attention backends (`kept_bytes() == 0`) do not take a recurrent rollback snapshot;
+    /// this hook lets them truncate feature-tap buffers or per-row sidecar state to
+    /// `committed_rows` when drafts are rejected.
+    fn commit_rows(&mut self, _committed_rows: usize) -> Result<(), EngError> {
+        Ok(())
+    }
 }
 
 struct ActiveWindow {
@@ -544,6 +553,16 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
             }
         }
 
+        if let Err(err) = self.backend.commit_rows(commit.committed_rows) {
+            if active.ring_opened
+                && let Some(ring) = &mut self.rollback_ring
+            {
+                ring.abort_verify();
+            }
+            self.latch_failure();
+            return Err(err);
+        }
+
         self.pos = commit.committed_rows;
         if active.ring_opened
             && let Some(ring) = &mut self.rollback_ring
@@ -789,6 +808,7 @@ mod tests {
         fail_keep: Cell<Option<EngError>>,
         fail_put_back: Option<EngError>,
         wrong_verify_row_count: bool,
+        committed_rows_seen: Vec<usize>,
     }
 
     impl FakeVerifyBackend {
@@ -815,6 +835,7 @@ mod tests {
                 fail_keep: Cell::new(None),
                 fail_put_back: None,
                 wrong_verify_row_count: false,
+                committed_rows_seen: Vec::new(),
             }
         }
 
@@ -1019,6 +1040,11 @@ mod tests {
                 exact_dot_f64(&self.head_weights[v * self.dim..(v + 1) * self.dim], hidden)
             })?;
             Ok(Some(res.token_id))
+        }
+
+        fn commit_rows(&mut self, committed_rows: usize) -> Result<(), EngError> {
+            self.committed_rows_seen.push(committed_rows);
+            Ok(())
         }
     }
 
@@ -1576,5 +1602,26 @@ mod tests {
         model.reset().unwrap();
         assert_eq!(model.backend().full_resets, 4);
         assert_eq!(model.kept_generation(), gen3 + 1);
+    }
+
+    #[test]
+    fn commit_rows_hook_fires_for_non_recurrent_partial_accept() {
+        let mut backend = FakeVerifyBackend::new(7, VOCAB, DIM);
+        backend.has_recurrent_state = false;
+        let mut model = StepWindowModel::over(backend);
+        model.feed_rows(&[1, 2]).unwrap();
+
+        let window = Window::new(model.fed(), vec![5, 6, 7], Vec::new());
+        model.run_window(&window.input(3)).unwrap();
+        let partial = Commit {
+            committed_rows: 4,
+            kept_rows: 2,
+            discarded_rows: 2,
+            state_slot: 0,
+        };
+        model.commit_window(&partial).unwrap();
+        assert_eq!(model.fed(), 4);
+        assert_eq!(model.backend().put_back_calls, 0);
+        assert_eq!(model.backend().committed_rows_seen, vec![4]);
     }
 }

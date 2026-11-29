@@ -252,7 +252,10 @@ impl Block<'_> {
                 let correction: f32 = (0..c.selector_rank)
                     .map(|k| proj[i][k] * prev[k] * next[k])
                     .sum();
-                *s = c.softcap * ((*s + correction) / c.softcap).tanh();
+                *s = match c.softcap {
+                    Some(cap) => cap * ((*s + correction) / cap).tanh(),
+                    None => *s + correction,
+                };
                 if *s > best.1 {
                     best = (*id, *s);
                 }

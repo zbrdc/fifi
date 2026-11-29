@@ -38,6 +38,9 @@ fn bad(detail: impl Into<String>) -> EngError {
 pub(crate) struct Dflash2Config {
     pub(crate) block_count: usize,
     pub(crate) hidden: usize,
+    /// Per-tap feature width exported by the target model (`dflash.target_hidden_size`, or
+    /// `hidden` when omitted — e.g. `4 * 2560 = 10240` for 4-stream hyper-connection targets).
+    pub(crate) target_hidden_size: usize,
     pub(crate) ffn_hidden: usize,
     pub(crate) heads_q: usize,
     pub(crate) heads_kv: usize,
@@ -49,7 +52,9 @@ pub(crate) struct Dflash2Config {
     pub(crate) selector_rank: usize,
     pub(crate) conv_kernel_size: usize,
     pub(crate) conv_group_size: usize,
-    pub(crate) softcap: f32,
+    /// Optional final logit softcapping applied after selector correction (used by Inkling;
+    /// `None` for standard DFlash2 checkpoints such as SenseNova-Loop and Raon-1).
+    pub(crate) softcap: Option<f32>,
     pub(crate) rope_theta: f32,
     pub(crate) rms_eps: f32,
     pub(crate) causal: bool,
@@ -64,7 +69,7 @@ impl Dflash2Config {
     }
 
     pub(crate) fn tap_width(&self) -> usize {
-        self.target_visits.len() * self.hidden
+        self.target_visits.len() * self.target_hidden_size
     }
 
     pub(crate) fn q_width(&self) -> usize {
@@ -193,17 +198,23 @@ fn read_target_visits(weights: &GgufWeights) -> Result<Vec<usize>, EngError> {
 
 fn parse_and_validate(weights: &GgufWeights) -> Result<Dflash2Config, EngError> {
     let h = weights.header();
-    if !matches!(h.meta("general.architecture"), Some(MetaValue::String(a)) if a == "dflash")
-        || !matches!(
-            h.meta("dflash.selector_softcap_after_correction"),
-            Some(MetaValue::Bool(true))
-        )
-    {
+    let is_dflash_arch =
+        matches!(h.meta("general.architecture"), Some(MetaValue::String(a)) if a == "dflash");
+    let has_selector_top_k = h.meta_u32("dflash.selector_top_k").is_some_and(|k| k > 0);
+    let has_softcap_flag = matches!(
+        h.meta("dflash.selector_softcap_after_correction"),
+        Some(MetaValue::Bool(true))
+    );
+    if !is_dflash_arch || (!has_selector_top_k && !has_softcap_flag) {
         return Err(bad("not a DFlash2 checkpoint"));
     }
 
     let block_count = require_usize(weights, "dflash.block_count")?;
     let hidden = require_usize(weights, "dflash.embedding_length")?;
+    let target_hidden_size = match h.meta("dflash.target_hidden_size") {
+        None => hidden,
+        Some(_) => require_usize(weights, "dflash.target_hidden_size")?,
+    };
     let ffn_hidden = require_usize(weights, "dflash.feed_forward_length")?;
     let heads_q = require_usize(weights, "dflash.attention.head_count")?;
     let heads_kv = require_usize(weights, "dflash.attention.head_count_kv")?;
@@ -236,10 +247,16 @@ fn parse_and_validate(weights: &GgufWeights) -> Result<Dflash2Config, EngError> 
             "embedding_length ({hidden}) must be divisible by conv_group_size ({conv_group_size})"
         )));
     }
-    let softcap = require_f32(weights, "dflash.final_logit_softcapping")?;
-    if softcap <= 0.0 {
-        return Err(bad("dflash.final_logit_softcapping must be positive"));
-    }
+    let softcap = match h.meta("dflash.final_logit_softcapping") {
+        None => None,
+        Some(_) => {
+            let v = require_f32(weights, "dflash.final_logit_softcapping")?;
+            if v <= 0.0 {
+                return Err(bad("dflash.final_logit_softcapping must be positive"));
+            }
+            Some(v)
+        }
+    };
     let rope_theta = require_f32(weights, "dflash.rope.freq_base")?;
     if rope_theta <= 0.0 {
         return Err(bad("dflash.rope.freq_base must be positive"));
@@ -274,6 +291,7 @@ fn parse_and_validate(weights: &GgufWeights) -> Result<Dflash2Config, EngError> 
     let config = Dflash2Config {
         block_count,
         hidden,
+        target_hidden_size,
         ffn_hidden,
         heads_q,
         heads_kv,

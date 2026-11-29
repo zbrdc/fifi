@@ -22,10 +22,12 @@ pub(crate) mod dspark;
 pub(crate) mod exact_sample;
 pub(crate) mod factory;
 pub(crate) mod mtp;
+pub(crate) mod mtp_gguf;
 pub(crate) mod planner;
 pub(crate) mod repeat;
 pub(crate) mod rollback;
 pub(crate) mod stats;
 #[cfg(test)]
 mod study;
+pub(crate) mod taps;
 pub(crate) mod window;
