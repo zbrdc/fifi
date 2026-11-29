@@ -36,6 +36,17 @@ const WARMUP_PREFILL_TOK_PER_S: f64 = 3_500.0;
 /// at full concurrency before real decode windows have been timed.
 const WARMUP_DECODE_STEP_MS: f64 = 25.0;
 
+/// Conservative host-to-device prefix state restoration latency (ms) used before
+/// the first observed prefix restore completes.
+const WARMUP_RESTORE_MS: f64 = 25.0;
+
+/// EWMA smoothing factor for observed prefix state restoration latency.
+const RESTORE_EWMA_ALPHA: f64 = 0.25;
+
+/// Bounds for clamped observed prefix restoration latency samples (ms).
+const MIN_RESTORE_SAMPLE_MS: f64 = 0.5;
+const MAX_RESTORE_SAMPLE_MS: f64 = 5_000.0;
+
 /// Default target decode-interference pause budget (ms) for adaptive prefill chunking,
 /// derived from RTX 3090 mixed-load measurements (~6,000 tok/s -> ~704-token chunks,
 /// cutting ITL spikes ~2.4x while preserving cold 8K TTFT < 2,000 ms).
@@ -100,9 +111,15 @@ const MAX_EST_OUTPUT_TOKENS: usize = 512;
 /// so `est_slot_wait_ms` never collapses to zero while all slots remain occupied.
 const MIN_CAPPED_REMAINING_DECODE: usize = 16;
 
+/// Bounds on inferred GPU prefill throughput (tokens/s) and minimum positive
+/// inferred prefill duration (ms) on mixed prefill+decode ticks.
+const MIN_MIXED_INFERRED_PREFILL_MS: f64 = 1.0;
+const MIN_MIXED_PREFILL_TOK_PER_S: f64 = 100.0;
+const MAX_MIXED_PREFILL_TOK_PER_S: f64 = 200_000.0;
+
 /// Minimum prefill piece length used to update the throughput EWMA so tiny tail
-/// or 1-token pieces do not distort the bulk prefill rate.
-const MIN_EWMA_PREFILL_TOKENS: usize = 32;
+/// or launch-bound pieces (e.g. short prefix-hit suffixes) do not distort the bulk prefill rate.
+const MIN_EWMA_PREFILL_TOKENS: usize = 128;
 
 /// EWMA smoothing factor for observed prefill throughput.
 const PREFILL_EWMA_ALPHA: f64 = 0.30;
@@ -332,6 +349,101 @@ impl SloReject {
     }
 }
 
+/// Live cached prefix entry published by an executor for prefix-aware SLO admission.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PrefixCatalogEntry {
+    /// Committed prompt prefix token sequence currently resident in the store.
+    pub(crate) key: Arc<[u32]>,
+    /// True when the snapshot is pinned (`SaveKind::Root`), false when LRU-evictable.
+    pub(crate) pinned: bool,
+    /// Optional cache/tier-supplied estimated restoration latency (ms), providing a
+    /// direct integration seam for multi-tier (device / host-RAM / peer / NVMe) stores.
+    pub(crate) restore_ms_hint: Option<f64>,
+}
+
+/// Prefix admission prediction class used for predicted-vs-actual TTFT calibration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PrefixPredClass {
+    #[default]
+    ColdMiss = 0,
+    PinnedHit = 1,
+    LruHit = 2,
+}
+
+/// Running predicted-vs-actual TTFT calibration accumulator for one prediction class.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PrefixCalibrationBucket {
+    pub(crate) count: u64,
+    pub(crate) sum_pred_ms: f64,
+    pub(crate) sum_actual_ms: f64,
+    pub(crate) sum_abs_err_ms: f64,
+    pub(crate) max_abs_err_ms: f64,
+}
+
+impl PrefixCalibrationBucket {
+    fn record(&mut self, pred_ms: f64, actual_ms: f64) {
+        let abs_err = (pred_ms - actual_ms).abs();
+        self.count = self.count.saturating_add(1);
+        self.sum_pred_ms += pred_ms;
+        self.sum_actual_ms += actual_ms;
+        self.sum_abs_err_ms += abs_err;
+        self.max_abs_err_ms = self.max_abs_err_ms.max(abs_err);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mean_predicted_ms(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.sum_pred_ms / self.count as f64
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mean_actual_ms(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.sum_actual_ms / self.count as f64
+        }
+    }
+
+    fn format(&self, label: &str) -> String {
+        if self.count == 0 {
+            return format!("{label}=(n=0)");
+        }
+        let n = self.count as f64;
+        format!(
+            "{label}=(n={} pred={:.1}ms actual={:.1}ms mae={:.1}ms max_err={:.1}ms)",
+            self.count,
+            self.sum_pred_ms / n,
+            self.sum_actual_ms / n,
+            self.sum_abs_err_ms / n,
+            self.max_abs_err_ms,
+        )
+    }
+}
+
+/// Summary of prefix-aware admission calibration and `predicted_hit -> actual_miss` counts.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PrefixCalibrationReport {
+    pub(crate) predicted_hit_actual_miss: u64,
+    pub(crate) cold_miss: PrefixCalibrationBucket,
+    pub(crate) pinned_hit: PrefixCalibrationBucket,
+    pub(crate) lru_hit: PrefixCalibrationBucket,
+}
+
+/// Prefix-aware admission hint resolved for an incoming or queued prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PrefixAdmissionHint {
+    /// Confirmed reusable prompt tokens already covered by a cached prefix (`< prompt_tokens`).
+    pub(crate) reused_tokens: usize,
+    /// Estimated state-restoration transfer latency in milliseconds (`T_restore`).
+    pub(crate) restore_ms: f64,
+    /// Whether the matched snapshot is pinned (`Root`) vs LRU-evictable.
+    pub(crate) pinned: bool,
+}
+
 /// Consistent snapshot of one live job provided by the worker during a live
 /// configuration transition (`Off -> Observe/Enforce/Auto` or config reload).
 #[derive(Clone, Copy, Debug)]
@@ -423,6 +535,19 @@ struct TrackedJob {
     /// `Auto::Observing`, preventing queue-head checks on the same job from
     /// double-counting `shadow_would_reject` or self-tripping `breach_streak`.
     ingress_breached: bool,
+    /// Estimated prefix state-restoration latency (ms) still pending before prefill.
+    /// Cleared to `0.0` once `reconcile_after_restore` or `mark_decoding` runs.
+    remaining_restore_ms: f64,
+    /// Prefix tokens predicted reusable at ingress (for `predicted_hit -> actual_miss` telemetry).
+    predicted_reused: usize,
+    /// Prediction class assigned at ingress (`ColdMiss`, `PinnedHit`, or `LruHit`).
+    predicted_class: PrefixPredClass,
+    /// Ingress predicted TTFT (ms) for predicted-vs-actual calibration on `mark_decoding`.
+    predicted_ttft_ms: f64,
+    /// Ingress timestamp for computing realized TTFT on `mark_decoding`.
+    arrived_at: Instant,
+    /// Guards `predicted_hit -> actual_miss` so repeated eviction restarts never double-count.
+    reconciled_miss_counted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -549,6 +674,16 @@ struct SloState {
     ewma_decode_rows: f64,
     /// Per-concurrency-bucket decode-step latency EWMA (ms).
     ewma_decode_by_bucket: [Option<f64>; DECODE_BUCKETS],
+    /// Observed prefix state-restoration latency EWMA (ms).
+    ewma_restore_ms: Option<f64>,
+    /// Live snapshot of cached prefix entries synced from the worker's executor.
+    prefix_catalog: Vec<PrefixCatalogEntry>,
+    /// LRU slot capacity of the executor's prefix store (used for eviction-risk gating).
+    prefix_lru_cap: usize,
+    /// Count of requests predicted as a prefix hit at ingress that missed at restore time.
+    prefix_predicted_hit_actual_miss: u64,
+    /// Predicted-vs-actual TTFT calibration buckets (`ColdMiss`, `PinnedHit`, `LruHit`).
+    prefix_calibration: [PrefixCalibrationBucket; 3],
     adaptive: AdaptiveChunkController,
     auto: AutoAdmissionController,
     rejected_ingress: u64,
@@ -570,11 +705,73 @@ impl SloState {
             ewma_decode_step_ms: None,
             ewma_decode_rows: 1.0,
             ewma_decode_by_bucket: [None; DECODE_BUCKETS],
+            ewma_restore_ms: None,
+            prefix_catalog: Vec::new(),
+            prefix_lru_cap: 0,
+            prefix_predicted_hit_actual_miss: 0,
+            prefix_calibration: [PrefixCalibrationBucket::default(); 3],
             adaptive: AdaptiveChunkController::default(),
             auto: AutoAdmissionController::default(),
             rejected_ingress: 0,
             rejected_deadline: 0,
             shadow_would_reject: 0,
+        }
+    }
+
+    fn est_restore_ms(&self) -> f64 {
+        self.ewma_restore_ms
+            .unwrap_or(WARMUP_RESTORE_MS)
+            .clamp(MIN_RESTORE_SAMPLE_MS, MAX_RESTORE_SAMPLE_MS)
+    }
+
+    fn pending_restore_ms(&self) -> f64 {
+        self.entries.iter().map(|e| e.remaining_restore_ms).sum()
+    }
+
+    /// Resolves confirmed reusable prefix tokens and restoration cost for `prompt`.
+    ///
+    /// Safeguards:
+    /// - Only strict prefixes (`key.len() < prompt.len()`) present in the live catalog match.
+    /// - Pinned (`Root`) entries are always eligible.
+    /// - Unpinned (`Lru`) entries are ONLY eligible when `allow_lru` is true (at ingress only
+    ///   when a GPU slot is immediately open, `entries.len() < max_seqs`, or at queue-head right
+    ///   before restore); under queue contention, LRU conservatively falls back to pinned/cold.
+    /// - Unknown/unmatched prompts return `PrefixAdmissionHint::default()` (cold estimator).
+    fn match_prefix(&self, prompt: Option<&[u32]>, allow_lru: bool) -> PrefixAdmissionHint {
+        let Some(prompt) = prompt else {
+            return PrefixAdmissionHint::default();
+        };
+        if prompt.len() <= 1 || self.prefix_catalog.is_empty() {
+            return PrefixAdmissionHint::default();
+        }
+        let allow_lru = allow_lru && self.prefix_lru_cap > 0;
+        let mut best: Option<&PrefixCatalogEntry> = None;
+        for entry in &self.prefix_catalog {
+            if !entry.pinned && !allow_lru {
+                continue;
+            }
+            let len = entry.key.len();
+            if len == 0 || len >= prompt.len() {
+                continue;
+            }
+            if best.is_some_and(|b| b.key.len() >= len) {
+                continue;
+            }
+            if prompt.starts_with(&entry.key) {
+                best = Some(entry);
+            }
+        }
+        let Some(entry) = best else {
+            return PrefixAdmissionHint::default();
+        };
+        let restore_ms = entry
+            .restore_ms_hint
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+            .unwrap_or_else(|| self.est_restore_ms());
+        PrefixAdmissionHint {
+            reused_tokens: entry.key.len(),
+            restore_ms,
+            pinned: entry.pinned,
         }
     }
 
@@ -598,6 +795,7 @@ impl SloState {
         let active_decoding = self.entries.iter().filter(|e| e.decoding).count();
         if let Some(ttft_budget) = self.config.ttft_slo_ms {
             let backlog_ms = (self.pending_prefill_tokens as f64 / prefill_rate) * 1_000.0
+                + self.pending_restore_ms()
                 + self.est_decode_interference_ms(self.pending_prefill_tokens, active_decoding);
             if backlog_ms > ttft_budget * AUTO_DISENGAGE_TTFT_RATIO {
                 return false;
@@ -641,13 +839,13 @@ impl SloState {
         }
         if let Some((idx, ms)) = best {
             let ref_rows = bucket_rep_rows(idx);
-            let scale = 0.55 + 0.45 * (rows as f64 / ref_rows);
+            let scale = 0.75 + 0.25 * (rows as f64 / ref_rows);
             return (ms * scale).max(1.0);
         }
         match self.ewma_decode_step_ms {
             Some(ms) => {
                 let ref_rows = self.ewma_decode_rows.max(1.0);
-                let scale = 0.55 + 0.45 * (rows as f64 / ref_rows);
+                let scale = 0.75 + 0.25 * (rows as f64 / ref_rows);
                 (ms * scale).max(1.0)
             }
             None => {
@@ -670,19 +868,46 @@ impl SloState {
             return 0.0;
         }
         let step_ms = self.est_decode_step_ms(cap);
+        let active = &live[..cap];
+        let active_prefill_tokens: usize = active.iter().map(|e| e.remaining_prefill).sum();
+        let active_restore_ms: f64 = active.iter().map(|e| e.remaining_restore_ms).sum();
+        let active_prefill_ms =
+            active_restore_ms + (active_prefill_tokens as f64 / prefill_rate) * 1_000.0;
+        let chunk = self.effective_chunk_for_interference();
+        let active_prefill_chunks = if active_prefill_tokens > 0 {
+            active_prefill_tokens.div_ceil(chunk) as f64
+        } else {
+            0.0
+        };
         let mut cum_prefill: usize = 0;
-        let mut finish_times: Vec<f64> = live
+        let mut cum_restore_ms: f64 = 0.0;
+        let mut finish_times: Vec<f64> = active
             .iter()
-            .take(cap)
             .map(|e| {
                 cum_prefill = cum_prefill.saturating_add(e.remaining_prefill);
-                let pf_ms = if e.remaining_prefill > 0 {
-                    (cum_prefill as f64 / prefill_rate) * 1_000.0
+                cum_restore_ms += e.remaining_restore_ms;
+                let own_pf_ms = if e.remaining_prefill > 0 || e.remaining_restore_ms > 0.0 {
+                    cum_restore_ms + (cum_prefill as f64 / prefill_rate) * 1_000.0
                 } else {
                     0.0
                 };
-                let dec_ms = (e.remaining_decode.max(e.min_remaining_decode) as f64) * step_ms;
-                pf_ms + dec_ms
+                let dec_steps = e.remaining_decode.max(e.min_remaining_decode) as f64;
+                let dec_ms = dec_steps * step_ms;
+                // All active slots share one GPU worker: while other active slots prefill
+                // in chunks interleaved with decode ticks, a decoding slot advances roughly
+                // one decode step per chunk and absorbs min(1, dec_steps / active_chunks)
+                // of the active cohort's remaining prefill/restore time before exiting.
+                let shared_pf_ms = if active_prefill_ms > 0.0 {
+                    let frac = if active_prefill_chunks > 0.0 {
+                        (dec_steps / active_prefill_chunks).min(1.0)
+                    } else {
+                        1.0
+                    };
+                    (active_prefill_ms * frac).max(own_pf_ms)
+                } else {
+                    own_pf_ms
+                };
+                shared_pf_ms + dec_ms
             })
             .collect();
         finish_times.sort_by(|a, b| a.total_cmp(b));
@@ -722,14 +947,32 @@ impl SloState {
         (chunks.saturating_sub(1) as f64) * step_ms
     }
 
-    fn evaluate_ingress(&self, prompt_tokens: usize) -> Result<(), SloReject> {
-        if self.entries.is_empty() {
-            return Ok(());
-        }
+    fn evaluate_ingress(
+        &self,
+        prompt_tokens: usize,
+        hint: PrefixAdmissionHint,
+    ) -> Result<f64, SloReject> {
+        let fresh_tokens = prompt_tokens.saturating_sub(hint.reused_tokens);
+        let own_restore_ms = if hint.reused_tokens > 0 {
+            hint.restore_ms
+        } else {
+            0.0
+        };
         let prefill_rate = self.est_prefill_tok_per_s();
-        let own_prefill_ms = (prompt_tokens as f64 / prefill_rate) * 1_000.0;
-        let total_prefill = self.pending_prefill_tokens.saturating_add(prompt_tokens);
-        let backlog_prefill_ms = (total_prefill as f64 / prefill_rate) * 1_000.0;
+        let own_prefill_ms = own_restore_ms + (fresh_tokens as f64 / prefill_rate) * 1_000.0;
+        let next_active = (self.entries.len() + 1).min(self.max_seqs.max(1));
+        let first_token_ms = if hint.reused_tokens > 0 {
+            self.est_decode_step_ms(next_active)
+        } else {
+            0.0
+        };
+        if self.entries.is_empty() {
+            return Ok(own_prefill_ms + first_token_ms);
+        }
+        let total_prefill = self.pending_prefill_tokens.saturating_add(fresh_tokens);
+        let total_restore_ms = self.pending_restore_ms() + own_restore_ms;
+        let backlog_prefill_ms =
+            total_restore_ms + (total_prefill as f64 / prefill_rate) * 1_000.0;
         let slot_wait_ms = self.est_slot_wait_ms(prefill_rate, None);
 
         let active_decoding = self.entries.iter().filter(|e| e.decoding).count();
@@ -744,12 +987,21 @@ impl SloState {
                 .skip(cap)
                 .map(|e| e.remaining_prefill)
                 .sum();
-            let queued_prefill_ms = ((queued_ahead_prefill.saturating_add(prompt_tokens)) as f64
-                / prefill_rate)
-                * 1_000.0;
-            backlog_prefill_ms.max(slot_wait_ms + queued_prefill_ms) + decode_interference_ms
+            let queued_ahead_restore_ms: f64 = self
+                .entries
+                .iter()
+                .skip(cap)
+                .map(|e| e.remaining_restore_ms)
+                .sum();
+            let queued_prefill_ms = queued_ahead_restore_ms
+                + own_restore_ms
+                + ((queued_ahead_prefill.saturating_add(fresh_tokens)) as f64 / prefill_rate)
+                    * 1_000.0;
+            backlog_prefill_ms.max(slot_wait_ms + queued_prefill_ms)
+                + decode_interference_ms
+                + first_token_ms
         } else {
-            backlog_prefill_ms + decode_interference_ms
+            backlog_prefill_ms + decode_interference_ms + first_token_ms
         };
 
         if let Some(budget) = self.config.ttft_slo_ms
@@ -771,7 +1023,6 @@ impl SloState {
         if let Some(tpot_budget) = self.config.tpot_slo_ms
             && self.ewma_decode_step_ms.is_some()
         {
-            let next_active = (self.entries.len() + 1).min(self.max_seqs.max(1));
             let est_tpot_ms = self.est_decode_step_ms(next_active);
             if est_tpot_ms > tpot_budget {
                 let retry_after_ms = clamp_retry_ms(
@@ -786,17 +1037,23 @@ impl SloState {
                 });
             }
         }
-        Ok(())
+        Ok(est_ttft_ms)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_entry(
         &mut self,
         remaining_prefill: usize,
+        remaining_restore_ms: f64,
         remaining_decode: usize,
         min_remaining_decode: usize,
         decoding: bool,
         queued: bool,
         ingress_breached: bool,
+        predicted_reused: usize,
+        predicted_class: PrefixPredClass,
+        predicted_ttft_ms: f64,
+        arrived_at: Instant,
     ) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
@@ -813,6 +1070,12 @@ impl SloState {
             decoding,
             queued,
             ingress_breached,
+            remaining_restore_ms,
+            predicted_reused,
+            predicted_class,
+            predicted_ttft_ms,
+            arrived_at,
+            reconciled_miss_counted: false,
         });
         id
     }
@@ -1006,14 +1269,20 @@ impl SloTracker {
             // always sees active slots ahead of queued jobs.
             let retained: Vec<TrackedJob> = state.entries.drain(..).filter(|e| e.queued).collect();
             state.pending_prefill_tokens = 0;
+            let now = Instant::now();
             for snap in live {
                 let id = state.insert_entry(
                     snap.remaining_prefill,
+                    0.0,
                     snap.remaining_decode,
                     snap.min_remaining_decode,
                     snap.decoding,
                     false,
                     false,
+                    0,
+                    PrefixPredClass::ColdMiss,
+                    0.0,
+                    now,
                 );
                 reserves.push(PrefillReserve {
                     inner: Some(Arc::clone(&self.inner)),
@@ -1076,11 +1345,16 @@ impl SloTracker {
         let (est_output, min_remaining_decode) = estimate_output_tokens(max_output_tokens);
         let id = state.insert_entry(
             remaining_prefill,
+            0.0,
             est_output,
             min_remaining_decode,
             false,
             false,
             false,
+            0,
+            PrefixPredClass::ColdMiss,
+            0.0,
+            Instant::now(),
         );
         // Disarm any stale inner handle before replacing `*reserve` while `state` is locked.
         reserve.inner = None;
@@ -1095,6 +1369,75 @@ impl SloTracker {
     /// Records the live session concurrency cap (`max_seqs`) once the worker starts.
     pub(crate) fn set_max_seqs(&self, max_seqs: usize) {
         self.lock().max_seqs = max_seqs.max(1);
+    }
+
+    /// Fast lock-free check for whether SLO tracking is active.
+    pub(crate) fn is_tracking_enabled(&self) -> bool {
+        self.tracking_enabled.load(Ordering::Acquire)
+    }
+
+    /// Publishes the executor's current live prefix catalog and LRU capacity so ingress
+    /// and queue-head SLO checks discount only confirmed reusable prefixes.
+    /// Lock-free no-op when SLO tracking is disabled.
+    pub(crate) fn sync_prefix_catalog(&self, catalog: Vec<PrefixCatalogEntry>, lru_cap: usize) {
+        if !self.tracking_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.lock();
+        state.prefix_catalog = catalog;
+        state.prefix_lru_cap = lru_cap;
+    }
+
+    /// Resolves the live prefix-admission hint for `prompt` (for diagnostics and tests).
+    #[cfg(test)]
+    pub(crate) fn prefix_hint_for(&self, prompt: &[u32], allow_lru: bool) -> PrefixAdmissionHint {
+        self.lock().match_prefix(Some(prompt), allow_lru)
+    }
+
+    /// Snapshot of predicted-vs-actual TTFT calibration and `predicted_hit -> actual_miss` counts.
+    pub(crate) fn prefix_calibration_report(&self) -> PrefixCalibrationReport {
+        let state = self.lock();
+        PrefixCalibrationReport {
+            predicted_hit_actual_miss: state.prefix_predicted_hit_actual_miss,
+            cold_miss: state.prefix_calibration[PrefixPredClass::ColdMiss as usize],
+            pinned_hit: state.prefix_calibration[PrefixPredClass::PinnedHit as usize],
+            lru_hit: state.prefix_calibration[PrefixPredClass::LruHit as usize],
+        }
+    }
+
+    /// Formats a one-line predicted-vs-actual TTFT calibration summary if any calibrated jobs ran.
+    pub(crate) fn prefix_calibration_line(&self) -> Option<String> {
+        if !self.tracking_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let r = self.prefix_calibration_report();
+        if r.cold_miss.count == 0 && r.pinned_hit.count == 0 && r.lru_hit.count == 0 {
+            return None;
+        }
+        Some(format!(
+            "slo prefix calibration: predicted_hit_actual_miss={} {} {} {}",
+            r.predicted_hit_actual_miss,
+            r.pinned_hit.format("pinned_hit"),
+            r.lru_hit.format("lru_hit"),
+            r.cold_miss.format("cold_miss"),
+        ))
+    }
+
+    /// Updates the prefix state-restoration latency EWMA (ms) from one observed hit.
+    pub(crate) fn record_prefix_restore_sample(&self, reused_tokens: usize, elapsed: Duration) {
+        if !self.tracking_enabled.load(Ordering::Acquire) || reused_tokens == 0 {
+            return;
+        }
+        let ms = elapsed.as_secs_f64() * 1_000.0;
+        if !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        let sample = ms.clamp(MIN_RESTORE_SAMPLE_MS, MAX_RESTORE_SAMPLE_MS);
+        let mut state = self.lock();
+        state.ewma_restore_ms = Some(match state.ewma_restore_ms {
+            Some(prev) => RESTORE_EWMA_ALPHA * sample + (1.0 - RESTORE_EWMA_ALPHA) * prev,
+            None => sample,
+        });
     }
 
     /// Static prefill chunk cap while decode streams are active (lock-free read).
@@ -1250,19 +1593,43 @@ impl SloTracker {
     /// - `SloMode::Auto`: starts in observing behavior, engages HTTP 503 enforcement
     ///   only on sustained or severe overload, and automatically disengages after
     ///   minimum dwell and load recovery.
+    #[cfg(test)]
     pub(crate) fn try_admit(
         &self,
+        prompt_tokens: usize,
+        max_output_tokens: Option<u32>,
+    ) -> Result<PrefillReserve, SloReject> {
+        self.try_admit_for_prompt(None, prompt_tokens, max_output_tokens)
+    }
+
+    /// Prefix-aware ingress admission: when `prompt` is `Some(tokens)` (caller marked a
+    /// prefix boundary), discounts confirmed reusable cached prefix tokens and includes
+    /// estimated restoration latency `T_restore` in the TTFT estimate and reservation.
+    pub(crate) fn try_admit_for_prompt(
+        &self,
+        prompt: Option<&[u32]>,
         prompt_tokens: usize,
         max_output_tokens: Option<u32>,
     ) -> Result<PrefillReserve, SloReject> {
         if !self.tracking_enabled.load(Ordering::SeqCst) {
             return Ok(PrefillReserve::disabled());
         }
-        self.try_admit_at(prompt_tokens, max_output_tokens, Instant::now())
+        self.try_admit_for_prompt_at(prompt, prompt_tokens, max_output_tokens, Instant::now())
     }
 
+    #[cfg(test)]
     pub(crate) fn try_admit_at(
         &self,
+        prompt_tokens: usize,
+        max_output_tokens: Option<u32>,
+        now: Instant,
+    ) -> Result<PrefillReserve, SloReject> {
+        self.try_admit_for_prompt_at(None, prompt_tokens, max_output_tokens, now)
+    }
+
+    pub(crate) fn try_admit_for_prompt_at(
+        &self,
+        prompt: Option<&[u32]>,
         prompt_tokens: usize,
         max_output_tokens: Option<u32>,
         now: Instant,
@@ -1275,13 +1642,31 @@ impl SloTracker {
             let recovered = state.is_auto_load_recovered();
             state.auto.maybe_disengage(now, recovered);
         }
+        // Conservative LRU safeguard: only discount unpinned LRU entries when an open GPU slot
+        // exists (`entries.len() < max_seqs`) so no queued wait can churn LRU before restore.
+        let allow_lru = state.entries.len() < state.max_seqs.max(1);
+        let hint = state.match_prefix(prompt, allow_lru);
+        let fresh_tokens = prompt_tokens.saturating_sub(hint.reused_tokens);
+        let own_restore_ms = if hint.reused_tokens > 0 {
+            hint.restore_ms
+        } else {
+            0.0
+        };
+        let pred_class = if hint.reused_tokens == 0 {
+            PrefixPredClass::ColdMiss
+        } else if hint.pinned {
+            PrefixPredClass::PinnedHit
+        } else {
+            PrefixPredClass::LruHit
+        };
         let mut ingress_breached = false;
-        match state.evaluate_ingress(prompt_tokens) {
-            Ok(()) => {
+        let predicted_ttft_ms = match state.evaluate_ingress(prompt_tokens, hint) {
+            Ok(est_ms) => {
                 if state.config.mode == SloMode::Auto && !state.auto.enforcing {
                     let recovered = state.is_auto_load_recovered();
                     state.auto.on_healthy(recovered);
                 }
+                est_ms
             }
             Err(reject) => match state.config.mode {
                 SloMode::Enforce if state.config.has_deadline() => {
@@ -1295,29 +1680,36 @@ impl SloTracker {
                     }
                     ingress_breached = true;
                     state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
+                    reject.est_ms
                 }
                 _ => {
                     ingress_breached = true;
                     state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
+                    reject.est_ms
                 }
             },
-        }
+        };
 
         let (est_output, min_remaining_decode) = estimate_output_tokens(max_output_tokens);
         let generation = state.config_gen;
         let id = state.insert_entry(
-            prompt_tokens,
+            fresh_tokens,
+            own_restore_ms,
             est_output,
             min_remaining_decode,
             false,
             true,
             ingress_breached,
+            hint.reused_tokens,
+            pred_class,
+            predicted_ttft_ms,
+            now,
         );
         Ok(PrefillReserve {
             inner: Some(Arc::clone(&self.inner)),
             generation,
             id,
-            remaining_prefill: prompt_tokens,
+            remaining_prefill: fresh_tokens,
         })
     }
 
@@ -1330,6 +1722,7 @@ impl SloTracker {
     /// - `Enforce`: increments `rejected_deadline` and returns `Some(SloReject)`.
     /// - `Auto`: records breach hysteresis and returns `Some(SloReject)` once
     ///   enforcement is engaged; otherwise increments `shadow_would_reject`.
+    #[cfg(test)]
     pub(crate) fn check_queue_deadline(
         &self,
         arrived_at: Instant,
@@ -1337,18 +1730,37 @@ impl SloTracker {
         exclude_id: Option<u64>,
         count_shadow: bool,
     ) -> Option<SloReject> {
+        self.check_queue_deadline_for_prompt(
+            arrived_at,
+            None,
+            remaining_prefill_tokens,
+            exclude_id,
+            count_shadow,
+        )
+    }
+
+    pub(crate) fn check_queue_deadline_for_prompt(
+        &self,
+        arrived_at: Instant,
+        prompt: Option<&[u32]>,
+        prompt_tokens: usize,
+        exclude_id: Option<u64>,
+        count_shadow: bool,
+    ) -> Option<SloReject> {
         if !self.tracking_enabled.load(Ordering::Acquire) {
             return None;
         }
-        self.check_queue_deadline_at(
+        self.check_queue_deadline_for_prompt_at(
             arrived_at,
-            remaining_prefill_tokens,
+            prompt,
+            prompt_tokens,
             exclude_id,
             count_shadow,
             Instant::now(),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn check_queue_deadline_at(
         &self,
         arrived_at: Instant,
@@ -1357,19 +1769,53 @@ impl SloTracker {
         count_shadow: bool,
         now: Instant,
     ) -> Option<SloReject> {
+        self.check_queue_deadline_for_prompt_at(
+            arrived_at,
+            None,
+            remaining_prefill_tokens,
+            exclude_id,
+            count_shadow,
+            now,
+        )
+    }
+
+    pub(crate) fn check_queue_deadline_for_prompt_at(
+        &self,
+        arrived_at: Instant,
+        prompt: Option<&[u32]>,
+        prompt_tokens: usize,
+        exclude_id: Option<u64>,
+        count_shadow: bool,
+        now: Instant,
+    ) -> Option<SloReject> {
         let mut state = self.lock();
         let budget = state.config.ttft_slo_ms?;
         let prefill_rate = state.est_prefill_tok_per_s();
+        // At the queue head, restore runs immediately with no intervening jobs ahead.
+        let hint = state.match_prefix(prompt, true);
+        let fresh_tokens = prompt_tokens.saturating_sub(hint.reused_tokens);
+        let own_restore_ms = if hint.reused_tokens > 0 {
+            hint.restore_ms
+        } else {
+            0.0
+        };
         let elapsed_ms = now.saturating_duration_since(arrived_at).as_secs_f64() * 1_000.0;
-        let own_prefill_ms = (remaining_prefill_tokens as f64 / prefill_rate) * 1_000.0;
+        let own_prefill_ms = own_restore_ms + (fresh_tokens as f64 / prefill_rate) * 1_000.0;
         let active_decoding = state
             .entries
             .iter()
             .filter(|e| e.decoding && exclude_id != Some(e.id))
             .count();
         let decode_interference_ms =
-            state.est_decode_interference_ms(remaining_prefill_tokens, active_decoding);
-        let projected_ttft_ms = elapsed_ms + own_prefill_ms + decode_interference_ms;
+            state.est_decode_interference_ms(fresh_tokens, active_decoding);
+        let first_token_ms = if hint.reused_tokens > 0 {
+            let active_rows = (active_decoding + 1).clamp(1, state.max_seqs.max(1));
+            state.est_decode_step_ms(active_rows)
+        } else {
+            0.0
+        };
+        let projected_ttft_ms =
+            elapsed_ms + own_prefill_ms + decode_interference_ms + first_token_ms;
         if projected_ttft_ms > budget {
             let already_breached = exclude_id.is_some_and(|id| {
                 state
@@ -1440,8 +1886,62 @@ impl SloTracker {
         });
     }
 
+    /// Records a mixed prefill+decode tick without poisoning decode-step TPOT EWMAs.
+    ///
+    /// On async GPU executors (e.g., CUDA `CardHost`), `executor.prefill` returns after kernel
+    /// enqueue and the stream synchronizes inside `decode_window`. Combining
+    /// `prefill_wall + decode_elapsed - est_decode_step_ms(decode_rows)` recovers true GPU
+    /// prefill throughput for both async and synchronous executors while keeping
+    /// `ewma_decode_step_ms` / `ewma_decode_by_bucket` pure.
+    pub(crate) fn record_mixed_tick(
+        &self,
+        prefill_tokens: usize,
+        prefill_wall: Duration,
+        decode_rows: usize,
+        decode_elapsed: Duration,
+    ) {
+        if !self.tracking_enabled.load(Ordering::Acquire) || decode_rows == 0 {
+            return;
+        }
+        let mut state = self.lock();
+        for entry in &mut state.entries {
+            if entry.decoding {
+                entry.remaining_decode = entry
+                    .remaining_decode
+                    .saturating_sub(1)
+                    .max(entry.min_remaining_decode);
+            }
+        }
+        if prefill_tokens < MIN_EWMA_PREFILL_TOKENS {
+            return;
+        }
+        // Require at least one pure-decode observation before inferring prefill rate from a
+        // mixed tick so poorly calibrated warmup baselines never corrupt ewma_prefill_tok_per_s.
+        if state.ewma_decode_step_ms.is_none() {
+            return;
+        }
+        let total_ms = (prefill_wall + decode_elapsed).as_secs_f64() * 1_000.0;
+        let est_dec_ms = state.est_decode_step_ms(decode_rows);
+        if !total_ms.is_finite() || !est_dec_ms.is_finite() {
+            return;
+        }
+        let inferred_pf_ms = total_ms - est_dec_ms;
+        if inferred_pf_ms < MIN_MIXED_INFERRED_PREFILL_MS {
+            return;
+        }
+        let raw_rate = (prefill_tokens as f64) / (inferred_pf_ms / 1_000.0);
+        if !raw_rate.is_finite() || raw_rate <= 0.0 {
+            return;
+        }
+        let rate = raw_rate.clamp(MIN_MIXED_PREFILL_TOK_PER_S, MAX_MIXED_PREFILL_TOK_PER_S);
+        state.ewma_prefill_tok_per_s = Some(match state.ewma_prefill_tok_per_s {
+            Some(prev) => PREFILL_EWMA_ALPHA * rate + (1.0 - PREFILL_EWMA_ALPHA) * prev,
+            None => rate,
+        });
+    }
+
     /// Updates the decode step latency EWMA (global + concurrency bucket) from one
-    /// completed decode window and decrements active decoding slots' remaining output
+    /// completed pure-decode window and decrements active decoding slots' remaining output
     /// token estimates.
     pub(crate) fn record_decode_window(&self, rows: usize, elapsed: Duration) {
         if !self.tracking_enabled.load(Ordering::Acquire) || rows == 0 {
@@ -1586,6 +2086,7 @@ impl PrefillReserve {
 
     /// Adjusts reserved pending prefill tokens after a slot eviction restart resets
     /// its prefill cursor back to `remaining`.
+    #[cfg(test)]
     pub(crate) fn set_remaining_prefill(&mut self, remaining: usize) {
         let Some(inner) = &self.inner else {
             return;
@@ -1600,6 +2101,7 @@ impl PrefillReserve {
         };
         let prev = entry.remaining_prefill;
         entry.remaining_prefill = remaining;
+        entry.remaining_restore_ms = 0.0;
         entry.decoding = false;
         self.remaining_prefill = remaining;
         if remaining >= prev {
@@ -1613,24 +2115,85 @@ impl PrefillReserve {
         }
     }
 
-    /// Marks this request as actively decoding (and zeros any residual prefill count).
+    /// Reconciles this reservation after prefix restoration completes (or misses):
+    /// enforces the exact invariant `remaining_prefill = prompt_len - actual_reused`,
+    /// clears `remaining_restore_ms`, and counts `predicted_hit -> actual_miss` at most once
+    /// (idempotent across repeated eviction restarts and partial-prefix matches).
+    pub(crate) fn reconcile_after_restore(&mut self, prompt_len: usize, actual_reused: usize) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let actual_remaining = prompt_len.saturating_sub(actual_reused);
+        let mut state = inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(idx) = state
+            .entries
+            .iter()
+            .position(|e| e.id == self.id && e.generation == self.generation)
+        else {
+            return;
+        };
+        let entry = &mut state.entries[idx];
+        let prev = entry.remaining_prefill;
+        let count_miss = entry.predicted_reused > 0
+            && actual_reused < entry.predicted_reused
+            && !entry.reconciled_miss_counted;
+        if count_miss {
+            entry.reconciled_miss_counted = true;
+        }
+        entry.remaining_prefill = actual_remaining;
+        entry.remaining_restore_ms = 0.0;
+        entry.decoding = false;
+        self.remaining_prefill = actual_remaining;
+        if count_miss {
+            state.prefix_predicted_hit_actual_miss =
+                state.prefix_predicted_hit_actual_miss.saturating_add(1);
+        }
+        if actual_remaining >= prev {
+            state.pending_prefill_tokens = state
+                .pending_prefill_tokens
+                .saturating_add(actual_remaining - prev);
+        } else {
+            state.pending_prefill_tokens = state
+                .pending_prefill_tokens
+                .saturating_sub(prev - actual_remaining);
+        }
+    }
+
+    /// Marks this request as actively decoding (zeros any residual prefill/restore and records
+    /// predicted-vs-actual TTFT calibration once).
     pub(crate) fn mark_decoding(&mut self) {
+        self.mark_decoding_at(Instant::now());
+    }
+
+    pub(crate) fn mark_decoding_at(&mut self, now: Instant) {
         let Some(inner) = &self.inner else {
             return;
         };
         let mut state = inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = state
+        let Some(idx) = state
             .entries
-            .iter_mut()
-            .find(|e| e.id == self.id && e.generation == self.generation)
+            .iter()
+            .position(|e| e.id == self.id && e.generation == self.generation)
         else {
             return;
         };
+        let entry = &mut state.entries[idx];
         let rem = entry.remaining_prefill;
+        let was_decoding = entry.decoding;
+        let pred_ms = entry.predicted_ttft_ms;
+        let pred_class = entry.predicted_class;
+        let arrived_at = entry.arrived_at;
         entry.remaining_prefill = 0;
+        entry.remaining_restore_ms = 0.0;
         entry.decoding = true;
         self.remaining_prefill = 0;
         state.pending_prefill_tokens = state.pending_prefill_tokens.saturating_sub(rem);
+        if !was_decoding && pred_ms > 0.0 {
+            let actual_ms = now.saturating_duration_since(arrived_at).as_secs_f64() * 1_000.0;
+            if actual_ms.is_finite() {
+                state.prefix_calibration[pred_class as usize].record(pred_ms, actual_ms);
+            }
+        }
     }
 }
 
@@ -2635,5 +3198,448 @@ mod tests {
         drop((fresh, g1));
         assert_eq!(tracker.snapshot().in_flight_jobs, 0);
         assert_eq!(tracker.snapshot().pending_prefill_tokens, 0);
+    }
+
+    #[test]
+    fn prefix_aware_ingress_admits_warm_burst_and_preserves_cold_protection() {
+        let cfg = SloConfig {
+            mode: SloMode::Enforce,
+            ttft_slo_ms: Some(5_000.0),
+            tpot_slo_ms: Some(60.0),
+            prefill_chunk_cap: None,
+            adaptive_chunk: true,
+            itl_target_ms: Some(120.0),
+        };
+        let tracker = SloTracker::new(cfg);
+        tracker.set_max_seqs(8);
+        tracker.record_prefill_sample(2_000, Duration::from_millis(400)); // 5,000 tok/s
+        tracker.record_decode_window(4, Duration::from_millis(19));
+        tracker.record_prefix_restore_sample(3_200, Duration::from_millis(18));
+
+        let root_key: Arc<[u32]> = Arc::from((0u32..3_200).collect::<Vec<_>>());
+        tracker.sync_prefix_catalog(
+            vec![PrefixCatalogEntry {
+                key: Arc::clone(&root_key),
+                pinned: true,
+                restore_ms_hint: None,
+            }],
+            6,
+        );
+
+        let mut warm_prompt = root_key.to_vec();
+        warm_prompt.extend(10_000u32..10_500); // 3,700 total, 500 fresh suffix
+        let cold_prompt: Vec<u32> = (90_000u32..93_700).collect(); // 3,700 cold
+
+        let t0 = Instant::now();
+        let mut guards = Vec::new();
+        for _ in 0..8 {
+            let g = tracker
+                .try_admit_for_prompt_at(Some(&warm_prompt), warm_prompt.len(), Some(96), t0)
+                .expect("warm prefix burst within 8 slots must admit without false 503");
+            guards.push(g);
+        }
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 8 * 500);
+        drop(guards);
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 0);
+
+        let mut cold_guards = Vec::new();
+        let mut rejected = 0usize;
+        for _ in 0..8 {
+            match tracker.try_admit_for_prompt_at(
+                Some(&cold_prompt),
+                cold_prompt.len(),
+                Some(96),
+                t0,
+            ) {
+                Ok(g) => cold_guards.push(g),
+                Err(err) => {
+                    assert_eq!(err.kind, SloRejectKind::IngressTtft);
+                    rejected += 1;
+                }
+            }
+        }
+        assert!(
+            rejected > 0,
+            "cold 3.7K burst past 5s budget must still be shed"
+        );
+        drop(cold_guards);
+    }
+
+    #[test]
+    fn prefix_aware_accounts_for_tier_restore_latency_hint() {
+        let cfg = SloConfig {
+            mode: SloMode::Enforce,
+            ttft_slo_ms: Some(1_000.0),
+            tpot_slo_ms: None,
+            prefill_chunk_cap: None,
+            adaptive_chunk: false,
+            itl_target_ms: None,
+        };
+        let tracker = SloTracker::new(cfg);
+        tracker.set_max_seqs(4);
+        tracker.record_prefill_sample(2_000, Duration::from_millis(200)); // 10,000 tok/s
+
+        let key: Arc<[u32]> = Arc::from((1u32..=2_000).collect::<Vec<_>>());
+        tracker.sync_prefix_catalog(
+            vec![PrefixCatalogEntry {
+                key: Arc::clone(&key),
+                pinned: true,
+                restore_ms_hint: Some(950.0),
+            }],
+            4,
+        );
+        let mut prompt = key.to_vec();
+        prompt.extend(50_000u32..50_500); // 500 fresh tokens (~50 ms)
+
+        let t0 = Instant::now();
+        let g0 = tracker
+            .try_admit_for_prompt_at(Some(&prompt), prompt.len(), Some(64), t0)
+            .expect("idle admits");
+        let err = tracker
+            .try_admit_for_prompt_at(Some(&prompt), prompt.len(), Some(64), t0)
+            .err()
+            .expect("slow tier restore hint must count toward TTFT budget");
+        assert_eq!(err.kind, SloRejectKind::IngressTtft);
+        assert!(err.est_ms > 1_900.0, "expected >=1900ms, got {}", err.est_ms);
+        drop(g0);
+    }
+
+    #[test]
+    fn prefix_eviction_contention_reconciliation_and_cancellation_stay_sound() {
+        let cfg = SloConfig {
+            mode: SloMode::Enforce,
+            ttft_slo_ms: Some(1_000.0),
+            tpot_slo_ms: None,
+            prefill_chunk_cap: None,
+            adaptive_chunk: false,
+            itl_target_ms: None,
+        };
+        let tracker = SloTracker::new(cfg);
+        tracker.set_max_seqs(4);
+        tracker.record_prefill_sample(2_000, Duration::from_millis(400)); // 5,000 tok/s
+
+        let root_key: Arc<[u32]> = Arc::from((10u32..1_010).collect::<Vec<_>>());
+        let lru_key: Arc<[u32]> = Arc::from((10u32..2_010).collect::<Vec<_>>());
+        tracker.sync_prefix_catalog(
+            vec![
+                PrefixCatalogEntry {
+                    key: Arc::clone(&root_key),
+                    pinned: true,
+                    restore_ms_hint: Some(15.0),
+                },
+                PrefixCatalogEntry {
+                    key: Arc::clone(&lru_key),
+                    pinned: false,
+                    restore_ms_hint: Some(20.0),
+                },
+            ],
+            2,
+        );
+        let mut prompt = lru_key.to_vec();
+        prompt.extend(70_000u32..70_500); // 2,500 tokens
+
+        // Immediate slot open (`allow_lru = true`): longer LRU entry is eligible.
+        let h_low = tracker.prefix_hint_for(&prompt, true);
+        assert_eq!(h_low.reused_tokens, 2_000);
+        assert!(!h_low.pinned);
+
+        // Queue contention (`allow_lru = false`): unpinned LRU entry is conservatively
+        // skipped; falls back cleanly to pinned Root entry (1,000 tokens).
+        let h_high = tracker.prefix_hint_for(&prompt, false);
+        assert_eq!(h_high.reused_tokens, 1_000);
+        assert!(h_high.pinned);
+
+        let t0 = Instant::now();
+        let mut g = tracker
+            .try_admit_for_prompt_at(Some(&prompt), prompt.len(), Some(64), t0)
+            .expect("warm admit");
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 500);
+
+        // Evict catalog completely (e.g., memory pressure / host refusal).
+        tracker.sync_prefix_catalog(Vec::new(), 2);
+        assert_eq!(tracker.prefix_hint_for(&prompt, true).reused_tokens, 0);
+
+        // Queue-head check after 600ms elapsed now sees full cold 2,500 tok (+500ms = 1,100ms > 1,000ms).
+        let q = tracker.check_queue_deadline_for_prompt_at(
+            t0,
+            Some(&prompt),
+            prompt.len(),
+            g.job_id(),
+            true,
+            t0 + Duration::from_millis(600),
+        );
+        assert!(
+            matches!(&q, Some(r) if r.kind == SloRejectKind::QueueDeadline),
+            "evicted prefix must revert queue-head check to cold cost: {q:?}"
+        );
+
+        // Partial-prefix match reconciliation: predicted 2,000, restored 1,000 ->
+        // remaining prefill becomes exact 1,500 and predicted_hit -> actual_miss increments once.
+        g.reconcile_after_restore(prompt.len(), 1_000);
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 1_500);
+        assert_eq!(tracker.prefix_calibration_report().predicted_hit_actual_miss, 1);
+
+        // Repeated reconciliation (e.g. eviction restart after full miss) maintains exact
+        // invariant remaining_prefill = prompt_len - actual_reused with no double-counting.
+        g.reconcile_after_restore(prompt.len(), 0);
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 2_500);
+        g.reconcile_after_restore(prompt.len(), 0);
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 2_500);
+        assert_eq!(tracker.prefix_calibration_report().predicted_hit_actual_miss, 1);
+
+        // Cancellation / restore failure (Drop) clears everything back to 0 cleanly.
+        drop(g);
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 0);
+        assert_eq!(tracker.snapshot_at(t0).in_flight_jobs, 0);
+    }
+
+    #[test]
+    fn prefix_calibration_separates_pinned_lru_and_cold_and_enforces_conservative_lru_gate() {
+        let cfg = SloConfig {
+            mode: SloMode::Enforce,
+            ttft_slo_ms: Some(5_000.0),
+            tpot_slo_ms: None,
+            prefill_chunk_cap: None,
+            adaptive_chunk: false,
+            itl_target_ms: None,
+        };
+        let tracker = SloTracker::new(cfg);
+        tracker.set_max_seqs(2);
+        tracker.record_prefill_sample(2_000, Duration::from_millis(200)); // 10,000 tok/s
+        tracker.record_decode_window(2, Duration::from_millis(20));
+
+        let root_key: Arc<[u32]> = Arc::from((1u32..=1_000).collect::<Vec<_>>());
+        let lru_key: Arc<[u32]> = Arc::from((1u32..=2_000).collect::<Vec<_>>());
+        tracker.sync_prefix_catalog(
+            vec![
+                PrefixCatalogEntry {
+                    key: Arc::clone(&root_key),
+                    pinned: true,
+                    restore_ms_hint: Some(15.0),
+                },
+                PrefixCatalogEntry {
+                    key: Arc::clone(&lru_key),
+                    pinned: false,
+                    restore_ms_hint: Some(25.0),
+                },
+            ],
+            4,
+        );
+
+        let mut lru_prompt = lru_key.to_vec();
+        lru_prompt.extend(50_000u32..50_500); // 2,500 tokens
+        let cold_prompt: Vec<u32> = (90_000u32..90_500).collect(); // 500 tokens
+
+        let t0 = Instant::now();
+        // Slot 0 open (entries=0 < max_seqs=2): matches unpinned LRU (2,000 reused -> 500 fresh).
+        let mut g_lru = tracker
+            .try_admit_for_prompt_at(Some(&lru_prompt), lru_prompt.len(), Some(32), t0)
+            .expect("slot 0 lru admit");
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 500);
+
+        // Slot 1 open (entries=1 < max_seqs=2): cold prompt (no prefix match -> 500 fresh).
+        let mut g_cold = tracker
+            .try_admit_for_prompt_at(Some(&cold_prompt), cold_prompt.len(), Some(32), t0)
+            .expect("slot 1 cold admit");
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 1_000);
+
+        // Queue slot (entries=2 >= max_seqs=2): conservative LRU gate falls back to pinned Root
+        // (1,000 reused -> 1,500 fresh) instead of gambling on unpinned LRU survival.
+        let mut g_pinned = tracker
+            .try_admit_for_prompt_at(Some(&lru_prompt), lru_prompt.len(), Some(32), t0)
+            .expect("queued pinned fallback admit");
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 2_500);
+
+        // Mark decoding once each (plus a duplicate call to verify idempotent calibration).
+        g_lru.reconcile_after_restore(lru_prompt.len(), 2_000);
+        g_lru.mark_decoding_at(t0 + Duration::from_millis(80));
+        g_lru.mark_decoding_at(t0 + Duration::from_millis(900));
+
+        g_cold.reconcile_after_restore(cold_prompt.len(), 0);
+        g_cold.mark_decoding_at(t0 + Duration::from_millis(120));
+
+        g_pinned.reconcile_after_restore(lru_prompt.len(), 1_000);
+        g_pinned.mark_decoding_at(t0 + Duration::from_millis(260));
+
+        let rep = tracker.prefix_calibration_report();
+        assert_eq!(rep.predicted_hit_actual_miss, 0);
+        assert_eq!(rep.lru_hit.count, 1);
+        assert_eq!(rep.cold_miss.count, 1);
+        assert_eq!(rep.pinned_hit.count, 1);
+        assert!((rep.lru_hit.mean_actual_ms() - 80.0).abs() < 1e-6);
+        assert!((rep.cold_miss.mean_actual_ms() - 120.0).abs() < 1e-6);
+        assert!((rep.pinned_hit.mean_actual_ms() - 260.0).abs() < 1e-6);
+        assert!(rep.lru_hit.mean_predicted_ms() > 0.0);
+        assert!(rep.pinned_hit.mean_predicted_ms() > rep.lru_hit.mean_predicted_ms());
+
+        let line = tracker
+            .prefix_calibration_line()
+            .expect("calibration summary line present");
+        assert!(line.contains("predicted_hit_actual_miss=0"));
+        assert!(line.contains("pinned_hit=(n=1"));
+        assert!(line.contains("lru_hit=(n=1"));
+        assert!(line.contains("cold_miss=(n=1"));
+
+        drop(g_lru);
+        drop(g_cold);
+        drop(g_pinned);
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 0);
+        assert_eq!(tracker.snapshot_at(t0).in_flight_jobs, 0);
+    }
+
+    #[test]
+    fn slot_wait_accounts_for_shared_gpu_active_prefill_contention() {
+        let cfg = SloConfig {
+            mode: SloMode::Enforce,
+            ttft_slo_ms: Some(5_000.0),
+            tpot_slo_ms: None,
+            prefill_chunk_cap: Some(512),
+            adaptive_chunk: false,
+            itl_target_ms: None,
+        };
+        let tracker = SloTracker::new(cfg);
+        tracker.set_max_seqs(2);
+        tracker.record_prefill_sample(2_000, Duration::from_millis(400)); // 5,000 tok/s
+        tracker.record_decode_window(2, Duration::from_millis(20)); // 20 ms/step
+
+        let t0 = Instant::now();
+        // Slot 0 finishes its short prefill and begins decoding 96 tokens (~1,920 ms decode).
+        let mut s0 = tracker
+            .try_admit_at(256, Some(96), t0)
+            .expect("slot 0 admits");
+        s0.mark_decoding_at(t0);
+        // Slot 1 still holds 12,000 tokens of pending prefill (~2,400 ms across 24 chunks).
+        // Slot 0 cannot finish decoding until Slot 1's interleaved prefill completes on the
+        // same GPU worker, so predicted queue wait must be ~4,320 ms (not 1,920 ms).
+        let s1 = tracker
+            .try_admit_at(12_000, Some(96), t0)
+            .expect("slot 1 admits");
+        let wait_ms = tracker.snapshot_at(t0).predicted_queue_wait_ms;
+        assert!(
+            wait_ms >= 4_100,
+            "slot wait must reflect shared-GPU active prefill contention (~4320ms), got {wait_ms}ms"
+        );
+        // A 3rd arrival with 4,000 fresh tokens (~800ms) sees 4,320 + 800 > 5,000 ms -> shed at ingress.
+        let err = tracker
+            .try_admit_at(4_000, Some(96), t0)
+            .err()
+            .expect("overflow past 5s budget under active prefill contention must shed at ingress");
+        assert_eq!(err.kind, SloRejectKind::IngressTtft);
+        drop((s0, s1));
+        assert_eq!(tracker.snapshot_at(t0).in_flight_jobs, 0);
+    }
+
+    #[test]
+    fn mixed_tick_recovers_async_prefill_rate_without_poisoning_decode_tpot() {
+        let cfg = SloConfig {
+            mode: SloMode::Enforce,
+            ttft_slo_ms: Some(5_000.0),
+            tpot_slo_ms: Some(60.0),
+            prefill_chunk_cap: None,
+            adaptive_chunk: false,
+            itl_target_ms: None,
+        };
+        let tracker = SloTracker::new(cfg);
+        tracker.set_max_seqs(8);
+        // Pure decode baseline at rows=1: 12 ms/step.
+        tracker.record_decode_window(1, Duration::from_millis(12));
+
+        let t0 = Instant::now();
+        let mut s0 = tracker
+            .try_admit_at(256, Some(96), t0)
+            .expect("slot 0 admits");
+        s0.mark_decoding_at(t0);
+
+        // Simulate async CUDA prefill (1024 tokens enqueued in 15ms host time, GPU finishes
+        // 190ms later inside decode_window -> decode_elapsed = 211ms including ~21ms decode).
+        for _ in 0..4 {
+            tracker.record_mixed_tick(
+                1_024,
+                Duration::from_millis(15),
+                3,
+                Duration::from_millis(211),
+            );
+        }
+        let snap = tracker.snapshot_at(t0);
+        // Prefill rate must reflect true ~5,000 tok/s (not 68,000 tok/s host enqueue).
+        assert!(
+            (4_000..=6_500).contains(&snap.est_prefill_tok_per_s),
+            "expected ~5000 tok/s from mixed tick, got {}",
+            snap.est_prefill_tok_per_s
+        );
+        // Decode TPOT estimate must remain unpoisoned (well under 60ms budget).
+        let mut extra = Vec::new();
+        for _ in 0..5 {
+            extra.push(
+                tracker
+                    .try_admit_at(256, Some(96), t0)
+                    .expect("unpoisoned TPOT must admit up to 6 slots cleanly"),
+            );
+        }
+        drop(extra);
+        drop(s0);
+    }
+
+    #[test]
+    fn mixed_tick_guards_uncalibrated_negative_implausible_and_cancelled_prefill() {
+        let cfg = SloConfig {
+            mode: SloMode::Enforce,
+            ttft_slo_ms: Some(5_000.0),
+            tpot_slo_ms: Some(60.0),
+            prefill_chunk_cap: None,
+            adaptive_chunk: false,
+            itl_target_ms: None,
+        };
+        let tracker = SloTracker::new(cfg);
+        tracker.set_max_seqs(4);
+        let t0 = Instant::now();
+
+        // 1. No pure-decode baseline yet -> mixed tick must preserve conservative warmup rate.
+        tracker.record_mixed_tick(
+            1_024,
+            Duration::from_millis(10),
+            2,
+            Duration::from_millis(50),
+        );
+        assert_eq!(
+            tracker.snapshot_at(t0).est_prefill_tok_per_s,
+            WARMUP_PREFILL_TOK_PER_S as u64
+        );
+
+        // Establish pure-decode baseline (20 ms at rows=2).
+        tracker.record_decode_window(2, Duration::from_millis(20));
+
+        // 2. Negative / sub-1ms inferred prefill duration (total_ms <= est_dec_ms) must be ignored.
+        tracker.record_mixed_tick(
+            1_024,
+            Duration::from_millis(5),
+            2,
+            Duration::from_millis(15),
+        );
+        assert_eq!(
+            tracker.snapshot_at(t0).est_prefill_tok_per_s,
+            WARMUP_PREFILL_TOK_PER_S as u64
+        );
+
+        // 3. Implausibly fast inferred rate (e.g. 500K tok/s) is clamped to MAX_MIXED_PREFILL_TOK_PER_S.
+        tracker.record_mixed_tick(
+            2_000,
+            Duration::from_millis(2),
+            2,
+            Duration::from_millis(20),
+        );
+        assert!(
+            tracker.snapshot_at(t0).est_prefill_tok_per_s <= MAX_MIXED_PREFILL_TOK_PER_S as u64
+        );
+
+        // 4. Cancellation after partial async prefill leaves zero leaked reservations.
+        let mut g = tracker
+            .try_admit_at(2_000, Some(64), t0)
+            .expect("admit partial prefill");
+        g.consume_prefill(512);
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 1_488);
+        drop(g);
+        assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 0);
+        assert_eq!(tracker.snapshot_at(t0).in_flight_jobs, 0);
     }
 }

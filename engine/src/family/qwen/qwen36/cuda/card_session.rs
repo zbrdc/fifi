@@ -944,6 +944,15 @@ impl ExecutorOps for CardSession {
             .then(|| stored_prefix_report(&self.prefix, self.prefix_lookup))
     }
 
+    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        let limits = self.prefix.limits();
+        if limits.entries == 0 && limits.roots == 0 {
+            return Vec::new();
+        }
+        let path = (self.prefix_path, self.identity.clone());
+        self.prefix.catalog_for_path(&path, |_| None)
+    }
+
     /// Snapshots every card's state (its sliced KV planes plus its DeltaNet
     /// slots) into the host store under the shared session rules. An entry
     /// is one `ExportedState` per card, so restoring hands each card back
@@ -1117,6 +1126,13 @@ impl ExecutorOps for Q36CudaStep {
         match self {
             Self::Single(step) => step.prefix_report(),
             Self::Cards(session) => session.prefix_report(),
+        }
+    }
+
+    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        match self {
+            Self::Single(step) => step.prefix_catalog(),
+            Self::Cards(session) => session.prefix_catalog(),
         }
     }
 

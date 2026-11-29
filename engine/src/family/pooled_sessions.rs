@@ -747,6 +747,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::prefix_report(&self.step)
     }
 
+    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        ExecutorOps::prefix_catalog(&self.step)
+    }
+
     fn restore_prefix(&mut self, st: &mut PooledSession<E::Part>, prompt: &[u32]) -> Result<usize> {
         self.activate(&st.slot)?;
         ExecutorOps::restore_prefix(&mut self.step, &mut st.core, prompt)

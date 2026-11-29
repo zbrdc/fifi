@@ -426,10 +426,15 @@ impl EngineHandle {
         // Reserve the queue ticket before `try_admit` so `queued > 0` is visible
         // to any concurrent `configure_slo` call before an SLO entry is created.
         let ticket = QueueTicket::reserve(&self.shared);
+        let prompt_for_prefix = job.prefix_boundary.map(|_| job.prompt.as_slice());
         let reserve = self
             .shared
             .slo
-            .try_admit(job.prompt.len(), job.generation.remaining_tokens())
+            .try_admit_for_prompt(
+                prompt_for_prefix,
+                job.prompt.len(),
+                job.generation.remaining_tokens(),
+            )
             .map_err(|reject| {
                 self.shared.admission.record_rejected();
                 SubmitError::SloOverloaded(reject)
@@ -803,6 +808,7 @@ fn work<E, F>(
     }
     let max_seqs = executor.max_seqs();
     shared.slo.set_max_seqs(max_seqs);
+    sync_prefix_catalog(shared, &executor);
     if max_seqs > 1 {
         batch_worker::work(
             &mut executor,
@@ -818,6 +824,7 @@ fn work<E, F>(
     loop {
         if shared.slo.has_pending_config() {
             let _ = shared.slo.apply_pending_config(&[]);
+            sync_prefix_catalog(shared, &executor);
         }
         // An executor with background work (a disk write-behind) wakes between jobs to advance
         // it; one without blocks on the queue as before.
@@ -848,6 +855,7 @@ fn work<E, F>(
         }
         if shared.slo.has_pending_config() {
             let _ = shared.slo.apply_pending_config(&[]);
+            sync_prefix_catalog(shared, &executor);
         }
         if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
             drop(ticket);
@@ -859,8 +867,10 @@ fn work<E, F>(
             job.prompt.len(),
             job.generation.remaining_tokens(),
         );
-        if let Some(reject) = shared.slo.check_queue_deadline(
+        let prompt_for_prefix = job.prefix_boundary.map(|_| job.prompt.as_slice());
+        if let Some(reject) = shared.slo.check_queue_deadline_for_prompt(
             job.arrived_at,
+            prompt_for_prefix,
             job.prompt.len(),
             reserve.job_id(),
             true,
@@ -913,6 +923,9 @@ fn work<E, F>(
         *lock(&shared.running) = None;
         shared.set_state(next);
         *current = None;
+    }
+    if let Some(line) = shared.slo.prefix_calibration_line() {
+        eprintln!("{line}");
     }
     finish_background(&mut executor, shared);
     if shared.state() != EngineState::NativeFailed {
@@ -1177,7 +1190,7 @@ fn run_job<E: ExecutorOps>(
     // `None` is the report of an executor without an expert bank, and the delta stays `None`).
     let bank_before = executor.prefill_bank_report();
     let mut pieces = PrefillPieces::default();
-    let prefill_start = std::time::Instant::now();
+    let mut prefill_elapsed = Duration::ZERO;
     let prefill = match start(
         executor,
         session,
@@ -1186,6 +1199,9 @@ fn run_job<E: ExecutorOps>(
         &generation,
         &mut pieces,
         false,
+        shared,
+        reserve,
+        &mut prefill_elapsed,
     ) {
         Ok(reused) => reused,
         Err(EngError::MemoryPlan(message)) => {
@@ -1254,6 +1270,9 @@ fn run_job<E: ExecutorOps>(
                 &generation,
                 &mut pieces,
                 true,
+                shared,
+                reserve,
+                &mut prefill_elapsed,
             );
             while let Err(EngError::MemoryPlan(_)) = retried {
                 if !evict_for_retry(executor, Some(session), plan.tokens, &generation.cancel) {
@@ -1263,6 +1282,7 @@ fn run_job<E: ExecutorOps>(
                     }
                     break;
                 }
+                sync_prefix_catalog(shared, executor);
                 retried = start(
                     executor,
                     session,
@@ -1271,6 +1291,9 @@ fn run_job<E: ExecutorOps>(
                     &generation,
                     &mut pieces,
                     true,
+                    shared,
+                    reserve,
+                    &mut prefill_elapsed,
                 );
             }
             match retried {
@@ -1301,7 +1324,7 @@ fn run_job<E: ExecutorOps>(
     let fresh_prefill = plan.tokens.len().saturating_sub(reused);
     shared
         .slo
-        .record_prefill_sample(fresh_prefill, prefill_start.elapsed());
+        .record_prefill_sample(fresh_prefill, prefill_elapsed);
     reserve.mark_decoding();
     // The report of the job's prefix store, taken after the prefill and before the first decode:
     // the entries and bytes then include this job's save points. `None` is the report of an
@@ -1382,6 +1405,16 @@ fn classified<E: ExecutorOps>(
 /// charges successfully at its own point can still starve the prefill tail that follows it, so
 /// the retry admits the prompt with no snapshots and the next job rebuilds its cache from
 /// scratch.
+/// Publishes the executor's current live prefix catalog to `shared.slo` when SLO tracking is on.
+fn sync_prefix_catalog<E: ExecutorOps>(shared: &Shared, executor: &E) {
+    if shared.slo.is_tracking_enabled() {
+        shared
+            .slo
+            .sync_prefix_catalog(executor.prefix_catalog(), executor.prefix_limits().entries);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start<E: ExecutorOps>(
     executor: &mut E,
     session: &mut E::Session,
@@ -1390,6 +1423,9 @@ fn start<E: ExecutorOps>(
     generation: &GenerationState,
     pieces: &mut PrefillPieces,
     retrying: bool,
+    shared: &Shared,
+    reserve: &mut crate::sched::slo::PrefillReserve,
+    prefill_elapsed: &mut Duration,
 ) -> Result<ControlFlow<(), usize>, EngError> {
     // A restart re-feeds from the cursor, so the log keeps only the run that served the
     // prompt, never the aborted attempt's pieces.
@@ -1402,15 +1438,24 @@ fn start<E: ExecutorOps>(
     )?;
     let prefill_chunk = request_prefill_chunk(executor, session, prefill_chunk);
     let cancel = &generation.cancel;
+    let restore_started = std::time::Instant::now();
     let restored = match plan.boundary {
         Some(tip) => executor.restore_prefix_under(session, plan.tokens, tip)?,
         None => 0,
     };
+    if restored > 0 {
+        shared
+            .slo
+            .record_prefix_restore_sample(restored, restore_started.elapsed());
+    }
+    sync_prefix_catalog(shared, executor);
     if restored >= plan.tokens.len() {
         return Err(EngError::BadRequest(
             "restored prefix covers the whole prompt".to_string(),
         ));
     }
+    reserve.reconcile_after_restore(plan.tokens.len(), restored);
+    *prefill_elapsed = Duration::ZERO;
     executor.boundary(session);
     let mut next = restored;
     let points = if retrying {
@@ -1426,7 +1471,8 @@ fn start<E: ExecutorOps>(
     };
     for (point, kind) in points {
         let head = span(plan.tokens, next, point)?;
-        if let ControlFlow::Break(()) = prefill_chunks(
+        let chunk_t0 = std::time::Instant::now();
+        let flow = prefill_chunks(
             executor,
             session,
             head,
@@ -1434,7 +1480,9 @@ fn start<E: ExecutorOps>(
             cancel,
             pieces,
             false,
-        )? {
+        )?;
+        *prefill_elapsed += chunk_t0.elapsed();
+        if let ControlFlow::Break(()) = flow {
             return Ok(ControlFlow::Break(()));
         }
         if cancel.load(Ordering::SeqCst) {
@@ -1443,9 +1491,11 @@ fn start<E: ExecutorOps>(
         // The head fed through `point`; the save that follows it cannot change what was fed.
         next = point;
         executor.save_prefix(session, span(plan.tokens, 0, point)?, kind)?;
+        sync_prefix_catalog(shared, executor);
     }
     let tail = span(plan.tokens, next, plan.tokens.len())?;
-    Ok(prefill_chunks(
+    let tail_t0 = std::time::Instant::now();
+    let tail_flow = prefill_chunks(
         executor,
         session,
         tail,
@@ -1453,8 +1503,9 @@ fn start<E: ExecutorOps>(
         cancel,
         pieces,
         generation.remaining_tokens() != Some(0),
-    )?
-    .map_continue(|()| restored))
+    )?;
+    *prefill_elapsed += tail_t0.elapsed();
+    Ok(tail_flow.map_continue(|()| restored))
 }
 
 fn request_prefill_chunk<E: ExecutorOps>(
@@ -2658,6 +2709,9 @@ mod tests {
             };
             let mut pieces = crate::sched::job::PrefillPieces::default();
             let generation = generation().with_max_tokens(max_tokens);
+            let shared = super::Shared::new();
+            let mut reserve = crate::sched::slo::PrefillReserve::disabled();
+            let mut prefill_elapsed = std::time::Duration::ZERO;
             assert!(
                 super::start(
                     &mut spy,
@@ -2667,6 +2721,9 @@ mod tests {
                     &generation,
                     &mut pieces,
                     false,
+                    &shared,
+                    &mut reserve,
+                    &mut prefill_elapsed,
                 )
                 .unwrap()
                 .is_continue()

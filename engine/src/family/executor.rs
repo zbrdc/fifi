@@ -282,6 +282,11 @@ pub(crate) trait ExecutorOps {
     fn prefix_report(&self) -> Option<PrefixReport> {
         None
     }
+    /// Live cached prefix entries currently resident in this executor's prefix store, with
+    /// optional tier-specific restoration latency hints (ms), for prefix-aware SLO admission.
+    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        Vec::new()
+    }
     /// The expert-bank admit-path counters of this executor, which the worker snapshots
     /// before and after the prefill and logs as a per-request delta in `JobUsage`: admit
     /// passes and misses, the miss and rows-per-expert route histograms, and the upload
@@ -643,6 +648,14 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         }
         Ok(restored)
     }
+
+    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        let Some(reuse) = self.reuse.as_ref() else {
+            return Vec::new();
+        };
+        let path = (self.step.kept_generation(), reuse.piece);
+        reuse.store.catalog_for_path(&path, |_| None)
+    }
 }
 
 /// Runs one [`WindowModel`] through [`Speculator`], publishing the exact token stream a one-row
@@ -864,6 +877,13 @@ where
         match self {
             Self::Plain(a) => a.restore_prefix_under(st, prompt, tip),
             Self::Spec(b) => b.restore_prefix_under(st, prompt, tip),
+        }
+    }
+
+    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        match self {
+            Self::Plain(a) => a.prefix_catalog(),
+            Self::Spec(b) => b.prefix_catalog(),
         }
     }
 }

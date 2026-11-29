@@ -1181,6 +1181,25 @@ impl<S, P> PrefixStore<S, P> {
 }
 
 impl<S, P: PartialEq> PrefixStore<S, P> {
+    /// Live catalog of entries matching `path`, with optional per-entry restoration latency
+    /// hints (ms), for prefix-aware SLO admission.
+    pub(crate) fn catalog_for_path(
+        &self,
+        path: &P,
+        mut restore_ms: impl FnMut(&S) -> Option<f64>,
+    ) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        self.roots
+            .iter()
+            .chain(&self.lru)
+            .filter(|stored| &stored.saved.path == path)
+            .map(|stored| crate::sched::slo::PrefixCatalogEntry {
+                key: std::sync::Arc::from(stored.saved.key.as_slice()),
+                pinned: stored.kind == SaveKind::Root,
+                restore_ms_hint: restore_ms(&stored.saved.state),
+            })
+            .collect()
+    }
+
     /// Transfers a replaceable Tip only after the executor proves exclusive live ownership.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn take_tip_if(

@@ -284,6 +284,15 @@ impl ExecutorOps for QwenResidentStep<'_> {
         ))
     }
 
+    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        let limits = self.prefix_limits();
+        if limits.entries == 0 && limits.roots == 0 {
+            return Vec::new();
+        }
+        let path = self.prefill_path();
+        self.prefix.catalog_for_path(&path, |_| None)
+    }
+
     /// Copies the saved entry into the reset state when the session rules accept the prompt.
     fn restore_prefix(&mut self, st: &mut DecodeSession, prompt: &[u32]) -> Result<usize> {
         self.complete_prefix_save()?;

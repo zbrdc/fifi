@@ -12,6 +12,7 @@
 use super::{
     ActiveJob, EngineState, Message, PromptPlan, QueueTicket, Shared, cancel_unstarted, classified,
     drain, engine_error, evict_for_retry, lock, prompt_tokens, reject, save_points, span,
+    sync_prefix_catalog,
 };
 use crate::EngError;
 use crate::family::executor::ExecutorOps;
@@ -364,6 +365,7 @@ fn setup_slot<E: ExecutorOps>(
     executor: &mut E,
     slot: &mut Slot<E::Session>,
     prefill_chunk: usize,
+    shared: &Shared,
 ) -> Result<(), EngError> {
     executor.reset_for_request(
         &mut slot.session,
@@ -371,10 +373,17 @@ fn setup_slot<E: ExecutorOps>(
         slot.job.generation.remaining_tokens(),
         slot.job.prefix_boundary.is_some(),
     )?;
+    let restore_started = Instant::now();
     let restored = match slot.job.prefix_boundary {
         Some(tip) => executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, tip)?,
         None => 0,
     };
+    if restored > 0 {
+        shared
+            .slo
+            .record_prefix_restore_sample(restored, restore_started.elapsed());
+    }
+    sync_prefix_catalog(shared, executor);
     if restored >= slot.job.prompt.len() {
         return Err(EngError::BadRequest(
             "restored prefix covers the whole prompt".to_string(),
@@ -421,6 +430,7 @@ fn build_slot<E: ExecutorOps>(
     pool: &mut Pool<'_, E::Session>,
     job: Job,
     prefill_chunk: usize,
+    shared: &Shared,
 ) -> Result<Slot<E::Session>, (EngError, Box<Job>)> {
     if let Err(error) = executor.check_prompt(job.prompt.len()) {
         return Err((error, Box::new(job)));
@@ -457,7 +467,7 @@ fn build_slot<E: ExecutorOps>(
         exhausted_restart: false,
         reserve: crate::sched::slo::PrefillReserve::disabled(),
     };
-    match setup_slot(executor, &mut slot, prefill_chunk) {
+    match setup_slot(executor, &mut slot, prefill_chunk, shared) {
         Ok(()) => Ok(slot),
         Err(error) => {
             // A session whose reset or restore failed is not trusted again: it is dropped, and
@@ -473,8 +483,9 @@ fn admit<E: ExecutorOps>(
     pool: &mut Pool<'_, E::Session>,
     mut job: Job,
     prefill_chunk: usize,
+    shared: &Shared,
 ) -> Result<Slot<E::Session>, (EngError, Box<Job>)> {
-    match build_slot(executor, pool, job, prefill_chunk) {
+    match build_slot(executor, pool, job, prefill_chunk, shared) {
         Ok(slot) => Ok(slot),
         Err((EngError::MemoryPlan(message), job_back))
             if !executor.eviction_frees_session_memory() =>
@@ -508,8 +519,9 @@ fn admit<E: ExecutorOps>(
             ) {
                 return Err((EngError::MemoryPlan(message), job_back));
             }
+            sync_prefix_catalog(shared, executor);
             job = *job_back;
-            let mut retried = build_slot(executor, pool, job, prefill_chunk);
+            let mut retried = build_slot(executor, pool, job, prefill_chunk, shared);
             loop {
                 match retried {
                     Ok(slot) => {
@@ -527,7 +539,8 @@ fn admit<E: ExecutorOps>(
                         if !evict_for_retry(executor, None, &back.prompt, &back.generation.cancel) {
                             return Err((EngError::MemoryPlan(message), back));
                         }
-                        retried = build_slot(executor, pool, *back, prefill_chunk);
+                        sync_prefix_catalog(shared, executor);
+                        retried = build_slot(executor, pool, *back, prefill_chunk, shared);
                     }
                     Err(failed) => return Err(failed),
                 }
@@ -576,6 +589,7 @@ fn prefill<E: ExecutorOps>(
     executor: &mut E,
     slot: &mut Slot<E::Session>,
     prefill_chunk: usize,
+    shared: &Shared,
 ) -> Result<(), EngError> {
     let rows = piece_rows(executor, slot, prefill_chunk)?;
     let end = slot.cursor + rows;
@@ -603,6 +617,7 @@ fn prefill<E: ExecutorOps>(
     }
     if let Some((_, kind)) = slot.points.pop_front_if(|point| point.0 == end) {
         executor.save_prefix(&slot.session, span(&slot.job.prompt, 0, end)?, kind)?;
+        sync_prefix_catalog(shared, executor);
     }
     refresh_report(executor, slot);
     if slot.cursor == slot.job.prompt.len() {
@@ -618,10 +633,11 @@ fn prefill_pieces<E: ExecutorOps>(
     slot: &mut Slot<E::Session>,
     prefill_chunk: usize,
     pieces: usize,
+    shared: &Shared,
 ) -> Result<(), EngError> {
     for _ in 0..pieces {
         let before = slot.cursor;
-        prefill(executor, slot, prefill_chunk)?;
+        prefill(executor, slot, prefill_chunk, shared)?;
         if slot.cursor == before
             || slot.cursor == slot.job.prompt.len()
             || slot.job.generation.cancel.load(Ordering::SeqCst)
@@ -704,6 +720,8 @@ fn work_loop<E: ExecutorOps>(
     // The cold slot that is dealt the first piece of the tick; it moves on every tick that has a
     // cold slot, so slots take turns when the budget buys fewer pieces than there are slots.
     let mut turn = 0usize;
+    let mut async_prefill_tokens = 0usize;
+    let mut async_prefill_wall = Duration::ZERO;
     // `iteration_rows` is the engine's per-tick row budget (the rows the engine was spawned
     // with). A tick feeds at most one planned piece of prompt rows beside the decode rows, so
     // the budget is never below the piece: a smaller one only slows every cold prompt, while a
@@ -761,6 +779,7 @@ fn work_loop<E: ExecutorOps>(
                     held.reserve = r;
                 }
             }
+            sync_prefix_catalog(shared, executor);
         }
         // Bound queue polling as well as live sessions. A stream of cancelled submissions
         // must not starve the jobs already decoding.
@@ -821,6 +840,9 @@ fn work_loop<E: ExecutorOps>(
                     };
                     let Some(message) = message else {
                         if slots.is_empty() {
+                            if let Some(line) = shared.slo.prefix_calibration_line() {
+                                eprintln!("{line}");
+                            }
                             shared.set_state(EngineState::Stopped);
                             return;
                         }
@@ -853,8 +875,10 @@ fn work_loop<E: ExecutorOps>(
                 job.prompt.len(),
                 job.generation.remaining_tokens(),
             );
-            if let Some(reject) = shared.slo.check_queue_deadline(
+            let prompt_for_prefix = job.prefix_boundary.map(|_| job.prompt.as_slice());
+            if let Some(reject) = shared.slo.check_queue_deadline_for_prompt(
                 job.arrived_at,
+                prompt_for_prefix,
                 job.prompt.len(),
                 reserve.job_id(),
                 fresh,
@@ -883,11 +907,11 @@ fn work_loop<E: ExecutorOps>(
             let events = job.events.clone();
             let cancel = Arc::clone(&job.generation.cancel);
             let prompt_len = prompt_tokens(&job.prompt);
-            match admit(executor, &mut pool, job, prefill_chunk) {
+            match admit(executor, &mut pool, job, prefill_chunk, shared) {
                 Ok(mut slot) => {
                     shared.admission.record_admitted();
                     drop(ticket);
-                    reserve.consume_prefill(slot.cursor);
+                    reserve.reconcile_after_restore(slot.job.prompt.len(), slot.cursor);
                     slot.reserve = reserve;
                     slots.push(slot);
                 }
@@ -935,6 +959,8 @@ fn work_loop<E: ExecutorOps>(
             break;
         }
         if slots.is_empty() {
+            async_prefill_tokens = 0;
+            async_prefill_wall = Duration::ZERO;
             continue;
         }
         let mut tick = TickTimer::new(&shared.ticks);
@@ -1070,14 +1096,16 @@ fn work_loop<E: ExecutorOps>(
                 }
                 let cursor = slots[index].cursor;
                 let called = Instant::now();
-                let result = prefill_pieces(executor, &mut slots[index], active_chunk, pieces);
+                let result =
+                    prefill_pieces(executor, &mut slots[index], active_chunk, pieces, shared);
                 let pf_elapsed = called.elapsed();
                 tick.executor_call(called);
                 if result.is_ok() {
                     let fed = slots[index].cursor.saturating_sub(cursor);
                     TickCounters::add(&shared.ticks.prefill_rows, fed as u64);
                     slots[index].reserve.consume_prefill(fed);
-                    shared.slo.record_prefill_sample(fed, pf_elapsed);
+                    async_prefill_tokens = async_prefill_tokens.saturating_add(fed);
+                    async_prefill_wall += pf_elapsed;
                 }
                 // A denied call can already have fed rows. Charge its grant and retry
                 // on a later tick. Successful short pieces return unused rows immediately.
@@ -1188,7 +1216,11 @@ fn work_loop<E: ExecutorOps>(
                             // restarting again.
                             slots[index].exhausted_restart = true;
                         }
-                        let mut retried = setup_slot(executor, &mut slots[index], prefill_chunk);
+                        if !terminal {
+                            sync_prefix_catalog(shared, executor);
+                        }
+                        let mut retried =
+                            setup_slot(executor, &mut slots[index], prefill_chunk, shared);
                         while let Err(EngError::MemoryPlan(_)) = &retried {
                             let slot = &slots[index];
                             if !evict_for_retry(
@@ -1199,16 +1231,17 @@ fn work_loop<E: ExecutorOps>(
                             ) {
                                 break;
                             }
-                            retried = setup_slot(executor, &mut slots[index], prefill_chunk);
+                            sync_prefix_catalog(shared, executor);
+                            retried =
+                                setup_slot(executor, &mut slots[index], prefill_chunk, shared);
                         }
                         match retried {
                             Ok(()) => {
-                                let rem = slots[index]
-                                    .job
-                                    .prompt
-                                    .len()
-                                    .saturating_sub(slots[index].cursor);
-                                slots[index].reserve.set_remaining_prefill(rem);
+                                let prompt_len = slots[index].job.prompt.len();
+                                let cursor = slots[index].cursor;
+                                slots[index]
+                                    .reserve
+                                    .reconcile_after_restore(prompt_len, cursor);
                             }
                             Err(native @ EngError::Backend { .. }) => {
                                 native_failed(shared, jobs, &native);
@@ -1240,6 +1273,8 @@ fn work_loop<E: ExecutorOps>(
                         }
                         // Restarted cleanly: the next tick runs its first prefill piece, so
                         // the loop's one-piece-per-slot-per-tick rule keeps holding.
+                        async_prefill_tokens = 0;
+                        async_prefill_wall = Duration::ZERO;
                     } else {
                         let slot = slots.remove(index);
                         send_terminal(&slot.job.events, JobEvent::Error(error));
@@ -1288,7 +1323,18 @@ fn work_loop<E: ExecutorOps>(
         let dec_elapsed = called.elapsed();
         tick.executor_call(called);
         if batches.is_ok() {
-            shared.slo.record_decode_window(count, dec_elapsed);
+            if async_prefill_tokens > 0 {
+                shared.slo.record_mixed_tick(
+                    async_prefill_tokens,
+                    async_prefill_wall,
+                    count,
+                    dec_elapsed,
+                );
+                async_prefill_tokens = 0;
+                async_prefill_wall = Duration::ZERO;
+            } else {
+                shared.slo.record_decode_window(count, dec_elapsed);
+            }
         }
         let batches = match batches {
             Ok(batches) if batches.len() == count => batches,
@@ -1305,6 +1351,8 @@ fn work_loop<E: ExecutorOps>(
                     native_failed(shared, jobs, &error);
                     return;
                 }
+                async_prefill_tokens = 0;
+                async_prefill_wall = Duration::ZERO;
                 window_failed(&mut slots, shared, &error);
                 continue;
             }
@@ -1403,6 +1451,9 @@ fn work_loop<E: ExecutorOps>(
     for mut slot in slots {
         cancelled(&mut slot);
         unregister(shared, &slot.job);
+    }
+    if let Some(line) = shared.slo.prefix_calibration_line() {
+        eprintln!("{line}");
     }
     shared.set_state(EngineState::Stopped);
     drain(jobs, cancel_unstarted);

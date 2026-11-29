@@ -566,6 +566,15 @@ impl ExecutorOps for CardHost {
         })
     }
 
+    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        let limits = self.prefix.limits();
+        if limits.entries == 0 && limits.roots == 0 {
+            return Vec::new();
+        }
+        let path = self.stepper.device().step.prefix_path();
+        self.prefix.catalog_for_path(&path, |_| None)
+    }
+
     fn save_prefix(
         &mut self,
         st: &DecodeSession,
