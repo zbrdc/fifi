@@ -1,8 +1,12 @@
-//! Portable FP32 DFlash2 forward pass and [`Drafter`] implementation.
+//! Portable FP32 DFlash2 forward pass, incremental KV cache, and [`Drafter`] implementation.
 //!
 //! Row-major batches; GGUF's first dimension is contiguous. All shapes are driven by
 //! [`Dflash2Config`], so the same implementation serves any target family on CPU, CUDA, or
-//! Mac/Metal through [`TargetConditioning`].
+//! Mac/Metal through [`TargetConditioning`] and [`Dflash2Accelerator`].
+
+use std::collections::VecDeque;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use std::sync::Arc;
 
 use super::{Dflash2Config, Dflash2Drafter, bad};
 use crate::{
@@ -19,6 +23,126 @@ use crate::{
 pub(crate) type Selection = (usize, Vec<(usize, f32)>);
 
 pub(super) type Rows = Vec<Vec<f32>>;
+
+/// Backend seam for accelerating DFlash2 linear projections (e.g. Metal/Mac GEMV or custom host).
+pub(crate) trait Dflash2Accelerator {
+    /// Projects `rows` (`[batch, in_dim]`) through the named GGUF weight matrix (`[in_dim, out_dim]`).
+    fn project(&mut self, name: &str, rows: &Rows) -> Result<Rows, EngError>;
+}
+
+#[derive(Default)]
+struct LayerKv {
+    k: VecDeque<Vec<f32>>,
+    v: VecDeque<Vec<f32>>,
+}
+
+/// Incremental per-layer committed K/V cache across CPU, Metal/Mac, and CUDA.
+///
+/// Target conditioning enters each DFlash2 block exclusively through `fc -> enc.output_norm ->
+/// attn_k/attn_v`, so caching post-norm/post-RoPE `k` and `v` per layer is bit-for-bit identical
+/// to recomputing all committed rows while reducing per-step work from O(context) to O(accepted).
+pub(super) struct CachedDraftKv {
+    layers: Vec<LayerKv>,
+    start: usize,
+    through: usize,
+    head_fingerprint: u64,
+    tail_fingerprint: u64,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    lineage: Option<Arc<()>>,
+}
+
+impl CachedDraftKv {
+    pub(super) fn new(block_count: usize) -> Self {
+        Self {
+            layers: (0..block_count).map(|_| LayerKv::default()).collect(),
+            start: 0,
+            through: 0,
+            head_fingerprint: 0,
+            tail_fingerprint: 0,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            lineage: None,
+        }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        for layer in &mut self.layers {
+            layer.k.clear();
+            layer.v.clear();
+        }
+        self.start = 0;
+        self.through = 0;
+        self.head_fingerprint = 0;
+        self.tail_fingerprint = 0;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.lineage = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_range(&self) -> (usize, usize) {
+        (self.start, self.through)
+    }
+
+    fn is_valid_prefix(&self, ctx: &TargetConditioning<'_>, new_start: usize) -> bool {
+        if self.through == 0 || self.through > ctx.features.len() || self.start > new_start {
+            return false;
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if self
+            .lineage
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, ctx.lineage))
+        {
+            return false;
+        }
+        if new_start >= self.through {
+            return false;
+        }
+        row_fingerprint(&ctx.features[self.start]) == self.head_fingerprint
+            && row_fingerprint(&ctx.features[self.through - 1]) == self.tail_fingerprint
+    }
+
+    fn trim_before(&mut self, new_start: usize) {
+        if new_start > self.start {
+            let drop_n = new_start - self.start;
+            for layer in &mut self.layers {
+                for _ in 0..drop_n {
+                    layer.k.pop_front();
+                    layer.v.pop_front();
+                }
+            }
+            self.start = new_start;
+        }
+    }
+}
+
+fn row_fingerprint(row: &[f32]) -> u64 {
+    // Fast 64-bit FNV-1a over sampled + boundary words to catch rollbacks even without lineage.
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let step = (row.len() / 32).max(1);
+    let mut i = 0;
+    while i < row.len() {
+        h ^= u64::from(row[i].to_bits());
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += step;
+    }
+    if let Some(&last) = row.last() {
+        h ^= u64::from(last.to_bits());
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ (row.len() as u64)
+}
+
+enum LinearEngine<'a> {
+    Host,
+    Accelerator(&'a mut dyn Dflash2Accelerator),
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    Cuda {
+        device: &'a super::cuda::Dflash2Cuda,
+        cuda: &'a crate::kernels::cuda::CudaContext,
+    },
+}
 
 impl Drafter for Dflash2Drafter {
     fn propose(&mut self, _: &[u32], _: usize) -> Result<Proposal, EngError> {
@@ -43,20 +167,48 @@ impl Drafter for Dflash2Drafter {
         }
         let max_ctx = c.sliding_window.saturating_sub(1);
         let start = committed.len().saturating_sub(max_ctx);
-        let taps: Rows = ctx.features[start..].iter().map(|r| r.to_vec()).collect();
-        if taps.iter().any(|r| r.len() != c.tap_width()) {
-            return Err(bad(format!(
-                "target feature width mismatch (expected {})",
-                c.tap_width()
-            )));
+        for row in &ctx.features[start..] {
+            if row.len() != c.tap_width() {
+                return Err(bad(format!(
+                    "target feature width mismatch (expected {})",
+                    c.tap_width()
+                )));
+            }
         }
         let mut noise = vec![ctx.output.embedding(c.mask_token_id)?; c.block_size];
         noise[0] = ctx.output.embedding(anchor)?;
-        let block = Block {
+
+        let engine = {
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            {
+                if let Some(device) = &self.device {
+                    let cuda = ctx
+                        .output
+                        .cuda_context()
+                        .ok_or_else(|| bad("CUDA DFlash2 requires the target CUDA context"))?;
+                    LinearEngine::Cuda { device, cuda }
+                } else if let Some(accel) = self.accelerator.as_deref_mut() {
+                    LinearEngine::Accelerator(accel)
+                } else {
+                    LinearEngine::Host
+                }
+            }
+            #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+            {
+                if let Some(accel) = self.accelerator.as_deref_mut() {
+                    LinearEngine::Accelerator(accel)
+                } else {
+                    LinearEngine::Host
+                }
+            }
+        };
+
+        let mut block = Block {
             weights: &self.weights,
             config: c,
+            engine,
         };
-        let hidden = block.hidden(&taps, &noise, start)?;
+        let hidden = block.hidden_cached(&ctx, &noise, start, &mut self.kv_cache)?;
         let selected = block.select(&hidden, anchor as usize, |r| ctx.output.project(r))?;
         Ok(Proposal {
             tokens: selected
@@ -96,9 +248,19 @@ fn rms_norm(x: &mut [f32], w: &[f32], eps: f32) {
 pub(super) struct Block<'a> {
     pub(super) weights: &'a GgufWeights,
     pub(super) config: &'a Dflash2Config,
+    engine: LinearEngine<'a>,
 }
 
-impl Block<'_> {
+impl<'a> Block<'a> {
+    #[cfg(test)]
+    pub(super) fn host(weights: &'a GgufWeights, config: &'a Dflash2Config) -> Self {
+        Self {
+            weights,
+            config,
+            engine: LinearEngine::Host,
+        }
+    }
+
     fn values(&self, name: &str) -> Result<Vec<f32>, EngError> {
         let (ty, bytes) = self.weights.read_tensor(name)?;
         crate::weights::dequantize(ty, &bytes)
@@ -119,11 +281,21 @@ impl Block<'_> {
         crate::weights::dequantize(ty, &bytes)
     }
 
-    fn linear(&self, x: &Rows, name: &str) -> Result<Rows, EngError> {
-        let w = self.values(name)?;
-        Ok(x.iter()
-            .map(|r| w.chunks_exact(r.len()).map(|row| dot(row, r)).collect())
-            .collect())
+    fn linear(&mut self, x: &Rows, name: &str) -> Result<Rows, EngError> {
+        if x.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &mut self.engine {
+            LinearEngine::Host => {
+                let w = self.values(name)?;
+                Ok(x.iter()
+                    .map(|r| w.chunks_exact(r.len()).map(|row| dot(row, r)).collect())
+                    .collect())
+            }
+            LinearEngine::Accelerator(accel) => accel.project(name, x),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            LinearEngine::Cuda { device, cuda } => device.project(cuda, name, x),
+        }
     }
 
     fn norms(&self, x: &mut Rows, name: &str) -> Result<(), EngError> {
@@ -137,55 +309,70 @@ impl Block<'_> {
         Ok(())
     }
 
-    fn attention(
-        &self,
+    fn attend_with_kv(
+        &mut self,
         layer: usize,
         prefix: &str,
         x: &Rows,
-        ctx: &Rows,
-        start: usize,
+        ctx_k: &VecDeque<Vec<f32>>,
+        ctx_v: &VecDeque<Vec<f32>>,
+        draft_pos_start: usize,
     ) -> Result<Rows, EngError> {
         let c = self.config;
-        let both: Rows = ctx.iter().chain(x).cloned().collect();
         let mut q = self.linear(x, &format!("{prefix}.attn_q.weight"))?;
-        let mut k = self.linear(&both, &format!("{prefix}.attn_k.weight"))?;
-        let v = self.linear(&both, &format!("{prefix}.attn_v.weight"))?;
+        let mut draft_k = self.linear(x, &format!("{prefix}.attn_k.weight"))?;
+        let draft_v = self.linear(x, &format!("{prefix}.attn_v.weight"))?;
         self.norms(&mut q, &format!("{prefix}.attn_q_norm.weight"))?;
-        self.norms(&mut k, &format!("{prefix}.attn_k_norm.weight"))?;
-        rope(&mut q, start + ctx.len(), c.head_dim, c.rope_theta);
-        rope(&mut k, start, c.head_dim, c.rope_theta);
+        self.norms(&mut draft_k, &format!("{prefix}.attn_k_norm.weight"))?;
+        rope(&mut q, draft_pos_start, c.head_dim, c.rope_theta);
+        rope(&mut draft_k, draft_pos_start, c.head_dim, c.rope_theta);
 
+        let ctx_len = ctx_k.len();
+        let total_kv = ctx_len + draft_k.len();
         let hd = c.head_dim;
         let gqa = c.heads_q / c.heads_kv;
         let inv_sqrt_d = (hd as f32).sqrt().recip();
         let sliding = c.sliding_window_pattern[layer];
         let mut out = vec![vec![0.0f32; c.q_width()]; x.len()];
+        let mut scores = vec![0.0f32; total_kv];
+
         for (i, row) in q.iter().enumerate() {
-            let q_pos = ctx.len() + i;
+            let q_pos = ctx_len + i;
             for (h, q_head) in row.chunks_exact(hd).enumerate() {
                 let kv_start = (h / gqa) * hd;
                 let kv_range = kv_start..kv_start + hd;
-                let mut scores: Vec<f32> = k
-                    .iter()
-                    .enumerate()
-                    .map(|(j, k_row)| {
-                        let allowed = (!c.causal || j <= q_pos)
-                            && (!sliding || j.abs_diff(q_pos) < c.sliding_window);
-                        if allowed {
-                            dot(q_head, &k_row[kv_range.clone()]) * inv_sqrt_d
+                let mut max_score = f32::NEG_INFINITY;
+                for (j, score) in scores.iter_mut().enumerate() {
+                    let allowed = (!c.causal || j <= q_pos)
+                        && (!sliding || j.abs_diff(q_pos) < c.sliding_window);
+                    if allowed {
+                        let k_row = if j < ctx_len {
+                            &ctx_k[j]
                         } else {
-                            f32::NEG_INFINITY
+                            &draft_k[j - ctx_len]
+                        };
+                        let s = dot(q_head, &k_row[kv_range.clone()]) * inv_sqrt_d;
+                        *score = s;
+                        if s > max_score {
+                            max_score = s;
                         }
-                    })
-                    .collect();
-                let max_score = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    } else {
+                        *score = f32::NEG_INFINITY;
+                    }
+                }
+                let mut denom = 0.0f32;
                 for s in &mut scores {
                     *s = (*s - max_score).exp();
+                    denom += *s;
                 }
-                let denom = scores.iter().sum::<f32>();
                 let dst_slice = &mut out[i][h * hd..(h + 1) * hd];
-                for (s, v_row) in scores.iter().zip(&v) {
-                    let weight = *s / denom;
+                for (j, &s) in scores.iter().enumerate() {
+                    let weight = s / denom;
+                    let v_row = if j < ctx_len {
+                        &ctx_v[j]
+                    } else {
+                        &draft_v[j - ctx_len]
+                    };
                     for (dst, val) in dst_slice.iter_mut().zip(&v_row[kv_range.clone()]) {
                         *dst += weight * val;
                     }
@@ -195,13 +382,49 @@ impl Block<'_> {
         self.linear(&out, &format!("{prefix}.attn_output.weight"))
     }
 
-    pub(super) fn hidden(&self, taps: &Rows, noise: &Rows, start: usize) -> Result<Rows, EngError> {
-        let mut ctx = self.linear(taps, "fc.weight")?;
-        self.norms(&mut ctx, "enc.output_norm.weight")?;
-        let mut x = noise.clone();
+    fn hidden_cached(
+        &mut self,
+        ctx: &TargetConditioning<'_>,
+        noise: &Rows,
+        start: usize,
+        cache: &mut CachedDraftKv,
+    ) -> Result<Rows, EngError> {
+        let committed_len = ctx.features.len();
+        let new_from = if cache.is_valid_prefix(ctx, start) {
+            cache.trim_before(start);
+            cache.through
+        } else {
+            cache.invalidate();
+            cache.start = start;
+            start
+        };
+
+        let new_ctx = if new_from < committed_len {
+            let new_taps: Rows = ctx.features[new_from..]
+                .iter()
+                .map(|r| r.to_vec())
+                .collect();
+            let mut projected = self.linear(&new_taps, "fc.weight")?;
+            self.norms(&mut projected, "enc.output_norm.weight")?;
+            projected
+        } else {
+            Vec::new()
+        };
+
         let c = self.config;
+        let mut x = noise.clone();
         for i in 0..c.block_count {
             let p = format!("blk.{i}");
+            if !new_ctx.is_empty() {
+                let mut new_k = self.linear(&new_ctx, &format!("{p}.attn_k.weight"))?;
+                let new_v = self.linear(&new_ctx, &format!("{p}.attn_v.weight"))?;
+                self.norms(&mut new_k, &format!("{p}.attn_k_norm.weight"))?;
+                rope(&mut new_k, new_from, c.head_dim, c.rope_theta);
+                let layer_kv = &mut cache.layers[i];
+                layer_kv.k.extend(new_k);
+                layer_kv.v.extend(new_v);
+            }
+
             for op in ["attn", "ffn"] {
                 let prefix = format!("{p}.{op}");
                 let mut y = x.clone();
@@ -210,7 +433,69 @@ impl Block<'_> {
                 let base = self.values(&format!("{prefix}_conv_base"))?;
                 let a = conv(&y, &d, &base, 0, c);
                 let b = if op == "attn" {
-                    self.attention(i, &p, &a, &ctx, start)?
+                    let layer_kv = &cache.layers[i];
+                    self.attend_with_kv(i, &p, &a, &layer_kv.k, &layer_kv.v, committed_len)?
+                } else {
+                    let mut gate = self.linear(&a, &format!("{p}.ffn_gate.weight"))?;
+                    let up = self.linear(&a, &format!("{p}.ffn_up.weight"))?;
+                    for (g, u) in gate.iter_mut().flatten().zip(up.iter().flatten()) {
+                        *g = *g / (1.0 + (-*g).exp()) * u;
+                    }
+                    self.linear(&gate, &format!("{p}.ffn_down.weight"))?
+                };
+                for (r, v) in x
+                    .iter_mut()
+                    .flatten()
+                    .zip(conv(&b, &d, &base, 1, c).into_iter().flatten())
+                {
+                    *r += v;
+                }
+            }
+        }
+        self.norms(&mut x, "output_norm.weight")?;
+
+        cache.start = start;
+        cache.through = committed_len;
+        cache.head_fingerprint = row_fingerprint(&ctx.features[start]);
+        cache.tail_fingerprint = row_fingerprint(&ctx.features[committed_len - 1]);
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            cache.lineage = Some(Arc::clone(ctx.lineage));
+        }
+        Ok(x)
+    }
+
+    /// Cold (uncached) full forward pass over `taps` + `noise`, used by the oracle and parity tests.
+    #[cfg(test)]
+    pub(super) fn hidden(
+        &mut self,
+        taps: &Rows,
+        noise: &Rows,
+        start: usize,
+    ) -> Result<Rows, EngError> {
+        let mut ctx = self.linear(taps, "fc.weight")?;
+        self.norms(&mut ctx, "enc.output_norm.weight")?;
+        let mut x = noise.clone();
+        let c = self.config;
+        let draft_pos_start = start + ctx.len();
+        for i in 0..c.block_count {
+            let p = format!("blk.{i}");
+            let mut ctx_k = self.linear(&ctx, &format!("{p}.attn_k.weight"))?;
+            let ctx_v = self.linear(&ctx, &format!("{p}.attn_v.weight"))?;
+            self.norms(&mut ctx_k, &format!("{p}.attn_k_norm.weight"))?;
+            rope(&mut ctx_k, start, c.head_dim, c.rope_theta);
+            let ctx_k: VecDeque<_> = ctx_k.into();
+            let ctx_v: VecDeque<_> = ctx_v.into();
+
+            for op in ["attn", "ffn"] {
+                let prefix = format!("{p}.{op}");
+                let mut y = x.clone();
+                self.norms(&mut y, &format!("{prefix}_norm.weight"))?;
+                let d = self.linear(&y, &format!("{prefix}_conv_proj.weight"))?;
+                let base = self.values(&format!("{prefix}_conv_base"))?;
+                let a = conv(&y, &d, &base, 0, c);
+                let b = if op == "attn" {
+                    self.attend_with_kv(i, &p, &a, &ctx_k, &ctx_v, draft_pos_start)?
                 } else {
                     let mut gate = self.linear(&a, &format!("{p}.ffn_gate.weight"))?;
                     let up = self.linear(&a, &format!("{p}.ffn_up.weight"))?;
@@ -233,7 +518,7 @@ impl Block<'_> {
     }
 
     pub(super) fn select(
-        &self,
+        &mut self,
         x: &Rows,
         mut anchor: usize,
         project: impl Fn(&[f32]) -> Result<Vec<f32>, EngError>,

@@ -21,8 +21,12 @@ use crate::{
 };
 
 mod block;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+mod cuda;
 #[cfg(test)]
 pub(super) mod tests;
+
+pub(crate) use block::Dflash2Accelerator;
 
 const MAX_HEADER_BYTES: u64 = 32 << 20;
 const MAX_TENSOR_BYTES: u64 = 1 << 30;
@@ -93,6 +97,10 @@ impl Dflash2Config {
 pub(crate) struct Dflash2Drafter {
     weights: GgufWeights,
     config: Dflash2Config,
+    kv_cache: block::CachedDraftKv,
+    accelerator: Option<Box<dyn Dflash2Accelerator + Send>>,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    device: Option<cuda::Dflash2Cuda>,
 }
 
 impl Dflash2Drafter {
@@ -108,7 +116,52 @@ impl Dflash2Drafter {
         )?;
         weights.require_single_file("DFlash2")?;
         let config = parse_and_validate(&weights)?;
-        Ok(Self { weights, config })
+        let kv_cache = block::CachedDraftKv::new(config.block_count);
+        Ok(Self {
+            weights,
+            config,
+            kv_cache,
+            accelerator: None,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            device: None,
+        })
+    }
+
+    /// Attaches a custom linear-projection accelerator (e.g. a Mac/Metal GEMV backend).
+    pub(crate) fn with_accelerator(
+        mut self,
+        accelerator: Box<dyn Dflash2Accelerator + Send>,
+    ) -> Self {
+        self.accelerator = Some(accelerator);
+        self
+    }
+
+    /// Uploads DFlash2 projection matrices onto `cuda`, accelerating all matrix projections
+    /// through the shared `dense_gemv` kernel while respecting `reserve_floor`.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn enable_cuda(
+        &mut self,
+        cuda: &crate::kernels::cuda::CudaContext,
+        reserve_floor: impl Fn(u64) -> u64,
+    ) -> Result<(), EngError> {
+        self.device = Some(cuda::Dflash2Cuda::load(
+            cuda,
+            &self.weights,
+            &self.config,
+            reserve_floor,
+        )?);
+        self.kv_cache.invalidate();
+        Ok(())
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn cuda_resident_bytes(&self) -> Option<usize> {
+        self.device.as_ref().map(cuda::Dflash2Cuda::resident_bytes)
+    }
+
+    /// Drops cached committed K/V rows (e.g. on session reset).
+    pub(crate) fn invalidate_cache(&mut self) {
+        self.kv_cache.invalidate();
     }
 
     pub(crate) fn config(&self) -> &Dflash2Config {

@@ -16,7 +16,13 @@ use crate::EngError;
 pub(crate) enum HeadRows {
     None,
     Last,
-    #[cfg(test)]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "multi-row verify head selection for shared speculative backends"
+        )
+    )]
     All,
 }
 
@@ -78,7 +84,6 @@ pub(crate) fn feed<S: ChunkStep>(
             HeadRows::None => {}
             HeadRows::Last if !last_piece => {}
             HeadRows::Last => logits.push(step.head_row(piece.len() - 1)?),
-            #[cfg(test)]
             HeadRows::All => {
                 for row in 0..piece.len() {
                     logits.push(step.head_row(row)?);

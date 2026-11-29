@@ -104,8 +104,7 @@ impl UnifiedDrafter {
         }
     }
 
-    /// Enables CUDA acceleration on backends that support it (currently DSpark; DFlash2 keeps its
-    /// portable CPU fallback until its CUDA backend lands).
+    /// Enables CUDA acceleration on backends that support it (DSpark and DFlash2).
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn enable_cuda(
         &mut self,
@@ -116,7 +115,8 @@ impl UnifiedDrafter {
         match self {
             #[cfg(target_pointer_width = "64")]
             Self::Dspark(d) => d.enable_cuda(cuda, context, reserve_floor),
-            Self::Repeat(_) | Self::Mtp(_) | Self::Dflash2(_) | Self::Floodgates(_) => Ok(()),
+            Self::Dflash2(d) => d.enable_cuda(cuda, reserve_floor),
+            Self::Repeat(_) | Self::Mtp(_) | Self::Floodgates(_) => Ok(()),
         }
     }
 }

@@ -321,10 +321,7 @@ fn block_oracle() {
         .or_else(|| std::env::var_os("FIFI_INKLING_SPEC_DRAFT"))
         .expect("set FIFI_DFLASH2_GGUF or FIFI_INKLING_SPEC_DRAFT");
     let drafter = Dflash2Drafter::open(Path::new(&path)).unwrap();
-    let model = Block {
-        weights: &drafter.weights,
-        config: &drafter.config,
-    };
+    let mut model = Block::host(&drafter.weights, &drafter.config);
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/dflash2");
     let rows = |n: &str, width: usize| -> Rows {
         let b = std::fs::read(root.join(n)).unwrap();
@@ -439,4 +436,221 @@ fn opens_real_local_dflash2_checkpoints() {
         assert_eq!(d.target_visits(), &[2, 7, 12, 17, 22]);
         assert_eq!(d.draft_count(), 7);
     }
+}
+
+#[test]
+fn incremental_kv_cache_matches_cold_forward_across_sliding_window_and_rollback() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingHostAccel {
+        weights: crate::weights::GgufWeights,
+        fc_rows: Arc<AtomicUsize>,
+    }
+
+    impl super::Dflash2Accelerator for CountingHostAccel {
+        fn project(&mut self, name: &str, rows: &Rows) -> Result<Rows, EngError> {
+            if name == "fc.weight" {
+                self.fc_rows.fetch_add(rows.len(), Ordering::Relaxed);
+            }
+            let (ty, bytes) = self.weights.read_tensor(name)?;
+            let w = crate::weights::dequantize(ty, &bytes)?;
+            Ok(rows
+                .iter()
+                .map(|r| w.chunks_exact(r.len()).map(|row| dot(row, r)).collect())
+                .collect())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inc.gguf");
+    std::fs::write(&path, synthetic_dflash2_gguf("dflash.target_layers")).unwrap();
+
+    let fc_rows = Arc::new(AtomicUsize::new(0));
+    let w_accel = crate::weights::GgufWeights::open_any_type(
+        &path,
+        crate::weights::GgufLimits {
+            max_header_bytes: 32 << 20,
+            max_tensor_bytes: 1 << 30,
+        },
+        None,
+    )
+    .unwrap();
+    let mut warm = Dflash2Drafter::open(&path)
+        .unwrap()
+        .with_accelerator(Box::new(CountingHostAccel {
+            weights: w_accel,
+            fc_rows: Arc::clone(&fc_rows),
+        }));
+    let output = MockOutput {
+        hidden: 16,
+        vocab: 32,
+    };
+
+    let make_row = |t: usize, salt: f32| -> Arc<[f32]> {
+        Arc::<[f32]>::from(
+            (0..32)
+                .map(|i| ((t * 32 + i) as f32 * 0.09 + salt).sin())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut features: Vec<Arc<[f32]>> = (0..4).map(|t| make_row(t, 0.0)).collect();
+    let mut history: Vec<u32> = vec![1, 2, 3, 4, 5];
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    let lineage = Arc::new(());
+
+    let run_cold = |hist: &[u32], feats: &[Arc<[f32]>]| -> Vec<u32> {
+        let mut cold = Dflash2Drafter::open(&path).unwrap();
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let lin = Arc::new(());
+        let cond = TargetConditioning {
+            features: feats,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            lineage: &lin,
+            output: &output,
+        };
+        cold.propose_conditioned(hist, 3, Some(cond))
+            .unwrap()
+            .tokens
+    };
+
+    // Step 1: cold populate (4 committed rows).
+    let cond = TargetConditioning {
+        features: &features,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        lineage: &lineage,
+        output: &output,
+    };
+    let p1 = warm.propose_conditioned(&history, 3, Some(cond)).unwrap();
+    assert_eq!(fc_rows.load(Ordering::Relaxed), 4);
+    assert_eq!(warm.kv_cache.cached_range(), (0, 4));
+    assert_eq!(p1.tokens, run_cold(&history, &features));
+
+    // Step 2: append 2 committed rows -> only 2 new rows projected through fc.weight!
+    for t in 4..6 {
+        features.push(make_row(t, 0.0));
+        history.push((t as u32 + 2) % 30);
+    }
+    let cond = TargetConditioning {
+        features: &features,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        lineage: &lineage,
+        output: &output,
+    };
+    let p2 = warm.propose_conditioned(&history, 3, Some(cond)).unwrap();
+    assert_eq!(fc_rows.load(Ordering::Relaxed), 6);
+    assert_eq!(warm.kv_cache.cached_range(), (0, 6));
+    assert_eq!(p2.tokens, run_cold(&history, &features));
+
+    // Step 3: grow past sliding_window=16 (max_ctx=15) -> trims old rows and stays exact!
+    for t in 6..20 {
+        features.push(make_row(t, 0.0));
+        history.push((t as u32 + 3) % 30);
+    }
+    let cond = TargetConditioning {
+        features: &features,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        lineage: &lineage,
+        output: &output,
+    };
+    let p3 = warm.propose_conditioned(&history, 3, Some(cond)).unwrap();
+    assert_eq!(fc_rows.load(Ordering::Relaxed), 20);
+    assert_eq!(warm.kv_cache.cached_range(), (5, 20));
+    assert_eq!(p3.tokens, run_cold(&history, &features));
+
+    // Step 4: rollback / mutated tail triggers clean cache invalidation and stays exact!
+    features.truncate(10);
+    history.truncate(11);
+    features[9] = make_row(9, 1.5);
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    let new_lineage = Arc::new(());
+    let cond = TargetConditioning {
+        features: &features,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        lineage: &new_lineage,
+        output: &output,
+    };
+    let p4 = warm.propose_conditioned(&history, 3, Some(cond)).unwrap();
+    assert_eq!(warm.kv_cache.cached_range(), (0, 10));
+    assert_eq!(p4.tokens, run_cold(&history, &features));
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires CUDA GPU"]
+fn cuda_dflash2_matches_cpu_parity() {
+    struct CudaMockOutput<'a> {
+        hidden: usize,
+        vocab: usize,
+        cuda: &'a crate::kernels::cuda::CudaContext,
+    }
+
+    impl DraftOutput for CudaMockOutput<'_> {
+        fn embedding(&self, token: u32) -> Result<Vec<f32>, EngError> {
+            Ok((0..self.hidden)
+                .map(|i| ((token as f32 * 0.37 + i as f32 * 0.11).cos()) * 0.2)
+                .collect())
+        }
+
+        fn project(&self, hidden: &[f32]) -> Result<Vec<f32>, EngError> {
+            let sum: f32 = hidden.iter().sum();
+            Ok((0..self.vocab)
+                .map(|v| (v as f32 * 0.19 + sum).sin())
+                .collect())
+        }
+
+        fn cuda_context(&self) -> Option<&crate::kernels::cuda::CudaContext> {
+            Some(self.cuda)
+        }
+    }
+
+    let cuda = crate::kernels::cuda::CudaContext::new().expect("cuda context");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cuda_parity.gguf");
+    std::fs::write(&path, synthetic_dflash2_gguf("dflash.target_layers")).unwrap();
+
+    let mut cpu = Dflash2Drafter::open(&path).unwrap();
+    let mut gpu = Dflash2Drafter::open(&path).unwrap();
+    gpu.enable_cuda(&cuda, |_| 64 << 20).expect("enable cuda");
+    assert!(gpu.cuda_resident_bytes().unwrap() > 0);
+
+    let output = CudaMockOutput {
+        hidden: 16,
+        vocab: 32,
+        cuda: &cuda,
+    };
+    let lineage = Arc::new(());
+    let features: Vec<Arc<[f32]>> = (0..5)
+        .map(|t| {
+            Arc::<[f32]>::from(
+                (0..32)
+                    .map(|i| ((t * 32 + i) as f32 * 0.07).sin())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let history = [1, 2, 3, 4, 5, 6];
+    let cpu_prop = cpu
+        .propose_conditioned(
+            &history,
+            3,
+            Some(TargetConditioning {
+                features: &features,
+                lineage: &lineage,
+                output: &output,
+            }),
+        )
+        .unwrap();
+    let gpu_prop = gpu
+        .propose_conditioned(
+            &history,
+            3,
+            Some(TargetConditioning {
+                features: &features,
+                lineage: &lineage,
+                output: &output,
+            }),
+        )
+        .unwrap();
+    assert_eq!(cpu_prop.tokens, gpu_prop.tokens);
 }
