@@ -78,11 +78,18 @@ impl TargetTapSpec {
 }
 
 /// Position-aligned buffer of committed target feature vectors plus an in-flight chunk staging area.
+///
+/// When [`Self::with_retain_tail`] is used, committed positions older than the trailing
+/// `retain_tail` window are replaced with a shared empty `Arc<[f32]>` placeholder so host RAM stays
+/// O(`retain_tail`) even on 128K-token contexts while preserving exact position indexing.
 pub(crate) struct FeatureTapBuffer {
     spec: TargetTapSpec,
     committed: Vec<Arc<[f32]>>,
     staging: Vec<Vec<f32>>,
     staging_mask: Vec<bool>,
+    retain_tail: Option<usize>,
+    prefill_skip_until: usize,
+    empty_row: Arc<[f32]>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     lineage: Arc<()>,
 }
@@ -95,8 +102,56 @@ impl FeatureTapBuffer {
             committed: Vec::new(),
             staging: Vec::new(),
             staging_mask: vec![false; num_taps],
+            retain_tail: None,
+            prefill_skip_until: 0,
+            empty_row: Arc::from(Vec::<f32>::new()),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             lineage: Arc::new(()),
+        }
+    }
+
+    /// Creates a tap buffer that retains full feature vectors only for the trailing `retain_tail`
+    /// positions (older positions keep position-aligned empty placeholders).
+    pub(crate) fn with_retain_tail(spec: TargetTapSpec, retain_tail: usize) -> Self {
+        let mut buf = Self::new(spec);
+        buf.retain_tail = Some(retain_tail.max(1));
+        buf
+    }
+
+    pub(crate) fn retain_tail(&self) -> Option<usize> {
+        self.retain_tail
+    }
+
+    /// Sets the exclusive prefix position ceiling below which prefill chunks may skip D2H tap
+    /// capture because they fall strictly outside the drafter's sliding window.
+    pub(crate) fn set_prefill_skip_until(&mut self, pos: usize) {
+        self.prefill_skip_until = pos;
+    }
+
+    pub(crate) fn prefill_skip_until(&self) -> usize {
+        self.prefill_skip_until
+    }
+
+    /// Advances committed length by `rows` skipped prefix positions without allocating feature data.
+    pub(crate) fn push_skipped(&mut self, rows: usize) {
+        self.staging.clear();
+        self.staging_mask.fill(false);
+        self.committed.reserve(rows);
+        for _ in 0..rows {
+            self.committed.push(Arc::clone(&self.empty_row));
+        }
+        self.prune_retained();
+    }
+
+    fn prune_retained(&mut self) {
+        let Some(keep) = self.retain_tail else {
+            return;
+        };
+        let cutoff = self.committed.len().saturating_sub(keep);
+        for slot in &mut self.committed[..cutoff] {
+            if !slot.is_empty() {
+                *slot = Arc::clone(&self.empty_row);
+            }
         }
     }
 
@@ -185,6 +240,7 @@ impl FeatureTapBuffer {
         }
         self.staging.clear();
         self.staging_mask.fill(false);
+        self.prune_retained();
         Ok(())
     }
 
@@ -248,5 +304,34 @@ mod tests {
         buf.record_tap(0, &[1.0, 2.0]).expect("tap 0");
         // Missing visit 2 must fail closed.
         assert!(buf.finish_chunk(1).is_err());
+    }
+
+    #[test]
+    fn tail_retention_skips_prefix_and_prunes_old_rows_losslessly() {
+        let spec = TargetTapSpec::new(vec![0, 2], 2, 4).expect("spec");
+        let mut buf = FeatureTapBuffer::with_retain_tail(spec, 3);
+        assert_eq!(buf.retain_tail(), Some(3));
+        buf.push_skipped(4);
+        assert_eq!(buf.len(), 4);
+        assert!(buf.features().iter().all(|r| r.is_empty()));
+
+        for step in 0..4usize {
+            let v = step as f32 + 1.0;
+            buf.begin_chunk(1);
+            buf.record_tap(0, &[v, v + 0.1]).expect("tap 0");
+            buf.record_tap(2, &[v + 0.2, v + 0.3]).expect("tap 2");
+            buf.finish_chunk(1).expect("commit");
+        }
+        // Total length is 8; positions 0..5 are pruned to empty, trailing 3 (5, 6, 7) stay intact.
+        assert_eq!(buf.len(), 8);
+        assert!(buf.features()[..5].iter().all(|r| r.is_empty()));
+        assert_eq!(&*buf.features()[5], &[2.0, 2.1, 2.2, 2.3]);
+        assert_eq!(&*buf.features()[6], &[3.0, 3.1, 3.2, 3.3]);
+        assert_eq!(&*buf.features()[7], &[4.0, 4.1, 4.2, 4.3]);
+
+        // Truncate drops uncommitted tail cleanly.
+        buf.truncate(7);
+        assert_eq!(buf.len(), 7);
+        assert_eq!(&*buf.features()[6], &[3.0, 3.1, 3.2, 3.3]);
     }
 }

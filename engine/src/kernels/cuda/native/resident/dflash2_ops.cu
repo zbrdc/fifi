@@ -16,8 +16,11 @@ namespace {
 
 constexpr int kNormThreads = 128;
 constexpr int kMaxHeadPerLane = 16; /* supports head_dim up to 32 * 16 = 512 */
+constexpr int kAttendWarps = 8;
+constexpr int kAttendThreads = kAttendWarps * 32;
 
 bool aligned4(const void *p) { return ((uintptr_t)p & 3u) == 0; }
+bool aligned16(const void *p) { return ((uintptr_t)p & 15u) == 0; }
 
 bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
     return (uintptr_t)a + a_bytes <= (uintptr_t)b || (uintptr_t)b + b_bytes <= (uintptr_t)a;
@@ -127,28 +130,247 @@ __global__ void dflash2_kv_append_kernel(const float *__restrict__ src, float *_
     ring[(size_t)dst_row * (size_t)kv_width + (size_t)c] = src[idx];
 }
 
-__global__ void dflash2_attend_kernel(const float *__restrict__ q, const float *__restrict__ ctx_k,
-                                      const float *__restrict__ ctx_v,
-                                      const float *__restrict__ draft_k,
-                                      const float *__restrict__ draft_v, float *__restrict__ out,
-                                      int m, int ctx_len, int ring_start, int cap, int heads_q,
-                                      int heads_kv, int head_dim, int causal, int sliding,
-                                      int sliding_window) {
-    const int qh_idx = (int)blockIdx.x;
-    if (qh_idx >= m * heads_q) {
+template <int kVecPerLane>
+__global__ void dflash2_attend_vec4_kernel(const float *__restrict__ q,
+                                           const float *__restrict__ ctx_k,
+                                           const float *__restrict__ ctx_v,
+                                           const float *__restrict__ draft_k,
+                                           const float *__restrict__ draft_v,
+                                           float *__restrict__ out, int m, int ctx_len,
+                                           int ring_start, int cap, int heads_q, int heads_kv,
+                                           int causal, int sliding, int sliding_window) {
+    constexpr int kHeadDim = kVecPerLane * 128;
+    const int bid = (int)blockIdx.x;
+    if (bid >= m * heads_q) {
         return;
     }
-    const int i = qh_idx / heads_q;
-    const int h = qh_idx % heads_q;
-    const int lane = (int)threadIdx.x;
     const int gqa = heads_q / heads_kv;
-    const int kv_h = h / gqa;
+    const int per_kv = m * gqa;
+    const int kv_h = bid / per_kv;
+    const int rem = bid - kv_h * per_kv;
+    const int i = rem / gqa;
+    const int h = kv_h * gqa + (rem - i * gqa);
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31u);
+    const int q_width = heads_q * kHeadDim;
+    const int kv_width = heads_kv * kHeadDim;
+    const int kv_off = kv_h * kHeadDim;
+    const float inv_sqrt_d = rsqrtf((float)kHeadDim);
+
+    const float *q_head = q + (size_t)i * (size_t)q_width + (size_t)h * (size_t)kHeadDim;
+    const float4 *q4_head = reinterpret_cast<const float4 *>(q_head);
+
+    const int q_pos = ctx_len + i;
+    const int total_kv = ctx_len + m;
+    int j_begin = 0;
+    int j_end = total_kv;
+    if (causal != 0 && q_pos + 1 < j_end) {
+        j_end = q_pos + 1;
+    }
+    if (sliding != 0) {
+        const int s_begin = q_pos - sliding_window + 1;
+        const int s_end = q_pos + sliding_window;
+        if (s_begin > j_begin) {
+            j_begin = s_begin;
+        }
+        if (s_end < j_end) {
+            j_end = s_end;
+        }
+    }
+    const int j_len = (j_end > j_begin) ? (j_end - j_begin) : 0;
+    const int chunk = (j_len + kAttendWarps - 1) / kAttendWarps;
+    const int w_begin = j_begin + warp * chunk;
+    const int w_end = (w_begin + chunk < j_end) ? (w_begin + chunk) : j_end;
+
+    extern __shared__ float sh_o[];
+    __shared__ float sh_m[kAttendWarps];
+    __shared__ float sh_l[kAttendWarps];
+
+    float4 q_reg[kVecPerLane];
+    float4 o_reg[kVecPerLane];
+    #pragma unroll
+    for (int e = 0; e < kVecPerLane; ++e) {
+        q_reg[e] = q4_head[lane + 32 * e];
+        o_reg[e] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+
+    const int ctx_end = (w_end < ctx_len) ? w_end : ctx_len;
+    if (w_begin < ctx_end) {
+        int slot = ring_start + w_begin;
+        if (slot >= cap) {
+            slot -= cap;
+        }
+        for (int j = w_begin; j < ctx_end; ++j) {
+            const size_t off = (size_t)slot * (size_t)kv_width + (size_t)kv_off;
+            const float4 *k4 = reinterpret_cast<const float4 *>(ctx_k + off);
+            const float4 *v4 = reinterpret_cast<const float4 *>(ctx_v + off);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < kVecPerLane; ++e) {
+                const float4 kv = k4[lane + 32 * e];
+                dot = fmaf(q_reg[e].x, kv.x, dot);
+                dot = fmaf(q_reg[e].y, kv.y, dot);
+                dot = fmaf(q_reg[e].z, kv.z, dot);
+                dot = fmaf(q_reg[e].w, kv.w, dot);
+            }
+            #pragma unroll
+            for (int bit = 16; bit > 0; bit >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, bit);
+            }
+            const float s = dot * inv_sqrt_d;
+            const float new_m = fmaxf(m_val, s);
+            const float alpha = (m_val == -INFINITY) ? 0.0f : expf(m_val - new_m);
+            const float p = expf(s - new_m);
+            l_val = fmaf(l_val, alpha, p);
+            m_val = new_m;
+            #pragma unroll
+            for (int e = 0; e < kVecPerLane; ++e) {
+                const float4 vv = v4[lane + 32 * e];
+                o_reg[e].x = fmaf(o_reg[e].x, alpha, p * vv.x);
+                o_reg[e].y = fmaf(o_reg[e].y, alpha, p * vv.y);
+                o_reg[e].z = fmaf(o_reg[e].z, alpha, p * vv.z);
+                o_reg[e].w = fmaf(o_reg[e].w, alpha, p * vv.w);
+            }
+            if (++slot == cap) {
+                slot = 0;
+            }
+        }
+    }
+    const int draft_begin = (w_begin > ctx_len) ? w_begin : ctx_len;
+    for (int j = draft_begin; j < w_end; ++j) {
+        const size_t off = (size_t)(j - ctx_len) * (size_t)kv_width + (size_t)kv_off;
+        const float4 *k4 = reinterpret_cast<const float4 *>(draft_k + off);
+        const float4 *v4 = reinterpret_cast<const float4 *>(draft_v + off);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < kVecPerLane; ++e) {
+            const float4 kv = k4[lane + 32 * e];
+            dot = fmaf(q_reg[e].x, kv.x, dot);
+            dot = fmaf(q_reg[e].y, kv.y, dot);
+            dot = fmaf(q_reg[e].z, kv.z, dot);
+            dot = fmaf(q_reg[e].w, kv.w, dot);
+        }
+        #pragma unroll
+        for (int bit = 16; bit > 0; bit >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, bit);
+        }
+        const float s = dot * inv_sqrt_d;
+        const float new_m = fmaxf(m_val, s);
+        const float alpha = (m_val == -INFINITY) ? 0.0f : expf(m_val - new_m);
+        const float p = expf(s - new_m);
+        l_val = fmaf(l_val, alpha, p);
+        m_val = new_m;
+        #pragma unroll
+        for (int e = 0; e < kVecPerLane; ++e) {
+            const float4 vv = v4[lane + 32 * e];
+            o_reg[e].x = fmaf(o_reg[e].x, alpha, p * vv.x);
+            o_reg[e].y = fmaf(o_reg[e].y, alpha, p * vv.y);
+            o_reg[e].z = fmaf(o_reg[e].z, alpha, p * vv.z);
+            o_reg[e].w = fmaf(o_reg[e].w, alpha, p * vv.w);
+        }
+    }
+
+    float4 *sh_o4 = reinterpret_cast<float4 *>(sh_o + (size_t)warp * (size_t)kHeadDim);
+    #pragma unroll
+    for (int e = 0; e < kVecPerLane; ++e) {
+        sh_o4[lane + 32 * e] = o_reg[e];
+    }
+    if (lane == 0) {
+        sh_m[warp] = m_val;
+        sh_l[warp] = l_val;
+    }
+    __syncthreads();
+
+    float g_m = -INFINITY;
+    #pragma unroll
+    for (int w = 0; w < kAttendWarps; ++w) {
+        if (sh_l[w] > 0.0f) {
+            g_m = fmaxf(g_m, sh_m[w]);
+        }
+    }
+    float w_scale[kAttendWarps];
+    float g_l = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < kAttendWarps; ++w) {
+        if (sh_l[w] > 0.0f) {
+            const float sc = expf(sh_m[w] - g_m);
+            w_scale[w] = sc;
+            g_l = fmaf(sh_l[w], sc, g_l);
+        } else {
+            w_scale[w] = 0.0f;
+        }
+    }
+    const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+    float *o_head = out + (size_t)i * (size_t)q_width + (size_t)h * (size_t)kHeadDim;
+    for (int d = (int)threadIdx.x; d < kHeadDim; d += kAttendThreads) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kAttendWarps; ++w) {
+            if (w_scale[w] > 0.0f) {
+                acc = fmaf(sh_o[(size_t)w * (size_t)kHeadDim + (size_t)d], w_scale[w], acc);
+            }
+        }
+        o_head[d] = acc * inv_l;
+    }
+}
+
+__global__ void dflash2_attend_scalar_kernel(const float *__restrict__ q,
+                                             const float *__restrict__ ctx_k,
+                                             const float *__restrict__ ctx_v,
+                                             const float *__restrict__ draft_k,
+                                             const float *__restrict__ draft_v,
+                                             float *__restrict__ out, int m, int ctx_len,
+                                             int ring_start, int cap, int heads_q, int heads_kv,
+                                             int head_dim, int causal, int sliding,
+                                             int sliding_window) {
+    const int bid = (int)blockIdx.x;
+    if (bid >= m * heads_q) {
+        return;
+    }
+    const int gqa = heads_q / heads_kv;
+    const int per_kv = m * gqa;
+    const int kv_h = bid / per_kv;
+    const int rem = bid - kv_h * per_kv;
+    const int i = rem / gqa;
+    const int h = kv_h * gqa + (rem - i * gqa);
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31u);
     const int q_width = heads_q * head_dim;
     const int kv_width = heads_kv * head_dim;
     const int kv_off = kv_h * head_dim;
     const float inv_sqrt_d = rsqrtf((float)head_dim);
 
     const float *q_head = q + (size_t)i * (size_t)q_width + (size_t)h * (size_t)head_dim;
+
+    const int q_pos = ctx_len + i;
+    const int total_kv = ctx_len + m;
+    int j_begin = 0;
+    int j_end = total_kv;
+    if (causal != 0 && q_pos + 1 < j_end) {
+        j_end = q_pos + 1;
+    }
+    if (sliding != 0) {
+        const int s_begin = q_pos - sliding_window + 1;
+        const int s_end = q_pos + sliding_window;
+        if (s_begin > j_begin) {
+            j_begin = s_begin;
+        }
+        if (s_end < j_end) {
+            j_end = s_end;
+        }
+    }
+    const int j_len = (j_end > j_begin) ? (j_end - j_begin) : 0;
+    const int chunk = (j_len + kAttendWarps - 1) / kAttendWarps;
+    const int w_begin = j_begin + warp * chunk;
+    const int w_end = (w_begin + chunk < j_end) ? (w_begin + chunk) : j_end;
+
+    extern __shared__ float sh_o[];
+    __shared__ float sh_m[kAttendWarps];
+    __shared__ float sh_l[kAttendWarps];
+
     const int elems_per_lane = (head_dim + 31) >> 5;
     float q_reg[kMaxHeadPerLane];
     float o_reg[kMaxHeadPerLane];
@@ -158,28 +380,52 @@ __global__ void dflash2_attend_kernel(const float *__restrict__ q, const float *
         o_reg[e] = 0.0f;
     }
 
-    const int q_pos = ctx_len + i;
-    const int total_kv = ctx_len + m;
     float m_val = -INFINITY;
     float l_val = 0.0f;
 
-    for (int j = 0; j < total_kv; ++j) {
-        const int dist = (j >= q_pos) ? (j - q_pos) : (q_pos - j);
-        if ((causal != 0 && j > q_pos) || (sliding != 0 && dist >= sliding_window)) {
-            continue;
+    const int ctx_end = (w_end < ctx_len) ? w_end : ctx_len;
+    if (w_begin < ctx_end) {
+        int slot = ring_start + w_begin;
+        if (slot >= cap) {
+            slot -= cap;
         }
-        const float *k_row;
-        const float *v_row;
-        if (j < ctx_len) {
-            const int slot = (ring_start + j) % cap;
+        for (int j = w_begin; j < ctx_end; ++j) {
             const size_t off = (size_t)slot * (size_t)kv_width + (size_t)kv_off;
-            k_row = ctx_k + off;
-            v_row = ctx_v + off;
-        } else {
-            const size_t off = (size_t)(j - ctx_len) * (size_t)kv_width + (size_t)kv_off;
-            k_row = draft_k + off;
-            v_row = draft_v + off;
+            const float *k_row = ctx_k + off;
+            const float *v_row = ctx_v + off;
+            float dot = 0.0f;
+            for (int e = 0; e < elems_per_lane; ++e) {
+                const int d = lane + 32 * e;
+                if (d < head_dim) {
+                    dot = fmaf(q_reg[e], k_row[d], dot);
+                }
+            }
+            #pragma unroll
+            for (int bit = 16; bit > 0; bit >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, bit);
+            }
+            const float s = dot * inv_sqrt_d;
+            const float new_m = fmaxf(m_val, s);
+            const float alpha = (m_val == -INFINITY) ? 0.0f : expf(m_val - new_m);
+            const float p = expf(s - new_m);
+            l_val = fmaf(l_val, alpha, p);
+            m_val = new_m;
+            for (int e = 0; e < elems_per_lane; ++e) {
+                const int d = lane + 32 * e;
+                if (d < head_dim) {
+                    o_reg[e] = fmaf(o_reg[e], alpha, p * v_row[d]);
+                }
+            }
+            if (++slot == cap) {
+                slot = 0;
+            }
         }
+    }
+    const int draft_begin = (w_begin > ctx_len) ? w_begin : ctx_len;
+    for (int j = draft_begin; j < w_end; ++j) {
+        const size_t off = (size_t)(j - ctx_len) * (size_t)kv_width + (size_t)kv_off;
+        const float *k_row = draft_k + off;
+        const float *v_row = draft_v + off;
         float dot = 0.0f;
         for (int e = 0; e < elems_per_lane; ++e) {
             const int d = lane + 32 * e;
@@ -205,13 +451,49 @@ __global__ void dflash2_attend_kernel(const float *__restrict__ q, const float *
         }
     }
 
-    const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
-    float *o_head = out + (size_t)i * (size_t)q_width + (size_t)h * (size_t)head_dim;
+    float *sh_warp = sh_o + (size_t)warp * (size_t)head_dim;
     for (int e = 0; e < elems_per_lane; ++e) {
         const int d = lane + 32 * e;
         if (d < head_dim) {
-            o_head[d] = o_reg[e] * inv_l;
+            sh_warp[d] = o_reg[e];
         }
+    }
+    if (lane == 0) {
+        sh_m[warp] = m_val;
+        sh_l[warp] = l_val;
+    }
+    __syncthreads();
+
+    float g_m = -INFINITY;
+    #pragma unroll
+    for (int w = 0; w < kAttendWarps; ++w) {
+        if (sh_l[w] > 0.0f) {
+            g_m = fmaxf(g_m, sh_m[w]);
+        }
+    }
+    float w_scale[kAttendWarps];
+    float g_l = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < kAttendWarps; ++w) {
+        if (sh_l[w] > 0.0f) {
+            const float sc = expf(sh_m[w] - g_m);
+            w_scale[w] = sc;
+            g_l = fmaf(sh_l[w], sc, g_l);
+        } else {
+            w_scale[w] = 0.0f;
+        }
+    }
+    const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+    float *o_head = out + (size_t)i * (size_t)q_width + (size_t)h * (size_t)head_dim;
+    for (int d = (int)threadIdx.x; d < head_dim; d += kAttendThreads) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kAttendWarps; ++w) {
+            if (w_scale[w] > 0.0f) {
+                acc = fmaf(sh_o[(size_t)w * (size_t)head_dim + (size_t)d], w_scale[w], acc);
+            }
+        }
+        o_head[d] = acc * inv_l;
     }
 }
 
@@ -388,10 +670,32 @@ extern "C" int inference_cuda_dflash2_attend_launch(const inference_cuda_dflash2
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const unsigned int grid = (unsigned int)((size_t)args->m * (size_t)args->heads_q);
-        dflash2_attend_kernel<<<grid, 32, 0, (cudaStream_t)stream>>>(
-            args->q, args->ctx_k, args->ctx_v, args->draft_k, args->draft_v, args->out, args->m,
-            args->ctx_len, args->ring_start, args->cap, args->heads_q, args->heads_kv,
-            args->head_dim, args->causal, args->sliding, args->sliding_window);
+        const size_t shmem_bytes =
+            (size_t)kAttendWarps * (size_t)args->head_dim * sizeof(float);
+        const bool vec4_ok = aligned16(args->q) && aligned16(args->ctx_k) &&
+                             aligned16(args->ctx_v) && aligned16(args->draft_k) &&
+                             aligned16(args->draft_v);
+        if (vec4_ok && args->head_dim == 128) {
+            dflash2_attend_vec4_kernel<1><<<grid, kAttendThreads, shmem_bytes, (cudaStream_t)stream>>>(
+                args->q, args->ctx_k, args->ctx_v, args->draft_k, args->draft_v, args->out, args->m,
+                args->ctx_len, args->ring_start, args->cap, args->heads_q, args->heads_kv,
+                args->causal, args->sliding, args->sliding_window);
+        } else if (vec4_ok && args->head_dim == 256) {
+            dflash2_attend_vec4_kernel<2><<<grid, kAttendThreads, shmem_bytes, (cudaStream_t)stream>>>(
+                args->q, args->ctx_k, args->ctx_v, args->draft_k, args->draft_v, args->out, args->m,
+                args->ctx_len, args->ring_start, args->cap, args->heads_q, args->heads_kv,
+                args->causal, args->sliding, args->sliding_window);
+        } else if (vec4_ok && args->head_dim == 512) {
+            dflash2_attend_vec4_kernel<4><<<grid, kAttendThreads, shmem_bytes, (cudaStream_t)stream>>>(
+                args->q, args->ctx_k, args->ctx_v, args->draft_k, args->draft_v, args->out, args->m,
+                args->ctx_len, args->ring_start, args->cap, args->heads_q, args->heads_kv,
+                args->causal, args->sliding, args->sliding_window);
+        } else {
+            dflash2_attend_scalar_kernel<<<grid, kAttendThreads, shmem_bytes, (cudaStream_t)stream>>>(
+                args->q, args->ctx_k, args->ctx_v, args->draft_k, args->draft_v, args->out, args->m,
+                args->ctx_len, args->ring_start, args->cap, args->heads_q, args->heads_kv,
+                args->head_dim, args->causal, args->sliding, args->sliding_window);
+        }
         return finish_launch(out_stage);
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;

@@ -3908,3 +3908,468 @@ fn sensenova_dflash2_depth_sweep() {
         eprintln!("wrote sweep report to {out_path}");
     }
 }
+
+/// Slice B long-context qualification sweep for SenseNova-Loop-9B + DFlash2 across 8K, 32K, 64K,
+/// and 128K prompts comparing draft-off, fixed `k=3`, and `adaptive (cap=4)`.
+///
+/// Records:
+/// - `LoopStep::open_planned` admitted context ceiling with and without DFlash2 `spec_reserve`,
+/// - separate prefill tok/s + TTFT and decode tok/s + ITL P50/P95/P99 (both amortized per-token
+///   and raw step latency),
+/// - separate Unix epoch windows for prefill and decode so external GPU power logs isolate
+///   decode-only J/token from prefill energy,
+/// - peak VRAM and remaining free headroom, exact greedy parity, per-position acceptance, depth
+///   distribution, and CUDA verify graph replay rate.
+#[test]
+#[ignore = "requires SENSENOVA_GGUF and FIFI_TEST_SENSENOVA_DFLASH2_GGUF on GPU"]
+fn sensenova_dflash2_long_context_sweep() {
+    use crate::family::executor::{ExecutorOps, GenerationState, SerialDecode};
+    use crate::family::mem::DEVICE;
+    use crate::family::session::DecodeSession;
+    use crate::family::step::spec_host::{
+        Dflash2ServeOptions, Dflash2TapMode, open_dflash2_executor,
+    };
+    use crate::kernels::cuda::resident::embed::EmbedTable;
+    use crate::tokenizer::IncrementalDecoder;
+    use crate::tokenizer::gguf::bundle_from_gguf;
+
+    let Some(target_path) = std::env::var_os("SENSENOVA_GGUF") else {
+        panic!("set SENSENOVA_GGUF to SenseNova-Loop-9B GGUF");
+    };
+    let Some(drafter_path) = std::env::var_os("FIFI_TEST_SENSENOVA_DFLASH2_GGUF") else {
+        panic!("set FIFI_TEST_SENSENOVA_DFLASH2_GGUF to SenseNova-Loop-9B DFlash2 GGUF");
+    };
+    if !device_present("sensenova_dflash2_long_context_sweep") {
+        panic!("CUDA device not present");
+    }
+
+    let gen_tokens: u32 = std::env::var("FIFI_SWEEP_GEN_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(128);
+    let ctx_lengths: Vec<usize> = std::env::var("FIFI_LONG_CTX_LIST")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .filter_map(|p| p.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 256)
+                .collect()
+        })
+        .filter(|v: &Vec<usize>| !v.is_empty())
+        .unwrap_or_else(|| vec![8192, 32768, 65536, 131072]);
+
+    let ctx = Rc::new(CudaContext::new().expect("cuda context"));
+    let gguf = Arc::new(
+        GgufWeights::open_any_type(
+            std::path::Path::new(&target_path),
+            GgufLimits {
+                max_header_bytes: 32 << 20,
+                max_tensor_bytes: 8 << 30,
+            },
+            None,
+        )
+        .expect("open target gguf"),
+    );
+    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
+    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    let bundle = bundle_from_gguf(std::path::Path::new(&target_path)).expect("gguf tokenizer");
+    let tok = bundle.tokenizer();
+    let eos = bundle.eos_token_ids().to_vec();
+    let vocab = model.shape.vocab;
+    let hidden = model.shape.hidden;
+
+    // 1. Measure memory competition via `LoopStep::open_planned` (admitted context ceiling).
+    let q8_kv_default = LoopStep::default_q8_kv(&model);
+    let bytes_per_pos = LoopStep::bytes_per_position(&model).expect("bytes_per_position");
+    let embed_table_bytes = gguf
+        .header()
+        .tensor("token_embd.weight")
+        .filter(|t| EmbedTable::gathers(t.ggml_type()))
+        .map_or(0, |t| t.byte_len());
+    let base_floor = DEVICE
+        .runtime_overhead_floor
+        .max(DEVICE.embedding_table_reserve);
+    let spec_reserve: u64 = 2 * 1024 * 1024 * 1024;
+    let trained = model.shape.context;
+    let admitted_draft_off = {
+        let step = LoopStep::open_planned(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            trained,
+            None,
+            base_floor.saturating_add(embed_table_bytes),
+        )
+        .expect("open_planned draft-off");
+        step.cache_rows()
+    };
+    let admitted_dflash2 = {
+        let step = LoopStep::open_planned(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            trained,
+            None,
+            base_floor.saturating_add(spec_reserve),
+        )
+        .expect("open_planned dflash2");
+        step.cache_rows()
+    };
+    eprintln!(
+        "admission: trained={trained} q8_kv_default={q8_kv_default} bytes/pos={bytes_per_pos} | draft-off={admitted_draft_off} rows | dflash2(2GiB reserve)={admitted_dflash2} rows (delta={} rows)",
+        admitted_dflash2 as isize - admitted_draft_off as isize,
+    );
+
+    let epoch_ms = || -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    };
+    let percentile = |samples: &[f64], p: f64| -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let idx =
+            ((p * (sorted.len().saturating_sub(1)) as f64).round() as usize).min(sorted.len() - 1);
+        sorted[idx]
+    };
+
+    // Deterministic technical systems corpus + task suffix sized to exact `target_tokens`.
+    let build_long_prompt = |target_tokens: usize| -> Vec<u32> {
+        let templates = [
+            "Subsystem {i}: Virtual memory slab allocator tier {t} manages {sz} KiB pages across {n} NUMA domains with lock-free per-CPU magazines, watermark reclamation at 82 percent occupancy, and asynchronous TLB shootdown batching that bounds tail latency to {lat} microseconds under sustained page-fault storms.\n",
+            "Subsystem {i}: Non-blocking ring queue stage {t} pairs cache-line-aligned head and tail cursors with bounded spin-then-park backoff across {n} worker threads, delivering {sz} thousand packets per second while keeping L3 miss rates under {lat} percent and preserving FIFO ordering per flow key.\n",
+            "Subsystem {i}: Log-structured merge tree shard {t} compacts {n} sorted runs of {sz} MiB SSTables using leveled size ratios, bloom filter prefixes of 10 bits per key, and direct-IO write-ahead logging so read amplification stays bounded below {lat} seeks on point lookups.\n",
+            "Subsystem {i}: GPU kernel scheduler stream {t} pipelines {n} warp-specialized tiles of size {sz} through double-buffered shared memory with asynchronous barrier handoffs, hiding global DRAM latency while maintaining occupancy above {lat} percent without register spills.\n",
+        ];
+        let suffix = "\nBased on the subsystem telemetry specifications above, write a concise engineering analysis comparing the throughput bottlenecks across the slab allocator, ring queue, LSM compaction, and GPU kernel scheduler, and derive the steady-state service rate when four stages run in series with service times 12 us, 18 us, 15 us, and 20 us:\n\nAnalysis:\n";
+        let suffix_ids = tok.encode(suffix).expect("encode suffix");
+        let need_prefix = target_tokens.saturating_sub(suffix_ids.len());
+        let mut prefix_ids: Vec<u32> = Vec::with_capacity(need_prefix + 256);
+        let mut idx = 1usize;
+        while prefix_ids.len() < need_prefix {
+            let mut batch = String::with_capacity(8192);
+            for _ in 0..32 {
+                let tpl = templates[idx % templates.len()];
+                let line = tpl
+                    .replace("{i}", &idx.to_string())
+                    .replace("{t}", &((idx % 7) + 1).to_string())
+                    .replace("{n}", &((idx % 16) + 2).to_string())
+                    .replace("{sz}", &(((idx * 13) % 512) + 16).to_string())
+                    .replace("{lat}", &(((idx * 7) % 45) + 5).to_string());
+                batch.push_str(&line);
+                idx += 1;
+            }
+            let chunk = tok.encode(&batch).expect("encode batch");
+            prefix_ids.extend_from_slice(&chunk);
+        }
+        prefix_ids.truncate(need_prefix);
+        prefix_ids.extend_from_slice(&suffix_ids);
+        assert_eq!(prefix_ids.len(), target_tokens);
+        prefix_ids
+    };
+
+    let mut context_reports = Vec::new();
+    for &ctx_len in &ctx_lengths {
+        let prompt_ids = build_long_prompt(ctx_len);
+        let cache_rows = ctx_len + gen_tokens as usize + 32;
+        eprintln!(
+            "\n=== LONG-CONTEXT QUALIFICATION: ctx={ctx_len} gen={gen_tokens} cache_rows={cache_rows} ==="
+        );
+
+        // 1. Draft-off baseline (CardStep with CUDA Graph replay).
+        let (baseline_tokens, baseline_json, baseline_decode_tok_s) = {
+            let step = LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
+                .expect("open baseline step");
+            let card = CardStep::new(step, &gguf, &model).expect("card step");
+            assert!(card.picks_on_device());
+            let mut exec = SerialDecode::new(card, eos.clone(), vocab, cache_rows);
+
+            // Short warmup (8 tokens on short prefix) so CUDA graph is recorded before timed run.
+            {
+                let mut st = DecodeSession::default();
+                exec.reset(&mut st).unwrap();
+                exec.prefill(&mut st, &prompt_ids[..64]).unwrap();
+                let mut g = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(8);
+                while exec.decode(&mut st, &mut g).unwrap().finish.is_none() {}
+            }
+
+            let mut st = DecodeSession::default();
+            exec.reset(&mut st).unwrap();
+            let pf_t0_ms = epoch_ms();
+            let pf_start = std::time::Instant::now();
+            exec.prefill(&mut st, &prompt_ids).unwrap();
+            let prefill_sec = pf_start.elapsed().as_secs_f64();
+            let pf_t1_ms = epoch_ms();
+
+            let mut g =
+                GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(gen_tokens);
+            let mut out = Vec::new();
+            let mut step_ms = Vec::new();
+            let mut token_itl_ms = Vec::new();
+            let dec_t0_ms = epoch_ms();
+            let dec_start = std::time::Instant::now();
+            let mut first_step_ms = 0.0f64;
+            loop {
+                let s0 = std::time::Instant::now();
+                let batch = exec.decode(&mut st, &mut g).unwrap();
+                let dt_ms = s0.elapsed().as_secs_f64() * 1000.0;
+                let n = batch.tokens.len();
+                if out.is_empty() {
+                    first_step_ms = dt_ms;
+                } else if n > 0 {
+                    step_ms.push(dt_ms);
+                    for _ in 0..n {
+                        token_itl_ms.push(dt_ms / n as f64);
+                    }
+                }
+                out.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            let decode_sec = dec_start.elapsed().as_secs_f64();
+            let dec_t1_ms = epoch_ms();
+            let info = ctx.memory_info().expect("memory_info");
+            let used_mib = (info.total - info.free) as f64 / (1024.0 * 1024.0);
+            let free_mib = info.free as f64 / (1024.0 * 1024.0);
+            let replayed = exec.step().token_step_replayed();
+            assert!(replayed, "draft-off baseline did not replay CUDA graph");
+            let prefill_tok_s = ctx_len as f64 / prefill_sec.max(1e-9);
+            let decode_tok_s = out.len() as f64 / decode_sec.max(1e-9);
+            let ttft_ms = prefill_sec * 1000.0 + first_step_ms;
+            eprintln!(
+                "ctx={ctx_len:6} draft-off  : prefill={prefill_tok_s:7.1} tok/s (ttft={ttft_ms:8.1}ms) | decode={decode_tok_s:6.2} tok/s (1.000x) | itl p50={:.2} p95={:.2} p99={:.2}ms | vram={used_mib:.1} MiB (free={free_mib:.1} MiB) | replayed={replayed}",
+                percentile(&token_itl_ms, 0.50),
+                percentile(&token_itl_ms, 0.95),
+                percentile(&token_itl_ms, 0.99),
+            );
+            let j = serde_json::json!({
+                "label": "draft-off",
+                "prefill_sec": prefill_sec,
+                "prefill_tok_s": prefill_tok_s,
+                "ttft_ms": ttft_ms,
+                "decode_sec": decode_sec,
+                "decode_tokens": out.len(),
+                "decode_tok_s": decode_tok_s,
+                "speedup_vs_draft_off": 1.0,
+                "itl_p50_ms": percentile(&token_itl_ms, 0.50),
+                "itl_p95_ms": percentile(&token_itl_ms, 0.95),
+                "itl_p99_ms": percentile(&token_itl_ms, 0.99),
+                "step_p50_ms": percentile(&step_ms, 0.50),
+                "step_p95_ms": percentile(&step_ms, 0.95),
+                "step_p99_ms": percentile(&step_ms, 0.99),
+                "peak_vram_mib": used_mib,
+                "free_vram_mib": free_mib,
+                "cuda_graph_replayed": replayed,
+                "prefill_t0_ms": pf_t0_ms,
+                "prefill_t1_ms": pf_t1_ms,
+                "decode_t0_ms": dec_t0_ms,
+                "decode_t1_ms": dec_t1_ms,
+            });
+            (out, j, decode_tok_s)
+        };
+
+        // 2. Compare fixed k=3 and adaptive (cap=4) on identical prompt tokens & gen_tokens.
+        let mut spec_results = Vec::new();
+        for (label, k, adaptive) in [("k=3", 3usize, false), ("adaptive", 4usize, true)] {
+            let mut step =
+                LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
+                    .expect("open spec step");
+            step.enable_verify_spec(k).expect("enable_verify_spec");
+            let head = step.head_weight();
+            let visits = step.visit_count();
+            let opts = Dflash2ServeOptions {
+                drafter_path: std::path::PathBuf::from(&drafter_path),
+                max_drafts: Some(k),
+                adaptive,
+                tap_mode: Dflash2TapMode::Pre,
+                verify_graphs: true,
+            };
+            let (mut exec, active_k) = open_dflash2_executor(
+                step,
+                Rc::clone(&ctx),
+                head,
+                &gguf,
+                vocab,
+                hidden,
+                visits,
+                eos.clone(),
+                vocab,
+                cache_rows,
+                &opts,
+            )
+            .expect("open_dflash2_executor");
+            assert_eq!(active_k, k);
+
+            // Short warmup (6 tokens on short prefix) so kernels/graphs warm before timed run.
+            {
+                let mut st = DecodeSession::default();
+                exec.reset(&mut st).unwrap();
+                exec.prefill(&mut st, &prompt_ids[..64]).unwrap();
+                let mut g = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(6);
+                while exec.decode(&mut st, &mut g).unwrap().finish.is_none() {}
+            }
+            let _ = crate::family::step::spec_host::take_verify_graph_counts();
+            exec.speculator_mut().stats = Default::default();
+            exec.speculator_mut().timing = Default::default();
+
+            let mut st = DecodeSession::default();
+            exec.reset(&mut st).unwrap();
+            let pf_t0_ms = epoch_ms();
+            let pf_start = std::time::Instant::now();
+            exec.prefill(&mut st, &prompt_ids).unwrap();
+            let prefill_sec = pf_start.elapsed().as_secs_f64();
+            let pf_t1_ms = epoch_ms();
+
+            let mut g =
+                GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(gen_tokens);
+            let mut out = Vec::new();
+            let mut step_ms = Vec::new();
+            let mut token_itl_ms = Vec::new();
+            let dec_t0_ms = epoch_ms();
+            let dec_start = std::time::Instant::now();
+            let mut first_step_ms = 0.0f64;
+            loop {
+                let s0 = std::time::Instant::now();
+                let batch = exec.decode(&mut st, &mut g).unwrap();
+                let dt_ms = s0.elapsed().as_secs_f64() * 1000.0;
+                let n = batch.tokens.len();
+                if out.is_empty() {
+                    first_step_ms = dt_ms;
+                } else if n > 0 {
+                    step_ms.push(dt_ms);
+                    for _ in 0..n {
+                        token_itl_ms.push(dt_ms / n as f64);
+                    }
+                }
+                out.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            let decode_sec = dec_start.elapsed().as_secs_f64();
+            let dec_t1_ms = epoch_ms();
+            assert_eq!(
+                out,
+                baseline_tokens,
+                "parity mismatch for {label} at ctx={ctx_len}: got len {} vs {}",
+                out.len(),
+                baseline_tokens.len()
+            );
+
+            let stats = &exec.speculator().stats;
+            let timing = exec.speculator().timing();
+            let info = ctx.memory_info().expect("memory_info");
+            let used_mib = (info.total - info.free) as f64 / (1024.0 * 1024.0);
+            let free_mib = info.free as f64 / (1024.0 * 1024.0);
+            let prefill_tok_s = ctx_len as f64 / prefill_sec.max(1e-9);
+            let decode_tok_s = out.len() as f64 / decode_sec.max(1e-9);
+            let speedup = decode_tok_s / baseline_decode_tok_s.max(1e-9);
+            let ttft_ms = prefill_sec * 1000.0 + first_step_ms;
+            let tok_per_step = if stats.windows > 0 {
+                (stats.windows + stats.accepted) as f64 / stats.windows as f64
+            } else {
+                1.0
+            };
+            let (verify_captures, verify_replays) =
+                crate::family::step::spec_host::take_verify_graph_counts();
+            let total_steps = timing.capture_calls + timing.eager_calls + timing.replay_calls;
+            let replay_rate = if total_steps > 0 {
+                timing.replay_calls as f64 / total_steps as f64
+            } else {
+                0.0
+            };
+            let depth_counts: Vec<u64> = (0..=k).map(|d| timing.depth_counts[d]).collect();
+            assert!(
+                verify_replays > 0,
+                "expected CUDA verify graph replays for {label} at ctx={ctx_len}"
+            );
+            eprintln!(
+                "ctx={ctx_len:6} {label:10}: prefill={prefill_tok_s:7.1} tok/s (ttft={ttft_ms:8.1}ms) | decode={decode_tok_s:6.2} tok/s ({speedup:.3}x) | itl p50={:.2} p95={:.2} p99={:.2}ms | t/s={tok_per_step:.2} draft={:.2}ms ver={:.2}ms rep={:.2}ms | graphs={verify_captures}c/{verify_replays}r ({:.1}%) | depths={depth_counts:?} | vram={used_mib:.1} MiB (free={free_mib:.1} MiB) | {}",
+                percentile(&token_itl_ms, 0.50),
+                percentile(&token_itl_ms, 0.95),
+                percentile(&token_itl_ms, 0.99),
+                timing.mean_draft_ms(),
+                timing.mean_verify_ms(),
+                timing.mean_replay_ms(),
+                replay_rate * 100.0,
+                stats.position_summary(),
+            );
+            spec_results.push(serde_json::json!({
+                "label": label,
+                "max_drafts": k,
+                "adaptive": adaptive,
+                "prefill_sec": prefill_sec,
+                "prefill_tok_s": prefill_tok_s,
+                "ttft_ms": ttft_ms,
+                "decode_sec": decode_sec,
+                "decode_tokens": out.len(),
+                "decode_tok_s": decode_tok_s,
+                "speedup_vs_draft_off": speedup,
+                "itl_p50_ms": percentile(&token_itl_ms, 0.50),
+                "itl_p95_ms": percentile(&token_itl_ms, 0.95),
+                "itl_p99_ms": percentile(&token_itl_ms, 0.99),
+                "step_p50_ms": percentile(&step_ms, 0.50),
+                "step_p95_ms": percentile(&step_ms, 0.95),
+                "step_p99_ms": percentile(&step_ms, 0.99),
+                "tokens_per_step": tok_per_step,
+                "windows": stats.windows,
+                "drafts_proposed": stats.drafted,
+                "drafts_accepted": stats.accepted,
+                "plain_calls": timing.plain_calls,
+                "mean_draft_ms": timing.mean_draft_ms(),
+                "mean_verify_ms": timing.mean_verify_ms(),
+                "mean_replay_ms": timing.mean_replay_ms(),
+                "capture_calls": timing.capture_calls,
+                "capture_ms": timing.capture_ms,
+                "replay_rate": replay_rate,
+                "verify_graph_captures": verify_captures,
+                "verify_graph_replays": verify_replays,
+                "depth_counts": depth_counts,
+                "upward_probes": timing.upward_probes,
+                "standdown_probes": timing.standdown_probes,
+                "pos_acceptance": stats.position_acceptance_rates(),
+                "peak_vram_mib": used_mib,
+                "free_vram_mib": free_mib,
+                "exact_parity": true,
+                "prefill_t0_ms": pf_t0_ms,
+                "prefill_t1_ms": pf_t1_ms,
+                "decode_t0_ms": dec_t0_ms,
+                "decode_t1_ms": dec_t1_ms,
+            }));
+        }
+
+        context_reports.push(serde_json::json!({
+            "context_tokens": ctx_len,
+            "cache_rows": cache_rows,
+            "baseline": baseline_json,
+            "configs": spec_results,
+        }));
+    }
+
+    let report = serde_json::json!({
+        "gen_tokens": gen_tokens,
+        "admission": {
+            "trained_context": trained,
+            "q8_kv_default": q8_kv_default,
+            "bytes_per_position": bytes_per_pos,
+            "embed_table_bytes": embed_table_bytes,
+            "spec_reserve_bytes": spec_reserve,
+            "admitted_rows_draft_off": admitted_draft_off,
+            "admitted_rows_dflash2": admitted_dflash2,
+            "admitted_delta_rows": admitted_dflash2 as isize - admitted_draft_off as isize,
+        },
+        "contexts": context_reports,
+    });
+    if let Ok(out_path) = std::env::var("FIFI_SENSENOVA_DFLASH2_LONG_OUT") {
+        std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
+            .expect("write long-context report");
+        eprintln!("wrote long-context report to {out_path}");
+    }
+}

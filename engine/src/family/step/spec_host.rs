@@ -486,6 +486,24 @@ fn run_verify_spec_host<M: StepModelHost>(
     Ok(Some(m))
 }
 
+fn walk_untapped_host<M: StepModelHost>(
+    model: &mut M,
+    embed_rows: &[f32],
+    m: usize,
+    pos: usize,
+) -> Result<(), EngError> {
+    model.host_ensure_rows(pos, m)?;
+    model.host_prepare_walk();
+    model.host_set_verify_active(false);
+    model.host_feed(embed_rows, m, pos)?;
+    crate::family::step::walk::visits(
+        &mut crate::family::step::recipe::Walk(model),
+        m,
+        pos,
+        |_, _| Ok(()),
+    )
+}
+
 pub(crate) fn feed_tapped_model<M: StepModelHost>(
     model: &mut M,
     embed_rows: &[f32],
@@ -497,7 +515,13 @@ pub(crate) fn feed_tapped_model<M: StepModelHost>(
     let piece = model.host_prefill_piece()?;
     for (chunk, rows) in embed_rows.chunks(piece * h).enumerate() {
         let m = rows.len() / h;
-        walk_tapped_host(model, rows, m, pos + chunk * piece, taps, false)?;
+        let chunk_pos = pos + chunk * piece;
+        if chunk_pos.saturating_add(m) <= taps.prefill_skip_until() {
+            walk_untapped_host(model, rows, m, chunk_pos)?;
+            taps.push_skipped(m);
+            continue;
+        }
+        walk_tapped_host(model, rows, m, chunk_pos, taps, false)?;
         if taps.spec().wants_final_norm() {
             let core = model.core();
             let resid = &core.resid[core.cur.get()];
@@ -865,12 +889,28 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
     const OPERATION: &'static str = S::OPERATION;
 
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+        const TAPPED_PREFILL_CHUNK: usize = 1024;
         self.pending_window = None;
         if pos < self.taps.len() {
             self.taps.truncate(pos);
         }
-        let rows = self.projector.rows(&self.embd, tokens)?;
-        self.step.feed_tapped(&rows, pos, &mut self.taps)
+        let total_end = pos.saturating_add(tokens.len());
+        let skip_until = self
+            .taps
+            .retain_tail()
+            .map_or(0, |keep| total_end.saturating_sub(keep));
+        self.taps.set_prefill_skip_until(skip_until);
+        let mut cursor = pos;
+        let res = (|| -> Result<(), EngError> {
+            for chunk in tokens.chunks(TAPPED_PREFILL_CHUNK) {
+                let rows = self.projector.rows(&self.embd, chunk)?;
+                self.step.feed_tapped(&rows, cursor, &mut self.taps)?;
+                cursor = cursor.saturating_add(chunk.len());
+            }
+            Ok(())
+        })();
+        self.taps.set_prefill_skip_until(0);
+        res
     }
 
     fn decode_row_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
@@ -1025,7 +1065,8 @@ pub(crate) fn open_dflash2_executor<S: TappedStep>(
         trunk_visits,
         options.tap_mode,
     )?;
-    let taps = FeatureTapBuffer::new(tap_spec);
+    let retain_tail = cfg.sliding_window.saturating_add(64);
+    let taps = FeatureTapBuffer::with_retain_tail(tap_spec, retain_tail);
     let output = CudaHeadOutput::new(ctx, head, file, vocab, hidden, max_drafts)?;
     let backend = TappedSpecBackend::new(step, file, vocab, hidden, taps, output)?;
     let model = StepWindowModel::over(backend);

@@ -125,11 +125,7 @@ fn load_card_step(
             .filter(|tensor| EmbedTable::gathers(tensor.ggml_type()))
             .map_or(0, |tensor| tensor.byte_len())
     };
-    let spec_reserve: u64 = if dflash2 {
-        2 * 1024 * 1024 * 1024
-    } else {
-        0
-    };
+    let spec_reserve: u64 = if dflash2 { 2 * 1024 * 1024 * 1024 } else { 0 };
     let base_free = DEVICE
         .runtime_overhead_floor
         .max(DEVICE.embedding_table_reserve)
@@ -534,7 +530,8 @@ impl PartHost for CardHost {
     }
 
     fn swap_part(&mut self, part: &mut Self::Part) {
-        self.stepper.swap_part_cursor(&mut part.fed, &mut part.failed);
+        self.stepper
+            .swap_part_cursor(&mut part.fed, &mut part.failed);
         self.stepper.device_mut().step.swap_part(part);
     }
 
@@ -656,8 +653,13 @@ impl DeviceStep for CardDevice {
     const OPERATION: &'static str = "lineage_logits";
 
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
-        let rows = self.projector.rows(&self.embd, tokens)?;
-        self.step.prefill(&rows, pos)
+        let mut cursor = pos;
+        for chunk in tokens.chunks(PREFILL_ROWS) {
+            let rows = self.projector.rows(&self.embd, chunk)?;
+            self.step.prefill(&rows, cursor)?;
+            cursor = cursor.saturating_add(chunk.len());
+        }
+        Ok(())
     }
 
     fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
