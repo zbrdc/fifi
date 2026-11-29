@@ -1276,7 +1276,7 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
     case kTypeQ4K: {
         const int n_sb = k / 256;
         const bool a16 = aligned(w, 16u) && (!HasGate || aligned(g, 16u));
-        const bool wide32 = HasGate && total_rows <= 4096 && n_sb >= 8 && ((n_sb & 3) == 0);
+        const bool wide32 = total_rows <= 4096 && n_sb >= 8 && ((n_sb & 3) == 0);
         if (wide32) {
             const dim3 grid = grid_for(32);
             if (a16) {

@@ -39,12 +39,12 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 /* Sum of v over the block, returned to every thread: the order of kern::block_sum (ops.cu),
- * restated here so the f32 sum of squares is bit-identical to add_rmsnorm_pack_k's. */
+ * restated here so the f32 sum of squares is bit-identical to add_rmsnorm_pack_k's. Called once
+ * per kernel launch, so no leading barrier is needed before writing red[warp]. */
 __device__ __forceinline__ float block_sum(float v) {
   __shared__ float red[32];
   v = warp_sum(v);
   int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  __syncthreads();  // earlier callers may still be reading red
   if (lane == 0) red[warp] = v;
   __syncthreads();
   v = lane < (int)blockDim.x / 32 ? red[lane] : 0.f;
@@ -68,6 +68,84 @@ __global__ void add_rmsnorm_q8_k(float *base_h, const float *base_delta, const f
   float *h = base_h + r * h_stride;
   const float *delta = base_delta != NULL ? base_delta + r * n : NULL;
   float *norm_out = base_norm_out + r * n;
+  const int nwarps = (int)blockDim.x / 32;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+
+  /* Fast bit-identical register-cached path for n == 2048 at 256 threads: overlaps cold DRAM
+   * norm-weight loads (__ldg) with the residual add and block_sum, and eliminates the second
+   * global load of h[i]. Since threadIdx.x + k * 256 == (warp + k * 8) * 32 + lane, Pass 2
+   * consumes the exact register values produced by Pass 1 in identical order. */
+  if (n == 2048 && blockDim.x == kThreads) {
+    float v_reg[8];
+    float w_reg[8];
+    float ss = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int i = (int)threadIdx.x + k * kThreads;
+      float v = h[i];
+      w_reg[k] = __ldg(&w[i]);
+      if (delta) {
+        v += __ldg(&delta[i]);
+        h[i] = v;
+      }
+      v_reg[k] = v;
+      ss += v * v;
+    }
+    const float rstd = rsqrtf(block_sum(ss) / 2048.0f + eps);
+    if constexpr (WriteQ8) {
+      block_q8_1 *y = base_y + r * (2048 / kQk8_1);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int64_t b = (int64_t)warp + (int64_t)k * 8;
+        const int i = (int)threadIdx.x + k * kThreads;
+        const float xi = v_reg[k] * rstd * w_reg[k];
+        norm_out[i] = xi;
+        store_q8_1_block_mode<RoundedQ8>(&y[b], xi);
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int i = (int)threadIdx.x + k * kThreads;
+        norm_out[i] = v_reg[k] * rstd * w_reg[k];
+      }
+    }
+    return;
+  }
+
+  /* General register-cached path for n <= 4096 (at most 16 iterations at 256 threads). */
+  if (n <= 4096) {
+    float v_reg[16];
+    float w_reg[16];
+    float ss = 0.f;
+    for (int k = 0, i = (int)threadIdx.x; i < n; ++k, i += (int)blockDim.x) {
+      float v = h[i];
+      w_reg[k] = __ldg(&w[i]);
+      if (delta) {
+        v += __ldg(&delta[i]);
+        h[i] = v;
+      }
+      v_reg[k] = v;
+      ss += v * v;
+    }
+    const float rstd = rsqrtf(block_sum(ss) / n + eps);
+    if constexpr (WriteQ8) {
+      block_q8_1 *y = base_y + r * (padded / kQk8_1);
+      for (int k = 0;; ++k) {
+        const int64_t b = (int64_t)warp + (int64_t)k * nwarps;
+        if (b >= padded / kQk8_1) break;
+        const int i = (int)(b * kQk8_1) + lane;
+        const float xi = i < n ? v_reg[k] * rstd * w_reg[k] : 0.0f;
+        if (i < n) norm_out[i] = xi;
+        store_q8_1_block_mode<RoundedQ8>(&y[b], xi);
+      }
+    } else {
+      for (int k = 0, i = (int)threadIdx.x; i < n; ++k, i += (int)blockDim.x) {
+        norm_out[i] = v_reg[k] * rstd * w_reg[k];
+      }
+    }
+    return;
+  }
+
   float ss = 0.f;
   for (int i = threadIdx.x; i < n; i += blockDim.x) {
     float v = h[i];
@@ -80,8 +158,6 @@ __global__ void add_rmsnorm_q8_k(float *base_h, const float *base_delta, const f
   float rstd = rsqrtf(block_sum(ss) / n + eps);
   if constexpr (WriteQ8) {
     block_q8_1 *y = base_y + r * (padded / kQk8_1);
-    const int nwarps = (int)blockDim.x / 32;
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     for (int64_t b = warp; b < padded / kQk8_1; b += nwarps) {
       const int i = (int)(b * kQk8_1) + lane;
       const float xi = i < n ? h[i] * rstd * w[i] : 0.0f;

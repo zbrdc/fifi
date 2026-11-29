@@ -488,6 +488,50 @@ impl<'m, M: Model<D>, D: Device> DeviceWalk<'m, M, D> {
     }
 }
 
+/// Returns the `(role, tensor_name)` pairs that consume `core.normed` inside `mixer` when
+/// every consumer of `core.normed` in that mixer routes through `project_role_into`. Returns
+/// `None` for mixers that read `core.normed_q8` through another path (e.g. per-channel delta,
+/// latent, relative), so `read` never skips `q8_1` packing for them.
+fn mixer_input_roles(mixer: &Mixer) -> Option<Vec<(&'static str, String)>> {
+    match mixer {
+        Mixer::Delta { names, .. } => match &names.rule {
+            delta::RuleNames::Heads { inputs } => {
+                let roles = ["attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha"];
+                if inputs.is_empty() || inputs.len() > roles.len() {
+                    return None;
+                }
+                Some(
+                    roles
+                        .into_iter()
+                        .zip(inputs.iter().cloned())
+                        .collect(),
+                )
+            }
+            delta::RuleNames::Channels { .. } => None,
+        },
+        Mixer::Attend {
+            scoring: attend::Scoring::Rotary { stem },
+            ..
+        } => Some(vec![
+            ("attn_q", format!("{stem}.attn_q.weight")),
+            ("attn_k", format!("{stem}.attn_k.weight")),
+            ("attn_v", format!("{stem}.attn_v.weight")),
+        ]),
+        _ => None,
+    }
+}
+
+/// True when every mixer input projection reading `core.normed` uses f32 rows directly
+/// (either `io.exact` or `matvec_dq`), so packing `core.normed_q8` in `read` is dead work.
+fn mixer_skips_q8<D: Device>(io: &StepIo<'_, D>, mixer: &Mixer, n: usize) -> bool {
+    let Some(pairs) = mixer_input_roles(mixer) else {
+        return false;
+    };
+    pairs
+        .iter()
+        .all(|(role, name)| io.native(name).is_ok_and(|w| !io.role_reads_q8(role, w, n)))
+}
+
 #[cfg(feature = "native-cuda")]
 impl<M: Model> Visits for Walk<'_, M> {
     fn range(&self) -> std::ops::Range<usize> {
@@ -582,12 +626,13 @@ impl<M: Model> Visits for Walk<'_, M> {
                 delta,
                 weight: io.raw(weight)?.slice(0, h * 4)?,
             };
-            io.norm(
-                n,
-                norm,
-                core.normed.range(0, n * h * 4)?,
-                core.normed_q8.range(0, q8(h, n))?,
-            )?;
+            let y = core.normed.range(0, n * h * 4)?;
+            let q8_out = core.normed_q8.range(0, q8(h, n))?;
+            if half == Half::Mixer && mixer_skips_q8(&m.io(m.exact(n)), &layer.mixer, n) {
+                io.norm_f32(n, norm, y, q8_out)?;
+            } else {
+                io.norm(n, norm, y, q8_out)?;
+            }
         }
         m.tap(visit, half, Stage::Read)
     }
@@ -748,12 +793,13 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 delta,
                 weight: D::range_slice(io.raw(weight)?, 0, h * 4)?,
             };
-            io.norm(
-                n,
-                norm,
-                D::buffer_range(&core.normed, 0, n * h * 4)?,
-                D::buffer_range(&core.normed_q8, 0, q8(h, n))?,
-            )?;
+            let y = D::buffer_range(&core.normed, 0, n * h * 4)?;
+            let q8_out = D::buffer_range(&core.normed_q8, 0, q8(h, n))?;
+            if half == Half::Mixer && mixer_skips_q8(&m.io(m.exact(n)), &layer.mixer, n) {
+                io.norm_f32(n, norm, y, q8_out)?;
+            } else {
+                io.norm(n, norm, y, q8_out)?;
+            }
         }
         m.tap(visit, half, Stage::Read)
     }
@@ -974,5 +1020,80 @@ mod dense_tensor_tests {
                 "blk.0.attn_output.weight",
             ]
         );
+    }
+
+    #[test]
+    fn mixer_input_roles_covers_only_project_role_into_mixers() {
+        use crate::family::step::delta::{DeltaNames, RuleNames};
+        let split_delta = Mixer::Delta {
+            names: Box::new(DeltaNames::split("blk.0")),
+            slot: 0,
+        };
+        assert_eq!(
+            mixer_input_roles(&split_delta),
+            Some(vec![
+                ("attn_qkv", "blk.0.attn_qkv.weight".to_owned()),
+                ("attn_gate", "blk.0.attn_gate.weight".to_owned()),
+                ("ssm_beta", "blk.0.ssm_beta.weight".to_owned()),
+                ("ssm_alpha", "blk.0.ssm_alpha.weight".to_owned()),
+            ])
+        );
+
+        let fused_delta = Mixer::Delta {
+            names: Box::new(DeltaNames::fused("blk.1")),
+            slot: 1,
+        };
+        assert_eq!(
+            mixer_input_roles(&fused_delta),
+            Some(vec![
+                ("attn_qkv", "blk.1.attn_qkv_gate.weight".to_owned()),
+                ("attn_gate", "blk.1.ssm_beta_alpha.weight".to_owned()),
+            ])
+        );
+
+        let rotary = Mixer::Attend {
+            scoring: attend::Scoring::Rotary {
+                stem: "blk.3".to_owned(),
+            },
+            slot: 0,
+        };
+        assert_eq!(
+            mixer_input_roles(&rotary),
+            Some(vec![
+                ("attn_q", "blk.3.attn_q.weight".to_owned()),
+                ("attn_k", "blk.3.attn_k.weight".to_owned()),
+                ("attn_v", "blk.3.attn_v.weight".to_owned()),
+            ])
+        );
+
+        // Mixers whose consumers do not all route through `project_role_into` must return None
+        // so `read` never skips `q8_1` packing for them.
+        let channel_delta = Mixer::Delta {
+            names: Box::new(DeltaNames {
+                rule: RuleNames::Channels {
+                    inputs: ["q", "k", "v", "g"].map(str::to_owned),
+                    decay_a: "a".to_owned(),
+                    decay_b: "b".to_owned(),
+                    rank: 16,
+                    beta: "beta".to_owned(),
+                    delta: "delta".to_owned(),
+                    lower_bound: -10.0,
+                    norm_eps: 1e-6,
+                },
+                out: "o".to_owned(),
+                conv: "c".to_owned(),
+                a: "sa".to_owned(),
+                dt_bias: "dt".to_owned(),
+                norm: "n".to_owned(),
+            }),
+            slot: 0,
+        };
+        assert_eq!(mixer_input_roles(&channel_delta), None);
+
+        let relative = Mixer::Attend {
+            scoring: attend::Scoring::Relative,
+            slot: 0,
+        };
+        assert_eq!(mixer_input_roles(&relative), None);
     }
 }

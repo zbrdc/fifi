@@ -233,6 +233,28 @@ pub(crate) trait Device: Copy + 'static {
         q8_out: Self::Range<'_>,
     ) -> Result<(), EngError>;
 
+    /// RMS norm writing f32 `y` only (skipping dead `q8_1` packing when downstream projections
+    /// read f32 rows). Backends without a distinct f32-only path fall back to [`Self::norm`].
+    fn norm_f32(
+        io: &StepIo<'_, Self>,
+        n: usize,
+        norm: Norm<'_, '_, Self>,
+        y: Self::Range<'_>,
+        q8_out: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Self::norm(io, n, norm, y, q8_out)
+    }
+
+    /// Whether [`Self::project_role_into`] reads `x.q8` for `(role, weight, n)`.
+    fn role_reads_q8(
+        _io: &StepIo<'_, Self>,
+        _role: &str,
+        _weight: &Self::Weight,
+        _n: usize,
+    ) -> bool {
+        true
+    }
+
     fn project_role_into(
         io: &StepIo<'_, Self>,
         _role: &str,
@@ -861,6 +883,22 @@ impl<'a, D: Device> StepIo<'a, D> {
         D::norm(self, n, norm, y, q8_out)
     }
 
+    /// [`Self::norm`] skipping `q8_1` packing when no downstream op consumes `q8_out`.
+    pub(crate) fn norm_f32(
+        &self,
+        n: usize,
+        norm: Norm<'_, '_, D>,
+        y: D::Range<'_>,
+        q8_out: D::Range<'_>,
+    ) -> Result<(), EngError> {
+        D::norm_f32(self, n, norm, y, q8_out)
+    }
+
+    /// Whether `project_role_into` consumes `x.q8` for `(role, weight, n)`.
+    pub(crate) fn role_reads_q8(&self, role: &str, weight: &D::Weight, n: usize) -> bool {
+        D::role_reads_q8(self, role, weight, n)
+    }
+
     /// [`Self::norm`] of whole buffers with no added rows.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn norm_rows(
@@ -1058,6 +1096,42 @@ impl Device for Cuda {
             return io.ctx.add_rmsnorm_q8_wide(io.stream, call);
         }
         io.ctx.add_rmsnorm_q8(io.stream, call)
+    }
+
+    fn norm_f32(
+        io: &StepIo<'_, Cuda>,
+        n: usize,
+        norm: Norm<'_, '_, Cuda>,
+        y: DeviceRange<'_>,
+        q8_out: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let call = AddNormQ8Call {
+            n: norm.d,
+            eps: norm.eps,
+            h: norm.x,
+            delta: norm.delta,
+            weight: norm.weight,
+            norm_out: y,
+            q8: q8_out,
+            rows: n,
+        };
+        io.ctx.add_rmsnorm_f32(io.stream, call)
+    }
+
+    fn role_reads_q8(
+        io: &StepIo<'_, Cuda>,
+        role: &str,
+        weight: &NativeWeight,
+        n: usize,
+    ) -> bool {
+        if io.exact {
+            return false;
+        }
+        let dq = n == 1
+            && crate::kernels::cuda::resident::matvec_dq::decode_dq_role_enabled(role)
+            && crate::kernels::cuda::resident::matvec_dq::serves(weight.quant())
+            && weight.k().is_multiple_of(256);
+        !dq
     }
 
     fn project_role_into(

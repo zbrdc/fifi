@@ -331,7 +331,11 @@ impl<'a> LoopStep<'a> {
             eps: shape.eps,
             rot_dims: rope.dims,
             freq_base: rope.freq_base,
-            row_splits: MAX_SPLITS,
+            row_splits: if q8_kv {
+                crate::kernels::cuda::resident::attn_decode::AttnSplit::Q8.max_splits
+            } else {
+                MAX_SPLITS
+            },
         };
         let dims = delta::Dims {
             key_heads: shape.delta_key_heads,
