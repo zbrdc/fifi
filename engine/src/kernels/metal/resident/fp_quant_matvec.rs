@@ -13,7 +13,10 @@ use super::{RANGE_ALIGN, overlaps, require_range};
 
 const SOURCE: &str = include_str!("../native/fp_quant_matvec.metal");
 const KERNEL: &str = "fp_quant_matvec";
-const THREADGROUP_WIDTH: usize = 32;
+const KERNEL_ACT: &str = "fp_quant_softcap_swiglu";
+const KERNEL_WADD: &str = "fp_quant_weighted_add";
+const ROWS_PER_THREADGROUP: usize = 8;
+const THREADGROUP_WIDTH: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FpQuantMode {
@@ -118,13 +121,96 @@ impl Frame {
     pub(crate) fn fp_quant_matvec(&mut self, call: FpQuantMatvecCall<'_>) -> Result<(), EngError> {
         let plan = plan_fp_quant_matvec(self.shared(), call)?;
         let kernel = self.shared().kernel(KERNEL, SOURCE)?;
-        let grid: Grid = [plan.rows * THREADGROUP_WIDTH, 1, 1];
+        let grid: Grid = [
+            plan.rows.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP_WIDTH,
+            1,
+            1,
+        ];
         self.encode(
             &kernel,
             &plan.bindings,
             &plan.params.bytes(),
             grid,
             [THREADGROUP_WIDTH, 1, 1],
+            1,
+        )
+    }
+
+    pub(crate) fn fp_quant_softcap_swiglu(
+        &mut self,
+        pairs: DeviceRange<'_>,
+        out: DeviceRange<'_>,
+        n_pairs: usize,
+        gate_cap: f32,
+        up_cap: f32,
+    ) -> Result<(), EngError> {
+        if n_pairs == 0
+            || !gate_cap.is_finite()
+            || gate_cap <= 0.0
+            || !up_cap.is_finite()
+            || up_cap <= 0.0
+        {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal fp_quant_softcap_swiglu params: n_pairs={n_pairs} caps=({gate_cap}, {up_cap})"
+            )));
+        }
+        let shared = self.shared();
+        require_range(shared, "pairs", &pairs, n_pairs * 8, RANGE_ALIGN)?;
+        require_range(shared, "out", &out, n_pairs * 4, RANGE_ALIGN)?;
+        if overlaps(&out, &pairs) {
+            return Err(EngError::BadRequest(
+                "fp_quant_softcap_swiglu out overlaps pairs".to_owned(),
+            ));
+        }
+        let mut params = [0u8; 16];
+        params[0..4].copy_from_slice(&(n_pairs as u32).to_le_bytes());
+        params[4..8].copy_from_slice(&gate_cap.to_bits().to_le_bytes());
+        params[8..12].copy_from_slice(&up_cap.to_bits().to_le_bytes());
+        let kernel = shared.kernel(KERNEL_ACT, SOURCE)?;
+        let tg = 256usize.min(n_pairs.next_multiple_of(32));
+        let grid: Grid = [n_pairs.div_ceil(tg) * tg, 1, 1];
+        self.encode(
+            &kernel,
+            &[pairs.binding(), out.binding()],
+            &params,
+            grid,
+            [tg, 1, 1],
+            1,
+        )
+    }
+
+    pub(crate) fn fp_quant_weighted_add(
+        &mut self,
+        dst: DeviceRange<'_>,
+        src: DeviceRange<'_>,
+        len: usize,
+        scale: f32,
+    ) -> Result<(), EngError> {
+        if len == 0 || !scale.is_finite() {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal fp_quant_weighted_add params: len={len} scale={scale}"
+            )));
+        }
+        let shared = self.shared();
+        require_range(shared, "dst", &dst, len * 4, RANGE_ALIGN)?;
+        require_range(shared, "src", &src, len * 4, RANGE_ALIGN)?;
+        if overlaps(&dst, &src) {
+            return Err(EngError::BadRequest(
+                "fp_quant_weighted_add dst overlaps src".to_owned(),
+            ));
+        }
+        let mut params = [0u8; 16];
+        params[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        params[4..8].copy_from_slice(&scale.to_bits().to_le_bytes());
+        let kernel = shared.kernel(KERNEL_WADD, SOURCE)?;
+        let tg = 256usize.min(len.next_multiple_of(32));
+        let grid: Grid = [len.div_ceil(tg) * tg, 1, 1];
+        self.encode(
+            &kernel,
+            &[dst.binding(), src.binding()],
+            &params,
+            grid,
+            [tg, 1, 1],
             1,
         )
     }
@@ -224,7 +310,8 @@ mod tests {
     fn metal_fp_quant_matvec_matches_cpu_for_nvfp4_and_mxfp8() {
         let ctx = MetalContext::new().expect("metal context");
         let rows = 17usize;
-        let cols = 64usize;
+        // 544 = 34*16 = 17*32: exercises multi-wave SIMD loop and tail groups for both NVFP4 and MXFP8.
+        let cols = 544usize;
         let x: Vec<f32> = (0..cols).map(|i| ((i % 11) as f32 - 5.0) * 0.13).collect();
         let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         let x_buf = ctx.upload(&x_bytes).expect("upload x");
@@ -273,7 +360,7 @@ mod tests {
         let got = read_f32(&y_buf, rows);
         for (r, (&g, &e)) in got.iter().zip(&expected).enumerate() {
             assert!(
-                (g - e).abs() <= 1e-4,
+                (g - e).abs() <= 1e-4_f32.max(e.abs() * 1e-4),
                 "nvfp4 row {r}: got {g}, expected {e}"
             );
         }
@@ -318,8 +405,68 @@ mod tests {
         let got8 = read_f32(&y_buf, rows);
         for (r, (&g, &e)) in got8.iter().zip(&expected8).enumerate() {
             assert!(
-                (g - e).abs() <= 1e-4,
+                (g - e).abs() <= 1e-4_f32.max(e.abs() * 1e-4),
                 "mxfp8 row {r}: got {g}, expected {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn metal_fp_quant_softcap_swiglu_and_weighted_add_match_cpu() {
+        let ctx = MetalContext::new().expect("metal context");
+        let n_pairs = 517usize;
+        let gate_cap = 30.0f32;
+        let up_cap = 25.0f32;
+        let pairs: Vec<f32> = (0..n_pairs * 2)
+            .map(|i| (((i * 29 + 7) % 101) as f32 - 50.0) * 0.35)
+            .collect();
+        let pairs_bytes: Vec<u8> = pairs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let pairs_buf = ctx.upload(&pairs_bytes).expect("upload pairs");
+        let act_buf = ctx.allocate(n_pairs * 4).expect("alloc act");
+
+        let dst_init: Vec<f32> = (0..n_pairs).map(|i| (i as f32) * 0.01 - 2.0).collect();
+        let dst_bytes: Vec<u8> = dst_init.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let dst_buf = ctx.upload(&dst_bytes).expect("upload dst");
+        let scale = 0.4375f32;
+
+        let mut frame = ctx.frame();
+        frame
+            .fp_quant_softcap_swiglu(
+                pairs_buf.range(0, n_pairs * 8).expect("pairs range"),
+                act_buf.range(0, n_pairs * 4).expect("act range"),
+                n_pairs,
+                gate_cap,
+                up_cap,
+            )
+            .expect("encode softcap swiglu");
+        frame
+            .fp_quant_weighted_add(
+                dst_buf.range(0, n_pairs * 4).expect("dst range"),
+                act_buf.range(0, n_pairs * 4).expect("src range"),
+                n_pairs,
+                scale,
+            )
+            .expect("encode weighted add");
+        frame.drain().expect("drain frame");
+
+        let got_act = read_f32(&act_buf, n_pairs);
+        let got_dst = read_f32(&dst_buf, n_pairs);
+        for i in 0..n_pairs {
+            let g_in = pairs[i * 2];
+            let u_in = pairs[i * 2 + 1];
+            let g = gate_cap * (g_in / gate_cap).tanh();
+            let u = up_cap * (u_in / up_cap).tanh();
+            let want_act = g * (1.0 / (1.0 + (-g_in).exp())) * u;
+            let want_dst = dst_init[i] + scale * want_act;
+            assert!(
+                (got_act[i] - want_act).abs() <= 1e-5 * want_act.abs().max(1.0),
+                "softcap_swiglu[{i}]: got {} want {want_act}",
+                got_act[i]
+            );
+            assert!(
+                (got_dst[i] - want_dst).abs() <= 1e-5 * want_dst.abs().max(1.0),
+                "weighted_add[{i}]: got {} want {want_dst}",
+                got_dst[i]
             );
         }
     }

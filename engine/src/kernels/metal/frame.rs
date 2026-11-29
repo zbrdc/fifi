@@ -141,7 +141,7 @@ impl Frame {
     /// Encodes a fill of `range` with zero bytes into the frame, behind the work it encoded
     /// before: the next dispatch reads the zeros. The device fills; the host neither waits
     /// nor copies. The reset of a state's buffers is this call at the beginning of a frame.
-    pub(super) fn zero(&mut self, range: &DeviceRange<'_>) -> Result<(), EngError> {
+    pub(crate) fn zero(&mut self, range: &DeviceRange<'_>) -> Result<(), EngError> {
         if range.owner() != self.shared.id() {
             return Err(EngError::BadRequest(format!(
                 "the fill needs a range in a buffer of its own Metal context; the range holds {} bytes at offset {} of another adapter",

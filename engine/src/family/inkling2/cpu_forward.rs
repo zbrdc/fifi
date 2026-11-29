@@ -1059,6 +1059,21 @@ impl CpuForward {
         {
             return Ok(output);
         }
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Some((metal, meta, bytes)) = self.weights.metal_ref()
+            && let Some(output) = metal.batched_experts(
+                meta,
+                bytes,
+                [&gate_up, &down],
+                &route.selected,
+                input,
+                self.hidden(),
+                [self.math.mlp_gate_softcap, self.math.mlp_up_softcap],
+                |id| route.weight(id, self.math.route_scale),
+            )?
+        {
+            return Ok(output);
+        }
         let activation = self.weights.activate(input)?;
         let mut output = vec![0.0; self.hidden()];
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]

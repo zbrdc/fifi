@@ -19,6 +19,22 @@ struct FpQuantParams {
   uint _pad1;
 };
 
+struct InklingActParams {
+  uint n_pairs;
+  float gate_cap;
+  float up_cap;
+  uint _pad;
+};
+
+struct WeightedAddParams {
+  uint len;
+  float scale;
+  uint _pad0;
+  uint _pad1;
+};
+
+constant constexpr uint kFpGroups = 8u;
+
 constant float kE2M1[16] = {
     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
@@ -51,9 +67,11 @@ kernel void fp_quant_matvec(device const uchar *codes_base [[buffer(0)]],
                             device const float *x [[buffer(2)]],
                             device float *y [[buffer(3)]],
                             constant FpQuantParams &p [[buffer(4)]],
-                            uint lane [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint group [[simdgroup_index_in_threadgroup]],
                             uint gid [[threadgroup_position_in_grid]]) {
-  if (gid >= p.rows) return;
+  const uint row = gid * kFpGroups + group;
+  if (row >= p.rows) return;
   device const uchar *codes = codes_base + size_t(p.codes_off);
   device const uchar *scales = scales_base + size_t(p.scales_off);
   float acc = 0.0f;
@@ -61,27 +79,35 @@ kernel void fp_quant_matvec(device const uchar *codes_base [[buffer(0)]],
   if (p.mode == 0u) {
     // NVFP4: group size 16, 8 packed bytes + 1 E4M3FN scale per group.
     const uint n_groups = p.cols >> 4u;
-    const size_t row_code_off = size_t(gid) * size_t(p.cols >> 1u);
-    const size_t row_scale_off = size_t(gid) * size_t(n_groups);
+    const size_t row_code_off = size_t(row) * size_t(p.cols >> 1u);
+    const size_t row_scale_off = size_t(row) * size_t(n_groups);
     for (uint g = lane; g < n_groups; g += 32u) {
       const float sc = decode_e4m3(scales[row_scale_off + size_t(g)]);
       const size_t c_off = row_code_off + size_t(g) * 8u;
-      const uint x_off = g << 4u;
-      float gdot = 0.0f;
-      for (uint b = 0u; b < 8u; ++b) {
-        const uchar packed = codes[c_off + size_t(b)];
-        const float w0 = kE2M1[packed & 0x0fu];
-        const float w1 = kE2M1[packed >> 4u];
-        gdot = fma(w0, x[x_off + (b << 1u)], gdot);
-        gdot = fma(w1, x[x_off + (b << 1u) + 1u], gdot);
-      }
+      const uchar4 c0 = uchar4(*(device const packed_uchar4 *)(codes + c_off));
+      const uchar4 c1 = uchar4(*(device const packed_uchar4 *)(codes + c_off + 4u));
+      device const float *xp = x + (g << 4u);
+      const float4 x0 = float4(*(device const packed_float4 *)(xp + 0u));
+      const float4 x1 = float4(*(device const packed_float4 *)(xp + 4u));
+      const float4 x2 = float4(*(device const packed_float4 *)(xp + 8u));
+      const float4 x3 = float4(*(device const packed_float4 *)(xp + 12u));
+      const float4 w0 = float4(kE2M1[c0.x & 0x0fu], kE2M1[c0.x >> 4u],
+                               kE2M1[c0.y & 0x0fu], kE2M1[c0.y >> 4u]);
+      const float4 w1 = float4(kE2M1[c0.z & 0x0fu], kE2M1[c0.z >> 4u],
+                               kE2M1[c0.w & 0x0fu], kE2M1[c0.w >> 4u]);
+      const float4 w2 = float4(kE2M1[c1.x & 0x0fu], kE2M1[c1.x >> 4u],
+                               kE2M1[c1.y & 0x0fu], kE2M1[c1.y >> 4u]);
+      const float4 w3 = float4(kE2M1[c1.z & 0x0fu], kE2M1[c1.z >> 4u],
+                               kE2M1[c1.w & 0x0fu], kE2M1[c1.w >> 4u]);
+      const float gdot = (metal::dot(w0, x0) + metal::dot(w1, x1)) +
+                         (metal::dot(w2, x2) + metal::dot(w3, x3));
       acc = fma(sc, gdot, acc);
     }
   } else {
     // MXFP8: group size 32, 32 E4M3FN bytes + 1 E8M0 scale per group.
     const uint n_groups = p.cols >> 5u;
-    const size_t row_code_off = size_t(gid) * size_t(p.cols);
-    const size_t row_scale_off = size_t(gid) * size_t(n_groups);
+    const size_t row_code_off = size_t(row) * size_t(p.cols);
+    const size_t row_scale_off = size_t(row) * size_t(n_groups);
     for (uint g = lane; g < n_groups; g += 32u) {
       const float sc = decode_e8m0(scales[row_scale_off + size_t(g)]);
       const size_t c_off = row_code_off + size_t(g) * 32u;
@@ -96,6 +122,29 @@ kernel void fp_quant_matvec(device const uchar *codes_base [[buffer(0)]],
 
   const float sum = simd_sum(acc);
   if (lane == 0u) {
-    y[gid] = sum * p.outer;
+    y[row] = sum * p.outer;
   }
+}
+
+static inline float inkling_softcap(float x, float cap) {
+  return cap * precise::tanh(precise::divide(x, cap));
+}
+
+kernel void fp_quant_softcap_swiglu(device const float *pairs [[buffer(0)]],
+                                    device float *out [[buffer(1)]],
+                                    constant InklingActParams &p [[buffer(2)]],
+                                    uint tid [[thread_position_in_grid]]) {
+  if (tid >= p.n_pairs) return;
+  const float gate = pairs[2u * tid];
+  const float up = pairs[2u * tid + 1u];
+  const float sig = precise::divide(1.0f, 1.0f + precise::exp(-gate));
+  out[tid] = inkling_softcap(gate, p.gate_cap) * sig * inkling_softcap(up, p.up_cap);
+}
+
+kernel void fp_quant_weighted_add(device float *dst [[buffer(0)]],
+                                  device const float *src [[buffer(1)]],
+                                  constant WeightedAddParams &p [[buffer(2)]],
+                                  uint tid [[thread_position_in_grid]]) {
+  if (tid >= p.len) return;
+  dst[tid] = fma(p.scale, src[tid], dst[tid]);
 }

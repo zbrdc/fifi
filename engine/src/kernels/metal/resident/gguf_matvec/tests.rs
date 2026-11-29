@@ -659,6 +659,29 @@ fn gguf_matvec_decode_ab_bandwidth() {
         ),
     ];
     let iters = 32usize;
+    // Spin the GPU briefly so M4 Max DVFS ramps out of idle P-state before case 0.
+    {
+        let spin_w = ctx
+            .upload(&make_blocks(MetalQuantType::Q80, 16384, 2048, 777))
+            .unwrap();
+        let spin_x = upload_f32s(&ctx, &vec![0.05f32; 2048]);
+        let spin_y = upload_f32s(&ctx, &vec![0.0f32; 16384]);
+        let mut spin = ctx.frame();
+        for _ in 0..32 {
+            spin.gguf_matvec_mode(
+                GgufMatvecCall {
+                    shape: DenseGemvShape::packed(1, 16384, 2048),
+                    quant: MetalQuantType::Q80,
+                    w: spin_w.range(0, spin_w.bytes()).unwrap(),
+                    x: spin_x.range(0, spin_x.bytes()).unwrap(),
+                    y: spin_y.range(0, spin_y.bytes()).unwrap(),
+                },
+                MatvecDecodeMode::Vec1,
+            )
+            .unwrap();
+        }
+        spin.drain().unwrap();
+    }
     for (label, quant, rows, cols) in cases {
         let w_bytes = make_blocks(quant, rows, cols, 12345);
         let bytes_moved = w_bytes.len() as f64;

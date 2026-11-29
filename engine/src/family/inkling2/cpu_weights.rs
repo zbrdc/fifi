@@ -2,6 +2,8 @@
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use super::cuda_projection::{CudaProjection, DenseUpload};
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+use crate::family::step::inkling_metal::MetalSafetensorsProjection as MetalProj;
 
 use std::{borrow::Cow, ops::Range, path::Path};
 
@@ -21,7 +23,7 @@ pub(super) struct NativeWeights {
     metadata: ShardReader,
     // Declared before `mapping` so Metal unregisters wrapped pages before munmap.
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    metal: Option<crate::family::step::inkling_metal::MetalSafetensorsProjection>,
+    metal: Option<MetalProj>,
     mapping: MappedFile,
     isa: Isa,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -78,6 +80,17 @@ impl Weights {
         {
             return output;
         }
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Some((metal, meta, bytes)) = self.metal_ref()
+            && let Some(output) = metal.attention_projections(
+                meta,
+                bytes,
+                inputs,
+                requests.map(|r| r.map(|p| (p.input, p.name, p.rows))),
+            )?
+        {
+            return Ok(output);
+        }
         let mut output = std::array::from_fn(|_| Vec::new());
         for (request, values) in requests.into_iter().zip(&mut output) {
             if let Some(p) = request {
@@ -107,6 +120,13 @@ impl Weights {
             if let Some(output) = output {
                 return output;
             }
+        }
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Some((metal, meta, bytes)) = self.metal_ref()
+            && let Some(output) =
+                metal.controller(meta, bytes, [down, gain, forget], x, [rank, hidden])?
+        {
+            return Ok(output);
         }
         let reduced = self.project(down, x, rank)?;
         Ok([
@@ -168,10 +188,17 @@ impl Weights {
         reason = "staged Metal path for Inkling 2 Mini qualification"
     )]
     pub(super) fn enable_metal(&mut self) -> Result<(), EngError> {
-        match self {
-            Self::Native(w) => w.enable_metal(),
-            Self::Gguf(_) => Err(bad("Metal safetensors path requires native Inkling shard")),
-        }
+        let Self::Native(w) = self else {
+            return Err(bad("Metal safetensors path requires native Inkling shard"));
+        };
+        w.metal = Some(MetalProj::open(w.mapping.as_ref())?);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn metal_ref(&self) -> Option<(&MetalProj, &ShardReader, &[u8])> {
+        let Self::Native(w) = self else { return None };
+        Some((w.metal.as_ref()?, &w.metadata, w.mapping.as_ref()))
     }
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -180,13 +207,8 @@ impl Weights {
         reason = "staged Metal telemetry for Inkling 2 Mini qualification"
     )]
     pub(super) fn metal_stats(&self) -> (usize, usize) {
-        match self {
-            Self::Native(w) => w
-                .metal
-                .as_ref()
-                .map_or((0, 0), |m| (m.live_bytes(), m.live_buffers())),
-            Self::Gguf(_) => (0, 0),
-        }
+        self.metal_ref()
+            .map_or((0, 0), |(m, _, _)| (m.live_bytes(), m.live_buffers()))
     }
 }
 
@@ -261,20 +283,6 @@ impl NativeWeights {
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             cuda: None,
         })
-    }
-
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    #[allow(
-        dead_code,
-        reason = "staged Metal path for Inkling 2 Mini qualification"
-    )]
-    pub(super) fn enable_metal(&mut self) -> Result<(), EngError> {
-        self.metal = Some(
-            crate::family::step::inkling_metal::MetalSafetensorsProjection::open(
-                self.mapping.as_ref(),
-            )?,
-        );
-        Ok(())
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -421,6 +429,10 @@ impl NativeWeights {
         input: &Activation,
         x: &[f32],
     ) -> Result<Vec<f32>, EngError> {
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Some(metal) = &self.metal {
+            return metal.single_expert(&self.metadata, self.mapping.as_ref(), name, expert, x);
+        }
         let weights = self.expert_matrix(name, expert)?;
         if x.len() != weights.shape[1] {
             return Err(bad(format!("invalid packed expert input for {name}")));
@@ -431,39 +443,6 @@ impl NativeWeights {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if let Some(cuda) = &self.cuda {
             return cuda.expert(name, expert, &weights, x);
-        }
-        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-        if let Some(metal) = &self.metal {
-            let [code_bytes, scale_bytes] = weights
-                .packing
-                .lengths(weights.shape)
-                .ok_or_else(|| bad(format!("invalid packed expert geometry for {name}")))?;
-            let codes_base = self
-                .metadata
-                .absolute_range(name)
-                .ok_or_else(|| bad(format!("missing {name}")))?
-                .start
-                + expert * code_bytes;
-            let scales_base = self
-                .metadata
-                .absolute_range(&format!("{name}_scale"))
-                .ok_or_else(|| bad(format!("missing {name}_scale")))?
-                .start
-                + expert * scale_bytes;
-            let mode = match weights.packing {
-                ExpertPacking::Nvfp4 => crate::kernels::metal::FpQuantMode::Nvfp4,
-                ExpertPacking::Mxfp8 => crate::kernels::metal::FpQuantMode::Mxfp8,
-            };
-            return metal.project_fp_quant(
-                self.mapping.as_ref(),
-                mode,
-                codes_base,
-                scales_base,
-                weights.shape[0],
-                weights.shape[1],
-                weights.outer,
-                x,
-            );
         }
         match weights.packing {
             ExpertPacking::Nvfp4 => {
