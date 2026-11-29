@@ -3,8 +3,11 @@
 
 use super::{
     ChatProtocol, ChatTemplate, IncrementalDecoder, PromptMessage, ProtocolKind, Role, Thinking,
-    TokenizerBundle, TokenizerParts, ToolCallSpec, ToolSpec, WarmTurnCache, nemotron,
-    toolcall::Start,
+    TokenizerBundle, TokenizerParts, ToolCallSpec, ToolSpec, WarmTurnCache, gemma, nemotron,
+    toolcall::{
+        MalformedCall, ParsedOutput, Start, ToolCall, ToolCallError, ToolCallParser, ToolSchemas,
+        parse_complete_for_protocol,
+    },
 };
 use crate::EngError;
 use serde_json::json;
@@ -32,19 +35,36 @@ fn msg(role: Role, content: &str) -> PromptMessage {
     }
 }
 
+fn gpt2_byte_char(byte: u8) -> char {
+    let direct = matches!(byte, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF);
+    if direct {
+        char::from(byte)
+    } else {
+        let mut rank = 0_u32;
+        for b in 0..byte {
+            if !matches!(b, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
+                rank += 1;
+            }
+        }
+        char::from_u32(256 + rank).expect("valid gpt2 unicode scalar")
+    }
+}
+
 fn build_synthetic_parts(
     extra_tokens: &[(&str, bool)],
     chat_template: &str,
     eos_token: &str,
 ) -> TokenizerParts {
-    let base_vocab = [
-        "<unk>", "p", "r", "o", "b", "e", "h", "i", "Ġ", "t", "n", "k", "\n",
-    ];
     let mut vocab = serde_json::Map::new();
-    for (idx, tok) in base_vocab.iter().enumerate() {
-        vocab.insert((*tok).to_string(), json!(idx));
+    vocab.insert("<unk>".to_string(), json!(0));
+    let mut next_id = 1_u32;
+    for byte in 0_u8..=255_u8 {
+        let key = gpt2_byte_char(byte).to_string();
+        if !vocab.contains_key(&key) {
+            vocab.insert(key, json!(next_id));
+            next_id += 1;
+        }
     }
-    let mut next_id = base_vocab.len() as u32;
     let mut added_tokens = Vec::new();
     let mut all_added: Vec<(&str, bool)> = vec![
         ("<|im_start|>", true),
@@ -77,20 +97,6 @@ fn build_synthetic_parts(
             "normalized": false,
         }));
     }
-    let mut ascii_vocab = vocab;
-    for byte in 32_u8..=126_u8 {
-        let ch = (byte as char).to_string();
-        if !ascii_vocab.contains_key(&ch) {
-            ascii_vocab.insert(ch, json!(next_id));
-            next_id += 1;
-        }
-    }
-    for extra in ["Ċ", "Ġ", "Ã", "©", "ð", "Ÿ", "”", "¥", "æ", "—", "¥"] {
-        if !ascii_vocab.contains_key(extra) {
-            ascii_vocab.insert(extra.to_string(), json!(next_id));
-            next_id += 1;
-        }
-    }
     let tokenizer_json = serde_json::to_vec(&json!({
         "version": "1.0",
         "truncation": null,
@@ -119,7 +125,7 @@ fn build_synthetic_parts(
             "fuse_unk": false,
             "byte_fallback": false,
             "ignore_merges": false,
-            "vocab": ascii_vocab,
+            "vocab": vocab,
             "merges": []
         }
     }))
@@ -686,5 +692,481 @@ fn protocol_real_checkpoints_load_and_preserve_token_id_parity() {
         assert_eq!(dec.push(200_008).unwrap(), "<|content_thinking|>");
         assert_eq!(dec.push(200_010).unwrap(), "<|end_message|>");
         assert_eq!(dec.push(200_004).unwrap(), "<|content_text|>");
+    }
+}
+
+fn streaming_test_tools() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec(json!({
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                        "code_id": {"type": "string"}
+                    }
+                }
+            }
+        })),
+        ToolSpec(json!({
+            "type": "function",
+            "function": {
+                "name": "query",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": "integer"},
+                        "exact": {"type": "boolean"},
+                        "tags": {"type": "array"},
+                        "filter": {"type": "object"}
+                    }
+                }
+            }
+        })),
+    ]
+}
+
+fn assert_streaming_equivalence(
+    bundle: &TokenizerBundle,
+    start: Start,
+    schemas: &ToolSchemas,
+    sample: &str,
+) {
+    let protocol = bundle.protocol();
+    let expected = parse_complete_for_protocol(sample, start, schemas.clone(), "call_", protocol);
+
+    // 1. Every 2-way UTF-8 boundary split.
+    for split in 0..=sample.len() {
+        if sample.is_char_boundary(split) {
+            let mut parser =
+                ToolCallParser::for_protocol(start, schemas.clone(), "call_", protocol);
+            let mut events = parser.push(&sample[..split]);
+            events.extend(parser.push(&sample[split..]));
+            events.extend(parser.finish());
+            assert_eq!(
+                ParsedOutput::from_events(events),
+                expected,
+                "{:?} 2-way split at byte {split}",
+                protocol.kind
+            );
+        }
+    }
+
+    // 2. Fixed prime character strides (1, 2, 3, 5, 7).
+    let chars: Vec<char> = sample.chars().collect();
+    for stride in [1_usize, 2, 3, 5, 7] {
+        let mut parser = ToolCallParser::for_protocol(start, schemas.clone(), "call_", protocol);
+        let mut events = Vec::new();
+        for chunk in chars.chunks(stride) {
+            let piece: String = chunk.iter().collect();
+            events.extend(parser.push(&piece));
+        }
+        events.extend(parser.finish());
+        assert_eq!(
+            ParsedOutput::from_events(events),
+            expected,
+            "{:?} char stride {stride}",
+            protocol.kind
+        );
+    }
+
+    // 3. Token-by-token `IncrementalDecoder` (`bundle.chat_decoder()`) + `ToolCallParser`.
+    let ids = bundle.tokenizer().encode(sample).expect("encode sample");
+    let mut decoder = bundle.chat_decoder();
+    let mut parser = ToolCallParser::for_protocol(start, schemas.clone(), "call_", protocol);
+    let mut events = Vec::new();
+    for id in ids {
+        let decoded = decoder.push(id).expect("decoder push");
+        events.extend(parser.push(&decoded));
+    }
+    let tail = decoder.finish().expect("decoder finish");
+    events.extend(parser.push(&tail));
+    events.extend(parser.finish());
+    assert_eq!(
+        ParsedOutput::from_events(events),
+        expected,
+        "{:?} token-by-token chat_decoder equivalence",
+        protocol.kind
+    );
+}
+
+#[test]
+fn streaming_chunk_equivalence_holds_across_all_protocols_and_marker_splits() {
+    let schemas = ToolSchemas::from_tools(&streaming_test_tools());
+
+    // 1. Qwen & Raon-1 (`ThinkTag` + `QwenXml`, with non-special and `special: true` markers).
+    let qwen_sample = concat!(
+        "Plan 🔥 日本.\n</think>\n\n",
+        "Writing file <thi and calling.\n",
+        "<tool_call>\n<function=write_file>\n",
+        "<parameter=path>\nsrc/main.rs\n</parameter>\n",
+        "<parameter=content>\nfn main() {\n    println!(\"hi\");\n}\n</parameter>\n",
+        "<parameter=code_id>\n007\n</parameter>\n",
+        "</function>\n</tool_call>\n",
+        "<tool_call>\n<function=query>\n",
+        "<parameter=limit>\n10\n</parameter>\n",
+        "<parameter=exact>\ntrue\n</parameter>\n",
+        "<parameter=tags>\n[\"a\",\"b\"]\n</parameter>\n",
+        "</function>\n</tool_call>\n",
+        "<tool_call>\nbroken\n</tool_call>",
+        "Done <tool",
+    );
+    for (kind, special) in [(ProtocolKind::Qwen, false), (ProtocolKind::Raon1, true)] {
+        let tokens = [
+            ("<think>", special),
+            ("</think>", special),
+            ("<tool_call>", special),
+            ("</tool_call>", special),
+        ];
+        let bundle = TokenizerBundle::from_parts_for(
+            build_synthetic_parts(&tokens, QWEN_TEMPLATE, "<|im_end|>"),
+            None,
+            Vec::new(),
+            kind,
+        )
+        .unwrap();
+        assert_streaming_equivalence(&bundle, Start::Reasoning, &schemas, qwen_sample);
+    }
+
+    // 2. Gemma 4 (`GemmaChannel` + `GemmaCall`, including empty thought, quotes/braces/commas/UTF-8
+    // inside `<|"|>`, nested objects/arrays, malformed call, and trailing `<|chan` partial marker).
+    let gemma_tokens = [
+        ("<|think|>", true),
+        ("<|channel>", true),
+        ("<channel|>", true),
+        ("<|tool_call>", true),
+        ("<tool_call|>", true),
+        ("<|\"|>", true),
+        ("<|turn>", true),
+        ("<turn|>", true),
+    ];
+    let gemma = TokenizerBundle::from_parts_for(
+        build_synthetic_parts(&gemma_tokens, GEMMA4_TEMPLATE, "<turn|>"),
+        None,
+        Vec::new(),
+        ProtocolKind::Gemma4,
+    )
+    .unwrap();
+    let gemma_sample = concat!(
+        "<|channel>thought\nCheck 🔥 {x: 1} & plan.\n<channel|>",
+        "Running now.\n",
+        "<|tool_call>call:write_file{code_id:42,content:<|\"|>fn f() { a: 1, b: [2, \"x\"] }\nhéllo<|\"|>,path:<|\"|>a.rs<|\"|>}<tool_call|>",
+        "<|tool_call>call:query{exact:false,filter:{k:<|\"|>v,1<|\"|>,n:null},limit:5,tags:[<|\"|>x<|\"|>,true]}<tool_call|>",
+        "<|tool_call>bad_body<tool_call|>",
+        "Tail <|chan",
+    );
+    let gemma_parsed = parse_complete_for_protocol(
+        gemma_sample,
+        Start::Content,
+        schemas.clone(),
+        "call_",
+        gemma.protocol(),
+    );
+    assert_eq!(gemma_parsed.reasoning, "Check 🔥 {x: 1} & plan.");
+    assert_eq!(gemma_parsed.content, "Running now.Tail <|chan");
+    assert_eq!(gemma_parsed.tool_calls.len(), 2);
+    assert_eq!(gemma_parsed.malformed.len(), 1);
+    assert_streaming_equivalence(&gemma, Start::Content, &schemas, gemma_sample);
+    // Empty `<|channel>thought<channel|>` block emits no stray tags into content.
+    assert_streaming_equivalence(
+        &gemma,
+        Start::Content,
+        &schemas,
+        "<|channel>thought<channel|>Direct answer.",
+    );
+    // Continuation starting directly inside `Start::Reasoning`.
+    assert_streaming_equivalence(
+        &gemma,
+        Start::Reasoning,
+        &schemas,
+        "After tool response.<channel|>Final reply.",
+    );
+
+    // 3. Flint (`ThinkTag { open_in_gen_prompt: false }` + `FlintArgs`).
+    let flint_tokens = [
+        ("<think>", true),
+        ("</think>", true),
+        ("<tool_call>", true),
+        ("</tool_call>", true),
+        ("<arg_key>", true),
+        ("</arg_key>", true),
+        ("<arg_value>", true),
+        ("</arg_value>", true),
+        ("<|assistant|>", true),
+    ];
+    let flint = TokenizerBundle::from_parts_for(
+        build_synthetic_parts(&flint_tokens, FLINT_TEMPLATE, "<|im_end|>"),
+        None,
+        Vec::new(),
+        ProtocolKind::Flint,
+    )
+    .unwrap();
+    let flint_sample = concat!(
+        "<think>Flint plan 日本</think>Step 1.",
+        "<tool_call>write_file<arg_key>path</arg_key><arg_value>lib.rs</arg_value>",
+        "<arg_key>code_id</arg_key><arg_value>99</arg_value></tool_call>",
+        "Tail </thi",
+    );
+    assert_streaming_equivalence(&flint, Start::Content, &schemas, flint_sample);
+
+    // 4. Inkling (`InklingSections` + `CallGrammar::None`).
+    let inkling_tokens = [
+        ("<|content_text|>", true),
+        ("<|content_thinking|>", true),
+        ("<|end_message|>", true),
+        ("<|message_system|>", true),
+        ("<|message_user|>", true),
+        ("<|message_model|>", true),
+        ("<|end_of_turn|>", true),
+    ];
+    let inkling = TokenizerBundle::from_parts_for(
+        build_synthetic_parts(
+            &inkling_tokens,
+            INKLING_SYNTHETIC_TEMPLATE,
+            "<|end_of_turn|>",
+        ),
+        None,
+        Vec::new(),
+        ProtocolKind::Inkling { default_off: false },
+    )
+    .unwrap();
+    let inkling_sample = concat!(
+        "<|content_thinking|>First thought 🔥.<|end_message|>",
+        "<|content_text|>Visible answer <tool_call> literal.<|end_message|>",
+    );
+    assert_streaming_equivalence(&inkling, Start::Content, &schemas, inkling_sample);
+}
+
+#[test]
+fn gemma4_template_rendered_calls_round_trip_and_reject_malformed_bodies() {
+    let mut tmpl = ChatTemplate::for_protocol(GEMMA4_TEMPLATE, ProtocolKind::Gemma4).unwrap();
+    let schemas = ToolSchemas::from_tools(&streaming_test_tools());
+    let messages = [
+        msg(Role::User, "Run both tools."),
+        PromptMessage {
+            role: Role::Assistant,
+            content: Some("Executing.".to_string()),
+            reasoning_content: Some("Need write_file then query.".to_string()),
+            name: None,
+            tool_call_id: None,
+            tool_calls: vec![
+                ToolCallSpec {
+                    id: "call_0".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: r#"{"code_id":"007","content":"a, {b: [1]}\nline2","path":"x.rs"}"#
+                        .to_string(),
+                },
+                ToolCallSpec {
+                    id: "call_1".to_string(),
+                    name: "query".to_string(),
+                    arguments: r#"{"exact":true,"filter":{"n":-3,"nested_key":null},"limit":10,"tags":["x",2,false]}"#
+                        .to_string(),
+                },
+            ],
+        },
+    ];
+    // Default (`think_replay == false`): resent reasoning stays stripped while calls round-trip.
+    let default_rendered = tmpl
+        .render(&messages, &streaming_test_tools(), Thinking::On)
+        .unwrap();
+    assert!(!default_rendered.contains("Need write_file then query."));
+
+    // With replay enabled (`force_flags_on`): both `<|channel>thought` reasoning and `call:` tool
+    // calls round-trip back through `ToolCallParser`.
+    tmpl.force_flags_on();
+    let rendered = tmpl
+        .render(&messages, &streaming_test_tools(), Thinking::On)
+        .unwrap();
+    let (_, after_model) = rendered.rsplit_once("<|turn>model\n").expect("model turn");
+    let (assistant_wire, _) = after_model
+        .split_once("<|tool_response>")
+        .expect("tool_response");
+    let parsed = parse_complete_for_protocol(
+        assistant_wire,
+        Start::Content,
+        schemas.clone(),
+        "call_",
+        tmpl.protocol,
+    );
+    assert_eq!(parsed.reasoning, "Need write_file then query.");
+    assert_eq!(parsed.content, "Executing.");
+    assert!(parsed.malformed.is_empty(), "{:?}", parsed.malformed);
+    assert_eq!(
+        parsed.tool_calls,
+        vec![
+            ToolCall {
+                id: "call_0".to_string(),
+                name: "write_file".to_string(),
+                arguments: r#"{"code_id":"007","content":"a, {b: [1]}\nline2","path":"x.rs"}"#
+                    .to_string(),
+            },
+            ToolCall {
+                id: "call_1".to_string(),
+                name: "query".to_string(),
+                arguments: r#"{"exact":true,"filter":{"n":-3,"nested_key":null},"limit":10,"tags":["x",2,false]}"#
+                    .to_string(),
+            },
+        ]
+    );
+
+    // Malformed Gemma bodies map to explicit ToolCallError variants and never cross-parse Qwen XML.
+    let error_cases = [
+        (
+            "<function=query></function>",
+            ToolCallError::MissingFunction,
+        ),
+        ("call:{}", ToolCallError::InvalidName),
+        ("call:bad name{}", ToolCallError::InvalidName),
+        ("call:query", ToolCallError::UnclosedTag),
+        ("call:query{limit}", ToolCallError::UnclosedTag),
+        ("call:query{limit:1", ToolCallError::MissingFunctionClose),
+        (
+            "call:write_file{path:<|\"|>unclosed}",
+            ToolCallError::UnclosedParameter,
+        ),
+        ("call:query{limit:abc}", ToolCallError::UnexpectedText),
+        ("call:query{limit:1,}", ToolCallError::UnexpectedText),
+        ("call:query{} stray", ToolCallError::UnexpectedText),
+        (
+            "call:query{limit:1,limit:2}",
+            ToolCallError::DuplicateParameter("limit".to_string()),
+        ),
+    ];
+    for (body, expected_err) in error_cases {
+        let wrapped = format!("<|tool_call>{body}<tool_call|>");
+        let out = parse_complete_for_protocol(
+            &wrapped,
+            Start::Content,
+            schemas.clone(),
+            "call_",
+            tmpl.protocol,
+        );
+        assert!(
+            out.tool_calls.is_empty(),
+            "unexpected valid call on {body:?}"
+        );
+        assert!(
+            out.content.is_empty(),
+            "malformed leaked to content on {body:?}"
+        );
+        assert_eq!(
+            out.malformed,
+            vec![MalformedCall {
+                error: expected_err,
+                raw: body.to_string(),
+            }],
+            "body: {body:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires local checkpoint environment variables"]
+fn protocol_real_raon1_and_gemma4_end_to_end() {
+    let schemas = ToolSchemas::from_tools(&streaming_test_tools());
+
+    if let Some(raon_path) = std::env::var_os("RAON_Q4_KM") {
+        let bundle = super::gguf::bundle_from_gguf_for(Path::new(&raon_path), ProtocolKind::Raon1)
+            .expect("raon1 GGUF loads");
+        for (tok, expected_id) in [
+            ("<tool_call>", 259_203_u32),
+            ("</tool_call>", 259_204_u32),
+            ("<think>", 259_213_u32),
+            ("</think>", 259_214_u32),
+        ] {
+            assert_eq!(bundle.tokenizer().token_id(tok), Some(expected_id));
+            assert_eq!(bundle.preserved_markers().lookup(expected_id), Some(tok));
+        }
+        let turns = [msg(Role::User, "Write hello.rs")];
+        let (_, start_on) = bundle
+            .encode_prompt_with_start(&turns, &streaming_test_tools(), Thinking::On)
+            .unwrap();
+        let (_, start_off) = bundle
+            .encode_prompt_with_start(&turns, &streaming_test_tools(), Thinking::Off)
+            .unwrap();
+        assert_eq!(start_on, Start::Reasoning);
+        assert_eq!(start_off, Start::Content);
+
+        let reply = concat!(
+            "I will write hello.rs.\n</think>\n\n",
+            "<tool_call>\n<function=write_file>\n<parameter=path>\nhello.rs\n</parameter>\n",
+            "<parameter=content>\nfn main() {}\n</parameter>\n</function>\n</tool_call><|im_end|>",
+        );
+        let ids = bundle.tokenizer().encode(reply).unwrap();
+        let mut dec = bundle.chat_decoder();
+        let mut parser = ToolCallParser::for_protocol(
+            Start::Reasoning,
+            schemas.clone(),
+            "call_",
+            bundle.protocol(),
+        );
+        let mut events = Vec::new();
+        for id in ids {
+            let s = dec.push(id).unwrap();
+            events.extend(parser.push(&s));
+        }
+        events.extend(parser.push(&dec.finish().unwrap()));
+        events.extend(parser.finish());
+        let out = ParsedOutput::from_events(events);
+        assert_eq!(out.reasoning, "I will write hello.rs.");
+        assert_eq!(out.content, "");
+        assert_eq!(
+            out.tool_calls,
+            vec![ToolCall {
+                id: "call_0".to_string(),
+                name: "write_file".to_string(),
+                arguments: r#"{"path":"hello.rs","content":"fn main() {}"}"#.to_string(),
+            }]
+        );
+    }
+
+    if let Some(bolt_path) = std::env::var_os("BOLT_GGUF") {
+        let bundle = gemma::load_bolt(Path::new(&bolt_path)).expect("bolt GGUF loads");
+        for (tok, expected_id) in [
+            ("<|tool_call>", 48_u32),
+            ("<tool_call|>", 49_u32),
+            ("<|\"|>", 52_u32),
+            ("<|channel>", 100_u32),
+            ("<channel|>", 101_u32),
+        ] {
+            assert_eq!(bundle.tokenizer().token_id(tok), Some(expected_id));
+            assert_eq!(bundle.preserved_markers().lookup(expected_id), Some(tok));
+        }
+        let turns = [msg(Role::User, "Write hello.rs")];
+        let (_, start_on) = bundle
+            .encode_prompt_with_start(&turns, &streaming_test_tools(), Thinking::On)
+            .unwrap();
+        assert_eq!(start_on, Start::Content);
+
+        let reply = concat!(
+            "<|channel>thought\nNeed write_file.\n<channel|>",
+            "Creating file.\n",
+            "<|tool_call>call:write_file{content:<|\"|>fn main() {}<|\"|>,path:<|\"|>hello.rs<|\"|>}<tool_call|><turn|>",
+        );
+        let ids = bundle.tokenizer().encode(reply).unwrap();
+        let mut dec = bundle.chat_decoder();
+        let mut parser =
+            ToolCallParser::for_protocol(Start::Content, schemas, "call_", bundle.protocol());
+        let mut events = Vec::new();
+        for id in ids {
+            let s = dec.push(id).unwrap();
+            events.extend(parser.push(&s));
+        }
+        events.extend(parser.push(&dec.finish().unwrap()));
+        events.extend(parser.finish());
+        let out = ParsedOutput::from_events(events);
+        assert_eq!(out.reasoning, "Need write_file.");
+        assert_eq!(out.content, "Creating file.");
+        assert_eq!(
+            out.tool_calls,
+            vec![ToolCall {
+                id: "call_0".to_string(),
+                name: "write_file".to_string(),
+                arguments: r#"{"content":"fn main() {}","path":"hello.rs"}"#.to_string(),
+            }]
+        );
     }
 }

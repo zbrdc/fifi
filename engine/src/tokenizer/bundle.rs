@@ -599,20 +599,6 @@ impl TokenizerBundle {
         IncrementalDecoder::with_preserved(&self.tokenizer, self.preserved.clone())
     }
 
-    /// Output grammar bound to the explicit chat protocol.
-    pub fn tool_grammar(&self) -> super::toolcall::ToolGrammar {
-        match self.template.protocol.kind {
-            ProtocolKind::Flint => super::toolcall::ToolGrammar::Flint,
-            ProtocolKind::Inkling { .. } => super::toolcall::ToolGrammar::Inkling,
-            ProtocolKind::Generic
-            | ProtocolKind::Qwen
-            | ProtocolKind::QwenFlashNext
-            | ProtocolKind::Nemotron35
-            | ProtocolKind::Raon1
-            | ProtocolKind::Gemma4 => super::toolcall::ToolGrammar::Qwen,
-        }
-    }
-
     pub fn identity(&self) -> &TokenizerIdentity {
         &self.identity
     }

@@ -9,8 +9,8 @@ fn schemas() -> ToolSchemas {
     }}))])
 }
 
-fn parse(parts: &[&str], grammar: ToolGrammar) -> ParsedOutput {
-    let mut parser = ToolCallParser::with_grammar(Start::Content, schemas(), "call_", grammar);
+fn parse(parts: &[&str], protocol: ChatProtocol) -> ParsedOutput {
+    let mut parser = ToolCallParser::for_protocol(Start::Content, schemas(), "call_", protocol);
     let mut events = Vec::new();
     for part in parts {
         events.extend(parser.push(part));
@@ -21,6 +21,7 @@ fn parse(parts: &[&str], grammar: ToolGrammar) -> ParsedOutput {
 
 #[test]
 fn flint_all_marker_and_argument_splits_share_the_same_framing() {
+    let flint_proto = ChatProtocol::for_kind(ProtocolKind::Flint);
     let text = concat!(
         "<think>Check λ.</think>Running.",
         "<tool_call>run<arg_key>code</arg_key><arg_value>  print(\"🌍\")\n </arg_value>",
@@ -29,7 +30,7 @@ fn flint_all_marker_and_argument_splits_share_the_same_framing() {
         "<arg_key>options</arg_key><arg_value>{\"strict\":true,\"x\":[1,null]}</arg_value></tool_call>",
         "<tool_call>done</tool_call>Done."
     );
-    let expected = parse(&[text], ToolGrammar::Flint);
+    let expected = parse(&[text], flint_proto);
     assert_eq!(expected.reasoning, "Check λ.");
     assert_eq!(expected.content, "Running.Done.");
     assert!(expected.malformed.is_empty());
@@ -48,7 +49,7 @@ fn flint_all_marker_and_argument_splits_share_the_same_framing() {
     for split in 0..=text.len() {
         if text.is_char_boundary(split) {
             assert_eq!(
-                parse(&[&text[..split], &text[split..]], ToolGrammar::Flint),
+                parse(&[&text[..split], &text[split..]], flint_proto),
                 expected,
                 "split {split}"
             );
@@ -58,11 +59,12 @@ fn flint_all_marker_and_argument_splits_share_the_same_framing() {
         .char_indices()
         .map(|(i, c)| &text[i..i + c.len_utf8()])
         .collect();
-    assert_eq!(parse(&pieces, ToolGrammar::Flint), expected);
+    assert_eq!(parse(&pieces, flint_proto), expected);
 }
 
 #[test]
 fn flint_rejects_malformed_arguments_without_reinterpreting_qwen() {
+    let flint_proto = ChatProtocol::for_kind(ProtocolKind::Flint);
     let bodies = [
         ("", ToolCallError::InvalidName),
         ("run<arg_key>", ToolCallError::UnclosedTag),
@@ -87,7 +89,7 @@ fn flint_rejects_malformed_arguments_without_reinterpreting_qwen() {
     ];
     for (body, error) in bodies {
         let text = format!("<tool_call>{body}</tool_call>");
-        let result = parse(&[&text], ToolGrammar::Flint);
+        let result = parse(&[&text], flint_proto);
         assert!(result.tool_calls.is_empty(), "{body}");
         assert!(
             result.content.is_empty(),
@@ -116,8 +118,9 @@ fn flint_rejects_malformed_arguments_without_reinterpreting_qwen() {
 
 #[test]
 fn flint_truncation_and_reasoning_start_keep_existing_finish_rules() {
+    let flint_proto = ChatProtocol::for_kind(ProtocolKind::Flint);
     let raw = "run<arg_key>code</arg_key><arg_value>λ";
-    let output = parse(&["ok<tool_", "call>", raw], ToolGrammar::Flint);
+    let output = parse(&["ok<tool_", "call>", raw], flint_proto);
     assert_eq!(output.content, "ok");
     assert!(output.tool_calls.is_empty());
     assert_eq!(
@@ -127,8 +130,7 @@ fn flint_truncation_and_reasoning_start_keep_existing_finish_rules() {
             raw: raw.into()
         }]
     );
-    let mut parser =
-        ToolCallParser::with_grammar(Start::Reasoning, schemas(), "r_", ToolGrammar::Flint);
+    let mut parser = ToolCallParser::for_protocol(Start::Reasoning, schemas(), "r_", flint_proto);
     let mut events = parser.push("plan</thi");
     events.extend(parser.push("nk><tool_call>run</tool_call>"));
     events.extend(parser.finish());

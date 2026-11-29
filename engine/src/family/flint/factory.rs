@@ -355,8 +355,8 @@ mod tests {
         assert_eq!(bundle.vocab_size(), 150_144);
         assert_eq!(bundle.eos_token_ids(), [150001, 150003, 150005, 150018]);
         assert_eq!(
-            bundle.tool_grammar(),
-            crate::tokenizer::toolcall::ToolGrammar::Flint
+            bundle.protocol().calls,
+            crate::tokenizer::CallGrammar::FlintArgs
         );
     }
 }

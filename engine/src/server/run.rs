@@ -866,7 +866,8 @@ fn start_raon1(
         );
     }
     let file = &files[0].path;
-    let bundle = crate::tokenizer::gguf::bundle_from_gguf(file)?;
+    let bundle =
+        crate::tokenizer::gguf::bundle_from_gguf_for(file, crate::tokenizer::ProtocolKind::Raon1)?;
     let started = raon1::serve::start_raon1_engine(file, config.context_limit, bundle, ready_note)?;
     Ok(StartedEngine {
         engine: started.engine,

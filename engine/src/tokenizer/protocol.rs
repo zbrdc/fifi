@@ -256,6 +256,24 @@ pub enum CallGrammar {
     None,
 }
 
+impl CallGrammar {
+    pub const fn open_marker(self) -> Option<&'static str> {
+        match self {
+            Self::QwenXml | Self::FlintArgs => Some("<tool_call>"),
+            Self::GemmaCall => Some("<|tool_call>"),
+            Self::None => None,
+        }
+    }
+
+    pub const fn close_marker(self) -> Option<&'static str> {
+        match self {
+            Self::QwenXml | Self::FlintArgs => Some("</tool_call>"),
+            Self::GemmaCall => Some("<tool_call|>"),
+            Self::None => None,
+        }
+    }
+}
+
 /// Message-history normalization rules owned by [`ChatProtocol`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HistoryPolicy {
@@ -322,6 +340,16 @@ pub struct ChatProtocol {
 }
 
 const QWEN_MARKERS: &[&str] = &["<think>", "</think>", "<tool_call>", "</tool_call>"];
+const FLINT_PRESERVED: &[&str] = &[
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<arg_key>",
+    "</arg_key>",
+    "<arg_value>",
+    "</arg_value>",
+];
 const FLINT_MARKERS: &[&str] = &[
     "<think>",
     "</think>",
@@ -468,7 +496,7 @@ impl ChatProtocol {
                     escape_chatml: false,
                     strip_reasoning_unless_replay: false,
                     allow_tools: false,
-                    openai_tool_call_shape: false,
+                    openai_tool_call_shape: true,
                 },
             },
         }
@@ -480,8 +508,8 @@ impl ChatProtocol {
             ProtocolKind::Qwen
             | ProtocolKind::QwenFlashNext
             | ProtocolKind::Nemotron35
-            | ProtocolKind::Raon1
-            | ProtocolKind::Flint => QWEN_MARKERS,
+            | ProtocolKind::Raon1 => QWEN_MARKERS,
+            ProtocolKind::Flint => FLINT_PRESERVED,
             ProtocolKind::Gemma4 => GEMMA4_PRESERVED,
             ProtocolKind::Inkling { .. } => INKLING_MARKERS,
         }

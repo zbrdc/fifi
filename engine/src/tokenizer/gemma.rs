@@ -1,4 +1,4 @@
-use super::TokenizerBundle;
+use super::{ProtocolKind, TokenizerBundle};
 use crate::EngError;
 use std::path::Path;
 
@@ -7,4 +7,9 @@ use std::path::Path;
 /// weights. No revision is pinned: what the bundle read names it.
 pub fn load(dir: &Path) -> Result<TokenizerBundle, EngError> {
     TokenizerBundle::load_observed(dir)
+}
+
+/// Loads and validates a Gemma 4 / Nemotron Bolt E4B tokenizer bundle with [`ProtocolKind::Gemma4`].
+pub fn load_bolt(dir: &Path) -> Result<TokenizerBundle, EngError> {
+    TokenizerBundle::load_observed_for(dir, ProtocolKind::Gemma4)
 }

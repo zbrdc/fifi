@@ -31,7 +31,13 @@
 //! - A body that does not follow the format becomes [`ToolEvent::Malformed`], never content. The
 //!   caller decides what to do with it.
 
-use super::ToolSpec;
+use super::{
+    ToolSpec,
+    protocol::{
+        CallGrammar, ChatProtocol, INKLING_END, INKLING_TEXT, INKLING_THINKING, ProtocolKind,
+        ReasoningFraming,
+    },
+};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -39,27 +45,18 @@ use std::collections::{HashMap, HashSet};
 #[path = "toolcall_flint_tests.rs"]
 mod flint_tests;
 
-pub(crate) const INKLING_TEXT: &str = "<|content_text|>";
-pub(crate) const INKLING_THINKING: &str = "<|content_thinking|>";
-pub(crate) const INKLING_END: &str = "<|end_message|>";
-
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
+const GEMMA_THOUGHT_OPEN: &str = "<|channel>thought";
+const GEMMA_THOUGHT_CLOSE: &str = "<channel|>";
 const CALL_OPEN: &str = "<tool_call>";
-const CALL_CLOSE: &str = "</tool_call>";
+const GEMMA_CALL_OPEN: &str = "<|tool_call>";
+const GEMMA_QUOTE: &str = "<|\"|>";
 const FUNCTION_OPEN: &str = "<function=";
 const FUNCTION_CLOSE: &str = "</function>";
 const PARAMETER_OPEN: &str = "<parameter=";
 const PARAMETER_CLOSE: &str = "</parameter>";
-
-/// The tool syntax selected by the checkpoint's pinned template, never by output sniffing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ToolGrammar {
-    #[default]
-    Qwen,
-    Flint,
-    Inkling,
-}
+const MAX_GEMMA_NESTING: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
@@ -157,7 +154,8 @@ pub enum ToolEvent {
 /// The streaming parser. One parser serves one response.
 #[derive(Debug)]
 pub struct ToolCallParser {
-    grammar: ToolGrammar,
+    framing: ReasoningFraming,
+    calls_grammar: CallGrammar,
     schemas: ToolSchemas,
     id_prefix: String,
     calls: usize,
@@ -169,21 +167,37 @@ pub struct ToolCallParser {
 }
 
 impl ToolCallParser {
-    /// Creates a parser. Call ids are `id_prefix` followed by 0, 1, and so on.
+    /// Creates a Qwen-profile parser. Call ids are `id_prefix` followed by 0, 1, and so on.
     pub fn new(start: Start, schemas: ToolSchemas, id_prefix: &str) -> Self {
-        Self::with_grammar(start, schemas, id_prefix, ToolGrammar::Qwen)
+        Self::for_protocol(
+            start,
+            schemas,
+            id_prefix,
+            ChatProtocol::for_kind(ProtocolKind::Qwen),
+        )
     }
 
-    /// Creates a parser for the checkpoint's grammar. Never infer syntax from output:
-    /// a malformed Flint call must not become a valid Qwen call, or vice versa.
-    pub fn with_grammar(
+    /// Creates a parser configured by the bundle's [`ChatProtocol`]. Never infer syntax from
+    /// output: a malformed call of one family must not become a valid call of another.
+    pub fn for_protocol(
         start: Start,
         schemas: ToolSchemas,
         id_prefix: &str,
-        grammar: ToolGrammar,
+        protocol: ChatProtocol,
+    ) -> Self {
+        Self::with_framing_and_calls(start, schemas, id_prefix, protocol.framing, protocol.calls)
+    }
+
+    pub fn with_framing_and_calls(
+        start: Start,
+        schemas: ToolSchemas,
+        id_prefix: &str,
+        framing: ReasoningFraming,
+        calls_grammar: CallGrammar,
     ) -> Self {
         Self {
-            grammar,
+            framing,
+            calls_grammar,
             schemas,
             id_prefix: id_prefix.to_string(),
             calls: 0,
@@ -225,21 +239,21 @@ impl ToolCallParser {
     fn drain(&mut self, events: &mut Vec<ToolEvent>) {
         loop {
             if self.in_call {
-                let Some(position) = self.buffer.find(CALL_CLOSE) else {
+                let Some(close_marker) = self.calls_grammar.close_marker() else {
+                    self.in_call = false;
+                    continue;
+                };
+                let Some(position) = self.buffer.find(close_marker) else {
                     return;
                 };
                 let body = take_front(&mut self.buffer, position);
-                take_front(&mut self.buffer, CALL_CLOSE.len());
+                take_front(&mut self.buffer, close_marker.len());
                 self.in_call = false;
                 self.leading = true;
                 events.push(self.call_event(body));
                 continue;
             }
-            let markers: &[&str] = match (self.grammar, self.reasoning) {
-                (ToolGrammar::Inkling, _) => &[INKLING_TEXT, INKLING_THINKING, INKLING_END],
-                (_, true) => &[THINK_CLOSE],
-                (_, false) => &[THINK_OPEN, CALL_OPEN],
-            };
+            let markers: &[&str] = active_markers(self.framing, self.calls_grammar, self.reasoning);
             let hit = markers
                 .iter()
                 .filter_map(|marker| self.buffer.find(marker).map(|at| (at, *marker)))
@@ -257,8 +271,10 @@ impl ToolCallParser {
             self.held.clear();
             self.leading = true;
             match marker {
-                THINK_CLOSE | INKLING_TEXT | INKLING_END => self.reasoning = false,
-                THINK_OPEN | INKLING_THINKING => self.reasoning = true,
+                THINK_CLOSE | GEMMA_THOUGHT_CLOSE | INKLING_TEXT | INKLING_END => {
+                    self.reasoning = false
+                }
+                THINK_OPEN | GEMMA_THOUGHT_OPEN | INKLING_THINKING => self.reasoning = true,
                 _ => self.in_call = true,
             }
         }
@@ -291,10 +307,11 @@ impl ToolCallParser {
     }
 
     fn call_event(&mut self, body: String) -> ToolEvent {
-        let parsed = match self.grammar {
-            ToolGrammar::Qwen => parse_body(&body, &self.schemas),
-            ToolGrammar::Flint => parse_flint_body(&body, &self.schemas),
-            ToolGrammar::Inkling => unreachable!("Inkling text has no tool call parser"),
+        let parsed = match self.calls_grammar {
+            CallGrammar::QwenXml => parse_body(&body, &self.schemas),
+            CallGrammar::FlintArgs => parse_flint_body(&body, &self.schemas),
+            CallGrammar::GemmaCall => parse_gemma_body(&body, &self.schemas),
+            CallGrammar::None => Err(ToolCallError::MissingFunction),
         };
         match parsed {
             Ok((name, arguments)) => {
@@ -307,6 +324,42 @@ impl ToolCallParser {
                 })
             }
             Err(error) => ToolEvent::Malformed(MalformedCall { error, raw: body }),
+        }
+    }
+}
+
+fn active_markers(
+    framing: ReasoningFraming,
+    calls: CallGrammar,
+    reasoning: bool,
+) -> &'static [&'static str] {
+    match (framing, calls, reasoning) {
+        (ReasoningFraming::ThinkTag { .. }, _, true) => &[THINK_CLOSE],
+        (
+            ReasoningFraming::ThinkTag { .. },
+            CallGrammar::QwenXml | CallGrammar::FlintArgs,
+            false,
+        ) => &[THINK_OPEN, CALL_OPEN],
+        (ReasoningFraming::ThinkTag { .. }, CallGrammar::GemmaCall, false) => {
+            &[THINK_OPEN, GEMMA_CALL_OPEN]
+        }
+        (ReasoningFraming::ThinkTag { .. }, CallGrammar::None, false) => &[THINK_OPEN],
+        (ReasoningFraming::GemmaChannel, _, true) => &[GEMMA_THOUGHT_CLOSE],
+        (ReasoningFraming::GemmaChannel, CallGrammar::GemmaCall, false) => {
+            &[GEMMA_THOUGHT_OPEN, GEMMA_CALL_OPEN]
+        }
+        (ReasoningFraming::GemmaChannel, CallGrammar::QwenXml | CallGrammar::FlintArgs, false) => {
+            &[GEMMA_THOUGHT_OPEN, CALL_OPEN]
+        }
+        (ReasoningFraming::GemmaChannel, CallGrammar::None, false) => &[GEMMA_THOUGHT_OPEN],
+        (ReasoningFraming::InklingSections, CallGrammar::None, _) => {
+            &[INKLING_TEXT, INKLING_THINKING, INKLING_END]
+        }
+        (ReasoningFraming::InklingSections, CallGrammar::QwenXml | CallGrammar::FlintArgs, _) => {
+            &[INKLING_TEXT, INKLING_THINKING, INKLING_END, CALL_OPEN]
+        }
+        (ReasoningFraming::InklingSections, CallGrammar::GemmaCall, _) => {
+            &[INKLING_TEXT, INKLING_THINKING, INKLING_END, GEMMA_CALL_OPEN]
         }
     }
 }
@@ -427,6 +480,204 @@ fn parse_flint_body(
     }
 }
 
+fn check_gemma_name(name: &str) -> Result<(), ToolCallError> {
+    if name.is_empty()
+        || name.contains(char::is_whitespace)
+        || name.contains(['<', '>', '{', '}', '[', ']', ',', ':'])
+    {
+        return Err(ToolCallError::InvalidName);
+    }
+    Ok(())
+}
+
+/// Parses a Gemma 4 / Bolt E4B tool-call body (`call:NAME{k1:<|"|>v<|"|>,k2:1}`).
+fn parse_gemma_body(
+    body: &str,
+    schemas: &ToolSchemas,
+) -> Result<(String, Map<String, Value>), ToolCallError> {
+    let rest = body
+        .trim_start()
+        .strip_prefix("call:")
+        .ok_or(ToolCallError::MissingFunction)?;
+    let (name, mut cursor) = rest.split_once('{').ok_or(ToolCallError::UnclosedTag)?;
+    let name = name.trim();
+    check_gemma_name(name)?;
+    let arguments = parse_gemma_object(&mut cursor, Some((schemas, name)), 0)?;
+    if !cursor.trim().is_empty() {
+        return Err(ToolCallError::UnexpectedText);
+    }
+    Ok((name.to_string(), arguments))
+}
+
+fn parse_gemma_object(
+    cursor: &mut &str,
+    top_schema: Option<(&ToolSchemas, &str)>,
+    depth: usize,
+) -> Result<Map<String, Value>, ToolCallError> {
+    if depth > MAX_GEMMA_NESTING {
+        return Err(ToolCallError::UnexpectedText);
+    }
+    *cursor = cursor.trim_start();
+    if let Some(rest) = cursor.strip_prefix('}') {
+        *cursor = rest;
+        return Ok(Map::new());
+    }
+    if cursor.is_empty() {
+        return Err(if depth == 0 {
+            ToolCallError::MissingFunctionClose
+        } else {
+            ToolCallError::UnclosedParameter
+        });
+    }
+    let mut map = Map::new();
+    loop {
+        *cursor = cursor.trim_start();
+        let key = if let Some(after) = cursor.strip_prefix(GEMMA_QUOTE) {
+            let (quoted, rest) = after
+                .split_once(GEMMA_QUOTE)
+                .ok_or(ToolCallError::UnclosedTag)?;
+            if quoted.is_empty() {
+                return Err(ToolCallError::InvalidName);
+            }
+            let rest = rest
+                .trim_start()
+                .strip_prefix(':')
+                .ok_or(ToolCallError::UnclosedTag)?;
+            *cursor = rest;
+            quoted
+        } else {
+            let (bare, rest) = cursor.split_once(':').ok_or(ToolCallError::UnclosedTag)?;
+            let bare = bare.trim();
+            check_gemma_name(bare)?;
+            *cursor = rest;
+            bare
+        };
+        if map.contains_key(key) {
+            return Err(ToolCallError::DuplicateParameter(key.to_string()));
+        }
+        let mut value = parse_gemma_value(cursor, depth + 1)?;
+        if let Some((schemas, fn_name)) = top_schema
+            && schemas.is_string(fn_name, key)
+        {
+            match &value {
+                Value::Number(num) => value = Value::String(num.to_string()),
+                Value::Bool(flag) => value = Value::String(flag.to_string()),
+                _ => {}
+            }
+        }
+        map.insert(key.to_string(), value);
+        *cursor = cursor.trim_start();
+        if let Some(rest) = cursor.strip_prefix(',') {
+            *cursor = rest.trim_start();
+            if cursor.starts_with('}') || cursor.is_empty() {
+                return Err(ToolCallError::UnexpectedText);
+            }
+        } else if let Some(rest) = cursor.strip_prefix('}') {
+            *cursor = rest;
+            return Ok(map);
+        } else if cursor.is_empty() {
+            return Err(if depth == 0 {
+                ToolCallError::MissingFunctionClose
+            } else {
+                ToolCallError::UnclosedParameter
+            });
+        } else {
+            return Err(ToolCallError::UnexpectedText);
+        }
+    }
+}
+
+fn parse_gemma_value(cursor: &mut &str, depth: usize) -> Result<Value, ToolCallError> {
+    if depth > MAX_GEMMA_NESTING {
+        return Err(ToolCallError::UnexpectedText);
+    }
+    *cursor = cursor.trim_start();
+    if let Some(after) = cursor.strip_prefix(GEMMA_QUOTE) {
+        let (text, rest) = after
+            .split_once(GEMMA_QUOTE)
+            .ok_or(ToolCallError::UnclosedParameter)?;
+        *cursor = rest;
+        return Ok(Value::String(text.to_string()));
+    }
+    if let Some(after) = cursor.strip_prefix('{') {
+        *cursor = after;
+        let map = parse_gemma_object(cursor, None, depth + 1)?;
+        return Ok(Value::Object(map));
+    }
+    if let Some(after) = cursor.strip_prefix('[') {
+        *cursor = after.trim_start();
+        if let Some(rest) = cursor.strip_prefix(']') {
+            *cursor = rest;
+            return Ok(Value::Array(Vec::new()));
+        }
+        let mut items = Vec::new();
+        loop {
+            items.push(parse_gemma_value(cursor, depth + 1)?);
+            *cursor = cursor.trim_start();
+            if let Some(rest) = cursor.strip_prefix(',') {
+                *cursor = rest.trim_start();
+                if cursor.starts_with(']') || cursor.is_empty() {
+                    return Err(ToolCallError::UnexpectedText);
+                }
+            } else if let Some(rest) = cursor.strip_prefix(']') {
+                *cursor = rest;
+                return Ok(Value::Array(items));
+            } else if cursor.is_empty() {
+                return Err(ToolCallError::UnclosedParameter);
+            } else {
+                return Err(ToolCallError::UnexpectedText);
+            }
+        }
+    }
+    let end = cursor.find([',', '}', ']']).unwrap_or(cursor.len());
+    let raw = cursor[..end].trim();
+    *cursor = &cursor[end..];
+    match raw {
+        "" => Err(ToolCallError::UnexpectedText),
+        "null" => Ok(Value::Null),
+        "true" => Ok(Value::Bool(true)),
+        "false" => Ok(Value::Bool(false)),
+        other => match serde_json::from_str::<Value>(other) {
+            Ok(Value::Number(num)) => Ok(Value::Number(num)),
+            _ => Err(ToolCallError::UnexpectedText),
+        },
+    }
+}
+
+/// Formats a JSON value using Gemma 4's `format_argument(escape_keys=False)` template syntax.
+pub(crate) fn format_gemma_value(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(flag) => if *flag { "true" } else { "false" }.to_string(),
+        Value::Number(num) => num.to_string(),
+        Value::String(text) => format!("{GEMMA_QUOTE}{text}{GEMMA_QUOTE}"),
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format_gemma_value(item));
+            }
+            out.push(']');
+            out
+        }
+        Value::Object(map) => {
+            let mut out = String::from("{");
+            for (idx, (key, val)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(key);
+                out.push(':');
+                out.push_str(&format_gemma_value(val));
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedOutput {
     pub reasoning: String,
@@ -456,7 +707,23 @@ pub fn parse_complete(
     schemas: ToolSchemas,
     id_prefix: &str,
 ) -> ParsedOutput {
-    let mut parser = ToolCallParser::new(start, schemas, id_prefix);
+    parse_complete_for_protocol(
+        text,
+        start,
+        schemas,
+        id_prefix,
+        ChatProtocol::for_kind(ProtocolKind::Qwen),
+    )
+}
+
+pub fn parse_complete_for_protocol(
+    text: &str,
+    start: Start,
+    schemas: ToolSchemas,
+    id_prefix: &str,
+    protocol: ChatProtocol,
+) -> ParsedOutput {
+    let mut parser = ToolCallParser::for_protocol(start, schemas, id_prefix, protocol);
     let mut events = parser.push(text);
     events.extend(parser.finish());
     ParsedOutput::from_events(events)
@@ -1039,11 +1306,11 @@ mod inkling_tests {
 
     #[test]
     fn inkling_text_and_reasoning_channels_split_across_batches() {
-        let mut parser = ToolCallParser::with_grammar(
+        let mut parser = ToolCallParser::for_protocol(
             Start::Content,
             ToolSchemas::default(),
             "inkling_",
-            ToolGrammar::Inkling,
+            ChatProtocol::for_kind(ProtocolKind::Inkling { default_off: false }),
         );
         let mut events = parser.push("<|content_think");
         assert!(events.is_empty());

@@ -600,6 +600,7 @@ fn serialize(value: &serde_json::Value) -> Result<Vec<u8>, EngError> {
 }
 
 /// The tokenizer bundle of the GGUF at `path`, built from its own header.
+#[cfg(test)]
 pub(crate) fn bundle_from_gguf(path: &Path) -> Result<TokenizerBundle, EngError> {
     bundle_from_gguf_for(path, super::protocol::ProtocolKind::Generic)
 }

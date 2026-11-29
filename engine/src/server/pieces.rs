@@ -5,11 +5,11 @@
 //! arguments, and the check of a call body. This module owns only what the reply does with each
 //! parser event.
 
-use crate::tokenizer::ToolSpec;
 use crate::tokenizer::toolcall::{
-    MalformedCall, Start, ToolCall, ToolCallError, ToolCallParser, ToolEvent, ToolGrammar,
-    ToolSchemas,
+    MalformedCall, Start, ToolCall, ToolCallError, ToolCallParser, ToolEvent, ToolSchemas,
+    format_gemma_value,
 };
+use crate::tokenizer::{CallGrammar, ChatProtocol, ProtocolKind, ToolSpec};
 use serde_json::Value;
 
 /// The adapter never returns an empty text part.
@@ -25,7 +25,7 @@ pub(crate) enum Piece {
 
 pub(crate) struct ReplyParser {
     parser: ToolCallParser,
-    grammar: ToolGrammar,
+    calls: CallGrammar,
     allow_calls: bool,
     /// True for a raw completion: `push` returns the text as it came and nothing is parsed.
     raw: bool,
@@ -35,23 +35,28 @@ impl ReplyParser {
     /// `start` is `Start::Reasoning` when the prompt ended inside a think block.
     #[cfg(test)]
     pub(crate) fn new(start: Start, tools: &[ToolSpec], call_prefix: &str) -> Self {
-        Self::with_grammar(start, tools, call_prefix, ToolGrammar::Qwen)
+        Self::for_protocol(
+            start,
+            tools,
+            call_prefix,
+            ChatProtocol::for_kind(ProtocolKind::Qwen),
+        )
     }
 
-    pub(crate) fn with_grammar(
+    pub(crate) fn for_protocol(
         start: Start,
         tools: &[ToolSpec],
         call_prefix: &str,
-        grammar: ToolGrammar,
+        protocol: ChatProtocol,
     ) -> Self {
         Self {
-            parser: ToolCallParser::with_grammar(
+            parser: ToolCallParser::for_protocol(
                 start,
                 ToolSchemas::from_tools(tools),
                 call_prefix,
-                grammar,
+                protocol,
             ),
-            grammar,
+            calls: protocol.calls,
             allow_calls: !tools.is_empty(),
             raw: false,
         }
@@ -62,7 +67,12 @@ impl ReplyParser {
     pub(crate) fn raw() -> Self {
         Self {
             raw: true,
-            ..Self::with_grammar(Start::Content, &[], "", ToolGrammar::Qwen)
+            ..Self::for_protocol(
+                Start::Content,
+                &[],
+                "",
+                ChatProtocol::for_kind(ProtocolKind::Qwen),
+            )
         }
     }
 
@@ -88,19 +98,21 @@ impl ReplyParser {
     }
 
     fn convert(&self, events: Vec<ToolEvent>, cut_by_length: bool) -> Vec<Piece> {
+        let open_tag = self.calls.open_marker().unwrap_or_default();
+        let close_tag = self.calls.close_marker().unwrap_or_default();
         events
             .into_iter()
             .filter_map(|event| match event {
                 ToolEvent::Reasoning(text) => Some(Piece::Reasoning(text)),
                 ToolEvent::Content(text) => Some(Piece::Content(text)),
                 ToolEvent::Call(call) if self.allow_calls => Some(Piece::Call(call)),
-                ToolEvent::Call(call) => Some(Piece::Content(call_text(&call, self.grammar))),
+                ToolEvent::Call(call) => Some(Piece::Content(call_text(&call, self.calls))),
                 ToolEvent::Malformed(MalformedCall {
                     error: ToolCallError::Unterminated,
                     raw,
-                }) => (!cut_by_length).then(|| Piece::Content(format!("<tool_call>{raw}"))),
+                }) => (!cut_by_length).then(|| Piece::Content(format!("{open_tag}{raw}"))),
                 ToolEvent::Malformed(MalformedCall { raw, .. }) => {
-                    Some(Piece::Content(format!("<tool_call>{raw}</tool_call>")))
+                    Some(Piece::Content(format!("{open_tag}{raw}{close_tag}")))
                 }
             })
             .collect()
@@ -111,35 +123,55 @@ impl ReplyParser {
 /// output in whitespace, because the parser keeps no raw text of a valid call. The template
 /// renders a non-string value with `tojson`. This function writes the compact `serde_json`
 /// form, so the separators of non-string values can differ from the template output too.
-fn call_text(call: &ToolCall, grammar: ToolGrammar) -> String {
-    let mut text = match grammar {
-        ToolGrammar::Qwen => format!("<tool_call>\n<function={}>\n", call.name),
-        ToolGrammar::Flint => format!("<tool_call>{}", call.name),
-        ToolGrammar::Inkling => unreachable!("Inkling text requests cannot construct tool calls"),
-    };
-    if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
-        for (key, value) in arguments {
-            let value = match value {
-                Value::String(value) => value,
-                other => other.to_string(),
-            };
-            match grammar {
-                ToolGrammar::Qwen => {
-                    text.push_str(&format!("<parameter={key}>\n{value}\n</parameter>\n"))
+fn call_text(call: &ToolCall, calls: CallGrammar) -> String {
+    match calls {
+        CallGrammar::None => String::new(),
+        CallGrammar::QwenXml => {
+            let mut text = format!("<tool_call>\n<function={}>\n", call.name);
+            if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
+                for (key, value) in arguments {
+                    let value = match value {
+                        Value::String(value) => value,
+                        other => other.to_string(),
+                    };
+                    text.push_str(&format!("<parameter={key}>\n{value}\n</parameter>\n"));
                 }
-                ToolGrammar::Flint => text.push_str(&format!(
-                    "<arg_key>{key}</arg_key><arg_value>{value}</arg_value>"
-                )),
-                ToolGrammar::Inkling => unreachable!(),
             }
+            text.push_str("</function>\n</tool_call>");
+            text
+        }
+        CallGrammar::FlintArgs => {
+            let mut text = format!("<tool_call>{}", call.name);
+            if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
+                for (key, value) in arguments {
+                    let value = match value {
+                        Value::String(value) => value,
+                        other => other.to_string(),
+                    };
+                    text.push_str(&format!(
+                        "<arg_key>{key}</arg_key><arg_value>{value}</arg_value>"
+                    ));
+                }
+            }
+            text.push_str("</tool_call>");
+            text
+        }
+        CallGrammar::GemmaCall => {
+            let mut text = format!("<|tool_call>call:{}{{", call.name);
+            if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
+                for (idx, (key, value)) in arguments.iter().enumerate() {
+                    if idx > 0 {
+                        text.push(',');
+                    }
+                    text.push_str(key);
+                    text.push(':');
+                    text.push_str(&format_gemma_value(value));
+                }
+            }
+            text.push_str("}<tool_call|>");
+            text
         }
     }
-    text.push_str(match grammar {
-        ToolGrammar::Qwen => "</function>\n</tool_call>",
-        ToolGrammar::Flint => "</tool_call>",
-        ToolGrammar::Inkling => unreachable!(),
-    });
-    text
 }
 
 #[cfg(test)]
@@ -368,5 +400,56 @@ mod tests {
         let text = format!("<think>{ADD}</think>done");
         let pieces = run(Start::Content, &tools(), &[&text], false);
         assert_eq!(pieces, vec![reasoning(ADD), content("done")]);
+    }
+
+    #[test]
+    fn gemma4_reply_parser_extracts_thought_and_calls_or_reformats_when_tools_absent() {
+        use crate::tokenizer::{ChatProtocol, ProtocolKind};
+        let proto = ChatProtocol::for_kind(ProtocolKind::Gemma4);
+        let wire = concat!(
+            "<|channel>thought\nLet me add.\n<channel|>",
+            "Computing.\n",
+            "<|tool_call>call:add{a:1,b:2.5,note:<|\"|>sum: {1+2.5}<|\"|>}<tool_call|>",
+        );
+        let mut with_tools = ReplyParser::for_protocol(Start::Content, &tools(), PREFIX, proto);
+        let mut out = with_tools.push(wire);
+        out.extend(with_tools.finish(false));
+        assert_eq!(
+            out,
+            vec![
+                reasoning("Let me add."),
+                content("Computing."),
+                call(0, "add", json!({"a": 1, "b": 2.5, "note": "sum: {1+2.5}"})),
+            ]
+        );
+
+        // Without tools in the request, a valid Gemma call reconstructs its Gemma wire form.
+        let mut without_tools = ReplyParser::for_protocol(Start::Content, &[], PREFIX, proto);
+        let mut text_out = without_tools.push(wire);
+        text_out.extend(without_tools.finish(false));
+        assert_eq!(
+            text_out,
+            vec![
+                reasoning("Let me add."),
+                content("Computing."),
+                content(
+                    "<|tool_call>call:add{a:1,b:2.5,note:<|\"|>sum: {1+2.5}<|\"|>}<tool_call|>"
+                ),
+            ]
+        );
+
+        // Malformed and unterminated Gemma calls preserve `<|tool_call>` / `<tool_call|>` tags.
+        let mut broken = ReplyParser::for_protocol(Start::Content, &tools(), PREFIX, proto);
+        let mut broken_out = broken.push("<|tool_call>not_a_call<tool_call|>");
+        broken_out.extend(broken.finish(false));
+        assert_eq!(
+            broken_out,
+            vec![content("<|tool_call>not_a_call<tool_call|>")]
+        );
+
+        let mut cut = ReplyParser::for_protocol(Start::Content, &tools(), PREFIX, proto);
+        let mut cut_out = cut.push("ok <|tool_call>call:add{a:1");
+        cut_out.extend(cut.finish(true));
+        assert_eq!(cut_out, vec![content("ok")]);
     }
 }

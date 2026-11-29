@@ -326,12 +326,7 @@ fn admit_for_tenant(
     log.set_id(&head.id);
     let (parser, decoder) = match reply {
         ReplyMode::Chat { start, tools } => (
-            ReplyParser::with_grammar(
-                start,
-                &tools,
-                &head.call_prefix(),
-                entry.bundle.tool_grammar(),
-            ),
+            ReplyParser::for_protocol(start, &tools, &head.call_prefix(), entry.bundle.protocol()),
             entry.bundle.chat_decoder(),
         ),
         ReplyMode::Raw => (
