@@ -275,7 +275,68 @@ struct WindowDecoder {
         return T::kWinPerBlock >= 2 ? c / (T::kWinPerBlock / 2) : 2 * c;
     }
 
+    /* Exact int8x4 -> two __half2 scaled by s2 (same IEEE-754 fp16 1152.0 bias trick as
+     * relative_attention.cu). Caller verifies s2 is bit-exact fp16 (no double rounding) and
+     * |scale| is zero or in [2^-14, 511] so neither subnormal precision loss nor fp16 overflow
+     * can occur; the 11-bit fp16 scale times 7-bit integer has <= 18 bits and rounds once. */
+    __device__ __forceinline__ static void i8x4_to_h2x2(uint32_t w, __half2 s2, __half2 &h0,
+                                                        __half2 &h1) {
+        const uint32_t u = w ^ 0x80808080u;
+        const uint32_t p0 = __byte_perm(u, 0x64006400u, 0x7150u);
+        const uint32_t p1 = __byte_perm(u, 0x64006400u, 0x7352u);
+        const __half2 bias = __halves2half2(__short_as_half(0x6480), __short_as_half(0x6480));
+        h0 = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&p0), bias), s2);
+        h1 = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&p1), bias), s2);
+    }
+
     __device__ static void write_window(const gguf::Win &wn, __half *dst) {
+        if constexpr (!T::kHasAdd && !T::kHasMin) {
+            if constexpr (T::kWinPerBlock <= 2) {
+                /* 32- and 64-value blocks (IQ4_NL, Q5_0, Q8_0, Q2_0) carry a raw fp16 scale
+                 * directly in s0/s1, so half2 multiply is bit-exact to f32 multiply + f16 round. */
+                const __half hs0 = __float2half_rn(wn.s0);
+                const __half hs1 = __float2half_rn(wn.s1);
+                const float a0 = fabsf(wn.s0);
+                const float a1 = fabsf(wn.s1);
+                const bool ok0 = (__half2float(hs0) == wn.s0) &&
+                                 (a0 >= 6.1035156e-5f || wn.s0 == 0.0f) && a0 <= 511.0f;
+                const bool ok1 = (__half2float(hs1) == wn.s1) &&
+                                 (a1 >= 6.1035156e-5f || wn.s1 == 0.0f) && a1 <= 511.0f;
+                if (ok0 && ok1) {
+                    const __half2 s0 = __halves2half2(hs0, hs0);
+                    const __half2 s1 = __halves2half2(hs1, hs1);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        __half2 h0, h1;
+                        i8x4_to_h2x2(static_cast<uint32_t>(wn.w[i]), s0, h0, h1);
+                        *reinterpret_cast<__half2 *>(dst + 4 * i) = h0;
+                        *reinterpret_cast<__half2 *>(dst + 4 * i + 2) = h1;
+                    }
+#pragma unroll
+                    for (int i = 4; i < 8; ++i) {
+                        __half2 h0, h1;
+                        i8x4_to_h2x2(static_cast<uint32_t>(wn.w[i]), s1, h0, h1);
+                        *reinterpret_cast<__half2 *>(dst + 4 * i) = h0;
+                        *reinterpret_cast<__half2 *>(dst + 4 * i + 2) = h1;
+                    }
+                    return;
+                }
+            }
+            const float s0 = wn.s0;
+            const float s1 = wn.s1;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float s = i < 4 ? s0 : s1;
+                const uint32_t w = static_cast<uint32_t>(wn.w[i]);
+                const float f0 = __fmul_rn(s, (float)(int)(signed char)(w & 0xFFu));
+                const float f1 = __fmul_rn(s, (float)(int)(signed char)((w >> 8) & 0xFFu));
+                const float f2 = __fmul_rn(s, (float)(int)(signed char)((w >> 16) & 0xFFu));
+                const float f3 = __fmul_rn(s, (float)(int)(signed char)((w >> 24) & 0xFFu));
+                *reinterpret_cast<__half2 *>(dst + 4 * i) = __floats2half2_rn(f0, f1);
+                *reinterpret_cast<__half2 *>(dst + 4 * i + 2) = __floats2half2_rn(f2, f3);
+            }
+            return;
+        }
         #pragma unroll
         for (int j = 0; j < 32; j += 2) {
             *reinterpret_cast<__half2 *>(dst + j) = __floats2half2_rn(

@@ -55,45 +55,48 @@ __host__ __device__ constexpr int tile_region_bytes(int bn) {
     return tiles > out ? tiles : out;
 }
 
-/* Wide staging of one tile's raw chunk bytes (kChunkBytes per row, the kChunkBlocks blocks
- * the chunk decodes): threads stride the (row, 16-byte piece) space in address order, so
- * adjacent lanes hit adjacent 16-byte words — a warp-cooperative sweep of 16-byte loads
- * when the chunk size is a multiple of 16, else of byte loads over the same layout (one
- * warp's 32 consecutive bytes still land in one sector). Tail rows beyond `rows` stage
- * zeros, which decode to zeroes like the old explicit fill. The quad path needs `w` itself
- * 16-byte aligned; the entry enforces it for the types that take that path. */
+/* Coalesced warp-per-row staging of one tile's raw chunk bytes (`kChunkBytes` per row, covering
+ * `kChunkBlocks` blocks). Each warp streams 8 rows (`row = warp, warp + 8, ...`) with contiguous
+ * lane loads — 16-byte `uint4` when `kChunkBytes % 16 == 0`, otherwise 2-byte `uint16_t` (every
+ * GGUF block size is even and entry checks >= 2-byte alignment) — with zero integer divisions and
+ * 100% coalesced 32-byte L2 sectors. Tail rows beyond `rows` stage zeros. */
 template <int kBlockBytes, int kChunkBytes>
 __device__ __forceinline__ void stage_blocks(const unsigned char *w, int tile_m, int rows,
-                                             int w_blocks, int c, int chunk_block_off,
+                                             int w_blocks, int chunk_block_off,
                                              unsigned char *stage) {
+    static_assert(kChunkBytes % 2 == 0, "all GGUF chunk sizes must be 2-byte aligned");
+    const size_t row_bytes = (size_t)w_blocks * kBlockBytes;
     const size_t chunk_off = (size_t)chunk_block_off * kBlockBytes;
-    if constexpr ((kChunkBytes & 15) == 0) {
-        static_assert(kChunkBytes % 16 == 0, "uint4 staging needs a 16-byte-multiple chunk");
-        constexpr int kQuads = kBM * kChunkBytes / 16;
-        const int quads_per_row = kChunkBytes / 16;
-        #pragma unroll 4
-        for (int idx = threadIdx.x; idx < kQuads; idx += kThreads) {
-            const int row = idx / quads_per_row;
-            const int q = idx - row * quads_per_row;
-            uint4 v = make_uint4(0, 0, 0, 0);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    constexpr int kWarps = kThreads / 32;
+    if constexpr ((kChunkBytes & 15) == 0 && (kBlockBytes & 15) == 0) {
+        constexpr int kQuads = kChunkBytes / 16;
+        #pragma unroll
+        for (int row = warp; row < kBM; row += kWarps) {
             const int grow = tile_m + row;
-            if (grow < rows) {
-                v = *reinterpret_cast<const uint4 *>(
-                    w + (size_t)grow * w_blocks * kBlockBytes + chunk_off + q * 16);
+            const uint4 *src = grow < rows
+                ? reinterpret_cast<const uint4 *>(w + (size_t)grow * row_bytes + chunk_off)
+                : nullptr;
+            uint4 *dst = reinterpret_cast<uint4 *>(stage + (size_t)row * kChunkBytes);
+            #pragma unroll
+            for (int q = lane; q < kQuads; q += 32) {
+                dst[q] = src ? __ldg(src + q) : make_uint4(0, 0, 0, 0);
             }
-            *reinterpret_cast<uint4 *>(stage + idx * 16) = v;
         }
     } else {
-        #pragma unroll 8
-        for (int idx = threadIdx.x; idx < kBM * kChunkBytes; idx += kThreads) {
-            const int row = idx / kChunkBytes;
-            const int o = idx - row * kChunkBytes;
-            unsigned char v = 0;
+        constexpr int kShorts = kChunkBytes / 2;
+        #pragma unroll
+        for (int row = warp; row < kBM; row += kWarps) {
             const int grow = tile_m + row;
-            if (grow < rows) {
-                v = w[(size_t)grow * w_blocks * kBlockBytes + chunk_off + o];
+            const uint16_t *src = grow < rows
+                ? reinterpret_cast<const uint16_t *>(w + (size_t)grow * row_bytes + chunk_off)
+                : nullptr;
+            uint16_t *dst = reinterpret_cast<uint16_t *>(stage + (size_t)row * kChunkBytes);
+            #pragma unroll
+            for (int j = lane; j < kShorts; j += 32) {
+                dst[j] = src ? __ldg(src + j) : 0u;
             }
-            stage[idx] = v;
         }
     }
 }
@@ -179,13 +182,18 @@ __global__ void __launch_bounds__(kThreads, 2)
                    int w_blocks, int x_col_stride, int y_col_stride, int x_f32,
                    gguf::Tab<D::kTabWords> tab, GroupedArgs grouped) {
     constexpr int kFrags = BN / 32; /* 16-column fragments per warp */
+    constexpr int kDecodeThreads = kBM * D::kParts;
+    constexpr int kLoadBThreads = kThreads - kDecodeThreads;
+    static_assert(kLoadBThreads >= 64, "remaining threads load activation tile B in parallel");
+    constexpr int kChunksPerBlock = D::kQK > 64 ? D::kQK / 64 : 1;
+    static_assert((kChunksPerBlock & (kChunksPerBlock - 1)) == 0,
+                  "kChunksPerBlock must be a power of two");
     extern __shared__ __align__(128) __half smem[]; /* A [kBM][kAStride], B [BN][kBTStride], raw blocks, table */
     __half *a = smem;                  /* the decoded weight tile */
     __half *b = smem + kBM * kAStride; /* the activation tile, column-major */
     unsigned char *stage = reinterpret_cast<unsigned char *>(smem) + tile_region_bytes(BN);
     /* The type's lookup table (a 4-word dummy for the K-quant decoders), after the raw blocks. */
     uint32_t *stab = reinterpret_cast<uint32_t *>(stage + stage_bytes_of<D>);
-    gguf::stage_table<D::kTabWords, kThreads>(tab, stab);
     const int tile_m = blockIdx.x * kBM;
     int tile_n = blockIdx.y * BN;
     __shared__ int s_xoff[kGrouped ? BN : 1]; /* grouped: per tile column, its activation row offset or -1 */
@@ -198,7 +206,7 @@ __global__ void __launch_bounds__(kThreads, 2)
         __syncthreads();
         const int expert = s_tile[0];
         if (expert < 0) {
-            return; /* uniform: every thread of the block reads the same word */
+            return; /* uniform: exit before staging the lookup table */
         }
         const int lo = grouped.bounds[expert];
         const int count = grouped.bounds[expert + 1] - lo;
@@ -217,10 +225,13 @@ __global__ void __launch_bounds__(kThreads, 2)
         }
         ncols = count;
     }
+    gguf::stage_table<D::kTabWords, kThreads>(tab, stab);
     const int tx = threadIdx.x;      /* 0..255 */
     const int warp = tx / 32;
     const int warp_r = warp % 4;     /* rows 16 * warp_r .. +16 of the tile */
     const int warp_c = warp / 4;     /* columns BN / 2 * warp_c .. +BN / 2 of the tile */
+    const bool dense_f32_vec = !kGrouped && x_f32 != 0 && x_col_stride != 0 &&
+                               (x_col_stride & 3) == 0 && ((uintptr_t)x & 15u) == 0;
 
     nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc[kFrags];
     #pragma unroll
@@ -229,54 +240,73 @@ __global__ void __launch_bounds__(kThreads, 2)
     }
     const int chunks = k / 64;
     for (int c = 0; c < chunks; ++c) {
-        __syncthreads();
-        /* Both loads of the step run in one phase, by every thread: the raw weight blocks of the
-         * chunk move into shared memory as one warp-cooperative sweep, and the activation tile
-         * is converted from f32 to f16 (saturated) four k at a time. */
-        stage_blocks<D::kBlockBytes, D::kChunkBlocks * D::kBlockBytes>(
-            w, tile_m, rows, w_blocks, c, D::chunk_block_off(c), stage);
-        if constexpr (kGrouped) {
-            /* One float4 per thread step: 16 consecutive threads read the 256 contiguous bytes
-             * of one activation row, and the four halves land in one 8-byte shared word. */
-            for (int q = tx; q < BN * (kBK / 4); q += kThreads) {
-                const int col = q / (kBK / 4);
-                const int kq = q % (kBK / 4);
-                const int xoff = s_xoff[col];
-                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                if (xoff >= 0) {
-                    v = *reinterpret_cast<const float4 *>(reinterpret_cast<const float *>(x) +
-                                                          (size_t)xoff + c * 64 + 4 * kq);
-                }
-                const __half2 lo = __halves2half2(to_half_saturated(v.x), to_half_saturated(v.y));
-                const __half2 hi = __halves2half2(to_half_saturated(v.z), to_half_saturated(v.w));
-                uint2 packed;
-                packed.x = *reinterpret_cast<const unsigned *>(&lo);
-                packed.y = *reinterpret_cast<const unsigned *>(&hi);
-                *reinterpret_cast<uint2 *>(b + col * kBTStride + 4 * kq) = packed;
-            }
-        } else {
-            for (int idx = tx; idx < kBK * BN; idx += kThreads) {
-                const int r = idx / BN;
-                const int col_in = idx % BN;
-                const int col = tile_n + col_in;
-                const int row_k = c * 64 + r;
-                const size_t x_at = x_col_stride ? (size_t)col * x_col_stride + row_k
-                                                : (size_t)row_k * ncols + col;
-                b[col_in * kBTStride + r] =
-                    (row_k < k && col < ncols)
-                        ? (x_f32 ? to_half_saturated(reinterpret_cast<const float *>(x)[x_at])
-                                 : x[x_at])
-                        : __float2half(0.0f);
-            }
+        /* Stage raw weight blocks only once per super-block (every 4 chunks for 256-value types).
+         * `stage` is untouched during WMMA and synchronized after the previous decode_chunk, so
+         * overwriting it here does not race with the previous step's WMMA on `a`/`b`. */
+        if (kChunksPerBlock == 1 || (c & (kChunksPerBlock - 1)) == 0) {
+            stage_blocks<D::kBlockBytes, D::kChunkBlocks * D::kBlockBytes>(
+                w, tile_m, rows, w_blocks, D::chunk_block_off(c), stage);
         }
+        /* Synchronizes: (1) previous WMMA done reading `a`/`b`, (2) `stage_blocks` done writing
+         * `stage`, and on c == 0 (3) `stage_table` done writing `stab` and `s_xoff` ready. */
         __syncthreads();
-        constexpr int kDecodeThreads = kBM * D::kParts;
+        /* Overlap A decode (threads 0..kDecodeThreads-1) with B load (remaining threads). */
         if (tx < kDecodeThreads) {
-            /* One row of the tile per thread and part: thread tx decodes part tx / 64 of row
-             * tx % 64 (a part is a 32-value window for the window decoders). */
             const int row = tx % kBM;
             D::decode_chunk(stage + (size_t)row * D::kChunkBlocks * D::kBlockBytes, c,
                             a + row * kAStride, stab, tx / kBM);
+        } else {
+            const int b_tx = tx - kDecodeThreads;
+            if constexpr (kGrouped) {
+                for (int q = b_tx; q < BN * (kBK / 4); q += kLoadBThreads) {
+                    const int col = q / (kBK / 4);
+                    const int kq = q % (kBK / 4);
+                    const int xoff = s_xoff[col];
+                    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (xoff >= 0) {
+                        v = __ldg(reinterpret_cast<const float4 *>(
+                            reinterpret_cast<const float *>(x) + (size_t)xoff + c * 64 + 4 * kq));
+                    }
+                    const __half2 lo = __halves2half2(to_half_saturated(v.x), to_half_saturated(v.y));
+                    const __half2 hi = __halves2half2(to_half_saturated(v.z), to_half_saturated(v.w));
+                    uint2 packed;
+                    packed.x = *reinterpret_cast<const unsigned *>(&lo);
+                    packed.y = *reinterpret_cast<const unsigned *>(&hi);
+                    *reinterpret_cast<uint2 *>(b + col * kBTStride + 4 * kq) = packed;
+                }
+            } else if (dense_f32_vec) {
+                for (int q = b_tx; q < BN * (kBK / 4); q += kLoadBThreads) {
+                    const int col_in = q / (kBK / 4);
+                    const int kq = q % (kBK / 4);
+                    const int col = tile_n + col_in;
+                    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (col < ncols) {
+                        v = __ldg(reinterpret_cast<const float4 *>(
+                            reinterpret_cast<const float *>(x) + (size_t)col * x_col_stride +
+                            c * 64 + 4 * kq));
+                    }
+                    const __half2 lo = __halves2half2(to_half_saturated(v.x), to_half_saturated(v.y));
+                    const __half2 hi = __halves2half2(to_half_saturated(v.z), to_half_saturated(v.w));
+                    uint2 packed;
+                    packed.x = *reinterpret_cast<const unsigned *>(&lo);
+                    packed.y = *reinterpret_cast<const unsigned *>(&hi);
+                    *reinterpret_cast<uint2 *>(b + col_in * kBTStride + 4 * kq) = packed;
+                }
+            } else {
+                for (int idx = b_tx; idx < kBK * BN; idx += kLoadBThreads) {
+                    const int r = idx / BN;
+                    const int col_in = idx % BN;
+                    const int col = tile_n + col_in;
+                    const int row_k = c * 64 + r;
+                    const size_t x_at = x_col_stride ? (size_t)col * x_col_stride + row_k
+                                                     : (size_t)row_k * ncols + col;
+                    b[col_in * kBTStride + r] =
+                        (row_k < k && col < ncols)
+                            ? (x_f32 ? to_half_saturated(reinterpret_cast<const float *>(x)[x_at])
+                                     : x[x_at])
+                            : __float2half(0.0f);
+                }
+            }
         }
         __syncthreads();
         #pragma unroll

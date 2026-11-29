@@ -137,6 +137,91 @@ __global__ void dense_gemv_rows_k(const W *__restrict__ w, const float *__restri
     }
 }
 
+// Bit-exact shared-memory staged multi-row GEMV over T tokens (T = 32 for F32, 16 for F16/BF16).
+// Preserves dense_gemv_k's exact lane split (v = lane, lane + 32, ...), j = 0..width-1 FMA order,
+// and XOR warp_sum butterfly so outputs match m == 1 bit-for-bit while sharing coalesced X loads
+// across all 8 warps with zero bank conflicts (sm_x[t][j][lane]) and hoisting weight widens.
+template <typename W, int T, bool kXVec4>
+__global__ void dense_gemv_rows_staged_k(const W *__restrict__ w, const float *__restrict__ x,
+                                         float *__restrict__ y, int rows, int cols, int m,
+                                         int ld_x, int ld_y) {
+    constexpr int kWidth = sizeof(uint4) / sizeof(W);
+    constexpr int kStepCols = 32 * kWidth;
+    __shared__ float sm_x[T][kWidth][32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int r = blockIdx.x * kWarps + warp;
+    const int t0 = blockIdx.y * T;
+    const int count = min(T, m - t0);
+    const int n_vec = cols / kWidth;
+    const W *row = r < rows ? w + (size_t)r * cols : nullptr;
+    const uint4 *wide = reinterpret_cast<const uint4 *>(row);
+    const float *in = x + (size_t)t0 * ld_x;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+    for (int base = 0, step = 0; base < cols; base += kStepCols, ++step) {
+        const int col0 = base + lane * kWidth;
+        if (col0 < cols) {
+            for (int t = warp; t < count; t += kWarps) {
+                const float *xt = in + (size_t)t * ld_x + col0;
+                if constexpr (kXVec4) {
+                    const float4 v0 = __ldg(reinterpret_cast<const float4 *>(xt));
+                    sm_x[t][0][lane] = v0.x;
+                    sm_x[t][1][lane] = v0.y;
+                    sm_x[t][2][lane] = v0.z;
+                    sm_x[t][3][lane] = v0.w;
+                    if constexpr (kWidth == 8) {
+                        const float4 v1 = __ldg(reinterpret_cast<const float4 *>(xt + 4));
+                        sm_x[t][4][lane] = v1.x;
+                        sm_x[t][5][lane] = v1.y;
+                        sm_x[t][6][lane] = v1.z;
+                        sm_x[t][7][lane] = v1.w;
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < kWidth; ++j) sm_x[t][j][lane] = __ldg(xt + j);
+                }
+            }
+        }
+        __syncthreads();
+        const int v = step * 32 + lane;
+        if (row && v < n_vec) {
+            const uint4 raw = __ldg(wide + v);
+            const W *e = reinterpret_cast<const W *>(&raw);
+            float wv[kWidth];
+#pragma unroll
+            for (int j = 0; j < kWidth; ++j) wv[j] = widen(e[j]);
+            if (count == T) {
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+#pragma unroll
+                    for (int j = 0; j < kWidth; ++j) acc[t] = fmaf(wv[j], sm_x[t][j][lane], acc[t]);
+                }
+            } else {
+                for (int t = 0; t < count; ++t) {
+#pragma unroll
+                    for (int j = 0; j < kWidth; ++j) acc[t] = fmaf(wv[j], sm_x[t][j][lane], acc[t]);
+                }
+            }
+        }
+        if (base + kStepCols < cols) __syncthreads();
+    }
+    if (!row) return;
+    if (count == T) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float sum = warp_sum(acc[t]);
+            if (lane == 0) y[(size_t)(t0 + t) * ld_y + r] = sum;
+        }
+    } else {
+        for (int t = 0; t < count; ++t) {
+            const float sum = warp_sum(acc[t]);
+            if (lane == 0) y[(size_t)(t0 + t) * ld_y + r] = sum;
+        }
+    }
+}
+
 // Each lane reads one packed byte and consumes both nibbles of its GGUF block.
 __device__ float gguf_scale(unsigned code) {
     if (code == 0x7f) return 0.0f;
@@ -600,15 +685,30 @@ void launch(const inference_cuda_dense_gemv_args &a, cudaStream_t s, Failure &fa
         if constexpr (std::is_same_v<W,float>) decode_controller_down_exact<<<a.rows,256,0,s>>>(a);
         else decode_bf16_exact<<<a.rows,32,0,s>>>(a);
     } else if (a.m > 1) {
-        const dim3 tiles((a.rows + kWarps - 1) / kWarps, (a.m + kTileTokens - 1) / kTileTokens);
-        if (vector) {
-            dense_gemv_rows_k<W, true><<<tiles, kWarps * 32, 0, s>>>(
-                (const W *)a.w, (const float *)a.x, (float *)a.y, a.rows, a.cols, a.m, a.ld_x,
-                a.ld_y);
+        if (vector && a.m >= 16) {
+            constexpr int kStagedT = std::is_same_v<W, float> ? 32 : 16;
+            const dim3 tiles((a.rows + kWarps - 1) / kWarps, (a.m + kStagedT - 1) / kStagedT);
+            if (aligned(a.x, 16) && (a.ld_x & 3) == 0) {
+                dense_gemv_rows_staged_k<W, kStagedT, true><<<tiles, kWarps * 32, 0, s>>>(
+                    (const W *)a.w, (const float *)a.x, (float *)a.y, a.rows, a.cols, a.m, a.ld_x,
+                    a.ld_y);
+            } else {
+                dense_gemv_rows_staged_k<W, kStagedT, false><<<tiles, kWarps * 32, 0, s>>>(
+                    (const W *)a.w, (const float *)a.x, (float *)a.y, a.rows, a.cols, a.m, a.ld_x,
+                    a.ld_y);
+            }
         } else {
-            dense_gemv_rows_k<W, false><<<tiles, kWarps * 32, 0, s>>>(
-                (const W *)a.w, (const float *)a.x, (float *)a.y, a.rows, a.cols, a.m, a.ld_x,
-                a.ld_y);
+            const dim3 tiles((a.rows + kWarps - 1) / kWarps,
+                             (a.m + kTileTokens - 1) / kTileTokens);
+            if (vector) {
+                dense_gemv_rows_k<W, true><<<tiles, kWarps * 32, 0, s>>>(
+                    (const W *)a.w, (const float *)a.x, (float *)a.y, a.rows, a.cols, a.m, a.ld_x,
+                    a.ld_y);
+            } else {
+                dense_gemv_rows_k<W, false><<<tiles, kWarps * 32, 0, s>>>(
+                    (const W *)a.w, (const float *)a.x, (float *)a.y, a.rows, a.cols, a.m, a.ld_x,
+                    a.ld_y);
+            }
         }
     } else if (vector) {
         dense_gemv_k<W, true><<<grid, kWarps * 32, shared, s>>>(
