@@ -405,10 +405,10 @@ pub(crate) fn apply_yarn(head: &mut [f32], rope: &RopePlan, pos: u32) {
 /// so a device table built here agrees with the host reference by construction
 /// (the kernel reads `pos * table[i]` where the host applies `theta * blend`).
 #[cfg_attr(
-    all(not(test), not(feature = "native-cuda")),
+    all(not(test), not(feature = "native-cuda"), not(feature = "native-metal")),
     expect(
         dead_code,
-        reason = "read by the native-cuda step and the family tests"
+        reason = "read by the native-cuda/native-metal steps and the family tests"
     )
 )]
 pub(crate) fn yarn_inv_freq(rope: &RopePlan) -> Vec<f32> {

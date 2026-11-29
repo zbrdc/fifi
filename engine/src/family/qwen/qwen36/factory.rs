@@ -214,6 +214,16 @@ fn start_engine_with(
     spec: FamilySpec,
     ready_note: ReadyNote,
 ) -> Result<(StartedEngine, Q36Settings), EngError> {
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    if crate::family::step::metal_serve::q36_metal_selected_from_env(spec)? {
+        return crate::family::step::metal_serve::start_qwen36_entry(
+            model_dir,
+            tokenizer_dir,
+            options,
+            spec,
+            ready_note,
+        );
+    }
     let settings = settings_with_prefix_reuse(
         model_dir,
         tokenizer_dir,

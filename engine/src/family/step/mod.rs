@@ -137,6 +137,14 @@ mod metal_qual;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 #[allow(dead_code, reason = "staged Metal step runner for GGUF families")]
 pub(crate) mod metal_runner;
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "pure opt-in flag and chunk parsers tested on all targets"
+    )
+)]
+pub(crate) mod metal_serve;
 #[cfg(all(
     test,
     feature = "native-metal",
