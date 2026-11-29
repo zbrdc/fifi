@@ -156,14 +156,14 @@ impl Run {
     }
 
     /// The BOS token id prepended at position 0 of each window, when enabled.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn bos(&self) -> Option<u32> {
         self.bos
     }
 
     /// Reads `tokenizer.ggml.add_bos_token` / `tokenizer.ggml.bos_token_id` from `model` (honoring
     /// an explicit `KVQ_BOS` override: `none`/`off`/`false` disables BOS, a u32 id forces it).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn with_gguf_bos(mut self, model: &Path) -> Result<Self, EngError> {
         if let Some(explicit) = parse_bos_override(std::env::var("KVQ_BOS").ok().as_deref())? {
             self.bos = explicit;
