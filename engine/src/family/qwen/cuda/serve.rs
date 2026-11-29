@@ -61,24 +61,25 @@ pub(crate) fn model_of(file: &Arc<GgufWeights>) -> Result<(Model, Routing), EngE
     ))
 }
 
-/// The device load of `model`: every tensor its layers name, in the blocks of the file.
+/// The device load of `model`: every tensor its layers name, in the blocks of the file, with dense
+/// plain-float (`F32`/`F16`/`BF16`) projections encoded to `Q8_0` blocks through the shared loader.
 pub(crate) fn load_model(
     ctx: &Rc<CudaContext>,
     file: &GgufWeights,
     model: &Model,
 ) -> Result<CudaWeights, EngError> {
-    let names = tensors(&layers(&model.visits, model.blocks).0);
+    let (model_layers, _) = layers(&model.visits, model.blocks);
+    let (names, dense) = (
+        tensors(&model_layers),
+        crate::family::step::recipe::dense_tensors(&model_layers, Some("output.weight")),
+    );
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    BorrowedLoader::new(ctx)?.load_sliced(
-        file,
-        &refs,
-        LoadOptions {
-            layout: WeightLayout::Native,
-            ..LoadOptions::default()
-        },
-        &[],
-        0,
-    )
+    let dense_refs: Vec<&str> = dense.iter().map(String::as_str).collect();
+    let opts = LoadOptions {
+        layout: WeightLayout::Native,
+        ..LoadOptions::default()
+    };
+    BorrowedLoader::new(ctx)?.load_sliced_dense(file, &refs, &dense_refs, opts, &[], 0)
 }
 
 /// Starts the card engine of one GGUF file and returns it with the context it serves: the

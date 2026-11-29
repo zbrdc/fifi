@@ -4242,3 +4242,395 @@ fn fused_gdn_inproj_refuses_mixed_sibling_types_by_name() {
         "{text}"
     );
 }
+
+fn plain_float_fixture_bytes(
+    ty: GgufType,
+    rows: usize,
+    k: usize,
+    seed: usize,
+) -> (Vec<u8>, Vec<f32>) {
+    let mut bytes = Vec::new();
+    let mut stored = Vec::new();
+    for i in 0..rows * k {
+        let v = (((i.wrapping_mul(37).wrapping_add(seed)) % 101) as f32 - 50.0) * 0.137;
+        match ty {
+            GgufType::F32 => {
+                bytes.extend_from_slice(&v.to_le_bytes());
+                stored.push(v);
+            }
+            GgufType::F16 => {
+                let h = half::f16::from_f32(v);
+                bytes.extend_from_slice(&h.to_bits().to_le_bytes());
+                stored.push(h.to_f32());
+            }
+            GgufType::Bf16 => {
+                let h = half::bf16::from_f32(v);
+                bytes.extend_from_slice(&h.to_bits().to_le_bytes());
+                stored.push(h.to_f32());
+            }
+            other => panic!("expected plain float type, got {other:?}"),
+        }
+    }
+    (bytes, stored)
+}
+
+fn open_any_type_fixture(entries: &[Entry]) -> (tempfile::TempDir, GgufWeights) {
+    let dir = tempfile::tempdir().expect("create the fixture directory");
+    let path = dir.path().join("fixture.gguf");
+    std::fs::write(&path, gguf_bytes(entries)).expect("write the GGUF fixture");
+    let weights = GgufWeights::open_any_type(&path, LIMITS, None).expect("open the GGUF fixture");
+    (dir, weights)
+}
+
+#[test]
+fn native_load_bytes_with_dense_validates_and_counts_q8_0_promotion() {
+    let k = 64usize;
+    let rows = 32usize;
+    let (f32_bytes, _) = plain_float_fixture_bytes(GgufType::F32, rows, k, 1);
+    let (f16_bytes, _) = plain_float_fixture_bytes(GgufType::F16, rows, k, 2);
+    let (bf16_bytes, _) = plain_float_fixture_bytes(GgufType::Bf16, rows, k, 3);
+    let mut rng = Rng(SEED);
+    let q8_bytes = q8_0_blocks(&mut rng, rows * k / 256);
+    let norm_bytes = vec![0u8; k * 4];
+    let bad_k_bytes = vec![0u8; 4 * 48 * 4];
+    let stack_f32_bytes = vec![0u8; 2 * 4 * k * 4];
+    let entries = [
+        weight_entry(
+            "blk.0.ssm_alpha.weight",
+            GgufType::F32,
+            (rows, k),
+            f32_bytes,
+        ),
+        weight_entry("blk.0.ssm_beta.weight", GgufType::F16, (rows, k), f16_bytes),
+        weight_entry(
+            "blk.0.attn_gate.weight",
+            GgufType::Bf16,
+            (rows, k),
+            bf16_bytes,
+        ),
+        weight_entry("blk.0.attn_qkv.weight", GgufType::Q80, (rows, k), q8_bytes),
+        Entry {
+            name: "blk.0.attn_norm.weight",
+            ty: GgufType::F32,
+            dims: vec![k as u64],
+            payload: norm_bytes,
+        },
+        weight_entry(
+            "blk.0.bad_align.weight",
+            GgufType::F32,
+            (4, 48),
+            bad_k_bytes,
+        ),
+        stack_entry(
+            "blk.0.bad_stack.weight",
+            GgufType::F32,
+            (2, 4, k),
+            stack_f32_bytes,
+        ),
+    ];
+    let (_dir, weights) = open_any_type_fixture(&entries);
+    let names = [
+        "blk.0.ssm_alpha.weight",
+        "blk.0.ssm_beta.weight",
+        "blk.0.attn_gate.weight",
+        "blk.0.attn_qkv.weight",
+        "blk.0.attn_norm.weight",
+    ];
+    let dense = [
+        "blk.0.ssm_alpha.weight",
+        "blk.0.ssm_beta.weight",
+        "blk.0.attn_gate.weight",
+        "blk.0.attn_qkv.weight",
+    ];
+    let got = native_load_bytes_with_dense(&weights, &names, &dense).expect("valid dense bytes");
+    let q8_matrix = (rows * (k / 32) * Q8_0_BLOCK_BYTES) as u64;
+    let want = 4 * q8_matrix + (k * 4) as u64;
+    assert_eq!(got, want);
+
+    // Unknown dense tensor refuses.
+    let err = native_load_bytes_with_dense(&weights, &names, &["blk.99.missing.weight"])
+        .expect_err("unknown dense name must refuse");
+    assert!(
+        format!("{err:?}").contains("not part of this load"),
+        "{err:?}"
+    );
+
+    // Duplicate dense tensor refuses.
+    let err = native_load_bytes_with_dense(
+        &weights,
+        &names,
+        &["blk.0.ssm_alpha.weight", "blk.0.ssm_alpha.weight"],
+    )
+    .expect_err("duplicate dense name must refuse");
+    assert!(format!("{err:?}").contains("marked dense twice"), "{err:?}");
+
+    // 1D plain-float tensor marked dense refuses.
+    let err = native_load_bytes_with_dense(&weights, &names, &["blk.0.attn_norm.weight"])
+        .expect_err("1D plain-float dense must refuse");
+    assert!(
+        format!("{err:?}").contains("requires a 2D dense matrix"),
+        "{err:?}"
+    );
+
+    // 3D plain-float stack marked dense refuses.
+    let err = native_load_bytes_with_dense(
+        &weights,
+        &["blk.0.bad_stack.weight"],
+        &["blk.0.bad_stack.weight"],
+    )
+    .expect_err("3D plain-float dense must refuse");
+    assert!(
+        format!("{err:?}").contains("requires a 2D dense matrix"),
+        "{err:?}"
+    );
+
+    // Width not divisible by 32 refuses.
+    let err = native_load_bytes_with_dense(
+        &weights,
+        &["blk.0.bad_align.weight"],
+        &["blk.0.bad_align.weight"],
+    )
+    .expect_err("unaligned k must refuse");
+    assert!(format!("{err:?}").contains("multiple of 32"), "{err:?}");
+
+    // Non-native layout with dense promotion refuses.
+    let err = validate_dense_names(&names, &["blk.0.ssm_alpha.weight"], WeightLayout::Tiled)
+        .expect_err("tiled layout must refuse dense promotion");
+    assert!(format!("{err:?}").contains("Native layout"), "{err:?}");
+}
+
+#[test]
+fn load_sliced_dense_promotes_f32_f16_bf16_bitwise_equal_to_specialist_mark_dense() {
+    const NAME: &str =
+        "load_sliced_dense_promotes_f32_f16_bf16_bitwise_equal_to_specialist_mark_dense";
+    if !device_present(NAME) {
+        return;
+    }
+    let k = 64usize;
+    let alpha_rows = 32usize;
+    let beta_rows = 32usize;
+    let gate_rows = 16usize;
+    let (alpha_src, alpha_f32) = plain_float_fixture_bytes(GgufType::F32, alpha_rows, k, 11);
+    let (beta_src, beta_f32) = plain_float_fixture_bytes(GgufType::F16, beta_rows, k, 23);
+    let (gate_src, gate_f32) = plain_float_fixture_bytes(GgufType::Bf16, gate_rows, k, 37);
+    let mut rng = Rng(SEED ^ 0x55aa);
+    let qkv_src = q8_0_blocks(&mut rng, alpha_rows * k / 256);
+    let norm_src: Vec<u8> = (0..k)
+        .flat_map(|i| ((i as f32) * 0.25 + 0.5).to_le_bytes())
+        .collect();
+    let entries = [
+        weight_entry(
+            "blk.0.ssm_alpha.weight",
+            GgufType::F32,
+            (alpha_rows, k),
+            alpha_src,
+        ),
+        weight_entry(
+            "blk.0.ssm_beta.weight",
+            GgufType::F16,
+            (beta_rows, k),
+            beta_src,
+        ),
+        weight_entry(
+            "blk.0.attn_gate.weight",
+            GgufType::Bf16,
+            (gate_rows, k),
+            gate_src,
+        ),
+        weight_entry(
+            "blk.0.attn_qkv.weight",
+            GgufType::Q80,
+            (alpha_rows, k),
+            qkv_src.clone(),
+        ),
+        Entry {
+            name: "blk.0.attn_norm.weight",
+            ty: GgufType::F32,
+            dims: vec![k as u64],
+            payload: norm_src.clone(),
+        },
+    ];
+    let (dir, weights_shared) = open_any_type_fixture(&entries);
+    let mut weights_specialist =
+        GgufWeights::open_any_type(&dir.path().join("fixture.gguf"), LIMITS, None)
+            .expect("open specialist");
+    let names = [
+        "blk.0.ssm_alpha.weight",
+        "blk.0.ssm_beta.weight",
+        "blk.0.attn_gate.weight",
+        "blk.0.attn_qkv.weight",
+        "blk.0.attn_norm.weight",
+    ];
+    let dense = [
+        "blk.0.ssm_alpha.weight",
+        "blk.0.ssm_beta.weight",
+        "blk.0.attn_gate.weight",
+        "blk.0.attn_qkv.weight",
+    ];
+    weights_specialist.mark_dense(dense);
+
+    let projector = CudaProjector::new().expect("CUDA projector");
+    let native = LoadOptions {
+        layout: WeightLayout::Native,
+        ..LoadOptions::default()
+    };
+    let spec_loaded = projector
+        .load(&weights_specialist, &names, native)
+        .expect("specialist mark_dense load");
+    let shared_loaded = BorrowedLoader::new(&projector.context)
+        .expect("borrowed loader")
+        .load_sliced_dense(&weights_shared, &names, &dense, native, &[], 0)
+        .expect("shared load_sliced_dense load");
+
+    assert_eq!(shared_loaded.device_bytes(), spec_loaded.device_bytes());
+
+    let expected_encoded = [
+        (
+            "blk.0.ssm_alpha.weight",
+            alpha_rows,
+            crate::weights::encode_q8_0(&alpha_f32).expect("encode alpha"),
+        ),
+        (
+            "blk.0.ssm_beta.weight",
+            beta_rows,
+            crate::weights::encode_q8_0(&beta_f32).expect("encode beta"),
+        ),
+        (
+            "blk.0.attn_gate.weight",
+            gate_rows,
+            crate::weights::encode_q8_0(&gate_f32).expect("encode gate"),
+        ),
+        ("blk.0.attn_qkv.weight", alpha_rows, qkv_src),
+    ];
+    for (name, rows, want_bytes) in expected_encoded {
+        let CudaWeight::Native { weight: spec_w, .. } = weight_of(&spec_loaded, name) else {
+            panic!("{NAME}: specialist {name} did not load native");
+        };
+        let CudaWeight::Native {
+            weight: shared_w, ..
+        } = weight_of(&shared_loaded, name)
+        else {
+            panic!("{NAME}: shared {name} did not load native");
+        };
+        assert_eq!(
+            shared_w.quant(),
+            crate::kernels::cuda::resident::matvec_q::QuantType::Q80
+        );
+        assert_eq!(shared_w.n_rows(), rows);
+        assert_eq!(shared_w.k(), k);
+        assert_eq!(shared_w.quant(), spec_w.quant());
+        let mut spec_buf = vec![0u8; want_bytes.len()];
+        let mut shared_buf = vec![0u8; want_bytes.len()];
+        projector
+            .context
+            .download(spec_w.buffer(), &mut spec_buf)
+            .expect("download specialist");
+        projector
+            .context
+            .download(shared_w.buffer(), &mut shared_buf)
+            .expect("download shared");
+        assert_same_bytes(
+            &format!("{name} shared vs specialist"),
+            &shared_buf,
+            &spec_buf,
+        );
+        assert_same_bytes(
+            &format!("{name} shared vs reference"),
+            &shared_buf,
+            &want_bytes,
+        );
+    }
+
+    // 1D norm stays raw F32 and byte-identical.
+    let CudaWeight::Raw {
+        buffer: shared_norm,
+        ..
+    } = weight_of(&shared_loaded, "blk.0.attn_norm.weight")
+    else {
+        panic!("{NAME}: norm did not stay raw");
+    };
+    let mut norm_buf = vec![0u8; norm_src.len()];
+    projector
+        .context
+        .download(shared_norm, &mut norm_buf)
+        .expect("download norm");
+    assert_same_bytes("raw norm bytes", &norm_buf, &norm_src);
+}
+
+#[test]
+fn load_sliced_dense_refuses_invalid_layout_and_shapes_without_leaking_vram() {
+    const NAME: &str = "load_sliced_dense_refuses_invalid_layout_and_shapes_without_leaking_vram";
+    if !device_present(NAME) {
+        return;
+    }
+    let entries = [
+        weight_entry(
+            "blk.0.ssm_alpha.weight",
+            GgufType::F32,
+            (32, 64),
+            vec![0u8; 32 * 64 * 4],
+        ),
+        Entry {
+            name: "blk.0.attn_norm.weight",
+            ty: GgufType::F32,
+            dims: vec![64],
+            payload: vec![0u8; 64 * 4],
+        },
+        weight_entry(
+            "blk.0.bad_align.weight",
+            GgufType::F32,
+            (4, 48),
+            vec![0u8; 4 * 48 * 4],
+        ),
+    ];
+    let (_dir, weights) = open_fixture(&entries);
+    let projector = CudaProjector::new().expect("CUDA projector");
+    let before = projector.live_bytes();
+
+    let tiled = LoadOptions {
+        layout: WeightLayout::Tiled,
+        ..LoadOptions::default()
+    };
+    let native = LoadOptions {
+        layout: WeightLayout::Native,
+        ..LoadOptions::default()
+    };
+    assert!(
+        projector
+            .load_sliced_dense(
+                &weights,
+                &["blk.0.ssm_alpha.weight"],
+                &["blk.0.ssm_alpha.weight"],
+                tiled,
+                &[],
+            )
+            .is_err()
+    );
+    assert!(
+        projector
+            .load_sliced_dense(
+                &weights,
+                &["blk.0.attn_norm.weight"],
+                &["blk.0.attn_norm.weight"],
+                native,
+                &[],
+            )
+            .is_err()
+    );
+    assert!(
+        projector
+            .load_sliced_dense(
+                &weights,
+                &["blk.0.bad_align.weight"],
+                &["blk.0.bad_align.weight"],
+                native,
+                &[],
+            )
+            .is_err()
+    );
+    assert_eq!(
+        projector.live_bytes(),
+        before,
+        "refused loads must leak zero VRAM"
+    );
+}

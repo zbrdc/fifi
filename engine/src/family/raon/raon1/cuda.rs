@@ -323,8 +323,17 @@ impl Raon1Device {
                         .any(|conv| name.ends_with(&format!("{conv}.weight")))
             })
             .collect();
+        let layers: Vec<Layer> = (0..spec.layers)
+            .map(|l| layer_recipe(spec, &hy, l))
+            .collect();
+        let dense = crate::family::step::recipe::dense_tensors(&layers, Some("output.weight"));
+        let dense_refs: Vec<&str> = dense.iter().map(String::as_str).collect();
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let tensors = crate::family::project::cuda::native_load_bytes(model.weights(), &name_refs)?;
+        let tensors = crate::family::project::cuda::native_load_bytes_with_dense(
+            model.weights(),
+            &name_refs,
+            &dense_refs,
+        )?;
         let mla_factor_bytes = (spec.mla_layers.len() * 2 * HEADS * RANK * HEAD_DIM * 4) as u64;
         let fixup = ctx.gemm_q_fixup_bytes()?;
         let plan = Count::default();
@@ -353,9 +362,10 @@ impl Raon1Device {
             headroom: DEVICE.raon_headroom,
         };
         let loader = BorrowedLoader::new(&ctx)?;
-        let weights = loader.load_sliced(
+        let weights = loader.load_sliced_dense(
             model.weights(),
             &name_refs,
+            &dense_refs,
             LoadOptions {
                 reserve,
                 drop_page_cache: None,
@@ -364,9 +374,6 @@ impl Raon1Device {
             &[],
             0,
         )?;
-        let layers: Vec<Layer> = (0..spec.layers)
-            .map(|l| layer_recipe(spec, &hy, l))
-            .collect();
         let mut mla = Vec::new();
         for &layer in spec.mla_layers {
             let upload = |name: &str| -> Result<DeviceBuffer, EngError> {

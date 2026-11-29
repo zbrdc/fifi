@@ -233,6 +233,18 @@ impl DeltaNames {
         names
     }
 
+    /// Dense 2D projection tensors the layer resolves through `map.native` (excludes raw 1D/conv
+    /// tensors and channel-rule raw parameters).
+    #[cfg(any(test, feature = "native-cuda"))]
+    pub(crate) fn dense_tensors(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = match &self.rule {
+            RuleNames::Heads { inputs } => inputs.iter().map(String::as_str).collect(),
+            RuleNames::Channels { inputs, .. } => inputs.iter().map(String::as_str).collect(),
+        };
+        names.push(&self.out);
+        names
+    }
+
     /// The layer over the tensors of `map` on [`DefaultDevice`].
     pub(crate) fn resolve<'a>(
         &self,

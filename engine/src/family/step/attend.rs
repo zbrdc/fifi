@@ -150,6 +150,14 @@ pub(crate) fn tensors(stem: &str) -> impl Iterator<Item = String> + '_ {
     .map(move |name| format!("{stem}.{name}.weight"))
 }
 
+/// Dense 2D projection tensors of the rotary attention layer of block `stem`.
+#[cfg(any(test, feature = "native-cuda"))]
+pub(crate) fn dense_tensors(stem: &str) -> impl Iterator<Item = String> + '_ {
+    ["attn_q", "attn_k", "attn_v", "attn_output"]
+        .into_iter()
+        .map(move |name| format!("{stem}.{name}.weight"))
+}
+
 /// The layer of block `stem` over the tensors of `map` on [`DefaultDevice`], under the names a
 /// GGUF gives them.
 pub(crate) fn resolve<'a>(

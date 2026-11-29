@@ -105,6 +105,21 @@ impl Scoring {
             Self::Relative => Vec::new(),
         }
     }
+
+    /// Dense 2D projection tensors of the scoring (excludes 1D norm tensors).
+    #[cfg(any(test, feature = "native-cuda"))]
+    pub(crate) fn dense_tensors(&self) -> Vec<String> {
+        match self {
+            Self::Rotary { stem } => attend::dense_tensors(stem).collect(),
+            #[cfg(feature = "native-cuda")]
+            Self::Latent(latent) => latent
+                .dense_tensors()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            Self::Relative => Vec::new(),
+        }
+    }
 }
 
 pub(crate) enum Mixer {
@@ -179,6 +194,27 @@ impl Layer {
                 names.push(routed.rule.side().to_owned());
                 names.extend(routed.stacks.iter().chain(&routed.shared).cloned());
             }
+            Forward::StackedRouted => {}
+        }
+        names
+    }
+
+    /// Dense 2D projection tensors of this layer that a CUDA native load promotes to Q8_0 when the
+    /// file stores them as F32, F16 or BF16. Excludes 1D/raw tensors (norms, site weights, delta
+    /// conv/a/dt_bias/norm, routers) and 3D routed expert stacks.
+    #[cfg(any(test, feature = "native-cuda"))]
+    pub(crate) fn dense_tensors(&self) -> Vec<String> {
+        let mut names = match &self.mixer {
+            Mixer::Delta { names: delta, .. } => delta
+                .dense_tensors()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            Mixer::Attend { scoring, .. } => scoring.dense_tensors(),
+        };
+        match &self.forward {
+            Forward::Dense(dense) => names.extend(dense.iter().cloned()),
+            Forward::Routed(routed) => names.extend(routed.shared.iter().cloned()),
             Forward::StackedRouted => {}
         }
         names
@@ -815,5 +851,128 @@ impl<M: Model<DefaultDevice>> Visits for Walk<'_, M> {
 
     fn apply(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
         DeviceWalk::<M, DefaultDevice>::new(self.0).apply(visit, half, n)
+    }
+}
+
+/// Deduplicated dense 2D projection tensor names across `layers` (plus optional `head`, e.g.
+/// `"output.weight"`), in load order.
+#[cfg(any(test, feature = "native-cuda"))]
+pub(crate) fn dense_tensors(layers: &[Layer], head: Option<&str>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut names = Vec::new();
+    if let Some(head) = head
+        && seen.insert(head.to_owned())
+    {
+        names.push(head.to_owned());
+    }
+    for name in layers.iter().flat_map(Layer::dense_tensors) {
+        if seen.insert(name.clone()) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod dense_tensor_tests {
+    use super::*;
+    use crate::family::gguf_model::Inventory;
+    use crate::family::qwen::recipe::{Blocks, every_nth_attends, layers};
+    use crate::family::spec::QWEN3_6_35B_A3B;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn qwen36_dense_tensors_match_specialist_inventory() {
+        let spec = &QWEN3_6_35B_A3B;
+        let inv = Inventory::for_spec(spec).expect("qwen36 inventory");
+        let specialist_dense: BTreeSet<String> = inv
+            .tensors()
+            .iter()
+            .filter(|t| t.is_dense_matrix() && t.name != "token_embd.weight")
+            .map(|t| t.name.clone())
+            .collect();
+
+        let blocks = Blocks {
+            split_delta_inputs: true,
+            experts: true,
+        };
+        let (recipe_layers, _) = layers(&every_nth_attends(spec.layers as usize, 4), blocks);
+        let shared_dense = dense_tensors(&recipe_layers, Some("output.weight"));
+        let shared_set: BTreeSet<String> = shared_dense.iter().cloned().collect();
+
+        assert_eq!(shared_set.len(), shared_dense.len(), "no duplicate names");
+        assert_eq!(shared_set, specialist_dense);
+        assert!(shared_set.contains("blk.0.ssm_alpha.weight"));
+        assert!(shared_set.contains("blk.0.ssm_beta.weight"));
+        assert!(!shared_set.contains("blk.0.ffn_gate_exps.weight"));
+        assert!(!shared_set.contains("blk.0.ffn_gate_inp.weight"));
+        assert!(!shared_set.contains("blk.0.ssm_conv1d.weight"));
+        assert!(!shared_set.contains("blk.3.attn_q_norm.weight"));
+    }
+
+    #[test]
+    fn looped_and_channel_delta_recipes_classify_only_dense_matrices() {
+        let blocks = Blocks {
+            split_delta_inputs: false,
+            experts: false,
+        };
+        let mut visits = every_nth_attends(4, 4);
+        visits.push(visits[0]); // revisit blk.0 to verify deduplication
+        let (recipe_layers, _) = layers(&visits, blocks);
+        let dense = dense_tensors(&recipe_layers, Some("output.weight"));
+        let set: BTreeSet<&str> = dense.iter().map(String::as_str).collect();
+        assert_eq!(set.len(), dense.len());
+        assert!(set.contains("output.weight"));
+        assert!(set.contains("blk.0.attn_qkv_gate.weight"));
+        assert!(set.contains("blk.0.ssm_beta_alpha.weight"));
+        assert!(set.contains("blk.0.ssm_out.weight"));
+        assert!(set.contains("blk.0.ffn_gate.weight"));
+        assert!(set.contains("blk.3.attn_q.weight"));
+        assert!(!set.contains("blk.0.attn_norm.weight"));
+        assert!(!set.contains("blk.0.ssm_a"));
+        assert!(!set.contains("blk.3.attn_k_norm.weight"));
+
+        // Channel-rule delta keeps beta/decay/delta raw and marks only inputs + out dense.
+        let ch = Layer {
+            norms: [Some("blk.0.attn_norm.weight".into()), None],
+            site: Site::Plain,
+            mixer: Mixer::Delta {
+                slot: 0,
+                names: Box::new(DeltaNames {
+                    rule: delta::RuleNames::Channels {
+                        inputs: [
+                            "blk.0.attn_q.weight".into(),
+                            "blk.0.attn_k.weight".into(),
+                            "blk.0.attn_v.weight".into(),
+                            "blk.0.ssm_g.weight".into(),
+                        ],
+                        decay_a: "blk.0.ssm_f_a.weight".into(),
+                        decay_b: "blk.0.ssm_f_b.weight".into(),
+                        rank: 16,
+                        beta: "blk.0.ssm_beta.weight".into(),
+                        delta: "blk.0.ssm_rda.weight".into(),
+                        lower_bound: 0.0,
+                        norm_eps: 1e-6,
+                    },
+                    out: "blk.0.attn_output.weight".into(),
+                    conv: "blk.0.ssm_conv1d.weight".into(),
+                    a: "blk.0.ssm_a".into(),
+                    dt_bias: "blk.0.ssm_dt.bias".into(),
+                    norm: "blk.0.ssm_norm.weight".into(),
+                }),
+            },
+            forward: Forward::StackedRouted,
+        };
+        let ch_dense = ch.dense_tensors();
+        assert_eq!(
+            ch_dense,
+            vec![
+                "blk.0.attn_q.weight",
+                "blk.0.attn_k.weight",
+                "blk.0.attn_v.weight",
+                "blk.0.ssm_g.weight",
+                "blk.0.attn_output.weight",
+            ]
+        );
     }
 }

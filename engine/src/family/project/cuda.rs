@@ -514,6 +514,30 @@ impl<'a> BorrowedLoader<'a> {
             &self.knobs(),
             weights,
             names,
+            &[],
+            options,
+            slices,
+            host_expert_bytes,
+        )
+    }
+
+    /// Like [`Self::load_sliced`], with explicit `dense` tensor names whose plain-float
+    /// (`F32`/`F16`/`BF16`) 2D matrices are encoded to `Q8_0` blocks under `WeightLayout::Native`,
+    /// matching [`GgufWeights::mark_dense`]. Native quantized tensors in `dense` stay untouched.
+    pub(crate) fn load_sliced_dense(
+        &self,
+        weights: &GgufWeights,
+        names: &[&str],
+        dense: &[&str],
+        options: LoadOptions<'_>,
+        slices: &[(&str, SliceSpec)],
+        host_expert_bytes: u64,
+    ) -> Result<CudaWeights, EngError> {
+        load_inner(
+            &self.knobs(),
+            weights,
+            names,
+            dense,
             options,
             slices,
             host_expert_bytes,
@@ -663,7 +687,21 @@ impl CudaProjector {
         names: &[&str],
         options: LoadOptions<'_>,
     ) -> Result<CudaWeights, EngError> {
-        load_inner(&self.knobs(), weights, names, options, &[], 0)
+        load_inner(&self.knobs(), weights, names, &[], options, &[], 0)
+    }
+
+    /// Like [`Self::load_sliced`], with explicit `dense` tensor names for plain-float `Q8_0`
+    /// promotion.
+    #[cfg(test)]
+    pub(crate) fn load_sliced_dense(
+        &self,
+        weights: &GgufWeights,
+        names: &[&str],
+        dense: &[&str],
+        options: LoadOptions<'_>,
+        slices: &[(&str, SliceSpec)],
+    ) -> Result<CudaWeights, EngError> {
+        load_inner(&self.knobs(), weights, names, dense, options, slices, 0)
     }
 
     /// Like [`Self::load`], uploading only the named tensors' slices: each
@@ -688,7 +726,7 @@ impl CudaProjector {
         options: LoadOptions<'_>,
         slices: &[(&str, SliceSpec)],
     ) -> Result<CudaWeights, EngError> {
-        load_inner(&self.knobs(), weights, names, options, slices, 0)
+        load_inner(&self.knobs(), weights, names, &[], options, slices, 0)
     }
 
     /// Loads every tensor of `model` onto the device: the tiled tensors as
@@ -1125,12 +1163,74 @@ fn planned<'w>(
     Ok((tensor, bytes))
 }
 
+/// Validates explicit `dense` promotion names against `names` and `layout`.
+fn validate_dense_names<'a>(
+    names: &[&str],
+    dense: &[&'a str],
+    layout: WeightLayout,
+) -> Result<HashSet<&'a str>, EngError> {
+    let mut dense_set = HashSet::with_capacity(dense.len());
+    for &name in dense {
+        if !dense_set.insert(name) {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} is marked dense twice in one load"
+            )));
+        }
+        if !names.contains(&name) {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} is marked dense but not part of this load"
+            )));
+        }
+    }
+    if !dense_set.is_empty() && layout != WeightLayout::Native {
+        return Err(EngError::Checkpoint(
+            "dense plain-float promotion needs the Native layout".into(),
+        ));
+    }
+    Ok(dense_set)
+}
+
+/// Validates that a plain-float tensor promoted to `Q8_0` has a non-empty 2D dense matrix shape.
+fn validate_dense_plain_float(name: &str, dims: &[u64]) -> Result<(), EngError> {
+    if dims.len() != 2 {
+        return Err(EngError::Checkpoint(format!(
+            "tensor {name} has {} dimensions; Q8_0 plain-float promotion requires a 2D dense matrix",
+            dims.len()
+        )));
+    }
+    if dims[1] == 0 {
+        return Err(EngError::Checkpoint(format!(
+            "tensor {name} has zero rows; Q8_0 plain-float promotion requires a non-empty matrix"
+        )));
+    }
+    Ok(())
+}
+
 /// The device bytes a Native-layout load of `names` admits: the sum of the per-tensor figures
 /// `load` compares to the free bytes (before the KV, work and headroom terms), so a start can ask
 /// the same question without uploading anything.
 pub(crate) fn native_load_bytes(weights: &GgufWeights, names: &[&str]) -> Result<u64, EngError> {
+    native_load_bytes_with_dense(weights, names, &[])
+}
+
+/// Like [`native_load_bytes`], accounting for explicit `dense` plain-float tensors promoted to
+/// `Q8_0` blocks under `WeightLayout::Native`.
+pub(crate) fn native_load_bytes_with_dense(
+    weights: &GgufWeights,
+    names: &[&str],
+    dense: &[&str],
+) -> Result<u64, EngError> {
+    let dense_set = validate_dense_names(names, dense, WeightLayout::Native)?;
     names.iter().try_fold(0u64, |sum, name| {
-        let (_, bytes) = planned(weights, name, WeightLayout::Native)?;
+        let (tensor, raw) = planned(weights, name, WeightLayout::Native)?;
+        let encode = is_plain_float(tensor.ggml_type())
+            && (weights.is_dense(name) || dense_set.contains(name));
+        let bytes = if encode {
+            validate_dense_plain_float(name, tensor.dims())?;
+            plan::q8_0_encoded_bytes(name, tensor.dims())?
+        } else {
+            raw
+        };
         sum.checked_add(bytes)
             .ok_or_else(|| EngError::MemoryPlan("cuda admission: tensors overflow u64".into()))
     })
@@ -1308,6 +1408,7 @@ fn load_inner(
     knobs: &LoadKnobs<'_>,
     weights: &GgufWeights,
     names: &[&str],
+    dense: &[&str],
     options: LoadOptions<'_>,
     slices: &[(&str, SliceSpec)],
     host_expert_bytes: u64,
@@ -1315,6 +1416,7 @@ fn load_inner(
     knobs.context.ensure_usable()?;
     load_index(names)?; // the duplicate-name refusal still covers the whole request
     let layout = options.layout;
+    let dense_set = validate_dense_names(names, dense, layout)?;
     // The tiled-head hybrid (`INFERENCE_CUDA_TILED_HEAD`): tensor names that upload in the
     // Tiled layout beside this native load. On any other layout the override is inert (the
     // tensors already upload as tiles under Tiled, and EXL3 never reaches here); an override
@@ -1377,7 +1479,10 @@ fn load_inner(
             // the encoded bytes through the function the upload sizes itself with.
             let encode = tensor_layout == WeightLayout::Native
                 && is_plain_float(tensor.ggml_type())
-                && weights.is_dense(name);
+                && (weights.is_dense(name) || dense_set.contains(name));
+            if encode {
+                validate_dense_plain_float(name, tensor.dims())?;
+            }
             if tensor.ggml_type() == GgufType::Bf16 && tensor.dims().len() > 1 && !encode {
                 return Err(EngError::Checkpoint(format!(
                     "tensor {name} is a BF16 matrix; a load takes it only as a dense projection \

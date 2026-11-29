@@ -65,6 +65,17 @@ impl Names {
         ]
     }
 
+    /// Dense 2D projection tensors of the latent attention layer (excludes 1D norms).
+    pub(crate) fn dense_tensors(&self) -> [&str; 5] {
+        [
+            &self.query_low,
+            &self.query,
+            &self.latent,
+            &self.gate,
+            &self.out,
+        ]
+    }
+
     /// Resolves every tensor, so a missing one stops a load and not a step.
     pub(crate) fn check(&self, map: &super::super::rows::Map<'_>) -> Result<(), EngError> {
         for name in [&self.query_norm, &self.latent_norm] {
