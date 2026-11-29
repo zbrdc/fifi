@@ -86,24 +86,15 @@ const fn hex_digest(hex: &[u8; 64]) -> [u8; 32] {
 
 pub(crate) fn load_tokenizer(dir: &Path) -> Result<TokenizerBundle, EngError> {
     crate::storage_guard::require_local(dir, "Inkling tokenizer")?;
-    let bundle = TokenizerBundle::load(dir, &PUBLISHER_PIN)?;
+    let bundle = TokenizerBundle::load_for(
+        dir,
+        &PUBLISHER_PIN,
+        crate::tokenizer::ProtocolKind::Inkling { default_off: false },
+    )?;
     if !bundle.load_notes().is_empty() {
         return Err(EngError::Checkpoint(
             "Inkling 2 Mini requires the pinned publisher tokenizer bundle".into(),
         ));
-    }
-    // The chat decoder dispatches these section tokens before ordinary text decoding.
-    // Matching vocabulary sizes alone does not establish their numeric identity.
-    for (marker, expected) in [
-        ("<|content_text|>", 200_004),
-        ("<|content_thinking|>", 200_008),
-        ("<|end_message|>", 200_010),
-    ] {
-        if bundle.tokenizer().token_id(marker) != Some(expected) {
-            return Err(EngError::Checkpoint(format!(
-                "Inkling tokenizer expects {marker} at id {expected}"
-            )));
-        }
     }
     Ok(bundle)
 }
@@ -442,7 +433,7 @@ mod tests {
             rendered.replace("Thinking effort level: 0<", "Thinking effort level: 0.9<")
         );
         assert_eq!(bundle.eos_token_ids(), &[200_006]);
-        let mut decoder = crate::tokenizer::IncrementalDecoder::inkling_chat(bundle.tokenizer());
+        let mut decoder = bundle.chat_decoder();
         assert_eq!(decoder.push(200_008).unwrap(), "<|content_thinking|>");
         assert_eq!(decoder.push(200_010).unwrap(), "<|end_message|>");
         assert_eq!(decoder.push(200_004).unwrap(), "<|content_text|>");

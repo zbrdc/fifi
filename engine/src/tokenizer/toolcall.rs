@@ -39,8 +39,6 @@ use std::collections::{HashMap, HashSet};
 #[path = "toolcall_flint_tests.rs"]
 mod flint_tests;
 
-pub(crate) const INKLING_TEMPLATE_SHA: &str =
-    "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc";
 pub(crate) const INKLING_TEXT: &str = "<|content_text|>";
 pub(crate) const INKLING_THINKING: &str = "<|content_thinking|>";
 pub(crate) const INKLING_END: &str = "<|end_message|>";
@@ -61,19 +59,6 @@ pub enum ToolGrammar {
     Qwen,
     Flint,
     Inkling,
-}
-
-impl ToolGrammar {
-    pub(super) fn for_template(source: &str) -> Self {
-        use sha2::{Digest, Sha256};
-        // RecursiveSI/flint 2a247be0 and flint-int4 3b93f905 share these exact bytes.
-        let hash = format!("{:x}", Sha256::digest(source.as_bytes()));
-        match hash.as_str() {
-            "7940f4ffa3275c36caa4a582f845aaad79da11018b3961e8fbcad6ae29733466" => Self::Flint,
-            INKLING_TEMPLATE_SHA => Self::Inkling,
-            _ => Self::Qwen,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

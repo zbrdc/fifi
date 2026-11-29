@@ -1,4 +1,8 @@
-use super::{PromptMessage, Thinking, ToolSpec, pyjson, pystr, toolcall::ToolGrammar};
+use super::{
+    PromptMessage, Thinking, ToolSpec,
+    protocol::{ChatProtocol, ProtocolKind, ThinkingControl},
+    pyjson, pystr,
+};
 use crate::EngError;
 use minijinja::{Error, ErrorKind, Value};
 
@@ -7,10 +11,10 @@ use minijinja::{Error, ErrorKind, Value};
 /// user text can carry the same bytes.
 const MID_SYSTEM_MARKER: &str = "[system] ";
 
-/// Escapes user/tool ChatML delimiters for Qwen/Nemotron; Flint keeps its pinned template.
+/// Escapes user/tool ChatML delimiters for ChatML protocols; other protocols keep their templates.
 pub struct ChatTemplate {
     env: minijinja::Environment<'static>,
-    pub(super) grammar: ToolGrammar,
+    pub(super) protocol: ChatProtocol,
     chatml_delimiters: bool,
     /// The probe decided at load that demoting mid-list system messages
     /// to marked user turns in place fixes this template.
@@ -36,15 +40,19 @@ const RENDER_FUEL: u64 = 20_000_000;
 
 impl ChatTemplate {
     pub(crate) fn from_str(source: &str) -> Result<Self, EngError> {
-        Self::build(source, true)
+        Self::for_protocol(source, ProtocolKind::Generic)
+    }
+
+    pub(crate) fn for_protocol(source: &str, kind: ProtocolKind) -> Result<Self, EngError> {
+        Self::build(source, ChatProtocol::for_kind(kind), true)
     }
 
     /// The same template without the load line, for a probe that renders it once.
     pub(crate) fn probe(source: &str) -> Result<Self, EngError> {
-        Self::build(source, false)
+        Self::build(source, ChatProtocol::for_kind(ProtocolKind::Generic), false)
     }
 
-    fn build(source: &str, announce: bool) -> Result<Self, EngError> {
+    fn build(source: &str, protocol: ChatProtocol, announce: bool) -> Result<Self, EngError> {
         let mut env = minijinja::Environment::new();
         env.set_fuel(Some(RENDER_FUEL));
         // The reference renders with trim_blocks and lstrip_blocks enabled.
@@ -56,13 +64,8 @@ impl ChatTemplate {
         env.set_unknown_method_callback(unknown_method);
         // The engine loads one template per process. The owned source keeps the
         // environment free of lifetimes without leaking the bytes.
-        let grammar = ToolGrammar::for_template(source);
         let normalized = normalize_newlines(source);
-        let template = if grammar == ToolGrammar::Inkling {
-            inkling_template(&normalized)
-        } else {
-            without_generation_tags(&normalized)
-        };
+        let template = without_generation_tags(&normalized);
         env.add_template_owned("chat", template).map_err(|error| {
             EngError::Checkpoint(format!("chat_template.jinja syntax error: {error}"))
         })?;
@@ -94,7 +97,7 @@ impl ChatTemplate {
         }
         Ok(Self {
             env,
-            grammar,
+            protocol,
             chatml_delimiters: source.contains("<|im_start|>") && source.contains("<|im_end|>"),
             demote_mid_system,
             think_replay,
@@ -242,14 +245,6 @@ fn normalize_newlines(source: &str) -> String {
     source.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-// Hugging Face's generation blocks annotate assistant spans for training. MiniJinja
-// only needs the rendered text. Substitute a true block with the same whitespace controls.
-fn inkling_template(source: &str) -> String {
-    source
-        .replace("{%- generation -%}", "{%- if true -%}")
-        .replace("{%- endgeneration -%}", "{%- endif -%}")
-}
-
 /// Two probe renders at load decide whether demoting a mid-list system
 /// message to a marked user turn fixes this template: [user, system, user]
 /// must be rejected by the template itself, and the demoted candidate
@@ -373,46 +368,30 @@ fn build_context(
     openai_calls: bool,
     template: &ChatTemplate,
 ) -> Result<Value, EngError> {
+    let history = template.protocol.history;
+    if !history.allow_tools
+        && (!tools.is_empty()
+            || msgs
+                .iter()
+                .any(|msg| !msg.tool_calls.is_empty() || matches!(msg.role, super::Role::Tool)))
+    {
+        return Err(EngError::BadRequest(
+            "Inkling 2 Mini experimental serving accepts text chat without tools".into(),
+        ));
+    }
     let mut context = serde_json::Map::new();
-    let mut messages = message_context(msgs, openai_calls)?;
+    let mut messages = message_context(msgs, openai_calls || history.openai_tool_call_shape)?;
     let rows = messages
         .as_array_mut()
         .expect("message_context returns an array");
-    if template.grammar == ToolGrammar::Inkling {
-        if !tools.is_empty()
-            || msgs
-                .iter()
-                .any(|msg| !msg.tool_calls.is_empty() || matches!(msg.role, super::Role::Tool))
-        {
-            return Err(EngError::BadRequest(
-                "Inkling 2 Mini experimental serving accepts text chat without tools".into(),
-            ));
-        }
+    if history.developer_as_system
+        || (history.strip_reasoning_unless_replay && !template.think_replay)
+    {
         for row in rows.iter_mut() {
-            if row["role"] == "developer" {
+            if history.developer_as_system && row["role"] == "developer" {
                 row["role"] = serde_json::json!("system");
             }
-        }
-        match thinking {
-            Thinking::Default => {}
-            Thinking::On => {
-                context.insert("reasoning_effort".into(), serde_json::json!("high"));
-            }
-            Thinking::Off => {
-                context.insert("reasoning_effort".into(), serde_json::json!("none"));
-            }
-        }
-    }
-    if template.grammar == ToolGrammar::Qwen {
-        // Legacy clients have always rendered developer messages as system messages and
-        // ignored reasoning replay. Keep that contract unless think replay is enabled:
-        // with replay the template's own keep/drop rule decides which assistant turns
-        // show their reasoning, and stripping here would hide the in-loop replay.
-        for row in rows.iter_mut() {
-            if row["role"] == "developer" {
-                row["role"] = serde_json::json!("system");
-            }
-            if !template.think_replay {
+            if history.strip_reasoning_unless_replay && !template.think_replay {
                 row.as_object_mut()
                     .expect("message row")
                     .remove("reasoning_content");
@@ -477,7 +456,7 @@ fn build_context(
             }
         }
     }
-    if template.grammar == ToolGrammar::Qwen && template.chatml_delimiters {
+    if history.escape_chatml && template.chatml_delimiters {
         for row in rows.iter_mut() {
             if matches!(row["role"].as_str(), Some("user" | "tool"))
                 && let Some(text) = row["content"].as_str()
@@ -497,12 +476,10 @@ fn build_context(
         "add_generation_prompt".to_string(),
         serde_json::json!(generation_prompt),
     );
-    if !matches!(thinking, Thinking::Default) {
-        context.insert(
-            "enable_thinking".to_string(),
-            serde_json::json!(matches!(thinking, Thinking::On)),
-        );
-    }
+    template
+        .protocol
+        .thinking
+        .apply_to_context(ThinkingControl::from(thinking), &mut context);
     Ok(Value::from_serialize(serde_json::Value::Object(context)))
 }
 
@@ -655,7 +632,7 @@ mod inkling_tests {
         let source = "a \n{%- generation -%}\n {{ value }} \n{%- endgeneration -%}\n b";
         let mut env = minijinja::Environment::new();
         assert!(env.add_template("original", source).is_err());
-        let rewritten = inkling_template(source);
+        let rewritten = without_generation_tags(source);
         env.add_template("rewritten", &rewritten).unwrap();
         let text = env
             .get_template("rewritten")

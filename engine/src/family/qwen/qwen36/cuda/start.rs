@@ -1025,7 +1025,11 @@ pub(crate) fn start_shared_step(
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, Q36Settings), EngError> {
     let allow_unpinned = allow_unpinned_wanted(std::env::var(ALLOW_UNPINNED_VAR).ok().as_deref())?;
-    let bundle = TokenizerBundle::load(&settings.tokenizer_dir, &tokenizer_pin()?)?;
+    let bundle = TokenizerBundle::load_for(
+        &settings.tokenizer_dir,
+        &tokenizer_pin()?,
+        crate::tokenizer::ProtocolKind::Qwen,
+    )?;
     let (gguf, _, note) = select_gguf_noted(&settings.artifact, allow_unpinned)?;
     if let Some(line) = note {
         eprintln!("q36 cuda: {line}");
@@ -1108,7 +1112,11 @@ pub(crate) fn start(
     for key in &settings.ignored_mlx_keys {
         eprintln!("{}", ignored_mlx_line(key));
     }
-    let bundle = TokenizerBundle::load(&settings.tokenizer_dir, &tokenizer_pin()?)?;
+    let bundle = TokenizerBundle::load_for(
+        &settings.tokenizer_dir,
+        &tokenizer_pin()?,
+        crate::tokenizer::ProtocolKind::Qwen,
+    )?;
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".into()))?;

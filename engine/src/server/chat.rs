@@ -18,10 +18,8 @@ use crate::family::executor::GenerationState;
 use crate::family::sampler::{Sampler, SamplingParams};
 use crate::sched::job::Job;
 use crate::sched::worker::SubmitError;
-use crate::tokenizer::toolcall::{Start, ToolGrammar};
-use crate::tokenizer::{
-    IncrementalDecoder, OutputAssembler, PromptBoundaries, TokenizerBundle, ToolSpec,
-};
+use crate::tokenizer::toolcall::Start;
+use crate::tokenizer::{IncrementalDecoder, OutputAssembler, PromptBoundaries, ToolSpec};
 use axum::Extension;
 use axum::Json;
 use axum::body::Body;
@@ -135,7 +133,7 @@ async fn submit_for_tenant(
         // the appended delta is tokenized (byte-exact, counted fallbacks
         // on any doubt). ENGINESRV_WARM_TURNS=0 rolls back to this path.
         let warm_turns = prefix_reuse && warm_flag_on();
-        let (prompt, boundaries) = if warm_turns {
+        let (prompt, boundaries, start) = if warm_turns {
             // Take the cache out for the encode so concurrent requests on
             // one engine never queue behind each other's tokenization, and
             // one poisoned lock cannot fail every later request:
@@ -147,8 +145,12 @@ async fn submit_for_tenant(
                 .take()
                 .unwrap_or_else(crate::tokenizer::WarmTurnCache::new);
             let fallbacks_before = cache.fallbacks();
-            let result =
-                bundle.encode_prompt_warm(&mut cache, &messages, &template_tools, thinking);
+            let result = bundle.encode_prompt_warm_with_start(
+                &mut cache,
+                &messages,
+                &template_tools,
+                thinking,
+            );
             let fell_back = cache.fallbacks() > fallbacks_before;
             // Snapshot the cause with the counter, immediately at the call
             // site — after the cache returns to the lock, a concurrent
@@ -158,7 +160,7 @@ async fn submit_for_tenant(
             *warm
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
-            let (prompt, boundaries) = result?;
+            let (prompt, boundaries, start) = result?;
             if fell_back {
                 eprintln!(
                     "warm tokenization: fell back to the derived path ({} ids, reason={})",
@@ -166,18 +168,20 @@ async fn submit_for_tenant(
                     reason.unwrap_or("unknown")
                 );
             }
-            (prompt, boundaries)
+            (prompt, boundaries, start)
         } else if prefix_reuse {
-            let (prompt, boundaries, _derived) =
-                bundle.encode_prompt_with_derived_boundary(&messages, &template_tools, thinking)?;
-            (prompt, boundaries)
+            let (prompt, boundaries, _derived, start) = bundle
+                .encode_prompt_with_derived_boundary_and_start(
+                    &messages,
+                    &template_tools,
+                    thinking,
+                )?;
+            (prompt, boundaries, start)
         } else {
-            (
-                bundle.encode_prompt(&messages, &template_tools, thinking)?,
-                PromptBoundaries::default(),
-            )
+            let (prompt, start) =
+                bundle.encode_prompt_with_start(&messages, &template_tools, thinking)?;
+            (prompt, PromptBoundaries::default(), start)
         };
-        let start = reply_start(&bundle, &prompt);
         Ok::<_, EngError>((prompt, boundaries, start))
     })
     .await
@@ -320,21 +324,20 @@ fn admit_for_tenant(
         engine: entry.id.clone(),
     };
     log.set_id(&head.id);
-    let is_inkling_chat = matches!(&reply, ReplyMode::Chat { .. })
-        && entry.bundle.tool_grammar() == ToolGrammar::Inkling;
-    let parser = match reply {
-        ReplyMode::Chat { start, tools } => ReplyParser::with_grammar(
-            start,
-            &tools,
-            &head.call_prefix(),
-            entry.bundle.tool_grammar(),
+    let (parser, decoder) = match reply {
+        ReplyMode::Chat { start, tools } => (
+            ReplyParser::with_grammar(
+                start,
+                &tools,
+                &head.call_prefix(),
+                entry.bundle.tool_grammar(),
+            ),
+            entry.bundle.chat_decoder(),
         ),
-        ReplyMode::Raw => ReplyParser::raw(),
-    };
-    let decoder = if is_inkling_chat {
-        IncrementalDecoder::inkling_chat(entry.bundle.tokenizer())
-    } else {
-        IncrementalDecoder::new(entry.bundle.tokenizer())
+        ReplyMode::Raw => (
+            ReplyParser::raw(),
+            IncrementalDecoder::new(entry.bundle.tokenizer()),
+        ),
     };
     let mut sampler = Sampler::from_entropy(sampling);
     let mut trace = None;
@@ -447,27 +450,6 @@ pub(crate) fn warm_flag_on() -> bool {
         _ => {}
     }
     crate::env_switch::env_allows_default_on(WARM_TURNS_VAR)
-}
-
-/// When the prompt ends inside an open think block, the template asked for thinking and the
-/// reply starts inside the reasoning. The template is the one authority: the check reads the end
-/// of the rendered prompt, not the request setting.
-fn reply_start(bundle: &TokenizerBundle, prompt: &[u32]) -> Start {
-    // The exact Flint template appends only <|assistant|>, never an open think block.
-    // Tail decoding skips that special role token and could expose a historical <think>.
-    if matches!(
-        bundle.tool_grammar(),
-        ToolGrammar::Flint | ToolGrammar::Inkling
-    ) {
-        return Start::Content;
-    }
-    const OPEN: &str = "<think>\n";
-    // Every token decodes to at least one byte, so this many tokens cover the marker.
-    let tail = &prompt[prompt.len().saturating_sub(OPEN.len())..];
-    match bundle.tokenizer().decode(tail) {
-        Ok(text) if text.ends_with(OPEN) => Start::Reasoning,
-        _ => Start::Content,
-    }
 }
 
 fn refusal(error: SubmitError) -> ServerError {

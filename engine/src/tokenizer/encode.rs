@@ -252,6 +252,16 @@ impl Tokenizer {
             .contains_key(&id)
     }
 
+    /// Whether `id` is an added token marked `special: true` (skipped by
+    /// `decode(..., true)` unless preserved by the active chat protocol).
+    pub(crate) fn is_special_token_id(&self, id: u32) -> bool {
+        self.inner
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .get(&id)
+            .is_some_and(|token| token.special)
+    }
+
     /// Whether any added token's exact text sits at the start of `text`.
     /// Under boundary eligibility (all matching flags false) an added first
     /// token REQUIRES such a prefix, so a negative answer lets callers skip

@@ -1,7 +1,7 @@
 use super::{
     ChatTemplate, DecodeBatch, DecodeFinish, IncrementalDecoder, OutputAssembler, OutputDelta,
-    PromptMessage, Role, StopHit, StopMatcher, Thinking, Tokenizer, TokenizerBundle, TokenizerPin,
-    ToolCallSpec, ToolSpec,
+    PromptMessage, ProtocolKind, Role, StopHit, StopMatcher, Thinking, Tokenizer, TokenizerBundle,
+    TokenizerPin, ToolCallSpec, ToolSpec,
 };
 use crate::EngError;
 use crate::exec_fake::FakeExecutor;
@@ -1118,9 +1118,10 @@ fn the_leading_system_message_is_not_demoted() {
 /// a global rewrite).
 #[test]
 fn a_template_accepting_mid_list_system_keeps_the_role() {
-    let template = ChatTemplate::from_str(include_str!(
-        "../../testdata/flint/tokenizer/chat_template.jinja"
-    ))
+    let template = ChatTemplate::for_protocol(
+        include_str!("../../testdata/flint/tokenizer/chat_template.jinja"),
+        ProtocolKind::Flint,
+    )
     .expect("flint template");
     let messages = [
         user_message("hi"),

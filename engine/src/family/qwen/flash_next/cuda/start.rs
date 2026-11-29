@@ -191,7 +191,11 @@ pub(in super::super) fn start(
     })?;
     let pin = tokenizer_pin(&manifest, settings.tokenizer_vocab_size)?;
     let identity = pack_identity(&settings.artifact, &pin)?;
-    let bundle = TokenizerBundle::load(&settings.tokenizer_dir, &pin)?;
+    let bundle = TokenizerBundle::load_for(
+        &settings.tokenizer_dir,
+        &pin,
+        crate::tokenizer::ProtocolKind::QwenFlashNext,
+    )?;
     let rules = CudaRules {
         eos: Arc::from(bundle.eos_token_ids()),
         sampler_vocab: usize::try_from(bundle.vocab_size())

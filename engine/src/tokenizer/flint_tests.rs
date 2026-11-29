@@ -25,7 +25,7 @@ pub(crate) fn fixture_dir() -> PathBuf {
 }
 
 pub(crate) fn load_bundle() -> TokenizerBundle {
-    TokenizerBundle::load(
+    TokenizerBundle::load_for(
         &fixture_dir(),
         &TokenizerPin {
             tokenizer_json: hash(
@@ -42,6 +42,7 @@ pub(crate) fn load_bundle() -> TokenizerBundle {
             ),
             vocab_size: 150_144,
         },
+        ProtocolKind::Flint,
     )
     .expect("complete pinned Flint tokenizer fixture")
 }
@@ -77,7 +78,7 @@ fn message(row: &Value) -> PromptMessage {
 #[ignore = "requires FLINT_MODEL_DIR with the pinned publisher tokenizer"]
 fn publisher_rendered_bytes_and_ids_match_for_all_histories() {
     let fixture: Value = serde_json::from_str(GOLDENS).unwrap();
-    let template = ChatTemplate::from_str(TEMPLATE).unwrap();
+    let template = ChatTemplate::for_protocol(TEMPLATE, ProtocolKind::Flint).unwrap();
     for case in fixture["cases"].as_array().unwrap() {
         let messages: Vec<_> = case["messages"]
             .as_array()
@@ -151,9 +152,9 @@ fn publisher_tokenizer_structure_and_grammar_are_pinned() {
         bundle().tokenizer().token_id("<|begin_of_text|>"),
         Some(150_000)
     );
-    assert_eq!(bundle().tool_grammar(), toolcall::ToolGrammar::Flint);
+    assert_eq!(bundle().protocol().kind, ProtocolKind::Flint);
     let other = ChatTemplate::from_str("{{ messages[0].content }}").unwrap();
-    assert_eq!(other.grammar, toolcall::ToolGrammar::Qwen);
+    assert_eq!(other.protocol.kind, ProtocolKind::Generic);
 }
 
 #[test]

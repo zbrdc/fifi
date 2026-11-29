@@ -16,7 +16,7 @@ use crate::{
         session::{DecodeSession, TokenStepper},
     },
     sched::worker::{ReadyNote, spawn_engine_noted},
-    tokenizer::gguf::bundle_from_lone_gguf,
+    tokenizer::{ProtocolKind, gguf::bundle_from_lone_gguf_for},
     weights::{GgufLimits, GgufWeights, MetaValue, shared_header},
 };
 
@@ -86,7 +86,7 @@ pub(crate) fn start_engine(
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
     let file = select_gguf(model)?;
-    let bundle = bundle_from_lone_gguf(&file)?;
+    let bundle = bundle_from_lone_gguf_for(&file, ProtocolKind::Qwen)?;
     let (sampler_vocab, eos, trained) = (
         bundle.vocab_size() as usize,
         bundle.eos_token_ids().to_vec(),

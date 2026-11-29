@@ -10,6 +10,7 @@ pub(crate) mod inkling2;
 pub mod lazy_grammar;
 pub mod nemotron;
 mod output;
+pub mod protocol;
 mod pyjson;
 mod pystr;
 mod stop;
@@ -27,6 +28,10 @@ pub use lazy_grammar::{
     LazyGrammarConfig, LazyGrammarController, LogitBitmask,
 };
 pub use output::{DecodeBatch, DecodeFinish, OutputAssembler, OutputDelta};
+pub use protocol::{
+    CallGrammar, ChatProtocol, HistoryPolicy, PreservedMarkers, ProtocolKind, ReasoningEffort,
+    ReasoningFraming, ThinkingCapability, ThinkingControl, ThinkingMode, ThinkingSchema,
+};
 pub use stop::{StopHit, StopMatcher};
 pub use template::ChatTemplate;
 
@@ -36,6 +41,8 @@ mod boundary_derive_tests;
 pub(crate) mod flint_tests;
 #[cfg(test)]
 mod parking_stability_tests;
+#[cfg(test)]
+mod protocol_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -29,5 +29,9 @@ const NEMOTRON_35_SUPER_VL_NVFP4_REV_8A115B9D_PIN: TokenizerPin = TokenizerPin {
 
 /// Loads files pinned to `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4@8a115b9d`.
 pub fn load(dir: &Path) -> Result<TokenizerBundle, EngError> {
-    TokenizerBundle::load(dir, &NEMOTRON_35_SUPER_VL_NVFP4_REV_8A115B9D_PIN)
+    TokenizerBundle::load_for(
+        dir,
+        &NEMOTRON_35_SUPER_VL_NVFP4_REV_8A115B9D_PIN,
+        super::ProtocolKind::Nemotron35,
+    )
 }

@@ -1,5 +1,8 @@
 use super::{
-    ChatTemplate, PromptMessage, Role, Thinking, Tokenizer, ToolSpec, encode::ByteOffsets,
+    ChatTemplate, IncrementalDecoder, PromptMessage, Role, Thinking, Tokenizer, ToolSpec,
+    encode::ByteOffsets,
+    protocol::{ChatProtocol, PreservedMarkers, ProtocolKind},
+    toolcall::Start,
 };
 use crate::{EngError, checkpoint_json::UniqueValue};
 use sha2::{Digest, Sha256};
@@ -51,6 +54,7 @@ pub struct TokenizerBundle {
     eos_token_ids: Vec<u32>,
     vocab_size: u32,
     template: ChatTemplate,
+    preserved: PreservedMarkers,
     notes: Vec<String>,
     /// Bundle-local render/encode counter for the work comparison between
     /// the derived and three-pass boundary paths (the work tests pin
@@ -138,15 +142,16 @@ struct LastTurn {
     shared_head: usize,
     tail_ids: Vec<u32>,
     bounds: PromptBoundaries,
+    start: Start,
     inputs: [u8; 32],
 }
 
 impl LastTurn {
-    fn result(&self, head: &[u32]) -> (Vec<u32>, PromptBoundaries) {
+    fn result(&self, head: &[u32]) -> (Vec<u32>, PromptBoundaries, Start) {
         let mut ids = Vec::with_capacity(self.shared_head + self.tail_ids.len());
         ids.extend_from_slice(&head[..self.shared_head]);
         ids.extend_from_slice(&self.tail_ids);
-        (ids, self.bounds)
+        (ids, self.bounds, self.start)
     }
 }
 
@@ -245,7 +250,7 @@ impl WarmTurnCache {
     /// taken: a resend-HIT reuses this result, so the cache KEEPS the
     /// last turn's ids and bounds as standing state (counted by
     /// `accounted_bytes`).
-    fn last_result(&self) -> (Vec<u32>, PromptBoundaries) {
+    fn last_result(&self) -> (Vec<u32>, PromptBoundaries, Start) {
         let last = self
             .last_turn
             .as_ref()
@@ -385,7 +390,11 @@ impl TokenizerBundle {
     /// executors compare the vocabulary with the model's own head size and refuse a larger one.
     /// `tokenizer.json` and `tokenizer_config.json` are required.
     pub fn load(dir: &Path, pin: &TokenizerPin) -> Result<Self, EngError> {
-        Self::load_checked(dir, Some(pin))
+        Self::load_for(dir, pin, ProtocolKind::Generic)
+    }
+
+    pub fn load_for(dir: &Path, pin: &TokenizerPin, kind: ProtocolKind) -> Result<Self, EngError> {
+        Self::load_checked(dir, Some(pin), kind)
     }
 
     /// Loads the tokenizer files of `dir` as they are: no pin, so no digest or vocabulary
@@ -393,22 +402,30 @@ impl TokenizerBundle {
     /// bundle's identity is the digests of the bytes it read. A directory of GGUF weights with no
     /// `tokenizer.json` starts from the vocabulary in the GGUF header, as `load` does.
     pub fn load_observed(dir: &Path) -> Result<Self, EngError> {
-        Self::load_checked(dir, None)
+        Self::load_observed_for(dir, ProtocolKind::Generic)
     }
 
-    fn load_checked(dir: &Path, pin: Option<&TokenizerPin>) -> Result<Self, EngError> {
+    pub fn load_observed_for(dir: &Path, kind: ProtocolKind) -> Result<Self, EngError> {
+        Self::load_checked(dir, None, kind)
+    }
+
+    fn load_checked(
+        dir: &Path,
+        pin: Option<&TokenizerPin>,
+        kind: ProtocolKind,
+    ) -> Result<Self, EngError> {
         // A GGUF file named as the tokenizer source is its own vocabulary: its header builds it.
         if crate::family::gguf_select::is_gguf_file(dir) {
-            return super::gguf::bundle_from_lone_gguf(dir);
+            return super::gguf::bundle_from_lone_gguf_for(dir, kind);
         }
         // A directory of GGUF weights with no tokenizer.json starts from the vocabulary in the
         // GGUF header. The pin names files that are not there, so it does not apply.
         if !dir.join("tokenizer.json").is_file()
             && let Some(file) = super::gguf::vocabulary_gguf(dir)?
         {
-            return super::gguf::bundle_from_gguf(&file);
+            return super::gguf::bundle_from_gguf_for(&file, kind);
         }
-        Self::load_with_template(dir, pin, ChatTemplate::from_str)
+        Self::load_with_template(dir, pin, |text| ChatTemplate::for_protocol(text, kind))
     }
 
     pub(crate) fn load_with_template(
@@ -498,7 +515,18 @@ impl TokenizerBundle {
         pinned_vocab: Option<u32>,
         notes: Vec<String>,
     ) -> Result<Self, EngError> {
-        Self::from_parts_with_template(parts, pinned_vocab, notes, ChatTemplate::from_str)
+        Self::from_parts_for(parts, pinned_vocab, notes, ProtocolKind::Generic)
+    }
+
+    pub fn from_parts_for(
+        parts: TokenizerParts,
+        pinned_vocab: Option<u32>,
+        notes: Vec<String>,
+        kind: ProtocolKind,
+    ) -> Result<Self, EngError> {
+        Self::from_parts_with_template(parts, pinned_vocab, notes, |text| {
+            ChatTemplate::for_protocol(text, kind)
+        })
     }
 
     fn from_parts_with_template(
@@ -526,6 +554,9 @@ impl TokenizerBundle {
         let template_text = std::str::from_utf8(&parts.chat_template)
             .map_err(|_| EngError::Checkpoint("chat_template.jinja is not UTF-8".to_string()))?;
         let template = parse(template_text)?;
+        template.protocol.validate_loaded(&template, &tokenizer)?;
+        let preserved =
+            PreservedMarkers::resolve(&tokenizer, template.protocol.preserved_marker_candidates());
         for note in &notes {
             eprintln!("{note}");
         }
@@ -542,6 +573,7 @@ impl TokenizerBundle {
             eos_token_ids,
             vocab_size,
             template,
+            preserved,
             notes,
             #[cfg(test)]
             counts: std::sync::Mutex::new((0, 0)),
@@ -555,10 +587,30 @@ impl TokenizerBundle {
         &self.notes
     }
 
-    /// Output grammar bound to the exact pinned chat template. Unknown templates retain
-    /// the legacy grammar; generated text never changes parser selection.
+    pub fn protocol(&self) -> ChatProtocol {
+        self.template.protocol
+    }
+
+    pub fn preserved_markers(&self) -> &PreservedMarkers {
+        &self.preserved
+    }
+
+    pub fn chat_decoder(&self) -> IncrementalDecoder {
+        IncrementalDecoder::with_preserved(&self.tokenizer, self.preserved.clone())
+    }
+
+    /// Output grammar bound to the explicit chat protocol.
     pub fn tool_grammar(&self) -> super::toolcall::ToolGrammar {
-        self.template.grammar
+        match self.template.protocol.kind {
+            ProtocolKind::Flint => super::toolcall::ToolGrammar::Flint,
+            ProtocolKind::Inkling { .. } => super::toolcall::ToolGrammar::Inkling,
+            ProtocolKind::Generic
+            | ProtocolKind::Qwen
+            | ProtocolKind::QwenFlashNext
+            | ProtocolKind::Nemotron35
+            | ProtocolKind::Raon1
+            | ProtocolKind::Gemma4 => super::toolcall::ToolGrammar::Qwen,
+        }
     }
 
     pub fn identity(&self) -> &TokenizerIdentity {
@@ -576,6 +628,7 @@ impl TokenizerBundle {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.identity.hash(&mut hasher);
+        self.template.protocol.kind.hash(&mut hasher);
         self.template.think_replay.hash(&mut hasher);
         self.template.notice_toolwrap.hash(&mut hasher);
         hasher.finish()
@@ -668,6 +721,33 @@ impl TokenizerBundle {
             return Err(empty_render());
         }
         self.counted_encode(&rendered)
+    }
+
+    /// Encodes the prompt and derives the initial parser [`Start`] directly from the rendered
+    /// generation suffix (without token-tail decoding).
+    pub fn encode_prompt_with_start(
+        &self,
+        msgs: &[PromptMessage],
+        tools: &[ToolSpec],
+        thinking: Thinking,
+    ) -> Result<(Vec<u32>, Start), EngError> {
+        let rendered = self.counted_render(msgs, tools, thinking)?;
+        if rendered.is_empty() {
+            return Err(empty_render());
+        }
+        let start = if self.template.protocol.framing.opens_in_generation_prompt() {
+            let head = self
+                .template
+                .render_without_generation_prompt(msgs, tools, thinking)
+                .ok();
+            self.template
+                .protocol
+                .initial_start(&rendered, head.as_deref())
+        } else {
+            Start::Content
+        };
+        let ids = self.counted_encode(&rendered)?;
+        Ok((ids, start))
     }
 
     /// Encodes the prompt like `encode_prompt` and also returns its message boundaries: the
@@ -792,6 +872,16 @@ impl TokenizerBundle {
         tools: &[ToolSpec],
         thinking: Thinking,
     ) -> Result<(Vec<u32>, PromptBoundaries, bool), EngError> {
+        let (ids, bounds, derived, _start) = self.derive_boundary(msgs, tools, thinking, None)?;
+        Ok((ids, bounds, derived))
+    }
+
+    pub fn encode_prompt_with_derived_boundary_and_start(
+        &self,
+        msgs: &[PromptMessage],
+        tools: &[ToolSpec],
+        thinking: Thinking,
+    ) -> Result<(Vec<u32>, PromptBoundaries, bool, Start), EngError> {
         self.derive_boundary(msgs, tools, thinking, None)
     }
 
@@ -807,6 +897,18 @@ impl TokenizerBundle {
         tools: &[ToolSpec],
         thinking: Thinking,
     ) -> Result<(Vec<u32>, PromptBoundaries), EngError> {
+        let (ids, bounds, _start) =
+            self.encode_prompt_warm_with_start(cache, msgs, tools, thinking)?;
+        Ok((ids, bounds))
+    }
+
+    pub fn encode_prompt_warm_with_start(
+        &self,
+        cache: &mut WarmTurnCache,
+        msgs: &[PromptMessage],
+        tools: &[ToolSpec],
+        thinking: Thinking,
+    ) -> Result<(Vec<u32>, PromptBoundaries, Start), EngError> {
         // At most one tools serialization and one digest per request: the
         // key reuses the JSON string, the digest hashes it, and `warm_turn`
         // stores the already-computed digest instead of re-deriving it
@@ -846,7 +948,7 @@ impl TokenizerBundle {
                 .filter(|p| previous_key && p.turn.inputs == inputs)
                 .map(|p| p.turn.result(&p.head))
         });
-        if let Some((ids, bounds)) = resend {
+        if let Some((ids, bounds, start)) = resend {
             cache.reuses += 1;
             // Production defaults do NOT re-verify: byte-exactness rests
             // on the deterministic tokenizer + fingerprint arguments. The
@@ -861,7 +963,7 @@ impl TokenizerBundle {
             {
                 panic!("resend shortcut diverged from the full encode");
             }
-            return Ok((ids, bounds));
+            return Ok((ids, bounds, start));
         }
         // The fallback cause, fixed at the exact gate that refused (a
         // &'static str: no allocation, stable in the log line). Order
@@ -1000,12 +1102,14 @@ impl TokenizerBundle {
         {
             panic!("warm encode diverged from the full encode");
         }
+        let start = self.template.protocol.initial_start(&full, Some(&head));
         cache.head_render = head;
         cache.head_ids = head_ids;
         cache.last_turn = Some(LastTurn {
             shared_head: 0,
             tail_ids: ids,
             bounds,
+            start,
             inputs: resend_inputs,
         });
         // A system-only seed's boundary covered its whole head with no
@@ -1054,9 +1158,9 @@ impl TokenizerBundle {
         thinking: Thinking,
         key: WarmKey,
         digest: Option<[u8; 32]>,
-    ) -> Result<(Vec<u32>, PromptBoundaries), EngError> {
-        let (ids, bounds, _exact) =
-            self.encode_prompt_with_derived_boundary(msgs, tools, thinking)?;
+    ) -> Result<(Vec<u32>, PromptBoundaries, Start), EngError> {
+        let (ids, bounds, _exact, start) =
+            self.encode_prompt_with_derived_boundary_and_start(msgs, tools, thinking)?;
         match bounds.tip {
             Some(tip) if tip > 0 && tip < ids.len() => {
                 if let Ok(head_render) = self.counted_head_render(msgs, tools, thinking) {
@@ -1119,6 +1223,7 @@ impl TokenizerBundle {
                             shared_head: tip,
                             tail_ids: ids[tip..].to_vec(),
                             bounds,
+                            start,
                         });
                     cache.key = Some(key);
                 }
@@ -1135,7 +1240,7 @@ impl TokenizerBundle {
                 cache.head_ids = Vec::new();
             }
         }
-        Ok((ids, bounds))
+        Ok((ids, bounds, start))
     }
 
     /// Test-only variant that forces the suffix ids, bypassing the
@@ -1150,7 +1255,9 @@ impl TokenizerBundle {
         thinking: Thinking,
         suffix_override: &[u32],
     ) -> Result<(Vec<u32>, PromptBoundaries, bool), EngError> {
-        self.derive_boundary(msgs, tools, thinking, Some(suffix_override))
+        let (ids, bounds, derived, _start) =
+            self.derive_boundary(msgs, tools, thinking, Some(suffix_override))?;
+        Ok((ids, bounds, derived))
     }
 
     fn derive_boundary(
@@ -1159,7 +1266,7 @@ impl TokenizerBundle {
         tools: &[ToolSpec],
         thinking: Thinking,
         suffix_override: Option<&[u32]>,
-    ) -> Result<(Vec<u32>, PromptBoundaries, bool), EngError> {
+    ) -> Result<(Vec<u32>, PromptBoundaries, bool, Start), EngError> {
         // The full prompt renders once; the ids, the suffix step and the
         // fallback all reuse it. The head renders once, reused by both the
         // suffix step and the fallback encode — the fallback's renders and
@@ -1172,6 +1279,7 @@ impl TokenizerBundle {
         }
         let (ids, offsets) = self.counted_encode_with_offsets(&full)?;
         let head = self.counted_head_render(msgs, tools, thinking)?;
+        let start = self.template.protocol.initial_start(&full, Some(&head));
         let suffix = match suffix_override {
             Some(override_ids)
                 if self.tokenizer.boundary_eligible()
@@ -1206,7 +1314,7 @@ impl TokenizerBundle {
                 .filter(|&len| len > 0 && len < ids.len() && ids.starts_with(&head_ids));
         }
         let root = self.root_boundary(msgs, tools, thinking, &ids, tip);
-        Ok((ids, PromptBoundaries { tip, root }, tip_derived))
+        Ok((ids, PromptBoundaries { tip, root }, tip_derived, start))
     }
 
     /// The per-request suffix ids with every derivation precondition:
@@ -1262,7 +1370,7 @@ impl TokenizerBundle {
         let first = msgs.first().filter(|m| {
             matches!(m.role, Role::System)
                 || (matches!(m.role, Role::Developer)
-                    && self.tool_grammar() == super::toolcall::ToolGrammar::Qwen)
+                    && self.template.protocol.history.developer_as_system)
         })?;
         let empty_user = PromptMessage {
             role: Role::User,

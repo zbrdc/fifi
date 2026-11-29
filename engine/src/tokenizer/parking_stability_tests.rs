@@ -10,7 +10,7 @@
 //! gate stays with the device-side restore path.
 
 use super::flint_tests;
-use super::{ChatTemplate, PromptMessage, Role, Thinking, ToolCallSpec, ToolSpec};
+use super::{ChatTemplate, PromptMessage, ProtocolKind, Role, Thinking, ToolCallSpec, ToolSpec};
 
 /// The pinned publisher Flint template (sha 7940f4ff…, the bytes
 /// `flint_tests` pins with `TokenizerPin::chat_template_jinja`), so the
@@ -118,7 +118,8 @@ const GENERATION_BOUNDARIES: [usize; 3] = [2, 4, 7];
 
 #[test]
 fn flint_prompt_prefix_is_append_stable_across_turns() {
-    let template = ChatTemplate::from_str(FLINT_TEMPLATE).expect("pinned template parses");
+    let template = ChatTemplate::for_protocol(FLINT_TEMPLATE, ProtocolKind::Flint)
+        .expect("pinned template parses");
     let msgs = coding_transcript();
     let mut previous = render(&template, &msgs[..GENERATION_BOUNDARIES[0]], &[]);
     for &end in GENERATION_BOUNDARIES[1..].iter() {
@@ -174,7 +175,8 @@ fn assistant_delimiter_is_one_added_special_token_in_the_pin() {
 
 #[test]
 fn flint_render_is_deterministic_across_repeat_renders() {
-    let template = ChatTemplate::from_str(FLINT_TEMPLATE).expect("pinned template parses");
+    let template = ChatTemplate::for_protocol(FLINT_TEMPLATE, ProtocolKind::Flint)
+        .expect("pinned template parses");
     let msgs = coding_transcript();
     let a = render(&template, &msgs, &[]);
     let b = render(&template, &msgs, &[]);
@@ -189,7 +191,8 @@ fn prefix_gate_detects_history_and_template_mutations() {
     // The gate must FAIL on a history edit, and must still fail when
     // the template itself changes; both are caught by the same prefix
     // assertion (what real drift detection is: see the note below).
-    let template = ChatTemplate::from_str(FLINT_TEMPLATE).expect("pinned template parses");
+    let template = ChatTemplate::for_protocol(FLINT_TEMPLATE, ProtocolKind::Flint)
+        .expect("pinned template parses");
     let msgs = coding_transcript();
     let turn3 = render(&template, &msgs[..3], &[]);
     // History edit: a rewritten user row rewrites bytes inside the prefix.
@@ -204,9 +207,11 @@ fn prefix_gate_detects_history_and_template_mutations() {
     // the history — the gate must still fail. Real drift detection is
     // the template hash pin on the key; this case only proves the
     // prefix gate itself can fail on template change.
-    let drifted =
-        ChatTemplate::from_str(&FLINT_TEMPLATE.replace(ASSISTANT_DELIMITER, "<|assistant_x|>"))
-            .expect("mutated template still parses");
+    let drifted = ChatTemplate::for_protocol(
+        &FLINT_TEMPLATE.replace(ASSISTANT_DELIMITER, "<|assistant_x|>"),
+        ProtocolKind::Flint,
+    )
+    .expect("mutated template still parses");
     let drifted_render = render(&drifted, &msgs[..3], &[]);
     assert!(
         !drifted_render.starts_with(&turn3),
@@ -220,7 +225,8 @@ fn tool_preamble_rows_append_stably_and_developer_row_survives() {
     // preamble after the system message, so the preamble path needs its
     // own stability check. The developer row sits inside the third
     // slice; its bytes must still appear unchanged in that render.
-    let template = ChatTemplate::from_str(FLINT_TEMPLATE).expect("pinned template parses");
+    let template = ChatTemplate::for_protocol(FLINT_TEMPLATE, ProtocolKind::Flint)
+        .expect("pinned template parses");
     let msgs = coding_transcript();
     let tools = vec![ToolSpec(serde_json::json!({
         "type": "function",
@@ -255,7 +261,8 @@ fn tool_preamble_rows_append_stably_and_developer_row_survives() {
 #[test]
 fn flint_prompt_prefix_is_a_token_prefix_with_the_real_tokenizer() {
     let bundle = flint_tests::bundle();
-    let template = ChatTemplate::from_str(FLINT_TEMPLATE).expect("pinned template parses");
+    let template = ChatTemplate::for_protocol(FLINT_TEMPLATE, ProtocolKind::Flint)
+        .expect("pinned template parses");
     let msgs = coding_transcript();
     let previous = render(&template, &msgs[..GENERATION_BOUNDARIES[0]], &[]);
     let mut previous_ids = bundle.tokenizer().encode(&previous).expect("encode");

@@ -271,7 +271,7 @@ pub(crate) fn tokenizer_pin() -> crate::tokenizer::TokenizerPin {
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 pub(super) fn load_tokenizer(dir: &Path) -> Result<TokenizerBundle, EngError> {
-    TokenizerBundle::load(dir, &tokenizer_pin())
+    TokenizerBundle::load_for(dir, &tokenizer_pin(), crate::tokenizer::ProtocolKind::Flint)
 }
 
 #[cfg(any(

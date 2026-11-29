@@ -601,15 +601,34 @@ fn serialize(value: &serde_json::Value) -> Result<Vec<u8>, EngError> {
 
 /// The tokenizer bundle of the GGUF at `path`, built from its own header.
 pub(crate) fn bundle_from_gguf(path: &Path) -> Result<TokenizerBundle, EngError> {
-    bundle_of(GgufTokenizer::read(path)?, path)
+    bundle_from_gguf_for(path, super::protocol::ProtocolKind::Generic)
+}
+
+pub(crate) fn bundle_from_gguf_for(
+    path: &Path,
+    kind: super::protocol::ProtocolKind,
+) -> Result<TokenizerBundle, EngError> {
+    bundle_of(GgufTokenizer::read(path)?, path, kind)
 }
 
 /// The tokenizer bundle of one GGUF file named alone: its header and nothing beside it.
+#[cfg(test)]
 pub(crate) fn bundle_from_lone_gguf(path: &Path) -> Result<TokenizerBundle, EngError> {
-    bundle_of(GgufTokenizer::read_alone(path)?, path)
+    bundle_from_lone_gguf_for(path, super::protocol::ProtocolKind::Generic)
 }
 
-fn bundle_of(tokenizer: GgufTokenizer, path: &Path) -> Result<TokenizerBundle, EngError> {
+pub(crate) fn bundle_from_lone_gguf_for(
+    path: &Path,
+    kind: super::protocol::ProtocolKind,
+) -> Result<TokenizerBundle, EngError> {
+    bundle_of(GgufTokenizer::read_alone(path)?, path, kind)
+}
+
+fn bundle_of(
+    tokenizer: GgufTokenizer,
+    path: &Path,
+    kind: super::protocol::ProtocolKind,
+) -> Result<TokenizerBundle, EngError> {
     let note = format!(
         "tokenizer: built from the metadata of {} (pre-tokenizer {}, {} tokens, {} merges)",
         path.display(),
@@ -619,7 +638,7 @@ fn bundle_of(tokenizer: GgufTokenizer, path: &Path) -> Result<TokenizerBundle, E
     );
     let mut notes = vec![note];
     notes.extend(tokenizer.template_note.clone());
-    TokenizerBundle::from_parts(tokenizer.parts()?, None, notes)
+    TokenizerBundle::from_parts_for(tokenizer.parts()?, None, notes, kind)
 }
 
 /// The first GGUF file of `dir`, by name, whose header carries a vocabulary and a chat template (or
