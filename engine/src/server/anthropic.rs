@@ -21,7 +21,7 @@ use super::validate::{ChatInput, RequestedSampling};
 use super::wire::{FinishReason, ReplyHead, Usage, cache_fields_on};
 use crate::EngError;
 use crate::family::sampler::{SamplingDefaults, SamplingParams};
-use crate::tokenizer::{PromptMessage, Role, Thinking, ToolCallSpec, ToolSpec};
+use crate::tokenizer::{PromptMessage, Role, ThinkingControl, ToolCallSpec, ToolSpec};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -836,10 +836,10 @@ fn anthropic_tool_choice(
 /// `thinking: {type: enabled|adaptive|disabled}`. Adaptive is Claude Code's
 /// default and maps to enabled. The budget is checked for shape only; the
 /// engine's own thinking control decides what the budget means.
-fn anthropic_thinking(value: Option<&Value>) -> Result<Thinking, ServerError> {
+fn anthropic_thinking(value: Option<&Value>) -> Result<ThinkingControl, ServerError> {
     let value = value.filter(|value| !value.is_null());
     let Some(value) = value else {
-        return Ok(Thinking::Default);
+        return Ok(ThinkingControl::DEFAULT);
     };
     let object = value
         .as_object()
@@ -854,8 +854,8 @@ fn anthropic_thinking(value: Option<&Value>) -> Result<Thinking, ServerError> {
         ));
     }
     match optional_string(object, "type", "thinking.")?.as_deref() {
-        Some("enabled" | "adaptive") => Ok(Thinking::On),
-        Some("disabled") => Ok(Thinking::Off),
+        Some("enabled" | "adaptive") => Ok(ThinkingControl::ON),
+        Some("disabled") => Ok(ThinkingControl::OFF),
         Some(other) => Err(bad(format!(
             "thinking.type must be enabled, adaptive, or disabled, not {other}"
         ))),
@@ -1207,7 +1207,7 @@ mod tests {
     use crate::server::router::router;
     use crate::server::state::AppState;
     use crate::server::testkit::{self, Ending, SseEvent};
-    use crate::tokenizer::{PromptMessage, Role, Thinking};
+    use crate::tokenizer::{PromptMessage, Role, ThinkingControl};
     use axum::Router;
     use axum::body::Body;
     use axum::http::StatusCode;
@@ -1781,7 +1781,7 @@ mod tests {
     /// render exactly.
     #[test]
     fn the_gate_keeps_flint_bytes_free_of_resent_reasoning() {
-        use crate::tokenizer::{ChatTemplate, ProtocolKind, Thinking};
+        use crate::tokenizer::{ChatTemplate, ProtocolKind};
         let template = ChatTemplate::for_protocol(
             include_str!("../../testdata/flint/tokenizer/chat_template.jinja"),
             ProtocolKind::Flint,
@@ -1801,7 +1801,7 @@ mod tests {
         }));
         let mut messages = request.input.messages;
         let ungated = template
-            .render(&messages, &[], Thinking::On)
+            .render(&messages, &[], ThinkingControl::DEFAULT)
             .expect("ungated flint render");
         assert!(
             ungated.contains("<think>"),
@@ -1811,7 +1811,7 @@ mod tests {
             message.reasoning_content = None;
         }
         let gated = template
-            .render(&messages, &[], Thinking::On)
+            .render(&messages, &[], ThinkingControl::DEFAULT)
             .expect("gated flint render");
         // The byte-equality pin: the gated render equals an independently
         // constructed no-thinking render of the same conversation.
@@ -1827,7 +1827,11 @@ mod tests {
             ]
         }));
         let baseline = template
-            .render(&baseline_request.input.messages, &[], Thinking::On)
+            .render(
+                &baseline_request.input.messages,
+                &[],
+                ThinkingControl::DEFAULT,
+            )
             .expect("baseline flint render");
         assert_eq!(
             gated, baseline,
@@ -2027,16 +2031,16 @@ mod tests {
 
     #[test]
     fn thinking_modes_map_and_bad_types_fail() {
-        assert!(matches!(
+        assert_eq!(
             parsed(&request(json!({}))).input.thinking,
-            Thinking::Default
-        ));
+            ThinkingControl::DEFAULT
+        );
         let on = request(json!({"thinking": {"type": "enabled", "budget_tokens": 1_024}}));
-        assert!(matches!(parsed(&on).input.thinking, Thinking::On));
+        assert_eq!(parsed(&on).input.thinking, ThinkingControl::ON);
         let off = request(json!({"thinking": {"type": "disabled"}}));
-        assert!(matches!(parsed(&off).input.thinking, Thinking::Off));
+        assert_eq!(parsed(&off).input.thinking, ThinkingControl::OFF);
         let adaptive = request(json!({"thinking": {"type": "adaptive", "display": "omitted"}}));
-        assert!(matches!(parsed(&adaptive).input.thinking, Thinking::On));
+        assert_eq!(parsed(&adaptive).input.thinking, ThinkingControl::ON);
         let error = parse_error(&request(json!({"thinking": {"type": "sometimes"}})));
         bad_request(&error);
         assert!(error.message().contains("thinking"));
@@ -2074,7 +2078,7 @@ mod tests {
                        "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
                        "cache_control": {"type": "ephemeral"}}]
         })));
-        assert!(matches!(parsed.input.thinking, Thinking::On));
+        assert_eq!(parsed.input.thinking, ThinkingControl::ON);
         assert_eq!(parsed.input.tools.len(), 1);
         assert!(matches!(message(&parsed, 0).role, Role::System));
     }

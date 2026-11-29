@@ -15,7 +15,9 @@ use super::validate::{ChatInput, RequestedSampling, json_object};
 use super::wire::{FinishReason, ReplyHead, Usage, cache_fields_on};
 use crate::EngError;
 use crate::family::sampler::{SamplingDefaults, SamplingParams};
-use crate::tokenizer::{PromptMessage, Role, Thinking, ToolCallSpec, ToolSpec};
+use crate::tokenizer::{
+    PromptMessage, ReasoningEffort, Role, ThinkingControl, ToolCallSpec, ToolSpec,
+};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -214,12 +216,12 @@ fn nullable_stops(value: Option<&Value>) -> Result<Vec<String>, ServerError> {
     }
 }
 
-fn parse_reasoning(value: Option<&Value>) -> Result<Thinking, ServerError> {
+fn parse_reasoning(value: Option<&Value>) -> Result<ThinkingControl, ServerError> {
     let Some(value) = value else {
-        return Ok(Thinking::Default);
+        return Ok(ThinkingControl::DEFAULT);
     };
     if value.is_null() {
-        return Ok(Thinking::Default);
+        return Ok(ThinkingControl::DEFAULT);
     }
     let object = value
         .as_object()
@@ -230,12 +232,12 @@ fn parse_reasoning(value: Option<&Value>) -> Result<Thinking, ServerError> {
         return Err(bad("reasoning.summary must be auto, concise, or detailed"));
     }
     match nullable_string(object, "effort", "reasoning.")?.as_deref() {
-        None => Ok(Thinking::Default),
-        Some("none") => Ok(Thinking::Off),
-        Some("minimal" | "low" | "medium" | "high" | "xhigh") => Ok(Thinking::On),
-        Some(_) => Err(bad(
-            "reasoning.effort must be none, minimal, low, medium, high, or xhigh",
-        )),
+        None => Ok(ThinkingControl::DEFAULT),
+        Some(raw) => ReasoningEffort::parse(raw)
+            .map(ThinkingControl::with_effort)
+            .ok_or_else(|| {
+                bad("reasoning.effort must be none, minimal, low, medium, high, or xhigh")
+            }),
     }
 }
 
@@ -1258,7 +1260,7 @@ mod tests {
     use crate::server::router::router;
     use crate::server::state::AppState;
     use crate::server::testkit;
-    use crate::tokenizer::{Role, Thinking};
+    use crate::tokenizer::{ReasoningEffort, Role, ThinkingControl};
     use axum::Router;
     use axum::http::{StatusCode, header};
     use serde_json::{Value, json};
@@ -1360,7 +1362,10 @@ mod tests {
             ]
         });
         let parsed = parse_responses(req.to_string().as_bytes()).expect("valid structured input");
-        assert!(matches!(parsed.thinking, Thinking::On));
+        assert_eq!(
+            parsed.thinking,
+            ThinkingControl::with_effort(ReasoningEffort::High)
+        );
         assert_eq!(parsed.tools.len(), 3);
         assert_eq!(parsed.tools[0].0["function"]["name"], "add");
         assert_eq!(parsed.tools[1].0["function"]["name"], "shell_eval");

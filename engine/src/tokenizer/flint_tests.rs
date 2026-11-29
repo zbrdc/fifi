@@ -95,33 +95,41 @@ fn publisher_rendered_bytes_and_ids_match_for_all_histories() {
             .collect();
         for reference in case["references"].as_array().unwrap() {
             let ids: Vec<u32> = serde_json::from_value(reference["ids"].clone()).unwrap();
-            for thinking in [Thinking::Default, Thinking::On, Thinking::Off] {
-                let rendered = if reference["generation_prompt"] == true {
-                    assert_eq!(
-                        bundle().encode_prompt(&messages, &tools, thinking).unwrap(),
-                        ids
-                    );
-                    template.render(&messages, &tools, thinking).unwrap()
-                } else {
-                    template
-                        .render_without_generation_prompt(&messages, &tools, thinking)
-                        .unwrap()
-                };
+            let rendered = if reference["generation_prompt"] == true {
                 assert_eq!(
-                    rendered,
-                    reference["rendered"].as_str().unwrap(),
-                    "{}",
-                    case["name"]
+                    bundle()
+                        .encode_prompt(&messages, &tools, Thinking::Default)
+                        .unwrap(),
+                    ids
                 );
-                assert_eq!(
-                    bundle().tokenizer().encode(&rendered).unwrap(),
-                    ids,
-                    "{}",
-                    case["name"]
-                );
-                assert!(!ids.contains(&150_000), "no implicit BOS");
-                assert!(!ids.contains(&150_001), "no implicit EOS");
-            }
+                for disallowed in [Thinking::On, Thinking::Off] {
+                    assert!(matches!(
+                        bundle().encode_prompt(&messages, &tools, disallowed),
+                        Err(crate::EngError::BadRequest(_))
+                    ));
+                }
+                template
+                    .render(&messages, &tools, Thinking::Default)
+                    .unwrap()
+            } else {
+                template
+                    .render_without_generation_prompt(&messages, &tools, Thinking::Default)
+                    .unwrap()
+            };
+            assert_eq!(
+                rendered,
+                reference["rendered"].as_str().unwrap(),
+                "{}",
+                case["name"]
+            );
+            assert_eq!(
+                bundle().tokenizer().encode(&rendered).unwrap(),
+                ids,
+                "{}",
+                case["name"]
+            );
+            assert!(!ids.contains(&150_000), "no implicit BOS");
+            assert!(!ids.contains(&150_001), "no implicit EOS");
         }
     }
 }

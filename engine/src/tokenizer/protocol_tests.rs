@@ -2,9 +2,9 @@
 //! tests for [`super::protocol::ChatProtocol`].
 
 use super::{
-    ChatProtocol, ChatTemplate, IncrementalDecoder, PromptMessage, ProtocolKind, Role, Thinking,
-    TokenizerBundle, TokenizerParts, ToolCallSpec, ToolSpec, WarmTurnCache, gemma,
-    load_inkling_bundle, nemotron,
+    ChatProtocol, ChatTemplate, IncrementalDecoder, PromptMessage, ProtocolKind, ReasoningEffort,
+    Role, Thinking, ThinkingControl, TokenizerBundle, TokenizerParts, ToolCallSpec, ToolSpec,
+    WarmTurnCache, gemma, load_inkling_bundle, nemotron,
     toolcall::{
         MalformedCall, ParsedOutput, Start, ToolCall, ToolCallError, ToolCallParser, ToolSchemas,
         parse_complete_for_protocol,
@@ -1285,4 +1285,234 @@ fn protocol_real_inkling_loop_and_mini_unification() {
     let parsed = ParsedOutput::from_events(events);
     assert_eq!(parsed.reasoning, "Base case + step.");
     assert_eq!(parsed.content, "A function calling itself.");
+}
+
+#[test]
+fn validation_matches_advertised_capabilities_one_to_one_and_honors_rollback_flag() {
+    let kinds = [
+        ProtocolKind::Generic,
+        ProtocolKind::Qwen,
+        ProtocolKind::QwenFlashNext,
+        ProtocolKind::Nemotron35,
+        ProtocolKind::Raon1,
+        ProtocolKind::Flint,
+        ProtocolKind::Gemma4,
+        ProtocolKind::Inkling { default_off: false },
+        ProtocolKind::Inkling { default_off: true },
+    ];
+    let efforts = [
+        ReasoningEffort::None,
+        ReasoningEffort::Minimal,
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::XHigh,
+    ];
+
+    for kind in kinds {
+        let proto = ChatProtocol::for_kind(kind);
+        let cap = proto.capability();
+
+        // 1. Default (no control requested) is always accepted on every family.
+        let mut ctx = serde_json::Map::new();
+        proto
+            .thinking
+            .apply_with_strictness(kind, ThinkingControl::DEFAULT, true, &mut ctx)
+            .expect("default always allowed");
+
+        // 2. Binary on/off accepted iff `cap.toggleable` is true.
+        for binary in [ThinkingControl::ON, ThinkingControl::OFF] {
+            let mut ctx = serde_json::Map::new();
+            let res = proto
+                .thinking
+                .apply_with_strictness(kind, binary, true, &mut ctx);
+            assert_eq!(
+                res.is_ok(),
+                cap.toggleable,
+                "{kind:?} toggleable={} vs {binary:?}: {res:?}",
+                cap.toggleable
+            );
+            // Compatibility rollback (`strict = false`) never errors.
+            let mut compat_ctx = serde_json::Map::new();
+            proto
+                .thinking
+                .apply_with_strictness(kind, binary, false, &mut compat_ctx)
+                .expect("strict=false rollback never rejects binary toggle");
+        }
+
+        // 3. Every `ReasoningEffort` accepted iff `cap.efforts.contains(&effort.as_str())`.
+        for effort in efforts {
+            let control = ThinkingControl::with_effort(effort);
+            let mut ctx = serde_json::Map::new();
+            let res = proto
+                .thinking
+                .apply_with_strictness(kind, control, true, &mut ctx);
+            let advertised = cap.efforts.contains(&effort.as_str());
+            assert_eq!(
+                res.is_ok(),
+                advertised,
+                "{kind:?} effort {effort:?}: advertised={advertised}, res={res:?}"
+            );
+            let mut compat_ctx = serde_json::Map::new();
+            proto
+                .thinking
+                .apply_with_strictness(kind, control, false, &mut compat_ctx)
+                .expect("strict=false rollback never rejects effort");
+        }
+    }
+}
+
+#[test]
+fn effort_change_invalidates_warm_cache_and_truncates_kv_lcp_prefix() {
+    let flash_template = concat!(
+        "{%- if enable_thinking is undefined or enable_thinking is true %}",
+        "{%- set eff = reasoning_effort|default('xhigh') %}",
+        "<|im_start|>system\neffort={{ eff }}<|im_end|>\n",
+        "{%- endif %}",
+        "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor %}",
+        "{%- if add_generation_prompt %}<|im_start|>assistant\n{% if enable_thinking is undefined or enable_thinking is true %}<think>\n{% else %}<think>\n\n</think>\n\n{% endif %}{%- endif %}",
+    );
+    let nemotron_template = concat!(
+        "{%- set enable_thinking = enable_thinking if enable_thinking is defined else True %}",
+        "{%- set medium_effort = medium_effort if medium_effort is defined else False %}",
+        "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}",
+        "{%- if m.role == 'user' and loop.last and medium_effort %}\n\n{reasoning effort: efficient}{%- endif %}",
+        "<|im_end|>\n{%- endfor %}",
+        "{%- if add_generation_prompt %}<|im_start|>assistant\n{% if enable_thinking %}<think>\n{% else %}<think></think>{% endif %}{%- endif %}",
+    );
+    let qwen_tokens = [
+        ("<think>", false),
+        ("</think>", false),
+        ("<tool_call>", false),
+        ("</tool_call>", false),
+    ];
+    let flash_bundle = TokenizerBundle::from_parts_for(
+        build_synthetic_parts(&qwen_tokens, flash_template, "<|im_end|>"),
+        None,
+        Vec::new(),
+        ProtocolKind::QwenFlashNext,
+    )
+    .unwrap();
+    let nem_bundle = TokenizerBundle::from_parts_for(
+        build_synthetic_parts(&qwen_tokens, nemotron_template, "<|im_end|>"),
+        None,
+        Vec::new(),
+        ProtocolKind::Nemotron35,
+    )
+    .unwrap();
+
+    let turns = [msg(Role::User, "Solve the recurrence.")];
+
+    // 1. QwenFlashNext: `low` vs `high` invalidates `WarmTurnCache` (`reason="key"`) AND diverges
+    // inside the system block so KV PrefixStore LCP cannot reuse across effort changes.
+    let mut cache = WarmTurnCache::new();
+    let low = ThinkingControl::with_effort(ReasoningEffort::Low);
+    let high = ThinkingControl::with_effort(ReasoningEffort::High);
+    let (ids_low, _, start_low) = flash_bundle
+        .encode_prompt_warm_with_start(&mut cache, &turns, &[], low)
+        .unwrap();
+    assert_eq!(start_low, Start::Reasoning);
+    let fallbacks_before = cache.fallbacks();
+    let (ids_high, _, start_high) = flash_bundle
+        .encode_prompt_warm_with_start(&mut cache, &turns, &[], high)
+        .unwrap();
+    assert_eq!(start_high, Start::Reasoning);
+    assert!(
+        cache.fallbacks() > fallbacks_before,
+        "changing reasoning_effort from low to high must miss WarmTurnCache"
+    );
+    assert_eq!(cache.last_fallback_reason(), Some("key"));
+    assert_ne!(ids_low, ids_high);
+    let lcp = ids_low
+        .iter()
+        .zip(&ids_high)
+        .take_while(|(a, b)| a == b)
+        .count();
+    assert!(
+        lcp < ids_low.len().min(ids_high.len()),
+        "KV prefix LCP ({lcp}) must truncate strictly before prompt end"
+    );
+
+    // Unsupported effort (`minimal`) on QwenFlashNext fails immediately even on a warm cache.
+    let err = flash_bundle
+        .encode_prompt_warm_with_start(
+            &mut cache,
+            &turns,
+            &[],
+            ThinkingControl::with_effort(ReasoningEffort::Minimal),
+        )
+        .unwrap_err();
+    assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+
+    // 2. Nemotron35: `medium` vs `high` invalidates `WarmTurnCache` and diverges at user turn.
+    let mut nem_cache = WarmTurnCache::new();
+    let medium = ThinkingControl::with_effort(ReasoningEffort::Medium);
+    let (nem_med, _, _) = nem_bundle
+        .encode_prompt_warm_with_start(&mut nem_cache, &turns, &[], medium)
+        .unwrap();
+    let fb = nem_cache.fallbacks();
+    let (nem_high, _, _) = nem_bundle
+        .encode_prompt_warm_with_start(&mut nem_cache, &turns, &[], high)
+        .unwrap();
+    assert!(nem_cache.fallbacks() > fb);
+    assert_eq!(nem_cache.last_fallback_reason(), Some("key"));
+    assert_ne!(nem_med, nem_high);
+}
+
+#[test]
+#[ignore = "requires local checkpoint environment variables"]
+fn protocol_real_effort_forwarding_and_lcp_isolation() {
+    let turns = [msg(Role::User, "Derive the bound.")];
+
+    if let Some(dir) = std::env::var_os("INKLING_TOKENIZER_FIXTURE") {
+        let bundle = load_inkling_bundle(Path::new(&dir), true).unwrap();
+        let expected_efforts = [
+            (ReasoningEffort::None, "Thinking effort level: 0<"),
+            (ReasoningEffort::Minimal, "Thinking effort level: 0.1<"),
+            (ReasoningEffort::Low, "Thinking effort level: 0.2<"),
+            (ReasoningEffort::Medium, "Thinking effort level: 0.7<"),
+            (ReasoningEffort::High, "Thinking effort level: 0.9<"),
+            (ReasoningEffort::XHigh, "Thinking effort level: 0.99<"),
+        ];
+        let mut prev_ids: Option<Vec<u32>> = None;
+        for (effort, needle) in expected_efforts {
+            let ctrl = ThinkingControl::with_effort(effort);
+            let rendered = bundle.render_prompt(&turns, &[], ctrl).unwrap();
+            assert!(rendered.contains(needle), "{effort:?}: {rendered}");
+            let ids = bundle.encode_prompt(&turns, &[], ctrl).unwrap();
+            if let Some(prev) = &prev_ids {
+                assert_ne!(&ids, prev, "distinct token ids for {effort:?}");
+            }
+            prev_ids = Some(ids);
+        }
+    }
+
+    if let Some(dir) = std::env::var_os("NEM35_MODEL_DIR") {
+        let bundle = nemotron::load(Path::new(&dir)).unwrap();
+        let med_render = bundle
+            .render_prompt(
+                &turns,
+                &[],
+                ThinkingControl::with_effort(ReasoningEffort::Medium),
+            )
+            .unwrap();
+        let high_render = bundle
+            .render_prompt(
+                &turns,
+                &[],
+                ThinkingControl::with_effort(ReasoningEffort::High),
+            )
+            .unwrap();
+        assert!(med_render.contains("{reasoning effort: efficient}"));
+        assert!(!high_render.contains("{reasoning effort: efficient}"));
+        assert!(
+            bundle
+                .render_prompt(
+                    &turns,
+                    &[],
+                    ThinkingControl::with_effort(ReasoningEffort::Low)
+                )
+                .is_err()
+        );
+    }
 }

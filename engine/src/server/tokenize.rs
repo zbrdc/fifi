@@ -13,7 +13,7 @@ use super::reqlog::{RequestLog, default_clock};
 use super::state::{AppState, EngineEntry};
 use super::validate::{check_constrained_output, json_object, thinking};
 use crate::EngError;
-use crate::tokenizer::{PromptMessage, Thinking, ToolSpec};
+use crate::tokenizer::{PromptMessage, ThinkingControl, ToolSpec};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -24,7 +24,7 @@ use std::sync::Arc;
 struct ChatPrompt {
     messages: Vec<PromptMessage>,
     tools: Vec<ToolSpec>,
-    thinking: Thinking,
+    thinking: ThinkingControl,
 }
 
 impl ChatPrompt {
@@ -672,5 +672,47 @@ mod tests {
         let (status, _headers, _bytes) =
             testkit::send(&app, testkit::get("/v1/models", Some(testkit::API_KEY))).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_applies_supported_endpoints_and_rejects_unsupported_levels_with_400()
+    {
+        let engine = testkit::engine(testkit::script("ok"));
+        let app = pinned_app(&engine);
+
+        for uri in ["/v1/apply-template", "/v1/token/encode"] {
+            let (status_none, reply_none) = post(
+                &app,
+                uri,
+                &json!({"model": "model-a", "messages": hi(), "reasoning_effort": "none"}),
+            )
+            .await;
+            assert_eq!(status_none, StatusCode::OK, "{uri}: {reply_none}");
+
+            let (status_high, reply_high) = post(
+                &app,
+                uri,
+                &json!({"model": "model-a", "messages": hi(), "reasoning_effort": "high"}),
+            )
+            .await;
+            assert_eq!(status_high, StatusCode::OK, "{uri}: {reply_high}");
+
+            let (status_bad, reply_bad) = post(
+                &app,
+                uri,
+                &json!({"model": "model-a", "messages": hi(), "reasoning_effort": "minimal"}),
+            )
+            .await;
+            assert_eq!(status_bad, StatusCode::BAD_REQUEST, "{uri}: {reply_bad}");
+            assert_eq!(error_code(&reply_bad), "bad_request");
+        }
+
+        let (chat_bad, chat_reply) = post(
+            &app,
+            "/v1/chat/completions",
+            &json!({"model": "model-a", "messages": hi(), "reasoning_effort": "low"}),
+        )
+        .await;
+        assert_eq!(chat_bad, StatusCode::BAD_REQUEST, "{chat_reply}");
     }
 }

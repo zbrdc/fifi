@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "9962b7db63b85f8e921d40b4b6a3f4e742e9e35cca84ca26a7154ed45eee086a",
+ "x-source-sha256": "cf3cf1659f43d4e6d15b5891e2ef0d78676fa751b7cb24b874515d8c33282664",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -848,6 +848,22 @@
        }
       },
       "description": "The thinking switch in the form that vLLM and SGLang accept. enable_thinking true acts as x-thinking on, and false as x-thinking off. Any other key gets 400. An enable_thinking value that disagrees with an x-thinking of on or off gets 400."
+     },
+     "reasoning_effort": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "none",
+       "minimal",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       null
+      ],
+      "description": "Reasoning effort level forwarded to the active engine's chat protocol. Unsupported effort levels or toggles on models without them return 400. Contradictions with x-thinking or chat_template_kwargs.enable_thinking return 400."
      },
      "x-sample-trace": {
       "type": "boolean",
@@ -2538,6 +2554,22 @@
        }
       },
       "description": "With messages only. The checks of the chat path apply."
+     },
+     "reasoning_effort": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "none",
+       "minimal",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       null
+      ],
+      "description": "With messages only. The checks of the chat path apply."
      }
     }
    },
@@ -2653,6 +2685,22 @@
         "type": "boolean"
        }
       },
+      "description": "The checks of the chat path apply."
+     },
+     "reasoning_effort": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "none",
+       "minimal",
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       null
+      ],
       "description": "The checks of the chat path apply."
      }
     }

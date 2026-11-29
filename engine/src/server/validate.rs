@@ -9,7 +9,7 @@ use super::messages::{
     bad, optional_string, parse_messages, parse_tool_choice, parse_tools, required_string,
 };
 use crate::family::sampler::{SamplingDefaults, SamplingParams};
-use crate::tokenizer::{PromptMessage, Thinking, ToolSpec};
+use crate::tokenizer::{PromptMessage, ReasoningEffort, ThinkingControl, ThinkingMode, ToolSpec};
 use serde_json::{Map, Value};
 
 /// The contract default for `max_tokens`.
@@ -32,7 +32,7 @@ pub(crate) struct ChatInput {
     pub(crate) session: Option<String>,
     pub(crate) messages: Vec<PromptMessage>,
     pub(crate) tools: Vec<ToolSpec>,
-    pub(crate) thinking: Thinking,
+    pub(crate) thinking: ThinkingControl,
     pub(crate) stops: Vec<String>,
     pub(crate) sampling: RequestedSampling,
     pub(crate) max_tokens: u32,
@@ -245,31 +245,57 @@ pub(super) fn flag(object: &Map<String, Value>, field: &str) -> Result<bool, Ser
     }
 }
 
-/// Reads `x-thinking`: `default`, `on`, or `off`. The agent-client alias
-/// `chat_template_kwargs: {"enable_thinking": bool}` maps to `on`/`off`; when both
-/// fields are set they must agree. No other kwargs are accepted anywhere.
-pub(super) fn thinking(object: &Map<String, Value>) -> Result<Thinking, ServerError> {
+/// Reads `x-thinking` (`default`, `on`, `off`), `chat_template_kwargs: {"enable_thinking": bool}`,
+/// and `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`). Contradictions
+/// between fields are rejected with `400`.
+pub(super) fn thinking(object: &Map<String, Value>) -> Result<ThinkingControl, ServerError> {
     let field = match optional_string(object, "x-thinking", "")?.as_deref() {
         None | Some("default") => None,
-        Some("on") => Some(Thinking::On),
-        Some("off") => Some(Thinking::Off),
+        Some("on") => Some(ThinkingMode::On),
+        Some("off") => Some(ThinkingMode::Off),
         Some(_) => return Err(bad("x-thinking must be default, on, or off")),
     };
     let alias = enable_thinking(object)?;
-    match (field, alias) {
-        (Some(Thinking::On), Some(Thinking::Off)) | (Some(Thinking::Off), Some(Thinking::On)) => {
-            Err(bad(
+    let explicit_mode = match (field, alias) {
+        (Some(ThinkingMode::On), Some(ThinkingMode::Off))
+        | (Some(ThinkingMode::Off), Some(ThinkingMode::On)) => {
+            return Err(bad(
                 "x-thinking and chat_template_kwargs.enable_thinking disagree",
-            ))
+            ));
         }
-        (Some(a), _) | (None, Some(a)) => Ok(a),
-        (None, None) => Ok(Thinking::Default),
+        (Some(a), _) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    let effort = parse_reasoning_effort(object)?;
+    match (explicit_mode, effort) {
+        (Some(ThinkingMode::On), Some(ReasoningEffort::None)) => {
+            Err(bad("reasoning_effort none conflicts with thinking enabled"))
+        }
+        (_, Some(ReasoningEffort::None)) => Ok(ThinkingControl::with_effort(ReasoningEffort::None)),
+        (Some(ThinkingMode::Off), Some(_)) => {
+            Err(bad("reasoning_effort conflicts with thinking off"))
+        }
+        (_, Some(level)) => Ok(ThinkingControl::with_effort(level)),
+        (Some(mode), None) => Ok(ThinkingControl { mode, effort: None }),
+        (None, None) => Ok(ThinkingControl::DEFAULT),
+    }
+}
+
+fn parse_reasoning_effort(
+    object: &Map<String, Value>,
+) -> Result<Option<ReasoningEffort>, ServerError> {
+    match object.get("reasoning_effort") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => ReasoningEffort::parse(raw).map(Some).ok_or_else(|| {
+            bad("reasoning_effort must be none, minimal, low, medium, high, or xhigh")
+        }),
+        Some(_) => Err(bad("reasoning_effort must be a string")),
     }
 }
 
 /// Reads the vLLM/SGLang alias `chat_template_kwargs.enable_thinking` (a bool).
 /// Other keys are rejected with a clear error: kwargs never reach the chat template.
-fn enable_thinking(object: &Map<String, Value>) -> Result<Option<Thinking>, ServerError> {
+fn enable_thinking(object: &Map<String, Value>) -> Result<Option<ThinkingMode>, ServerError> {
     let Some(kwargs) = object.get("chat_template_kwargs") else {
         return Ok(None);
     };
@@ -283,8 +309,8 @@ fn enable_thinking(object: &Map<String, Value>) -> Result<Option<Thinking>, Serv
     }
     match map.get("enable_thinking") {
         None => Ok(None),
-        Some(Value::Bool(true)) => Ok(Some(Thinking::On)),
-        Some(Value::Bool(false)) => Ok(Some(Thinking::Off)),
+        Some(Value::Bool(true)) => Ok(Some(ThinkingMode::On)),
+        Some(Value::Bool(false)) => Ok(Some(ThinkingMode::Off)),
         Some(_) => Err(bad("enable_thinking must be a boolean")),
     }
 }
@@ -314,7 +340,7 @@ mod tests {
     use crate::EngError;
     use crate::family::sampler::{SamplingDefaults, SamplingParams};
     use crate::server::error::ServerError;
-    use crate::tokenizer::Thinking;
+    use crate::tokenizer::{ReasoningEffort, ThinkingControl};
     use serde_json::{Value, json};
 
     fn user(text: &str) -> Value {
@@ -340,7 +366,7 @@ mod tests {
         assert_eq!(input.session, None);
         assert_eq!(input.max_tokens, 2_048);
         assert!(!input.stream);
-        assert!(matches!(input.thinking, Thinking::Default));
+        assert_eq!(input.thinking, ThinkingControl::DEFAULT);
         assert!(input.stops.is_empty());
         assert!(input.tools.is_empty());
         assert_eq!(input.sampling.temperature, None);
@@ -365,7 +391,7 @@ mod tests {
         assert_eq!(input.max_tokens, 16);
         assert!(input.stream);
         assert_eq!(input.stops, ["END", "\n\n"]);
-        assert!(matches!(input.thinking, Thinking::On));
+        assert_eq!(input.thinking, ThinkingControl::ON);
         assert_eq!(input.tools.len(), 1);
         assert_eq!(input.sampling.temperature, Some(0.25));
         assert_eq!(input.sampling.top_p, Some(0.5));
@@ -615,17 +641,17 @@ mod tests {
             "model": "m", "messages": user("hi"),
             "chat_template_kwargs": {"enable_thinking": true}
         }));
-        assert!(matches!(on.expect("valid").thinking, Thinking::On));
+        assert_eq!(on.expect("valid").thinking, ThinkingControl::ON);
         let off = parse(&json!({
             "model": "m", "messages": user("hi"),
             "chat_template_kwargs": {"enable_thinking": false}
         }));
-        assert!(matches!(off.expect("valid").thinking, Thinking::Off));
+        assert_eq!(off.expect("valid").thinking, ThinkingControl::OFF);
         let empty = parse(&json!({
             "model": "m", "messages": user("hi"),
             "chat_template_kwargs": {}
         }));
-        assert!(matches!(empty.expect("valid").thinking, Thinking::Default));
+        assert_eq!(empty.expect("valid").thinking, ThinkingControl::DEFAULT);
     }
 
     #[test]
@@ -635,7 +661,7 @@ mod tests {
             "x-thinking": "on",
             "chat_template_kwargs": {"enable_thinking": true}
         }));
-        assert!(matches!(both.expect("valid").thinking, Thinking::On));
+        assert_eq!(both.expect("valid").thinking, ThinkingControl::ON);
     }
 
     #[test]
@@ -672,13 +698,54 @@ mod tests {
     #[test]
     fn thinking_off_and_default_convert() {
         let off = parse(&json!({"model": "m", "messages": user("hi"), "x-thinking": "off"}));
-        assert!(matches!(off.expect("valid").thinking, Thinking::Off));
+        assert_eq!(off.expect("valid").thinking, ThinkingControl::OFF);
         let default =
             parse(&json!({"model": "m", "messages": user("hi"), "x-thinking": "default"}));
-        assert!(matches!(
-            default.expect("valid").thinking,
-            Thinking::Default
-        ));
+        assert_eq!(default.expect("valid").thinking, ThinkingControl::DEFAULT);
+    }
+
+    #[test]
+    fn reasoning_effort_parses_and_rejects_contradictions() {
+        for (raw, expected) in [
+            ("none", ReasoningEffort::None),
+            ("minimal", ReasoningEffort::Minimal),
+            ("low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::Medium),
+            ("high", ReasoningEffort::High),
+            ("xhigh", ReasoningEffort::XHigh),
+        ] {
+            let parsed =
+                parse(&json!({"model": "m", "messages": user("hi"), "reasoning_effort": raw}))
+                    .expect(raw);
+            assert_eq!(parsed.thinking, ThinkingControl::with_effort(expected));
+        }
+        let null_effort =
+            parse(&json!({"model": "m", "messages": user("hi"), "reasoning_effort": null}))
+                .expect("null effort");
+        assert_eq!(null_effort.thinking, ThinkingControl::DEFAULT);
+
+        let conflict_off = rejected(&json!({
+            "model": "m",
+            "messages": user("hi"),
+            "x-thinking": "off",
+            "reasoning_effort": "high"
+        }));
+        assert!(conflict_off.contains("conflicts"), "{conflict_off}");
+
+        let conflict_none = rejected(&json!({
+            "model": "m",
+            "messages": user("hi"),
+            "x-thinking": "on",
+            "reasoning_effort": "none"
+        }));
+        assert!(conflict_none.contains("conflicts"), "{conflict_none}");
+
+        let unknown = rejected(&json!({
+            "model": "m",
+            "messages": user("hi"),
+            "reasoning_effort": "turbo"
+        }));
+        assert!(unknown.contains("reasoning_effort"), "{unknown}");
     }
 
     #[test]

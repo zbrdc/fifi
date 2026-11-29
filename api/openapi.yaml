@@ -700,6 +700,14 @@ components:
             enable_thinking true acts as x-thinking on, and false as
             x-thinking off. Any other key gets 400. An enable_thinking value
             that disagrees with an x-thinking of on or off gets 400.
+        reasoning_effort:
+          type: [string, "null"]
+          enum: [none, minimal, low, medium, high, xhigh, null]
+          description: >-
+            Reasoning effort level forwarded to the active engine's chat
+            protocol. Unsupported effort levels or toggles on models without
+            them return 400. Contradictions with x-thinking or
+            chat_template_kwargs.enable_thinking return 400.
         x-sample-trace:
           type: boolean
           default: false
@@ -1813,6 +1821,10 @@ components:
             enable_thinking:
               type: boolean
           description: With messages only. The checks of the chat path apply.
+        reasoning_effort:
+          type: [string, "null"]
+          enum: [none, minimal, low, medium, high, xhigh, null]
+          description: With messages only. The checks of the chat path apply.
     EncodeResponse:
       type: object
       required: [tokens, length]
@@ -1901,6 +1913,10 @@ components:
           properties:
             enable_thinking:
               type: boolean
+          description: The checks of the chat path apply.
+        reasoning_effort:
+          type: [string, "null"]
+          enum: [none, minimal, low, medium, high, xhigh, null]
           description: The checks of the chat path apply.
     ApplyTemplateResponse:
       type: object

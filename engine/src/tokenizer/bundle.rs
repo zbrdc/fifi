@@ -1,7 +1,7 @@
 use super::{
-    ChatTemplate, IncrementalDecoder, PromptMessage, Role, Thinking, Tokenizer, ToolSpec,
+    ChatTemplate, IncrementalDecoder, PromptMessage, Role, Tokenizer, ToolSpec,
     encode::ByteOffsets,
-    protocol::{ChatProtocol, PreservedMarkers, ProtocolKind},
+    protocol::{ChatProtocol, PreservedMarkers, ProtocolKind, ThinkingControl},
     toolcall::Start,
 };
 use crate::{EngError, checkpoint_json::UniqueValue};
@@ -176,7 +176,7 @@ impl DisplacedTurn {
 struct WarmKey {
     system: Option<String>,
     tools: String,
-    thinking: u8,
+    thinking: [u8; 2],
     /// Fold of the bundle's `TokenizerIdentity` digests AND its effective
     /// render flags (replay, notice wrap): a cache filled by
     /// one pinned tokenizer/template never serves another (conservative
@@ -237,7 +237,7 @@ impl WarmTurnCache {
         &mut self,
         msgs: &[PromptMessage],
         tools_json: &str,
-        thinking: Thinking,
+        thinking: ThinkingControl,
     ) -> [u8; 32] {
         #[cfg(test)]
         {
@@ -687,9 +687,9 @@ impl TokenizerBundle {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
     ) -> Result<String, EngError> {
-        let rendered = self.template.render(msgs, tools, thinking)?;
+        let rendered = self.template.render(msgs, tools, thinking.into())?;
         if rendered.is_empty() {
             return Err(empty_render());
         }
@@ -700,9 +700,18 @@ impl TokenizerBundle {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
     ) -> Result<Vec<u32>, EngError> {
-        let rendered = self.counted_render(msgs, tools, thinking)?;
+        self.encode_prompt_control(msgs, tools, thinking.into())
+    }
+
+    fn encode_prompt_control(
+        &self,
+        msgs: &[PromptMessage],
+        tools: &[ToolSpec],
+        control: ThinkingControl,
+    ) -> Result<Vec<u32>, EngError> {
+        let rendered = self.counted_render(msgs, tools, control)?;
         if rendered.is_empty() {
             return Err(empty_render());
         }
@@ -715,16 +724,17 @@ impl TokenizerBundle {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
     ) -> Result<(Vec<u32>, Start), EngError> {
-        let rendered = self.counted_render(msgs, tools, thinking)?;
+        let control = thinking.into();
+        let rendered = self.counted_render(msgs, tools, control)?;
         if rendered.is_empty() {
             return Err(empty_render());
         }
         let start = if self.template.protocol.framing.opens_in_generation_prompt() {
             let head = self
                 .template
-                .render_without_generation_prompt(msgs, tools, thinking)
+                .render_without_generation_prompt(msgs, tools, control)
                 .ok();
             self.template
                 .protocol
@@ -746,14 +756,15 @@ impl TokenizerBundle {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
     ) -> Result<(Vec<u32>, PromptBoundaries), EngError> {
-        let ids = self.encode_prompt(msgs, tools, thinking)?;
-        let head = self.counted_head_render(msgs, tools, thinking)?;
+        let control = thinking.into();
+        let ids = self.encode_prompt_control(msgs, tools, control)?;
+        let head = self.counted_head_render(msgs, tools, control)?;
         let head_ids = self.counted_encode(&head)?;
         let tip = Some(head_ids.len())
             .filter(|&len| len > 0 && len < ids.len() && ids.starts_with(&head_ids));
-        let root = self.root_boundary(msgs, tools, thinking, &ids, tip);
+        let root = self.root_boundary(msgs, tools, control, &ids, tip);
         Ok((ids, PromptBoundaries { tip, root }))
     }
 
@@ -765,12 +776,13 @@ impl TokenizerBundle {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
     ) -> Option<Vec<u32>> {
-        let full = self.template.render(msgs, tools, thinking).ok()?;
+        let control = thinking.into();
+        let full = self.template.render(msgs, tools, control).ok()?;
         let head = self
             .template
-            .render_without_generation_prompt(msgs, tools, thinking)
+            .render_without_generation_prompt(msgs, tools, control)
             .ok()?;
         self.request_suffix_ids(&full, &head)
     }
@@ -804,21 +816,21 @@ impl TokenizerBundle {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        control: ThinkingControl,
     ) -> Result<String, EngError> {
         self.bump_counts(0);
-        self.template.render(msgs, tools, thinking)
+        self.template.render(msgs, tools, control)
     }
 
     fn counted_head_render(
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        control: ThinkingControl,
     ) -> Result<String, EngError> {
         self.bump_counts(0);
         self.template
-            .render_without_generation_prompt(msgs, tools, thinking)
+            .render_without_generation_prompt(msgs, tools, control)
     }
 
     fn counted_encode(&self, text: &str) -> Result<Vec<u32>, EngError> {
@@ -856,9 +868,10 @@ impl TokenizerBundle {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
     ) -> Result<(Vec<u32>, PromptBoundaries, bool), EngError> {
-        let (ids, bounds, derived, _start) = self.derive_boundary(msgs, tools, thinking, None)?;
+        let (ids, bounds, derived, _start) =
+            self.derive_boundary(msgs, tools, thinking.into(), None)?;
         Ok((ids, bounds, derived))
     }
 
@@ -866,9 +879,9 @@ impl TokenizerBundle {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
     ) -> Result<(Vec<u32>, PromptBoundaries, bool, Start), EngError> {
-        self.derive_boundary(msgs, tools, thinking, None)
+        self.derive_boundary(msgs, tools, thinking.into(), None)
     }
 
     /// Incremental warm-turn encoding on a per-session cache: byte-exact
@@ -881,10 +894,10 @@ impl TokenizerBundle {
         cache: &mut WarmTurnCache,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
     ) -> Result<(Vec<u32>, PromptBoundaries), EngError> {
         let (ids, bounds, _start) =
-            self.encode_prompt_warm_with_start(cache, msgs, tools, thinking)?;
+            self.encode_prompt_warm_control(cache, msgs, tools, thinking.into())?;
         Ok((ids, bounds))
     }
 
@@ -893,8 +906,19 @@ impl TokenizerBundle {
         cache: &mut WarmTurnCache,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
     ) -> Result<(Vec<u32>, PromptBoundaries, Start), EngError> {
+        self.encode_prompt_warm_control(cache, msgs, tools, thinking.into())
+    }
+
+    fn encode_prompt_warm_control(
+        &self,
+        cache: &mut WarmTurnCache,
+        msgs: &[PromptMessage],
+        tools: &[ToolSpec],
+        thinking: ThinkingControl,
+    ) -> Result<(Vec<u32>, PromptBoundaries, Start), EngError> {
+        self.template.protocol.validate_thinking(thinking)?;
         // At most one tools serialization and one digest per request: the
         // key reuses the JSON string, the digest hashes it, and `warm_turn`
         // stores the already-computed digest instead of re-deriving it
@@ -944,7 +968,7 @@ impl TokenizerBundle {
             // test or diagnostic build.
             if resend_verify_enabled(cache.self_check, cfg!(test))
                 && self
-                    .encode_prompt(msgs, tools, thinking)
+                    .encode_prompt_control(msgs, tools, thinking)
                     .is_ok_and(|reference| reference != ids)
             {
                 panic!("resend shortcut diverged from the full encode");
@@ -1016,7 +1040,7 @@ impl TokenizerBundle {
         cache: &mut WarmTurnCache,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: ThinkingControl,
         resend_inputs: [u8; 32],
     ) -> Result<(), WarmRefusal> {
         let full = match self.counted_render(msgs, tools, thinking) {
@@ -1141,7 +1165,7 @@ impl TokenizerBundle {
         cache: &mut WarmTurnCache,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: ThinkingControl,
         key: WarmKey,
         digest: Option<[u8; 32]>,
     ) -> Result<(Vec<u32>, PromptBoundaries, Start), EngError> {
@@ -1238,11 +1262,11 @@ impl TokenizerBundle {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
         suffix_override: &[u32],
     ) -> Result<(Vec<u32>, PromptBoundaries, bool), EngError> {
         let (ids, bounds, derived, _start) =
-            self.derive_boundary(msgs, tools, thinking, Some(suffix_override))?;
+            self.derive_boundary(msgs, tools, thinking.into(), Some(suffix_override))?;
         Ok((ids, bounds, derived))
     }
 
@@ -1250,7 +1274,7 @@ impl TokenizerBundle {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: ThinkingControl,
         suffix_override: Option<&[u32]>,
     ) -> Result<(Vec<u32>, PromptBoundaries, bool, Start), EngError> {
         // The full prompt renders once; the ids, the suffix step and the
@@ -1348,7 +1372,7 @@ impl TokenizerBundle {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: ThinkingControl,
         ids: &[u32],
         tip: Option<usize>,
     ) -> Option<usize> {
@@ -1408,7 +1432,7 @@ fn first_message_end(msgs: &[PromptMessage]) -> Option<usize> {
 /// cache object never reuses the stored head.
 fn warm_key(
     msgs: &[PromptMessage],
-    thinking: Thinking,
+    thinking: ThinkingControl,
     identity: u64,
     tools_json: &str,
 ) -> WarmKey {
@@ -1419,11 +1443,7 @@ fn warm_key(
     WarmKey {
         system,
         tools: tools_json.to_string(),
-        thinking: match thinking {
-            Thinking::Default => 0,
-            Thinking::On => 1,
-            Thinking::Off => 2,
-        },
+        thinking: thinking.encode_pair(),
         identity,
     }
 }
@@ -1440,16 +1460,16 @@ pub(crate) fn resend_verify_enabled(self_check: bool, test_build: bool) -> bool 
 /// exact render inputs — the message list as serde JSON (absent and
 /// empty strings stay distinct; tool-call id, name, and arguments stay
 /// framed by JSON structure, never concatenated), the key's tool-list
-/// JSON, then the thinking discriminant byte. Two requests with the same
-/// digest render to byte-identical prompt text, so the stored ids are
-/// the answer. Streams into the hasher: no intermediate buffer.
-fn resend_digest(msgs: &[PromptMessage], tools_json: &str, thinking: Thinking) -> [u8; 32] {
+/// JSON, then the 2-byte `(mode, effort)` thinking discriminant pair. Two
+/// requests with the same digest render to byte-identical prompt text, so the
+/// stored ids are the answer. Streams into the hasher: no intermediate buffer.
+fn resend_digest(msgs: &[PromptMessage], tools_json: &str, thinking: ThinkingControl) -> [u8; 32] {
     let mut hasher = Sha256::new();
     // Writing to a hash sink is infallible; failure would be a bug in
     // the Serialize impls of these plain data types.
     serde_json::to_writer(&mut hasher, msgs).expect("messages serialize");
     hasher.update(tools_json.as_bytes());
-    hasher.update([thinking as u8]);
+    hasher.update(thinking.encode_pair());
     hasher.finalize().into()
 }
 

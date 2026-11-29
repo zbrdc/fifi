@@ -185,6 +185,25 @@ impl ThinkingControl {
         effort: None,
     };
 
+    pub const fn with_effort(effort: ReasoningEffort) -> Self {
+        let mode = match effort {
+            ReasoningEffort::None => ThinkingMode::Off,
+            ReasoningEffort::Minimal
+            | ReasoningEffort::Low
+            | ReasoningEffort::Medium
+            | ReasoningEffort::High
+            | ReasoningEffort::XHigh => ThinkingMode::On,
+        };
+        Self {
+            mode,
+            effort: Some(effort),
+        }
+    }
+
+    pub const fn is_default(self) -> bool {
+        matches!(self.mode, ThinkingMode::Default) && self.effort.is_none()
+    }
+
     pub const fn encode_pair(self) -> [u8; 2] {
         let mode = match self.mode {
             ThinkingMode::Default => 0,
@@ -224,43 +243,131 @@ pub enum ThinkingSchema {
     ModelControlled,
 }
 
+pub const STRICT_THINKING_ENV: &str = "ENGINESRV_STRICT_THINKING";
+
+pub fn strict_thinking_enabled() -> bool {
+    crate::env_switch::env_allows_default_on(STRICT_THINKING_ENV)
+}
+
 impl ThinkingSchema {
-    pub(crate) fn apply_to_context(
+    /// Validates `control` against this schema and inserts the family's template variables.
+    ///
+    /// When `strict` is true (default; `ENGINESRV_STRICT_THINKING=0` opts out during migration),
+    /// explicitly unsupported toggles or effort levels fail with `EngError::BadRequest` (HTTP 400),
+    /// matching [`ChatProtocol::capability`] 1-to-1.
+    pub fn apply_with_strictness(
         self,
+        kind: ProtocolKind,
         control: ThinkingControl,
+        strict: bool,
         context: &mut Map<String, Value>,
-    ) {
+    ) -> Result<(), EngError> {
+        let label = kind.name();
         match self {
-            Self::EnableThinking { .. }
-            | Self::EnableThinkingAndEffort { .. }
-            | Self::EnableThinkingAndMediumFlag { .. } => {
-                if !matches!(control.mode, ThinkingMode::Default) {
-                    context.insert(
-                        "enable_thinking".to_string(),
-                        json!(matches!(control.mode, ThinkingMode::On)),
-                    );
+            Self::ModelControlled => {
+                if !control.is_default() && strict {
+                    return Err(EngError::BadRequest(format!(
+                        "{label} uses model-controlled thinking and does not accept x-thinking, enable_thinking, or reasoning_effort overrides"
+                    )));
                 }
+                Ok(())
             }
-            Self::InklingEffort { default_off } => match (control.mode, control.effort) {
-                (ThinkingMode::Off, _) | (_, Some(ReasoningEffort::None)) => {
-                    context.insert("reasoning_effort".to_string(), json!("none"));
+            Self::EnableThinking { .. } => {
+                if let Some(effort) = control.effort
+                    && !matches!(effort, ReasoningEffort::None | ReasoningEffort::High)
+                    && strict
+                {
+                    return Err(EngError::BadRequest(format!(
+                        "{label} supports binary thinking (reasoning_effort none or high), not {}",
+                        effort.as_str()
+                    )));
+                }
+                if matches!(control.mode, ThinkingMode::Off)
+                    || control.effort == Some(ReasoningEffort::None)
+                {
                     context.insert("enable_thinking".to_string(), json!(false));
-                }
-                (_, Some(effort)) => {
-                    context.insert("reasoning_effort".to_string(), json!(effort.as_str()));
+                } else if matches!(control.mode, ThinkingMode::On) || control.effort.is_some() {
                     context.insert("enable_thinking".to_string(), json!(true));
                 }
-                (ThinkingMode::On, None) => {
-                    context.insert("reasoning_effort".to_string(), json!("high"));
-                    context.insert("enable_thinking".to_string(), json!(true));
+                Ok(())
+            }
+            Self::EnableThinkingAndEffort { .. } => {
+                if control.effort == Some(ReasoningEffort::Minimal) && strict {
+                    return Err(EngError::BadRequest(format!(
+                        "{label} supports reasoning_effort none, low, medium, high, or xhigh, not minimal"
+                    )));
                 }
-                (ThinkingMode::Default, None) => {
-                    if default_off {
-                        context.insert("reasoning_effort".to_string(), json!("none"));
+                if matches!(control.mode, ThinkingMode::Off)
+                    || control.effort == Some(ReasoningEffort::None)
+                {
+                    context.insert("enable_thinking".to_string(), json!(false));
+                } else if matches!(control.mode, ThinkingMode::On) || control.effort.is_some() {
+                    context.insert("enable_thinking".to_string(), json!(true));
+                    if let Some(effort) = control.effort {
+                        let mapped = match effort {
+                            ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
+                            ReasoningEffort::Medium => "medium",
+                            ReasoningEffort::High | ReasoningEffort::XHigh => "xhigh",
+                            ReasoningEffort::None => unreachable!(),
+                        };
+                        context.insert("reasoning_effort".to_string(), json!(mapped));
                     }
                 }
-            },
-            Self::ModelControlled => {}
+                Ok(())
+            }
+            Self::EnableThinkingAndMediumFlag { .. } => {
+                if let Some(effort) = control.effort
+                    && matches!(
+                        effort,
+                        ReasoningEffort::Minimal | ReasoningEffort::Low | ReasoningEffort::XHigh
+                    )
+                    && strict
+                {
+                    return Err(EngError::BadRequest(format!(
+                        "{label} supports reasoning_effort none, medium, or high, not {}",
+                        effort.as_str()
+                    )));
+                }
+                if matches!(control.mode, ThinkingMode::Off)
+                    || control.effort == Some(ReasoningEffort::None)
+                {
+                    context.insert("enable_thinking".to_string(), json!(false));
+                } else if matches!(control.mode, ThinkingMode::On) || control.effort.is_some() {
+                    context.insert("enable_thinking".to_string(), json!(true));
+                    if let Some(effort) = control.effort {
+                        let medium = matches!(
+                            effort,
+                            ReasoningEffort::Minimal
+                                | ReasoningEffort::Low
+                                | ReasoningEffort::Medium
+                        );
+                        context.insert("medium_effort".to_string(), json!(medium));
+                    }
+                }
+                Ok(())
+            }
+            Self::InklingEffort { default_off } => {
+                match (control.mode, control.effort) {
+                    (ThinkingMode::Off, _) | (_, Some(ReasoningEffort::None)) => {
+                        context.insert("reasoning_effort".to_string(), json!("none"));
+                        context.insert("enable_thinking".to_string(), json!(false));
+                    }
+                    (_, Some(effort)) => {
+                        context.insert("reasoning_effort".to_string(), json!(effort.as_str()));
+                        context.insert("enable_thinking".to_string(), json!(true));
+                    }
+                    (ThinkingMode::On, None) => {
+                        context.insert("reasoning_effort".to_string(), json!("high"));
+                        context.insert("enable_thinking".to_string(), json!(true));
+                    }
+                    (ThinkingMode::Default, None) => {
+                        if default_off {
+                            context.insert("reasoning_effort".to_string(), json!("none"));
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -651,6 +758,25 @@ impl ChatProtocol {
         }
     }
 
+    pub fn validate_thinking(self, control: ThinkingControl) -> Result<(), EngError> {
+        let mut scratch = Map::new();
+        self.thinking.apply_with_strictness(
+            self.kind,
+            control,
+            strict_thinking_enabled(),
+            &mut scratch,
+        )
+    }
+
+    pub(crate) fn apply_thinking(
+        self,
+        control: ThinkingControl,
+        context: &mut Map<String, Value>,
+    ) -> Result<(), EngError> {
+        self.thinking
+            .apply_with_strictness(self.kind, control, strict_thinking_enabled(), context)
+    }
+
     /// Verifies at load time that `tokenizer` and `template` satisfy this protocol's contract.
     pub(crate) fn validate_loaded(
         self,
@@ -688,8 +814,33 @@ impl ChatProtocol {
             tool_call_id: None,
             tool_calls: Vec::new(),
         }];
+        if self.kind == ProtocolKind::Flint {
+            let on = template
+                .render_load_probe(&probe, Some(true))
+                .map_err(|error| {
+                    EngError::Checkpoint(format!(
+                        "flint protocol chat template failed load probe: {}",
+                        error.describe()
+                    ))
+                })?;
+            let off = template
+                .render_load_probe(&probe, Some(false))
+                .map_err(|error| {
+                    EngError::Checkpoint(format!(
+                        "flint protocol chat template failed load probe: {}",
+                        error.describe()
+                    ))
+                })?;
+            if on != off || !on.ends_with("<|assistant|>") {
+                return Err(EngError::Checkpoint(
+                    "flint protocol chat template must be model-controlled and end with <|assistant|>"
+                        .to_string(),
+                ));
+            }
+            return Ok(());
+        }
         let on = template
-            .render(&probe, &[], Thinking::On)
+            .render(&probe, &[], ThinkingControl::ON)
             .map_err(|error| {
                 EngError::Checkpoint(format!(
                     "{label} protocol chat template failed thinking-on load probe: {}",
@@ -697,7 +848,7 @@ impl ChatProtocol {
                 ))
             })?;
         let off = template
-            .render(&probe, &[], Thinking::Off)
+            .render(&probe, &[], ThinkingControl::OFF)
             .map_err(|error| {
                 EngError::Checkpoint(format!(
                     "{label} protocol chat template failed thinking-off load probe: {}",
@@ -705,7 +856,7 @@ impl ChatProtocol {
                 ))
             })?;
         match self.kind {
-            ProtocolKind::Generic => {}
+            ProtocolKind::Generic | ProtocolKind::Flint => {}
             ProtocolKind::Qwen
             | ProtocolKind::QwenFlashNext
             | ProtocolKind::Nemotron35
@@ -714,14 +865,6 @@ impl ChatProtocol {
                     return Err(EngError::Checkpoint(format!(
                         "{label} protocol chat template does not honor enable_thinking with an open <think>\\n generation suffix"
                     )));
-                }
-            }
-            ProtocolKind::Flint => {
-                if on != off || !on.ends_with("<|assistant|>") {
-                    return Err(EngError::Checkpoint(
-                        "flint protocol chat template must be model-controlled and end with <|assistant|>"
-                            .to_string(),
-                    ));
                 }
             }
             ProtocolKind::Gemma4 => {

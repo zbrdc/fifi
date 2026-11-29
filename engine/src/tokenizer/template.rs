@@ -1,5 +1,5 @@
 use super::{
-    PromptMessage, Thinking, ToolSpec,
+    PromptMessage, ToolSpec,
     protocol::{ChatProtocol, ProtocolKind, ThinkingControl},
     pyjson, pystr,
 };
@@ -155,9 +155,9 @@ impl ChatTemplate {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
     ) -> Result<String, EngError> {
-        self.render_with(msgs, tools, thinking, true)
+        self.render_with(msgs, tools, thinking.into(), true)
     }
 
     /// For a template that appends its generation prompt, this is the text up
@@ -166,9 +166,9 @@ impl ChatTemplate {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
     ) -> Result<String, EngError> {
-        self.render_with(msgs, tools, thinking, false)
+        self.render_with(msgs, tools, thinking.into(), false)
     }
 
     /// Renders without a generation prompt, with each tool call also given in the OpenAI shape
@@ -178,33 +178,53 @@ impl ChatTemplate {
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        thinking: impl Into<ThinkingControl>,
     ) -> Result<String, EngError> {
-        self.render_inner(msgs, tools, thinking, false, true)
+        self.render_inner(msgs, tools, thinking.into(), false, true)
+    }
+
+    /// Load-time behavioral probe helper used by [`ChatProtocol::validate_loaded`] to verify
+    /// whether a model-controlled template ignores `enable_thinking`.
+    pub(super) fn render_load_probe(
+        &self,
+        msgs: &[PromptMessage],
+        force_enable_thinking: Option<bool>,
+    ) -> Result<String, EngError> {
+        let mut context = serde_json::Map::new();
+        context.insert("messages".to_string(), message_context(msgs, false)?);
+        context.insert("tools".to_string(), serde_json::json!([]));
+        context.insert("add_generation_prompt".to_string(), serde_json::json!(true));
+        if let Some(flag) = force_enable_thinking {
+            context.insert("enable_thinking".to_string(), serde_json::json!(flag));
+        }
+        let template = self.env.get_template("chat").map_err(render_defect)?;
+        template
+            .render(Value::from_serialize(serde_json::Value::Object(context)))
+            .map_err(render_error)
     }
 
     fn render_with(
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        control: ThinkingControl,
         generation_prompt: bool,
     ) -> Result<String, EngError> {
-        self.render_inner(msgs, tools, thinking, generation_prompt, false)
+        self.render_inner(msgs, tools, control, generation_prompt, false)
     }
 
     fn render_inner(
         &self,
         msgs: &[PromptMessage],
         tools: &[ToolSpec],
-        thinking: Thinking,
+        control: ThinkingControl,
         generation_prompt: bool,
         openai_calls: bool,
     ) -> Result<String, EngError> {
         if msgs.is_empty() {
             return Err(EngError::BadRequest("message list is empty".to_string()));
         }
-        let context = build_context(msgs, tools, thinking, generation_prompt, openai_calls, self)?;
+        let context = build_context(msgs, tools, control, generation_prompt, openai_calls, self)?;
         let template = self.env.get_template("chat").map_err(render_defect)?;
         template.render(context).map_err(render_error)
     }
@@ -364,7 +384,7 @@ fn unknown_name(method: &str) -> Error {
 fn build_context(
     msgs: &[PromptMessage],
     tools: &[ToolSpec],
-    thinking: Thinking,
+    control: ThinkingControl,
     generation_prompt: bool,
     openai_calls: bool,
     template: &ChatTemplate,
@@ -477,10 +497,7 @@ fn build_context(
         "add_generation_prompt".to_string(),
         serde_json::json!(generation_prompt),
     );
-    template
-        .protocol
-        .thinking
-        .apply_to_context(ThinkingControl::from(thinking), &mut context);
+    template.protocol.apply_thinking(control, &mut context)?;
     Ok(Value::from_serialize(serde_json::Value::Object(context)))
 }
 
