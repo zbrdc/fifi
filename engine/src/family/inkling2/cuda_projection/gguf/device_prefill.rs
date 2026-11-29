@@ -14,7 +14,7 @@ use crate::{
     expert_tier::{ExpertId, ExpertPayloadSource},
     family::inkling2::cpu_forward::ROUTE_NORMALIZATION_FLOOR,
     kernels::cuda::{
-        CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
+        CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
         prefill::{
             gemm_q::{
                 GemmQBuildIdsCall, GemmQIds, GemmQIdsOut, GemmQIdsShape, GemmQMmidCall,
@@ -367,6 +367,7 @@ pub(in crate::family::inkling2) enum ExpertPrefillRows<'a> {
 
 /// Prompt rows that route on the device: `activations` holds the normalized rows, `router`
 /// names the layer's F32 router, and `bias` and `scale` are its expert bias and route scale.
+/// When `wait_event` is set, the expert stream waits on it once before reading `activations`.
 pub(in crate::family::inkling2) struct DeviceRoute<'a> {
     pub(in crate::family::inkling2) router: &'a str,
     pub(in crate::family::inkling2) bias: &'a [f32],
@@ -374,6 +375,7 @@ pub(in crate::family::inkling2) struct DeviceRoute<'a> {
     pub(in crate::family::inkling2) rank: usize,
     pub(in crate::family::inkling2) hidden: usize,
     pub(in crate::family::inkling2) activations: DeviceRange<'a>,
+    pub(in crate::family::inkling2) wait_event: Option<&'a DeviceEvent>,
     pub(in crate::family::inkling2) record_routes: bool,
 }
 
@@ -757,6 +759,9 @@ impl GgufCuda {
         };
         let mut counts = [DenseGemvGroupCounts::default(); 2];
         let mut grouped_slots = [0; 2];
+        if let Some(event) = route.wait_event {
+            scratch.stream.wait(event)?;
+        }
         for first in (0..rows).step_by(window) {
             let count = (rows - first).min(window);
             let input = activations.slice(first * stride, count * stride)?;

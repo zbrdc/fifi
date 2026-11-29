@@ -14,7 +14,7 @@ use crate::family::inkling2::{
     switches::Switch,
 };
 use crate::kernels::cuda::{
-    CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
+    CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
     prefill::gemm_q::M_MAX,
     resident::depth_attention::{MAX_BLOCKS, MAX_STATES},
 };
@@ -40,6 +40,7 @@ pub(super) struct DevicePrompt {
     spare_prelude: Option<PromptStreams>,
     spare_bank: Option<PromptStreams>,
     stream: DeviceStream,
+    ready: DeviceEvent,
     /// Each row's three attention inputs, packed.
     inputs: DeviceBuffer,
     /// Each row's MLP input.
@@ -47,6 +48,17 @@ pub(super) struct DevicePrompt {
     constants: DeviceBuffer,
     /// The controller pairs of banked visits, allocated by the first.
     controls: Option<Controls>,
+}
+
+impl Drop for DevicePrompt {
+    fn drop(&mut self) {
+        let _ = self.stream.synchronize();
+        if let Some(controls) = self.controls.as_mut()
+            && controls.health_pinned.pending_stream().is_some()
+        {
+            let _ = controls.health_pinned.wait(&controls.health_done);
+        }
+    }
 }
 
 /// The message bank on the device: `MessageBank` of every row.
@@ -60,6 +72,38 @@ struct Bank {
 struct Controls {
     pairs: DeviceBuffer,
     health: DeviceBuffer,
+    health_pinned: PinnedBuf,
+    health_done: DeviceEvent,
+}
+
+/// Drains borrowed CUDA streams on early error return before local buffers (such as
+/// `PrefillConv`) are dropped. Disarmed on normal completion for zero happy-path overhead.
+struct DrainGuard<'a, const N: usize> {
+    streams: [Option<&'a DeviceStream>; N],
+    armed: bool,
+}
+
+impl<'a, const N: usize> DrainGuard<'a, N> {
+    fn new(streams: [Option<&'a DeviceStream>; N]) -> Self {
+        Self {
+            streams,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<const N: usize> Drop for DrainGuard<'_, N> {
+    fn drop(&mut self) {
+        if self.armed {
+            for stream in self.streams.into_iter().flatten() {
+                let _ = stream.synchronize();
+            }
+        }
+    }
 }
 
 impl DevicePrompt {
@@ -119,6 +163,7 @@ impl DevicePrompt {
         }
         let opened = (|| {
             let stream = context.stream()?;
+            let ready = context.event()?;
             Ok::<_, EngError>(Self {
                 streams: PromptStreams::upload(context, &stream, &streams, capacity)?,
                 prelude: None,
@@ -130,6 +175,7 @@ impl DevicePrompt {
                 constants: context.allocate(need_constants)?,
                 controls: None,
                 stream,
+                ready,
             })
         })();
         match opened {
@@ -178,6 +224,13 @@ impl DevicePrompt {
                     .map(|prelude| self.prelude = Some(prelude))
             }
         } else {
+            // Sticky health on the outgoing bank must be checked before pass > 1 overwrites or
+            // drops it when per-visit checks are deferred.
+            if Switch::PrefillEventSync.on()
+                && let Some(bank) = &self.bank
+            {
+                bank.streams.check(&self.stream)?;
+            }
             let Some(prelude) = &self.prelude else {
                 return Ok(false);
             };
@@ -233,14 +286,19 @@ impl DevicePrompt {
         self.bank.is_some()
     }
 
-    /// The coda reads neither the prelude nor the bank.
-    pub(super) fn end_passes(&mut self) {
+    /// The coda reads neither the prelude nor the bank. When per-visit health checks are
+    /// deferred, validates the streams, prelude and bank before parking or dropping them.
+    pub(super) fn end_passes(&mut self) -> Result<(), EngError> {
+        if Switch::PrefillEventSync.on() {
+            self.check()?;
+        }
         if Switch::PrefillWorkspacePool.on() {
             self.park_passes();
         } else {
             self.prelude = None;
             self.bank = None;
         }
+        Ok(())
     }
 
     /// Fails when a launch on the device streams, prelude or bank saw a value that was not
@@ -288,10 +346,6 @@ impl DevicePrompt {
             });
         }
         Ok(())
-    }
-
-    fn constant(&self, index: usize, width: usize) -> Result<DeviceRange<'_>, EngError> {
-        constant(&self.constants, index, width)
     }
 }
 
@@ -399,7 +453,15 @@ impl CpuForward {
         self.upload_visit_constants(prompt, visit, layer, false)?;
         let bias = self.weights.vec(&format!("{prefix}.gate.bias"), experts)?;
         let eps = self.math.rms_norm_eps;
+        let event_sync = Switch::PrefillEventSync.on();
         // From here the visit advances state; a failure is an error, not a decline.
+        // Declared after `conv` and `mlp_conv` so an early error drains in-flight streams
+        // before local device buffers drop.
+        let mut guard = DrainGuard::new([
+            Some(&prompt.stream),
+            Some(attention.stream()),
+            Some(projector.stream()),
+        ]);
         let local = visit.attention == Attention::Local;
         let row_words = 3 * width;
         for role in 0..3 {
@@ -410,9 +472,9 @@ impl CpuForward {
                 &prompt.stream,
                 MixTarget {
                     query: (visit.weight_layer > 0)
-                        .then(|| prompt.constant(source, width))
+                        .then(|| constant(&prompt.constants, source, width))
                         .transpose()?,
-                    norm: Some((prompt.constant(3 + source, width)?, eps)),
+                    norm: Some((constant(&prompt.constants, 3 + source, width)?, eps)),
                     first_block: 0,
                     out: prompt
                         .inputs
@@ -421,7 +483,12 @@ impl CpuForward {
                 },
             )?;
         }
-        prompt.stream.synchronize()?;
+        if event_sync {
+            prompt.stream.record(&prompt.ready)?;
+            projector.wait_event(&prompt.ready)?;
+        } else {
+            prompt.stream.synchronize()?;
+        }
         let mut first = 0;
         while first < rows {
             // The attention splits each projected run into its own tiles.
@@ -433,7 +500,15 @@ impl CpuForward {
             let x = prompt
                 .inputs
                 .range(first * row_words * WORD, count * row_words * WORD)?;
-            let (host, side) = projector.tile_device(x, (count, widths), keep)?;
+            let (host, side, ready) = if event_sync {
+                projector.tile_device_event(x, (count, widths), keep)?
+            } else {
+                let (host, side) = projector.tile_device(x, (count, widths), keep)?;
+                (host, side, None)
+            };
+            if let Some(ev) = ready {
+                bridge.wait_event(ev)?;
+            }
             if !bridge
                 .consume(self, state, host, side, Some((&mut conv, false)))?
                 .is_empty()
@@ -453,16 +528,13 @@ impl CpuForward {
             context,
             &prompt.stream,
             MixTarget {
-                query: Some(prompt.constant(6, width)?),
-                norm: Some((prompt.constant(7, width)?, eps)),
+                query: Some(constant(&prompt.constants, 6, width)?),
+                norm: Some((constant(&prompt.constants, 7, width)?, eps)),
                 first_block: 0,
                 out: activations,
                 stride: width,
             },
         )?;
-        // The attention plane is free once the residual has read it.
-        prompt.stream.synchronize()?;
-        bridge.publish_conv_tail(state, conv)?;
         let route = Route {
             physical: physical as u32,
             weights,
@@ -471,19 +543,41 @@ impl CpuForward {
             experts: &expert_names,
             caps,
         };
-        route.dispatch(
-            self,
-            rows,
-            activations,
-            Some(mlp_conv.expert_destination()?),
-        )?;
-        attention.finish_prefill_expert_conv(context, &mut mlp_conv)?;
-        prompt
-            .streams
-            .add(context, &prompt.stream, mlp_conv.convolved_plane()?)?;
-        prompt.stream.synchronize()?;
-        prompt.streams.check(&prompt.stream)?;
-        self.publish_prompt_mlp_tail(state, mlp_conv)?;
+        if event_sync {
+            prompt.stream.record(&prompt.ready)?;
+            route.dispatch_after(
+                self,
+                rows,
+                activations,
+                Some(mlp_conv.expert_destination()?),
+                Some(&prompt.ready),
+            )?;
+            let conv_done = attention.enqueue_prefill_expert_conv(context, &mut mlp_conv)?;
+            prompt.stream.wait(conv_done)?;
+            prompt
+                .streams
+                .add(context, &prompt.stream, mlp_conv.convolved_plane()?)?;
+            prompt.stream.record(&prompt.ready)?;
+            self.publish_visit_conv_tails_checked(state, conv, mlp_conv, &prompt.ready)?;
+        } else {
+            // The attention plane is free once the residual has read it.
+            prompt.stream.synchronize()?;
+            bridge.publish_conv_tail(state, conv)?;
+            route.dispatch(
+                self,
+                rows,
+                activations,
+                Some(mlp_conv.expert_destination()?),
+            )?;
+            attention.finish_prefill_expert_conv(context, &mut mlp_conv)?;
+            prompt
+                .streams
+                .add(context, &prompt.stream, mlp_conv.convolved_plane()?)?;
+            prompt.stream.synchronize()?;
+            prompt.streams.check(&prompt.stream)?;
+            self.publish_prompt_mlp_tail(state, mlp_conv)?;
+        }
+        guard.disarm();
         static USED: std::sync::Once = std::sync::Once::new();
         USED.call_once(|| eprintln!("Inkling CUDA kept prompt depth streams on the device"));
         Ok(true)
@@ -540,7 +634,8 @@ impl CpuForward {
         }
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
         // Queued behind the previous visit's reads on the prompt stream; the controllers on
-        // their own stream read the constants only after the prompt stream's next synchronize.
+        // their own stream read the constants only after the prompt stream's next synchronize
+        // or `prompt.ready` event wait.
         prompt.constants.write_at_enqueue(&prompt.stream, 0, &bytes)
     }
 }

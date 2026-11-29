@@ -7,7 +7,7 @@ use super::{
 use crate::{
     EngError,
     family::inkling2::cuda_projection::q8_row_reuse,
-    kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream},
+    kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream},
 };
 
 fn finish_borrowed<T>(
@@ -25,11 +25,13 @@ fn finish_borrowed<T>(
     }
 }
 
-/// Runs `project` and reads its host outputs back; without host outputs, fences the stream.
+/// Runs `project` and reads its host outputs back; without host outputs, records `ready_event`
+/// when provided or fences the stream on the host.
 fn project_and_read(
     stream: &DeviceStream,
     project: impl FnOnce() -> Result<(), EngError>,
     output: Option<DeviceRange<'_>>,
+    ready_event: Option<&DeviceEvent>,
 ) -> Result<Vec<f32>, EngError> {
     let mut bytes = vec![[0; 4]; output.map_or(0, |o| o.bytes()) / 4];
     finish_borrowed(stream, || {
@@ -39,7 +41,10 @@ fn project_and_read(
                 .buffer()
                 .read_at(stream, o.offset(), bytes.as_flattened_mut()),
             // Attention reads the sidecar on its own stream.
-            None => stream.synchronize(),
+            None => match ready_event {
+                Some(event) => stream.record(event),
+                None => stream.synchronize(),
+            },
         }
     })?;
     let values: Vec<_> = bytes.into_iter().map(f32::from_ne_bytes).collect();
@@ -82,6 +87,17 @@ impl PrefillProjection<'_> {
         )
     }
 
+    pub(in crate::family::inkling2) fn wait_event(
+        &self,
+        event: &DeviceEvent,
+    ) -> Result<(), EngError> {
+        self.step.wait_event(event)
+    }
+
+    pub(in crate::family::inkling2) fn stream(&self) -> &DeviceStream {
+        self.step.stream()
+    }
+
     #[allow(clippy::type_complexity)]
     pub(in crate::family::inkling2) fn tile(
         &self,
@@ -91,7 +107,9 @@ impl PrefillProjection<'_> {
         let first = inputs
             .first()
             .ok_or_else(|| bad("empty Inkling prefill projection tile"))?;
-        self.tile_from(Source::Host(inputs), first.map(<[f32]>::len), keep)
+        let (host, side, _) =
+            self.tile_from(Source::Host(inputs), first.map(<[f32]>::len), keep, false)?;
+        Ok((host, side))
     }
 
     /// [`Self::tile`] of `rows` rows whose three inputs the device already holds, packed per row
@@ -103,7 +121,20 @@ impl PrefillProjection<'_> {
         (rows, widths): (usize, [usize; 3]),
         keep: &[usize],
     ) -> Result<(Vec<[Vec<f32>; 8]>, DeviceRange<'_>), EngError> {
-        self.tile_from(Source::Device(x, rows), widths, keep)
+        let (host, side, _) = self.tile_from(Source::Device(x, rows), widths, keep, false)?;
+        Ok((host, side))
+    }
+
+    /// [`Self::tile_device`] with GPU-side event handoff: when no host outputs are read back,
+    /// returns `Some(&DeviceEvent)` recorded on the projection stream instead of host-fencing.
+    #[allow(clippy::type_complexity)]
+    pub(in crate::family::inkling2) fn tile_device_event(
+        &self,
+        x: DeviceRange<'_>,
+        (rows, widths): (usize, [usize; 3]),
+        keep: &[usize],
+    ) -> Result<(Vec<[Vec<f32>; 8]>, DeviceRange<'_>, Option<&DeviceEvent>), EngError> {
+        self.tile_from(Source::Device(x, rows), widths, keep, true)
     }
 
     #[allow(clippy::type_complexity)]
@@ -112,20 +143,22 @@ impl PrefillProjection<'_> {
         source: Source<'_>,
         widths: [usize; 3],
         keep: &[usize],
-    ) -> Result<(Vec<[Vec<f32>; 8]>, DeviceRange<'_>), EngError> {
+        event_sync: bool,
+    ) -> Result<(Vec<[Vec<f32>; 8]>, DeviceRange<'_>, Option<&DeviceEvent>), EngError> {
         let layout = Layout::with_widths(widths, self.weights, keep);
         let rows = source.rows();
-        let (values, side) = self.step.project_group_tile(
+        let (values, side, ready) = self.step.project_group_tile(
             self.context,
             source,
             self.weights,
             &layout,
             self.scratch,
-            true,
+            (true, event_sync),
         )?;
         Ok((
             layout.host_rows(&values, rows).collect(),
             side.ok_or_else(|| bad("missing Inkling attention sidecar"))?,
+            ready,
         ))
     }
 }
@@ -211,13 +244,13 @@ impl DenseStep {
         }
         let mut rows = Vec::with_capacity(inputs.len());
         for chunk in inputs.chunks(tile) {
-            let (values, _) = self.project_group_tile(
+            let (values, _, _) = self.project_group_tile(
                 context,
                 Source::Host(chunk),
                 weights,
                 &layout,
                 None,
-                allow_q8_row_reuse,
+                (allow_q8_row_reuse, false),
             )?;
             rows.extend(layout.host_rows(&values, chunk.len()));
         }
@@ -264,6 +297,7 @@ impl DenseStep {
             .min(DenseGemvShape::MAX_ACTIVATION_ROWS))
     }
 
+    #[allow(clippy::type_complexity)]
     fn project_group_tile<'a, const N: usize>(
         &'a self,
         context: &CudaContext,
@@ -271,8 +305,8 @@ impl DenseStep {
         weights: [Option<ResidentProjection<'_>>; N],
         layout: &Layout<N>,
         scratch: Option<&'a DeviceBuffer>,
-        allow_q8_row_reuse: bool,
-    ) -> Result<(Vec<f32>, Option<DeviceRange<'a>>), EngError> {
+        (allow_q8_row_reuse, event_sync): (bool, bool),
+    ) -> Result<(Vec<f32>, Option<DeviceRange<'a>>, Option<&'a DeviceEvent>), EngError> {
         let m = source.rows();
         let ld_x: usize = layout.input.iter().sum();
         let shape_differs = match source {
@@ -355,8 +389,12 @@ impl DenseStep {
             });
             self.project_prompt_group(context, &calls, stage)
         };
+        let async_ready = event_sync && output.is_none() && matches!(source, Source::Device(..));
+        let ready_event = async_ready.then_some(&self.sidecar_ready);
         let values = match (source, scratch, input) {
-            (Source::Device(..), _, _) => project_and_read(&self.stream, project, output)?,
+            (Source::Device(..), _, _) => {
+                project_and_read(&self.stream, project, output, ready_event)?
+            }
             (Source::Host(inputs), Some(buffer), Some(input)) => {
                 let mut encoded = Vec::with_capacity(input.bytes());
                 for row in inputs.iter().flatten() {
@@ -366,7 +404,7 @@ impl DenseStep {
                     encoded.extend(row.iter().flat_map(|v| v.to_ne_bytes()));
                 }
                 buffer.write_at(&self.stream, input.offset(), &encoded)?;
-                project_and_read(&self.stream, project, output)?
+                project_and_read(&self.stream, project, output, None)?
             }
             (Source::Host(inputs), None, Some(input)) => {
                 let input_rows: Vec<_> = inputs.iter().flatten().copied().collect();
@@ -374,8 +412,9 @@ impl DenseStep {
             }
             (Source::Host(_), _, None) => return Err(bad("missing CUDA projection input")),
         };
-        // run_rows fenced the producer stream; attention may consume this range on its own stream.
-        Ok((values, side))
+        // Either the stream was fenced on the host (`ready_event` is None) or `sidecar_ready`
+        // was recorded behind the projection so attention can wait on it on its own stream.
+        Ok((values, side, ready_event))
     }
 }
 
@@ -502,14 +541,14 @@ mod tests {
                 .unwrap(),
             7
         );
-        let (values, side) = step
+        let (values, side, _) = step
             .project_group_tile(
                 &context,
                 Source::Host(&input),
                 weights,
                 &layout,
                 Some(&scratch),
-                true,
+                (true, false),
             )
             .unwrap();
         assert!(side.is_none());

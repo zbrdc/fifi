@@ -7,8 +7,8 @@ use std::{cell::RefCell, mem::size_of};
 use crate::{
     EngError,
     kernels::cuda::{
-        ArenaTensor, CudaContext, DeviceArena, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
-        plan_arena,
+        ArenaTensor, CudaContext, DeviceArena, DeviceBuffer, DeviceEvent, DeviceRange,
+        DeviceStream, PinnedBuf, plan_arena,
         resident::{
             dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape, dense_gemv_bytes},
             matvec_q::{MatvecCall, QuantType, ROWS_MULTIPLE},
@@ -107,6 +107,7 @@ pub(super) struct ProjectionBatch<'a> {
 
 pub(super) struct DenseStep {
     stream: DeviceStream,
+    sidecar_ready: DeviceEvent,
     arena: DeviceArena,
     transfer: RefCell<PinnedBuf>,
     q8_activations: bool,
@@ -191,6 +192,7 @@ impl DenseStep {
     pub(super) fn new(context: &CudaContext, plan: &DensePlan) -> Result<Self, EngError> {
         Ok(Self {
             stream: context.stream()?,
+            sidecar_ready: context.event()?,
             arena: context.arena(&plan.tensors)?,
             q8_activations: false,
             tensor_core: RefCell::default(),
@@ -202,6 +204,34 @@ impl DenseStep {
                 )?,
             ),
         })
+    }
+
+    pub(in crate::family::inkling2::cuda_projection) fn wait_event(
+        &self,
+        event: &DeviceEvent,
+    ) -> Result<(), EngError> {
+        self.stream.wait(event)
+    }
+
+    pub(in crate::family::inkling2::cuda_projection) fn stream(&self) -> &DeviceStream {
+        &self.stream
+    }
+
+    /// Waits for `sidecar_ready` and verifies the deferred health words written into `transfer`
+    /// by an async device-controlled attention tile.
+    pub(in crate::family::inkling2::cuda_projection) fn finish_device_health(
+        &self,
+        words: usize,
+    ) -> Result<(), EngError> {
+        let mut transfer = self.transfer.borrow_mut();
+        transfer.wait(&self.sidecar_ready)?;
+        let _ = read_projection_rows(&transfer, float_bytes(words)?)?;
+        Ok(())
+    }
+
+    /// Drains this step's stream and clears any pending pinned transfer after an error.
+    pub(in crate::family::inkling2::cuda_projection) fn drain_transfer(&self) -> Result<(), EngError> {
+        self.transfer.borrow_mut().synchronize(&self.stream)
     }
 
     pub(super) fn with_q8_activations(mut self, enabled: bool) -> Self {

@@ -170,7 +170,7 @@ impl DeviceRun {
             return Ok(false);
         };
         let Some(pass) = pass else {
-            prompt.end_passes();
+            prompt.end_passes()?;
             return Ok(true);
         };
         if (pass == 0 || banked)

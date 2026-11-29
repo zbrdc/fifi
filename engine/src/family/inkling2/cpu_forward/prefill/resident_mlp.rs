@@ -16,6 +16,7 @@ use crate::{
         },
         phase_profile::Work,
     },
+    kernels::cuda::DeviceEvent,
 };
 
 pub(super) fn enabled() -> bool {
@@ -212,12 +213,15 @@ impl Visit<'_> {
     }
 
     /// [`Self::execute`] of `rows` rows whose [input, message] pairs and gamma row `fill`
-    /// writes on the device into the ranges it is given, finished before it returns. The
-    /// expert output goes to `destination`.
+    /// writes on the device into the ranges it is given. When `wait_event` is `Some(event)`,
+    /// `fill` records `event` behind the producer writes instead of host-synchronizing, and this
+    /// method chains the controller and expert streams via GPU events and verifies the controller
+    /// health receipt before returning. The expert output goes to `destination`.
     pub(super) fn execute_device(
         self,
         forward: &CpuForward,
         rows: usize,
+        wait_event: Option<&DeviceEvent>,
         fill: impl FnOnce([DeviceRange<'_>; 2]) -> Result<(), EngError>,
         destination: DeviceRange<'_>,
     ) -> Result<(), EngError> {
@@ -234,6 +238,37 @@ impl Visit<'_> {
         } = self;
         let control = forward.phase_span(Work::Controller);
         fill(scratch.inputs(rows)?)?;
+        if let Some(input_ready) = wait_event {
+            scratch.wait_event(input_ready)?;
+            let dispatched = {
+                let (activations, ready) = {
+                    let _span = forward.phase_span(Work::MlpControlProject);
+                    controller.run_written_async(
+                        scratch,
+                        rows,
+                        (MIX_EPS, forward.math.rms_norm_eps),
+                    )?
+                };
+                drop(control);
+                let route = Route {
+                    physical,
+                    weights,
+                    router: &router,
+                    bias: &bias,
+                    experts: &experts,
+                    caps,
+                };
+                route.dispatch_after(forward, rows, activations, Some(destination), Some(ready))
+            };
+            match dispatched {
+                Ok(_) => scratch.verify_health(rows)?,
+                Err(err) => {
+                    let _ = scratch.synchronize();
+                    return Err(err);
+                }
+            }
+            return Ok(());
+        }
         let activations = {
             let _span = forward.phase_span(Work::MlpControlProject);
             controller.run_written(scratch, rows, (MIX_EPS, forward.math.rms_norm_eps))?
@@ -272,6 +307,19 @@ impl Route<'_> {
         activations: DeviceRange<'_>,
         destination: Option<DeviceRange<'_>>,
     ) -> Result<Vec<Vec<f32>>, EngError> {
+        self.dispatch_after(forward, rows, activations, destination, None)
+    }
+
+    /// [`Self::dispatch`] ordered behind `wait_event` on the device expert stream (or host-fenced
+    /// before falling back to host routing).
+    pub(super) fn dispatch_after(
+        &self,
+        forward: &CpuForward,
+        rows: usize,
+        activations: DeviceRange<'_>,
+        destination: Option<DeviceRange<'_>>,
+        wait_event: Option<&DeviceEvent>,
+    ) -> Result<Vec<Vec<f32>>, EngError> {
         let rank = forward.spec.num_experts_per_tok as usize;
         let record_routes = self.weights.observes_experts()
             || std::env::var("FIFI_INKLING_DEBUG_PREFILL_ROUTES").as_deref() == Ok("1");
@@ -288,6 +336,7 @@ impl Route<'_> {
                         rank,
                         hidden: forward.hidden(),
                         activations,
+                        wait_event,
                         record_routes,
                     },
                     destination,
@@ -305,7 +354,12 @@ impl Route<'_> {
                 }
                 routed.outputs
             }
-            None => self.dispatch_host_routes(forward, rows, activations, destination)?,
+            None => {
+                if let Some(event) = wait_event {
+                    event.synchronize()?;
+                }
+                self.dispatch_host_routes(forward, rows, activations, destination)?
+            }
         };
         if outputs.len() != if destination.is_some() { 0 } else { rows } {
             return Err(bad("incorrect Inkling resident MLP output rows"));

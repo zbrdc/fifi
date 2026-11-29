@@ -9,7 +9,8 @@ use crate::{
     EngError,
     family::inkling2::cuda_projection::DEVICE_HEADROOM,
     kernels::cuda::{
-        CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf, resident::router::MAX_ROWS,
+        CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
+        resident::router::MAX_ROWS,
     },
 };
 
@@ -70,6 +71,14 @@ pub(in crate::family::inkling2) struct ResidentController {
     output: DeviceBuffer,
     transfer: PinnedBuf,
     stream: DeviceStream,
+    compute_done: DeviceEvent,
+    health_done: DeviceEvent,
+}
+
+impl Drop for ResidentController {
+    fn drop(&mut self) {
+        let _ = self.transfer.synchronize(&self.stream);
+    }
 }
 
 impl ResidentController {
@@ -99,6 +108,8 @@ impl ResidentController {
             Ok(Self {
                 plan,
                 stream: ctx.stream()?,
+                compute_done: ctx.event()?,
+                health_done: ctx.event()?,
                 input: ctx.allocate(input)?,
                 scratch: ctx.allocate(scratch)?,
                 output: ctx.allocate(output)?,
@@ -178,6 +189,19 @@ impl ResidentController {
         ])
     }
 
+    /// Orders subsequent launches on this controller's stream behind `event`.
+    pub(in crate::family::inkling2) fn wait_event(
+        &self,
+        event: &DeviceEvent,
+    ) -> Result<(), EngError> {
+        self.stream.wait(event)
+    }
+
+    /// Drains this controller's stream and clears any pending pinned health transfer.
+    pub(in crate::family::inkling2) fn synchronize(&mut self) -> Result<(), EngError> {
+        self.transfer.synchronize(&self.stream)
+    }
+
     /// [`Self::run`] of the `rows` pairs a device producer wrote into [`Self::inputs`]; the
     /// producer's stream must have finished them.
     pub(in crate::family::inkling2::cuda_projection) fn run_written(
@@ -189,6 +213,48 @@ impl ResidentController {
     ) -> Result<DeviceRange<'_>, EngError> {
         self.check(weights, rows, eps)?;
         self.finish(ctx, weights, rows, eps, Ok(()))
+    }
+
+    /// Asynchronous twin of [`Self::run_written`]: enqueues all controller tiles, records
+    /// `compute_done` behind the normalized activations, queues the pinned health receipt copy,
+    /// and records `health_done` without blocking the host. The caller must order any downstream
+    /// stream behind the returned event and call [`Self::verify_health`] (or [`Self::synchronize`]
+    /// on error) before consuming dependent results or reusing this workspace.
+    pub(in crate::family::inkling2::cuda_projection) fn run_written_async(
+        &mut self,
+        ctx: &CudaContext,
+        weights: ControllerWeights<'_>,
+        rows: usize,
+        eps: (f32, f32),
+    ) -> Result<(DeviceRange<'_>, &DeviceEvent), EngError> {
+        self.check(weights, rows, eps)?;
+        let h = self.plan.width;
+        let health = words(&self.output, rows * h, 3 * rows)?;
+        let queued = self
+            .enqueue(ctx, weights, rows, eps)
+            .and_then(|()| self.stream.record(&self.compute_done))
+            .and_then(|()| ctx.copy_to_pinned(&self.stream, health, &mut self.transfer, 0))
+            .and_then(|()| self.stream.record(&self.health_done));
+        if let Err(err) = queued {
+            self.transfer
+                .synchronize_after_enqueue(&self.stream, Err(err))?;
+        }
+        Ok((words(&self.output, 0, rows * h)?, &self.compute_done))
+    }
+
+    /// Waits for `health_done` from [`Self::run_written_async`] and fails if any gate or
+    /// normalization word was non-finite.
+    pub(in crate::family::inkling2) fn verify_health(
+        &mut self,
+        rows: usize,
+    ) -> Result<(), EngError> {
+        self.transfer.wait(&self.health_done)?;
+        let mut receipt = vec![0.0; 3 * rows];
+        self.transfer.read_f32(0, &mut receipt)?;
+        if receipt.iter().any(|&v| v != 0.0) {
+            return Err(bad("non-finite resident Inkling prefill controller"));
+        }
+        Ok(())
     }
 
     fn check(

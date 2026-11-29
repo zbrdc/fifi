@@ -609,6 +609,147 @@ impl ResidentAttention {
         Ok(output)
     }
 
+    /// Queues the expert output convolution on the attention stream and records `conv_done`
+    /// without synchronizing the host. The caller must check `conv`'s status before publishing
+    /// dependent state via [`Self::finish_prefill_conv_tails_checked`].
+    pub(in crate::family::inkling2) fn enqueue_prefill_expert_conv(
+        &self,
+        context: &CudaContext,
+        conv: &mut PrefillConv,
+    ) -> Result<&DeviceEvent, EngError> {
+        let status = conv.status.range(0, conv.status.bytes())?;
+        let destination = conv.destination(conv.rows, false)?;
+        let convolution = destination
+            .convolution
+            .expect("prefill convolution destination");
+        let [past, weight, output] = convolution.planes;
+        if status.bytes() != conv.rows * 4 {
+            return Err(bad("incorrect CUDA expert convolution status extent"));
+        }
+        status
+            .buffer()
+            .zero_at(&self.stream, status.offset(), status.bytes())?;
+        conv::rows(
+            context,
+            &self.stream,
+            conv::Variant::Residual,
+            OutputConvShape {
+                rows: conv.rows,
+                width: conv.stride / 4,
+                history: convolution.history,
+            },
+            conv::Rows::from_planes([destination.raw, past, weight, output, status]),
+        )?;
+        self.stream.record(&self.conv_done)?;
+        conv.written = conv.rows;
+        Ok(&self.conv_done)
+    }
+
+    /// Reads the expert convolution's status and both visits' raw convolution history tails in
+    /// one pinned-buffer drain behind `wait_event` (which must prove every other stream has
+    /// finished reading both `attn_conv` and `mlp_conv`), then returns both buffer sets to the
+    /// pool.
+    #[allow(clippy::type_complexity)]
+    pub(in crate::family::inkling2) fn finish_prefill_conv_tails_checked(
+        &self,
+        context: &CudaContext,
+        attn_conv: PrefillConv,
+        mlp_conv: PrefillConv,
+        wait_event: &DeviceEvent,
+    ) -> Result<(VecDeque<Vec<f32>>, VecDeque<Vec<f32>>), EngError> {
+        let check_and_drain = || -> Result<(VecDeque<Vec<f32>>, VecDeque<Vec<f32>>), EngError> {
+            if attn_conv.written != attn_conv.rows || mlp_conv.written != mlp_conv.rows {
+                return Err(bad("incomplete CUDA prefill convolution visit"));
+            }
+            let status_bytes = mlp_conv.rows * 4;
+            if status_bytes == 0 || mlp_conv.status.bytes() != status_bytes {
+                return Err(bad("incorrect CUDA expert convolution status extent"));
+            }
+            let attn_count = (attn_conv.written + attn_conv.initial).min(PrefillConv::PAST);
+            let mlp_count = (mlp_conv.written + mlp_conv.initial).min(PrefillConv::PAST);
+            let attn_bytes = attn_count * attn_conv.stride;
+            let mlp_bytes = mlp_count * mlp_conv.stride;
+            let total_bytes = status_bytes
+                .checked_add(attn_bytes)
+                .and_then(|n| n.checked_add(mlp_bytes))
+                .ok_or_else(|| bad("CUDA prefill convolution tail readback overflows"))?;
+            let mut workspace = self.prefill.borrow_mut();
+            let work = workspace
+                .as_mut()
+                .ok_or_else(|| bad("CUDA relative attention batch lacks workspace"))?;
+            if attn_bytes == 0 || mlp_bytes == 0 || total_bytes > work.transfer.len() {
+                return Err(bad("CUDA prefill convolution tail exceeds pinned transfer"));
+            }
+            let attn_first = PrefillConv::PAST + attn_conv.written - attn_count;
+            let mlp_first = PrefillConv::PAST + mlp_conv.written - mlp_count;
+            let status_range = mlp_conv.status.range(0, status_bytes)?;
+            let attn_range = attn_conv
+                .raw
+                .range(attn_first * attn_conv.stride, attn_bytes)?;
+            let mlp_range = mlp_conv.raw.range(mlp_first * mlp_conv.stride, mlp_bytes)?;
+            let queued = (|| -> Result<(), EngError> {
+                context.copy_to_pinned(&self.stream, status_range, &mut work.transfer, 0)?;
+                context.copy_to_pinned(&self.stream, attn_range, &mut work.transfer, status_bytes)?;
+                context.copy_to_pinned(
+                    &self.stream,
+                    mlp_range,
+                    &mut work.transfer,
+                    status_bytes + attn_bytes,
+                )?;
+                self.stream.wait(wait_event)
+            })();
+            work.transfer
+                .synchronize_after_enqueue(&self.stream, queued)?;
+            let mut health = vec![0; status_bytes];
+            work.transfer.read(0, &mut health)?;
+            if health.iter().any(|&byte| byte != 0) {
+                return Err(bad("non-finite CUDA Inkling expert convolution"));
+            }
+            let mut attn_raw = vec![0; attn_bytes];
+            work.transfer.read(status_bytes, &mut attn_raw)?;
+            let attn_rows = finite_rows(
+                &attn_raw,
+                attn_conv.stride,
+                "non-finite CUDA prefill convolution history",
+            )?;
+            let mut mlp_raw = vec![0; mlp_bytes];
+            work.transfer
+                .read(status_bytes + attn_bytes, &mut mlp_raw)?;
+            let mlp_rows = finite_rows(
+                &mlp_raw,
+                mlp_conv.stride,
+                "non-finite CUDA prefill convolution history",
+            )?;
+            Ok((
+                attn_rows.into_iter().rev().collect(),
+                mlp_rows.into_iter().rev().collect(),
+            ))
+        };
+        match check_and_drain() {
+            Ok(tails) => {
+                (self.conv_pool).put([
+                    attn_conv.raw,
+                    attn_conv.convolved,
+                    attn_conv.weights,
+                    attn_conv.status,
+                ]);
+                (self.conv_pool).put([
+                    mlp_conv.raw,
+                    mlp_conv.convolved,
+                    mlp_conv.weights,
+                    mlp_conv.status,
+                ]);
+                Ok(tails)
+            }
+            Err(err) => {
+                // Ensure the producer stream has finished reading both convolved planes before
+                // `attn_conv` and `mlp_conv` are dropped on error.
+                let _ = wait_event.synchronize();
+                Err(err)
+            }
+        }
+    }
+
     /// Consume a checked, fully written raw expert plane. Publish nothing on failure.
     pub(in crate::family::inkling2) fn finish_prefill_expert_conv(
         &self,

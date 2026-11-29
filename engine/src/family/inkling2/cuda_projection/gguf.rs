@@ -14,7 +14,7 @@ use crate::{
     expert_tier::{ExpertId, ExpertPayloadSource, Placement, VRAM_HEADROOM_BYTES},
     family::mapped_file::MappedFile,
     kernels::cuda::{
-        CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
+        CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream,
         plan::{Demand, admit},
         resident::dense_gemv::{
             DenseDtype, GgufMoeCall, GgufMoePicks, GgufMoeShape, GgufMoeWeights,
@@ -191,6 +191,16 @@ impl ResidentMlpController<'_> {
     ) -> Result<DeviceRange<'a>, EngError> {
         scratch.run_written(self.context, self.weights, rows, eps)
     }
+
+    /// Asynchronous twin of [`Self::run_written`] returning the activations and completion event.
+    pub(in crate::family::inkling2) fn run_written_async<'a>(
+        &self,
+        scratch: &'a mut ResidentController,
+        rows: usize,
+        eps: (f32, f32),
+    ) -> Result<(DeviceRange<'a>, &'a DeviceEvent), EngError> {
+        scratch.run_written_async(self.context, self.weights, rows, eps)
+    }
 }
 
 pub(in crate::family::inkling2) struct AttentionControllers<'a> {
@@ -249,43 +259,68 @@ impl AttentionControllers<'_> {
         Ok((capacity >= 2).then_some(([q, k, v], weights, step, capacity)))
     }
 
-    /// The chained tiles of controlled rows already on the device; false, with nothing
-    /// launched, when the run does not fit.
-    pub(in crate::family::inkling2) fn grouped_chained_device_tiles<const N: usize>(
-        &self,
+    /// The chained tiles of controlled rows already on the device; `None`, with nothing
+    /// launched, when the run does not fit. When admitted, returns the producer stream that ran
+    /// the tiles. If `wait_event` is supplied, the producer stream waits on it once before the
+    /// first tile. If `event_sync` is true, tiles with no host projections hand off via an event
+    /// passed to `consume` and verify their deferred health right after `consume` returns.
+    #[allow(clippy::type_complexity)]
+    pub(in crate::family::inkling2) fn grouped_chained_device_tiles<'s, const N: usize>(
+        &'s self,
         rows: &ControlledRows<'_>,
         requests: [Option<Projection<'_>>; N],
-        (eps, keep): (f32, &[usize]),
-        mut consume: impl FnMut(Vec<[Vec<f32>; N]>, Option<DeviceRange<'_>>) -> Result<(), EngError>,
-    ) -> Result<bool, EngError> {
+        (eps, keep, wait_event, event_sync): (f32, &[usize], Option<&DeviceEvent>, bool),
+        mut consume: impl FnMut(
+            Vec<[Vec<f32>; N]>,
+            Option<DeviceRange<'_>>,
+            Option<&DeviceEvent>,
+        ) -> Result<(), EngError>,
+    ) -> Result<Option<&'s DeviceStream>, EngError> {
         if rows.hidden != self.shape[1] {
-            return Ok(false);
+            return Ok(None);
         }
         let Some((controllers, weights, step, capacity)) =
             self.chained_admission(requests, rows.rows, keep)?
         else {
-            return Ok(false);
+            return Ok(None);
         };
+        if let Some(event) = wait_event {
+            step.wait_event(event)?;
+        }
         let arithmetic = grouped_controller_arithmetic::select();
         for first in (0..rows.rows).step_by(capacity) {
             let count = (rows.rows - first).min(capacity);
-            let (host, device) = step
+            let (host, device, ready) = step
                 .controlled_attention_device_batch(
                     &self.cuda.context,
                     (rows, (first, count)),
                     controllers,
                     weights,
-                    (eps, arithmetic, keep),
+                    (eps, arithmetic, keep, event_sync),
                 )?
                 .ok_or_else(|| bad("admitted CUDA controlled attention batch declined"))?;
             if host.len() != count {
+                if ready.is_some() {
+                    let _ = step.drain_transfer();
+                }
                 return Err(bad(
                     "CUDA controlled attention batch returned wrong row count",
                 ));
             }
-            consume(host, device)?;
+            let consumed = consume(host, device, ready);
+            if ready.is_some() {
+                match consumed {
+                    Ok(()) => step.finish_device_health(3 * count)?,
+                    Err(err) => {
+                        let _ = step.drain_transfer();
+                        return Err(err);
+                    }
+                }
+            } else {
+                consumed?;
+            }
         }
-        Ok(true)
+        Ok(Some(step.stream()))
     }
 
     #[allow(clippy::type_complexity)]
