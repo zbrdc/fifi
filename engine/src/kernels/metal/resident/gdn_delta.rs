@@ -18,6 +18,13 @@ mod tests;
 
 const SOURCE: &str = include_str!("../native/gdn_delta.metal");
 const KERNEL: &str = "gdn_delta";
+const KERNEL_TILED: &str = "gdn_delta_tiled";
+const KERNEL_NORM_GATE: &str = "gdn_norm_gate";
+
+fn gdn_tiled_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FIFI_METAL_GDN_TILED").as_deref() != Ok("0"))
+}
 
 pub(crate) const GDN_HEAD_DIM: usize = 128;
 pub(crate) const GDN_EPS: f32 = 1.0e-6_f32;
@@ -120,16 +127,42 @@ impl Frame {
     pub(crate) fn gdn_delta(&mut self, call: GdnDeltaCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let plan = plan_gdn_delta(shared, &call)?;
-        let kernel = shared.kernel(KERNEL, SOURCE)?;
-        let grid: Grid = [plan.n_v_heads * GDN_HEAD_DIM, 1, 1];
-        self.encode(
-            &kernel,
-            &plan.bindings,
-            &plan.params.bytes(),
-            grid,
-            [GDN_HEAD_DIM, 1, 1],
-            1,
-        )
+        let param_bytes = plan.params.bytes();
+        if gdn_tiled_enabled() {
+            let k_tiled = shared.kernel(KERNEL_TILED, SOURCE)?;
+            let k_norm = shared.kernel(KERNEL_NORM_GATE, SOURCE)?;
+            // 4 TGs per value head x 256 threads/TG (32 value lanes x 8 key stripes).
+            let grid_tiled: Grid = [plan.n_v_heads * 4 * 256, 1, 1];
+            self.encode(
+                &k_tiled,
+                &plan.bindings,
+                &param_bytes,
+                grid_tiled,
+                [256, 1, 1],
+                1,
+            )?;
+            let norm_bindings = [plan.bindings[1], plan.bindings[4], plan.bindings[6]];
+            let grid_norm: Grid = [plan.n_v_heads * GDN_HEAD_DIM, plan.params.m as usize, 1];
+            self.encode(
+                &k_norm,
+                &norm_bindings,
+                &param_bytes,
+                grid_norm,
+                [GDN_HEAD_DIM, 1, 1],
+                1,
+            )
+        } else {
+            let kernel = shared.kernel(KERNEL, SOURCE)?;
+            let grid: Grid = [plan.n_v_heads * GDN_HEAD_DIM, 1, 1];
+            self.encode(
+                &kernel,
+                &plan.bindings,
+                &param_bytes,
+                grid,
+                [GDN_HEAD_DIM, 1, 1],
+                1,
+            )
+        }
     }
 }
 

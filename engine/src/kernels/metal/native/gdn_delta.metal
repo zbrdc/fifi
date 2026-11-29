@@ -120,3 +120,144 @@ kernel void gdn_delta(device const float *conv [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
+
+// Register-resident tiled Gated DeltaNet recurrence: 4 threadgroups per value head (32 value cols
+// per TG = 128 TGs for 32 heads, saturating all 40 M4 Max GPU cores). Each TG has 256 threads
+// arranged as 32 value lanes (lx) x 8 key stripes (ly), holding 16 rows of S[128][128] in
+// registers (s_reg[16]). Loads S once before the token loop and stores S once after it, cutting
+// global state traffic by 33% on m=1 decode and by 96x on m=64 prefill.
+// Writes un-normalized o[t][h][j] to `out`; followed immediately by `gdn_norm_gate` in place.
+kernel void gdn_delta_tiled(device const float *conv [[buffer(0)]],
+                            device const float *proj [[buffer(1)]],
+                            device const float *a [[buffer(2)]],
+                            device const float *dt_bias [[buffer(3)]],
+                            device const float *norm_w [[buffer(4)]],
+                            device float *state [[buffer(5)]],
+                            device float *out [[buffer(6)]],
+                            constant GdnDeltaParams &p [[buffer(7)]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint tg_id [[threadgroup_position_in_grid]]) {
+  (void)norm_w;
+  const uint h = tg_id >> 2u;
+  const uint tile = tg_id & 3u;
+  if (h >= p.n_v_heads) return;
+
+  const uint lx = tid & 31u;
+  const uint ly = tid >> 5u;
+  const uint j = tile * 32u + lx;
+  const uint i_base = ly * 16u;
+
+  const uint kh = ((p.flags & kFlagGrouped) != 0u) ? (h / (p.n_v_heads / p.n_k_heads))
+                                                    : (h % p.n_k_heads);
+  const float a_h = a[h];
+  const float dt_h = dt_bias[h];
+  const float inv_sqrt_d = precise::rsqrt(float(kDim));
+
+  device float *s_head = state + size_t(h) * size_t(kDim) * size_t(kDim);
+
+  float s_reg[16];
+  for (uint r = 0u; r < 16u; ++r) {
+    s_reg[r] = s_head[size_t(i_base + r) * kDim + size_t(j)];
+  }
+
+  threadgroup float sq[kDim];
+  threadgroup float sk[kDim];
+  threadgroup float tg_red[8][32];
+  threadgroup float tg_delta[32];
+
+  for (uint t = 0u; t < p.m; ++t) {
+    const size_t conv_row = size_t(t) * size_t(p.conv_ld);
+    const size_t proj_row = size_t(t) * size_t(p.ld);
+
+    // Simdgroup 0 loads and L2-normalizes q and k across all 128 channels using pure simd_sum.
+    if (ly == 0u) {
+      device const float *q_ptr = conv + conv_row + size_t(kh) * kDim;
+      device const float *k_ptr = conv + conv_row + size_t(p.n_k_heads + kh) * kDim;
+      const float q0 = q_ptr[lx];
+      const float q1 = q_ptr[lx + 32u];
+      const float q2 = q_ptr[lx + 64u];
+      const float q3 = q_ptr[lx + 96u];
+      const float k0 = k_ptr[lx];
+      const float k1 = k_ptr[lx + 32u];
+      const float k2 = k_ptr[lx + 64u];
+      const float k3 = k_ptr[lx + 96u];
+      const float q_ss = simd_sum(fma(q0, q0, fma(q1, q1, fma(q2, q2, q3 * q3))));
+      const float k_ss = simd_sum(fma(k0, k0, fma(k1, k1, fma(k2, k2, k3 * k3))));
+      const float q_inv = precise::rsqrt(q_ss + p.eps) * inv_sqrt_d;
+      const float k_inv = precise::rsqrt(k_ss + p.eps);
+      sq[lx] = q0 * q_inv;
+      sq[lx + 32u] = q1 * q_inv;
+      sq[lx + 64u] = q2 * q_inv;
+      sq[lx + 96u] = q3 * q_inv;
+      sk[lx] = k0 * k_inv;
+      sk[lx + 32u] = k1 * k_inv;
+      sk[lx + 64u] = k2 * k_inv;
+      sk[lx + 96u] = k3 * k_inv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float beta_logit = proj[proj_row + size_t(p.beta_off) + h];
+    const float alpha_logit = proj[proj_row + size_t(p.alpha_off) + h];
+    const float beta = precise::divide(1.0f, 1.0f + precise::exp(-beta_logit));
+    const float decay = precise::exp(softplus_f32(alpha_logit + dt_h) * a_h);
+
+    float pred_part = 0.0f;
+    for (uint r = 0u; r < 16u; ++r) {
+      s_reg[r] = s_reg[r] * decay;
+      pred_part = fma(s_reg[r], sk[i_base + r], pred_part);
+    }
+    tg_red[ly][lx] = pred_part;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (ly == 0u) {
+      const float pred_j = ((tg_red[0][lx] + tg_red[1][lx]) + (tg_red[2][lx] + tg_red[3][lx])) +
+                           ((tg_red[4][lx] + tg_red[5][lx]) + (tg_red[6][lx] + tg_red[7][lx]));
+      const float v_j = conv[conv_row + size_t(2u * p.n_k_heads + h) * kDim + size_t(j)];
+      tg_delta[lx] = (v_j - pred_j) * beta;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float delta_j = tg_delta[lx];
+    float o_part = 0.0f;
+    for (uint r = 0u; r < 16u; ++r) {
+      const float s = fma(sk[i_base + r], delta_j, s_reg[r]);
+      s_reg[r] = s;
+      o_part = fma(s, sq[i_base + r], o_part);
+    }
+    tg_red[ly][lx] = o_part;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (ly == 0u) {
+      const float o_j = ((tg_red[0][lx] + tg_red[1][lx]) + (tg_red[2][lx] + tg_red[3][lx])) +
+                        ((tg_red[4][lx] + tg_red[5][lx]) + (tg_red[6][lx] + tg_red[7][lx]));
+      out[(size_t(t) * size_t(p.n_v_heads) + size_t(h)) * kDim + size_t(j)] = o_j;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint r = 0u; r < 16u; ++r) {
+    s_head[size_t(i_base + r) * kDim + size_t(j)] = s_reg[r];
+  }
+}
+
+// In-place gated RMSNorm over L2-hot `out[t][h][0..128]` produced by `gdn_delta_tiled`.
+kernel void gdn_norm_gate(device const float *proj [[buffer(0)]],
+                          device const float *norm_w [[buffer(1)]],
+                          device float *out [[buffer(2)]],
+                          constant GdnDeltaParams &p [[buffer(3)]],
+                          uint j [[thread_index_in_threadgroup]],
+                          uint2 gid [[threadgroup_position_in_grid]]) {
+  const uint h = gid.x;
+  const uint t = gid.y;
+  if (j >= kDim || h >= p.n_v_heads || t >= p.m) return;
+
+  threadgroup float partials[4];
+  const size_t o_idx = (size_t(t) * size_t(p.n_v_heads) + size_t(h)) * kDim + size_t(j);
+  const float o_j = out[o_idx];
+  const float o_ss = reduce_sum_128(o_j * o_j, j, partials);
+  const float inv_rms = precise::rsqrt(precise::divide(o_ss, float(kDim)) + p.eps);
+  const size_t proj_row = size_t(t) * size_t(p.ld);
+  const float z_j = proj[proj_row + size_t(p.z_off) + size_t(h) * kDim + size_t(j)];
+  const float silu_z = precise::divide(z_j, 1.0f + precise::exp(-z_j));
+  out[o_idx] = (o_j * inv_rms * norm_w[j]) * silu_z;
+}

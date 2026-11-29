@@ -74,7 +74,7 @@ pub(crate) fn metal_profile_dump(tag: &str, denom: usize) {
         (total_ns as f64 / denom) / 1e6
     );
     let mut kernels: Vec<_> = acc.by_kernel.iter().collect();
-    kernels.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    kernels.sort_by_key(|a| std::cmp::Reverse(a.1.1));
     for (name, &(calls, ns)) in kernels {
         let ms = (ns as f64 / denom) / 1e6;
         let pct = if total_ns > 0 {
@@ -96,7 +96,7 @@ pub(crate) fn metal_profile_dump(tag: &str, denom: usize) {
         );
     }
     let mut shapes: Vec<_> = acc.by_shape.iter().collect();
-    shapes.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    shapes.sort_by_key(|a| std::cmp::Reverse(a.1.1));
     println!("  --- Top 20 shapes ---");
     for (name, &(calls, ns)) in shapes.into_iter().take(20) {
         let ms = (ns as f64 / denom) / 1e6;

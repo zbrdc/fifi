@@ -88,6 +88,95 @@ kernel void router_logits(device const float *x [[buffer(0)]],
   }
 }
 
+// Fast register-resident unbiased softmax top-k selection (zero rank[] array, zero stack spill,
+// exact slot count NSlots = ceil(n_expert / 32)).
+template <uint NSlots>
+static inline void router_select_unbiased_softmax(device const float *lg, device int *ids,
+                                                  device float *weights, device float *shared_gate,
+                                                  device atomic_int *status,
+                                                  constant RouterSelectParams &p, uint t,
+                                                  uint lane, bool has_shared_gate) {
+  float probs[NSlots];
+  bool bad = false;
+  float mx = -INFINITY;
+
+  for (uint k = 0u; k < NSlots; ++k) {
+    const uint e = k * 32u + lane;
+    const float v = (e < p.n_expert) ? lg[e] : -INFINITY;
+    probs[k] = v;
+    bad |= (e < p.n_expert) && !isfinite(v);
+    mx = fmax(mx, v);
+  }
+  mx = warp_max(mx);
+
+  float zsum = 0.0f;
+  for (uint k = 0u; k < NSlots; ++k) {
+    const uint e = k * 32u + lane;
+    const float ev = (e < p.n_expert) ? precise::exp(probs[k] - mx) : 0.0f;
+    probs[k] = ev;
+    zsum += ev;
+  }
+  const float z = warp_sum(zsum);
+
+  for (uint k = 0u; k < NSlots; ++k) {
+    const uint e = k * 32u + lane;
+    probs[k] = (e < p.n_expert) ? precise::divide(probs[k], z) : -1.0f;
+  }
+
+  float my_p = 0.0f;
+  float sum = 0.0f;
+  int my_i = -1;
+
+  for (uint r = 0u; r < p.top_k; ++r) {
+    float bp = -2.0f;
+    int bi = 0x7fffffff;
+    for (uint k = 0u; k < NSlots; ++k) {
+      const uint e = k * 32u + lane;
+      if (e >= p.n_expert) continue;
+      const float cand = probs[k];
+      if (cand > bp || (cand == bp && int(e) < bi)) {
+        bp = cand;
+        bi = int(e);
+      }
+    }
+    for (ushort o = ushort(16); o > 0; o >>= 1u) {
+      const float op = simd_shuffle_xor(bp, o);
+      const int oi = simd_shuffle_xor(bi, o);
+      if (op > bp || (op == bp && oi < bi)) {
+        bp = op;
+        bi = oi;
+      }
+    }
+    for (uint k = 0u; k < NSlots; ++k) {
+      if (bi == int(k * 32u + lane)) {
+        probs[k] = -1.0f;
+      }
+    }
+    sum = sum + bp;
+    if (lane == r) {
+      my_p = bp;
+      my_i = bi;
+    }
+  }
+
+  const float g = has_shared_gate ? lg[p.n_expert] : 0.0f;
+  const bool fault = simd_any(bad) || !isfinite(sum) || !isfinite(g) || !isfinite(z) ||
+                     z <= 0.0f || sum <= 0.0f;
+  if (lane < p.top_k) {
+    ids[size_t(t) * size_t(p.top_k) + size_t(lane)] = fault ? -1 : my_i;
+    weights[size_t(t) * size_t(p.top_k) + size_t(lane)] =
+        fault ? 0.0f : precise::divide(my_p, sum);
+  }
+  if (lane == 0u) {
+    if (has_shared_gate) {
+      shared_gate[t] = fault ? 0.0f : precise::divide(1.0f, 1.0f + precise::exp(-g));
+    }
+    if (fault) {
+      atomic_fetch_or_explicit(status, kRouterStatusBit, memory_order_relaxed);
+    }
+  }
+}
+
 kernel void router_select(device const float *logits [[buffer(0)]],
                           device const float *bias [[buffer(1)]],
                           device int *ids [[buffer(2)]],
@@ -105,11 +194,31 @@ kernel void router_select(device const float *logits [[buffer(0)]],
   const bool host_rounded_biased = is_biased && is_host_rounded;
 
   device const float *lg = logits + size_t(t) * size_t(p.logit_stride);
+
+  if (!is_sigmoid && !is_biased) {
+    if (p.n_expert <= 64u) {
+      router_select_unbiased_softmax<2u>(lg, ids, weights, shared_gate, status, p, t, lane,
+                                         has_shared_gate);
+      return;
+    }
+    if (p.n_expert <= 128u) {
+      router_select_unbiased_softmax<4u>(lg, ids, weights, shared_gate, status, p, t, lane,
+                                         has_shared_gate);
+      return;
+    }
+    if (p.n_expert <= 256u) {
+      router_select_unbiased_softmax<8u>(lg, ids, weights, shared_gate, status, p, t, lane,
+                                         has_shared_gate);
+      return;
+    }
+  }
+
+  const uint n_slots = (p.n_expert + 31u) >> 5u;
   float probs[kPerLane];
   bool bad = false;
   float mx = -INFINITY;
 
-  for (uint k = 0u; k < kPerLane; ++k) {
+  for (uint k = 0u; k < n_slots; ++k) {
     const uint e = k * 32u + lane;
     const float v = (e < p.n_expert) ? lg[e] : -INFINITY;
     probs[k] = v;
@@ -119,7 +228,7 @@ kernel void router_select(device const float *logits [[buffer(0)]],
   mx = warp_max(mx);
 
   float zsum = 0.0f;
-  for (uint k = 0u; k < kPerLane; ++k) {
+  for (uint k = 0u; k < n_slots; ++k) {
     const uint e = k * 32u + lane;
     if (e >= p.n_expert) {
       probs[k] = 0.0f;
@@ -132,14 +241,14 @@ kernel void router_select(device const float *logits [[buffer(0)]],
   }
   const float z = warp_sum(zsum);
 
-  for (uint k = 0u; k < kPerLane; ++k) {
+  for (uint k = 0u; k < n_slots; ++k) {
     const uint e = k * 32u + lane;
     probs[k] = (e < p.n_expert) ? (is_sigmoid ? probs[k] : precise::divide(probs[k], z)) : -1.0f;
   }
 
   float rank[kPerLane];
   if (is_biased) {
-    for (uint k = 0u; k < kPerLane; ++k) {
+    for (uint k = 0u; k < n_slots; ++k) {
       const uint e = k * 32u + lane;
       rank[k] = (e < p.n_expert) ? (probs[k] + bias[e]) : -INFINITY;
       if (is_host_rounded) {
@@ -155,7 +264,7 @@ kernel void router_select(device const float *logits [[buffer(0)]],
   for (uint r = 0u; r < p.top_k; ++r) {
     float bp = is_biased ? -INFINITY : -2.0f;
     int bi = 0x7fffffff;
-    for (uint k = 0u; k < kPerLane; ++k) {
+    for (uint k = 0u; k < n_slots; ++k) {
       const uint e = k * 32u + lane;
       if (e >= p.n_expert) continue;
       const float cand = is_biased ? rank[k] : probs[k];
@@ -174,7 +283,7 @@ kernel void router_select(device const float *logits [[buffer(0)]],
     }
 
     float selected = is_biased ? 0.0f : bp;
-    for (uint k = 0u; k < kPerLane; ++k) {
+    for (uint k = 0u; k < n_slots; ++k) {
       if (bi == int(k * 32u + lane)) {
         if (is_biased) {
           rank[k] = -INFINITY;
