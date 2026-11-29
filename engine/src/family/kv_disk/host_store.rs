@@ -49,10 +49,12 @@ pub(crate) trait HostFamily {
         Ok(None)
     }
     /// The host memory a stored entry may still take, read now; `None` when it cannot be read,
-    /// which counts as short. The default is what the host has free; a family that runs under a
-    /// memory budget of its own bounds it by what the budget has left.
+    /// which counts as short. The default is the room a save of an entry is admitted against
+    /// ([`crate::family::mem::entry_room_bytes`]), so a read lands wherever the save of the same
+    /// entry was admitted; a family that runs under a memory budget of its own bounds it by what
+    /// the budget has left.
     fn host_available(&self) -> Option<u64> {
-        crate::family::mem::tier_available_bytes("kv disk")
+        crate::family::mem::entry_room_bytes("kv disk")
     }
     /// The bytes of snapshots the host store may hold before the tier writes the oldest to disk,
     /// when the family's planner funds one; `None` leaves the count watermark and the host's
@@ -608,7 +610,7 @@ pub(crate) trait VecFamily {
     fn finish(&mut self, landing: Vec<u8>, positions: usize) -> Result<Self::Snapshot, EngError>;
     /// The host memory a stored entry may still take, as [`HostFamily::host_available`].
     fn available_bytes(&self) -> Option<u64> {
-        crate::family::mem::tier_available_bytes(Self::LABEL)
+        crate::family::mem::entry_room_bytes(Self::LABEL)
     }
     /// The bytes of snapshots the host store may hold, as [`HostFamily::host_budget`].
     fn budget_bytes(&self) -> Option<u64> {

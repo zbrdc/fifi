@@ -746,7 +746,7 @@ impl<P: PartialEq + Clone> HostFamily for StepHostFamily<P> {
 
     fn host_available(&self) -> Option<u64> {
         self.available_override
-            .or_else(|| crate::family::mem::tier_available_bytes(self.label))
+            .or_else(|| crate::family::mem::entry_room_bytes(self.label))
     }
 
     fn host_budget(&self) -> Option<u64> {

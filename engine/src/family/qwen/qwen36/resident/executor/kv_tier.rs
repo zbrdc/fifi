@@ -108,7 +108,7 @@ impl VecFamily for MlxFamily<'_> {
     }
 
     fn available_bytes(&self) -> Option<u64> {
-        let system = crate::family::mem::tier_available_bytes(Self::LABEL);
+        let system = crate::family::mem::entry_room_bytes(Self::LABEL);
         let Some(cap) = self.cap else {
             return system;
         };

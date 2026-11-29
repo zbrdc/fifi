@@ -493,3 +493,204 @@ fn a_family_budget_reaches_the_tier_through_the_shared_trait() {
         );
     });
 }
+
+/// A family of vector snapshots that keeps every shared default for host memory, as the
+/// vector-landed tiers (Gemma 4 on the card, Qwen3.6 on a Mac) do. Its entries are written and
+/// read back through the tier.
+struct Defaulted;
+
+impl VecFamily for Defaulted {
+    type Snapshot = Snap;
+    type Path = u8;
+    const LABEL: &'static str = "defaulted";
+
+    fn longest_entry(&self) -> usize {
+        4_000
+    }
+    fn part_bytes(&self, positions: usize) -> Result<Vec<usize>, EngError> {
+        Ok(vec![Fake::bytes_of(positions)])
+    }
+    fn view_of(&self, snapshot: &Snap) -> Option<SnapshotView> {
+        Some(SnapshotView {
+            positions: snapshot.positions,
+            bytes: snapshot.data.len() as u64,
+            slot: Rc::clone(&snapshot.data) as Rc<dyn SlotBytes>,
+        })
+    }
+    fn finish(&mut self, landing: Vec<u8>, positions: usize) -> Result<Snap, EngError> {
+        Ok(Snap {
+            positions,
+            data: Rc::new(landing),
+        })
+    }
+}
+
+/// The positions of the entries the admission tests write: 3000 KiB each.
+const ENTRY: usize = 1_024;
+
+/// `MemAvailable` of a 64 GiB host with room: 60 GiB, in KiB.
+const ROOMY_KIB: u64 = 62_914_560;
+
+/// The facts of a 64 GiB host with `available_kib` of `MemAvailable`, inside a cgroup when
+/// `cgroup` names the bytes it has not charged and the reclaimable file cache it holds.
+fn host_of(available_kib: u64, cgroup: Option<(u64, u64)>) -> crate::family::mem::HostFacts {
+    let meminfo = format!("MemTotal: 67108864 kB\nMemAvailable: {available_kib} kB\n");
+    let host = crate::family::mem::HostFacts::from_meminfo(
+        "test",
+        &meminfo,
+        cgroup.map(|(unused, _)| unused),
+    )
+    .unwrap();
+    match cgroup {
+        Some((_, cache)) => host.with_reclaimable_cache(cache),
+        None => host,
+    }
+}
+
+/// The hosts an entry of `bytes` is judged on, each with whether the save rule admits the entry
+/// and whether the cgroup-clamped budget, the figure reads took before, did:
+/// - a cgroup the model read filled with reclaimable file cache, with a few bytes unused;
+/// - the same cgroup with too little cache to fund the entry;
+/// - a bare host whose free memory reaches into the OS floor;
+/// - a bare host with room.
+fn hosts(bytes: u64) -> [(crate::family::mem::HostFacts, bool, bool); 4] {
+    use crate::family::mem::{GIB, HOST_MARGIN_BYTES, os_floor_of};
+    let into_floor_kib = (os_floor_of(64 * GIB) + bytes / 2) / 1024;
+    [
+        (
+            host_of(ROOMY_KIB, Some((4_096, HOST_MARGIN_BYTES + bytes))),
+            true,
+            false,
+        ),
+        (
+            host_of(ROOMY_KIB, Some((4_096, HOST_MARGIN_BYTES + bytes / 2))),
+            false,
+            false,
+        ),
+        (host_of(into_floor_kib, None), false, true),
+        (host_of(ROOMY_KIB, None), true, true),
+    ]
+}
+
+/// Writes tips of `ENTRY` positions with the given key seeds to a tier in `dir`, as a graceful
+/// stop does, and returns their keys.
+fn written_tips(dir: &std::path::Path, seeds: &[u32]) -> Vec<Vec<u32>> {
+    let mut disk = open(dir, seeds.len());
+    let mut store = store(seeds.len());
+    let tips = seeds
+        .iter()
+        .map(|&seed| put(&mut store, ENTRY, seed, SaveKind::Tip))
+        .collect();
+    disk.drain_within(&Defaulted, &store, &PATIENT);
+    assert_eq!(
+        disk.tier.cache.entry_count(),
+        seeds.len(),
+        "every tip is on disk"
+    );
+    tips
+}
+
+/// A prompt that `tip` is a stored prefix of.
+fn after(tip: &[u32]) -> Vec<u32> {
+    let mut prompt = tip.to_vec();
+    prompt.extend(key(50, 9));
+    prompt
+}
+
+/// A read of an entry lands exactly where a save of it is admitted, whatever the host:
+/// - Inside a cgroup, the file cache a model read left behind does not refuse a read that the
+///   save rule admits.
+/// - A cgroup without that room refuses both.
+/// - On a bare host, a read keeps out of the OS floor as a save does.
+///
+/// The cgroup-clamped budget that reads took before refused the first read and admitted the
+/// third.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_read_is_admitted_exactly_where_a_save_of_the_entry_is() {
+    let bytes = Fake::bytes_of(ENTRY) as u64;
+    for (at, (host, admitted, budget_admitted)) in hosts(bytes).into_iter().enumerate() {
+        assert_eq!(
+            host.admit_payload(bytes, "a save").is_ok(),
+            admitted,
+            "host {at}: the save rule"
+        );
+        assert_eq!(
+            host.budget() >= bytes,
+            budget_admitted,
+            "host {at}: the budget figure"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let tips = written_tips(dir.path(), &[1]);
+        // A new process: an empty store and the same directory.
+        let mut disk = open(dir.path(), 1);
+        let mut store = store(1);
+        with_fake_host(host, || {
+            disk.promote(&mut Defaulted, &mut store, &0u8, &after(&tips[0]))
+        });
+        assert_eq!(
+            disk.tier.counters.restored,
+            u64::from(admitted),
+            "host {at}: the read"
+        );
+        assert_eq!(
+            disk.tier.counters.missed,
+            u64::from(!admitted),
+            "host {at}: a refused read is a miss"
+        );
+        assert_eq!(store.snapshots().next().is_some(), admitted, "host {at}");
+    }
+}
+
+/// Restores that run one after another each read the room the earlier ones left.
+///
+/// Inside a cgroup with room for one entry, the first read lands. The cgroup is at its limit, so
+/// the landing takes its bytes from the reclaimable file cache. The second read no longer fits
+/// and is a miss. A host's reads run one at a time on its thread, so this is what two sessions
+/// restoring together get.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn each_restore_is_admitted_against_the_room_the_restores_before_it_left() {
+    use crate::family::mem::HOST_MARGIN_BYTES;
+    let bytes = Fake::bytes_of(ENTRY) as u64;
+    let dir = tempfile::tempdir().unwrap();
+    let tips = written_tips(dir.path(), &[1, 2]);
+    let mut disk = open(dir.path(), 2);
+    let mut store = store(2);
+    let cache = HOST_MARGIN_BYTES + bytes + bytes / 2;
+    with_fake_host(host_of(ROOMY_KIB, Some((4_096, cache))), || {
+        disk.promote(&mut Defaulted, &mut store, &0u8, &after(&tips[0]))
+    });
+    assert_eq!(disk.tier.counters.restored, 1, "the first read fits");
+    with_fake_host(host_of(ROOMY_KIB, Some((4_096, cache - bytes))), || {
+        disk.promote(&mut Defaulted, &mut store, &0u8, &after(&tips[1]))
+    });
+    assert_eq!(disk.tier.counters.restored, 1);
+    assert_eq!(disk.tier.counters.missed, 1, "the second read does not fit");
+    assert_eq!(store.snapshots().count(), 1, "only the first entry is held");
+}
+
+/// The spill check after a save reads the same room as a read and a save do. It finds the host
+/// short exactly where the save rule refuses one more entry, before the headroom it adds. This
+/// holds both for a family on the trait's own default and for a vector-landed one.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_spill_check_reads_the_room_a_save_is_admitted_against() {
+    let bytes = Fake::bytes_of(ENTRY) as u64;
+    for (at, (host, admitted, _)) in hosts(bytes).into_iter().enumerate() {
+        let room = Some(host.payload_spare());
+        with_fake_host(host, || {
+            assert_eq!(Fake.host_available(), room, "host {at}: the trait default");
+            assert_eq!(
+                Defaulted.host_available(),
+                room,
+                "host {at}: the vector default"
+            );
+            assert_eq!(
+                host_memory_is_short(Fake.host_available(), 0, bytes),
+                !admitted,
+                "host {at}: short where a save is refused"
+            );
+        });
+    }
+}

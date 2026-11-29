@@ -35,25 +35,15 @@ pub(crate) use unified::*;
 
 pub(crate) use device::DEVICE;
 
-/// The host memory a stored prefix may still take, read now: the bytes the OS can hand out
-/// without paging on a Mac (free, inactive and speculative pages), the host budget elsewhere.
-/// `None` when the host cannot be read.
-pub(crate) fn tier_available_bytes(label: &'static str) -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = label;
-        unified::available_memory_bytes()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        HostFacts::read(label, label).ok().map(|host| host.budget())
-    }
-}
-
 /// The host memory one more stored prefix entry may take now, by the rule a save of one is
 /// admitted by ([`HostFacts::admit_payload`]): inside a binding cgroup the file cache a model read
 /// left behind counts as free and the host margin is kept back, elsewhere the OS floor is. The
-/// unified-memory figure on a Mac. `None` when the host cannot be read.
+/// unified-memory figure on a Mac (the bytes the OS can hand out without paging: free, inactive
+/// and speculative pages). `None` when the host cannot be read.
+///
+/// The one figure every disk tier reads, for both of its decisions: whether the host is short
+/// enough that the store spills to disk, and whether a disk read may land. A read is therefore
+/// admitted exactly where a save of the same entry is.
 pub(crate) fn entry_room_bytes(label: &'static str) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
