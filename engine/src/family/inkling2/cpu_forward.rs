@@ -118,7 +118,7 @@ impl TextMath {
     }
 }
 
-pub(super) struct CpuForward {
+pub(crate) struct CpuForward {
     pub(super) spec: TextSpec,
     pub(super) math: TextMath,
     // Drop resident_token (and its captured CUDA graphs) before weights frees device buffers.
@@ -238,7 +238,7 @@ impl CpuForward {
         Ok((TextSpec::from_config(&bytes)?, 0))
     }
 
-    pub(super) fn open(directory: &Path, context: usize) -> Result<Self, EngError> {
+    pub(crate) fn open(directory: &Path, context: usize) -> Result<Self, EngError> {
         let (spec, config, weights) = if let Some(path) = gguf_path(directory)? {
             let plan = GgufPlan::open(&path)?;
             let config = CpuConfig::from_gguf(&plan, context)?;
@@ -336,7 +336,25 @@ impl CpuForward {
         weights.enable_cuda_draft_head(cap)
     }
 
-    pub(super) fn vocab_size(&self) -> u32 {
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[allow(
+        dead_code,
+        reason = "staged Metal path for Inkling 2 Mini qualification"
+    )]
+    pub(crate) fn enable_metal(&mut self) -> Result<(), EngError> {
+        self.weights.enable_metal()
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[allow(
+        dead_code,
+        reason = "staged Metal telemetry for Inkling 2 Mini qualification"
+    )]
+    pub(crate) fn metal_stats(&self) -> (usize, usize) {
+        self.weights.metal_stats()
+    }
+
+    pub(crate) fn vocab_size(&self) -> u32 {
         self.spec.unpadded_vocab_size as u32
     }
 

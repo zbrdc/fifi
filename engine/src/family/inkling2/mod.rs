@@ -35,6 +35,13 @@ mod serve;
 #[cfg(target_pointer_width = "64")]
 mod switches;
 
+#[cfg(all(
+    test,
+    feature = "native-metal",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+pub(crate) use cpu_forward::CpuForward;
 #[cfg(target_pointer_width = "64")]
 pub(crate) use cpu_forward::{inspect_cpu_config, inspect_gguf_config};
 #[cfg(target_pointer_width = "64")]

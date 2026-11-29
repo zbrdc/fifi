@@ -23,9 +23,22 @@ use std::{
     time::Instant,
 };
 
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 mod run;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        unused_imports,
+        reason = "Metal quality legs consume Run and score_windows"
+    )
+)]
 pub(crate) use run::{Run, Window, score_windows};
 
 /// Rows kept per position in the sidecar.
@@ -45,7 +58,14 @@ fn bad(text: impl std::fmt::Display) -> EngError {
     EngError::BadRequest(format!("teacher-forced scoring: {text}"))
 }
 
-#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn parse_write_rows_flag(raw: Option<&str>) -> Result<bool, EngError> {
     match raw {
         None | Some("") | Some("0") => Ok(false),
@@ -257,7 +277,14 @@ impl Sidecar {
         Self::with_rows(window, positions, reference, None)
     }
 
-    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            test,
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
     fn with_rows(
         window: usize,
         positions: usize,

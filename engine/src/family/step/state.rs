@@ -255,6 +255,7 @@ impl<B> State<B> {
                 k,
                 v,
                 rows: meta.physical_rows,
+                window: None,
             }),
             (Some(_), None) => Err(Self::missing("attention value plane")),
             _ => Err(Self::missing("attention cache")),

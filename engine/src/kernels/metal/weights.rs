@@ -70,6 +70,11 @@ impl WeightMap {
         &self.header
     }
 
+    /// Raw mapped bytes of the GGUF file (read-only).
+    pub(crate) fn file_bytes(&self) -> &[u8] {
+        self.file.as_ref()
+    }
+
     /// The storage of tensor `name` in the file.
     pub(crate) fn range(&self, name: &str) -> Result<DeviceRange<'_>, EngError> {
         let tensor = self

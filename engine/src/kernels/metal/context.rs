@@ -205,7 +205,7 @@ impl MetalContext {
     }
 
     /// The longest buffer the device gives, in bytes.
-    pub(super) fn max_buffer_length(&self) -> Result<usize, EngError> {
+    pub(crate) fn max_buffer_length(&self) -> Result<usize, EngError> {
         ensure_usable(&TERMINAL)?;
         let _guard = DispatchGuard::enter(&TERMINAL);
         native::max_buffer_length(&self.shared.runtime)
@@ -216,7 +216,7 @@ impl MetalContext {
     /// every 4 KiB, one thread each, a waited launch. A dispatch that comes after it finds the
     /// pages mapped for the GPU. The GPU time of the pass in nanoseconds; `BadRequest` for a
     /// buffer the host can write or an empty one, before any native call.
-    pub(super) fn read_pages(&self, buffer: &DeviceBuffer) -> Result<u64, EngError> {
+    pub(crate) fn read_pages(&self, buffer: &DeviceBuffer) -> Result<u64, EngError> {
         ensure_usable(&TERMINAL)?;
         if !buffer.read_only {
             return Err(EngError::BadRequest(
@@ -249,7 +249,7 @@ impl MetalContext {
     /// and read-only until the buffer is released: the pages of a file `family::MappedFile`
     /// maps. `BadRequest` for a storage without a whole page, which refused nothing: the
     /// backend stays usable.
-    pub(super) fn wrap_mapped(&self, storage: &[u8]) -> Result<DeviceBuffer, EngError> {
+    pub(crate) fn wrap_mapped(&self, storage: &[u8]) -> Result<DeviceBuffer, EngError> {
         ensure_usable(&TERMINAL)?;
         let raw = {
             let _guard = DispatchGuard::enter(&TERMINAL);

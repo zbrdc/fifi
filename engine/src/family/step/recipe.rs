@@ -191,8 +191,12 @@ impl Layer {
             Forward::Dense(dense) => names.extend(dense.iter().cloned()),
             Forward::Routed(routed) => {
                 names.push(routed.router.clone());
-                names.push(routed.rule.side().to_owned());
-                names.extend(routed.stacks.iter().chain(&routed.shared).cloned());
+                if routed.rule.has_shared() {
+                    names.push(routed.rule.side().to_owned());
+                    names.extend(routed.stacks.iter().chain(&routed.shared).cloned());
+                } else {
+                    names.extend(routed.stacks.iter().cloned());
+                }
             }
             Forward::StackedRouted => {}
         }
@@ -268,9 +272,19 @@ impl Layer {
             Forward::Dense(names) => names.iter().try_for_each(|n| map.native(n).map(drop)),
             Forward::Routed(names) => {
                 map.raw(&names.router)?;
-                map.raw(names.rule.side())?;
-                let stacks = names.stacks.iter().chain(&names.shared);
-                stacks.into_iter().try_for_each(|n| map.native(n).map(drop))
+                if names.rule.has_shared() {
+                    map.raw(names.rule.side())?;
+                    names
+                        .stacks
+                        .iter()
+                        .chain(&names.shared)
+                        .try_for_each(|n| map.native(n).map(drop))
+                } else {
+                    names
+                        .stacks
+                        .iter()
+                        .try_for_each(|n| map.native(n).map(drop))
+                }
             }
             Forward::StackedRouted => Ok(()),
         }
@@ -335,9 +349,19 @@ impl Layer {
             Forward::Dense(names) => names.iter().try_for_each(|n| map.native(n).map(drop)),
             Forward::Routed(names) => {
                 map.raw(&names.router)?;
-                map.raw(names.rule.side())?;
-                let stacks = names.stacks.iter().chain(&names.shared);
-                stacks.into_iter().try_for_each(|n| map.native(n).map(drop))
+                if names.rule.has_shared() {
+                    map.raw(names.rule.side())?;
+                    names
+                        .stacks
+                        .iter()
+                        .chain(&names.shared)
+                        .try_for_each(|n| map.native(n).map(drop))
+                } else {
+                    names
+                        .stacks
+                        .iter()
+                        .try_for_each(|n| map.native(n).map(drop))
+                }
             }
             Forward::StackedRouted => Ok(()),
         }
@@ -404,6 +428,19 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     ) -> Result<(attend::Dims, AttendRows<'_, D>, At<'_, D>), EngError> {
         unsupported(self.family(), "an attention layer")
     }
+    /// Per-slot attention widths, rows and place (defaults to [`Self::attend`]).
+    fn attend_slot(
+        &self,
+        _slot: usize,
+        n: usize,
+        p0: usize,
+    ) -> Result<(attend::Dims, AttendRows<'_, D>, At<'_, D>), EngError> {
+        self.attend(n, p0)
+    }
+    /// Optional sliding window length for attention slot `slot` (`None` = full causal attention).
+    fn attend_window(&self, _slot: usize) -> Option<usize> {
+        None
+    }
     /// The widths and the rows of a low-rank attention visit over `n` rows, with the cache and
     /// the factors of slot `slot`.
     #[cfg(feature = "native-cuda")]
@@ -447,6 +484,23 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
         EngError,
     > {
         unsupported(self.family(), "a routed feed-forward")
+    }
+    /// Like [`Self::routed`], with optional shared expert scratch for models without a shared
+    /// expert ([`moe::Router::SoftmaxOnly`]).
+    #[allow(clippy::type_complexity)]
+    fn routed_opt(
+        &self,
+        n: usize,
+    ) -> Result<
+        (
+            (moe::Dims, ffn::Join),
+            &moe::Scratch<D::Buffer>,
+            Option<ffn::Scratch<'_, D>>,
+        ),
+        EngError,
+    > {
+        let (dims, scratch, shared) = self.routed(n)?;
+        Ok((dims, scratch, Some(shared)))
     }
     #[cfg(feature = "native-cuda")]
     fn routed_site(&self) -> Result<site::Routed<'_>, EngError> {
@@ -669,9 +723,10 @@ impl<M: Model> Visits for Walk<'_, M> {
                 }
                 Mixer::Attend { scoring, slot } => match scoring {
                     attend::Scoring::Rotary { stem } => {
-                        let (dims, rows, at) = m.attend(n, p0)?;
+                        let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
                         let resolved = attend::resolve(&io.map(), stem, dims)?;
-                        let cache = m.state().cache(*slot)?;
+                        let mut cache = m.state().cache(*slot)?;
+                        cache.window = m.attend_window(*slot);
                         attend::mix(&io, &resolved, &rows, cache, n, at)?;
                     }
                     attend::Scoring::Latent(names) => {
@@ -689,9 +744,9 @@ impl<M: Model> Visits for Walk<'_, M> {
                     ffn::gated(&io, weights, join, x, n, scratch, &core.forward_out)?;
                 }
                 Forward::Routed(names) => {
-                    let (dims, scratch, shared) = m.routed(n)?;
+                    let (dims, scratch, shared) = m.routed_opt(n)?;
                     let (x, out) = (core.normed_rows(), &core.forward_out);
-                    moe::forward(&io, names, dims, scratch, shared, x, n, out)?;
+                    moe::forward_on(&io, names, dims, scratch, shared, x, n, out)?;
                 }
                 Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
             },
@@ -836,9 +891,10 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 }
                 Mixer::Attend { scoring, slot } => match scoring {
                     attend::Scoring::Rotary { stem } => {
-                        let (dims, rows, at) = m.attend(n, p0)?;
+                        let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
                         let resolved = attend::resolve_on(&io.map(), stem, dims)?;
-                        let cache = m.state().cache_for::<D>(*slot)?;
+                        let mut cache = m.state().cache_for::<D>(*slot)?;
+                        cache.window = m.attend_window(*slot);
                         attend::mix(&io, &resolved, &rows, cache, n, at)?;
                     }
                     attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
@@ -852,7 +908,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     ffn::gated(&io, weights, join, x, n, scratch, &core.forward_out)?;
                 }
                 Forward::Routed(names) => {
-                    let (dims, scratch, shared) = m.routed(n)?;
+                    let (dims, scratch, shared) = m.routed_opt(n)?;
                     let (x, out) = (core.normed_rows_for::<D>(), &core.forward_out);
                     moe::forward_on(&io, names, dims, scratch, shared, x, n, out)?;
                 }

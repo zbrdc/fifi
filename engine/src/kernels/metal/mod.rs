@@ -52,6 +52,7 @@ pub(crate) use resident::depth_attention::{
     MixStatesCall as DepthMixStatesCall, MixStatesShape as DepthMixStatesShape,
     SealCall as DepthSealCall, States as DepthStates, StreamShape as DepthStreamShape,
 };
+pub(crate) use resident::fp_quant_matvec::{FpQuantMatvecCall, FpQuantMode};
 pub(crate) use resident::gdn_conv::{GdnConvCall, GdnConvShape};
 pub(crate) use resident::gdn_delta::{
     GDN_EPS, GDN_HEAD_DIM, GdnDeltaCall, GdnDeltaShape, GdnDeltaWeights,

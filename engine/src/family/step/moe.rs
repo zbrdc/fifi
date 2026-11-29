@@ -55,6 +55,13 @@ pub(crate) enum Router {
     /// A softmax over the experts, renormalized over the kept ones. The shared expert's output
     /// enters scaled by the sigmoid of the row's product with the vector `shared_gate`.
     Softmax { shared_gate: String },
+    /// A softmax over the experts, renormalized over the kept ones, with no shared expert
+    /// (e.g. Mellum 2.1).
+    #[cfg_attr(
+        not(all(feature = "native-metal", target_os = "macos")),
+        allow(dead_code)
+    )]
+    SoftmaxOnly,
 }
 
 impl Router {
@@ -62,11 +69,16 @@ impl Router {
         matches!(self, Self::Softmax { .. })
     }
 
+    pub(crate) fn has_shared(&self) -> bool {
+        !matches!(self, Self::SoftmaxOnly)
+    }
+
     /// The f32 tensor the rule reads beside the router matrix.
     pub(crate) fn side(&self) -> &str {
         match self {
             Self::Sigmoid { bias } => bias,
             Self::Softmax { shared_gate } => shared_gate,
+            Self::SoftmaxOnly => "",
         }
     }
 }
@@ -161,7 +173,7 @@ impl<B> Scratch<B> {
     pub(crate) fn new<A: Alloc<Buf = B>>(a: &A, d: Dims, rows: usize) -> Result<Self, EngError> {
         let slots = rows * d.used;
         Ok(Self {
-            logits: a.floats(rows * (d.experts + usize::from(d.gated_shared)))?,
+            logits: a.floats(rows * (d.experts + 1))?,
             gated: if d.gated_shared {
                 Some((a.floats(rows)?, a.zeroed(rows * d.hidden * 4)?))
             } else {
@@ -174,7 +186,7 @@ impl<B> Scratch<B> {
             act: a.floats(slots * d.inner)?,
             act_q8: a.q8(d.inner, slots)?,
             down: a.floats(slots * d.hidden)?,
-            shared: a.floats(rows * d.hidden)?,
+            shared: a.zeroed(rows * d.hidden * 4)?,
             #[cfg(feature = "native-cuda")]
             routed_q8: a.bytes(product_q8_bytes(d.hidden, slots)?)?,
             #[cfg(feature = "native-cuda")]
@@ -191,31 +203,16 @@ impl<B> Scratch<B> {
     }
 }
 
-/// The block over `n` normed rows `x` into `out`, rows back to back, on the build's
-/// [`DefaultDevice`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn forward(
-    io: &StepIo<'_, DefaultDevice>,
-    names: &Names,
-    dims: (Dims, ffn::Join),
-    sc: &Scratch<DefaultBuffer>,
-    shared: ffn::Scratch<'_, DefaultDevice>,
-    x: Rows<'_, DefaultDevice>,
-    n: usize,
-    out: &DefaultBuffer,
-) -> Result<(), EngError> {
-    forward_on(io, names, dims, sc, shared, x, n, out)
-}
-
 /// The block over `n` normed rows `x` into `out`, rows back to back, on device `D`. `join` is the
-/// activation of every expert, `shared` the scratch of the shared expert's feed-forward.
+/// activation of every expert, `shared` the scratch of the shared expert's feed-forward (omitted
+/// for [`Router::SoftmaxOnly`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_on<D: Device>(
     io: &StepIo<'_, D>,
     names: &Names,
     (d, join): (Dims, ffn::Join),
     sc: &Scratch<D::Buffer>,
-    shared: ffn::Scratch<'_, D>,
+    shared: Option<ffn::Scratch<'_, D>>,
     x: Rows<'_, D>,
     n: usize,
     out: &D::Buffer,
@@ -262,11 +259,11 @@ pub(crate) fn forward_on<D: Device>(
                 shape,
                 D::buffer_range(x_f32, 0, n * hidden * 4)?,
                 io.raw(&names.router)?,
-                io.raw(shared_gate)?,
+                Some(io.raw(shared_gate)?),
                 D::buffer_range(&sc.logits, 0, n * (d.experts + 1) * 4)?,
                 D::buffer_range(&sc.ids, 0, n * used * 4)?,
                 D::buffer_range(&sc.weights, 0, n * used * 4)?,
-                gate,
+                Some(gate),
                 status,
             )?;
             Some((gate, D::buffer_range(zero, 0, n * hidden * 4)?))
@@ -277,18 +274,42 @@ pub(crate) fn forward_on<D: Device>(
                 io.family
             )));
         }
+        (Router::SoftmaxOnly, _) => {
+            D::router_softmax(
+                io,
+                shape,
+                D::buffer_range(x_f32, 0, n * hidden * 4)?,
+                io.raw(&names.router)?,
+                None,
+                D::buffer_range(&sc.logits, 0, n * (d.experts + 1) * 4)?,
+                D::buffer_range(&sc.ids, 0, n * used * 4)?,
+                D::buffer_range(&sc.weights, 0, n * used * 4)?,
+                None,
+                status,
+            )?;
+            None
+        }
     };
-    // The shared expert first: its output is the base the kept experts are summed onto.
-    let [shared_gate, shared_up, shared_down] = &names.shared;
-    ffn::gated(
-        io,
-        ffn::Weights::named(io, shared_gate, shared_up, shared_down)?,
-        join,
-        x,
-        n,
-        shared,
-        &sc.shared,
-    )?;
+    // The shared expert first when present: its output is the base the kept experts are summed
+    // onto; under Router::SoftmaxOnly, sc.shared remains all zeros.
+    if names.rule.has_shared() {
+        let Some(shared) = shared else {
+            return Err(EngError::BadRequest(format!(
+                "{}: the routed block requires shared expert scratch",
+                io.family
+            )));
+        };
+        let [shared_gate, shared_up, shared_down] = &names.shared;
+        ffn::gated(
+            io,
+            ffn::Weights::named(io, shared_gate, shared_up, shared_down)?,
+            join,
+            x,
+            n,
+            shared,
+            &sc.shared,
+        )?;
+    }
     let [gate, up, down] = &names.stacks;
     let gu_row = used * 2 * inner * 4;
     let stride = 2 * inner;

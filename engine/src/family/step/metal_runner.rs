@@ -13,7 +13,7 @@ use super::delta;
 use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
 use super::moe;
-use super::recipe::{Layer, Model, Walk};
+use super::recipe::{Forward, Layer, Mixer, Model, Scoring, Site, Walk};
 use super::rows::{Metal, Out, Rows, StepIo, q8};
 use super::scratch::{Core, OnMetal, Widths, Zeroed};
 use super::state::{Slots, State};
@@ -22,9 +22,11 @@ use crate::EngError;
 use crate::family::qwen::recipe as qwen_recipe;
 use crate::family::qwen::sensenova::step::yarn_inv_freq;
 use crate::family::session::TokenStepper;
+use crate::family::yarn_policy::YarnPolicy;
 use crate::kernels::metal::{
     DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalWeights, WeightMap,
 };
+use crate::weights::MetaValue;
 
 /// Maximum GGUF header bytes admitted when opening a mapped checkpoint (covers 250k+ vocab tables).
 const GGUF_MAX_HEADER_BYTES: u64 = 128 << 20;
@@ -61,6 +63,9 @@ pub(crate) struct MetalStepRunner {
     layers: Vec<Layer>,
     delta_dims: Option<delta::Dims>,
     attn_dims: Option<attend::Dims>,
+    attn_slot_dims: Vec<attend::Dims>,
+    attn_slot_window: Vec<Option<usize>>,
+    attn_slot_swa: Vec<bool>,
     moe: Option<(moe::Dims, moe::Scratch<MetalBuffer>)>,
     shared_ffn: Option<(usize, MetalBuffer, MetalBuffer, MetalBuffer)>,
     core: Core<MetalBuffer>,
@@ -68,6 +73,7 @@ pub(crate) struct MetalStepRunner {
     attn_query: MetalBuffer,
     attn_part: MetalBuffer,
     inv_freq: MetalBuffer,
+    inv_freq_swa: Option<MetalBuffer>,
     pos_buf: MetalBuffer,
     kv_len_buf: MetalBuffer,
     attn_status: MetalBuffer,
@@ -186,6 +192,9 @@ impl MetalStepRunner {
             layers,
             delta_dims: Some(delta_dims),
             attn_dims: Some(attn_dims),
+            attn_slot_dims: Vec::new(),
+            attn_slot_window: Vec::new(),
+            attn_slot_swa: Vec::new(),
             moe,
             shared_ffn,
             core,
@@ -193,6 +202,7 @@ impl MetalStepRunner {
             attn_query,
             attn_part,
             inv_freq,
+            inv_freq_swa: None,
             pos_buf,
             kv_len_buf,
             attn_status,
@@ -217,6 +227,271 @@ impl MetalStepRunner {
         Ok(runner)
     }
 
+    /// Opens a Mellum 2.1 routed-expert GGUF (`mellum`, e.g. Mellum2.1-12B-A2.5B-Thinking-Q8_0)
+    /// zero-copy on Metal with per-layer sliding-window / YaRN full attention and softmax-only MoE.
+    pub(crate) fn open_gguf_mellum(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+    ) -> Result<Self, EngError> {
+        if cache_rows == 0 || max_chunk == 0 {
+            return Err(EngError::BadRequest(format!(
+                "MetalStepRunner requires positive cache_rows ({cache_rows}) and max_chunk ({max_chunk})"
+            )));
+        }
+        let ctx = MetalContext::new()?;
+        let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
+        let header = map.header();
+        let arch = "mellum";
+        let reject = |what: String| EngError::Checkpoint(format!("{arch}: {what}"));
+        if header.meta("general.architecture") != Some(&MetaValue::String(arch.to_owned())) {
+            return Err(reject("general.architecture is not mellum".to_owned()));
+        }
+        let count = |key: &str| -> Result<usize, EngError> {
+            header
+                .meta_u32(&format!("{arch}.{key}"))
+                .map(|v| v as usize)
+                .filter(|v| *v > 0)
+                .ok_or_else(|| reject(format!("{key} is missing, zero or not a u32")))
+        };
+        let real = |key: &str| -> Result<f32, EngError> {
+            match header.meta(&format!("{arch}.{key}")) {
+                Some(MetaValue::F32(v)) if v.is_finite() && *v > 0.0 => Ok(*v),
+                _ => Err(reject(format!("{key} is missing or not a positive f32"))),
+            }
+        };
+        let opt_real = |key: &str, default: f32| -> f32 {
+            match header.meta(&format!("{arch}.{key}")) {
+                Some(MetaValue::F32(v)) if v.is_finite() && *v > 0.0 => *v,
+                _ => default,
+            }
+        };
+
+        let block_count = count("block_count")?;
+        let hidden = count("embedding_length")?;
+        let heads_q = count("attention.head_count")?;
+        let heads_kv = count("attention.head_count_kv")?;
+        let head_dim = count("attention.key_length")?;
+        if head_dim != count("attention.value_length")? {
+            return Err(reject("attention key and value lengths differ".to_owned()));
+        }
+        let eps = real("attention.layer_norm_rms_epsilon")?;
+        let experts = count("expert_count")?;
+        let used = count("expert_used_count")?;
+        let expert_ff = count("expert_feed_forward_length")?;
+        let context = count("context_length")?;
+        let vocab = match header.meta("tokenizer.ggml.tokens") {
+            Some(MetaValue::Array(meta)) => meta.len as usize,
+            _ => return Err(reject("tokenizer.ggml.tokens is missing".to_owned())),
+        };
+        let rot_dims = header
+            .meta_u32(&format!("{arch}.rope.dimension_count"))
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or(head_dim);
+        let freq_base = opt_real("rope.freq_base", 10_000.0);
+        let freq_base_swa = opt_real("rope.freq_base_swa", freq_base);
+
+        let swa_window = header
+            .meta_u32(&format!("{arch}.attention.sliding_window"))
+            .map(|v| v as usize)
+            .unwrap_or(0);
+        let is_swa: Vec<bool> = if swa_window > 0 {
+            match header.meta(&format!("{arch}.attention.sliding_window_pattern")) {
+                Some(MetaValue::Array(arr))
+                    if arr.elem_type == 7 && arr.len as usize == block_count =>
+                {
+                    let slice = &map.file_bytes()
+                        [arr.byte_range.start as usize..arr.byte_range.end as usize];
+                    slice.iter().map(|&b| b != 0).collect()
+                }
+                Some(MetaValue::U32(period)) if *period > 0 => {
+                    let p = *period as usize;
+                    (0..block_count).map(|i| (i + 1) % p != 0).collect()
+                }
+                _ => (0..block_count).map(|i| (i + 1) % 4 != 0).collect(),
+            }
+        } else {
+            vec![false; block_count]
+        };
+
+        let is_yarn = matches!(
+            header.meta(&format!("{arch}.rope.scaling.type")),
+            Some(MetaValue::String(s)) if s == "yarn"
+        );
+        let (full_inv_freq, full_scale) = if is_yarn {
+            let factor = opt_real("rope.scaling.factor", 1.0);
+            let orig_ctx = header
+                .meta_u32(&format!("{arch}.rope.scaling.original_context_length"))
+                .map(|v| v as usize)
+                .filter(|&v| v > 0)
+                .unwrap_or(context);
+            let beta_fast = opt_real("rope.scaling.yarn_beta_fast", 32.0);
+            let beta_slow = opt_real("rope.scaling.yarn_beta_slow", 1.0);
+            // llama.cpp applies mscale = 1 + 0.1*ln(factor) to both Q and K in ggml_rope_ext,
+            // scaling Q·K^T by mscale^2 on full-attention layers.
+            let policy = YarnPolicy::yarn(
+                arch,
+                rot_dims,
+                f64::from(freq_base),
+                f64::from(factor),
+                orig_ctx,
+                f64::from(beta_fast),
+                f64::from(beta_slow),
+                1.0,
+            )?;
+            let mscale = policy.mscale();
+            let scale = ((mscale * mscale) / (head_dim as f64).sqrt()) as f32;
+            (policy.inv_freqs_f32(), scale)
+        } else {
+            let policy = YarnPolicy::unscaled(arch, rot_dims, f64::from(freq_base), context)?;
+            (policy.inv_freqs_f32(), (head_dim as f32).sqrt().recip())
+        };
+        let swa_policy = YarnPolicy::unscaled(arch, rot_dims, f64::from(freq_base_swa), context)?;
+        let swa_inv_freq = swa_policy.inv_freqs_f32();
+        let swa_scale = (head_dim as f32).sqrt().recip();
+
+        let full_dims = attend::Dims {
+            heads: heads_q,
+            kv_heads: heads_kv,
+            head_dim,
+            scale: full_scale,
+            eps,
+            rot_dims,
+            freq_base,
+            row_splits: 1,
+        };
+        let swa_dims = attend::Dims {
+            heads: heads_q,
+            kv_heads: heads_kv,
+            head_dim,
+            scale: swa_scale,
+            eps,
+            rot_dims,
+            freq_base: freq_base_swa,
+            row_splits: 1,
+        };
+
+        let mut layers = Vec::with_capacity(block_count);
+        let mut attn_slot_dims = Vec::with_capacity(block_count);
+        let mut attn_slot_window = Vec::with_capacity(block_count);
+        for (i, &swa) in is_swa.iter().enumerate() {
+            let stem = format!("blk.{i}");
+            layers.push(Layer {
+                norms: [
+                    Some(format!("{stem}.attn_norm.weight")),
+                    Some(format!("{stem}.ffn_norm.weight")),
+                ],
+                site: Site::Plain,
+                mixer: Mixer::Attend {
+                    scoring: Scoring::Rotary { stem: stem.clone() },
+                    slot: i,
+                },
+                forward: Forward::Routed(moe::Names {
+                    router: format!("{stem}.ffn_gate_inp.weight"),
+                    rule: moe::Router::SoftmaxOnly,
+                    stacks: ["gate", "up", "down"]
+                        .map(|part| format!("{stem}.ffn_{part}_exps.weight")),
+                    shared: [String::new(), String::new(), String::new()],
+                }),
+            });
+            attn_slot_dims.push(if swa { swa_dims } else { full_dims });
+            attn_slot_window.push(if swa && swa_window > 0 {
+                Some(swa_window)
+            } else {
+                None
+            });
+        }
+
+        let weights = MetalWeights::from_map(map);
+        let alloc = Zeroed(OnMetal(&ctx));
+        let proj_w = heads_q * head_dim + 2 * heads_kv * head_dim;
+        let read_w = heads_q * head_dim;
+        let core = Core::new(
+            &alloc,
+            Widths {
+                rows: max_chunk,
+                hidden,
+                streams: 1,
+                proj: proj_w,
+                conv: 1,
+                read: read_w,
+                product: 0,
+                vocab,
+                fixup: 4,
+            },
+        )?;
+        let state = State::new(
+            &alloc,
+            Slots {
+                delta: 0,
+                ring: 0,
+                record: 0,
+                attend: block_count,
+                plane: cache_rows * heads_kv * head_dim * 2,
+                rows: cache_rows,
+            },
+        )?;
+        let moe_dims = moe::Dims {
+            hidden,
+            inner: expert_ff,
+            experts,
+            used,
+            gated_shared: false,
+        };
+        let moe_scratch = moe::Scratch::new(&alloc, moe_dims, max_chunk)?;
+        let attn_query = ctx.allocate(max_chunk * heads_q * head_dim * 4)?;
+        let attn_part = full_dims.row_part_bytes(max_chunk)?;
+        let attn_part = ctx.allocate(attn_part)?;
+        let inv_freq = ctx.upload(&f32_bytes(&full_inv_freq))?;
+        let inv_freq_swa = Some(ctx.upload(&f32_bytes(&swa_inv_freq))?);
+        let pos_buf = ctx.upload(&0i32.to_le_bytes())?;
+        let kv_len_buf = ctx.upload(&1i32.to_le_bytes())?;
+        let attn_status = ctx.upload(&0i32.to_le_bytes())?;
+
+        let frame = MetalFrame::new(ctx.frame());
+        let runner = Self {
+            ctx,
+            frame,
+            weights,
+            layers,
+            delta_dims: None,
+            attn_dims: Some(full_dims),
+            attn_slot_dims,
+            attn_slot_window,
+            attn_slot_swa: is_swa,
+            moe: Some((moe_dims, moe_scratch)),
+            shared_ffn: None,
+            core,
+            state,
+            attn_query,
+            attn_part,
+            inv_freq,
+            inv_freq_swa,
+            pos_buf,
+            kv_len_buf,
+            attn_status,
+            hidden,
+            vocab,
+            eps,
+            max_chunk,
+            cache_rows,
+            family: "mellum",
+        };
+
+        let map_view = runner.io(false).map();
+        for layer in &runner.layers {
+            layer.check_with(&map_view, None, runner.attn_dims)?;
+        }
+        let _ = map_view.native("output.weight")?;
+        let _ = map_view.raw("output_norm.weight")?;
+        let _ = runner
+            .weights
+            .dequantize_row(runner.family, "token_embd.weight", 0)?;
+
+        Ok(runner)
+    }
+
     pub(crate) fn vocab(&self) -> usize {
         self.vocab
     }
@@ -227,6 +502,14 @@ impl MetalStepRunner {
 
     pub(crate) fn cache_rows(&self) -> usize {
         self.cache_rows
+    }
+
+    pub(crate) fn live_bytes(&self) -> usize {
+        self.ctx.live_bytes()
+    }
+
+    pub(crate) fn live_buffers(&self) -> usize {
+        self.ctx.live_buffers()
     }
 
     /// Resets every carried DeltaNet ring/record and KV cache plane on the GPU.
@@ -296,7 +579,7 @@ impl MetalStepRunner {
                     .write(0, &((pos + 1) as i32).to_le_bytes())?;
             }
             self.core.resid[0].write(0, &f32_bytes(&host_rows))?;
-            walk::visits(&Walk(self), n, pos, |_, _| Ok(()))?;
+            walk::visits(&mut Walk(self), n, pos, |_, _| Ok(()))?;
             self.frame.drain()?;
             self.check_status_words()?;
             offset += n;
@@ -319,7 +602,7 @@ impl MetalStepRunner {
         self.kv_len_buf
             .write(0, &((pos + 1) as i32).to_le_bytes())?;
         self.core.resid[0].write(0, &f32_bytes(&row))?;
-        walk::visits(&Walk(self), 1, pos, |_, _| Ok(()))?;
+        walk::visits(&mut Walk(self), 1, pos, |_, _| Ok(()))?;
         {
             let io = self.io(false);
             let cur = self.core.cur.get();
@@ -412,16 +695,36 @@ impl Model<Metal> for MetalStepRunner {
         n: usize,
         p0: usize,
     ) -> Result<(attend::Dims, AttendRows<'_, Metal>, At<'_, Metal>), EngError> {
-        let dims = self.attn_dims.ok_or_else(|| {
-            EngError::BadRequest(format!("{}: no attention dims configured", self.family))
-        })?;
+        self.attend_slot(0, n, p0)
+    }
+
+    fn attend_slot(
+        &self,
+        slot: usize,
+        n: usize,
+        p0: usize,
+    ) -> Result<(attend::Dims, AttendRows<'_, Metal>, At<'_, Metal>), EngError> {
+        let dims = self
+            .attn_slot_dims
+            .get(slot)
+            .copied()
+            .or(self.attn_dims)
+            .ok_or_else(|| {
+                EngError::BadRequest(format!("{}: no attention dims configured", self.family))
+            })?;
+        let use_swa = self.attn_slot_swa.get(slot).copied().unwrap_or(false);
+        let inv_freq = if use_swa {
+            self.inv_freq_swa.as_ref().unwrap_or(&self.inv_freq)
+        } else {
+            &self.inv_freq
+        };
         let rows = AttendRows {
             input: self.core.normed_rows(),
             proj: &self.core.proj,
             query: &self.attn_query,
             attended: Rows::both(&self.core.read_q8, &self.core.read),
             part: &self.attn_part,
-            inv_freq: &self.inv_freq,
+            inv_freq,
             out: &self.core.mix_out,
             q8: None,
         };
@@ -437,14 +740,18 @@ impl Model<Metal> for MetalStepRunner {
         Ok((dims, rows, at))
     }
 
-    fn routed(
+    fn attend_window(&self, slot: usize) -> Option<usize> {
+        self.attn_slot_window.get(slot).copied().flatten()
+    }
+
+    fn routed_opt(
         &self,
         n: usize,
     ) -> Result<
         (
             (moe::Dims, Join),
             &moe::Scratch<MetalBuffer>,
-            ffn::Scratch<'_, Metal>,
+            Option<ffn::Scratch<'_, Metal>>,
         ),
         EngError,
     > {
@@ -454,26 +761,25 @@ impl Model<Metal> for MetalStepRunner {
                 self.family
             )));
         };
-        let Some((shared_inner, gate_up, act, act_q8)) = &self.shared_ffn else {
-            return Err(EngError::BadRequest(format!(
-                "{}: no shared expert scratch configured",
-                self.family
-            )));
-        };
-        let ld = 2 * *shared_inner;
-        let dst = gate_up.range(0, n * ld * 4)?;
-        let shared = ffn::Scratch {
-            gate: Out {
-                dst,
-                ld,
-                col_off: 0,
-            },
-            up: Out {
-                dst,
-                ld,
-                col_off: *shared_inner,
-            },
-            act: Rows::both(act_q8, act),
+        let shared = match &self.shared_ffn {
+            Some((shared_inner, gate_up, act, act_q8)) => {
+                let ld = 2 * *shared_inner;
+                let dst = gate_up.range(0, n * ld * 4)?;
+                Some(ffn::Scratch {
+                    gate: Out {
+                        dst,
+                        ld,
+                        col_off: 0,
+                    },
+                    up: Out {
+                        dst,
+                        ld,
+                        col_off: *shared_inner,
+                    },
+                    act: Rows::both(act_q8, act),
+                })
+            }
+            None => None,
         };
         Ok(((*dims, Join::Swiglu), scratch, shared))
     }
@@ -986,6 +1292,248 @@ mod tests {
         );
         stepper.reset().expect("stepper reset");
         assert_eq!(stepper.fed(), 0);
+    }
+
+    fn write_synthetic_mellum_gguf(path: &Path) {
+        let hidden = 256usize;
+        let ff = 256usize;
+        let vocab = 64usize;
+        let experts = 4usize;
+        let used = 2usize;
+        let head_dim = 128usize;
+        let hq = 4usize;
+        let hkv = 2usize;
+
+        struct TensorSpec {
+            name: String,
+            dims: Vec<u64>,
+            ggml_type: u32,
+            data: Vec<u8>,
+        }
+        let mut tensors: Vec<TensorSpec> = Vec::new();
+        let add_f32 = |ts: &mut Vec<TensorSpec>, name: String, dims: Vec<u64>, vals: &[f32]| {
+            ts.push(TensorSpec {
+                name,
+                dims,
+                ggml_type: 0,
+                data: f32_bytes(vals),
+            });
+        };
+        let add_q8 = |ts: &mut Vec<TensorSpec>, name: String, dims: Vec<u64>, seed: u64| {
+            let cols = dims[0] as usize;
+            let rows: usize = dims[1..].iter().map(|&d| d as usize).product();
+            ts.push(TensorSpec {
+                name,
+                dims,
+                ggml_type: 8, // Q8_0
+                data: make_quant_bytes(MetalQuantType::Q80, rows, cols, seed),
+            });
+        };
+
+        add_q8(
+            &mut tensors,
+            "token_embd.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            31,
+        );
+        add_q8(
+            &mut tensors,
+            "output.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            32,
+        );
+        let ones_h: Vec<f32> = (0..hidden).map(|i| 0.9 + (i % 7) as f32 * 0.03).collect();
+        let qk_norm: Vec<f32> = (0..head_dim).map(|i| 0.9 + (i % 5) as f32 * 0.03).collect();
+        add_f32(
+            &mut tensors,
+            "output_norm.weight".into(),
+            vec![hidden as u64],
+            &ones_h,
+        );
+
+        for idx in 0..2usize {
+            let stem = format!("blk.{idx}");
+            let base = 400 + (idx as u64) * 20;
+            add_f32(
+                &mut tensors,
+                format!("{stem}.attn_norm.weight"),
+                vec![hidden as u64],
+                &ones_h,
+            );
+            add_f32(
+                &mut tensors,
+                format!("{stem}.ffn_norm.weight"),
+                vec![hidden as u64],
+                &ones_h,
+            );
+            add_q8(
+                &mut tensors,
+                format!("{stem}.attn_q.weight"),
+                vec![hidden as u64, (hq * head_dim) as u64],
+                base + 1,
+            );
+            add_q8(
+                &mut tensors,
+                format!("{stem}.attn_k.weight"),
+                vec![hidden as u64, (hkv * head_dim) as u64],
+                base + 2,
+            );
+            add_q8(
+                &mut tensors,
+                format!("{stem}.attn_v.weight"),
+                vec![hidden as u64, (hkv * head_dim) as u64],
+                base + 3,
+            );
+            add_q8(
+                &mut tensors,
+                format!("{stem}.attn_output.weight"),
+                vec![(hq * head_dim) as u64, hidden as u64],
+                base + 4,
+            );
+            add_f32(
+                &mut tensors,
+                format!("{stem}.attn_q_norm.weight"),
+                vec![head_dim as u64],
+                &qk_norm,
+            );
+            add_f32(
+                &mut tensors,
+                format!("{stem}.attn_k_norm.weight"),
+                vec![head_dim as u64],
+                &qk_norm,
+            );
+            let router_w: Vec<f32> = (0..experts * hidden)
+                .map(|i| (((i * 19 + idx * 13 + 5) % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            add_f32(
+                &mut tensors,
+                format!("{stem}.ffn_gate_inp.weight"),
+                vec![hidden as u64, experts as u64],
+                &router_w,
+            );
+            add_q8(
+                &mut tensors,
+                format!("{stem}.ffn_gate_exps.weight"),
+                vec![hidden as u64, ff as u64, experts as u64],
+                base + 5,
+            );
+            add_q8(
+                &mut tensors,
+                format!("{stem}.ffn_up_exps.weight"),
+                vec![hidden as u64, ff as u64, experts as u64],
+                base + 6,
+            );
+            add_q8(
+                &mut tensors,
+                format!("{stem}.ffn_down_exps.weight"),
+                vec![ff as u64, hidden as u64, experts as u64],
+                base + 7,
+            );
+        }
+
+        let tokens: Vec<String> = (0..vocab).map(|i| format!("tok_{i}")).collect();
+        let mut kv = Vec::new();
+        write_kv_str(&mut kv, "general.architecture", "mellum");
+        write_kv_u32(&mut kv, "general.alignment", 32);
+        write_kv_u32(&mut kv, "mellum.block_count", 2);
+        write_kv_u32(&mut kv, "mellum.context_length", 1024);
+        write_kv_u32(&mut kv, "mellum.embedding_length", hidden as u32);
+        write_kv_u32(&mut kv, "mellum.expert_feed_forward_length", ff as u32);
+        write_kv_u32(&mut kv, "mellum.expert_count", experts as u32);
+        write_kv_u32(&mut kv, "mellum.expert_used_count", used as u32);
+        write_kv_u32(&mut kv, "mellum.attention.head_count", hq as u32);
+        write_kv_u32(&mut kv, "mellum.attention.head_count_kv", hkv as u32);
+        write_kv_u32(&mut kv, "mellum.attention.key_length", head_dim as u32);
+        write_kv_u32(&mut kv, "mellum.attention.value_length", head_dim as u32);
+        write_kv_f32(&mut kv, "mellum.attention.layer_norm_rms_epsilon", 1e-6);
+        write_kv_u32(&mut kv, "mellum.attention.sliding_window", 3);
+        // sliding_window_pattern: [true, false] (bool array elem_type = 7)
+        write_gguf_str(&mut kv, "mellum.attention.sliding_window_pattern");
+        kv.extend_from_slice(&9u32.to_le_bytes());
+        kv.extend_from_slice(&7u32.to_le_bytes());
+        kv.extend_from_slice(&2u64.to_le_bytes());
+        kv.extend_from_slice(&[1u8, 0u8]);
+        write_kv_str(&mut kv, "mellum.rope.scaling.type", "yarn");
+        write_kv_f32(&mut kv, "mellum.rope.scaling.factor", 16.0);
+        write_kv_u32(&mut kv, "mellum.rope.scaling.original_context_length", 64);
+        write_kv_f32(&mut kv, "mellum.rope.freq_base", 500_000.0);
+        write_kv_f32(&mut kv, "mellum.rope.freq_base_swa", 500_000.0);
+        write_kv_str_array(&mut kv, "tokenizer.ggml.tokens", &tokens);
+        let total_kv = 21u64;
+
+        let mut header = Vec::new();
+        header.extend_from_slice(b"GGUF");
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        header.extend_from_slice(&total_kv.to_le_bytes());
+        header.extend_from_slice(&kv);
+
+        let mut data_off = 0u64;
+        for t in &tensors {
+            write_gguf_str(&mut header, &t.name);
+            header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+            for &d in &t.dims {
+                header.extend_from_slice(&d.to_le_bytes());
+            }
+            header.extend_from_slice(&t.ggml_type.to_le_bytes());
+            header.extend_from_slice(&data_off.to_le_bytes());
+            let padded = (t.data.len() as u64).next_multiple_of(32);
+            data_off += padded;
+        }
+        let header_padded = header.len().next_multiple_of(32);
+        header.resize(header_padded, 0);
+
+        let mut file = std::fs::File::create(path).expect("create synthetic mellum gguf");
+        file.write_all(&header).expect("write header");
+        for t in &tensors {
+            file.write_all(&t.data).expect("write tensor");
+            let pad = t.data.len().next_multiple_of(32) - t.data.len();
+            if pad > 0 {
+                file.write_all(&vec![0u8; pad]).expect("write pad");
+            }
+        }
+        let min_len = 65_536usize;
+        let cur_len = header.len() + data_off as usize;
+        if cur_len < min_len {
+            file.write_all(&vec![0u8; min_len - cur_len])
+                .expect("write page pad");
+        }
+        file.flush().expect("flush synthetic mellum gguf");
+    }
+
+    #[test]
+    fn metal_runner_opens_synthetic_mellum_gguf_and_matches_decode_prefill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-mellum.gguf");
+        write_synthetic_mellum_gguf(&path);
+
+        let mut runner = MetalStepRunner::open_gguf_mellum(&path, 16, 4).expect("open_gguf_mellum");
+        assert_eq!(runner.vocab(), 64);
+        assert_eq!(runner.hidden(), 256);
+        assert_eq!(runner.cache_rows(), 16);
+
+        // 6 tokens crosses the sliding window of 3 on layer 0 and tests full YaRN on layer 1.
+        let prompt = [5u32, 12, 29, 44, 7, 19];
+        let mut seq_last = Vec::new();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            seq_last = runner.decode_logits(tok, pos).expect("mellum seq decode");
+        }
+
+        runner.reset().expect("reset");
+        let mut stepper = MetalTokenStepper::new(runner);
+        stepper.feed_rows(&prompt[..5]).expect("mellum feed_rows");
+        assert_eq!(stepper.fed(), 5);
+        let prefill_last = stepper.logits(prompt[5]).expect("mellum logits");
+        assert_eq!(stepper.fed(), 6);
+
+        let mut max_diff = 0.0f32;
+        for (&a, &b) in prefill_last.iter().zip(&seq_last) {
+            max_diff = max_diff.max((a - b).abs());
+        }
+        assert!(
+            max_diff <= 5e-4,
+            "mellum prefill+decode vs sequential decode max_diff={max_diff}"
+        );
     }
 
     #[test]

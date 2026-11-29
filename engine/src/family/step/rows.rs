@@ -413,11 +413,11 @@ pub(crate) trait Device: Copy + 'static {
         shape: RouteShape,
         x: Self::Range<'_>,
         w: Self::Range<'_>,
-        w_shared: Self::Range<'_>,
+        w_shared: Option<Self::Range<'_>>,
         logits: Self::Range<'_>,
         ids: Self::Range<'_>,
         weights: Self::Range<'_>,
-        shared_gate: Self::Range<'_>,
+        shared_gate: Option<Self::Range<'_>>,
         status: Self::Range<'_>,
     ) -> Result<(), EngError>;
 
@@ -1641,11 +1641,11 @@ impl Device for Cuda {
         shape: RouteShape,
         x: DeviceRange<'_>,
         w: DeviceRange<'_>,
-        w_shared: DeviceRange<'_>,
+        w_shared: Option<DeviceRange<'_>>,
         logits: DeviceRange<'_>,
         ids: DeviceRange<'_>,
         weights: DeviceRange<'_>,
-        shared_gate: DeviceRange<'_>,
+        shared_gate: Option<DeviceRange<'_>>,
         status: DeviceRange<'_>,
     ) -> Result<(), EngError> {
         io.ctx.router(
@@ -1658,15 +1658,12 @@ impl Device for Cuda {
                     top_k: shape.top_k,
                 },
                 x,
-                weights: CudaRouterWeights {
-                    w,
-                    w_shared: Some(w_shared),
-                },
+                weights: CudaRouterWeights { w, w_shared },
                 logits,
                 out: CudaRouterOut {
                     ids,
                     weights,
-                    shared_gate: Some(shared_gate),
+                    shared_gate,
                     status,
                 },
             },
@@ -3000,11 +2997,11 @@ impl Device for Metal {
         shape: RouteShape,
         x: MetalRange<'_>,
         w: MetalRange<'_>,
-        w_shared: MetalRange<'_>,
+        w_shared: Option<MetalRange<'_>>,
         logits: MetalRange<'_>,
         ids: MetalRange<'_>,
         weights: MetalRange<'_>,
-        shared_gate: MetalRange<'_>,
+        shared_gate: Option<MetalRange<'_>>,
         status: MetalRange<'_>,
     ) -> Result<(), EngError> {
         io.stream.borrow_mut().router(MetalRouterCall {
@@ -3015,15 +3012,12 @@ impl Device for Metal {
                 top_k: shape.top_k,
             },
             x,
-            weights: MetalRouterWeights {
-                w,
-                w_shared: Some(w_shared),
-            },
+            weights: MetalRouterWeights { w, w_shared },
             logits,
             out: MetalRouterOut {
                 ids,
                 weights,
-                shared_gate: Some(shared_gate),
+                shared_gate,
                 status,
             },
         })
@@ -3303,13 +3297,18 @@ impl Device for Metal {
             cache.k.range(0, cache.k.bytes())?,
             cache.v.range(0, cache.v.bytes())?,
         );
+        let has_gate = ld == dims.heads * 2 * dims.head_dim + 2 * dims.kv_heads * dims.head_dim;
+        let span = match cache.window {
+            Some(w) if w > 0 => MetalAttnSpan { window: w, ring: 0 },
+            _ => MetalAttnSpan::FULL,
+        };
         let prep_shape = MetalAttnPrepShape {
             m: n,
             n_head: dims.heads,
             n_kv_head: dims.kv_heads,
             head_dim: dims.head_dim,
             n_rot: dims.rot_dims,
-            has_gate: true,
+            has_gate,
             slot: MetalSlotMode::Position,
             rows: cache_rows,
             ld,
@@ -3348,10 +3347,10 @@ impl Device for Metal {
                 })?;
                 frame.attn_decode(MetalAttnDecodeCall {
                     shape: decode_shape,
-                    span: MetalAttnSpan::FULL,
+                    span,
                     scale: dims.scale,
                     q: query,
-                    proj: Some(proj),
+                    proj: has_gate.then_some(proj),
                     k_cache,
                     v_cache,
                     kv_len,
@@ -3374,11 +3373,11 @@ impl Device for Metal {
                 })?;
                 frame.attn_decode_chunk(MetalAttnDecodeChunkCall {
                     shape: decode_shape,
-                    span: MetalAttnSpan::FULL,
+                    span,
                     scale: dims.scale,
                     kv_len: p0 + 1,
                     q: query,
-                    proj: Some(proj),
+                    proj: has_gate.then_some(proj),
                     k_cache,
                     v_cache,
                     sinks: None,

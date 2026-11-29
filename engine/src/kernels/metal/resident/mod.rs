@@ -15,6 +15,7 @@ pub(crate) mod attn_prep;
 pub(crate) mod dense_gemm;
 pub(crate) mod dense_gemv;
 pub(crate) mod depth_attention;
+pub(crate) mod fp_quant_matvec;
 pub(crate) mod gdn_conv;
 pub(crate) mod gdn_delta;
 pub(crate) mod gguf_matvec;

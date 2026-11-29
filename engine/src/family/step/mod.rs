@@ -107,6 +107,12 @@ pub(crate) mod ffn;
     allow(dead_code, reason = "staged step seam for Metal families")
 )]
 pub(crate) mod head;
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[allow(
+    dead_code,
+    reason = "staged Metal projection accelerator for safetensors families"
+)]
+pub(crate) mod inkling_metal;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod keep;
 #[allow(
@@ -114,6 +120,13 @@ pub(crate) mod keep;
     reason = "host builds compile and test the shared step state layout; CUDA families adopt it incrementally"
 )]
 pub(crate) mod layout;
+#[cfg(all(
+    test,
+    feature = "native-metal",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+mod metal_qual;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 #[allow(dead_code, reason = "staged Metal step runner for GGUF families")]
 pub(crate) mod metal_runner;

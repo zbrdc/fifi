@@ -374,12 +374,13 @@ impl<D: Device> Clone for AttendRows<'_, D> {
 
 impl<D: Device> Copy for AttendRows<'_, D> {}
 
-/// The key and value planes of one visit, `rows` rows deep.
+/// The key and value planes of one visit, `rows` rows deep, with optional sliding window.
 pub(crate) struct Cache<'a, D: Device = DefaultDevice> {
     pub(crate) slot: usize,
     pub(crate) k: &'a D::Buffer,
     pub(crate) v: &'a D::Buffer,
     pub(crate) rows: usize,
+    pub(crate) window: Option<usize>,
 }
 
 impl<D: Device> Clone for Cache<'_, D> {
@@ -826,6 +827,7 @@ mod tests {
                         k,
                         v,
                         rows: CACHE_ROWS,
+                        window: None,
                     },
                     n,
                     At::Chunk { p0, sm_count },
@@ -871,6 +873,7 @@ mod tests {
                             k,
                             v,
                             rows: CACHE_ROWS,
+                            window: None,
                         },
                         1,
                         At::Row {
