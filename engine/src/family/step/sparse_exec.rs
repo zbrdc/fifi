@@ -341,6 +341,18 @@ impl SparseExec {
         self.counts.range(0, self.geom.n_kv_head * 4)
     }
 
+    pub(crate) fn scores_buffer(&self) -> &DeviceBuffer {
+        &self.scores
+    }
+
+    pub(crate) fn indices_buffer(&self) -> &DeviceBuffer {
+        &self.indices
+    }
+
+    pub(crate) fn counts_buffer(&self) -> &DeviceBuffer {
+        &self.counts
+    }
+
     /// Private decode status word (`u32` mask; read via `sparse_decode::status_refused`).
     pub(crate) fn status_range(&self) -> Result<DeviceRange<'_>, EngError> {
         self.status.range(0, 4)

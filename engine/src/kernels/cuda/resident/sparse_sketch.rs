@@ -20,10 +20,6 @@
 //! (which would latch the backend). Local rules carry the tag `sparse_sketch: <rule>` or
 //! `sparse_sketch_chunk: <rule>`; size, alignment and overlap are refused by `require_fit` and
 //! `require_apart` with their own texts.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for the resident decode step")
-)]
 
 use std::ffi::c_int;
 

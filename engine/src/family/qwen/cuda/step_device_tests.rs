@@ -1631,9 +1631,15 @@ fn card_reports_where_an_exact_chunk_leaves_the_exact_row() {
         .collect();
     let prefix = ids.len() / 2;
     let mut carried = |rows: usize| -> Vec<Vec<f32>> {
-        let mut card =
-            LoopStep::open_model_with_kv(ctx.clone(), &loaded, &model, routing, ids.len() + 1, false)
-                .unwrap();
+        let mut card = LoopStep::open_model_with_kv(
+            ctx.clone(),
+            &loaded,
+            &model,
+            routing,
+            ids.len() + 1,
+            false,
+        )
+        .unwrap();
         card.set_exact(true);
         for (pos, &token) in ids[..prefix].iter().enumerate() {
             let row = projector.rows(&embd, &[token]).unwrap();
@@ -2796,4 +2802,727 @@ fn card_chunk_of_one_against_the_decode_walk() {
         walk_rows == chunk_rows,
         "a one-row chunk and a decode step differ: worst |diff| {worst}"
     );
+}
+
+#[test]
+fn dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay() {
+    use super::step::LoopStep;
+    use crate::family::project::cuda::{CudaWeight, CudaWeights};
+    use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends};
+    use crate::family::qwen::sensenova::RopePlan;
+    use crate::family::qwen::sensenova::weights::LoopShape;
+    use crate::family::step::dormant_exec::{DormantExecConfig, DormantMode};
+    use crate::kernels::cuda::QuantTensor;
+    use crate::weights::GgufType;
+
+    if !device_present("dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay") {
+        return;
+    }
+
+    const HIDDEN: usize = 256;
+    const FF: usize = 512;
+    const HQ: usize = 16;
+    const HKV: usize = 2;
+    const HD: usize = 256;
+    const VOCAB: usize = 256;
+    const CACHE_ROWS: usize = 1536;
+
+    fn lcg_f32(state: &mut u64) -> f32 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((*state >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+    }
+
+    fn q8_0_weight(
+        ctx: &CudaContext,
+        name: &str,
+        rows: usize,
+        k: usize,
+        seed: u64,
+        scale: f32,
+    ) -> CudaWeight {
+        let blocks_per_row = k / 32;
+        let row_bytes = blocks_per_row * 34;
+        let source_len = rows * row_bytes;
+        let mut data = vec![0u8; source_len];
+        let mut rng = seed;
+        let scale_bits = half::f16::from_f32(scale).to_le_bytes();
+        for row in 0..rows {
+            for blk in 0..blocks_per_row {
+                let off = row * row_bytes + blk * 34;
+                data[off..off + 2].copy_from_slice(&scale_bits);
+                for j in 0..32 {
+                    let q = (lcg_f32(&mut rng) * 48.0).round().clamp(-64.0, 63.0) as i8;
+                    data[off + 2 + j] = q as u8;
+                }
+            }
+        }
+        let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+            dst.copy_from_slice(&data[at..at + dst.len()]);
+            Ok(())
+        };
+        let weight = ctx
+            .upload_native(
+                QuantTensor {
+                    name: "synth",
+                    ty: GgufType::Q80,
+                    n_rows: rows,
+                    k,
+                    source_len,
+                },
+                1 << 20,
+                &mut read,
+            )
+            .unwrap();
+        CudaWeight::Native {
+            name: name.to_owned(),
+            weight,
+        }
+    }
+
+    fn raw_f32(ctx: &CudaContext, name: &str, vals: &[f32]) -> CudaWeight {
+        let bytes = le_f32(vals);
+        CudaWeight::Raw {
+            name: name.to_owned(),
+            ty: GgufType::F32,
+            buffer: ctx.upload(&bytes).unwrap(),
+        }
+    }
+
+    let ctx = Rc::new(CudaContext::new().unwrap());
+    let shape = LoopShape {
+        hidden: HIDDEN,
+        feed_forward: FF,
+        heads_q: HQ,
+        heads_kv: HKV,
+        head_dim: HD,
+        delta_key_heads: 2,
+        delta_key_dim: 128,
+        delta_value_heads: 4,
+        delta_value_dim: 128,
+        conv_kernel: 4,
+        vocab: VOCAB,
+        context: CACHE_ROWS,
+        eps: 1e-6,
+    };
+    let visits: Vec<Visit> = every_nth_attends(4, 4);
+    let model = Model {
+        family: "sensenova",
+        shape,
+        visits,
+        blocks: Blocks {
+            split_delta_inputs: false,
+            experts: false,
+        },
+        experts: None,
+        rope: RopePlan {
+            dims: 64,
+            sections: [32, 0, 0, 0],
+            freq_base: 10000.0,
+            factor: 1.0,
+            original_context: CACHE_ROWS,
+        },
+    };
+    let routing = super::step::Routing {
+        pre_scale: 1.0,
+        iterations: 1,
+        fixed_identity: false,
+    };
+
+    let mut weights_vec = Vec::new();
+    let ones_h = vec![1.0_f32; HIDDEN];
+    let ones_hd = vec![1.0_f32; HD];
+    let ones_vd = vec![1.0_f32; shape.delta_value_dim];
+    weights_vec.push(q8_0_weight(&ctx, "output.weight", VOCAB, HIDDEN, 101, 0.01));
+    weights_vec.push(raw_f32(&ctx, "output_norm.weight", &ones_h));
+    for b in 0..4usize {
+        let stem = format!("blk.{b}");
+        weights_vec.push(raw_f32(&ctx, &format!("{stem}.attn_norm.weight"), &ones_h));
+        weights_vec.push(raw_f32(
+            &ctx,
+            &format!("{stem}.post_attention_norm.weight"),
+            &ones_h,
+        ));
+        weights_vec.push(q8_0_weight(
+            &ctx,
+            &format!("{stem}.ffn_gate.weight"),
+            FF,
+            HIDDEN,
+            200 + b as u64,
+            0.002,
+        ));
+        weights_vec.push(q8_0_weight(
+            &ctx,
+            &format!("{stem}.ffn_up.weight"),
+            FF,
+            HIDDEN,
+            300 + b as u64,
+            0.002,
+        ));
+        weights_vec.push(q8_0_weight(
+            &ctx,
+            &format!("{stem}.ffn_down.weight"),
+            HIDDEN,
+            FF,
+            400 + b as u64,
+            0.002,
+        ));
+        if b < 3 {
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_qkv_gate.weight"),
+                shape.qkvz_dim(),
+                HIDDEN,
+                500 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.ssm_beta_alpha.weight"),
+                2 * shape.delta_value_heads,
+                HIDDEN,
+                600 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.ssm_out.weight"),
+                HIDDEN,
+                shape.delta_inner(),
+                700 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.ssm_conv1d.weight"),
+                &vec![0.1_f32; shape.conv_dim() * shape.conv_kernel],
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.ssm_a"),
+                &vec![-0.2_f32; shape.delta_value_heads],
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.ssm_dt.bias"),
+                &vec![0.05_f32; shape.delta_value_heads],
+            ));
+            weights_vec.push(raw_f32(&ctx, &format!("{stem}.ssm_norm.weight"), &ones_vd));
+        } else {
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_q.weight"),
+                2 * HQ * HD,
+                HIDDEN,
+                801,
+                0.0015,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_k.weight"),
+                HKV * HD,
+                HIDDEN,
+                802,
+                0.0015,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_v.weight"),
+                HKV * HD,
+                HIDDEN,
+                803,
+                0.0015,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_output.weight"),
+                HIDDEN,
+                HQ * HD,
+                804,
+                0.001,
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.attn_q_norm.weight"),
+                &ones_hd,
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.attn_k_norm.weight"),
+                &ones_hd,
+            ));
+        }
+    }
+    let loaded = CudaWeights::from_weights(weights_vec).unwrap();
+
+    let mut rng = 0x9988_7766_5544_3322_u64;
+    let total_tokens = 1280;
+    let embed_all: Vec<f32> = (0..total_tokens * HIDDEN)
+        .map(|_| 0.25 * lcg_f32(&mut rng))
+        .collect();
+    let row_of = |pos: usize| &embed_all[pos * HIDDEN..(pos + 1) * HIDDEN];
+
+    let spill_dir_d = tempfile::tempdir().unwrap();
+    let cfg_exact = DormantExecConfig {
+        mode: DormantMode::Exact,
+        block_tokens: 128,
+        sink_blocks: 1,
+        recent_blocks: 2,
+        low_watermark_blocks: 4,
+        high_watermark_blocks: 6,
+        top_k: 128,
+        adaptive_every: 0,
+        min_top_k: 128,
+        max_top_k: 512,
+        target_mass: 0.97,
+        rank: 16,
+        sink: 4,
+        recent: 64,
+        ema_decay: 0.75,
+        stall_threshold: 0.10,
+        zero_evicted: true,
+        compact_vram: false,
+        park_budget_bytes: 256 * 1024,
+        nvme_dir: Some(spill_dir_d.path().to_path_buf()),
+    };
+
+    let mut arm_b = LoopStep::open_model_with_dormant(
+        ctx.clone(),
+        &loaded,
+        &model,
+        routing,
+        CACHE_ROWS,
+        true,
+        None,
+    )
+    .unwrap();
+    let mut arm_d = LoopStep::open_model_with_dormant(
+        ctx.clone(),
+        &loaded,
+        &model,
+        routing,
+        CACHE_ROWS,
+        true,
+        Some(cfg_exact.clone()),
+    )
+    .unwrap();
+
+    // 1. Short decode checks CUDA Graph replay in graph-eligible regime (pos < sink + recent).
+    for pos in 0..4usize {
+        arm_d.decode(row_of(pos), pos).unwrap();
+    }
+    arm_d.stream().synchronize().unwrap();
+    assert!(
+        arm_d.replayed(),
+        "Arm D must replay CUDA graph in short graph-eligible regime"
+    );
+    arm_d.reset().unwrap();
+
+    // 2. Multi-cycle lifecycle: Arm D (evict + zero + NVMe spill + recall) == Arm B bit-for-bit.
+    arm_b.prefill(&embed_all[..896 * HIDDEN], 0).unwrap();
+    arm_d.prefill(&embed_all[..896 * HIDDEN], 0).unwrap();
+    let kept_b = arm_b.keep(896).unwrap();
+    let kept_d = arm_d.keep(896).unwrap();
+
+    // Continue prefill to 1024 (triggers eviction #1 in Arm D).
+    arm_b
+        .prefill(&embed_all[896 * HIDDEN..1024 * HIDDEN], 896)
+        .unwrap();
+    arm_d
+        .prefill(&embed_all[896 * HIDDEN..1024 * HIDDEN], 896)
+        .unwrap();
+
+    // Cycle 1 decode 1024..1160 (triggers restoration #1 at 1024 and eviction #2 at 1152).
+    for pos in 1024..1160usize {
+        arm_b.decode(row_of(pos), pos).unwrap();
+        arm_d.decode(row_of(pos), pos).unwrap();
+        let lb = drain_row(&ctx, &arm_b);
+        let ld = drain_row(&ctx, &arm_d);
+        assert!(
+            !arm_d.replayed(),
+            "Arm D must not attempt graph replay past high watermark"
+        );
+        assert_eq!(
+            max_abs_diff(&lb, &ld),
+            0.0,
+            "Cycle 1 Arm D vs Arm B mismatch at pos {pos}"
+        );
+    }
+
+    // Simulate cancellation and prefix reuse via put_back(896).
+    arm_b.put_back(&kept_b).unwrap();
+    arm_d.put_back(&kept_d).unwrap();
+
+    // Cycle 2 branch decode 896..1200 (crosses 1024 eviction #3 -> restoration #2 -> 1152 eviction #4 -> restoration #3).
+    for pos in 896..1200usize {
+        // Flip embedding slightly on branch to test fresh path after cancellation.
+        let mut branch_row = row_of(pos).to_vec();
+        branch_row[0] *= -1.0;
+        arm_b.decode(&branch_row, pos).unwrap();
+        arm_d.decode(&branch_row, pos).unwrap();
+        let lb = drain_row(&ctx, &arm_b);
+        let ld = drain_row(&ctx, &arm_d);
+        assert_eq!(
+            max_abs_diff(&lb, &ld),
+            0.0,
+            "Cycle 2 post-put_back Arm D vs Arm B mismatch at pos {pos}"
+        );
+    }
+
+    let rep_d = arm_d.dormant_report().unwrap();
+    assert!(
+        rep_d.blocks_demoted > 0,
+        "expected demotions in Arm D: {rep_d:?}"
+    );
+    assert!(
+        rep_d.blocks_promoted > 0,
+        "expected promotions in Arm D: {rep_d:?}"
+    );
+    assert!(
+        rep_d.nvme_write_bytes > 0,
+        "expected NVMe writes in Arm D: {rep_d:?}"
+    );
+    assert!(
+        rep_d.nvme_read_bytes > 0,
+        "expected NVMe reads in Arm D: {rep_d:?}"
+    );
+
+    arm_d.reset().unwrap();
+    for pos in 0..4usize {
+        arm_d.decode(row_of(pos), pos).unwrap();
+    }
+    arm_d.stream().synchronize().unwrap();
+    assert!(
+        arm_d.replayed(),
+        "Arm D must re-enable CUDA graph replay after reset()"
+    );
+    drop(arm_d);
+    drop(arm_b);
+
+    // 3. Arm C (Sparse + compact_vram = true) lifecycle, compaction, and NVMe spill.
+    let spill_dir_c = tempfile::tempdir().unwrap();
+    let cfg_sparse = DormantExecConfig {
+        mode: DormantMode::Sparse,
+        compact_vram: true,
+        nvme_dir: Some(spill_dir_c.path().to_path_buf()),
+        ..cfg_exact
+    };
+    let mut arm_c = LoopStep::open_model_with_dormant(
+        ctx.clone(),
+        &loaded,
+        &model,
+        routing,
+        CACHE_ROWS,
+        true,
+        Some(cfg_sparse),
+    )
+    .unwrap();
+    arm_c.prefill(&embed_all[..896 * HIDDEN], 0).unwrap();
+    let kept_c = arm_c.keep(896).unwrap();
+    arm_c
+        .prefill(&embed_all[896 * HIDDEN..1024 * HIDDEN], 896)
+        .unwrap();
+    for pos in 1024..1040usize {
+        arm_c.decode(row_of(pos), pos).unwrap();
+        let lc = drain_row(&ctx, &arm_c);
+        assert!(
+            worst_abs(&lc).is_finite(),
+            "Arm C produced non-finite logits at pos {pos}"
+        );
+    }
+    let rep_c = arm_c.dormant_report().unwrap();
+    assert!(
+        rep_c.compacted,
+        "Arm C must compact KV pool past high watermark"
+    );
+    assert!(
+        rep_c.hot_kv_bytes < rep_c.dense_kv_bytes,
+        "Arm C hot_kv_bytes ({}) must be below dense_kv_bytes ({})",
+        rep_c.hot_kv_bytes,
+        rep_c.dense_kv_bytes
+    );
+    assert!(rep_c.blocks_demoted > 0);
+    assert!(rep_c.nvme_write_bytes > 0);
+    assert!(rep_c.chosen_topk_mean > 0.0);
+
+    // Cancel and put_back(896) on compacted Arm C, then decode and reset.
+    arm_c.put_back(&kept_c).unwrap();
+    for pos in 896..1032usize {
+        arm_c.decode(row_of(pos), pos).unwrap();
+        let lc = drain_row(&ctx, &arm_c);
+        assert!(worst_abs(&lc).is_finite());
+    }
+    arm_c.reset().unwrap();
+    for pos in 0..4usize {
+        arm_c.decode(row_of(pos), pos).unwrap();
+    }
+    arm_c.stream().synchronize().unwrap();
+    assert!(
+        arm_c.replayed(),
+        "Arm C must replay CUDA graph after reset()"
+    );
+}
+
+#[test]
+#[ignore = "full-model card benchmark: DORMANT_BENCH_GGUF, DORMANT_BENCH_TOKENIZER, DORMANT_BENCH_OUT_JSON, optional DORMANT_BENCH_CONTEXTS, DORMANT_BENCH_DECODE_STEPS"]
+fn card_dormant_multicontext_needle_itl_and_memory_bench() {
+    use super::serve::{load_model, model_of};
+    use super::step::LoopStep;
+    use crate::family::mem::process_resident_bytes;
+    use crate::family::project::Projector;
+    use crate::family::project::gguf::{GgufMatrix, GgufProjector};
+    use crate::weights::{GgufLimits, GgufWeights};
+    use std::time::Instant;
+
+    if !device_present("card_dormant_multicontext_needle_itl_and_memory_bench") {
+        return;
+    }
+
+    let gguf_path = std::env::var("DORMANT_BENCH_GGUF").expect("DORMANT_BENCH_GGUF must be set");
+    let tok_path =
+        std::env::var("DORMANT_BENCH_TOKENIZER").expect("DORMANT_BENCH_TOKENIZER must be set");
+    let out_json =
+        std::env::var("DORMANT_BENCH_OUT_JSON").expect("DORMANT_BENCH_OUT_JSON must be set");
+    let contexts: Vec<usize> = std::env::var("DORMANT_BENCH_CONTEXTS")
+        .unwrap_or_else(|_| "32768,65536,131072,262144".to_owned())
+        .split(',')
+        .map(|s| s.trim().parse::<usize>().expect("valid context integer"))
+        .collect();
+    let decode_steps: usize = std::env::var("DORMANT_BENCH_DECODE_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let needle_depth_pct: usize = std::env::var("DORMANT_BENCH_NEEDLE_PCT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15);
+
+    let tokenizer = tokenizers::Tokenizer::from_file(&tok_path).expect("load tokenizer.json");
+    let file = Arc::new(
+        GgufWeights::open_any_type(
+            std::path::Path::new(&gguf_path),
+            GgufLimits {
+                max_header_bytes: 32 << 20,
+                max_tensor_bytes: 8 << 30,
+            },
+            None,
+        )
+        .expect("open GGUF"),
+    );
+    let (model, routing) = model_of(&file).expect("model_of");
+    let ctx = Rc::new(CudaContext::new().expect("CudaContext"));
+    let loaded = load_model(&ctx, &file, &model).expect("load_model");
+    let mut projector = GgufProjector::new(Arc::clone(&file));
+    let embd = GgufMatrix::new(
+        file.header(),
+        "token_embd.weight",
+        model.shape.vocab,
+        model.shape.hidden,
+    )
+    .expect("token_embd");
+
+    let filler_sentence = "The distributed storage controller inspects local slab boundaries, validates block checksums across device streams, and records deterministic allocation telemetry for every scheduler epoch. ";
+    let filler_ids: Vec<u32> = tokenizer
+        .encode(filler_sentence, false)
+        .expect("encode filler")
+        .get_ids()
+        .to_vec();
+    let needle_primary = "\n[AUDIT RECORD node_alpha_primary]: The verification code for node alpha_primary is 58294176.\n";
+    let needle_mid =
+        "\n[AUDIT RECORD node_beta_mid]: The verification code for node beta_mid is 19402837.\n";
+    let needle_late = "\n[AUDIT RECORD node_gamma_late]: The verification code for node gamma_late is 73619045.\n";
+    let query_suffix = "\nQuestion: What is the verification code for node alpha_primary?\nAnswer: The verification code for node alpha_primary is ";
+    let target_answer = "58294176";
+
+    let primary_ids: Vec<u32> = tokenizer
+        .encode(needle_primary, false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    let mid_ids: Vec<u32> = tokenizer
+        .encode(needle_mid, false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    let late_ids: Vec<u32> = tokenizer
+        .encode(needle_late, false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    let query_ids: Vec<u32> = tokenizer
+        .encode(query_suffix, false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    let answer_ids: Vec<u32> = tokenizer
+        .encode(target_answer, false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+
+    let kv_format_env = std::env::var("FIFI_STEP_KV_FORMAT").unwrap_or_else(|_| "f16".into());
+    let dormant_armed = std::env::var("FIFI_KV_DORMANT_RECALL").as_deref() == Ok("1");
+    let dormant_mode_env =
+        std::env::var("FIFI_KV_DORMANT_MODE").unwrap_or_else(|_| "sparse".into());
+
+    let percentile_f64 = |sorted: &[f64], q: f64| -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let idx = ((sorted.len() as f64 - 1.0) * q).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    };
+
+    let mut results = Vec::new();
+    for &ctx_tokens in &contexts {
+        let prompt_body_len = ctx_tokens.saturating_sub(query_ids.len());
+        let p_primary = (prompt_body_len * needle_depth_pct / 100)
+            .min(prompt_body_len.saturating_sub(primary_ids.len()));
+        let p_mid = (prompt_body_len * 50 / 100).min(prompt_body_len.saturating_sub(mid_ids.len()));
+        let p_late =
+            (prompt_body_len * 85 / 100).min(prompt_body_len.saturating_sub(late_ids.len()));
+
+        let mut prompt_ids = Vec::with_capacity(ctx_tokens);
+        while prompt_ids.len() < prompt_body_len {
+            let cur = prompt_ids.len();
+            if cur >= p_primary && cur < p_primary + primary_ids.len() {
+                prompt_ids.extend_from_slice(&primary_ids);
+                continue;
+            }
+            if cur >= p_mid && cur < p_mid + mid_ids.len() {
+                prompt_ids.extend_from_slice(&mid_ids);
+                continue;
+            }
+            if cur >= p_late && cur < p_late + late_ids.len() {
+                prompt_ids.extend_from_slice(&late_ids);
+                continue;
+            }
+            let take = filler_ids.len().min(prompt_body_len - cur);
+            prompt_ids.extend_from_slice(&filler_ids[..take]);
+        }
+        prompt_ids.truncate(prompt_body_len);
+        prompt_ids.extend_from_slice(&query_ids);
+        let prompt_len = prompt_ids.len();
+
+        let cap_rows = prompt_len + decode_steps + 16;
+        let mut step = match LoopStep::open_model(ctx.clone(), &loaded, &model, routing, cap_rows) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("bench ctx={ctx_tokens}: open refused ({e:?})");
+                results.push(serde_json::json!({
+                    "ctx_tokens": ctx_tokens,
+                    "prompt_len": prompt_len,
+                    "status": "oom_refused",
+                    "error": e.describe(),
+                }));
+                continue;
+            }
+        };
+
+        let t_pre = Instant::now();
+        let mut pos = 0usize;
+        for chunk in prompt_ids.chunks(16_384) {
+            let emb = projector.rows(&embd, chunk).expect("embed chunk");
+            step.prefill(&emb, pos).expect("prefill");
+            pos += chunk.len();
+        }
+        step.stream().synchronize().expect("sync prefill");
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        let prefill_tok_s = (prompt_len as f64) / (prefill_ms / 1000.0);
+
+        let kept = step.keep(prompt_len).expect("keep prompt");
+        let prefill_logits = download_f32(&ctx, step.logits_row()).expect("logits");
+        let mut next_tok = argmax(&prefill_logits);
+        let mut generated_ids = Vec::with_capacity(decode_steps);
+        let mut itl_ms = Vec::with_capacity(decode_steps);
+
+        for d in 0..decode_steps {
+            generated_ids.push(next_tok);
+            let row = projector.rows(&embd, &[next_tok]).expect("embed decode");
+            let t0 = Instant::now();
+            step.decode(&row, prompt_len + d).expect("decode");
+            step.stream().synchronize().expect("sync decode");
+            itl_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let cur_logits = download_f32(&ctx, step.logits_row()).expect("logits");
+            next_tok = argmax(&cur_logits);
+        }
+
+        let generated_text = tokenizer
+            .decode(&generated_ids, true)
+            .expect("decode generated");
+        let exact_needle_match = generated_text.contains(target_answer);
+
+        // Exact teacher-forced mean NLL on all needle value tokens starting from prompt_len.
+        step.put_back(&kept).expect("put_back for NLL");
+        let mut nll_sum = 0.0_f64;
+        for (i, &target_tok) in answer_ids.iter().enumerate() {
+            let logits = if i == 0 {
+                prefill_logits.clone()
+            } else {
+                let row = projector
+                    .rows(&embd, &[answer_ids[i - 1]])
+                    .expect("embed answer tok");
+                step.decode(&row, prompt_len + i - 1).expect("decode tf");
+                drain_row(&ctx, &step)
+            };
+            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let log_z = max_l
+                + logits
+                    .iter()
+                    .map(|&v| ((v as f64) - max_l).exp())
+                    .sum::<f64>()
+                    .ln();
+            let target_l = logits[target_tok as usize] as f64;
+            nll_sum += log_z - target_l;
+        }
+        let needle_mean_nll = nll_sum / (answer_ids.len().max(1) as f64);
+
+        let mut sorted_itl = itl_ms.clone();
+        sorted_itl.sort_by(f64::total_cmp);
+        let itl_ms_mean = itl_ms.iter().sum::<f64>() / (itl_ms.len().max(1) as f64);
+        let decode_tok_s = 1000.0 / itl_ms_mean.max(1e-9);
+        let mem_info = ctx.memory_info().expect("memory_info");
+        let vram_used_mib = ((mem_info.total - mem_info.free) as f64) / (1024.0 * 1024.0);
+        let vram_free_mib = (mem_info.free as f64) / (1024.0 * 1024.0);
+        let host_rss_mib = (process_resident_bytes() as f64) / (1024.0 * 1024.0);
+        let dormant_report = step.dormant_report().map(|r| r.to_json_value());
+
+        let record = serde_json::json!({
+            "ctx_tokens": ctx_tokens,
+            "prompt_len": prompt_len,
+            "status": "ok",
+            "kv_format": kv_format_env,
+            "dormant_armed": dormant_armed,
+            "dormant_mode": if dormant_armed { dormant_mode_env.as_str() } else { "off" },
+            "needle_depth_pct": needle_depth_pct,
+            "exact_needle_match": exact_needle_match,
+            "needle_mean_nll": needle_mean_nll,
+            "generated_preview": generated_text.chars().take(120).collect::<String>(),
+            "prefill_ms": prefill_ms,
+            "prefill_tok_s": prefill_tok_s,
+            "decode_steps": decode_steps,
+            "decode_tok_s": decode_tok_s,
+            "itl_ms_mean": itl_ms_mean,
+            "itl_ms_p50": percentile_f64(&sorted_itl, 0.50),
+            "itl_ms_p95": percentile_f64(&sorted_itl, 0.95),
+            "itl_ms_p99": percentile_f64(&sorted_itl, 0.99),
+            "vram_used_mib": vram_used_mib,
+            "vram_free_mib": vram_free_mib,
+            "host_rss_mib": host_rss_mib,
+            "dormant": dormant_report,
+        });
+        eprintln!("DORMANT_BENCH {}", record);
+        results.push(record);
+    }
+
+    let payload = serde_json::json!({
+        "gguf": gguf_path,
+        "kv_format": kv_format_env,
+        "dormant_armed": dormant_armed,
+        "dormant_mode": if dormant_armed { dormant_mode_env.as_str() } else { "off" },
+        "results": results,
+    });
+    std::fs::write(&out_json, serde_json::to_string_pretty(&payload).unwrap())
+        .expect("write DORMANT_BENCH_OUT_JSON");
 }

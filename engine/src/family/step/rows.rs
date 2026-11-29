@@ -1118,12 +1118,7 @@ impl Device for Cuda {
         io.ctx.add_rmsnorm_f32(io.stream, call)
     }
 
-    fn role_reads_q8(
-        io: &StepIo<'_, Cuda>,
-        role: &str,
-        weight: &NativeWeight,
-        n: usize,
-    ) -> bool {
+    fn role_reads_q8(io: &StepIo<'_, Cuda>, role: &str, weight: &NativeWeight, n: usize) -> bool {
         if io.exact {
             return false;
         }
@@ -2077,6 +2072,12 @@ impl Device for Cuda {
                             io.family
                         )));
                     }
+                    if let Some((exec, p0)) = q8_cfg.dormant {
+                        return exec.rotary_row(
+                            io, dims, cache, q8_cfg, ld, n, p0, proj, q_norm, k_norm, inv_freq,
+                            query, part, attended, pos, kv_len, status,
+                        );
+                    }
                     let code_bytes = cache_rows * hkv * hd;
                     let scale_bytes = cache_rows * hkv * (hd / 32) * 2;
                     let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
@@ -2247,6 +2248,11 @@ impl Device for Cuda {
             attend::At::Chunk { p0, sm_count } => {
                 let (storage, kv_views, k_cache, v_cache) = match q8 {
                     Some(q8_cfg) => {
+                        if let Some((exec, _)) = q8_cfg.dormant {
+                            exec.prepare_chunk(
+                                io.ctx, io.stream, cache.slot, cache.k, cache.v, p0, n,
+                            )?;
+                        }
                         let code_bytes = cache_rows * hkv * hd;
                         let scale_bytes = cache_rows * hkv * (hd / 32) * 2;
                         let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
@@ -2291,6 +2297,9 @@ impl Device for Cuda {
                             },
                             p0,
                         )?;
+                        if let Some((exec, _)) = q8_cfg.dormant {
+                            exec.sketch_chunk(io.ctx, io.stream, cache.slot, k_rows, p0, n)?;
+                        }
                         (
                             AttnKvStorage::Q8Affine {
                                 group_size: 32,

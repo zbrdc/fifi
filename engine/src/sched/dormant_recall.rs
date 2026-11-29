@@ -154,6 +154,41 @@ impl DormantBlockTracker {
         self.residencies.len() - self.hot_blocks()
     }
 
+    /// Clears all tracked tokens, residencies, and utilities for a fresh session.
+    pub(crate) fn reset(&mut self) {
+        self.committed_tokens = 0;
+        self.residencies.clear();
+        self.utilities.clear();
+    }
+
+    /// Rewinds tracked state to `committed_tokens` after a prefix restore, marking
+    /// remaining blocks `Hot` when requested.
+    pub(crate) fn rewind_to(&mut self, committed_tokens: usize, all_hot_before: bool) {
+        let num_blocks = committed_tokens.div_ceil(self.config.block_tokens);
+        self.committed_tokens = committed_tokens;
+        self.residencies.truncate(num_blocks);
+        self.utilities.truncate(num_blocks);
+        if all_hot_before {
+            self.residencies.fill(BlockResidency::Hot);
+        }
+    }
+
+    /// Marks `block` as `CappedStub { chunk_id }` after an external pool victim eviction.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn mark_capped(&mut self, block: usize, chunk_id: [u8; 32]) {
+        if let Some(res) = self.residencies.get_mut(block) {
+            *res = BlockResidency::CappedStub { chunk_id };
+        }
+    }
+
+    /// Marks `block` as `Hot` after an external restoration.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn mark_hot(&mut self, block: usize) {
+        if let Some(res) = self.residencies.get_mut(block) {
+            *res = BlockResidency::Hot;
+        }
+    }
+
     /// Validates step observations, updates EMA utilities, promotes recalled or protected stubs,
     /// and demotes lowest-utility eligible blocks when hot count exceeds the high watermark.
     pub(crate) fn observe_and_plan(

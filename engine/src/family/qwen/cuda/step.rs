@@ -32,8 +32,7 @@ use crate::family::step::recipe::Layer;
 use crate::family::step::recipe::{Forward, Mixer};
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::Map;
-use crate::family::step::scratch::{Count, OnDevice, Zeroed};
-use crate::family::step::state::{Slots, State};
+use crate::family::step::state::State;
 use crate::family::step::tail::Tail;
 use crate::family::step::{attend, delta, keep};
 use crate::kernels::cuda::resident::embed::EmbedTable;
@@ -47,6 +46,12 @@ use crate::family::qwen::recipe::{Blocks, Model};
 use crate::family::qwen::sensenova::step::yarn_inv_freq;
 use crate::family::qwen::sensenova::weights::LoopShape;
 use crate::family::qwen::sensenova::{LoopPlan, RopePlan};
+use crate::family::step::dormant_exec::{
+    DormantExecConfig, StepDormantExecutor, StepPlanSpec, open_step_moe,
+    open_step_state_and_dormant, plan_step_rows,
+};
+#[cfg(test)]
+use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_position};
 use crate::family::step::moe;
 
 mod prefill;
@@ -103,6 +108,8 @@ pub(crate) struct LoopStep<'a> {
     cache_rows: usize,
     /// Whether attention layers carry `Int8G32` KV caches (`FIFI_STEP_KV_FORMAT=q8`).
     q8_kv: bool,
+    /// Opt-in dormant KV block recall executor (`FIFI_KV_DORMANT_RECALL=1`).
+    dormant: Option<StepDormantExecutor>,
     /// The projections' route: the f32 decode matvec over f32 rows, or the matvec over q8_1.
     dq: bool,
     /// The same choice for chunks of several rows.
@@ -144,17 +151,7 @@ fn side<'a>(
     crate::family::step::rows::raw(weights, family, name)
 }
 
-pub(super) fn floats(
-    buffer: &DeviceBuffer,
-    at: usize,
-    len: usize,
-) -> Result<DeviceRange<'_>, EngError> {
-    buffer.range(at * F32, len * F32)
-}
-
-pub(super) fn bytes_range(buffer: &DeviceBuffer, len: usize) -> Result<DeviceRange<'_>, EngError> {
-    buffer.range(0, len)
-}
+pub(super) use crate::family::step::dormant_exec::{bytes_range, floats, le_f32};
 
 #[cfg(all(test, feature = "native-cuda"))]
 fn q8_row(k: usize) -> Result<usize, EngError> {
@@ -176,10 +173,6 @@ fn decode_dq() -> bool {
 /// on the matvec route and on the dq route.
 #[cfg(all(test, feature = "native-cuda"))]
 type ShapeSweep = (String, Vec<f64>, Vec<f64>);
-
-pub(super) fn le_f32(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
 
 fn qkvz_row(shape: &LoopShape) -> usize {
     2 * shape.delta_key_heads * shape.delta_key_dim
@@ -223,49 +216,38 @@ impl<'a> LoopStep<'a> {
         Self::open_model(ctx, weights, &model, plan.routing(), cache_rows)
     }
 
-    /// Whether `model` uses `Int8G32` KV caches under the current `FIFI_STEP_KV_FORMAT` policy.
-    /// Qualified Qwen3.6 (`qwen35moe`, `family == "qwen"` with routed experts) defaults to `q8`
-    /// with explicit `FIFI_STEP_KV_FORMAT=f16` override; all other models stay default `f16`.
+    #[cfg(test)]
     pub(crate) fn default_q8_kv(model: &Model) -> bool {
-        let shape = &model.shape;
-        let qualified_default = model.family == "qwen" && model.experts.is_some();
-        attend::step_q8_kv_enabled_with_default(
-            shape.heads_q,
-            shape.heads_kv,
-            shape.head_dim,
-            qualified_default,
-        )
+        let s = &model.shape;
+        let qualified = model.family == "qwen" && model.experts.is_some();
+        attend::step_q8_kv_enabled_with_default(s.heads_q, s.heads_kv, s.head_dim, qualified)
+    }
+
+    fn plan_spec(model: &Model) -> StepPlanSpec {
+        let s = &model.shape;
+        let (_, slots) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+        StepPlanSpec {
+            family: model.family,
+            delta_slots: slots.delta,
+            ring_floats: s.conv_dim() * (s.conv_kernel - 1),
+            record_floats: s.delta_value_heads * s.delta_key_dim * s.delta_value_dim,
+            attend_slots: slots.attend,
+            heads_q: s.heads_q,
+            heads_kv: s.heads_kv,
+            head_dim: s.head_dim,
+            q8_default_on: model.family == "qwen" && model.experts.is_some(),
+        }
     }
 
     /// The device bytes each cached position of `model` takes: the key and value planes of its
-    /// attention visits. Counted from the state's own declaration, so it is what an open
-    /// allocates per row.
+    /// attention visits.
+    #[cfg(test)]
     pub(crate) fn bytes_per_position(model: &Model) -> Result<u64, EngError> {
-        let shape = &model.shape;
-        let q8 = Self::default_q8_kv(model);
-        let (_, slots) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
-        let counted = |rows: usize| -> Result<u64, EngError> {
-            let count = Count::default();
-            State::new(
-                &count,
-                Slots {
-                    delta: slots.delta,
-                    ring: shape.conv_dim() * (shape.conv_kernel - 1),
-                    record: shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim,
-                    attend: slots.attend,
-                    plane: attend::plane_bytes(rows, shape.heads_kv, shape.head_dim, q8),
-                    rows,
-                },
-            )?;
-            Ok(count.total())
-        };
-        Ok(counted(2)? - counted(1)?)
+        step_bytes_per_position(&Self::plan_spec(model))
     }
 
     /// The executor with the deepest cache the device admits, up to `trained` (or an explicit
-    /// `requested` limit). It opens the step once with a cache of one position, so that everything
-    /// else the step holds is allocated, reads the free memory, and plans the cache through the
-    /// shared [`crate::family::engine_announce::plan_context`].
+    /// `requested` limit).
     pub(crate) fn open_planned(
         ctx: Rc<CudaContext>,
         weights: &'a CudaWeights,
@@ -275,39 +257,13 @@ impl<'a> LoopStep<'a> {
         requested: Option<usize>,
         keep_free: u64,
     ) -> Result<Self, EngError> {
-        use crate::family::engine_announce::{ContextBudget, plan_context};
-
         let floor = requested.unwrap_or(trained).min(prefill::PREFILL_ROWS);
-        // Reject invalid trained/requested bounds before allocating the 1-row probe.
-        plan_context(
-            model.family,
-            ContextBudget {
-                free: u64::MAX,
-                fixed: 0,
-                per_position: 0,
-                trained,
-                requested,
-                floor,
-                align: 1,
-            },
-        )?;
-        let per_position = Self::bytes_per_position(model)?;
-        let probe = Self::open_model(Rc::clone(&ctx), weights, model, routing, 1)?;
-        let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
-        drop(probe);
-        let rows = plan_context(
-            model.family,
-            ContextBudget {
-                free,
-                fixed: keep_free,
-                per_position,
-                trained,
-                requested,
-                floor,
-                align: 1,
-            },
-        )?;
-        Self::open_model(ctx, weights, model, routing, rows)
+        let spec = Self::plan_spec(model);
+        let (rows, q8, dormant) =
+            plan_step_rows(&ctx, &spec, trained, requested, keep_free, floor, |q8| {
+                Self::open_model_with(Rc::clone(&ctx), weights, model, routing, 1, q8, None)
+            })?;
+        Self::open_model_with(ctx, weights, model, routing, rows, q8, dormant)
     }
 
     /// The positions the step's cache holds.
@@ -316,6 +272,7 @@ impl<'a> LoopStep<'a> {
     }
 
     /// The executor of any model of the lineage over a completed device load.
+    #[cfg(test)]
     pub(crate) fn open_model(
         ctx: Rc<CudaContext>,
         weights: &'a CudaWeights,
@@ -323,18 +280,20 @@ impl<'a> LoopStep<'a> {
         routing: Routing,
         cache_rows: usize,
     ) -> Result<Self, EngError> {
-        Self::open_model_with_kv(
+        Self::open_model_with(
             ctx,
             weights,
             model,
             routing,
             cache_rows,
             Self::default_q8_kv(model),
+            DormantExecConfig::from_env()?,
         )
     }
 
     /// Like [`Self::open_model`] with an explicit KV cache format selection (`q8_kv = false`
     /// keeps exact `KVQ_EXACT` reference runs on `F16` regardless of the served default).
+    #[cfg(test)]
     pub(crate) fn open_model_with_kv(
         ctx: Rc<CudaContext>,
         weights: &'a CudaWeights,
@@ -343,14 +302,38 @@ impl<'a> LoopStep<'a> {
         cache_rows: usize,
         q8_kv: bool,
     ) -> Result<Self, EngError> {
+        let dormant = if q8_kv {
+            DormantExecConfig::from_env()?
+        } else {
+            None
+        };
+        Self::open_model_with(ctx, weights, model, routing, cache_rows, q8_kv, dormant)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_model_with_dormant(
+        ctx: Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        model: &Model,
+        routing: Routing,
+        cache_rows: usize,
+        q8_kv: bool,
+        dormant: Option<DormantExecConfig>,
+    ) -> Result<Self, EngError> {
+        Self::open_model_with(ctx, weights, model, routing, cache_rows, q8_kv, dormant)
+    }
+
+    fn open_model_with(
+        ctx: Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        model: &Model,
+        routing: Routing,
+        cache_rows: usize,
+        q8_kv: bool,
+        dormant_cfg: Option<DormantExecConfig>,
+    ) -> Result<Self, EngError> {
         let (shape, rope, family) = (&model.shape, &model.rope, model.family);
         let h = shape.hidden;
-        let rec_floats = shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim;
-        let ring_floats = shape.conv_dim() * (shape.conv_kernel - 1);
-        let cache_bytes = attend::plane_bytes(cache_rows, shape.heads_kv, shape.head_dim, q8_kv);
-        // One Phys per PHYSICAL layer (a loop revisit reads the same weights through its
-        // own visit state); `recurrent` is block-indexed, so the mixer test goes through
-        // `block(p)` exactly as the load template does.
         let map = Map {
             family,
             weights,
@@ -378,43 +361,39 @@ impl<'a> LoopStep<'a> {
             conv_kernel: shape.conv_kernel,
             conv_dim: shape.conv_dim(),
         };
-        let (layers, slots) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
-        let moe = match model.experts {
-            Some((experts, used)) => {
-                let dims = moe::Dims {
-                    hidden: h,
-                    inner: shape.feed_forward,
-                    experts,
-                    used,
-                    gated_shared: true,
-                };
-                let scratch =
-                    moe::Scratch::new(&Zeroed(OnDevice(&ctx)), dims, prefill::PREFILL_ROWS)?;
-                Some((dims, scratch))
-            }
-            None => None,
-        };
+        let (layers, _) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+        let moe = open_step_moe(
+            &ctx,
+            model.experts,
+            h,
+            shape.feed_forward,
+            prefill::PREFILL_ROWS,
+        )?;
         layers
             .iter()
             .try_for_each(|layer| layer.check(&map, dims, Some(attn_dims)))?;
-        let step = Self {
+        let spec = Self::plan_spec(model);
+        let (state, dormant) = open_step_state_and_dormant(
+            &ctx,
+            &spec,
+            shape.delta_key_dim,
+            shape.delta_value_dim,
+            shape.conv_kernel,
+            h,
+            shape.feed_forward,
+            attn_dims.row_splits,
+            cache_rows,
+            q8_kv,
+            dormant_cfg,
+        )?;
+        Ok(Self {
             stream: ctx.stream()?,
             layers,
             delta_dims: dims,
             attn_dims,
             head: native(weights, family, "output.weight")?,
             output_norm: side(weights, family, "output_norm.weight")?,
-            state: State::new(
-                &Zeroed(OnDevice(&ctx)),
-                Slots {
-                    delta: slots.delta,
-                    ring: ring_floats,
-                    record: rec_floats,
-                    attend: slots.attend,
-                    plane: cache_bytes,
-                    rows: cache_rows,
-                },
-            )?,
+            state,
             params: ctx.upload(&[0u8; STEP_PARAMS_BYTES])?,
             ones_router: ctx.upload(&le_f32(&vec![1.0; 2 * h]))?,
             inv_freq: ctx.upload(&le_f32(&yarn_inv_freq(rope)))?,
@@ -429,54 +408,12 @@ impl<'a> LoopStep<'a> {
             moe,
             cache_rows,
             q8_kv,
+            dormant,
             dq: decode_dq(),
             exact_chunks: prefill::exact_gemm(),
             ctx,
             weights,
-        };
-        step.check_geometry()?;
-        Ok(step)
-    }
-
-    /// The pinned-model geometry the kernels rely on; a different Loop shape needs this
-    /// list revisited, so it fails closed here and not inside a launch.
-    fn check_geometry(&self) -> Result<(), EngError> {
-        let s = &self.shape;
-        let refuse = |what: &str| {
-            Err(EngError::BadRequest(format!(
-                "the Loop shape is not the pinned geometry: {what}"
-            )))
-        };
-        if s.head_dim != 256 {
-            return refuse("head_dim is not 256");
-        }
-        if s.heads_q != 4 * s.heads_kv && s.heads_q != 8 * s.heads_kv {
-            return refuse("the attention is not 4 or 8 query heads per kv head");
-        }
-        if s.delta_key_dim != 128 || s.delta_value_dim != 128 || s.conv_kernel != 4 {
-            return refuse("the GDN geometry is not kd=vd=128, ck=4");
-        }
-        if !s.hidden.is_multiple_of(256) || !s.feed_forward.is_multiple_of(32) {
-            return refuse("hidden or feed_forward breaks the norm or swiglu units");
-        }
-        let part_need = if s.heads_q == 8 * s.heads_kv {
-            crate::kernels::cuda::resident::attn_decode::attn_part_bytes(
-                crate::family::step::rows::FEW_ROWS,
-                s.heads_kv,
-                s.head_dim,
-                self.attn_dims.row_splits,
-            )?
-        } else {
-            crate::kernels::cuda::resident::attn_decode_loop::attn_loop_part_bytes(
-                crate::family::step::rows::FEW_ROWS,
-                s.heads_kv,
-                self.attn_dims.row_splits,
-            )?
-        };
-        if part_need > crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP {
-            return refuse("attention split partials exceed the 64 MiB part cap");
-        }
-        Ok(())
+        })
     }
 
     /// One token: `embed_row` is the gathered embedding row of the drawn token at `pos`.
@@ -496,6 +433,43 @@ impl<'a> LoopStep<'a> {
         self.decode_inner(embed_row, pos, Some(trace))
     }
 
+    fn exec_decode_step(
+        &mut self,
+        pos: usize,
+        use_tail: bool,
+        mut body: impl FnMut(&Self) -> Result<(), EngError>,
+    ) -> Result<(), EngError> {
+        let use_graph = self
+            .dormant
+            .as_ref()
+            .is_none_or(|d| d.can_capture_graph(pos));
+        if use_graph {
+            let slot = if use_tail {
+                &mut self.tail_replay
+            } else {
+                &mut self.replay
+            };
+            let mut replay = std::mem::take(slot);
+            let left = replay.run(&self.ctx, &self.stream, || {
+                body(self)?;
+                Ok(self.rows.core.cur.get())
+            });
+            *if use_tail {
+                &mut self.tail_replay
+            } else {
+                &mut self.replay
+            } = replay;
+            self.rows.core.cur.set(left?);
+        } else {
+            self.forget_records();
+            body(self)?;
+        }
+        if let Some(d) = &self.dormant {
+            d.after_decode_step(&self.ctx, &self.stream, &mut self.state, pos)?;
+        }
+        Ok(())
+    }
+
     fn decode_inner(
         &mut self,
         embed_row: &[f32],
@@ -511,18 +485,17 @@ impl<'a> LoopStep<'a> {
         ensure_rows(pos, 1, self.cache_rows)?;
         if trace.is_some() {
             self.walk(&le_f32(embed_row), 1, pos, trace)?;
-            return self.head(0, self.dq);
+            self.head(0, self.dq)?;
+            if let Some(d) = &self.dormant {
+                d.after_decode_step(&self.ctx, &self.stream, &mut self.state, pos)?;
+            }
+            return Ok(());
         }
         self.feed(&le_f32(embed_row), 1, pos)?;
-        let mut replay = std::mem::take(&mut self.replay);
-        let left = replay.run(&self.ctx, &self.stream, || {
-            self.visits(1, pos, None)?;
-            self.head(0, self.dq)?;
-            Ok(self.rows.core.cur.get())
-        });
-        self.replay = replay;
-        self.rows.core.cur.set(left?);
-        Ok(())
+        self.exec_decode_step(pos, false, |s| {
+            s.visits(1, pos, None)?;
+            s.head(0, s.dq)
+        })
     }
 
     /// Drops the recorded steps: the next steps record again.
@@ -567,31 +540,30 @@ impl<'a> LoopStep<'a> {
             )));
         }
         ensure_rows(pos, 1, self.cache_rows)?;
-        let Some(tail) = &self.tail else {
+        if self.tail.is_none() {
             return Err(EngError::BadRequest(format!(
                 "{}: the step has no embedding table on the device",
                 self.family
             )));
-        };
+        }
         let params = StepParams::new(token as i32, pos as i32)?;
         self.params
             .write_at_enqueue(&self.stream, 0, &params.to_bytes())?;
         if self.tail_vocab != vocab {
             (self.tail_replay, self.tail_vocab) = (Replay::default(), vocab);
         }
-        let mut replay = std::mem::take(&mut self.tail_replay);
-        let left = replay.run(&self.ctx, &self.stream, || {
-            let row = self.rows.core.resid[0].range(0, h * 4)?;
-            tail.gather(&self.ctx, &self.stream, &self.params, row)?;
-            self.visits(1, pos, None)?;
-            self.head(0, self.dq)?;
-            let logits = &self.rows.core.logits;
-            tail.pick(&self.ctx, &self.stream, logits, vocab, &self.params)?;
-            Ok(self.rows.core.cur.get())
-        });
-        self.tail_replay = replay;
-        self.rows.core.cur.set(left?);
-        tail.picked(&self.stream)
+        self.exec_decode_step(pos, true, |s| {
+            let tail = s.tail.as_ref().expect("checked tail");
+            let row = s.rows.core.resid[0].range(0, h * 4)?;
+            tail.gather(&s.ctx, &s.stream, &s.params, row)?;
+            s.visits(1, pos, None)?;
+            s.head(0, s.dq)?;
+            tail.pick(&s.ctx, &s.stream, &s.rows.core.logits, vocab, &s.params)
+        })?;
+        self.tail
+            .as_ref()
+            .expect("checked tail")
+            .picked(&self.stream)
     }
 
     /// Whether the last step from a token id replayed its recorded step.
@@ -654,6 +626,11 @@ impl<'a> LoopStep<'a> {
             .shortlist_io(&self.ctx, &self.stream, self.shape.vocab)
     }
 
+    #[cfg(test)]
+    pub(crate) fn dormant_report(&self) -> Option<DormantStepReport> {
+        self.dormant.as_ref().map(|d| d.report(&self.state))
+    }
+
     /// Clears the carried state for a new session on the same card: the GDN state, the conv
     /// rings and the attention planes return to the zeros of [`LoopStep::open`] (the planes too,
     /// so a session that ended on a non-finite value leaves nothing a masked read could meet),
@@ -661,6 +638,10 @@ impl<'a> LoopStep<'a> {
     /// overwrites every scratch row before its first read. The fills are enqueued on the step's
     /// stream, behind a step that is still in flight.
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
+        if let Some(d) = &self.dormant {
+            d.reset(&self.ctx, &self.stream, &mut self.state)?;
+            self.forget_records();
+        }
         self.state.reset(&self.stream)?;
         self.rows.core.cur.set(0);
         Ok(())
@@ -671,6 +652,10 @@ impl<'a> LoopStep<'a> {
     /// so the new sequence has the bits it has after [`Self::reset`], and a sequence that
     /// returns to a kept state finds its rows below that position.
     pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
+        if let Some(d) = &self.dormant {
+            d.reset_running(&self.ctx, &self.stream, &mut self.state)?;
+            self.forget_records();
+        }
         keep::reset_running(&self.state, &self.stream)?;
         self.rows.core.cur.set(0);
         Ok(())
@@ -689,6 +674,10 @@ impl<'a> LoopStep<'a> {
     /// Returns to a kept state. The copies land in the buffers the recorded steps name, so both
     /// records stay valid: the next decode step replays.
     pub(crate) fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        if let Some(d) = &self.dormant {
+            d.put_back(&self.ctx, &self.stream, &mut self.state, kept.rows)?;
+            self.forget_records();
+        }
         keep::put_back(&self.state, &self.stream, kept)?;
         self.rows.core.cur.set(0);
         Ok(())

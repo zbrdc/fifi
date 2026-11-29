@@ -500,12 +500,7 @@ fn mixer_input_roles(mixer: &Mixer) -> Option<Vec<(&'static str, String)>> {
                 if inputs.is_empty() || inputs.len() > roles.len() {
                     return None;
                 }
-                Some(
-                    roles
-                        .into_iter()
-                        .zip(inputs.iter().cloned())
-                        .collect(),
-                )
+                Some(roles.into_iter().zip(inputs.iter().cloned()).collect())
             }
             delta::RuleNames::Channels { .. } => None,
         },

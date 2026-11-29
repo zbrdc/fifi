@@ -95,6 +95,9 @@ impl ParkKey {
     }
 }
 
+/// A `(ParkKey, ParkedPayload)` pair returned on eviction or refusal.
+pub(crate) type ParkedEntryPair = (ParkKey, ParkedPayload);
+
 /// The serialized state of a parked conversation: the checkpoint payload
 /// (recurrent/conv/PLE and QSA-ring state) and the K/V rows, both in the
 /// profile's own encoding. `encode`/`decode` round-trip exactly; there is
@@ -334,9 +337,21 @@ impl ParkStore {
     /// key charges only once and a refused replacement keeps the old
     /// entry.
     pub(crate) fn park(&mut self, key: ParkKey, payload: ParkedPayload) -> bool {
+        self.park_with_evictions(key, payload).is_ok()
+    }
+
+    /// Parks `payload` under `key`, returning any LRU entries evicted to stay
+    /// within the byte budget. Returns `Err((key, payload))` unchanged when the
+    /// single entry charge exceeds the store budget.
+    /// A `(ParkKey, ParkedPayload)` entry returned on eviction or refusal.
+    pub(crate) fn park_with_evictions(
+        &mut self,
+        key: ParkKey,
+        payload: ParkedPayload,
+    ) -> Result<Vec<ParkedEntryPair>, Box<ParkedEntryPair>> {
         let charge = key.byte_len() + payload.byte_len();
         if charge > self.budget {
-            return false;
+            return Err(Box::new((key, payload)));
         }
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             self.used -= self.entries[pos].charge();
@@ -344,16 +359,18 @@ impl ParkStore {
         }
         // Overflow-safe room check: `used <= budget` always holds, so the
         // subtraction cannot underflow and no `used + charge` is computed.
+        let mut evicted_out = Vec::new();
         while self.budget - self.used < charge {
             if self.entries.is_empty() {
-                return false;
+                return Err(Box::new((key, payload)));
             }
             let evicted = self.entries.remove(0);
             self.used -= evicted.charge();
+            evicted_out.push((evicted.key, evicted.payload));
         }
         self.used += charge;
         self.entries.push(ParkEntry { key, payload });
-        true
+        Ok(evicted_out)
     }
 
     /// The longest restore for `prompt`: the entry whose full identity

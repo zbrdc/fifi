@@ -80,6 +80,8 @@ pub(crate) mod delta;
     allow(dead_code, reason = "staged step seam for Metal families")
 )]
 pub(crate) mod depth;
+#[cfg(feature = "native-cuda")]
+pub(crate) mod dormant_exec;
 #[allow(
     dead_code,
     reason = "host builds compile and test dormant recall layout and adaptive top-k policy; CUDA families adopt DormantRecallStage incrementally"

@@ -65,6 +65,11 @@ impl TokenStepper for Stepper<'_> {
     }
 
     fn reset(&mut self) -> Result<(), EngError> {
+        if self.pos > 0
+            && let Some(r) = self.step.dormant_report()
+        {
+            eprintln!("kvq dormant window {}", r.to_json_line());
+        }
         self.step.reset()?;
         self.pos = 0;
         Ok(())
@@ -101,9 +106,15 @@ fn lineage_quality_leg() {
     } else {
         LoopStep::default_q8_kv(&model)
     };
-    let mut step =
-        LoopStep::open_model_with_kv(ctx.clone(), &loaded, &model, routing, run.context + 1, q8_kv)
-            .expect("step");
+    let mut step = LoopStep::open_model_with_kv(
+        ctx.clone(),
+        &loaded,
+        &model,
+        routing,
+        run.context + 1,
+        q8_kv,
+    )
+    .expect("step");
     let (rows, chunks) = match exact.as_deref() {
         None => (false, false),
         Some("chunks") => (false, true),
@@ -164,4 +175,7 @@ fn lineage_quality_leg() {
         Err(_) => FEED_ROWS,
     };
     score_windows(&mut stepper, &run, feed, sampler_vocab).expect("score");
+    if let Some(r) = stepper.step.dormant_report() {
+        eprintln!("kvq dormant window {}", r.to_json_line());
+    }
 }

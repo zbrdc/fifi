@@ -210,6 +210,34 @@ impl<B> State<B> {
         })
     }
 
+    /// Replaces the K/V plane buffers and physical row capacity for attention slot `slot`.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn replace_attend_cache(
+        &mut self,
+        slot: usize,
+        k: B,
+        v: B,
+        physical_rows: usize,
+    ) -> Result<(), EngError> {
+        let meta = self
+            .visit_meta
+            .get_mut(slot)
+            .ok_or_else(|| Self::missing("attention cache"))?;
+        let k_slot = self
+            .keys
+            .get_mut(slot)
+            .ok_or_else(|| Self::missing("attention key plane"))?;
+        let v_slot = self
+            .values
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| Self::missing("attention value plane"))?;
+        *k_slot = k;
+        *v_slot = v;
+        meta.physical_rows = physical_rows;
+        Ok(())
+    }
+
     /// The key and value planes of attention slot `slot`, on device `D`.
     pub(crate) fn cache_for<D: Device<Buffer = B>>(
         &self,
@@ -223,6 +251,7 @@ impl<B> State<B> {
             self.values.get(slot).and_then(Option::as_ref),
         ) {
             (Some(k), Some(v)) => Ok(Cache {
+                slot,
                 k,
                 v,
                 rows: meta.physical_rows,

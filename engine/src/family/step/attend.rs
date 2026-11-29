@@ -223,6 +223,8 @@ pub(crate) struct Q8Attend<'a, D: Device = DefaultDevice> {
     pub(crate) k_rows: &'a D::Buffer,
     pub(crate) v_rows: &'a D::Buffer,
     pub(crate) scales_offset: usize,
+    #[cfg(feature = "native-cuda")]
+    pub(crate) dormant: Option<(&'a super::dormant_exec::StepDormantExecutor, usize)>,
 }
 
 impl<D: Device> Clone for Q8Attend<'_, D> {
@@ -234,7 +236,7 @@ impl<D: Device> Clone for Q8Attend<'_, D> {
 impl<D: Device> Copy for Q8Attend<'_, D> {}
 
 /// Pure geometry gate for `Int8G32` step attention: group 8 and head dimension 256.
-fn q8_kv_geometry_ok(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
+pub(crate) fn q8_kv_geometry_ok(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
     kv_heads > 0 && heads == 8 * kv_heads && head_dim == 256
 }
 
@@ -273,15 +275,6 @@ fn resolve_step_q8_kv(
     env_override.unwrap_or(default_on) && q8_kv_geometry_ok(heads, kv_heads, head_dim)
 }
 
-/// Cached `FIFI_STEP_KV_FORMAT` override, read once per process.
-fn step_kv_format_override() -> Option<bool> {
-    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *OVERRIDE.get_or_init(|| {
-        let raw = std::env::var("FIFI_STEP_KV_FORMAT").ok();
-        parse_step_kv_format_override(raw.as_deref())
-    })
-}
-
 /// Resolves `Int8G32` KV cache activation on compatible attention layers (`group = 8`,
 /// `head_dim = 256`) using `FIFI_STEP_KV_FORMAT` when explicitly set, otherwise `default_on`.
 pub(crate) fn step_q8_kv_enabled_with_default(
@@ -290,13 +283,56 @@ pub(crate) fn step_q8_kv_enabled_with_default(
     head_dim: usize,
     default_on: bool,
 ) -> bool {
+    let raw = std::env::var("FIFI_STEP_KV_FORMAT").ok();
     resolve_step_q8_kv(
         heads,
         kv_heads,
         head_dim,
-        step_kv_format_override(),
+        parse_step_kv_format_override(raw.as_deref()),
         default_on,
     )
+}
+
+/// Pinned-geometry guard for Loop step kernels, shared out of the family crate.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_loop_geometry(
+    heads_q: usize,
+    heads_kv: usize,
+    head_dim: usize,
+    delta_key_dim: usize,
+    delta_value_dim: usize,
+    conv_kernel: usize,
+    hidden: usize,
+    feed_forward: usize,
+    row_splits: usize,
+) -> Result<(), EngError> {
+    let refuse = |what: &str| {
+        Err(EngError::BadRequest(format!(
+            "the Loop shape is not the pinned geometry: {what}"
+        )))
+    };
+    if head_dim != 256 {
+        return refuse("head_dim is not 256");
+    }
+    if heads_q != 4 * heads_kv && heads_q != 8 * heads_kv {
+        return refuse("the attention is not 4 or 8 query heads per kv head");
+    }
+    if delta_key_dim != 128 || delta_value_dim != 128 || conv_kernel != 4 {
+        return refuse("the GDN geometry is not kd=vd=128, ck=4");
+    }
+    if !hidden.is_multiple_of(256) || !feed_forward.is_multiple_of(32) {
+        return refuse("hidden or feed_forward breaks the norm or swiglu units");
+    }
+    let part_need = if heads_q == 8 * heads_kv {
+        attn_part_bytes(super::rows::FEW_ROWS, heads_kv, head_dim, row_splits)?
+    } else {
+        attn_loop_part_bytes(super::rows::FEW_ROWS, heads_kv, row_splits)?
+    };
+    if part_need > crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP {
+        return refuse("attention split partials exceed the 64 MiB part cap");
+    }
+    Ok(())
 }
 
 /// Byte offset of the fp16 scale sub-plane inside a packed `Int8G32` K or V `Cache` buffer.
@@ -340,6 +376,7 @@ impl<D: Device> Copy for AttendRows<'_, D> {}
 
 /// The key and value planes of one visit, `rows` rows deep.
 pub(crate) struct Cache<'a, D: Device = DefaultDevice> {
+    pub(crate) slot: usize,
     pub(crate) k: &'a D::Buffer,
     pub(crate) v: &'a D::Buffer,
     pub(crate) rows: usize,
@@ -742,6 +779,7 @@ mod tests {
                         k_rows: &self.k_rows,
                         v_rows: &self.v_rows,
                         scales_offset: plane_scales_offset(CACHE_ROWS, HKV, HD),
+                        dormant: None,
                     }),
                 }
             }
@@ -784,6 +822,7 @@ mod tests {
                     &self.layer()?,
                     &rows,
                     Cache {
+                        slot: 0,
                         k,
                         v,
                         rows: CACHE_ROWS,
@@ -828,6 +867,7 @@ mod tests {
                         &self.layer()?,
                         &self.rows(use_q8),
                         Cache {
+                            slot: 0,
                             k,
                             v,
                             rows: CACHE_ROWS,

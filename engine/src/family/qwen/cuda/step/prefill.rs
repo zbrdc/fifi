@@ -13,12 +13,11 @@
 use super::*;
 use crate::family::step::recipe::{Layer, Model, Walk};
 use crate::family::step::rows::{FEW_ROWS, Out as StepOut, Rows as StepRows, StepIo};
-use crate::family::step::scratch::{Alloc, Core, OnDevice, Widths, Zeroed};
+use crate::family::step::scratch::{Alloc, Core, OnDevice};
 use crate::family::step::state::State;
 use crate::family::step::walk::{self, Half};
-use crate::family::step::{attend, delta, ffn, head, site};
+use crate::family::step::{attend, delta, ffn, site};
 use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
-use crate::kernels::cuda::prefill::gemm_q::{gemm_q_act_bytes, gemm_q_fixup_bytes_for_sm};
 
 /// Rows of one chunk. The prefill chunk cap is 4096; at 1024 the attention partials fit three
 /// splits under the 64 MiB part cap, and `row_add` takes a whole chunk's residual add in one
@@ -88,23 +87,17 @@ pub(super) fn open_rows(
     }
     let a = OnDevice(ctx);
     let floats = |width: usize| a.zeroed(PREFILL_ROWS * width * F32);
-    let act_q8 = |k: usize| -> Result<DeviceBuffer, EngError> {
-        a.zeroed(gemm_q_act_bytes(k, PREFILL_ROWS)?)
-    };
-    let core = Core::new(
-        &Zeroed(OnDevice(ctx)),
-        Widths {
-            rows: PREFILL_ROWS,
-            hidden: h,
-            streams: 1,
-            proj: proj_width,
-            conv: shape.conv_dim(),
-            read: value_width,
-            // The widest row a batched product reads.
-            product: ff.max(h).max(value_width).max(q_width),
-            vocab: shape.vocab,
-            fixup: gemm_q_fixup_bytes_for_sm(nsm)?,
-        },
+    let (core, q8a, q8f) = crate::family::step::dormant_exec::open_step_core_and_acts(
+        ctx,
+        PREFILL_ROWS,
+        h,
+        ff,
+        proj_width,
+        shape.conv_dim(),
+        value_width,
+        q_width,
+        shape.vocab,
+        nsm,
     )?;
     Ok(Rows {
         core,
@@ -118,8 +111,8 @@ pub(super) fn open_rows(
         gu: floats(2 * ff)?,
         act: floats(ff)?,
         q_out: floats(q_width)?,
-        q8a: act_q8(q_width)?,
-        q8f: act_q8(ff)?,
+        q8a,
+        q8f,
         part: a.zeroed(CPF_ATTN_PART_CAP)?,
         kv_q8: q8_kv
             .then(|| {
@@ -144,6 +137,9 @@ impl LoopStep<'_> {
         }
         // A chunk may regrow the workspace the recorded step holds: the next steps record again.
         self.forget_records();
+        if let Some(d) = &self.dormant {
+            d.expand_for_prefill(&self.ctx, &self.stream, &mut self.state, p0)?;
+        }
         // On the decoding routes a piece is as many rows as the attention that scores in f32
         // takes in one launch and its scratch holds.
         let piece = if self.exact_chunks {
@@ -155,25 +151,36 @@ impl LoopStep<'_> {
         let mut m = 0;
         for (chunk, rows) in embed_rows.chunks(piece * h).enumerate() {
             m = rows.len() / h;
-            ensure_rows(p0 + chunk * piece, m, self.cache_rows)?;
-            self.walk(&le_f32(rows), m, p0 + chunk * piece, None)?;
+            let chunk_p0 = p0 + chunk * piece;
+            ensure_rows(chunk_p0, m, self.cache_rows)?;
+            self.walk(&le_f32(rows), m, chunk_p0, None)?;
+            if let Some(d) = &self.dormant {
+                d.note_prefill_chunk(chunk_p0, m);
+            }
+        }
+        if let Some(d) = &self.dormant {
+            d.seal_prefill(
+                &self.ctx,
+                &self.stream,
+                &mut self.state,
+                p0,
+                embed_rows.len() / h,
+            )?;
         }
         self.head(m - 1, false)
     }
 
     /// The output norm of residual row `row` and the head, into the logits row.
     pub(super) fn head(&self, row: usize, exact: bool) -> Result<(), EngError> {
-        let h = self.shape.hidden;
-        let head = head::Head {
-            norm: Some(StepIo::whole(self.output_norm)?),
-            eps: self.shape.eps,
-            weight: head::HeadWeight::Native(self.head),
-            softcap: None,
-            normed: self.rows.core.normed_rows(),
-            logits: &self.rows.core.logits,
-        };
-        let last = floats(&self.rows.core.resid[self.rows.core.cur.get()], row * h, h)?;
-        head.logits(&self.io(exact), last)
+        crate::family::step::dormant_exec::step_native_head_row(
+            &self.io(exact),
+            self.output_norm,
+            self.shape.eps,
+            self.head,
+            &self.rows.core,
+            row,
+            self.shape.hidden,
+        )
     }
 
     /// Row 0 of `buffer` joins the trace, once the stream drained.
@@ -345,6 +352,7 @@ impl Model for LoopStep<'_> {
                     k_rows,
                     v_rows,
                     scales_offset,
+                    dormant: self.dormant.as_ref().map(|exec| (exec, p0)),
                 }),
         };
         Ok((self.attn_dims, attend_rows, at))

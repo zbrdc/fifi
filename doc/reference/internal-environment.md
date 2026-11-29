@@ -13,8 +13,19 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_CUDA_Q8_1_ROUNDED` | on | Default on: routes decode `block_q8_1` producers (`quantize_q8_1`, `add_rmsnorm_q8`, `swiglu_q8`, `block_ops`) to fp16-scale-consistent quantization with rounded `ds.y = d * sum(q)`. Set `0` to restore legacy `sum(x)`. Read once per process. |
 | `FIFI_CUDA_DECODE_DQ_ROLES` | `attn_q,attn_k,attn_v,attn_qkv,attn_gate,ssm_alpha,ssm_beta` | Comma-separated projection roles (`attn_q`, `attn_k`, `attn_v`, `attn_output`, `attn_qkv`, `attn_gate`, `ssm_alpha`, `ssm_beta`, `delta_inputs`, `delta_logits`, `all`) routed to FP32-activation `matvec_dq` on 1-row decode (`Q4_K`/`Q6_K`/`Q8_0`). Set `0`, `off`, or `none` to disable. Read once per process. |
 | `FIFI_CUDA_POISON_ALLOC` | off (switch) | Debug fill: fills every device allocation from the allocator or cache with `0xFF` in 64 MiB chunks to catch uninitialized reads. |
-| `FIFI_KV_DORMANT_RECALL` | off | `1` arms shared dormant KV block residency tracking and recall staging. Read once per process. |
-| `FIFI_STEP_KV_FORMAT` | `q8` on Qwen3.6 `LoopStep`; `f16` on all other shared-step families | Selects shared-step attention KV cache format (`q8`/`int8` for `Int8G32`, `f16`/`fp16` for `F16`) on compatible layers (`group = 8`, `head_dim = 256`; other shapes stay on `F16`). Qualified Qwen3.6 (`qwen35moe`) `LoopStep` defaults to `q8` with explicit `FIFI_STEP_KV_FORMAT=f16` override; other model families stay default `f16` until qualified. Read once per process. |
+| `FIFI_KV_DORMANT_RECALL` | off | `1` arms shared dormant KV block residency tracking, sparse/exact recall, and 3-tier spill. Requires `Int8G32` (`q8`) KV format. |
+| `FIFI_KV_DORMANT_MODE` | `sparse` | `sparse` runs sketch scoring, top-K selection, and compact hot-slot KV pools; `exact` exercises eviction, GPU zeroing, and full recall before exact `attn_decode_q8`. |
+| `FIFI_KV_DORMANT_HOT_BLOCKS` | `64` | High-watermark hot blocks per attention layer (`>= 6`, `128` tokens/block; low watermark is `max(high * 3 / 4, 5)`). |
+| `FIFI_KV_DORMANT_TOPK` | `512` | Fixed top-K candidate count per KV head for GPU `sparse_topk` when `FIFI_KV_DORMANT_ADAPTIVE_EVERY=0`. |
+| `FIFI_KV_DORMANT_ADAPTIVE_EVERY` | `0` | Cadence (decode steps) for host `AdaptiveTopkPolicy` score readback (`0` disables score readback). |
+| `FIFI_KV_DORMANT_MIN_TOPK` | `128` | Minimum top-K bound for `AdaptiveTopkPolicy`. |
+| `FIFI_KV_DORMANT_MAX_TOPK` | `2048` | Maximum top-K bound for `AdaptiveTopkPolicy` and index buffer sizing. |
+| `FIFI_KV_DORMANT_TARGET_MASS` | `0.97` | Target candidate probability mass in `(0.0, 1.0]` for `AdaptiveTopkPolicy`. |
+| `FIFI_KV_DORMANT_ZERO_EVICTED` | `1` | `1`/`true` zeros GPU KV8 block ranges upon eviction; `0`/`false` keeps stale bytes on GPU. |
+| `FIFI_KV_DORMANT_COMPACT_VRAM` | `1` | `1`/`true` compacts `sparse` mode GPU KV buffers into a bounded hot-slot pool past high watermark. |
+| `FIFI_KV_DORMANT_PARK_MIB` | `256` | Per-session host RAM `ParkStore` budget in MiB (`FIFI_KV_DORMANT_PARK_KIB` overrides in KiB). |
+| `FIFI_KV_DORMANT_NVME_DIR` | unset | Optional local directory for `NvmeSpillFile` `.slab` backing when blocks spill past host `ParkStore`. |
+| `FIFI_STEP_KV_FORMAT` | `q8` on Qwen3.6 `LoopStep`; `f16` on all other shared-step families | Selects shared-step attention KV cache format (`q8`/`int8` for `Int8G32`, `f16`/`fp16` for `F16`) on compatible layers (`group = 8`, `head_dim = 256`; other shapes stay on `F16`). Qualified Qwen3.6 (`qwen35moe`) `LoopStep` defaults to `q8` with explicit `FIFI_STEP_KV_FORMAT=f16` override; other model families stay default `f16` until qualified. |
 | `FIFI_Q36_SHARED_STEP` | off | `1` routes Qwen3.6 CUDA serving in `enginesrv` to the shared `LoopStep` executor (`family/qwen/cuda/serve.rs`) instead of the specialist `QwenResidentStep`. Default off (`0` or unset). |
 
 ## Server and CPU diagnostics
