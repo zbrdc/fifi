@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <mach/mach.h>
@@ -37,6 +38,49 @@
         _queue = queue;
     }
     return self;
+}
+@end
+
+// One command buffer plus its lazily-opened serial compute encoder. Reusing one serial
+// MTLComputeCommandEncoder across consecutive compute dispatches preserves Metal's automatic
+// hazard tracking on tracked MTLBuffers while eliminating per-dispatch encoder creation/teardown.
+// Any blit fill, commit, or deallocation ends the active compute encoder first.
+@interface FifiMetalCommand : NSObject
+@property(readonly, nonatomic) id<MTLCommandBuffer> buffer;
+@property(strong, nonatomic) id<MTLComputeCommandEncoder> compute;
+@property(strong, nonatomic) id<MTLComputePipelineState> lastPipeline;
+@property(assign, nonatomic) size_t lastThreadgroupBytes;
+@property(assign, nonatomic) size_t computeEncoders;
+@property(readonly, nonatomic) BOOL perDispatchEncoder;
+- (instancetype)initWithBuffer:(id<MTLCommandBuffer>)buffer perDispatch:(BOOL)perDispatch;
+- (void)endCompute;
+@end
+
+@implementation FifiMetalCommand
+- (instancetype)initWithBuffer:(id<MTLCommandBuffer>)buffer perDispatch:(BOOL)perDispatch {
+    self = [super init];
+    if (self) {
+        _buffer = buffer;
+        _compute = nil;
+        _lastPipeline = nil;
+        _lastThreadgroupBytes = 0;
+        _computeEncoders = 0;
+        _perDispatchEncoder = perDispatch;
+    }
+    return self;
+}
+
+- (void)endCompute {
+    if (_compute != nil) {
+        [_compute endEncoding];
+        _compute = nil;
+        _lastPipeline = nil;
+        _lastThreadgroupBytes = 0;
+    }
+}
+
+- (void)dealloc {
+    [self endCompute];
 }
 @end
 
@@ -292,25 +336,30 @@ int inference_metal_command_new(void *runtime, void **out) noexcept {
             set_error("command_new", "the queue gave no command buffer");
             return kStatusFailed;
         }
-        *out = (__bridge_retained void *)command;
+        const char *env = std::getenv("FIFI_METAL_PER_DISPATCH_ENCODER");
+        const BOOL per_dispatch = (env != nullptr && env[0] == '1' && env[1] == '\0');
+        FifiMetalCommand *wrapped =
+            [[FifiMetalCommand alloc] initWithBuffer:command perDispatch:per_dispatch];
+        *out = (__bridge_retained void *)wrapped;
         return kStatusOk;
     });
 }
 
-// One dispatch ends its own compute encoder, so a blit encoder can go between any two. A
-// command buffer takes no dispatch after its commit. `threadgroup_bytes` is the threadgroup
-// memory of index 0 for every dispatch, 0 for a kernel without it.
+// Reuses one serial compute encoder across consecutive compute dispatches on tracked buffers;
+// any blit fill, commit, or drop closes the compute encoder first. Set
+// `FIFI_METAL_PER_DISPATCH_ENCODER=1` to force per-dispatch encoder teardown for A/B timing.
+// `threadgroup_bytes` is the threadgroup memory of index 0 for every dispatch, 0 for none.
 int inference_metal_command_dispatch(void *held, void *kernel, void *const *buffers,
                                      const size_t *offsets, size_t count, const void *bytes,
                                      size_t bytes_len, const size_t *grid,
                                      const size_t *per_threadgroup, size_t repeats,
                                      size_t threadgroup_bytes) noexcept {
     return guarded("command_dispatch", [&]() -> int {
-        id<MTLCommandBuffer> command = (__bridge id<MTLCommandBuffer>)held;
+        FifiMetalCommand *cmd = (__bridge FifiMetalCommand *)held;
         id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)kernel;
-        if (command == nil || pipeline == nil || buffers == nullptr || offsets == nullptr ||
-            count == 0 || count > 30 || bytes == nullptr || bytes_len == 0 || bytes_len > 4096 ||
-            grid == nullptr || per_threadgroup == nullptr || repeats == 0 ||
+        if (cmd == nil || cmd.buffer == nil || pipeline == nil || buffers == nullptr ||
+            offsets == nullptr || count == 0 || count > 30 || bytes == nullptr || bytes_len == 0 ||
+            bytes_len > 4096 || grid == nullptr || per_threadgroup == nullptr || repeats == 0 ||
             repeats > (1u << 20) || !valid_grid(grid, per_threadgroup)) {
             return kStatusInvalid;
         }
@@ -326,16 +375,31 @@ int inference_metal_command_dispatch(void *held, void *kernel, void *const *buff
                 return kStatusInvalid;
             }
         }
-        if (!is_open(command)) {
+        if (!is_open(cmd.buffer)) {
             set_error("command_dispatch", "the command buffer is committed: it takes no dispatch");
             return kStatusInvalid;
         }
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        [encoder setComputePipelineState:pipeline];
+        id<MTLComputeCommandEncoder> encoder = cmd.compute;
+        if (encoder == nil) {
+            encoder = [cmd.buffer computeCommandEncoder];
+            if (encoder == nil) {
+                set_error("command_dispatch", "the command buffer gave no compute encoder");
+                return kStatusFailed;
+            }
+            cmd.compute = encoder;
+            cmd.lastPipeline = nil;
+            cmd.lastThreadgroupBytes = 0;
+            cmd.computeEncoders += 1;
+        }
+        if (cmd.lastPipeline != pipeline) {
+            [encoder setComputePipelineState:pipeline];
+            cmd.lastPipeline = pipeline;
+        }
         // Metal gives a kernel no threadgroup memory unless its length is set: a dispatch
         // without it runs and reads zeros.
-        if (threadgroup_bytes > 0) {
+        if (threadgroup_bytes > 0 && cmd.lastThreadgroupBytes != threadgroup_bytes) {
             [encoder setThreadgroupMemoryLength:threadgroup_bytes atIndex:0];
+            cmd.lastThreadgroupBytes = threadgroup_bytes;
         }
         for (size_t i = 0; i < count; ++i) {
             [encoder setBuffer:(__bridge id<MTLBuffer>)buffers[i] offset:offsets[i] atIndex:i];
@@ -347,28 +411,35 @@ int inference_metal_command_dispatch(void *held, void *kernel, void *const *buff
         for (size_t r = 0; r < repeats; ++r) {
             [encoder dispatchThreads:threads threadsPerThreadgroup:per_group];
         }
-        [encoder endEncoding];
+        if (cmd.perDispatchEncoder) {
+            [cmd endCompute];
+        }
         return kStatusOk;
     });
 }
 
 // Encodes a fill of `bytes` bytes with zero at byte `offset` of the buffer, behind the work
-// encoded before it. A blit encoder, between the compute encoders of the dispatches around it.
+// encoded before it. Closes any open compute encoder before opening the blit encoder.
 int inference_metal_command_fill(void *held, void *buffer, size_t offset, size_t bytes) noexcept {
     return guarded("command_fill", [&]() -> int {
-        id<MTLCommandBuffer> command = (__bridge id<MTLCommandBuffer>)held;
+        FifiMetalCommand *cmd = (__bridge FifiMetalCommand *)held;
         id<MTLBuffer> target = (__bridge id<MTLBuffer>)buffer;
-        if (command == nil || target == nil || bytes == 0) {
+        if (cmd == nil || cmd.buffer == nil || target == nil || bytes == 0) {
             return kStatusInvalid;
         }
         if (offset > target.length || bytes > target.length - offset) {
             return kStatusInvalid;
         }
-        if (!is_open(command)) {
+        if (!is_open(cmd.buffer)) {
             set_error("command_fill", "the command buffer is committed: it takes no fill");
             return kStatusInvalid;
         }
-        id<MTLBlitCommandEncoder> encoder = [command blitCommandEncoder];
+        [cmd endCompute];
+        id<MTLBlitCommandEncoder> encoder = [cmd.buffer blitCommandEncoder];
+        if (encoder == nil) {
+            set_error("command_fill", "the command buffer gave no blit encoder");
+            return kStatusFailed;
+        }
         [encoder fillBuffer:target range:NSMakeRange(offset, bytes) value:0];
         [encoder endEncoding];
         return kStatusOk;
@@ -377,15 +448,28 @@ int inference_metal_command_fill(void *held, void *buffer, size_t offset, size_t
 
 int inference_metal_command_commit(void *held) noexcept {
     return guarded("command_commit", [&]() -> int {
-        id<MTLCommandBuffer> command = (__bridge id<MTLCommandBuffer>)held;
-        if (command == nil) {
+        FifiMetalCommand *cmd = (__bridge FifiMetalCommand *)held;
+        if (cmd == nil || cmd.buffer == nil) {
             return kStatusInvalid;
         }
-        if (!is_open(command)) {
+        if (!is_open(cmd.buffer)) {
             set_error("command_commit", "the command buffer is committed already");
             return kStatusInvalid;
         }
-        [command commit];
+        [cmd endCompute];
+        [cmd.buffer commit];
+        return kStatusOk;
+    });
+}
+
+// Returns the number of compute encoders opened on this command buffer so far.
+int inference_metal_command_encoder_count(void *held, size_t *out) noexcept {
+    return guarded("command_encoder_count", [&]() -> int {
+        FifiMetalCommand *cmd = (__bridge FifiMetalCommand *)held;
+        if (cmd == nil || out == nullptr) {
+            return kStatusInvalid;
+        }
+        *out = cmd.computeEncoders;
         return kStatusOk;
     });
 }
@@ -393,22 +477,22 @@ int inference_metal_command_commit(void *held) noexcept {
 // Returns the GPU time of the command buffer in nanoseconds, 0 when the device reports none.
 int inference_metal_command_wait(void *held, uint64_t *gpu_ns) noexcept {
     return guarded("command_wait", [&]() -> int {
-        id<MTLCommandBuffer> command = (__bridge id<MTLCommandBuffer>)held;
-        if (command == nil || gpu_ns == nullptr) {
+        FifiMetalCommand *cmd = (__bridge FifiMetalCommand *)held;
+        if (cmd == nil || cmd.buffer == nil || gpu_ns == nullptr) {
             return kStatusInvalid;
         }
-        if (is_open(command)) {
+        if (is_open(cmd.buffer)) {
             set_error("command_wait", "the command buffer is not committed");
             return kStatusInvalid;
         }
-        [command waitUntilCompleted];
-        if (command.status != MTLCommandBufferStatusCompleted) {
+        [cmd.buffer waitUntilCompleted];
+        if (cmd.buffer.status != MTLCommandBufferStatusCompleted) {
             set_error_ns("command_wait: the command buffer did not complete",
-                         command.error.localizedDescription);
+                         cmd.buffer.error.localizedDescription);
             return kStatusCommandBuffer;
         }
-        const CFTimeInterval start = command.GPUStartTime;
-        const CFTimeInterval end = command.GPUEndTime;
+        const CFTimeInterval start = cmd.buffer.GPUStartTime;
+        const CFTimeInterval end = cmd.buffer.GPUEndTime;
         *gpu_ns = end > start ? static_cast<uint64_t>((end - start) * 1e9) : 0;
         return kStatusOk;
     });

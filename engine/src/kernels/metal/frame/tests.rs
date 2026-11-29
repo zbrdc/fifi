@@ -387,3 +387,22 @@ fn a_frame_keeps_the_gpu_busy_between_256_mb_reads() {
         );
     }
 }
+
+#[test]
+fn repeated_command_buffers_preserve_dependent_order_under_persistent_encoder() {
+    let rig = Rig::new();
+    let mut frame = rig.ctx.frame_of(8);
+    let range_bytes = 4 * VALUES;
+    for iter in 0..50 {
+        let range = rig.x.range(0, range_bytes).expect("range");
+        frame.zero(&range).expect("zero");
+        let mut expected = 0.0f32;
+        for step in 0..10 {
+            let by = ((iter + step) % 4 + 1) as f32 * 0.25;
+            rig.step(&mut frame, by);
+            expected = expected * 2.0 + by;
+        }
+        frame.drain().expect("drain");
+        assert_eq!(rig.values(), vec![expected; VALUES], "iter={iter}");
+    }
+}

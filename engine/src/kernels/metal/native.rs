@@ -143,6 +143,9 @@ unsafe extern "C" {
     ) -> c_int;
     #[link_name = "inference_metal_command_commit"]
     fn bridge_command_commit(command: *mut c_void) -> c_int;
+    #[cfg(test)]
+    #[link_name = "inference_metal_command_encoder_count"]
+    fn bridge_command_encoder_count(command: *mut c_void, out: *mut usize) -> c_int;
     #[link_name = "inference_metal_command_wait"]
     fn bridge_command_wait(command: *mut c_void, gpu_ns: *mut u64) -> c_int;
 }
@@ -417,6 +420,17 @@ pub(super) fn commit(command: &RawCommand) -> Result<(), c_int> {
         return Err(status);
     }
     Ok(())
+}
+
+/// Number of compute encoders opened on `command` so far.
+#[cfg(test)]
+pub(super) fn encoder_count(command: &RawCommand) -> Result<usize, c_int> {
+    let mut out = 0usize;
+    let status = unsafe { bridge_command_encoder_count(command.pointer, &mut out) };
+    if status != 0 {
+        return Err(status);
+    }
+    Ok(out)
 }
 
 /// Waits for the command buffer. Returns its GPU time in nanoseconds, 0 when the device
@@ -754,6 +768,102 @@ mod tests {
         release(wrapped.pointer());
         release(copy.pointer);
         drop(mapped);
+        rig.close();
+    }
+
+    #[test]
+    fn persistent_compute_encoder_reuses_one_encoder_and_closes_around_blit_fill() {
+        let rig = Rig::new();
+        let _dispatch = DispatchGuard::enter(&TERMINAL);
+        let per_dispatch = std::env::var("FIFI_METAL_PER_DISPATCH_ENCODER").as_deref() == Ok("1");
+
+        // 1. Sixteen dependent compute dispatches share one compute encoder and preserve serial RAW order.
+        let cmd = command_new(&rig.runtime).expect("a command buffer");
+        let mut expected = 0.0f32;
+        for step in 0..16 {
+            let by = 0.25f32 * ((step % 4) + 1) as f32;
+            dispatch(
+                &cmd,
+                &rig.kernel,
+                &[rig.binding()],
+                &by.to_le_bytes(),
+                GRID,
+                GROUP,
+                1,
+                0,
+            )
+            .expect("a dispatch");
+            expected = expected * 2.0 + by;
+        }
+        assert_eq!(
+            encoder_count(&cmd).expect("encoder count"),
+            if per_dispatch { 16 } else { 1 }
+        );
+        commit(&cmd).expect("commit");
+        wait(&cmd).expect("wait");
+        release(cmd.pointer());
+        let got = buffer_read(&rig.data, 0, 4 * VALUES).expect("read");
+        let got_f32: Vec<f32> = got
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(got_f32, vec![expected; VALUES]);
+
+        // 2. A blit fill closes the active compute encoder cleanly; subsequent compute opens a second encoder.
+        let cmd2 = command_new(&rig.runtime).expect("second command buffer");
+        dispatch(
+            &cmd2,
+            &rig.kernel,
+            &[rig.binding()],
+            &1.0f32.to_le_bytes(),
+            GRID,
+            GROUP,
+            1,
+            0,
+        )
+        .expect("pre-fill dispatch");
+        fill(&cmd2, &rig.data, 0, 4 * VALUES).expect("blit fill");
+        dispatch(
+            &cmd2,
+            &rig.kernel,
+            &[rig.binding()],
+            &0.5f32.to_le_bytes(),
+            GRID,
+            GROUP,
+            1,
+            0,
+        )
+        .expect("post-fill dispatch");
+        assert_eq!(encoder_count(&cmd2).expect("encoder count"), 2);
+        commit(&cmd2).expect("commit2");
+        wait(&cmd2).expect("wait2");
+        release(cmd2.pointer());
+        let got2 = buffer_read(&rig.data, 0, 4 * VALUES).expect("read2");
+        let got2_f32: Vec<f32> = got2
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(got2_f32, vec![0.5f32; VALUES]);
+
+        // 3. Releasing an uncommitted command buffer with an open compute encoder ends it safely in dealloc.
+        let uncommitted = command_new(&rig.runtime).expect("uncommitted command buffer");
+        dispatch(
+            &uncommitted,
+            &rig.kernel,
+            &[rig.binding()],
+            &1.0f32.to_le_bytes(),
+            GRID,
+            GROUP,
+            1,
+            0,
+        )
+        .expect("uncommitted dispatch");
+        release(uncommitted.pointer());
+
         rig.close();
     }
 }
