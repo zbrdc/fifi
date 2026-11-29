@@ -125,6 +125,19 @@ pub(crate) fn choose(
     }
 }
 
+/// Chooses the backend of one start as [`choose`] does, writes its startup line, and returns
+/// whether the shared step serves it.
+pub(crate) fn select(
+    backends: &'static Backends,
+    value: Option<&str>,
+    reasons: &[&str],
+    disk: &Persistence,
+) -> Result<bool, EngError> {
+    let route = choose(backends, value, reasons, disk)?;
+    eprintln!("{}", route.line(disk));
+    Ok(route.shared)
+}
+
 /// Why a shared start whose disk persistence is `disk` would keep no disk tier, if it would not:
 /// only the pooled card step (`pools`) has one, and dormant KV recall (`dormant`) keeps part of the
 /// cache where a prefix snapshot does not reach.

@@ -14,7 +14,7 @@ use crate::{
     EngError,
     family::{
         kv_disk::{
-            DiskTier, FamilyContract, HostFamily, LoadIdentity, ObjectRole, Resolved, Run,
+            DiskTier, FamilyContract, HostFamily, LoadIdentity, ObjectRole, Plan, Resolved, Run,
             SlabLayout, SlotBytes, SnapshotView, place_in_vec, vec_landing,
         },
         session::PrefixIdentity,
@@ -184,6 +184,25 @@ pub(crate) struct DiskPlan {
     pub(crate) resolved: Resolved,
     pub(crate) origin: &'static str,
     pub(crate) identity: PrefixIdentity,
+}
+
+impl DiskPlan {
+    /// The disk plan of a start whose tier `planned` resolved: none while the tier is off,
+    /// otherwise its directory and origin with the digests `identity` names the load's entries by
+    /// (asked for only when the tier is on).
+    pub(crate) fn of(
+        planned: Plan,
+        identity: impl FnOnce() -> Result<PrefixIdentity, EngError>,
+    ) -> Result<Option<Self>, EngError> {
+        let Plan::On { resolved, origin } = planned else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            resolved,
+            origin,
+            identity: identity()?,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -523,6 +542,41 @@ mod tests {
         let file = dir.path().join("a-file");
         std::fs::write(&file, b"not a directory").unwrap();
         assert!(open(&file, &shape(true), NUMERIC).is_none());
+    }
+
+    /// The plan of a tier in `dir` whose entries `identity` names.
+    fn plan_in(dir: &Path, identity: PrefixIdentity) -> DiskPlan {
+        let resolved = Resolved {
+            dir: dir.join("cache"),
+            quota_bytes: 1 << 30,
+            host_bytes: None,
+        };
+        let planned = Plan::On {
+            resolved,
+            origin: "test",
+        };
+        DiskPlan::of(planned, || Ok(identity))
+            .expect("the digests")
+            .expect("an on tier has a plan")
+    }
+
+    #[test]
+    fn a_disk_plan_asks_for_the_digests_only_while_the_tier_is_on() {
+        let off = DiskPlan::of(Plan::Off("prefix reuse is off".into()), || {
+            panic!("a tier that is off names no entries")
+        });
+        assert!(matches!(off, Ok(None)));
+        let on = plan_in(Path::new("/var/cache/fifi"), identity());
+        assert_eq!(on.origin, "test");
+        assert_eq!(on.identity, identity());
+        let refused = DiskPlan::of(
+            Plan::On {
+                resolved: on.resolved,
+                origin: "test",
+            },
+            || Err(EngError::Checkpoint("no header digest".into())),
+        );
+        assert!(matches!(refused, Err(EngError::Checkpoint(_))));
     }
 
     #[test]

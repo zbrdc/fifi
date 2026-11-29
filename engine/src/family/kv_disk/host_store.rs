@@ -7,10 +7,10 @@
 //! damaged entry falls back. The family keeps its own store and its own restore.
 
 use super::{
-    Capture, DiskTier, Held, Hit, KV_CACHE_DEFAULT_ON, KvCacheSettings, KvDisk, KvEnv,
-    LoadIdentity, MIN_POSITIONS, ObjectRole, PUMP_EMIT_BYTES, Plan, Reason, Resolved, Run,
-    SlabLayout, SlotBytes, Stored, drain_bound, free_bytes, host_memory_is_short, hurry_flag, plan,
-    restore_report, retry_while_removed, spill_candidates, spill_picks, start_line, stop_picks,
+    Capture, DiskTier, Held, Hit, KvCacheSettings, KvDisk, LoadIdentity, MIN_POSITIONS, ObjectRole,
+    PUMP_EMIT_BYTES, Plan, Reason, Resolved, Run, SlabLayout, SlotBytes, Stored, drain_bound,
+    host_memory_is_short, hurry_flag, restore_report, retry_while_removed, spill_candidates,
+    spill_picks, start_line, start_plan, stop_picks,
 };
 use crate::{
     EngError,
@@ -203,14 +203,7 @@ pub(crate) fn plan_tier(
     family_key: &'static str,
     label: &str,
 ) -> Result<Option<(Resolved, &'static str)>, EngError> {
-    let planned = plan(
-        settings,
-        &KvEnv::from_process().for_family(family_key),
-        KV_CACHE_DEFAULT_ON,
-        free_bytes,
-    )
-    .map_err(|message| EngError::BadRequest(format!("engine config: {message}")))?;
-    match planned {
+    match start_plan(settings, family_key, None)? {
         Plan::Off(reason) => {
             eprintln!("{label}: kv disk tier off: {reason}");
             Ok(None)

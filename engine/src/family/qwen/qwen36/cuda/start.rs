@@ -38,7 +38,7 @@ use super::{
 use crate::family::decode_step::shard::ShardTable;
 use crate::family::decode_step::state_layout::{KvPool, StateLayout};
 use crate::family::engine_announce::{Announcement, announce_failure, await_announced};
-use crate::family::step::route::{self, Backends, Persistence as DiskPersistence, Route};
+use crate::family::step::route::{self, Backends, Persistence as DiskPersistence};
 use crate::{
     EngError,
     family::{
@@ -864,53 +864,35 @@ fn prefix_memory_from_env(settings: &Q36Settings) -> PrefixMemory {
     )
 }
 
-/// Resolves the effective disk plan of `settings` under `env`: on exactly when the specialist
-/// would open its disk tier. A multi-GPU start opens none, and a start that keeps no pinned
-/// prefixes (host-paged KV, `prefix_reuse` off, the pinned prefix pool switched off, or tiered
-/// experts) has nothing to persist, so both are off whatever the cache settings say. Otherwise
-/// the config member, the environment override and the build default decide. A malformed
-/// environment override is an error, as it is when the tier opens: a typo must not silently pick
-/// a backend.
-fn disk_plan_of(
-    settings: &Q36Settings,
-    prefix: PrefixMemory,
-    env: &crate::family::kv_disk::KvEnv,
-    default_on: bool,
-    free: impl Fn(&Path) -> Option<u64>,
-) -> Result<crate::family::kv_disk::Plan, EngError> {
-    use crate::family::kv_disk::{Plan, plan};
+/// Why a start of `settings`, whose prefix memory is `prefix`, has nothing for the disk tier to
+/// persist, if it has nothing: a multi-GPU start opens no tier, and host-paged KV, `prefix_reuse`
+/// off, the pinned prefix pool switched off and tiered experts keep no pinned prefixes. The disk
+/// plan is off then whatever the cache settings say; routing and the shared step's tier read the
+/// same answer, so a start is disk-on exactly when the specialist would open its tier.
+fn disk_blocker(settings: &Q36Settings, prefix: PrefixMemory) -> Option<&'static str> {
     if settings.cuda_devices.len() > 1 {
-        return Ok(Plan::Off("a multi-GPU start opens no disk tier".into()));
+        Some("a multi-GPU start opens no disk tier")
+    } else if settings.kv_offload_host_bytes.is_some() {
+        Some("host-paged KV keeps no prefix entries")
+    } else if prefix == PrefixMemory::Disabled && settings.prefix_reuse {
+        Some("the pinned prefix pool is off")
+    } else if prefix == PrefixMemory::Disabled {
+        Some("prefix reuse is off")
+    } else {
+        kv_disk_blocker(settings)
     }
-    if settings.kv_offload_host_bytes.is_some() {
-        return Ok(Plan::Off("host-paged KV keeps no prefix entries".into()));
-    }
-    if prefix == PrefixMemory::Disabled {
-        let reason = if settings.prefix_reuse {
-            "the pinned prefix pool is off"
-        } else {
-            "prefix reuse is off"
-        };
-        return Ok(Plan::Off(reason.into()));
-    }
-    if let Some(reason) = kv_disk_blocker(settings) {
-        return Ok(Plan::Off(reason.into()));
-    }
-    plan(settings.kv_cache.as_ref(), env, default_on, free)
-        .map_err(|message| EngError::BadRequest(format!("engine config: {message}")))
 }
 
-/// The [`DiskPersistence`] of the plan [`disk_plan_of`] resolves.
-fn disk_persistence_of(
-    settings: &Q36Settings,
-    prefix: PrefixMemory,
-    env: &crate::family::kv_disk::KvEnv,
-    default_on: bool,
-    free: impl Fn(&Path) -> Option<u64>,
-) -> Result<DiskPersistence, EngError> {
-    Ok(DiskPersistence::of(&disk_plan_of(
-        settings, prefix, env, default_on, free,
-    )?))
+/// The effective disk plan of `settings` under the process environment: off for a
+/// [`disk_blocker`], otherwise what the config member, the environment override and the build
+/// default decide. A malformed environment override is an error, as it is when the tier opens: a
+/// typo must not silently pick a backend.
+fn disk_plan(settings: &Q36Settings) -> Result<crate::family::kv_disk::Plan, EngError> {
+    crate::family::kv_disk::start_plan(
+        settings.kv_cache.as_ref(),
+        KV_FAMILY,
+        disk_blocker(settings, prefix_memory_from_env(settings)),
+    )
 }
 
 /// Whether a shared start of `settings` hosts its sessions in the pooled card step, the shared
@@ -979,15 +961,16 @@ fn disk_off() -> DiskPersistence {
     DiskPersistence::Off("test".into())
 }
 
-/// Resolves the [`Route`] of one start under the three-outcome contract of
+/// Resolves the [`route::Route`] of one start under the three-outcome contract of
 /// [`shared_step_selected_with_env`], without logging.
+#[cfg(test)]
 pub(crate) fn shared_step_route(
     value: Option<&str>,
     verify_sha256: bool,
     device_first: bool,
     disk: &DiskPersistence,
     settings: &Q36Settings,
-) -> Result<Route, EngError> {
+) -> Result<route::Route, EngError> {
     let reasons = shared_step_unsupported_reasons(settings, verify_sha256, device_first, disk);
     route::choose(&BACKENDS, value, &reasons, disk)
 }
@@ -1008,24 +991,16 @@ pub(crate) fn shared_step_selected_with_env(
     disk: &DiskPersistence,
     settings: &Q36Settings,
 ) -> Result<bool, EngError> {
-    let route = shared_step_route(value, verify_sha256, device_first, disk, settings)?;
-    eprintln!("{}", route.line(disk));
-    Ok(route.shared)
+    let reasons = shared_step_unsupported_reasons(settings, verify_sha256, device_first, disk);
+    route::select(&BACKENDS, value, &reasons, disk)
 }
 
 /// Resolves [`SHARED_STEP_VAR`] from the live process environment together with the CUDA startup
 /// verification and device-first toggles and the effective disk persistence.
 pub(crate) fn shared_step_selected_from_env(settings: &Q36Settings) -> Result<bool, EngError> {
-    use crate::family::kv_disk::{KV_CACHE_DEFAULT_ON, KvEnv, free_bytes};
     let verify_sha256 = sha256_wanted(std::env::var(VERIFY_SHA256_VAR).ok().as_deref())?;
     let device_first = device_first_wanted(std::env::var_os(DEVICE_FIRST_VAR).as_deref())?;
-    let disk = disk_persistence_of(
-        settings,
-        prefix_memory_from_env(settings),
-        &KvEnv::from_process().for_family(KV_FAMILY),
-        KV_CACHE_DEFAULT_ON,
-        free_bytes,
-    )?;
+    let disk = DiskPersistence::of(&disk_plan(settings)?);
     shared_step_selected_with_env(
         std::env::var(SHARED_STEP_VAR).ok().as_deref(),
         verify_sha256,
@@ -1041,33 +1016,6 @@ pub(crate) fn shared_step_selected(
     settings: &Q36Settings,
 ) -> Result<bool, EngError> {
     shared_step_selected_with_env(value, false, false, &disk_off(), settings)
-}
-
-/// The disk tier a shared start keeps its saved prefixes on, when its disk persistence is
-/// effectively on: the directory and bounds, what asked for it, and the checkpoint, tokenizer
-/// and template digests its entries are named by.
-fn shared_step_disk(
-    settings: &Q36Settings,
-    header: &crate::weights::GgufHeader,
-    gguf: &Path,
-) -> Result<Option<crate::family::step::state_disk::DiskPlan>, EngError> {
-    use crate::family::kv_disk::{KV_CACHE_DEFAULT_ON, KvEnv, Plan, free_bytes};
-    let planned = disk_plan_of(
-        settings,
-        prefix_memory_from_env(settings),
-        &KvEnv::from_process().for_family(KV_FAMILY),
-        KV_CACHE_DEFAULT_ON,
-        free_bytes,
-    )?;
-    let Plan::On { resolved, origin } = planned else {
-        return Ok(None);
-    };
-    Ok(Some(crate::family::step::state_disk::DiskPlan {
-        resolved,
-        origin,
-        // The shared step does not verify a pinned full-file digest, so none enters the name.
-        identity: header_prefix_identity(header, gguf, None)?,
-    }))
 }
 
 /// Starts the shared `LoopStep` card executor (`family/qwen/cuda/serve.rs`) for a Qwen3.6 GGUF
@@ -1090,7 +1038,11 @@ pub(crate) fn start_shared_step(
         max_tensor_bytes: 8 << 30,
     };
     let header = crate::weights::shared_header(&gguf, limits.max_header_bytes)?;
-    let disk = shared_step_disk(settings, &header, &gguf)?;
+    // The disk tier the saved prefixes are kept on, when it is effectively on. The shared step
+    // does not verify a pinned full-file digest, so none enters the entries' names.
+    let disk = crate::family::step::state_disk::DiskPlan::of(disk_plan(settings)?, || {
+        header_prefix_identity(&header, &gguf, None)
+    })?;
     let trained = header
         .meta_u32("qwen35moe.context_length")
         .filter(|&n| n > 1)
@@ -3243,6 +3195,7 @@ mod disk_routing_tests {
         Backend, Q36Env, Q36Options, plain_prefix_limits_of, prefix_store_limits_of,
     };
     use crate::family::session::StoreLimits;
+    use crate::family::step::route::Route;
 
     /// A reuse-on CUDA start from one `qwen36` object, as the factory builds it.
     fn reuse_on(body: &str) -> Q36Settings {
@@ -3279,6 +3232,37 @@ mod disk_routing_tests {
     /// The prefix memory of `settings` with no `Q36_CUDA_*` prefix switches set.
     fn prefix_of(settings: &Q36Settings) -> PrefixMemory {
         PrefixMemory::from_flags(settings.prefix_reuse, None, None, settings.tiered.is_none())
+    }
+
+    /// The plan [`disk_plan`] resolves for `settings` and its prefix memory `prefix`, under `env`,
+    /// the build default `default_on` and the free-space probe `free` in place of the process's.
+    fn disk_plan_of(
+        settings: &Q36Settings,
+        prefix: PrefixMemory,
+        env: &KvEnv,
+        default_on: bool,
+        free: impl Fn(&Path) -> Option<u64>,
+    ) -> Result<crate::family::kv_disk::Plan, EngError> {
+        crate::family::kv_disk::start_plan_with(
+            settings.kv_cache.as_ref(),
+            disk_blocker(settings, prefix),
+            env,
+            default_on,
+            free,
+        )
+    }
+
+    /// The [`DiskPersistence`] of the plan [`disk_plan_of`] resolves.
+    fn disk_persistence_of(
+        settings: &Q36Settings,
+        prefix: PrefixMemory,
+        env: &KvEnv,
+        default_on: bool,
+        free: impl Fn(&Path) -> Option<u64>,
+    ) -> Result<DiskPersistence, EngError> {
+        Ok(DiskPersistence::of(&disk_plan_of(
+            settings, prefix, env, default_on, free,
+        )?))
     }
 
     fn disk(settings: &Q36Settings, env: &KvEnv, default_on: bool) -> DiskPersistence {

@@ -2050,6 +2050,39 @@ pub(crate) fn plan(
     }
 }
 
+/// Plans the disk tier of one start of `family_key`'s engines under the process environment and
+/// the build default: off with `blocker` when the family names a reason the start keeps no prefix
+/// entries to persist, otherwise as [`plan`] decides. A malformed override is a `BadRequest`, so a
+/// typo never silently turns the cache off, points it elsewhere or picks a backend.
+pub(crate) fn start_plan(
+    config: Option<&KvCacheSettings>,
+    family_key: &'static str,
+    blocker: Option<&str>,
+) -> Result<Plan, crate::EngError> {
+    start_plan_with(
+        config,
+        blocker,
+        &KvEnv::from_process().for_family(family_key),
+        KV_CACHE_DEFAULT_ON,
+        free_bytes,
+    )
+}
+
+/// [`start_plan`] under `env`, the build default `default_on` and the free-space probe `free`.
+pub(crate) fn start_plan_with(
+    config: Option<&KvCacheSettings>,
+    blocker: Option<&str>,
+    env: &KvEnv,
+    default_on: bool,
+    free: impl Fn(&Path) -> Option<u64>,
+) -> Result<Plan, crate::EngError> {
+    if let Some(reason) = blocker {
+        return Ok(Plan::Off(reason.into()));
+    }
+    plan(config, env, default_on, free)
+        .map_err(|message| crate::EngError::BadRequest(format!("engine config: {message}")))
+}
+
 #[cfg(test)]
 mod frame_dedup_tests {
     use super::*;
