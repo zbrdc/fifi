@@ -121,6 +121,13 @@ pub(crate) mod keep;
 )]
 pub(crate) mod layout;
 #[cfg(all(
+    feature = "native-metal",
+    feature = "native-ane",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+pub(crate) mod metal_ane;
+#[cfg(all(
     test,
     feature = "native-metal",
     target_os = "macos",

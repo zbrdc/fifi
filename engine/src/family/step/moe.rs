@@ -176,6 +176,13 @@ pub(crate) struct Scratch<B = DefaultBuffer> {
         all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
     ))]
     pub(super) expert_bounds: B,
+    #[cfg(all(
+        feature = "native-metal",
+        feature = "native-ane",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    pub(crate) ane_shared: Option<super::metal_ane::MetalAneShared>,
 }
 
 impl<B> Scratch<B> {
@@ -226,6 +233,13 @@ impl<B> Scratch<B> {
                 all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
             ))]
             expert_bounds: a.floats(d.experts + 1)?,
+            #[cfg(all(
+                feature = "native-metal",
+                feature = "native-ane",
+                target_os = "macos",
+                target_arch = "aarch64"
+            ))]
+            ane_shared: None,
         })
     }
 }
@@ -263,6 +277,19 @@ pub(crate) fn forward_on<D: Device>(
             io.family
         )));
     }
+    // Opt-in concurrent ANE shared expert: launched before the router so ANE executes in parallel
+    // with Metal's router and routed experts, then joined immediately before moe_combine.
+    let ane_pending = if names.rule.has_shared() {
+        D::ane_shared_begin(
+            io,
+            sc,
+            &names.shared[0],
+            D::buffer_range(x_f32, 0, n * hidden * 4)?,
+            n,
+        )?
+    } else {
+        None
+    };
     let status = D::buffer_range(&sc.status, 0, D::buffer_bytes(&sc.status))?;
     let gated = match (&names.rule, &sc.gated) {
         (Router::Sigmoid { bias }, _) => {
@@ -317,9 +344,10 @@ pub(crate) fn forward_on<D: Device>(
             None
         }
     };
-    // The shared expert first when present: its output is the base the kept experts are summed
-    // onto; under Router::SoftmaxOnly, sc.shared remains all zeros.
-    if names.rule.has_shared() {
+    // The shared expert first when present (unless already executing concurrently on ANE): its
+    // output is the base the kept experts are summed onto; under Router::SoftmaxOnly, sc.shared
+    // remains all zeros.
+    if names.rule.has_shared() && ane_pending.is_none() {
         let Some(shared) = shared else {
             return Err(EngError::BadRequest(format!(
                 "{}: the routed block requires shared expert scratch",
@@ -498,6 +526,9 @@ pub(crate) fn forward_on<D: Device>(
         }
     }
     let shared_rows = D::buffer_range(&sc.shared, 0, n * hidden * 4)?;
+    if let Some(pending) = ane_pending {
+        D::ane_shared_finish(io, sc, pending, shared_rows)?;
+    }
     D::moe_combine(
         io,
         CombineDims {

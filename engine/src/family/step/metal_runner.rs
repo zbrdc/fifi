@@ -165,7 +165,28 @@ impl MetalStepRunner {
                     used,
                     gated_shared: true,
                 };
-                let scratch = moe::Scratch::new(&alloc, dims, max_chunk)?;
+                let scratch = {
+                    let scratch = moe::Scratch::new(&alloc, dims, max_chunk)?;
+                    #[cfg(all(
+                        feature = "native-ane",
+                        target_os = "macos",
+                        target_arch = "aarch64"
+                    ))]
+                    let scratch = {
+                        let mut scratch = scratch;
+                        scratch.ane_shared = super::metal_ane::MetalAneShared::try_build(
+                            &ctx,
+                            &weights,
+                            model.family,
+                            &layers,
+                            s.hidden,
+                            s.feed_forward,
+                            max_chunk,
+                        )?;
+                        scratch
+                    };
+                    scratch
+                };
                 let shared_inner = s.feed_forward;
                 let shared_gate_up = ctx.allocate(max_chunk * 2 * shared_inner * 4)?;
                 let shared_act = ctx.allocate(max_chunk * shared_inner * 4)?;

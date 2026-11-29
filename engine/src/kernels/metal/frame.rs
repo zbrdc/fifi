@@ -168,6 +168,14 @@ impl MetalFrame {
     pub(crate) fn drain(&self) -> Result<u64, EngError> {
         self.0.borrow_mut().drain()
     }
+
+    #[cfg_attr(
+        not(feature = "native-ane"),
+        allow(dead_code, reason = "used by Metal+ANE co-execution")
+    )]
+    pub(crate) fn commit_async(&self) -> Result<(), EngError> {
+        self.0.borrow_mut().commit_async()
+    }
 }
 
 impl Frame {
@@ -372,6 +380,19 @@ impl Frame {
             1,
             threadgroup_bytes,
         )
+    }
+
+    /// Commits the open command buffer without waiting so the GPU begins executing encoded work
+    /// immediately (for example, to overlap Metal GPU execution with an in-flight ANE evaluation).
+    #[cfg_attr(
+        not(feature = "native-ane"),
+        allow(dead_code, reason = "used by Metal+ANE co-execution")
+    )]
+    pub(crate) fn commit_async(&mut self) -> Result<(), EngError> {
+        if let Some(open) = self.open.take() {
+            self.shared.commit_ahead(open.command, open.bound)?;
+        }
+        Ok(())
     }
 
     /// Commits the open command buffer, then waits for every command buffer of the frame: their

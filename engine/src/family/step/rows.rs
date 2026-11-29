@@ -196,6 +196,7 @@ pub(crate) trait Device: Copy + 'static {
     type PrepPos<'a>: Copy;
     type RelativeAttentionShape: Copy;
     type RelativeKvFormat: Copy;
+    type AnePending;
 
     /// Whether per-token routed-expert projections read f32 rows directly instead of q8_1 rows.
     const EXPERT_READS_F32: bool = false;
@@ -444,6 +445,29 @@ pub(crate) trait Device: Copy + 'static {
         shared: Option<(Self::Range<'_>, Self::Range<'_>)>,
         out: Self::Range<'_>,
     ) -> Result<(), EngError>;
+
+    /// Optionally launches the layer's shared expert asynchronously on an auxiliary accelerator
+    /// (such as Apple Neural Engine) so it overlaps with the GPU routed experts.
+    fn ane_shared_begin(
+        _io: &StepIo<'_, Self>,
+        _sc: &moe::Scratch<Self::Buffer>,
+        _shared_gate_name: &str,
+        _x_f32: Self::Range<'_>,
+        _n: usize,
+    ) -> Result<Option<Self::AnePending>, EngError> {
+        Ok(None)
+    }
+
+    /// Joins an in-flight shared-expert job from [`Self::ane_shared_begin`] and materializes its
+    /// f32 output rows into `out_shared` ahead of [`Self::moe_combine`].
+    fn ane_shared_finish(
+        _io: &StepIo<'_, Self>,
+        _sc: &moe::Scratch<Self::Buffer>,
+        _pending: Self::AnePending,
+        _out_shared: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Ok(())
+    }
 
     fn moe_fused_swiglu_serves(_io: &StepIo<'_, Self>, _gate: &str, _up: &str) -> bool {
         false
@@ -1059,6 +1083,7 @@ impl Device for Cuda {
     type PrepPos<'a> = DeviceRange<'a>;
     type RelativeAttentionShape = CudaRelativeAttentionShape;
     type RelativeKvFormat = CudaRelativeKvFormat;
+    type AnePending = ();
 
     fn buffer_bytes(buffer: &DeviceBuffer) -> usize {
         buffer.bytes()
@@ -2693,6 +2718,10 @@ impl Device for Metal {
     type PrepPos<'a> = i32;
     type RelativeAttentionShape = MetalRelativeAttentionShape;
     type RelativeKvFormat = MetalRelativeKvFormat;
+    #[cfg(feature = "native-ane")]
+    type AnePending = super::metal_ane::AneSharedPending;
+    #[cfg(not(feature = "native-ane"))]
+    type AnePending = ();
 
     const EXPERT_READS_F32: bool = true;
 
@@ -3389,6 +3418,39 @@ impl Device for Metal {
             shared: shared.map(|(gate, row)| MetalSharedTerm { gate, row }),
             out: MetalCombineOut::To(out),
         })
+    }
+
+    #[cfg(feature = "native-ane")]
+    fn ane_shared_begin(
+        io: &StepIo<'_, Metal>,
+        sc: &moe::Scratch<MetalBuffer>,
+        shared_gate_name: &str,
+        x_f32: MetalRange<'_>,
+        n: usize,
+    ) -> Result<Option<Self::AnePending>, EngError> {
+        if io.exact {
+            return Ok(None);
+        }
+        let Some(ane) = sc.ane_shared.as_ref() else {
+            return Ok(None);
+        };
+        ane.begin(io.stream, shared_gate_name, x_f32, n)
+    }
+
+    #[cfg(feature = "native-ane")]
+    fn ane_shared_finish(
+        io: &StepIo<'_, Metal>,
+        sc: &moe::Scratch<MetalBuffer>,
+        pending: Self::AnePending,
+        out_shared: MetalRange<'_>,
+    ) -> Result<(), EngError> {
+        let Some(ane) = sc.ane_shared.as_ref() else {
+            return Err(EngError::Backend {
+                operation: "metal ane shared finish",
+                message: "ANE pending handle without MetalAneShared sidecar".to_owned(),
+            });
+        };
+        ane.finish(io.stream, pending, out_shared)
     }
 
     fn relative_query_heads(shape: MetalRelativeAttentionShape) -> usize {

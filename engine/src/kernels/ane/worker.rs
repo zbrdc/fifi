@@ -20,17 +20,32 @@ struct Job {
 }
 
 /// Completion handle for an in-flight asynchronous ANE evaluation.
+///
+/// If dropped without calling [`Self::wait`], blocks until the in-flight ANE job finishes so the
+/// caller's shared `IOSurface` buffers are never overwritten while ANE is still running.
 pub(crate) struct AneTicket {
-    rx: Receiver<Result<u64, EngError>>,
+    rx: Option<Receiver<Result<u64, EngError>>>,
 }
 
 impl AneTicket {
     /// Blocks until the ANE evaluation finishes, returning its hardware elapsed nanoseconds.
-    pub(crate) fn wait(self) -> Result<u64, EngError> {
-        self.rx.recv().map_err(|_| EngError::Backend {
+    pub(crate) fn wait(mut self) -> Result<u64, EngError> {
+        let rx = self.rx.take().ok_or_else(|| EngError::Backend {
+            operation: "ane worker wait",
+            message: "ANE ticket already awaited".to_owned(),
+        })?;
+        rx.recv().map_err(|_| EngError::Backend {
             operation: "ane worker wait",
             message: "ANE worker thread terminated before completing evaluation".to_owned(),
         })?
+    }
+}
+
+impl Drop for AneTicket {
+    fn drop(&mut self) {
+        if let Some(rx) = self.rx.take() {
+            let _ = rx.recv();
+        }
     }
 }
 
@@ -85,7 +100,7 @@ impl AneWorker {
             operation: "ane worker submit",
             message: "ANE worker channel closed".to_owned(),
         })?;
-        Ok(AneTicket { rx })
+        Ok(AneTicket { rx: Some(rx) })
     }
 }
 

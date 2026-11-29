@@ -134,6 +134,47 @@ impl WeightMap {
         }
         Ok(values)
     }
+
+    /// Reads and dequantizes an entire 2-D tensor `name` `[cols, rows]` in row-major `[rows, cols]`
+    /// order directly from the mapped GGUF pages.
+    #[cfg_attr(
+        not(feature = "native-ane"),
+        allow(dead_code, reason = "used by Metal+ANE co-execution")
+    )]
+    pub(crate) fn dequantize_matrix(
+        &self,
+        name: &str,
+    ) -> Result<(usize, usize, Vec<f32>), EngError> {
+        let tensor = self
+            .header
+            .tensor(name)
+            .ok_or_else(|| EngError::BadRequest(format!("no tensor {name} in the mapped file")))?;
+        let [cols, rows] = *tensor.dims() else {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} is not 2-D (dims {:?})",
+                tensor.dims()
+            )));
+        };
+        let (cols, rows) = (cols as usize, rows as usize);
+        let start = tensor.abs_offset() as usize;
+        let end = start + tensor.byte_len() as usize;
+        let bytes = self.file.as_ref();
+        if end > bytes.len() {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} range {start}..{end} exceeds mapped file length {}",
+                bytes.len()
+            )));
+        }
+        let values = crate::weights::dequantize(tensor.ggml_type(), &bytes[start..end])?;
+        if values.len() != rows * cols {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} decoded {} values, expected {} ({rows}x{cols})",
+                values.len(),
+                rows * cols
+            )));
+        }
+        Ok((rows, cols, values))
+    }
 }
 
 /// Storage encoding of a [`MetalWeight`]: dense half-precision or native GGUF quantized blocks.
@@ -314,6 +355,23 @@ impl MetalWeights {
             )));
         };
         map.dequantize_row(name, row)
+    }
+
+    #[cfg_attr(
+        not(feature = "native-ane"),
+        allow(dead_code, reason = "used by Metal+ANE co-execution")
+    )]
+    pub(crate) fn dequantize_matrix(
+        &self,
+        family: &str,
+        name: &str,
+    ) -> Result<(usize, usize, Vec<f32>), EngError> {
+        let Some(map) = &self.map else {
+            return Err(EngError::Checkpoint(format!(
+                "{family}: MetalWeights has no mapped GGUF file to read {name}"
+            )));
+        };
+        map.dequantize_matrix(name)
     }
 
     /// Storage range of a [`MetalWeight`] owned by this map (or its own uploaded buffer).
