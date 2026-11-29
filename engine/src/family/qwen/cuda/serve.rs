@@ -21,8 +21,12 @@ use std::{
     time::Instant,
 };
 
-use super::step::{LoopPart, LoopStep, PREFILL_ROWS, Routing, looped, step_pooled_sessions_from_env};
+use super::step::{
+    LoopPart, LoopPrefixPath, LoopStep, PREFILL_ROWS, Routing, looped,
+    step_pooled_sessions_from_env,
+};
 use crate::EngError;
+use crate::family::decode_step::run_report::prefix_lookup;
 use crate::family::engine_announce::{bounded_context, spawn_planned_engine};
 use crate::family::executor::{EitherExecutor, ExecutorOps, GenerationState};
 use crate::family::mem::DEVICE;
@@ -35,12 +39,17 @@ use crate::family::project::gguf::{GgufMatrix, GgufProjector};
 use crate::family::qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors};
 use crate::family::qwen::sensenova::weights::LoopWeights;
 use crate::family::sampler::Sampler;
-use crate::family::session::{DecodeSession, Kept, Limits, TokenStepper, check_prompt};
+use crate::family::session::{
+    DecodeSession, Kept, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper, check_prompt,
+    shadow_block_lcp_enabled,
+};
 use crate::family::step::spec_host::{Dflash2ServeOptions, open_dflash2_executor};
+use crate::family::step::state::StateSnapshot;
 use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo, serial_reuse};
 use crate::family::step::tail::device_table;
 use crate::kernels::cuda::CudaContext;
 use crate::kernels::cuda::resident::embed::EmbedTable;
+use crate::sched::job::PrefixReport;
 use crate::sched::worker::{Engine, ReadyNote};
 use crate::tokenizer::DecodeBatch;
 use crate::weights::{GgufLimits, GgufWeights, MetaValue};
@@ -171,11 +180,15 @@ pub(crate) fn start(
         context_limit,
         None,
         true,
+        StoreLimits {
+            roots: 0,
+            entries: 0,
+        },
     )
 }
 
 /// Like [`start`], optionally hosting up to `max_seqs` concurrent sessions through
-/// [`PooledSessions`] with batched multi-sequence decode windows.
+/// [`PooledSessions`] with batched multi-sequence decode windows and a host [`PrefixStore`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_with_sessions(
     file: PathBuf,
@@ -187,6 +200,7 @@ pub(crate) fn start_with_sessions(
     context_limit: Option<u32>,
     max_seqs: Option<usize>,
     allow_single: bool,
+    prefix_limits: StoreLimits,
 ) -> Result<(Engine, u32), EngError> {
     let yarn_override = crate::family::yarn_policy::env_scale_override()?;
     if yarn_override.is_some() {
@@ -231,14 +245,18 @@ pub(crate) fn start_with_sessions(
                 eos: Arc::from(eos),
                 sampler_vocab,
                 prefill_piece: PREFILL_ROWS,
+                prefix: PrefixStore::with_limits(prefix_limits).with_recent_longer_protection(),
+                prefix_lookup: PrefixReport::default(),
             };
             let (pooled, session) =
                 PooledSessions::new(host, DecodeSession::default(), seqs, allow_single)?;
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
             eprintln!(
-                "{} cuda: ready in {:.1} s; pooled card step (up to {seqs} sessions, batched_window={batched}) serves {rows} positions",
+                "{} cuda: ready in {:.1} s; pooled card step (up to {seqs} sessions, batched_window={batched}, prefix_store={}/{}) serves {rows} positions",
                 model.family,
-                began.elapsed().as_secs_f64()
+                began.elapsed().as_secs_f64(),
+                prefix_limits.roots,
+                prefix_limits.entries,
             );
             Ok((pooled, session))
         });
@@ -304,6 +322,8 @@ struct CardHost {
     eos: Arc<[u32]>,
     sampler_vocab: usize,
     prefill_piece: usize,
+    prefix: PrefixStore<StateSnapshot, LoopPrefixPath>,
+    prefix_lookup: PrefixReport,
 }
 
 impl TokenStepper for CardHost {
@@ -394,6 +414,89 @@ impl ExecutorOps for CardHost {
     }
 
     fn boundary(&mut self, _st: &mut DecodeSession) {}
+
+    fn prefix_limits(&self) -> StoreLimits {
+        self.prefix.limits()
+    }
+
+    fn prefix_report(&self) -> Option<PrefixReport> {
+        let limits = self.prefix.limits();
+        (limits.entries > 0 || limits.roots > 0).then(|| PrefixReport {
+            entries: u32::try_from(
+                self.prefix
+                    .entries_len()
+                    .saturating_add(self.prefix.roots_len()),
+            )
+            .unwrap_or(u32::MAX),
+            bytes: self
+                .prefix
+                .snapshots()
+                .map(StateSnapshot::payload_bytes)
+                .sum(),
+            ..self.prefix_lookup
+        })
+    }
+
+    fn save_prefix(
+        &mut self,
+        st: &DecodeSession,
+        key: &[u32],
+        kind: SaveKind,
+    ) -> Result<bool, EngError> {
+        let limits = self.prefix.limits();
+        if limits.entries == 0 && limits.roots == 0 {
+            return Ok(false);
+        }
+        if self.stepper.is_failed() {
+            return Err(EngError::Backend {
+                operation: "qwen_cuda_prefix",
+                message: "cannot save prefix from a failed card session".into(),
+            });
+        }
+        let fed = self.stepper.fed();
+        let path = self.stepper.device().step.prefix_path();
+        let mut slot = std::mem::take(&mut self.prefix);
+        let admit = || -> Result<bool, EngError> {
+            let Ok(bytes) = self.stepper.device().step.snapshot_bytes(fed) else {
+                return Ok(false);
+            };
+            Ok(crate::family::step::keep::admit(bytes).is_ok())
+        };
+        let saved = st.save_prefix_if(
+            &mut slot,
+            key,
+            path,
+            fed,
+            kind,
+            Some(&admit),
+            || self.stepper.device().step.export_snapshot(fed),
+        );
+        self.prefix = slot;
+        saved
+    }
+
+    fn restore_prefix(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+    ) -> Result<usize, EngError> {
+        let limits = self.prefix.limits();
+        if limits.entries == 0 && limits.roots == 0 {
+            return Ok(0);
+        }
+        self.prefix.set_shadow_enabled(shadow_block_lcp_enabled());
+        let path = self.stepper.device().step.prefix_path();
+        let mut slot = std::mem::take(&mut self.prefix);
+        let covered = st.restore_prefix(&mut slot, prompt, path, |saved| {
+            self.stepper.device_mut().step.import_snapshot(saved)?;
+            self.stepper.set_restored_pos(saved.fed());
+            Ok(())
+        });
+        self.prefix = slot;
+        let covered = covered?;
+        self.prefix_lookup = prefix_lookup(&self.prefix, prompt, covered);
+        Ok(covered)
+    }
 }
 
 impl PartHost for CardHost {

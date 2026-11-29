@@ -204,11 +204,11 @@ pub(crate) struct SlotCount {
 /// The layers of `visits`. A delta visit takes the slot of its position in the walk; the
 /// attention visits take cache slots in walk order.
 pub(crate) fn layers(visits: &[Visit], blocks: Blocks) -> (Vec<Layer>, SlotCount) {
+    let mut delta = 0;
     let mut attend = 0;
     let layers = visits
         .iter()
-        .enumerate()
-        .map(|(at, visit)| {
+        .map(|visit| {
             let stem = format!("blk.{}", visit.block);
             let n = |name: &str| format!("{stem}.{name}");
             Layer {
@@ -227,29 +227,29 @@ pub(crate) fn layers(visits: &[Visit], blocks: Blocks) -> (Vec<Layer>, SlotCount
                     Streams::Two { .. } => Site::Plain,
                 },
                 mixer: if visit.recurrent {
+                    let slot = delta;
+                    delta += 1;
                     Mixer::Delta {
                         names: Box::new(if blocks.split_delta_inputs {
                             DeltaNames::split(&stem)
                         } else {
                             DeltaNames::fused(&stem)
                         }),
-                        slot: at,
+                        slot,
                     }
                 } else {
+                    let slot = attend;
                     attend += 1;
                     Mixer::Attend {
                         scoring: Scoring::Rotary { stem: stem.clone() },
-                        slot: attend - 1,
+                        slot,
                     }
                 },
                 forward: blocks.forward(&stem),
             }
         })
         .collect();
-    let slots = SlotCount {
-        delta: visits.len(),
-        attend,
-    };
+    let slots = SlotCount { delta, attend };
     (layers, slots)
 }
 
@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(
             slots,
             SlotCount {
-                delta: 8,
+                delta: 6,
                 attend: 2
             }
         );
@@ -315,6 +315,7 @@ mod tests {
             .collect();
         assert_eq!(caches, [(0, "blk.3"), (1, "blk.7")]);
         assert!(matches!(&layers[2].mixer, Mixer::Delta { slot: 2, .. }));
+        assert!(matches!(&layers[4].mixer, Mixer::Delta { slot: 3, .. }));
         assert_eq!(
             layers[5].norms[1].as_deref(),
             Some("blk.5.post_attention_norm.weight")

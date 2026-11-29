@@ -999,6 +999,10 @@ pub(crate) fn start_shared_step(
     let requested = (!settings.context_auto).then_some(settings.context_limit);
     let sessions = session_plan(settings, false);
     let allow_single = !settings.max_seqs_set;
+    let prefix_limits = crate::family::qwen::qwen36::settings::prefix_store_limits_of(
+        settings.prefix_reuse,
+        settings.prefix_store_entries,
+    );
     let (engine, admitted) = crate::family::qwen::cuda::serve::start_with_sessions(
         gguf,
         limits,
@@ -1009,6 +1013,7 @@ pub(crate) fn start_shared_step(
         requested,
         sessions,
         allow_single,
+        prefix_limits,
     )?;
     let mut served = settings.clone();
     served.context_limit = admitted;

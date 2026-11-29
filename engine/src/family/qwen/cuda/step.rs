@@ -60,7 +60,7 @@ mod prefill;
 mod sessions;
 
 pub(crate) use prefill::PREFILL_ROWS;
-pub(crate) use sessions::{LoopPart, step_pooled_sessions_from_env};
+pub(crate) use sessions::{LoopPart, LoopPrefixPath, step_pooled_sessions_from_env};
 
 const F32: usize = size_of::<f32>();
 const ATTN_SCALE: f32 = 0.0625; // 1/sqrt(256)
@@ -887,17 +887,21 @@ impl<'a> LoopStep<'a> {
         let shape = &self.shape;
         let mut out = Vec::new();
         for (il, layer) in self.layers.iter().enumerate() {
-            if let Mixer::Attend { slot, .. } = &layer.mixer {
-                let plane = rows * shape.heads_kv * shape.head_dim * 2;
-                let cache = self.state.cache(*slot)?;
-                out.push((Carried::K(il), cache.k, 0, plane));
-                out.push((Carried::V(il), cache.v, 0, plane));
-            } else {
-                let rec = shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim;
-                let ring = shape.conv_dim() * (shape.conv_kernel - 1);
-                let (rings, records) = self.state.delta_buffers()?;
-                out.push((Carried::Rec(il), records, il * rec * 4, rec * 4));
-                out.push((Carried::Ring(il), rings, il * ring * 4, ring * 4));
+            match &layer.mixer {
+                Mixer::Attend { slot, .. } => {
+                    let plane = rows * shape.heads_kv * shape.head_dim * 2;
+                    let cache = self.state.cache(*slot)?;
+                    out.push((Carried::K(il), cache.k, 0, plane));
+                    out.push((Carried::V(il), cache.v, 0, plane));
+                }
+                Mixer::Delta { slot, .. } => {
+                    let rec =
+                        shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim;
+                    let ring = shape.conv_dim() * (shape.conv_kernel - 1);
+                    let (rings, records) = self.state.delta_buffers()?;
+                    out.push((Carried::Rec(il), records, *slot * rec * 4, rec * 4));
+                    out.push((Carried::Ring(il), rings, *slot * ring * 4, ring * 4));
+                }
             }
         }
         out.push((

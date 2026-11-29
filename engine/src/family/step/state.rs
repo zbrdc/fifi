@@ -362,6 +362,241 @@ impl State<DefaultBuffer> {
         Ok(grown)
     }
 
+    /// Exact host byte size of a full CUDA state snapshot (delta-rule buffers plus the first
+    /// `fed` positions of every attention key/value plane).
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn snapshot_bytes(
+        &self,
+        kv_heads: usize,
+        head_dim: usize,
+        q8_kv: bool,
+        fed: usize,
+    ) -> Result<usize, EngError> {
+        if fed > self.rows {
+            return Err(EngError::BadRequest(format!(
+                "step state snapshot: fed {fed} exceeds capacity {} rows",
+                self.rows
+            )));
+        }
+        if q8_kv && !head_dim.is_multiple_of(32) {
+            return Err(EngError::BadRequest(format!(
+                "step state snapshot: q8 head_dim {head_dim} must be a multiple of 32"
+            )));
+        }
+        let plane = snapshot_plane_bytes(fed, kv_heads, head_dim, q8_kv)?;
+        let mut total = self
+            .ring
+            .as_ref()
+            .map_or(0usize, |b| b.bytes())
+            .checked_add(self.record.as_ref().map_or(0usize, |b| b.bytes()))
+            .ok_or_else(|| EngError::MemoryPlan("step state snapshot size overflows".into()))?;
+        for (k, v) in self.keys.iter().zip(&self.values) {
+            let _ = k;
+            total = total
+                .checked_add(plane)
+                .ok_or_else(|| EngError::MemoryPlan("step state snapshot size overflows".into()))?;
+            if v.is_some() {
+                total = total.checked_add(plane).ok_or_else(|| {
+                    EngError::MemoryPlan("step state snapshot size overflows".into())
+                })?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Exports the delta-rule buffers and the first `fed` positions of every attention key/value
+    /// plane into a self-contained host [`StateSnapshot`], independent of `self.rows` so it can be
+    /// restored into any pooled session whose capacity is at least `fed`.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn export_cuda_snapshot(
+        &self,
+        stream: &crate::kernels::cuda::DeviceStream,
+        kv_heads: usize,
+        head_dim: usize,
+        q8_kv: bool,
+        fed: usize,
+    ) -> Result<StateSnapshot, EngError> {
+        let _ = self.snapshot_bytes(kv_heads, head_dim, q8_kv, fed)?;
+        let read_full = |buf: &DefaultBuffer| -> Result<Vec<u8>, EngError> {
+            let mut out = try_alloc_zeroed(buf.bytes())?;
+            if !out.is_empty() {
+                buf.read_at(stream, 0, &mut out)?;
+            }
+            Ok(out)
+        };
+        let ring = self.ring.as_ref().map(read_full).transpose()?;
+        let record = self.record.as_ref().map(read_full).transpose()?;
+
+        let plane_len = snapshot_plane_bytes(fed, kv_heads, head_dim, q8_kv)?;
+        let read_plane = |buf: &DefaultBuffer| -> Result<Vec<u8>, EngError> {
+            if fed == 0 {
+                return Ok(Vec::new());
+            }
+            let mut out = try_alloc_zeroed(plane_len)?;
+            if q8_kv {
+                let code_row = head_dim;
+                let code_len = fed * code_row;
+                let codes_total = kv_heads * code_len;
+                let so = super::attend::plane_scales_offset(self.rows, kv_heads, head_dim);
+                let scale_row = (head_dim / 32) * size_of::<u16>();
+                let scale_len = fed * scale_row;
+                for h in 0..kv_heads {
+                    let c_dst = h * code_len;
+                    buf.read_at(
+                        stream,
+                        h * self.rows * code_row,
+                        &mut out[c_dst..c_dst + code_len],
+                    )?;
+                    let s_dst = codes_total + h * scale_len;
+                    buf.read_at(
+                        stream,
+                        so + h * self.rows * scale_row,
+                        &mut out[s_dst..s_dst + scale_len],
+                    )?;
+                }
+            } else {
+                buf.read_at(stream, 0, &mut out)?;
+            }
+            Ok(out)
+        };
+
+        let mut kv_planes = Vec::with_capacity(self.keys.len());
+        for (k, v) in self.keys.iter().zip(&self.values) {
+            let k_bytes = read_plane(k)?;
+            let v_bytes = v.as_ref().map(read_plane).transpose()?;
+            kv_planes.push((k_bytes, v_bytes));
+        }
+
+        Ok(StateSnapshot {
+            fed,
+            kv_heads,
+            head_dim,
+            q8_kv,
+            ring,
+            record,
+            kv_planes,
+        })
+    }
+
+    /// Restores a host [`StateSnapshot`] into this device state on `stream`. Validates all shapes
+    /// and byte lengths before enqueueing any device write, and zeroes the state if a write fails
+    /// mid-way so partial bytes cannot be observed.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn import_cuda_snapshot(
+        &self,
+        stream: &crate::kernels::cuda::DeviceStream,
+        kv_heads: usize,
+        head_dim: usize,
+        q8_kv: bool,
+        snap: &StateSnapshot,
+    ) -> Result<(), EngError> {
+        if snap.fed > self.rows {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: snapshot fed {} exceeds session capacity {} rows",
+                snap.fed, self.rows
+            )));
+        }
+        if snap.kv_heads != kv_heads || snap.head_dim != head_dim || snap.q8_kv != q8_kv {
+            return Err(EngError::BadRequest(
+                "step state restore: snapshot KV geometry does not match session".into(),
+            ));
+        }
+        let check_opt =
+            |dst: &Option<DefaultBuffer>, src: &Option<Vec<u8>>, what: &str| -> Result<(), EngError> {
+                match (dst, src) {
+                    (Some(b), Some(v)) if b.bytes() == v.len() => Ok(()),
+                    (None, None) => Ok(()),
+                    _ => Err(EngError::BadRequest(format!(
+                        "step state restore: mismatched {what} buffer shape"
+                    ))),
+                }
+            };
+        check_opt(&self.ring, &snap.ring, "delta ring")?;
+        check_opt(&self.record, &snap.record, "delta record")?;
+        if snap.kv_planes.len() != self.keys.len() || self.keys.len() != self.values.len() {
+            return Err(EngError::BadRequest(
+                "step state restore: attention visit count mismatch".into(),
+            ));
+        }
+        let expected_plane = snapshot_plane_bytes(snap.fed, kv_heads, head_dim, q8_kv)?;
+        for ((sk, sv), dv) in snap.kv_planes.iter().zip(&self.values) {
+            if sk.len() != expected_plane {
+                return Err(EngError::BadRequest(
+                    "step state restore: key plane byte length mismatch".into(),
+                ));
+            }
+            match (sv, dv) {
+                (Some(v), Some(_)) if v.len() == expected_plane => {}
+                (None, None) => {}
+                _ => {
+                    return Err(EngError::BadRequest(
+                        "step state restore: value plane shape mismatch".into(),
+                    ));
+                }
+            }
+        }
+
+        let write_plane = |buf: &DefaultBuffer, src: &[u8]| -> Result<(), EngError> {
+            if snap.fed == 0 {
+                return Ok(());
+            }
+            if q8_kv {
+                let code_row = head_dim;
+                let code_len = snap.fed * code_row;
+                let codes_total = kv_heads * code_len;
+                let so = super::attend::plane_scales_offset(self.rows, kv_heads, head_dim);
+                let scale_row = (head_dim / 32) * size_of::<u16>();
+                let scale_len = snap.fed * scale_row;
+                for h in 0..kv_heads {
+                    let c_src = h * code_len;
+                    buf.write_at_enqueue(
+                        stream,
+                        h * self.rows * code_row,
+                        &src[c_src..c_src + code_len],
+                    )?;
+                    let s_src = codes_total + h * scale_len;
+                    buf.write_at_enqueue(
+                        stream,
+                        so + h * self.rows * scale_row,
+                        &src[s_src..s_src + scale_len],
+                    )?;
+                }
+            } else {
+                buf.write_at_enqueue(stream, 0, src)?;
+            }
+            Ok(())
+        };
+
+        let result = (|| -> Result<(), EngError> {
+            if let (Some(dst), Some(src)) = (&self.ring, &snap.ring)
+                && !src.is_empty()
+            {
+                dst.write_at_enqueue(stream, 0, src)?;
+            }
+            if let (Some(dst), Some(src)) = (&self.record, &snap.record)
+                && !src.is_empty()
+            {
+                dst.write_at_enqueue(stream, 0, src)?;
+            }
+            for ((k_dst, v_dst), (k_src, v_src)) in self
+                .keys
+                .iter()
+                .zip(&self.values)
+                .zip(&snap.kv_planes)
+            {
+                write_plane(k_dst, k_src)?;
+                if let (Some(vd), Some(vs)) = (v_dst, v_src) {
+                    write_plane(vd, vs)?;
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.reset_on::<super::rows::Cuda>(stream);
+        }
+        result
+    }
+
     /// The buffer of every ring and the buffer of every record.
     #[cfg(test)]
     pub(crate) fn delta_buffers(&self) -> Result<(&DefaultBuffer, &DefaultBuffer), EngError> {
@@ -369,6 +604,79 @@ impl State<DefaultBuffer> {
             (Some(rings), Some(records)) => Ok((rings, records)),
             _ => Err(Self::missing("delta-rule state")),
         }
+    }
+}
+
+/// Self-contained host snapshot of a CUDA [`State`] at `fed` committed positions, including both
+/// delta-rule recurrent buffers and the first `fed` positions of every attention key/value plane.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct StateSnapshot {
+    fed: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    q8_kv: bool,
+    ring: Option<Vec<u8>>,
+    record: Option<Vec<u8>>,
+    kv_planes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl StateSnapshot {
+    /// Committed sequence positions stored in this snapshot.
+    pub(crate) fn fed(&self) -> usize {
+        self.fed
+    }
+
+    /// Total host payload bytes owned by this snapshot.
+    pub(crate) fn payload_bytes(&self) -> u64 {
+        let mut total = self.ring.as_ref().map_or(0u64, |v| v.len() as u64);
+        total = total.saturating_add(self.record.as_ref().map_or(0u64, |v| v.len() as u64));
+        for (k, v) in &self.kv_planes {
+            total = total.saturating_add(k.len() as u64);
+            if let Some(v) = v {
+                total = total.saturating_add(v.len() as u64);
+            }
+        }
+        total
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| {
+        EngError::MemoryPlan(format!(
+            "the host cannot allocate {len} bytes for a prefix state snapshot"
+        ))
+    })?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
+#[cfg(feature = "native-cuda")]
+fn snapshot_plane_bytes(
+    fed: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    q8_kv: bool,
+) -> Result<usize, EngError> {
+    if fed == 0 {
+        return Ok(0);
+    }
+    let overflow = || EngError::MemoryPlan("step state snapshot plane size overflows".into());
+    if q8_kv {
+        let row_bytes = head_dim
+            .checked_add((head_dim / 32) * size_of::<u16>())
+            .ok_or_else(overflow)?;
+        kv_heads
+            .checked_mul(fed)
+            .and_then(|n| n.checked_mul(row_bytes))
+            .ok_or_else(overflow)
+    } else {
+        fed.checked_mul(kv_heads)
+            .and_then(|n| n.checked_mul(head_dim))
+            .and_then(|n| n.checked_mul(size_of::<u16>()))
+            .ok_or_else(overflow)
     }
 }
 
@@ -690,6 +998,173 @@ mod tests {
                 assert_eq!(&got_v[..f16_len], &v_src[..f16_len]);
                 assert!(got_v[f16_len..].iter().all(|&b| b == 0));
             }
+        }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn snapshot_cuda_roundtrips_q8_and_f16_across_different_capacities() {
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let (kv_heads, head_dim) = (2usize, 64usize);
+        let (src_rows, fed) = (16usize, 5usize);
+        for q8_kv in [false, true] {
+            let src_plane =
+                crate::family::step::attend::plane_bytes(src_rows, kv_heads, head_dim, q8_kv);
+            let src_slots = Slots {
+                delta: 2,
+                ring: 16,
+                record: 32,
+                attend: 2,
+                plane: src_plane,
+                rows: src_rows,
+            };
+            let src = State::new(
+                &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+                src_slots,
+            )
+            .expect("alloc src");
+
+            let ring_bytes: Vec<u8> = (0..(2 * 16 * 4))
+                .map(|i| ((i * 7 + 3) & 0xff) as u8)
+                .collect();
+            let rec_bytes: Vec<u8> = (0..(2 * 32 * 4))
+                .map(|i| ((i * 11 + 5) & 0xff) as u8)
+                .collect();
+            let (ring_buf, rec_buf) = src.delta_buffers().expect("delta");
+            ring_buf
+                .write_at_enqueue(&stream, 0, &ring_bytes)
+                .expect("write ring");
+            rec_buf
+                .write_at_enqueue(&stream, 0, &rec_bytes)
+                .expect("write rec");
+            let mut k_srcs = Vec::new();
+            let mut v_srcs = Vec::new();
+            for visit in 0..2 {
+                let k_src: Vec<u8> = (0..src_plane)
+                    .map(|i| ((i * 13 + visit * 29 + 1) & 0xff) as u8)
+                    .collect();
+                let v_src: Vec<u8> = (0..src_plane)
+                    .map(|i| ((i * 17 + visit * 31 + 2) & 0xff) as u8)
+                    .collect();
+                let cache = src.cache(visit).expect("cache");
+                cache.k.write_at_enqueue(&stream, 0, &k_src).expect("write k");
+                cache.v.write_at_enqueue(&stream, 0, &v_src).expect("write v");
+                k_srcs.push(k_src);
+                v_srcs.push(v_src);
+            }
+
+            let expected_bytes = src
+                .snapshot_bytes(kv_heads, head_dim, q8_kv, fed)
+                .expect("snapshot_bytes");
+            let snap = src
+                .export_cuda_snapshot(&stream, kv_heads, head_dim, q8_kv, fed)
+                .expect("export_cuda_snapshot");
+            assert_eq!(snap.fed(), fed);
+            assert_eq!(snap.payload_bytes(), expected_bytes as u64);
+
+            // Restore into both a larger (24) and smaller (8) target capacity.
+            for dst_rows in [24usize, 8usize] {
+                let dst_plane =
+                    crate::family::step::attend::plane_bytes(dst_rows, kv_heads, head_dim, q8_kv);
+                let dst_slots = Slots {
+                    plane: dst_plane,
+                    rows: dst_rows,
+                    ..src_slots
+                };
+                let dst = State::new(
+                    &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(
+                        &ctx,
+                    )),
+                    dst_slots,
+                )
+                .expect("alloc dst");
+                dst.import_cuda_snapshot(&stream, kv_heads, head_dim, q8_kv, &snap)
+                    .expect("import_cuda_snapshot");
+                stream.synchronize().expect("sync");
+
+                let (d_ring, d_rec) = dst.delta_buffers().expect("dst delta");
+                let mut got_ring = vec![0u8; ring_bytes.len()];
+                let mut got_rec = vec![0u8; rec_bytes.len()];
+                ctx.download(d_ring, &mut got_ring).expect("dl ring");
+                ctx.download(d_rec, &mut got_rec).expect("dl rec");
+                assert_eq!(got_ring, ring_bytes);
+                assert_eq!(got_rec, rec_bytes);
+
+                for visit in 0..2 {
+                    let d_cache = dst.cache(visit).expect("dst cache");
+                    let mut got_k = vec![0u8; dst_plane];
+                    let mut got_v = vec![0u8; dst_plane];
+                    ctx.download(d_cache.k, &mut got_k).expect("dl k");
+                    ctx.download(d_cache.v, &mut got_v).expect("dl v");
+                    if q8_kv {
+                        let src_so = crate::family::step::attend::plane_scales_offset(
+                            src_rows, kv_heads, head_dim,
+                        );
+                        let dst_so = crate::family::step::attend::plane_scales_offset(
+                            dst_rows, kv_heads, head_dim,
+                        );
+                        let srow = (head_dim / 32) * 2;
+                        for h in 0..kv_heads {
+                            assert_eq!(
+                                &got_k[h * dst_rows * head_dim
+                                    ..h * dst_rows * head_dim + fed * head_dim],
+                                &k_srcs[visit][h * src_rows * head_dim
+                                    ..h * src_rows * head_dim + fed * head_dim]
+                            );
+                            assert!(
+                                got_k[h * dst_rows * head_dim + fed * head_dim
+                                    ..(h + 1) * dst_rows * head_dim]
+                                    .iter()
+                                    .all(|&b| b == 0)
+                            );
+                            assert_eq!(
+                                &got_k[dst_so + h * dst_rows * srow
+                                    ..dst_so + h * dst_rows * srow + fed * srow],
+                                &k_srcs[visit][src_so + h * src_rows * srow
+                                    ..src_so + h * src_rows * srow + fed * srow]
+                            );
+                            assert_eq!(
+                                &got_v[h * dst_rows * head_dim
+                                    ..h * dst_rows * head_dim + fed * head_dim],
+                                &v_srcs[visit][h * src_rows * head_dim
+                                    ..h * src_rows * head_dim + fed * head_dim]
+                            );
+                            assert_eq!(
+                                &got_v[dst_so + h * dst_rows * srow
+                                    ..dst_so + h * dst_rows * srow + fed * srow],
+                                &v_srcs[visit][src_so + h * src_rows * srow
+                                    ..src_so + h * src_rows * srow + fed * srow]
+                            );
+                        }
+                    } else {
+                        let f16_len = fed * kv_heads * head_dim * 2;
+                        assert_eq!(&got_k[..f16_len], &k_srcs[visit][..f16_len]);
+                        assert!(got_k[f16_len..].iter().all(|&b| b == 0));
+                        assert_eq!(&got_v[..f16_len], &v_srcs[visit][..f16_len]);
+                        assert!(got_v[f16_len..].iter().all(|&b| b == 0));
+                    }
+                }
+            }
+
+            // Capacity below `fed` and mismatched `q8_kv` must be rejected cleanly.
+            let tiny_plane =
+                crate::family::step::attend::plane_bytes(4, kv_heads, head_dim, q8_kv);
+            let tiny = State::new(
+                &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+                Slots {
+                    plane: tiny_plane,
+                    rows: 4,
+                    ..src_slots
+                },
+            )
+            .expect("alloc tiny");
+            assert!(tiny
+                .import_cuda_snapshot(&stream, kv_heads, head_dim, q8_kv, &snap)
+                .is_err());
+            assert!(src
+                .import_cuda_snapshot(&stream, kv_heads, head_dim, !q8_kv, &snap)
+                .is_err());
         }
     }
 }

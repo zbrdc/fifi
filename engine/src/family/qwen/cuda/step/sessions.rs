@@ -27,7 +27,7 @@ use crate::family::step::delta::{DeltaNames, Rule as DeltaRule, RuleNames as Del
 use crate::family::step::recipe::{Layer, Mixer, Site, Walk};
 use crate::family::step::rows::{Cuda as CudaDev, Device, Out as StepOut, Rows as StepRows};
 use crate::family::step::scratch::{Alloc, OnDevice, Zeroed};
-use crate::family::step::state::Slots;
+use crate::family::step::state::{Slots, StateSnapshot};
 use crate::family::step::walk::{self, Half, Visits};
 use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
@@ -56,6 +56,16 @@ pub(super) fn step_batched_window_from_env() -> bool {
 
 pub(crate) fn step_pooled_sessions_from_env() -> bool {
     batched_window_enabled(std::env::var(STEP_POOLED_SESSIONS_VAR).ok().as_deref())
+}
+
+/// Numerical path identity for host prefix snapshots captured from a [`LoopStep`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoopPrefixPath {
+    q8_kv: bool,
+    delta_slots: usize,
+    attend_slots: usize,
+    heads_kv: usize,
+    head_dim: usize,
 }
 
 /// One sequence's carried device state and recorded single-row graphs when hosted by
@@ -460,6 +470,49 @@ impl LoopStep<'_> {
     /// Vocabulary row count of the model's embedding/head tables.
     pub(crate) fn vocab(&self) -> usize {
         self.shape.vocab
+    }
+
+    /// Numerical path identity bound to every prefix snapshot saved from this step.
+    pub(crate) fn prefix_path(&self) -> LoopPrefixPath {
+        LoopPrefixPath {
+            q8_kv: self.q8_kv,
+            delta_slots: self.spec.delta_slots,
+            attend_slots: self.spec.attend_slots,
+            heads_kv: self.spec.heads_kv,
+            head_dim: self.spec.head_dim,
+        }
+    }
+
+    /// Host byte size of one full prefix snapshot at `fed` committed positions.
+    pub(crate) fn snapshot_bytes(&self, fed: usize) -> Result<usize, EngError> {
+        self.state
+            .snapshot_bytes(self.spec.heads_kv, self.spec.head_dim, self.q8_kv, fed)
+    }
+
+    /// Exports the active sequence's delta-rule buffers and first `fed` KV positions into a
+    /// self-contained host [`StateSnapshot`].
+    pub(crate) fn export_snapshot(&self, fed: usize) -> Result<StateSnapshot, EngError> {
+        self.state.export_cuda_snapshot(
+            &self.stream,
+            self.spec.heads_kv,
+            self.spec.head_dim,
+            self.q8_kv,
+            fed,
+        )
+    }
+
+    /// Restores a host [`StateSnapshot`] into the active sequence's device buffers. Buffer
+    /// addresses do not change, so recorded single-token graphs remain valid.
+    pub(crate) fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<(), EngError> {
+        self.state.import_cuda_snapshot(
+            &self.stream,
+            self.spec.heads_kv,
+            self.spec.head_dim,
+            self.q8_kv,
+            snap,
+        )?;
+        self.rows.core.cur.set(0);
+        Ok(())
     }
 
     /// Whether this step can run batched multi-sequence decode windows (up to 16 rows in one trunk

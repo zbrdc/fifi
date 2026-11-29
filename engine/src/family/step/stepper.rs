@@ -168,6 +168,17 @@ impl<D> DeviceStepper<D> {
         std::mem::swap(&mut self.failed, failed);
     }
 
+    /// Whether a device step failed since the last full clear.
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Updates the stepper's logical position after restoring a full device state snapshot.
+    pub(crate) fn set_restored_pos(&mut self, pos: usize) {
+        self.pos = pos;
+        self.failed = false;
+    }
+
     /// Before a step at the stepper's position: a step at position 0 starts a sequence that
     /// writes over the rows of the one before.
     fn begin(&mut self) {
