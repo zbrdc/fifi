@@ -28,6 +28,9 @@ const THREADGROUP: usize = 256;
 const MMA_ROWS_PER_THREADGROUP: usize = 32;
 const MMA_TILE_M: usize = 32;
 const MMA_THREADGROUP: usize = 128;
+const MMA64_ROWS_PER_THREADGROUP: usize = 32;
+const MMA64_TILE_M: usize = 64;
+const MMA64_THREADGROUP: usize = 128;
 const GROUPED_MMA_ROWS_PER_THREADGROUP: usize = 32;
 const GROUPED_MMA_THREADGROUP: usize = 128;
 const MOE_GROUP_THREADGROUP: usize = 256;
@@ -178,9 +181,21 @@ impl MetalQuantType {
         }
     }
 
+    const fn dense_mma64_kernel(self) -> &'static str {
+        match self {
+            Self::Q80 => "gguf_gemm_mma64_q8_0",
+            Self::Q40 => "gguf_gemm_mma64_q4_0",
+            Self::Q50 => "gguf_gemm_mma64_q5_0",
+            Self::Q4K => "gguf_gemm_mma64_q4_k",
+            Self::Q5K => "gguf_gemm_mma64_q5_k",
+            Self::Q6K => "gguf_gemm_mma64_q6_k",
+        }
+    }
+
     const fn dense_kernel(
         self,
         m: usize,
+        rows: usize,
         mode: MatvecDecodeMode,
         use_mma: bool,
     ) -> (&'static str, usize, usize, usize) {
@@ -217,7 +232,17 @@ impl MetalQuantType {
                 8,
                 THREADGROUP,
             ),
-            16.. if use_mma => (
+            48.. if use_mma
+                && rows.div_ceil(MMA64_ROWS_PER_THREADGROUP) * m.div_ceil(MMA64_TILE_M) >= 40 =>
+            {
+                (
+                    self.dense_mma64_kernel(),
+                    MMA64_ROWS_PER_THREADGROUP,
+                    MMA64_TILE_M,
+                    MMA64_THREADGROUP,
+                )
+            }
+            16.. if use_mma && rows > 32 => (
                 self.dense_mma_kernel(),
                 MMA_ROWS_PER_THREADGROUP,
                 MMA_TILE_M,
@@ -919,7 +944,7 @@ fn plan_dense(
             "the Metal GGUF matvec result range overlaps weight or activation".to_owned(),
         ));
     }
-    let (kernel, rows_per_tg, tile_m, tg_size) = call.quant.dense_kernel(m, mode, use_mma);
+    let (kernel, rows_per_tg, tile_m, tg_size) = call.quant.dense_kernel(m, rows, mode, use_mma);
     Ok(DensePlan {
         w: call.w.binding(),
         x: call.x.binding(),

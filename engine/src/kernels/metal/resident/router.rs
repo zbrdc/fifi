@@ -18,10 +18,13 @@ use super::{RANGE_ALIGN, overlaps, require_range};
 
 const SOURCE: &str = include_str!("../native/router.metal");
 const LOGITS_KERNEL: &str = "router_logits";
+const LOGITS_MMA_KERNEL: &str = "router_logits_mma";
 const SELECT_KERNEL: &str = "router_select";
 
 const LOAD_ALIGN: usize = 16;
 const LOGITS_THREADS: usize = 64;
+const LOGITS_MMA_THREADS: usize = 128;
+const LOGITS_MMA_TILE: usize = 32;
 const SELECT_THREADS: usize = 32;
 
 const FLAG_LOGITS_HAS_SHARED: u32 = 1;
@@ -188,13 +191,27 @@ fn check_regions(
     Ok(())
 }
 
-fn logits_params(hidden: usize, n_expert: usize, logit_stride: usize, flags: u32) -> [u8; 16] {
-    let mut bytes = [0u8; 16];
+fn logits_params(
+    hidden: usize,
+    n_expert: usize,
+    logit_stride: usize,
+    flags: u32,
+    m: usize,
+) -> [u8; 20] {
+    let mut bytes = [0u8; 20];
     bytes[0..4].copy_from_slice(&(hidden as u32).to_le_bytes());
     bytes[4..8].copy_from_slice(&(n_expert as u32).to_le_bytes());
     bytes[8..12].copy_from_slice(&(logit_stride as u32).to_le_bytes());
     bytes[12..16].copy_from_slice(&flags.to_le_bytes());
+    bytes[16..20].copy_from_slice(&(m as u32).to_le_bytes());
     bytes
+}
+
+fn use_logits_mma(shape: &RouterShape) -> bool {
+    shape.m >= 16
+        && shape.n_expert >= 128
+        && shape.hidden >= LOGITS_MMA_TILE
+        && shape.hidden.is_multiple_of(LOGITS_MMA_TILE)
 }
 
 fn select_params(
@@ -268,7 +285,15 @@ impl Frame {
         let has_shared = call.weights.w_shared.is_some();
         let rows = call.shape.n_expert + usize::from(has_shared);
         let logit_stride = call.shape.n_expert + 1;
-        let logits_kernel = shared.kernel(LOGITS_KERNEL, SOURCE)?;
+        let use_mma = use_logits_mma(&call.shape);
+        let logits_kernel = shared.kernel(
+            if use_mma {
+                LOGITS_MMA_KERNEL
+            } else {
+                LOGITS_KERNEL
+            },
+            SOURCE,
+        )?;
         let select_kernel = shared.kernel(SELECT_KERNEL, SOURCE)?;
 
         let logits_bound = [
@@ -286,16 +311,24 @@ impl Frame {
             } else {
                 0
             },
+            call.shape.m,
         );
-        let grid_x = rows.div_ceil(2) * LOGITS_THREADS;
-        self.encode(
-            &logits_kernel,
-            &logits_bound,
-            &l_params,
-            [grid_x, call.shape.m, 1],
-            [LOGITS_THREADS, 1, 1],
-            1,
-        )?;
+        let (grid, tg): (Grid, [usize; 3]) = if use_mma {
+            (
+                [
+                    rows.div_ceil(LOGITS_MMA_TILE) * LOGITS_MMA_THREADS,
+                    call.shape.m.div_ceil(LOGITS_MMA_TILE),
+                    1,
+                ],
+                [LOGITS_MMA_THREADS, 1, 1],
+            )
+        } else {
+            (
+                [rows.div_ceil(2) * LOGITS_THREADS, call.shape.m, 1],
+                [LOGITS_THREADS, 1, 1],
+            )
+        };
+        self.encode(&logits_kernel, &logits_bound, &l_params, grid, tg, 1)?;
 
         let select_bound = [
             call.logits.binding(),
@@ -344,7 +377,15 @@ impl Frame {
                 ("logits", &call.logits, packed_logits, RANGE_ALIGN, true),
             ],
         )?;
-        let kernel = shared.kernel(LOGITS_KERNEL, SOURCE)?;
+        let use_mma = use_logits_mma(&call.shape);
+        let kernel = shared.kernel(
+            if use_mma {
+                LOGITS_MMA_KERNEL
+            } else {
+                LOGITS_KERNEL
+            },
+            SOURCE,
+        )?;
         let bound = [
             call.x.binding(),
             call.w.binding(),
@@ -356,10 +397,28 @@ impl Frame {
             call.shape.n_expert,
             call.shape.n_expert,
             0,
+            call.shape.m,
         );
-        let grid_x = call.shape.n_expert.div_ceil(2) * LOGITS_THREADS;
-        let grid: Grid = [grid_x, call.shape.m, 1];
-        self.encode(&kernel, &bound, &params, grid, [LOGITS_THREADS, 1, 1], 1)
+        let (grid, tg): (Grid, [usize; 3]) = if use_mma {
+            (
+                [
+                    call.shape.n_expert.div_ceil(LOGITS_MMA_TILE) * LOGITS_MMA_THREADS,
+                    call.shape.m.div_ceil(LOGITS_MMA_TILE),
+                    1,
+                ],
+                [LOGITS_MMA_THREADS, 1, 1],
+            )
+        } else {
+            (
+                [
+                    call.shape.n_expert.div_ceil(2) * LOGITS_THREADS,
+                    call.shape.m,
+                    1,
+                ],
+                [LOGITS_THREADS, 1, 1],
+            )
+        };
+        self.encode(&kernel, &bound, &params, grid, tg, 1)
     }
 
     /// Encodes sigmoid top-k selection over packed `[m][n_expert]` logits into the frame.

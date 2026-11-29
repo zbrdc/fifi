@@ -168,6 +168,11 @@ struct DotQ80 {
     }
   }
 
+  struct MmaCache {
+    float d[4];
+    ushort4 q[4];
+  };
+
   static inline void dequant8(device const uchar *wrow, uint k_base, uint sub,
                               thread float (&out)[8], thread bool &bad) {
     const uint b = k_base >> 5u;
@@ -175,8 +180,9 @@ struct DotQ80 {
     const float d = float(*(device const half *)blk);
     bad |= !isfinite(d);
     const uint off = sub * 8u;
-    const char4 q0 = as_type<char4>(ushort2(*(device const packed_ushort2 *)(blk + 2u + off)));
-    const char4 q1 = as_type<char4>(ushort2(*(device const packed_ushort2 *)(blk + 6u + off)));
+    const ushort4 q16 = ushort4(*(device const packed_ushort4 *)(blk + 2u + off));
+    const char4 q0 = as_type<char4>(ushort2(q16.x, q16.y));
+    const char4 q1 = as_type<char4>(ushort2(q16.z, q16.w));
     out[0] = d * float(q0.x);
     out[1] = d * float(q0.y);
     out[2] = d * float(q0.z);
@@ -185,6 +191,74 @@ struct DotQ80 {
     out[5] = d * float(q1.y);
     out[6] = d * float(q1.z);
     out[7] = d * float(q1.w);
+  }
+
+  // Burst-loads 4 consecutive Q8_0 blocks (136 contiguous bytes = full 128B DRAM cache line) once
+  // per 128 columns into registers so intermediate barriers never evict unused bytes of a cache
+  // line before subsequent 32-col MMA steps consume them.
+  static inline void dequant8_cached(device const uchar *wrow, uint k_base, uint cols, uint sub,
+                                     thread MmaCache &c, thread float (&out)[8], thread bool &bad) {
+    const uint b = k_base >> 5u;
+    const uint slot = b & 3u;
+    if (slot == 0u) {
+      const uint n_blocks = cols >> 5u;
+      const uint off = sub * 8u;
+      for (uint j = 0u; j < 4u; ++j) {
+        if (b + j < n_blocks) {
+          device const uchar *blk = wrow + size_t(b + j) * 34u;
+          const float dj = float(*(device const half *)blk);
+          bad |= !isfinite(dj);
+          c.d[j] = dj;
+          c.q[j] = ushort4(*(device const packed_ushort4 *)(blk + 2u + off));
+        } else {
+          c.d[j] = 0.0f;
+          c.q[j] = ushort4(0u);
+        }
+      }
+    }
+    const float d = (slot == 0u) ? c.d[0] : ((slot == 1u) ? c.d[1] : ((slot == 2u) ? c.d[2] : c.d[3]));
+    const ushort4 q16 =
+        (slot == 0u) ? c.q[0] : ((slot == 1u) ? c.q[1] : ((slot == 2u) ? c.q[2] : c.q[3]));
+    const char4 q0 = as_type<char4>(ushort2(q16.x, q16.y));
+    const char4 q1 = as_type<char4>(ushort2(q16.z, q16.w));
+    out[0] = d * float(q0.x);
+    out[1] = d * float(q0.y);
+    out[2] = d * float(q0.z);
+    out[3] = d * float(q0.w);
+    out[4] = d * float(q1.x);
+    out[5] = d * float(q1.y);
+    out[6] = d * float(q1.z);
+    out[7] = d * float(q1.w);
+  }
+
+  // Superblock-tiled (up to 256 cols) small-batch (1..4 tokens) accumulation using 4 threads/row
+  // (`sub = 0..3`). Each thread owns full 32-element Q8_0 blocks `sb = sub, sub + 4`, loading each
+  // `half d` scale once and applying it once per 32 elements instead of once per element.
+  static inline void accum_small_tile(device const uchar *wrow, uint col_base, uint col_rem,
+                                      uint sub, uint count, threadgroup const float *x_tile,
+                                      thread float (&acc)[4], thread bool &bad) {
+    const uint b_base = col_base >> 5u;
+    const uint n_sub = col_rem >> 5u;
+    for (uint sb = sub; sb < n_sub; sb += 4u) {
+      device const uchar *blk = wrow + size_t(b_base + sb) * 34u;
+      const float d = float(*(device const half *)blk);
+      bad |= !isfinite(d);
+      const uint x_off = sb * 32u;
+      char4 qs[8];
+      for (uint g = 0u; g < 8u; ++g) {
+        qs[g] = as_type<char4>(ushort2(*(device const packed_ushort2 *)(blk + 2u + g * 4u)));
+      }
+      for (uint t = 0u; t < count; ++t) {
+        threadgroup const float *xp = x_tile + t * 256u + x_off;
+        float s = 0.0f;
+        for (uint g = 0u; g < 8u; ++g) {
+          const float4 xv = float4(xp[g * 4u + 0u], xp[g * 4u + 1u], xp[g * 4u + 2u],
+                                   xp[g * 4u + 3u]);
+          s += metal::dot(float4(qs[g]), xv);
+        }
+        acc[t] = fma(d, s, acc[t]);
+      }
+    }
   }
 };
 
@@ -285,6 +359,32 @@ struct DotQ40 {
     out[5] = d * float(int((b1.y >> shift) & 0x0Fu) - 8);
     out[6] = d * float(int((b1.z >> shift) & 0x0Fu) - 8);
     out[7] = d * float(int((b1.w >> shift) & 0x0Fu) - 8);
+  }
+  struct MmaCache {
+    uint _unused;
+  };
+
+  static inline void dequant8_cached(device const uchar *wrow, uint k_base, uint /*cols*/, uint sub,
+                                     thread MmaCache &, thread float (&out)[8], thread bool &bad) {
+    dequant8(wrow, k_base, sub, out, bad);
+  }
+
+  static inline void accum_small_tile(device const uchar *wrow, uint col_base, uint col_rem,
+                                      uint sub, uint count, threadgroup const float *x_tile,
+                                      thread float (&acc)[4], thread bool &bad) {
+    const uint n_sub = col_rem >> 5u;
+    for (uint sb = 0u; sb < n_sub; ++sb) {
+      float wv[8];
+      dequant8(wrow, col_base + sb * 32u, sub, wv, bad);
+      const uint x_off = sb * 32u + sub * 8u;
+      const float4 w0 = float4(wv[0], wv[1], wv[2], wv[3]);
+      const float4 w1 = float4(wv[4], wv[5], wv[6], wv[7]);
+      for (uint t = 0u; t < count; ++t) {
+        threadgroup const float *xp = x_tile + t * 256u + x_off;
+        acc[t] += metal::dot(w0, float4(xp[0], xp[1], xp[2], xp[3])) +
+                  metal::dot(w1, float4(xp[4], xp[5], xp[6], xp[7]));
+      }
+    }
   }
 };
 
@@ -398,6 +498,32 @@ struct DotQ50 {
     for (uint i = 0u; i < 8u; ++i) {
       const uint v = ((uint(bs[i]) >> shift) & 0x0Fu) | (((qh >> (bit0 + i)) & 1u) << 4u);
       out[i] = d * float(int(v) - 16);
+    }
+  }
+  struct MmaCache {
+    uint _unused;
+  };
+
+  static inline void dequant8_cached(device const uchar *wrow, uint k_base, uint /*cols*/, uint sub,
+                                     thread MmaCache &, thread float (&out)[8], thread bool &bad) {
+    dequant8(wrow, k_base, sub, out, bad);
+  }
+
+  static inline void accum_small_tile(device const uchar *wrow, uint col_base, uint col_rem,
+                                      uint sub, uint count, threadgroup const float *x_tile,
+                                      thread float (&acc)[4], thread bool &bad) {
+    const uint n_sub = col_rem >> 5u;
+    for (uint sb = 0u; sb < n_sub; ++sb) {
+      float wv[8];
+      dequant8(wrow, col_base + sb * 32u, sub, wv, bad);
+      const uint x_off = sb * 32u + sub * 8u;
+      const float4 w0 = float4(wv[0], wv[1], wv[2], wv[3]);
+      const float4 w1 = float4(wv[4], wv[5], wv[6], wv[7]);
+      for (uint t = 0u; t < count; ++t) {
+        threadgroup const float *xp = x_tile + t * 256u + x_off;
+        acc[t] += metal::dot(w0, float4(xp[0], xp[1], xp[2], xp[3])) +
+                  metal::dot(w1, float4(xp[4], xp[5], xp[6], xp[7]));
+      }
     }
   }
 };
@@ -572,6 +698,161 @@ struct DotQ4K {
     out[5] = fma(d_sc, float(c1.y), neg_d_mn);
     out[6] = fma(d_sc, float(c1.z), neg_d_mn);
     out[7] = fma(d_sc, float(c1.w), neg_d_mn);
+  }
+  struct MmaCache {
+    float d;
+    float dmin;
+    uint s0;
+    uint s1;
+    uint s2;
+    uint2 q[4];
+    float d_sc_hi;
+    float neg_d_mn_hi;
+  };
+
+  // Burst-loads the entire 144-byte Q4_K superblock (header + all 4 `qs` pairs across the 4
+  // threads/row) once per 256 columns into registers, achieving full cache-line utilization and
+  // zero global weight traffic during the 8 inner 32-col MMA steps.
+  static inline void dequant8_cached(device const uchar *wrow, uint k_base, uint /*cols*/, uint sub,
+                                     thread MmaCache &c, thread float (&out)[8], thread bool &bad) {
+    const uint sb = (k_base >> 5u) & 7u;
+    if (sb == 0u) {
+      const uint b = k_base >> 8u;
+      device const uchar *blk = wrow + size_t(b) * 144u;
+      const half2 dd = *(device const half2 *)blk;
+      c.d = float(dd.x);
+      c.dmin = float(dd.y);
+      bad |= !isfinite(c.d) || !isfinite(c.dmin);
+      device const uint *sc32 = (device const uint *)(blk + 4u);
+      c.s0 = sc32[0];
+      c.s1 = sc32[1];
+      c.s2 = sc32[2];
+      const uint off = sub * 8u;
+      c.q[0] = uint2(*(device const packed_uint2 *)(blk + 16u + off));
+      c.q[1] = uint2(*(device const packed_uint2 *)(blk + 48u + off));
+      c.q[2] = uint2(*(device const packed_uint2 *)(blk + 80u + off));
+      c.q[3] = uint2(*(device const packed_uint2 *)(blk + 112u + off));
+    }
+    const uint pair = sb >> 1u;
+    const uint2 q2 =
+        (pair == 0u) ? c.q[0] : ((pair == 1u) ? c.q[1] : ((pair == 2u) ? c.q[2] : c.q[3]));
+    if ((sb & 1u) == 0u) {
+      uint sc_lo, mn_lo, sc_hi, mn_hi;
+      const uint sh0 = 16u * (pair & 1u);
+      if (pair < 2u) {
+        sc_lo = (c.s0 >> sh0) & 63u;
+        sc_hi = (c.s0 >> (sh0 + 8u)) & 63u;
+        mn_lo = (c.s1 >> sh0) & 63u;
+        mn_hi = (c.s1 >> (sh0 + 8u)) & 63u;
+      } else {
+        const uint b0_lo = (c.s0 >> sh0) & 0xFFu;
+        const uint b0_hi = (c.s0 >> (sh0 + 8u)) & 0xFFu;
+        const uint b1_lo = (c.s1 >> sh0) & 0xFFu;
+        const uint b1_hi = (c.s1 >> (sh0 + 8u)) & 0xFFu;
+        const uint b2_lo = (c.s2 >> sh0) & 0xFFu;
+        const uint b2_hi = (c.s2 >> (sh0 + 8u)) & 0xFFu;
+        sc_lo = (b2_lo & 0x0Fu) | ((b0_lo >> 6u) << 4u);
+        mn_lo = (b2_lo >> 4u) | ((b1_lo >> 6u) << 4u);
+        sc_hi = (b2_hi & 0x0Fu) | ((b0_hi >> 6u) << 4u);
+        mn_hi = (b2_hi >> 4u) | ((b1_hi >> 6u) << 4u);
+      }
+      const float d_sc_lo = c.d * float(sc_lo);
+      const float neg_d_mn_lo = -(c.dmin * float(mn_lo));
+      c.d_sc_hi = c.d * float(sc_hi);
+      c.neg_d_mn_hi = -(c.dmin * float(mn_hi));
+      const uchar4 c0 = as_type<uchar4>(q2.x & 0x0F0F0F0Fu);
+      const uchar4 c1 = as_type<uchar4>(q2.y & 0x0F0F0F0Fu);
+      out[0] = fma(d_sc_lo, float(c0.x), neg_d_mn_lo);
+      out[1] = fma(d_sc_lo, float(c0.y), neg_d_mn_lo);
+      out[2] = fma(d_sc_lo, float(c0.z), neg_d_mn_lo);
+      out[3] = fma(d_sc_lo, float(c0.w), neg_d_mn_lo);
+      out[4] = fma(d_sc_lo, float(c1.x), neg_d_mn_lo);
+      out[5] = fma(d_sc_lo, float(c1.y), neg_d_mn_lo);
+      out[6] = fma(d_sc_lo, float(c1.z), neg_d_mn_lo);
+      out[7] = fma(d_sc_lo, float(c1.w), neg_d_mn_lo);
+    } else {
+      const uchar4 c0 = as_type<uchar4>((q2.x >> 4u) & 0x0F0F0F0Fu);
+      const uchar4 c1 = as_type<uchar4>((q2.y >> 4u) & 0x0F0F0F0Fu);
+      out[0] = fma(c.d_sc_hi, float(c0.x), c.neg_d_mn_hi);
+      out[1] = fma(c.d_sc_hi, float(c0.y), c.neg_d_mn_hi);
+      out[2] = fma(c.d_sc_hi, float(c0.z), c.neg_d_mn_hi);
+      out[3] = fma(c.d_sc_hi, float(c0.w), c.neg_d_mn_hi);
+      out[4] = fma(c.d_sc_hi, float(c1.x), c.neg_d_mn_hi);
+      out[5] = fma(c.d_sc_hi, float(c1.y), c.neg_d_mn_hi);
+      out[6] = fma(c.d_sc_hi, float(c1.z), c.neg_d_mn_hi);
+      out[7] = fma(c.d_sc_hi, float(c1.w), c.neg_d_mn_hi);
+    }
+  }
+
+  // Superblock-tiled (256 cols) small-batch (1..4 tokens) accumulation: loads header (d, dmin,
+  // scales[12]) once per 256 cols and each `qs` byte once for both low & high nibbles, using
+  // `metal::dot(float4, float4)` + `-d_mn * sx` without per-element dequant FMAs.
+  static inline void accum_small_tile(device const uchar *wrow, uint col_base, uint /*col_rem*/,
+                                      uint sub, uint count, threadgroup const float *x_tile,
+                                      thread float (&acc)[4], thread bool &bad) {
+    const uint b = col_base >> 8u;
+    device const uchar *blk = wrow + size_t(b) * 144u;
+    const half2 dd = *(device const half2 *)blk;
+    const float d = float(dd.x);
+    const float dmin = float(dd.y);
+    bad |= !isfinite(d) || !isfinite(dmin);
+    device const uint *sc32 = (device const uint *)(blk + 4u);
+    const uint s0 = sc32[0];
+    const uint s1 = sc32[1];
+    const uint s2 = sc32[2];
+    const uint off = sub * 8u;
+    for (uint pair = 0u; pair < 4u; ++pair) {
+      uint sc_lo, mn_lo, sc_hi, mn_hi;
+      const uint sh0 = 16u * (pair & 1u);
+      if (pair < 2u) {
+        sc_lo = (s0 >> sh0) & 63u;
+        sc_hi = (s0 >> (sh0 + 8u)) & 63u;
+        mn_lo = (s1 >> sh0) & 63u;
+        mn_hi = (s1 >> (sh0 + 8u)) & 63u;
+      } else {
+        const uint b0_lo = (s0 >> sh0) & 0xFFu;
+        const uint b0_hi = (s0 >> (sh0 + 8u)) & 0xFFu;
+        const uint b1_lo = (s1 >> sh0) & 0xFFu;
+        const uint b1_hi = (s1 >> (sh0 + 8u)) & 0xFFu;
+        const uint b2_lo = (s2 >> sh0) & 0xFFu;
+        const uint b2_hi = (s2 >> (sh0 + 8u)) & 0xFFu;
+        sc_lo = (b2_lo & 0x0Fu) | ((b0_lo >> 6u) << 4u);
+        mn_lo = (b2_lo >> 4u) | ((b1_lo >> 6u) << 4u);
+        sc_hi = (b2_hi & 0x0Fu) | ((b0_hi >> 6u) << 4u);
+        mn_hi = (b2_hi >> 4u) | ((b1_hi >> 6u) << 4u);
+      }
+      const float d_sc_lo = d * float(sc_lo);
+      const float neg_d_mn_lo = -(dmin * float(mn_lo));
+      const float d_sc_hi = d * float(sc_hi);
+      const float neg_d_mn_hi = -(dmin * float(mn_hi));
+      const uint2 q2 = uint2(*(device const packed_uint2 *)(blk + 16u + 32u * pair + off));
+      const float4 bl0 = float4(as_type<uchar4>(q2.x & 0x0F0F0F0Fu));
+      const float4 bl1 = float4(as_type<uchar4>(q2.y & 0x0F0F0F0Fu));
+      const float4 bh0 = float4(as_type<uchar4>((q2.x >> 4u) & 0x0F0F0F0Fu));
+      const float4 bh1 = float4(as_type<uchar4>((q2.y >> 4u) & 0x0F0F0F0Fu));
+      const uint x_lo_off = pair * 64u + off;
+      const uint x_hi_off = x_lo_off + 32u;
+      for (uint t = 0u; t < count; ++t) {
+        threadgroup const float *xl = x_tile + t * 256u + x_lo_off;
+        threadgroup const float *xh = x_tile + t * 256u + x_hi_off;
+        const float4 xl0 = float4(xl[0], xl[1], xl[2], xl[3]);
+        const float4 xl1 = float4(xl[4], xl[5], xl[6], xl[7]);
+        const float4 xh0 = float4(xh[0], xh[1], xh[2], xh[3]);
+        const float4 xh1 = float4(xh[4], xh[5], xh[6], xh[7]);
+        const float sd_lo = metal::dot(bl0, xl0) + metal::dot(bl1, xl1);
+        const float sx_lo = ((xl0.x + xl0.y) + (xl0.z + xl0.w)) +
+                            ((xl1.x + xl1.y) + (xl1.z + xl1.w));
+        const float sd_hi = metal::dot(bh0, xh0) + metal::dot(bh1, xh1);
+        const float sx_hi = ((xh0.x + xh0.y) + (xh0.z + xh0.w)) +
+                            ((xh1.x + xh1.y) + (xh1.z + xh1.w));
+        float a = acc[t];
+        a = fma(d_sc_lo, sd_lo, a);
+        a = fma(neg_d_mn_lo, sx_lo, a);
+        a = fma(d_sc_hi, sd_hi, a);
+        a = fma(neg_d_mn_hi, sx_hi, a);
+        acc[t] = a;
+      }
+    }
   }
 };
 
@@ -757,6 +1038,32 @@ struct DotQ5K {
     out[6] = fma(d_sc, float(ls1.z | hs1.z), neg_d_mn);
     out[7] = fma(d_sc, float(ls1.w | hs1.w), neg_d_mn);
   }
+  struct MmaCache {
+    uint _unused;
+  };
+
+  static inline void dequant8_cached(device const uchar *wrow, uint k_base, uint /*cols*/, uint sub,
+                                     thread MmaCache &, thread float (&out)[8], thread bool &bad) {
+    dequant8(wrow, k_base, sub, out, bad);
+  }
+
+  static inline void accum_small_tile(device const uchar *wrow, uint col_base, uint col_rem,
+                                      uint sub, uint count, threadgroup const float *x_tile,
+                                      thread float (&acc)[4], thread bool &bad) {
+    const uint n_sub = col_rem >> 5u;
+    for (uint sb = 0u; sb < n_sub; ++sb) {
+      float wv[8];
+      dequant8(wrow, col_base + sb * 32u, sub, wv, bad);
+      const uint x_off = sb * 32u + sub * 8u;
+      const float4 w0 = float4(wv[0], wv[1], wv[2], wv[3]);
+      const float4 w1 = float4(wv[4], wv[5], wv[6], wv[7]);
+      for (uint t = 0u; t < count; ++t) {
+        threadgroup const float *xp = x_tile + t * 256u + x_off;
+        acc[t] += metal::dot(w0, float4(xp[0], xp[1], xp[2], xp[3])) +
+                  metal::dot(w1, float4(xp[4], xp[5], xp[6], xp[7]));
+      }
+    }
+  }
 };
 
 struct DotQ6K {
@@ -919,6 +1226,32 @@ struct DotQ6K {
     out[6] = scale * float(int(lo1.z | hi1.z) - 32);
     out[7] = scale * float(int(lo1.w | hi1.w) - 32);
   }
+  struct MmaCache {
+    uint _unused;
+  };
+
+  static inline void dequant8_cached(device const uchar *wrow, uint k_base, uint /*cols*/, uint sub,
+                                     thread MmaCache &, thread float (&out)[8], thread bool &bad) {
+    dequant8(wrow, k_base, sub, out, bad);
+  }
+
+  static inline void accum_small_tile(device const uchar *wrow, uint col_base, uint col_rem,
+                                      uint sub, uint count, threadgroup const float *x_tile,
+                                      thread float (&acc)[4], thread bool &bad) {
+    const uint n_sub = col_rem >> 5u;
+    for (uint sb = 0u; sb < n_sub; ++sb) {
+      float wv[8];
+      dequant8(wrow, col_base + sb * 32u, sub, wv, bad);
+      const uint x_off = sb * 32u + sub * 8u;
+      const float4 w0 = float4(wv[0], wv[1], wv[2], wv[3]);
+      const float4 w1 = float4(wv[4], wv[5], wv[6], wv[7]);
+      for (uint t = 0u; t < count; ++t) {
+        threadgroup const float *xp = x_tile + t * 256u + x_off;
+        acc[t] += metal::dot(w0, float4(xp[0], xp[1], xp[2], xp[3])) +
+                  metal::dot(w1, float4(xp[4], xp[5], xp[6], xp[7]));
+      }
+    }
+  }
 };
 
 template <typename Dot>
@@ -1035,9 +1368,8 @@ static void gguf_gemm_body(device const uchar *w, device const float *x, device 
 
 // Hardware simdgroup_float8x8 quantized dense GEMM for prefill (m >= 16).
 // Tile: BM = 32 tokens x BN = 32 rows x BK = 32 cols, 128 threads/TG (4 simdgroups in 2x2 grid).
-// Each SG computes a 16x16 output sub-tile (2x2 simdgroup_float8x8 accumulators) using hardware
-// simdgroup_multiply_accumulate over cooperatively loaded x_tile[32][36] and dequantized
-// w_tile[32][36] (9.2 KiB TG memory).
+// Each SG computes a 16x16 output sub-tile (2x2 simdgroup_float8x8 accumulators) over cooperatively
+// loaded x_tile[32][36] and dequantized w_tile[32][36] (9.2 KiB TG memory, full FP32 accuracy).
 template <typename Dot>
 static void gguf_gemm_mma_body(device const uchar *w, device const float *x, device float *y,
                                device atomic_uint *nonfinite, constant GgufDenseParams &p,
@@ -1066,6 +1398,7 @@ static void gguf_gemm_mma_body(device const uchar *w, device const float *x, dev
   device const float *x_row = t_valid ? (x + size_t(t_idx) * size_t(p.ld_x)) : x;
   device const uchar *w_row = r_valid ? (w + size_t(r_idx) * size_t(p.row_bytes)) : w;
   bool bad = false;
+  typename Dot::MmaCache mma_cache;
 
   for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
     const uint k_off = k_base + sub * 8u;
@@ -1088,7 +1421,7 @@ static void gguf_gemm_mma_body(device const uchar *w, device const float *x, dev
     threadgroup float *wdst = w_tile + row_local * 36u + sub * 8u;
     if (r_valid) {
       float wv[8];
-      Dot::dequant8(w_row, k_base, sub, wv, bad);
+      Dot::dequant8_cached(w_row, k_base, p.cols, sub, mma_cache, wv, bad);
       for (uint i = 0u; i < 8u; ++i) wdst[i] = wv[i];
     } else {
       for (uint i = 0u; i < 8u; ++i) wdst[i] = 0.0f;
@@ -1133,6 +1466,160 @@ static void gguf_gemm_mma_body(device const uchar *w, device const float *x, dev
     const uint rn0 = sub * 8u;
     device float *y_row = y + size_t(t_idx) * size_t(p.ld_y) + size_t(r_base + rn0);
     threadgroup const float *src = x_tile + row_local * 32u + rn0;
+    for (uint i = 0u; i < 8u; ++i) {
+      if (r_base + rn0 + i < p.rows) {
+        y_row[i] = src[i];
+      }
+    }
+  }
+}
+
+// Wide-M hardware simdgroup_float8x8 quantized dense GEMM for prefill (m >= 48).
+// Tile: BM = 64 tokens x BN = 32 rows x BK = 32 cols, 128 threads/TG (4 SGs in 2x2 grid).
+// Each SG computes a 32x16 output sub-tile (4x2 = 8 simdgroup_float8x8 accumulators): halves
+// weight DRAM reads and dequant ALU relative to 32x32 while keeping full BN = 32 TG parallelism
+// and 13.5 KiB TG memory (2 TGs/core = 8 SGs/core) with full FP32 accuracy.
+template <typename Dot>
+static void gguf_gemm_mma64_body(device const uchar *w, device const float *x, device float *y,
+                                 device atomic_uint *nonfinite, constant GgufDenseParams &p,
+                                 threadgroup float *smem, threadgroup uint *sg_bad, uint tid,
+                                 uint sg, uint2 gid) {
+  const uint r_base = gid.x * 32u;
+  const uint t_base = gid.y * 64u;
+  if (r_base >= p.rows || t_base >= p.m) return;
+
+  threadgroup float *x_tile = smem;               // 64 * 36 = 2304 floats
+  threadgroup float *w_tile = smem + 64u * 36u;   // 32 * 36 = 1152 floats
+
+  const uint sg_m = sg & 1u;   // 0..1 -> 32 tokens
+  const uint sg_n = sg >> 1u;  // 0..1 -> 16 rows
+  const uint m0 = sg_m * 32u;
+  const uint n0 = sg_n * 16u;
+
+  simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C20 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C21 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C30 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C31 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  const uint row_local = tid >> 2u;  // 0..31
+  const uint sub = tid & 3u;         // 0..3 -> 8 cols
+  const uint t_idx0 = t_base + row_local;
+  const uint t_idx1 = t_base + 32u + row_local;
+  const uint r_idx = r_base + row_local;
+  const bool t_valid0 = (t_idx0 < p.m);
+  const bool t_valid1 = (t_idx1 < p.m);
+  const bool r_valid = (r_idx < p.rows);
+  device const float *x_row0 = t_valid0 ? (x + size_t(t_idx0) * size_t(p.ld_x)) : x;
+  device const float *x_row1 = t_valid1 ? (x + size_t(t_idx1) * size_t(p.ld_x)) : x;
+  device const uchar *w_row = r_valid ? (w + size_t(r_idx) * size_t(p.row_bytes)) : w;
+  bool bad = false;
+  typename Dot::MmaCache mma_cache;
+
+  for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
+    const uint k_off = k_base + sub * 8u;
+    threadgroup float *xdst0 = x_tile + row_local * 36u + sub * 8u;
+    if (t_valid0) {
+      const float4 x0 = float4(*(device const packed_float4 *)(x_row0 + k_off));
+      const float4 x1 = float4(*(device const packed_float4 *)(x_row0 + k_off + 4u));
+      xdst0[0] = x0.x;
+      xdst0[1] = x0.y;
+      xdst0[2] = x0.z;
+      xdst0[3] = x0.w;
+      xdst0[4] = x1.x;
+      xdst0[5] = x1.y;
+      xdst0[6] = x1.z;
+      xdst0[7] = x1.w;
+    } else {
+      for (uint i = 0u; i < 8u; ++i) xdst0[i] = 0.0f;
+    }
+    threadgroup float *xdst1 = x_tile + (32u + row_local) * 36u + sub * 8u;
+    if (t_valid1) {
+      const float4 x0 = float4(*(device const packed_float4 *)(x_row1 + k_off));
+      const float4 x1 = float4(*(device const packed_float4 *)(x_row1 + k_off + 4u));
+      xdst1[0] = x0.x;
+      xdst1[1] = x0.y;
+      xdst1[2] = x0.z;
+      xdst1[3] = x0.w;
+      xdst1[4] = x1.x;
+      xdst1[5] = x1.y;
+      xdst1[6] = x1.z;
+      xdst1[7] = x1.w;
+    } else {
+      for (uint i = 0u; i < 8u; ++i) xdst1[i] = 0.0f;
+    }
+
+    threadgroup float *wdst = w_tile + row_local * 36u + sub * 8u;
+    if (r_valid) {
+      float wv[8];
+      Dot::dequant8_cached(w_row, k_base, p.cols, sub, mma_cache, wv, bad);
+      for (uint i = 0u; i < 8u; ++i) wdst[i] = wv[i];
+    } else {
+      for (uint i = 0u; i < 8u; ++i) wdst[i] = 0.0f;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kk = 0u; kk < 32u; kk += 8u) {
+      simdgroup_float8x8 A0, A1, A2, A3, B0, B1;
+      simdgroup_load(A0, x_tile + (m0 + 0u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A1, x_tile + (m0 + 8u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A2, x_tile + (m0 + 16u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A3, x_tile + (m0 + 24u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(B0, w_tile + (n0 + 0u) * 36u + kk, 36u, ulong2(0, 0), true);
+      simdgroup_load(B1, w_tile + (n0 + 8u) * 36u + kk, 36u, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(C00, A0, B0, C00);
+      simdgroup_multiply_accumulate(C01, A0, B1, C01);
+      simdgroup_multiply_accumulate(C10, A1, B0, C10);
+      simdgroup_multiply_accumulate(C11, A1, B1, C11);
+      simdgroup_multiply_accumulate(C20, A2, B0, C20);
+      simdgroup_multiply_accumulate(C21, A2, B1, C21);
+      simdgroup_multiply_accumulate(C30, A3, B0, C30);
+      simdgroup_multiply_accumulate(C31, A3, B1, C31);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const bool sbad = simd_any(bad);
+  if ((tid & 31u) == 0u) {
+    sg_bad[sg] = sbad ? 1u : 0u;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if ((sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3]) != 0u) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+    }
+    return;
+  }
+
+  // All 64x32 = 2048 outputs fit inside `smem` (3456 floats) in a single store pass.
+  simdgroup_store(C00, smem + (m0 + 0u) * 32u + (n0 + 0u), 32u);
+  simdgroup_store(C01, smem + (m0 + 0u) * 32u + (n0 + 8u), 32u);
+  simdgroup_store(C10, smem + (m0 + 8u) * 32u + (n0 + 0u), 32u);
+  simdgroup_store(C11, smem + (m0 + 8u) * 32u + (n0 + 8u), 32u);
+  simdgroup_store(C20, smem + (m0 + 16u) * 32u + (n0 + 0u), 32u);
+  simdgroup_store(C21, smem + (m0 + 16u) * 32u + (n0 + 8u), 32u);
+  simdgroup_store(C30, smem + (m0 + 24u) * 32u + (n0 + 0u), 32u);
+  simdgroup_store(C31, smem + (m0 + 24u) * 32u + (n0 + 8u), 32u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint rn0 = sub * 8u;
+  if (t_valid0) {
+    device float *y_row = y + size_t(t_idx0) * size_t(p.ld_y) + size_t(r_base + rn0);
+    threadgroup const float *src = smem + row_local * 32u + rn0;
+    for (uint i = 0u; i < 8u; ++i) {
+      if (r_base + rn0 + i < p.rows) {
+        y_row[i] = src[i];
+      }
+    }
+  }
+  if (t_valid1) {
+    device float *y_row = y + size_t(t_idx1) * size_t(p.ld_y) + size_t(r_base + rn0);
+    threadgroup const float *src = smem + (32u + row_local) * 32u + rn0;
     for (uint i = 0u; i < 8u; ++i) {
       if (r_base + rn0 + i < p.rows) {
         y_row[i] = src[i];
@@ -1500,11 +1987,14 @@ static void gguf_expert_grouped_body(device const uchar *w_stack,
   }
 }
 
-// Hybrid grouped routed-expert GEMM (BN = 32 rows, BM = 16 tokens, BK = 32 cols, 128 threads/TG):
-// - When a bucket has count <= 4 tokens (common in 256-expert Qwen3.6), keeps 8 dequantized
-//   weights/thread in registers (4 threads/row) and loops only `0..count` with zero wasted compute.
-// - When count >= 5 tokens (common in 64-expert Mellum and hot Qwen3.6 experts), runs hardware
-//   `simdgroup_float8x8` MMA over cooperatively cached `x_tile[16][36]` and `w_tile[32][36]`.
+// Hybrid grouped routed-expert GEMM (BN = 32 rows, BM = 32 tokens, 128 threads/TG):
+// - Keeps `tg_src[32]` / `tg_dst[32]` in threadgroup memory (zero per-thread dynamic-index spills).
+// - When a bucket has count <= 4 tokens, runs a superblock-tiled (BK = 256) zero-`w_tile` register
+//   path with 8x fewer barriers, single superblock header load, and single `qs` load per pair.
+// - When count is 5..16, runs 4x1 `simdgroup_float8x8` MMA (each SG owns 8 rows x 16 tokens) with
+//   superblock-cached Q4_K header and `qs` pair.
+// - When count is 17..32, runs 2x2 `simdgroup_float8x8` MMA (each SG owns 16 rows x 16 tokens),
+//   halving expert weight DRAM traffic for hot experts while staying within 9.3 KiB TG memory.
 template <typename Dot>
 static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
                                          device const uint *expert_bounds,
@@ -1512,7 +2002,8 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
                                          device const float *x, device float *y,
                                          device atomic_uint *nonfinite,
                                          constant GgufGroupedExpertParams &p,
-                                         threadgroup float *x_tile, threadgroup float *w_tile,
+                                         threadgroup float *smem,
+                                         threadgroup uint *tg_src, threadgroup uint *tg_dst,
                                          threadgroup uint *sg_bad, uint tid, uint sg, uint2 gid) {
   const uint e = gid.y;
   if (e >= p.n_expert) return;
@@ -1523,6 +2014,9 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
   const uint r_base = gid.x * 32u;
   if (r_base >= p.rows) return;
 
+  threadgroup float *x_tile = smem;
+  threadgroup float *w_tile = smem + 32u * 36u;
+
   const uint rn = tid >> 2u;  // 0..31 row within tile
   const uint sub = tid & 3u;  // 0..3 quarter of 32-col K-tile
   const uint r_idx = r_base + rn;
@@ -1530,46 +2024,39 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
   const size_t expert_row = size_t(e) * size_t(p.rows) + size_t(r_idx);
   device const uchar *w_row = r_valid ? (w_stack + expert_row * size_t(p.row_bytes)) : w_stack;
 
-  for (uint base = start; base < end; base += 16u) {
-    const uint count = min(16u, end - base);
-    uint src_idx[16];
-    uint dst_idx[16];
-    for (uint t = 0u; t < count; ++t) {
-      const uint slot = ids_dst[base + t];
-      src_idx[t] = (p.x_per_slot != 0u) ? slot : ids_src[base + t];
-      dst_idx[t] = slot;
+  for (uint base = start; base < end; base += 32u) {
+    const uint count = min(32u, end - base);
+    if (tid < count) {
+      const uint slot = ids_dst[base + tid];
+      tg_src[tid] = (p.x_per_slot != 0u) ? slot : ids_src[base + tid];
+      tg_dst[tid] = slot;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (count <= 4u) {
-      // Fast register-resident path for 1..4 tokens (zero weight TG traffic, zero wasted slots).
+      // Superblock-tiled (BK = 256) register path for 1..4 tokens (zero w_tile traffic).
       float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       bool bad = false;
-      for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
-        // 128 threads = 4 rows x 32 cols -> load all `count <= 4` x rows in 1 coalesced pass.
-        const uint xt = tid >> 5u;
-        const uint xk = tid & 31u;
-        if (xt < count) {
-          x_tile[xt * 36u + xk] = x[size_t(src_idx[xt]) * size_t(p.cols) + size_t(k_base + xk)];
+      const uint row_in_pair = tid >> 6u;     // 0 or 1
+      const uint col4 = (tid & 63u) * 4u;     // 0, 4, ..., 252
+      for (uint col_base = 0u; col_base < p.cols; col_base += 256u) {
+        const uint col_rem = min(256u, p.cols - col_base);
+        for (uint t0 = 0u; t0 < count; t0 += 2u) {
+          const uint t = t0 + row_in_pair;
+          if (t < count && col4 < col_rem) {
+            const float4 xv = float4(*(device const packed_float4 *)(
+                x + size_t(tg_src[t]) * size_t(p.cols) + size_t(col_base + col4)));
+            threadgroup float *xd = x_tile + t * 256u + col4;
+            xd[0] = xv.x;
+            xd[1] = xv.y;
+            xd[2] = xv.z;
+            xd[3] = xv.w;
+          }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (r_valid) {
-          float wv[8];
-          Dot::dequant8(w_row, k_base, sub, wv, bad);
-          const uint x_off = sub * 8u;
-          for (uint t = 0u; t < count; ++t) {
-            threadgroup const float *xp = x_tile + t * 36u + x_off;
-            float s = acc[t];
-            s = fma(wv[0], xp[0], s);
-            s = fma(wv[1], xp[1], s);
-            s = fma(wv[2], xp[2], s);
-            s = fma(wv[3], xp[3], s);
-            s = fma(wv[4], xp[4], s);
-            s = fma(wv[5], xp[5], s);
-            s = fma(wv[6], xp[6], s);
-            s = fma(wv[7], xp[7], s);
-            acc[t] = s;
-          }
+          Dot::accum_small_tile(w_row, col_base, col_rem, sub, count, x_tile, acc, bad);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
@@ -1589,27 +2076,30 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
             atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
           } else {
             for (uint t = 0u; t < count; ++t) {
-              y[size_t(dst_idx[t]) * size_t(p.y_slot_stride) + size_t(p.y_col_off) +
+              y[size_t(tg_dst[t]) * size_t(p.y_slot_stride) + size_t(p.y_col_off) +
                 size_t(r_idx)] = acc[t];
             }
           }
         }
       }
-    } else {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (count <= 16u) {
       // Hardware simdgroup_float8x8 MMA path for 5..16 tokens: 4 SGs each own 8 rows x 16 tokens.
       const uint n0 = sg * 8u;
       simdgroup_float8x8 C0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
       simdgroup_float8x8 C1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
       bool bad = false;
+      typename Dot::MmaCache mma_cache;
+
+      const uint xm = tid >> 3u;           // 0..15
+      const uint xk = (tid & 7u) * 4u;     // 0, 4, ..., 28
+      const bool xm_valid = (xm < count);
+      device const float *x_src = xm_valid ? (x + size_t(tg_src[xm]) * size_t(p.cols)) : x;
 
       for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
-        // Load x_tile[0..16][0..32]: 128 threads = 16 rows x 8 cols/step -> 4 floats/thread.
-        const uint xm = tid >> 3u;           // 0..15
-        const uint xk = (tid & 7u) * 4u;     // 0, 4, ..., 28
         threadgroup float *xdst = x_tile + xm * 36u + xk;
-        if (xm < count) {
-          const float4 xv = float4(*(device const packed_float4 *)(
-              x + size_t(src_idx[xm]) * size_t(p.cols) + size_t(k_base + xk)));
+        if (xm_valid) {
+          const float4 xv = float4(*(device const packed_float4 *)(x_src + k_base + xk));
           xdst[0] = xv.x;
           xdst[1] = xv.y;
           xdst[2] = xv.z;
@@ -1624,7 +2114,7 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
         threadgroup float *wdst = w_tile + rn * 36u + sub * 8u;
         if (r_valid) {
           float wv[8];
-          Dot::dequant8(w_row, k_base, sub, wv, bad);
+          Dot::dequant8_cached(w_row, k_base, p.cols, sub, mma_cache, wv, bad);
           for (uint i = 0u; i < 8u; ++i) wdst[i] = wv[i];
         } else {
           for (uint i = 0u; i < 8u; ++i) wdst[i] = 0.0f;
@@ -1663,10 +2153,101 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
       const uint ym = tid >> 3u;        // 0..15
       const uint yr0 = (tid & 7u) * 4u; // 0..28
       if (ym < count) {
-        device float *ydst = y + size_t(dst_idx[ym]) * size_t(p.y_slot_stride) +
+        device float *ydst = y + size_t(tg_dst[ym]) * size_t(p.y_slot_stride) +
                              size_t(p.y_col_off) + size_t(r_base + yr0);
         threadgroup const float *src = w_tile + ym * 32u + yr0;
         for (uint i = 0u; i < 4u; ++i) {
+          if (r_base + yr0 + i < p.rows) {
+            ydst[i] = src[i];
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      // Hardware simdgroup_float8x8 MMA path for 17..32 tokens: 2x2 SGs each own 16 rows x 16
+      // tokens, halving weight DRAM reads on hot experts.
+      const uint sg_m = sg & 1u;
+      const uint sg_n = sg >> 1u;
+      const uint m0 = sg_m * 16u;
+      const uint n0 = sg_n * 16u;
+      simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      bool bad = false;
+      typename Dot::MmaCache mma_cache;
+
+      const bool xm_valid = (rn < count);
+      device const float *x_src = xm_valid ? (x + size_t(tg_src[rn]) * size_t(p.cols)) : x;
+
+      for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
+        const uint k_off = k_base + sub * 8u;
+        threadgroup float *xdst = x_tile + rn * 36u + sub * 8u;
+        if (xm_valid) {
+          const float4 x0 = float4(*(device const packed_float4 *)(x_src + k_off));
+          const float4 x1 = float4(*(device const packed_float4 *)(x_src + k_off + 4u));
+          xdst[0] = x0.x;
+          xdst[1] = x0.y;
+          xdst[2] = x0.z;
+          xdst[3] = x0.w;
+          xdst[4] = x1.x;
+          xdst[5] = x1.y;
+          xdst[6] = x1.z;
+          xdst[7] = x1.w;
+        } else {
+          for (uint i = 0u; i < 8u; ++i) xdst[i] = 0.0f;
+        }
+
+        threadgroup float *wdst = w_tile + rn * 36u + sub * 8u;
+        if (r_valid) {
+          float wv[8];
+          Dot::dequant8_cached(w_row, k_base, p.cols, sub, mma_cache, wv, bad);
+          for (uint i = 0u; i < 8u; ++i) wdst[i] = wv[i];
+        } else {
+          for (uint i = 0u; i < 8u; ++i) wdst[i] = 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+          simdgroup_float8x8 A0, A1, B0, B1;
+          simdgroup_load(A0, x_tile + (m0 + 0u) * 36u + kk, 36u, ulong2(0, 0), false);
+          simdgroup_load(A1, x_tile + (m0 + 8u) * 36u + kk, 36u, ulong2(0, 0), false);
+          simdgroup_load(B0, w_tile + (n0 + 0u) * 36u + kk, 36u, ulong2(0, 0), true);
+          simdgroup_load(B1, w_tile + (n0 + 8u) * 36u + kk, 36u, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(C00, A0, B0, C00);
+          simdgroup_multiply_accumulate(C01, A0, B1, C01);
+          simdgroup_multiply_accumulate(C10, A1, B0, C10);
+          simdgroup_multiply_accumulate(C11, A1, B1, C11);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+
+      const bool sbad = simd_any(bad);
+      if ((tid & 31u) == 0u) {
+        sg_bad[sg] = sbad ? 1u : 0u;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if ((sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3]) != 0u) {
+        if (tid == 0u) {
+          atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+        }
+        return;
+      }
+
+      simdgroup_store(C00, x_tile + (m0 + 0u) * 32u + (n0 + 0u), 32u);
+      simdgroup_store(C01, x_tile + (m0 + 0u) * 32u + (n0 + 8u), 32u);
+      simdgroup_store(C10, x_tile + (m0 + 8u) * 32u + (n0 + 0u), 32u);
+      simdgroup_store(C11, x_tile + (m0 + 8u) * 32u + (n0 + 8u), 32u);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (xm_valid) {
+        const uint yr0 = sub * 8u;
+        device float *ydst = y + size_t(tg_dst[rn]) * size_t(p.y_slot_stride) +
+                             size_t(p.y_col_off) + size_t(r_base + yr0);
+        threadgroup const float *src = x_tile + rn * 32u + yr0;
+        for (uint i = 0u; i < 8u; ++i) {
           if (r_base + yr0 + i < p.rows) {
             ydst[i] = src[i];
           }
@@ -1743,6 +2324,15 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
     threadgroup uint sg_bad[4];                                                                    \
     gguf_gemm_mma_body<DOT>(w, x, y, nonfinite, p, x_tile, w_tile, sg_bad, tid, sg, gid);          \
   }                                                                                                \
+  kernel void gguf_gemm_mma64_##NAME(                                                              \
+      device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],                    \
+      device float *y [[buffer(2)]], device atomic_uint *nonfinite [[buffer(3)]],                  \
+      constant GgufDenseParams &p [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],         \
+      uint sg [[simdgroup_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) {    \
+    threadgroup float smem[(64u + 32u) * 36u];                                                     \
+    threadgroup uint sg_bad[4];                                                                    \
+    gguf_gemm_mma64_body<DOT>(w, x, y, nonfinite, p, smem, sg_bad, tid, sg, gid);                  \
+  }                                                                                                \
   kernel void gguf_matvec_expert_##NAME(                                                           \
       device const uchar *w_stack [[buffer(0)]], device const int *ids [[buffer(1)]],              \
       device const float *x [[buffer(2)]], device float *y [[buffer(3)]],                          \
@@ -1802,11 +2392,12 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
       device atomic_uint *nonfinite [[buffer(6)]],                                                 \
       constant GgufGroupedExpertParams &p [[buffer(7)]], uint tid [[thread_index_in_threadgroup]], \
       uint sg [[simdgroup_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) {    \
-    threadgroup float x_tile[16u * 36u];                                                           \
-    threadgroup float w_tile[32u * 36u];                                                           \
+    threadgroup float smem[32u * 36u * 2u];                                                        \
+    threadgroup uint tg_src[32u];                                                                  \
+    threadgroup uint tg_dst[32u];                                                                  \
     threadgroup uint sg_bad[4];                                                                    \
     gguf_expert_grouped_mma_body<DOT>(w_stack, expert_bounds, ids_src, ids_dst, x, y, nonfinite,   \
-                                      p, x_tile, w_tile, sg_bad, tid, sg, gid);                    \
+                                      p, smem, tg_src, tg_dst, sg_bad, tid, sg, gid);              \
   }
 
 DEFINE_GGUF_KERNELS(q8_0, DotQ80)
