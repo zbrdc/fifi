@@ -1,4 +1,4 @@
-import type { EngineSamplingDefaults } from "./api";
+import type { EngineSamplingDefaults, ReasoningEffort, ThinkingCapability } from "./api";
 import {
   defaultSettings,
   loadSettings,
@@ -13,12 +13,14 @@ export type InspectorField =
   | "topK"
   | "maxTokens"
   | "thinking"
+  | "reasoningEffort"
   | "recordTrace"
   | "systemMessage";
 
 export interface InspectorEngineContext {
   defaults?: EngineSamplingDefaults | null;
   sampleTraceAllowed?: boolean | null;
+  thinkingCapability?: ThinkingCapability | null;
 }
 
 export class Drawer {
@@ -31,6 +33,7 @@ export class Drawer {
   private onToggle?: (open: boolean) => void;
   private engineDefaults: EngineSamplingDefaults | null = null;
   private sampleTraceAllowed: boolean | null = null;
+  private thinkingCapability: ThinkingCapability | null = null;
 
   constructor(view: HTMLElement, host: HTMLElement, opts: { onToggle?: (open: boolean) => void } = {}) {
     this.view = view;
@@ -46,10 +49,11 @@ export class Drawer {
     onSettingsChange(() => this.syncFields());
   }
 
-  /** Update authoritative model sampling defaults and server trace capability. */
+  /** Update authoritative model sampling defaults and server trace/thinking capabilities. */
   setEngineContext(ctx: InspectorEngineContext): void {
     this.engineDefaults = ctx.defaults ?? null;
     this.sampleTraceAllowed = ctx.sampleTraceAllowed ?? null;
+    this.thinkingCapability = ctx.thinkingCapability ?? null;
     this.syncFields();
   }
 
@@ -317,22 +321,90 @@ export class Drawer {
     thinkingSelect.className = "select-field";
     thinkingSelect.id = "drawer-thinking";
     thinkingLabel.htmlFor = thinkingSelect.id;
-    for (const mode of ["default", "on", "off"] as const) {
+    const defaultOption = document.createElement("option");
+    defaultOption.value = "default";
+    defaultOption.textContent = "default (model choice)";
+    thinkingSelect.append(defaultOption);
+    for (const mode of ["on", "off"] as const) {
       const option = document.createElement("option");
       option.value = mode;
-      option.textContent = mode === "default" ? "default (model choice)" : mode;
+      option.textContent = mode;
       thinkingSelect.append(option);
     }
+    const thinkingNote = document.createElement("p");
+    thinkingNote.className = "inspector-note";
+    thinkingNote.hidden = true;
     thinkingSelect.addEventListener("change", () => {
       this.update({ thinking: thinkingSelect.value as DrawerSettings["thinking"] });
     });
+
+    const effortRow = document.createElement("div");
+    effortRow.className = "inspector-field";
+    const effortLabel = document.createElement("label");
+    effortLabel.className = "field-label";
+    effortLabel.textContent = "Reasoning effort";
+    const effortSelect = document.createElement("select");
+    effortSelect.className = "select-field";
+    effortSelect.id = "drawer-reasoning-effort";
+    effortLabel.htmlFor = effortSelect.id;
+    effortSelect.addEventListener("change", () => {
+      const val = effortSelect.value;
+      this.update({ reasoningEffort: val === "" ? null : (val as ReasoningEffort) });
+    });
+
     const syncThinking = () => {
-      thinkingSelect.value = loadSettings().drawer.thinking;
+      const cap = this.thinkingCapability;
+      const saved = loadSettings().drawer;
+      const locked = cap?.toggleable === false;
+      if (locked) {
+        defaultOption.textContent = "model-controlled";
+      } else if (cap?.default === "on") {
+        defaultOption.textContent = "default (on)";
+      } else if (cap?.default === "off") {
+        defaultOption.textContent = "default (off)";
+      } else {
+        defaultOption.textContent = "default (model choice)";
+      }
+      thinkingSelect.disabled = locked;
+      thinkingSelect.value = locked ? "default" : saved.thinking;
+      thinkingNote.hidden = !locked;
+      thinkingNote.textContent = locked
+        ? "This model manages its own reasoning sections and does not accept overrides."
+        : "";
+
+      const gradedEfforts =
+        cap !== null &&
+        cap.toggleable &&
+        cap.efforts.some((e) => e !== "none" && e !== "high")
+          ? cap.efforts
+          : [];
+      effortRow.hidden = gradedEfforts.length === 0;
+      if (gradedEfforts.length > 0) {
+        effortSelect.replaceChildren();
+        const unsetOpt = document.createElement("option");
+        unsetOpt.value = "";
+        unsetOpt.textContent = "default (from thinking mode)";
+        effortSelect.append(unsetOpt);
+        for (const level of gradedEfforts) {
+          const opt = document.createElement("option");
+          opt.value = level;
+          opt.textContent = level;
+          effortSelect.append(opt);
+        }
+        const activeEffort =
+          saved.reasoningEffort !== null && gradedEfforts.includes(saved.reasoningEffort)
+            ? saved.reasoningEffort
+            : "";
+        effortSelect.value = activeEffort;
+        effortSelect.disabled = saved.thinking === "off";
+      }
     };
     this.syncOnOpen.set("thinking", syncThinking);
     this.fieldFocus.set("thinking", thinkingSelect);
+    this.fieldFocus.set("reasoningEffort", effortSelect);
     syncThinking();
-    thinkingRow.append(thinkingLabel, thinkingSelect);
+    thinkingRow.append(thinkingLabel, thinkingSelect, thinkingNote);
+    effortRow.append(effortLabel, effortSelect);
 
     const traceWrap = document.createElement("div");
     traceWrap.className = "inspector-field";
@@ -412,6 +484,7 @@ export class Drawer {
       this.optionalInt("Top k", "topK", 1),
       this.number("Max tokens", "maxTokens", 1, "2048"),
       thinkingRow,
+      effortRow,
       traceWrap,
       systemRow,
       actions

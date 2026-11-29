@@ -76,3 +76,17 @@ For Qwen3.6 CUDA, use the tokenizer files from `mlx-community/Qwen3.6-35B-A3B-4b
 | Nemotron 3.5 Super | set in config | |
 | SenseNova-Loop, CPU | the GGUF's declared context, capped at 4,096 | 4,096 |
 | Inkling 2 Mini, Apple Silicon | 1,024 | Configurable up to the model limit of 1,048,576, subject to admission |
+
+## Thinking and reasoning effort
+
+Each engine advertises its exact thinking protocol on `GET /v1/system` under `engines[].capabilities.thinking`.
+
+| Family | Default | Toggleable (`x-thinking` / `enable_thinking`) | Supported `reasoning_effort` values |
+| --- | --- | --- | --- |
+| `qwen3_6_35b_a3b`, `qwen3_8_27b_dense`, `sensenova`, `raon1` | `on` | yes | `none`, `high` |
+| `qwen3_8_flash_next` | `on` | yes | `none`, `low`, `medium`, `high`, `xhigh` |
+| `nemotron35` | `on` | yes | `none`, `medium`, `high` |
+| `gemma4` | `off` | yes | `none`, `high` |
+| `inkling2_mini` | `on` | yes | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` |
+| `inkling2_loop` | `off` | yes | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` |
+| `flint` | `model` | no | none (model-controlled; explicit overrides return `400`) |

@@ -10,6 +10,7 @@ import {
   describeError,
   type ChatRequestBody,
   type EngineSamplingDefaults,
+  type ThinkingCapability,
   type ToolCallDelta,
   type Usage,
 } from "./api";
@@ -106,6 +107,7 @@ export class ChatView {
   private paramBar: HTMLElement | null = null;
   private engineDefaults: EngineSamplingDefaults | null = null;
   private sampleTraceAllowed: boolean | null = null;
+  private thinkingCapability: ThinkingCapability | null = null;
   /** Text files held as attachments; sent as fenced blocks. */
   private pendingFiles: { name: string; text: string }[] = [];
   /** Image attachments: previewed, but a text-only engine cannot take
@@ -169,13 +171,15 @@ export class ChatView {
     else this.input.placeholder = "Message the model";
   }
 
-  /** Update authoritative model sampling defaults and server trace capability. */
+  /** Update authoritative model sampling defaults and server trace/thinking capabilities. */
   setEngineContext(ctx: {
     defaults?: EngineSamplingDefaults | null;
     sampleTraceAllowed?: boolean | null;
+    thinkingCapability?: ThinkingCapability | null;
   }): void {
     this.engineDefaults = ctx.defaults ?? null;
     this.sampleTraceAllowed = ctx.sampleTraceAllowed ?? null;
+    this.thinkingCapability = ctx.thinkingCapability ?? null;
     this.renderParamBar();
   }
 
@@ -342,22 +346,46 @@ export class ChatView {
         () => this.hooks.onOpenInspector?.("maxTokens")
       )
     );
-    const nextThinking: Record<typeof d.thinking, typeof d.thinking> = {
-      default: "on",
-      on: "off",
-      off: "default",
-    };
-    bar.append(
-      chip(
-        "Thinking: " + d.thinking,
-        d.thinking !== "default",
-        "Click to cycle thinking mode (default → on → off)",
-        () => {
-          const s = loadSettings();
-          saveSettings({ ...s, drawer: { ...s.drawer, thinking: nextThinking[s.drawer.thinking] } });
-        }
-      )
-    );
+    const cap = this.thinkingCapability;
+    if (cap?.toggleable === false) {
+      bar.append(
+        chip(
+          "Thinking: model",
+          false,
+          "Model-controlled thinking — click to view in inspector",
+          () => this.hooks.onOpenInspector?.("thinking")
+        )
+      );
+    } else {
+      const nextThinking: Record<typeof d.thinking, typeof d.thinking> = {
+        default: "on",
+        on: "off",
+        off: "default",
+      };
+      const validEffort =
+        d.thinking !== "off" &&
+        d.reasoningEffort !== null &&
+        (cap === null || cap.efforts.includes(d.reasoningEffort))
+          ? d.reasoningEffort
+          : null;
+      const thinkingText =
+        validEffort !== null
+          ? "Thinking: " + validEffort
+          : d.thinking === "default" && cap !== null
+            ? "Thinking: default (" + cap.default + ")"
+            : "Thinking: " + d.thinking;
+      bar.append(
+        chip(
+          thinkingText,
+          d.thinking !== "default" || validEffort !== null,
+          "Click to cycle thinking mode (default → on → off)",
+          () => {
+            const s = loadSettings();
+            saveSettings({ ...s, drawer: { ...s.drawer, thinking: nextThinking[s.drawer.thinking] } });
+          }
+        )
+      );
+    }
     const hasSystem = d.systemMessage.trim() !== "";
     bar.append(
       chip(
@@ -678,7 +706,10 @@ export class ChatView {
     const body = buildChatBody(
       settings,
       buildMessages(settings.drawer.systemMessage, chat.messages),
-      { sampleTraceAllowed: this.sampleTraceAllowed }
+      {
+        sampleTraceAllowed: this.sampleTraceAllowed,
+        thinkingCapability: this.thinkingCapability,
+      }
     );
     // One named session per chat: turns stick to one engine, and the
     // monitor groups this chat's rates under its id.

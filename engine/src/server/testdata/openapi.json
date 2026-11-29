@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "cf3cf1659f43d4e6d15b5891e2ef0d78676fa751b7cb24b874515d8c33282664",
+ "x-source-sha256": "3bf2e1f61811ef008aae09d508323a36e216a057f7b96a5097f88da583b19f74",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -484,6 +484,46 @@
      }
     }
    },
+   "ThinkingCapability": {
+    "type": "object",
+    "description": "Authoritative per-engine thinking and reasoning-effort capability.",
+    "required": [
+     "supported",
+     "toggleable",
+     "default",
+     "efforts"
+    ],
+    "properties": {
+     "supported": {
+      "type": "boolean"
+     },
+     "toggleable": {
+      "type": "boolean"
+     },
+     "default": {
+      "type": "string",
+      "enum": [
+       "on",
+       "off",
+       "model"
+      ]
+     },
+     "efforts": {
+      "type": "array",
+      "items": {
+       "type": "string",
+       "enum": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+       ]
+      }
+     }
+    }
+   },
    "EngineCapabilities": {
     "type": "object",
     "description": "Authoritative per-engine runtime capabilities.",
@@ -491,7 +531,8 @@
      "prefix_reuse",
      "route_trace",
      "context_limit_override",
-     "kv_dtypes"
+     "kv_dtypes",
+     "thinking"
     ],
     "properties": {
      "prefix_reuse": {
@@ -508,6 +549,9 @@
       "items": {
        "type": "string"
       }
+     },
+     "thinking": {
+      "$ref": "#/components/schemas/ThinkingCapability"
      }
     }
    },

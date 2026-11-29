@@ -2,7 +2,13 @@
  * No DOM and no storage access, so Node can unit test this module.
  */
 
-import type { ChatMessage, ChatRequestBody } from "./api.js";
+import type {
+  ChatMessage,
+  ChatRequestBody,
+  ReasoningEffort,
+  ThinkingCapability,
+  ThinkingMode,
+} from "./api.js";
 import type { Settings } from "./store.js";
 
 /** History turns as they are stored; only role and content are read. */
@@ -40,9 +46,32 @@ export function noModelNotice(model: string): string | null {
 export function buildChatBody(
   settings: Settings,
   messages: ChatMessage[],
-  opts: { sampleTraceAllowed?: boolean | null } = {}
+  opts: {
+    sampleTraceAllowed?: boolean | null;
+    thinkingCapability?: ThinkingCapability | null;
+  } = {}
 ): ChatRequestBody {
   const allowTrace = opts.sampleTraceAllowed !== false;
+  const cap = opts.thinkingCapability ?? null;
+  let xThinking: ThinkingMode | undefined;
+  let reasoningEffort: ReasoningEffort | undefined;
+
+  if (cap?.toggleable === false) {
+    xThinking = undefined;
+    reasoningEffort = undefined;
+  } else if (settings.drawer.thinking === "off") {
+    xThinking = "off";
+    reasoningEffort = undefined;
+  } else if (
+    settings.drawer.reasoningEffort !== null &&
+    (cap === null || cap.efforts.includes(settings.drawer.reasoningEffort))
+  ) {
+    reasoningEffort = settings.drawer.reasoningEffort;
+    xThinking = undefined;
+  } else if (settings.drawer.thinking === "on") {
+    xThinking = "on";
+  }
+
   return {
     model: settings.model === "" ? undefined : settings.model,
     messages,
@@ -53,7 +82,8 @@ export function buildChatBody(
         ? settings.drawer.topK
         : undefined,
     max_tokens: settings.drawer.maxTokens,
-    "x-thinking": settings.drawer.thinking,
+    "x-thinking": xThinking,
+    reasoning_effort: reasoningEffort,
     "x-sample-trace": allowTrace && settings.drawer.recordTrace ? true : undefined,
   };
 }

@@ -43,6 +43,7 @@ const baseDrawer = {
   topK: 8,
   maxTokens: 64,
   thinking: "on",
+  reasoningEffort: null,
   systemMessage: "s",
   recordTrace: true,
 } as const;
@@ -58,6 +59,7 @@ test("valid stored settings pass through unchanged", () => {
       topK: 40,
       maxTokens: 512,
       thinking: "on",
+      reasoningEffort: "medium",
       systemMessage: "be brief",
       recordTrace: true,
     },
@@ -72,6 +74,7 @@ test("valid stored settings pass through unchanged", () => {
       topK: 40,
       maxTokens: 512,
       thinking: "on",
+      reasoningEffort: "medium",
       systemMessage: "be brief",
       recordTrace: true,
     },
@@ -100,6 +103,7 @@ test("a wrong-typed field falls back to its default", () => {
       topK: "40",
       maxTokens: "2048",
       thinking: "maybe",
+      reasoningEffort: "turbo",
       systemMessage: 7,
     },
   });

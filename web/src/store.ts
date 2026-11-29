@@ -3,7 +3,7 @@
  * goes through this module.
  */
 
-import type { FinishReason, ThinkingMode, Usage } from "./api.js";
+import type { FinishReason, ReasoningEffort, ThinkingMode, Usage } from "./api.js";
 
 export interface DrawerSettings {
   /** Null omits temperature so the engine applies its generation_config.json default. */
@@ -14,6 +14,8 @@ export interface DrawerSettings {
   topK: number | null;
   maxTokens: number;
   thinking: ThinkingMode;
+  /** Null omits reasoning_effort so x-thinking or the model default governs. */
+  reasoningEffort: ReasoningEffort | null;
   systemMessage: string;
   /** Sends `x-sample-trace` on new replies. No effect — the request
    * fails with 400 — when the server's sample_trace setting is off. */
@@ -39,6 +41,7 @@ export const defaultSettings: Settings = {
     topK: null,
     maxTokens: 2048,
     thinking: "default",
+    reasoningEffort: null,
     systemMessage: "",
     recordTrace: false,
   },
@@ -84,6 +87,7 @@ export function coerceSettings(raw: unknown): Settings {
         Number.POSITIVE_INFINITY
       ),
       thinking: thinkingOf(drawer["thinking"]),
+      reasoningEffort: reasoningEffortOf(drawer["reasoningEffort"]),
       systemMessage: stringOf(drawer["systemMessage"], defaultSettings.drawer.systemMessage),
       recordTrace: drawer["recordTrace"] === true,
     },
@@ -121,6 +125,17 @@ function themeOf(value: unknown): ThemeChoice {
 
 function thinkingOf(value: unknown): ThinkingMode {
   return value === "on" || value === "off" ? value : "default";
+}
+
+function reasoningEffortOf(value: unknown): ReasoningEffort | null {
+  return value === "none" ||
+    value === "minimal" ||
+    value === "low" ||
+    value === "medium" ||
+    value === "high" ||
+    value === "xhigh"
+    ? value
+    : null;
 }
 
 type SettingsListener = (s: Settings) => void;

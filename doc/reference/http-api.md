@@ -81,8 +81,9 @@ Request fields:
 | `tools` | none | OpenAI function tools. |
 | `tool_choice` | `auto` | `auto` or `none`. `required` and a named function return `400`. |
 | `response_format` | `text` | `json_object` and `json_schema` return `400`. |
-| `x-thinking` | `default` | Server extension: `on`, `off` or `default` (the chat template decides). |
+| `x-thinking` | `default` | Server extension: `on`, `off` or `default` (the chat protocol decides). Rejected with `400` on models with model-controlled thinking (`flint`). |
 | `chat_template_kwargs` | none | Server accepts only `enable_thinking`: `true` acts as `x-thinking: on`, `false` as `off`. |
+| `reasoning_effort` | none | `none`, `minimal`, `low`, `medium`, `high` or `xhigh`. Accepted levels match `engines[].capabilities.thinking.efforts` on `GET /v1/system`; unsupported levels or contradictions with `x-thinking` / `enable_thinking` return `400`. |
 | `x-engine` | none | Server extension: the `id` of the engine to use. Overrides `model`. An unknown id returns `404`. |
 | `x-session` | none | Binds to the serving engine on first use and sticks to it. Unbound with no other routing field returns `404`. |
 
@@ -139,7 +140,7 @@ The line has no finish reason or timings. Its `prompt_tokens` is the number of I
 | --- | --- |
 | `text` | A string, tokenized as written. The server adds no beginning-of-sequence token, and text of a special token such as `<|im_start|>` becomes that token. |
 | `messages` | Chat messages, rendered with the chat template and the generation prompt, then tokenized. The ids match what a chat completion with the same fields sends to the engine. |
-| `tools`, `tool_choice`, `x-thinking`, `chat_template_kwargs` | With `messages` only. They have the meaning and checks of chat completions, so `response_format` of `json_object` or `json_schema` and refused `tool_choice` values return `400`. |
+| `tools`, `tool_choice`, `x-thinking`, `chat_template_kwargs`, `reasoning_effort` | With `messages` only. They have the meaning and checks of chat completions, so `response_format` of `json_object` or `json_schema`, unsupported thinking controls, and refused `tool_choice` values return `400`. |
 
 The reply is `{"tokens": [...], "length": n}`: the ids, and their count.
 
@@ -171,7 +172,7 @@ Content blocks in the reply are `text`, `thinking` (with an empty `signature`) a
 The four GET routes below serve the monitor panel and diagnostics.
 They answer with the process API key, like every other `/v1` route.
 
-`GET /v1/system` reports build and process facts: crate version, native backends compiled in, host memory, and CPU threads. It also lists engines with their states, resolved context limits, and retained effective settings.
+`GET /v1/system` reports build and process facts: crate version, native backends compiled in, host memory, and CPU threads. It also lists engines with their states, resolved context limits, retained effective settings, and per-engine `capabilities` (`prefix_reuse`, `route_trace`, `context_limit_override`, `kv_dtypes`, and `thinking` with `{supported, toggleable, default, efforts}`).
 The serving process does not probe devices, because a failed device query could latch the backend.
 For device facts, run the short-lived `enginesrv doctor` command instead.
 

@@ -113,7 +113,6 @@ test("the request body uses the contract keys and omits unset model-default samp
   deepStrictEqual(Object.keys(bare).sort(), [
     "max_tokens",
     "messages",
-    "x-thinking",
   ]);
 
   // Explicit greedy temperature 0 must still be sent verbatim.
@@ -179,6 +178,57 @@ test("the serialized body carries x-thinking and never x_thinking", () => {
   ) as Record<string, unknown>;
   strictEqual(sent["x-thinking"], "off");
   strictEqual(Object.hasOwn(sent, "x_thinking"), false);
+});
+
+test("buildChatBody respects thinkingCapability toggleability and supported efforts", () => {
+  const flintCap = {
+    supported: true,
+    toggleable: false,
+    default: "model" as const,
+    efforts: [],
+  };
+  const staleSettings: Settings = {
+    ...defaultSettings,
+    model: "flint",
+    drawer: { ...defaultSettings.drawer, thinking: "off", reasoningEffort: "low" },
+  };
+  const flintBody = JSON.parse(
+    JSON.stringify(buildChatBody(staleSettings, [], { thinkingCapability: flintCap }))
+  ) as Record<string, unknown>;
+  strictEqual(flintBody["x-thinking"], undefined);
+  strictEqual(flintBody["reasoning_effort"], undefined);
+
+  // Supported graded effort sends reasoning_effort without conflicting x-thinking.
+  const flashCap = {
+    supported: true,
+    toggleable: true,
+    default: "on" as const,
+    efforts: ["none", "low", "medium", "high", "xhigh"] as Array<
+      "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+    >,
+  };
+  const flashLow: Settings = {
+    ...defaultSettings,
+    model: "flash-next",
+    drawer: { ...defaultSettings.drawer, thinking: "on", reasoningEffort: "low" },
+  };
+  const flashBody = JSON.parse(
+    JSON.stringify(buildChatBody(flashLow, [], { thinkingCapability: flashCap }))
+  ) as Record<string, unknown>;
+  strictEqual(flashBody["reasoning_effort"], "low");
+  strictEqual(flashBody["x-thinking"], undefined);
+
+  // Unsupported effort ("minimal" on flash-next) falls back cleanly to binary x-thinking.
+  const flashMinimal: Settings = {
+    ...defaultSettings,
+    model: "flash-next",
+    drawer: { ...defaultSettings.drawer, thinking: "on", reasoningEffort: "minimal" },
+  };
+  const fallbackBody = JSON.parse(
+    JSON.stringify(buildChatBody(flashMinimal, [], { thinkingCapability: flashCap }))
+  ) as Record<string, unknown>;
+  strictEqual(fallbackBody["reasoning_effort"], undefined);
+  strictEqual(fallbackBody["x-thinking"], "on");
 });
 
 test("noModelNotice names the missing selection and stays silent once set", () => {

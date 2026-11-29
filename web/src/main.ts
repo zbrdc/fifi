@@ -248,6 +248,7 @@ function main(): void {
     const ctx = {
       defaults: engine?.sampling_defaults ?? null,
       sampleTraceAllowed: snap.system?.capabilities?.sample_trace ?? null,
+      thinkingCapability: engine?.capabilities?.thinking ?? null,
     };
     drawer.setEngineContext(ctx);
     chat.setEngineContext(ctx);

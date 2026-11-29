@@ -435,6 +435,7 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                     "route_trace": engine_route_trace,
                     "context_limit_override": super::model_serve::supports_runtime_context_limit(&entry.family),
                     "kv_dtypes": super::model_serve::supported_runtime_kv_dtypes(&entry.family),
+                    "thinking": entry.bundle.protocol().capability(),
                 },
                 "scheduler": {
                     "live": metrics.live,
@@ -807,6 +808,15 @@ mod tests {
             serde_json::json!({"temperature": 0.7, "top_p": 1.0, "top_k": 0})
         );
         assert_eq!(body["engines"][0]["capabilities"]["prefix_reuse"], false);
+        assert_eq!(
+            body["engines"][0]["capabilities"]["thinking"],
+            serde_json::json!({
+                "supported": true,
+                "toggleable": true,
+                "default": "off",
+                "efforts": ["none", "high"]
+            })
+        );
         assert_eq!(body["engines"][0]["scheduler"]["live"], 0);
         assert_eq!(body["engines"][0]["scheduler"]["admitted"], 0);
         assert!(body["engines"][0].get("expert_placement").is_none());

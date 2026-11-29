@@ -89,11 +89,21 @@ export interface ServerCapabilities {
   launch_families?: Record<string, LaunchFamilyCapabilities>;
 }
 
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
+
+export interface ThinkingCapability {
+  supported: boolean;
+  toggleable: boolean;
+  default: "on" | "off" | "model";
+  efforts: ReasoningEffort[];
+}
+
 export interface EngineCapabilities {
   prefix_reuse: boolean;
   route_trace: boolean;
   context_limit_override: boolean;
   kv_dtypes: string[];
+  thinking?: ThinkingCapability;
 }
 
 export interface SystemEngine {
@@ -185,6 +195,7 @@ export interface ChatRequestBody {
   top_k?: number;
   max_tokens?: number;
   "x-thinking"?: ThinkingMode;
+  reasoning_effort?: ReasoningEffort;
   /** Arms sampler-trace capture for this one reply. The server refuses
    * the request with 400 unless its sample_trace setting permits it. */
   "x-sample-trace"?: boolean;

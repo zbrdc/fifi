@@ -420,10 +420,32 @@ components:
         top_k:
           type: integer
           minimum: 0
+    ThinkingCapability:
+      type: object
+      description: Authoritative per-engine thinking and reasoning-effort capability.
+      required: [supported, toggleable, default, efforts]
+      properties:
+        supported:
+          type: boolean
+        toggleable:
+          type: boolean
+        default:
+          type: string
+          enum: ["on", "off", model]
+        efforts:
+          type: array
+          items:
+            type: string
+            enum: [none, minimal, low, medium, high, xhigh]
     EngineCapabilities:
       type: object
       description: Authoritative per-engine runtime capabilities.
-      required: [prefix_reuse, route_trace, context_limit_override, kv_dtypes]
+      required:
+        - prefix_reuse
+        - route_trace
+        - context_limit_override
+        - kv_dtypes
+        - thinking
       properties:
         prefix_reuse:
           type: boolean
@@ -435,6 +457,8 @@ components:
           type: array
           items:
             type: string
+        thinking:
+          $ref: "#/components/schemas/ThinkingCapability"
     EngineScheduler:
       type: object
       description: >-
