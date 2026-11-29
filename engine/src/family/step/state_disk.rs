@@ -44,7 +44,9 @@ const CONTRACT: FamilyContract = FamilyContract {
 pub(crate) struct StateFamily<'a, P> {
     shape: &'a SnapshotShape,
     longest: usize,
-    /// The host memory a read may still take, read when it begins.
+    /// The host memory one more stored entry may take, read when a read begins and after a save:
+    /// the figure a save of an entry is admitted against, so a read lands exactly the entries the
+    /// store would keep, and the store goes to disk when a save would be refused.
     available: fn(&'static str) -> Option<u64>,
     path: PhantomData<fn() -> P>,
 }
@@ -54,7 +56,7 @@ impl<'a, P> StateFamily<'a, P> {
         Self {
             shape,
             longest,
-            available: crate::family::mem::tier_available_bytes,
+            available: crate::family::mem::entry_room_bytes,
             path: PhantomData,
         }
     }
@@ -96,9 +98,9 @@ impl<P: PartialEq + Clone> HostFamily for StateFamily<'_, P> {
         entry_layout(self.shape, positions)
     }
 
-    /// One allocation of the entry's bytes, checked against the host memory free now: what the
-    /// store, the queued writes and every other owner hold is already out of it, and the read
-    /// takes nothing more than this until it is stored.
+    /// One allocation of the entry's bytes, admitted as a save of the same entry is: against the
+    /// host memory one more entry may take now, which the store, the queued writes and every other
+    /// owner already hold out of. The read takes nothing more than this until it is stored.
     fn begin_landing(
         &mut self,
         _tier: &mut DiskTier,
@@ -531,6 +533,47 @@ mod tests {
             1,
             "the entry stays for later"
         );
+    }
+
+    /// A cgroup the model read filled with page cache leaves a few bytes unused, though most of
+    /// its charge is reclaimable. A save of an entry is admitted there, so a read of the same entry
+    /// lands; where the save rule refuses the entry, the read does too and the prompt is prefilled.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_read_is_admitted_as_a_save_is_inside_a_cgroup_full_of_file_cache() {
+        use crate::family::mem::{FAKE_HOST, HOST_MARGIN_BYTES, HostFacts};
+        let dir = tempfile::tempdir().unwrap();
+        let shape = shape(true);
+        let fed = 1_500;
+        let tip = written(dir.path(), &shape, fed, 8);
+        let bytes = shape.bytes(fed).unwrap() as u64;
+        let unused = 4_096;
+        for (cache, admitted) in [
+            (HOST_MARGIN_BYTES + bytes, true),
+            (HOST_MARGIN_BYTES + bytes / 2, false),
+        ] {
+            let host = HostFacts::from_meminfo(
+                "test",
+                "MemTotal: 67108864 kB\nMemAvailable: 62914560 kB\n",
+                Some(unused),
+            )
+            .unwrap()
+            .with_reclaimable_cache(cache);
+            assert!(
+                host.budget() < bytes,
+                "the cgroup leaves less than the entry unused"
+            );
+            assert_eq!(host.admit_payload(bytes, "a save").is_ok(), admitted);
+            FAKE_HOST.with(|fake| *fake.borrow_mut() = Some(host));
+            let mut family = StateFamily::<u8>::new(&shape, 1 << 20);
+            let mut disk = open(dir.path(), &shape, NUMERIC).expect("the tier opens");
+            let mut store = store();
+            disk.promote(&mut family, &mut store, &0u8, &longer(&tip));
+            FAKE_HOST.with(|fake| *fake.borrow_mut() = None);
+            assert_eq!(disk.tier.counters.restored, u64::from(admitted));
+            assert_eq!(disk.tier.counters.missed, u64::from(!admitted));
+            assert_eq!(store.snapshots().next().is_some(), admitted);
+        }
     }
 
     #[test]

@@ -50,6 +50,27 @@ pub(crate) fn tier_available_bytes(label: &'static str) -> Option<u64> {
     }
 }
 
+/// The host memory one more stored prefix entry may take now, by the rule a save of one is
+/// admitted by ([`HostFacts::admit_payload`]): inside a binding cgroup the file cache a model read
+/// left behind counts as free and the host margin is kept back, elsewhere the OS floor is. The
+/// unified-memory figure on a Mac. `None` when the host cannot be read.
+pub(crate) fn entry_room_bytes(label: &'static str) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = label;
+        unified::available_memory_bytes()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(test)]
+        let fake = FAKE_HOST.with(|fake| fake.borrow().clone());
+        #[cfg(not(test))]
+        let fake: Option<HostFacts> = None;
+        fake.or_else(|| HostFacts::read(label, label).ok())
+            .map(|host| host.payload_spare())
+    }
+}
+
 /// The bytes of snapshots a host store may hold when no planner funds a figure: the machine's
 /// memory less the OS floor the plans keep, less the `resident` bytes the engine already holds,
 /// and no more than the enclosing cgroup leaves a payload (the room the save admission
@@ -70,7 +91,8 @@ pub(crate) fn host_store_budget(resident: u64) -> Option<u64> {
 
 #[cfg(test)]
 thread_local! {
-    /// The host facts a test makes [`host_store_budget`] read instead of this machine's.
+    /// The host facts a test makes [`host_store_budget`] and [`entry_room_bytes`] read instead of
+    /// this machine's.
     pub(crate) static FAKE_HOST: std::cell::RefCell<Option<HostFacts>> =
         const { std::cell::RefCell::new(None) };
 }

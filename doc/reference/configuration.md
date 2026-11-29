@@ -113,6 +113,7 @@ While the cache is effectively on (by default, with prefix reuse on), Qwen3.6 st
 
 Entries hold exact tokens and state, verified on read with CRC32C, SHA-256, and load-identity digests.
 Writes occur only under host memory pressure or on graceful shutdown (`SIGINT`/`SIGTERM`), skipping entries under 1,024 positions and keeping 512 MiB free on disk.
+The shared step reads an entry back into host memory only when a save of the same entry would be admitted. Inside a memory-limited container, file cache counts as free. A read that does not fit is logged, and the prompt is prefilled in full.
 
 ### GGUF content pinning (CUDA)
 

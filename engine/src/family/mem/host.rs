@@ -203,6 +203,17 @@ impl HostFacts {
         })
     }
 
+    /// These facts with `inactive_file` bytes of the cgroup's charge being reclaimable file cache:
+    /// the room the cgroup leaves a payload (`max - (current - inactive_file)`) grows by them, the
+    /// bytes it leaves unused do not.
+    #[cfg(test)]
+    pub(crate) fn with_reclaimable_cache(mut self, inactive_file: u64) -> Self {
+        self.cgroup_room = self
+            .cgroup_remaining
+            .map(|remaining| remaining.saturating_add(inactive_file));
+        self
+    }
+
     /// The byte budget admission admits against: `MemAvailable` clamped by every enclosing
     /// cgroup's remaining bytes. The same figure the admission checks refuse against,
     /// so a host plan sized from it cannot disagree with the guard that checks it. Names no
