@@ -1,0 +1,350 @@
+//! Unit tests for the shared DFlash2 drafter (offline synthetic GGUF + optional oracle).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use super::{
+    Dflash2Drafter,
+    block::{Block, Rows, dot},
+};
+use crate::{
+    EngError,
+    family::speculate::driver::{DraftOutput, Drafter, TargetConditioning},
+};
+
+struct GgufBuilder {
+    kv: Vec<(String, Vec<u8>)>,
+    tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+}
+
+impl GgufBuilder {
+    fn new() -> Self {
+        Self {
+            kv: Vec::new(),
+            tensors: Vec::new(),
+        }
+    }
+
+    fn kv_str(&mut self, key: &str, val: &str) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+        buf.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        buf.extend_from_slice(val.as_bytes());
+        self.kv.push((key.to_string(), buf));
+    }
+
+    fn kv_u32(&mut self, key: &str, val: u32) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
+        buf.extend_from_slice(&val.to_le_bytes());
+        self.kv.push((key.to_string(), buf));
+    }
+
+    fn kv_f32(&mut self, key: &str, val: f32) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&6u32.to_le_bytes()); // GGUF_TYPE_FLOAT32
+        buf.extend_from_slice(&val.to_le_bytes());
+        self.kv.push((key.to_string(), buf));
+    }
+
+    fn kv_bool(&mut self, key: &str, val: bool) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&7u32.to_le_bytes()); // GGUF_TYPE_BOOL
+        buf.push(u8::from(val));
+        self.kv.push((key.to_string(), buf));
+    }
+
+    fn kv_bool_array(&mut self, key: &str, vals: &[bool]) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&9u32.to_le_bytes()); // GGUF_TYPE_ARRAY
+        buf.extend_from_slice(&7u32.to_le_bytes()); // elem=BOOL
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            buf.push(u8::from(v));
+        }
+        self.kv.push((key.to_string(), buf));
+    }
+
+    fn kv_i32_array(&mut self, key: &str, vals: &[i32]) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&9u32.to_le_bytes()); // GGUF_TYPE_ARRAY
+        buf.extend_from_slice(&5u32.to_le_bytes()); // elem=INT32
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        self.kv.push((key.to_string(), buf));
+    }
+
+    fn tensor_f32(&mut self, name: &str, dims: &[u64], values: &[f32]) {
+        let mut raw = Vec::with_capacity(values.len() * 4);
+        for &v in values {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        self.tensors.push((name.to_string(), dims.to_vec(), 0, raw)); // GGML_TYPE_F32 = 0
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(self.kv.len() as u64).to_le_bytes());
+        for (k, v) in &self.kv {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(v);
+        }
+        let mut offset = 0u64;
+        let mut aligned_payloads = Vec::new();
+        for (name, dims, ty, data) in &self.tensors {
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+            let padded = data.len().div_ceil(32) * 32;
+            aligned_payloads.push((data.as_slice(), padded));
+            offset += padded as u64;
+        }
+        let header_pad = out.len().div_ceil(32) * 32;
+        out.resize(header_pad, 0);
+        for (data, padded) in aligned_payloads {
+            out.extend_from_slice(data);
+            out.resize(out.len() + (padded - data.len()), 0);
+        }
+        out
+    }
+}
+
+fn synthetic_dflash2_gguf(target_key: &str) -> Vec<u8> {
+    let mut b = GgufBuilder::new();
+    let (hid, ffn, hq, hkv, hd, rank, vocab, ck, cg) = (16usize, 32, 4, 2, 4, 8, 32, 2, 4);
+    let q = hq * hd;
+    let kv = hkv * hd;
+    let cp = 2 * ck * (hid / cg);
+    let tap = 2 * hid;
+
+    b.kv_str("general.architecture", "dflash");
+    b.kv_bool("dflash.selector_softcap_after_correction", true);
+    b.kv_u32("dflash.block_count", 1);
+    b.kv_u32("dflash.embedding_length", hid as u32);
+    b.kv_u32("dflash.feed_forward_length", ffn as u32);
+    b.kv_u32("dflash.attention.head_count", hq as u32);
+    b.kv_u32("dflash.attention.head_count_kv", hkv as u32);
+    b.kv_u32("dflash.attention.key_length", hd as u32);
+    b.kv_u32("dflash.attention.value_length", hd as u32);
+    b.kv_u32("dflash.attention.sliding_window", 16);
+    b.kv_u32("tokenizer.ggml.mask_token_id", 30);
+    b.kv_u32("dflash.block_size", 4);
+    b.kv_u32("dflash.selector_top_k", 8);
+    b.kv_u32("dflash.selector_rank", rank as u32);
+    b.kv_u32("dflash.conv_kernel_size", ck as u32);
+    b.kv_u32("dflash.conv_group_size", cg as u32);
+    b.kv_f32("dflash.final_logit_softcapping", 30.0);
+    b.kv_f32("dflash.rope.freq_base", 10000.0);
+    b.kv_f32("dflash.attention.layer_norm_rms_epsilon", 1e-6);
+    b.kv_bool("dflash.attention.causal", false);
+    b.kv_bool_array("dflash.attention.sliding_window_pattern", &[true]);
+    b.kv_i32_array(target_key, &[1, 3]);
+
+    let fill = |n: usize, seed: f32| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i as f32 * 0.13 + seed).sin()) * 0.05)
+            .collect()
+    };
+    b.tensor_f32(
+        "fc.weight",
+        &[tap as u64, hid as u64],
+        &fill(tap * hid, 1.0),
+    );
+    b.tensor_f32(
+        "selector_hidden.weight",
+        &[hid as u64, rank as u64],
+        &fill(hid * rank, 2.0),
+    );
+    b.tensor_f32(
+        "selector_predecessor.weight",
+        &[rank as u64, vocab as u64],
+        &fill(rank * vocab, 3.0),
+    );
+    b.tensor_f32(
+        "selector_successor.weight",
+        &[rank as u64, vocab as u64],
+        &fill(rank * vocab, 4.0),
+    );
+    b.tensor_f32("enc.output_norm.weight", &[hid as u64], &vec![1.0; hid]);
+    b.tensor_f32("output_norm.weight", &[hid as u64], &vec![1.0; hid]);
+
+    for (name, dims, seed) in [
+        ("blk.0.attn_q.weight", [hid, q], 5.0),
+        ("blk.0.attn_k.weight", [hid, kv], 6.0),
+        ("blk.0.attn_v.weight", [hid, kv], 7.0),
+        ("blk.0.attn_output.weight", [q, hid], 8.0),
+        ("blk.0.ffn_gate.weight", [hid, ffn], 9.0),
+        ("blk.0.ffn_up.weight", [hid, ffn], 10.0),
+        ("blk.0.ffn_down.weight", [ffn, hid], 11.0),
+        ("blk.0.attn_conv_proj.weight", [hid, cp], 12.0),
+        ("blk.0.ffn_conv_proj.weight", [hid, cp], 13.0),
+    ] {
+        b.tensor_f32(
+            name,
+            &[dims[0] as u64, dims[1] as u64],
+            &fill(dims[0] * dims[1], seed),
+        );
+    }
+    for (name, dim) in [
+        ("blk.0.attn_norm.weight", hid),
+        ("blk.0.ffn_norm.weight", hid),
+        ("blk.0.attn_q_norm.weight", hd),
+        ("blk.0.attn_k_norm.weight", hd),
+    ] {
+        b.tensor_f32(name, &[dim as u64], &vec![1.0; dim]);
+    }
+    for name in ["blk.0.attn_conv_base", "blk.0.ffn_conv_base"] {
+        b.tensor_f32(name, &[hid as u64, ck as u64, 2], &vec![0.5; hid * ck * 2]);
+    }
+    b.finish()
+}
+
+struct MockOutput {
+    hidden: usize,
+    vocab: usize,
+}
+
+impl DraftOutput for MockOutput {
+    fn embedding(&self, token: u32) -> Result<Vec<f32>, EngError> {
+        Ok((0..self.hidden)
+            .map(|i| ((token as f32 * 0.37 + i as f32 * 0.11).cos()) * 0.2)
+            .collect())
+    }
+
+    fn project(&self, hidden: &[f32]) -> Result<Vec<f32>, EngError> {
+        let sum: f32 = hidden.iter().sum();
+        Ok((0..self.vocab)
+            .map(|v| (v as f32 * 0.19 + sum).sin())
+            .collect())
+    }
+}
+
+#[test]
+fn opens_model_agnostic_dflash2_and_proposes_conditioned_drafts() {
+    let dir = tempfile::tempdir().unwrap();
+    for key in ["dflash.target_visits", "dflash.target_layers"] {
+        let path = dir.path().join(format!("{key}.gguf"));
+        std::fs::write(&path, synthetic_dflash2_gguf(key)).unwrap();
+        let mut drafter = Dflash2Drafter::open(&path).unwrap();
+        assert_eq!(drafter.config().block_count, 1);
+        assert_eq!(drafter.config().hidden, 16);
+        assert_eq!(drafter.config().vocab_size, 32);
+        assert_eq!(drafter.target_visits(), &[1, 3]);
+        assert_eq!(drafter.draft_count(), 3);
+
+        let features: Vec<Arc<[f32]>> = (0..3)
+            .map(|t| {
+                Arc::<[f32]>::from(
+                    (0..32)
+                        .map(|i| ((t * 32 + i) as f32 * 0.07).sin())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let output = MockOutput {
+            hidden: 16,
+            vocab: 32,
+        };
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let lineage = Arc::new(());
+        let cond = TargetConditioning {
+            features: &features,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            lineage: &lineage,
+            output: &output,
+        };
+        let prop = drafter
+            .propose_conditioned(&[1, 2, 3, 5], 3, Some(cond))
+            .unwrap();
+        assert_eq!(prop.tokens.len(), 3);
+        assert!(prop.tokens.iter().all(|&t| (t as usize) < 32));
+
+        // Respects room cap.
+        let cond2 = TargetConditioning {
+            features: &features,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            lineage: &lineage,
+            output: &output,
+        };
+        let capped = drafter
+            .propose_conditioned(&[1, 2, 3, 5], 2, Some(cond2))
+            .unwrap();
+        assert_eq!(capped.tokens.len(), 2);
+        assert_eq!(capped.tokens, prop.tokens[..2]);
+
+        // Refuses mismatched feature length.
+        let cond3 = TargetConditioning {
+            features: &features[..2],
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            lineage: &lineage,
+            output: &output,
+        };
+        assert!(
+            drafter
+                .propose_conditioned(&[1, 2, 3, 5], 3, Some(cond3))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires real DFlash2 GGUF supplied via FIFI_DFLASH2_GGUF or FIFI_INKLING_SPEC_DRAFT"]
+fn block_oracle() {
+    let path = std::env::var_os("FIFI_DFLASH2_GGUF")
+        .or_else(|| std::env::var_os("FIFI_INKLING_SPEC_DRAFT"))
+        .expect("set FIFI_DFLASH2_GGUF or FIFI_INKLING_SPEC_DRAFT");
+    let drafter = Dflash2Drafter::open(Path::new(&path)).unwrap();
+    let model = Block {
+        weights: &drafter.weights,
+        config: &drafter.config,
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/dflash2");
+    let rows = |n: &str, width: usize| -> Rows {
+        let b = std::fs::read(root.join(n)).unwrap();
+        b.chunks_exact(width * 4)
+            .map(|r| {
+                r.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes)
+                    .collect()
+            })
+            .collect()
+    };
+    let c = drafter.config();
+    let x = model
+        .hidden(
+            &rows("taps.f32le", c.tap_width()),
+            &rows("noise.f32le", c.hidden),
+            0,
+        )
+        .unwrap();
+    let expected: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("expected.json")).unwrap()).unwrap();
+    let head = rows("head.f32le", c.hidden);
+    let selected = model
+        .select(&x, 33, |r| Ok(head.iter().map(|w| dot(w, r)).collect()))
+        .unwrap();
+    let mut delta = 0.0f32;
+    for (i, (anchor, scores)) in selected.into_iter().enumerate() {
+        for (j, (id, s)) in scores.into_iter().enumerate() {
+            assert_eq!(id, expected["candidates"][i][j].as_u64().unwrap() as usize);
+            delta = delta.max((s - expected["scores"][i][j].as_f64().unwrap() as f32).abs());
+        }
+        assert_eq!(anchor, expected["tokens"][i].as_u64().unwrap() as usize);
+    }
+    println!("max selector error {delta}");
+    assert!(delta < 1e-3);
+}

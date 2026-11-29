@@ -15,6 +15,7 @@ pub(crate) mod config;
 pub(crate) mod d1_oracle;
 #[cfg(test)]
 mod d1_oracle_tests;
+pub(crate) mod dflash2;
 pub(crate) mod driver;
 #[cfg(target_pointer_width = "64")]
 pub(crate) mod dspark;
