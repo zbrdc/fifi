@@ -33,6 +33,8 @@ pub(crate) enum DraftMode {
     Mtp,
     /// A DFlash GGUF sidecar drafter (auto-detects DSpark v1 vs DFlash2 from header metadata).
     Dflash,
+    /// Floodgates shallow-loop self-speculative drafting for looped models.
+    Floodgates,
 }
 
 /// The config text of `draft_mode`.
@@ -42,6 +44,7 @@ pub(crate) fn draft_mode_name(mode: DraftMode) -> &'static str {
         DraftMode::Ngram => "ngram",
         DraftMode::Mtp => "mtp",
         DraftMode::Dflash => "dflash",
+        DraftMode::Floodgates => "floodgates",
     }
 }
 
@@ -57,6 +60,8 @@ pub(crate) struct SpecOptions {
     pub(crate) ngram_match_min: Option<u32>,
     pub(crate) mtp_model_dir: Option<PathBuf>,
     pub(crate) draft_model_path: Option<PathBuf>,
+    pub(crate) floodgates_passes: Option<u32>,
+    pub(crate) floodgates_lora_path: Option<PathBuf>,
 }
 
 impl SpecOptions {
@@ -84,6 +89,8 @@ pub(crate) struct SpecConfig {
     pub(crate) ngram_match_min: usize,
     pub(crate) mtp_model_dir: Option<PathBuf>,
     pub(crate) draft_model_path: Option<PathBuf>,
+    pub(crate) floodgates_passes: Option<usize>,
+    pub(crate) floodgates_lora_path: Option<PathBuf>,
 }
 
 impl Default for SpecConfig {
@@ -99,6 +106,8 @@ impl Default for SpecConfig {
             ngram_match_min: DEFAULT_NGRAM_MATCH_MIN as usize,
             mtp_model_dir: None,
             draft_model_path: None,
+            floodgates_passes: None,
+            floodgates_lora_path: None,
         }
     }
 }
@@ -130,8 +139,9 @@ pub(crate) fn draft_mode_of(text: Option<&str>) -> Result<DraftMode, EngError> {
         Some("ngram") => Ok(DraftMode::Ngram),
         Some("mtp") => Ok(DraftMode::Mtp),
         Some("dflash") => Ok(DraftMode::Dflash),
+        Some("floodgates") => Ok(DraftMode::Floodgates),
         Some(other) => Err(bad(format!(
-            "draft_mode must be disabled, ngram, mtp or dflash, got {other:?}"
+            "draft_mode must be disabled, ngram, mtp, dflash or floodgates, got {other:?}"
         ))),
     }
 }
@@ -168,6 +178,13 @@ impl SpecConfig {
                 MAX_HYBRID_TOKENS,
             )?,
         };
+        let floodgates_passes = match options.floodgates_passes {
+            None => None,
+            Some(0) => {
+                return Err(bad("floodgates_passes must be at least 1, found 0".into()));
+            }
+            Some(v) => Some(v as usize),
+        };
         let config = Self {
             mode,
             num_draft_tokens: ranged(
@@ -190,23 +207,34 @@ impl SpecConfig {
             ngram_match_min,
             mtp_model_dir: options.mtp_model_dir.clone(),
             draft_model_path: options.draft_model_path.clone(),
+            floodgates_passes,
+            floodgates_lora_path: options.floodgates_lora_path.clone(),
         };
         match (mode, &config.mtp_model_dir) {
             (DraftMode::Mtp, None) => return Err(bad("draft_mode mtp needs mtp_model_dir".into())),
-            (DraftMode::Disabled | DraftMode::Ngram | DraftMode::Dflash, Some(_)) => {
+            (mode, Some(_)) if mode != DraftMode::Mtp => {
                 return Err(bad("mtp_model_dir needs draft_mode mtp".into()));
             }
             _ => {}
         }
         match (mode, &config.draft_model_path) {
             (DraftMode::Dflash, None) => {
-                Err(bad("draft_mode dflash needs draft_model_path".into()))
+                return Err(bad("draft_mode dflash needs draft_model_path".into()));
             }
-            (DraftMode::Disabled | DraftMode::Ngram | DraftMode::Mtp, Some(_)) => {
-                Err(bad("draft_model_path needs draft_mode dflash".into()))
+            (mode, Some(_)) if mode != DraftMode::Dflash => {
+                return Err(bad("draft_model_path needs draft_mode dflash".into()));
             }
-            _ => Ok(config),
+            _ => {}
         }
+        if mode != DraftMode::Floodgates && config.floodgates_passes.is_some() {
+            return Err(bad("floodgates_passes needs draft_mode floodgates".into()));
+        }
+        if mode != DraftMode::Floodgates && config.floodgates_lora_path.is_some() {
+            return Err(bad(
+                "floodgates_lora_path needs draft_mode floodgates".into()
+            ));
+        }
+        Ok(config)
     }
 
     /// True when a step may run a window.
@@ -249,6 +277,7 @@ mod tests {
             ("ngram", DraftMode::Ngram),
             ("mtp", DraftMode::Mtp),
             ("dflash", DraftMode::Dflash),
+            ("floodgates", DraftMode::Floodgates),
         ] {
             assert_eq!(draft_mode_of(Some(text)).expect(text), mode);
             assert_eq!(draft_mode_name(mode), text);
@@ -256,10 +285,25 @@ mod tests {
         for text in ["", "NGRAM", " mtp", "model", "off"] {
             let message = format!("{:?}", draft_mode_of(Some(text)).expect_err(text));
             assert!(
-                message.contains("draft_mode must be disabled, ngram, mtp or dflash"),
+                message.contains("draft_mode must be disabled, ngram, mtp, dflash or floodgates"),
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn floodgates_options_require_floodgates_mode() {
+        let mut o = options();
+        o.draft_mode = Some("floodgates".into());
+        assert!(SpecConfig::new(&o).expect("floodgates").enabled());
+        o.floodgates_passes = Some(0);
+        assert!(SpecConfig::new(&o).is_err());
+        o.floodgates_passes = Some(1);
+        o.floodgates_lora_path = Some(PathBuf::from("/fg-lora.gguf"));
+        let cfg = SpecConfig::new(&o).expect("floodgates with lora");
+        assert_eq!(cfg.floodgates_passes, Some(1));
+        o.draft_mode = Some("ngram".into());
+        assert!(SpecConfig::new(&o).is_err());
     }
 
     #[test]

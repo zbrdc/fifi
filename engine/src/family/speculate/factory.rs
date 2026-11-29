@@ -19,6 +19,7 @@ use super::{
     config::{DraftMode, SpecConfig},
     dflash2::Dflash2Drafter,
     driver::{Drafter, Proposal, RepeatDrafter, TargetConditioning},
+    floodgates::{FloodgatesConfig, FloodgatesDrafter, FloodgatesLora, ShallowLoopDraft},
     mtp::{ChainSettings, MtpDrafter, MtpHead},
     window::Window,
 };
@@ -59,6 +60,7 @@ pub(crate) enum UnifiedDrafter {
     #[cfg(target_pointer_width = "64")]
     Dspark(Box<DsparkDrafter>),
     Dflash2(Box<Dflash2Drafter>),
+    Floodgates(Box<FloodgatesDrafter<Box<dyn ShallowLoopDraft>>>),
 }
 
 impl UnifiedDrafter {
@@ -114,7 +116,7 @@ impl UnifiedDrafter {
         match self {
             #[cfg(target_pointer_width = "64")]
             Self::Dspark(d) => d.enable_cuda(cuda, context, reserve_floor),
-            Self::Repeat(_) | Self::Mtp(_) | Self::Dflash2(_) => Ok(()),
+            Self::Repeat(_) | Self::Mtp(_) | Self::Dflash2(_) | Self::Floodgates(_) => Ok(()),
         }
     }
 }
@@ -127,6 +129,7 @@ impl Drafter for UnifiedDrafter {
             #[cfg(target_pointer_width = "64")]
             Self::Dspark(d) => d.propose(history, room),
             Self::Dflash2(d) => d.propose(history, room),
+            Self::Floodgates(d) => d.propose(history, room),
         }
     }
 
@@ -142,6 +145,7 @@ impl Drafter for UnifiedDrafter {
             #[cfg(target_pointer_width = "64")]
             Self::Dspark(d) => d.propose_conditioned(history, room, target),
             Self::Dflash2(d) => d.propose_conditioned(history, room, target),
+            Self::Floodgates(d) => d.propose_conditioned(history, room, target),
         }
     }
 
@@ -152,8 +156,15 @@ impl Drafter for UnifiedDrafter {
             #[cfg(target_pointer_width = "64")]
             Self::Dspark(d) => d.observe(window, accepted),
             Self::Dflash2(d) => d.observe(window, accepted),
+            Self::Floodgates(d) => d.observe(window, accepted),
         }
     }
+}
+
+/// Model-provided inputs for constructing a Floodgates shallow-loop drafter.
+pub(crate) struct FloodgatesInputs {
+    pub(crate) source: Box<dyn ShallowLoopDraft>,
+    pub(crate) config: FloodgatesConfig,
 }
 
 /// Builds the configured drafter for any model family.
@@ -163,6 +174,16 @@ impl Drafter for UnifiedDrafter {
 pub(crate) fn build_drafter(
     config: &SpecConfig,
     mtp_head: Option<Box<dyn MtpHead>>,
+) -> Result<Option<(UnifiedDrafter, Option<DflashSpec>)>, EngError> {
+    build_drafter_with_floodgates(config, mtp_head, None)
+}
+
+/// Builds the configured drafter, including [`DraftMode::Floodgates`] when a looped model supplies
+/// [`FloodgatesInputs`].
+pub(crate) fn build_drafter_with_floodgates(
+    config: &SpecConfig,
+    mtp_head: Option<Box<dyn MtpHead>>,
+    floodgates: Option<FloodgatesInputs>,
 ) -> Result<Option<(UnifiedDrafter, Option<DflashSpec>)>, EngError> {
     match config.mode {
         DraftMode::Disabled => Ok(None),
@@ -195,6 +216,25 @@ pub(crate) fn build_drafter(
             })?;
             let (drafter, spec) = UnifiedDrafter::open_dflash(path)?;
             Ok(Some((drafter, Some(spec))))
+        }
+        DraftMode::Floodgates => {
+            let mut inputs = floodgates.ok_or_else(|| {
+                EngError::BadRequest(
+                    "draft_mode floodgates requires a looped model ShallowLoopDraft implementation"
+                        .into(),
+                )
+            })?;
+            if let Some(passes) = config.floodgates_passes {
+                inputs.config.min_passes = passes;
+                inputs.config.max_passes = passes;
+                inputs.config.elastic = false;
+            }
+            let lora = match config.floodgates_lora_path.as_deref() {
+                Some(path) => FloodgatesLora::open_gguf(path)?,
+                None => FloodgatesLora::empty(),
+            };
+            let drafter = FloodgatesDrafter::new(inputs.source, inputs.config, lora)?;
+            Ok(Some((UnifiedDrafter::Floodgates(Box::new(drafter)), None)))
         }
     }
 }
@@ -332,5 +372,51 @@ mod tests {
             .propose_conditioned(&[1, 2, 5], 3, Some(cond))
             .unwrap();
         assert_eq!(prop.tokens.len(), 3);
+
+        struct FakeShallow;
+        impl ShallowLoopDraft for FakeShallow {
+            fn draft_shallow(
+                &mut self,
+                inputs: &[u32],
+                _: usize,
+                _: &crate::family::speculate::floodgates::ShallowPassPlan,
+                _: &FloodgatesLora,
+                room: usize,
+            ) -> Result<Proposal, EngError> {
+                Ok(Proposal {
+                    tokens: (1..=room).map(|k| inputs[0] + k as u32).collect(),
+                    scores: Vec::new(),
+                })
+            }
+        }
+        let fg_cfg = SpecConfig::new(&SpecOptions {
+            draft_mode: Some("floodgates".into()),
+            floodgates_passes: Some(1),
+            ..SpecOptions::default()
+        })
+        .unwrap();
+        assert!(build_drafter(&fg_cfg, None).is_err());
+        let (mut fg, spec) = build_drafter_with_floodgates(
+            &fg_cfg,
+            None,
+            Some(FloodgatesInputs {
+                source: Box::new(FakeShallow),
+                config: FloodgatesConfig {
+                    topology: crate::family::speculate::floodgates::LoopedTopology::inkling2_mini(),
+                    min_passes: 1,
+                    max_passes: 2,
+                    draft_tokens: 3,
+                    mask_token_id: Some(99),
+                    elastic: true,
+                    kv_alignment:
+                        crate::family::speculate::floodgates::KvSlotAlignment::PassAligned,
+                },
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(spec.is_none());
+        let prop = fg.propose(&[1, 10], 2).unwrap();
+        assert_eq!(prop.tokens, vec![11, 12]);
     }
 }

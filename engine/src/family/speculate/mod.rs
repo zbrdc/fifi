@@ -21,6 +21,7 @@ pub(crate) mod driver;
 pub(crate) mod dspark;
 pub(crate) mod exact_sample;
 pub(crate) mod factory;
+pub(crate) mod floodgates;
 pub(crate) mod mtp;
 pub(crate) mod mtp_gguf;
 pub(crate) mod planner;
