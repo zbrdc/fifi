@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/kernels/mlx/native/guard.cpp");
     println!("cargo:rerun-if-changed=src/kernels/mlx/native/device_caps.mm");
     println!("cargo:rerun-if-changed=src/kernels/decision/anebridge.mm");
+    println!("cargo:rerun-if-changed=src/kernels/ane/native/ane_runtime.mm");
     println!("cargo:rerun-if-changed=src/kernels/metal/bridge.mm");
     println!("cargo:rerun-if-env-changed=INFERENCE_NATIVE_COVERAGE");
     build_cuda();
@@ -23,6 +24,7 @@ fn main() {
             .std("c++17")
             .compiler("/usr/bin/clang++")
             .file("src/kernels/decision/anebridge.mm")
+            .file("src/kernels/ane/native/ane_runtime.mm")
             .flag("-fobjc-arc")
             .flag("-Wno-deprecated-declarations")
             .warnings_into_errors(true);
@@ -47,6 +49,7 @@ fn main() {
         metal.compile("inference_metal_bridge");
         println!("cargo:rustc-link-lib=framework=Metal");
         println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=IOSurface");
     }
     if !macos_arm || std::env::var_os("CARGO_FEATURE_NATIVE_MLX").is_none() {
         return;

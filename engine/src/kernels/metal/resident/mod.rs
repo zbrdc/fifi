@@ -10,6 +10,7 @@ use crate::EngError;
 
 use super::context::{DeviceRange, Shared};
 
+pub(crate) mod ane_io;
 pub(crate) mod attn_decode;
 pub(crate) mod attn_prep;
 pub(crate) mod dense_gemm;

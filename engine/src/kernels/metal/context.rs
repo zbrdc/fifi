@@ -272,6 +272,35 @@ impl MetalContext {
         })
     }
 
+    /// A writable zero-copy buffer sharing the physical pages of a page-aligned `IOSurfaceRef`
+    /// (for Metal↔ANE interop). The underlying `IOSurfaceRef` is retained by the Metal buffer.
+    pub(crate) fn wrap_iosurface(
+        &self,
+        iosurface: *mut std::ffi::c_void,
+    ) -> Result<DeviceBuffer, EngError> {
+        ensure_usable(&TERMINAL)?;
+        let raw = {
+            let _guard = DispatchGuard::enter(&TERMINAL);
+            native::buffer_wrap_iosurface(&self.shared.runtime, iosurface).map_err(|status| {
+                if status == native::STATUS_INVALID {
+                    EngError::BadRequest(
+                        "a Metal buffer over an IOSurface needs a non-null, page-aligned surface"
+                            .to_owned(),
+                    )
+                } else {
+                    terminal_failure(ALLOCATE_OPERATION)
+                }
+            })?
+        };
+        self.shared.note(&raw);
+        Ok(DeviceBuffer {
+            raw,
+            shared: Rc::clone(&self.shared),
+            _lease: Rc::clone(&self.lease),
+            read_only: false,
+        })
+    }
+
     /// The compiled shader `name` of `source`, compiled once per context.
     pub(super) fn kernel(
         &self,

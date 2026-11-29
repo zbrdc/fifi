@@ -115,6 +115,13 @@ unsafe extern "C" {
         wrapped: *mut usize,
         out: *mut *mut c_void,
     ) -> c_int;
+    #[link_name = "inference_metal_buffer_wrap_iosurface"]
+    fn bridge_buffer_wrap_iosurface(
+        runtime: *mut c_void,
+        iosurface: *mut c_void,
+        wrapped: *mut usize,
+        out: *mut *mut c_void,
+    ) -> c_int;
     #[link_name = "inference_metal_kernel_new"]
     fn bridge_kernel_new(
         runtime: *mut c_void,
@@ -250,6 +257,31 @@ pub(super) fn buffer_wrap(runtime: &RawRuntime, storage: &[u8]) -> Result<RawBuf
         return Err(status);
     }
     if out.is_null() || wrapped == 0 || wrapped > storage.len() {
+        release(out);
+        return Err(STATUS_INVALID);
+    }
+    Ok(RawBuffer {
+        pointer: out,
+        bytes: wrapped,
+    })
+}
+
+/// A writable zero-copy Metal buffer sharing the physical pages of a page-aligned `IOSurfaceRef`.
+pub(super) fn buffer_wrap_iosurface(
+    runtime: &RawRuntime,
+    iosurface: *mut c_void,
+) -> Result<RawBuffer, c_int> {
+    if iosurface.is_null() {
+        return Err(STATUS_INVALID);
+    }
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let mut wrapped = 0usize;
+    let status =
+        unsafe { bridge_buffer_wrap_iosurface(runtime.pointer, iosurface, &mut wrapped, &mut out) };
+    if status != 0 {
+        return Err(status);
+    }
+    if out.is_null() || wrapped == 0 {
         release(out);
         return Err(STATUS_INVALID);
     }

@@ -13,6 +13,7 @@
 // there, after the handlers ran.
 
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 
 #include <cstdint>
@@ -259,6 +260,50 @@ int inference_metal_buffer_wrap(void *runtime, void *storage, size_t bytes, size
                                                     deallocator:nil];
         if (buffer == nil) {
             set_error("buffer_wrap", "the device gave no buffer over the storage");
+            return kStatusFailed;
+        }
+        *wrapped = length;
+        *out = (__bridge_retained void *)buffer;
+        return kStatusOk;
+    });
+}
+
+// A writable zero-copy MTLBuffer sharing the physical pages of a page-aligned IOSurfaceRef
+// (e.g. an ANE input/output surface). Retains the IOSurfaceRef for the MTLBuffer's lifetime
+// and releases it in the Metal buffer deallocator.
+int inference_metal_buffer_wrap_iosurface(void *runtime, void *iosurface, size_t *wrapped,
+                                          void **out) noexcept {
+    return guarded("buffer_wrap_iosurface", [&]() -> int {
+        id<MTLDevice> device = device_of(runtime);
+        if (device == nil || iosurface == nullptr || out == nullptr || wrapped == nullptr) {
+            return kStatusInvalid;
+        }
+        *out = nullptr;
+        *wrapped = 0;
+        vm_size_t page = 0;
+        if (host_page_size(mach_host_self(), &page) != KERN_SUCCESS || page == 0) {
+            set_error("buffer_wrap_iosurface", "the page size is unknown");
+            return kStatusFailed;
+        }
+        IOSurfaceRef surf = static_cast<IOSurfaceRef>(iosurface);
+        void *storage = IOSurfaceGetBaseAddress(surf);
+        const size_t alloc = IOSurfaceGetAllocSize(surf);
+        const uintptr_t address = reinterpret_cast<uintptr_t>(storage);
+        if (storage == nullptr || address % page != 0 || alloc < page) {
+            set_error("buffer_wrap_iosurface", "IOSurface is not page-aligned or shorter than a page");
+            return kStatusInvalid;
+        }
+        const size_t length = alloc - alloc % page;
+        CFRetain(surf);
+        id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:storage
+                                                         length:length
+                                                        options:MTLResourceStorageModeShared
+                                                    deallocator:^(void *, NSUInteger) {
+                                                        CFRelease(surf);
+                                                    }];
+        if (buffer == nil) {
+            CFRelease(surf);
+            set_error("buffer_wrap_iosurface", "the device gave no buffer over the IOSurface");
             return kStatusFailed;
         }
         *wrapped = length;
