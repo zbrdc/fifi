@@ -41,6 +41,12 @@ pub(crate) trait DraftOutput {
     fn embedding(&self, token: u32) -> Result<Vec<f32>>;
     fn project(&self, hidden: &[f32]) -> Result<Vec<f32>>;
 
+    /// Projects a batch of hidden rows to vocabulary logits. Backends with batched GPU GEMV
+    /// override this to project all draft positions in one kernel launch.
+    fn project_batch(&self, hidden: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        hidden.iter().map(|row| self.project(row)).collect()
+    }
+
     /// An optional target implementation of DSpark's corrected greedy head.
     fn project_corrected_greedy(
         &self,

@@ -408,6 +408,92 @@ fn opens_unsoftcapped_and_wider_target_hidden_dflash2() {
 }
 
 #[test]
+fn top_k_logits_matches_stable_descending_sort() {
+    let logits = [
+        -1.0f32,
+        2.5,
+        2.5,
+        0.0,
+        f32::NEG_INFINITY,
+        3.0,
+        2.5,
+        -0.0,
+        3.0,
+        1.25,
+    ];
+    for k in [0, 1, 2, 4, 7, logits.len(), logits.len() + 5] {
+        let mut expected: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1));
+        expected.truncate(k);
+        let got = super::block::top_k_logits(&logits, k);
+        assert_eq!(got.len(), expected.len(), "len mismatch for k={k}");
+        for ((gi, gv), (ei, ev)) in got.into_iter().zip(expected) {
+            assert_eq!(gi, ei, "index mismatch for k={k}");
+            assert_eq!(gv.to_bits(), ev.to_bits(), "value mismatch for k={k}");
+        }
+    }
+}
+
+#[test]
+fn propose_conditioned_batches_only_requested_room_rows() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingOutput {
+        inner: MockOutput,
+        batch_calls: AtomicUsize,
+        batch_rows: AtomicUsize,
+    }
+    impl DraftOutput for CountingOutput {
+        fn embedding(&self, id: u32) -> Result<Vec<f32>, EngError> {
+            self.inner.embedding(id)
+        }
+        fn project(&self, hidden: &[f32]) -> Result<Vec<f32>, EngError> {
+            self.inner.project(hidden)
+        }
+        fn project_batch(&self, hidden: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError> {
+            self.batch_calls.fetch_add(1, Ordering::Relaxed);
+            self.batch_rows.fetch_add(hidden.len(), Ordering::Relaxed);
+            hidden.iter().map(|r| self.inner.project(r)).collect()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch_count.gguf");
+    std::fs::write(&path, synthetic_dflash2_gguf("dflash.target_layers")).unwrap();
+    let mut drafter = Dflash2Drafter::open(&path).unwrap();
+    let features: Vec<Arc<[f32]>> = (0..2)
+        .map(|t| {
+            Arc::<[f32]>::from(
+                (0..32)
+                    .map(|i| ((t * 32 + i) as f32 * 0.05).sin())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let out = CountingOutput {
+        inner: MockOutput {
+            hidden: 16,
+            vocab: 32,
+        },
+        batch_calls: AtomicUsize::new(0),
+        batch_rows: AtomicUsize::new(0),
+    };
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    let lineage = Arc::new(());
+    let cond = TargetConditioning {
+        features: &features,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        lineage: &lineage,
+        output: &out,
+    };
+    let prop = drafter
+        .propose_conditioned(&[1, 2, 7], 2, Some(cond))
+        .unwrap();
+    assert_eq!(prop.tokens.len(), 2);
+    assert_eq!(out.batch_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(out.batch_rows.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 #[ignore = "requires FIFI_TEST_SENSENOVA_DFLASH2_GGUF and/or FIFI_TEST_RAON1_DFLASH2_GGUF"]
 fn opens_real_local_dflash2_checkpoints() {
     let sensenova = std::env::var_os("FIFI_TEST_SENSENOVA_DFLASH2_GGUF");

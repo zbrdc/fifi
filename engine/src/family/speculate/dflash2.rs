@@ -13,6 +13,7 @@
     )
 )]
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::{
@@ -97,6 +98,8 @@ impl Dflash2Config {
 pub(crate) struct Dflash2Drafter {
     weights: GgufWeights,
     config: Dflash2Config,
+    /// Preloaded F32 norm and conv_base tensors (small; avoids repeated mmap reads per step).
+    preloaded: HashMap<String, Vec<f32>>,
     kv_cache: block::CachedDraftKv,
     accelerator: Option<Box<dyn Dflash2Accelerator + Send>>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -116,10 +119,12 @@ impl Dflash2Drafter {
         )?;
         weights.require_single_file("DFlash2")?;
         let config = parse_and_validate(&weights)?;
+        let preloaded = preload_small_tensors(&weights, config.block_count)?;
         let kv_cache = block::CachedDraftKv::new(config.block_count);
         Ok(Self {
             weights,
             config,
+            preloaded,
             kv_cache,
             accelerator: None,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -446,4 +451,31 @@ fn validate_tensors(weights: &GgufWeights, c: &Dflash2Config) -> Result<(), EngE
         }
     }
     Ok(())
+}
+
+fn preload_small_tensors(
+    weights: &GgufWeights,
+    block_count: usize,
+) -> Result<HashMap<String, Vec<f32>>, EngError> {
+    let mut map = HashMap::with_capacity(2 + block_count * 6);
+    let mut load = |name: String| -> Result<(), EngError> {
+        let (ty, bytes) = weights.read_tensor(&name)?;
+        map.insert(name, crate::weights::dequantize(ty, &bytes)?);
+        Ok(())
+    };
+    load("enc.output_norm.weight".to_owned())?;
+    load("output_norm.weight".to_owned())?;
+    for i in 0..block_count {
+        for suffix in [
+            "attn_norm.weight",
+            "ffn_norm.weight",
+            "attn_q_norm.weight",
+            "attn_k_norm.weight",
+            "attn_conv_base",
+            "ffn_conv_base",
+        ] {
+            load(format!("blk.{i}.{suffix}"))?;
+        }
+    }
+    Ok(map)
 }

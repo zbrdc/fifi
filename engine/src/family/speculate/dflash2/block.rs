@@ -4,7 +4,7 @@
 //! [`Dflash2Config`], so the same implementation serves any target family on CPU, CUDA, or
 //! Mac/Metal through [`TargetConditioning`] and [`Dflash2Accelerator`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use std::sync::Arc;
 
@@ -206,16 +206,16 @@ impl Drafter for Dflash2Drafter {
         let mut block = Block {
             weights: &self.weights,
             config: c,
+            preloaded: Some(&self.preloaded),
             engine,
         };
         let hidden = block.hidden_cached(&ctx, &noise, start, &mut self.kv_cache)?;
-        let selected = block.select(&hidden, anchor as usize, |r| ctx.output.project(r))?;
+        let count = room.min(hidden.len().saturating_sub(1));
+        let selected = block.select_batch(&hidden[..=count], anchor as usize, |rows| {
+            ctx.output.project_batch(rows)
+        })?;
         Ok(Proposal {
-            tokens: selected
-                .into_iter()
-                .take(room)
-                .map(|(id, _)| id as u32)
-                .collect(),
+            tokens: selected.into_iter().map(|(id, _)| id as u32).collect(),
             scores: Vec::new(),
         })
     }
@@ -248,6 +248,7 @@ fn rms_norm(x: &mut [f32], w: &[f32], eps: f32) {
 pub(super) struct Block<'a> {
     pub(super) weights: &'a GgufWeights,
     pub(super) config: &'a Dflash2Config,
+    preloaded: Option<&'a HashMap<String, Vec<f32>>>,
     engine: LinearEngine<'a>,
 }
 
@@ -257,13 +258,30 @@ impl<'a> Block<'a> {
         Self {
             weights,
             config,
+            preloaded: None,
             engine: LinearEngine::Host,
         }
     }
 
     fn values(&self, name: &str) -> Result<Vec<f32>, EngError> {
+        if let Some(cached) = self.preloaded.and_then(|m| m.get(name)) {
+            return Ok(cached.clone());
+        }
         let (ty, bytes) = self.weights.read_tensor(name)?;
         crate::weights::dequantize(ty, &bytes)
+    }
+
+    fn values_slice<'b>(
+        &'b self,
+        name: &str,
+        owned: &'b mut Option<Vec<f32>>,
+    ) -> Result<&'b [f32], EngError> {
+        if let Some(cached) = self.preloaded.and_then(|m| m.get(name)) {
+            return Ok(cached.as_slice());
+        }
+        let (ty, bytes) = self.weights.read_tensor(name)?;
+        *owned = Some(crate::weights::dequantize(ty, &bytes)?);
+        Ok(owned.as_deref().expect("stored above"))
     }
 
     fn code(&self, name: &str, id: usize) -> Result<Vec<f32>, EngError> {
@@ -299,11 +317,12 @@ impl<'a> Block<'a> {
     }
 
     fn norms(&self, x: &mut Rows, name: &str) -> Result<(), EngError> {
-        let w = self.values(name)?;
+        let mut owned = None;
+        let w = self.values_slice(name, &mut owned)?;
         let eps = self.config.rms_eps;
         for r in x {
             for chunk in r.chunks_exact_mut(w.len()) {
-                rms_norm(chunk, &w, eps);
+                rms_norm(chunk, w, eps);
             }
         }
         Ok(())
@@ -430,8 +449,12 @@ impl<'a> Block<'a> {
                 let mut y = x.clone();
                 self.norms(&mut y, &format!("{prefix}_norm.weight"))?;
                 let d = self.linear(&y, &format!("{prefix}_conv_proj.weight"))?;
-                let base = self.values(&format!("{prefix}_conv_base"))?;
-                let a = conv(&y, &d, &base, 0, c);
+                let base_name = format!("{prefix}_conv_base");
+                let mut owned_base = None;
+                let a = {
+                    let base = self.values_slice(&base_name, &mut owned_base)?;
+                    conv(&y, &d, base, 0, c)
+                };
                 let b = if op == "attn" {
                     let layer_kv = &cache.layers[i];
                     self.attend_with_kv(i, &p, &a, &layer_kv.k, &layer_kv.v, committed_len)?
@@ -443,10 +466,12 @@ impl<'a> Block<'a> {
                     }
                     self.linear(&gate, &format!("{p}.ffn_down.weight"))?
                 };
+                let mut owned_base2 = None;
+                let base = self.values_slice(&base_name, &mut owned_base2)?;
                 for (r, v) in x
                     .iter_mut()
                     .flatten()
-                    .zip(conv(&b, &d, &base, 1, c).into_iter().flatten())
+                    .zip(conv(&b, &d, base, 1, c).into_iter().flatten())
                 {
                     *r += v;
                 }
@@ -517,19 +542,39 @@ impl<'a> Block<'a> {
         Ok(x)
     }
 
+    #[cfg(test)]
     pub(super) fn select(
         &mut self,
         x: &Rows,
-        mut anchor: usize,
+        anchor: usize,
         project: impl Fn(&[f32]) -> Result<Vec<f32>, EngError>,
     ) -> Result<Vec<Selection>, EngError> {
+        self.select_batch(x, anchor, |rows| rows.iter().map(|r| project(r)).collect())
+    }
+
+    pub(super) fn select_batch(
+        &mut self,
+        x: &[Vec<f32>],
+        mut anchor: usize,
+        project_batch: impl Fn(&[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError>,
+    ) -> Result<Vec<Selection>, EngError> {
+        if x.len() <= 1 {
+            return Ok(Vec::new());
+        }
         let c = self.config;
-        let proj = self.linear(x, "selector_hidden.weight")?;
-        let mut output = Vec::with_capacity(x.len().saturating_sub(1));
-        for i in 1..x.len() {
-            let mut scores: Vec<_> = project(&x[i])?.into_iter().enumerate().collect();
-            scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-            scores.truncate(c.selector_top_k);
+        let draft_rows = &x[1..];
+        let proj = self.linear(&draft_rows.to_vec(), "selector_hidden.weight")?;
+        let batch_logits = project_batch(draft_rows)?;
+        if batch_logits.len() != draft_rows.len() {
+            return Err(bad(format!(
+                "project_batch returned {} rows for {} draft positions",
+                batch_logits.len(),
+                draft_rows.len()
+            )));
+        }
+        let mut output = Vec::with_capacity(draft_rows.len());
+        for (i, logits) in batch_logits.iter().enumerate() {
+            let mut scores = top_k_logits(logits, c.selector_top_k);
             let mut best = (0, f32::NEG_INFINITY);
             let prev = self.code("selector_predecessor.weight", anchor)?;
             for (id, s) in &mut scores {
@@ -550,6 +595,29 @@ impl<'a> Block<'a> {
         }
         Ok(output)
     }
+}
+
+/// Exact O(V) top-`k` selection matching stable descending `total_cmp` (lower index wins ties).
+pub(super) fn top_k_logits(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
+    let k = k.min(logits.len());
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
+    for (id, &val) in logits.iter().enumerate() {
+        if top.len() == k && val.total_cmp(&top[k - 1].1) != std::cmp::Ordering::Greater {
+            continue;
+        }
+        let pos = top
+            .iter()
+            .position(|&(_, existing)| val.total_cmp(&existing) == std::cmp::Ordering::Greater)
+            .unwrap_or(top.len());
+        top.insert(pos, (id, val));
+        if top.len() > k {
+            top.pop();
+        }
+    }
+    top
 }
 
 fn rope(rows: &mut Rows, start: usize, head_dim: usize, theta: f32) {
