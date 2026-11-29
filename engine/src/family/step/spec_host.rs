@@ -4,6 +4,7 @@
 //! [`StepWindowModel`], [`CudaHeadOutput`], [`Dflash2Drafter`], and [`SpeculativeDecode`].
 //! Opt-in via `FIFI_SENSENOVA_DFLASH2_GGUF` (default-off).
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use crate::family::session::Kept;
 use crate::family::speculate::cuda_output::CudaHeadOutput;
 use crate::family::speculate::dflash2::Dflash2Drafter;
 use crate::family::speculate::driver::{Speculator, TargetConditioning};
-use crate::family::speculate::planner::VerifyCostModel;
+use crate::family::speculate::planner::{VerifyCostModel, VerifyStepKind};
 use crate::family::speculate::taps::{FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec};
 use crate::family::step::replay::ReplayTable;
 use crate::family::step::rows::{Norm, StepIo, q8};
@@ -64,6 +65,8 @@ pub(crate) struct VerifySpecState {
     max_rows: usize,
     hidden: usize,
     vocab: usize,
+    graphs_enabled: bool,
+    last_step_kind: Cell<VerifyStepKind>,
     ckpts: Option<DeltaCheckpoints>,
     logits: DeviceBuffer,
     argmax_part: DeviceBuffer,
@@ -90,6 +93,8 @@ impl VerifySpecState {
             max_rows,
             hidden,
             vocab,
+            graphs_enabled: true,
+            last_step_kind: Cell::new(VerifyStepKind::EagerWarm),
             ckpts,
             logits,
             argmax_part,
@@ -100,6 +105,27 @@ impl VerifySpecState {
 
     pub(crate) fn max_rows(&self) -> usize {
         self.max_rows
+    }
+
+    pub(crate) fn graphs_enabled(&self) -> bool {
+        self.graphs_enabled
+    }
+
+    pub(crate) fn set_graphs_enabled(&mut self, enabled: bool) {
+        if self.graphs_enabled != enabled {
+            self.graphs_enabled = enabled;
+            if !enabled {
+                self.replay.clear();
+            }
+        }
+    }
+
+    pub(crate) fn last_step_kind(&self) -> VerifyStepKind {
+        self.last_step_kind.get()
+    }
+
+    pub(crate) fn set_last_step_kind(&self, kind: VerifyStepKind) {
+        self.last_step_kind.set(kind);
     }
 
     pub(crate) fn checkpoints(&self) -> Option<&DeltaCheckpoints> {
@@ -314,6 +340,15 @@ pub(crate) trait StepModelHost: crate::family::step::recipe::Model {
     fn host_verify_spec(&self) -> Option<&VerifySpecState>;
     fn host_verify_spec_mut(&mut self) -> Option<&mut VerifySpecState>;
     fn host_set_verify_active(&self, active: bool);
+    fn host_last_step_kind(&self) -> VerifyStepKind {
+        self.host_verify_spec()
+            .map_or(VerifyStepKind::EagerWarm, VerifySpecState::last_step_kind)
+    }
+    fn host_set_verify_graphs_enabled(&mut self, enabled: bool) {
+        if let Some(spec) = self.host_verify_spec_mut() {
+            spec.set_graphs_enabled(enabled);
+        }
+    }
 }
 
 fn check_embed_rows(embed_rows: &[f32], h: usize) -> Result<usize, EngError> {
@@ -381,15 +416,14 @@ fn run_verify_spec_host<M: StepModelHost>(
         return Ok(None);
     }
     spec.ensure_taps(&ctx, &taps.spec().visits)?;
+    let graphs_enabled = spec.graphs_enabled();
     let mut replay = spec.take_replay();
-    #[cfg(test)]
-    let had_graph = replay.policy().contains(&(m, greedy_vocab));
     model.host_set_verify_active(true);
-    let run_res = (|| -> Result<usize, EngError> {
+    let run_res = (|| -> Result<(usize, VerifyStepKind), EngError> {
         let model_ref: &M = &*model;
         let stream = model_ref.host_stream();
         model_ref.host_feed(embed_rows, m, pos)?;
-        replay.run((m, greedy_vocab), &ctx, stream, || {
+        let body = || -> Result<usize, EngError> {
             crate::family::step::walk::visits(
                 &mut crate::family::step::recipe::Walk(model_ref),
                 m,
@@ -423,24 +457,32 @@ fn run_verify_spec_host<M: StepModelHost>(
                     greedy_vocab,
                 )?;
             Ok(cur)
-        })
+        };
+        if graphs_enabled {
+            replay.run_with_kind((m, greedy_vocab), &ctx, stream, body)
+        } else {
+            Ok((body()?, VerifyStepKind::EagerWarm))
+        }
     })();
     model.host_set_verify_active(false);
+    let spec_mut = model.host_verify_spec_mut().expect("verify_spec present");
+    spec_mut.put_replay(replay);
+    let (cur, kind) = run_res?;
+    spec_mut.set_last_step_kind(kind);
     #[cfg(test)]
-    if run_res.is_ok() {
+    {
         use std::sync::atomic::Ordering;
-        let has_graph = replay.policy().contains(&(m, greedy_vocab));
-        if had_graph && has_graph {
-            VERIFY_GRAPH_REPLAYS.fetch_add(1, Ordering::Relaxed);
-        } else if !had_graph && has_graph {
-            VERIFY_GRAPH_CAPTURES.fetch_add(1, Ordering::Relaxed);
+        match kind {
+            VerifyStepKind::Capture => {
+                VERIFY_GRAPH_CAPTURES.fetch_add(1, Ordering::Relaxed);
+            }
+            VerifyStepKind::Replay => {
+                VERIFY_GRAPH_REPLAYS.fetch_add(1, Ordering::Relaxed);
+            }
+            VerifyStepKind::EagerWarm => {}
         }
     }
-    model
-        .host_verify_spec_mut()
-        .expect("verify_spec present")
-        .put_replay(replay);
-    model.core().cur.set(run_res?);
+    model.core().cur.set(cur);
     Ok(Some(m))
 }
 
@@ -624,6 +666,8 @@ pub(crate) struct Dflash2ServeOptions {
     pub(crate) max_drafts: Option<usize>,
     pub(crate) adaptive: bool,
     pub(crate) tap_mode: Dflash2TapMode,
+    /// Enables multi-layout CUDA Graph capture/replay for verify windows (`FIFI_VERIFY_GRAPH!=0`).
+    pub(crate) verify_graphs: bool,
 }
 
 impl Dflash2ServeOptions {
@@ -667,11 +711,18 @@ impl Dflash2ServeOptions {
             },
             Err(_) => Dflash2TapMode::Pre,
         };
+        let verify_graphs = std::env::var("FIFI_VERIFY_GRAPH").ok().is_none_or(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
+        });
         Ok(Some(Self {
             drafter_path: PathBuf::from(raw_path),
             max_drafts,
             adaptive,
             tap_mode,
+            verify_graphs,
         }))
     }
 }
@@ -760,6 +811,14 @@ pub(crate) trait TappedStep {
 
     /// Whether on-device per-row recurrent checkpoints are active for verify rollback.
     fn has_verify_checkpoints(&self) -> bool;
+
+    /// Execution mode of the most recent decode or verify step.
+    fn last_verify_step_kind(&self) -> VerifyStepKind {
+        VerifyStepKind::Replay
+    }
+
+    /// Enables or disables CUDA Graph capture/replay for verify windows (default enabled).
+    fn set_verify_graphs_enabled(&mut self, _enabled: bool) {}
 
     /// Restores the on-device recurrent checkpoint after `kept_rows` (`1 <= kept_rows < m`).
     fn restore_verify_checkpoint(&mut self, kept_rows: usize) -> Result<(), EngError>;
@@ -896,6 +955,10 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
         self.step.has_verify_checkpoints()
     }
 
+    fn last_verify_step_kind(&self) -> VerifyStepKind {
+        self.step.last_verify_step_kind()
+    }
+
     fn draft_conditioning(&self) -> Option<TargetConditioning<'_>> {
         Some(self.taps.as_conditioning(&self.output))
     }
@@ -935,7 +998,7 @@ pub(crate) type TappedDflash2Executor<S> =
 /// returns a ready [`TappedDflash2Executor`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_dflash2_executor<S: TappedStep>(
-    step: S,
+    mut step: S,
     ctx: Rc<CudaContext>,
     head: &'static NativeWeight,
     file: &Arc<GgufWeights>,
@@ -947,6 +1010,7 @@ pub(crate) fn open_dflash2_executor<S: TappedStep>(
     context_limit: usize,
     options: &Dflash2ServeOptions,
 ) -> Result<(TappedDflash2Executor<S>, usize), EngError> {
+    step.set_verify_graphs_enabled(options.verify_graphs);
     let mut drafter = Dflash2Drafter::open(&options.drafter_path)?;
     drafter.enable_cuda(&ctx, |_| crate::family::mem::DEVICE.runtime_overhead_floor)?;
     let cfg = drafter.config().clone();

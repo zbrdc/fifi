@@ -10,7 +10,7 @@ use std::time::Instant;
 use super::{
     accept::{Accepted, accept_run},
     exact_sample::{DraftProb, probs_from_logits, verify_speculative_chain},
-    planner::{LaneOffer, RowPlan, VerifyCostModel},
+    planner::{LaneOffer, RowPlan, VerifyCostModel, VerifyStepKind},
     repeat::RepeatIndex,
     rollback::{RecurrentRollbackRing, ReplayPlan, SwaRingSpec},
     stats::{SpecStats, StandDown},
@@ -141,6 +141,12 @@ pub(crate) trait WindowModel: TokenStepper {
         Ok(())
     }
 
+    /// Execution mode of the most recent decode or verify step, separating eager warmup and
+    /// first-time graph capture from steady-state replay. Defaults to [`VerifyStepKind::Replay`].
+    fn last_verify_step_kind(&self) -> VerifyStepKind {
+        VerifyStepKind::Replay
+    }
+
     /// Keeps the rows and the state that `commit` names and drops the rest.
     fn commit_window(&mut self, commit: &Commit) -> Result<()>;
 }
@@ -187,7 +193,7 @@ impl Drafter for RepeatDrafter {
     }
 }
 
-/// Accumulated wall-clock phase timings for speculative decoding telemetry.
+/// Accumulated wall-clock phase timings and exploration telemetry for speculative decoding.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct SpecTiming {
     pub(crate) draft_ms: f64,
@@ -196,6 +202,16 @@ pub(crate) struct SpecTiming {
     pub(crate) verify_calls: u64,
     pub(crate) plain_ms: f64,
     pub(crate) plain_calls: u64,
+    pub(crate) capture_calls: u64,
+    pub(crate) capture_ms: f64,
+    pub(crate) eager_calls: u64,
+    pub(crate) eager_ms: f64,
+    pub(crate) replay_calls: u64,
+    pub(crate) replay_ms: f64,
+    pub(crate) upward_probes: u64,
+    pub(crate) standdown_probes: u64,
+    /// Per-depth invocation counts: index `0` = plain decode, `1..=8` = draft count `k`.
+    pub(crate) depth_counts: [u64; 9],
 }
 
 impl SpecTiming {
@@ -214,16 +230,57 @@ impl SpecTiming {
             self.verify_ms / self.verify_calls as f64
         }
     }
+
+    pub(crate) fn mean_replay_ms(&self) -> f64 {
+        if self.replay_calls == 0 {
+            0.0
+        } else {
+            self.replay_ms / self.replay_calls as f64
+        }
+    }
+
+    pub(crate) fn record_step_kind(&mut self, kind: VerifyStepKind, ms: f64) {
+        match kind {
+            VerifyStepKind::Capture => {
+                self.capture_calls += 1;
+                self.capture_ms += ms;
+            }
+            VerifyStepKind::EagerWarm => {
+                self.eager_calls += 1;
+                self.eager_ms += ms;
+            }
+            VerifyStepKind::Replay => {
+                self.replay_calls += 1;
+                self.replay_ms += ms;
+            }
+        }
+    }
+
+    pub(crate) fn record_depth(&mut self, drafts: usize) {
+        let idx = drafts.min(self.depth_counts.len() - 1);
+        self.depth_counts[idx] += 1;
+    }
 }
 
-/// Stand-down streak interval before probing one draft step to let EMA recover.
-const ADAPTIVE_EXPLORE_INTERVAL: u32 = 16;
+/// Initial and maximum stand-down probe interval (exponential backoff `4 -> 8 -> 16`).
+const ADAPTIVE_EXPLORE_MIN: u32 = 4;
+const ADAPTIVE_EXPLORE_MAX: u32 = 16;
+/// Initial and maximum periodic upward-depth probe interval (`8 -> 16 -> 32`).
+const ADAPTIVE_UPWARD_PROBE_MIN: u32 = 8;
+const ADAPTIVE_UPWARD_PROBE_MAX: u32 = 32;
+/// Minimum observed frontier reach required before periodic upward depth probing.
+const ADAPTIVE_UPWARD_PROBE_FLOOR: f64 = 0.45;
+/// Untried-position staleness threshold (windows) before relaxing tail estimates toward the
+/// observed geometric continuation.
+const ADAPTIVE_STALENESS_WINDOW: u32 = 8;
+/// Initial per-position geometric reach prior for a fresh request.
+const DEFAULT_ACCEPT_PRIOR: f64 = 0.78;
 
 fn default_pos_reach(max_drafts: usize) -> Vec<f64> {
     let mut reach = Vec::with_capacity(max_drafts);
     let mut p = 1.0f64;
     for _ in 0..max_drafts {
-        p *= 0.70;
+        p *= DEFAULT_ACCEPT_PRIOR;
         reach.push(p);
     }
     reach
@@ -240,8 +297,14 @@ pub(crate) struct Speculator<D> {
     cost_model: Option<VerifyCostModel>,
     accept_rate_ema: f64,
     pos_reach_ema: Vec<f64>,
+    pos_staleness: Vec<u32>,
+    request_windows: u64,
     draft_ms_ema: f64,
     standdown_streak: u32,
+    standdown_probe_interval: u32,
+    full_accept_streak: u32,
+    steps_since_upward_probe: u32,
+    upward_probe_interval: u32,
     rollback_ring: Option<RecurrentRollbackRing>,
     swa_spec: Option<SwaRingSpec>,
     exact_rejection: bool,
@@ -256,22 +319,35 @@ impl<D: Drafter> Speculator<D> {
             timing: SpecTiming::default(),
             adaptive_drafts: false,
             cost_model: None,
-            accept_rate_ema: 0.65,
+            accept_rate_ema: DEFAULT_ACCEPT_PRIOR,
             pos_reach_ema: default_pos_reach(max_drafts),
+            pos_staleness: vec![0; max_drafts],
+            request_windows: 0,
             draft_ms_ema: 0.0,
             standdown_streak: 0,
+            standdown_probe_interval: ADAPTIVE_EXPLORE_MIN,
+            full_accept_streak: 0,
+            steps_since_upward_probe: 0,
+            upward_probe_interval: ADAPTIVE_UPWARD_PROBE_MIN,
             rollback_ring: None,
             swa_spec: None,
             exact_rejection: false,
         }
     }
 
-    /// Resets per-request acceptance state between independent prompts while preserving learned
-    /// hardware verification timings (`cost_model` and `draft_ms_ema`).
+    /// Resets per-request acceptance and exploration state between independent prompts while
+    /// preserving learned hardware verification timings (`cost_model` and `draft_ms_ema`).
     pub(crate) fn reset_acceptance(&mut self) {
-        self.accept_rate_ema = 0.65;
+        self.accept_rate_ema = DEFAULT_ACCEPT_PRIOR;
         self.pos_reach_ema = default_pos_reach(self.max_drafts);
+        self.pos_staleness.resize(self.max_drafts, 0);
+        self.pos_staleness.fill(0);
+        self.request_windows = 0;
         self.standdown_streak = 0;
+        self.standdown_probe_interval = ADAPTIVE_EXPLORE_MIN;
+        self.full_accept_streak = 0;
+        self.steps_since_upward_probe = 0;
+        self.upward_probe_interval = ADAPTIVE_UPWARD_PROBE_MIN;
     }
 
     pub(crate) fn timing(&self) -> SpecTiming {
@@ -368,25 +444,59 @@ impl<D: Drafter> Speculator<D> {
         if room == 0 {
             return self.plain(StandDown::NoRoom, session, model, generation, limits);
         }
+        let remaining_tokens = generation
+            .remaining_tokens()
+            .map_or(usize::MAX, |tokens| tokens as usize);
+        let mut is_standdown_probe = false;
+        let mut upward_probed_from: Option<usize> = None;
         let target_room = if let Some(cost_model) = &self.cost_model {
             // Measure real T(1) on the first token if no single-row baseline has been observed yet,
             // preventing a stale prior_base_ms from distorting slope or causing false stand-downs.
             if !cost_model.has_bucket(1) {
                 return self.plain(StandDown::Adaptive, session, model, generation, limits);
             }
-            let explore = self.standdown_streak >= ADAPTIVE_EXPLORE_INTERVAL;
-            let offer = if self.stats.windows >= 2 {
+            let explore = self.standdown_streak >= self.standdown_probe_interval;
+            let offer = if self.request_windows >= 2 {
                 let reach: Vec<f64> = self.pos_reach_ema.iter().copied().take(room).collect();
                 LaneOffer::from_reach(reach, self.draft_ms_ema, explore)
             } else {
                 LaneOffer::from_ema(room, self.accept_rate_ema, self.draft_ms_ema, explore)
             };
-            let choice = cost_model.choose_depth(&offer, room);
+            let choice = cost_model.choose_depth_for_horizon(&offer, room, remaining_tokens);
             if choice.drafts == 0 {
                 self.standdown_streak = self.standdown_streak.saturating_add(1);
                 return self.plain(StandDown::Adaptive, session, model, generation, limits);
             }
-            choice.drafts
+            if explore {
+                is_standdown_probe = true;
+                self.timing.standdown_probes += 1;
+            }
+            let mut chosen = choice.drafts;
+            // Bounded upward exploration: climb one slot when two consecutive windows hit 100%
+            // acceptance, or refresh untried deeper positions periodically when the current
+            // frontier acceptance is healthy (>= 0.45), with exponential backoff on misses so
+            // low-acceptance prose does not repeatedly incur unproductive deep drafts.
+            if !explore && chosen < room {
+                let frontier_reach = self
+                    .pos_reach_ema
+                    .get(chosen - 1)
+                    .copied()
+                    .unwrap_or(self.accept_rate_ema);
+                let fast_climb = self.full_accept_streak >= 2;
+                let periodic_refresh = self.steps_since_upward_probe >= self.upward_probe_interval
+                    && frontier_reach >= ADAPTIVE_UPWARD_PROBE_FLOOR;
+                if fast_climb || periodic_refresh {
+                    upward_probed_from = Some(chosen);
+                    chosen = (chosen + 1).min(room);
+                    self.timing.upward_probes += 1;
+                    self.steps_since_upward_probe = 0;
+                } else {
+                    self.steps_since_upward_probe = self.steps_since_upward_probe.saturating_add(1);
+                }
+            } else if chosen == room {
+                self.steps_since_upward_probe = 0;
+            }
+            chosen
         } else {
             room
         };
@@ -418,7 +528,7 @@ impl<D: Drafter> Speculator<D> {
                 .map(|&s| 1.0 / (1.0 + (-f64::from(s)).exp()))
                 .collect();
             let offer = LaneOffer::from_confidences(&probs, self.draft_ms_ema, false);
-            let choice = cost_model.choose_depth(&offer, target_room);
+            let choice = cost_model.choose_depth_for_horizon(&offer, target_room, remaining_tokens);
             if choice.drafts == 0 {
                 self.standdown_streak = self.standdown_streak.saturating_add(1);
                 return self.plain(StandDown::Adaptive, session, model, generation, limits);
@@ -449,10 +559,15 @@ impl<D: Drafter> Speculator<D> {
             }
             return Err(err);
         }
-        let left = generation
-            .remaining_tokens()
-            .map_or(usize::MAX, |tokens| tokens as usize);
-        let accepted = self.verify_window(&window, base_pos, left, model, generation, limits)?;
+        let step_kind = model.last_verify_step_kind();
+        let accepted = self.verify_window(
+            &window,
+            base_pos,
+            remaining_tokens,
+            model,
+            generation,
+            limits,
+        )?;
         if let Some(ring) = &mut self.rollback_ring {
             let plan = ring.commit(accepted.rows_kept(), window.rows())?;
             model.apply_replay_plan(&plan)?;
@@ -461,31 +576,66 @@ impl<D: Drafter> Speculator<D> {
         let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
         self.timing.verify_ms += verify_ms;
         self.timing.verify_calls += 1;
+        self.timing.record_step_kind(step_kind, verify_ms);
+        let n_drafts = window.drafts().len();
+        self.timing.record_depth(n_drafts);
         if let Some(cost_model) = &mut self.cost_model
             && verify_ms > 0.0
         {
-            cost_model.record_step(window.rows(), verify_ms);
+            cost_model.record_step_kind(window.rows(), verify_ms, step_kind);
         }
-        let n_drafts = window.drafts().len();
         let n_acc = accepted.drafts_accepted();
         let rate = n_acc as f64 / n_drafts.max(1) as f64;
+        self.request_windows = self.request_windows.saturating_add(1);
         self.accept_rate_ema = 0.7 * self.accept_rate_ema + 0.3 * rate;
+        if is_standdown_probe {
+            if n_acc > 0 {
+                self.standdown_probe_interval = ADAPTIVE_EXPLORE_MIN;
+            } else {
+                self.standdown_probe_interval =
+                    (self.standdown_probe_interval.saturating_mul(2)).min(ADAPTIVE_EXPLORE_MAX);
+            }
+        } else if n_acc > 0 {
+            self.standdown_probe_interval = ADAPTIVE_EXPLORE_MIN;
+        }
+        if let Some(base_k) = upward_probed_from {
+            if n_acc > base_k {
+                self.upward_probe_interval = ADAPTIVE_UPWARD_PROBE_MIN;
+            } else {
+                self.upward_probe_interval =
+                    (self.upward_probe_interval.saturating_mul(2)).min(ADAPTIVE_UPWARD_PROBE_MAX);
+            }
+        }
+        if n_drafts > 0 && n_acc == n_drafts {
+            self.full_accept_streak = self.full_accept_streak.saturating_add(1);
+        } else {
+            self.full_accept_streak = 0;
+        }
         if self.pos_reach_ema.len() < n_drafts {
             self.pos_reach_ema.resize(n_drafts, rate);
+        }
+        if self.pos_staleness.len() < self.pos_reach_ema.len() {
+            self.pos_staleness.resize(self.pos_reach_ema.len(), 0);
         }
         for j in 0..n_drafts {
             let survived = if j < n_acc { 1.0 } else { 0.0 };
             self.pos_reach_ema[j] = 0.88 * self.pos_reach_ema[j] + 0.12 * survived;
+            self.pos_staleness[j] = 0;
         }
-        // When every proposed draft is accepted, extrapolate the unobserved tail upward so
-        // adaptive depth selection can expand on high-acceptance workloads (e.g. math/code).
-        if n_acc == n_drafts && n_drafts > 0 && n_drafts < self.pos_reach_ema.len() {
+        // Prevent untried tail positions from becoming permanently stale: extrapolate upward on
+        // full acceptance, and relax positions untried for >= ADAPTIVE_STALENESS_WINDOW windows
+        // gently toward the geometric continuation of the observed frontier.
+        if n_drafts > 0 && n_drafts < self.pos_reach_ema.len() {
             let cond = self.pos_reach_ema[n_drafts - 1]
                 .powf(1.0 / n_drafts as f64)
                 .clamp(0.45, 0.92);
+            let full_accept = n_acc == n_drafts;
             for j in n_drafts..self.pos_reach_ema.len() {
-                let ext = self.pos_reach_ema[j - 1] * cond;
-                self.pos_reach_ema[j] = 0.88 * self.pos_reach_ema[j] + 0.12 * ext;
+                self.pos_staleness[j] = self.pos_staleness[j].saturating_add(1);
+                if full_accept || self.pos_staleness[j] >= ADAPTIVE_STALENESS_WINDOW {
+                    let ext = self.pos_reach_ema[j - 1] * cond;
+                    self.pos_reach_ema[j] = 0.88 * self.pos_reach_ema[j] + 0.12 * ext;
+                }
             }
         }
         // Maintain monotonic non-increasing reach curve across all positions.
@@ -561,12 +711,15 @@ impl<D: Drafter> Speculator<D> {
         let start = Instant::now();
         let batch = session.decode(model, generation, limits)?;
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let step_kind = model.last_verify_step_kind();
         self.timing.plain_ms += elapsed_ms;
         self.timing.plain_calls += 1;
+        self.timing.record_step_kind(step_kind, elapsed_ms);
+        self.timing.record_depth(0);
         if let Some(cost_model) = &mut self.cost_model
             && elapsed_ms > 0.0
         {
-            cost_model.record_step(1, elapsed_ms);
+            cost_model.record_step_kind(1, elapsed_ms, step_kind);
         }
         Ok(batch)
     }
@@ -1158,7 +1311,108 @@ mod tests {
         spec.pos_reach_ema.fill(0.05);
         spec.reset_acceptance();
         assert_eq!(spec.standdown_streak, 0);
-        assert!(spec.pos_reach_ema[0] > 0.6);
+        assert!(spec.pos_reach_ema[0] > 0.7);
         assert!(spec.cost_model().unwrap().has_bucket(1));
+    }
+
+    #[test]
+    fn adaptive_upward_probe_standdown_backoff_and_staleness_refresh() {
+        // 1. Upward probe: seed cost model favoring k=2 over k=3 initially (low stale pos_reach[2]),
+        // with a sharp drafter that gets 100% acceptance so full_accept_streak >= 2 climbs to k=3+.
+        let mut lm = Lm::new(Shape::Sharp);
+        let mut session = DecodeSession::default();
+        session.prefill(&mut lm, &PROMPT, CONTEXT).expect("prefill");
+        let mut gen1 = generation(Sampler::greedy(), 24);
+        let limits = Limits {
+            eos: &[],
+            sampler_vocab: VOCAB,
+            context_limit: CONTEXT,
+        };
+        let mut cm = VerifyCostModel::with_buckets(
+            [(1, 16.0), (2, 20.0), (3, 25.0), (4, 28.0), (5, 32.0)],
+            4.0,
+            0.0,
+        );
+        cm.mark_layout_held(1);
+        cm.mark_layout_held(3);
+        cm.mark_layout_held(4);
+        let mut spec = Speculator::new(ScriptedDraft::new([4; 24]), 4).with_cost_model(cm);
+        // Simulate stale low tail estimate at pos 2 and 3 (e.g. from an earlier hard passage).
+        spec.request_windows = 4;
+        spec.pos_reach_ema = vec![0.90, 0.85, 0.05, 0.05];
+        spec.draft_ms_ema = 5.0;
+
+        let mut emitted = Vec::new();
+        while emitted.len() < 24 {
+            let batch = spec
+                .decode(&mut session, &mut lm, &mut gen1, &limits)
+                .expect("decode");
+            emitted.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            emitted,
+            solo(Shape::Sharp, &[], (Sampler::greedy(), 24)).tokens
+        );
+        assert!(
+            spec.timing().upward_probes > 0,
+            "full acceptance must trigger bounded upward depth probe"
+        );
+        assert!(
+            spec.timing().depth_counts[3] + spec.timing().depth_counts[4] > 0,
+            "upward probe must reach k=3 or k=4, got depth_counts={:?}",
+            spec.timing().depth_counts
+        );
+        assert!(
+            spec.pos_reach_ema[2] > 0.25,
+            "stale tail reach must recover after probing, got {:?}",
+            spec.pos_reach_ema
+        );
+
+        // 2. Stand-down backoff: a drafter that never matches (always wrong token) backs off
+        // 4 -> 8 -> 16 instead of repeatedly probing every 4 tokens.
+        struct AlwaysWrongDraft;
+        impl Drafter for AlwaysWrongDraft {
+            fn propose(&mut self, history: &[u32], room: usize) -> Result<Proposal> {
+                let last = *history.last().unwrap_or(&0);
+                let wrong = (last + 5) % (VOCAB as u32);
+                Ok(Proposal {
+                    tokens: vec![wrong; room],
+                    scores: Vec::new(),
+                })
+            }
+            fn observe(&mut self, _window: &Window, _accepted: &Accepted) -> Result<()> {
+                Ok(())
+            }
+        }
+        let mut lm2 = Lm::new(Shape::Sharp);
+        let mut session2 = DecodeSession::default();
+        session2
+            .prefill(&mut lm2, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen2 = generation(Sampler::greedy(), 40);
+        let cm2 = VerifyCostModel::with_buckets([(1, 16.0), (2, 22.0), (3, 27.0)], 5.0, 0.0);
+        let mut spec2 = Speculator::new(AlwaysWrongDraft, 2).with_cost_model(cm2);
+        spec2.request_windows = 4;
+        spec2.pos_reach_ema = vec![0.05, 0.02];
+        spec2.draft_ms_ema = 6.0;
+        while spec2
+            .decode(&mut session2, &mut lm2, &mut gen2, &limits)
+            .expect("decode")
+            .finish
+            .is_none()
+        {}
+        assert!(
+            spec2.standdown_probe_interval >= ADAPTIVE_EXPLORE_MAX,
+            "unproductive stand-down probes must back off to max interval, got {}",
+            spec2.standdown_probe_interval
+        );
+        assert!(
+            spec2.timing().standdown_probes <= 4,
+            "bounded backoff must cap probe count on 40 unproductive tokens, got {}",
+            spec2.timing().standdown_probes
+        );
     }
 }

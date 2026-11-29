@@ -255,7 +255,11 @@ pub(crate) fn start_with_sessions(
         )?;
         let rows = step.cache_rows();
         if let Some(opts) = &dflash2 {
-            let max_drafts = opts.max_drafts.unwrap_or(7).clamp(1, 7);
+            // Model-specific default cap (k=4) trims ~360 MiB of unused GDN checkpoint VRAM on
+            // SenseNova while explicit `FIFI_SENSENOVA_DFLASH2_MAX_DRAFTS` still allows up to 7.
+            let max_drafts = opts.max_drafts.unwrap_or(4).clamp(1, 7);
+            let mut effective_opts = opts.clone();
+            effective_opts.max_drafts = Some(max_drafts);
             step.enable_verify_spec(max_drafts)?;
             let head = step.head_weight();
             let visits = step.visit_count();
@@ -270,7 +274,7 @@ pub(crate) fn start_with_sessions(
                 eos,
                 sampler_vocab,
                 rows,
-                opts,
+                &effective_opts,
             )?;
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
             eprintln!(

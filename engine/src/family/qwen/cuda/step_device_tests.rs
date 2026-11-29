@@ -3613,10 +3613,16 @@ fn sensenova_dflash2_depth_sweep() {
         .unwrap_or(64);
     let cache_rows = max_prompt + gen_tokens as usize + 32;
 
+    let epoch_ms = || -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    };
+
     // 1. Draft-off baseline via CardStep (with on-device EmbedTable + CUDA Graph replay).
     let mut baseline_tokens: Vec<Vec<u32>> = Vec::new();
     let mut baseline_per_cat = Vec::new();
-    let (baseline_tok_s, baseline_replayed, baseline_vram_mib) = {
+    let (baseline_tok_s, baseline_replayed, baseline_vram_mib, baseline_t0_ms, baseline_t1_ms) = {
         let step = LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
             .expect("open baseline step");
         let card = CardStep::new(step, &gguf, &model).expect("card step");
@@ -3635,6 +3641,7 @@ fn sensenova_dflash2_depth_sweep() {
             while exec.decode(&mut st, &mut gstate).unwrap().finish.is_none() {}
         }
 
+        let cfg_t0 = epoch_ms();
         let mut total_gen = 0usize;
         let mut total_decode_sec = 0.0f64;
         for (cat, ids) in &encoded_prompts {
@@ -3664,6 +3671,7 @@ fn sensenova_dflash2_depth_sweep() {
             }));
             baseline_tokens.push(out);
         }
+        let cfg_t1 = epoch_ms();
         let info = ctx.memory_info().expect("memory_info");
         let used_mib = (info.total - info.free) as f64 / (1024.0 * 1024.0);
         let replayed = exec.step().token_step_replayed();
@@ -3672,25 +3680,36 @@ fn sensenova_dflash2_depth_sweep() {
             "draft-off CardStep baseline did not replay CUDA graph"
         );
         let tok_s = total_gen as f64 / total_decode_sec.max(1e-9);
-        (tok_s, replayed, used_mib)
+        (tok_s, replayed, used_mib, cfg_t0, cfg_t1)
     };
     eprintln!(
         "baseline (draft-off, CUDA graph): {:.2} tok/s | vram={:.1} MiB | replayed={}",
         baseline_tok_s, baseline_vram_mib, baseline_replayed
     );
 
-    // 2. Sweep fixed k = 1, 2, 3, 4, 5, 7 and adaptive VerifyCostModel (max k = 7).
-    let configs: [(&str, usize, bool); 7] = [
-        ("k=1", 1, false),
-        ("k=2", 2, false),
-        ("k=3", 3, false),
-        ("k=4", 4, false),
-        ("k=5", 5, false),
-        ("k=7", 7, false),
-        ("adaptive", 7, true),
-    ];
+    // 2. Either matched 4-way A/B (`FIFI_SWEEP_MODE=ab`) or full fixed-k + adaptive sweep.
+    let ab_mode = std::env::var("FIFI_SWEEP_MODE")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("ab"));
+    let configs: Vec<(&str, usize, bool, bool)> = if ab_mode {
+        vec![
+            ("k=3-eager", 3, false, false),
+            ("k=3-graphed", 3, false, true),
+            ("adaptive", 4, true, true),
+        ]
+    } else {
+        vec![
+            ("k=1", 1, false, true),
+            ("k=2", 2, false, true),
+            ("k=3", 3, false, true),
+            ("k=4", 4, false, true),
+            ("k=5", 5, false, true),
+            ("k=7", 7, false, true),
+            ("adaptive", 4, true, true),
+        ]
+    };
     let mut results = Vec::new();
-    for (label, k, adaptive) in configs {
+    for (label, k, adaptive, verify_graphs) in configs {
         let mut step = LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
             .expect("open spec step");
         step.enable_verify_spec(k).expect("enable_verify_spec");
@@ -3701,6 +3720,7 @@ fn sensenova_dflash2_depth_sweep() {
             max_drafts: Some(k),
             adaptive,
             tap_mode,
+            verify_graphs,
         };
         let (mut exec, active_k) = open_dflash2_executor(
             step,
@@ -3730,6 +3750,7 @@ fn sensenova_dflash2_depth_sweep() {
         exec.speculator_mut().stats = Default::default();
         exec.speculator_mut().timing = Default::default();
 
+        let cfg_t0 = epoch_ms();
         let mut total_gen = 0usize;
         let mut total_decode_sec = 0.0f64;
         let mut per_cat = Vec::new();
@@ -3764,6 +3785,10 @@ fn sensenova_dflash2_depth_sweep() {
             let d_accepted = post_stats.accepted - pre_stats.accepted;
             let d_draft_calls = post_timing.draft_calls - pre_timing.draft_calls;
             let d_verify_calls = post_timing.verify_calls - pre_timing.verify_calls;
+            let d_plain_calls = post_timing.plain_calls - pre_timing.plain_calls;
+            let d_depth_counts: Vec<u64> = (0..=k)
+                .map(|d| post_timing.depth_counts[d] - pre_timing.depth_counts[d])
+                .collect();
             let cat_tok_s = out.len() as f64 / sec.max(1e-9);
             per_cat.push(serde_json::json!({
                 "category": cat,
@@ -3771,13 +3796,16 @@ fn sensenova_dflash2_depth_sweep() {
                 "decode_sec": sec,
                 "tok_s": cat_tok_s,
                 "windows": d_windows,
+                "plain_calls": d_plain_calls,
                 "tok_per_step": if d_windows > 0 { (d_windows + d_accepted) as f64 / d_windows as f64 } else { 1.0 },
                 "mean_draft_ms": if d_draft_calls > 0 { (post_timing.draft_ms - pre_timing.draft_ms) / d_draft_calls as f64 } else { 0.0 },
                 "mean_verify_ms": if d_verify_calls > 0 { (post_timing.verify_ms - pre_timing.verify_ms) / d_verify_calls as f64 } else { 0.0 },
+                "depth_counts": d_depth_counts,
             }));
             total_gen += out.len();
             total_decode_sec += sec;
         }
+        let cfg_t1 = epoch_ms();
         let stats = &exec.speculator().stats;
         let timing = exec.speculator().timing();
         let info = ctx.memory_info().expect("memory_info");
@@ -3792,26 +3820,42 @@ fn sensenova_dflash2_depth_sweep() {
         let pos_rates = stats.position_acceptance_rates();
         let (verify_captures, verify_replays) =
             crate::family::step::spec_host::take_verify_graph_counts();
+        let total_steps = timing.capture_calls + timing.eager_calls + timing.replay_calls;
+        let replay_rate = if total_steps > 0 {
+            timing.replay_calls as f64 / total_steps as f64
+        } else {
+            0.0
+        };
+        let depth_counts: Vec<u64> = (0..=k).map(|d| timing.depth_counts[d]).collect();
         eprintln!(
-            "{label:8}: {tok_s:6.2} tok/s ({speedup:.3}x) | tok/step={tok_per_step:.3} | draft={:.2}ms verify={:.2}ms plain={:.2}ms ({} plain) | graphs={verify_captures}c/{verify_replays}r | vram={used_mib:.1} MiB | {}",
+            "{label:11}: {tok_s:6.2} tok/s ({speedup:.3}x) | tok/step={tok_per_step:.3} | draft={:.2}ms verify={:.2}ms replay={:.2}ms cap={}({:.1}ms) plain={} | graphs={verify_captures}c/{verify_replays}r ({:.1}%) | depths={depth_counts:?} probes={}u/{}s | vram={used_mib:.1} MiB | {}",
             timing.mean_draft_ms(),
             timing.mean_verify_ms(),
-            if timing.plain_calls > 0 {
-                timing.plain_ms / timing.plain_calls as f64
-            } else {
-                0.0
-            },
+            timing.mean_replay_ms(),
+            timing.capture_calls,
+            timing.capture_ms,
             timing.plain_calls,
+            replay_rate * 100.0,
+            timing.upward_probes,
+            timing.standdown_probes,
             stats.position_summary(),
         );
-        assert!(
-            verify_replays > 0,
-            "expected CUDA verify graph replays for {label}, got captures={verify_captures} replays={verify_replays}"
-        );
+        if verify_graphs {
+            assert!(
+                verify_replays > 0,
+                "expected CUDA verify graph replays for {label}, got captures={verify_captures} replays={verify_replays}"
+            );
+        } else {
+            assert_eq!(
+                verify_replays, 0,
+                "expected eager-only execution for {label}, got replays={verify_replays}"
+            );
+        }
         results.push(serde_json::json!({
             "label": label,
             "max_drafts": k,
             "adaptive": adaptive,
+            "verify_graphs": verify_graphs,
             "tok_s": tok_s,
             "speedup_vs_draft_off": speedup,
             "tokens_per_step": tok_per_step,
@@ -3821,9 +3865,22 @@ fn sensenova_dflash2_depth_sweep() {
             "plain_calls": timing.plain_calls,
             "mean_draft_ms": timing.mean_draft_ms(),
             "mean_verify_ms": timing.mean_verify_ms(),
+            "mean_replay_ms": timing.mean_replay_ms(),
             "mean_plain_ms": if timing.plain_calls > 0 { timing.plain_ms / timing.plain_calls as f64 } else { 0.0 },
+            "capture_calls": timing.capture_calls,
+            "capture_ms": timing.capture_ms,
+            "eager_calls": timing.eager_calls,
+            "eager_ms": timing.eager_ms,
+            "replay_calls": timing.replay_calls,
+            "replay_ms": timing.replay_ms,
+            "replay_rate": replay_rate,
+            "upward_probes": timing.upward_probes,
+            "standdown_probes": timing.standdown_probes,
+            "depth_counts": depth_counts,
             "verify_graph_captures": verify_captures,
             "verify_graph_replays": verify_replays,
+            "t_start_ms": cfg_t0,
+            "t_end_ms": cfg_t1,
             "peak_vram_mib": used_mib,
             "pos_acceptance": pos_rates,
             "exact_parity": true,
@@ -3834,10 +3891,13 @@ fn sensenova_dflash2_depth_sweep() {
     let report = serde_json::json!({
         "gen_tokens_per_prompt": gen_tokens,
         "tap_mode": format!("{tap_mode:?}"),
+        "ab_mode": ab_mode,
         "baseline": {
             "tok_s": baseline_tok_s,
             "peak_vram_mib": baseline_vram_mib,
             "cuda_graph_replayed": baseline_replayed,
+            "t_start_ms": baseline_t0_ms,
+            "t_end_ms": baseline_t1_ms,
             "per_category": baseline_per_cat,
         },
         "configs": results,

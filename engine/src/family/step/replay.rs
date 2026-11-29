@@ -28,6 +28,8 @@ use std::hash::Hash;
 use crate::EngError;
 use crate::family::expert_bank::doorbell::HostSyncGuard;
 #[cfg(feature = "native-cuda")]
+use crate::family::speculate::planner::VerifyStepKind;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceStream, GraphExec, is_capture_refusal};
 
 /// Executes `body` inside a [`HostSyncGuard`] no-sync scope so any accidental blocking host
@@ -388,21 +390,35 @@ impl<K: Eq + Hash + Copy, T: Copy> ReplayTable<K, T> {
         key: K,
         ctx: &CudaContext,
         stream: &DeviceStream,
-        mut body: impl FnMut() -> Result<T, EngError>,
+        body: impl FnMut() -> Result<T, EngError>,
     ) -> Result<T, EngError> {
+        self.run_with_kind(key, ctx, stream, body).map(|(v, _)| v)
+    }
+
+    /// Runs `body` under layout `key` and reports whether the step ran eagerly (`EagerWarm`),
+    /// captured a new CUDA Graph (`Capture`), or replayed an existing graph (`Replay`).
+    pub(crate) fn run_with_kind(
+        &mut self,
+        key: K,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        mut body: impl FnMut() -> Result<T, EngError>,
+    ) -> Result<(T, VerifyStepKind), EngError> {
         match self.slots.get(&key) {
             None => {
                 let left = body()?;
                 self.slots.insert(key, TableSlot::Warm);
-                Ok(left)
+                Ok((left, VerifyStepKind::EagerWarm))
             }
             Some(TableSlot::Recorded { graph, left }) => {
                 let left = *left;
                 graph.launch(stream)?;
                 let _ = self.policy.touch(&key);
-                Ok(left)
+                Ok((left, VerifyStepKind::Replay))
             }
-            Some(TableSlot::OverBudget | TableSlot::Refused) => body(),
+            Some(TableSlot::OverBudget | TableSlot::Refused) => {
+                Ok((body()?, VerifyStepKind::EagerWarm))
+            }
             Some(TableSlot::Warm) => {
                 let plan = CapturePlan {
                     pins: &[],
@@ -421,18 +437,18 @@ impl<K: Eq + Hash + Copy, T: Copy> ReplayTable<K, T> {
                                     return Err(err);
                                 }
                                 self.slots.insert(key, TableSlot::Recorded { graph, left });
-                                Ok(left)
+                                Ok((left, VerifyStepKind::Capture))
                             }
                             AdmitDecision::RunEager { .. } => {
                                 drop(graph);
                                 self.slots.insert(key, TableSlot::OverBudget);
-                                body()
+                                Ok((body()?, VerifyStepKind::EagerWarm))
                             }
                         }
                     }
                     Err(refusal) if is_capture_refusal(&refusal) => {
                         self.slots.insert(key, TableSlot::Refused);
-                        body()
+                        Ok((body()?, VerifyStepKind::EagerWarm))
                     }
                     Err(failure) => Err(failure),
                 }

@@ -275,23 +275,45 @@ pub(crate) struct RowPlan {
     pub(crate) used_held_layout: bool,
 }
 
+/// Execution mode of a target verification step, separating one-time CUDA Graph capture and eager
+/// warmup from steady-state CUDA Graph replay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum VerifyStepKind {
+    /// Non-graphed eager execution (first warm step before capture, or eager fallback).
+    EagerWarm,
+    /// First-time CUDA Graph capture + launch for a newly seen layout.
+    Capture,
+    /// Steady-state CUDA Graph replay (or non-CUDA steady-state backend step).
+    #[default]
+    Replay,
+}
+
 /// Measured verification step cost curve with online median estimators and graph-capture penalty.
 #[derive(Clone, Debug)]
 pub(crate) struct VerifyCostModel {
-    /// Measured forward step times keyed by total row count.
+    /// Steady-state (replayed) measured forward step times keyed by total row count.
     buckets: BTreeMap<usize, RollingMedian>,
+    /// Eager warmup / fallback forward step times used only for row counts without replay data.
+    eager_buckets: BTreeMap<usize, RollingMedian>,
     /// Prior single-row forward latency in milliseconds when row bucket 1 has not been observed.
     prior_base_ms: f64,
     /// Prior marginal forward slope in milliseconds per extra row.
     prior_slope_ms_per_row: f64,
-    /// Online rolling median of observed marginal forward slopes `(t(r) - t(1)) / (r - 1)`.
+    /// Online rolling median of observed steady-state marginal forward slopes `(t(r) - t(1)) / (r - 1)`.
     slope_window: RollingMedian,
+    /// Online rolling median of eager marginal forward slopes used before replay data exists.
+    eager_slope_window: RollingMedian,
     /// Prior sampler overhead in milliseconds per verification step.
     prior_sampler_ms: f64,
     /// Online rolling median of observed sampler overhead.
     sampler_window: RollingMedian,
-    /// One-shot or amortized penalty in milliseconds for launching an unheld graph layout.
+    /// Configured one-shot or amortized penalty in milliseconds for launching an unheld graph layout.
     capture_ms: f64,
+    /// Online rolling median of measured incremental capture overhead (`capture_ms - steady_ms`).
+    capture_overhead_window: RollingMedian,
+    /// Total observed graph capture events and cumulative capture wall time in milliseconds.
+    capture_count: u64,
+    capture_total_ms: f64,
     /// Total row counts that already have a captured graph layout.
     held_layouts: BTreeSet<usize>,
     /// Running prediction calibration error against measured step latencies.
@@ -306,12 +328,17 @@ impl VerifyCostModel {
         let sampler = sanitize_nonneg(sampler_overhead_ms);
         Self {
             buckets: BTreeMap::new(),
+            eager_buckets: BTreeMap::new(),
             prior_base_ms: base,
             prior_slope_ms_per_row: slope,
             slope_window: RollingMedian::new(MEDIAN_WINDOW),
+            eager_slope_window: RollingMedian::new(MEDIAN_WINDOW),
             prior_sampler_ms: sampler,
             sampler_window: RollingMedian::new(MEDIAN_WINDOW),
             capture_ms: 0.0,
+            capture_overhead_window: RollingMedian::new(MEDIAN_WINDOW),
+            capture_count: 0,
+            capture_total_ms: 0.0,
             held_layouts: BTreeSet::new(),
             calibration: CalibrationError::default(),
         }
@@ -366,9 +393,34 @@ impl VerifyCostModel {
         }
     }
 
-    /// True when `rows` has at least one measured forward step observation.
+    /// True when `rows` has at least one measured forward step observation (replay or eager fallback).
     pub(crate) fn has_bucket(&self, rows: usize) -> bool {
+        self.buckets.contains_key(&rows) || self.eager_buckets.contains_key(&rows)
+    }
+
+    /// True when `rows` has at least one steady-state replayed forward observation.
+    pub(crate) fn has_replay_bucket(&self, rows: usize) -> bool {
         self.buckets.contains_key(&rows)
+    }
+
+    /// Number of observed CUDA Graph capture events.
+    pub(crate) fn capture_count(&self) -> u64 {
+        self.capture_count
+    }
+
+    /// Cumulative wall-clock time spent in CUDA Graph capture steps in milliseconds.
+    pub(crate) fn capture_total_ms(&self) -> f64 {
+        self.capture_total_ms
+    }
+
+    /// Effective one-shot capture overhead in milliseconds: explicit configured penalty if set,
+    /// otherwise the online median of observed incremental capture overhead.
+    pub(crate) fn effective_capture_overhead_ms(&self) -> f64 {
+        if self.capture_ms > 0.0 {
+            self.capture_ms
+        } else {
+            self.capture_overhead_window.median().unwrap_or(0.0)
+        }
     }
 
     /// True when `rows` is in the tracked held-layout set.
@@ -381,7 +433,60 @@ impl VerifyCostModel {
         self.held_layouts.iter().copied().collect()
     }
 
-    /// Records one measured forward step time for `rows` total rows.
+    /// Records one measured forward step time classified by execution mode:
+    ///
+    /// - [`VerifyStepKind::Replay`] updates steady-state replay buckets and marks `rows` held,
+    ///   superseding any earlier eager warmup fallback for `rows`.
+    /// - [`VerifyStepKind::Capture`] records capture overhead separately and marks `rows` held
+    ///   without contaminating steady-state replay buckets or the slope estimator.
+    /// - [`VerifyStepKind::EagerWarm`] updates an isolated eager fallback bucket only when `rows`
+    ///   has no steady-state replay observations yet.
+    pub(crate) fn record_step_kind(&mut self, rows: usize, forward_ms: f64, kind: VerifyStepKind) {
+        if rows == 0 || !forward_ms.is_finite() || forward_ms <= 0.0 {
+            return;
+        }
+        match kind {
+            VerifyStepKind::Replay => {
+                self.held_layouts.insert(rows);
+                self.eager_buckets.remove(&rows);
+                self.record_step(rows, forward_ms);
+            }
+            VerifyStepKind::Capture => {
+                self.held_layouts.insert(rows);
+                self.capture_count = self.capture_count.saturating_add(1);
+                self.capture_total_ms += forward_ms;
+                let steady_est = self.forward_ms(rows);
+                let overhead = (forward_ms - steady_est).max(0.0);
+                self.capture_overhead_window.push(overhead);
+            }
+            VerifyStepKind::EagerWarm => {
+                if self.buckets.contains_key(&rows) {
+                    return;
+                }
+                let admitted = self
+                    .eager_buckets
+                    .entry(rows)
+                    .or_insert_with(|| RollingMedian::new(MEDIAN_WINDOW))
+                    .push_filtered(forward_ms);
+                if !admitted {
+                    return;
+                }
+                if rows > 1 {
+                    let base = self.base_forward_ms();
+                    let slope = ((forward_ms - base) / (rows - 1) as f64).max(0.0);
+                    self.eager_slope_window.push(slope);
+                } else if let Some((&other_rows, other_window)) =
+                    self.eager_buckets.range(2..).next()
+                    && let Some(other_ms) = other_window.median()
+                {
+                    let slope = ((other_ms - forward_ms) / (other_rows - 1) as f64).max(0.0);
+                    self.eager_slope_window.push(slope);
+                }
+            }
+        }
+    }
+
+    /// Records one measured steady-state forward step time for `rows` total rows.
     ///
     /// Updates the calibration error tracker against the pre-update prediction, then updates the
     /// per-bucket rolling median and the online median forward-slope estimator.
@@ -424,6 +529,7 @@ impl VerifyCostModel {
     pub(crate) fn slope_ms_per_row(&self) -> f64 {
         self.slope_window
             .median()
+            .or_else(|| self.eager_slope_window.median())
             .unwrap_or(self.prior_slope_ms_per_row)
     }
 
@@ -443,7 +549,57 @@ impl VerifyCostModel {
         self.buckets
             .get(&1)
             .and_then(RollingMedian::median)
+            .or_else(|| self.eager_buckets.get(&1).and_then(RollingMedian::median))
             .unwrap_or(self.prior_base_ms)
+    }
+
+    fn bucket_median(&self, rows: usize) -> Option<f64> {
+        self.buckets
+            .get(&rows)
+            .and_then(RollingMedian::median)
+            .or_else(|| {
+                self.eager_buckets
+                    .get(&rows)
+                    .and_then(RollingMedian::median)
+            })
+    }
+
+    fn nearest_lower(&self, rows: usize) -> Option<(usize, f64)> {
+        let replay = self
+            .buckets
+            .range(..rows)
+            .next_back()
+            .and_then(|(&r, w)| w.median().map(|m| (r, m)));
+        let eager = self
+            .eager_buckets
+            .range(..rows)
+            .next_back()
+            .and_then(|(&r, w)| w.median().map(|m| (r, m)));
+        match (replay, eager) {
+            (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn nearest_upper(&self, rows: usize) -> Option<(usize, f64)> {
+        let replay = self
+            .buckets
+            .range((rows + 1)..)
+            .next()
+            .and_then(|(&r, w)| w.median().map(|m| (r, m)));
+        let eager = self
+            .eager_buckets
+            .range((rows + 1)..)
+            .next()
+            .and_then(|(&r, w)| w.median().map(|m| (r, m)));
+        match (replay, eager) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Predicted forward latency `T_fwd(rows)` in milliseconds (excluding sampler and capture).
@@ -451,19 +607,11 @@ impl VerifyCostModel {
         if rows == 0 {
             return 0.0;
         }
-        if let Some(exact) = self.buckets.get(&rows).and_then(RollingMedian::median) {
+        if let Some(exact) = self.bucket_median(rows) {
             return exact.max(MIN_STEP_MS);
         }
-        let lower = self
-            .buckets
-            .range(..rows)
-            .next_back()
-            .and_then(|(&r, w)| w.median().map(|m| (r, m)));
-        let upper = self
-            .buckets
-            .range((rows + 1)..)
-            .next()
-            .and_then(|(&r, w)| w.median().map(|m| (r, m)));
+        let lower = self.nearest_lower(rows);
+        let upper = self.nearest_upper(rows);
         let slope = self.slope_ms_per_row();
         let ms = match (lower, upper) {
             (Some((r0, t0)), Some((r1, t1))) => {
@@ -472,7 +620,7 @@ impl VerifyCostModel {
             }
             (Some((r0, t0)), None) => t0 + slope * (rows - r0) as f64,
             (None, Some((r1, t1))) => {
-                let base = self.prior_base_ms;
+                let base = self.base_forward_ms();
                 if rows == 1 {
                     base
                 } else if r1 > 1 {
@@ -499,19 +647,41 @@ impl VerifyCostModel {
     }
 
     /// Chooses single-lane adaptive draft depth `k in 0..=offer.avail().min(max_drafts)`
-    /// maximizing `E[accepted_tokens + 1] / (T(1 + k) + draft_cost(k))`.
+    /// maximizing steady-state `E[accepted_tokens + 1] / (T(1 + k) + draft_cost(k))`.
     ///
     /// Automatically returns `k = 0` (plain 1-row step) when low acceptance makes drafting slower
     /// than solo decode. When `offer.explore` is set and `avail.min(max_drafts) >= 1`, probes
     /// with at least `k = 1`.
     pub(crate) fn choose_depth(&self, offer: &LaneOffer, max_drafts: usize) -> DepthChoice {
+        self.choose_depth_for_horizon(offer, max_drafts, usize::MAX)
+    }
+
+    /// Like [`Self::choose_depth`], additionally amortizing one-time graph capture overhead over
+    /// `remaining_tokens` for unheld row layouts when evaluating short requests.
+    pub(crate) fn choose_depth_for_horizon(
+        &self,
+        offer: &LaneOffer,
+        max_drafts: usize,
+        remaining_tokens: usize,
+    ) -> DepthChoice {
         let cap = offer.avail().min(max_drafts);
         let min_k = usize::from(offer.explore && cap >= 1);
+        let capture_overhead = self.effective_capture_overhead_ms();
         let mut best: Option<DepthChoice> = None;
         for k in min_k..=cap {
             let rows = 1 + k;
             let expected_tokens = offer.expected_tokens(k);
-            let predicted_ms = self.step_cost_ms(rows, true) + offer.draft_cost(k);
+            let amortized_capture = if remaining_tokens < usize::MAX
+                && capture_overhead > 0.0
+                && !self.is_layout_held(rows)
+            {
+                let est_steps = (remaining_tokens as f64 / expected_tokens.max(1.0)).max(1.0);
+                capture_overhead / est_steps
+            } else {
+                0.0
+            };
+            let predicted_ms =
+                self.step_cost_ms(rows, true) + offer.draft_cost(k) + amortized_capture;
             let tokens_per_ms = expected_tokens / predicted_ms;
             let candidate = DepthChoice {
                 drafts: k,
@@ -1095,6 +1265,50 @@ mod tests {
             model.slope_ms_per_row() <= stable_slope + 1.0,
             "new shape capture spikes must not blow up slope: before={stable_slope}, after={}",
             model.slope_ms_per_row()
+        );
+    }
+
+    #[test]
+    fn step_kind_separates_eager_capture_and_replay_and_amortizes_short_horizon() {
+        let mut model = VerifyCostModel::new(10.0, 2.0, 0.0);
+        // 1. Eager warmup seeds fallback buckets without creating replay buckets.
+        model.record_step_kind(1, 16.5, VerifyStepKind::EagerWarm);
+        model.record_step_kind(4, 31.0, VerifyStepKind::EagerWarm);
+        assert!(model.has_bucket(1));
+        assert!(!model.has_replay_bucket(1));
+        assert!((model.forward_ms(4) - 31.0).abs() < 1e-9);
+
+        // 2. Capture records capture overhead separately, marks layout held, and never
+        // contaminates steady-state replay or eager buckets.
+        model.record_step_kind(4, 71.0, VerifyStepKind::Capture);
+        assert_eq!(model.capture_count(), 1);
+        assert!((model.capture_total_ms() - 71.0).abs() < 1e-9);
+        assert!((model.effective_capture_overhead_ms() - 40.0).abs() < 1e-9);
+        assert!(model.is_layout_held(4));
+        assert!((model.forward_ms(4) - 31.0).abs() < 1e-9);
+
+        // 3. Steady-state Replay supersedes the eager fallback and ignores subsequent EagerWarm.
+        model.record_step_kind(1, 15.5, VerifyStepKind::Replay);
+        model.record_step_kind(4, 27.5, VerifyStepKind::Replay);
+        model.record_step_kind(4, 42.0, VerifyStepKind::EagerWarm);
+        assert!(model.has_replay_bucket(1));
+        assert!(model.has_replay_bucket(4));
+        assert!((model.forward_ms(1) - 15.5).abs() < 1e-9);
+        assert!((model.forward_ms(4) - 27.5).abs() < 1e-9);
+
+        // 4. Short-horizon decision prefers an already-held layout (rows=4, k=3) over capturing a
+        // brand-new layout (rows=5, k=4) whose 40ms one-time capture cannot amortize in 6 tokens.
+        model.record_step_kind(5, 30.0, VerifyStepKind::EagerWarm);
+        let offer = LaneOffer::from_reach(vec![0.95, 0.90, 0.85, 0.80], 5.0, false);
+        let short_choice = model.choose_depth_for_horizon(&offer, 4, 6);
+        let long_choice = model.choose_depth_for_horizon(&offer, 4, 256);
+        assert_eq!(
+            short_choice.drafts, 3,
+            "short horizon must prefer held layout k=3 over unheld k=4"
+        );
+        assert_eq!(
+            long_choice.drafts, 4,
+            "long horizon must amortize capture and choose deeper k=4"
         );
     }
 }

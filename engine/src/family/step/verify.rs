@@ -28,7 +28,7 @@ use crate::EngError;
 use crate::family::sampler::Sampler;
 use crate::family::session::{Kept, TokenStepper, sample_logits};
 use crate::family::speculate::driver::{TargetConditioning, WindowModel};
-use crate::family::speculate::planner::{DepthChoice, LaneOffer, VerifyCostModel};
+use crate::family::speculate::planner::{DepthChoice, LaneOffer, VerifyCostModel, VerifyStepKind};
 use crate::family::speculate::rollback::{RecurrentRollbackRing, ReplayPlan, SwaRingSpec};
 use crate::family::speculate::window::Commit;
 use crate::family::step::async_pipe::{InFlightPipeline, RoundCommit, RoundKey, RoundOutcome};
@@ -96,6 +96,11 @@ pub(crate) trait StepVerifyBackend {
     /// Returning `Ok(None)` falls back to host sampling over the row's logits.
     fn certified_greedy_row(&self, _row: usize, _vocab: usize) -> Result<Option<u32>, EngError> {
         Ok(None)
+    }
+
+    /// Execution mode of the most recent decode or verify step.
+    fn last_verify_step_kind(&self) -> VerifyStepKind {
+        VerifyStepKind::Replay
     }
 
     /// Optional committed-feature conditioning exposed to model-conditioned drafters.
@@ -606,6 +611,10 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
         }
         self.last_replay_plan = Some(*plan);
         Ok(())
+    }
+
+    fn last_verify_step_kind(&self) -> VerifyStepKind {
+        self.backend.last_verify_step_kind()
     }
 
     fn commit_window(&mut self, commit: &Commit) -> Result<(), EngError> {
