@@ -48,8 +48,9 @@ pub(crate) trait HostFamily {
     fn prepare(&self, _snapshot: &Self::Snapshot) -> Result<Option<Rc<dyn SlotBytes>>, EngError> {
         Ok(None)
     }
-    /// The host memory a stored entry may still take, read now; `None` when it cannot be read,
-    /// which counts as short. The default is the room a save of an entry is admitted against
+    /// The host memory a stored entry may still take, read now; `None` when it cannot be read, which
+    /// the spill check counts as short and a landing counts as room. The default is the room a save
+    /// of an entry is admitted against
     /// ([`crate::family::mem::entry_room_bytes`]), so a read lands wherever the save of the same
     /// entry was admitted; a family that runs under a memory budget of its own bounds it by what
     /// the budget has left.
@@ -115,9 +116,9 @@ pub(crate) fn vec_landing(
     available: Option<u64>,
 ) -> Result<Vec<u8>, EngError> {
     let total = slab_bytes(layout);
-    if available.is_some_and(|available| total as u64 > available) {
+    if let Some(room) = available.filter(|&room| total as u64 > room) {
         return Err(EngError::MemoryPlan(format!(
-            "{label}: the host budget cannot hold {total} B"
+            "{label}: an entry of {total} B is over the {room} B of room the host has for one"
         )));
     }
     let mut data = Vec::new();
@@ -545,9 +546,9 @@ impl HostStoreDisk {
     }
 }
 
-/// The host memory a stored entry may take: what the system has free, bounded by what a device
-/// budget `cap` has left beside the `active` bytes the engine holds (nothing when the engine
-/// holds more than the cap).
+/// The host memory a stored entry may take: `system`, the room a save of an entry is admitted
+/// against, bounded by what a device budget `cap` has left beside the `active` bytes the engine
+/// holds (nothing when the engine holds more than the cap).
 pub(crate) fn bounded_by_cap(system: Option<u64>, cap: u64, active: u64) -> Option<u64> {
     system.map(|bytes| bytes.min(cap.saturating_sub(active)))
 }

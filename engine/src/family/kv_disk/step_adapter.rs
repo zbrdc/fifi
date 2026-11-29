@@ -772,12 +772,10 @@ impl<P: PartialEq + Clone> HostFamily for StepHostFamily<P> {
             )));
         }
         let total = exact_payload_bytes(layout)?;
-        if self
-            .host_available()
-            .is_some_and(|available| total as u64 > available)
-        {
+        if let Some(room) = self.host_available().filter(|&room| total as u64 > room) {
             return Err(EngError::MemoryPlan(format!(
-                "{}: host budget cannot hold {total} B for {positions} positions",
+                "{}: an entry of {total} B for {positions} positions is over the {room} B of room \
+                 the host has for one",
                 self.label
             )));
         }

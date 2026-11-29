@@ -36,8 +36,9 @@ pub(crate) use unified::*;
 pub(crate) use device::DEVICE;
 
 /// The host memory one more stored prefix entry may take now, by the rule a save of one is
-/// admitted by ([`HostFacts::admit_payload`]): inside a binding cgroup the file cache a model read
-/// left behind counts as free and the host margin is kept back, elsewhere the OS floor is. The
+/// admitted by ([`HostFacts::admit_payload`], which admits against [`HostFacts::payload_spare`]):
+/// `MemAvailable` above the OS floor, and inside a binding cgroup no more than the cgroup's room
+/// less the host margin, where the file cache a model read left behind counts as free. The
 /// unified-memory figure on a Mac (the bytes the OS can hand out without paging: free, inactive
 /// and speculative pages). `None` when the host cannot be read.
 ///

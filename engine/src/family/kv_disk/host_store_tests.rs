@@ -702,3 +702,41 @@ fn the_spill_check_reads_the_room_a_save_is_admitted_against() {
         });
     }
 }
+
+/// A save at the watermark spills only when the room a save is admitted against is under the
+/// start plan's headroom plus one more entry. Inside a cgroup, the room already keeps the host
+/// margin back, so the check keeps both. A host with room for the headroom and one more entry
+/// writes nothing. With a little less, the entry the next save would push out goes to disk.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_save_at_the_watermark_spills_only_without_the_headroom_and_one_more_entry() {
+    use crate::family::mem::{HOST_HEADROOM_BYTES, HOST_MARGIN_BYTES};
+    let bytes = Fake::bytes_of(ENTRY) as u64;
+    let room_for_one = HOST_MARGIN_BYTES + HOST_HEADROOM_BYTES + bytes;
+    for (cache, spilled) in [(room_for_one, 0), (room_for_one - 8_192, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk = open(dir.path(), 2);
+        let mut store = store(2);
+        let first = put(&mut store, ENTRY, 1, SaveKind::Periodic);
+        put(&mut store, ENTRY, 2, SaveKind::Periodic);
+        with_fake_host(host_of(ROOMY_KIB, Some((4_096, cache))), || {
+            disk.spill_after_save(&Defaulted, &store)
+        });
+        let began = Instant::now();
+        while disk.pending() {
+            disk.pump(&Defaulted);
+            assert!(began.elapsed().as_secs() < 240, "the writer stalls");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(disk.tier.counters.watermark.entries, spilled);
+        assert_eq!(
+            disk.tier.counters.budget.entries, 0,
+            "no byte bound is crossed"
+        );
+        assert_eq!(
+            disk.tier.cache.has_exact(&first),
+            spilled == 1,
+            "the least recently used entry"
+        );
+    }
+}
