@@ -5,8 +5,6 @@ mod decode;
 mod encode;
 pub mod gemma;
 pub(crate) mod gguf;
-#[cfg(target_pointer_width = "64")]
-pub(crate) mod inkling2;
 pub mod lazy_grammar;
 pub mod nemotron;
 mod output;
@@ -31,6 +29,7 @@ pub use output::{DecodeBatch, DecodeFinish, OutputAssembler, OutputDelta};
 pub use protocol::{
     CallGrammar, ChatProtocol, HistoryPolicy, PreservedMarkers, ProtocolKind, ReasoningEffort,
     ReasoningFraming, ThinkingCapability, ThinkingControl, ThinkingMode, ThinkingSchema,
+    load_inkling_bundle,
 };
 pub use stop::{StopHit, StopMatcher};
 pub use template::ChatTemplate;

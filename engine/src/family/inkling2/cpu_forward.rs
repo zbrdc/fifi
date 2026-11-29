@@ -1197,7 +1197,7 @@ pub(crate) fn inspect_cpu_config(
     tokenizer_dir: &Path,
 ) -> Result<(), EngError> {
     let config = CpuConfig::parse(bytes, spec, context as usize)?;
-    let bundle = crate::tokenizer::inkling2::load(tokenizer_dir)?;
+    let bundle = crate::tokenizer::load_inkling_bundle(tokenizer_dir, true)?;
     validate_tokenizer(
         spec.unpadded_vocab_size as u32,
         config.eos_token_id,
@@ -1212,7 +1212,7 @@ pub(crate) fn inspect_gguf_config(
     tokenizer_dir: &Path,
 ) -> Result<(), EngError> {
     let config = CpuConfig::from_gguf(plan, context as usize)?;
-    let bundle = crate::tokenizer::inkling2::load(tokenizer_dir)?;
+    let bundle = crate::tokenizer::load_inkling_bundle(tokenizer_dir, true)?;
     validate_tokenizer(
         plan.spec.unpadded_vocab_size as u32,
         config.eos_token_id,

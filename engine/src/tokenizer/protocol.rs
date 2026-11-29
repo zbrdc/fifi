@@ -5,14 +5,70 @@
 //! [`PreservedMarkers`] for [`super::IncrementalDecoder`], and derives initial [`Start`] states
 //! from rendered prompt suffixes without token-tail decoding or output sniffing.
 
-use super::{ChatTemplate, PromptMessage, Role, Thinking, Tokenizer, toolcall::Start};
+use super::{
+    ChatTemplate, PromptMessage, Role, Thinking, Tokenizer, TokenizerBundle, TokenizerPin,
+    toolcall::Start,
+};
 use crate::EngError;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use std::path::Path;
 
 pub(crate) const INKLING_TEXT: &str = "<|content_text|>";
 pub(crate) const INKLING_THINKING: &str = "<|content_thinking|>";
 pub(crate) const INKLING_END: &str = "<|end_message|>";
+
+// thinkingmachines/Inkling-2-Mini, revision ed40e7da625f594fc9c4990f5f66be24873c22d7.
+const INKLING_PUBLISHER_PIN: TokenizerPin = TokenizerPin {
+    tokenizer_json: hex_digest(b"7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"),
+    tokenizer_config_json: hex_digest(
+        b"bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636",
+    ),
+    chat_template_jinja: hex_digest(
+        b"53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+    ),
+    generation_config_json: hex_digest(
+        b"a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+    ),
+    vocab_size: 200_058,
+};
+
+const fn hex_digest(hex: &[u8; 64]) -> [u8; 32] {
+    const fn digit(byte: u8) -> u8 {
+        match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => panic!("invalid tokenizer digest"),
+        }
+    }
+    let mut digest = [0; 32];
+    let mut index = 0;
+    while index < digest.len() {
+        digest[index] = digit(hex[2 * index]) * 16 + digit(hex[2 * index + 1]);
+        index += 1;
+    }
+    digest
+}
+
+/// Loads the pinned publisher Inkling 2 Mini tokenizer and unmodified chat template.
+///
+/// `default_off` is `false` on `inkling2_mini` (preserving the publisher's `0.9` default) and
+/// `true` on `inkling2_loop` (keeping thinking default-off until qualified while supporting
+/// explicit `on` / `off` / `reasoning_effort` requests).
+pub fn load_inkling_bundle(dir: &Path, default_off: bool) -> Result<TokenizerBundle, EngError> {
+    crate::storage_guard::require_local(dir, "Inkling tokenizer")?;
+    let bundle = TokenizerBundle::load_for(
+        dir,
+        &INKLING_PUBLISHER_PIN,
+        ProtocolKind::Inkling { default_off },
+    )?;
+    if !bundle.load_notes().is_empty() {
+        return Err(EngError::Checkpoint(
+            "Inkling 2 Mini requires the pinned publisher tokenizer bundle".into(),
+        ));
+    }
+    Ok(bundle)
+}
 
 /// Explicit protocol profile bound to a [`super::TokenizerBundle`] at load time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

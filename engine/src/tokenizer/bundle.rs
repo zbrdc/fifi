@@ -428,7 +428,7 @@ impl TokenizerBundle {
         Self::load_with_template(dir, pin, |text| ChatTemplate::for_protocol(text, kind))
     }
 
-    pub(crate) fn load_with_template(
+    fn load_with_template(
         dir: &Path,
         pin: Option<&TokenizerPin>,
         parse: impl FnOnce(&str) -> Result<ChatTemplate, EngError>,

@@ -39,6 +39,7 @@ pub struct ChatTemplate {
 const RENDER_FUEL: u64 = 20_000_000;
 
 impl ChatTemplate {
+    #[cfg(test)]
     pub(crate) fn from_str(source: &str) -> Result<Self, EngError> {
         Self::for_protocol(source, ProtocolKind::Generic)
     }

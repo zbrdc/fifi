@@ -3,7 +3,8 @@
 
 use super::{
     ChatProtocol, ChatTemplate, IncrementalDecoder, PromptMessage, ProtocolKind, Role, Thinking,
-    TokenizerBundle, TokenizerParts, ToolCallSpec, ToolSpec, WarmTurnCache, gemma, nemotron,
+    TokenizerBundle, TokenizerParts, ToolCallSpec, ToolSpec, WarmTurnCache, gemma,
+    load_inkling_bundle, nemotron,
     toolcall::{
         MalformedCall, ParsedOutput, Start, ToolCall, ToolCallError, ToolCallParser, ToolSchemas,
         parse_complete_for_protocol,
@@ -1169,4 +1170,119 @@ fn protocol_real_raon1_and_gemma4_end_to_end() {
             }]
         );
     }
+}
+
+#[test]
+fn inkling_unified_protocol_honors_default_off_and_explicit_thinking() {
+    let inkling_tokens = [
+        ("<|content_text|>", true),
+        ("<|content_thinking|>", true),
+        ("<|end_message|>", true),
+        ("<|message_system|>", true),
+        ("<|message_user|>", true),
+        ("<|message_model|>", true),
+        ("<|end_of_turn|>", true),
+    ];
+    let mini = TokenizerBundle::from_parts_for(
+        build_synthetic_parts(
+            &inkling_tokens,
+            INKLING_SYNTHETIC_TEMPLATE,
+            "<|end_of_turn|>",
+        ),
+        None,
+        Vec::new(),
+        ProtocolKind::Inkling { default_off: false },
+    )
+    .unwrap();
+    let loop_bundle = TokenizerBundle::from_parts_for(
+        build_synthetic_parts(
+            &inkling_tokens,
+            INKLING_SYNTHETIC_TEMPLATE,
+            "<|end_of_turn|>",
+        ),
+        None,
+        Vec::new(),
+        ProtocolKind::Inkling { default_off: true },
+    )
+    .unwrap();
+
+    let turns = [msg(Role::User, "Hello Inkling.")];
+    // Decision 1A: `inkling2_mini` defaults to 0.9; `inkling2_loop` defaults to 0 (off), while
+    // explicit `Thinking::On` and `Thinking::Off` produce identical renders on both backends.
+    let mini_default = mini.render_prompt(&turns, &[], Thinking::Default).unwrap();
+    let loop_default = loop_bundle
+        .render_prompt(&turns, &[], Thinking::Default)
+        .unwrap();
+    assert!(mini_default.contains("Thinking effort level: 0.9<"));
+    assert!(loop_default.contains("Thinking effort level: 0<"));
+
+    let mini_on = mini.render_prompt(&turns, &[], Thinking::On).unwrap();
+    let loop_on = loop_bundle
+        .render_prompt(&turns, &[], Thinking::On)
+        .unwrap();
+    assert_eq!(mini_on, loop_on);
+    assert!(loop_on.contains("Thinking effort level: 0.9<"));
+
+    let mini_off = mini.render_prompt(&turns, &[], Thinking::Off).unwrap();
+    let loop_off = loop_bundle
+        .render_prompt(&turns, &[], Thinking::Off)
+        .unwrap();
+    assert_eq!(mini_off, loop_off);
+    assert_eq!(loop_default, loop_off);
+
+    // Tools remain rejected on Inkling experimental text serving with 400 BadRequest.
+    let err = loop_bundle
+        .render_prompt(&turns, &streaming_test_tools(), Thinking::Default)
+        .unwrap_err();
+    assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+}
+
+#[test]
+#[ignore = "requires local checkpoint environment variables"]
+fn protocol_real_inkling_loop_and_mini_unification() {
+    let Some(dir) = std::env::var_os("INKLING_TOKENIZER_FIXTURE") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let mini = load_inkling_bundle(dir, false).expect("inkling2_mini publisher bundle");
+    let loop_bundle = load_inkling_bundle(dir, true).expect("inkling2_loop publisher bundle");
+    let turns = [msg(Role::User, "Explain recursion.")];
+
+    assert_eq!(
+        mini.render_prompt(&turns, &[], Thinking::Default).unwrap(),
+        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Explain recursion.<|end_message|>"
+    );
+    assert_eq!(
+        loop_bundle
+            .render_prompt(&turns, &[], Thinking::Default)
+            .unwrap(),
+        "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Explain recursion.<|end_message|>"
+    );
+    assert_eq!(
+        loop_bundle
+            .render_prompt(&turns, &[], Thinking::On)
+            .unwrap(),
+        mini.render_prompt(&turns, &[], Thinking::Default).unwrap()
+    );
+
+    // Token-by-token section decoding + parsing on `inkling2_loop`.
+    let generated = "<|message_model|><|content_thinking|>Base case + step.<|end_message|><|message_model|><|content_text|>A function calling itself.<|end_message|>";
+    let ids = loop_bundle.tokenizer().encode(generated).unwrap();
+    let mut dec = loop_bundle.chat_decoder();
+    let mut parser = ToolCallParser::for_protocol(
+        Start::Content,
+        ToolSchemas::default(),
+        "inkling_",
+        loop_bundle.protocol(),
+    );
+    let mut events = Vec::new();
+    for id in ids {
+        let piece = dec.push(id).unwrap();
+        events.extend(parser.push(&piece));
+    }
+    events.extend(parser.push(&dec.finish().unwrap()));
+    events.extend(parser.finish());
+    let parsed = ParsedOutput::from_events(events);
+    assert_eq!(parsed.reasoning, "Base case + step.");
+    assert_eq!(parsed.content, "A function calling itself.");
 }

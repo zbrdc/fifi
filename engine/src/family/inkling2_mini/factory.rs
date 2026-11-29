@@ -1,10 +1,10 @@
 //! Startup and platform checks for the single-sequence Inkling text worker.
 
-use super::{UNPADDED_VOCAB, state_plan};
+use super::state_plan;
 use crate::{
     EngError,
     sched::worker::{Engine, ReadyNote},
-    tokenizer::{TokenizerBundle, TokenizerPin},
+    tokenizer::TokenizerBundle,
 };
 use std::{ffi::OsStr, path::Path};
 
@@ -52,51 +52,8 @@ pub(crate) fn context_limit(context: Option<u32>) -> Result<u32, EngError> {
     Ok(limit)
 }
 
-// thinkingmachines/Inkling-2-Mini, revision ed40e7da625f594fc9c4990f5f66be24873c22d7.
-const PUBLISHER_PIN: TokenizerPin = TokenizerPin {
-    tokenizer_json: hex_digest(b"7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"),
-    tokenizer_config_json: hex_digest(
-        b"bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636",
-    ),
-    chat_template_jinja: hex_digest(
-        b"53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
-    ),
-    generation_config_json: hex_digest(
-        b"a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
-    ),
-    vocab_size: UNPADDED_VOCAB as u32,
-};
-
-const fn hex_digest(hex: &[u8; 64]) -> [u8; 32] {
-    const fn digit(byte: u8) -> u8 {
-        match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'a'..=b'f' => byte - b'a' + 10,
-            _ => panic!("invalid tokenizer digest"),
-        }
-    }
-    let mut digest = [0; 32];
-    let mut index = 0;
-    while index < digest.len() {
-        digest[index] = digit(hex[2 * index]) * 16 + digit(hex[2 * index + 1]);
-        index += 1;
-    }
-    digest
-}
-
 pub(crate) fn load_tokenizer(dir: &Path) -> Result<TokenizerBundle, EngError> {
-    crate::storage_guard::require_local(dir, "Inkling tokenizer")?;
-    let bundle = TokenizerBundle::load_for(
-        dir,
-        &PUBLISHER_PIN,
-        crate::tokenizer::ProtocolKind::Inkling { default_off: false },
-    )?;
-    if !bundle.load_notes().is_empty() {
-        return Err(EngError::Checkpoint(
-            "Inkling 2 Mini requires the pinned publisher tokenizer bundle".into(),
-        ));
-    }
-    Ok(bundle)
+    crate::tokenizer::load_inkling_bundle(dir, false)
 }
 
 pub(crate) fn start_engine(
