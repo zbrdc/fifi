@@ -169,6 +169,10 @@ impl GgufTextWeights {
         cuda.admit_device_prefill(&mut source, layer, dims, dtypes, caps)
     }
 
+    pub(in crate::family::inkling2) fn observes_experts(&self) -> bool {
+        self.ram.is_some()
+    }
+
     pub(in crate::family::inkling2) fn observe_experts(&self, layer: usize, selected: &[usize]) {
         if let Some(ram) = &self.ram {
             ram.observe(layer, selected);

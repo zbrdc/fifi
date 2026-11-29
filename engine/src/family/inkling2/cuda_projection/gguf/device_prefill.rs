@@ -21,7 +21,7 @@ use crate::{
                 GemmQQuantizeGatherCall, GemmQType, HostIds, K_GRID, K_MAX,
                 gemm_q_grouped_act_bytes, ids_dst_ints,
             },
-            grouped::{GroupedDqRows, GroupedWeight, SparseDqCall, grouped_dq_serves},
+            grouped::{DqMmidCall, GroupedDqRows, GroupedWeight, SparseDqCall, grouped_dq_serves},
             row_ops::{ClippedExpertCall, IndexedRankSumCall, RowGatherCall, RowShape},
         },
         resident::{
@@ -106,10 +106,12 @@ struct GroupedSpans {
     bounds: Range<usize>,
 }
 
-/// Device routing scratch: the bias and the status word are uploaded together, and the status,
-/// the expert bounds and the compact slot map come back together.
+/// Device routing scratch: the bias, per-expert gate/down scales, and status word upload
+/// together; on the host-planned path, the status, expert bounds and compact slot map read back.
 struct RouteSpans {
     bias: Range<usize>,
+    gate_scales: Range<usize>,
+    down_scales: Range<usize>,
     status: Range<usize>,
     bounds: Range<usize>,
     ids_dst: Range<usize>,
@@ -157,6 +159,8 @@ impl Layout {
         let route = if experts > 0 {
             Some(RouteSpans {
                 bias: span(experts, 1)?,
+                gate_scales: span(experts, 1)?,
+                down_scales: span(experts, 1)?,
                 status: span(1, 1)?,
                 bounds: span(experts.checked_add(1)?, 1)?,
                 ids_dst: span(ids_dst_ints(slots), 1)?,
@@ -342,6 +346,7 @@ pub(in crate::family::inkling2) struct DeviceRoute<'a> {
     pub(in crate::family::inkling2) rank: usize,
     pub(in crate::family::inkling2) hidden: usize,
     pub(in crate::family::inkling2) activations: DeviceRange<'a>,
+    pub(in crate::family::inkling2) record_routes: bool,
 }
 
 struct Router<'a> {
@@ -598,6 +603,7 @@ impl GgufCuda {
             rank,
             hidden,
             activations,
+            record_routes,
             ..
         } = route;
         let [experts, width] = weight.shape;
@@ -642,19 +648,45 @@ impl GgufCuda {
             bias,
             scale,
         };
+        let window = scratch.rows.min(ROUTER_MAX_ROWS);
+        let stage_ready = |stage: usize| {
+            let tc_ok = scratch.gemm_q.is_some()
+                && projections.tc_weights[stage]
+                    .is_some_and(|w| w.base.bytes() / w.stride_bytes == experts);
+            let dq_ok = projections.grouped_weights[stage]
+                .is_some_and(|w| w.base.bytes() / w.stride_bytes == experts);
+            tc_ok || dq_ok
+        };
+        let device_only = !record_routes
+            && Switch::PrefillDeviceOnlyExperts.on()
+            && stage_ready(0)
+            && stage_ready(1)
+            && activations.offset().is_multiple_of(16)
+            && stride.is_multiple_of(16)
+            && projections.geometry.middle.is_multiple_of(4);
         let mut routed = DeviceRouted {
             outputs: Vec::with_capacity(if destination.is_some() { 0 } else { rows }),
-            picks: Vec::with_capacity(rows * rank),
+            picks: Vec::with_capacity(if device_only { 0 } else { rows * rank }),
         };
         let mut counts = [DenseGemvGroupCounts::default(); 2];
         let mut grouped_slots = [0; 2];
-        let window = scratch.rows.min(ROUTER_MAX_ROWS);
         for first in (0..rows).step_by(window) {
             let count = (rows - first).min(window);
             let input = activations.slice(first * stride, count * stride)?;
             let target = destination
                 .map(|out| out.slice(first * stride, count * stride))
                 .transpose()?;
+            if device_only {
+                let rows = scratch.route_and_execute_device_only(
+                    cuda,
+                    &projections,
+                    layer,
+                    &router,
+                    (input, target),
+                )?;
+                routed.outputs.extend(rows);
+                continue;
+            }
             let (plan, picks) = scratch.route(cuda, &projections, layer, &router, input)?;
             let (rows, launches) =
                 scratch.execute(cuda, &projections, &plan, (Some(input), target))?;
@@ -1143,8 +1175,9 @@ impl Scratch {
             .ok_or_else(|| bad("expert prefill arena has no routing scratch"))?;
         let (experts, rank) = (shape.routed_experts, shape.rank);
         let slots = rows * rank;
-        let mut sent: Vec<[u8; 4]> = router.bias.iter().map(|b| b.to_ne_bytes()).collect();
-        sent.push([0; 4]);
+        let mut sent: Vec<[u8; 4]> = Vec::with_capacity(3 * experts + 1);
+        sent.extend(router.bias.iter().map(|b| b.to_ne_bytes()));
+        sent.resize(3 * experts + 1, [0; 4]);
         self.host.write(spans.bias.start, sent.as_flattened())?;
         let queued = self.enqueue_route(
             cuda,
@@ -1154,9 +1187,7 @@ impl Scratch {
             [rows, shape.hidden, rank],
         );
         // A launch can be refused after the bias upload has been queued.
-        let waited = self.host.synchronize(&self.stream);
-        queued?;
-        waited?;
+        self.host.synchronize_after_enqueue(&self.stream, queued)?;
         let read_ints = |span: Range<usize>| -> Result<Vec<i32>, EngError> {
             let mut words = vec![[0; 4]; span.len() / 4];
             self.host.read(span.start, words.as_flattened_mut())?;
@@ -1276,6 +1307,237 @@ impl Scratch {
         cuda.copy_to_pinned(&self.stream, returned, &mut self.host, back.start)
     }
 
+    /// Runs one grouped expert stage in direct token-slot order on `ids`, picking `gemm_q_mmid`
+    /// when available and falling back to `gemm_dq_mmid` for all other quant types and pre-Ampere.
+    fn project_device_stage(
+        &self,
+        cuda: &CudaContext,
+        projections: &Projections<'_>,
+        ids: &GemmQIds<'_>,
+        stage: usize,
+        (x, dst): (DeviceRange<'_>, DeviceRange<'_>),
+    ) -> Result<(), EngError> {
+        let mshape = ids.shape();
+        let slots = mshape.total_cols();
+        let x_per_slot = stage == 1;
+        if let (Some(w), Some(gemm_q)) = (projections.tc_weights[stage], self.gemm_q.as_ref())
+            && w.base.bytes() / w.stride_bytes == mshape.n_experts
+        {
+            let q8 = gemm_q
+                .buffer
+                .range(0, gemm_q_grouped_act_bytes(w.k, slots)?)?;
+            cuda.gemm_q_quantize_gather(
+                &self.stream,
+                ids,
+                GemmQQuantizeGatherCall {
+                    k: w.k,
+                    row_stride: w.k,
+                    x_div: if x_per_slot { 1 } else { mshape.top_k },
+                    src_rows: if x_per_slot { slots } else { mshape.m },
+                    x,
+                    y: q8,
+                },
+            )?;
+            return cuda.gemm_q_mmid(
+                &self.stream,
+                ids,
+                GemmQMmidCall {
+                    ty: w.ty,
+                    k: w.k,
+                    n: w.n,
+                    expert_stride: w.stride_bytes,
+                    ld: w.n,
+                    col_off: 0,
+                    w: w.base,
+                    y: q8,
+                    dst,
+                    y_scale: None,
+                },
+            );
+        }
+        let Some(weight) = projections.grouped_weights[stage] else {
+            return Err(bad("device-only expert stage has no grouped weight stack"));
+        };
+        cuda.gemm_dq_mmid(
+            &self.stream,
+            DqMmidCall {
+                shape: mshape,
+                weight,
+                ids,
+                x,
+                x_row_stride: weight.k,
+                x_per_slot,
+                y: dst,
+                ld: weight.n,
+                col_tile: 0,
+            },
+        )
+    }
+
+    /// Routes and runs both grouped expert stages completely on the device with no mid-visit
+    /// host sync, no D2H/CPU/H2D round-trip, and no `row_gather` copy.
+    fn route_and_execute_device_only(
+        &mut self,
+        cuda: &CudaContext,
+        projections: &Projections<'_>,
+        layer: u32,
+        router: &Router<'_>,
+        (input, destination): (DeviceRange<'_>, Option<DeviceRange<'_>>),
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        let shape = projections.geometry;
+        let rows = input.bytes() / (shape.hidden * size_of::<f32>());
+        let layout = Layout::for_input(rows, shape, true)
+            .ok_or_else(|| bad("expert prefill arena overflows"))?;
+        let spans = layout
+            .route
+            .as_ref()
+            .ok_or_else(|| bad("expert prefill arena has no routing scratch"))?;
+        let (experts, rank) = (shape.routed_experts, shape.rank);
+        let slots = rows * rank;
+        let mut sent: Vec<[u8; 4]> = Vec::with_capacity(3 * experts + 1);
+        sent.extend(router.bias.iter().map(|b| b.to_ne_bytes()));
+        for stage in 0..2 {
+            for expert in 0..experts {
+                let id = ExpertId {
+                    layer,
+                    expert: expert as u32,
+                };
+                let scale =
+                    projections.matrices.get(&id).ok_or_else(|| {
+                        bad("missing expert scale for device-only expert prefill")
+                    })?[stage]
+                        .scale;
+                sent.push(scale.to_ne_bytes());
+            }
+        }
+        sent.push([0; 4]);
+        self.host.write(spans.bias.start, sent.as_flattened())?;
+        let queued = (|| -> Result<(), EngError> {
+            let uploaded = self
+                .buffer
+                .range(spans.bias.start, spans.status.end - spans.bias.start)?;
+            cuda.copy_from_pinned(&self.stream, &mut self.host, spans.bias.start, uploaded)?;
+            let range = |span: &Range<usize>| self.buffer.range(span.start, span.len());
+            let rshape = RouterShape {
+                m: rows,
+                hidden: shape.hidden,
+                n_expert: experts,
+                top_k: rank,
+            };
+            let logits = range(&spans.logits)?;
+            let status = range(&spans.status)?;
+            cuda.router_logits_rows(
+                &self.stream,
+                RouterLogitsCall {
+                    shape: rshape,
+                    x: input,
+                    w: router.w,
+                    logits,
+                },
+            )?;
+            cuda.router_sigmoid_select_rows(
+                &self.stream,
+                RouterSigmoidCall {
+                    shape: rshape,
+                    bias: Some(RouterSigmoidBias::HostRounded {
+                        values: range(&spans.bias)?,
+                        floor: ROUTE_NORMALIZATION_FLOOR,
+                        scale: router.scale,
+                    }),
+                    logits,
+                    ids: range(&spans.picks)?,
+                    weights: range(&layout.weights)?,
+                    status,
+                },
+            )?;
+            let guarded = range(&spans.guarded)?;
+            let ids = cuda.gemm_q_build_ids(
+                &self.stream,
+                GemmQBuildIdsCall {
+                    shape: GemmQIdsShape {
+                        n_experts: experts,
+                        m: rows,
+                        top_k: rank,
+                    },
+                    ids: range(&spans.picks)?,
+                    ids_g: guarded,
+                    ids_src1: range(&layout.inverse_ids)?,
+                    ids_dst: range(&spans.ids_dst)?,
+                    expert_bounds: range(&spans.bounds)?,
+                    status: Some(status),
+                },
+            )?;
+            let gate = range(&layout.gate)?;
+            self.project_device_stage(cuda, projections, &ids, 0, (input, gate))?;
+            let middle = range(&layout.middle)?;
+            cuda.row_clipped_expert(
+                &self.stream,
+                ClippedExpertCall {
+                    x: gate,
+                    scales: range(&spans.gate_scales)?,
+                    expert_ids: Some((guarded, experts)),
+                    out: middle,
+                    flag: status,
+                    shape: RowShape {
+                        rows: slots,
+                        columns: shape.middle,
+                    },
+                    caps: projections.caps,
+                },
+            )?;
+            let down = range(&layout.down)?;
+            self.project_device_stage(cuda, projections, &ids, 1, (middle, down))?;
+            cuda.row_indexed_rank_sum(
+                &self.stream,
+                IndexedRankSumCall {
+                    x: down,
+                    inverse_ids: None,
+                    scales: range(&spans.down_scales)?,
+                    expert_ids: Some((guarded, experts)),
+                    weights: range(&layout.weights)?,
+                    out: match destination {
+                        Some(out) => out,
+                        None => range(&layout.output)?,
+                    },
+                    flag: status,
+                    shape: RowShape {
+                        rows,
+                        columns: shape.hidden,
+                    },
+                    rank,
+                },
+            )?;
+            cuda.copy_to_pinned(&self.stream, status, &mut self.host, spans.status.start)?;
+            if destination.is_none() {
+                cuda.copy_to_pinned(
+                    &self.stream,
+                    range(&layout.output)?,
+                    &mut self.host,
+                    layout.output.start,
+                )?;
+            }
+            Ok(())
+        })();
+        self.host.synchronize_after_enqueue(&self.stream, queued)?;
+        let mut status = [0u8; 4];
+        self.host.read(spans.status.start, &mut status)?;
+        if u32::from_ne_bytes(status) != 0 {
+            return Err(bad(
+                "CUDA device-only expert prefill met a nonfinite value or invalid route",
+            ));
+        }
+        if destination.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![[0; 4]; layout.output.len() / 4];
+        self.host
+            .read(layout.output.start, out.as_flattened_mut())?;
+        Ok(out
+            .chunks_exact(shape.hidden)
+            .map(|row| row.iter().copied().map(f32::from_ne_bytes).collect())
+            .collect())
+    }
+
     fn execute(
         &mut self,
         cuda: &CudaContext,
@@ -1357,6 +1619,7 @@ impl Scratch {
             ClippedExpertCall {
                 x: range(&l.gate)?,
                 scales: range(&l.gate_scales)?,
+                expert_ids: None,
                 out: range(&l.middle)?,
                 flag,
                 shape: RowShape {
@@ -1371,8 +1634,9 @@ impl Scratch {
             &self.stream,
             IndexedRankSumCall {
                 x: range(&l.down)?,
-                inverse_ids: range(&l.inverse_ids)?,
+                inverse_ids: Some(range(&l.inverse_ids)?),
                 scales: range(&l.down_scales)?,
+                expert_ids: None,
                 weights: range(&l.weights)?,
                 out: match output {
                     Some(range) => range,
@@ -1890,6 +2154,40 @@ mod tests {
                 pack_device_grouping(&mut upload, &layout, (5, rank), (&bounds, &columns), scales)
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn device_only_route_spans_and_retained_planes_stay_aligned() {
+        let shape = Geometry {
+            hidden: 2304,
+            middle: 1536,
+            rank: 8,
+            grouped_experts: 128,
+            routed_experts: 128,
+            tc_experts: 128,
+        };
+        let capacity = Layout::new(512, shape).expect("capacity layout");
+        for rows in [2, 17, 512] {
+            let layout = Layout::for_input(rows, shape, true).expect("retained layout");
+            let spans = layout.route.as_ref().expect("route spans");
+            assert_eq!(spans.gate_scales.start, spans.bias.end);
+            assert_eq!(spans.down_scales.start, spans.gate_scales.end);
+            assert_eq!(spans.status.start, spans.down_scales.end);
+            assert_eq!(
+                spans.status.end - spans.bias.start,
+                (3 * shape.routed_experts + 1) * 4
+            );
+            assert!(layout.output.end <= capacity.output.end);
+            for span in [
+                &layout.output,
+                &layout.gathered,
+                &layout.gate,
+                &layout.middle,
+                &layout.down,
+            ] {
+                assert_eq!(span.start % 16, 0, "plane {span:?} misaligned");
+            }
         }
     }
 }

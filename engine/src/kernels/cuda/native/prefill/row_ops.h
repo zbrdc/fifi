@@ -70,7 +70,8 @@ typedef struct inference_cuda_row_rank_sum_args {
     size_t rank;    /* 1..32; ONE F32 sum, no intermediate BF16 rounding */
 } inference_cuda_row_rank_sum_args;
 
-/* Gate and up are concatenated per routed row. */
+/* Gate and up are concatenated per routed row. When expert_ids is non-NULL,
+ * scales holds n_experts per-expert values indexed by expert_ids[row]. */
 typedef struct inference_cuda_row_clipped_expert_args {
     const float *x;
     size_t x_bytes;
@@ -84,11 +85,14 @@ typedef struct inference_cuda_row_clipped_expert_args {
     size_t middle;
     float gate_cap;
     float up_cap;
+    const int32_t *expert_ids;
+    size_t expert_ids_bytes;
+    size_t n_experts;
 } inference_cuda_row_clipped_expert_args;
 
-/* The inverse IDs and weights are indexed by original token and route rank.
- * The down scales and rows are indexed by the expert-grouped slot.
- */
+/* The inverse IDs (optional; NULL reads x in contiguous token-slot order) and
+ * weights are indexed by original token and route rank. When expert_ids is
+ * non-NULL, scales holds n_experts per-expert values indexed by expert_ids[slot]. */
 typedef struct inference_cuda_row_indexed_rank_sum_args {
     const float *x;
     size_t x_bytes;
@@ -105,6 +109,9 @@ typedef struct inference_cuda_row_indexed_rank_sum_args {
     size_t rows;
     size_t columns;
     size_t rank;
+    const int32_t *expert_ids;
+    size_t expert_ids_bytes;
+    size_t n_experts;
 } inference_cuda_row_indexed_rank_sum_args;
 
 int inference_cuda_row_clipped_expert_launch(const inference_cuda_row_clipped_expert_args *args,
@@ -139,11 +146,15 @@ ROW_OPS_ASSERT(sizeof(inference_cuda_row_gather_args) == 88 &&
                offsetof(inference_cuda_row_gather_args, source_rows) == 80, "row gather layout");
 ROW_OPS_ASSERT(sizeof(inference_cuda_row_rank_sum_args) == 72 &&
                offsetof(inference_cuda_row_rank_sum_args, rank) == 64, "row rank sum layout");
-ROW_OPS_ASSERT(sizeof(inference_cuda_row_clipped_expert_args) == 88 &&
-               offsetof(inference_cuda_row_clipped_expert_args, gate_cap) == 80,
+ROW_OPS_ASSERT(sizeof(inference_cuda_row_clipped_expert_args) == 112 &&
+               offsetof(inference_cuda_row_clipped_expert_args, gate_cap) == 80 &&
+               offsetof(inference_cuda_row_clipped_expert_args, expert_ids) == 88 &&
+               offsetof(inference_cuda_row_clipped_expert_args, n_experts) == 104,
                "clipped expert activation layout");
-ROW_OPS_ASSERT(sizeof(inference_cuda_row_indexed_rank_sum_args) == 120 &&
-               offsetof(inference_cuda_row_indexed_rank_sum_args, rank) == 112,
+ROW_OPS_ASSERT(sizeof(inference_cuda_row_indexed_rank_sum_args) == 144 &&
+               offsetof(inference_cuda_row_indexed_rank_sum_args, rank) == 112 &&
+               offsetof(inference_cuda_row_indexed_rank_sum_args, expert_ids) == 120 &&
+               offsetof(inference_cuda_row_indexed_rank_sum_args, n_experts) == 136,
                "indexed rank sum layout");
 #undef ROW_OPS_ASSERT
 #endif

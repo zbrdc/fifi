@@ -254,6 +254,8 @@ impl Route<'_> {
         destination: Option<DeviceRange<'_>>,
     ) -> Result<Vec<Vec<f32>>, EngError> {
         let rank = forward.spec.num_experts_per_tok as usize;
+        let record_routes = self.weights.observes_experts()
+            || std::env::var("FIFI_INKLING_DEBUG_PREFILL_ROUTES").as_deref() == Ok("1");
         let routed = {
             let _span = forward.phase_span(Work::Experts);
             self.weights.route_device_experts(
@@ -267,6 +269,7 @@ impl Route<'_> {
                         rank,
                         hidden: forward.hidden(),
                         activations,
+                        record_routes,
                     },
                     destination,
                 ),
@@ -275,8 +278,12 @@ impl Route<'_> {
         };
         let outputs = match routed {
             Some(routed) => {
-                forward
-                    .record_prefill_routes(self.physical as usize, routed.picks.chunks_exact(rank));
+                if record_routes {
+                    forward.record_prefill_routes(
+                        self.physical as usize,
+                        routed.picks.chunks_exact(rank),
+                    );
+                }
                 routed.outputs
             }
             None => self.dispatch_host_routes(forward, rows, activations, destination)?,

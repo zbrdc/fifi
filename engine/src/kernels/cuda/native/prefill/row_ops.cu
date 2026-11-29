@@ -31,18 +31,24 @@ bool float_bytes(size_t rows, size_t columns, size_t *bytes) {
     return true;
 }
 
-bool valid_regions(std::initializer_list<Region> regions) {
-    for (auto a = regions.begin(); a != regions.end(); ++a) {
-        const uintptr_t address = reinterpret_cast<uintptr_t>(a->pointer);
-        if (!a->pointer || address % 4 || a->available < a->needed ||
-            a->needed > UINTPTR_MAX - address) return false;
-        for (auto b = regions.begin(); b != a; ++b) {
-            const uintptr_t other = reinterpret_cast<uintptr_t>(b->pointer);
-            const bool apart = address + a->needed <= other || other + b->needed <= address;
-            if ((a->written || b->written) && !apart) return false;
+bool valid_regions(const Region *regions, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const Region &a = regions[i];
+        const uintptr_t address = reinterpret_cast<uintptr_t>(a.pointer);
+        if (!a.pointer || address % 4 || a.available < a.needed ||
+            a.needed > UINTPTR_MAX - address) return false;
+        for (size_t j = 0; j < i; ++j) {
+            const Region &b = regions[j];
+            const uintptr_t other = reinterpret_cast<uintptr_t>(b.pointer);
+            const bool apart = address + a.needed <= other || other + b.needed <= address;
+            if ((a.written || b.written) && !apart) return false;
         }
     }
     return true;
+}
+
+bool valid_regions(std::initializer_list<Region> regions) {
+    return valid_regions(regions.begin(), regions.size());
 }
 
 bool valid_unary(const inference_cuda_row_unary_args *a) {
@@ -140,15 +146,24 @@ __global__ void rank_sum_k(inference_cuda_row_rank_sum_args a, size_t count) {
 
 bool valid_clipped_expert(const inference_cuda_row_clipped_expert_args *a) {
     size_t in_bytes, out_bytes;
-    return a && a->middle <= (size_t(1) << 21) &&
-        std::isfinite(a->gate_cap) && a->gate_cap > 0.0f &&
-        std::isfinite(a->up_cap) && a->up_cap > 0.0f &&
-        float_bytes(a->rows, 2 * a->middle, &in_bytes) &&
-        float_bytes(a->rows, a->middle, &out_bytes) &&
-        valid_regions({{a->x, a->x_bytes, in_bytes, false},
-                       {a->scales, a->scales_bytes, a->rows * 4, false},
-                       {a->out, a->out_bytes, out_bytes, true},
-                       {a->flag, a->flag_bytes, 4, true}});
+    if (!a || a->middle > (size_t(1) << 21) ||
+        !std::isfinite(a->gate_cap) || a->gate_cap <= 0.0f ||
+        !std::isfinite(a->up_cap) || a->up_cap <= 0.0f ||
+        !float_bytes(a->rows, 2 * a->middle, &in_bytes) ||
+        !float_bytes(a->rows, a->middle, &out_bytes)) return false;
+    if (a->expert_ids) {
+        if (a->n_experts == 0 || a->n_experts > (size_t(1) << 20)) return false;
+        return valid_regions({{a->x, a->x_bytes, in_bytes, false},
+                              {a->scales, a->scales_bytes, a->n_experts * 4, false},
+                              {a->expert_ids, a->expert_ids_bytes, a->rows * 4, false},
+                              {a->out, a->out_bytes, out_bytes, true},
+                              {a->flag, a->flag_bytes, 4, true}});
+    }
+    if (a->expert_ids_bytes != 0 || a->n_experts != 0) return false;
+    return valid_regions({{a->x, a->x_bytes, in_bytes, false},
+                          {a->scales, a->scales_bytes, a->rows * 4, false},
+                          {a->out, a->out_bytes, out_bytes, true},
+                          {a->flag, a->flag_bytes, 4, true}});
 }
 
 bool valid_indexed_rank_sum(const inference_cuda_row_indexed_rank_sum_args *a) {
@@ -157,12 +172,24 @@ bool valid_indexed_rank_sum(const inference_cuda_row_indexed_rank_sum_args *a) {
         !float_bytes(a->rows, a->columns, &target) ||
         !float_bytes(a->rows * a->rank, a->columns, &source)) return false;
     const size_t metadata = a->rows * a->rank * 4;
-    return valid_regions({{a->x, a->x_bytes, source, false},
-                          {a->inverse_ids, a->inverse_ids_bytes, metadata, false},
-                          {a->scales, a->scales_bytes, metadata, false},
-                          {a->weights, a->weights_bytes, metadata, false},
-                          {a->out, a->out_bytes, target, true},
-                          {a->flag, a->flag_bytes, 4, true}});
+    if (!a->inverse_ids && a->inverse_ids_bytes != 0) return false;
+    size_t scales_need = metadata;
+    if (a->expert_ids) {
+        if (a->n_experts == 0 || a->n_experts > (size_t(1) << 20)) return false;
+        scales_need = a->n_experts * 4;
+    } else if (a->expert_ids_bytes != 0 || a->n_experts != 0) {
+        return false;
+    }
+    Region regions[7];
+    size_t n = 0;
+    regions[n++] = {a->x, a->x_bytes, source, false};
+    if (a->inverse_ids) regions[n++] = {a->inverse_ids, a->inverse_ids_bytes, metadata, false};
+    regions[n++] = {a->scales, a->scales_bytes, scales_need, false};
+    if (a->expert_ids) regions[n++] = {a->expert_ids, a->expert_ids_bytes, metadata, false};
+    regions[n++] = {a->weights, a->weights_bytes, metadata, false};
+    regions[n++] = {a->out, a->out_bytes, target, true};
+    regions[n++] = {a->flag, a->flag_bytes, 4, true};
+    return valid_regions(regions, n);
 }
 
 __global__ void clipped_expert_k(inference_cuda_row_clipped_expert_args a, size_t count) {
@@ -170,7 +197,18 @@ __global__ void clipped_expert_k(inference_cuda_row_clipped_expert_args a, size_
     if (i >= count) return;
     const size_t row = i / a.middle;
     const size_t col = i % a.middle;
-    const float scale = a.scales[row];
+    float scale;
+    if (a.expert_ids) {
+        const int32_t eid = a.expert_ids[row];
+        if (eid < 0 || size_t(eid) >= a.n_experts) {
+            a.out[i] = 0.0f;
+            atomicOr(a.flag, unsigned(INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION));
+            return;
+        }
+        scale = a.scales[eid];
+    } else {
+        scale = a.scales[row];
+    }
     const float gate = a.x[2 * row * a.middle + col] * scale;
     const float up = a.x[(2 * row + 1) * a.middle + col] * scale;
     const float value = clipped_expert_activation(gate, up, a.gate_cap, a.up_cap);
@@ -186,13 +224,25 @@ __global__ void indexed_rank_sum_k(inference_cuda_row_indexed_rank_sum_args a, s
     float sum = 0.0f;
     bool finite = true;
     for (size_t rank = route; rank < route + a.rank; ++rank) {
-        const int32_t slot = a.inverse_ids[rank];
+        const int32_t slot = a.inverse_ids ? a.inverse_ids[rank] : int32_t(rank);
         if (slot < 0 || size_t(slot) >= slots) {
             a.out[i] = 0.0f;
             atomicOr(a.flag, unsigned(INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION));
             return;
         }
-        const float scaled = __fmul_rn(a.x[size_t(slot) * a.columns + col], a.scales[slot]);
+        float scale;
+        if (a.expert_ids) {
+            const int32_t eid = a.expert_ids[slot];
+            if (eid < 0 || size_t(eid) >= a.n_experts) {
+                a.out[i] = 0.0f;
+                atomicOr(a.flag, unsigned(INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION));
+                return;
+            }
+            scale = a.scales[eid];
+        } else {
+            scale = a.scales[slot];
+        }
+        const float scaled = __fmul_rn(a.x[size_t(slot) * a.columns + col], scale);
         finite = finite && isfinite(scaled);
         sum = __fadd_rn(sum, __fmul_rn(a.weights[rank], scaled));
     }
