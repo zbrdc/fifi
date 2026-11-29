@@ -1288,3 +1288,150 @@ fn pooled_prefix_drops_unemitted_save_before_peer_activation() {
     assert_eq!(obs.peer_coverage, obs.peer_key.len());
     assert_eq!(obs.peer_history, obs.peer_key);
 }
+
+#[test]
+#[ignore = "exclusive CUDA GPU, pinned Q36 GGUF and tokenizer; run alone in a process"]
+fn batched_window_matches_solo_decode_on_qwen36() {
+    use super::prefill_driver::PrefillBudget;
+    use crate::family::cell_pool::INITIAL_CELLS;
+    use crate::family::pooled_sessions::PooledSessions;
+    let gguf = gguf_path().expect("gguf path");
+    let bundle = TokenizerBundle::load(
+        gguf.parent().unwrap_or(Path::new(".")),
+        &tokenizer_pin().unwrap(),
+    )
+    .expect("tokenizer bundle");
+    let prompts: Vec<Vec<u32>> = [
+        "Explain in one paragraph why memory bandwidth limits autoregressive token generation on modern GPUs:",
+        "Count from 1 to 12 in ascending order, separated by commas: 1, 2, 3, 4,",
+        "A train leaves station A at 08:00 traveling at 60 km/h and another leaves station B 180 km away at 08:30 at 90 km/h. When do they meet?",
+    ]
+    .iter()
+    .map(|text| bundle.tokenizer().encode(text).expect("encode prompt"))
+    .collect();
+    let model = open_qwen3_6_35b_a3b(&gguf, None).expect("open model");
+    let projector: &'static CudaProjector = Box::leak(Box::new(CudaProjector::new().unwrap()));
+    let device = Box::leak(Box::new(
+        projector
+            .load_model(&model, load_options())
+            .expect("load weights")
+            .device,
+    ));
+    let opts = options(KvMode::Int8G32, 4 * INITIAL_CELLS, None);
+    let res = Box::leak(Box::new(
+        StepResources::new(
+            projector.context(),
+            dims().unwrap(),
+            &Inventory::for_spec(&QWEN3_6_35B_A3B).unwrap(),
+            &opts,
+        )
+        .expect("step resources"),
+    ));
+    let mut step = QwenResidentStep::new(
+        projector.context(),
+        res,
+        device,
+        &opts,
+        rules_for(&bundle).unwrap(),
+    )
+    .expect("resident step");
+    step.set_kv8_chunked_prefill(true).expect("kv8 chunked");
+    let free = projector.context().memory_info().expect("mem info").free;
+    let verdict = step
+        .admit_prefill(
+            PrefillBudget {
+                device_free: free.saturating_sub(512 << 20),
+                extras: Vec::new(),
+            },
+            false,
+            false,
+            false,
+        )
+        .expect("admit prefill");
+    assert!(
+        matches!(
+            verdict,
+            crate::family::decode_step::ChunkVerdict::Ready { .. }
+        ),
+        "expected Ready prefill arena, got {verdict:?}"
+    );
+    assert!(
+        step.can_batch_window(),
+        "batched window must be enabled by default"
+    );
+    let (mut pooled, mut s0) =
+        PooledSessions::new(step, DecodeSession::default(), 4, false).expect("pooled sessions");
+    let mut s1 = pooled.new_session().expect("session 1");
+    let mut s2 = pooled.new_session().expect("session 2");
+
+    let steps = 12usize;
+    let mut solo_out = Vec::with_capacity(prompts.len());
+    for prompt in &prompts {
+        pooled
+            .reset_for_request(&mut s0, prompt.len(), Some(steps as u32), false)
+            .expect("reset solo");
+        pooled.prefill(&mut s0, prompt).expect("prefill solo");
+        let mut state = GenerationState::new(IncrementalDecoder::new(bundle.tokenizer()))
+            .with_max_tokens(steps as u32);
+        let mut toks = Vec::with_capacity(steps);
+        for _ in 0..steps {
+            let batch = pooled.decode(&mut s0, &mut state).expect("solo decode");
+            toks.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        solo_out.push(toks);
+    }
+
+    for (sess, prompt) in [
+        (&mut s0, &prompts[0]),
+        (&mut s1, &prompts[1]),
+        (&mut s2, &prompts[2]),
+    ] {
+        pooled
+            .reset_for_request(sess, prompt.len(), Some(steps as u32), false)
+            .expect("reset batched");
+        pooled.prefill(sess, prompt).expect("prefill batched");
+    }
+    let g0 = GenerationState::new(IncrementalDecoder::new(bundle.tokenizer()))
+        .with_max_tokens(steps as u32);
+    let g1 = GenerationState::new(IncrementalDecoder::new(bundle.tokenizer()))
+        .with_max_tokens(steps as u32);
+    let g2 = GenerationState::new(IncrementalDecoder::new(bundle.tokenizer()))
+        .with_max_tokens(steps as u32);
+    let mut batched_out = vec![Vec::new(); 3];
+    let mut sessions = [s0, s1, s2];
+    let mut states = [g0, g1, g2];
+    for _ in 0..steps {
+        let mut live_idx = Vec::new();
+        let mut live_s = Vec::new();
+        let mut live_g = Vec::new();
+        for ((i, s), g) in sessions.iter_mut().enumerate().zip(states.iter_mut()) {
+            if batched_out[i].len() < solo_out[i].len() {
+                live_idx.push(i);
+                live_s.push(s);
+                live_g.push(g);
+            }
+        }
+        if live_idx.len() < 2 {
+            break;
+        }
+        let batches = pooled
+            .decode_window(&mut live_s, &mut live_g)
+            .expect("batched decode window");
+        for (i, res) in live_idx.into_iter().zip(batches) {
+            let batch = res.expect("row ok");
+            batched_out[i].extend(batch.tokens);
+        }
+    }
+    for i in 0..3 {
+        let cmp = batched_out[i].len().min(solo_out[i].len());
+        assert!(cmp >= 4, "stream {i} produced too few tokens ({cmp})");
+        assert_eq!(
+            batched_out[i][..cmp],
+            solo_out[i][..cmp],
+            "batched stream {i} diverged from solo decode"
+        );
+    }
+}

@@ -25,7 +25,7 @@ use crate::{EngError, family::decode_step::state_layout::StateLayout, kernels::c
 pub(crate) struct SeqPart<'a> {
     // Declaration order is drop order: the graph that bakes in the state's addresses goes first.
     graph: Option<GraphExec<'a>>,
-    state: ResidentState,
+    pub(super) state: ResidentState,
     warmed: bool,
     report: RunReport,
     prefill_report: PrefillReport,
@@ -231,6 +231,19 @@ impl crate::family::pooled_sessions::PartHost for QwenResidentStep<'static> {
 
     fn embedding_rows(&self) -> usize {
         self.res.dims.shape.vocab
+    }
+
+    fn batched(&self) -> bool {
+        self.can_batch_window()
+    }
+
+    fn step_parts_drawn(
+        &mut self,
+        parts: &mut [&mut Self::Part],
+        tokens: &[u32],
+        samplers: &[&crate::family::sampler::Sampler],
+    ) -> Result<Vec<u32>, EngError> {
+        self.step_parts_drawn_impl(parts, tokens, samplers)
     }
 }
 

@@ -374,6 +374,10 @@ pub(crate) struct QwenResidentStep<'a> {
     /// construction.
     layout: WeightLayout,
     moe_dims: MoeDims,
+    /// Reusable device scratch for batched multi-sequence decode windows (allocated lazily on the
+    /// first multi-sequence window; zero overhead when serving one stream).
+    window: Option<crate::family::decode_step::window::WindowScratch>,
+    batched_window: bool,
     /// The prefill arena of the session: admitted ONCE by `admit_prefill` after the step is built
     /// and the cap is set, and only for a session whose pre-arena verdict passes (`needs_arena`).
     /// Declared BEFORE the state: the arena drops before the state's buffers by drop order.
@@ -743,6 +747,12 @@ impl<'a> QwenResidentStep<'a> {
             )?,
             layout: options.layout,
             moe_dims: moe_dims(&res.dims),
+            window: None,
+            batched_window: crate::family::decode_step::window::batched_window_enabled(
+                std::env::var(crate::family::decode_step::window::BATCHED_WINDOW_VAR)
+                    .ok()
+                    .as_deref(),
+            ),
             prefill: None,
             #[cfg(test)]
             chunk_kernel_class: super::prefill::ChunkKernelClass::Production,
@@ -2536,6 +2546,331 @@ impl<'a> QwenResidentStep<'a> {
     /// The last logits row as little-endian f32 bytes, for hashing without a conversion.
     pub(crate) fn row_bytes(&self) -> &[u8] {
         &self.logits_bytes
+    }
+
+    /// Whether this step can run batched multi-sequence decode windows (enabled by default;
+    /// opt-out via `Q36_BATCHED_WINDOW=0`/`false`/`off`/`no`).
+    pub(super) fn can_batch_window(&self) -> bool {
+        #[cfg(feature = "research-activation")]
+        if self.activation.borrow().is_some() {
+            return false;
+        }
+        self.batched_window
+            && self
+                .prefill
+                .as_ref()
+                .is_some_and(|a| a.m_sess() >= crate::family::decode_step::window::WINDOW_MAX_ROWS)
+            && self.layout == WeightLayout::Native
+            && matches!(
+                self.globals.embed,
+                super::resources::GlobalWeight::Native(_)
+            )
+            && !self.tiered_mode
+            && self.res.paged.is_none()
+            && self.res.sparse.is_none()
+            && !self.head_is_tiled()
+            && !self.moe_is_tiled()
+            && self.shortlist_on
+            && self.marks.is_none()
+            && !self.sync_each
+            && !self.route_capture
+            && !self.route_stage_on
+            && !super::super::trace::trace_enabled()
+    }
+
+    /// Steps two or more sequence parts together in batched windows of up to 16 rows and draws
+    /// each sequence's next token on the device from its own sampler.
+    pub(super) fn step_parts_drawn_impl(
+        &mut self,
+        parts: &mut [&mut seq_part::SeqPart<'a>],
+        tokens: &[u32],
+        samplers: &[&Sampler],
+    ) -> Result<Vec<u32>, EngError> {
+        use crate::family::decode_step::window::{
+            WINDOW_MAX_ROWS, WindowScratch, window_chunk_ranges,
+        };
+
+        let total = parts.len();
+        if total < 2 || total != tokens.len() || total != samplers.len() {
+            return Err(EngError::BadRequest(
+                "window decode requires at least 2 parts with matching tokens and samplers"
+                    .to_owned(),
+            ));
+        }
+        let kv_mode = self.state.layout().kv.mode;
+        let HeadWeight::Native(head) = self.globals.head else {
+            return Err(EngError::BadRequest(
+                "window decode requires a native head weight".to_owned(),
+            ));
+        };
+        let super::resources::GlobalWeight::Native(embed) = self.globals.embed else {
+            return Err(EngError::BadRequest(
+                "window decode requires a native embedding table".to_owned(),
+            ));
+        };
+        if self.prefill.is_none() {
+            return Err(EngError::BadRequest(
+                "window decode requires an admitted prefill arena".to_owned(),
+            ));
+        }
+        // Pre-validate every part and ensure WindowScratch once across the whole window before
+        // launching chunk 0, so a late-chunk validation or OOM failure never leaves an earlier
+        // chunk committed.
+        let mut positions = Vec::with_capacity(total);
+        let mut ids_i32 = Vec::with_capacity(total);
+        let mut step_params = Vec::with_capacity(total);
+        for (part, &tok) in parts.iter().zip(tokens) {
+            check_token_id(tok, self.widths.verdict)?;
+            part.state.check_block(&self.stream)?;
+            if part.state.layout().kv.mode != kv_mode {
+                return Err(EngError::BadRequest(
+                    "window decode: part KV mode differs from step".to_owned(),
+                ));
+            }
+            let pos = part.state.tokens();
+            if pos >= part.cells() {
+                return Err(EngError::ContextLimit(format!(
+                    "window decode: position {pos} reaches {} cells",
+                    part.cells()
+                )));
+            }
+            let tok_i = i32::try_from(tok).map_err(|_| {
+                EngError::BadRequest(format!("window decode: token {tok} overflows i32"))
+            })?;
+            let pos_i = i32::try_from(pos).map_err(|_| {
+                EngError::BadRequest(format!("window decode: position {pos} overflows i32"))
+            })?;
+            step_params.push(StepParams::new(tok_i, pos_i)?);
+            positions.push(pos);
+            ids_i32.push(tok_i);
+        }
+        let delta_layers = self.state.layout().delta.layers;
+        let attn_layers = self.state.layout().kv.layers;
+        WindowScratch::ensure(
+            &mut self.window,
+            self.context,
+            total.min(WINDOW_MAX_ROWS),
+            self.rules.sampler_vocab,
+            head.n_rows(),
+            delta_layers,
+            attn_layers,
+        )?;
+        let mut drawn = Vec::with_capacity(total);
+        for (start, len) in window_chunk_ranges(total) {
+            let chunk = self.step_window_sub(
+                &mut parts[start..start + len],
+                &ids_i32[start..start + len],
+                &positions[start..start + len],
+                &step_params[start..start + len],
+                &samplers[start..start + len],
+                head,
+                embed,
+                kv_mode,
+            )?;
+            drawn.extend(chunk);
+        }
+        Ok(drawn)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_window_sub(
+        &mut self,
+        parts: &mut [&mut seq_part::SeqPart<'a>],
+        ids_i32: &[i32],
+        positions: &[usize],
+        step_params: &[StepParams],
+        samplers: &[&Sampler],
+        head: &'a crate::kernels::cuda::NativeWeight,
+        embed: &'a crate::kernels::cuda::NativeWeight,
+        kv_mode: KvMode,
+    ) -> Result<Vec<u32>, EngError> {
+        use super::prefill::{
+            ChunkBufs, ChunkModel, ChunkRows, ChunkRun, ChunkViews, ChunkWeights, WindowTables,
+            run_window_body,
+        };
+        use super::prefill_plan::ChunkSlot;
+        use crate::family::decode_step::{draw::route, state_layout::Plane};
+        use crate::kernels::cuda::resident::multi_row::KvRow;
+
+        let m = parts.len();
+        let delta_layers = self.state.layout().delta.layers;
+        let attn_layers = self.state.layout().kv.layers;
+        let arena = self.prefill.as_ref().expect("checked in caller");
+        let window = self.window.as_ref().expect("ensured in caller");
+        let views = ChunkViews::new(arena.list(), arena.arena())?;
+        let ids_range = views.get(ChunkSlot::IdsTok)?;
+        let bufs = ChunkBufs::new(
+            views,
+            arena.part().range(0, arena.part_bytes())?,
+            arena.facts(),
+            arena.m_sess(),
+        )?;
+        let weights = ChunkWeights::new(self.mixers.weights(), &self.moe, embed);
+        let model = ChunkModel::new(&self.res.table, &self.res.geometry, &self.res.dims, weights)?;
+        let chunk_rows = ChunkRows::new(0, m, m, arena.m_sess())?;
+        let run = ChunkRun::new(&self.state, &model, &bufs, chunk_rows)?;
+
+        // Enqueue every sequence's StepParams and state book entry; any failure from here poisons
+        // every part in the window.
+        self.started = true;
+        for (enqueued, (part, params)) in parts.iter_mut().zip(step_params).enumerate() {
+            if let Err(err) = part
+                .state
+                .write_step_params_enqueue(&self.stream, params)
+                .and_then(|()| part.state.enqueue_rows(STEP_ROWS).map(|_| ()))
+            {
+                for p in parts.iter_mut().take(enqueued + 1) {
+                    p.state.poison();
+                }
+                return Err(err);
+            }
+        }
+
+        let outcome: Result<(Vec<u32>, i32, Vec<i32>), EngError> = (|| {
+            window.status.write_at_enqueue(&self.stream, 0, &[0u8; 4])?;
+            let id_bytes: Vec<u8> = ids_i32.iter().flat_map(|id| id.to_le_bytes()).collect();
+            ids_range
+                .buffer()
+                .write_at_enqueue(&self.stream, ids_range.offset(), &id_bytes)?;
+
+            let mut state_layers = Vec::with_capacity(delta_layers * 2);
+            for ord in 0..delta_layers {
+                let mut row_ranges = Vec::with_capacity(m);
+                for part in parts.iter() {
+                    row_ranges.push(part.state.delta_conv(0, ord)?);
+                }
+                state_layers.push(row_ranges);
+            }
+            for ord in 0..delta_layers {
+                let mut row_ranges = Vec::with_capacity(m);
+                for part in parts.iter() {
+                    row_ranges.push(part.state.delta_rec(0, ord)?);
+                }
+                state_layers.push(row_ranges);
+            }
+            let mut state_built = self.context.state_rows_layers(
+                &self.stream,
+                &window.state_tables,
+                &state_layers,
+            )?;
+            let rec = state_built.split_off(delta_layers);
+            let conv = state_built;
+
+            let mut kv_layers = Vec::with_capacity(attn_layers);
+            for ord in 0..attn_layers {
+                let mut rows = Vec::with_capacity(m);
+                for part in parts.iter() {
+                    let k_codes = part.state.kv_plane(ord, Plane::K)?;
+                    let v_codes = part.state.kv_plane(ord, Plane::V)?;
+                    let (k_scales, v_scales) = match kv_mode {
+                        KvMode::Int8G32 => (
+                            part.state.kv_plane(ord, Plane::KScales)?,
+                            part.state.kv_plane(ord, Plane::VScales)?,
+                        ),
+                        KvMode::Fp16 => (k_codes, v_codes),
+                    };
+                    rows.push(KvRow {
+                        k_codes,
+                        k_scales,
+                        v_codes,
+                        v_scales,
+                        step: part.state.word(Word::StepParams)?,
+                        cells: part.cells(),
+                    });
+                }
+                kv_layers.push(rows);
+            }
+            let kv = self
+                .context
+                .kv_rows_layers(&self.stream, &window.kv_tables, &kv_layers)?;
+
+            let tables = WindowTables {
+                conv,
+                rec,
+                kv,
+                kv_mode,
+            };
+            let launch = Launch {
+                ctx: self.context,
+                stream: &self.stream,
+            };
+            let status_range = window.status.range(0, size_of::<i32>())?;
+            run_window_body(&launch, &run, status_range, &tables)?;
+
+            let norm_w = self
+                .globals
+                .output_norm
+                .range(0, self.globals.output_norm.bytes())?;
+            self.context.add_rmsnorm_q8(
+                &self.stream,
+                AddNormQ8Call {
+                    rows: m,
+                    n: self.res.geometry.hidden,
+                    eps: self.res.geometry.eps,
+                    h: run.views().get(ChunkSlot::Hidden)?,
+                    delta: None,
+                    weight: norm_w,
+                    norm_out: run.views().get(ChunkSlot::X)?,
+                    q8: run.views().get(ChunkSlot::Q8X)?,
+                },
+            )?;
+            let logits_range = window.logits.range(0, m * window.head_rows * F32)?;
+            self.context.matvec_native_invariant(
+                &self.stream,
+                head,
+                run.views().get(ChunkSlot::Q8X)?,
+                logits_range,
+                m,
+            )?;
+            let routes: Vec<_> = positions
+                .iter()
+                .zip(samplers)
+                .map(|(&pos, sampler)| {
+                    route(
+                        sampler,
+                        pos as u64,
+                        shortlist::WIDE_K,
+                        self.rules.sampler_vocab,
+                    )
+                })
+                .collect();
+            let drawn = window
+                .draw
+                .draw(self.context, &self.stream, &window.logits, &routes)?;
+
+            let mut win_word = [0u8; 4];
+            window.status.read_at(&self.stream, 0, &mut win_word)?;
+            let win_status = i32::from_le_bytes(win_word);
+            let mut part_statuses = Vec::with_capacity(m);
+            for part in parts.iter() {
+                part_statuses.push(part.state.read_step_status(&self.stream)?);
+            }
+            Ok((drawn, win_status, part_statuses))
+        })();
+
+        match outcome {
+            Ok((drawn, win_status, part_statuses)) => {
+                if let Some(fault) = std::iter::once(win_status)
+                    .chain(part_statuses)
+                    .find(|&s| s != 0)
+                {
+                    for part in parts.iter_mut() {
+                        part.state.poison();
+                    }
+                    return Err(crate::family::graph_state::book::status_error(fault));
+                }
+                for part in parts.iter_mut() {
+                    part.state.commit_step(STEP_ROWS, 0)?;
+                }
+                Ok(drawn)
+            }
+            Err(err) => {
+                for part in parts.iter_mut() {
+                    part.state.poison();
+                }
+                Err(err)
+            }
+        }
     }
 }
 

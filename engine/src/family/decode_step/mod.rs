@@ -56,3 +56,4 @@ pub(crate) mod state_layout;
 pub(crate) mod verdict;
 #[cfg(test)]
 mod verdict_tests;
+pub(crate) mod window;

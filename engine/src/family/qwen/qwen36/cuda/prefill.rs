@@ -17,7 +17,7 @@ use super::{
     card_expert_timing::RoutedTiming,
     dims::{KvMode, StepDims},
     mixer::tail_extent,
-    mixer_shapes::{attn_q8_shape, kv8_shape},
+    mixer_shapes::{attn_q8_shape, delta_shape, kv8_shape},
     mixer_weights::{DenseWeight, LayerWeights, MixerWeights},
     moe::{MoeLayerWeights, StackWeights},
     prefill_driver::Kv8Staging,
@@ -63,9 +63,14 @@ use crate::{
             attn_prep::RopeParams,
             embed::EmbedNativeCall,
             gdn_conv::{ConvCall, ConvShape},
+            gdn_delta::{DeltaShape, DeltaWeights},
             kv8_append::Kv8Data,
             matvec_q::QuantType,
             moe_combine::{CombineCall, CombineOut, SharedTerm},
+            multi_row::{
+                Append16MultiCall, AppendMultiCall, ConvMultiCall, DecodeMultiCall, DeltaMultiCall,
+                KvRows, PrepMultiCall, StateRows,
+            },
             router::{RouterCall, RouterOut, RouterShape, RouterWeights},
             sparse_sketch::{SparseSketchData, SparseSketchShape},
         },
@@ -3644,6 +3649,200 @@ pub(super) fn run_chunk_body(launch: &Launch<'_>, run: &ChunkRun<'_, '_>) -> Res
         );
         for (ms, name, n) in &lines {
             eprintln!("  {name}: {ms:.1} ms ({n} marks)");
+        }
+    }
+    Ok(())
+}
+
+/// Per-layer device pointer tables for a batched multi-sequence decode window.
+pub(super) struct WindowTables<'a> {
+    pub(super) conv: Vec<StateRows<'a>>,
+    pub(super) rec: Vec<StateRows<'a>>,
+    pub(super) kv: Vec<KvRows<'a>>,
+    pub(super) kv_mode: KvMode,
+}
+
+fn window_kv_scratch<'a>(
+    run: &ChunkRun<'a, '_>,
+    kv_mode: KvMode,
+) -> Result<(AttnSplit, DeviceRange<'a>, DeviceRange<'a>, DeviceRange<'a>), EngError> {
+    let g = run.model.geometry;
+    let m = run.rows.m();
+    let split = match kv_mode {
+        KvMode::Int8G32 => AttnSplit::Q8,
+        KvMode::Fp16 => AttnSplit::STAGE1,
+    };
+    let part_bytes = attn_q8_part_bytes(m, g.attn.heads_kv, g.attn.head_dim, split.max_splits)?;
+    let kv_bytes = m
+        .checked_mul(g.attn.heads_kv)
+        .and_then(|v| v.checked_mul(g.attn.head_dim))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| EngError::MemoryPlan("window decode: kv row scratch overflows".into()))?;
+    let k_off = part_bytes.next_multiple_of(16);
+    let v_off = k_off
+        .checked_add(kv_bytes)
+        .map(|o| o.next_multiple_of(16))
+        .ok_or_else(|| EngError::MemoryPlan("window decode: kv scratch offset overflows".into()))?;
+    let part = part_view(run.bufs.part, 0, part_bytes)?;
+    let k_rows = part_view(run.bufs.part, k_off, kv_bytes)?;
+    let v_rows = part_view(run.bufs.part, v_off, kv_bytes)?;
+    Ok((split, part, k_rows, v_rows))
+}
+
+/// Runs the embedding and all transformer layers of a batched multi-sequence decode window,
+/// reusing the chunk prefill arena and projections while dispatching the four per-sequence state
+/// stages through the `multi_row` kernels.
+pub(super) fn run_window_body(
+    launch: &Launch<'_>,
+    run: &ChunkRun<'_, '_>,
+    status: DeviceRange<'_>,
+    tables: &WindowTables<'_>,
+) -> Result<(), EngError> {
+    let m = run.rows.m();
+    let g = run.model.geometry;
+    let (split, part, k_rows, v_rows) = window_kv_scratch(run, tables.kv_mode)?;
+    chunk_embed(launch, run, status)?;
+    for layer in 0..run.model.layers {
+        let slot = run.model.table.slot(layer)?;
+        let moe = match &run.model.weights {
+            ChunkWeights::Native { moe, .. } => LayerMoe::Native(chunk_layer(moe, layer)?),
+        };
+        let ctx = LayerCtx {
+            launch,
+            weights: run.model.weights.mixer().layer_weights(layer)?,
+            moe,
+            ord: slot.ordinal,
+            layer,
+            kind: slot.kind,
+            status,
+            q8x: Q8Cursor::default(),
+        };
+        for stage in layer_stages(slot.kind)? {
+            match stage {
+                Stage::NormA => norm_a(run, &ctx)?,
+                Stage::QuantA => quant_a(run, &ctx)?,
+                Stage::DeltaProj => delta_proj(run, &ctx)?,
+                Stage::Conv => launch.ctx.gdn_conv_multi(
+                    launch.stream,
+                    ConvMultiCall {
+                        shape: ConvShape {
+                            m,
+                            channels: g.delta.channels,
+                            ld: g.delta.ld,
+                        },
+                        proj: run.v(ChunkSlot::ProjD)?,
+                        weights: ctx.weights.raw(Role::SsmConv1d)?,
+                        states: &tables.conv[ctx.ord],
+                        out: run.v(ChunkSlot::ConvOut)?,
+                    },
+                )?,
+                Stage::Scan => launch.ctx.gdn_delta_multi(
+                    launch.stream,
+                    DeltaMultiCall {
+                        shape: DeltaShape {
+                            m,
+                            ..delta_shape(g)
+                        },
+                        eps: g.eps,
+                        conv: run.v(ChunkSlot::ConvOut)?,
+                        proj: run.v(ChunkSlot::ProjD)?,
+                        weights: DeltaWeights {
+                            a: ctx.weights.raw(Role::SsmA)?,
+                            dt_bias: ctx.weights.raw(Role::SsmDtBias)?,
+                            norm_w: ctx.weights.raw(Role::SsmNorm)?,
+                        },
+                        states: &tables.rec[ctx.ord],
+                        out: run.v(ChunkSlot::OOut)?,
+                    },
+                )?,
+                Stage::QuantDOut => quant_d_out(run, &ctx)?,
+                Stage::SsmOut => ssm_out(run, &ctx)?,
+                Stage::AttnProj => attn_proj(run, &ctx)?,
+                Stage::Prep => {
+                    let kv_rows = &tables.kv[ctx.ord];
+                    let a = &g.attn;
+                    launch.ctx.attn_prep_multi(
+                        launch.stream,
+                        PrepMultiCall {
+                            n_head: a.heads_q,
+                            n_kv_head: a.heads_kv,
+                            n_rot: a.n_rot,
+                            ld: a.ld,
+                            rope: RopeParams {
+                                eps: g.eps,
+                                rope_base: a.rope_base,
+                            },
+                            proj: run.v(ChunkSlot::ProjA)?,
+                            q_norm: ctx.weights.raw(Role::AttnQNorm)?,
+                            k_norm: ctx.weights.raw(Role::AttnKNorm)?,
+                            k_rows,
+                            v_rows,
+                            q: run.v(ChunkSlot::Q)?,
+                            rows: kv_rows,
+                        },
+                    )?;
+                    match tables.kv_mode {
+                        KvMode::Int8G32 => launch.ctx.kv8_append_multi(
+                            launch.stream,
+                            AppendMultiCall {
+                                shape: kv8_shape(g, 1),
+                                k: k_rows,
+                                v: v_rows,
+                                rows: kv_rows,
+                            },
+                        )?,
+                        KvMode::Fp16 => launch.ctx.kv16_append_multi(
+                            launch.stream,
+                            Append16MultiCall {
+                                n_kv_head: a.heads_kv,
+                                head_dim: a.head_dim,
+                                k: k_rows,
+                                v: v_rows,
+                                rows: kv_rows,
+                            },
+                        )?,
+                    }
+                }
+                Stage::Flash => {
+                    let mut shape = attn_q8_shape(g, 1);
+                    shape.m = m;
+                    let call = DecodeMultiCall {
+                        shape,
+                        span: AttnSpan::FULL,
+                        split,
+                        scale: g.attn.scale,
+                        q: run.v(ChunkSlot::Q)?,
+                        proj: Some(run.v(ChunkSlot::ProjA)?),
+                        rows: &tables.kv[ctx.ord],
+                        part,
+                        out: run.v(ChunkSlot::AttnOut)?,
+                    };
+                    match tables.kv_mode {
+                        KvMode::Int8G32 => launch.ctx.attn_decode_q8_multi(launch.stream, call)?,
+                        KvMode::Fp16 => launch.ctx.attn_decode_multi(launch.stream, call)?,
+                    }
+                }
+                Stage::QuantAOut => quant_a_out(run, &ctx)?,
+                Stage::AttnOut => attn_out(run, &ctx)?,
+                Stage::NormF => norm_f(run, &ctx)?,
+                Stage::Route => chunk_route(run, &ctx)?,
+                Stage::Moe => chunk_moe(run, &ctx, None)?,
+                stage @ (Stage::MoeStart
+                | Stage::MoeShared
+                | Stage::MoeStage
+                | Stage::MoeScatter
+                | Stage::MoeBankUp
+                | Stage::MoeColdUp
+                | Stage::MoeSwiglu
+                | Stage::MoeGather
+                | Stage::MoeBankDown
+                | Stage::MoeColdDown
+                | Stage::MoeCombine) => {
+                    return Err(EngError::BadRequest(format!(
+                        "window decode: {stage:?} is a timing label, not a runnable stage"
+                    )));
+                }
+            }
         }
     }
     Ok(())

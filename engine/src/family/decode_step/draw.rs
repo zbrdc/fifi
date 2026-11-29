@@ -110,6 +110,7 @@ pub(crate) struct DrawBuffers {
     probs: DeviceBuffer,
     rows: usize,
     vocab: usize,
+    ld: usize,
     width: usize,
 }
 
@@ -120,6 +121,23 @@ impl DrawBuffers {
         vocab: usize,
         width: usize,
     ) -> Result<Self, EngError> {
+        Self::new_strided(ctx, rows, vocab, vocab, width)
+    }
+
+    /// As [`Self::new`] when the head matrix has padded rows (`ld >= vocab`): each logits row is
+    /// `ld` floats apart while the sampler ranks and draws only from `0..vocab`.
+    pub(crate) fn new_strided(
+        ctx: &CudaContext,
+        rows: usize,
+        vocab: usize,
+        ld: usize,
+        width: usize,
+    ) -> Result<Self, EngError> {
+        if ld < vocab {
+            return Err(EngError::BadRequest(format!(
+                "draw buffers: row stride {ld} is below sampler vocab {vocab}"
+            )));
+        }
         let ranking = shortlist::shape(width)?;
         Ok(Self {
             scratch: ctx.allocate(rows * ranking.result_offset)?,
@@ -128,6 +146,7 @@ impl DrawBuffers {
             probs: ctx.allocate(vocab * 4)?,
             rows,
             vocab,
+            ld,
             width,
         })
     }
@@ -148,23 +167,32 @@ impl DrawBuffers {
                 self.rows
             )));
         }
-        let (vocab, width) = (self.vocab, self.width);
+        let (vocab, ld, width) = (self.vocab, self.ld, self.width);
         let ranking = shortlist::shape(width)?;
-        self.words
-            .write_at_enqueue(stream, 0, &vec![0u8; m * WORD_BYTES])?;
-        ctx.shortlist_rows(
-            stream,
-            ShortlistRowsCall {
-                k: width,
-                m,
-                n: vocab,
-                ld: vocab,
-                logits: logits.range(0, m * vocab * 4)?,
-                scratch: self.scratch.range(0, m * ranking.result_offset)?,
-                scratch_stride: ranking.result_offset,
-                out: self.records.range(0, m * ranking.part_bytes)?,
-            },
-        )?;
+        let zero_stack = [0u8; 16 * WORD_BYTES];
+        let zero_bytes = m * WORD_BYTES;
+        if zero_bytes <= zero_stack.len() {
+            self.words
+                .write_at_enqueue(stream, 0, &zero_stack[..zero_bytes])?;
+        } else {
+            self.words
+                .write_at_enqueue(stream, 0, &vec![0u8; zero_bytes])?;
+        }
+        if routes.iter().any(|r| matches!(r, DrawRoute::Shortlist(_))) {
+            ctx.shortlist_rows(
+                stream,
+                ShortlistRowsCall {
+                    k: width,
+                    m,
+                    n: vocab,
+                    ld,
+                    logits: logits.range(0, m * ld * 4)?,
+                    scratch: self.scratch.range(0, m * ranking.result_offset)?,
+                    scratch_stride: ranking.result_offset,
+                    out: self.records.range(0, m * ranking.part_bytes)?,
+                },
+            )?;
+        }
         for (row, route) in routes.iter().enumerate() {
             let word = row * WORD_BYTES;
             let (token, logprob, status) = (
@@ -196,7 +224,7 @@ impl DrawBuffers {
                             logprob,
                             status,
                             probs: self.probs.range(0, vocab * 4)?,
-                            logits: logits.range(row * vocab * 4, vocab * 4)?,
+                            logits: logits.range(row * ld * 4, vocab * 4)?,
                             n: vocab,
                             params: *params,
                         },

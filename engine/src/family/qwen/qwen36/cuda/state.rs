@@ -550,6 +550,28 @@ impl ResidentState {
         Ok(())
     }
 
+    /// Stream-ordered non-blocking twin of [`Self::write_step_params`] for batched windows.
+    pub(crate) fn write_step_params_enqueue(
+        &mut self,
+        stream: &DeviceStream,
+        params: &StepParams,
+    ) -> Result<(), EngError> {
+        self.book.begin_write_params(stream.id(), params)?;
+        self.words
+            .write_at_enqueue(stream, Word::StepParams.offset(), &params.to_bytes())
+            .inspect_err(|_| self.book.poison())?;
+        self.book.params_written();
+        Ok(())
+    }
+
+    /// Reads this sequence's `StepParams.status` word on `stream`.
+    pub(crate) fn read_step_status(&self, stream: &DeviceStream) -> Result<i32, EngError> {
+        let mut word = [0u8; 4];
+        self.words
+            .read_at(stream, Word::StepParams.offset() + OFFSET_STATUS, &mut word)?;
+        Ok(i32::from_le_bytes(word))
+    }
+
     pub(crate) fn check_block(&self, stream: &DeviceStream) -> Result<(), EngError> {
         self.book.begin_block(stream.id())
     }

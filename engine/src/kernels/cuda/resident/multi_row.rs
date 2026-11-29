@@ -50,8 +50,9 @@ use crate::kernels::cuda::resident::gdn_delta::{
 use crate::kernels::cuda::resident::kv8_append::{GROUP as QUANT_GROUP, Kv8CodeScale, Kv8Shape};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
-/// Bytes of one row record of a KV table, and of the step block a row names.
+/// Bytes of one row record of a KV table, one pointer entry of a state table, and of the step block a row names.
 pub(crate) const ROW_RECORD_BYTES: usize = KV_ROW_BYTES;
+pub(crate) const STATE_TABLE_ENTRY_BYTES: usize = STATE_ENTRY_BYTES;
 pub(crate) const STEP_BLOCK_BYTES: usize = STEP_BYTES;
 
 fn rule(tag: &str, detail: &str) -> EngError {
@@ -69,9 +70,16 @@ fn check_rows_count(n: usize) -> Result<(), EngError> {
     }
 }
 
+/// Where the pointers of a [`StateRows`] sit on the device: a buffer of its own, or a range of a
+/// buffer the caller keeps and rewrites per step.
+enum StateTable<'b> {
+    Owned(DeviceBuffer),
+    Placed(DeviceRange<'b>),
+}
+
 /// The addresses of `n` state ranges of one layer, one per row, in a device table.
 pub(crate) struct StateRows<'b> {
-    table: DeviceBuffer,
+    table: StateTable<'b>,
     ranges: Vec<DeviceRange<'b>>,
 }
 
@@ -79,6 +87,14 @@ impl<'b> StateRows<'b> {
     /// Rows in the table.
     pub(crate) fn len(&self) -> usize {
         self.ranges.len()
+    }
+
+    /// The `n` state pointers as a device range.
+    fn range(&self) -> Result<DeviceRange<'_>, EngError> {
+        match &self.table {
+            StateTable::Owned(buffer) => buffer.range(0, self.ranges.len() * STATE_ENTRY_BYTES),
+            StateTable::Placed(range) => Ok(*range),
+        }
     }
 }
 
@@ -136,11 +152,51 @@ impl CudaContext {
         &self,
         ranges: &[DeviceRange<'b>],
     ) -> Result<StateRows<'b>, EngError> {
+        let bytes = self.state_table_bytes(ranges)?;
+        Ok(StateRows {
+            table: StateTable::Owned(self.upload(&bytes)?),
+            ranges: ranges.to_vec(),
+        })
+    }
+
+    /// Writes the state pointer tables of several layers into `table`, one after the other from
+    /// byte 0, in one stream-ordered copy, and returns one [`StateRows`] per layer.
+    pub(crate) fn state_rows_layers<'b>(
+        &self,
+        stream: &DeviceStream,
+        table: &'b DeviceBuffer,
+        layers: &[Vec<DeviceRange<'b>>],
+    ) -> Result<Vec<StateRows<'b>>, EngError> {
+        let mut bytes = Vec::new();
+        let mut spans = Vec::with_capacity(layers.len());
+        for ranges in layers {
+            let at = bytes.len();
+            bytes.extend_from_slice(&self.state_table_bytes(ranges)?);
+            spans.push((at, ranges.len() * STATE_ENTRY_BYTES));
+        }
+        if bytes.is_empty() {
+            return Err(rule("rows", "no layer has a state row"));
+        }
+        table.write_at_enqueue(stream, 0, &bytes)?;
+        layers
+            .iter()
+            .zip(spans)
+            .map(|(ranges, (at, len))| {
+                Ok(StateRows {
+                    table: StateTable::Placed(table.range(at, len)?),
+                    ranges: ranges.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn state_table_bytes(&self, ranges: &[DeviceRange<'_>]) -> Result<Vec<u8>, EngError> {
         check_rows_count(ranges.len())?;
         let mut bytes = Vec::with_capacity(ranges.len() * STATE_ENTRY_BYTES);
         for range in ranges {
             require_fit("state", range, 4, 4)?;
-            bytes.extend_from_slice(&self.raw_range(range)?.address().addr().to_le_bytes());
+            bytes
+                .extend_from_slice(&(self.raw_range(range)?.address().addr() as u64).to_le_bytes());
         }
         let claims: Vec<Claim<'_>> = ranges
             .iter()
@@ -151,10 +207,7 @@ impl CudaContext {
                 require_apart(claim, other)?;
             }
         }
-        Ok(StateRows {
-            table: self.upload(&bytes)?,
-            ranges: ranges.to_vec(),
-        })
+        Ok(bytes)
     }
 
     /// Writes the table of `rows`, one KV record per row. Refused as `BadRequest` for no rows,
@@ -477,7 +530,7 @@ impl CudaContext {
         let raw = ConvMultiRaw {
             proj: self.raw_range(&call.proj)?,
             w: self.raw_range(&call.weights)?,
-            states: self.raw_range(&call.states.table.range(0, n * STATE_ENTRY_BYTES)?)?,
+            states: self.raw_range(&call.states.range()?)?,
             out: self.raw_range(&call.out)?,
             n,
             ld: call.shape.ld,
@@ -526,7 +579,7 @@ impl CudaContext {
             a: self.raw_range(&call.weights.a)?,
             dt_bias: self.raw_range(&call.weights.dt_bias)?,
             norm_w: self.raw_range(&call.weights.norm_w)?,
-            states: self.raw_range(&call.states.table.range(0, n * STATE_ENTRY_BYTES)?)?,
+            states: self.raw_range(&call.states.range()?)?,
             out: self.raw_range(&call.out)?,
             n,
             conv_ld: call.shape.conv_ld,
