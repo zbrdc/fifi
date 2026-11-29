@@ -270,7 +270,7 @@ fn new_validates_the_step_inputs_before_it_touches_the_context() {
     for allocation in [
         "context.stream()",
         "ResidentState::allocate",
-        "context.event()",
+        "context.host_sync_event()",
         "context.pinned_word()",
         ".arena(",
         "vec![",

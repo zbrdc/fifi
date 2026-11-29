@@ -231,6 +231,8 @@ unsafe extern "C" {
     fn stream_synchronize_raw(stream: *mut c_void, out_stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_event_create"]
     fn event_create_raw(out_event: *mut *mut c_void, out_stage: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_event_create_blocking"]
+    fn event_create_blocking_raw(out_event: *mut *mut c_void, out_stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_event_destroy"]
     fn event_destroy_ffi(event: *mut c_void, out_stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_event_record"]
@@ -382,10 +384,22 @@ pub(in crate::kernels::cuda) fn event_create() -> Result<RawEvent, DeviceFailure
         .ok_or_else(invalid_argument)
 }
 
+pub(in crate::kernels::cuda) fn event_create_blocking() -> Result<RawEvent, DeviceFailure> {
+    let mut handle: *mut c_void = std::ptr::null_mut();
+    let mut stage = STAGE_NONE;
+    // SAFETY: `handle` and `stage` are live, writable values for the call. The
+    // adapter writes a handle only on success.
+    let status = unsafe { event_create_blocking_raw(&mut handle, &mut stage) };
+    checked(status, stage)?;
+    NonNull::new(handle)
+        .map(RawEvent)
+        .ok_or_else(invalid_argument)
+}
+
 pub(in crate::kernels::cuda) fn event_destroy(event: RawEvent) -> Result<(), DeviceFailure> {
     let mut stage = STAGE_NONE;
-    // SAFETY: `event` came from `event_create` and is consumed here, so it is
-    // destroyed at most once. CUDA releases an event that is still recorded
+    // SAFETY: `event` came from `event_create` or `event_create_blocking` and is consumed here,
+    // so it is destroyed at most once. CUDA releases an event that is still recorded
     // when its work completes.
     let status = unsafe { event_destroy_ffi(event.0.as_ptr(), &mut stage) };
     checked(status, stage)

@@ -96,6 +96,11 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
             .and_then(|action| crate::capability::cli::run(&action))
             .map_err(StartupError);
     }
+    // Configure CUDA device scheduling before `build_config` (which can probe CUDA memory
+    // for hub model selection) or `start_engines` initializes any primary context.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    crate::kernels::cuda::configure_blocking_sync_from_env()
+        .map_err(|error| StartupError(error.describe()))?;
     // `--purge-kv-cache` empties the on-disk prefix cache directory of each Qwen3.6 engine,
     // then the server starts as usual.
     let purge_kv_cache = args.iter().any(|arg| arg == "--purge-kv-cache");

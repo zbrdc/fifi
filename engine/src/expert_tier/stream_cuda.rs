@@ -106,7 +106,7 @@ impl CudaStreamBank {
             transfer: ctx.stream()?,
             compute: ctx.stream()?,
             ready: ctx.event()?,
-            done: ctx.event()?,
+            done: ctx.host_sync_event()?,
             parts: Vec::new(),
             used: 0,
             scratch_limit,
@@ -454,7 +454,7 @@ mod tests {
         id: ExpertId,
         out: &mut PinnedBuf,
     ) -> Result<DeviceEvent, EngError> {
-        let done = ctx.event()?;
+        let done = ctx.host_sync_event()?;
         let part = lease.part(id, 0)?;
         ctx.copy_to_pinned(lease.stream(), part.data, out, 0)?;
         lease.stream().record(&done)?;

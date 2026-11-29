@@ -425,6 +425,7 @@ impl CudaContext {
             operation: INITIALIZE_OPERATION,
             message: format!("CUDA device {device} does not fit a device ordinal"),
         })?;
+        super::ensure_blocking_sync_for_device(ordinal)?;
         let lease = Lease::acquire_on(&SLOTS, &TERMINAL, ordinal)?;
         let _dispatch = enter_on(ordinal)?;
         let workspace = Workspace::allocate(&lease, caps)?;

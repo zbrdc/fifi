@@ -73,7 +73,7 @@ impl ColdStaging {
         for _ in 0..COLD_RING_DEPTH {
             ring.push(RingSlot {
                 buf: ctx.pinned_buf(slot_bytes)?,
-                event: ctx.event()?,
+                event: ctx.host_sync_event()?,
                 pending: false,
             });
         }
@@ -285,7 +285,7 @@ impl FillQueue {
     pub(super) fn new(ctx: &CudaContext) -> Result<Self, EngError> {
         Ok(Self {
             stream: ctx.stream()?,
-            event: ctx.event()?,
+            event: ctx.host_sync_event()?,
             queued: false,
         })
     }
@@ -628,7 +628,7 @@ impl<'w> TieredRuntime<'w> {
         let event = match &self.route.event {
             Some(event) => event,
             None => {
-                self.route.event = Some(ctx.event()?);
+                self.route.event = Some(ctx.host_sync_event()?);
                 self.route.event.as_ref().expect("just created")
             }
         };
@@ -768,7 +768,7 @@ impl<'w> TieredRuntime<'w> {
             let event = match &self.route.partial_event {
                 Some(event) => event,
                 None => {
-                    self.route.partial_event = Some(ctx.event()?);
+                    self.route.partial_event = Some(ctx.host_sync_event()?);
                     self.route.partial_event.as_ref().expect("just created")
                 }
             };

@@ -40,7 +40,7 @@ impl TransferSlot {
             dirty: Cell::new(false),
             device: context.allocate(bytes)?,
             pinned: context.pinned_buf(bytes)?,
-            event: context.event()?,
+            event: context.host_sync_event()?,
         })
     }
 }

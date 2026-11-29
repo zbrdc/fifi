@@ -405,7 +405,7 @@ impl<'c, 's> Frame<'c, 's> {
         )?;
         #[cfg(test)]
         tests::profile::project_end(self.stream, &mut timer)?;
-        let projected = self.ctx.event()?;
+        let projected = self.ctx.host_sync_event()?;
         self.stream.record(&projected)?;
         status.check(self.stream, &projected)?;
         #[cfg(test)]
@@ -504,7 +504,7 @@ impl<'c, 's> Frame<'c, 's> {
                 "deferred output requires its attention health observation",
             ));
         };
-        let event = self.ctx.event()?;
+        let event = self.ctx.host_sync_event()?;
         self.stream.record(&event)?;
         event.synchronize()?;
         let mut flag = [0; 4];

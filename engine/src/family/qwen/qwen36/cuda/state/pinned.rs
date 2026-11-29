@@ -126,7 +126,7 @@ impl PrefixPinPool {
         }
         Ok(Self {
             slots,
-            event: ctx.event()?,
+            event: ctx.host_sync_event()?,
             layout,
             delta_bytes,
             slab_bytes,

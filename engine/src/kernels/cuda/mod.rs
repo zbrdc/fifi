@@ -123,9 +123,120 @@ pub(crate) use testkit::device_present;
 pub(crate) use testkit::{lane_mix, lane_norm};
 
 use std::ffi::c_int;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use crate::EngError;
+
+/// Opt-in environment switch (`0` or `1`, default `0`) enabling CUDA blocking host
+/// synchronization (`cudaDeviceScheduleBlockingSync` before primary context init and
+/// `cudaEventBlockingSync` on host-synchronized events).
+pub(crate) const BLOCKING_SYNC_VAR: &str = "FIFI_CUDA_BLOCKING_SYNC";
+
+/// `cudaDeviceScheduleMask` and schedule mode values from `driver_types.h`.
+const CUDA_DEVICE_SCHEDULE_MASK: u32 = 0x07;
+const CUDA_DEVICE_SCHEDULE_AUTO: u32 = 0x00;
+const CUDA_DEVICE_SCHEDULE_SPIN: u32 = 0x01;
+const CUDA_DEVICE_SCHEDULE_YIELD: u32 = 0x02;
+const CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC: u32 = 0x04;
+
+static BLOCKING_SYNC_ENABLED: AtomicBool = AtomicBool::new(false);
+static BLOCKING_SYNC_CONFIGURED_DEVICES: AtomicU64 = AtomicU64::new(0);
+
+/// Parses [`BLOCKING_SYNC_VAR`]: unset or `"0"` keeps default CUDA scheduling; `"1"` opts into
+/// blocking host synchronization; any other value is rejected with `BadRequest`.
+pub(crate) fn parse_blocking_sync_env(raw: Option<&str>) -> Result<bool, EngError> {
+    match raw {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(EngError::BadRequest(format!(
+            "{BLOCKING_SYNC_VAR} must be '0' or '1', got '{other}'"
+        ))),
+    }
+}
+
+/// Human-readable name of the CUDA device schedule bits in `cudaGetDeviceFlags`.
+pub(crate) fn schedule_flag_label(flags: u32) -> &'static str {
+    match flags & CUDA_DEVICE_SCHEDULE_MASK {
+        CUDA_DEVICE_SCHEDULE_AUTO => "auto",
+        CUDA_DEVICE_SCHEDULE_SPIN => "spin",
+        CUDA_DEVICE_SCHEDULE_YIELD => "yield",
+        CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC => "blocking_sync",
+        _ => "unknown",
+    }
+}
+
+/// Whether blocking host synchronization has been activated for this process.
+pub(crate) fn blocking_sync_enabled() -> bool {
+    BLOCKING_SYNC_ENABLED.load(Ordering::Acquire)
+}
+
+fn read_blocking_sync_env() -> Result<bool, EngError> {
+    match std::env::var(BLOCKING_SYNC_VAR) {
+        Ok(value) => parse_blocking_sync_env(Some(&value)),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => Err(EngError::BadRequest(format!(
+            "{BLOCKING_SYNC_VAR} must be valid UTF-8 ('0' or '1')"
+        ))),
+    }
+}
+
+/// Validates [`BLOCKING_SYNC_VAR`] and, when `"1"`, requests `cudaDeviceScheduleBlockingSync`
+/// on every visible CUDA device before any primary context is initialized.
+///
+/// When unset or `"0"`, leaves CUDA completely untouched so default behavior is unchanged.
+pub(crate) fn configure_blocking_sync_from_env() -> Result<(), EngError> {
+    let enabled = read_blocking_sync_env()?;
+    BLOCKING_SYNC_ENABLED.store(enabled, Ordering::Release);
+    if !enabled {
+        return Ok(());
+    }
+    let count = device_count()?;
+    for device in 0..count {
+        let Ok(ordinal) = c_int::try_from(device) else {
+            break;
+        };
+        let (applied, flags) = apply_blocking_sync_to_device(ordinal)?;
+        eprintln!(
+            "cuda: {BLOCKING_SYNC_VAR}=1 device {ordinal} applied={applied} flags=0x{flags:02x} schedule={}",
+            schedule_flag_label(flags)
+        );
+    }
+    Ok(())
+}
+
+/// Ensures [`BLOCKING_SYNC_VAR`] is applied to `device` before `CudaContext::build_on`
+/// initializes its primary context. Idempotent once applied per device ordinal.
+pub(super) fn ensure_blocking_sync_for_device(device: c_int) -> Result<(), EngError> {
+    let enabled = read_blocking_sync_env()?;
+    BLOCKING_SYNC_ENABLED.store(enabled, Ordering::Release);
+    if !enabled {
+        return Ok(());
+    }
+    ensure_usable(&TERMINAL)?;
+    if let Ok(bit_idx) = u32::try_from(device)
+        && bit_idx < 64
+        && (BLOCKING_SYNC_CONFIGURED_DEVICES.load(Ordering::Acquire) & (1u64 << bit_idx)) != 0
+    {
+        return Ok(());
+    }
+    let _ = apply_blocking_sync_to_device(device)?;
+    Ok(())
+}
+
+fn apply_blocking_sync_to_device(device: c_int) -> Result<(bool, u32), EngError> {
+    ensure_usable(&TERMINAL)?;
+    let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
+    ensure_usable(&TERMINAL)?;
+    let (applied, flags) = native::set_device_blocking_sync(device)
+        .map_err(|status| native_error(&TERMINAL, count_operation(status), status))?;
+    if applied
+        && let Ok(bit_idx) = u32::try_from(device)
+        && bit_idx < 64
+    {
+        BLOCKING_SYNC_CONFIGURED_DEVICES.fetch_or(1u64 << bit_idx, Ordering::AcqRel);
+    }
+    Ok((applied, flags))
+}
 
 const INITIALIZE_OPERATION: &str = "cuda initialize";
 const MEMORY_INFO_OPERATION: &str = "cuda memory info";
@@ -821,5 +932,84 @@ mod tests {
         reset_terminal_latch_for_test();
         assert!(!TERMINAL.load(Ordering::Acquire));
         assert_eq!(TERMINAL_STATUS.load(Ordering::Acquire), NO_LATCHED_STATUS);
+    }
+
+    #[test]
+    fn parse_blocking_sync_env_accepts_unset_zero_one_and_rejects_invalid() {
+        assert!(!parse_blocking_sync_env(None).expect("unset"));
+        assert!(!parse_blocking_sync_env(Some("0")).expect("zero"));
+        assert!(parse_blocking_sync_env(Some("1")).expect("one"));
+        for bad in ["", "true", "false", "yes", "2", "blocking"] {
+            assert!(
+                parse_blocking_sync_env(Some(bad)).is_err(),
+                "expected invalid env '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_flag_label_masks_non_schedule_bits() {
+        assert_eq!(schedule_flag_label(0x00), "auto");
+        assert_eq!(schedule_flag_label(0x01), "spin");
+        assert_eq!(schedule_flag_label(0x02), "yield");
+        assert_eq!(schedule_flag_label(0x04), "blocking_sync");
+        // High bits such as cudaDeviceMapHost (0x08) must not disturb schedule decoding.
+        assert_eq!(schedule_flag_label(0x08 | 0x04), "blocking_sync");
+        assert_eq!(schedule_flag_label(0x08), "auto");
+    }
+
+    #[test]
+    fn blocking_event_create_record_and_synchronize_leaves_zero_leaks() {
+        if !device_present("blocking_event_create_record_and_synchronize_leaves_zero_leaks") {
+            return;
+        }
+        let outcome = (|| -> Result<(u32, context::OwnerCounts, usize, usize), EngError> {
+            let ctx = CudaContext::new()?;
+            let before_destroys = ctx.destroy_calls();
+            let flags = {
+                let stream = ctx.stream()?;
+                let event = ctx.blocking_event_for_test()?;
+                assert_eq!(ctx.live_owners().streams, 1);
+                assert_eq!(ctx.live_owners().events, 1);
+                stream.record(&event)?;
+                event.synchronize()?;
+                let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
+                ensure_usable(&TERMINAL)?;
+                native::get_device_flags(0)
+                    .map_err(|status| native_error(&TERMINAL, count_operation(status), status))?
+            };
+            let after_owners = ctx.live_owners();
+            let after_destroys = ctx.destroy_calls();
+            Ok((flags, after_owners, before_destroys, after_destroys))
+        })();
+        let (flags, after_owners, before_destroys, after_destroys) =
+            outcome.expect("blocking event round-trip");
+        assert_ne!(schedule_flag_label(flags), "unknown");
+        assert_eq!(after_owners.streams, 0);
+        assert_eq!(after_owners.events, 0);
+        assert!(after_destroys >= before_destroys + 2);
+        assert!(!TERMINAL.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn set_device_blocking_sync_on_active_context_does_not_latch_backend() {
+        if !device_present("set_device_blocking_sync_on_active_context_does_not_latch_backend") {
+            return;
+        }
+        let outcome = (|| -> Result<(bool, u32), EngError> {
+            // Initialize an active primary context first so cudaSetDeviceFlags observes
+            // cudaErrorSetOnActiveProcess if not already set.
+            let ctx = CudaContext::new()?;
+            let _stream = ctx.stream()?;
+            let res = apply_blocking_sync_to_device(0)?;
+            // Context must remain completely usable after the call (no terminal latch or sticky error).
+            let event = ctx.blocking_event_for_test()?;
+            _stream.record(&event)?;
+            event.synchronize()?;
+            Ok(res)
+        })();
+        let (_applied, flags) = outcome.expect("active-context set_device_blocking_sync");
+        assert_ne!(schedule_flag_label(flags), "unknown");
+        assert!(!TERMINAL.load(Ordering::Acquire));
     }
 }

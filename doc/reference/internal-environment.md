@@ -33,6 +33,7 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_STEP_POOLED_SESSIONS` | on | Default on: hosts multi-session serving in shared `LoopStep` (`family/qwen/cuda/serve.rs`) via `PooledSessions` (up to `max_seqs`, default 8). Set `0`/`false`/`off`/`no` to fall back to single-session `serial_reuse`. |
 | `FIFI_STEP_BATCHED_WINDOW` | on | Default on: runs batched multi-sequence decode windows (up to 16 concurrent sequences per trunk pass) in pooled shared `LoopStep`. Set `0`/`false`/`off`/`no` to time-slice pooled sessions one row at a time. |
 | `FIFI_CUDA_FUSED_MOE_SWIGLU` | on | Default on: fuses routed-expert `gate` + `up` + SwiGLU into one `matvec_expert` (`glu_gate`) launch in shared `family::step::moe` on CUDA. Set `0` to fall back to separate `gate`, `up`, and `swiglu_q8` launches. Read once per process. |
+| `FIFI_CUDA_BLOCKING_SYNC` | `0` | Opt-in (`0` or `1`; other values refused at startup). `1` requests `cudaDeviceScheduleBlockingSync` before primary CUDA context initialization (preserving non-schedule device flags) and sets `cudaEventBlockingSync` on host-synchronized events, leaving GPU-side stream waits and CUDA Graph edges unchanged. |
 
 ## Server and CPU diagnostics
 

@@ -184,7 +184,7 @@ impl ExpertCache {
         Ok(Self {
             ctx: Rc::clone(ctx),
             copy,
-            copied: ctx.event()?,
+            copied: ctx.host_sync_event()?,
             layers,
             store,
             bounce,

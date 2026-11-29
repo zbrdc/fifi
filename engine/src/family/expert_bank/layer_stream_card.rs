@@ -258,7 +258,7 @@ impl<'a> CardTransport<'a> {
                 },
                 used: ctx.event()?,
                 used_recorded: false,
-                copied: ctx.event()?,
+                copied: ctx.host_sync_event()?,
                 start: ctx.event_timing()?,
                 end: ctx.event_timing()?,
             });

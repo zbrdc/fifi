@@ -57,6 +57,16 @@ int inference_cuda_device_count(int *out_count);
  * loading that smoke.cu sets before CUDA initializes. */
 int inference_cuda_module_loading_mode(int *out_mode);
 
+/* Requests cudaDeviceScheduleBlockingSync for `device` while preserving non-schedule device
+ * flags. Must run before the primary context on `device` is initialized; if the context is
+ * already active (cudaErrorSetOnActiveProcess), consumes the error without failing and writes
+ * *out_applied = 1 iff the active schedule is BlockingSync, plus the active flags to *out_flags. */
+int inference_cuda_set_device_blocking_sync(int device, int *out_applied,
+                                            unsigned int *out_flags);
+
+/* Writes cudaGetDeviceFlags for `device` into *out_flags without altering flags. */
+int inference_cuda_get_device_flags(int device, unsigned int *out_flags);
+
 /* Stage of the first failure in a device call. The Rust caller turns the
  * stage into the operation name of its error. Freeing device memory counts
  * as the allocate stage. */

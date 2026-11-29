@@ -229,3 +229,103 @@ extern "C" int inference_cuda_module_loading_mode(int *out_mode) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }
+
+extern "C" int inference_cuda_set_device_blocking_sync(int device, int *out_applied,
+                                                       unsigned int *out_flags) {
+    try {
+        if (device < 0 || out_applied == NULL || out_flags == NULL) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        *out_applied = 0;
+        *out_flags = 0;
+        const cudaError_t sticky = cudaPeekAtLastError();
+        if (sticky != cudaSuccess && sticky_prior(sticky, NULL)) {
+            return static_cast<int>(sticky);
+        }
+        int saved = -1;
+        const bool have_saved = (cudaGetDevice(&saved) == cudaSuccess);
+        (void)cudaGetLastError();
+        cudaError_t err = cudaSetDevice(device);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            return (int)err;
+        }
+        unsigned int current = 0;
+        if (cudaGetDeviceFlags(&current) != cudaSuccess) {
+            (void)cudaGetLastError();
+            current = 0;
+        }
+        const unsigned int desired =
+            (current & ~(unsigned int)cudaDeviceScheduleMask) |
+            (unsigned int)cudaDeviceScheduleBlockingSync;
+        err = cudaSetDeviceFlags(desired);
+        int applied = 0;
+        if (err == cudaSuccess) {
+            applied = 1;
+        } else if (err == cudaErrorSetOnActiveProcess) {
+            (void)cudaGetLastError();
+            err = cudaSuccess;
+        }
+        unsigned int flags = 0;
+        if (err == cudaSuccess) {
+            err = cudaGetDeviceFlags(&flags);
+            if (err == cudaSuccess &&
+                (flags & (unsigned int)cudaDeviceScheduleMask) ==
+                    (unsigned int)cudaDeviceScheduleBlockingSync) {
+                applied = 1;
+            }
+        }
+        if (have_saved && saved != device) {
+            const cudaError_t restore = cudaSetDevice(saved);
+            if (err == cudaSuccess && restore != cudaSuccess) {
+                err = restore;
+            }
+        }
+        (void)cudaGetLastError();
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        *out_applied = applied;
+        *out_flags = flags;
+        return INFERENCE_CUDA_OK;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_get_device_flags(int device, unsigned int *out_flags) {
+    try {
+        if (device < 0 || out_flags == NULL) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        *out_flags = 0;
+        const cudaError_t sticky = cudaPeekAtLastError();
+        if (sticky != cudaSuccess && sticky_prior(sticky, NULL)) {
+            return static_cast<int>(sticky);
+        }
+        int saved = -1;
+        const bool have_saved = (cudaGetDevice(&saved) == cudaSuccess);
+        (void)cudaGetLastError();
+        cudaError_t err = cudaSetDevice(device);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            return (int)err;
+        }
+        unsigned int flags = 0;
+        err = cudaGetDeviceFlags(&flags);
+        if (have_saved && saved != device) {
+            const cudaError_t restore = cudaSetDevice(saved);
+            if (err == cudaSuccess && restore != cudaSuccess) {
+                err = restore;
+            }
+        }
+        (void)cudaGetLastError();
+        if (err != cudaSuccess) {
+            return (int)err;
+        }
+        *out_flags = flags;
+        return INFERENCE_CUDA_OK;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}

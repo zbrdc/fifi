@@ -102,7 +102,7 @@ fn grouped_enqueue(
     let mut status = ctx.nvfp4_launch_status(stream)?;
     let plan = ctx.nvfp4_grouped_plan(weights)?;
     let output = ctx.allocate(output_bytes)?;
-    let done = ctx.event()?;
+    let done = ctx.host_sync_event()?;
     ctx.nvfp4_grouped_enqueue(
         stream,
         &plan,

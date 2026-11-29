@@ -44,7 +44,7 @@ impl UploadRing {
         let slot = || -> Result<RingSlot, EngError> {
             Ok(RingSlot {
                 buffer: context.pinned_buf(capacity)?,
-                copied: context.event()?,
+                copied: context.host_sync_event()?,
                 in_flight: false,
             })
         };

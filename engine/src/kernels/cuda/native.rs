@@ -399,6 +399,21 @@ unsafe extern "C" {
     )]
     #[link_name = "inference_cuda_module_loading_mode"]
     fn module_loading_mode_raw(out_mode: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_set_device_blocking_sync"]
+    fn set_device_blocking_sync_raw(
+        device: c_int,
+        out_applied: *mut c_int,
+        out_flags: *mut std::ffi::c_uint,
+    ) -> c_int;
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "device schedule flag query used by diagnostic tests"
+        )
+    )]
+    #[link_name = "inference_cuda_get_device_flags"]
+    fn get_device_flags_raw(device: c_int, out_flags: *mut std::ffi::c_uint) -> c_int;
     #[link_name = "inference_cuda_vector_add_f32"]
     fn vector_add_f32_raw(
         lhs: *const f32,
@@ -704,6 +719,40 @@ pub(super) fn module_loading_mode() -> Result<c_int, c_int> {
     let status = unsafe { module_loading_mode_raw(&mut mode) };
     if status == STATUS_OK {
         Ok(mode)
+    } else {
+        Err(status)
+    }
+}
+
+/// Requests `cudaDeviceScheduleBlockingSync` for `device` while preserving other device flags.
+/// Returns `(applied, active_flags)` on success.
+pub(super) fn set_device_blocking_sync(device: c_int) -> Result<(bool, u32), c_int> {
+    let mut applied: c_int = 0;
+    let mut flags: std::ffi::c_uint = 0;
+    // SAFETY: `applied` and `flags` are live, writable scalars for the duration of the call;
+    // the adapter retains no pointers after returning.
+    let status = unsafe { set_device_blocking_sync_raw(device, &mut applied, &mut flags) };
+    if status == STATUS_OK {
+        Ok((applied != 0, flags))
+    } else {
+        Err(status)
+    }
+}
+
+/// Reads `cudaGetDeviceFlags` for `device` without modifying flags.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "device schedule flag query used by diagnostic tests"
+    )
+)]
+pub(super) fn get_device_flags(device: c_int) -> Result<u32, c_int> {
+    let mut flags: std::ffi::c_uint = 0;
+    // SAFETY: `flags` is a live, writable scalar for the duration of the call.
+    let status = unsafe { get_device_flags_raw(device, &mut flags) };
+    if status == STATUS_OK {
+        Ok(flags)
     } else {
         Err(status)
     }

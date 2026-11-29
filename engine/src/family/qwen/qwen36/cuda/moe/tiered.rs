@@ -125,7 +125,7 @@ impl TieredScratch {
             cpu_partial: zeros(hidden * F32)?,
             ones: ctx.upload(&1.0f32.to_le_bytes())?,
             host: ctx.pinned_buf((2 * hidden + 2 * top_k) * F32)?,
-            event: ctx.event()?,
+            event: ctx.host_sync_event()?,
             plan_host: ctx.pinned_buf(2 * top_k * F32)?,
             plan_event: None,
             partial_host: ctx.pinned_buf(hidden * F32)?,
@@ -360,7 +360,7 @@ fn add_cpu_partial(
         let event = match scratch.partial_event.as_ref() {
             Some(event) => event,
             None => {
-                scratch.partial_event = Some(launch.ctx.event()?);
+                scratch.partial_event = Some(launch.ctx.host_sync_event()?);
                 scratch.partial_event.as_ref().expect("just created")
             }
         };
@@ -451,7 +451,7 @@ pub(in super::super) fn run_moe_block_tiered(
         let event = match scratch.plan_event.as_ref() {
             Some(event) => event,
             None => {
-                scratch.plan_event = Some(launch.ctx.event()?);
+                scratch.plan_event = Some(launch.ctx.host_sync_event()?);
                 scratch.plan_event.as_ref().expect("just created")
             }
         };

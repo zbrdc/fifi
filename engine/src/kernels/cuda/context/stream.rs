@@ -91,10 +91,33 @@ impl CudaContext {
     }
 
     pub(crate) fn event(&self) -> Result<DeviceEvent, EngError> {
+        self.create_event(false)
+    }
+
+    /// Creates an event intended for host synchronization (`DeviceEvent::synchronize`).
+    ///
+    /// When `FIFI_CUDA_BLOCKING_SYNC=1` is active, attaches `cudaEventBlockingSync` so
+    /// host waits yield instead of busy-waiting; when disabled, behaves identically to
+    /// [`Self::event`]. GPU-side `DeviceStream::wait` and CUDA Graph edges are unchanged.
+    pub(crate) fn host_sync_event(&self) -> Result<DeviceEvent, EngError> {
+        self.create_event(crate::kernels::cuda::blocking_sync_enabled())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blocking_event_for_test(&self) -> Result<DeviceEvent, EngError> {
+        self.create_event(true)
+    }
+
+    fn create_event(&self, blocking: bool) -> Result<DeviceEvent, EngError> {
         self.ensure_usable()?;
         ensure_closed("an event creation")?;
         let _dispatch = self.enter()?;
-        let raw = resident::event_create().map_err(device_error)?;
+        let raw = if blocking {
+            resident::event_create_blocking()
+        } else {
+            resident::event_create()
+        }
+        .map_err(device_error)?;
         LIVE_EVENTS.fetch_add(1, Ordering::AcqRel);
         Ok(DeviceEvent {
             raw: Some(raw),

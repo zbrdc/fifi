@@ -115,6 +115,31 @@ extern "C" int inference_cuda_event_create(void **out_event, int *out_stage) {
     }
 }
 
+extern "C" int inference_cuda_event_create_blocking(void **out_event, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (out_event == NULL) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        *out_event = NULL;
+        const cudaError_t sticky = cudaPeekAtLastError();
+        if (sticky != cudaSuccess && sticky_prior(sticky, out_stage))
+            return static_cast<int>(sticky);
+        Failure failure;
+        cudaEvent_t event = NULL;
+        failure.record(
+            cudaEventCreateWithFlags(&event, cudaEventDisableTiming | cudaEventBlockingSync),
+            INFERENCE_CUDA_STAGE_ALLOCATE);
+        if (failure.ok()) {
+            *out_event = (void *)event;
+        }
+        (void)cudaGetLastError();
+        return finish(failure, out_stage);
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
 extern "C" int inference_cuda_event_destroy(void *event, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);

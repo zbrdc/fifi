@@ -29,6 +29,8 @@ int inference_cuda_stream_synchronize(void *stream, int *out_stage);
 
 /* Events with timing disabled. */
 int inference_cuda_event_create(void **out_event, int *out_stage);
+/* Events with timing disabled and blocking host synchronization (cudaEventBlockingSync). */
+int inference_cuda_event_create_blocking(void **out_event, int *out_stage);
 int inference_cuda_event_destroy(void *event, int *out_stage);
 int inference_cuda_event_record(void *event, void *stream, int *out_stage);
 /* The graph-timer trio: timing-enabled event, external record (a capture turns it

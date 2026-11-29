@@ -640,7 +640,7 @@ impl<'a> QwenResidentStep<'a> {
             Some(paged) => ResidentState::allocate_from_plan(context, &stream, &paged.state)?,
             None => ResidentState::allocate(context, &stream, &res.dims, options)?,
         };
-        let (event, word) = (context.event()?, context.pinned_word()?);
+        let (event, word) = (context.host_sync_event()?, context.pinned_word()?);
         let layers: Vec<usize> = (0..res.table.len()).collect();
         // The tiled-experts hybrid: layer 0's gate stack loaded as tiles beside the native
         // session flips the MoE epilogue to the fp16 pack form. Uniformity across layers is
