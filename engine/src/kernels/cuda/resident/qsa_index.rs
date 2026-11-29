@@ -103,6 +103,7 @@ pub(crate) struct QsaIndexCall<'b> {
     pub(crate) ring: DeviceRange<'b>,
     pub(crate) keys: DeviceRange<'b>,
     pub(crate) status: Option<DeviceRange<'b>>,
+    pub(crate) inv_freq: Option<DeviceRange<'b>>,
 }
 
 /// One score call of `m` tokens from the position: `queries` f32 `[m][heads][dim]` (the index
@@ -282,6 +283,10 @@ impl CudaContext {
         if let Some(status) = &call.status {
             require_fit("status", status, 4, 4)?;
         }
+        let inv_freq_bytes = (indexer.rotary_dim / 2) * 4;
+        if let Some(inv_freq) = &call.inv_freq {
+            require_fit("inv_freq", inv_freq, inv_freq_bytes, 4)?;
+        }
         let mut written = vec![
             Claim::of("queries", &call.queries, need.queries),
             Claim::of("ring", &call.ring, need.ring),
@@ -294,6 +299,11 @@ impl CudaContext {
             Claim::of("k_norm", &call.k_norm, need.norm),
         ];
         read.extend(pos.map(|w| Claim::of("pos", w, 4)));
+        read.extend(
+            call.inv_freq
+                .as_ref()
+                .map(|t| Claim::of("inv_freq", t, inv_freq_bytes)),
+        );
         require_all_apart(&written, &read)?;
         Ok(QsaIndexRaw {
             dims: indexer.dims(),
@@ -311,6 +321,11 @@ impl CudaContext {
                 .status
                 .as_ref()
                 .map(|s| self.raw_range(s))
+                .transpose()?,
+            inv_freq: call
+                .inv_freq
+                .as_ref()
+                .map(|t| self.raw_range(t))
                 .transpose()?,
         })
     }

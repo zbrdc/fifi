@@ -316,6 +316,7 @@ pub(super) struct Mixers<'a> {
     context: &'a CudaContext,
     parts: MixerParts<'a>,
     ops: KindOps,
+    inv_freq: Option<&'a crate::kernels::cuda::DeviceBuffer>,
 }
 
 /// `(offset, length)` in bytes of the tail of a slot of `slot_bytes` bytes that starts at column
@@ -356,7 +357,23 @@ impl<'a> Mixers<'a> {
             context,
             parts,
             ops,
+            inv_freq: None,
         })
+    }
+
+    pub(super) fn with_inv_freq(
+        mut self,
+        inv_freq: Option<&'a crate::kernels::cuda::DeviceBuffer>,
+    ) -> Self {
+        self.inv_freq = inv_freq;
+        self
+    }
+
+    pub(super) fn set_inv_freq(
+        &mut self,
+        inv_freq: Option<&'a crate::kernels::cuda::DeviceBuffer>,
+    ) {
+        self.inv_freq = inv_freq;
     }
 
     /// Queues layer `layer` on `stream` up to the MoE input. One row only (see
@@ -648,7 +665,7 @@ impl<'a> Mixers<'a> {
                     q: self.view(q)?,
                     pos: run.state.step_field(pos)?,
                     status: run.state.step_field(status)?,
-                    inv_freq: None,
+                    inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq)?,
                 },
             ),
             BlockOp::AttnDecode {
@@ -702,7 +719,7 @@ impl<'a> Mixers<'a> {
                     q: self.view(q)?,
                     pos: run.state.step_field(pos)?,
                     status: run.state.step_field(status)?,
-                    inv_freq: None,
+                    inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq)?,
                 },
             ),
             BlockOp::Kv8Append {
@@ -1045,7 +1062,7 @@ impl<'a> Mixers<'a> {
                         q: self.view(q)?,
                         pos: run.state.step_field(pos)?,
                         status: run.state.step_field(status)?,
-                        inv_freq: None,
+                        inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq)?,
                     },
                 )
             }

@@ -456,11 +456,11 @@ fn paged_geometry(i: &AttnQ8Ints, visible: c_int, gate: bool) -> Result<(), Devi
         || !(1..=64).contains(&i.n_kv_head)
         || i.n_head != 8 * i.n_kv_head
         || !matches!(i.head_dim, 128 | 256)
-        || i.max_splits != 64
+        || i.max_splits != 128
         || !(64..=(1 << 20)).contains(&i.min_keys)
         || i.min_keys % 64 != 0
         || i.cells < 1
-        || i.cells > i.min_keys * 64
+        || i64::from(i.cells) > i64::from(i.min_keys) * 128
         || visible < 1
         || visible > i.cells
         || i.window != 0
@@ -506,7 +506,7 @@ pub(in crate::kernels::cuda) fn attn_q8_partial_launch(
 ) -> Result<(), DeviceFailure> {
     paged_geometry(&io.ints, io.visible, false)?;
     if io.ints.cells != io.ints.min_keys
-        || !(0..64).contains(&io.group)
+        || !(0..128).contains(&io.group)
         || !(io.scale.is_finite() && io.scale > 0.0 && io.scale < 1e30)
     {
         return Err(invalid_argument());

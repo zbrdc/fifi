@@ -435,6 +435,7 @@ pub(crate) struct PrepMultiCall<'b> {
     pub(crate) v_rows: DeviceRange<'b>,
     pub(crate) q: DeviceRange<'b>,
     pub(crate) rows: &'b KvRows<'b>,
+    pub(crate) inv_freq: Option<DeviceRange<'b>>,
 }
 
 /// The KV8 append of `rows.len()` rows: `k` and `v` are f32 `[n][n_kv_head][head_dim]`.
@@ -627,11 +628,18 @@ impl CudaContext {
             Claim::of("k_rows", &call.k_rows, kv_bytes),
             Claim::of("v_rows", &call.v_rows, kv_bytes),
         ];
-        let reads = [
+        let inv_freq_bytes = (call.n_rot / 2) * f;
+        if let Some(inv_freq) = &call.inv_freq {
+            require_fit("inv_freq", inv_freq, inv_freq_bytes, 4)?;
+        }
+        let mut reads = vec![
             Claim::of("proj", &call.proj, ((n - 1) * call.ld + row_w) * f),
             Claim::of("q_norm", &call.q_norm, HEAD_DIM * f),
             Claim::of("k_norm", &call.k_norm, HEAD_DIM * f),
         ];
+        if let Some(inv_freq) = &call.inv_freq {
+            reads.push(Claim::of("inv_freq", inv_freq, inv_freq_bytes));
+        }
         for (i, write) in writes.iter().enumerate() {
             for read in &reads {
                 require_apart(write, read)?;
@@ -658,6 +666,9 @@ impl CudaContext {
         ] {
             apart_from_rows(call.rows, name, range, bytes, None)?;
         }
+        if let Some(inv_freq) = &call.inv_freq {
+            apart_from_rows(call.rows, "inv_freq", inv_freq, inv_freq_bytes, None)?;
+        }
         let raw = PrepMultiRaw {
             proj: self.raw_range(&call.proj)?,
             q_norm: self.raw_range(&call.q_norm)?,
@@ -666,6 +677,11 @@ impl CudaContext {
             v_rows: self.raw_range(&call.v_rows)?,
             q: self.raw_range(&call.q)?,
             table: self.raw_range(&call.rows.range()?)?,
+            inv_freq: call
+                .inv_freq
+                .as_ref()
+                .map(|r| self.raw_range(r))
+                .transpose()?,
             n,
             ld: call.ld,
             heads: [call.n_head, call.n_kv_head],

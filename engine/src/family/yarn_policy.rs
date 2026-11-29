@@ -127,6 +127,152 @@ pub(crate) fn scaled_context_ceiling(trained: u32, override_opt: Option<RopeScal
     (scaled as u64).min(u64::from(HARD_CAP)) as u32
 }
 
+/// Builds and validates a [`YarnPolicy`] from an explicit optional [`RopeScaleOverride`].
+/// Returns `Ok(None)` when `override_opt` is `None` (default unscaled path).
+pub(crate) fn policy_for_override(
+    arch: &str,
+    rotary_dim: usize,
+    head_dim: usize,
+    freq_base: f64,
+    trained_ctx: usize,
+    override_opt: Option<RopeScaleOverride>,
+) -> Result<Option<YarnPolicy>, EngError> {
+    let Some(ov) = override_opt else {
+        return Ok(None);
+    };
+    let policy = YarnPolicy::yarn(
+        arch,
+        rotary_dim,
+        freq_base,
+        ov.factor,
+        ov.orig_context_len.unwrap_or(trained_ctx),
+        ov.beta_fast.unwrap_or(DEFAULT_YARN_BETA_FAST),
+        ov.beta_slow.unwrap_or(DEFAULT_YARN_BETA_SLOW),
+        ov.attn_factor.unwrap_or(DEFAULT_YARN_ATTN_FACTOR),
+    )?;
+    policy.checked_for_head_dim(head_dim, arch)?;
+    Ok(Some(policy))
+}
+
+/// Builds a validated [`YarnPolicy`] when `FIFI_STEP_YARN_FACTOR` is set, or `Ok(None)` when
+/// unset.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "read by CUDA mixer/step constructors; pure helper is unit-tested on all targets"
+    )
+)]
+pub(crate) fn env_policy_for(
+    arch: &str,
+    rotary_dim: usize,
+    head_dim: usize,
+    freq_base: f64,
+    trained_ctx: usize,
+) -> Result<Option<YarnPolicy>, EngError> {
+    policy_for_override(
+        arch,
+        rotary_dim,
+        head_dim,
+        freq_base,
+        trained_ctx,
+        env_scale_override()?,
+    )
+}
+
+/// Uploads the YaRN `inv_freq` f32 table to the CUDA device when `policy` is `Some`.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn upload_opt_inv_freq(
+    ctx: &crate::kernels::cuda::CudaContext,
+    policy: Option<&YarnPolicy>,
+) -> Result<Option<crate::kernels::cuda::DeviceBuffer>, EngError> {
+    let Some(policy) = policy else {
+        return Ok(None);
+    };
+    let table = policy.inv_freqs_f32();
+    let mut bytes = Vec::with_capacity(table.len() * 4);
+    for v in table {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    Ok(Some(ctx.upload(&bytes)?))
+}
+
+/// Returns the full device range of an optional uploaded `inv_freq` table.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn inv_freq_range(
+    buf: Option<&crate::kernels::cuda::DeviceBuffer>,
+) -> Result<Option<crate::kernels::cuda::DeviceRange<'_>>, EngError> {
+    buf.map(|b| b.range(0, b.bytes())).transpose()
+}
+
+fn is_builtin_scaling_kind(kind: &str) -> bool {
+    !kind.is_empty() && !kind.eq_ignore_ascii_case("none") && !kind.eq_ignore_ascii_case("default")
+}
+
+fn gguf_override_allowed(
+    header: &GgufHeader,
+    arch: &str,
+    override_active: bool,
+) -> Result<(), EngError> {
+    if !override_active {
+        return Ok(());
+    }
+    if let Some(MetaValue::String(kind)) = header.meta(&format!("{arch}.rope.scaling.type"))
+        && is_builtin_scaling_kind(kind)
+    {
+        return Err(EngError::BadRequest(format!(
+            "FIFI_STEP_YARN_FACTOR cannot override {arch} checkpoints with built-in {kind:?} RoPE scaling"
+        )));
+    }
+    Ok(())
+}
+
+/// Fails closed when `FIFI_STEP_YARN_FACTOR` is set on a GGUF checkpoint that already declares
+/// built-in RoPE scaling (`<arch>.rope.scaling.type` other than `"none"` / `"default"`).
+pub(crate) fn check_gguf_override_allowed(header: &GgufHeader, arch: &str) -> Result<(), EngError> {
+    gguf_override_allowed(header, arch, env_scale_override()?.is_some())
+}
+
+fn hf_scaling_kind(v: &serde_json::Value) -> Option<&str> {
+    v.get("rope_parameters")
+        .and_then(|r| r.get("rope_type").or_else(|| r.get("type")))
+        .and_then(|s| s.as_str())
+        .filter(|k| is_builtin_scaling_kind(k))
+        .or_else(|| {
+            v.get("rope_scaling")
+                .and_then(|r| r.get("rope_type").or_else(|| r.get("type")))
+                .and_then(|s| s.as_str())
+                .filter(|k| is_builtin_scaling_kind(k))
+        })
+}
+
+fn hf_config_override_allowed(
+    config: &[u8],
+    arch: &str,
+    override_active: bool,
+) -> Result<(), EngError> {
+    if !override_active {
+        return Ok(());
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(config)
+        .map_err(|e| checkpoint_err(format!("invalid {arch} config.json: {e}")))?;
+    let text = parsed.get("text_config").unwrap_or(&parsed);
+    if let Some(kind) = hf_scaling_kind(&parsed).or_else(|| hf_scaling_kind(text)) {
+        return Err(EngError::BadRequest(format!(
+            "FIFI_STEP_YARN_FACTOR cannot override {arch} checkpoints with built-in {kind:?} RoPE scaling"
+        )));
+    }
+    Ok(())
+}
+
+/// Fails closed when `FIFI_STEP_YARN_FACTOR` is set on a HuggingFace `config.json` checkpoint
+/// that already declares built-in RoPE scaling (`rope_parameters` or `rope_scaling` with a type
+/// other than `"none"` / `"default"`).
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn check_hf_config_override_allowed(config: &[u8], arch: &str) -> Result<(), EngError> {
+    hf_config_override_allowed(config, arch, env_scale_override()?.is_some())
+}
+
 /// Explicit summary of active RoPE scaling parameters for run reports and scorecards.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct YarnReport {
@@ -566,6 +712,13 @@ impl YarnPolicy {
     /// Attention temperature multiplier (`mscale`).
     pub(crate) const fn mscale(&self) -> f64 {
         self.mscale
+    }
+
+    /// Scaled attention logit multiplier `(mscale^2) / sqrt(head_dim)` for scoring kernels when
+    /// `attn_prep` does not pre-scale Q and K by `mscale`. Equals `1 / sqrt(head_dim)` when
+    /// unscaled.
+    pub(crate) fn attn_scale(&self, head_dim: usize) -> f32 {
+        ((self.mscale * self.mscale) / (head_dim as f64).sqrt()) as f32
     }
 
     /// Whether YaRN scaling is actively extending context (`factor > 1.0`).
@@ -1413,5 +1566,83 @@ mod tests {
             scaled_context_ceiling(524_288, Some(RopeScaleOverride::with_factor(4.0))),
             1_048_576
         );
+    }
+
+    #[test]
+    fn attn_scale_and_policy_for_override_cover_qwen36_and_flash_next_512k() {
+        let unscaled = YarnPolicy::unscaled("qwen35moe", 64, 10_000_000.0, 262_144).unwrap();
+        assert!((unscaled.attn_scale(256) - 0.0625_f32).abs() <= 1e-7);
+
+        assert!(
+            policy_for_override("qwen35moe", 64, 256, 10_000_000.0, 262_144, None)
+                .unwrap()
+                .is_none()
+        );
+        for arch in ["qwen35moe", "qwen4exp"] {
+            let policy = policy_for_override(
+                arch,
+                64,
+                256,
+                10_000_000.0,
+                262_144,
+                Some(RopeScaleOverride::with_factor(2.0)),
+            )
+            .unwrap()
+            .expect("2x YaRN policy");
+            assert_eq!(policy.effective_context_len(), 524_288);
+            assert_eq!(policy.inv_freqs_f32().len(), 32);
+            let expected_scale = ((0.1 * 2.0_f64.ln() + 1.0).powi(2) / 16.0) as f32;
+            assert!((policy.attn_scale(256) - expected_scale).abs() <= 1e-7);
+        }
+    }
+
+    #[test]
+    fn builtin_scaling_override_guards_fail_closed_for_gguf_and_hf() {
+        let unscaled = build_header(&[kv_str("general.architecture", "qwen35moe")], &[]);
+        gguf_override_allowed(&unscaled, "qwen35moe", false).unwrap();
+        gguf_override_allowed(&unscaled, "qwen35moe", true).unwrap();
+
+        let explicit_none = build_header(
+            &[
+                kv_str("general.architecture", "qwen35moe"),
+                kv_str("qwen35moe.rope.scaling.type", "none"),
+            ],
+            &[],
+        );
+        gguf_override_allowed(&explicit_none, "qwen35moe", true).unwrap();
+
+        for kind in ["yarn", "linear", "longrope"] {
+            let h = build_header(
+                &[
+                    kv_str("general.architecture", "qwen35moe"),
+                    kv_str("qwen35moe.rope.scaling.type", kind),
+                ],
+                &[],
+            );
+            gguf_override_allowed(&h, "qwen35moe", false).unwrap();
+            let err = gguf_override_allowed(&h, "qwen35moe", true)
+                .expect_err("built-in GGUF scaling must fail closed under override");
+            assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+        }
+
+        let plain_hf = br#"{"text_config": {"rope_parameters": {"rope_type": "default"}}}"#;
+        hf_config_override_allowed(plain_hf, "qwen4exp", false).unwrap();
+        hf_config_override_allowed(plain_hf, "qwen4exp", true).unwrap();
+
+        for cfg in [
+            br#"{"rope_parameters": {"rope_type": "yarn"}}"#.as_slice(),
+            br#"{"text_config": {"rope_scaling": {"type": "linear"}}}"#.as_slice(),
+            br#"{"text_config": {"rope_parameters": {"type": "longrope"}}}"#.as_slice(),
+        ] {
+            hf_config_override_allowed(cfg, "qwen4exp", false).unwrap();
+            let err = hf_config_override_allowed(cfg, "qwen4exp", true)
+                .expect_err("built-in HF scaling must fail closed under override");
+            assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+        }
+
+        hf_config_override_allowed(b"{not-json", "qwen4exp", false).unwrap();
+        let bad_json = hf_config_override_allowed(b"{not-json", "qwen4exp", true)
+            .expect_err("invalid config.json must fail when override active");
+        assert!(matches!(bad_json, EngError::Checkpoint(_)), "{bad_json:?}");
     }
 }

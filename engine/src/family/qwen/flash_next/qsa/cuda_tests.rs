@@ -325,6 +325,7 @@ impl Device {
                 ring: self.ring.range(0, g.ratio * dim * 4)?,
                 keys: self.keys.range(0, g.cap_blocks * dim * 4)?,
                 status: None,
+                inv_freq: None,
             },
         )?;
         let mut runs: Vec<(usize, usize, usize)> = Vec::new();

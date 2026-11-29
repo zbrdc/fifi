@@ -86,16 +86,25 @@ fn host_metadata_overflow_is_refused_by_preflight() {
 }
 
 #[test]
-fn pages_use_existing_q8_planes_and_sixty_four_partials() {
+fn pages_use_existing_q8_planes_and_128_partials() {
     let dims = dims();
     let plan = PagingPlan::new(&dims, 262_144).expect("Q8 paging plan");
-    assert_eq!(plan.group_cells, 4096);
-    assert_eq!(plan.groups, 64);
-    assert_eq!(plan.group.total, 4_456_448);
-    assert_eq!(plan.slot_bytes, 4_456_452);
+    assert_eq!(plan.group_cells, 2048);
+    assert_eq!(plan.groups, 128);
+    assert_eq!(plan.group.total, 2_228_224);
+    assert_eq!(plan.slot_bytes, 2_228_228);
     assert_eq!(plan.backing_bytes, 2_852_126_720);
-    assert_eq!(plan.device_bytes, 8_912_904);
-    assert_eq!(plan.pinned_bytes, 8_912_904);
+    assert_eq!(plan.device_bytes, 4_456_456);
+    assert_eq!(plan.pinned_bytes, 4_456_456);
+
+    let plan_512k = PagingPlan::new(&dims, 524_288).expect("512K Q8 paging plan");
+    assert_eq!(plan_512k.group_cells, 4096);
+    assert_eq!(plan_512k.groups, 128);
+    assert_eq!(plan_512k.group.total, 4_456_448);
+    assert_eq!(plan_512k.slot_bytes, 4_456_452);
+    assert_eq!(plan_512k.backing_bytes, 5_704_253_440);
+    assert_eq!(plan_512k.device_bytes, 8_912_904);
+    assert_eq!(plan_512k.pinned_bytes, 8_912_904);
 }
 
 #[test]
@@ -104,8 +113,8 @@ fn staging_groups_bill_padding_and_the_partial_tail() {
     for (capacity, cells, groups, backing) in [
         (1, 256, 1, 2_785_280),
         (320, 256, 2, 5_570_560),
-        (16_384, 256, 64, 178_257_920),
-        (16_385, 512, 33, 183_828_480),
+        (32_768, 256, 128, 356_515_840),
+        (32_769, 512, 65, 362_086_400),
     ] {
         let plan = PagingPlan::new(&dims, capacity).expect("padded Q8 geometry");
         assert_eq!((plan.group_cells, plan.groups), (cells, groups));
@@ -121,15 +130,15 @@ fn staging_groups_bill_padding_and_the_partial_tail() {
 
 #[test]
 fn largest_native_group_is_valid_metadata() {
-    let plan = PagingPlan::new(&dims(), 67_108_864).expect("native upper geometry bound");
+    let plan = PagingPlan::new(&dims(), 134_217_728).expect("native upper geometry bound");
     assert_eq!(plan.group_cells, 1_048_576);
-    assert_eq!(plan.groups, 64);
+    assert_eq!(plan.groups, 128);
 }
 
 #[test]
 fn zero_and_unsupported_contexts_are_refused() {
     let dims = dims();
-    for capacity in [0, 67_108_865, usize::MAX] {
+    for capacity in [0, 134_217_729, usize::MAX] {
         assert!(
             matches!(
                 PagingPlan::new(&dims, capacity),

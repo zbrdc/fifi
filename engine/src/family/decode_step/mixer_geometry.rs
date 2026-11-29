@@ -12,6 +12,7 @@ use crate::family::decode_step::shard::ShardTable;
 use crate::family::exl3::source::{DenseSpec, check_dense};
 use crate::family::project::cuda::WeightLayout;
 use crate::family::step_dims::StepDims;
+use crate::family::yarn_policy::YarnPolicy;
 use crate::{
     EngError,
     family::{AttentionKind, gguf_model::Role},
@@ -243,6 +244,13 @@ impl MixerGeometry {
         })
     }
 
+    /// Applies optional YaRN attention temperature scaling (`mscale^2 / sqrt(head_dim)`).
+    pub(in crate::family) fn apply_yarn(&mut self, policy: Option<&YarnPolicy>) {
+        if let Some(p) = policy {
+            self.attn.scale = p.attn_scale(self.attn.head_dim);
+        }
+    }
+
     /// The dense weights of one layer of `kind`, in launch order. With the GDN input-projection
     /// fusion (default OFF) the four same-input siblings of a DeltaNet layer become ONE spec of
     /// their summed rows under `AttnQkv` - the fused upload of `project::cuda` resolves that
@@ -347,4 +355,53 @@ pub(in crate::family) fn check_native_dense(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_yarn_updates_attn_scale() {
+        let mut geom = MixerGeometry {
+            hidden: 2048,
+            eps: 1e-6,
+            delta: DeltaGeometry {
+                key_heads: 16,
+                value_heads: 32,
+                channels: 8192,
+                z_rows: 4096,
+                beta_rows: 32,
+                alpha_rows: 32,
+                z_off: 8192,
+                beta_off: 12288,
+                alpha_off: 12320,
+                ld: 12352,
+                value_width: 4096,
+                value_dim: 128,
+                conv_kernel: 4,
+            },
+            attn: AttnGeometry {
+                heads_q: 16,
+                heads_kv: 2,
+                head_dim: 256,
+                n_rot: 64,
+                rope_base: 10_000_000.0,
+                scale: 0.0625,
+                q_rows: 8192,
+                kv_rows: 512,
+                k_off: 8192,
+                v_off: 8704,
+                ld: 9216,
+                q_width: 4096,
+            },
+        };
+        geom.apply_yarn(None);
+        assert_eq!(geom.attn.scale, 0.0625);
+        let policy =
+            YarnPolicy::yarn("qwen35moe", 64, 10_000_000.0, 2.0, 262_144, 32.0, 1.0, 1.0).unwrap();
+        geom.apply_yarn(Some(&policy));
+        let expected = ((0.1 * 2.0_f64.ln() + 1.0).powi(2) / 16.0) as f32;
+        assert!((geom.attn.scale - expected).abs() <= 1e-7);
+    }
 }

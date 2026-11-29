@@ -103,6 +103,7 @@ typedef struct inference_cuda_attn_prep_multi_args {
     void *v_rows;
     void *q;              /* f32 [n][n_head][256] */
     const inference_cuda_kv_row *rows;
+    const void *inv_freq; /* NULL (derive from rope_base) or f32 [n_rot / 2], 4-aligned */
     int n;
     int ld;
     int n_head;           /* 1..256 */

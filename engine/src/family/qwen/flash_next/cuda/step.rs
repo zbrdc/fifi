@@ -193,6 +193,10 @@ pub(super) struct FlashStep<'a> {
     pub(super) layers: std::ops::Range<usize>,
     /// The q8_1 pack of the activation the native projections read: one row, padded.
     xq: DeviceBuffer,
+    /// Optional YaRN inverse-frequency table (`FIFI_STEP_YARN_FACTOR`, default None).
+    pub(super) inv_freq: Option<DeviceBuffer>,
+    /// Attention logit scale (`mscale^2 / sqrt(head_dim)` when YaRN is active).
+    pub(super) attn_scale: f32,
     /// The scan's rules: the Hugging Face head order of the EXL3 pack, or the tiled order of a
     /// GGUF.
     pub(super) gdn_form: GdnForm,
@@ -439,6 +443,19 @@ impl<'a> FlashStep<'a> {
         };
         let zeros = ctx.upload(&vec![0u8; rows * geometry.hidden * F32])?;
         let xq = ctx.upload(&vec![0u8; activation_pack_bytes(&geometry)?])?;
+        let qsa_dims = model.qsa.dims();
+        let yarn = crate::family::yarn_policy::env_policy_for(
+            "qwen4exp",
+            qsa_dims.rotary_dim as usize,
+            geometry.qsa.head_dim,
+            f64::from(qsa_dims.theta),
+            super::super::settings::MAX_CUDA_CONTEXT as usize,
+        )?;
+        let inv_freq = crate::family::yarn_policy::upload_opt_inv_freq(&ctx, yarn.as_ref())?;
+        let attn_scale = yarn.as_ref().map_or_else(
+            || (geometry.qsa.head_dim as f32).sqrt().recip(),
+            |p| p.attn_scale(geometry.qsa.head_dim),
+        );
         let step = Self {
             ctx,
             stream,
@@ -455,6 +472,8 @@ impl<'a> FlashStep<'a> {
             zeros,
             layers,
             xq,
+            inv_freq,
+            attn_scale,
             gdn_form: GdnForm::FLASH_NEXT,
             rows,
             prefill_window: Cell::new(false),

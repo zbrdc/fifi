@@ -286,6 +286,7 @@ pub(super) struct PagedResourcesPlan {
     attention_bytes: usize,
     table: LayerTable,
     geometry: MixerGeometry,
+    yarn: Option<crate::family::yarn_policy::YarnPolicy>,
     names: GlobalNames,
     options: StepOptions,
 }
@@ -354,7 +355,16 @@ impl PagedResourcesPlan {
         let attention = paged_attention_shape(&dims, options.context_tokens)?;
         let attention_bytes = PagedQ8Scratch::allocation_bytes(&attention, state.page_cells())?;
         let table = LayerTable::new(&dims, inventory)?;
-        let geometry = MixerGeometry::new(&dims)?;
+        let a = &dims.shape.attn;
+        let yarn = crate::family::yarn_policy::env_policy_for(
+            "qwen35moe",
+            a.rotary_dim,
+            a.head_dim,
+            f64::from(a.theta),
+            super::super::admission_sketch::MODEL_MAX_CONTEXT as usize,
+        )?;
+        let mut geometry = MixerGeometry::new(&dims)?;
+        geometry.apply_yarn(yarn.as_ref());
         let names = GlobalNames::new(inventory)?;
         let planned = Self {
             dims,
@@ -364,6 +374,7 @@ impl PagedResourcesPlan {
             attention_bytes,
             table,
             geometry,
+            yarn,
             names,
             options: *options,
         };
@@ -393,6 +404,7 @@ pub(super) struct StepResources {
     pub(super) arena: DeviceArena,
     pub(super) table: LayerTable,
     pub(super) geometry: MixerGeometry,
+    pub(super) inv_freq: Option<DeviceBuffer>,
     pub(super) names: GlobalNames,
     pub(super) paged: Option<PagedResources>,
     /// The query-aware sparse decode resources, present only when the env flag armed them,
@@ -413,7 +425,17 @@ impl StepResources {
         let plan = StepPlan::new(&dims, STEP_ROWS, options, &scratch)?;
         let arena = context.arena(&plan.arena_tensors())?;
         let table = LayerTable::new(&dims, inventory)?;
-        let geometry = MixerGeometry::new(&dims)?;
+        let a = &dims.shape.attn;
+        let yarn = crate::family::yarn_policy::env_policy_for(
+            "qwen35moe",
+            a.rotary_dim,
+            a.head_dim,
+            f64::from(a.theta),
+            super::super::admission_sketch::MODEL_MAX_CONTEXT as usize,
+        )?;
+        let mut geometry = MixerGeometry::new(&dims)?;
+        geometry.apply_yarn(yarn.as_ref());
+        let inv_freq = crate::family::yarn_policy::upload_opt_inv_freq(context, yarn.as_ref())?;
         let names = GlobalNames::new(inventory)?;
         let sparse = admit_sparse(context, &dims, options);
         Ok(Self {
@@ -422,6 +444,7 @@ impl StepResources {
             arena,
             table,
             geometry,
+            inv_freq,
             names,
             paged: None,
             sparse,
@@ -435,12 +458,15 @@ impl StepResources {
         context.ensure_uncaptured("paged step resources")?;
         let arena = context.arena(&planned.plan.arena_tensors())?;
         let scratch = context.paged_q8_scratch(planned.attention, planned.state.page_cells())?;
+        let inv_freq =
+            crate::family::yarn_policy::upload_opt_inv_freq(context, planned.yarn.as_ref())?;
         Ok(Self {
             dims: planned.dims,
             plan: planned.plan,
             arena,
             table: planned.table,
             geometry: planned.geometry,
+            inv_freq,
             names: planned.names,
             paged: Some(PagedResources {
                 state: planned.state,

@@ -93,6 +93,7 @@ struct PrepArgsRaw {
     v_rows: *mut c_void,
     q: *mut c_void,
     rows: *const c_void,
+    inv_freq: *const c_void,
     n: c_int,
     ld: c_int,
     n_head: c_int,
@@ -175,9 +176,9 @@ const _: () = assert!(
         && size_of::<DeltaArgsRaw>() == 96
         && offset_of!(DeltaArgsRaw, n) == 56
         && offset_of!(DeltaArgsRaw, eps) == 88
-        && size_of::<PrepArgsRaw>() == 96
-        && offset_of!(PrepArgsRaw, n) == 56
-        && offset_of!(PrepArgsRaw, rope_base) == 88
+        && size_of::<PrepArgsRaw>() == 104
+        && offset_of!(PrepArgsRaw, n) == 64
+        && offset_of!(PrepArgsRaw, rope_base) == 96
         && size_of::<AppendArgsRaw>() == 48
         && offset_of!(AppendArgsRaw, n) == 24
         && size_of::<GemmaArgsRaw>() == 80
@@ -405,6 +406,7 @@ pub(in crate::kernels::cuda) struct PrepMultiRaw<'a> {
     pub(in crate::kernels::cuda) v_rows: RawRange<'a>,
     pub(in crate::kernels::cuda) q: RawRange<'a>,
     pub(in crate::kernels::cuda) table: RawRange<'a>,
+    pub(in crate::kernels::cuda) inv_freq: Option<RawRange<'a>>,
     pub(in crate::kernels::cuda) n: usize,
     pub(in crate::kernels::cuda) ld: usize,
     pub(in crate::kernels::cuda) heads: [usize; 2],
@@ -426,6 +428,7 @@ pub(in crate::kernels::cuda) fn attn_prep_multi_launch(
     let proj_need = (rows * call.ld + row_width) * f;
     let q_need = call.n * n_head * D * f;
     let kv_need = call.n * n_kv_head * D * f;
+    let inv_freq_need = (call.n_rot / 2) * f;
     let sized = table_ok(&call.table, call.n, KV_ROW_BYTES)
         && fits(&call.proj, proj_need, 4)
         && fits(&call.q_norm, D * f, 4)
@@ -433,18 +436,25 @@ pub(in crate::kernels::cuda) fn attn_prep_multi_launch(
         && fits(&call.q, q_need, 16)
         && fits(&call.k_rows, kv_need, 16)
         && fits(&call.v_rows, kv_need, 16)
+        && call
+            .inv_freq
+            .as_ref()
+            .is_none_or(|r| fits(r, inv_freq_need, 4))
         && call.ld >= row_width;
     let writes = [
         Span::of(&call.q, q_need),
         Span::of(&call.k_rows, kv_need),
         Span::of(&call.v_rows, kv_need),
     ];
-    let reads = [
+    let mut reads = vec![
         Span::of(&call.proj, proj_need),
         Span::of(&call.q_norm, D * f),
         Span::of(&call.k_norm, D * f),
         Span::of(&call.table, call.n * KV_ROW_BYTES),
     ];
+    if let Some(inv_freq) = &call.inv_freq {
+        reads.push(Span::of(inv_freq, inv_freq_need));
+    }
     let apart = writes.iter().enumerate().all(|(i, w)| {
         reads.iter().all(|r| w.apart(r)) && writes[i + 1..].iter().all(|other| w.apart(other))
     });
@@ -459,6 +469,10 @@ pub(in crate::kernels::cuda) fn attn_prep_multi_launch(
         v_rows: call.v_rows.address(),
         q: call.q.address(),
         rows: call.table.address().cast_const(),
+        inv_freq: call
+            .inv_freq
+            .as_ref()
+            .map_or(std::ptr::null(), |r| r.address().cast_const()),
         n: int(call.n)?,
         ld: int(call.ld)?,
         n_head: int(n_head)?,

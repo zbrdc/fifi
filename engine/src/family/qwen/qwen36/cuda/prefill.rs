@@ -1115,6 +1115,7 @@ pub(super) struct ChunkModel<'a, 'w> {
     layers: usize,
     vocab: usize,
     card: bool,
+    inv_freq: Option<&'a DeviceBuffer>,
 }
 
 impl<'a, 'w> ChunkModel<'a, 'w> {
@@ -1133,7 +1134,17 @@ impl<'a, 'w> ChunkModel<'a, 'w> {
             layers: table.len(),
             vocab: dims.shape.vocab,
             card: false,
+            inv_freq: None,
         })
+    }
+
+    pub(super) fn with_inv_freq(mut self, inv_freq: Option<&'a DeviceBuffer>) -> Self {
+        self.inv_freq = inv_freq;
+        self
+    }
+
+    pub(super) fn set_inv_freq(&mut self, inv_freq: Option<&'a DeviceBuffer>) {
+        self.inv_freq = inv_freq;
     }
 
     /// The card twin: the same model with the CARD's inter dimensions (the
@@ -1169,6 +1180,7 @@ impl<'a, 'w> ChunkModel<'a, 'w> {
             weights,
             layers: table.len(),
             vocab: dims.shape.vocab,
+            inv_freq: None,
         })
     }
 
@@ -1190,6 +1202,7 @@ impl<'a, 'w> ChunkModel<'a, 'w> {
             layers: n,
             vocab: dims.shape.vocab,
             card: false,
+            inv_freq: None,
         })
     }
 
@@ -2036,7 +2049,7 @@ pub(super) fn attn_prep(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Resul
             q: run.v(ChunkSlot::Q)?,
             mode,
             status: Some(status),
-            inv_freq: None,
+            inv_freq: crate::family::yarn_policy::inv_freq_range(run.model.inv_freq)?,
         },
     )?;
     if let Some(parts) = kv8 {
@@ -3779,6 +3792,9 @@ pub(super) fn run_window_body(
                             v_rows,
                             q: run.v(ChunkSlot::Q)?,
                             rows: kv_rows,
+                            inv_freq: crate::family::yarn_policy::inv_freq_range(
+                                run.model.inv_freq,
+                            )?,
                         },
                     )?;
                     match tables.kv_mode {

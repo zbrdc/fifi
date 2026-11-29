@@ -718,6 +718,9 @@ impl<'a> QwenResidentStep<'a> {
         };
         let mut pinned: Vec<&'a DeviceBuffer> = weights.device_buffers().collect();
         pinned.push(res.arena.buffer());
+        if let Some(inv_freq) = &res.inv_freq {
+            pinned.push(inv_freq);
+        }
         if let Some(stage) = &route_stage {
             pinned.push(stage.buffer);
         }
@@ -729,7 +732,7 @@ impl<'a> QwenResidentStep<'a> {
             activation: std::cell::RefCell::new(None),
             context,
             res,
-            mixers: Mixers::new(context, parts)?,
+            mixers: Mixers::new(context, parts)?.with_inv_freq(res.inv_freq.as_ref()),
             moe,
             tiered_mode,
             tiered_chunk: false,
@@ -1372,7 +1375,8 @@ impl<'a> QwenResidentStep<'a> {
             arena.m_sess(),
         )?
         .with_kv8_staging(arena.kv8_staging()?);
-        let model = ChunkModel::new(&res.table, &res.geometry, &res.dims, weights)?;
+        let model = ChunkModel::new(&res.table, &res.geometry, &res.dims, weights)?
+            .with_inv_freq(res.inv_freq.as_ref());
         // 3. From here every error poisons.
         *started = true;
         let opened = std::time::Instant::now();
@@ -2706,7 +2710,8 @@ impl<'a> QwenResidentStep<'a> {
             arena.m_sess(),
         )?;
         let weights = ChunkWeights::new(self.mixers.weights(), &self.moe, embed);
-        let model = ChunkModel::new(&self.res.table, &self.res.geometry, &self.res.dims, weights)?;
+        let model = ChunkModel::new(&self.res.table, &self.res.geometry, &self.res.dims, weights)?
+            .with_inv_freq(self.res.inv_freq.as_ref());
         let chunk_rows = ChunkRows::new(0, m, m, arena.m_sess())?;
         let run = ChunkRun::new(&self.state, &model, &bufs, chunk_rows)?;
 

@@ -214,6 +214,7 @@ fn check_metadata(header: &GgufHeader, spec: &FamilySpec, nextn: u32) -> Result<
             )));
         }
     }
+    crate::family::yarn_policy::check_gguf_override_allowed(header, ARCHITECTURE)?;
     Ok(())
 }
 

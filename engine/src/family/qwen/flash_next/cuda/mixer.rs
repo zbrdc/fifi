@@ -307,7 +307,7 @@ impl FlashStep<'_> {
                     q,
                     pos: self.pos_word()?,
                     status: self.status_word()?,
-                    inv_freq: None,
+                    inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq.as_ref())?,
                 },
             )?;
         } else {
@@ -325,7 +325,7 @@ impl FlashStep<'_> {
                     q,
                     pos: self.pos_word()?,
                     status: self.status_word()?,
-                    inv_freq: None,
+                    inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq.as_ref())?,
                 },
             )?;
         }
@@ -362,6 +362,7 @@ impl FlashStep<'_> {
                 ring: self.state_slot(StateSlot::QsaRawRing(layer))?,
                 keys,
                 status: Some(self.status_word()?),
+                inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq.as_ref())?,
             },
         )?;
         let scores = self.slot(Slot::Scores)?;
@@ -402,7 +403,7 @@ impl FlashStep<'_> {
                 max_splits: self.options.qsa_splits,
             },
             ld,
-            scale: 1.0 / (qsa.head_dim as f32).sqrt(),
+            scale: self.attn_scale,
             position: position()?,
             q,
             proj: row,

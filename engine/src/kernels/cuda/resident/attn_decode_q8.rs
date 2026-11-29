@@ -376,7 +376,7 @@ impl CudaContext {
     }
 }
 
-/// One local, nonempty page contributes to one group of the full stride-64 scratch.
+/// One local, nonempty page contributes to one group of the full stride-128 scratch.
 /// Only one query row and all-visible linear attention are supported.
 /// Low-level producers must use the same query, scale and geometry for every group;
 /// preceding pages are full and the last has the remaining visible keys. Use the checked pass.
@@ -407,7 +407,7 @@ pub(crate) struct AttnQ8CombineCall<'b> {
     pub(crate) out: DeviceRange<'b>,
 }
 
-pub(crate) const PAGED_SPLITS: usize = 64;
+pub(crate) const PAGED_SPLITS: usize = 128;
 
 fn paged_ints(
     shape: &AttnQ8Shape,
@@ -492,7 +492,7 @@ fn combine_ranges(call: &AttnQ8CombineCall<'_>) -> Result<(), EngError> {
 }
 
 impl CudaContext {
-    /// Queues one local page into one group of the full stride-64 scratch.
+    /// Queues one local page into one group of the full stride-128 scratch.
     /// Capture is refused; other-stream uses must be joined before this call.
     pub(super) fn attn_decode_q8_partial(
         &self,

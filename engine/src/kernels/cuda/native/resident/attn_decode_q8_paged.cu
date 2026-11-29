@@ -348,14 +348,15 @@ Args arguments(const inference_cuda_attn_decode_q8_args *in) {
 bool paged_geometry(const inference_cuda_attn_decode_q8_args *a, int visible_keys) {
     return a != NULL && a->m == 1 && a->n_kv_head >= 1 && a->n_kv_head <= 64 &&
            a->n_head == kGroup * a->n_kv_head && (a->head_dim == 128 || a->head_dim == 256) &&
-           a->max_splits == 64 && a->min_keys >= kTile && a->min_keys <= (1 << 20) &&
-           a->min_keys % kTile == 0 && a->cells >= 1 && a->cells <= a->min_keys * 64 &&
+           a->max_splits == kMaxSplits && a->min_keys >= kTile && a->min_keys <= (1 << 20) &&
+           a->min_keys % kTile == 0 && a->cells >= 1 &&
+           (long long)a->cells <= (long long)a->min_keys * kMaxSplits &&
            visible_keys >= 1 && visible_keys <= a->cells && a->window == 0 && a->ring == 0;
 }
 
 bool valid_partial(const inference_cuda_attn_decode_q8_args *a, int visible_keys, int group) {
     return paged_geometry(a, visible_keys) && a->cells == a->min_keys &&
-           group >= 0 && group < 64 && a->scale > 0.f && a->scale < 1e30f &&
+           group >= 0 && group < kMaxSplits && a->scale > 0.f && a->scale < 1e30f &&
            a->q != NULL && aligned_to(a->q, 16) && a->part != NULL && aligned_to(a->part, 16) &&
            a->k_codes != NULL && aligned_to(a->k_codes, 4) &&
            a->k_scales != NULL && aligned_to(a->k_scales, 4) &&

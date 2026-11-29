@@ -71,7 +71,7 @@ int inference_cuda_attn_decode_q8_sinks_launch(const inference_cuda_attn_decode_
 // Paged m1 linear entries use the same struct. Both take a positive visible count.
 // Partial uses q/KV/part only; combine uses part/proj/out only. Unused fields may be NULL.
 // Let N be the global visible count, C the page capacity, and L the logical capacity:
-// 1 <= N <= L <= 64*C. Partial uses cells=min_keys=C and visible_keys=min(C, N-group*C).
+// 1 <= N <= L <= 128*C. Partial uses cells=min_keys=C and visible_keys=min(C, N-group*C).
 // Combine uses cells=L, min_keys=C and visible_keys=N. Populate groups [0, ceil(N/C))
 // exactly once for one query/scale/geometry/scratch generation. Preceding pages hold C
 // keys; the last holds the remainder. Keep q stable and exclude other scratch writers.

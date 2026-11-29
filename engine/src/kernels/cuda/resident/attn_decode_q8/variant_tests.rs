@@ -292,6 +292,11 @@ fn checked_gated_d128_full64_and_non_power_of_two_pages_match_f64() {
             keys: 4096,
         },
         Spec {
+            cells: 64,
+            groups: 128,
+            keys: 8192,
+        },
+        Spec {
             cells: 192,
             groups: 3,
             keys: 575,

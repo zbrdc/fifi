@@ -331,6 +331,10 @@ pub(crate) fn choose_cuda_fit(
         // are eligible is decided here; how long a context each holds is the fit's.
         .filter(|candidate| candidate.form != KvDtype::Q8 || int8_usable || kv == Some(KvDtype::Q8))
         .collect();
+    let max_ctx = crate::family::yarn_policy::scaled_context_ceiling(
+        MODEL_MAX_CONTEXT,
+        crate::family::yarn_policy::env_scale_override()?,
+    );
     let fit = plan_card_fit(
         CardBytes {
             free,
@@ -340,7 +344,7 @@ pub(crate) fn choose_cuda_fit(
         },
         &named,
         ContextLimits {
-            ceiling: context.unwrap_or(MODEL_MAX_CONTEXT),
+            ceiling: context.unwrap_or(max_ctx),
             // A named context is the target: the first form that reaches it serves it, and
             // when none does the longest context any form holds is served.
             sufficient: context.unwrap_or(FP16_SUFFICIENT_CONTEXT),

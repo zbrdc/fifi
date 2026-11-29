@@ -431,6 +431,7 @@ fn chain_case(rig: &Rig, positions: &[i32], seed: u64) {
                 v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
                 q: q_m.range(0, n * q_row).unwrap(),
                 rows: &table,
+                inv_freq: None,
             },
         )
         .expect("prep many");
@@ -1350,6 +1351,7 @@ fn rows_of_different_cells_on_the_qwen_entries_are_the_bytes_of_single_row_launc
                 v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
                 q: q_m.range(0, n * q_row).unwrap(),
                 rows: &table,
+                inv_freq: None,
             },
         )
         .expect("prep many");
@@ -2466,4 +2468,207 @@ fn the_fp16_decode_refuses_a_plane_that_is_not_16_byte_aligned() {
             },
         )
         .expect("the append takes a 4-byte plane");
+}
+
+#[test]
+fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
+    if !testkit::device_present("attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k") {
+        return;
+    }
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x512c_3000);
+    let positions = [300_000_i32, 524_287_i32];
+    let n = positions.len();
+    const CELLS_512K: usize = 524_288;
+    let proj = normal(&mut rng, n * ATTN_LD, 1.0);
+    let q_norm: Vec<f32> = normal(&mut rng, D, 0.2).iter().map(|v| v + 1.0).collect();
+    let k_norm: Vec<f32> = normal(&mut rng, D, 0.2).iter().map(|v| v + 1.0).collect();
+    let (proj_b, qn_b, kn_b) = (rig.up(&proj), rig.up(&q_norm), rig.up(&k_norm));
+    let policy = crate::family::yarn_policy::YarnPolicy::yarn(
+        "qwen35moe",
+        64,
+        f64::from(ROPE.rope_base),
+        2.0,
+        262_144,
+        32.0,
+        1.0,
+        1.0,
+    )
+    .expect("yarn policy");
+    let inv_buf = crate::family::yarn_policy::upload_opt_inv_freq(&rig.ctx, Some(&policy))
+        .expect("upload inv_freq")
+        .expect("some inv_freq");
+    let inv_range = inv_buf.range(0, inv_buf.bytes()).unwrap();
+
+    // Build KvRows with CELLS_512K logical capacity and positions 300_000 / 524_287.
+    let mut bufs = Vec::with_capacity(n);
+    for &p in &positions {
+        let mut step_bytes = [0u8; STEP_BYTES];
+        step_bytes[4..8].copy_from_slice(&p.to_le_bytes());
+        step_bytes[8..12].copy_from_slice(&(p + 1).to_le_bytes());
+        bufs.push((
+            rig.ctx.allocate(64).unwrap(),
+            rig.ctx.allocate(64).unwrap(),
+            rig.ctx.allocate(64).unwrap(),
+            rig.ctx.allocate(64).unwrap(),
+            rig.up_bytes(&step_bytes),
+        ));
+    }
+    let kv_rows: Vec<KvRow<'_>> = bufs
+        .iter()
+        .map(|(kc, ks, vc, vs, st)| KvRow {
+            k_codes: kc.range(0, 64).unwrap(),
+            k_scales: ks.range(0, 64).unwrap(),
+            v_codes: vc.range(0, 64).unwrap(),
+            v_scales: vs.range(0, 64).unwrap(),
+            step: st.range(0, STEP_BYTES).unwrap(),
+            cells: CELLS_512K,
+        })
+        .collect();
+    let table = rig.ctx.kv_rows(&kv_rows).expect("kv table");
+
+    let q_row = N_HEAD * D * 4;
+    let kv_row_bytes = N_KV * D * 4;
+    let proj_bytes = ((n - 1) * ATTN_LD + ATTN_LD) * 4;
+    let (q_m, k_m, v_m) = (
+        rig.filled(SENTINEL, n * q_row),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+    );
+    let (q_base, k_base, v_base) = (
+        rig.filled(SENTINEL, n * q_row),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+    );
+
+    // Short inv_freq must be refused.
+    assert!(
+        rig.ctx
+            .attn_prep_multi(
+                &rig.stream,
+                PrepMultiCall {
+                    n_head: N_HEAD,
+                    n_kv_head: N_KV,
+                    n_rot: 64,
+                    ld: ATTN_LD,
+                    rope: ROPE,
+                    proj: proj_b.range(0, proj_bytes).unwrap(),
+                    q_norm: qn_b.range(0, D * 4).unwrap(),
+                    k_norm: kn_b.range(0, D * 4).unwrap(),
+                    k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
+                    v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
+                    q: q_m.range(0, n * q_row).unwrap(),
+                    rows: &table,
+                    inv_freq: Some(inv_buf.range(0, 31 * 4).unwrap()),
+                },
+            )
+            .is_err()
+    );
+
+    rig.ctx
+        .attn_prep_multi(
+            &rig.stream,
+            PrepMultiCall {
+                n_head: N_HEAD,
+                n_kv_head: N_KV,
+                n_rot: 64,
+                ld: ATTN_LD,
+                rope: ROPE,
+                proj: proj_b.range(0, proj_bytes).unwrap(),
+                q_norm: qn_b.range(0, D * 4).unwrap(),
+                k_norm: kn_b.range(0, D * 4).unwrap(),
+                k_rows: k_m.range(0, n * kv_row_bytes).unwrap(),
+                v_rows: v_m.range(0, n * kv_row_bytes).unwrap(),
+                q: q_m.range(0, n * q_row).unwrap(),
+                rows: &table,
+                inv_freq: Some(inv_range),
+            },
+        )
+        .expect("prep multi yarn");
+    rig.ctx
+        .attn_prep_multi(
+            &rig.stream,
+            PrepMultiCall {
+                n_head: N_HEAD,
+                n_kv_head: N_KV,
+                n_rot: 64,
+                ld: ATTN_LD,
+                rope: ROPE,
+                proj: proj_b.range(0, proj_bytes).unwrap(),
+                q_norm: qn_b.range(0, D * 4).unwrap(),
+                k_norm: kn_b.range(0, D * 4).unwrap(),
+                k_rows: k_base.range(0, n * kv_row_bytes).unwrap(),
+                v_rows: v_base.range(0, n * kv_row_bytes).unwrap(),
+                q: q_base.range(0, n * q_row).unwrap(),
+                rows: &table,
+                inv_freq: None,
+            },
+        )
+        .expect("prep multi unscaled");
+
+    // Compare each row against single-row attn_prep_rows with the same YaRN inv_freq.
+    let (q_s, k_s, v_s) = (
+        rig.filled(SENTINEL, n * q_row),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+        rig.filled(SENTINEL, n * kv_row_bytes),
+    );
+    for (r, &p) in positions.iter().enumerate() {
+        let st = &bufs[r].4;
+        rig.ctx
+            .attn_prep_rows(
+                &rig.stream,
+                AttnPrepRowsCall {
+                    shape: AttnPrepShape {
+                        m: 1,
+                        n_head: N_HEAD,
+                        n_kv_head: N_KV,
+                        head_dim: D,
+                        n_rot: 64,
+                        has_gate: true,
+                        slot: SlotMode::Position,
+                        rows: CELLS_512K,
+                        ld: ATTN_LD,
+                    },
+                    rope: ROPE,
+                    admit_pos: p as usize,
+                    proj: proj_b.range(r * ATTN_LD * 4, ATTN_LD * 4).unwrap(),
+                    q_norm: qn_b.range(0, D * 4).unwrap(),
+                    k_norm: kn_b.range(0, D * 4).unwrap(),
+                    k_rows: k_s.range(r * kv_row_bytes, kv_row_bytes).unwrap(),
+                    v_rows: v_s.range(r * kv_row_bytes, kv_row_bytes).unwrap(),
+                    q: q_s.range(r * q_row, q_row).unwrap(),
+                    pos: st.range(4, 4).unwrap(),
+                    status: st.range(16, 4).unwrap(),
+                    inv_freq: Some(inv_range),
+                },
+            )
+            .expect("single-row attn_prep_rows yarn");
+    }
+    rig.stream.synchronize().unwrap();
+    let (got_q, ref_q) = (rig.read(&q_m, n * q_row), rig.read(&q_s, n * q_row));
+    let (got_k, ref_k) = (
+        rig.read(&k_m, n * kv_row_bytes),
+        rig.read(&k_s, n * kv_row_bytes),
+    );
+    let (got_v, ref_v) = (
+        rig.read(&v_m, n * kv_row_bytes),
+        rig.read(&v_s, n * kv_row_bytes),
+    );
+    assert_eq!(
+        got_q, ref_q,
+        "attn_prep_multi YaRN q differs from single-row"
+    );
+    assert_eq!(
+        got_k, ref_k,
+        "attn_prep_multi YaRN k differs from single-row"
+    );
+    assert_eq!(
+        got_v, ref_v,
+        "attn_prep_multi YaRN v differs from single-row"
+    );
+    assert_ne!(
+        got_q,
+        rig.read(&q_base, n * q_row),
+        "YaRN q must differ from unscaled q at 300K/512K"
+    );
 }

@@ -190,6 +190,7 @@ impl GgufConfig {
             _ => return Err(refuse("general.architecture is missing or not a string")),
         }
         let meta = Meta { weights, header };
+        crate::family::yarn_policy::check_gguf_override_allowed(header, ARCHITECTURE)?;
         let layers = meta.uint("block_count")?;
         let hidden = meta.uint("embedding_length")?;
         let eps = meta.float("attention.layer_norm_rms_epsilon")? as f32;

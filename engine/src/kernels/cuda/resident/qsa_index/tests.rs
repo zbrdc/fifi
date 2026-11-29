@@ -96,6 +96,7 @@ impl Rig {
             ring: self.ring.range(0, RATIO * DIM * 4).expect("range"),
             keys: self.keys.range(0, CAP_BLOCKS * DIM * 4).expect("range"),
             status: Some(self.status.range(0, 4).expect("range")),
+            inv_freq: None,
         }
     }
 
@@ -775,6 +776,235 @@ fn qsa_score_and_select_of_32768_tokens_equal_single_token_calls() -> Result<(),
     assert!(
         fetch(&chosen)? == fetch(&chosen_singles)?,
         "the selection of one call differs from single-token calls"
+    );
+    Ok(())
+}
+
+#[test]
+fn qsa_index_with_yarn_inv_freq_matches_f64_reference_at_300k() -> Result<(), EngError> {
+    if !device_present("qsa_index_with_yarn_inv_freq_matches_f64_reference_at_300k") {
+        return Ok(());
+    }
+    let ctx = CudaContext::new()?;
+    let stream = ctx.stream()?;
+    const POS: usize = 300_000;
+    const RATIO_T: usize = 4;
+    const CAP_B: usize = (POS + 8) / RATIO_T;
+    const D_T: usize = 128;
+    const ROT_T: usize = 64;
+    const HEADS_T: usize = 4;
+    const LD_T: usize = (HEADS_T + 1) * D_T;
+    let theta = 10_000_000.0_f32;
+    let eps = 1e-6_f32;
+    let policy = crate::family::yarn_policy::YarnPolicy::yarn(
+        "qwen4exp",
+        ROT_T,
+        f64::from(theta),
+        2.0,
+        262_144,
+        32.0,
+        1.0,
+        1.0,
+    )?;
+    let inv_f32 = policy.inv_freqs_f32();
+    let mut inv_bytes = Vec::with_capacity(inv_f32.len() * 4);
+    for v in &inv_f32 {
+        inv_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let inv_buf = ctx.upload(&inv_bytes)?;
+
+    let proj_vals: Vec<f32> = (0..RATIO_T * LD_T)
+        .map(|i| (((i * 37 + 11) % 251) as f32 - 125.0) * 0.01)
+        .collect();
+    let norm_vals: Vec<f32> = (0..D_T)
+        .map(|i| (((i * 19 + 3) % 97) as f32 - 48.0) * 0.005)
+        .collect();
+    let to_bytes = |xs: &[f32]| {
+        let mut b = Vec::with_capacity(xs.len() * 4);
+        for &v in xs {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b
+    };
+    let proj = ctx.upload(&to_bytes(&proj_vals))?;
+    let q_norm = ctx.upload(&to_bytes(&norm_vals))?;
+    let k_norm = ctx.upload(&to_bytes(&norm_vals))?;
+    let queries_yarn = ctx.allocate(RATIO_T * HEADS_T * D_T * 4)?;
+    let queries_base = ctx.allocate(RATIO_T * HEADS_T * D_T * 4)?;
+    let ring = ctx.allocate(RATIO_T * D_T * 4)?;
+    let keys_yarn = ctx.allocate(CAP_B * D_T * 4)?;
+    let keys_base = ctx.allocate(CAP_B * D_T * 4)?;
+    let indexer = QsaIndexer {
+        heads: HEADS_T,
+        dim: D_T,
+        rotary_dim: ROT_T,
+        theta,
+        eps,
+        ratio: RATIO_T,
+        cap_blocks: CAP_B,
+    };
+
+    // Short inv_freq must be refused before launch.
+    assert!(
+        ctx.qsa_index(
+            &stream,
+            QsaIndexCall {
+                indexer,
+                m: RATIO_T,
+                ld: LD_T,
+                col_off: 0,
+                position: QsaPosition::Host(POS),
+                proj: whole(&proj)?,
+                q_norm: whole(&q_norm)?,
+                k_norm: whole(&k_norm)?,
+                queries: whole(&queries_yarn)?,
+                ring: whole(&ring)?,
+                keys: whole(&keys_yarn)?,
+                status: None,
+                inv_freq: Some(inv_buf.range(0, (ROT_T / 2 - 1) * 4)?),
+            },
+        )
+        .is_err()
+    );
+
+    ctx.qsa_index(
+        &stream,
+        QsaIndexCall {
+            indexer,
+            m: RATIO_T,
+            ld: LD_T,
+            col_off: 0,
+            position: QsaPosition::Host(POS),
+            proj: whole(&proj)?,
+            q_norm: whole(&q_norm)?,
+            k_norm: whole(&k_norm)?,
+            queries: whole(&queries_yarn)?,
+            ring: whole(&ring)?,
+            keys: whole(&keys_yarn)?,
+            status: None,
+            inv_freq: Some(whole(&inv_buf)?),
+        },
+    )?;
+    ctx.qsa_index(
+        &stream,
+        QsaIndexCall {
+            indexer,
+            m: RATIO_T,
+            ld: LD_T,
+            col_off: 0,
+            position: QsaPosition::Host(POS),
+            proj: whole(&proj)?,
+            q_norm: whole(&q_norm)?,
+            k_norm: whole(&k_norm)?,
+            queries: whole(&queries_base)?,
+            ring: whole(&ring)?,
+            keys: whole(&keys_base)?,
+            status: None,
+            inv_freq: None,
+        },
+    )?;
+    stream.synchronize()?;
+
+    let decode_f32 = |raw: &[u8]| -> Vec<f32> {
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect()
+    };
+    let read_f32 = |buf: &DeviceBuffer| -> Result<Vec<f32>, EngError> {
+        let mut raw = vec![0u8; buf.bytes()];
+        ctx.download(buf, &mut raw)?;
+        Ok(decode_f32(&raw))
+    };
+    let got_yarn = read_f32(&queries_yarn)?;
+    let got_base = read_f32(&queries_base)?;
+    let block_idx = POS / RATIO_T;
+    let mut key_yarn_bytes = vec![0u8; D_T * 4];
+    let mut key_base_bytes = vec![0u8; D_T * 4];
+    keys_yarn.read_at(&stream, block_idx * D_T * 4, &mut key_yarn_bytes)?;
+    keys_base.read_at(&stream, block_idx * D_T * 4, &mut key_base_bytes)?;
+    let got_key_yarn = decode_f32(&key_yarn_bytes);
+    let got_key_base = decode_f32(&key_base_bytes);
+
+    // Reference f64 RMSNorm + rotate-half YaRN RoPE for queries (qsa_query_k) and pooled block
+    // key (qsa_key_k) at POS = 300_000..300_004.
+    let half = ROT_T / 2;
+    let ref_norm_rope = |slice: &[f32], at: usize| -> Vec<f64> {
+        let mean: f64 = slice
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            / D_T as f64;
+        let denom = (mean + f64::from(eps)).sqrt();
+        let normed: Vec<f64> = (0..D_T)
+            .map(|d| f64::from(slice[d]) * (1.0 + f64::from(norm_vals[d])) / denom)
+            .collect();
+        (0..D_T)
+            .map(|d| {
+                if d < ROT_T {
+                    let i = d % half;
+                    let angle = (at as f64) * f64::from(inv_f32[i]);
+                    let (sn, cs) = angle.sin_cos();
+                    if d < half {
+                        normed[d] * cs - normed[d + half] * sn
+                    } else {
+                        normed[d] * cs + normed[d - half] * sn
+                    }
+                } else {
+                    normed[d]
+                }
+            })
+            .collect()
+    };
+
+    let mut max_err = 0.0_f64;
+    let mut max_diff_from_base = 0.0_f32;
+    for t in 0..RATIO_T {
+        for h in 0..HEADS_T {
+            let expected = ref_norm_rope(
+                &proj_vals[t * LD_T + h * D_T..t * LD_T + (h + 1) * D_T],
+                POS + t,
+            );
+            for (d, &exp) in expected.iter().enumerate() {
+                let idx = (t * HEADS_T + h) * D_T + d;
+                max_err = max_err.max((f64::from(got_yarn[idx]) - exp).abs());
+                max_diff_from_base = max_diff_from_base.max((got_yarn[idx] - got_base[idx]).abs());
+            }
+        }
+    }
+    assert!(
+        max_err <= 1e-5,
+        "qsa_query_k YaRN RoPE at pos={POS} drifted {max_err} > 1e-5"
+    );
+    assert!(
+        max_diff_from_base > 1e-2,
+        "qsa_query_k YaRN output unexpectedly matched unscaled RoPE (diff={max_diff_from_base})"
+    );
+
+    let pooled: Vec<f32> = (0..D_T)
+        .map(|d| {
+            let mut acc = 0.0_f32;
+            for r in 0..RATIO_T {
+                acc += proj_vals[r * LD_T + HEADS_T * D_T + d] / RATIO_T as f32;
+            }
+            acc
+        })
+        .collect();
+    let expected_key = ref_norm_rope(&pooled, block_idx * RATIO_T);
+    let mut max_key_err = 0.0_f64;
+    let mut max_key_diff = 0.0_f32;
+    for d in 0..D_T {
+        max_key_err = max_key_err.max((f64::from(got_key_yarn[d]) - expected_key[d]).abs());
+        max_key_diff = max_key_diff.max((got_key_yarn[d] - got_key_base[d]).abs());
+    }
+    assert!(
+        max_key_err <= 1e-5,
+        "qsa_key_k YaRN RoPE at block={block_idx} (pos={POS}) drifted {max_key_err} > 1e-5"
+    );
+    assert!(
+        max_key_diff > 1e-2,
+        "qsa_key_k YaRN output unexpectedly matched unscaled RoPE (diff={max_key_diff})"
     );
     Ok(())
 }

@@ -44,14 +44,15 @@ extern "C" {
 #endif
 
 typedef struct inference_cuda_qsa_index_args {
-    const void *proj;   /* f32 [m][ld] */
-    const void *q_norm; /* f32 [dim] */
-    const void *k_norm; /* f32 [dim] */
-    void *queries;      /* f32 [m][heads][dim] */
-    void *ring;         /* f32 [ratio][dim], in place */
-    void *keys;         /* f32 [cap_blocks][dim], completed blocks written */
-    const void *pos;    /* device i32 position of token 0, or NULL for pos0 */
-    void *status;       /* device i32, or NULL */
+    const void *proj;     /* f32 [m][ld] */
+    const void *q_norm;   /* f32 [dim] */
+    const void *k_norm;   /* f32 [dim] */
+    void *queries;        /* f32 [m][heads][dim] */
+    void *ring;           /* f32 [ratio][dim], in place */
+    void *keys;           /* f32 [cap_blocks][dim], completed blocks written */
+    const void *pos;      /* device i32 position of token 0, or NULL for pos0 */
+    void *status;         /* device i32, or NULL */
+    const void *inv_freq; /* NULL (derive from theta) or f32 [rotary_dim / 2], 4-aligned */
     int m;
     int ld;
     int col_off;
@@ -91,11 +92,12 @@ int inference_cuda_qsa_score_launch(const inference_cuda_qsa_score_args *args, v
 
 #ifdef __cplusplus
 #include <cstddef>
-static_assert(sizeof(inference_cuda_qsa_index_args) == 112 &&
+static_assert(sizeof(inference_cuda_qsa_index_args) == 120 &&
                   offsetof(inference_cuda_qsa_index_args, status) == 56 &&
-                  offsetof(inference_cuda_qsa_index_args, m) == 64 &&
-                  offsetof(inference_cuda_qsa_index_args, pos0) == 96 &&
-                  offsetof(inference_cuda_qsa_index_args, eps) == 104,
+                  offsetof(inference_cuda_qsa_index_args, inv_freq) == 64 &&
+                  offsetof(inference_cuda_qsa_index_args, m) == 72 &&
+                  offsetof(inference_cuda_qsa_index_args, pos0) == 104 &&
+                  offsetof(inference_cuda_qsa_index_args, eps) == 112,
               "inference_cuda_qsa_index_args layout");
 static_assert(sizeof(inference_cuda_qsa_score_args) == 64 &&
                   offsetof(inference_cuda_qsa_score_args, status) == 32 &&

@@ -152,7 +152,7 @@ pub(super) fn default_context(
     min_slots: usize,
     cap: u32,
 ) -> Option<DefaultContext> {
-    let cap = cap.min(MAX_CUDA_CONTEXT) / CUDA_CONTEXT_MULTIPLE * CUDA_CONTEXT_MULTIPLE;
+    let cap = cap.min(1_048_576) / CUDA_CONTEXT_MULTIPLE * CUDA_CONTEXT_MULTIPLE;
     let base_context = DEFAULT_CUDA_CONTEXT.min(cap);
     if base_context == 0 {
         return None;
@@ -467,12 +467,16 @@ pub(super) fn cuda_settings(options: &FlashOptions) -> Result<Option<CudaSetting
             "kv_format int8 has no attention kernel yet; use f16".into()
         ));
     }
+    let max_ctx = crate::family::yarn_policy::scaled_context_ceiling(
+        MAX_CUDA_CONTEXT,
+        crate::family::yarn_policy::env_scale_override()?,
+    );
     let context = ranged(
         "context",
         options.context,
         DEFAULT_CUDA_CONTEXT,
         CUDA_CONTEXT_MULTIPLE,
-        MAX_CUDA_CONTEXT,
+        max_ctx,
     )?;
     if !context.is_multiple_of(CUDA_CONTEXT_MULTIPLE) {
         return Err(bad(format!(

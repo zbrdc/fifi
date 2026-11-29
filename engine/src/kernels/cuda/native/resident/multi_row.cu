@@ -200,6 +200,7 @@ struct PrepMulti {
     float eps, rope_base;
     float *q, *k_rows, *v_rows;
     const inference_cuda_kv_row *rows;
+    const float *inv_freq;
 };
 
 // attn_prep_k (the f32 rows instance) for one token per row: block (head, row), thread per
@@ -233,7 +234,9 @@ __global__ void attn_prep_multi_k(PrepMulti a) {
     const int half = a.n_rot / 2;
     if (d < a.n_rot) {
         const int i = d % half;
-        double theta = (double)pos * pow((double)a.rope_base, -2.0 * i / a.n_rot), sn_d, cs_d;
+        double freq =
+            a.inv_freq ? (double)a.inv_freq[i] : pow((double)a.rope_base, -2.0 * i / a.n_rot);
+        double theta = (double)pos * freq, sn_d, cs_d;
         sincos(theta, &sn_d, &cs_d);
         float sn = (float)sn_d, cs = (float)cs_d;
         out = d < half ? x[d] * cs - x[d + half] * sn : x[d - half] * sn + x[d] * cs;
@@ -342,12 +345,13 @@ extern "C" int inference_cuda_attn_prep_multi_launch(const inference_cuda_attn_p
             (long long)a->ld < ((long long)a->n_head * 2 + (long long)a->n_kv_head * 2) * kHeadDim ||
             !aligned(a->proj, 4) || !aligned(a->q_norm, 4) || !aligned(a->k_norm, 4) ||
             !aligned(a->q, 16) || !aligned(a->k_rows, 16) || !aligned(a->v_rows, 16) ||
-            !aligned(a->rows, 8)) {
+            !aligned(a->rows, 8) || (a->inv_freq != NULL && !aligned(a->inv_freq, 4))) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         PrepMulti k = {(const float *)a->proj, a->ld, a->n_head, a->n_kv_head, a->n_rot, a->cells,
                        (const float *)a->q_norm, (const float *)a->k_norm, a->eps, a->rope_base,
-                       (float *)a->q, (float *)a->k_rows, (float *)a->v_rows, a->rows};
+                       (float *)a->q, (float *)a->k_rows, (float *)a->v_rows, a->rows,
+                       (const float *)a->inv_freq};
         attn_prep_multi_k<<<dim3(a->n_head + 2 * a->n_kv_head, a->n), kHeadDim, 0, (cudaStream_t)stream>>>(k);
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);

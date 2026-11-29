@@ -757,6 +757,10 @@ fn build_driver_resolving(
         .with_prefill_arena(ple_workspace)?;
         FlashLoadPlan::new(&report, &checkpoint.model_config, ngram_bytes, card)
     };
+    crate::family::yarn_policy::check_hf_config_override_allowed(
+        &checkpoint.model_config,
+        "qwen4exp",
+    )?;
     let kv_format = wanted.kv_format.format();
     let min_slots = model.moe.top_k() + 1;
     let resolved;
@@ -768,9 +772,13 @@ fn build_driver_resolving(
                 .ok()
                 .map(|load| load.context.plan.slots_per_layer())
         };
-        let cap = super::super::settings::max_positions(&checkpoint.model_config)
-            .unwrap_or(super::super::settings::MAX_CUDA_CONTEXT)
-            .min(super::super::settings::MAX_CUDA_CONTEXT);
+        let yarn_ov = crate::family::yarn_policy::env_scale_override()?;
+        let cap = crate::family::yarn_policy::scaled_context_ceiling(
+            super::super::settings::max_positions(&checkpoint.model_config)
+                .unwrap_or(super::super::settings::MAX_CUDA_CONTEXT)
+                .min(super::super::settings::MAX_CUDA_CONTEXT),
+            yarn_ov,
+        );
         let chosen = super::super::settings::default_context(&slots_at, floor, cap);
         let context = match &chosen {
             Some(chosen) => {

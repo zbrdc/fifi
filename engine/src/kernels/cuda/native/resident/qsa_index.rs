@@ -42,6 +42,7 @@ struct QsaIndexArgsRaw {
     keys: *mut c_void,
     pos: *const c_void,
     status: *mut c_void,
+    inv_freq: *const c_void,
     m: c_int,
     ld: c_int,
     col_off: c_int,
@@ -56,11 +57,12 @@ struct QsaIndexArgsRaw {
 }
 
 const _: () = assert!(
-    size_of::<QsaIndexArgsRaw>() == 112
+    size_of::<QsaIndexArgsRaw>() == 120
         && offset_of!(QsaIndexArgsRaw, status) == 56
-        && offset_of!(QsaIndexArgsRaw, m) == 64
-        && offset_of!(QsaIndexArgsRaw, pos0) == 96
-        && offset_of!(QsaIndexArgsRaw, eps) == 104
+        && offset_of!(QsaIndexArgsRaw, inv_freq) == 64
+        && offset_of!(QsaIndexArgsRaw, m) == 72
+        && offset_of!(QsaIndexArgsRaw, pos0) == 104
+        && offset_of!(QsaIndexArgsRaw, eps) == 112
 );
 
 #[repr(C)]
@@ -212,6 +214,7 @@ pub(in crate::kernels::cuda) struct QsaIndexRaw<'a> {
     pub(in crate::kernels::cuda) keys: RawRange<'a>,
     pub(in crate::kernels::cuda) pos: Option<RawRange<'a>>,
     pub(in crate::kernels::cuda) status: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) inv_freq: Option<RawRange<'a>>,
 }
 
 pub(in crate::kernels::cuda) struct QsaScoreRaw<'a> {
@@ -253,6 +256,7 @@ pub(super) fn all_apart(written: &[Span<'_>], read: &[Span<'_>]) -> bool {
 
 fn check_index(call: &QsaIndexRaw<'_>) -> Result<QsaIndexBytes, DeviceFailure> {
     let need = index_need(call.dims, call.rows).ok_or_else(invalid_argument)?;
+    let inv_freq_need = (call.rope.rotary_dim / 2) * FLOAT;
     let sized = fits(&call.proj, need.proj)
         && fits(&call.q_norm, need.norm)
         && fits(&call.k_norm, need.norm)
@@ -260,7 +264,11 @@ fn check_index(call: &QsaIndexRaw<'_>) -> Result<QsaIndexBytes, DeviceFailure> {
         && fits(&call.ring, need.ring)
         && fits(&call.keys, need.keys)
         && word_fits(&call.pos)
-        && word_fits(&call.status);
+        && word_fits(&call.status)
+        && call
+            .inv_freq
+            .as_ref()
+            .is_none_or(|range| fits(range, inv_freq_need));
     let mut written = vec![
         Span::of(&call.queries, need.queries),
         Span::of(&call.ring, need.ring),
@@ -273,6 +281,11 @@ fn check_index(call: &QsaIndexRaw<'_>) -> Result<QsaIndexBytes, DeviceFailure> {
         Span::of(&call.k_norm, need.norm),
     ];
     read.extend(call.pos.as_ref().map(|range| Span::of(range, FLOAT)));
+    read.extend(
+        call.inv_freq
+            .as_ref()
+            .map(|range| Span::of(range, inv_freq_need)),
+    );
     if !(sized && call.rope.valid_for(call.dims.dim) && all_apart(&written, &read)) {
         return Err(invalid_argument());
     }
@@ -298,6 +311,7 @@ pub(in crate::kernels::cuda) fn qsa_index_launch(
         keys: call.keys.address(),
         pos: optional(&call.pos).cast_const(),
         status: optional(&call.status),
+        inv_freq: optional(&call.inv_freq).cast_const(),
         m: as_int(rows.m)?,
         ld: as_int(rows.ld)?,
         col_off: as_int(rows.col_off)?,

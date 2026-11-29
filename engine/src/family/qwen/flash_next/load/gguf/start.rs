@@ -122,7 +122,11 @@ fn plan(model: &GgufModel, options: Option<&FlashOptions>) -> Result<(u32, usize
     let context = if options.context.is_some() {
         cuda.context
     } else {
-        let cap = model.config().max_positions.min(MAX_CUDA_CONTEXT);
+        let yarn_ov = crate::family::yarn_policy::env_scale_override()?;
+        let cap = crate::family::yarn_policy::scaled_context_ceiling(
+            model.config().max_positions.min(MAX_CUDA_CONTEXT),
+            yarn_ov,
+        );
         let slots_at = |context: u32| {
             plan.at_context(u64::from(context), kv, floor)
                 .ok()
@@ -311,7 +315,11 @@ pub(in crate::family::qwen::flash_next) fn start(
     let context = if options.context.is_some() {
         cuda.context
     } else {
-        let cap = model.config().max_positions.min(MAX_CUDA_CONTEXT);
+        let yarn_ov = crate::family::yarn_policy::env_scale_override()?;
+        let cap = crate::family::yarn_policy::scaled_context_ceiling(
+            model.config().max_positions.min(MAX_CUDA_CONTEXT),
+            yarn_ov,
+        );
         let slots_at = |context: u32| {
             plan.at_context(u64::from(context), kv, floor)
                 .ok()

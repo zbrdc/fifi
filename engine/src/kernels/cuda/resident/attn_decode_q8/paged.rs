@@ -45,7 +45,7 @@ pub(crate) struct PagedQ8Pass<'a> {
 }
 
 impl CudaContext {
-    /// Allocates exactly one full stride-64 scratch, before any page iteration.
+    /// Allocates exactly one full stride-128 scratch, before any page iteration.
     pub(crate) fn paged_q8_scratch(
         &self,
         shape: AttnQ8Shape,
@@ -85,7 +85,7 @@ impl PagedQ8Scratch {
         Ok((self.shape, part))
     }
 
-    /// The allocation and early admission use the same validated stride-64 size.
+    /// The allocation and early admission use the same validated stride-128 size.
     pub(crate) fn allocation_bytes(
         shape: &AttnQ8Shape,
         page_cells: usize,

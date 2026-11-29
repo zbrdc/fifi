@@ -70,7 +70,8 @@ bool valid_index(const inference_cuda_qsa_index_args &a, void *stream) {
         !std::isfinite(a.theta) || !(a.theta > 0.0f) || !std::isfinite(a.eps) || !(a.eps >= 0.0f)) {
         return false;
     }
-    const void *ptrs[] = {a.proj, a.q_norm, a.k_norm, a.queries, a.ring, a.keys, a.pos, a.status};
+    const void *ptrs[] = {a.proj, a.q_norm, a.k_norm, a.queries, a.ring,
+                          a.keys, a.pos,    a.status, a.inv_freq};
     for (const void *p : ptrs) {
         if (p != NULL && !aligned(p, 4)) return false;
     }
@@ -83,8 +84,9 @@ bool valid_index(const inference_cuda_qsa_index_args &a, void *stream) {
     const Span read[] = {{a.proj, ((m - 1) * (size_t)a.ld + row) * f},
                          {a.q_norm, dim * f},
                          {a.k_norm, dim * f},
-                         {a.pos, f}};
-    return disjoint(written, 4, read, 4);
+                         {a.pos, f},
+                         {a.inv_freq, (size_t)(a.rotary_dim / 2) * f}};
+    return disjoint(written, 4, read, 5);
 }
 
 bool valid_score(const inference_cuda_qsa_score_args &a, void *stream) {
@@ -132,7 +134,7 @@ __device__ __forceinline__ bool position(const int *pos, int pos0, int m, int ra
 /* rms0 of the block's row value `v` (one value per thread), staged in `x`, then the rotation
  * at position `at`. Returns this thread's output. Every thread of the block calls it. */
 __device__ float norm_rope(float v, const float *w, float eps, int rotary_dim, float theta,
-                           long long at, float *x) {
+                           const float *inv_freq, long long at, float *x) {
     const int d = threadIdx.x, dim = blockDim.x;
     const float mean = block_sum(v * v) / (float)dim;
     x[d] = v * (1.0f + w[d]) / sqrtf(mean + eps);
@@ -141,8 +143,10 @@ __device__ float norm_rope(float v, const float *w, float eps, int rotary_dim, f
     const int half = rotary_dim / 2;
     if (d < rotary_dim) {
         const int i = d % half;
-        const double exponent = (double)(2 * i) / (double)rotary_dim;
-        const double angle = (double)at / pow((double)theta, exponent);
+        const double angle =
+            inv_freq != NULL
+                ? (double)at * (double)inv_freq[i]
+                : (double)at / pow((double)theta, (double)(2 * i) / (double)rotary_dim);
         double sn_d, cs_d;
         sincos(angle, &sn_d, &cs_d);
         const float sn = (float)sn_d;
@@ -157,6 +161,7 @@ struct IndexArgs {
     float *queries, *ring, *keys;
     const int *pos;
     int *status;
+    const float *inv_freq;
     int m, ld, col_off, heads, dim, rotary_dim, ratio, cap_blocks, pos0;
     float theta, eps;
 };
@@ -173,7 +178,7 @@ __global__ void __launch_bounds__(kMaxDim) qsa_query_k(IndexArgs a) {
         return;
     }
     const float v = a.proj[(size_t)t * a.ld + a.col_off + (size_t)h * a.dim + d];
-    out[d] = norm_rope(v, a.q_norm, a.eps, a.rotary_dim, a.theta, first + t, x);
+    out[d] = norm_rope(v, a.q_norm, a.eps, a.rotary_dim, a.theta, a.inv_freq, first + t, x);
 }
 
 // One block per candidate block b = first / ratio + blockIdx.x, dim threads; the blocks the
@@ -194,7 +199,7 @@ __global__ void __launch_bounds__(kMaxDim) qsa_key_k(IndexArgs a) {
         pooled += raw / (float)a.ratio;
     }
     a.keys[(size_t)b * a.dim + d] =
-        norm_rope(pooled, a.k_norm, a.eps, a.rotary_dim, a.theta, b * a.ratio, x);
+        norm_rope(pooled, a.k_norm, a.eps, a.rotary_dim, a.theta, a.inv_freq, b * a.ratio, x);
 }
 
 // One block of dim threads: the raw keys of the last min(m, ratio) positions into the ring.
@@ -253,13 +258,13 @@ __global__ void __launch_bounds__(kScoreThreads) qsa_score_k(ScoreArgs a) {
 }
 
 IndexArgs to_args(const inference_cuda_qsa_index_args &a) {
-    return IndexArgs{(const float *)a.proj, (const float *)a.q_norm, (const float *)a.k_norm,
-                     (float *)a.queries,    (float *)a.ring,         (float *)a.keys,
-                     (const int *)a.pos,    (int *)a.status,         a.m,
-                     a.ld,                  a.col_off,               a.heads,
-                     a.dim,                 a.rotary_dim,            a.ratio,
-                     a.cap_blocks,          a.pos0,                  a.theta,
-                     a.eps};
+    return IndexArgs{(const float *)a.proj,   (const float *)a.q_norm, (const float *)a.k_norm,
+                     (float *)a.queries,      (float *)a.ring,         (float *)a.keys,
+                     (const int *)a.pos,      (int *)a.status,         (const float *)a.inv_freq,
+                     a.m,                     a.ld,                    a.col_off,
+                     a.heads,                 a.dim,                   a.rotary_dim,
+                     a.ratio,                 a.cap_blocks,            a.pos0,
+                     a.theta,                 a.eps};
 }
 
 }  // namespace
