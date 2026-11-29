@@ -1095,10 +1095,7 @@ pub(crate) fn shared_step_route(
         }),
         None => Ok(Route {
             shared: false,
-            reason: format!(
-                "shared LoopStep does not support: {}",
-                reasons.join(", ")
-            ),
+            reason: format!("shared LoopStep does not support: {}", reasons.join(", ")),
         }),
     }
 }
@@ -3420,7 +3417,10 @@ mod disk_routing_tests {
         assert_eq!(disk, DiskPersistence::On("config"));
         let got = route(&settings, &disk);
         assert!(got.shared, "{got:?}");
-        assert!(got.line(&disk).contains("kv disk persistence on (from config)"));
+        assert!(
+            got.line(&disk)
+                .contains("kv disk persistence on (from config)")
+        );
     }
 
     #[test]
