@@ -747,6 +747,37 @@ fn the_plan_follows_the_environment_then_the_config_then_the_build_default() {
     }
 }
 
+#[test]
+fn a_blocked_start_plans_no_tier_before_it_reads_the_environment() {
+    let free = |_: &Path| Some(100u64 << 30);
+    let malformed = env(None, None, Some("yes"));
+    // The family's blocker turns the tier off with its own reason, and the switch it never reads
+    // stops nothing.
+    let blocker = "a multi-GPU start opens no disk tier";
+    assert_eq!(
+        start_plan_with(None, Some(blocker), &malformed, true, free),
+        Ok(Plan::Off(blocker.into()))
+    );
+    // Unblocked, the same switch stops the start as a bad request.
+    assert_eq!(
+        start_plan_with(None, None, &malformed, true, free),
+        Err(crate::EngError::BadRequest(
+            "engine config: FIFI_KV_CACHE must be 0, off, 1 or on, got \"yes\"".into()
+        ))
+    );
+    let planned = start_plan_with(None, None, &env(None, None, None), true, free);
+    assert!(
+        matches!(
+            planned,
+            Ok(Plan::On {
+                origin: "default",
+                ..
+            })
+        ),
+        "{planned:?}"
+    );
+}
+
 /// Prints the cost of each stage of a verified read of a 256 MiB object: the bare read, the
 /// checksum, the digest and the whole read through the cache. Run on purpose with --ignored.
 #[test]
