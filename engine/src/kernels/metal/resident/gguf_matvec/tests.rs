@@ -3,7 +3,7 @@ use half::f16;
 use super::super::super::{DeviceBuffer, MetalContext};
 use super::{
     DenseGemvShape, GgufExpertMatvecCall, GgufGroupedExpertCall, GgufMatvecCall, GgufMoeGroupCall,
-    MetalQuantType,
+    MatvecDecodeMode, MetalQuantType,
 };
 use crate::EngError;
 use crate::weights::dequantize;
@@ -266,14 +266,20 @@ fn gguf_gemm_tiled_matches_single_row_matvec_bit_for_bit_for_all_six_formats() {
             let got_tiled = read_f32s(&y_tiled, m * ld_y);
             let y_single = upload_f32s(&ctx, &vec![0.0f32; rows]);
             for t in 0..m {
-                ctx.gguf_matvec(GgufMatvecCall {
-                    shape: DenseGemvShape::packed(1, rows, cols),
-                    quant,
-                    w: w_buf.range(0, w_buf.bytes()).unwrap(),
-                    x: x_buf.range(t * ld_x * 4, cols * 4).unwrap(),
-                    y: y_single.range(0, rows * 4).unwrap(),
-                })
-                .expect("single-row gguf_matvec");
+                let mut ref_frame = ctx.frame();
+                ref_frame
+                    .gguf_matvec_mode(
+                        GgufMatvecCall {
+                            shape: DenseGemvShape::packed(1, rows, cols),
+                            quant,
+                            w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                            x: x_buf.range(t * ld_x * 4, cols * 4).unwrap(),
+                            y: y_single.range(0, rows * 4).unwrap(),
+                        },
+                        MatvecDecodeMode::Scalar,
+                    )
+                    .expect("single-row gguf_matvec");
+                ref_frame.drain().expect("drain single-row gguf_matvec");
                 let want = read_f32s(&y_single, rows);
                 for r in 0..rows {
                     let g = got_tiled[t * ld_y + r];
@@ -389,20 +395,26 @@ fn gguf_grouped_expert_gemm_matches_per_token_matvec_bit_for_bit_for_all_six_for
                 let x_bytes = if x_per_slot { top_k * k * 4 } else { k * 4 };
                 let y_off = (t * top_k * y_slot_stride + y_col_off) * 4;
                 let y_bytes = ((top_k - 1) * y_slot_stride + rows) * 4;
-                ctx.gguf_matvec_expert(GgufExpertMatvecCall {
-                    quant,
-                    w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
-                    ids: ids_buf.range(t * top_k * 4, top_k * 4).unwrap(),
-                    x: x_buf.range(x_off, x_bytes).unwrap(),
-                    x_per_slot,
-                    y: y_ref.range(y_off, y_bytes).unwrap(),
-                    y_slot_stride,
-                    k,
-                    rows,
-                    n_expert,
-                    n_used: top_k,
-                })
-                .expect("ref per-token expert");
+                let mut ref_frame = ctx.frame();
+                ref_frame
+                    .gguf_matvec_expert_mode(
+                        GgufExpertMatvecCall {
+                            quant,
+                            w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
+                            ids: ids_buf.range(t * top_k * 4, top_k * 4).unwrap(),
+                            x: x_buf.range(x_off, x_bytes).unwrap(),
+                            x_per_slot,
+                            y: y_ref.range(y_off, y_bytes).unwrap(),
+                            y_slot_stride,
+                            k,
+                            rows,
+                            n_expert,
+                            n_used: top_k,
+                        },
+                        MatvecDecodeMode::Scalar,
+                    )
+                    .expect("ref per-token expert");
+                ref_frame.drain().expect("drain ref per-token expert");
             }
 
             let got = read_f32s(&y_grouped, slots * y_slot_stride);
@@ -416,6 +428,271 @@ fn gguf_grouped_expert_gemm_matches_per_token_matvec_bit_for_bit_for_all_six_for
                     w.to_bits()
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn all_six_formats_vectorized_vec1_vec2_vec4_match_scalar_dense_and_expert() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let modes = [
+        MatvecDecodeMode::Vec1,
+        MatvecDecodeMode::Vec2,
+        MatvecDecodeMode::Vec4,
+    ];
+
+    for (idx, &quant) in ALL_FORMATS.iter().enumerate() {
+        let bit_exact_vs_scalar = matches!(
+            quant,
+            MetalQuantType::Q4K | MetalQuantType::Q5K | MetalQuantType::Q6K
+        );
+        // Exercise tail rows (not multiples of 4 or 8) and non-multiple-of-4 block counts.
+        let cols_cases: &[usize] = if quant.block_size() == 32 {
+            &[32, 96, 288]
+        } else {
+            &[256, 768]
+        };
+        for &cols in cols_cases {
+            for &rows in &[1usize, 3, 5, 13, 37] {
+                let w_bytes =
+                    make_blocks(quant, rows, cols, 7001 + (idx as u64) * 31 + rows as u64);
+                let x: Vec<f32> = (0..cols)
+                    .map(|i| (((i * 19 + 7) % 41) as f32 - 20.0) * 0.04)
+                    .collect();
+                let w_buf = ctx.upload(&w_bytes).unwrap();
+                let x_buf = upload_f32s(&ctx, &x);
+                let y_ref = upload_f32s(&ctx, &vec![-77.0f32; rows]);
+                let mut f_ref = ctx.frame();
+                f_ref
+                    .gguf_matvec_mode(
+                        GgufMatvecCall {
+                            shape: DenseGemvShape::packed(1, rows, cols),
+                            quant,
+                            w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                            x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                            y: y_ref.range(0, y_ref.bytes()).unwrap(),
+                        },
+                        MatvecDecodeMode::Scalar,
+                    )
+                    .expect("scalar dense");
+                f_ref.drain().expect("drain scalar dense");
+                let want = read_f32s(&y_ref, rows);
+
+                let mut prev_vec: Option<Vec<f32>> = None;
+                for &mode in &modes {
+                    let y_buf = upload_f32s(&ctx, &vec![-77.0f32; rows]);
+                    let mut frame = ctx.frame();
+                    frame
+                        .gguf_matvec_mode(
+                            GgufMatvecCall {
+                                shape: DenseGemvShape::packed(1, rows, cols),
+                                quant,
+                                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                                y: y_buf.range(0, y_buf.bytes()).unwrap(),
+                            },
+                            mode,
+                        )
+                        .expect("vec dense");
+                    frame.drain().expect("drain vec dense");
+                    let got = read_f32s(&y_buf, rows);
+                    for (r, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                        if bit_exact_vs_scalar {
+                            assert_eq!(
+                                g.to_bits(),
+                                w.to_bits(),
+                                "dense {quant:?} {mode:?} rows={rows} cols={cols} r={r}: got={g} vs scalar={w}"
+                            );
+                        } else {
+                            let tol = 1e-4_f32.max(w.abs() * 1e-5);
+                            assert!(
+                                (g - w).abs() <= tol,
+                                "dense {quant:?} {mode:?} rows={rows} cols={cols} r={r}: got={g} vs scalar={w} (diff={})",
+                                (g - w).abs()
+                            );
+                        }
+                    }
+                    if let Some(ref p) = prev_vec {
+                        for (r, (&g, &pv)) in got.iter().zip(p).enumerate() {
+                            assert_eq!(
+                                g.to_bits(),
+                                pv.to_bits(),
+                                "dense {quant:?} {mode:?} rows={rows} cols={cols} r={r} diverged from vec1"
+                            );
+                        }
+                    } else {
+                        prev_vec = Some(got);
+                    }
+                }
+            }
+        }
+
+        // Routed expert parity (including an out-of-range expert id slot -> quiet NaN).
+        let n_expert = 5usize;
+        let n_used = 4usize;
+        let rows = 13usize;
+        let k = if quant.block_size() == 32 { 160 } else { 512 };
+        let y_stride = rows + 2;
+        let w_bytes = make_blocks(quant, n_expert * rows, k, 8111 + (idx as u64) * 17);
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+        let ids_buf = upload_i32s(&ctx, &[3, 0, 99, 4]);
+        let x: Vec<f32> = (0..n_used * k)
+            .map(|i| (((i * 13 + 3) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let x_buf = upload_f32s(&ctx, &x);
+        let y_ref = upload_f32s(&ctx, &vec![-55.0f32; n_used * y_stride]);
+        let mut f_ref = ctx.frame();
+        f_ref
+            .gguf_matvec_expert_mode(
+                GgufExpertMatvecCall {
+                    quant,
+                    w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
+                    ids: ids_buf.range(0, n_used * 4).unwrap(),
+                    x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                    x_per_slot: true,
+                    y: y_ref.range(0, y_ref.bytes()).unwrap(),
+                    y_slot_stride: y_stride,
+                    k,
+                    rows,
+                    n_expert,
+                    n_used,
+                },
+                MatvecDecodeMode::Scalar,
+            )
+            .expect("scalar expert");
+        f_ref.drain().expect("drain scalar expert");
+        let want = read_f32s(&y_ref, n_used * y_stride);
+
+        for &mode in &modes {
+            let y_buf = upload_f32s(&ctx, &vec![-55.0f32; n_used * y_stride]);
+            let mut frame = ctx.frame();
+            frame
+                .gguf_matvec_expert_mode(
+                    GgufExpertMatvecCall {
+                        quant,
+                        w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
+                        ids: ids_buf.range(0, n_used * 4).unwrap(),
+                        x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                        x_per_slot: true,
+                        y: y_buf.range(0, y_buf.bytes()).unwrap(),
+                        y_slot_stride: y_stride,
+                        k,
+                        rows,
+                        n_expert,
+                        n_used,
+                    },
+                    mode,
+                )
+                .expect("vec expert");
+            frame.drain().expect("drain vec expert");
+            let got = read_f32s(&y_buf, n_used * y_stride);
+            for slot in 0..n_used {
+                for r in 0..rows {
+                    let g = got[slot * y_stride + r];
+                    let w = want[slot * y_stride + r];
+                    if slot == 2 {
+                        assert_eq!(
+                            g.to_bits(),
+                            0x7fc0_0000,
+                            "{quant:?} {mode:?} bad id must write qNaN"
+                        );
+                    } else if bit_exact_vs_scalar {
+                        assert_eq!(
+                            g.to_bits(),
+                            w.to_bits(),
+                            "expert {quant:?} {mode:?} slot={slot} r={r}: got={g} vs scalar={w}"
+                        );
+                    } else {
+                        let tol = 1e-4_f32.max(w.abs() * 1e-5);
+                        assert!(
+                            (g - w).abs() <= tol,
+                            "expert {quant:?} {mode:?} slot={slot} r={r}: got={g} vs scalar={w}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "prints M4 Max GPU bandwidth A/B across scalar / vec1 / vec2 / vec4 decode modes"]
+fn gguf_matvec_decode_ab_bandwidth() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let modes = [
+        ("scalar", MatvecDecodeMode::Scalar),
+        ("vec1", MatvecDecodeMode::Vec1),
+        ("vec2", MatvecDecodeMode::Vec2),
+        ("vec4", MatvecDecodeMode::Vec4),
+    ];
+    let cases = [
+        (
+            "q36_dense_2048x2048_q4k",
+            MetalQuantType::Q4K,
+            2048usize,
+            2048usize,
+        ),
+        (
+            "q36_lmhead_248320x2048_q6k",
+            MetalQuantType::Q6K,
+            248320usize,
+            2048usize,
+        ),
+        (
+            "mellum_dense_2304x2304_q80",
+            MetalQuantType::Q80,
+            2304usize,
+            2304usize,
+        ),
+        (
+            "mellum_lmhead_98304x2304_q80",
+            MetalQuantType::Q80,
+            98304usize,
+            2304usize,
+        ),
+    ];
+    let iters = 32usize;
+    for (label, quant, rows, cols) in cases {
+        let w_bytes = make_blocks(quant, rows, cols, 12345);
+        let bytes_moved = w_bytes.len() as f64;
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+        let x_buf = upload_f32s(&ctx, &vec![0.05f32; cols]);
+        let y_buf = upload_f32s(&ctx, &vec![0.0f32; rows]);
+        for (mname, mode) in modes {
+            // Warmup
+            let mut warm = ctx.frame();
+            warm.gguf_matvec_mode(
+                GgufMatvecCall {
+                    shape: DenseGemvShape::packed(1, rows, cols),
+                    quant,
+                    w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                    x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                    y: y_buf.range(0, y_buf.bytes()).unwrap(),
+                },
+                mode,
+            )
+            .unwrap();
+            warm.drain().unwrap();
+
+            let mut frame = ctx.frame();
+            for _ in 0..iters {
+                frame
+                    .gguf_matvec_mode(
+                        GgufMatvecCall {
+                            shape: DenseGemvShape::packed(1, rows, cols),
+                            quant,
+                            w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                            x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                            y: y_buf.range(0, y_buf.bytes()).unwrap(),
+                        },
+                        mode,
+                    )
+                    .unwrap();
+            }
+            let gpu_ns = frame.drain().unwrap();
+            let us = (gpu_ns as f64 / iters as f64) / 1e3;
+            let gbps = (bytes_moved / (us * 1e-6)) / 1e9;
+            println!("MATVEC_AB case={label} mode={mname:6s} gpu_us={us:8.1} eff_gbps={gbps:6.1}");
         }
     }
 }

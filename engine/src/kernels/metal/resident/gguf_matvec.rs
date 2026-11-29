@@ -7,6 +7,8 @@
 //! refuse invalid shapes, short/unaligned ranges or overlapping outputs with `BadRequest` before
 //! any native call.
 
+use std::sync::OnceLock;
+
 use crate::EngError;
 use crate::weights::GgufType;
 
@@ -24,6 +26,42 @@ const SOURCE: &str = include_str!("../native/gguf_matvec.metal");
 const ROWS_PER_THREADGROUP: usize = 8;
 const THREADGROUP: usize = 256;
 const VALUE_BYTES: usize = 4;
+
+/// Decode matvec kernel variant, controlled via `FIFI_METAL_MATVEC_MODE` for A/B isolation:
+/// - `scalar`: baseline scalar byte loads, 1 row/simdgroup (`256` threads/TG)
+/// - `vec1`: vectorized block/activation loads, 1 row/simdgroup (`256` threads/TG)
+/// - `vec2`: vectorized loads, 2 rows/simdgroup (`128` threads/TG)
+/// - `vec4` (default): vectorized loads, 4 rows/simdgroup (`64` threads/TG)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MatvecDecodeMode {
+    Scalar,
+    Vec1,
+    Vec2,
+    Vec4,
+}
+
+impl MatvecDecodeMode {
+    fn from_env() -> Self {
+        static MODE: OnceLock<MatvecDecodeMode> = OnceLock::new();
+        *MODE.get_or_init(
+            || match std::env::var("FIFI_METAL_MATVEC_MODE").as_deref() {
+                Ok("scalar") => Self::Scalar,
+                Ok("vec1") => Self::Vec1,
+                Ok("vec2") => Self::Vec2,
+                Ok("vec4") | Err(_) => Self::Vec4,
+                Ok(_) => Self::Vec4,
+            },
+        )
+    }
+
+    const fn threadgroup_size(self) -> usize {
+        match self {
+            Self::Scalar | Self::Vec1 => 256,
+            Self::Vec2 => 128,
+            Self::Vec4 => 64,
+        }
+    }
+}
 
 /// GGUF quantized formats served natively by the Metal dequantizing matvec kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,19 +127,38 @@ impl MetalQuantType {
         self.row_bytes(cols)?.checked_mul(rows)
     }
 
-    const fn dense_kernel(self, m: usize) -> (&'static str, usize) {
+    const fn dense_decode_kernel(self, mode: MatvecDecodeMode) -> &'static str {
+        match (self, mode) {
+            (Self::Q80, MatvecDecodeMode::Scalar) => "gguf_matvec_q8_0",
+            (Self::Q40, MatvecDecodeMode::Scalar) => "gguf_matvec_q4_0",
+            (Self::Q50, MatvecDecodeMode::Scalar) => "gguf_matvec_q5_0",
+            (Self::Q4K, MatvecDecodeMode::Scalar) => "gguf_matvec_q4_k",
+            (Self::Q5K, MatvecDecodeMode::Scalar) => "gguf_matvec_q5_k",
+            (Self::Q6K, MatvecDecodeMode::Scalar) => "gguf_matvec_q6_k",
+            (Self::Q80, MatvecDecodeMode::Vec1) => "gguf_matvec_vec1_q8_0",
+            (Self::Q40, MatvecDecodeMode::Vec1) => "gguf_matvec_vec1_q4_0",
+            (Self::Q50, MatvecDecodeMode::Vec1) => "gguf_matvec_vec1_q5_0",
+            (Self::Q4K, MatvecDecodeMode::Vec1) => "gguf_matvec_vec1_q4_k",
+            (Self::Q5K, MatvecDecodeMode::Vec1) => "gguf_matvec_vec1_q5_k",
+            (Self::Q6K, MatvecDecodeMode::Vec1) => "gguf_matvec_vec1_q6_k",
+            (Self::Q80, MatvecDecodeMode::Vec2) => "gguf_matvec_vec2_q8_0",
+            (Self::Q40, MatvecDecodeMode::Vec2) => "gguf_matvec_vec2_q4_0",
+            (Self::Q50, MatvecDecodeMode::Vec2) => "gguf_matvec_vec2_q5_0",
+            (Self::Q4K, MatvecDecodeMode::Vec2) => "gguf_matvec_vec2_q4_k",
+            (Self::Q5K, MatvecDecodeMode::Vec2) => "gguf_matvec_vec2_q5_k",
+            (Self::Q6K, MatvecDecodeMode::Vec2) => "gguf_matvec_vec2_q6_k",
+            (Self::Q80, MatvecDecodeMode::Vec4) => "gguf_matvec_vec4_q8_0",
+            (Self::Q40, MatvecDecodeMode::Vec4) => "gguf_matvec_vec4_q4_0",
+            (Self::Q50, MatvecDecodeMode::Vec4) => "gguf_matvec_vec4_q5_0",
+            (Self::Q4K, MatvecDecodeMode::Vec4) => "gguf_matvec_vec4_q4_k",
+            (Self::Q5K, MatvecDecodeMode::Vec4) => "gguf_matvec_vec4_q5_k",
+            (Self::Q6K, MatvecDecodeMode::Vec4) => "gguf_matvec_vec4_q6_k",
+        }
+    }
+
+    const fn dense_kernel(self, m: usize, mode: MatvecDecodeMode) -> (&'static str, usize, usize) {
         match m {
-            0..=1 => (
-                match self {
-                    Self::Q80 => "gguf_matvec_q8_0",
-                    Self::Q40 => "gguf_matvec_q4_0",
-                    Self::Q50 => "gguf_matvec_q5_0",
-                    Self::Q4K => "gguf_matvec_q4_k",
-                    Self::Q5K => "gguf_matvec_q5_k",
-                    Self::Q6K => "gguf_matvec_q6_k",
-                },
-                1,
-            ),
+            0..=1 => (self.dense_decode_kernel(mode), 1, mode.threadgroup_size()),
             2..=4 => (
                 match self {
                     Self::Q80 => "gguf_gemm4_q8_0",
@@ -112,6 +169,7 @@ impl MetalQuantType {
                     Self::Q6K => "gguf_gemm4_q6_k",
                 },
                 4,
+                THREADGROUP,
             ),
             5..=8 => (
                 match self {
@@ -123,6 +181,7 @@ impl MetalQuantType {
                     Self::Q6K => "gguf_gemm8_q6_k",
                 },
                 8,
+                THREADGROUP,
             ),
             _ => (
                 match self {
@@ -134,19 +193,39 @@ impl MetalQuantType {
                     Self::Q6K => "gguf_gemm16_q6_k",
                 },
                 16,
+                THREADGROUP,
             ),
         }
     }
 
-    const fn expert_kernel(self) -> &'static str {
-        match self {
-            Self::Q80 => "gguf_matvec_expert_q8_0",
-            Self::Q40 => "gguf_matvec_expert_q4_0",
-            Self::Q50 => "gguf_matvec_expert_q5_0",
-            Self::Q4K => "gguf_matvec_expert_q4_k",
-            Self::Q5K => "gguf_matvec_expert_q5_k",
-            Self::Q6K => "gguf_matvec_expert_q6_k",
-        }
+    const fn expert_kernel(self, mode: MatvecDecodeMode) -> (&'static str, usize) {
+        let name = match (self, mode) {
+            (Self::Q80, MatvecDecodeMode::Scalar) => "gguf_matvec_expert_q8_0",
+            (Self::Q40, MatvecDecodeMode::Scalar) => "gguf_matvec_expert_q4_0",
+            (Self::Q50, MatvecDecodeMode::Scalar) => "gguf_matvec_expert_q5_0",
+            (Self::Q4K, MatvecDecodeMode::Scalar) => "gguf_matvec_expert_q4_k",
+            (Self::Q5K, MatvecDecodeMode::Scalar) => "gguf_matvec_expert_q5_k",
+            (Self::Q6K, MatvecDecodeMode::Scalar) => "gguf_matvec_expert_q6_k",
+            (Self::Q80, MatvecDecodeMode::Vec1) => "gguf_matvec_expert_vec1_q8_0",
+            (Self::Q40, MatvecDecodeMode::Vec1) => "gguf_matvec_expert_vec1_q4_0",
+            (Self::Q50, MatvecDecodeMode::Vec1) => "gguf_matvec_expert_vec1_q5_0",
+            (Self::Q4K, MatvecDecodeMode::Vec1) => "gguf_matvec_expert_vec1_q4_k",
+            (Self::Q5K, MatvecDecodeMode::Vec1) => "gguf_matvec_expert_vec1_q5_k",
+            (Self::Q6K, MatvecDecodeMode::Vec1) => "gguf_matvec_expert_vec1_q6_k",
+            (Self::Q80, MatvecDecodeMode::Vec2) => "gguf_matvec_expert_vec2_q8_0",
+            (Self::Q40, MatvecDecodeMode::Vec2) => "gguf_matvec_expert_vec2_q4_0",
+            (Self::Q50, MatvecDecodeMode::Vec2) => "gguf_matvec_expert_vec2_q5_0",
+            (Self::Q4K, MatvecDecodeMode::Vec2) => "gguf_matvec_expert_vec2_q4_k",
+            (Self::Q5K, MatvecDecodeMode::Vec2) => "gguf_matvec_expert_vec2_q5_k",
+            (Self::Q6K, MatvecDecodeMode::Vec2) => "gguf_matvec_expert_vec2_q6_k",
+            (Self::Q80, MatvecDecodeMode::Vec4) => "gguf_matvec_expert_vec4_q8_0",
+            (Self::Q40, MatvecDecodeMode::Vec4) => "gguf_matvec_expert_vec4_q4_0",
+            (Self::Q50, MatvecDecodeMode::Vec4) => "gguf_matvec_expert_vec4_q5_0",
+            (Self::Q4K, MatvecDecodeMode::Vec4) => "gguf_matvec_expert_vec4_q4_k",
+            (Self::Q5K, MatvecDecodeMode::Vec4) => "gguf_matvec_expert_vec4_q5_k",
+            (Self::Q6K, MatvecDecodeMode::Vec4) => "gguf_matvec_expert_vec4_q6_k",
+        };
+        (name, mode.threadgroup_size())
     }
 
     const fn grouped_expert_kernel(self) -> &'static str {
@@ -293,6 +372,7 @@ struct DensePlan {
     y: Binding,
     kernel: &'static str,
     tile_m: usize,
+    tg_size: usize,
     params: GgufDenseParams,
     rows: usize,
     m: usize,
@@ -304,6 +384,7 @@ struct ExpertPlan {
     x: Binding,
     y: Binding,
     kernel: &'static str,
+    tg_size: usize,
     params: GgufExpertParams,
     rows: usize,
     n_used: usize,
@@ -328,11 +409,19 @@ impl MetalContext {
 
 impl Frame {
     pub(crate) fn gguf_matvec(&mut self, call: GgufMatvecCall<'_>) -> Result<(), EngError> {
+        self.gguf_matvec_mode(call, MatvecDecodeMode::from_env())
+    }
+
+    pub(crate) fn gguf_matvec_mode(
+        &mut self,
+        call: GgufMatvecCall<'_>,
+        mode: MatvecDecodeMode,
+    ) -> Result<(), EngError> {
         let shared = self.shared();
-        let plan = plan_dense(shared, &call)?;
+        let plan = plan_dense(shared, &call, mode)?;
         let kernel = shared.kernel(plan.kernel, SOURCE)?;
         let grid: Grid = [
-            plan.rows.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP,
+            plan.rows.div_ceil(ROWS_PER_THREADGROUP) * plan.tg_size,
             plan.m.div_ceil(plan.tile_m),
             1,
         ];
@@ -341,7 +430,7 @@ impl Frame {
             &[plan.w, plan.x, plan.y],
             &plan.params.bytes(),
             grid,
-            [THREADGROUP, 1, 1],
+            [plan.tg_size, 1, 1],
         )
     }
 
@@ -349,11 +438,19 @@ impl Frame {
         &mut self,
         call: GgufExpertMatvecCall<'_>,
     ) -> Result<(), EngError> {
+        self.gguf_matvec_expert_mode(call, MatvecDecodeMode::from_env())
+    }
+
+    pub(crate) fn gguf_matvec_expert_mode(
+        &mut self,
+        call: GgufExpertMatvecCall<'_>,
+        mode: MatvecDecodeMode,
+    ) -> Result<(), EngError> {
         let shared = self.shared();
-        let plan = plan_expert(shared, &call)?;
+        let plan = plan_expert(shared, &call, mode)?;
         let kernel = shared.kernel(plan.kernel, SOURCE)?;
         let grid: Grid = [
-            plan.rows.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP,
+            plan.rows.div_ceil(ROWS_PER_THREADGROUP) * plan.tg_size,
             plan.n_used,
             1,
         ];
@@ -362,7 +459,7 @@ impl Frame {
             &[plan.w_stack, plan.ids, plan.x, plan.y],
             &plan.params.bytes(),
             grid,
-            [THREADGROUP, 1, 1],
+            [plan.tg_size, 1, 1],
         )
     }
 
@@ -562,7 +659,11 @@ impl Frame {
     }
 }
 
-fn plan_dense(shared: &Shared, call: &GgufMatvecCall<'_>) -> Result<DensePlan, EngError> {
+fn plan_dense(
+    shared: &Shared,
+    call: &GgufMatvecCall<'_>,
+    mode: MatvecDecodeMode,
+) -> Result<DensePlan, EngError> {
     let DenseGemvShape {
         m,
         rows,
@@ -614,13 +715,14 @@ fn plan_dense(shared: &Shared, call: &GgufMatvecCall<'_>) -> Result<DensePlan, E
             "the Metal GGUF matvec result range overlaps weight or activation".to_owned(),
         ));
     }
-    let (kernel, tile_m) = call.quant.dense_kernel(m);
+    let (kernel, tile_m, tg_size) = call.quant.dense_kernel(m, mode);
     Ok(DensePlan {
         w: call.w.binding(),
         x: call.x.binding(),
         y: call.y.binding(),
         kernel,
         tile_m,
+        tg_size,
         params: GgufDenseParams {
             m: m as u32,
             rows: rows as u32,
@@ -634,7 +736,11 @@ fn plan_dense(shared: &Shared, call: &GgufMatvecCall<'_>) -> Result<DensePlan, E
     })
 }
 
-fn plan_expert(shared: &Shared, call: &GgufExpertMatvecCall<'_>) -> Result<ExpertPlan, EngError> {
+fn plan_expert(
+    shared: &Shared,
+    call: &GgufExpertMatvecCall<'_>,
+    mode: MatvecDecodeMode,
+) -> Result<ExpertPlan, EngError> {
     if call.rows == 0
         || call.rows > GEMV_MAX_ROWS
         || call.k == 0
@@ -690,12 +796,14 @@ fn plan_expert(shared: &Shared, call: &GgufExpertMatvecCall<'_>) -> Result<Exper
             "the Metal GGUF expert result range overlaps w_stack, ids or x".to_owned(),
         ));
     }
+    let (kernel, tg_size) = call.quant.expert_kernel(mode);
     Ok(ExpertPlan {
         w_stack: call.w_stack.binding(),
         ids: call.ids.binding(),
         x: call.x.binding(),
         y: call.y.binding(),
-        kernel: call.quant.expert_kernel(),
+        kernel,
+        tg_size,
         params: GgufExpertParams {
             rows: call.rows as u32,
             cols: call.k as u32,
