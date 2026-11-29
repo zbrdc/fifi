@@ -808,9 +808,10 @@ fn work_loop<E: ExecutorOps>(
                 drop(reserve);
                 continue;
             }
-            if let Some(reject) = shared
-                .slo
-                .check_queue_deadline(job.arrived_at, job.prompt.len())
+            if let Some(reject) =
+                shared
+                    .slo
+                    .check_queue_deadline(job.arrived_at, job.prompt.len(), reserve.job_id())
             {
                 if !fresh {
                     unregister(shared, &job);

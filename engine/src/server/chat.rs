@@ -74,9 +74,7 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
         // A failure after the job started carries the work it had done, so a client
         // can account for the compute a failed request consumed.
         Err(error) => {
-            error.log();
-            let body = error.body_with_usage(&submitted.running.partial_usage());
-            return Ok((error.status(), Json(body)).into_response());
+            return Ok(error.into_response_with_usage(&submitted.running.partial_usage()));
         }
     };
     let completion = ChatCompletion::new(&submitted.head, parts, finish, usage);

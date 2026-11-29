@@ -499,8 +499,13 @@ pub(crate) fn start_one(
     let slo = config.slo_config();
     if slo.admission_enabled() || slo.prefill_chunk_cap.is_some() {
         engine.configure_slo(slo);
+        let mode = if slo.admission_enabled() {
+            "SLO admission enabled"
+        } else {
+            "SLO prefill chunk cap enabled (admission off)"
+        };
         eprintln!(
-            "engine {}: SLO admission enabled (ttft_ms={:?}, tpot_ms={:?}, prefill_chunk={:?})",
+            "engine {}: {mode} (ttft_ms={:?}, tpot_ms={:?}, prefill_chunk={:?})",
             config.id, slo.ttft_slo_ms, slo.tpot_slo_ms, slo.prefill_chunk_cap
         );
     }

@@ -69,9 +69,7 @@ async fn reply(state: &AppState, body: Body) -> Result<Response, ServerError> {
         Ok(done) => done,
         // Same accounting as the chat route: a failed request reports the work it did.
         Err(error) => {
-            error.log();
-            let body = error.body_with_usage(&submitted.running.partial_usage());
-            return Ok((error.status(), Json(body)).into_response());
+            return Ok(error.into_response_with_usage(&submitted.running.partial_usage()));
         }
     };
     let completion = Completion::reply(&submitted.head, parts.content, finish, usage);

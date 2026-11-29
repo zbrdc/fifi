@@ -16,6 +16,7 @@
 //!   `arrived_at.elapsed() + est_own_prefill_ms > ttft_slo_ms` and expires already-
 //!   doomed requests before they consume GPU compute.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,10 @@ const DEFAULT_EST_OUTPUT_TOKENS: usize = 128;
 /// Upper cap on assumed remaining output tokens per active request so a single
 /// huge `max_tokens` (e.g. 32K) does not poison `Retry-After` into minutes.
 const MAX_EST_OUTPUT_TOKENS: usize = 512;
+
+/// Positive floor on remaining output tokens for an active long/capped generation
+/// so `est_slot_wait_ms` never collapses to zero while all slots remain occupied.
+const MIN_CAPPED_REMAINING_DECODE: usize = 16;
 
 /// Minimum prefill piece length used to update the throughput EWMA so tiny tail
 /// or 1-token pieces do not distort the bulk prefill rate.
@@ -163,6 +168,9 @@ struct TrackedJob {
     id: u64,
     remaining_prefill: usize,
     remaining_decode: usize,
+    /// Minimum remaining decode floor while this job is still live (`1` for short
+    /// bounded requests, `MIN_CAPPED_REMAINING_DECODE` for open-ended or capped jobs).
+    min_remaining_decode: usize,
     decoding: bool,
 }
 
@@ -220,21 +228,32 @@ impl SloState {
     }
 
     /// Estimates how long a new request must wait for an execution slot when
-    /// `entries.len() >= max_seqs`, using active jobs' remaining prefill + decode work.
-    fn est_slot_wait_ms(&self, prefill_rate: f64) -> f64 {
+    /// `entries.len() >= max_seqs`, accounting for shared serial prefill across
+    /// wave-1 prefilling slots plus per-slot remaining decode work.
+    fn est_slot_wait_ms(&self, prefill_rate: f64, exclude_id: Option<u64>) -> f64 {
         let cap = self.max_seqs.max(1);
-        let in_flight = self.entries.len();
+        let live: Vec<&TrackedJob> = self
+            .entries
+            .iter()
+            .filter(|e| exclude_id != Some(e.id))
+            .collect();
+        let in_flight = live.len();
         if in_flight < cap {
             return 0.0;
         }
         let step_ms = self.est_decode_step_ms(cap);
-        let mut finish_times: Vec<f64> = self
-            .entries
+        let mut cum_prefill: usize = 0;
+        let mut finish_times: Vec<f64> = live
             .iter()
             .take(cap)
             .map(|e| {
-                let pf_ms = (e.remaining_prefill as f64 / prefill_rate) * 1_000.0;
-                let dec_ms = (e.remaining_decode as f64) * step_ms;
+                cum_prefill = cum_prefill.saturating_add(e.remaining_prefill);
+                let pf_ms = if e.remaining_prefill > 0 {
+                    (cum_prefill as f64 / prefill_rate) * 1_000.0
+                } else {
+                    0.0
+                };
+                let dec_ms = (e.remaining_decode.max(e.min_remaining_decode) as f64) * step_ms;
                 pf_ms + dec_ms
             })
             .collect();
@@ -251,13 +270,26 @@ impl SloState {
         };
         first_wave_wait + extra_waves
     }
+
+    fn est_decode_interference_ms(&self, prefill_tokens: usize, active_decoding: usize) -> f64 {
+        if active_decoding == 0 || prefill_tokens == 0 {
+            return 0.0;
+        }
+        let chunk = self.config.prefill_chunk_cap.unwrap_or(2_048).max(1);
+        let chunks = prefill_tokens.div_ceil(chunk);
+        let step_ms = self.est_decode_step_ms(active_decoding);
+        (chunks.saturating_sub(1) as f64) * step_ms
+    }
 }
 
 /// Shared, thread-safe SLO admission tracker owned by an engine's `Shared` state.
 ///
-/// Uses a short-lived `Mutex` with strictly O(N) (`N <= max_seqs + QUEUE_CAPACITY`)
-/// CPU-only arithmetic and never touches or synchronizes the GPU.
+/// Uses atomic fast-paths when SLO admission/chunking are disabled (zero mutex
+/// traffic on default-off paths) and short-lived O(N) (`N <= max_seqs + QUEUE_CAPACITY`)
+/// CPU-only arithmetic when enabled, never touching or synchronizing the GPU.
 pub(crate) struct SloTracker {
+    admission_enabled: AtomicBool,
+    prefill_chunk_cap: AtomicUsize,
     inner: Arc<Mutex<SloState>>,
 }
 
@@ -270,6 +302,8 @@ impl Default for SloTracker {
 impl SloTracker {
     pub(crate) fn new(config: SloConfig) -> Self {
         Self {
+            admission_enabled: AtomicBool::new(config.admission_enabled()),
+            prefill_chunk_cap: AtomicUsize::new(config.prefill_chunk_cap.unwrap_or(0)),
             inner: Arc::new(Mutex::new(SloState::new(config))),
         }
     }
@@ -283,6 +317,10 @@ impl SloTracker {
     /// Configures SLO parameters before the engine begins serving requests.
     pub(crate) fn configure(&self, config: SloConfig) {
         self.lock().config = config;
+        self.admission_enabled
+            .store(config.admission_enabled(), Ordering::Release);
+        self.prefill_chunk_cap
+            .store(config.prefill_chunk_cap.unwrap_or(0), Ordering::Release);
     }
 
     /// Records the live session concurrency cap (`max_seqs`) once the worker starts.
@@ -290,46 +328,45 @@ impl SloTracker {
         self.lock().max_seqs = max_seqs.max(1);
     }
 
-    /// Optional prefill chunk cap while decode streams are active.
+    /// Optional prefill chunk cap while decode streams are active (lock-free read).
     pub(crate) fn prefill_chunk_cap(&self) -> Option<usize> {
-        self.lock().config.prefill_chunk_cap
+        let cap = self.prefill_chunk_cap.load(Ordering::Acquire);
+        (cap > 0).then_some(cap)
     }
 
     /// Evaluates ingress admission for a newly arriving request and, if accepted,
     /// returns an RAII [`PrefillReserve`] that tracks its pending prefill tokens and
     /// releases all reservations on completion or cancellation.
     ///
-    /// When SLO admission is disabled, returns an inert reservation without blocking.
+    /// When SLO admission is disabled, returns an inert reservation without taking
+    /// any lock.
     pub(crate) fn try_admit(
         &self,
         prompt_tokens: usize,
         max_output_tokens: Option<u32>,
     ) -> Result<PrefillReserve, SloReject> {
+        if !self.admission_enabled.load(Ordering::Acquire) {
+            return Ok(PrefillReserve::disabled());
+        }
         let mut state = self.lock();
         if !state.config.admission_enabled() {
             return Ok(PrefillReserve::disabled());
         }
         let prefill_rate = state.est_prefill_tok_per_s();
         let own_prefill_ms = (prompt_tokens as f64 / prefill_rate) * 1_000.0;
-        let backlog_prefill_ms =
-            ((state.pending_prefill_tokens.saturating_add(prompt_tokens)) as f64 / prefill_rate)
-                * 1_000.0;
-        let slot_wait_ms = state.est_slot_wait_ms(prefill_rate);
+        let total_prefill = state.pending_prefill_tokens.saturating_add(prompt_tokens);
+        let backlog_prefill_ms = (total_prefill as f64 / prefill_rate) * 1_000.0;
+        let slot_wait_ms = state.est_slot_wait_ms(prefill_rate, None);
 
-        // Account for interleaved decode steps while prefill chunks run when decode
-        // streams are already active and chunking is enabled.
+        // Account for interleaved decode steps while queued + own prefill chunks run
+        // when decode streams are already active.
         let active_decoding = state.entries.iter().filter(|e| e.decoding).count();
-        let decode_interference_ms = if active_decoding > 0 {
-            let chunk = state.config.prefill_chunk_cap.unwrap_or(2_048).max(1);
-            let chunks = prompt_tokens.div_ceil(chunk);
-            let step_ms = state.est_decode_step_ms(active_decoding);
-            (chunks.saturating_sub(1) as f64) * step_ms
-        } else {
-            0.0
-        };
+        let decode_interference_ms =
+            state.est_decode_interference_ms(total_prefill, active_decoding);
 
-        // When waiting for a wave-1 slot to drain, the wave-1 prefill backlog is already
-        // included inside `slot_wait_ms`; only queue-ahead prefill + own prefill add on top.
+        // Floor with `backlog_prefill_ms` so predicted TTFT is strictly monotonically
+        // non-decreasing as `in_flight` crosses `max_seqs - 1 -> max_seqs` even when
+        // wave-1 jobs have short output lengths.
         let est_ttft_ms = if slot_wait_ms > 0.0 {
             let cap = state.max_seqs.max(1);
             let queued_ahead_prefill: usize = state
@@ -341,12 +378,16 @@ impl SloTracker {
             let queued_prefill_ms = ((queued_ahead_prefill.saturating_add(prompt_tokens)) as f64
                 / prefill_rate)
                 * 1_000.0;
-            slot_wait_ms + queued_prefill_ms + decode_interference_ms
+            backlog_prefill_ms.max(slot_wait_ms + queued_prefill_ms) + decode_interference_ms
         } else {
             backlog_prefill_ms + decode_interference_ms
         };
 
+        // An idle engine (`entries.is_empty()`) always admits the first request so
+        // real prefill throughput can warm up the EWMA and we never emit `503 Retry-After`
+        // when waiting cannot help.
         if let Some(budget) = state.config.ttft_slo_ms
+            && !state.entries.is_empty()
             && est_ttft_ms > budget
         {
             let retry_raw = if slot_wait_ms > 0.0 {
@@ -371,8 +412,11 @@ impl SloTracker {
             let next_active = (state.entries.len() + 1).min(state.max_seqs.max(1));
             let est_tpot_ms = state.est_decode_step_ms(next_active);
             if est_tpot_ms > tpot_budget {
-                let retry_after_ms =
-                    clamp_retry_ms(state.est_slot_wait_ms(prefill_rate).max(est_tpot_ms * 16.0));
+                let retry_after_ms = clamp_retry_ms(
+                    state
+                        .est_slot_wait_ms(prefill_rate, None)
+                        .max(est_tpot_ms * 16.0),
+                );
                 state.rejected_ingress = state.rejected_ingress.saturating_add(1);
                 return Err(SloReject {
                     kind: SloRejectKind::IngressTpot,
@@ -385,14 +429,17 @@ impl SloTracker {
 
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
-        let est_output = max_output_tokens
-            .map(|n| (n as usize).clamp(1, MAX_EST_OUTPUT_TOKENS))
-            .unwrap_or(DEFAULT_EST_OUTPUT_TOKENS);
+        let (est_output, min_remaining_decode) = match max_output_tokens {
+            Some(n) if (n as usize) <= MAX_EST_OUTPUT_TOKENS => ((n as usize).max(1), 1),
+            Some(_) => (MAX_EST_OUTPUT_TOKENS, MIN_CAPPED_REMAINING_DECODE),
+            None => (DEFAULT_EST_OUTPUT_TOKENS, MIN_CAPPED_REMAINING_DECODE),
+        };
         state.pending_prefill_tokens = state.pending_prefill_tokens.saturating_add(prompt_tokens);
         state.entries.push(TrackedJob {
             id,
             remaining_prefill: prompt_tokens,
             remaining_decode: est_output,
+            min_remaining_decode,
             decoding: false,
         });
         Ok(PrefillReserve {
@@ -405,23 +452,34 @@ impl SloTracker {
     /// Queue-head deadline check run immediately before GPU admission (`admit()`).
     ///
     /// Measures elapsed time since request arrival (`arrived_at`) plus estimated
-    /// prefill duration for this request; returns `Some(SloReject)` if the request
-    /// can no longer meet `ttft_slo_ms`.
+    /// prefill duration (including active decode interference); returns `Some(SloReject)`
+    /// if the request can no longer meet `ttft_slo_ms`.
     pub(crate) fn check_queue_deadline(
         &self,
         arrived_at: Instant,
         remaining_prefill_tokens: usize,
+        exclude_id: Option<u64>,
     ) -> Option<SloReject> {
+        if !self.admission_enabled.load(Ordering::Acquire) {
+            return None;
+        }
         let mut state = self.lock();
         let budget = state.config.ttft_slo_ms?;
         let prefill_rate = state.est_prefill_tok_per_s();
         let elapsed_ms = arrived_at.elapsed().as_secs_f64() * 1_000.0;
         let own_prefill_ms = (remaining_prefill_tokens as f64 / prefill_rate) * 1_000.0;
-        let projected_ttft_ms = elapsed_ms + own_prefill_ms;
+        let active_decoding = state
+            .entries
+            .iter()
+            .filter(|e| e.decoding && exclude_id != Some(e.id))
+            .count();
+        let decode_interference_ms =
+            state.est_decode_interference_ms(remaining_prefill_tokens, active_decoding);
+        let projected_ttft_ms = elapsed_ms + own_prefill_ms + decode_interference_ms;
         if projected_ttft_ms > budget {
             let retry_after_ms = clamp_retry_ms(
                 state
-                    .est_slot_wait_ms(prefill_rate)
+                    .est_slot_wait_ms(prefill_rate, exclude_id)
                     .max(own_prefill_ms)
                     .max(500.0),
             );
@@ -438,7 +496,7 @@ impl SloTracker {
 
     /// Updates the prefill throughput EWMA from one completed prefill piece.
     pub(crate) fn record_prefill_sample(&self, tokens: usize, elapsed: Duration) {
-        if tokens < MIN_EWMA_PREFILL_TOKENS {
+        if !self.admission_enabled.load(Ordering::Acquire) || tokens < MIN_EWMA_PREFILL_TOKENS {
             return;
         }
         let secs = elapsed.as_secs_f64();
@@ -459,7 +517,7 @@ impl SloTracker {
     /// Updates the decode step latency EWMA from one completed decode window and
     /// decrements active decoding slots' remaining output-token estimates.
     pub(crate) fn record_decode_window(&self, rows: usize, elapsed: Duration) {
-        if rows == 0 {
+        if !self.admission_enabled.load(Ordering::Acquire) || rows == 0 {
             return;
         }
         let ms = elapsed.as_secs_f64() * 1_000.0;
@@ -469,16 +527,25 @@ impl SloTracker {
         let mut state = self.lock();
         for entry in &mut state.entries {
             if entry.decoding {
-                entry.remaining_decode = entry.remaining_decode.saturating_sub(1);
+                entry.remaining_decode = entry
+                    .remaining_decode
+                    .saturating_sub(1)
+                    .max(entry.min_remaining_decode);
             }
         }
-        state.ewma_decode_step_ms = Some(match state.ewma_decode_step_ms {
-            Some(prev) => DECODE_EWMA_ALPHA * ms + (1.0 - DECODE_EWMA_ALPHA) * prev,
-            None => ms,
-        });
         let rf = rows as f64;
-        state.ewma_decode_rows =
-            DECODE_EWMA_ALPHA * rf + (1.0 - DECODE_EWMA_ALPHA) * state.ewma_decode_rows;
+        match state.ewma_decode_step_ms {
+            Some(prev) => {
+                state.ewma_decode_step_ms =
+                    Some(DECODE_EWMA_ALPHA * ms + (1.0 - DECODE_EWMA_ALPHA) * prev);
+                state.ewma_decode_rows =
+                    DECODE_EWMA_ALPHA * rf + (1.0 - DECODE_EWMA_ALPHA) * state.ewma_decode_rows;
+            }
+            None => {
+                state.ewma_decode_step_ms = Some(ms);
+                state.ewma_decode_rows = rf;
+            }
+        }
     }
 
     /// Point-in-time counters and predictor gauges for `/metrics`.
@@ -516,6 +583,10 @@ impl PrefillReserve {
             id: 0,
             remaining_prefill: 0,
         }
+    }
+
+    pub(crate) fn job_id(&self) -> Option<u64> {
+        self.inner.as_ref().map(|_| self.id)
     }
 
     /// Decrements reserved pending prefill tokens after `fed` prompt tokens complete
@@ -590,8 +661,11 @@ impl Drop for PrefillReserve {
 }
 
 fn clamp_retry_ms(raw: f64) -> u64 {
-    if !raw.is_finite() || raw <= 0.0 {
+    if raw.is_nan() || raw <= 0.0 {
         return MIN_RETRY_AFTER_MS;
+    }
+    if !raw.is_finite() {
+        return MAX_RETRY_AFTER_MS;
     }
     let rounded = raw.ceil() as u64;
     rounded.clamp(MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS)
@@ -618,9 +692,106 @@ mod tests {
         assert_eq!(snap.in_flight_jobs, 0);
         assert!(
             tracker
-                .check_queue_deadline(Instant::now(), 8_192)
+                .check_queue_deadline(Instant::now(), 8_192, None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn idle_engine_admits_long_prompt_during_warmup_without_deadlock() {
+        let tracker = SloTracker::new(SloConfig {
+            ttft_slo_ms: Some(2_000.0),
+            tpot_slo_ms: Some(50.0),
+            prefill_chunk_cap: None,
+        });
+        tracker.set_max_seqs(8);
+        // 8,192 tokens at warmup 3,500 tok/s would predict 2,341 ms > 2,000 ms,
+        // but an idle engine must admit the first request so EWMA can warm up.
+        let g0 = tracker
+            .try_admit(8_192, Some(16))
+            .expect("idle engine must admit first request even during warmup");
+        // While that 8K prompt is pending, a second concurrent 8K prompt IS shed.
+        let err = tracker
+            .try_admit(8_192, Some(16))
+            .err()
+            .expect("second concurrent 8K prompt must be shed");
+        assert_eq!(err.kind, SloRejectKind::IngressTtft);
+        drop(g0);
+    }
+
+    #[test]
+    fn est_ttft_stays_monotonic_across_max_seqs_with_short_outputs_and_long_decode_floor() {
+        let tracker = SloTracker::new(SloConfig {
+            ttft_slo_ms: Some(2_000.0),
+            tpot_slo_ms: None,
+            prefill_chunk_cap: None,
+        });
+        tracker.set_max_seqs(4);
+        // 4 short-output prompts of 1,500 tokens each -> 6,000 pending tokens (1,714 ms at 3,500 tok/s).
+        let mut guards = Vec::new();
+        for _ in 0..4 {
+            guards.push(tracker.try_admit(1_500, Some(1)).expect("fits wave 1"));
+        }
+        // 5th prompt crosses in_flight == max_seqs (4 -> 5) with total pending 7,500 tokens
+        // (2,143 ms serial prefill > 2,000 ms) — must be rejected, not underestimated!
+        let err = tracker
+            .try_admit(1_500, Some(1))
+            .err()
+            .expect("5th prompt must not underestimate TTFT across max_seqs boundary");
+        assert_eq!(err.kind, SloRejectKind::IngressTtft);
+        assert!(err.est_ms >= 2_100.0, "est_ms={}", err.est_ms);
+        drop(guards);
+
+        // Long generation (> 512 decode windows) must not collapse slot wait to 0.0.
+        tracker.record_decode_window(4, Duration::from_millis(20));
+        let mut long_guards = Vec::new();
+        for _ in 0..4 {
+            let mut g = tracker.try_admit(100, None).expect("admit long stream");
+            g.mark_decoding();
+            long_guards.push(g);
+        }
+        for _ in 0..600 {
+            tracker.record_decode_window(4, Duration::from_millis(20));
+        }
+        // With 4 live decoding slots, slot wait >= 16 * 20 ms = 320 ms (never 0.0).
+        let tracker_tight = SloTracker::new(SloConfig {
+            ttft_slo_ms: Some(200.0),
+            tpot_slo_ms: None,
+            prefill_chunk_cap: None,
+        });
+        tracker_tight.set_max_seqs(2);
+        tracker_tight.record_decode_window(2, Duration::from_millis(20));
+        let mut a = tracker_tight.try_admit(10, None).expect("a");
+        a.mark_decoding();
+        let mut b = tracker_tight.try_admit(10, None).expect("b");
+        b.mark_decoding();
+        for _ in 0..600 {
+            tracker_tight.record_decode_window(2, Duration::from_millis(20));
+        }
+        let err_long = tracker_tight
+            .try_admit(10, Some(4))
+            .err()
+            .expect("saturated long streams must keep positive slot wait");
+        assert_eq!(err_long.kind, SloRejectKind::IngressTtft);
+        assert!(err_long.est_ms >= 300.0, "est_ms={}", err_long.est_ms);
+        drop((long_guards, a, b));
+    }
+
+    #[test]
+    fn first_decode_window_snaps_ewma_rows_without_overshoot() {
+        let tracker = SloTracker::new(SloConfig {
+            ttft_slo_ms: None,
+            tpot_slo_ms: Some(25.0),
+            prefill_chunk_cap: None,
+        });
+        tracker.set_max_seqs(8);
+        // First window at 8 rows took 20 ms -> est_decode_step_ms(8) must be ~20 ms, NOT ~37 ms!
+        tracker.record_decode_window(8, Duration::from_millis(20));
+        let g0 = tracker.try_admit(100, Some(64)).expect("first");
+        let g1 = tracker
+            .try_admit(100, Some(64))
+            .expect("second must not trip false TPOT rejection from row-EWMA overshoot");
+        drop((g0, g1));
     }
 
     #[test]
@@ -728,14 +899,18 @@ mod tests {
         // Arrived 300 ms ago; own 2K prefill takes ~333 ms -> projected 633 ms > 500 ms -> expire!
         let arrived = Instant::now() - Duration::from_millis(300);
         let expired = tracker
-            .check_queue_deadline(arrived, 2_000)
+            .check_queue_deadline(arrived, 2_000, None)
             .expect("must expire at queue head");
         assert_eq!(expired.kind, SloRejectKind::QueueDeadline);
         assert!(expired.est_ms > 500.0);
         assert_eq!(tracker.snapshot().rejected_deadline, 1);
 
         // Fresh short prompt (500 tokens -> ~83 ms) easily fits inside 500 ms.
-        assert!(tracker.check_queue_deadline(Instant::now(), 500).is_none());
+        assert!(
+            tracker
+                .check_queue_deadline(Instant::now(), 500, None)
+                .is_none()
+        );
     }
 
     #[test]

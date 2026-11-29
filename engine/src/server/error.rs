@@ -107,6 +107,22 @@ impl ServerError {
         body
     }
 
+    /// Converts an error with partial usage into an HTTP response, preserving
+    /// `Retry-After` when present (e.g., queue-head SLO deadline expiration).
+    pub(crate) fn into_response_with_usage(self, usage: &Usage) -> Response {
+        self.log();
+        let body = self.body_with_usage(usage);
+        if let Some(secs) = self.retry_after_secs() {
+            return (
+                self.status(),
+                [(header::RETRY_AFTER, secs.to_string())],
+                Json(body),
+            )
+                .into_response();
+        }
+        (self.status(), Json(body)).into_response()
+    }
+
     pub(crate) fn log(&self) {
         if let ServerError::Eng(EngError::Backend { operation, message }) = self {
             eprintln!("backend failure in {operation}: {message}");

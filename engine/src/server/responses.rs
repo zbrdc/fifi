@@ -52,9 +52,7 @@ async fn reply(state: &AppState, body: Body) -> Result<Response, ServerError> {
     let (pieces, finish, usage) = match collect_pieces(&mut submitted.running).await {
         Ok(done) => done,
         Err(error) => {
-            error.log();
-            let body = error.body_with_usage(&submitted.running.partial_usage());
-            return Ok((error.status(), Json(body)).into_response());
+            return Ok(error.into_response_with_usage(&submitted.running.partial_usage()));
         }
     };
     let response = build_response_object(&submitted.head, &pieces, finish, usage);

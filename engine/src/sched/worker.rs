@@ -775,7 +775,7 @@ fn work<E, F>(
                 Err(_) => break,
             }
         };
-        let Message::Job(job, ticket, _reserve) = message else {
+        let Message::Job(job, ticket, mut reserve) = message else {
             break;
         };
         drop(ticket);
@@ -783,9 +783,14 @@ fn work<E, F>(
             reject(job);
             continue;
         }
-        if let Some(reject) = shared
-            .slo
-            .check_queue_deadline(job.arrived_at, job.prompt.len())
+        if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
+            cancel_unstarted(job);
+            continue;
+        }
+        if let Some(reject) =
+            shared
+                .slo
+                .check_queue_deadline(job.arrived_at, job.prompt.len(), reserve.job_id())
         {
             shared.admission.record_rejected();
             send_terminal(
@@ -828,6 +833,7 @@ fn work<E, F>(
             events,
             prefill_chunk,
             shared,
+            &mut reserve,
         );
         *lock(&shared.running) = None;
         shared.set_state(next);
@@ -1068,6 +1074,7 @@ fn evict_for_retry<E: ExecutorOps>(
 /// check: a prompt that the executor refuses ends the job with the executor's error before any
 /// state changes, so the session stays as the last job left it, a saved prefix survives for the
 /// next job, and the engine stays `Ready`.
+#[allow(clippy::too_many_arguments)]
 fn run_job<E: ExecutorOps>(
     executor: &mut E,
     session: &mut E::Session,
@@ -1076,6 +1083,7 @@ fn run_job<E: ExecutorOps>(
     events: &mpsc::Sender<JobEvent>,
     prefill_chunk: usize,
     shared: &Shared,
+    reserve: &mut crate::sched::slo::PrefillReserve,
 ) -> EngineState {
     let prompt_tokens = prompt_tokens(plan.tokens);
     if generation.cancel.load(Ordering::SeqCst) {
@@ -1094,6 +1102,7 @@ fn run_job<E: ExecutorOps>(
     // `None` is the report of an executor without an expert bank, and the delta stays `None`).
     let bank_before = executor.prefill_bank_report();
     let mut pieces = PrefillPieces::default();
+    let prefill_start = std::time::Instant::now();
     let prefill = match start(
         executor,
         session,
@@ -1214,6 +1223,11 @@ fn run_job<E: ExecutorOps>(
         return reset_state(executor, session, shared);
     };
     let reused_tokens = u32::try_from(reused).unwrap_or(u32::MAX);
+    let fresh_prefill = plan.tokens.len().saturating_sub(reused);
+    shared
+        .slo
+        .record_prefill_sample(fresh_prefill, prefill_start.elapsed());
+    reserve.mark_decoding();
     // The report of the job's prefix store, taken after the prefill and before the first decode:
     // the entries and bytes then include this job's save points. `None` is the report of an
     // executor that keeps none.
@@ -1226,10 +1240,12 @@ fn run_job<E: ExecutorOps>(
     };
     let mut completion_tokens: u32 = 0;
     loop {
+        let decode_start = std::time::Instant::now();
         let batch = match executor.decode(session, &mut generation) {
             Ok(batch) => batch,
             Err(error) => return fail(executor, session, events, error, shared),
         };
+        shared.slo.record_decode_window(1, decode_start.elapsed());
         let committed = u32::try_from(batch.tokens.len()).unwrap_or(u32::MAX);
         completion_tokens = completion_tokens.saturating_add(committed);
         let finished = batch.finish.is_some();
