@@ -35,13 +35,17 @@ use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream}
 use crate::sched::dormant_recall::{BlockResidency, DormantBlockConfig, DormantBlockTracker};
 
 const BLOCK_TOKENS_DEFAULT: usize = 128;
-const SINK_BLOCKS_DEFAULT: usize = 1;
-const RECENT_BLOCKS_DEFAULT: usize = 4;
+const SINK_BLOCKS_DEFAULT: usize = 2;
+const RECENT_BLOCKS_DEFAULT: usize = 17;
+const HOT_BLOCKS_DEFAULT: usize = 128;
 const RANK_DEFAULT: usize = 16;
 const ADAPTIVE_EVERY_DEFAULT: usize = 8;
-const EXPAND_HOT_BLOCKS: usize = 8;
-const SINK_DEFAULT: usize = 4;
-const RECENT_DEFAULT: usize = 64;
+const SELECT_EVERY_DEFAULT: usize = 8;
+const EXPAND_HOT_BLOCKS_DEFAULT: usize = 48;
+const SINK_DEFAULT: usize = 256;
+const RECENT_DEFAULT: usize = 2048;
+const TOPK_DEFAULT: usize = 2048;
+const MAX_TOPK_DEFAULT: usize = 4096;
 const EMA_DECAY_DEFAULT: f32 = 0.75;
 const STALL_THRESHOLD_DEFAULT: f32 = 0.10;
 const DEFAULT_PARK_MIB: u64 = 256;
@@ -143,17 +147,27 @@ impl DormantExecConfig {
             Ok(v) if v.eq_ignore_ascii_case("exact") => DormantMode::Exact,
             Ok(v) => return Err(bad_request(format!("invalid FIFI_KV_DORMANT_MODE={v:?}"))),
         };
-        let high_watermark_blocks = parse_usize_env("FIFI_KV_DORMANT_HOT_BLOCKS", 64)?;
+        let high_watermark_blocks =
+            parse_usize_env("FIFI_KV_DORMANT_HOT_BLOCKS", HOT_BLOCKS_DEFAULT)?;
         if high_watermark_blocks < 6 {
             return Err(bad_request(format!(
                 "FIFI_KV_DORMANT_HOT_BLOCKS ({high_watermark_blocks}) must be >= 6"
             )));
         }
-        let low_watermark_blocks =
-            (high_watermark_blocks * 3 / 4).max(SINK_BLOCKS_DEFAULT + RECENT_BLOCKS_DEFAULT);
+        let bt = BLOCK_TOKENS_DEFAULT;
+        let max_prot = (high_watermark_blocks * 3 / 4).saturating_sub(2).max(2);
+        let sink_blocks = SINK_BLOCKS_DEFAULT.min(max_prot / 2).max(1);
+        let recent_blocks = RECENT_BLOCKS_DEFAULT.min(max_prot - sink_blocks).max(1);
+        let low_watermark_blocks = (high_watermark_blocks * 3 / 4)
+            .max(sink_blocks + recent_blocks + 1)
+            .min(high_watermark_blocks);
+        let default_sink = SINK_DEFAULT.min(sink_blocks * bt);
+        let default_recent = RECENT_DEFAULT.min(recent_blocks.saturating_sub(1).max(1) * bt);
+        let sink = parse_usize_env("FIFI_KV_DORMANT_SINK", default_sink)?;
+        let recent = parse_usize_env("FIFI_KV_DORMANT_RECENT", default_recent)?;
         let min_top_k = parse_usize_env("FIFI_KV_DORMANT_MIN_TOPK", 128)?;
-        let max_top_k = parse_usize_env("FIFI_KV_DORMANT_MAX_TOPK", 2048)?;
-        let top_k = parse_usize_env("FIFI_KV_DORMANT_TOPK", 512)?;
+        let max_top_k = parse_usize_env("FIFI_KV_DORMANT_MAX_TOPK", MAX_TOPK_DEFAULT)?;
+        let top_k = parse_usize_env("FIFI_KV_DORMANT_TOPK", TOPK_DEFAULT.min(max_top_k))?;
         let rank = parse_usize_env("FIFI_KV_DORMANT_RANK", RANK_DEFAULT)?;
         let adaptive_every =
             parse_usize_env("FIFI_KV_DORMANT_ADAPTIVE_EVERY", ADAPTIVE_EVERY_DEFAULT)?;
@@ -193,9 +207,9 @@ impl DormantExecConfig {
 
         let cfg = Self {
             mode,
-            block_tokens: BLOCK_TOKENS_DEFAULT,
-            sink_blocks: SINK_BLOCKS_DEFAULT,
-            recent_blocks: RECENT_BLOCKS_DEFAULT,
+            block_tokens: bt,
+            sink_blocks,
+            recent_blocks,
             low_watermark_blocks,
             high_watermark_blocks,
             top_k,
@@ -204,8 +218,8 @@ impl DormantExecConfig {
             max_top_k,
             target_mass,
             rank,
-            sink: SINK_DEFAULT,
-            recent: RECENT_DEFAULT,
+            sink,
+            recent,
             ema_decay: EMA_DECAY_DEFAULT,
             stall_threshold: STALL_THRESHOLD_DEFAULT,
             zero_evicted,
@@ -406,6 +420,13 @@ struct SlotScratch {
     phys_counts: DeviceBuffer,
 }
 
+struct SlotReuseCache {
+    valid: bool,
+    cached_cand_hi: usize,
+    steps_since_select: usize,
+    mid_phys: Vec<Vec<u32>>,
+}
+
 /// Shared dormant recall executor wired into [`LoopStep`].
 pub(crate) struct StepDormantExecutor {
     config: DormantExecConfig,
@@ -413,15 +434,19 @@ pub(crate) struct StepDormantExecutor {
     stages: RefCell<Vec<DormantRecallStage>>,
     compact: RefCell<Option<Vec<CompactSlot>>>,
     slot_scratch: Vec<SlotScratch>,
+    reuse: RefCell<Vec<SlotReuseCache>>,
     host_scores_raw: RefCell<Vec<u8>>,
     host_indices: RefCell<Vec<u32>>,
     host_counts: RefCell<Vec<u32>>,
     phys_indices_host: RefCell<Vec<u32>>,
+    phys_upload_bytes: RefCell<Vec<u8>>,
     current_top_k: RefCell<usize>,
     epoch: RefCell<u64>,
     pending_running_reset: Cell<bool>,
     force_adaptive_next: Cell<bool>,
     telemetry: RefCell<DormantTelemetry>,
+    expand_hot_blocks: usize,
+    select_every: usize,
     heads_kv: usize,
     head_dim: usize,
     full_cache_rows: usize,
@@ -476,10 +501,14 @@ impl StepDormantExecutor {
         (layers * n_kv_head * rank * 2 + n_kv_head * 4) as u64
     }
 
-    /// Fixed (capacity-independent) device bytes allocated by [`SparseExec`].
+    /// Fixed (capacity-independent) device bytes allocated by [`SparseExec`] and slot scratch.
     pub(crate) fn fixed_bytes(n_kv_head: usize, head_dim: usize, cfg: &DormantExecConfig) -> u64 {
         let row = cfg.max_top_k + cfg.sink + cfg.recent;
-        (n_kv_head * cfg.rank * head_dim * 4 + n_kv_head * row * 4 + n_kv_head * 4 + 4) as u64
+        let exp_row = row + SELECT_EVERY_DEFAULT + EXPAND_HOT_BLOCKS_DEFAULT * cfg.block_tokens;
+        let sparse_fixed =
+            n_kv_head * cfg.rank * head_dim * 4 + n_kv_head * row * 4 + n_kv_head * 4 + 4;
+        let scratch_est = 16 * (4 + n_kv_head * exp_row * 4 + n_kv_head * 4);
+        (sparse_fixed + scratch_est) as u64
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -490,9 +519,32 @@ impl StepDormantExecutor {
         heads_kv: usize,
         head_dim: usize,
         capacity: usize,
-        config: DormantExecConfig,
+        mut config: DormantExecConfig,
     ) -> Result<Self, EngError> {
+        if config.sink + config.recent >= capacity && capacity >= 4 {
+            config.sink = config.sink.min(capacity / 8).max(1);
+            config.recent = config.recent.min(capacity / 2).max(1);
+            if config.sink + config.recent >= capacity {
+                config.sink = 1;
+                config.recent = (capacity / 2).max(1);
+            }
+        }
+        if config.max_top_k > capacity {
+            config.max_top_k = capacity.max(config.min_top_k);
+            config.top_k = config.top_k.min(config.max_top_k);
+        }
         config.validate()?;
+        let default_select_every = if capacity <= 4096 {
+            1
+        } else {
+            SELECT_EVERY_DEFAULT
+        };
+        let select_every =
+            parse_usize_env("FIFI_KV_DORMANT_SELECT_EVERY", default_select_every)?.max(1);
+        let expand_hot_blocks =
+            parse_usize_env("FIFI_KV_DORMANT_EXPAND_BLOCKS", EXPAND_HOT_BLOCKS_DEFAULT)?
+                .min(config.low_watermark_blocks);
+
         let geom = SparseGeometry {
             n_q_head: heads_q,
             n_kv_head: heads_kv,
@@ -529,8 +581,9 @@ impl StepDormantExecutor {
         let per_layer_park = (config.park_budget_bytes / (layers.max(1) as u64)).max(1);
         let mut stages = Vec::with_capacity(layers);
         let mut slot_scratch = Vec::with_capacity(layers);
+        let mut reuse = Vec::with_capacity(layers);
         let max_row = config.max_top_k + config.sink + config.recent;
-        let exp_max_row = max_row + EXPAND_HOT_BLOCKS * config.block_tokens;
+        let exp_max_row = max_row + select_every + expand_hot_blocks * config.block_tokens;
         for slot in 0..layers {
             let tracker = DormantBlockTracker::new(tracker_cfg)?;
             let stage = DormantRecallStage::new_with_spill(
@@ -547,6 +600,14 @@ impl StepDormantExecutor {
                 phys_indices: ctx.allocate(heads_kv * exp_max_row * 4)?,
                 phys_counts: ctx.allocate(heads_kv * 4)?,
             });
+            reuse.push(SlotReuseCache {
+                valid: false,
+                cached_cand_hi: 0,
+                steps_since_select: 0,
+                mid_phys: (0..heads_kv)
+                    .map(|_| Vec::with_capacity(exp_max_row))
+                    .collect(),
+            });
         }
 
         let current_top_k = config.top_k;
@@ -556,19 +617,37 @@ impl StepDormantExecutor {
             stages: RefCell::new(stages),
             compact: RefCell::new(None),
             slot_scratch,
+            reuse: RefCell::new(reuse),
             host_scores_raw: RefCell::new(Vec::new()),
             host_indices: RefCell::new(vec![0; heads_kv * max_row]),
             host_counts: RefCell::new(vec![0; heads_kv]),
             phys_indices_host: RefCell::new(vec![0; heads_kv * exp_max_row]),
+            phys_upload_bytes: RefCell::new(vec![0; heads_kv * exp_max_row * 4]),
             current_top_k: RefCell::new(current_top_k),
             epoch: RefCell::new(1),
             pending_running_reset: Cell::new(false),
             force_adaptive_next: Cell::new(true),
             telemetry: RefCell::new(DormantTelemetry::default()),
+            expand_hot_blocks,
+            select_every,
             heads_kv,
             head_dim,
             full_cache_rows: capacity,
         })
+    }
+
+    fn invalidate_all_reuse(&self) {
+        for r in self.reuse.borrow_mut().iter_mut() {
+            r.valid = false;
+            r.steps_since_select = 0;
+        }
+    }
+
+    fn invalidate_slot_reuse(&self, slot: usize) {
+        if let Some(r) = self.reuse.borrow_mut().get_mut(slot) {
+            r.valid = false;
+            r.steps_since_select = 0;
+        }
     }
 
     pub(crate) fn can_capture_graph(&self, pos: usize) -> bool {
@@ -855,17 +934,16 @@ impl StepDormantExecutor {
         }
 
         let visible_keys = p0 + 1;
-        if visible_keys <= self.config.sink + self.config.recent {
-            if !self.is_compacted() {
-                self.ensure_hot_through(
-                    io.ctx,
-                    io.stream,
-                    cache.slot,
-                    cache.k,
-                    cache.v,
-                    visible_keys,
-                )?;
-            }
+        let dense_cutoff = self.config.sink + self.config.recent + *self.current_top_k.borrow();
+        if !self.is_compacted() && visible_keys <= dense_cutoff {
+            self.ensure_hot_through(
+                io.ctx,
+                io.stream,
+                cache.slot,
+                cache.k,
+                cache.v,
+                visible_keys,
+            )?;
             return self.launch_dense_q8_decode(
                 io,
                 dims,
@@ -1015,6 +1093,7 @@ impl StepDormantExecutor {
         if let Some(phys) = cs.phys_of(logical_block) {
             return Ok(phys * bt + (p0 % bt));
         }
+        self.invalidate_slot_reuse(slot);
         if cs.free_phys.is_empty() {
             let mut stages = self.stages.borrow_mut();
             let stage = &mut stages[slot];
@@ -1056,7 +1135,201 @@ impl StepDormantExecutor {
         let phys = cs
             .alloc_phys(logical_block)
             .ok_or_else(|| bad_request("compact pool allocation failed"))?;
+        drop(compact_guard);
+        self.invalidate_slot_reuse(slot);
         Ok(phys * bt + (p0 % bt))
+    }
+
+    fn enqueue_phys_selection(
+        &self,
+        stream: &DeviceStream,
+        slot: usize,
+        hkv: usize,
+        exp_row_stride: usize,
+        phys_indices: &[u32],
+        phys_counts: &[u32],
+    ) -> Result<(), EngError> {
+        let idx_words = hkv * exp_row_stride;
+        let idx_bytes = idx_words * 4;
+        {
+            let mut upload = self.phys_upload_bytes.borrow_mut();
+            if upload.len() < idx_bytes {
+                upload.resize(idx_bytes, 0);
+            }
+            for (chunk, &val) in upload[..idx_bytes]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&phys_indices[..idx_words])
+            {
+                *chunk = val.to_le_bytes();
+            }
+            self.slot_scratch[slot].phys_indices.write_at_enqueue(
+                stream,
+                0,
+                &upload[..idx_bytes],
+            )?;
+        }
+        let mut cnt_bytes = [0_u8; 64 * 4];
+        let cnt_len = hkv * 4;
+        for (chunk, &val) in cnt_bytes[..cnt_len]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&phys_counts[..hkv])
+        {
+            *chunk = val.to_le_bytes();
+        }
+        self.slot_scratch[slot]
+            .phys_counts
+            .write_at_enqueue(stream, 0, &cnt_bytes[..cnt_len])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_launch_reused_sparse_decode(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache: Cache<'_, Cuda>,
+        visible_keys: usize,
+        plane_idx: usize,
+        query: DeviceRange<'_>,
+        proj: DeviceRange<'_>,
+        attended: DeviceRange<'_>,
+        status_word: DeviceRange<'_>,
+    ) -> Result<bool, EngError> {
+        if self.select_every <= 1 || self.force_adaptive_next.get() {
+            return Ok(false);
+        }
+        let slot = cache.slot;
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let bt = self.config.block_tokens;
+        let chosen_top_k = *self.current_top_k.borrow();
+        let row_stride = chosen_top_k + self.config.sink + self.config.recent;
+        let exp_row_stride = row_stride + self.select_every + self.expand_hot_blocks * bt;
+
+        let cached_cand_hi = {
+            let reuse = self.reuse.borrow();
+            let r = &reuse[slot];
+            if !r.valid
+                || r.steps_since_select >= self.select_every
+                || visible_keys <= r.cached_cand_hi
+                || visible_keys - r.cached_cand_hi > self.config.recent + self.select_every
+            {
+                return Ok(false);
+            }
+            r.cached_cand_hi
+        };
+
+        let t0 = Instant::now();
+        let mut phys_counts = [0_u32; 64];
+        let target_cells_and_scales = {
+            let mut reuse = self.reuse.borrow_mut();
+            let r = &mut reuse[slot];
+            let mut phys_indices_host = self.phys_indices_host.borrow_mut();
+            let compact_guard = self.compact.borrow();
+            if let Some(compact_vec) = compact_guard.as_ref() {
+                let cs = &compact_vec[slot];
+                let first_blk = cached_cand_hi / bt;
+                let last_blk = visible_keys.div_ceil(bt);
+                for b in first_blk..last_blk {
+                    if cs.phys_of(b).is_none() {
+                        r.valid = false;
+                        return Ok(false);
+                    }
+                }
+                for (kvh, cnt_out) in phys_counts.iter_mut().enumerate().take(hkv) {
+                    let mid = &r.mid_phys[kvh];
+                    let base_off = kvh * exp_row_stride;
+                    phys_indices_host[base_off..base_off + mid.len()].copy_from_slice(mid);
+                    let mut out_len = mid.len();
+                    for t in cached_cand_hi..visible_keys {
+                        let phys = cs.phys_of(t / bt).expect("verified recent hot block");
+                        phys_indices_host[base_off + out_len] = (phys * bt + (t % bt)) as u32;
+                        out_len += 1;
+                    }
+                    *cnt_out = out_len as u32;
+                }
+                r.steps_since_select += 1;
+                (cs.hot_cells, cs.scales_offset)
+            } else {
+                let stages = self.stages.borrow();
+                let tracker = stages[slot].tracker();
+                let first_blk = cached_cand_hi / bt;
+                let last_blk = visible_keys.div_ceil(bt);
+                for b in first_blk..last_blk {
+                    if !matches!(tracker.residency(b), Some(BlockResidency::Hot)) {
+                        r.valid = false;
+                        return Ok(false);
+                    }
+                }
+                for (kvh, cnt_out) in phys_counts.iter_mut().enumerate().take(hkv) {
+                    let mid = &r.mid_phys[kvh];
+                    let base_off = kvh * exp_row_stride;
+                    phys_indices_host[base_off..base_off + mid.len()].copy_from_slice(mid);
+                    let mut out_len = mid.len();
+                    for t in cached_cand_hi..visible_keys {
+                        phys_indices_host[base_off + out_len] = t as u32;
+                        out_len += 1;
+                    }
+                    *cnt_out = out_len as u32;
+                }
+                r.steps_since_select += 1;
+                (
+                    self.full_cache_rows,
+                    plane_scales_offset(self.full_cache_rows, hkv, hd),
+                )
+            }
+        };
+
+        {
+            let phys_indices_host = self.phys_indices_host.borrow();
+            self.enqueue_phys_selection(
+                io.stream,
+                slot,
+                hkv,
+                exp_row_stride,
+                &phys_indices_host,
+                &phys_counts,
+            )?;
+        }
+
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        self.telemetry
+            .borrow_mut()
+            .record_visit(0, 0, chosen_top_k, us);
+        self.sparse.note_launch(plane_idx);
+
+        let (cells, scales_offset) = target_cells_and_scales;
+        let code_bytes = cells * hkv * hd;
+        let scale_bytes = cells * hkv * (hd / 32) * 2;
+        let phys_idx_bytes = hkv * exp_row_stride * 4;
+        io.ctx.sparse_decode(
+            io.stream,
+            SparseDecodeShape {
+                n_kv_head: hkv,
+                n_head: hq,
+                head_dim: hd,
+                cells,
+                row: exp_row_stride,
+                scale: dims.scale,
+            },
+            SparseDecodeData {
+                q: query,
+                k_codes: cache.k.range(0, code_bytes)?,
+                k_scales: cache.k.range(scales_offset, scale_bytes)?,
+                v_codes: cache.v.range(0, code_bytes)?,
+                v_scales: cache.v.range(scales_offset, scale_bytes)?,
+                indices: self.slot_scratch[slot]
+                    .phys_indices
+                    .range(0, phys_idx_bytes)?,
+                counts: self.slot_scratch[slot].phys_counts.range(0, hkv * 4)?,
+                out: attended,
+                proj: Some(proj),
+                status: status_word,
+            },
+        )?;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1081,6 +1354,19 @@ impl StepDormantExecutor {
             .sparse
             .plane_of(cache.slot)
             .ok_or_else(|| bad_request(format!("attention slot {} out of range", cache.slot)))?;
+        if self.try_launch_reused_sparse_decode(
+            io,
+            dims,
+            cache,
+            visible_keys,
+            plane_idx,
+            query,
+            proj,
+            attended,
+            status_word,
+        )? {
+            return Ok(());
+        }
         let scores_range = self.sparse.scores_range()?;
 
         // Variance-preserving scale for unit-norm orthonormal projection basis:
@@ -1248,7 +1534,13 @@ impl StepDormantExecutor {
             .config
             .low_watermark_blocks
             .saturating_sub(protected_count);
-        let min_cold_mass = (2.5 / (num_blocks.max(1) as f32)).clamp(0.0025, 0.20);
+        let cand_blocks = num_blocks.saturating_sub(protected_count).max(1);
+        let min_cold_mass = (6.0 / (cand_blocks as f32)).clamp(0.015, 0.25);
+        let expected_hits = (total_picks as f32) / (cand_blocks as f32);
+        let max_block_hits = ((hkv * bt * 3) / 4).max(1) as u32;
+        let min_cold_hits = ((expected_hits * 4.0).ceil() as u32)
+            .max(24)
+            .min(max_block_hits);
 
         let slot = cache.slot;
         let selected_blocks: Vec<usize> = {
@@ -1280,10 +1572,9 @@ impl StepDormantExecutor {
                 } else {
                     let strong = if adaptive_step {
                         (per_block_mass[b] >= min_cold_mass && cum_mass < self.config.target_mass)
-                            || (rank_idx < 2
-                                && per_block_mass[b] >= (3.5 / (num_blocks.max(1) as f32)))
+                            || (rank_idx < 2 && per_block_mass[b] >= min_cold_mass * 1.25)
                     } else {
-                        block_counts[b] >= 4
+                        block_counts[b] >= min_cold_hits
                     };
                     if strong {
                         chosen.push(b);
@@ -1296,7 +1587,7 @@ impl StepDormantExecutor {
         };
 
         let epoch = *self.epoch.borrow();
-        let exp_row_stride = row_stride + EXPAND_HOT_BLOCKS * bt;
+        let exp_row_stride = row_stride + self.select_every + self.expand_hot_blocks * bt;
         let cand_hi = visible_keys - recent;
         let mut compact_guard = self.compact.borrow_mut();
 
@@ -1378,8 +1669,8 @@ impl StepDormantExecutor {
                 true,
             )?;
 
-            // Expand all 128 cells of the top `EXPAND_HOT_BLOCKS` highest-relevance hot blocks so
-            // induction-head value tokens adjacent to a matched key are attended with exact Q8 KV.
+            // Expand all 128 cells of the top `expand_hot_blocks` highest-relevance hot blocks so
+            // full semantic/induction blocks in VRAM are attended with exact Q8 KV.
             let mut hot_cands: Vec<(usize, f32)> = cs
                 .phys_to_logical
                 .iter()
@@ -1393,69 +1684,92 @@ impl StepDormantExecutor {
                 .filter(|&(_, s)| s > 0.0)
                 .collect();
             hot_cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            hot_cands.truncate(EXPAND_HOT_BLOCKS);
+            hot_cands.truncate(self.expand_hot_blocks);
             let expand_blocks: Vec<usize> = hot_cands.into_iter().map(|(b, _)| b).collect();
             let expand_set: BTreeSet<usize> = expand_blocks.iter().copied().collect();
 
-            let host_indices = self.host_indices.borrow();
-            let host_counts = self.host_counts.borrow();
-            let mut phys_indices_host = self.phys_indices_host.borrow_mut();
             let mut phys_counts = [0_u32; 64];
-            for kvh in 0..hkv {
-                let cnt = host_counts[kvh] as usize;
-                let take = cnt.saturating_sub(sink + recent);
-                let mut out_len = 0_usize;
-                for &eb in &expand_blocks {
-                    if let Some(phys) = cs.phys_of(eb) {
-                        let t_lo = (eb * bt).max(sink);
-                        let t_hi = ((eb + 1) * bt).min(cand_hi);
-                        for t in t_lo..t_hi {
+            let mut mid_lens = [0_usize; 64];
+            {
+                let host_indices = self.host_indices.borrow();
+                let host_counts = self.host_counts.borrow();
+                let mut phys_indices_host = self.phys_indices_host.borrow_mut();
+                for kvh in 0..hkv {
+                    let cnt = host_counts[kvh] as usize;
+                    let take = cnt.saturating_sub(sink + recent);
+                    let sink_end_in_row = (take + sink).min(cnt);
+                    let mut out_len = 0_usize;
+                    for &eb in &expand_blocks {
+                        if let Some(phys) = cs.phys_of(eb) {
+                            let t_lo = (eb * bt).max(sink);
+                            let t_hi = ((eb + 1) * bt).min(cand_hi);
+                            for t in t_lo..t_hi {
+                                phys_indices_host[kvh * exp_row_stride + out_len] =
+                                    (phys * bt + (t % bt)) as u32;
+                                out_len += 1;
+                            }
+                        }
+                    }
+                    for &cell in &host_indices[kvh * row_stride..kvh * row_stride + take] {
+                        let b = (cell as usize) / bt;
+                        if !expand_set.contains(&b)
+                            && let Some(phys) = cs.phys_of(b)
+                        {
                             phys_indices_host[kvh * exp_row_stride + out_len] =
-                                (phys * bt + (t % bt)) as u32;
+                                (phys * bt + (cell as usize % bt)) as u32;
                             out_len += 1;
                         }
                     }
-                }
-                for &cell in &host_indices[kvh * row_stride..kvh * row_stride + take] {
-                    let b = (cell as usize) / bt;
-                    if !expand_set.contains(&b)
-                        && let Some(phys) = cs.phys_of(b)
+                    for &cell in
+                        &host_indices[kvh * row_stride + take..kvh * row_stride + sink_end_in_row]
                     {
-                        phys_indices_host[kvh * exp_row_stride + out_len] =
-                            (phys * bt + (cell as usize % bt)) as u32;
-                        out_len += 1;
+                        let b = (cell as usize) / bt;
+                        if let Some(phys) = cs.phys_of(b) {
+                            phys_indices_host[kvh * exp_row_stride + out_len] =
+                                (phys * bt + (cell as usize % bt)) as u32;
+                            out_len += 1;
+                        }
                     }
-                }
-                for &cell in &host_indices[kvh * row_stride + take..kvh * row_stride + cnt] {
-                    let b = (cell as usize) / bt;
-                    if let Some(phys) = cs.phys_of(b) {
-                        phys_indices_host[kvh * exp_row_stride + out_len] =
-                            (phys * bt + (cell as usize % bt)) as u32;
-                        out_len += 1;
+                    mid_lens[kvh] = out_len;
+                    for &cell in
+                        &host_indices[kvh * row_stride + sink_end_in_row..kvh * row_stride + cnt]
+                    {
+                        let b = (cell as usize) / bt;
+                        if let Some(phys) = cs.phys_of(b) {
+                            phys_indices_host[kvh * exp_row_stride + out_len] =
+                                (phys * bt + (cell as usize % bt)) as u32;
+                            out_len += 1;
+                        }
                     }
+                    phys_counts[kvh] = out_len as u32;
                 }
-                phys_counts[kvh] = out_len as u32;
+            }
+            {
+                let phys_indices_host = self.phys_indices_host.borrow();
+                let mut reuse = self.reuse.borrow_mut();
+                let r = &mut reuse[slot];
+                for (kvh, &mlen) in mid_lens.iter().enumerate().take(hkv) {
+                    r.mid_phys[kvh].clear();
+                    r.mid_phys[kvh].extend_from_slice(
+                        &phys_indices_host[kvh * exp_row_stride..kvh * exp_row_stride + mlen],
+                    );
+                }
+                r.cached_cand_hi = cand_hi;
+                r.steps_since_select = 1;
+                r.valid = self.select_every > 1;
+                self.enqueue_phys_selection(
+                    io.stream,
+                    slot,
+                    hkv,
+                    exp_row_stride,
+                    &phys_indices_host,
+                    &phys_counts,
+                )?;
             }
             let phys_idx_bytes = hkv * exp_row_stride * 4;
-            let phys_idx_upload: Vec<u8> = phys_indices_host[..hkv * exp_row_stride]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
-            let phys_cnt_upload: Vec<u8> = phys_counts[..hkv]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
-            self.slot_scratch[slot].phys_indices.write_at_enqueue(
-                io.stream,
-                0,
-                &phys_idx_upload,
-            )?;
             let phys_idx_range = self.slot_scratch[slot]
                 .phys_indices
                 .range(0, phys_idx_bytes)?;
-            self.slot_scratch[slot]
-                .phys_counts
-                .write_at_enqueue(io.stream, 0, &phys_cnt_upload)?;
             let cnt_range = self.slot_scratch[slot].phys_counts.range(0, hkv * 4)?;
 
             let us = t0.elapsed().as_secs_f64() * 1e6;
@@ -1530,56 +1844,78 @@ impl StepDormantExecutor {
             .filter(|&(_, s)| s > 0.0)
             .collect();
         hot_cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        hot_cands.truncate(EXPAND_HOT_BLOCKS);
+        hot_cands.truncate(self.expand_hot_blocks);
         let expand_blocks: Vec<usize> = hot_cands.into_iter().map(|(b, _)| b).collect();
         let expand_set: BTreeSet<usize> = expand_blocks.iter().copied().collect();
 
-        let host_indices = self.host_indices.borrow();
-        let host_counts = self.host_counts.borrow();
-        let mut phys_indices_host = self.phys_indices_host.borrow_mut();
         let mut phys_counts = [0_u32; 64];
-        for kvh in 0..hkv {
-            let cnt = host_counts[kvh] as usize;
-            let take = cnt.saturating_sub(sink + recent);
-            let mut out_len = 0_usize;
-            for &eb in &expand_blocks {
-                let t_lo = (eb * bt).max(sink);
-                let t_hi = ((eb + 1) * bt).min(cand_hi);
-                for t in t_lo..t_hi {
-                    phys_indices_host[kvh * exp_row_stride + out_len] = t as u32;
-                    out_len += 1;
+        let mut mid_lens = [0_usize; 64];
+        {
+            let host_indices = self.host_indices.borrow();
+            let host_counts = self.host_counts.borrow();
+            let mut phys_indices_host = self.phys_indices_host.borrow_mut();
+            for kvh in 0..hkv {
+                let cnt = host_counts[kvh] as usize;
+                let take = cnt.saturating_sub(sink + recent);
+                let sink_end_in_row = (take + sink).min(cnt);
+                let mut out_len = 0_usize;
+                for &eb in &expand_blocks {
+                    let t_lo = (eb * bt).max(sink);
+                    let t_hi = ((eb + 1) * bt).min(cand_hi);
+                    for t in t_lo..t_hi {
+                        phys_indices_host[kvh * exp_row_stride + out_len] = t as u32;
+                        out_len += 1;
+                    }
                 }
-            }
-            for &cell in &host_indices[kvh * row_stride..kvh * row_stride + take] {
-                let b = (cell as usize) / bt;
-                if !expand_set.contains(&b)
-                    && matches!(stage.tracker().residency(b), Some(BlockResidency::Hot))
+                for &cell in &host_indices[kvh * row_stride..kvh * row_stride + take] {
+                    let b = (cell as usize) / bt;
+                    if !expand_set.contains(&b)
+                        && matches!(stage.tracker().residency(b), Some(BlockResidency::Hot))
+                    {
+                        phys_indices_host[kvh * exp_row_stride + out_len] = cell;
+                        out_len += 1;
+                    }
+                }
+                for &cell in
+                    &host_indices[kvh * row_stride + take..kvh * row_stride + sink_end_in_row]
                 {
                     phys_indices_host[kvh * exp_row_stride + out_len] = cell;
                     out_len += 1;
                 }
+                mid_lens[kvh] = out_len;
+                for &cell in
+                    &host_indices[kvh * row_stride + sink_end_in_row..kvh * row_stride + cnt]
+                {
+                    phys_indices_host[kvh * exp_row_stride + out_len] = cell;
+                    out_len += 1;
+                }
+                phys_counts[kvh] = out_len as u32;
             }
-            for &cell in &host_indices[kvh * row_stride + take..kvh * row_stride + cnt] {
-                phys_indices_host[kvh * exp_row_stride + out_len] = cell;
-                out_len += 1;
+        }
+        drop(stages);
+        {
+            let phys_indices_host = self.phys_indices_host.borrow();
+            let mut reuse = self.reuse.borrow_mut();
+            let r = &mut reuse[slot];
+            for (kvh, &mlen) in mid_lens.iter().enumerate().take(hkv) {
+                r.mid_phys[kvh].clear();
+                r.mid_phys[kvh].extend_from_slice(
+                    &phys_indices_host[kvh * exp_row_stride..kvh * exp_row_stride + mlen],
+                );
             }
-            phys_counts[kvh] = out_len as u32;
+            r.cached_cand_hi = cand_hi;
+            r.steps_since_select = 1;
+            r.valid = self.select_every > 1;
+            self.enqueue_phys_selection(
+                io.stream,
+                slot,
+                hkv,
+                exp_row_stride,
+                &phys_indices_host,
+                &phys_counts,
+            )?;
         }
         let phys_idx_bytes = hkv * exp_row_stride * 4;
-        let phys_idx_upload: Vec<u8> = phys_indices_host[..hkv * exp_row_stride]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let phys_cnt_upload: Vec<u8> = phys_counts[..hkv]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        self.slot_scratch[slot]
-            .phys_indices
-            .write_at_enqueue(io.stream, 0, &phys_idx_upload)?;
-        self.slot_scratch[slot]
-            .phys_counts
-            .write_at_enqueue(io.stream, 0, &phys_cnt_upload)?;
 
         let us = t0.elapsed().as_secs_f64() * 1e6;
         self.telemetry.borrow_mut().record_visit(
@@ -1651,6 +1987,7 @@ impl StepDormantExecutor {
         }
         self.sparse.note_prefill(p0, total_rows);
         self.force_adaptive_next.set(true);
+        self.invalidate_all_reuse();
         let committed = p0 + total_rows;
         self.demote_and_maybe_compact(ctx, stream, state, committed)
     }
@@ -1699,6 +2036,7 @@ impl StepDormantExecutor {
         if num_blocks <= self.config.high_watermark_blocks {
             return Ok(());
         }
+        self.invalidate_all_reuse();
         let recency = recency_masses(num_blocks);
         let epoch = *self.epoch.borrow();
         let scales_offset = plane_scales_offset(self.full_cache_rows, self.heads_kv, self.head_dim);
@@ -1808,6 +2146,7 @@ impl StepDormantExecutor {
             compact_slots.push(cs);
         }
         *self.compact.borrow_mut() = Some(compact_slots);
+        self.invalidate_all_reuse();
         Ok(())
     }
 
@@ -1818,6 +2157,7 @@ impl StepDormantExecutor {
         state: &mut State,
         restore_rows: usize,
     ) -> Result<(), EngError> {
+        self.invalidate_all_reuse();
         let Some(compact_slots) = self.compact.borrow_mut().take() else {
             return Ok(());
         };
@@ -1915,6 +2255,7 @@ impl StepDormantExecutor {
         }
         self.pending_running_reset.set(false);
         self.force_adaptive_next.set(true);
+        self.invalidate_all_reuse();
         self.sparse.note_restore(0);
         *self.current_top_k.borrow_mut() = self.config.top_k;
         *self.epoch.borrow_mut() += 1;
@@ -1952,6 +2293,7 @@ impl StepDormantExecutor {
         // new sequence at position 0.
         self.pending_running_reset.set(true);
         self.force_adaptive_next.set(true);
+        self.invalidate_all_reuse();
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.drain_pending()?;
             stage.clear_capping_for_running_reset();
@@ -1978,6 +2320,7 @@ impl StepDormantExecutor {
         *self.epoch.borrow_mut() += 1;
         self.pending_running_reset.set(false);
         self.force_adaptive_next.set(true);
+        self.invalidate_all_reuse();
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.drain_pending()?;
             stage.rewind_to(kept_rows, true);

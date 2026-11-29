@@ -17,6 +17,7 @@
 namespace {
 
 constexpr int kThreads = 512;
+constexpr int kWarps = kThreads / 32;
 constexpr int kMaxKvHeads = 64;
 constexpr int kMaxCells = (1 << 30) - 1;
 constexpr int kMaxTopK = 1 << 24;
@@ -33,18 +34,6 @@ struct Args {
     int n_kv_head, cells, top_k, sink, recent;
 };
 
-// Inclusive scan of `s` over `n` elements (n <= kThreads) in the fixed step order; every thread
-// ends with its inclusive prefix in s[threadIdx.x].
-__device__ inline void scan_inclusive(unsigned *s, int n) {
-    const int i = threadIdx.x;
-    for (int off = 1; off < n; off <<= 1) {
-        unsigned add = (i >= off && i < n) ? s[i - off] : 0u;
-        __syncthreads();
-        if (i < n) s[i] += add;
-        __syncthreads();
-    }
-}
-
 __global__ void sparse_topk_k(Args a) {
     // Poison rule, as in attn_prep and kv8_append: the device word decides the kv length,
     // tested in 64 bits against the cells (and against a candidate-free selection) before any
@@ -57,11 +46,13 @@ __global__ void sparse_topk_k(Args a) {
         return;
     }
     const int kvh = blockIdx.x, tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
     const int lo = a.sink, hi = kv_len - a.recent;
     const int candidates = hi - lo;
     const int take = candidates < a.top_k ? candidates : a.top_k;
+    __shared__ unsigned hist_w[kWarps][256];
     __shared__ unsigned hist[256];
-    __shared__ unsigned scan[kThreads];
+    __shared__ unsigned warp_ge[kWarps];
     __shared__ unsigned prefix_s;
     __shared__ unsigned threshold_bits;
     __shared__ int greater_count;
@@ -70,30 +61,49 @@ __global__ void sparse_topk_k(Args a) {
     const float *plane = a.scores + (size_t)kvh * a.cells;
     unsigned *out = a.indices + (size_t)kvh * (a.top_k + a.sink + a.recent);
 
-    // Radix select, 8 bits per level from the top: after each level `prefix` holds the fixed
-    // high bytes and `remaining` how many picks still fall inside the surviving range.
-    // The radix prefix lives in SHARED memory: only thread 0 advances it per level, and every
-    // thread must filter the next level against the same value. A private copy left the
-    // non-zero threads filtering against zero: empty histograms, a 0xFF threshold, and no
-    // output writes at all (the 2026-11-02 device failure).
+    // Radix select, 8 bits per level from the top: per-warp shared histograms with warp-peer
+    // aggregation avoid cross-warp atomic serialization on dense near-zero score buckets while
+    // preserving exact bucket counts.
     unsigned prefix = 0u;
     int remaining = take;
     if (tid == 0) prefix_s = 0u;
     for (int level = 3; level >= 0; --level) {
-        for (int b = tid; b < 256; b += kThreads) hist[b] = 0u;
+        for (int idx = tid; idx < kWarps * 256; idx += kThreads) {
+            (&hist_w[0][0])[idx] = 0u;
+        }
         __syncthreads();
         const int shift = level * 8;
-        // Bytes above this level are fixed by the prefix; level 3 has none fixed (mask 0),
-        // since a <<32 shift would be undefined.
         const unsigned mask = (level == 3) ? 0u : (0xffffffffu << ((level + 1) * 8));
-        for (int t = lo + tid; t < hi; t += kThreads) {
-            const unsigned bits = __float_as_uint(plane[t]);
-            if ((bits & mask) == prefix_s) atomicAdd(&hist[(bits >> shift) & 255], 1u);
+        for (int base = lo; base < hi; base += kThreads) {
+            const int t = base + tid;
+            int bucket = -1;
+            if (t < hi) {
+                const unsigned bits = __float_as_uint(plane[t]);
+                if ((bits & mask) == prefix_s) bucket = (int)((bits >> shift) & 255);
+            }
+            const unsigned active = __ballot_sync(0xffffffffu, bucket >= 0);
+            if (bucket >= 0) {
+#if __CUDA_ARCH__ >= 700
+                const unsigned peers = __match_any_sync(active, bucket);
+                if (lane == (__ffs(peers) - 1)) {
+                    hist_w[warp][bucket] += (unsigned)__popc(peers);
+                }
+#else
+                (void)active;
+                atomicAdd(&hist_w[warp][bucket], 1u);
+#endif
+            }
+            __syncwarp(0xffffffffu);
+        }
+        __syncthreads();
+        for (int b = tid; b < 256; b += kThreads) {
+            unsigned sum = 0u;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) sum += hist_w[w][b];
+            hist[b] = sum;
         }
         __syncthreads();
         if (tid == 0) {
-            // Walk the buckets from the top: the first bucket whose cumulative count reaches
-            // `remaining` is the surviving byte.
             unsigned above = 0u;
             int bucket = 255;
             for (; bucket >= 0; --bucket) {
@@ -113,15 +123,36 @@ __global__ void sparse_topk_k(Args a) {
     }
     __syncthreads();
 
-    // Fill, ascending by cell index (the wrapper contract: picks ascending, then sinks, then
-    // the recent window). Pass 0 only counts the strictly-greater cells. Pass 1 writes each
-    // kept pick at its final ascending rank: a greater cell's rank is the greater cells below
-    // it plus the kept ties below it; a tie survives only while its tie-rank (equal cells at
-    // lower indices) stays below `need` — ties beyond `need` are dropped, which is exactly the
-    // value-desc-then-ascending-index order of the reference selection.
-    for (int pass = 0; pass < 2; ++pass) {
-        const unsigned threshold = threshold_bits;
+    // Pass 0: count strictly-greater cells in registers and reduce once across warps.
+    const unsigned threshold = threshold_bits;
+    {
+        unsigned local_g = 0u;
+        for (int t = lo + tid; t < hi; t += kThreads) {
+            if (__float_as_uint(plane[t]) > threshold) ++local_g;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            local_g += __shfl_down_sync(0xffffffffu, local_g, off);
+        }
+        if (lane == 0) warp_ge[warp] = local_g;
+        __syncthreads();
+        if (warp == 0) {
+            unsigned v = (lane < kWarps) ? warp_ge[lane] : 0u;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                v += __shfl_down_sync(0xffffffffu, v, off);
+            }
+            if (lane == 0) greater_count = (int)v;
+        }
+        __syncthreads();
+    }
+
+    // Pass 1: emit strictly-greater cells and lowest-index ties in ascending cell order via a
+    // packed (e << 16 | g) two-level warp scan (tile count <= 512 < 65536, so lower 16 bits never
+    // carry into upper 16 bits).
+    {
         unsigned carry_g = 0u, carry_e = 0u;
+        const unsigned need = (unsigned)(take - greater_count);
         for (int base = lo; base < hi; base += kThreads) {
             const int n = (hi - base) < kThreads ? (hi - base) : kThreads;
             unsigned g = 0u, e = 0u;
@@ -130,18 +161,33 @@ __global__ void sparse_topk_k(Args a) {
                 g = (bits > threshold) ? 1u : 0u;
                 e = (bits == threshold) ? 1u : 0u;
             }
-            scan[tid] = g;
-            scan_inclusive(scan, n);
-            const unsigned g_inc = (tid < n) ? scan[tid] : 0u;
-            if (tid == n - 1) tile_g = g_inc;
+            unsigned ge = (e << 16) | g;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const unsigned up = __shfl_up_sync(0xffffffffu, ge, off);
+                if (lane >= off) ge += up;
+            }
+            if (lane == 31) warp_ge[warp] = ge;
             __syncthreads();
-            scan[tid] = e;
-            scan_inclusive(scan, n);
-            const unsigned e_inc = (tid < n) ? scan[tid] : 0u;
-            if (tid == n - 1) tile_e = e_inc;
+            if (warp == 0) {
+                unsigned wv = (lane < kWarps) ? warp_ge[lane] : 0u;
+#pragma unroll
+                for (int off = 1; off < 16; off <<= 1) {
+                    const unsigned up = __shfl_up_sync(0xffffffffu, wv, off);
+                    if (lane >= off) wv += up;
+                }
+                if (lane < kWarps) warp_ge[lane] = wv;
+                if (lane == kWarps - 1) {
+                    tile_g = wv & 0xffffu;
+                    tile_e = wv >> 16;
+                }
+            }
             __syncthreads();
-            if (pass == 1 && tid < n) {
-                const unsigned need = (unsigned)(take - greater_count);
+            const unsigned w_prefix = (warp > 0) ? warp_ge[warp - 1] : 0u;
+            const unsigned ge_inc = ge + w_prefix;
+            if (tid < n) {
+                const unsigned g_inc = ge_inc & 0xffffu;
+                const unsigned e_inc = ge_inc >> 16;
                 const unsigned gb = carry_g + g_inc - g;
                 const unsigned eb = carry_e + e_inc - e;
                 unsigned rank = 0xffffffffu;
@@ -156,8 +202,6 @@ __global__ void sparse_topk_k(Args a) {
             carry_e += tile_e;
             __syncthreads();
         }
-        if (pass == 0 && tid == 0) greater_count = (int)carry_g;
-        __syncthreads();
     }
 
     // Sinks and the recent window after the selected cells, then the head's count.

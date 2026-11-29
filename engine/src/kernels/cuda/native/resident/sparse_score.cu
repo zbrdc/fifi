@@ -107,19 +107,54 @@ __global__ void sparse_score_k(Args a) {
             ls[lane] = 0.f;
         }
         const __half *plane = a.sketch + (size_t)kvh * a.cells * a.rank;
-        for (int t = lo + tid; t < hi; t += kThreads) {
-            const __half *z = plane + (size_t)t * a.rank;
-            for (int lane = 0; lane < group; ++lane) {
-                const float *lane_qz = qz + lane * a.rank;
-                float dot = 0.f;
-                for (int r = 0; r < a.rank; ++r)
-                    dot = __fmaf_rn(lane_qz[r], h2f(__half_as_ushort(z[r])), dot);
-                const float l = dot * a.scale;
-                if (l > lm[lane]) {
-                    ls[lane] = ls[lane] * expf(lm[lane] - l) + 1.f;
-                    lm[lane] = l;
+        if (a.rank <= 64) {
+            for (int t = lo + tid; t < hi; t += kThreads) {
+                const __half *z = plane + (size_t)t * a.rank;
+                float zr[64];
+                if ((a.rank & 7) == 0 && (((uintptr_t)z) & 15u) == 0u) {
+                    const uint4 *zv = reinterpret_cast<const uint4 *>(z);
+                    for (int v = 0; v < a.rank / 8; ++v) {
+                        const uint4 u = zv[v];
+                        zr[v * 8 + 0] = h2f((unsigned short)(u.x & 0xffffu));
+                        zr[v * 8 + 1] = h2f((unsigned short)(u.x >> 16));
+                        zr[v * 8 + 2] = h2f((unsigned short)(u.y & 0xffffu));
+                        zr[v * 8 + 3] = h2f((unsigned short)(u.y >> 16));
+                        zr[v * 8 + 4] = h2f((unsigned short)(u.z & 0xffffu));
+                        zr[v * 8 + 5] = h2f((unsigned short)(u.z >> 16));
+                        zr[v * 8 + 6] = h2f((unsigned short)(u.w & 0xffffu));
+                        zr[v * 8 + 7] = h2f((unsigned short)(u.w >> 16));
+                    }
                 } else {
-                    ls[lane] += expf(l - lm[lane]);
+                    for (int r = 0; r < a.rank; ++r) zr[r] = h2f(__half_as_ushort(z[r]));
+                }
+                for (int lane = 0; lane < group; ++lane) {
+                    const float *lane_qz = qz + lane * a.rank;
+                    float dot = 0.f;
+                    for (int r = 0; r < a.rank; ++r) dot = __fmaf_rn(lane_qz[r], zr[r], dot);
+                    const float l = dot * a.scale;
+                    if (l > lm[lane]) {
+                        ls[lane] = ls[lane] * expf(lm[lane] - l) + 1.f;
+                        lm[lane] = l;
+                    } else {
+                        ls[lane] += expf(l - lm[lane]);
+                    }
+                }
+            }
+        } else {
+            for (int t = lo + tid; t < hi; t += kThreads) {
+                const __half *z = plane + (size_t)t * a.rank;
+                for (int lane = 0; lane < group; ++lane) {
+                    const float *lane_qz = qz + lane * a.rank;
+                    float dot = 0.f;
+                    for (int r = 0; r < a.rank; ++r)
+                        dot = __fmaf_rn(lane_qz[r], h2f(__half_as_ushort(z[r])), dot);
+                    const float l = dot * a.scale;
+                    if (l > lm[lane]) {
+                        ls[lane] = ls[lane] * expf(lm[lane] - l) + 1.f;
+                        lm[lane] = l;
+                    } else {
+                        ls[lane] += expf(l - lm[lane]);
+                    }
                 }
             }
         }
@@ -144,17 +179,48 @@ __global__ void sparse_score_k(Args a) {
     {
         float *out = a.scores + (size_t)kvh * a.cells;
         const __half *plane = a.sketch + (size_t)kvh * a.cells * a.rank;
-        for (int t = lo + tid; t < hi; t += kThreads) {
-            const __half *z = plane + (size_t)t * a.rank;
-            float score = 0.f;
-            for (int lane = 0; lane < group; ++lane) {
-                const float *lane_qz = qz + lane * a.rank;
-                float dot = 0.f;
-                for (int r = 0; r < a.rank; ++r)
-                    dot = __fmaf_rn(lane_qz[r], h2f(__half_as_ushort(z[r])), dot);
-                score = __fmaf_rn(expf(dot * a.scale - m[lane]), inv_s[lane], score);
+        if (a.rank <= 64) {
+            for (int t = lo + tid; t < hi; t += kThreads) {
+                const __half *z = plane + (size_t)t * a.rank;
+                float zr[64];
+                if ((a.rank & 7) == 0 && (((uintptr_t)z) & 15u) == 0u) {
+                    const uint4 *zv = reinterpret_cast<const uint4 *>(z);
+                    for (int v = 0; v < a.rank / 8; ++v) {
+                        const uint4 u = zv[v];
+                        zr[v * 8 + 0] = h2f((unsigned short)(u.x & 0xffffu));
+                        zr[v * 8 + 1] = h2f((unsigned short)(u.x >> 16));
+                        zr[v * 8 + 2] = h2f((unsigned short)(u.y & 0xffffu));
+                        zr[v * 8 + 3] = h2f((unsigned short)(u.y >> 16));
+                        zr[v * 8 + 4] = h2f((unsigned short)(u.z & 0xffffu));
+                        zr[v * 8 + 5] = h2f((unsigned short)(u.z >> 16));
+                        zr[v * 8 + 6] = h2f((unsigned short)(u.w & 0xffffu));
+                        zr[v * 8 + 7] = h2f((unsigned short)(u.w >> 16));
+                    }
+                } else {
+                    for (int r = 0; r < a.rank; ++r) zr[r] = h2f(__half_as_ushort(z[r]));
+                }
+                float score = 0.f;
+                for (int lane = 0; lane < group; ++lane) {
+                    const float *lane_qz = qz + lane * a.rank;
+                    float dot = 0.f;
+                    for (int r = 0; r < a.rank; ++r) dot = __fmaf_rn(lane_qz[r], zr[r], dot);
+                    score = __fmaf_rn(expf(dot * a.scale - m[lane]), inv_s[lane], score);
+                }
+                out[t] = score;
             }
-            out[t] = score;
+        } else {
+            for (int t = lo + tid; t < hi; t += kThreads) {
+                const __half *z = plane + (size_t)t * a.rank;
+                float score = 0.f;
+                for (int lane = 0; lane < group; ++lane) {
+                    const float *lane_qz = qz + lane * a.rank;
+                    float dot = 0.f;
+                    for (int r = 0; r < a.rank; ++r)
+                        dot = __fmaf_rn(lane_qz[r], h2f(__half_as_ushort(z[r])), dot);
+                    score = __fmaf_rn(expf(dot * a.scale - m[lane]), inv_s[lane], score);
+                }
+                out[t] = score;
+            }
         }
     }
 }
