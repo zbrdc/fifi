@@ -351,14 +351,20 @@ pub(crate) fn forward_on<D: Device>(
     let expert_f32 = io.exact || D::EXPERT_READS_F32;
     let fused_swiglu = !gate_up
         && !io.exact
-        && expert_f32
         && matches!(join, ffn::Join::Swiglu)
+        && (expert_f32
+            || (!down_grouped && n * used <= 64 && inner >= 32 && inner.is_multiple_of(32)))
         && D::moe_fused_swiglu_serves(io, gate, up);
     if fused_swiglu {
         let act_row = used * inner * 4;
+        let x_stride = q8(hidden, 1);
         for t in 0..n {
             let slot_ids = D::buffer_range(&sc.ids, t * used * 4, used * 4)?;
-            let x_row = D::buffer_range(x_f32, t * hidden * 4, hidden * 4)?;
+            let x_row = if expert_f32 {
+                D::buffer_range(x_f32, t * hidden * 4, hidden * 4)?
+            } else {
+                D::buffer_range(x.q8, t * x_stride, x_stride)?
+            };
             let act_out = D::buffer_range(&sc.act, t * act_row, act_row)?;
             D::matvec_expert_swiglu(
                 io,
@@ -375,6 +381,15 @@ pub(crate) fn forward_on<D: Device>(
                     n_expert: d.experts,
                     n_used: used,
                 },
+            )?;
+        }
+        if !expert_f32 && !down_grouped {
+            D::quantize_rows(
+                io,
+                D::buffer_range(&sc.act, 0, n * act_row)?,
+                D::buffer_range(&sc.act_q8, 0, q8(inner, n * used))?,
+                inner,
+                n * used,
             )?;
         }
     } else {

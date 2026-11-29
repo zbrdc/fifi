@@ -465,6 +465,19 @@ pub(crate) trait Device: Copy + 'static {
         )))
     }
 
+    fn quantize_rows(
+        io: &StepIo<'_, Self>,
+        _x: Self::Range<'_>,
+        _y: Self::Range<'_>,
+        _k: usize,
+        _ncols: usize,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement row q8_1 quantization",
+            io.family
+        )))
+    }
+
     fn moe_grouped_serves(_io: &StepIo<'_, Self>, _name: &str) -> bool {
         false
     }
@@ -1740,6 +1753,63 @@ impl Device for Cuda {
                 },
             ),
         }
+    }
+
+    fn moe_fused_swiglu_serves(io: &StepIo<'_, Cuda>, gate: &str, up: &str) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED
+            .get_or_init(|| std::env::var("FIFI_CUDA_FUSED_MOE_SWIGLU").as_deref() != Ok("0"));
+        if !enabled {
+            return false;
+        }
+        let (Ok(g), Ok(u)) = (io.native(gate), io.native(up)) else {
+            return false;
+        };
+        g.quant() == u.quant()
+            && g.k() == u.k()
+            && g.n_rows() == u.n_rows()
+            && g.buffer().bytes() == u.buffer().bytes()
+            && crate::kernels::cuda::resident::matvec_expert::ExpertKernel::of(u.quant())
+                == crate::kernels::cuda::resident::matvec_expert::ExpertKernel::InHouse
+    }
+
+    fn matvec_expert_swiglu(
+        io: &StepIo<'_, Cuda>,
+        gate: &NativeWeight,
+        up: &NativeWeight,
+        x: DeviceRange<'_>,
+        ids: DeviceRange<'_>,
+        act: DeviceRange<'_>,
+        step: moe::ExpertStep,
+    ) -> Result<(), EngError> {
+        io.ctx.matvec_expert_chunks(
+            io.stream,
+            CudaExpertMatvecCall {
+                ty: up.quant(),
+                w_stack: StepIo::whole(up.buffer())?,
+                ids,
+                x_q8: x,
+                x_per_slot: step.x_per_slot,
+                y: act,
+                y_slot_stride: step.y_slot_stride,
+                k: step.k,
+                rows: step.rows,
+                n_expert: step.n_expert,
+                n_used: step.n_used,
+                glu_gate: Some(StepIo::whole(gate.buffer())?),
+            },
+        )
+    }
+
+    fn quantize_rows(
+        io: &StepIo<'_, Cuda>,
+        x: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        k: usize,
+        ncols: usize,
+    ) -> Result<(), EngError> {
+        io.ctx
+            .quantize_q8_1(io.stream, QuantizeCall { x, y, k, ncols })
     }
 
     fn moe_combine(
