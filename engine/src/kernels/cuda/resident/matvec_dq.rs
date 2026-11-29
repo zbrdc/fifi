@@ -73,8 +73,22 @@ pub(crate) fn decode_dq_role_enabled(role: &str) -> bool {
     if role.is_empty() {
         return false;
     }
+    let list = decode_dq_roles();
+    if list.is_empty() {
+        return false;
+    }
+    list.iter().any(|entry| {
+        entry == "all"
+            || entry == role
+            || (entry == "delta_inputs" && matches!(role, "attn_qkv" | "attn_gate"))
+            || (entry == "delta_logits" && matches!(role, "ssm_alpha" | "ssm_beta"))
+    })
+}
+
+/// The role list [`decode_dq_role_enabled`] reads, resolved once: empty when the switch is off.
+pub(crate) fn decode_dq_roles() -> &'static [String] {
     static ROLES: OnceLock<Vec<String>> = OnceLock::new();
-    let list = ROLES.get_or_init(|| match std::env::var("FIFI_CUDA_DECODE_DQ_ROLES") {
+    ROLES.get_or_init(|| match std::env::var("FIFI_CUDA_DECODE_DQ_ROLES") {
         Ok(raw) => {
             let trimmed = raw.trim().to_ascii_lowercase();
             if trimmed.is_empty() || matches!(trimmed.as_str(), "0" | "off" | "none") {
@@ -96,15 +110,6 @@ pub(crate) fn decode_dq_role_enabled(role: &str) -> bool {
             "ssm_alpha".to_owned(),
             "ssm_beta".to_owned(),
         ],
-    });
-    if list.is_empty() {
-        return false;
-    }
-    list.iter().any(|entry| {
-        entry == "all"
-            || entry == role
-            || (entry == "delta_inputs" && matches!(role, "attn_qkv" | "attn_gate"))
-            || (entry == "delta_logits" && matches!(role, "ssm_alpha" | "ssm_beta"))
     })
 }
 

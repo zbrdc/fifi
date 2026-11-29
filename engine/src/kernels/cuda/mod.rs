@@ -144,6 +144,19 @@ static BLOCKING_SYNC_CONFIGURED_DEVICES: AtomicU64 = AtomicU64::new(0);
 
 /// Parses [`BLOCKING_SYNC_VAR`]: unset or `"0"` keeps default CUDA scheduling; `"1"` opts into
 /// blocking host synchronization; any other value is rejected with `BadRequest`.
+/// The process-wide kernel switches that change the numbers a decode row or a prefill chunk
+/// computes, in words: the exact transcendental kernels, the rounded `q8_1` sums and the decode
+/// projections that skip `q8_1`. A state kept outside the process is named by them, so a process
+/// that computes otherwise never reads one.
+pub(crate) fn numeric_switches() -> String {
+    format!(
+        "exact transcendentals {}; rounded q8_1 sums {}; decode dq roles [{}]",
+        native::resident::exact_transcendentals(),
+        native::resident::rounded_q8_1(),
+        resident::matvec_dq::decode_dq_roles().join(","),
+    )
+}
+
 pub(crate) fn parse_blocking_sync_env(raw: Option<&str>) -> Result<bool, EngError> {
     match raw {
         None | Some("0") => Ok(false),

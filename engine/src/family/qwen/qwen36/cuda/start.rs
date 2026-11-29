@@ -954,6 +954,31 @@ fn shared_step_pools(settings: &Q36Settings, device_first: bool) -> bool {
     )
 }
 
+/// Why a shared start whose disk persistence is `disk` would keep no disk tier, if it would not:
+/// only the pooled card step (`pools`) has one, and dormant KV recall (`dormant`) keeps part of the
+/// cache where a prefix snapshot does not reach.
+fn shared_step_disk_refusal(
+    disk: &DiskPersistence,
+    pools: bool,
+    dormant: bool,
+) -> Option<&'static str> {
+    if !matches!(disk, DiskPersistence::On(_)) {
+        None
+    } else if !pools {
+        Some("on-disk prefix cache with a single session")
+    } else if dormant {
+        Some("on-disk prefix cache with dormant KV recall")
+    } else {
+        None
+    }
+}
+
+/// Whether the environment arms dormant KV recall, as the card step reads it at open.
+fn dormant_recall_requested() -> bool {
+    crate::family::step::dormant_exec::DormantExecConfig::from_env()
+        .is_ok_and(|config| config.is_some())
+}
+
 /// Lists every requested setting not supported by [`start_shared_step`].
 /// An empty list means the configuration is fully handled by the shared `LoopStep` executor.
 pub(crate) fn shared_step_unsupported_reasons(
@@ -972,9 +997,12 @@ pub(crate) fn shared_step_unsupported_reasons(
     if settings.kv_offload_host_bytes.is_some() {
         reasons.push("host KV offload");
     }
-    // Only the pooled card step has a disk tier behind its prefix store.
-    if matches!(disk, DiskPersistence::On(_)) && !shared_step_pools(settings, device_first) {
-        reasons.push("on-disk prefix cache with a single session");
+    if let Some(reason) = shared_step_disk_refusal(
+        disk,
+        shared_step_pools(settings, device_first),
+        dormant_recall_requested(),
+    ) {
+        reasons.push(reason);
     }
     if settings.speculation.enabled() {
         reasons.push("config-level speculation");
@@ -3593,6 +3621,22 @@ mod disk_routing_tests {
             "{routed:?}"
         );
         assert!(routed.line(&got).contains("kv disk persistence off"));
+    }
+
+    #[test]
+    fn a_disk_on_start_that_would_keep_no_disk_tier_is_refused_by_name() {
+        let on = DiskPersistence::On("config");
+        assert_eq!(
+            shared_step_disk_refusal(&on, false, false),
+            Some("on-disk prefix cache with a single session")
+        );
+        assert_eq!(
+            shared_step_disk_refusal(&on, true, true),
+            Some("on-disk prefix cache with dormant KV recall")
+        );
+        assert_eq!(shared_step_disk_refusal(&on, true, false), None);
+        let off = DiskPersistence::Off("FIFI_KV_CACHE is off".into());
+        assert_eq!(shared_step_disk_refusal(&off, false, true), None);
     }
 
     #[test]

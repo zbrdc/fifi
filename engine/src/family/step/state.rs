@@ -793,7 +793,7 @@ impl StateSnapshot {
 #[cfg(feature = "native-cuda")]
 fn take_front<'a>(rest: &mut &'a mut [u8], len: usize) -> Result<&'a mut [u8], EngError> {
     if len > rest.len() {
-        return Err(EngError::MemoryPlan(
+        return Err(EngError::BadRequest(
             "step state snapshot: a part runs past the buffer".into(),
         ));
     }

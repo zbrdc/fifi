@@ -406,15 +406,17 @@ impl CardHost {
     }
 }
 
-/// What names the numbers a card load computes: the step's own choices, the rotary plan, and the
-/// prefill GEMM routes the kernels take in this process. Two loads that differ in any of them
-/// never read each other's entries.
+/// What names the numbers a card load computes: the step's own choices, the rotary plan, whether
+/// decode rows run in batched windows, the prefill GEMM routes and the kernel switches of this
+/// process. Two loads that differ in any of them never read each other's entries.
 fn numeric_path(step: &LoopStep<'_>, rope: &RopePlan) -> String {
     format!(
-        "card step: {}; rope {rope:?}; prefill float gemm tf32 {}; prefill codebook gemm_q {}",
+        "card step: {}; rope {rope:?}; batched window {}; prefill float gemm tf32 {}; prefill codebook gemm_q {}; {}",
         step.numeric_path(),
+        step.can_batch_window(),
         crate::kernels::cuda::resident::dense_gemv::fp_tc_enabled(),
         crate::kernels::cuda::prefill::gemm_q::codebook_prefill_enabled(),
+        crate::kernels::cuda::numeric_switches(),
     )
 }
 
@@ -436,7 +438,9 @@ impl DiskOwner for CardHost {
         &mut self,
         _restore: Option<()>,
     ) -> Option<DiskParts<'_, StateFamily<'_, LoopPrefixPath>>> {
-        let longest = self.stepper.device().step.cache_rows();
+        // The most positions any session can reach, not the cells of the part in the step now:
+        // a write or a stop runs while another session's (shorter) part is resident.
+        let longest = self.stepper.device().step.ceiling_cells();
         let disk = self.disk.as_mut()?;
         Some(DiskParts {
             disk,

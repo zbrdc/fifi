@@ -38,8 +38,9 @@ const CONTRACT: FamilyContract = FamilyContract {
     render_mode: "chat",
 };
 
-/// The card step as the host-store adapter sees it: the shape of its snapshots and the longest
-/// entry a session holds. `P` is the path its prefix store keeps entries under.
+/// The card step as the host-store adapter sees it: the shape of its snapshots and the most
+/// positions a session of the load can reach (not what the part in the step holds now). `P` is
+/// the path its prefix store keeps entries under.
 pub(crate) struct StateFamily<'a, P> {
     shape: &'a SnapshotShape,
     longest: usize,
@@ -197,6 +198,11 @@ mod tests {
         )
     }
 
+    /// [`shape`] with other delta-rule buffers or cache form.
+    fn shape_with(ring: Option<usize>, record: Option<usize>, q8_kv: bool) -> SnapshotShape {
+        SnapshotShape::for_test(ring, record, vec![true, true, false], 2, 64, q8_kv)
+    }
+
     fn snapshot(shape: &SnapshotShape, fed: usize, seed: u8) -> StateSnapshot {
         let data = (0..shape.bytes(fed).unwrap())
             .map(|at| (at as u8).wrapping_mul(31).wrapping_add(seed))
@@ -342,6 +348,40 @@ mod tests {
         let family = StateFamily::<u8>::new(&shape, 1_200);
         assert!(family.layout(1_201).is_err(), "longer than a session holds");
         assert!(family.layout(1_200).is_ok());
+    }
+
+    #[test]
+    fn a_snapshot_of_another_shape_is_never_offered_or_landed() {
+        let shape = shape(true);
+        let family = StateFamily::<u8>::new(&shape, 1 << 20);
+        let ours = snapshot(&shape, 1_100, 1);
+        let view = family.view(&ours).expect("this load's snapshot is offered");
+        assert_eq!((view.positions, view.bytes), (1_100, ours.payload_bytes()));
+        // The same planes with another cache form, or without the record.
+        for other in [
+            shape_with(Some(4_096), Some(8_192), false),
+            shape_with(Some(4_096), None, true),
+        ] {
+            assert!(family.view(&snapshot(&other, 1_100, 1)).is_none());
+        }
+        // A landing of the wrong length never becomes a snapshot.
+        let mut family = family;
+        let short = vec![0u8; shape.bytes(1_100).unwrap() - 1];
+        assert!(family.finish_landing(short, 1_100).is_err());
+        let whole = vec![0u8; shape.bytes(1_100).unwrap()];
+        let landed = family.finish_landing(whole, 1_100).unwrap();
+        assert_eq!((landed.fed(), landed.shape()), (1_100, &shape));
+    }
+
+    #[test]
+    fn an_entry_of_no_positions_holds_only_the_fixed_state() {
+        let shape = shape(true);
+        let layout = entry_layout(&shape, 0).unwrap();
+        assert_eq!(layout.object_bytes(), vec![4_096, 8_192]);
+        assert_eq!(shape.bytes(0).unwrap(), 4_096 + 8_192);
+        let attention_only = SnapshotShape::for_test(None, None, vec![true, false], 2, 64, true);
+        assert!(entry_layout(&attention_only, 0).unwrap().objects.is_empty());
+        assert_eq!(attention_only.bytes(0).unwrap(), 0);
     }
 
     #[test]
