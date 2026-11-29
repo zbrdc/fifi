@@ -2,7 +2,8 @@
 //! (`native/prefill/gemm_q.cu`): [`CudaContext::gemm_q_quantize`] and
 //! [`CudaContext::gemm_q_dense`].
 //!
-//! All five supported weight formats (`Q5_0`, `Q8_0`, `Q4_K`, `Q6_K`, `NVFP4`) read native GGUF
+//! All supported weight formats (`Q5_0`, `Q8_0`, `Q4_K`, `Q6_K`, `NVFP4`, and the `K=256`
+//! codebook types `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ4_XS`) read native GGUF
 //! block layouts directly without repacking and share ONE universal packed Q8_1 activation buffer
 //! produced by [`CudaContext::gemm_q_quantize`]. Both launches allocate no device memory, hold no
 //! mutable global device state, and are safe under CUDA Graph capture.
@@ -52,7 +53,7 @@ const GRID_LIMIT: usize = 1 << 30;
 /// Minimum compute capability required by the Ampere INT8 Tensor Core kernels.
 const MIN_AMPERE_CC: (u32, u32) = (8, 0);
 
-/// Weight formats served by [`CudaContext::gemm_q_dense`].
+/// Weight formats served by [`CudaContext::gemm_q_dense`] and [`CudaContext::gemm_q_mmid`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GemmQType {
     Q50,
@@ -60,12 +61,34 @@ pub(crate) enum GemmQType {
     Q4K,
     Q6K,
     Nvfp4,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq3S,
+    Iq2S,
+    Iq4Xs,
 }
 
 impl GemmQType {
-    pub(crate) const ALL: [Self; 5] = [Self::Q50, Self::Q80, Self::Q4K, Self::Q6K, Self::Nvfp4];
+    pub(crate) const ALL: [Self; 11] = [
+        Self::Q50,
+        Self::Q80,
+        Self::Q4K,
+        Self::Q6K,
+        Self::Nvfp4,
+        Self::Iq2Xxs,
+        Self::Iq2Xs,
+        Self::Iq3Xxs,
+        Self::Iq3S,
+        Self::Iq2S,
+        Self::Iq4Xs,
+    ];
 
-    /// Maps a [`QuantType`] onto its dense `gemm_q` variant when supported.
+    /// Maps a default-enabled [`QuantType`] onto its `gemm_q` variant.
+    ///
+    /// Codebook types are opt-in via [`Self::of_prefill`] (`FIFI_CUDA_GEMM_Q_CODEBOOK=1`) until
+    /// qualified, keeping callers that assume 16-column matvec fallback (such as `dflash2`) on
+    /// their existing default path.
     pub(crate) fn of(ty: QuantType) -> Option<Self> {
         match ty {
             QuantType::Q50 => Some(Self::Q50),
@@ -76,6 +99,29 @@ impl GemmQType {
         }
     }
 
+    /// Maps a `K=256` zero-add/zero-min codebook [`QuantType`] onto its `gemm_q` variant.
+    pub(crate) fn of_codebook(ty: QuantType) -> Option<Self> {
+        match ty {
+            QuantType::Iq2Xxs => Some(Self::Iq2Xxs),
+            QuantType::Iq2Xs => Some(Self::Iq2Xs),
+            QuantType::Iq3Xxs => Some(Self::Iq3Xxs),
+            QuantType::Iq3S => Some(Self::Iq3S),
+            QuantType::Iq2S => Some(Self::Iq2S),
+            QuantType::Iq4Xs => Some(Self::Iq4Xs),
+            _ => None,
+        }
+    }
+
+    /// Maps a [`QuantType`] onto its `gemm_q` prefill variant, including codebook formats when
+    /// `FIFI_CUDA_GEMM_Q_CODEBOOK=1` is explicitly enabled (default off until qualified).
+    pub(crate) fn of_prefill(ty: QuantType) -> Option<Self> {
+        Self::of(ty).or_else(|| {
+            let enabled = std::env::var_os("FIFI_CUDA_GEMM_Q_CODEBOOK")
+                .is_some_and(|v| v.to_str() == Some("1"));
+            enabled.then(|| Self::of_codebook(ty)).flatten()
+        })
+    }
+
     /// GGUF / `ggml_type` discriminant.
     pub(crate) fn ggml(self) -> c_int {
         match self {
@@ -84,6 +130,12 @@ impl GemmQType {
             Self::Q4K => 12,
             Self::Q6K => 14,
             Self::Nvfp4 => 40,
+            Self::Iq2Xxs => 16,
+            Self::Iq2Xs => 17,
+            Self::Iq3Xxs => 18,
+            Self::Iq3S => 21,
+            Self::Iq2S => 22,
+            Self::Iq4Xs => 23,
         }
     }
 
@@ -91,7 +143,14 @@ impl GemmQType {
     pub(crate) fn block_values(self) -> usize {
         match self {
             Self::Q50 | Self::Q80 => 32,
-            Self::Q4K | Self::Q6K => 256,
+            Self::Q4K
+            | Self::Q6K
+            | Self::Iq2Xxs
+            | Self::Iq2Xs
+            | Self::Iq3Xxs
+            | Self::Iq3S
+            | Self::Iq2S
+            | Self::Iq4Xs => 256,
             Self::Nvfp4 => 64,
         }
     }
@@ -104,6 +163,12 @@ impl GemmQType {
             Self::Q4K => 144,
             Self::Q6K => 210,
             Self::Nvfp4 => 36,
+            Self::Iq2Xxs => 66,
+            Self::Iq2Xs => 74,
+            Self::Iq3Xxs => 98,
+            Self::Iq3S => 110,
+            Self::Iq2S => 82,
+            Self::Iq4Xs => 136,
         }
     }
 
@@ -531,6 +596,7 @@ impl CudaContext {
     ) -> Result<(), EngError> {
         let (quant, k) = (call.weight.quant(), call.weight.k());
         let ty = GemmQType::of(quant)
+            .or_else(|| GemmQType::of_codebook(quant))
             .ok_or_else(|| rule("type", &format!("{quant:?} has no gemm_q case")))?;
         let (w_off, n) = match call.w_seg {
             Some((off, rows)) => {

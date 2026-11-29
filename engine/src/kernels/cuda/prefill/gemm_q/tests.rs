@@ -45,6 +45,34 @@ fn gemm_q_type_of_maps_supported_quant_types() {
     assert_eq!(GemmQType::of(QuantType::Q80), Some(GemmQType::Q80));
     assert_eq!(GemmQType::of(QuantType::Q4K), Some(GemmQType::Q4K));
     assert_eq!(GemmQType::of(QuantType::Q6K), Some(GemmQType::Q6K));
+    assert_eq!(GemmQType::of(QuantType::Iq2Xxs), None);
+    assert_eq!(GemmQType::of(QuantType::Iq3S), None);
+    assert_eq!(GemmQType::of(QuantType::Iq4Xs), None);
+    assert_eq!(
+        GemmQType::of_codebook(QuantType::Iq2Xxs),
+        Some(GemmQType::Iq2Xxs)
+    );
+    assert_eq!(
+        GemmQType::of_codebook(QuantType::Iq2Xs),
+        Some(GemmQType::Iq2Xs)
+    );
+    assert_eq!(
+        GemmQType::of_codebook(QuantType::Iq3Xxs),
+        Some(GemmQType::Iq3Xxs)
+    );
+    assert_eq!(
+        GemmQType::of_codebook(QuantType::Iq3S),
+        Some(GemmQType::Iq3S)
+    );
+    assert_eq!(
+        GemmQType::of_codebook(QuantType::Iq2S),
+        Some(GemmQType::Iq2S)
+    );
+    assert_eq!(
+        GemmQType::of_codebook(QuantType::Iq4Xs),
+        Some(GemmQType::Iq4Xs)
+    );
+    assert_eq!(GemmQType::of_codebook(QuantType::Q4K), None);
     assert_eq!(GemmQType::of(QuantType::Q5K), None);
     assert_eq!(GemmQType::of(QuantType::Q40), None);
     assert_eq!(GemmQType::of(QuantType::Iq1M), None);
@@ -112,6 +140,12 @@ fn gemm_q_dense_rules_and_needs_pin_every_guard() {
         (GemmQType::Q4K, 12),
         (GemmQType::Q6K, 14),
         (GemmQType::Nvfp4, 40),
+        (GemmQType::Iq2Xxs, 16),
+        (GemmQType::Iq2Xs, 17),
+        (GemmQType::Iq3Xxs, 18),
+        (GemmQType::Iq3S, 21),
+        (GemmQType::Iq2S, 22),
+        (GemmQType::Iq4Xs, 23),
     ] {
         let ints = check_dense_rules(ty, 4096, 131, 67, 200, 13, ty == GemmQType::Nvfp4)
             .expect("valid dense");
@@ -173,12 +207,10 @@ fn gemm_q_dense_rules_and_needs_pin_every_guard() {
         ))
         .contains("gemm_q: dst reach")
     );
-    for ty in [
-        GemmQType::Q50,
-        GemmQType::Q80,
-        GemmQType::Q4K,
-        GemmQType::Q6K,
-    ] {
+    for ty in GemmQType::ALL
+        .into_iter()
+        .filter(|&ty| ty != GemmQType::Nvfp4)
+    {
         assert!(
             d_refusal(check_dense_rules(ty, 256, 64, 16, 64, 0, true)).contains("gemm_q: y_scale")
         );
@@ -204,7 +236,29 @@ fn gguf_of(ty: GemmQType) -> GgufType {
         GemmQType::Q4K => GgufType::Q4K,
         GemmQType::Q6K => GgufType::Q6K,
         GemmQType::Nvfp4 => GgufType::Nvfp4,
+        GemmQType::Iq2Xxs => GgufType::Iq2Xxs,
+        GemmQType::Iq2Xs => GgufType::Iq2Xs,
+        GemmQType::Iq3Xxs => GgufType::Iq3Xxs,
+        GemmQType::Iq3S => GgufType::Iq3S,
+        GemmQType::Iq2S => GgufType::Iq2S,
+        GemmQType::Iq4Xs => GgufType::Iq4Xs,
     }
+}
+
+fn make_codebook_weights(ty: GemmQType, n: usize, k: usize, seed: u64) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let blocks = n * (k / ty.block_values());
+    let bbytes = ty.block_bytes();
+    let mut out = Vec::with_capacity(blocks * bbytes);
+    for _ in 0..blocks {
+        // Positive normal FP16 super-block scale in ~[0.0156, 0.125] (0x2400..=0x3000).
+        let d_bits: u16 = 0x2400 + (rng.below(0x0c01) as u16);
+        out.extend_from_slice(&d_bits.to_le_bytes());
+        for _ in 2..bbytes {
+            out.push((rng.next_u64() & 0xff) as u8);
+        }
+    }
+    out
 }
 
 fn make_q50_weights(n: usize, k: usize, seed: u64) -> Vec<u8> {
@@ -242,6 +296,12 @@ fn make_weights(ty: GemmQType, n: usize, k: usize, seed: u64) -> Vec<u8> {
     match ty {
         GemmQType::Q50 => make_q50_weights(n, k, seed),
         GemmQType::Nvfp4 => make_nvfp4_weights(n, k, seed),
+        GemmQType::Iq2Xxs
+        | GemmQType::Iq2Xs
+        | GemmQType::Iq3Xxs
+        | GemmQType::Iq3S
+        | GemmQType::Iq2S
+        | GemmQType::Iq4Xs => make_codebook_weights(ty, n, k, seed),
         other => testkit::weight_source(gguf_of(other), n, k),
     }
 }

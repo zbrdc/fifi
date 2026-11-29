@@ -851,7 +851,7 @@ fn gemm_q_weight(
     base: DeviceRange<'_>,
 ) -> Option<GroupedWeight<'_>> {
     let ty = match dtype {
-        DenseDtype::PackedGguf(kind) => GemmQType::of(QuantType::from_gguf(kind)?)?,
+        DenseDtype::PackedGguf(kind) => GemmQType::of_prefill(QuantType::from_gguf(kind)?)?,
         DenseDtype::GgufNvfp4 => GemmQType::Nvfp4,
         _ => return None,
     };

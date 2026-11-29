@@ -13,9 +13,11 @@ use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
+use crate::kernels::cuda::native::resident::matvec_gguf;
 use crate::kernels::cuda::prefill::gemm_q::{
     GemmQType, gemm_q_act_bytes, gemm_q_grouped_act_bytes,
 };
+use crate::kernels::cuda::resident::matvec_q::QuantType;
 
 /// Mirror of `inference_cuda_gemm_q_quantize_args` (`gemm_q.h`), field for field.
 #[repr(C)]
@@ -37,6 +39,8 @@ struct GemmQDenseArgsRaw {
     fixup: *mut c_void,
     y_scale: *const f32,
     fixup_bytes: usize,
+    table: *const c_void,
+    table_bytes: usize,
     ty: c_int,
     k: c_int,
     n: c_int,
@@ -56,19 +60,21 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    size_of::<GemmQDenseArgsRaw>() == 72
+    size_of::<GemmQDenseArgsRaw>() == 88
         && offset_of!(GemmQDenseArgsRaw, w) == 0
         && offset_of!(GemmQDenseArgsRaw, y) == 8
         && offset_of!(GemmQDenseArgsRaw, dst) == 16
         && offset_of!(GemmQDenseArgsRaw, fixup) == 24
         && offset_of!(GemmQDenseArgsRaw, y_scale) == 32
         && offset_of!(GemmQDenseArgsRaw, fixup_bytes) == 40
-        && offset_of!(GemmQDenseArgsRaw, ty) == 48
-        && offset_of!(GemmQDenseArgsRaw, k) == 52
-        && offset_of!(GemmQDenseArgsRaw, n) == 56
-        && offset_of!(GemmQDenseArgsRaw, m) == 60
-        && offset_of!(GemmQDenseArgsRaw, ld) == 64
-        && offset_of!(GemmQDenseArgsRaw, col_off) == 68
+        && offset_of!(GemmQDenseArgsRaw, table) == 48
+        && offset_of!(GemmQDenseArgsRaw, table_bytes) == 56
+        && offset_of!(GemmQDenseArgsRaw, ty) == 64
+        && offset_of!(GemmQDenseArgsRaw, k) == 68
+        && offset_of!(GemmQDenseArgsRaw, n) == 72
+        && offset_of!(GemmQDenseArgsRaw, m) == 76
+        && offset_of!(GemmQDenseArgsRaw, ld) == 80
+        && offset_of!(GemmQDenseArgsRaw, col_off) == 84
 );
 
 /// Mirror of `inference_cuda_gemm_q_build_ids_args` (`gemm_q.h`), field for field.
@@ -110,6 +116,8 @@ struct GemmQMmidArgsRaw {
     dst: *mut c_void,
     y_scale: *const f32,
     expert_stride: usize,
+    table: *const c_void,
+    table_bytes: usize,
     ty: c_int,
     k: c_int,
     n: c_int,
@@ -148,7 +156,7 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    size_of::<GemmQMmidArgsRaw>() == 88
+    size_of::<GemmQMmidArgsRaw>() == 104
         && offset_of!(GemmQMmidArgsRaw, w) == 0
         && offset_of!(GemmQMmidArgsRaw, y) == 8
         && offset_of!(GemmQMmidArgsRaw, ids_dst) == 16
@@ -156,14 +164,16 @@ const _: () = assert!(
         && offset_of!(GemmQMmidArgsRaw, dst) == 32
         && offset_of!(GemmQMmidArgsRaw, y_scale) == 40
         && offset_of!(GemmQMmidArgsRaw, expert_stride) == 48
-        && offset_of!(GemmQMmidArgsRaw, ty) == 56
-        && offset_of!(GemmQMmidArgsRaw, k) == 60
-        && offset_of!(GemmQMmidArgsRaw, n) == 64
-        && offset_of!(GemmQMmidArgsRaw, n_experts) == 68
-        && offset_of!(GemmQMmidArgsRaw, total_cols) == 72
-        && offset_of!(GemmQMmidArgsRaw, m) == 76
-        && offset_of!(GemmQMmidArgsRaw, ld) == 80
-        && offset_of!(GemmQMmidArgsRaw, col_off) == 84
+        && offset_of!(GemmQMmidArgsRaw, table) == 56
+        && offset_of!(GemmQMmidArgsRaw, table_bytes) == 64
+        && offset_of!(GemmQMmidArgsRaw, ty) == 72
+        && offset_of!(GemmQMmidArgsRaw, k) == 76
+        && offset_of!(GemmQMmidArgsRaw, n) == 80
+        && offset_of!(GemmQMmidArgsRaw, n_experts) == 84
+        && offset_of!(GemmQMmidArgsRaw, total_cols) == 88
+        && offset_of!(GemmQMmidArgsRaw, m) == 92
+        && offset_of!(GemmQMmidArgsRaw, ld) == 96
+        && offset_of!(GemmQMmidArgsRaw, col_off) == 100
 );
 
 unsafe extern "C" {
@@ -360,11 +370,29 @@ pub(in crate::kernels::cuda) fn gemm_q_quantize_launch(
     checked(status, stage)
 }
 
+fn table_for(ty: GemmQType) -> (*const c_void, usize) {
+    let slice: &'static [u8] = match ty {
+        GemmQType::Iq2Xxs => matvec_gguf::table_of(QuantType::Iq2Xxs),
+        GemmQType::Iq2Xs => matvec_gguf::table_of(QuantType::Iq2Xs),
+        GemmQType::Iq3Xxs => matvec_gguf::table_of(QuantType::Iq3Xxs),
+        GemmQType::Iq3S => matvec_gguf::table_of(QuantType::Iq3S),
+        GemmQType::Iq2S => matvec_gguf::table_of(QuantType::Iq2S),
+        GemmQType::Iq4Xs => matvec_gguf::table_of(QuantType::Iq4Xs),
+        GemmQType::Q50 | GemmQType::Q80 | GemmQType::Q4K | GemmQType::Q6K | GemmQType::Nvfp4 => &[],
+    };
+    if slice.is_empty() {
+        (std::ptr::null(), 0)
+    } else {
+        (slice.as_ptr().cast::<c_void>(), slice.len())
+    }
+}
+
 pub(in crate::kernels::cuda) fn gemm_q_dense_launch(
     stream: &RawStream,
     io: GemmQDenseRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     check_dense(&io)?;
+    let (table, table_bytes) = table_for(type_of(io.ints.ty)?);
     let args = GemmQDenseArgsRaw {
         w: io.w.address().cast_const(),
         y: io.y.address().cast_const(),
@@ -374,6 +402,8 @@ pub(in crate::kernels::cuda) fn gemm_q_dense_launch(
             ys.address().cast::<f32>().cast_const()
         }),
         fixup_bytes: io.fixup.bytes(),
+        table,
+        table_bytes,
         ty: io.ints.ty,
         k: io.ints.k,
         n: io.ints.n,
@@ -663,6 +693,7 @@ pub(in crate::kernels::cuda) fn gemm_q_mmid_launch(
     io: GemmQMmidRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     check_mmid(&io)?;
+    let (table, table_bytes) = table_for(type_of(io.ints.ty)?);
     let args = GemmQMmidArgsRaw {
         w: io.w.address().cast_const(),
         y: io.y.address().cast_const(),
@@ -673,6 +704,8 @@ pub(in crate::kernels::cuda) fn gemm_q_mmid_launch(
             ys.address().cast::<f32>().cast_const()
         }),
         expert_stride: io.ints.expert_stride,
+        table,
+        table_bytes,
         ty: io.ints.ty,
         k: io.ints.k,
         n: io.ints.n,

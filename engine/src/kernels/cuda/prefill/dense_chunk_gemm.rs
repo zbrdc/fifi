@@ -140,7 +140,7 @@ fn gemm_dq_fits(
 }
 
 fn gemm_q_fits(call: &PlaneProjection<'_>, m: usize) -> bool {
-    let Some(gemm_ty) = GemmQType::of(call.weight.quant()) else {
+    let Some(gemm_ty) = GemmQType::of_prefill(call.weight.quant()) else {
         return false;
     };
     call.weight.offset().is_multiple_of(16)
@@ -201,7 +201,7 @@ impl PlaneGemm {
         if !aligned_x {
             return None;
         }
-        let fits_gemm_q = GemmQType::of(quant).is_some_and(|gemm_ty| {
+        let fits_gemm_q = GemmQType::of_prefill(quant).is_some_and(|gemm_ty| {
             codes.offset().is_multiple_of(16)
                 && check_dense_rules(gemm_ty, cols, rows, m, ld_y, 0, false).is_ok()
                 && gemm_q_dense_needs(gemm_ty, cols, rows, m, ld_y, 0)

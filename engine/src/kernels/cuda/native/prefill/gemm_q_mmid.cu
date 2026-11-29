@@ -11,6 +11,7 @@
 #include "device.h"
 #include "prefill/gemm_q.h"
 #include "prefill/gemm_q4k.cuh"
+#include "prefill/gemm_q_codebook.cuh"
 #include "prefill/gemm_q_types.cuh"
 
 namespace {
@@ -25,16 +26,23 @@ constexpr long long kGridLimit = 1LL << 30;
 struct WeightSpec {
     int block_values;
     int block_bytes;
+    size_t table_bytes;
 };
 
 WeightSpec weight_spec(int type) {
     switch (type) {
-    case INFERENCE_CUDA_TYPE_Q5_0:  return {32, 22};
-    case INFERENCE_CUDA_TYPE_Q8_0:  return {32, 34};
-    case INFERENCE_CUDA_TYPE_Q4_K:  return {256, 144};
-    case INFERENCE_CUDA_TYPE_Q6_K:  return {256, 210};
-    case INFERENCE_CUDA_TYPE_NVFP4: return {64, 36};
-    default:                        return {0, 0};
+    case INFERENCE_CUDA_TYPE_Q5_0:  return {32, 22, 0u};
+    case INFERENCE_CUDA_TYPE_Q8_0:  return {32, 34, 0u};
+    case INFERENCE_CUDA_TYPE_Q4_K:  return {256, 144, 0u};
+    case INFERENCE_CUDA_TYPE_Q6_K:  return {256, 210, 0u};
+    case INFERENCE_CUDA_TYPE_NVFP4: return {64, 36, 0u};
+    case gguf::kIq2Xxs:             return {256, gguf::Iq2Xxs::kBlockBytes, 4u * gguf::Iq2Xxs::kHostTabWords};
+    case gguf::kIq2Xs:              return {256, gguf::Iq2Xs::kBlockBytes, 4u * gguf::Iq2Xs::kHostTabWords};
+    case gguf::kIq3Xxs:             return {256, gguf::Iq3Xxs::kBlockBytes, 4u * gguf::Iq3Xxs::kHostTabWords};
+    case gguf::kIq3S:               return {256, gguf::Iq3S::kBlockBytes, 4u * gguf::Iq3S::kHostTabWords};
+    case gguf::kIq2S:               return {256, gguf::Iq2S::kBlockBytes, 4u * gguf::Iq2S::kHostTabWords};
+    case gguf::kIq4Xs:              return {256, gguf::Iq4Xs::kBlockBytes, 4u * gguf::Iq4Xs::kHostTabWords};
+    default:                        return {0, 0, 0u};
     }
 }
 
@@ -298,6 +306,10 @@ bool valid_mmid(const inference_cuda_gemm_q_mmid_args *a, WeightSpec spec) {
     if (a->y_scale != nullptr && a->type != INFERENCE_CUDA_TYPE_NVFP4) {
         return false;
     }
+    if (a->table_bytes != spec.table_bytes || (a->table_bytes != 0u && a->table == nullptr) ||
+        (a->table_bytes == 0u && a->table != nullptr)) {
+        return false;
+    }
     if (!aligned_to(a->w, 16u) || !aligned_to(a->y, 16u) ||
         !aligned_to(a->ids_dst, 4u) || !aligned_to(a->expert_bounds, 4u) ||
         !aligned_to(a->dst, 4u)) {
@@ -419,7 +431,7 @@ extern "C" int inference_cuda_gemm_q_mmid(const inference_cuda_gemm_q_mmid_args 
                                           void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        const WeightSpec spec = (args != nullptr) ? weight_spec(args->type) : WeightSpec{0, 0};
+        const WeightSpec spec = (args != nullptr) ? weight_spec(args->type) : WeightSpec{0, 0, 0u};
         if (!valid_mmid(args, spec)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
@@ -468,6 +480,42 @@ extern "C" int inference_cuda_gemm_q_mmid(const inference_cuda_gemm_q_mmid_args 
                     args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base, args->y_scale,
                     args->expert_stride, args->n, args->k, args->n_experts, args->total_cols,
                     args->m, args->ld, dev.device, s);
+                break;
+            case gguf::kIq2Xxs:
+                err = gemm_q_ampere::launch_codebook_mmid<gguf::Iq2Xxs>(
+                    args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
+                    args->table, args->table_bytes, args->expert_stride, args->n, args->k,
+                    args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
+                break;
+            case gguf::kIq2Xs:
+                err = gemm_q_ampere::launch_codebook_mmid<gguf::Iq2Xs>(
+                    args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
+                    args->table, args->table_bytes, args->expert_stride, args->n, args->k,
+                    args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
+                break;
+            case gguf::kIq3Xxs:
+                err = gemm_q_ampere::launch_codebook_mmid<gguf::Iq3Xxs>(
+                    args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
+                    args->table, args->table_bytes, args->expert_stride, args->n, args->k,
+                    args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
+                break;
+            case gguf::kIq3S:
+                err = gemm_q_ampere::launch_codebook_mmid<gguf::Iq3S>(
+                    args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
+                    args->table, args->table_bytes, args->expert_stride, args->n, args->k,
+                    args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
+                break;
+            case gguf::kIq2S:
+                err = gemm_q_ampere::launch_codebook_mmid<gguf::Iq2S>(
+                    args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
+                    args->table, args->table_bytes, args->expert_stride, args->n, args->k,
+                    args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
+                break;
+            case gguf::kIq4Xs:
+                err = gemm_q_ampere::launch_codebook_mmid<gguf::Iq4Xs>(
+                    args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
+                    args->table, args->table_bytes, args->expert_stride, args->n, args->k,
+                    args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
                 break;
             default:
                 return INFERENCE_CUDA_INVALID_ARGUMENT;

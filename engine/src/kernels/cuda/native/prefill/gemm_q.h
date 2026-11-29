@@ -8,8 +8,10 @@
  *   - Q4_K  (12): 256 values / 144 bytes
  *   - Q6_K  (14): 256 values / 210 bytes
  *   - NVFP4 (40): 64 values / 36 bytes  (256 values = 144 bytes)
+ *   - K=256 codebook types: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18),
+ *     IQ3_S (21), IQ2_S (22), IQ4_XS (23)
  *
- * All five weight types share ONE packed Q8_1 activation buffer produced by
+ * All supported weight types share ONE packed Q8_1 activation buffer produced by
  * inference_cuda_gemm_q_quantize:
  *   [0 .. k * m):                                    int8_t x_qs[k / 128][m][128]
  *   [k * m .. k * m + (k / 128) * 8 * pad16(m) * 4): float  x_ds[k / 128][8][pad16(m)]
@@ -68,7 +70,13 @@ typedef struct inference_cuda_gemm_q_dense_args {
     const float *y_scale;
     /* Capacity of fixup in bytes. */
     size_t fixup_bytes;
-    /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 14 (Q6_K), 40 (NVFP4). */
+    /* Host lookup table for codebook types (NULL when table_bytes == 0). */
+    const void *table;
+    /* Byte length of host lookup table (0 for non-codebook types). */
+    size_t table_bytes;
+    /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 14 (Q6_K), 40 (NVFP4),
+     * or K=256 codebook types 16 (IQ2_XXS), 17 (IQ2_XS), 18 (IQ3_XXS),
+     * 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS). */
     int type;
     /* Reduction dimension: multiple of 256 in [256, 32768]. */
     int k;
@@ -158,7 +166,13 @@ typedef struct inference_cuda_gemm_q_mmid_args {
     const float *y_scale;
     /* Byte stride between consecutive experts in w (>= expert weight bytes, 16-byte aligned). */
     size_t expert_stride;
-    /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 14 (Q6_K), 40 (NVFP4). */
+    /* Host lookup table for codebook types (NULL when table_bytes == 0). */
+    const void *table;
+    /* Byte length of host lookup table (0 for non-codebook types). */
+    size_t table_bytes;
+    /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 14 (Q6_K), 40 (NVFP4),
+     * or K=256 codebook types 16 (IQ2_XXS), 17 (IQ2_XS), 18 (IQ3_XXS),
+     * 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS). */
     int type;
     /* Reduction dimension: multiple of 256 in [256, 32768]. */
     int k;
@@ -210,7 +224,7 @@ static_assert(offsetof(inference_cuda_gemm_q_quantize_args, m) == 24,
 static_assert(offsetof(inference_cuda_gemm_q_quantize_args, pad_) == 28,
               "quantize_args.pad_ offset changed");
 
-static_assert(sizeof(inference_cuda_gemm_q_dense_args) == 72,
+static_assert(sizeof(inference_cuda_gemm_q_dense_args) == 88,
               "inference_cuda_gemm_q_dense_args size changed");
 static_assert(offsetof(inference_cuda_gemm_q_dense_args, w) == 0,
               "dense_args.w offset changed");
@@ -224,17 +238,21 @@ static_assert(offsetof(inference_cuda_gemm_q_dense_args, y_scale) == 32,
               "dense_args.y_scale offset changed");
 static_assert(offsetof(inference_cuda_gemm_q_dense_args, fixup_bytes) == 40,
               "dense_args.fixup_bytes offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_dense_args, type) == 48,
+static_assert(offsetof(inference_cuda_gemm_q_dense_args, table) == 48,
+              "dense_args.table offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_dense_args, table_bytes) == 56,
+              "dense_args.table_bytes offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_dense_args, type) == 64,
               "dense_args.type offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_dense_args, k) == 52,
+static_assert(offsetof(inference_cuda_gemm_q_dense_args, k) == 68,
               "dense_args.k offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_dense_args, n) == 56,
+static_assert(offsetof(inference_cuda_gemm_q_dense_args, n) == 72,
               "dense_args.n offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_dense_args, m) == 60,
+static_assert(offsetof(inference_cuda_gemm_q_dense_args, m) == 76,
               "dense_args.m offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_dense_args, ld) == 64,
+static_assert(offsetof(inference_cuda_gemm_q_dense_args, ld) == 80,
               "dense_args.ld offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_dense_args, col_off) == 68,
+static_assert(offsetof(inference_cuda_gemm_q_dense_args, col_off) == 84,
               "dense_args.col_off offset changed");
 
 static_assert(sizeof(inference_cuda_gemm_q_build_ids_args) == 64,
@@ -281,7 +299,7 @@ static_assert(offsetof(inference_cuda_gemm_q_quantize_gather_args, src_rows) == 
 static_assert(offsetof(inference_cuda_gemm_q_quantize_gather_args, pad_) == 44,
               "quantize_gather_args.pad_ offset changed");
 
-static_assert(sizeof(inference_cuda_gemm_q_mmid_args) == 88,
+static_assert(sizeof(inference_cuda_gemm_q_mmid_args) == 104,
               "inference_cuda_gemm_q_mmid_args size changed");
 static_assert(offsetof(inference_cuda_gemm_q_mmid_args, w) == 0,
               "mmid_args.w offset changed");
@@ -297,21 +315,25 @@ static_assert(offsetof(inference_cuda_gemm_q_mmid_args, y_scale) == 40,
               "mmid_args.y_scale offset changed");
 static_assert(offsetof(inference_cuda_gemm_q_mmid_args, expert_stride) == 48,
               "mmid_args.expert_stride offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_mmid_args, type) == 56,
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, table) == 56,
+              "mmid_args.table offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, table_bytes) == 64,
+              "mmid_args.table_bytes offset changed");
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, type) == 72,
               "mmid_args.type offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_mmid_args, k) == 60,
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, k) == 76,
               "mmid_args.k offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_mmid_args, n) == 64,
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, n) == 80,
               "mmid_args.n offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_mmid_args, n_experts) == 68,
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, n_experts) == 84,
               "mmid_args.n_experts offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_mmid_args, total_cols) == 72,
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, total_cols) == 88,
               "mmid_args.total_cols offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_mmid_args, m) == 76,
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, m) == 92,
               "mmid_args.m offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_mmid_args, ld) == 80,
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, ld) == 96,
               "mmid_args.ld offset changed");
-static_assert(offsetof(inference_cuda_gemm_q_mmid_args, col_off) == 84,
+static_assert(offsetof(inference_cuda_gemm_q_mmid_args, col_off) == 100,
               "mmid_args.col_off offset changed");
 #endif
 
