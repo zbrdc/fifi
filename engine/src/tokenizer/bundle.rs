@@ -397,6 +397,14 @@ impl TokenizerBundle {
         Self::load_checked(dir, Some(pin), kind)
     }
 
+    pub fn load_qwen(dir: &Path, pin: &TokenizerPin) -> Result<Self, EngError> {
+        Self::load_for(dir, pin, ProtocolKind::Qwen)
+    }
+
+    pub fn load_flash_next(dir: &Path, pin: &TokenizerPin) -> Result<Self, EngError> {
+        Self::load_for(dir, pin, ProtocolKind::QwenFlashNext)
+    }
+
     /// Loads the tokenizer files of `dir` as they are: no pin, so no digest or vocabulary
     /// comparison and no warning for a file that differs from some qualified revision. The
     /// bundle's identity is the digests of the bytes it read. A directory of GGUF weights with no

@@ -173,11 +173,7 @@ fn serve_gguf(
         input.env,
     )?;
     let pin = load_pin(&settings.manifest, settings.tokenizer_vocab_size)?;
-    let bundle = TokenizerBundle::load_for(
-        input.tokenizer_dir,
-        &pin,
-        crate::tokenizer::ProtocolKind::QwenFlashNext,
-    )?;
+    let bundle = TokenizerBundle::load_flash_next(input.tokenizer_dir, &pin)?;
     let head_vocab = model.config().model_shape()?.vocab;
     let rules = gguf_start::cuda_rules(&bundle, head_vocab)?;
     let identity = gguf_identity(&model, &pin)?;
@@ -381,13 +377,12 @@ pub(in crate::family::qwen::flash_next) fn start(
     }
 
     let vocab = model.config().model_shape()?.vocab;
-    let bundle = TokenizerBundle::load_for(
+    let bundle = TokenizerBundle::load_flash_next(
         tokenizer_dir,
         &observed_pin(
             tokenizer_dir,
             u32::try_from(vocab).map_err(|_| refuse("the vocabulary overflows u32"))?,
         )?,
-        crate::tokenizer::ProtocolKind::QwenFlashNext,
     )?;
     let sampler_vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| refuse("the tokenizer vocabulary overflows usize"))?;

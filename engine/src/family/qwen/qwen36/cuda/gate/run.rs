@@ -482,11 +482,7 @@ pub(super) fn device_gate(s: &GateSettings) -> Result<GateReport, EngError> {
     refuse_sync_each(sync_each)?;
     let head_rows = head_rows_of()?;
     let dir = bundle_dir(&s.gguf)?;
-    let bundle = TokenizerBundle::load_for(
-        &dir,
-        &tokenizer_pin()?,
-        crate::tokenizer::ProtocolKind::Qwen,
-    )?;
+    let bundle = TokenizerBundle::load_qwen(&dir, &tokenizer_pin()?)?;
     let vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| bad("the tokenizer vocabulary exceeds usize"))?;
     let (rules, _) = rules_from_bundle(bundle.eos_token_ids(), vocab, head_rows, &s.gguf)?;

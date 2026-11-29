@@ -65,10 +65,9 @@ pub(crate) fn start(
         // it, ignores it, and says so on start-up.
         eprintln!("q36: capture is a CUDA key and is ignored on this arm");
     }
-    let bundle = TokenizerBundle::load_for(
+    let bundle = TokenizerBundle::load_qwen(
         &settings.tokenizer_dir,
         &tokenizer_pin_for_spec(&settings.spec)?,
-        crate::tokenizer::ProtocolKind::Qwen,
     )?;
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())

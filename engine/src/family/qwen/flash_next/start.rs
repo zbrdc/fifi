@@ -27,11 +27,7 @@ pub(crate) fn start(
         EngError::Checkpoint(format!("{}: {error}", settings.manifest.display()))
     })?;
     let pin = tokenizer_pin(&manifest, settings.tokenizer_vocab_size)?;
-    let bundle = TokenizerBundle::load_for(
-        &settings.tokenizer_dir,
-        &pin,
-        crate::tokenizer::ProtocolKind::QwenFlashNext,
-    )?;
+    let bundle = TokenizerBundle::load_flash_next(&settings.tokenizer_dir, &pin)?;
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".to_string()))?;
