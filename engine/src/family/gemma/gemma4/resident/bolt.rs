@@ -4013,15 +4013,19 @@ mod tests {
             }
         }
 
-        let run = Run::from_env().expect("run");
         let path = std::env::var("KVQ_MODEL").expect("KVQ_MODEL");
+        let run = Run::from_env()
+            .expect("run")
+            .with_gguf_bos(std::path::Path::new(&path))
+            .expect("bos");
         let model = super::load(std::path::Path::new(&path)).expect("load bolt");
-        let cells = (run.context + 1).min(model.cells);
+        let cells = (run.context + 1 + usize::from(run.bos().is_some())).min(model.cells);
         let chunk = model.rows.max(1);
         let seq = model.new_seq_cells(cells).expect("sequence");
         println!(
-            "kvq bolt leg: model={path} cells={cells} (admitted={}) chunk={chunk}",
-            model.cells
+            "kvq bolt leg: model={path} cells={cells} (admitted={}) chunk={chunk} bos={:?}",
+            model.cells,
+            run.bos(),
         );
         let mut stepper = BoltQualityStepper {
             model,

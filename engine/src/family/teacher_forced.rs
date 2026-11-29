@@ -78,6 +78,48 @@ pub(crate) fn parse_write_rows_flag(raw: Option<&str>) -> Result<bool, EngError>
     }
 }
 
+/// Parses optional `KVQ_BOS`: unset/empty uses the model's metadata (`None`); `none`/`off`/`false`
+/// disables BOS prepending (`Some(None)`); a decimal u32 forces that token id (`Some(Some(id))`).
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn parse_bos_override(raw: Option<&str>) -> Result<Option<Option<u32>>, EngError> {
+    match raw {
+        None | Some("") => Ok(None),
+        Some(v)
+            if v.eq_ignore_ascii_case("none")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false") =>
+        {
+            Ok(Some(None))
+        }
+        Some(v) => v.parse::<u32>().map(|id| Some(Some(id))).map_err(|_| {
+            bad(format!(
+                "KVQ_BOS must be none/off/false or a u32 id, got {v:?}"
+            ))
+        }),
+    }
+}
+
+/// Returns the BOS token to prepend at position 0 of a window whose first stream token is
+/// `window_first`, suppressing a duplicate BOS if the window already starts with it.
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn window_prefill_bos(bos: Option<u32>, window_first: u32) -> Option<u32> {
+    bos.filter(|&id| id != window_first)
+}
+
 /// Streams full float32 logit rows to an atomic `LLR1` `wNN.rows` file compatible with
 /// `scripts/kld_vs_llamacpp/scorecard.py` and `build_ref_sidecar.py`.
 struct RowsWriter {

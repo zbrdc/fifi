@@ -2,9 +2,14 @@
 //! environment, and the window loop over a [`TokenStepper`]. Only the CUDA legs run it.
 
 use super::{
-    HEADER_BYTES, RECORD_BYTES, ROWS_HEADER_BYTES, ROWS_MAGIC, Sidecar, bad, parse_write_rows_flag,
+    HEADER_BYTES, RECORD_BYTES, ROWS_HEADER_BYTES, ROWS_MAGIC, Sidecar, bad, parse_bos_override,
+    parse_write_rows_flag, window_prefill_bos,
 };
-use crate::{EngError, family::session::TokenStepper};
+use crate::{
+    EngError,
+    family::session::TokenStepper,
+    weights::{MetaValue, shared_header},
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -71,6 +76,9 @@ pub(crate) struct Run {
     out: PathBuf,
     reference: Option<PathBuf>,
     write_rows: bool,
+    /// Optional BOS token id prepended at position 0 of each window when the window does not
+    /// already begin with it (for architectures with `tokenizer.ggml.add_bos_token = true`).
+    bos: Option<u32>,
     /// The prompt depths of a timing run (`KVQ_TIMING`, comma separated); empty for a scoring run.
     timing: Vec<usize>,
 }
@@ -142,8 +150,37 @@ impl Run {
             out,
             reference: std::env::var("KVQ_REF").ok().map(PathBuf::from),
             write_rows,
+            bos: None,
             timing,
         })
+    }
+
+    /// The BOS token id prepended at position 0 of each window, when enabled.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bos(&self) -> Option<u32> {
+        self.bos
+    }
+
+    /// Reads `tokenizer.ggml.add_bos_token` / `tokenizer.ggml.bos_token_id` from `model` (honoring
+    /// an explicit `KVQ_BOS` override: `none`/`off`/`false` disables BOS, a u32 id forces it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_gguf_bos(mut self, model: &Path) -> Result<Self, EngError> {
+        if let Some(explicit) = parse_bos_override(std::env::var("KVQ_BOS").ok().as_deref())? {
+            self.bos = explicit;
+            return Ok(self);
+        }
+        let header = shared_header(model, 32 << 20)?;
+        self.bos = if header.meta("tokenizer.ggml.add_bos_token") == Some(&MetaValue::Bool(true)) {
+            let id = header
+                .meta_u32("tokenizer.ggml.bos_token_id")
+                .ok_or_else(|| {
+                    bad("GGUF sets tokenizer.ggml.add_bos_token=true without bos_token_id")
+                })?;
+            Some(id)
+        } else {
+            None
+        };
+        Ok(self)
     }
 
     fn sidecar(&self, w: usize) -> PathBuf {
@@ -211,8 +248,16 @@ pub(crate) fn score_windows(
     }
     for (w, (lo, score_lo, hi)) in run.pending() {
         let started = Instant::now();
-        println!("kvq window {w} start: prefill {} ids", score_lo - 1 - lo);
+        let prefix_bos = window_prefill_bos(run.bos, run.ids[lo]);
+        println!(
+            "kvq window {w} start: prefill {} ids{}",
+            score_lo - 1 - lo + usize::from(prefix_bos.is_some()),
+            prefix_bos.map_or_else(String::new, |id| format!(" (bos={id})")),
+        );
         stepper.reset()?;
+        if let Some(bos) = prefix_bos {
+            stepper.feed_rows(&[bos])?;
+        }
         for piece in run.ids[lo..score_lo - 1].chunks(chunk.max(1)) {
             stepper.feed_rows(piece)?;
         }

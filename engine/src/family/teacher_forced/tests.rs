@@ -194,3 +194,19 @@ fn sidecar_write_rows_roundtrips_llr1_layout() {
     assert!(!bad_path.exists());
     assert!(!dir.path().join("w04.rows.tmp").exists());
 }
+
+#[test]
+fn bos_override_parsing_and_duplicate_suppression() {
+    assert_eq!(parse_bos_override(None).unwrap(), None);
+    assert_eq!(parse_bos_override(Some("")).unwrap(), None);
+    assert_eq!(parse_bos_override(Some("none")).unwrap(), Some(None));
+    assert_eq!(parse_bos_override(Some("OFF")).unwrap(), Some(None));
+    assert_eq!(parse_bos_override(Some("false")).unwrap(), Some(None));
+    assert_eq!(parse_bos_override(Some("2")).unwrap(), Some(Some(2)));
+    assert!(parse_bos_override(Some("yes")).is_err());
+    assert!(parse_bos_override(Some("-1")).is_err());
+
+    assert_eq!(window_prefill_bos(None, 236_865), None);
+    assert_eq!(window_prefill_bos(Some(2), 236_865), Some(2));
+    assert_eq!(window_prefill_bos(Some(2), 2), None);
+}
