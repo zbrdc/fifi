@@ -1774,6 +1774,33 @@ impl Bolt {
         )
     }
 
+    /// RMSNorm writing f32 rows only (no dead `q8_1` packing) when the next consumer is a
+    /// residual `row_add` rather than a quantized matvec. Bit-exact with [`Self::norm_rows`] on
+    /// `norm_out`.
+    fn norm_rows_f32<'b>(
+        &self,
+        stream: &DeviceStream,
+        h: DeviceRange<'b>,
+        weight: DeviceRange<'b>,
+        norm_out: DeviceRange<'b>,
+        q8: DeviceRange<'b>,
+        rows: usize,
+    ) -> Result<(), EngError> {
+        self.ctx.add_rmsnorm_f32(
+            stream,
+            AddNormQ8Call {
+                n: HIDDEN,
+                eps: self.eps,
+                h,
+                delta: None,
+                weight,
+                norm_out,
+                q8,
+                rows,
+            },
+        )
+    }
+
     /// Runs one decode step for the token at the position and leaves the capped
     /// logits in the device buffer. Synchronizes once at the end.
     pub(crate) fn decode(&mut self, seq: &BoltSeq, token: u32, pos: usize) -> Result<(), EngError> {
@@ -2412,7 +2439,7 @@ impl Bolt {
             m,
         )?;
         self.trace(pos, &format!("L{index}_proj"), &sc.proj, m * HIDDEN * 4);
-        self.norm_rows(
+        self.norm_rows_f32(
             stream,
             sc.proj.buf.range(0, m * HIDDEN * 4)?,
             layer
@@ -2475,7 +2502,7 @@ impl Bolt {
             &sc.q8_mixed,
             m,
         )?;
-        self.norm_rows(
+        self.norm_rows_f32(
             stream,
             sc.down.buf.range(0, m * HIDDEN * 4)?,
             layer
@@ -2598,7 +2625,7 @@ impl Bolt {
         )?;
         self.matvec(&layer.ple_proj, HIDDEN, &sc.q8_ple_mixed, &sc.proj, m)?;
         self.trace(pos, &format!("L{index}_pled"), &sc.proj, m * HIDDEN * 4);
-        self.norm_rows(
+        self.norm_rows_f32(
             stream,
             sc.proj.buf.range(0, m * HIDDEN * 4)?,
             layer
@@ -3908,5 +3935,75 @@ mod tests {
             model.decode(&seq, 2, n).expect("full continuation");
             assert_logits(&logits(&model), &skip_continued);
         }
+    }
+
+    /// Teacher-forced KLD quality leg for Bolt E4B over a frozen id stream (`scripts/kld_vs_llamacpp`).
+    #[test]
+    #[ignore = "a card under fifi-gpu-run: KVQ_MODEL, KVQ_IDS, KVQ_IDS_SHA, KVQ_LAYOUT, KVQ_WINDOWS, KVQ_OUT, optional KVQ_REF"]
+    fn bolt_quality_leg() {
+        use crate::family::session::TokenStepper;
+        use crate::family::teacher_forced::{Run, score_windows};
+
+        struct BoltQualityStepper {
+            model: Bolt,
+            seq: Option<BoltSeq>,
+            cells: usize,
+            chunk: usize,
+            pos: usize,
+        }
+
+        impl TokenStepper for BoltQualityStepper {
+            const OPERATION: &'static str = "bolt_quality_logits";
+
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                self.feed_rows(&[token])
+            }
+
+            fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+                let seq = self.seq.as_ref().expect("sequence");
+                for batch in tokens.chunks(self.chunk) {
+                    self.model.prefill_batch(seq, batch, self.pos, false)?;
+                    self.pos += batch.len();
+                }
+                Ok(())
+            }
+
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+                let seq = self.seq.as_ref().expect("sequence");
+                self.model.decode(seq, token, self.pos)?;
+                self.pos += 1;
+                Ok(logits(&self.model))
+            }
+
+            fn fed(&self) -> usize {
+                self.pos
+            }
+
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.seq = None;
+                self.seq = Some(self.model.new_seq_cells(self.cells)?);
+                self.pos = 0;
+                Ok(())
+            }
+        }
+
+        let run = Run::from_env().expect("run");
+        let path = std::env::var("KVQ_MODEL").expect("KVQ_MODEL");
+        let model = super::load(std::path::Path::new(&path)).expect("load bolt");
+        let cells = (run.context + 1).min(model.cells);
+        let chunk = model.rows.max(1);
+        let seq = model.new_seq_cells(cells).expect("sequence");
+        println!(
+            "kvq bolt leg: model={path} cells={cells} (admitted={}) chunk={chunk}",
+            model.cells
+        );
+        let mut stepper = BoltQualityStepper {
+            model,
+            seq: Some(seq),
+            cells,
+            chunk,
+            pos: 0,
+        };
+        score_windows(&mut stepper, &run, chunk, VOCAB).expect("bolt quality score");
     }
 }
