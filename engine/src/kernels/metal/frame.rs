@@ -18,8 +18,10 @@
 
 use std::{
     cell::{RefCell, RefMut},
+    collections::BTreeMap,
     ffi::c_void,
     rc::Rc,
+    sync::{Mutex, OnceLock},
 };
 
 use crate::EngError;
@@ -34,6 +36,104 @@ pub(super) const DISPATCHES_PER_BUFFER: usize = 64;
 
 /// The command buffers in flight at most: the one the GPU runs and one ahead of it.
 pub(super) const BUFFERS_IN_FLIGHT: usize = 2;
+
+#[derive(Default)]
+struct ProfileAcc {
+    by_kernel: BTreeMap<String, (u64, u64)>,
+    by_shape: BTreeMap<String, (u64, u64)>,
+}
+
+fn profile_store() -> &'static Mutex<ProfileAcc> {
+    static STORE: OnceLock<Mutex<ProfileAcc>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(ProfileAcc::default()))
+}
+
+/// Opt-in per-dispatch Metal GPU profiler (`FIFI_METAL_PROFILE=1`). Default off.
+pub(crate) fn metal_profile_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FIFI_METAL_PROFILE").as_deref() == Ok("1"))
+}
+
+pub(crate) fn metal_profile_reset() {
+    if let Ok(mut acc) = profile_store().lock() {
+        acc.by_kernel.clear();
+        acc.by_shape.clear();
+    }
+}
+
+pub(crate) fn metal_profile_dump(tag: &str, denom: usize) {
+    let denom = denom.max(1) as f64;
+    let Ok(acc) = profile_store().lock() else {
+        return;
+    };
+    let total_ns: u64 = acc.by_kernel.values().map(|&(_, ns)| ns).sum();
+    let total_calls: u64 = acc.by_kernel.values().map(|&(c, _)| c).sum();
+    println!(
+        "METAL_PROFILE tag={tag} denom={denom} total_calls={total_calls} calls_per_step={:.1} total_gpu_ms_per_step={:.3}",
+        total_calls as f64 / denom,
+        (total_ns as f64 / denom) / 1e6
+    );
+    let mut kernels: Vec<_> = acc.by_kernel.iter().collect();
+    kernels.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    for (name, &(calls, ns)) in kernels {
+        let ms = (ns as f64 / denom) / 1e6;
+        let pct = if total_ns > 0 {
+            100.0 * ns as f64 / total_ns as f64
+        } else {
+            0.0
+        };
+        let avg_us = if calls > 0 {
+            (ns as f64 / calls as f64) / 1e3
+        } else {
+            0.0
+        };
+        println!(
+            "  KERNEL {name:38} calls/step={:6.1} ms/step={:7.3} pct={:5.1}% avg_us={:7.1}",
+            calls as f64 / denom,
+            ms,
+            pct,
+            avg_us
+        );
+    }
+    let mut shapes: Vec<_> = acc.by_shape.iter().collect();
+    shapes.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    println!("  --- Top 20 shapes ---");
+    for (name, &(calls, ns)) in shapes.into_iter().take(20) {
+        let ms = (ns as f64 / denom) / 1e6;
+        let pct = if total_ns > 0 {
+            100.0 * ns as f64 / total_ns as f64
+        } else {
+            0.0
+        };
+        let avg_us = if calls > 0 {
+            (ns as f64 / calls as f64) / 1e3
+        } else {
+            0.0
+        };
+        println!(
+            "  SHAPE  {name:58} calls/step={:6.1} ms/step={:7.3} pct={:5.1}% avg_us={:7.1}",
+            calls as f64 / denom,
+            ms,
+            pct,
+            avg_us
+        );
+    }
+}
+
+fn metal_profile_record(name: &str, grid: Grid, tg: Grid, repeats: usize, gpu_ns: u64) {
+    if let Ok(mut acc) = profile_store().lock() {
+        let e = acc.by_kernel.entry(name.to_owned()).or_insert((0, 0));
+        e.0 += repeats as u64;
+        e.1 += gpu_ns;
+        let key = format!(
+            "{name} g=[{},{},{}] tg=[{},{},{}]",
+            grid[0], grid[1], grid[2], tg[0], tg[1], tg[2]
+        );
+        let s = acc.by_shape.entry(key).or_insert((0, 0));
+        s.0 += repeats as u64;
+        s.1 += gpu_ns;
+    }
+}
 
 /// The command buffer being filled, with the buffers bound so far, each once.
 struct Open {
@@ -119,6 +219,33 @@ impl Frame {
         repeats: usize,
         threadgroup_bytes: usize,
     ) -> Result<(), EngError> {
+        if metal_profile_enabled() {
+            if let Some(open) = self.open.take() {
+                self.shared.commit_ahead(open.command, open.bound)?;
+            }
+            self.shared.wait_all()?;
+            let _ = self.shared.take_settled();
+            ensure_usable(&TERMINAL)?;
+            let _guard = DispatchGuard::enter(&TERMINAL);
+            let cmd = native::command_new(self.shared.runtime()).map_err(launch_failure)?;
+            native::dispatch(
+                &cmd,
+                kernel,
+                bindings,
+                bytes,
+                grid,
+                per_threadgroup,
+                repeats,
+                threadgroup_bytes,
+            )
+            .map_err(launch_failure)?;
+            let bound: Vec<*mut c_void> = bindings.iter().map(|b| b.pointer).collect();
+            self.shared.commit_ahead(cmd, bound)?;
+            self.shared.wait_all()?;
+            let ns = self.shared.take_settled();
+            metal_profile_record(kernel.name(), grid, per_threadgroup, repeats, ns);
+            return Ok(());
+        }
         ensure_usable(&TERMINAL)?;
         let _guard = DispatchGuard::enter(&TERMINAL);
         {

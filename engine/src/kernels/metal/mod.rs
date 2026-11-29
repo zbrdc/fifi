@@ -37,7 +37,9 @@ mod testkit;
 mod weights;
 
 pub(crate) use context::{DeviceBuffer, DeviceRange, MetalContext};
-pub(crate) use frame::{Frame, MetalFrame};
+pub(crate) use frame::{
+    Frame, MetalFrame, metal_profile_dump, metal_profile_enabled, metal_profile_reset,
+};
 pub(crate) use resident::attn_decode::{
     AttnDecodeCall, AttnDecodeChunkCall, AttnDecodeChunkSplitCall, AttnDecodeSplitCall, AttnShape,
     AttnSpan, attn_decode_part_bytes,

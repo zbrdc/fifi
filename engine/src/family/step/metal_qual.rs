@@ -1657,3 +1657,125 @@ fn metal_inkling2_mini_multi_prompt_parity() {
         "Inkling 2 Mini Metal aggregate KL vs CPU {aggregate_mean_kl} exceeds 1e-4"
     );
 }
+
+/// Opt-in per-kernel GPU hotspot profiler for Qwen3.6, Mellum 2.1, and Inkling 2 Mini.
+/// Run with `FIFI_METAL_PROFILE=1 METAL_PROFILE_MODEL=all` (or `q36` / `mellum` / `inkling`).
+#[test]
+#[ignore = "requires local checkpoints on Apple Silicon and FIFI_METAL_PROFILE=1"]
+fn metal_profile_hotspots() {
+    use crate::family::inkling2::CpuForward;
+    use crate::family::session::TokenStepper;
+    use crate::kernels::metal::{metal_profile_dump, metal_profile_reset};
+
+    let which = std::env::var("METAL_PROFILE_MODEL").unwrap_or_else(|_| "all".to_owned());
+    let decode_steps = env_usize("METAL_PROFILE_DECODE_STEPS", 8);
+    let prefill_chunk = env_usize("METAL_PROFILE_PREFILL_CHUNK", 64);
+
+    if which == "all" || which == "q36" {
+        let model = default_q36_model_path();
+        let (ids, _) = load_ids_or_fallback(256);
+        let mut runner =
+            MetalStepRunner::open_gguf_qwen(&model, 512, prefill_chunk).expect("open q36");
+        runner.reset().expect("reset q36");
+        runner
+            .feed_tokens(&ids[..prefill_chunk], 0)
+            .expect("warm prefill");
+        let _ = runner
+            .decode_greedy(ids[prefill_chunk], prefill_chunk)
+            .expect("warm decode 0");
+        let _ = runner
+            .decode_greedy(ids[prefill_chunk + 1], prefill_chunk + 1)
+            .expect("warm decode 1");
+
+        // Profile 1 prefill chunk (m=64)
+        metal_profile_reset();
+        let t0 = Instant::now();
+        runner
+            .feed_tokens(
+                &ids[prefill_chunk + 2..2 * prefill_chunk + 2],
+                prefill_chunk + 2,
+            )
+            .expect("profile prefill");
+        let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!("METAL_PROFILE_WALL tag=q36_prefill_m{prefill_chunk} wall_ms={wall_ms:.2}");
+        metal_profile_dump("q36_prefill", 1);
+
+        // Profile decode_steps tokens
+        metal_profile_reset();
+        let t0 = Instant::now();
+        let mut tok = ids[2 * prefill_chunk + 2];
+        for s in 0..decode_steps {
+            let (next, _) = runner
+                .decode_greedy(tok, 2 * prefill_chunk + 2 + s)
+                .expect("profile decode");
+            tok = next;
+        }
+        let wall_ms = t0.elapsed().as_secs_f64() * 1e3 / decode_steps as f64;
+        println!("METAL_PROFILE_WALL tag=q36_decode wall_ms_per_tok={wall_ms:.2}");
+        metal_profile_dump("q36_decode", decode_steps);
+        drop(runner);
+    }
+
+    if which == "all" || which == "mellum" {
+        let model = default_mellum_model_path();
+        let (ids, _) = load_ids_or_fallback(256);
+        let mut runner =
+            MetalStepRunner::open_gguf_mellum(&model, 512, prefill_chunk).expect("open mellum");
+        runner.reset().expect("reset mellum");
+        runner
+            .feed_tokens(&ids[..prefill_chunk], 0)
+            .expect("warm prefill");
+        let _ = runner
+            .decode_greedy(ids[prefill_chunk], prefill_chunk)
+            .expect("warm decode");
+
+        metal_profile_reset();
+        let t0 = Instant::now();
+        runner
+            .feed_tokens(
+                &ids[prefill_chunk + 1..2 * prefill_chunk + 1],
+                prefill_chunk + 1,
+            )
+            .expect("profile prefill");
+        let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!("METAL_PROFILE_WALL tag=mellum_prefill_m{prefill_chunk} wall_ms={wall_ms:.2}");
+        metal_profile_dump("mellum_prefill", 1);
+
+        metal_profile_reset();
+        let t0 = Instant::now();
+        let mut tok = ids[2 * prefill_chunk + 1];
+        for s in 0..decode_steps {
+            let (next, _) = runner
+                .decode_greedy(tok, 2 * prefill_chunk + 1 + s)
+                .expect("profile decode");
+            tok = next;
+        }
+        let wall_ms = t0.elapsed().as_secs_f64() * 1e3 / decode_steps as f64;
+        println!("METAL_PROFILE_WALL tag=mellum_decode wall_ms_per_tok={wall_ms:.2}");
+        metal_profile_dump("mellum_decode", decode_steps);
+        drop(runner);
+    }
+
+    if which == "all" || which == "inkling" {
+        let model_dir = default_inkling_dir();
+        let mut metal = CpuForward::open(&model_dir, 512).expect("open inkling");
+        metal.enable_metal().expect("enable metal");
+        let prompt = [371u32, 151_451, 149_879, 151_194, 149_884];
+        for &t in &prompt[..prompt.len() - 1] {
+            metal.feed(t).expect("warm feed");
+        }
+        let mut tok = *prompt.last().unwrap();
+        let logits = metal.logits(tok).expect("warm decode");
+        tok = argmax_low_id(&logits).0;
+
+        metal_profile_reset();
+        let t0 = Instant::now();
+        for _ in 0..decode_steps {
+            let logits = metal.logits(tok).expect("profile decode");
+            tok = argmax_low_id(&logits).0;
+        }
+        let wall_ms = t0.elapsed().as_secs_f64() * 1e3 / decode_steps as f64;
+        println!("METAL_PROFILE_WALL tag=inkling_decode wall_ms_per_tok={wall_ms:.2}");
+        metal_profile_dump("inkling_decode", decode_steps);
+    }
+}

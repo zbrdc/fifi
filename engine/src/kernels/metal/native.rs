@@ -47,6 +47,7 @@ pub(super) struct RawBuffer {
 pub(super) struct RawKernel {
     pointer: *mut c_void,
     max_threads: usize,
+    name: String,
 }
 
 /// A command buffer, open until [`commit`] takes it.
@@ -80,6 +81,10 @@ impl RawBuffer {
 impl RawKernel {
     pub(super) fn max_threads(&self) -> usize {
         self.max_threads
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
     }
 }
 
@@ -323,6 +328,7 @@ pub(super) fn kernel_new(
     Ok(RawKernel {
         pointer: out,
         max_threads,
+        name: name.to_string_lossy().into_owned(),
     })
 }
 
