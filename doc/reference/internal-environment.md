@@ -17,7 +17,8 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_KV_DORMANT_MODE` | `sparse` | `sparse` runs sketch scoring, top-K selection, and compact hot-slot KV pools; `exact` exercises eviction, GPU zeroing, and full recall before exact `attn_decode_q8`. |
 | `FIFI_KV_DORMANT_HOT_BLOCKS` | `64` | High-watermark hot blocks per attention layer (`>= 6`, `128` tokens/block; low watermark is `max(high * 3 / 4, 5)`). |
 | `FIFI_KV_DORMANT_TOPK` | `512` | Fixed top-K candidate count per KV head for GPU `sparse_topk` when `FIFI_KV_DORMANT_ADAPTIVE_EVERY=0`. |
-| `FIFI_KV_DORMANT_ADAPTIVE_EVERY` | `0` | Cadence (decode steps) for host `AdaptiveTopkPolicy` score readback (`0` disables score readback). |
+| `FIFI_KV_DORMANT_RANK` | `16` | Orthonormal key-sketch projection rank per KV head (`2..=head_dim`) for `sparse_sketch` and `sparse_score`. |
+| `FIFI_KV_DORMANT_ADAPTIVE_EVERY` | `8` | Cadence (decode steps) for per-block softmax mass readback (`0` runs exact block mass only on initial post-prefill/restore step). |
 | `FIFI_KV_DORMANT_MIN_TOPK` | `128` | Minimum top-K bound for `AdaptiveTopkPolicy`. |
 | `FIFI_KV_DORMANT_MAX_TOPK` | `2048` | Maximum top-K bound for `AdaptiveTopkPolicy` and index buffer sizing. |
 | `FIFI_KV_DORMANT_TARGET_MASS` | `0.97` | Target candidate probability mass in `(0.0, 1.0]` for `AdaptiveTopkPolicy`. |
