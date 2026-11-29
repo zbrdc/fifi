@@ -201,7 +201,7 @@ impl Layout {
         let mut lo = 0;
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
-            if Self::new(mid, shape).is_some_and(|layout| layout.down.end <= capacity) {
+            if Self::device_bytes(mid, shape).is_some_and(|bytes| bytes <= capacity) {
                 lo = mid;
             } else {
                 hi = mid - 1;
@@ -209,22 +209,40 @@ impl Layout {
         }
         (lo >= 2).then_some(lo)
     }
+
+    fn device_bytes(rows: usize, shape: Geometry) -> Option<usize> {
+        let base = Self::new(rows, shape)?.down.end;
+        let gemm_q = match gemm_q_k(shape) {
+            Some(k) => gemm_q_grouped_act_bytes(k, rows.checked_mul(shape.rank)?).ok()?,
+            None => 0,
+        };
+        base.checked_add(gemm_q)
+    }
+}
+
+fn gemm_q_k(shape: Geometry) -> Option<usize> {
+    (shape.tc_experts > 0).then_some(())?;
+    [shape.hidden, shape.middle]
+        .into_iter()
+        .filter(|&k| (K_ACT_GRID..=K_MAX).contains(&k) && k.is_multiple_of(K_ACT_GRID))
+        .max()
+}
+
+fn spec_geometry(spec: &super::super::TextSpec, full: bool, tc: bool) -> Option<Geometry> {
+    let experts = usize::try_from(spec.n_routed_experts).ok()?;
+    Some(Geometry {
+        hidden: usize::try_from(spec.hidden_size).ok()?,
+        middle: usize::try_from(spec.intermediate_size).ok()?,
+        rank: usize::try_from(spec.num_experts_per_tok).ok()?,
+        grouped_experts: if full { experts } else { 0 },
+        routed_experts: experts,
+        tc_experts: if tc { experts } else { 0 },
+    })
 }
 
 /// Maximum device arena useful at this model's context, before driver rounding.
 pub(super) fn device_workspace_bytes(spec: &super::super::TextSpec, context: usize) -> Option<u64> {
-    let shape = Geometry {
-        hidden: usize::try_from(spec.hidden_size).ok()?,
-        middle: usize::try_from(spec.intermediate_size).ok()?,
-        rank: usize::try_from(spec.num_experts_per_tok).ok()?,
-        grouped_experts: 0,
-        routed_experts: usize::try_from(spec.n_routed_experts).ok()?,
-        tc_experts: if Switch::PrefillTensorCoreExperts.on() {
-            usize::try_from(spec.n_routed_experts).ok()?
-        } else {
-            0
-        },
-    };
+    let shape = spec_geometry(spec, false, Switch::PrefillTensorCoreExperts.on())?;
     use crate::family::inkling2::{TextBackend, serve};
     let rows = context
         .min(serve::prefill_rows(TextBackend::Cuda).unwrap_or(serve::CUDA_PREFILL_ROWS))
@@ -270,6 +288,28 @@ impl Workspace {
             .filter(|buffer| buffer.geometry.can_serve(shape))
     }
 
+    fn reserve(
+        &mut self,
+        cuda: &CudaContext,
+        [requested, rows]: [usize; 2],
+        shape: Geometry,
+        min_free_after: u64,
+    ) -> Result<bool, EngError> {
+        let Some(layout) = Layout::new(rows, shape) else {
+            return Ok(false);
+        };
+        let Some(scratch) = Scratch::allocate(cuda, rows, shape, &layout, min_free_after)? else {
+            return Ok(false);
+        };
+        eprintln!(
+            "Inkling CUDA device expert workspace {}",
+            serde_json::json!({"requested_rows": requested, "admitted_rows": rows,
+                "device_bytes": layout.down.end, "pinned_bytes": layout.output.end})
+        );
+        self.scratch = Some(scratch);
+        Ok(true)
+    }
+
     fn fit(
         &mut self,
         cuda: &CudaContext,
@@ -282,14 +322,10 @@ impl Workspace {
         {
             return Ok(self.cached(shape));
         }
-        // This temporary work can consume the existing reserve above the family floor.
-        // Check only after expert and optional projection placement has completed.
         let free = cuda
             .memory_info()?
             .free
             .saturating_sub(DEVICE_HEADROOM as usize);
-        // A growing scratch takes the whole prompt chunk and every geometry it has served, so
-        // the served start's warmup sizes it and no later prompt waits on an allocation.
         let grown = self
             .scratch
             .as_ref()
@@ -300,17 +336,9 @@ impl Workspace {
         if self.cached(shape).is_some_and(|buffer| buffer.rows >= rows) {
             return Ok(self.cached(shape));
         }
-        let layout =
-            Layout::new(rows, grown).ok_or_else(|| bad("expert prefill arena overflows"))?;
-        let Some(scratch) = Scratch::allocate(cuda, rows, grown, &layout)? else {
+        if !self.reserve(cuda, [requested, rows], grown, DEVICE_HEADROOM)? {
             return Ok(self.cached(shape));
-        };
-        eprintln!(
-            "Inkling CUDA device expert workspace {}",
-            serde_json::json!({"requested_rows": requested, "admitted_rows": rows,
-                "device_bytes": layout.down.end, "pinned_bytes": layout.output.end})
-        );
-        self.scratch = Some(scratch);
+        }
         Ok(self.scratch.as_mut())
     }
 }
@@ -427,11 +455,70 @@ impl GgufCuda {
             && self.resident.placement().full_layers().len() == layers
     }
 
-    /// Sizes the device expert prefill scratch for prompt chunks of `rows` rows.
-    pub(in crate::family::inkling2) fn plan_prompt_chunk(&self, rows: usize) {
-        if let Some(workspace) = &self.device_prefill {
-            workspace.borrow_mut().chunk_rows = rows;
+    /// Sizes the device expert prefill scratch for prompt chunks, automatically scaling up when
+    /// `auto` is given, all layers and attention are GPU-resident, and post-KV VRAM and host
+    /// memory fit with full transient, lazy-decode, and headroom margins.
+    pub(in crate::family::inkling2) fn plan_prompt_chunk(
+        &self,
+        spec: &super::super::TextSpec,
+        context: usize,
+        rows: usize,
+        embed_bytes: u64,
+        auto: Option<crate::family::engine_announce::AutoPrefillRequest<'_>>,
+    ) -> Result<usize, EngError> {
+        let Some(workspace) = &self.device_prefill else {
+            return Ok(rows);
+        };
+        let mut admitted = rows;
+        let fully_resident = self.resident.placement().full_layers().len() == spec.stored_layers()
+            && self.resident_attention.is_some();
+        if let Some(req) = auto.filter(|r| r.max_rows > rows && fully_resident)
+            && let Some(shape) = spec_geometry(
+                spec,
+                true,
+                Switch::PrefillTensorCoreExperts.on() && self.context.is_ampere().unwrap_or(false),
+            )
+            && let Some(max_act) = DenseGemvShape::MAX_ACTIVATION_ROWS.checked_div(shape.rank)
+        {
+            let layers = crate::family::inkling2::recipe::layers(spec);
+            let blocks = crate::family::inkling2::recipe::peak_blocks(layers.iter(), 0);
+            let attn_width = (spec.num_attention_heads * spec.head_dim)
+                .max(spec.swa_num_attention_heads * spec.swa_head_dim)
+                as usize;
+            let growth = self.token_growth_reserve(spec, context).unwrap_or(0) as u64;
+            let (post_persistent, decode_floor) =
+                crate::family::engine_announce::post_startup_gpu_reserves(
+                    embed_bytes,
+                    spec.unpadded_vocab_size as usize,
+                    shape.hidden,
+                    layers.len(),
+                    growth,
+                );
+            let headroom = DEVICE_HEADROOM.saturating_add(crate::family::mem::DEVICE.spare_min);
+            admitted = req.plan_on_device(
+                [
+                    context,
+                    max_act.min(ROUTER_MAX_ROWS),
+                    shape.hidden,
+                    shape.hidden.max(attn_width),
+                    blocks,
+                ],
+                [
+                    self.context.memory_info()?.free as u64,
+                    post_persistent,
+                    decode_floor,
+                    headroom,
+                ],
+                |r| Layout::device_bytes(r, shape).and_then(|b| u64::try_from(b).ok()),
+                |r, floor| {
+                    workspace
+                        .borrow_mut()
+                        .reserve(&self.context, [r, r], shape, floor)
+                },
+            )?;
         }
+        workspace.borrow_mut().chunk_rows = admitted;
+        Ok(admitted)
     }
 
     pub(in crate::family::inkling2) fn supports_grouped_prefill(&self) -> bool {
@@ -1119,22 +1206,15 @@ impl Scratch {
         rows: usize,
         geometry: Geometry,
         layout: &Layout,
+        min_free_after: u64,
     ) -> Result<Option<Self>, EngError> {
         let allocate = || -> Result<_, EngError> {
             let buffer = cuda.allocate(layout.down.end)?;
-            let gemm_q = if geometry.tc_experts > 0 {
-                let k = [geometry.hidden, geometry.middle]
-                    .into_iter()
-                    .filter(|&k| (K_ACT_GRID..=K_MAX).contains(&k) && k.is_multiple_of(K_ACT_GRID))
-                    .max();
-                match k {
-                    Some(k) => Some(GemmQScratch::allocate(cuda, rows * geometry.rank, k)?),
-                    None => None,
-                }
-            } else {
-                None
+            let gemm_q = match gemm_q_k(geometry) {
+                Some(k) => Some(GemmQScratch::allocate(cuda, rows * geometry.rank, k)?),
+                None => None,
             };
-            if (cuda.memory_info()?.free as u64) < DEVICE_HEADROOM {
+            if (cuda.memory_info()?.free as u64) < min_free_after {
                 // Driver allocation granularity can exceed the logical extent.
                 return Ok(None);
             }
@@ -2189,5 +2269,22 @@ mod tests {
                 assert_eq!(span.start % 16, 0, "plane {span:?} misaligned");
             }
         }
+    }
+
+    #[test]
+    fn layout_fit_accounts_for_gemm_q_scratch_bytes() {
+        let shape = Geometry {
+            hidden: 2304,
+            middle: 1152,
+            rank: 8,
+            grouped_experts: 64,
+            routed_experts: 64,
+            tc_experts: 64,
+        };
+        let arena_only = Layout::new(512, shape).unwrap().down.end;
+        let with_gemm_q = Layout::device_bytes(512, shape).unwrap();
+        assert!(with_gemm_q > arena_only);
+        assert_eq!(Layout::fit(512, shape, with_gemm_q), Some(512));
+        assert!(Layout::fit(512, shape, arena_only).unwrap() < 512);
     }
 }

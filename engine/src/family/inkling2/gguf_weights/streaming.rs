@@ -87,10 +87,24 @@ impl GgufTextWeights {
         Ok(Some((source, [gate, down])))
     }
 
-    pub(in crate::family::inkling2) fn plan_prompt_chunk(&self, rows: usize) {
-        if let Some(cuda) = &self.cuda {
-            cuda.plan_prompt_chunk(rows);
-        }
+    pub(in crate::family::inkling2) fn plan_prompt_chunk(
+        &self,
+        spec: &super::TextSpec,
+        context: usize,
+        rows: usize,
+        auto: Option<crate::family::engine_announce::AutoPrefillRequest<'_>>,
+    ) -> Result<usize, EngError> {
+        let Some(cuda) = &self.cuda else {
+            return Ok(rows);
+        };
+        let embed_bytes =
+            if auto.is_some() && crate::family::inkling2::switches::Switch::ResidentToken.on() {
+                self.resident_embedding_bytes(spec.hidden_size as usize, spec.vocab_size as usize)?
+                    .unwrap_or(0) as u64
+            } else {
+                0
+            };
+        cuda.plan_prompt_chunk(spec, context, rows, embed_bytes, auto)
     }
 
     pub(in crate::family::inkling2) fn supports_grouped_prefill(&self) -> bool {

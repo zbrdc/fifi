@@ -191,10 +191,16 @@ struct MlpRow {
 }
 
 impl CpuForward {
-    /// Sizes the device prompt scratch for the server's prompt chunk of `rows` rows.
-    pub(in crate::family::inkling2) fn plan_prompt_chunk(&self, rows: usize) {
-        if let Weights::Gguf(weights) = &self.weights {
-            weights.plan_prompt_chunk(rows);
+    /// Sizes the device prompt scratch for the server's prompt chunk, automatically scaling up
+    /// when `auto` is provided and post-KV VRAM and host memory fit with full headroom.
+    pub(in crate::family::inkling2) fn plan_prompt_chunk(
+        &self,
+        rows: usize,
+        auto: Option<crate::family::engine_announce::AutoPrefillRequest<'_>>,
+    ) -> Result<usize, EngError> {
+        match &self.weights {
+            Weights::Gguf(w) => w.plan_prompt_chunk(&self.spec, self.context, rows, auto),
+            _ => Ok(rows),
         }
     }
 

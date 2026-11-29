@@ -36,7 +36,16 @@ pub(crate) fn start_engine(
     let vocab_size = bundle.vocab_size();
     let eos = bundle.eos_token_ids().to_vec();
     let model_dir = model_dir.to_path_buf();
-    let requested_rows = prefill_rows(backend)?;
+    let explicit_rows = if backend == TextBackend::Cuda {
+        planned::env_positive_usize("FIFI_INKLING_CUDA_PREFILL_ROWS")?
+    } else {
+        None
+    };
+    let requested_rows = explicit_rows.unwrap_or(if backend == TextBackend::Cuda {
+        CUDA_PREFILL_ROWS
+    } else {
+        1
+    });
     // Leave cancellation and prefix boundaries with the shared worker.
     let (engine, context_limit) = planned::spawn_planned_engine(
         1,
@@ -111,21 +120,37 @@ pub(crate) fn start_engine(
             if grouped_draft_prefill_requested && plan.prefill_rows > 1 {
                 forward.enable_grouped_draft_prefill();
             }
-            let prefill_rows = if supports_grouped_prefill(&forward) {
-                plan.prefill_rows
+            let grouped = supports_grouped_prefill(&forward);
+            let auto_eligible = grouped
+                && explicit_rows.is_none()
+                && !forward.draft_window_enabled()
+                && plan.prefill_rows >= CUDA_PREFILL_ROWS;
+            let prefill_rows = if grouped {
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                {
+                    let auto = auto_eligible.then_some(planned::AutoPrefillRequest {
+                        floor_rows: plan.prefill_rows,
+                        max_rows: CUDA_PREFILL_ROWS_MAX,
+                        plan: &plan,
+                    });
+                    forward.plan_prompt_chunk(plan.prefill_rows, auto)?
+                }
+                #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+                {
+                    plan.prefill_rows
+                }
             } else {
                 1
             };
-            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-            forward.plan_prompt_chunk(prefill_rows);
             if requested_rows > 1 {
                 eprintln!(
                     "Inkling CUDA prefill rows {}",
                     serde_json::json!({
                         "requested": requested_rows,
                         "admitted": prefill_rows,
+                        "auto": auto_eligible,
                         "context": context,
-                        "host_reserve_bytes": plan.host_reserve,
+                        "host_reserve_bytes": plan.host_reserve_for(prefill_rows),
                     })
                 );
             }
@@ -202,23 +227,18 @@ fn cuda_forward(_forward: CpuForward, _host_reserve: u64) -> Result<CpuForward, 
     ))
 }
 
-/// The prompt rows a CUDA prefill group requests unless `FIFI_INKLING_CUDA_PREFILL_ROWS` sets
-/// them; the host memory plan admits fewer when the state does not fit.
+/// The prompt rows a CUDA prefill group reserves at the floor unless `FIFI_INKLING_CUDA_PREFILL_ROWS`
+/// sets them; the post-KV planner may automatically scale up to [`CUDA_PREFILL_ROWS_MAX`].
 pub(super) const CUDA_PREFILL_ROWS: usize = 512;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+const CUDA_PREFILL_ROWS_MAX: usize = 2048;
 
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(super) fn prefill_rows(backend: TextBackend) -> Result<usize, EngError> {
-    const NAME: &str = "FIFI_INKLING_CUDA_PREFILL_ROWS";
     if backend != TextBackend::Cuda {
         return Ok(1);
     }
-    let Some(value) = std::env::var_os(NAME) else {
-        return Ok(CUDA_PREFILL_ROWS);
-    };
-    value
-        .to_str()
-        .and_then(|text| text.parse::<usize>().ok())
-        .filter(|&rows| rows != 0)
-        .ok_or_else(|| super::bad(format!("{NAME} must be a positive row count")))
+    Ok(planned::env_positive_usize("FIFI_INKLING_CUDA_PREFILL_ROWS")?.unwrap_or(CUDA_PREFILL_ROWS))
 }
 
 fn supports_grouped_prefill(forward: &CpuForward) -> bool {
@@ -427,20 +447,13 @@ impl TextSettings {
                 }
             }
             if requested_rows > 1 {
-                // Pinned and encoded attention staging can outlive prefill.
-                let fixed = super::cuda_projection::gguf::attention::prefill::host_reserve();
-                let base = plan.host_reserve.saturating_add(fixed);
-                let (prefill_rows, host_reserve) = planned::fit_prefill(
+                plan.admit_prefill(
                     requested_rows,
                     forward.context,
-                    base,
+                    super::cuda_projection::gguf::attention::prefill::host_reserve(),
                     forward.prefill_workspace_bytes_per_row()?,
                     capacity,
                 );
-                if prefill_rows > 1 {
-                    plan.prefill_rows = prefill_rows;
-                    plan.host_reserve = host_reserve;
-                }
             }
         }
         #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]

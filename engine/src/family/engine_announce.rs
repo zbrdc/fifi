@@ -301,6 +301,58 @@ pub(crate) struct HostPrefillPlan {
     pub(crate) prefill_rows: usize,
     pub(crate) host_reserve: u64,
     pub(crate) grouped_verify: bool,
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) host_base: u64,
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) bytes_per_row: u64,
+}
+
+impl HostPrefillPlan {
+    /// Fits grouped prefill rows into `capacity` above `self.host_reserve + fixed` and records
+    /// the base/per-row figures for optional post-load upscaling.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn admit_prefill(
+        &mut self,
+        requested: usize,
+        context: usize,
+        fixed: u64,
+        per_row: u64,
+        capacity: u64,
+    ) {
+        let base = self.host_reserve.saturating_add(fixed);
+        let (rows, reserve) = fit_prefill(requested, context, base, per_row, capacity);
+        self.host_base = base;
+        self.bytes_per_row = per_row;
+        if rows > 1 {
+            self.prefill_rows = rows;
+            self.host_reserve = reserve;
+        }
+    }
+
+    /// Effective host reserve bytes for the final admitted `rows`.
+    pub(crate) fn host_reserve_for(&self, rows: usize) -> u64 {
+        #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+        if rows > self.prefill_rows && self.bytes_per_row > 0 {
+            return self
+                .host_base
+                .saturating_add((rows as u64).saturating_mul(self.bytes_per_row));
+        }
+        let _ = rows;
+        self.host_reserve
+    }
+}
+
+/// Parses an optional positive `usize` environment override, returning `BadRequest` on invalid text.
+pub(crate) fn env_positive_usize(name: &str) -> Result<Option<usize>, EngError> {
+    let Some(value) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .and_then(|text| text.parse::<usize>().ok())
+        .filter(|&rows| rows != 0)
+        .map(Some)
+        .ok_or_else(|| EngError::BadRequest(format!("{name} must be a positive row count")))
 }
 
 /// Checks host state reservation against `HostFacts` on Linux and returns the baseline plan plus
@@ -320,6 +372,10 @@ pub(crate) fn admit_host_state(
         prefill_rows: 1,
         host_reserve,
         grouped_verify: false,
+        #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+        host_base: host_reserve,
+        #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+        bytes_per_row: 0,
     };
     #[cfg(target_os = "linux")]
     if state_needs_admission || want_capacity {
@@ -373,6 +429,244 @@ pub(crate) fn fit_prefill(
         return (1, state_bytes);
     }
     (rows, state_bytes + rows as u64 * bytes_per_row)
+}
+
+/// Post-KV device and host constraints for automatic grouped-prefill row upscaling.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AutoPrefillShape {
+    /// Baseline row count preserved when larger chunks cannot fit.
+    pub(crate) floor_rows: usize,
+    /// Upper bound for automatic upscaling (power-of-two ceiling, e.g. 2,048).
+    pub(crate) max_rows: usize,
+    /// Maximum rows permitted by post-load host memory and model context.
+    pub(crate) host_cap: usize,
+    /// Model hidden width in elements.
+    pub(crate) hidden: usize,
+    /// Widest projection input width (max of hidden and attention output width).
+    pub(crate) proj_width: usize,
+    /// Peak sealed depth-attention blocks held simultaneously during banked passes.
+    pub(crate) peak_blocks: usize,
+    /// Lazy post-startup persistent GPU allocations (decode TokenWorkspace + attention prefill
+    /// arena + PlaneGemm fixups) that stay resident alongside later prefill requests.
+    pub(crate) post_startup_persistent: u64,
+    /// Minimum post-alloc free VRAM required so lazy TokenWorkspace::fits still admits resident
+    /// decode after the first prefill populates conv_pool and prefill arenas.
+    pub(crate) decode_admission_floor: u64,
+    /// Minimum free VRAM to preserve beyond peak chunk allocations.
+    pub(crate) headroom: u64,
+}
+
+/// Conservative upper bound on transient GPU bytes live during one grouped prefill chunk of
+/// `rows` rows beyond the persistent expert prefill scratch: device prompt streams (active,
+/// prelude, bank), attention/MLP/controller staging, pooled output convolutions (four pooled
+/// plus two open on a distinct tail length), resident MLP controller, and quantized projection
+/// activation planes.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) fn transient_prefill_device_bytes(
+    rows: usize,
+    hidden: usize,
+    proj_width: usize,
+    peak_blocks: usize,
+) -> Option<u64> {
+    const F32_BYTES: u64 = 4;
+    const Q8_1_BLOCK_ELEMS: u64 = 32;
+    const Q8_1_BLOCK_BYTES: u64 = 36;
+    const CONTROLLER_TILE_BYTES: u64 = 8 << 20;
+
+    let rows = u64::try_from(rows).ok()?;
+    let hidden = u64::try_from(hidden).ok()?;
+    let proj_width = u64::try_from(proj_width.max(hidden as usize)).ok()?;
+    let peak_blocks = u64::try_from(peak_blocks).ok()?;
+    // 3 * (1 + peak_blocks) prompt stream slabs + 10 (inputs/mlp/controls)
+    // + 12 (4 pooled conv sets + 2 open sets) + 3 (resident MLP controller input/output).
+    let slabs = peak_blocks
+        .checked_add(1)?
+        .checked_mul(3)?
+        .checked_add(25)?;
+    let slab_bytes = slabs
+        .checked_mul(rows)?
+        .checked_mul(hidden)?
+        .checked_mul(F32_BYTES)?;
+    // Up to 3 Q8_1 Q/K/V planes plus one output-projection plane at proj_width.
+    let q8_planes = proj_width
+        .div_ceil(Q8_1_BLOCK_ELEMS)
+        .checked_mul(Q8_1_BLOCK_BYTES)?
+        .checked_mul(rows)?
+        .checked_mul(4)?;
+    slab_bytes
+        .checked_add(q8_planes)?
+        .checked_add(CONTROLLER_TILE_BYTES)
+}
+
+/// Computes `(post_startup_persistent, decode_admission_floor)` for lazy GPU allocations made
+/// during the first prefill and first decode token (`attention::prefill` 32 MiB arena, up to three
+/// `PlaneGemm` fixup buffers at 16 MiB cap each, and `TokenWorkspace` embedding + per-visit
+/// arenas + `token_growth_reserve` when resident decode is enabled via `embed_bytes > 0`).
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) fn post_startup_gpu_reserves(
+    embed_bytes: u64,
+    unpadded_vocab: usize,
+    hidden: usize,
+    visits: usize,
+    token_growth_reserve: u64,
+) -> (u64, u64) {
+    const ATTN_PREFILL_ARENA: u64 = 32 << 20;
+    const PLANE_GEMM_FIXUPS: u64 = 3 * (16 << 20);
+    const PER_VISIT_DECODE_ARENA: u64 = 2 << 20;
+    let lazy_prefill = ATTN_PREFILL_ARENA + PLANE_GEMM_FIXUPS;
+    if embed_bytes == 0 {
+        return (lazy_prefill, lazy_prefill);
+    }
+    let logits_and_rows = (unpadded_vocab as u64)
+        .saturating_add((hidden as u64).saturating_mul(6))
+        .saturating_mul(4);
+    let token_arenas = logits_and_rows
+        .saturating_add((visits as u64).saturating_mul(PER_VISIT_DECODE_ARENA))
+        .saturating_add(4 << 20);
+    let persistent = embed_bytes
+        .saturating_add(token_arenas)
+        .saturating_add(lazy_prefill);
+    let decode_floor = persistent.saturating_add(token_growth_reserve);
+    (persistent, decode_floor)
+}
+
+/// Descending power-of-two upscale candidates strictly above `floor_rows` and at most
+/// `max_rows.min(host_cap)`.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) fn auto_prefill_candidates(shape: AutoPrefillShape) -> Vec<usize> {
+    let cap = shape.max_rows.min(shape.host_cap);
+    if cap <= shape.floor_rows || shape.floor_rows == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut candidate = 1usize << (usize::BITS - 1 - cap.leading_zeros());
+    while candidate > shape.floor_rows {
+        out.push(candidate);
+        candidate >>= 1;
+    }
+    out
+}
+
+/// Selects the widest automatic prefill row count in `floor_rows..=max_rows` whose persistent
+/// workspace plus transient chunk allocations and post-startup persistent reserves leave at least
+/// `shape.headroom` free VRAM (and preserve `shape.decode_admission_floor` for lazy resident
+/// decode admission), and whose persistent workspace is actually reserved via
+/// `reserve(rows, post_alloc_floor)`. Falls back to `shape.floor_rows` when constrained.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) fn plan_auto_prefill_rows(
+    shape: AutoPrefillShape,
+    free_vram: u64,
+    persistent_bytes: impl Fn(usize) -> Option<u64>,
+    mut reserve: impl FnMut(usize, u64) -> Result<bool, EngError>,
+) -> Result<usize, EngError> {
+    for rows in auto_prefill_candidates(shape) {
+        let Some(persistent) = persistent_bytes(rows) else {
+            continue;
+        };
+        let Some(transient) =
+            transient_prefill_device_bytes(rows, shape.hidden, shape.proj_width, shape.peak_blocks)
+        else {
+            continue;
+        };
+        let Some(prefill_floor) = transient
+            .checked_add(shape.post_startup_persistent)
+            .and_then(|b| b.checked_add(shape.headroom))
+        else {
+            continue;
+        };
+        // Four pooled conv sets (8 hidden slabs) remain resident before the first decode token.
+        let Some(conv_retained) = u64::try_from(rows)
+            .ok()
+            .and_then(|r| r.checked_mul(u64::try_from(shape.hidden).ok()?))
+            .and_then(|n| n.checked_mul(8 * 4))
+        else {
+            continue;
+        };
+        let Some(decode_floor) = shape.decode_admission_floor.checked_add(conv_retained) else {
+            continue;
+        };
+        let post_alloc_floor = prefill_floor.max(decode_floor);
+        let Some(total_needed) = persistent.checked_add(post_alloc_floor) else {
+            continue;
+        };
+        if total_needed <= free_vram && reserve(rows, post_alloc_floor)? {
+            return Ok(rows);
+        }
+    }
+    Ok(shape.floor_rows)
+}
+
+/// Inputs passed from startup to the CUDA backend for optional post-KV prefill-row upscaling.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) struct AutoPrefillRequest<'a> {
+    pub(crate) floor_rows: usize,
+    pub(crate) max_rows: usize,
+    pub(crate) plan: &'a HostPrefillPlan,
+}
+
+/// Computes the post-load host row cap for automatic upscaling against live free host memory.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) fn post_load_host_prefill_cap(
+    plan: &HostPrefillPlan,
+    max_rows: usize,
+    context: usize,
+    label: &'static str,
+    subject: &'static str,
+) -> usize {
+    if plan.bytes_per_row == 0 {
+        return plan.prefill_rows;
+    }
+    let Some(live_free) = probe_host_free(label, subject) else {
+        return plan.prefill_rows;
+    };
+    let (rows, _) = fit_prefill(
+        max_rows,
+        context,
+        plan.host_base,
+        plan.bytes_per_row,
+        live_free,
+    );
+    rows.max(plan.prefill_rows)
+}
+
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+impl AutoPrefillRequest<'_> {
+    /// Plans and reserves an upscaled prefill row count on device, bounded by live host RAM,
+    /// `context`, `row_cap`, post-startup lazy reserves, and post-KV `free_vram`.
+    pub(crate) fn plan_on_device(
+        &self,
+        [context, row_cap, hidden, proj_width, peak_blocks]: [usize; 5],
+        [
+            free_vram,
+            post_startup_persistent,
+            decode_admission_floor,
+            headroom,
+        ]: [u64; 4],
+        persistent_bytes: impl Fn(usize) -> Option<u64>,
+        reserve: impl FnMut(usize, u64) -> Result<bool, EngError>,
+    ) -> Result<usize, EngError> {
+        let host_cap = post_load_host_prefill_cap(
+            self.plan,
+            self.max_rows,
+            context,
+            "Inkling prefill rows",
+            "Inkling",
+        )
+        .min(row_cap);
+        let shape = AutoPrefillShape {
+            floor_rows: self.floor_rows,
+            max_rows: self.max_rows,
+            host_cap,
+            hidden,
+            proj_width,
+            peak_blocks,
+            post_startup_persistent,
+            decode_admission_floor,
+            headroom,
+        };
+        plan_auto_prefill_rows(shape, free_vram, persistent_bytes, reserve)
+    }
 }
 
 /// Plans the served context across optional host and device memory budgets `(free, fixed, per_pos)`
@@ -786,5 +1080,158 @@ mod tests {
         assert_eq!(fit_grouped_verify(200, 80, 60, 40, 299), None);
         assert_eq!(fit_grouped_verify(200, 150, 60, 40, 350), Some(350));
         assert_eq!(fit_grouped_verify(200, 0, u64::MAX, 40, u64::MAX), None);
+    }
+
+    #[test]
+    fn auto_prefill_planner_scales_up_when_free_vram_allows_and_falls_back_under_pressure() {
+        let mib = 1u64 << 20;
+        let gib = 1u64 << 30;
+        // Realistic Inkling-2-Mini post-startup lazy reserves (Q6_K embed ~362 MiB, 48 visits,
+        // ~558 MiB token_growth_reserve, 32 MiB attn prefill arena, 48 MiB PlaneGemm fixups).
+        let (post_persistent, decode_floor) =
+            post_startup_gpu_reserves(362 * mib, 200_058, 2_304, 48, 558 * mib);
+        let shape = AutoPrefillShape {
+            floor_rows: 512,
+            max_rows: 2_048,
+            host_cap: 2_048,
+            hidden: 2_304,
+            proj_width: 3_072,
+            peak_blocks: 12,
+            post_startup_persistent: post_persistent,
+            decode_admission_floor: decode_floor,
+            headroom: 320 * mib,
+        };
+        // Persistent arena + gemm_q scratch scales linearly with rows (~583 MiB at 2048).
+        let persistent = |rows: usize| Some((rows as u64) * 298_000);
+        let transient_2048 = transient_prefill_device_bytes(2_048, 2_304, 3_072, 12).unwrap();
+        let transient_1024 = transient_prefill_device_bytes(1_024, 2_304, 3_072, 12).unwrap();
+        assert!(transient_2048 > 1_100 * mib && transient_2048 < 1_300 * mib);
+        assert!(transient_1024 < transient_2048);
+
+        // 256K (~7.8 GiB free) and 512K (~3.6 GiB free) on 24 GiB card both admit 2048.
+        let floor_2048 = (transient_2048 + post_persistent + shape.headroom)
+            .max(decode_floor + 2_048 * 2_304 * 32);
+        for free in [7_800 * mib, 3_600 * mib] {
+            let mut reserved = Vec::new();
+            let chosen = plan_auto_prefill_rows(shape, free, persistent, |rows, floor| {
+                reserved.push((rows, floor));
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(chosen, 2_048);
+            assert_eq!(reserved, [(2_048, floor_2048)]);
+        }
+
+        // Mid-range card (~2.05 GiB free): 2048 would risk Request-2 OOM after TokenWorkspace,
+        // so planner steps down to 1024.
+        let chosen =
+            plan_auto_prefill_rows(shape, 2_050 * mib, persistent, |_, _| Ok(true)).unwrap();
+        assert_eq!(chosen, 1_024);
+
+        // Tight card (~1.2 GiB free): even 1024 would jeopardize TokenWorkspace::fits -> 512 floor.
+        let mut tried = Vec::new();
+        let chosen = plan_auto_prefill_rows(shape, 1_200 * mib, persistent, |rows, _| {
+            tried.push(rows);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(chosen, 512);
+        assert!(tried.is_empty());
+
+        // Exact boundary for 1024 and 1 byte below it.
+        let floor_1024 = (transient_1024 + post_persistent + shape.headroom)
+            .max(decode_floor + 1_024 * 2_304 * 32);
+        let exact_1024 = persistent(1_024).unwrap() + floor_1024;
+        assert_eq!(
+            plan_auto_prefill_rows(shape, exact_1024, persistent, |_, _| Ok(true)).unwrap(),
+            1_024
+        );
+        assert_eq!(
+            plan_auto_prefill_rows(shape, exact_1024 - 1, persistent, |_, _| Ok(true)).unwrap(),
+            512
+        );
+
+        // Driver granularity declines 2048 reservation -> steps down to 1024, then 512.
+        let mut tried = Vec::new();
+        let chosen = plan_auto_prefill_rows(shape, 8 * gib, persistent, |rows, _| {
+            tried.push(rows);
+            Ok(rows <= 1_024)
+        })
+        .unwrap();
+        assert_eq!(chosen, 1_024);
+        assert_eq!(tried, [2_048, 1_024]);
+
+        let mut tried = Vec::new();
+        let chosen = plan_auto_prefill_rows(shape, 8 * gib, persistent, |rows, _| {
+            tried.push(rows);
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(chosen, 512);
+        assert_eq!(tried, [2_048, 1_024]);
+
+        // Host RAM / context cap bounds upscale candidates, and usize::MAX does not overflow.
+        assert_eq!(
+            auto_prefill_candidates(AutoPrefillShape {
+                host_cap: 1_536,
+                ..shape
+            }),
+            [1_024]
+        );
+        assert!(
+            auto_prefill_candidates(AutoPrefillShape {
+                host_cap: 512,
+                ..shape
+            })
+            .is_empty()
+        );
+        assert!(
+            !auto_prefill_candidates(AutoPrefillShape {
+                max_rows: usize::MAX,
+                host_cap: usize::MAX,
+                ..shape
+            })
+            .is_empty()
+        );
+
+        // Overflow safety: pathological headroom safely returns floor_rows.
+        let chosen = plan_auto_prefill_rows(
+            AutoPrefillShape {
+                headroom: u64::MAX,
+                ..shape
+            },
+            u64::MAX,
+            persistent,
+            |_, _| Ok(true),
+        )
+        .unwrap();
+        assert_eq!(chosen, 512);
+
+        // HostPrefillPlan::admit_prefill and host_reserve_for track effective host reserve.
+        let mut host_plan = HostPrefillPlan {
+            prefill_rows: 1,
+            host_reserve: 1_000,
+            grouped_verify: false,
+            host_base: 1_000,
+            bytes_per_row: 0,
+        };
+        host_plan.admit_prefill(512, 262_144, 500, 100, 100_000);
+        assert_eq!(host_plan.prefill_rows, 512);
+        assert_eq!(host_plan.host_reserve_for(512), 1_500 + 512 * 100);
+        assert_eq!(host_plan.host_reserve_for(2_048), 1_500 + 2_048 * 100);
+        let req = AutoPrefillRequest {
+            floor_rows: host_plan.prefill_rows,
+            max_rows: 2_048,
+            plan: &host_plan,
+        };
+        let chosen = req
+            .plan_on_device(
+                [262_144, 1_024, 2_304, 3_072, 12],
+                [8 * gib, post_persistent, decode_floor, 320 * mib],
+                persistent,
+                |_, _| Ok(true),
+            )
+            .unwrap();
+        assert!(chosen == 1_024 || chosen == 512);
     }
 }
