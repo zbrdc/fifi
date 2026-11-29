@@ -32,6 +32,11 @@ _Static_assert(sizeof(inference_cuda_gelu_ffn_args) == 32 && offsetof(inference_
 int inference_cuda_gelu_ffn_launch(const inference_cuda_gelu_ffn_args *args, void *stream,
                                    int *out_stage);
 
+/* Fused GELU-tanh gated activation + q8_1 row quantization (padded to 512 elements per row).
+ * args->out is block_q8_1 [m][ceil(n/512)*16]; m is 1..=64; rounded_q8 is 0 or 1. */
+int inference_cuda_gelu_ffn_q8_launch_mode(const inference_cuda_gelu_ffn_args *args, void *stream,
+                                           int *out_stage, int rounded_q8);
+
 #ifdef __cplusplus
 }
 #endif

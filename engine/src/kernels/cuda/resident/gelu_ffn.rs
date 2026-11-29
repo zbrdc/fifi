@@ -12,7 +12,10 @@ use crate::EngError;
 use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
-use crate::kernels::cuda::native::resident::gelu_ffn::{GeluFfnRaw, gelu_ffn_launch};
+use crate::kernels::cuda::native::resident::gelu_ffn::{
+    GeluFfnRaw, gelu_ffn_launch, gelu_ffn_q8_launch,
+};
+use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 
 pub(crate) struct GeluFfnCall<'b> {
     pub(crate) out: DeviceRange<'b>,
@@ -31,6 +34,61 @@ impl CudaContext {
         self.ensure_usable()?;
         let raw = self.plan_gelu_ffn(&call)?;
         self.launch_on(stream, |stream_raw| gelu_ffn_launch(stream_raw, &raw))
+    }
+
+    /// Fused GELU-tanh gated activation + `block_q8_1` row quantization (1..=64 rows),
+    /// bit-exact with `gelu_ffn` followed by `quantize_q8_1`.
+    pub(crate) fn gelu_ffn_q8(
+        &self,
+        stream: &DeviceStream,
+        call: GeluFfnCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let raw = self.plan_gelu_ffn_q8(&call)?;
+        self.launch_on(stream, |stream_raw| gelu_ffn_q8_launch(stream_raw, &raw))
+    }
+
+    fn plan_gelu_ffn_q8<'b>(&self, call: &GeluFfnCall<'b>) -> Result<GeluFfnRaw<'b>, EngError> {
+        let out_raw = self.raw_range(&call.out)?;
+        let gate_raw = self.raw_range(&call.gate)?;
+        let up_raw = self.raw_range(&call.up)?;
+        if !(1..=64).contains(&call.m) {
+            return Err(EngError::BadRequest(format!(
+                "the gelu_ffn_q8 takes 1 to 64 rows, got {}",
+                call.m
+            )));
+        }
+        if !(32..=65_536).contains(&call.n) || !call.n.is_multiple_of(32) {
+            return Err(EngError::BadRequest(format!(
+                "the gelu_ffn_q8 needs n a multiple of 32 in 32..=65536, got {}",
+                call.n
+            )));
+        }
+        let in_bytes = call
+            .m
+            .checked_mul(call.n)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| EngError::BadRequest("the gelu_ffn_q8 size overflows".to_owned()))?;
+        let out_bytes = q8_1_bytes(call.n, call.m)
+            .ok_or_else(|| EngError::BadRequest("the gelu_ffn_q8 q8 size overflows".to_owned()))?;
+        require_fit("out", &call.out, out_bytes, 4)?;
+        require_fit("gate", &call.gate, in_bytes, 4)?;
+        require_fit("up", &call.up, in_bytes, 4)?;
+        require_apart(
+            &Claim::of("out", &call.out, out_bytes),
+            &Claim::of("gate", &call.gate, in_bytes),
+        )?;
+        require_apart(
+            &Claim::of("out", &call.out, out_bytes),
+            &Claim::of("up", &call.up, in_bytes),
+        )?;
+        Ok(GeluFfnRaw {
+            out: out_raw,
+            gate: gate_raw,
+            up: up_raw,
+            m: call.m,
+            n: call.n,
+        })
     }
 
     fn plan_gelu_ffn<'b>(&self, call: &GeluFfnCall<'b>) -> Result<GeluFfnRaw<'b>, EngError> {

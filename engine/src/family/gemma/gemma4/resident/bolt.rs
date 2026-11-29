@@ -2477,25 +2477,38 @@ impl Bolt {
             &sc.q8_hidden,
             m,
         )?;
-        ctx.gelu_ffn(
-            stream,
-            GeluFfnCall {
-                out: sc.mixed.buf.range(0, m * FFN * 4)?,
-                gate: sc.gate.buf.range(0, m * FFN * 4)?,
-                up: sc.up.buf.range(0, m * FFN * 4)?,
-                m,
-                n: FFN,
-            },
-        )?;
-        ctx.quantize_q8_1(
-            stream,
-            QuantizeCall {
-                x: sc.mixed.buf.range(0, m * FFN * 4)?,
-                y: sc.q8_mixed.range(0, sc.q8_mixed.bytes())?,
-                k: FFN,
-                ncols: m,
-            },
-        )?;
+        if m <= 64 && !on_tensor_cores(std::iter::once(layer.ffn_down.quant()), m) {
+            ctx.gelu_ffn_q8(
+                stream,
+                GeluFfnCall {
+                    out: sc.q8_mixed.range(0, sc.q8_mixed.bytes())?,
+                    gate: sc.gate.buf.range(0, m * FFN * 4)?,
+                    up: sc.up.buf.range(0, m * FFN * 4)?,
+                    m,
+                    n: FFN,
+                },
+            )?;
+        } else {
+            ctx.gelu_ffn(
+                stream,
+                GeluFfnCall {
+                    out: sc.mixed.buf.range(0, m * FFN * 4)?,
+                    gate: sc.gate.buf.range(0, m * FFN * 4)?,
+                    up: sc.up.buf.range(0, m * FFN * 4)?,
+                    m,
+                    n: FFN,
+                },
+            )?;
+            ctx.quantize_q8_1(
+                stream,
+                QuantizeCall {
+                    x: sc.mixed.buf.range(0, m * FFN * 4)?,
+                    y: sc.q8_mixed.range(0, sc.q8_mixed.bytes())?,
+                    k: FFN,
+                    ncols: m,
+                },
+            )?;
+        }
         self.project_group(
             &[("", &layer.ffn_down, &sc.down)],
             &sc.mixed,
@@ -2602,27 +2615,40 @@ impl Bolt {
             },
         )?;
         self.matvec(&layer.ple_gate, PLE, &sc.q8_hidden, &sc.ple_nrm, m)?;
-        ctx.gelu_ffn(
-            stream,
-            GeluFfnCall {
-                out: sc.ple_tbl.buf.range(0, m * PLE * 4)?,
-                gate: sc.ple_nrm.buf.range(0, m * PLE * 4)?,
-                up: sc.ple_mixed.buf.range(0, m * PLE * 4)?,
-                m,
-                n: PLE,
-            },
-        )?;
-        self.trace(pos, &format!("L{index}_plegate"), &sc.ple_nrm, m * PLE * 4);
-        self.trace(pos, &format!("L{index}_plemix"), &sc.ple_tbl, m * PLE * 4);
-        ctx.quantize_q8_1(
-            stream,
-            QuantizeCall {
-                x: sc.ple_tbl.buf.range(0, m * PLE * 4)?,
-                y: sc.q8_ple_mixed.range(0, sc.q8_ple_mixed.bytes())?,
-                k: PLE,
-                ncols: m,
-            },
-        )?;
+        if m <= 64 && trace_dir().is_none() {
+            ctx.gelu_ffn_q8(
+                stream,
+                GeluFfnCall {
+                    out: sc.q8_ple_mixed.range(0, sc.q8_ple_mixed.bytes())?,
+                    gate: sc.ple_nrm.buf.range(0, m * PLE * 4)?,
+                    up: sc.ple_mixed.buf.range(0, m * PLE * 4)?,
+                    m,
+                    n: PLE,
+                },
+            )?;
+        } else {
+            ctx.gelu_ffn(
+                stream,
+                GeluFfnCall {
+                    out: sc.ple_tbl.buf.range(0, m * PLE * 4)?,
+                    gate: sc.ple_nrm.buf.range(0, m * PLE * 4)?,
+                    up: sc.ple_mixed.buf.range(0, m * PLE * 4)?,
+                    m,
+                    n: PLE,
+                },
+            )?;
+            self.trace(pos, &format!("L{index}_plegate"), &sc.ple_nrm, m * PLE * 4);
+            self.trace(pos, &format!("L{index}_plemix"), &sc.ple_tbl, m * PLE * 4);
+            ctx.quantize_q8_1(
+                stream,
+                QuantizeCall {
+                    x: sc.ple_tbl.buf.range(0, m * PLE * 4)?,
+                    y: sc.q8_ple_mixed.range(0, sc.q8_ple_mixed.bytes())?,
+                    k: PLE,
+                    ncols: m,
+                },
+            )?;
+        }
         self.matvec(&layer.ple_proj, HIDDEN, &sc.q8_ple_mixed, &sc.proj, m)?;
         self.trace(pos, &format!("L{index}_pled"), &sc.proj, m * HIDDEN * 4);
         self.norm_rows_f32(
