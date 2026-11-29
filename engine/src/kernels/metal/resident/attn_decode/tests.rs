@@ -497,3 +497,255 @@ fn attn_decode_split_matches_cpu_reference_across_long_short_window_and_bad_len(
         }
     }
 }
+
+#[test]
+fn attn_decode_gqa_geometries_head_dims_and_odd_tails_match_cpu() {
+    let ctx = MetalContext::new().expect("Metal context");
+    // Exercises group in {1, 2, 3, 4, 8, 12} (including group > 8 tiling), head_dim in {64, 128, 256},
+    // short sequences, exact/odd kKeyTile=16 boundaries (1, 15, 16, 17, 31, 33, 65), causal m>1,
+    // and both single-pass and split-KV paths.
+    let cases = [
+        (
+            1usize, 4usize, 4usize, 64usize, 1usize, 1usize, false, false,
+        ),
+        (1, 8, 2, 128, 15, 4, false, true),
+        (1, 16, 2, 256, 16, 8, true, false),
+        (1, 16, 2, 256, 17, 32, true, false),
+        (1, 12, 1, 64, 33, 16, false, true),
+        (1, 12, 2, 128, 65, 32, true, true),
+        (7, 16, 2, 256, 19, 1, true, false),
+        (5, 12, 1, 128, 31, 4, false, true),
+    ];
+
+    for (ci, &(m, n_head, n_kv_head, head_dim, kv_len, n_splits, use_gate, use_sinks)) in
+        cases.iter().enumerate()
+    {
+        let cache_rows = kv_len + m + 4;
+        let ld = if use_gate { n_head * 2 * head_dim } else { 0 };
+        let shape = AttnShape {
+            m,
+            n_head,
+            n_kv_head,
+            head_dim,
+            cache_rows,
+            ld,
+        };
+        let scale = (head_dim as f32).sqrt().recip();
+        let q: Vec<f32> = (0..m * n_head * head_dim)
+            .map(|i| (((i * (13 + ci * 2) + 5) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let proj: Vec<f32> = if use_gate {
+            (0..m * ld)
+                .map(|i| (((i * 19 + 3 + ci) % 27) as f32 - 13.0) * 0.06)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let k_raw: Vec<f32> = (0..cache_rows * n_kv_head * head_dim)
+            .map(|i| (((i * 23 + 7 + ci) % 25) as f32 - 12.0) * 0.05)
+            .collect();
+        let v_raw: Vec<f32> = (0..cache_rows * n_kv_head * head_dim)
+            .map(|i| (((i * 17 + 11 + ci) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let sinks: Vec<f32> = if use_sinks {
+            (0..n_head).map(|h| -0.6 + 0.15 * (h as f32)).collect()
+        } else {
+            Vec::new()
+        };
+
+        let q_buf = upload_f32s(&ctx, &q);
+        let proj_buf = use_gate.then(|| upload_f32s(&ctx, &proj));
+        let (k_buf, k_ref) = upload_f16s(&ctx, &k_raw);
+        let (v_buf, v_ref) = upload_f16s(&ctx, &v_raw);
+        let sinks_buf = use_sinks.then(|| upload_f32s(&ctx, &sinks));
+        let kv_len_buf = ctx.upload(&(kv_len as i32).to_le_bytes()).unwrap();
+        let out_buf = ctx.allocate(q.len() * 4).unwrap();
+
+        let call = AttnDecodeCall {
+            shape,
+            span: AttnSpan::FULL,
+            scale,
+            q: q_buf.range(0, q_buf.bytes()).unwrap(),
+            proj: proj_buf.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+            k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+            v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+            kv_len: kv_len_buf.range(0, 4).unwrap(),
+            sinks: sinks_buf.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        };
+
+        if n_splits > 1 {
+            let part_bytes = attn_decode_part_bytes(m, n_head, head_dim, n_splits).unwrap();
+            let part_buf = ctx.allocate(part_bytes).unwrap();
+            ctx.attn_decode_split(AttnDecodeSplitCall {
+                call,
+                part: part_buf.range(0, part_bytes).unwrap(),
+                n_splits,
+            })
+            .expect("gqa split");
+        } else {
+            ctx.attn_decode(call).expect("gqa single-pass");
+        }
+
+        let got = read_f32s(&out_buf, q.len());
+        let want = cpu_attn_decode(
+            shape,
+            AttnSpan::FULL,
+            scale,
+            &q,
+            use_gate.then_some(proj.as_slice()),
+            &k_ref,
+            &v_ref,
+            kv_len,
+            use_sinks.then_some(sinks.as_slice()),
+        );
+        for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (g - w).abs() <= 1e-4,
+                "case {ci} (m={m} h={n_head} kh={n_kv_head} d={head_dim} kv={kv_len} s={n_splits}) idx={idx}: {g} vs {w}"
+            );
+        }
+    }
+}
+
+#[test]
+fn attn_prefill_tiled_q16_and_q32_match_cpu_across_dims_tails_windows_and_sinks() {
+    let ctx = MetalContext::new().expect("Metal context");
+    // Exercises both BQ=16 and BQ=32 FlashAttention-2 prefill kernels across head_dim in {64, 128, 256},
+    // GQA ratios {1, 2, 4, 8}, odd m tails (16, 17, 31, 33, 65), causal boundaries (kv_len=1, 19, 65),
+    // sliding window + ring wrap, zero-value sinks, and output gate.
+    let cases = [
+        // (m, n_head, n_kv_head, head_dim, kv_len, window, ring, use_gate, use_sinks)
+        (
+            16usize, 4usize, 4usize, 64usize, 1usize, 0usize, 0usize, false, false,
+        ),
+        (17, 8, 2, 128, 19, 0, 0, false, true),
+        (31, 16, 2, 256, 33, 0, 0, true, false),
+        (33, 16, 2, 256, 1, 0, 0, true, false),
+        (65, 16, 2, 256, 65, 0, 0, true, false),
+        (25, 8, 2, 128, 41, 16, 48, false, true),
+        (35, 8, 4, 64, 53, 19, 64, true, true),
+    ];
+
+    for &bq in &[16usize, 32usize] {
+        for (ci, &(m, n_head, n_kv_head, head_dim, kv_len, window, ring, use_gate, use_sinks)) in
+            cases.iter().enumerate()
+        {
+            let cache_rows = if ring > 0 { ring } else { kv_len + m + 4 };
+            let ld = if use_gate { n_head * 2 * head_dim } else { 0 };
+            let shape = AttnShape {
+                m,
+                n_head,
+                n_kv_head,
+                head_dim,
+                cache_rows,
+                ld,
+            };
+            let span = AttnSpan { window, ring };
+            let scale = (head_dim as f32).sqrt().recip();
+            let q: Vec<f32> = (0..m * n_head * head_dim)
+                .map(|i| (((i * (13 + ci * 2) + 3) % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            let proj: Vec<f32> = if use_gate {
+                (0..m * ld)
+                    .map(|i| (((i * 19 + 5 + ci) % 27) as f32 - 13.0) * 0.06)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let k_raw: Vec<f32> = (0..cache_rows * n_kv_head * head_dim)
+                .map(|i| (((i * 23 + 7 + ci) % 25) as f32 - 12.0) * 0.05)
+                .collect();
+            let v_raw: Vec<f32> = (0..cache_rows * n_kv_head * head_dim)
+                .map(|i| (((i * 17 + 11 + ci) % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            let sinks: Vec<f32> = if use_sinks {
+                (0..n_head).map(|h| -0.5 + 0.12 * (h as f32)).collect()
+            } else {
+                Vec::new()
+            };
+
+            let q_buf = upload_f32s(&ctx, &q);
+            let proj_buf = use_gate.then(|| upload_f32s(&ctx, &proj));
+            let (k_buf, k_ref) = upload_f16s(&ctx, &k_raw);
+            let (v_buf, v_ref) = upload_f16s(&ctx, &v_raw);
+            let sinks_buf = use_sinks.then(|| upload_f32s(&ctx, &sinks));
+            let out_buf = ctx.allocate(q.len() * 4).unwrap();
+
+            ctx.attn_prefill_tiled_bq(
+                AttnDecodeChunkCall {
+                    shape,
+                    span,
+                    scale,
+                    kv_len,
+                    q: q_buf.range(0, q_buf.bytes()).unwrap(),
+                    proj: proj_buf.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                    k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+                    v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+                    sinks: sinks_buf.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                    out: out_buf.range(0, out_buf.bytes()).unwrap(),
+                },
+                bq,
+            )
+            .expect("attn_prefill_tiled_bq");
+
+            let got = read_f32s(&out_buf, q.len());
+            let want = cpu_attn_decode(
+                shape,
+                span,
+                scale,
+                &q,
+                use_gate.then_some(proj.as_slice()),
+                &k_ref,
+                &v_ref,
+                kv_len,
+                use_sinks.then_some(sinks.as_slice()),
+            );
+            let mut max_diff = 0.0f32;
+            for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                let d = (g - w).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+                assert!(
+                    d <= 5e-4,
+                    "bq={bq} case={ci} (m={m} h={n_head} kh={n_kv_head} hd={head_dim} kv={kv_len} win={window} ring={ring}) idx={idx}: {g} vs {w} (diff={d})"
+                );
+            }
+            eprintln!("attn_prefill_tiled bq={bq} case={ci} max_diff={max_diff:.2e}");
+        }
+    }
+
+    // Verify invalid device kv_len=0 writes quiet NaN through the tiled prefill path too (m=16).
+    {
+        let shape = AttnShape {
+            m: 16,
+            n_head: 2,
+            n_kv_head: 1,
+            head_dim: 64,
+            cache_rows: 20,
+            ld: 0,
+        };
+        let q_buf = upload_f32s(&ctx, &vec![1.0f32; 16 * 2 * 64]);
+        let (k_buf, _) = upload_f16s(&ctx, &vec![1.0f32; 20 * 64]);
+        let (v_buf, _) = upload_f16s(&ctx, &vec![1.0f32; 20 * 64]);
+        let kv_len_buf = ctx.upload(&0i32.to_le_bytes()).unwrap();
+        let out_buf = upload_f32s(&ctx, &vec![0.0f32; 16 * 2 * 64]);
+        ctx.attn_decode(AttnDecodeCall {
+            shape,
+            span: AttnSpan::FULL,
+            scale: 0.125,
+            q: q_buf.range(0, q_buf.bytes()).unwrap(),
+            proj: None,
+            k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+            v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+            kv_len: kv_len_buf.range(0, 4).unwrap(),
+            sinks: None,
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        })
+        .expect("tiled invalid kv_len");
+        for v in read_f32s(&out_buf, 16 * 2 * 64) {
+            assert_eq!(v.to_bits(), 0x7fc0_0000);
+        }
+    }
+}

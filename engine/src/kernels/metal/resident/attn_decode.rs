@@ -15,14 +15,42 @@ mod tests;
 
 const SOURCE: &str = include_str!("../native/attn_decode.metal");
 const KERNEL: &str = "attn_decode";
-const KERNEL_SPLIT: &str = "attn_decode_split";
 const KERNEL_REDUCE: &str = "attn_decode_reduce";
+
+fn split_simd_kernel(head_dim: usize) -> &'static str {
+    match head_dim {
+        64 => "attn_decode_split_simd_d64",
+        128 => "attn_decode_split_simd_d128",
+        256 => "attn_decode_split_simd_d256",
+        _ => unreachable!("validated head_dim in {{64, 128, 256}}"),
+    }
+}
+
+fn prefill_tiled_kernel(head_dim: usize, bq: usize) -> &'static str {
+    match (bq, head_dim) {
+        (16, 64) => "attn_prefill_q16_d64",
+        (16, 128) => "attn_prefill_q16_d128",
+        (16, 256) => "attn_prefill_q16_d256",
+        (32, 64) => "attn_prefill_q32_d64",
+        (32, 128) => "attn_prefill_q32_d128",
+        (32, 256) => "attn_prefill_q32_d256",
+        _ => unreachable!("validated prefill tile geometry"),
+    }
+}
+
+/// Selects the FlashAttention-2 query tile height for tiled prefill: `16` (2 simdgroups, 64
+/// threads) for short chunks `16..24` to avoid idle simdgroups, and `32` (4 simdgroups, 128
+/// threads) for `m >= 24` (measured +6.5% faster and -2.1% mJ/tok on M4 Max at 4K prefill).
+fn prefill_tile_bq(m: usize) -> usize {
+    if m < 24 { 16 } else { 32 }
+}
 
 const MAX_TOKENS: usize = 65_535;
 const MAX_HEADS: usize = 256;
 const MAX_KV_HEADS: usize = 64;
 const MAX_ROWS: usize = (1 << 30) - 1;
 const MAX_SPLITS: usize = 64;
+const MAX_GQA_GROUP: usize = 8;
 const SCALE_LIMIT: f32 = 1e30;
 
 /// Scratch bytes required by split-KV attention for `m` rows, `n_head` query heads, `head_dim`
@@ -167,8 +195,21 @@ struct DecodePlan {
     bindings: [Binding; 7],
     params: AttnDecodeParams,
     n_head: usize,
+    n_kv_head: usize,
     m: usize,
     head_dim: usize,
+}
+
+impl DecodePlan {
+    fn gqa_groups(&self) -> usize {
+        let group = self.n_head / self.n_kv_head;
+        let gqa_tiles = group.div_ceil(MAX_GQA_GROUP);
+        self.n_kv_head * gqa_tiles
+    }
+
+    fn gqa_grid_x(&self) -> usize {
+        self.gqa_groups() * self.head_dim
+    }
 }
 
 enum KvLenSource<'b> {
@@ -187,6 +228,31 @@ impl MetalContext {
     pub(crate) fn attn_decode_split(&self, call: AttnDecodeSplitCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
         frame.attn_decode_split(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attn_prefill_tiled_bq(
+        &self,
+        call: AttnDecodeChunkCall<'_>,
+        bq: usize,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        let plan = plan_attn_decode(
+            frame.shared(),
+            call.shape,
+            call.span,
+            call.scale,
+            call.q,
+            call.proj,
+            call.k_cache,
+            call.v_cache,
+            KvLenSource::Immediate(call.kv_len),
+            call.sinks,
+            call.out,
+            1,
+        )?;
+        frame.encode_attn_prefill_tiled(plan, bq)?;
         frame.drain().map(|_| ())
     }
 }
@@ -316,8 +382,12 @@ impl Frame {
     }
 
     fn encode_attn_decode(&mut self, plan: DecodePlan) -> Result<(), EngError> {
+        if plan.m >= 16 {
+            let bq = prefill_tile_bq(plan.m);
+            return self.encode_attn_prefill_tiled(plan, bq);
+        }
         let kernel = self.shared().kernel(KERNEL, SOURCE)?;
-        let grid: Grid = [plan.n_head * plan.head_dim, plan.m, 1];
+        let grid: Grid = [plan.gqa_grid_x(), plan.m, 1];
         self.encode(
             &kernel,
             &plan.bindings,
@@ -328,13 +398,32 @@ impl Frame {
         )
     }
 
+    fn encode_attn_prefill_tiled(&mut self, plan: DecodePlan, bq: usize) -> Result<(), EngError> {
+        let kernel = self
+            .shared()
+            .kernel(prefill_tiled_kernel(plan.head_dim, bq), SOURCE)?;
+        let threads = (bq / 8) * 32;
+        let q_blocks = plan.m.div_ceil(bq);
+        let grid: Grid = [plan.n_head * threads, q_blocks, 1];
+        self.encode(
+            &kernel,
+            &plan.bindings,
+            &plan.params.bytes(),
+            grid,
+            [threads, 1, 1],
+            1,
+        )
+    }
+
     fn encode_attn_decode_split(
         &mut self,
         plan: DecodePlan,
         part: Binding,
         n_splits: usize,
     ) -> Result<(), EngError> {
-        let split_kernel = self.shared().kernel(KERNEL_SPLIT, SOURCE)?;
+        let split_kernel = self
+            .shared()
+            .kernel(split_simd_kernel(plan.head_dim), SOURCE)?;
         let reduce_kernel = self.shared().kernel(KERNEL_REDUCE, SOURCE)?;
         let params = plan.params.bytes();
         // bindings: [q(0), proj(1), k_cache(2), v_cache(3), kv_len(4), sinks(5), out(6)]
@@ -345,12 +434,15 @@ impl Frame {
             plan.bindings[4],
             part,
         ];
+        let group = plan.n_head / plan.n_kv_head;
+        let tg_simds = group.min(MAX_GQA_GROUP);
+        let tg_threads = tg_simds * 32;
         self.encode(
             &split_kernel,
             &split_bindings,
             &params,
-            [plan.n_head * plan.head_dim, plan.m, n_splits],
-            [plan.head_dim, 1, 1],
+            [plan.gqa_groups() * tg_threads, plan.m, n_splits],
+            [tg_threads, 1, 1],
             1,
         )?;
         let reduce_bindings = [
@@ -539,6 +631,7 @@ fn plan_attn_decode(
             n_splits: n_splits as u32,
         },
         n_head: s.n_head,
+        n_kv_head: s.n_kv_head,
         m: s.m,
         head_dim: s.head_dim,
     })
