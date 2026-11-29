@@ -185,6 +185,8 @@ pub(crate) mod recipe;
     reason = "host builds compile and test the multi-layout graph budget policy; CUDA families adopt ReplayTable incrementally"
 )]
 pub(crate) mod replay;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) mod route;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")

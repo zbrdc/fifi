@@ -27,7 +27,7 @@ use crate::family::{
     decode_step::run_report::prefix_lookup,
     engine_announce::{bounded_context, spawn_planned_engine},
     executor::{EitherExecutor, ExecutorOps, GenerationState, SerialDecode},
-    kv_disk::{DiskOwner, DiskParts, HostStoreDisk, PUMP_EMIT_BYTES, Resolved},
+    kv_disk::{DiskOwner, DiskParts, HostStoreDisk, PUMP_EMIT_BYTES},
     pooled_sessions::{PartHost, PooledSessions},
     project::Projector,
     project::cuda::{BorrowedLoader, CudaWeights, served_admission},
@@ -35,12 +35,12 @@ use crate::family::{
     qwen::sensenova::RopePlan,
     sampler::Sampler,
     session::{
-        DecodeSession, Kept, Limits, PrefixIdentity, PrefixStore, SaveKind, StoreLimits,
-        TokenStepper, shadow_block_lcp_enabled,
+        DecodeSession, Kept, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper,
+        shadow_block_lcp_enabled,
     },
     session_park::{AnchorKind, SessionParkStore, SessionParkTelemetry, SingleEngineGuard},
     step::state::{SnapshotShape, StateSnapshot},
-    step::state_disk::{StateFamily, TIER_LABEL},
+    step::state_disk::{DiskPlan, StateFamily, TIER_LABEL},
     step::stepper::{DeviceStep, DeviceStepper, ShortlistIo},
 };
 use crate::kernels::cuda::CudaContext;
@@ -171,15 +171,6 @@ pub(crate) fn pools_sessions(max_seqs: Option<usize>, dflash2: bool) -> bool {
     !dflash2 && step_pooled_sessions_from_env() && max_seqs.is_some_and(|n| n > 1)
 }
 
-/// What a pooled card start needs to keep its saved prefixes on disk: the tier's directory and
-/// bounds, why it is on, and the checkpoint, tokenizer and template digests its entries are named
-/// by.
-pub(crate) struct CardDisk {
-    pub(crate) resolved: Resolved,
-    pub(crate) origin: &'static str,
-    pub(crate) identity: PrefixIdentity,
-}
-
 /// Like [`start`], optionally hosting up to `max_seqs` concurrent sessions through
 /// [`PooledSessions`] with batched multi-sequence decode windows and a host [`PrefixStore`]
 /// bounded by `prefix_limits`, with the disk tier of `disk` behind it. The single-session card
@@ -198,7 +189,7 @@ pub(crate) fn start_with_sessions(
     allow_single: bool,
     prefix_limits: StoreLimits,
     plain_reuse: Option<StoreLimits>,
-    disk: Option<CardDisk>,
+    disk: Option<DiskPlan>,
 ) -> Result<(Engine, u32), EngError> {
     let yarn_override = crate::family::yarn_policy::env_scale_override()?;
     crate::family::yarn_policy::validate_routed_yarn_override(
@@ -365,7 +356,7 @@ macro_rules! fwd_field {
 }
 
 impl CardHost {
-    fn open_disk(&mut self, plan: &CardDisk, rope: &RopePlan) {
+    fn open_disk(&mut self, plan: &DiskPlan, rope: &RopePlan) {
         let step = &self.stepper.device().step;
         self.disk = crate::family::session_park::open_card_disk(
             self.prefix.limits(),

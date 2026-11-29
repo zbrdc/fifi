@@ -14,8 +14,8 @@ use crate::{
     EngError,
     family::{
         kv_disk::{
-            DiskTier, FamilyContract, HostFamily, LoadIdentity, ObjectRole, Run, SlabLayout,
-            SlotBytes, SnapshotView, place_in_vec, vec_landing,
+            DiskTier, FamilyContract, HostFamily, LoadIdentity, ObjectRole, Resolved, Run,
+            SlabLayout, SlotBytes, SnapshotView, place_in_vec, vec_landing,
         },
         session::PrefixIdentity,
     },
@@ -177,10 +177,19 @@ pub(crate) fn load_identity(
     }
 }
 
+/// What a pooled card start needs to keep its saved prefixes on disk: the tier's directory and
+/// bounds, why it is on, and the checkpoint, tokenizer and template digests its entries are named
+/// by. `session_park::open_card_disk` opens the tier from it.
+pub(crate) struct DiskPlan {
+    pub(crate) resolved: Resolved,
+    pub(crate) origin: &'static str,
+    pub(crate) identity: PrefixIdentity,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family::kv_disk::{HostStoreDisk, Resolved};
+    use crate::family::kv_disk::HostStoreDisk;
     use crate::family::session::{PrefixStore, SaveKind, StoreLimits};
     use std::{collections::HashSet, path::Path, rc::Weak, time::Duration};
 

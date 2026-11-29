@@ -38,6 +38,7 @@ use super::{
 use crate::family::decode_step::shard::ShardTable;
 use crate::family::decode_step::state_layout::{KvPool, StateLayout};
 use crate::family::engine_announce::{Announcement, announce_failure, await_announced};
+use crate::family::step::route::{self, Backends, Persistence as DiskPersistence, Route};
 use crate::{
     EngError,
     family::{
@@ -842,46 +843,16 @@ fn runtime_modes(settings: &Q36Settings) -> Result<RuntimeModes, EngError> {
 /// executor (`family/qwen/cuda/serve.rs`) or the specialist `QwenResidentStep`.
 pub(crate) const SHARED_STEP_VAR: &str = "FIFI_Q36_SHARED_STEP";
 
-/// Parses [`SHARED_STEP_VAR`]: unset returns `None` (default on when
-/// [`shared_step_unsupported_reasons`] is empty), `"1"` forces the shared `LoopStep` executor
-/// (refusing unsupported settings), `"0"` opts out to the specialist `QwenResidentStep`, and any
-/// other value is refused.
-pub(crate) fn shared_step_wanted(value: Option<&str>) -> Result<Option<bool>, EngError> {
-    match value {
-        None => Ok(None),
-        Some("0") => Ok(Some(false)),
-        Some("1") => Ok(Some(true)),
-        Some(other) => Err(EngError::BadRequest(format!(
-            "engine config: {SHARED_STEP_VAR} must be 0 or 1, got {other:?}"
-        ))),
-    }
-}
+/// The two backends of a Qwen3.6 CUDA start, as [`route::choose`] picks between them.
+static BACKENDS: Backends = Backends {
+    var: SHARED_STEP_VAR,
+    label: "q36 cuda",
+    specialist: "specialist QwenResidentStep",
+};
 
 /// The family key of the Qwen3.6 disk tier: its default directory and its plan. Routing and the
 /// tier read the same one.
 const KV_FAMILY: &str = "qwen36";
-
-/// The effective on-disk prefix persistence of one Qwen3.6 start: the config member, then the
-/// environment override, then the build default, as [`crate::family::kv_disk::plan`] resolves
-/// them. Routing reads this, never the mere presence of a `kv_cache` key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DiskPersistence {
-    /// No prefix reaches the disk, and why.
-    Off(String),
-    /// Prefixes persist to disk; the value names what asked for it (`config`, `environment` or
-    /// `default`).
-    On(&'static str),
-}
-
-impl DiskPersistence {
-    /// The words a startup line uses for this state.
-    pub(crate) fn describe(&self) -> String {
-        match self {
-            Self::Off(reason) => format!("off ({reason})"),
-            Self::On(origin) => format!("on (from {origin})"),
-        }
-    }
-}
 
 /// The prefix memory of a specialist start under the process environment.
 fn prefix_memory_from_env(settings: &Q36Settings) -> PrefixMemory {
@@ -937,12 +908,9 @@ fn disk_persistence_of(
     default_on: bool,
     free: impl Fn(&Path) -> Option<u64>,
 ) -> Result<DiskPersistence, EngError> {
-    use crate::family::kv_disk::Plan;
-    let persistence = match disk_plan_of(settings, prefix, env, default_on, free)? {
-        Plan::Off(reason) => DiskPersistence::Off(reason),
-        Plan::On { origin, .. } => DiskPersistence::On(origin),
-    };
-    Ok(persistence)
+    Ok(DiskPersistence::of(&disk_plan_of(
+        settings, prefix, env, default_on, free,
+    )?))
 }
 
 /// Whether a shared start of `settings` hosts its sessions in the pooled card step, the shared
@@ -952,31 +920,6 @@ fn shared_step_pools(settings: &Q36Settings, device_first: bool) -> bool {
         session_plan(settings, device_first),
         crate::family::step::spec_host::dflash2_requested(),
     )
-}
-
-/// Why a shared start whose disk persistence is `disk` would keep no disk tier, if it would not:
-/// only the pooled card step (`pools`) has one, and dormant KV recall (`dormant`) keeps part of the
-/// cache where a prefix snapshot does not reach.
-fn shared_step_disk_refusal(
-    disk: &DiskPersistence,
-    pools: bool,
-    dormant: bool,
-) -> Option<&'static str> {
-    if !matches!(disk, DiskPersistence::On(_)) {
-        None
-    } else if !pools {
-        Some("on-disk prefix cache with a single session")
-    } else if dormant {
-        Some("on-disk prefix cache with dormant KV recall")
-    } else {
-        None
-    }
-}
-
-/// Whether the environment arms dormant KV recall, as the card step reads it at open.
-fn dormant_recall_requested() -> bool {
-    crate::family::step::dormant_exec::DormantExecConfig::from_env()
-        .is_ok_and(|config| config.is_some())
 }
 
 /// Lists every requested setting not supported by [`start_shared_step`].
@@ -997,10 +940,10 @@ pub(crate) fn shared_step_unsupported_reasons(
     if settings.kv_offload_host_bytes.is_some() {
         reasons.push("host KV offload");
     }
-    if let Some(reason) = shared_step_disk_refusal(
+    if let Some(reason) = route::disk_refusal(
         disk,
         shared_step_pools(settings, device_first),
-        dormant_recall_requested(),
+        route::dormant_recall_requested(),
     ) {
         reasons.push(reason);
     }
@@ -1036,29 +979,6 @@ fn disk_off() -> DiskPersistence {
     DiskPersistence::Off("test".into())
 }
 
-/// The backend one start routes to, and why (the startup line says both).
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Route {
-    pub(crate) shared: bool,
-    pub(crate) reason: String,
-}
-
-impl Route {
-    /// The startup diagnostic: the path, its reason, and whether disk persistence is active.
-    pub(crate) fn line(&self, disk: &DiskPersistence) -> String {
-        let path = if self.shared {
-            "shared LoopStep"
-        } else {
-            "specialist QwenResidentStep"
-        };
-        format!(
-            "q36 cuda: execution path {path} ({}); kv disk persistence {}",
-            self.reason,
-            disk.describe()
-        )
-    }
-}
-
 /// Resolves the [`Route`] of one start under the three-outcome contract of
 /// [`shared_step_selected_with_env`], without logging.
 pub(crate) fn shared_step_route(
@@ -1069,35 +989,7 @@ pub(crate) fn shared_step_route(
     settings: &Q36Settings,
 ) -> Result<Route, EngError> {
     let reasons = shared_step_unsupported_reasons(settings, verify_sha256, device_first, disk);
-    match shared_step_wanted(value)? {
-        Some(false) => Ok(Route {
-            shared: false,
-            reason: format!("{SHARED_STEP_VAR}=0"),
-        }),
-        Some(true) if reasons.is_empty() => Ok(Route {
-            shared: true,
-            reason: format!("{SHARED_STEP_VAR}=1"),
-        }),
-        Some(true) => {
-            let disk_hint = if matches!(disk, DiskPersistence::On(_)) {
-                "; FIFI_KV_CACHE=0 or kv_cache.enabled=false turns the disk tier off"
-            } else {
-                ""
-            };
-            Err(EngError::BadRequest(format!(
-                "engine config: {SHARED_STEP_VAR}=1 requested shared LoopStep, which does not support {}; unset {SHARED_STEP_VAR} to auto-select the specialist backend or set {SHARED_STEP_VAR}=0{disk_hint}",
-                reasons.join(", ")
-            )))
-        }
-        None if reasons.is_empty() => Ok(Route {
-            shared: true,
-            reason: "default for this configuration".into(),
-        }),
-        None => Ok(Route {
-            shared: false,
-            reason: format!("shared LoopStep does not support: {}", reasons.join(", ")),
-        }),
-    }
+    route::choose(&BACKENDS, value, &reasons, disk)
 }
 
 /// Resolves whether Qwen3.6 CUDA serving routes to [`start_shared_step`], enforcing the
@@ -1158,7 +1050,7 @@ fn shared_step_disk(
     settings: &Q36Settings,
     header: &crate::weights::GgufHeader,
     gguf: &Path,
-) -> Result<Option<crate::family::qwen::cuda::serve::CardDisk>, EngError> {
+) -> Result<Option<crate::family::step::state_disk::DiskPlan>, EngError> {
     use crate::family::kv_disk::{KV_CACHE_DEFAULT_ON, KvEnv, Plan, free_bytes};
     let planned = disk_plan_of(
         settings,
@@ -1170,7 +1062,7 @@ fn shared_step_disk(
     let Plan::On { resolved, origin } = planned else {
         return Ok(None);
     };
-    Ok(Some(crate::family::qwen::cuda::serve::CardDisk {
+    Ok(Some(crate::family::step::state_disk::DiskPlan {
         resolved,
         origin,
         // The shared step does not verify a pinned full-file digest, so none enters the name.
@@ -3254,10 +3146,16 @@ mod check_choice_tests {
 
     #[test]
     fn shared_step_defaults_on_for_eligible_configs_and_honors_override() {
-        assert_eq!(shared_step_wanted(None).expect("unset"), None);
-        assert_eq!(shared_step_wanted(Some("0")).expect("zero"), Some(false));
-        assert_eq!(shared_step_wanted(Some("1")).expect("one"), Some(true));
-        let err = shared_step_wanted(Some("yes")).expect_err("invalid spelling");
+        assert_eq!(route::wanted(&BACKENDS, None).expect("unset"), None);
+        assert_eq!(
+            route::wanted(&BACKENDS, Some("0")).expect("zero"),
+            Some(false)
+        );
+        assert_eq!(
+            route::wanted(&BACKENDS, Some("1")).expect("one"),
+            Some(true)
+        );
+        let err = route::wanted(&BACKENDS, Some("yes")).expect_err("invalid spelling");
         assert!(format!("{err:?}").contains(SHARED_STEP_VAR), "{err:?}");
 
         let base = Q36Settings::new(
@@ -3604,22 +3502,6 @@ mod disk_routing_tests {
             "{routed:?}"
         );
         assert!(routed.line(&got).contains("kv disk persistence off"));
-    }
-
-    #[test]
-    fn a_disk_on_start_that_would_keep_no_disk_tier_is_refused_by_name() {
-        let on = DiskPersistence::On("config");
-        assert_eq!(
-            shared_step_disk_refusal(&on, false, false),
-            Some("on-disk prefix cache with a single session")
-        );
-        assert_eq!(
-            shared_step_disk_refusal(&on, true, true),
-            Some("on-disk prefix cache with dormant KV recall")
-        );
-        assert_eq!(shared_step_disk_refusal(&on, true, false), None);
-        let off = DiskPersistence::Off("FIFI_KV_CACHE is off".into());
-        assert_eq!(shared_step_disk_refusal(&off, false, true), None);
     }
 
     #[test]
