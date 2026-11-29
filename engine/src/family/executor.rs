@@ -1074,6 +1074,13 @@ where
         }
     }
 
+    fn restore_prefix(&mut self, st: &mut Self::Session, prompt: &[u32]) -> Result<usize> {
+        match self {
+            Self::Plain(a) => a.restore_prefix(st, prompt),
+            Self::Spec(b) => b.restore_prefix(st, prompt),
+        }
+    }
+
     fn restore_prefix_under(
         &mut self,
         st: &mut Self::Session,
@@ -1097,6 +1104,61 @@ where
         match self {
             Self::Plain(a) => a.dormant_report(),
             Self::Spec(b) => b.dormant_report(),
+        }
+    }
+
+    fn prefix_report(&self) -> Option<PrefixReport> {
+        match self {
+            Self::Plain(a) => a.prefix_report(),
+            Self::Spec(b) => b.prefix_report(),
+        }
+    }
+
+    fn session_parking_armed(&self) -> bool {
+        match self {
+            Self::Plain(a) => a.session_parking_armed(),
+            Self::Spec(b) => b.session_parking_armed(),
+        }
+    }
+
+    fn semantic_anchors_armed(&self) -> bool {
+        match self {
+            Self::Plain(a) => a.semantic_anchors_armed(),
+            Self::Spec(b) => b.semantic_anchors_armed(),
+        }
+    }
+
+    fn save_semantic_anchor(
+        &mut self,
+        st: &Self::Session,
+        key: &[u32],
+        kind: crate::family::session_park::AnchorKind,
+        cancel: &AtomicBool,
+    ) -> Result<bool> {
+        match self {
+            Self::Plain(a) => a.save_semantic_anchor(st, key, kind, cancel),
+            Self::Spec(b) => b.save_semantic_anchor(st, key, kind, cancel),
+        }
+    }
+
+    fn park_idle_session(
+        &mut self,
+        st: &mut Self::Session,
+        reason: crate::family::session_park::ParkReason,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        match self {
+            Self::Plain(a) => a.park_idle_session(st, reason, cancel),
+            Self::Spec(b) => b.park_idle_session(st, reason, cancel),
+        }
+    }
+
+    fn session_park_telemetry_arc(
+        &self,
+    ) -> Option<std::sync::Arc<crate::family::session_park::SessionParkTelemetry>> {
+        match self {
+            Self::Plain(a) => a.session_park_telemetry_arc(),
+            Self::Spec(b) => b.session_park_telemetry_arc(),
         }
     }
 }

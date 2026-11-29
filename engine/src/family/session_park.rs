@@ -560,6 +560,14 @@ pub(crate) struct SessionParkTelemetry {
     anchor_hits_turn_pre_think: AtomicU64,
     anchor_hits_post_decode: AtomicU64,
     anchor_hits_fork: AtomicU64,
+    ram_used_bytes: AtomicU64,
+    last_restore_hit: AtomicU64,
+    last_restore_source: AtomicU64,
+    last_restore_disk_bytes: AtomicU64,
+    last_restore_disk_ms: AtomicU64,
+    nvme_written_entries: AtomicU64,
+    nvme_written_bytes: AtomicU64,
+    nvme_evicted_entries: AtomicU64,
     cell_pool: OnceLock<Arc<crate::family::cell_pool::CellPool>>,
 }
 
@@ -629,6 +637,84 @@ impl SessionParkTelemetry {
     pub(crate) fn set_anchor_gauges(&self, live: u64, bytes: u64) {
         self.gdn_anchors_live.store(live, Ordering::Relaxed);
         self.gdn_anchors_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_storage_gauges(
+        &self,
+        ram_bytes: u64,
+        nvme_written_entries: u32,
+        nvme_written_bytes: u64,
+        nvme_evicted_entries: u32,
+    ) {
+        self.ram_used_bytes.store(ram_bytes, Ordering::Relaxed);
+        self.nvme_written_entries
+            .store(u64::from(nvme_written_entries), Ordering::Relaxed);
+        self.nvme_written_bytes
+            .store(nvme_written_bytes, Ordering::Relaxed);
+        self.nvme_evicted_entries
+            .store(u64::from(nvme_evicted_entries), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_last_restore(
+        &self,
+        hit: crate::sched::job::PrefixHit,
+        source: crate::sched::job::PrefixSource,
+        disk_bytes: u64,
+        disk_ms: u32,
+    ) {
+        let h = match hit {
+            crate::sched::job::PrefixHit::Miss => 0,
+            crate::sched::job::PrefixHit::Root => 1,
+            crate::sched::job::PrefixHit::Block => 2,
+            crate::sched::job::PrefixHit::Periodic => 3,
+            crate::sched::job::PrefixHit::Tip => 4,
+        };
+        let s = match source {
+            crate::sched::job::PrefixSource::None => 0,
+            crate::sched::job::PrefixSource::Device => 1,
+            crate::sched::job::PrefixSource::Pinned => 2,
+            crate::sched::job::PrefixSource::Disk => 3,
+        };
+        self.last_restore_hit.store(h, Ordering::Relaxed);
+        self.last_restore_source.store(s, Ordering::Relaxed);
+        self.last_restore_disk_bytes
+            .store(disk_bytes, Ordering::Relaxed);
+        self.last_restore_disk_ms
+            .store(u64::from(disk_ms), Ordering::Relaxed);
+    }
+
+    pub(crate) fn prefix_report(&self) -> crate::sched::job::PrefixReport {
+        let r = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let hit = match r(&self.last_restore_hit) {
+            1 => crate::sched::job::PrefixHit::Root,
+            2 => crate::sched::job::PrefixHit::Block,
+            3 => crate::sched::job::PrefixHit::Periodic,
+            4 => crate::sched::job::PrefixHit::Tip,
+            _ => crate::sched::job::PrefixHit::Miss,
+        };
+        let source = match r(&self.last_restore_source) {
+            1 => crate::sched::job::PrefixSource::Device,
+            2 => crate::sched::job::PrefixSource::Pinned,
+            3 => crate::sched::job::PrefixSource::Disk,
+            _ => crate::sched::job::PrefixSource::None,
+        };
+        crate::sched::job::PrefixReport {
+            entries: u32::try_from(r(&self.gdn_anchors_live)).unwrap_or(u32::MAX),
+            bytes: r(&self.gdn_anchors_bytes).saturating_add(r(&self.ram_used_bytes)),
+            hit,
+            evictions: u32::try_from(r(&self.gdn_anchors_evicted_total)).unwrap_or(u32::MAX),
+            tier: crate::sched::job::PrefixTier {
+                source,
+                disk_bytes: r(&self.last_restore_disk_bytes),
+                disk_ms: u32::try_from(r(&self.last_restore_disk_ms)).unwrap_or(u32::MAX),
+                disk_written_entries: u32::try_from(r(&self.nvme_written_entries))
+                    .unwrap_or(u32::MAX),
+                disk_written_bytes: r(&self.nvme_written_bytes),
+                disk_dropped: u32::try_from(r(&self.nvme_evicted_entries)).unwrap_or(u32::MAX),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
     }
 
     pub(crate) fn inc_anchors_evicted(&self, count: u64) {
@@ -912,6 +998,9 @@ pub(crate) struct FreelistSpillStore {
     high_water_slots: usize,
     slots: HashMap<ChunkId, SpillSlotMeta>,
     lru: VecDeque<ChunkId>,
+    written_entries: u32,
+    written_bytes: u64,
+    evicted_entries: u32,
     #[cfg(test)]
     inject_write_failure: bool,
 }
@@ -979,6 +1068,9 @@ impl FreelistSpillStore {
             high_water_slots: 0,
             slots: HashMap::new(),
             lru: VecDeque::new(),
+            written_entries: 0,
+            written_bytes: 0,
+            evicted_entries: 0,
             #[cfg(test)]
             inject_write_failure: false,
         })
@@ -1092,6 +1184,8 @@ impl FreelistSpillStore {
         ) {
             self.free_slots.push(old.slot_idx);
         }
+        self.written_entries = self.written_entries.saturating_add(1);
+        self.written_bytes = self.written_bytes.saturating_add(bytes.len() as u64);
         self.touch(&chunk_id);
         Ok(())
     }
@@ -1145,6 +1239,7 @@ impl FreelistSpillStore {
         let pos = self.lru.iter().position(|id| !is_pinned(id))?;
         let victim = self.lru.remove(pos)?;
         if let Some(meta) = self.slots.remove(&victim) {
+            self.evicted_entries = self.evicted_entries.saturating_add(1);
             self.free_slots.push(meta.slot_idx);
             self.compact_if_empty();
         }
@@ -1670,6 +1765,11 @@ impl SessionParkStore {
         self.telemetry.set_tier_counts(peer, ram, nvme);
         self.telemetry
             .set_anchor_gauges(self.anchors.len() as u64, self.total_gdn_bytes());
+        let (we, wb, ev) = self.nvme.as_ref().map_or((0, 0, 0), |nv| {
+            (nv.written_entries, nv.written_bytes, nv.evicted_entries)
+        });
+        self.telemetry
+            .set_storage_gauges(self.ram.used_bytes(), we, wb, ev);
     }
 
     fn touch_block(&mut self, chunk_id: &ChunkId) {
@@ -2108,6 +2208,7 @@ impl SessionParkStore {
         limit: usize,
     ) -> Result<Option<AnchorRestorePlan>, EngError> {
         if !self.config.semantic_anchors || prompt.len() < 2 {
+            self.record_restore_miss();
             return Ok(None);
         }
         let max_len = limit.min(prompt.len() - 1);
@@ -2122,6 +2223,7 @@ impl SessionParkStore {
                 }
             }
             let Some((idx, _)) = best else {
+                self.record_restore_miss();
                 return Ok(None);
             };
             let anchor_snapshot = self.anchors[idx].clone();
@@ -2135,6 +2237,20 @@ impl SessionParkStore {
         }
     }
 
+    pub(crate) fn record_restore_miss(&mut self) {
+        self.telemetry.set_last_restore(
+            crate::sched::job::PrefixHit::Miss,
+            crate::sched::job::PrefixSource::None,
+            0,
+            0,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefix_report(&self) -> crate::sched::job::PrefixReport {
+        self.telemetry.prefix_report()
+    }
+
     pub(crate) fn commit_loaded_restore(
         &mut self,
         idx: usize,
@@ -2145,10 +2261,30 @@ impl SessionParkStore {
         if let Some(slot) = self.anchors.get_mut(idx) {
             slot.last_used_seq = self.anchor_seq;
         }
+        let mut nvme_bytes = 0u64;
+        let mut nvme_ns = 0u64;
         for (tier, bytes, ns) in timings {
+            if tier == BlockTier::Nvme {
+                nvme_bytes = nvme_bytes.saturating_add(bytes);
+                nvme_ns = nvme_ns.saturating_add(ns);
+            }
             self.telemetry.record_restore(tier, ns);
             self.throughput.record(tier, bytes, ns);
         }
+        let hit = match anchor.kind {
+            AnchorKind::Root => crate::sched::job::PrefixHit::Root,
+            AnchorKind::Fork => crate::sched::job::PrefixHit::Block,
+            AnchorKind::TurnPreThink | AnchorKind::PostDecode => crate::sched::job::PrefixHit::Tip,
+        };
+        let source = if nvme_bytes > 0 {
+            crate::sched::job::PrefixSource::Disk
+        } else {
+            crate::sched::job::PrefixSource::Pinned
+        };
+        let disk_ms =
+            u32::try_from(nvme_ns.saturating_add(500_000) / 1_000_000).unwrap_or(u32::MAX);
+        self.telemetry
+            .set_last_restore(hit, source, nvme_bytes, disk_ms);
         self.telemetry.record_anchor_hit(anchor.kind);
         self.sync_tier_gauges();
     }
@@ -2662,6 +2798,7 @@ impl SessionParkStore {
         limit: usize,
     ) -> Result<usize, EngError> {
         if !self.config.semantic_anchors || prompt.len() < 2 {
+            self.record_restore_miss();
             return Ok(0);
         }
         let capacity = state.rows();
@@ -3974,5 +4111,110 @@ mod tests {
         assert!(store.has_block(&c1));
         assert_eq!(store.block_tier(&c1), Some(BlockTier::HostRam));
         assert_eq!(store.ram_used_bytes(), ram_before);
+    }
+
+    #[test]
+    fn prefix_report_tracks_miss_pinned_root_and_nvme_tip_metrics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (ns, ident) = test_ns_and_ident();
+        let blk_bytes = 256usize;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 4,
+            gdn_budget_bytes: 4096,
+            park_budget_bytes: (blk_bytes * 2) as u64,
+            nvme_dir: Some(dir.path().to_path_buf()),
+            nvme_max_bytes: Some(65_536),
+            block_tokens: 128,
+            ..SessionParkConfig::default()
+        };
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).expect("store");
+        let cancel = AtomicBool::new(false);
+
+        let miss_prompt: Vec<u32> = (1..=16).collect();
+        assert_eq!(
+            store
+                .restore_longest_prefix(&miss_prompt, 15, |_, _| Ok(Vec::new()))
+                .unwrap(),
+            0
+        );
+        let r0 = store.prefix_report();
+        assert_eq!(r0.hit, crate::sched::job::PrefixHit::Miss);
+        assert_eq!(r0.tier.source, crate::sched::job::PrefixSource::None);
+
+        let root_key: Vec<u32> = (1..=129).collect();
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &root_key,
+                    AnchorKind::Root,
+                    &cancel,
+                    |_, _| Ok(Some(vec![7u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0u8; 64]]
+                        }
+                    ))),
+                )
+                .unwrap()
+        );
+        let mut hit_root = root_key.clone();
+        hit_root.push(999);
+        assert_eq!(
+            store
+                .restore_longest_prefix(&hit_root, 130, |_, loaded| {
+                    Ok(loaded
+                        .iter()
+                        .map(|(t, b, ns)| (*t, b.len() as u64, *ns))
+                        .collect())
+                })
+                .unwrap(),
+            129
+        );
+        let r1 = store.prefix_report();
+        assert_eq!(r1.entries, 1);
+        assert!(r1.bytes >= 64);
+        assert_eq!(r1.hit, crate::sched::job::PrefixHit::Root);
+        assert_eq!(r1.tier.source, crate::sched::job::PrefixSource::Pinned);
+
+        // Save a second 128-token block key so the first spills to NVMe, then restore Root from Disk!
+        let tip_key: Vec<u32> = (500..=628).collect();
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &tip_key,
+                    AnchorKind::TurnPreThink,
+                    &cancel,
+                    |_, _| Ok(Some(vec![9u8; blk_bytes])),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0u8; 64]]
+                        }
+                    ))),
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .restore_longest_prefix(&hit_root, 130, |_, loaded| {
+                    Ok(loaded
+                        .iter()
+                        .map(|(t, b, _)| (*t, b.len() as u64, 2_000_000))
+                        .collect())
+                })
+                .unwrap(),
+            129
+        );
+        let r2 = store.prefix_report();
+        assert_eq!(r2.entries, 2);
+        assert_eq!(r2.tier.source, crate::sched::job::PrefixSource::Disk);
+        assert_eq!(r2.tier.disk_bytes, blk_bytes as u64);
+        assert_eq!(r2.tier.disk_ms, 2);
+        assert!(r2.tier.disk_written_entries >= 1);
+        assert!(r2.tier.disk_written_bytes >= blk_bytes as u64);
     }
 }

@@ -31,6 +31,8 @@ struct Trace {
     /// Every save point that fired: (key length, kind). The calls trace keeps its
     /// kind-less `save:N` shape; the kind assertion reads this instead.
     saves: Vec<(usize, SaveKind)>,
+    semantic_saves: Vec<(usize, crate::family::session_park::AnchorKind)>,
+    parks: Vec<crate::family::session_park::ParkReason>,
 }
 
 struct Row {
@@ -148,6 +150,9 @@ struct WindowFake {
     /// saved key that is a proper prefix of the prompt into the row and reports its length, as an
     /// executor that copies saved state back would leave the row. `None` restores nothing.
     saved_keys: Option<Vec<Vec<u32>>>,
+    session_park_armed: bool,
+    semantic_anchors_armed: bool,
+    semantic_keys: Vec<(Vec<u32>, crate::family::session_park::AnchorKind)>,
 }
 
 impl WindowFake {
@@ -195,6 +200,9 @@ impl WindowFake {
             background_steps: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             background_drained: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             saved_keys: None,
+            session_park_armed: false,
+            semantic_anchors_armed: false,
+            semantic_keys: Vec::new(),
         }
     }
 
@@ -525,6 +533,58 @@ impl ExecutorOps for WindowFake {
 
     fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
         self.bank_report.clone()
+    }
+
+    fn session_parking_armed(&self) -> bool {
+        self.session_park_armed
+    }
+
+    fn semantic_anchors_armed(&self) -> bool {
+        self.semantic_anchors_armed
+    }
+
+    fn save_semantic_anchor(
+        &mut self,
+        _row: &Row,
+        key: &[u32],
+        kind: crate::family::session_park::AnchorKind,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EngError> {
+        lock(&self.log).semantic_saves.push((key.len(), kind));
+        self.semantic_keys.push((key.to_vec(), kind));
+        Ok(true)
+    }
+
+    fn park_idle_session(
+        &mut self,
+        row: &mut Row,
+        reason: crate::family::session_park::ParkReason,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), EngError> {
+        lock(&self.log).parks.push(reason);
+        if reason == crate::family::session_park::ParkReason::IdleTurnEnd
+            && self.semantic_anchors_armed
+        {
+            let hist = row.fake.history(&row.state).to_vec();
+            lock(&self.log).semantic_saves.push((
+                hist.len(),
+                crate::family::session_park::AnchorKind::PostDecode,
+            ));
+            self.semantic_keys
+                .push((hist, crate::family::session_park::AnchorKind::PostDecode));
+        }
+        Ok(())
+    }
+
+    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        self.semantic_keys
+            .iter()
+            .map(|(k, kind)| crate::sched::slo::PrefixCatalogEntry {
+                key: k.clone().into(),
+                pinned: *kind == crate::family::session_park::AnchorKind::Root,
+                restore_ms_hint: Some(4.5),
+            })
+            .collect()
     }
 }
 
@@ -3872,5 +3932,67 @@ fn slo_auto_mode_engages_under_overload_and_drains_cleanly() {
             .pending_prefill_tokens,
         0
     );
+    engine.shutdown();
+}
+
+#[test]
+fn session_parking_skips_legacy_save_prefix_and_anchors_pre_think_at_tip_boundary() {
+    use crate::family::session_park::{AnchorKind, ParkReason};
+
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.script_tokens = 2_200;
+    fake.spacing = Some(8);
+    fake.session_park_armed = true;
+    fake.semantic_anchors_armed = true;
+    let (engine, release) = start(fake);
+    release.send(()).expect("release");
+
+    // 1. Bounded chat job: root=2048 (>= MIN_ROOT_TOKENS=2048), tip=2064, prompt=2068 (+4 <think> preamble tokens).
+    let prompt: Vec<u32> = (1..=2_068).collect();
+    let (j1, h1) = job(&prompt, 2);
+    let j1 = j1
+        .with_prefix_boundary(2_064)
+        .expect("tip")
+        .with_root_boundary(2_048)
+        .expect("root");
+    engine.handle().try_submit(j1).expect("submit j1");
+    let ev1 = collect(h1);
+    assert_eq!(usage(&ev1).completion_tokens, 2);
+
+    {
+        let tr = lock(&log);
+        assert!(
+            tr.saves.is_empty(),
+            "legacy monolithic save_prefix must not run when session_parking_armed: {:?}",
+            tr.saves
+        );
+        assert_eq!(
+            tr.semantic_saves,
+            vec![
+                (2_048, AnchorKind::Root),
+                (2_064, AnchorKind::TurnPreThink),
+                (2_070, AnchorKind::PostDecode),
+            ]
+        );
+        assert_eq!(tr.parks, vec![ParkReason::IdleTurnEnd]);
+    }
+
+    // 2. Unbounded raw job (`prefix_boundary == None`): still anchors TurnPreThink at prompt.len().
+    let raw_prompt: Vec<u32> = (200..212).collect();
+    let (j2, h2) = job(&raw_prompt, 1);
+    engine.handle().try_submit(j2).expect("submit j2");
+    let ev2 = collect(h2);
+    assert_eq!(usage(&ev2).completion_tokens, 1);
+
+    {
+        let tr = lock(&log);
+        assert!(tr.saves.is_empty());
+        assert_eq!(
+            &tr.semantic_saves[3..],
+            &[(12, AnchorKind::TurnPreThink), (13, AnchorKind::PostDecode),]
+        );
+    }
+
     engine.shutdown();
 }

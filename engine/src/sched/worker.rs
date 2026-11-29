@@ -32,6 +32,7 @@ use crate::family::executor::{ExecutorOps, GenerationState, PrefillPairOutcome};
 use crate::family::expert_placement::ExpertPlacement;
 use crate::family::mlx_report::LoadedMlxExecution;
 use crate::family::session::{SaveKind, StoreLimits};
+use crate::family::session_park::{AnchorKind, ParkReason, SessionParkReport};
 use std::any::Any;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1352,7 +1353,7 @@ fn run_job<E: ExecutorOps>(
     // The report of the job's prefix store, taken after the prefill and before the first decode:
     // the entries and bytes then include this job's save points. `None` is the report of an
     // executor that keeps none.
-    let prefix = executor.prefix_report();
+    let mut prefix = executor.prefix_report();
     // The expert-bank counters after the prefill, for the request log's `prefill_bank_*` keys
     // (log-only; `None` is the report of an executor without an expert bank).
     let prefill_bank = match (executor.prefill_bank_report(), bank_before) {
@@ -1373,7 +1374,12 @@ fn run_job<E: ExecutorOps>(
         if !send_data(events, JobEvent::Batch(batch)) {
             // A full channel or a dropped receiver: the owner is gone or too slow.
             generation.cancel.store(true, Ordering::SeqCst);
-            return reset_state(executor, session, shared);
+            let state = reset_state(executor, session, shared);
+            if matches!(state, EngineState::Ready) {
+                let _ =
+                    executor.park_idle_session(session, ParkReason::Cancelled, &generation.cancel);
+            }
+            return state;
         }
         if let Err(error) = executor.after_emit() {
             return fail(executor, session, events, error, shared);
@@ -1381,6 +1387,25 @@ fn run_job<E: ExecutorOps>(
         if finished {
             let dormant = executor.dormant_report();
             shared.update_dormant(dormant);
+            if let Err(error) =
+                executor.park_idle_session(session, ParkReason::IdleTurnEnd, &generation.cancel)
+                && matches!(error, EngError::Backend { .. })
+            {
+                return fail(executor, session, events, error, shared);
+            }
+            let session_park =
+                if executor.session_parking_armed() || executor.semantic_anchors_armed() {
+                    sync_prefix_catalog(shared, executor);
+                    if let (Some(rep), Some(now)) = (&mut prefix, executor.prefix_report()) {
+                        rep.entries = now.entries;
+                        rep.bytes = now.bytes;
+                    }
+                    executor
+                        .session_park_telemetry_arc()
+                        .map(|tel| Box::new(SessionParkReport::from(tel.snapshot())))
+                } else {
+                    None
+                };
             send_terminal(
                 events,
                 JobEvent::Finished(JobUsage {
@@ -1392,7 +1417,7 @@ fn run_job<E: ExecutorOps>(
                     dormant: dormant.map(Box::new),
                     prefill_pieces: pieces,
                     first_token_margin: generation.sampler.first_top2_margin(),
-                    session_park: None,
+                    session_park,
                 }),
             );
             return EngineState::Ready;
@@ -1441,6 +1466,50 @@ fn sync_prefix_catalog<E: ExecutorOps>(shared: &Shared, executor: &E) {
     }
 }
 
+pub(super) fn effective_prefix_limits<E: ExecutorOps>(executor: &E) -> StoreLimits {
+    let mut limits = executor.prefix_limits();
+    if executor.session_parking_armed() {
+        limits.roots = 1;
+        limits.entries = 1;
+    } else if executor.semantic_anchors_armed() && limits.roots == 0 {
+        limits.roots = 1;
+    }
+    limits
+}
+
+pub(super) fn run_save_point<E: ExecutorOps>(
+    executor: &mut E,
+    session: &E::Session,
+    span_toks: &[u32],
+    kind: SaveKind,
+    retried: bool,
+    cancel: &AtomicBool,
+) -> Result<(), EngError> {
+    if !executor.session_parking_armed()
+        && (kind != SaveKind::Root || executor.prefix_limits().roots > 0)
+    {
+        executor.save_prefix(session, span_toks, kind)?;
+    }
+    if executor.semantic_anchors_armed() && !retried {
+        match kind {
+            SaveKind::Root => {
+                let _ =
+                    executor.save_semantic_anchor(session, span_toks, AnchorKind::Root, cancel)?;
+            }
+            SaveKind::Tip => {
+                let _ = executor.save_semantic_anchor(
+                    session,
+                    span_toks,
+                    AnchorKind::TurnPreThink,
+                    cancel,
+                )?;
+            }
+            SaveKind::Periodic | SaveKind::Block => {}
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start<E: ExecutorOps>(
     executor: &mut E,
@@ -1466,9 +1535,12 @@ fn start<E: ExecutorOps>(
     let prefill_chunk = request_prefill_chunk(executor, session, prefill_chunk);
     let cancel = &generation.cancel;
     let restore_started = std::time::Instant::now();
-    let restored = match plan.boundary {
-        Some(tip) => executor.restore_prefix_under(session, plan.tokens, tip)?,
-        None => 0,
+    let restored = if let Some(tip) = plan.boundary {
+        executor.restore_prefix_under(session, plan.tokens, tip)?
+    } else if executor.semantic_anchors_armed() {
+        executor.restore_prefix(session, plan.tokens)?
+    } else {
+        0
     };
     let restore_elapsed = restore_started.elapsed();
     if restored > 0
@@ -1496,7 +1568,7 @@ fn start<E: ExecutorOps>(
         save_points(
             plan,
             restored,
-            executor.prefix_limits(),
+            effective_prefix_limits(executor),
             prefill_chunk,
             block_spacing(executor.prefix_block_spacing(), plan.boundary),
         )
@@ -1522,7 +1594,14 @@ fn start<E: ExecutorOps>(
         }
         // The head fed through `point`; the save that follows it cannot change what was fed.
         next = point;
-        executor.save_prefix(session, span(plan.tokens, 0, point)?, kind)?;
+        run_save_point(
+            executor,
+            session,
+            span(plan.tokens, 0, point)?,
+            kind,
+            retrying,
+            cancel,
+        )?;
         sync_prefix_catalog(shared, executor);
     }
     let tail = span(plan.tokens, next, plan.tokens.len())?;
@@ -1537,6 +1616,20 @@ fn start<E: ExecutorOps>(
         generation.remaining_tokens() != Some(0),
     )?;
     *prefill_elapsed += tail_t0.elapsed();
+    if matches!(tail_flow, ControlFlow::Continue(()))
+        && !cancel.load(Ordering::SeqCst)
+        && executor.semantic_anchors_armed()
+        && !retrying
+        && plan.boundary.is_none()
+    {
+        let _ = executor.save_semantic_anchor(
+            session,
+            plan.tokens,
+            AnchorKind::TurnPreThink,
+            cancel,
+        )?;
+        sync_prefix_catalog(shared, executor);
+    }
     Ok(tail_flow.map_continue(|()| restored))
 }
 

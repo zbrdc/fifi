@@ -433,7 +433,7 @@ fn setup_slot<E: ExecutorOps>(
         save_points(
             &plan,
             restored,
-            executor.prefix_limits(),
+            super::effective_prefix_limits(executor),
             super::request_prefill_chunk(executor, &slot.session, prefill_chunk),
             super::block_spacing(executor.prefix_block_spacing(), plan.boundary),
         )
@@ -646,26 +646,27 @@ fn prefill<E: ExecutorOps>(
     }
     if let Some((_, kind)) = slot.points.pop_front_if(|point| point.0 == end) {
         let span_toks = span(&slot.job.prompt, 0, end)?;
-        executor.save_prefix(&slot.session, span_toks, kind)?;
-        if kind == SaveKind::Root && executor.semantic_anchors_armed() {
-            let _ = executor.save_semantic_anchor(
-                &slot.session,
-                span_toks,
-                AnchorKind::Root,
-                &slot.job.generation.cancel,
-            )?;
-        }
+        super::run_save_point(
+            executor,
+            &slot.session,
+            span_toks,
+            kind,
+            slot.retried,
+            &slot.job.generation.cancel,
+        )?;
         sync_prefix_catalog(shared, executor);
     }
     refresh_report(executor, slot);
     if slot.cursor == slot.job.prompt.len() {
-        if executor.semantic_anchors_armed() && !slot.retried {
+        if executor.semantic_anchors_armed() && !slot.retried && slot.job.prefix_boundary.is_none()
+        {
             let _ = executor.save_semantic_anchor(
                 &slot.session,
                 &slot.job.prompt,
                 AnchorKind::TurnPreThink,
                 &slot.job.generation.cancel,
             )?;
+            sync_prefix_catalog(shared, executor);
         }
         slot.usage.prefill_bank = slot.prefill_bank.take().map(Box::new);
     }
@@ -1530,6 +1531,8 @@ fn work_loop<E: ExecutorOps>(
                     return;
                 }
                 if executor.session_parking_armed() || executor.semantic_anchors_armed() {
+                    sync_prefix_catalog(shared, executor);
+                    refresh_report(executor, &mut slot);
                     slot.usage.session_park = executor
                         .session_park_telemetry_arc()
                         .map(|tel| Box::new(SessionParkReport::from(tel.snapshot())));

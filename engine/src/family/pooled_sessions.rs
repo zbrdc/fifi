@@ -216,6 +216,7 @@ pub(crate) struct PooledSessions<E: PartHost> {
     sampler_vocab: usize,
     idle_slots: Vec<Weak<SeqSlot<E::Part>>>,
     park_telemetry: Arc<SessionParkTelemetry>,
+    last_restore_semantic: bool,
     step: E,
 }
 
@@ -281,6 +282,7 @@ impl<E: PartHost> PooledSessions<E> {
                 sampler_vocab: step.sampler_vocab(),
                 idle_slots: Vec::new(),
                 park_telemetry,
+                last_restore_semantic: false,
                 step,
             };
             this.sync_allocated_cells();
@@ -327,6 +329,7 @@ impl<E: PartHost> PooledSessions<E> {
             sampler_vocab: step.sampler_vocab(),
             idle_slots: Vec::new(),
             park_telemetry,
+            last_restore_semantic: false,
             step,
         };
         let mut seed = PooledSession {
@@ -798,18 +801,41 @@ impl<E: PartHost> PooledSessions<E> {
             .len()
             .saturating_sub(1)
             .min(tip_limit.unwrap_or(usize::MAX));
-        if PartHost::semantic_anchors_armed(&self.step) && limit > 0 {
-            let legacy_len = self.step.prefix_store_match_len(prompt).min(limit);
-            let sem_len = self.step.peek_semantic_anchor_len(prompt, limit);
-            if sem_len > 0 && sem_len >= legacy_len {
+        if PartHost::semantic_anchors_armed(&self.step) {
+            let legacy_len = if limit > 0 {
+                self.step.prefix_store_match_len(prompt).min(limit)
+            } else {
+                0
+            };
+            let sem_len = if limit > 0 {
+                self.step.peek_semantic_anchor_len(prompt, limit)
+            } else {
+                0
+            };
+            if (sem_len > 0 && sem_len >= legacy_len)
+                || (legacy_len == 0 && PartHost::session_parking_armed(&self.step))
+            {
                 let semantic_n = self
                     .step
                     .restore_semantic_anchor(&mut st.core, prompt, limit)?;
-                if semantic_n > 0 {
+                if semantic_n > 0 || PartHost::session_parking_armed(&self.step) {
+                    self.last_restore_semantic = true;
                     return Ok(semantic_n);
                 }
             }
+            if sem_len == 0 {
+                let _ = self.step.restore_semantic_anchor(
+                    &mut st.core,
+                    &prompt[..1.min(prompt.len())],
+                    0,
+                );
+            }
+            if legacy_len == 0 && ExecutorOps::prefix_report(&self.step).is_none() {
+                self.last_restore_semantic = true;
+                return Ok(0);
+            }
         }
+        self.last_restore_semantic = false;
         match tip_limit {
             Some(tip) => {
                 ExecutorOps::restore_prefix_under(&mut self.step, &mut st.core, prompt, tip)
@@ -971,6 +997,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         completion_limit: Option<u32>,
         _has_prefix_boundary: bool,
     ) -> Result<()> {
+        self.last_restore_semantic = PartHost::session_parking_armed(&self.step);
         self.reclaim();
         st.slot.inner.borrow_mut().idle = false;
         self.reclaim_idle_for_pressure()?;
@@ -1095,6 +1122,27 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     }
 
     fn prefix_report(&self) -> Option<PrefixReport> {
+        if PartHost::session_parking_armed(&self.step) {
+            return Some(self.park_telemetry.prefix_report());
+        }
+        if PartHost::semantic_anchors_armed(&self.step) {
+            let sem = self.park_telemetry.prefix_report();
+            let leg = ExecutorOps::prefix_report(&self.step);
+            return match (self.last_restore_semantic, leg) {
+                (true, Some(l)) => {
+                    let mut s = sem;
+                    s.entries = s.entries.saturating_add(l.entries);
+                    s.bytes = s.bytes.saturating_add(l.bytes);
+                    Some(s)
+                }
+                (false, Some(mut l)) => {
+                    l.entries = l.entries.saturating_add(sem.entries);
+                    l.bytes = l.bytes.saturating_add(sem.bytes);
+                    Some(l)
+                }
+                (_, None) => Some(sem),
+            };
+        }
         ExecutorOps::prefix_report(&self.step)
     }
 
