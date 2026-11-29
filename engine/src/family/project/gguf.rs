@@ -1,6 +1,7 @@
 //! Host projections from checked GGUF tensor ranges. Weight chunks stay packed,
 //! and scratch storage is reused across projections.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::{
@@ -70,11 +71,83 @@ impl GgufMatrix {
     }
 }
 
+/// Bounded host-RAM cache of dequantized embedding rows (`0 B` VRAM).
+///
+/// Bound to a single tensor name within its owning `GgufProjector` (which itself owns one
+/// `Arc<GgufWeights>`), clearing all cached and pinned rows if the tensor name ever changes so
+/// different models or tensors can never alias. Pinned rows (such as DFlash2's `mask_token_id`)
+/// survive FIFO eviction; unpinned rows stay strictly capped at `cap` entries (`cap * hidden * 4 B`).
+struct EmbedRowCache {
+    cap: usize,
+    table_name: Option<String>,
+    pinned: HashMap<u32, Box<[f32]>>,
+    entries: HashMap<u32, Box<[f32]>>,
+    order: VecDeque<u32>,
+    hits: u64,
+    misses: u64,
+}
+
+impl EmbedRowCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            table_name: None,
+            pinned: HashMap::new(),
+            entries: HashMap::with_capacity(cap.min(1024)),
+            order: VecDeque::with_capacity(cap.min(1024)),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn bind_table(&mut self, name: &str) {
+        if self.table_name.as_deref() != Some(name) {
+            self.pinned.clear();
+            self.entries.clear();
+            self.order.clear();
+            self.table_name = Some(name.to_owned());
+        }
+    }
+
+    fn get(&mut self, id: u32) -> Option<&[f32]> {
+        if let Some(row) = self.pinned.get(&id) {
+            self.hits = self.hits.saturating_add(1);
+            return Some(row);
+        }
+        if let Some(row) = self.entries.get(&id) {
+            self.hits = self.hits.saturating_add(1);
+            return Some(row);
+        }
+        self.misses = self.misses.saturating_add(1);
+        None
+    }
+
+    fn insert(&mut self, id: u32, row: Box<[f32]>) {
+        if self.cap == 0 || self.pinned.contains_key(&id) || self.entries.contains_key(&id) {
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            let Some(evict) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&evict);
+        }
+        self.entries.insert(id, row);
+        self.order.push_back(id);
+    }
+
+    fn pin(&mut self, id: u32, row: Box<[f32]>) {
+        self.entries.remove(&id);
+        self.pinned.insert(id, row);
+    }
+}
+
 /// Portable projector for dense GGUF matrices and embedding rows.
 pub(crate) struct GgufProjector {
     weights: Arc<GgufWeights>,
     raw: Vec<u8>,
     row: Vec<f32>,
+    row_cache: Option<EmbedRowCache>,
 }
 
 impl GgufProjector {
@@ -83,7 +156,49 @@ impl GgufProjector {
             weights,
             raw: Vec::new(),
             row: Vec::new(),
+            row_cache: None,
         }
+    }
+
+    /// Enables a bounded host-RAM cache of up to `cap` dequantized embedding rows (`0 B` VRAM).
+    pub(crate) fn with_row_cache(mut self, cap: usize) -> Self {
+        self.row_cache = Some(EmbedRowCache::new(cap));
+        self
+    }
+
+    /// Preloads and permanently pins `id` in the host row cache (no-op if caching is disabled).
+    pub(crate) fn pin_row(&mut self, table: &GgufMatrix, id: u32) -> Result<(), EngError> {
+        let Some(cache) = self.row_cache.as_mut() else {
+            return Ok(());
+        };
+        cache.bind_table(&table.name);
+        if cache.pinned.contains_key(&id) {
+            return Ok(());
+        }
+        let row = id as usize;
+        if row >= table.rows {
+            return Err(EngError::BadRequest(format!(
+                "gguf embedding: token {id} is out of range"
+            )));
+        }
+        self.read_rows(table, row, 1)?;
+        let mut decoded = vec![0.0f32; table.cols];
+        dequantize_into(table.ty, &self.raw, &mut decoded)?;
+        if let Some(cache) = self.row_cache.as_mut() {
+            cache.pin(id, decoded.into_boxed_slice());
+        }
+        Ok(())
+    }
+
+    /// Returns `(hits, misses)` recorded by the host embedding row cache.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "host embed cache telemetry inspected in tests")
+    )]
+    pub(crate) fn row_cache_stats(&self) -> (u64, u64) {
+        self.row_cache
+            .as_ref()
+            .map_or((0, 0), |c| (c.hits, c.misses))
     }
 
     fn read_rows(
@@ -154,6 +269,9 @@ impl Projector for GgufProjector {
             .ok_or_else(|| EngError::MemoryPlan("gguf embedding size overflows".into()))?;
         out.try_reserve_exact(values)
             .map_err(|error| EngError::MemoryPlan(error.to_string()))?;
+        if let Some(cache) = self.row_cache.as_mut() {
+            cache.bind_table(&table.name);
+        }
         for &id in wanted {
             let row = id as usize;
             if row >= table.rows {
@@ -161,10 +279,19 @@ impl Projector for GgufProjector {
                     "gguf embedding: token {id} is out of range"
                 )));
             }
+            if let Some(cache) = self.row_cache.as_mut()
+                && let Some(cached) = cache.get(id)
+            {
+                out.extend_from_slice(cached);
+                continue;
+            }
             self.read_rows(table, row, 1)?;
             let start = out.len();
             out.resize(start + table.cols, 0.0);
             dequantize_into(table.ty, &self.raw, &mut out[start..])?;
+            if let Some(cache) = self.row_cache.as_mut() {
+                cache.insert(id, out[start..].to_vec().into_boxed_slice());
+            }
         }
         Ok(out)
     }
@@ -172,4 +299,37 @@ impl Projector for GgufProjector {
 
 fn bad(message: String) -> EngError {
     EngError::Checkpoint(format!("gguf projection: {message}"))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn embed_row_cache_bounds_entries_and_preserves_pinned_rows() {
+        let mut cache = EmbedRowCache::new(3);
+        cache.bind_table("token_embd.weight");
+        cache.pin(99, vec![9.0, 9.5].into_boxed_slice());
+        for id in 0..10u32 {
+            assert!(cache.get(id).is_none());
+            cache.insert(id, vec![id as f32, id as f32 + 0.5].into_boxed_slice());
+        }
+        assert_eq!(cache.entries.len(), 3);
+        // Pinned row survived all evictions.
+        assert_eq!(cache.get(99), Some(&[9.0, 9.5][..]));
+        // Most recent 3 unpinned rows remain hot; oldest were evicted.
+        assert_eq!(cache.get(7), Some(&[7.0, 7.5][..]));
+        assert_eq!(cache.get(8), Some(&[8.0, 8.5][..]));
+        assert_eq!(cache.get(9), Some(&[9.0, 9.5][..]));
+        assert!(cache.get(0).is_none());
+        assert_eq!(cache.hits, 4);
+        assert_eq!(cache.misses, 11);
+
+        // Switching tensor identity clears both pinned and unpinned entries so tensors cannot alias.
+        cache.bind_table("output.weight");
+        assert!(cache.entries.is_empty());
+        assert!(cache.pinned.is_empty());
+        assert!(cache.get(99).is_none());
+        assert!(cache.get(9).is_none());
+    }
 }

@@ -20,6 +20,8 @@ const F32: usize = size_of::<f32>();
 
 /// Maximum rows projected in a single `matvec_native_invariant` launch.
 const MAX_BATCH_ROWS: usize = 16;
+/// Bounded host-RAM embedding row cache capacity (`4,096 * 4096 * 4 B = 64 MiB` max, `0 B` VRAM).
+const HOST_EMBED_CACHE_ROWS: usize = 4096;
 
 /// Target LM-head and embedding adapter for CUDA model-conditioned drafters (DFlash2 / DSpark).
 pub(crate) struct CudaHeadOutput {
@@ -67,7 +69,9 @@ impl CudaHeadOutput {
             stream,
             head,
             embd,
-            projector: RefCell::new(GgufProjector::new(Arc::clone(file))),
+            projector: RefCell::new(
+                GgufProjector::new(Arc::clone(file)).with_row_cache(HOST_EMBED_CACHE_ROWS),
+            ),
             vocab,
             hidden,
             max_m,
@@ -75,6 +79,25 @@ impl CudaHeadOutput {
             x_q8,
             y_logits,
         })
+    }
+
+    /// Looks up one or more embedding rows through the shared bounded host cache (`0 B` VRAM).
+    pub(crate) fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
+        self.projector.borrow_mut().rows(&self.embd, tokens)
+    }
+
+    /// Preloads and permanently pins `token` (e.g. DFlash2's `mask_token_id`) in the host cache.
+    pub(crate) fn pin_embedding(&self, token: u32) -> Result<(), EngError> {
+        self.projector.borrow_mut().pin_row(&self.embd, token)
+    }
+
+    /// Returns `(hits, misses)` recorded by the host embedding row cache.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "host embed cache telemetry inspected in tests")
+    )]
+    pub(crate) fn embed_cache_stats(&self) -> (u64, u64) {
+        self.projector.borrow().row_cache_stats()
     }
 
     fn project_chunk(&self, rows: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError> {

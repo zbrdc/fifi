@@ -170,10 +170,12 @@ impl Drafter for Dflash2Drafter {
                 )));
             }
         }
+        let profile = dflash2_profile_enabled();
+        let t_embed = profile.then(std::time::Instant::now);
         let mut noise = vec![ctx.output.embedding(c.mask_token_id)?; c.block_size];
         noise[0] = ctx.output.embedding(anchor)?;
+        let embed_ms = t_embed.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         let count = room.min(c.block_size.saturating_sub(1));
-        let profile = dflash2_profile_enabled();
         let t_all = profile.then(std::time::Instant::now);
 
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -209,7 +211,7 @@ impl Drafter for Dflash2Drafter {
                 let h_ms = head_ms.get();
                 let select_ms = (total_ms - hidden_ms - h_ms).max(0.0);
                 eprintln!(
-                    "dflash2_prof: total={total_ms:.2}ms hidden={hidden_ms:.2}ms (gpu_resident=1) head={h_ms:.2}ms select={select_ms:.2}ms (ctx={} count={count})",
+                    "dflash2_prof: total={total_ms:.2}ms embed={embed_ms:.2}ms hidden={hidden_ms:.2}ms (gpu_resident=1) head={h_ms:.2}ms select={select_ms:.2}ms (ctx={} count={count})",
                     ctx.features.len(),
                 );
             }
@@ -250,7 +252,7 @@ impl Drafter for Dflash2Drafter {
             let h_ms = head_ms.get();
             let select_ms = (total_ms - hidden_ms - h_ms).max(0.0);
             eprintln!(
-                "dflash2_prof: total={total_ms:.2}ms hidden={hidden_ms:.2}ms (lin={:.2}ms cpu={:.2}ms calls={}) head={h_ms:.2}ms select={select_ms:.2}ms (ctx={} count={count})",
+                "dflash2_prof: total={total_ms:.2}ms embed={embed_ms:.2}ms hidden={hidden_ms:.2}ms (lin={:.2}ms cpu={:.2}ms calls={}) head={h_ms:.2}ms select={select_ms:.2}ms (ctx={} count={count})",
                 block.linear_ms,
                 (hidden_ms - block.linear_ms).max(0.0),
                 block.linear_calls,

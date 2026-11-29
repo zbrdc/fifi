@@ -11,8 +11,6 @@ use std::sync::Arc;
 
 use crate::EngError;
 use crate::family::executor::SpeculativeDecode;
-use crate::family::project::Projector;
-use crate::family::project::gguf::{GgufMatrix, GgufProjector};
 use crate::family::session::Kept;
 use crate::family::speculate::cuda_output::CudaHeadOutput;
 use crate::family::speculate::dflash2::Dflash2Drafter;
@@ -920,8 +918,6 @@ pub(crate) trait TappedStep {
 /// [`CudaHeadOutput`].
 pub(crate) struct TappedSpecBackend<S> {
     step: S,
-    embd: GgufMatrix,
-    projector: GgufProjector,
     taps: FeatureTapBuffer,
     output: CudaHeadOutput,
     pending_window: Option<(usize, usize)>,
@@ -931,20 +927,24 @@ impl<S: TappedStep> TappedSpecBackend<S> {
     pub(crate) fn new(
         mut step: S,
         file: &Arc<GgufWeights>,
-        vocab: usize,
-        hidden: usize,
         taps: FeatureTapBuffer,
         output: CudaHeadOutput,
     ) -> Result<Self, EngError> {
         step.configure_dormant_identity(file.header())?;
         Ok(Self {
             step,
-            embd: GgufMatrix::new(file.header(), "token_embd.weight", vocab, hidden)?,
-            projector: GgufProjector::new(Arc::clone(file)),
             taps,
             output,
             pending_window: None,
         })
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "host embed cache telemetry inspected in tests")
+    )]
+    pub(crate) fn embed_cache_stats(&self) -> (u64, u64) {
+        self.output.embed_cache_stats()
     }
 }
 
@@ -966,7 +966,7 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
         let mut cursor = pos;
         let res = (|| -> Result<(), EngError> {
             for chunk in tokens.chunks(TAPPED_PREFILL_CHUNK) {
-                let rows = self.projector.rows(&self.embd, chunk)?;
+                let rows = self.output.embed_rows(chunk)?;
                 if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
                     d.note_tokens(ctx, stream, state, cursor, chunk)?;
                 }
@@ -984,7 +984,7 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
         if pos < self.taps.len() {
             self.taps.truncate(pos);
         }
-        let row = self.projector.rows(&self.embd, &[token])?;
+        let row = self.output.embed_rows(&[token])?;
         if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
             d.note_tokens(ctx, stream, state, pos, &[token])?;
         }
@@ -1001,7 +1001,7 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
         if pos < self.taps.len() {
             self.taps.truncate(pos);
         }
-        let row = self.projector.rows(&self.embd, &[token])?;
+        let row = self.output.embed_rows(&[token])?;
         if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
             d.note_tokens(ctx, stream, state, pos, &[token])?;
         }
@@ -1018,7 +1018,7 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
         if pos < self.taps.len() {
             self.taps.truncate(pos);
         }
-        let rows = self.projector.rows(&self.embd, tokens)?;
+        let rows = self.output.embed_rows(tokens)?;
         if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
             d.note_tokens(ctx, stream, state, pos, tokens)?;
         }
@@ -1037,7 +1037,7 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
         if pos < self.taps.len() {
             self.taps.truncate(pos);
         }
-        let rows = self.projector.rows(&self.embd, tokens)?;
+        let rows = self.output.embed_rows(tokens)?;
         if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
             d.note_tokens(ctx, stream, state, pos, tokens)?;
         }
@@ -1152,7 +1152,8 @@ pub(crate) fn open_dflash2_executor<S: TappedStep>(
     let retain_tail = cfg.sliding_window.saturating_add(64);
     let taps = FeatureTapBuffer::with_retain_tail(tap_spec, retain_tail);
     let output = CudaHeadOutput::new(ctx, head, file, vocab, hidden, max_drafts)?;
-    let backend = TappedSpecBackend::new(step, file, vocab, hidden, taps, output)?;
+    output.pin_embedding(cfg.mask_token_id)?;
+    let backend = TappedSpecBackend::new(step, file, taps, output)?;
     let model = StepWindowModel::over(backend);
     let mut speculator = Speculator::new(drafter, max_drafts);
     if options.adaptive {

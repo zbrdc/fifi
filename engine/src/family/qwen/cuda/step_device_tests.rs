@@ -4217,134 +4217,164 @@ fn sensenova_dflash2_long_context_sweep() {
                 let mut g = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(6);
                 while exec.decode(&mut st, &mut g).unwrap().finish.is_none() {}
             }
-            let _ = crate::family::step::spec_host::take_verify_graph_counts();
-            exec.speculator_mut().stats = Default::default();
-            exec.speculator_mut().timing = Default::default();
 
-            let mut st = DecodeSession::default();
-            exec.reset(&mut st).unwrap();
-            let pf_t0_ms = epoch_ms();
-            let pf_start = std::time::Instant::now();
-            exec.prefill(&mut st, &prompt_ids).unwrap();
-            let prefill_sec = pf_start.elapsed().as_secs_f64();
-            let pf_t1_ms = epoch_ms();
+            let warm_steady = std::env::var("FIFI_LONG_WARM_STEADY")
+                .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "on"));
+            let phases: &[&str] = if warm_steady {
+                &["cold", "warm"]
+            } else {
+                &["cold"]
+            };
 
-            let mut g =
-                GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(gen_tokens);
-            let mut out = Vec::new();
-            let mut step_ms = Vec::new();
-            let mut token_itl_ms = Vec::new();
-            let dec_t0_ms = epoch_ms();
-            let dec_start = std::time::Instant::now();
-            let mut first_step_ms = 0.0f64;
-            loop {
-                let s0 = std::time::Instant::now();
-                let batch = exec.decode(&mut st, &mut g).unwrap();
-                let dt_ms = s0.elapsed().as_secs_f64() * 1000.0;
-                let n = batch.tokens.len();
-                if out.is_empty() {
-                    first_step_ms = dt_ms;
-                } else if n > 0 {
-                    step_ms.push(dt_ms);
-                    for _ in 0..n {
-                        token_itl_ms.push(dt_ms / n as f64);
+            for &phase in phases {
+                let _ = crate::family::step::spec_host::take_verify_graph_counts();
+                let (ec_hits_0, ec_miss_0) = exec.model().backend().embed_cache_stats();
+                exec.speculator_mut().stats = Default::default();
+                exec.speculator_mut().timing = Default::default();
+
+                let mut st = DecodeSession::default();
+                exec.reset(&mut st).unwrap();
+                let pf_t0_ms = epoch_ms();
+                let pf_start = std::time::Instant::now();
+                exec.prefill(&mut st, &prompt_ids).unwrap();
+                let prefill_sec = pf_start.elapsed().as_secs_f64();
+                let pf_t1_ms = epoch_ms();
+
+                let mut g =
+                    GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(gen_tokens);
+                let mut out = Vec::new();
+                let mut step_ms = Vec::new();
+                let mut token_itl_ms = Vec::new();
+                let dec_t0_ms = epoch_ms();
+                let dec_start = std::time::Instant::now();
+                let mut first_step_ms = 0.0f64;
+                loop {
+                    let s0 = std::time::Instant::now();
+                    let batch = exec.decode(&mut st, &mut g).unwrap();
+                    let dt_ms = s0.elapsed().as_secs_f64() * 1000.0;
+                    let n = batch.tokens.len();
+                    if out.is_empty() {
+                        first_step_ms = dt_ms;
+                    } else if n > 0 {
+                        step_ms.push(dt_ms);
+                        for _ in 0..n {
+                            token_itl_ms.push(dt_ms / n as f64);
+                        }
+                    }
+                    out.extend(batch.tokens);
+                    if batch.finish.is_some() {
+                        break;
                     }
                 }
-                out.extend(batch.tokens);
-                if batch.finish.is_some() {
-                    break;
-                }
-            }
-            let decode_sec = dec_start.elapsed().as_secs_f64();
-            let dec_t1_ms = epoch_ms();
-            assert_eq!(
-                out,
-                baseline_tokens,
-                "parity mismatch for {label} at ctx={ctx_len}: got len {} vs {}",
-                out.len(),
-                baseline_tokens.len()
-            );
+                let decode_sec = dec_start.elapsed().as_secs_f64();
+                let dec_t1_ms = epoch_ms();
+                assert_eq!(
+                    out,
+                    baseline_tokens,
+                    "parity mismatch for {label} ({phase}) at ctx={ctx_len}: got len {} vs {}",
+                    out.len(),
+                    baseline_tokens.len()
+                );
 
-            let stats = &exec.speculator().stats;
-            let timing = exec.speculator().timing();
-            let info = ctx.memory_info().expect("memory_info");
-            let used_mib = (info.total - info.free) as f64 / (1024.0 * 1024.0);
-            let free_mib = info.free as f64 / (1024.0 * 1024.0);
-            let prefill_tok_s = ctx_len as f64 / prefill_sec.max(1e-9);
-            let decode_tok_s = out.len() as f64 / decode_sec.max(1e-9);
-            let speedup = decode_tok_s / baseline_decode_tok_s.max(1e-9);
-            let ttft_ms = prefill_sec * 1000.0 + first_step_ms;
-            let tok_per_step = if stats.windows > 0 {
-                (stats.windows + stats.accepted) as f64 / stats.windows as f64
-            } else {
-                1.0
-            };
-            let (verify_captures, verify_replays) =
-                crate::family::step::spec_host::take_verify_graph_counts();
-            let total_steps = timing.capture_calls + timing.eager_calls + timing.replay_calls;
-            let replay_rate = if total_steps > 0 {
-                timing.replay_calls as f64 / total_steps as f64
-            } else {
-                0.0
-            };
-            let depth_counts: Vec<u64> = (0..=k).map(|d| timing.depth_counts[d]).collect();
-            assert!(
-                verify_replays > 0,
-                "expected CUDA verify graph replays for {label} at ctx={ctx_len}"
-            );
-            eprintln!(
-                "ctx={ctx_len:6} {label:10}: prefill={prefill_tok_s:7.1} tok/s (ttft={ttft_ms:8.1}ms) | decode={decode_tok_s:6.2} tok/s ({speedup:.3}x) | itl p50={:.2} p95={:.2} p99={:.2}ms | t/s={tok_per_step:.2} draft={:.2}ms ver={:.2}ms rep={:.2}ms | graphs={verify_captures}c/{verify_replays}r ({:.1}%) | depths={depth_counts:?} | vram={used_mib:.1} MiB (free={free_mib:.1} MiB) | {}",
-                percentile(&token_itl_ms, 0.50),
-                percentile(&token_itl_ms, 0.95),
-                percentile(&token_itl_ms, 0.99),
-                timing.mean_draft_ms(),
-                timing.mean_verify_ms(),
-                timing.mean_replay_ms(),
-                replay_rate * 100.0,
-                stats.position_summary(),
-            );
-            spec_results.push(serde_json::json!({
-                "label": label,
-                "max_drafts": k,
-                "adaptive": adaptive,
-                "prefill_sec": prefill_sec,
-                "prefill_tok_s": prefill_tok_s,
-                "ttft_ms": ttft_ms,
-                "decode_sec": decode_sec,
-                "decode_tokens": out.len(),
-                "decode_tok_s": decode_tok_s,
-                "speedup_vs_draft_off": speedup,
-                "itl_p50_ms": percentile(&token_itl_ms, 0.50),
-                "itl_p95_ms": percentile(&token_itl_ms, 0.95),
-                "itl_p99_ms": percentile(&token_itl_ms, 0.99),
-                "step_p50_ms": percentile(&step_ms, 0.50),
-                "step_p95_ms": percentile(&step_ms, 0.95),
-                "step_p99_ms": percentile(&step_ms, 0.99),
-                "tokens_per_step": tok_per_step,
-                "windows": stats.windows,
-                "drafts_proposed": stats.drafted,
-                "drafts_accepted": stats.accepted,
-                "plain_calls": timing.plain_calls,
-                "mean_draft_ms": timing.mean_draft_ms(),
-                "mean_verify_ms": timing.mean_verify_ms(),
-                "mean_replay_ms": timing.mean_replay_ms(),
-                "capture_calls": timing.capture_calls,
-                "capture_ms": timing.capture_ms,
-                "replay_rate": replay_rate,
-                "verify_graph_captures": verify_captures,
-                "verify_graph_replays": verify_replays,
-                "depth_counts": depth_counts,
-                "upward_probes": timing.upward_probes,
-                "standdown_probes": timing.standdown_probes,
-                "pos_acceptance": stats.position_acceptance_rates(),
-                "peak_vram_mib": used_mib,
-                "free_vram_mib": free_mib,
-                "exact_parity": true,
-                "prefill_t0_ms": pf_t0_ms,
-                "prefill_t1_ms": pf_t1_ms,
-                "decode_t0_ms": dec_t0_ms,
-                "decode_t1_ms": dec_t1_ms,
-            }));
+                let stats = &exec.speculator().stats;
+                let timing = exec.speculator().timing();
+                let (ec_hits_1, ec_miss_1) = exec.model().backend().embed_cache_stats();
+                let ec_hits = ec_hits_1.saturating_sub(ec_hits_0);
+                let ec_miss = ec_miss_1.saturating_sub(ec_miss_0);
+                let info = ctx.memory_info().expect("memory_info");
+                let used_mib = (info.total - info.free) as f64 / (1024.0 * 1024.0);
+                let free_mib = info.free as f64 / (1024.0 * 1024.0);
+                let prefill_tok_s = ctx_len as f64 / prefill_sec.max(1e-9);
+                let decode_tok_s = out.len() as f64 / decode_sec.max(1e-9);
+                let speedup = decode_tok_s / baseline_decode_tok_s.max(1e-9);
+                let ttft_ms = prefill_sec * 1000.0 + first_step_ms;
+                let tok_per_step = if stats.windows > 0 {
+                    (stats.windows + stats.accepted) as f64 / stats.windows as f64
+                } else {
+                    1.0
+                };
+                let (verify_captures, verify_replays) =
+                    crate::family::step::spec_host::take_verify_graph_counts();
+                let total_steps = timing.capture_calls + timing.eager_calls + timing.replay_calls;
+                let replay_rate = if total_steps > 0 {
+                    timing.replay_calls as f64 / total_steps as f64
+                } else {
+                    0.0
+                };
+                let depth_counts: Vec<u64> = (0..=k).map(|d| timing.depth_counts[d]).collect();
+                assert!(
+                    verify_replays > 0,
+                    "expected CUDA verify graph replays for {label} ({phase}) at ctx={ctx_len}"
+                );
+                let tag = if warm_steady {
+                    format!("{label}-{phase}")
+                } else {
+                    label.to_string()
+                };
+                eprintln!(
+                    "ctx={ctx_len:6} {tag:14}: prefill={prefill_tok_s:7.1} tok/s (ttft={ttft_ms:8.1}ms) | decode={decode_tok_s:6.2} tok/s ({speedup:.3}x) | itl p50={:.2} p95={:.2} p99={:.2}ms | t/s={tok_per_step:.2} draft={:.2}ms ver={:.2}ms rep={:.2}ms | graphs={verify_captures}c/{verify_replays}r ({:.1}%) | ecache={ec_hits}h/{ec_miss}m | depths={depth_counts:?} | vram={used_mib:.1} MiB (free={free_mib:.1} MiB) | {}",
+                    percentile(&token_itl_ms, 0.50),
+                    percentile(&token_itl_ms, 0.95),
+                    percentile(&token_itl_ms, 0.99),
+                    timing.mean_draft_ms(),
+                    timing.mean_verify_ms(),
+                    timing.mean_replay_ms(),
+                    replay_rate * 100.0,
+                    stats.position_summary(),
+                );
+                let mut entry = serde_json::json!({
+                    "label": tag,
+                    "phase": phase,
+                    "max_drafts": k,
+                    "adaptive": adaptive,
+                    "prefill_sec": prefill_sec,
+                    "prefill_tok_s": prefill_tok_s,
+                    "ttft_ms": ttft_ms,
+                    "decode_sec": decode_sec,
+                    "decode_tokens": out.len(),
+                    "decode_tok_s": decode_tok_s,
+                    "speedup_vs_draft_off": speedup,
+                    "itl_p50_ms": percentile(&token_itl_ms, 0.50),
+                    "itl_p95_ms": percentile(&token_itl_ms, 0.95),
+                    "itl_p99_ms": percentile(&token_itl_ms, 0.99),
+                    "step_p50_ms": percentile(&step_ms, 0.50),
+                    "step_p95_ms": percentile(&step_ms, 0.95),
+                    "step_p99_ms": percentile(&step_ms, 0.99),
+                    "tokens_per_step": tok_per_step,
+                    "windows": stats.windows,
+                    "drafts_proposed": stats.drafted,
+                    "drafts_accepted": stats.accepted,
+                    "plain_calls": timing.plain_calls,
+                    "mean_draft_ms": timing.mean_draft_ms(),
+                    "mean_verify_ms": timing.mean_verify_ms(),
+                    "mean_replay_ms": timing.mean_replay_ms(),
+                });
+                let extra = serde_json::json!({
+                    "capture_calls": timing.capture_calls,
+                    "capture_ms": timing.capture_ms,
+                    "replay_rate": replay_rate,
+                    "verify_graph_captures": verify_captures,
+                    "verify_graph_replays": verify_replays,
+                    "embed_cache_hits": ec_hits,
+                    "embed_cache_misses": ec_miss,
+                    "depth_counts": depth_counts,
+                    "upward_probes": timing.upward_probes,
+                    "standdown_probes": timing.standdown_probes,
+                    "pos_acceptance": stats.position_acceptance_rates(),
+                    "peak_vram_mib": used_mib,
+                    "free_vram_mib": free_mib,
+                    "exact_parity": true,
+                    "prefill_t0_ms": pf_t0_ms,
+                    "prefill_t1_ms": pf_t1_ms,
+                    "decode_t0_ms": dec_t0_ms,
+                    "decode_t1_ms": dec_t1_ms,
+                });
+                entry
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                spec_results.push(entry);
+            }
         }
 
         context_reports.push(serde_json::json!({

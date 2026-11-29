@@ -12,7 +12,7 @@
 
 use super::{AttnDecodeLoopCall, AttnLoopShape, AttnLoopSplit, attn_loop_part_bytes};
 use crate::kernels::cuda::testkit::{self, Rng, f16_bits, f16_to_f32};
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
 const GROUP: usize = 4;
 const DIM: usize = 256;
@@ -314,4 +314,215 @@ fn attn_decode_loop_is_deterministic() {
     let first = launch(&rig, &p, &spec);
     let again = launch(&rig, &p, &spec);
     assert_eq!(first, again, "two launches of one call differ");
+}
+
+#[test]
+fn attn_decode_loop_multi_row_boundary_and_graph_replay() {
+    if !testkit::device_present("attn_decode_loop_multi_row_boundary_and_graph_replay") {
+        return;
+    }
+    let (rig, mut rng) = (Rig::new(), Rng::new(0x100c_0004));
+    let mut specs = Vec::new();
+    // Exercise m = 1..=5 across split-chunk boundaries (32, 64, 128, 256, 1024, 2048) including
+    // exact max_splits * kTile = 2048 chunk-jump boundaries where token 0 and token 1 would
+    // otherwise take different split chunks.
+    for m in [1, 2, 3, 4, 5] {
+        for kv in [1, 31, 32, 33, 64, 128, 256, 1024, 2048] {
+            specs.push(Spec::loop9b(m, kv));
+        }
+        specs.push(Spec {
+            gate: false,
+            ..Spec::loop9b(m, 64)
+        });
+    }
+    check_all(&rig, &mut rng, &specs);
+
+    // Verify exact bit-for-bit equality between each row t of m=4 and solo m=1 at both a
+    // chunk-jump boundary (kv_len=2048) and a steady-state position (kv_len=2050).
+    for kv_len in [2048i32, 2050i32] {
+        let spec4 = Spec::loop9b(4, kv_len);
+        let p4 = problem(&spec4, &mut rng);
+        let out4 = launch(&rig, &p4, &spec4);
+        let row_bytes = spec4.n_head() * DIM * 4;
+        let q_row_elems = spec4.n_head() * DIM;
+        let proj_row_elems = spec4.ld();
+        for t in 0..4usize {
+            let spec1 = Spec {
+                cache_rows: spec4.cache_rows,
+                ..Spec::loop9b(1, kv_len + t as i32)
+            };
+            let p1 = Problem {
+                q: p4.q[t * q_row_elems..(t + 1) * q_row_elems].to_vec(),
+                proj: p4.proj[t * proj_row_elems..(t + 1) * proj_row_elems].to_vec(),
+                k: p4.k.clone(),
+                v: p4.v.clone(),
+            };
+            let out1 = launch(&rig, &p1, &spec1);
+            assert_eq!(
+                &out4[t * row_bytes..(t + 1) * row_bytes],
+                out1.as_slice(),
+                "kv_len={kv_len} row t={t}: m=4 output differed from solo m=1"
+            );
+        }
+    }
+
+    // Explicit CUDA Graph capture + replay bit-for-bit check across every m = 1..=5 dispatch.
+    for m in [1, 2, 3, 4, 5] {
+        let spec = Spec::loop9b(m, 128);
+        let p = problem(&spec, &mut rng);
+        let part_len =
+            attn_loop_part_bytes(spec.m, spec.n_kv_head, spec.split.max_splits).expect("part size");
+        let out_len = spec.m * spec.n_head() * DIM * 4;
+        let q = testkit::upload_f32(&rig.ctx, &p.q);
+        let proj = testkit::upload_f32(&rig.ctx, &p.proj);
+        let k = testkit::upload_bytes(&rig.ctx, &le16(&cache(&spec, &p.k)));
+        let v = testkit::upload_bytes(&rig.ctx, &le16(&cache(&spec, &p.v)));
+        let word = testkit::upload_bytes(&rig.ctx, &spec.kv_len.to_le_bytes());
+        let part = testkit::upload_bytes(&rig.ctx, &F32_NAN.to_le_bytes().repeat(part_len / 4));
+        let out = testkit::upload_filled(&rig.ctx, 0xFF, out_len);
+        let run_once = || {
+            rig.ctx.attn_decode_loop(
+                &rig.stream,
+                AttnDecodeLoopCall {
+                    shape: spec.shape(),
+                    split: spec.split,
+                    scale: SCALE as f32,
+                    q: whole(&q),
+                    proj: Some(whole(&proj)),
+                    k_cache: whole(&k),
+                    v_cache: whole(&v),
+                    kv_len: whole(&word),
+                    part: whole(&part),
+                    out: whole(&out),
+                },
+            )
+        };
+        run_once().expect("eager warm");
+        rig.stream.synchronize().expect("drain eager");
+        let eager_bytes = testkit::read_bytes(&rig.ctx, &out, out_len);
+
+        let (graph, ()) = rig
+            .ctx
+            .capture(
+                &rig.stream,
+                CapturePlan {
+                    pins: &[],
+                    holds: Vec::new(),
+                },
+                run_once,
+            )
+            .expect("capture attn_decode_loop");
+        out.write_at(&rig.stream, 0, &vec![0xFFu8; out_len])
+            .expect("poison out");
+        graph.launch(&rig.stream).expect("replay attn_decode_loop");
+        rig.stream.synchronize().expect("drain replay");
+        let replay_bytes = testkit::read_bytes(&rig.ctx, &out, out_len);
+        assert_eq!(
+            eager_bytes, replay_bytes,
+            "m={m}: CUDA Graph replay diverged from eager launch"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA GPU"]
+fn attn_decode_loop_multi_row_bench() {
+    let rig = Rig::new();
+    let mut rng = Rng::new(0x100b_0005);
+    let max_ctx = 131_072usize;
+    let cache_rows = max_ctx + 16;
+    let n_kv_head = 4usize;
+    let n_head = GROUP * n_kv_head;
+    let max_m = 5usize;
+    let split = AttnLoopSplit {
+        max_splits: 64,
+        min_keys: AttnLoopSplit::STAGE1.min_keys,
+    };
+
+    let kv_elems = cache_rows * n_kv_head * DIM;
+    let kv_bytes: Vec<u8> = (0..kv_elems)
+        .flat_map(|i| f16_bits(((i % 97) as f32 - 48.0) * 0.01).to_le_bytes())
+        .collect();
+    let k = testkit::upload_bytes(&rig.ctx, &kv_bytes);
+    let v = testkit::upload_bytes(&rig.ctx, &kv_bytes);
+    let q_host: Vec<f32> = (0..max_m * n_head * DIM)
+        .map(|_| (rng.normal() * QSD) as f32)
+        .collect();
+    let proj_host: Vec<f32> = (0..max_m * n_head * 2 * DIM)
+        .map(|_| rng.normal() as f32)
+        .collect();
+    let q = testkit::upload_f32(&rig.ctx, &q_host);
+    let proj = testkit::upload_f32(&rig.ctx, &proj_host);
+    let part_len = attn_loop_part_bytes(max_m, n_kv_head, split.max_splits).expect("part size");
+    let part = rig.ctx.allocate(part_len).expect("alloc part");
+    let out = rig
+        .ctx
+        .allocate(max_m * n_head * DIM * 4)
+        .expect("alloc out");
+    let word = rig.ctx.allocate(4).expect("alloc kv_len");
+
+    for ctx_len in [8192usize, 32768, 65536, 131072] {
+        word.write_at(&rig.stream, 0, &(ctx_len as i32).to_le_bytes())
+            .expect("write kv_len");
+        let mut base_p50 = 0.0f64;
+        for m in 1..=5usize {
+            let call = || {
+                rig.ctx.attn_decode_loop(
+                    &rig.stream,
+                    AttnDecodeLoopCall {
+                        shape: AttnLoopShape {
+                            m,
+                            n_head,
+                            n_kv_head,
+                            cache_rows,
+                            ld: n_head * 2 * DIM,
+                        },
+                        split,
+                        scale: SCALE as f32,
+                        q: q.range(0, m * n_head * DIM * 4).unwrap(),
+                        proj: Some(proj.range(0, m * n_head * 2 * DIM * 4).unwrap()),
+                        k_cache: whole(&k),
+                        v_cache: whole(&v),
+                        kv_len: whole(&word),
+                        part: part
+                            .range(
+                                0,
+                                attn_loop_part_bytes(m, n_kv_head, split.max_splits).unwrap(),
+                            )
+                            .unwrap(),
+                        out: out.range(0, m * n_head * DIM * 4).unwrap(),
+                    },
+                )
+            };
+            for _ in 0..10 {
+                call().unwrap();
+            }
+            rig.stream.synchronize().unwrap();
+            let iters = 40usize;
+            let mut times = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = std::time::Instant::now();
+                call().unwrap();
+                rig.stream.synchronize().unwrap();
+                times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            let p50 = times[iters / 2];
+            let p95 = times[(iters * 95) / 100];
+            if m == 1 {
+                base_p50 = p50;
+            }
+            // Physical F16 KV read once per (split, kv_head) across m = 1..=5: 2 * ctx * 4 * 256 * 2 B.
+            let phys_kv_bytes = (ctx_len * n_kv_head * DIM * 2 * 2) as f64;
+            let logical_kv_bytes = phys_kv_bytes * m as f64;
+            let phys_gb_s = (phys_kv_bytes / (p50 / 1000.0)) / 1e9;
+            let logical_gb_s = (logical_kv_bytes / (p50 / 1000.0)) / 1e9;
+            eprintln!(
+                "attn_decode_loop_bench ctx={ctx_len:6} m={m}: p50={p50:.3}ms p95={p95:.3}ms ({:.2}x m=1) | 14_visits={:.2}ms | phys_kv={:.1}MB ({phys_gb_s:.1} GB/s) logical_bw={logical_gb_s:.1} GB/s",
+                p50 / base_p50.max(1e-9),
+                p50 * 14.0,
+                phys_kv_bytes / 1e6,
+            );
+        }
+    }
 }
