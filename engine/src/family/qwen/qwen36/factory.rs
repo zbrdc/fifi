@@ -251,10 +251,11 @@ fn launch(
     settings: &Q36Settings,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, Q36Settings), EngError> {
-    if super::cuda::start::shared_step_wanted(
+    if super::cuda::start::shared_step_selected(
         std::env::var(super::cuda::start::SHARED_STEP_VAR)
             .ok()
             .as_deref(),
+        settings,
     )? {
         return super::cuda::start::start_shared_step(settings, ready_note);
     }

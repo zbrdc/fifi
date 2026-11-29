@@ -843,33 +843,59 @@ fn runtime_modes(settings: &Q36Settings) -> Result<RuntimeModes, EngError> {
     Ok(modes)
 }
 
-/// Opt-in environment switch routing Qwen3.6 CUDA serving to the shared `LoopStep` executor.
+/// Environment switch controlling whether Qwen3.6 CUDA serving routes to the shared `LoopStep`
+/// executor (`family/qwen/cuda/serve.rs`) or the specialist `QwenResidentStep`.
 pub(crate) const SHARED_STEP_VAR: &str = "FIFI_Q36_SHARED_STEP";
 
-/// Parses [`SHARED_STEP_VAR`]: unset or `"0"` stays off (specialist `QwenResidentStep`), `"1"`
-/// routes to the shared `LoopStep` executor, and any other value is refused.
-pub(crate) fn shared_step_wanted(value: Option<&str>) -> Result<bool, EngError> {
+/// Parses [`SHARED_STEP_VAR`]: unset returns `None` (default on when [`shared_step_supports`] the
+/// entry's settings), `"1"` forces the shared `LoopStep` executor, `"0"` opts out to the
+/// specialist `QwenResidentStep`, and any other value is refused.
+pub(crate) fn shared_step_wanted(value: Option<&str>) -> Result<Option<bool>, EngError> {
     match value {
-        None | Some("0") => Ok(false),
-        Some("1") => Ok(true),
+        None => Ok(None),
+        Some("0") => Ok(Some(false)),
+        Some("1") => Ok(Some(true)),
         Some(other) => Err(EngError::BadRequest(format!(
             "engine config: {SHARED_STEP_VAR} must be 0 or 1, got {other:?}"
         ))),
     }
 }
 
+/// Whether `settings` uses the single-card resident configuration handled by [`start_shared_step`].
+/// Specialist-only options (multi-GPU, tiered experts, host KV offload, on-disk prefix cache,
+/// config-level speculation, explicit GGUF SHA-256 pin, multi-sequence batching, or non-Q8
+/// explicit `kv_dtype`) stay on the specialist `QwenResidentStep` unless [`SHARED_STEP_VAR`]=1.
+pub(crate) fn shared_step_supports(settings: &Q36Settings) -> bool {
+    settings.cuda_devices.len() <= 1
+        && settings.tiered.is_none()
+        && settings.kv_offload_host_bytes.is_none()
+        && settings.kv_cache.is_none()
+        && !settings.speculation.enabled()
+        && settings.gguf_sha256.is_none()
+        && (!settings.max_seqs_set || settings.max_seqs <= 1)
+        && (settings.kv_auto || settings.kv == KvDtype::Q8)
+}
+
+/// Resolves whether Qwen3.6 CUDA serving routes to [`start_shared_step`].
+pub(crate) fn shared_step_selected(
+    value: Option<&str>,
+    settings: &Q36Settings,
+) -> Result<bool, EngError> {
+    Ok(shared_step_wanted(value)?.unwrap_or_else(|| shared_step_supports(settings)))
+}
+
 /// Starts the shared `LoopStep` card executor (`family/qwen/cuda/serve.rs`) for a Qwen3.6 GGUF
-/// checkpoint behind [`SHARED_STEP_VAR`]=1 (default off).
+/// checkpoint (default on for eligible single-card configs; `FIFI_Q36_SHARED_STEP=0` opts out).
 pub(crate) fn start_shared_step(
     settings: &Q36Settings,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, Q36Settings), EngError> {
     let allow_unpinned = allow_unpinned_wanted(std::env::var(ALLOW_UNPINNED_VAR).ok().as_deref())?;
+    let bundle = TokenizerBundle::load(&settings.tokenizer_dir, &tokenizer_pin()?)?;
     let (gguf, _, note) = select_gguf_noted(&settings.artifact, allow_unpinned)?;
     if let Some(line) = note {
         eprintln!("q36 cuda: {line}");
     }
-    let bundle = TokenizerBundle::load(&settings.tokenizer_dir, &tokenizer_pin()?)?;
     let eos = bundle.eos_token_ids().to_vec();
     let sampler_vocab = usize::try_from(bundle.vocab_size())
         .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".into()))?;
@@ -2909,11 +2935,56 @@ mod check_choice_tests {
     }
 
     #[test]
-    fn shared_step_wanted_defaults_off_and_rejects_bad_spelling() {
-        assert!(!shared_step_wanted(None).expect("unset"));
-        assert!(!shared_step_wanted(Some("0")).expect("zero"));
-        assert!(shared_step_wanted(Some("1")).expect("one"));
+    fn shared_step_defaults_on_for_eligible_configs_and_honors_override() {
+        assert_eq!(shared_step_wanted(None).expect("unset"), None);
+        assert_eq!(shared_step_wanted(Some("0")).expect("zero"), Some(false));
+        assert_eq!(shared_step_wanted(Some("1")).expect("one"), Some(true));
         let err = shared_step_wanted(Some("yes")).expect_err("invalid spelling");
         assert!(format!("{err:?}").contains(SHARED_STEP_VAR), "{err:?}");
+
+        let base = Q36Settings::new(
+            Path::new("/m"),
+            Path::new("/t"),
+            Some(&Q36Options::default()),
+            &Q36Env::default(),
+            Backend::Cuda,
+        )
+        .expect("the CUDA settings");
+        assert!(
+            shared_step_supports(&base),
+            "default CUDA settings eligible"
+        );
+        assert!(shared_step_selected(None, &base).expect("default on"));
+        assert!(!shared_step_selected(Some("0"), &base).expect("opt out"));
+        assert!(shared_step_selected(Some("1"), &base).expect("force on"));
+
+        let mut multi_gpu = base.clone();
+        multi_gpu.cuda_devices = vec![0, 1];
+        assert!(!shared_step_supports(&multi_gpu));
+        assert!(!shared_step_selected(None, &multi_gpu).expect("fallback"));
+        assert!(shared_step_selected(Some("1"), &multi_gpu).expect("override"));
+
+        let mut host_offload = base.clone();
+        host_offload.kv_offload_host_bytes = Some(1 << 30);
+        assert!(!shared_step_supports(&host_offload));
+
+        let mut explicit_f32 = base.clone();
+        explicit_f32.kv_auto = false;
+        explicit_f32.kv = KvDtype::F32;
+        assert!(!shared_step_supports(&explicit_f32));
+
+        let mut explicit_q8 = base.clone();
+        explicit_q8.kv_auto = false;
+        explicit_q8.kv = KvDtype::Q8;
+        assert!(shared_step_supports(&explicit_q8));
+
+        let mut multi_seq = base.clone();
+        multi_seq.max_seqs_set = true;
+        multi_seq.max_seqs = 4;
+        assert!(!shared_step_supports(&multi_seq));
+
+        let mut pinned_sha = base.clone();
+        pinned_sha.gguf_sha256 = Some("0".repeat(64));
+        assert!(!shared_step_supports(&pinned_sha));
     }
 }
