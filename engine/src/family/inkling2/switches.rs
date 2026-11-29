@@ -20,6 +20,7 @@ crate::family::switch_table::switch_table! {
         ChainAttentionOutput = "FIFI_INKLING_CUDA_CHAIN_ATTENTION_OUTPUT", true;
         ChainLocalDecode = "FIFI_INKLING_CUDA_CHAIN_LOCAL_DECODE", true;
         ChainMlpExperts = "FIFI_INKLING_CUDA_CHAIN_MLP_EXPERTS", true;
+        CudaDeviceOnlyKv = "FIFI_INKLING_CUDA_DEVICE_ONLY_KV", false;
         DecodeExactQ2Down = "FIFI_INKLING_CUDA_DECODE_EXACT_Q2_DOWN", false;
         DecodeQ8Experts = "FIFI_INKLING_CUDA_DECODE_Q8_EXPERTS", true;
         DecodeSplit = "FIFI_INKLING_CUDA_DECODE_SPLIT", true;

@@ -129,7 +129,12 @@ kernel void attn_prep(device const float *proj [[buffer(0)]],
                            ? inv_freq[pair]
                            : precise::exp(-precise::divide(float(2u * pair), float(p.n_rot))
                                           * precise::log(p.rope_base));
-    const float theta = float(pos_t) * freq;
+    // Two-float product + Cody-Waite mod 2*pi preserves phase precision at 512K/1M without fp64.
+    const float p_f = float(pos_t);
+    const float hi = p_f * freq;
+    const float lo = fma(p_f, freq, -hi);
+    const float k = rint(hi * 0.15915494309189535f);
+    const float theta = fma(-k, -1.7484556e-7f, fma(-k, 6.2831854820251465f, hi) + lo);
     const float c = precise::cos(theta);
     const float s = precise::sin(theta);
     const float x0 = sh[pair];

@@ -761,10 +761,26 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
     assert_eq!(decode_splits(shape), 32);
     assert_eq!(
         decode_splits(RelativeAttentionShape {
-            capacity: 262_144,
+            capacity: 65_536,
             ..shape
         }),
         64
+    );
+    assert_eq!(
+        decode_splits(RelativeAttentionShape {
+            capacity: 262_144,
+            ..shape
+        }),
+        128
+    );
+    assert_eq!(
+        decode_splits(RelativeAttentionShape {
+            query_heads: 24,
+            kv_heads: 8,
+            capacity: 524_288,
+            ..shape
+        }),
+        128
     );
     assert_eq!(
         decode_splits(RelativeAttentionShape {
@@ -933,42 +949,45 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
             )
             .is_err()
         );
-        // Trailing inactive splits (splits = 64 at pos = 1024 -> active = 61 < 64).
-        let scratch64 = upload_filled(
+        // Trailing inactive splits (pos = 1024 -> active = 114 < 128) and full active = 128
+        // (pos = 1699, capacity = 1536 -> count = 1536, active = 128 == MAX_SPLITS).
+        let scratch_max = upload_filled(
             &ctx,
             0x7f,
             split_scratch_bytes(shape.query_heads, MAX_SPLITS).unwrap(),
         );
-        pos_buf
-            .write_at(&stream, 0, &(1024i32).to_le_bytes())
+        for pos in [1024usize, 1699] {
+            pos_buf
+                .write_at(&stream, 0, &(pos as i32).to_le_bytes())
+                .unwrap();
+            status_ref.write_at(&stream, 0, &[0; 4]).unwrap();
+            status_sp.write_at(&stream, 0, &[0; 4]).unwrap();
+            ctx.relative_attention(
+                &stream,
+                make_call(shape, fmt, common, [&k_ref, &v_ref, &out_ref, &status_ref]),
+            )
             .unwrap();
-        status_ref.write_at(&stream, 0, &[0; 4]).unwrap();
-        status_sp.write_at(&stream, 0, &[0; 4]).unwrap();
-        ctx.relative_attention(
-            &stream,
-            make_call(shape, fmt, common, [&k_ref, &v_ref, &out_ref, &status_ref]),
-        )
-        .unwrap();
-        ctx.relative_attention_split(
-            &stream,
-            make_call(shape, fmt, common, [&k_sp, &v_sp, &out_sp, &status_sp]),
-            whole(&scratch64),
-            MAX_SPLITS,
-        )
-        .unwrap();
-        stream.synchronize().unwrap();
-        assert_eq!(read_bytes(&ctx, &status_sp, 4), [0; 4]);
-        let want64 = floats(&read_bytes(&ctx, &out_ref, q_words * 4));
-        let got64 = floats(&read_bytes(&ctx, &out_sp, q_words * 4));
-        let worst64 = got64
-            .iter()
-            .zip(&want64)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            worst64 <= 1e-5,
-            "{fmt:?} splits=64 pos 1024: worst {worst64:e} > 1e-5"
-        );
+            ctx.relative_attention_split(
+                &stream,
+                make_call(shape, fmt, common, [&k_sp, &v_sp, &out_sp, &status_sp]),
+                whole(&scratch_max),
+                MAX_SPLITS,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(read_bytes(&ctx, &status_sp, 4), [0; 4]);
+            let want_max = floats(&read_bytes(&ctx, &out_ref, q_words * 4));
+            let got_max = floats(&read_bytes(&ctx, &out_sp, q_words * 4));
+            let worst_max = got_max
+                .iter()
+                .zip(&want_max)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                worst_max <= 1e-5,
+                "{fmt:?} splits={MAX_SPLITS} pos {pos}: worst {worst_max:e} > 1e-5"
+            );
+        }
         // Graph replay crossing the 1024 split-K threshold and bad-position guard.
         let pins = [
             &q_buf, &k_cur, &v_cur, &rel_buf, &table_buf, &sinks_buf, &gates_buf, &k_sp, &v_sp,

@@ -344,9 +344,27 @@ impl CpuForward {
         validate_tokenizer(self.vocab_size(), self.eos_token_id, vocab, eos)
     }
 
+    pub(super) fn has_resident_attention(&self) -> bool {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            matches!(&self.weights, Weights::Gguf(weights) if weights.resident_attention().is_some())
+        }
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
     /// Conservative RAM accounting for F32 KV, row ownership and four causal convolutions.
-    pub(super) fn host_state_bytes(&self) -> Result<u64, EngError> {
-        let payload = self.spec.kv_plan(self.context as u32)?.windowed_bytes * 2;
+    /// When `device_only_kv` is enabled on a CUDA-resident run without prefix snapshots, the
+    /// host F32 KV mirror is never materialized and is omitted from host RAM budgeting; the
+    /// caller verifies CUDA resident attention initialized before serving.
+    pub(super) fn host_state_bytes(&self, device_only_kv: bool) -> Result<u64, EngError> {
+        let payload = if device_only_kv {
+            0
+        } else {
+            self.spec.kv_plan(self.context as u32)?.windowed_bytes * 2
+        };
         let row_overhead = payload / 64;
         let convolution_and_deques = self.visits.len() as u64 * 256 * 1024;
         let feature_bytes = self

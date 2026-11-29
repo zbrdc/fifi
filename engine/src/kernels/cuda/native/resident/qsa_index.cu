@@ -141,10 +141,12 @@ __device__ float norm_rope(float v, const float *w, float eps, int rotary_dim, f
     const int half = rotary_dim / 2;
     if (d < rotary_dim) {
         const int i = d % half;
-        const float exponent = (float)(2 * i) / (float)rotary_dim;
-        const float angle = (float)at / powf(theta, exponent);
-        float sn, cs;
-        sincosf(angle, &sn, &cs);
+        const double exponent = (double)(2 * i) / (double)rotary_dim;
+        const double angle = (double)at / pow((double)theta, exponent);
+        double sn_d, cs_d;
+        sincos(angle, &sn_d, &cs_d);
+        const float sn = (float)sn_d;
+        const float cs = (float)cs_d;
         out = d < half ? x[d] * cs - x[d + half] * sn : x[d] * cs + x[d - half] * sn;
     }
     return out;

@@ -1097,3 +1097,97 @@ fn attn_prep_chunk_bounds_are_pinned() {
     let rope = |eps, rope_base| check_rope(&RopeParams { eps, rope_base }).is_ok();
     assert!(rope(1e-6, 1e7) && !rope(0.0, 1e7) && !rope(f32::NAN, 1e7) && !rope(1e-6, 1.0));
 }
+
+#[test]
+fn attn_prep_chunk_512k_rope_matches_f64_reference() {
+    if !testkit::device_present("attn_prep_chunk_512k_rope_matches_f64_reference") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let shape = AttnPrepChunkShape {
+        m: 4,
+        n_head: 2,
+        n_kv_head: 1,
+        head_dim: D,
+        n_rot: 64,
+        rows: 524_288,
+        p0: 524_284,
+        ld: row_width(2, 1),
+    };
+    let rope = RopeParams {
+        eps: EPS,
+        rope_base: BASE,
+    };
+    let data = data(&shape, 777, 1.7);
+    let proj = testkit::upload_bytes(&ctx, &le(&data.proj));
+    let qn = testkit::upload_bytes(&ctx, &le(&data.q_norm));
+    let kn = testkit::upload_bytes(&ctx, &le(&data.k_norm));
+    let q_out = testkit::upload_filled(&ctx, 0, q_bytes(shape.m, shape.n_head));
+    let k_out = testkit::upload_filled(&ctx, 0, q_bytes(shape.m, shape.n_kv_head));
+    let v_out = testkit::upload_filled(&ctx, 0, q_bytes(shape.m, shape.n_kv_head));
+    let status = testkit::upload_filled(&ctx, 0, 4);
+    ctx.attn_prep_chunk(
+        &stream,
+        AttnPrepChunkCall {
+            shape,
+            rope,
+            proj: proj.range(0, proj.bytes()).unwrap(),
+            q_norm: qn.range(0, qn.bytes()).unwrap(),
+            k_norm: kn.range(0, kn.bytes()).unwrap(),
+            inv_freq: None,
+            q: q_out.range(0, q_out.bytes()).unwrap(),
+            mode: PrepChunkMode::RowsOut {
+                k_rows: k_out.range(0, k_out.bytes()).unwrap(),
+                v_rows: v_out.range(0, v_out.bytes()).unwrap(),
+            },
+            status: Some(status.range(0, 4).unwrap()),
+        },
+    )
+    .expect("attn_prep_chunk 512k");
+    stream.synchronize().expect("sync");
+    assert_eq!(testkit::read_bytes(&ctx, &status, 4), [0, 0, 0, 0]);
+    let got_q = testkit::floats(&testkit::read_bytes(&ctx, &q_out, q_out.bytes()));
+    let got_k = testkit::floats(&testkit::read_bytes(&ctx, &k_out, k_out.bytes()));
+    let half = shape.n_rot / 2;
+    let kv_base = shape.n_head * 2 * D;
+    for t in 0..shape.m {
+        let pos = (shape.p0 + t as i64) as f64;
+        let row = &data.proj[t * shape.ld..];
+        let check_head = |src: &[f32], norm: &[f32], got: &[f32], label: &str| {
+            let ss: f64 = src.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let rstd = 1.0 / (ss / D as f64 + f64::from(EPS)).sqrt();
+            let normed: Vec<f64> = src
+                .iter()
+                .zip(norm)
+                .map(|(&v, &w)| f64::from(v) * rstd * f64::from(w))
+                .collect();
+            for d in 0..shape.n_rot {
+                let i = d % half;
+                let freq = f64::from(BASE).powf(-2.0 * (i as f64) / (shape.n_rot as f64));
+                let (sn, cs) = (pos * freq).sin_cos();
+                let want = if d < half {
+                    normed[d] * cs - normed[d + half] * sn
+                } else {
+                    normed[d - half] * sn + normed[d] * cs
+                };
+                let diff = (f64::from(got[d]) - want).abs();
+                assert!(
+                    diff <= 2e-5,
+                    "{label} t={t} pos={pos} d={d}: got={} want={want} diff={diff}",
+                    got[d]
+                );
+            }
+        };
+        for h in 0..shape.n_head {
+            let src = &row[h * 2 * D..h * 2 * D + D];
+            let dst = &got_q[(t * shape.n_head + h) * D..][..D];
+            check_head(src, &data.q_norm, dst, "Q");
+        }
+        for j in 0..shape.n_kv_head {
+            let src = &row[kv_base + j * D..kv_base + (j + 1) * D];
+            let dst = &got_k[(t * shape.n_kv_head + j) * D..][..D];
+            check_head(src, &data.k_norm, dst, "K");
+        }
+    }
+}

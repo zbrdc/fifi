@@ -72,12 +72,15 @@ pub(crate) fn start_engine(
             let grouped_verify_requested = backend == TextBackend::Cuda
                 && forward.draft_window_enabled()
                 && Switch::GroupedVerify.on();
+            let device_only_kv =
+                settings.device_only_kv_requested(backend, forward.draft_window_enabled());
             let plan = settings.host_prefill_plan(
                 &forward,
                 context,
                 planning_rows,
                 draft_workspace,
                 grouped_verify_requested,
+                device_only_kv,
             )?;
             let prefix = PrefixStore::with_limits(settings.prefix_limits());
             forward.validate_tokenizer(vocab_size, &eos)?;
@@ -88,6 +91,11 @@ pub(crate) fn start_engine(
                     cuda_forward(forward, plan.host_reserve)?
                 }
             };
+            if device_only_kv && !forward.has_resident_attention() {
+                return Err(EngError::MemoryPlan(
+                    "Inkling device-only KV requires CUDA resident attention".into(),
+                ));
+            }
             let speculator = draft
                 .take()
                 .map(|draft| start_draft(draft, &mut forward))
@@ -326,6 +334,14 @@ impl TextSettings {
         }
     }
 
+    fn device_only_kv_requested(&self, backend: TextBackend, drafting: bool) -> bool {
+        backend == TextBackend::Cuda
+            && !self.prefix_reuse
+            && !drafting
+            && Switch::CudaDeviceOnlyKv.on()
+            && Switch::ResidentAttention.on()
+    }
+
     fn resolve_context(&self, model_dir: &Path, backend: TextBackend) -> Result<u32, EngError> {
         let (spec, weight_bytes) = CpuForward::inspect_spec(model_dir)?;
         if let Some(explicit) = self.context {
@@ -335,6 +351,7 @@ impl TextSettings {
             return Ok(super::DEFAULT_TEXT_CONTEXT.min(spec.model_max_length));
         }
         let (limits, visits) = (self.prefix_limits(), spec.visits());
+        let device_only_kv = self.device_only_kv_requested(backend, false);
         let g = visits
             .iter()
             .filter(|v| v.attention == super::Attention::Global)
@@ -351,7 +368,11 @@ impl TextSettings {
             swa_kv_heads: spec.swa_num_key_value_heads,
             swa_head_dim: spec.swa_head_dim,
             window: u64::from(spec.sliding_window_size.min(spec.model_max_length)),
-            copies: (1 + limits.roots + limits.entries) as u64,
+            copies: if device_only_kv {
+                0
+            } else {
+                (1 + limits.roots + limits.entries) as u64
+            },
             weight_bytes,
         };
         Ok(planned::plan_dual_kv_probed(
@@ -369,11 +390,12 @@ impl TextSettings {
         requested_rows: usize,
         draft_workspace: u64,
         grouped_verify_requested: bool,
+        device_only_kv: bool,
     ) -> Result<planned::HostPrefillPlan, EngError> {
         let prefix_limits = self.prefix_limits();
         let copies = (1 + prefix_limits.roots + prefix_limits.entries) as u64;
         let state_bytes = forward
-            .host_state_bytes()?
+            .host_state_bytes(device_only_kv)?
             .checked_mul(copies)
             .ok_or_else(|| EngError::MemoryPlan("Inkling host state size overflows".into()))?;
         // The draft proposal finishes before the target opens its verification window.

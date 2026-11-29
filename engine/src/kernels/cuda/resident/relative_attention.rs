@@ -22,7 +22,7 @@ use crate::kernels::cuda::native::resident::relative_attention::{
 };
 
 pub(crate) const HEAD_DIM: usize = 128;
-pub(crate) const MAX_SPLITS: usize = 64;
+pub(crate) const MAX_SPLITS: usize = 128;
 pub(crate) const SPLIT_MIN_COUNT: usize = 1024;
 const SPLIT_FLOATS_PER_HEAD_SPLIT: usize = 2 + HEAD_DIM;
 const INT8_GROUP: usize = 32;
@@ -299,7 +299,15 @@ pub(crate) fn decode_splits(shape: RelativeAttentionShape) -> usize {
         .find(|&h| group.is_multiple_of(h))
         .unwrap_or(1);
     let head_groups = (shape.query_heads / head_blocks).max(1);
-    let target_blocks = if shape.capacity >= 65_536 { 256 } else { 128 };
+    let target_blocks = if shape.capacity >= 524_288 {
+        1024
+    } else if shape.capacity >= 262_144 {
+        512
+    } else if shape.capacity >= 65_536 {
+        256
+    } else {
+        128
+    };
     (target_blocks / head_groups).clamp(2, MAX_SPLITS)
 }
 

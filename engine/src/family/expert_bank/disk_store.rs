@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use super::host_tier::{ODirectRing, SECTOR, Slot};
 
 /// The byte cap on one manifest before anything is parsed.
-const MANIFEST_BYTE_CAP: u64 = 8 * 1024 * 1024;
+const MANIFEST_BYTE_CAP: u64 = 32 * 1024 * 1024;
 /// Objects are 1..=1 GiB; larger snapshots must be split by a
 /// registered adapter, and this envelope refuses to stage one read that
 /// could not have been written.
@@ -37,8 +37,8 @@ const OBJECT_BYTE_MAX: u64 = 1_073_741_824;
 const DEPENDENCY_MAX: usize = 256;
 const PAGE_VERSION_MAX: usize = 65_536;
 const FIXED_STATE_MAX: usize = 4_096;
-const TOKEN_MAX: u64 = 262_144;
-const LATTICE_MAX: usize = 262_144;
+const TOKEN_MAX: u64 = 1_048_576;
+const LATTICE_MAX: usize = 1_048_576;
 const STRING_BYTE_MAX: usize = 128;
 
 /// Why a disk record did not produce a usable entry. Typed so a caller can

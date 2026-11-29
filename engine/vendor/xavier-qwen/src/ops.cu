@@ -218,9 +218,10 @@ __global__ void attn_prep_k(AttnArgs a) {
   int half = a.n_rot / 2;
   if (d < a.n_rot) {
     int i = d % half;
-    float freq = a.inv_freq ? a.inv_freq[i] : powf(a.rope_base, -2.f * i / a.n_rot);
-    float theta = pos * freq, sn, cs;
-    sincosf(theta, &sn, &cs);
+    double freq = a.inv_freq ? (double)a.inv_freq[i] : pow((double)a.rope_base, -2.0 * i / a.n_rot);
+    double theta = (double)pos * freq, sn_d, cs_d;
+    sincos(theta, &sn_d, &cs_d);
+    float sn = (float)sn_d, cs = (float)cs_d;
     out = d < half ? x[d] * cs - x[d + half] * sn : x[d - half] * sn + x[d] * cs;
   }
   if (is_q)

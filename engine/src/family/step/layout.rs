@@ -387,23 +387,26 @@ impl PlaneMetrics {
             .map_err(|_| mem_overflow("kv scale bytes per row"))?;
         let _ = format.plane_position_bytes(row_shape)?;
 
-        // Guard 32-bit CUDA offset products: slot * rows * stride for elements and bytes.
-        let _ = check_i32_index_product(
-            batch_slots,
-            physical_rows,
+        if physical_rows > i32::MAX as usize || batch_slots > i32::MAX as usize {
+            return Err(EngError::MemoryPlan(format!(
+                "step state layout: kv plane rows ({physical_rows}) or batch_slots ({batch_slots}) exceeds i32::MAX ({})",
+                i32::MAX
+            )));
+        }
+        // Device KV kernels promote plane offsets to 64-bit size_t/uint64_t; verify usize fit.
+        let _ = checked_mul(
+            checked_mul(batch_slots, physical_rows, "kv plane elements")?,
             row_elements,
             "kv plane elements",
         )?;
-        let _ = check_i32_index_product(
-            batch_slots,
-            physical_rows,
+        let _ = checked_mul(
+            checked_mul(batch_slots, physical_rows, "kv plane payload bytes")?,
             payload_bytes_per_row,
             "kv plane payload bytes",
         )?;
         if scale_bytes_per_row > 0 {
-            let _ = check_i32_index_product(
-                batch_slots,
-                physical_rows,
+            let _ = checked_mul(
+                checked_mul(batch_slots, physical_rows, "kv plane scale bytes")?,
                 scale_bytes_per_row,
                 "kv plane scale bytes",
             )?;
@@ -423,8 +426,7 @@ impl PlaneMetrics {
                 checked_add(codes_aligned, scales_aligned, "quantized kv plane bytes")?;
             (codes_aligned, plane_total)
         };
-        // Verify one standalone plane buffer also fits 32-bit CUDA byte indexing.
-        let _ = check_i32_index_product(batch_slots, 1, plane_bytes, plane_label)?;
+        let _ = checked_mul(batch_slots, plane_bytes, plane_label)?;
 
         let exact_bytes = checked_add(codes_bytes, scales_bytes, "plane exact bytes")?;
         let slab_bytes = checked_add(codes_aligned, scales_aligned, "plane slab bytes")?;
@@ -1790,40 +1792,56 @@ mod tests {
             Err(EngError::MemoryPlan(_))
         ));
 
-        // KV plane whose row * heads * dim * 2 > i32::MAX is refused by finalize().
-        let huge_kv = StepStateLayout::builder(1_000_000)
+        // KV planes over 2 GiB (512K F32, 512K/1M batched F16/Int8) are admitted because device
+        // KV kernels promote plane strides to 64-bit offsets; rows > i32::MAX are still refused.
+        for (rows, slots, fmt) in [
+            (524_288usize, 1usize, KvFormat::F32),
+            (524_288, 4, KvFormat::F16),
+            (
+                524_288,
+                8,
+                KvFormat::Int8 {
+                    group: 32,
+                    scale_bytes: 2,
+                },
+            ),
+            (1_048_576, 2, KvFormat::F16),
+        ] {
+            let layout = StepStateLayout::builder(rows)
+                .batch_slots(slots)
+                .attention_uniform(
+                    1,
+                    fmt,
+                    KvRowShape {
+                        heads_kv: 4,
+                        head_dim: 256,
+                    },
+                    None,
+                )
+                .finalize();
+            assert!(
+                layout.is_ok(),
+                "64-bit KV layout should admit rows={rows} slots={slots} fmt={fmt:?}: {layout:?}"
+            );
+        }
+        let rows_over_i32 = StepStateLayout::builder((i32::MAX as usize) + 1)
             .attention_uniform(
                 1,
                 KvFormat::F16,
                 KvRowShape {
-                    heads_kv: 8,
-                    head_dim: 256,
+                    heads_kv: 1,
+                    head_dim: 64,
                 },
                 None,
             )
             .finalize();
-        assert!(matches!(huge_kv, Err(EngError::MemoryPlan(_))));
+        assert!(matches!(rows_over_i32, Err(EngError::MemoryPlan(_))));
 
         // Recurrent slab whose slots * record_bytes > i32::MAX is refused.
         let huge_rec = StepStateLayout::builder(1_024)
             .recurrent(4_096, 64, 262_144)
             .finalize();
         assert!(matches!(huge_rec, Err(EngError::MemoryPlan(_))));
-
-        // Multi-batch slot index overflow is caught by batch_slots guard.
-        let huge_batch = StepStateLayout::builder(262_144)
-            .batch_slots(4)
-            .attention_uniform(
-                1,
-                KvFormat::F16,
-                KvRowShape {
-                    heads_kv: 4,
-                    head_dim: 256,
-                },
-                None,
-            )
-            .finalize();
-        assert!(matches!(huge_batch, Err(EngError::MemoryPlan(_))));
     }
 
     #[test]

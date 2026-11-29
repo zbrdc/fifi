@@ -13,7 +13,7 @@ use crate::{
         resident::{
             attn_decode::{AttnSpan, AttnSplit},
             attn_decode_q8::{
-                AttnDecodeQ8Call,
+                AttnDecodeQ8Call, PAGED_SPLITS,
                 paged::{PagedQ8Input, PagedQ8Page, PagedQ8Scratch},
             },
             kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape},
@@ -381,7 +381,10 @@ impl DeviceFirstKv {
                 AttnDecodeQ8Call {
                     shape,
                     span: AttnSpan::FULL,
-                    split: AttnSplit::Q8,
+                    split: AttnSplit {
+                        max_splits: PAGED_SPLITS,
+                        min_keys: AttnSplit::Q8.min_keys,
+                    },
                     scale: page.scale,
                     q: page.q,
                     proj: page.proj,

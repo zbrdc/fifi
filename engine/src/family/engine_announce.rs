@@ -220,17 +220,22 @@ fn int8_kv_bytes_per_head(head_dim: u64) -> u64 {
 }
 
 /// Plans served context across optional host and device free-byte readings for a dual-tier KV
-/// model, aligned to 256 positions via [`plan_dual_context`]. Requires both memory tiers to be
-/// probed before extending past `default_ctx.min(trained)` so an unavailable card probe cannot
-/// over-commit VRAM from host RAM alone.
+/// model, aligned to 256 positions via [`plan_dual_context`]. Requires the card probe before
+/// extending past `default_ctx.min(trained)` so an unavailable card probe cannot over-commit VRAM
+/// from host RAM alone; requires the host probe whenever `s.copies > 0`.
 pub(crate) fn plan_dual_kv_context(
     family: &str,
     s: DualKvShape,
     host_free: Option<u64>,
     card_free: Option<u64>,
 ) -> u32 {
-    let (Some(host_free), Some(card_free)) = (host_free, card_free) else {
+    let Some(card_free) = card_free else {
         return s.default_ctx.min(s.trained);
+    };
+    let host_free = match (s.copies, host_free) {
+        (0, _) => 0,
+        (_, Some(free)) => free,
+        (_, None) => return s.default_ctx.min(s.trained),
     };
     let per_kv = s
         .global_visits
@@ -271,7 +276,7 @@ pub(crate) fn plan_dual_kv_context(
         family,
         s.trained,
         s.default_ctx,
-        Some((host_free, host_fixed, host_per_pos)),
+        (s.copies > 0).then_some((host_free, host_fixed, host_per_pos)),
         Some((card_free, card_fixed, card_per_pos)),
     )
 }
@@ -737,6 +742,28 @@ mod tests {
         assert!(
             (8_192..262_144).contains(&tight) && tight.is_multiple_of(256),
             "{tight}"
+        );
+        // Device-only KV (`copies = 0`) plans 512K from card VRAM even on a 16 GiB host.
+        let inkling_512k = DualKvShape {
+            trained: 1_048_576,
+            default_ctx: 8_192,
+            global_visits: 8,
+            local_visits: 40,
+            total_visits: 48,
+            kv_heads: 8,
+            head_dim: 128,
+            swa_kv_heads: 8,
+            swa_head_dim: 128,
+            window: 1_024,
+            copies: 0,
+            weight_bytes: 8 << 30,
+        };
+        let planned = plan_dual_kv_context("dual_kv", inkling_512k, Some(16 << 30), Some(24 << 30));
+        assert!(planned >= 524_288, "expected >= 524288, got {planned}");
+        let planned_no_host = plan_dual_kv_context("dual_kv", inkling_512k, None, Some(24 << 30));
+        assert!(
+            planned_no_host >= 524_288,
+            "expected >= 524288 without host probe, got {planned_no_host}"
         );
     }
 

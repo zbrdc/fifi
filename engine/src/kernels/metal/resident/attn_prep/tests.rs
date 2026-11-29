@@ -398,3 +398,79 @@ fn attn_prep_chunk_matches_device_pos_bit_for_bit() {
         v_dev.read(0, v_dev.bytes()).unwrap()
     );
 }
+
+#[test]
+fn attn_prep_512k_ring_rope_matches_f64_reference() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let (m, n_head, n_kv_head, head_dim, n_rot, rows, pos0) = (4, 2, 1, 128, 64, 4, 524_284);
+    let ld = n_head * head_dim + n_kv_head * 2 * head_dim;
+    let mut proj = vec![0.0f32; m * ld];
+    for (i, v) in proj.iter_mut().enumerate() {
+        *v = (((i * 31 + 17) % 101) as f32 - 50.0) * 0.03;
+    }
+    let proj_buf = upload_f32s(&ctx, &proj);
+    let half = n_rot / 2;
+    let inv_freq: Vec<f32> = (0..half)
+        .map(|i| (10_000.0f64.powf(-(2.0 * i as f64) / n_rot as f64)) as f32)
+        .collect();
+    let inv_buf = upload_f32s(&ctx, &inv_freq);
+    let k_cache = ctx.allocate(rows * n_kv_head * head_dim * 2).unwrap();
+    let v_cache = ctx.allocate(rows * n_kv_head * head_dim * 2).unwrap();
+    let q_out = upload_f32s(&ctx, &vec![0.0f32; m * n_head * head_dim]);
+    let pos_buf = ctx.upload(&(pos0 as i32).to_le_bytes()).unwrap();
+    let status_buf = ctx.upload(&0i32.to_le_bytes()).unwrap();
+
+    ctx.attn_prep(AttnPrepCall {
+        shape: AttnPrepShape {
+            m,
+            n_head,
+            n_kv_head,
+            head_dim,
+            n_rot,
+            has_gate: false,
+            slot: SlotMode::Ring(4),
+            rows,
+            ld,
+        },
+        rope: RopeParams {
+            eps: 1e-5,
+            rope_base: 10_000.0,
+        },
+        proj: proj_buf.range(0, proj_buf.bytes()).unwrap(),
+        q_norm: None,
+        k_norm: None,
+        inv_freq: Some(inv_buf.range(0, inv_buf.bytes()).unwrap()),
+        k_cache: k_cache.range(0, k_cache.bytes()).unwrap(),
+        v_cache: v_cache.range(0, v_cache.bytes()).unwrap(),
+        q: q_out.range(0, q_out.bytes()).unwrap(),
+        pos: pos_buf.range(0, 4).unwrap(),
+        status: status_buf.range(0, 4).unwrap(),
+    })
+    .expect("attn_prep 512k ring");
+
+    assert_eq!(read_f32s(&status_buf, 1)[0].to_bits(), 0);
+    let got_q = read_f32s(&q_out, m * n_head * head_dim);
+    for t in 0..m {
+        let pos = pos0 + t;
+        for h in 0..n_head {
+            let q_base = t * ld + h * head_dim;
+            let want_q = cpu_norm_and_rope(
+                &proj[q_base..q_base + head_dim],
+                None,
+                1e-5,
+                n_rot,
+                pos,
+                10_000.0,
+                Some(&inv_freq),
+            );
+            for d in 0..n_rot {
+                let gq = got_q[(t * n_head + h) * head_dim + d];
+                assert!(
+                    (gq - want_q[d]).abs() <= 2e-5,
+                    "512k ring q t={t} pos={pos} h={h} d={d}: {gq} vs {}",
+                    want_q[d]
+                );
+            }
+        }
+    }
+}

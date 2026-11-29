@@ -25,6 +25,7 @@ constexpr int kKvF32 = INFERENCE_CUDA_RELATIVE_KV_F32;
 constexpr int kKvF16 = INFERENCE_CUDA_RELATIVE_KV_F16;
 constexpr int kKvInt8 = INFERENCE_CUDA_RELATIVE_KV_INT8;
 constexpr int kMaxSplits = INFERENCE_CUDA_RELATIVE_MAX_SPLITS;
+static_assert(kMaxSplits <= kHeadDim, "combine reduction maps one thread per split");
 constexpr int kSplitMinCount = INFERENCE_CUDA_RELATIVE_SPLIT_MIN_COUNT;
 constexpr int kSplitBatch = 2;
 constexpr int kInt8Group = kWarp;

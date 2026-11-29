@@ -233,8 +233,9 @@ __global__ void attn_prep_multi_k(PrepMulti a) {
     const int half = a.n_rot / 2;
     if (d < a.n_rot) {
         const int i = d % half;
-        float theta = pos * powf(a.rope_base, -2.f * i / a.n_rot), sn, cs;
-        sincosf(theta, &sn, &cs);
+        double theta = (double)pos * pow((double)a.rope_base, -2.0 * i / a.n_rot), sn_d, cs_d;
+        sincos(theta, &sn_d, &cs_d);
+        float sn = (float)sn_d, cs = (float)cs_d;
         out = d < half ? x[d] * cs - x[d + half] * sn : x[d - half] * sn + x[d] * cs;
     }
     if (is_q)
