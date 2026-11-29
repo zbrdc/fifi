@@ -57,7 +57,9 @@ use crate::kernels::cuda::resident::attn_decode_gemma::{
     AttnDecodeGemmaCall, AttnDecodeGemmaSplit,
 };
 use crate::kernels::cuda::resident::embed::EmbedNativeCall;
+#[cfg(test)]
 use crate::kernels::cuda::resident::gelu_ffn::GeluFfnCall;
+use crate::kernels::cuda::resident::gelu_ffn::GeluFfnQ8Call;
 use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::resident::multi_row::{
@@ -1749,18 +1751,19 @@ impl Bolt {
         matvec(&self.ctx, &self.stream, weight, rows, x_q8, y, m)
     }
 
-    /// Keeps the existing norm reduction and quantization order for every activation row.
+    /// Keeps the existing norm reduction and quantization order for every activation row, skipping
+    /// dead `q8_1` packing when `skip_q8` is true (bit-exact on `norm_out`).
     fn norm_rows<'b>(
         &self,
-        stream: &DeviceStream,
         h: DeviceRange<'b>,
         weight: DeviceRange<'b>,
         norm_out: DeviceRange<'b>,
         q8: DeviceRange<'b>,
         rows: usize,
+        skip_q8: bool,
     ) -> Result<(), EngError> {
-        self.ctx.add_rmsnorm_q8(
-            stream,
+        self.ctx.add_rmsnorm_maybe_q8(
+            &self.stream,
             AddNormQ8Call {
                 n: HIDDEN,
                 eps: self.eps,
@@ -1771,33 +1774,7 @@ impl Bolt {
                 q8,
                 rows,
             },
-        )
-    }
-
-    /// RMSNorm writing f32 rows only (no dead `q8_1` packing) when the next consumer is a
-    /// residual `row_add` rather than a quantized matvec. Bit-exact with [`Self::norm_rows`] on
-    /// `norm_out`.
-    fn norm_rows_f32<'b>(
-        &self,
-        stream: &DeviceStream,
-        h: DeviceRange<'b>,
-        weight: DeviceRange<'b>,
-        norm_out: DeviceRange<'b>,
-        q8: DeviceRange<'b>,
-        rows: usize,
-    ) -> Result<(), EngError> {
-        self.ctx.add_rmsnorm_f32(
-            stream,
-            AddNormQ8Call {
-                n: HIDDEN,
-                eps: self.eps,
-                h,
-                delta: None,
-                weight,
-                norm_out,
-                q8,
-                rows,
-            },
+            skip_q8,
         )
     }
 
@@ -2439,8 +2416,7 @@ impl Bolt {
             m,
         )?;
         self.trace(pos, &format!("L{index}_proj"), &sc.proj, m * HIDDEN * 4);
-        self.norm_rows_f32(
-            stream,
+        self.norm_rows(
             sc.proj.buf.range(0, m * HIDDEN * 4)?,
             layer
                 .post_attn_norm
@@ -2449,6 +2425,7 @@ impl Bolt {
             sc.nrm2.buf.range(0, sc.nrm2.bytes())?,
             sc.q8_hidden.range(0, sc.q8_hidden.bytes())?,
             m,
+            true,
         )?;
         self.trace(pos, &format!("L{index}_nrm"), &sc.nrm2, m * HIDDEN * 4);
         ctx.row_add(
@@ -2464,12 +2441,12 @@ impl Bolt {
         )?;
         self.trace(pos, &format!("L{index}_r1"), r1, m * HIDDEN * 4);
         self.norm_rows(
-            stream,
             r1.buf.range(0, r1.bytes())?,
             layer.ffn_norm.buf.range(0, layer.ffn_norm.bytes())?,
             sc.nrm.buf.range(0, sc.nrm.bytes())?,
             sc.q8_hidden.range(0, sc.q8_hidden.bytes())?,
             m,
+            false,
         )?;
         self.project_group(
             &[("", &layer.ffn_gate, &sc.gate), ("", &layer.ffn_up, &sc.up)],
@@ -2477,46 +2454,25 @@ impl Bolt {
             &sc.q8_hidden,
             m,
         )?;
-        if m <= 64 && !on_tensor_cores(std::iter::once(layer.ffn_down.quant()), m) {
-            ctx.gelu_ffn_q8(
-                stream,
-                GeluFfnCall {
-                    out: sc.q8_mixed.range(0, sc.q8_mixed.bytes())?,
-                    gate: sc.gate.buf.range(0, m * FFN * 4)?,
-                    up: sc.up.buf.range(0, m * FFN * 4)?,
-                    m,
-                    n: FFN,
-                },
-            )?;
-        } else {
-            ctx.gelu_ffn(
-                stream,
-                GeluFfnCall {
-                    out: sc.mixed.buf.range(0, m * FFN * 4)?,
-                    gate: sc.gate.buf.range(0, m * FFN * 4)?,
-                    up: sc.up.buf.range(0, m * FFN * 4)?,
-                    m,
-                    n: FFN,
-                },
-            )?;
-            ctx.quantize_q8_1(
-                stream,
-                QuantizeCall {
-                    x: sc.mixed.buf.range(0, m * FFN * 4)?,
-                    y: sc.q8_mixed.range(0, sc.q8_mixed.bytes())?,
-                    k: FFN,
-                    ncols: m,
-                },
-            )?;
-        }
+        ctx.gelu_ffn_quantized(
+            stream,
+            GeluFfnQ8Call {
+                mixed: sc.mixed.buf.range(0, m * FFN * 4)?,
+                q8: sc.q8_mixed.range(0, sc.q8_mixed.bytes())?,
+                gate: sc.gate.buf.range(0, m * FFN * 4)?,
+                up: sc.up.buf.range(0, m * FFN * 4)?,
+                m,
+                n: FFN,
+                fused: m <= 64 && !on_tensor_cores(std::iter::once(layer.ffn_down.quant()), m),
+            },
+        )?;
         self.project_group(
             &[("", &layer.ffn_down, &sc.down)],
             &sc.mixed,
             &sc.q8_mixed,
             m,
         )?;
-        self.norm_rows_f32(
-            stream,
+        self.norm_rows(
             sc.down.buf.range(0, m * HIDDEN * 4)?,
             layer
                 .post_ffw_norm
@@ -2525,6 +2481,7 @@ impl Bolt {
             sc.nrm2.buf.range(0, sc.nrm2.bytes())?,
             sc.q8_hidden.range(0, sc.q8_hidden.bytes())?,
             m,
+            true,
         )?;
         ctx.row_add(
             stream,
@@ -2615,44 +2572,26 @@ impl Bolt {
             },
         )?;
         self.matvec(&layer.ple_gate, PLE, &sc.q8_hidden, &sc.ple_nrm, m)?;
-        if m <= 64 && trace_dir().is_none() {
-            ctx.gelu_ffn_q8(
-                stream,
-                GeluFfnCall {
-                    out: sc.q8_ple_mixed.range(0, sc.q8_ple_mixed.bytes())?,
-                    gate: sc.ple_nrm.buf.range(0, m * PLE * 4)?,
-                    up: sc.ple_mixed.buf.range(0, m * PLE * 4)?,
-                    m,
-                    n: PLE,
-                },
-            )?;
-        } else {
-            ctx.gelu_ffn(
-                stream,
-                GeluFfnCall {
-                    out: sc.ple_tbl.buf.range(0, m * PLE * 4)?,
-                    gate: sc.ple_nrm.buf.range(0, m * PLE * 4)?,
-                    up: sc.ple_mixed.buf.range(0, m * PLE * 4)?,
-                    m,
-                    n: PLE,
-                },
-            )?;
+        let fused_ple = m <= 64 && trace_dir().is_none();
+        ctx.gelu_ffn_quantized(
+            stream,
+            GeluFfnQ8Call {
+                mixed: sc.ple_tbl.buf.range(0, m * PLE * 4)?,
+                q8: sc.q8_ple_mixed.range(0, sc.q8_ple_mixed.bytes())?,
+                gate: sc.ple_nrm.buf.range(0, m * PLE * 4)?,
+                up: sc.ple_mixed.buf.range(0, m * PLE * 4)?,
+                m,
+                n: PLE,
+                fused: fused_ple,
+            },
+        )?;
+        if !fused_ple {
             self.trace(pos, &format!("L{index}_plegate"), &sc.ple_nrm, m * PLE * 4);
             self.trace(pos, &format!("L{index}_plemix"), &sc.ple_tbl, m * PLE * 4);
-            ctx.quantize_q8_1(
-                stream,
-                QuantizeCall {
-                    x: sc.ple_tbl.buf.range(0, m * PLE * 4)?,
-                    y: sc.q8_ple_mixed.range(0, sc.q8_ple_mixed.bytes())?,
-                    k: PLE,
-                    ncols: m,
-                },
-            )?;
         }
         self.matvec(&layer.ple_proj, HIDDEN, &sc.q8_ple_mixed, &sc.proj, m)?;
         self.trace(pos, &format!("L{index}_pled"), &sc.proj, m * HIDDEN * 4);
-        self.norm_rows_f32(
-            stream,
+        self.norm_rows(
             sc.proj.buf.range(0, m * HIDDEN * 4)?,
             layer
                 .post_ple_norm
@@ -2661,6 +2600,7 @@ impl Bolt {
             sc.nrm2.buf.range(0, sc.nrm2.bytes())?,
             sc.q8_hidden.range(0, sc.q8_hidden.bytes())?,
             m,
+            true,
         )?;
         ctx.row_add(
             stream,

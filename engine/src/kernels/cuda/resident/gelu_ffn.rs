@@ -15,7 +15,7 @@ use crate::kernels::cuda::context::{
 use crate::kernels::cuda::native::resident::gelu_ffn::{
     GeluFfnRaw, gelu_ffn_launch, gelu_ffn_q8_launch,
 };
-use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
+use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
 
 pub(crate) struct GeluFfnCall<'b> {
     pub(crate) out: DeviceRange<'b>,
@@ -23,6 +23,19 @@ pub(crate) struct GeluFfnCall<'b> {
     pub(crate) up: DeviceRange<'b>,
     pub(crate) m: usize,
     pub(crate) n: usize,
+}
+
+/// Call parameters for [`CudaContext::gelu_ffn_quantized`]: computes GELU-tanh(`gate`) * `up` and
+/// packs `block_q8_1` rows into `q8`, either in a single fused launch (`fused = true`, `m <= 64`)
+/// or via `gelu_ffn` into `mixed` followed by `quantize_q8_1`.
+pub(crate) struct GeluFfnQ8Call<'b> {
+    pub(crate) mixed: DeviceRange<'b>,
+    pub(crate) q8: DeviceRange<'b>,
+    pub(crate) gate: DeviceRange<'b>,
+    pub(crate) up: DeviceRange<'b>,
+    pub(crate) m: usize,
+    pub(crate) n: usize,
+    pub(crate) fused: bool,
 }
 
 impl CudaContext {
@@ -46,6 +59,46 @@ impl CudaContext {
         self.ensure_usable()?;
         let raw = self.plan_gelu_ffn_q8(&call)?;
         self.launch_on(stream, |stream_raw| gelu_ffn_q8_launch(stream_raw, &raw))
+    }
+
+    /// Runs [`Self::gelu_ffn_q8`] when `call.fused` is true, or [`Self::gelu_ffn`] into
+    /// `call.mixed` followed by [`Self::quantize_q8_1`] into `call.q8` otherwise.
+    pub(crate) fn gelu_ffn_quantized(
+        &self,
+        stream: &DeviceStream,
+        call: GeluFfnQ8Call<'_>,
+    ) -> Result<(), EngError> {
+        if call.fused {
+            return self.gelu_ffn_q8(
+                stream,
+                GeluFfnCall {
+                    out: call.q8,
+                    gate: call.gate,
+                    up: call.up,
+                    m: call.m,
+                    n: call.n,
+                },
+            );
+        }
+        self.gelu_ffn(
+            stream,
+            GeluFfnCall {
+                out: call.mixed,
+                gate: call.gate,
+                up: call.up,
+                m: call.m,
+                n: call.n,
+            },
+        )?;
+        self.quantize_q8_1(
+            stream,
+            QuantizeCall {
+                x: call.mixed,
+                y: call.q8,
+                k: call.n,
+                ncols: call.m,
+            },
+        )
     }
 
     fn plan_gelu_ffn_q8<'b>(&self, call: &GeluFfnCall<'b>) -> Result<GeluFfnRaw<'b>, EngError> {

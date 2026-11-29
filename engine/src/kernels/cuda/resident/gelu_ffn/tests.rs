@@ -73,7 +73,7 @@ fn refuses_a_width_that_is_not_a_multiple_of_32() {
 
 #[test]
 fn gelu_ffn_q8_matches_unfused_gelu_plus_quantize_bit_exact() {
-    use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
+    use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 
     if !testkit::device_present("gelu_ffn_q8 bit-exact") {
         return;
@@ -99,39 +99,33 @@ fn gelu_ffn_q8_matches_unfused_gelu_plus_quantize_bit_exact() {
         let q8_ref = testkit::upload_filled(&ctx, 0xA5, q8_bytes + 64);
         let q8_got = testkit::upload_filled(&ctx, 0xA5, q8_bytes + 64);
 
-        ctx.gelu_ffn(
+        ctx.gelu_ffn_quantized(
             &stream,
-            GeluFfnCall {
-                out: mid_dev.range(0, f32_bytes).expect("mid"),
+            super::GeluFfnQ8Call {
+                mixed: mid_dev.range(0, f32_bytes).expect("mid"),
+                q8: q8_ref.range(0, q8_bytes).expect("q8_ref"),
                 gate: g_dev.range(0, f32_bytes).expect("g"),
                 up: u_dev.range(0, f32_bytes).expect("u"),
                 m,
                 n,
+                fused: false,
             },
         )
-        .expect("gelu_ffn");
-        ctx.quantize_q8_1(
-            &stream,
-            QuantizeCall {
-                x: mid_dev.range(0, f32_bytes).expect("mid"),
-                y: q8_ref.range(0, q8_bytes).expect("q8_ref"),
-                k: n,
-                ncols: m,
-            },
-        )
-        .expect("quantize_q8_1");
+        .expect("gelu_ffn_quantized unfused");
 
-        ctx.gelu_ffn_q8(
+        ctx.gelu_ffn_quantized(
             &stream,
-            GeluFfnCall {
-                out: q8_got.range(0, q8_bytes).expect("q8_got"),
+            super::GeluFfnQ8Call {
+                mixed: mid_dev.range(0, f32_bytes).expect("mid"),
+                q8: q8_got.range(0, q8_bytes).expect("q8_got"),
                 gate: g_dev.range(0, f32_bytes).expect("g"),
                 up: u_dev.range(0, f32_bytes).expect("u"),
                 m,
                 n,
+                fused: true,
             },
         )
-        .expect("gelu_ffn_q8");
+        .expect("gelu_ffn_quantized fused");
 
         stream.synchronize().expect("sync");
         let ref_all = testkit::read_bytes(&ctx, &q8_ref, q8_bytes + 64);
