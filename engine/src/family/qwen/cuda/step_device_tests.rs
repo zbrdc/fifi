@@ -3911,7 +3911,7 @@ fn sensenova_dflash2_depth_sweep() {
     }
 }
 
-/// Slice B long-context qualification sweep for SenseNova-Loop-9B + DFlash2 across 8K, 32K, 64K,
+/// Long-context qualification sweep for SenseNova-Loop-9B + DFlash2 across 8K, 32K, 64K,
 /// and 128K prompts comparing draft-off, fixed `k=3`, and `adaptive (cap=4)`.
 ///
 /// Records:
@@ -4081,7 +4081,7 @@ fn sensenova_dflash2_long_context_sweep() {
         let prompt_ids = build_long_prompt(ctx_len);
         let cache_rows = ctx_len + gen_tokens as usize + 32;
         eprintln!(
-            "\n=== LONG-CONTEXT QUALIFICATION: ctx={ctx_len} gen={gen_tokens} cache_rows={cache_rows} ==="
+            "\n=== Long-context qualification: ctx={ctx_len} gen={gen_tokens} cache_rows={cache_rows} ==="
         );
 
         // 1. Draft-off baseline (CardStep with CUDA Graph replay).
