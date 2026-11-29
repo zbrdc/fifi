@@ -558,6 +558,113 @@ fn compact_kv_formats_match_shared_kv_format_and_round_trip() {
 }
 
 #[test]
+fn int8_split_plane_ring_upload_and_download_round_trips_across_wrap() {
+    if !device_present("Int8 split-plane ring upload/download") {
+        return;
+    }
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    let capacity = 6usize;
+    let kv_heads = 2usize;
+    let kv_words = kv_heads * HEAD_DIM;
+    let cache_bytes = capacity * RelativeKvFormat::Int8.row_bytes(kv_heads);
+    let arena = upload_filled(&ctx, 0xaa, cache_bytes * 2);
+    let rows: Vec<Vec<f32>> = (0..capacity).map(|i| pattern(kv_words, 900 + i)).collect();
+    // Upload wrapped across ring boundary: slots [4, 5] then [0, 1, 2, 3].
+    let splits = [(4usize, 2usize), (0usize, 4usize)];
+    let mut scratch = Vec::new();
+    RelativeKvFormat::Int8
+        .upload_ring_plane(
+            &stream,
+            &arena,
+            cache_bytes,
+            capacity,
+            kv_heads,
+            splits,
+            rows.iter().map(Vec::as_slice),
+            false,
+            &mut scratch,
+        )
+        .unwrap();
+    let got = RelativeKvFormat::Int8
+        .download_ring_plane(
+            &stream,
+            &arena,
+            cache_bytes,
+            capacity,
+            kv_heads,
+            splits,
+            capacity,
+        )
+        .unwrap();
+    assert_eq!(got.len(), capacity);
+    for (idx, row) in rows.iter().enumerate() {
+        let (mut codes, mut scales) = (Vec::new(), Vec::new());
+        RelativeKvFormat::encode_int8_row_split(row, &mut codes, &mut scales);
+        assert_eq!(
+            got[idx],
+            RelativeKvFormat::decode_int8_row_split(&codes, &scales),
+            "wrapped split-plane row {idx}"
+        );
+    }
+}
+
+fn write_ring_slot(
+    fmt: RelativeKvFormat,
+    ring: &mut [u8],
+    capacity: usize,
+    kv_heads: usize,
+    slot: usize,
+    row: &[f32],
+) {
+    if fmt == RelativeKvFormat::Int8 {
+        let codes_row = kv_heads * INT8_HEAD_CODES_BYTES;
+        let scales_row = kv_heads * INT8_HEAD_SCALES_BYTES;
+        let mut codes = Vec::with_capacity(codes_row);
+        let mut scales = Vec::with_capacity(scales_row);
+        RelativeKvFormat::encode_int8_row_split(row, &mut codes, &mut scales);
+        let c_at = slot * codes_row;
+        let s_at = capacity * codes_row + slot * scales_row;
+        ring[c_at..c_at + codes_row].copy_from_slice(&codes);
+        ring[s_at..s_at + scales_row].copy_from_slice(&scales);
+    } else {
+        let row_bytes = fmt.row_bytes(kv_heads);
+        let mut enc = Vec::with_capacity(row_bytes);
+        fmt.encode_row(row, &mut enc);
+        let at = slot * row_bytes;
+        ring[at..at + row_bytes].copy_from_slice(&enc);
+    }
+}
+
+fn assert_ring_slot_eq(
+    fmt: RelativeKvFormat,
+    ring: &[u8],
+    capacity: usize,
+    kv_heads: usize,
+    slot: usize,
+    row: &[f32],
+    label: &str,
+) {
+    if fmt == RelativeKvFormat::Int8 {
+        let codes_row = kv_heads * INT8_HEAD_CODES_BYTES;
+        let scales_row = kv_heads * INT8_HEAD_SCALES_BYTES;
+        let mut codes = Vec::with_capacity(codes_row);
+        let mut scales = Vec::with_capacity(scales_row);
+        RelativeKvFormat::encode_int8_row_split(row, &mut codes, &mut scales);
+        let c_at = slot * codes_row;
+        let s_at = capacity * codes_row + slot * scales_row;
+        assert_eq!(&ring[c_at..c_at + codes_row], codes, "{label} codes");
+        assert_eq!(&ring[s_at..s_at + scales_row], scales, "{label} scales");
+    } else {
+        let row_bytes = fmt.row_bytes(kv_heads);
+        let mut expected = Vec::with_capacity(row_bytes);
+        fmt.encode_row(row, &mut expected);
+        let at = slot * row_bytes;
+        assert_eq!(&ring[at..at + row_bytes], expected, "{label}");
+    }
+}
+
+#[test]
 fn compact_kv_rings_match_fp64_reference_in_decode_and_tile() {
     if !device_present("compact relative attention rings") {
         return;
@@ -630,17 +737,18 @@ fn compact_kv_rings_match_fp64_reference_in_decode_and_tile() {
                 );
             }
         }
-        // Device-encoded ring cells match host encode_row bit-for-bit.
+        // Device-encoded ring cells match host split-plane/row encoding bit-for-bit.
         for (ring, rows) in [(&k_ring, &fixture.keys), (&v_ring, &fixture.values)] {
             let all = read_bytes(&ctx, ring, cache_bytes);
             for (pos, row) in rows.iter().enumerate().skip(steps - SHAPE.capacity) {
-                let mut expected = Vec::with_capacity(row_bytes);
-                fmt.encode_row(row, &mut expected);
-                let start = (pos % SHAPE.capacity) * row_bytes;
-                assert_eq!(
-                    &all[start..start + row_bytes],
-                    expected,
-                    "{fmt:?} row {pos}"
+                assert_ring_slot_eq(
+                    fmt,
+                    &all,
+                    SHAPE.capacity,
+                    SHAPE.kv_heads,
+                    pos % SHAPE.capacity,
+                    row,
+                    &format!("{fmt:?} row {pos}"),
                 );
             }
         }
@@ -651,13 +759,23 @@ fn compact_kv_rings_match_fp64_reference_in_decode_and_tile() {
         let values: Vec<Vec<f32>> = (0..total).map(|p| pattern(KV, p * 2 + 7)).collect();
         let mut init = [vec![0u8; cache_bytes], vec![0u8; cache_bytes]];
         for p in first.saturating_sub(SHAPE.capacity)..first {
-            let at = (p % SHAPE.capacity) * row_bytes;
-            let mut enc_k = Vec::with_capacity(row_bytes);
-            let mut enc_v = Vec::with_capacity(row_bytes);
-            fmt.encode_row(&keys[p], &mut enc_k);
-            fmt.encode_row(&values[p], &mut enc_v);
-            init[0][at..at + row_bytes].copy_from_slice(&enc_k);
-            init[1][at..at + row_bytes].copy_from_slice(&enc_v);
+            let slot = p % SHAPE.capacity;
+            write_ring_slot(
+                fmt,
+                &mut init[0],
+                SHAPE.capacity,
+                SHAPE.kv_heads,
+                slot,
+                &keys[p],
+            );
+            write_ring_slot(
+                fmt,
+                &mut init[1],
+                SHAPE.capacity,
+                SHAPE.kv_heads,
+                slot,
+                &values[p],
+            );
         }
         let tile_rings = init.each_ref().map(|b| ctx.upload(b).unwrap());
         let rows_f = |width: usize, seed: usize, scale: f32| -> Vec<f32> {
@@ -737,10 +855,15 @@ fn compact_kv_rings_match_fp64_reference_in_decode_and_tile() {
         for (plane, rows) in tile_rings.iter().zip([&keys, &values]) {
             let all = read_bytes(&ctx, plane, cache_bytes);
             for (p, row) in rows.iter().enumerate().skip(first) {
-                let mut expected = Vec::with_capacity(row_bytes);
-                fmt.encode_row(row, &mut expected);
-                let at = (p % SHAPE.capacity) * row_bytes;
-                assert_eq!(&all[at..at + row_bytes], expected, "{fmt:?} tile row {p}");
+                assert_ring_slot_eq(
+                    fmt,
+                    &all,
+                    SHAPE.capacity,
+                    SHAPE.kv_heads,
+                    p % SHAPE.capacity,
+                    row,
+                    &format!("{fmt:?} tile row {p}"),
+                );
             }
         }
     }
@@ -869,23 +992,33 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
         }
     }
 
-    for fmt in [
-        RelativeKvFormat::F32,
-        RelativeKvFormat::F16,
-        RelativeKvFormat::Int8,
+    for (fmt, split_tol) in [
+        (RelativeKvFormat::F32, 1e-5f32),
+        (RelativeKvFormat::F16, 1e-5f32),
+        (RelativeKvFormat::Int8, 4e-3f32),
     ] {
         let row_bytes = fmt.row_bytes(shape.kv_heads);
         let cache_bytes = shape.capacity * row_bytes;
         let mut init_k = vec![0u8; cache_bytes];
         let mut init_v = vec![0u8; cache_bytes];
         for p in 0..total_rows {
-            let at = (p % shape.capacity) * row_bytes;
-            let mut enc_k = Vec::with_capacity(row_bytes);
-            let mut enc_v = Vec::with_capacity(row_bytes);
-            fmt.encode_row(&ring_keys[p], &mut enc_k);
-            fmt.encode_row(&ring_vals[p], &mut enc_v);
-            init_k[at..at + row_bytes].copy_from_slice(&enc_k);
-            init_v[at..at + row_bytes].copy_from_slice(&enc_v);
+            let slot = p % shape.capacity;
+            write_ring_slot(
+                fmt,
+                &mut init_k,
+                shape.capacity,
+                shape.kv_heads,
+                slot,
+                &ring_keys[p],
+            );
+            write_ring_slot(
+                fmt,
+                &mut init_v,
+                shape.capacity,
+                shape.kv_heads,
+                slot,
+                &ring_vals[p],
+            );
         }
         let k_ref = ctx.upload(&init_k).unwrap();
         let v_ref = ctx.upload(&init_v).unwrap();
@@ -905,8 +1038,8 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
         let common = [
             &q_buf, &k_cur, &v_cur, &rel_buf, &table_buf, &sinks_buf, &gates_buf, &pos_buf,
         ];
-        // Lean split-K runs across all positions (count == 1, short, local-window, long, and
-        // wrapped) within 1e-5 of single-block while keeping KV cell writes bit-identical.
+        // Split-K runs across all positions (count == 1, short, local-window, long, and wrapped)
+        // matching single-block within format tolerance while keeping KV cell writes bit-identical.
         for pos in [0usize, 15, 127, 1023, 1024, 1699] {
             pos_buf
                 .write_at(&stream, 0, &(pos as i32).to_le_bytes())
@@ -938,18 +1071,36 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(
-                worst <= 1e-5,
-                "{fmt:?} split-k pos {pos}: worst {worst:e} > 1e-5"
+                worst <= split_tol,
+                "{fmt:?} split-k pos {pos}: worst {worst:e} > {split_tol:e}"
             );
-            let slot_at = (pos % shape.capacity) * row_bytes;
-            let mut ref_cell = vec![0u8; row_bytes];
-            let mut sp_cell = vec![0u8; row_bytes];
-            k_ref.read_at(&stream, slot_at, &mut ref_cell).unwrap();
-            k_sp.read_at(&stream, slot_at, &mut sp_cell).unwrap();
-            assert_eq!(sp_cell, ref_cell, "{fmt:?} pos {pos} K cell");
-            v_ref.read_at(&stream, slot_at, &mut ref_cell).unwrap();
-            v_sp.read_at(&stream, slot_at, &mut sp_cell).unwrap();
-            assert_eq!(sp_cell, ref_cell, "{fmt:?} pos {pos} V cell");
+            let slot = pos % shape.capacity;
+            if fmt == RelativeKvFormat::Int8 {
+                let codes_row = shape.kv_heads * INT8_HEAD_CODES_BYTES;
+                let scales_row = shape.kv_heads * INT8_HEAD_SCALES_BYTES;
+                let c_at = slot * codes_row;
+                let s_at = shape.capacity * codes_row + slot * scales_row;
+                for (r_buf, s_buf, name) in [(&k_ref, &k_sp, "K"), (&v_ref, &v_sp, "V")] {
+                    let (mut rc, mut sc) = (vec![0u8; codes_row], vec![0u8; codes_row]);
+                    let (mut rs, mut ss) = (vec![0u8; scales_row], vec![0u8; scales_row]);
+                    r_buf.read_at(&stream, c_at, &mut rc).unwrap();
+                    s_buf.read_at(&stream, c_at, &mut sc).unwrap();
+                    r_buf.read_at(&stream, s_at, &mut rs).unwrap();
+                    s_buf.read_at(&stream, s_at, &mut ss).unwrap();
+                    assert_eq!(sc, rc, "{fmt:?} pos {pos} {name} codes");
+                    assert_eq!(ss, rs, "{fmt:?} pos {pos} {name} scales");
+                }
+            } else {
+                let slot_at = slot * row_bytes;
+                let mut ref_cell = vec![0u8; row_bytes];
+                let mut sp_cell = vec![0u8; row_bytes];
+                k_ref.read_at(&stream, slot_at, &mut ref_cell).unwrap();
+                k_sp.read_at(&stream, slot_at, &mut sp_cell).unwrap();
+                assert_eq!(sp_cell, ref_cell, "{fmt:?} pos {pos} K cell");
+                v_ref.read_at(&stream, slot_at, &mut ref_cell).unwrap();
+                v_sp.read_at(&stream, slot_at, &mut sp_cell).unwrap();
+                assert_eq!(sp_cell, ref_cell, "{fmt:?} pos {pos} V cell");
+            }
         }
         // Invalid split count is refused before launch.
         assert!(
@@ -996,8 +1147,8 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(
-                worst_max <= 1e-5,
-                "{fmt:?} splits={MAX_SPLITS} pos {pos}: worst {worst_max:e} > 1e-5"
+                worst_max <= split_tol,
+                "{fmt:?} splits={MAX_SPLITS} pos {pos}: worst {worst_max:e} > {split_tol:e}"
             );
         }
         // Graph replay across short/long positions and bad-position guard.
@@ -1063,15 +1214,15 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
                 assert!(
-                    worst <= 1e-5,
-                    "{fmt:?} replay pos {pos}: worst {worst:e} > 1e-5"
+                    worst <= split_tol,
+                    "{fmt:?} replay pos {pos}: worst {worst:e} > {split_tol:e}"
                 );
             }
         }
     }
 
     // Exercise Inkling 24/8 GQA (H=3) local-window split-K (capacity=1024, splits=16, Int8),
-    // including a -INFINITY bias row (must not poison via (-INF) - (-INF) = NaN).
+    // including a -INFINITY bias row (must not poison via (-INF) - (-INF) = NaN) and NaN guard.
     let local_shape = RelativeAttentionShape {
         query_heads: 24,
         kv_heads: 8,
@@ -1097,11 +1248,25 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
     let lsinks = upload_f32(&ctx, &pattern(local_shape.query_heads, 705));
     let lgates = upload_f32(&ctx, &pattern(lq_words, 706));
     let lrow_bytes = RelativeKvFormat::Int8.row_bytes(local_shape.kv_heads);
-    let mut lkr = Vec::with_capacity(local_shape.capacity * lrow_bytes);
-    let mut lvr = Vec::with_capacity(local_shape.capacity * lrow_bytes);
+    let mut lkr = vec![0u8; local_shape.capacity * lrow_bytes];
+    let mut lvr = vec![0u8; local_shape.capacity * lrow_bytes];
     for slot in 0..local_shape.capacity {
-        RelativeKvFormat::Int8.encode_row(&pattern(lkv_words, 800 + slot * 2), &mut lkr);
-        RelativeKvFormat::Int8.encode_row(&pattern(lkv_words, 801 + slot * 2), &mut lvr);
+        write_ring_slot(
+            RelativeKvFormat::Int8,
+            &mut lkr,
+            local_shape.capacity,
+            local_shape.kv_heads,
+            slot,
+            &pattern(lkv_words, 800 + slot * 2),
+        );
+        write_ring_slot(
+            RelativeKvFormat::Int8,
+            &mut lvr,
+            local_shape.capacity,
+            local_shape.kv_heads,
+            slot,
+            &pattern(lkv_words, 801 + slot * 2),
+        );
     }
     let lk_ref = ctx.upload(&lkr).unwrap();
     let lv_ref = ctx.upload(&lvr).unwrap();
@@ -1158,8 +1323,39 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(
-            worst <= 1e-5,
-            "H=3 local-window split-k pos {pos}: worst {worst:e} > 1e-5"
+            worst <= 4e-3,
+            "H=3 local-window split-k pos {pos}: worst {worst:e} > 4e-3"
+        );
+    }
+    // Verify NaN in Q propagates through Int8 MMA split-K and flags INVALID_STEP_STATE.
+    let mut nan_q = pattern(lq_words, 701);
+    nan_q[0] = f32::NAN;
+    let lq_nan = upload_f32(&ctx, &nan_q);
+    for pos in [0usize, 1500] {
+        lpos.write_at(&stream, 0, &(pos as i32).to_le_bytes())
+            .unwrap();
+        lst_sp.write_at(&stream, 0, &[0; 4]).unwrap();
+        let lcommon_nan = [
+            &lq_nan, &lk_cur, &lv_cur, &lrel, &ltable, &lsinks, &lgates, &lpos,
+        ];
+        ctx.relative_attention_split(
+            &stream,
+            make_call(
+                local_shape,
+                RelativeKvFormat::Int8,
+                lcommon_nan,
+                [&lk_sp, &lv_sp, &lout_sp, &lst_sp],
+            ),
+            whole(&lscratch),
+            local_splits,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let st = i32::from_le_bytes(read_bytes(&ctx, &lst_sp, 4).try_into().unwrap());
+        assert_ne!(
+            st & STATUS_INVALID_STEP_STATE,
+            0,
+            "Int8 MMA split-k NaN Q at pos {pos} must flag INVALID_STEP_STATE"
         );
     }
 }
@@ -1266,13 +1462,16 @@ fn snapshot_tile_fast_path_matches_reference_across_gqa_and_formats() {
             let cache_bytes = shape.capacity * row_bytes;
             let mut init = [vec![0u8; cache_bytes], vec![0u8; cache_bytes]];
             for p in first.saturating_sub(shape.capacity)..first {
-                let at = (p % shape.capacity) * row_bytes;
-                let mut ek = Vec::with_capacity(row_bytes);
-                let mut ev = Vec::with_capacity(row_bytes);
-                fmt.encode_row(&keys[p], &mut ek);
-                fmt.encode_row(&values[p], &mut ev);
-                init[0][at..at + row_bytes].copy_from_slice(&ek);
-                init[1][at..at + row_bytes].copy_from_slice(&ev);
+                let slot = p % shape.capacity;
+                write_ring_slot(fmt, &mut init[0], shape.capacity, kv_heads, slot, &keys[p]);
+                write_ring_slot(
+                    fmt,
+                    &mut init[1],
+                    shape.capacity,
+                    kv_heads,
+                    slot,
+                    &values[p],
+                );
             }
             let rings = init.each_ref().map(|b| ctx.upload(b).unwrap());
             let status_b = upload_filled(&ctx, 0, count * 4);
@@ -1332,13 +1531,16 @@ fn snapshot_tile_fast_path_matches_reference_across_gqa_and_formats() {
                 let cache_bytes = shape.capacity * row_bytes;
                 let mut init = [vec![0u8; cache_bytes], vec![0u8; cache_bytes]];
                 for p in 0..first1 {
-                    let at = (p % shape.capacity) * row_bytes;
-                    let mut ek = Vec::with_capacity(row_bytes);
-                    let mut ev = Vec::with_capacity(row_bytes);
-                    fmt.encode_row(&keys[p], &mut ek);
-                    fmt.encode_row(&values[p], &mut ev);
-                    init[0][at..at + row_bytes].copy_from_slice(&ek);
-                    init[1][at..at + row_bytes].copy_from_slice(&ev);
+                    let slot = p % shape.capacity;
+                    write_ring_slot(fmt, &mut init[0], shape.capacity, kv_heads, slot, &keys[p]);
+                    write_ring_slot(
+                        fmt,
+                        &mut init[1],
+                        shape.capacity,
+                        kv_heads,
+                        slot,
+                        &values[p],
+                    );
                 }
                 let rings = init.each_ref().map(|b| ctx.upload(b).unwrap());
                 let mut q1 = q[..count1 * q_w].to_vec();

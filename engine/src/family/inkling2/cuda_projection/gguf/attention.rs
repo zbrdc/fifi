@@ -487,30 +487,21 @@ impl ResidentAttention {
             .get(slot)
             .ok_or_else(|| bad("unknown visit slot"))?;
         let capacity = visit.shape.capacity;
-        let row_bytes = visit.cache_bytes / capacity;
         let first = position.saturating_sub(capacity);
         let rows = position - first;
+        let splits = ring_splits(first % capacity, rows, capacity);
         let mut planes = Vec::with_capacity(2);
         for plane in 0..2 {
             let base = visit.cache_at + plane * visit.cache_bytes;
-            let mut bytes = vec![0u8; rows * row_bytes];
-            let mut read = 0;
-            for (at, count) in ring_splits(first % capacity, rows, capacity) {
-                if count > 0 {
-                    self.arena.read_at(
-                        stream,
-                        base + at * row_bytes,
-                        &mut bytes[read..read + count * row_bytes],
-                    )?;
-                    read += count * row_bytes;
-                }
-            }
-            planes.push(
-                bytes
-                    .chunks_exact(row_bytes)
-                    .map(|row| visit.kv_format.decode_row(row))
-                    .collect::<Vec<Vec<f32>>>(),
-            );
+            planes.push(visit.kv_format.download_ring_plane(
+                stream,
+                &self.arena,
+                base,
+                capacity,
+                visit.shape.kv_heads,
+                splits,
+                rows,
+            )?);
             debug_assert_eq!(planes[plane].len(), rows);
         }
         let [keys, values]: [Vec<Vec<f32>>; 2] = planes.try_into().unwrap();
@@ -647,8 +638,6 @@ impl ResidentAttention {
         if upload.is_empty() {
             return Ok(());
         }
-        let row_bytes = visit.cache_bytes / capacity;
-        let row_words = visit.shape.kv_heads * HEAD_DIM;
         let splits = ring_splits(upload.start % capacity, upload.len(), capacity);
         let skip = history.position - upload.end;
         let rewind = device_cursor.is_some_and(|cursor| cursor > history.position);
@@ -656,30 +645,23 @@ impl ResidentAttention {
             if values.len() < skip + upload.len() {
                 return Err(bad("missing host rows for CUDA relative attention restore"));
             }
-            bytes.clear();
-            for row in values.iter().skip(skip).take(upload.len()).rev() {
-                if row.len() != row_words {
-                    return Err(bad("invalid host row for CUDA relative attention restore"));
-                }
-                visit.kv_format.encode_row(row, bytes);
-            }
             let base = visit.cache_at + plane * visit.cache_bytes;
-            let mut read = 0;
-            for (at, count) in splits {
-                if count == 0 {
-                    continue;
-                }
-                let len = count * row_bytes;
-                let offset = base + at * row_bytes;
-                let slice = &bytes[read..read + len];
-                if rewind {
-                    // The following attention launch uses the same stream.
-                    self.arena.write_at_enqueue(&self.stream, offset, slice)?;
-                } else {
-                    self.arena.write_at(&self.stream, offset, slice)?;
-                }
-                read += len;
-            }
+            visit.kv_format.upload_ring_plane(
+                &self.stream,
+                &self.arena,
+                base,
+                capacity,
+                visit.shape.kv_heads,
+                splits,
+                values
+                    .iter()
+                    .skip(skip)
+                    .take(upload.len())
+                    .rev()
+                    .map(|row| row.as_slice()),
+                rewind,
+                bytes,
+            )?;
         }
         Ok(())
     }
@@ -1456,5 +1438,192 @@ mod tests {
             run(POS_MAX as usize + 1, 1.0, &[], true),
             Err(bad("CUDA relative attention position overflows"))
         );
+    }
+
+    #[test]
+    fn int8_split_plane_ring_downloads_and_restores_across_wrap() {
+        if !crate::kernels::cuda::device_present("Inkling CUDA Int8 split-plane ring round-trip") {
+            return;
+        }
+        let ctx = CudaContext::new().unwrap();
+        let shape = RelativeAttentionShape {
+            query_heads: 6,
+            kv_heads: 2,
+            relative_dims: 4,
+            relative_extent: 4,
+            capacity: 4,
+        };
+        let [
+            out,
+            cache_bytes,
+            _,
+            status,
+            q,
+            k,
+            v,
+            relative,
+            table_bytes,
+            sinks,
+            gates,
+            pos,
+        ] = shape.region_bytes_for(RelativeKvFormat::Int8).unwrap();
+        let mut plan = Plan {
+            visits: vec![Visit {
+                shape,
+                kv_format: RelativeKvFormat::Int8,
+                table_at: 0,
+                table_bytes,
+                cache_at: table_bytes,
+                cache_bytes,
+            }],
+            tables: vec![0; table_bytes],
+            split_bytes: 0,
+            scratch_bytes: q + k + v + relative + sinks + gates + pos + status + out,
+            local_workspace: None,
+            projected_rows: None,
+        };
+        let scratch_at = plan.apply_kv_format(RelativeKvFormat::Int8).unwrap();
+        let bytes = scratch_at + plan.scratch_bytes;
+        let arena = ctx.allocate(bytes).unwrap();
+        let stream = ctx.stream().unwrap();
+        arena.write_at(&stream, 0, &plan.tables).unwrap();
+        let transfer = ctx.pinned_buf(plan.scratch_bytes).unwrap();
+        let attention = ResidentAttention {
+            visits: plan.visits,
+            arena,
+            scratch_at,
+            split: None,
+            local_workspace: None,
+            projected_rows: None,
+            align_projected_input: false,
+            projection_headroom: 0,
+            reserve_credit: 0,
+            stream,
+            query_tiles: false,
+            prefill: RefCell::default(),
+            conv_pool: SetPool::new(prefill::CONV_POOL),
+            local_aux: RefCell::default(),
+            resident: RefCell::default(),
+            tensor_core: RefCell::default(),
+            state: RefCell::new(Runtime {
+                transfer,
+                encoded: Vec::with_capacity(plan.scratch_bytes),
+                next_position: vec![None],
+                chained_projection_used: false,
+            }),
+        };
+        let kv_words = shape.kv_heads * HEAD_DIM;
+        let q_zero = vec![0.0f32; shape.query_heads * HEAD_DIM];
+        let rel_zero = vec![0.0f32; shape.query_heads * shape.relative_dims];
+        let sinks_zero = vec![0.0f32; shape.query_heads];
+        let make_row = |seed: usize| -> Vec<f32> {
+            (0..kv_words)
+                .map(|i| (((i * 19 + seed * 37) % 101) as f32 - 50.0) * 0.04)
+                .collect()
+        };
+        // Run 6 steps (wraps capacity = 4 twice: slots hold positions 2, 3, 4, 5).
+        let mut keys_hist = VecDeque::new();
+        let mut vals_hist = VecDeque::new();
+        let mut all_keys = Vec::new();
+        let mut all_vals = Vec::new();
+        for p in 0..6usize {
+            let kr = make_row(p * 2 + 1);
+            let vr = make_row(p * 2 + 2);
+            attention
+                .step(
+                    &ctx,
+                    0,
+                    Row {
+                        query: &q_zero,
+                        key: &kr,
+                        value: &vr,
+                        relative: &rel_zero,
+                        sinks: &sinks_zero,
+                        gates: &q_zero,
+                    },
+                    History {
+                        position: p,
+                        keys: &keys_hist,
+                        values: &vals_hist,
+                    },
+                    None,
+                )
+                .unwrap();
+            keys_hist.push_front(Arc::new(kr.clone()));
+            vals_hist.push_front(Arc::new(vr.clone()));
+            keys_hist.truncate(shape.capacity);
+            vals_hist.truncate(shape.capacity);
+            all_keys.push(kr);
+            all_vals.push(vr);
+        }
+        // Download wrapped ring (positions 2, 3, 4, 5 in ring order) and verify against host Int8 decode.
+        let (dl_k, dl_v) = attention.download_prompt_ring(0, 6).unwrap();
+        assert_eq!(dl_k.len(), shape.capacity);
+        assert_eq!(dl_v.len(), shape.capacity);
+        for (idx, p) in (2..6usize).enumerate() {
+            let (mut ck, mut sk) = (Vec::new(), Vec::new());
+            let (mut cv, mut sv) = (Vec::new(), Vec::new());
+            RelativeKvFormat::encode_int8_row_split(&all_keys[p], &mut ck, &mut sk);
+            RelativeKvFormat::encode_int8_row_split(&all_vals[p], &mut cv, &mut sv);
+            assert_eq!(
+                dl_k[idx],
+                RelativeKvFormat::decode_int8_row_split(&ck, &sk),
+                "download K pos {p}"
+            );
+            assert_eq!(
+                dl_v[idx],
+                RelativeKvFormat::decode_int8_row_split(&cv, &sv),
+                "download V pos {p}"
+            );
+        }
+        // Invalidate, wipe device ring, restore via step at position 6, and verify download matches.
+        attention.invalidate();
+        let visit = attention.visits[0];
+        let zeros = vec![0u8; 2 * visit.cache_bytes];
+        attention
+            .arena
+            .write_at(&attention.stream, visit.cache_at, &zeros)
+            .unwrap();
+        let kr6 = make_row(13);
+        let vr6 = make_row(14);
+        attention
+            .step(
+                &ctx,
+                0,
+                Row {
+                    query: &q_zero,
+                    key: &kr6,
+                    value: &vr6,
+                    relative: &rel_zero,
+                    sinks: &sinks_zero,
+                    gates: &q_zero,
+                },
+                History {
+                    position: 6,
+                    keys: &keys_hist,
+                    values: &vals_hist,
+                },
+                None,
+            )
+            .unwrap();
+        all_keys.push(kr6);
+        all_vals.push(vr6);
+        let (dl_k2, dl_v2) = attention.download_prompt_ring(0, 7).unwrap();
+        for (idx, p) in (3..7usize).enumerate() {
+            let (mut ck, mut sk) = (Vec::new(), Vec::new());
+            let (mut cv, mut sv) = (Vec::new(), Vec::new());
+            RelativeKvFormat::encode_int8_row_split(&all_keys[p], &mut ck, &mut sk);
+            RelativeKvFormat::encode_int8_row_split(&all_vals[p], &mut cv, &mut sv);
+            assert_eq!(
+                dl_k2[idx],
+                RelativeKvFormat::decode_int8_row_split(&ck, &sk),
+                "restored K pos {p}"
+            );
+            assert_eq!(
+                dl_v2[idx],
+                RelativeKvFormat::decode_int8_row_split(&cv, &sv),
+                "restored V pos {p}"
+            );
+        }
     }
 }

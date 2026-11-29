@@ -15,7 +15,7 @@ use crate::EngError;
 #[cfg(test)]
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::kernels::cuda::context::{
-    Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
+    Claim, CudaContext, DeviceBuffer, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::resident::relative_attention::{
     RelativeAttentionRaw, clip_queries, relative_attention_launch, relative_attention_split_launch,
@@ -27,7 +27,9 @@ pub(crate) const SPLIT_MIN_COUNT: usize = 128;
 const SPLIT_FLOATS_PER_HEAD_SPLIT: usize = 2 + HEAD_DIM;
 const INT8_GROUP: usize = 32;
 const INT8_GROUPS: usize = HEAD_DIM / INT8_GROUP;
-const INT8_HEAD_BYTES: usize = HEAD_DIM + INT8_GROUPS * 2;
+pub(crate) const INT8_HEAD_CODES_BYTES: usize = HEAD_DIM;
+pub(crate) const INT8_HEAD_SCALES_BYTES: usize = INT8_GROUPS * 2;
+const INT8_HEAD_BYTES: usize = INT8_HEAD_CODES_BYTES + INT8_HEAD_SCALES_BYTES;
 
 /// The storage format of the relative-attention K and V rings (`native/resident/relative_attention.h`).
 /// Staged inputs and outputs stay F32; only the ring cells narrow.
@@ -37,7 +39,9 @@ pub(crate) enum RelativeKvFormat {
     #[default]
     F32 = 0,
     F16 = 1,
-    /// Symmetric per-32-element int8 codes followed by four FP16 scales per head (136 B/head).
+    /// Symmetric per-32-element int8 codes and four FP16 scales per head (136 B/head total),
+    /// stored slot-major in split planes per K/V ring: `[capacity][kv_heads][128]` codes followed
+    /// by `[capacity][kv_heads][8]` scales.
     Int8 = 2,
 }
 
@@ -85,8 +89,69 @@ impl RelativeKvFormat {
         }
     }
 
+    /// Encodes one F32 K or V row (`kv_heads * HEAD_DIM` floats) into split-plane Int8 codes
+    /// (`kv_heads * 128` bytes) and FP16 scales (`kv_heads * 8` bytes), appending to each buffer.
+    pub(crate) fn encode_int8_row_split(
+        row: &[f32],
+        codes_out: &mut Vec<u8>,
+        scales_out: &mut Vec<u8>,
+    ) {
+        debug_assert_eq!(row.len() % HEAD_DIM, 0);
+        for head in row.as_chunks::<HEAD_DIM>().0 {
+            for group in head.as_chunks::<INT8_GROUP>().0 {
+                let amax = group.iter().fold(0.0f32, |m, &x| {
+                    let a = x.abs();
+                    if a.is_nan() || m.is_nan() {
+                        f32::NAN
+                    } else {
+                        m.max(a)
+                    }
+                });
+                let hs = half::f16::from_f32(amax / 127.0);
+                scales_out.extend_from_slice(&hs.to_ne_bytes());
+                let bits = hs.to_bits();
+                let s = hs.to_f32();
+                for &x in group {
+                    let code = if bits == 0 {
+                        0i8
+                    } else {
+                        (x / s).round_ties_even().clamp(-127.0, 127.0) as i8
+                    };
+                    codes_out.push(code as u8);
+                }
+            }
+        }
+    }
+
+    /// Decodes one split-plane Int8 row (`kv_heads * 128` code bytes + `kv_heads * 8` scale bytes)
+    /// into `kv_heads * HEAD_DIM` F32 values.
+    pub(crate) fn decode_int8_row_split(codes: &[u8], scales: &[u8]) -> Vec<f32> {
+        debug_assert_eq!(codes.len() % INT8_HEAD_CODES_BYTES, 0);
+        debug_assert_eq!(
+            scales.len(),
+            (codes.len() / INT8_HEAD_CODES_BYTES) * INT8_HEAD_SCALES_BYTES
+        );
+        let mut out = Vec::with_capacity(codes.len());
+        for (head_codes, head_scales) in codes
+            .as_chunks::<INT8_HEAD_CODES_BYTES>()
+            .0
+            .iter()
+            .zip(scales.as_chunks::<INT8_HEAD_SCALES_BYTES>().0)
+        {
+            for (g, group) in head_codes.as_chunks::<INT8_GROUP>().0.iter().enumerate() {
+                let s =
+                    half::f16::from_ne_bytes([head_scales[2 * g], head_scales[2 * g + 1]]).to_f32();
+                for &c in group {
+                    out.push(f32::from(c as i8) * s);
+                }
+            }
+        }
+        out
+    }
+
     /// Encodes one F32 K or V row (`kv_heads * HEAD_DIM` floats) into this ring format, appending
-    /// to `out`.
+    /// to `out`. For `Int8`, appends packed `[codes][scales]` per head; use
+    /// [`Self::encode_int8_row_split`] when addressing the split-plane device ring directly.
     pub(crate) fn encode_row(self, row: &[f32], out: &mut Vec<u8>) {
         debug_assert_eq!(row.len() % HEAD_DIM, 0);
         match self {
@@ -96,39 +161,25 @@ impl RelativeKvFormat {
                     .flat_map(|&v| half::f16::from_f32(v).to_ne_bytes()),
             ),
             Self::Int8 => {
-                for head in row.as_chunks::<HEAD_DIM>().0 {
-                    let mut scales = [half::f16::ZERO; INT8_GROUPS];
-                    for (g, group) in head.as_chunks::<INT8_GROUP>().0.iter().enumerate() {
-                        let amax = group.iter().fold(0.0f32, |m, &x| {
-                            let a = x.abs();
-                            if a.is_nan() || m.is_nan() {
-                                f32::NAN
-                            } else {
-                                m.max(a)
-                            }
-                        });
-                        let hs = half::f16::from_f32(amax / 127.0);
-                        scales[g] = hs;
-                        let bits = hs.to_bits();
-                        let s = hs.to_f32();
-                        for &x in group {
-                            let code = if bits == 0 {
-                                0i8
-                            } else {
-                                (x / s).round_ties_even().clamp(-127.0, 127.0) as i8
-                            };
-                            out.push(code as u8);
-                        }
-                    }
-                    for hs in scales {
-                        out.extend_from_slice(&hs.to_ne_bytes());
-                    }
+                let mut codes = Vec::with_capacity(row.len());
+                let mut scales =
+                    Vec::with_capacity((row.len() / HEAD_DIM) * INT8_HEAD_SCALES_BYTES);
+                Self::encode_int8_row_split(row, &mut codes, &mut scales);
+                for (c, s) in codes
+                    .as_chunks::<INT8_HEAD_CODES_BYTES>()
+                    .0
+                    .iter()
+                    .zip(scales.as_chunks::<INT8_HEAD_SCALES_BYTES>().0)
+                {
+                    out.extend_from_slice(c);
+                    out.extend_from_slice(s);
                 }
             }
         }
     }
 
     /// Decodes one ring row into `kv_heads * HEAD_DIM` F32 values.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn decode_row(self, bytes: &[u8]) -> Vec<f32> {
         match self {
             Self::F32 => bytes
@@ -147,18 +198,148 @@ impl RelativeKvFormat {
                 let mut out = Vec::with_capacity((bytes.len() / INT8_HEAD_BYTES) * HEAD_DIM);
                 for head in bytes.as_chunks::<INT8_HEAD_BYTES>().0 {
                     let (codes, scale_bytes) = head.split_at(HEAD_DIM);
-                    for (g, group) in codes.as_chunks::<INT8_GROUP>().0.iter().enumerate() {
-                        let s =
-                            half::f16::from_ne_bytes([scale_bytes[2 * g], scale_bytes[2 * g + 1]])
-                                .to_f32();
-                        for &c in group {
-                            out.push(f32::from(c as i8) * s);
-                        }
-                    }
+                    out.extend(Self::decode_int8_row_split(codes, scale_bytes));
                 }
                 out
             }
         }
+    }
+
+    /// Downloads `rows` rows of one K or V ring plane (`capacity` slots) at `base` across up to
+    /// two contiguous ring spans `splits` and decodes them into F32 rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn download_ring_plane(
+        self,
+        stream: &DeviceStream,
+        arena: &DeviceBuffer,
+        base: usize,
+        capacity: usize,
+        kv_heads: usize,
+        splits: [(usize, usize); 2],
+        rows: usize,
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        if self == Self::Int8 {
+            let codes_row = kv_heads * INT8_HEAD_CODES_BYTES;
+            let scales_row = kv_heads * INT8_HEAD_SCALES_BYTES;
+            let scales_base = base + capacity * codes_row;
+            let mut codes = vec![0u8; rows * codes_row];
+            let mut scales = vec![0u8; rows * scales_row];
+            let (mut read_c, mut read_s) = (0, 0);
+            for (at, count) in splits {
+                if count > 0 {
+                    let (clen, slen) = (count * codes_row, count * scales_row);
+                    arena.read_at(
+                        stream,
+                        base + at * codes_row,
+                        &mut codes[read_c..read_c + clen],
+                    )?;
+                    arena.read_at(
+                        stream,
+                        scales_base + at * scales_row,
+                        &mut scales[read_s..read_s + slen],
+                    )?;
+                    read_c += clen;
+                    read_s += slen;
+                }
+            }
+            Ok(codes
+                .chunks_exact(codes_row)
+                .zip(scales.chunks_exact(scales_row))
+                .map(|(c, s)| Self::decode_int8_row_split(c, s))
+                .collect())
+        } else {
+            let row_bytes = self.row_bytes(kv_heads);
+            let mut bytes = vec![0u8; rows * row_bytes];
+            let mut read = 0;
+            for (at, count) in splits {
+                if count > 0 {
+                    arena.read_at(
+                        stream,
+                        base + at * row_bytes,
+                        &mut bytes[read..read + count * row_bytes],
+                    )?;
+                    read += count * row_bytes;
+                }
+            }
+            Ok(bytes
+                .chunks_exact(row_bytes)
+                .map(|row| self.decode_row(row))
+                .collect())
+        }
+    }
+
+    /// Encodes and uploads F32 rows into one K or V ring plane (`capacity` slots) at `base` across
+    /// up to two contiguous ring spans `splits`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_ring_plane<'a>(
+        self,
+        stream: &DeviceStream,
+        arena: &DeviceBuffer,
+        base: usize,
+        capacity: usize,
+        kv_heads: usize,
+        splits: [(usize, usize); 2],
+        rows: impl ExactSizeIterator<Item = &'a [f32]>,
+        rewind: bool,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), EngError> {
+        let row_words = kv_heads * HEAD_DIM;
+        let write_slice = |offset: usize, slice: &[u8]| -> Result<(), EngError> {
+            if rewind {
+                arena.write_at_enqueue(stream, offset, slice)
+            } else {
+                arena.write_at(stream, offset, slice)
+            }
+        };
+        scratch.clear();
+        if self == Self::Int8 {
+            let codes_row = kv_heads * INT8_HEAD_CODES_BYTES;
+            let scales_row = kv_heads * INT8_HEAD_SCALES_BYTES;
+            let scales_base = base + capacity * codes_row;
+            let mut scales = Vec::with_capacity(rows.len() * scales_row);
+            for row in rows {
+                if row.len() != row_words {
+                    return Err(EngError::BadRequest(
+                        "invalid host row for CUDA relative attention restore".into(),
+                    ));
+                }
+                Self::encode_int8_row_split(row, scratch, &mut scales);
+            }
+            let (mut read_c, mut read_s) = (0, 0);
+            for (at, count) in splits {
+                if count == 0 {
+                    continue;
+                }
+                let (clen, slen) = (count * codes_row, count * scales_row);
+                write_slice(base + at * codes_row, &scratch[read_c..read_c + clen])?;
+                write_slice(
+                    scales_base + at * scales_row,
+                    &scales[read_s..read_s + slen],
+                )?;
+                read_c += clen;
+                read_s += slen;
+            }
+        } else {
+            let row_bytes = self.row_bytes(kv_heads);
+            for row in rows {
+                if row.len() != row_words {
+                    return Err(EngError::BadRequest(
+                        "invalid host row for CUDA relative attention restore".into(),
+                    ));
+                }
+                self.encode_row(row, scratch);
+            }
+            let mut read = 0;
+            for (at, count) in splits {
+                if count == 0 {
+                    continue;
+                }
+                let len = count * row_bytes;
+                write_slice(base + at * row_bytes, &scratch[read..read + len])?;
+                read += len;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]

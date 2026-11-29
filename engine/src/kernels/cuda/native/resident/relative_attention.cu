@@ -31,7 +31,6 @@ constexpr int kSplitThreads = kSplitWarps * kWarp;
 static_assert(kSplitThreads == kHeadDim, "split-K reduction maps one thread per head channel");
 constexpr int kInt8Group = kWarp;
 constexpr int kInt8Groups = kHeadDim / kInt8Group;
-constexpr size_t kInt8HeadBytes = kHeadDim + kInt8Groups * sizeof(__half);
 
 using Args = inference_cuda_relative_attention_args;
 
@@ -72,25 +71,54 @@ __device__ __forceinline__ int8_t quant_int8(float x, float scale_f32, unsigned 
     return static_cast<int8_t>(max(-127, min(127, q)));
 }
 
+// Slot-major split-plane Int8G32 ring layout inside each K or V plane (`capacity * kv_heads * 136`
+// bytes total): `codes[capacity][kv_heads][128]` followed by `scales[capacity][kv_heads][4]`.
+// Keeping each (slot, kv_head) code block 128-byte aligned unlocks 16-byte DRAM bursts (`uint4`
+// and `cp.async.cg`) without changing the total ring footprint.
+__device__ __forceinline__ int8_t *int8_codes_ptr(void *ring, size_t slot, int kv_heads,
+                                                  int kv_head) {
+    return static_cast<int8_t *>(ring) + (slot * kv_heads + kv_head) * kHeadDim;
+}
+
+__device__ __forceinline__ const int8_t *int8_codes_ptr(const void *ring, size_t slot, int kv_heads,
+                                                        int kv_head) {
+    return static_cast<const int8_t *>(ring) + (slot * kv_heads + kv_head) * kHeadDim;
+}
+
+__device__ __forceinline__ __half *int8_scales_ptr(void *ring, int capacity, size_t slot,
+                                                   int kv_heads, int kv_head) {
+    char *scales_base = static_cast<char *>(ring) + size_t(capacity) * kv_heads * kHeadDim;
+    return reinterpret_cast<__half *>(scales_base) + (slot * kv_heads + kv_head) * kInt8Groups;
+}
+
+__device__ __forceinline__ const __half *int8_scales_ptr(const void *ring, int capacity,
+                                                         size_t slot, int kv_heads, int kv_head) {
+    const char *scales_base =
+        static_cast<const char *>(ring) + size_t(capacity) * kv_heads * kHeadDim;
+    return reinterpret_cast<const __half *>(scales_base) +
+           (slot * kv_heads + kv_head) * kInt8Groups;
+}
+
 // Writes one element of one head into the K or V ring. For Int8, every warp of 32 lanes must be
 // full and cover one 32-element group of the same head so the warp max reduction is convergent.
 template <int Fmt>
-__device__ __forceinline__ void store_ring_elem(void *ring, size_t slot, int kv_heads, int kv_head,
-                                                int dim, float x) {
+__device__ __forceinline__ void store_ring_elem(void *ring, int capacity, size_t slot, int kv_heads,
+                                                int kv_head, int dim, float x) {
     if constexpr (Fmt == kKvF32) {
         static_cast<float *>(ring)[(slot * kv_heads + kv_head) * kHeadDim + dim] = x;
     } else if constexpr (Fmt == kKvF16) {
         static_cast<__half *>(ring)[(slot * kv_heads + kv_head) * kHeadDim + dim] =
             __float2half_rn(x);
     } else {
-        char *base = static_cast<char *>(ring) + (slot * kv_heads + kv_head) * kInt8HeadBytes;
+        int8_t *codes = int8_codes_ptr(ring, slot, kv_heads, kv_head);
+        __half *scales = int8_scales_ptr(ring, capacity, slot, kv_heads, kv_head);
         const float amax = warp_max_nan(fabsf(x));
         const __half hs = __float2half_rn(__fdiv_rn(amax, 127.f));
         const unsigned short bits = __half_as_ushort(hs);
         const float s = __half2float(hs);
-        reinterpret_cast<int8_t *>(base)[dim] = quant_int8(x, s, bits);
+        codes[dim] = quant_int8(x, s, bits);
         if ((dim & (kInt8Group - 1)) == 0) {
-            reinterpret_cast<__half *>(base + kHeadDim)[dim / kInt8Group] = hs;
+            scales[dim / kInt8Group] = hs;
         }
     }
 }
@@ -106,8 +134,9 @@ __device__ __forceinline__ void load_f32_columns(const float *row, float (&out)[
 
 // The lane's columns of one ring K or V head in format Fmt.
 template <int Fmt>
-__device__ __forceinline__ void load_ring_columns(const void *ring, size_t slot, int kv_heads,
-                                                  int kv_head, float (&out)[kColumns]) {
+__device__ __forceinline__ void load_ring_columns(const void *ring, int capacity, size_t slot,
+                                                  int kv_heads, int kv_head,
+                                                  float (&out)[kColumns]) {
     const int lane = threadIdx.x % kWarp;
     if constexpr (Fmt == kKvF32) {
         const float *row = static_cast<const float *>(ring) + (slot * kv_heads + kv_head) * kHeadDim;
@@ -120,10 +149,8 @@ __device__ __forceinline__ void load_ring_columns(const void *ring, size_t slot,
             out[i] = __half2float(row[lane + i * kWarp]);
         }
     } else {
-        const char *base =
-            static_cast<const char *>(ring) + (slot * kv_heads + kv_head) * kInt8HeadBytes;
-        const int8_t *codes = reinterpret_cast<const int8_t *>(base);
-        const __half *scales = reinterpret_cast<const __half *>(base + kHeadDim);
+        const int8_t *codes = int8_codes_ptr(ring, slot, kv_heads, kv_head);
+        const __half *scales = int8_scales_ptr(ring, capacity, slot, kv_heads, kv_head);
 #pragma unroll
         for (int i = 0; i < kColumns; ++i) {
             out[i] = float(codes[lane + i * kWarp]) * __half2float(scales[i]);
@@ -142,8 +169,8 @@ struct SerialKv {
         } else {
             const int row = r.slot - distance;
             const size_t slot = row < 0 ? row + a.capacity : row;
-            load_ring_columns<Fmt>(a.keys, slot, a.kv_heads, r.kv_head, key);
-            load_ring_columns<Fmt>(a.values, slot, a.kv_heads, r.kv_head, value);
+            load_ring_columns<Fmt>(a.keys, a.capacity, slot, a.kv_heads, r.kv_head, key);
+            load_ring_columns<Fmt>(a.values, a.capacity, slot, a.kv_heads, r.kv_head, value);
         }
     }
 };
@@ -351,8 +378,10 @@ __global__ void relative_attention(Args a) {
     // blocks read the current K/V directly and read the cache only for older rows.
     if (head % group == 0 && d < kHeadDim) {
         const int src = r.kv_head * kHeadDim + d;
-        store_ring_elem<Fmt>(a.keys, size_t(r.slot), a.kv_heads, r.kv_head, d, a.k[src]);
-        store_ring_elem<Fmt>(a.values, size_t(r.slot), a.kv_heads, r.kv_head, d, a.v[src]);
+        store_ring_elem<Fmt>(a.keys, a.capacity, size_t(r.slot), a.kv_heads, r.kv_head, d,
+                             a.k[src]);
+        store_ring_elem<Fmt>(a.values, a.capacity, size_t(r.slot), a.kv_heads, r.kv_head, d,
+                             a.v[src]);
     }
     const bool table = bias_table(a, r.count);
     if (table) {
@@ -378,8 +407,9 @@ struct SnapshotKv {
             load_f32_columns(a.k + offset, key);
             load_f32_columns(a.v + offset, value);
         } else {
-            load_ring_columns<Fmt>(a.keys, size_t(src.row), a.kv_heads, r.kv_head, key);
-            load_ring_columns<Fmt>(a.values, size_t(src.row), a.kv_heads, r.kv_head, value);
+            load_ring_columns<Fmt>(a.keys, a.capacity, size_t(src.row), a.kv_heads, r.kv_head, key);
+            load_ring_columns<Fmt>(a.values, a.capacity, size_t(src.row), a.kv_heads, r.kv_head,
+                                   value);
         }
     }
 };
@@ -444,10 +474,12 @@ struct KvStage {
 };
 
 struct RawInt8Stage {
-    unsigned char k[kTileKeys][kInt8HeadBytes];
-    unsigned char v[kTileKeys][kInt8HeadBytes];
+    alignas(16) unsigned char kc[kTileKeys][kHeadDim];
+    alignas(16) unsigned char vc[kTileKeys][kHeadDim];
+    alignas(8) __half ks[kTileKeys][kInt8Groups];
+    alignas(8) __half vs[kTileKeys][kInt8Groups];
 };
-static_assert(kInt8HeadBytes % 8 == 0, "RawInt8Stage rows must stay 8-byte aligned for cp_async8");
+static_assert(kHeadDim % 16 == 0, "RawInt8Stage code rows must stay 16-byte aligned for cp_async16");
 static_assert(kInt8Group % 8 == 0, "unpack_int8_8 requires 8-element chunks inside one scale group");
 
 template <int H>
@@ -505,8 +537,8 @@ __device__ __forceinline__ void load_rows(const float *const (&row)[2], const bo
     }
 }
 template <int Fmt>
-__device__ __forceinline__ uint2 load_tile_half4(const void *ring, size_t slot, int kv_heads,
-                                                 int kv_head, int c) {
+__device__ __forceinline__ uint2 load_tile_half4(const void *ring, int capacity, size_t slot,
+                                                 int kv_heads, int kv_head, int c) {
     if constexpr (Fmt == kKvF32) {
         const float *p = static_cast<const float *>(ring) + (slot * kv_heads + kv_head) * kHeadDim + c;
         return make_uint2(pack_half2(p[0], p[1]), pack_half2(p[2], p[3]));
@@ -518,11 +550,10 @@ __device__ __forceinline__ uint2 load_tile_half4(const void *ring, size_t slot, 
         return make_uint2(*reinterpret_cast<const unsigned *>(&lo),
                           *reinterpret_cast<const unsigned *>(&hi));
     } else {
-        const char *base =
-            static_cast<const char *>(ring) + (slot * kv_heads + kv_head) * kInt8HeadBytes;
-        const uint32_t packed = *reinterpret_cast<const uint32_t *>(base + c);
-        const float s =
-            __half2float(reinterpret_cast<const __half *>(base + kHeadDim)[c / kInt8Group]);
+        const int8_t *codes = int8_codes_ptr(ring, slot, kv_heads, kv_head);
+        const __half *scales = int8_scales_ptr(ring, capacity, slot, kv_heads, kv_head);
+        const uint32_t packed = *reinterpret_cast<const uint32_t *>(codes + c);
+        const float s = __half2float(scales[c / kInt8Group]);
         const float v0 = float(static_cast<int8_t>(packed & 0xffu)) * s;
         const float v1 = float(static_cast<int8_t>((packed >> 8) & 0xffu)) * s;
         const float v2 = float(static_cast<int8_t>((packed >> 16) & 0xffu)) * s;
@@ -531,9 +562,10 @@ __device__ __forceinline__ uint2 load_tile_half4(const void *ring, size_t slot, 
     }
 }
 
-__device__ __forceinline__ uint4 unpack_int8_8(const unsigned char *row, int c) {
-    const uint2 packed = *reinterpret_cast<const uint2 *>(row + c);
-    const float s = __half2float(reinterpret_cast<const __half *>(row + kHeadDim)[c / kInt8Group]);
+__device__ __forceinline__ uint4 unpack_int8_8(const unsigned char *codes, const __half *scales,
+                                               int c) {
+    const uint2 packed = *reinterpret_cast<const uint2 *>(codes + c);
+    const float s = __half2float(scales[c / kInt8Group]);
     const float v0 = float(static_cast<int8_t>(packed.x & 0xffu)) * s;
     const float v1 = float(static_cast<int8_t>((packed.x >> 8) & 0xffu)) * s;
     const float v2 = float(static_cast<int8_t>((packed.x >> 16) & 0xffu)) * s;
@@ -569,11 +601,16 @@ __device__ __forceinline__ void load_kv_sync(KvStage &dst, const Args &a, int k0
                 for (int i = threadIdx.x; i < kTileKeys * (kHeadDim / 8); i += Threads) {
                     const int key = i / (kHeadDim / 8), c = 8 * (i % (kHeadDim / 8));
                     const size_t slot = size_t((k0 + key) % a.capacity);
-                    const size_t base = (slot * a.kv_heads + kv_head) * kInt8HeadBytes;
-                    *reinterpret_cast<uint4 *>(&dst.k[key][c]) =
-                        unpack_int8_8(static_cast<const unsigned char *>(a.keys) + base, c);
-                    *reinterpret_cast<uint4 *>(&dst.v[key][c]) =
-                        unpack_int8_8(static_cast<const unsigned char *>(a.values) + base, c);
+                    const auto *kc = reinterpret_cast<const unsigned char *>(
+                        int8_codes_ptr(a.keys, slot, a.kv_heads, kv_head));
+                    const auto *vc = reinterpret_cast<const unsigned char *>(
+                        int8_codes_ptr(a.values, slot, a.kv_heads, kv_head));
+                    const __half *ks =
+                        int8_scales_ptr(a.keys, a.capacity, slot, a.kv_heads, kv_head);
+                    const __half *vs =
+                        int8_scales_ptr(a.values, a.capacity, slot, a.kv_heads, kv_head);
+                    *reinterpret_cast<uint4 *>(&dst.k[key][c]) = unpack_int8_8(kc, ks, c);
+                    *reinterpret_cast<uint4 *>(&dst.v[key][c]) = unpack_int8_8(vc, vs, c);
                 }
                 return;
             }
@@ -591,8 +628,8 @@ __device__ __forceinline__ void load_kv_sync(KvStage &dst, const Args &a, int k0
                                 pack_half2(a.v[at + 2], a.v[at + 3]));
             } else {
                 const size_t slot = size_t(kp % a.capacity);
-                kh = load_tile_half4<Fmt>(a.keys, slot, a.kv_heads, kv_head, c);
-                vh = load_tile_half4<Fmt>(a.values, slot, a.kv_heads, kv_head, c);
+                kh = load_tile_half4<Fmt>(a.keys, a.capacity, slot, a.kv_heads, kv_head, c);
+                vh = load_tile_half4<Fmt>(a.values, a.capacity, slot, a.kv_heads, kv_head, c);
             }
         }
         *reinterpret_cast<uint2 *>(&dst.k[key][c]) = kh;
@@ -615,13 +652,21 @@ __device__ __forceinline__ void load_kv_f16_async(KvStage &dst, const Args &a, i
 template <int Threads>
 __device__ __forceinline__ void load_kv_int8_async(RawInt8Stage &dst, const Args &a, int k0,
                                                    int kv_head) {
-    constexpr int kChunks = kInt8HeadBytes / 8;  // 16 code chunks + 1 packed 4-scale chunk
-    for (int i = threadIdx.x; i < kTileKeys * kChunks; i += Threads) {
-        const int key = i / kChunks, off = 8 * (i % kChunks);
+    constexpr int kCodeChunks = kHeadDim / 16;
+    for (int i = threadIdx.x; i < kTileKeys * kCodeChunks; i += Threads) {
+        const int key = i / kCodeChunks, off = 16 * (i % kCodeChunks);
         const size_t slot = size_t((k0 + key) % a.capacity);
-        const size_t base = (slot * a.kv_heads + kv_head) * kInt8HeadBytes + off;
-        cp_async8(smem_addr(&dst.k[key][off]), static_cast<const char *>(a.keys) + base, 8);
-        cp_async8(smem_addr(&dst.v[key][off]), static_cast<const char *>(a.values) + base, 8);
+        cp_async16(smem_addr(&dst.kc[key][off]),
+                   int8_codes_ptr(a.keys, slot, a.kv_heads, kv_head) + off, 16);
+        cp_async16(smem_addr(&dst.vc[key][off]),
+                   int8_codes_ptr(a.values, slot, a.kv_heads, kv_head) + off, 16);
+    }
+    for (int key = threadIdx.x; key < kTileKeys; key += Threads) {
+        const size_t slot = size_t((k0 + key) % a.capacity);
+        cp_async8(smem_addr(&dst.ks[key][0]),
+                  int8_scales_ptr(a.keys, a.capacity, slot, a.kv_heads, kv_head), 8);
+        cp_async8(smem_addr(&dst.vs[key][0]),
+                  int8_scales_ptr(a.values, a.capacity, slot, a.kv_heads, kv_head), 8);
     }
 }
 
@@ -629,8 +674,8 @@ template <int Threads>
 __device__ __forceinline__ void unpack_kv_int8_smem(KvStage &dst, const RawInt8Stage &src) {
     for (int i = threadIdx.x; i < kTileKeys * (kHeadDim / 8); i += Threads) {
         const int key = i / (kHeadDim / 8), c = 8 * (i % (kHeadDim / 8));
-        *reinterpret_cast<uint4 *>(&dst.k[key][c]) = unpack_int8_8(src.k[key], c);
-        *reinterpret_cast<uint4 *>(&dst.v[key][c]) = unpack_int8_8(src.v[key], c);
+        *reinterpret_cast<uint4 *>(&dst.k[key][c]) = unpack_int8_8(src.kc[key], src.ks[key], c);
+        *reinterpret_cast<uint4 *>(&dst.v[key][c]) = unpack_int8_8(src.vc[key], src.vs[key], c);
     }
 }
 
@@ -793,7 +838,7 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
         const bool f16_async =
             (Fmt == kKvF16) && (((uintptr_t(a.keys) | uintptr_t(a.values)) & 15u) == 0);
         const bool int8_async =
-            (Fmt == kKvInt8) && (((uintptr_t(a.keys) | uintptr_t(a.values)) & 7u) == 0);
+            (Fmt == kKvInt8) && (((uintptr_t(a.keys) | uintptr_t(a.values)) & 15u) == 0);
 #else
         const bool f16_async = false;
         const bool int8_async = false;
@@ -989,8 +1034,8 @@ __global__ void snapshot_commit(Args a, int first, int count, int input_stride) 
     for (int d = threadIdx.x; d < channels; d += blockDim.x) {
         const size_t src = size_t(row) * row_stride(input_stride, channels) + d;
         const int kv_head = d / kHeadDim, dim = d % kHeadDim;
-        store_ring_elem<Fmt>(a.keys, slot, a.kv_heads, kv_head, dim, a.k[src]);
-        store_ring_elem<Fmt>(a.values, slot, a.kv_heads, kv_head, dim, a.v[src]);
+        store_ring_elem<Fmt>(a.keys, a.capacity, slot, a.kv_heads, kv_head, dim, a.k[src]);
+        store_ring_elem<Fmt>(a.values, a.capacity, slot, a.kv_heads, kv_head, dim, a.v[src]);
     }
 }
 
@@ -1063,10 +1108,10 @@ __device__ __forceinline__ void load_f32_vec4(const float *row, float (&out)[kCo
 }
 
 // Contiguous 4-element coalesced ring load for lane `threadIdx.x % 32` (`4*lane .. 4*lane + 3`).
-// All formats stay 4-byte aligned: F32=512B/head, F16=256B/head, Int8=136B/head (34*4B).
+// All formats stay 4-byte aligned: F32=512B/head, F16=256B/head, Int8=128B codes + 8B scales.
 template <int Fmt>
-__device__ __forceinline__ void load_ring_vec4(const void *ring, size_t slot, int kv_heads,
-                                               int kv_head, float (&out)[kColumns]) {
+__device__ __forceinline__ void load_ring_vec4(const void *ring, int capacity, size_t slot,
+                                               int kv_heads, int kv_head, float (&out)[kColumns]) {
     const int lane = threadIdx.x % kWarp;
     const int c = kColumns * lane;
     if constexpr (Fmt == kKvF32) {
@@ -1082,11 +1127,10 @@ __device__ __forceinline__ void load_ring_vec4(const void *ring, size_t slot, in
         out[2] = f1.x;
         out[3] = f1.y;
     } else {
-        const char *base =
-            static_cast<const char *>(ring) + (slot * kv_heads + kv_head) * kInt8HeadBytes;
-        const uint32_t packed = __ldg(reinterpret_cast<const uint32_t *>(base) + lane);
-        const float s =
-            __half2float(__ldg(reinterpret_cast<const __half *>(base + kHeadDim) + (lane >> 3)));
+        const int8_t *codes = int8_codes_ptr(ring, slot, kv_heads, kv_head);
+        const __half *scales = int8_scales_ptr(ring, capacity, slot, kv_heads, kv_head);
+        const uint32_t packed = __ldg(reinterpret_cast<const uint32_t *>(codes) + lane);
+        const float s = __half2float(__ldg(scales + (lane >> 3)));
         out[0] = float(static_cast<int8_t>(packed & 0xffu)) * s;
         out[1] = float(static_cast<int8_t>((packed >> 8) & 0xffu)) * s;
         out[2] = float(static_cast<int8_t>((packed >> 16) & 0xffu)) * s;
@@ -1130,8 +1174,8 @@ __device__ __forceinline__ void partial_split_scan(const Args &a, const Rows &r,
         } else {
             const int row = r.slot - distance;
             const size_t slot = row < 0 ? row + a.capacity : row;
-            load_ring_vec4<Fmt>(a.keys, slot, a.kv_heads, r.kv_head, key);
-            load_ring_vec4<Fmt>(a.values, slot, a.kv_heads, r.kv_head, val);
+            load_ring_vec4<Fmt>(a.keys, a.capacity, slot, a.kv_heads, r.kv_head, key);
+            load_ring_vec4<Fmt>(a.values, a.capacity, slot, a.kv_heads, r.kv_head, val);
         }
 #pragma unroll
         for (int h = 0; h < H; ++h) {
@@ -1176,8 +1220,9 @@ relative_attention_split(Args a, float * __restrict__ split_scratch, int splits)
     const Rows r{head0, kv_head, pos % a.capacity, min(pos + 1, a.capacity)};
     if (split == 0 && head0 % group == 0) {
         const int src = kv_head * kHeadDim + d;
-        store_ring_elem<Fmt>(a.keys, size_t(r.slot), a.kv_heads, kv_head, d, a.k[src]);
-        store_ring_elem<Fmt>(a.values, size_t(r.slot), a.kv_heads, kv_head, d, a.v[src]);
+        store_ring_elem<Fmt>(a.keys, a.capacity, size_t(r.slot), a.kv_heads, kv_head, d, a.k[src]);
+        store_ring_elem<Fmt>(a.values, a.capacity, size_t(r.slot), a.kv_heads, kv_head, d,
+                             a.v[src]);
     }
     const int per_split = (r.count + splits - 1) / splits;
     const int d_begin = split * per_split;
@@ -1283,10 +1328,475 @@ __global__ void relative_attention_combine(Args a, const float *split_scratch, i
     a.out[out] = result;
 }
 
+#if __CUDA_ARCH__ >= 800
+constexpr float kLog2e = 1.4426950408889634f;
+constexpr float kLn2 = 0.6931471805599453f;
+
+// Converts 4 packed signed int8 codes to two __half2 (lo = [b0, b1], hi = [b2, b3]) scaled by s2.
+// Exact for all int8 in [-128, 127]: (x ^ 0x80) in [0, 255]; OR with 0x6400 gives fp16(1152 + x).
+__device__ __forceinline__ void i8x4_to_h2x2(uint32_t w, __half2 s2, uint32_t &lo, uint32_t &hi) {
+    const uint32_t u = w ^ 0x80808080u;
+    const uint32_t p0 = __byte_perm(u, 0x64006400u, 0x7150u);
+    const uint32_t p1 = __byte_perm(u, 0x64006400u, 0x7352u);
+    const __half2 bias = __halves2half2(__short_as_half(0x6480), __short_as_half(0x6480));
+    const __half2 h0 = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&p0), bias), s2);
+    const __half2 h1 = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&p1), bias), s2);
+    lo = *reinterpret_cast<const uint32_t *>(&h0);
+    hi = *reinterpret_cast<const uint32_t *>(&h1);
+}
+
+__device__ __forceinline__ size_t ring_slot_for(int slot0, int distance, int capacity) {
+    const int row = slot0 - distance;
+    return size_t(row < 0 ? row + capacity : row);
+}
+
+__device__ __forceinline__ void load_f32_h2x2(const float *p, uint32_t &lo, uint32_t &hi) {
+    float x0, x1, x2, x3;
+    if ((uintptr_t(p) & 15u) == 0) {
+        const float4 v = *reinterpret_cast<const float4 *>(p);
+        x0 = v.x;
+        x1 = v.y;
+        x2 = v.z;
+        x3 = v.w;
+    } else {
+        x0 = p[0];
+        x1 = p[1];
+        x2 = p[2];
+        x3 = p[3];
+    }
+    const __half2 h0 = __float22half2_rn(make_float2(x0, x1));
+    const __half2 h1 = __float22half2_rn(make_float2(x2, x3));
+    lo = *reinterpret_cast<const uint32_t *>(&h0);
+    hi = *reinterpret_cast<const uint32_t *>(&h1);
+}
+
+template <bool HasBias>
+__device__ __forceinline__ void mma_softmax_and_pack_p(
+    const Args &a, int head0, int kt, int count, int gr, int tq, bool q_ok, bool a_ok, bool b_ok,
+    const float (&sa)[4], const float (&sb)[4], float &ma, float &mb, float &la, float &lb,
+    float (&o)[8][4], uint32_t &pb0, uint32_t &pb1) {
+    const int qa = 2 * tq, qb = qa + 1;
+    const bool ok0 = (kt + gr) < count;
+    const bool ok1 = (kt + gr + 8) < count;
+    constexpr float kScLog2 = kScale * kLog2e;
+    float c0, c1, c2, c3;
+    if constexpr (HasBias) {
+        float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
+        if (kt < a.relative_extent) {
+            const float *ra = a_ok ? (a.relative + size_t(head0 + qa) * a.relative_dims) : nullptr;
+            const float *rb = b_ok ? (a.relative + size_t(head0 + qb) * a.relative_dims) : nullptr;
+            const bool hd0 = ok0 && (kt + gr) < a.relative_extent;
+            const bool hd1 = ok1 && (kt + gr + 8) < a.relative_extent;
+            for (int l = 0; l < a.relative_dims; ++l) {
+                const float *trow = a.table + size_t(l) * a.relative_extent;
+                const float t0 = hd0 ? __ldg(trow + kt + gr) : 0.f;
+                const float t1 = hd1 ? __ldg(trow + kt + gr + 8) : 0.f;
+                if (a_ok) {
+                    const float rl = __ldg(ra + l);
+                    b0 = fmaf(rl, t0, b0);
+                    b2 = fmaf(rl, t1, b2);
+                }
+                if (b_ok) {
+                    const float rl = __ldg(rb + l);
+                    b1 = fmaf(rl, t0, b1);
+                    b3 = fmaf(rl, t1, b3);
+                }
+            }
+        }
+        c0 = (ok0 && a_ok) ? fmaf(sa[0] + sb[0], kScLog2, b0 * kLog2e) : -INFINITY;
+        c1 = (ok0 && b_ok) ? fmaf(sa[1] + sb[1], kScLog2, b1 * kLog2e) : -INFINITY;
+        c2 = (ok1 && a_ok) ? fmaf(sa[2] + sb[2], kScLog2, b2 * kLog2e) : -INFINITY;
+        c3 = (ok1 && b_ok) ? fmaf(sa[3] + sb[3], kScLog2, b3 * kLog2e) : -INFINITY;
+    } else {
+        c0 = (ok0 && a_ok) ? (sa[0] + sb[0]) * kScLog2 : -INFINITY;
+        c1 = (ok0 && b_ok) ? (sa[1] + sb[1]) * kScLog2 : -INFINITY;
+        c2 = (ok1 && a_ok) ? (sa[2] + sb[2]) * kScLog2 : -INFINITY;
+        c3 = (ok1 && b_ok) ? (sa[3] + sb[3]) * kScLog2 : -INFINITY;
+    }
+
+    float mxa = fmax_nan(c0, c2), mxb = fmax_nan(c1, c3);
+#pragma unroll
+    for (int sh = 4; sh < 32; sh <<= 1) {
+        mxa = fmax_nan(mxa, __shfl_xor_sync(0xffffffffu, mxa, sh));
+        mxb = fmax_nan(mxb, __shfl_xor_sync(0xffffffffu, mxb, sh));
+    }
+    if (__ballot_sync(0xffffffffu, !(mxa <= ma) || !(mxb <= mb))) {
+        const float mna = fmax_nan(ma, mxa), mnb = fmax_nan(mb, mxb);
+        const float ca = (mna == -INFINITY) ? 1.f : exp2f(ma - mna);
+        const float cb = (mnb == -INFINITY) ? 1.f : exp2f(mb - mnb);
+        ma = mna;
+        mb = mnb;
+        la *= ca;
+        lb *= cb;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            o[j][0] *= ca;
+            o[j][1] *= cb;
+            o[j][2] *= ca;
+            o[j][3] *= cb;
+        }
+    }
+    const float ua = (ma == -INFINITY) ? 0.f : ma;
+    const float ub = (mb == -INFINITY) ? 0.f : mb;
+    const float p0 = exp2f(c0 - ua), p1 = exp2f(c1 - ub), p2 = exp2f(c2 - ua), p3 = exp2f(c3 - ub);
+    la += p0 + p2;
+    lb += p1 + p3;
+
+    const __half2 phlo = __float22half2_rn(make_float2(p0, p1));
+    const __half2 phhi = __float22half2_rn(make_float2(p2, p3));
+    const uint32_t plo = *reinterpret_cast<const uint32_t *>(&phlo);
+    const uint32_t phi = *reinterpret_cast<const uint32_t *>(&phhi);
+    const int src = tq * 8 + (gr >> 1);
+    const uint32_t psel = (gr & 1) ? 0x7632u : 0x5410u;
+    const uint32_t alo = __shfl_sync(0xffffffffu, plo, src);
+    const uint32_t blo = __shfl_sync(0xffffffffu, plo, src + 4);
+    const uint32_t ahi = __shfl_sync(0xffffffffu, phi, src);
+    const uint32_t bhi = __shfl_sync(0xffffffffu, phi, src + 4);
+    pb0 = q_ok ? __byte_perm(alo, blo, psel) : 0u;
+    pb1 = q_ok ? __byte_perm(ahi, bhi, psel) : 0u;
+}
+
+template <bool HasBias>
+__device__ __forceinline__ void mma_split_ring_loop(
+    const Args &a, const Rows &r, int st_begin, int st_end, int gr, int tq, bool q_ok, bool a_ok,
+    bool b_ok, const uint32_t (&qf)[8][2], float &ma, float &mb, float &la, float &lb,
+    float (&o)[8][4]) {
+    const int v_grp = gr >> 1;
+    for (int st = st_begin; st < st_end; ++st) {
+        const int kt = st * 16;
+        const int kmax = r.count - 1 - kt;
+        const size_t s0 = ring_slot_for(r.slot, kt + min(gr, kmax), a.capacity);
+        const size_t s1 = ring_slot_for(r.slot, kt + min(gr + 8, kmax), a.capacity);
+
+        const int8_t *pk0 = int8_codes_ptr(a.keys, s0, a.kv_heads, r.kv_head) + tq * 4;
+        const int8_t *pk1 = int8_codes_ptr(a.keys, s1, a.kv_heads, r.kv_head) + tq * 4;
+        uint32_t w0[8], w1[8];
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            w0[kk] = __ldg(reinterpret_cast<const uint32_t *>(pk0 + kk * 16));
+            w1[kk] = __ldg(reinterpret_cast<const uint32_t *>(pk1 + kk * 16));
+        }
+        const uint2 sk0_raw = __ldg(reinterpret_cast<const uint2 *>(
+            int8_scales_ptr(a.keys, a.capacity, s0, a.kv_heads, r.kv_head)));
+        const uint2 sk1_raw = __ldg(reinterpret_cast<const uint2 *>(
+            int8_scales_ptr(a.keys, a.capacity, s1, a.kv_heads, r.kv_head)));
+        const __half *sk0 = reinterpret_cast<const __half *>(&sk0_raw);
+        const __half *sk1 = reinterpret_cast<const __half *>(&sk1_raw);
+
+        float sa[4] = {0.f, 0.f, 0.f, 0.f};
+        float sb[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const __half2 sc0 = __half2half2(sk0[kk >> 1]);
+            const __half2 sc1 = __half2half2(sk1[kk >> 1]);
+            uint32_t ka[4];
+            i8x4_to_h2x2(w0[kk], sc0, ka[0], ka[2]);
+            i8x4_to_h2x2(w1[kk], sc1, ka[1], ka[3]);
+            mma_16816((kk & 1) ? sb : sa, ka, qf[kk][0], qf[kk][1]);
+        }
+
+        // Issue pipelined 16-byte V loads + scales before softmax.
+        const size_t vs0 = ring_slot_for(r.slot, kt + min(2 * tq, kmax), a.capacity);
+        const size_t vs1 = ring_slot_for(r.slot, kt + min(2 * tq + 1, kmax), a.capacity);
+        const size_t vs8 = ring_slot_for(r.slot, kt + min(2 * tq + 8, kmax), a.capacity);
+        const size_t vs9 = ring_slot_for(r.slot, kt + min(2 * tq + 9, kmax), a.capacity);
+        const uint4 r0 = __ldg(reinterpret_cast<const uint4 *>(
+            int8_codes_ptr(a.values, vs0, a.kv_heads, r.kv_head) + gr * 16));
+        const uint4 r1 = __ldg(reinterpret_cast<const uint4 *>(
+            int8_codes_ptr(a.values, vs1, a.kv_heads, r.kv_head) + gr * 16));
+        const uint4 r8 = __ldg(reinterpret_cast<const uint4 *>(
+            int8_codes_ptr(a.values, vs8, a.kv_heads, r.kv_head) + gr * 16));
+        const uint4 r9 = __ldg(reinterpret_cast<const uint4 *>(
+            int8_codes_ptr(a.values, vs9, a.kv_heads, r.kv_head) + gr * 16));
+        const __half2 sv01 = __halves2half2(
+            __ldg(int8_scales_ptr(a.values, a.capacity, vs0, a.kv_heads, r.kv_head) + v_grp),
+            __ldg(int8_scales_ptr(a.values, a.capacity, vs1, a.kv_heads, r.kv_head) + v_grp));
+        const __half2 sv89 = __halves2half2(
+            __ldg(int8_scales_ptr(a.values, a.capacity, vs8, a.kv_heads, r.kv_head) + v_grp),
+            __ldg(int8_scales_ptr(a.values, a.capacity, vs9, a.kv_heads, r.kv_head) + v_grp));
+
+        uint32_t pb0, pb1;
+        mma_softmax_and_pack_p<HasBias>(a, r.head, kt, r.count, gr, tq, q_ok, a_ok, b_ok, sa, sb,
+                                        ma, mb, la, lb, o, pb0, pb1);
+
+        const uint32_t x0[4] = {r0.x, r0.y, r0.z, r0.w};
+        const uint32_t x1[4] = {r1.x, r1.y, r1.z, r1.w};
+        const uint32_t x8[4] = {r8.x, r8.y, r8.z, r8.w};
+        const uint32_t x9[4] = {r9.x, r9.y, r9.z, r9.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t va[4];
+            i8x4_to_h2x2(__byte_perm(x0[i], x1[i], 0x5140u), sv01, va[0], va[1]);
+            i8x4_to_h2x2(__byte_perm(x8[i], x9[i], 0x5140u), sv89, va[2], va[3]);
+            mma_16816(o[2 * i], va, pb0, pb1);
+            i8x4_to_h2x2(__byte_perm(x0[i], x1[i], 0x7362u), sv01, va[0], va[1]);
+            i8x4_to_h2x2(__byte_perm(x8[i], x9[i], 0x7362u), sv89, va[2], va[3]);
+            mma_16816(o[2 * i + 1], va, pb0, pb1);
+        }
+    }
+}
+#endif
+
+// Zero-shared-memory Tensor Core mma.sync.m16n8k16 Int8G32 split-K decode kernel (sm_80+).
+// Each warp owns one split of 16-key MMA steps and writes its partial directly into split_scratch
+// in natural-log domain so relative_attention_combine stays unchanged.
+template <int H>
+__global__ void __launch_bounds__(kSplitThreads, 4)
+relative_attention_split_mma(Args a, float * __restrict__ split_scratch, int splits) {
+#if __CUDA_ARCH__ >= 800
+    const int pos = *a.pos, head0 = blockIdx.x * H, d = threadIdx.x;
+    if (pos < 0 || pos >= kWordMax) {
+        if (head0 == 0 && blockIdx.y == 0 && d == 0) {
+            atomicOr(a.status, INFERENCE_CUDA_STATUS_INVALID_STEP_STATE);
+        }
+        return;
+    }
+    const int group = a.query_heads / a.kv_heads;
+    const int kv_head = head0 / group;
+    const Rows r{head0, kv_head, pos % a.capacity, min(pos + 1, a.capacity)};
+    if (blockIdx.y == 0 && head0 % group == 0) {
+        const int src = kv_head * kHeadDim + d;
+        store_ring_elem<kKvInt8>(a.keys, a.capacity, size_t(r.slot), a.kv_heads, kv_head, d,
+                                 a.k[src]);
+        store_ring_elem<kKvInt8>(a.values, a.capacity, size_t(r.slot), a.kv_heads, kv_head, d,
+                                 a.v[src]);
+    }
+    const int w = blockIdx.y * kSplitWarps + (d >> 5);
+    if (w >= splits) return;
+
+    const int lane = d & 31;
+    const int gr = lane >> 2;
+    const int tq = lane & 3;
+    const int qa = 2 * tq, qb = qa + 1;
+    const bool q_ok = gr < H, a_ok = qa < H, b_ok = qb < H;
+
+    const int n_steps = (r.count + 15) >> 4;
+    const int per = (n_steps + splits - 1) / splits;
+    const int st0 = min(n_steps, w * per);
+    const int st1 = min(n_steps, st0 + per);
+    float *const ml_base = split_scratch;
+    float *const acc_base = split_scratch + size_t(a.query_heads) * splits * 2;
+    if (st0 >= st1) {
+        if (a_ok) {
+            const size_t hw = size_t(head0 + qa) * splits + w;
+            float *op = acc_base + hw * kHeadDim + gr * 16;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) op[j] = 0.f;
+            if (gr == 0) {
+                ml_base[hw * 2] = -INFINITY;
+                ml_base[hw * 2 + 1] = 0.f;
+            }
+        }
+        if (b_ok) {
+            const size_t hw = size_t(head0 + qb) * splits + w;
+            float *op = acc_base + hw * kHeadDim + gr * 16;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) op[j] = 0.f;
+            if (gr == 0) {
+                ml_base[hw * 2] = -INFINITY;
+                ml_base[hw * 2 + 1] = 0.f;
+            }
+        }
+        return;
+    }
+
+    uint32_t qf[8][2];
+    {
+        const float *qr = a.q + size_t(head0 + (q_ok ? gr : 0)) * kHeadDim;
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            uint32_t lo, hi;
+            load_f32_h2x2(qr + kk * 16 + tq * 4, lo, hi);
+            qf[kk][0] = q_ok ? lo : 0u;
+            qf[kk][1] = q_ok ? hi : 0u;
+        }
+    }
+
+    float o[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+    float ma = -INFINITY, mb = -INFINITY, la = 0.f, lb = 0.f;
+
+    // Step 0 contains distance 0 (staged F32 a.k/a.v), so handle it outside the ring-only hot loop.
+    int st_loop = st0;
+    if (st0 == 0) {
+        const int kmax = r.count - 1;
+        const int d0 = min(gr, kmax), d1 = min(gr + 8, kmax);
+        const size_t s0 = d0 > 0 ? ring_slot_for(r.slot, d0, a.capacity) : 0;
+        const size_t s1 = d1 > 0 ? ring_slot_for(r.slot, d1, a.capacity) : 0;
+        const uint2 sk0_raw =
+            d0 > 0 ? __ldg(reinterpret_cast<const uint2 *>(
+                         int8_scales_ptr(a.keys, a.capacity, s0, a.kv_heads, kv_head)))
+                   : make_uint2(0u, 0u);
+        const uint2 sk1_raw =
+            d1 > 0 ? __ldg(reinterpret_cast<const uint2 *>(
+                         int8_scales_ptr(a.keys, a.capacity, s1, a.kv_heads, kv_head)))
+                   : make_uint2(0u, 0u);
+        const __half *sk0 = reinterpret_cast<const __half *>(&sk0_raw);
+        const __half *sk1 = reinterpret_cast<const __half *>(&sk1_raw);
+        float sa[4] = {0.f, 0.f, 0.f, 0.f};
+        float sb[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            uint32_t ka[4];
+            if (d0 == 0) {
+                load_f32_h2x2(a.k + kv_head * kHeadDim + kk * 16 + tq * 4, ka[0], ka[2]);
+            } else {
+                const uint32_t w0 = __ldg(reinterpret_cast<const uint32_t *>(
+                    int8_codes_ptr(a.keys, s0, a.kv_heads, kv_head) + kk * 16 + tq * 4));
+                i8x4_to_h2x2(w0, __half2half2(sk0[kk >> 1]), ka[0], ka[2]);
+            }
+            if (d1 == 0) {
+                load_f32_h2x2(a.k + kv_head * kHeadDim + kk * 16 + tq * 4, ka[1], ka[3]);
+            } else {
+                const uint32_t w1 = __ldg(reinterpret_cast<const uint32_t *>(
+                    int8_codes_ptr(a.keys, s1, a.kv_heads, kv_head) + kk * 16 + tq * 4));
+                i8x4_to_h2x2(w1, __half2half2(sk1[kk >> 1]), ka[1], ka[3]);
+            }
+            mma_16816((kk & 1) ? sb : sa, ka, qf[kk][0], qf[kk][1]);
+        }
+
+        uint32_t pb0, pb1;
+        mma_softmax_and_pack_p<true>(a, head0, 0, r.count, gr, tq, q_ok, a_ok, b_ok, sa, sb, ma,
+                                     mb, la, lb, o, pb0, pb1);
+
+        const int vd0 = min(2 * tq, kmax), vd1 = min(2 * tq + 1, kmax);
+        const int vd8 = min(2 * tq + 8, kmax), vd9 = min(2 * tq + 9, kmax);
+        const int v_grp = gr >> 1;
+        auto load_v_pair = [&](int vd, int off, float &x0, float &x1) {
+            if (vd == 0) {
+                const float *vp = a.v + kv_head * kHeadDim + gr * 16 + off;
+                x0 = vp[0];
+                x1 = vp[1];
+            } else {
+                const size_t slot = ring_slot_for(r.slot, vd, a.capacity);
+                const int8_t *cp =
+                    int8_codes_ptr(a.values, slot, a.kv_heads, kv_head) + gr * 16 + off;
+                const float sv = __half2float(__ldg(
+                    int8_scales_ptr(a.values, a.capacity, slot, a.kv_heads, kv_head) + v_grp));
+                x0 = float(__ldg(cp)) * sv;
+                x1 = float(__ldg(cp + 1)) * sv;
+            }
+        };
+        for (int j = 0; j < 8; ++j) {
+            float a0, a1, b0, b1, c0, c1, d0v, d1v;
+            load_v_pair(vd0, 2 * j, a0, a1);
+            load_v_pair(vd1, 2 * j, b0, b1);
+            load_v_pair(vd8, 2 * j, c0, c1);
+            load_v_pair(vd9, 2 * j, d0v, d1v);
+            const __half2 h0 = __float22half2_rn(make_float2(a0, b0));
+            const __half2 h1 = __float22half2_rn(make_float2(a1, b1));
+            const __half2 h2 = __float22half2_rn(make_float2(c0, d0v));
+            const __half2 h3 = __float22half2_rn(make_float2(c1, d1v));
+            const uint32_t va[4] = {*reinterpret_cast<const uint32_t *>(&h0),
+                                    *reinterpret_cast<const uint32_t *>(&h1),
+                                    *reinterpret_cast<const uint32_t *>(&h2),
+                                    *reinterpret_cast<const uint32_t *>(&h3)};
+            mma_16816(o[j], va, pb0, pb1);
+        }
+        st_loop = 1;
+    }
+
+    if (st_loop < st1) {
+        if (st_loop * 16 < a.relative_extent) {
+            mma_split_ring_loop<true>(a, r, st_loop, st1, gr, tq, q_ok, a_ok, b_ok, qf, ma, mb, la,
+                                      lb, o);
+        } else {
+            mma_split_ring_loop<false>(a, r, st_loop, st1, gr, tq, q_ok, a_ok, b_ok, qf, ma, mb,
+                                       la, lb, o);
+        }
+    }
+
+#pragma unroll
+    for (int sh = 4; sh < 32; sh <<= 1) {
+        la += __shfl_xor_sync(0xffffffffu, la, sh);
+        lb += __shfl_xor_sync(0xffffffffu, lb, sh);
+    }
+
+    const float ma_nat = (ma == -INFINITY) ? -INFINITY : ma * kLn2;
+    const float mb_nat = (mb == -INFINITY) ? -INFINITY : mb * kLn2;
+    if (a_ok) {
+        const size_t hw = size_t(head0 + qa) * splits + w;
+        float *op = acc_base + hw * kHeadDim + gr * 16;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            op[2 * j] = o[j][0];
+            op[2 * j + 1] = o[j][2];
+        }
+        if (gr == 0) {
+            ml_base[hw * 2] = ma_nat;
+            ml_base[hw * 2 + 1] = la;
+        }
+    }
+    if (b_ok) {
+        const size_t hw = size_t(head0 + qb) * splits + w;
+        float *op = acc_base + hw * kHeadDim + gr * 16;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            op[2 * j] = o[j][1];
+            op[2 * j + 1] = o[j][3];
+        }
+        if (gr == 0) {
+            ml_base[hw * 2] = mb_nat;
+            ml_base[hw * 2 + 1] = lb;
+        }
+    }
+#else
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
+        atomicOr(a.status, INFERENCE_CUDA_STATUS_INVALID_STEP_STATE);
+    }
+#endif
+}
+
+template <int H>
+bool tensor_core_split_mma() {
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, relative_attention_split_mma<H>) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return attr.ptxVersion >= 80;
+}
+
 template <int Fmt>
 void launch_split_format(const Args &a, float *split_scratch, int splits, cudaStream_t s,
                          Failure &failure) {
     const int heads = block_heads(a.query_heads / a.kv_heads);
+    if constexpr (Fmt == kKvInt8) {
+        const bool aligned16 = ((uintptr_t(a.keys) | uintptr_t(a.values)) & 15u) == 0;
+        const bool use_mma = aligned16 && (heads == 4   ? tensor_core_split_mma<4>()
+                                           : heads == 3 ? tensor_core_split_mma<3>()
+                                           : heads == 2 ? tensor_core_split_mma<2>()
+                                                        : tensor_core_split_mma<1>());
+        if (use_mma) {
+            const dim3 grid(a.query_heads / heads, (splits + kSplitWarps - 1) / kSplitWarps);
+            switch (heads) {
+                case 4:
+                    relative_attention_split_mma<4><<<grid, kSplitThreads, 0, s>>>(
+                        a, split_scratch, splits);
+                    break;
+                case 3:
+                    relative_attention_split_mma<3><<<grid, kSplitThreads, 0, s>>>(
+                        a, split_scratch, splits);
+                    break;
+                case 2:
+                    relative_attention_split_mma<2><<<grid, kSplitThreads, 0, s>>>(
+                        a, split_scratch, splits);
+                    break;
+                default:
+                    relative_attention_split_mma<1><<<grid, kSplitThreads, 0, s>>>(
+                        a, split_scratch, splits);
+                    break;
+            }
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            if (failure.err == cudaSuccess) {
+                relative_attention_combine<<<a.query_heads, kHeadDim, 0, s>>>(a, split_scratch,
+                                                                              splits);
+                failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            }
+            return;
+        }
+    }
     const dim3 grid(a.query_heads / heads, splits);
     switch (heads) {
         case 4:
