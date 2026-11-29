@@ -68,7 +68,7 @@ Options for `qwen3_6_35b_a3b`. "MLX" means Apple Silicon.
 | `compile` | MLX | `false` | Compile the decode step with `mlx_compile`. |
 | `compile_program_limit` | MLX | 8 | Compiled program key budget per adapter (minimum 1). Refused on CUDA. |
 | `max_seqs` | MLX | 4 (MoE compiled) or 1 | Concurrent decode sequences, 1 to 8. Values above 1 require `compile: true`, `prefill_chunk` >= 4, and funded budgets. |
-| `prefix_store_entries` | both | MLX 6, CUDA 6 or 2 | Saved prefixes kept when `prefix_reuse` is on (1 to 4,096). On CUDA, the shared step honors it (default 6 with concurrent sessions, 2 with one); the resident path that writes the disk cache ignores it. |
+| `prefix_store_entries` | both | MLX 6, CUDA 6 or 2 | Saved prefixes kept when `prefix_reuse` is on (1 to 4,096). On CUDA, the shared step honors it (default 6 with concurrent sessions, 2 with one); the resident path ignores it. |
 | `weight_format` | CUDA | `gguf` | Checkpoint format (`gguf` only). Startup refuses `exl3` and all other values. |
 | `gguf_sha256` | CUDA GGUF | off | Expected 64-hex-digit SHA-256 of the GGUF file. Refused on MLX. See [content pinning](#gguf-content-pinning-cuda). |
 | `capture` | CUDA | `false` | Run each decode step as a CUDA graph. |
@@ -109,7 +109,7 @@ Environment overrides: `FIFI_KV_CACHE` (`0`/`1`), `FIFI_KV_CACHE_DIR`, `FIFI_KV_
 Legacy `Q36_KV_CACHE_*` names also work.
 Run `enginesrv --config <file> --purge-kv-cache` to clear existing cache directories before starting.
 
-While the cache is effectively on (by default, with prefix reuse on), Qwen3.6 starts on the resident CUDA path that writes it, and the startup log says so. `FIFI_KV_CACHE=0` or `"enabled": false` keeps the shared step, which then reuses prefixes from host memory only. The pooled shared step has a disk tier of its own, under the same directory and quota; until it is qualified it runs only when `FIFI_Q36_SHARED_STEP=1` asks for the shared step.
+While the cache is effectively on (by default, with prefix reuse on), Qwen3.6 on one CUDA card serves from the pooled shared step, whose prefix store writes to it. A start that runs the shared step with one session (`"max_seqs": 1`) keeps no disk tier there, so it starts on the resident CUDA path, which writes the cache, and the startup log says which path serves and why. `FIFI_KV_CACHE=0` or `"enabled": false` turns the cache off; the shared step then reuses prefixes from host memory only.
 
 Entries hold exact tokens and state, verified on read with CRC32C, SHA-256, and load-identity digests.
 Writes occur only under host memory pressure or on graceful shutdown (`SIGINT`/`SIGTERM`), skipping entries under 1,024 positions and keeping 512 MiB free on disk.

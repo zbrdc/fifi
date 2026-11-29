@@ -22,7 +22,7 @@ On Apple Silicon, saved prefixes share `session_cap_bytes` with the live session
 
 On NVIDIA CUDA, the newest saved prefix stays on the GPU until a later request overwrites it, so restoring it needs no host copy.
 The engine keeps up to eight saved prefixes in pinned host memory. See [How fifi plans memory](memory.md#on-nvidia-cuda).
-With the disk cache ([configuration reference](../reference/configuration.md#prefix-cache-on-disk-cuda)), Qwen3.6 CUDA also writes prefixes to a directory when pinned memory fills. Background threads write evicting entries, and graceful stops flush memory-only tips. On a pinned-memory miss, the engine checks disk before reprocessing the prompt, trading full prefill for one verified disk read. Because files hold exact tokens and model state, the disk cache is a privacy choice, supports disablement, and serves GGUF loads only.
+With the disk cache ([configuration reference](../reference/configuration.md#prefix-cache-on-disk-cuda)), Qwen3.6 CUDA also writes prefixes to a directory when host memory for them runs short. Background threads write evicting entries, and graceful stops flush memory-only tips. On a host-memory miss, the engine checks disk before reprocessing the prompt, trading full prefill for one verified disk read. Because files hold exact tokens and model state, the disk cache is a privacy choice, supports disablement, and serves GGUF loads only.
 
 ## Which engines support it
 

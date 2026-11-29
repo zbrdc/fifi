@@ -1025,19 +1025,6 @@ pub(crate) fn shared_step_unsupported_reasons(
     reasons
 }
 
-/// Lists what [`start_shared_step`] serves but has not qualified yet. An unset
-/// `FIFI_Q36_SHARED_STEP` routes such a start to the specialist; `=1` takes the shared step with
-/// it, which is how it is qualified.
-pub(crate) fn shared_step_unqualified_reasons(disk: &DiskPersistence) -> Vec<&'static str> {
-    match disk {
-        DiskPersistence::Off(_) => Vec::new(),
-        DiskPersistence::On("config") => vec!["on-disk prefix cache (enabled by config)"],
-        DiskPersistence::On("environment") => vec!["on-disk prefix cache (enabled by environment)"],
-        DiskPersistence::On("default") => vec!["on-disk prefix cache (on by default)"],
-        DiskPersistence::On(_) => vec!["on-disk prefix cache"],
-    }
-}
-
 /// Whether `settings` uses the single-card resident configuration handled by [`start_shared_step`].
 #[cfg(test)]
 pub(crate) fn shared_step_supports(settings: &Q36Settings) -> bool {
@@ -1082,22 +1069,14 @@ pub(crate) fn shared_step_route(
     settings: &Q36Settings,
 ) -> Result<Route, EngError> {
     let reasons = shared_step_unsupported_reasons(settings, verify_sha256, device_first, disk);
-    let unqualified = shared_step_unqualified_reasons(disk);
     match shared_step_wanted(value)? {
         Some(false) => Ok(Route {
             shared: false,
             reason: format!("{SHARED_STEP_VAR}=0"),
         }),
-        Some(true) if reasons.is_empty() && unqualified.is_empty() => Ok(Route {
-            shared: true,
-            reason: format!("{SHARED_STEP_VAR}=1"),
-        }),
         Some(true) if reasons.is_empty() => Ok(Route {
             shared: true,
-            reason: format!(
-                "{SHARED_STEP_VAR}=1, with {} not yet qualified there",
-                unqualified.join(", ")
-            ),
+            reason: format!("{SHARED_STEP_VAR}=1"),
         }),
         Some(true) => {
             let disk_hint = if matches!(disk, DiskPersistence::On(_)) {
@@ -1110,38 +1089,27 @@ pub(crate) fn shared_step_route(
                 reasons.join(", ")
             )))
         }
-        None if reasons.is_empty() && unqualified.is_empty() => Ok(Route {
+        None if reasons.is_empty() => Ok(Route {
             shared: true,
             reason: "default for this configuration".into(),
         }),
-        None => {
-            let mut why = Vec::new();
-            if !reasons.is_empty() {
-                why.push(format!(
-                    "shared LoopStep does not support: {}",
-                    reasons.join(", ")
-                ));
-            }
-            if !unqualified.is_empty() {
-                why.push(format!(
-                    "shared LoopStep is not yet qualified with: {}",
-                    unqualified.join(", ")
-                ));
-            }
-            Ok(Route {
-                shared: false,
-                reason: why.join("; "),
-            })
-        }
+        None => Ok(Route {
+            shared: false,
+            reason: format!(
+                "shared LoopStep does not support: {}",
+                reasons.join(", ")
+            ),
+        }),
     }
 }
 
 /// Resolves whether Qwen3.6 CUDA serving routes to [`start_shared_step`], enforcing the
 /// three-outcome capability contract:
-/// - Unset (`None`): selects shared `LoopStep` when fully supported and qualified, otherwise
+/// - Unset (`None`): selects shared `LoopStep` when it fully supports the start (a start with disk
+///   persistence on included, when the shared step keeps a disk tier for it), otherwise
 ///   automatically selects the specialist `QwenResidentStep`.
 /// - Explicit `"0"`: selects the specialist `QwenResidentStep`.
-/// - Explicit `"1"`: selects shared `LoopStep` when supported (qualified or not), or rejects with
+/// - Explicit `"1"`: selects shared `LoopStep` when supported, or rejects with
 ///   `BadRequest` naming every unsupported setting rather than silently dropping requested
 ///   behavior.
 pub(crate) fn shared_step_selected_with_env(
@@ -1187,8 +1155,7 @@ pub(crate) fn shared_step_selected(
 }
 
 /// The disk tier a shared start keeps its saved prefixes on, when its disk persistence is
-/// effectively on (routing sends such a start here only under `FIFI_Q36_SHARED_STEP=1` until the
-/// tier is qualified): the directory and bounds, what asked for it, and the checkpoint, tokenizer
+/// effectively on: the directory and bounds, what asked for it, and the checkpoint, tokenizer
 /// and template digests its entries are named by.
 fn shared_step_disk(
     settings: &Q36Settings,
@@ -3429,19 +3396,17 @@ mod disk_routing_tests {
     }
 
     #[test]
-    fn disk_on_by_default_routes_to_the_specialist() {
+    fn disk_on_by_default_takes_the_pooled_shared_step_and_its_disk_tier() {
         let settings = reuse_on("{}");
         // The build default itself: a default start keeps its disk tier.
         let disk = disk(&settings, &env(None, None), KV_CACHE_DEFAULT_ON);
         assert_eq!(disk, DiskPersistence::On("default"));
+        assert!(shared_step_pools(&settings, false), "a default start pools");
         let got = route(&settings, &disk);
-        assert!(!got.shared, "{got:?}");
-        assert!(
-            got.reason.contains("on-disk prefix cache (on by default)"),
-            "{got:?}"
-        );
+        assert!(got.shared, "{got:?}");
+        assert_eq!(got.reason, "default for this configuration");
         let line = got.line(&disk);
-        assert!(line.contains("specialist QwenResidentStep"), "{line}");
+        assert!(line.contains("shared LoopStep"), "{line}");
         assert!(
             line.contains("kv disk persistence on (from default)"),
             "{line}"
@@ -3449,25 +3414,43 @@ mod disk_routing_tests {
     }
 
     #[test]
-    fn disk_enabled_in_config_routes_to_the_specialist() {
+    fn disk_enabled_in_config_takes_the_shared_step() {
         let settings = reuse_on(r#"{"kv_cache":{"enabled":true}}"#);
         let disk = disk(&settings, &env(None, None), false);
         assert_eq!(disk, DiskPersistence::On("config"));
         let got = route(&settings, &disk);
-        assert!(!got.shared);
-        assert!(got.reason.contains("enabled by config"), "{got:?}");
+        assert!(got.shared, "{got:?}");
+        assert!(got.line(&disk).contains("kv disk persistence on (from config)"));
     }
 
     #[test]
-    fn disk_enabled_through_the_environment_routes_to_the_specialist() {
+    fn disk_enabled_through_the_environment_takes_the_shared_step() {
         let settings = reuse_on("{}");
         for env in [env(Some("1"), None), env(None, Some("/var/cache/fifi"))] {
             let disk = disk(&settings, &env, false);
             assert_eq!(disk, DiskPersistence::On("environment"), "{env:?}");
             let got = route(&settings, &disk);
-            assert!(!got.shared);
-            assert!(got.reason.contains("enabled by environment"), "{got:?}");
+            assert!(got.shared, "{got:?}");
         }
+    }
+
+    #[test]
+    fn a_disk_on_start_the_shared_step_keeps_no_tier_for_stays_on_the_specialist() {
+        // One session takes the single-session card step, which keeps no disk tier: the start
+        // goes to the specialist, which persists its prefixes, and the line says why.
+        let mut single = reuse_on("{}");
+        single.max_seqs_set = true;
+        single.max_seqs = 1;
+        let on = DiskPersistence::On("default");
+        let got = route(&single, &on);
+        assert!(!got.shared, "{got:?}");
+        assert_eq!(
+            got.reason,
+            "shared LoopStep does not support: on-disk prefix cache with a single session"
+        );
+        // With the disk off the same start keeps the shared step.
+        let off = DiskPersistence::Off("FIFI_KV_CACHE is off".into());
+        assert!(route(&single, &off).shared);
     }
 
     #[test]
@@ -3658,21 +3641,15 @@ mod disk_routing_tests {
         let forced = shared_step_route(Some("1"), false, false, &on, &settings)
             .expect("the pooled shared step keeps prefixes on disk");
         assert!(forced.shared, "{forced:?}");
-        assert!(forced.reason.contains("not yet qualified"), "{forced:?}");
+        assert_eq!(forced.reason, "FIFI_Q36_SHARED_STEP=1");
         assert!(
             forced
                 .line(&on)
                 .contains("kv disk persistence on (from default)"),
             "{forced:?}"
         );
-        // Unset, the same start stays on the specialist until the tier is qualified.
-        let auto = route(&settings, &on);
-        assert!(!auto.shared, "{auto:?}");
-        assert!(
-            auto.reason
-                .contains("shared LoopStep is not yet qualified with: on-disk prefix cache"),
-            "{auto:?}"
-        );
+        // Unset, the same start takes the shared step too.
+        assert!(route(&settings, &on).shared);
         // One session takes the single-session card step, which keeps no disk tier.
         let mut single = reuse_on("{}");
         single.max_seqs_set = true;
