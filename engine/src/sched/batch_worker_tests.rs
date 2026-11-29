@@ -3495,9 +3495,12 @@ fn slo_ingress_sheds_excess_burst_and_releases_reservations_on_cancel_and_finish
     fake.max = 4;
     let (engine, release) = start(fake);
     engine.configure_slo(crate::sched::slo::SloConfig {
+        mode: crate::sched::slo::SloMode::Enforce,
         ttft_slo_ms: Some(1_000.0),
         tpot_slo_ms: None,
         prefill_chunk_cap: None,
+        adaptive_chunk: false,
+        itl_target_ms: None,
     });
     // Hold worker load while submitting a burst of 2,000-token prompts:
     // warmup rate = 3,500 tok/s -> 1st prompt = 571 ms <= 1,000 ms (accepted),
@@ -3540,9 +3543,12 @@ fn slo_queue_head_expires_stale_job_before_prefill() {
     fake.max = 4;
     let (engine, release) = start(fake);
     engine.configure_slo(crate::sched::slo::SloConfig {
+        mode: crate::sched::slo::SloMode::Enforce,
         ttft_slo_ms: Some(1_000.0),
         tpot_slo_ms: None,
         prefill_chunk_cap: None,
+        adaptive_chunk: false,
+        itl_target_ms: None,
     });
     // Submit a job whose arrival timestamp is already 1,200 ms in the past: ingress
     // checks backlog (fits), then queue-head deadline check expires it BEFORE prefill!
@@ -3580,9 +3586,12 @@ fn slo_prefill_chunk_cap_bounds_cold_piece_while_decoding() {
     fake.window_delay = Some(Duration::from_millis(2));
     let (engine, release) = start_with_budget(fake, 16);
     engine.configure_slo(crate::sched::slo::SloConfig {
+        mode: crate::sched::slo::SloMode::Off,
         ttft_slo_ms: None,
         tpot_slo_ms: None,
         prefill_chunk_cap: Some(3),
+        adaptive_chunk: false,
+        itl_target_ms: None,
     });
     release.send(()).expect("release");
     // Start a long-decoding stream first so decode_rows > 0 when the second prompt arrives.
@@ -3608,4 +3617,142 @@ fn slo_prefill_chunk_cap_bounds_cold_piece_while_decoding() {
         prefills.iter().all(|&rows| rows <= 3),
         "prefill_chunk_cap=3 must cap cold pieces while decoding; got {prefills:?}"
     );
+}
+
+#[test]
+fn slo_observe_mode_and_live_toggle_reconcile_active_slots_without_leaks() {
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 4;
+    fake.window_delay = Some(Duration::from_millis(2));
+    let (engine, release) = start_with_budget(fake, 16);
+    release.send(()).expect("release");
+
+    // Start one long decode stream while SLO is Off (default).
+    let (j1, h1) = job(&[1, 2], 500);
+    engine.handle().try_submit(j1).expect("j1 in off mode");
+    wait(|| !lock(&log).windows.is_empty());
+    assert_eq!(engine.handle().metrics_snapshot().slo.in_flight_jobs, 0);
+
+    // Live toggle Off -> Observe mid-flight: worker reconciles j1 on its next tick!
+    engine.handle().configure_slo(crate::sched::slo::SloConfig {
+        mode: crate::sched::slo::SloMode::Observe,
+        ttft_slo_ms: Some(100.0),
+        tpot_slo_ms: None,
+        prefill_chunk_cap: None,
+        adaptive_chunk: false,
+        itl_target_ms: None,
+    });
+    wait(|| engine.handle().metrics_snapshot().slo.mode == 1);
+    let snap = engine.handle().metrics_snapshot();
+    assert_eq!(snap.slo.in_flight_jobs, 1);
+    assert_eq!(snap.slo.active_decode_sessions, 1);
+    assert_eq!(snap.slo.pending_prefill_tokens, 0);
+
+    // Submit a second job in Observe mode that exceeds 100 ms predicted TTFT:
+    // must NOT be rejected (increments shadow_would_reject instead).
+    let long_prompt = vec![5u32; 1_000];
+    let (j2, h2) = job(&long_prompt, 2);
+    engine
+        .handle()
+        .try_submit(j2)
+        .expect("observe never rejects");
+    let events2 = collect(h2);
+    assert_eq!(usage(&events2).completion_tokens, 2);
+    assert_eq!(engine.handle().metrics_snapshot().slo.rejected_ingress, 0);
+    assert!(engine.handle().metrics_snapshot().slo.shadow_would_reject >= 1);
+
+    // Cancel j1 and verify all reconciled reservations drain cleanly to 0.
+    h1.cancel();
+    collect(h1);
+    wait(|| engine.handle().metrics_snapshot().slo.in_flight_jobs == 0);
+    let after = engine.handle().metrics_snapshot();
+    assert_eq!(after.slo.pending_prefill_tokens, 0);
+    assert_eq!(after.slo.active_decode_sessions, 0);
+    engine.shutdown();
+}
+
+#[test]
+fn slo_adaptive_chunk_tightens_under_decode_and_stays_unchunked_when_solo() {
+    let solo_prompt = vec![7u32; 1_000];
+    let adaptive_cfg = crate::sched::slo::SloConfig {
+        mode: crate::sched::slo::SloMode::Observe,
+        ttft_slo_ms: None,
+        tpot_slo_ms: None,
+        prefill_chunk_cap: None,
+        adaptive_chunk: true,
+        itl_target_ms: Some(120.0),
+    };
+
+    // 1) Solo cold prompt of 1,000 tokens (decode_rows == 0): adaptive chunking must NOT engage!
+    let solo_log = Log::default();
+    let mut solo_fake = WindowFake::new(&solo_log);
+    solo_fake.max = 4;
+    let (solo_engine, solo_release) = start_with_budget(solo_fake, 2_048);
+    solo_engine.configure_slo(adaptive_cfg);
+    solo_release.send(()).expect("release");
+    let (solo, solo_h) = job(&solo_prompt, 1);
+    solo_engine.handle().try_submit(solo).expect("solo");
+    let ev_solo = collect(solo_h);
+    assert_eq!(usage(&ev_solo).completion_tokens, 1);
+    assert_eq!(
+        solo_engine
+            .handle()
+            .metrics_snapshot()
+            .slo
+            .adaptive_chunk_transitions,
+        0,
+        "solo prefill must not trigger adaptive chunking"
+    );
+    solo_engine.shutdown();
+
+    // 2) Active decode stream + 1,000-token cold prompt on a fresh engine (warmup 3,500 tok/s ->
+    // 1,000 tokens predicts 286 ms > 1.15 * 120 ms -> tight chunk = 384!).
+    // `prompt_share = Some(1_000)` would feed all 1,000 rows in one tick if unchunked;
+    // adaptive chunking must cap per-tick prefill to <= 384 rows and record a transition.
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 4;
+    fake.prompt_share = Some(1_000);
+    fake.window_delay = Some(Duration::from_millis(2));
+    let (engine, release) = start_with_budget(fake, 2_048);
+    engine.configure_slo(adaptive_cfg);
+    release.send(()).expect("release");
+
+    let (active, active_h) = job(&[1], 300);
+    engine.handle().try_submit(active).expect("active");
+    wait(|| !lock(&log).windows.is_empty());
+    let calls_before = lock(&log).calls.len();
+
+    let (cold, cold_h) = job(&solo_prompt, 1);
+    engine.handle().try_submit(cold).expect("cold");
+    let ev_cold = collect(cold_h);
+    assert_eq!(usage(&ev_cold).completion_tokens, 1);
+    active_h.cancel();
+    collect(active_h);
+
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for call in &lock(&log).calls[calls_before..] {
+        if let Some(n) = call.strip_prefix("prefill:") {
+            cur_run += n.parse::<usize>().expect("rows");
+            max_run = max_run.max(cur_run);
+        } else if call == "window" {
+            cur_run = 0;
+        }
+    }
+    assert!(
+        max_run > 0 && max_run <= 384,
+        "adaptive chunking must bound per-tick prefill rows to <=384 while decoding; got max_run={max_run}"
+    );
+    assert!(
+        engine
+            .handle()
+            .metrics_snapshot()
+            .slo
+            .adaptive_chunk_transitions
+            >= 1,
+        "expected at least one adaptive transition"
+    );
+    engine.shutdown();
 }

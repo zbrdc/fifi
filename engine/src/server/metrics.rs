@@ -245,6 +245,22 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
     );
     write_family(
         &mut out,
+        "fifi_sched_slo_mode",
+        "SLO controller mode (0=off, 1=observe, 2=enforce).",
+        "gauge",
+        &rows,
+        |s| s.slo.mode,
+    );
+    write_family(
+        &mut out,
+        "fifi_sched_slo_config_generation",
+        "Monotonic SLO configuration generation counter.",
+        "gauge",
+        &rows,
+        |s| s.slo.config_generation,
+    );
+    write_family(
+        &mut out,
         "fifi_sched_slo_rejected_ingress_total",
         "Jobs rejected at ingress by opt-in SLO admission control.",
         "counter",
@@ -261,6 +277,14 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
     );
     write_family(
         &mut out,
+        "fifi_sched_slo_shadow_would_reject_total",
+        "Jobs that would have been rejected under observe-only SLO tracking.",
+        "counter",
+        &rows,
+        |s| s.slo.shadow_would_reject,
+    );
+    write_family(
+        &mut out,
         "fifi_sched_slo_pending_prefill_tokens",
         "Reserved prompt tokens currently awaiting prefill across queued and live jobs.",
         "gauge",
@@ -269,11 +293,43 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
     );
     write_family(
         &mut out,
+        "fifi_sched_slo_active_decode_sessions",
+        "Tracked in-flight sessions currently in the decode phase.",
+        "gauge",
+        &rows,
+        |s| s.slo.active_decode_sessions,
+    );
+    write_family(
+        &mut out,
+        "fifi_sched_slo_predicted_queue_wait_ms",
+        "Predicted slot-availability queue wait (ms) for a new arrival.",
+        "gauge",
+        &rows,
+        |s| s.slo.predicted_queue_wait_ms,
+    );
+    write_family(
+        &mut out,
         "fifi_sched_slo_est_prefill_tok_per_s",
         "EWMA prefill throughput estimate (tokens/s) used by SLO admission.",
         "gauge",
         &rows,
         |s| s.slo.est_prefill_tok_per_s,
+    );
+    write_family(
+        &mut out,
+        "fifi_sched_slo_adaptive_chunk_tokens",
+        "Active adaptive prefill chunk cap in tokens (0 when normal/unchunked).",
+        "gauge",
+        &rows,
+        |s| s.slo.adaptive_chunk_tokens,
+    );
+    write_family(
+        &mut out,
+        "fifi_sched_slo_adaptive_chunk_transitions_total",
+        "Total adaptive prefill chunk policy transitions and retunes.",
+        "counter",
+        &rows,
+        |s| s.slo.adaptive_chunk_transitions,
     );
 
     out

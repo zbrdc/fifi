@@ -174,22 +174,49 @@ pub(crate) struct EngineConfig {
     pub(crate) slo: Option<SloOptions>,
 }
 
-/// Per-engine opt-in SLO admission and prefill-chunking configuration.
+/// Per-engine opt-in SLO admission, observation, and prefill-chunking configuration.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SloOptions {
+    pub(crate) mode: Option<String>,
     pub(crate) ttft_ms: Option<f64>,
     pub(crate) tpot_ms: Option<f64>,
     pub(crate) prefill_chunk: Option<usize>,
+    #[serde(default)]
+    pub(crate) adaptive_chunk: bool,
+    pub(crate) itl_target_ms: Option<f64>,
 }
 
 impl SloOptions {
-    pub(crate) fn to_slo_config(&self) -> crate::sched::slo::SloConfig {
-        crate::sched::slo::SloConfig {
+    pub(crate) fn try_to_slo_config(&self) -> Result<crate::sched::slo::SloConfig, String> {
+        let adaptive_chunk = self.adaptive_chunk || self.itl_target_ms.is_some();
+        let mode = match &self.mode {
+            Some(raw) => crate::sched::slo::SloMode::parse(raw)?,
+            None => {
+                if self.ttft_ms.is_some() || self.tpot_ms.is_some() {
+                    crate::sched::slo::SloMode::Enforce
+                } else if adaptive_chunk {
+                    crate::sched::slo::SloMode::Observe
+                } else {
+                    crate::sched::slo::SloMode::Off
+                }
+            }
+        };
+        let cfg = crate::sched::slo::SloConfig {
+            mode,
             ttft_slo_ms: self.ttft_ms,
             tpot_slo_ms: self.tpot_ms,
             prefill_chunk_cap: self.prefill_chunk,
-        }
+            adaptive_chunk,
+            itl_target_ms: self.itl_target_ms,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub(crate) fn to_slo_config(&self) -> crate::sched::slo::SloConfig {
+        self.try_to_slo_config()
+            .unwrap_or_else(|_| crate::sched::slo::SloConfig::disabled())
     }
 }
 
@@ -378,7 +405,7 @@ impl Config {
                 ));
             }
             if let Some(slo) = &engine.slo
-                && let Err(reason) = slo.to_slo_config().validate()
+                && let Err(reason) = slo.try_to_slo_config()
             {
                 errors.push(format!("engines[{index}].{reason}"));
             }

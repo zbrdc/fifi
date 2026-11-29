@@ -340,9 +340,13 @@ impl EngineHandle {
         (!self.shared.failure_reported.swap(true, Ordering::Relaxed)).then_some(failure)
     }
 
-    /// Configures opt-in SLO admission and prefill chunk bounding for this engine.
+    /// Configures opt-in SLO admission, observation, and prefill chunk bounding.
+    ///
+    /// Applies immediately when idle; when jobs are live, stages the config for
+    /// consistent live-job snapshot reconciliation on the worker's next tick.
     pub(crate) fn configure_slo(&self, config: crate::sched::slo::SloConfig) {
-        self.shared.slo.configure(config);
+        let is_idle = lock(&self.shared.active).is_empty() && lock(&self.shared.running).is_none();
+        self.shared.slo.stage_live_config(config, is_idle);
     }
 
     /// Queues a job without waiting. A refused job is dropped, and its channel closes.
@@ -783,10 +787,18 @@ fn work<E, F>(
             reject(job);
             continue;
         }
+        if shared.slo.has_pending_config() {
+            let _ = shared.slo.apply_pending_config(&[]);
+        }
         if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
             cancel_unstarted(job);
             continue;
         }
+        shared.slo.refresh_reserve_if_stale(
+            &mut reserve,
+            job.prompt.len(),
+            job.generation.remaining_tokens(),
+        );
         if let Some(reject) =
             shared
                 .slo

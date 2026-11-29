@@ -728,6 +728,40 @@ fn work_loop<E: ExecutorOps>(
             unregister(shared, &held.job);
             cancel_unstarted(held.job);
         }
+        // If a live SLO config change was staged while jobs were active, build a
+        // consistent snapshot of every live slot and waiting job and swap in fresh
+        // generation-bound reservations before polling new jobs or enforcing deadlines.
+        if shared.slo.has_pending_config() {
+            let mut snaps = Vec::with_capacity(slots.len() + usize::from(waiting.is_some()));
+            for slot in &slots {
+                let rem = slot.job.prompt.len().saturating_sub(slot.cursor);
+                snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
+                    rem,
+                    slot.job.generation.remaining_tokens(),
+                    slot.ready,
+                ));
+            }
+            if let Some(held) = &waiting {
+                snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
+                    held.job.prompt.len(),
+                    held.job.generation.remaining_tokens(),
+                    false,
+                ));
+            }
+            if let Some(mut reserves) = shared.slo.apply_pending_config(&snaps) {
+                let mut it = reserves.drain(..);
+                for slot in &mut slots {
+                    if let Some(r) = it.next() {
+                        slot.reserve = r;
+                    }
+                }
+                if let Some(held) = &mut waiting
+                    && let Some(r) = it.next()
+                {
+                    held.reserve = r;
+                }
+            }
+        }
         // Bound queue polling as well as live sessions. A stream of cancelled submissions
         // must not starve the jobs already decoding.
         for _ in 0..QUEUE_CAPACITY {
@@ -808,6 +842,12 @@ fn work_loop<E: ExecutorOps>(
                 drop(reserve);
                 continue;
             }
+            // Bind jobs that were queued prior to a live SLO config generation bump.
+            shared.slo.refresh_reserve_if_stale(
+                &mut reserve,
+                job.prompt.len(),
+                job.generation.remaining_tokens(),
+            );
             if let Some(reject) =
                 shared
                     .slo
@@ -905,16 +945,6 @@ fn work_loop<E: ExecutorOps>(
         // slot as exactly one decode row this tick, so decode_rows is the number
         // of ready slots, never a per-slot row count a family could raise.
         let decode_rows = slots.len() - prompt_slots;
-        // Opt-in prefill chunk cap while decode streams are active bounds inter-token
-        // latency spikes during concurrent prefill without penalizing idle/solo TTFT.
-        let active_chunk = if decode_rows > 0 {
-            shared
-                .slo
-                .prefill_chunk_cap()
-                .map_or(prefill_chunk, |cap| prefill_chunk.min(cap.max(1)))
-        } else {
-            prefill_chunk
-        };
         // With no stream decoding nothing waits on the tick, so an executor that opts in
         // (`BatchPolicy::idle_pieces`) has each cold prompt take a whole piece, up to that many
         // prompts per tick, which bounds the wait of a cancellation: a prompt that arrives alone
@@ -924,6 +954,47 @@ fn work_loop<E: ExecutorOps>(
             iteration_rows * prompt_slots.clamp(1, policy.idle_pieces.max(1))
         } else {
             iteration_rows
+        };
+        // Compute the natural (uncapped) per-tick prefill row budget first so adaptive
+        // chunking predicts the true unchunked pause even when `prefill_piece < prompt_share`.
+        let base_decoding_share = share
+            .filter(|_| decode_rows > 0)
+            .map(|rows| rows.max(prefill_chunk));
+        let base_prompt_rows = match base_decoding_share {
+            Some(rows) => rows.max(prompt_slots),
+            None => tick_rows.max(slots.len()) - decode_rows,
+        };
+        // Opt-in static or adaptive prefill chunk cap while decode streams are active
+        // bounds inter-token latency spikes without penalizing uncontended/solo TTFT.
+        let (max_slot_remaining, earliest_cold) = if prompt_slots > 0 {
+            let mut max_rem = 0usize;
+            let mut earliest: Option<(Instant, usize)> = None;
+            for slot in &slots {
+                if !slot.ready {
+                    let rem = slot.job.prompt.len().saturating_sub(slot.cursor);
+                    max_rem = max_rem.max(rem);
+                    if earliest.is_none_or(|(t, _)| slot.job.arrived_at < t) {
+                        earliest = Some((slot.job.arrived_at, rem));
+                    }
+                }
+            }
+            (max_rem, earliest)
+        } else {
+            (0, None)
+        };
+        let chunk_cap =
+            shared
+                .slo
+                .effective_prefill_chunk_cap(crate::sched::slo::PrefillTickContext {
+                    decode_rows,
+                    base_chunk: base_prompt_rows.max(prefill_chunk),
+                    max_slot_remaining,
+                    earliest_cold,
+                });
+        let active_chunk = if decode_rows > 0 {
+            chunk_cap.map_or(prefill_chunk, |cap| prefill_chunk.min(cap.max(1)))
+        } else {
+            prefill_chunk
         };
         // While streams decode, an executor that sets a prompt share feeds that many rows per
         // tick beside the decode rows, never fewer than one planned piece, in as many pieces as
@@ -938,7 +1009,7 @@ fn work_loop<E: ExecutorOps>(
             None => tick_rows.max(slots.len()) - decode_rows,
         };
         if decode_rows > 0
-            && let Some(cap) = shared.slo.prefill_chunk_cap()
+            && let Some(cap) = chunk_cap
         {
             prompt_rows = prompt_rows.min(cap.max(1));
         }

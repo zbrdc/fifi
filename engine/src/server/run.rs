@@ -497,16 +497,17 @@ pub(crate) fn start_one(
         ))
     })?;
     let slo = config.slo_config();
-    if slo.admission_enabled() || slo.prefill_chunk_cap.is_some() {
+    if slo.any_enabled() {
         engine.configure_slo(slo);
-        let mode = if slo.admission_enabled() {
-            "SLO admission enabled"
-        } else {
-            "SLO prefill chunk cap enabled (admission off)"
-        };
         eprintln!(
-            "engine {}: {mode} (ttft_ms={:?}, tpot_ms={:?}, prefill_chunk={:?})",
-            config.id, slo.ttft_slo_ms, slo.tpot_slo_ms, slo.prefill_chunk_cap
+            "engine {}: SLO mode={} (ttft_ms={:?}, tpot_ms={:?}, prefill_chunk={:?}, adaptive_chunk={}, itl_target_ms={:?})",
+            config.id,
+            slo.mode.as_str(),
+            slo.ttft_slo_ms,
+            slo.tpot_slo_ms,
+            slo.prefill_chunk_cap,
+            slo.adaptive_chunk,
+            slo.itl_target_ms
         );
     }
     // The env rollback (ENGINESRV_THINK_REPLAY=0) resolved inside
