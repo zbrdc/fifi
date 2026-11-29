@@ -497,8 +497,10 @@ fn a_family_budget_reaches_the_tier_through_the_shared_trait() {
 /// A family of vector snapshots that keeps every shared default for host memory, as the
 /// vector-landed tiers (Gemma 4 on the card, Qwen3.6 on a Mac) do. Its entries are written and
 /// read back through the tier.
+#[cfg(not(target_os = "macos"))]
 struct Defaulted;
 
+#[cfg(not(target_os = "macos"))]
 impl VecFamily for Defaulted {
     type Snapshot = Snap;
     type Path = u8;
@@ -526,13 +528,16 @@ impl VecFamily for Defaulted {
 }
 
 /// The positions of the entries the admission tests write: 3000 KiB each.
+#[cfg(not(target_os = "macos"))]
 const ENTRY: usize = 1_024;
 
 /// `MemAvailable` of a 64 GiB host with room: 60 GiB, in KiB.
+#[cfg(not(target_os = "macos"))]
 const ROOMY_KIB: u64 = 62_914_560;
 
 /// The facts of a 64 GiB host with `available_kib` of `MemAvailable`, inside a cgroup when
 /// `cgroup` names the bytes it has not charged and the reclaimable file cache it holds.
+#[cfg(not(target_os = "macos"))]
 fn host_of(available_kib: u64, cgroup: Option<(u64, u64)>) -> crate::family::mem::HostFacts {
     let meminfo = format!("MemTotal: 67108864 kB\nMemAvailable: {available_kib} kB\n");
     let host = crate::family::mem::HostFacts::from_meminfo(
@@ -553,6 +558,7 @@ fn host_of(available_kib: u64, cgroup: Option<(u64, u64)>) -> crate::family::mem
 /// - the same cgroup with too little cache to fund the entry;
 /// - a bare host whose free memory reaches into the OS floor;
 /// - a bare host with room.
+#[cfg(not(target_os = "macos"))]
 fn hosts(bytes: u64) -> [(crate::family::mem::HostFacts, bool, bool); 4] {
     use crate::family::mem::{GIB, HOST_MARGIN_BYTES, os_floor_of};
     let into_floor_kib = (os_floor_of(64 * GIB) + bytes / 2) / 1024;
@@ -574,6 +580,7 @@ fn hosts(bytes: u64) -> [(crate::family::mem::HostFacts, bool, bool); 4] {
 
 /// Writes tips of `ENTRY` positions with the given key seeds to a tier in `dir`, as a graceful
 /// stop does, and returns their keys.
+#[cfg(not(target_os = "macos"))]
 fn written_tips(dir: &std::path::Path, seeds: &[u32]) -> Vec<Vec<u32>> {
     let mut disk = open(dir, seeds.len());
     let mut store = store(seeds.len());
@@ -591,6 +598,7 @@ fn written_tips(dir: &std::path::Path, seeds: &[u32]) -> Vec<Vec<u32>> {
 }
 
 /// A prompt that `tip` is a stored prefix of.
+#[cfg(not(target_os = "macos"))]
 fn after(tip: &[u32]) -> Vec<u32> {
     let mut prompt = tip.to_vec();
     prompt.extend(key(50, 9));
