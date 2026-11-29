@@ -41,7 +41,9 @@ const HOT_BLOCKS_DEFAULT: usize = 128;
 const RANK_DEFAULT: usize = 16;
 const ADAPTIVE_EVERY_DEFAULT: usize = 8;
 const SELECT_EVERY_DEFAULT: usize = 8;
-const EXPAND_HOT_BLOCKS_DEFAULT: usize = 48;
+const EXPAND_HOT_BLOCKS_DEFAULT: usize = 64;
+const MAX_ASYNC_H2D_SLICE: usize = 16 * 1024;
+const MAX_COLD_PROMOTIONS_PER_STEP: usize = 8;
 const SINK_DEFAULT: usize = 256;
 const RECENT_DEFAULT: usize = 2048;
 const TOPK_DEFAULT: usize = 2048;
@@ -423,6 +425,7 @@ struct SlotScratch {
 struct SlotReuseCache {
     valid: bool,
     cached_cand_hi: usize,
+    gpu_written_up_to: usize,
     steps_since_select: usize,
     mid_phys: Vec<Vec<u32>>,
 }
@@ -603,6 +606,7 @@ impl StepDormantExecutor {
             reuse.push(SlotReuseCache {
                 valid: false,
                 cached_cand_hi: 0,
+                gpu_written_up_to: 0,
                 steps_since_select: 0,
                 mid_phys: (0..heads_kv)
                     .map(|_| Vec::with_capacity(exp_max_row))
@@ -639,6 +643,7 @@ impl StepDormantExecutor {
     fn invalidate_all_reuse(&self) {
         for r in self.reuse.borrow_mut().iter_mut() {
             r.valid = false;
+            r.gpu_written_up_to = 0;
             r.steps_since_select = 0;
         }
     }
@@ -646,6 +651,7 @@ impl StepDormantExecutor {
     fn invalidate_slot_reuse(&self, slot: usize) {
         if let Some(r) = self.reuse.borrow_mut().get_mut(slot) {
             r.valid = false;
+            r.gpu_written_up_to = 0;
             r.steps_since_select = 0;
         }
     }
@@ -1149,26 +1155,38 @@ impl StepDormantExecutor {
         phys_indices: &[u32],
         phys_counts: &[u32],
     ) -> Result<(), EngError> {
-        let idx_words = hkv * exp_row_stride;
-        let idx_bytes = idx_words * 4;
         {
             let mut upload = self.phys_upload_bytes.borrow_mut();
-            if upload.len() < idx_bytes {
-                upload.resize(idx_bytes, 0);
+            for (kvh, &cnt_u32) in phys_counts.iter().enumerate().take(hkv) {
+                let head_cnt = (cnt_u32 as usize).min(exp_row_stride);
+                let head_bytes = head_cnt * 4;
+                if head_bytes == 0 {
+                    continue;
+                }
+                if upload.len() < head_bytes {
+                    upload.resize(head_bytes, 0);
+                }
+                let src_base = kvh * exp_row_stride;
+                for (chunk, &val) in upload[..head_bytes]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(&phys_indices[src_base..src_base + head_cnt])
+                {
+                    *chunk = val.to_le_bytes();
+                }
+                let dev_base = src_base * 4;
+                let mut off = 0_usize;
+                while off < head_bytes {
+                    let slice_len = (head_bytes - off).min(MAX_ASYNC_H2D_SLICE);
+                    self.slot_scratch[slot].phys_indices.write_at_enqueue(
+                        stream,
+                        dev_base + off,
+                        &upload[off..off + slice_len],
+                    )?;
+                    off += slice_len;
+                }
             }
-            for (chunk, &val) in upload[..idx_bytes]
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(&phys_indices[..idx_words])
-            {
-                *chunk = val.to_le_bytes();
-            }
-            self.slot_scratch[slot].phys_indices.write_at_enqueue(
-                stream,
-                0,
-                &upload[..idx_bytes],
-            )?;
         }
         let mut cnt_bytes = [0_u8; 64 * 4];
         let cnt_len = hkv * 4;
@@ -1208,29 +1226,32 @@ impl StepDormantExecutor {
         let row_stride = chosen_top_k + self.config.sink + self.config.recent;
         let exp_row_stride = row_stride + self.select_every + self.expand_hot_blocks * bt;
 
-        let cached_cand_hi = {
+        let (cached_cand_hi, gpu_written_up_to) = {
             let reuse = self.reuse.borrow();
             let r = &reuse[slot];
             if !r.valid
                 || r.steps_since_select >= self.select_every
-                || visible_keys <= r.cached_cand_hi
+                || r.gpu_written_up_to < r.cached_cand_hi
+                || visible_keys < r.gpu_written_up_to
+                || visible_keys - r.gpu_written_up_to > self.select_every
                 || visible_keys - r.cached_cand_hi > self.config.recent + self.select_every
             {
                 return Ok(false);
             }
-            r.cached_cand_hi
+            (r.cached_cand_hi, r.gpu_written_up_to)
         };
 
         let t0 = Instant::now();
+        let delta_len = visible_keys - gpu_written_up_to;
         let mut phys_counts = [0_u32; 64];
+        let mut delta_bytes = [0_u8; 64 * 4];
         let target_cells_and_scales = {
             let mut reuse = self.reuse.borrow_mut();
             let r = &mut reuse[slot];
-            let mut phys_indices_host = self.phys_indices_host.borrow_mut();
             let compact_guard = self.compact.borrow();
             if let Some(compact_vec) = compact_guard.as_ref() {
                 let cs = &compact_vec[slot];
-                let first_blk = cached_cand_hi / bt;
+                let first_blk = gpu_written_up_to / bt;
                 let last_blk = visible_keys.div_ceil(bt);
                 for b in first_blk..last_blk {
                     if cs.phys_of(b).is_none() {
@@ -1238,24 +1259,31 @@ impl StepDormantExecutor {
                         return Ok(false);
                     }
                 }
-                for (kvh, cnt_out) in phys_counts.iter_mut().enumerate().take(hkv) {
-                    let mid = &r.mid_phys[kvh];
-                    let base_off = kvh * exp_row_stride;
-                    phys_indices_host[base_off..base_off + mid.len()].copy_from_slice(mid);
-                    let mut out_len = mid.len();
-                    for t in cached_cand_hi..visible_keys {
-                        let phys = cs.phys_of(t / bt).expect("verified recent hot block");
-                        phys_indices_host[base_off + out_len] = (phys * bt + (t % bt)) as u32;
-                        out_len += 1;
-                    }
-                    *cnt_out = out_len as u32;
+                for (i, t) in (gpu_written_up_to..visible_keys).enumerate() {
+                    let phys = cs.phys_of(t / bt).expect("verified recent hot block");
+                    let val = (phys * bt + (t % bt)) as u32;
+                    delta_bytes[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
                 }
+                let prev_recent = gpu_written_up_to - cached_cand_hi;
+                for (kvh, cnt_out) in phys_counts.iter_mut().enumerate().take(hkv) {
+                    let mid_len = r.mid_phys[kvh].len();
+                    if delta_len > 0 {
+                        let dev_word = kvh * exp_row_stride + mid_len + prev_recent;
+                        self.slot_scratch[slot].phys_indices.write_at_enqueue(
+                            io.stream,
+                            dev_word * 4,
+                            &delta_bytes[..delta_len * 4],
+                        )?;
+                    }
+                    *cnt_out = (mid_len + (visible_keys - cached_cand_hi)) as u32;
+                }
+                r.gpu_written_up_to = visible_keys;
                 r.steps_since_select += 1;
                 (cs.hot_cells, cs.scales_offset)
             } else {
                 let stages = self.stages.borrow();
                 let tracker = stages[slot].tracker();
-                let first_blk = cached_cand_hi / bt;
+                let first_blk = gpu_written_up_to / bt;
                 let last_blk = visible_keys.div_ceil(bt);
                 for b in first_blk..last_blk {
                     if !matches!(tracker.residency(b), Some(BlockResidency::Hot)) {
@@ -1263,17 +1291,24 @@ impl StepDormantExecutor {
                         return Ok(false);
                     }
                 }
-                for (kvh, cnt_out) in phys_counts.iter_mut().enumerate().take(hkv) {
-                    let mid = &r.mid_phys[kvh];
-                    let base_off = kvh * exp_row_stride;
-                    phys_indices_host[base_off..base_off + mid.len()].copy_from_slice(mid);
-                    let mut out_len = mid.len();
-                    for t in cached_cand_hi..visible_keys {
-                        phys_indices_host[base_off + out_len] = t as u32;
-                        out_len += 1;
-                    }
-                    *cnt_out = out_len as u32;
+                for (i, t) in (gpu_written_up_to..visible_keys).enumerate() {
+                    let val = t as u32;
+                    delta_bytes[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
                 }
+                let prev_recent = gpu_written_up_to - cached_cand_hi;
+                for (kvh, cnt_out) in phys_counts.iter_mut().enumerate().take(hkv) {
+                    let mid_len = r.mid_phys[kvh].len();
+                    if delta_len > 0 {
+                        let dev_word = kvh * exp_row_stride + mid_len + prev_recent;
+                        self.slot_scratch[slot].phys_indices.write_at_enqueue(
+                            io.stream,
+                            dev_word * 4,
+                            &delta_bytes[..delta_len * 4],
+                        )?;
+                    }
+                    *cnt_out = (mid_len + (visible_keys - cached_cand_hi)) as u32;
+                }
+                r.gpu_written_up_to = visible_keys;
                 r.steps_since_select += 1;
                 (
                     self.full_cache_rows,
@@ -1282,17 +1317,21 @@ impl StepDormantExecutor {
             }
         };
 
+        let mut cnt_bytes = [0_u8; 64 * 4];
+        let cnt_len = hkv * 4;
+        for (chunk, &val) in cnt_bytes[..cnt_len]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&phys_counts[..hkv])
         {
-            let phys_indices_host = self.phys_indices_host.borrow();
-            self.enqueue_phys_selection(
-                io.stream,
-                slot,
-                hkv,
-                exp_row_stride,
-                &phys_indices_host,
-                &phys_counts,
-            )?;
+            *chunk = val.to_le_bytes();
         }
+        self.slot_scratch[slot].phys_counts.write_at_enqueue(
+            io.stream,
+            0,
+            &cnt_bytes[..cnt_len],
+        )?;
 
         let us = t0.elapsed().as_secs_f64() * 1e6;
         self.telemetry
@@ -1535,7 +1574,7 @@ impl StepDormantExecutor {
             .low_watermark_blocks
             .saturating_sub(protected_count);
         let cand_blocks = num_blocks.saturating_sub(protected_count).max(1);
-        let min_cold_mass = (6.0 / (cand_blocks as f32)).clamp(0.015, 0.25);
+        let min_cold_mass = (2.0 / (cand_blocks as f32)).clamp(0.0008, 0.15);
         let expected_hits = (total_picks as f32) / (cand_blocks as f32);
         let max_block_hits = ((hkv * bt * 3) / 4).max(1) as u32;
         let min_cold_hits = ((expected_hits * 4.0).ceil() as u32)
@@ -1561,6 +1600,7 @@ impl StepDormantExecutor {
 
             let mut chosen = Vec::with_capacity(max_active);
             let mut cum_mass = 0.0_f32;
+            let mut cold_promoted = 0_usize;
             for (rank_idx, b) in ranked_blocks.into_iter().enumerate() {
                 if chosen.len() >= max_active {
                     break;
@@ -1569,16 +1609,17 @@ impl StepDormantExecutor {
                 if is_hot {
                     chosen.push(b);
                     cum_mass += per_block_mass[b];
-                } else {
+                } else if cold_promoted < MAX_COLD_PROMOTIONS_PER_STEP {
                     let strong = if adaptive_step {
                         (per_block_mass[b] >= min_cold_mass && cum_mass < self.config.target_mass)
-                            || (rank_idx < 2 && per_block_mass[b] >= min_cold_mass * 1.25)
+                            || (rank_idx < 4 && per_block_mass[b] >= min_cold_mass * 0.75)
                     } else {
                         block_counts[b] >= min_cold_hits
                     };
                     if strong {
                         chosen.push(b);
                         cum_mass += per_block_mass[b];
+                        cold_promoted += 1;
                     }
                 }
             }
@@ -1748,15 +1789,21 @@ impl StepDormantExecutor {
                 let phys_indices_host = self.phys_indices_host.borrow();
                 let mut reuse = self.reuse.borrow_mut();
                 let r = &mut reuse[slot];
+                let expect_recent = visible_keys - cand_hi;
+                let mut all_recent_ok = self.select_every <= 64;
                 for (kvh, &mlen) in mid_lens.iter().enumerate().take(hkv) {
                     r.mid_phys[kvh].clear();
                     r.mid_phys[kvh].extend_from_slice(
                         &phys_indices_host[kvh * exp_row_stride..kvh * exp_row_stride + mlen],
                     );
+                    if (phys_counts[kvh] as usize) != mlen + expect_recent {
+                        all_recent_ok = false;
+                    }
                 }
                 r.cached_cand_hi = cand_hi;
+                r.gpu_written_up_to = visible_keys;
                 r.steps_since_select = 1;
-                r.valid = self.select_every > 1;
+                r.valid = self.select_every > 1 && all_recent_ok;
                 self.enqueue_phys_selection(
                     io.stream,
                     slot,
@@ -1897,15 +1944,21 @@ impl StepDormantExecutor {
             let phys_indices_host = self.phys_indices_host.borrow();
             let mut reuse = self.reuse.borrow_mut();
             let r = &mut reuse[slot];
+            let expect_recent = visible_keys - cand_hi;
+            let mut all_recent_ok = self.select_every <= 64;
             for (kvh, &mlen) in mid_lens.iter().enumerate().take(hkv) {
                 r.mid_phys[kvh].clear();
                 r.mid_phys[kvh].extend_from_slice(
                     &phys_indices_host[kvh * exp_row_stride..kvh * exp_row_stride + mlen],
                 );
+                if (phys_counts[kvh] as usize) != mlen + expect_recent {
+                    all_recent_ok = false;
+                }
             }
             r.cached_cand_hi = cand_hi;
+            r.gpu_written_up_to = visible_keys;
             r.steps_since_select = 1;
-            r.valid = self.select_every > 1;
+            r.valid = self.select_every > 1 && all_recent_ok;
             self.enqueue_phys_selection(
                 io.stream,
                 slot,
@@ -2402,10 +2455,24 @@ impl StepDormantExecutor {
 }
 
 fn recency_masses(num_blocks: usize) -> Vec<f32> {
-    let denom = ((num_blocks * (num_blocks + 1)) / 2) as f64;
-    (0..num_blocks)
-        .map(|b| (((b + 1) as f64) / denom) as f32)
-        .collect()
+    if num_blocks == 0 {
+        return Vec::new();
+    }
+    let preamble = (num_blocks / 8).min(16);
+    let mut raw: Vec<f64> = (0..num_blocks)
+        .map(|b| {
+            if b < preamble {
+                (num_blocks + preamble - b) as f64
+            } else {
+                (b + 1) as f64
+            }
+        })
+        .collect();
+    let sum: f64 = raw.iter().sum::<f64>().max(1.0);
+    for v in &mut raw {
+        *v /= sum;
+    }
+    raw.into_iter().map(|v| v as f32).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
