@@ -248,20 +248,27 @@ fn gguf_gemm_tiled_matches_single_row_matvec_bit_for_bit_for_all_six_formats() {
             let y_tiled = upload_f32s(&ctx, &vec![-99.0f32; m * ld_y]);
             let y_span = ((m - 1) * ld_y + rows) * 4;
 
-            ctx.gguf_matvec(GgufMatvecCall {
-                shape: DenseGemvShape {
-                    m,
-                    rows,
-                    cols,
-                    ld_x,
-                    ld_y,
-                },
-                quant,
-                w: w_buf.range(0, w_buf.bytes()).unwrap(),
-                x: x_buf.range(0, ((m - 1) * ld_x + cols) * 4).unwrap(),
-                y: y_tiled.range(0, y_span).unwrap(),
-            })
-            .expect("tiled gguf_matvec");
+            let mut tiled_frame = ctx.frame();
+            tiled_frame
+                .gguf_matvec_mode_with_mma(
+                    GgufMatvecCall {
+                        shape: DenseGemvShape {
+                            m,
+                            rows,
+                            cols,
+                            ld_x,
+                            ld_y,
+                        },
+                        quant,
+                        w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                        x: x_buf.range(0, ((m - 1) * ld_x + cols) * 4).unwrap(),
+                        y: y_tiled.range(0, y_span).unwrap(),
+                    },
+                    MatvecDecodeMode::Vec1,
+                    false,
+                )
+                .expect("tiled gguf_matvec");
+            tiled_frame.drain().expect("drain tiled gguf_matvec");
 
             let got_tiled = read_f32s(&y_tiled, m * ld_y);
             let y_single = upload_f32s(&ctx, &vec![0.0f32; rows]);
@@ -370,23 +377,26 @@ fn gguf_grouped_expert_gemm_matches_per_token_matvec_bit_for_bit_for_all_six_for
                 })
                 .expect("group ids");
             frame
-                .gguf_matvec_expert_grouped(GgufGroupedExpertCall {
-                    quant,
-                    w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
-                    expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
-                    ids_src: src_buf.range(0, slots * 4).unwrap(),
-                    ids_dst: dst_buf.range(0, slots * 4).unwrap(),
-                    x: x_buf.range(0, x_buf.bytes()).unwrap(),
-                    x_per_slot,
-                    y: y_grouped.range(0, y_grouped.bytes()).unwrap(),
-                    y_slot_stride,
-                    y_col_off,
-                    k,
-                    rows,
-                    n_expert,
-                    n_tokens,
-                    top_k,
-                })
+                .gguf_matvec_expert_grouped_with_mma(
+                    GgufGroupedExpertCall {
+                        quant,
+                        w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
+                        expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+                        ids_src: src_buf.range(0, slots * 4).unwrap(),
+                        ids_dst: dst_buf.range(0, slots * 4).unwrap(),
+                        x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                        x_per_slot,
+                        y: y_grouped.range(0, y_grouped.bytes()).unwrap(),
+                        y_slot_stride,
+                        y_col_off,
+                        k,
+                        rows,
+                        n_expert,
+                        n_tokens,
+                        top_k,
+                    },
+                    false,
+                )
                 .expect("grouped expert gemm");
             frame.drain().expect("drain grouped expert");
 
@@ -856,5 +866,346 @@ fn all_six_formats_fused_expert_swiglu_matches_separate_gate_up_swiglu() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_six_formats() {
+    let ctx = MetalContext::new().expect("Metal context");
+
+    // 1. Dense simdgroup_matrix MMA across all 6 formats, non-aligned rows/M and padded strides.
+    for (idx, &quant) in ALL_FORMATS.iter().enumerate() {
+        let cols = if quant.block_size() == 32 { 288 } else { 512 };
+        let rows = 37usize;
+        let w_bytes = make_blocks(quant, rows, cols, 15001 + idx as u64 * 173);
+        let w_ref = dequant_matrix(quant, &w_bytes, rows, cols);
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+
+        for m in [16usize, 19, 33, 64] {
+            let ld_x = cols + 4;
+            let ld_y = rows + 5;
+            let x: Vec<f32> = (0..m * ld_x)
+                .map(|i| (((i * 31 + 11) % 37) as f32 - 18.0) * 0.05)
+                .collect();
+            let x_buf = upload_f32s(&ctx, &x);
+            let y_mma = upload_f32s(&ctx, &vec![-88.0f32; m * ld_y]);
+            let y_ref = upload_f32s(&ctx, &vec![-88.0f32; m * ld_y]);
+            let y_span = ((m - 1) * ld_y + rows) * 4;
+
+            let mut f_mma = ctx.frame();
+            f_mma
+                .gguf_matvec_mode_with_mma(
+                    GgufMatvecCall {
+                        shape: DenseGemvShape {
+                            m,
+                            rows,
+                            cols,
+                            ld_x,
+                            ld_y,
+                        },
+                        quant,
+                        w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                        x: x_buf.range(0, ((m - 1) * ld_x + cols) * 4).unwrap(),
+                        y: y_mma.range(0, y_span).unwrap(),
+                    },
+                    MatvecDecodeMode::Vec1,
+                    true,
+                )
+                .expect("dense MMA");
+            f_mma.drain().expect("drain dense MMA");
+
+            let mut f_ref = ctx.frame();
+            f_ref
+                .gguf_matvec_mode_with_mma(
+                    GgufMatvecCall {
+                        shape: DenseGemvShape {
+                            m,
+                            rows,
+                            cols,
+                            ld_x,
+                            ld_y,
+                        },
+                        quant,
+                        w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                        x: x_buf.range(0, ((m - 1) * ld_x + cols) * 4).unwrap(),
+                        y: y_ref.range(0, y_span).unwrap(),
+                    },
+                    MatvecDecodeMode::Vec1,
+                    false,
+                )
+                .expect("dense ref");
+            f_ref.drain().expect("drain dense ref");
+
+            let got = read_f32s(&y_mma, m * ld_y);
+            let want = read_f32s(&y_ref, m * ld_y);
+            for t in 0..m {
+                let xrow = &x[t * ld_x..t * ld_x + cols];
+                for r in 0..rows {
+                    let g = got[t * ld_y + r];
+                    let w = want[t * ld_y + r];
+                    let (exact, l1) = w_ref[r * cols..(r + 1) * cols].iter().zip(xrow).fold(
+                        (0.0f64, 0.0f64),
+                        |(s, a), (&wv, &xv)| {
+                            let prod = f64::from(wv) * f64::from(xv);
+                            (s + prod, a + prod.abs())
+                        },
+                    );
+                    let tol = (5e-6 * l1).max(1e-5);
+                    assert!(
+                        (f64::from(g) - exact).abs() <= tol
+                            && (f64::from(g) - f64::from(w)).abs() <= 2.0 * tol,
+                        "dense MMA {quant:?} m={m} t={t} r={r}: got={g} ref={w} exact={exact} l1={l1}"
+                    );
+                }
+                for pad in rows..ld_y {
+                    assert_eq!(got[t * ld_y + pad], -88.0);
+                }
+            }
+        }
+    }
+
+    // Dense MMA non-finite scale refusal.
+    {
+        let mut poisoned = make_blocks(MetalQuantType::Q4K, 37, 256, 5151);
+        poisoned[0..2].copy_from_slice(&0x7e00u16.to_le_bytes());
+        let w_buf = ctx.upload(&poisoned).unwrap();
+        let x_buf = upload_f32s(&ctx, &vec![1.0f32; 32 * 256]);
+        let y_buf = upload_f32s(&ctx, &vec![0.0f32; 32 * 37]);
+        let mut f = ctx.frame();
+        f.gguf_matvec_mode_with_mma(
+            GgufMatvecCall {
+                shape: DenseGemvShape::packed(32, 37, 256),
+                quant: MetalQuantType::Q4K,
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                y: y_buf.range(0, y_buf.bytes()).unwrap(),
+            },
+            MatvecDecodeMode::Vec1,
+            true,
+        )
+        .expect("encode poisoned dense MMA");
+        let err = f
+            .drain()
+            .expect_err("nonfinite scale in dense MMA must fail drain");
+        assert!(matches!(err, EngError::BadRequest(_)), "got {err:?}");
+    }
+
+    // 2. Hybrid grouped MoE MMA exercising count = 0, 1, 2, 4 (register path) and 6, 7, 20 (MMA +
+    //    multi-tile base += 16 path) across all 6 formats.
+    let n_tokens = 20usize;
+    let top_k = 2usize;
+    let n_expert = 7usize;
+    let slots = n_tokens * top_k;
+    let mut ids = Vec::with_capacity(slots);
+    for t in 0..n_tokens {
+        ids.push(0i32);
+        let second = match t {
+            0..=6 => 1,
+            7..=10 => 2,
+            11..=12 => 3,
+            13 => 4,
+            _ => 5,
+        };
+        ids.push(second);
+    }
+    let ids_buf = upload_i32s(&ctx, &ids);
+    let bounds_buf = ctx.allocate((n_expert + 1) * 4).unwrap();
+    let src_buf = ctx.allocate(slots * 4).unwrap();
+    let dst_buf = ctx.allocate(slots * 4).unwrap();
+
+    for (idx, &quant) in ALL_FORMATS.iter().enumerate() {
+        let k = if quant.block_size() == 32 { 288 } else { 512 };
+        let rows = 37usize;
+        let w_bytes = make_blocks(quant, n_expert * rows, k, 19001 + idx as u64 * 71);
+        let w_ref = dequant_matrix(quant, &w_bytes, n_expert * rows, k);
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+
+        for (x_per_slot, y_slot_stride, y_col_off) in [(false, 2 * rows, rows), (true, rows + 3, 0)]
+        {
+            let x_rows = if x_per_slot { slots } else { n_tokens };
+            let x: Vec<f32> = (0..x_rows * k)
+                .map(|i| (((i * 29 + 3) % 37) as f32 - 18.0) * 0.05)
+                .collect();
+            let x_buf = upload_f32s(&ctx, &x);
+            let y_mma = upload_f32s(&ctx, &vec![-44.0f32; slots * y_slot_stride]);
+            let y_ref = upload_f32s(&ctx, &vec![-44.0f32; slots * y_slot_stride]);
+
+            let mut f = ctx.frame();
+            f.gguf_moe_group_ids(GgufMoeGroupCall {
+                ids: ids_buf.range(0, slots * 4).unwrap(),
+                expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+                ids_src: src_buf.range(0, slots * 4).unwrap(),
+                ids_dst: dst_buf.range(0, slots * 4).unwrap(),
+                n_tokens,
+                top_k,
+                n_expert,
+            })
+            .expect("group ids");
+            f.gguf_matvec_expert_grouped_with_mma(
+                GgufGroupedExpertCall {
+                    quant,
+                    w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
+                    expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+                    ids_src: src_buf.range(0, slots * 4).unwrap(),
+                    ids_dst: dst_buf.range(0, slots * 4).unwrap(),
+                    x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                    x_per_slot,
+                    y: y_mma.range(0, y_mma.bytes()).unwrap(),
+                    y_slot_stride,
+                    y_col_off,
+                    k,
+                    rows,
+                    n_expert,
+                    n_tokens,
+                    top_k,
+                },
+                true,
+            )
+            .expect("grouped MMA");
+            f.gguf_matvec_expert_grouped_with_mma(
+                GgufGroupedExpertCall {
+                    quant,
+                    w_stack: w_buf.range(0, w_buf.bytes()).unwrap(),
+                    expert_bounds: bounds_buf.range(0, (n_expert + 1) * 4).unwrap(),
+                    ids_src: src_buf.range(0, slots * 4).unwrap(),
+                    ids_dst: dst_buf.range(0, slots * 4).unwrap(),
+                    x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                    x_per_slot,
+                    y: y_ref.range(0, y_ref.bytes()).unwrap(),
+                    y_slot_stride,
+                    y_col_off,
+                    k,
+                    rows,
+                    n_expert,
+                    n_tokens,
+                    top_k,
+                },
+                false,
+            )
+            .expect("grouped ref");
+            f.drain().expect("drain grouped MMA + ref");
+
+            let got = read_f32s(&y_mma, slots * y_slot_stride);
+            let want = read_f32s(&y_ref, slots * y_slot_stride);
+            for (slot, &id) in ids.iter().enumerate() {
+                let e = id as usize;
+                let x_idx = if x_per_slot { slot } else { slot / top_k };
+                let xrow = &x[x_idx * k..(x_idx + 1) * k];
+                for c in 0..y_slot_stride {
+                    let i = slot * y_slot_stride + c;
+                    let g = got[i];
+                    let w = want[i];
+                    if c >= y_col_off && c < y_col_off + rows {
+                        let r = c - y_col_off;
+                        let wrow = &w_ref[(e * rows + r) * k..(e * rows + r + 1) * k];
+                        let (exact, l1) =
+                            wrow.iter()
+                                .zip(xrow)
+                                .fold((0.0f64, 0.0f64), |(s, a), (&wv, &xv)| {
+                                    let prod = f64::from(wv) * f64::from(xv);
+                                    (s + prod, a + prod.abs())
+                                });
+                        let tol = (5e-6 * l1).max(1e-5);
+                        assert!(
+                            (f64::from(g) - exact).abs() <= tol
+                                && (f64::from(g) - f64::from(w)).abs() <= 2.0 * tol,
+                            "grouped MMA {quant:?} x_per_slot={x_per_slot} slot={slot} r={r}: got={g} ref={w} exact={exact} l1={l1}"
+                        );
+                    } else {
+                        assert_eq!(
+                            g, -44.0,
+                            "grouped MMA overwrote sentinel at slot={slot} c={c}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Parallel gguf_moe_group_ids: exercise 2nd pass (n_expert=300) and serial fallback (520),
+    //    plus bad-id refusal.
+    for &n_exp in &[300usize, 520usize] {
+        let nt = 32usize;
+        let tk = 4usize;
+        let ns = nt * tk;
+        let raw_ids: Vec<i32> = (0..ns).map(|s| ((s * 73 + 19) % n_exp) as i32).collect();
+        let ib = upload_i32s(&ctx, &raw_ids);
+        let bb = ctx.allocate((n_exp + 1) * 4).unwrap();
+        let sb = ctx.allocate(ns * 4).unwrap();
+        let db = ctx.allocate(ns * 4).unwrap();
+        let mut f = ctx.frame();
+        f.gguf_moe_group_ids(GgufMoeGroupCall {
+            ids: ib.range(0, ns * 4).unwrap(),
+            expert_bounds: bb.range(0, (n_exp + 1) * 4).unwrap(),
+            ids_src: sb.range(0, ns * 4).unwrap(),
+            ids_dst: db.range(0, ns * 4).unwrap(),
+            n_tokens: nt,
+            top_k: tk,
+            n_expert: n_exp,
+        })
+        .expect("group ids");
+        f.drain().expect("drain group ids");
+
+        let bounds: Vec<u32> = bb
+            .read(0, (n_exp + 1) * 4)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let srcs: Vec<u32> = sb
+            .read(0, ns * 4)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let dsts: Vec<u32> = db
+            .read(0, ns * 4)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(bounds[0], 0);
+        assert_eq!(bounds[n_exp] as usize, ns);
+        let mut seen = vec![false; ns];
+        for e in 0..n_exp {
+            let s0 = bounds[e] as usize;
+            let s1 = bounds[e + 1] as usize;
+            assert!(s0 <= s1);
+            for pos in s0..s1 {
+                let slot = dsts[pos] as usize;
+                assert!(!seen[slot], "duplicate slot {slot} for n_exp={n_exp}");
+                seen[slot] = true;
+                assert_eq!(raw_ids[slot] as usize, e);
+                assert_eq!(srcs[pos] as usize, slot / tk);
+            }
+        }
+        assert!(seen.iter().all(|&v| v));
+    }
+
+    // Bad expert id in parallel group_ids must fail drain.
+    {
+        let ib = upload_i32s(&ctx, &[0, 5, 256, 1]);
+        let bb = ctx.allocate(257 * 4).unwrap();
+        let sb = ctx.allocate(16).unwrap();
+        let db = ctx.allocate(16).unwrap();
+        let mut f = ctx.frame();
+        f.gguf_moe_group_ids(GgufMoeGroupCall {
+            ids: ib.range(0, 16).unwrap(),
+            expert_bounds: bb.range(0, 257 * 4).unwrap(),
+            ids_src: sb.range(0, 16).unwrap(),
+            ids_dst: db.range(0, 16).unwrap(),
+            n_tokens: 2,
+            top_k: 2,
+            n_expert: 256,
+        })
+        .expect("encode bad group ids");
+        let err = f.drain().expect_err("bad expert id must fail drain");
+        assert!(matches!(err, EngError::BadRequest(_)), "got {err:?}");
     }
 }

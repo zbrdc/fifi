@@ -15,6 +15,7 @@
 // Non-finite block scales set the frame's nonfinite flag and leave the row unwritten. Out-of-range
 // expert ids (< 0 or >= n_expert) write quiet NaN 0x7fc00000 without touching w_stack.
 
+#include <metal_simdgroup_matrix>
 #include <metal_stdlib>
 using namespace metal;
 
@@ -166,6 +167,25 @@ struct DotQ80 {
       }
     }
   }
+
+  static inline void dequant8(device const uchar *wrow, uint k_base, uint sub,
+                              thread float (&out)[8], thread bool &bad) {
+    const uint b = k_base >> 5u;
+    device const uchar *blk = wrow + size_t(b) * 34u;
+    const float d = float(*(device const half *)blk);
+    bad |= !isfinite(d);
+    const uint off = sub * 8u;
+    const char4 q0 = as_type<char4>(ushort2(*(device const packed_ushort2 *)(blk + 2u + off)));
+    const char4 q1 = as_type<char4>(ushort2(*(device const packed_ushort2 *)(blk + 6u + off)));
+    out[0] = d * float(q0.x);
+    out[1] = d * float(q0.y);
+    out[2] = d * float(q0.z);
+    out[3] = d * float(q0.w);
+    out[4] = d * float(q1.x);
+    out[5] = d * float(q1.y);
+    out[6] = d * float(q1.z);
+    out[7] = d * float(q1.w);
+  }
 };
 
 struct DotQ40 {
@@ -243,6 +263,28 @@ struct DotQ40 {
         acc[t] = fma(d, s, acc[t]);
       }
     }
+  }
+
+  static inline void dequant8(device const uchar *wrow, uint k_base, uint sub,
+                              thread float (&out)[8], thread bool &bad) {
+    const uint b = k_base >> 5u;
+    device const uchar *blk = wrow + size_t(b) * 18u;
+    const float d = float(*(device const half *)blk);
+    bad |= !isfinite(d);
+    const uint hi = sub >> 1u;
+    const uint byte_off = (sub & 1u) * 8u;
+    const uint shift = hi * 4u;
+    const ushort4 q16 = ushort4(*(device const packed_ushort4 *)(blk + 2u + byte_off));
+    const uchar4 b0 = as_type<uchar4>(ushort2(q16.x, q16.y));
+    const uchar4 b1 = as_type<uchar4>(ushort2(q16.z, q16.w));
+    out[0] = d * float(int((b0.x >> shift) & 0x0Fu) - 8);
+    out[1] = d * float(int((b0.y >> shift) & 0x0Fu) - 8);
+    out[2] = d * float(int((b0.z >> shift) & 0x0Fu) - 8);
+    out[3] = d * float(int((b0.w >> shift) & 0x0Fu) - 8);
+    out[4] = d * float(int((b1.x >> shift) & 0x0Fu) - 8);
+    out[5] = d * float(int((b1.y >> shift) & 0x0Fu) - 8);
+    out[6] = d * float(int((b1.z >> shift) & 0x0Fu) - 8);
+    out[7] = d * float(int((b1.w >> shift) & 0x0Fu) - 8);
   }
 };
 
@@ -334,6 +376,28 @@ struct DotQ50 {
         s = fma(w3, xb[17], s);
         acc[t] = fma(d, s, acc[t]);
       }
+    }
+  }
+
+  static inline void dequant8(device const uchar *wrow, uint k_base, uint sub,
+                              thread float (&out)[8], thread bool &bad) {
+    const uint b = k_base >> 5u;
+    device const uchar *blk = wrow + size_t(b) * 22u;
+    const float d = float(*(device const half *)blk);
+    bad |= !isfinite(d);
+    const ushort2 qh16 = ushort2(*(device const packed_ushort2 *)(blk + 2u));
+    const uint qh = uint(qh16.x) | (uint(qh16.y) << 16u);
+    const uint hi = sub >> 1u;
+    const uint byte_off = (sub & 1u) * 8u;
+    const uint shift = hi * 4u;
+    const uint bit0 = sub * 8u;
+    const ushort4 q16 = ushort4(*(device const packed_ushort4 *)(blk + 6u + byte_off));
+    const uchar4 b0 = as_type<uchar4>(ushort2(q16.x, q16.y));
+    const uchar4 b1 = as_type<uchar4>(ushort2(q16.z, q16.w));
+    const uchar bs[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+    for (uint i = 0u; i < 8u; ++i) {
+      const uint v = ((uint(bs[i]) >> shift) & 0x0Fu) | (((qh >> (bit0 + i)) & 1u) << 4u);
+      out[i] = d * float(int(v) - 16);
     }
   }
 };
@@ -477,6 +541,37 @@ struct DotQ4K {
       acc[t] = fma(d_sc, sd, acc[t]);
       acc[t] = fma(-d_mn, sx, acc[t]);
     }
+  }
+
+  static inline void dequant8(device const uchar *wrow, uint k_base, uint sub,
+                              thread float (&out)[8], thread bool &bad) {
+    const uint b = k_base >> 8u;
+    const uint sb = (k_base >> 5u) & 7u;
+    const uint off = sub * 8u;
+    device const uchar *blk = wrow + size_t(b) * 144u;
+    const half2 dd = *(device const half2 *)blk;
+    const float d = float(dd.x);
+    const float dmin = float(dd.y);
+    bad |= !isfinite(d) || !isfinite(dmin);
+    device const uint *sc32 = (device const uint *)(blk + 4u);
+    uint sc = 0u;
+    uint mn = 0u;
+    scale_min_k4_vec(sc32[0], sc32[1], sc32[2], sb, sc, mn);
+    const float d_sc = d * float(sc);
+    const float neg_d_mn = -(dmin * float(mn));
+    const uint qs_off = 16u + 32u * (sb >> 1u) + off;
+    const uint shift = 4u * (sb & 1u);
+    const uint2 q2 = uint2(*(device const packed_uint2 *)(blk + qs_off));
+    const uchar4 c0 = as_type<uchar4>((q2.x >> shift) & 0x0F0F0F0Fu);
+    const uchar4 c1 = as_type<uchar4>((q2.y >> shift) & 0x0F0F0F0Fu);
+    out[0] = fma(d_sc, float(c0.x), neg_d_mn);
+    out[1] = fma(d_sc, float(c0.y), neg_d_mn);
+    out[2] = fma(d_sc, float(c0.z), neg_d_mn);
+    out[3] = fma(d_sc, float(c0.w), neg_d_mn);
+    out[4] = fma(d_sc, float(c1.x), neg_d_mn);
+    out[5] = fma(d_sc, float(c1.y), neg_d_mn);
+    out[6] = fma(d_sc, float(c1.z), neg_d_mn);
+    out[7] = fma(d_sc, float(c1.w), neg_d_mn);
   }
 };
 
@@ -629,6 +724,39 @@ struct DotQ5K {
       acc[t] = fma(-d_mn, sx, acc[t]);
     }
   }
+
+  static inline void dequant8(device const uchar *wrow, uint k_base, uint sub,
+                              thread float (&out)[8], thread bool &bad) {
+    const uint b = k_base >> 8u;
+    const uint sb = (k_base >> 5u) & 7u;
+    const uint off = sub * 8u;
+    device const uchar *blk = wrow + size_t(b) * 176u;
+    const half2 dd = *(device const half2 *)blk;
+    const float d = float(dd.x);
+    const float dmin = float(dd.y);
+    bad |= !isfinite(d) || !isfinite(dmin);
+    device const uint *sc32 = (device const uint *)(blk + 4u);
+    uint sc = 0u;
+    uint mn = 0u;
+    scale_min_k4_vec(sc32[0], sc32[1], sc32[2], sb, sc, mn);
+    const float d_sc = d * float(sc);
+    const float neg_d_mn = -(dmin * float(mn));
+    const uint shift = 4u * (sb & 1u);
+    const uint2 qs2 = uint2(*(device const packed_uint2 *)(blk + 48u + 32u * (sb >> 1u) + off));
+    const uint2 qh2 = uint2(*(device const packed_uint2 *)(blk + 16u + off));
+    const uchar4 ls0 = as_type<uchar4>((qs2.x >> shift) & 0x0F0F0F0Fu);
+    const uchar4 ls1 = as_type<uchar4>((qs2.y >> shift) & 0x0F0F0F0Fu);
+    const uchar4 hs0 = as_type<uchar4>(((qh2.x >> sb) & 0x01010101u) << 4u);
+    const uchar4 hs1 = as_type<uchar4>(((qh2.y >> sb) & 0x01010101u) << 4u);
+    out[0] = fma(d_sc, float(ls0.x | hs0.x), neg_d_mn);
+    out[1] = fma(d_sc, float(ls0.y | hs0.y), neg_d_mn);
+    out[2] = fma(d_sc, float(ls0.z | hs0.z), neg_d_mn);
+    out[3] = fma(d_sc, float(ls0.w | hs0.w), neg_d_mn);
+    out[4] = fma(d_sc, float(ls1.x | hs1.x), neg_d_mn);
+    out[5] = fma(d_sc, float(ls1.y | hs1.y), neg_d_mn);
+    out[6] = fma(d_sc, float(ls1.z | hs1.z), neg_d_mn);
+    out[7] = fma(d_sc, float(ls1.w | hs1.w), neg_d_mn);
+  }
 };
 
 struct DotQ6K {
@@ -755,6 +883,42 @@ struct DotQ6K {
       acc[t] = fma(scale, sd, acc[t]);
     }
   }
+
+  static inline void dequant8(device const uchar *wrow, uint k_base, uint sub,
+                              thread float (&out)[8], thread bool &bad) {
+    const uint b = k_base >> 8u;
+    const uint sb = (k_base >> 5u) & 7u;
+    const uint off = sub * 8u;
+    const uint h = sb >> 2u;
+    const uint q = sb & 3u;
+    const uint ql_off = 64u * h + 32u * (q & 1u) + off;
+    const uint qh_off = 128u + 32u * h + off;
+    const uint ql_shift = 4u * (q >> 1u);
+    const uint qh_shift = 2u * q;
+    const uint scale_idx = 8u * h + 2u * q + (off >> 4u);
+    device const uchar *blk = wrow + size_t(b) * 210u;
+    const float d = rd_half(blk + 208u);
+    bad |= !isfinite(d);
+    const float scale = d * float(as_type<char>(blk[192u + scale_idx]));
+    const ushort4 ql4 = ushort4(*(device const packed_ushort4 *)(blk + ql_off));
+    const ushort4 qh4 = ushort4(*(device const packed_ushort4 *)(blk + qh_off));
+    const uint ql_u0 = uint(ql4.x) | (uint(ql4.y) << 16u);
+    const uint ql_u1 = uint(ql4.z) | (uint(ql4.w) << 16u);
+    const uint qh_u0 = uint(qh4.x) | (uint(qh4.y) << 16u);
+    const uint qh_u1 = uint(qh4.z) | (uint(qh4.w) << 16u);
+    const uchar4 lo0 = as_type<uchar4>((ql_u0 >> ql_shift) & 0x0F0F0F0Fu);
+    const uchar4 lo1 = as_type<uchar4>((ql_u1 >> ql_shift) & 0x0F0F0F0Fu);
+    const uchar4 hi0 = as_type<uchar4>(((qh_u0 >> qh_shift) & 0x03030303u) << 4u);
+    const uchar4 hi1 = as_type<uchar4>(((qh_u1 >> qh_shift) & 0x03030303u) << 4u);
+    out[0] = scale * float(int(lo0.x | hi0.x) - 32);
+    out[1] = scale * float(int(lo0.y | hi0.y) - 32);
+    out[2] = scale * float(int(lo0.z | hi0.z) - 32);
+    out[3] = scale * float(int(lo0.w | hi0.w) - 32);
+    out[4] = scale * float(int(lo1.x | hi1.x) - 32);
+    out[5] = scale * float(int(lo1.y | hi1.y) - 32);
+    out[6] = scale * float(int(lo1.z | hi1.z) - 32);
+    out[7] = scale * float(int(lo1.w | hi1.w) - 32);
+  }
 };
 
 template <typename Dot>
@@ -864,6 +1028,114 @@ static void gguf_gemm_body(device const uchar *w, device const float *x, device 
         if (row_y < p.m) {
           y[size_t(row_y) * size_t(p.ld_y) + size_t(row)] = acc[t];
         }
+      }
+    }
+  }
+}
+
+// Hardware simdgroup_float8x8 quantized dense GEMM for prefill (m >= 16).
+// Tile: BM = 32 tokens x BN = 32 rows x BK = 32 cols, 128 threads/TG (4 simdgroups in 2x2 grid).
+// Each SG computes a 16x16 output sub-tile (2x2 simdgroup_float8x8 accumulators) using hardware
+// simdgroup_multiply_accumulate over cooperatively loaded x_tile[32][36] and dequantized
+// w_tile[32][36] (9.2 KiB TG memory).
+template <typename Dot>
+static void gguf_gemm_mma_body(device const uchar *w, device const float *x, device float *y,
+                               device atomic_uint *nonfinite, constant GgufDenseParams &p,
+                               threadgroup float *x_tile, threadgroup float *w_tile,
+                               threadgroup uint *sg_bad, uint tid, uint sg, uint2 gid) {
+  const uint r_base = gid.x * 32u;
+  const uint t_base = gid.y * 32u;
+  if (r_base >= p.rows || t_base >= p.m) return;
+
+  const uint sg_m = sg & 1u;
+  const uint sg_n = sg >> 1u;
+  const uint m0 = sg_m * 16u;
+  const uint n0 = sg_n * 16u;
+
+  simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  const uint row_local = tid >> 2u;   // 0..31
+  const uint sub = tid & 3u;          // 0..3 -> 8 cols
+  const uint t_idx = t_base + row_local;
+  const uint r_idx = r_base + row_local;
+  const bool t_valid = (t_idx < p.m);
+  const bool r_valid = (r_idx < p.rows);
+  device const float *x_row = t_valid ? (x + size_t(t_idx) * size_t(p.ld_x)) : x;
+  device const uchar *w_row = r_valid ? (w + size_t(r_idx) * size_t(p.row_bytes)) : w;
+  bool bad = false;
+
+  for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
+    const uint k_off = k_base + sub * 8u;
+    threadgroup float *xdst = x_tile + row_local * 36u + sub * 8u;
+    if (t_valid) {
+      const float4 x0 = float4(*(device const packed_float4 *)(x_row + k_off));
+      const float4 x1 = float4(*(device const packed_float4 *)(x_row + k_off + 4u));
+      xdst[0] = x0.x;
+      xdst[1] = x0.y;
+      xdst[2] = x0.z;
+      xdst[3] = x0.w;
+      xdst[4] = x1.x;
+      xdst[5] = x1.y;
+      xdst[6] = x1.z;
+      xdst[7] = x1.w;
+    } else {
+      for (uint i = 0u; i < 8u; ++i) xdst[i] = 0.0f;
+    }
+
+    threadgroup float *wdst = w_tile + row_local * 36u + sub * 8u;
+    if (r_valid) {
+      float wv[8];
+      Dot::dequant8(w_row, k_base, sub, wv, bad);
+      for (uint i = 0u; i < 8u; ++i) wdst[i] = wv[i];
+    } else {
+      for (uint i = 0u; i < 8u; ++i) wdst[i] = 0.0f;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kk = 0u; kk < 32u; kk += 8u) {
+      simdgroup_float8x8 A0, A1, B0, B1;
+      simdgroup_load(A0, x_tile + (m0 + 0u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A1, x_tile + (m0 + 8u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(B0, w_tile + (n0 + 0u) * 36u + kk, 36u, ulong2(0, 0), true);
+      simdgroup_load(B1, w_tile + (n0 + 8u) * 36u + kk, 36u, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(C00, A0, B0, C00);
+      simdgroup_multiply_accumulate(C01, A0, B1, C01);
+      simdgroup_multiply_accumulate(C10, A1, B0, C10);
+      simdgroup_multiply_accumulate(C11, A1, B1, C11);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const bool sbad = simd_any(bad);
+  if ((tid & 31u) == 0u) {
+    sg_bad[sg] = sbad ? 1u : 0u;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if ((sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3]) != 0u) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+    }
+    return;
+  }
+
+  simdgroup_store(C00, x_tile + (m0 + 0u) * 32u + (n0 + 0u), 32u);
+  simdgroup_store(C01, x_tile + (m0 + 0u) * 32u + (n0 + 8u), 32u);
+  simdgroup_store(C10, x_tile + (m0 + 8u) * 32u + (n0 + 0u), 32u);
+  simdgroup_store(C11, x_tile + (m0 + 8u) * 32u + (n0 + 8u), 32u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (t_valid) {
+    const uint rn0 = sub * 8u;
+    device float *y_row = y + size_t(t_idx) * size_t(p.ld_y) + size_t(r_base + rn0);
+    threadgroup const float *src = x_tile + row_local * 32u + rn0;
+    for (uint i = 0u; i < 8u; ++i) {
+      if (r_base + rn0 + i < p.rows) {
+        y_row[i] = src[i];
       }
     }
   }
@@ -1009,19 +1281,118 @@ static void gguf_expert_swiglu_body(device const uchar *w_gate, device const uch
   }
 }
 
-// Groups `n_tokens * top_k` routed-expert assignments by expert id on the device (single thread,
-// < 5 us for typical prefill chunks) into CSR ranges `expert_bounds[0..n_expert+1]`, source token
-// indices `ids_src[slot]`, and destination slot indices `ids_dst[slot]`. Out-of-range expert ids
-// set `nonfinite` so the frame fails closed on drain without reading out-of-bounds weights.
+// Groups `n_tokens * top_k` routed-expert assignments by expert id on the device into CSR ranges
+// `expert_bounds[0..n_expert+1]`, source token indices `ids_src[slot]`, and destination slot
+// indices `ids_dst[slot]`. Parallelized across 256 threads in threadgroup memory for
+// `n_expert <= 512`, with a serial fallback for larger expert counts.
 kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
                                device uint *expert_bounds [[buffer(1)]],
                                device uint *ids_src [[buffer(2)]],
                                device uint *ids_dst [[buffer(3)]],
                                device atomic_uint *nonfinite [[buffer(4)]],
                                constant GgufMoeGroupParams &p [[buffer(5)]],
-                               uint tid [[thread_position_in_grid]]) {
-  if (tid != 0u) return;
+                               uint tid [[thread_index_in_threadgroup]]) {
   const uint n_slots = p.n_tokens * p.top_k;
+  if (p.n_expert <= 512u) {
+    threadgroup atomic_uint tg_counts[512];
+    threadgroup uint tg_sg_sums[16];
+    threadgroup atomic_uint tg_bad;
+
+    if (tid == 0u) {
+      atomic_store_explicit(&tg_bad, 0u, memory_order_relaxed);
+    }
+    for (uint e = tid; e < p.n_expert; e += 256u) {
+      atomic_store_explicit(&tg_counts[e], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = tid; s < n_slots; s += 256u) {
+      const int id = ids[s];
+      if (id < 0 || uint(id) >= p.n_expert) {
+        atomic_store_explicit(&tg_bad, 1u, memory_order_relaxed);
+      } else {
+        atomic_fetch_add_explicit(&tg_counts[uint(id)], 1u, memory_order_relaxed);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (atomic_load_explicit(&tg_bad, memory_order_relaxed) != 0u) {
+      if (tid == 0u) {
+        atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+      }
+      for (uint e = tid; e <= p.n_expert; e += 256u) {
+        expert_bounds[e] = 0u;
+      }
+      return;
+    }
+
+    // Parallel exclusive prefix sum over experts 0..min(256, n_expert).
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5u;
+    const uint c0 =
+        (tid < p.n_expert) ? atomic_load_explicit(&tg_counts[tid], memory_order_relaxed) : 0u;
+    const uint pre0 = simd_prefix_exclusive_sum(c0);
+    if (lane == 31u) {
+      tg_sg_sums[sg] = pre0 + c0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      uint run = 0u;
+      for (uint g = 0u; g < 8u; ++g) {
+        const uint v = tg_sg_sums[g];
+        tg_sg_sums[g] = run;
+        run += v;
+      }
+      tg_sg_sums[8u] = run;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < p.n_expert) {
+      const uint off = pre0 + tg_sg_sums[sg];
+      expert_bounds[tid] = off;
+      atomic_store_explicit(&tg_counts[tid], off, memory_order_relaxed);
+    }
+
+    // Second pass for experts 256..n_expert when n_expert > 256.
+    if (p.n_expert > 256u) {
+      const uint e1 = 256u + tid;
+      const uint c1 =
+          (e1 < p.n_expert) ? atomic_load_explicit(&tg_counts[e1], memory_order_relaxed) : 0u;
+      const uint pre1 = simd_prefix_exclusive_sum(c1);
+      if (lane == 31u) {
+        tg_sg_sums[sg] = pre1 + c1;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid == 0u) {
+        uint run = tg_sg_sums[8u];
+        for (uint g = 0u; g < 8u; ++g) {
+          const uint v = tg_sg_sums[g];
+          tg_sg_sums[g] = run;
+          run += v;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (e1 < p.n_expert) {
+        const uint off = pre1 + tg_sg_sums[sg];
+        expert_bounds[e1] = off;
+        atomic_store_explicit(&tg_counts[e1], off, memory_order_relaxed);
+      }
+    }
+
+    if (tid == 0u) {
+      expert_bounds[p.n_expert] = n_slots;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = tid; s < n_slots; s += 256u) {
+      const uint e = uint(ids[s]);
+      const uint pos = atomic_fetch_add_explicit(&tg_counts[e], 1u, memory_order_relaxed);
+      ids_src[pos] = s / p.top_k;
+      ids_dst[pos] = s;
+    }
+    return;
+  }
+
+  if (tid != 0u) return;
   for (uint e = 0u; e <= p.n_expert; ++e) {
     expert_bounds[e] = 0u;
   }
@@ -1041,11 +1412,9 @@ kernel void gguf_moe_group_ids(device const int *ids [[buffer(0)]],
     }
     return;
   }
-  // Prefix sum in-place: expert_bounds[e] becomes start offset of expert e.
   for (uint e = 1u; e <= p.n_expert; ++e) {
     expert_bounds[e] += expert_bounds[e - 1u];
   }
-  // Scatter into ids_src / ids_dst using expert_bounds[e] as running cursor, then restore bounds.
   for (uint s = 0u; s < n_slots; ++s) {
     const uint e = uint(ids[s]);
     const uint pos = expert_bounds[e];
@@ -1131,6 +1500,183 @@ static void gguf_expert_grouped_body(device const uchar *w_stack,
   }
 }
 
+// Hybrid grouped routed-expert GEMM (BN = 32 rows, BM = 16 tokens, BK = 32 cols, 128 threads/TG):
+// - When a bucket has count <= 4 tokens (common in 256-expert Qwen3.6), keeps 8 dequantized
+//   weights/thread in registers (4 threads/row) and loops only `0..count` with zero wasted compute.
+// - When count >= 5 tokens (common in 64-expert Mellum and hot Qwen3.6 experts), runs hardware
+//   `simdgroup_float8x8` MMA over cooperatively cached `x_tile[16][36]` and `w_tile[32][36]`.
+template <typename Dot>
+static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
+                                         device const uint *expert_bounds,
+                                         device const uint *ids_src, device const uint *ids_dst,
+                                         device const float *x, device float *y,
+                                         device atomic_uint *nonfinite,
+                                         constant GgufGroupedExpertParams &p,
+                                         threadgroup float *x_tile, threadgroup float *w_tile,
+                                         threadgroup uint *sg_bad, uint tid, uint sg, uint2 gid) {
+  const uint e = gid.y;
+  if (e >= p.n_expert) return;
+  const uint start = expert_bounds[e];
+  const uint end = expert_bounds[e + 1u];
+  if (start >= end) return;
+
+  const uint r_base = gid.x * 32u;
+  if (r_base >= p.rows) return;
+
+  const uint rn = tid >> 2u;  // 0..31 row within tile
+  const uint sub = tid & 3u;  // 0..3 quarter of 32-col K-tile
+  const uint r_idx = r_base + rn;
+  const bool r_valid = (r_idx < p.rows);
+  const size_t expert_row = size_t(e) * size_t(p.rows) + size_t(r_idx);
+  device const uchar *w_row = r_valid ? (w_stack + expert_row * size_t(p.row_bytes)) : w_stack;
+
+  for (uint base = start; base < end; base += 16u) {
+    const uint count = min(16u, end - base);
+    uint src_idx[16];
+    uint dst_idx[16];
+    for (uint t = 0u; t < count; ++t) {
+      const uint slot = ids_dst[base + t];
+      src_idx[t] = (p.x_per_slot != 0u) ? slot : ids_src[base + t];
+      dst_idx[t] = slot;
+    }
+
+    if (count <= 4u) {
+      // Fast register-resident path for 1..4 tokens (zero weight TG traffic, zero wasted slots).
+      float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      bool bad = false;
+      for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
+        // 128 threads = 4 rows x 32 cols -> load all `count <= 4` x rows in 1 coalesced pass.
+        const uint xt = tid >> 5u;
+        const uint xk = tid & 31u;
+        if (xt < count) {
+          x_tile[xt * 36u + xk] = x[size_t(src_idx[xt]) * size_t(p.cols) + size_t(k_base + xk)];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (r_valid) {
+          float wv[8];
+          Dot::dequant8(w_row, k_base, sub, wv, bad);
+          const uint x_off = sub * 8u;
+          for (uint t = 0u; t < count; ++t) {
+            threadgroup const float *xp = x_tile + t * 36u + x_off;
+            float s = acc[t];
+            s = fma(wv[0], xp[0], s);
+            s = fma(wv[1], xp[1], s);
+            s = fma(wv[2], xp[2], s);
+            s = fma(wv[3], xp[3], s);
+            s = fma(wv[4], xp[4], s);
+            s = fma(wv[5], xp[5], s);
+            s = fma(wv[6], xp[6], s);
+            s = fma(wv[7], xp[7], s);
+            acc[t] = s;
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+
+      if (r_valid) {
+        uint rb = bad ? 1u : 0u;
+        rb |= simd_shuffle_xor(rb, ushort(2));
+        rb |= simd_shuffle_xor(rb, ushort(1));
+        for (uint t = 0u; t < count; ++t) {
+          float s = acc[t];
+          s += simd_shuffle_xor(s, ushort(2));
+          s += simd_shuffle_xor(s, ushort(1));
+          acc[t] = s;
+        }
+        if (sub == 0u) {
+          if (rb != 0u) {
+            atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+          } else {
+            for (uint t = 0u; t < count; ++t) {
+              y[size_t(dst_idx[t]) * size_t(p.y_slot_stride) + size_t(p.y_col_off) +
+                size_t(r_idx)] = acc[t];
+            }
+          }
+        }
+      }
+    } else {
+      // Hardware simdgroup_float8x8 MMA path for 5..16 tokens: 4 SGs each own 8 rows x 16 tokens.
+      const uint n0 = sg * 8u;
+      simdgroup_float8x8 C0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 C1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      bool bad = false;
+
+      for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
+        // Load x_tile[0..16][0..32]: 128 threads = 16 rows x 8 cols/step -> 4 floats/thread.
+        const uint xm = tid >> 3u;           // 0..15
+        const uint xk = (tid & 7u) * 4u;     // 0, 4, ..., 28
+        threadgroup float *xdst = x_tile + xm * 36u + xk;
+        if (xm < count) {
+          const float4 xv = float4(*(device const packed_float4 *)(
+              x + size_t(src_idx[xm]) * size_t(p.cols) + size_t(k_base + xk)));
+          xdst[0] = xv.x;
+          xdst[1] = xv.y;
+          xdst[2] = xv.z;
+          xdst[3] = xv.w;
+        } else {
+          xdst[0] = 0.0f;
+          xdst[1] = 0.0f;
+          xdst[2] = 0.0f;
+          xdst[3] = 0.0f;
+        }
+
+        threadgroup float *wdst = w_tile + rn * 36u + sub * 8u;
+        if (r_valid) {
+          float wv[8];
+          Dot::dequant8(w_row, k_base, sub, wv, bad);
+          for (uint i = 0u; i < 8u; ++i) wdst[i] = wv[i];
+        } else {
+          for (uint i = 0u; i < 8u; ++i) wdst[i] = 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+          simdgroup_float8x8 A0, A1, B;
+          simdgroup_load(A0, x_tile + 0u * 36u + kk, 36u, ulong2(0, 0), false);
+          simdgroup_load(A1, x_tile + 8u * 36u + kk, 36u, ulong2(0, 0), false);
+          simdgroup_load(B, w_tile + n0 * 36u + kk, 36u, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(C0, A0, B, C0);
+          simdgroup_multiply_accumulate(C1, A1, B, C1);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+
+      const bool sbad = simd_any(bad);
+      if ((tid & 31u) == 0u) {
+        sg_bad[sg] = sbad ? 1u : 0u;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if ((sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3]) != 0u) {
+        if (tid == 0u) {
+          atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+        }
+        return;
+      }
+
+      simdgroup_store(C0, w_tile + 0u * 32u + n0, 32u);
+      simdgroup_store(C1, w_tile + 8u * 32u + n0, 32u);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const uint ym = tid >> 3u;        // 0..15
+      const uint yr0 = (tid & 7u) * 4u; // 0..28
+      if (ym < count) {
+        device float *ydst = y + size_t(dst_idx[ym]) * size_t(p.y_slot_stride) +
+                             size_t(p.y_col_off) + size_t(r_base + yr0);
+        threadgroup const float *src = w_tile + ym * 32u + yr0;
+        for (uint i = 0u; i < 4u; ++i) {
+          if (r_base + yr0 + i < p.rows) {
+            ydst[i] = src[i];
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
 #define DEFINE_GGUF_KERNELS(NAME, DOT)                                                             \
   kernel void gguf_matvec_##NAME(                                                                  \
       device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],                    \
@@ -1187,6 +1733,16 @@ static void gguf_expert_grouped_body(device const uchar *w_stack,
     threadgroup float x_tile[16u * kTileCols];                                                     \
     gguf_gemm_body<DOT, 16u>(w, x, y, nonfinite, p, x_tile, lane, group, tid, gid);                \
   }                                                                                                \
+  kernel void gguf_gemm_mma_##NAME(                                                                \
+      device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],                    \
+      device float *y [[buffer(2)]], device atomic_uint *nonfinite [[buffer(3)]],                  \
+      constant GgufDenseParams &p [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],         \
+      uint sg [[simdgroup_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) {    \
+    threadgroup float x_tile[32u * 36u];                                                           \
+    threadgroup float w_tile[32u * 36u];                                                           \
+    threadgroup uint sg_bad[4];                                                                    \
+    gguf_gemm_mma_body<DOT>(w, x, y, nonfinite, p, x_tile, w_tile, sg_bad, tid, sg, gid);          \
+  }                                                                                                \
   kernel void gguf_matvec_expert_##NAME(                                                           \
       device const uchar *w_stack [[buffer(0)]], device const int *ids [[buffer(1)]],              \
       device const float *x [[buffer(2)]], device float *y [[buffer(3)]],                          \
@@ -1238,6 +1794,19 @@ static void gguf_expert_grouped_body(device const uchar *w_stack,
     threadgroup float x_tile[8u * kTileCols];                                                      \
     gguf_expert_grouped_body<DOT>(w_stack, expert_bounds, ids_src, ids_dst, x, y, nonfinite, p,    \
                                   x_tile, lane, group, tid, gid);                                  \
+  }                                                                                                \
+  kernel void gguf_gemm_expert_grouped_mma_##NAME(                                                 \
+      device const uchar *w_stack [[buffer(0)]], device const uint *expert_bounds [[buffer(1)]],   \
+      device const uint *ids_src [[buffer(2)]], device const uint *ids_dst [[buffer(3)]],          \
+      device const float *x [[buffer(4)]], device float *y [[buffer(5)]],                          \
+      device atomic_uint *nonfinite [[buffer(6)]],                                                 \
+      constant GgufGroupedExpertParams &p [[buffer(7)]], uint tid [[thread_index_in_threadgroup]], \
+      uint sg [[simdgroup_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) {    \
+    threadgroup float x_tile[16u * 36u];                                                           \
+    threadgroup float w_tile[32u * 36u];                                                           \
+    threadgroup uint sg_bad[4];                                                                    \
+    gguf_expert_grouped_mma_body<DOT>(w_stack, expert_bounds, ids_src, ids_dst, x, y, nonfinite,   \
+                                      p, x_tile, w_tile, sg_bad, tid, sg, gid);                    \
   }
 
 DEFINE_GGUF_KERNELS(q8_0, DotQ80)

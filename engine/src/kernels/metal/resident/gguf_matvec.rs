@@ -25,7 +25,18 @@ mod tests;
 const SOURCE: &str = include_str!("../native/gguf_matvec.metal");
 const ROWS_PER_THREADGROUP: usize = 8;
 const THREADGROUP: usize = 256;
+const MMA_ROWS_PER_THREADGROUP: usize = 32;
+const MMA_TILE_M: usize = 32;
+const MMA_THREADGROUP: usize = 128;
+const GROUPED_MMA_ROWS_PER_THREADGROUP: usize = 32;
+const GROUPED_MMA_THREADGROUP: usize = 128;
+const MOE_GROUP_THREADGROUP: usize = 256;
 const VALUE_BYTES: usize = 4;
+
+fn prefill_mma_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_PREFILL_MMA").ok().as_deref() != Some("0"))
+}
 
 /// Decode matvec kernel variant, controlled via `FIFI_METAL_MATVEC_MODE` for A/B isolation:
 /// - `scalar`: baseline scalar byte loads, 1 row/simdgroup (`256` threads/TG)
@@ -156,9 +167,30 @@ impl MetalQuantType {
         }
     }
 
-    const fn dense_kernel(self, m: usize, mode: MatvecDecodeMode) -> (&'static str, usize, usize) {
+    const fn dense_mma_kernel(self) -> &'static str {
+        match self {
+            Self::Q80 => "gguf_gemm_mma_q8_0",
+            Self::Q40 => "gguf_gemm_mma_q4_0",
+            Self::Q50 => "gguf_gemm_mma_q5_0",
+            Self::Q4K => "gguf_gemm_mma_q4_k",
+            Self::Q5K => "gguf_gemm_mma_q5_k",
+            Self::Q6K => "gguf_gemm_mma_q6_k",
+        }
+    }
+
+    const fn dense_kernel(
+        self,
+        m: usize,
+        mode: MatvecDecodeMode,
+        use_mma: bool,
+    ) -> (&'static str, usize, usize, usize) {
         match m {
-            0..=1 => (self.dense_decode_kernel(mode), 1, mode.threadgroup_size()),
+            0..=1 => (
+                self.dense_decode_kernel(mode),
+                ROWS_PER_THREADGROUP,
+                1,
+                mode.threadgroup_size(),
+            ),
             2..=4 => (
                 match self {
                     Self::Q80 => "gguf_gemm4_q8_0",
@@ -168,6 +200,7 @@ impl MetalQuantType {
                     Self::Q5K => "gguf_gemm4_q5_k",
                     Self::Q6K => "gguf_gemm4_q6_k",
                 },
+                ROWS_PER_THREADGROUP,
                 4,
                 THREADGROUP,
             ),
@@ -180,8 +213,15 @@ impl MetalQuantType {
                     Self::Q5K => "gguf_gemm8_q5_k",
                     Self::Q6K => "gguf_gemm8_q6_k",
                 },
+                ROWS_PER_THREADGROUP,
                 8,
                 THREADGROUP,
+            ),
+            16.. if use_mma => (
+                self.dense_mma_kernel(),
+                MMA_ROWS_PER_THREADGROUP,
+                MMA_TILE_M,
+                MMA_THREADGROUP,
             ),
             _ => (
                 match self {
@@ -192,6 +232,7 @@ impl MetalQuantType {
                     Self::Q5K => "gguf_gemm16_q5_k",
                     Self::Q6K => "gguf_gemm16_q6_k",
                 },
+                ROWS_PER_THREADGROUP,
                 16,
                 THREADGROUP,
             ),
@@ -247,6 +288,17 @@ impl MetalQuantType {
             Self::Q4K => "gguf_gemm_expert_grouped_q4_k",
             Self::Q5K => "gguf_gemm_expert_grouped_q5_k",
             Self::Q6K => "gguf_gemm_expert_grouped_q6_k",
+        }
+    }
+
+    const fn grouped_expert_mma_kernel(self) -> &'static str {
+        match self {
+            Self::Q80 => "gguf_gemm_expert_grouped_mma_q8_0",
+            Self::Q40 => "gguf_gemm_expert_grouped_mma_q4_0",
+            Self::Q50 => "gguf_gemm_expert_grouped_mma_q5_0",
+            Self::Q4K => "gguf_gemm_expert_grouped_mma_q4_k",
+            Self::Q5K => "gguf_gemm_expert_grouped_mma_q5_k",
+            Self::Q6K => "gguf_gemm_expert_grouped_mma_q6_k",
         }
     }
 }
@@ -398,6 +450,7 @@ struct DensePlan {
     x: Binding,
     y: Binding,
     kernel: &'static str,
+    rows_per_tg: usize,
     tile_m: usize,
     tg_size: usize,
     params: GgufDenseParams,
@@ -444,11 +497,20 @@ impl Frame {
         call: GgufMatvecCall<'_>,
         mode: MatvecDecodeMode,
     ) -> Result<(), EngError> {
+        self.gguf_matvec_mode_with_mma(call, mode, prefill_mma_enabled())
+    }
+
+    pub(crate) fn gguf_matvec_mode_with_mma(
+        &mut self,
+        call: GgufMatvecCall<'_>,
+        mode: MatvecDecodeMode,
+        use_mma: bool,
+    ) -> Result<(), EngError> {
         let shared = self.shared();
-        let plan = plan_dense(shared, &call, mode)?;
+        let plan = plan_dense(shared, &call, mode, use_mma)?;
         let kernel = shared.kernel(plan.kernel, SOURCE)?;
         let grid: Grid = [
-            plan.rows.div_ceil(ROWS_PER_THREADGROUP) * plan.tg_size,
+            plan.rows.div_ceil(plan.rows_per_tg) * plan.tg_size,
             plan.m.div_ceil(plan.tile_m),
             1,
         ];
@@ -657,14 +719,22 @@ impl Frame {
                 call.ids_dst.binding(),
             ],
             &params,
-            [1, 1, 1],
-            [1, 1, 1],
+            [MOE_GROUP_THREADGROUP, 1, 1],
+            [MOE_GROUP_THREADGROUP, 1, 1],
         )
     }
 
     pub(crate) fn gguf_matvec_expert_grouped(
         &mut self,
         call: GgufGroupedExpertCall<'_>,
+    ) -> Result<(), EngError> {
+        self.gguf_matvec_expert_grouped_with_mma(call, prefill_mma_enabled())
+    }
+
+    pub(crate) fn gguf_matvec_expert_grouped_with_mma(
+        &mut self,
+        call: GgufGroupedExpertCall<'_>,
+        use_mma: bool,
     ) -> Result<(), EngError> {
         let shared = self.shared();
         if call.rows == 0
@@ -760,12 +830,21 @@ impl Frame {
         {
             params[slot * 4..slot * 4 + 4].copy_from_slice(&val.to_le_bytes());
         }
-        let kernel = shared.kernel(call.quant.grouped_expert_kernel(), SOURCE)?;
-        let grid: Grid = [
-            call.rows.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP,
-            call.n_expert,
-            1,
-        ];
+        let (kernel_name, rows_per_tg, tg_size) = if use_mma {
+            (
+                call.quant.grouped_expert_mma_kernel(),
+                GROUPED_MMA_ROWS_PER_THREADGROUP,
+                GROUPED_MMA_THREADGROUP,
+            )
+        } else {
+            (
+                call.quant.grouped_expert_kernel(),
+                ROWS_PER_THREADGROUP,
+                THREADGROUP,
+            )
+        };
+        let kernel = shared.kernel(kernel_name, SOURCE)?;
+        let grid: Grid = [call.rows.div_ceil(rows_per_tg) * tg_size, call.n_expert, 1];
         self.encode_flagged(
             &kernel,
             &[
@@ -778,7 +857,7 @@ impl Frame {
             ],
             &params,
             grid,
-            [THREADGROUP, 1, 1],
+            [tg_size, 1, 1],
         )
     }
 }
@@ -787,6 +866,7 @@ fn plan_dense(
     shared: &Shared,
     call: &GgufMatvecCall<'_>,
     mode: MatvecDecodeMode,
+    use_mma: bool,
 ) -> Result<DensePlan, EngError> {
     let DenseGemvShape {
         m,
@@ -839,12 +919,13 @@ fn plan_dense(
             "the Metal GGUF matvec result range overlaps weight or activation".to_owned(),
         ));
     }
-    let (kernel, tile_m, tg_size) = call.quant.dense_kernel(m, mode);
+    let (kernel, rows_per_tg, tile_m, tg_size) = call.quant.dense_kernel(m, mode, use_mma);
     Ok(DensePlan {
         w: call.w.binding(),
         x: call.x.binding(),
         y: call.y.binding(),
         kernel,
+        rows_per_tg,
         tile_m,
         tg_size,
         params: GgufDenseParams {
