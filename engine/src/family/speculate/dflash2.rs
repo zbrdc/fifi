@@ -22,7 +22,7 @@ use crate::{
 
 mod block;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const MAX_HEADER_BYTES: u64 = 32 << 20;
 const MAX_TENSOR_BYTES: u64 = 1 << 30;

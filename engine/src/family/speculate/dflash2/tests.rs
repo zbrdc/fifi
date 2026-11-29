@@ -120,7 +120,7 @@ impl GgufBuilder {
     }
 }
 
-fn synthetic_dflash2_gguf(target_key: &str) -> Vec<u8> {
+pub(in crate::family::speculate) fn synthetic_dflash2_gguf(target_key: &str) -> Vec<u8> {
     let mut b = GgufBuilder::new();
     let (hid, ffn, hq, hkv, hd, rank, vocab, ck, cg) = (16usize, 32, 4, 2, 4, 8, 32, 2, 4);
     let q = hq * hd;

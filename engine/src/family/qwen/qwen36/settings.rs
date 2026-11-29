@@ -15,7 +15,7 @@ use crate::family::kv_format::KvRowShape;
 use crate::family::prefill::mlx::MIN_PREFILL_CHUNK_ROWS;
 use crate::family::session::StoreLimits;
 use crate::family::spec::{AttentionKind, FamilySpec, QWEN3_6_35B_A3B};
-use crate::family::speculate::config::{DraftMode, SpecConfig, SpecOptions};
+use crate::family::speculate::config::{DraftMode, SpecConfig, SpecOptions, draft_mode_name};
 #[cfg(any(
     test,
     all(feature = "native-cuda", target_os = "linux"),
@@ -301,6 +301,7 @@ impl Q36Options {
             hybrid_draft_tokens: self.hybrid_draft_tokens,
             ngram_match_min: self.ngram_match_min,
             mtp_model_dir: self.mtp_model_dir.clone(),
+            draft_model_path: None,
         }
     }
 }
@@ -432,9 +433,10 @@ pub(crate) fn speculator_of(
             ),
             config.max_rows - 1,
         ))),
-        DraftMode::Mtp => Err(EngError::BadRequest(
-            "draft_mode mtp has no draft step yet".to_owned(),
-        )),
+        DraftMode::Mtp | DraftMode::Dflash => Err(EngError::BadRequest(format!(
+            "draft_mode {} has no draft step yet",
+            draft_mode_name(config.mode)
+        ))),
     }
 }
 
@@ -447,10 +449,9 @@ fn speculation_of(options: &Q36Options, backend: Backend) -> Result<SpecConfig, 
             "draft_mode other than disabled needs the MLX arm".into()
         ));
     }
-    // The MTP head has no draft step yet: accepting the mode would promise a speed the engine
-    // does not have. The change that adds the step replaces this refusal.
-    if config.mode == DraftMode::Mtp {
-        return Err(bad("draft_mode mtp has no draft step yet".into()));
+    if matches!(config.mode, DraftMode::Mtp | DraftMode::Dflash) {
+        let name = draft_mode_name(config.mode);
+        return Err(bad(format!("draft_mode {name} has no draft step yet")));
     }
     check_window_rows(&config)?;
     Ok(config)
@@ -2376,7 +2377,7 @@ mod tests {
             |options: Q36Options| settings_for(Some(&options), &Q36Env::default(), Backend::Mlx);
         let text = message(mlx(window_options(|o| o.draft_mode = Some("model".into()))));
         assert!(
-            text.contains("draft_mode must be disabled, ngram or mtp"),
+            text.contains("draft_mode must be disabled, ngram, mtp or dflash"),
             "{text}"
         );
         let text = message(mlx(window_options(|o| o.num_draft_tokens = Some(0))));

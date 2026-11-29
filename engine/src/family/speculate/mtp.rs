@@ -41,6 +41,20 @@ pub(crate) trait MtpHead {
     fn commit(&mut self, window: &Window, kept_rows: usize) -> Result<()>;
 }
 
+impl<H: MtpHead + ?Sized> MtpHead for Box<H> {
+    fn begin(&mut self) -> Result<()> {
+        (**self).begin()
+    }
+
+    fn step(&mut self, previous: u32) -> Result<HeadStep> {
+        (**self).step(previous)
+    }
+
+    fn commit(&mut self, window: &Window, kept_rows: usize) -> Result<()> {
+        (**self).commit(window, kept_rows)
+    }
+}
+
 /// The settings the chain reads.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ChainSettings {

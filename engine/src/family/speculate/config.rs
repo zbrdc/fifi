@@ -31,6 +31,8 @@ pub(crate) enum DraftMode {
     Ngram,
     /// The model's own MTP head, fed with the hidden state of the last verified row.
     Mtp,
+    /// A DFlash GGUF sidecar drafter (auto-detects DSpark v1 vs DFlash2 from header metadata).
+    Dflash,
 }
 
 /// The config text of `draft_mode`.
@@ -39,10 +41,11 @@ pub(crate) fn draft_mode_name(mode: DraftMode) -> &'static str {
         DraftMode::Disabled => "disabled",
         DraftMode::Ngram => "ngram",
         DraftMode::Mtp => "mtp",
+        DraftMode::Dflash => "dflash",
     }
 }
 
-/// The members of the `qwen36` object that speculation reads, as the config parser holds them.
+/// The members of an engine's speculation block, as the config parser holds them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SpecOptions {
     pub(crate) draft_mode: Option<String>,
@@ -53,6 +56,7 @@ pub(crate) struct SpecOptions {
     pub(crate) hybrid_draft_tokens: Option<u32>,
     pub(crate) ngram_match_min: Option<u32>,
     pub(crate) mtp_model_dir: Option<PathBuf>,
+    pub(crate) draft_model_path: Option<PathBuf>,
 }
 
 impl SpecOptions {
@@ -79,6 +83,7 @@ pub(crate) struct SpecConfig {
     /// The shortest tail that an n-gram draft needs to find earlier in the context.
     pub(crate) ngram_match_min: usize,
     pub(crate) mtp_model_dir: Option<PathBuf>,
+    pub(crate) draft_model_path: Option<PathBuf>,
 }
 
 impl Default for SpecConfig {
@@ -93,6 +98,7 @@ impl Default for SpecConfig {
             hybrid_tokens: 0,
             ngram_match_min: DEFAULT_NGRAM_MATCH_MIN as usize,
             mtp_model_dir: None,
+            draft_model_path: None,
         }
     }
 }
@@ -123,8 +129,9 @@ pub(crate) fn draft_mode_of(text: Option<&str>) -> Result<DraftMode, EngError> {
         None | Some("disabled") => Ok(DraftMode::Disabled),
         Some("ngram") => Ok(DraftMode::Ngram),
         Some("mtp") => Ok(DraftMode::Mtp),
+        Some("dflash") => Ok(DraftMode::Dflash),
         Some(other) => Err(bad(format!(
-            "draft_mode must be disabled, ngram or mtp, got {other:?}"
+            "draft_mode must be disabled, ngram, mtp or dflash, got {other:?}"
         ))),
     }
 }
@@ -182,11 +189,21 @@ impl SpecConfig {
             hybrid_tokens,
             ngram_match_min,
             mtp_model_dir: options.mtp_model_dir.clone(),
+            draft_model_path: options.draft_model_path.clone(),
         };
         match (mode, &config.mtp_model_dir) {
-            (DraftMode::Mtp, None) => Err(bad("draft_mode mtp needs mtp_model_dir".into())),
-            (DraftMode::Disabled | DraftMode::Ngram, Some(_)) => {
-                Err(bad("mtp_model_dir needs draft_mode mtp".into()))
+            (DraftMode::Mtp, None) => return Err(bad("draft_mode mtp needs mtp_model_dir".into())),
+            (DraftMode::Disabled | DraftMode::Ngram | DraftMode::Dflash, Some(_)) => {
+                return Err(bad("mtp_model_dir needs draft_mode mtp".into()));
+            }
+            _ => {}
+        }
+        match (mode, &config.draft_model_path) {
+            (DraftMode::Dflash, None) => {
+                Err(bad("draft_mode dflash needs draft_model_path".into()))
+            }
+            (DraftMode::Disabled | DraftMode::Ngram | DraftMode::Mtp, Some(_)) => {
+                Err(bad("draft_model_path needs draft_mode dflash".into()))
             }
             _ => Ok(config),
         }
@@ -231,6 +248,7 @@ mod tests {
             ("disabled", DraftMode::Disabled),
             ("ngram", DraftMode::Ngram),
             ("mtp", DraftMode::Mtp),
+            ("dflash", DraftMode::Dflash),
         ] {
             assert_eq!(draft_mode_of(Some(text)).expect(text), mode);
             assert_eq!(draft_mode_name(mode), text);
@@ -238,10 +256,23 @@ mod tests {
         for text in ["", "NGRAM", " mtp", "model", "off"] {
             let message = format!("{:?}", draft_mode_of(Some(text)).expect_err(text));
             assert!(
-                message.contains("draft_mode must be disabled, ngram or mtp"),
+                message.contains("draft_mode must be disabled, ngram, mtp or dflash"),
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn dflash_needs_its_model_path_and_other_modes_refuse_one() {
+        let mut o = options();
+        o.draft_mode = Some("dflash".into());
+        assert!(SpecConfig::new(&o).is_err());
+        o.draft_model_path = Some(PathBuf::from("/dflash.gguf"));
+        assert!(SpecConfig::new(&o).expect("dflash").enabled());
+        o.draft_mode = Some("ngram".into());
+        assert!(SpecConfig::new(&o).is_err());
+        o.draft_mode = None;
+        assert!(SpecConfig::new(&o).is_err());
     }
 
     #[test]
