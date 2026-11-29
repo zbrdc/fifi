@@ -109,7 +109,34 @@ pub(crate) struct DormantBlockTracker {
     utilities: Vec<f32>,
 }
 
+/// Snapshot of [`DormantBlockTracker`] mutable state for transactional rollback.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+pub(crate) struct TrackerSnapshot {
+    committed_tokens: usize,
+    residencies: Vec<BlockResidency>,
+    utilities: Vec<f32>,
+}
+
 impl DormantBlockTracker {
+    /// Captures a rollback snapshot of residencies, utilities, and committed token count.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn snapshot(&self) -> TrackerSnapshot {
+        TrackerSnapshot {
+            committed_tokens: self.committed_tokens,
+            residencies: self.residencies.clone(),
+            utilities: self.utilities.clone(),
+        }
+    }
+
+    /// Restores a previously captured [`TrackerSnapshot`].
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn restore_snapshot(&mut self, snap: TrackerSnapshot) {
+        self.committed_tokens = snap.committed_tokens;
+        self.residencies = snap.residencies;
+        self.utilities = snap.utilities;
+    }
+
     /// Creates a new tracker after validating `config`.
     pub(crate) fn new(config: DormantBlockConfig) -> Result<Self, EngError> {
         config.validate()?;
@@ -198,6 +225,28 @@ impl DormantBlockTracker {
         top_blocks: &[usize],
         chunk_id_of: impl Fn(usize) -> [u8; 32],
     ) -> Result<RecallPlan, EngError> {
+        self.observe_and_plan_bounded(
+            committed_tokens,
+            block_masses,
+            top_blocks,
+            chunk_id_of,
+            true,
+            |_, cands| cands.len(),
+        )
+    }
+
+    /// Like [`Self::observe_and_plan`], with explicit `update_ema` control (preventing synthetic
+    /// priors from diluting real attention EMA utilities) and a pre-mutation `admissible_limit`
+    /// callback bounding demotions to what the cold storage tiers can safely hold.
+    pub(crate) fn observe_and_plan_bounded(
+        &mut self,
+        committed_tokens: usize,
+        block_masses: &[f32],
+        top_blocks: &[usize],
+        chunk_id_of: impl Fn(usize) -> [u8; 32],
+        update_ema: bool,
+        admissible_limit: impl FnOnce(&[(usize, [u8; 32])], &[(usize, [u8; 32])]) -> usize,
+    ) -> Result<RecallPlan, EngError> {
         if committed_tokens < self.committed_tokens {
             return Err(EngError::BadRequest(format!(
                 "dormant_recall: committed_tokens ({committed_tokens}) regressed below {}",
@@ -248,7 +297,9 @@ impl DormantBlockTracker {
         let mut total_mass = 0.0_f64;
         let mut dormant_mass = 0.0_f64;
         for (b, &mass) in block_masses.iter().enumerate() {
-            self.utilities[b] = decay * self.utilities[b] + one_minus_decay * mass;
+            if update_ema {
+                self.utilities[b] = decay * self.utilities[b] + one_minus_decay * mass;
+            }
             let mass_f64 = f64::from(mass);
             total_mass += mass_f64;
             if matches!(self.residencies[b], BlockResidency::CappedStub { .. }) {
@@ -286,11 +337,21 @@ impl DormantBlockTracker {
             eligible.sort_by(|&a, &b| {
                 self.utilities[a]
                     .total_cmp(&self.utilities[b])
+                    .then_with(|| {
+                        if self.utilities[a] == 0.0 && self.utilities[b] == 0.0 {
+                            block_masses[a].total_cmp(&block_masses[b])
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
                     .then_with(|| a.cmp(&b))
             });
             eligible.truncate(target_demote);
-            for b in eligible {
-                let chunk_id = chunk_id_of(b);
+            let candidate_pairs: Vec<(usize, [u8; 32])> =
+                eligible.iter().map(|&b| (b, chunk_id_of(b))).collect();
+            let allowed =
+                admissible_limit(&promotions, &candidate_pairs).min(candidate_pairs.len());
+            for (b, chunk_id) in candidate_pairs.into_iter().take(allowed) {
                 self.residencies[b] = BlockResidency::CappedStub { chunk_id };
                 demotions.push((b, chunk_id));
                 hot_count -= 1;
@@ -574,6 +635,40 @@ mod tests {
             assert_eq!(plan.hot_blocks, 5);
             assert_eq!(plan.capped_blocks, 0);
         }
+    }
+
+    #[test]
+    fn bounded_plan_without_ema_preserves_utilities_and_caps_demotions() {
+        let mut tracker = DormantBlockTracker::new(test_config()).unwrap();
+        // Real observation sets non-zero utility on block 2.
+        let real_masses = [0.1, 0.0, 0.8, 0.0, 0.1, 0.0];
+        let _ = tracker
+            .observe_and_plan(6 * 128, &real_masses, &[2], chunk_id)
+            .unwrap();
+        let u2_before = tracker.utility(2).unwrap();
+        assert!(u2_before > 0.3);
+
+        // Unobserved synthetic tie-break pass (`update_ema = false`) must not touch `utilities[2]`,
+        // must use `masses` only for `utilities == 0.0` blocks, and must respect `admissible_limit = 2`.
+        let snap = tracker.snapshot();
+        let synth_priors = [0.9, 0.05, 0.01, 0.2, 0.3, 0.4, 0.5, 0.9];
+        let plan = tracker
+            .observe_and_plan_bounded(8 * 128, &synth_priors, &[], chunk_id, false, |_, cands| {
+                assert!(cands.len() >= 3);
+                2
+            })
+            .unwrap();
+        assert_eq!(tracker.utility(2).unwrap(), u2_before);
+        assert_eq!(tracker.utility(6).unwrap(), 0.0);
+        // Only 2 blocks demoted (1 and 3, both utility 0.0 ordered by synth_priors[1]=0.05 < synth_priors[3]=0.2).
+        assert_eq!(plan.demotions, vec![(1, chunk_id(1)), (3, chunk_id(3))]);
+        assert_eq!(plan.hot_blocks, 6);
+        assert_eq!(tracker.residency(2), Some(BlockResidency::Hot));
+        assert_eq!(tracker.residency(4), Some(BlockResidency::Hot));
+
+        tracker.restore_snapshot(snap);
+        assert_eq!(tracker.num_blocks(), 6);
+        assert_eq!(tracker.residency(1), Some(BlockResidency::Hot));
     }
 }
 

@@ -3085,6 +3085,8 @@ fn dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay() {
         compact_vram: false,
         park_budget_bytes: 256 * 1024,
         nvme_dir: Some(spill_dir_d.path().to_path_buf()),
+        nvme_max_bytes: None,
+        peer: None,
     };
 
     let mut arm_b = LoopStep::open_model_with_dormant(

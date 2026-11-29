@@ -279,15 +279,26 @@ impl ParkedPayload {
     }
 }
 
+#[derive(Clone)]
 struct ParkEntry {
     key: ParkKey,
     payload: ParkedPayload,
+    clean_shadow: bool,
+    pinned: bool,
 }
 
 impl ParkEntry {
     fn charge(&self) -> u64 {
         self.key.byte_len() + self.payload.byte_len()
     }
+}
+
+/// Exact point-in-time snapshot of [`ParkStore`] entries and LRU order for transactional rollback.
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+#[derive(Clone)]
+pub(crate) struct ParkStoreSnapshot {
+    entries: Vec<ParkEntry>,
+    used: u64,
 }
 
 /// The host-tier park store: LRU entries under one absolute byte budget
@@ -329,6 +340,74 @@ impl ParkStore {
         self.entries.is_empty()
     }
 
+    /// Updates `clean_shadow` on the entry matching `key`; returns `false` if absent.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn set_clean_shadow(&mut self, key: &ParkKey, clean: bool) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == *key) {
+            entry.clean_shadow = clean;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Pins or unpins an entry against eviction (used to protect same-step promotions).
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn set_pinned(&mut self, key: &ParkKey, pinned: bool) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == *key) {
+            entry.pinned = pinned;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Captures an exact snapshot of entries and LRU order for transactional rollback.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn snapshot(&self) -> ParkStoreSnapshot {
+        ParkStoreSnapshot {
+            entries: self.entries.clone(),
+            used: self.used,
+        }
+    }
+
+    /// Restores entries and exact LRU order from [`Self::snapshot`].
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn restore_snapshot(&mut self, snap: ParkStoreSnapshot) {
+        self.entries = snap.entries;
+        self.used = snap.used;
+    }
+
+    /// Returns `Some(clean_shadow)` if `key` is resident in the store.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn is_clean_shadow(&self, key: &ParkKey) -> Option<bool> {
+        self.entries
+            .iter()
+            .find(|e| e.key == *key)
+            .map(|e| e.clean_shadow)
+    }
+
+    /// Removes `key` from the store, releasing its byte charge and returning its payload.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn remove(&mut self, key: &ParkKey) -> Option<ParkedPayload> {
+        let pos = self.entries.iter().position(|e| e.key == *key)?;
+        let removed = self.entries.remove(pos);
+        self.used -= removed.charge();
+        Some(removed.payload)
+    }
+
+    /// Free budget bytes plus the total charge of unpinned entries marked `clean_shadow == true`.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn evictable_clean_plus_free_bytes(&self) -> u64 {
+        let clean_bytes: u64 = self
+            .entries
+            .iter()
+            .filter(|e| !e.pinned && e.clean_shadow)
+            .map(ParkEntry::charge)
+            .sum();
+        (self.budget - self.used) + clean_bytes
+    }
+
     /// Parks `payload` under `key`. The charge is the payload plus the
     /// key's bytes, evicting LRU entries until it fits; refuses (returns
     /// false, store otherwise unchanged) when the charge alone exceeds
@@ -349,8 +428,30 @@ impl ParkStore {
         key: ParkKey,
         payload: ParkedPayload,
     ) -> Result<Vec<ParkedEntryPair>, Box<ParkedEntryPair>> {
+        self.park_with_evictions_shadow(key, payload, false)
+            .map(|evicted| evicted.into_iter().map(|(k, p, _)| (k, p)).collect())
+    }
+
+    /// Parks `payload` under `key` with an explicit `clean_shadow` flag, evicting the oldest
+    /// `clean_shadow == true` entries before falling back to oldest `clean_shadow == false`
+    /// entries, and returning `(key, payload, clean_shadow)` for each evicted entry.
+    pub(crate) fn park_with_evictions_shadow(
+        &mut self,
+        key: ParkKey,
+        payload: ParkedPayload,
+        clean_shadow: bool,
+    ) -> Result<Vec<(ParkKey, ParkedPayload, bool)>, Box<ParkedEntryPair>> {
         let charge = key.byte_len() + payload.byte_len();
         if charge > self.budget {
+            return Err(Box::new((key, payload)));
+        }
+        let pinned_other_bytes: u64 = self
+            .entries
+            .iter()
+            .filter(|e| e.pinned && e.key != key)
+            .map(ParkEntry::charge)
+            .sum();
+        if self.budget - pinned_other_bytes < charge {
             return Err(Box::new((key, payload)));
         }
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
@@ -361,15 +462,25 @@ impl ParkStore {
         // subtraction cannot underflow and no `used + charge` is computed.
         let mut evicted_out = Vec::new();
         while self.budget - self.used < charge {
-            if self.entries.is_empty() {
+            let Some(victim_pos) = self
+                .entries
+                .iter()
+                .position(|e| !e.pinned && e.clean_shadow)
+                .or_else(|| self.entries.iter().position(|e| !e.pinned))
+            else {
                 return Err(Box::new((key, payload)));
-            }
-            let evicted = self.entries.remove(0);
+            };
+            let evicted = self.entries.remove(victim_pos);
             self.used -= evicted.charge();
-            evicted_out.push((evicted.key, evicted.payload));
+            evicted_out.push((evicted.key, evicted.payload, evicted.clean_shadow));
         }
         self.used += charge;
-        self.entries.push(ParkEntry { key, payload });
+        self.entries.push(ParkEntry {
+            key,
+            payload,
+            clean_shadow,
+            pinned: false,
+        });
         Ok(evicted_out)
     }
 
@@ -803,5 +914,84 @@ mod tests {
             .restore_bounded(&prompt, &ident(ParkProfile::F16), 100)
             .expect("longest valid");
         assert_eq!(matched, 1800);
+    }
+
+    #[test]
+    fn clean_shadow_entries_evict_before_older_sole_cold_entries() {
+        // Each key(&[n], F16) charges 101 + 4 = 105 B; payload(95, 0) charges 95 B -> 200 B/entry.
+        // Budget 400 B holds 2 entries; inserting a 3rd evicts 1 entry.
+        let mut store = ParkStore::new(400);
+        let k_sole = key(&[1], ParkProfile::F16);
+        let k_shadow = key(&[2], ParkProfile::F16);
+        let k_new = key(&[3], ParkProfile::F16);
+
+        assert!(store.park(k_sole.clone(), payload(95, 0)));
+        assert!(store.park(k_shadow.clone(), payload(95, 0)));
+        // Mark the newer entry as clean_shadow = true; the older entry stays clean_shadow = false.
+        assert!(store.set_clean_shadow(&k_shadow, true));
+        assert!(!store.set_clean_shadow(&key(&[99], ParkProfile::F16), true));
+        assert_eq!(store.evictable_clean_plus_free_bytes(), 200);
+
+        // Inserting k_new must evict k_shadow (clean_shadow = true), preserving older k_sole.
+        let evicted = store
+            .park_with_evictions(k_new.clone(), payload(95, 0))
+            .expect("park k_new");
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].0, k_shadow);
+        assert_eq!(store.evictable_clean_plus_free_bytes(), 0);
+
+        assert!(store.restore(&[1], &ident(ParkProfile::F16)).is_some());
+        assert!(store.restore(&[2], &ident(ParkProfile::F16)).is_none());
+        assert!(store.restore(&[3], &ident(ParkProfile::F16)).is_some());
+
+        // Removing an entry releases its byte charge accurately.
+        assert!(store.remove(&k_sole).is_some());
+        assert!(store.remove(&k_sole).is_none());
+        assert_eq!(store.used_bytes(), 200);
+        assert_eq!(store.evictable_clean_plus_free_bytes(), 200);
+    }
+
+    #[test]
+    fn pinned_protection_and_snapshot_rollback_preserve_order_and_entries() {
+        let mut store = ParkStore::new(400);
+        let k1 = key(&[1], ParkProfile::F16);
+        let k2 = key(&[2], ParkProfile::F16);
+        let k3 = key(&[3], ParkProfile::F16);
+        let k4 = key(&[4], ParkProfile::F16);
+
+        assert!(store.park(k1.clone(), payload(95, 0)));
+        assert!(store.park(k2.clone(), payload(95, 0)));
+        assert!(store.set_pinned(&k1, true));
+        assert!(store.set_pinned(&k2, true));
+        // Both entries pinned -> new insert refuses without evicting anything.
+        assert!(
+            store
+                .park_with_evictions(k3.clone(), payload(95, 0))
+                .is_err()
+        );
+        assert_eq!(store.len(), 2);
+
+        // Snapshot before replacement + eviction, verify restore_snapshot restores LRU order & replaced payload.
+        assert!(store.set_pinned(&k2, false));
+        let snap = store.snapshot();
+        let ev = store
+            .park_with_evictions(k4.clone(), payload(95, 0))
+            .expect("evicts unpinned k2 while k1 stays pinned");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, k2);
+        assert!(store.restore(&[1], &ident(ParkProfile::F16)).is_some());
+        assert!(store.restore(&[2], &ident(ParkProfile::F16)).is_none());
+
+        store.restore_snapshot(snap);
+        assert_eq!(store.used_bytes(), 400);
+        assert!(store.restore(&[2], &ident(ParkProfile::F16)).is_some());
+        assert!(store.restore(&[4], &ident(ParkProfile::F16)).is_none());
+        // k1 was still pinned, so even after restoring k2 (moving k2 to MRU), inserting k3 evicts k2 (not pinned k1).
+        assert!(
+            store
+                .park_with_evictions(k3.clone(), payload(95, 0))
+                .is_ok()
+        );
+        assert!(store.restore(&[1], &ident(ParkProfile::F16)).is_some());
     }
 }

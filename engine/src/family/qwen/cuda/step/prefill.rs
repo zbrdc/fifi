@@ -98,18 +98,9 @@ pub(super) fn open_rows(
     }
     let a = OnDevice(ctx);
     let floats = |width: usize| a.zeroed(PREFILL_ROWS * width * F32);
-    let (core, q8a, q8f) = crate::family::step::dormant_exec::open_step_core_and_acts(
-        ctx,
-        PREFILL_ROWS,
-        h,
-        ff,
-        proj_width,
-        shape.conv_dim(),
-        value_width,
-        q_width,
-        shape.vocab,
-        nsm,
-    )?;
+    let (cd, vw, qw) = (shape.conv_dim(), value_width, q_width);
+    let w = [PREFILL_ROWS, h, ff, proj_width, cd, vw, qw, shape.vocab];
+    let (core, q8a, q8f) = crate::family::step::dormant_exec::open_step_core_and_acts(ctx, w, nsm)?;
     Ok(Rows {
         core,
         streams: floats(2 * h)?,
@@ -148,8 +139,9 @@ impl LoopStep<'_> {
         }
         // A chunk may regrow the workspace the recorded step holds: the next steps record again.
         self.forget_records();
+        let rows = embed_rows.len() / h;
         if let Some(d) = &self.dormant {
-            d.expand_for_prefill(&self.ctx, &self.stream, &mut self.state, p0)?;
+            d.expand_for_prefill(&self.ctx, &self.stream, &mut self.state, p0, embed_rows, h)?;
         }
         // On the decoding routes a piece is as many rows as the attention that scores in f32
         // takes in one launch and its scratch holds.
@@ -170,13 +162,7 @@ impl LoopStep<'_> {
             }
         }
         if let Some(d) = &self.dormant {
-            d.seal_prefill(
-                &self.ctx,
-                &self.stream,
-                &mut self.state,
-                p0,
-                embed_rows.len() / h,
-            )?;
+            d.seal_prefill(&self.ctx, &self.stream, &mut self.state, p0, rows)?;
         }
         self.head(m - 1, false)
     }
@@ -487,6 +473,13 @@ impl StepModelHost for LoopStep<'static> {
     fn host_set_verify_active(&self, active: bool) {
         self.verify_window_active.set(active);
     }
+    fn host_dormant_parts(
+        &mut self,
+    ) -> Option<crate::family::step::dormant_exec::DormantParts<'_>> {
+        self.dormant
+            .as_ref()
+            .map(|d| (&*self.ctx, &self.stream, &mut self.state, d))
+    }
 }
 
 impl TappedStep for LoopStep<'static> {
@@ -554,6 +547,17 @@ impl TappedStep for LoopStep<'static> {
             return Ok(());
         };
         ckpts.restore(&self.ctx, &self.stream, &self.state, kept_rows)
+    }
+
+    fn configure_dormant_identity(
+        &mut self,
+        header: &crate::weights::GgufHeader,
+    ) -> Result<(), EngError> {
+        LoopStep::configure_dormant_identity(self, header, false)
+    }
+
+    fn dormant_parts_mut(&mut self) -> Option<crate::family::step::dormant_exec::DormantParts<'_>> {
+        self.host_dormant_parts()
     }
 
     fn reset(&mut self) -> Result<(), EngError> {

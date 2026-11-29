@@ -7,10 +7,21 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Instant;
 
+use sha2::{Digest, Sha256};
+
 use super::attend::{self, Cache, Dims, Q8Attend, plane_bytes, plane_scales_offset};
-use super::dormant_stage::{AdaptiveTopkPolicy, BlockPlaneLayout, ChunkId, DormantRecallStage};
+use super::chunk_identity::{
+    BlockChainEntry, CausalChunkNamespace, CausalNamespaceSpec, RollingPrefixChain,
+    RopeAndLayoutSpec, SequenceAtom, advance_recurrent_basis, gdn_zero_basis,
+    gguf_model_and_tokenizer_digests, raw_embed_digest,
+};
+use super::dormant_stage::{
+    AdaptiveTopkPolicy, BlockPlaneLayout, ChunkId, DormantRecallStage, HoneycombStorageConfig,
+};
+use super::peer_tier::{PeerTierConfig, SharedPeerPool};
 use super::rows::{Cuda, StepIo};
 use super::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
 use super::sparse_exec::{SparseConfig, SparseExec, SparseGeometry};
@@ -33,6 +44,7 @@ use crate::kernels::cuda::resident::sparse_sketch::{SparseSketchData, SparseSket
 use crate::kernels::cuda::resident::sparse_topk::{SparseTopkData, SparseTopkShape};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 use crate::sched::dormant_recall::{BlockResidency, DormantBlockConfig, DormantBlockTracker};
+use crate::weights::GgufHeader;
 
 const BLOCK_TOKENS_DEFAULT: usize = 128;
 const SINK_BLOCKS_DEFAULT: usize = 2;
@@ -50,7 +62,6 @@ const TOPK_DEFAULT: usize = 2048;
 const MAX_TOPK_DEFAULT: usize = 4096;
 const EMA_DECAY_DEFAULT: f32 = 0.75;
 const STALL_THRESHOLD_DEFAULT: f32 = 0.10;
-const DEFAULT_PARK_MIB: u64 = 256;
 
 fn bad_request(detail: impl Into<String>) -> EngError {
     EngError::BadRequest(format!("dormant_exec: {}", detail.into()))
@@ -132,9 +143,22 @@ pub(crate) struct DormantExecConfig {
     pub(crate) compact_vram: bool,
     pub(crate) park_budget_bytes: u64,
     pub(crate) nvme_dir: Option<PathBuf>,
+    pub(crate) nvme_max_bytes: Option<u64>,
+    pub(crate) peer: Option<PeerTierConfig>,
 }
 
 impl DormantExecConfig {
+    /// Returns the consolidated session-pool-independent tier storage configuration.
+    pub(crate) fn storage_config(&self) -> HoneycombStorageConfig {
+        HoneycombStorageConfig {
+            block_tokens: self.block_tokens,
+            park_budget_bytes: self.park_budget_bytes,
+            nvme_dir: self.nvme_dir.clone(),
+            nvme_max_bytes: self.nvme_max_bytes,
+            peer: self.peer,
+        }
+    }
+
     /// Reads configuration from process environment variables. Returns `Ok(None)` when
     /// `FIFI_KV_DORMANT_RECALL` is unset or `0`.
     pub(crate) fn from_env() -> Result<Option<Self>, EngError> {
@@ -176,36 +200,7 @@ impl DormantExecConfig {
         let target_mass = parse_f32_env("FIFI_KV_DORMANT_TARGET_MASS", 0.97)?;
         let zero_evicted = parse_bool_env("FIFI_KV_DORMANT_ZERO_EVICTED", true)?;
         let compact_vram = parse_bool_env("FIFI_KV_DORMANT_COMPACT_VRAM", true)?;
-
-        let park_budget_bytes = match std::env::var("FIFI_KV_DORMANT_PARK_KIB") {
-            Ok(v) => {
-                let kib = v.parse::<u64>().map_err(|e| {
-                    bad_request(format!("invalid FIFI_KV_DORMANT_PARK_KIB={v:?}: {e}"))
-                })?;
-                kib.checked_mul(1024)
-                    .ok_or_else(|| bad_request("FIFI_KV_DORMANT_PARK_KIB overflows u64"))?
-            }
-            Err(std::env::VarError::NotPresent) => {
-                let mib = match std::env::var("FIFI_KV_DORMANT_PARK_MIB") {
-                    Ok(v) => v.parse::<u64>().map_err(|e| {
-                        bad_request(format!("invalid FIFI_KV_DORMANT_PARK_MIB={v:?}: {e}"))
-                    })?,
-                    Err(std::env::VarError::NotPresent) => DEFAULT_PARK_MIB,
-                    Err(e) => return Err(bad_request(format!("FIFI_KV_DORMANT_PARK_MIB: {e}"))),
-                };
-                mib.checked_mul(1024 * 1024)
-                    .ok_or_else(|| bad_request("FIFI_KV_DORMANT_PARK_MIB overflows u64"))?
-            }
-            Err(e) => return Err(bad_request(format!("FIFI_KV_DORMANT_PARK_KIB: {e}"))),
-        };
-        let nvme_dir = match std::env::var("FIFI_KV_DORMANT_NVME_DIR") {
-            Ok(v) if !v.trim().is_empty() => {
-                let p = PathBuf::from(v);
-                crate::storage_guard::require_local(&p, "dormant NVMe spill directory")?;
-                Some(p)
-            }
-            _ => None,
-        };
+        let storage = HoneycombStorageConfig::from_env(bt)?;
 
         let cfg = Self {
             mode,
@@ -226,8 +221,10 @@ impl DormantExecConfig {
             stall_threshold: STALL_THRESHOLD_DEFAULT,
             zero_evicted,
             compact_vram,
-            park_budget_bytes,
-            nvme_dir,
+            park_budget_bytes: storage.park_budget_bytes,
+            nvme_dir: storage.nvme_dir,
+            nvme_max_bytes: storage.nvme_max_bytes,
+            peer: storage.peer,
         };
         cfg.validate()?;
         Ok(Some(cfg))
@@ -265,12 +262,7 @@ impl DormantExecConfig {
                 self.top_k, self.min_top_k, self.max_top_k
             )));
         }
-        if self.park_budget_bytes == 0 {
-            return Err(bad_request("park_budget_bytes must be nonzero"));
-        }
-        if let Some(dir) = &self.nvme_dir {
-            crate::storage_guard::require_local(dir, "dormant NVMe spill directory")?;
-        }
+        self.storage_config().validate()?;
         Ok(())
     }
 }
@@ -430,6 +422,14 @@ struct SlotReuseCache {
     mid_phys: Vec<Vec<u32>>,
 }
 
+/// Shared dormant-step context bundle borrowed from a [`StepModelHost`].
+pub(crate) type DormantParts<'a> = (
+    &'a CudaContext,
+    &'a DeviceStream,
+    &'a mut State,
+    &'a StepDormantExecutor,
+);
+
 /// Shared dormant recall executor wired into [`LoopStep`].
 pub(crate) struct StepDormantExecutor {
     config: DormantExecConfig,
@@ -444,7 +444,11 @@ pub(crate) struct StepDormantExecutor {
     phys_indices_host: RefCell<Vec<u32>>,
     phys_upload_bytes: RefCell<Vec<u8>>,
     current_top_k: RefCell<usize>,
-    epoch: RefCell<u64>,
+    prefix_chain: RefCell<RollingPrefixChain>,
+    initial_recurrent_basis: RefCell<[u8; 32]>,
+    delta_slots: usize,
+    _peer_pool: Option<Rc<SharedPeerPool>>,
+    explicit_token_range: Cell<(usize, usize)>,
     pending_running_reset: Cell<bool>,
     force_adaptive_next: Cell<bool>,
     telemetry: RefCell<DormantTelemetry>,
@@ -453,15 +457,6 @@ pub(crate) struct StepDormantExecutor {
     heads_kv: usize,
     head_dim: usize,
     full_cache_rows: usize,
-}
-
-fn make_chunk_id(epoch: u64, slot: usize, block_idx: usize) -> ChunkId {
-    let mut id = [0u8; 32];
-    id[..8].copy_from_slice(&epoch.to_le_bytes());
-    id[8..16].copy_from_slice(&(slot as u64).to_le_bytes());
-    id[16..24].copy_from_slice(&(block_idx as u64).to_le_bytes());
-    id[24..32].copy_from_slice(b"fifi-kv5");
-    id
 }
 
 fn q8_format() -> KvFormat {
@@ -515,14 +510,17 @@ impl StepDormantExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(crate) fn new_with_peer_pool(
         ctx: &CudaContext,
         layers: usize,
         heads_q: usize,
         heads_kv: usize,
         head_dim: usize,
         capacity: usize,
+        delta_slots: usize,
         mut config: DormantExecConfig,
+        namespace: CausalChunkNamespace,
+        peer_pool: Option<Rc<SharedPeerPool>>,
     ) -> Result<Self, EngError> {
         if config.sink + config.recent >= capacity && capacity >= 4 {
             config.sink = config.sink.min(capacity / 8).max(1);
@@ -582,6 +580,16 @@ impl StepDormantExecutor {
             dormant_mass_stall_threshold: config.stall_threshold,
         };
         let per_layer_park = (config.park_budget_bytes / (layers.max(1) as u64)).max(1);
+        let per_layer_nvme = config
+            .nvme_max_bytes
+            .map(|total| total / (layers.max(1) as u64));
+        let stage_storage = HoneycombStorageConfig {
+            block_tokens: config.block_tokens,
+            park_budget_bytes: per_layer_park,
+            nvme_dir: config.nvme_dir.clone(),
+            nvme_max_bytes: per_layer_nvme,
+            peer: None,
+        };
         let mut stages = Vec::with_capacity(layers);
         let mut slot_scratch = Vec::with_capacity(layers);
         let mut reuse = Vec::with_capacity(layers);
@@ -589,12 +597,11 @@ impl StepDormantExecutor {
         let exp_max_row = max_row + select_every + expand_hot_blocks * config.block_tokens;
         for slot in 0..layers {
             let tracker = DormantBlockTracker::new(tracker_cfg)?;
-            let stage = DormantRecallStage::new_with_spill(
+            let stage = DormantRecallStage::from_storage_config(
                 ctx,
                 tracker,
                 layout.clone(),
-                per_layer_park,
-                config.nvme_dir.as_deref(),
+                &stage_storage,
                 (slot as u64) + 1,
             )?;
             stages.push(stage);
@@ -613,8 +620,39 @@ impl StepDormantExecutor {
                     .collect(),
             });
         }
+        let session_peer_cap = config.peer.map(|p| p.budget_bytes()).transpose()?;
+        let active_peer_pool = if let Some(pool) = peer_pool {
+            let layouts = vec![layout; layers];
+            let tiers = if ctx.device() == pool.peer_ctx().device() {
+                #[cfg(test)]
+                {
+                    pool.allocate_shared_tiers_loopback(ctx, &layouts, session_peer_cap)?
+                }
+                #[cfg(not(test))]
+                {
+                    pool.allocate_shared_tiers(ctx, &layouts, session_peer_cap)?
+                }
+            } else {
+                pool.allocate_shared_tiers(ctx, &layouts, session_peer_cap)?
+            };
+            for (stage, tier) in stages.iter_mut().zip(tiers) {
+                stage.attach_peer_tier(Rc::clone(pool.peer_ctx()), tier)?;
+            }
+            Some(pool)
+        } else if let Some(peer_cfg) = config.peer {
+            let layouts = vec![layout; layers];
+            let pool = SharedPeerPool::get_or_open(ctx.device(), &peer_cfg)?;
+            let tiers = pool.allocate_shared_tiers(ctx, &layouts, session_peer_cap)?;
+            for (stage, tier) in stages.iter_mut().zip(tiers) {
+                stage.attach_peer_tier(Rc::clone(pool.peer_ctx()), tier)?;
+            }
+            Some(pool)
+        } else {
+            None
+        };
 
         let current_top_k = config.top_k;
+        let prefix_chain = RollingPrefixChain::new(namespace, config.block_tokens)?;
         Ok(Self {
             config,
             sparse,
@@ -628,7 +666,11 @@ impl StepDormantExecutor {
             phys_indices_host: RefCell::new(vec![0; heads_kv * exp_max_row]),
             phys_upload_bytes: RefCell::new(vec![0; heads_kv * exp_max_row * 4]),
             current_top_k: RefCell::new(current_top_k),
-            epoch: RefCell::new(1),
+            prefix_chain: RefCell::new(prefix_chain),
+            initial_recurrent_basis: RefCell::new(gdn_zero_basis()),
+            delta_slots,
+            _peer_pool: active_peer_pool,
+            explicit_token_range: Cell::new((0, 0)),
             pending_running_reset: Cell::new(false),
             force_adaptive_next: Cell::new(true),
             telemetry: RefCell::new(DormantTelemetry::default()),
@@ -673,10 +715,242 @@ impl StepDormantExecutor {
         self.compact.borrow().is_some()
     }
 
-    pub(crate) fn note_prefill_chunk(&self, p0: usize, rows: usize) {
-        if p0 == 0 && self.pending_running_reset.replace(false) {
-            self.sparse.note_restore(0);
+    fn prealloc_full_planes(
+        &self,
+        ctx: &CudaContext,
+        n_slots: usize,
+    ) -> Result<Vec<(DeviceBuffer, DeviceBuffer)>, EngError> {
+        let full_plane_bytes =
+            plane_bytes(self.full_cache_rows, self.heads_kv, self.head_dim, true);
+        let mut out = Vec::with_capacity(n_slots);
+        for _ in 0..n_slots {
+            let k_full = ctx.allocate(full_plane_bytes)?;
+            let v_full = ctx.allocate(full_plane_bytes)?;
+            out.push((k_full, v_full));
         }
+        Ok(out)
+    }
+
+    fn basis_for_block(&self, block_idx: usize, prev_entry: Option<&BlockChainEntry>) -> [u8; 32] {
+        if block_idx == 0 {
+            *self.initial_recurrent_basis.borrow()
+        } else if let Some(prev) = prev_entry {
+            advance_recurrent_basis(prev.recurrent_basis, prev.rolling_digest, self.delta_slots)
+        } else {
+            *self.initial_recurrent_basis.borrow()
+        }
+    }
+
+    /// Replaces the namespace for this executor, clearing staged caches so old-namespace blocks
+    /// can never be matched or restored under the new model/tokenizer/adapter/tenant identity.
+    pub(crate) fn set_namespace(&self, ns: CausalChunkNamespace) -> Result<(), EngError> {
+        if self.prefix_chain.borrow().namespace() == ns {
+            return Ok(());
+        }
+        self.prefix_chain.borrow_mut().set_namespace(ns);
+        self.explicit_token_range.set((0, 0));
+        self.invalidate_all_reuse();
+        for stage in self.stages.borrow_mut().iter_mut() {
+            stage.reset()?;
+        }
+        Ok(())
+    }
+
+    /// Sets the starting recurrent-state basis (e.g., an imported checkpoint/snapshot digest).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_recurrent_basis(&self, basis: [u8; 32]) {
+        *self.initial_recurrent_basis.borrow_mut() = basis;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chain_block_id(
+        &self,
+        block_idx: usize,
+        layer_slot: usize,
+    ) -> Option<(ChunkId, u64)> {
+        self.prefix_chain
+            .borrow()
+            .id_and_version(block_idx, layer_slot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_pool(&self) -> Option<&Rc<SharedPeerPool>> {
+        self._peer_pool.as_ref()
+    }
+
+    pub(crate) fn block_tokens(&self) -> usize {
+        self.config.block_tokens
+    }
+
+    pub(crate) fn committed_tokens(&self) -> usize {
+        self.prefix_chain.borrow().committed_tokens()
+    }
+
+    pub(crate) fn commit_verify_window(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &mut State,
+        base_pos: usize,
+        kept_rows: usize,
+        window_len: usize,
+    ) -> Result<(), EngError> {
+        let committed_rows = base_pos + kept_rows;
+        if kept_rows < window_len && self.committed_tokens() > committed_rows {
+            self.put_back(ctx, stream, state, committed_rows)?;
+        }
+        if kept_rows > 0 {
+            self.seal_prefill(ctx, stream, state, base_pos, kept_rows)?;
+        }
+        Ok(())
+    }
+
+    fn write_chain_atoms(&self, p0: usize, atoms: &[SequenceAtom]) -> Result<(), EngError> {
+        let dirty = {
+            let initial_basis = *self.initial_recurrent_basis.borrow();
+            let delta_slots = self.delta_slots;
+            self.prefix_chain
+                .borrow_mut()
+                .write_atoms_at(p0, atoms, |b, prev| {
+                    if b == 0 {
+                        initial_basis
+                    } else if let Some(prev) = prev {
+                        advance_recurrent_basis(
+                            prev.recurrent_basis,
+                            prev.rolling_digest,
+                            delta_slots,
+                        )
+                    } else {
+                        initial_basis
+                    }
+                })?
+        };
+        if !dirty.is_empty() {
+            let mut stages = self.stages.borrow_mut();
+            for stage in stages.iter_mut() {
+                for &b in &dirty {
+                    stage.invalidate_block(b);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_pending_running_reset_at_zero(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &mut State,
+    ) -> Result<(), EngError> {
+        if !self.pending_running_reset.get() {
+            return Ok(());
+        }
+        if self.compact.borrow().is_some() {
+            let full_plane_bytes =
+                plane_bytes(self.full_cache_rows, self.heads_kv, self.head_dim, true);
+            let n_slots = self.stages.borrow().len();
+            let full_bufs = self.prealloc_full_planes(ctx, n_slots)?;
+            for (k_full, v_full) in &full_bufs {
+                k_full.zero_at(stream, 0, full_plane_bytes)?;
+                v_full.zero_at(stream, 0, full_plane_bytes)?;
+            }
+            stream.synchronize()?;
+            let _ = self.compact.borrow_mut().take();
+            for (slot, (k_full, v_full)) in full_bufs.into_iter().enumerate() {
+                state.replace_attend_cache(slot, k_full, v_full, self.full_cache_rows)?;
+            }
+        }
+        self.pending_running_reset.set(false);
+        self.invalidate_all_reuse();
+        self.sparse.note_restore(0);
+        self.explicit_token_range.set((0, 0));
+        *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
+        self.prefix_chain.borrow_mut().reset();
+        for stage in self.stages.borrow_mut().iter_mut() {
+            stage.reset()?;
+        }
+        Ok(())
+    }
+
+    /// Records explicit real token ids `[p0 .. p0 + tokens.len())` into [`RollingPrefixChain`],
+    /// invalidating any dirty parked block entries before device execution.
+    pub(crate) fn note_tokens(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &mut State,
+        p0: usize,
+        tokens: &[u32],
+    ) -> Result<(), EngError> {
+        if p0 == 0 {
+            self.handle_pending_running_reset_at_zero(ctx, stream, state)?;
+        }
+        let atoms: Vec<SequenceAtom> = tokens.iter().copied().map(SequenceAtom::TokenId).collect();
+        self.write_chain_atoms(p0, &atoms)?;
+        self.explicit_token_range
+            .set((p0, p0.saturating_add(tokens.len())));
+        Ok(())
+    }
+
+    /// Records prefill token ids (or SHA-256 raw-embedding digests when `tokens` is `None`
+    /// and [`Self::note_tokens`] was not already called for `[p0 .. p0 + rows)`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_prefill_tokens(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &mut State,
+        p0: usize,
+        tokens: Option<&[u32]>,
+        embed_rows: &[f32],
+        hidden: usize,
+    ) -> Result<(), EngError> {
+        let rows = embed_rows.len() / hidden;
+        if tokens.is_none()
+            && self.explicit_token_range.replace((0, 0)) == (p0, p0.saturating_add(rows))
+        {
+            return Ok(());
+        }
+        if p0 == 0 {
+            self.handle_pending_running_reset_at_zero(ctx, stream, state)?;
+        }
+        let atoms: Vec<SequenceAtom> = match tokens {
+            Some(toks) => toks.iter().copied().map(SequenceAtom::TokenId).collect(),
+            None => embed_rows
+                .chunks_exact(hidden)
+                .map(|row| SequenceAtom::RawEmbedDigest(raw_embed_digest(row)))
+                .collect(),
+        };
+        self.write_chain_atoms(p0, &atoms)
+    }
+
+    /// Records one decode token id (or SHA-256 raw-embedding digest when `token` is `None` and
+    /// [`Self::note_tokens`] was not already called for `pos`).
+    pub(crate) fn record_decode_token(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &mut State,
+        pos: usize,
+        token: Option<u32>,
+        embed_row: &[f32],
+    ) -> Result<(), EngError> {
+        if token.is_none()
+            && self.explicit_token_range.replace((0, 0)) == (pos, pos.saturating_add(1))
+        {
+            return Ok(());
+        }
+        if pos == 0 {
+            self.handle_pending_running_reset_at_zero(ctx, stream, state)?;
+        }
+        let atom = match token {
+            Some(tok) => SequenceAtom::TokenId(tok),
+            None => SequenceAtom::RawEmbedDigest(raw_embed_digest(embed_row)),
+        };
+        self.write_chain_atoms(pos, &[atom])
+    }
+
+    pub(crate) fn note_prefill_chunk(&self, p0: usize, rows: usize) {
         self.sparse.note_prefill(p0, rows);
     }
 
@@ -766,7 +1040,8 @@ impl StepDormantExecutor {
         };
         let committed = need_blocks * bt;
         let t0 = Instant::now();
-        let stats = stage.execute_plan_at(
+        let chain = self.prefix_chain.borrow();
+        let stats = stage.execute_plan_at_versioned(
             ctx,
             stream,
             &planes,
@@ -775,6 +1050,7 @@ impl StepDormantExecutor {
             &plan,
             |b| b,
             |b| b,
+            |b| chain.block(b).map_or(1, |e| e.version),
             self.config.zero_evicted,
             true,
         )?;
@@ -810,9 +1086,6 @@ impl StepDormantExecutor {
         kv_len_word: DeviceRange<'_>,
         status_word: DeviceRange<'_>,
     ) -> Result<(), EngError> {
-        if p0 == 0 && self.pending_running_reset.replace(false) {
-            self.sparse.note_restore(0);
-        }
         let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
         let rope = RopeParams {
             eps: dims.eps,
@@ -988,6 +1261,12 @@ impl StepDormantExecutor {
                 )
             }
             DormantMode::Sparse => {
+                if self.is_compacted() && visible_keys <= self.config.sink + self.config.recent {
+                    return Err(bad_request(format!(
+                        "compacted sparse decode requires visible_keys ({visible_keys}) > sink + recent ({})",
+                        self.config.sink + self.config.recent
+                    )));
+                }
                 if !self.sparse.sketch_covers(p0) {
                     if self.is_compacted() {
                         return Err(bad_request(format!(
@@ -1118,13 +1397,19 @@ impl StepDormantExecutor {
                     ua.total_cmp(&ub).then_with(|| a.cmp(&b))
                 })
                 .ok_or_else(|| bad_request("compact pool exhausted with no evictable victim"))?;
-            let victim_phys = cs.free_logical(victim).expect("victim was mapped");
-            let epoch = *self.epoch.borrow();
-            let chunk_id = make_chunk_id(epoch, slot, victim);
+            let victim_phys = cs.phys_of(victim).expect("victim was mapped");
+            let chain = self.prefix_chain.borrow();
+            let (chunk_id, version) = chain.id_and_version(victim, slot).ok_or_else(|| {
+                bad_request(format!("missing causal chain entry for block {victim}"))
+            })?;
+            let valid_tokens = chain.valid_tokens(victim).unwrap_or(bt).min(bt);
+            if stage.admissible_demotion_limit(&[(victim, chunk_id, version, valid_tokens)]) == 0 {
+                return Err(EngError::MemoryPlan(format!(
+                    "dormant_exec: cold tier capacity exhausted evicting compact block {victim}"
+                )));
+            }
             let planes = kv_planes_with_bases(k, v, cs.scales_offset);
-            let committed_for_victim = ((victim + 1) * bt).min(p0.max((victim + 1) * bt));
-            let valid_tokens = (committed_for_victim - victim * bt).min(bt);
-            stage.demote_block_at(
+            stage.demote_block_at_versioned(
                 ctx,
                 stream,
                 &planes,
@@ -1133,8 +1418,10 @@ impl StepDormantExecutor {
                 victim_phys,
                 valid_tokens,
                 chunk_id,
+                version,
                 false,
             )?;
+            let _ = cs.free_logical(victim);
             stage.tracker_mut().mark_capped(victim, chunk_id);
             self.telemetry.borrow_mut().blocks_demoted += 1;
         }
@@ -1627,7 +1914,7 @@ impl StepDormantExecutor {
             chosen
         };
 
-        let epoch = *self.epoch.borrow();
+        let chain = self.prefix_chain.borrow();
         let exp_row_stride = row_stride + self.select_every + self.expand_hot_blocks * bt;
         let cand_hi = visible_keys - recent;
         let mut compact_guard = self.compact.borrow_mut();
@@ -1638,12 +1925,30 @@ impl StepDormantExecutor {
 
             let mut stages = self.stages.borrow_mut();
             let stage = &mut stages[slot];
-            let mut plan = stage.tracker_mut().observe_and_plan(
-                visible_keys,
-                &per_block_mass,
-                &selected_blocks,
-                |b| make_chunk_id(epoch, slot, b),
-            )?;
+            let tracker_snap = stage.tracker().snapshot();
+            let mut plan = {
+                let mut tmp = stage.tracker().clone();
+                let p = tmp.observe_and_plan_bounded(
+                    visible_keys,
+                    &per_block_mass,
+                    &selected_blocks,
+                    |b| chain.chunk_id(b, slot).unwrap_or([0; 32]),
+                    true,
+                    |promos, cands| {
+                        let cand_meta: Vec<(usize, ChunkId, u64, usize)> = cands
+                            .iter()
+                            .map(|&(b, cid)| {
+                                let v = chain.block(b).map_or(1, |e| e.version);
+                                let vt = chain.valid_tokens(b).unwrap_or(bt).min(bt);
+                                (b, cid, v, vt)
+                            })
+                            .collect();
+                        stage.admissible_demotion_limit_with_promotions(promos, &cand_meta)
+                    },
+                )?;
+                *stage.tracker_mut() = tmp;
+                p
+            };
 
             // Capture physical slots for demotions before freeing them.
             let mut demote_phys = std::collections::BTreeMap::new();
@@ -1675,9 +1980,40 @@ impl StepDormantExecutor {
                     ua.total_cmp(&ub).then_with(|| a.cmp(&b))
                 });
                 candidates.truncate(need_extra);
+                if candidates.len() < need_extra {
+                    stage.tracker_mut().restore_snapshot(tracker_snap);
+                    return Err(bad_request(
+                        "compact pool exhausted with insufficient evictable blocks for promotion",
+                    ));
+                }
+                let mut combined_cands: Vec<(usize, ChunkId, u64, usize)> = plan
+                    .demotions
+                    .iter()
+                    .map(|&(b, cid)| {
+                        let v = chain.block(b).map_or(1, |e| e.version);
+                        let vt = chain.valid_tokens(b).unwrap_or(bt).min(bt);
+                        (b, cid, v, vt)
+                    })
+                    .collect();
+                for &b in &candidates {
+                    let cid = chain.chunk_id(b, slot).unwrap_or([0; 32]);
+                    let v = chain.block(b).map_or(1, |e| e.version);
+                    let vt = chain.valid_tokens(b).unwrap_or(bt).min(bt);
+                    combined_cands.push((b, cid, v, vt));
+                }
+                if stage
+                    .admissible_demotion_limit_with_promotions(&plan.promotions, &combined_cands)
+                    < combined_cands.len()
+                {
+                    stage.tracker_mut().restore_snapshot(tracker_snap);
+                    return Err(EngError::MemoryPlan(
+                        "dormant_exec: cold tier capacity exhausted for compact promotions"
+                            .to_owned(),
+                    ));
+                }
                 for b in candidates {
                     if let Some(p) = cs.phys_of(b) {
-                        let cid = make_chunk_id(epoch, slot, b);
+                        let cid = chain.chunk_id(b, slot).unwrap_or([0; 32]);
                         demote_phys.insert(b, p);
                         plan.demotions.push((b, cid));
                         stage.tracker_mut().mark_capped(b, cid);
@@ -1685,19 +2021,31 @@ impl StepDormantExecutor {
                 }
             }
 
+            let saved_l2p = cs.logical_to_phys.clone();
+            let saved_p2l = cs.phys_to_logical.clone();
+            let saved_free = cs.free_phys.clone();
             let mut promote_phys = std::collections::BTreeMap::new();
             for &(b, _) in &plan.demotions {
                 let _ = cs.free_logical(b);
             }
             for &(b, _) in &plan.promotions {
-                let p = cs.alloc_phys(b).ok_or_else(|| {
-                    bad_request(format!("compact slot exhausted promoting block {b}"))
-                })?;
+                let p = match cs.alloc_phys(b) {
+                    Some(p) => p,
+                    None => {
+                        cs.logical_to_phys = saved_l2p;
+                        cs.phys_to_logical = saved_p2l;
+                        cs.free_phys = saved_free;
+                        stage.tracker_mut().restore_snapshot(tracker_snap);
+                        return Err(bad_request(format!(
+                            "compact slot exhausted promoting block {b}"
+                        )));
+                    }
+                };
                 promote_phys.insert(b, p);
             }
 
             let planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
-            let stats = stage.execute_plan_at(
+            let stats = match stage.execute_plan_at_versioned(
                 io.ctx,
                 io.stream,
                 &planes,
@@ -1706,9 +2054,19 @@ impl StepDormantExecutor {
                 &plan,
                 |b| demote_phys[&b],
                 |b| promote_phys[&b],
+                |b| chain.block(b).map_or(1, |e| e.version),
                 false,
                 true,
-            )?;
+            ) {
+                Ok(stats) => stats,
+                Err(err) => {
+                    cs.logical_to_phys = saved_l2p;
+                    cs.phys_to_logical = saved_p2l;
+                    cs.free_phys = saved_free;
+                    stage.tracker_mut().restore_snapshot(tracker_snap);
+                    return Err(err);
+                }
+            };
 
             // Expand all 128 cells of the top `expand_hot_blocks` highest-relevance hot blocks so
             // full semantic/induction blocks in VRAM are attended with exact Q8 KV.
@@ -1858,15 +2216,33 @@ impl StepDormantExecutor {
         // Uncompacted sparse path (full_cache_rows).
         let mut stages = self.stages.borrow_mut();
         let stage = &mut stages[slot];
-        let plan = stage.tracker_mut().observe_and_plan(
-            visible_keys,
-            &per_block_mass,
-            &selected_blocks,
-            |b| make_chunk_id(epoch, slot, b),
-        )?;
+        let tracker_snap = stage.tracker().snapshot();
+        let plan = {
+            let mut tmp = stage.tracker().clone();
+            let p = tmp.observe_and_plan_bounded(
+                visible_keys,
+                &per_block_mass,
+                &selected_blocks,
+                |b| chain.chunk_id(b, slot).unwrap_or([0; 32]),
+                true,
+                |promos, cands| {
+                    let cand_meta: Vec<(usize, ChunkId, u64, usize)> = cands
+                        .iter()
+                        .map(|&(b, cid)| {
+                            let v = chain.block(b).map_or(1, |e| e.version);
+                            let vt = chain.valid_tokens(b).unwrap_or(bt).min(bt);
+                            (b, cid, v, vt)
+                        })
+                        .collect();
+                    stage.admissible_demotion_limit_with_promotions(promos, &cand_meta)
+                },
+            )?;
+            *stage.tracker_mut() = tmp;
+            p
+        };
         let scales_offset = plane_scales_offset(self.full_cache_rows, hkv, hd);
         let planes = kv_planes_with_bases(cache.k, cache.v, scales_offset);
-        let stats = stage.execute_plan_at(
+        let stats = match stage.execute_plan_at_versioned(
             io.ctx,
             io.stream,
             &planes,
@@ -1875,9 +2251,16 @@ impl StepDormantExecutor {
             &plan,
             |b| b,
             |b| b,
+            |b| chain.block(b).map_or(1, |e| e.version),
             self.config.zero_evicted,
             true,
-        )?;
+        ) {
+            Ok(stats) => stats,
+            Err(err) => {
+                stage.tracker_mut().restore_snapshot(tracker_snap);
+                return Err(err);
+            }
+        };
 
         let mut hot_cands: Vec<(usize, f32)> = (0..num_blocks)
             .filter(|&b| {
@@ -2008,17 +2391,18 @@ impl StepDormantExecutor {
         )
     }
 
-    /// Ensures `State` is expanded back to `full_cache_rows` before a multi-row `prefill`.
+    /// Records prefill token surrogates (when not explicitly noted) and ensures `State` is
+    /// expanded back to `full_cache_rows` before a multi-row `prefill`.
     pub(crate) fn expand_for_prefill(
         &self,
         ctx: &CudaContext,
         stream: &DeviceStream,
         state: &mut State,
         p0: usize,
+        embed_rows: &[f32],
+        hidden: usize,
     ) -> Result<(), EngError> {
-        if p0 == 0 && self.pending_running_reset.replace(false) {
-            self.sparse.note_restore(0);
-        }
+        self.record_prefill_tokens(ctx, stream, state, p0, None, embed_rows, hidden)?;
         if self.is_compacted() {
             self.expand_state_to_full(ctx, stream, state, p0)?;
         }
@@ -2035,8 +2419,8 @@ impl StepDormantExecutor {
         p0: usize,
         total_rows: usize,
     ) -> Result<(), EngError> {
-        if p0 == 0 && self.pending_running_reset.replace(false) {
-            self.sparse.note_restore(0);
+        if p0 == 0 {
+            self.handle_pending_running_reset_at_zero(ctx, stream, state)?;
         }
         self.sparse.note_prefill(p0, total_rows);
         self.force_adaptive_next.set(true);
@@ -2054,8 +2438,8 @@ impl StepDormantExecutor {
         state: &mut State,
         pos: usize,
     ) -> Result<(), EngError> {
-        if pos == 0 && self.pending_running_reset.replace(false) {
-            self.sparse.note_restore(0);
+        if pos == 0 {
+            self.handle_pending_running_reset_at_zero(ctx, stream, state)?;
         }
         self.sparse.note_appended(pos);
         self.force_adaptive_next.set(false);
@@ -2091,19 +2475,40 @@ impl StepDormantExecutor {
         }
         self.invalidate_all_reuse();
         let recency = recency_masses(num_blocks);
-        let epoch = *self.epoch.borrow();
+        let chain = self.prefix_chain.borrow();
         let scales_offset = plane_scales_offset(self.full_cache_rows, self.heads_kv, self.head_dim);
         let mut stages = self.stages.borrow_mut();
         for (slot, stage) in stages.iter_mut().enumerate() {
-            let plan = stage
-                .tracker_mut()
-                .observe_and_plan(committed, &recency, &[], |b| make_chunk_id(epoch, slot, b))?;
+            let tracker_snap = stage.tracker().snapshot();
+            let plan = {
+                let mut tmp = stage.tracker().clone();
+                let p = tmp.observe_and_plan_bounded(
+                    committed,
+                    &recency,
+                    &[],
+                    |b| chain.chunk_id(b, slot).unwrap_or([0; 32]),
+                    false,
+                    |promos, cands| {
+                        let cand_meta: Vec<(usize, ChunkId, u64, usize)> = cands
+                            .iter()
+                            .map(|&(b, cid)| {
+                                let v = chain.block(b).map_or(1, |e| e.version);
+                                let vt = chain.valid_tokens(b).unwrap_or(bt).min(bt);
+                                (b, cid, v, vt)
+                            })
+                            .collect();
+                        stage.admissible_demotion_limit_with_promotions(promos, &cand_meta)
+                    },
+                )?;
+                *stage.tracker_mut() = tmp;
+                p
+            };
             if plan.demotions.is_empty() && plan.promotions.is_empty() {
                 continue;
             }
             let cache = state.cache(slot)?;
             let planes = kv_planes_with_bases(cache.k, cache.v, scales_offset);
-            let stats = stage.execute_plan_at(
+            let stats = match stage.execute_plan_at_versioned(
                 ctx,
                 stream,
                 &planes,
@@ -2112,9 +2517,16 @@ impl StepDormantExecutor {
                 &plan,
                 |b| b,
                 |b| b,
+                |b| chain.block(b).map_or(1, |e| e.version),
                 self.config.zero_evicted,
                 true,
-            )?;
+            ) {
+                Ok(stats) => stats,
+                Err(err) => {
+                    stage.tracker_mut().restore_snapshot(tracker_snap);
+                    return Err(err);
+                }
+            };
             self.telemetry.borrow_mut().blocks_demoted += stats.demoted_blocks as u64;
             self.telemetry.borrow_mut().blocks_promoted += stats.promoted_blocks as u64;
         }
@@ -2155,7 +2567,10 @@ impl StepDormantExecutor {
             plane_scales_offset(self.full_cache_rows, self.heads_kv, self.head_dim);
         let hot_scales_offset = plane_scales_offset(hot_cells, self.heads_kv, self.head_dim);
 
+        // Pass 1: pre-allocate all compacted hot buffers across every layer before mutating State.
+        let mut prepared = Vec::with_capacity(stages.len());
         for (slot, stage) in stages.iter().enumerate() {
+            let _ = state.cache(slot)?;
             let mut cs = CompactSlot::new(
                 full_blocks,
                 hot_pool_blocks,
@@ -2165,18 +2580,26 @@ impl StepDormantExecutor {
             );
             let k_hot = ctx.allocate(hot_plane_bytes)?;
             let v_hot = ctx.allocate(hot_plane_bytes)?;
-            k_hot.zero_at(stream, 0, hot_plane_bytes)?;
-            v_hot.zero_at(stream, 0, hot_plane_bytes)?;
-
-            let cache = state.cache(slot)?;
-            let full_planes = kv_planes_with_bases(cache.k, cache.v, full_scales_offset);
-            let hot_planes = kv_planes_with_bases(&k_hot, &v_hot, hot_scales_offset);
-
             for b in 0..num_blocks {
                 if matches!(stage.tracker().residency(b), Some(BlockResidency::Hot)) {
-                    let phys = cs
+                    let _ = cs
                         .alloc_phys(b)
                         .ok_or_else(|| bad_request("hot blocks exceed initial compact pool"))?;
+                }
+            }
+            prepared.push((slot, cs, k_hot, v_hot));
+        }
+
+        // Pass 2: zero and copy hot blocks into the pre-allocated buffers.
+        for (slot, cs, k_hot, v_hot) in &prepared {
+            k_hot.zero_at(stream, 0, hot_plane_bytes)?;
+            v_hot.zero_at(stream, 0, hot_plane_bytes)?;
+            let cache = state.cache(*slot)?;
+            let full_planes = kv_planes_with_bases(cache.k, cache.v, full_scales_offset);
+            let hot_planes = kv_planes_with_bases(k_hot, v_hot, hot_scales_offset);
+
+            for b in 0..num_blocks {
+                if let Some(phys) = cs.phys_of(b) {
                     let valid_tokens = (committed - b * bt).min(bt);
                     copy_block_d2d(
                         ctx,
@@ -2194,7 +2617,11 @@ impl StepDormantExecutor {
                     )?;
                 }
             }
-            stream.synchronize()?;
+        }
+        stream.synchronize()?;
+
+        // Pass 3: commit replaced attend caches and `self.compact` atomically once all copies succeed.
+        for (slot, cs, k_hot, v_hot) in prepared {
             state.replace_attend_cache(slot, k_hot, v_hot, hot_cells)?;
             compact_slots.push(cs);
         }
@@ -2211,7 +2638,8 @@ impl StepDormantExecutor {
         restore_rows: usize,
     ) -> Result<(), EngError> {
         self.invalidate_all_reuse();
-        let Some(compact_slots) = self.compact.borrow_mut().take() else {
+        let compact_guard = self.compact.borrow();
+        let Some(compact_slots) = compact_guard.as_deref() else {
             return Ok(());
         };
         let bt = self.config.block_tokens;
@@ -2221,69 +2649,103 @@ impl StepDormantExecutor {
             plane_scales_offset(self.full_cache_rows, self.heads_kv, self.head_dim);
         let mut stages = self.stages.borrow_mut();
 
-        for (slot, cs) in compact_slots.into_iter().enumerate() {
-            let k_full = ctx.allocate(full_plane_bytes)?;
-            let v_full = ctx.allocate(full_plane_bytes)?;
-            k_full.zero_at(stream, 0, full_plane_bytes)?;
-            v_full.zero_at(stream, 0, full_plane_bytes)?;
-            let hot_cache = state.cache(slot)?;
-            let hot_planes = kv_planes_with_bases(hot_cache.k, hot_cache.v, cs.scales_offset);
-            let full_planes = kv_planes_with_bases(&k_full, &v_full, full_scales_offset);
+        // Pass 1: pre-allocate full buffers across all layers before touching State or trackers.
+        let mut prepared_full = self.prealloc_full_planes(ctx, compact_slots.len())?;
+        let mut tracker_snaps = Vec::with_capacity(stages.len());
+        let mut park_snaps = Vec::with_capacity(stages.len());
+        let mut restored_blocks_per_slot: Vec<Vec<usize>> = vec![Vec::new(); stages.len()];
 
-            let stage = &mut stages[slot];
-            let keep_blocks = restore_rows.div_ceil(bt).min(stage.tracker().num_blocks());
-            let mut capped_to_restore = Vec::new();
-            for b in 0..keep_blocks {
-                if let Some(phys) = cs.phys_of(b) {
-                    let valid_tokens = (restore_rows - b * bt).min(bt);
-                    copy_block_d2d(
+        // Pass 2: copy hot blocks and recall capped blocks into the new full buffers; on any error,
+        // roll back every touched tracker and ParkStore snapshot while keeping `State` and
+        // `self.compact` intact.
+        let stage_res: Result<(), EngError> = (|| {
+            let chain = self.prefix_chain.borrow();
+            for ((slot, cs), (k_full, v_full)) in compact_slots
+                .iter()
+                .enumerate()
+                .zip(prepared_full.iter_mut())
+            {
+                k_full.zero_at(stream, 0, full_plane_bytes)?;
+                v_full.zero_at(stream, 0, full_plane_bytes)?;
+                let hot_cache = state.cache(slot)?;
+                let hot_planes = kv_planes_with_bases(hot_cache.k, hot_cache.v, cs.scales_offset);
+                let full_planes = kv_planes_with_bases(k_full, v_full, full_scales_offset);
+
+                let stage = &mut stages[slot];
+                tracker_snaps.push(stage.tracker_snapshot());
+                park_snaps.push(stage.park_store_snapshot());
+                let keep_blocks = restore_rows.div_ceil(bt).min(stage.tracker().num_blocks());
+                let mut capped_to_restore = Vec::new();
+                for b in 0..keep_blocks {
+                    if let Some(phys) = cs.phys_of(b) {
+                        let valid_tokens = (restore_rows - b * bt).min(bt);
+                        copy_block_d2d(
+                            ctx,
+                            stream,
+                            &hot_planes,
+                            cs.hot_cells,
+                            phys,
+                            &full_planes,
+                            self.full_cache_rows,
+                            b,
+                            valid_tokens,
+                            bt,
+                            self.heads_kv,
+                            self.head_dim,
+                        )?;
+                    } else if let Some(BlockResidency::CappedStub { chunk_id }) =
+                        stage.tracker().residency(b)
+                    {
+                        capped_to_restore.push((b, chunk_id));
+                    }
+                }
+                if !capped_to_restore.is_empty() {
+                    let plan = crate::sched::dormant_recall::RecallPlan {
+                        promotions: capped_to_restore.clone(),
+                        demotions: Vec::new(),
+                        stall_for_recall: true,
+                        dormant_mass_share: 1.0,
+                        hot_blocks: stage.tracker().hot_blocks() + capped_to_restore.len(),
+                        capped_blocks: stage.tracker().capped_blocks() - capped_to_restore.len(),
+                    };
+                    stage.execute_plan_at_versioned(
                         ctx,
                         stream,
-                        &hot_planes,
-                        cs.hot_cells,
-                        phys,
                         &full_planes,
                         self.full_cache_rows,
-                        b,
-                        valid_tokens,
-                        bt,
-                        self.heads_kv,
-                        self.head_dim,
+                        restore_rows,
+                        &plan,
+                        |b| b,
+                        |b| b,
+                        |b| chain.block(b).map_or(1, |e| e.version),
+                        false,
+                        true,
                     )?;
-                } else if let Some(BlockResidency::CappedStub { chunk_id }) =
-                    stage.tracker().residency(b)
-                {
-                    capped_to_restore.push((b, chunk_id));
+                    restored_blocks_per_slot[slot] =
+                        capped_to_restore.into_iter().map(|(b, _)| b).collect();
                 }
             }
-            if !capped_to_restore.is_empty() {
-                let plan = crate::sched::dormant_recall::RecallPlan {
-                    promotions: capped_to_restore.clone(),
-                    demotions: Vec::new(),
-                    stall_for_recall: true,
-                    dormant_mass_share: 1.0,
-                    hot_blocks: stage.tracker().hot_blocks() + capped_to_restore.len(),
-                    capped_blocks: stage.tracker().capped_blocks() - capped_to_restore.len(),
-                };
-                stage.execute_plan_at(
-                    ctx,
-                    stream,
-                    &full_planes,
-                    self.full_cache_rows,
-                    restore_rows,
-                    &plan,
-                    |b| b,
-                    |b| b,
-                    false,
-                    true,
-                )?;
-                for &(b, _) in &capped_to_restore {
-                    stage.tracker_mut().mark_hot(b);
-                }
+            stream.synchronize()
+        })();
+
+        if let Err(err) = stage_res {
+            for (slot, (tsnap, psnap)) in tracker_snaps.into_iter().zip(park_snaps).enumerate() {
+                stages[slot].restore_tracker_snapshot(tsnap);
+                stages[slot].restore_park_store_snapshot(psnap);
             }
-            stream.synchronize()?;
+            return Err(err);
+        }
+
+        // Pass 3: commit tracker hot markings, replace all attend caches, and clear `self.compact`.
+        for (slot, (k_full, v_full)) in prepared_full.into_iter().enumerate() {
+            for b in restored_blocks_per_slot[slot].iter().copied() {
+                stages[slot].tracker_mut().mark_hot(b);
+            }
             state.replace_attend_cache(slot, k_full, v_full, self.full_cache_rows)?;
         }
+        drop(stages);
+        drop(compact_guard);
+        let _ = self.compact.borrow_mut().take();
         Ok(())
     }
 
@@ -2293,25 +2755,29 @@ impl StepDormantExecutor {
         stream: &DeviceStream,
         state: &mut State,
     ) -> Result<(), EngError> {
-        let had_compact = self.compact.borrow_mut().take().is_some();
-        if had_compact {
+        if self.compact.borrow().is_some() {
             let full_plane_bytes =
                 plane_bytes(self.full_cache_rows, self.heads_kv, self.head_dim, true);
             let n_slots = self.stages.borrow().len();
-            for slot in 0..n_slots {
-                let k_full = ctx.allocate(full_plane_bytes)?;
-                let v_full = ctx.allocate(full_plane_bytes)?;
+            let full_bufs = self.prealloc_full_planes(ctx, n_slots)?;
+            for (k_full, v_full) in &full_bufs {
                 k_full.zero_at(stream, 0, full_plane_bytes)?;
                 v_full.zero_at(stream, 0, full_plane_bytes)?;
+            }
+            stream.synchronize()?;
+            let _ = self.compact.borrow_mut().take();
+            for (slot, (k_full, v_full)) in full_bufs.into_iter().enumerate() {
                 state.replace_attend_cache(slot, k_full, v_full, self.full_cache_rows)?;
             }
         }
+        self.explicit_token_range.set((0, 0));
         self.pending_running_reset.set(false);
         self.force_adaptive_next.set(true);
         self.invalidate_all_reuse();
         self.sparse.note_restore(0);
         *self.current_top_k.borrow_mut() = self.config.top_k;
-        *self.epoch.borrow_mut() += 1;
+        *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
+        self.prefix_chain.borrow_mut().reset();
         self.telemetry.borrow_mut().reset();
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.reset()?;
@@ -2319,37 +2785,15 @@ impl StepDormantExecutor {
         Ok(())
     }
 
-    pub(crate) fn reset_running(
-        &self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
-        state: &mut State,
-    ) -> Result<(), EngError> {
-        let max_committed = self
-            .stages
-            .borrow()
-            .iter()
-            .map(|s| s.tracker().num_blocks() * self.config.block_tokens)
-            .max()
-            .unwrap_or(0);
-        if self.is_compacted() {
-            self.expand_state_to_full(ctx, stream, state, max_committed)?;
-        } else {
-            let n_slots = self.stages.borrow().len();
-            for slot in 0..n_slots {
-                let cache = state.cache(slot)?;
-                self.ensure_hot_through(ctx, stream, slot, cache.k, cache.v, max_committed)?;
-            }
-        }
-        *self.epoch.borrow_mut() += 1;
-        // Preserve `sketch_prefix` until the caller either calls `put_back(&kept)` or starts a
-        // new sequence at position 0.
+    pub(crate) fn reset_running(&self) -> Result<(), EngError> {
+        // Preserve KV planes, cold tiers, `prefix_chain`, and `sketch_prefix` until the caller
+        // either calls `put_back(&kept)` or starts a fresh sequence at position 0.
+        self.explicit_token_range.set((0, 0));
         self.pending_running_reset.set(true);
         self.force_adaptive_next.set(true);
         self.invalidate_all_reuse();
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.drain_pending()?;
-            stage.clear_capping_for_running_reset();
         }
         Ok(())
     }
@@ -2361,22 +2805,134 @@ impl StepDormantExecutor {
         state: &mut State,
         kept_rows: usize,
     ) -> Result<(), EngError> {
-        if self.is_compacted() {
-            self.expand_state_to_full(ctx, stream, state, kept_rows)?;
-        } else {
-            let n_slots = self.stages.borrow().len();
-            for slot in 0..n_slots {
-                let cache = state.cache(slot)?;
-                self.ensure_hot_through(ctx, stream, slot, cache.k, cache.v, kept_rows)?;
-            }
-        }
-        *self.epoch.borrow_mut() += 1;
+        self.explicit_token_range.set((0, 0));
         self.pending_running_reset.set(false);
         self.force_adaptive_next.set(true);
         self.invalidate_all_reuse();
+
+        let bt = self.config.block_tokens;
+        let full_blocks = kept_rows / bt;
+        let has_partial_tail = !kept_rows.is_multiple_of(bt);
+        let keep_blocks = kept_rows.div_ceil(bt);
+
+        if self.is_compacted() && kept_rows <= self.config.sink + self.config.recent {
+            self.expand_state_to_full(ctx, stream, state, kept_rows)?;
+        }
+
+        if let Some(compact_vec) = self.compact.borrow_mut().as_mut() {
+            let mut stages = self.stages.borrow_mut();
+            for (slot, (cs, stage)) in compact_vec.iter_mut().zip(stages.iter_mut()).enumerate() {
+                stage.drain_pending()?;
+                for b in keep_blocks..cs.logical_to_phys.len() {
+                    let _ = cs.free_logical(b);
+                }
+                if has_partial_tail
+                    && let Some(BlockResidency::CappedStub { chunk_id }) =
+                        stage.tracker().residency(full_blocks)
+                {
+                    let phys = cs.alloc_phys(full_blocks).ok_or_else(|| {
+                        bad_request(format!(
+                            "compact pool exhausted recalling partial tail block {full_blocks}"
+                        ))
+                    })?;
+                    let cache = state.cache(slot)?;
+                    let planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
+                    let chain = self.prefix_chain.borrow();
+                    let plan = crate::sched::dormant_recall::RecallPlan {
+                        promotions: vec![(full_blocks, chunk_id)],
+                        demotions: Vec::new(),
+                        stall_for_recall: true,
+                        dormant_mass_share: 1.0,
+                        hot_blocks: stage.tracker().hot_blocks() + 1,
+                        capped_blocks: stage.tracker().capped_blocks() - 1,
+                    };
+                    stage.execute_plan_at_versioned(
+                        ctx,
+                        stream,
+                        &planes,
+                        cs.hot_cells,
+                        kept_rows,
+                        &plan,
+                        |b| b,
+                        |_| phys,
+                        |b| chain.block(b).map_or(1, |e| e.version),
+                        false,
+                        true,
+                    )?;
+                    stage.tracker_mut().mark_hot(full_blocks);
+                }
+                stage.rewind_to(kept_rows, false);
+                if has_partial_tail {
+                    stage.tracker_mut().mark_hot(full_blocks);
+                }
+            }
+            let _ = self
+                .prefix_chain
+                .borrow_mut()
+                .rewind_to(kept_rows, |b, prev| self.basis_for_block(b, prev));
+            self.sparse.note_restore(kept_rows);
+            return Ok(());
+        }
+
+        // Uncompacted: do NOT recall cold full blocks `< full_blocks`. Recall only a partial
+        // tail block if `kept_rows` fell inside a currently cold block, then rewind cold tiers.
+        if has_partial_tail {
+            let n_slots = self.stages.borrow().len();
+            for slot in 0..n_slots {
+                let is_tail_capped = {
+                    let stages = self.stages.borrow();
+                    matches!(
+                        stages[slot].tracker().residency(full_blocks),
+                        Some(BlockResidency::CappedStub { .. })
+                    )
+                };
+                if is_tail_capped {
+                    let cache = state.cache(slot)?;
+                    let mut stages = self.stages.borrow_mut();
+                    let stage = &mut stages[slot];
+                    if let Some(BlockResidency::CappedStub { chunk_id }) =
+                        stage.tracker().residency(full_blocks)
+                    {
+                        let scales_offset =
+                            plane_scales_offset(self.full_cache_rows, self.heads_kv, self.head_dim);
+                        let planes = kv_planes_with_bases(cache.k, cache.v, scales_offset);
+                        let chain = self.prefix_chain.borrow();
+                        let plan = crate::sched::dormant_recall::RecallPlan {
+                            promotions: vec![(full_blocks, chunk_id)],
+                            demotions: Vec::new(),
+                            stall_for_recall: true,
+                            dormant_mass_share: 1.0,
+                            hot_blocks: stage.tracker().hot_blocks() + 1,
+                            capped_blocks: stage.tracker().capped_blocks() - 1,
+                        };
+                        stage.execute_plan_at_versioned(
+                            ctx,
+                            stream,
+                            &planes,
+                            self.full_cache_rows,
+                            kept_rows,
+                            &plan,
+                            |b| b,
+                            |b| b,
+                            |b| chain.block(b).map_or(1, |e| e.version),
+                            self.config.zero_evicted,
+                            true,
+                        )?;
+                        stage.tracker_mut().mark_hot(full_blocks);
+                    }
+                }
+            }
+        }
+        let _ = self
+            .prefix_chain
+            .borrow_mut()
+            .rewind_to(kept_rows, |b, prev| self.basis_for_block(b, prev));
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.drain_pending()?;
-            stage.rewind_to(kept_rows, true);
+            stage.rewind_to(kept_rows, false);
+            if has_partial_tail {
+                stage.tracker_mut().mark_hot(full_blocks);
+            }
         }
         self.sparse.note_restore(kept_rows);
         self.demote_and_maybe_compact(ctx, stream, state, kept_rows)
@@ -2513,6 +3069,7 @@ fn copy_block_d2d(
 }
 
 /// Shared step state sizing descriptor for VRAM planning.
+#[derive(Clone, Debug)]
 pub(crate) struct StepPlanSpec {
     pub(crate) family: &'static str,
     pub(crate) delta_slots: usize,
@@ -2523,6 +3080,168 @@ pub(crate) struct StepPlanSpec {
     pub(crate) heads_kv: usize,
     pub(crate) head_dim: usize,
     pub(crate) q8_default_on: bool,
+    /// `(rot_dims, sections, freq_base, factor, original_context)`.
+    pub(crate) rope_params: (usize, [usize; 4], f32, f32, usize),
+    pub(crate) model_digest: [u8; 32],
+    pub(crate) tokenizer_digest: [u8; 32],
+    pub(crate) adapter_digest: [u8; 32],
+    pub(crate) rope_digest: [u8; 32],
+    pub(crate) tenant_scope: [u8; 32],
+}
+
+impl StepPlanSpec {
+    pub(crate) fn from_parts(
+        family: &'static str,
+        slots: [usize; 4],
+        heads: [usize; 3],
+        q8_default_on: bool,
+        rope_params: (usize, [usize; 4], f32, f32, usize),
+    ) -> Self {
+        let [delta_slots, ring_floats, record_floats, attend_slots] = slots;
+        let [heads_q, heads_kv, head_dim] = heads;
+        Self::with_geometry(
+            family,
+            delta_slots,
+            ring_floats,
+            record_floats,
+            attend_slots,
+            heads_q,
+            heads_kv,
+            head_dim,
+            q8_default_on,
+            rope_params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_geometry(
+        family: &'static str,
+        delta_slots: usize,
+        ring_floats: usize,
+        record_floats: usize,
+        attend_slots: usize,
+        heads_q: usize,
+        heads_kv: usize,
+        head_dim: usize,
+        q8_default_on: bool,
+        rope_params: (usize, [usize; 4], f32, f32, usize),
+    ) -> Self {
+        let mut model_h = Sha256::new();
+        model_h.update(b"fifi-step-model-v1");
+        model_h.update(family.as_bytes());
+        model_h.update((heads_q as u64).to_le_bytes());
+        model_h.update((heads_kv as u64).to_le_bytes());
+        model_h.update((head_dim as u64).to_le_bytes());
+        model_h.update((attend_slots as u64).to_le_bytes());
+        model_h.update((delta_slots as u64).to_le_bytes());
+        let model_digest: [u8; 32] = model_h.finalize().into();
+
+        let (rot_dims, rope_sections, freq_base, rope_factor, original_context) = rope_params;
+        let rope_digest = RopeAndLayoutSpec {
+            k_format: q8_format(),
+            v_format: q8_format(),
+            heads_kv,
+            head_dim,
+            block_tokens: BLOCK_TOKENS_DEFAULT,
+            attend_slots,
+            delta_slots,
+            rot_dims,
+            rope_sections,
+            freq_base,
+            rope_factor,
+            original_context,
+        }
+        .digest();
+
+        Self {
+            family,
+            delta_slots,
+            ring_floats,
+            record_floats,
+            attend_slots,
+            heads_q,
+            heads_kv,
+            head_dim,
+            q8_default_on,
+            rope_params,
+            model_digest,
+            tokenizer_digest: Sha256::digest(b"fifi-default-tokenizer-v1").into(),
+            adapter_digest: Sha256::digest(b"fifi-no-adapter-v1").into(),
+            rope_digest,
+            tenant_scope: Sha256::digest(b"fifi-default-tenant-v1").into(),
+        }
+    }
+
+    /// Binds this plan spec to an opened GGUF checkpoint/tokenizer, adapter, and tenant scope.
+    pub(crate) fn apply_gguf_identity(
+        &mut self,
+        header: &GgufHeader,
+        adapter_digest: [u8; 32],
+        tenant_scope: [u8; 32],
+    ) {
+        let (model_digest, tokenizer_digest) = gguf_model_and_tokenizer_digests(header);
+        self.model_digest = model_digest;
+        self.tokenizer_digest = tokenizer_digest;
+        self.adapter_digest = adapter_digest;
+        self.tenant_scope = tenant_scope;
+    }
+
+    pub(crate) fn default_card_tenant_scope(header: &GgufHeader) -> [u8; 32] {
+        let mut scope_h = Sha256::new();
+        scope_h.update(b"fifi-card-tenant-v1");
+        scope_h.update(std::process::id().to_le_bytes());
+        scope_h.update(header.file_len().to_le_bytes());
+        scope_h.finalize().into()
+    }
+
+    pub(crate) fn sync_gguf_identity(
+        &mut self,
+        dormant: Option<&StepDormantExecutor>,
+        header: &GgufHeader,
+        with_card_scope: bool,
+    ) -> Result<(), EngError> {
+        let tenant = if with_card_scope {
+            Self::default_card_tenant_scope(header)
+        } else {
+            self.tenant_scope
+        };
+        self.apply_gguf_identity(header, self.adapter_digest, tenant);
+        if let Some(d) = dormant {
+            d.set_namespace(self.causal_namespace(d.block_tokens()))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn causal_namespace(&self, block_tokens: usize) -> CausalChunkNamespace {
+        let (rot_dims, rope_sections, freq_base, rope_factor, original_context) = self.rope_params;
+        let layout_digest = RopeAndLayoutSpec {
+            k_format: q8_format(),
+            v_format: q8_format(),
+            heads_kv: self.heads_kv,
+            head_dim: self.head_dim,
+            block_tokens,
+            attend_slots: self.attend_slots,
+            delta_slots: self.delta_slots,
+            rot_dims,
+            rope_sections,
+            freq_base,
+            rope_factor,
+            original_context,
+        }
+        .digest();
+        let mut rope_h = Sha256::new();
+        rope_h.update(self.rope_digest);
+        rope_h.update(layout_digest);
+        let rope_and_layout_digest: [u8; 32] = rope_h.finalize().into();
+
+        CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: self.model_digest,
+            tokenizer_digest: self.tokenizer_digest,
+            adapter_digest: self.adapter_digest,
+            rope_and_layout_digest,
+            tenant_scope: self.tenant_scope,
+        })
+    }
 }
 
 pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngError> {
@@ -2611,20 +3330,22 @@ pub(crate) fn plan_step_rows<P>(
     Ok((rows, q8, dormant))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_step_state_and_dormant(
     ctx: &CudaContext,
     spec: &StepPlanSpec,
-    delta_key_dim: usize,
-    delta_value_dim: usize,
-    conv_kernel: usize,
-    hidden: usize,
-    feed_forward: usize,
-    row_splits: usize,
+    state_dims: [usize; 6],
     cache_rows: usize,
     q8_kv: bool,
     dormant_cfg: Option<DormantExecConfig>,
 ) -> Result<(State, Option<StepDormantExecutor>), EngError> {
+    let [
+        delta_key_dim,
+        delta_value_dim,
+        conv_kernel,
+        hidden,
+        feed_forward,
+        row_splits,
+    ] = state_dims;
     attend::check_loop_geometry(
         spec.heads_q,
         spec.heads_kv,
@@ -2656,14 +3377,18 @@ pub(crate) fn open_step_state_and_dormant(
             "FIFI_KV_DORMANT_RECALL=1 requires q8 KV format and group=8, head_dim=256".into(),
         ));
     }
-    let exec = StepDormantExecutor::new(
+    let namespace = spec.causal_namespace(cfg.block_tokens);
+    let exec = StepDormantExecutor::new_with_peer_pool(
         ctx,
         spec.attend_slots,
         spec.heads_q,
         spec.heads_kv,
         spec.head_dim,
         cache_rows,
+        spec.delta_slots,
         cfg,
+        namespace,
+        None,
     )?;
     Ok((state, Some(exec)))
 }
@@ -2726,19 +3451,21 @@ pub(crate) fn le_f32(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_step_core_and_acts(
     ctx: &CudaContext,
-    rows: usize,
-    hidden: usize,
-    feed_forward: usize,
-    proj: usize,
-    conv: usize,
-    value_width: usize,
-    q_width: usize,
-    vocab: usize,
+    widths: [usize; 8],
     nsm: usize,
 ) -> Result<(Core, DeviceBuffer, DeviceBuffer), EngError> {
+    let [
+        rows,
+        hidden,
+        feed_forward,
+        proj,
+        conv,
+        value_width,
+        q_width,
+        vocab,
+    ] = widths;
     let a = OnDevice(ctx);
     let core = Core::new(
         &Zeroed(OnDevice(ctx)),
@@ -2757,4 +3484,177 @@ pub(crate) fn open_step_core_and_acts(
     let q8a = a.zeroed(gemm_q_act_bytes(q_width, rows)?)?;
     let q8f = a.zeroed(gemm_q_act_bytes(feed_forward, rows)?)?;
     Ok((core, q8a, q8f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dormant_config(peer: Option<PeerTierConfig>) -> DormantExecConfig {
+        DormantExecConfig {
+            mode: DormantMode::Exact,
+            block_tokens: 128,
+            sink_blocks: 1,
+            recent_blocks: 1,
+            low_watermark_blocks: 4,
+            high_watermark_blocks: 6,
+            top_k: 256,
+            adaptive_every: 8,
+            min_top_k: 128,
+            max_top_k: 256,
+            target_mass: 0.90,
+            rank: 16,
+            sink: 128,
+            recent: 128,
+            ema_decay: 0.75,
+            stall_threshold: 0.1,
+            zero_evicted: false,
+            compact_vram: false,
+            park_budget_bytes: 16 * 1024 * 1024,
+            nvme_dir: None,
+            nvme_max_bytes: None,
+            peer,
+        }
+    }
+
+    #[test]
+    fn step_dormant_executor_isolates_namespaces_recurrent_basis_raw_embeds_and_shared_peer_pool() {
+        if !crate::kernels::cuda::device_present(
+            "dormant_exec::step_dormant_executor_isolates_namespaces_recurrent_basis_raw_embeds_and_shared_peer_pool",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("primary context");
+        let stream = ctx.stream().expect("stream");
+        let mut spec_a = StepPlanSpec::with_geometry(
+            "qwen",
+            2,
+            256,
+            256,
+            2,
+            16,
+            2,
+            256,
+            true,
+            (64, [11, 11, 10, 0], 1_000_000.0, 1.0, 32768),
+        );
+        spec_a.tokenizer_digest = [0xAA; 32];
+        spec_a.tenant_scope = [0x01; 32];
+        let mut spec_b = spec_a.clone();
+        spec_b.tenant_scope = [0x02; 32];
+
+        let peer_ctx =
+            Rc::new(CudaContext::peer_storage_on(ctx.device()).expect("loopback peer ctx"));
+        let peer_cfg = PeerTierConfig {
+            device: peer_ctx.device(),
+            budget_mib: 64,
+        };
+        let shared_pool = SharedPeerPool::from_existing_ctx(Rc::clone(&peer_ctx), &peer_cfg)
+            .expect("shared peer pool");
+        let budget_bytes = peer_cfg.budget_bytes().unwrap();
+
+        let (mut state_a, _) = open_step_state_and_dormant(
+            &ctx,
+            &spec_a,
+            [128, 128, 4, 256, 512, 1],
+            1024,
+            true,
+            None,
+        )
+        .unwrap();
+        let session_peer_cfg = Some(PeerTierConfig {
+            device: peer_ctx.device(),
+            budget_mib: 32,
+        });
+        let exec_a = StepDormantExecutor::new_with_peer_pool(
+            &ctx,
+            spec_a.attend_slots,
+            spec_a.heads_q,
+            spec_a.heads_kv,
+            spec_a.head_dim,
+            1024,
+            spec_a.delta_slots,
+            test_dormant_config(session_peer_cfg),
+            spec_a.causal_namespace(128),
+            Some(Rc::clone(&shared_pool)),
+        )
+        .expect("session A executor");
+        let exec_b = StepDormantExecutor::new_with_peer_pool(
+            &ctx,
+            spec_b.attend_slots,
+            spec_b.heads_q,
+            spec_b.heads_kv,
+            spec_b.head_dim,
+            1024,
+            spec_b.delta_slots,
+            test_dormant_config(session_peer_cfg),
+            spec_b.causal_namespace(128),
+            Some(Rc::clone(&shared_pool)),
+        )
+        .expect("session B executor");
+        let exec_c = StepDormantExecutor::new_with_peer_pool(
+            &ctx,
+            spec_b.attend_slots,
+            spec_b.heads_q,
+            spec_b.heads_kv,
+            spec_b.head_dim,
+            1024,
+            spec_b.delta_slots,
+            test_dormant_config(session_peer_cfg),
+            spec_b.causal_namespace(128),
+            Some(Rc::clone(&shared_pool)),
+        );
+        assert!(
+            matches!(exec_c, Err(EngError::MemoryPlan(_))),
+            "third 32 MiB session must be rejected by 64 MiB aggregate SharedPeerBudget"
+        );
+
+        assert!(Rc::ptr_eq(
+            exec_a.peer_pool().unwrap(),
+            exec_b.peer_pool().unwrap()
+        ));
+        assert!(shared_pool.budget().allocated_bytes() > 0);
+        assert!(shared_pool.budget().allocated_bytes() <= budget_bytes);
+
+        // Same tokens across tenant A vs tenant B yield distinct ChunkIds; distinct imported
+        // recurrent_basis yields distinct ChunkIds; raw embedding rows never collide with token ids.
+        let toks: Vec<u32> = (0..128).collect();
+        exec_a
+            .note_tokens(&ctx, &stream, &mut state_a, 0, &toks)
+            .unwrap();
+        exec_b
+            .note_tokens(&ctx, &stream, &mut state_a, 0, &toks)
+            .unwrap();
+        let id_a = exec_a.chain_block_id(0, 0).unwrap().0;
+        let id_b = exec_b.chain_block_id(0, 0).unwrap().0;
+        assert_ne!(id_a, id_b);
+
+        exec_a.reset(&ctx, &stream, &mut state_a).unwrap();
+        exec_a.set_recurrent_basis([0x55; 32]);
+        exec_a
+            .note_tokens(&ctx, &stream, &mut state_a, 0, &toks)
+            .unwrap();
+        let id_alt_basis = exec_a.chain_block_id(0, 0).unwrap().0;
+        assert_ne!(id_a, id_alt_basis);
+
+        // Raw embedding feed never collides with token id of its first digest word.
+        exec_a.reset(&ctx, &stream, &mut state_a).unwrap();
+        let raw_row = vec![0.125f32; 8];
+        exec_a
+            .record_decode_token(&ctx, &stream, &mut state_a, 0, None, &raw_row)
+            .unwrap();
+        let id_raw = exec_a.chain_block_id(0, 0).unwrap().0;
+        let d0 = raw_embed_digest(&raw_row);
+        let word0 = u32::from_le_bytes(d0[..4].try_into().unwrap());
+        exec_a.reset(&ctx, &stream, &mut state_a).unwrap();
+        exec_a
+            .record_decode_token(&ctx, &stream, &mut state_a, 0, Some(word0), &[])
+            .unwrap();
+        let id_tok = exec_a.chain_block_id(0, 0).unwrap().0;
+        assert_ne!(id_raw, id_tok);
+
+        drop(exec_a);
+        drop(exec_b);
+        assert_eq!(shared_pool.budget().allocated_bytes(), 0);
+    }
 }

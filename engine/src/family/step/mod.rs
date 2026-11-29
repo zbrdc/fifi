@@ -53,6 +53,11 @@ pub(crate) mod attend;
     reason = "host builds compile and test the certified quantized greedy head; CUDA families adopt it incrementally"
 )]
 pub(crate) mod cert_head;
+#[allow(
+    dead_code,
+    reason = "host builds compile and test causal rolling-prefix chunk identity; CUDA families adopt StepDormantExecutor incrementally"
+)]
+pub(crate) mod chunk_identity;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")

@@ -10,6 +10,13 @@
 //! peer transfers between primary and peer contexts.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(feature = "native-cuda")]
+use std::cell::RefCell;
+#[cfg(feature = "native-cuda")]
+use std::rc::{Rc, Weak};
 
 #[cfg(feature = "native-cuda")]
 use super::dormant_stage::BlockSlice;
@@ -234,10 +241,43 @@ impl PeerSlotIndex {
         Some(self.handle_of(slot_idx))
     }
 
+    /// Looks up the current LRU tail entry without modifying order.
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn peek_lru_chunk(&self) -> Option<(ChunkId, SlotHandle)> {
+        let slot_idx = self.tail?;
+        Some((self.nodes[slot_idx].chunk_id, self.handle_of(slot_idx)))
+    }
+
     /// Pops the least-recently-used resident entry and returns its slot to the free list in O(1).
     pub(crate) fn pop_lru(&mut self) -> Option<EvictedSlot> {
         let slot_idx = self.tail?;
         Some(self.evict_slot(slot_idx))
+    }
+
+    /// Restores an evicted slot back to the LRU tail on error rollback.
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn restore_evicted(&mut self, evicted: EvictedSlot) -> Result<(), EngError> {
+        if evicted.slot_idx >= self.nodes.len() {
+            return Err(bad_request("restore_evicted slot_idx out of bounds"));
+        }
+        if self.nodes[evicted.slot_idx].occupied || self.by_chunk.contains_key(&evicted.chunk_id) {
+            return Err(bad_request(
+                "restore_evicted target slot or chunk_id already occupied",
+            ));
+        }
+        if let Some(pos) = self.free_slots.iter().position(|&s| s == evicted.slot_idx) {
+            self.free_slots.swap_remove(pos);
+        } else {
+            return Err(bad_request("restore_evicted slot_idx not on free list"));
+        }
+        let node = &mut self.nodes[evicted.slot_idx];
+        node.chunk_id = evicted.chunk_id;
+        node.valid_tokens = evicted.valid_tokens;
+        node.payload_bytes = evicted.payload_bytes;
+        node.occupied = true;
+        self.by_chunk.insert(evicted.chunk_id, evicted.slot_idx);
+        self.push_tail(evicted.slot_idx);
+        Ok(())
     }
 
     /// Removes `chunk_id` if resident and returns its slot to the free list in O(1).
@@ -360,12 +400,203 @@ impl PeerSlotIndex {
         self.head = Some(idx);
     }
 
+    fn push_tail(&mut self, idx: usize) {
+        self.nodes[idx].next = None;
+        self.nodes[idx].prev = self.tail;
+        if let Some(old_tail) = self.tail {
+            self.nodes[old_tail].next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+    }
+
     fn move_to_front(&mut self, idx: usize) {
         if self.head == Some(idx) {
             return;
         }
         self.unlink(idx);
         self.push_front(idx);
+    }
+}
+
+/// Computes `(capacity_slots, slot_stride_bytes)` per stage by partitioning `config.budget_bytes()`
+/// evenly across `layouts`, failing closed before allocation if any stage cannot hold one block.
+pub(crate) fn plan_partitioned_capacities(
+    layouts: &[BlockPlaneLayout],
+    config: &PeerTierConfig,
+) -> Result<Vec<(usize, usize)>, EngError> {
+    plan_partitioned_capacities_for_bytes(layouts, config.budget_bytes()?)
+}
+
+fn plan_partitioned_capacities_for_bytes(
+    layouts: &[BlockPlaneLayout],
+    total_budget_bytes: usize,
+) -> Result<Vec<(usize, usize)>, EngError> {
+    if layouts.is_empty() {
+        return Err(bad_request("layouts must be non-empty"));
+    }
+    let per_stage_budget = total_budget_bytes / layouts.len();
+    let mut plans = Vec::with_capacity(layouts.len());
+    for layout in layouts {
+        plans.push(PeerSlotIndex::plan_capacity(layout, per_stage_budget)?);
+    }
+    Ok(plans)
+}
+
+/// RAII byte reservation against a [`SharedPeerBudget`]. Releases its reserved bytes on `Drop`.
+#[derive(Debug)]
+pub(crate) struct PeerBudgetReservation {
+    allocated_bytes: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl PeerBudgetReservation {
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn split(mut self, parts: &[usize]) -> Result<Vec<Self>, EngError> {
+        let sum: usize = parts
+            .iter()
+            .try_fold(0usize, |acc, &p| acc.checked_add(p))
+            .ok_or_else(|| bad_request("split reservation bytes overflow usize"))?;
+        if sum != self.bytes {
+            return Err(bad_request(format!(
+                "split reservation sum ({sum}) does not match reserved ({})",
+                self.bytes
+            )));
+        }
+        let shared = Arc::clone(&self.allocated_bytes);
+        self.bytes = 0;
+        Ok(parts
+            .iter()
+            .map(|&bytes| Self {
+                allocated_bytes: Arc::clone(&shared),
+                bytes,
+            })
+            .collect())
+    }
+}
+
+impl Drop for PeerBudgetReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.allocated_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Shared aggregate byte budget across all layers and sessions targeting one peer CUDA device.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedPeerBudget {
+    device: usize,
+    total_budget_bytes: usize,
+    allocated_bytes: Arc<AtomicUsize>,
+}
+
+impl SharedPeerBudget {
+    pub(crate) fn new(config: &PeerTierConfig) -> Result<Self, EngError> {
+        let total_budget_bytes = config.budget_bytes()?;
+        Ok(Self {
+            device: config.device,
+            total_budget_bytes,
+            allocated_bytes: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    pub(crate) fn device(&self) -> usize {
+        self.device
+    }
+
+    pub(crate) fn total_budget_bytes(&self) -> usize {
+        self.total_budget_bytes
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        self.total_budget_bytes
+            .saturating_sub(self.allocated_bytes())
+    }
+
+    /// Atomically reserves `bytes` from the shared peer budget, failing closed with `MemoryPlan`
+    /// if the aggregate allocation would exceed `total_budget_bytes`.
+    pub(crate) fn try_reserve(&self, bytes: usize) -> Result<PeerBudgetReservation, EngError> {
+        if bytes == 0 {
+            return Err(bad_request("peer budget reservation bytes must be nonzero"));
+        }
+        let mut cur = self.allocated_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur
+                .checked_add(bytes)
+                .filter(|&n| n <= self.total_budget_bytes)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan(format!(
+                        "peer_tier: aggregate peer budget exhausted (requested {bytes} B, remaining {} B of {} B on device {})",
+                        self.total_budget_bytes.saturating_sub(cur),
+                        self.total_budget_bytes,
+                        self.device,
+                    ))
+                })?;
+            match self.allocated_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(PeerBudgetReservation {
+                        allocated_bytes: Arc::clone(&self.allocated_bytes),
+                        bytes,
+                    });
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+}
+
+/// Partitioned per-stage `(slab_slots, slot_stride_bytes)` plans and budget reservations.
+pub(crate) type PartitionedReservations = (Vec<(usize, usize)>, Vec<PeerBudgetReservation>);
+
+impl SharedPeerBudget {
+    /// Partitions `session_cap_bytes` (or full `total_budget_bytes` when `None`) across `layouts`
+    /// and atomically reserves the aggregate slab bytes from this shared budget.
+    pub(crate) fn reserve_partitioned_with_cap(
+        &self,
+        layouts: &[BlockPlaneLayout],
+        session_cap_bytes: Option<usize>,
+    ) -> Result<PartitionedReservations, EngError> {
+        let budget_for_session = session_cap_bytes.unwrap_or(self.total_budget_bytes);
+        let plans = plan_partitioned_capacities_for_bytes(layouts, budget_for_session)?;
+        let part_bytes: Vec<usize> = plans
+            .iter()
+            .map(|&(slots, stride)| {
+                slots
+                    .checked_mul(stride)
+                    .ok_or_else(|| bad_request("peer slab byte size overflows usize"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let total_bytes: usize = part_bytes
+            .iter()
+            .try_fold(0usize, |acc, &b| acc.checked_add(b))
+            .ok_or_else(|| bad_request("total peer slab bytes overflow usize"))?;
+        let reservation = self.try_reserve(total_bytes)?;
+        let per_stage = reservation.split(&part_bytes)?;
+        Ok((plans, per_stage))
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn reserve_partitioned(
+        &self,
+        layouts: &[BlockPlaneLayout],
+    ) -> Result<PartitionedReservations, EngError> {
+        self.reserve_partitioned_with_cap(layouts, None)
     }
 }
 
@@ -385,6 +616,155 @@ pub(crate) struct ParkOutcome {
     pub(crate) spilled: Option<SpilledPeerBlock>,
 }
 
+/// Shared peer-device pool owning a single [`CudaContext`] and aggregate [`SharedPeerBudget`]
+/// across all attention stages and sessions.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct SharedPeerPool {
+    peer_ctx: Rc<CudaContext>,
+    budget: SharedPeerBudget,
+}
+
+#[cfg(feature = "native-cuda")]
+thread_local! {
+    // Keyed by `(primary_device, peer_device)` so concurrent sessions on the same card share one
+    // peer adapter lease (respecting `MAX_LEASES = 2`) and one aggregate peer budget.
+    static PEER_POOLS: RefCell<HashMap<(usize, usize), Weak<SharedPeerPool>>> =
+        RefCell::new(HashMap::new());
+}
+
+#[cfg(feature = "native-cuda")]
+impl SharedPeerPool {
+    /// Opens one peer [`CudaContext`] on `config.device` and initializes the shared aggregate
+    /// [`SharedPeerBudget`].
+    pub(crate) fn new(config: &PeerTierConfig) -> Result<Self, EngError> {
+        let budget = SharedPeerBudget::new(config)?;
+        let peer_ctx = Rc::new(CudaContext::peer_storage_on(config.device)?);
+        Ok(Self { peer_ctx, budget })
+    }
+
+    /// Reuses an existing active [`SharedPeerPool`] for `(primary_device, config.device)` on the
+    /// current thread, or opens and registers one if none is currently alive.
+    pub(crate) fn get_or_open(
+        primary_device: usize,
+        config: &PeerTierConfig,
+    ) -> Result<Rc<Self>, EngError> {
+        let requested_bytes = config.budget_bytes()?;
+        let key = (primary_device, config.device);
+        let existing = PEER_POOLS.with(|map| {
+            let mut map = map.borrow_mut();
+            if let Some(weak) = map.get(&key) {
+                if let Some(pool) = weak.upgrade() {
+                    return Some(pool);
+                }
+                map.remove(&key);
+            }
+            None
+        });
+        if let Some(pool) = existing {
+            if pool.budget().total_budget_bytes() != requested_bytes {
+                return Err(bad_request(format!(
+                    "conflicting active peer tier budget on ({primary_device}, {}): active {} B != requested {requested_bytes} B",
+                    config.device,
+                    pool.budget().total_budget_bytes()
+                )));
+            }
+            return Ok(pool);
+        }
+        let pool = Rc::new(Self::new(config)?);
+        PEER_POOLS.with(|map| {
+            map.borrow_mut().insert(key, Rc::downgrade(&pool));
+        });
+        Ok(pool)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_existing_ctx(
+        peer_ctx: Rc<CudaContext>,
+        config: &PeerTierConfig,
+    ) -> Result<Rc<Self>, EngError> {
+        let budget = SharedPeerBudget::new(config)?;
+        Ok(Rc::new(Self { peer_ctx, budget }))
+    }
+
+    pub(crate) fn peer_ctx(&self) -> &Rc<CudaContext> {
+        &self.peer_ctx
+    }
+
+    pub(crate) fn budget(&self) -> &SharedPeerBudget {
+        &self.budget
+    }
+
+    /// Allocates partitioned [`PeerKvTier`] instances for `layouts` charged against this pool's
+    /// shared aggregate budget, retaining a pool handle so all active sessions keep sharing it.
+    pub(crate) fn allocate_shared_tiers(
+        self: &Rc<Self>,
+        primary_ctx: &CudaContext,
+        layouts: &[BlockPlaneLayout],
+        session_cap_bytes: Option<usize>,
+    ) -> Result<Vec<PeerKvTier>, EngError> {
+        self.allocate_tiers_mode(primary_ctx, layouts, session_cap_bytes, false, Some(self))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocate_shared_tiers_loopback(
+        self: &Rc<Self>,
+        primary_ctx: &CudaContext,
+        layouts: &[BlockPlaneLayout],
+        session_cap_bytes: Option<usize>,
+    ) -> Result<Vec<PeerKvTier>, EngError> {
+        self.allocate_tiers_mode(primary_ctx, layouts, session_cap_bytes, true, Some(self))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocate_tiers(
+        &self,
+        primary_ctx: &CudaContext,
+        layouts: &[BlockPlaneLayout],
+        session_cap_bytes: Option<usize>,
+    ) -> Result<Vec<PeerKvTier>, EngError> {
+        self.allocate_tiers_mode(primary_ctx, layouts, session_cap_bytes, false, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocate_tiers_loopback(
+        &self,
+        primary_ctx: &CudaContext,
+        layouts: &[BlockPlaneLayout],
+        session_cap_bytes: Option<usize>,
+    ) -> Result<Vec<PeerKvTier>, EngError> {
+        self.allocate_tiers_mode(primary_ctx, layouts, session_cap_bytes, true, None)
+    }
+
+    fn allocate_tiers_mode(
+        &self,
+        primary_ctx: &CudaContext,
+        layouts: &[BlockPlaneLayout],
+        session_cap_bytes: Option<usize>,
+        allow_same_device_loopback: bool,
+        pool_ref: Option<&Rc<Self>>,
+    ) -> Result<Vec<PeerKvTier>, EngError> {
+        let (plans, reservations) = self
+            .budget
+            .reserve_partitioned_with_cap(layouts, session_cap_bytes)?;
+        let mut tiers = Vec::with_capacity(layouts.len());
+        for ((layout, (capacity_slots, _)), reservation) in
+            layouts.iter().zip(plans).zip(reservations)
+        {
+            let mut tier = PeerKvTier::with_slots_mode(
+                primary_ctx,
+                &self.peer_ctx,
+                layout.clone(),
+                capacity_slots,
+                allow_same_device_loopback,
+            )?;
+            tier.reservation = Some(reservation);
+            tier._pool = pool_ref.map(Rc::clone);
+            tiers.push(tier);
+        }
+        Ok(tiers)
+    }
+}
+
 /// Secondary-GPU KV block cache backed by a fixed slab `DeviceBuffer` on `peer_ctx`.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct PeerKvTier {
@@ -398,6 +778,8 @@ pub(crate) struct PeerKvTier {
     telemetry: PeerTierTelemetry,
     primary_device: usize,
     peer_device: usize,
+    reservation: Option<PeerBudgetReservation>,
+    _pool: Option<Rc<SharedPeerPool>>,
 }
 
 #[cfg(feature = "native-cuda")]
@@ -424,7 +806,21 @@ impl PeerKvTier {
         Self::with_slots_mode(primary_ctx, peer_ctx, layout, capacity_slots, false)
     }
 
+    /// Reuses (or opens) ONE shared [`SharedPeerPool`] for `(primary_ctx.device(), config.device)`
+    /// and partitions `config.budget_bytes()` across `layouts`.
+    pub(crate) fn open_shared_partitioned(
+        primary_ctx: &CudaContext,
+        layouts: &[BlockPlaneLayout],
+        config: &PeerTierConfig,
+    ) -> Result<(Rc<CudaContext>, Vec<Self>), EngError> {
+        let _ = plan_partitioned_capacities(layouts, config)?;
+        let pool = SharedPeerPool::get_or_open(primary_ctx.device(), config)?;
+        let tiers = pool.allocate_shared_tiers(primary_ctx, layouts, None)?;
+        Ok((Rc::clone(pool.peer_ctx()), tiers))
+    }
+
     /// Opens a lightweight peer context from `config` and constructs a [`PeerKvTier`] on it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_from_config(
         primary_ctx: &CudaContext,
         layout: BlockPlaneLayout,
@@ -500,7 +896,13 @@ impl PeerKvTier {
             telemetry: PeerTierTelemetry::default(),
             primary_device,
             peer_device,
+            reservation: None,
+            _pool: None,
         })
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.index.is_full()
     }
 
     pub(crate) fn layout(&self) -> &BlockPlaneLayout {
@@ -509,6 +911,11 @@ impl PeerKvTier {
 
     pub(crate) fn capacity_slots(&self) -> usize {
         self.index.capacity_slots()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn slab_bytes(&self) -> usize {
+        self.index.slab_bytes()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -642,45 +1049,41 @@ impl PeerKvTier {
             .wait_peer_event(&self.primary_ready_event)?;
 
         let mut spilled_victim_bytes = 0usize;
-        let mut did_spill = false;
+        let mut evicted_victim = None;
         let spilled = if self.index.is_full() {
-            let victim = self.index.pop_lru().expect("full index has LRU tail");
-            did_spill = true;
-            if capture_spill {
-                let res = self.capture_victim_spill(peer_ctx, victim);
-                match res {
-                    Ok(spilled_block) => {
-                        spilled_victim_bytes = victim.payload_bytes;
-                        Some(spilled_block)
-                    }
-                    Err(err) => {
-                        let s = self.index.reserve_free_slot().expect("popped victim slot");
-                        let _ = self.index.commit_slot(
-                            s,
-                            victim.chunk_id,
-                            victim.valid_tokens,
-                            victim.payload_bytes,
-                        );
-                        return Err(err);
-                    }
-                }
+            let captured = if capture_spill {
+                let (victim_chunk_id, victim_slot) = self
+                    .index
+                    .peek_lru_chunk()
+                    .expect("full index has LRU tail");
+                spilled_victim_bytes = victim_slot.payload_bytes;
+                Some(self.capture_slot_spill(peer_ctx, victim_chunk_id, victim_slot)?)
             } else {
                 None
-            }
+            };
+            evicted_victim = self.index.pop_lru();
+            captured
         } else {
             None
         };
 
-        let slot_idx = self
-            .index
-            .reserve_free_slot()
-            .ok_or_else(|| bad_request("no free peer slot available after LRU eviction"))?;
+        let Some(slot_idx) = self.index.reserve_free_slot() else {
+            if let Some(victim) = evicted_victim {
+                let _ = self.index.restore_evicted(victim);
+            }
+            return Err(bad_request(
+                "no free peer slot available after LRU eviction",
+            ));
+        };
         let slot_offset = slot_idx * self.index.slot_stride_bytes();
 
         if let Err(err) =
             self.enqueue_h2p_slices_at(primary_ctx, peer_ctx, planes, &slices, slot_offset)
         {
             self.index.release_reserved_slot(slot_idx);
+            if let Some(victim) = evicted_victim {
+                let _ = self.index.restore_evicted(victim);
+            }
             return Err(err);
         }
 
@@ -689,8 +1092,12 @@ impl PeerKvTier {
             .commit_slot(slot_idx, chunk_id, valid_tokens, total_bytes)
         {
             self.index.release_reserved_slot(slot_idx);
+            if let Some(victim) = evicted_victim {
+                let _ = self.index.restore_evicted(victim);
+            }
             return Err(err);
         }
+        let did_spill = evicted_victim.is_some();
         if did_spill {
             self.telemetry.blocks_spilled_from_peer += 1;
             self.telemetry.bytes_spilled_from_peer += spilled_victim_bytes as u64;
@@ -705,10 +1112,23 @@ impl PeerKvTier {
         })
     }
 
-    fn capture_victim_spill(
+    /// Reads the current LRU tail victim into host staging without removing it from the peer index.
+    pub(crate) fn peek_and_capture_lru_spill(
         &mut self,
         peer_ctx: &CudaContext,
-        victim: EvictedSlot,
+    ) -> Result<Option<SpilledPeerBlock>, EngError> {
+        let Some((victim_chunk_id, victim_slot)) = self.index.peek_lru_chunk() else {
+            return Ok(None);
+        };
+        self.capture_slot_spill(peer_ctx, victim_chunk_id, victim_slot)
+            .map(Some)
+    }
+
+    fn capture_slot_spill(
+        &mut self,
+        peer_ctx: &CudaContext,
+        chunk_id: ChunkId,
+        victim: SlotHandle,
     ) -> Result<SpilledPeerBlock, EngError> {
         let src = self.slab.range(victim.byte_offset, victim.payload_bytes)?;
         peer_ctx.copy_to_pinned(&self.peer_stream, src, &mut self.spill_pinned, 0)?;
@@ -717,7 +1137,7 @@ impl PeerKvTier {
         let mut payload = vec![0u8; victim.payload_bytes];
         self.spill_pinned.read(0, &mut payload)?;
         Ok(SpilledPeerBlock {
-            chunk_id: victim.chunk_id,
+            chunk_id,
             valid_tokens: victim.valid_tokens,
             payload,
         })
@@ -1013,6 +1433,24 @@ mod tests {
     }
 
     #[test]
+    fn slot_index_restore_evicted_preserves_lru_tail() {
+        let mut index = PeerSlotIndex::new(2, 4096).unwrap();
+        let s0 = index.reserve_free_slot().unwrap();
+        index.commit_slot(s0, chunk_id(1), 128, 4096).unwrap();
+        let s1 = index.reserve_free_slot().unwrap();
+        index.commit_slot(s1, chunk_id(2), 128, 4096).unwrap();
+        assert_eq!(index.peek_lru_chunk().unwrap().0, chunk_id(1));
+
+        let evicted = index.pop_lru().unwrap();
+        assert_eq!(evicted.chunk_id, chunk_id(1));
+        index.restore_evicted(evicted).unwrap();
+        assert!(index.is_full());
+        assert_eq!(index.peek_lru_chunk().unwrap().0, chunk_id(1));
+        assert_eq!(index.pop_lru().unwrap().chunk_id, chunk_id(1));
+        assert_eq!(index.pop_lru().unwrap().chunk_id, chunk_id(2));
+    }
+
+    #[test]
     fn layout_byte_accounting_across_int8_and_asymmetric_layouts() {
         let int8_g32 = KvFormat::Int8 {
             group: 32,
@@ -1038,6 +1476,68 @@ mod tests {
             PeerSlotIndex::plan_capacity(&q8, stride - 1),
             Err(EngError::MemoryPlan(_))
         ));
+    }
+
+    #[test]
+    fn shared_peer_budget_caps_10_layers_and_multiple_sessions_under_64_mib() {
+        let int8_g32 = KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        };
+        let layout = BlockPlaneLayout::symmetric(int8_g32, shape(), 4096, 128).unwrap();
+        let layouts = vec![layout.clone(); 10];
+        let cfg = PeerTierConfig {
+            device: 0,
+            budget_mib: 64,
+        };
+        let budget_bytes = cfg.budget_bytes().unwrap();
+        assert_eq!(budget_bytes, 64 * 1024 * 1024);
+
+        // Single 10-layer allocation caps aggregate slab bytes at <= 64 MiB (never 10 * 64 MiB).
+        let plans = plan_partitioned_capacities(&layouts, &cfg).unwrap();
+        let total_slab_bytes: usize = plans.iter().map(|&(slots, stride)| slots * stride).sum();
+        assert!(total_slab_bytes <= budget_bytes);
+        assert!(total_slab_bytes > 0);
+
+        // Fail closed before allocating when total budget cannot fund 1 block per stage.
+        let tiny_cfg = PeerTierConfig {
+            device: 0,
+            budget_mib: 1,
+        };
+        assert!(matches!(
+            plan_partitioned_capacities(&layouts, &tiny_cfg),
+            Err(EngError::MemoryPlan(_))
+        ));
+
+        // Multi-session aggregate enforcement on one SharedPeerBudget:
+        let shared = SharedPeerBudget::new(&cfg).unwrap();
+        let (s1_plans, s1_res) = shared
+            .reserve_partitioned_with_cap(&layouts, Some(32 * 1024 * 1024))
+            .unwrap();
+        let s1_bytes: usize = s1_plans.iter().map(|&(s, st)| s * st).sum();
+        assert!(s1_bytes <= 32 * 1024 * 1024);
+        assert_eq!(shared.allocated_bytes(), s1_bytes);
+
+        let (s2_plans, _s2_res) = shared
+            .reserve_partitioned_with_cap(&layouts, Some(32 * 1024 * 1024))
+            .unwrap();
+        let s2_bytes: usize = s2_plans.iter().map(|&(s, st)| s * st).sum();
+        assert!(s1_bytes + s2_bytes <= budget_bytes);
+        assert_eq!(shared.allocated_bytes(), s1_bytes + s2_bytes);
+
+        // Session 3 requesting another 32 MiB must fail closed with MemoryPlan.
+        assert!(matches!(
+            shared.reserve_partitioned_with_cap(&layouts, Some(32 * 1024 * 1024)),
+            Err(EngError::MemoryPlan(_))
+        ));
+
+        // Dropping Session 1 releases its aggregate reservation for Session 3.
+        drop(s1_res);
+        assert_eq!(shared.allocated_bytes(), s2_bytes);
+        let (_s3_plans, _s3_res) = shared
+            .reserve_partitioned_with_cap(&layouts, Some(32 * 1024 * 1024))
+            .unwrap();
+        assert!(shared.allocated_bytes() <= budget_bytes);
     }
 }
 
@@ -1460,5 +1960,72 @@ mod cuda_tests {
         assert_eq!(tier.len(), 0);
         assert!(!tier.contains(&cid));
         assert_eq!(tier.telemetry(), PeerTierTelemetry::default());
+    }
+
+    #[test]
+    fn shared_peer_pool_partitions_10_layers_and_multiple_sessions_under_aggregate_budget() {
+        if !device_present(
+            "peer_tier::shared_peer_pool_partitions_10_layers_and_multiple_sessions_under_aggregate_budget",
+        ) {
+            return;
+        }
+        let primary = CudaContext::new().expect("primary context");
+        let count = device_count().expect("device count");
+        let use_p2p = if count >= 2 {
+            let facts = peer::probe_device_set(&[0, 1]).expect("probe [0, 1]");
+            facts[0].can_access[1] && facts[1].can_access[0]
+        } else {
+            false
+        };
+        let cfg = PeerTierConfig {
+            device: if use_p2p { 1 } else { 0 },
+            budget_mib: 64,
+        };
+        let budget_bytes = cfg.budget_bytes().unwrap();
+        let layout = int8_g32_layout(512, 128);
+        let layouts = vec![layout; 10];
+        let pool = SharedPeerPool::get_or_open(primary.device(), &cfg).expect("shared peer pool");
+        let pool_again =
+            SharedPeerPool::get_or_open(primary.device(), &cfg).expect("shared peer pool reuse");
+        assert!(
+            Rc::ptr_eq(&pool, &pool_again),
+            "second session on same device pair must reuse one SharedPeerPool (respecting MAX_LEASES=2)"
+        );
+
+        let s1_tiers = if use_p2p {
+            pool.allocate_shared_tiers(&primary, &layouts, Some(32 * 1024 * 1024))
+                .unwrap()
+        } else {
+            pool.allocate_shared_tiers_loopback(&primary, &layouts, Some(32 * 1024 * 1024))
+                .unwrap()
+        };
+        let s1_total: usize = s1_tiers.iter().map(PeerKvTier::slab_bytes).sum();
+        assert!(s1_total <= 32 * 1024 * 1024);
+        assert_eq!(pool.budget().allocated_bytes(), s1_total);
+
+        let s2_tiers = if use_p2p {
+            pool_again
+                .allocate_shared_tiers(&primary, &layouts, Some(32 * 1024 * 1024))
+                .unwrap()
+        } else {
+            pool_again
+                .allocate_shared_tiers_loopback(&primary, &layouts, Some(32 * 1024 * 1024))
+                .unwrap()
+        };
+        let s2_total: usize = s2_tiers.iter().map(PeerKvTier::slab_bytes).sum();
+        assert!(s1_total + s2_total <= budget_bytes);
+        assert_eq!(pool.budget().allocated_bytes(), s1_total + s2_total);
+
+        let overflow = if use_p2p {
+            pool_again.allocate_shared_tiers(&primary, &layouts, Some(32 * 1024 * 1024))
+        } else {
+            pool_again.allocate_shared_tiers_loopback(&primary, &layouts, Some(32 * 1024 * 1024))
+        };
+        assert!(matches!(overflow, Err(EngError::MemoryPlan(_))));
+
+        drop(s1_tiers);
+        assert_eq!(pool.budget().allocated_bytes(), s2_total);
+        drop(s2_tiers);
+        assert_eq!(pool.budget().allocated_bytes(), 0);
     }
 }

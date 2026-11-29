@@ -240,19 +240,18 @@ impl<'a> LoopStep<'a> {
     }
 
     fn plan_spec(model: &Model) -> StepPlanSpec {
-        let s = &model.shape;
-        let (_, slots) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
-        StepPlanSpec {
-            family: model.family,
-            delta_slots: slots.delta,
-            ring_floats: s.conv_dim() * (s.conv_kernel - 1),
-            record_floats: s.delta_value_heads * s.delta_key_dim * s.delta_value_dim,
-            attend_slots: slots.attend,
-            heads_q: s.heads_q,
-            heads_kv: s.heads_kv,
-            head_dim: s.head_dim,
-            q8_default_on: model.family == "qwen" && model.experts.is_some(),
-        }
+        let (s, r) = (&model.shape, &model.rope);
+        let (_, sl) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+        let q8 = model.family == "qwen" && model.experts.is_some();
+        let oc = r.original_context;
+        let rp = (r.dims, r.sections, r.freq_base, r.factor, oc);
+        let rec = s.delta_value_heads * s.delta_key_dim * s.delta_value_dim;
+        let a = [sl.delta, s.conv_dim() * (s.conv_kernel - 1), rec, sl.attend];
+        StepPlanSpec::from_parts(model.family, a, [s.heads_q, s.heads_kv, s.head_dim], q8, rp)
+    }
+
+    pub(crate) fn configure_dormant_identity(&mut self, h: &crate::weights::GgufHeader, card: bool) -> Result<(), EngError> {
+        self.spec.sync_gguf_identity(self.dormant.as_ref(), h, card)
     }
 
     /// The device bytes each cached position of `model` takes: the key and value planes of its
@@ -378,30 +377,16 @@ impl<'a> LoopStep<'a> {
             conv_dim: shape.conv_dim(),
         };
         let (layers, _) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
-        let moe = open_step_moe(
-            &ctx,
-            model.experts,
-            h,
-            shape.feed_forward,
-            prefill::PREFILL_ROWS,
-        )?;
+        let nr = prefill::PREFILL_ROWS;
+        let moe = open_step_moe(&ctx, model.experts, h, shape.feed_forward, nr)?;
         layers
             .iter()
             .try_for_each(|layer| layer.check(&map, dims, Some(attn_dims)))?;
         let spec = Self::plan_spec(model);
-        let (state, dormant) = open_step_state_and_dormant(
-            &ctx,
-            &spec,
-            shape.delta_key_dim,
-            shape.delta_value_dim,
-            shape.conv_kernel,
-            h,
-            shape.feed_forward,
-            attn_dims.row_splits,
-            cache_rows,
-            q8_kv,
-            dormant_cfg,
-        )?;
+        let (d, a, ff) = (dims, attn_dims, shape.feed_forward);
+        let dg = [d.key_dim, d.value_dim, d.conv_kernel, h, ff, a.row_splits];
+        let (state, dormant) =
+            open_step_state_and_dormant(&ctx, &spec, dg, cache_rows, q8_kv, dormant_cfg)?;
         Ok(Self {
             stream: ctx.stream()?,
             layers,
@@ -443,6 +428,14 @@ impl<'a> LoopStep<'a> {
     /// Enqueues the trunk and the head; the caller drains and reads [`Self::logits_row`].
     pub(crate) fn decode(&mut self, embed_row: &[f32], pos: usize) -> Result<(), EngError> {
         self.decode_inner(embed_row, pos, None)
+    }
+
+    pub(crate) fn note_dormant_tokens(&mut self, p0: usize, toks: &[u32]) -> Result<(), EngError> {
+        self.dormant.as_ref().map_or(Ok(()), |d| d.note_tokens(&self.ctx, &self.stream, &mut self.state, p0, toks))
+    }
+
+    fn record_tok(&mut self, pos: usize, tok: Option<u32>, row: &[f32]) -> Result<(), EngError> {
+        self.dormant.as_ref().map_or(Ok(()), |d| d.record_decode_token(&self.ctx, &self.stream, &mut self.state, pos, tok, row))
     }
 
     /// The parity rig's twin: also snapshots the residual row after every visit.
@@ -506,6 +499,7 @@ impl<'a> LoopStep<'a> {
             ));
         }
         ensure_rows(pos, 1, self.cache_rows)?;
+        self.record_tok(pos, None, embed_row)?;
         if trace.is_some() {
             self.walk(&le_f32(embed_row), 1, pos, trace)?;
             self.head(0, self.dq)?;
@@ -556,13 +550,9 @@ impl<'a> LoopStep<'a> {
     /// Allocates multi-layout CUDA verify graphs, on-device per-row recurrent checkpoints,
     /// device tap staging, and batched verify logits/argmax scratch up to `max_drafts + 1` rows.
     pub(crate) fn enable_verify_spec(&mut self, max_drafts: usize) -> Result<(), EngError> {
-        self.verify_spec = Some(VerifySpecState::allocate(
-            &self.ctx,
-            &self.state,
-            max_drafts,
-            self.shape.hidden,
-            self.shape.vocab,
-        )?);
+        let s = &self.shape;
+        let v = VerifySpecState::allocate(&self.ctx, &self.state, max_drafts, s.hidden, s.vocab)?;
+        self.verify_spec = Some(v);
         Ok(())
     }
 
@@ -601,6 +591,7 @@ impl<'a> LoopStep<'a> {
         if self.tail_vocab != vocab {
             (self.tail_replay, self.tail_vocab) = (Replay::default(), vocab);
         }
+        self.record_tok(pos, Some(token), &[])?;
         self.exec_decode_step(pos, true, |s| {
             let tail = s.tail.as_ref().expect("checked tail");
             let row = s.rows.core.resid[0].range(0, h * 4)?;
@@ -702,7 +693,7 @@ impl<'a> LoopStep<'a> {
     /// returns to a kept state finds its rows below that position.
     pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
         if let Some(d) = &self.dormant {
-            d.reset_running(&self.ctx, &self.stream, &mut self.state)?;
+            d.reset_running()?;
             self.forget_records();
         }
         keep::reset_running(&self.state, &self.stream)?;
@@ -895,8 +886,7 @@ impl<'a> LoopStep<'a> {
                     out.push((Carried::V(il), cache.v, 0, plane));
                 }
                 Mixer::Delta { slot, .. } => {
-                    let rec =
-                        shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim;
+                    let rec = shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim;
                     let ring = shape.conv_dim() * (shape.conv_kernel - 1);
                     let (rings, records) = self.state.delta_buffers()?;
                     out.push((Carried::Rec(il), records, *slot * rec * 4, rec * 4));

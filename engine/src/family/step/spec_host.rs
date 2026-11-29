@@ -19,6 +19,7 @@ use crate::family::speculate::dflash2::Dflash2Drafter;
 use crate::family::speculate::driver::{Speculator, TargetConditioning};
 use crate::family::speculate::planner::{VerifyCostModel, VerifyStepKind};
 use crate::family::speculate::taps::{FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec};
+use crate::family::step::dormant_exec::{DormantParts, StepDormantExecutor};
 use crate::family::step::replay::ReplayTable;
 use crate::family::step::rows::{Norm, StepIo, q8};
 use crate::family::step::state::{DeltaCheckpoints, State};
@@ -27,7 +28,7 @@ use crate::kernels::cuda::resident::argmax_rows::{
     ArgmaxRowsCall, MAX_ARGMAX_ROWS, argmax_rows_part_bytes, window_result_bytes,
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream, NativeWeight};
-use crate::weights::GgufWeights;
+use crate::weights::{GgufHeader, GgufWeights};
 
 const F32: usize = size_of::<f32>();
 /// Default VRAM node budget for multi-layout verify CUDA graphs (10 KiB/node × ~25k nodes).
@@ -349,6 +350,27 @@ pub(crate) trait StepModelHost: crate::family::step::recipe::Model {
             spec.set_graphs_enabled(enabled);
         }
     }
+    fn host_dormant_parts(&mut self) -> Option<DormantParts<'_>> {
+        let _ = StepDormantExecutor::per_position_bytes;
+        None
+    }
+}
+
+fn prepare_dormant_verify_window<M: StepModelHost>(
+    model: &mut M,
+    embed_rows: &[f32],
+    m: usize,
+    pos: usize,
+) -> Result<(), EngError> {
+    let h = model.hidden();
+    let Some((ctx, stream, state, d)) = model.host_dormant_parts() else {
+        return Ok(());
+    };
+    if m == 1 {
+        d.record_decode_token(ctx, stream, state, pos, None, embed_rows)
+    } else {
+        d.expand_for_prefill(ctx, stream, state, pos, embed_rows, h)
+    }
 }
 
 fn check_embed_rows(embed_rows: &[f32], h: usize) -> Result<usize, EngError> {
@@ -511,13 +533,19 @@ pub(crate) fn feed_tapped_model<M: StepModelHost>(
     taps: &mut FeatureTapBuffer,
 ) -> Result<(), EngError> {
     let h = model.hidden();
-    let _ = check_embed_rows(embed_rows, h)?;
+    let total_rows = check_embed_rows(embed_rows, h)?;
+    if let Some((ctx, stream, state, d)) = model.host_dormant_parts() {
+        d.expand_for_prefill(ctx, stream, state, pos, embed_rows, h)?;
+    }
     let piece = model.host_prefill_piece()?;
     for (chunk, rows) in embed_rows.chunks(piece * h).enumerate() {
         let m = rows.len() / h;
         let chunk_pos = pos + chunk * piece;
         if chunk_pos.saturating_add(m) <= taps.prefill_skip_until() {
             walk_untapped_host(model, rows, m, chunk_pos)?;
+            if let Some((_, _, _, d)) = model.host_dormant_parts() {
+                d.note_prefill_chunk(chunk_pos, m);
+            }
             taps.push_skipped(m);
             continue;
         }
@@ -537,7 +565,13 @@ pub(crate) fn feed_tapped_model<M: StepModelHost>(
                 Some(taps),
             )?;
         }
+        if let Some((_, _, _, d)) = model.host_dormant_parts() {
+            d.note_prefill_chunk(chunk_pos, m);
+        }
         taps.finish_chunk(m)?;
+    }
+    if let Some((ctx, stream, state, d)) = model.host_dormant_parts() {
+        d.seal_prefill(ctx, stream, state, pos, total_rows)?;
     }
     Ok(())
 }
@@ -550,6 +584,9 @@ pub(crate) fn decode_tapped_model<M: StepModelHost>(
 ) -> Result<Vec<f32>, EngError> {
     let mut rows = verify_rows_tapped_model(model, embed_row, pos, taps)?;
     taps.finish_chunk(1)?;
+    if let Some((ctx, stream, state, d)) = model.host_dormant_parts() {
+        d.after_decode_step(ctx, stream, state, pos)?;
+    }
     Ok(rows.pop().expect("one decode row"))
 }
 
@@ -565,6 +602,9 @@ pub(crate) fn decode_greedy_tapped_model<M: StepModelHost>(
         return Ok(None);
     };
     taps.finish_chunk(1)?;
+    if let Some((ctx, stream, state, d)) = model.host_dormant_parts() {
+        d.after_decode_step(ctx, stream, state, pos)?;
+    }
     Ok(picked.pop())
 }
 
@@ -575,6 +615,8 @@ pub(crate) fn verify_rows_greedy_tapped_model<M: StepModelHost>(
     taps: &mut FeatureTapBuffer,
     vocab: usize,
 ) -> Result<Option<Vec<u32>>, EngError> {
+    let m = check_embed_rows(embed_rows, model.hidden())?;
+    prepare_dormant_verify_window(model, embed_rows, m, pos)?;
     let Some(m) = run_verify_spec_host(model, embed_rows, pos, taps, vocab)? else {
         return Ok(None);
     };
@@ -593,12 +635,13 @@ pub(crate) fn verify_rows_tapped_model<M: StepModelHost>(
     pos: usize,
     taps: &mut FeatureTapBuffer,
 ) -> Result<Vec<Vec<f32>>, EngError> {
+    let h = model.hidden();
+    let m = check_embed_rows(embed_rows, h)?;
+    prepare_dormant_verify_window(model, embed_rows, m, pos)?;
     if let Some(m) = run_verify_spec_host(model, embed_rows, pos, taps, 0)? {
         let spec = model.host_verify_spec().expect("verify_spec present");
         return spec.collect_logits(model.host_stream(), m, taps);
     }
-    let h = model.hidden();
-    let m = check_embed_rows(embed_rows, h)?;
     walk_tapped_host(model, embed_rows, m, pos, taps, m > 1)?;
     let core = model.core();
     let resid = &core.resid[core.cur.get()];
@@ -847,6 +890,16 @@ pub(crate) trait TappedStep {
     /// Restores the on-device recurrent checkpoint after `kept_rows` (`1 <= kept_rows < m`).
     fn restore_verify_checkpoint(&mut self, kept_rows: usize) -> Result<(), EngError>;
 
+    /// Binds dormant chunk identity to the opened GGUF checkpoint/tokenizer metadata.
+    fn configure_dormant_identity(&mut self, _header: &GgufHeader) -> Result<(), EngError> {
+        Ok(())
+    }
+
+    /// Borrows dormant execution handles when active.
+    fn dormant_parts_mut(&mut self) -> Option<DormantParts<'_>> {
+        None
+    }
+
     fn reset(&mut self) -> Result<(), EngError>;
     fn reset_running(&mut self) -> Result<(), EngError>;
     fn kept_bytes(&self) -> u64;
@@ -867,13 +920,14 @@ pub(crate) struct TappedSpecBackend<S> {
 
 impl<S: TappedStep> TappedSpecBackend<S> {
     pub(crate) fn new(
-        step: S,
+        mut step: S,
         file: &Arc<GgufWeights>,
         vocab: usize,
         hidden: usize,
         taps: FeatureTapBuffer,
         output: CudaHeadOutput,
     ) -> Result<Self, EngError> {
+        step.configure_dormant_identity(file.header())?;
         Ok(Self {
             step,
             embd: GgufMatrix::new(file.header(), "token_embd.weight", vocab, hidden)?,
@@ -904,6 +958,9 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
         let res = (|| -> Result<(), EngError> {
             for chunk in tokens.chunks(TAPPED_PREFILL_CHUNK) {
                 let rows = self.projector.rows(&self.embd, chunk)?;
+                if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
+                    d.note_tokens(ctx, stream, state, cursor, chunk)?;
+                }
                 self.step.feed_tapped(&rows, cursor, &mut self.taps)?;
                 cursor = cursor.saturating_add(chunk.len());
             }
@@ -919,6 +976,9 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
             self.taps.truncate(pos);
         }
         let row = self.projector.rows(&self.embd, &[token])?;
+        if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
+            d.note_tokens(ctx, stream, state, pos, &[token])?;
+        }
         self.step.decode_tapped(&row, pos, &mut self.taps)
     }
 
@@ -933,6 +993,9 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
             self.taps.truncate(pos);
         }
         let row = self.projector.rows(&self.embd, &[token])?;
+        if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
+            d.note_tokens(ctx, stream, state, pos, &[token])?;
+        }
         self.step
             .decode_greedy_tapped(&row, pos, &mut self.taps, sampler_vocab)
     }
@@ -947,6 +1010,9 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
             self.taps.truncate(pos);
         }
         let rows = self.projector.rows(&self.embd, tokens)?;
+        if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
+            d.note_tokens(ctx, stream, state, pos, tokens)?;
+        }
         let logits = self.step.verify_rows_tapped(&rows, pos, &mut self.taps)?;
         self.pending_window = Some((pos, tokens.len()));
         Ok(logits)
@@ -963,6 +1029,9 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
             self.taps.truncate(pos);
         }
         let rows = self.projector.rows(&self.embd, tokens)?;
+        if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
+            d.note_tokens(ctx, stream, state, pos, tokens)?;
+        }
         let Some(picked) =
             self.step
                 .verify_rows_greedy_tapped(&rows, pos, &mut self.taps, sampler_vocab)?
@@ -979,6 +1048,9 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
             if self.step.has_verify_checkpoints() && kept_rows > 0 && kept_rows < window_len {
                 self.step.restore_verify_checkpoint(kept_rows)?;
             }
+            if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
+                d.commit_verify_window(ctx, stream, state, base_pos, kept_rows, window_len)?;
+            }
             if self.step.has_verify_checkpoints() || kept_rows == window_len {
                 self.taps.finish_chunk(kept_rows)?;
             } else {
@@ -986,6 +1058,9 @@ impl<S: TappedStep> StepVerifyBackend for TappedSpecBackend<S> {
                 self.taps.truncate(committed_rows);
             }
         } else {
+            if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
+                d.commit_verify_window(ctx, stream, state, committed_rows, 0, 1)?;
+            }
             self.taps.truncate(committed_rows);
         }
         Ok(())

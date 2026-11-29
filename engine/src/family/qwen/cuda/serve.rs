@@ -130,7 +130,7 @@ fn load_card_step(
         .runtime_overhead_floor
         .max(DEVICE.embedding_table_reserve)
         .saturating_add(spec_reserve);
-    let step = match LoopStep::open_planned(
+    let mut step = match LoopStep::open_planned(
         Rc::clone(&ctx),
         loaded,
         &model,
@@ -151,6 +151,7 @@ fn load_card_step(
         )?,
         Err(error) => return Err(error),
     };
+    step.configure_dormant_identity(gguf.header(), true)?;
     Ok((ctx, gguf, model, step))
 }
 
@@ -472,15 +473,9 @@ impl ExecutorOps for CardHost {
             };
             Ok(crate::family::step::keep::admit(bytes).is_ok())
         };
-        let saved = st.save_prefix_if(
-            &mut slot,
-            key,
-            path,
-            fed,
-            kind,
-            Some(&admit),
-            || self.stepper.device().step.export_snapshot(fed),
-        );
+        let saved = st.save_prefix_if(&mut slot, key, path, fed, kind, Some(&admit), || {
+            self.stepper.device().step.export_snapshot(fed)
+        });
         self.prefix = slot;
         saved
     }
@@ -656,6 +651,7 @@ impl DeviceStep for CardDevice {
         let mut cursor = pos;
         for chunk in tokens.chunks(PREFILL_ROWS) {
             let rows = self.projector.rows(&self.embd, chunk)?;
+            self.step.note_dormant_tokens(cursor, chunk)?;
             self.step.prefill(&rows, cursor)?;
             cursor = cursor.saturating_add(chunk.len());
         }
@@ -664,6 +660,7 @@ impl DeviceStep for CardDevice {
 
     fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
         let row = self.projector.rows(&self.embd, &[token])?;
+        self.step.note_dormant_tokens(pos, &[token])?;
         self.step.decode(&row, pos)
     }
 
