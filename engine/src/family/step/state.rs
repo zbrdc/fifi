@@ -282,6 +282,15 @@ impl State<DefaultBuffer> {
         self.cache_for::<DefaultDevice>(slot)
     }
 
+    /// The ring and record buffers of delta-rule visits, if the model has any.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn delta_buffers_opt(&self) -> Option<(&DefaultBuffer, &DefaultBuffer)> {
+        match (&self.ring, &self.record) {
+            (Some(rings), Some(records)) => Some((rings, records)),
+            _ => None,
+        }
+    }
+
     /// The buffer of every ring and the buffer of every record.
     #[cfg(test)]
     pub(crate) fn delta_buffers(&self) -> Result<(&DefaultBuffer, &DefaultBuffer), EngError> {
@@ -289,6 +298,113 @@ impl State<DefaultBuffer> {
             (Some(rings), Some(records)) => Ok((rings, records)),
             _ => Err(Self::missing("delta-rule state")),
         }
+    }
+}
+
+/// On-device per-row recurrent checkpoints for multi-row speculative verification.
+///
+/// Stores `max_drafts` full copies of `State`'s delta-rule `ring` and `record` buffers in VRAM.
+/// During an `m`-row verify walk (`m <= max_drafts + 1`), slot `r` (`0 <= r < m - 1`) snapshots
+/// the recurrent state right after row `r`. On partial acceptance of `kept_rows < m`, restoring
+/// `kept_rows - 1` is two async device-to-device copies with zero host roundtrip and zero trunk
+/// replay.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct DeltaCheckpoints {
+    rings: Vec<crate::kernels::cuda::DeviceBuffer>,
+    records: Vec<crate::kernels::cuda::DeviceBuffer>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl DeltaCheckpoints {
+    /// Allocates `slots` device checkpoints sized to `state`'s delta-rule buffers. Returns `Ok(None)`
+    /// when `slots == 0` or `state` carries no delta-rule buffers.
+    pub(crate) fn allocate(
+        ctx: &crate::kernels::cuda::CudaContext,
+        state: &State,
+        slots: usize,
+    ) -> Result<Option<Self>, EngError> {
+        let Some((ring_buf, record_buf)) = state.delta_buffers_opt() else {
+            return Ok(None);
+        };
+        if slots == 0 {
+            return Ok(None);
+        }
+        let mut rings = Vec::with_capacity(slots);
+        let mut records = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            rings.push(ctx.allocate(ring_buf.bytes())?);
+            records.push(ctx.allocate(record_buf.bytes())?);
+        }
+        Ok(Some(Self { rings, records }))
+    }
+
+    /// Returns destination device ranges for visit `slot` in checkpoint row `row`.
+    pub(crate) fn ranges_for(
+        &self,
+        row: usize,
+        slot: usize,
+        ring_bytes: usize,
+        record_bytes: usize,
+    ) -> Result<
+        (
+            crate::kernels::cuda::DeviceRange<'_>,
+            crate::kernels::cuda::DeviceRange<'_>,
+        ),
+        EngError,
+    > {
+        let ring = self
+            .rings
+            .get(row)
+            .ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "delta checkpoint row {row} exceeds capacity {}",
+                    self.rings.len()
+                ))
+            })?
+            .range(slot * ring_bytes, ring_bytes)?;
+        let record = self
+            .records
+            .get(row)
+            .ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "delta checkpoint row {row} exceeds capacity {}",
+                    self.records.len()
+                ))
+            })?
+            .range(slot * record_bytes, record_bytes)?;
+        Ok((ring, record))
+    }
+
+    /// Restores checkpoint for `kept_rows` (`1 <= kept_rows <= slots`) back into `state` on `stream`.
+    pub(crate) fn restore(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        state: &State,
+        kept_rows: usize,
+    ) -> Result<(), EngError> {
+        if kept_rows == 0 || kept_rows > self.rings.len() {
+            return Err(EngError::BadRequest(format!(
+                "cannot restore delta checkpoint for {kept_rows} kept rows (slots={})",
+                self.rings.len()
+            )));
+        }
+        let Some((dst_ring, dst_record)) = state.delta_buffers_opt() else {
+            return Ok(());
+        };
+        let idx = kept_rows - 1;
+        let src_ring = &self.rings[idx];
+        let src_record = &self.records[idx];
+        ctx.copy_device(
+            stream,
+            src_ring.range(0, src_ring.bytes())?,
+            dst_ring.range(0, dst_ring.bytes())?,
+        )?;
+        ctx.copy_device(
+            stream,
+            src_record.range(0, src_record.bytes())?,
+            dst_record.range(0, dst_record.bytes())?,
+        )
     }
 }
 

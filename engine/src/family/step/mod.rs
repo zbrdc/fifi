@@ -184,6 +184,8 @@ pub(crate) mod site;
     reason = "host builds compile and test the shared sparse geometry and basis; CUDA builds expose diagnostic receipts and counters for tests and incremental family adoption"
 )]
 pub(crate) mod sparse_exec;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) mod spec_host;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")

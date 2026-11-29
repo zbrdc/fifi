@@ -22,6 +22,7 @@
 //! returns without synchronizing (the caller drains via [`LoopStep::stream`]), so the same
 //! list is what a later capture slice replays.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::EngError;
@@ -32,7 +33,7 @@ use crate::family::step::recipe::Layer;
 use crate::family::step::recipe::{Forward, Mixer};
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::Map;
-use crate::family::step::state::State;
+use crate::family::step::state::{DeltaCheckpoints, State};
 use crate::family::step::tail::Tail;
 use crate::family::step::{attend, delta, keep};
 use crate::kernels::cuda::resident::embed::EmbedTable;
@@ -124,6 +125,11 @@ pub(crate) struct LoopStep<'a> {
     /// The scratch rows of a chunk, sized for `PREFILL_ROWS` rows; a decode step works in
     /// the first row of each.
     rows: prefill::Rows,
+    /// Opt-in on-device per-row recurrent checkpoints and multi-row logits scratch for
+    /// speculative verification (allocated only when [`Self::enable_verify_spec`] is called).
+    verify_ckpts: Option<DeltaCheckpoints>,
+    verify_ckpts_active: Cell<bool>,
+    verify_logits: Option<DeviceBuffer>,
 }
 
 /// How the two-stream range of a model mixes its streams.
@@ -402,6 +408,9 @@ impl<'a> LoopStep<'a> {
             tail_replay: Replay::default(),
             tail_vocab: 0,
             rows: prefill::open_rows(&ctx, shape, ctx.sm_count() as usize, q8_kv)?,
+            verify_ckpts: None,
+            verify_ckpts_active: Cell::new(false),
+            verify_logits: None,
             shape: *shape,
             family,
             routing,
@@ -515,6 +524,25 @@ impl<'a> LoopStep<'a> {
     /// The context the step runs on.
     pub(crate) fn context(&self) -> &CudaContext {
         &self.ctx
+    }
+
+    /// The resident vocabulary head weight, shared with CUDA model-conditioned drafters.
+    pub(crate) fn head_weight(&self) -> &'a NativeWeight {
+        self.head
+    }
+
+    /// Number of logical trunk visits in this step.
+    pub(crate) fn visit_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Allocates on-device per-row recurrent checkpoints and batched verify logits scratch for
+    /// speculative windows up to `max_drafts + 1` rows.
+    pub(crate) fn enable_verify_spec(&mut self, max_drafts: usize) -> Result<(), EngError> {
+        let max_rows = max_drafts.saturating_add(1).clamp(2, 16);
+        self.verify_ckpts = DeltaCheckpoints::allocate(&self.ctx, &self.state, max_rows - 1)?;
+        self.verify_logits = Some(self.ctx.allocate(max_rows * self.shape.vocab * F32)?);
+        Ok(())
     }
 
     /// Whether [`Self::decode_token`] is available.

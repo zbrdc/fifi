@@ -208,12 +208,36 @@ impl Drafter for Dflash2Drafter {
             config: c,
             preloaded: Some(&self.preloaded),
             engine,
+            linear_ms: 0.0,
+            linear_calls: 0,
         };
+        let profile = dflash2_profile_enabled();
+        let t_all = profile.then(std::time::Instant::now);
         let hidden = block.hidden_cached(&ctx, &noise, start, &mut self.kv_cache)?;
+        let t_after_hidden = profile.then(std::time::Instant::now);
         let count = room.min(hidden.len().saturating_sub(1));
+        let head_ms = std::cell::Cell::new(0.0f64);
         let selected = block.select_batch(&hidden[..=count], anchor as usize, |rows| {
-            ctx.output.project_batch(rows)
+            let t_h = profile.then(std::time::Instant::now);
+            let out = ctx.output.project_batch(rows)?;
+            if let Some(t) = t_h {
+                head_ms.set(head_ms.get() + t.elapsed().as_secs_f64() * 1000.0);
+            }
+            Ok(out)
         })?;
+        if let (Some(ta), Some(th)) = (t_all, t_after_hidden) {
+            let hidden_ms = th.duration_since(ta).as_secs_f64() * 1000.0;
+            let total_ms = ta.elapsed().as_secs_f64() * 1000.0;
+            let h_ms = head_ms.get();
+            let select_ms = (total_ms - hidden_ms - h_ms).max(0.0);
+            eprintln!(
+                "dflash2_prof: total={total_ms:.2}ms hidden={hidden_ms:.2}ms (lin={:.2}ms cpu={:.2}ms calls={}) head={h_ms:.2}ms select={select_ms:.2}ms (ctx={} count={count})",
+                block.linear_ms,
+                (hidden_ms - block.linear_ms).max(0.0),
+                block.linear_calls,
+                ctx.features.len(),
+            );
+        }
         Ok(Proposal {
             tokens: selected.into_iter().map(|(id, _)| id as u32).collect(),
             scores: Vec::new(),
@@ -245,11 +269,18 @@ fn rms_norm(x: &mut [f32], w: &[f32], eps: f32) {
     }
 }
 
+fn dflash2_profile_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FIFI_DFLASH2_PROFILE").is_ok_and(|v| v == "1"))
+}
+
 pub(super) struct Block<'a> {
     pub(super) weights: &'a GgufWeights,
     pub(super) config: &'a Dflash2Config,
     preloaded: Option<&'a HashMap<String, Vec<f32>>>,
     engine: LinearEngine<'a>,
+    linear_ms: f64,
+    linear_calls: usize,
 }
 
 impl<'a> Block<'a> {
@@ -260,6 +291,8 @@ impl<'a> Block<'a> {
             config,
             preloaded: None,
             engine: LinearEngine::Host,
+            linear_ms: 0.0,
+            linear_calls: 0,
         }
     }
 
@@ -303,7 +336,8 @@ impl<'a> Block<'a> {
         if x.is_empty() {
             return Ok(Vec::new());
         }
-        match &mut self.engine {
+        let t0 = dflash2_profile_enabled().then(std::time::Instant::now);
+        let res = match &mut self.engine {
             LinearEngine::Host => {
                 let w = self.values(name)?;
                 Ok(x.iter()
@@ -313,7 +347,12 @@ impl<'a> Block<'a> {
             LinearEngine::Accelerator(accel) => accel.project(name, x),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             LinearEngine::Cuda { device, cuda } => device.project(cuda, name, x),
+        };
+        if let Some(t) = t0 {
+            self.linear_ms += t.elapsed().as_secs_f64() * 1000.0;
+            self.linear_calls += 1;
         }
+        res
     }
 
     fn norms(&self, x: &mut Rows, name: &str) -> Result<(), EngError> {

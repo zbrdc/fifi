@@ -391,6 +391,11 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn delta(&self) -> Result<(delta::Dims, Option<ChannelRows<'_, D>>), EngError> {
         unsupported(self.family(), "a delta-rule layer")
     }
+    /// Optional on-device per-row recurrent checkpoints active during a multi-row verify walk.
+    #[cfg(feature = "native-cuda")]
+    fn delta_checkpoints(&self) -> Option<&super::state::DeltaCheckpoints> {
+        None
+    }
     /// The widths, the rows and the place of an attention visit over `n` rows at `p0`.
     fn attend(
         &self,
@@ -645,7 +650,22 @@ impl<M: Model> Visits for Walk<'_, M> {
                         ..core.delta_rows()
                     };
                     let state = m.state().delta(*slot, &resolved)?;
-                    delta::mix(&io, &resolved, &rows, state, n, p0)?;
+                    if n > 1
+                        && let Some(checkpoints) = m.delta_checkpoints()
+                    {
+                        delta::mix_checkpointed(
+                            &io,
+                            &resolved,
+                            &rows,
+                            state,
+                            *slot,
+                            checkpoints,
+                            n,
+                            p0,
+                        )?;
+                    } else {
+                        delta::mix(&io, &resolved, &rows, state, n, p0)?;
+                    }
                 }
                 Mixer::Attend { scoring, slot } => match scoring {
                     attend::Scoring::Rotary { stem } => {

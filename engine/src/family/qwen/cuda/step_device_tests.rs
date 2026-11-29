@@ -3526,3 +3526,316 @@ fn card_dormant_multicontext_needle_itl_and_memory_bench() {
     std::fs::write(&out_json, serde_json::to_string_pretty(&payload).unwrap())
         .expect("write DORMANT_BENCH_OUT_JSON");
 }
+
+/// End-to-end RTX 3090 release benchmark sweep for SenseNova-Loop-9B + DFlash2:
+/// compares draft-off (with CUDA Graph replay enabled), fixed draft depths `k = 1, 2, 3, 4, 5, 7`,
+/// and adaptive `VerifyCostModel` across code, prose, and math prompts.
+///
+/// Verifies 100% deterministic token-for-token greedy parity against draft-off, CUDA Graph replay
+/// on draft-off, peak VRAM, separate draft ms and verify ms, per-position acceptance `p0..p6`, and
+/// sustained end-to-end generated tok/s.
+#[test]
+#[ignore = "requires SENSENOVA_GGUF and FIFI_TEST_SENSENOVA_DFLASH2_GGUF on GPU"]
+fn sensenova_dflash2_depth_sweep() {
+    use crate::family::executor::{ExecutorOps, GenerationState, SerialDecode};
+    use crate::family::session::DecodeSession;
+    use crate::family::step::spec_host::{
+        Dflash2ServeOptions, Dflash2TapMode, open_dflash2_executor,
+    };
+    use crate::tokenizer::IncrementalDecoder;
+    use crate::tokenizer::gguf::bundle_from_gguf;
+
+    let Some(target_path) = std::env::var_os("SENSENOVA_GGUF") else {
+        panic!("set SENSENOVA_GGUF to SenseNova-Loop-9B GGUF");
+    };
+    let Some(drafter_path) = std::env::var_os("FIFI_TEST_SENSENOVA_DFLASH2_GGUF") else {
+        panic!("set FIFI_TEST_SENSENOVA_DFLASH2_GGUF to SenseNova-Loop-9B DFlash2 GGUF");
+    };
+    if !device_present("sensenova_dflash2_depth_sweep") {
+        panic!("CUDA device not present");
+    }
+
+    let gen_tokens: u32 = std::env::var("FIFI_SWEEP_GEN_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(128);
+    let tap_mode = match std::env::var("FIFI_SENSENOVA_DFLASH2_TAP_MODE")
+        .ok()
+        .as_deref()
+    {
+        Some("post") => Dflash2TapMode::Post,
+        _ => Dflash2TapMode::Pre,
+    };
+
+    let ctx = Rc::new(CudaContext::new().expect("cuda context"));
+    let gguf = Arc::new(
+        GgufWeights::open_any_type(
+            std::path::Path::new(&target_path),
+            GgufLimits {
+                max_header_bytes: 32 << 20,
+                max_tensor_bytes: 8 << 30,
+            },
+            None,
+        )
+        .expect("open target gguf"),
+    );
+    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
+    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    let bundle = bundle_from_gguf(std::path::Path::new(&target_path)).expect("gguf tokenizer");
+    let tok = bundle.tokenizer();
+    let eos = bundle.eos_token_ids().to_vec();
+    let vocab = model.shape.vocab;
+    let hidden = model.shape.hidden;
+
+    let prompts: [(&str, &str); 3] = [
+        (
+            "code",
+            "Write a clean, well-documented Python implementation of an LRU cache using a doubly linked list and hash map with O(1) get and put operations:\n\n```python\n",
+        ),
+        (
+            "prose",
+            "Explain in clear technical prose how modern out-of-order CPU pipelines use reorder buffers, reservation stations, and register renaming to eliminate false data hazards while preserving precise exceptions:\n\n",
+        ),
+        (
+            "math",
+            "Solve step by step: A train leaves station A at 8:00 AM traveling at 75 km/h toward station B, 420 km away. At 8:40 AM, a second train leaves station B toward station A at 95 km/h. At what exact time do the two trains meet, and how far from station A?\n\nSolution:\n",
+        ),
+    ];
+    let encoded_prompts: Vec<(&str, Vec<u32>)> = prompts
+        .iter()
+        .map(|(cat, text)| (*cat, tok.encode(text).expect("encode prompt")))
+        .collect();
+    let max_prompt = encoded_prompts
+        .iter()
+        .map(|(_, ids)| ids.len())
+        .max()
+        .unwrap_or(64);
+    let cache_rows = max_prompt + gen_tokens as usize + 32;
+
+    // 1. Draft-off baseline via CardStep (with on-device EmbedTable + CUDA Graph replay).
+    let mut baseline_tokens: Vec<Vec<u32>> = Vec::new();
+    let mut baseline_per_cat = Vec::new();
+    let (baseline_tok_s, baseline_replayed, baseline_vram_mib) = {
+        let step = LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
+            .expect("open baseline step");
+        let card = CardStep::new(step, &gguf, &model).expect("card step");
+        assert!(
+            card.picks_on_device(),
+            "baseline CardStep should pick on device"
+        );
+        let mut exec = SerialDecode::new(card, eos.clone(), vocab, cache_rows);
+
+        // Warmup 8 tokens on first prompt to record CUDA graph before timed runs.
+        {
+            let mut st = DecodeSession::default();
+            exec.reset(&mut st).unwrap();
+            exec.prefill(&mut st, &encoded_prompts[0].1).unwrap();
+            let mut gstate = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(8);
+            while exec.decode(&mut st, &mut gstate).unwrap().finish.is_none() {}
+        }
+
+        let mut total_gen = 0usize;
+        let mut total_decode_sec = 0.0f64;
+        for (cat, ids) in &encoded_prompts {
+            let mut st = DecodeSession::default();
+            exec.reset(&mut st).unwrap();
+            exec.prefill(&mut st, ids).unwrap();
+            let mut gstate =
+                GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(gen_tokens);
+            let mut out = Vec::new();
+            let t0 = std::time::Instant::now();
+            loop {
+                let batch = exec.decode(&mut st, &mut gstate).unwrap();
+                out.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            let sec = t0.elapsed().as_secs_f64();
+            let tok_s = out.len() as f64 / sec.max(1e-9);
+            total_gen += out.len();
+            total_decode_sec += sec;
+            baseline_per_cat.push(serde_json::json!({
+                "category": cat,
+                "tokens": out.len(),
+                "decode_sec": sec,
+                "tok_s": tok_s,
+            }));
+            baseline_tokens.push(out);
+        }
+        let info = ctx.memory_info().expect("memory_info");
+        let used_mib = (info.total - info.free) as f64 / (1024.0 * 1024.0);
+        let replayed = exec.step().token_step_replayed();
+        assert!(
+            replayed,
+            "draft-off CardStep baseline did not replay CUDA graph"
+        );
+        let tok_s = total_gen as f64 / total_decode_sec.max(1e-9);
+        (tok_s, replayed, used_mib)
+    };
+    eprintln!(
+        "baseline (draft-off, CUDA graph): {:.2} tok/s | vram={:.1} MiB | replayed={}",
+        baseline_tok_s, baseline_vram_mib, baseline_replayed
+    );
+
+    // 2. Sweep fixed k = 1, 2, 3, 4, 5, 7 and adaptive VerifyCostModel (max k = 7).
+    let configs: [(&str, usize, bool); 7] = [
+        ("k=1", 1, false),
+        ("k=2", 2, false),
+        ("k=3", 3, false),
+        ("k=4", 4, false),
+        ("k=5", 5, false),
+        ("k=7", 7, false),
+        ("adaptive", 7, true),
+    ];
+    let mut results = Vec::new();
+    for (label, k, adaptive) in configs {
+        let mut step = LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
+            .expect("open spec step");
+        step.enable_verify_spec(k).expect("enable_verify_spec");
+        let head = step.head_weight();
+        let visits = step.visit_count();
+        let opts = Dflash2ServeOptions {
+            drafter_path: std::path::PathBuf::from(&drafter_path),
+            max_drafts: Some(k),
+            adaptive,
+            tap_mode,
+        };
+        let (mut exec, active_k) = open_dflash2_executor(
+            step,
+            Rc::clone(&ctx),
+            head,
+            &gguf,
+            vocab,
+            hidden,
+            visits,
+            eos.clone(),
+            vocab,
+            cache_rows,
+            &opts,
+        )
+        .expect("open_dflash2_executor");
+        assert_eq!(active_k, k);
+
+        // Short warmup (4 tokens) so CUDA kernels are JIT-warmed before timing.
+        {
+            let mut st = DecodeSession::default();
+            exec.reset(&mut st).unwrap();
+            exec.prefill(&mut st, &encoded_prompts[0].1).unwrap();
+            let mut gstate = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(4);
+            while exec.decode(&mut st, &mut gstate).unwrap().finish.is_none() {}
+        }
+        exec.speculator_mut().stats = Default::default();
+        exec.speculator_mut().timing = Default::default();
+
+        let mut total_gen = 0usize;
+        let mut total_decode_sec = 0.0f64;
+        let mut per_cat = Vec::new();
+        for (idx, (cat, ids)) in encoded_prompts.iter().enumerate() {
+            let pre_stats = exec.speculator().stats.clone();
+            let pre_timing = exec.speculator().timing();
+            let mut st = DecodeSession::default();
+            exec.reset(&mut st).unwrap();
+            exec.prefill(&mut st, ids).unwrap();
+            let mut gstate =
+                GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(gen_tokens);
+            let mut out = Vec::new();
+            let t0 = std::time::Instant::now();
+            loop {
+                let batch = exec.decode(&mut st, &mut gstate).unwrap();
+                out.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            let sec = t0.elapsed().as_secs_f64();
+            assert_eq!(
+                out,
+                baseline_tokens[idx],
+                "parity mismatch for {label} on {cat}: got len {} vs {}",
+                out.len(),
+                baseline_tokens[idx].len()
+            );
+            let post_stats = &exec.speculator().stats;
+            let post_timing = exec.speculator().timing();
+            let d_windows = post_stats.windows - pre_stats.windows;
+            let d_accepted = post_stats.accepted - pre_stats.accepted;
+            let d_draft_calls = post_timing.draft_calls - pre_timing.draft_calls;
+            let d_verify_calls = post_timing.verify_calls - pre_timing.verify_calls;
+            let cat_tok_s = out.len() as f64 / sec.max(1e-9);
+            per_cat.push(serde_json::json!({
+                "category": cat,
+                "tokens": out.len(),
+                "decode_sec": sec,
+                "tok_s": cat_tok_s,
+                "windows": d_windows,
+                "tok_per_step": if d_windows > 0 { (d_windows + d_accepted) as f64 / d_windows as f64 } else { 1.0 },
+                "mean_draft_ms": if d_draft_calls > 0 { (post_timing.draft_ms - pre_timing.draft_ms) / d_draft_calls as f64 } else { 0.0 },
+                "mean_verify_ms": if d_verify_calls > 0 { (post_timing.verify_ms - pre_timing.verify_ms) / d_verify_calls as f64 } else { 0.0 },
+            }));
+            total_gen += out.len();
+            total_decode_sec += sec;
+        }
+        let stats = &exec.speculator().stats;
+        let timing = exec.speculator().timing();
+        let info = ctx.memory_info().expect("memory_info");
+        let used_mib = (info.total - info.free) as f64 / (1024.0 * 1024.0);
+        let tok_s = total_gen as f64 / total_decode_sec.max(1e-9);
+        let speedup = tok_s / baseline_tok_s.max(1e-9);
+        let tok_per_step = if stats.windows > 0 {
+            (stats.windows + stats.accepted) as f64 / stats.windows as f64
+        } else {
+            1.0
+        };
+        let pos_rates = stats.position_acceptance_rates();
+        eprintln!(
+            "{label:8}: {tok_s:6.2} tok/s ({speedup:.3}x) | tok/step={tok_per_step:.3} | draft={:.2}ms verify={:.2}ms plain={:.2}ms ({} plain) | vram={used_mib:.1} MiB | {}",
+            timing.mean_draft_ms(),
+            timing.mean_verify_ms(),
+            if timing.plain_calls > 0 {
+                timing.plain_ms / timing.plain_calls as f64
+            } else {
+                0.0
+            },
+            timing.plain_calls,
+            stats.position_summary(),
+        );
+        results.push(serde_json::json!({
+            "label": label,
+            "max_drafts": k,
+            "adaptive": adaptive,
+            "tok_s": tok_s,
+            "speedup_vs_draft_off": speedup,
+            "tokens_per_step": tok_per_step,
+            "windows": stats.windows,
+            "drafts_proposed": stats.drafted,
+            "drafts_accepted": stats.accepted,
+            "plain_calls": timing.plain_calls,
+            "mean_draft_ms": timing.mean_draft_ms(),
+            "mean_verify_ms": timing.mean_verify_ms(),
+            "mean_plain_ms": if timing.plain_calls > 0 { timing.plain_ms / timing.plain_calls as f64 } else { 0.0 },
+            "peak_vram_mib": used_mib,
+            "pos_acceptance": pos_rates,
+            "exact_parity": true,
+            "per_category": per_cat,
+        }));
+    }
+
+    let report = serde_json::json!({
+        "gen_tokens_per_prompt": gen_tokens,
+        "tap_mode": format!("{tap_mode:?}"),
+        "baseline": {
+            "tok_s": baseline_tok_s,
+            "peak_vram_mib": baseline_vram_mib,
+            "cuda_graph_replayed": baseline_replayed,
+            "per_category": baseline_per_cat,
+        },
+        "configs": results,
+    });
+    if let Ok(out_path) = std::env::var("FIFI_SENSENOVA_DFLASH2_SWEEP_OUT") {
+        std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
+            .expect("write sweep report");
+        eprintln!("wrote sweep report to {out_path}");
+    }
+}

@@ -11,10 +11,14 @@
 //! last row.
 
 use super::*;
+use crate::family::speculate::taps::FeatureTapBuffer;
 use crate::family::step::recipe::{Layer, Model, Walk};
 use crate::family::step::rows::{FEW_ROWS, Out as StepOut, Rows as StepRows, StepIo};
 use crate::family::step::scratch::{Alloc, Core, OnDevice};
-use crate::family::step::state::State;
+use crate::family::step::spec_host::{
+    TappedStep, norm_verify_rows, project_verify_logits, read_f32_rows,
+};
+use crate::family::step::state::{DeltaCheckpoints, State};
 use crate::family::step::walk::{self, Half};
 use crate::family::step::{attend, delta, ffn, site};
 use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
@@ -215,10 +219,10 @@ impl LoopStep<'_> {
     }
 
     /// Whether the attention of an `n`-row chunk reads its position from the step parameters
-    /// and scores in f32: a few rows always, and every chunk on the decoding routes, whose
-    /// tensor-core attention would round its queries.
+    /// and scores in f32: a few rows always, speculative verify windows up to 8 rows, and every
+    /// chunk on the decoding routes, whose tensor-core attention would round its queries.
     fn at_step_position(&self, n: usize) -> bool {
-        n <= FEW_ROWS || self.exact_chunks
+        n <= FEW_ROWS || self.exact_chunks || (self.verify_ckpts_active.get() && n <= 8)
     }
 
     /// The uploads of one chunk: its embedding rows into the residual and, for one row, the
@@ -316,6 +320,13 @@ impl Model for LoopStep<'_> {
         Ok((self.delta_dims, None))
     }
 
+    fn delta_checkpoints(&self) -> Option<&DeltaCheckpoints> {
+        self.verify_ckpts_active
+            .get()
+            .then_some(self.verify_ckpts.as_ref())
+            .flatten()
+    }
+
     fn attend(
         &self,
         n: usize,
@@ -407,5 +418,170 @@ impl Model for LoopStep<'_> {
             input: &rows.routed,
             cell: &rows.route_cell,
         })
+    }
+}
+
+impl LoopStep<'_> {
+    fn walk_tapped(
+        &mut self,
+        embed_rows: &[f32],
+        m: usize,
+        p0: usize,
+        taps: &mut FeatureTapBuffer,
+        checkpoint: bool,
+    ) -> Result<(), EngError> {
+        let h = self.shape.hidden;
+        ensure_rows(p0, m, self.cache_rows)?;
+        self.forget_records();
+        self.verify_ckpts_active
+            .set(checkpoint && m > 1 && self.verify_ckpts.is_some());
+        let walked = (|| -> Result<(), EngError> {
+            self.feed(&le_f32(embed_rows), m, p0)?;
+            taps.begin_chunk(m);
+            walk::visits(&mut Walk(self), m, p0, |visit, half| {
+                if half == Half::Forward && taps.spec().wants_visit(visit) {
+                    let resid = &self.rows.core.resid[self.rows.core.cur.get()];
+                    let flat = read_f32_rows(&self.stream, resid, m * h)?;
+                    taps.record_tap(visit, &flat)?;
+                }
+                Ok(())
+            })
+        })();
+        self.verify_ckpts_active.set(false);
+        walked
+    }
+}
+
+impl TappedStep for LoopStep<'static> {
+    const OPERATION: &'static str = "lineage_spec_logits";
+
+    fn feed_tapped(
+        &mut self,
+        embed_rows: &[f32],
+        pos: usize,
+        taps: &mut FeatureTapBuffer,
+    ) -> Result<(), EngError> {
+        let h = self.shape.hidden;
+        if embed_rows.is_empty() || !embed_rows.len().is_multiple_of(h) {
+            return Err(EngError::BadRequest(
+                "the embed rows are empty or not whole hidden-wide rows".to_owned(),
+            ));
+        }
+        let piece = if self.exact_chunks {
+            let one = self.attn_dims.row_part_bytes(1)?;
+            (self.rows.part.bytes() / one).clamp(1, attend::ROW_ATTENTION_ROWS)
+        } else {
+            PREFILL_ROWS
+        };
+        for (chunk, rows) in embed_rows.chunks(piece * h).enumerate() {
+            let m = rows.len() / h;
+            self.walk_tapped(rows, m, pos + chunk * piece, taps, false)?;
+            if taps.spec().wants_final_norm() {
+                let resid = &self.rows.core.resid[self.rows.core.cur.get()];
+                norm_verify_rows(
+                    &self.io(self.dq),
+                    resid,
+                    self.output_norm,
+                    &self.rows.core.normed,
+                    &self.rows.core.normed_q8,
+                    m,
+                    h,
+                    self.shape.eps,
+                    Some(taps),
+                )?;
+            }
+            taps.finish_chunk(m)?;
+        }
+        Ok(())
+    }
+
+    fn decode_tapped(
+        &mut self,
+        embed_row: &[f32],
+        pos: usize,
+        taps: &mut FeatureTapBuffer,
+    ) -> Result<Vec<f32>, EngError> {
+        let mut rows = self.verify_rows_tapped(embed_row, pos, taps)?;
+        taps.finish_chunk(1)?;
+        Ok(rows.pop().expect("one decode row"))
+    }
+
+    fn verify_rows_tapped(
+        &mut self,
+        embed_rows: &[f32],
+        pos: usize,
+        taps: &mut FeatureTapBuffer,
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        let h = self.shape.hidden;
+        if embed_rows.is_empty() || !embed_rows.len().is_multiple_of(h) {
+            return Err(EngError::BadRequest(
+                "verify embed rows are empty or not whole hidden-wide rows".to_owned(),
+            ));
+        }
+        let m = embed_rows.len() / h;
+        self.walk_tapped(embed_rows, m, pos, taps, m > 1)?;
+        let resid = &self.rows.core.resid[self.rows.core.cur.get()];
+        norm_verify_rows(
+            &self.io(self.dq),
+            resid,
+            self.output_norm,
+            &self.rows.core.normed,
+            &self.rows.core.normed_q8,
+            m,
+            h,
+            self.shape.eps,
+            Some(taps),
+        )?;
+        if !self.dq
+            && let Some(buf) = &self.verify_logits
+        {
+            return project_verify_logits(
+                &self.ctx,
+                &self.stream,
+                self.head,
+                &self.rows.core.normed_q8,
+                buf,
+                m,
+                h,
+                self.shape.vocab,
+            );
+        }
+        (0..m)
+            .map(|r| {
+                self.head(r, self.dq)?;
+                read_f32_rows(&self.stream, &self.rows.core.logits, self.shape.vocab)
+            })
+            .collect()
+    }
+
+    fn has_verify_checkpoints(&self) -> bool {
+        self.verify_ckpts.is_some()
+    }
+
+    fn restore_verify_checkpoint(&mut self, kept_rows: usize) -> Result<(), EngError> {
+        let Some(ckpts) = &self.verify_ckpts else {
+            return Ok(());
+        };
+        ckpts.restore(&self.ctx, &self.stream, &self.state, kept_rows)
+    }
+
+    fn reset(&mut self) -> Result<(), EngError> {
+        LoopStep::reset(self)
+    }
+
+    fn reset_running(&mut self) -> Result<(), EngError> {
+        LoopStep::reset_running(self)
+    }
+
+    fn kept_bytes(&self) -> u64 {
+        LoopStep::kept_bytes(self)
+    }
+
+    fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+        LoopStep::keep(self, rows)
+    }
+
+    fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        LoopStep::put_back(self, kept)
     }
 }

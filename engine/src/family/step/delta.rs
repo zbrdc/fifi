@@ -510,3 +510,123 @@ pub(crate) fn mix<D: Device>(
         Out::packed(rows.out, n, hidden)?,
     )
 }
+
+/// CUDA-only variant of [`mix`] for multi-row speculative verify windows (`n > 1`) that runs
+/// input and output projections batched across all `n` rows, steps the causal convolution and
+/// delta recurrence one row at a time, and snapshots `state` into `checkpoints` after rows
+/// `0..n - 1` so partial acceptance rolls back on-device with zero trunk replay.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix_checkpointed(
+    io: &StepIo<'_, super::rows::Cuda>,
+    layer: &Delta<'_, super::rows::Cuda>,
+    rows: &DeltaRows<'_, super::rows::Cuda>,
+    state: DeltaState<'_, super::rows::Cuda>,
+    slot: usize,
+    checkpoints: &super::state::DeltaCheckpoints,
+    n: usize,
+    p0: usize,
+) -> Result<(), EngError> {
+    if n <= 1 || !matches!(layer.rule, Rule::Heads { .. }) {
+        return mix(io, layer, rows, state, n, p0);
+    }
+    let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
+    let (hidden, read_floats) = (
+        <super::rows::Cuda as Device>::weight_rows(layer.out),
+        vh * vd,
+    );
+    let read_f32 = f32_rows(io, rows.read.f32, "what it reads")?;
+    let Rule::Heads { inputs } = layer.rule else {
+        unreachable!("checked above");
+    };
+    let ld: usize = inputs
+        .iter()
+        .flatten()
+        .map(|w| <super::rows::Cuda as Device>::weight_rows(w))
+        .sum();
+    let roles = ["attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha"];
+    let proj = floats::<super::rows::Cuda>(rows.proj, n * ld)?;
+    let mut col_off = 0;
+    for (role, weight) in roles
+        .into_iter()
+        .zip(inputs)
+        .filter_map(|(r, w)| w.map(|w| (r, w)))
+    {
+        let out = Out {
+            dst: proj,
+            ld,
+            col_off,
+        };
+        io.project_role_into(role, weight, rows.input, n, out)?;
+        col_off += <super::rows::Cuda as Device>::weight_rows(weight);
+    }
+
+    let taps = layer.conv.slice(0, conv_dim * layer.conv_kernel * F32)?;
+    let a = layer.a.slice(0, vh * F32)?;
+    let dt_bias = layer.dt_bias.slice(0, vh * F32)?;
+    let norm_w = layer.norm.slice(0, vd * F32)?;
+    let fused = conv_dim + read_floats;
+    let ring_bytes = layer.ring_floats() * F32;
+    let record_bytes = layer.record_floats() * F32;
+
+    for r in 0..n {
+        let proj_row = rows.proj.range(r * ld * F32, ld * F32)?;
+        let conv_in = rows.proj.range(r * ld * F32, conv_dim * F32)?;
+        let conv_out_row = rows.conv_out.range(r * conv_dim * F32, conv_dim * F32)?;
+        let read_row = read_f32.range(r * read_floats * F32, read_floats * F32)?;
+        conv::strided_rows::<super::rows::Cuda>(
+            io.ctx,
+            io.stream,
+            ConvVariant::Silu,
+            ConvRing::<super::rows::Cuda>::oldest_first(state.ring, conv_dim, layer.conv_kernel),
+            StridedRows {
+                input: conv_in,
+                taps,
+                out: conv_out_row,
+                rows: 1,
+                ld,
+            },
+        )?;
+        <super::rows::Cuda as Device>::gdn_delta_heads(
+            io,
+            HeadsShape {
+                m: 1,
+                p0: p0 + r,
+                context: state.context,
+                key_heads: layer.key_heads,
+                value_heads: vh,
+                value_dim: vd,
+                conv_ld: conv_dim,
+                ld,
+                z_off: conv_dim,
+                beta_off: fused,
+                alpha_off: fused + vh,
+            },
+            conv_out_row,
+            proj_row,
+            a,
+            dt_bias,
+            norm_w,
+            state.record,
+            read_row,
+        )?;
+        if r + 1 < n {
+            let (ckpt_ring, ckpt_record) =
+                checkpoints.ranges_for(r, slot, ring_bytes, record_bytes)?;
+            io.ctx.copy_device(io.stream, state.ring, ckpt_ring)?;
+            io.ctx.copy_device(io.stream, state.record, ckpt_record)?;
+        }
+    }
+
+    let read = floats::<super::rows::Cuda>(read_f32, n * read_floats)?;
+    if io.reads_q8(layer.out, rows.read, n) {
+        <super::rows::Cuda as Device>::quantize_q8_1_rows(io, read, rows.read.q8, read_floats, n)?;
+    }
+    io.project_role_into(
+        "ssm_out",
+        layer.out,
+        rows.read,
+        n,
+        Out::packed(rows.out, n, hidden)?,
+    )
+}

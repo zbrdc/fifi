@@ -14,11 +14,11 @@ pub(crate) enum StandDown {
 /// What the windows of an engine did, including per-draft-position acceptance telemetry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SpecStats {
-    windows: u64,
+    pub(crate) windows: u64,
     rows_fed: u64,
-    drafted: u64,
-    accepted: u64,
-    emitted: u64,
+    pub(crate) drafted: u64,
+    pub(crate) accepted: u64,
+    pub(crate) emitted: u64,
     stand_down: [u64; 3],
     /// Drafts verified at each 0-based draft position (`0..k`).
     position_offered: Vec<u64>,

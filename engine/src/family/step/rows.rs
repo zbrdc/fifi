@@ -1138,21 +1138,23 @@ impl Device for Cuda {
         out: Out<'_, Cuda>,
     ) -> Result<(), EngError> {
         let (k, rows) = (weight.k(), weight.n_rows());
-        let span = ((n - 1) * out.ld + rows) * 4;
-        let y = out
-            .dst
-            .buffer()
-            .range(out.dst.offset() + out.col_off * 4, span)?;
         if !io.exact
-            && n == 1
+            && n <= MATVEC_ROWS
             && crate::kernels::cuda::resident::matvec_dq::decode_dq_role_enabled(role)
             && crate::kernels::cuda::resident::matvec_dq::serves(weight.quant())
             && k.is_multiple_of(256)
             && let Some(f32_rows) = x.f32
         {
-            return io
-                .ctx
-                .matvec_dq_native(io.stream, weight, f32_rows.range(0, k * 4)?, y);
+            for t in 0..n {
+                let yt = out.dst.slice((t * out.ld + out.col_off) * 4, rows * 4)?;
+                io.ctx.matvec_dq_native(
+                    io.stream,
+                    weight,
+                    f32_rows.range(t * k * 4, k * 4)?,
+                    yt,
+                )?;
+            }
+            return Ok(());
         }
         Self::project_into(io, weight, x, n, out)
     }
@@ -2428,10 +2430,8 @@ impl StepIo<'_, Cuda> {
     /// Whether `n` rows through `weight` take the batched product: a chunk of more than 8 rows,
     /// or one of more than a few rows whose output rows are not back to back, when the weight
     /// type and the row length allow it and the rows exist as f32.
-    fn batched(&self, weight: &NativeWeight, x: Rows<'_, Cuda>, n: usize, packed: bool) -> bool {
-        (n > MATVEC_ROWS || (n > FEW_ROWS && !packed))
-            && gemm_q::dense_serves(self.ctx, weight)
-            && x.f32.is_some()
+    fn batched(&self, weight: &NativeWeight, x: Rows<'_, Cuda>, n: usize, _packed: bool) -> bool {
+        n > MATVEC_ROWS && gemm_q::dense_serves(self.ctx, weight) && x.f32.is_some()
     }
 
     /// [`Self::project_into`] through the matvec for rows that land apart. The matvec writes its
@@ -2446,7 +2446,7 @@ impl StepIo<'_, Cuda> {
     ) -> Result<(), EngError> {
         let (k, rows) = (weight.k(), weight.n_rows());
         let together = n * rows * 4;
-        if n <= FEW_ROWS && together <= self.product_q8.bytes() {
+        if n <= MATVEC_ROWS && together <= self.product_q8.bytes() {
             let spill = self.product_q8.range(0, together)?;
             self.ctx
                 .matvec_native(self.stream, weight, x.q8.range(0, q8(k, n))?, spill, n)?;

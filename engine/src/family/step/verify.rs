@@ -86,9 +86,18 @@ pub(crate) trait StepVerifyBackend {
     ///
     /// Pure-attention backends (`kept_bytes() == 0`) do not take a recurrent rollback snapshot;
     /// this hook lets them truncate feature-tap buffers or per-row sidecar state to
-    /// `committed_rows` when drafts are rejected.
+    /// `committed_rows` when drafts are rejected. Backends that return `true` from
+    /// [`Self::handles_window_rollback`] also restore their on-device recurrent checkpoint here.
     fn commit_rows(&mut self, _committed_rows: usize) -> Result<(), EngError> {
         Ok(())
+    }
+
+    /// When true, the backend checkpoints per-row recurrent state on-device during
+    /// [`Self::verify_rows_logits`] and restores the exact committed state in
+    /// [`Self::commit_rows`], avoiding host snapshot roundtrips and full-trunk replay on partial
+    /// acceptance.
+    fn handles_window_rollback(&self) -> bool {
+        false
     }
 }
 
@@ -346,19 +355,20 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
             )));
         }
 
-        let pre_window_kept = if self.backend.kept_bytes() > 0 {
-            match self.backend.keep(self.pos) {
-                Ok(kept) => Some(kept),
-                Err(err) => {
-                    if !matches!(err, EngError::MemoryPlan(_)) {
-                        self.latch_failure();
+        let pre_window_kept =
+            if !self.backend.handles_window_rollback() && self.backend.kept_bytes() > 0 {
+                match self.backend.keep(self.pos) {
+                    Ok(kept) => Some(kept),
+                    Err(err) => {
+                        if !matches!(err, EngError::MemoryPlan(_)) {
+                            self.latch_failure();
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
         let mut ring_opened = false;
         if let Some(ring) = &mut self.rollback_ring {
@@ -516,7 +526,10 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
             )));
         }
 
-        if commit.discarded_rows > 0 && self.backend.kept_bytes() > 0 {
+        if commit.discarded_rows > 0
+            && !self.backend.handles_window_rollback()
+            && self.backend.kept_bytes() > 0
+        {
             let Some(snapshot) = &active.pre_window_kept else {
                 if active.ring_opened
                     && let Some(ring) = &mut self.rollback_ring

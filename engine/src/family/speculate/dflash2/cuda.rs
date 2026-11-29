@@ -15,14 +15,26 @@ use super::{Dflash2Config, bad, block::Rows};
 use crate::{
     EngError,
     kernels::cuda::{
-        CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceStream,
-        resident::dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape, dense_gemv_bytes},
+        BorrowedNativeWeight, CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceStream,
+        prefill::gemm_q::{
+            self, GemmQDenseNativeCall, GemmQQuantizeCall, gemm_q_act_bytes,
+            gemm_q_fixup_bytes_for_sm,
+        },
+        resident::{
+            dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape, dense_gemv_bytes},
+            matvec_q::{MatvecCall, QuantType},
+            quantize_q8_1::{QuantizeCall, q8_1_bytes},
+        },
     },
     weights::{GgufType, GgufWeights},
 };
 
-/// Safe column slice ceiling (<= `GEMV_MAX_COLS = 12288` and divisible by every GGUF block width).
-const MAX_COL_CHUNK: usize = 8192;
+/// Safe column slice ceiling for `dense_gemv` (<= `GEMV_MAX_COLS = 12288`, block-aligned).
+const MAX_DENSE_COL_CHUNK: usize = 8192;
+/// Safe column slice ceiling for native `matvec_q_invariant` / `gemm_q` (<= `K_MAX = 32768`).
+const MAX_NATIVE_COL_CHUNK: usize = 24_576;
+/// Maximum columns handled in one `matvec_q_invariant` launch.
+const MAX_INVARIANT_COLS: usize = 16;
 
 struct MatrixChunk {
     col_start: usize,
@@ -32,6 +44,7 @@ struct MatrixChunk {
 
 struct DeviceMatrix {
     dtype: DenseDtype,
+    quant: Option<QuantType>,
     rows: usize,
     cols: usize,
     chunks: Vec<MatrixChunk>,
@@ -41,7 +54,10 @@ struct DeviceMatrix {
 pub(crate) struct Dflash2Cuda {
     matrices: HashMap<String, DeviceMatrix>,
     scratch_x: DeviceBuffer,
+    scratch_q8: DeviceBuffer,
     scratch_y: DeviceBuffer,
+    fixup: DeviceBuffer,
+    ampere: bool,
     tile_rows: usize,
     stream: DeviceStream,
     resident_bytes: usize,
@@ -60,6 +76,7 @@ impl Dflash2Cuda {
         let h = weights.header();
         let mut weight_bytes = 0u128;
         let mut max_width = 0usize;
+        let mut max_gemm_k = 0usize;
         let mut specs = Vec::with_capacity(names.len());
         for name in &names {
             let tensor = h
@@ -72,6 +89,7 @@ impl Dflash2Cuda {
             let cols = dims[0] as usize;
             let rows = dims[1] as usize;
             let gguf_ty = tensor.ggml_type();
+            let quant = QuantType::from_gguf(gguf_ty).filter(|&q| gemm_q::dense_takes(q));
             let dtype = if gguf_ty == GgufType::F32 {
                 DenseDtype::F32
             } else {
@@ -82,21 +100,49 @@ impl Dflash2Cuda {
                     ))
                 })?
             };
-            let chunk_ranges = column_chunks(cols, gguf_ty.block_elems() as usize)?;
+            let max_chunk = if quant.is_some() {
+                MAX_NATIVE_COL_CHUNK
+            } else {
+                MAX_DENSE_COL_CHUNK
+            };
+            let chunk_ranges = column_chunks(cols, gguf_ty.block_elems() as usize, max_chunk)?;
             for &(_, chunk_cols) in &chunk_ranges {
-                dense_gemv_bytes(DenseGemvShape::packed(1, rows, chunk_cols), dtype)?;
+                if quant.is_none() {
+                    dense_gemv_bytes(DenseGemvShape::packed(1, rows, chunk_cols), dtype)?;
+                } else if chunk_cols >= 256 && chunk_cols.is_multiple_of(256) {
+                    max_gemm_k = max_gemm_k.max(chunk_cols);
+                }
                 max_width = max_width.max(chunk_cols);
             }
             weight_bytes += tensor.byte_len() as u128;
             max_width = max_width.max(rows);
-            specs.push((name.clone(), gguf_ty, dtype, rows, cols, chunk_ranges));
+            specs.push((
+                name.clone(),
+                gguf_ty,
+                dtype,
+                quant,
+                rows,
+                cols,
+                chunk_ranges,
+            ));
         }
 
         let row_bytes = size_of::<f32>() * max_width;
         let max_tile = DenseGemvShape::MAX_ACTIVATION_ROWS.min((CHUNK_LIMIT / row_bytes).max(1));
         let tile_rows = config.block_size.max(64).min(max_tile);
         let scratch_bytes = tile_rows * row_bytes;
-        let total_bytes = weight_bytes + 2 * scratch_bytes as u128;
+        let q8_matvec = q8_1_bytes(max_width, tile_rows).ok_or_else(|| {
+            EngError::MemoryPlan("CUDA DFlash2 q8_1 scratch size overflows".into())
+        })?;
+        let q8_gemm = if max_gemm_k >= 256 {
+            gemm_q_act_bytes(max_gemm_k, tile_rows)?
+        } else {
+            0
+        };
+        let q8_bytes = q8_matvec.max(q8_gemm);
+        let fixup_bytes = gemm_q_fixup_bytes_for_sm(cuda.sm_count() as usize)?;
+        let total_bytes =
+            weight_bytes + 2 * scratch_bytes as u128 + q8_bytes as u128 + fixup_bytes as u128;
         let total_bytes = usize::try_from(total_bytes)
             .map_err(|_| EngError::MemoryPlan("CUDA DFlash2 allocation size overflows".into()))?;
 
@@ -109,7 +155,7 @@ impl Dflash2Cuda {
         }
 
         let mut matrices = HashMap::with_capacity(specs.len());
-        for (name, gguf_ty, dtype, rows, cols, chunk_ranges) in specs {
+        for (name, gguf_ty, dtype, quant, rows, cols, chunk_ranges) in specs {
             let (_, raw) = weights.read_tensor(&name)?;
             let mut chunks = Vec::with_capacity(chunk_ranges.len());
             if chunk_ranges.len() == 1 {
@@ -143,6 +189,7 @@ impl Dflash2Cuda {
                 name,
                 DeviceMatrix {
                     dtype,
+                    quant,
                     rows,
                     cols,
                     chunks,
@@ -151,7 +198,10 @@ impl Dflash2Cuda {
         }
 
         let scratch_x = cuda.allocate(scratch_bytes)?;
+        let scratch_q8 = cuda.allocate(q8_bytes)?;
         let scratch_y = cuda.allocate(scratch_bytes)?;
+        let fixup = cuda.allocate(fixup_bytes)?;
+        let ampere = cuda.is_ampere().unwrap_or(false);
         let stream = cuda.stream()?;
 
         let free = cuda.memory_info()?.free as u64;
@@ -165,7 +215,10 @@ impl Dflash2Cuda {
         Ok(Self {
             matrices,
             scratch_x,
+            scratch_q8,
             scratch_y,
+            fixup,
+            ampere,
             tile_rows,
             stream,
             resident_bytes: total_bytes,
@@ -200,7 +253,7 @@ impl Dflash2Cuda {
             let mut accum = vec![vec![0.0f32; mat.rows]; tile.len()];
             let mut raw_out = vec![0u8; tile.len() * mat.rows * 4];
             for (chunk_idx, chunk) in mat.chunks.iter().enumerate() {
-                let shape = DenseGemvShape::packed(tile.len(), mat.rows, chunk.cols);
+                let m = tile.len();
                 let col_end = chunk.col_start + chunk.cols;
                 let input: Vec<u8> = tile
                     .iter()
@@ -208,16 +261,86 @@ impl Dflash2Cuda {
                     .flat_map(|x| x.to_le_bytes())
                     .collect();
                 self.scratch_x.write_at_enqueue(&self.stream, 0, &input)?;
-                cuda.dense_gemv(
-                    &self.stream,
-                    DenseGemvCall {
-                        shape,
-                        dtype: mat.dtype,
-                        w: chunk.weights.range(0, chunk.weights.bytes())?,
-                        x: self.scratch_x.range(0, input.len())?,
-                        y: self.scratch_y.range(0, raw_out.len())?,
-                    },
-                )?;
+                let x_range = self.scratch_x.range(0, input.len())?;
+                let y_range = self.scratch_y.range(0, raw_out.len())?;
+                let w_range = chunk.weights.range(0, chunk.weights.bytes())?;
+                if let Some(quant) = mat.quant {
+                    if m > MAX_INVARIANT_COLS
+                        && self.ampere
+                        && gemm_q::dense_takes(quant)
+                        && chunk.cols.is_multiple_of(256)
+                    {
+                        let q8_len = gemm_q_act_bytes(chunk.cols, m)?;
+                        let q8_range = self.scratch_q8.range(0, q8_len)?;
+                        cuda.gemm_q_quantize(
+                            &self.stream,
+                            GemmQQuantizeCall {
+                                k: chunk.cols,
+                                row_stride: chunk.cols,
+                                m,
+                                x: x_range,
+                                y: q8_range,
+                            },
+                        )?;
+                        let weight =
+                            BorrowedNativeWeight::new(w_range, quant, chunk.cols, mat.rows)?;
+                        cuda.gemm_q_dense_native(
+                            &self.stream,
+                            GemmQDenseNativeCall {
+                                weight: &weight,
+                                w_seg: None,
+                                m,
+                                q8_1: q8_range,
+                                dst: y_range,
+                                ld: mat.rows,
+                                col_off: 0,
+                                fixup: self.fixup.range(0, self.fixup.bytes())?,
+                            },
+                        )?;
+                    } else {
+                        let row_q8 = q8_1_bytes(chunk.cols, 1)
+                            .ok_or_else(|| bad("CUDA DFlash2 q8_1 row size overflows"))?;
+                        let q8_range = self.scratch_q8.range(0, row_q8 * m)?;
+                        cuda.quantize_q8_1(
+                            &self.stream,
+                            QuantizeCall {
+                                x: x_range,
+                                y: q8_range,
+                                k: chunk.cols,
+                                ncols: m,
+                            },
+                        )?;
+                        for first in (0..m).step_by(MAX_INVARIANT_COLS) {
+                            let n = MAX_INVARIANT_COLS.min(m - first);
+                            cuda.matvec_q_invariant(
+                                &self.stream,
+                                MatvecCall {
+                                    ty: quant,
+                                    w: w_range,
+                                    x_q8: self.scratch_q8.range(first * row_q8, n * row_q8)?,
+                                    y: self
+                                        .scratch_y
+                                        .range(first * mat.rows * 4, n * mat.rows * 4)?,
+                                    k: chunk.cols,
+                                    rows: mat.rows,
+                                    ncols: n,
+                                },
+                            )?;
+                        }
+                    }
+                } else {
+                    let shape = DenseGemvShape::packed(m, mat.rows, chunk.cols);
+                    cuda.dense_gemv(
+                        &self.stream,
+                        DenseGemvCall {
+                            shape,
+                            dtype: mat.dtype,
+                            w: w_range,
+                            x: x_range,
+                            y: y_range,
+                        },
+                    )?;
+                }
                 self.scratch_y.read_at(&self.stream, 0, &mut raw_out)?;
                 for (dst_row, row_bytes) in accum.iter_mut().zip(raw_out.chunks_exact(mat.rows * 4))
                 {
@@ -246,13 +369,17 @@ fn upload_buffer(cuda: &CudaContext, raw: &[u8]) -> Result<DeviceBuffer, EngErro
     Ok(buffer)
 }
 
-fn column_chunks(cols: usize, block_elems: usize) -> Result<Vec<(usize, usize)>, EngError> {
+fn column_chunks(
+    cols: usize,
+    block_elems: usize,
+    chunk_ceiling: usize,
+) -> Result<Vec<(usize, usize)>, EngError> {
     if cols == 0 || block_elems == 0 || !cols.is_multiple_of(block_elems) {
         return Err(bad(format!(
             "CUDA DFlash2 column width {cols} is not a multiple of block width {block_elems}"
         )));
     }
-    let max_chunk = (MAX_COL_CHUNK / block_elems) * block_elems;
+    let max_chunk = (chunk_ceiling / block_elems) * block_elems;
     if max_chunk == 0 {
         return Err(bad("CUDA DFlash2 block width exceeds chunk ceiling"));
     }

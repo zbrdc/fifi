@@ -181,15 +181,51 @@ impl Drafter for RepeatDrafter {
     }
 }
 
+/// Accumulated wall-clock phase timings for speculative decoding telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SpecTiming {
+    pub(crate) draft_ms: f64,
+    pub(crate) draft_calls: u64,
+    pub(crate) verify_ms: f64,
+    pub(crate) verify_calls: u64,
+    pub(crate) plain_ms: f64,
+    pub(crate) plain_calls: u64,
+}
+
+impl SpecTiming {
+    pub(crate) fn mean_draft_ms(&self) -> f64 {
+        if self.draft_calls == 0 {
+            0.0
+        } else {
+            self.draft_ms / self.draft_calls as f64
+        }
+    }
+
+    pub(crate) fn mean_verify_ms(&self) -> f64 {
+        if self.verify_calls == 0 {
+            0.0
+        } else {
+            self.verify_ms / self.verify_calls as f64
+        }
+    }
+}
+
+/// Stand-down streak interval before probing one draft step to let EMA recover.
+const ADAPTIVE_EXPLORE_INTERVAL: u32 = 16;
+
 /// The speculative step of one engine: its drafter, the draft ceiling and the counters.
 pub(crate) struct Speculator<D> {
     pub(crate) drafter: D,
     /// The most drafts any window may carry (`draft_max_rows - 1`).
     pub(crate) max_drafts: usize,
     pub(crate) stats: SpecStats,
+    pub(crate) timing: SpecTiming,
     adaptive_drafts: bool,
     cost_model: Option<VerifyCostModel>,
     accept_rate_ema: f64,
+    pos_reach_ema: Vec<f64>,
+    draft_ms_ema: f64,
+    standdown_streak: u32,
     rollback_ring: Option<RecurrentRollbackRing>,
     swa_spec: Option<SwaRingSpec>,
     exact_rejection: bool,
@@ -197,17 +233,31 @@ pub(crate) struct Speculator<D> {
 
 impl<D: Drafter> Speculator<D> {
     pub(crate) fn new(drafter: D, max_drafts: usize) -> Self {
+        let mut pos_reach_ema = Vec::with_capacity(max_drafts);
+        let mut p = 1.0f64;
+        for _ in 0..max_drafts {
+            p *= 0.65;
+            pos_reach_ema.push(p);
+        }
         Self {
             drafter,
             max_drafts,
             stats: SpecStats::default(),
+            timing: SpecTiming::default(),
             adaptive_drafts: false,
             cost_model: None,
             accept_rate_ema: 0.5,
+            pos_reach_ema,
+            draft_ms_ema: 0.0,
+            standdown_streak: 0,
             rollback_ring: None,
             swa_spec: None,
             exact_rejection: false,
         }
+    }
+
+    pub(crate) fn timing(&self) -> SpecTiming {
+        self.timing
     }
 
     pub(crate) fn with_adaptive_drafts(mut self) -> Self {
@@ -300,34 +350,60 @@ impl<D: Drafter> Speculator<D> {
         if room == 0 {
             return self.plain(StandDown::NoRoom, session, model, generation, limits);
         }
-        let mut proposal = self.drafter.propose_conditioned(
-            session.history(),
-            room,
-            model.draft_conditioning(),
-        )?;
-        proposal.tokens.truncate(room);
-        proposal.scores.truncate(room);
-        if proposal.tokens.is_empty() {
-            return self.plain(StandDown::NoDraft, session, model, generation, limits);
-        }
-        if let Some(cost_model) = &self.cost_model {
-            let offer = if proposal.scores.len() == proposal.tokens.len() {
-                let probs: Vec<f64> = proposal
-                    .scores
-                    .iter()
-                    .map(|&s| 1.0 / (1.0 + (-f64::from(s)).exp()))
-                    .collect();
-                LaneOffer::from_confidences(&probs, 0.0, false)
+        let target_room = if let Some(cost_model) = &self.cost_model {
+            let explore = self.standdown_streak >= ADAPTIVE_EXPLORE_INTERVAL;
+            let offer = if self.stats.windows >= 4 {
+                let reach: Vec<f64> = self.pos_reach_ema.iter().copied().take(room).collect();
+                LaneOffer::from_reach(reach, self.draft_ms_ema, explore)
             } else {
-                LaneOffer::from_ema(proposal.tokens.len(), self.accept_rate_ema, 0.0, false)
+                LaneOffer::from_ema(room, self.accept_rate_ema, self.draft_ms_ema, explore)
             };
             let choice = cost_model.choose_depth(&offer, room);
             if choice.drafts == 0 {
+                self.standdown_streak = self.standdown_streak.saturating_add(1);
+                return self.plain(StandDown::Adaptive, session, model, generation, limits);
+            }
+            choice.drafts
+        } else {
+            room
+        };
+        let draft_start = Instant::now();
+        let mut proposal = self.drafter.propose_conditioned(
+            session.history(),
+            target_room,
+            model.draft_conditioning(),
+        )?;
+        let draft_ms = draft_start.elapsed().as_secs_f64() * 1000.0;
+        self.timing.draft_ms += draft_ms;
+        self.timing.draft_calls += 1;
+        self.draft_ms_ema = if self.timing.draft_calls == 1 {
+            draft_ms
+        } else {
+            0.7 * self.draft_ms_ema + 0.3 * draft_ms
+        };
+        proposal.tokens.truncate(target_room);
+        proposal.scores.truncate(target_room);
+        if proposal.tokens.is_empty() {
+            return self.plain(StandDown::NoDraft, session, model, generation, limits);
+        }
+        if let Some(cost_model) = &self.cost_model
+            && proposal.scores.len() == proposal.tokens.len()
+        {
+            let probs: Vec<f64> = proposal
+                .scores
+                .iter()
+                .map(|&s| 1.0 / (1.0 + (-f64::from(s)).exp()))
+                .collect();
+            let offer = LaneOffer::from_confidences(&probs, self.draft_ms_ema, false);
+            let choice = cost_model.choose_depth(&offer, target_room);
+            if choice.drafts == 0 {
+                self.standdown_streak = self.standdown_streak.saturating_add(1);
                 return self.plain(StandDown::Adaptive, session, model, generation, limits);
             }
             proposal.tokens.truncate(choice.drafts);
             proposal.scores.truncate(choice.drafts);
         }
+        self.standdown_streak = 0;
         let pending = session.checked_pending()?;
         let base_pos = model.fed();
         let window = Window::new(base_pos, proposal.tokens, proposal.scores);
@@ -335,18 +411,12 @@ impl<D: Drafter> Speculator<D> {
         if let Some(ring) = &mut self.rollback_ring {
             ring.begin_verify_rows(base_pos, &inputs)?;
         }
-        let step_start = self.cost_model.is_some().then(Instant::now);
+        let verify_start = Instant::now();
         if let Err(err) = model.run_window(&inputs) {
             if let Some(ring) = &mut self.rollback_ring {
                 ring.abort_verify();
             }
             return Err(err);
-        }
-        if let (Some(cost_model), Some(start)) = (&mut self.cost_model, step_start) {
-            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-            if elapsed_ms > 0.0 {
-                cost_model.record_step(window.rows(), elapsed_ms);
-            }
         }
         let left = generation
             .remaining_tokens()
@@ -356,16 +426,37 @@ impl<D: Drafter> Speculator<D> {
             let plan = ring.commit(accepted.rows_kept(), window.rows())?;
             model.apply_replay_plan(&plan)?;
         }
-        let rate = accepted.drafts_accepted() as f64 / window.drafts().len().max(1) as f64;
-        self.accept_rate_ema = 0.7 * self.accept_rate_ema + 0.3 * rate;
         model.commit_window(&window.commit(&accepted)?)?;
+        let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
+        self.timing.verify_ms += verify_ms;
+        self.timing.verify_calls += 1;
+        if let Some(cost_model) = &mut self.cost_model
+            && verify_ms > 0.0
+        {
+            cost_model.record_step(window.rows(), verify_ms);
+        }
+        let n_drafts = window.drafts().len();
+        let n_acc = accepted.drafts_accepted();
+        let rate = n_acc as f64 / n_drafts.max(1) as f64;
+        self.accept_rate_ema = 0.7 * self.accept_rate_ema + 0.3 * rate;
+        if self.pos_reach_ema.len() < n_drafts {
+            self.pos_reach_ema.resize(n_drafts, rate);
+        }
+        for j in 0..n_drafts {
+            let survived = if j < n_acc { 1.0 } else { 0.0 };
+            self.pos_reach_ema[j] = 0.85 * self.pos_reach_ema[j] + 0.15 * survived;
+        }
+        // Maintain monotonic non-increasing reach curve across all positions.
+        for j in 1..self.pos_reach_ema.len() {
+            if self.pos_reach_ema[j] > self.pos_reach_ema[j - 1] {
+                self.pos_reach_ema[j] = self.pos_reach_ema[j - 1];
+            }
+        }
         self.drafter.observe(&window, &accepted)?;
         if self.adaptive_drafts {
-            generation.draft_budget.observe(
-                self.max_drafts,
-                window.drafts().len(),
-                accepted.drafts_accepted(),
-            );
+            generation
+                .draft_budget
+                .observe(self.max_drafts, n_drafts, n_acc);
         }
         self.stats.window(window.rows(), accepted.rows_kept());
         session.finish_decode_tokens(model, generation, limits, &accepted.tokens)
@@ -425,7 +516,17 @@ impl<D: Drafter> Speculator<D> {
         limits: &Limits<'_>,
     ) -> Result<DecodeBatch> {
         self.stats.stand_down(why);
-        session.decode(model, generation, limits)
+        let start = Instant::now();
+        let batch = session.decode(model, generation, limits)?;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        self.timing.plain_ms += elapsed_ms;
+        self.timing.plain_calls += 1;
+        if let Some(cost_model) = &mut self.cost_model
+            && elapsed_ms > 0.0
+        {
+            cost_model.record_step(1, elapsed_ms);
+        }
+        Ok(batch)
     }
 }
 

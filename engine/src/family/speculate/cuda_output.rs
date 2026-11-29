@@ -1,0 +1,158 @@
+//! Reusable CUDA [`DraftOutput`] over a target model's already-resident [`NativeWeight`] output
+//! head and host GGUF embedding table.
+//!
+//! Sharing the target's resident `output.weight` costs zero extra weight VRAM and projects all `m`
+//! draft hidden rows (`m <= 16`) in a single column-invariant `matvec_native_invariant` launch.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use super::driver::DraftOutput;
+use crate::EngError;
+use crate::family::project::Projector;
+use crate::family::project::gguf::{GgufMatrix, GgufProjector};
+use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream, NativeWeight};
+use crate::weights::GgufWeights;
+
+const F32: usize = size_of::<f32>();
+
+/// Maximum rows projected in a single `matvec_native_invariant` launch.
+const MAX_BATCH_ROWS: usize = 16;
+
+/// Target LM-head and embedding adapter for CUDA model-conditioned drafters (DFlash2 / DSpark).
+pub(crate) struct CudaHeadOutput {
+    ctx: Rc<CudaContext>,
+    stream: DeviceStream,
+    head: &'static NativeWeight,
+    embd: GgufMatrix,
+    projector: RefCell<GgufProjector>,
+    vocab: usize,
+    hidden: usize,
+    max_m: usize,
+    x_f32: DeviceBuffer,
+    x_q8: DeviceBuffer,
+    y_logits: DeviceBuffer,
+}
+
+impl CudaHeadOutput {
+    pub(crate) fn new(
+        ctx: Rc<CudaContext>,
+        head: &'static NativeWeight,
+        file: &Arc<GgufWeights>,
+        vocab: usize,
+        hidden: usize,
+        max_m: usize,
+    ) -> Result<Self, EngError> {
+        let max_m = max_m.clamp(1, MAX_BATCH_ROWS);
+        if head.n_rows() != vocab || head.k() != hidden {
+            return Err(EngError::BadRequest(format!(
+                "cuda draft head shape mismatch: weight is {}x{}, expected {}x{}",
+                head.n_rows(),
+                head.k(),
+                vocab,
+                hidden
+            )));
+        }
+        let q8_bytes = q8_1_bytes(hidden, max_m)
+            .ok_or_else(|| EngError::BadRequest("cuda draft head q8_1 size overflows".into()))?;
+        let stream = ctx.stream()?;
+        let x_f32 = ctx.allocate(max_m * hidden * F32)?;
+        let x_q8 = ctx.allocate(q8_bytes)?;
+        let y_logits = ctx.allocate(max_m * vocab * F32)?;
+        let embd = GgufMatrix::new(file.header(), "token_embd.weight", vocab, hidden)?;
+        Ok(Self {
+            ctx,
+            stream,
+            head,
+            embd,
+            projector: RefCell::new(GgufProjector::new(Arc::clone(file))),
+            vocab,
+            hidden,
+            max_m,
+            x_f32,
+            x_q8,
+            y_logits,
+        })
+    }
+
+    fn project_chunk(&self, rows: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError> {
+        let m = rows.len();
+        debug_assert!(m >= 1 && m <= self.max_m);
+        let mut x_bytes = Vec::with_capacity(m * self.hidden * F32);
+        for row in rows {
+            if row.len() != self.hidden {
+                return Err(EngError::BadRequest(format!(
+                    "cuda draft head input width {}, expected {}",
+                    row.len(),
+                    self.hidden
+                )));
+            }
+            for &v in row {
+                x_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let x_range = self.x_f32.range(0, x_bytes.len())?;
+        let q8_len = q8_1_bytes(self.hidden, m)
+            .ok_or_else(|| EngError::BadRequest("cuda draft head q8_1 size overflows".into()))?;
+        let q8_range = self.x_q8.range(0, q8_len)?;
+        let y_bytes_len = m * self.vocab * F32;
+        let y_range = self.y_logits.range(0, y_bytes_len)?;
+
+        self.x_f32.write_at_enqueue(&self.stream, 0, &x_bytes)?;
+        self.ctx.quantize_q8_1(
+            &self.stream,
+            QuantizeCall {
+                x: x_range,
+                y: q8_range,
+                k: self.hidden,
+                ncols: m,
+            },
+        )?;
+        self.ctx
+            .matvec_native_invariant(&self.stream, self.head, q8_range, y_range, m)?;
+        let mut raw = vec![0u8; y_bytes_len];
+        self.y_logits.read_at(&self.stream, 0, &mut raw)?;
+
+        let mut out = Vec::with_capacity(m);
+        for chunk in raw.chunks_exact(self.vocab * F32) {
+            out.push(
+                chunk
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes)
+                    .collect(),
+            );
+        }
+        Ok(out)
+    }
+}
+
+impl DraftOutput for CudaHeadOutput {
+    fn embedding(&self, token: u32) -> Result<Vec<f32>, EngError> {
+        self.projector.borrow_mut().rows(&self.embd, &[token])
+    }
+
+    fn project(&self, hidden: &[f32]) -> Result<Vec<f32>, EngError> {
+        let mut rows = self.project_chunk(&[hidden.to_vec()])?;
+        Ok(rows.pop().expect("one projected row"))
+    }
+
+    fn project_batch(&self, hidden: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError> {
+        if hidden.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(hidden.len());
+        for chunk in hidden.chunks(self.max_m) {
+            out.extend(self.project_chunk(chunk)?);
+        }
+        Ok(out)
+    }
+
+    fn cuda_context(&self) -> Option<&CudaContext> {
+        Some(&self.ctx)
+    }
+}

@@ -9,6 +9,7 @@ use crate::family::session::{
     TokenStepper,
 };
 use crate::family::speculate::budget::DraftBudget;
+use crate::family::speculate::driver::{Drafter, Speculator, WindowModel};
 use crate::sched::job::{PrefillBankReport, PrefixReport};
 use crate::tokenizer::{DecodeBatch, IncrementalDecoder};
 use std::sync::Arc;
@@ -452,6 +453,11 @@ impl<S: TokenStepper> SerialDecode<S> {
             .as_mut()
             .and_then(|reuse| reuse.disk_tier.as_mut())
     }
+
+    #[cfg(test)]
+    pub(crate) fn step(&self) -> &S {
+        &self.step
+    }
 }
 
 impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
@@ -626,6 +632,228 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             reuse.store.drop_above(restored);
         }
         Ok(restored)
+    }
+}
+
+/// Runs one [`WindowModel`] through [`Speculator`], publishing the exact token stream a one-row
+/// [`SerialDecode`] would while advancing up to `max_drafts + 1` tokens per decode call.
+pub(crate) struct SpeculativeDecode<S, D> {
+    model: S,
+    speculator: Speculator<D>,
+    eos: Vec<u32>,
+    sampler_vocab: usize,
+    context_limit: usize,
+}
+
+impl<S: WindowModel, D: Drafter> SpeculativeDecode<S, D> {
+    #[cfg_attr(
+        not(all(feature = "native-cuda", target_os = "linux")),
+        allow(
+            dead_code,
+            reason = "constructed by CUDA speculative serving and tests"
+        )
+    )]
+    pub(crate) fn new(
+        model: S,
+        speculator: Speculator<D>,
+        eos: Vec<u32>,
+        sampler_vocab: usize,
+        context_limit: usize,
+    ) -> Self {
+        Self {
+            model,
+            speculator,
+            eos,
+            sampler_vocab,
+            context_limit,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn speculator(&self) -> &Speculator<D> {
+        &self.speculator
+    }
+
+    #[cfg(test)]
+    pub(crate) fn speculator_mut(&mut self) -> &mut Speculator<D> {
+        &mut self.speculator
+    }
+
+    #[cfg(test)]
+    pub(crate) fn model(&self) -> &S {
+        &self.model
+    }
+}
+
+impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
+    type Session = DecodeSession;
+
+    fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
+        session::check_prompt(prompt_tokens, self.context_limit)
+    }
+
+    fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
+        st.history()
+    }
+
+    fn reset(&mut self, st: &mut Self::Session) -> Result<()> {
+        st.reset(&mut self.model)
+    }
+
+    fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
+        st.prefill(&mut self.model, toks, self.context_limit)
+    }
+
+    fn decode(
+        &mut self,
+        st: &mut Self::Session,
+        generation: &mut GenerationState,
+    ) -> Result<DecodeBatch> {
+        self.speculator.decode(
+            st,
+            &mut self.model,
+            generation,
+            &Limits {
+                eos: &self.eos,
+                sampler_vocab: self.sampler_vocab,
+                context_limit: self.context_limit,
+            },
+        )
+    }
+
+    fn boundary(&mut self, _st: &mut Self::Session) {
+        if self.speculator.stats.windows > 0 {
+            let t = self.speculator.timing();
+            eprintln!(
+                "speculate: {} | {} | draft={:.2}ms/call verify={:.2}ms/call",
+                self.speculator.stats.line(),
+                self.speculator.stats.position_summary(),
+                t.mean_draft_ms(),
+                t.mean_verify_ms(),
+            );
+        }
+    }
+}
+
+/// Dispatches between a default plain executor and an opt-in speculative executor without dynamic
+/// dispatch or touching the plain path's CUDA graph replay or prefix-reuse behavior.
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(
+        dead_code,
+        reason = "constructed by CUDA speculative serving and tests"
+    )
+)]
+pub(crate) enum EitherExecutor<A, B> {
+    Plain(A),
+    Spec(B),
+}
+
+impl<A, B> ExecutorOps for EitherExecutor<A, B>
+where
+    A: ExecutorOps<Session = DecodeSession>,
+    B: ExecutorOps<Session = DecodeSession>,
+{
+    type Session = DecodeSession;
+
+    fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
+        match self {
+            Self::Plain(a) => a.check_prompt(prompt_tokens),
+            Self::Spec(b) => b.check_prompt(prompt_tokens),
+        }
+    }
+
+    fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
+        match self {
+            Self::Plain(a) => a.history(st),
+            Self::Spec(b) => b.history(st),
+        }
+    }
+
+    fn reset(&mut self, st: &mut Self::Session) -> Result<()> {
+        match self {
+            Self::Plain(a) => a.reset(st),
+            Self::Spec(b) => b.reset(st),
+        }
+    }
+
+    fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
+        match self {
+            Self::Plain(a) => a.prefill(st, toks),
+            Self::Spec(b) => b.prefill(st, toks),
+        }
+    }
+
+    fn decode(
+        &mut self,
+        st: &mut Self::Session,
+        generation: &mut GenerationState,
+    ) -> Result<DecodeBatch> {
+        match self {
+            Self::Plain(a) => a.decode(st, generation),
+            Self::Spec(b) => b.decode(st, generation),
+        }
+    }
+
+    fn after_emit(&mut self) -> Result<()> {
+        match self {
+            Self::Plain(a) => a.after_emit(),
+            Self::Spec(b) => b.after_emit(),
+        }
+    }
+
+    fn boundary(&mut self, st: &mut Self::Session) {
+        match self {
+            Self::Plain(a) => a.boundary(st),
+            Self::Spec(b) => b.boundary(st),
+        }
+    }
+
+    fn background_pending(&self) -> bool {
+        match self {
+            Self::Plain(a) => a.background_pending(),
+            Self::Spec(b) => b.background_pending(),
+        }
+    }
+
+    fn background_step(&mut self) {
+        match self {
+            Self::Plain(a) => a.background_step(),
+            Self::Spec(b) => b.background_step(),
+        }
+    }
+
+    fn background_drain(&mut self) {
+        match self {
+            Self::Plain(a) => a.background_drain(),
+            Self::Spec(b) => b.background_drain(),
+        }
+    }
+
+    fn prefix_limits(&self) -> StoreLimits {
+        match self {
+            Self::Plain(a) => a.prefix_limits(),
+            Self::Spec(b) => b.prefix_limits(),
+        }
+    }
+
+    fn save_prefix(&mut self, st: &Self::Session, key: &[u32], kind: SaveKind) -> Result<bool> {
+        match self {
+            Self::Plain(a) => a.save_prefix(st, key, kind),
+            Self::Spec(b) => b.save_prefix(st, key, kind),
+        }
+    }
+
+    fn restore_prefix_under(
+        &mut self,
+        st: &mut Self::Session,
+        prompt: &[u32],
+        tip: usize,
+    ) -> Result<usize> {
+        match self {
+            Self::Plain(a) => a.restore_prefix_under(st, prompt, tip),
+            Self::Spec(b) => b.restore_prefix_under(st, prompt, tip),
+        }
     }
 }
 
@@ -1692,5 +1920,128 @@ mod tests {
         assert!(report.dropped_stale_entries >= 1);
         assert!(report.missing_objects >= 1);
         assert!(reopened.disk_tier_mut().unwrap().entry_count() < 2);
+    }
+
+    #[test]
+    fn speculative_decode_and_either_executor_match_serial_decode() {
+        use super::{EitherExecutor, SpeculativeDecode};
+        use crate::family::speculate::driver::{RepeatDrafter, Speculator};
+        use crate::family::step::verify::{StepVerifyBackend, StepWindowModel};
+
+        struct CyclicBackend {
+            fed: Vec<u32>,
+        }
+
+        impl CyclicBackend {
+            fn logits_for(&self, seq: &[u32]) -> Vec<f32> {
+                let last = seq.last().copied().unwrap_or(0) as usize;
+                let mut row = vec![-5.0f32; 4];
+                row[(last + 1) % 4] = 8.0;
+                row
+            }
+        }
+
+        impl StepVerifyBackend for CyclicBackend {
+            const OPERATION: &'static str = "cyclic_test";
+
+            fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+                self.fed.truncate(pos);
+                self.fed.extend_from_slice(tokens);
+                Ok(())
+            }
+
+            fn decode_row_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
+                self.fed.truncate(pos);
+                self.fed.push(token);
+                Ok(self.logits_for(&self.fed))
+            }
+
+            fn verify_rows_logits(
+                &mut self,
+                tokens: &[u32],
+                pos: usize,
+            ) -> Result<Vec<Vec<f32>>, EngError> {
+                self.fed.truncate(pos);
+                let mut out = Vec::with_capacity(tokens.len());
+                for &t in tokens {
+                    self.fed.push(t);
+                    out.push(self.logits_for(&self.fed));
+                }
+                Ok(out)
+            }
+
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.fed.clear();
+                Ok(())
+            }
+
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                self.fed.clear();
+                Ok(())
+            }
+
+            fn kept_bytes(&self) -> u64 {
+                0
+            }
+
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                Ok(Kept {
+                    rows,
+                    parts: Vec::new(),
+                })
+            }
+
+            fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+                self.fed.truncate(kept.rows);
+                Ok(())
+            }
+        }
+
+        let tok_json = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"a":0,"b":1,"c":2,"d":3},"merges":[]}}"#;
+        let tok = Tokenizer::from_bytes(tok_json.as_bytes()).unwrap();
+        let prompt = [0u32, 1, 2, 3, 0, 1, 2];
+
+        let run_exec = |exec: &mut EitherExecutor<
+            SerialDecode<StepWindowModel<CyclicBackend>>,
+            SpeculativeDecode<StepWindowModel<CyclicBackend>, RepeatDrafter>,
+        >| {
+            let mut st = DecodeSession::default();
+            exec.reset(&mut st).unwrap();
+            exec.prefill(&mut st, &prompt).unwrap();
+            let mut gstate =
+                GenerationState::new(IncrementalDecoder::new(&tok)).with_max_tokens(16);
+            let mut out = Vec::new();
+            loop {
+                let batch = exec.decode(&mut st, &mut gstate).unwrap();
+                out.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            exec.boundary(&mut st);
+            out
+        };
+
+        let mut plain = EitherExecutor::Plain(SerialDecode::new(
+            StepWindowModel::over(CyclicBackend { fed: Vec::new() }),
+            vec![],
+            4,
+            128,
+        ));
+        let mut spec = EitherExecutor::Spec(SpeculativeDecode::new(
+            StepWindowModel::over(CyclicBackend { fed: Vec::new() }),
+            Speculator::new(RepeatDrafter::new((2, 0), (4, 0)), 4),
+            vec![],
+            4,
+            128,
+        ));
+        let a = run_exec(&mut plain);
+        let b = run_exec(&mut spec);
+        assert_eq!(a.len(), 16);
+        assert_eq!(a, b);
+        if let EitherExecutor::Spec(s) = &spec {
+            assert!(s.speculator().stats.windows > 0);
+            assert!(s.speculator().stats.accepted > 0);
+        }
     }
 }

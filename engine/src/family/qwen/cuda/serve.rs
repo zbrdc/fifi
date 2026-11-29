@@ -24,6 +24,7 @@ use std::{
 use super::step::{LoopStep, PREFILL_ROWS, Routing, looped};
 use crate::EngError;
 use crate::family::engine_announce::{bounded_context, spawn_planned_engine};
+use crate::family::executor::EitherExecutor;
 use crate::family::mem::DEVICE;
 use crate::family::project::Projector;
 use crate::family::project::cuda::{
@@ -32,7 +33,8 @@ use crate::family::project::cuda::{
 use crate::family::project::gguf::{GgufMatrix, GgufProjector};
 use crate::family::qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors};
 use crate::family::qwen::sensenova::weights::LoopWeights;
-use crate::family::session::Kept;
+use crate::family::session::{DecodeSession, Kept};
+use crate::family::step::spec_host::{Dflash2ServeOptions, open_dflash2_executor};
 use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo, serial_reuse};
 use crate::family::step::tail::device_table;
 use crate::kernels::cuda::CudaContext;
@@ -112,6 +114,7 @@ pub(crate) fn start(
     let effective_trained =
         crate::family::yarn_policy::scaled_context_ceiling(trained, yarn_override);
     bounded_context("card", context_limit, effective_trained)?;
+    let dflash2 = Dflash2ServeOptions::from_env()?;
     let mut guard = BuildGuard::acquire()?;
     let requested = context_limit.map(|limit| limit as usize);
     spawn_planned_engine(PREFILL_ROWS, ready_note, "the card", move |_, announce| {
@@ -128,15 +131,24 @@ pub(crate) fn start(
         // token tail (when the device gather reads its stored type) and the allocations a
         // serving process makes after it measures. If keeping room for the table leaves too
         // little cache, fall back to host embeddings rather than refusing to start.
-        let table = gguf
-            .header()
-            .tensor("token_embd.weight")
-            .filter(|tensor| EmbedTable::gathers(tensor.ggml_type()))
-            .map_or(0, |tensor| tensor.byte_len());
+        let table = if dflash2.is_some() {
+            0
+        } else {
+            gguf.header()
+                .tensor("token_embd.weight")
+                .filter(|tensor| EmbedTable::gathers(tensor.ggml_type()))
+                .map_or(0, |tensor| tensor.byte_len())
+        };
+        let spec_reserve: u64 = if dflash2.is_some() {
+            2 * 1024 * 1024 * 1024
+        } else {
+            0
+        };
         let base_free = DEVICE
             .runtime_overhead_floor
-            .max(DEVICE.embedding_table_reserve);
-        let step = match LoopStep::open_planned(
+            .max(DEVICE.embedding_table_reserve)
+            .saturating_add(spec_reserve);
+        let mut step = match LoopStep::open_planned(
             Rc::clone(&ctx),
             loaded,
             &model,
@@ -158,6 +170,34 @@ pub(crate) fn start(
             Err(error) => return Err(error),
         };
         let rows = step.cache_rows();
+        if let Some(opts) = &dflash2 {
+            let max_drafts = opts.max_drafts.unwrap_or(7).clamp(1, 7);
+            step.enable_verify_spec(max_drafts)?;
+            let head = step.head_weight();
+            let visits = step.visit_count();
+            let (spec, active_k) = open_dflash2_executor(
+                step,
+                Rc::clone(&ctx),
+                head,
+                &gguf,
+                model.shape.vocab,
+                model.shape.hidden,
+                visits,
+                eos,
+                sampler_vocab,
+                rows,
+                opts,
+            )?;
+            announce(u32::try_from(rows).unwrap_or(u32::MAX));
+            eprintln!(
+                "{} cuda: ready in {:.1} s; DFlash2 opt-in (k={active_k}, adaptive={}, tap={:?}) serves {rows} positions",
+                model.family,
+                began.elapsed().as_secs_f64(),
+                opts.adaptive,
+                opts.tap_mode,
+            );
+            return Ok((EitherExecutor::Spec(spec), DecodeSession::default()));
+        }
         let card = CardStep::new(step, &gguf, &model)?;
         announce(u32::try_from(rows).unwrap_or(u32::MAX));
         eprintln!(
@@ -165,7 +205,8 @@ pub(crate) fn start(
             model.family,
             began.elapsed().as_secs_f64()
         );
-        Ok(serial_reuse(card, eos, sampler_vocab, rows, PREFILL_ROWS))
+        let (plain, session) = serial_reuse(card, eos, sampler_vocab, rows, PREFILL_ROWS);
+        Ok((EitherExecutor::Plain(plain), session))
     })
 }
 
@@ -215,6 +256,12 @@ impl CardStep {
     #[cfg(test)]
     pub(crate) fn picks_on_device(&self) -> bool {
         self.device().step.takes_tokens()
+    }
+
+    /// Whether the on-device greedy token step replayed its CUDA graph.
+    #[cfg(test)]
+    pub(crate) fn token_step_replayed(&self) -> bool {
+        self.device().step.token_step_replayed()
     }
 }
 

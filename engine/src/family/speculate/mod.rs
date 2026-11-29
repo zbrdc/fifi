@@ -11,6 +11,8 @@ pub(crate) mod accept;
 pub(crate) mod budget;
 pub(crate) mod calibrator;
 pub(crate) mod config;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) mod cuda_output;
 #[cfg(test)]
 pub(crate) mod d1_oracle;
 #[cfg(test)]
