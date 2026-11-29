@@ -107,6 +107,9 @@ pub(crate) mod keep;
     reason = "host builds compile and test the shared step state layout; CUDA families adopt it incrementally"
 )]
 pub(crate) mod layout;
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[allow(dead_code, reason = "staged Metal step runner for GGUF families")]
+pub(crate) mod metal_runner;
 #[cfg(all(
     test,
     feature = "native-metal",

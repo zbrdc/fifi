@@ -21,8 +21,6 @@ pub(crate) mod step;
 #[cfg(test)]
 mod tests;
 pub(crate) mod weights;
-#[cfg(feature = "native-cuda")]
-pub(crate) use weights::LoopShape;
 
 /// The family name the config and the server registry use.
 pub(crate) const FAMILY: &str = "sensenova";

@@ -6,7 +6,7 @@
 //! streams. Those differences are data here; no model has a walk of its own.
 
 use crate::EngError;
-use crate::family::qwen::sensenova::{LoopShape, RopePlan};
+use crate::family::qwen::sensenova::{RopePlan, weights::LoopShape};
 use crate::family::step::recipe::{Forward, Layer, Mixer, Site};
 use crate::family::step::{attend::Scoring, delta::DeltaNames, moe};
 use crate::weights::{GgufHeader, MetaValue};
@@ -186,15 +186,20 @@ pub(crate) fn layers(visits: &[Visit], blocks: Blocks) -> (Vec<Layer>, SlotCount
         .map(|(at, visit)| {
             let stem = format!("blk.{}", visit.block);
             let n = |name: &str| format!("{stem}.{name}");
-            let router = |part: &str| [n(&format!("{part}.weight")), n(&format!("{part}.bias"))];
             Layer {
                 norms: [n("attn_norm.weight"), n("post_attention_norm.weight")].map(Some),
                 site: match visit.streams {
                     Streams::One => Site::Plain,
+                    #[cfg(feature = "native-cuda")]
                     Streams::Two { fork } => Site::Routed {
-                        routers: [router("hc_attn_fn"), router("hc_ffn_fn")],
+                        routers: [
+                            [n("hc_attn_fn.weight"), n("hc_attn_fn.bias")],
+                            [n("hc_ffn_fn.weight"), n("hc_ffn_fn.bias")],
+                        ],
                         fork,
                     },
+                    #[cfg(not(feature = "native-cuda"))]
+                    Streams::Two { .. } => Site::Plain,
                 },
                 mixer: if visit.recurrent {
                     Mixer::Delta {

@@ -1,0 +1,1071 @@
+//! Model-agnostic Metal resident step runner over mapped GGUF weights and [`super::recipe`].
+//!
+//! Opens a GGUF file zero-copy through [`WeightMap`], indexes its quantized and dense tensors in
+//! [`MetalWeights`], allocates the shared [`Core`], [`State`] and optional [`moe::Scratch`] on
+//! Metal, and runs [`walk::visits`] + [`Head::logits`] for chunked prompt prefill and single-token
+//! decode. [`MetalTokenStepper`] adapts the runner to [`TokenStepper`] so it plugs directly into
+//! the shared [`crate::family::executor::SerialDecode`] without a per-family executor.
+
+use std::path::Path;
+
+use super::attend::{self, At, AttendRows};
+use super::delta;
+use super::ffn::{self, Join};
+use super::head::{Head, HeadWeight};
+use super::moe;
+use super::recipe::{Layer, Model, Walk};
+use super::rows::{Metal, Out, Rows, StepIo, q8};
+use super::scratch::{Core, OnMetal, Widths, Zeroed};
+use super::state::{Slots, State};
+use super::walk;
+use crate::EngError;
+use crate::family::qwen::recipe as qwen_recipe;
+use crate::family::qwen::sensenova::step::yarn_inv_freq;
+use crate::family::session::TokenStepper;
+use crate::kernels::metal::{
+    DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalWeights, WeightMap,
+};
+
+/// Maximum GGUF header bytes admitted when opening a mapped checkpoint (covers 250k+ vocab tables).
+const GGUF_MAX_HEADER_BYTES: u64 = 128 << 20;
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn read_f32(buffer: &MetalBuffer, count: usize) -> Result<Vec<f32>, EngError> {
+    let raw = buffer.read(0, count * 4)?;
+    Ok(raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect())
+}
+
+fn read_u32_word(buffer: &MetalBuffer) -> Result<u32, EngError> {
+    let raw = buffer.read(0, 4)?;
+    Ok(u32::from_le_bytes(raw[..4].try_into().map_err(|_| {
+        EngError::Backend {
+            operation: "metal status read",
+            message: "short status read".to_owned(),
+        }
+    })?))
+}
+
+/// Shared resident Metal runner executing any [`Layer`] recipe over mapped GGUF weights.
+pub(crate) struct MetalStepRunner {
+    ctx: MetalContext,
+    frame: MetalFrame,
+    weights: MetalWeights,
+    layers: Vec<Layer>,
+    delta_dims: Option<delta::Dims>,
+    attn_dims: Option<attend::Dims>,
+    moe: Option<(moe::Dims, moe::Scratch<MetalBuffer>)>,
+    shared_ffn: Option<(usize, MetalBuffer, MetalBuffer, MetalBuffer)>,
+    core: Core<MetalBuffer>,
+    state: State<MetalBuffer>,
+    attn_query: MetalBuffer,
+    attn_part: MetalBuffer,
+    inv_freq: MetalBuffer,
+    pos_buf: MetalBuffer,
+    kv_len_buf: MetalBuffer,
+    attn_status: MetalBuffer,
+    hidden: usize,
+    vocab: usize,
+    eps: f32,
+    max_chunk: usize,
+    cache_rows: usize,
+    family: &'static str,
+}
+
+impl MetalStepRunner {
+    /// Opens a Qwen routed-expert GGUF (`qwen35moe`, e.g. Qwen 3.6 35B-A3B) zero-copy on Metal.
+    pub(crate) fn open_gguf_qwen(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+    ) -> Result<Self, EngError> {
+        if cache_rows == 0 || max_chunk == 0 {
+            return Err(EngError::BadRequest(format!(
+                "MetalStepRunner requires positive cache_rows ({cache_rows}) and max_chunk ({max_chunk})"
+            )));
+        }
+        let ctx = MetalContext::new()?;
+        let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
+        let model = qwen_recipe::routed_experts(map.header())?;
+        let s = &model.shape;
+        let (layers, slots) = qwen_recipe::layers(&model.visits, model.blocks);
+        let weights = MetalWeights::from_map(map);
+
+        let delta_dims = delta::Dims {
+            key_heads: s.delta_key_heads,
+            key_dim: s.delta_key_dim,
+            value_heads: s.delta_value_heads,
+            value_dim: s.delta_value_dim,
+            conv_kernel: s.conv_kernel,
+            conv_dim: s.conv_dim(),
+        };
+        let attn_dims = attend::Dims {
+            heads: s.heads_q,
+            kv_heads: s.heads_kv,
+            head_dim: s.head_dim,
+            scale: (s.head_dim as f32).sqrt().recip(),
+            eps: s.eps,
+            rot_dims: model.rope.dims,
+            freq_base: model.rope.freq_base,
+            row_splits: 1,
+        };
+
+        let alloc = Zeroed(OnMetal(&ctx));
+        let proj_w = (delta_dims.conv_dim + delta_dims.value_heads * (delta_dims.value_dim + 2))
+            .max(
+                attn_dims.heads * 2 * attn_dims.head_dim
+                    + 2 * attn_dims.kv_heads * attn_dims.head_dim,
+            );
+        let read_w = (delta_dims.value_heads * delta_dims.value_dim)
+            .max(attn_dims.heads * attn_dims.head_dim);
+        let core = Core::new(
+            &alloc,
+            Widths {
+                rows: max_chunk,
+                hidden: s.hidden,
+                streams: 1,
+                proj: proj_w,
+                conv: delta_dims.conv_dim,
+                read: read_w,
+                product: 0,
+                vocab: s.vocab,
+                fixup: 4,
+            },
+        )?;
+        let state = State::new(
+            &alloc,
+            Slots {
+                delta: slots.delta,
+                ring: delta_dims.conv_dim * (delta_dims.conv_kernel - 1),
+                record: delta_dims.value_heads * delta_dims.key_dim * delta_dims.value_dim,
+                attend: slots.attend,
+                plane: cache_rows * attn_dims.kv_heads * attn_dims.head_dim * 2,
+                rows: cache_rows,
+            },
+        )?;
+        let (moe, shared_ffn) = match model.experts {
+            Some((experts, used)) => {
+                let dims = moe::Dims {
+                    hidden: s.hidden,
+                    inner: s.feed_forward,
+                    experts,
+                    used,
+                    gated_shared: true,
+                };
+                let scratch = moe::Scratch::new(&alloc, dims, max_chunk)?;
+                let shared_inner = s.feed_forward;
+                let shared_gate_up = ctx.allocate(max_chunk * 2 * shared_inner * 4)?;
+                let shared_act = ctx.allocate(max_chunk * shared_inner * 4)?;
+                let shared_act_q8 = ctx.allocate(q8(shared_inner, max_chunk))?;
+                (
+                    Some((dims, scratch)),
+                    Some((shared_inner, shared_gate_up, shared_act, shared_act_q8)),
+                )
+            }
+            None => (None, None),
+        };
+        let attn_query = ctx.allocate(max_chunk * attn_dims.heads * attn_dims.head_dim * 4)?;
+        let attn_part = ctx.allocate(attn_dims.row_part_bytes(max_chunk)?)?;
+        let inv_freq = ctx.upload(&f32_bytes(&yarn_inv_freq(&model.rope)))?;
+        let pos_buf = ctx.upload(&0i32.to_le_bytes())?;
+        let kv_len_buf = ctx.upload(&1i32.to_le_bytes())?;
+        let attn_status = ctx.upload(&0i32.to_le_bytes())?;
+
+        let frame = MetalFrame::new(ctx.frame());
+        let runner = Self {
+            ctx,
+            frame,
+            weights,
+            layers,
+            delta_dims: Some(delta_dims),
+            attn_dims: Some(attn_dims),
+            moe,
+            shared_ffn,
+            core,
+            state,
+            attn_query,
+            attn_part,
+            inv_freq,
+            pos_buf,
+            kv_len_buf,
+            attn_status,
+            hidden: s.hidden,
+            vocab: s.vocab,
+            eps: s.eps,
+            max_chunk,
+            cache_rows,
+            family: model.family,
+        };
+
+        let map_view = runner.io(false).map();
+        for layer in &runner.layers {
+            layer.check_with(&map_view, runner.delta_dims, runner.attn_dims)?;
+        }
+        let _ = map_view.native("output.weight")?;
+        let _ = map_view.raw("output_norm.weight")?;
+        let _ = runner
+            .weights
+            .dequantize_row(runner.family, "token_embd.weight", 0)?;
+
+        Ok(runner)
+    }
+
+    pub(crate) fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    pub(crate) fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    pub(crate) fn cache_rows(&self) -> usize {
+        self.cache_rows
+    }
+
+    /// Resets every carried DeltaNet ring/record and KV cache plane on the GPU.
+    pub(crate) fn reset(&mut self) -> Result<(), EngError> {
+        self.state.reset(&self.frame)?;
+        self.frame.drain()?;
+        self.attn_status.write(0, &0u32.to_le_bytes())?;
+        if let Some((_, scratch)) = &self.moe {
+            scratch.status.write(0, &0u32.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn check_status_words(&self) -> Result<(), EngError> {
+        let attn_bits = read_u32_word(&self.attn_status)?;
+        if attn_bits != 0 {
+            return Err(EngError::Backend {
+                operation: "metal rotary attention",
+                message: format!(
+                    "{}: attention status word nonzero ({attn_bits})",
+                    self.family
+                ),
+            });
+        }
+        if let Some((_, scratch)) = &self.moe {
+            let moe_bits = read_u32_word(&scratch.status)?;
+            if moe_bits != 0 {
+                return Err(EngError::Backend {
+                    operation: "metal moe router",
+                    message: format!("{}: router status word nonzero ({moe_bits})", self.family),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Feeds `tokens` starting at `p0` through the trunk in chunks of at most `max_chunk`,
+    /// advancing recurrent and KV cache state without running the output head.
+    pub(crate) fn feed_tokens(&mut self, tokens: &[u32], p0: usize) -> Result<(), EngError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let end = p0.checked_add(tokens.len()).ok_or_else(|| {
+            EngError::BadRequest(format!("{}: position overflow in feed_tokens", self.family))
+        })?;
+        if end > self.cache_rows {
+            return Err(EngError::BadRequest(format!(
+                "{}: feed range {p0}..{end} exceeds cache_rows {}",
+                self.family, self.cache_rows
+            )));
+        }
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let chunk = &tokens[offset..(offset + self.max_chunk).min(tokens.len())];
+            let pos = p0 + offset;
+            let n = chunk.len();
+            let mut host_rows = Vec::with_capacity(n * self.hidden);
+            for &tok in chunk {
+                let row =
+                    self.weights
+                        .dequantize_row(self.family, "token_embd.weight", tok as usize)?;
+                host_rows.extend_from_slice(&row);
+            }
+            if n == 1 {
+                self.pos_buf.write(0, &(pos as i32).to_le_bytes())?;
+                self.kv_len_buf
+                    .write(0, &((pos + 1) as i32).to_le_bytes())?;
+            }
+            self.core.resid[0].write(0, &f32_bytes(&host_rows))?;
+            walk::visits(&Walk(self), n, pos, |_, _| Ok(()))?;
+            self.frame.drain()?;
+            self.check_status_words()?;
+            offset += n;
+        }
+        Ok(())
+    }
+
+    /// Runs one token at `pos` through the trunk and output head, returning the full logits row.
+    pub(crate) fn decode_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
+        if pos >= self.cache_rows {
+            return Err(EngError::BadRequest(format!(
+                "{}: decode position {pos} exceeds cache_rows {}",
+                self.family, self.cache_rows
+            )));
+        }
+        let row = self
+            .weights
+            .dequantize_row(self.family, "token_embd.weight", token as usize)?;
+        self.pos_buf.write(0, &(pos as i32).to_le_bytes())?;
+        self.kv_len_buf
+            .write(0, &((pos + 1) as i32).to_le_bytes())?;
+        self.core.resid[0].write(0, &f32_bytes(&row))?;
+        walk::visits(&Walk(self), 1, pos, |_, _| Ok(()))?;
+        {
+            let io = self.io(false);
+            let cur = self.core.cur.get();
+            let x = self.core.resid[cur].range(0, self.hidden * 4)?;
+            let head = Head {
+                norm: Some(io.raw("output_norm.weight")?),
+                eps: self.eps,
+                weight: HeadWeight::Native(io.native("output.weight")?),
+                softcap: None,
+                normed: self.core.normed_rows(),
+                logits: &self.core.logits,
+            };
+            head.logits(&io, x)?;
+        }
+        self.frame.drain()?;
+        self.check_status_words()?;
+        let logits = read_f32(&self.core.logits, self.vocab)?;
+        if let Some((idx, &val)) = logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(EngError::Backend {
+                operation: "metal decode logits",
+                message: format!("{}: non-finite logit {val} at id {idx}", self.family),
+            });
+        }
+        Ok(logits)
+    }
+
+    /// Runs one decode step at `pos` and returns `(argmax_id, max_logit)` with lowest-id
+    /// tie-breaking.
+    pub(crate) fn decode_greedy(&mut self, token: u32, pos: usize) -> Result<(u32, f32), EngError> {
+        let logits = self.decode_logits(token, pos)?;
+        let mut best_id = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, &val) in logits.iter().enumerate() {
+            if val > best_val {
+                best_val = val;
+                best_id = idx;
+            }
+        }
+        Ok((best_id as u32, best_val))
+    }
+}
+
+impl Model<Metal> for MetalStepRunner {
+    fn family(&self) -> &'static str {
+        self.family
+    }
+
+    fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    fn io(&self, exact: bool) -> StepIo<'_, Metal> {
+        StepIo {
+            family: self.family,
+            ctx: &self.ctx,
+            stream: &self.frame,
+            weights: &self.weights,
+            derived: None,
+            product_q8: &self.core.product_q8,
+            fixup: &self.core.fixup,
+            exact,
+        }
+    }
+
+    fn core(&self) -> &Core<MetalBuffer> {
+        &self.core
+    }
+
+    fn state(&self) -> &State<MetalBuffer> {
+        &self.state
+    }
+
+    fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    fn eps(&self) -> f32 {
+        self.eps
+    }
+
+    fn delta(&self) -> Result<(delta::Dims, Option<delta::ChannelRows<'_, Metal>>), EngError> {
+        let dims = self.delta_dims.ok_or_else(|| {
+            EngError::BadRequest(format!("{}: no delta dims configured", self.family))
+        })?;
+        Ok((dims, None))
+    }
+
+    fn attend(
+        &self,
+        n: usize,
+        p0: usize,
+    ) -> Result<(attend::Dims, AttendRows<'_, Metal>, At<'_, Metal>), EngError> {
+        let dims = self.attn_dims.ok_or_else(|| {
+            EngError::BadRequest(format!("{}: no attention dims configured", self.family))
+        })?;
+        let rows = AttendRows {
+            input: self.core.normed_rows(),
+            proj: &self.core.proj,
+            query: &self.attn_query,
+            attended: Rows::both(&self.core.read_q8, &self.core.read),
+            part: &self.attn_part,
+            inv_freq: &self.inv_freq,
+            out: &self.core.mix_out,
+        };
+        let at = if n > 1 {
+            At::Chunk { p0, sm_count: 1 }
+        } else {
+            At::Row {
+                pos: self.pos_buf.range(0, 4)?,
+                kv_len: self.kv_len_buf.range(0, 4)?,
+                status: self.attn_status.range(0, 4)?,
+            }
+        };
+        Ok((dims, rows, at))
+    }
+
+    fn routed(
+        &self,
+        n: usize,
+    ) -> Result<
+        (
+            (moe::Dims, Join),
+            &moe::Scratch<MetalBuffer>,
+            ffn::Scratch<'_, Metal>,
+        ),
+        EngError,
+    > {
+        let Some((dims, scratch)) = &self.moe else {
+            return Err(EngError::BadRequest(format!(
+                "{}: no routed MoE scratch configured",
+                self.family
+            )));
+        };
+        let Some((shared_inner, gate_up, act, act_q8)) = &self.shared_ffn else {
+            return Err(EngError::BadRequest(format!(
+                "{}: no shared expert scratch configured",
+                self.family
+            )));
+        };
+        let ld = 2 * *shared_inner;
+        let dst = gate_up.range(0, n * ld * 4)?;
+        let shared = ffn::Scratch {
+            gate: Out {
+                dst,
+                ld,
+                col_off: 0,
+            },
+            up: Out {
+                dst,
+                ld,
+                col_off: *shared_inner,
+            },
+            act: Rows::both(act_q8, act),
+        };
+        Ok(((*dims, Join::Swiglu), scratch, shared))
+    }
+}
+
+/// [`TokenStepper`] adapter over [`MetalStepRunner`] for the shared [`SerialDecode`] executor.
+pub(crate) struct MetalTokenStepper {
+    runner: MetalStepRunner,
+    fed: usize,
+}
+
+impl MetalTokenStepper {
+    pub(crate) fn new(runner: MetalStepRunner) -> Self {
+        Self { runner, fed: 0 }
+    }
+}
+
+impl TokenStepper for MetalTokenStepper {
+    const OPERATION: &'static str = "metal step";
+
+    fn feed(&mut self, token: u32) -> Result<(), EngError> {
+        self.runner.feed_tokens(&[token], self.fed)?;
+        self.fed += 1;
+        Ok(())
+    }
+
+    fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        self.runner.feed_tokens(tokens, self.fed)?;
+        self.fed += tokens.len();
+        Ok(())
+    }
+
+    fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+        let out = self.runner.decode_logits(token, self.fed)?;
+        self.fed += 1;
+        Ok(out)
+    }
+
+    fn fed(&self) -> usize {
+        self.fed
+    }
+
+    fn reset(&mut self) -> Result<(), EngError> {
+        self.runner.reset()?;
+        self.fed = 0;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::metal::MetalQuantType;
+    use half::f16;
+    use std::io::Write;
+    use std::time::Instant;
+
+    fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+        write_gguf_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_gguf_str(buf, v);
+    }
+
+    fn write_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+        write_gguf_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_kv_f32(buf: &mut Vec<u8>, k: &str, v: f32) {
+        write_gguf_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_kv_str_array(buf: &mut Vec<u8>, k: &str, vals: &[String]) {
+        write_gguf_str(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for s in vals {
+            write_gguf_str(buf, s);
+        }
+    }
+
+    fn make_quant_bytes(quant: MetalQuantType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+        let row_bytes = quant.row_bytes(cols).expect("valid cols");
+        let mut st = seed;
+        let mut next = || -> u8 {
+            st = st
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (st >> 24) as u8
+        };
+        let mut out = vec![0u8; rows * row_bytes];
+        let n_blk = cols / quant.block_size();
+        let blk_bytes = quant.block_bytes();
+        for r in 0..rows {
+            for b in 0..n_blk {
+                let off = r * row_bytes + b * blk_bytes;
+                let blk = &mut out[off..off + blk_bytes];
+                for byte in blk.iter_mut() {
+                    *byte = next();
+                }
+                let d =
+                    f16::from_f32((((r * 13 + b * 7 + seed as usize) % 19) as f32 - 9.0) * 0.004);
+                let dmin =
+                    f16::from_f32((((r * 11 + b * 5 + seed as usize) % 13) as f32 + 1.0) * 0.002);
+                match quant {
+                    MetalQuantType::Q80 | MetalQuantType::Q40 | MetalQuantType::Q50 => {
+                        blk[0..2].copy_from_slice(&d.to_bits().to_le_bytes());
+                    }
+                    MetalQuantType::Q4K | MetalQuantType::Q5K => {
+                        blk[0..2].copy_from_slice(&d.to_bits().to_le_bytes());
+                        blk[2..4].copy_from_slice(&dmin.to_bits().to_le_bytes());
+                    }
+                    MetalQuantType::Q6K => {
+                        blk[208..210].copy_from_slice(&d.to_bits().to_le_bytes());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn write_synthetic_qwen35moe_gguf(path: &Path) {
+        let hidden = 256usize;
+        let ff = 256usize;
+        let vocab = 64usize;
+        let experts = 4usize;
+        let used = 2usize;
+        let head_dim = 64usize;
+        let hq = 4usize;
+        let hkv = 2usize;
+        let kh = 1usize;
+        let vh = 2usize;
+        let kd = 128usize;
+        let conv_k = 4usize;
+        let conv_dim = (2 * kh + vh) * kd;
+
+        struct TensorSpec {
+            name: String,
+            dims: Vec<u64>,
+            ggml_type: u32,
+            data: Vec<u8>,
+        }
+        let mut tensors: Vec<TensorSpec> = Vec::new();
+        let add_f32 = |ts: &mut Vec<TensorSpec>, name: String, dims: Vec<u64>, vals: &[f32]| {
+            ts.push(TensorSpec {
+                name,
+                dims,
+                ggml_type: 0, // F32
+                data: f32_bytes(vals),
+            });
+        };
+        let add_q = |ts: &mut Vec<TensorSpec>,
+                     name: String,
+                     dims: Vec<u64>,
+                     quant: MetalQuantType,
+                     seed: u64| {
+            let cols = dims[0] as usize;
+            let rows: usize = dims[1..].iter().map(|&d| d as usize).product();
+            let ggml_type = match quant {
+                MetalQuantType::Q40 => 2,
+                MetalQuantType::Q50 => 6,
+                MetalQuantType::Q80 => 8,
+                MetalQuantType::Q4K => 12,
+                MetalQuantType::Q5K => 13,
+                MetalQuantType::Q6K => 14,
+            };
+            ts.push(TensorSpec {
+                name,
+                dims,
+                ggml_type,
+                data: make_quant_bytes(quant, rows, cols, seed),
+            });
+        };
+
+        add_q(
+            &mut tensors,
+            "token_embd.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            MetalQuantType::Q4K,
+            11,
+        );
+        add_q(
+            &mut tensors,
+            "output.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            MetalQuantType::Q6K,
+            12,
+        );
+        let ones_h: Vec<f32> = (0..hidden).map(|i| 0.9 + (i % 7) as f32 * 0.03).collect();
+        add_f32(
+            &mut tensors,
+            "output_norm.weight".into(),
+            vec![hidden as u64],
+            &ones_h,
+        );
+
+        // blk.0: DeltaNet (split inputs) + Softmax MoE.
+        add_f32(
+            &mut tensors,
+            "blk.0.attn_norm.weight".into(),
+            vec![hidden as u64],
+            &ones_h,
+        );
+        add_f32(
+            &mut tensors,
+            "blk.0.post_attention_norm.weight".into(),
+            vec![hidden as u64],
+            &ones_h,
+        );
+        add_q(
+            &mut tensors,
+            "blk.0.attn_qkv.weight".into(),
+            vec![hidden as u64, conv_dim as u64],
+            MetalQuantType::Q80,
+            101,
+        );
+        add_q(
+            &mut tensors,
+            "blk.0.attn_gate.weight".into(),
+            vec![hidden as u64, (vh * kd) as u64],
+            MetalQuantType::Q80,
+            102,
+        );
+        add_q(
+            &mut tensors,
+            "blk.0.ssm_beta.weight".into(),
+            vec![hidden as u64, vh as u64],
+            MetalQuantType::Q80,
+            103,
+        );
+        add_q(
+            &mut tensors,
+            "blk.0.ssm_alpha.weight".into(),
+            vec![hidden as u64, vh as u64],
+            MetalQuantType::Q80,
+            104,
+        );
+        add_q(
+            &mut tensors,
+            "blk.0.ssm_out.weight".into(),
+            vec![(vh * kd) as u64, hidden as u64],
+            MetalQuantType::Q80,
+            105,
+        );
+        let conv_w: Vec<f32> = (0..conv_dim * conv_k)
+            .map(|i| (((i * 11 + 3) % 17) as f32 - 8.0) * 0.04)
+            .collect();
+        add_f32(
+            &mut tensors,
+            "blk.0.ssm_conv1d.weight".into(),
+            vec![conv_k as u64, conv_dim as u64],
+            &conv_w,
+        );
+        add_f32(
+            &mut tensors,
+            "blk.0.ssm_a".into(),
+            vec![vh as u64],
+            &[-0.45, -0.75],
+        );
+        add_f32(
+            &mut tensors,
+            "blk.0.ssm_dt.bias".into(),
+            vec![vh as u64],
+            &[0.15, -0.20],
+        );
+        let norm_kd: Vec<f32> = (0..kd).map(|i| 0.95 + (i % 5) as f32 * 0.02).collect();
+        add_f32(
+            &mut tensors,
+            "blk.0.ssm_norm.weight".into(),
+            vec![kd as u64],
+            &norm_kd,
+        );
+
+        // blk.1: Rotary GQA + Softmax MoE.
+        add_f32(
+            &mut tensors,
+            "blk.1.attn_norm.weight".into(),
+            vec![hidden as u64],
+            &ones_h,
+        );
+        add_f32(
+            &mut tensors,
+            "blk.1.post_attention_norm.weight".into(),
+            vec![hidden as u64],
+            &ones_h,
+        );
+        add_q(
+            &mut tensors,
+            "blk.1.attn_q.weight".into(),
+            vec![hidden as u64, (hq * 2 * head_dim) as u64],
+            MetalQuantType::Q80,
+            201,
+        );
+        add_q(
+            &mut tensors,
+            "blk.1.attn_k.weight".into(),
+            vec![hidden as u64, (hkv * head_dim) as u64],
+            MetalQuantType::Q80,
+            202,
+        );
+        add_q(
+            &mut tensors,
+            "blk.1.attn_v.weight".into(),
+            vec![hidden as u64, (hkv * head_dim) as u64],
+            MetalQuantType::Q80,
+            203,
+        );
+        add_q(
+            &mut tensors,
+            "blk.1.attn_output.weight".into(),
+            vec![(hq * head_dim) as u64, hidden as u64],
+            MetalQuantType::Q80,
+            204,
+        );
+        let qk_norm: Vec<f32> = (0..head_dim).map(|i| 0.9 + (i % 5) as f32 * 0.03).collect();
+        add_f32(
+            &mut tensors,
+            "blk.1.attn_q_norm.weight".into(),
+            vec![head_dim as u64],
+            &qk_norm,
+        );
+        add_f32(
+            &mut tensors,
+            "blk.1.attn_k_norm.weight".into(),
+            vec![head_dim as u64],
+            &qk_norm,
+        );
+
+        for (idx, stem) in ["blk.0", "blk.1"].into_iter().enumerate() {
+            let base = 300 + (idx as u64) * 20;
+            let router_w: Vec<f32> = (0..experts * hidden)
+                .map(|i| (((i * 19 + idx * 13 + 5) % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            let sh_gate: Vec<f32> = (0..hidden)
+                .map(|i| (((i * 17 + idx * 7 + 3) % 19) as f32 - 9.0) * 0.04)
+                .collect();
+            add_f32(
+                &mut tensors,
+                format!("{stem}.ffn_gate_inp.weight"),
+                vec![hidden as u64, experts as u64],
+                &router_w,
+            );
+            add_f32(
+                &mut tensors,
+                format!("{stem}.ffn_gate_inp_shexp.weight"),
+                vec![hidden as u64],
+                &sh_gate,
+            );
+            add_q(
+                &mut tensors,
+                format!("{stem}.ffn_gate_exps.weight"),
+                vec![hidden as u64, ff as u64, experts as u64],
+                MetalQuantType::Q4K,
+                base + 1,
+            );
+            add_q(
+                &mut tensors,
+                format!("{stem}.ffn_up_exps.weight"),
+                vec![hidden as u64, ff as u64, experts as u64],
+                MetalQuantType::Q4K,
+                base + 2,
+            );
+            add_q(
+                &mut tensors,
+                format!("{stem}.ffn_down_exps.weight"),
+                vec![ff as u64, hidden as u64, experts as u64],
+                MetalQuantType::Q4K,
+                base + 3,
+            );
+            add_q(
+                &mut tensors,
+                format!("{stem}.ffn_gate_shexp.weight"),
+                vec![hidden as u64, ff as u64],
+                MetalQuantType::Q80,
+                base + 4,
+            );
+            add_q(
+                &mut tensors,
+                format!("{stem}.ffn_up_shexp.weight"),
+                vec![hidden as u64, ff as u64],
+                MetalQuantType::Q80,
+                base + 5,
+            );
+            add_q(
+                &mut tensors,
+                format!("{stem}.ffn_down_shexp.weight"),
+                vec![ff as u64, hidden as u64],
+                MetalQuantType::Q80,
+                base + 6,
+            );
+        }
+
+        let tokens: Vec<String> = (0..vocab).map(|i| format!("tok_{i}")).collect();
+        let mut kv = Vec::new();
+        let kv_count = 20u64;
+        write_kv_str(&mut kv, "general.architecture", "qwen35moe");
+        write_kv_u32(&mut kv, "general.alignment", 32);
+        write_kv_u32(&mut kv, "qwen35moe.block_count", 2);
+        write_kv_u32(&mut kv, "qwen35moe.full_attention_interval", 2);
+        write_kv_u32(&mut kv, "qwen35moe.context_length", 1024);
+        write_kv_u32(&mut kv, "qwen35moe.embedding_length", hidden as u32);
+        write_kv_u32(&mut kv, "qwen35moe.expert_feed_forward_length", ff as u32);
+        write_kv_u32(
+            &mut kv,
+            "qwen35moe.expert_shared_feed_forward_length",
+            ff as u32,
+        );
+        write_kv_u32(&mut kv, "qwen35moe.expert_count", experts as u32);
+        write_kv_u32(&mut kv, "qwen35moe.expert_used_count", used as u32);
+        write_kv_u32(&mut kv, "qwen35moe.attention.head_count", hq as u32);
+        write_kv_u32(&mut kv, "qwen35moe.attention.head_count_kv", hkv as u32);
+        write_kv_u32(&mut kv, "qwen35moe.attention.key_length", head_dim as u32);
+        write_kv_u32(&mut kv, "qwen35moe.attention.value_length", head_dim as u32);
+        write_kv_f32(&mut kv, "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6);
+        write_kv_u32(&mut kv, "qwen35moe.ssm.group_count", kh as u32);
+        write_kv_u32(&mut kv, "qwen35moe.ssm.state_size", kd as u32);
+        write_kv_u32(&mut kv, "qwen35moe.ssm.time_step_rank", vh as u32);
+        write_kv_u32(&mut kv, "qwen35moe.ssm.inner_size", (vh * kd) as u32);
+        write_kv_u32(&mut kv, "qwen35moe.ssm.conv_kernel", conv_k as u32);
+        // Add rope + tokens metadata (update kv_count below).
+        let mut kv2 = kv;
+        write_kv_u32(&mut kv2, "qwen35moe.rope.dimension_count", 32);
+        write_kv_f32(&mut kv2, "qwen35moe.rope.freq_base", 10_000.0);
+        write_kv_str_array(&mut kv2, "tokenizer.ggml.tokens", &tokens);
+        let total_kv = kv_count + 3;
+
+        let mut header = Vec::new();
+        header.extend_from_slice(b"GGUF");
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        header.extend_from_slice(&total_kv.to_le_bytes());
+        header.extend_from_slice(&kv2);
+
+        let mut data_off = 0u64;
+        for t in &tensors {
+            write_gguf_str(&mut header, &t.name);
+            header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+            for &d in &t.dims {
+                header.extend_from_slice(&d.to_le_bytes());
+            }
+            header.extend_from_slice(&t.ggml_type.to_le_bytes());
+            header.extend_from_slice(&data_off.to_le_bytes());
+            let padded = (t.data.len() as u64).next_multiple_of(32);
+            data_off += padded;
+        }
+        let header_padded = header.len().next_multiple_of(32);
+        header.resize(header_padded, 0);
+
+        let mut file = std::fs::File::create(path).expect("create synthetic gguf");
+        file.write_all(&header).expect("write header");
+        for t in &tensors {
+            file.write_all(&t.data).expect("write tensor");
+            let pad = t.data.len().next_multiple_of(32) - t.data.len();
+            if pad > 0 {
+                file.write_all(&vec![0u8; pad]).expect("write pad");
+            }
+        }
+        // Pad to at least 2 pages so WeightMap::open maps whole pages cleanly.
+        let min_len = 65_536usize;
+        let cur_len = header.len() + data_off as usize;
+        if cur_len < min_len {
+            file.write_all(&vec![0u8; min_len - cur_len])
+                .expect("write page pad");
+        }
+        file.flush().expect("flush synthetic gguf");
+    }
+
+    #[test]
+    fn metal_runner_opens_synthetic_qwen_gguf_and_matches_decode_prefill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-qwen35moe.gguf");
+        write_synthetic_qwen35moe_gguf(&path);
+
+        let mut runner = MetalStepRunner::open_gguf_qwen(&path, 16, 4).expect("open_gguf_qwen");
+        assert_eq!(runner.vocab(), 64);
+        assert_eq!(runner.hidden(), 256);
+        assert_eq!(runner.cache_rows(), 16);
+
+        let prompt = [3u32, 17, 42, 9];
+        // Path A: token-by-token sequential decode.
+        let mut seq_last = Vec::new();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            seq_last = runner.decode_logits(tok, pos).expect("seq decode");
+        }
+
+        // Path B: reset, chunk prefill first 3 tokens, decode 4th token via MetalTokenStepper.
+        runner.reset().expect("reset");
+        let mut stepper = MetalTokenStepper::new(runner);
+        stepper.feed_rows(&prompt[..3]).expect("stepper feed_rows");
+        assert_eq!(stepper.fed(), 3);
+        let prefill_last = stepper.logits(prompt[3]).expect("stepper logits");
+        assert_eq!(stepper.fed(), 4);
+
+        let mut max_diff = 0.0f32;
+        for (&a, &b) in prefill_last.iter().zip(&seq_last) {
+            max_diff = max_diff.max((a - b).abs());
+        }
+        assert!(
+            max_diff <= 5e-4,
+            "prefill+decode vs sequential decode max_diff={max_diff}"
+        );
+        stepper.reset().expect("stepper reset");
+        assert_eq!(stepper.fed(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires local Qwen3.6-35B-A3B-Q4_K_M.gguf on Apple Silicon"]
+    fn metal_qwen36_35b_live_prefill_decode_and_timing() {
+        let default_path = std::env::var("HOME")
+            .map(|h| format!("{h}/fifi/models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-Q4_K_M.gguf"))
+            .unwrap_or_default();
+        let path_str = std::env::var("METAL_Q36_GGUF").unwrap_or(default_path);
+        let path = Path::new(&path_str);
+
+        let t0 = Instant::now();
+        let mut runner =
+            MetalStepRunner::open_gguf_qwen(path, 2048, 16).expect("open Qwen3.6-35B-A3B on Metal");
+        let load_s = t0.elapsed().as_secs_f64();
+        println!(
+            "loaded Qwen3.6-35B-A3B on Metal in {load_s:.2}s (vocab={}, hidden={}, cache_rows={})",
+            runner.vocab(),
+            runner.hidden(),
+            runner.cache_rows()
+        );
+
+        // Prompt: "The capital of France is" in Qwen3.6 248k GGUF tokenizer IDs:
+        // [760 ("The"), 6511 (" capital"), 314 (" of"), 9338 (" France"), 369 (" is")]
+        // Expected next greedy token: 11751 (" Paris")
+        let prompt = [760u32, 6511, 314, 9338, 369];
+
+        // Warmup + prefill timing
+        let t_prefill = Instant::now();
+        runner
+            .feed_tokens(&prompt[..prompt.len() - 1], 0)
+            .expect("prefill prompt");
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+
+        let mut generated = Vec::new();
+        let mut tok = *prompt.last().unwrap();
+        let mut pos = prompt.len() - 1;
+        let t_first = Instant::now();
+        let (first_id, first_logit) = runner.decode_greedy(tok, pos).expect("first decode");
+        let first_ms = t_first.elapsed().as_secs_f64() * 1000.0;
+        generated.push(first_id);
+        tok = first_id;
+        pos += 1;
+
+        let decode_steps = 15usize;
+        let t_dec = Instant::now();
+        for _ in 0..decode_steps {
+            let (next_id, _logit) = runner.decode_greedy(tok, pos).expect("decode step");
+            generated.push(next_id);
+            tok = next_id;
+            pos += 1;
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        let tok_per_s = (decode_steps as f64) / dec_s;
+        println!(
+            "METAL_Q36_LIVE prefill_ms={prefill_ms:.1} first_decode_ms={first_ms:.1} \
+             first_id={first_id} first_logit={first_logit:.4} decode_tok_s={tok_per_s:.2} \
+             generated_ids={generated:?}"
+        );
+        assert_eq!(
+            first_id, 11751,
+            "expected ' Paris' (11751) after 'The capital of France is', got {first_id}"
+        );
+
+        // Parity check: reset and decode the prompt token-by-token; compare logits at prompt end.
+        runner.reset().expect("reset for parity");
+        let mut seq_logits = Vec::new();
+        for (p, &t) in prompt.iter().enumerate() {
+            seq_logits = runner.decode_logits(t, p).expect("seq decode");
+        }
+        let (seq_best, _) =
+            seq_logits
+                .iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                    if v > bv { (i, v) } else { (bi, bv) }
+                });
+        println!("METAL_Q36_PARITY prefill_first_id={first_id} seq_first_id={seq_best}");
+        assert_eq!(
+            first_id as usize, seq_best,
+            "prefill+decode top-1 must match token-by-token decode"
+        );
+    }
+}

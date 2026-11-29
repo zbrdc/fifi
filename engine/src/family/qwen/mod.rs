@@ -13,6 +13,13 @@ pub(crate) mod flash_next;
     reason = "the Q36 host reference serves later work; until it lands, only tests and the Mac reference run call it"
 )]
 pub mod qwen36;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "routed streams and CUDA load list are CUDA-only")
+)]
 pub(crate) mod recipe;
 pub(crate) mod sensenova;

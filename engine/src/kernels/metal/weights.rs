@@ -84,6 +84,51 @@ impl WeightMap {
         }
         self.pages.range(start as usize, bytes)
     }
+
+    /// Reads and dequantizes a single row `row` of a 2-D tensor `name` `[cols, rows]` directly
+    /// from the mapped GGUF pages without loading the rest of the tensor.
+    pub(crate) fn dequantize_row(&self, name: &str, row: usize) -> Result<Vec<f32>, EngError> {
+        let tensor = self
+            .header
+            .tensor(name)
+            .ok_or_else(|| EngError::BadRequest(format!("no tensor {name} in the mapped file")))?;
+        let [cols, rows] = *tensor.dims() else {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} is not 2-D (dims {:?})",
+                tensor.dims()
+            )));
+        };
+        let (cols, rows) = (cols as usize, rows as usize);
+        if row >= rows {
+            return Err(EngError::BadRequest(format!(
+                "row {row} out of range for {name} ({rows} rows)"
+            )));
+        }
+        let total_bytes = tensor.byte_len() as usize;
+        if rows == 0 || !total_bytes.is_multiple_of(rows) {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} byte length {total_bytes} is not divisible by {rows} rows"
+            )));
+        }
+        let row_bytes = total_bytes / rows;
+        let start = tensor.abs_offset() as usize + row * row_bytes;
+        let end = start + row_bytes;
+        let bytes = self.file.as_ref();
+        if end > bytes.len() {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} row {row} range {start}..{end} exceeds mapped file length {}",
+                bytes.len()
+            )));
+        }
+        let values = crate::weights::dequantize(tensor.ggml_type(), &bytes[start..end])?;
+        if values.len() != cols {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} row {row} decoded {} values, expected {cols}",
+                values.len()
+            )));
+        }
+        Ok(values)
+    }
 }
 
 /// Storage encoding of a [`MetalWeight`]: dense half-precision or native GGUF quantized blocks.
@@ -250,6 +295,20 @@ impl MetalWeights {
                 .map
                 .as_ref()
                 .is_some_and(|map| map.header().tensor(name).is_some())
+    }
+
+    pub(crate) fn dequantize_row(
+        &self,
+        family: &str,
+        name: &str,
+        row: usize,
+    ) -> Result<Vec<f32>, EngError> {
+        let Some(map) = &self.map else {
+            return Err(EngError::Checkpoint(format!(
+                "{family}: MetalWeights has no mapped GGUF file to read {name}"
+            )));
+        };
+        map.dequantize_row(name, row)
     }
 
     /// Storage range of a [`MetalWeight`] owned by this map (or its own uploaded buffer).
