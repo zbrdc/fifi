@@ -627,8 +627,8 @@ pub(crate) fn start_line(
     )
 }
 
-/// The tier facts of a restore that covered `covered` tokens, for the request log: the written
-/// totals of the disk tier, and the source of the restore. `source` is the memory tier that
+/// The tier facts of a restore that covered `covered` tokens, for the request log: the lifetime
+/// totals of the disk tier (written, dropped, missed, failed), and the source of the restore. `source` is the memory tier that
 /// served it (`None` when the family does not say, which reads as `fallback`); a restore that
 /// promoted a disk entry names the disk and what the read cost.
 pub(crate) fn restore_report(
@@ -648,6 +648,8 @@ pub(crate) fn restore_report(
         tier.disk_written_bytes =
             counters.watermark.bytes + counters.budget.bytes + counters.stop.bytes;
         tier.disk_dropped = u32::try_from(counters.dropped).unwrap_or(u32::MAX);
+        tier.disk_missed = u32::try_from(counters.missed).unwrap_or(u32::MAX);
+        tier.disk_failed = u32::try_from(counters.failed).unwrap_or(u32::MAX);
         hit = disk.hit.take();
     }
     if covered == 0 {

@@ -304,10 +304,11 @@ impl PrefixSource {
 }
 
 /// The tier facts of one restore: the source, and for a disk restore the bytes read and the
-/// wall time of the read (verification included). The three `disk_written_*` and
-/// `disk_dropped` fields are lifetime totals of what went to the disk tier since the engine
-/// started: entries and bytes written (when pinned memory ran short or at a stop), and
-/// spills dropped because their slot was needed.
+/// wall time of the read (verification included). The `disk_written_*`, `disk_dropped`,
+/// `disk_missed` and `disk_failed` fields are lifetime totals of the disk tier since the engine
+/// started: entries and bytes written (when pinned memory ran short or at a stop), spills dropped
+/// because their slot was needed, stored entries that served no restore (damaged, gone, or
+/// without host memory to land in; the prompt was prefilled), and writes that failed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PrefixTier {
     pub(crate) source: PrefixSource,
@@ -316,6 +317,8 @@ pub(crate) struct PrefixTier {
     pub(crate) disk_written_entries: u32,
     pub(crate) disk_written_bytes: u64,
     pub(crate) disk_dropped: u32,
+    pub(crate) disk_missed: u32,
+    pub(crate) disk_failed: u32,
 }
 
 impl Default for PrefixReport {

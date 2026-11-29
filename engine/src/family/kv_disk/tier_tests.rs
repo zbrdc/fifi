@@ -227,6 +227,12 @@ fn repeated_write_failures_pause_the_tier_and_it_resumes_later() {
         tier.note_failure(now);
     }
     assert!(tier.queued.is_empty(), "the waiting spill is dropped");
+    let report = restore_report(Some(&mut tier), 0, None, PrefixSource::Pinned);
+    assert_eq!(
+        (report.disk_failed, report.disk_dropped),
+        (WRITE_FAILURES_BEFORE_PAUSE, 1),
+        "the request log counts the failed writes and the dropped spill"
+    );
     assert!(tier.paused(now));
     tier.enqueue(held(key(1_100, 2), Capture::Tip, Reason::Watermark, 2));
     assert!(tier.queued.is_empty(), "a paused tier takes nothing");
@@ -283,6 +289,8 @@ fn a_damaged_entry_is_a_removed_miss_and_the_next_lookup_finds_nothing() {
         .unwrap_err();
     assert!(removed);
     assert_eq!(tier.counters.missed, 1);
+    let report = restore_report(Some(&mut tier), 0, None, PrefixSource::Pinned);
+    assert_eq!(report.disk_missed, 1, "the request log counts the miss");
     assert!(tier.cache.lookup(&prompt).is_none());
 }
 

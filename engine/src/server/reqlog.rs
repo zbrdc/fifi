@@ -214,8 +214,10 @@ fn render(entry: &Entry<'_>) -> String {
             json!(prefix.tier.disk_bytes),
         );
         object.insert("prefix_disk_ms".to_string(), json!(prefix.tier.disk_ms));
-        // What the disk tier has taken since the engine started (lifetime totals): entries and
-        // bytes written because pinned memory ran short or at a stop, and spills dropped.
+        // What the disk tier has done since the engine started (lifetime totals): entries and
+        // bytes written because pinned memory ran short or at a stop, spills dropped, stored
+        // entries that served no restore (damaged, gone, or no host memory to land in), and
+        // writes that failed.
         object.insert(
             "prefix_disk_written_entries".to_string(),
             json!(prefix.tier.disk_written_entries),
@@ -227,6 +229,14 @@ fn render(entry: &Entry<'_>) -> String {
         object.insert(
             "prefix_disk_dropped".to_string(),
             json!(prefix.tier.disk_dropped),
+        );
+        object.insert(
+            "prefix_disk_missed".to_string(),
+            json!(prefix.tier.disk_missed),
+        );
+        object.insert(
+            "prefix_disk_failed".to_string(),
+            json!(prefix.tier.disk_failed),
         );
         object.insert(
             "prefix_uncached_shared".to_string(),
@@ -1213,7 +1223,7 @@ mod tests {
 
     /// The keys of a line whose request carried a prefix boundary: the keys above plus
     /// the `prefix_*` keys, sorted.
-    const PREFIX_KEYS: [&str; 45] = [
+    const PREFIX_KEYS: [&str; 47] = [
         "completion_tokens",
         "decode_tokens_per_second",
         "endpoint",
@@ -1232,6 +1242,8 @@ mod tests {
         "prefix_bytes",
         "prefix_disk_bytes",
         "prefix_disk_dropped",
+        "prefix_disk_failed",
+        "prefix_disk_missed",
         "prefix_disk_ms",
         "prefix_disk_written_bytes",
         "prefix_disk_written_entries",
@@ -2080,6 +2092,8 @@ mod tests {
                 "prefix_disk_written_entries": 0,
                 "prefix_disk_written_bytes": 0,
                 "prefix_disk_dropped": 0,
+                "prefix_disk_missed": 0,
+                "prefix_disk_failed": 0,
                 "prefix_save_room_removals": 0,
                 "prefix_save_refusals": 0,
                 "prefix_save_duplicate_uses": 0,
@@ -2356,6 +2370,8 @@ mod tests {
             "prefix_disk_written_entries": 0,
             "prefix_disk_written_bytes": 0,
             "prefix_disk_dropped": 0,
+            "prefix_disk_missed": 0,
+            "prefix_disk_failed": 0,
             "prefix_save_room_removals": 0,
             "prefix_save_refusals": 0,
             "prefix_save_duplicate_uses": 0,
