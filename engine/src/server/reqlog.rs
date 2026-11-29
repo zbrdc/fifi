@@ -106,6 +106,7 @@ struct Entry<'a> {
     /// The expert-bank counters of the job (log-only): the delta between the samples
     /// taken around the request. `None` keeps the `prefill_bank_*` keys out of the line.
     prefill_bank: Option<PrefillBankReport>,
+    dormant: Option<crate::sched::job::DormantReport>,
     /// The prefill piece shape of the job (log-only): pieces fed and the largest piece's
     /// token count. Zeros when no piece ran, and also the pump's fallback when it never
     /// read the `Finished` event (a dropped stream, an error, or a never-started job), so
@@ -314,6 +315,90 @@ fn render(entry: &Entry<'_>) -> String {
             json!(bank.upload_bytes),
         );
         object.insert("prefill_bank_upload_ns".to_string(), json!(bank.upload_ns));
+    }
+    if let Some(dormant) = entry.dormant.as_ref()
+        && let Some(object) = line.as_object_mut()
+    {
+        object.insert("dormant_mode".to_string(), json!(dormant.mode));
+        object.insert("dormant_compacted".to_string(), json!(dormant.compacted));
+        object.insert(
+            "dormant_hot_kv_bytes".to_string(),
+            json!(dormant.hot_kv_bytes),
+        );
+        object.insert(
+            "dormant_dense_kv_bytes".to_string(),
+            json!(dormant.dense_kv_bytes),
+        );
+        object.insert(
+            "dormant_peak_park_bytes".to_string(),
+            json!(dormant.peak_park_bytes),
+        );
+        object.insert(
+            "dormant_nvme_write_bytes".to_string(),
+            json!(dormant.nvme_write_bytes),
+        );
+        object.insert(
+            "dormant_nvme_read_bytes".to_string(),
+            json!(dormant.nvme_read_bytes),
+        );
+        object.insert(
+            "dormant_blocks_demoted".to_string(),
+            json!(dormant.blocks_demoted),
+        );
+        object.insert(
+            "dormant_blocks_promoted".to_string(),
+            json!(dormant.blocks_promoted),
+        );
+        object.insert(
+            "dormant_fault_visits".to_string(),
+            json!(dormant.fault_visits),
+        );
+        object.insert(
+            "dormant_zero_fault_visits".to_string(),
+            json!(dormant.zero_fault_visits),
+        );
+        object.insert(
+            "dormant_recall_us_p50".to_string(),
+            json!(dormant.recall_us_p50),
+        );
+        object.insert(
+            "dormant_recall_us_p95".to_string(),
+            json!(dormant.recall_us_p95),
+        );
+        object.insert(
+            "dormant_recall_us_p99".to_string(),
+            json!(dormant.recall_us_p99),
+        );
+        object.insert(
+            "dormant_recall_us_mean".to_string(),
+            json!(dormant.recall_us_mean),
+        );
+        if dormant.peer.is_active() {
+            object.insert(
+                "dormant_peer_blocks_parked".to_string(),
+                json!(dormant.peer.blocks_parked),
+            );
+            object.insert(
+                "dormant_peer_blocks_recalled".to_string(),
+                json!(dormant.peer.blocks_recalled),
+            );
+            object.insert(
+                "dormant_peer_blocks_spilled".to_string(),
+                json!(dormant.peer.blocks_spilled),
+            );
+            object.insert(
+                "dormant_peer_bytes_h2p".to_string(),
+                json!(dormant.peer.bytes_h2p),
+            );
+            object.insert(
+                "dormant_peer_bytes_p2h".to_string(),
+                json!(dormant.peer.bytes_p2h),
+            );
+            object.insert(
+                "dormant_peer_bytes_spilled".to_string(),
+                json!(dormant.peer.bytes_spilled),
+            );
+        }
     }
     line.to_string()
 }
@@ -563,6 +648,7 @@ pub(crate) struct RequestLog {
     prefix_boundary: bool,
     prefix: Option<PrefixReport>,
     prefill_bank: Option<PrefillBankReport>,
+    dormant: Option<crate::sched::job::DormantReport>,
     prefill_pieces: PrefillPieces,
     first_token_margin: Option<f32>,
     /// The HTTP method and path that produced this request, and the prompt
@@ -619,6 +705,7 @@ impl RequestLog {
             prefix_boundary: false,
             prefix: None,
             prefill_bank: None,
+            dormant: None,
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
             method: Some(method),
@@ -730,6 +817,11 @@ impl RequestLog {
     /// read. A request without a boundary keeps the old line byte for byte.
     pub(crate) fn set_prefix_boundary(&mut self) {
         self.prefix_boundary = true;
+    }
+
+    /// Records the cumulative dormant KV recall telemetry snapshot for this request line.
+    pub(crate) fn set_dormant(&mut self, dormant: Option<crate::sched::job::DormantReport>) {
+        self.dormant = dormant;
     }
 
     /// The report lands in the line's `prefix_*` keys only when the request had a boundary and
@@ -846,6 +938,7 @@ impl RequestLog {
             decode,
             prefix: self.prefix.filter(|_| self.prefix_boundary),
             prefill_bank: self.prefill_bank.clone(),
+            dormant: self.dormant,
             prefill_pieces: self.prefill_pieces,
             first_token_margin: self.first_token_margin,
         };
@@ -1607,6 +1700,7 @@ mod tests {
             decode: None,
             prefix: None,
             prefill_bank: None,
+            dormant: None,
             prefill_pieces: PrefillPieces::default(),
         }
     }
@@ -1638,6 +1732,65 @@ mod tests {
         );
         assert_eq!(line["prefill_bank_upload_bytes"], 123_456);
         assert_eq!(line["prefill_bank_upload_ns"], 1_070_000_000);
+    }
+
+    #[test]
+    fn the_dormant_keys_render_only_with_a_report_and_peer_keys_only_when_active() {
+        use crate::sched::job::{DormantReport, PeerTierReport};
+
+        let mut entry = empty_entry();
+        let bare: Value = serde_json::from_str(&render(&entry)).expect("json");
+        assert!(bare.get("dormant_mode").is_none());
+        assert!(bare.get("dormant_peer_blocks_parked").is_none());
+
+        let mut report = DormantReport {
+            mode: "exact",
+            compacted: false,
+            hot_kv_bytes: 64_000,
+            dense_kv_bytes: 128_000,
+            peak_park_bytes: 32_000,
+            nvme_write_bytes: 8_192,
+            nvme_read_bytes: 4_096,
+            blocks_demoted: 12,
+            blocks_promoted: 7,
+            fault_visits: 3,
+            zero_fault_visits: 9,
+            recall_us_p50: 125,
+            recall_us_p95: 450,
+            recall_us_p99: 910,
+            recall_us_mean: 200,
+            peer: PeerTierReport::default(),
+        };
+        entry.dormant = Some(report);
+        let line: Value = serde_json::from_str(&render(&entry)).expect("json");
+        assert_eq!(line["dormant_mode"], "exact");
+        assert_eq!(line["dormant_compacted"], false);
+        assert_eq!(line["dormant_hot_kv_bytes"], 64_000);
+        assert_eq!(line["dormant_peak_park_bytes"], 32_000);
+        assert_eq!(line["dormant_nvme_write_bytes"], 8_192);
+        assert_eq!(line["dormant_nvme_read_bytes"], 4_096);
+        assert_eq!(line["dormant_blocks_demoted"], 12);
+        assert_eq!(line["dormant_blocks_promoted"], 7);
+        assert_eq!(line["dormant_recall_us_p50"], 125);
+        assert_eq!(line["dormant_recall_us_p95"], 450);
+        assert!(line.get("dormant_peer_blocks_parked").is_none());
+
+        report.peer = PeerTierReport {
+            blocks_parked: 5,
+            blocks_recalled: 2,
+            blocks_spilled: 1,
+            bytes_h2p: 40_960,
+            bytes_p2h: 16_384,
+            bytes_spilled: 8_192,
+        };
+        entry.dormant = Some(report);
+        let peer_line: Value = serde_json::from_str(&render(&entry)).expect("json");
+        assert_eq!(peer_line["dormant_peer_blocks_parked"], 5);
+        assert_eq!(peer_line["dormant_peer_blocks_recalled"], 2);
+        assert_eq!(peer_line["dormant_peer_blocks_spilled"], 1);
+        assert_eq!(peer_line["dormant_peer_bytes_h2p"], 40_960);
+        assert_eq!(peer_line["dormant_peer_bytes_p2h"], 16_384);
+        assert_eq!(peer_line["dormant_peer_bytes_spilled"], 8_192);
     }
 
     #[test]

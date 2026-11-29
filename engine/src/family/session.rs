@@ -96,6 +96,10 @@ pub(crate) trait TokenStepper {
     fn kept_generation(&self) -> u64 {
         0
     }
+    /// Portable dormant KV recall telemetry snapshot when armed on this stepper (`None` when off).
+    fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
+        None
+    }
 }
 
 /// The part of a model state that cannot be cut back to an earlier position, after `rows`

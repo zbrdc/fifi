@@ -724,6 +724,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::background_drain(&mut self.step);
     }
 
+    fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
+        ExecutorOps::dormant_report(&self.step)
+    }
+
     fn save_prefix(
         &mut self,
         st: &PooledSession<E::Part>,

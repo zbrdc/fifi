@@ -4648,6 +4648,7 @@ mod tests {
                 reused_tokens: 0,
                 prefix: Some(PrefixReport::default()),
                 prefill_bank: None,
+                dormant: None,
                 prefill_pieces: fed_pieces(10, 4),
                 first_token_margin: Some(margin),
             },
@@ -5163,6 +5164,7 @@ mod tests {
                     reused_tokens: 0,
                     prefix: Some(PrefixReport::default()),
                     prefill_bank: None,
+                    dormant: None,
                     prefill_pieces: fed_pieces(prompt_tokens as usize, 2),
                     first_token_margin: first_margin,
                 }),
@@ -7063,6 +7065,7 @@ mod tests {
                     reused_tokens: reused,
                     prefix: report,
                     prefill_bank: None,
+                    dormant: None,
                     prefill_pieces: crate::sched::job::PrefillPieces {
                         count: piece_shapes[round].0,
                         max_rows: piece_shapes[round].1,

@@ -349,11 +349,197 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
         |s| s.slo.adaptive_chunk_transitions,
     );
 
+    render_dormant_metrics(&mut out, &rows);
+
     if let Some(nvml) = state.nvml_telemetry() {
         render_nvml_metrics(&mut out, &nvml.snapshot());
     }
 
     out
+}
+
+fn write_dormant_family(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    kind: &str,
+    rows: &[&EngineRow],
+    value: impl Fn(&crate::sched::job::DormantReport) -> u64,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    for row in rows {
+        if let Some(d) = row.snapshot.dormant.as_ref() {
+            let _ = writeln!(
+                out,
+                "{name}{{{},mode=\"{}\"}} {}",
+                labels(&row.id, &row.model),
+                escape_label(d.mode),
+                value(d)
+            );
+        }
+    }
+}
+
+fn render_dormant_metrics(out: &mut String, rows: &[EngineRow]) {
+    let armed: Vec<&EngineRow> = rows
+        .iter()
+        .filter(|r| r.snapshot.dormant.is_some())
+        .collect();
+    if armed.is_empty() {
+        return;
+    }
+    write_dormant_family(
+        out,
+        "fifi_dormant_hot_kv_bytes",
+        "Current hot resident KV bytes tracked across active sessions.",
+        "gauge",
+        &armed,
+        |d| d.hot_kv_bytes,
+    );
+    write_dormant_family(
+        out,
+        "fifi_dormant_dense_kv_bytes",
+        "Full dense KV plane byte budget for one ceiling-sized session.",
+        "gauge",
+        &armed,
+        |d| d.dense_kv_bytes,
+    );
+    write_dormant_family(
+        out,
+        "fifi_dormant_peak_park_bytes",
+        "Peak host RAM ParkStore bytes occupied across all layers.",
+        "gauge",
+        &armed,
+        |d| d.peak_park_bytes,
+    );
+    write_dormant_family(
+        out,
+        "fifi_dormant_nvme_write_bytes_total",
+        "Cumulative KV block bytes spilled to local NVMe.",
+        "counter",
+        &armed,
+        |d| d.nvme_write_bytes,
+    );
+    write_dormant_family(
+        out,
+        "fifi_dormant_nvme_read_bytes_total",
+        "Cumulative KV block bytes recalled from local NVMe.",
+        "counter",
+        &armed,
+        |d| d.nvme_read_bytes,
+    );
+    write_dormant_family(
+        out,
+        "fifi_dormant_blocks_demoted_total",
+        "Cumulative KV blocks demoted from hot VRAM to lower tiers.",
+        "counter",
+        &armed,
+        |d| d.blocks_demoted,
+    );
+    write_dormant_family(
+        out,
+        "fifi_dormant_blocks_promoted_total",
+        "Cumulative KV blocks recalled back into hot VRAM.",
+        "counter",
+        &armed,
+        |d| d.blocks_promoted,
+    );
+    write_dormant_family(
+        out,
+        "fifi_dormant_fault_visits_total",
+        "Attention visits that required recalling one or more capped KV blocks.",
+        "counter",
+        &armed,
+        |d| d.fault_visits,
+    );
+    write_dormant_family(
+        out,
+        "fifi_dormant_zero_fault_visits_total",
+        "Attention visits satisfied with zero capped KV block recalls.",
+        "counter",
+        &armed,
+        |d| d.zero_fault_visits,
+    );
+    write_dormant_family(
+        out,
+        "fifi_dormant_recall_us_p50",
+        "Median KV block recall latency in microseconds over the recent window.",
+        "gauge",
+        &armed,
+        |d| d.recall_us_p50,
+    );
+    write_dormant_family(
+        out,
+        "fifi_dormant_recall_us_p95",
+        "95th-percentile KV block recall latency in microseconds over the recent window.",
+        "gauge",
+        &armed,
+        |d| d.recall_us_p95,
+    );
+    write_dormant_family(
+        out,
+        "fifi_dormant_recall_us_p99",
+        "99th-percentile KV block recall latency in microseconds over the recent window.",
+        "gauge",
+        &armed,
+        |d| d.recall_us_p99,
+    );
+    let peer_armed: Vec<&EngineRow> = armed
+        .iter()
+        .copied()
+        .filter(|r| r.snapshot.dormant.is_some_and(|d| d.peer.is_active()))
+        .collect();
+    if !peer_armed.is_empty() {
+        write_dormant_family(
+            out,
+            "fifi_dormant_peer_blocks_parked_total",
+            "Cumulative KV blocks parked onto secondary peer GPU VRAM.",
+            "counter",
+            &peer_armed,
+            |d| d.peer.blocks_parked,
+        );
+        write_dormant_family(
+            out,
+            "fifi_dormant_peer_blocks_recalled_total",
+            "Cumulative KV blocks recalled from secondary peer GPU VRAM.",
+            "counter",
+            &peer_armed,
+            |d| d.peer.blocks_recalled,
+        );
+        write_dormant_family(
+            out,
+            "fifi_dormant_peer_blocks_spilled_total",
+            "Cumulative KV blocks spilled from peer GPU VRAM to host RAM.",
+            "counter",
+            &peer_armed,
+            |d| d.peer.blocks_spilled,
+        );
+        write_dormant_family(
+            out,
+            "fifi_dormant_peer_bytes_h2p_total",
+            "Cumulative KV bytes copied from primary GPU to peer GPU.",
+            "counter",
+            &peer_armed,
+            |d| d.peer.bytes_h2p,
+        );
+        write_dormant_family(
+            out,
+            "fifi_dormant_peer_bytes_p2h_total",
+            "Cumulative KV bytes recalled from peer GPU to primary GPU.",
+            "counter",
+            &peer_armed,
+            |d| d.peer.bytes_p2h,
+        );
+        write_dormant_family(
+            out,
+            "fifi_dormant_peer_bytes_spilled_total",
+            "Cumulative KV bytes spilled from peer GPU to host RAM.",
+            "counter",
+            &peer_armed,
+            |d| d.peer.bytes_spilled,
+        );
+    }
 }
 
 fn gpu_labels(id: &GpuIdentity) -> String {
@@ -839,9 +1025,113 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing `{expected}` in:\n{text}");
         }
-        // Default-off: no NVML GPU metrics emitted when FIFI_NVML_TELEMETRY is off.
+        // Default-off: no NVML GPU or dormant metrics emitted when disabled.
         assert!(!text.contains("fifi_nvml_telemetry_available"));
         assert!(!text.contains("fifi_gpu_power_watts"));
+        assert!(!text.contains("fifi_dormant_"));
+    }
+
+    #[test]
+    fn dormant_metrics_render_only_when_armed_and_peer_family_only_when_attached() {
+        use crate::sched::job::{DormantReport, PeerTierReport};
+        use crate::sched::worker::EngineMetricsSnapshot;
+
+        let base_snap = EngineMetricsSnapshot {
+            state: EngineState::Ready,
+            live: 0,
+            queued: 0,
+            ticks: Default::default(),
+            admission: Default::default(),
+            slo: Default::default(),
+            dormant: None,
+        };
+        let mut out = String::new();
+        render_dormant_metrics(
+            &mut out,
+            &[EngineRow {
+                id: "e1".to_string(),
+                model: "model-a".to_string(),
+                snapshot: base_snap,
+            }],
+        );
+        assert!(out.is_empty(), "unarmed engine emits no dormant metrics");
+
+        let exact_no_peer = DormantReport {
+            mode: "exact",
+            compacted: false,
+            hot_kv_bytes: 64_000,
+            dense_kv_bytes: 128_000,
+            peak_park_bytes: 32_000,
+            nvme_write_bytes: 8_192,
+            nvme_read_bytes: 4_096,
+            blocks_demoted: 12,
+            blocks_promoted: 7,
+            fault_visits: 3,
+            zero_fault_visits: 9,
+            recall_us_p50: 125,
+            recall_us_p95: 450,
+            recall_us_p99: 910,
+            recall_us_mean: 200,
+            peer: PeerTierReport::default(),
+        };
+        let mut snap_exact = base_snap;
+        snap_exact.dormant = Some(exact_no_peer);
+        out.clear();
+        render_dormant_metrics(
+            &mut out,
+            &[EngineRow {
+                id: "e1".to_string(),
+                model: "model-a".to_string(),
+                snapshot: snap_exact,
+            }],
+        );
+        for expected in [
+            "fifi_dormant_hot_kv_bytes{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 64000",
+            "fifi_dormant_dense_kv_bytes{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 128000",
+            "fifi_dormant_peak_park_bytes{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 32000",
+            "fifi_dormant_nvme_write_bytes_total{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 8192",
+            "fifi_dormant_nvme_read_bytes_total{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 4096",
+            "fifi_dormant_blocks_demoted_total{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 12",
+            "fifi_dormant_blocks_promoted_total{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 7",
+            "fifi_dormant_recall_us_p95{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 450",
+        ] {
+            assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+        }
+        assert!(
+            !out.contains("fifi_dormant_peer_"),
+            "peer family must stay hidden when peer is inactive:\n{out}"
+        );
+
+        let mut with_peer = exact_no_peer;
+        with_peer.peer = PeerTierReport {
+            blocks_parked: 5,
+            blocks_recalled: 2,
+            blocks_spilled: 1,
+            bytes_h2p: 40_960,
+            bytes_p2h: 16_384,
+            bytes_spilled: 8_192,
+        };
+        let mut snap_peer = base_snap;
+        snap_peer.dormant = Some(with_peer);
+        out.clear();
+        render_dormant_metrics(
+            &mut out,
+            &[EngineRow {
+                id: "e1".to_string(),
+                model: "model-a".to_string(),
+                snapshot: snap_peer,
+            }],
+        );
+        for expected in [
+            "fifi_dormant_peer_blocks_parked_total{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 5",
+            "fifi_dormant_peer_blocks_recalled_total{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 2",
+            "fifi_dormant_peer_blocks_spilled_total{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 1",
+            "fifi_dormant_peer_bytes_h2p_total{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 40960",
+            "fifi_dormant_peer_bytes_p2h_total{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 16384",
+            "fifi_dormant_peer_bytes_spilled_total{engine=\"e1\",model=\"model-a\",mode=\"exact\"} 8192",
+        ] {
+            assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+        }
     }
 
     #[tokio::test]

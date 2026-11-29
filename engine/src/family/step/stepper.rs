@@ -83,6 +83,11 @@ pub(crate) trait DeviceStep {
         None
     }
 
+    /// Dormant KV recall telemetry snapshot when armed on this step (`None` when inactive).
+    fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
+        None
+    }
+
     /// Feeds one `token` at `pos` and returns the host logits row.
     fn logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
         self.decode_to_logits(token, pos)?;
@@ -334,6 +339,10 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn kept_generation(&self) -> u64 {
         self.generation
+    }
+
+    fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
+        self.device.dormant_report()
     }
 }
 

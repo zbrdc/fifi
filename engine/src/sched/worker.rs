@@ -170,6 +170,8 @@ struct Shared {
     admission: crate::sched::admission::AdmissionCounters,
     /// Opt-in SLO admission predictor, queue-head deadline checker, and prefill chunk cap.
     slo: crate::sched::slo::SloTracker,
+    /// Opt-in dormant KV recall telemetry snapshot (`None` when dormant recall is inactive).
+    dormant: Mutex<Option<crate::sched::job::DormantReport>>,
 }
 
 struct ActiveJob {
@@ -195,6 +197,13 @@ impl Shared {
             ticks: batch_worker::TickCounters::default(),
             admission: crate::sched::admission::AdmissionCounters::default(),
             slo: crate::sched::slo::SloTracker::default(),
+            dormant: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn update_dormant(&self, report: Option<crate::sched::job::DormantReport>) {
+        if report.is_some() {
+            *lock(&self.dormant) = report;
         }
     }
 
@@ -459,6 +468,7 @@ impl EngineHandle {
             ticks: self.shared.ticks.snapshot(),
             admission: self.shared.admission.snapshot(),
             slo: self.shared.slo.snapshot(),
+            dormant: *lock(&self.shared.dormant),
         }
     }
 }
@@ -472,6 +482,7 @@ pub(crate) struct EngineMetricsSnapshot {
     pub(crate) ticks: TickSnapshot,
     pub(crate) admission: crate::sched::admission::AdmissionSnapshot,
     pub(crate) slo: crate::sched::slo::SloSnapshot,
+    pub(crate) dormant: Option<crate::sched::job::DormantReport>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -795,6 +806,7 @@ fn work<E, F>(
     if let Some(rows) = stages.pending_effective.into_inner() {
         let _ = shared.effective.set(rows);
     }
+    shared.update_dormant(executor.dormant_report());
     shared.set_state(EngineState::Ready);
     shared.clear_load_stage();
     // The engine reports its own prefix capability to the one-shot note: the
@@ -1356,6 +1368,8 @@ fn run_job<E: ExecutorOps>(
             return fail(executor, session, events, error, shared);
         }
         if finished {
+            let dormant = executor.dormant_report();
+            shared.update_dormant(dormant);
             send_terminal(
                 events,
                 JobEvent::Finished(JobUsage {
@@ -1364,6 +1378,7 @@ fn run_job<E: ExecutorOps>(
                     reused_tokens,
                     prefix,
                     prefill_bank,
+                    dormant: dormant.map(Box::new),
                     prefill_pieces: pieces,
                     first_token_margin: generation.sampler.first_top2_margin(),
                 }),
@@ -2318,6 +2333,7 @@ mod tests {
             reused_tokens: reused,
             prefix,
             prefill_bank: None,
+            dormant: None,
             prefill_pieces: pieces,
             first_token_margin: None,
         })
@@ -2848,6 +2864,7 @@ mod tests {
                     reused_tokens: 0,
                     prefix: None,
                     prefill_bank: None,
+                    dormant: None,
                     prefill_pieces: PrefillPieces::default(),
                     first_token_margin: None,
                 }),

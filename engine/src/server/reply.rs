@@ -51,6 +51,8 @@ pub(crate) struct RunningJob {
     /// per-request delta of the counters (log-only `prefill_bank_*` keys); `None` keeps
     /// them out.
     prefill_bank: Option<PrefillBankReport>,
+    /// Cumulative dormant KV recall telemetry snapshot when armed (`None` when off).
+    dormant: Option<crate::sched::job::DormantReport>,
     /// The prefill piece shape read from the same `Finished` event, with the same fallback
     /// as `reused`: zeros when the pump never read the event.
     prefill_pieces: PrefillPieces,
@@ -92,6 +94,7 @@ impl RunningJob {
             reused: 0,
             prefix: None,
             prefill_bank: None,
+            dormant: None,
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
             calls: 0,
@@ -163,6 +166,7 @@ impl RunningJob {
                         self.reused = usage.reused_tokens;
                         self.prefix = usage.prefix;
                         self.prefill_bank = usage.prefill_bank;
+                        self.dormant = usage.dormant.map(|d| *d);
                         self.prefill_pieces = usage.prefill_pieces;
                         self.first_token_margin = usage.first_token_margin;
                     }
@@ -205,6 +209,7 @@ impl RunningJob {
                 reused_tokens: 0,
                 prefix: None,
                 prefill_bank: None,
+                dormant: None,
                 prefill_pieces: PrefillPieces::default(),
                 first_token_margin: None,
             }),
@@ -246,6 +251,7 @@ impl RunningJob {
             finish
         };
         let usage = Usage::new(self.prompt_tokens, self.produced, self.reused);
+        self.log.set_dormant(self.dormant);
         self.log.done(
             finish,
             &usage,
@@ -570,6 +576,7 @@ mod tests {
                     upload_bytes: 123_456,
                     upload_ns: 789,
                 }),
+                dormant: None,
                 prefill_pieces: PrefillPieces::default(),
                 first_token_margin: None,
             }))
@@ -913,6 +920,7 @@ mod tests {
                 reused_tokens: 2,
                 prefix: None,
                 prefill_bank: None,
+                dormant: None,
                 prefill_pieces: PrefillPieces::default(),
                 first_token_margin: None,
             }))

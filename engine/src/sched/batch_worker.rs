@@ -456,6 +456,7 @@ fn build_slot<E: ExecutorOps>(
             reused_tokens: 0,
             prefix: None,
             prefill_bank: None,
+            dormant: None,
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
         },
@@ -1322,7 +1323,7 @@ fn work_loop<E: ExecutorOps>(
         };
         let dec_elapsed = called.elapsed();
         tick.executor_call(called);
-        if batches.is_ok() {
+        let dormant_snapshot = if batches.is_ok() {
             if async_prefill_tokens > 0 {
                 shared.slo.record_mixed_tick(
                     async_prefill_tokens,
@@ -1335,7 +1336,12 @@ fn work_loop<E: ExecutorOps>(
             } else {
                 shared.slo.record_decode_window(count, dec_elapsed);
             }
-        }
+            let snap = executor.dormant_report();
+            shared.update_dormant(snap);
+            snap
+        } else {
+            None
+        };
         let batches = match batches {
             Ok(batches) if batches.len() == count => batches,
             Ok(_) => {
@@ -1430,6 +1436,7 @@ fn work_loop<E: ExecutorOps>(
             .extract_if(.., |slot| {
                 if slot.slow || slot.finished {
                     if !slot.slow {
+                        slot.usage.dormant = dormant_snapshot.map(Box::new);
                         send_terminal(&slot.job.events, JobEvent::Finished(slot.usage.clone()));
                     }
                     unregister(shared, &slot.job);

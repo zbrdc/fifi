@@ -296,6 +296,11 @@ pub(crate) trait ExecutorOps {
     fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
         None
     }
+    /// Portable dormant KV recall and tiering snapshot when `FIFI_KV_DORMANT_RECALL=1` is armed
+    /// on this executor (`None` when dormant recall is off).
+    fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
+        None
+    }
     /// Evicts ONE of the engine's evictable prefix entries per the incremental denial order: dead
     /// tips first, then redundant single-chain interior anchors, then anchor leaves, then branch
     /// points (a shared header), oldest first within each tier; `protect` (the denied job's
@@ -656,6 +661,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         let path = (self.step.kept_generation(), reuse.piece);
         reuse.store.catalog_for_path(&path, |_| None)
     }
+
+    fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
+        self.step.dormant_report()
+    }
 }
 
 /// Runs one [`WindowModel`] through [`Speculator`], publishing the exact token stream a one-row
@@ -884,6 +893,13 @@ where
         match self {
             Self::Plain(a) => a.prefix_catalog(),
             Self::Spec(b) => b.prefix_catalog(),
+        }
+    }
+
+    fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
+        match self {
+            Self::Plain(a) => a.dormant_report(),
+            Self::Spec(b) => b.dormant_report(),
         }
     }
 }

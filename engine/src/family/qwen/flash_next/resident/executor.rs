@@ -2558,6 +2558,7 @@ mod tests {
                     // omit the four `prefix_*` keys.
                     prefix: None,
                     prefill_bank: None,
+                    dormant: None,
                     prefill_pieces: crate::sched::job::PrefillPieces {
                         count: piece_shapes[round].0,
                         max_rows: piece_shapes[round].1,
@@ -3004,6 +3005,7 @@ mod tests {
                     reused_tokens: 0,
                     prefix: None,
                     prefill_bank: None,
+                    dormant: None,
                     prefill_pieces: fed_pieces(prompt_tokens as usize, worker_chunk),
                     first_token_margin: Some(margin),
                 },

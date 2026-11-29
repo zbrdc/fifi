@@ -44,6 +44,10 @@ pub(crate) struct JobUsage {
     /// between the samples taken around the request, or `None` when the executor keeps
     /// no report — the default of `ExecutorOps::prefill_bank_report`).
     pub(crate) prefill_bank: Option<PrefillBankReport>,
+    /// Cumulative dormant KV recall and tiering snapshot when `FIFI_KV_DORMANT_RECALL=1`
+    /// is armed on this engine (`None` when dormant recall is inactive). Boxed so `JobEvent`
+    /// stays lean on the token channel when dormant recall is off.
+    pub(crate) dormant: Option<Box<DormantReport>>,
     /// The prefill piece shape of the request (log-only): how many pieces the worker fed
     /// and the largest piece's token count. Zeros mean no piece ran (a refused, cancelled
     /// before start, or never-started job); the request pump also falls back to zeros when
@@ -91,6 +95,52 @@ pub(crate) struct PrefillBankReport {
     /// already performs (no added wait); streamed records are counted in the bytes only,
     /// because their wait is a GPU-side enqueue that returns at once.
     pub(crate) upload_ns: u64,
+}
+
+/// Aggregated secondary-GPU peer KV tier counters across all layers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PeerTierReport {
+    pub(crate) blocks_parked: u64,
+    pub(crate) blocks_recalled: u64,
+    pub(crate) blocks_spilled: u64,
+    pub(crate) bytes_h2p: u64,
+    pub(crate) bytes_p2h: u64,
+    pub(crate) bytes_spilled: u64,
+}
+
+impl PeerTierReport {
+    pub(crate) fn is_active(self) -> bool {
+        self.blocks_parked > 0
+            || self.blocks_recalled > 0
+            || self.blocks_spilled > 0
+            || self.bytes_h2p > 0
+            || self.bytes_p2h > 0
+            || self.bytes_spilled > 0
+    }
+}
+
+/// Portable production telemetry snapshot for 4-tier dormant KV recall.
+///
+/// Exposed on Prometheus `GET /metrics` and stderr JSON request logs only when
+/// `FIFI_KV_DORMANT_RECALL=1` is armed on the engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DormantReport {
+    pub(crate) mode: &'static str,
+    pub(crate) compacted: bool,
+    pub(crate) hot_kv_bytes: u64,
+    pub(crate) dense_kv_bytes: u64,
+    pub(crate) peak_park_bytes: u64,
+    pub(crate) nvme_write_bytes: u64,
+    pub(crate) nvme_read_bytes: u64,
+    pub(crate) blocks_demoted: u64,
+    pub(crate) blocks_promoted: u64,
+    pub(crate) fault_visits: u64,
+    pub(crate) zero_fault_visits: u64,
+    pub(crate) recall_us_p50: u64,
+    pub(crate) recall_us_p95: u64,
+    pub(crate) recall_us_p99: u64,
+    pub(crate) recall_us_mean: u64,
+    pub(crate) peer: PeerTierReport,
 }
 
 impl PrefillBankReport {
@@ -426,6 +476,7 @@ pub(super) fn send_cancelled(events: &mpsc::Sender<JobEvent>, prompt_tokens: u32
             reused_tokens: 0,
             prefix: None,
             prefill_bank: None,
+            dormant: None,
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
         }),
@@ -457,6 +508,7 @@ mod tests {
             reused_tokens: 0,
             prefix: None,
             prefill_bank: None,
+            dormant: None,
             prefill_pieces: PrefillPieces::default(),
             first_token_margin: None,
         })
