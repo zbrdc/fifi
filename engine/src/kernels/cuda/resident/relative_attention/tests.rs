@@ -777,6 +777,24 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
         decode_splits(RelativeAttentionShape {
             query_heads: 24,
             kv_heads: 8,
+            capacity: 1024,
+            ..shape
+        }),
+        16
+    );
+    assert_eq!(
+        decode_splits(RelativeAttentionShape {
+            query_heads: 24,
+            kv_heads: 8,
+            capacity: 262_144,
+            ..shape
+        }),
+        128
+    );
+    assert_eq!(
+        decode_splits(RelativeAttentionShape {
+            query_heads: 24,
+            kv_heads: 8,
             capacity: 524_288,
             ..shape
         }),
@@ -887,8 +905,9 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
         let common = [
             &q_buf, &k_cur, &v_cur, &rel_buf, &table_buf, &sinks_buf, &gates_buf, &pos_buf,
         ];
-        // Short (<= 1024) stays bit-identical; long (> 1024 and wrapped) matches within 1e-5.
-        for (pos, exact) in [(15usize, true), (1023, true), (1024, false), (1699, false)] {
+        // Lean split-K runs across all positions (count == 1, short, local-window, long, and
+        // wrapped) within 1e-5 of single-block while keeping KV cell writes bit-identical.
+        for pos in [0usize, 15, 127, 1023, 1024, 1699] {
             pos_buf
                 .write_at(&stream, 0, &(pos as i32).to_le_bytes())
                 .unwrap();
@@ -911,24 +930,17 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
             assert_eq!(read_bytes(&ctx, &status_sp, 4), [0; 4]);
             let want_bytes = read_bytes(&ctx, &out_ref, q_words * 4);
             let got_bytes = read_bytes(&ctx, &out_sp, q_words * 4);
-            if exact {
-                assert_eq!(
-                    got_bytes, want_bytes,
-                    "{fmt:?} pos {pos} must stay bit-exact"
-                );
-            } else {
-                let want = floats(&want_bytes);
-                let got = floats(&got_bytes);
-                let worst = got
-                    .iter()
-                    .zip(&want)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
-                assert!(
-                    worst <= 1e-5,
-                    "{fmt:?} split-k pos {pos}: worst {worst:e} > 1e-5"
-                );
-            }
+            let want = floats(&want_bytes);
+            let got = floats(&got_bytes);
+            let worst = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                worst <= 1e-5,
+                "{fmt:?} split-k pos {pos}: worst {worst:e} > 1e-5"
+            );
             let slot_at = (pos % shape.capacity) * row_bytes;
             let mut ref_cell = vec![0u8; row_bytes];
             let mut sp_cell = vec![0u8; row_bytes];
@@ -988,7 +1000,7 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
                 "{fmt:?} splits={MAX_SPLITS} pos {pos}: worst {worst_max:e} > 1e-5"
             );
         }
-        // Graph replay crossing the 1024 split-K threshold and bad-position guard.
+        // Graph replay across short/long positions and bad-position guard.
         let pins = [
             &q_buf, &k_cur, &v_cur, &rel_buf, &table_buf, &sinks_buf, &gates_buf, &k_sp, &v_sp,
             &out_sp, &pos_buf, &status_sp, &scratch,
@@ -1045,21 +1057,110 @@ fn split_k_matches_single_block_across_formats_and_ring_wrap() {
                 assert_eq!(st, 0, "{fmt:?} graph replay pos {pos}");
                 let want_bytes = read_bytes(&ctx, &out_ref, q_words * 4);
                 let got_bytes = read_bytes(&ctx, &out_sp, q_words * 4);
-                if pos < SPLIT_MIN_COUNT as i32 {
-                    assert_eq!(got_bytes, want_bytes, "{fmt:?} replay pos {pos}");
-                } else {
-                    let worst = floats(&got_bytes)
-                        .iter()
-                        .zip(floats(&want_bytes))
-                        .map(|(a, b)| (a - b).abs())
-                        .fold(0.0f32, f32::max);
-                    assert!(
-                        worst <= 1e-5,
-                        "{fmt:?} replay pos {pos}: worst {worst:e} > 1e-5"
-                    );
-                }
+                let worst = floats(&got_bytes)
+                    .iter()
+                    .zip(floats(&want_bytes))
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    worst <= 1e-5,
+                    "{fmt:?} replay pos {pos}: worst {worst:e} > 1e-5"
+                );
             }
         }
+    }
+
+    // Exercise Inkling 24/8 GQA (H=3) local-window split-K (capacity=1024, splits=16, Int8),
+    // including a -INFINITY bias row (must not poison via (-INF) - (-INF) = NaN).
+    let local_shape = RelativeAttentionShape {
+        query_heads: 24,
+        kv_heads: 8,
+        relative_dims: 16,
+        relative_extent: 1024,
+        capacity: 1024,
+    };
+    let local_splits = decode_splits(local_shape);
+    assert_eq!(local_splits, 16);
+    let lq_words = local_shape.query_heads * HEAD_DIM;
+    let lkv_words = local_shape.kv_heads * HEAD_DIM;
+    let lq = upload_f32(&ctx, &pattern(lq_words, 701));
+    let lk_cur = upload_f32(&ctx, &pattern(lkv_words, 702));
+    let lv_cur = upload_f32(&ctx, &pattern(lkv_words, 703));
+    let lrel = upload_f32(
+        &ctx,
+        &vec![1.0f32; local_shape.query_heads * local_shape.relative_dims],
+    );
+    let mut ltable_vals = pattern(local_shape.relative_dims * local_shape.relative_extent, 704);
+    // Drive distance 0 score to -INFINITY so warp 0's very first iteration sees -INFINITY.
+    ltable_vals[0] = f32::NEG_INFINITY;
+    let ltable = upload_f32(&ctx, &ltable_vals);
+    let lsinks = upload_f32(&ctx, &pattern(local_shape.query_heads, 705));
+    let lgates = upload_f32(&ctx, &pattern(lq_words, 706));
+    let lrow_bytes = RelativeKvFormat::Int8.row_bytes(local_shape.kv_heads);
+    let mut lkr = Vec::with_capacity(local_shape.capacity * lrow_bytes);
+    let mut lvr = Vec::with_capacity(local_shape.capacity * lrow_bytes);
+    for slot in 0..local_shape.capacity {
+        RelativeKvFormat::Int8.encode_row(&pattern(lkv_words, 800 + slot * 2), &mut lkr);
+        RelativeKvFormat::Int8.encode_row(&pattern(lkv_words, 801 + slot * 2), &mut lvr);
+    }
+    let lk_ref = ctx.upload(&lkr).unwrap();
+    let lv_ref = ctx.upload(&lvr).unwrap();
+    let lk_sp = ctx.upload(&lkr).unwrap();
+    let lv_sp = ctx.upload(&lvr).unwrap();
+    let lout_ref = upload_filled(&ctx, 0xff, lq_words * 4);
+    let lout_sp = upload_filled(&ctx, 0xee, lq_words * 4);
+    let lst_ref = upload_filled(&ctx, 0, 4);
+    let lst_sp = upload_filled(&ctx, 0, 4);
+    let lpos = upload_filled(&ctx, 0, 4);
+    let lscratch = upload_filled(
+        &ctx,
+        0x7f,
+        split_scratch_bytes(local_shape.query_heads, local_splits).unwrap(),
+    );
+    let lcommon = [
+        &lq, &lk_cur, &lv_cur, &lrel, &ltable, &lsinks, &lgates, &lpos,
+    ];
+    for pos in [0usize, 1023, 1500] {
+        lpos.write_at(&stream, 0, &(pos as i32).to_le_bytes())
+            .unwrap();
+        lst_ref.write_at(&stream, 0, &[0; 4]).unwrap();
+        lst_sp.write_at(&stream, 0, &[0; 4]).unwrap();
+        ctx.relative_attention(
+            &stream,
+            make_call(
+                local_shape,
+                RelativeKvFormat::Int8,
+                lcommon,
+                [&lk_ref, &lv_ref, &lout_ref, &lst_ref],
+            ),
+        )
+        .unwrap();
+        ctx.relative_attention_split(
+            &stream,
+            make_call(
+                local_shape,
+                RelativeKvFormat::Int8,
+                lcommon,
+                [&lk_sp, &lv_sp, &lout_sp, &lst_sp],
+            ),
+            whole(&lscratch),
+            local_splits,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(read_bytes(&ctx, &lst_ref, 4), [0; 4]);
+        assert_eq!(read_bytes(&ctx, &lst_sp, 4), [0; 4]);
+        let want = floats(&read_bytes(&ctx, &lout_ref, lq_words * 4));
+        let got = floats(&read_bytes(&ctx, &lout_sp, lq_words * 4));
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst <= 1e-5,
+            "H=3 local-window split-k pos {pos}: worst {worst:e} > 1e-5"
+        );
     }
 }
 

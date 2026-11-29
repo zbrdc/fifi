@@ -26,8 +26,9 @@ constexpr int kKvF16 = INFERENCE_CUDA_RELATIVE_KV_F16;
 constexpr int kKvInt8 = INFERENCE_CUDA_RELATIVE_KV_INT8;
 constexpr int kMaxSplits = INFERENCE_CUDA_RELATIVE_MAX_SPLITS;
 static_assert(kMaxSplits <= kHeadDim, "combine reduction maps one thread per split");
-constexpr int kSplitMinCount = INFERENCE_CUDA_RELATIVE_SPLIT_MIN_COUNT;
-constexpr int kSplitBatch = 2;
+constexpr int kSplitWarps = 4;
+constexpr int kSplitThreads = kSplitWarps * kWarp;
+static_assert(kSplitThreads == kHeadDim, "split-K reduction maps one thread per head channel");
 constexpr int kInt8Group = kWarp;
 constexpr int kInt8Groups = kHeadDim / kInt8Group;
 constexpr size_t kInt8HeadBytes = kHeadDim + kInt8Groups * sizeof(__half);
@@ -1083,8 +1084,9 @@ __device__ __forceinline__ void load_ring_vec4(const void *ring, size_t slot, in
     } else {
         const char *base =
             static_cast<const char *>(ring) + (slot * kv_heads + kv_head) * kInt8HeadBytes;
-        const uint32_t packed = reinterpret_cast<const uint32_t *>(base)[lane];
-        const float s = __half2float(reinterpret_cast<const __half *>(base + kHeadDim)[lane >> 3]);
+        const uint32_t packed = __ldg(reinterpret_cast<const uint32_t *>(base) + lane);
+        const float s =
+            __half2float(__ldg(reinterpret_cast<const __half *>(base + kHeadDim) + (lane >> 3)));
         out[0] = float(static_cast<int8_t>(packed & 0xffu)) * s;
         out[1] = float(static_cast<int8_t>((packed >> 8) & 0xffu)) * s;
         out[2] = float(static_cast<int8_t>((packed >> 16) & 0xffu)) * s;
@@ -1095,7 +1097,7 @@ __device__ __forceinline__ void load_ring_vec4(const void *ring, size_t slot, in
 template <bool HasBias>
 __device__ __forceinline__ float row_score_vec4(const Args &a, const float (&query)[kColumns],
                                                 float rel, int distance,
-                                                const float (&key)[kColumns], const float *biases) {
+                                                const float (&key)[kColumns]) {
     float dot = 0.f;
 #pragma unroll
     for (int i = 0; i < kColumns; ++i) {
@@ -1104,109 +1106,64 @@ __device__ __forceinline__ float row_score_vec4(const Args &a, const float (&que
     float bias = 0.f;
     if constexpr (HasBias) {
         if (distance < a.relative_extent) {
-            if (biases != nullptr) {
-                bias = biases[distance];
-            } else {
-                const int lane = threadIdx.x % kWarp;
-                const float term = lane < a.relative_dims
-                                       ? rel * a.table[size_t(lane) * a.relative_extent + distance]
-                                       : 0.f;
-                bias = warp_sum(term);
-            }
+            const int lane = threadIdx.x % kWarp;
+            const float term = lane < a.relative_dims
+                                   ? rel * __ldg(a.table + size_t(lane) * a.relative_extent + distance)
+                                   : 0.f;
+            bias = warp_sum(term);
         }
     }
     return kScale * warp_sum(dot) + bias;
 }
 
 template <int H, int Fmt, bool HasBias>
-__device__ void partial_split_range(const Args &a, const Rows &r, int d_begin, int d_end,
-                                    Partials (&p)[H], const float (*biases)[kBiasRows]) {
-    const int lane = threadIdx.x % kWarp, warp = threadIdx.x / kWarp;
-    float query[H][kColumns];
-    float acc[H][kColumns] = {};
-    float rel[H], peak[H], sum[H];
-#pragma unroll
-    for (int h = 0; h < H; ++h) {
-        const int head = r.head + h;
-        load_f32_vec4(a.q + head * kHeadDim, query[h]);
-        rel[h] = HasBias && lane < a.relative_dims ? a.relative[head * a.relative_dims + lane] : 0.f;
-        peak[h] = -INFINITY;
-        sum[h] = 0.f;
-    }
-    for (int first = d_begin + warp; first < d_end; first += kWarps * kSplitBatch) {
-        float keys[kSplitBatch][kColumns], values[kSplitBatch][kColumns];
-#pragma unroll
-        for (int j = 0; j < kSplitBatch; ++j) {
-            const int distance = first + j * kWarps;
-            if (distance < d_end) {
-                if (distance == 0) {
-                    load_f32_vec4(a.k + r.kv_head * kHeadDim, keys[j]);
-                    load_f32_vec4(a.v + r.kv_head * kHeadDim, values[j]);
-                } else {
-                    const int row = r.slot - distance;
-                    const size_t slot = row < 0 ? row + a.capacity : row;
-                    load_ring_vec4<Fmt>(a.keys, slot, a.kv_heads, r.kv_head, keys[j]);
-                    load_ring_vec4<Fmt>(a.values, slot, a.kv_heads, r.kv_head, values[j]);
-                }
-            }
+__device__ __forceinline__ void partial_split_scan(const Args &a, const Rows &r, int d_begin,
+                                                   int d_end, const float (&query)[H][kColumns],
+                                                   const float (&rel)[H], float (&acc)[H][kColumns],
+                                                   float (&peak)[H], float (&sum)[H]) {
+    const int warp = threadIdx.x / kWarp;
+    for (int distance = d_begin + warp; distance < d_end; distance += kSplitWarps) {
+        float key[kColumns], val[kColumns];
+        if (distance == 0) {
+            load_f32_vec4(a.k + r.kv_head * kHeadDim, key);
+            load_f32_vec4(a.v + r.kv_head * kHeadDim, val);
+        } else {
+            const int row = r.slot - distance;
+            const size_t slot = row < 0 ? row + a.capacity : row;
+            load_ring_vec4<Fmt>(a.keys, slot, a.kv_heads, r.kv_head, key);
+            load_ring_vec4<Fmt>(a.values, slot, a.kv_heads, r.kv_head, val);
         }
 #pragma unroll
         for (int h = 0; h < H; ++h) {
-            const float *table = HasBias && biases != nullptr ? biases[h] : nullptr;
-            float scores[kSplitBatch];
+            const float score = row_score_vec4<HasBias>(a, query[h], rel[h], distance, key);
+            if (score == -INFINITY) continue;
+            if (score > peak[h]) {
+                const float correction = __expf(peak[h] - score);
+                sum[h] = fmaf(sum[h], correction, 1.f);
 #pragma unroll
-            for (int j = 0; j < kSplitBatch; ++j) {
-                const int distance = first + j * kWarps;
-                scores[j] = distance < d_end
-                                ? row_score_vec4<HasBias>(a, query[h], rel[h], distance, keys[j],
-                                                          table)
-                                : -INFINITY;
-            }
+                for (int i = 0; i < kColumns; ++i) {
+                    acc[h][i] = fmaf(acc[h][i], correction, val[i]);
+                }
+                peak[h] = score;
+            } else {
+                const float mass = __expf(score - peak[h]);
+                sum[h] += mass;
 #pragma unroll
-            for (int j = 0; j < kSplitBatch; ++j) {
-                const float score = scores[j];
-                if (score == -INFINITY) continue;
-                if (score > peak[h]) {
-                    const float correction = __expf(peak[h] - score);
-                    sum[h] = fmaf(sum[h], correction, 1.f);
-#pragma unroll
-                    for (int i = 0; i < kColumns; ++i) {
-                        acc[h][i] = fmaf(acc[h][i], correction, values[j][i]);
-                    }
-                    peak[h] = score;
-                } else {
-                    const float mass = __expf(score - peak[h]);
-                    sum[h] += mass;
-#pragma unroll
-                    for (int i = 0; i < kColumns; ++i) {
-                        acc[h][i] = fmaf(mass, values[j][i], acc[h][i]);
-                    }
+                for (int i = 0; i < kColumns; ++i) {
+                    acc[h][i] = fmaf(mass, val[i], acc[h][i]);
                 }
             }
-        }
-    }
-    const int c = kColumns * lane;
-#pragma unroll
-    for (int h = 0; h < H; ++h) {
-        if (lane == 0) {
-            p[h].stats[warp * 2] = peak[h];
-            p[h].stats[warp * 2 + 1] = sum[h];
-        }
-#pragma unroll
-        for (int i = 0; i < kColumns; ++i) {
-            p[h].values[warp * kHeadDim + c + i] = acc[h][i];
         }
     }
 }
 
 // Block (head_group, split) serves H query heads sharing one K/V head over one contiguous slice of
-// distances. When count <= kSplitMinCount, split 0 runs the exact single-block path directly into
-// a.out and all other splits (and the combine kernel) return immediately.
+// distances with minimal static shared memory (~2 KiB) and zero local spills for high SM occupancy.
 template <int H, int Fmt>
-__global__ void relative_attention_split(Args a, float *split_scratch, int splits) {
-    __shared__ Partials p[H];
-    __shared__ float biases[H][kBiasRows];
-    __shared__ float sums[kWarps], masses[kWarps], maxima[kWarps];
+__global__ void __launch_bounds__(kSplitThreads, 6)
+relative_attention_split(Args a, float * __restrict__ split_scratch, int splits) {
+    __shared__ float smem_vals[kSplitWarps * kHeadDim];
+    __shared__ float smem_stats[kSplitWarps * 2];
     const int pos = *a.pos, head0 = blockIdx.x * H, split = blockIdx.y, d = threadIdx.x;
     if (pos < 0 || pos >= kWordMax) {
         if (head0 == 0 && split == 0 && d == 0) {
@@ -1217,23 +1174,10 @@ __global__ void relative_attention_split(Args a, float *split_scratch, int split
     const int group = a.query_heads / a.kv_heads;
     const int kv_head = head0 / group;
     const Rows r{head0, kv_head, pos % a.capacity, min(pos + 1, a.capacity)};
-    if (split == 0 && head0 % group == 0 && d < kHeadDim) {
+    if (split == 0 && head0 % group == 0) {
         const int src = kv_head * kHeadDim + d;
         store_ring_elem<Fmt>(a.keys, size_t(r.slot), a.kv_heads, kv_head, d, a.k[src]);
         store_ring_elem<Fmt>(a.values, size_t(r.slot), a.kv_heads, kv_head, d, a.v[src]);
-    }
-    if (r.count <= kSplitMinCount) {
-        if (split != 0) return;
-        const bool table = bias_table(a, r.count);
-        if (table) {
-#pragma unroll
-            for (int h = 0; h < H; ++h) fill_biases(a, head0 + h, r.count, biases[h]);
-            __syncthreads();
-        }
-        partial<H>(a, r, p, SerialKv<Fmt>{}, table ? biases : nullptr);
-        __syncthreads();
-        finish_heads<H>(a, r, p);
-        return;
     }
     const int per_split = (r.count + splits - 1) / splits;
     const int d_begin = split * per_split;
@@ -1242,52 +1186,67 @@ __global__ void relative_attention_split(Args a, float *split_scratch, int split
     const size_t acc_base =
         size_t(a.query_heads) * splits * 2 + size_t(head0) * splits * kHeadDim;
     if (d_begin >= d_end) {
-        if (d < kHeadDim) {
 #pragma unroll
-            for (int h = 0; h < H; ++h) {
-                if (d == 0) {
-                    split_scratch[ml_base + (size_t(h) * splits + split) * 2] = -INFINITY;
-                    split_scratch[ml_base + (size_t(h) * splits + split) * 2 + 1] = 0.f;
-                }
-                split_scratch[acc_base + (size_t(h) * splits + split) * kHeadDim + d] = 0.f;
+        for (int h = 0; h < H; ++h) {
+            if (d == 0) {
+                split_scratch[ml_base + (size_t(h) * splits + split) * 2] = -INFINITY;
+                split_scratch[ml_base + (size_t(h) * splits + split) * 2 + 1] = 0.f;
             }
+            split_scratch[acc_base + (size_t(h) * splits + split) * kHeadDim + d] = 0.f;
         }
         return;
     }
+    const int lane = d % kWarp, warp = d / kWarp;
     const bool has_bias = d_begin < a.relative_extent;
-    if (has_bias) {
-        const int bias_rows = min(d_end, a.relative_extent);
-        const bool table = a.relative_extent <= kBiasRows && (bias_rows - d_begin) >= kBiasMinRows;
-        if (table) {
-#pragma unroll
-            for (int h = 0; h < H; ++h) fill_biases(a, head0 + h, bias_rows, biases[h], d_begin);
-            __syncthreads();
-        }
-        partial_split_range<H, Fmt, true>(a, r, d_begin, d_end, p, table ? biases : nullptr);
-    } else {
-        partial_split_range<H, Fmt, false>(a, r, d_begin, d_end, p, nullptr);
-    }
-    __syncthreads();
-    const int active = min(kWarps, d_end - d_begin);
+    float query[H][kColumns];
+    float acc[H][kColumns] = {};
+    float rel[H], peak[H], sum[H];
 #pragma unroll
     for (int h = 0; h < H; ++h) {
-        const float peak =
-            inference::attn_split_max<kThreads>(d, active, p[h].stats, 2, sums, maxima);
-        if (d < active) {
-            const float wm = p[h].stats[d * 2];
-            masses[d] = (peak == -INFINITY || wm == -INFINITY) ? 0.f : expf(wm - peak);
+        const int head = r.head + h;
+        load_f32_vec4(a.q + head * kHeadDim, query[h]);
+        rel[h] = (has_bias && lane < a.relative_dims) ? a.relative[head * a.relative_dims + lane] : 0.f;
+        peak[h] = -INFINITY;
+        sum[h] = 0.f;
+    }
+    if (has_bias) {
+        partial_split_scan<H, Fmt, true>(a, r, d_begin, d_end, query, rel, acc, peak, sum);
+    } else {
+        partial_split_scan<H, Fmt, false>(a, r, d_begin, d_end, query, rel, acc, peak, sum);
+    }
+    const int active = min(kSplitWarps, d_end - d_begin);
+    const int c = kColumns * lane;
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+        if (lane == 0) {
+            smem_stats[warp * 2] = peak[h];
+            smem_stats[warp * 2 + 1] = sum[h];
+        }
+#pragma unroll
+        for (int i = 0; i < kColumns; ++i) {
+            smem_vals[warp * kHeadDim + c + i] = acc[h][i];
         }
         __syncthreads();
-        if (d < kHeadDim) {
-            float sum, value;
-            inference::attn_split_sum(active, 0.f, masses, sums, p[h].values + d, kHeadDim, sum,
-                                      value);
-            if (d == 0) {
-                split_scratch[ml_base + (size_t(h) * splits + split) * 2] = peak;
-                split_scratch[ml_base + (size_t(h) * splits + split) * 2 + 1] = sum;
-            }
-            split_scratch[acc_base + (size_t(h) * splits + split) * kHeadDim + d] = value;
+        float mx = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < kSplitWarps; ++w) {
+            if (w < active) mx = fmax_nan(mx, smem_stats[w * 2]);
         }
+        float s_acc = 0.f, v_acc = 0.f;
+#pragma unroll
+        for (int w = 0; w < kSplitWarps; ++w) {
+            if (w < active) {
+                const float wm = smem_stats[w * 2];
+                const float wt = (mx == -INFINITY || wm == -INFINITY) ? 0.f : expf(wm - mx);
+                s_acc = fmaf(wt, smem_stats[w * 2 + 1], s_acc);
+                v_acc = fmaf(wt, smem_vals[w * kHeadDim + d], v_acc);
+            }
+        }
+        if (d == 0) {
+            split_scratch[ml_base + (size_t(h) * splits + split) * 2] = mx;
+            split_scratch[ml_base + (size_t(h) * splits + split) * 2 + 1] = s_acc;
+        }
+        split_scratch[acc_base + (size_t(h) * splits + split) * kHeadDim + d] = v_acc;
         if (h + 1 < H) __syncthreads();
     }
 }
@@ -1297,7 +1256,6 @@ __global__ void relative_attention_combine(Args a, const float *split_scratch, i
     const int pos = *a.pos;
     if (pos < 0 || pos >= kWordMax) return;
     const int count = min(pos + 1, a.capacity);
-    if (count <= kSplitMinCount) return;
     const int per_split = (count + splits - 1) / splits;
     const int active = (count + per_split - 1) / per_split;
     const int head = blockIdx.x, d = threadIdx.x;
@@ -1332,16 +1290,16 @@ void launch_split_format(const Args &a, float *split_scratch, int splits, cudaSt
     const dim3 grid(a.query_heads / heads, splits);
     switch (heads) {
         case 4:
-            relative_attention_split<4, Fmt><<<grid, kThreads, 0, s>>>(a, split_scratch, splits);
+            relative_attention_split<4, Fmt><<<grid, kSplitThreads, 0, s>>>(a, split_scratch, splits);
             break;
         case 3:
-            relative_attention_split<3, Fmt><<<grid, kThreads, 0, s>>>(a, split_scratch, splits);
+            relative_attention_split<3, Fmt><<<grid, kSplitThreads, 0, s>>>(a, split_scratch, splits);
             break;
         case 2:
-            relative_attention_split<2, Fmt><<<grid, kThreads, 0, s>>>(a, split_scratch, splits);
+            relative_attention_split<2, Fmt><<<grid, kSplitThreads, 0, s>>>(a, split_scratch, splits);
             break;
         default:
-            relative_attention_split<1, Fmt><<<grid, kThreads, 0, s>>>(a, split_scratch, splits);
+            relative_attention_split<1, Fmt><<<grid, kSplitThreads, 0, s>>>(a, split_scratch, splits);
             break;
     }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);

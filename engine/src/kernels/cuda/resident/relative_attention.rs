@@ -23,7 +23,7 @@ use crate::kernels::cuda::native::resident::relative_attention::{
 
 pub(crate) const HEAD_DIM: usize = 128;
 pub(crate) const MAX_SPLITS: usize = 128;
-pub(crate) const SPLIT_MIN_COUNT: usize = 1024;
+pub(crate) const SPLIT_MIN_COUNT: usize = 128;
 const SPLIT_FLOATS_PER_HEAD_SPLIT: usize = 2 + HEAD_DIM;
 const INT8_GROUP: usize = 32;
 const INT8_GROUPS: usize = HEAD_DIM / INT8_GROUP;
@@ -284,7 +284,8 @@ pub(crate) fn split_scratch_bytes(query_heads: usize, splits: usize) -> Option<u
         .checked_mul(4)
 }
 
-/// Split-K count for long-context decode (`1` when capacity does not exceed [`SPLIT_MIN_COUNT`]).
+/// Split-K count for local-window and long-context decode (`1` when capacity does not exceed
+/// [`SPLIT_MIN_COUNT`]).
 pub(crate) fn decode_splits(shape: RelativeAttentionShape) -> usize {
     if shape.capacity <= SPLIT_MIN_COUNT
         || !(1..=MAX_HEADS).contains(&shape.query_heads)
@@ -299,10 +300,8 @@ pub(crate) fn decode_splits(shape: RelativeAttentionShape) -> usize {
         .find(|&h| group.is_multiple_of(h))
         .unwrap_or(1);
     let head_groups = (shape.query_heads / head_blocks).max(1);
-    let target_blocks = if shape.capacity >= 524_288 {
+    let target_blocks = if shape.capacity >= 262_144 {
         1024
-    } else if shape.capacity >= 262_144 {
-        512
     } else if shape.capacity >= 65_536 {
         256
     } else {
@@ -399,9 +398,8 @@ impl CudaContext {
         self.relative_attention_dispatch(stream, call, None, None)
     }
 
-    /// Split-K decode launch over long-context rings: short visible positions (`<= SPLIT_MIN_COUNT`)
-    /// stay bit-for-bit identical to [`Self::relative_attention`]; longer positions parallelize the
-    /// K/V scan across `splits` blocks per head group using `split_scratch`, then merge into `out`.
+    /// Split-K decode launch over local-window and long-context rings: parallelizes the K/V scan
+    /// across `splits` blocks per head group using `split_scratch`, then merges into `out`.
     pub(crate) fn relative_attention_split(
         &self,
         stream: &DeviceStream,
