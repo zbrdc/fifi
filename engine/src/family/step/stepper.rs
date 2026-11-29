@@ -11,7 +11,7 @@
 use crate::EngError;
 use crate::family::executor::SerialDecode;
 use crate::family::sampler::Sampler;
-use crate::family::session::{DecodeSession, Kept, TokenStepper, sample_logits};
+use crate::family::session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits};
 use crate::family::step::tail::{can_shortlist_sample, read_logits_row, sample_shortlist};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
 
@@ -24,12 +24,32 @@ pub(crate) fn serial_reuse<D: DeviceStep>(
     context: usize,
     chunk: usize,
 ) -> (SerialDecode<DeviceStepper<D>>, DecodeSession) {
+    serial_reuse_limits(
+        stepper,
+        eos,
+        vocab,
+        context,
+        chunk,
+        crate::family::executor::KEPT_LIMITS,
+    )
+}
+
+/// Like [`serial_reuse`], with the kept-state store bounded by `limits`.
+pub(crate) fn serial_reuse_limits<D: DeviceStep>(
+    stepper: DeviceStepper<D>,
+    eos: Vec<u32>,
+    vocab: usize,
+    context: usize,
+    chunk: usize,
+    limits: StoreLimits,
+) -> (SerialDecode<DeviceStepper<D>>, DecodeSession) {
     let budget =
         crate::family::mem::host_store_budget(crate::family::mem::process_resident_bytes());
-    let executor = SerialDecode::new(stepper, eos, vocab, context).with_reuse(
+    let executor = SerialDecode::new(stepper, eos, vocab, context).with_reuse_limits(
         chunk,
         budget,
         crate::family::step::keep::admit,
+        limits,
     );
     (executor, DecodeSession::default())
 }

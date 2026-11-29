@@ -28,7 +28,7 @@ use super::step::{
 use crate::EngError;
 use crate::family::decode_step::run_report::prefix_lookup;
 use crate::family::engine_announce::{bounded_context, spawn_planned_engine};
-use crate::family::executor::{EitherExecutor, ExecutorOps, GenerationState};
+use crate::family::executor::{EitherExecutor, ExecutorOps, GenerationState, SerialDecode};
 use crate::family::mem::DEVICE;
 use crate::family::pooled_sessions::{PartHost, PooledSessions};
 use crate::family::project::Projector;
@@ -45,7 +45,7 @@ use crate::family::session::{
 };
 use crate::family::step::spec_host::{Dflash2ServeOptions, open_dflash2_executor};
 use crate::family::step::state::StateSnapshot;
-use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo, serial_reuse};
+use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo, serial_reuse_limits};
 use crate::family::step::tail::device_table;
 use crate::kernels::cuda::CudaContext;
 use crate::kernels::cuda::resident::embed::EmbedTable;
@@ -184,11 +184,14 @@ pub(crate) fn start(
             roots: 0,
             entries: 0,
         },
+        Some(crate::family::executor::KEPT_LIMITS),
     )
 }
 
 /// Like [`start`], optionally hosting up to `max_seqs` concurrent sessions through
-/// [`PooledSessions`] with batched multi-sequence decode windows and a host [`PrefixStore`].
+/// [`PooledSessions`] with batched multi-sequence decode windows and a host [`PrefixStore`]
+/// bounded by `prefix_limits`. The single-session card executor keeps prompt states under
+/// `plain_reuse`, or keeps none when it is `None` (prefix reuse off).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_with_sessions(
     file: PathBuf,
@@ -201,6 +204,7 @@ pub(crate) fn start_with_sessions(
     max_seqs: Option<usize>,
     allow_single: bool,
     prefix_limits: StoreLimits,
+    plain_reuse: Option<StoreLimits>,
 ) -> Result<(Engine, u32), EngError> {
     let yarn_override = crate::family::yarn_policy::env_scale_override()?;
     if yarn_override.is_some() {
@@ -306,12 +310,22 @@ pub(crate) fn start_with_sessions(
         }
         let card = CardStep::new(step, &gguf, &model)?;
         announce(u32::try_from(rows).unwrap_or(u32::MAX));
+        let prefix_line = match plain_reuse {
+            Some(kept) => format!("prefix_store={}/{}", kept.roots, kept.entries),
+            None => "prefix reuse off".to_owned(),
+        };
         eprintln!(
-            "{} cuda: ready in {:.1} s; the card step serves {rows} positions",
+            "{} cuda: ready in {:.1} s; the card step ({prefix_line}) serves {rows} positions",
             model.family,
             began.elapsed().as_secs_f64()
         );
-        let (plain, session) = serial_reuse(card, eos, sampler_vocab, rows, PREFILL_ROWS);
+        let (plain, session) = match plain_reuse {
+            Some(kept) => serial_reuse_limits(card, eos, sampler_vocab, rows, PREFILL_ROWS, kept),
+            None => (
+                SerialDecode::new(card, eos, sampler_vocab, rows),
+                DecodeSession::default(),
+            ),
+        };
         Ok((EitherExecutor::Plain(plain), session))
     })
 }

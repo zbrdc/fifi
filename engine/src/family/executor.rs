@@ -381,6 +381,8 @@ struct Reuse {
     on_lattice: bool,
     /// Opt-in persistent disk tier for spilling and promoting verified step checkpoints.
     disk_tier: Option<StepDiskTier>,
+    /// The store's limits, reported to the worker by [`ExecutorOps::prefix_limits`].
+    limits: StoreLimits,
 }
 
 /// The host admission of one kept state: a `MemoryPlan` refusal skips the save.
@@ -388,7 +390,7 @@ pub(crate) type HostAdmit = fn(usize) -> Result<()>;
 
 /// The fewest entries with which the worker plans a cut below the tip. One conversation uses
 /// one: a later cut of a prompt replaces the earlier one.
-const KEPT_LIMITS: StoreLimits = StoreLimits {
+pub(crate) const KEPT_LIMITS: StoreLimits = StoreLimits {
     roots: 0,
     entries: 2,
 };
@@ -408,20 +410,28 @@ impl<S: TokenStepper> SerialDecode<S> {
     /// the worker that drives this executor, `budget` the host bytes the kept states may take
     /// together (`None` when the host's memory is unknown: each save then asks `admit` alone),
     /// and `admit` the host admission of one more state.
-    pub(crate) fn with_reuse(
+    pub(crate) fn with_reuse(self, piece: usize, budget: Option<u64>, admit: HostAdmit) -> Self {
+        self.with_reuse_limits(piece, budget, admit, KEPT_LIMITS)
+    }
+
+    /// Like [`Self::with_reuse`], with the kept-state store bounded by `limits` instead of
+    /// [`KEPT_LIMITS`] (an operator's `prefix_store_entries`, for example).
+    pub(crate) fn with_reuse_limits(
         mut self,
         piece: usize,
         budget: Option<u64>,
         admit: HostAdmit,
+        limits: StoreLimits,
     ) -> Self {
         if piece > 0 && self.step.kept_bytes().is_some() {
             self.reuse = Some(Reuse {
-                store: PrefixStore::with_limits(KEPT_LIMITS),
+                store: PrefixStore::with_limits(limits),
                 piece,
                 budget: budget.unwrap_or(u64::MAX),
                 admit,
                 on_lattice: true,
                 disk_tier: None,
+                limits,
             });
         }
         self
@@ -552,8 +562,8 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     }
 
     fn prefix_limits(&self) -> StoreLimits {
-        match self.reuse {
-            Some(_) => KEPT_LIMITS,
+        match &self.reuse {
+            Some(reuse) => reuse.limits,
             None => StoreLimits::default(),
         }
     }
@@ -860,7 +870,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{BatchPolicy, ExecutorOps, GenerationState, SerialDecode};
+    use super::{BatchPolicy, ExecutorOps, GenerationState, KEPT_LIMITS, SerialDecode};
     use crate::EngError;
     use crate::family::sampler::{Sampler, SamplingParams};
     use crate::family::session::{DecodeSession, Kept, SaveKind, StoreLimits, TokenStepper};
@@ -1416,6 +1426,47 @@ mod tests {
         served.request(&first);
         let (_, _, reused) = served.request(&first);
         assert_eq!(reused, 0);
+    }
+
+    /// `with_reuse` keeps [`KEPT_LIMITS`]; `with_reuse_limits` bounds the kept states by the
+    /// given limits and reports them to the worker. With one entry, a later save evicts the
+    /// earlier cut, so a fork below the later cut finds nothing to restore.
+    #[test]
+    fn reuse_limits_bound_the_kept_states_and_reach_the_worker() {
+        let log = Arc::new(std::sync::Mutex::new(Chunks::default()));
+        let prompt = ids(256, 7);
+        let mut fork = prompt[..96].to_vec();
+        fork.extend(ids(32, 8));
+        let one = StoreLimits {
+            roots: 0,
+            entries: 1,
+        };
+        for (limits, restored) in [(None, 64), (Some(one), 0)] {
+            let exec = SerialDecode::new(Chunky::new(1024, &log), vec![], 1, 1024);
+            let mut exec = match limits {
+                None => exec.with_reuse(64, None, |_| Ok(())),
+                Some(limits) => exec.with_reuse_limits(64, None, |_| Ok(()), limits),
+            };
+            assert_eq!(exec.prefix_limits(), limits.unwrap_or(KEPT_LIMITS));
+            let mut st = DecodeSession::default();
+            exec.reset(&mut st).unwrap();
+            exec.prefill(&mut st, &prompt[..64]).unwrap();
+            assert!(
+                exec.save_prefix(&st, &prompt[..64], SaveKind::Block)
+                    .unwrap()
+            );
+            exec.prefill(&mut st, &prompt[64..128]).unwrap();
+            assert!(
+                exec.save_prefix(&st, &prompt[..128], SaveKind::Tip)
+                    .unwrap()
+            );
+            exec.reset(&mut st).unwrap();
+            assert_eq!(
+                exec.restore_prefix_under(&mut st, &fork, 96).unwrap(),
+                restored,
+                "{limits:?}"
+            );
+        }
     }
 
     /// Restoring a shallower entry in the same generation drops every deeper entry so a later

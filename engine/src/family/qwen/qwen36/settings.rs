@@ -117,6 +117,20 @@ pub(crate) fn prefix_store_limits_of(
     }
 }
 
+/// The kept-state store of the single-session shared CUDA executor: `None` when `prefix_reuse` is
+/// off (it keeps no prompt states), otherwise the executor's own minimum
+/// ([`crate::family::executor::KEPT_LIMITS`]) with the operator's `entries_override` honored.
+pub(crate) fn plain_prefix_limits_of(
+    prefix_reuse: bool,
+    entries_override: Option<usize>,
+) -> Option<StoreLimits> {
+    let kept = crate::family::executor::KEPT_LIMITS;
+    prefix_reuse.then(|| StoreLimits {
+        roots: kept.roots,
+        entries: entries_override.unwrap_or(kept.entries),
+    })
+}
+
 /// The concurrent sessions a start derives for itself on the MLX arm when `max_seqs` is not set:
 /// four decode in one window. Measured on the 36 GiB Mac with the 35B-A3B 4-bit model, four
 /// clients decode at about twice the rate of one in aggregate and a lone client keeps its rate.
