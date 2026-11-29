@@ -237,6 +237,29 @@ impl PeerSlotIndex {
     /// Pops the least-recently-used resident entry and returns its slot to the free list in O(1).
     pub(crate) fn pop_lru(&mut self) -> Option<EvictedSlot> {
         let slot_idx = self.tail?;
+        Some(self.evict_slot(slot_idx))
+    }
+
+    /// Removes `chunk_id` if resident and returns its slot to the free list in O(1).
+    pub(crate) fn remove(&mut self, chunk_id: &ChunkId) -> bool {
+        let Some(&slot_idx) = self.by_chunk.get(chunk_id) else {
+            return false;
+        };
+        let _ = self.evict_slot(slot_idx);
+        true
+    }
+
+    /// Clears all resident entries, LRU links, and resets the free-slot stack.
+    pub(crate) fn clear(&mut self) {
+        self.head = None;
+        self.tail = None;
+        self.by_chunk.clear();
+        self.nodes.fill(SlotNode::default());
+        self.free_slots.clear();
+        self.free_slots.extend((0..self.nodes.len()).rev());
+    }
+
+    fn evict_slot(&mut self, slot_idx: usize) -> EvictedSlot {
         self.unlink(slot_idx);
         let node = &mut self.nodes[slot_idx];
         node.occupied = false;
@@ -245,13 +268,13 @@ impl PeerSlotIndex {
         let payload_bytes = node.payload_bytes;
         self.by_chunk.remove(&chunk_id);
         self.free_slots.push(slot_idx);
-        Some(EvictedSlot {
+        EvictedSlot {
             chunk_id,
             slot_idx,
             byte_offset: slot_idx * self.slot_stride_bytes,
             valid_tokens,
             payload_bytes,
-        })
+        }
     }
 
     /// Reserves a free slot index in O(1) without committing metadata yet.
@@ -496,6 +519,23 @@ impl PeerKvTier {
         self.index.peek(chunk_id).is_some()
     }
 
+    /// Marks `chunk_id` as most-recently-used in the peer slab if resident.
+    pub(crate) fn touch(&mut self, chunk_id: &ChunkId) -> bool {
+        self.index.touch(chunk_id).is_some()
+    }
+
+    /// Removes `chunk_id` from the peer slab index if present, freeing its slot.
+    pub(crate) fn remove(&mut self, chunk_id: &ChunkId) -> bool {
+        self.index.remove(chunk_id)
+    }
+
+    /// Synchronizes `peer_stream`, clears all resident slots, and resets telemetry.
+    pub(crate) fn clear(&mut self) {
+        let _ = self.peer_stream.synchronize();
+        self.index.clear();
+        self.telemetry = PeerTierTelemetry::default();
+    }
+
     pub(crate) fn telemetry(&self) -> PeerTierTelemetry {
         self.telemetry
     }
@@ -539,8 +579,37 @@ impl PeerKvTier {
         chunk_id: ChunkId,
         capture_spill: bool,
     ) -> Result<ParkOutcome, EngError> {
-        self.validate_primary_io(primary_ctx, peer_ctx, compute_stream, planes)?;
-        let slices = self.layout.slice_ranges(block_idx, valid_tokens)?;
+        let based: Vec<(&DeviceBuffer, usize)> = planes.iter().map(|&b| (b, 0)).collect();
+        self.evict_from_primary_at(
+            primary_ctx,
+            peer_ctx,
+            compute_stream,
+            &based,
+            self.layout.capacity(),
+            block_idx,
+            valid_tokens,
+            chunk_id,
+            capture_spill,
+        )
+    }
+
+    /// Offset- and compacted-capacity variant of [`Self::evict_from_primary`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evict_from_primary_at(
+        &mut self,
+        primary_ctx: &CudaContext,
+        peer_ctx: &CudaContext,
+        compute_stream: &DeviceStream,
+        planes: &[(&DeviceBuffer, usize)],
+        device_capacity: usize,
+        phys_block_idx: usize,
+        valid_tokens: usize,
+        chunk_id: ChunkId,
+        capture_spill: bool,
+    ) -> Result<ParkOutcome, EngError> {
+        let dev_layout = self.layout.with_capacity(device_capacity)?;
+        self.validate_primary_io_at(primary_ctx, peer_ctx, compute_stream, &dev_layout, planes)?;
+        let slices = dev_layout.slice_ranges(phys_block_idx, valid_tokens)?;
         let total_bytes = self.layout.block_payload_bytes(valid_tokens)?;
 
         if let Some(existing) = self.index.peek(&chunk_id) {
@@ -559,7 +628,11 @@ impl PeerKvTier {
         }
 
         for slice in &slices {
-            let _ = planes[slice.plane_idx].range(slice.byte_offset, slice.byte_len)?;
+            let (buf, base) = planes[slice.plane_idx];
+            let off = base
+                .checked_add(slice.byte_offset)
+                .ok_or_else(|| bad_request("plane base + slice byte_offset overflows usize"))?;
+            let _ = buf.range(off, slice.byte_len)?;
         }
 
         // Order peer_stream behind primary compute BEFORE mutating LRU state or spilling any
@@ -574,19 +647,7 @@ impl PeerKvTier {
             let victim = self.index.pop_lru().expect("full index has LRU tail");
             did_spill = true;
             if capture_spill {
-                let res = (|| -> Result<SpilledPeerBlock, EngError> {
-                    let src = self.slab.range(victim.byte_offset, victim.payload_bytes)?;
-                    peer_ctx.copy_to_pinned(&self.peer_stream, src, &mut self.spill_pinned, 0)?;
-                    self.peer_stream.record(&self.peer_done_event)?;
-                    self.spill_pinned.wait(&self.peer_done_event)?;
-                    let mut payload = vec![0u8; victim.payload_bytes];
-                    self.spill_pinned.read(0, &mut payload)?;
-                    Ok(SpilledPeerBlock {
-                        chunk_id: victim.chunk_id,
-                        valid_tokens: victim.valid_tokens,
-                        payload,
-                    })
-                })();
+                let res = self.capture_victim_spill(peer_ctx, victim);
                 match res {
                     Ok(spilled_block) => {
                         spilled_victim_bytes = victim.payload_bytes;
@@ -617,7 +678,7 @@ impl PeerKvTier {
         let slot_offset = slot_idx * self.index.slot_stride_bytes();
 
         if let Err(err) =
-            self.enqueue_h2p_slices(primary_ctx, peer_ctx, planes, &slices, slot_offset)
+            self.enqueue_h2p_slices_at(primary_ctx, peer_ctx, planes, &slices, slot_offset)
         {
             self.index.release_reserved_slot(slot_idx);
             return Err(err);
@@ -644,6 +705,24 @@ impl PeerKvTier {
         })
     }
 
+    fn capture_victim_spill(
+        &mut self,
+        peer_ctx: &CudaContext,
+        victim: EvictedSlot,
+    ) -> Result<SpilledPeerBlock, EngError> {
+        let src = self.slab.range(victim.byte_offset, victim.payload_bytes)?;
+        peer_ctx.copy_to_pinned(&self.peer_stream, src, &mut self.spill_pinned, 0)?;
+        self.peer_stream.record(&self.peer_done_event)?;
+        self.spill_pinned.wait(&self.peer_done_event)?;
+        let mut payload = vec![0u8; victim.payload_bytes];
+        self.spill_pinned.read(0, &mut payload)?;
+        Ok(SpilledPeerBlock {
+            chunk_id: victim.chunk_id,
+            valid_tokens: victim.valid_tokens,
+            payload,
+        })
+    }
+
     /// Asynchronously recalls `chunk_id` from the peer GPU slab directly into `dst_block_idx`
     /// of the primary GPU `planes`, ordering `peer_stream` behind `primary_ready_event` and
     /// `compute_stream` behind `peer_done_event`.
@@ -656,13 +735,52 @@ impl PeerKvTier {
         dst_block_idx: usize,
         chunk_id: ChunkId,
     ) -> Result<usize, EngError> {
-        self.validate_primary_io(primary_ctx, peer_ctx, compute_stream, planes)?;
+        let based: Vec<(&DeviceBuffer, usize)> = planes.iter().map(|&b| (b, 0)).collect();
+        self.recall_to_primary_at(
+            primary_ctx,
+            peer_ctx,
+            compute_stream,
+            &based,
+            self.layout.capacity(),
+            dst_block_idx,
+            chunk_id,
+        )
+    }
+
+    /// Offset- and compacted-capacity variant of [`Self::recall_to_primary`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn recall_to_primary_at(
+        &mut self,
+        primary_ctx: &CudaContext,
+        peer_ctx: &CudaContext,
+        compute_stream: &DeviceStream,
+        planes: &[(&DeviceBuffer, usize)],
+        device_capacity: usize,
+        dst_phys_block_idx: usize,
+        chunk_id: ChunkId,
+    ) -> Result<usize, EngError> {
+        let dev_layout = self.layout.with_capacity(device_capacity)?;
+        self.validate_primary_io_at(primary_ctx, peer_ctx, compute_stream, &dev_layout, planes)?;
         let slot = self.index.peek(&chunk_id).ok_or_else(|| {
             EngError::Checkpoint(
                 "peer_tier: requested chunk_id is not resident in PeerKvTier".into(),
             )
         })?;
-        let slices = self.layout.slice_ranges(dst_block_idx, slot.valid_tokens)?;
+        let slices = dev_layout.slice_ranges(dst_phys_block_idx, slot.valid_tokens)?;
+
+        let mut check_src_off = 0usize;
+        for slice in &slices {
+            let src_off = slot.byte_offset.checked_add(check_src_off).ok_or_else(|| {
+                bad_request("peer slot byte_offset + slice offset overflows usize")
+            })?;
+            let _ = self.slab.range(src_off, slice.byte_len)?;
+            let (buf, base) = planes[slice.plane_idx];
+            let dst_off = base
+                .checked_add(slice.byte_offset)
+                .ok_or_else(|| bad_request("plane base + slice byte_offset overflows usize"))?;
+            let _ = buf.range(dst_off, slice.byte_len)?;
+            check_src_off += slice.byte_len;
+        }
 
         compute_stream.record(&self.primary_ready_event)?;
         self.peer_stream
@@ -673,7 +791,8 @@ impl PeerKvTier {
             let src = self
                 .slab
                 .range(slot.byte_offset + src_off, slice.byte_len)?;
-            let dst = planes[slice.plane_idx].range(slice.byte_offset, slice.byte_len)?;
+            let (buf, base) = planes[slice.plane_idx];
+            let dst = buf.range(base + slice.byte_offset, slice.byte_len)?;
             primary_ctx.copy_from_peer(peer_ctx, &self.peer_stream, src, dst)?;
             src_off += slice.byte_len;
         }
@@ -686,17 +805,21 @@ impl PeerKvTier {
         Ok(slot.valid_tokens)
     }
 
-    fn enqueue_h2p_slices(
+    fn enqueue_h2p_slices_at(
         &self,
         primary_ctx: &CudaContext,
         peer_ctx: &CudaContext,
-        planes: &[&DeviceBuffer],
+        planes: &[(&DeviceBuffer, usize)],
         slices: &[BlockSlice],
         slot_offset: usize,
     ) -> Result<(), EngError> {
         let mut dst_off = 0usize;
         for slice in slices {
-            let src = planes[slice.plane_idx].range(slice.byte_offset, slice.byte_len)?;
+            let (buf, base) = planes[slice.plane_idx];
+            let src_off = base
+                .checked_add(slice.byte_offset)
+                .ok_or_else(|| bad_request("plane base + slice byte_offset overflows usize"))?;
+            let src = buf.range(src_off, slice.byte_len)?;
             let dst = self.slab.range(slot_offset + dst_off, slice.byte_len)?;
             primary_ctx.copy_to_peer(peer_ctx, &self.peer_stream, src, dst)?;
             dst_off += slice.byte_len;
@@ -705,12 +828,13 @@ impl PeerKvTier {
         Ok(())
     }
 
-    fn validate_primary_io(
+    fn validate_primary_io_at(
         &self,
         primary_ctx: &CudaContext,
         peer_ctx: &CudaContext,
         compute_stream: &DeviceStream,
-        planes: &[&DeviceBuffer],
+        dev_layout: &BlockPlaneLayout,
+        planes: &[(&DeviceBuffer, usize)],
     ) -> Result<(), EngError> {
         if primary_ctx.device() != self.primary_device || peer_ctx.device() != self.peer_device {
             return Err(bad_request(
@@ -718,20 +842,23 @@ impl PeerKvTier {
             ));
         }
         primary_ctx.check_launch_stream(compute_stream)?;
-        if planes.len() != self.layout.num_planes() {
+        if planes.len() != dev_layout.num_planes() {
             return Err(bad_request(format!(
                 "expected {} device planes, got {}",
-                self.layout.num_planes(),
+                dev_layout.num_planes(),
                 planes.len()
             )));
         }
-        for (idx, (buf, spec)) in planes.iter().zip(self.layout.planes()).enumerate() {
+        for (idx, (&(buf, base), spec)) in planes.iter().zip(dev_layout.planes()).enumerate() {
             primary_ctx.owned(buf)?;
-            if buf.bytes() < spec.total_bytes {
+            let need = base
+                .checked_add(spec.total_bytes)
+                .ok_or_else(|| bad_request("plane base + total_bytes overflows usize"))?;
+            if buf.bytes() < need {
                 return Err(bad_request(format!(
-                    "device plane {idx} has {} B, below required {} B",
+                    "device plane {idx} has {} B, below required {} B (base {base})",
                     buf.bytes(),
-                    spec.total_bytes
+                    need
                 )));
             }
         }
@@ -849,6 +976,40 @@ mod tests {
         assert_eq!(index.pop_lru().unwrap().chunk_id, chunk_id(4));
         assert_eq!(index.len(), 0);
         assert!(index.pop_lru().is_none());
+    }
+
+    #[test]
+    fn slot_index_clear_and_remove_reset_lru_and_free_slots() {
+        let mut index = PeerSlotIndex::new(3, 4096).unwrap();
+        for i in 1..=3u8 {
+            let s = index.reserve_free_slot().unwrap();
+            index.commit_slot(s, chunk_id(i), 128, 4096).unwrap();
+        }
+        assert!(index.is_full());
+        assert!(index.remove(&chunk_id(2)));
+        assert!(!index.remove(&chunk_id(2)));
+        assert_eq!(index.len(), 2);
+        assert!(!index.is_full());
+        assert!(index.peek(&chunk_id(2)).is_none());
+
+        let s_new = index.reserve_free_slot().unwrap();
+        index.commit_slot(s_new, chunk_id(4), 128, 4096).unwrap();
+        assert!(index.is_full());
+
+        index.clear();
+        assert_eq!(index.len(), 0);
+        assert!(!index.is_full());
+        assert!(index.peek(&chunk_id(1)).is_none());
+        assert!(index.peek(&chunk_id(3)).is_none());
+        assert!(index.peek(&chunk_id(4)).is_none());
+        assert!(index.pop_lru().is_none());
+
+        for i in 10..13u8 {
+            let s = index.reserve_free_slot().unwrap();
+            index.commit_slot(s, chunk_id(i), 128, 4096).unwrap();
+        }
+        assert!(index.is_full());
+        assert_eq!(index.pop_lru().unwrap().chunk_id, chunk_id(10));
     }
 
     #[test]
@@ -1211,5 +1372,93 @@ mod cuda_tests {
         assert_eq!(stats.bytes_p2h, 2 * full_bytes + partial_bytes);
         assert_eq!(stats.bytes_spilled_from_peer, full_bytes);
         eprintln!("PEER_TIER_SPILLOVER_PASS mode={mode} spilled_bytes={full_bytes}");
+    }
+
+    #[test]
+    fn peer_tier_offset_compacted_planes_and_clear_bit_exact() {
+        if !device_present("peer_tier::peer_tier_offset_compacted_planes_and_clear_bit_exact") {
+            return;
+        }
+        // Full layout has capacity 512, while compacted primary device buffers hold capacity 256
+        // with K codes+scales packed in one buffer and V codes+scales packed in one buffer.
+        let full_layout = int8_g32_layout(512, 128);
+        let compact_cap = 256usize;
+        let compact_layout = full_layout.with_capacity(compact_cap).unwrap();
+        let (primary, peer_ctx, mut tier, mode) =
+            open_primary_and_peer_tier(full_layout.clone(), 2);
+        let compute_stream = primary.stream().expect("compute stream");
+
+        let code_bytes = compact_layout.planes()[0].total_bytes;
+        let scale_bytes = compact_layout.planes()[1].total_bytes;
+        let k_buf = primary.allocate(code_bytes + scale_bytes).unwrap();
+        let v_buf = primary.allocate(code_bytes + scale_bytes).unwrap();
+        let offset_planes = [
+            (&k_buf, 0usize),
+            (&k_buf, code_bytes),
+            (&v_buf, 0usize),
+            (&v_buf, code_bytes),
+        ];
+
+        let slices = compact_layout.slice_ranges(0, 128).unwrap();
+        let mut expected = Vec::with_capacity(slices.len());
+        for (idx, slice) in slices.iter().enumerate() {
+            let bytes = pattern_bytes(slice.byte_len, 0x71_u8.wrapping_add((idx as u8) * 13));
+            let (buf, base) = offset_planes[slice.plane_idx];
+            buf.write_at(&compute_stream, base + slice.byte_offset, &bytes)
+                .unwrap();
+            expected.push(bytes);
+        }
+
+        let cid = chunk_id_for(44);
+        let park = tier
+            .evict_from_primary_at(
+                &primary,
+                &peer_ctx,
+                &compute_stream,
+                &offset_planes,
+                compact_cap,
+                0,
+                128,
+                cid,
+                true,
+            )
+            .unwrap();
+        assert!(!park.already_cached);
+        tier.sync_compute_to_peer_done(&compute_stream).unwrap();
+        for slice in &slices {
+            let (buf, base) = offset_planes[slice.plane_idx];
+            buf.zero_at(&compute_stream, base + slice.byte_offset, slice.byte_len)
+                .unwrap();
+        }
+
+        // Recall into compacted physical block 1.
+        let recalled = tier
+            .recall_to_primary_at(
+                &primary,
+                &peer_ctx,
+                &compute_stream,
+                &offset_planes,
+                compact_cap,
+                1,
+                cid,
+            )
+            .unwrap();
+        assert_eq!(recalled, 128);
+        let dst_slices = compact_layout.slice_ranges(1, 128).unwrap();
+        for (idx, slice) in dst_slices.iter().enumerate() {
+            let (buf, base) = offset_planes[slice.plane_idx];
+            let mut got = vec![0u8; slice.byte_len];
+            buf.read_at(&compute_stream, base + slice.byte_offset, &mut got)
+                .unwrap();
+            assert_eq!(
+                got, expected[idx],
+                "{mode}: compacted offset recall mismatch"
+            );
+        }
+
+        tier.clear();
+        assert_eq!(tier.len(), 0);
+        assert!(!tier.contains(&cid));
+        assert_eq!(tier.telemetry(), PeerTierTelemetry::default());
     }
 }
