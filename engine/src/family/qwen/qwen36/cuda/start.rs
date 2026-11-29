@@ -843,6 +843,71 @@ fn runtime_modes(settings: &Q36Settings) -> Result<RuntimeModes, EngError> {
     Ok(modes)
 }
 
+/// Opt-in environment switch routing Qwen3.6 CUDA serving to the shared `LoopStep` executor.
+pub(crate) const SHARED_STEP_VAR: &str = "FIFI_Q36_SHARED_STEP";
+
+/// Parses [`SHARED_STEP_VAR`]: unset or `"0"` stays off (specialist `QwenResidentStep`), `"1"`
+/// routes to the shared `LoopStep` executor, and any other value is refused.
+pub(crate) fn shared_step_wanted(value: Option<&str>) -> Result<bool, EngError> {
+    match value {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(EngError::BadRequest(format!(
+            "engine config: {SHARED_STEP_VAR} must be 0 or 1, got {other:?}"
+        ))),
+    }
+}
+
+/// Starts the shared `LoopStep` card executor (`family/qwen/cuda/serve.rs`) for a Qwen3.6 GGUF
+/// checkpoint behind [`SHARED_STEP_VAR`]=1 (default off).
+pub(crate) fn start_shared_step(
+    settings: &Q36Settings,
+    ready_note: ReadyNote,
+) -> Result<(Engine, TokenizerBundle, Q36Settings), EngError> {
+    let allow_unpinned = allow_unpinned_wanted(std::env::var(ALLOW_UNPINNED_VAR).ok().as_deref())?;
+    let (gguf, _, note) = select_gguf_noted(&settings.artifact, allow_unpinned)?;
+    if let Some(line) = note {
+        eprintln!("q36 cuda: {line}");
+    }
+    let bundle = TokenizerBundle::load(&settings.tokenizer_dir, &tokenizer_pin()?)?;
+    let eos = bundle.eos_token_ids().to_vec();
+    let sampler_vocab = usize::try_from(bundle.vocab_size())
+        .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".into()))?;
+    let limits = crate::weights::GgufLimits {
+        max_header_bytes: 32 << 20,
+        max_tensor_bytes: 8 << 30,
+    };
+    let header = crate::weights::shared_header(&gguf, limits.max_header_bytes)?;
+    let trained = header
+        .meta_u32("qwen35moe.context_length")
+        .filter(|&n| n > 1)
+        .ok_or_else(|| {
+            EngError::Checkpoint("qwen35moe: invalid or missing context_length".into())
+        })?;
+    let requested = (!settings.context_auto).then_some(settings.context_limit);
+    let (engine, admitted) = crate::family::qwen::cuda::serve::start(
+        gguf,
+        limits,
+        ready_note,
+        eos,
+        sampler_vocab,
+        trained,
+        requested,
+    )?;
+    let mut served = settings.clone();
+    served.context_limit = admitted;
+    if crate::family::step::attend::step_q8_kv_enabled(
+        settings.spec.heads_q as usize,
+        settings.spec.heads_kv as usize,
+        settings.spec.head_dim as usize,
+    ) {
+        served.kv = KvDtype::Q8;
+    } else {
+        served.kv = KvDtype::Bf16;
+    }
+    Ok((engine, bundle, served))
+}
+
 /// Loads and pins the tokenizer, builds the rules from the SAME loaded bundle BEFORE any device
 /// work (a missing tokenizer file fails in seconds, not after a 20 GB upload), takes the
 /// one-engine guard, and starts the engine thread. The state is `Loading` until `make` returns;
@@ -2840,5 +2905,14 @@ mod check_choice_tests {
         assert!(context < 119_808, "the old fit left no arena");
         let admits = prefill_admits_of(NSM, &settings, &plan, (free, WEIGHTS)).expect("the gate");
         assert!(admits(KvDtype::F32, context).expect("check the fit"));
+    }
+
+    #[test]
+    fn shared_step_wanted_defaults_off_and_rejects_bad_spelling() {
+        assert!(!shared_step_wanted(None).expect("unset"));
+        assert!(!shared_step_wanted(Some("0")).expect("zero"));
+        assert!(shared_step_wanted(Some("1")).expect("one"));
+        let err = shared_step_wanted(Some("yes")).expect_err("invalid spelling");
+        assert!(format!("{err:?}").contains(SHARED_STEP_VAR), "{err:?}");
     }
 }

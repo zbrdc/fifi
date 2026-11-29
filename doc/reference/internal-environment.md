@@ -15,6 +15,7 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_CUDA_POISON_ALLOC` | off (switch) | Debug fill: fills every device allocation from the allocator or cache with `0xFF` in 64 MiB chunks to catch uninitialized reads. |
 | `FIFI_KV_DORMANT_RECALL` | off | `1` arms shared dormant KV block residency tracking and recall staging. Read once per process. |
 | `FIFI_STEP_KV_FORMAT` | `f16` (off) | Opt-in `q8` or `int8` stores shared-step attention KV caches in `Int8G32` (group 8, head_dim 256 only; other shapes stay on `F16`). Read once per process. |
+| `FIFI_Q36_SHARED_STEP` | off | `1` routes Qwen3.6 CUDA serving in `enginesrv` to the shared `LoopStep` executor (`family/qwen/cuda/serve.rs`) instead of the specialist `QwenResidentStep`. Default off (`0` or unset). |
 
 ## Server and CPU diagnostics
 
