@@ -125,6 +125,16 @@ pub(crate) enum AsyncDiskPromoteStart {
     Started(u64),
 }
 
+/// Shared KV cell capacity bounds published by session-pooling executors for pre-stream
+/// admission and SLO slot-wait estimation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionCapacityBounds {
+    /// Total KV cells shared across concurrent sessions (`CellPool::total`).
+    pub(crate) total_cells: usize,
+    /// Maximum KV cells a single session can obtain when no other live sessions hold VRAM.
+    pub(crate) max_session_cells: usize,
+}
+
 /// The calls the engine worker makes on an executor, in the worker's call order. `check_prompt`
 /// comes first: the worker asks it at the start of every job, before it resets a session or
 /// feeds a token, so a prompt that cannot fit is refused before any engine work.
@@ -463,6 +473,10 @@ pub(crate) trait ExecutorOps {
     /// begins from a reset session. `None` means the executor budgets nothing and reports no
     /// ceiling.
     fn pool_prompt_ceiling(&self, _st: &Self::Session) -> Option<u64> {
+        None
+    }
+    /// Current total and single-session satisfiable KV cell bounds for pre-stream admission.
+    fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {
         None
     }
 }
@@ -1528,6 +1542,13 @@ where
         match self {
             Self::Plain(a) => a.session_park_telemetry_arc(),
             Self::Spec(b) => b.session_park_telemetry_arc(),
+        }
+    }
+
+    fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {
+        match self {
+            Self::Plain(a) => a.session_capacity_bounds(),
+            Self::Spec(b) => b.session_capacity_bounds(),
         }
     }
 }

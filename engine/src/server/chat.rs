@@ -465,6 +465,13 @@ fn refusal(error: SubmitError) -> ServerError {
             message: reject.message(),
             retry_after_secs: reject.retry_after_secs(),
         },
+        SubmitError::InsufficientCapacity {
+            message,
+            retry_after_secs,
+        } => ServerError::OverloadedRetry {
+            message,
+            retry_after_secs,
+        },
         SubmitError::Unavailable => {
             ServerError::Overloaded("the engine is not available".to_string())
         }

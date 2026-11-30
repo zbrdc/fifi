@@ -306,7 +306,8 @@ impl ExecutorOps for WindowFake {
         }
         let id = self.async_disk_next_id;
         self.async_disk_next_id += 1;
-        self.async_disk_jobs.push((id, self.async_disk_polls_per_job));
+        self.async_disk_jobs
+            .push((id, self.async_disk_polls_per_job));
         self.note("async_disk_start");
         crate::family::executor::AsyncDiskPromoteStart::Started(id)
     }
@@ -4215,5 +4216,460 @@ fn bounded_concurrent_async_disk_promotes_overlap_and_cancel_individually() {
         "both concurrent disk readers must start before the first H2D begins: {calls:?}"
     );
 
+    assert_eq!(engine.shutdown().state, EngineState::Stopped);
+}
+
+struct PressurePart {
+    cells: usize,
+    fed: usize,
+    acc: u32,
+    used: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Drop for PressurePart {
+    fn drop(&mut self) {
+        self.used
+            .fetch_sub(self.cells as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+type HoldDecodeGate = Arc<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
+
+struct PressureHost {
+    ceiling: usize,
+    running: PressurePart,
+    used: Arc<std::sync::atomic::AtomicU64>,
+    budget: Arc<std::sync::atomic::AtomicU64>,
+    hold_decode: HoldDecodeGate,
+    save_delay: Duration,
+}
+
+impl PressureHost {
+    fn new(
+        ceiling: usize,
+        budget: Arc<std::sync::atomic::AtomicU64>,
+        hold_decode: HoldDecodeGate,
+        save_delay: Duration,
+    ) -> Self {
+        let used = Arc::new(std::sync::atomic::AtomicU64::new(ceiling as u64));
+        Self {
+            ceiling,
+            running: PressurePart {
+                cells: ceiling,
+                fed: 0,
+                acc: 0,
+                used: Arc::clone(&used),
+            },
+            used,
+            budget,
+            hold_decode,
+            save_delay,
+        }
+    }
+
+    fn alloc(&self, cells: usize) -> Result<PressurePart, EngError> {
+        let need = cells as u64;
+        let cur = self.used.load(Ordering::SeqCst);
+        let cap = self.budget.load(Ordering::SeqCst);
+        if cur.saturating_add(need) > cap {
+            return Err(EngError::MemoryPlan(format!(
+                "device vram short: used {cur} + need {need} > budget {cap}"
+            )));
+        }
+        self.used.fetch_add(need, Ordering::SeqCst);
+        Ok(PressurePart {
+            cells,
+            fed: 0,
+            acc: 0,
+            used: Arc::clone(&self.used),
+        })
+    }
+}
+
+impl crate::family::session::TokenStepper for PressureHost {
+    const OPERATION: &'static str = "pressure_host";
+
+    fn feed(&mut self, token: u32) -> Result<(), EngError> {
+        self.running.fed += 1;
+        self.running.acc = self.running.acc.wrapping_mul(31).wrapping_add(token + 1);
+        Ok(())
+    }
+
+    fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+        let hook = lock(&self.hold_decode).take();
+        if let Some((entered, release)) = hook {
+            let _ = entered.send(());
+            let _ = release.recv_timeout(WAIT);
+        }
+        self.feed(token)?;
+        let pick = (self.running.acc as usize) % 3;
+        let mut row = vec![0.0; 16];
+        row[pick] = 5.0;
+        Ok(row)
+    }
+
+    fn fed(&self) -> usize {
+        self.running.fed
+    }
+
+    fn reset(&mut self) -> Result<(), EngError> {
+        self.running.fed = 0;
+        self.running.acc = 0;
+        Ok(())
+    }
+}
+
+impl ExecutorOps for PressureHost {
+    type Session = crate::family::session::DecodeSession;
+
+    fn prefix_limits(&self) -> crate::family::session::StoreLimits {
+        crate::family::session::StoreLimits {
+            roots: 0,
+            entries: 1,
+        }
+    }
+
+    fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
+        st.history()
+    }
+
+    fn reset(&mut self, st: &mut Self::Session) -> Result<(), EngError> {
+        st.reset(self)
+    }
+
+    fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<(), EngError> {
+        let cells = self.running.cells;
+        st.prefill(self, toks, cells)
+    }
+
+    fn decode(
+        &mut self,
+        st: &mut Self::Session,
+        generation: &mut crate::family::executor::GenerationState,
+    ) -> Result<DecodeBatch, EngError> {
+        let limits = crate::family::session::Limits {
+            eos: &[15],
+            sampler_vocab: 16,
+            context_limit: self.running.cells,
+        };
+        st.decode(self, generation, &limits)
+    }
+
+    fn boundary(&mut self, _st: &mut Self::Session) {}
+
+    fn save_prefix(
+        &mut self,
+        _st: &Self::Session,
+        _key: &[u32],
+        _kind: crate::family::session::SaveKind,
+    ) -> Result<bool, EngError> {
+        if !self.save_delay.is_zero() {
+            std::thread::sleep(self.save_delay);
+        }
+        Ok(true)
+    }
+}
+
+impl crate::family::pooled_sessions::PartHost for PressureHost {
+    type Part = PressurePart;
+    const LABEL: &'static str = "pressure_host";
+
+    fn check_sessions(&self) -> Result<(), EngError> {
+        Ok(())
+    }
+
+    fn context_cells(&self) -> usize {
+        self.running.cells
+    }
+
+    fn ceiling_cells(&self) -> usize {
+        self.ceiling
+    }
+
+    fn new_part(&mut self, cells: usize) -> Result<PressurePart, EngError> {
+        self.alloc(cells)
+    }
+
+    fn swap_part(&mut self, part: &mut PressurePart) {
+        std::mem::swap(&mut self.running, part);
+    }
+
+    fn grow_part(&mut self, part: &mut PressurePart, cells: usize) -> Result<(), EngError> {
+        let mut bigger = self.alloc(cells)?;
+        bigger.fed = part.fed;
+        bigger.acc = part.acc;
+        *part = bigger;
+        Ok(())
+    }
+
+    fn part_cells(part: &PressurePart) -> usize {
+        part.cells
+    }
+
+    fn part_fed(part: &PressurePart) -> usize {
+        part.fed
+    }
+
+    fn part_bytes_at(&self, cells: usize) -> u64 {
+        cells as u64
+    }
+
+    fn free_device_bytes(&self) -> Option<u64> {
+        let cap = self.budget.load(Ordering::SeqCst);
+        let cur = self.used.load(Ordering::SeqCst);
+        Some(cap.saturating_sub(cur))
+    }
+
+    fn eos_ids(&self) -> Arc<[u32]> {
+        Arc::from([15u32])
+    }
+
+    fn sampler_vocab(&self) -> usize {
+        16
+    }
+
+    fn embedding_rows(&self) -> usize {
+        16
+    }
+
+    fn session_parking_armed(&self) -> bool {
+        false
+    }
+
+    fn semantic_anchors_armed(&self) -> bool {
+        false
+    }
+}
+
+fn collected_tokens(events: &[JobEvent]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for ev in events {
+        if let JobEvent::Batch(b) = ev {
+            out.extend_from_slice(&b.tokens);
+        }
+    }
+    out
+}
+
+#[test]
+fn off_mode_memory_pressure_wave_reclaims_idle_queues_contended_rejects_unsatisfiable_and_cancels_cleanly()
+ {
+    let wave_prompt: Vec<u32> = (0..4_500).map(|i| ((i % 7) + 1) as u32).collect();
+    // Reference solo run for exact output parity verification.
+    let ref_tokens = {
+        let budget = Arc::new(std::sync::atomic::AtomicU64::new(32_768));
+        let hold = Arc::new(Mutex::new(None));
+        let ref_eng = spawn_engine(1_024, move |_| {
+            let host = PressureHost::new(12_288, budget, hold, Duration::ZERO);
+            crate::family::pooled_sessions::PooledSessions::new(
+                host,
+                crate::family::session::DecodeSession::default(),
+                4,
+                false,
+            )
+        })
+        .expect("spawn ref");
+        wait(|| ref_eng.handle().state() == EngineState::Ready);
+        let (j, h) = job(&wave_prompt, 4);
+        ref_eng.handle().try_submit(j).expect("submit ref");
+        let evs = collect(h);
+        ref_eng.shutdown();
+        collected_tokens(&evs)
+    };
+    assert_eq!(ref_tokens.len(), 4);
+
+    // Constrained card: ceiling = 12,288 cells, budget after init = 9,216 B ->
+    // 1,024 B idle holder + 8,192 max single-session cells (`max_session_cells = 8,192`).
+    let budget = Arc::new(std::sync::atomic::AtomicU64::new(32_768));
+    let hold = Arc::new(Mutex::new(None));
+    let hold_ctl = Arc::clone(&hold);
+    let engine = spawn_engine(1_024, move |_| {
+        let host = PressureHost::new(
+            12_288,
+            Arc::clone(&budget),
+            hold_ctl,
+            Duration::from_millis(80),
+        );
+        let res = crate::family::pooled_sessions::PooledSessions::new(
+            host,
+            crate::family::session::DecodeSession::default(),
+            4,
+            false,
+        )?;
+        budget.store(9_216, Ordering::SeqCst);
+        assert_eq!(
+            res.0
+                .session_capacity_bounds()
+                .expect("bounds")
+                .max_session_cells,
+            8_192
+        );
+        Ok(res)
+    })
+    .expect("spawn pressure engine");
+    wait(|| engine.handle().state() == EngineState::Ready);
+
+    // Enable SLO Observe first so `PrefillReserve` tracks every job and `save_prefix` runs.
+    let _ = engine.handle().configure_slo(crate::sched::slo::SloConfig {
+        mode: crate::sched::slo::SloMode::Observe,
+        ttft_slo_ms: Some(1_000.0),
+        tpot_slo_ms: None,
+        prefill_chunk_cap: None,
+        adaptive_chunk: false,
+        itl_target_ms: None,
+    });
+
+    // 1. Leave three idle sessions occupying 100% of usable GPU VRAM in `Off` mode
+    //    (`2,824 + 2,824 + 2,544 = 8,192` cells + `1,024` B idle holder = `9,216` B, `0` B free).
+    let idle_prompt: Vec<u32> = (0..1_800).map(|i| (i % 3) as u32).collect();
+    let (i1, ih1) = job(&idle_prompt, 2);
+    let i1 = i1.with_prefix_boundary(180).expect("boundary");
+    let (i2, ih2) = job(&idle_prompt, 2);
+    let (i3, ih3) = job(&idle_prompt, 2);
+    engine.handle().try_submit(i1).expect("i1");
+    engine.handle().try_submit(i2).expect("i2");
+    engine.handle().try_submit(i3).expect("i3");
+    assert_eq!(usage(&collect(ih1)).completion_tokens, 2);
+    assert_eq!(usage(&collect(ih2)).completion_tokens, 2);
+    assert_eq!(usage(&collect(ih3)).completion_tokens, 2);
+    wait(|| engine.handle().state() == EngineState::Ready);
+    assert_eq!(engine.handle().metrics_snapshot().ticks.sessions_created, 2);
+
+    // Verify synchronous `save_prefix` delay (80 ms on 180-token boundary -> 2,250 tok/s if
+    // included) did NOT poison `est_prefill_tok_per_s` below `WARMUP_PREFILL_TOK_PER_S` (3,500)!
+    let slo_snap = engine.handle().slo_inspect().snapshot;
+    assert!(
+        slo_snap.est_prefill_tok_per_s >= 3_500,
+        "Off-mode save_prefix D2H copy must not poison prefill EWMA: {slo_snap:?}"
+    );
+
+    // 2. Unsatisfiable request (`8,500` tokens < ceiling `12,288`, yet `min_session_cells = 8,504`
+    //    > `max_session_cells = 8,192`) MUST reject before streaming at `try_submit`!
+    let too_big_for_vram: Vec<u32> = (0..8_500).map(|i| ((i % 7) + 1) as u32).collect();
+    let (unsat_job, _unsat_events) = job(&too_big_for_vram, 4);
+    let err = engine
+        .handle()
+        .try_submit(unsat_job)
+        .expect_err("unsatisfiable KV capacity must reject pre-stream");
+    assert!(
+        matches!(err, SubmitError::InsufficientCapacity { .. }),
+        "expected InsufficientCapacity, got {err:?}"
+    );
+    assert_eq!(engine.handle().queued(), 0, "no leaked QueueTicket");
+    assert_eq!(
+        engine.handle().slo_inspect().snapshot.in_flight_jobs,
+        0,
+        "no leaked PrefillReserve"
+    );
+
+    // 3. Submit next wave while holding active decoder `A` inside decode:
+    //    - `A` (`4,500` tokens) reclaims the idle sessions on demand and starts decoding;
+    //    - `W1` (`4,500` tokens) and `W2` (`4,500` tokens) cannot resize while `A` holds ~5,524 B
+    //      out of 8,192 B usable VRAM -> `W1` queues safely in `Waiting` (`0` mid-stream errors!);
+    //    - cancelling `W1` immediately releases `QueueTicket` and `PrefillReserve` while `A` runs;
+    //    - releasing `A` completes BOTH `A` and `W2` with exact reference token parity!
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *lock(&hold) = Some((entered_tx, release_rx));
+
+    let (job_a, handle_a) = job(&wave_prompt, 4);
+    engine.handle().try_submit(job_a).expect("submit A");
+    entered_rx.recv_timeout(WAIT).expect("A entered decode");
+
+    let (job_w1, handle_w1) = job(&wave_prompt, 4);
+    let (job_w2, handle_w2) = job(&wave_prompt, 4);
+    engine.handle().try_submit(job_w1).expect("submit W1");
+    engine.handle().try_submit(job_w2).expect("submit W2");
+
+    // Release A's first token so the worker advances one tick, defers W1 into `Waiting`, and
+    // pauses A on token 2 so we can test W1 cancellation while A is actively decoding!
+    let (entered2_tx, entered2_rx) = mpsc::channel();
+    let (release2_tx, release2_rx) = mpsc::channel();
+    *lock(&hold) = Some((entered2_tx, release2_rx));
+    release_tx.send(()).expect("step A token 1");
+    entered2_rx.recv_timeout(WAIT).expect("A in token 2");
+    assert!(
+        engine.handle().metrics_snapshot().admission.deferred >= 1,
+        "contended wave request must queue safely in Waiting instead of failing mid-stream"
+    );
+    assert_eq!(engine.handle().queued(), 2);
+    assert_eq!(engine.handle().slo_inspect().snapshot.in_flight_jobs, 3);
+
+    // Cancel W1 while A is still decoding and W2 remains queued behind it.
+    handle_w1.cancel();
+    let (entered3_tx, entered3_rx) = mpsc::channel();
+    let (release3_tx, release3_rx) = mpsc::channel();
+    *lock(&hold) = Some((entered3_tx, release3_rx));
+    release2_tx.send(()).expect("step A token 2");
+    entered3_rx.recv_timeout(WAIT).expect("A in token 3");
+
+    let w1_raw = raw_events(handle_w1);
+    assert_eq!(finish(&w1_raw), DecodeFinish::Cancelled);
+    assert_eq!(
+        engine.handle().queued(),
+        1,
+        "cancelled W1 must release its QueueTicket immediately (leaving only W2)"
+    );
+    assert_eq!(
+        engine.handle().slo_inspect().snapshot.in_flight_jobs,
+        2,
+        "cancelled W1 must release its PrefillReserve immediately (leaving A + W2)"
+    );
+
+    release3_tx.send(()).expect("release A to finish");
+    let ev_a = collect(handle_a);
+    let ev_w2 = collect(handle_w2);
+    assert_eq!(collected_tokens(&ev_a), ref_tokens, "active decoder parity");
+    assert_eq!(
+        collected_tokens(&ev_w2),
+        ref_tokens,
+        "queued request W2 parity after A finishes"
+    );
+    wait(|| engine.handle().state() == EngineState::Ready);
+    assert_eq!(engine.handle().queued(), 0);
+    assert_eq!(engine.handle().slo_inspect().snapshot.in_flight_jobs, 0);
+
+    // 4. Under `SloMode::Enforce` with tight TTFT budget, KV-cell contention (`in_flight = 1 < 4`
+    //    yet `used_cells + incoming_min_cells > kv_cap`) rejects synchronously at `try_submit`!
+    let (imm, _) = engine.handle().configure_slo(crate::sched::slo::SloConfig {
+        mode: crate::sched::slo::SloMode::Enforce,
+        ttft_slo_ms: Some(100.0),
+        tpot_slo_ms: None,
+        prefill_chunk_cap: None,
+        adaptive_chunk: false,
+        itl_target_ms: None,
+    });
+    assert!(imm);
+
+    let (hold_s_tx, hold_s_rx) = mpsc::channel();
+    let (rel_s_tx, rel_s_rx) = mpsc::channel();
+    *lock(&hold) = Some((hold_s_tx, rel_s_rx));
+    let (solo_long, solo_long_h) = job(&wave_prompt, 128);
+    // Solo request onto idle engine is admitted cleanly and NOT assassinated at dequeue!
+    engine
+        .handle()
+        .try_submit(solo_long)
+        .expect("solo admitted");
+    hold_s_rx.recv_timeout(WAIT).expect("solo decoding");
+    assert_eq!(
+        engine.handle().slo_inspect().snapshot.rejected_deadline,
+        0,
+        "solo request admitted at ingress must never be killed by queue-head deadline"
+    );
+
+    // Contended second wave request (`4,500` tokens) exceeds remaining KV capacity (`8,192` cap)
+    // while `solo_long` has ~128 decode steps left -> rejected pre-stream with `SloOverloaded`!
+    let (contended, _contended_h) = job(&wave_prompt, 16);
+    let slo_err = engine
+        .handle()
+        .try_submit(contended)
+        .expect_err("KV-contended request exceeding TTFT SLO must reject pre-stream");
+    assert!(
+        matches!(slo_err, SubmitError::SloOverloaded(_)),
+        "expected SloOverloaded, got {slo_err:?}"
+    );
+    rel_s_tx.send(()).expect("release solo_long");
+    solo_long_h.cancel();
+    let _ = raw_events(solo_long_h);
     assert_eq!(engine.shutdown().state, EngineState::Stopped);
 }

@@ -616,4 +616,252 @@ mod tests {
         assert_eq!(comment.as_ref(), b": keep-alive\n\n");
         drop(gate);
     }
+
+    struct HttpVramPart {
+        cells: usize,
+        fed: usize,
+        used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl Drop for HttpVramPart {
+        fn drop(&mut self) {
+            self.used
+                .fetch_sub(self.cells as u64, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct HttpVramHost {
+        ceiling: usize,
+        running: HttpVramPart,
+        used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        budget: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl crate::family::session::TokenStepper for HttpVramHost {
+        const OPERATION: &'static str = "http_vram_host";
+
+        fn feed(&mut self, _token: u32) -> Result<(), EngError> {
+            self.running.fed += 1;
+            Ok(())
+        }
+
+        fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
+            let emitted = self.running.fed;
+            self.running.fed += 1;
+            let mut row = vec![0.0; 260];
+            let pick = if emitted % 3 == 2 {
+                testkit::EOS as usize
+            } else {
+                usize::from(b'k')
+            };
+            row[pick] = 6.0;
+            Ok(row)
+        }
+
+        fn fed(&self) -> usize {
+            self.running.fed
+        }
+
+        fn reset(&mut self) -> Result<(), EngError> {
+            self.running.fed = 0;
+            Ok(())
+        }
+    }
+
+    impl crate::family::executor::ExecutorOps for HttpVramHost {
+        type Session = crate::family::session::DecodeSession;
+
+        fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
+            st.history()
+        }
+
+        fn reset(&mut self, st: &mut Self::Session) -> Result<(), EngError> {
+            st.reset(self)
+        }
+
+        fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<(), EngError> {
+            let cells = self.running.cells;
+            st.prefill(self, toks, cells)
+        }
+
+        fn decode(
+            &mut self,
+            st: &mut Self::Session,
+            generation: &mut crate::family::executor::GenerationState,
+        ) -> Result<crate::tokenizer::DecodeBatch, EngError> {
+            let limits = crate::family::session::Limits {
+                eos: &[testkit::EOS],
+                sampler_vocab: 260,
+                context_limit: self.running.cells,
+            };
+            st.decode(self, generation, &limits)
+        }
+
+        fn boundary(&mut self, _st: &mut Self::Session) {}
+    }
+
+    impl crate::family::pooled_sessions::PartHost for HttpVramHost {
+        type Part = HttpVramPart;
+        const LABEL: &'static str = "http_vram_host";
+
+        fn check_sessions(&self) -> Result<(), EngError> {
+            Ok(())
+        }
+
+        fn context_cells(&self) -> usize {
+            self.running.cells
+        }
+
+        fn ceiling_cells(&self) -> usize {
+            self.ceiling
+        }
+
+        fn new_part(&mut self, cells: usize) -> Result<HttpVramPart, EngError> {
+            let need = cells as u64;
+            let cur = self.used.load(std::sync::atomic::Ordering::SeqCst);
+            let cap = self.budget.load(std::sync::atomic::Ordering::SeqCst);
+            if cur.saturating_add(need) > cap {
+                return Err(EngError::MemoryPlan(format!(
+                    "vram short: {cur} + {need} > {cap}"
+                )));
+            }
+            self.used
+                .fetch_add(need, std::sync::atomic::Ordering::SeqCst);
+            Ok(HttpVramPart {
+                cells,
+                fed: 0,
+                used: std::sync::Arc::clone(&self.used),
+            })
+        }
+
+        fn swap_part(&mut self, part: &mut HttpVramPart) {
+            std::mem::swap(&mut self.running, part);
+        }
+
+        fn grow_part(&mut self, part: &mut HttpVramPart, cells: usize) -> Result<(), EngError> {
+            let mut bigger = self.new_part(cells)?;
+            bigger.fed = part.fed;
+            *part = bigger;
+            Ok(())
+        }
+
+        fn part_cells(part: &HttpVramPart) -> usize {
+            part.cells
+        }
+
+        fn part_fed(part: &HttpVramPart) -> usize {
+            part.fed
+        }
+
+        fn part_bytes_at(&self, cells: usize) -> u64 {
+            cells as u64
+        }
+
+        fn free_device_bytes(&self) -> Option<u64> {
+            let cap = self.budget.load(std::sync::atomic::Ordering::SeqCst);
+            let cur = self.used.load(std::sync::atomic::Ordering::SeqCst);
+            Some(cap.saturating_sub(cur))
+        }
+
+        fn eos_ids(&self) -> std::sync::Arc<[u32]> {
+            std::sync::Arc::from([testkit::EOS])
+        }
+
+        fn sampler_vocab(&self) -> usize {
+            260
+        }
+
+        fn embedding_rows(&self) -> usize {
+            260
+        }
+    }
+
+    #[tokio::test]
+    async fn off_mode_insufficient_kv_capacity_with_idle_sessions_returns_503_json_not_200_sse_error()
+     {
+        let budget = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(32_768));
+        let budget_ctl = std::sync::Arc::clone(&budget);
+        let engine = crate::sched::worker::spawn_engine(512, move |_| {
+            let used = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(16_384));
+            let host = HttpVramHost {
+                ceiling: 16_384,
+                running: HttpVramPart {
+                    cells: 16_384,
+                    fed: 0,
+                    used: std::sync::Arc::clone(&used),
+                },
+                used,
+                budget: budget_ctl,
+            };
+            crate::family::pooled_sessions::PooledSessions::new(
+                host,
+                crate::family::session::DecodeSession::default(),
+                4,
+                false,
+            )
+        })
+        .expect("spawn pooled engine");
+        while engine.handle().state() != EngineState::Ready {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let app = app(&engine);
+
+        // 1. Leave three idle sessions occupying GPU cells in `Off` mode.
+        budget.store(8_192, std::sync::atomic::Ordering::SeqCst);
+        let medium = "x".repeat(900);
+        let warm_req = stream_request(
+            json!({"messages": [{"role": "user", "content": medium}], "max_tokens": 2}),
+        );
+        let (r1, r2, r3) = tokio::join!(
+            stream(&app, &warm_req),
+            stream(&app, &warm_req),
+            stream(&app, &warm_req),
+        );
+        for (st, ct, evs) in [r1, r2, r3] {
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(ct, "text/event-stream");
+            assert_eq!(evs.last().map(|e| e.data.as_str()), Some("[DONE]"));
+        }
+
+        // Tighten device VRAM so `max_session_cells = 2_048` (`3_072` B total - `1_024` B idle).
+        budget.store(3_072, std::sync::atomic::Ordering::SeqCst);
+        let (_, _, sync_evs) = stream(&app, &stream_request(json!({"max_tokens": 1}))).await;
+        assert_eq!(sync_evs.last().map(|e| e.data.as_str()), Some("[DONE]"));
+
+        // 2. Request requiring > 2,048 cells (`< context_limit = 16,384`) MUST be rejected with
+        //    HTTP 503 JSON (`code = overloaded`) BEFORE streaming HTTP 200 SSE headers!
+        let oversize_for_vram = "z".repeat(2_400);
+        let req = stream_request(json!({
+            "messages": [{"role": "user", "content": oversize_for_vram}],
+            "max_tokens": 16
+        }));
+        let (status, headers, bytes) =
+            testkit::send(&app, testkit::post_json("/v1/chat/completions", &req)).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "insufficient KV capacity must never return HTTP 200 followed by SSE error"
+        );
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert!(headers.contains_key(header::RETRY_AFTER));
+        let err_json = testkit::json_of(&bytes);
+        assert_schema("Error", &err_json);
+        assert_eq!(err_json["error"]["code"], "overloaded");
+
+        // 3. Subsequent satisfiable streaming request reclaims remaining idle sessions on demand
+        //    and streams cleanly to `[DONE]`.
+        let fit_prompt = "m".repeat(1_400);
+        let (ok_status, ok_ct, ok_evs) = stream(
+            &app,
+            &stream_request(json!({
+                "messages": [{"role": "user", "content": fit_prompt}],
+                "max_tokens": 2
+            })),
+        )
+        .await;
+        assert_eq!(ok_status, StatusCode::OK);
+        assert_eq!(ok_ct, "text/event-stream");
+        assert!(ok_evs.iter().all(|e| e.name.as_deref() != Some("error")));
+        assert_eq!(ok_evs.last().map(|e| e.data.as_str()), Some("[DONE]"));
+    }
 }

@@ -731,12 +731,14 @@ fn prefill<E: ExecutorOps>(
     prefill_chunk: usize,
     shared: &Shared,
     defer_save: bool,
-) -> Result<(), EngError> {
+) -> Result<Duration, EngError> {
     let rows = piece_rows(executor, slot, prefill_chunk)?;
     let end = slot.cursor + rows;
     let piece = span(&slot.job.prompt, slot.cursor, end)?;
     let before = executor.prefill_bank_report();
+    let pf_t0 = Instant::now();
     let result = executor.prefill(&mut slot.session, piece);
+    let pf_elapsed = pf_t0.elapsed();
     if let Some(before) = before
         && let Some(after) = executor.prefill_bank_report()
     {
@@ -754,13 +756,13 @@ fn prefill<E: ExecutorOps>(
     slot.cursor = end;
     if slot.job.generation.cancel.load(Ordering::SeqCst) {
         refresh_report(executor, slot);
-        return Ok(());
+        return Ok(pf_elapsed);
     }
     if let Some((at, kind)) = slot.points.pop_front_if(|point| point.0 == end) {
         if defer_save && at < slot.job.prompt.len() {
             slot.pending_save = Some((at, kind));
             refresh_report(executor, slot);
-            return Ok(());
+            return Ok(pf_elapsed);
         }
         let span_toks = span(&slot.job.prompt, 0, at)?;
         super::run_save_point(
@@ -788,7 +790,7 @@ fn prefill<E: ExecutorOps>(
         slot.usage.prefill_bank = slot.prefill_bank.take().map(Box::new);
         shared.update_moe_heat(executor.moe_heat_report());
     }
-    Ok(())
+    Ok(pf_elapsed)
 }
 
 /// Feeds up to `pieces` whole pieces of one slot's prompt. It stops when they are fed, the prompt
@@ -800,10 +802,11 @@ fn prefill_pieces<E: ExecutorOps>(
     pieces: usize,
     shared: &Shared,
     defer_save: bool,
-) -> Result<(), EngError> {
+) -> Result<Duration, EngError> {
+    let mut pure_pf = Duration::ZERO;
     for _ in 0..pieces {
         let before = slot.cursor;
-        prefill(executor, slot, prefill_chunk, shared, defer_save)?;
+        pure_pf += prefill(executor, slot, prefill_chunk, shared, defer_save)?;
         if slot.cursor == before
             || slot.cursor == slot.job.prompt.len()
             || slot.pending_save.is_some()
@@ -812,7 +815,7 @@ fn prefill_pieces<E: ExecutorOps>(
             break;
         }
     }
-    Ok(())
+    Ok(pure_pf)
 }
 
 /// The whole pieces each cold slot feeds this tick, in slot order. `rows` is the tick's prompt row
@@ -883,7 +886,7 @@ fn work_loop<E: ExecutorOps>(
     let policy = executor.batch_policy();
     let mut pool = Pool::new(session, &shared.ticks, policy.idle_trim);
     let mut slots: Vec<Slot<E::Session>> = Vec::new();
-    let mut waiting: Option<Waiting> = None;
+    let mut waiting: VecDeque<Waiting> = VecDeque::new();
     let mut disk_promoting: Vec<DiskPromoting> = Vec::new();
     let mut disk_wait_queue: VecDeque<DiskPromoting> = VecDeque::new();
     let mut promoted_ready: VecDeque<DiskPromoting> = VecDeque::new();
@@ -898,10 +901,12 @@ fn work_loop<E: ExecutorOps>(
     // the budget is never below the piece: a smaller one only slows every cold prompt, while a
     // stream waits at most one piece per tick.
     let iteration_rows = iteration_rows.max(prefill_chunk);
+    shared.sync_session_capacity(executor.session_capacity_bounds());
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
+        shared.sync_session_capacity(executor.session_capacity_bounds());
         let async_in_flight = !disk_promoting.is_empty()
             || !disk_wait_queue.is_empty()
             || !promoted_ready.is_empty()
@@ -921,7 +926,13 @@ fn work_loop<E: ExecutorOps>(
                 executor.abort_async_h2d_restore(&mut h2d.slot.session);
                 cancelled(&mut h2d.slot);
                 unregister(shared, &h2d.slot.job);
-                pool.give(h2d.slot.session);
+                park_and_give(
+                    executor,
+                    &mut pool,
+                    h2d.slot.session,
+                    ParkReason::Cancelled,
+                    &h2d.slot.job.generation.cancel,
+                );
                 drop(h2d.ticket);
                 drop(h2d.reserve);
             } else {
@@ -1072,12 +1083,16 @@ fn work_loop<E: ExecutorOps>(
                 sync_prefix_catalog(shared, executor);
             }
         }
-        // A waiting job whose client has gone is cancelled now, not at its next retry.
-        if let Some(held) =
-            waiting.take_if(|held| held.job.generation.cancel.load(Ordering::SeqCst))
+        // Any waiting job whose client has gone is cancelled now, not at its next retry.
+        while let Some(pos) = waiting
+            .iter()
+            .position(|held| held.job.generation.cancel.load(Ordering::SeqCst))
         {
+            let held = waiting.remove(pos).expect("index in bounds");
             unregister(shared, &held.job);
             cancel_unstarted(held.job);
+            drop(held.ticket);
+            drop(held.reserve);
         }
         // If a live SLO config change was staged while jobs were active, build a
         // consistent snapshot of every live slot and waiting/restoring job and swap in fresh
@@ -1085,7 +1100,7 @@ fn work_loop<E: ExecutorOps>(
         if shared.slo.has_pending_config() {
             let mut snaps = Vec::with_capacity(
                 slots.len()
-                    + usize::from(waiting.is_some())
+                    + waiting.len()
                     + usize::from(h2d_restoring.is_some())
                     + disk_promoting.len()
                     + disk_wait_queue.len()
@@ -1093,46 +1108,64 @@ fn work_loop<E: ExecutorOps>(
             );
             for slot in &slots {
                 let rem = slot.job.prompt.len().saturating_sub(slot.cursor);
-                snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
-                    rem,
-                    slot.job.generation.remaining_tokens(),
-                    slot.ready,
-                ));
+                snaps.push(
+                    crate::sched::slo::LiveJobSnapshot::from_job_state(
+                        rem,
+                        slot.job.generation.remaining_tokens(),
+                        slot.ready,
+                    )
+                    .with_prompt(slot.job.prompt.len()),
+                );
             }
-            if let Some(held) = &waiting {
-                snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
-                    held.job.prompt.len(),
-                    held.job.generation.remaining_tokens(),
-                    false,
-                ));
+            for held in &waiting {
+                snaps.push(
+                    crate::sched::slo::LiveJobSnapshot::from_job_state(
+                        held.job.prompt.len(),
+                        held.job.generation.remaining_tokens(),
+                        false,
+                    )
+                    .with_prompt(held.job.prompt.len()),
+                );
             }
             if let Some(h2d) = &h2d_restoring {
-                snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
-                    h2d.slot.job.prompt.len().saturating_sub(h2d.restored),
-                    h2d.slot.job.generation.remaining_tokens(),
-                    false,
-                ));
+                snaps.push(
+                    crate::sched::slo::LiveJobSnapshot::from_job_state(
+                        h2d.slot.job.prompt.len().saturating_sub(h2d.restored),
+                        h2d.slot.job.generation.remaining_tokens(),
+                        false,
+                    )
+                    .with_prompt(h2d.slot.job.prompt.len()),
+                );
             }
             for dp in &disk_promoting {
-                snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
-                    dp.job.prompt.len(),
-                    dp.job.generation.remaining_tokens(),
-                    false,
-                ));
+                snaps.push(
+                    crate::sched::slo::LiveJobSnapshot::from_job_state(
+                        dp.job.prompt.len(),
+                        dp.job.generation.remaining_tokens(),
+                        false,
+                    )
+                    .with_prompt(dp.job.prompt.len()),
+                );
             }
             for dp in &disk_wait_queue {
-                snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
-                    dp.job.prompt.len(),
-                    dp.job.generation.remaining_tokens(),
-                    false,
-                ));
+                snaps.push(
+                    crate::sched::slo::LiveJobSnapshot::from_job_state(
+                        dp.job.prompt.len(),
+                        dp.job.generation.remaining_tokens(),
+                        false,
+                    )
+                    .with_prompt(dp.job.prompt.len()),
+                );
             }
             for dp in &promoted_ready {
-                snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
-                    dp.job.prompt.len(),
-                    dp.job.generation.remaining_tokens(),
-                    false,
-                ));
+                snaps.push(
+                    crate::sched::slo::LiveJobSnapshot::from_job_state(
+                        dp.job.prompt.len(),
+                        dp.job.generation.remaining_tokens(),
+                        false,
+                    )
+                    .with_prompt(dp.job.prompt.len()),
+                );
             }
             if let Some(mut reserves) = shared.slo.apply_pending_config(&snaps) {
                 let mut it = reserves.drain(..);
@@ -1141,10 +1174,10 @@ fn work_loop<E: ExecutorOps>(
                         slot.reserve = r;
                     }
                 }
-                if let Some(held) = &mut waiting
-                    && let Some(r) = it.next()
-                {
-                    held.reserve = r;
+                for held in &mut waiting {
+                    if let Some(r) = it.next() {
+                        held.reserve = r;
+                    }
                 }
                 if let Some(h2d) = &mut h2d_restoring
                     && let Some(r) = it.next()
@@ -1187,100 +1220,90 @@ fn work_loop<E: ExecutorOps>(
             //   1. A promoted-from-disk job ready to enter H2D/admit (when H2D slot is free).
             //   2. A capacity-deferred waiting job.
             //   3. A fresh incoming job from `jobs`.
-            let (job, ticket, mut reserve, fresh, already_promoted) =
+            let (job, ticket, mut reserve, fresh, already_promoted, was_waiting) =
                 if h2d_restoring.is_none() && !promoted_ready.is_empty() {
                     let dp = promoted_ready.pop_front().expect("non-empty");
-                    (dp.job, dp.ticket, dp.reserve, false, true)
+                    (dp.job, dp.ticket, dp.reserve, false, true, false)
+                } else if let Some(mut held) = waiting.pop_front() {
+                    if active_total < held.live
+                        || (Instant::now() >= held.retry_at
+                            && (!pool.free.is_empty() || executor.can_admit_session()))
+                    {
+                        (held.job, held.ticket, held.reserve, false, false, true)
+                    } else {
+                        if Instant::now() >= held.retry_at {
+                            held.retry_at = Instant::now() + WAIT_RETRY;
+                        }
+                        waiting.push_front(held);
+                        break;
+                    }
                 } else {
-                    match waiting.take() {
-                        // A slot has freed since the refusal: its session is in the pool, or its memory is back.
-                        Some(held) if slots.len() < held.live => {
-                            (held.job, held.ticket, held.reserve, false, false)
+                    let has_async_pending = !disk_promoting.is_empty()
+                        || !disk_wait_queue.is_empty()
+                        || !promoted_ready.is_empty()
+                        || h2d_restoring.is_some();
+                    let message = if slots.is_empty() && has_async_pending {
+                        match jobs.recv_timeout(ASYNC_RESTORE_IDLE_POLL) {
+                            Ok(message) => Some(message),
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => None,
                         }
-                        // The timed retry asks the executor first: an allocation that cannot fit would
-                        // stall the live streams for nothing.
-                        Some(held)
-                            if Instant::now() >= held.retry_at
-                                && (!pool.free.is_empty() || executor.can_admit_session()) =>
-                        {
-                            (held.job, held.ticket, held.reserve, false, false)
+                    } else if slots.is_empty() {
+                        shared.set_state(EngineState::Ready);
+                        // An executor with background work (a disk write-behind) wakes between
+                        // jobs to advance it, as in the single-session worker.
+                        let background = executor.background_pending();
+                        let base_wait = match (pool.idle_trim, background) {
+                            (Some(trim), true) => Some(trim.min(super::BACKGROUND_POLL)),
+                            (Some(trim), false) => Some(trim),
+                            (None, true) => Some(super::BACKGROUND_POLL),
+                            (None, false) => None,
+                        };
+                        let wait = match (base_wait, executor.next_background_wait()) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                        match wait {
+                            Some(wait) => match jobs.recv_timeout(wait) {
+                                Ok(message) => Some(message),
+                                Err(RecvTimeoutError::Timeout) => {
+                                    if background || executor.background_pending() {
+                                        executor.background_step();
+                                        if !executor.background_pending() {
+                                            sync_prefix_catalog(shared, executor);
+                                        }
+                                    }
+                                    pool.trim(Instant::now(), 1);
+                                    continue;
+                                }
+                                Err(RecvTimeoutError::Disconnected) => None,
+                            },
+                            None => jobs.recv().ok(),
                         }
-                        Some(mut held) => {
-                            if Instant::now() >= held.retry_at {
-                                held.retry_at = Instant::now() + WAIT_RETRY;
+                    } else {
+                        jobs.try_recv().ok()
+                    };
+                    let Some(message) = message else {
+                        if slots.is_empty() && !has_async_pending {
+                            if let Some(line) = shared.slo.prefix_calibration_line() {
+                                eprintln!("{line}");
                             }
-                            waiting = Some(held);
+                            shared.set_state(EngineState::Stopped);
+                            return;
+                        }
+                        break;
+                    };
+                    let (job, ticket, reserve) = match message {
+                        Message::Job(job, ticket, reserve) => (job, ticket, reserve),
+                        Message::ReconcileSlo => break,
+                        Message::Stop => {
+                            shared.stop.store(true, Ordering::SeqCst);
                             break;
                         }
-                        None => {
-                            let has_async_pending = !disk_promoting.is_empty()
-                                || !disk_wait_queue.is_empty()
-                                || !promoted_ready.is_empty()
-                                || h2d_restoring.is_some();
-                            let message = if slots.is_empty() && has_async_pending {
-                                match jobs.recv_timeout(ASYNC_RESTORE_IDLE_POLL) {
-                                    Ok(message) => Some(message),
-                                    Err(RecvTimeoutError::Timeout) => break,
-                                    Err(RecvTimeoutError::Disconnected) => None,
-                                }
-                            } else if slots.is_empty() {
-                                shared.set_state(EngineState::Ready);
-                                // An executor with background work (a disk write-behind) wakes between
-                                // jobs to advance it, as in the single-session worker.
-                                let background = executor.background_pending();
-                                let base_wait = match (pool.idle_trim, background) {
-                                    (Some(trim), true) => Some(trim.min(super::BACKGROUND_POLL)),
-                                    (Some(trim), false) => Some(trim),
-                                    (None, true) => Some(super::BACKGROUND_POLL),
-                                    (None, false) => None,
-                                };
-                                let wait = match (base_wait, executor.next_background_wait()) {
-                                    (Some(a), Some(b)) => Some(a.min(b)),
-                                    (Some(a), None) => Some(a),
-                                    (None, Some(b)) => Some(b),
-                                    (None, None) => None,
-                                };
-                                match wait {
-                                    Some(wait) => match jobs.recv_timeout(wait) {
-                                        Ok(message) => Some(message),
-                                        Err(RecvTimeoutError::Timeout) => {
-                                            if background || executor.background_pending() {
-                                                executor.background_step();
-                                                if !executor.background_pending() {
-                                                    sync_prefix_catalog(shared, executor);
-                                                }
-                                            }
-                                            pool.trim(Instant::now(), 1);
-                                            continue;
-                                        }
-                                        Err(RecvTimeoutError::Disconnected) => None,
-                                    },
-                                    None => jobs.recv().ok(),
-                                }
-                            } else {
-                                jobs.try_recv().ok()
-                            };
-                            let Some(message) = message else {
-                                if slots.is_empty() && !has_async_pending {
-                                    if let Some(line) = shared.slo.prefix_calibration_line() {
-                                        eprintln!("{line}");
-                                    }
-                                    shared.set_state(EngineState::Stopped);
-                                    return;
-                                }
-                                break;
-                            };
-                            let (job, ticket, reserve) = match message {
-                                Message::Job(job, ticket, reserve) => (job, ticket, reserve),
-                                Message::ReconcileSlo => break,
-                                Message::Stop => {
-                                    shared.stop.store(true, Ordering::SeqCst);
-                                    break;
-                                }
-                            };
-                            (job, ticket, reserve, true, false)
-                        }
-                    }
+                    };
+                    (job, ticket, reserve, true, false, false)
                 };
             if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
                 if !fresh {
@@ -1390,11 +1413,10 @@ fn work_loop<E: ExecutorOps>(
                     // - bounded 2x8 MiB per-tick slice for disk-sourced or large RAM restores
                     //   while other streams are actively decoding.
                     let solo = slots.is_empty();
-                    let is_disk = slot
-                        .usage
-                        .prefix
-                        .as_ref()
-                        .is_some_and(|p| p.tier.source == crate::sched::job::PrefixSource::Disk);
+                    let is_disk =
+                        slot.usage.prefix.as_ref().is_some_and(|p| {
+                            p.tier.source == crate::sched::job::PrefixSource::Disk
+                        });
                     let burst = solo
                         || shared
                             .slo
@@ -1477,21 +1499,27 @@ fn work_loop<E: ExecutorOps>(
                         native_failed(shared, jobs, &error);
                         return;
                     }
+                    let active_now = slots.len() + usize::from(h2d_restoring.is_some());
                     if matches!(error, EngError::MemoryPlan(_))
-                        && !slots.is_empty()
+                        && active_now > 0
                         && !cancel.load(Ordering::SeqCst)
                     {
                         // The sessions the live slots hold are what the memory is spent on:
                         // the job waits for one to finish instead of failing. Only a lone job
                         // that cannot be admitted at all is refused.
                         shared.admission.record_deferred();
-                        waiting = Some(Waiting {
+                        let entry = Waiting {
                             job: *job_back,
                             ticket,
                             reserve,
-                            live: slots.len(),
+                            live: active_now,
                             retry_at: Instant::now() + WAIT_RETRY,
-                        });
+                        };
+                        if was_waiting {
+                            waiting.push_front(entry);
+                        } else {
+                            waiting.push_back(entry);
+                        }
                         break;
                     }
                     if matches!(error, EngError::MemoryPlan(_)) && cancel.load(Ordering::SeqCst) {
@@ -1706,7 +1734,8 @@ fn work_loop<E: ExecutorOps>(
                     break;
                 }
                 let need_pieces = rem.div_ceil(piece.max(1)).max(1);
-                let afford_pieces = (budget_left / piece.max(1)).max(usize::from(g.iter().all(|&x| x == 0)));
+                let afford_pieces =
+                    (budget_left / piece.max(1)).max(usize::from(g.iter().all(|&x| x == 0)));
                 let give = need_pieces.min(afford_pieces);
                 if give > 0 {
                     g[cold_idx] = give;
@@ -1754,9 +1783,8 @@ fn work_loop<E: ExecutorOps>(
                     shared,
                     defer_save,
                 );
-                let pf_elapsed = called.elapsed();
                 tick.executor_call(called);
-                if result.is_ok() {
+                if let Ok(pf_elapsed) = result {
                     let fed = slots[index].cursor.saturating_sub(cursor);
                     TickCounters::add(&shared.ticks.prefill_rows, fed as u64);
                     slots[index].reserve.consume_prefill(fed);
@@ -2170,7 +2198,7 @@ fn work_loop<E: ExecutorOps>(
         unregister(shared, &dp.job);
         cancel_unstarted(dp.job);
     }
-    if let Some(held) = waiting {
+    for held in waiting.drain(..) {
         unregister(shared, &held.job);
         cancel_unstarted(held.job);
     }

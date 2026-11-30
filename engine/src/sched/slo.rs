@@ -480,6 +480,8 @@ pub(crate) struct PrefixAdmissionHint {
 /// configuration transition (`Off -> Observe/Enforce/Auto` or config reload).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LiveJobSnapshot {
+    pub prompt_tokens: usize,
+    pub max_output_tokens: Option<u32>,
     pub remaining_prefill: usize,
     pub remaining_decode: usize,
     pub min_remaining_decode: usize,
@@ -494,11 +496,18 @@ impl LiveJobSnapshot {
     ) -> Self {
         let (est_output, min_remaining_decode) = estimate_output_tokens(max_output_tokens);
         Self {
+            prompt_tokens: remaining_prefill,
+            max_output_tokens,
             remaining_prefill,
             remaining_decode: est_output,
             min_remaining_decode,
             decoding,
         }
+    }
+
+    pub(crate) fn with_prompt(mut self, prompt_tokens: usize) -> Self {
+        self.prompt_tokens = prompt_tokens;
+        self
     }
 }
 
@@ -580,6 +589,8 @@ struct TrackedJob {
     arrived_at: Instant,
     /// Guards `predicted_hit -> actual_miss` so repeated eviction restarts never double-count.
     reconciled_miss_counted: bool,
+    /// Initial KV cell lease reserved by this job against `kv_capacity_cells` (`0` when unset).
+    reserved_cells: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -698,6 +709,7 @@ struct SloState {
     pending_config: Option<SloConfig>,
     config_gen: u64,
     max_seqs: usize,
+    kv_capacity_cells: Option<usize>,
     next_id: u64,
     pending_prefill_tokens: usize,
     entries: Vec<TrackedJob>,
@@ -732,6 +744,7 @@ impl SloState {
             pending_config: None,
             config_gen: 1,
             max_seqs: 1,
+            kv_capacity_cells: None,
             next_id: 1,
             pending_prefill_tokens: 0,
             entries: Vec::new(),
@@ -903,6 +916,14 @@ impl SloState {
         if self.entries.len() >= cap {
             return false;
         }
+        if let Some(kv_cap) = self.kv_capacity_cells
+            && kv_cap > 0
+        {
+            let used_cells: usize = self.entries.iter().map(|e| e.reserved_cells).sum();
+            if used_cells.saturating_mul(4) >= kv_cap.saturating_mul(3) {
+                return false;
+            }
+        }
         let prefill_rate = self.est_prefill_tok_per_s();
         let active_decoding = self.entries.iter().filter(|e| e.decoding).count();
         if let Some(ttft_budget) = self.config.ttft_slo_ms {
@@ -968,7 +989,12 @@ impl SloState {
         }
     }
 
-    fn est_slot_wait_ms(&self, prefill_rate: f64, exclude_id: Option<u64>) -> f64 {
+    fn est_slot_wait_ms(
+        &self,
+        prefill_rate: f64,
+        exclude_id: Option<u64>,
+        incoming_min_cells: usize,
+    ) -> f64 {
         let cap = self.max_seqs.max(1);
         let live: Vec<&TrackedJob> = self
             .entries
@@ -976,11 +1002,25 @@ impl SloState {
             .filter(|e| exclude_id != Some(e.id))
             .collect();
         let in_flight = live.len();
-        if in_flight < cap {
+        if in_flight == 0 {
             return 0.0;
         }
-        let step_ms = self.est_decode_step_ms(cap);
-        let active = &live[..cap];
+        let kv_contended = self.kv_capacity_cells.is_some_and(|kv_cap| {
+            incoming_min_cells > 0
+                && incoming_min_cells <= kv_cap
+                && live
+                    .iter()
+                    .map(|e| e.reserved_cells)
+                    .sum::<usize>()
+                    .saturating_add(incoming_min_cells)
+                    > kv_cap
+        });
+        if in_flight < cap && !kv_contended {
+            return 0.0;
+        }
+        let active_len = in_flight.min(cap);
+        let step_ms = self.est_decode_step_ms(active_len.max(1));
+        let active = &live[..active_len];
         let active_prefill_tokens: usize = active.iter().map(|e| e.remaining_prefill).sum();
         let active_restore_ms: f64 = active.iter().map(|e| e.remaining_restore_ms).sum();
         let active_prefill_ms =
@@ -993,7 +1033,7 @@ impl SloState {
         };
         let mut cum_prefill: usize = 0;
         let mut cum_restore_ms: f64 = 0.0;
-        let mut finish_times: Vec<f64> = active
+        let mut finish_pairs: Vec<(f64, usize)> = active
             .iter()
             .map(|e| {
                 cum_prefill = cum_prefill.saturating_add(e.remaining_prefill);
@@ -1019,21 +1059,50 @@ impl SloState {
                 } else {
                     own_pf_ms
                 };
-                shared_pf_ms + dec_ms
+                (shared_pf_ms + dec_ms, e.reserved_cells.max(1))
             })
             .collect();
-        finish_times.sort_by(|a, b| a.total_cmp(b));
-        let overflow_rank = in_flight - cap;
-        let wave = overflow_rank / cap;
-        let slot_idx = overflow_rank % finish_times.len().max(1);
-        let first_wave_wait = finish_times.get(slot_idx).copied().unwrap_or(0.0);
-        let extra_waves = if wave == 0 {
-            0.0
+        finish_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let seq_wait_ms = if in_flight >= cap {
+            let overflow_rank = in_flight - cap;
+            let wave = overflow_rank / cap;
+            let slot_idx = overflow_rank % finish_pairs.len().max(1);
+            let first_wave_wait = finish_pairs.get(slot_idx).map_or(0.0, |p| p.0);
+            let extra_waves = if wave == 0 {
+                0.0
+            } else {
+                let typical_wave = finish_pairs.last().map_or(first_wave_wait, |p| p.0);
+                (wave as f64) * typical_wave
+            };
+            first_wave_wait + extra_waves
         } else {
-            let typical_wave = finish_times.last().copied().unwrap_or(first_wave_wait);
-            (wave as f64) * typical_wave
+            0.0
         };
-        first_wave_wait + extra_waves
+        let kv_wait_ms = if let Some(kv_cap) = self.kv_capacity_cells
+            && kv_contended
+        {
+            let total_used: usize = live.iter().map(|e| e.reserved_cells).sum();
+            let deficit = total_used
+                .saturating_add(incoming_min_cells)
+                .saturating_sub(kv_cap);
+            let wave_cells: usize = finish_pairs.iter().map(|(_, c)| *c).sum::<usize>().max(1);
+            let extra_kv_waves = deficit.saturating_sub(1) / wave_cells;
+            let rem_deficit = deficit.saturating_sub(extra_kv_waves.saturating_mul(wave_cells));
+            let mut freed = 0usize;
+            let mut wave_wait = finish_pairs.last().map_or(0.0, |p| p.0);
+            for &(fin_ms, cells) in &finish_pairs {
+                freed = freed.saturating_add(cells);
+                if freed >= rem_deficit {
+                    wave_wait = fin_ms;
+                    break;
+                }
+            }
+            let typical_wave = finish_pairs.last().map_or(wave_wait, |p| p.0);
+            wave_wait + (extra_kv_waves as f64) * typical_wave
+        } else {
+            0.0
+        };
+        seq_wait_ms.max(kv_wait_ms)
     }
 
     fn effective_chunk_for_interference(&self) -> usize {
@@ -1059,9 +1128,16 @@ impl SloState {
         (chunks.saturating_sub(1) as f64) * step_ms
     }
 
+    fn reserved_cells_for(&self, prompt_tokens: usize, max_output_tokens: Option<u32>) -> usize {
+        self.kv_capacity_cells.map_or(0, |kv_cap| {
+            crate::family::cell_pool::target_session_cells(prompt_tokens, max_output_tokens, kv_cap)
+        })
+    }
+
     fn evaluate_ingress(
         &self,
         prompt_tokens: usize,
+        max_output_tokens: Option<u32>,
         hint: PrefixAdmissionHint,
         now: Instant,
     ) -> Result<f64, SloReject> {
@@ -1084,9 +1160,18 @@ impl SloState {
         }
         let total_prefill = self.pending_prefill_tokens.saturating_add(fresh_tokens);
         let total_restore_ms = self.pending_restore_ms(now) + own_restore_ms;
-        let backlog_prefill_ms =
-            total_restore_ms + (total_prefill as f64 / prefill_rate) * 1_000.0;
-        let slot_wait_ms = self.est_slot_wait_ms(prefill_rate, None);
+        let backlog_prefill_ms = total_restore_ms + (total_prefill as f64 / prefill_rate) * 1_000.0;
+        let incoming_min_cells = self
+            .kv_capacity_cells
+            .and_then(|kv_cap| {
+                crate::family::cell_pool::min_session_cells(
+                    prompt_tokens,
+                    max_output_tokens,
+                    kv_cap,
+                )
+            })
+            .unwrap_or(0);
+        let slot_wait_ms = self.est_slot_wait_ms(prefill_rate, None, incoming_min_cells);
 
         let active_decoding = self.entries.iter().filter(|e| e.decoding).count();
         let decode_interference_ms =
@@ -1139,7 +1224,7 @@ impl SloState {
             let est_tpot_ms = self.est_decode_step_ms(next_active);
             if est_tpot_ms > tpot_budget {
                 let retry_after_ms = clamp_retry_ms(
-                    self.est_slot_wait_ms(prefill_rate, None)
+                    self.est_slot_wait_ms(prefill_rate, None, incoming_min_cells)
                         .max(est_tpot_ms * 16.0),
                 );
                 return Err(SloReject {
@@ -1167,6 +1252,7 @@ impl SloState {
         predicted_class: PrefixPredClass,
         predicted_ttft_ms: f64,
         arrived_at: Instant,
+        reserved_cells: usize,
     ) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
@@ -1189,6 +1275,7 @@ impl SloState {
             predicted_ttft_ms,
             arrived_at,
             reconciled_miss_counted: false,
+            reserved_cells,
         });
         id
     }
@@ -1384,6 +1471,8 @@ impl SloTracker {
             state.pending_prefill_tokens = 0;
             let now = Instant::now();
             for snap in live {
+                let reserved_cells =
+                    state.reserved_cells_for(snap.prompt_tokens, snap.max_output_tokens);
                 let id = state.insert_entry(
                     snap.remaining_prefill,
                     0.0,
@@ -1396,6 +1485,7 @@ impl SloTracker {
                     PrefixPredClass::ColdMiss,
                     0.0,
                     now,
+                    reserved_cells,
                 );
                 reserves.push(PrefillReserve {
                     inner: Some(Arc::clone(&self.inner)),
@@ -1443,6 +1533,7 @@ impl SloTracker {
             return;
         }
         let generation = state.config_gen;
+        let fresh_cells = state.reserved_cells_for(remaining_prefill, max_output_tokens);
         if reserve.inner.is_some()
             && let Some(entry) = state
                 .entries
@@ -1451,6 +1542,9 @@ impl SloTracker {
         {
             entry.generation = generation;
             entry.queued = false;
+            if entry.reserved_cells == 0 {
+                entry.reserved_cells = fresh_cells;
+            }
             reserve.generation = generation;
             reserve.remaining_prefill = entry.remaining_prefill;
             return;
@@ -1468,6 +1562,7 @@ impl SloTracker {
             PrefixPredClass::ColdMiss,
             0.0,
             Instant::now(),
+            fresh_cells,
         );
         // Disarm any stale inner handle before replacing `*reserve` while `state` is locked.
         reserve.inner = None;
@@ -1482,6 +1577,11 @@ impl SloTracker {
     /// Records the live session concurrency cap (`max_seqs`) once the worker starts.
     pub(crate) fn set_max_seqs(&self, max_seqs: usize) {
         self.lock().max_seqs = max_seqs.max(1);
+    }
+
+    /// Publishes total concurrent KV cell capacity (`None` for non-pooled executors).
+    pub(crate) fn set_kv_capacity_cells(&self, cells: Option<usize>) {
+        self.lock().kv_capacity_cells = cells.filter(|&c| c > 0);
     }
 
     /// Fast lock-free check for whether SLO tracking is active.
@@ -1505,7 +1605,12 @@ impl SloTracker {
     /// physical payload size `<= FAST_RAM_BURST_MAX_BYTES` (`160 MiB`) and predicted solo H2D
     /// copy time `<= 35 ms`, allowing one-tick copy-stream burst instead of `16 MiB/tick` pacing.
     /// Disk-sourced, large, or unknown-size restores always stay decode-paced.
-    pub(crate) fn allows_fast_ram_burst(&self, prompt: &[u32], restored: usize, is_disk: bool) -> bool {
+    pub(crate) fn allows_fast_ram_burst(
+        &self,
+        prompt: &[u32],
+        restored: usize,
+        is_disk: bool,
+    ) -> bool {
         if is_disk || restored == 0 || !self.tracking_enabled.load(Ordering::Acquire) {
             return false;
         }
@@ -1514,9 +1619,7 @@ impl SloTracker {
             .prefix_catalog
             .iter()
             .find(|e| {
-                e.restore_ms_hint.is_none()
-                    && e.key.len() == restored
-                    && prompt.starts_with(&e.key)
+                e.restore_ms_hint.is_none() && e.key.len() == restored && prompt.starts_with(&e.key)
             })
             .map_or(0, |e| e.restore_bytes);
         let active_decoding = state.entries.iter().filter(|e| e.decoding).count();
@@ -1589,8 +1692,8 @@ impl SloTracker {
         });
         if bytes > 0 && !concurrent_decode {
             let transfer_ms = (ms - RESTORE_H2D_BASE_MS).max(1.0);
-            let rate = ((bytes as f64) / transfer_ms)
-                .clamp(MIN_H2D_BYTES_PER_MS, MAX_H2D_BYTES_PER_MS);
+            let rate =
+                ((bytes as f64) / transfer_ms).clamp(MIN_H2D_BYTES_PER_MS, MAX_H2D_BYTES_PER_MS);
             state.ewma_h2d_bytes_per_ms = Some(match state.ewma_h2d_bytes_per_ms {
                 Some(prev) => RESTORE_EWMA_ALPHA * rate + (1.0 - RESTORE_EWMA_ALPHA) * prev,
                 None => rate,
@@ -1825,37 +1928,39 @@ impl SloTracker {
             PrefixPredClass::LruHit
         };
         let mut ingress_breached = false;
-        let predicted_ttft_ms = match state.evaluate_ingress(prompt_tokens, hint, now) {
-            Ok(est_ms) => {
-                if state.config.mode == SloMode::Auto && !state.auto.enforcing {
-                    let recovered = state.is_auto_load_recovered(now);
-                    state.auto.on_healthy(recovered);
+        let predicted_ttft_ms =
+            match state.evaluate_ingress(prompt_tokens, max_output_tokens, hint, now) {
+                Ok(est_ms) => {
+                    if state.config.mode == SloMode::Auto && !state.auto.enforcing {
+                        let recovered = state.is_auto_load_recovered(now);
+                        state.auto.on_healthy(recovered);
+                    }
+                    est_ms
                 }
-                est_ms
-            }
-            Err(reject) => match state.config.mode {
-                SloMode::Enforce if state.config.has_deadline() => {
-                    state.rejected_ingress = state.rejected_ingress.saturating_add(1);
-                    return Err(reject);
-                }
-                SloMode::Auto if state.config.has_deadline() => {
-                    if state.auto.on_breach(now, reject.est_ms, reject.budget_ms) {
+                Err(reject) => match state.config.mode {
+                    SloMode::Enforce if state.config.has_deadline() => {
                         state.rejected_ingress = state.rejected_ingress.saturating_add(1);
                         return Err(reject);
                     }
-                    ingress_breached = true;
-                    state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
-                    reject.est_ms
-                }
-                _ => {
-                    ingress_breached = true;
-                    state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
-                    reject.est_ms
-                }
-            },
-        };
+                    SloMode::Auto if state.config.has_deadline() => {
+                        if state.auto.on_breach(now, reject.est_ms, reject.budget_ms) {
+                            state.rejected_ingress = state.rejected_ingress.saturating_add(1);
+                            return Err(reject);
+                        }
+                        ingress_breached = true;
+                        state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
+                        reject.est_ms
+                    }
+                    _ => {
+                        ingress_breached = true;
+                        state.shadow_would_reject = state.shadow_would_reject.saturating_add(1);
+                        reject.est_ms
+                    }
+                },
+            };
 
         let (est_output, min_remaining_decode) = estimate_output_tokens(max_output_tokens);
+        let reserved_cells = state.reserved_cells_for(prompt_tokens, max_output_tokens);
         let generation = state.config_gen;
         let id = state.insert_entry(
             fresh_tokens,
@@ -1869,6 +1974,7 @@ impl SloTracker {
             pred_class,
             predicted_ttft_ms,
             now,
+            reserved_cells,
         );
         Ok(PrefillReserve {
             inner: Some(Arc::clone(&self.inner)),
@@ -1982,6 +2088,15 @@ impl SloTracker {
         let projected_ttft_ms =
             elapsed_ms + own_prefill_ms + decode_interference_ms + first_token_ms;
         if projected_ttft_ms > budget {
+            let has_other_in_flight = state.entries.iter().any(|e| exclude_id != Some(e.id));
+            let solo_own_ms = own_prefill_ms + first_token_ms;
+            if !has_other_in_flight
+                && exclude_id.is_some()
+                && solo_own_ms > budget
+                && elapsed_ms <= budget * 0.25
+            {
+                return None;
+            }
             let already_breached = exclude_id.is_some_and(|id| {
                 state
                     .entries
@@ -2016,7 +2131,7 @@ impl SloTracker {
             }
             let retry_after_ms = clamp_retry_ms(
                 state
-                    .est_slot_wait_ms(prefill_rate, exclude_id)
+                    .est_slot_wait_ms(prefill_rate, exclude_id, 0)
                     .max(own_prefill_ms)
                     .max(500.0),
             );
@@ -2099,7 +2214,8 @@ impl SloTracker {
             return;
         }
         let rate = raw_rate.clamp(MIN_MIXED_PREFILL_TOK_PER_S, MAX_MIXED_PREFILL_TOK_PER_S);
-        let overshoot = state.config.adaptive_chunk && total_ms > state.config.resolved_itl_target_ms();
+        let overshoot =
+            state.config.adaptive_chunk && total_ms > state.config.resolved_itl_target_ms();
         state.ewma_prefill_tok_per_s = Some(match state.ewma_prefill_tok_per_s {
             Some(prev) => {
                 // Pull prefill throughput down faster when a mixed tick actually overshoots the
@@ -2182,7 +2298,7 @@ impl SloTracker {
         let active_rows = state.entries.len().clamp(1, state.max_seqs.max(1));
         let active_decode_sessions = state.entries.iter().filter(|e| e.decoding).count() as u64;
         let prefill_rate = state.est_prefill_tok_per_s();
-        let queue_wait_ms = state.est_slot_wait_ms(prefill_rate, None);
+        let queue_wait_ms = state.est_slot_wait_ms(prefill_rate, None, 0);
         let snapshot = SloSnapshot {
             mode: u64::from(state.config.mode.as_u8()),
             enforcing_active: u64::from(state.enforcing_active()),
@@ -3478,7 +3594,11 @@ mod tests {
             .err()
             .expect("slow tier restore hint must count toward TTFT budget");
         assert_eq!(err.kind, SloRejectKind::IngressTtft);
-        assert!(err.est_ms > 1_900.0, "expected >=1900ms, got {}", err.est_ms);
+        assert!(
+            err.est_ms > 1_900.0,
+            "expected >=1900ms, got {}",
+            err.est_ms
+        );
         drop(g0);
     }
 
@@ -3557,7 +3677,12 @@ mod tests {
         // remaining prefill becomes exact 1,500 and predicted_hit -> actual_miss increments once.
         g.reconcile_after_restore(prompt.len(), 1_000);
         assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 1_500);
-        assert_eq!(tracker.prefix_calibration_report().predicted_hit_actual_miss, 1);
+        assert_eq!(
+            tracker
+                .prefix_calibration_report()
+                .predicted_hit_actual_miss,
+            1
+        );
 
         // Repeated reconciliation (e.g. eviction restart after full miss) maintains exact
         // invariant remaining_prefill = prompt_len - actual_reused with no double-counting.
@@ -3565,7 +3690,12 @@ mod tests {
         assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 2_500);
         g.reconcile_after_restore(prompt.len(), 0);
         assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 2_500);
-        assert_eq!(tracker.prefix_calibration_report().predicted_hit_actual_miss, 1);
+        assert_eq!(
+            tracker
+                .prefix_calibration_report()
+                .predicted_hit_actual_miss,
+            1
+        );
 
         // Cancellation / restore failure (Drop) clears everything back to 0 cleanly.
         drop(g);
@@ -3856,8 +3986,18 @@ mod tests {
 
         // Long-context prefill suddenly slows throughput (~2,200 tok/s) causing a mixed-tick ITL
         // overshoot -> chunk MUST tighten immediately (even 10 ms later, without waiting 250 ms!).
-        tracker.record_mixed_tick(576, Duration::from_millis(260), 8, Duration::from_millis(36));
-        tracker.record_mixed_tick(576, Duration::from_millis(260), 8, Duration::from_millis(36));
+        tracker.record_mixed_tick(
+            576,
+            Duration::from_millis(260),
+            8,
+            Duration::from_millis(36),
+        );
+        tracker.record_mixed_tick(
+            576,
+            Duration::from_millis(260),
+            8,
+            Duration::from_millis(36),
+        );
         let tightened = tracker
             .effective_prefill_chunk_cap_at(
                 PrefillTickContext {

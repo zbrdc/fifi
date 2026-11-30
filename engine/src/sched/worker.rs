@@ -177,6 +177,12 @@ struct Shared {
     moe_heat: Mutex<Option<crate::family::mem::moe_heat::MoeHeatReport>>,
     /// Optional telemetry for idle-session parking and semantic GDN anchors.
     session_park: OnceLock<Arc<crate::family::session_park::SessionParkTelemetry>>,
+    /// Whether `total_kv_cells` and `max_session_cells` have been published by the executor.
+    has_session_capacity: AtomicBool,
+    /// Total KV cells in the executor's shared pool.
+    total_kv_cells: AtomicUsize,
+    /// Maximum KV cells a single session can obtain on the device.
+    max_session_cells: AtomicUsize,
 }
 
 struct ActiveJob {
@@ -205,6 +211,29 @@ impl Shared {
             dormant: Mutex::new(None),
             moe_heat: Mutex::new(None),
             session_park: OnceLock::new(),
+            has_session_capacity: AtomicBool::new(false),
+            total_kv_cells: AtomicUsize::new(0),
+            max_session_cells: AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn sync_session_capacity(
+        &self,
+        bounds: Option<crate::family::executor::SessionCapacityBounds>,
+    ) {
+        match bounds {
+            Some(b) => {
+                self.total_kv_cells.store(b.total_cells, Ordering::Relaxed);
+                self.max_session_cells
+                    .store(b.max_session_cells, Ordering::Relaxed);
+                self.has_session_capacity.store(true, Ordering::Release);
+                self.slo
+                    .set_kv_capacity_cells(Some(b.total_cells.min(b.max_session_cells)));
+            }
+            None => {
+                self.has_session_capacity.store(false, Ordering::Release);
+                self.slo.set_kv_capacity_cells(None);
+            }
         }
     }
 
@@ -262,6 +291,11 @@ pub(crate) enum SubmitError {
     QueueFull,
     /// Opt-in SLO admission predicted a TTFT or TPOT violation at ingress.
     SloOverloaded(crate::sched::slo::SloReject),
+    /// Physical KV capacity cannot satisfy even a solo session for this request.
+    InsufficientCapacity {
+        message: String,
+        retry_after_secs: u64,
+    },
     /// A native failure or an executor panic stopped the engine. The server maps this to `Backend`.
     NativeFailed,
     /// The server maps this to `Backend`, like `NativeFailed`.
@@ -451,6 +485,29 @@ impl EngineHandle {
         // Reserve the queue ticket before `try_admit` so `queued > 0` is visible
         // to any concurrent `configure_slo` call before an SLO entry is created.
         let ticket = QueueTicket::reserve(&self.shared);
+        if self.shared.has_session_capacity.load(Ordering::Acquire) {
+            let total_cells = self.shared.total_kv_cells.load(Ordering::Relaxed);
+            let max_cells = self.shared.max_session_cells.load(Ordering::Relaxed);
+            if total_cells > 0
+                && job.prompt.len() < total_cells
+                && let Some(least) = crate::family::cell_pool::min_session_cells(
+                    job.prompt.len(),
+                    job.generation.remaining_tokens(),
+                    total_cells,
+                )
+                && least > max_cells
+            {
+                self.shared.admission.record_rejected();
+                return Err(SubmitError::InsufficientCapacity {
+                    message: format!(
+                        "insufficient KV capacity for {} prompt tokens (need at least {least} cells; \
+                         at most {max_cells} cells fit on device)",
+                        job.prompt.len()
+                    ),
+                    retry_after_secs: 1,
+                });
+            }
+        }
         let prompt_for_prefix = job.prefix_boundary.map(|_| job.prompt.as_slice());
         let reserve = self
             .shared
@@ -831,6 +888,10 @@ fn work<E, F>(
     if let Some(tel) = executor.session_park_telemetry_arc() {
         let _ = shared.session_park.set(tel);
     }
+    let max_seqs = executor.max_seqs();
+    shared.slo.set_max_seqs(max_seqs);
+    shared.sync_session_capacity(executor.session_capacity_bounds());
+    sync_prefix_catalog(shared, &executor);
     shared.set_state(EngineState::Ready);
     shared.clear_load_stage();
     // The engine reports its own prefix capability to the one-shot note: the
@@ -842,9 +903,6 @@ fn work<E, F>(
             spacing: executor.prefix_block_spacing(),
         }));
     }
-    let max_seqs = executor.max_seqs();
-    shared.slo.set_max_seqs(max_seqs);
-    sync_prefix_catalog(shared, &executor);
     if max_seqs > 1 {
         batch_worker::work(
             &mut executor,
@@ -960,6 +1018,7 @@ fn work<E, F>(
             &mut reserve,
         );
         *lock(&shared.running) = None;
+        shared.sync_session_capacity(executor.session_capacity_bounds());
         shared.set_state(next);
         *current = None;
     }

@@ -24,9 +24,9 @@ use crate::{
     family::{
         cell_pool::{
             CellLease, CellPool, CellRequest, CellRoom, INITIAL_CELLS, admission_room, even_share,
-            fit_planes, fund_growth, session_cells_or_queue,
+            fit_planes, fund_growth, min_session_cells, session_cells_or_queue,
         },
-        executor::{BatchPolicy, ExecutorOps, GenerationState},
+        executor::{BatchPolicy, ExecutorOps, GenerationState, SessionCapacityBounds},
         sampler::Sampler,
         session::{DecodeSession, Limits, SaveKind, StoreLimits, TokenStepper},
         session_park::{
@@ -493,12 +493,26 @@ impl<E: PartHost> PooledSessions<E> {
     /// Sizes the session's planes to `cells`: the old planes go to the card before the new ones
     /// are allocated, and the new planes start zeroed with no captured graph.
     fn resize(&mut self, session: &mut PooledSession<E::Part>, cells: usize) -> Result<()> {
-        let res = self.resize_inner(session, cells);
+        self.resize_for_request(session, cells, cells)
+    }
+
+    fn resize_for_request(
+        &mut self,
+        session: &mut PooledSession<E::Part>,
+        cells: usize,
+        min_cells: usize,
+    ) -> Result<()> {
+        let res = self.resize_inner(session, cells, min_cells.min(cells));
         self.sync_allocated_cells();
         self.map_alloc_err(res)
     }
 
-    fn resize_inner(&mut self, session: &mut PooledSession<E::Part>, cells: usize) -> Result<()> {
+    fn resize_inner(
+        &mut self,
+        session: &mut PooledSession<E::Part>,
+        cells: usize,
+        min_cells: usize,
+    ) -> Result<()> {
         {
             let mut inner = session.slot.inner.borrow_mut();
             inner.idle = false;
@@ -514,14 +528,7 @@ impl<E: PartHost> PooledSessions<E> {
                 .lease
                 .resize_for(cells, self.ceiling);
         }
-        let held_lease = session.slot.inner.borrow().lease.cells();
-        let needed_more = cells.saturating_sub(held_lease);
-        let needed_bytes = if cells > held_lease {
-            self.step.part_bytes_at(cells)
-        } else {
-            0
-        };
-        self.reclaim_idle_for_demand(needed_more, needed_bytes)?;
+        session.slot.inner.borrow_mut().idle = false;
         let resident = self
             .resident
             .as_ref()
@@ -531,39 +538,86 @@ impl<E: PartHost> PooledSessions<E> {
         } else {
             session.slot.inner.borrow().part.as_ref().map(E::part_cells)
         };
+        let held_bytes = held.map_or(0, |h| self.step.part_bytes_at(h));
+        let held_lease = session.slot.inner.borrow().lease.cells();
+        let needed_more = cells.saturating_sub(held_lease);
+        let needed_bytes = if cells > held_lease || held != Some(cells) {
+            self.step.part_bytes_at(cells).saturating_sub(held_bytes)
+        } else {
+            0
+        };
+        self.reclaim_idle_for_demand(needed_more, needed_bytes)?;
         if session.slot.inner.borrow().lease.cells() == cells && held == Some(cells) {
             return Ok(());
         }
         self.materialize_slot_if_needed(&session.slot, 0)?;
         self.deactivate()?;
-        let small = INITIAL_CELLS.min(self.ceiling);
+        while self.pool.free().saturating_add(held_lease) < cells
+            && self.reclaim_one_idle_or_warm_for_pressure()?
+        {}
+        let mut target = cells;
+        if self.pool.free().saturating_add(held_lease) < target && min_cells < target {
+            let avail = self.pool.free().saturating_add(held_lease);
+            if avail >= min_cells {
+                target = avail;
+            }
+        }
         session
             .slot
             .inner
             .borrow_mut()
             .lease
-            .resize_for(cells, self.ceiling)?;
+            .resize_for(target, self.ceiling)?;
         drop(session.slot.inner.borrow_mut().part.take());
-        match self.step.new_part(cells) {
-            Ok(part) => {
-                let mut inner = session.slot.inner.borrow_mut();
-                inner.part_id = next_serial();
-                inner.part = Some(part);
-                inner.valid_prefix = Arc::from([]);
-                Ok(())
-            }
-            Err(error) => {
-                // The planes could not be built: the session keeps the smallest planes it can,
-                // and its lease follows them.
-                let mut inner = session.slot.inner.borrow_mut();
-                inner.lease.resize(small);
-                inner.part_id = next_serial();
-                inner.valid_prefix = Arc::from([]);
-                inner.part = self.step.new_part(small).ok();
-                if inner.part.is_none() {
-                    inner.lease.resize(0);
+        while self
+            .free_device_bytes()
+            .is_some_and(|free| free < self.step.part_bytes_at(target))
+            && self.reclaim_one_idle_or_warm_for_pressure()?
+        {}
+        if let Some(free) = self.free_device_bytes()
+            && free < self.step.part_bytes_at(target)
+            && min_cells < target
+            && self.step.part_bytes_at(min_cells) <= free
+        {
+            let mut lo = min_cells;
+            let mut hi = target;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if self.step.part_bytes_at(mid) <= free {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
                 }
-                Err(error)
+            }
+            target = lo;
+            session.slot.inner.borrow_mut().lease.resize(target);
+        }
+        loop {
+            match self.step.new_part(target) {
+                Ok(part) => {
+                    let mut inner = session.slot.inner.borrow_mut();
+                    inner.part_id = next_serial();
+                    inner.part = Some(part);
+                    inner.valid_prefix = Arc::from([]);
+                    return Ok(());
+                }
+                Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
+                Err(EngError::MemoryPlan(_)) if target > min_cells => {
+                    target = min_cells;
+                    session.slot.inner.borrow_mut().lease.resize(target);
+                }
+                Err(error) => {
+                    // Release both lease and part on failure so a rejected request leaves zero
+                    // leaked cells or VRAM on the slot.
+                    let mut inner = session.slot.inner.borrow_mut();
+                    inner.lease.resize(0);
+                    inner.part_id = next_serial();
+                    inner.valid_prefix = Arc::from([]);
+                    inner.idle = true;
+                    drop(inner);
+                    self.track_idle_slot(&session.slot);
+                    return Err(error);
+                }
             }
         }
     }
@@ -607,7 +661,7 @@ impl<E: PartHost> PooledSessions<E> {
         // The old planes stay until the copy ends: the card must hold both.
         if let Some(free) = self.step.free_device_bytes()
             && free < self.step.part_bytes_at(cells)
-            && !self.warm_idle.is_empty()
+            && (!self.warm_idle.is_empty() || self.has_reclaimable_idle_slots())
             && let Err(err @ EngError::Backend { .. }) =
                 self.reclaim_idle_for_demand(0, self.step.part_bytes_at(cells))
         {
@@ -733,7 +787,7 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn reclaimable_idle_slots(&self) -> (usize, u64) {
-        if self.single || !PartHost::session_parking_armed(&self.step) {
+        if self.single {
             return (0, 0);
         }
         let mut cells = 0usize;
@@ -756,6 +810,36 @@ impl<E: PartHost> PooledSessions<E> {
             }
         }
         (cells, bytes)
+    }
+
+    fn idle_slot_cells_excluding(&self, exclude: &Rc<SeqSlot<E::Part>>) -> usize {
+        if self.single {
+            return 0;
+        }
+        let mut cells = 0usize;
+        for weak in &self.idle_slots {
+            if let Some(slot) = weak.upgrade()
+                && !Rc::ptr_eq(&slot, exclude)
+            {
+                let inner = slot.inner.borrow();
+                if inner.idle {
+                    cells = cells.saturating_add(inner.lease.cells());
+                }
+            }
+        }
+        cells
+    }
+
+    fn has_reclaimable_idle_slots(&self) -> bool {
+        if self.single {
+            return false;
+        }
+        self.idle_slots.iter().any(|weak| {
+            weak.upgrade().is_some_and(|slot| {
+                let inner = slot.inner.borrow();
+                inner.idle && (inner.part.is_some() || inner.lease.cells() > 0)
+            })
+        })
     }
 
     fn track_idle_slot(&mut self, slot: &Rc<SeqSlot<E::Part>>) {
@@ -1039,8 +1123,75 @@ impl<E: PartHost> PooledSessions<E> {
         Ok(true)
     }
 
+    fn reclaim_unparked_idle_slot(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<bool> {
+        if self.single {
+            return Ok(false);
+        }
+        if PartHost::session_parking_armed(&self.step) {
+            return self.reclaim_slot_resources(slot, ParkReason::MemoryPressure);
+        }
+        if let Err(err @ EngError::Backend { .. }) = self.materialize_slot_if_needed(slot, 0) {
+            return Err(err);
+        }
+        if self
+            .resident
+            .as_ref()
+            .is_some_and(|resident| Rc::ptr_eq(resident, slot))
+        {
+            self.deactivate()?;
+        }
+        let (has_part, cells) = {
+            let inner = slot.inner.borrow();
+            (inner.part.is_some(), inner.lease.cells())
+        };
+        if !has_part && cells == 0 {
+            slot.inner.borrow_mut().idle = true;
+            self.track_idle_slot(slot);
+            return Ok(false);
+        }
+        self.step.sync_for_reclaim()?;
+        let dropped_part = {
+            let mut inner = slot.inner.borrow_mut();
+            inner.lease.resize(0);
+            inner.idle = true;
+            inner.pending_target_cells = None;
+            inner.valid_prefix = Arc::from([]);
+            inner.part.take()
+        };
+        drop(dropped_part);
+        self.sync_allocated_cells();
+        self.track_idle_slot(slot);
+        Ok(true)
+    }
+
+    fn reclaim_one_idle_or_warm_for_pressure(&mut self) -> Result<bool> {
+        if self.single {
+            return Ok(false);
+        }
+        let mut candidate = None;
+        self.idle_slots.retain(|weak| {
+            let Some(slot) = weak.upgrade() else {
+                return false;
+            };
+            if candidate.is_none() {
+                let inner = slot.inner.borrow();
+                if inner.idle && (inner.part.is_some() || inner.lease.cells() > 0) {
+                    candidate = Some(Rc::clone(&slot));
+                }
+            }
+            true
+        });
+        if let Some(slot) = candidate {
+            return self.reclaim_unparked_idle_slot(&slot);
+        }
+        if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
+            return self.evict_one_warm_idle(0, ParkReason::MemoryPressure);
+        }
+        Ok(false)
+    }
+
     fn reclaim_idle_for_demand(&mut self, needed_cells: usize, needed_bytes: u64) -> Result<()> {
-        if self.single || !PartHost::session_parking_armed(&self.step) {
+        if self.single {
             return Ok(());
         }
         let mut live_idle = Vec::new();
@@ -1054,6 +1205,19 @@ impl<E: PartHost> PooledSessions<E> {
             }
             true
         });
+        if !PartHost::session_parking_armed(&self.step) {
+            for slot in live_idle {
+                let free_cells_short = self.pool.free() < needed_cells;
+                let free_vram_short = self
+                    .free_device_bytes()
+                    .is_some_and(|free| free < needed_bytes);
+                if !free_cells_short && !free_vram_short {
+                    break;
+                }
+                self.reclaim_unparked_idle_slot(&slot)?;
+            }
+            return Ok(());
+        }
         for slot in live_idle {
             self.reclaim_slot_resources(&slot, ParkReason::MemoryPressure)?;
         }
@@ -1134,6 +1298,16 @@ impl<E: PartHost> PooledSessions<E> {
         let parking = mode.is_armed();
         let anchoring = PartHost::semantic_anchors_armed(&self.step);
         if !parking && !anchoring {
+            if self.single {
+                return Ok(false);
+            }
+            if matches!(reason, ParkReason::Cancelled | ParkReason::MemoryPressure)
+                || cancel.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return self.reclaim_unparked_idle_slot(&st.slot);
+            }
+            st.slot.inner.borrow_mut().idle = true;
+            self.track_idle_slot(&st.slot);
             return Ok(false);
         }
         if mode == SessionParkMode::Auto && !self.single {
@@ -1168,10 +1342,23 @@ impl<E: PartHost> PooledSessions<E> {
             Ok(false)
         };
         let _ = self.park_telemetry.take_save_hint();
-        if !matches!(&save_res, Err(EngError::Backend { .. }))
-            && self.reclaim_slot_resources(&st.slot, reason)?
-        {
-            changed = true;
+        if !matches!(&save_res, Err(EngError::Backend { .. })) {
+            if parking {
+                if self.reclaim_slot_resources(&st.slot, reason)? {
+                    changed = true;
+                }
+            } else if !self.single {
+                if matches!(reason, ParkReason::Cancelled | ParkReason::MemoryPressure)
+                    || cancel.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    if self.reclaim_unparked_idle_slot(&st.slot)? {
+                        changed = true;
+                    }
+                } else {
+                    st.slot.inner.borrow_mut().idle = true;
+                    self.track_idle_slot(&st.slot);
+                }
+            }
         }
         match save_res {
             Ok(saved) => Ok(changed || saved),
@@ -1323,11 +1510,23 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn ensure_sized_if_pending(&mut self, st: &mut PooledSession<E::Part>) -> Result<()> {
-        let Some(target) = st.slot.inner.borrow_mut().pending_target_cells.take() else {
-            return Ok(());
-        };
-        self.resize(st, target)?;
-        self.reset(st)
+        let pending = st.slot.inner.borrow_mut().pending_target_cells.take();
+        if let Some(target) = pending {
+            self.resize(st, target)?;
+            return self.reset(st);
+        }
+        let missing_part = !self.single
+            && !self
+                .resident
+                .as_ref()
+                .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot))
+            && st.slot.inner.borrow().part.is_none();
+        if missing_part {
+            let small = INITIAL_CELLS.min(self.ceiling);
+            self.resize(st, small)?;
+            return self.reset(st);
+        }
+        Ok(())
     }
 
     fn restore_prefix_with_limit(
@@ -1526,23 +1725,32 @@ impl<E: PartHost> PooledSessions<E> {
                 serial: next_serial(),
             });
         }
-        let lease = match self.pool.lease_for(cells, self.ceiling) {
-            Ok(lease) => lease,
-            Err(error) => {
-                if !self.waiting.replace(true) {
-                    eprintln!(
-                        "{}: a request waits for a session: the pool holds {} of {} cells \
-                         free and the live sessions hold the rest; it runs when one finishes",
-                        E::LABEL,
-                        self.pool.free(),
-                        self.pool.total()
-                    );
+        let lease = loop {
+            match self.pool.lease_for(cells, self.ceiling) {
+                Ok(lease) => break lease,
+                Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
+                Err(error) => {
+                    if !self.waiting.replace(true) {
+                        eprintln!(
+                            "{}: a request waits for a session: the pool holds {} of {} cells \
+                             free and the live sessions hold the rest; it runs when one finishes",
+                            E::LABEL,
+                            self.pool.free(),
+                            self.pool.total()
+                        );
+                    }
+                    return Err(error);
                 }
-                return Err(error);
             }
         };
         self.waiting.set(false);
-        let part = self.step.new_part(cells)?;
+        let part = loop {
+            match self.step.new_part(cells) {
+                Ok(part) => break part,
+                Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
+                Err(error) => return Err(error),
+            }
+        };
         let session = PooledSession {
             core: DecodeSession::default(),
             serial: next_serial(),
@@ -1576,6 +1784,55 @@ impl<E: PartHost> PooledSessions<E> {
                 .warm_idle
                 .iter()
                 .any(|e| now.saturating_duration_since(e.idle_since) >= self.idle_timeout)
+    }
+
+    fn max_single_session_cells(&self) -> usize {
+        if self.ceiling == 0 {
+            return 0;
+        }
+        if self.single {
+            return self.ceiling;
+        }
+        let Some(free) = self.free_device_bytes() else {
+            return self.ceiling;
+        };
+        let initial = INITIAL_CELLS.min(self.ceiling);
+        let mut held_bytes = self.step.part_bytes_at(self.step.context_cells());
+        if let Some(idle) = &self.idle {
+            held_bytes = held_bytes.saturating_add(self.step.part_bytes_at(E::part_cells(idle)));
+        }
+        for weak in &self.live_slots {
+            if let Some(slot) = weak.upgrade()
+                && let Some(part) = slot.inner.borrow().part.as_ref()
+            {
+                held_bytes =
+                    held_bytes.saturating_add(self.step.part_bytes_at(E::part_cells(part)));
+            }
+        }
+        for entry in &self.warm_idle {
+            held_bytes =
+                held_bytes.saturating_add(self.step.part_bytes_at(E::part_cells(&entry.part)));
+        }
+        let usable = free
+            .saturating_add(held_bytes)
+            .saturating_sub(self.step.part_bytes_at(initial));
+        if self.step.part_bytes_at(1) > usable {
+            return 0;
+        }
+        if self.step.part_bytes_at(self.ceiling) <= usable {
+            return self.ceiling;
+        }
+        let mut lo = 1usize;
+        let mut hi = self.ceiling;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if self.step.part_bytes_at(mid) <= usable {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
     }
 
     #[cfg(test)]
@@ -1647,6 +1904,16 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
 
     fn reset(&mut self, st: &mut PooledSession<E::Part>) -> Result<()> {
         st.slot.inner.borrow_mut().pending_target_cells = None;
+        let missing_part = !self.single
+            && !self
+                .resident
+                .as_ref()
+                .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot))
+            && st.slot.inner.borrow().part.is_none();
+        if missing_part {
+            let small = INITIAL_CELLS.min(self.ceiling);
+            self.resize(st, small)?;
+        }
         self.materialize_slot_if_needed(&st.slot, 0)?;
         self.activate(&st.slot)?;
         st.slot.inner.borrow_mut().valid_prefix = Arc::from([]);
@@ -1668,10 +1935,11 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         self.last_restore_semantic = PartHost::session_parking_armed(&self.step);
         self.reclaim();
         st.slot.inner.borrow_mut().idle = false;
-        if self.effective_park_mode() != SessionParkMode::Auto {
+        if self.effective_park_mode() == SessionParkMode::Eager {
             self.reclaim_idle_for_demand(0, 0)?;
         }
         let warm_cells: usize = self.warm_idle.iter().map(|e| e.lease.cells()).sum();
+        let idle_cells = self.idle_slot_cells_excluding(&st.slot);
         let room = CellRoom {
             reachable: st
                 .slot
@@ -1679,7 +1947,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 .borrow()
                 .lease
                 .reachable()
-                .saturating_add(warm_cells),
+                .saturating_add(warm_cells)
+                .saturating_add(idle_cells),
             ceiling: self.ceiling,
             share: INITIAL_CELLS,
         };
@@ -1697,7 +1966,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             st.slot.inner.borrow_mut().pending_target_cells = Some(cells);
             return Ok(());
         }
-        self.resize(st, cells)?;
+        let least =
+            min_session_cells(prompt_tokens, completion_limit, self.ceiling).unwrap_or(cells);
+        self.resize_for_request(st, cells, least)?;
         self.reset(st)
     }
 
@@ -2021,6 +2292,13 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             || PartHost::semantic_anchors_armed(&self.step)
             || self.step.session_park_telemetry().is_some())
         .then(|| Arc::clone(&self.park_telemetry))
+    }
+
+    fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {
+        Some(SessionCapacityBounds {
+            total_cells: self.pool.total(),
+            max_session_cells: self.max_single_session_cells(),
+        })
     }
 }
 
@@ -3595,5 +3873,322 @@ mod tests {
         assert_eq!(engine.warm_idle.len(), 0);
         assert_eq!(tel.snapshot().park_cancelled, 1);
         assert_eq!(tel.snapshot().live_allocated_cells, 0);
+    }
+
+    struct VramPart {
+        cells: usize,
+        fed: usize,
+        last_tok: u32,
+        used: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl Drop for VramPart {
+        fn drop(&mut self) {
+            self.used
+                .fetch_sub(self.cells as u64, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct VramHost {
+        ceiling: usize,
+        running: VramPart,
+        used: Arc<std::sync::atomic::AtomicU64>,
+        budget: Arc<std::sync::atomic::AtomicU64>,
+        tel: Arc<SessionParkTelemetry>,
+    }
+
+    impl VramHost {
+        fn new(ceiling: usize, budget: u64) -> Self {
+            let used = Arc::new(std::sync::atomic::AtomicU64::new(ceiling as u64));
+            let budget = Arc::new(std::sync::atomic::AtomicU64::new(budget));
+            Self {
+                ceiling,
+                running: VramPart {
+                    cells: ceiling,
+                    fed: 0,
+                    last_tok: 0,
+                    used: Arc::clone(&used),
+                },
+                used,
+                budget,
+                tel: Arc::new(SessionParkTelemetry::default()),
+            }
+        }
+
+        fn alloc(&self, cells: usize) -> Result<VramPart> {
+            let need = cells as u64;
+            let cur = self.used.load(std::sync::atomic::Ordering::SeqCst);
+            let cap = self.budget.load(std::sync::atomic::Ordering::SeqCst);
+            if cur.saturating_add(need) > cap {
+                return Err(EngError::MemoryPlan(format!(
+                    "vram exhausted: used {cur} + need {need} > budget {cap}"
+                )));
+            }
+            self.used
+                .fetch_add(need, std::sync::atomic::Ordering::SeqCst);
+            Ok(VramPart {
+                cells,
+                fed: 0,
+                last_tok: 0,
+                used: Arc::clone(&self.used),
+            })
+        }
+    }
+
+    impl TokenStepper for VramHost {
+        const OPERATION: &'static str = "vram_host";
+
+        fn feed(&mut self, token: u32) -> Result<()> {
+            self.running.fed += 1;
+            self.running.last_tok = self.running.last_tok.wrapping_add(token).wrapping_add(1);
+            Ok(())
+        }
+
+        fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
+            self.feed(token)?;
+            let pick = ((self.running.last_tok as usize) % (VOCAB - 1)).max(1);
+            let pick = if pick == EOS as usize { 1 } else { pick };
+            let mut row = vec![0.0; VOCAB];
+            row[pick] = 4.0;
+            Ok(row)
+        }
+
+        fn fed(&self) -> usize {
+            self.running.fed
+        }
+
+        fn reset(&mut self) -> Result<()> {
+            self.running.fed = 0;
+            self.running.last_tok = 0;
+            Ok(())
+        }
+    }
+
+    impl ExecutorOps for VramHost {
+        type Session = DecodeSession;
+
+        fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
+            st.history()
+        }
+
+        fn reset(&mut self, st: &mut DecodeSession) -> Result<()> {
+            st.reset(self)
+        }
+
+        fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<()> {
+            let cells = self.running.cells;
+            st.prefill(self, toks, cells)
+        }
+
+        fn decode(
+            &mut self,
+            st: &mut DecodeSession,
+            generation: &mut GenerationState,
+        ) -> Result<DecodeBatch> {
+            let limits = Limits {
+                eos: &[EOS],
+                sampler_vocab: VOCAB,
+                context_limit: self.running.cells,
+            };
+            st.decode(self, generation, &limits)
+        }
+
+        fn boundary(&mut self, _st: &mut DecodeSession) {}
+    }
+
+    impl PartHost for VramHost {
+        type Part = VramPart;
+        const LABEL: &'static str = "vram_host";
+
+        fn check_sessions(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn context_cells(&self) -> usize {
+            self.running.cells
+        }
+
+        fn ceiling_cells(&self) -> usize {
+            self.ceiling
+        }
+
+        fn new_part(&mut self, cells: usize) -> Result<VramPart> {
+            self.alloc(cells)
+        }
+
+        fn swap_part(&mut self, part: &mut VramPart) {
+            std::mem::swap(&mut self.running, part);
+        }
+
+        fn grow_part(&mut self, part: &mut VramPart, cells: usize) -> Result<()> {
+            let mut bigger = self.alloc(cells)?;
+            bigger.fed = part.fed;
+            bigger.last_tok = part.last_tok;
+            *part = bigger;
+            Ok(())
+        }
+
+        fn part_cells(part: &VramPart) -> usize {
+            part.cells
+        }
+
+        fn part_fed(part: &VramPart) -> usize {
+            part.fed
+        }
+
+        fn part_bytes_at(&self, cells: usize) -> u64 {
+            cells as u64
+        }
+
+        fn free_device_bytes(&self) -> Option<u64> {
+            let cap = self.budget.load(std::sync::atomic::Ordering::SeqCst);
+            let cur = self.used.load(std::sync::atomic::Ordering::SeqCst);
+            Some(cap.saturating_sub(cur))
+        }
+
+        fn eos_ids(&self) -> Arc<[u32]> {
+            Arc::from([EOS])
+        }
+
+        fn sampler_vocab(&self) -> usize {
+            VOCAB
+        }
+
+        fn embedding_rows(&self) -> usize {
+            VOCAB
+        }
+
+        fn session_parking_armed(&self) -> bool {
+            false
+        }
+
+        fn semantic_anchors_armed(&self) -> bool {
+            false
+        }
+
+        fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
+            Some(&self.tel)
+        }
+    }
+
+    #[test]
+    fn off_mode_three_idle_sessions_reclaim_on_demand_and_unsatisfiable_resize_leaves_no_leaks() {
+        // Solo reference run to verify exact token parity for surviving decoders.
+        let active_prompt: Vec<u32> = (0..5_000).map(|i| ((i % 7) + 1) as u32).collect();
+        let ref_tokens = {
+            let host = VramHost::new(16_384, 32_768);
+            let (mut ref_eng, mut ref_s) =
+                PooledSessions::new(host, DecodeSession::default(), 4, false).expect("ref");
+            ref_eng
+                .reset_for_request(&mut ref_s, active_prompt.len(), Some(6), false)
+                .expect("ref reset");
+            ref_eng
+                .prefill(&mut ref_s, &active_prompt)
+                .expect("ref prefill");
+            let mut g = generation(6);
+            let mut out = Vec::new();
+            while out.len() < 6 {
+                let b = ref_eng.decode(&mut ref_s, &mut g).expect("ref decode");
+                out.extend(b.tokens);
+                if b.finish.is_some() {
+                    break;
+                }
+            }
+            out
+        };
+        assert_eq!(ref_tokens.len(), 6);
+
+        // Budget = 15,360 B (1,024 idle holder + up to 14,336 single-session cells; pool = 16,384).
+        let host = VramHost::new(16_384, 32_768);
+        let budget = Arc::clone(&host.budget);
+        let tel = Arc::clone(&host.tel);
+        let (mut engine, mut s1) =
+            PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
+        budget.store(15_360, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            engine.session_capacity_bounds(),
+            Some(SessionCapacityBounds {
+                total_cells: 16_384,
+                max_session_cells: 14_336,
+            })
+        );
+
+        let mut s2 = engine.new_session().expect("s2");
+        let mut s3 = engine.new_session().expect("s3");
+        let cancel = AtomicBool::new(false);
+        let wave0_prompt: Vec<u32> = (0..3_200).map(|i| ((i % 5) + 1) as u32).collect();
+
+        // 1. Leave three idle sessions occupying GPU cells with Honeycomb parking disabled (`Off`).
+        for s in [&mut s1, &mut s2, &mut s3] {
+            engine
+                .reset_for_request(s, wave0_prompt.len(), Some(4), false)
+                .expect("wave0 reset");
+            engine.prefill(s, &wave0_prompt).expect("wave0 prefill");
+            let mut g = generation(2);
+            let b = engine.decode(s, &mut g).expect("wave0 decode");
+            assert!(!b.tokens.is_empty());
+            engine
+                .park_idle_session(s, ParkReason::IdleTurnEnd, &cancel)
+                .expect("off idle mark");
+        }
+        assert!(engine.session_has_part(&s1) && engine.session_lease_cells(&s1) >= 3_204);
+        assert!(engine.session_has_part(&s2) && engine.session_lease_cells(&s2) >= 3_204);
+        assert!(engine.session_has_part(&s3) && engine.session_lease_cells(&s3) >= 3_204);
+        assert_eq!(tel.snapshot().reclaim_count_total, 0);
+
+        // 2. Active decoder `s4` arrives needing >= 5,006 cells; `Off` mode reclaims only the
+        //    idle sessions needed to fund `s4` without recording Honeycomb park events.
+        let mut s4 = engine.new_session().expect("s4");
+        engine
+            .reset_for_request(&mut s4, active_prompt.len(), Some(6), false)
+            .expect("s4 reclaims idle sessions on demand");
+        engine.prefill(&mut s4, &active_prompt).expect("s4 prefill");
+        let mut g4 = generation(6);
+        let mut s4_tokens = Vec::new();
+        let first_b = engine.decode(&mut s4, &mut g4).expect("s4 first token");
+        s4_tokens.extend(first_b.tokens);
+        assert_eq!(tel.snapshot().reclaim_count_total, 0);
+
+        // 3. Force the condition where `PooledSessions::resize` cannot obtain requested capacity
+        //    (`9,500` tokens while `s4` holds ~6,144 cells out of 14,336 usable VRAM).
+        let err = engine
+            .reset_for_request(&mut s1, 9_500, Some(8), false)
+            .expect_err("resize must refuse when active decoder holds remaining capacity");
+        assert!(matches!(err, EngError::MemoryPlan(_)), "{err:?}");
+        // Rejected request leaves zero leaked cells or session state!
+        assert_eq!(engine.session_lease_cells(&s1), 0);
+        assert!(!engine.session_has_part(&s1));
+        assert_eq!(engine.session_lease_cells(&s2), 0);
+        assert_eq!(engine.session_lease_cells(&s3), 0);
+        assert_eq!(
+            engine.pool.free(),
+            16_384 - engine.session_lease_cells(&s4),
+            "only active decoder s4 may hold cells after failed resize"
+        );
+
+        // 4. Existing decoder `s4` continues operating with exact output parity.
+        while s4_tokens.len() < 6 {
+            let b = engine.decode(&mut s4, &mut g4).expect("s4 decode cont");
+            s4_tokens.extend(b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(s4_tokens, ref_tokens);
+
+        // 5. Cancellation in `Off` mode immediately releases all leased session cells and VRAM.
+        engine
+            .park_idle_session(&mut s4, ParkReason::IdleTurnEnd, &cancel)
+            .expect("s4 idle");
+        engine
+            .reset_for_request(&mut s2, 2_000, Some(4), false)
+            .expect("s2 resize");
+        assert!(engine.session_lease_cells(&s2) >= 2_004);
+        let c_true = AtomicBool::new(true);
+        engine
+            .park_idle_session(&mut s2, ParkReason::Cancelled, &c_true)
+            .expect("s2 cancel");
+        assert_eq!(engine.session_lease_cells(&s2), 0);
+        assert!(!engine.session_has_part(&s2));
     }
 }

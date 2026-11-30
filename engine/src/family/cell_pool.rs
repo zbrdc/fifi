@@ -330,6 +330,47 @@ pub(crate) fn session_cells(request: CellRequest, room: CellRoom) -> Option<usiz
     Some(wanted.min(room.reachable).max(least))
 }
 
+/// Minimum cells a session must obtain before a request of `prompt` tokens and optional
+/// `completion` limit can start at all, or `None` when `prompt >= ceiling`.
+pub(crate) fn min_session_cells(
+    prompt: usize,
+    completion: Option<u32>,
+    ceiling: usize,
+) -> Option<usize> {
+    if ceiling == 0 || prompt >= ceiling {
+        return None;
+    }
+    let min_gen = completion
+        .map(|limit| limit as usize)
+        .unwrap_or(MIN_COMPLETION_CELLS)
+        .clamp(1, MIN_COMPLETION_CELLS);
+    Some(prompt.saturating_add(min_gen).min(ceiling))
+}
+
+/// Initial cell lease target requested by `PooledSessions::reset_for_request` for a prompt on an
+/// unconstrained pool of `ceiling` cells.
+pub(crate) fn target_session_cells(
+    prompt: usize,
+    completion: Option<u32>,
+    ceiling: usize,
+) -> usize {
+    if ceiling == 0 {
+        return 0;
+    }
+    session_cells(
+        CellRequest {
+            prompt,
+            completion: Some(admission_room(completion)),
+        },
+        CellRoom {
+            reachable: ceiling,
+            ceiling,
+            share: INITIAL_CELLS.min(ceiling),
+        },
+    )
+    .unwrap_or(ceiling)
+}
+
 /// [`session_cells`] as a refusal: a memory-plan error when the pool cannot fund the request yet.
 pub(crate) fn session_cells_or_queue(
     request: CellRequest,
