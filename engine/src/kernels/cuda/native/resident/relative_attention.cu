@@ -21,6 +21,9 @@ constexpr int kWarps = 8;
 constexpr int kThreads = kWarps * kWarp;
 constexpr int kColumns = kHeadDim / kWarp;
 constexpr float kScale = 0.08838834764831844f;  // 1 / sqrt(128)
+constexpr float kLog2E = 1.44269504088896340736f;
+constexpr float kLn2 = 0.69314718055994530942f;
+constexpr float kScaleLog2E = kScale * kLog2E;
 constexpr int kKvF32 = INFERENCE_CUDA_RELATIVE_KV_F32;
 constexpr int kKvF16 = INFERENCE_CUDA_RELATIVE_KV_F16;
 constexpr int kKvInt8 = INFERENCE_CUDA_RELATIVE_KV_INT8;
@@ -637,32 +640,65 @@ __device__ __forceinline__ void load_kv_sync(KvStage &dst, const Args &a, int k0
     }
 }
 
+__device__ __forceinline__ float fast_exp2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
 template <int Threads>
-__device__ __forceinline__ void load_kv_f16_async(KvStage &dst, const Args &a, int k0,
+__device__ __forceinline__ void load_kv_f16_async(KvStage &dst, const Args &a, int slot0,
                                                   int kv_head) {
-    for (int i = threadIdx.x; i < kTileKeys * (kHeadDim / 8); i += Threads) {
-        const int key = i / (kHeadDim / 8), c = 8 * (i % (kHeadDim / 8));
-        const size_t slot = size_t((k0 + key) % a.capacity);
-        const size_t elem = (slot * a.kv_heads + kv_head) * kHeadDim + c;
-        cp_async16(smem_addr(&dst.k[key][c]), static_cast<const __half *>(a.keys) + elem, 16);
-        cp_async16(smem_addr(&dst.v[key][c]), static_cast<const __half *>(a.values) + elem, 16);
+    if (slot0 + kTileKeys <= a.capacity) {
+        for (int i = threadIdx.x; i < kTileKeys * (kHeadDim / 8); i += Threads) {
+            const int key = i / (kHeadDim / 8), c = 8 * (i % (kHeadDim / 8));
+            const size_t slot = size_t(slot0 + key);
+            const size_t elem = (slot * a.kv_heads + kv_head) * kHeadDim + c;
+            cp_async16(smem_addr(&dst.k[key][c]), static_cast<const __half *>(a.keys) + elem, 16);
+            cp_async16(smem_addr(&dst.v[key][c]), static_cast<const __half *>(a.values) + elem, 16);
+        }
+    } else if (a.capacity >= kTileKeys) {
+        for (int i = threadIdx.x; i < kTileKeys * (kHeadDim / 8); i += Threads) {
+            const int key = i / (kHeadDim / 8), c = 8 * (i % (kHeadDim / 8));
+            const int s = slot0 + key;
+            const size_t slot = size_t(s >= a.capacity ? s - a.capacity : s);
+            const size_t elem = (slot * a.kv_heads + kv_head) * kHeadDim + c;
+            cp_async16(smem_addr(&dst.k[key][c]), static_cast<const __half *>(a.keys) + elem, 16);
+            cp_async16(smem_addr(&dst.v[key][c]), static_cast<const __half *>(a.values) + elem, 16);
+        }
+    } else {
+        for (int i = threadIdx.x; i < kTileKeys * (kHeadDim / 8); i += Threads) {
+            const int key = i / (kHeadDim / 8), c = 8 * (i % (kHeadDim / 8));
+            const size_t slot = size_t((slot0 + key) % a.capacity);
+            const size_t elem = (slot * a.kv_heads + kv_head) * kHeadDim + c;
+            cp_async16(smem_addr(&dst.k[key][c]), static_cast<const __half *>(a.keys) + elem, 16);
+            cp_async16(smem_addr(&dst.v[key][c]), static_cast<const __half *>(a.values) + elem, 16);
+        }
     }
 }
 
 template <int Threads>
-__device__ __forceinline__ void load_kv_int8_async(RawInt8Stage &dst, const Args &a, int k0,
+__device__ __forceinline__ void load_kv_int8_async(RawInt8Stage &dst, const Args &a, int slot0,
                                                    int kv_head) {
     constexpr int kCodeChunks = kHeadDim / 16;
+    auto slot_of = [&](int key) -> size_t {
+        if (slot0 + kTileKeys <= a.capacity) return size_t(slot0 + key);
+        if (a.capacity >= kTileKeys) {
+            const int s = slot0 + key;
+            return size_t(s >= a.capacity ? s - a.capacity : s);
+        }
+        return size_t((slot0 + key) % a.capacity);
+    };
     for (int i = threadIdx.x; i < kTileKeys * kCodeChunks; i += Threads) {
         const int key = i / kCodeChunks, off = 16 * (i % kCodeChunks);
-        const size_t slot = size_t((k0 + key) % a.capacity);
+        const size_t slot = slot_of(key);
         cp_async16(smem_addr(&dst.kc[key][off]),
                    int8_codes_ptr(a.keys, slot, a.kv_heads, kv_head) + off, 16);
         cp_async16(smem_addr(&dst.vc[key][off]),
                    int8_codes_ptr(a.values, slot, a.kv_heads, kv_head) + off, 16);
     }
     for (int key = threadIdx.x; key < kTileKeys; key += Threads) {
-        const size_t slot = size_t((k0 + key) % a.capacity);
+        const size_t slot = slot_of(key);
         cp_async8(smem_addr(&dst.ks[key][0]),
                   int8_scales_ptr(a.keys, a.capacity, slot, a.kv_heads, kv_head), 8);
         cp_async8(smem_addr(&dst.vs[key][0]),
@@ -753,6 +789,68 @@ __device__ __forceinline__ void softmax_and_pv(const KvStage &kv, float (&s)[kTi
         }
     }
 }
+
+/* Phase-1 log2-scaled softmax + P@V: operates on raw (unscaled) MMA scores `s`, keeping `peak`
+ * in log2-scaled units (`kScaleLog2E`) to fuse `kScale * log2(e)` into one FFMA + MUFU.EX2. */
+template <bool Masked>
+__device__ __forceinline__ void softmax_and_pv_fast(const KvStage &kv, float (&s)[kTileKeys / 8][4],
+                                                    float (&peak)[2], float (&mass)[2],
+                                                    float (&acc)[kHeadDim / 8][4], int lane) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        float top = -INFINITY;
+#pragma unroll
+        for (int n = 0; n < kTileKeys / 8; ++n) {
+            top = fmaxf(top, fmaxf(s[n][2 * i], s[n][2 * i + 1]));
+        }
+        top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 1));
+        top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 2));
+        if constexpr (Masked) {
+            top = (top == -INFINITY) ? -INFINITY : (top * kScaleLog2E);
+        } else {
+            top *= kScaleLog2E;
+        }
+        if (top > peak[i]) {
+            const float correction = peak[i] == -INFINITY ? 0.f : fast_exp2(peak[i] - top);
+            peak[i] = top;
+            mass[i] *= correction;
+#pragma unroll
+            for (int n = 0; n < kHeadDim / 8; ++n) {
+                acc[n][2 * i] *= correction;
+                acc[n][2 * i + 1] *= correction;
+            }
+        }
+        const float next = peak[i];
+#pragma unroll
+        for (int n = 0; n < kTileKeys / 8; ++n) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                float &x = s[n][2 * i + e];
+                if constexpr (Masked) {
+                    x = (x == -INFINITY) ? 0.f : fast_exp2(fmaf(x, kScaleLog2E, -next));
+                } else {
+                    x = fast_exp2(fmaf(x, kScaleLog2E, -next));
+                }
+                mass[i] += x;
+            }
+        }
+    }
+#pragma unroll
+    for (int kk = 0; kk < kTileKeys / 16; ++kk) {
+        const unsigned p[4] = {pack_half2(s[2 * kk][0], s[2 * kk][1]),
+                               pack_half2(s[2 * kk][2], s[2 * kk][3]),
+                               pack_half2(s[2 * kk + 1][0], s[2 * kk + 1][1]),
+                               pack_half2(s[2 * kk + 1][2], s[2 * kk + 1][3])};
+        const int m = lane / 8, key = 16 * kk + 8 * (m % 2) + lane % 8;
+#pragma unroll
+        for (int np = 0; np < kHeadDim / 16; ++np) {
+            unsigned v[4];
+            ldsm_x4_trans(smem_addr(&kv.v[key][16 * np + 8 * (m / 2)]), v);
+            mma_16816(acc[2 * np], p, v[0], v[1]);
+            mma_16816(acc[2 * np + 1], p, v[2], v[3]);
+        }
+    }
+}
 #endif
 
 template <int H, int Fmt>
@@ -770,28 +868,27 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
     const int h_local = warp / kHeadWarps, w_row = warp % kHeadWarps;
     const int head = blockIdx.x * H + h_local, kv_head = head / (a.query_heads / a.kv_heads);
     const int row0 = blockIdx.y * kTileQueries, rows = min(kTileQueries, count - row0);
-    const int channels = a.query_heads * kHeadDim, kv_channels = a.kv_heads * kHeadDim;
-    const int kv_stride = row_stride(input_stride, kv_channels);
-    // The thread's two rows of the warp's 16: g and g + 8.
-    int row[2];
-    bool live[2], placed[2];
-    const float *q_row[2], *rel_row[2];
+    const int channels = a.query_heads * kHeadDim;
+
+    /* Load Q into registers and verify position placement; keep row/live/placed/rf out of
+     * live registers during the long Phase-1 key loop to avoid register spilling in H=3. */
+    unsigned qf[kHeadDim / 16][4];
+    {
+        bool live[2];
+        const float *q_row[2];
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        row[i] = row0 + 16 * w_row + g + 8 * i;
-        live[i] = row[i] < count;
-        placed[i] = live[i] && a.pos[size_t(row[i]) * row_stride(input_stride, 1)] == first + row[i];
-        if (live[i] && !placed[i] && head == 0 && t == 0) {
-            atomicOr(a.status + row[i], INFERENCE_CUDA_STATUS_INVALID_STEP_STATE);
+        for (int i = 0; i < 2; ++i) {
+            const int r = row0 + 16 * w_row + g + 8 * i;
+            live[i] = r < count;
+            const bool placed =
+                live[i] && a.pos[size_t(r) * row_stride(input_stride, 1)] == first + r;
+            if (live[i] && !placed && head == 0 && t == 0) {
+                atomicOr(a.status + r, INFERENCE_CUDA_STATUS_INVALID_STEP_STATE);
+            }
+            q_row[i] = a.q + size_t(r) * row_stride(query_stride, channels) + head * kHeadDim;
         }
-        q_row[i] = a.q + size_t(row[i]) * row_stride(query_stride, channels) + head * kHeadDim;
-        rel_row[i] = a.relative +
-                     size_t(row[i]) * row_stride(query_stride, a.query_heads * a.relative_dims) +
-                     head * a.relative_dims;
+        load_rows<kHeadDim / 16>(q_row, live, kHeadDim, qf);
     }
-    unsigned qf[kHeadDim / 16][4], rf[kRelSteps][4];
-    load_rows<kHeadDim / 16>(q_row, live, kHeadDim, qf);
-    load_rows<kRelSteps>(rel_row, live, a.relative_dims, rf);
 
     float peak[2] = {-INFINITY, -INFINITY}, mass[2] = {0.f, 0.f};
     float acc[kHeadDim / 8][4] = {};
@@ -817,20 +914,22 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
                         const int j = 8 * n + 2 * t + e;
-                        float &x = s[n][2 * i + e];
-                        x = (pos - (k0 + j) < a.capacity) ? kScale * x : -INFINITY;
+                        if (pos - (k0 + j) >= a.capacity) s[n][2 * i + e] = -INFINITY;
                     }
                 }
             }
-            softmax_and_pv<true>(kv, s, peak, mass, acc, lane);
+            softmax_and_pv_fast<true>(kv, s, peak, mass, acc, lane);
         } else {
-#pragma unroll
-            for (int n = 0; n < kTileKeys / 8; ++n) {
-#pragma unroll
-                for (int c = 0; c < 4; ++c) s[n][c] *= kScale;
-            }
-            softmax_and_pv<false>(kv, s, peak, mass, acc, lane);
+            softmax_and_pv_fast<false>(kv, s, peak, mass, acc, lane);
         }
+    };
+
+    auto advance_slot = [&](int slot) -> int {
+        slot += kTileKeys;
+        if (slot >= a.capacity) {
+            slot = (a.capacity >= kTileKeys) ? (slot - a.capacity) : (slot % a.capacity);
+        }
+        return slot;
     };
 
     if (n_fast > 0) {
@@ -843,15 +942,16 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
         const bool f16_async = false;
         const bool int8_async = false;
 #endif
+        int slot_cur = oldest % a.capacity;
         if (f16_async) {
-            load_kv_f16_async<kTileThreads>(sm.kv0, a, oldest, kv_head);
+            load_kv_f16_async<kTileThreads>(sm.kv0, a, slot_cur, kv_head);
             cp_async_commit();
             for (int step = 0; step < n_fast; ++step) {
                 const int k0 = oldest + step * kTileKeys;
                 const bool use0 = (step & 1) == 0;
                 if (step + 1 < n_fast) {
-                    load_kv_f16_async<kTileThreads>(use0 ? sm.kv1 : sm.kv0, a, k0 + kTileKeys,
-                                                    kv_head);
+                    slot_cur = advance_slot(slot_cur);
+                    load_kv_f16_async<kTileThreads>(use0 ? sm.kv1 : sm.kv0, a, slot_cur, kv_head);
                     cp_async_commit();
                     cp_async_wait_one();
                 } else {
@@ -862,7 +962,7 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
                 __syncthreads();
             }
         } else if (int8_async) {
-            load_kv_int8_async<kTileThreads>(sm.raw_int8, a, oldest, kv_head);
+            load_kv_int8_async<kTileThreads>(sm.raw_int8, a, slot_cur, kv_head);
             cp_async_commit();
             cp_async_wait_all();
             __syncthreads();
@@ -871,7 +971,8 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
             for (int step = 0; step < n_fast; ++step) {
                 const int k0 = oldest + step * kTileKeys;
                 if (step + 1 < n_fast) {
-                    load_kv_int8_async<kTileThreads>(sm.raw_int8, a, k0 + kTileKeys, kv_head);
+                    slot_cur = advance_slot(slot_cur);
+                    load_kv_int8_async<kTileThreads>(sm.raw_int8, a, slot_cur, kv_head);
                     cp_async_commit();
                 }
                 run_fast_stage(sm.kv0, k0);
@@ -885,6 +986,7 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
                 }
             }
         } else {
+            const int kv_stride = row_stride(input_stride, a.kv_heads * kHeadDim);
             for (int step = 0; step < n_fast; ++step) {
                 const int k0 = oldest + step * kTileKeys;
                 load_kv_sync<Fmt, kTileThreads>(sm.kv0, a, k0, first, last, kv_head, kv_stride);
@@ -893,111 +995,138 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
                 __syncthreads();
             }
         }
+        /* Convert Phase-1 log2-scaled peaks back to natural-log units for Phase 2 and sink. */
+        if (peak[0] > -INFINITY) peak[0] *= kLn2;
+        if (peak[1] > -INFINITY) peak[1] *= kLn2;
     }
 
     // Phase 2: tiles overlapping the relative-bias window or the staged rows of this tile.
-    for (int k0 = oldest + n_fast * kTileKeys; k0 <= last; k0 += kTileKeys) {
-        load_kv_sync<Fmt, kTileThreads>(sm.kv0, a, k0, first, last, kv_head, kv_stride);
-        const int d_lo = first + row0 - k0 - (kTileKeys - 1);
-        const bool has_bias = d_lo < a.relative_extent;
-        if (has_bias) {
-            for (int i = threadIdx.x; i < kSliceRows * 16 * kRelSteps; i += kTileThreads) {
-                const int j = i % kSliceRows, l = i / kSliceRows, d = d_lo + j;
-                const bool on = l < a.relative_dims && d >= 0 && d < a.relative_extent;
-                sm.rel.table[j][l] =
-                    __float2half_rn(on ? a.table[size_t(l) * a.relative_extent + d] : 0.f);
+    const int k_phase2_start = oldest + n_fast * kTileKeys;
+    if (k_phase2_start <= last) {
+        const int kv_stride = row_stride(input_stride, a.kv_heads * kHeadDim);
+        unsigned rf[kRelSteps][4];
+        {
+            bool live[2];
+            const float *rel_row[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int r = row0 + 16 * w_row + g + 8 * i;
+                live[i] = r < count;
+                rel_row[i] =
+                    a.relative +
+                    size_t(r) * row_stride(query_stride, a.query_heads * a.relative_dims) +
+                    head * a.relative_dims;
             }
+            load_rows<kRelSteps>(rel_row, live, a.relative_dims, rf);
         }
-        __syncthreads();
 
-        float s[kTileKeys / 8][4] = {};
-        compute_scores_ldsm(sm.kv0, qf, s, lane);
+        for (int k0 = k_phase2_start; k0 <= last; k0 += kTileKeys) {
+            load_kv_sync<Fmt, kTileThreads>(sm.kv0, a, k0, first, last, kv_head, kv_stride);
+            const int d_lo = first + row0 - k0 - (kTileKeys - 1);
+            const bool has_bias = d_lo < a.relative_extent;
+            if (has_bias) {
+                for (int i = threadIdx.x; i < kSliceRows * 16 * kRelSteps; i += kTileThreads) {
+                    const int j = i % kSliceRows, l = i / kSliceRows, d = d_lo + j;
+                    const bool on = l < a.relative_dims && d >= 0 && d < a.relative_extent;
+                    sm.rel.table[j][l] =
+                        __float2half_rn(on ? a.table[size_t(l) * a.relative_extent + d] : 0.f);
+                }
+            }
+            __syncthreads();
 
-        if (has_bias) {
+            float s[kTileKeys / 8][4] = {};
+            compute_scores_ldsm(sm.kv0, qf, s, lane);
+
+            if (has_bias) {
 #pragma unroll
-            for (int pass = 0; pass < kBiasPasses; ++pass) {
-                const int pass_lo = pass * kBiasSlots;
-                const int pass_hi = pass_lo + kBiasSlots;
-                if (warp >= pass_lo && warp < pass_hi) {
-                    const int slot = warp - pass_lo;
-                    float b[kBiasCols / 8][4] = {};
+                for (int pass = 0; pass < kBiasPasses; ++pass) {
+                    const int pass_lo = pass * kBiasSlots;
+                    const int pass_hi = pass_lo + kBiasSlots;
+                    if (warp >= pass_lo && warp < pass_hi) {
+                        const int slot = warp - pass_lo;
+                        float b[kBiasCols / 8][4] = {};
 #pragma unroll
-                    for (int n = 0; n < kBiasCols / 8; ++n) {
-                        const __half *tr = sm.rel.table[16 * w_row + 8 * n + g];
+                        for (int n = 0; n < kBiasCols / 8; ++n) {
+                            const __half *tr = sm.rel.table[16 * w_row + 8 * n + g];
 #pragma unroll
-                        for (int rs = 0; rs < kRelSteps; ++rs) {
-                            mma_16816(b[n], rf[rs],
-                                      *reinterpret_cast<const unsigned *>(tr + 16 * rs + 2 * t),
-                                      *reinterpret_cast<const unsigned *>(tr + 16 * rs + 2 * t + 8));
+                            for (int rs = 0; rs < kRelSteps; ++rs) {
+                                mma_16816(b[n], rf[rs],
+                                          *reinterpret_cast<const unsigned *>(tr + 16 * rs + 2 * t),
+                                          *reinterpret_cast<const unsigned *>(tr + 16 * rs + 2 * t + 8));
+                            }
                         }
-                    }
 #pragma unroll
-                    for (int n = 0; n < kBiasCols / 8; ++n) {
-                        *reinterpret_cast<float2 *>(&sm.rel.bias[slot][g][8 * n + 2 * t]) =
-                            make_float2(b[n][0], b[n][1]);
-                        *reinterpret_cast<float2 *>(&sm.rel.bias[slot][g + 8][8 * n + 2 * t]) =
-                            make_float2(b[n][2], b[n][3]);
-                    }
-                    __syncwarp();
+                        for (int n = 0; n < kBiasCols / 8; ++n) {
+                            *reinterpret_cast<float2 *>(&sm.rel.bias[slot][g][8 * n + 2 * t]) =
+                                make_float2(b[n][0], b[n][1]);
+                            *reinterpret_cast<float2 *>(&sm.rel.bias[slot][g + 8][8 * n + 2 * t]) =
+                                make_float2(b[n][2], b[n][3]);
+                        }
+                        __syncwarp();
 #pragma unroll
-                    for (int i = 0; i < 2; ++i) {
-                        const int r = g + 8 * i, pos = first + row0 + 16 * w_row + r;
+                        for (int i = 0; i < 2; ++i) {
+                            const int r = g + 8 * i, pos = first + row0 + 16 * w_row + r;
 #pragma unroll
-                        for (int n = 0; n < kTileKeys / 8; ++n) {
+                            for (int n = 0; n < kTileKeys / 8; ++n) {
 #pragma unroll
-                            for (int e = 0; e < 2; ++e) {
-                                const int j = 8 * n + 2 * t + e, distance = pos - (k0 + j);
-                                float &x = s[n][2 * i + e];
-                                x = distance >= 0 && distance < a.capacity && k0 + j <= last
-                                        ? fmaf(kScale, x,
-                                               sm.rel.bias[slot][r][kTileKeys - 1 + r - j])
-                                        : -INFINITY;
+                                for (int e = 0; e < 2; ++e) {
+                                    const int j = 8 * n + 2 * t + e, distance = pos - (k0 + j);
+                                    float &x = s[n][2 * i + e];
+                                    x = distance >= 0 && distance < a.capacity && k0 + j <= last
+                                            ? fmaf(kScale, x,
+                                                   sm.rel.bias[slot][r][kTileKeys - 1 + r - j])
+                                            : -INFINITY;
+                                }
                             }
                         }
                     }
+                    if (pass + 1 < kBiasPasses) __syncthreads();
                 }
-                if (pass + 1 < kBiasPasses) __syncthreads();
-            }
-        } else {
+            } else {
 #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const int r = g + 8 * i, pos = first + row0 + 16 * w_row + r;
+                for (int i = 0; i < 2; ++i) {
+                    const int r = g + 8 * i, pos = first + row0 + 16 * w_row + r;
 #pragma unroll
-                for (int n = 0; n < kTileKeys / 8; ++n) {
+                    for (int n = 0; n < kTileKeys / 8; ++n) {
 #pragma unroll
-                    for (int e = 0; e < 2; ++e) {
-                        const int j = 8 * n + 2 * t + e, distance = pos - (k0 + j);
-                        float &x = s[n][2 * i + e];
-                        x = distance >= 0 && distance < a.capacity && k0 + j <= last
-                                ? kScale * x
-                                : -INFINITY;
+                        for (int e = 0; e < 2; ++e) {
+                            const int j = 8 * n + 2 * t + e, distance = pos - (k0 + j);
+                            float &x = s[n][2 * i + e];
+                            x = distance >= 0 && distance < a.capacity && k0 + j <= last
+                                    ? kScale * x
+                                    : -INFINITY;
+                        }
                     }
                 }
             }
-        }
 
-        softmax_and_pv<true>(sm.kv0, s, peak, mass, acc, lane);
-        __syncthreads();
+            softmax_and_pv<true>(sm.kv0, s, peak, mass, acc, lane);
+            __syncthreads();
+        }
     }
 
     // The sink joins the denominator once; the gate scales each output.
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
+        const int r = row0 + 16 * w_row + g + 8 * i;
+        const bool live = r < count;
+        const bool placed =
+            live && a.pos[size_t(r) * row_stride(input_stride, 1)] == first + r;
         float total = mass[i];
         total += __shfl_xor_sync(0xffffffffu, total, 1);
         total += __shfl_xor_sync(0xffffffffu, total, 2);
-        if (!live[i]) continue;
-        float *out = a.out + size_t(row[i]) * channels + head * kHeadDim;
-        if (!placed[i]) {
+        if (!live) continue;
+        float *out = a.out + size_t(r) * channels + head * kHeadDim;
+        if (!placed) {
 #pragma unroll
             for (int n = 0; n < kHeadDim / 8; ++n) out[8 * n + 2 * t] = out[8 * n + 2 * t + 1] = 0.f;
             continue;
         }
-        const float sink = a.sinks[size_t(row[i]) * row_stride(side_stride, a.query_heads) + head];
+        const float sink = a.sinks[size_t(r) * row_stride(side_stride, a.query_heads) + head];
         const float top = fmaxf(peak[i], sink);
         const float keep = expf(peak[i] - top);
         const float denominator = fmaf(total, keep, expf(sink - top));
-        const float *gates = a.gates + size_t(row[i]) * row_stride(side_stride, channels) + head * kHeadDim;
+        const float *gates = a.gates + size_t(r) * row_stride(side_stride, channels) + head * kHeadDim;
         bool bad = !isfinite(sink);
 #pragma unroll
         for (int n = 0; n < kHeadDim / 8; ++n) {
@@ -1011,7 +1140,7 @@ __global__ void __launch_bounds__(H * kHeadWarps * kWarp)
                 out[d] = result;
             }
         }
-        if (bad) atomicOr(a.status + row[i], INFERENCE_CUDA_STATUS_INVALID_STEP_STATE);
+        if (bad) atomicOr(a.status + r, INFERENCE_CUDA_STATUS_INVALID_STEP_STATE);
     }
 #else
     // Never launched below sm_75 (the entry checks the loaded code); refuse the tile if it is.
@@ -1329,8 +1458,7 @@ __global__ void relative_attention_combine(Args a, const float *split_scratch, i
 }
 
 #if __CUDA_ARCH__ >= 800
-constexpr float kLog2e = 1.4426950408889634f;
-constexpr float kLn2 = 0.6931471805599453f;
+constexpr float kLog2e = kLog2E;
 
 // Converts 4 packed signed int8 codes to two __half2 (lo = [b0, b1], hi = [b2, b3]) scaled by s2.
 // Exact for all int8 in [-128, 127]: (x ^ 0x80) in [0, 255]; OR with 0x6400 gives fp16(1152 + x).
