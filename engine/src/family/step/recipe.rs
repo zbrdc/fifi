@@ -517,6 +517,12 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn depth_site(&self) -> Result<DepthSite<'_, D>, EngError> {
         unsupported(self.family(), "a depth-attention residual site")
     }
+    /// Whether a depth-attention half mixes its own multi-role/banked inputs inside
+    /// [`Self::relative`] or [`Self::stacked_routed`] instead of running the walk's single-row
+    /// `mix_read`. Defaults to `false`.
+    fn depth_custom_read(&self, _visit: usize, _half: Half, _n: usize) -> bool {
+        false
+    }
     /// Called after every stage of every half.
     fn tap(&self, _visit: usize, _half: Half, _stage: Stage) -> Result<(), EngError> {
         Ok(())
@@ -654,6 +660,9 @@ impl<M: Model> Visits for Walk<'_, M> {
                 (mixed.input.range(0, n * h * 4)?, None)
             }
             Site::DepthAttention { queries, seal, .. } => {
+                if m.depth_custom_read(visit, half, n) {
+                    return m.tap(visit, half, Stage::Read);
+                }
                 let site = m.depth_site()?;
                 let (plane, blocks) = site_at(&site, visit)?;
                 // The forward half reads after the mixer half's seal.
@@ -840,6 +849,9 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 (D::buffer_range(cur, 0, n * h * 4)?, branch)
             }
             Site::DepthAttention { queries, seal, .. } => {
+                if m.depth_custom_read(visit, half, n) {
+                    return m.tap(visit, half, Stage::Read);
+                }
                 let site = m.depth_site()?;
                 let (plane, blocks) = site_at(&site, visit)?;
                 // The forward half reads after the mixer half's seal.

@@ -7,7 +7,8 @@ use super::{
 use crate::{
     EngError,
     kernels::cuda::{
-        CudaContext, DeviceEvent, DeviceRange, resident::inkling_controller::Arithmetic,
+        CudaContext, DeviceEvent, DeviceRange, DeviceStream,
+        resident::inkling_controller::Arithmetic,
     },
 };
 
@@ -210,6 +211,57 @@ impl DenseStep {
         (eps, arithmetic, keep, event_sync): (f32, Arithmetic, &[usize], bool),
     ) -> Result<Option<(Vec<[Vec<f32>; N]>, Option<DeviceRange<'a>>, Option<&'a DeviceEvent>)>, EngError>
     {
+        self.controlled_attention_device_batch_impl(
+            context,
+            None,
+            (rows, (first, count)),
+            controllers,
+            weights,
+            (eps, arithmetic, keep, event_sync),
+        )
+    }
+
+    /// Single-stream [`Self::controlled_attention_device_batch`] executing directly on `stream`:
+    /// when `host_widths` are all zero, skips recording `sidecar_ready` and defers health check to
+    /// [`Self::finish_device_health_on`]. Returns `(host, side, deferred_health)`.
+    #[allow(clippy::type_complexity)]
+    pub(in crate::family::inkling2::cuda_projection) fn controlled_attention_device_batch_on<
+        'a,
+        const N: usize,
+    >(
+        &'a self,
+        context: &CudaContext,
+        stream: &DeviceStream,
+        (rows, (first, count)): (&ControlledRows<'_>, (usize, usize)),
+        controllers: [ControllerWeights<'a>; 3],
+        weights: [Option<ResidentProjection<'a>>; N],
+        (eps, arithmetic, keep): (f32, Arithmetic, &[usize]),
+    ) -> Result<Option<(Vec<[Vec<f32>; N]>, Option<DeviceRange<'a>>, bool)>, EngError> {
+        let Some((host, side, deferred)) = self.controlled_attention_device_batch_impl(
+            context,
+            Some(stream),
+            (rows, (first, count)),
+            controllers,
+            weights,
+            (eps, arithmetic, keep, false),
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((host, side, deferred.is_some())))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn controlled_attention_device_batch_impl<'a, const N: usize>(
+        &'a self,
+        context: &CudaContext,
+        caller_stream: Option<&DeviceStream>,
+        (rows, (first, count)): (&ControlledRows<'_>, (usize, usize)),
+        controllers: [ControllerWeights<'a>; 3],
+        weights: [Option<ResidentProjection<'a>>; N],
+        (eps, arithmetic, keep, event_sync): (f32, Arithmetic, &[usize], bool),
+    ) -> Result<Option<(Vec<[Vec<f32>; N]>, Option<DeviceRange<'a>>, Option<&'a DeviceEvent>)>, EngError>
+    {
         let ControlledRows {
             pairs,
             gammas,
@@ -231,13 +283,14 @@ impl DenseStep {
         let Some(plan) = self.controlled_plan([count, hidden], controllers, weights, keep)? else {
             return Ok(None);
         };
+        let stream = caller_stream.unwrap_or(&self.stream);
         let m = count;
         let words = size_of::<f32>();
         let enqueue = || {
             for (role, gamma) in gammas.iter().enumerate() {
                 let rows_at = role * total + first;
                 context.inkling_prepare_controller(
-                    &self.stream,
+                    stream,
                     [
                         pairs.slice(rows_at * 2 * hidden * words, m * 2 * hidden * words)?,
                         *gamma,
@@ -252,22 +305,28 @@ impl DenseStep {
                     ([hidden, m], gate_eps),
                 )?;
             }
-            self.enqueue_controlled(context, &plan, (eps, arithmetic))
+            self.enqueue_controlled_on(context, stream, &plan, (eps, arithmetic))
         };
-        if event_sync && plan.host_widths.iter().all(|&w| w == 0) {
+        if (caller_stream.is_some() || event_sync) && plan.host_widths.iter().all(|&w| w == 0) {
             let mut transfer = self.transfer.borrow_mut();
             let queued = enqueue()
-                .and_then(|()| context.copy_to_pinned(&self.stream, plan.readback, &mut transfer, 0))
-                .and_then(|()| self.stream.record(&self.sidecar_ready));
+                .and_then(|()| context.copy_to_pinned(stream, plan.readback, &mut transfer, 0))
+                .and_then(|()| {
+                    if caller_stream.is_some() {
+                        Ok(())
+                    } else {
+                        stream.record(&self.sidecar_ready)
+                    }
+                });
             if let Err(err) = queued {
-                transfer.synchronize_after_enqueue(&self.stream, Err(err))?;
+                transfer.synchronize_after_enqueue(stream, Err(err))?;
             }
             let empty_host = (0..m)
                 .map(|_| std::array::from_fn(|_| Vec::new()))
                 .collect();
             return Ok(Some((empty_host, plan.side, Some(&self.sidecar_ready))));
         }
-        let values = self.run_device_rows(context, &self.stream, plan.readback, enqueue)?;
+        let values = self.run_device_rows(context, stream, plan.readback, enqueue)?;
         let (host, side) = plan.tile(values);
         Ok(Some((host, side, None)))
     }
@@ -383,15 +442,25 @@ impl DenseStep {
         plan: &ControlledPlan<'_, N>,
         (eps, arithmetic): (f32, Arithmetic),
     ) -> Result<(), EngError> {
-        context.dense_gemv_group(&self.stream, &plan.control)?;
+        self.enqueue_controlled_on(context, &self.stream, plan, (eps, arithmetic))
+    }
+
+    fn enqueue_controlled_on<const N: usize>(
+        &self,
+        context: &CudaContext,
+        stream: &DeviceStream,
+        plan: &ControlledPlan<'_, N>,
+        (eps, arithmetic): (f32, Arithmetic),
+    ) -> Result<(), EngError> {
+        context.dense_gemv_group(stream, &plan.control)?;
         context.inkling_controller_norm_with_arithmetic(
-            &self.stream,
+            stream,
             plan.workspace,
             plan.health,
             ([plan.hidden, 3 * plan.m], eps),
             arithmetic,
         )?;
-        self.project_prompt_group(context, &plan.projections, Some("controlled_qkv"))
+        self.project_prompt_group_on(context, stream, &plan.projections, Some("controlled_qkv"))
     }
 
     fn capture_first_controller_tile(&self, rows: usize, hidden: usize) -> Result<(), EngError> {

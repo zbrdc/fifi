@@ -23,6 +23,8 @@ use crate::{
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod device_visit;
 mod resident_mlp;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+mod walk;
 
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod weight_visit_tests;
@@ -65,6 +67,7 @@ impl PromptRow<'_> {
 #[derive(Default)]
 pub(super) struct PrefillPool {
     prompt: Option<device_visit::DevicePrompt>,
+    unified: Option<walk::UnifiedPrefill>,
     resident_mlp: Option<crate::family::inkling2::cuda_projection::gguf::ResidentController>,
     idle_checked: bool,
 }
@@ -73,12 +76,13 @@ pub(super) struct PrefillPool {
 impl PrefillPool {
     pub(super) fn clear(&mut self) {
         self.prompt = None;
+        self.unified = None;
         self.resident_mlp = None;
         self.idle_checked = false;
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.prompt.is_none() && self.resident_mlp.is_none()
+        self.prompt.is_none() && self.unified.is_none() && self.resident_mlp.is_none()
     }
 }
 
@@ -522,7 +526,7 @@ impl CpuForward {
         let pool_enabled =
             !verify && !self.draft_window_enabled() && Switch::PrefillWorkspacePool.on();
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        let pooled = if pool_enabled {
+        let mut pooled = if pool_enabled {
             std::mem::take(&mut *self.prefill_pool.borrow_mut())
         } else {
             self.prefill_pool.borrow_mut().clear();
@@ -530,12 +534,51 @@ impl CpuForward {
         };
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         let mut resident_mlp = (!verify && !self.draft_window_enabled() && resident_mlp::enabled())
-            .then(|| resident_mlp::Workspace::from_pooled(pooled.resident_mlp));
+            .then(|| resident_mlp::Workspace::from_pooled(pooled.resident_mlp.take()));
         #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
         let mut resident_mlp = (!verify && !self.draft_window_enabled() && resident_mlp::enabled())
             .then(resident_mlp::Workspace::default);
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        let mut device = DeviceRun::new(!verify && !self.draft_window_enabled(), pooled.prompt);
+        if !verify && Switch::PrefillUnifiedWalk.on() {
+            // Never let legacy DevicePrompt and UnifiedPrefill coexist in VRAM.
+            pooled.prompt = None;
+            if let Some(mlp) = resident_mlp.as_mut()
+                && walk::run_unified_chunk(
+                    &mut pooled.unified,
+                    self,
+                    weights,
+                    state,
+                    tokens,
+                    mlp,
+                    #[cfg(test)]
+                    None,
+                )?
+            {
+                let retain_ok = pool_enabled
+                    && weights
+                        .resident_attention()
+                        .and_then(|(context, _)| context.memory_info().ok())
+                        .is_some_and(|info| info.free as u64 >= PREFILL_POOL_CHUNK_FREE_FLOOR);
+                if retain_ok {
+                    let mut pool = self.prefill_pool.borrow_mut();
+                    pool.unified = pooled.unified;
+                    pool.resident_mlp =
+                        resident_mlp.and_then(resident_mlp::Workspace::into_pooled);
+                    pool.idle_checked = false;
+                }
+                return Ok(Vec::new());
+            }
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            // Drop any unused UnifiedPrefill before falling back to legacy DevicePrompt.
+            pooled.unified = None;
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let mut device = DeviceRun::new(
+            !verify && !self.draft_window_enabled(),
+            pooled.prompt.take(),
+        );
         for (index, &visit) in self.visits.iter().enumerate() {
             let slot = visit.state_slot;
             let pass_start = (core.core_start..end).contains(&slot)

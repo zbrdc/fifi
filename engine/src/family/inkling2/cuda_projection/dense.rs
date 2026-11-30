@@ -234,6 +234,27 @@ impl DenseStep {
         self.transfer.borrow_mut().synchronize(&self.stream)
     }
 
+    /// Synchronizes `stream` and verifies `words` deferred controller health values read into
+    /// `self.transfer` during a single-stream controlled-attention tile.
+    pub(in crate::family::inkling2::cuda_projection) fn finish_device_health_on(
+        &self,
+        stream: &DeviceStream,
+        words: usize,
+    ) -> Result<(), EngError> {
+        let mut transfer = self.transfer.borrow_mut();
+        transfer.complete(stream)?;
+        let _ = read_projection_rows(&transfer, float_bytes(words)?)?;
+        Ok(())
+    }
+
+    /// Drains `stream` and clears any pending pinned transfer after an error on a caller stream.
+    pub(in crate::family::inkling2::cuda_projection) fn drain_transfer_on(
+        &self,
+        stream: &DeviceStream,
+    ) -> Result<(), EngError> {
+        self.transfer.borrow_mut().synchronize(stream)
+    }
+
     pub(super) fn with_q8_activations(mut self, enabled: bool) -> Self {
         self.q8_activations = enabled;
         self

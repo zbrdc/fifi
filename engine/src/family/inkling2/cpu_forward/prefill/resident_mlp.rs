@@ -12,11 +12,12 @@ use crate::{
     family::inkling2::{
         cpu_forward::MIX_EPS,
         cuda_projection::gguf::{
-            DeviceRoute, ExpertPrefillRows, ResidentController, ResidentMlpController,
+            DeferredRoute, DeviceRoute, ExpertPrefillRows, ResidentController,
+            ResidentMlpController,
         },
         phase_profile::Work,
     },
-    kernels::cuda::DeviceEvent,
+    kernels::cuda::{DeviceEvent, DeviceStream},
 };
 
 pub(super) fn enabled() -> bool {
@@ -58,6 +59,77 @@ impl Workspace {
             Self::Ready(controller) => Some(controller),
             Self::Unallocated | Self::Declined => None,
         }
+    }
+
+    /// Verifies the pinned controller health receipt queued on `stream` by
+    /// [`Visit::execute_device_on`], skipping synchronization when `stream` has already drained.
+    pub(super) fn verify_health_on(
+        &mut self,
+        stream: &DeviceStream,
+        rows: usize,
+    ) -> Result<(), EngError> {
+        if let Self::Ready(controller) = self {
+            controller.verify_health_on(stream, rows)?;
+        }
+        Ok(())
+    }
+
+    /// Clears any pending controller health transfer on `stream` after an error (skipping an
+    /// extra sync when `stream` has already been synchronized).
+    pub(super) fn complete_on(&mut self, stream: &DeviceStream) {
+        if let Self::Ready(controller) = self {
+            let _ = controller.complete_on(stream);
+        }
+    }
+
+    pub(super) fn fits(&self, shape: [usize; 3]) -> bool {
+        matches!(self, Self::Ready(controller) if controller.fits(shape))
+    }
+
+    /// Fast-path admission for a unified-walk banked visit whose layer experts and workspace
+    /// were already pre-validated at chunk admission: skips repeated expert/constant host reads
+    /// (`query`/`gamma` live in device `UnifiedConstants`, `bias` is borrowed from host cache).
+    pub(super) fn admit_prevalidated_device<'a>(
+        &'a mut self,
+        forward: &'a CpuForward,
+        weights: &'a GgufTextWeights,
+        (physical, layer, prefix): (usize, &str, &str),
+        rows: usize,
+        bias: &'a [f32],
+    ) -> Result<Option<Visit<'a>>, EngError> {
+        let Self::Ready(scratch) = self else {
+            return Ok(None);
+        };
+        let Some(cuda) = weights.cuda() else {
+            return Ok(None);
+        };
+        let width = forward.hidden();
+        let rank = forward.spec.core.gate_rank as usize;
+        let shape = [rows, width, rank];
+        if !scratch.fits(shape) {
+            return Ok(None);
+        }
+        let control = control_names(layer, Role::Mlp);
+        let Some(controller) =
+            cuda.resident_mlp_controller(control.each_ref().map(String::as_str), shape)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Visit {
+            physical: physical as u32,
+            weights,
+            controller,
+            scratch,
+            query: Cow::Borrowed(&[]),
+            gamma: Cow::Borrowed(&[]),
+            router: format!("{prefix}.gate.weight"),
+            bias: Cow::Borrowed(bias),
+            experts: [
+                format!("{prefix}.experts.w13_weight"),
+                format!("{prefix}.experts.w2_weight"),
+            ],
+            caps: [forward.math.mlp_gate_softcap, forward.math.mlp_up_softcap],
+        }))
     }
 
     pub(super) fn admit<'a>(
@@ -285,6 +357,58 @@ impl Visit<'_> {
         route.dispatch(forward, rows, activations, Some(destination))?;
         Ok(())
     }
+
+    /// Single-stream twin of [`Self::execute_device`]: runs `fill`, the MLP controller, and
+    /// deferred device-only routing/experts directly on `deferred.stream` with zero cross-stream
+    /// events or mid-visit stream synchronizations. Caller must call
+    /// [`Workspace::verify_health_on`] (or [`Workspace::synchronize_on`] on error) before reusing
+    /// the workspace.
+    pub(super) fn execute_device_on(
+        self,
+        forward: &CpuForward,
+        rows: usize,
+        deferred: DeferredRoute<'_>,
+        fill: impl FnOnce([DeviceRange<'_>; 2]) -> Result<(), EngError>,
+        destination: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let Visit {
+            physical,
+            weights,
+            controller,
+            scratch,
+            router,
+            bias,
+            experts,
+            caps,
+            ..
+        } = self;
+        let control = forward.phase_span(Work::Controller);
+        fill(scratch.inputs(rows)?)?;
+        let activations = {
+            let _span = forward.phase_span(Work::MlpControlProject);
+            controller.run_written_on(
+                scratch,
+                deferred.stream,
+                rows,
+                (MIX_EPS, forward.math.rms_norm_eps),
+            )?
+        };
+        drop(control);
+        let route = Route {
+            physical,
+            weights,
+            router: &router,
+            bias: &bias,
+            experts: &experts,
+            caps,
+        };
+        let dispatched = route.dispatch_deferred(forward, rows, activations, destination, deferred);
+        if let Err(err) = dispatched {
+            let _ = scratch.synchronize_on(deferred.stream);
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 /// What routing and expert dispatch read of an admitted visit.
@@ -337,6 +461,7 @@ impl Route<'_> {
                         hidden: forward.hidden(),
                         activations,
                         wait_event,
+                        deferred: None,
                         record_routes,
                     },
                     destination,
@@ -365,6 +490,65 @@ impl Route<'_> {
             return Err(bad("incorrect Inkling resident MLP output rows"));
         }
         Ok(outputs)
+    }
+
+    /// Single-stream deferred-status dispatch on `deferred.stream` into `destination`.
+    pub(super) fn dispatch_deferred(
+        &self,
+        forward: &CpuForward,
+        rows: usize,
+        activations: DeviceRange<'_>,
+        destination: DeviceRange<'_>,
+        deferred: DeferredRoute<'_>,
+    ) -> Result<(), EngError> {
+        let rank = forward.spec.num_experts_per_tok as usize;
+        let record_routes = self.weights.observes_experts()
+            || std::env::var("FIFI_INKLING_DEBUG_PREFILL_ROUTES").as_deref() == Ok("1");
+        let routed = {
+            let _span = forward.phase_span(Work::Experts);
+            self.weights.route_device_experts(
+                self.experts.each_ref().map(String::as_str),
+                self.physical,
+                (
+                    DeviceRoute {
+                        router: self.router,
+                        bias: self.bias,
+                        scale: forward.math.route_scale,
+                        rank,
+                        hidden: forward.hidden(),
+                        activations,
+                        wait_event: None,
+                        deferred: Some(deferred),
+                        record_routes,
+                    },
+                    Some(destination),
+                ),
+                self.caps,
+            )?
+        };
+        match routed {
+            Some(routed) => {
+                if record_routes {
+                    forward.record_prefill_routes(
+                        self.physical as usize,
+                        routed.picks.chunks_exact(rank),
+                    );
+                }
+                if !routed.outputs.is_empty() {
+                    return Err(bad("incorrect Inkling resident MLP output rows"));
+                }
+                Ok(())
+            }
+            None => {
+                deferred.stream.synchronize()?;
+                let outputs =
+                    self.dispatch_host_routes(forward, rows, activations, Some(destination))?;
+                if !outputs.is_empty() {
+                    return Err(bad("incorrect Inkling resident MLP output rows"));
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Routes the rows on the host from their logits, then runs their experts on the device.

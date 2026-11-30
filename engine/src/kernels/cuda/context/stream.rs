@@ -50,6 +50,8 @@ pub(crate) struct DeviceStream {
     id: u64,
     /// Operations enqueued on this stream through the context so far.
     enqueued: Cell<u64>,
+    /// Highest enqueue sequence proven complete by a successful [`Self::synchronize`].
+    synced: Cell<u64>,
     _thread_confined: PhantomData<*const ()>,
 }
 
@@ -81,6 +83,7 @@ impl CudaContext {
             lease: Rc::clone(&self.lease),
             id: STREAM_IDS.fetch_add(1, Ordering::AcqRel) + 1,
             enqueued: Cell::new(0),
+            synced: Cell::new(0),
             _thread_confined: PhantomData,
         })
     }
@@ -187,8 +190,11 @@ impl DeviceStream {
         ensure_usable(&TERMINAL)?;
         ensure_closed("a stream synchronize")?;
         let raw = self.raw()?;
+        let seq = self.enqueued.get();
         let _dispatch = enter_on(self.lease.device())?;
-        resident::stream_synchronize(raw).map_err(device_error)
+        resident::stream_synchronize(raw).map_err(device_error)?;
+        self.synced.set(self.synced.get().max(seq));
+        Ok(())
     }
 
     /// Whether the stream is capturing right now. Legal inside a window.
@@ -234,6 +240,10 @@ impl DeviceStream {
         let next = self.enqueued.get().saturating_add(1);
         self.enqueued.set(next);
         next
+    }
+
+    pub(super) fn synced(&self) -> u64 {
+        self.synced.get()
     }
 }
 

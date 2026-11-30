@@ -32,7 +32,7 @@ mod q8_row_reuse;
 
 use dense::{DensePlan, DenseStep};
 
-const DEVICE_HEADROOM: u64 = 256 * 1024 * 1024;
+pub(in crate::family::inkling2) const DEVICE_HEADROOM: u64 = 256 * 1024 * 1024;
 
 /// The portion of the shared reserve still free after committed device state.
 pub(super) fn state_headroom(credited_bytes: u64) -> u64 {

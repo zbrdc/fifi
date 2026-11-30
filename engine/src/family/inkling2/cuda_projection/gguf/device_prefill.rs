@@ -365,9 +365,23 @@ pub(in crate::family::inkling2) enum ExpertPrefillRows<'a> {
     },
 }
 
+/// Single-stream deferred-status parameters for device-only expert routing:
+/// `bias_scales` holds `[bias (E), gate_scales (E), down_scales (E)]` (`3 * E * 4` bytes)
+/// already resident on the device, `status` is a 4-byte zeroed device word written by the
+/// router and expert kernels and checked by the caller at chunk end, and `stream` is the
+/// unified prefill stream.
+#[derive(Clone, Copy)]
+pub(in crate::family::inkling2) struct DeferredRoute<'a> {
+    pub(in crate::family::inkling2) stream: &'a DeviceStream,
+    pub(in crate::family::inkling2) bias_scales: DeviceRange<'a>,
+    pub(in crate::family::inkling2) status: DeviceRange<'a>,
+}
+
 /// Prompt rows that route on the device: `activations` holds the normalized rows, `router`
 /// names the layer's F32 router, and `bias` and `scale` are its expert bias and route scale.
 /// When `wait_event` is set, the expert stream waits on it once before reading `activations`.
+/// When `deferred` is set and the device-only path applies with a device destination, routing
+/// and experts execute directly on `deferred.stream` with zero host upload or sync.
 pub(in crate::family::inkling2) struct DeviceRoute<'a> {
     pub(in crate::family::inkling2) router: &'a str,
     pub(in crate::family::inkling2) bias: &'a [f32],
@@ -376,6 +390,7 @@ pub(in crate::family::inkling2) struct DeviceRoute<'a> {
     pub(in crate::family::inkling2) hidden: usize,
     pub(in crate::family::inkling2) activations: DeviceRange<'a>,
     pub(in crate::family::inkling2) wait_event: Option<&'a DeviceEvent>,
+    pub(in crate::family::inkling2) deferred: Option<DeferredRoute<'a>>,
     pub(in crate::family::inkling2) record_routes: bool,
 }
 
@@ -753,14 +768,27 @@ impl GgufCuda {
             && activations.offset().is_multiple_of(16)
             && stride.is_multiple_of(16)
             && projections.geometry.middle.is_multiple_of(4);
+        let deferred = route.deferred.filter(|d| {
+            device_only
+                && destination.is_some()
+                && d.bias_scales.bytes() == 3 * experts * size_of::<f32>()
+                && d.status.bytes() == size_of::<u32>()
+                && d.bias_scales.offset().is_multiple_of(4)
+                && d.status.offset().is_multiple_of(4)
+        });
         let mut routed = DeviceRouted {
             outputs: Vec::with_capacity(if destination.is_some() { 0 } else { rows }),
             picks: Vec::with_capacity(if device_only { 0 } else { rows * rank }),
         };
         let mut counts = [DenseGemvGroupCounts::default(); 2];
         let mut grouped_slots = [0; 2];
-        if let Some(event) = route.wait_event {
-            scratch.stream.wait(event)?;
+        if deferred.is_none() {
+            if let Some(d) = route.deferred {
+                // Caller produced `activations` on `d.stream`, but fallback runs on `scratch.stream`.
+                d.stream.synchronize()?;
+            } else if let Some(event) = route.wait_event {
+                scratch.stream.wait(event)?;
+            }
         }
         for first in (0..rows).step_by(window) {
             let count = (rows - first).min(window);
@@ -768,6 +796,21 @@ impl GgufCuda {
             let target = destination
                 .map(|out| out.slice(first * stride, count * stride))
                 .transpose()?;
+            if let Some(d) = deferred {
+                let target = target.ok_or_else(|| {
+                    bad("deferred device-only expert prefill requires a device destination")
+                })?;
+                scratch.route_and_execute_device_only_deferred(
+                    cuda,
+                    d.stream,
+                    &projections,
+                    &router,
+                    (input, target),
+                    d.bias_scales,
+                    d.status,
+                )?;
+                continue;
+            }
             if device_only {
                 let rows = scratch.route_and_execute_device_only(
                     cuda,
@@ -1394,9 +1437,11 @@ impl Scratch {
 
     /// Runs one grouped expert stage in direct token-slot order on `ids`, picking `gemm_q_mmid`
     /// when available and falling back to `gemm_dq_mmid` for all other quant types and pre-Ampere.
+    /// Launches one grouped expert stage on `stream` with device-built `ids`.
     fn project_device_stage(
         &self,
         cuda: &CudaContext,
+        stream: &DeviceStream,
         projections: &Projections<'_>,
         ids: &GemmQIds<'_>,
         stage: usize,
@@ -1412,7 +1457,7 @@ impl Scratch {
                 .buffer
                 .range(0, gemm_q_grouped_act_bytes(w.k, slots)?)?;
             cuda.gemm_q_quantize_gather(
-                &self.stream,
+                stream,
                 ids,
                 GemmQQuantizeGatherCall {
                     k: w.k,
@@ -1424,7 +1469,7 @@ impl Scratch {
                 },
             )?;
             return cuda.gemm_q_mmid(
-                &self.stream,
+                stream,
                 ids,
                 GemmQMmidCall {
                     ty: w.ty,
@@ -1444,7 +1489,7 @@ impl Scratch {
             return Err(bad("device-only expert stage has no grouped weight stack"));
         };
         cuda.gemm_dq_mmid(
-            &self.stream,
+            stream,
             DqMmidCall {
                 shape: mshape,
                 weight,
@@ -1456,6 +1501,156 @@ impl Scratch {
                 ld: weight.n,
                 col_tile: 0,
             },
+        )
+    }
+
+    /// Enqueues device-only routing and both grouped expert stages on `stream`, reading
+    /// `[bias, gate_scales, down_scales]` from device ranges and OR-ing faults into `status`.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_device_only_stages(
+        &self,
+        cuda: &CudaContext,
+        stream: &DeviceStream,
+        projections: &Projections<'_>,
+        layout: &Layout,
+        spans: &RouteSpans,
+        rows: usize,
+        router: &Router<'_>,
+        (bias, gate_scales, down_scales, status): (
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+        ),
+        (input, out): (DeviceRange<'_>, DeviceRange<'_>),
+    ) -> Result<(), EngError> {
+        let shape = projections.geometry;
+        let (experts, rank) = (shape.routed_experts, shape.rank);
+        let slots = rows * rank;
+        let range = |span: &Range<usize>| self.buffer.range(span.start, span.len());
+        let rshape = RouterShape {
+            m: rows,
+            hidden: shape.hidden,
+            n_expert: experts,
+            top_k: rank,
+        };
+        let logits = range(&spans.logits)?;
+        cuda.router_logits_rows(
+            stream,
+            RouterLogitsCall {
+                shape: rshape,
+                x: input,
+                w: router.w,
+                logits,
+            },
+        )?;
+        cuda.router_sigmoid_select_rows(
+            stream,
+            RouterSigmoidCall {
+                shape: rshape,
+                bias: Some(RouterSigmoidBias::HostRounded {
+                    values: bias,
+                    floor: ROUTE_NORMALIZATION_FLOOR,
+                    scale: router.scale,
+                }),
+                logits,
+                ids: range(&spans.picks)?,
+                weights: range(&layout.weights)?,
+                status,
+            },
+        )?;
+        let guarded = range(&spans.guarded)?;
+        let ids = cuda.gemm_q_build_ids(
+            stream,
+            GemmQBuildIdsCall {
+                shape: GemmQIdsShape {
+                    n_experts: experts,
+                    m: rows,
+                    top_k: rank,
+                },
+                ids: range(&spans.picks)?,
+                ids_g: guarded,
+                ids_src1: range(&layout.inverse_ids)?,
+                ids_dst: range(&spans.ids_dst)?,
+                expert_bounds: range(&spans.bounds)?,
+                status: Some(status),
+            },
+        )?;
+        let gate = range(&layout.gate)?;
+        self.project_device_stage(cuda, stream, projections, &ids, 0, (input, gate))?;
+        let middle = range(&layout.middle)?;
+        cuda.row_clipped_expert(
+            stream,
+            ClippedExpertCall {
+                x: gate,
+                scales: gate_scales,
+                expert_ids: Some((guarded, experts)),
+                out: middle,
+                flag: status,
+                shape: RowShape {
+                    rows: slots,
+                    columns: shape.middle,
+                },
+                caps: projections.caps,
+            },
+        )?;
+        let down = range(&layout.down)?;
+        self.project_device_stage(cuda, stream, projections, &ids, 1, (middle, down))?;
+        cuda.row_indexed_rank_sum(
+            stream,
+            IndexedRankSumCall {
+                x: down,
+                inverse_ids: None,
+                scales: down_scales,
+                expert_ids: Some((guarded, experts)),
+                weights: range(&layout.weights)?,
+                out,
+                flag: status,
+                shape: RowShape {
+                    rows,
+                    columns: shape.hidden,
+                },
+                rank,
+            },
+        )
+    }
+
+    /// Single-stream deferred-status twin of [`Self::route_and_execute_device_only`]: reads
+    /// pre-resolved `[bias, gate_scales, down_scales]` directly from `bias_scales` on device,
+    /// OR-s any fault into `status`, and performs zero host uploads or stream synchronizations.
+    #[allow(clippy::too_many_arguments)]
+    fn route_and_execute_device_only_deferred(
+        &self,
+        cuda: &CudaContext,
+        stream: &DeviceStream,
+        projections: &Projections<'_>,
+        router: &Router<'_>,
+        (input, destination): (DeviceRange<'_>, DeviceRange<'_>),
+        bias_scales: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let shape = projections.geometry;
+        let rows = input.bytes() / (shape.hidden * size_of::<f32>());
+        let layout = Layout::for_input(rows, shape, true)
+            .ok_or_else(|| bad("expert prefill arena overflows"))?;
+        let spans = layout
+            .route
+            .as_ref()
+            .ok_or_else(|| bad("expert prefill arena has no routing scratch"))?;
+        let ebytes = shape.routed_experts * size_of::<f32>();
+        let bias = bias_scales.slice(0, ebytes)?;
+        let gate_scales = bias_scales.slice(ebytes, ebytes)?;
+        let down_scales = bias_scales.slice(2 * ebytes, ebytes)?;
+        self.enqueue_device_only_stages(
+            cuda,
+            stream,
+            projections,
+            &layout,
+            spans,
+            rows,
+            router,
+            (bias, gate_scales, down_scales, status),
+            (input, destination),
         )
     }
 
@@ -1477,8 +1672,7 @@ impl Scratch {
             .route
             .as_ref()
             .ok_or_else(|| bad("expert prefill arena has no routing scratch"))?;
-        let (experts, rank) = (shape.routed_experts, shape.rank);
-        let slots = rows * rank;
+        let experts = shape.routed_experts;
         let mut sent: Vec<[u8; 4]> = Vec::with_capacity(3 * experts + 1);
         sent.extend(router.bias.iter().map(|b| b.to_ne_bytes()));
         for stage in 0..2 {
@@ -1503,94 +1697,26 @@ impl Scratch {
                 .range(spans.bias.start, spans.status.end - spans.bias.start)?;
             cuda.copy_from_pinned(&self.stream, &mut self.host, spans.bias.start, uploaded)?;
             let range = |span: &Range<usize>| self.buffer.range(span.start, span.len());
-            let rshape = RouterShape {
-                m: rows,
-                hidden: shape.hidden,
-                n_expert: experts,
-                top_k: rank,
-            };
-            let logits = range(&spans.logits)?;
             let status = range(&spans.status)?;
-            cuda.router_logits_rows(
+            let out = match destination {
+                Some(out) => out,
+                None => range(&layout.output)?,
+            };
+            self.enqueue_device_only_stages(
+                cuda,
                 &self.stream,
-                RouterLogitsCall {
-                    shape: rshape,
-                    x: input,
-                    w: router.w,
-                    logits,
-                },
-            )?;
-            cuda.router_sigmoid_select_rows(
-                &self.stream,
-                RouterSigmoidCall {
-                    shape: rshape,
-                    bias: Some(RouterSigmoidBias::HostRounded {
-                        values: range(&spans.bias)?,
-                        floor: ROUTE_NORMALIZATION_FLOOR,
-                        scale: router.scale,
-                    }),
-                    logits,
-                    ids: range(&spans.picks)?,
-                    weights: range(&layout.weights)?,
+                projections,
+                &layout,
+                spans,
+                rows,
+                router,
+                (
+                    range(&spans.bias)?,
+                    range(&spans.gate_scales)?,
+                    range(&spans.down_scales)?,
                     status,
-                },
-            )?;
-            let guarded = range(&spans.guarded)?;
-            let ids = cuda.gemm_q_build_ids(
-                &self.stream,
-                GemmQBuildIdsCall {
-                    shape: GemmQIdsShape {
-                        n_experts: experts,
-                        m: rows,
-                        top_k: rank,
-                    },
-                    ids: range(&spans.picks)?,
-                    ids_g: guarded,
-                    ids_src1: range(&layout.inverse_ids)?,
-                    ids_dst: range(&spans.ids_dst)?,
-                    expert_bounds: range(&spans.bounds)?,
-                    status: Some(status),
-                },
-            )?;
-            let gate = range(&layout.gate)?;
-            self.project_device_stage(cuda, projections, &ids, 0, (input, gate))?;
-            let middle = range(&layout.middle)?;
-            cuda.row_clipped_expert(
-                &self.stream,
-                ClippedExpertCall {
-                    x: gate,
-                    scales: range(&spans.gate_scales)?,
-                    expert_ids: Some((guarded, experts)),
-                    out: middle,
-                    flag: status,
-                    shape: RowShape {
-                        rows: slots,
-                        columns: shape.middle,
-                    },
-                    caps: projections.caps,
-                },
-            )?;
-            let down = range(&layout.down)?;
-            self.project_device_stage(cuda, projections, &ids, 1, (middle, down))?;
-            cuda.row_indexed_rank_sum(
-                &self.stream,
-                IndexedRankSumCall {
-                    x: down,
-                    inverse_ids: None,
-                    scales: range(&spans.down_scales)?,
-                    expert_ids: Some((guarded, experts)),
-                    weights: range(&layout.weights)?,
-                    out: match destination {
-                        Some(out) => out,
-                        None => range(&layout.output)?,
-                    },
-                    flag: status,
-                    shape: RowShape {
-                        rows,
-                        columns: shape.hidden,
-                    },
-                    rank,
-                },
+                ),
+                (input, out),
             )?;
             cuda.copy_to_pinned(&self.stream, status, &mut self.host, spans.status.start)?;
             if destination.is_none() {

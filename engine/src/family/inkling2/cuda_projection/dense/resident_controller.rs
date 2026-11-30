@@ -202,6 +202,61 @@ impl ResidentController {
         self.transfer.synchronize(&self.stream)
     }
 
+    /// Drains `stream` and clears any pending pinned health transfer enqueued on `stream`.
+    pub(in crate::family::inkling2) fn synchronize_on(
+        &mut self,
+        stream: &DeviceStream,
+    ) -> Result<(), EngError> {
+        self.transfer.synchronize(stream)
+    }
+
+    /// Clears any pending pinned health transfer on `stream`, skipping synchronization when
+    /// `stream` has already drained.
+    pub(in crate::family::inkling2) fn complete_on(
+        &mut self,
+        stream: &DeviceStream,
+    ) -> Result<(), EngError> {
+        self.transfer.complete(stream)
+    }
+
+    /// Single-stream twin of [`Self::run_written_async`] executing directly on `stream` with zero
+    /// `compute_done` / `health_done` event records. Caller must call [`Self::verify_health_on`]
+    /// (or [`Self::synchronize_on`] on error) before reusing this workspace.
+    pub(in crate::family::inkling2::cuda_projection) fn run_written_on(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        weights: ControllerWeights<'_>,
+        rows: usize,
+        eps: (f32, f32),
+    ) -> Result<DeviceRange<'_>, EngError> {
+        self.check(weights, rows, eps)?;
+        let h = self.plan.width;
+        let health = words(&self.output, rows * h, 3 * rows)?;
+        let queued = self
+            .enqueue_on(ctx, stream, weights, rows, eps)
+            .and_then(|()| ctx.copy_to_pinned(stream, health, &mut self.transfer, 0));
+        if let Err(err) = queued {
+            self.transfer.synchronize_after_enqueue(stream, Err(err))?;
+        }
+        words(&self.output, 0, rows * h)
+    }
+
+    /// Synchronizes `stream` and verifies the pinned health receipt queued by [`Self::run_written_on`].
+    pub(in crate::family::inkling2) fn verify_health_on(
+        &mut self,
+        stream: &DeviceStream,
+        rows: usize,
+    ) -> Result<(), EngError> {
+        self.transfer.complete(stream)?;
+        let mut receipt = vec![0.0; 3 * rows];
+        self.transfer.read_f32(0, &mut receipt)?;
+        if receipt.iter().any(|&v| v != 0.0) {
+            return Err(bad("non-finite resident Inkling prefill controller"));
+        }
+        Ok(())
+    }
+
     /// [`Self::run`] of the `rows` pairs a device producer wrote into [`Self::inputs`]; the
     /// producer's stream must have finished them.
     pub(in crate::family::inkling2::cuda_projection) fn run_written(
@@ -302,6 +357,17 @@ impl ResidentController {
         ctx: &CudaContext,
         weights: ControllerWeights<'_>,
         rows: usize,
+        eps: (f32, f32),
+    ) -> Result<(), EngError> {
+        self.enqueue_on(ctx, &self.stream, weights, rows, eps)
+    }
+
+    fn enqueue_on(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        weights: ControllerWeights<'_>,
+        rows: usize,
         (gate_eps, eps): (f32, f32),
     ) -> Result<(), EngError> {
         let Plan {
@@ -326,20 +392,20 @@ impl ResidentController {
             let pairs = words(&self.input, 2 * first * h, 2 * plane)?;
             let health = words(&self.output, rows * h + 2 * first, 2 * m)?;
             ctx.inkling_prepare_controller(
-                &self.stream,
+                stream,
                 [pairs, gamma, scratch(work, 3 * plane)?, gate, health],
                 ([h, m], gate_eps),
             )?;
-            ctx.dense_gemv_group(&self.stream, &calls)?;
+            ctx.dense_gemv_group(stream, &calls)?;
             let health = words(&self.output, rows * h + 2 * rows + first, m)?;
             ctx.inkling_controller_norm_roles(
-                &self.stream,
+                stream,
                 scratch(work, 6 * plane)?,
                 health,
                 ([h, m], eps),
             )?;
             ctx.copy_device(
-                &self.stream,
+                stream,
                 scratch(work + 5 * plane, plane)?,
                 words(&self.output, first * h, plane)?,
             )?;

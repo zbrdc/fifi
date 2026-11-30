@@ -1106,6 +1106,21 @@ impl GgufTextWeights {
             .transpose()
     }
 
+    /// Per-expert tensor scales for `[w13_weight, w2_weight]` of one MLP prefix.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(in crate::family::inkling2) fn layer_expert_scales(
+        &self,
+        prefix: &str,
+        experts: usize,
+    ) -> Result<[Vec<f32>; 2], EngError> {
+        let load = |suffix: &str| -> Result<Vec<f32>, EngError> {
+            let name = format!("{prefix}.experts.{suffix}");
+            let raw = self.scale_bytes(&name)?;
+            (0..experts).map(|id| expert_scale(raw, id)).collect()
+        };
+        Ok([load("w13_weight")?, load("w2_weight")?])
+    }
+
     fn expert_project(
         &self,
         tensor: &Tensor,

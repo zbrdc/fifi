@@ -808,6 +808,62 @@ impl CpuForward {
 }
 
 impl VisitState {
+    #[cfg(test)]
+    pub(super) fn bitwise_eq(&self, other: &Self) -> Result<(), String> {
+        let eq_slice = |label: &str, a: &[f32], b: &[f32]| -> Result<(), String> {
+            if a.len() != b.len() {
+                return Err(format!("{label}: len {} != {}", a.len(), b.len()));
+            }
+            if let Some((i, (x, y))) = a
+                .iter()
+                .zip(b)
+                .enumerate()
+                .find(|(_, (x, y))| x.to_bits() != y.to_bits())
+            {
+                return Err(format!(
+                    "{label}[{i}]: {x} ({:#010x}) != {y} ({:#010x})",
+                    x.to_bits(),
+                    y.to_bits()
+                ));
+            }
+            Ok(())
+        };
+        let eq_deque =
+            |label: &str, a: &VecDeque<Vec<f32>>, b: &VecDeque<Vec<f32>>| -> Result<(), String> {
+                if a.len() != b.len() {
+                    return Err(format!("{label}: rows {} != {}", a.len(), b.len()));
+                }
+                for (r, (ra, rb)) in a.iter().zip(b).enumerate() {
+                    eq_slice(&format!("{label}[{r}]"), ra, rb)?;
+                }
+                Ok(())
+            };
+        if self.position != other.position {
+            return Err(format!("position {} != {}", self.position, other.position));
+        }
+        if self.keys.len() != other.keys.len() {
+            return Err(format!("keys len {} != {}", self.keys.len(), other.keys.len()));
+        }
+        for (r, (ka, kb)) in self.keys.iter().zip(&other.keys).enumerate() {
+            eq_slice(&format!("keys[{r}]"), ka, kb)?;
+        }
+        if self.values.len() != other.values.len() {
+            return Err(format!(
+                "values len {} != {}",
+                self.values.len(),
+                other.values.len()
+            ));
+        }
+        for (r, (va, vb)) in self.values.iter().zip(&other.values).enumerate() {
+            eq_slice(&format!("values[{r}]"), va, vb)?;
+        }
+        eq_deque("conv.k", &self.conv.k.0, &other.conv.k.0)?;
+        eq_deque("conv.v", &self.conv.v.0, &other.conv.v.0)?;
+        eq_deque("conv.attn", &self.conv.attn.0, &other.conv.attn.0)?;
+        eq_deque("conv.mlp", &self.conv.mlp.0, &other.conv.mlp.0)?;
+        Ok(())
+    }
+
     pub(super) fn position(&self) -> usize {
         self.position
     }
@@ -1070,6 +1126,25 @@ impl CpuForward {
         layer: &str,
         rows: usize,
     ) -> Result<Option<attention::prefill::PrefillConv>, EngError> {
+        self.admit_prompt_mlp_conv_inner(state, layer, rows, false)
+    }
+
+    pub(super) fn admit_prompt_mlp_conv_external(
+        &self,
+        state: &VisitState,
+        layer: &str,
+        rows: usize,
+    ) -> Result<Option<attention::prefill::PrefillConv>, EngError> {
+        self.admit_prompt_mlp_conv_inner(state, layer, rows, true)
+    }
+
+    fn admit_prompt_mlp_conv_inner(
+        &self,
+        state: &VisitState,
+        layer: &str,
+        rows: usize,
+        external_out: bool,
+    ) -> Result<Option<attention::prefill::PrefillConv>, EngError> {
         if !Switch::PrefillResidentExpertConv.on() || self.math.sconv_kernel_size != 4 || rows < 2 {
             return Ok(None);
         }
@@ -1083,7 +1158,11 @@ impl CpuForward {
         let filter = self
             .weights
             .vec(&format!("{layer}.mlp_sconv.weight"), width * 4)?;
-        device.admit_prefill_conv(context, [rows, width], &state.conv.mlp.0, &filter)
+        if external_out {
+            device.admit_prefill_conv_external(context, [rows, width], &state.conv.mlp.0, &filter)
+        } else {
+            device.admit_prefill_conv(context, [rows, width], &state.conv.mlp.0, &filter)
+        }
     }
 
     /// Convolves the fully written expert plane, publishes its tail and returns the convolved
@@ -1131,6 +1210,22 @@ impl CpuForward {
         Ok(())
     }
 
+    /// Single-stream twin of [`Self::publish_visit_conv_tails_checked`]: drains the unified
+    /// attention stream once with no cross-stream wait event.
+    pub(super) fn publish_visit_conv_tails_on_stream(
+        &self,
+        state: &mut VisitState,
+        attn_conv: attention::prefill::PrefillConv,
+        mlp_conv: attention::prefill::PrefillConv,
+    ) -> Result<(), EngError> {
+        let (context, device) = self.prompt_conv_device()?;
+        let (attn_tail, mlp_tail) =
+            device.finish_prefill_conv_tails_on_stream(context, attn_conv, mlp_conv)?;
+        state.conv.attn.0 = attn_tail;
+        state.conv.mlp.0 = mlp_tail;
+        Ok(())
+    }
+
     fn prompt_conv_device(
         &self,
     ) -> Result<
@@ -1166,6 +1261,25 @@ impl PrefillBridge<'_> {
         state: &VisitState,
         rows: usize,
     ) -> Result<Option<attention::prefill::PrefillConv>, EngError> {
+        self.admit_conv_inner(forward, state, rows, false)
+    }
+
+    pub(super) fn admit_conv_external(
+        &self,
+        forward: &CpuForward,
+        state: &VisitState,
+        rows: usize,
+    ) -> Result<Option<attention::prefill::PrefillConv>, EngError> {
+        self.admit_conv_inner(forward, state, rows, true)
+    }
+
+    fn admit_conv_inner(
+        &self,
+        forward: &CpuForward,
+        state: &VisitState,
+        rows: usize,
+        external_out: bool,
+    ) -> Result<Option<attention::prefill::PrefillConv>, EngError> {
         if !Switch::PrefillOutputConv.on() || forward.math.sconv_kernel_size != 4 {
             return Ok(None);
         }
@@ -1173,8 +1287,17 @@ impl PrefillBridge<'_> {
         let filter = forward
             .weights
             .vec(&format!("{}.attn_sconv.weight", self.layer), width * 4)?;
-        self.device
-            .admit_prefill_conv(self.context, [rows, width], &state.conv.attn.0, &filter)
+        if external_out {
+            self.device.admit_prefill_conv_external(
+                self.context,
+                [rows, width],
+                &state.conv.attn.0,
+                &filter,
+            )
+        } else {
+            self.device
+                .admit_prefill_conv(self.context, [rows, width], &state.conv.attn.0, &filter)
+        }
     }
 
     /// The device K/V preparation of one sub-tile: the visit's raw history and weights, and the
@@ -1244,7 +1367,44 @@ impl PrefillBridge<'_> {
         state: &mut VisitState,
         host: Vec<AttentionProjection>,
         range: crate::kernels::cuda::DeviceRange<'_>,
+        conv: Option<(&mut attention::prefill::PrefillConv, bool)>,
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        self.consume_inner(forward, state, host, range, conv, None)
+    }
+
+    /// Like [`Self::consume`], writing the convolved attention rows directly into `external_out`
+    /// (e.g. `Core::mix_out`) with no host readback.
+    pub(super) fn consume_into(
+        &self,
+        forward: &CpuForward,
+        state: &mut VisitState,
+        host: Vec<AttentionProjection>,
+        range: crate::kernels::cuda::DeviceRange<'_>,
+        conv: &mut attention::prefill::PrefillConv,
+        external_out: &crate::kernels::cuda::DeviceBuffer,
+    ) -> Result<(), EngError> {
+        let out = self.consume_inner(
+            forward,
+            state,
+            host,
+            range,
+            Some((conv, false)),
+            Some(external_out),
+        )?;
+        if !out.is_empty() {
+            return Err(super::bad("unexpected unified walk attention readback"));
+        }
+        Ok(())
+    }
+
+    fn consume_inner(
+        &self,
+        forward: &CpuForward,
+        state: &mut VisitState,
+        host: Vec<AttentionProjection>,
+        range: crate::kernels::cuda::DeviceRange<'_>,
         mut conv: Option<(&mut attention::prefill::PrefillConv, bool)>,
+        external_out: Option<&crate::kernels::cuda::DeviceBuffer>,
     ) -> Result<Vec<Vec<f32>>, EngError> {
         let query = self
             .scales
@@ -1276,6 +1436,7 @@ impl PrefillBridge<'_> {
                     kv: None,
                 },
                 conv.as_mut().map(|(conv, read)| (&mut **conv, *read)),
+                external_out,
             )?);
         }
         Ok(output)
@@ -1288,6 +1449,7 @@ impl PrefillBridge<'_> {
         host: impl Iterator<Item = AttentionProjection>,
         side: attention::prefill::Sidecar<'_>,
         conv: Option<(&mut attention::prefill::PrefillConv, bool)>,
+        external_out: Option<&crate::kernels::cuda::DeviceBuffer>,
     ) -> Result<Vec<Vec<f32>>, EngError> {
         let resident_query = side.query.is_some();
         let status_only = matches!(conv, Some((_, false)));
@@ -1332,15 +1494,27 @@ impl PrefillBridge<'_> {
                 values: &state.values,
             };
             // Finish consuming the sidecar before the next tile can overwrite it.
-            if let Some(target) = conv {
-                self.device.step_prefill_conv(
-                    self.context,
-                    self.visit.state_slot,
-                    (&rows, Some(side)),
-                    history,
-                    &self.projection,
-                    target,
-                )?
+            if let Some((conv, read_convolved)) = conv {
+                if let Some(external) = external_out {
+                    self.device.step_prefill_conv_into(
+                        self.context,
+                        self.visit.state_slot,
+                        (&rows, Some(side)),
+                        history,
+                        &self.projection,
+                        (conv, external),
+                    )?;
+                    Vec::new()
+                } else {
+                    self.device.step_prefill_conv(
+                        self.context,
+                        self.visit.state_slot,
+                        (&rows, Some(side)),
+                        history,
+                        &self.projection,
+                        (conv, read_convolved),
+                    )?
+                }
             } else {
                 self.device.step_prefill(
                     self.context,

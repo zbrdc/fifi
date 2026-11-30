@@ -45,7 +45,7 @@ pub(in crate::family::inkling2) use resident_local::{
 };
 
 pub(in crate::family::inkling2) use device_prefill::{
-    DeviceRoute, DeviceRouted, ExpertPrefillRows,
+    DeferredRoute, DeviceRoute, DeviceRouted, ExpertPrefillRows,
 };
 pub(in crate::family::inkling2) use residency::{ExpertLayer, ExpertStack};
 use residency::{PackedBudget, ResidentExperts};
@@ -201,6 +201,16 @@ impl ResidentMlpController<'_> {
     ) -> Result<(DeviceRange<'a>, &'a DeviceEvent), EngError> {
         scratch.run_written_async(self.context, self.weights, rows, eps)
     }
+
+    pub(in crate::family::inkling2) fn run_written_on<'a>(
+        &self,
+        scratch: &'a mut ResidentController,
+        stream: &DeviceStream,
+        rows: usize,
+        eps: (f32, f32),
+    ) -> Result<DeviceRange<'a>, EngError> {
+        scratch.run_written_on(self.context, stream, self.weights, rows, eps)
+    }
 }
 
 pub(in crate::family::inkling2) struct AttentionControllers<'a> {
@@ -257,6 +267,17 @@ impl AttentionControllers<'_> {
         }
         let (step, capacity) = self.chained_workspace(&weights, rows, !keep.is_empty())?;
         Ok((capacity >= 2).then_some(([q, k, v], weights, step, capacity)))
+    }
+
+    /// Read-only pre-flight check verifying all three controllers, requested projections, and
+    /// chained workspace capacity (`>= 2`) admit a single-stream device-tile run.
+    pub(in crate::family::inkling2) fn can_chain_device_tiles<const N: usize>(
+        &self,
+        requests: [Option<Projection<'_>>; N],
+        rows: usize,
+        keep: &[usize],
+    ) -> Result<bool, EngError> {
+        Ok(self.chained_admission(requests, rows, keep)?.is_some())
     }
 
     /// The chained tiles of controlled rows already on the device; `None`, with nothing
@@ -321,6 +342,62 @@ impl AttentionControllers<'_> {
             }
         }
         Ok(Some(step.stream()))
+    }
+
+    /// Single-stream [`Self::grouped_chained_device_tiles`] executing directly on `stream` with
+    /// zero cross-stream event records or waits.
+    #[allow(clippy::type_complexity)]
+    pub(in crate::family::inkling2) fn grouped_chained_device_tiles_on<const N: usize>(
+        &self,
+        stream: &DeviceStream,
+        rows: &ControlledRows<'_>,
+        requests: [Option<Projection<'_>>; N],
+        (eps, keep): (f32, &[usize]),
+        mut consume: impl FnMut(Vec<[Vec<f32>; N]>, Option<DeviceRange<'_>>) -> Result<(), EngError>,
+    ) -> Result<bool, EngError> {
+        if rows.hidden != self.shape[1] {
+            return Ok(false);
+        }
+        let Some((controllers, weights, step, capacity)) =
+            self.chained_admission(requests, rows.rows, keep)?
+        else {
+            return Ok(false);
+        };
+        let arithmetic = grouped_controller_arithmetic::select();
+        for first in (0..rows.rows).step_by(capacity) {
+            let count = (rows.rows - first).min(capacity);
+            let (host, device, deferred_health) = step
+                .controlled_attention_device_batch_on(
+                    &self.cuda.context,
+                    stream,
+                    (rows, (first, count)),
+                    controllers,
+                    weights,
+                    (eps, arithmetic, keep),
+                )?
+                .ok_or_else(|| bad("admitted CUDA controlled attention batch declined"))?;
+            if host.len() != count {
+                if deferred_health {
+                    let _ = step.drain_transfer_on(stream);
+                }
+                return Err(bad(
+                    "CUDA controlled attention batch returned wrong row count",
+                ));
+            }
+            let consumed = consume(host, device);
+            if deferred_health {
+                match consumed {
+                    Ok(()) => step.finish_device_health_on(stream, 3 * count)?,
+                    Err(err) => {
+                        let _ = step.drain_transfer_on(stream);
+                        return Err(err);
+                    }
+                }
+            } else {
+                consumed?;
+            }
+        }
+        Ok(true)
     }
 
     #[allow(clippy::type_complexity)]

@@ -31,7 +31,7 @@ const WORD: usize = size_of::<f32>();
 /// Constant rows per visit: three attention queries (0..3) and norms (3..6), the MLP query (6)
 /// and norm (7); banked visits add the three attention control queries (8..11) and the MLP
 /// control query (11).
-const CONSTANTS: usize = 12;
+pub(super) const CONSTANTS: usize = 12;
 
 /// Either a single-visit scratch buffer uploaded per visit (rollback path) or a pre-resolved
 /// table holding all physical layers' 12 constant rows plus `embed_norm.weight` at the end.
@@ -554,7 +554,7 @@ impl DevicePrompt {
 
 /// Rows of the next projection launch, of `left` rows and a stage of `capacity`: the
 /// tensor-core GEMM takes all it can hold, the exact kernels a whole prompt tile or what is left. Each row's outputs do not depend on the count.
-fn projection_rows(left: usize, capacity: usize, tensor_core: bool) -> usize {
+pub(super) fn projection_rows(left: usize, capacity: usize, tensor_core: bool) -> usize {
     let rows = left.min(capacity);
     if tensor_core {
         return rows.min(M_MAX);
@@ -819,7 +819,7 @@ impl CpuForward {
         })
     }
 
-    fn fill_visit_constants(
+    pub(super) fn fill_visit_constants(
         &self,
         words: &mut [f32],
         physical: usize,

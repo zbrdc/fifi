@@ -174,7 +174,11 @@ impl PrefillConv {
     pub(in crate::family::inkling2) fn expert_destination(
         &self,
     ) -> Result<DeviceRange<'_>, EngError> {
-        Ok(self.destination(self.rows, false)?.raw)
+        if self.rows == 0 || self.written != 0 {
+            return Err(bad("CUDA prefill convolution exceeds admitted rows"));
+        }
+        self.raw
+            .range(Self::PAST * self.stride, self.rows * self.stride)
     }
 
     fn destination(
@@ -182,9 +186,19 @@ impl PrefillConv {
         count: usize,
         read_convolved: bool,
     ) -> Result<ResidentOutput<'_>, EngError> {
+        self.destination_into(count, read_convolved, None)
+    }
+
+    fn destination_into<'a>(
+        &'a self,
+        count: usize,
+        read_convolved: bool,
+        external_out: Option<&'a DeviceBuffer>,
+    ) -> Result<ResidentOutput<'a>, EngError> {
         if count == 0 || count > self.rows - self.written {
             return Err(bad("CUDA prefill convolution exceeds admitted rows"));
         }
+        let convolved_buf = external_out.unwrap_or(&self.convolved);
         Ok(ResidentOutput {
             raw: self.raw.range(
                 (Self::PAST + self.written) * self.stride,
@@ -196,7 +210,7 @@ impl PrefillConv {
                     self.raw
                         .range(self.written * self.stride, Self::PAST * self.stride)?,
                     self.weights.range(0, self.weights.bytes())?,
-                    self.convolved
+                    convolved_buf
                         .range(self.written * self.stride, count * self.stride)?,
                 ],
                 read_convolved,
@@ -546,6 +560,66 @@ impl ResidentAttention {
         prior: &VecDeque<Vec<f32>>,
         weights: &[f32],
     ) -> Result<Option<PrefillConv>, EngError> {
+        self.admit_prefill_conv_inner(context, shape, prior, weights, false)
+    }
+
+    /// Like [`Self::admit_prefill_conv`], but allocates only a 4-byte placeholder for `convolved`
+    /// because the caller supplies an external output plane (e.g. `Core::mix_out`/`forward_out`)
+    /// via [`Self::step_prefill_conv_into`] or [`Self::enqueue_prefill_expert_conv_into`].
+    pub(in crate::family::inkling2) fn admit_prefill_conv_external(
+        &self,
+        context: &CudaContext,
+        shape: [usize; 2],
+        prior: &VecDeque<Vec<f32>>,
+        weights: &[f32],
+    ) -> Result<Option<PrefillConv>, EngError> {
+        self.admit_prefill_conv_inner(context, shape, prior, weights, true)
+    }
+
+    /// Pre-verifies and reserves two `external_out` convolution buffer sets for `shape` in
+    /// `self.conv_pool` within `DEVICE_HEADROOM` before a unified walk advances any causal state.
+    pub(in crate::family::inkling2) fn prewarm_prefill_conv_external(
+        &self,
+        context: &CudaContext,
+        shape: [usize; 2],
+    ) -> Result<bool, EngError> {
+        let [rows, width] = shape;
+        let Some([plane, past, taps, _, _]) = (OutputConvShape {
+            rows,
+            width,
+            history: 0,
+        })
+        .words() else {
+            return Ok(false);
+        };
+        let sizes = [4 * (plane + past), 4, 4 * taps, 4 * rows];
+        let first = self
+            .conv_pool
+            .take_or_allocate(context, sizes, DEVICE_HEADROOM)?;
+        let Some(first) = first else {
+            return Ok(false);
+        };
+        let second = self
+            .conv_pool
+            .take_or_allocate(context, sizes, DEVICE_HEADROOM);
+        match second? {
+            Some(second) => {
+                self.conv_pool.put(first);
+                self.conv_pool.put(second);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn admit_prefill_conv_inner(
+        &self,
+        context: &CudaContext,
+        shape: [usize; 2],
+        prior: &VecDeque<Vec<f32>>,
+        weights: &[f32],
+        external_out: bool,
+    ) -> Result<Option<PrefillConv>, EngError> {
         let [rows, width] = shape;
         let initial = prior.len();
         let Some([plane, past, taps, _, _]) = (OutputConvShape {
@@ -559,7 +633,8 @@ impl ResidentAttention {
         if weights.len() != taps || prior.iter().any(|row| row.len() != width) {
             return Err(bad("invalid CUDA prefill convolution weights or history"));
         }
-        let sizes = [4 * (plane + past), 4 * plane, 4 * taps, 4 * rows];
+        let conv_bytes = if external_out { 4 } else { 4 * plane };
+        let sizes = [4 * (plane + past), conv_bytes, 4 * taps, 4 * rows];
         let Some([raw, convolved, kernel, status]) =
             (self.conv_pool).take_or_allocate(context, sizes, DEVICE_HEADROOM)?
         else {
@@ -609,6 +684,30 @@ impl ResidentAttention {
         Ok(output)
     }
 
+    /// Like [`Self::step_prefill_conv`], writing the convolved attention rows directly into
+    /// `external_out` (e.g. `Core::mix_out`) with no host readback.
+    pub(in crate::family::inkling2) fn step_prefill_conv_into(
+        &self,
+        context: &CudaContext,
+        slot: usize,
+        (rows, side): (&[Row<'_>], Option<Sidecar<'_>>),
+        history: History<'_>,
+        projection: &OutputProjection<'_>,
+        (conv, external_out): (&mut PrefillConv, &DeviceBuffer),
+    ) -> Result<(), EngError> {
+        let destination = conv.destination_into(rows.len(), false, Some(external_out))?;
+        let _ = self.step_prefill_to(
+            context,
+            slot,
+            (rows, side),
+            history,
+            Some(projection),
+            (self.query_tiles, Some(destination)),
+        )?;
+        conv.written += rows.len();
+        Ok(())
+    }
+
     /// Queues the expert output convolution on the attention stream and records `conv_done`
     /// without synchronizing the host. The caller must check `conv`'s status before publishing
     /// dependent state via [`Self::finish_prefill_conv_tails_checked`].
@@ -617,8 +716,31 @@ impl ResidentAttention {
         context: &CudaContext,
         conv: &mut PrefillConv,
     ) -> Result<&DeviceEvent, EngError> {
+        self.enqueue_prefill_expert_conv_inner(context, conv, None)?;
+        self.stream.record(&self.conv_done)?;
+        Ok(&self.conv_done)
+    }
+
+    /// Single-stream twin of [`Self::enqueue_prefill_expert_conv`]: writes the convolved expert
+    /// rows directly into `external_out` (e.g. `Core::forward_out`) on `self.stream` with no
+    /// cross-stream event record.
+    pub(in crate::family::inkling2) fn enqueue_prefill_expert_conv_into(
+        &self,
+        context: &CudaContext,
+        conv: &mut PrefillConv,
+        external_out: &DeviceBuffer,
+    ) -> Result<(), EngError> {
+        self.enqueue_prefill_expert_conv_inner(context, conv, Some(external_out))
+    }
+
+    fn enqueue_prefill_expert_conv_inner(
+        &self,
+        context: &CudaContext,
+        conv: &mut PrefillConv,
+        external_out: Option<&DeviceBuffer>,
+    ) -> Result<(), EngError> {
         let status = conv.status.range(0, conv.status.bytes())?;
-        let destination = conv.destination(conv.rows, false)?;
+        let destination = conv.destination_into(conv.rows, false, external_out)?;
         let convolution = destination
             .convolution
             .expect("prefill convolution destination");
@@ -640,9 +762,8 @@ impl ResidentAttention {
             },
             conv::Rows::from_planes([destination.raw, past, weight, output, status]),
         )?;
-        self.stream.record(&self.conv_done)?;
         conv.written = conv.rows;
-        Ok(&self.conv_done)
+        Ok(())
     }
 
     /// Reads the expert convolution's status and both visits' raw convolution history tails in
@@ -656,6 +777,29 @@ impl ResidentAttention {
         attn_conv: PrefillConv,
         mlp_conv: PrefillConv,
         wait_event: &DeviceEvent,
+    ) -> Result<(VecDeque<Vec<f32>>, VecDeque<Vec<f32>>), EngError> {
+        self.finish_prefill_conv_tails_inner(context, attn_conv, mlp_conv, Some(wait_event))
+    }
+
+    /// Single-stream twin of [`Self::finish_prefill_conv_tails_checked`]: every consumer ran on
+    /// `self.stream`, so no cross-stream `wait_event` is needed before draining and recycling.
+    #[allow(clippy::type_complexity)]
+    pub(in crate::family::inkling2) fn finish_prefill_conv_tails_on_stream(
+        &self,
+        context: &CudaContext,
+        attn_conv: PrefillConv,
+        mlp_conv: PrefillConv,
+    ) -> Result<(VecDeque<Vec<f32>>, VecDeque<Vec<f32>>), EngError> {
+        self.finish_prefill_conv_tails_inner(context, attn_conv, mlp_conv, None)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish_prefill_conv_tails_inner(
+        &self,
+        context: &CudaContext,
+        attn_conv: PrefillConv,
+        mlp_conv: PrefillConv,
+        wait_event: Option<&DeviceEvent>,
     ) -> Result<(VecDeque<Vec<f32>>, VecDeque<Vec<f32>>), EngError> {
         let check_and_drain = || -> Result<(VecDeque<Vec<f32>>, VecDeque<Vec<f32>>), EngError> {
             if attn_conv.written != attn_conv.rows || mlp_conv.written != mlp_conv.rows {
@@ -696,7 +840,10 @@ impl ResidentAttention {
                     &mut work.transfer,
                     status_bytes + attn_bytes,
                 )?;
-                self.stream.wait(wait_event)
+                if let Some(wait_event) = wait_event {
+                    self.stream.wait(wait_event)?;
+                }
+                Ok(())
             })();
             work.transfer
                 .synchronize_after_enqueue(&self.stream, queued)?;
@@ -744,7 +891,11 @@ impl ResidentAttention {
             Err(err) => {
                 // Ensure the producer stream has finished reading both convolved planes before
                 // `attn_conv` and `mlp_conv` are dropped on error.
-                let _ = wait_event.synchronize();
+                if let Some(wait_event) = wait_event {
+                    let _ = wait_event.synchronize();
+                } else {
+                    let _ = self.stream.synchronize();
+                }
                 Err(err)
             }
         }

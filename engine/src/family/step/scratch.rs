@@ -225,6 +225,35 @@ impl<B> Core<B> {
         })
     }
 
+    /// Minimal [`Core`] for a depth-attention model whose visits mix and norm their own branch
+    /// inputs (`Site::DepthAttention` with `norms: [None, None]`): allocates `mix_out` and
+    /// `forward_out` for `rows * hidden` floats and minimal placeholders for unused planes.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn new_depth_only<A: Alloc<Buf = B>>(
+        a: &A,
+        rows: usize,
+        hidden: usize,
+    ) -> Result<Self, EngError> {
+        let word = size_of::<f32>();
+        let branch = rows * hidden;
+        Ok(Self {
+            resid: [a.bytes(word)?, a.bytes(word)?],
+            cur: Cell::new(0),
+            normed: a.bytes(word)?,
+            normed_q8: a.bytes(word)?,
+            mix_out: a.floats(branch)?,
+            forward_out: a.floats(branch)?,
+            proj: a.bytes(word)?,
+            conv_out: a.bytes(word)?,
+            read: a.bytes(word)?,
+            read_q8: a.bytes(word)?,
+            product_q8: a.bytes(word)?,
+            fixup: a.bytes(word)?,
+            logits: a.bytes(word)?,
+            shortlist: a.bytes(word)?,
+        })
+    }
+
     /// The normed input rows of a branch for device `D`.
     pub(crate) fn normed_rows_for<D: super::rows::Device<Buffer = B>>(&self) -> Rows<'_, D> {
         Rows::both(&self.normed_q8, &self.normed)

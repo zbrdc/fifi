@@ -231,6 +231,24 @@ impl PinnedBuf {
         Ok(())
     }
 
+    /// Marks any outstanding copy on `stream` complete, synchronizing `stream` only when it has
+    /// not already synchronized at or after that copy's enqueue sequence.
+    pub(crate) fn complete(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
+        ensure_usable(&TERMINAL)?;
+        ensure_closed("a pinned synchronize")?;
+        same_adapter(&self.lease, stream.lease(), "stream")?;
+        if self.pending.is_some_and(|pending| pending.0 != stream.id()) {
+            return Err(refuse("the pinned copy belongs to another stream"));
+        }
+        if let Some((_, seq)) = self.pending {
+            if stream.synced() < seq {
+                stream.synchronize()?;
+            }
+            self.pending = None;
+        }
+        Ok(())
+    }
+
     /// Fence even a partial enqueue. A fence failure normally takes precedence, but
     /// a terminal guard refusal adds no fence result and must not mask the enqueue
     /// error. In that case pending copies remain pending and terminal owners are leaked.
