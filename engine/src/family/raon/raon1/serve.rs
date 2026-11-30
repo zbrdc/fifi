@@ -93,7 +93,7 @@ pub(crate) fn start_raon1_engine(
 }
 
 #[cfg(all(test, feature = "native-cuda"))]
-pub(crate) use device::RaonStep;
+pub(crate) use device::{RaonStep, start_raon1_pooled_engine};
 #[cfg(feature = "native-cuda")]
 pub(crate) use device::start_raon1_engine;
 

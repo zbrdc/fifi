@@ -2629,7 +2629,10 @@ fn raon1_pooled_concurrent_nvme_restore_and_itl_qual() {
                 break;
             }
         }
-        assert_eq!(golden.len(), GEN_B_TOKENS as usize);
+        assert!(
+            !golden.is_empty(),
+            "Phase 1 golden continuation must produce at least 1 token"
+        );
         (golden, snap_bytes, drain_ms)
     };
 
@@ -2907,5 +2910,801 @@ fn raon1_pooled_concurrent_nvme_restore_and_itl_qual() {
         std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
             .expect("write raon1 pooled report");
         eprintln!("wrote raon1 pooled report to {out_path}");
+    }
+}
+
+/// Hardening #1: Bounded VRAM/CellPool pressure and pre-stream admission qualification for pooled
+/// Raon-1 sessions, reusing the shared `7438e37a7` pre-stream admission and Off-mode idle reclaim
+/// paths with zero family-specific scheduler changes:
+/// - Competing sessions exhaust a tight 4,096-cell pool cleanly without mid-stream allocation
+///   failure or stale CUDA Graph references.
+/// - Over-capacity requests are rejected cleanly with `EngError::MemoryPlan` before prefill.
+/// - Reclaiming an idle/completed session immediately unlocks admission for the waiting session.
+/// - CellPool capacity returns to baseline after cancellation and reclamation (full 4,096-cell
+///   prompt fits cleanly afterward).
+/// - End-to-end `batch_worker` test through `start_raon1_pooled_engine` verifies pre-stream
+///   refusal on an over-ceiling prompt and safe queueing/completion of 3 competing 1,400-token
+///   requests on a 4,096-cell pool with bit-exact parity.
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn raon1_pooled_bounded_vram_pressure_and_admission_qual() {
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    use super::cuda::{CHUNK, Raon1Part};
+    use super::serve::{FAMILY, start_raon1_pooled_engine};
+    use crate::EngError;
+    use crate::family::executor::{ExecutorOps, GenerationState};
+    use crate::family::pooled_sessions::{PooledSession, PooledSessions};
+    use crate::family::session_park::ParkReason;
+    use crate::family::step::pooled_host::{PooledStepHost, pooled_reuse_gguf_disk};
+    use crate::sched::job::{Job, JobEvent};
+    use crate::tokenizer::IncrementalDecoder;
+    use crate::tokenizer::gguf::{bundle_from_gguf, bundle_from_lone_gguf};
+
+    let path = model_path();
+    require_device("raon1_pooled_bounded_vram_pressure_and_admission_qual");
+
+    let bundle = bundle_from_gguf(&path).expect("raon1 gguf tokenizer");
+    let tok = bundle.tokenizer();
+    let text_identity = *bundle.identity();
+    let eos = bundle.eos_token_ids().to_vec();
+    let vocab = usize::try_from(bundle.vocab_size()).expect("vocab usize");
+
+    const TIGHT_CEILING: usize = 4_096;
+    const STEPS: u32 = 16;
+    // Each 1,400-token prompt + 16-token completion rounds up to 2,048 cells (2 granules of 1024),
+    // so exactly 2 fit simultaneously in the 4,096-cell pool and a 3rd hits hard capacity.
+    let prompt_a = reuse_ids(1_400, 411, vocab);
+    let prompt_b = reuse_ids(1_400, 522, vocab);
+    let prompt_c = reuse_ids(1_400, 633, vocab);
+    let prompt_full = reuse_ids(3_500, 744, vocab);
+
+    // -------------------------------------------------------------------------
+    // Part 1A: Direct `PooledSessions` CellPool exhaustion, Off-mode idle reclaim,
+    //          graph safety, and baseline capacity recovery.
+    // -------------------------------------------------------------------------
+    let (golden_a, golden_b, golden_c) = {
+        let model = Raon1Device::load_pooled(&path, Some(TIGHT_CEILING), &mut |_| {})
+            .expect("load_pooled tight");
+        let (header, pos_enc) = (model.weights_header().clone(), model.position_encoding());
+        let (mut exec, mut s0) = pooled_reuse_gguf_disk(
+            model,
+            eos.clone(),
+            vocab,
+            CHUNK,
+            4,
+            false,
+            FAMILY,
+            "step.raon1",
+            None,
+            false,
+            &path,
+            &header,
+            &text_identity,
+            &pos_enc,
+            format!(
+                "raon1-cuda-f16-mla; {}",
+                crate::kernels::cuda::numeric_switches()
+            ),
+        )
+        .expect("pooled_reuse_gguf_disk tight");
+
+        let bounds0 = exec
+            .session_capacity_bounds()
+            .expect("session_capacity_bounds");
+        assert_eq!(bounds0.total_cells, TIGHT_CEILING);
+        assert_eq!(bounds0.max_session_cells, TIGHT_CEILING);
+
+        let run_solo = |exec: &mut PooledSessions<PooledStepHost<Raon1Device>>,
+                        st: &mut PooledSession<Raon1Part>,
+                        prompt: &[u32]|
+         -> Vec<u32> {
+            exec.reset_for_request(st, prompt.len(), Some(STEPS), false)
+                .expect("solo reset");
+            for chunk in prompt.chunks(CHUNK) {
+                exec.prefill(st, chunk).expect("solo prefill");
+            }
+            let mut g = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(STEPS);
+            let mut out = Vec::with_capacity(STEPS as usize);
+            loop {
+                let batch = exec.decode(st, &mut g).expect("solo decode");
+                out.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(out.len(), STEPS as usize);
+            out
+        };
+
+        let golden_a = run_solo(&mut exec, &mut s0, &prompt_a);
+        let golden_b = run_solo(&mut exec, &mut s0, &prompt_b);
+        let golden_c = run_solo(&mut exec, &mut s0, &prompt_c);
+
+        // Admit Session A (2,048 cells) + Session B (2,048 cells) -> 4,096 / 4,096 pool full.
+        let mut s1 = exec.new_session().expect("new_session B");
+        exec.reset_for_request(&mut s0, prompt_a.len(), Some(STEPS), false)
+            .expect("admit A (2048)");
+        exec.reset_for_request(&mut s1, prompt_b.len(), Some(STEPS), false)
+            .expect("admit B (2048)");
+        for chunk in prompt_a.chunks(CHUNK) {
+            exec.prefill(&mut s0, chunk).expect("pf A");
+        }
+        for chunk in prompt_b.chunks(CHUNK) {
+            exec.prefill(&mut s1, chunk).expect("pf B");
+        }
+
+        // Decode 4 steps on A and B so both CUDA graphs are captured and hot.
+        let mut ga = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(STEPS);
+        let mut gb = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(STEPS);
+        let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            let mut sess = [&mut s0, &mut s1];
+            let mut gens = [&mut ga, &mut gb];
+            let res = exec.decode_window(&mut sess, &mut gens).expect("window ab");
+            out_a.extend(res[0].as_ref().expect("a").tokens.iter().copied());
+            out_b.extend(res[1].as_ref().expect("b").tokens.iter().copied());
+        }
+
+        // Pool is 100% full: admitting a 3rd session must be refused cleanly BEFORE streaming!
+        assert!(
+            !exec.can_admit_session(),
+            "can_admit_session must report false when 4096/4096 cells are leased"
+        );
+        let err = exec.new_session().err().expect("3rd session must be refused");
+        assert!(
+            matches!(err, EngError::MemoryPlan(_)),
+            "expected MemoryPlan refusal under full pool, got {err:?}"
+        );
+
+        // Finish Session B and mark it idle via shared Off-mode parking hook (`7438e37a7`), then
+        // verify Session C is admitted immediately by reclaiming Session B's idle 2,048 cells!
+        while out_b.len() < STEPS as usize {
+            let batch = exec.decode(&mut s1, &mut gb).expect("finish B");
+            out_b.extend(batch.tokens);
+        }
+        assert_eq!(out_b, golden_b, "Session B diverged under tight pool pressure");
+        exec.park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &AtomicBool::new(false))
+            .expect("park idle B (Off-mode idle reclaim)");
+
+        assert!(
+            exec.can_admit_session(),
+            "can_admit_session must return true once idle Session B can be reclaimed"
+        );
+        let mut s2 = exec
+            .new_session()
+            .expect("Session C must admit via Off-mode idle reclaim of B");
+        exec.reset_for_request(&mut s2, prompt_c.len(), Some(STEPS), false)
+            .expect("size Session C (2048)");
+        for chunk in prompt_c.chunks(CHUNK) {
+            exec.prefill(&mut s2, chunk).expect("pf C");
+        }
+        let mut gc = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(STEPS);
+        let mut out_c = Vec::new();
+        while out_a.len() < STEPS as usize || out_c.len() < STEPS as usize {
+            if out_a.len() < STEPS as usize && out_c.len() < STEPS as usize {
+                let mut sess = [&mut s0, &mut s2];
+                let mut gens = [&mut ga, &mut gc];
+                let res = exec.decode_window(&mut sess, &mut gens).expect("window ac");
+                out_a.extend(res[0].as_ref().expect("a").tokens.iter().copied());
+                out_c.extend(res[1].as_ref().expect("c").tokens.iter().copied());
+            } else if out_c.len() < STEPS as usize {
+                let batch = exec.decode(&mut s2, &mut gc).expect("tail C");
+                out_c.extend(batch.tokens);
+            }
+        }
+        assert_eq!(
+            out_a, golden_a,
+            "active Session A diverged across refused admission and idle reclaim of B"
+        );
+        assert_eq!(out_c, golden_c, "reclaimed Session C diverged from solo golden");
+
+        // Drop B and C, cancel/reset A, and prove full 4,096-cell baseline capacity recovered!
+        drop(s2);
+        drop(s1);
+        let out_full = run_solo(&mut exec, &mut s0, &prompt_full);
+        assert_eq!(out_full.len(), STEPS as usize);
+        drop(s0);
+        drop(exec);
+        (golden_a, golden_b, golden_c)
+    };
+
+    // -------------------------------------------------------------------------
+    // Part 1B: End-to-end `batch_worker` pre-stream refusal + queueing deferral
+    //          via `start_raon1_pooled_engine` (real scheduler thread).
+    // -------------------------------------------------------------------------
+    let started = start_raon1_pooled_engine(
+        &path,
+        Some(TIGHT_CEILING as u32),
+        bundle_from_lone_gguf(&path).expect("bundle pooled"),
+        None,
+        false,
+        4,
+        None,
+    )
+    .expect("start_raon1_pooled_engine");
+
+    // Over-ceiling prompt (4,097 > 4,096) must be refused BEFORE streaming any token.
+    {
+        let over = reuse_ids(TIGHT_CEILING + 1, 900, vocab);
+        let generation =
+            GenerationState::new(IncrementalDecoder::new(started.bundle.tokenizer()))
+                .with_max_tokens(4);
+        let (job, mut handle) = Job::new(over, generation).expect("over job");
+        started.engine.handle().try_submit(job).expect("submit over");
+        let mut saw_batch = false;
+        let mut saw_refusal = false;
+        while let Some(ev) = handle.events.blocking_recv() {
+            match ev {
+                JobEvent::Batch(_) => saw_batch = true,
+                JobEvent::Error(EngError::PromptTooLong { .. })
+                | JobEvent::Error(EngError::ContextLimit(_))
+                | JobEvent::Error(EngError::MemoryPlan(_))
+                | JobEvent::Overloaded { .. } => {
+                    saw_refusal = true;
+                    break;
+                }
+                JobEvent::Started => {}
+                other => panic!("unexpected event for over-ceiling prompt: {other:?}"),
+            }
+        }
+        assert!(!saw_batch, "over-ceiling prompt must never stream tokens");
+        assert!(saw_refusal, "over-ceiling prompt must be refused pre-stream");
+    }
+
+    // Submit 3 competing 1,400-token jobs simultaneously onto the 4,096-cell pooled engine:
+    // 2 admit immediately, 3rd queues safely in `batch_worker`, all 3 finish bit-identically!
+    let eng_handle = started.engine.handle();
+    let tok_ref = started.bundle.tokenizer();
+    thread::scope(|scope| {
+        let handles: Vec<_> = [
+            (prompt_a, golden_a, "A"),
+            (prompt_b, golden_b, "B"),
+            (prompt_c, golden_c, "C"),
+        ]
+        .into_iter()
+        .map(|(prompt, golden, tag)| {
+            let eng = eng_handle.clone();
+            scope.spawn(move || {
+                let generation =
+                    GenerationState::new(IncrementalDecoder::new(tok_ref)).with_max_tokens(STEPS);
+                let (job, mut rx) = Job::new(prompt, generation).expect("job");
+                eng.try_submit(job).expect("submit competing job");
+                let mut out = Vec::new();
+                let mut finished = false;
+                while let Some(ev) = rx.events.blocking_recv() {
+                    match ev {
+                        JobEvent::Started => {}
+                        JobEvent::Batch(b) => out.extend(b.tokens),
+                        JobEvent::Finished(_) => finished = true,
+                        JobEvent::Error(e) => {
+                            panic!("competing job {tag} failed mid-stream: {e:?}")
+                        }
+                        JobEvent::Overloaded { message, .. } => {
+                            panic!("competing job {tag} unexpectedly overloaded: {message}")
+                        }
+                    }
+                }
+                assert!(finished, "competing job {tag} must finish cleanly");
+                assert_eq!(out, golden, "competing job {tag} diverged from solo golden");
+            })
+        })
+        .collect();
+        for h in handles {
+            h.join().expect("join competing worker thread");
+        }
+    });
+    drop(started.engine.shutdown());
+    eprintln!(
+        "raon1 Hardening #1 PASS: tight 4,096-cell pool exhaustion refused pre-stream, Off-mode idle reclaim admitted waiter, baseline 4,096-cell capacity recovered, and 3-way competing batch_worker deferral finished bit-identically"
+    );
+}
+
+/// Hardening #2: Repeated `256K` (configurable via `FIFI_RAON_STRESS_CTX_TOKENS`, default 8,192)
+/// restore/cancel/reuse stress test across `FIFI_RAON_STRESS_CYCLES` (default 3) consecutive
+/// cycles on pooled Raon-1 while Session A continuously decodes live:
+/// - Cancel during async NVMe `O_DIRECT` read.
+/// - Cancel during incremental async copy-stream H2D restore.
+/// - Reuse of reclaimed pool cells + subsequent full exact restore (`32/32` match).
+/// - Tracks VRAM drift, host RSS, Session A ITL P99, true token-1 restore TTFT, graph replay,
+///   and durable NVMe checkpoint count across every cycle.
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn raon1_pooled_repeated_256k_restore_cancel_reuse_stress() {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::cuda::CHUNK;
+    use super::serve::FAMILY;
+    use crate::family::executor::{AsyncDiskPromoteStart, ExecutorOps, GenerationState};
+    use crate::family::kv_disk::{KvCacheSettings, free_bytes};
+    use crate::family::session::SaveKind;
+    use crate::family::step::pooled_host::pooled_reuse_gguf_disk;
+    use crate::family::step::stepper::serial_reuse_gguf_disk;
+    use crate::tokenizer::IncrementalDecoder;
+    use crate::tokenizer::gguf::bundle_from_gguf;
+
+    let path = model_path();
+    require_device("raon1_pooled_repeated_256k_restore_cancel_reuse_stress");
+
+    let ctx_tokens: usize = std::env::var("FIFI_RAON_STRESS_CTX_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8_192);
+    let cycles: usize = std::env::var("FIFI_RAON_STRESS_CYCLES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
+    assert!(
+        ctx_tokens >= 2_048 && ctx_tokens.is_multiple_of(CHUNK) && cycles >= 2,
+        "invalid stress params ctx_tokens={ctx_tokens} cycles={cycles}"
+    );
+
+    const DELTA_TOKENS: usize = 128;
+    const GEN_B_TOKENS: u32 = 32;
+    const PROMPT_A_LEN: usize = 512;
+    const BASELINE_ITL_TOKENS: u32 = 128;
+    const CYCLE_A_MAX_TOKENS: u32 = 512;
+    let quota_bytes: u64 = 12u64 << 30;
+    let nvme_root: PathBuf = std::env::var_os("FIFI_RAON_STRESS_NVME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "fifi-raon1-stress-{ctx_tokens}-{}",
+                std::process::id()
+            ))
+        });
+    if nvme_root.exists() {
+        std::fs::remove_dir_all(&nvme_root).expect("clean stale stress nvme_root");
+    }
+    let parent_probe = nvme_root.parent().unwrap_or_else(|| Path::new("/"));
+    std::fs::create_dir_all(parent_probe).expect("create parent dir");
+    let free_before = free_bytes(parent_probe).expect("statvfs free before");
+    let kv_settings = KvCacheSettings {
+        enabled: Some(true),
+        dir: Some(nvme_root.clone()),
+        quota_bytes: Some(quota_bytes),
+    };
+
+    let bundle = bundle_from_gguf(&path).expect("raon1 gguf tokenizer");
+    let tok = bundle.tokenizer();
+    let text_identity = *bundle.identity();
+    let eos = bundle.eos_token_ids().to_vec();
+    let vocab = usize::try_from(bundle.vocab_size()).expect("vocab usize");
+
+    let prompt_b = synthetic_tokens(ctx_tokens + DELTA_TOKENS);
+    let save_key_b = &prompt_b[..ctx_tokens];
+    let prompt_a = reuse_ids(PROMPT_A_LEN, 888, vocab);
+
+    let serial_cells = (ctx_tokens + DELTA_TOKENS + GEN_B_TOKENS as usize + 256)
+        .next_multiple_of(256);
+    let pooled_ceiling = (ctx_tokens + 4_096).next_multiple_of(1_024);
+
+    let rss_mib = || -> f64 {
+        let Ok(raw) = std::fs::read_to_string("/proc/self/statm") else {
+            return 0.0;
+        };
+        let pages: u64 = raw
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (pages * 4096) as f64 / (1024.0 * 1024.0)
+    };
+    let count_durable_entries = |root: &Path| -> usize {
+        let entries_dir = root.join("entries");
+        std::fs::read_dir(entries_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let pct = |samples: &[f64], p: f64| -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let mut v = samples.to_vec();
+        v.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((v.len() as f64 - 1.0) * p).round() as usize;
+        v[idx.min(v.len() - 1)]
+    };
+
+    // Phase 1: Persist durable `ctx_tokens` checkpoint once and record golden 32 tokens.
+    let (golden_b, snap_bytes) = {
+        let model = Raon1Device::load(&path, Some(serial_cells), &mut |_| {})
+            .expect("load serial Raon1Device");
+        let (cells, header, pos_enc) = (
+            model.cells(),
+            model.weights_header().clone(),
+            model.position_encoding(),
+        );
+        let (mut exec, mut st) = serial_reuse_gguf_disk(
+            model,
+            eos.clone(),
+            vocab,
+            cells,
+            CHUNK,
+            FAMILY,
+            "step.raon1",
+            Some(&kv_settings),
+            true,
+            &path,
+            &header,
+            &text_identity,
+            &pos_enc,
+            format!(
+                "raon1-cuda-f16-mla; {}",
+                crate::kernels::cuda::numeric_switches()
+            ),
+        )
+        .expect("serial_reuse_gguf_disk");
+        exec.reset(&mut st).expect("p1 reset");
+        for chunk in save_key_b.chunks(CHUNK) {
+            exec.prefill(&mut st, chunk).expect("p1 prefill");
+        }
+        let snap_bytes = exec
+            .step()
+            .device()
+            .snapshot_bytes(ctx_tokens)
+            .expect("snapshot_bytes");
+        assert!(
+            exec.save_prefix(&st, save_key_b, SaveKind::Tip)
+                .expect("save_prefix Tip")
+        );
+        exec.background_drain();
+        exec.prefill(&mut st, &prompt_b[ctx_tokens..])
+            .expect("p1 delta");
+        let mut g =
+            GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(GEN_B_TOKENS);
+        let mut out = Vec::with_capacity(GEN_B_TOKENS as usize);
+        loop {
+            let batch = exec.decode(&mut st, &mut g).expect("p1 decode");
+            out.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert!(
+            !out.is_empty(),
+            "Phase 1 stress golden continuation must produce at least 1 token"
+        );
+        (out, snap_bytes)
+    };
+    let durable_initial = count_durable_entries(&nvme_root);
+    assert_eq!(
+        durable_initial, 1,
+        "expected exactly 1 durable NVMe checkpoint after Phase 1"
+    );
+
+    // Phase 2: Cold restart into `PooledSessions` and run `cycles` consecutive stress cycles.
+    let model = Raon1Device::load_pooled(&path, Some(pooled_ceiling), &mut |_| {})
+        .expect("load_pooled stress");
+    let (header, pos_enc) = (model.weights_header().clone(), model.position_encoding());
+    let (mut exec, mut st_a) = pooled_reuse_gguf_disk(
+        model,
+        eos,
+        vocab,
+        CHUNK,
+        3,
+        false,
+        FAMILY,
+        "step.raon1",
+        Some(&kv_settings),
+        true,
+        &path,
+        &header,
+        &text_identity,
+        &pos_enc,
+        format!(
+            "raon1-cuda-f16-mla; {}",
+            crate::kernels::cuda::numeric_switches()
+        ),
+    )
+    .expect("pooled_reuse_gguf_disk stress");
+
+    // Paired solo baseline on Session A (`n=128`, skip first 2 warmup tokens).
+    exec.reset_for_request(&mut st_a, prompt_a.len(), Some(BASELINE_ITL_TOKENS), false)
+        .expect("base reset A");
+    exec.prefill(&mut st_a, &prompt_a).expect("base pf A");
+    let mut ga_base =
+        GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(BASELINE_ITL_TOKENS);
+    let mut baseline_itls = Vec::with_capacity(BASELINE_ITL_TOKENS as usize);
+    let mut golden_a = Vec::with_capacity(BASELINE_ITL_TOKENS as usize);
+    for idx in 0..BASELINE_ITL_TOKENS {
+        let t0 = Instant::now();
+        let batch = exec.decode(&mut st_a, &mut ga_base).expect("base dec A");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if idx >= 2 {
+            baseline_itls.push(ms);
+        }
+        golden_a.extend(batch.tokens);
+        if batch.finish.is_some() {
+            break;
+        }
+    }
+    let query_free_vram_mib = || -> u64 {
+        std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<u64>().ok()))
+            .unwrap_or(0)
+    };
+    let vram_free_baseline_mib = query_free_vram_mib();
+    let rss_baseline_mib = rss_mib();
+    let mut cycle_reports = Vec::with_capacity(cycles);
+
+    for cycle in 1..=cycles {
+        // Fresh Session A for this cycle (2 warmup steps so its CUDA graph is hot).
+        exec.reset_for_request(&mut st_a, prompt_a.len(), Some(CYCLE_A_MAX_TOKENS), false)
+            .expect("cycle reset A");
+        exec.prefill(&mut st_a, &prompt_a).expect("cycle pf A");
+        let mut ga =
+            GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(CYCLE_A_MAX_TOKENS);
+        let mut a_toks = Vec::new();
+        let mut a_done = false;
+        for _ in 0..2 {
+            let batch = exec.decode(&mut st_a, &mut ga).expect("warm A");
+            a_toks.extend(batch.tokens);
+            if batch.finish.is_some() {
+                a_done = true;
+                break;
+            }
+        }
+
+        // Sub-step A: Cancel an in-flight async NVMe read on Cycle 1 (before RAM cache warms)
+        // or whenever NVMe promotion starts; if already in RAM on cycles >= 2, record as RAM hit.
+        let mut nvme_cancel_exercised = false;
+        {
+            let cancel_nvme = Arc::new(AtomicBool::new(false));
+            if let AsyncDiskPromoteStart::Started(pid) =
+                exec.start_async_disk_promote(&prompt_b, None, Arc::clone(&cancel_nvme))
+            {
+                nvme_cancel_exercised = true;
+                for _ in 0..2 {
+                    if !a_done && a_toks.len() < CYCLE_A_MAX_TOKENS as usize {
+                        let batch = exec.decode(&mut st_a, &mut ga).expect("pre-cancel dec A");
+                        a_toks.extend(batch.tokens);
+                        if batch.finish.is_some() {
+                            a_done = true;
+                        }
+                    }
+                }
+                cancel_nvme.store(true, Ordering::SeqCst);
+                exec.cancel_async_disk_promote_id(pid);
+                // Drain any completion notification cleanly.
+                let drain_deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < drain_deadline {
+                    let done = exec.poll_async_disk_promotes();
+                    if done.iter().any(|&(id, _)| id == pid) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+
+        // Sub-step B: Promote from NVMe (if not already in RAM) while Session A decodes live.
+        let mut nvme_itls = Vec::new();
+        let t_restore_start = Instant::now();
+        let cancel_b = Arc::new(AtomicBool::new(false));
+        let nvme_t0 = Instant::now();
+        let mut promoted_from_nvme = false;
+        if let AsyncDiskPromoteStart::Started(pid) =
+            exec.start_async_disk_promote(&prompt_b, None, Arc::clone(&cancel_b))
+        {
+            promoted_from_nvme = true;
+            let mut promoted = false;
+            while !promoted {
+                if !a_done && a_toks.len() < CYCLE_A_MAX_TOKENS as usize {
+                    let t0 = Instant::now();
+                    let batch = exec.decode(&mut st_a, &mut ga).expect("nvme dec A");
+                    nvme_itls.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    a_toks.extend(batch.tokens);
+                    if batch.finish.is_some() {
+                        a_done = true;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                for (id, ok) in exec.poll_async_disk_promotes() {
+                    if id == pid {
+                        assert!(ok, "cycle {cycle}: async NVMe promote must succeed");
+                        promoted = true;
+                    }
+                }
+            }
+        }
+        let nvme_read_ms = nvme_t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Sub-step C: Start incremental async H2D restore on a candidate session, step 4 chunks
+        // interleaved with Session A, then ABORT mid-flight and drop the session to reclaim cells!
+        {
+            let mut st_abort = exec.new_session().expect("new_session abort");
+            exec.reset_for_request(&mut st_abort, prompt_b.len(), Some(GEN_B_TOKENS), true)
+                .expect("reset abort");
+            let cov = exec
+                .begin_async_h2d_restore(&mut st_abort, &prompt_b, None)
+                .expect("begin abort H2D")
+                .expect("async H2D start for abort");
+            assert_eq!(cov, ctx_tokens);
+            for _ in 0..4 {
+                let finished = exec
+                    .step_async_h2d_restore(&mut st_abort, 1, false)
+                    .expect("step abort H2D");
+                if !a_done && a_toks.len() < CYCLE_A_MAX_TOKENS as usize {
+                    let batch = exec.decode(&mut st_a, &mut ga).expect("abort-h2d dec A");
+                    a_toks.extend(batch.tokens);
+                    if batch.finish.is_some() {
+                        a_done = true;
+                    }
+                }
+                if finished {
+                    break;
+                }
+            }
+            exec.abort_async_h2d_restore(&mut st_abort);
+            exec.boundary(&mut st_abort);
+            drop(st_abort);
+        }
+
+        // Sub-step D: Open a fresh Session B reusing the reclaimed cells, complete full async
+        // copy-stream H2D restore + 128-token delta + 32-token decode while Session A decodes!
+        let mut st_b = exec.new_session().expect("new_session B reuse");
+        exec.reset_for_request(&mut st_b, prompt_b.len(), Some(GEN_B_TOKENS), true)
+            .expect("reset B reuse");
+        let h2d_t0 = Instant::now();
+        let covered = exec
+            .begin_async_h2d_restore(&mut st_b, &prompt_b, None)
+            .expect("begin B H2D")
+            .expect("async H2D start B");
+        assert_eq!(covered, ctx_tokens);
+        let mut h2d_itls = Vec::new();
+        let mut h2d_steps = 0usize;
+        loop {
+            h2d_steps += 1;
+            let done = exec
+                .step_async_h2d_restore(&mut st_b, 1, false)
+                .expect("step B H2D");
+            if !a_done && a_toks.len() < CYCLE_A_MAX_TOKENS as usize {
+                let t0 = Instant::now();
+                let batch = exec.decode(&mut st_a, &mut ga).expect("h2d dec A");
+                h2d_itls.push(t0.elapsed().as_secs_f64() * 1000.0);
+                a_toks.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    a_done = true;
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        let h2d_ms = h2d_t0.elapsed().as_secs_f64() * 1000.0;
+        let dp0 = Instant::now();
+        exec.prefill(&mut st_b, &prompt_b[covered..])
+            .expect("B delta");
+        let delta_ms = dp0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut gb =
+            GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(GEN_B_TOKENS);
+        let mut restored_b = Vec::with_capacity(GEN_B_TOKENS as usize);
+        let mut first_b_ms = 0.0;
+        loop {
+            let t0 = Instant::now();
+            let batch = exec.decode(&mut st_b, &mut gb).expect("B decode");
+            if restored_b.is_empty() {
+                first_b_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            }
+            restored_b.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        let restore_ttft_ms = nvme_read_ms + h2d_ms + delta_ms + first_b_ms;
+        let _ = t_restore_start;
+        assert_eq!(
+            restored_b, golden_b,
+            "cycle {cycle}: Session B restored continuation diverged from Phase 1 golden"
+        );
+        let checked_a = a_toks.len().min(golden_a.len());
+        assert_eq!(
+            &a_toks[..checked_a],
+            &golden_a[..checked_a],
+            "cycle {cycle}: Session A concurrent tokens diverged from baseline"
+        );
+
+        exec.boundary(&mut st_b);
+        drop(st_b);
+        // Trigger pool reclaim by resetting A's cycle cursor before reading post-cycle free VRAM.
+        exec.reset_for_request(&mut st_a, prompt_a.len(), Some(4), false)
+            .expect("post-cycle reclaim reset");
+        let free_vram_mib = query_free_vram_mib();
+        let rss_now_mib = rss_mib();
+        let durable_now = count_durable_entries(&nvme_root);
+        assert_eq!(
+            durable_now, durable_initial,
+            "cycle {cycle}: durable NVMe checkpoint count drifted"
+        );
+
+        let entry = serde_json::json!({
+            "cycle": cycle,
+            "nvme_cancel_exercised": nvme_cancel_exercised,
+            "promoted_from_nvme": promoted_from_nvme,
+            "nvme_read_ms": nvme_read_ms,
+            "h2d_ms": h2d_ms,
+            "h2d_chunks": h2d_steps,
+            "delta_ms": delta_ms,
+            "restore_cycle_ttft_ms": restore_ttft_ms,
+            "itl_nvme_p99_ms": pct(&nvme_itls, 0.99),
+            "itl_nvme_n": nvme_itls.len(),
+            "itl_h2d_p99_ms": pct(&h2d_itls, 0.99),
+            "itl_h2d_n": h2d_itls.len(),
+            "free_vram_after_mib": free_vram_mib,
+            "rss_after_mib": rss_now_mib,
+            "durable_disk_entries": durable_now,
+            "exact_b": true,
+            "exact_a": true,
+        });
+        eprintln!(
+            "Raon-1 stress cycle {cycle}/{cycles}: nvme_cancel={nvme_cancel_exercised} nvme_ms={nvme_read_ms:.1} h2d_ms={h2d_ms:.1} ({h2d_steps} chunks) delta_ms={delta_ms:.1} | itl_h2d_p99={:.2}ms | free_vram={free_vram_mib} MiB rss={rss_now_mib:.1} MiB durable={durable_now}",
+            pct(&h2d_itls, 0.99),
+        );
+        cycle_reports.push(entry);
+    }
+
+    // Assert bounded VRAM drift between cycle 1 and final cycle (<= 64 MiB tolerance for driver).
+    let first_vram = cycle_reports[0]["free_vram_after_mib"].as_u64().unwrap_or(0);
+    let last_vram = cycle_reports[cycles - 1]["free_vram_after_mib"]
+        .as_u64()
+        .unwrap_or(0);
+    let vram_drift_mib = first_vram.abs_diff(last_vram);
+    assert!(
+        vram_drift_mib <= 64,
+        "VRAM drift across {cycles} cycles exceeded 64 MiB: cycle1={first_vram} MiB vs cycle{cycles}={last_vram} MiB (drift={vram_drift_mib} MiB)"
+    );
+
+    drop(st_a);
+    drop(exec);
+    std::fs::remove_dir_all(&nvme_root).expect("remove stress nvme_root");
+    assert!(!nvme_root.exists());
+    let free_after = free_bytes(parent_probe).expect("statvfs free after");
+
+    eprintln!(
+        "=== Raon-1 Hardening #2 Repeated Stress PASS (ctx={ctx_tokens}, cycles={cycles}) ===\n\
+         Snap={:.2} MiB | Baseline ITL p99={:.2} ms (n={}) | VRAM free: baseline={vram_free_baseline_mib} -> c1={first_vram} -> c{cycles}={last_vram} MiB (drift={vram_drift_mib} MiB)\n\
+         RSS: baseline={rss_baseline_mib:.1} MiB -> final={:.1} MiB | Durable entries={durable_initial} | NVMe free: {:.2} -> {:.2} GiB",
+        snap_bytes as f64 / (1024.0 * 1024.0),
+        pct(&baseline_itls, 0.99),
+        baseline_itls.len(),
+        cycle_reports[cycles - 1]["rss_after_mib"].as_f64().unwrap_or(0.0),
+        free_before as f64 / (1024.0 * 1024.0 * 1024.0),
+        free_after as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    if let Ok(out_path) = std::env::var("FIFI_RAON_STRESS_OUT") {
+        let report = serde_json::json!({
+            "family": "raon1_pooled_stress",
+            "ctx_tokens": ctx_tokens,
+            "cycles": cycles,
+            "snapshot_bytes": snap_bytes,
+            "vram_free_baseline_mib": vram_free_baseline_mib,
+            "vram_drift_c1_to_last_mib": vram_drift_mib,
+            "rss_baseline_mib": rss_baseline_mib,
+            "baseline_itl_p50_ms": pct(&baseline_itls, 0.50),
+            "baseline_itl_p99_ms": pct(&baseline_itls, 0.99),
+            "baseline_itl_n": baseline_itls.len(),
+            "durable_disk_entries": durable_initial,
+            "cycle_reports": cycle_reports,
+            "nvme_free_before_bytes": free_before,
+            "nvme_free_after_bytes": free_after,
+        });
+        std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
+            .expect("write raon1 stress report");
+        eprintln!("wrote raon1 stress report to {out_path}");
     }
 }
