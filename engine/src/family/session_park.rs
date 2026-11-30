@@ -549,6 +549,21 @@ impl Default for SessionParkConfig {
     }
 }
 
+pub(crate) fn auto_park_qualified_geometry(
+    family: &str,
+    slots: (usize, usize),
+    heads: (usize, usize, usize),
+) -> bool {
+    let (delta_slots, attend_slots) = slots;
+    let (heads_q, heads_kv, head_dim) = heads;
+    family == "qwen"
+        && delta_slots > 0
+        && attend_slots > 0
+        && heads_q == 16
+        && heads_kv == 2
+        && head_dim == 256
+}
+
 impl SessionParkConfig {
     pub(crate) fn effective_mode(&self) -> SessionParkMode {
         self.park_mode.unwrap_or(if self.session_park {
@@ -567,7 +582,7 @@ impl SessionParkConfig {
         }
     }
 
-    pub(crate) fn from_env() -> Result<Self, EngError> {
+    pub(crate) fn from_env_with_default(default_mode: SessionParkMode) -> Result<Self, EngError> {
         let park_raw = parse_env_opt("FIFI_HONEYCOMB_SESSION_PARK")?;
         let anchors_raw = parse_env_opt("FIFI_SEMANTIC_GDN_ANCHORS")?;
         let max_entries_raw = parse_env_opt("FIFI_GDN_ANCHOR_MAX_ENTRIES")?;
@@ -580,7 +595,8 @@ impl SessionParkConfig {
         let idle_ms_raw = parse_env_opt("FIFI_HONEYCOMB_IDLE_TIMEOUT_MS")?;
         let lineage_raw = parse_env_opt("FIFI_GDN_ANCHOR_MAX_PER_LINEAGE")?;
         let peer = PeerTierConfig::from_env()?;
-        let mut cfg = Self::from_raw(
+        let mut cfg = Self::from_raw_with_default(
+            default_mode,
             park_raw.as_deref(),
             anchors_raw.as_deref(),
             max_entries_raw.as_deref(),
@@ -618,8 +634,34 @@ impl SessionParkConfig {
         Ok(cfg)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_raw(
+        session_park_raw: Option<&str>,
+        semantic_anchors_raw: Option<&str>,
+        max_entries_raw: Option<&str>,
+        gdn_mib_raw: Option<&str>,
+        park_mib_raw: Option<&str>,
+        nvme_dir_raw: Option<&str>,
+        nvme_max_mib_raw: Option<&str>,
+        peer: Option<PeerTierConfig>,
+    ) -> Result<Self, EngError> {
+        Self::from_raw_with_default(
+            DEFAULT_ENV_PARK_MODE,
+            session_park_raw,
+            semantic_anchors_raw,
+            max_entries_raw,
+            gdn_mib_raw,
+            park_mib_raw,
+            nvme_dir_raw,
+            nvme_max_mib_raw,
+            peer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_raw_with_default(
+        default_mode: SessionParkMode,
         session_park_raw: Option<&str>,
         semantic_anchors_raw: Option<&str>,
         max_entries_raw: Option<&str>,
@@ -632,7 +674,7 @@ impl SessionParkConfig {
         let mode = parse_session_park_mode(
             "FIFI_HONEYCOMB_SESSION_PARK",
             session_park_raw,
-            DEFAULT_ENV_PARK_MODE,
+            default_mode,
         )?;
         let session_park = mode.is_armed();
         let semantic_flag =
@@ -3246,7 +3288,16 @@ impl SessionParkStore {
         spec: &StepPlanSpec,
         q8_kv: bool,
     ) -> Result<Option<Self>, EngError> {
-        let cfg = SessionParkConfig::from_env()?;
+        let default_mode = if auto_park_qualified_geometry(
+            spec.family,
+            (spec.delta_slots, spec.attend_slots),
+            (spec.heads_q, spec.heads_kv, spec.head_dim),
+        ) {
+            SessionParkMode::Auto
+        } else {
+            DEFAULT_ENV_PARK_MODE
+        };
+        let cfg = SessionParkConfig::from_env_with_default(default_mode)?;
         if !cfg.any_armed() {
             return Ok(None);
         }
@@ -3280,7 +3331,7 @@ impl SessionParkStore {
         theta: f32,
         identity: &PrefixIdentity,
     ) -> Result<Option<Self>, EngError> {
-        let cfg = SessionParkConfig::from_env()?;
+        let cfg = SessionParkConfig::from_env_with_default(SessionParkMode::Auto)?;
         if !cfg.any_armed() {
             return Ok(None);
         }
@@ -5108,6 +5159,58 @@ mod tests {
         assert!(!gate.under_pressure());
         // VRAM floor shortfall forces pressure even at low cell utilization.
         assert!(gate.update(10, 100, true));
+    }
+
+    #[test]
+    fn qualified_qwen36_defaults_to_auto_and_preserves_explicit_off_rollback() {
+        assert!(auto_park_qualified_geometry("qwen", (30, 10), (16, 2, 256)));
+        assert!(!auto_park_qualified_geometry("qwen", (0, 40), (16, 2, 256)));
+        assert!(!auto_park_qualified_geometry(
+            "gemma4",
+            (0, 34),
+            (16, 2, 256)
+        ));
+        assert!(!auto_park_qualified_geometry(
+            "sensenova",
+            (30, 10),
+            (16, 4, 256)
+        ));
+
+        let auto_default = SessionParkConfig::from_raw_with_default(
+            SessionParkMode::Auto,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("qualified default");
+        assert_eq!(auto_default.effective_mode(), SessionParkMode::Auto);
+        assert!(auto_default.session_park);
+        assert!(auto_default.semantic_anchors);
+        assert!(auto_default.any_armed());
+
+        for rollback in ["0", "off", "false", "OFF"] {
+            let off = SessionParkConfig::from_raw_with_default(
+                SessionParkMode::Auto,
+                Some(rollback),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("rollback config");
+            assert_eq!(off.effective_mode(), SessionParkMode::Off);
+            assert!(!off.session_park);
+            assert!(!off.semantic_anchors);
+            assert!(!off.any_armed());
+        }
     }
 
     #[test]
