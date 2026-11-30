@@ -17,13 +17,13 @@ pub(crate) const METAL_Q36_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 /// Maximum context limit admitted by the Qwen3.6 native Metal serving launcher.
 pub(crate) const METAL_Q36_MAX_CONTEXT_LIMIT: u32 = 262_144;
 
-/// Default prefill chunk size matching MLX's 256-token prefill piece size (amortizes Qwen3.6's
-/// 256-expert MoE weight bandwidth for +22-36% prefill throughput and -15-25% J/tok at +56 MiB
-/// scratch while keeping mid-prefill cancellation responsive).
-pub(crate) const METAL_Q36_DEFAULT_PREFILL_CHUNK: usize = 256;
+/// Default prefill chunk size (amortizes Qwen3.6's 256-expert logical weight reuse for +12.2%
+/// 4K prefill throughput and -9.8% GPU / -10.9% total mJ/tok vs 256 at +64 MiB scratch while
+/// keeping mid-prefill cancellation recovery at ~0.69s).
+pub(crate) const METAL_Q36_DEFAULT_PREFILL_CHUNK: usize = 512;
 
 /// Maximum prefill chunk size admitted by the native Metal serving launcher.
-pub(crate) const METAL_MAX_PREFILL_CHUNK: usize = 256;
+pub(crate) const METAL_MAX_PREFILL_CHUNK: usize = 1024;
 
 /// Maximum GGUF header size admitted when selecting a model file for native Metal serving.
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -243,15 +243,19 @@ mod tests {
             128
         );
         assert_eq!(
-            resolve_metal_prefill_chunk(None, Some(1024)).expect("clamped config"),
+            resolve_metal_prefill_chunk(None, Some(2048)).expect("clamped config"),
             METAL_MAX_PREFILL_CHUNK
         );
         assert_eq!(
             resolve_metal_prefill_chunk(Some("32"), Some(128)).expect("env override"),
             32
         );
+        assert_eq!(
+            resolve_metal_prefill_chunk(Some("512"), None).expect("env 512"),
+            512
+        );
         assert!(resolve_metal_prefill_chunk(Some("0"), None).is_err());
-        assert!(resolve_metal_prefill_chunk(Some("512"), None).is_err());
+        assert!(resolve_metal_prefill_chunk(Some("1025"), None).is_err());
         assert!(resolve_metal_prefill_chunk(Some("abc"), None).is_err());
     }
 }

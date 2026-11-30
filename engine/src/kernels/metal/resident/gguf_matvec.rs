@@ -31,6 +31,9 @@ const MMA_THREADGROUP: usize = 128;
 const MMA64_ROWS_PER_THREADGROUP: usize = 32;
 const MMA64_TILE_M: usize = 64;
 const MMA64_THREADGROUP: usize = 128;
+const MMA64X64_ROWS_PER_THREADGROUP: usize = 64;
+const MMA64X64_TILE_M: usize = 64;
+const MMA64X64_THREADGROUP: usize = 256;
 const GROUPED_MMA_ROWS_PER_THREADGROUP: usize = 32;
 const GROUPED_MMA_TILE_M: usize = 32;
 const GROUPED_MMA_THREADGROUP: usize = 128;
@@ -217,6 +220,17 @@ impl MetalQuantType {
         }
     }
 
+    const fn dense_mma64x64_kernel(self) -> &'static str {
+        match self {
+            Self::Q80 => "gguf_gemm_mma64x64_q8_0",
+            Self::Q40 => "gguf_gemm_mma64x64_q4_0",
+            Self::Q50 => "gguf_gemm_mma64x64_q5_0",
+            Self::Q4K => "gguf_gemm_mma64x64_q4_k",
+            Self::Q5K => "gguf_gemm_mma64x64_q5_k",
+            Self::Q6K => "gguf_gemm_mma64x64_q6_k",
+        }
+    }
+
     const fn dense_kernel(
         self,
         m: usize,
@@ -257,6 +271,17 @@ impl MetalQuantType {
                 8,
                 THREADGROUP,
             ),
+            48.. if use_mma
+                && rows.div_ceil(MMA64X64_ROWS_PER_THREADGROUP) * m.div_ceil(MMA64X64_TILE_M)
+                    >= 40 =>
+            {
+                (
+                    self.dense_mma64x64_kernel(),
+                    MMA64X64_ROWS_PER_THREADGROUP,
+                    MMA64X64_TILE_M,
+                    MMA64X64_THREADGROUP,
+                )
+            }
             48.. if use_mma
                 && rows.div_ceil(MMA64_ROWS_PER_THREADGROUP) * m.div_ceil(MMA64_TILE_M) >= 40 =>
             {

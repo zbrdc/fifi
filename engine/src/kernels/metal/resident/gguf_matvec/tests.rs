@@ -1451,3 +1451,97 @@ fn gguf_gemm_mma64_and_grouped_mma_wide_buckets_match_cpu_for_all_six_formats() 
         }
     }
 }
+
+#[test]
+fn gguf_gemm_mma64x64_256t_matches_cpu_for_all_six_formats() {
+    let ctx = MetalContext::new().expect("Metal context");
+
+    // Wide-MN 256-thread dense MMA64x64 (rows=1285, m=71 -> 21*2 = 42 >= 40 TGs, non-multiple
+    // of 64 tail in both M and N) across all 6 formats.
+    for (idx, &quant) in ALL_FORMATS.iter().enumerate() {
+        let cols = if quant.block_size() == 32 { 288 } else { 512 };
+        let rows = 1285usize;
+        let m = 71usize;
+        let w_bytes = make_blocks(quant, rows, cols, 51001 + idx as u64 * 149);
+        let w_ref = dequant_matrix(quant, &w_bytes, rows, cols);
+        let w_buf = ctx.upload(&w_bytes).unwrap();
+        let ld_x = cols + 4;
+        let ld_y = rows + 7;
+        let x: Vec<f32> = (0..m * ld_x)
+            .map(|i| (((i * 29 + 13) % 37) as f32 - 18.0) * 0.04)
+            .collect();
+        let x_buf = upload_f32s(&ctx, &x);
+        let y_mma = upload_f32s(&ctx, &vec![-91.0f32; m * ld_y]);
+        let y_span = ((m - 1) * ld_y + rows) * 4;
+
+        let mut f = ctx.frame();
+        f.gguf_matvec_mode_with_mma(
+            GgufMatvecCall {
+                shape: DenseGemvShape {
+                    m,
+                    rows,
+                    cols,
+                    ld_x,
+                    ld_y,
+                },
+                quant,
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                x: x_buf.range(0, ((m - 1) * ld_x + cols) * 4).unwrap(),
+                y: y_mma.range(0, y_span).unwrap(),
+            },
+            MatvecDecodeMode::Vec1,
+            true,
+        )
+        .expect("dense MMA64x64");
+        f.drain().expect("drain dense MMA64x64");
+
+        let got = read_f32s(&y_mma, m * ld_y);
+        for t in 0..m {
+            let xrow = &x[t * ld_x..t * ld_x + cols];
+            for r in 0..rows {
+                let g = got[t * ld_y + r];
+                let (exact, l1) = w_ref[r * cols..(r + 1) * cols].iter().zip(xrow).fold(
+                    (0.0f64, 0.0f64),
+                    |(s, a), (&wv, &xv)| {
+                        let prod = f64::from(wv) * f64::from(xv);
+                        (s + prod, a + prod.abs())
+                    },
+                );
+                let tol = (5e-6 * l1).max(1e-5);
+                assert!(
+                    (f64::from(g) - exact).abs() <= tol,
+                    "dense MMA64x64 {quant:?} t={t} r={r}: got={g} exact={exact} l1={l1}"
+                );
+            }
+            for pad in rows..ld_y {
+                assert_eq!(got[t * ld_y + pad], -91.0);
+            }
+        }
+    }
+
+    // Dense MMA64x64 non-finite scale refusal.
+    {
+        let mut poisoned = make_blocks(MetalQuantType::Q80, 1285, 256, 8181);
+        poisoned[0..2].copy_from_slice(&0x7e00u16.to_le_bytes());
+        let w_buf = ctx.upload(&poisoned).unwrap();
+        let x_buf = upload_f32s(&ctx, &vec![1.0f32; 71 * 256]);
+        let y_buf = upload_f32s(&ctx, &vec![0.0f32; 71 * 1285]);
+        let mut f = ctx.frame();
+        f.gguf_matvec_mode_with_mma(
+            GgufMatvecCall {
+                shape: DenseGemvShape::packed(71, 1285, 256),
+                quant: MetalQuantType::Q80,
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                y: y_buf.range(0, y_buf.bytes()).unwrap(),
+            },
+            MatvecDecodeMode::Vec1,
+            true,
+        )
+        .expect("encode poisoned dense MMA64x64");
+        let err = f
+            .drain()
+            .expect_err("nonfinite scale in dense MMA64x64 must fail drain");
+        assert!(matches!(err, EngError::BadRequest(_)), "got {err:?}");
+    }
+}

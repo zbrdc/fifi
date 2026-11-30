@@ -169,8 +169,7 @@ struct DotQ80 {
   }
 
   struct MmaCache {
-    float d[4];
-    ushort4 q[4];
+    uint _unused;
   };
 
   static inline void dequant8(device const uchar *wrow, uint k_base, uint sub,
@@ -183,52 +182,21 @@ struct DotQ80 {
     const ushort4 q16 = ushort4(*(device const packed_ushort4 *)(blk + 2u + off));
     const char4 q0 = as_type<char4>(ushort2(q16.x, q16.y));
     const char4 q1 = as_type<char4>(ushort2(q16.z, q16.w));
-    out[0] = d * float(q0.x);
-    out[1] = d * float(q0.y);
-    out[2] = d * float(q0.z);
-    out[3] = d * float(q0.w);
-    out[4] = d * float(q1.x);
-    out[5] = d * float(q1.y);
-    out[6] = d * float(q1.z);
-    out[7] = d * float(q1.w);
+    const float4 f0 = float4(q0) * d;
+    const float4 f1 = float4(q1) * d;
+    out[0] = f0.x;
+    out[1] = f0.y;
+    out[2] = f0.z;
+    out[3] = f0.w;
+    out[4] = f1.x;
+    out[5] = f1.y;
+    out[6] = f1.z;
+    out[7] = f1.w;
   }
 
-  // Burst-loads 4 consecutive Q8_0 blocks (136 contiguous bytes = full 128B DRAM cache line) once
-  // per 128 columns into registers so intermediate barriers never evict unused bytes of a cache
-  // line before subsequent 32-col MMA steps consume them.
-  static inline void dequant8_cached(device const uchar *wrow, uint k_base, uint cols, uint sub,
-                                     thread MmaCache &c, thread float (&out)[8], thread bool &bad) {
-    const uint b = k_base >> 5u;
-    const uint slot = b & 3u;
-    if (slot == 0u) {
-      const uint n_blocks = cols >> 5u;
-      const uint off = sub * 8u;
-      for (uint j = 0u; j < 4u; ++j) {
-        if (b + j < n_blocks) {
-          device const uchar *blk = wrow + size_t(b + j) * 34u;
-          const float dj = float(*(device const half *)blk);
-          bad |= !isfinite(dj);
-          c.d[j] = dj;
-          c.q[j] = ushort4(*(device const packed_ushort4 *)(blk + 2u + off));
-        } else {
-          c.d[j] = 0.0f;
-          c.q[j] = ushort4(0u);
-        }
-      }
-    }
-    const float d = (slot == 0u) ? c.d[0] : ((slot == 1u) ? c.d[1] : ((slot == 2u) ? c.d[2] : c.d[3]));
-    const ushort4 q16 =
-        (slot == 0u) ? c.q[0] : ((slot == 1u) ? c.q[1] : ((slot == 2u) ? c.q[2] : c.q[3]));
-    const char4 q0 = as_type<char4>(ushort2(q16.x, q16.y));
-    const char4 q1 = as_type<char4>(ushort2(q16.z, q16.w));
-    out[0] = d * float(q0.x);
-    out[1] = d * float(q0.y);
-    out[2] = d * float(q0.z);
-    out[3] = d * float(q0.w);
-    out[4] = d * float(q1.x);
-    out[5] = d * float(q1.y);
-    out[6] = d * float(q1.z);
-    out[7] = d * float(q1.w);
+  static inline void dequant8_cached(device const uchar *wrow, uint k_base, uint /*cols*/, uint sub,
+                                     thread MmaCache &, thread float (&out)[8], thread bool &bad) {
+    dequant8(wrow, k_base, sub, out, bad);
   }
 
   // Superblock-tiled (up to 256 cols) small-batch (1..4 tokens) accumulation using 4 threads/row
@@ -762,25 +730,29 @@ struct DotQ4K {
       c.neg_d_mn_hi = -(c.dmin * float(mn_hi));
       const uchar4 c0 = as_type<uchar4>(q2.x & 0x0F0F0F0Fu);
       const uchar4 c1 = as_type<uchar4>(q2.y & 0x0F0F0F0Fu);
-      out[0] = fma(d_sc_lo, float(c0.x), neg_d_mn_lo);
-      out[1] = fma(d_sc_lo, float(c0.y), neg_d_mn_lo);
-      out[2] = fma(d_sc_lo, float(c0.z), neg_d_mn_lo);
-      out[3] = fma(d_sc_lo, float(c0.w), neg_d_mn_lo);
-      out[4] = fma(d_sc_lo, float(c1.x), neg_d_mn_lo);
-      out[5] = fma(d_sc_lo, float(c1.y), neg_d_mn_lo);
-      out[6] = fma(d_sc_lo, float(c1.z), neg_d_mn_lo);
-      out[7] = fma(d_sc_lo, float(c1.w), neg_d_mn_lo);
+      const float4 f0 = fma(float4(c0), d_sc_lo, neg_d_mn_lo);
+      const float4 f1 = fma(float4(c1), d_sc_lo, neg_d_mn_lo);
+      out[0] = f0.x;
+      out[1] = f0.y;
+      out[2] = f0.z;
+      out[3] = f0.w;
+      out[4] = f1.x;
+      out[5] = f1.y;
+      out[6] = f1.z;
+      out[7] = f1.w;
     } else {
       const uchar4 c0 = as_type<uchar4>((q2.x >> 4u) & 0x0F0F0F0Fu);
       const uchar4 c1 = as_type<uchar4>((q2.y >> 4u) & 0x0F0F0F0Fu);
-      out[0] = fma(c.d_sc_hi, float(c0.x), c.neg_d_mn_hi);
-      out[1] = fma(c.d_sc_hi, float(c0.y), c.neg_d_mn_hi);
-      out[2] = fma(c.d_sc_hi, float(c0.z), c.neg_d_mn_hi);
-      out[3] = fma(c.d_sc_hi, float(c0.w), c.neg_d_mn_hi);
-      out[4] = fma(c.d_sc_hi, float(c1.x), c.neg_d_mn_hi);
-      out[5] = fma(c.d_sc_hi, float(c1.y), c.neg_d_mn_hi);
-      out[6] = fma(c.d_sc_hi, float(c1.z), c.neg_d_mn_hi);
-      out[7] = fma(c.d_sc_hi, float(c1.w), c.neg_d_mn_hi);
+      const float4 f0 = fma(float4(c0), c.d_sc_hi, c.neg_d_mn_hi);
+      const float4 f1 = fma(float4(c1), c.d_sc_hi, c.neg_d_mn_hi);
+      out[0] = f0.x;
+      out[1] = f0.y;
+      out[2] = f0.z;
+      out[3] = f0.w;
+      out[4] = f1.x;
+      out[5] = f1.y;
+      out[6] = f1.z;
+      out[7] = f1.w;
     }
   }
 
@@ -1628,6 +1600,130 @@ static void gguf_gemm_mma64_body(device const uchar *w, device const float *x, d
   }
 }
 
+// Wide-MN hardware simdgroup_float8x8 quantized dense GEMM for prefill (m >= 48).
+// Tile: BM = 64 tokens x BN = 64 rows x BK = 32 cols, 256 threads/TG (8 SGs in 2x4 grid).
+// Each SG computes a 32x16 output sub-tile (4x2 = 8 simdgroup_float8x8 accumulators): keeps full
+// 8 SGs/core residency in 18 KiB TG memory while halving activation loads/TG writes per row and
+// keeping dequant work at 8 weights/thread, with full FP32 accuracy.
+template <typename Dot>
+static void gguf_gemm_mma64x64_body(device const uchar *w, device const float *x, device float *y,
+                                    device atomic_uint *nonfinite, constant GgufDenseParams &p,
+                                    threadgroup float *smem, threadgroup uint *sg_bad, uint tid,
+                                    uint sg, uint2 gid) {
+  const uint r_base = gid.x * 64u;
+  const uint t_base = gid.y * 64u;
+  if (r_base >= p.rows || t_base >= p.m) return;
+
+  threadgroup float *x_tile = smem;              // 64 * 36 = 2304 floats
+  threadgroup float *w_tile = smem + 64u * 36u;  // 64 * 36 = 2304 floats
+
+  const uint sg_m = sg & 1u;   // 0..1 -> 32 tokens
+  const uint sg_n = sg >> 1u;  // 0..3 -> 16 rows
+  const uint m0 = sg_m * 32u;
+  const uint n0 = sg_n * 16u;
+
+  simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C20 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C21 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C30 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 C31 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  const uint row_local = tid >> 2u;  // 0..63
+  const uint sub = tid & 3u;         // 0..3 -> 8 cols
+  const uint t_idx = t_base + row_local;
+  const uint r_idx = r_base + row_local;
+  const bool t_valid = (t_idx < p.m);
+  const bool r_valid = (r_idx < p.rows);
+  device const float *x_row = t_valid ? (x + size_t(t_idx) * size_t(p.ld_x)) : x;
+  device const uchar *w_row = r_valid ? (w + size_t(r_idx) * size_t(p.row_bytes)) : w;
+  bool bad = false;
+  typename Dot::MmaCache mma_cache;
+
+  for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
+    const uint k_off = k_base + sub * 8u;
+    threadgroup float *xdst = x_tile + row_local * 36u + sub * 8u;
+    if (t_valid) {
+      *(threadgroup float4 *)(xdst + 0u) = float4(*(device const packed_float4 *)(x_row + k_off));
+      *(threadgroup float4 *)(xdst + 4u) =
+          float4(*(device const packed_float4 *)(x_row + k_off + 4u));
+    } else {
+      *(threadgroup float4 *)(xdst + 0u) = float4(0.0f);
+      *(threadgroup float4 *)(xdst + 4u) = float4(0.0f);
+    }
+
+    threadgroup float *wdst = w_tile + row_local * 36u + sub * 8u;
+    if (r_valid) {
+      float wv[8];
+      Dot::dequant8_cached(w_row, k_base, p.cols, sub, mma_cache, wv, bad);
+      *(threadgroup float4 *)(wdst + 0u) = float4(wv[0], wv[1], wv[2], wv[3]);
+      *(threadgroup float4 *)(wdst + 4u) = float4(wv[4], wv[5], wv[6], wv[7]);
+    } else {
+      *(threadgroup float4 *)(wdst + 0u) = float4(0.0f);
+      *(threadgroup float4 *)(wdst + 4u) = float4(0.0f);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kk = 0u; kk < 32u; kk += 8u) {
+      simdgroup_float8x8 A0, A1, A2, A3, B0, B1;
+      simdgroup_load(A0, x_tile + (m0 + 0u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A1, x_tile + (m0 + 8u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A2, x_tile + (m0 + 16u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(A3, x_tile + (m0 + 24u) * 36u + kk, 36u, ulong2(0, 0), false);
+      simdgroup_load(B0, w_tile + (n0 + 0u) * 36u + kk, 36u, ulong2(0, 0), true);
+      simdgroup_load(B1, w_tile + (n0 + 8u) * 36u + kk, 36u, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(C00, A0, B0, C00);
+      simdgroup_multiply_accumulate(C01, A0, B1, C01);
+      simdgroup_multiply_accumulate(C10, A1, B0, C10);
+      simdgroup_multiply_accumulate(C11, A1, B1, C11);
+      simdgroup_multiply_accumulate(C20, A2, B0, C20);
+      simdgroup_multiply_accumulate(C21, A2, B1, C21);
+      simdgroup_multiply_accumulate(C30, A3, B0, C30);
+      simdgroup_multiply_accumulate(C31, A3, B1, C31);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const bool sbad = simd_any(bad);
+  if ((tid & 31u) == 0u) {
+    sg_bad[sg] = sbad ? 1u : 0u;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if ((sg_bad[0] | sg_bad[1] | sg_bad[2] | sg_bad[3] | sg_bad[4] | sg_bad[5] | sg_bad[6] |
+       sg_bad[7]) != 0u) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
+    }
+    return;
+  }
+
+  // All 64x64 = 4096 outputs fit inside `smem` (4608 floats) in a single store pass.
+  simdgroup_store(C00, smem + (m0 + 0u) * 64u + (n0 + 0u), 64u);
+  simdgroup_store(C01, smem + (m0 + 0u) * 64u + (n0 + 8u), 64u);
+  simdgroup_store(C10, smem + (m0 + 8u) * 64u + (n0 + 0u), 64u);
+  simdgroup_store(C11, smem + (m0 + 8u) * 64u + (n0 + 8u), 64u);
+  simdgroup_store(C20, smem + (m0 + 16u) * 64u + (n0 + 0u), 64u);
+  simdgroup_store(C21, smem + (m0 + 16u) * 64u + (n0 + 8u), 64u);
+  simdgroup_store(C30, smem + (m0 + 24u) * 64u + (n0 + 0u), 64u);
+  simdgroup_store(C31, smem + (m0 + 24u) * 64u + (n0 + 8u), 64u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (t_valid) {
+    const uint rn0 = sub * 16u;
+    device float *y_row = y + size_t(t_idx) * size_t(p.ld_y) + size_t(r_base + rn0);
+    threadgroup const float *src = smem + row_local * 64u + rn0;
+    for (uint i = 0u; i < 16u; ++i) {
+      if (r_base + rn0 + i < p.rows) {
+        y_row[i] = src[i];
+      }
+    }
+  }
+}
+
 template <typename Dot>
 static void gguf_expert_body(device const uchar *w_stack, device const int *ids,
                              device const float *x, device float *y, device atomic_uint *nonfinite,
@@ -2425,6 +2521,15 @@ static void gguf_expert_grouped_mma_body(device const uchar *w_stack,
     threadgroup float smem[(64u + 32u) * 36u];                                                     \
     threadgroup uint sg_bad[4];                                                                    \
     gguf_gemm_mma64_body<DOT>(w, x, y, nonfinite, p, smem, sg_bad, tid, sg, gid);                  \
+  }                                                                                                \
+  kernel void gguf_gemm_mma64x64_##NAME(                                                           \
+      device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],                    \
+      device float *y [[buffer(2)]], device atomic_uint *nonfinite [[buffer(3)]],                  \
+      constant GgufDenseParams &p [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],         \
+      uint sg [[simdgroup_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) {    \
+    threadgroup float smem[(64u + 64u) * 36u];                                                     \
+    threadgroup uint sg_bad[8];                                                                    \
+    gguf_gemm_mma64x64_body<DOT>(w, x, y, nonfinite, p, smem, sg_bad, tid, sg, gid);               \
   }                                                                                                \
   kernel void gguf_matvec_expert_##NAME(                                                           \
       device const uchar *w_stack [[buffer(0)]], device const int *ids [[buffer(1)]],              \
