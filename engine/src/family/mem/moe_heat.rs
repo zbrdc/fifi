@@ -195,6 +195,10 @@ impl MoeHeatConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MoeHeatGeometry {
     pub(crate) layers: usize,
+    /// Number of routed visits per token across `layers` physical layers (equals `layers` for
+    /// standard architectures, and exceeds `layers` for looped architectures like Inkling2 where
+    /// core layers are visited multiple times per token).
+    pub(crate) routed_visits_per_token: usize,
     pub(crate) experts_per_layer: usize,
     pub(crate) top_k: usize,
     pub(crate) expert_bytes: u64,
@@ -208,6 +212,12 @@ impl MoeHeatGeometry {
             return Err(bad_request(
                 "layers, experts_per_layer, and top_k must all be nonzero",
             ));
+        }
+        if self.routed_visits_per_token < self.layers {
+            return Err(bad_request(format!(
+                "routed_visits_per_token ({}) must be >= layers ({})",
+                self.routed_visits_per_token, self.layers
+            )));
         }
         if self.top_k > self.experts_per_layer {
             return Err(bad_request(format!(
@@ -232,11 +242,28 @@ impl MoeHeatGeometry {
     ) -> Self {
         Self {
             layers,
+            routed_visits_per_token: layers,
             experts_per_layer,
             top_k,
             expert_bytes,
             kv_bytes_per_cell,
             cell_granule: CELL_GRANULE as u64,
+        }
+    }
+
+    pub(crate) fn with_routed_visits_per_token(mut self, routed_visits_per_token: usize) -> Self {
+        self.routed_visits_per_token = routed_visits_per_token;
+        self
+    }
+
+    fn normalized_tokens(&self, lookups: u64, layer_tokens: &[u64]) -> u64 {
+        if self.routed_visits_per_token > self.layers {
+            let denom = (self.routed_visits_per_token as u64)
+                .saturating_mul(self.top_k as u64)
+                .max(1);
+            lookups / denom
+        } else {
+            layer_tokens.iter().copied().max().unwrap_or(0)
         }
     }
 
@@ -592,8 +619,12 @@ impl MoeHeatEpochTracker {
 
     pub(crate) fn report(&self, gpu_stats: Option<MoeHeatGpuStats>) -> MoeHeatReport {
         let total = self.geom.layers * self.geom.experts_per_layer;
-        let decode_tokens = self.layer_decode_tokens.iter().copied().max().unwrap_or(0);
-        let prefill_tokens = self.layer_prefill_tokens.iter().copied().max().unwrap_or(0);
+        let decode_tokens = self
+            .geom
+            .normalized_tokens(self.decode_lookups, &self.layer_decode_tokens);
+        let prefill_tokens = self
+            .geom
+            .normalized_tokens(self.prefill_lookups, &self.layer_prefill_tokens);
         let (unique_decode_experts_bps, unique_prefill_experts_bps, unique_total_experts_bps) =
             compute_unique_bps(&self.decode_counts, &self.prefill_counts, total);
         let fractions = std::array::from_fn(|i| {
@@ -963,8 +994,12 @@ impl MoeHeatTracker {
         let layers = self.geom.layers;
         let experts = self.geom.experts_per_layer;
         let total = layers * experts;
-        let decode_tokens = self.layer_decode_tokens.iter().copied().max().unwrap_or(0);
-        let prefill_tokens = self.layer_prefill_tokens.iter().copied().max().unwrap_or(0);
+        let decode_tokens = self
+            .geom
+            .normalized_tokens(self.decode_lookups, &self.layer_decode_tokens);
+        let prefill_tokens = self
+            .geom
+            .normalized_tokens(self.prefill_lookups, &self.layer_prefill_tokens);
         let (unique_decode_experts_bps, unique_prefill_experts_bps, unique_total_experts_bps) =
             compute_unique_bps(&self.decode_counts, &self.prefill_counts, total);
         let pcie_bytes_per_us = self.cfg.pcie_gb_s * 1_000.0;
@@ -1145,6 +1180,7 @@ mod tests {
         // 2 layers, 20 experts/layer -> 20% = 4 cold experts per layer (initial tail 16..20).
         let geom = MoeHeatGeometry {
             layers: 2,
+            routed_visits_per_token: 2,
             experts_per_layer: 20,
             top_k: 2,
             expert_bytes: 1_000_000,
@@ -1290,5 +1326,53 @@ mod tests {
             t20.extra_decode_pcie_bytes,
             (t20.epoch_decode_misses as i64 - rep.fractions[3].decode_misses as i64) * 1_000_000
         );
+    }
+
+    #[test]
+    fn looped_routed_visits_normalize_tokens_without_underreporting_reload_cost() {
+        // 4 physical layers: layers 0 and 3 visited 1x/token, core layers 1 and 2 visited 3x/token
+        // -> 8 routed visits per token (mirrors Inkling2's looped core structure).
+        let geom = MoeHeatGeometry::with_default_granule(4, 20, 2, 1_000_000, 10_000)
+            .with_routed_visits_per_token(8);
+        let cfg = MoeHeatConfig {
+            mode: MoeHeatMode::Exact,
+            staging_reserve_bytes: 0,
+            pcie_gb_s: 20.0,
+            ..MoeHeatConfig::default()
+        };
+        let mut tracker = MoeHeatTracker::new(geom, cfg).expect("tracker");
+        let mut epoch = MoeHeatEpochTracker::new(geom, cfg).expect("epoch");
+
+        let mut decode_deltas = vec![0u32; 4 * 20];
+        let mut prefill_deltas = vec![0u32; 4 * 20];
+        // 10 decode tokens across all 8 visits/token.
+        for _ in 0..10 {
+            for &phys in &[0usize, 1, 2, 1, 2, 1, 2, 3] {
+                tracker.observe_layer(phys, false, 1, &[0, 1]);
+                decode_deltas[phys * 20] += 1;
+                decode_deltas[phys * 20 + 1] += 1;
+            }
+            tracker.on_step_end(false);
+        }
+        // 1 prefill chunk of 4 tokens across all 8 visits/token.
+        for &phys in &[0usize, 1, 2, 1, 2, 1, 2, 3] {
+            tracker.observe_layer(phys, true, 4, &[2, 3, 2, 3, 2, 3, 2, 3]);
+            prefill_deltas[phys * 20 + 2] += 4;
+            prefill_deltas[phys * 20 + 3] += 4;
+        }
+        tracker.on_step_end(true);
+        epoch.ingest_epoch_deltas(&decode_deltas, &prefill_deltas);
+
+        let exact_rep = tracker.report();
+        let epoch_rep = epoch.report(None);
+        // True token count is 10 decode / 4 prefill, NOT 30 decode / 12 prefill from core layers.
+        assert_eq!(exact_rep.decode_tokens, 10);
+        assert_eq!(exact_rep.prefill_tokens, 4);
+        assert_eq!(exact_rep.decode_lookups, 10 * 8 * 2);
+        assert_eq!(exact_rep.prefill_lookups, 4 * 8 * 2);
+        assert_eq!(epoch_rep.decode_tokens, 10);
+        assert_eq!(epoch_rep.prefill_tokens, 4);
+        assert_eq!(epoch_rep.decode_lookups, 10 * 8 * 2);
+        assert_eq!(epoch_rep.prefill_lookups, 4 * 8 * 2);
     }
 }

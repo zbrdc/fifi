@@ -12,7 +12,11 @@ use crate::family::inkling2::cpu_weights::Projection;
 use crate::{
     EngError,
     expert_tier::{ExpertId, ExpertPayloadSource, Placement, VRAM_HEADROOM_BYTES},
-    family::mapped_file::MappedFile,
+    family::{
+        mapped_file::MappedFile,
+        mem::moe_heat::{MoeHeatGeometry, MoeHeatReport},
+        step::moe_heat_gpu::StepMoeHeat,
+    },
     kernels::cuda::{
         CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream,
         plan::{Demand, admit},
@@ -79,6 +83,7 @@ pub(in crate::family::inkling2) struct GgufCuda {
     resident: ResidentExperts,
     cache: RefCell<BTreeMap<u32, cache::LayerCache>>,
     prefill_report: Option<RefCell<PrefillBankReport>>,
+    moe_heat: Option<StepMoeHeat>,
     stream_banks: Option<RefCell<crate::expert_tier::CudaStreamBanks>>,
     expert_codes: DeviceBuffer,
     expert_scales: DeviceBuffer,
@@ -730,6 +735,47 @@ impl GgufCuda {
         &self.context
     }
 
+    pub(in crate::family::inkling2) fn moe_heat_disables_graph(&self) -> bool {
+        self.moe_heat
+            .as_ref()
+            .is_some_and(StepMoeHeat::disables_graph)
+    }
+
+    pub(in crate::family::inkling2) fn record_moe_heat_graph_step(
+        &self,
+        captured: bool,
+        replayed: bool,
+    ) {
+        if let Some(heat) = self.moe_heat.as_ref() {
+            heat.record_graph_step(captured, replayed);
+        }
+    }
+
+    pub(in crate::family::inkling2) fn on_moe_heat_step_end(
+        &self,
+        stream: &DeviceStream,
+        is_prefill: bool,
+    ) -> Result<(), EngError> {
+        if let Some(heat) = self.moe_heat.as_ref() {
+            heat.on_step_end(&self.context, stream, is_prefill)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::family::inkling2) fn fence_moe_heat_stream(
+        &self,
+        stream: &DeviceStream,
+    ) -> Result<(), EngError> {
+        if let Some(heat) = self.moe_heat.as_ref() {
+            heat.fence_stream(stream)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::family::inkling2) fn moe_heat_report(&self) -> Option<MoeHeatReport> {
+        self.moe_heat.as_ref().map(StepMoeHeat::report)
+    }
+
     pub(in crate::family::inkling2) fn resident_attention(
         &self,
     ) -> Option<(&CudaContext, &attention::ResidentAttention)> {
@@ -891,6 +937,11 @@ impl GgufCuda {
         if !full_expert_fit {
             upload_optional_projections(&context, &optional, &mut dense, VRAM_HEADROOM_BYTES)?;
         }
+        let total_file_expert_bytes: u64 = layers
+            .iter()
+            .flat_map(|layer| layer.parts.iter())
+            .map(|part| part.bytes.len() as u64)
+            .sum();
         let resident = if packed {
             ResidentExperts::load_packed(
                 &context,
@@ -1032,6 +1083,49 @@ impl GgufCuda {
         } else {
             Projections::new()
         };
+        let moe_heat = {
+            let routed_layers = spec.stored_layers();
+            let routed_visits = spec.visits().len();
+            let experts_per_layer = spec.n_routed_experts as usize;
+            let top_k = spec.num_experts_per_tok as usize;
+            let total_experts = (routed_layers as u64)
+                .saturating_mul(experts_per_layer as u64)
+                .max(1);
+            let resident_experts = resident.placement().resident_experts() as u64;
+            let mean_expert_bytes = if resident_experts > 0 && resident.bytes() > 0 {
+                (resident.bytes() / resident_experts).max(1)
+            } else {
+                (total_file_expert_bytes / total_experts).max(1)
+            };
+            let fallback_kv_bytes = {
+                let global_visits = spec
+                    .visits()
+                    .iter()
+                    .filter(|v| v.attention == super::super::Attention::Global)
+                    .count()
+                    .max(1) as u64;
+                global_visits
+                    .saturating_mul(spec.num_key_value_heads)
+                    .saturating_mul(spec.head_dim)
+                    .saturating_mul(2 * size_of::<f32>() as u64)
+                    .max(1)
+            };
+            let kv_bytes_per_cell = resident_attention
+                .as_ref()
+                .map_or(fallback_kv_bytes, |attn| {
+                    attn.kv_bytes_per_global_position(spec)
+                })
+                .max(1);
+            let geom = MoeHeatGeometry::with_default_granule(
+                routed_layers,
+                experts_per_layer,
+                top_k,
+                mean_expert_bytes,
+                kv_bytes_per_cell,
+            )
+            .with_routed_visits_per_token(routed_visits);
+            StepMoeHeat::from_env(&context, "inkling2", geom)?
+        };
         Ok(Self {
             step,
             token_controllers,
@@ -1074,6 +1168,7 @@ impl GgufCuda {
             resident,
             cache: RefCell::default(),
             prefill_report: profile.then(RefCell::default),
+            moe_heat,
             stream_banks: stream_banks.map(RefCell::new),
             expert_codes,
             expert_scales,

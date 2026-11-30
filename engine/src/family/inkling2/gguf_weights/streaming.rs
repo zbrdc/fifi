@@ -266,6 +266,33 @@ impl GgufTextWeights {
         self.cuda.as_ref()?.prefill_bank_report()
     }
 
+    pub(in crate::family::inkling2) fn on_moe_heat_step_end(
+        &self,
+        stream: &crate::kernels::cuda::DeviceStream,
+        is_prefill: bool,
+    ) -> Result<(), EngError> {
+        if let Some(cuda) = self.cuda.as_ref() {
+            cuda.on_moe_heat_step_end(stream, is_prefill)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::family::inkling2) fn fence_moe_heat_stream(
+        &self,
+        stream: &crate::kernels::cuda::DeviceStream,
+    ) -> Result<(), EngError> {
+        if let Some(cuda) = self.cuda.as_ref() {
+            cuda.fence_moe_heat_stream(stream)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::family::inkling2) fn moe_heat_report(
+        &self,
+    ) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        self.cuda.as_ref()?.moe_heat_report()
+    }
+
     pub(in crate::family::inkling2) fn batched_experts(
         &self,
         names: [&str; 2],

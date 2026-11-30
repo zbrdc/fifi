@@ -12,7 +12,7 @@ use super::{
 use crate::{
     EngError,
     expert_tier::{ExpertId, ExpertPayloadSource},
-    family::inkling2::cpu_forward::ROUTE_NORMALIZATION_FLOOR,
+    family::{inkling2::cpu_forward::ROUTE_NORMALIZATION_FLOOR, step::moe_heat_gpu::StepMoeHeat},
     kernels::cuda::{
         CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
         prefill::{
@@ -804,25 +804,48 @@ impl GgufCuda {
                     cuda,
                     d.stream,
                     &projections,
+                    layer,
                     &router,
                     (input, target),
                     d.bias_scales,
                     d.status,
+                    self.moe_heat.as_ref(),
                 )?;
                 continue;
             }
             if device_only {
+                if let Some(heat) = self.moe_heat.as_ref() {
+                    heat.fence_stream(&scratch.stream)?;
+                }
                 let rows = scratch.route_and_execute_device_only(
                     cuda,
                     &projections,
                     layer,
                     &router,
                     (input, target),
+                    self.moe_heat.as_ref(),
                 )?;
                 routed.outputs.extend(rows);
                 continue;
             }
-            let (plan, picks) = scratch.route(cuda, &projections, layer, &router, input)?;
+            if let Some(heat) = self.moe_heat.as_ref() {
+                heat.fence_stream(&scratch.stream)?;
+            }
+            let (plan, picks) = scratch.route(
+                cuda,
+                &projections,
+                layer,
+                &router,
+                input,
+                self.moe_heat.as_ref(),
+            )?;
+            if let Some(heat) = self.moe_heat.as_ref() {
+                let ids: Vec<i32> = picks
+                    .iter()
+                    .map(|&e| i32::try_from(e).unwrap_or(-1))
+                    .collect();
+                heat.observe_host_ids(layer as usize, true, count, &ids);
+            }
             let (rows, launches) =
                 scratch.execute(cuda, &projections, &plan, (Some(input), target))?;
             routed.outputs.extend(rows);
@@ -1292,6 +1315,7 @@ impl Scratch {
         layer: u32,
         router: &Router<'_>,
         input: DeviceRange<'_>,
+        moe_heat: Option<&StepMoeHeat>,
     ) -> Result<(RoutedWindow, Vec<usize>), EngError> {
         let shape = projections.geometry;
         let rows = input.bytes() / (shape.hidden * size_of::<f32>());
@@ -1310,9 +1334,11 @@ impl Scratch {
         let queued = self.enqueue_route(
             cuda,
             (&layout, spans),
+            layer,
             router,
             input,
             [rows, shape.hidden, rank],
+            moe_heat,
         );
         // A launch can be refused after the bias upload has been queued.
         self.host.synchronize_after_enqueue(&self.stream, queued)?;
@@ -1368,13 +1394,16 @@ impl Scratch {
 
     /// Queues the bias upload, the router logits and selection, the grouped ids and the
     /// readback of the status, bounds and compact slot map.
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_route(
         &mut self,
         cuda: &CudaContext,
         (layout, spans): (&Layout, &RouteSpans),
+        layer: u32,
         router: &Router<'_>,
         x: DeviceRange<'_>,
         [rows, hidden, rank]: [usize; 3],
+        moe_heat: Option<&StepMoeHeat>,
     ) -> Result<(), EngError> {
         let experts = router.bias.len();
         let sent = self
@@ -1399,6 +1428,7 @@ impl Scratch {
                 logits,
             },
         )?;
+        let picks = range(&spans.picks)?;
         cuda.router_sigmoid_select_rows(
             &self.stream,
             RouterSigmoidCall {
@@ -1409,11 +1439,14 @@ impl Scratch {
                     scale: router.scale,
                 }),
                 logits,
-                ids: range(&spans.picks)?,
+                ids: picks,
                 weights: range(&layout.weights)?,
                 status,
             },
         )?;
+        if let Some(heat) = moe_heat {
+            heat.observe_range_gpu_only(cuda, &self.stream, layer as usize, true, rows, rank, picks)?;
+        }
         cuda.gemm_q_build_ids(
             &self.stream,
             GemmQBuildIdsCall {
@@ -1422,7 +1455,7 @@ impl Scratch {
                     m: rows,
                     top_k: rank,
                 },
-                ids: range(&spans.picks)?,
+                ids: picks,
                 ids_g: range(&spans.guarded)?,
                 ids_src1: range(&layout.inverse_ids)?,
                 ids_dst: range(&spans.ids_dst)?,
@@ -1512,6 +1545,7 @@ impl Scratch {
         cuda: &CudaContext,
         stream: &DeviceStream,
         projections: &Projections<'_>,
+        layer: u32,
         layout: &Layout,
         spans: &RouteSpans,
         rows: usize,
@@ -1523,6 +1557,7 @@ impl Scratch {
             DeviceRange<'_>,
         ),
         (input, out): (DeviceRange<'_>, DeviceRange<'_>),
+        moe_heat: Option<&StepMoeHeat>,
     ) -> Result<(), EngError> {
         let shape = projections.geometry;
         let (experts, rank) = (shape.routed_experts, shape.rank);
@@ -1544,6 +1579,7 @@ impl Scratch {
                 logits,
             },
         )?;
+        let picks = range(&spans.picks)?;
         cuda.router_sigmoid_select_rows(
             stream,
             RouterSigmoidCall {
@@ -1554,11 +1590,14 @@ impl Scratch {
                     scale: router.scale,
                 }),
                 logits,
-                ids: range(&spans.picks)?,
+                ids: picks,
                 weights: range(&layout.weights)?,
                 status,
             },
         )?;
+        if let Some(heat) = moe_heat {
+            heat.observe_range(cuda, stream, layer as usize, true, rows, rank, picks)?;
+        }
         let guarded = range(&spans.guarded)?;
         let ids = cuda.gemm_q_build_ids(
             stream,
@@ -1568,7 +1607,7 @@ impl Scratch {
                     m: rows,
                     top_k: rank,
                 },
-                ids: range(&spans.picks)?,
+                ids: picks,
                 ids_g: guarded,
                 ids_src1: range(&layout.inverse_ids)?,
                 ids_dst: range(&spans.ids_dst)?,
@@ -1624,10 +1663,12 @@ impl Scratch {
         cuda: &CudaContext,
         stream: &DeviceStream,
         projections: &Projections<'_>,
+        layer: u32,
         router: &Router<'_>,
         (input, destination): (DeviceRange<'_>, DeviceRange<'_>),
         bias_scales: DeviceRange<'_>,
         status: DeviceRange<'_>,
+        moe_heat: Option<&StepMoeHeat>,
     ) -> Result<(), EngError> {
         let shape = projections.geometry;
         let rows = input.bytes() / (shape.hidden * size_of::<f32>());
@@ -1645,12 +1686,14 @@ impl Scratch {
             cuda,
             stream,
             projections,
+            layer,
             &layout,
             spans,
             rows,
             router,
             (bias, gate_scales, down_scales, status),
             (input, destination),
+            moe_heat,
         )
     }
 
@@ -1663,6 +1706,7 @@ impl Scratch {
         layer: u32,
         router: &Router<'_>,
         (input, destination): (DeviceRange<'_>, Option<DeviceRange<'_>>),
+        moe_heat: Option<&StepMoeHeat>,
     ) -> Result<Vec<Vec<f32>>, EngError> {
         let shape = projections.geometry;
         let rows = input.bytes() / (shape.hidden * size_of::<f32>());
@@ -1706,6 +1750,7 @@ impl Scratch {
                 cuda,
                 &self.stream,
                 projections,
+                layer,
                 &layout,
                 spans,
                 rows,
@@ -1717,6 +1762,7 @@ impl Scratch {
                     status,
                 ),
                 (input, out),
+                moe_heat,
             )?;
             cuda.copy_to_pinned(&self.stream, status, &mut self.host, spans.status.start)?;
             if destination.is_none() {

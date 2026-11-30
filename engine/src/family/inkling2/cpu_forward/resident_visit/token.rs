@@ -673,7 +673,9 @@ impl TokenWorkspace {
                 }
                 Ok(())
             };
-            if Switch::ResidentTokenGraph.on() {
+            cuda.fence_moe_heat_stream(stream)?;
+            if Switch::ResidentTokenGraph.on() && !cuda.moe_heat_disables_graph() {
+                let was_recorded = replay.recorded();
                 let mut calls = 0usize;
                 replay.run(ctx, stream, || {
                     if calls > 0 {
@@ -689,6 +691,11 @@ impl TokenWorkspace {
                         cuda.set_resident_cursor(s.w.plan.visit, None);
                     }
                 }
+                let now_recorded = replay.recorded();
+                cuda.record_moe_heat_graph_step(
+                    !was_recorded && now_recorded,
+                    was_recorded && calls == 0,
+                );
             } else {
                 enqueue_body()?;
             }
@@ -724,6 +731,7 @@ impl TokenWorkspace {
                 bytes: s.status_bytes,
             })?;
         }
+        cuda.on_moe_heat_step_end(stream, false)?;
         if greedy.is_some() {
             let mut pair = [0u8; RESULT_PAIR_BYTES];
             self.pinned.read(self.pick.start, &mut pair)?;

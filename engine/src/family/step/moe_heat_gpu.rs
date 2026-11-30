@@ -35,6 +35,8 @@ struct EpochSlot {
     event: DeviceEvent,
     /// Monotonic submission sequence (`Some(seq)` while DMA is in flight, `None` when idle).
     in_flight_seq: Option<u64>,
+    /// CUDA stream ID that recorded `event` for the in-flight snapshot.
+    stream_id: u64,
 }
 
 /// Model-agnostic CUDA routed-MoE counter observer owned by a resident step (`LoopStep`).
@@ -88,11 +90,13 @@ impl GpuMoeHeatObserver {
             pinned: ctx.pinned_buf(total_bytes)?,
             event: ctx.event()?,
             in_flight_seq: None,
+            stream_id: 0,
         };
         let slot1 = EpochSlot {
             pinned: ctx.pinned_buf(total_bytes)?,
             event: ctx.event()?,
             in_flight_seq: None,
+            stream_id: 0,
         };
         Ok(Self {
             geom,
@@ -211,6 +215,20 @@ impl GpuMoeHeatObserver {
         Ok(harvested)
     }
 
+    /// Inserts a zero-host-sync GPU event wait on `stream` for any in-flight snapshot submitted on
+    /// a different CUDA stream, preventing cross-stream races on `dev_counters` and preserving
+    /// strict monotonic snapshot ordering across multi-stream families (e.g. Inkling2 prefill vs.
+    /// decode streams). Must be called outside CUDA Graph capture.
+    pub(crate) fn wait_other_streams(&self, stream: &DeviceStream) -> Result<(), EngError> {
+        let cur = stream.id();
+        for slot in &self.slots {
+            if slot.in_flight_seq.is_some() && slot.stream_id != cur {
+                stream.wait(&slot.event)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Called after each decode step or prefill call (outside CUDA Graph capture).
     /// Polls any ready pinned snapshot non-blockingly and enqueues a new stream-ordered snapshot
     /// when an epoch boundary is reached.
@@ -235,10 +253,12 @@ impl GpuMoeHeatObserver {
             self.epochs_skipped_busy += 1;
             return Ok(());
         }
+        self.wait_other_streams(stream)?;
         let src = self.dev_counters.range(0, self.total_bytes)?;
         ctx.copy_to_pinned(stream, src, &mut self.slots[idx].pinned, 0)?;
         stream.record(&self.slots[idx].event)?;
         self.slots[idx].in_flight_seq = Some(self.next_seq);
+        self.slots[idx].stream_id = stream.id();
         self.next_seq = self.next_seq.saturating_add(1);
         self.next_slot ^= 1;
         self.epochs_enqueued += 1;
@@ -321,10 +341,15 @@ pub(crate) fn routed_visit_map_and_expert_bytes(
     Ok((visit_to_routed, routed_count, mean_expert_bytes))
 }
 
+pub(crate) struct HostStepMoeHeat {
+    tracker: MoeHeatTracker,
+    pinned: Option<PinnedBuf>,
+}
+
 /// Shared CUDA step-level MoE heat observer unifying `exact`, `gpu`, and `compare` modes across
 /// every routed-MoE family running on `family::step::recipe::Walk`.
 pub(crate) enum StepMoeHeat {
-    Host(Box<RefCell<MoeHeatTracker>>),
+    Host(Box<RefCell<HostStepMoeHeat>>),
     Gpu(Box<RefCell<GpuMoeHeatObserver>>),
 }
 
@@ -339,9 +364,10 @@ impl StepMoeHeat {
             return Ok(None);
         };
         eprintln!(
-            "{family} cuda: moe heat telemetry ON (mode={:?}, layers={}, experts={}, top_k={}, mean_expert_bytes={}, kv_bytes_per_cell={}, staging_reserve={} B, pcie={:.1} GB/s, epoch_steps={})",
+            "{family} cuda: moe heat telemetry ON (mode={:?}, layers={}, visits={}, experts={}, top_k={}, mean_expert_bytes={}, kv_bytes_per_cell={}, staging_reserve={} B, pcie={:.1} GB/s, epoch_steps={})",
             cfg.mode,
             geom.layers,
+            geom.routed_visits_per_token,
             geom.experts_per_layer,
             geom.top_k,
             geom.expert_bytes,
@@ -354,9 +380,12 @@ impl StepMoeHeat {
             MoeHeatMode::Gpu => {
                 Self::Gpu(Box::new(RefCell::new(GpuMoeHeatObserver::new(ctx, geom, cfg)?)))
             }
-            MoeHeatMode::Exact | MoeHeatMode::Compare => {
-                Self::Host(Box::new(RefCell::new(MoeHeatTracker::new(geom, cfg)?)))
-            }
+            MoeHeatMode::Exact | MoeHeatMode::Compare => Self::Host(Box::new(RefCell::new(
+                HostStepMoeHeat {
+                    tracker: MoeHeatTracker::new(geom, cfg)?,
+                    pinned: None,
+                },
+            ))),
         };
         Ok(Some(observer))
     }
@@ -378,37 +407,135 @@ impl StepMoeHeat {
         top_k: usize,
         ids_buf: &DeviceBuffer,
     ) -> Result<(), EngError> {
-        let Some(count) = n_tokens.checked_mul(top_k) else {
+        let Some(byte_len) = n_tokens
+            .checked_mul(top_k)
+            .and_then(|count| count.checked_mul(size_of::<i32>()))
+        else {
             return Ok(());
         };
-        let byte_len = count.saturating_mul(size_of::<i32>());
         if byte_len == 0 || byte_len > ids_buf.bytes() {
             return Ok(());
         }
+        self.observe_range(
+            ctx,
+            stream,
+            routed_idx,
+            is_prefill,
+            n_tokens,
+            top_k,
+            ids_buf.range(0, byte_len)?,
+        )
+    }
+
+    /// Inserts a zero-host-sync GPU event wait on `stream` before launching tally kernels if an
+    /// epoch D2H snapshot is currently in flight on another CUDA stream. Call outside CUDA Graph
+    /// capture when a family switches between streams (e.g. prefill stream vs. decode stream).
+    pub(crate) fn fence_stream(&self, stream: &DeviceStream) -> Result<(), EngError> {
+        if let Self::Gpu(obs) = self {
+            obs.borrow().wait_other_streams(stream)?;
+        }
+        Ok(())
+    }
+
+    /// Records one routed layer pass from a sub-allocated device range (`i32[n_tokens * top_k]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_range(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        routed_idx: usize,
+        is_prefill: bool,
+        n_tokens: usize,
+        top_k: usize,
+        ids: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let Some(count) = n_tokens.checked_mul(top_k) else {
+            return Ok(());
+        };
+        let Some(byte_len) = count.checked_mul(size_of::<i32>()) else {
+            return Ok(());
+        };
+        if byte_len == 0 || byte_len > ids.bytes() {
+            return Ok(());
+        }
+        let ids = ids.slice(0, byte_len)?;
         match self {
-            Self::Gpu(obs) => obs.borrow().tally_layer(
-                ctx,
-                stream,
-                routed_idx,
-                is_prefill,
-                ids_buf.range(0, byte_len)?,
-                count,
-            ),
-            Self::Host(tracker) => {
+            Self::Gpu(obs) => {
+                obs.borrow()
+                    .tally_layer(ctx, stream, routed_idx, is_prefill, ids, count)
+            }
+            Self::Host(host_cell) => {
+                let mut host = host_cell.borrow_mut();
+                if host.pinned.as_ref().is_none_or(|buf| buf.len() < byte_len) {
+                    host.pinned = Some(ctx.pinned_buf(byte_len.max(4096))?);
+                }
+                let pinned = host.pinned.as_mut().expect("pinned buffer allocated");
+                let queued = ctx.copy_to_pinned(stream, ids, pinned, 0);
+                pinned.synchronize_after_enqueue(stream, queued)?;
                 let mut raw = vec![0u8; byte_len];
-                stream.synchronize()?;
-                ctx.download(ids_buf, &mut raw)?;
-                let ids: Vec<i32> = raw
+                pinned.read(0, &mut raw)?;
+                let host_ids: Vec<i32> = raw
                     .as_chunks::<4>()
                     .0
                     .iter()
                     .map(|c| i32::from_le_bytes(*c))
                     .collect();
-                tracker
-                    .borrow_mut()
-                    .observe_layer(routed_idx, is_prefill, n_tokens, &ids);
+                host.tracker
+                    .observe_layer(routed_idx, is_prefill, n_tokens, &host_ids);
                 Ok(())
             }
+        }
+    }
+
+    /// Enqueues the GPU counter tally for a sub-allocated device range in `Gpu` mode only (no-op in
+    /// `Host` mode where the caller already downloads route IDs and feeds [`Self::observe_host_ids`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_range_gpu_only(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        routed_idx: usize,
+        is_prefill: bool,
+        n_tokens: usize,
+        top_k: usize,
+        ids: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let Self::Gpu(obs) = self else {
+            return Ok(());
+        };
+        let Some(count) = n_tokens.checked_mul(top_k) else {
+            return Ok(());
+        };
+        let Some(byte_len) = count.checked_mul(size_of::<i32>()) else {
+            return Ok(());
+        };
+        if byte_len == 0 || byte_len > ids.bytes() {
+            return Ok(());
+        }
+        obs.borrow().tally_layer(
+            ctx,
+            stream,
+            routed_idx,
+            is_prefill,
+            ids.slice(0, byte_len)?,
+            count,
+        )
+    }
+
+    /// Records one routed layer pass from host expert IDs (`i32[n_tokens * top_k]`) on fallback
+    /// paths where routing already completed on the host.
+    pub(crate) fn observe_host_ids(
+        &self,
+        routed_idx: usize,
+        is_prefill: bool,
+        n_tokens: usize,
+        ids: &[i32],
+    ) {
+        if let Self::Host(host_cell) = self {
+            host_cell
+                .borrow_mut()
+                .tracker
+                .observe_layer(routed_idx, is_prefill, n_tokens, ids);
         }
     }
 
@@ -426,8 +553,8 @@ impl StepMoeHeat {
     ) -> Result<(), EngError> {
         match self {
             Self::Gpu(obs) => obs.borrow_mut().on_step_end(ctx, stream, is_prefill),
-            Self::Host(tracker) => {
-                tracker.borrow_mut().on_step_end(is_prefill);
+            Self::Host(host_cell) => {
+                host_cell.borrow_mut().tracker.on_step_end(is_prefill);
                 Ok(())
             }
         }
@@ -435,7 +562,7 @@ impl StepMoeHeat {
 
     pub(crate) fn report(&self) -> MoeHeatReport {
         match self {
-            Self::Host(tracker) => tracker.borrow().report(),
+            Self::Host(host_cell) => host_cell.borrow().tracker.report(),
             Self::Gpu(obs) => obs.borrow_mut().report(),
         }
     }

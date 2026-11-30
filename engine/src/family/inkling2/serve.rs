@@ -577,6 +577,14 @@ impl ExecutorOps for TextExecutor {
         }
     }
 
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        match &self.forward.weights {
+            super::cpu_weights::Weights::Gguf(weights) => weights.moe_heat_report(),
+            _ => None,
+        }
+    }
+
     fn prefix_limits(&self) -> StoreLimits {
         self.prefix.limits()
     }

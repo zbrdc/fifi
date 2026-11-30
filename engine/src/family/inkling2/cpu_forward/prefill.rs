@@ -645,6 +645,9 @@ impl CpuForward {
                 verify || !self.taps.is_empty(),
                 retain_ok,
             )?;
+            if let Some((_, attn)) = weights.resident_attention() {
+                weights.on_moe_heat_step_end(attn.stream(), true)?;
+            }
             if retain_ok {
                 let mut pool = self.prefill_pool.borrow_mut();
                 pool.prompt = prompt;

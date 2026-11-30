@@ -50,6 +50,7 @@ pub(in crate::family::inkling2) struct ResidentMlpRequest<'a> {
 
 /// What `routed_expert_group` resolves for the router and the experts of one layer.
 struct Routed<'a> {
+    layer: u32,
     shape: RouterShape,
     w: DeviceRange<'a>,
     stacks: [DeviceRange<'a>; 2],
@@ -85,6 +86,7 @@ impl GgufCuda {
             return Err(bad("CUDA GGUF routing shape differs"));
         }
         Ok(Routed {
+            layer,
             shape,
             w: router.codes.range(0, router.codes.bytes())?,
             stacks: self.resident.original_layer(layer)?,
@@ -234,6 +236,7 @@ impl GgufCuda {
             status,
             scale,
         })?;
+        let route_ids = route.ids;
         let schedule = step_moe::stacked_row(
             &self.context,
             stream,
@@ -253,6 +256,17 @@ impl GgufCuda {
                 },
             },
         )?;
+        if let Some(heat) = self.moe_heat.as_ref() {
+            heat.observe_range(
+                &self.context,
+                stream,
+                routed.layer as usize,
+                false,
+                1,
+                routed.shape.top_k,
+                route_ids,
+            )?;
+        }
         static USED: Once = Once::new();
         USED.call_once(|| {
             eprintln!(

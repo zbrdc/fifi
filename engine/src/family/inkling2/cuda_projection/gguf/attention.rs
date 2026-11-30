@@ -438,6 +438,25 @@ impl ResidentAttention {
         self.reserve_credit
     }
 
+    /// Resident KV bytes per global context position across all global visits, derived directly
+    /// from the active [`RelativeKvFormat`] allocations.
+    pub(super) fn kv_bytes_per_global_position(&self, spec: &TextSpec) -> u64 {
+        let visit_spec = spec.visits();
+        let sum = |global_only: bool| -> u64 {
+            self.visits
+                .iter()
+                .zip(visit_spec.iter())
+                .filter(|(_, meta)| !global_only || meta.attention == Attention::Global)
+                .map(|(v, _)| {
+                    let cap = (v.shape.capacity as u64).max(1);
+                    (v.cache_bytes as u64).saturating_mul(2) / cap
+                })
+                .sum()
+        };
+        let global = sum(true);
+        if global > 0 { global } else { sum(false) }
+    }
+
     /// The geometry of a visit slot; `None` for an unknown slot.
     pub(super) fn local_shape(&self, slot: usize) -> Option<LocalShape> {
         let visit = self.visits.get(slot)?;

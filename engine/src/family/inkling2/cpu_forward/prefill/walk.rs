@@ -1846,7 +1846,9 @@ fn run_unified_chunk_inner(
             #[cfg(test)]
             observer: observer.map(RefCell::new),
         };
-        let ran = walk::visits(&mut Walk(&step), rows, forward.position, |_, _| Ok(()))
+        let ran = weights
+            .fence_moe_heat_stream(attention.stream())
+            .and_then(|()| walk::visits(&mut Walk(&step), rows, forward.position, |_, _| Ok(())))
             .and_then(|()| step.finish_and_commit_chunk(rows));
         if ran.is_err() {
             step.drain_on_error();
@@ -1873,6 +1875,7 @@ fn run_unified_chunk_inner(
         ran
     };
     result?;
+    weights.on_moe_heat_step_end(attention.stream(), true)?;
     *pooled = Some(ws);
     static USED: std::sync::Once = std::sync::Once::new();
     USED.call_once(|| eprintln!("Inkling CUDA ran grouped prefill on the unified Walk"));
