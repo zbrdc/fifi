@@ -40,7 +40,23 @@ __device__ __forceinline__ int swiz_word_idx(int row, int widx) {
 
 /* ============================================================================
  * 16-byte L1-bypass cp.async.cg loaders for Q8_0 (272B) and Q5_0 (176B)
+ *
+ * SMEM row strides are padded to 304 B (Q8_0: 76 words, 76 mod 32 = 12) and
+ * 208 B (Q5_0: 52 words, 52 mod 32 = 20) so:
+ *   1. Both remain 16-byte aligned and preserve zero-conflict SMEM bank strides
+ *      across the 8 warp rows.
+ *   2. Non-256-aligned K multiples of 64 (68 B/44 B per K=64 -> 4-byte aligned)
+ *      can align down to 16 bytes (offset in {0,4,8,12}) and stream 18 or 12
+ *      16-byte cp.async.cg chunks per row instead of 68/44 4-byte copies.
  * ============================================================================ */
+
+constexpr int kQ8SmemRowStride = 304;
+constexpr int kQ5SmemRowStride = 208;
+
+template <WeightType WTYPE>
+__host__ __device__ constexpr bool typed_supports_sub256_k() {
+    return WTYPE == WeightType::Q8_0 || WTYPE == WeightType::Q5_0;
+}
 
 template <int BM, bool W_EVICT_FIRST = false>
 __device__ __forceinline__ void issue_w_q8_0_k256(
@@ -77,34 +93,57 @@ __device__ __forceinline__ void issue_w_q8_0_k256(
     }
 }
 
-template <int BM>
+template <int BM, bool W_EVICT_FIRST = false>
 __device__ __forceinline__ void issue_w_q8_0_k256_k64(
         uint8_t *dst_w, const uint8_t * __restrict__ w,
         int kb, int tile_m, int rows, int n_k64_total, int tx) {
-    constexpr int ROW_WORDS = 68;  /* 272 B / 4 B */
-    constexpr int K64_WORDS = 17;  /*  68 B / 4 B */
-    constexpr int TOTAL_W   = BM * ROW_WORDS;
-    constexpr int STEPS     = (TOTAL_W + 255) / 256;
-    const uint32_t w_row_bytes = static_cast<uint32_t>(n_k64_total) * 68u;
-    const uint32_t k_off       = static_cast<uint32_t>(kb) * 272u;
-    const int rem_k64          = n_k64_total - kb * 4;
-    const int valid_words      = (rem_k64 < 4) ? (rem_k64 * K64_WORDS) : ROW_WORDS;
+    constexpr int CHUNKS  = 18;  /* 18 * 16 = 288 B >= 272 + 12 */
+    constexpr int TOTAL_Q = BM * CHUNKS;
+    constexpr int STEPS   = (TOTAL_Q + 255) / 256;
+    const size_t w_row_bytes        = static_cast<size_t>(n_k64_total) * 68u;
+    const size_t total_tensor_bytes = static_cast<size_t>(rows) * w_row_bytes;
+    const size_t k_off              = static_cast<size_t>(kb) * 272u;
+    const int rem_k64               = n_k64_total - kb * 4;
+    const bool full_kb              = (rem_k64 >= 4);
+    const size_t valid_bytes        = full_kb ? 272u : static_cast<size_t>(rem_k64) * 68u;
 
-    int r = tx / ROW_WORDS;
-    int q = tx - r * ROW_WORDS;
+    int r = tx / CHUNKS;
+    int c = tx - r * CHUNKS;
     #pragma unroll
     for (int s = 0; s < STEPS; ++s) {
         const int idx = s * 256 + tx;
-        if (TOTAL_W % 256 == 0 || idx < TOTAL_W) {
+        if (TOTAL_Q % 256 == 0 || idx < TOTAL_Q) {
+            uint8_t *dst = dst_w + r * kQ8SmemRowStride + c * 16;
             const int grow = tile_m + r;
-            const bool valid = (grow < rows) && (q < valid_words);
-            const uint8_t *src = valid
-                ? (w + static_cast<size_t>(grow) * w_row_bytes + k_off + q * 4)
-                : w;
-            cp_async_ca_4(dst_w + r * 272 + q * 4, src, valid);
-            r += 3;
-            q += 52;
-            if (q >= ROW_WORDS) { q -= ROW_WORDS; r += 1; }
+            if (grow >= rows) {
+                cp_async_cg_16(dst, w, false);
+            } else {
+                const size_t row_off     = static_cast<size_t>(grow) * w_row_bytes + k_off;
+                const size_t aligned_off = row_off & ~static_cast<size_t>(15u);
+                const size_t valid_end   = row_off + valid_bytes;
+                const size_t src_off     = aligned_off + static_cast<size_t>(c) * 16u;
+                if (src_off + 16u <= valid_end ||
+                    (full_kb && src_off < valid_end && src_off + 16u <= total_tensor_bytes)) {
+                    if constexpr (W_EVICT_FIRST) {
+                        cp_async_cg_16_evict_first(dst, w + src_off, true,
+                                                   l2_policy_evict_first());
+                    } else {
+                        cp_async_cg_16(dst, w + src_off, true);
+                    }
+                } else if (src_off < valid_end) {
+                    const size_t rem_words = (valid_end - src_off) >> 2;
+                    #pragma unroll
+                    for (int w4 = 0; w4 < 4; ++w4) {
+                        const bool v = static_cast<size_t>(w4) < rem_words;
+                        cp_async_ca_4(dst + w4 * 4, v ? (w + src_off + w4 * 4) : w, v);
+                    }
+                } else {
+                    cp_async_cg_16(dst, w, false);
+                }
+            }
+            r += 14;
+            c += 4;
+            if (c >= CHUNKS) { c -= CHUNKS; r += 1; }
         }
     }
 }
@@ -144,34 +183,57 @@ __device__ __forceinline__ void issue_w_q5_0_k256(
     }
 }
 
-template <int BM>
+template <int BM, bool W_EVICT_FIRST = false>
 __device__ __forceinline__ void issue_w_q5_0_k256_k64(
         uint8_t *dst_w, const uint8_t * __restrict__ w,
         int kb, int tile_m, int rows, int n_k64_total, int tx) {
-    constexpr int ROW_WORDS = 44;  /* 176 B / 4 B */
-    constexpr int K64_WORDS = 11;  /*  44 B / 4 B */
-    constexpr int TOTAL_W   = BM * ROW_WORDS;
-    constexpr int STEPS     = (TOTAL_W + 255) / 256;
-    const uint32_t w_row_bytes = static_cast<uint32_t>(n_k64_total) * 44u;
-    const uint32_t k_off       = static_cast<uint32_t>(kb) * 176u;
-    const int rem_k64          = n_k64_total - kb * 4;
-    const int valid_words      = (rem_k64 < 4) ? (rem_k64 * K64_WORDS) : ROW_WORDS;
+    constexpr int CHUNKS  = 12;  /* 12 * 16 = 192 B >= 176 + 12 */
+    constexpr int TOTAL_Q = BM * CHUNKS;
+    constexpr int STEPS   = (TOTAL_Q + 255) / 256;
+    const size_t w_row_bytes        = static_cast<size_t>(n_k64_total) * 44u;
+    const size_t total_tensor_bytes = static_cast<size_t>(rows) * w_row_bytes;
+    const size_t k_off              = static_cast<size_t>(kb) * 176u;
+    const int rem_k64               = n_k64_total - kb * 4;
+    const bool full_kb              = (rem_k64 >= 4);
+    const size_t valid_bytes        = full_kb ? 176u : static_cast<size_t>(rem_k64) * 44u;
 
-    int r = tx / ROW_WORDS;
-    int q = tx - r * ROW_WORDS;
+    int r = tx / CHUNKS;
+    int c = tx - r * CHUNKS;
     #pragma unroll
     for (int s = 0; s < STEPS; ++s) {
         const int idx = s * 256 + tx;
-        if (TOTAL_W % 256 == 0 || idx < TOTAL_W) {
+        if (TOTAL_Q % 256 == 0 || idx < TOTAL_Q) {
+            uint8_t *dst = dst_w + r * kQ5SmemRowStride + c * 16;
             const int grow = tile_m + r;
-            const bool valid = (grow < rows) && (q < valid_words);
-            const uint8_t *src = valid
-                ? (w + static_cast<size_t>(grow) * w_row_bytes + k_off + q * 4)
-                : w;
-            cp_async_ca_4(dst_w + r * 176 + q * 4, src, valid);
-            r += 5;
-            q += 36;
-            if (q >= ROW_WORDS) { q -= ROW_WORDS; r += 1; }
+            if (grow >= rows) {
+                cp_async_cg_16(dst, w, false);
+            } else {
+                const size_t row_off     = static_cast<size_t>(grow) * w_row_bytes + k_off;
+                const size_t aligned_off = row_off & ~static_cast<size_t>(15u);
+                const size_t valid_end   = row_off + valid_bytes;
+                const size_t src_off     = aligned_off + static_cast<size_t>(c) * 16u;
+                if (src_off + 16u <= valid_end ||
+                    (full_kb && src_off < valid_end && src_off + 16u <= total_tensor_bytes)) {
+                    if constexpr (W_EVICT_FIRST) {
+                        cp_async_cg_16_evict_first(dst, w + src_off, true,
+                                                   l2_policy_evict_first());
+                    } else {
+                        cp_async_cg_16(dst, w + src_off, true);
+                    }
+                } else if (src_off < valid_end) {
+                    const size_t rem_words = (valid_end - src_off) >> 2;
+                    #pragma unroll
+                    for (int w4 = 0; w4 < 4; ++w4) {
+                        const bool v = static_cast<size_t>(w4) < rem_words;
+                        cp_async_ca_4(dst + w4 * 4, v ? (w + src_off + w4 * 4) : w, v);
+                    }
+                } else {
+                    cp_async_cg_16(dst, w, false);
+                }
+            }
+            r += 21;
+            c += 4;
+            if (c >= CHUNKS) { c -= CHUNKS; r += 1; }
         }
     }
 }
@@ -473,24 +535,24 @@ __device__ __forceinline__ void unpack_w_q6_k_half(
  * Shared-memory sizing
  * ============================================================================ */
 
-template <WeightType WTYPE>
+template <WeightType WTYPE, bool SUB256_K = false>
 __host__ __device__ constexpr int w_stage_bytes(int BM) {
     if constexpr (WTYPE == WeightType::Q8_0) {
-        return BM * 272;
+        return SUB256_K ? (BM * kQ8SmemRowStride) : (BM * 272);
     } else if constexpr (WTYPE == WeightType::Q5_0) {
-        return BM * 176;
+        return SUB256_K ? (BM * kQ5SmemRowStride) : (BM * 176);
     } else {
         return BM * 128 + BM * 32;
     }
 }
 
-template <WeightType WTYPE>
+template <WeightType WTYPE, bool SUB256_K = false>
 __host__ __device__ constexpr int w_total_bytes(int BM, int BN) {
     if constexpr (WTYPE == WeightType::Q6_K) {
         const int raw_bufs = (BN <= 32) ? 2 : 1;
         return raw_bufs * (BM * 224) + BM * 160;
     } else {
-        return 2 * w_stage_bytes<WTYPE>(BM);
+        return 2 * w_stage_bytes<WTYPE, SUB256_K>(BM);
     }
 }
 
@@ -512,10 +574,10 @@ __host__ __device__ constexpr int xd_stage_bytes(int BN) {
     }
 }
 
-template <WeightType WTYPE, int BM, int BN>
+template <WeightType WTYPE, int BM, int BN, bool SUB256_K = false>
 __host__ __device__ constexpr size_t type_smem_bytes() {
     constexpr size_t smem_main =
-        static_cast<size_t>(w_total_bytes<WTYPE>(BM, BN)) +
+        static_cast<size_t>(w_total_bytes<WTYPE, SUB256_K>(BM, BN)) +
         2u * static_cast<size_t>(xq_stage_bytes<WTYPE>(BN)) +
         2u * static_cast<size_t>(xd_stage_bytes<WTYPE>(BN));
     constexpr size_t smem_epi = static_cast<size_t>(BM) * static_cast<size_t>(BN) * sizeof(float);
@@ -527,7 +589,7 @@ __host__ __device__ constexpr size_t type_smem_bytes() {
  * ============================================================================ */
 
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, bool TRAILING_SYNC,
-          bool GROUPED = false, bool W_EVICT_FIRST = false>
+          bool GROUPED = false, bool W_EVICT_FIRST = false, bool SUB256_K = false>
 __device__ __forceinline__ void process_typed_tile(
         uint8_t *smem,
         const uint8_t * __restrict__ w,
@@ -551,8 +613,8 @@ __device__ __forceinline__ void process_typed_tile(
     constexpr int N_TILES = WN / 8;
     constexpr int N_GRP   = (N_TILES >= 8) ? 4 : N_TILES;
 
-    constexpr int W_STAGE_BYTES  = w_stage_bytes<WTYPE>(BM);
-    constexpr int W_TOTAL_BYTES  = w_total_bytes<WTYPE>(BM, BN);
+    constexpr int W_STAGE_BYTES  = w_stage_bytes<WTYPE, SUB256_K>(BM);
+    constexpr int W_TOTAL_BYTES  = w_total_bytes<WTYPE, SUB256_K>(BM, BN);
     constexpr int XQ_STAGE_BYTES = xq_stage_bytes<WTYPE>(BN);
     constexpr int XD_STAGE_BYTES = xd_stage_bytes<WTYPE>(BN);
 
@@ -587,12 +649,24 @@ __device__ __forceinline__ void process_typed_tile(
     if constexpr (WTYPE == WeightType::Q8_0) {
         const int n_k256_total = k_total >> 8;
         const int n_k64_total  = k_total >> 6;
-        const bool k_aligned256 = (n_k64_total & 3) == 0;
+        int q8_row_off0[M_TILES], q8_row_off1[M_TILES];
+        if constexpr (SUB256_K) {
+            #pragma unroll
+            for (int mi = 0; mi < M_TILES; ++mi) {
+                const int r0 = warp_m + mi * 16 + group_id;
+                const int g0 = min(tile_m + r0, rows - 1);
+                const int g1 = min(tile_m + r0 + 8, rows - 1);
+                const uint32_t a0 = (static_cast<uint32_t>(g0) * static_cast<uint32_t>(n_k64_total) * 4u) & 15u;
+                const uint32_t a1 = (static_cast<uint32_t>(g1) * static_cast<uint32_t>(n_k64_total) * 4u) & 15u;
+                q8_row_off0[mi] = r0 * kQ8SmemRowStride + static_cast<int>(a0);
+                q8_row_off1[mi] = (r0 + 8) * kQ8SmemRowStride + static_cast<int>(a1);
+            }
+        }
         auto issue_w_q8 = [&](uint8_t *dst_w, int kb) {
-            if (k_aligned256) {
-                issue_w_q8_0_k256<BM, W_EVICT_FIRST>(dst_w, w, kb, tile_m, rows, n_k256_total, tx);
+            if constexpr (SUB256_K) {
+                issue_w_q8_0_k256_k64<BM, W_EVICT_FIRST>(dst_w, w, kb, tile_m, rows, n_k64_total, tx);
             } else {
-                issue_w_q8_0_k256_k64<BM>(dst_w, w, kb, tile_m, rows, n_k64_total, tx);
+                issue_w_q8_0_k256<BM, W_EVICT_FIRST>(dst_w, w, kb, tile_m, rows, n_k256_total, tx);
             }
         };
         if constexpr (BN <= 32) {
@@ -609,11 +683,18 @@ __device__ __forceinline__ void process_typed_tile(
                 float dA0[M_TILES], dA1[M_TILES];
                 #pragma unroll
                 for (int mi = 0; mi < M_TILES; ++mi) {
-                    const int r0 = warp_m + mi * 16 + group_id;
-                    load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
-                                          sw + r0 * 272 + g256 * 34, tid);
-                    load_q8_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
-                                          sw + (r0 + 8) * 272 + g256 * 34, tid);
+                    if constexpr (SUB256_K) {
+                        load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
+                                              sw + q8_row_off0[mi] + g256 * 34, tid);
+                        load_q8_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
+                                              sw + q8_row_off1[mi] + g256 * 34, tid);
+                    } else {
+                        const int r0 = warp_m + mi * 16 + group_id;
+                        load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
+                                              sw + r0 * 272 + g256 * 34, tid);
+                        load_q8_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
+                                              sw + (r0 + 8) * 272 + g256 * 34, tid);
+                    }
                 }
 
                 const int b_ch = g128 * 2 + ((lane >> 3) & 1);
@@ -716,11 +797,18 @@ __device__ __forceinline__ void process_typed_tile(
                 float dA0[M_TILES], dA1[M_TILES];
                 #pragma unroll
                 for (int mi = 0; mi < M_TILES; ++mi) {
-                    const int r0 = warp_m + mi * 16 + group_id;
-                    load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
-                                          sw + r0 * 272 + g256 * 34, tid);
-                    load_q8_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
-                                          sw + (r0 + 8) * 272 + g256 * 34, tid);
+                    if constexpr (SUB256_K) {
+                        load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
+                                              sw + q8_row_off0[mi] + g256 * 34, tid);
+                        load_q8_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
+                                              sw + q8_row_off1[mi] + g256 * 34, tid);
+                    } else {
+                        const int r0 = warp_m + mi * 16 + group_id;
+                        load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
+                                              sw + r0 * 272 + g256 * 34, tid);
+                        load_q8_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
+                                              sw + (r0 + 8) * 272 + g256 * 34, tid);
+                    }
                 }
 
                 const int b_ch = g64 * 2 + ((lane >> 3) & 1);
@@ -832,12 +920,24 @@ __device__ __forceinline__ void process_typed_tile(
     } else if constexpr (WTYPE == WeightType::Q5_0) {
         const int n_k256_total = k_total >> 8;
         const int n_k64_total  = k_total >> 6;
-        const bool k_aligned256 = (n_k64_total & 3) == 0;
+        int q5_row_off0[M_TILES], q5_row_off1[M_TILES];
+        if constexpr (SUB256_K) {
+            #pragma unroll
+            for (int mi = 0; mi < M_TILES; ++mi) {
+                const int r0 = warp_m + mi * 16 + group_id;
+                const int g0 = min(tile_m + r0, rows - 1);
+                const int g1 = min(tile_m + r0 + 8, rows - 1);
+                const uint32_t a0 = (static_cast<uint32_t>(g0) * static_cast<uint32_t>(n_k64_total) * 12u) & 15u;
+                const uint32_t a1 = (static_cast<uint32_t>(g1) * static_cast<uint32_t>(n_k64_total) * 12u) & 15u;
+                q5_row_off0[mi] = r0 * kQ5SmemRowStride + static_cast<int>(a0);
+                q5_row_off1[mi] = (r0 + 8) * kQ5SmemRowStride + static_cast<int>(a1);
+            }
+        }
         auto issue_w_q5 = [&](uint8_t *dst_w, int kb) {
-            if (k_aligned256) {
-                issue_w_q5_0_k256<BM, W_EVICT_FIRST>(dst_w, w, kb, tile_m, rows, n_k256_total, tx);
+            if constexpr (SUB256_K) {
+                issue_w_q5_0_k256_k64<BM, W_EVICT_FIRST>(dst_w, w, kb, tile_m, rows, n_k64_total, tx);
             } else {
-                issue_w_q5_0_k256_k64<BM>(dst_w, w, kb, tile_m, rows, n_k64_total, tx);
+                issue_w_q5_0_k256<BM, W_EVICT_FIRST>(dst_w, w, kb, tile_m, rows, n_k256_total, tx);
             }
         };
         issue_w_q5(sw_ptr(0), kb_start);
@@ -853,11 +953,18 @@ __device__ __forceinline__ void process_typed_tile(
             float dA0[M_TILES], dA1[M_TILES];
             #pragma unroll
             for (int mi = 0; mi < M_TILES; ++mi) {
-                const int r0 = warp_m + mi * 16 + group_id;
-                load_q5_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
-                                      sw + r0 * 176 + g256 * 22, tid);
-                load_q5_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
-                                      sw + (r0 + 8) * 176 + g256 * 22, tid);
+                if constexpr (SUB256_K) {
+                    load_q5_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
+                                          sw + q5_row_off0[mi] + g256 * 22, tid);
+                    load_q5_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
+                                          sw + q5_row_off1[mi] + g256 * 22, tid);
+                } else {
+                    const int r0 = warp_m + mi * 16 + group_id;
+                    load_q5_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
+                                          sw + r0 * 176 + g256 * 22, tid);
+                    load_q5_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
+                                          sw + (r0 + 8) * 176 + g256 * 22, tid);
+                }
             }
 
             const int b_ch = g128 * 2 + ((lane >> 3) & 1);
@@ -1150,7 +1257,7 @@ __device__ __forceinline__ void process_typed_tile(
 
 #ifdef GEMM_Q_DEFINE_DENSE_HELPERS
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
-          bool W_EVICT_FIRST = false>
+          bool W_EVICT_FIRST = false, bool SUB256_K = false>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 gemm_q_type_dp_kernel(
         const uint8_t * __restrict__ w,
@@ -1179,7 +1286,7 @@ gemm_q_type_dp_kernel(
     swizzle_tile_2d<4>(
         static_cast<int>(blockIdx.x) + static_cast<int>(blockIdx.y) * tiles_m,
         tiles_m, tiles_n, tm, tn);
-    process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, false, false, W_EVICT_FIRST>(
+    process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, false, false, W_EVICT_FIRST, SUB256_K>(
         smem, w, x_qs, x_ds, out_base, nullptr, nullptr, 0u, nullptr, ys, nullptr, nullptr,
         rows, m, m, m_pad, out_ld, k,
         tm * BM, tn * BN,
@@ -1191,7 +1298,7 @@ gemm_q_type_dp_kernel(
 }
 
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
-          bool W_EVICT_FIRST = false>
+          bool W_EVICT_FIRST = false, bool SUB256_K = false>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 gemm_q_type_streamk_kernel(
         const uint8_t * __restrict__ w,
@@ -1295,7 +1402,7 @@ gemm_q_type_streamk_kernel(
         const uint32_t packed_tile = sk_st[8];
         const int tm = static_cast<int>(packed_tile & 0x7FFFFFu);
         const int tn = static_cast<int>(packed_tile >> 23);
-        process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, true, false, W_EVICT_FIRST>(
+        process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, true, false, W_EVICT_FIRST, SUB256_K>(
             smem, w, x_qs, x_ds, dst, fixup_buf, sk_flags, sk_epoch, sk_st, y_scale, nullptr, nullptr,
             rows, m, m, m_pad, ld, k,
             tm * BM, tn * BN,
@@ -1309,11 +1416,11 @@ gemm_q_type_streamk_kernel(
 }
 
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
-          bool W_EVICT_FIRST = false>
-inline cudaError_t launch_typed_dp(const uint8_t *w, const int8_t *x_qs, const float *x_ds,
-                                   float *dst, void *scratch, size_t scratch_bytes,
-                                   const float *y_scale, int rows, int k, int m, int ld,
-                                   int split_k, int device, cudaStream_t stream) {
+          bool W_EVICT_FIRST = false, bool SUB256_K = false>
+inline cudaError_t launch_typed_dp_impl(const uint8_t *w, const int8_t *x_qs, const float *x_ds,
+                                        float *dst, void *scratch, size_t scratch_bytes,
+                                        const float *y_scale, int rows, int k, int m, int ld,
+                                        int split_k, int device, cudaStream_t stream) {
     if (split_k > 1) {
         const size_t need = static_cast<size_t>(split_k) * static_cast<size_t>(m) *
                             static_cast<size_t>(rows) * sizeof(float);
@@ -1321,10 +1428,10 @@ inline cudaError_t launch_typed_dp(const uint8_t *w, const int8_t *x_qs, const f
             return cudaErrorInvalidValue;
         }
     }
-    constexpr size_t smem = type_smem_bytes<WTYPE, BM, BN>();
+    constexpr size_t smem = type_smem_bytes<WTYPE, BM, BN, SUB256_K>();
     static std::atomic<uint64_t> done_mask{0ULL};
     cudaError_t err = ensure_kernel_attrs(
-        gemm_q_type_dp_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>,
+        gemm_q_type_dp_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, SUB256_K>,
         smem, device, done_mask);
     if (err != cudaSuccess) {
         return err;
@@ -1334,7 +1441,7 @@ inline cudaError_t launch_typed_dp(const uint8_t *w, const int8_t *x_qs, const f
                     static_cast<unsigned>(ceil_div_i64(m, BN)),
                     static_cast<unsigned>(split_k));
     float *target = (split_k == 1) ? dst : reinterpret_cast<float *>(scratch);
-    gemm_q_type_dp_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>
+    gemm_q_type_dp_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, SUB256_K>
         <<<grid, 256u, smem, stream>>>(w, x_qs, x_ds, target, y_scale, rows, k, m, m_pad, ld, split_k);
     err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -1350,13 +1457,29 @@ inline cudaError_t launch_typed_dp(const uint8_t *w, const int8_t *x_qs, const f
 
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
           bool W_EVICT_FIRST = false>
-inline cudaError_t typed_streamk_slots(int nsm, int device, int *out_slots) {
-    constexpr size_t smem = type_smem_bytes<WTYPE, BM, BN>();
+inline cudaError_t launch_typed_dp(const uint8_t *w, const int8_t *x_qs, const float *x_ds,
+                                   float *dst, void *scratch, size_t scratch_bytes,
+                                   const float *y_scale, int rows, int k, int m, int ld,
+                                   int split_k, int device, cudaStream_t stream) {
+    if constexpr (typed_supports_sub256_k<WTYPE>()) {
+        if ((k & 255) != 0) {
+            return launch_typed_dp_impl<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, true>(
+                w, x_qs, x_ds, dst, scratch, scratch_bytes, y_scale, rows, k, m, ld, split_k, device, stream);
+        }
+    }
+    return launch_typed_dp_impl<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, false>(
+        w, x_qs, x_ds, dst, scratch, scratch_bytes, y_scale, rows, k, m, ld, split_k, device, stream);
+}
+
+template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
+          bool W_EVICT_FIRST = false, bool SUB256_K = false>
+inline cudaError_t typed_streamk_slots_impl(int nsm, int device, int *out_slots) {
+    constexpr size_t smem = type_smem_bytes<WTYPE, BM, BN, SUB256_K>();
     static std::atomic<uint64_t> done_mask{0ULL};
     static std::atomic<int> active_cache[64];
     int max_active = 0;
     cudaError_t err = streamk_active_ctas_per_sm(
-        gemm_q_type_streamk_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>,
+        gemm_q_type_streamk_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, SUB256_K>,
         smem, device, done_mask, active_cache, &max_active);
     if (err != cudaSuccess) {
         return err;
@@ -1368,10 +1491,23 @@ inline cudaError_t typed_streamk_slots(int nsm, int device, int *out_slots) {
 
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
           bool W_EVICT_FIRST = false>
-inline cudaError_t launch_typed_streamk(const uint8_t *w, const int8_t *x_qs, const float *x_ds,
-                                        float *dst, void *fixup, size_t fixup_bytes,
-                                        const float *y_scale, int rows, int k, int m, int ld,
-                                        int n_blocks, int device, cudaStream_t stream) {
+inline cudaError_t typed_streamk_slots(int k, int nsm, int device, int *out_slots) {
+    if constexpr (typed_supports_sub256_k<WTYPE>()) {
+        if ((k & 255) != 0) {
+            return typed_streamk_slots_impl<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, true>(
+                nsm, device, out_slots);
+        }
+    }
+    return typed_streamk_slots_impl<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, false>(
+        nsm, device, out_slots);
+}
+
+template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
+          bool W_EVICT_FIRST = false, bool SUB256_K = false>
+inline cudaError_t launch_typed_streamk_impl(const uint8_t *w, const int8_t *x_qs, const float *x_ds,
+                                             float *dst, void *fixup, size_t fixup_bytes,
+                                             const float *y_scale, int rows, int k, int m, int ld,
+                                             int n_blocks, int device, cudaStream_t stream) {
     const size_t flags_raw = static_cast<size_t>(n_blocks) * sizeof(uint32_t);
     const size_t flags_bytes = align256(flags_raw);
     const size_t partials_bytes =
@@ -1379,10 +1515,10 @@ inline cudaError_t launch_typed_streamk(const uint8_t *w, const int8_t *x_qs, co
     if (fixup == nullptr || fixup_bytes < flags_bytes + partials_bytes) {
         return cudaErrorInvalidValue;
     }
-    constexpr size_t smem = type_smem_bytes<WTYPE, BM, BN>();
+    constexpr size_t smem = type_smem_bytes<WTYPE, BM, BN, SUB256_K>();
     static std::atomic<uint64_t> done_mask{0ULL};
     cudaError_t err = ensure_kernel_attrs(
-        gemm_q_type_streamk_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>,
+        gemm_q_type_streamk_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, SUB256_K>,
         smem, device, done_mask);
     if (err != cudaSuccess) {
         return err;
@@ -1401,11 +1537,27 @@ inline cudaError_t launch_typed_streamk(const uint8_t *w, const int8_t *x_qs, co
                                  static_cast<uint32_t>(typed_k_iters<WTYPE>(k));
     const uint32_t sk_q = total_iters / static_cast<uint32_t>(n_blocks);
     const uint32_t sk_r = total_iters % static_cast<uint32_t>(n_blocks);
-    gemm_q_type_streamk_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>
+    gemm_q_type_streamk_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, SUB256_K>
         <<<static_cast<unsigned>(n_blocks), 256u, smem, stream>>>(
             w, x_qs, x_ds, dst, fixup_partials, sk_flags, 1u, y_scale,
             rows, k, m, m_pad, ld, tiles_m, sk_q, sk_r);
     return cudaGetLastError();
+}
+
+template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
+          bool W_EVICT_FIRST = false>
+inline cudaError_t launch_typed_streamk(const uint8_t *w, const int8_t *x_qs, const float *x_ds,
+                                        float *dst, void *fixup, size_t fixup_bytes,
+                                        const float *y_scale, int rows, int k, int m, int ld,
+                                        int n_blocks, int device, cudaStream_t stream) {
+    if constexpr (typed_supports_sub256_k<WTYPE>()) {
+        if ((k & 255) != 0) {
+            return launch_typed_streamk_impl<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, true>(
+                w, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, n_blocks, device, stream);
+        }
+    }
+    return launch_typed_streamk_impl<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, false>(
+        w, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, n_blocks, device, stream);
 }
 
 template <WeightType WTYPE>
@@ -1414,15 +1566,15 @@ constexpr bool typed_supports_weight_evict_first() {
 }
 
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
-inline cudaError_t typed_single_tile_streamk_slots(int nsm, int device, int *out_slots) {
+inline cudaError_t typed_single_tile_streamk_slots(int k, int nsm, int device, int *out_slots) {
     if constexpr (typed_supports_weight_evict_first<WTYPE>()) {
         if (gemm_q_weight_evict_first_enabled()) {
             return typed_streamk_slots<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, true>(
-                nsm, device, out_slots);
+                k, nsm, device, out_slots);
         }
     }
     return typed_streamk_slots<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, false>(
-        nsm, device, out_slots);
+        k, nsm, device, out_slots);
 }
 
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
@@ -1470,7 +1622,7 @@ inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, i
     if (m <= 16) {
         const int64_t ntiles = ceil_div_i64(rows, 64) * ceil_div_i64(m, 16);
         int slots = 0;
-        cudaError_t err = typed_single_tile_streamk_slots<WTYPE, 64, 16, 4, 2, 2>(nsm, device, &slots);
+        cudaError_t err = typed_single_tile_streamk_slots<WTYPE, 64, 16, 4, 2, 2>(k, nsm, device, &slots);
         if (err != cudaSuccess) return err;
         const int64_t slots64 = static_cast<int64_t>(slots);
         const int64_t waves = ceil_div_i64(ntiles, slots64);
@@ -1494,7 +1646,7 @@ inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, i
     } else if (m <= 64) {
         const int64_t ntiles = ceil_div_i64(rows, 64) * ceil_div_i64(m, 64);
         int slots = 0;
-        cudaError_t err = typed_single_tile_streamk_slots<WTYPE, 64, 64, 4, 2, 2>(nsm, device, &slots);
+        cudaError_t err = typed_single_tile_streamk_slots<WTYPE, 64, 64, 4, 2, 2>(k, nsm, device, &slots);
         if (err != cudaSuccess) return err;
         const int64_t slots64 = static_cast<int64_t>(slots);
         const int64_t waves = ceil_div_i64(ntiles, slots64);
@@ -1516,7 +1668,7 @@ inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, i
         if (total_iters < 10LL * nsm64) {
             const int64_t ntiles64 = ceil_div_i64(rows, 64) * ceil_div_i64(m, 64);
             int slots = 0;
-            cudaError_t err = typed_streamk_slots<WTYPE, 64, 64, 4, 2, 2>(nsm, device, &slots);
+            cudaError_t err = typed_streamk_slots<WTYPE, 64, 64, 4, 2, 2>(k, nsm, device, &slots);
             if (err != cudaSuccess) return err;
             const int64_t slots64 = static_cast<int64_t>(slots);
             const int64_t waves = ceil_div_i64(ntiles64, slots64);
@@ -1539,8 +1691,8 @@ inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, i
         }
         int slots = 0;
         cudaError_t err = (tiles_n == 1)
-            ? typed_single_tile_streamk_slots<WTYPE, 128, 128, 4, 2, 1>(nsm, device, &slots)
-            : typed_streamk_slots<WTYPE, 128, 128, 4, 2, 1>(nsm, device, &slots);
+            ? typed_single_tile_streamk_slots<WTYPE, 128, 128, 4, 2, 1>(k, nsm, device, &slots)
+            : typed_streamk_slots<WTYPE, 128, 128, 4, 2, 1>(k, nsm, device, &slots);
         if (err != cudaSuccess) return err;
         *out_bytes = align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
                      static_cast<size_t>(slots) * 128u * 128u * sizeof(float);
@@ -1561,7 +1713,7 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
         constexpr int BM = 64, BN = 16;
         const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
         int slots = 0;
-        cudaError_t err = typed_single_tile_streamk_slots<WTYPE, BM, BN, 4, 2, 2>(nsm, device, &slots);
+        cudaError_t err = typed_single_tile_streamk_slots<WTYPE, BM, BN, 4, 2, 2>(k, nsm, device, &slots);
         if (err != cudaSuccess) return err;
         const int64_t slots64 = static_cast<int64_t>(slots);
         const int64_t waves = ceil_div_i64(ntiles, slots64);
@@ -1585,7 +1737,7 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
         constexpr int BM = 64, BN = 64;
         const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
         int slots = 0;
-        cudaError_t err = typed_single_tile_streamk_slots<WTYPE, BM, BN, 4, 2, 2>(nsm, device, &slots);
+        cudaError_t err = typed_single_tile_streamk_slots<WTYPE, BM, BN, 4, 2, 2>(k, nsm, device, &slots);
         if (err != cudaSuccess) return err;
         const int64_t slots64 = static_cast<int64_t>(slots);
         const int64_t waves = ceil_div_i64(ntiles, slots64);
@@ -1608,7 +1760,7 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
         if (total_iters < 10LL * nsm64) {
             const int64_t ntiles64 = ceil_div_i64(rows, 64) * ceil_div_i64(m, 64);
             int slots = 0;
-            cudaError_t err = typed_streamk_slots<WTYPE, 64, 64, 4, 2, 2>(nsm, device, &slots);
+            cudaError_t err = typed_streamk_slots<WTYPE, 64, 64, 4, 2, 2>(k, nsm, device, &slots);
             if (err != cudaSuccess) return err;
             const int64_t slots64 = static_cast<int64_t>(slots);
             const int64_t waves = ceil_div_i64(ntiles64, slots64);
@@ -1634,8 +1786,8 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
             } else {
                 int slots = 0;
                 cudaError_t err = (tiles_n == 1)
-                    ? typed_single_tile_streamk_slots<WTYPE, BM, BN, 4, 2, 1>(nsm, device, &slots)
-                    : typed_streamk_slots<WTYPE, BM, BN, 4, 2, 1>(nsm, device, &slots);
+                    ? typed_single_tile_streamk_slots<WTYPE, BM, BN, 4, 2, 1>(k, nsm, device, &slots)
+                    : typed_streamk_slots<WTYPE, BM, BN, 4, 2, 1>(k, nsm, device, &slots);
                 if (err != cudaSuccess) return err;
                 return (tiles_n == 1)
                     ? launch_typed_single_tile_streamk<WTYPE, BM, BN, 4, 2, 1>(
@@ -1649,7 +1801,8 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
 #endif  // GEMM_Q_DEFINE_DENSE_HELPERS
 
 #ifdef GEMM_Q_DEFINE_MMID_HELPERS
-template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
+          bool SUB256_K = false>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 gemm_q_type_mmid_kernel(
         const uint8_t * __restrict__ w,
@@ -1674,7 +1827,7 @@ gemm_q_type_mmid_kernel(
 
     const uint8_t *w_expert = w + static_cast<size_t>(grp[0]) * expert_stride;
     const int n_k_iters = typed_k_iters<WTYPE>(k);
-    process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, false, true>(
+    process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, false, true, false, SUB256_K>(
         smem, w_expert, x_qs, x_ds, dst, nullptr, nullptr, 0u, nullptr, y_scale, ids_dst, s_dst_col,
         rows, grp[2], total_cols, total_cols_pad, ld, k,
         tm * BM, grp[1], 0, n_k_iters);
@@ -1685,16 +1838,18 @@ gemm_q_type_mmid_kernel(
 #endif
 }
 
-template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
-inline cudaError_t launch_typed_mmid_tile(
+template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
+          bool SUB256_K = false>
+inline cudaError_t launch_typed_mmid_tile_impl(
         const uint8_t *w, const int8_t *x_qs, const float *x_ds,
         const int *ids_dst, const int *expert_bounds, float *dst, const float *y_scale,
         size_t expert_stride, int rows, int k, int n_experts, int total_cols, int ld,
         int device, cudaStream_t stream) {
-    constexpr size_t smem = type_smem_bytes<WTYPE, BM, BN>();
+    constexpr size_t smem = type_smem_bytes<WTYPE, BM, BN, SUB256_K>();
     static std::atomic<uint64_t> done_mask{0ULL};
     cudaError_t err = ensure_kernel_attrs(
-        gemm_q_type_mmid_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>, smem, device, done_mask);
+        gemm_q_type_mmid_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, SUB256_K>,
+        smem, device, done_mask);
     if (err != cudaSuccess) {
         return err;
     }
@@ -1703,11 +1858,29 @@ inline cudaError_t launch_typed_mmid_tile(
     const int64_t active_experts = (total_cols < n_experts) ? total_cols : n_experts;
     const int64_t max_col_tiles = ceil_div_i64(total_cols, BN) + active_experts;
     const int64_t total_blocks = tiles_m * max_col_tiles;
-    gemm_q_type_mmid_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>
+    gemm_q_type_mmid_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, SUB256_K>
         <<<static_cast<unsigned>(total_blocks), 256u, smem, stream>>>(
             w, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
             rows, k, n_experts, total_cols, total_cols_pad, ld, static_cast<int>(tiles_m));
     return cudaGetLastError();
+}
+
+template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+inline cudaError_t launch_typed_mmid_tile(
+        const uint8_t *w, const int8_t *x_qs, const float *x_ds,
+        const int *ids_dst, const int *expert_bounds, float *dst, const float *y_scale,
+        size_t expert_stride, int rows, int k, int n_experts, int total_cols, int ld,
+        int device, cudaStream_t stream) {
+    if constexpr (typed_supports_sub256_k<WTYPE>()) {
+        if ((k & 255) != 0) {
+            return launch_typed_mmid_tile_impl<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, true>(
+                w, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
+                rows, k, n_experts, total_cols, ld, device, stream);
+        }
+    }
+    return launch_typed_mmid_tile_impl<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, false>(
+        w, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
+        rows, k, n_experts, total_cols, ld, device, stream);
 }
 
 template <WeightType WTYPE>
