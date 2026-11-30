@@ -11,12 +11,27 @@ use crate::kernels::cuda::resident::quantize_q8_1::{
 };
 use crate::kernels::cuda::testkit;
 
-#[test]
-fn the_gemm_matches_the_invariant_matvec_at_the_bolt_shapes() {
-    if !testkit::device_present("the_gemm_matches_the_invariant_matvec_at_the_bolt_shapes") {
-        return;
+/// The dense chunk GEMM is an Ampere tensor-core kernel: a card below sm_80 (the Xavier's sm_72)
+/// is refused, so its tests skip by name there and say why.
+fn ampere_or_skip(name: &str) -> Option<CudaContext> {
+    if !testkit::device_present(name) {
+        return None;
     }
     let ctx = CudaContext::new().expect("context");
+    if ctx.is_ampere().expect("arch") {
+        Some(ctx)
+    } else {
+        println!("SKIPPED {name}: the dense chunk GEMM needs an Ampere (sm_80) or newer device");
+        None
+    }
+}
+
+#[test]
+fn the_gemm_matches_the_invariant_matvec_at_the_bolt_shapes() {
+    let Some(ctx) = ampere_or_skip("the_gemm_matches_the_invariant_matvec_at_the_bolt_shapes")
+    else {
+        return;
+    };
     let stream = ctx.stream().expect("stream");
     let gemm = DenseChunkGemm::new(&ctx, 10_240, 64).expect("scratch");
     let mut rng = testkit::Rng::new(9);
@@ -116,10 +131,9 @@ fn the_gemm_matches_the_invariant_matvec_at_the_bolt_shapes() {
 /// refuses a plane off the 16-byte grid.
 #[test]
 fn the_plane_gemm_matches_the_chunk_gemm_bit_for_bit() {
-    if !testkit::device_present("the_plane_gemm_matches_the_chunk_gemm_bit_for_bit") {
+    let Some(ctx) = ampere_or_skip("the_plane_gemm_matches_the_chunk_gemm_bit_for_bit") else {
         return;
-    }
-    let ctx = CudaContext::new().expect("context");
+    };
     let stream = ctx.stream().expect("stream");
     let mut rng = testkit::Rng::new(11);
     let mut planes = PlaneGemm::default();

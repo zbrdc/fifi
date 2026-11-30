@@ -976,14 +976,18 @@ mod tests {
         if !device_present("blocking_event_create_record_and_synchronize_leaves_zero_leaks") {
             return;
         }
-        let outcome = (|| -> Result<(u32, context::OwnerCounts, usize, usize), EngError> {
+        let outcome = (|| -> Result<(u32, context::OwnerCounts, context::OwnerCounts, usize, usize), EngError> {
             let ctx = CudaContext::new()?;
             let before_destroys = ctx.destroy_calls();
+            // The live-owner counters belong to the whole process, so the claim is about this
+            // test's own owners: one stream and one event more while they live, the baseline
+            // again once they are gone.
+            let base = ctx.live_owners();
             let flags = {
                 let stream = ctx.stream()?;
                 let event = ctx.blocking_event_for_test()?;
-                assert_eq!(ctx.live_owners().streams, 1);
-                assert_eq!(ctx.live_owners().events, 1);
+                assert_eq!(ctx.live_owners().streams, base.streams + 1);
+                assert_eq!(ctx.live_owners().events, base.events + 1);
                 stream.record(&event)?;
                 event.synchronize()?;
                 let _dispatch = guard::DispatchGuard::enter(&TERMINAL);
@@ -993,13 +997,13 @@ mod tests {
             };
             let after_owners = ctx.live_owners();
             let after_destroys = ctx.destroy_calls();
-            Ok((flags, after_owners, before_destroys, after_destroys))
+            Ok((flags, after_owners, base, before_destroys, after_destroys))
         })();
-        let (flags, after_owners, before_destroys, after_destroys) =
+        let (flags, after_owners, base, before_destroys, after_destroys) =
             outcome.expect("blocking event round-trip");
         assert_ne!(schedule_flag_label(flags), "unknown");
-        assert_eq!(after_owners.streams, 0);
-        assert_eq!(after_owners.events, 0);
+        assert_eq!(after_owners.streams, base.streams);
+        assert_eq!(after_owners.events, base.events);
         assert!(after_destroys >= before_destroys + 2);
         assert!(!TERMINAL.load(Ordering::Acquire));
     }

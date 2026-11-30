@@ -55,6 +55,21 @@ mod tests {
 
     #[test]
     fn live_kernel_snapshot_is_readable_and_monotonic() {
+        // The counters are the cgroup's memory controller's: a cgroup without the controller
+        // enabled (a login session on a Jetson) has neither file.
+        let dir = cgroup_dir(
+            &std::fs::read_to_string("/proc/self/cgroup").expect("cgroup v2 membership"),
+        );
+        let absent = ["memory.stat", "memory.events"]
+            .into_iter()
+            .find(|name| !dir.join(name).is_file());
+        if let Some(name) = absent {
+            println!(
+                "SKIPPED: {} has no {name}: the memory controller is not enabled for this cgroup",
+                dir.display()
+            );
+            return;
+        }
         let before = sample();
         let after = sample();
         let _ = delta(before, after);

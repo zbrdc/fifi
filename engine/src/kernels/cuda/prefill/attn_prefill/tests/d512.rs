@@ -29,6 +29,23 @@ const GROUPS: usize = WIDE / 32;
 /// observed value, rounded up.
 const TOLERANCE: f64 = 8e-3;
 
+/// The wide kernel needs sm_80 PTX and an 80 KB opt-in per block. A card below sm_80 (the
+/// Xavier's sm_72) refuses every call, so each device test below skips by name there. On sm_80
+/// and newer admission is asserted, not skipped: a card refused there is a regression.
+fn wide_device(name: &str) -> bool {
+    if !testkit::device_present(name) {
+        return false;
+    }
+    let ctx = CudaContext::new().expect("context");
+    if !ctx.is_ampere().expect("the compute capability query") {
+        println!("SKIPPED {name}: below sm_80, where the wide kernel refuses every call");
+        return false;
+    }
+    ctx.check_wide_device()
+        .expect("sm_80 PTX and an 80 KB opt-in on the test card");
+    true
+}
+
 struct Cache {
     cells: usize,
     /// Signed codes `[kv head][cell][512]`, as the planes `kv8_chunk` writes.
@@ -404,7 +421,7 @@ fn worst(actual: &[f32], expected: impl Fn(usize) -> f64, count: usize) -> f64 {
 /// decode attention row by row, sampled rows against the f64 reference.
 #[test]
 fn d512_matches_the_f64_reference_and_the_decode_attention_row_by_row() {
-    if !testkit::device_present("d512_matches_the_f64_reference_and_the_decode_attention") {
+    if !wide_device("d512_matches_the_f64_reference_and_the_decode_attention") {
         return;
     }
     let cells = 16_383 + 1_024;
@@ -471,7 +488,7 @@ fn d512_matches_the_f64_reference_and_the_decode_attention_row_by_row() {
 /// A window cuts each row to its own last keys; two runs of one call are byte identical.
 #[test]
 fn d512_window_rows_and_repeat_runs_are_exact() {
-    if !testkit::device_present("d512_window_rows_and_repeat_runs_are_exact") {
+    if !wide_device("d512_window_rows_and_repeat_runs_are_exact") {
         return;
     }
     let (m, p0, window) = (37usize, 700usize, 512usize);
@@ -511,7 +528,7 @@ fn d512_window_rows_and_repeat_runs_are_exact() {
 /// Every rule the wide kernel adds is a host refusal that changes no device bytes.
 #[test]
 fn d512_refuses_what_the_wide_kernel_does_not_read() {
-    if !testkit::device_present("d512_refuses_what_the_wide_kernel_does_not_read") {
+    if !wide_device("d512_refuses_what_the_wide_kernel_does_not_read") {
         return;
     }
     let (m, p0) = (8usize, 64usize);
@@ -592,7 +609,7 @@ fn d512_refuses_what_the_wide_kernel_does_not_read() {
 #[test]
 #[ignore = "the D512 timing report: run by name in one GPU hold"]
 fn d512_report_ms() {
-    if !testkit::device_present("d512_report_ms") {
+    if !wide_device("d512_report_ms") {
         return;
     }
     let cells = 32_768 + 1_024;
@@ -1008,7 +1025,7 @@ const STRUCTURED_BOUND: f64 = 1e-6;
 
 #[test]
 fn d512_structured_values_expose_a_lost_repeated_or_misplaced_key() {
-    if !testkit::device_present("d512_structured_values") {
+    if !wide_device("d512_structured_values") {
         return;
     }
     let mut cases = vec![
@@ -1109,7 +1126,7 @@ fn d512_structured_values_expose_a_lost_repeated_or_misplaced_key() {
 /// buffers it names as they were.
 #[test]
 fn d512_refuses_mixed_wide_group_and_misaligned_planes_with_status_untouched() {
-    if !testkit::device_present("d512_refuses_mixed_wide_group_and_misaligned_planes") {
+    if !wide_device("d512_refuses_mixed_wide_group_and_misaligned_planes") {
         return;
     }
     let (m, p0) = (8usize, 56usize);
@@ -1190,13 +1207,18 @@ fn d512_refuses_mixed_wide_group_and_misaligned_planes_with_status_untouched() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// The device gate: the card the tests run on provides what the wide kernel needs.
+/// The device gate: the card the tests run on provides what the wide kernel needs. A card below
+/// sm_80 (the Xavier's sm_72) is refused every call, so the gate is not asserted there.
 #[test]
 fn d512_device_gate_admits_the_test_card() {
     if !testkit::device_present("d512_device_gate_admits_the_test_card") {
         return;
     }
     let ctx = CudaContext::new().expect("context");
+    if !ctx.is_ampere().expect("the compute capability query") {
+        println!("SKIPPED d512_device_gate_admits_the_test_card: below sm_80");
+        return;
+    }
     ctx.check_wide_device()
         .expect("sm_80 PTX and an 80 KB opt-in on the test card");
 }
@@ -1206,7 +1228,7 @@ fn d512_device_gate_admits_the_test_card() {
 /// one real head. With q = 0 each row is the exact mean of that head's V rows.
 #[test]
 fn d512_serves_sixteen_heads_over_one_kv_head_through_a_zero_stride_view() {
-    if !testkit::device_present("d512_serves_sixteen_heads_over_one_kv_head") {
+    if !wide_device("d512_serves_sixteen_heads_over_one_kv_head") {
         return;
     }
     let (m, p0, heads, virtual_kv) = (13usize, 300usize, 16usize, 4usize);
@@ -1408,7 +1430,7 @@ fn assert_rows_independent_of_chunking(
 /// from a restored prefix, in pieces of any size, or alone gives the same cache and logits.
 #[test]
 fn d512_rows_do_not_depend_on_how_the_prompt_is_chunked() {
-    if !testkit::device_present("d512_rows_do_not_depend_on_how_the_prompt_is_chunked") {
+    if !wide_device("d512_rows_do_not_depend_on_how_the_prompt_is_chunked") {
         return;
     }
     assert_rows_independent_of_chunking(700, 0, 643, 0, 64, None);
@@ -1417,7 +1439,7 @@ fn d512_rows_do_not_depend_on_how_the_prompt_is_chunked() {
 /// The same at the depth of the 32K cache, where every one of the 128 splits holds keys. One test
 /// per layout, so a sanitizer can take them in separate runs.
 fn deep_layout(only: usize, name: &str) {
-    if !testkit::device_present(name) {
+    if !wide_device(name) {
         return;
     }
     assert_rows_independent_of_chunking(32_768, 32_600, 128, 0, 16, Some(only));
@@ -1447,7 +1469,7 @@ fn d512_rows_do_not_depend_on_chunking_at_32k_cells_odd_resumes() {
 /// stride, so the windowed rows do not depend on the chunking either.
 #[test]
 fn d512_windowed_rows_do_not_depend_on_how_the_prompt_is_chunked() {
-    if !testkit::device_present("d512_windowed_rows_do_not_depend_on_how_the_prompt_is_chunked") {
+    if !wide_device("d512_windowed_rows_do_not_depend_on_how_the_prompt_is_chunked") {
         return;
     }
     assert_rows_independent_of_chunking(1_500, 0, 1_100, 512, 64, None);
@@ -1514,7 +1536,7 @@ fn assert_unreachable_plan_refused(cells: usize, p0: usize, window: usize, split
 /// A linear cache of 4,096 cells planned for 2,048.
 #[test]
 fn d512_refuses_a_linear_plan_that_cannot_reach_the_last_key() {
-    if !testkit::device_present("d512_refuses_a_linear_plan_that_cannot_reach_the_last_key") {
+    if !wide_device("d512_refuses_a_linear_plan_that_cannot_reach_the_last_key") {
         return;
     }
     let split = cpf_attn_wide_split(2_048).expect("plan");
@@ -1524,7 +1546,7 @@ fn d512_refuses_a_linear_plan_that_cannot_reach_the_last_key() {
 /// A 512 window planned without the stride the first visible key is rounded down by.
 #[test]
 fn d512_refuses_a_window_plan_without_the_rounding_stride() {
-    if !testkit::device_present("d512_refuses_a_window_plan_without_the_rounding_stride") {
+    if !wide_device("d512_refuses_a_window_plan_without_the_rounding_stride") {
         return;
     }
     let split = cpf_attn_wide_split(512 + CPF_ATTN_TILE_ROWS).expect("plan");
@@ -1535,7 +1557,7 @@ fn d512_refuses_a_window_plan_without_the_rounding_stride() {
 /// memory-plan refusal that names the cap, and writes nothing.
 #[test]
 fn d512_refuses_a_chunk_whose_partials_exceed_the_part_cap() {
-    if !testkit::device_present("d512_refuses_a_chunk_whose_partials_exceed_the_part_cap") {
+    if !wide_device("d512_refuses_a_chunk_whose_partials_exceed_the_part_cap") {
         return;
     }
     let cells = 17_407;

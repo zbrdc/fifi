@@ -1041,6 +1041,16 @@ fn the_bolt_converter_selfcheck_runs() {
         }
         Err(error) => panic!("python3 failed to start: {error}"),
     }
+    // The converter annotates with `int | None` (PEP 604), which Python reads only from 3.10.
+    let version = std::process::Command::new("python3")
+        .args(["-c", "import sys; sys.exit(sys.version_info < (3, 10))"])
+        .output();
+    if let Ok(check) = version
+        && !check.status.success()
+    {
+        println!("SKIPPED: python3 below 3.10, which convert_bolt_gguf.py needs");
+        return;
+    }
     let output = std::process::Command::new("python3")
         .arg("scripts/convert_bolt_gguf_selfcheck.py")
         .current_dir(&root)

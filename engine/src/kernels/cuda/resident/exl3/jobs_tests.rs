@@ -95,10 +95,12 @@ struct Run {
     registers: bool,
 }
 
-/// The kernel the device tests expect on their device (compute capability 8 or more): the
-/// register-decode kernel unless `FIFI_EXL3_JOBS_REG=0` rolls it back.
-fn registers_expected() -> bool {
-    std::env::var("FIFI_EXL3_JOBS_REG").map_or(true, |value| !value.starts_with('0'))
+/// The kernel the device tests expect: the register-decode kernel where the device's compute
+/// capability is 8 or more (the rule in `exl3.cu`: the kernel needs mma.m16n8k16 and cp.async),
+/// the shared-memory kernels below that, unless `FIFI_EXL3_JOBS_REG=0` rolls the switch back.
+fn registers_expected(ctx: &CudaContext) -> bool {
+    ctx.is_ampere().expect("arch")
+        && std::env::var("FIFI_EXL3_JOBS_REG").map_or(true, |value| !value.starts_with('0'))
 }
 
 /// One job-table call; `out` is the whole destination, canary-filled before the launch.
@@ -303,7 +305,7 @@ fn every_job_equals_its_member_through_the_rows_entry_and_nothing_else_moves() {
                 assert_eq!(run.flag, 0, "{bits_twice}/{book:?} {k}x{n}: flag");
                 assert_eq!(
                     run.registers,
-                    registers_expected(),
+                    registers_expected(rig.0),
                     "{bits_twice}/{book:?} {k}x{n}: the kernel of the call"
                 );
                 for job in &jobs {
