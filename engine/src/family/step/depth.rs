@@ -360,6 +360,39 @@ impl<'a, D: Device> Depth<'a, D> {
         )
     }
 
+    /// Seeds row 0 of `n` empty states (`blocks == 0`) on `plane` from `n` packed raw rows
+    /// (`[n][width]`), optionally fusing RMS norm `(gamma, norm_eps)` into the same launch.
+    /// Callers must zero the sealed-row capacity and `health` before calling when reusing states.
+    pub(crate) fn seed_rows<'r>(
+        &self,
+        ctx: &D::Context,
+        stream: &D::Stream,
+        raw_rows: D::Range<'r>,
+        norm: Option<(D::Range<'r>, f32)>,
+        plane: usize,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let (gamma, norm_eps) = norm.unzip();
+        D::depth_mix_states(
+            ctx,
+            stream,
+            raw_rows,
+            None,
+            gamma,
+            self.used(plane, n, 1)?,
+            self.health()?,
+            DepthMixShape {
+                first_block: 0,
+                blocks: 0,
+                width: self.width,
+                out_stride: (1 + self.capacity) * self.width,
+                mix_eps: self.eps,
+                norm_eps: norm_eps.unwrap_or(1.0),
+            },
+            DepthStates { rows: n, stride: 1 },
+        )
+    }
+
     /// The mix of every one of `n` states of `plane` holding `blocks` sealed rows.
     pub(crate) fn mix(
         &self,

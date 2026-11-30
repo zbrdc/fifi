@@ -114,16 +114,17 @@ impl DeviceRun {
     /// The prompt's end: writes the device streams into the rows when the caller reads them
     /// (`keep`), else only checks them. Returns the prompt workspace for pooling when `retain`
     /// is true, otherwise drops it.
-    fn finish(
+    fn finish<'a>(
         &mut self,
-        rows: &mut Vec<PromptRow<'_>>,
+        forward: &'a CpuForward,
+        rows: &mut Vec<PromptRow<'a>>,
         keep: bool,
         retain: bool,
     ) -> Result<Option<device_visit::DevicePrompt>, EngError> {
         if keep {
             let prompt = self.prompt.take();
             if let Some(mut prompt) = prompt {
-                prompt.materialize(rows)?;
+                prompt.materialize(rows, &forward.taps, forward.hidden())?;
                 if retain {
                     prompt.park_passes();
                     return Ok(Some(prompt));
@@ -145,9 +146,14 @@ impl DeviceRun {
     }
 
     /// Writes the device streams into the rows; `close` also drops them.
-    fn materialize(&mut self, rows: &mut [PromptRow<'_>], close: bool) -> Result<(), EngError> {
+    fn materialize<'a>(
+        &mut self,
+        forward: &'a CpuForward,
+        rows: &mut Vec<PromptRow<'a>>,
+        close: bool,
+    ) -> Result<(), EngError> {
         if let Some(prompt) = &self.prompt {
-            prompt.materialize(rows)?;
+            prompt.materialize(rows, &forward.taps, forward.hidden())?;
         }
         if close {
             self.prompt = None;
@@ -160,10 +166,11 @@ impl DeviceRun {
     /// made the change. Otherwise the rows hold the host streams, and the host makes it. A pass
     /// after the first hands over to the host here when its banked visits cannot run on the
     /// device (`banked` false), before the device copies the bank.
-    fn boundary(
+    fn boundary<'a>(
         &mut self,
+        forward: &'a CpuForward,
         weights: &GgufTextWeights,
-        rows: &mut [PromptRow<'_>],
+        rows: &mut Vec<PromptRow<'a>>,
         (pass, banked): (Option<usize>, bool),
     ) -> Result<bool, EngError> {
         let Some(prompt) = self.prompt.as_mut() else {
@@ -179,7 +186,7 @@ impl DeviceRun {
         {
             return Ok(true);
         }
-        self.materialize(rows, true)?;
+        self.materialize(forward, rows, true)?;
         self.enabled = false;
         Ok(false)
     }
@@ -187,12 +194,13 @@ impl DeviceRun {
     /// Runs visit `index` on the device streams; false leaves it, and the rows' host streams,
     /// to the host path. A decline ends the device run for this prompt.
     #[allow(clippy::too_many_arguments)]
-    fn visit(
+    fn visit<'a>(
         &mut self,
-        forward: &CpuForward,
+        forward: &'a CpuForward,
         visit: LayerVisit,
         state: &mut VisitState,
-        rows: &mut [PromptRow<'_>],
+        tokens: &[u32],
+        rows: &mut Vec<PromptRow<'a>>,
         weights: &GgufTextWeights,
         index: usize,
         mlp: Option<&mut resident_mlp::Workspace>,
@@ -203,13 +211,27 @@ impl DeviceRun {
         if self.prompt.is_none() {
             let blocks = rows.first().map_or(0, |row| row.stream.block_count());
             let peak = peak_blocks(forward, index, blocks);
-            self.prompt = device_visit::DevicePrompt::open_or_reuse(
-                &mut self.pooled,
-                forward,
-                weights,
-                rows,
-                peak,
-            )?;
+            if rows.is_empty() && index == 0 {
+                self.prompt = device_visit::DevicePrompt::open_or_reuse_tokens(
+                    &mut self.pooled,
+                    forward,
+                    weights,
+                    tokens,
+                    peak,
+                )?;
+                if self.prompt.is_none() {
+                    *rows = forward.embed_prompt_rows(tokens, false)?;
+                }
+            }
+            if self.prompt.is_none() {
+                self.prompt = device_visit::DevicePrompt::open_or_reuse(
+                    &mut self.pooled,
+                    forward,
+                    weights,
+                    rows,
+                    peak,
+                )?;
+            }
         }
         let Some(prompt) = self.prompt.as_mut() else {
             self.pooled = None;
@@ -236,7 +258,7 @@ impl DeviceRun {
         if ran {
             return Ok(true);
         }
-        self.materialize(rows, true)?;
+        self.materialize(forward, rows, true)?;
         self.enabled = false;
         Ok(false)
     }
@@ -450,6 +472,24 @@ impl CpuForward {
             .collect()
     }
 
+    fn embed_prompt_rows(&self, tokens: &[u32], verify: bool) -> Result<Vec<PromptRow<'_>>, EngError> {
+        tokens
+            .iter()
+            .map(|&id| {
+                Ok(PromptRow {
+                    stream: self.embed(id)?,
+                    prelude: None,
+                    bank: None,
+                    taps: TapRow::new(&self.taps, self.hidden()),
+                    journal: verify.then(|| VerifyRow {
+                        attention: None,
+                        undo: Vec::with_capacity(self.visits.len()),
+                    }),
+                })
+            })
+            .collect()
+    }
+
     fn run_grouped_rows(
         &self,
         state: &mut [VisitState],
@@ -464,21 +504,18 @@ impl CpuForward {
             let rows = tokens.len() + self.math.sconv_kernel_size.saturating_sub(1);
             context.raise_alloc_cache(4 * rows * self.hidden(), 16 * rows * self.hidden())
         });
-        let mut rows = tokens
-            .iter()
-            .map(|&id| {
-                Ok(PromptRow {
-                    stream: self.embed(id)?,
-                    prelude: None,
-                    bank: None,
-                    taps: TapRow::new(&self.taps, self.hidden()),
-                    journal: verify.then(|| VerifyRow {
-                        attention: None,
-                        undo: Vec::with_capacity(self.visits.len()),
-                    }),
-                })
-            })
-            .collect::<Result<Vec<_>, EngError>>()?;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let defer_host_embed = !verify
+            && !self.draft_window_enabled()
+            && self.taps.is_empty()
+            && Switch::PrefillDeviceEmbed.on();
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        let defer_host_embed = false;
+        let mut rows = if defer_host_embed {
+            Vec::new()
+        } else {
+            self.embed_prompt_rows(tokens, verify)?
+        };
         let core = &self.spec.core;
         let width = core.core_end - core.core_start;
         let end = core.core_start + width * core.num_passes;
@@ -507,6 +544,7 @@ impl CpuForward {
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             let on_device = (pass_start || slot == end)
                 && device.boundary(
+                    self,
                     weights,
                     &mut rows,
                     (
@@ -532,6 +570,7 @@ impl CpuForward {
                 self,
                 visit,
                 &mut state[slot],
+                tokens,
                 &mut rows,
                 weights,
                 index,
@@ -557,7 +596,12 @@ impl CpuForward {
                     .resident_attention()
                     .and_then(|(context, _)| context.memory_info().ok())
                     .is_some_and(|info| info.free as u64 >= PREFILL_POOL_CHUNK_FREE_FLOOR);
-            let prompt = device.finish(&mut rows, verify || !self.taps.is_empty(), retain_ok)?;
+            let prompt = device.finish(
+                self,
+                &mut rows,
+                verify || !self.taps.is_empty(),
+                retain_ok,
+            )?;
             if retain_ok {
                 let mut pool = self.prefill_pool.borrow_mut();
                 pool.prompt = prompt;

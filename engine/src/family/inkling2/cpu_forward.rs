@@ -121,11 +121,15 @@ impl TextMath {
 pub(crate) struct CpuForward {
     pub(super) spec: TextSpec,
     pub(super) math: TextMath,
-    // Drop resident_token (and its captured CUDA graphs) and prefill_pool before weights frees device buffers.
+    // Drop resident_token (and its captured CUDA graphs), prefill_pool, and shared_embed before weights frees device buffers.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     resident_token: Option<resident_visit::TokenWorkspace>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     prefill_pool: std::cell::RefCell<prefill::PrefillPool>,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    shared_embed: std::cell::RefCell<
+        Option<std::rc::Rc<crate::kernels::cuda::resident::embed::EmbedTable>>,
+    >,
     pub(super) weights: Weights,
     pub(super) context: usize,
     pub(super) phase_profile: Option<Box<PhaseProfile>>,
@@ -286,6 +290,8 @@ impl CpuForward {
             resident_token: None,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             prefill_pool: Default::default(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            shared_embed: Default::default(),
             #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
             resident_pair: Default::default(),
         })
@@ -297,6 +303,41 @@ impl CpuForward {
 
     pub(super) fn hidden(&self) -> usize {
         self.spec.hidden_size as usize
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn has_shared_embedding(&self) -> bool {
+        self.shared_embed.borrow().is_some()
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn release_unshared_embedding(&self) {
+        let mut slot = self.shared_embed.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|table| std::rc::Rc::strong_count(table) == 1)
+        {
+            *slot = None;
+        }
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn shared_embedding(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+    ) -> Result<Option<std::rc::Rc<crate::kernels::cuda::resident::embed::EmbedTable>>, EngError> {
+        if let Some(table) = self.shared_embed.borrow().as_ref() {
+            return Ok(Some(std::rc::Rc::clone(table)));
+        }
+        let Weights::Gguf(weights) = &self.weights else {
+            return Ok(None);
+        };
+        let Some(table) = weights.resident_embedding(ctx)? else {
+            return Ok(None);
+        };
+        let shared = std::rc::Rc::new(table);
+        *self.shared_embed.borrow_mut() = Some(std::rc::Rc::clone(&shared));
+        Ok(Some(shared))
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]

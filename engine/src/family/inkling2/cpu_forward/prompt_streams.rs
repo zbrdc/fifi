@@ -140,6 +140,93 @@ impl PromptStreams {
         Ok(true)
     }
 
+    /// Allocates empty device depth states (`blocks == 0`) for `rows` rows of `width` floats
+    /// without queuing any kernel work yet (call [`Self::reload_from_device_rows`] to populate).
+    pub(super) fn allocate_empty(
+        context: &CudaContext,
+        (rows, width, capacity): (usize, usize, usize),
+    ) -> Result<Self, EngError> {
+        if rows == 0 || width == 0 || capacity > MAX_BLOCKS {
+            return Err(bad("invalid device prompt stream seed geometry"));
+        }
+        let stride = (1 + capacity) * width * WORD;
+        let states = context.allocate(rows * stride)?;
+        let health = context.allocate(WORD)?;
+        Ok(Self {
+            states,
+            health,
+            rows,
+            width,
+            blocks: 0,
+            capacity,
+        })
+    }
+
+    /// Whether the backing state buffer can hold `rows` states of `(width, capacity)`.
+    pub(super) fn can_fit(&self, rows: usize, width: usize, capacity: usize) -> bool {
+        rows > 0
+            && width > 0
+            && capacity <= MAX_BLOCKS
+            && (1 + capacity)
+                .checked_mul(width)
+                .and_then(|per_row| per_row.checked_mul(WORD))
+                .and_then(|stride| rows.checked_mul(stride))
+                .is_some_and(|needed| needed <= self.states.bytes())
+    }
+
+    /// Allocates empty device depth states (`blocks == 0`) for `rows` rows of `width` floats and
+    /// seeds row 0 of each state from packed device `raw_rows` (`[rows][width]`), applying
+    /// `embed_norm` (`(gamma, eps)`) on the device via shared [`Depth::seed_rows`].
+    #[cfg(test)]
+    pub(super) fn seed_from_device_rows(
+        context: &CudaContext,
+        stream: &DeviceStream,
+        raw_rows: DeviceRange<'_>,
+        (rows, width, capacity): (usize, usize, usize),
+        embed_norm: (DeviceRange<'_>, f32),
+    ) -> Result<Self, EngError> {
+        let mut prompt = Self::allocate_empty(context, (rows, width, capacity))?;
+        let seeded = prompt.reload_from_device_rows(
+            context,
+            stream,
+            raw_rows,
+            (rows, width, capacity),
+            embed_norm,
+        )?;
+        debug_assert!(seeded);
+        Ok(prompt)
+    }
+
+    /// Reuses this device state buffer to seed `rows` empty states (`blocks == 0`) directly from
+    /// packed device `raw_rows` (`[rows][width]`) with fused `embed_norm`. Returns `false`
+    /// without mutating active state if the backing allocation is too small.
+    pub(super) fn reload_from_device_rows(
+        &mut self,
+        context: &CudaContext,
+        stream: &DeviceStream,
+        raw_rows: DeviceRange<'_>,
+        (rows, width, capacity): (usize, usize, usize),
+        embed_norm: (DeviceRange<'_>, f32),
+    ) -> Result<bool, EngError> {
+        if rows == 0 || width == 0 || capacity > MAX_BLOCKS {
+            return Err(bad("invalid device prompt stream seed geometry"));
+        }
+        let stride = (1 + capacity) * width * WORD;
+        let needed = rows * stride;
+        if needed > self.states.bytes() {
+            return Ok(false);
+        }
+        self.states.zero_at(stream, 0, needed)?;
+        self.health.zero_at(stream, 0, WORD)?;
+        self.rows = rows;
+        self.width = width;
+        self.blocks = 0;
+        self.capacity = capacity;
+        self.site()
+            .seed_rows(context, stream, raw_rows, Some(embed_norm), 0, rows)?;
+        Ok(true)
+    }
+
     /// Copies the active states into `dst` when `dst` has enough backing capacity, avoiding a
     /// fresh device allocation. Returns false when `dst` is too small.
     pub(super) fn copy_into(
@@ -593,5 +680,60 @@ mod tests {
         let oversized_refs: Vec<&Stream> = oversized.iter().collect();
         assert!(!pooled.reload(&stream, &oversized_refs, capacity).unwrap());
         assert_eq!(pooled.rows(), tail_rows);
+    }
+
+    #[test]
+    fn prompt_streams_seed_from_device_rows_matches_host_upload() {
+        if !device_present("Inkling prompt streams seed_from_device_rows") {
+            return;
+        }
+        let context = CudaContext::new().unwrap();
+        let stream = context.stream().unwrap();
+        let mut rng = Lcg(99);
+        let width = 128;
+        let capacity = 4;
+        let eps = 1e-6;
+        let gamma = rng.row(width);
+        let gamma_dev = upload_floats(&context, &stream, &gamma);
+
+        let full_raw: Vec<Vec<f32>> = (0..12).map(|_| rng.row(width)).collect();
+        let full_raw_dev = upload_floats(&context, &stream, &full_raw.concat());
+        let mut device = PromptStreams::seed_from_device_rows(
+            &context,
+            &stream,
+            full_raw_dev.range(0, full_raw_dev.bytes()).unwrap(),
+            (full_raw.len(), width, capacity),
+            (gamma_dev.range(0, gamma_dev.bytes()).unwrap(), eps),
+        )
+        .unwrap();
+        device.check(&stream).unwrap();
+        let got_full = device.download(&stream).unwrap();
+        assert_eq!(got_full.len(), full_raw.len());
+        for (r, (got, raw)) in got_full.iter().zip(&full_raw).enumerate() {
+            let expected = Stream::new(lane_norm(raw, Some(&gamma), eps));
+            assert_eq!(state_bits(got), state_bits(&expected), "full row {r}");
+        }
+
+        // Reuse the pooled buffer for a smaller tail chunk and verify bit-exact parity.
+        let tail_raw: Vec<Vec<f32>> = (0..5).map(|_| rng.row(width)).collect();
+        let tail_raw_dev = upload_floats(&context, &stream, &tail_raw.concat());
+        assert!(
+            device
+                .reload_from_device_rows(
+                    &context,
+                    &stream,
+                    tail_raw_dev.range(0, tail_raw_dev.bytes()).unwrap(),
+                    (tail_raw.len(), width, capacity),
+                    (gamma_dev.range(0, gamma_dev.bytes()).unwrap(), eps),
+                )
+                .unwrap()
+        );
+        device.check(&stream).unwrap();
+        let got_tail = device.download(&stream).unwrap();
+        assert_eq!(got_tail.len(), tail_raw.len());
+        for (r, (got, raw)) in got_tail.iter().zip(&tail_raw).enumerate() {
+            let expected = Stream::new(lane_norm(raw, Some(&gamma), eps));
+            assert_eq!(state_bits(got), state_bits(&expected), "tail row {r}");
+        }
     }
 }

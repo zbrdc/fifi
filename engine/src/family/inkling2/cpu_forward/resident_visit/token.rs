@@ -362,7 +362,7 @@ impl TokenWorkspace {
         {
             return declined("a visit's attention has no resident decode at this position");
         }
-        let Weights::Gguf(weights) = &f.weights else {
+        let Weights::Gguf(_) = &f.weights else {
             return Ok(None);
         };
         let ctx = cuda.context();
@@ -404,18 +404,37 @@ impl TokenWorkspace {
         let journal = ctx.allocate(end)?;
         let pinned = ctx.pinned_buf(end.max(cold_bytes))?;
         let scratch = ctx.allocate(2 * h * WORD)?;
-        let Some(embedding) = weights.resident_embedding(ctx)? else {
+        let had_embed = f.has_shared_embedding();
+        let Some(embedding) = f.shared_embedding(ctx)? else {
             return declined("the embedding table has no device gather or no room");
         };
-        let tail = Tail::new(ctx, embedding)?;
-        let stream = ctx.stream()?;
-        if ctx.memory_info()?.free
-            < cuda
-                .token_growth_reserve(&f.spec, f.context)
-                .unwrap_or(usize::MAX)
-        {
-            return declined("free device memory is under the expert growth reserve");
-        }
+        let finish = (|| -> Result<Option<(Tail, DeviceStream)>, EngError> {
+            let tail = Tail::new(ctx, embedding)?;
+            let stream = ctx.stream()?;
+            if ctx.memory_info()?.free
+                < cuda
+                    .token_growth_reserve(&f.spec, f.context)
+                    .unwrap_or(usize::MAX)
+            {
+                return Ok(None);
+            }
+            Ok(Some((tail, stream)))
+        })();
+        let (tail, stream) = match finish {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                if !had_embed {
+                    f.release_unshared_embedding();
+                }
+                return declined("free device memory is under the expert growth reserve");
+            }
+            Err(err) => {
+                if !had_embed {
+                    f.release_unshared_embedding();
+                }
+                return Err(err);
+            }
+        };
         Ok(Some(Self {
             replay: Replay::default(),
             tail_replay: Replay::default(),

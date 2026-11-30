@@ -9,6 +9,8 @@
 //! table writes, so a step from a token id has the logits of a step from that host row. The
 //! pick takes the lowest id among equal logits, which is the host sampler's greedy rule.
 
+use std::rc::Rc;
+
 use crate::EngError;
 use crate::family::mem::DEVICE;
 use crate::family::sampler::Sampler;
@@ -48,20 +50,43 @@ pub(crate) fn device_table(
 
 /// The table and the scratch of the pick (and optional chunk-gather scratch).
 pub(crate) struct Tail {
-    table: EmbedTable,
+    table: Rc<EmbedTable>,
     part: DeviceBuffer,
     result: DeviceBuffer,
     chunk: Option<(DeviceBuffer, DeviceBuffer, usize)>,
 }
 
 impl Tail {
-    pub(crate) fn new(ctx: &CudaContext, table: EmbedTable) -> Result<Self, EngError> {
+    pub(crate) fn new(
+        ctx: &CudaContext,
+        table: impl Into<Rc<EmbedTable>>,
+    ) -> Result<Self, EngError> {
         Ok(Self {
-            table,
+            table: table.into(),
             part: ctx.allocate(ARGMAX_PART_BYTES)?,
             result: ctx.allocate(RESULT_PAIR_BYTES)?,
             chunk: None,
         })
+    }
+
+    /// Wraps a shared resident embedding table with scratch for prompt chunks up to `max_rows`
+    /// tokens (and single-token decode picks).
+    pub(crate) fn from_shared_chunks(
+        ctx: &CudaContext,
+        table: Rc<EmbedTable>,
+        vocab: usize,
+        max_rows: usize,
+    ) -> Result<Self, EngError> {
+        let mut tail = Self::new(ctx, table)?;
+        tail.chunk = Some((ctx.allocate(max_rows * 4)?, ctx.upload(&[0u8; 4])?, vocab));
+        Ok(tail)
+    }
+
+    /// Maximum token rows the chunk-gather scratch can hold, or `0` when not allocated.
+    pub(crate) fn chunk_capacity(&self) -> usize {
+        self.chunk
+            .as_ref()
+            .map_or(0, |(ids, _, _)| ids.bytes() / size_of::<i32>())
     }
 
     /// Opens the embedding table `name` of `file` on the device when free memory admits it, with
@@ -76,9 +101,7 @@ impl Tail {
         let Some(table) = device_table(ctx, file, name, (rows, k))? else {
             return Ok(None);
         };
-        let mut tail = Self::new(ctx, table)?;
-        tail.chunk = Some((ctx.allocate(max_rows * 4)?, ctx.upload(&[0u8; 4])?, rows));
-        Ok(Some(tail))
+        Self::from_shared_chunks(ctx, Rc::new(table), rows, max_rows).map(Some)
     }
 
     /// Queues the gather of the row of the token id in `params` into `row`. The caller has
@@ -131,6 +154,47 @@ impl Tail {
             )?;
         }
         Ok(())
+    }
+
+    /// Gathers a chunk of `tokens` on the device directly into packed `[n][hidden]` `dst` rows.
+    pub(crate) fn gather_chunk_rows(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        tokens: &[u32],
+        hidden: usize,
+        dst: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let Some((ids_buf, status_buf, vocab)) = &self.chunk else {
+            return Err(EngError::BadRequest(
+                "tail gather_chunk_rows: chunk scratch was not allocated".into(),
+            ));
+        };
+        let n = tokens.len();
+        if n == 0 || n * 4 > ids_buf.bytes() {
+            return Err(EngError::BadRequest(format!(
+                "tail gather_chunk_rows: {} tokens exceed chunk capacity {}",
+                n,
+                ids_buf.bytes() / 4
+            )));
+        }
+        let ids: Vec<i32> = tokens
+            .iter()
+            .map(|&t| i32::try_from(t).unwrap_or(-1))
+            .collect();
+        check_host_ids(&ids, *vocab)?;
+        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        ids_buf.write_at(stream, 0, &bytes)?;
+        self.table.gather(
+            ctx,
+            stream,
+            [
+                ids_buf.range(0, n * 4)?,
+                dst.slice(0, n * hidden * 4)?,
+                status_buf.range(0, 4)?,
+            ],
+            n,
+        )
     }
 
     /// Gathers a chunk of `tokens` on the device and broadcasts each row bit-for-bit across

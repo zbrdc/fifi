@@ -10,7 +10,7 @@ use super::super::super::{
 use super::super::resident_mlp;
 use super::{
     Attention, Controls, CpuForward, DevicePrompt, DrainGuard, EngError, GgufTextWeights,
-    LayerVisit, VisitState, WORD, bad, constant, prefill,
+    LayerVisit, VisitState, WORD, bad, constant_at, prefill,
 };
 use crate::family::inkling2::{
     cpu_forward::MIX_EPS, cuda_projection::gguf::ControlledRows, phase_profile::Work,
@@ -105,7 +105,10 @@ impl CpuForward {
         let Some(mlp) = mlp.admit(self, weights, (physical, layer, prefix), rows)? else {
             return Ok(false);
         };
-        self.upload_visit_constants(prompt, visit, layer, true)?;
+        if !prompt.constants.is_pre_resolved() {
+            self.upload_visit_constants(prompt, visit, layer, true)?;
+        }
+        let (const_buf, const_base) = prompt.constants.slice_view(physical);
         let event_sync = Switch::PrefillEventSync.on();
         // Declared after `conv` and `mlp_conv` so an early decline or error drains in-flight
         // streams before local device buffers drop.
@@ -133,7 +136,7 @@ impl CpuForward {
                 &prompt.stream,
                 MixTarget {
                     query: (physical > 0)
-                        .then(|| constant(&prompt.constants, source, width))
+                        .then(|| constant_at(const_buf, const_base, source, width))
                         .transpose()?,
                     norm: None,
                     first_block: 0,
@@ -145,7 +148,7 @@ impl CpuForward {
                 context,
                 &prompt.stream,
                 MixTarget {
-                    query: Some(constant(&prompt.constants, 8 + role, width)?),
+                    query: Some(constant_at(const_buf, const_base, 8 + role, width)?),
                     norm: None,
                     first_block: bank.first_block,
                     out: mixed(role, 1)?,
@@ -161,8 +164,14 @@ impl CpuForward {
             None
         };
         drop(prepare_span);
-        let gamma =
-            |role: usize| constant(&prompt.constants, 3 + if local { 0 } else { role }, width);
+        let gamma = |role: usize| {
+            constant_at(
+                const_buf,
+                const_base,
+                3 + if local { 0 } else { role },
+                width,
+            )
+        };
         let control = ControlledRows {
             pairs: controls.pairs.range(0, 3 * plane * WORD)?,
             gammas: [gamma(0)?, gamma(1)?, gamma(2)?],
@@ -234,7 +243,7 @@ impl CpuForward {
                             context,
                             &prompt.stream,
                             MixTarget {
-                                query: Some(constant(&prompt.constants, 6, width)?),
+                                query: Some(constant_at(const_buf, const_base, 6, width)?),
                                 norm: None,
                                 first_block: 0,
                                 out: half(0)?,
@@ -245,7 +254,7 @@ impl CpuForward {
                             context,
                             &prompt.stream,
                             MixTarget {
-                                query: Some(constant(&prompt.constants, 11, width)?),
+                                query: Some(constant_at(const_buf, const_base, 11, width)?),
                                 norm: None,
                                 first_block: bank.first_block,
                                 out: half(1)?,
@@ -254,7 +263,7 @@ impl CpuForward {
                         )?;
                         context.copy_device(
                             &prompt.stream,
-                            constant(&prompt.constants, 7, width)?,
+                            constant_at(const_buf, const_base, 7, width)?,
                             gamma,
                         )?;
                         prompt.stream.record(&prompt.ready)
@@ -304,7 +313,7 @@ impl CpuForward {
                         context,
                         &prompt.stream,
                         MixTarget {
-                            query: Some(constant(&prompt.constants, 6, width)?),
+                            query: Some(constant_at(const_buf, const_base, 6, width)?),
                             norm: None,
                             first_block: 0,
                             out: half(0)?,
@@ -315,7 +324,7 @@ impl CpuForward {
                         context,
                         &prompt.stream,
                         MixTarget {
-                            query: Some(constant(&prompt.constants, 11, width)?),
+                            query: Some(constant_at(const_buf, const_base, 11, width)?),
                             norm: None,
                             first_block: bank.first_block,
                             out: half(1)?,
@@ -324,7 +333,7 @@ impl CpuForward {
                     )?;
                     context.copy_device(
                         &prompt.stream,
-                        constant(&prompt.constants, 7, width)?,
+                        constant_at(const_buf, const_base, 7, width)?,
                         gamma,
                     )?;
                     prompt.stream.synchronize()

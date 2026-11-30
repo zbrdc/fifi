@@ -34,13 +34,14 @@ impl TokenWorkspace {
         let Some(embed) = w.resident_embedding_bytes(h, f.spec.vocab_size as usize)? else {
             return Ok(false);
         };
+        let embed_demand = if f.has_shared_embedding() { 0 } else { embed };
         // Preserve the loader's expert-prefill growth floor plus a margin for
         // shared prep, driver objects and allocation rounding. Count per-slot
         // arenas, journal rows and weight constants before allocating any.
         let Some(floor) = cuda.token_growth_reserve(&f.spec, f.context) else {
             return Ok(false);
         };
-        let mut demand = embed + floor + 2 * 1024 * 1024 + (vocab + 6 * h + 4) * WORD;
+        let mut demand = embed_demand + floor + 2 * 1024 * 1024 + (vocab + 6 * h + 4) * WORD;
         let mut max_depth = 0;
         for (&v, g) in f.visits.iter().zip(geometry) {
             let banked = g.3.is_some();

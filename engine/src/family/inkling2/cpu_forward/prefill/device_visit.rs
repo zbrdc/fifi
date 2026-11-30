@@ -13,10 +13,14 @@ use crate::family::inkling2::{
     cuda_projection::gguf::{PROMPT_TILES, attention::prefill},
     switches::Switch,
 };
+use crate::family::step::tail::Tail;
 use crate::kernels::cuda::{
     CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
     prefill::gemm_q::M_MAX,
-    resident::depth_attention::{MAX_BLOCKS, MAX_STATES},
+    resident::{
+        depth_attention::{MAX_BLOCKS, MAX_STATES},
+        embed::EMBED_MAX_TOKENS,
+    },
 };
 
 mod banked;
@@ -28,6 +32,33 @@ const WORD: usize = size_of::<f32>();
 /// and norm (7); banked visits add the three attention control queries (8..11) and the MLP
 /// control query (11).
 const CONSTANTS: usize = 12;
+
+/// Either a single-visit scratch buffer uploaded per visit (rollback path) or a pre-resolved
+/// table holding all physical layers' 12 constant rows plus `embed_norm.weight` at the end.
+enum VisitConstants {
+    Scratch(DeviceBuffer),
+    Table { buf: DeviceBuffer, layers: usize },
+}
+
+impl VisitConstants {
+    fn slice_view(&self, physical: usize) -> (&DeviceBuffer, usize) {
+        match self {
+            Self::Scratch(buf) => (buf, 0),
+            Self::Table { buf, .. } => (buf, physical * CONSTANTS),
+        }
+    }
+
+    fn is_pre_resolved(&self) -> bool {
+        matches!(self, Self::Table { .. })
+    }
+
+    fn embed_norm(&self, width: usize) -> Result<DeviceRange<'_>, EngError> {
+        match self {
+            Self::Table { buf, layers } => buf.range(layers * CONSTANTS * width * WORD, width * WORD),
+            Self::Scratch(_) => Err(bad("visit constants table has no embed_norm row")),
+        }
+    }
+}
 
 /// A prompt's device streams and the planes its visits reuse.
 pub(super) struct DevicePrompt {
@@ -43,9 +74,11 @@ pub(super) struct DevicePrompt {
     ready: DeviceEvent,
     /// Each row's three attention inputs, packed.
     inputs: DeviceBuffer,
-    /// Each row's MLP input.
+    /// Each row's MLP input (also reused as raw gathered-embedding scratch before visit 0).
     mlp: DeviceBuffer,
-    constants: DeviceBuffer,
+    constants: VisitConstants,
+    /// Shared GPU embedding gatherer for chunk-level token seeding (reuses decode's `EmbedTable`).
+    tail: Option<Tail>,
     /// The controller pairs of banked visits, allocated by the first.
     controls: Option<Controls>,
 }
@@ -107,6 +140,142 @@ impl<const N: usize> Drop for DrainGuard<'_, N> {
 }
 
 impl DevicePrompt {
+    /// Gathers `tokens` directly on the device via shared [`Tail`] and [`PromptStreams`]
+    /// (`Depth::seed_rows`), reusing `pooled` buffers when they fit and pre-resolving all
+    /// physical-layer visit constants once. Returns `None` when device embedding is disabled,
+    /// unavailable, or does not fit in free VRAM.
+    pub(super) fn open_or_reuse_tokens(
+        pooled: &mut Option<Self>,
+        forward: &CpuForward,
+        weights: &GgufTextWeights,
+        tokens: &[u32],
+        peak: usize,
+    ) -> Result<Option<Self>, EngError> {
+        let Some((context, _)) = weights.resident_attention() else {
+            return Ok(None);
+        };
+        let rows = tokens.len();
+        let capacity = peak.min(MAX_BLOCKS);
+        if !Switch::PrefillDeviceEmbed.on()
+            || !Switch::PrefillDevicePrompt.on()
+            || !prefill::enabled()
+            || !super::prefill_projection_batch_enabled()
+            || (!prefill::resident_query_enabled() && !prefill::device_side_enabled())
+            || forward.draft_window_enabled()
+            || !forward.taps.is_empty()
+            || !(2..=MAX_STATES.min(EMBED_MAX_TOKENS)).contains(&rows)
+        {
+            return Ok(None);
+        }
+        let width = forward.hidden();
+        if weights
+            .resident_embedding_bytes(width, forward.spec.vocab_size as usize)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let had_embed = forward.has_shared_embedding();
+        let embed = match forward.shared_embedding(context) {
+            Ok(Some(embed)) => embed,
+            Ok(None) | Err(EngError::MemoryPlan(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let need_inputs = rows * 3 * width * WORD;
+        let need_mlp = rows * width * WORD;
+        if let Some(mut existing) = pooled.take() {
+            existing.park_passes();
+            if existing.inputs.bytes() >= need_inputs
+                && existing.mlp.bytes() >= need_mlp
+                && existing.constants.is_pre_resolved()
+                && existing.streams.can_fit(rows, width, capacity)
+                && existing
+                    .tail
+                    .as_ref()
+                    .is_some_and(|tail| tail.chunk_capacity() >= rows)
+            {
+                let raw_rows = existing.mlp.range(0, need_mlp)?;
+                let embed_norm = existing.constants.embed_norm(width)?;
+                existing.tail.as_ref().unwrap().gather_chunk_rows(
+                    context,
+                    &existing.stream,
+                    tokens,
+                    width,
+                    raw_rows,
+                )?;
+                let seeded = existing.streams.reload_from_device_rows(
+                    context,
+                    &existing.stream,
+                    raw_rows,
+                    (rows, width, capacity),
+                    (embed_norm, forward.math.rms_norm_eps),
+                )?;
+                debug_assert!(seeded);
+                return Ok(Some(existing));
+            }
+            drop(existing);
+        }
+        let opened = (|| {
+            let stream = context.stream()?;
+            let ready = context.event()?;
+            // Allocate every device buffer before launching any async kernel work so an OOM
+            // declines cleanly before touching the stream.
+            let mut streams = PromptStreams::allocate_empty(context, (rows, width, capacity))?;
+            let inputs = context.allocate(need_inputs)?;
+            let mlp = context.allocate(need_mlp)?;
+            let tail = Tail::from_shared_chunks(
+                context,
+                embed,
+                forward.spec.vocab_size as usize,
+                rows,
+            )?;
+            let constants = forward.upload_constants_table(context)?;
+            // Declared after all local device buffers so an error drains `&stream` before drop.
+            let mut guard = DrainGuard::new([Some(&stream)]);
+            let raw_rows = mlp.range(0, need_mlp)?;
+            let embed_norm = constants.embed_norm(width)?;
+            tail.gather_chunk_rows(context, &stream, tokens, width, raw_rows)?;
+            let seeded = streams.reload_from_device_rows(
+                context,
+                &stream,
+                raw_rows,
+                (rows, width, capacity),
+                (embed_norm, forward.math.rms_norm_eps),
+            )?;
+            debug_assert!(seeded);
+            guard.disarm();
+            drop(guard);
+            Ok::<_, EngError>(Self {
+                streams,
+                prelude: None,
+                bank: None,
+                spare_prelude: None,
+                spare_bank: None,
+                inputs,
+                mlp,
+                constants,
+                tail: Some(tail),
+                controls: None,
+                stream,
+                ready,
+            })
+        })();
+        match opened {
+            Ok(prompt) => Ok(Some(prompt)),
+            Err(EngError::MemoryPlan(_)) => {
+                if !had_embed {
+                    forward.release_unshared_embedding();
+                }
+                Ok(None)
+            }
+            Err(error) => {
+                if !had_embed {
+                    forward.release_unshared_embedding();
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Uploads the rows' streams, reusing `pooled` buffers when they fit, or declines when the
     /// device path or one it uses is off, or the prompt does not fit. `peak` is the most sealed
     /// blocks the coming visits reach.
@@ -148,9 +317,13 @@ impl DevicePrompt {
         let streams: Vec<_> = rows.iter().map(|row| &row.stream).collect();
         if let Some(mut existing) = pooled.take() {
             existing.park_passes();
+            let constants_ok = match &existing.constants {
+                VisitConstants::Scratch(buf) => buf.bytes() >= need_constants,
+                VisitConstants::Table { .. } => true,
+            };
             if existing.inputs.bytes() >= need_inputs
                 && existing.mlp.bytes() >= need_mlp
-                && existing.constants.bytes() >= need_constants
+                && constants_ok
                 && existing
                     .streams
                     .reload(&existing.stream, &streams, capacity)?
@@ -172,7 +345,8 @@ impl DevicePrompt {
                 spare_bank: None,
                 inputs: context.allocate(need_inputs)?,
                 mlp: context.allocate(need_mlp)?,
-                constants: context.allocate(need_constants)?,
+                constants: VisitConstants::Scratch(context.allocate(need_constants)?),
+                tail: None,
                 controls: None,
                 stream,
                 ready,
@@ -314,11 +488,22 @@ impl DevicePrompt {
         Ok(())
     }
 
-    /// Writes the device streams, prelude and bank back into the rows.
-    pub(super) fn materialize(&self, rows: &mut [PromptRow<'_>]) -> Result<(), EngError> {
+    /// Writes the device streams, prelude and bank back into `rows` (populating `rows` if lazy
+    /// device embedding skipped upfront host `PromptRow` creation).
+    pub(super) fn materialize<'a>(
+        &self,
+        rows: &mut Vec<PromptRow<'a>>,
+        taps: &'a [usize],
+        hidden: usize,
+    ) -> Result<(), EngError> {
+        let expected = if rows.is_empty() {
+            self.streams.rows()
+        } else {
+            rows.len()
+        };
         let download = |streams: &PromptStreams| {
             let streams = streams.download(&self.stream)?;
-            if streams.len() != rows.len() {
+            if streams.len() != expected {
                 return Err(bad("device prompt streams lost a row"));
             }
             Ok(streams)
@@ -335,6 +520,24 @@ impl DevicePrompt {
             .as_ref()
             .map(|bank| Ok::<_, EngError>((download(&bank.streams)?.into_iter(), bank.first_block)))
             .transpose()?;
+        if rows.is_empty() {
+            rows.reserve(expected);
+            for stream in streams {
+                rows.push(PromptRow {
+                    stream,
+                    prelude: preludes.as_mut().and_then(Iterator::next),
+                    bank: banks.as_mut().and_then(|(banks, first_block)| {
+                        banks.next().map(|stream| MessageBank {
+                            first_block: *first_block,
+                            stream,
+                        })
+                    }),
+                    taps: super::TapRow::new(taps, hidden),
+                    journal: None,
+                });
+            }
+            return Ok(());
+        }
         for (row, stream) in rows.iter_mut().zip(streams) {
             row.stream = stream;
             row.prelude = preludes.as_mut().and_then(Iterator::next);
@@ -384,12 +587,13 @@ fn exact_projections_take_whole_visit_tiles() {
     assert_eq!(runs(5000, 5000, true), [M_MAX, 5000 - M_MAX]);
 }
 
-fn constant(
+fn constant_at(
     constants: &DeviceBuffer,
+    base_row: usize,
     index: usize,
     width: usize,
 ) -> Result<DeviceRange<'_>, EngError> {
-    constants.range(index * width * WORD, width * WORD)
+    constants.range((base_row + index) * width * WORD, width * WORD)
 }
 
 impl CpuForward {
@@ -450,7 +654,10 @@ impl CpuForward {
         if !weights.admit_resident_prefill_experts(names, physical as u32, dims, caps)? {
             return Ok(false);
         }
-        self.upload_visit_constants(prompt, visit, layer, false)?;
+        if !prompt.constants.is_pre_resolved() {
+            self.upload_visit_constants(prompt, visit, layer, false)?;
+        }
+        let (const_buf, const_base) = prompt.constants.slice_view(physical);
         let bias = self.weights.vec(&format!("{prefix}.gate.bias"), experts)?;
         let eps = self.math.rms_norm_eps;
         let event_sync = Switch::PrefillEventSync.on();
@@ -472,9 +679,9 @@ impl CpuForward {
                 &prompt.stream,
                 MixTarget {
                     query: (visit.weight_layer > 0)
-                        .then(|| constant(&prompt.constants, source, width))
+                        .then(|| constant_at(const_buf, const_base, source, width))
                         .transpose()?,
-                    norm: Some((constant(&prompt.constants, 3 + source, width)?, eps)),
+                    norm: Some((constant_at(const_buf, const_base, 3 + source, width)?, eps)),
                     first_block: 0,
                     out: prompt
                         .inputs
@@ -528,8 +735,8 @@ impl CpuForward {
             context,
             &prompt.stream,
             MixTarget {
-                query: Some(constant(&prompt.constants, 6, width)?),
-                norm: Some((constant(&prompt.constants, 7, width)?, eps)),
+                query: Some(constant_at(const_buf, const_base, 6, width)?),
+                norm: Some((constant_at(const_buf, const_base, 7, width)?, eps)),
                 first_block: 0,
                 out: activations,
                 stride: width,
@@ -583,20 +790,45 @@ impl CpuForward {
         Ok(true)
     }
 
-    /// The visit's attention queries and norms (one role on local visits), its MLP query and
-    /// norm, and on a banked visit the control queries, in the order of [`CONSTANTS`].
-    fn upload_visit_constants(
+    /// Pre-resolves every physical layer's 12 visit-constant rows plus `model.llm.embed_norm.weight`
+    /// into one device table, uploaded once per pooled `DevicePrompt` (~2.54 MiB for Inkling 2 Mini).
+    fn upload_constants_table(&self, context: &CudaContext) -> Result<VisitConstants, EngError> {
+        let width = self.hidden();
+        let layers = self.spec.stored_layers();
+        let total_rows = layers * CONSTANTS + 1;
+        let mut words = vec![0.0f32; total_rows * width];
+        let core = &self.spec.core;
+        for physical in 0..layers {
+            let layer = format!("model.llm.layers.{physical}");
+            let local = self.spec.local_layer_ids.binary_search(&physical).is_ok();
+            let banked = core.num_passes > 1 && (core.core_start..core.core_end).contains(&physical);
+            self.fill_visit_constants(
+                &mut words[physical * CONSTANTS * width..][..CONSTANTS * width],
+                physical,
+                &layer,
+                local,
+                banked,
+            )?;
+        }
+        let embed_norm = self.weights.vec("model.llm.embed_norm.weight", width)?;
+        words[layers * CONSTANTS * width..][..width].copy_from_slice(&embed_norm);
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        Ok(VisitConstants::Table {
+            buf: context.upload(&bytes)?,
+            layers,
+        })
+    }
+
+    fn fill_visit_constants(
         &self,
-        prompt: &DevicePrompt,
-        visit: LayerVisit,
+        words: &mut [f32],
+        physical: usize,
         layer: &str,
+        local: bool,
         banked: bool,
     ) -> Result<(), EngError> {
         let width = self.hidden();
-        let local = visit.attention == Attention::Local;
         let roles = if local { 1 } else { 3 };
-        let physical = visit.weight_layer;
-        let mut words = vec![0.0; CONSTANTS * width];
         let mut put = |index: usize, values: &[f32]| {
             words[index * width..][..width].copy_from_slice(values);
         };
@@ -632,10 +864,34 @@ impl CpuForward {
                 put(index, &self.control_query(physical, role)?);
             }
         }
+        Ok(())
+    }
+
+    /// The visit's attention queries and norms (one role on local visits), its MLP query and
+    /// norm, and on a banked visit the control queries, in the order of [`CONSTANTS`].
+    fn upload_visit_constants(
+        &self,
+        prompt: &DevicePrompt,
+        visit: LayerVisit,
+        layer: &str,
+        banked: bool,
+    ) -> Result<(), EngError> {
+        let VisitConstants::Scratch(buf) = &prompt.constants else {
+            return Ok(());
+        };
+        let width = self.hidden();
+        let mut words = vec![0.0; CONSTANTS * width];
+        self.fill_visit_constants(
+            &mut words,
+            visit.weight_layer,
+            layer,
+            visit.attention == Attention::Local,
+            banked,
+        )?;
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
         // Queued behind the previous visit's reads on the prompt stream; the controllers on
         // their own stream read the constants only after the prompt stream's next synchronize
         // or `prompt.ready` event wait.
-        prompt.constants.write_at_enqueue(&prompt.stream, 0, &bytes)
+        buf.write_at_enqueue(&prompt.stream, 0, &bytes)
     }
 }
