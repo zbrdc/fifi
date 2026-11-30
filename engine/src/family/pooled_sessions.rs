@@ -1463,7 +1463,10 @@ impl<E: PartHost> PooledSessions<E> {
                 if semantic_n > 0 {
                     st.slot.inner.borrow_mut().valid_prefix = Arc::from(&prompt[..semantic_n]);
                 }
-                if semantic_n > 0 || PartHost::session_parking_armed(&self.step) {
+                if semantic_n > 0
+                    || (PartHost::session_parking_armed(&self.step)
+                        && !ExecutorOps::has_disk_tier(&self.step))
+                {
                     self.last_restore_semantic = true;
                     return Ok(semantic_n);
                 }
@@ -1818,6 +1821,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::background_drain(&mut self.step);
     }
 
+    fn has_disk_tier(&self) -> bool {
+        ExecutorOps::has_disk_tier(&self.step)
+    }
+
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         ExecutorOps::dormant_report(&self.step)
     }
@@ -1846,10 +1853,13 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     }
 
     fn prefix_report(&self) -> Option<PrefixReport> {
-        if PartHost::session_parking_armed(&self.step) {
+        let has_disk = ExecutorOps::has_disk_tier(&self.step);
+        if PartHost::session_parking_armed(&self.step) && !has_disk {
             return Some(self.park_telemetry.prefix_report());
         }
-        if PartHost::semantic_anchors_armed(&self.step) {
+        if PartHost::session_parking_armed(&self.step)
+            || PartHost::semantic_anchors_armed(&self.step)
+        {
             let sem = self.park_telemetry.prefix_report();
             let leg = ExecutorOps::prefix_report(&self.step);
             return match (self.last_restore_semantic, leg) {

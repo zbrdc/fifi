@@ -714,6 +714,7 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
         prefix_reuse: Some(false),
         sample_trace: false,
         supervised_engines: false,
+        residency: None,
         web_dir: args.web_dir.clone(),
         engines: vec![EngineConfig {
             id: family.to_string(),
@@ -753,6 +754,7 @@ pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
             nemotron: None,
             gemma4: None,
         }],
+        raw_engines: Vec::new(),
     }
 }
 

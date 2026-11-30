@@ -31,13 +31,13 @@ mod slab;
 mod tier;
 
 pub(crate) use config::{KV_CACHE_DEFAULT_ON, KvCacheOptions, KvCacheSettings};
+#[cfg(test)]
+pub(crate) use host_store::AsyncPromoteStart;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use host_store::bounded_by_cap;
 pub(crate) use host_store::default_host_budget;
 #[cfg(test)]
 pub(crate) use host_store::object_per_part;
-#[cfg(test)]
-pub(crate) use host_store::AsyncPromoteStart;
 pub(crate) use host_store::{
     AsyncDiskOwner, DiskOwner, DiskParts, HostFamily, HostStoreDisk, SnapshotView, VecFamily,
     held_of, place_in_vec, plan_tier, plan_tier_explicit, restore_tier, vec_landing,
@@ -51,9 +51,9 @@ pub(crate) use rows::{cut_rows, pad_rows};
 pub(crate) use slab::{DEFAULT_FRAME_ROWS, effective_frame_rows};
 pub(crate) use slab::{ObjectRole, Put, Run, SlabLayout};
 pub(crate) use tier::{
-    DiskTier, Held, Hit, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES, PUMP_PREFILL_BYTES, Reason, SlotBytes,
-    Stored, host_memory_is_short, restore_report, retry_while_removed, spill_picks, start_line,
-    stop_picks,
+    DRAIN_OUTCOME_PREFIX, DiskTier, Held, Hit, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES,
+    PUMP_PREFILL_BYTES, Reason, SlotBytes, Stored, host_memory_is_short, restore_report,
+    retry_while_removed, spill_picks, start_line, stop_picks,
 };
 
 use crate::family::expert_bank::{

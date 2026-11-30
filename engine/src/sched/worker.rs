@@ -1501,7 +1501,7 @@ pub(super) fn run_save_point<E: ExecutorOps>(
     retried: bool,
     cancel: &AtomicBool,
 ) -> Result<(), EngError> {
-    if !executor.session_parking_armed()
+    if (!executor.session_parking_armed() || executor.has_disk_tier())
         && (kind != SaveKind::Root || executor.prefix_limits().roots > 0)
     {
         executor.save_prefix(session, span_toks, kind)?;

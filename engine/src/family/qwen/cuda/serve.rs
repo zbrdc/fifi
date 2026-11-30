@@ -390,7 +390,18 @@ impl CardHost {
             plan.origin,
             &step.numeric_path(),
             step.can_batch_window(),
-            &crate::family::step::layout::PositionEncoding::rotary(rope.dims, rope.freq_base, rope.factor, rope.original_context, [rope.sections[0] as u32, rope.sections[1] as u32, rope.sections[2] as u32], None),
+            &crate::family::step::layout::PositionEncoding::rotary(
+                rope.dims,
+                rope.freq_base,
+                rope.factor,
+                rope.original_context,
+                [
+                    rope.sections[0] as u32,
+                    rope.sections[1] as u32,
+                    rope.sections[2] as u32,
+                ],
+                None,
+            ),
         );
         self.log_host_budget();
     }
@@ -523,10 +534,11 @@ impl ExecutorOps for CardHost {
 
     fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
         let mut out = if self.has_prefix() {
-            let mut entries = self.prefix.catalog_for_path_with_bytes(
-                &self.stepper.device().step.prefix_path(),
-                |snap| (None, snap.payload_bytes()),
-            );
+            let mut entries = self
+                .prefix
+                .catalog_for_path_with_bytes(&self.stepper.device().step.prefix_path(), |snap| {
+                    (None, snap.payload_bytes())
+                });
             if let Some(disk) = &self.disk {
                 // Advertise only validated, namespace-matched disk entries that fit this load's
                 // session ceiling and are not already resident in host RAM. `restore_ms_hint`
@@ -631,6 +643,10 @@ impl ExecutorOps for CardHost {
             disk.cancel_async_promote();
         }
         self.drain_disk();
+    }
+
+    fn has_disk_tier(&self) -> bool {
+        self.disk.is_some()
     }
 
     fn start_async_disk_promote(

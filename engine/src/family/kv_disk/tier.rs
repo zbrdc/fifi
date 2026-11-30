@@ -20,6 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Prefix for the machine-readable JSON drain summary emitted on stderr at graceful stop.
+pub(crate) const DRAIN_OUTCOME_PREFIX: &str = "fifi: drain_outcome ";
+
 /// Bytes the engine thread copies out of a held slot per prefill piece.
 pub(crate) const PUMP_PREFILL_BYTES: usize = 64 << 20;
 /// Bytes copied per decode token.
@@ -486,10 +489,12 @@ impl DiskTier {
     ) {
         let label = self.label;
         if self.paused(Instant::now()) {
+            let unwritten = tips.len() + self.queued.len() + usize::from(self.copying.is_some());
             eprintln!(
                 "{label}: kv disk stop: writes are paused after repeated failures; {} unsaved entries stay in memory only",
                 tips.len() + self.queued.len()
             );
+            self.emit_drain_outcome(false, unwritten, 0, true, false, false, 0);
             return;
         }
         tips.retain(|held| !self.has(&held.key));
@@ -530,16 +535,53 @@ impl DiskTier {
     ) {
         let label = self.label;
         if self.paused(Instant::now()) {
+            let unwritten = self.queued.len() + usize::from(self.copying.is_some());
             eprintln!(
                 "{label}: kv disk stop: writes are paused after repeated failures; {} unsaved entries stay in memory only",
-                self.queued.len() + usize::from(self.copying.is_some())
+                unwritten
             );
+            self.emit_drain_outcome(false, unwritten, 0, true, false, false, 0);
             return;
         }
         for held in &mut self.queued {
             held.reason = Reason::Stop;
         }
         self.drain_loop(shape_of, hurry, bound_of, 0, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_drain_outcome(
+        &self,
+        complete: bool,
+        unwritten: usize,
+        dropped_on_stop: usize,
+        paused: bool,
+        timed_out: bool,
+        hurried: bool,
+        elapsed_ms: u64,
+    ) {
+        let persisted_entries = self.counters.watermark.entries
+            + self.counters.budget.entries
+            + self.counters.stop.entries;
+        let persisted_bytes =
+            self.counters.watermark.bytes + self.counters.budget.bytes + self.counters.stop.bytes;
+        eprintln!(
+            "{DRAIN_OUTCOME_PREFIX}{}",
+            serde_json::json!({
+                "label": self.label,
+                "complete": complete,
+                "persisted_entries": persisted_entries,
+                "persisted_bytes": persisted_bytes,
+                "disk_entries": self.cache.entry_count(),
+                "unwritten": unwritten,
+                "dropped": dropped_on_stop,
+                "paused": paused,
+                "timed_out": timed_out,
+                "hurried": hurried,
+                "failed": self.counters.failed,
+                "elapsed_ms": elapsed_ms,
+            })
+        );
     }
 
     fn drain_loop(
@@ -556,6 +598,7 @@ impl DiskTier {
                 "{label}: kv disk stop: no tip exists only in memory; to disk: {}",
                 self.counters.summary()
             );
+            self.emit_drain_outcome(true, 0, dropped, false, false, false, 0);
             return;
         }
         let remaining: u64 = self.queued.iter().map(|held| held.bytes).sum::<u64>()
@@ -580,10 +623,12 @@ impl DiskTier {
             self.pump(shape_of, PUMP_IDLE_BYTES);
             std::thread::sleep(Duration::from_millis(2));
         }
+        let elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         if self.pending() {
             if let Some(copying) = self.copying.take() {
                 self.cache.abort(&copying.job);
             }
+            let unwritten = self.queued.len() + self.finishing;
             eprintln!(
                 "{label}: kv disk stop: gave up after {:.1} s ({}) with {} saves unwritten; to disk: {}",
                 began.elapsed().as_secs_f64(),
@@ -592,8 +637,11 @@ impl DiskTier {
                 } else {
                     "the bound passed"
                 },
-                self.queued.len() + self.finishing,
+                unwritten,
                 self.counters.summary()
+            );
+            self.emit_drain_outcome(
+                false, unwritten, dropped, false, !hurried, hurried, elapsed_ms,
             );
         } else {
             eprintln!(
@@ -601,6 +649,7 @@ impl DiskTier {
                 began.elapsed().as_secs_f64(),
                 self.counters.summary()
             );
+            self.emit_drain_outcome(true, 0, dropped, false, false, false, elapsed_ms);
         }
     }
 

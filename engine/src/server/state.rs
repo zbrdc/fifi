@@ -153,6 +153,8 @@ pub(crate) struct AppState {
     serving_counters: Arc<super::nvml::ServingTokenCounters>,
     /// Opt-in 1 Hz read-only NVML sampler (`FIFI_NVML_TELEMETRY=1`), set once at startup.
     nvml: std::sync::OnceLock<Arc<super::nvml::NvmlSampler>>,
+    /// Opt-in single-GPU dynamic model residency manager (`residency` config block).
+    residency: Option<Arc<super::residency::ResidencyManager>>,
 }
 
 /// How long a GPU telemetry snapshot stays fresh.
@@ -251,7 +253,20 @@ impl AppState {
             telemetry: Mutex::new(None),
             serving_counters: Arc::new(super::nvml::ServingTokenCounters::new()),
             nvml: std::sync::OnceLock::new(),
+            residency: None,
         }
+    }
+
+    pub(crate) fn with_residency(
+        mut self,
+        residency: Arc<super::residency::ResidencyManager>,
+    ) -> Self {
+        self.residency = Some(residency);
+        self
+    }
+
+    pub(crate) fn residency(&self) -> Option<&Arc<super::residency::ResidencyManager>> {
+        self.residency.as_ref()
     }
 
     /// Builder: adds per-tenant API keys while keeping the primary API key.
@@ -540,6 +555,9 @@ impl AppState {
     }
 
     pub(crate) fn is_ready(&self) -> bool {
+        if self.residency.as_ref().is_some_and(|r| r.has_engines()) {
+            return true;
+        }
         self.engines()
             .iter()
             .any(|entry| matches!(entry.handle.state(), EngineState::Ready | EngineState::Busy))
@@ -712,9 +730,11 @@ impl AppState {
         &self.hf
     }
 
-    /// True when `id` names a served engine or a supervised worker.
+    /// True when `id` names a served engine, a supervised worker, or a residency-managed engine.
     pub(crate) fn engine_exists(&self, id: &str) -> bool {
-        self.engines().iter().any(|entry| entry.id == id) || self.workers.contains(id)
+        self.engines().iter().any(|entry| entry.id == id)
+            || self.workers.contains(id)
+            || self.residency.as_ref().is_some_and(|r| r.contains(id))
     }
 
     /// True when the runtime API — not the boot configuration —
@@ -889,6 +909,25 @@ impl AppState {
             match models.iter_mut().find(|candidate| candidate.id == model) {
                 Some(candidate) => candidate.engines.push(info),
                 None => models.push(Model::new(model, self.started, vec![info])),
+            }
+        }
+        if let Some(residency) = &self.residency {
+            let (managed, _) = residency.snapshot();
+            for row in managed {
+                let info = EngineInfo {
+                    id: row.id.clone(),
+                    model: row.model.clone(),
+                    state: row.state,
+                    load_stage: None,
+                    error: None,
+                };
+                match models
+                    .iter_mut()
+                    .find(|candidate| candidate.id == row.model)
+                {
+                    Some(candidate) => candidate.engines.push(info),
+                    None => models.push(Model::new(row.model, self.started, vec![info])),
+                }
             }
         }
         ModelList::new(models)

@@ -32,6 +32,7 @@ mod nvml;
 mod pieces;
 mod reply;
 mod reqlog;
+pub(crate) mod residency;
 mod responses;
 mod route_trace;
 mod router;

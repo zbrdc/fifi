@@ -663,9 +663,41 @@ fn proxy_target(state: &AppState, routed: &Routed) -> Option<Arc<WorkerView>> {
         .find(routed.engine.as_deref(), routed.model.as_deref())
 }
 
-/// The proxy middleware. A request whose routing names a supervised
-/// worker is forwarded to it whole — its own admission, loader,
-/// sessions and sampler serve it — and the worker's answer streams
+/// Resolves a residency-managed engine id for `(x-session, x-engine, model)` with the
+/// same binding rules as `proxy_target`.
+fn residency_target(
+    state: &AppState,
+    residency: &super::residency::ResidencyManager,
+    routed: &Routed,
+) -> Option<String> {
+    if let Some(session) = routed.session.as_deref() {
+        if let Some(bound) = state.session_binding(session) {
+            if !residency.contains(&bound) {
+                return None;
+            }
+            if let Some(engine) = routed.engine.as_deref()
+                && engine != bound
+            {
+                return None;
+            }
+            if let Some(model) = routed.model.as_deref()
+                && let Some(bound_model) = residency.model_of(&bound)
+                && model != bound_model
+            {
+                return None;
+            }
+            return Some(bound);
+        }
+        let target = residency.find_target(routed.engine.as_deref(), routed.model.as_deref())?;
+        state.bind_session(session, &target);
+        return Some(target);
+    }
+    residency.find_target(routed.engine.as_deref(), routed.model.as_deref())
+}
+
+/// The proxy middleware. A request whose routing names a residency-managed
+/// engine or a supervised worker is forwarded to it whole — its own admission,
+/// loader, sessions and sampler serve it — and the worker's answer streams
 /// back through the front. Every other request continues to the local
 /// handler with its body intact.
 pub(crate) async fn proxy_to_worker(
@@ -678,17 +710,46 @@ pub(crate) async fn proxy_to_worker(
         Ok(bytes) => bytes,
         Err(error) => return worker_error(StatusCode::BAD_REQUEST, &error.to_string()),
     };
-    let routed = route_fields(&body);
+    let mut routed = route_fields(&body);
+    if routed.session.is_none() {
+        routed.session = parts
+            .headers
+            .get("x-session")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+    }
+    if routed.engine.is_none() {
+        routed.engine = parts
+            .headers
+            .get("x-engine")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+    }
+    if let Some(residency) = state.residency()
+        && let Some(target_id) = residency_target(&state, residency, &routed)
+    {
+        let lease = match residency.ensure_resident(&target_id).await {
+            Ok(lease) => lease,
+            Err(error) => return worker_error(StatusCode::SERVICE_UNAVAILABLE, &error),
+        };
+        let view = lease.worker_view();
+        return forward(&view, &parts, body, Some(lease)).await;
+    }
     let Some(worker) = proxy_target(&state, &routed) else {
         return next.run(Request::from_parts(parts, Body::from(body))).await;
     };
-    forward(&worker, &parts, body).await
+    forward(&worker, &parts, body, None).await
 }
 
 /// Forward one request to its worker and stream the answer back. The
 /// worker's own auth is the front's secret, so the caller's key never
 /// reaches the child and the child's key never reaches the caller.
-async fn forward(worker: &WorkerView, parts: &axum::http::request::Parts, body: Bytes) -> Response {
+async fn forward(
+    worker: &WorkerView,
+    parts: &axum::http::request::Parts,
+    body: Bytes,
+    lease: Option<super::residency::ResidentLease>,
+) -> Response {
     let Some(addr) = worker.addr.as_deref() else {
         return worker_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -773,6 +834,7 @@ async fn forward(worker: &WorkerView, parts: &axum::http::request::Parts, body: 
     };
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     tokio::task::spawn_blocking(move || {
+        let _lease = lease;
         let mut reader = reader;
         let mut chunk = [0u8; 16 * 1024];
         loop {

@@ -165,12 +165,27 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
         let _inside_runtime = runtime.enter();
         shutdown_signal()
     };
-    let (engines, entries) = start_engines(&config)?;
-    if !cfg!(test) {
-        spawn_stage_reporter(&entries);
-    }
+    let (engines, entries, residency) = if config.residency.is_some() {
+        let manager = Arc::new(super::residency::ResidencyManager::from_config(&config)?);
+        if let Some(initial) = manager.initial_engine().map(str::to_string) {
+            let mgr = Arc::clone(&manager);
+            let _lease = runtime
+                .block_on(mgr.ensure_resident(&initial))
+                .map_err(StartupError)?;
+        }
+        (Vec::new(), Vec::new(), Some(manager))
+    } else {
+        let (engines, entries) = start_engines(&config)?;
+        if !cfg!(test) {
+            spawn_stage_reporter(&entries);
+        }
+        (engines, entries, None)
+    };
     let tenant_keys = config.tenant_keys(|name| std::env::var(name).ok())?;
     let mut state = AppState::new(&key, entries).with_tenant_keys(tenant_keys);
+    if let Some(manager) = residency {
+        state = state.with_residency(manager);
+    }
     if !cfg!(test) {
         state.hf().sweep_partials();
     }
@@ -982,7 +997,11 @@ const FAMILY_STARTERS: &[(&str, Starter, bool)] = &[
     (sensenova::FAMILY, start_sensenova, false),
     (raon1::serve::FAMILY, start_raon1, false),
     (crate::family::inkling2::FAMILY, start_inkling2, false),
-    (crate::family::step::metal_serve::MELLUM_FAMILY, start_mellum, false),
+    (
+        crate::family::step::metal_serve::MELLUM_FAMILY,
+        start_mellum,
+        false,
+    ),
     (fake::FAMILY, start_fake, false),
 ];
 
@@ -1204,11 +1223,16 @@ pub(crate) async fn serve(
     .await
     .map_err(|error| StartupError(format!("server failure: {error}")));
     served?;
-    // The supervised workers are this server's own processes: a server
-    // that stops takes their memory off the card with it.
-    tokio::task::spawn_blocking(move || state.workers().stop_all())
-        .await
-        .map_err(|error| StartupError(format!("stopping the supervised workers: {error}")))
+    // The supervised workers and residency-managed workers are this server's own processes:
+    // a server that stops takes their memory off the card with it after draining checkpoints.
+    tokio::task::spawn_blocking(move || {
+        state.workers().stop_all();
+        if let Some(residency) = state.residency() {
+            residency.stop_all();
+        }
+    })
+    .await
+    .map_err(|error| StartupError(format!("stopping the supervised workers: {error}")))
 }
 
 /// The call needs a running Tokio runtime. A signal that arrives before the first poll is not
@@ -1278,8 +1302,10 @@ mod tests {
             prefix_reuse,
             sample_trace: false,
             supervised_engines: false,
+            residency: None,
             web_dir: None,
             engines,
+            raw_engines: Vec::new(),
         }
     }
 

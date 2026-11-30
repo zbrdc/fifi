@@ -374,6 +374,10 @@ pub(crate) trait ExecutorOps {
     fn background_step(&mut self) {}
     /// Finishes the background work before the engine thread ends, within a bound.
     fn background_drain(&mut self) {}
+    /// True when this executor persists prefix snapshots to a durable disk tier (`kv_disk`).
+    fn has_disk_tier(&self) -> bool {
+        false
+    }
     /// Starts an off-thread NVMe read + verification into the host `PrefixStore` when disk holds
     /// a longer prefix of `prompt` than RAM, keeping disk I/O off the active decode worker.
     fn start_async_disk_promote(
@@ -1139,21 +1143,22 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         let need = usize::try_from(incoming).unwrap_or(usize::MAX);
         let model = &mut self.model;
         let fed = model.fed();
-        let saved = st.save_prefix_budgeted(&mut reuse.store, key, path, fed, kind, budget, || {
-            admit(need)?;
-            let kept = model.keep()?;
-            let taps = model.snapshot_taps();
-            if let Some(ref snap) = taps
-                && snap.total_rows() != kept.rows
-            {
-                return Err(EngError::BadRequest(format!(
-                    "tap snapshot rows {} differ from kept state rows {}",
-                    snap.total_rows(),
-                    kept.rows
-                )));
-            }
-            Ok(SpecKept { kept, taps })
-        })?;
+        let saved =
+            st.save_prefix_budgeted(&mut reuse.store, key, path, fed, kind, budget, || {
+                admit(need)?;
+                let kept = model.keep()?;
+                let taps = model.snapshot_taps();
+                if let Some(ref snap) = taps
+                    && snap.total_rows() != kept.rows
+                {
+                    return Err(EngError::BadRequest(format!(
+                        "tap snapshot rows {} differ from kept state rows {}",
+                        snap.total_rows(),
+                        kept.rows
+                    )));
+                }
+                Ok(SpecKept { kept, taps })
+            })?;
         if saved
             && let Some(disk_tier) = reuse.disk_tier.as_mut()
             && disk_tier.would_spill(key)
@@ -1207,9 +1212,7 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
                     snap.recurrent_kept()
                 };
                 let taps = self.model.snapshot_taps();
-                let valid_taps = taps
-                    .as_ref()
-                    .is_none_or(|t| t.total_rows() == kept.rows);
+                let valid_taps = taps.as_ref().is_none_or(|t| t.total_rows() == kept.rows);
                 if valid_taps {
                     let entry = SpecKept { kept, taps };
                     let incoming = entry.bytes();
@@ -1311,10 +1314,7 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
 
 /// Dispatches between a default plain executor and an opt-in speculative executor without dynamic
 /// dispatch or touching the plain path's CUDA graph replay or prefix-reuse behavior.
-#[allow(
-    dead_code,
-    reason = "constructed by CPU and CUDA serving and tests"
-)]
+#[allow(dead_code, reason = "constructed by CPU and CUDA serving and tests")]
 pub(crate) enum EitherExecutor<A, B> {
     Plain(A),
     Spec(B),
@@ -2311,7 +2311,8 @@ mod tests {
             if self.tokens.is_empty() {
                 return Some(self.layout.recurrent_exact_bytes().max(1) as u64);
             }
-            let shape = crate::family::step::snapshot::SnapshotShape::from_layout(&self.layout, 0).ok()?;
+            let shape =
+                crate::family::step::snapshot::SnapshotShape::from_layout(&self.layout, 0).ok()?;
             let total = shape.bytes(self.tokens.len()).ok()?;
             Some(total as u64)
         }
@@ -2412,9 +2413,9 @@ mod tests {
 
     #[test]
     fn serial_decode_with_disk_tier_spills_survives_ram_eviction_and_promotes_on_restore() {
-        use crate::family::step::state_disk::StepDiskStats;
         use crate::family::kv_format::{KvFormat, KvRowShape};
         use crate::family::step::layout::StepStateLayout;
+        use crate::family::step::state_disk::StepDiskStats;
 
         let dir = tempfile::tempdir().unwrap();
         let layout = StepStateLayout::builder(4_096)
@@ -2500,9 +2501,9 @@ mod tests {
     #[test]
     fn serial_decode_disk_tier_shortens_checkpoint_under_tight_ram_admission_and_survives_restart()
     {
-        use crate::family::step::state_disk::StepDiskStats;
         use crate::family::kv_format::{KvFormat, KvRowShape};
         use crate::family::step::layout::StepStateLayout;
+        use crate::family::step::state_disk::StepDiskStats;
         use std::sync::atomic::AtomicUsize;
 
         static TIGHT_ADMIT_LIMIT: AtomicUsize = AtomicUsize::new(0);

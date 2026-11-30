@@ -77,7 +77,34 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
         }
         engines.push(row);
     }
-    Json(serde_json::json!({ "engines": engines }))
+    let mut response = serde_json::json!({ "engines": engines });
+    if let Some(residency) = state.residency() {
+        let (managed, summary) = residency.snapshot();
+        let list = response["engines"].as_array_mut().expect("engines array");
+        for item in managed {
+            let mut row = serde_json::json!({
+                "id": item.id,
+                "model": item.model,
+                "family": item.family,
+                "model_dir": item.model_dir.display().to_string(),
+                "state": item.state,
+                "context_limit": item.context_limit.unwrap_or(0),
+                "runtime_added": false,
+                "memory_held_until_restart": false,
+                "supervised": true,
+                "managed": true,
+                "resident": item.resident,
+                "residency_state": item.residency_state,
+                "load_count": item.load_count,
+            });
+            if let Some(error) = item.error {
+                row["error"] = serde_json::json!({ "message": error });
+            }
+            list.push(row);
+        }
+        response["residency"] = serde_json::json!(summary);
+    }
+    Json(response)
 }
 
 #[derive(Deserialize)]

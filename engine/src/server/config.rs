@@ -76,7 +76,9 @@ pub(crate) fn gguf_architecture_note(architecture: &str) -> Option<&'static str>
         }
         "nemotron_h_moe" => "the Nemotron entry needs an options block: write a --config file",
         SENSENOVA_ARCH => "SenseNova CPU serving is experimental; pass --family sensenova",
-        "mellum" => "Mellum 2.1 Metal serving is opt-in; pass --family mellum2_1 with FIFI_MELLUM_METAL=1",
+        "mellum" => {
+            "Mellum 2.1 Metal serving is opt-in; pass --family mellum2_1 with FIFI_MELLUM_METAL=1"
+        }
         "dflash" => "a draft model for speculative decoding, not a model to serve on its own",
         "clip" => {
             "a vision projector (mmproj), not a language model: name the model file beside it"
@@ -132,12 +134,54 @@ pub(crate) struct Config {
     /// family still loads in-process whatever this key says.
     #[serde(default)]
     pub(crate) supervised_engines: bool,
+    /// Opt-in dynamic single-GPU model residency policy (default: absent / disabled).
+    /// When set, configured engines run in supervised worker processes with at most
+    /// `max_resident` models loaded on the GPU simultaneously, draining checkpoints to disk
+    /// and verifying VRAM release before loading the next model.
+    #[serde(default)]
+    pub(crate) residency: Option<ResidencyOptions>,
     /// The built web frontend to serve at `/` (`web/dist` after
     /// `npm run build`). Absent: no frontend routes, as before. The
     /// shell and its hashed assets are public like `/health`; every API
     /// route keeps its authentication.
     pub(crate) web_dir: Option<PathBuf>,
     pub(crate) engines: Vec<EngineConfig>,
+    /// Original JSON objects for each entry in `engines`, preserved verbatim from `from_file`
+    /// so supervised residency workers start with the exact configured options and LoadIdentity.
+    #[serde(skip)]
+    pub(crate) raw_engines: Vec<serde_json::Value>,
+}
+
+const fn default_residency_drain_timeout_secs() -> u64 {
+    120
+}
+
+const fn default_residency_load_timeout_secs() -> u64 {
+    300
+}
+
+const fn default_residency_vram_tolerance_mib() -> u64 {
+    256
+}
+
+/// Opt-in single-GPU dynamic model residency policy.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResidencyOptions {
+    /// Maximum models simultaneously resident on the GPU (first slice requires `1`).
+    pub(crate) max_resident: usize,
+    /// Bounded wait for graceful durability drain and worker exit before forcing termination.
+    #[serde(default = "default_residency_drain_timeout_secs")]
+    pub(crate) drain_timeout_secs: u64,
+    /// Bounded wait for a newly spawned worker to report ready.
+    #[serde(default = "default_residency_load_timeout_secs")]
+    pub(crate) load_timeout_secs: u64,
+    /// Optional configured engine id to pre-load at startup; omitted starts all engines dormant.
+    #[serde(default)]
+    pub(crate) initial_engine: Option<String>,
+    /// Allowed VRAM drift above pre-load baseline after unload verification (MiB).
+    #[serde(default = "default_residency_vram_tolerance_mib")]
+    pub(crate) vram_tolerance_mib: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -339,6 +383,11 @@ impl Config {
             .map_err(|error| StartupError(format!("cannot read {}: {error}", path.display())))?;
         let mut config: Config = serde_json::from_str(&text)
             .map_err(|error| StartupError(format!("cannot parse {}: {error}", path.display())))?;
+        if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(items) = raw.get("engines").and_then(serde_json::Value::as_array)
+        {
+            config.raw_engines = items.clone();
+        }
         config.resolve_tokenizer_dirs()?;
         config.fold_kv_cache()?;
         config.check()?;
@@ -510,6 +559,29 @@ impl Config {
         }
         if self.engines.is_empty() {
             errors.push("engines must list at least one engine".to_string());
+        }
+        if let Some(residency) = &self.residency {
+            if residency.max_resident != 1 {
+                errors.push(
+                    "residency.max_resident must be 1 for single-GPU dynamic residency".to_string(),
+                );
+            }
+            if !(1..=600).contains(&residency.drain_timeout_secs) {
+                errors.push("residency.drain_timeout_secs must be between 1 and 600".to_string());
+            }
+            if !(5..=900).contains(&residency.load_timeout_secs) {
+                errors.push("residency.load_timeout_secs must be between 5 and 900".to_string());
+            }
+            if residency.vram_tolerance_mib > 16384 {
+                errors.push("residency.vram_tolerance_mib must be at most 16384".to_string());
+            }
+            if let Some(initial) = &residency.initial_engine
+                && !self.engines.iter().any(|engine| &engine.id == initial)
+            {
+                errors.push(format!(
+                    "residency.initial_engine {initial} does not match any configured engine id"
+                ));
+            }
         }
         for (index, engine) in self.engines.iter().enumerate() {
             if engine.id.is_empty() {
