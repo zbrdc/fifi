@@ -35,14 +35,14 @@ use crate::family::step::replay::Replay;
 use crate::family::step::rows::{Map, Rows, StepIo};
 use crate::family::step::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
 use crate::family::step::snapshot::{SnapshotShape, StateSnapshot};
-use crate::family::step::state::{SnapshotStage, State};
+use crate::family::step::state::{AsyncSnapshotImport, SnapshotStage, State};
 use crate::family::step::stepper::ShortlistIo;
 use crate::family::step::tail::{Tail, f32_bytes, f32_values, read_logits_row};
 use crate::family::step::walk::{self, ChunkStep, Half};
 use crate::family::step::{delta, ffn, head, keep, moe, site};
 use crate::kernels::cuda::resident::block_ops::{BlockOp, MLA_GROUP};
 use crate::kernels::cuda::resident::step_params::{OFFSET_POS, STEP_PARAMS_BYTES, StepParams};
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceStream};
 use crate::weights::GgufType;
 use crate::weights::dequantize;
 
@@ -256,6 +256,33 @@ impl Scratch {
     }
 }
 
+/// One pooled sequence's carried Raon-1 device state (18 DeltaNet recurrent buffers, 7 single-plane
+/// F16 MLA caches, 32-byte `StepParams`, and captured single-row CUDA graphs).
+pub(crate) struct Raon1Part {
+    // Declaration order is drop order: recorded graphs drop before the state and params buffers
+    // whose device addresses they bake in.
+    decode_replay: Replay<usize>,
+    tail_replay: Replay<usize>,
+    tail_vocab: usize,
+    state: State,
+    params: DeviceBuffer,
+    cells: usize,
+    pub(crate) fed: usize,
+    pub(crate) failed: bool,
+}
+
+impl Raon1Part {
+    /// Allocated MLA latent cache rows held by this sequence part.
+    pub(crate) fn cells(&self) -> usize {
+        self.cells
+    }
+
+    /// Logical positions consumed by this sequence part.
+    pub(crate) fn fed(&self) -> usize {
+        self.fed
+    }
+}
+
 pub(crate) struct Raon1Device {
     // Recorded graphs drop before any buffer or context they reference.
     decode_replay: Replay<usize>,
@@ -263,6 +290,9 @@ pub(crate) struct Raon1Device {
     tail_vocab: usize,
     ctx: CudaContext,
     stream: DeviceStream,
+    /// Dedicated copy stream and handoff event for non-blocking background H2D snapshot restores.
+    copy_handoff: RefCell<Option<DeviceEvent>>,
+    copy_stream: RefCell<Option<DeviceStream>>,
     weights: CudaWeights,
     model: Raon1Model,
     spec: Raon1Spec,
@@ -276,9 +306,13 @@ pub(crate) struct Raon1Device {
     state: State,
     /// Lazily allocated 16 MiB double-buffered pinned host staging for snapshot export/import.
     snapshot_stage: RefCell<Option<SnapshotStage>>,
+    /// True while an incremental copy-stream H2D restore exclusively owns `snapshot_stage`.
+    snapshot_stage_busy: Cell<bool>,
     params: DeviceBuffer,
     tail: Option<Tail>,
     cells: usize,
+    /// Maximum positions one sequence may grow to (equals `cells` in single-session mode).
+    ceiling: usize,
     vocab: usize,
     trace: RefCell<Option<Vec<Stage>>>,
     /// Rows of the chunk being walked, for the trace.
@@ -307,6 +341,25 @@ impl Raon1Device {
     pub(crate) fn load(
         path: &Path,
         context_limit: Option<usize>,
+        announce: &mut dyn FnMut(usize),
+    ) -> Result<Self, EngError> {
+        Self::load_inner(path, context_limit, false, announce)
+    }
+
+    /// Like [`Self::load`], reserving the planned `ceiling` cell budget while allocating only
+    /// `INITIAL_CELLS` on the initial idle part so pooled sessions lease VRAM dynamically.
+    pub(crate) fn load_pooled(
+        path: &Path,
+        context_limit: Option<usize>,
+        announce: &mut dyn FnMut(usize),
+    ) -> Result<Self, EngError> {
+        Self::load_inner(path, context_limit, true, announce)
+    }
+
+    fn load_inner(
+        path: &Path,
+        context_limit: Option<usize>,
+        pooled: bool,
         announce: &mut dyn FnMut(usize),
     ) -> Result<Self, EngError> {
         let model = open_raon_1_mini_preview(path, None)?;
@@ -431,8 +484,16 @@ impl Raon1Device {
             None
         };
         let sc = scratch(&OnDevice(&ctx), vocab, fixup)?;
-        let state = State::from_layout(&Zeroed(OnDevice(&ctx)), &state_layout(spec, cells)?)?;
+        let ceiling = cells;
+        let initial_cells = if pooled {
+            crate::family::cell_pool::INITIAL_CELLS.min(ceiling)
+        } else {
+            ceiling
+        };
+        let state =
+            State::from_layout(&Zeroed(OnDevice(&ctx)), &state_layout(spec, initial_cells)?)?;
         let params = ctx.allocate(STEP_PARAMS_BYTES)?;
+        params.write_at(&stream, 0, &[0u8; STEP_PARAMS_BYTES])?;
         let tail = Tail::open_chunks(
             &ctx,
             model.weights(),
@@ -446,6 +507,8 @@ impl Raon1Device {
             tail_vocab: 0,
             ctx,
             stream,
+            copy_handoff: RefCell::new(None),
+            copy_stream: RefCell::new(None),
             weights,
             model,
             spec,
@@ -456,9 +519,11 @@ impl Raon1Device {
             sc,
             state,
             snapshot_stage: RefCell::new(None),
+            snapshot_stage_busy: Cell::new(false),
             params,
             tail,
-            cells,
+            cells: initial_cells,
+            ceiling,
             vocab,
             trace: RefCell::new(None),
             rows: Cell::new(0),
@@ -470,9 +535,14 @@ impl Raon1Device {
         })
     }
 
-    /// Positions the latent cache holds.
+    /// Positions the active latent cache holds.
     pub(crate) fn cells(&self) -> usize {
         self.cells
+    }
+
+    /// Maximum positions one session may grow to (equals [`Self::cells`] in single-session mode).
+    pub(crate) fn ceiling_cells(&self) -> usize {
+        self.ceiling
     }
 
     pub(crate) fn vocab(&self) -> usize {
@@ -548,6 +618,9 @@ impl Raon1Device {
         &self,
         f: impl FnOnce(&mut SnapshotStage) -> Result<T, EngError>,
     ) -> Option<Result<T, EngError>> {
+        if self.snapshot_stage_busy.get() {
+            return None;
+        }
         let mut slot = self.snapshot_stage.borrow_mut();
         if slot.is_none() {
             match SnapshotStage::new(&self.ctx) {
@@ -556,6 +629,196 @@ impl Raon1Device {
             }
         }
         slot.as_mut().map(f)
+    }
+
+    /// Exact device bytes required by one pooled [`Raon1Part`] holding `cells` MLA positions
+    /// (18 DeltaNet conv/record buffers + 7 single-plane F16 MLA caches + `StepParams`).
+    pub(crate) fn part_bytes_at(&self, cells: usize) -> u64 {
+        self.kept_bytes()
+            .saturating_add(cells as u64 * KV_BYTES_PER_POSITION)
+            .saturating_add(STEP_PARAMS_BYTES as u64)
+    }
+
+    /// Current free device VRAM bytes on the loaded CUDA card, when readable.
+    pub(crate) fn free_device_bytes(&self) -> Option<u64> {
+        self.ctx
+            .memory_info()
+            .ok()
+            .and_then(|info| u64::try_from(info.free).ok())
+    }
+
+    /// Synchronizes the compute stream before dropping an inactive [`Raon1Part`].
+    pub(crate) fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
+        self.stream.synchronize()
+    }
+
+    /// Allocates a freshly zeroed [`Raon1Part`] holding `cells` MLA positions and all 18 DeltaNet
+    /// recurrent states.
+    pub(crate) fn new_part(&mut self, cells: usize) -> Result<Raon1Part, EngError> {
+        if cells == 0 || cells > self.ceiling {
+            return Err(EngError::BadRequest(format!(
+                "raon1: new_part cells={cells} outside 1..={}",
+                self.ceiling
+            )));
+        }
+        let state = State::from_layout(&Zeroed(OnDevice(&self.ctx)), &state_layout(self.spec, cells)?)?;
+        let params = self.ctx.allocate(STEP_PARAMS_BYTES)?;
+        params.write_at(&self.stream, 0, &[0u8; STEP_PARAMS_BYTES])?;
+        Ok(Raon1Part {
+            decode_replay: Replay::default(),
+            tail_replay: Replay::default(),
+            tail_vocab: 0,
+            state,
+            params,
+            cells,
+            fed: 0,
+            failed: false,
+        })
+    }
+
+    /// Exchanges the active sequence's carried device state and graphs with `part` (pure host
+    /// handle swap; zero device work).
+    pub(crate) fn swap_part(&mut self, part: &mut Raon1Part) {
+        std::mem::swap(&mut self.decode_replay, &mut part.decode_replay);
+        std::mem::swap(&mut self.tail_replay, &mut part.tail_replay);
+        std::mem::swap(&mut self.tail_vocab, &mut part.tail_vocab);
+        std::mem::swap(&mut self.state, &mut part.state);
+        std::mem::swap(&mut self.params, &mut part.params);
+        std::mem::swap(&mut self.cells, &mut part.cells);
+        self.sc.core.cur.set(0);
+    }
+
+    /// Reallocates an inactive [`Raon1Part`]'s 7 MLA latent planes to `new_cells` rows, preserving
+    /// all 18 DeltaNet recurrent buffers and the first `part.fed` MLA positions. Destroys recorded
+    /// CUDA graphs before releasing the old buffers.
+    pub(crate) fn grow_part(&mut self, part: &mut Raon1Part, new_cells: usize) -> Result<(), EngError> {
+        if new_cells < part.fed || new_cells == 0 || new_cells > self.ceiling {
+            return Err(EngError::BadRequest(format!(
+                "raon1: grow_part target {new_cells} invalid for fed={} (allowed 1..={})",
+                part.fed, self.ceiling
+            )));
+        }
+        self.stream.synchronize()?;
+        let layout = state_layout(self.spec, new_cells)?;
+        let grown = part
+            .state
+            .grow_cuda(&self.ctx, &self.stream, &layout, part.fed)?;
+        self.stream.synchronize()?;
+        // Destroy recorded graphs before releasing old device buffers.
+        part.decode_replay = Replay::default();
+        part.tail_replay = Replay::default();
+        part.state = grown;
+        part.cells = new_cells;
+        Ok(())
+    }
+
+    /// Lazily prepares the bounded 16 MiB pinned stage, dedicated copy stream, and handoff event
+    /// for incremental copy-stream H2D restoration into an inactive [`Raon1Part`].
+    pub(crate) fn ensure_async_h2d_ready(&self) -> Result<bool, EngError> {
+        if self.snapshot_stage_busy.get() {
+            return Ok(false);
+        }
+        {
+            let mut stage_slot = self.snapshot_stage.borrow_mut();
+            if stage_slot.is_none() {
+                match SnapshotStage::new(&self.ctx) {
+                    Ok(stage) => *stage_slot = Some(stage),
+                    Err(_) => return Ok(false),
+                }
+            }
+        }
+        {
+            let mut cs = self.copy_stream.borrow_mut();
+            if cs.is_none() {
+                *cs = Some(self.ctx.stream()?);
+            }
+        }
+        {
+            let mut ev = self.copy_handoff.borrow_mut();
+            if ev.is_none() {
+                *ev = Some(self.ctx.event()?);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Starts an incremental copy-stream H2D restore of `snap` directly into an inactive
+    /// [`Raon1Part`] while active sequences continue decoding on `self.stream`.
+    pub(crate) fn begin_part_h2d_restore(
+        &self,
+        part: &Raon1Part,
+        snap: &StateSnapshot,
+    ) -> Result<AsyncSnapshotImport, EngError> {
+        let imp = part.state.begin_cuda_snapshot_import_async(snap)?;
+        if let (Some(copy_stream), Some(handoff)) = (
+            self.copy_stream.borrow().as_ref(),
+            self.copy_handoff.borrow().as_ref(),
+        ) {
+            self.stream.record(handoff)?;
+            copy_stream.wait(handoff)?;
+        }
+        self.snapshot_stage_busy.set(true);
+        Ok(imp)
+    }
+
+    /// Advances an active copy-stream H2D restore on an inactive [`Raon1Part`] by at most
+    /// `max_chunks` pinned chunks, fencing `self.stream` behind `copy_stream` upon completion.
+    pub(crate) fn step_part_h2d_restore(
+        &self,
+        part: &mut Raon1Part,
+        imp: &mut AsyncSnapshotImport,
+        max_chunks: usize,
+        blocking: bool,
+    ) -> Result<bool, EngError> {
+        let cs_ref = self.copy_stream.borrow();
+        let ev_ref = self.copy_handoff.borrow();
+        let mut stage_ref = self.snapshot_stage.borrow_mut();
+        let (Some(copy_stream), Some(handoff), Some(stage)) =
+            (cs_ref.as_ref(), ev_ref.as_ref(), stage_ref.as_mut())
+        else {
+            self.snapshot_stage_busy.set(false);
+            return Err(EngError::BadRequest(
+                "raon1: async H2D restore stepped without initialized copy stream or stage".into(),
+            ));
+        };
+        let done = match imp.step(&part.state, &self.ctx, copy_stream, stage, max_chunks, blocking) {
+            Ok(done) => done,
+            Err(err) => {
+                imp.abort(&part.state, copy_stream, &self.stream, handoff, stage);
+                part.fed = 0;
+                part.failed = false;
+                self.snapshot_stage_busy.set(false);
+                return Err(err);
+            }
+        };
+        if done {
+            copy_stream.record(handoff)?;
+            self.stream.wait(handoff)?;
+            part.fed = imp.fed();
+            part.failed = false;
+            self.snapshot_stage_busy.set(false);
+        }
+        Ok(done)
+    }
+
+    /// Cancels an active copy-stream H2D restore on an inactive [`Raon1Part`], draining pending
+    /// pinned transfers, fencing `self.stream`, resetting `part.state`, and releasing the stage.
+    pub(crate) fn abort_part_h2d_restore(
+        &self,
+        part: &mut Raon1Part,
+        imp: &mut AsyncSnapshotImport,
+    ) {
+        let cs_ref = self.copy_stream.borrow();
+        let ev_ref = self.copy_handoff.borrow();
+        let mut stage_ref = self.snapshot_stage.borrow_mut();
+        if let (Some(copy_stream), Some(handoff), Some(stage)) =
+            (cs_ref.as_ref(), ev_ref.as_ref(), stage_ref.as_mut())
+        {
+            imp.abort(&part.state, copy_stream, &self.stream, handoff, stage);
+        }
+        part.fed = 0;
+        part.failed = false;
+        self.snapshot_stage_busy.set(false);
     }
 
     /// Exports the 18 DeltaNet recurrent buffers and first `fed` positions of all 7 MLA latent

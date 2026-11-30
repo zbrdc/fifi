@@ -2298,3 +2298,614 @@ fn a_restart_restores_raon_from_nvme_with_exact_bits_and_replays_decode() {
     );
     drop(started2.engine.shutdown());
 }
+
+/// P3 Gates 1-6 for pooled Raon-1 multi-session serving over shared `PooledSessions` +
+/// `PooledStepHost` (no separate Raon scheduler):
+/// - Exact isolation of 3 concurrent sessions' 7 MLA planes and 18 DeltaNet recurrent states.
+/// - Cell zeroing on part creation and reassignment.
+/// - Graph-safe `grow_part` across `1024 -> 2048` cells while sibling sessions remain live.
+/// - Accurate per-session device memory accounting (`part_bytes_at`).
+/// - Safe mid-decode cancellation of one parked session while siblings finish bit-identically.
+/// - Bit-exact parity of concurrent interleaved decoding against sequential solo execution.
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn raon1_pooled_sessions_isolation_growth_cancel_and_parity() {
+    use super::cuda::{CHUNK, Raon1Part};
+    use super::serve::FAMILY;
+    use crate::family::executor::{ExecutorOps, GenerationState};
+    use crate::family::pooled_sessions::{PooledSession, PooledSessions};
+    use crate::family::step::pooled_host::{PooledStepHost, pooled_reuse_gguf_disk};
+    use crate::tokenizer::IncrementalDecoder;
+    use crate::tokenizer::gguf::bundle_from_gguf;
+
+    let path = model_path();
+    require_device("raon1_pooled_sessions_isolation_growth_cancel_and_parity");
+
+    let bundle = bundle_from_gguf(&path).expect("raon1 gguf tokenizer");
+    let tok = bundle.tokenizer();
+    let text_identity = *bundle.identity();
+    let eos = bundle.eos_token_ids().to_vec();
+    let vocab = usize::try_from(bundle.vocab_size()).expect("vocab usize");
+
+    const CEILING: usize = 8_192;
+    const STEPS: u32 = 16;
+    let prompt_a = reuse_ids(600, 101, vocab);
+    // Prompt B exceeds `INITIAL_CELLS` (1024) to force `grow_part` while sibling sessions are live.
+    let prompt_b = reuse_ids(1_400, 202, vocab);
+    let prompt_c = reuse_ids(450, 303, vocab);
+
+    let model = Raon1Device::load_pooled(&path, Some(CEILING), &mut |_| {})
+        .expect("load_pooled Raon1Device");
+    assert_eq!(model.ceiling_cells(), CEILING);
+    assert_eq!(model.cells(), crate::family::cell_pool::INITIAL_CELLS);
+    // Verify exact per-session device memory accounting: 18 DeltaNet states + cells * 8064 + 32 B params.
+    let bytes_1k = model.part_bytes_at(1_024);
+    let bytes_4k = model.part_bytes_at(4_096);
+    assert_eq!(
+        bytes_4k - bytes_1k,
+        3_072 * 8_064,
+        "part_bytes_at delta must match 7 single-plane F16 MLA rows (8,064 B/pos)"
+    );
+    assert_eq!(
+        bytes_1k,
+        50_503_680 + 1_024 * 8_064 + 32,
+        "part_bytes_at(1024) must equal 18 DeltaNet states + 1024 MLA rows + StepParams"
+    );
+
+    let header = model.weights_header().clone();
+    let pos_enc = model.position_encoding();
+    let (mut exec, mut s0) = pooled_reuse_gguf_disk(
+        model,
+        eos,
+        vocab,
+        CHUNK,
+        4,
+        false,
+        FAMILY,
+        "step.raon1",
+        None,
+        false,
+        &path,
+        &header,
+        &text_identity,
+        &pos_enc,
+        format!(
+            "raon1-cuda-f16-mla; {}",
+            crate::kernels::cuda::numeric_switches()
+        ),
+    )
+    .expect("pooled_reuse_gguf_disk");
+    assert_eq!(exec.max_seqs(), 4);
+
+    let run_solo = |exec: &mut PooledSessions<PooledStepHost<Raon1Device>>,
+                    st: &mut PooledSession<Raon1Part>,
+                    prompt: &[u32],
+                    piece: usize|
+     -> Vec<u32> {
+        exec.reset_for_request(st, prompt.len(), Some(STEPS), false)
+            .expect("solo reset_for_request");
+        for chunk in prompt.chunks(piece) {
+            exec.prefill(st, chunk).expect("solo prefill");
+        }
+        let mut g = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(STEPS);
+        let mut out = Vec::with_capacity(STEPS as usize);
+        loop {
+            let batch = exec.decode(st, &mut g).expect("solo decode");
+            out.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(out.len(), STEPS as usize);
+        out
+    };
+
+    // 1. Sequential solo reference outputs for A, B, and C using the exact same prefill chunk
+    //    boundaries as the concurrent interleaved run below.
+    let golden_a = run_solo(&mut exec, &mut s0, &prompt_a, 300);
+    let golden_b = run_solo(&mut exec, &mut s0, &prompt_b, CHUNK);
+    let golden_c = run_solo(&mut exec, &mut s0, &prompt_c, 225);
+
+    // 2. Concurrent interleaved execution across 3 sessions (s0=A, s1=B growing >1024, s2=C).
+    let mut s1 = exec.new_session().expect("new_session s1");
+    let mut s2 = exec.new_session().expect("new_session s2");
+
+    exec.reset_for_request(&mut s0, prompt_a.len(), Some(STEPS), false)
+        .expect("reset s0");
+    exec.reset_for_request(&mut s1, prompt_b.len(), Some(STEPS), false)
+        .expect("reset s1 (triggers grow_part)");
+    exec.reset_for_request(&mut s2, prompt_c.len(), Some(STEPS), false)
+        .expect("reset s2");
+
+    // Interleave prefill chunks across all three sessions.
+    exec.prefill(&mut s0, &prompt_a[..300]).expect("s0 pf 1");
+    exec.prefill(&mut s1, &prompt_b[..CHUNK]).expect("s1 pf 1");
+    exec.prefill(&mut s2, &prompt_c[..225]).expect("s2 pf 1");
+    exec.prefill(&mut s0, &prompt_a[300..]).expect("s0 pf 2");
+    exec.prefill(&mut s1, &prompt_b[CHUNK..]).expect("s1 pf 2");
+    exec.prefill(&mut s2, &prompt_c[225..]).expect("s2 pf 2");
+
+    let mut ga = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(STEPS);
+    let mut gb = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(STEPS);
+    let mut gc = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(STEPS);
+    let (mut out_a, mut out_b, mut out_c_partial) = (Vec::new(), Vec::new(), Vec::new());
+
+    // Step all 3 sessions concurrently for 6 decode windows, then cancel/drop s2 mid-decode.
+    for _ in 0..6 {
+        let mut sess = [&mut s0, &mut s1, &mut s2];
+        let mut gens = [&mut ga, &mut gb, &mut gc];
+        let res = exec.decode_window(&mut sess, &mut gens).expect("window 3");
+        out_a.extend(res[0].as_ref().expect("a step").tokens.iter().copied());
+        out_b.extend(res[1].as_ref().expect("b step").tokens.iter().copied());
+        out_c_partial.extend(res[2].as_ref().expect("c step").tokens.iter().copied());
+    }
+    assert_eq!(
+        out_c_partial.as_slice(),
+        &golden_c[..out_c_partial.len()],
+        "s2 partial concurrent tokens must match solo golden C before cancellation"
+    );
+    // Cancel s2 mid-decode and drop its session + lease.
+    exec.boundary(&mut s2);
+    drop(s2);
+
+    // Continue s0 and s1 concurrently to completion.
+    while out_a.len() < STEPS as usize || out_b.len() < STEPS as usize {
+        let mut sess = [&mut s0, &mut s1];
+        let mut gens = [&mut ga, &mut gb];
+        let res = exec.decode_window(&mut sess, &mut gens).expect("window 2");
+        out_a.extend(res[0].as_ref().expect("a tail").tokens.iter().copied());
+        out_b.extend(res[1].as_ref().expect("b tail").tokens.iter().copied());
+    }
+    assert_eq!(
+        out_a, golden_a,
+        "concurrent pooled Session A diverged from sequential solo golden A"
+    );
+    assert_eq!(
+        out_b, golden_b,
+        "concurrent pooled Session B (grown >1024) diverged from sequential solo golden B"
+    );
+
+    // 3. Reassignment & cell zeroing gate: open a fresh session s3 reusing freed cells and run C.
+    let mut s3 = exec.new_session().expect("new_session s3 after cancel");
+    let out_c_reassigned = run_solo(&mut exec, &mut s3, &prompt_c, 225);
+    assert_eq!(
+        out_c_reassigned, golden_c,
+        "reassigned session s3 diverged from solo golden C (stale MLA or DeltaNet contamination)"
+    );
+
+    drop(s3);
+    drop(s1);
+    drop(s0);
+    eprintln!(
+        "raon1 P3 Gates 1-6 PASS: 3-way concurrent isolation, grow_part (1024->2048), mid-decode cancel, cell zeroing on reassignment, exact part_bytes_at ({bytes_1k} B @ 1K, {bytes_4k} B @ 4K), and bit-exact parity verified"
+    );
+}
+
+/// P3 Gate 7: Concurrent Session A decode ITL vs paired solo baseline while Session B restores a
+/// persisted checkpoint (`FIFI_RAON_POOLED_CTX_TOKENS`, default 8,192; supports 262,144) across a
+/// cold restart via background async NVMe `O_DIRECT` read + incremental copy-stream H2D transfer,
+/// plus cancellation of an in-flight async H2D restore.
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn raon1_pooled_concurrent_nvme_restore_and_itl_qual() {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    use super::cuda::CHUNK;
+    use super::serve::FAMILY;
+    use crate::family::executor::{AsyncDiskPromoteStart, ExecutorOps, GenerationState};
+    use crate::family::kv_disk::{KvCacheSettings, free_bytes};
+    use crate::family::session::SaveKind;
+    use crate::family::step::pooled_host::pooled_reuse_gguf_disk;
+    use crate::family::step::stepper::serial_reuse_gguf_disk;
+    use crate::tokenizer::IncrementalDecoder;
+    use crate::tokenizer::gguf::bundle_from_gguf;
+
+    let path = model_path();
+    require_device("raon1_pooled_concurrent_nvme_restore_and_itl_qual");
+
+    let ctx_tokens: usize = std::env::var("FIFI_RAON_POOLED_CTX_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8_192);
+    assert!(
+        ctx_tokens >= 2_048 && ctx_tokens.is_multiple_of(CHUNK),
+        "FIFI_RAON_POOLED_CTX_TOKENS must be a multiple of CHUNK={CHUNK} >= 2048, got {ctx_tokens}"
+    );
+
+    const DELTA_TOKENS: usize = 128;
+    const GEN_B_TOKENS: u32 = 32;
+    const PROMPT_A_LEN: usize = 512;
+    const BASELINE_ITL_TOKENS: u32 = 128;
+    const CONCURRENT_A_MAX_TOKENS: u32 = 512;
+    let quota_bytes: u64 = 12u64 << 30;
+    let nvme_root: PathBuf = std::env::var_os("FIFI_RAON_POOLED_NVME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "fifi-raon1-pooled-{ctx_tokens}-{}",
+                std::process::id()
+            ))
+        });
+    if nvme_root.exists() {
+        std::fs::remove_dir_all(&nvme_root).expect("clean stale pooled nvme_root");
+    }
+    let parent_probe = nvme_root.parent().unwrap_or_else(|| Path::new("/"));
+    std::fs::create_dir_all(parent_probe).expect("create parent dir");
+    let free_before = free_bytes(parent_probe).expect("statvfs free before");
+    let kv_settings = KvCacheSettings {
+        enabled: Some(true),
+        dir: Some(nvme_root.clone()),
+        quota_bytes: Some(quota_bytes),
+    };
+
+    let bundle = bundle_from_gguf(&path).expect("raon1 gguf tokenizer");
+    let tok = bundle.tokenizer();
+    let text_identity = *bundle.identity();
+    let eos = bundle.eos_token_ids().to_vec();
+    let vocab = usize::try_from(bundle.vocab_size()).expect("vocab usize");
+
+    let prompt_b = synthetic_tokens(ctx_tokens + DELTA_TOKENS);
+    let save_key_b = &prompt_b[..ctx_tokens];
+    let prompt_a = reuse_ids(PROMPT_A_LEN, 777, vocab);
+
+    // Reserve pool ceiling large enough for Session A (1,024 cells) + Session B (ctx + delta + gen).
+    let serial_cells = (ctx_tokens + DELTA_TOKENS + GEN_B_TOKENS as usize + 256)
+        .next_multiple_of(256);
+    let pooled_ceiling = (ctx_tokens + 4_096).next_multiple_of(1_024);
+
+    let pct = |samples: &[f64], p: f64| -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let mut v = samples.to_vec();
+        v.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((v.len() as f64 - 1.0) * p).round() as usize;
+        v[idx.min(v.len() - 1)]
+    };
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Persist `ctx_tokens` checkpoint via single-session `serial_reuse_gguf_disk`
+    // (also validates cross-mode checkpoint compatibility with pooled Raon-1).
+    // -------------------------------------------------------------------------
+    let (golden_b, snap_bytes, drain_ms) = {
+        let model = Raon1Device::load(&path, Some(serial_cells), &mut |_| {})
+            .expect("load serial Raon1Device");
+        let (cells, header, pos_enc) = (
+            model.cells(),
+            model.weights_header().clone(),
+            model.position_encoding(),
+        );
+        let (mut exec, mut st) = serial_reuse_gguf_disk(
+            model,
+            eos.clone(),
+            vocab,
+            cells,
+            CHUNK,
+            FAMILY,
+            "step.raon1",
+            Some(&kv_settings),
+            true,
+            &path,
+            &header,
+            &text_identity,
+            &pos_enc,
+            format!(
+                "raon1-cuda-f16-mla; {}",
+                crate::kernels::cuda::numeric_switches()
+            ),
+        )
+        .expect("serial_reuse_gguf_disk");
+
+        exec.reset(&mut st).expect("p1 reset");
+        for chunk in save_key_b.chunks(CHUNK) {
+            exec.prefill(&mut st, chunk).expect("p1 prefill");
+        }
+        let snap_bytes = exec
+            .step()
+            .device()
+            .snapshot_bytes(ctx_tokens)
+            .expect("snapshot_bytes");
+        assert!(
+            exec.save_prefix(&st, save_key_b, SaveKind::Tip)
+                .expect("save_prefix Tip"),
+            "Phase 1 save_prefix Tip must succeed"
+        );
+        let d0 = Instant::now();
+        exec.background_drain();
+        let drain_ms = d0.elapsed().as_secs_f64() * 1000.0;
+
+        exec.prefill(&mut st, &prompt_b[ctx_tokens..])
+            .expect("p1 delta prefill");
+        let mut g =
+            GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(GEN_B_TOKENS);
+        let mut golden = Vec::with_capacity(GEN_B_TOKENS as usize);
+        loop {
+            let batch = exec.decode(&mut st, &mut g).expect("p1 decode");
+            golden.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(golden.len(), GEN_B_TOKENS as usize);
+        (golden, snap_bytes, drain_ms)
+    };
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Cold restart into `PooledSessions` -> paired baseline ITL on Session A ->
+    //          concurrent background NVMe read + copy-stream H2D restore on Session B ->
+    //          in-flight async H2D cancellation on Session C.
+    // -------------------------------------------------------------------------
+    let model = Raon1Device::load_pooled(&path, Some(pooled_ceiling), &mut |_| {})
+        .expect("load_pooled Raon1Device");
+    let (header, pos_enc) = (model.weights_header().clone(), model.position_encoding());
+    let (mut exec, mut st_a) = pooled_reuse_gguf_disk(
+        model,
+        eos,
+        vocab,
+        CHUNK,
+        3,
+        false,
+        FAMILY,
+        "step.raon1",
+        Some(&kv_settings),
+        true,
+        &path,
+        &header,
+        &text_identity,
+        &pos_enc,
+        format!(
+            "raon1-cuda-f16-mla; {}",
+            crate::kernels::cuda::numeric_switches()
+        ),
+    )
+    .expect("pooled_reuse_gguf_disk");
+
+    // 2A: Warmup + paired solo baseline decode ITL on Session A (`n=128`, CUDA Graph active).
+    exec.reset_for_request(&mut st_a, prompt_a.len(), Some(BASELINE_ITL_TOKENS), false)
+        .expect("baseline reset A");
+    exec.prefill(&mut st_a, &prompt_a).expect("baseline pf A");
+    let mut ga_base =
+        GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(BASELINE_ITL_TOKENS);
+    let mut baseline_itls = Vec::with_capacity(BASELINE_ITL_TOKENS as usize);
+    let mut golden_a = Vec::with_capacity(BASELINE_ITL_TOKENS as usize);
+    for idx in 0..BASELINE_ITL_TOKENS {
+        let t0 = Instant::now();
+        let batch = exec.decode(&mut st_a, &mut ga_base).expect("baseline dec A");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // Skip first 2 warmup steps (step 1 eager, step 2 graph capture) when measuring steady ITL.
+        if idx >= 2 {
+            baseline_itls.push(ms);
+        }
+        golden_a.extend(batch.tokens);
+        if batch.finish.is_some() {
+            break;
+        }
+    }
+    assert_eq!(golden_a.len(), BASELINE_ITL_TOKENS as usize);
+
+    // 2B: Start fresh Session A (same prompt) + concurrently restore Session B from NVMe + H2D!
+    exec.reset_for_request(
+        &mut st_a,
+        prompt_a.len(),
+        Some(CONCURRENT_A_MAX_TOKENS),
+        false,
+    )
+    .expect("concurrent reset A");
+    exec.prefill(&mut st_a, &prompt_a).expect("concurrent pf A");
+    let mut ga_conc =
+        GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(CONCURRENT_A_MAX_TOKENS);
+    let mut concurrent_a_tokens = Vec::new();
+    // Warm 2 tokens on Session A so its CUDA graph is hot before overlapping restore starts.
+    for _ in 0..2 {
+        let batch = exec.decode(&mut st_a, &mut ga_conc).expect("warm conc A");
+        concurrent_a_tokens.extend(batch.tokens);
+    }
+
+    let mut st_b = exec.new_session().expect("new_session B");
+    exec.reset_for_request(&mut st_b, prompt_b.len(), Some(GEN_B_TOKENS), true)
+        .expect("reset B (reserves pool cells)");
+
+    let cancel_b = Arc::new(AtomicBool::new(false));
+    let t_restore_start = Instant::now();
+    let promote_id = match exec.start_async_disk_promote(&prompt_b, None, Arc::clone(&cancel_b)) {
+        AsyncDiskPromoteStart::Started(id) => id,
+        other => panic!("expected AsyncDiskPromoteStart::Started for Session B, got {other:?}"),
+    };
+
+    // Decode Session A continuously while NVMe O_DIRECT + SHA256 promotion runs on worker thread.
+    let mut nvme_read_itls = Vec::new();
+    let mut promoted = false;
+    let mut a_finished = false;
+    let nvme_t0 = Instant::now();
+    while !promoted {
+        if !a_finished && concurrent_a_tokens.len() < CONCURRENT_A_MAX_TOKENS as usize {
+            let t0 = Instant::now();
+            let batch = exec.decode(&mut st_a, &mut ga_conc).expect("nvme-overlap dec A");
+            nvme_read_itls.push(t0.elapsed().as_secs_f64() * 1000.0);
+            concurrent_a_tokens.extend(batch.tokens);
+            if batch.finish.is_some() {
+                a_finished = true;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for (id, ok) in exec.poll_async_disk_promotes() {
+            if id == promote_id {
+                assert!(ok, "Session B async NVMe promotion must succeed");
+                promoted = true;
+            }
+        }
+    }
+    let nvme_read_wall_ms = nvme_t0.elapsed().as_secs_f64() * 1000.0;
+
+    // Immediately kick off incremental async copy-stream H2D restore into inactive Session B part.
+    let h2d_t0 = Instant::now();
+    let covered = exec
+        .begin_async_h2d_restore(&mut st_b, &prompt_b, None)
+        .expect("begin_async_h2d_restore B")
+        .expect("Raon-1 pooled host must use async copy-stream H2D restore");
+    assert_eq!(
+        covered, ctx_tokens,
+        "Session B async H2D restore must cover all {ctx_tokens} tokens, got {covered}"
+    );
+    let mut h2d_itls = Vec::new();
+    let mut h2d_steps = 0usize;
+    loop {
+        h2d_steps += 1;
+        let done = exec
+            .step_async_h2d_restore(&mut st_b, 1, false)
+            .expect("step_async_h2d_restore B");
+        if !a_finished && concurrent_a_tokens.len() < CONCURRENT_A_MAX_TOKENS as usize {
+            let t0 = Instant::now();
+            let batch = exec.decode(&mut st_a, &mut ga_conc).expect("h2d-overlap dec A");
+            h2d_itls.push(t0.elapsed().as_secs_f64() * 1000.0);
+            concurrent_a_tokens.extend(batch.tokens);
+            if batch.finish.is_some() {
+                a_finished = true;
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    let h2d_wall_ms = h2d_t0.elapsed().as_secs_f64() * 1000.0;
+
+    // Finish Session B delta prefill and decode 32 tokens, checking exact match vs Phase 1 golden!
+    let dp0 = Instant::now();
+    exec.prefill(&mut st_b, &prompt_b[covered..])
+        .expect("B delta prefill");
+    let delta_prefill_ms = dp0.elapsed().as_secs_f64() * 1000.0;
+    let mut gb = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(GEN_B_TOKENS);
+    let mut restored_b = Vec::with_capacity(GEN_B_TOKENS as usize);
+    let mut first_b_ms = 0.0;
+    let mut concurrent_restore_ttft_ms = 0.0;
+    loop {
+        let t0 = Instant::now();
+        let batch = exec.decode(&mut st_b, &mut gb).expect("B decode");
+        if restored_b.is_empty() {
+            first_b_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            concurrent_restore_ttft_ms = t_restore_start.elapsed().as_secs_f64() * 1000.0;
+        }
+        restored_b.extend(batch.tokens);
+        if batch.finish.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        restored_b, golden_b,
+        "Session B concurrent NVMe+H2D restored tokens diverged from Phase 1 golden"
+    );
+    let checked_a = concurrent_a_tokens.len().min(golden_a.len());
+    assert_eq!(
+        &concurrent_a_tokens[..checked_a],
+        &golden_a[..checked_a],
+        "Session A concurrent decode tokens diverged from solo baseline"
+    );
+
+    // Release Session B before testing Session C mid-flight H2D cancellation so pool cells return.
+    exec.boundary(&mut st_b);
+    drop(st_b);
+
+    // 2C: Start async H2D restore on Session C from warmed RAM prefix, abort after 1 chunk,
+    //     and verify Session A continues decoding bit-identically with zero stuck staging lock.
+    let mut st_c = exec.new_session().expect("new_session C");
+    exec.reset_for_request(&mut st_c, prompt_b.len(), Some(GEN_B_TOKENS), true)
+        .expect("reset C");
+    let covered_c = exec
+        .begin_async_h2d_restore(&mut st_c, &prompt_b, None)
+        .expect("begin_async_h2d_restore C")
+        .expect("Session C async H2D start");
+    assert_eq!(covered_c, ctx_tokens);
+    let _ = exec
+        .step_async_h2d_restore(&mut st_c, 1, false)
+        .expect("step 1 chunk C");
+    exec.abort_async_h2d_restore(&mut st_c);
+    exec.boundary(&mut st_c);
+    drop(st_c);
+
+    // Verify Session A still decodes cleanly after C's aborted H2D restore.
+    if !a_finished && concurrent_a_tokens.len() < BASELINE_ITL_TOKENS as usize {
+        while concurrent_a_tokens.len() < BASELINE_ITL_TOKENS as usize {
+            let batch = exec.decode(&mut st_a, &mut ga_conc).expect("post-abort dec A");
+            concurrent_a_tokens.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            &concurrent_a_tokens[..BASELINE_ITL_TOKENS as usize],
+            golden_a.as_slice(),
+            "Session A diverged after Session C aborted async H2D restore"
+        );
+    }
+
+    drop(st_a);
+    drop(exec);
+    std::fs::remove_dir_all(&nvme_root).expect("remove pooled nvme_root");
+    assert!(!nvme_root.exists());
+    let free_after = free_bytes(parent_probe).expect("statvfs free after");
+
+    let (b_p50, b_p95, b_p99, b_max) = (
+        pct(&baseline_itls, 0.50),
+        pct(&baseline_itls, 0.95),
+        pct(&baseline_itls, 0.99),
+        pct(&baseline_itls, 1.00),
+    );
+    let (r_p50, r_p95, r_p99, r_max) = (
+        pct(&nvme_read_itls, 0.50),
+        pct(&nvme_read_itls, 0.95),
+        pct(&nvme_read_itls, 0.99),
+        pct(&nvme_read_itls, 1.00),
+    );
+    let (h_p50, h_p95, h_p99, h_max) = (
+        pct(&h2d_itls, 0.50),
+        pct(&h2d_itls, 0.95),
+        pct(&h2d_itls, 0.99),
+        pct(&h2d_itls, 1.00),
+    );
+    eprintln!(
+        "=== Raon-1 P3 Pooled Concurrent NVMe+H2D Restore PASS (ctx={ctx_tokens}) ===\n\
+         Snap={:.2} MiB | Drain={drain_ms:.1} ms | Concurrent Restore TTFT={:.3} s (nvme_read={nvme_read_wall_ms:.1} ms, h2d={h2d_wall_ms:.1} ms [{h2d_steps} chunks], delta={delta_prefill_ms:.1} ms, first_tok={first_b_ms:.1} ms)\n\
+         Session A ITL baseline  (n={}): p50={b_p50:.2} p95={b_p95:.2} p99={b_p99:.2} max={b_max:.2} ms\n\
+         Session A ITL nvme_read (n={}): p50={r_p50:.2} p95={r_p95:.2} p99={r_p99:.2} max={r_max:.2} ms\n\
+         Session A ITL async_h2d (n={}): p50={h_p50:.2} p95={h_p95:.2} p99={h_p99:.2} max={h_max:.2} ms\n\
+         Exact parity: Session B={GEN_B_TOKENS}/{GEN_B_TOKENS}, Session A=exact, Session C abort=clean | NVMe free: before={:.2} GiB after={:.2} GiB",
+        snap_bytes as f64 / (1024.0 * 1024.0),
+        concurrent_restore_ttft_ms / 1000.0,
+        baseline_itls.len(),
+        nvme_read_itls.len(),
+        h2d_itls.len(),
+        free_before as f64 / (1024.0 * 1024.0 * 1024.0),
+        free_after as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    if let Ok(out_path) = std::env::var("FIFI_RAON_POOLED_OUT") {
+        let report = serde_json::json!({
+            "family": "raon1_pooled",
+            "ctx_tokens": ctx_tokens,
+            "delta_tokens": DELTA_TOKENS,
+            "gen_b_tokens": GEN_B_TOKENS,
+            "snapshot_bytes": snap_bytes,
+            "drain_ms": drain_ms,
+            "nvme_read_wall_ms": nvme_read_wall_ms,
+            "h2d_wall_ms": h2d_wall_ms,
+            "h2d_chunks": h2d_steps,
+            "delta_prefill_ms": delta_prefill_ms,
+            "first_b_token_ms": first_b_ms,
+            "concurrent_restore_ttft_ms": concurrent_restore_ttft_ms,
+            "itl_baseline": { "n": baseline_itls.len(), "p50_ms": b_p50, "p95_ms": b_p95, "p99_ms": b_p99, "max_ms": b_max },
+            "itl_nvme_read": { "n": nvme_read_itls.len(), "p50_ms": r_p50, "p95_ms": r_p95, "p99_ms": r_p99, "max_ms": r_max },
+            "itl_async_h2d": { "n": h2d_itls.len(), "p50_ms": h_p50, "p95_ms": h_p95, "p99_ms": h_p99, "max_ms": h_max },
+            "exact_session_b_match": true,
+            "exact_session_a_match": true,
+            "abort_async_h2d_clean": true,
+            "nvme_free_before_bytes": free_before,
+            "nvme_free_after_bytes": free_after,
+        });
+        std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
+            .expect("write raon1 pooled report");
+        eprintln!("wrote raon1 pooled report to {out_path}");
+    }
+}

@@ -173,6 +173,8 @@ pub(crate) mod moe_heat_gpu;
     reason = "host builds compile and test peer tier config, slot LRU, and layout accounting; CUDA builds exercise PeerKvTier incrementally"
 )]
 pub(crate) mod peer_tier;
+#[cfg(feature = "native-cuda")]
+pub(crate) mod pooled_host;
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
