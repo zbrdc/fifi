@@ -100,7 +100,7 @@ pub(crate) enum PrefillPairOutcome {
 }
 
 /// Opt-out switch for non-blocking asynchronous NVMe promotion + copy-stream H2D restoration
-/// (default ON; set `FIFI_ASYNC_DISK_PROMOTE=0`/`false`/`off`/`no` for synchronous rollback/A-B).
+/// (default ON; set `FIFI_ASYNC_DISK_PROMOTE=0`/`false`/`off`/`no` for synchronous rollback).
 pub(crate) const ASYNC_DISK_PROMOTE_VAR: &str = "FIFI_ASYNC_DISK_PROMOTE";
 
 pub(crate) fn async_disk_promote_enabled() -> bool {
