@@ -4671,12 +4671,12 @@ mod tests {
     #[test]
     fn elastic_moe_eviction_with_real_controller_and_staging_reserve_restores_to_zero() {
         use crate::family::mem::moe_evict::{
-            MemoryPressureDemand, MoeEvictConfig, MoeEvictController,
+            DEFAULT_STAGING_RESERVE_BYTES as STAGING_RESERVE, MemoryPressureDemand, MoeEvictConfig,
+            MoeEvictController,
         };
         use crate::family::mem::moe_heat::{MoeHeatConfig, MoeHeatEpochTracker, MoeHeatGeometry, MoeHeatMode};
 
         const KV_PER_CELL: u64 = 10_880;
-        const STAGING_RESERVE: u64 = 64 << 20;
         const LAYERS: usize = 8;
         const EXPERTS: usize = 64;
         const TOP_K: usize = 8;

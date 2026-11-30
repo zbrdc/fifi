@@ -43,6 +43,11 @@ pub(crate) const DEFAULT_MIN_EVICT_DWELL_EPOCHS: u64 = 4;
 pub(crate) const DEFAULT_MIN_RESIDENT_DWELL_EPOCHS: u64 = 4;
 /// Default slack headroom multiplier required to restore an evicted expert (`1.5x`).
 pub(crate) const DEFAULT_RESTORE_HEADROOM_RATIO: f64 = 1.5;
+/// Default staging/bounce buffer VRAM reserved whenever at least one expert is evicted (`64 MiB`).
+pub(crate) const DEFAULT_STAGING_RESERVE_BYTES: u64 = 64 << 20;
+/// Minimum free VRAM headroom required before using the fast D2D compaction path (`64 MiB`).
+#[cfg(feature = "native-cuda")]
+pub(crate) const D2D_COMPACT_HEADROOM_BYTES: u64 = 64 << 20;
 /// Default EWMA smoothing factor for physical PCIe bandwidth calibration.
 pub(crate) const DEFAULT_PCIE_EWMA_ALPHA: f64 = 0.2;
 /// Minimum clamped PCIe bandwidth (`0.5 GB/s` = `500 B/us`) against pathological timer jitter.
@@ -92,7 +97,7 @@ impl Default for MoeEvictConfig {
             min_evict_dwell_epochs: DEFAULT_MIN_EVICT_DWELL_EPOCHS,
             min_resident_dwell_epochs: DEFAULT_MIN_RESIDENT_DWELL_EPOCHS,
             restore_headroom_ratio: DEFAULT_RESTORE_HEADROOM_RATIO,
-            staging_reserve_bytes: 64 << 20,
+            staging_reserve_bytes: DEFAULT_STAGING_RESERVE_BYTES,
             nominal_pcie_gb_s: 16.0,
             pcie_ewma_alpha: DEFAULT_PCIE_EWMA_ALPHA,
         }

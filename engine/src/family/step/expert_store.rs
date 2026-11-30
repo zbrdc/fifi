@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 use crate::EngError;
 use crate::family::mapped_file::MappedFile;
 use crate::family::mem::moe_evict::{
-    EvictPlan, MemoryPressureDemand, MoeEvictConfig, MoeEvictController, MoeEvictReport,
+    D2D_COMPACT_HEADROOM_BYTES, EvictPlan, MemoryPressureDemand, MoeEvictConfig,
+    MoeEvictController, MoeEvictReport,
 };
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::qwen::qwen36::tiered::cpu_pool::{CpuPool, ExpertKernel, MappedRegion};
@@ -58,9 +59,6 @@ use crate::kernels::expert_cpu::ExpertShape;
 use crate::kernels::expert_cpu_q8k::DotBackend;
 use crate::weights::{ExpertTensorNames, GgufType, GgufWeights};
 
-/// Minimum free VRAM headroom required before using the fast D2D compaction path (otherwise
-/// shrinking drops the old stack first and reloads kept experts from the GGUF).
-const D2D_COMPACT_HEADROOM_BYTES: u64 = 64 << 20;
 /// Maximum slots in a single reusable cold staging bank.
 const MAX_COLD_STAGE_SLOTS: usize = 32;
 /// Pinned ring depth for cold-staging and restore H2D DMA.
