@@ -27,8 +27,9 @@ use std::rc::Rc;
 
 use crate::EngError;
 use crate::family::mem::moe_heat::{
-    MoeHeatConfig, MoeHeatGeometry, MoeHeatReport, MoeHeatTracker,
+    MoeHeatConfig, MoeHeatGeometry, MoeHeatMode, MoeHeatReport, MoeHeatTracker,
 };
+use crate::family::step::moe_heat_gpu::GpuMoeHeatObserver;
 use crate::family::project::cuda::CudaWeights;
 use crate::family::session::Kept;
 use crate::family::step::recipe::{Forward, Layer};
@@ -145,8 +146,8 @@ pub(crate) struct LoopStep<'a> {
     dormant: Option<Rc<StepDormantExecutor>>,
     /// RAII session handle for whichever sequence is currently loaded in `self.state`.
     active_dormant_session: Option<DormantSessionGuard>,
-    /// Opt-in routed-MoE working-set heat and shadow eviction observer (`FIFI_MOE_HEAT_TELEMETRY=1`).
-    moe_heat: Option<RefCell<MoeHeatTracker>>,
+    /// Opt-in routed-MoE working-set heat observer (`FIFI_MOE_HEAT_TELEMETRY=exact|gpu|compare`).
+    moe_heat: Option<StepMoeHeat>,
     /// Maps trunk visit index -> dense routed-layer index `[0..routed_layers)` for `moe_heat`.
     visit_to_routed: Vec<Option<usize>>,
     /// True while inside single-sequence or batched-window decode so `moe_heat` separates decode
@@ -174,6 +175,11 @@ pub(crate) struct Routing {
     pub(crate) pre_scale: f32,
     pub(crate) iterations: usize,
     pub(crate) fixed_identity: bool,
+}
+
+pub(super) enum StepMoeHeat {
+    Host(Box<RefCell<MoeHeatTracker>>),
+    Gpu(Box<RefCell<GpuMoeHeatObserver>>),
 }
 
 pub(super) struct DecodeHeatGuard<'b>(&'b Cell<bool>);
@@ -468,13 +474,25 @@ impl<'a> LoopStep<'a> {
                     kv_bytes_per_cell,
                 );
                 eprintln!(
-                    "{family} cuda: moe heat telemetry ON (layers={routed_count}, experts={}, top_k={}, mean_expert_bytes={expert_bytes}, kv_bytes_per_cell={kv_bytes_per_cell}, staging_reserve={} B, pcie={:.1} GB/s)",
+                    "{family} cuda: moe heat telemetry ON (mode={:?}, layers={routed_count}, experts={}, top_k={}, mean_expert_bytes={expert_bytes}, kv_bytes_per_cell={kv_bytes_per_cell}, staging_reserve={} B, pcie={:.1} GB/s, epoch_steps={})",
+                    heat_cfg.mode,
                     moe_dims.experts,
                     moe_dims.used,
                     heat_cfg.staging_reserve_bytes,
-                    heat_cfg.pcie_gb_s
+                    heat_cfg.pcie_gb_s,
+                    heat_cfg.epoch_steps
                 );
-                Some(RefCell::new(MoeHeatTracker::new(geom, heat_cfg)?))
+                let observer = match heat_cfg.mode {
+                    MoeHeatMode::Gpu => StepMoeHeat::Gpu(Box::new(RefCell::new(
+                        GpuMoeHeatObserver::new(&ctx, geom, heat_cfg)?,
+                    ))),
+                    MoeHeatMode::Exact | MoeHeatMode::Compare => {
+                        StepMoeHeat::Host(Box::new(RefCell::new(MoeHeatTracker::new(
+                            geom, heat_cfg,
+                        )?)))
+                    }
+                };
+                Some(observer)
             }
             _ => None,
         };
@@ -558,13 +576,30 @@ impl<'a> LoopStep<'a> {
         DecodeHeatGuard(&self.moe_heat_is_decode)
     }
 
+    pub(super) fn moe_heat_disables_graph(&self) -> bool {
+        matches!(self.moe_heat, Some(StepMoeHeat::Host(_)))
+    }
+
+    pub(super) fn finish_moe_heat_step(&self, is_prefill: bool) -> Result<(), EngError> {
+        match &self.moe_heat {
+            Some(StepMoeHeat::Gpu(obs)) => {
+                obs.borrow_mut().on_step_end(&self.ctx, &self.stream, is_prefill)
+            }
+            Some(StepMoeHeat::Host(heat)) => {
+                heat.borrow_mut().on_step_end(is_prefill);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
     fn exec_decode_step(
         &mut self,
         pos: usize,
         use_tail: bool,
         mut body: impl FnMut(&Self) -> Result<(), EngError>,
     ) -> Result<(), EngError> {
-        let use_graph = self.moe_heat.is_none()
+        let use_graph = !self.moe_heat_disables_graph()
             && self
                 .dormant
                 .as_ref()
@@ -576,21 +611,31 @@ impl<'a> LoopStep<'a> {
                 &mut self.replay
             };
             let mut replay = std::mem::take(slot);
-            let left = replay.run(&self.ctx, &self.stream, || {
-                body(self)?;
-                Ok(self.rows.core.cur.get())
-            });
+            let was_recorded = replay.recorded();
+            let left = {
+                let _guard = self.decode_heat_guard();
+                replay.run(&self.ctx, &self.stream, || {
+                    body(self)?;
+                    Ok(self.rows.core.cur.get())
+                })
+            };
+            let now_recorded = replay.recorded();
             *if use_tail {
                 &mut self.tail_replay
             } else {
                 &mut self.replay
             } = replay;
             self.rows.core.cur.set(left?);
+            if let Some(StepMoeHeat::Gpu(obs)) = &self.moe_heat {
+                obs.borrow_mut()
+                    .record_graph_step(!was_recorded && now_recorded, was_recorded && now_recorded);
+            }
         } else {
             self.forget_records();
             let _guard = self.decode_heat_guard();
             body(self)?;
         }
+        self.finish_moe_heat_step(false)?;
         if let Some(d) = &self.dormant {
             d.after_decode_step(&self.ctx, &self.stream, &mut self.state, pos)?;
         }
@@ -784,7 +829,10 @@ impl<'a> LoopStep<'a> {
     }
 
     pub(crate) fn moe_heat_report(&self) -> Option<MoeHeatReport> {
-        self.moe_heat.as_ref().map(|h| h.borrow().report())
+        self.moe_heat.as_ref().map(|h| match h {
+            StepMoeHeat::Host(t) => t.borrow().report(),
+            StepMoeHeat::Gpu(obs) => obs.borrow_mut().report(),
+        })
     }
 
     #[cfg(test)]

@@ -611,27 +611,6 @@ fn render_moe_heat_metrics(out: &mut String, rows: &[EngineRow]) {
                 }
             }
         };
-    let write_frac_f64 =
-        |out: &mut String,
-         name: &str,
-         help: &str,
-         value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> f64| {
-            let _ = writeln!(out, "# HELP {name} {help}");
-            let _ = writeln!(out, "# TYPE {name} gauge");
-            for r in &armed {
-                let h = r.snapshot.moe_heat.as_ref().expect("filtered");
-                let id = escape_label(&r.id);
-                let model = escape_label(&r.model);
-                for f in &h.fractions {
-                    let _ = writeln!(
-                        out,
-                        "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {:.4}",
-                        f.evict_pct,
-                        value(f)
-                    );
-                }
-            }
-        };
 
     write_u64(
         out,
@@ -721,45 +700,340 @@ fn render_moe_heat_metrics(out: &mut String, rows: &[EngineRow]) {
         "gauge",
         |f| f.net_extra_kv_cells,
     );
-    write_frac_u64(
-        out,
-        "fifi_moe_heat_decode_misses_total",
-        "Cumulative batch-deduplicated demand-reload misses during decode at evict_pct.",
-        "counter",
-        |f| f.decode_misses,
-    );
-    write_frac_u64(
-        out,
-        "fifi_moe_heat_prefill_misses_total",
-        "Cumulative batch-deduplicated demand-reload misses during prefill at evict_pct.",
-        "counter",
-        |f| f.prefill_misses,
-    );
-    write_frac_u64(
-        out,
-        "fifi_moe_heat_decode_miss_bytes_total",
-        "Cumulative PCIe expert weight bytes required for decode reloads at evict_pct.",
-        "counter",
-        |f| f.decode_miss_bytes,
-    );
-    write_frac_f64(
-        out,
-        "fifi_moe_heat_decode_hit_rate_pct",
-        "Decode-hot expert retention rate (percent of decode lookups hitting shadow VRAM).",
-        |f| f.decode_hit_rate_bps as f64 / 100.0,
-    );
-    write_frac_f64(
-        out,
-        "fifi_moe_heat_decode_misses_per_token",
-        "Mean demand-reloaded cold-expert misses per generated decode token at evict_pct.",
-        |f| f.decode_misses_per_k_tokens as f64 / 1_000.0,
-    );
-    write_frac_f64(
-        out,
-        "fifi_moe_heat_est_reload_ms_per_token",
-        "Projected PCIe expert reload milliseconds per generated token at evict_pct.",
-        |f| f.est_decode_reload_us_per_token as f64 / 1_000.0,
-    );
+    let shadow_armed: Vec<&EngineRow> = armed
+        .iter()
+        .copied()
+        .filter(|r| r.snapshot.moe_heat.as_ref().is_some_and(|h| h.has_shadow))
+        .collect();
+    if !shadow_armed.is_empty() {
+        let write_shadow_u64 =
+            |out: &mut String,
+             name: &str,
+             help: &str,
+             kind: &str,
+             value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> u64| {
+                let _ = writeln!(out, "# HELP {name} {help}");
+                let _ = writeln!(out, "# TYPE {name} {kind}");
+                for r in &shadow_armed {
+                    let h = r.snapshot.moe_heat.as_ref().expect("filtered");
+                    let id = escape_label(&r.id);
+                    let model = escape_label(&r.model);
+                    for f in &h.fractions {
+                        let _ = writeln!(
+                            out,
+                            "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
+                            f.evict_pct,
+                            value(f)
+                        );
+                    }
+                }
+            };
+        let write_shadow_f64 =
+            |out: &mut String,
+             name: &str,
+             help: &str,
+             value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> f64| {
+                let _ = writeln!(out, "# HELP {name} {help}");
+                let _ = writeln!(out, "# TYPE {name} gauge");
+                for r in &shadow_armed {
+                    let h = r.snapshot.moe_heat.as_ref().expect("filtered");
+                    let id = escape_label(&r.id);
+                    let model = escape_label(&r.model);
+                    for f in &h.fractions {
+                        let _ = writeln!(
+                            out,
+                            "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {:.4}",
+                            f.evict_pct,
+                            value(f)
+                        );
+                    }
+                }
+            };
+        write_shadow_u64(
+            out,
+            "fifi_moe_heat_decode_misses_total",
+            "Cumulative batch-deduplicated demand-reload misses during decode at evict_pct.",
+            "counter",
+            |f| f.decode_misses,
+        );
+        write_shadow_u64(
+            out,
+            "fifi_moe_heat_prefill_misses_total",
+            "Cumulative batch-deduplicated demand-reload misses during prefill at evict_pct.",
+            "counter",
+            |f| f.prefill_misses,
+        );
+        write_shadow_u64(
+            out,
+            "fifi_moe_heat_decode_miss_bytes_total",
+            "Cumulative PCIe expert weight bytes required for decode reloads at evict_pct.",
+            "counter",
+            |f| f.decode_miss_bytes,
+        );
+        write_shadow_f64(
+            out,
+            "fifi_moe_heat_decode_hit_rate_pct",
+            "Decode-hot expert retention rate (percent of decode lookups hitting shadow VRAM).",
+            |f| f.decode_hit_rate_bps as f64 / 100.0,
+        );
+        write_shadow_f64(
+            out,
+            "fifi_moe_heat_decode_misses_per_token",
+            "Mean demand-reloaded cold-expert misses per generated decode token at evict_pct.",
+            |f| f.decode_misses_per_k_tokens as f64 / 1_000.0,
+        );
+        write_shadow_f64(
+            out,
+            "fifi_moe_heat_est_reload_ms_per_token",
+            "Projected PCIe expert reload milliseconds per generated token at evict_pct.",
+            |f| f.est_decode_reload_us_per_token as f64 / 1_000.0,
+        );
+    }
+
+    let gpu_armed: Vec<&EngineRow> = armed
+        .iter()
+        .copied()
+        .filter(|r| {
+            r.snapshot
+                .moe_heat
+                .as_ref()
+                .is_some_and(|h| h.gpu_stats.is_some())
+        })
+        .collect();
+    if !gpu_armed.is_empty() {
+        let write_gpu_u64 =
+            |out: &mut String,
+             name: &str,
+             help: &str,
+             kind: &str,
+             value: fn(&crate::family::mem::moe_heat::MoeHeatGpuStats) -> u64| {
+                let _ = writeln!(out, "# HELP {name} {help}");
+                let _ = writeln!(out, "# TYPE {name} {kind}");
+                for r in &gpu_armed {
+                    let g = r
+                        .snapshot
+                        .moe_heat
+                        .as_ref()
+                        .and_then(|h| h.gpu_stats.as_ref())
+                        .expect("filtered");
+                    let id = escape_label(&r.id);
+                    let model = escape_label(&r.model);
+                    let _ = writeln!(out, "{name}{{engine=\"{id}\",model=\"{model}\"}} {}", value(g));
+                }
+            };
+        write_gpu_u64(
+            out,
+            "fifi_moe_heat_gpu_device_bytes",
+            "Device VRAM bytes allocated for monotonic GPU expert hit counters.",
+            "gauge",
+            |g| g.device_bytes,
+        );
+        write_gpu_u64(
+            out,
+            "fifi_moe_heat_gpu_pinned_bytes",
+            "Double-buffered pinned host bytes allocated for async epoch snapshots.",
+            "gauge",
+            |g| g.pinned_bytes,
+        );
+        write_gpu_u64(
+            out,
+            "fifi_moe_heat_gpu_epochs_enqueued_total",
+            "Total stream-ordered GPU counter epoch snapshots enqueued.",
+            "counter",
+            |g| g.epochs_enqueued,
+        );
+        write_gpu_u64(
+            out,
+            "fifi_moe_heat_gpu_epochs_completed_total",
+            "Total GPU counter epoch snapshots harvested asynchronously.",
+            "counter",
+            |g| g.epochs_completed,
+        );
+        write_gpu_u64(
+            out,
+            "fifi_moe_heat_gpu_epochs_skipped_busy_total",
+            "Epoch boundaries skipped without blocking because both pinned slots were busy.",
+            "counter",
+            |g| g.epochs_skipped_busy,
+        );
+        write_gpu_u64(
+            out,
+            "fifi_moe_heat_gpu_handoff_us_avg",
+            "Average host-side epoch harvest and EMA update duration in microseconds.",
+            "gauge",
+            |g| g.handoff_us_avg,
+        );
+        write_gpu_u64(
+            out,
+            "fifi_moe_heat_gpu_handoff_us_max",
+            "Maximum host-side epoch harvest and EMA update duration in microseconds.",
+            "gauge",
+            |g| g.handoff_us_max,
+        );
+        write_gpu_u64(
+            out,
+            "fifi_moe_heat_gpu_graph_captures_total",
+            "Decode CUDA Graph captures recorded while GPU counter observer was active.",
+            "counter",
+            |g| g.graph_captures,
+        );
+        write_gpu_u64(
+            out,
+            "fifi_moe_heat_gpu_graph_replays_total",
+            "Decode CUDA Graph replays executed while GPU counter observer was active.",
+            "counter",
+            |g| g.graph_replays,
+        );
+    }
+
+    let cmp_armed: Vec<&EngineRow> = armed
+        .iter()
+        .copied()
+        .filter(|r| {
+            r.snapshot
+                .moe_heat
+                .as_ref()
+                .is_some_and(|h| h.epoch_comparison.is_some())
+        })
+        .collect();
+    if !cmp_armed.is_empty() {
+        let write_cmp_u64 =
+            |out: &mut String,
+             name: &str,
+             help: &str,
+             kind: &str,
+             value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> u64| {
+                let _ = writeln!(out, "# HELP {name} {help}");
+                let _ = writeln!(out, "# TYPE {name} {kind}");
+                for r in &cmp_armed {
+                    let tiers = r
+                        .snapshot
+                        .moe_heat
+                        .as_ref()
+                        .and_then(|h| h.epoch_comparison.as_ref())
+                        .expect("filtered");
+                    let id = escape_label(&r.id);
+                    let model = escape_label(&r.model);
+                    for t in tiers {
+                        let _ = writeln!(
+                            out,
+                            "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
+                            t.evict_pct,
+                            value(t)
+                        );
+                    }
+                }
+            };
+        let write_cmp_i64 =
+            |out: &mut String,
+             name: &str,
+             help: &str,
+             value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> i64| {
+                let _ = writeln!(out, "# HELP {name} {help}");
+                let _ = writeln!(out, "# TYPE {name} gauge");
+                for r in &cmp_armed {
+                    let tiers = r
+                        .snapshot
+                        .moe_heat
+                        .as_ref()
+                        .and_then(|h| h.epoch_comparison.as_ref())
+                        .expect("filtered");
+                    let id = escape_label(&r.id);
+                    let model = escape_label(&r.model);
+                    for t in tiers {
+                        let _ = writeln!(
+                            out,
+                            "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
+                            t.evict_pct,
+                            value(t)
+                        );
+                    }
+                }
+            };
+        let write_cmp_f64 =
+            |out: &mut String,
+             name: &str,
+             help: &str,
+             value: fn(&crate::family::mem::moe_heat::MoeEpochComparisonTier) -> f64| {
+                let _ = writeln!(out, "# HELP {name} {help}");
+                let _ = writeln!(out, "# TYPE {name} gauge");
+                for r in &cmp_armed {
+                    let tiers = r
+                        .snapshot
+                        .moe_heat
+                        .as_ref()
+                        .and_then(|h| h.epoch_comparison.as_ref())
+                        .expect("filtered");
+                    let id = escape_label(&r.id);
+                    let model = escape_label(&r.model);
+                    for t in tiers {
+                        let _ = writeln!(
+                            out,
+                            "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {:.4}",
+                            t.evict_pct,
+                            value(t)
+                        );
+                    }
+                }
+            };
+        write_cmp_f64(
+            out,
+            "fifi_moe_heat_epoch_cold_overlap_pct",
+            "Percent of exact-observer cold experts also evicted by epoch controller at evict_pct.",
+            |t| t.cold_overlap_bps as f64 / 100.0,
+        );
+        write_cmp_u64(
+            out,
+            "fifi_moe_heat_epoch_false_cold_lookups_total",
+            "Decode lookups hitting an expert evicted by epoch controller while exact kept it resident.",
+            "counter",
+            |t| t.false_cold_decode_lookups,
+        );
+        write_cmp_f64(
+            out,
+            "fifi_moe_heat_epoch_false_cold_rate_pct",
+            "Percent of decode lookups that were false-cold under epoch controller vs exact observer.",
+            |t| t.false_cold_rate_bps as f64 / 100.0,
+        );
+        write_cmp_u64(
+            out,
+            "fifi_moe_heat_epoch_decode_misses_total",
+            "Cumulative decode misses under epoch-driven shadow eviction at evict_pct.",
+            "counter",
+            |t| t.epoch_decode_misses,
+        );
+        write_cmp_u64(
+            out,
+            "fifi_moe_heat_epoch_prefill_misses_total",
+            "Cumulative prefill misses under epoch-driven shadow eviction at evict_pct.",
+            "counter",
+            |t| t.epoch_prefill_misses,
+        );
+        write_cmp_f64(
+            out,
+            "fifi_moe_heat_epoch_decode_hit_rate_pct",
+            "Decode hit rate under epoch-driven shadow eviction at evict_pct.",
+            |t| t.epoch_decode_hit_rate_bps as f64 / 100.0,
+        );
+        write_cmp_f64(
+            out,
+            "fifi_moe_heat_epoch_est_reload_ms_per_token",
+            "Projected decode reload milliseconds per token under epoch-driven shadow eviction.",
+            |t| t.epoch_est_decode_reload_us_per_token as f64 / 1_000.0,
+        );
+        write_cmp_i64(
+            out,
+            "fifi_moe_heat_epoch_extra_decode_pcie_bytes",
+            "Signed extra decode PCIe bytes caused by epoch vs exact eviction disagreements.",
+            |t| t.extra_decode_pcie_bytes,
+        );
+        write_cmp_i64(
+            out,
+            "fifi_moe_heat_epoch_extra_prefill_pcie_bytes",
+            "Signed extra prefill PCIe bytes caused by epoch vs exact eviction disagreements.",
+            |t| t.extra_prefill_pcie_bytes,
+        );
+    }
 }
 
 fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
@@ -1869,6 +2143,97 @@ mod tests {
             "fifi_moe_heat_est_reload_ms_per_token{engine=\"e1\",model=\"qwen36\",evict_pct=\"20\"} 0.1250",
         ] {
             assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+        }
+        assert!(!out.contains("fifi_moe_heat_gpu_"));
+        assert!(!out.contains("fifi_moe_heat_epoch_"));
+    }
+
+    #[test]
+    fn moe_heat_gpu_and_compare_metrics_render_distinct_families() {
+        use crate::family::mem::moe_heat::{
+            MoeHeatConfig, MoeHeatEpochTracker, MoeHeatGeometry, MoeHeatGpuStats, MoeHeatMode,
+            MoeHeatTracker,
+        };
+        use crate::sched::worker::EngineMetricsSnapshot;
+
+        let geom = MoeHeatGeometry::with_default_granule(1, 20, 2, 1_000_000, 10_000);
+        let gpu_cfg = MoeHeatConfig {
+            mode: MoeHeatMode::Gpu,
+            staging_reserve_bytes: 0,
+            ..MoeHeatConfig::default()
+        };
+        let mut epoch = MoeHeatEpochTracker::new(geom, gpu_cfg).expect("epoch");
+        let mut dec = vec![0u32; 20];
+        dec[0] = 4;
+        dec[1] = 4;
+        epoch.ingest_epoch_deltas(&dec, &[0u32; 20]);
+        let gpu_row = EngineRow {
+            id: "e1".into(),
+            model: "qwen36".into(),
+            snapshot: EngineMetricsSnapshot {
+                state: EngineState::Ready,
+                live: 0,
+                queued: 0,
+                ticks: Default::default(),
+                admission: Default::default(),
+                slo: Default::default(),
+                dormant: None,
+                moe_heat: Some(epoch.report(Some(MoeHeatGpuStats {
+                    device_bytes: 160,
+                    pinned_bytes: 320,
+                    epochs_enqueued: 3,
+                    epochs_completed: 2,
+                    epochs_skipped_busy: 0,
+                    handoff_us_avg: 12,
+                    handoff_us_max: 19,
+                    graph_captures: 1,
+                    graph_replays: 42,
+                }))),
+                session_park: None,
+            },
+        };
+        let mut out_gpu = String::new();
+        render_moe_heat_metrics(&mut out_gpu, &[gpu_row]);
+        assert!(out_gpu.contains("fifi_moe_heat_gpu_device_bytes{engine=\"e1\",model=\"qwen36\"} 160"));
+        assert!(out_gpu.contains("fifi_moe_heat_gpu_graph_replays_total{engine=\"e1\",model=\"qwen36\"} 42"));
+        assert!(
+            !out_gpu.contains("fifi_moe_heat_decode_misses_total"),
+            "gpu mode must not emit synthetic shadow miss metrics"
+        );
+
+        let cmp_cfg = MoeHeatConfig {
+            mode: MoeHeatMode::Compare,
+            epoch_steps: 2,
+            staging_reserve_bytes: 0,
+            ..MoeHeatConfig::default()
+        };
+        let mut cmp = MoeHeatTracker::new(geom, cmp_cfg).expect("compare");
+        cmp.observe_layer(0, false, 1, &[0, 19]);
+        cmp.on_step_end(false);
+        let cmp_row = EngineRow {
+            id: "e1".into(),
+            model: "qwen36".into(),
+            snapshot: EngineMetricsSnapshot {
+                state: EngineState::Ready,
+                live: 0,
+                queued: 0,
+                ticks: Default::default(),
+                admission: Default::default(),
+                slo: Default::default(),
+                dormant: None,
+                moe_heat: Some(cmp.report()),
+                session_park: None,
+            },
+        };
+        let mut out_cmp = String::new();
+        render_moe_heat_metrics(&mut out_cmp, &[cmp_row]);
+        for expected in [
+            "fifi_moe_heat_epoch_cold_overlap_pct{engine=\"e1\",model=\"qwen36\",evict_pct=\"20\"}",
+            "fifi_moe_heat_epoch_false_cold_lookups_total{engine=\"e1\",model=\"qwen36\",evict_pct=\"20\"}",
+            "fifi_moe_heat_epoch_false_cold_rate_pct{engine=\"e1\",model=\"qwen36\",evict_pct=\"20\"}",
+            "fifi_moe_heat_epoch_extra_decode_pcie_bytes{engine=\"e1\",model=\"qwen36\",evict_pct=\"20\"}",
+        ] {
+            assert!(out_cmp.contains(expected), "missing `{expected}` in:\n{out_cmp}");
         }
     }
 }

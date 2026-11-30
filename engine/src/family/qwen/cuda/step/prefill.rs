@@ -164,7 +164,8 @@ impl LoopStep<'_> {
         if let Some(d) = &self.dormant {
             d.seal_prefill(&self.ctx, &self.stream, &mut self.state, p0, rows)?;
         }
-        self.head(m - 1, false)
+        self.head(m - 1, false)?;
+        self.finish_moe_heat_step(true)
     }
 
     /// The output norm of residual row `row` and the head, into the logits row.
@@ -323,18 +324,32 @@ impl Model for LoopStep<'_> {
         if byte_len == 0 || byte_len > sc.ids.bytes() {
             return Ok(());
         }
-        let mut raw = vec![0u8; byte_len];
-        self.stream.synchronize()?;
-        self.ctx.download(&sc.ids, &mut raw)?;
-        let ids: Vec<i32> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| i32::from_le_bytes(*c))
-            .collect();
-        heat.borrow_mut()
-            .observe_layer(routed_idx, !self.moe_heat_is_decode.get(), n, &ids);
-        Ok(())
+        let is_prefill = !self.moe_heat_is_decode.get();
+        match heat {
+            StepMoeHeat::Gpu(obs) => obs.borrow().tally_layer(
+                &self.ctx,
+                &self.stream,
+                routed_idx,
+                is_prefill,
+                sc.ids.range(0, byte_len)?,
+                count,
+            ),
+            StepMoeHeat::Host(tracker) => {
+                let mut raw = vec![0u8; byte_len];
+                self.stream.synchronize()?;
+                self.ctx.download(&sc.ids, &mut raw)?;
+                let ids: Vec<i32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| i32::from_le_bytes(*c))
+                    .collect();
+                tracker
+                    .borrow_mut()
+                    .observe_layer(routed_idx, is_prefill, n, &ids);
+                Ok(())
+            }
+        }
     }
 
     fn delta(&self) -> Result<(delta::Dims, Option<delta::ChannelRows<'_>>), EngError> {
@@ -486,7 +501,7 @@ impl StepModelHost for LoopStep<'static> {
         })
     }
     fn host_can_graph(&self, pos: usize) -> bool {
-        self.moe_heat.is_none()
+        !self.moe_heat_disables_graph()
             && self
                 .dormant
                 .as_ref()
@@ -524,6 +539,18 @@ impl StepModelHost for LoopStep<'static> {
     }
 }
 
+impl LoopStep<'static> {
+    fn with_decode_heat<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, EngError>,
+    ) -> Result<T, EngError> {
+        let prev = self.moe_heat_is_decode.replace(true);
+        let res = f(self);
+        self.moe_heat_is_decode.set(prev);
+        res
+    }
+}
+
 impl TappedStep for LoopStep<'static> {
     const OPERATION: &'static str = "lineage_spec_logits";
 
@@ -533,7 +560,8 @@ impl TappedStep for LoopStep<'static> {
         pos: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<(), EngError> {
-        feed_tapped_model(self, embed_rows, pos, taps)
+        feed_tapped_model(self, embed_rows, pos, taps)?;
+        self.finish_moe_heat_step(true)
     }
     fn decode_tapped(
         &mut self,
@@ -541,7 +569,9 @@ impl TappedStep for LoopStep<'static> {
         pos: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<Vec<f32>, EngError> {
-        decode_tapped_model(self, embed_row, pos, taps)
+        let out = self.with_decode_heat(|s| decode_tapped_model(s, embed_row, pos, taps))?;
+        self.finish_moe_heat_step(false)?;
+        Ok(out)
     }
     fn decode_greedy_tapped(
         &mut self,
@@ -550,7 +580,12 @@ impl TappedStep for LoopStep<'static> {
         taps: &mut FeatureTapBuffer,
         vocab: usize,
     ) -> Result<Option<u32>, EngError> {
-        decode_greedy_tapped_model(self, embed_row, pos, taps, vocab)
+        let out = self
+            .with_decode_heat(|s| decode_greedy_tapped_model(s, embed_row, pos, taps, vocab))?;
+        if out.is_some() {
+            self.finish_moe_heat_step(false)?;
+        }
+        Ok(out)
     }
     fn verify_rows_greedy_tapped(
         &mut self,
@@ -559,7 +594,13 @@ impl TappedStep for LoopStep<'static> {
         taps: &mut FeatureTapBuffer,
         vocab: usize,
     ) -> Result<Option<Vec<u32>>, EngError> {
-        verify_rows_greedy_tapped_model(self, embed_rows, pos, taps, vocab)
+        let out = self.with_decode_heat(|s| {
+            verify_rows_greedy_tapped_model(s, embed_rows, pos, taps, vocab)
+        })?;
+        if out.is_some() {
+            self.finish_moe_heat_step(false)?;
+        }
+        Ok(out)
     }
     fn verify_rows_tapped(
         &mut self,
@@ -567,7 +608,9 @@ impl TappedStep for LoopStep<'static> {
         pos: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<Vec<Vec<f32>>, EngError> {
-        verify_rows_tapped_model(self, embed_rows, pos, taps)
+        let out = self.with_decode_heat(|s| verify_rows_tapped_model(s, embed_rows, pos, taps))?;
+        self.finish_moe_heat_step(false)?;
+        Ok(out)
     }
     fn has_verify_checkpoints(&self) -> bool {
         self.verify_spec

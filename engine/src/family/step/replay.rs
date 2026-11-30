@@ -302,7 +302,6 @@ impl<T: Copy> Replay<T> {
     }
 
     /// Whether the last step was a replay of the record.
-    #[cfg(test)]
     pub(crate) fn recorded(&self) -> bool {
         matches!(self.state, State::Recorded(_))
     }

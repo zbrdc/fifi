@@ -166,6 +166,8 @@ mod metal_tests;
     allow(dead_code, reason = "staged step seam for Metal families")
 )]
 pub(crate) mod moe;
+#[cfg(feature = "native-cuda")]
+pub(crate) mod moe_heat_gpu;
 #[allow(
     dead_code,
     reason = "host builds compile and test peer tier config, slot LRU, and layout accounting; CUDA builds exercise PeerKvTier incrementally"

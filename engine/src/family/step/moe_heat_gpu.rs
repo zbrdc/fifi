@@ -1,0 +1,381 @@
+//! Stream-ordered GPU-resident routed-MoE hit counter observer with double-buffered async epoch
+//! handoff (`FIFI_MOE_HEAT_TELEMETRY=gpu`).
+//!
+//! Design properties:
+//! - **Zero CUDA Graph recaptures**: allocates one fixed `dev_counters` buffer (`2 * layers *
+//!   experts * 4` bytes: decode monotonic wrapping `u32` counters followed by prefill monotonic
+//!   wrapping `u32` counters). Decode graphs bake fixed counter addresses once and never recapture
+//!   across epoch boundaries.
+//! - **Race-free point-in-time snapshots**: `copy_to_pinned` is enqueued on the compute stream
+//!   strictly between steps/graph replays. CUDA stream ordering guarantees all `atomicAdd` writes
+//!   from step `k` complete before the D2H snapshot begins, and the snapshot completes before step
+//!   `k + 1` writes again.
+//! - **Zero per-layer or per-step host synchronization**: double-buffered [`PinnedBuf`] slots
+//!   paired with [`DeviceEvent`]s are polled non-blockingly via [`PinnedBuf::try_wait`] in strict
+//!   FIFO submission order.
+
+use std::time::Instant;
+
+use crate::EngError;
+use crate::family::mem::moe_heat::{
+    MoeHeatConfig, MoeHeatEpochTracker, MoeHeatGeometry, MoeHeatGpuStats, MoeHeatReport,
+    MonotonicCounterDiffer,
+};
+use crate::kernels::cuda::resident::moe_heat_tally::{
+    MAX_MOE_HEAT_TALLY_EXPERTS, MoeHeatTallyCall,
+};
+use crate::kernels::cuda::{
+    CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
+};
+
+struct EpochSlot {
+    pinned: PinnedBuf,
+    event: DeviceEvent,
+    /// Monotonic submission sequence (`Some(seq)` while DMA is in flight, `None` when idle).
+    in_flight_seq: Option<u64>,
+}
+
+/// Model-agnostic CUDA routed-MoE counter observer owned by a resident step (`LoopStep`).
+pub(crate) struct GpuMoeHeatObserver {
+    geom: MoeHeatGeometry,
+    cfg: MoeHeatConfig,
+    /// Fixed device buffer `[decode: phase_bytes | prefill: phase_bytes]`, zeroed once at startup.
+    dev_counters: DeviceBuffer,
+    phase_bytes: usize,
+    total_bytes: usize,
+    slots: [EpochSlot; 2],
+    next_slot: usize,
+    next_seq: u64,
+    differ: MonotonicCounterDiffer,
+    epoch_tracker: MoeHeatEpochTracker,
+    scratch_bytes: Vec<u8>,
+    scratch_decode: Vec<u32>,
+    scratch_prefill: Vec<u32>,
+    pending_decode_steps: usize,
+    epochs_enqueued: u64,
+    epochs_completed: u64,
+    epochs_skipped_busy: u64,
+    handoff_us_sum: u64,
+    handoff_us_max: u64,
+    graph_captures: u64,
+    graph_replays: u64,
+}
+
+impl GpuMoeHeatObserver {
+    pub(crate) fn new(
+        ctx: &CudaContext,
+        geom: MoeHeatGeometry,
+        cfg: MoeHeatConfig,
+    ) -> Result<Self, EngError> {
+        let epoch_tracker = MoeHeatEpochTracker::new(geom, cfg)?;
+        if geom.experts_per_layer > MAX_MOE_HEAT_TALLY_EXPERTS {
+            return Err(EngError::BadRequest(format!(
+                "moe_heat_gpu: experts_per_layer ({}) exceeds tally kernel limit ({MAX_MOE_HEAT_TALLY_EXPERTS})",
+                geom.experts_per_layer
+            )));
+        }
+        let total_experts = geom.total_experts()?;
+        let phase_bytes = total_experts
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| EngError::BadRequest("moe_heat_gpu: phase bytes overflow".to_owned()))?;
+        let total_bytes = phase_bytes
+            .checked_mul(2)
+            .ok_or_else(|| EngError::BadRequest("moe_heat_gpu: total bytes overflow".to_owned()))?;
+        let dev_counters = ctx.upload(&vec![0u8; total_bytes])?;
+        let slot0 = EpochSlot {
+            pinned: ctx.pinned_buf(total_bytes)?,
+            event: ctx.event()?,
+            in_flight_seq: None,
+        };
+        let slot1 = EpochSlot {
+            pinned: ctx.pinned_buf(total_bytes)?,
+            event: ctx.event()?,
+            in_flight_seq: None,
+        };
+        Ok(Self {
+            geom,
+            cfg,
+            dev_counters,
+            phase_bytes,
+            total_bytes,
+            slots: [slot0, slot1],
+            next_slot: 0,
+            next_seq: 1,
+            differ: MonotonicCounterDiffer::new(total_experts),
+            epoch_tracker,
+            scratch_bytes: vec![0u8; total_bytes],
+            scratch_decode: vec![0u32; total_experts],
+            scratch_prefill: vec![0u32; total_experts],
+            pending_decode_steps: 0,
+            epochs_enqueued: 0,
+            epochs_completed: 0,
+            epochs_skipped_busy: 0,
+            handoff_us_sum: 0,
+            handoff_us_max: 0,
+            graph_captures: 0,
+            graph_replays: 0,
+        })
+    }
+
+    /// Enqueues the CUDA-Graph-capturable device counter tally for one routed layer pass.
+    pub(crate) fn tally_layer(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        routed_layer: usize,
+        is_prefill: bool,
+        ids: DeviceRange<'_>,
+        total_ids: usize,
+    ) -> Result<(), EngError> {
+        if routed_layer >= self.geom.layers || total_ids == 0 {
+            return Ok(());
+        }
+        let layer_bytes = self.geom.experts_per_layer * size_of::<u32>();
+        let phase_offset = if is_prefill { self.phase_bytes } else { 0 };
+        let offset = phase_offset + routed_layer * layer_bytes;
+        let counts = self.dev_counters.range(offset, layer_bytes)?;
+        ctx.moe_heat_tally(
+            stream,
+            MoeHeatTallyCall {
+                ids,
+                counts,
+                total_ids,
+                n_expert: self.geom.experts_per_layer,
+            },
+        )
+    }
+
+    pub(crate) fn record_graph_step(&mut self, captured: bool, replayed: bool) {
+        if captured {
+            self.graph_captures += 1;
+        }
+        if replayed {
+            self.graph_replays += 1;
+        }
+    }
+
+    /// Non-blocking harvest of completed pinned snapshots in strict FIFO submission order.
+    pub(crate) fn harvest_ready(&mut self) -> Result<usize, EngError> {
+        let mut harvested = 0usize;
+        loop {
+            // Pick the in-flight slot with the smallest submission sequence so wrapping diffs are
+            // always strictly monotonic.
+            let oldest = match (self.slots[0].in_flight_seq, self.slots[1].in_flight_seq) {
+                (Some(s0), Some(s1)) => Some(if s0 <= s1 { 0 } else { 1 }),
+                (Some(_), None) => Some(0),
+                (None, Some(_)) => Some(1),
+                (None, None) => None,
+            };
+            let Some(idx) = oldest else {
+                break;
+            };
+            let ready = {
+                let slot = &mut self.slots[idx];
+                slot.pinned.try_wait(&slot.event)?
+            };
+            if !ready {
+                break;
+            }
+            let started = Instant::now();
+            self.slots[idx].pinned.read(0, &mut self.scratch_bytes)?;
+            self.slots[idx].in_flight_seq = None;
+
+            let (dec_bytes, pre_bytes) = self.scratch_bytes.split_at(self.phase_bytes);
+            for (dst, chunk) in self
+                .scratch_decode
+                .iter_mut()
+                .zip(dec_bytes.as_chunks::<4>().0)
+            {
+                *dst = u32::from_le_bytes(*chunk);
+            }
+            for (dst, chunk) in self
+                .scratch_prefill
+                .iter_mut()
+                .zip(pre_bytes.as_chunks::<4>().0)
+            {
+                *dst = u32::from_le_bytes(*chunk);
+            }
+            let (dec_delta, pre_delta) = self
+                .differ
+                .diff_snapshot(&self.scratch_decode, &self.scratch_prefill);
+            self.epoch_tracker.ingest_epoch_deltas(dec_delta, pre_delta);
+
+            let us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            self.handoff_us_sum = self.handoff_us_sum.saturating_add(us);
+            self.handoff_us_max = self.handoff_us_max.max(us);
+            self.epochs_completed += 1;
+            harvested += 1;
+        }
+        Ok(harvested)
+    }
+
+    /// Called after each decode step or prefill call (outside CUDA Graph capture).
+    /// Polls any ready pinned snapshot non-blockingly and enqueues a new stream-ordered snapshot
+    /// when an epoch boundary is reached.
+    pub(crate) fn on_step_end(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        is_prefill: bool,
+    ) -> Result<(), EngError> {
+        let _ = self.harvest_ready()?;
+        let trigger = if is_prefill {
+            true
+        } else {
+            self.pending_decode_steps += 1;
+            self.pending_decode_steps >= self.cfg.epoch_steps
+        };
+        if !trigger {
+            return Ok(());
+        }
+        let idx = self.next_slot;
+        if self.slots[idx].in_flight_seq.is_some() {
+            self.epochs_skipped_busy += 1;
+            return Ok(());
+        }
+        let src = self.dev_counters.range(0, self.total_bytes)?;
+        ctx.copy_to_pinned(stream, src, &mut self.slots[idx].pinned, 0)?;
+        stream.record(&self.slots[idx].event)?;
+        self.slots[idx].in_flight_seq = Some(self.next_seq);
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_slot ^= 1;
+        self.epochs_enqueued += 1;
+        if !is_prefill {
+            self.pending_decode_steps = 0;
+        }
+        Ok(())
+    }
+
+    /// Non-blocking telemetry snapshot for `/metrics`.
+    pub(crate) fn report(&mut self) -> MoeHeatReport {
+        let _ = self.harvest_ready();
+        let handoff_us_avg = self
+            .handoff_us_sum
+            .checked_div(self.epochs_completed)
+            .unwrap_or(0);
+        let stats = MoeHeatGpuStats {
+            device_bytes: self.total_bytes as u64,
+            pinned_bytes: (self.total_bytes * 2) as u64,
+            epochs_enqueued: self.epochs_enqueued,
+            epochs_completed: self.epochs_completed,
+            epochs_skipped_busy: self.epochs_skipped_busy,
+            handoff_us_avg,
+            handoff_us_max: self.handoff_us_max,
+            graph_captures: self.graph_captures,
+            graph_replays: self.graph_replays,
+        };
+        self.epoch_tracker.report(Some(stats))
+    }
+
+    /// Forces a synchronous flush and harvest of the current device counters (tests only).
+    #[cfg(test)]
+    pub(crate) fn flush_and_sync_for_test(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+    ) -> Result<MoeHeatReport, EngError> {
+        stream.synchronize()?;
+        let _ = self.harvest_ready()?;
+        let idx = self.next_slot;
+        let src = self.dev_counters.range(0, self.total_bytes)?;
+        ctx.copy_to_pinned(stream, src, &mut self.slots[idx].pinned, 0)?;
+        stream.record(&self.slots[idx].event)?;
+        self.slots[idx].in_flight_seq = Some(self.next_seq);
+        self.next_seq += 1;
+        self.next_slot ^= 1;
+        self.epochs_enqueued += 1;
+        stream.synchronize()?;
+        let _ = self.harvest_ready()?;
+        Ok(self.report())
+    }
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod tests {
+    use super::*;
+    use crate::family::mem::moe_heat::MoeHeatMode;
+    use crate::family::step::replay::Replay;
+    use crate::kernels::cuda::device_present;
+
+    #[test]
+    #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
+    fn gpu_counters_capture_in_cuda_graph_with_zero_recaptures_and_exact_counts() {
+        if !device_present(
+            "gpu_counters_capture_in_cuda_graph_with_zero_recaptures_and_exact_counts",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("open cuda context");
+        let stream = ctx.stream().expect("create stream");
+        let geom = MoeHeatGeometry::with_default_granule(2, 16, 4, 1_000_000, 1_000);
+        let cfg = MoeHeatConfig {
+            mode: MoeHeatMode::Gpu,
+            epoch_steps: 2,
+            staging_reserve_bytes: 0,
+            ..MoeHeatConfig::default()
+        };
+        let mut obs = GpuMoeHeatObserver::new(&ctx, geom, cfg).expect("open observer");
+
+        // Layer 0 picks [0, 1, 2, 3], layer 1 picks [4, 5, 6, 7].
+        let ids0: Vec<u8> = [0i32, 1, 2, 3]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let ids1: Vec<u8> = [4i32, 5, 6, 7]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let d_ids0 = ctx.upload(&ids0).expect("upload ids0");
+        let d_ids1 = ctx.upload(&ids1).expect("upload ids1");
+
+        let mut replay: Replay<usize> = Replay::default();
+        let mut captures = 0u64;
+        let mut replays = 0u64;
+        // Run 10 steps across 5 epoch boundaries: step 0 warm, step 1 capture, steps 2..10 replay.
+        for _ in 0..10 {
+            let was_recorded = replay.recorded();
+            let _ = replay
+                .run(&ctx, &stream, || {
+                    obs.tally_layer(&ctx, &stream, 0, false, d_ids0.range(0, 16)?, 4)?;
+                    obs.tally_layer(&ctx, &stream, 1, false, d_ids1.range(0, 16)?, 4)?;
+                    Ok(0usize)
+                })
+                .expect("graph step");
+            let now_recorded = replay.recorded();
+            let captured = !was_recorded && now_recorded;
+            let replayed = was_recorded && now_recorded;
+            if captured {
+                captures += 1;
+            }
+            if replayed {
+                replays += 1;
+            }
+            obs.record_graph_step(captured, replayed);
+            obs.on_step_end(&ctx, &stream, false).expect("epoch end");
+        }
+
+        // Also tally 1 prefill pass on layer 0 picking [12, 13, 14, 15].
+        let p_ids: Vec<u8> = [12i32, 13, 14, 15]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let d_pids = ctx.upload(&p_ids).expect("upload prefill ids");
+        obs.tally_layer(&ctx, &stream, 0, true, d_pids.range(0, 16).unwrap(), 4)
+            .expect("prefill tally");
+        obs.on_step_end(&ctx, &stream, true).expect("prefill end");
+
+        let rep = obs.flush_and_sync_for_test(&ctx, &stream).expect("flush");
+        let stats = rep.gpu_stats.expect("gpu stats");
+        assert_eq!(captures, 1, "graph must capture exactly once across 5 epochs");
+        assert_eq!(replays, 8, "all 8 post-capture steps must replay without recapture");
+        assert_eq!(stats.graph_captures, 1);
+        assert_eq!(stats.graph_replays, 8);
+        assert_eq!(stats.device_bytes, 2 * 2 * 16 * 4);
+        assert_eq!(stats.pinned_bytes, 2 * stats.device_bytes);
+        // 10 decode steps * 2 layers * 4 top_k = 80 decode lookups; 4 prefill lookups.
+        assert_eq!(rep.decode_lookups, 80);
+        assert_eq!(rep.prefill_lookups, 4);
+        assert_eq!(rep.decode_tokens, 10);
+        assert_eq!(rep.prefill_tokens, 1);
+    }
+}

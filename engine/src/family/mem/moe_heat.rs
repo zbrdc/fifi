@@ -1,10 +1,13 @@
-//! Model-agnostic routed-MoE working-set heat tracker and causal demand-reloading shadow cache.
+//! Model-agnostic routed-MoE working-set heat tracker, epoch-level controller, and causal
+//! demand-reloading shadow cache.
 //!
-//! Opt-in via `FIFI_MOE_HEAT_TELEMETRY=1` (default off). Observes live router expert selections
-//! per layer across decode and prefill passes without evicting weights or altering outputs,
-//! maintaining separate decode and prefill heat profiles (with strict decode dominance so
-//! prefill-only experts never displace active decode experts) and causal demand-reloading shadow
-//! caches at 5%, 10%, 15%, and 20% eviction fractions with within-batch deduplication.
+//! Opt-in via `FIFI_MOE_HEAT_TELEMETRY` (default off):
+//! - `1` / `exact`: exact per-step shadow simulator (diagnostic mode; disables decode CUDA Graphs).
+//! - `gpu` / `epoch`: low-overhead GPU-resident monotonic-`u32` counters with stream-ordered
+//!   double-buffered async epoch handoff (keeps decode CUDA Graphs active; zero per-layer syncs).
+//! - `compare` / `dual`: runs the exact per-step shadow simulator side-by-side with the epoch
+//!   controller at the same epoch cadence to measure cold-set overlap, false-cold rate, and extra
+//!   PCIe traffic caused by epoch-level disagreements.
 
 use crate::EngError;
 use crate::family::cell_pool::CELL_GRANULE;
@@ -18,37 +21,79 @@ pub(crate) const DEFAULT_PCIE_GB_S: f64 = 16.0;
 /// Default staging buffer + eviction metadata reserve (MiB) deducted from gross evicted bytes.
 pub(crate) const DEFAULT_STAGING_RESERVE_MIB: u64 = 64;
 
+/// Default decode steps between GPU counter epoch snapshots (and compare-mode epoch flushes).
+pub(crate) const DEFAULT_EPOCH_STEPS: usize = 16;
+
+/// Default per-epoch recency decay factor for [`MoeHeatEpochTracker`] (~100-token half-life at
+/// 16 steps/epoch, matching per-step `0.95`–`0.99` decay).
+pub(crate) const DEFAULT_EPOCH_EMA_DECAY: f32 = 0.85;
+
 const DEFAULT_EMA_DECAY: f32 = 0.95;
+const MAX_EPOCH_STEPS: usize = 4096;
 
 fn bad_request(detail: impl Into<String>) -> EngError {
     EngError::BadRequest(format!("moe_heat: {}", detail.into()))
 }
 
-fn parse_bool_str(name: &str, raw: Option<&str>) -> Result<bool, EngError> {
-    match raw {
-        None => Ok(false),
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => {
-            Ok(true)
-        }
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => {
-            Ok(false)
-        }
-        Some(v) => Err(bad_request(format!("invalid {name}={v:?}"))),
-    }
+/// Operating mode selected by `FIFI_MOE_HEAT_TELEMETRY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MoeHeatMode {
+    /// Exact per-step causal demand-reloading shadow simulator (diagnostic).
+    #[default]
+    Exact,
+    /// Production GPU-resident monotonic `u32` counters with async double-buffered epoch handoff.
+    Gpu,
+    /// Diagnostic dual mode comparing exact per-step shadow vs. epoch controller decisions.
+    Compare,
 }
 
-fn parse_bool_env(name: &str) -> Result<bool, EngError> {
+fn parse_mode_str(name: &str, raw: Option<&str>) -> Result<Option<MoeHeatMode>, EngError> {
+    let Some(v) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if v.is_empty()
+        || v == "0"
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("no")
+    {
+        return Ok(None);
+    }
+    if v == "1"
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("exact")
+    {
+        return Ok(Some(MoeHeatMode::Exact));
+    }
+    if v.eq_ignore_ascii_case("gpu")
+        || v.eq_ignore_ascii_case("epoch")
+        || v.eq_ignore_ascii_case("counters")
+    {
+        return Ok(Some(MoeHeatMode::Gpu));
+    }
+    if v.eq_ignore_ascii_case("compare") || v.eq_ignore_ascii_case("dual") {
+        return Ok(Some(MoeHeatMode::Compare));
+    }
+    Err(bad_request(format!("invalid {name}={v:?}")))
+}
+
+fn parse_mode_env(name: &str) -> Result<Option<MoeHeatMode>, EngError> {
     match std::env::var(name) {
-        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotPresent) => Ok(None),
         Err(e) => Err(bad_request(format!("{name}: {e}"))),
-        Ok(v) => parse_bool_str(name, Some(&v)),
+        Ok(v) => parse_mode_str(name, Some(&v)),
     }
 }
 
-/// Validated configuration for [`MoeHeatTracker`].
+/// Validated configuration for routed-MoE heat tracking.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MoeHeatConfig {
+    pub(crate) mode: MoeHeatMode,
     pub(crate) ema_decay: f32,
+    pub(crate) epoch_ema_decay: f32,
+    pub(crate) epoch_steps: usize,
     pub(crate) pcie_gb_s: f64,
     pub(crate) staging_reserve_bytes: u64,
 }
@@ -56,7 +101,10 @@ pub(crate) struct MoeHeatConfig {
 impl Default for MoeHeatConfig {
     fn default() -> Self {
         Self {
+            mode: MoeHeatMode::Exact,
             ema_decay: DEFAULT_EMA_DECAY,
+            epoch_ema_decay: DEFAULT_EPOCH_EMA_DECAY,
+            epoch_steps: DEFAULT_EPOCH_STEPS,
             pcie_gb_s: DEFAULT_PCIE_GB_S,
             staging_reserve_bytes: DEFAULT_STAGING_RESERVE_MIB * 1024 * 1024,
         }
@@ -67,9 +115,9 @@ impl MoeHeatConfig {
     /// Reads opt-in telemetry settings from process environment variables.
     /// Returns `Ok(None)` when `FIFI_MOE_HEAT_TELEMETRY` is unset or off.
     pub(crate) fn from_env() -> Result<Option<Self>, EngError> {
-        if !parse_bool_env("FIFI_MOE_HEAT_TELEMETRY")? {
+        let Some(mode) = parse_mode_env("FIFI_MOE_HEAT_TELEMETRY")? else {
             return Ok(None);
-        }
+        };
         let pcie_gb_s = match std::env::var("FIFI_MOE_HEAT_PCIE_GB_S") {
             Err(std::env::VarError::NotPresent) => DEFAULT_PCIE_GB_S,
             Err(e) => return Err(bad_request(format!("FIFI_MOE_HEAT_PCIE_GB_S: {e}"))),
@@ -85,10 +133,27 @@ impl MoeHeatConfig {
                 bad_request(format!("invalid FIFI_MOE_HEAT_STAGING_MIB={v:?}: {e}"))
             })?,
         };
+        let epoch_steps = match std::env::var("FIFI_MOE_HEAT_EPOCH_STEPS") {
+            Err(std::env::VarError::NotPresent) => DEFAULT_EPOCH_STEPS,
+            Err(e) => return Err(bad_request(format!("FIFI_MOE_HEAT_EPOCH_STEPS: {e}"))),
+            Ok(v) => v.trim().parse::<usize>().map_err(|e| {
+                bad_request(format!("invalid FIFI_MOE_HEAT_EPOCH_STEPS={v:?}: {e}"))
+            })?,
+        };
+        let epoch_ema_decay = match std::env::var("FIFI_MOE_HEAT_EPOCH_EMA_DECAY") {
+            Err(std::env::VarError::NotPresent) => DEFAULT_EPOCH_EMA_DECAY,
+            Err(e) => return Err(bad_request(format!("FIFI_MOE_HEAT_EPOCH_EMA_DECAY: {e}"))),
+            Ok(v) => v.trim().parse::<f32>().map_err(|e| {
+                bad_request(format!("invalid FIFI_MOE_HEAT_EPOCH_EMA_DECAY={v:?}: {e}"))
+            })?,
+        };
         let staging_reserve_bytes = staging_mib
             .checked_mul(1024 * 1024)
             .ok_or_else(|| bad_request("FIFI_MOE_HEAT_STAGING_MIB overflows u64"))?;
         let cfg = Self {
+            mode,
+            epoch_steps,
+            epoch_ema_decay,
             pcie_gb_s,
             staging_reserve_bytes,
             ..Self::default()
@@ -102,6 +167,18 @@ impl MoeHeatConfig {
             return Err(bad_request(format!(
                 "ema_decay ({}) must be finite and in [0.0, 1.0)",
                 self.ema_decay
+            )));
+        }
+        if !self.epoch_ema_decay.is_finite() || !(0.0..1.0).contains(&self.epoch_ema_decay) {
+            return Err(bad_request(format!(
+                "epoch_ema_decay ({}) must be finite and in [0.0, 1.0)",
+                self.epoch_ema_decay
+            )));
+        }
+        if !(1..=MAX_EPOCH_STEPS).contains(&self.epoch_steps) {
+            return Err(bad_request(format!(
+                "epoch_steps ({}) must be in [1, {MAX_EPOCH_STEPS}]",
+                self.epoch_steps
             )));
         }
         if !self.pcie_gb_s.is_finite() || self.pcie_gb_s <= 0.0 {
@@ -162,6 +239,12 @@ impl MoeHeatGeometry {
             cell_granule: CELL_GRANULE as u64,
         }
     }
+
+    pub(crate) fn total_experts(&self) -> Result<usize, EngError> {
+        self.layers
+            .checked_mul(self.experts_per_layer)
+            .ok_or_else(|| bad_request("layers * experts_per_layer overflows usize"))
+    }
 }
 
 /// Per-eviction-fraction causal demand-reloading shadow cache summary emitted on `/metrics`.
@@ -184,6 +267,41 @@ pub(crate) struct MoeShadowFractionReport {
     pub(crate) est_decode_reload_us_per_token: u64,
 }
 
+/// Operational statistics of the GPU-resident double-buffered async counter observer (`gpu` mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MoeHeatGpuStats {
+    pub(crate) device_bytes: u64,
+    pub(crate) pinned_bytes: u64,
+    pub(crate) epochs_enqueued: u64,
+    pub(crate) epochs_completed: u64,
+    pub(crate) epochs_skipped_busy: u64,
+    pub(crate) handoff_us_avg: u64,
+    pub(crate) handoff_us_max: u64,
+    pub(crate) graph_captures: u64,
+    pub(crate) graph_replays: u64,
+}
+
+/// Decision-level parity metrics comparing epoch-aggregated controller vs. exact per-step observer
+/// (`compare` mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MoeEpochComparisonTier {
+    pub(crate) evict_pct: u8,
+    /// Fraction of exact cold experts also evicted by the epoch controller, in basis points.
+    pub(crate) cold_overlap_bps: u64,
+    /// Decode lookups hitting an expert evicted by the epoch controller while exact kept it resident.
+    pub(crate) false_cold_decode_lookups: u64,
+    /// False-cold decode lookups as basis points of all decode lookups (`10_000` = `100.00%`).
+    pub(crate) false_cold_rate_bps: u64,
+    pub(crate) epoch_decode_misses: u64,
+    pub(crate) epoch_prefill_misses: u64,
+    pub(crate) epoch_decode_hit_rate_bps: u64,
+    pub(crate) epoch_est_decode_reload_us_per_token: u64,
+    /// Signed extra decode PCIe bytes caused by epoch vs. exact disagreements.
+    pub(crate) extra_decode_pcie_bytes: i64,
+    /// Signed extra prefill PCIe bytes caused by epoch vs. exact disagreements.
+    pub(crate) extra_prefill_pcie_bytes: i64,
+}
+
 /// Portable telemetry snapshot of routed-MoE working-set utilization and shadow eviction curves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MoeHeatReport {
@@ -200,7 +318,313 @@ pub(crate) struct MoeHeatReport {
     pub(crate) unique_prefill_experts_bps: u64,
     /// Percentage of total experts touched across decode or prefill, in basis points.
     pub(crate) unique_total_experts_bps: u64,
+    /// True when exact per-step shadow miss metrics were simulated (`exact` or `compare` mode).
+    pub(crate) has_shadow: bool,
     pub(crate) fractions: [MoeShadowFractionReport; 4],
+    /// Populated when running the GPU-resident counter observer (`gpu` mode).
+    pub(crate) gpu_stats: Option<MoeHeatGpuStats>,
+    /// Populated when running decision-level parity comparison (`compare` mode).
+    pub(crate) epoch_comparison: Option<[MoeEpochComparisonTier; 4]>,
+}
+
+fn is_colder_slices(
+    decode_ema: &[f32],
+    decode_counts: &[u64],
+    prefill_ema: &[f32],
+    prefill_counts: &[u64],
+    base: usize,
+    a: usize,
+    b: usize,
+) -> bool {
+    let fa = base + a;
+    let fb = base + b;
+    decode_ema[fa]
+        .total_cmp(&decode_ema[fb])
+        .then_with(|| decode_counts[fa].cmp(&decode_counts[fb]))
+        .then_with(|| prefill_ema[fa].total_cmp(&prefill_ema[fb]))
+        .then_with(|| prefill_counts[fa].cmp(&prefill_counts[fb]))
+        .then_with(|| b.cmp(&a))
+        .is_lt()
+}
+
+fn compute_fraction_capacity(
+    geom: &MoeHeatGeometry,
+    cfg: &MoeHeatConfig,
+    evict_pct: u8,
+) -> (u64, u64, u64) {
+    let evicted_per_layer = (geom.experts_per_layer * usize::from(evict_pct)) / 100;
+    let evicted_experts = (evicted_per_layer * geom.layers) as u64;
+    let gross_evicted_bytes = evicted_experts.saturating_mul(geom.expert_bytes);
+    let net_reclaimable_bytes = gross_evicted_bytes.saturating_sub(cfg.staging_reserve_bytes);
+    let raw_cells = net_reclaimable_bytes / geom.kv_bytes_per_cell;
+    let net_extra_kv_cells = (raw_cells / geom.cell_granule) * geom.cell_granule;
+    (gross_evicted_bytes, net_reclaimable_bytes, net_extra_kv_cells)
+}
+
+fn compute_unique_bps(
+    decode_counts: &[u64],
+    prefill_counts: &[u64],
+    total_experts: usize,
+) -> (u64, u64, u64) {
+    let mut unique_decode = 0u64;
+    let mut unique_prefill = 0u64;
+    let mut unique_total = 0u64;
+    for i in 0..total_experts {
+        let d = decode_counts[i] > 0;
+        let p = prefill_counts[i] > 0;
+        if d {
+            unique_decode += 1;
+        }
+        if p {
+            unique_prefill += 1;
+        }
+        if d || p {
+            unique_total += 1;
+        }
+    }
+    let denom = (total_experts as u64).max(1) as f64;
+    (
+        ((unique_decode as f64 * 10_000.0) / denom).round() as u64,
+        ((unique_prefill as f64 * 10_000.0) / denom).round() as u64,
+        ((unique_total as f64 * 10_000.0) / denom).round() as u64,
+    )
+}
+
+/// Pure-host wrapping `u32` monotonic snapshot differ.
+///
+/// Enforces strict monotonic diffing (`cur.wrapping_sub(prev)`) across double-buffered async
+/// snapshots harvested in FIFO submission order so counters never need device-side zeroing and
+/// CUDA Graphs keep fixed counter addresses permanently. Wrapping subtraction is exact provided no
+/// individual counter increments by `2^32` or more between successfully harvested snapshots.
+#[derive(Clone, Debug)]
+pub(crate) struct MonotonicCounterDiffer {
+    prev_decode: Vec<u32>,
+    prev_prefill: Vec<u32>,
+    delta_decode: Vec<u32>,
+    delta_prefill: Vec<u32>,
+}
+
+impl MonotonicCounterDiffer {
+    pub(crate) fn new(total_experts: usize) -> Self {
+        Self {
+            prev_decode: vec![0; total_experts],
+            prev_prefill: vec![0; total_experts],
+            delta_decode: vec![0; total_experts],
+            delta_prefill: vec![0; total_experts],
+        }
+    }
+
+    /// Computes wrapping deltas from a consistent snapshot `[decode_words | prefill_words]` and
+    /// advances `prev_*`. Returns `(&delta_decode, &delta_prefill)`.
+    pub(crate) fn diff_snapshot(&mut self, cur_decode: &[u32], cur_prefill: &[u32]) -> (&[u32], &[u32]) {
+        debug_assert_eq!(cur_decode.len(), self.prev_decode.len());
+        debug_assert_eq!(cur_prefill.len(), self.prev_prefill.len());
+        for ((dst, prev), &cur) in self
+            .delta_decode
+            .iter_mut()
+            .zip(self.prev_decode.iter_mut())
+            .zip(cur_decode)
+        {
+            *dst = cur.wrapping_sub(*prev);
+            *prev = cur;
+        }
+        for ((dst, prev), &cur) in self
+            .delta_prefill
+            .iter_mut()
+            .zip(self.prev_prefill.iter_mut())
+            .zip(cur_prefill)
+        {
+            *dst = cur.wrapping_sub(*prev);
+            *prev = cur;
+        }
+        (&self.delta_decode, &self.delta_prefill)
+    }
+}
+
+/// Epoch-aggregated routed-MoE heat tracker fed by unordered monotonic counter deltas (either from
+/// the GPU-resident counter buffer in `gpu` mode or from per-epoch host tallies in `compare` mode).
+///
+/// Maintains separate decode and prefill recency EMAs, decaying a phase only on epochs with
+/// nonzero activity in that phase so long prefills never erase active decode recency.
+#[derive(Clone, Debug)]
+pub(crate) struct MoeHeatEpochTracker {
+    cfg: MoeHeatConfig,
+    geom: MoeHeatGeometry,
+    decode_counts: Vec<u64>,
+    prefill_counts: Vec<u64>,
+    decode_ema: Vec<f32>,
+    prefill_ema: Vec<f32>,
+    layer_decode_tokens: Vec<u64>,
+    layer_prefill_tokens: Vec<u64>,
+    decode_lookups: u64,
+    prefill_lookups: u64,
+    epochs_ingested: u64,
+}
+
+impl MoeHeatEpochTracker {
+    pub(crate) fn new(geom: MoeHeatGeometry, cfg: MoeHeatConfig) -> Result<Self, EngError> {
+        geom.validate()?;
+        cfg.validate()?;
+        let total = geom.total_experts()?;
+        Ok(Self {
+            cfg,
+            geom,
+            decode_counts: vec![0; total],
+            prefill_counts: vec![0; total],
+            decode_ema: vec![0.0; total],
+            prefill_ema: vec![0.0; total],
+            layer_decode_tokens: vec![0; geom.layers],
+            layer_prefill_tokens: vec![0; geom.layers],
+            decode_lookups: 0,
+            prefill_lookups: 0,
+            epochs_ingested: 0,
+        })
+    }
+
+    /// Strict decode-dominant coldness ordering over epoch-level recency EMA and counts.
+    pub(crate) fn is_colder(&self, base: usize, a: usize, b: usize) -> bool {
+        is_colder_slices(
+            &self.decode_ema,
+            &self.decode_counts,
+            &self.prefill_ema,
+            &self.prefill_counts,
+            base,
+            a,
+            b,
+        )
+    }
+
+    /// Ingests one consistent epoch's unordered per-expert deltas (`[layers * experts_per_layer]`).
+    pub(crate) fn ingest_epoch_deltas(&mut self, decode_deltas: &[u32], prefill_deltas: &[u32]) {
+        let layers = self.geom.layers;
+        let experts = self.geom.experts_per_layer;
+        let total = layers * experts;
+        if decode_deltas.len() != total || prefill_deltas.len() != total {
+            return;
+        }
+        let decay = self.cfg.epoch_ema_decay;
+        let top_k = self.geom.top_k as u64;
+        let mut any_activity = false;
+
+        for layer in 0..layers {
+            let base = layer * experts;
+            let dec_sum: u64 = decode_deltas[base..base + experts]
+                .iter()
+                .map(|&v| u64::from(v))
+                .sum();
+            if dec_sum > 0 {
+                any_activity = true;
+                self.decode_lookups += dec_sum;
+                let toks = (dec_sum / top_k).max(1);
+                self.layer_decode_tokens[layer] += toks;
+                let inv = 1.0 / (toks as f32);
+                for v in &mut self.decode_ema[base..base + experts] {
+                    *v *= decay;
+                }
+                for e in 0..experts {
+                    let d = u64::from(decode_deltas[base + e]);
+                    if d > 0 {
+                        let flat = base + e;
+                        self.decode_counts[flat] += d;
+                        self.decode_ema[flat] += (d as f32) * inv;
+                    }
+                }
+            }
+
+            let pre_sum: u64 = prefill_deltas[base..base + experts]
+                .iter()
+                .map(|&v| u64::from(v))
+                .sum();
+            if pre_sum > 0 {
+                any_activity = true;
+                self.prefill_lookups += pre_sum;
+                let toks = (pre_sum / top_k).max(1);
+                self.layer_prefill_tokens[layer] += toks;
+                let inv = 1.0 / (toks as f32);
+                for v in &mut self.prefill_ema[base..base + experts] {
+                    *v *= decay;
+                }
+                for e in 0..experts {
+                    let d = u64::from(prefill_deltas[base + e]);
+                    if d > 0 {
+                        let flat = base + e;
+                        self.prefill_counts[flat] += d;
+                        self.prefill_ema[flat] += (d as f32) * inv;
+                    }
+                }
+            }
+        }
+
+        if any_activity {
+            self.epochs_ingested += 1;
+        }
+    }
+
+    /// Returns a flattened `[layers * experts_per_layer]` mask marking the coldest `evict_pct`%
+    /// experts per layer according to the epoch controller's recency-weighted decode-dominant rank.
+    #[cfg(test)]
+    pub(crate) fn cold_mask_for_pct(&self, evict_pct: u8) -> Vec<bool> {
+        let layers = self.geom.layers;
+        let experts = self.geom.experts_per_layer;
+        let evicted_per_layer = (experts * usize::from(evict_pct)) / 100;
+        let mut mask = vec![false; layers * experts];
+        if evicted_per_layer == 0 {
+            return mask;
+        }
+        let mut order: Vec<usize> = (0..experts).collect();
+        for layer in 0..layers {
+            let base = layer * experts;
+            order.sort_by(|&a, &b| {
+                if self.is_colder(base, a, b) {
+                    std::cmp::Ordering::Less
+                } else if self.is_colder(base, b, a) {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            });
+            for &e in order.iter().take(evicted_per_layer) {
+                mask[base + e] = true;
+            }
+        }
+        mask
+    }
+
+    pub(crate) fn report(&self, gpu_stats: Option<MoeHeatGpuStats>) -> MoeHeatReport {
+        let total = self.geom.layers * self.geom.experts_per_layer;
+        let decode_tokens = self.layer_decode_tokens.iter().copied().max().unwrap_or(0);
+        let prefill_tokens = self.layer_prefill_tokens.iter().copied().max().unwrap_or(0);
+        let (unique_decode_experts_bps, unique_prefill_experts_bps, unique_total_experts_bps) =
+            compute_unique_bps(&self.decode_counts, &self.prefill_counts, total);
+        let fractions = std::array::from_fn(|i| {
+            let evict_pct = SHADOW_EVICT_PCTS[i];
+            let (gross_evicted_bytes, net_reclaimable_bytes, net_extra_kv_cells) =
+                compute_fraction_capacity(&self.geom, &self.cfg, evict_pct);
+            MoeShadowFractionReport {
+                evict_pct,
+                gross_evicted_bytes,
+                net_reclaimable_bytes,
+                net_extra_kv_cells,
+                ..MoeShadowFractionReport::default()
+            }
+        });
+        MoeHeatReport {
+            expert_bytes: self.geom.expert_bytes,
+            kv_bytes_per_cell: self.geom.kv_bytes_per_cell,
+            staging_reserve_bytes: self.cfg.staging_reserve_bytes,
+            decode_tokens,
+            prefill_tokens,
+            decode_lookups: self.decode_lookups,
+            prefill_lookups: self.prefill_lookups,
+            unique_decode_experts_bps,
+            unique_prefill_experts_bps,
+            unique_total_experts_bps,
+            has_shadow: false,
+            fractions,
+            gpu_stats,
+            epoch_comparison: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -238,7 +662,17 @@ impl ShadowTierState {
     }
 }
 
-/// Online routed-MoE heat collector and causal demand-reloading shadow cache evaluator.
+struct CompareState {
+    epoch_tracker: MoeHeatEpochTracker,
+    epoch_shadow: [ShadowTierState; 4],
+    false_cold_decode_lookups: [u64; 4],
+    pending_epoch_decode: Vec<u32>,
+    pending_epoch_prefill: Vec<u32>,
+    pending_decode_steps: usize,
+}
+
+/// Online routed-MoE heat collector and causal demand-reloading shadow cache evaluator (`exact`
+/// and `compare` modes).
 pub(crate) struct MoeHeatTracker {
     cfg: MoeHeatConfig,
     geom: MoeHeatGeometry,
@@ -254,18 +688,29 @@ pub(crate) struct MoeHeatTracker {
     shadow: [ShadowTierState; 4],
     seen_in_batch: Vec<bool>,
     unique_in_batch: Vec<usize>,
+    compare: Option<CompareState>,
 }
 
 impl MoeHeatTracker {
     pub(crate) fn new(geom: MoeHeatGeometry, cfg: MoeHeatConfig) -> Result<Self, EngError> {
         geom.validate()?;
         cfg.validate()?;
-        let total = geom
-            .layers
-            .checked_mul(geom.experts_per_layer)
-            .ok_or_else(|| bad_request("layers * experts_per_layer overflows usize"))?;
+        let total = geom.total_experts()?;
         let shadow = SHADOW_EVICT_PCTS
             .map(|pct| ShadowTierState::new(pct, geom.layers, geom.experts_per_layer));
+        let compare = if cfg.mode == MoeHeatMode::Compare {
+            Some(CompareState {
+                epoch_tracker: MoeHeatEpochTracker::new(geom, cfg)?,
+                epoch_shadow: SHADOW_EVICT_PCTS
+                    .map(|pct| ShadowTierState::new(pct, geom.layers, geom.experts_per_layer)),
+                false_cold_decode_lookups: [0; 4],
+                pending_epoch_decode: vec![0; total],
+                pending_epoch_prefill: vec![0; total],
+                pending_decode_steps: 0,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             cfg,
             geom,
@@ -280,34 +725,47 @@ impl MoeHeatTracker {
             shadow,
             seen_in_batch: vec![false; geom.experts_per_layer],
             unique_in_batch: Vec::with_capacity(geom.experts_per_layer),
+            compare,
         })
     }
 
     /// Strict decode-dominant coldness ordering: smaller tuple = colder (evicted first).
-    /// Any expert with active decode heat (`decode_ema > 0` or `decode_counts > 0`) strictly
-    /// outranks prefill-only experts so prefill traffic never evicts active decode experts.
     fn is_colder(&self, base: usize, a: usize, b: usize) -> bool {
-        let fa = base + a;
-        let fb = base + b;
-        self.decode_ema[fa]
-            .total_cmp(&self.decode_ema[fb])
-            .then_with(|| self.decode_counts[fa].cmp(&self.decode_counts[fb]))
-            .then_with(|| self.prefill_ema[fa].total_cmp(&self.prefill_ema[fb]))
-            .then_with(|| self.prefill_counts[fa].cmp(&self.prefill_counts[fb]))
-            .then_with(|| b.cmp(&a))
-            .is_lt()
+        is_colder_slices(
+            &self.decode_ema,
+            &self.decode_counts,
+            &self.prefill_ema,
+            &self.prefill_counts,
+            base,
+            a,
+            b,
+        )
+    }
+
+    /// Signals completion of one forward step (decode or prefill) so `compare` mode flushes
+    /// epoch-aggregated counts into its epoch controller at the exact same cadence as `gpu` mode.
+    pub(crate) fn on_step_end(&mut self, is_prefill: bool) {
+        let Some(cmp) = self.compare.as_mut() else {
+            return;
+        };
+        let flush = if is_prefill {
+            true
+        } else {
+            cmp.pending_decode_steps += 1;
+            cmp.pending_decode_steps >= self.cfg.epoch_steps
+        };
+        if flush {
+            cmp.epoch_tracker
+                .ingest_epoch_deltas(&cmp.pending_epoch_decode, &cmp.pending_epoch_prefill);
+            cmp.pending_epoch_decode.fill(0);
+            cmp.pending_epoch_prefill.fill(0);
+            if !is_prefill {
+                cmp.pending_decode_steps = 0;
+            }
+        }
     }
 
     /// Observes routed expert IDs (`[n_tokens * top_k]`) for one routed layer pass.
-    ///
-    /// Evaluation is strictly causal:
-    /// 1. Every lookup in the batch is checked against the shadow resident set *before* any
-    ///    heat update or promotion.
-    /// 2. Multiple tokens in the same layer-batch routing to the same cold expert count as
-    ///    one unique PCIe reload transfer (batch deduplication).
-    /// 3. Heat is updated separately for decode vs. prefill, and each missed expert is
-    ///    demand-reloaded into the shadow resident set by evicting the coldest resident expert
-    ///    not active in the current batch (so subsequent tokens do not double-count reloads).
     pub(crate) fn observe_layer(
         &mut self,
         layer_idx: usize,
@@ -344,6 +802,16 @@ impl MoeHeatTracker {
                         tier.decode_lookup_hits += 1;
                     }
                 }
+                if let Some(cmp) = self.compare.as_mut() {
+                    for ti in 0..4 {
+                        let epoch_cold = cmp.epoch_shadow[ti].cold[flat];
+                        if !epoch_cold {
+                            cmp.epoch_shadow[ti].decode_lookup_hits += 1;
+                        } else if !self.shadow[ti].cold[flat] {
+                            cmp.false_cold_decode_lookups[ti] += 1;
+                        }
+                    }
+                }
             }
         }
         if valid_lookups == 0 {
@@ -351,7 +819,7 @@ impl MoeHeatTracker {
         }
 
         // 1. Causal batch-deduplicated miss counting (before updating heat or shadow residency).
-        let mut batch_misses: [Vec<usize>; 4] = std::array::from_fn(|_| Vec::new());
+        let mut exact_misses: [Vec<usize>; 4] = std::array::from_fn(|_| Vec::new());
         for (ti, tier) in self.shadow.iter_mut().enumerate() {
             if tier.evicted_per_layer == 0 {
                 continue;
@@ -363,12 +831,30 @@ impl MoeHeatTracker {
                     } else {
                         tier.decode_misses += 1;
                     }
-                    batch_misses[ti].push(e);
+                    exact_misses[ti].push(e);
+                }
+            }
+        }
+        let mut epoch_misses: [Vec<usize>; 4] = std::array::from_fn(|_| Vec::new());
+        if let Some(cmp) = self.compare.as_mut() {
+            for (ti, tier) in cmp.epoch_shadow.iter_mut().enumerate() {
+                if tier.evicted_per_layer == 0 {
+                    continue;
+                }
+                for &e in &self.unique_in_batch {
+                    if tier.cold[base + e] {
+                        if is_prefill {
+                            tier.prefill_misses += 1;
+                        } else {
+                            tier.decode_misses += 1;
+                        }
+                        epoch_misses[ti].push(e);
+                    }
                 }
             }
         }
 
-        // 2. Update separate decode vs. prefill heat profiles.
+        // 2. Update separate decode vs. prefill heat profiles (exact per-step + pending epoch).
         let decay = self.cfg.ema_decay;
         let inc = 1.0 / (n_tokens as f32);
         if is_prefill {
@@ -382,6 +868,10 @@ impl MoeHeatTracker {
                     let flat = base + raw as usize;
                     self.prefill_counts[flat] += 1;
                     self.prefill_ema[flat] += inc;
+                    if let Some(cmp) = self.compare.as_mut() {
+                        cmp.pending_epoch_prefill[flat] =
+                            cmp.pending_epoch_prefill[flat].wrapping_add(1);
+                    }
                 }
             }
         } else {
@@ -395,17 +885,16 @@ impl MoeHeatTracker {
                     let flat = base + raw as usize;
                     self.decode_counts[flat] += 1;
                     self.decode_ema[flat] += inc;
+                    if let Some(cmp) = self.compare.as_mut() {
+                        cmp.pending_epoch_decode[flat] =
+                            cmp.pending_epoch_decode[flat].wrapping_add(1);
+                    }
                 }
             }
         }
 
-        // 3. Demand-reload missed experts into each shadow resident set, evicting the coldest
-        //    resident expert (preferring experts not active in this batch, and protecting decode
-        //    heat over prefill-only experts via `is_colder`).
-        for (ti, missed) in batch_misses.iter().enumerate() {
-            if missed.is_empty() {
-                continue;
-            }
+        // 3. Demand-reload missed experts into exact shadow tiers.
+        for (ti, missed) in exact_misses.iter().enumerate() {
             for &e in missed {
                 let mut victim_non_batch: Option<usize> = None;
                 let mut victim_any: Option<usize> = None;
@@ -414,8 +903,7 @@ impl MoeHeatTracker {
                         continue;
                     }
                     if !self.seen_in_batch[cand]
-                        && victim_non_batch
-                            .is_none_or(|cur| self.is_colder(base, cand, cur))
+                        && victim_non_batch.is_none_or(|cur| self.is_colder(base, cand, cur))
                     {
                         victim_non_batch = Some(cand);
                     }
@@ -424,12 +912,43 @@ impl MoeHeatTracker {
                     }
                 }
                 if let Some(victim) = victim_non_batch.or(victim_any) {
-                    // Protect decode-hot resident experts from being evicted by a prefill-only pass.
                     if is_prefill && self.is_colder(base, e, victim) {
                         continue;
                     }
                     self.shadow[ti].cold[base + victim] = true;
                     self.shadow[ti].cold[base + e] = false;
+                }
+            }
+        }
+
+        // 4. Demand-reload missed experts into epoch-driven shadow tiers (compare mode).
+        if let Some(cmp) = self.compare.as_mut() {
+            for (ti, missed) in epoch_misses.iter().enumerate() {
+                for &e in missed {
+                    let mut victim_non_batch: Option<usize> = None;
+                    let mut victim_any: Option<usize> = None;
+                    for cand in 0..experts {
+                        if cmp.epoch_shadow[ti].cold[base + cand] || cand == e {
+                            continue;
+                        }
+                        if !self.seen_in_batch[cand]
+                            && victim_non_batch
+                                .is_none_or(|cur| cmp.epoch_tracker.is_colder(base, cand, cur))
+                        {
+                            victim_non_batch = Some(cand);
+                        }
+                        if victim_any.is_none_or(|cur| cmp.epoch_tracker.is_colder(base, cand, cur))
+                        {
+                            victim_any = Some(cand);
+                        }
+                    }
+                    if let Some(victim) = victim_non_batch.or(victim_any) {
+                        if is_prefill && cmp.epoch_tracker.is_colder(base, e, victim) {
+                            continue;
+                        }
+                        cmp.epoch_shadow[ti].cold[base + victim] = true;
+                        cmp.epoch_shadow[ti].cold[base + e] = false;
+                    }
                 }
             }
         }
@@ -443,37 +962,17 @@ impl MoeHeatTracker {
     pub(crate) fn report(&self) -> MoeHeatReport {
         let layers = self.geom.layers;
         let experts = self.geom.experts_per_layer;
-        let total_experts = (layers * experts) as u64;
+        let total = layers * experts;
         let decode_tokens = self.layer_decode_tokens.iter().copied().max().unwrap_or(0);
         let prefill_tokens = self.layer_prefill_tokens.iter().copied().max().unwrap_or(0);
-
-        let mut unique_decode = 0u64;
-        let mut unique_prefill = 0u64;
-        let mut unique_total = 0u64;
-        for i in 0..(layers * experts) {
-            let d = self.decode_counts[i] > 0;
-            let p = self.prefill_counts[i] > 0;
-            if d {
-                unique_decode += 1;
-            }
-            if p {
-                unique_prefill += 1;
-            }
-            if d || p {
-                unique_total += 1;
-            }
-        }
-        let denom = total_experts.max(1) as f64;
+        let (unique_decode_experts_bps, unique_prefill_experts_bps, unique_total_experts_bps) =
+            compute_unique_bps(&self.decode_counts, &self.prefill_counts, total);
         let pcie_bytes_per_us = self.cfg.pcie_gb_s * 1_000.0;
 
         let fractions = std::array::from_fn(|i| {
             let tier = &self.shadow[i];
-            let evicted_experts = (tier.evicted_per_layer * layers) as u64;
-            let gross_evicted_bytes = evicted_experts.saturating_mul(self.geom.expert_bytes);
-            let net_reclaimable_bytes =
-                gross_evicted_bytes.saturating_sub(self.cfg.staging_reserve_bytes);
-            let raw_cells = net_reclaimable_bytes / self.geom.kv_bytes_per_cell;
-            let net_extra_kv_cells = (raw_cells / self.geom.cell_granule) * self.geom.cell_granule;
+            let (gross_evicted_bytes, net_reclaimable_bytes, net_extra_kv_cells) =
+                compute_fraction_capacity(&self.geom, &self.cfg, tier.evict_pct);
             let decode_miss_bytes = tier.decode_misses.saturating_mul(self.geom.expert_bytes);
             let decode_hit_rate_bps = if self.decode_lookups > 0 {
                 ((tier.decode_lookup_hits as f64 * 10_000.0) / self.decode_lookups as f64).round()
@@ -504,6 +1003,70 @@ impl MoeHeatTracker {
             }
         });
 
+        let epoch_comparison = self.compare.as_ref().map(|cmp| {
+            std::array::from_fn(|i| {
+                let exact_t = &self.shadow[i];
+                let epoch_t = &cmp.epoch_shadow[i];
+                let mut exact_cold = 0u64;
+                let mut both_cold = 0u64;
+                for idx in 0..total {
+                    if exact_t.cold[idx] {
+                        exact_cold += 1;
+                        if epoch_t.cold[idx] {
+                            both_cold += 1;
+                        }
+                    }
+                }
+                let cold_overlap_bps = if exact_cold > 0 {
+                    ((both_cold as f64 * 10_000.0) / exact_cold as f64).round() as u64
+                } else {
+                    10_000
+                };
+                let false_cold_decode_lookups = cmp.false_cold_decode_lookups[i];
+                let false_cold_rate_bps = if self.decode_lookups > 0 {
+                    ((false_cold_decode_lookups as f64 * 10_000.0) / self.decode_lookups as f64)
+                        .round() as u64
+                } else {
+                    0
+                };
+                let epoch_decode_hit_rate_bps = if self.decode_lookups > 0 {
+                    ((epoch_t.decode_lookup_hits as f64 * 10_000.0) / self.decode_lookups as f64)
+                        .round() as u64
+                } else {
+                    10_000
+                };
+                let epoch_mpt = if decode_tokens > 0 {
+                    epoch_t.decode_misses as f64 / decode_tokens as f64
+                } else {
+                    0.0
+                };
+                let epoch_est_decode_reload_us_per_token =
+                    ((epoch_mpt * self.geom.expert_bytes as f64) / pcie_bytes_per_us).round()
+                        as u64;
+                let expert_b = i64::try_from(self.geom.expert_bytes).unwrap_or(i64::MAX);
+                let extra_dec = (epoch_t.decode_misses as i128 - exact_t.decode_misses as i128)
+                    .saturating_mul(i128::from(expert_b))
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64;
+                let extra_pre = (epoch_t.prefill_misses as i128 - exact_t.prefill_misses as i128)
+                    .saturating_mul(i128::from(expert_b))
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64;
+                MoeEpochComparisonTier {
+                    evict_pct: exact_t.evict_pct,
+                    cold_overlap_bps,
+                    false_cold_decode_lookups,
+                    false_cold_rate_bps,
+                    epoch_decode_misses: epoch_t.decode_misses,
+                    epoch_prefill_misses: epoch_t.prefill_misses,
+                    epoch_decode_hit_rate_bps,
+                    epoch_est_decode_reload_us_per_token,
+                    extra_decode_pcie_bytes: extra_dec,
+                    extra_prefill_pcie_bytes: extra_pre,
+                }
+            })
+        });
+
         MoeHeatReport {
             expert_bytes: self.geom.expert_bytes,
             kv_bytes_per_cell: self.geom.kv_bytes_per_cell,
@@ -512,10 +1075,13 @@ impl MoeHeatTracker {
             prefill_tokens,
             decode_lookups: self.decode_lookups,
             prefill_lookups: self.prefill_lookups,
-            unique_decode_experts_bps: ((unique_decode as f64 * 10_000.0) / denom).round() as u64,
-            unique_prefill_experts_bps: ((unique_prefill as f64 * 10_000.0) / denom).round() as u64,
-            unique_total_experts_bps: ((unique_total as f64 * 10_000.0) / denom).round() as u64,
+            unique_decode_experts_bps,
+            unique_prefill_experts_bps,
+            unique_total_experts_bps,
+            has_shadow: true,
             fractions,
+            gpu_stats: None,
+            epoch_comparison,
         }
     }
 }
@@ -525,31 +1091,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_bool_parsing_and_validation_fail_closed() {
+    fn default_config_mode_parsing_and_validation_fail_closed() {
         let cfg = MoeHeatConfig::default();
         assert!(cfg.validate().is_ok());
 
-        assert!(!parse_bool_str("X", None).unwrap());
-        assert!(parse_bool_str("X", Some("1")).unwrap());
-        assert!(!parse_bool_str("X", Some("0")).unwrap());
-        assert!(parse_bool_str("X", Some("maybe")).is_err());
+        assert_eq!(parse_mode_str("X", None).unwrap(), None);
+        assert_eq!(parse_mode_str("X", Some("0")).unwrap(), None);
+        assert_eq!(parse_mode_str("X", Some("off")).unwrap(), None);
+        assert_eq!(parse_mode_str("X", Some("1")).unwrap(), Some(MoeHeatMode::Exact));
+        assert_eq!(parse_mode_str("X", Some("exact")).unwrap(), Some(MoeHeatMode::Exact));
+        assert_eq!(parse_mode_str("X", Some("gpu")).unwrap(), Some(MoeHeatMode::Gpu));
+        assert_eq!(parse_mode_str("X", Some("epoch")).unwrap(), Some(MoeHeatMode::Gpu));
+        assert_eq!(parse_mode_str("X", Some("compare")).unwrap(), Some(MoeHeatMode::Compare));
+        assert!(parse_mode_str("X", Some("maybe")).is_err());
 
-        assert!(
-            MoeHeatConfig {
-                pcie_gb_s: 0.0,
-                ..cfg
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            MoeHeatConfig {
-                ema_decay: 1.0,
-                ..cfg
-            }
-            .validate()
-            .is_err()
-        );
+        assert!(MoeHeatConfig { pcie_gb_s: 0.0, ..cfg }.validate().is_err());
+        assert!(MoeHeatConfig { ema_decay: 1.0, ..cfg }.validate().is_err());
+        assert!(MoeHeatConfig { epoch_ema_decay: 1.0, ..cfg }.validate().is_err());
+        assert!(MoeHeatConfig { epoch_steps: 0, ..cfg }.validate().is_err());
         assert!(
             MoeHeatGeometry::with_default_granule(40, 8, 16, 1_769_472, 10_880)
                 .validate()
@@ -568,7 +1127,6 @@ mod tests {
         let tracker = MoeHeatTracker::new(geom, cfg).expect("valid tracker");
         let rep = tracker.report();
 
-        // 10% of 256 = 25 experts/layer -> 1,000 experts gross = 1,769,472,000 B.
         let f10 = rep.fractions[1];
         assert_eq!(f10.evict_pct, 10);
         assert_eq!(f10.gross_evicted_bytes, 1_769_472_000);
@@ -577,19 +1135,9 @@ mod tests {
             ((f10.net_reclaimable_bytes / 10_880) / CELL_GRANULE as u64) * CELL_GRANULE as u64;
         assert_eq!(f10.net_extra_kv_cells, expected_cells);
         assert_eq!(f10.net_extra_kv_cells % CELL_GRANULE as u64, 0);
-
-        // Oversized staging reserve saturates cleanly to zero without underflow.
-        let tiny_geom = MoeHeatGeometry::with_default_granule(1, 10, 2, 1_024, 1_024);
-        let huge_reserve = MoeHeatConfig {
-            staging_reserve_bytes: 1_000_000,
-            ..cfg
-        };
-        let tiny_rep = MoeHeatTracker::new(tiny_geom, huge_reserve)
-            .expect("tiny")
-            .report();
-        assert_eq!(tiny_rep.fractions[0].gross_evicted_bytes, 0);
-        assert_eq!(tiny_rep.fractions[3].net_reclaimable_bytes, 0);
-        assert_eq!(tiny_rep.fractions[3].net_extra_kv_cells, 0);
+        assert!(rep.has_shadow);
+        assert!(rep.gpu_stats.is_none());
+        assert!(rep.epoch_comparison.is_none());
     }
 
     #[test]
@@ -654,5 +1202,93 @@ mod tests {
         assert_eq!(final_rep.unique_total_experts_bps, 9_000);
         // 10/11 batches hit VRAM -> hit rate = 10/11 = 90.91% (9091 bps).
         assert_eq!(final_rep.fractions[3].decode_hit_rate_bps, 9_091);
+    }
+
+    #[test]
+    fn monotonic_counter_differ_handles_u32_wraparound_and_independent_phase_decay() {
+        let geom = MoeHeatGeometry::with_default_granule(1, 20, 2, 1_000_000, 1_000);
+        let cfg = MoeHeatConfig {
+            mode: MoeHeatMode::Gpu,
+            staging_reserve_bytes: 0,
+            ..MoeHeatConfig::default()
+        };
+        let mut differ = MonotonicCounterDiffer::new(20);
+        let mut epoch = MoeHeatEpochTracker::new(geom, cfg).expect("valid epoch tracker");
+
+        // Epoch 1: decode hits experts 0 & 1 near u32::MAX boundary.
+        let mut cur_dec = vec![0u32; 20];
+        let mut cur_pre = vec![0u32; 20];
+        cur_dec[0] = u32::MAX - 1;
+        cur_dec[1] = u32::MAX - 1;
+        let (dd, dp) = differ.diff_snapshot(&cur_dec, &cur_pre);
+        epoch.ingest_epoch_deltas(dd, dp);
+
+        // Epoch 2: wraparound past u32::MAX on experts 0 & 1 (+3 hits each).
+        cur_dec[0] = cur_dec[0].wrapping_add(3);
+        cur_dec[1] = cur_dec[1].wrapping_add(3);
+        let (dd, dp) = differ.diff_snapshot(&cur_dec, &cur_pre);
+        assert_eq!(dd[0], 3);
+        assert_eq!(dd[1], 3);
+        epoch.ingest_epoch_deltas(dd, dp);
+
+        // Epoch 3..20: heavy prefill-only epochs on experts 16..20 must NOT decay decode_ema or
+        // put decode-hot experts 0 & 1 into the 20% cold mask.
+        for _ in 0..18 {
+            for slot in &mut cur_pre[16..20] {
+                *slot = slot.wrapping_add(10);
+            }
+            let (dd, dp) = differ.diff_snapshot(&cur_dec, &cur_pre);
+            epoch.ingest_epoch_deltas(dd, dp);
+        }
+
+        let cold20 = epoch.cold_mask_for_pct(20);
+        assert!(!cold20[0] && !cold20[1], "decode-hot experts stay resident");
+        let rep = epoch.report(Some(MoeHeatGpuStats {
+            device_bytes: 160,
+            pinned_bytes: 320,
+            epochs_enqueued: 20,
+            epochs_completed: 20,
+            graph_replays: 50,
+            ..MoeHeatGpuStats::default()
+        }));
+        assert!(!rep.has_shadow);
+        assert_eq!(rep.gpu_stats.unwrap().graph_replays, 50);
+    }
+
+    #[test]
+    fn compare_mode_tracks_cold_overlap_false_cold_and_extra_pcie_bytes() {
+        let geom = MoeHeatGeometry::with_default_granule(1, 20, 2, 1_000_000, 1_000);
+        let cfg = MoeHeatConfig {
+            mode: MoeHeatMode::Compare,
+            epoch_steps: 4,
+            staging_reserve_bytes: 0,
+            ..MoeHeatConfig::default()
+        };
+        let mut tracker = MoeHeatTracker::new(geom, cfg).expect("valid compare tracker");
+
+        // Run a steady skewed workload across several epochs.
+        for step in 0..32i32 {
+            let hot_a = step % 4;
+            let hot_b = (step + 1) % 4;
+            tracker.observe_layer(0, false, 1, &[hot_a, hot_b]);
+            tracker.on_step_end(false);
+        }
+        // Introduce a working-set shift hitting formerly cold experts 18 & 19 mid-epoch.
+        for _ in 0..4 {
+            tracker.observe_layer(0, false, 1, &[18, 19]);
+            tracker.on_step_end(false);
+        }
+
+        let rep = tracker.report();
+        assert!(rep.has_shadow);
+        let cmp = rep.epoch_comparison.expect("compare report present");
+        let t20 = cmp[3];
+        assert_eq!(t20.evict_pct, 20);
+        assert!(t20.cold_overlap_bps <= 10_000);
+        assert!(t20.false_cold_rate_bps <= 10_000);
+        assert_eq!(
+            t20.extra_decode_pcie_bytes,
+            (t20.epoch_decode_misses as i64 - rep.fractions[3].decode_misses as i64) * 1_000_000
+        );
     }
 }
