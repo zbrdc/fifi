@@ -370,8 +370,20 @@ impl Model for LoopStep<'_> {
                 sm_count: rows.nsm,
             }
         };
-        let scales_offset =
-            attend::plane_scales_offset(self.cache_rows, self.shape.heads_kv, self.shape.head_dim);
+        let scales_offset = if self.q8_kv {
+            self.state
+                .visit_spec(0)
+                .map(|spec| spec.k_scales_offset)
+                .unwrap_or_else(|_| {
+                    attend::plane_scales_offset(
+                        self.cache_rows,
+                        self.shape.heads_kv,
+                        self.shape.head_dim,
+                    )
+                })
+        } else {
+            0
+        };
         let attend_rows = attend::AttendRows {
             input: rows.core.normed_rows(),
             proj: &rows.core.proj,

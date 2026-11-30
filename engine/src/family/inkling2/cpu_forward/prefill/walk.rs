@@ -35,10 +35,11 @@ use crate::family::inkling2::{
 use crate::family::project::cuda::CudaWeights;
 use crate::family::step::{
     depth::{self as step_depth, Depth, DepthSite, Mix},
+    layout::StepStateLayout,
     recipe::{Layer, Model, Repeat, Site, Stage, Walk},
     rows::StepIo,
     scratch::{Core, OnDevice},
-    state::{Slots, State},
+    state::State,
     tail::Tail,
     walk::{self, Half},
 };
@@ -211,17 +212,7 @@ impl UnifiedPrefill {
             // Allocate every device buffer before launching any async work so an OOM declines
             // cleanly with zero stream side effects.
             let core = Core::new_depth_only(&device, rows, width)?;
-            let state = State::new(
-                &device,
-                Slots {
-                    delta: 0,
-                    ring: 0,
-                    record: 0,
-                    attend: 0,
-                    plane: 0,
-                    rows: 0,
-                },
-            )?;
+            let state = State::from_layout(&device, &StepStateLayout::builder(0).finalize()?)?;
             let empty_weights = CudaWeights::from_weights(Vec::new())?;
             let depth = context.allocate(state_bytes)?;
             let bank = has_banked

@@ -12,13 +12,15 @@ use super::attend::{self, At, AttendRows};
 use super::delta;
 use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
+use super::layout::{RecurrentKind, StepStateLayout};
 use super::moe;
 use super::recipe::{Forward, Layer, Mixer, Model, Scoring, Site, Walk};
 use super::rows::{Metal, Out, Rows, StepIo, q8};
 use super::scratch::{Core, OnMetal, Widths, Zeroed};
-use super::state::{Slots, State};
+use super::state::State;
 use super::walk;
 use crate::EngError;
+use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::qwen::recipe as qwen_recipe;
 use crate::family::qwen::sensenova::step::yarn_inv_freq;
 use crate::family::session::TokenStepper;
@@ -145,17 +147,27 @@ impl MetalStepRunner {
                 fixup: 4,
             },
         )?;
-        let state = State::new(
-            &alloc,
-            Slots {
-                delta: slots.delta,
-                ring: delta_dims.conv_dim * (delta_dims.conv_kernel - 1),
-                record: delta_dims.value_heads * delta_dims.key_dim * delta_dims.value_dim,
-                attend: slots.attend,
-                plane: cache_rows * attn_dims.kv_heads * attn_dims.head_dim * 2,
-                rows: cache_rows,
-            },
-        )?;
+        let mut state_layout = StepStateLayout::builder(cache_rows);
+        if slots.delta > 0 {
+            state_layout = state_layout.recurrent_with_kind(
+                RecurrentKind::DeltaNet,
+                slots.delta,
+                delta_dims.conv_dim * (delta_dims.conv_kernel - 1),
+                delta_dims.value_heads * delta_dims.key_dim * delta_dims.value_dim,
+            );
+        }
+        let state_layout = state_layout
+            .attention_uniform(
+                slots.attend,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: attn_dims.kv_heads as u64,
+                    head_dim: attn_dims.head_dim as u64,
+                },
+                None,
+            )
+            .finalize()?;
+        let state = State::from_layout(&alloc, &state_layout)?;
         let (moe, shared_ffn) = match model.experts {
             Some((experts, used)) => {
                 let dims = moe::Dims {
@@ -442,17 +454,18 @@ impl MetalStepRunner {
                 fixup: 4,
             },
         )?;
-        let state = State::new(
-            &alloc,
-            Slots {
-                delta: 0,
-                ring: 0,
-                record: 0,
-                attend: block_count,
-                plane: cache_rows * heads_kv * head_dim * 2,
-                rows: cache_rows,
-            },
-        )?;
+        let state_layout = StepStateLayout::builder(cache_rows)
+            .attention_uniform(
+                block_count,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: heads_kv as u64,
+                    head_dim: head_dim as u64,
+                },
+                None,
+            )
+            .finalize()?;
+        let state = State::from_layout(&alloc, &state_layout)?;
         let moe_dims = moe::Dims {
             hidden,
             inner: expert_ff,

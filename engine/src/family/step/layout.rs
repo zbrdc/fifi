@@ -10,10 +10,15 @@ use sha2::{Digest, Sha256};
 use crate::EngError;
 use crate::family::kv_disk::{ObjectRole, Run, SlabLayout};
 use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::recipe::Recipe;
 use crate::family::session::Kept;
+use crate::family::spec::{AttentionKind, FamilySpec};
 
 /// Default byte alignment for slab regions (matches CUDA device allocation alignment).
 pub(crate) const STATE_ALIGN: usize = 256;
+
+/// Byte alignment of the scale sub-plane inside a standalone quantized K/V plane buffer.
+pub(crate) const PLANE_SCALES_ALIGN: usize = 16;
 
 /// Packed 8-bit KV storage with one 2-byte fp16 scale per 32-element group.
 pub(crate) const KV_INT8_G32: KvFormat = KvFormat::Int8 {
@@ -28,26 +33,58 @@ pub(crate) const POISON_BYTE: u8 = 0xA5;
 /// Fixed-state object role name used when exporting recurrent buffers into [`SlabLayout`].
 pub(crate) const FIXED_STATE_KIND: &str = "deltanet";
 
+/// Recurrent mixer kind carried by a [`StepStateLayout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecurrentKind {
+    /// Gated DeltaNet with a short causal convolution ring (`"convolution"`) and per-head
+    /// recurrent state matrix (`"deltanet"`).
+    DeltaNet,
+}
+
+impl RecurrentKind {
+    /// Disk manifest role tag for the convolution ring buffer.
+    pub(crate) const fn ring_role_kind(self) -> &'static str {
+        match self {
+            Self::DeltaNet => "convolution",
+        }
+    }
+
+    /// Disk manifest role tag for the recurrent state record buffer.
+    pub(crate) const fn record_role_kind(self) -> &'static str {
+        match self {
+            Self::DeltaNet => FIXED_STATE_KIND,
+        }
+    }
+
+    /// Canonical label for layout descriptions and diagnostics.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::DeltaNet => "deltanet",
+        }
+    }
+}
+
 const CHECKSUM_DOMAIN: &[u8] = b"fifi-step-state-checksum-v1\0";
 const F32_BYTES: usize = size_of::<f32>();
 
-/// How much the visits of a model carry in uniform `State` buffers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Slots {
-    /// Delta-rule slots, and the floats of one ring and of one record.
-    pub(crate) delta: usize,
-    pub(crate) ring: usize,
-    pub(crate) record: usize,
-    /// Attention slots, the bytes of one plane and the rows it holds.
-    pub(crate) attend: usize,
-    pub(crate) plane: usize,
-    pub(crate) rows: usize,
-}
-
-impl Slots {
-    /// Derives uniform [`Slots`] directly from a validated [`StepStateLayout`].
-    pub(crate) fn from_layout(layout: &StepStateLayout) -> Result<Self, EngError> {
-        layout.to_slots()
+/// Computes `(scales_offset, plane_bytes)` for a standalone per-visit K or V plane buffer.
+pub(crate) fn standalone_plane_layout(
+    format: KvFormat,
+    row_shape: KvRowShape,
+    physical_rows: usize,
+) -> Result<(usize, usize), EngError> {
+    let payload_per_row = usize::try_from(format.payload_bytes(row_shape)?)
+        .map_err(|_| mem_overflow("kv payload bytes per row"))?;
+    let scale_per_row = usize::try_from(format.scale_bytes(row_shape)?)
+        .map_err(|_| mem_overflow("kv scale bytes per row"))?;
+    let codes_bytes = checked_mul(physical_rows, payload_per_row, "kv plane codes bytes")?;
+    let scales_bytes = checked_mul(physical_rows, scale_per_row, "kv plane scales bytes")?;
+    if scale_per_row == 0 {
+        Ok((codes_bytes, codes_bytes))
+    } else {
+        let scales_offset = align_up(codes_bytes, PLANE_SCALES_ALIGN)?;
+        let total = checked_add(scales_offset, scales_bytes, "quantized kv plane bytes")?;
+        Ok((scales_offset, total))
     }
 }
 
@@ -188,10 +225,12 @@ impl SlidingWindow {
     }
 }
 
-/// Non-pageable recurrent state geometry (delta-rule convolution rings and state records).
+/// Non-pageable recurrent state geometry (convolution rings and state records).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RecurrentSpec {
-    /// Number of delta-rule slots (0 for pure-attention models).
+    /// Mixer kind owning these fixed-state buffers.
+    pub(crate) kind: RecurrentKind,
+    /// Number of recurrent slots (0 for pure-attention models).
     pub(crate) slots: usize,
     /// Number of f32 elements per convolution ring.
     pub(crate) ring_floats: usize,
@@ -202,6 +241,7 @@ pub(crate) struct RecurrentSpec {
 /// Resolved byte layout of the non-pageable recurrent state slab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RecurrentLayout {
+    pub(crate) kind: RecurrentKind,
     pub(crate) slots: usize,
     pub(crate) ring_floats: usize,
     pub(crate) record_floats: usize,
@@ -225,6 +265,7 @@ impl RecurrentLayout {
             aligned_bytes: 0,
         };
         Self {
+            kind: RecurrentKind::DeltaNet,
             slots: 0,
             ring_floats: 0,
             record_floats: 0,
@@ -418,14 +459,8 @@ impl PlaneMetrics {
             checked_mul(physical_rows, scale_bytes_per_row, "kv plane scales bytes")?;
         let codes_aligned = align_up(codes_bytes, align)?;
         let scales_aligned = align_up(scales_bytes, align)?;
-
-        let (plane_scales_offset, plane_bytes) = if scale_bytes_per_row == 0 {
-            (codes_bytes, codes_bytes)
-        } else {
-            let plane_total =
-                checked_add(codes_aligned, scales_aligned, "quantized kv plane bytes")?;
-            (codes_aligned, plane_total)
-        };
+        let (plane_scales_offset, plane_bytes) =
+            standalone_plane_layout(format, row_shape, physical_rows)?;
         let _ = checked_mul(batch_slots, plane_bytes, plane_label)?;
 
         let exact_bytes = checked_add(codes_bytes, scales_bytes, "plane exact bytes")?;
@@ -667,14 +702,21 @@ impl StepStateLayoutBuilder {
         self
     }
 
-    /// Declares non-pageable recurrent state slabs (delta-rule conv rings and records).
-    pub(crate) fn recurrent(
+    /// Declares non-pageable DeltaNet recurrent state slabs (conv rings and records).
+    pub(crate) fn recurrent(self, slots: usize, ring_floats: usize, record_floats: usize) -> Self {
+        self.recurrent_with_kind(RecurrentKind::DeltaNet, slots, ring_floats, record_floats)
+    }
+
+    /// Declares non-pageable recurrent state slabs tagged with mixer `kind`.
+    pub(crate) fn recurrent_with_kind(
         mut self,
+        kind: RecurrentKind,
         slots: usize,
         ring_floats: usize,
         record_floats: usize,
     ) -> Self {
         self.recurrent = Some(RecurrentSpec {
+            kind,
             slots,
             ring_floats,
             record_floats,
@@ -783,6 +825,7 @@ impl StepStateLayoutBuilder {
                     "recurrent aligned bytes",
                 )?;
                 RecurrentLayout {
+                    kind: spec.kind,
                     slots: spec.slots,
                     ring_floats: spec.ring_floats,
                     record_floats: spec.record_floats,
@@ -920,6 +963,166 @@ impl StepStateLayout {
             recurrent: None,
             attention: Vec::new(),
         }
+    }
+
+    /// Empty state layout (no recurrent or attention buffers) with logical capacity `rows`.
+    pub(crate) fn empty(rows: usize) -> Result<Self, EngError> {
+        Self::builder(rows).finalize()
+    }
+
+    /// Builds a validated per-visit state layout from a model's [`Recipe`] and [`FamilySpec`].
+    ///
+    /// Maps every `DeltaNet` visit to a recurrent slot (derived from `spec.linear`) and every
+    /// physical attention visit (`Full` or `Sliding`, excluding trailing `kv_shared_layers` that
+    /// alias earlier physical caches) to its own [`AttentionSpec`] with per-visit head width,
+    /// KV format, and sliding window.
+    pub(crate) fn from_recipe(
+        rows: usize,
+        recipe: &Recipe,
+        spec: &FamilySpec,
+        kv_format: KvFormat,
+        sliding_slack: usize,
+    ) -> Result<Self, EngError> {
+        recipe.validate()?;
+        let mut builder = Self::builder(rows);
+        let mut delta_slots = 0usize;
+        let physical_limit = recipe
+            .visits
+            .len()
+            .saturating_sub(spec.kv_shared_layers as usize);
+        for (idx, visit) in recipe.visits.iter().enumerate() {
+            match visit.mixer {
+                AttentionKind::DeltaNet => {
+                    delta_slots += 1;
+                }
+                AttentionKind::Full | AttentionKind::Sliding => {
+                    if idx >= physical_limit {
+                        continue;
+                    }
+                    let is_sliding = visit.mixer == AttentionKind::Sliding;
+                    let head_dim = if !is_sliding && spec.global_head_dim > 0 {
+                        u64::from(spec.global_head_dim)
+                    } else {
+                        u64::from(spec.head_dim)
+                    };
+                    let row_shape = KvRowShape {
+                        heads_kv: u64::from(spec.heads_kv),
+                        head_dim,
+                    };
+                    let sliding = if is_sliding {
+                        let window = spec.sliding_window as usize;
+                        let cap = checked_add(window, sliding_slack, "sliding ring capacity")?;
+                        Some(SlidingWindow::new(window, sliding_slack, cap)?)
+                    } else {
+                        None
+                    };
+                    builder = builder
+                        .push_attention(AttentionSpec::uniform(kv_format, row_shape, sliding));
+                }
+                other => {
+                    return Err(EngError::BadRequest(format!(
+                        "step state layout: recipe visit {idx} uses unsupported mixer {other:?}"
+                    )));
+                }
+            }
+        }
+        if delta_slots > 0 {
+            let linear = spec.linear.ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "step state layout: {} has {delta_slots} DeltaNet visits but no linear spec",
+                    spec.name
+                ))
+            })?;
+            let conv_dim = 2 * (linear.key_heads as usize) * (linear.key_head_dim as usize)
+                + (linear.value_heads as usize) * (linear.value_head_dim as usize);
+            let ring_floats = checked_mul(
+                conv_dim,
+                (linear.conv_kernel as usize).saturating_sub(1),
+                "recipe ring floats",
+            )?;
+            let record_floats = checked_mul(
+                checked_mul(
+                    linear.value_heads as usize,
+                    linear.key_head_dim as usize,
+                    "recipe record floats",
+                )?,
+                linear.value_head_dim as usize,
+                "recipe record floats",
+            )?;
+            builder = builder.recurrent_with_kind(
+                RecurrentKind::DeltaNet,
+                delta_slots,
+                ring_floats,
+                record_floats,
+            );
+        }
+        builder.finalize()
+    }
+
+    /// Builds a validated per-visit state layout directly from a shared-step layer recipe.
+    ///
+    /// Validates sequential recurrent and attention slot assignment across `layers`, configures
+    /// recurrent buffers from `recurrent` when delta visits exist, and asks `attend_spec` for each
+    /// attention visit's `(slot, &Scoring)` geometry.
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub(crate) fn from_step_layers(
+        rows: usize,
+        layers: &[super::recipe::Layer],
+        recurrent: Option<(RecurrentKind, usize, usize)>,
+        mut attend_spec: impl FnMut(usize, &super::recipe::Scoring) -> Result<AttentionSpec, EngError>,
+    ) -> Result<Self, EngError> {
+        let mut builder = Self::builder(rows);
+        let mut delta_slots = 0usize;
+        let mut attend_slots = 0usize;
+        for (visit, layer) in layers.iter().enumerate() {
+            match &layer.mixer {
+                super::recipe::Mixer::Delta { slot, .. } => {
+                    if *slot != delta_slots {
+                        return Err(EngError::BadRequest(format!(
+                            "step state layout: visit {visit} declares delta slot {slot}, expected {delta_slots}"
+                        )));
+                    }
+                    delta_slots += 1;
+                }
+                super::recipe::Mixer::Attend { scoring, slot } => {
+                    if *slot != attend_slots {
+                        return Err(EngError::BadRequest(format!(
+                            "step state layout: visit {visit} declares attention slot {slot}, expected {attend_slots}"
+                        )));
+                    }
+                    let spec = attend_spec(*slot, scoring)?;
+                    builder = builder.push_attention(spec);
+                    attend_slots += 1;
+                }
+            }
+        }
+        if delta_slots > 0 {
+            let (kind, ring_floats, record_floats) = recurrent.ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "step state layout: recipe has {delta_slots} delta visits but no recurrent geometry"
+                ))
+            })?;
+            builder = builder.recurrent_with_kind(kind, delta_slots, ring_floats, record_floats);
+        }
+        builder.finalize()
+    }
+
+    /// Total device bytes allocated by standalone buffers (`State::from_layout`): recurrent rings
+    /// and records plus every attention visit's standalone K (and optional V) plane.
+    pub(crate) fn standalone_bytes(&self) -> Result<u64, EngError> {
+        let mut total = self.recurrent.total_bytes as u64;
+        for visit in &self.attention {
+            let layer_bytes = (visit.k_plane_bytes as u64)
+                .checked_add(visit.v_plane_bytes as u64)
+                .ok_or_else(|| mem_overflow("standalone state bytes"))?;
+            total = total
+                .checked_add(layer_bytes)
+                .ok_or_else(|| mem_overflow("standalone state bytes"))?;
+        }
+        Ok(total)
     }
 
     /// Logical sequence capacity in rows.
@@ -1204,49 +1407,6 @@ impl StepStateLayout {
             )));
         }
         Ok(())
-    }
-
-    /// Derives uniform [`Slots`] directly from this layout. Refuses single-plane, asymmetric, or
-    /// heterogeneous attention visits because `Slots` represents uniform two-plane K/V buffers.
-    pub(crate) fn to_slots(&self) -> Result<Slots, EngError> {
-        let (plane, rows) = if let Some(first) = self.attention.first() {
-            for (idx, visit) in self.attention.iter().enumerate() {
-                if visit.is_single_plane() {
-                    return Err(EngError::BadRequest(format!(
-                        "step state layout: attention visit {idx} is single-plane; uniform Slots requires two-plane K/V visits"
-                    )));
-                }
-                if visit.k_plane_bytes != visit.v_plane_bytes {
-                    return Err(EngError::BadRequest(format!(
-                        "step state layout: attention visit {idx} has asymmetric K/V planes ({} B vs {} B); uniform Slots requires matching K and V plane sizes",
-                        visit.k_plane_bytes, visit.v_plane_bytes
-                    )));
-                }
-                if idx > 0
-                    && (visit.k_plane_bytes != first.k_plane_bytes
-                        || visit.physical_rows != first.physical_rows)
-                {
-                    return Err(EngError::BadRequest(format!(
-                        "step state layout: attention visit {idx} ({} B, {} rows) differs from visit 0 ({} B, {} rows); uniform Slots requires matching attention planes",
-                        visit.k_plane_bytes,
-                        visit.physical_rows,
-                        first.k_plane_bytes,
-                        first.physical_rows
-                    )));
-                }
-            }
-            (first.k_plane_bytes, first.physical_rows)
-        } else {
-            (0, self.rows)
-        };
-        Ok(Slots {
-            delta: self.recurrent.slots,
-            ring: self.recurrent.ring_floats,
-            record: self.recurrent.record_floats,
-            attend: self.attention.len(),
-            plane,
-            rows,
-        })
     }
 
     /// Converts `committed_rows` of this layout into a [`SlabLayout`] for `kv_disk::DiskTier`:
@@ -1633,7 +1793,7 @@ mod tests {
     }
 
     #[test]
-    fn f16_and_int8_g32_layout_parity_and_to_slots() {
+    fn f16_and_int8_g32_layout_parity_and_standalone_bytes() {
         let rows = 4_096;
         let shape = hybrid_row();
         let f16 = StepStateLayout::builder(rows)
@@ -1689,27 +1849,132 @@ mod tests {
         assert!(q8.attention()[0].has_k_scales());
         assert!(q8.attention()[0].has_v_scales());
 
-        // Slots derivation matches exact expected geometry for step::State.
-        let f16_slots = Slots::from_layout(&f16).unwrap();
+        // Standalone per-visit buffer sizing matches exact expected geometry for step::State.
+        assert_eq!(f16.attention()[0].k_plane_bytes, rows * 2 * 256 * 2);
+        assert_eq!(f16.attention()[0].v_plane_bytes, rows * 2 * 256 * 2);
         assert_eq!(
-            f16_slots,
-            Slots {
-                delta: 24,
-                ring: 3 * 2048,
-                record: 32 * 128 * 128,
-                attend: 8,
-                plane: rows * 2 * 256 * 2,
-                rows,
-            }
+            f16.standalone_bytes().unwrap(),
+            f16.recurrent_exact_bytes() as u64 + 8 * 2 * (rows * 2 * 256 * 2) as u64
         );
-        let q8_slots = q8.to_slots().unwrap();
-        assert_eq!(q8_slots.delta, 24);
-        assert_eq!(q8_slots.attend, 8);
-        assert_eq!(q8_slots.rows, rows);
-        // For 4096 rows, codes = 2 MiB (256-aligned) and scales = 128 KiB (256-aligned).
-        assert_eq!(q8_slots.plane, rows * 512 + rows * 32);
+        // For 4096 rows, codes = 2 MiB and scales = 128 KiB.
+        assert_eq!(q8.attention()[0].k_plane_bytes, rows * 512 + rows * 32);
         assert_eq!(q8.attention()[0].k_plane_scales_offset, rows * 512);
         assert_eq!(q8.attention()[0].v_plane_scales_offset, rows * 512);
+        assert_eq!(
+            q8.standalone_bytes().unwrap(),
+            q8.recurrent_exact_bytes() as u64 + 8 * 2 * (rows * (512 + 32)) as u64
+        );
+    }
+
+    #[test]
+    fn standalone_plane_layout_matches_attend_at_all_row_counts() {
+        for (heads_kv, head_dim) in [(2usize, 256usize), (2, 64), (4, 128), (1, 512)] {
+            let shape = KvRowShape {
+                heads_kv: heads_kv as u64,
+                head_dim: head_dim as u64,
+            };
+            for rows in [0usize, 1, 2, 5, 8, 16, 31, 32, 33, 64, 4_096] {
+                let (f16_so, f16_bytes) =
+                    standalone_plane_layout(KvFormat::F16, shape, rows).unwrap();
+                assert_eq!(f16_bytes, rows * heads_kv * head_dim * 2);
+                assert_eq!(f16_so, f16_bytes);
+
+                let (q8_so, q8_bytes) = standalone_plane_layout(KV_INT8_G32, shape, rows).unwrap();
+                let want_q8_so = (rows * heads_kv * head_dim).next_multiple_of(16);
+                let want_q8_bytes = want_q8_so + rows * heads_kv * (head_dim / 32) * 2;
+                assert_eq!(q8_so, want_q8_so);
+                assert_eq!(q8_bytes, want_q8_bytes);
+
+                #[cfg(any(
+                    feature = "native-cuda",
+                    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+                ))]
+                {
+                    assert_eq!(
+                        f16_bytes,
+                        super::super::attend::plane_bytes(rows, heads_kv, head_dim, false)
+                    );
+                    assert_eq!(
+                        q8_so,
+                        super::super::attend::plane_scales_offset(rows, heads_kv, head_dim)
+                    );
+                    assert_eq!(
+                        q8_bytes,
+                        super::super::attend::plane_bytes(rows, heads_kv, head_dim, true)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn from_recipe_derives_qwen36_and_bolt_e4b_layouts() {
+        use crate::family::spec::{NEMOTRON_BOLT_E4B, QWEN3_6_35B_A3B};
+
+        let qwen_recipe = Recipe::from_spec(&QWEN3_6_35B_A3B).unwrap();
+        let qwen =
+            StepStateLayout::from_recipe(4_096, &qwen_recipe, &QWEN3_6_35B_A3B, KV_INT8_G32, 0)
+                .unwrap();
+        assert_eq!(qwen.recurrent().kind, RecurrentKind::DeltaNet);
+        assert_eq!(qwen.recurrent().slots, 30);
+        assert_eq!(qwen.recurrent().rings.bytes, 2_949_120);
+        assert_eq!(qwen.recurrent().records.bytes, 62_914_560);
+        assert_eq!(qwen.attention().len(), 10);
+        for visit in qwen.attention() {
+            assert_eq!(visit.k_format, KV_INT8_G32);
+            assert_eq!(visit.v_format, Some(KV_INT8_G32));
+            assert_eq!(
+                visit.row_shape,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 256
+                }
+            );
+            assert_eq!(visit.sliding, None);
+            assert_eq!(visit.physical_rows, 4_096);
+        }
+
+        let bolt_recipe = Recipe::from_spec(&NEMOTRON_BOLT_E4B).unwrap();
+        let bolt =
+            StepStateLayout::from_recipe(4_096, &bolt_recipe, &NEMOTRON_BOLT_E4B, KV_INT8_G32, 64)
+                .unwrap();
+        assert!(!bolt.has_recurrent());
+        assert_eq!(bolt.attention().len(), 24);
+        let full_count = bolt
+            .attention()
+            .iter()
+            .filter(|v| v.sliding.is_none())
+            .count();
+        let swa_count = bolt
+            .attention()
+            .iter()
+            .filter(|v| v.sliding.is_some())
+            .count();
+        assert_eq!(full_count, 4);
+        assert_eq!(swa_count, 20);
+        for visit in bolt.attention() {
+            if let Some(sw) = visit.sliding {
+                assert_eq!(
+                    visit.row_shape,
+                    KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 256
+                    }
+                );
+                assert_eq!(sw.window, 512);
+                assert_eq!(sw.ring_capacity, 576);
+                assert_eq!(visit.physical_rows, 576);
+            } else {
+                assert_eq!(
+                    visit.row_shape,
+                    KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 512
+                    }
+                );
+                assert_eq!(visit.physical_rows, 4_096);
+            }
+        }
     }
 
     #[test]
@@ -2095,7 +2360,7 @@ mod tests {
     }
 
     #[test]
-    fn heterogeneous_attention_layout_refuses_uniform_slots() {
+    fn heterogeneous_attention_layout_sizes_slab_and_standalone_per_visit() {
         let layout = StepStateLayout::builder(2_048)
             .push_attention(AttentionSpec::uniform(KvFormat::F16, hybrid_row(), None))
             .push_attention(AttentionSpec::uniform(
@@ -2105,8 +2370,7 @@ mod tests {
             ))
             .finalize()
             .unwrap();
-        assert!(matches!(layout.to_slots(), Err(EngError::BadRequest(_))));
-        // Slab layout still works seamlessly for heterogeneous visits.
+        // Slab layout and standalone buffer accounting both preserve per-visit geometry.
         let slab = layout.slab_layout(1_000).unwrap();
         assert_eq!(slab.roles, vec![ObjectRole::Pages, ObjectRole::Pages]);
         assert_eq!(
@@ -2115,6 +2379,13 @@ mod tests {
                 1_000 * KvFormat::F16.layer_position_bytes(hybrid_row()).unwrap(),
                 512 * KV_INT8_G32.layer_position_bytes(hybrid_row()).unwrap(),
             ]
+        );
+        assert_eq!(
+            layout.standalone_bytes().unwrap(),
+            (layout.attention()[0].k_plane_bytes
+                + layout.attention()[0].v_plane_bytes
+                + layout.attention()[1].k_plane_bytes
+                + layout.attention()[1].v_plane_bytes) as u64
         );
     }
 
@@ -2147,7 +2418,6 @@ mod tests {
         let expected_pos = KV_INT8_G32.plane_position_bytes(shape).unwrap()
             + KvFormat::F16.plane_position_bytes(shape).unwrap();
         assert_eq!(layout.kv_bytes_per_position().unwrap(), expected_pos);
-        assert!(matches!(layout.to_slots(), Err(EngError::BadRequest(_))));
 
         // Drift in V codes span or K metrics fails closed.
         let mut drifted = layout.clone();
@@ -2232,7 +2502,6 @@ mod tests {
         assert_eq!(visit.v_scales.aligned_bytes, 0);
         assert_eq!(visit.exact_layer_bytes, 256 * 576 * 2);
         assert_eq!(layout.kv_bytes_per_position().unwrap(), 576 * 2);
-        assert!(matches!(layout.to_slots(), Err(EngError::BadRequest(_))));
 
         let committed = 45;
         let slab_shape = layout.slab_layout(committed).unwrap();
@@ -2288,6 +2557,5 @@ mod tests {
             uniform.kv_exact_bytes() - hybrid.kv_exact_bytes(),
             20 * (32_768 - 576) * layer_pos
         );
-        assert!(matches!(hybrid.to_slots(), Err(EngError::BadRequest(_))));
     }
 }

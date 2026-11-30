@@ -21,11 +21,12 @@ use super::chunk_identity::{
 use super::dormant_stage::{
     AdaptiveTopkPolicy, BlockPlaneLayout, ChunkId, DormantRecallStage, HoneycombStorageConfig,
 };
+use super::layout::{KV_INT8_G32, RecurrentKind, StepStateLayout};
 use super::peer_tier::{PeerTierConfig, SharedPeerPool};
 use super::rows::{Cuda, StepIo};
 use super::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
 use super::sparse_exec::{SparseConfig, SparseExec, SparseGeometry};
-use super::state::{Slots, State};
+use super::state::State;
 use crate::EngError;
 use crate::family::engine_announce::{ContextBudget, plan_context};
 use crate::family::kv_format::{KvFormat, KvRowShape};
@@ -3614,6 +3615,34 @@ impl StepPlanSpec {
             tenant_scope: self.tenant_scope,
         })
     }
+    pub(crate) fn state_layout(
+        &self,
+        rows: usize,
+        q8_kv: bool,
+    ) -> Result<StepStateLayout, EngError> {
+        let mut builder = StepStateLayout::builder(rows);
+        if self.delta_slots > 0 {
+            builder = builder.recurrent_with_kind(
+                RecurrentKind::DeltaNet,
+                self.delta_slots,
+                self.ring_floats,
+                self.record_floats,
+            );
+        }
+        if self.attend_slots > 0 {
+            let fmt = if q8_kv { KV_INT8_G32 } else { KvFormat::F16 };
+            builder = builder.attention_uniform(
+                self.attend_slots,
+                fmt,
+                KvRowShape {
+                    heads_kv: self.heads_kv as u64,
+                    head_dim: self.head_dim as u64,
+                },
+                None,
+            );
+        }
+        builder.finalize()
+    }
 }
 
 pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngError> {
@@ -3639,17 +3668,8 @@ pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngErr
     });
     let counted = |rows: usize| -> Result<u64, EngError> {
         let count = Count::default();
-        State::new(
-            &count,
-            Slots {
-                delta: spec.delta_slots,
-                ring: spec.ring_floats,
-                record: spec.record_floats,
-                attend: spec.attend_slots,
-                plane: plane_bytes(rows, spec.heads_kv, spec.head_dim, q8),
-                rows,
-            },
-        )?;
+        let layout = spec.state_layout(rows, q8)?;
+        State::from_layout(&count, &layout)?;
         Ok(count.total() + (rows as u64) * sparse_per_pos)
     };
     Ok(counted(2)? - counted(1)?)
@@ -3737,18 +3757,8 @@ pub(crate) fn open_step_state_and_dormant(
         feed_forward,
         row_splits,
     )?;
-    let cache_bytes = plane_bytes(cache_rows, spec.heads_kv, spec.head_dim, q8_kv);
-    let state = State::new(
-        &Zeroed(OnDevice(ctx)),
-        Slots {
-            delta: spec.delta_slots,
-            ring: spec.ring_floats,
-            record: spec.record_floats,
-            attend: spec.attend_slots,
-            plane: cache_bytes,
-            rows: cache_rows,
-        },
-    )?;
+    let layout = spec.state_layout(cache_rows, q8_kv)?;
+    let state = State::from_layout(&Zeroed(OnDevice(ctx)), &layout)?;
     let Some(cfg) = dormant_cfg else {
         return Ok((state, None));
     };

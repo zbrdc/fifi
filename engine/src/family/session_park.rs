@@ -45,8 +45,6 @@ use crate::family::decode_step::state_layout::{KvPool, StateLayout};
 #[cfg(feature = "native-cuda")]
 use crate::family::session::PrefixIdentity;
 #[cfg(feature = "native-cuda")]
-use crate::family::step::attend::plane_scales_offset;
-#[cfg(feature = "native-cuda")]
 use crate::family::step::dormant_exec::StepPlanSpec;
 #[cfg(feature = "native-cuda")]
 use crate::family::step::state::State;
@@ -2689,11 +2687,6 @@ impl SessionParkStore {
         } else {
             None
         };
-        let so = if q8 {
-            plane_scales_offset(capacity, hkv, hd)
-        } else {
-            0
-        };
         let row_bytes = hkv * hd * 2;
         let tail_start_block = full_blocks;
 
@@ -2702,13 +2695,19 @@ impl SessionParkStore {
             kind,
             cancel,
             |b, slot| {
+                let spec = state.visit_spec(slot)?;
                 let k = state.key_buffer(slot)?;
                 let v = state
                     .value_buffer(slot)?
                     .ok_or_else(|| bad_request("missing attention value plane"))?;
                 let mut stg = staging.borrow_mut();
                 if let Some(layout) = &layout {
-                    let planes = [(k, 0), (k, so), (v, 0), (v, so)];
+                    let planes = [
+                        (k, 0),
+                        (k, spec.k_scales_offset),
+                        (v, 0),
+                        (v, spec.v_scales_offset),
+                    ];
                     read_q8_slices_chunked(
                         ctx,
                         stream,
@@ -2738,6 +2737,7 @@ impl SessionParkStore {
                 let mut tail_kv = Vec::with_capacity(attend_slots);
                 if tail_rows > 0 {
                     for slot in 0..attend_slots {
+                        let spec = state.visit_spec(slot)?;
                         let k = state.key_buffer(slot)?;
                         let v = state
                             .value_buffer(slot)?
@@ -2748,7 +2748,12 @@ impl SessionParkStore {
                                 stream,
                                 &mut stg,
                                 layout,
-                                &[(k, 0), (k, so), (v, 0), (v, so)],
+                                &[
+                                    (k, 0),
+                                    (k, spec.k_scales_offset),
+                                    (v, 0),
+                                    (v, spec.v_scales_offset),
+                                ],
                                 tail_start_block,
                                 tail_rows,
                                 cancel,
@@ -2821,11 +2826,6 @@ impl SessionParkStore {
         } else {
             None
         };
-        let so = if q8 {
-            plane_scales_offset(capacity, hkv, hd)
-        } else {
-            0
-        };
         let row_bytes = hkv * hd * 2;
 
         let res = self.restore_longest_prefix(prompt, limit.min(capacity), |anchor, loaded| {
@@ -2853,6 +2853,7 @@ impl SessionParkStore {
                 for (idx, (tier, bytes, read_ns)) in loaded.iter().enumerate() {
                     let b = idx / attend_slots;
                     let slot = idx % attend_slots;
+                    let spec = state.visit_spec(slot)?;
                     let k = state.key_buffer(slot)?;
                     let v = state
                         .value_buffer(slot)?
@@ -2864,7 +2865,12 @@ impl SessionParkStore {
                             stream,
                             &mut staging,
                             layout,
-                            &[(k, 0), (k, so), (v, 0), (v, so)],
+                            &[
+                                (k, 0),
+                                (k, spec.k_scales_offset),
+                                (v, 0),
+                                (v, spec.v_scales_offset),
+                            ],
                             b,
                             block_tokens,
                             bytes,
@@ -2888,6 +2894,7 @@ impl SessionParkStore {
                 }
                 if anchor.tail_rows > 0 {
                     for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
+                        let spec = state.visit_spec(slot)?;
                         let k = state.key_buffer(slot)?;
                         let v = state
                             .value_buffer(slot)?
@@ -2898,7 +2905,12 @@ impl SessionParkStore {
                                 stream,
                                 &mut staging,
                                 layout,
-                                &[(k, 0), (k, so), (v, 0), (v, so)],
+                                &[
+                                    (k, 0),
+                                    (k, spec.k_scales_offset),
+                                    (v, 0),
+                                    (v, spec.v_scales_offset),
+                                ],
                                 anchor.full_blocks,
                                 anchor.tail_rows,
                                 tail_bytes,

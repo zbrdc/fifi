@@ -12,11 +12,12 @@ use super::*;
 use crate::family::inkling2::switches::Switch;
 use crate::family::project::cuda::{CudaWeight, CudaWeights};
 use crate::family::step::depth::{self as step_depth, Depth, DepthSite};
+use crate::family::step::layout::StepStateLayout;
 use crate::family::step::recipe::{Layer, Model, Walk};
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::StepIo;
 use crate::family::step::scratch::{Core, OnDevice, Widths};
-use crate::family::step::state::{Slots, State};
+use crate::family::step::state::State;
 use crate::family::step::tail::Tail;
 use crate::family::step::walk;
 use crate::family::step::walk::Half;
@@ -123,20 +124,13 @@ impl Chain {
             vocab: 1,
             fixup: WORD,
         };
-        let none = Slots {
-            delta: 0,
-            ring: 0,
-            record: 0,
-            attend: 0,
-            plane: 0,
-            rows: 0,
-        };
+        let empty = StepStateLayout::empty(0)?;
         Ok(Self {
             blocks: step_depth::blocks(&layers),
             planes: step_depth::planes(&layers, 2),
             layers,
             core: Core::new(&device, widths)?,
-            state: State::new(&device, none)?,
+            state: State::from_layout(&device, &empty)?,
             queries: CudaWeights::from_weights(queries)?,
             input: ctx.allocate(h * WORD)?,
             health: ctx.allocate(WORD)?,

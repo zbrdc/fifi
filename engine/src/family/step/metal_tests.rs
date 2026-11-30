@@ -10,13 +10,15 @@ use super::delta::{self, DeltaNames};
 use super::depth::{self, BankMix, BankRead, Depth, DepthSite};
 use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
+use super::layout::{RecurrentKind, StepStateLayout};
 use super::moe;
 use super::recipe::{Forward, Layer, Mixer, Model, Repeat, Site, Walk};
 use super::rows::{Metal, Out, Rows, StepIo};
 use super::scratch::{Core, Count, OnMetal, Widths};
-use super::state::{Slots, State};
+use super::state::State;
 use super::walk::{self, Half};
 use crate::EngError;
+use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::kernels::metal::{
     DenseDtype, DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalQuantType,
     MetalWeights, RELATIVE_HEAD_DIM, RELATIVE_PREP_TAPS, RelativeAttentionShape, RelativeKvFormat,
@@ -85,22 +87,27 @@ fn metal_alloc_count_matches_live_bytes_and_state_reset_zeroes_buffers() {
         vocab: 32,
         fixup: 4,
     };
-    let slots = Slots {
-        delta: 1,
-        ring: 32,
-        record: 64,
-        attend: 1,
-        plane: 256,
-        rows: 16,
-    };
+    let layout = StepStateLayout::builder(16)
+        .recurrent_with_kind(RecurrentKind::DeltaNet, 1, 32, 64)
+        .attention_uniform(
+            1,
+            KvFormat::F16,
+            KvRowShape {
+                heads_kv: 1,
+                head_dim: 8,
+            },
+            None,
+        )
+        .finalize()
+        .expect("layout");
 
     let count = Count::default();
     let _ = Core::new(&count, widths).expect("count Core");
-    let _ = State::new(&count, slots).expect("count State");
+    let _ = State::from_layout(&count, &layout).expect("count State");
 
     let on_metal = OnMetal(&ctx);
     let core = Core::new(&on_metal, widths).expect("alloc Core on Metal");
-    let state = State::new(&on_metal, slots).expect("alloc State on Metal");
+    let state = State::from_layout(&on_metal, &layout).expect("alloc State on Metal");
     assert_eq!(
         (ctx.live_bytes() - before) as u64,
         count.total(),
@@ -232,18 +239,8 @@ fn metal_walk_plain_dense_ffn_and_head_matches_cpu_reference() {
             fixup: 4,
         };
         let core = Core::new(&on_metal, widths).expect("Core");
-        let state = State::new(
-            &on_metal,
-            Slots {
-                delta: 0,
-                ring: 0,
-                record: 0,
-                attend: 0,
-                plane: 0,
-                rows: 16,
-            },
-        )
-        .expect("State");
+        let state = State::from_layout(&on_metal, &StepStateLayout::empty(16).expect("layout"))
+            .expect("State");
 
         let norm0: Vec<f32> = (0..hidden).map(|i| 0.8 + (i % 7) as f32 * 0.05).collect();
         let norm1: Vec<f32> = (0..hidden).map(|i| 1.1 - (i % 5) as f32 * 0.04).collect();
@@ -672,18 +669,8 @@ fn metal_walk_depth_attention_with_seal_mark_rewind_and_bank_matches_cpu_referen
             fixup: 4,
         };
         let core = Core::new(&on_metal, widths).expect("core");
-        let state = State::new(
-            &on_metal,
-            Slots {
-                delta: 0,
-                ring: 0,
-                record: 0,
-                attend: 0,
-                plane: 0,
-                rows: 16,
-            },
-        )
-        .expect("state");
+        let state = State::from_layout(&on_metal, &StepStateLayout::empty(16).expect("layout"))
+            .expect("state");
 
         let stride = 1 + capacity;
         let plane_elems = n * stride * hidden;
@@ -1277,18 +1264,8 @@ fn metal_walk_routed_moe_softmax_and_sigmoid_match_cpu_reference() {
                 },
             )
             .expect("core");
-            let state = State::new(
-                &on_metal,
-                Slots {
-                    delta: 0,
-                    ring: 0,
-                    record: 0,
-                    attend: 0,
-                    plane: 0,
-                    rows: 8,
-                },
-            )
-            .expect("state");
+            let state = State::from_layout(&on_metal, &StepStateLayout::empty(8).expect("layout"))
+                .expect("state");
             let moe_scratch = moe::Scratch::new(&on_metal, dims, n).expect("moe scratch");
             let shared_gate_up = ctx.allocate(n * 2 * shared_inner * 4).unwrap();
             let shared_act = ctx.allocate(n * shared_inner * 4).unwrap();
@@ -2218,18 +2195,25 @@ fn metal_step_hybrid_deltanet_rotary_quantized_moe_decode_and_prefill_match_cpu(
         },
     )
     .expect("hybrid Core");
-    let state = State::new(
-        &on_metal,
-        Slots {
-            delta: 1,
-            ring: delta_dims.conv_dim * (delta_dims.conv_kernel - 1),
-            record: delta_dims.value_heads * delta_dims.key_dim * delta_dims.value_dim,
-            attend: 1,
-            plane: max_rows * attn_dims.kv_heads * attn_dims.head_dim * 2,
-            rows: max_rows,
-        },
-    )
-    .expect("hybrid State");
+    let state_layout = StepStateLayout::builder(max_rows)
+        .recurrent_with_kind(
+            RecurrentKind::DeltaNet,
+            1,
+            delta_dims.conv_dim * (delta_dims.conv_kernel - 1),
+            delta_dims.value_heads * delta_dims.key_dim * delta_dims.value_dim,
+        )
+        .attention_uniform(
+            1,
+            KvFormat::F16,
+            KvRowShape {
+                heads_kv: attn_dims.kv_heads as u64,
+                head_dim: attn_dims.head_dim as u64,
+            },
+            None,
+        )
+        .finalize()
+        .expect("hybrid layout");
+    let state = State::from_layout(&on_metal, &state_layout).expect("hybrid State");
     let moe_scratch = moe::Scratch::new(&on_metal, moe_dims, max_chunk).expect("moe scratch");
     let shared_gate_up = ctx.allocate(max_chunk * 2 * shared_inner * 4).unwrap();
     let shared_act = ctx.allocate(max_chunk * shared_inner * 4).unwrap();

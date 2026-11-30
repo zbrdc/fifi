@@ -21,13 +21,14 @@ use crate::family::decode_step::draw::route;
 use crate::family::decode_step::window::{
     WINDOW_MAX_ROWS, WindowScratch, batched_window_enabled, window_chunk_ranges,
 };
+use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::sampler::Sampler;
-use crate::family::step::attend::plane_bytes;
 use crate::family::step::delta::{DeltaNames, Rule as DeltaRule, RuleNames as DeltaRuleNames};
+use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, RecurrentKind, StepStateLayout};
 use crate::family::step::recipe::{Layer, Mixer, Site, Walk};
 use crate::family::step::rows::{Cuda as CudaDev, Device, Out as StepOut, Rows as StepRows};
 use crate::family::step::scratch::{Alloc, OnDevice, Zeroed};
-use crate::family::step::state::{Slots, SnapshotShape, StateSnapshot};
+use crate::family::step::state::{SnapshotShape, StateSnapshot};
 use crate::family::step::walk::{self, Half, Visits};
 use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
@@ -362,16 +363,24 @@ impl Visits for WindowWalk<'_, '_, '_> {
 }
 
 impl LoopStep<'_> {
-    fn slots_for(&self, cells: usize) -> Slots {
-        let plane = plane_bytes(cells, self.spec.heads_kv, self.spec.head_dim, self.q8_kv);
-        Slots {
-            delta: self.spec.delta_slots,
-            ring: self.spec.ring_floats,
-            record: self.spec.record_floats,
-            attend: self.spec.attend_slots,
-            plane,
-            rows: cells,
-        }
+    fn state_layout_for(&self, cells: usize) -> Result<StepStateLayout, EngError> {
+        let recurrent = (self.spec.delta_slots > 0).then_some((
+            RecurrentKind::DeltaNet,
+            self.spec.ring_floats,
+            self.spec.record_floats,
+        ));
+        let fmt = if self.q8_kv {
+            KV_INT8_G32
+        } else {
+            KvFormat::F16
+        };
+        let row_shape = KvRowShape {
+            heads_kv: self.spec.heads_kv as u64,
+            head_dim: self.spec.head_dim as u64,
+        };
+        StepStateLayout::from_step_layers(cells, &self.layers, recurrent, |_, _| {
+            Ok(AttentionSpec::uniform(fmt, row_shape, None))
+        })
     }
 
     /// Whether this step can host multiple sessions through [`crate::family::pooled_sessions::PooledSessions`].
@@ -416,7 +425,8 @@ impl LoopStep<'_> {
     /// Allocates a fresh zeroed sequence part holding `cells` KV positions.
     pub(crate) fn new_part(&self, cells: usize) -> Result<LoopPart, EngError> {
         self.check_sessions()?;
-        let state = State::new(&Zeroed(OnDevice(&self.ctx)), self.slots_for(cells))?;
+        let layout = self.state_layout_for(cells)?;
+        let state = State::from_layout(&Zeroed(OnDevice(&self.ctx)), &layout)?;
         let params = self.ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let dormant_session = self
             .dormant
@@ -472,16 +482,10 @@ impl LoopStep<'_> {
             restore_res?;
         }
         self.stream.synchronize()?;
-        let slots = self.slots_for(cells);
-        let grown = part.state.grow_cuda(
-            &self.ctx,
-            &self.stream,
-            slots,
-            self.spec.heads_kv,
-            self.spec.head_dim,
-            self.q8_kv,
-            part.fed,
-        )?;
+        let layout = self.state_layout_for(cells)?;
+        let grown = part
+            .state
+            .grow_cuda(&self.ctx, &self.stream, &layout, part.fed)?;
         part.replay = Replay::default();
         part.tail_replay = Replay::default();
         part.state = grown;
@@ -491,16 +495,11 @@ impl LoopStep<'_> {
 
     /// Device bytes occupied by one sequence part holding `cells` KV positions.
     pub(crate) fn part_bytes_at(&self, cells: usize) -> u64 {
-        let delta_bytes = (self.spec.delta_slots as u64)
-            .saturating_mul((self.spec.ring_floats as u64).saturating_add(self.spec.record_floats as u64))
-            .saturating_mul(F32 as u64);
-        let plane = plane_bytes(cells, self.spec.heads_kv, self.spec.head_dim, self.q8_kv) as u64;
-        let kv_bytes = (self.spec.attend_slots as u64)
-            .saturating_mul(2)
-            .saturating_mul(plane);
-        delta_bytes
-            .saturating_add(kv_bytes)
-            .saturating_add(STEP_PARAMS_BYTES as u64)
+        self.state_layout_for(cells)
+            .and_then(|layout| layout.standalone_bytes())
+            .map_or(u64::MAX, |bytes| {
+                bytes.saturating_add(STEP_PARAMS_BYTES as u64)
+            })
     }
 
     /// Free device memory now, or `None` when the card cannot be queried.
@@ -526,14 +525,12 @@ impl LoopStep<'_> {
 
     /// Host byte size of one full prefix snapshot at `fed` committed positions.
     pub(crate) fn snapshot_bytes(&self, fed: usize) -> Result<usize, EngError> {
-        self.state
-            .snapshot_bytes(self.spec.heads_kv, self.spec.head_dim, self.q8_kv, fed)
+        self.state.snapshot_bytes(fed)
     }
 
     /// The parts of a prefix snapshot of this step and their sizes.
     pub(crate) fn snapshot_shape(&self) -> SnapshotShape {
-        self.state
-            .snapshot_shape(self.spec.heads_kv, self.spec.head_dim, self.q8_kv)
+        self.state.snapshot_shape()
     }
 
     /// The choices this step resolved at open that change the numbers it computes, in words:
@@ -627,12 +624,7 @@ impl LoopStep<'_> {
         part: &LoopPart,
         snap: &StateSnapshot,
     ) -> Result<crate::family::step::state::AsyncSnapshotImport, EngError> {
-        let imp = part.state.begin_cuda_snapshot_import_async(
-            self.spec.heads_kv,
-            self.spec.head_dim,
-            self.q8_kv,
-            snap,
-        )?;
+        let imp = part.state.begin_cuda_snapshot_import_async(snap)?;
         self.snapshot_stage_busy.set(true);
         Ok(imp)
     }
@@ -715,25 +707,12 @@ impl LoopStep<'_> {
             }
         }
         if let Some(res) = self.with_snapshot_stage(|stage| {
-            self.state.export_cuda_snapshot_staged(
-                &self.ctx,
-                &self.stream,
-                stage,
-                self.spec.heads_kv,
-                self.spec.head_dim,
-                self.q8_kv,
-                fed,
-            )
+            self.state
+                .export_cuda_snapshot_staged(&self.ctx, &self.stream, stage, fed)
         }) {
             return res;
         }
-        self.state.export_cuda_snapshot(
-            &self.stream,
-            self.spec.heads_kv,
-            self.spec.head_dim,
-            self.q8_kv,
-            fed,
-        )
+        self.state.export_cuda_snapshot(&self.stream, fed)
     }
 
     /// Restores a host [`StateSnapshot`] into the active sequence's device buffers using bounded
@@ -750,25 +729,12 @@ impl LoopStep<'_> {
             d.reset(&self.ctx, &self.stream, &mut self.state)?;
         }
         if let Some(res) = self.with_snapshot_stage(|stage| {
-            self.state.import_cuda_snapshot_staged(
-                &self.ctx,
-                &self.stream,
-                stage,
-                self.spec.heads_kv,
-                self.spec.head_dim,
-                self.q8_kv,
-                snap,
-            )
+            self.state
+                .import_cuda_snapshot_staged(&self.ctx, &self.stream, stage, snap)
         }) {
             res?;
         } else {
-            self.state.import_cuda_snapshot(
-                &self.stream,
-                self.spec.heads_kv,
-                self.spec.head_dim,
-                self.q8_kv,
-                snap,
-            )?;
+            self.state.import_cuda_snapshot(&self.stream, snap)?;
         }
         if let Some(d) = &self.dormant {
             d.note_imported_snapshot(
@@ -985,13 +951,15 @@ impl LoopStep<'_> {
             let mut rows = Vec::with_capacity(m);
             for part in parts.iter() {
                 let cache = part.state.cache(slot)?;
+                let spec = part.state.visit_spec(slot)?;
                 let (k_codes, k_scales, v_codes, v_scales) = if self.q8_kv {
-                    let so = attend::plane_scales_offset(part.cache_rows, hkv, hd);
+                    let k_so = spec.k_scales_offset;
+                    let v_so = spec.v_scales_offset;
                     (
-                        cache.k.range(0, so)?,
-                        cache.k.range(so, cache.k.bytes() - so)?,
-                        cache.v.range(0, so)?,
-                        cache.v.range(so, cache.v.bytes() - so)?,
+                        cache.k.range(0, k_so)?,
+                        cache.k.range(k_so, cache.k.bytes() - k_so)?,
+                        cache.v.range(0, v_so)?,
+                        cache.v.range(v_so, cache.v.bytes() - v_so)?,
                     )
                 } else {
                     let k = cache.k.range(0, cache.k.bytes())?;
@@ -1004,7 +972,7 @@ impl LoopStep<'_> {
                     v_codes,
                     v_scales,
                     step: part.params.range(0, STEP_PARAMS_BYTES)?,
-                    cells: part.cache_rows,
+                    cells: spec.physical_rows,
                 });
             }
             kv_layers.push(rows);

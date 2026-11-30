@@ -26,11 +26,12 @@ use crate::family::project::cuda::{
 };
 use crate::family::session::Kept;
 use crate::family::step::attend::{Scoring, latent};
+use crate::family::step::layout::StepStateLayout;
 use crate::family::step::recipe::{Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk};
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::{Map, Rows, StepIo};
 use crate::family::step::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
-use crate::family::step::state::{Slots, State};
+use crate::family::step::state::State;
 use crate::family::step::stepper::ShortlistIo;
 use crate::family::step::tail::{Tail, f32_bytes, f32_values, read_logits_row};
 use crate::family::step::walk::{self, ChunkStep, Half};
@@ -404,7 +405,7 @@ impl Raon1Device {
         };
         layers.iter().try_for_each(|l| l.check(&map, DELTA, None))?;
         let sc = scratch(&OnDevice(&ctx), vocab, fixup)?;
-        let state = State::new(&Zeroed(OnDevice(&ctx)), slots(spec, cells))?;
+        let state = State::from_layout(&Zeroed(OnDevice(&ctx)), &state_layout(spec, cells)?)?;
         let cache_bytes = spec.mla_layers.len() * cells * MLA_ROW * 2;
         let cache = ctx.allocate(cache_bytes)?;
         cache.zero_at(&stream, 0, cache_bytes)?;
@@ -1008,23 +1009,18 @@ impl ChunkStep for Raon1Device {
 }
 
 /// What the delta-rule layers carry, over a context of `cells` rows.
-fn slots(spec: Raon1Spec, cells: usize) -> Slots {
-    Slots {
-        delta: spec.layers - spec.mla_layers.len(),
-        ring: 3 * CONV_TAPS * WIDTH,
-        record: HEADS * HEAD_DIM * HEAD_DIM,
-        attend: 0,
-        plane: 0,
-        rows: cells,
-    }
+fn state_layout(spec: Raon1Spec, cells: usize) -> Result<StepStateLayout, EngError> {
+    StepStateLayout::builder(cells)
+        .recurrent(spec.layers - spec.mla_layers.len(), 3 * CONV_TAPS * WIDTH, HEADS * HEAD_DIM * HEAD_DIM)
+        .finalize()
 }
 
 /// The bytes of the carried state and of the joined convolution taps.
 fn state_bytes(spec: Raon1Spec) -> Result<u64, EngError> {
     let plan = Count::default();
-    let carried = slots(spec, 0);
-    State::new(&plan, carried)?;
-    let taps = carried.delta * 3 * WIDTH * SPEC.conv_kernel as usize * 4;
+    let carried = state_layout(spec, 0)?;
+    State::from_layout(&plan, &carried)?;
+    let taps = carried.recurrent().slots * 3 * WIDTH * SPEC.conv_kernel as usize * 4;
     Ok(plan.total() + taps as u64)
 }
 
