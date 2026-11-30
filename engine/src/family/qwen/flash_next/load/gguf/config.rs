@@ -434,5 +434,5 @@ impl GgufConfig {
 
 /// Whether a tensor type stores floating-point values as plain elements.
 pub(in crate::family::qwen::flash_next) fn is_float(ty: GgufType) -> bool {
-    matches!(ty, GgufType::F32 | GgufType::F16 | GgufType::Bf16)
+    ty.is_plain_float()
 }

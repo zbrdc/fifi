@@ -110,7 +110,7 @@ const DELTA_ROLES: [Role; 9] = [
 static NATIVE_TYPES: LazyLock<Vec<GgufType>> = LazyLock::new(GgufType::native_types);
 static DENSE_TYPES: LazyLock<Vec<GgufType>> = LazyLock::new(|| {
     let mut types = GgufType::native_types();
-    types.extend([GgufType::F32, GgufType::F16, GgufType::Bf16]);
+    types.extend(GgufType::PLAIN_FLOATS);
     types
 });
 const RAW_TYPES: [GgufType; 1] = [GgufType::F32];

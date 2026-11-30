@@ -537,14 +537,11 @@ fn check_metadata(header: &GgufHeader, spec: Raon1Spec) -> Result<(), EngError> 
     Ok(())
 }
 
-/// The quantized types the shared kernels read natively.
-const KERNEL_QUANTS: [GgufType; 4] = [GgufType::Q4K, GgufType::Q50, GgufType::Q6K, GgufType::Q80];
-
 /// A quantized role takes any type a kernel reads, so other quantizations and fine-tunes open;
 /// a float role takes only its own type.
 fn type_accepted(published: GgufType, found: GgufType) -> bool {
-    if KERNEL_QUANTS.contains(&published) {
-        KERNEL_QUANTS.contains(&found)
+    if published.is_tiled_block_quant() {
+        found.is_tiled_block_quant()
     } else {
         found == published
     }

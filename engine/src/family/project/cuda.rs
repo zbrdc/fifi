@@ -1164,10 +1164,7 @@ fn planned<'w>(
     };
     if layout == WeightLayout::Tiled
         && let &[_, out, _] = tensor.dims()
-        && matches!(
-            tensor.ggml_type(),
-            GgufType::Q4K | GgufType::Q6K | GgufType::Q80 | GgufType::Q50
-        )
+        && tensor.ggml_type().is_tiled_block_quant()
         && !out.is_multiple_of(plan::TILE_ROWS)
     {
         return Err(EngError::Checkpoint(format!(
@@ -1569,10 +1566,7 @@ fn load_inner(
                 ]
                 .iter()
                 .any(|suffix| name.ends_with(suffix))
-                && matches!(
-                    t.tensor.ggml_type(),
-                    GgufType::Q4K | GgufType::Q6K | GgufType::Q80 | GgufType::Q50
-                );
+                && t.tensor.ggml_type().is_tiled_block_quant();
             (eligible, t.bytes)
         })
         .collect();

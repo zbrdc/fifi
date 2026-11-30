@@ -88,7 +88,42 @@ pub enum GgufType {
     Iq4Xs,
 }
 
+/// Activation block-quantization scheme that ggml's CPU `mul_mat` pairs with a weight storage type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VecDotQuant {
+    /// 256-element `Q8_K` blocks (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`).
+    Q8K,
+    /// 32-element `Q8_0` blocks (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`).
+    Q80,
+}
+
 impl GgufType {
+    /// Plain floating-point storage types (`F32`, `F16`, `BF16`).
+    pub const PLAIN_FLOATS: [Self; 3] = [Self::F32, Self::F16, Self::Bf16];
+
+    /// Block-quantized storage types served by tiled expert/kernel stacks (`Q4_K`, `Q5_0`, `Q6_K`, `Q8_0`).
+    pub const TILED_BLOCK_QUANTS: [Self; 4] = [Self::Q4K, Self::Q50, Self::Q6K, Self::Q80];
+
+    /// Whether `self` stores floating-point elements directly (`F32`, `F16`, or `BF16`).
+    pub const fn is_plain_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F16 | Self::Bf16)
+    }
+
+    /// Whether `self` is one of the four block-quantized types served by tiled expert stacks and
+    /// standard quantized roles (`Q4_K`, `Q5_0`, `Q6_K`, `Q8_0`).
+    pub const fn is_tiled_block_quant(self) -> bool {
+        matches!(self, Self::Q4K | Self::Q50 | Self::Q6K | Self::Q80)
+    }
+
+    /// Returns the ggml CPU `mul_mat` activation block-quantization family for `self`, if any.
+    pub const fn vec_dot_quant(self) -> Option<VecDotQuant> {
+        match self {
+            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K => Some(VecDotQuant::Q8K),
+            Self::Q40 | Self::Q41 | Self::Q50 | Self::Q51 | Self::Q80 => Some(VecDotQuant::Q80),
+            _ => None,
+        }
+    }
+
     pub fn from_id(id: u32) -> Result<Self, EngError> {
         Ok(match id {
             0 => Self::F32,

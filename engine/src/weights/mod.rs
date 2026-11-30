@@ -67,7 +67,7 @@ pub(crate) mod acquire_read {
 pub(crate) use gguf::shared_header;
 pub use gguf::{
     ArrayMeta, GgufHeader, GgufTensor, GgufType, MetaValue, SMALL_VECTOR_BYTES, SplitInfo,
-    check_split_set, hash_sampled_edges, sha256_hex, sha256_stream, verify_sha256,
+    VecDotQuant, check_split_set, hash_sampled_edges, sha256_hex, sha256_stream, verify_sha256,
 };
 pub(crate) use gguf_dequant::project_f32_rows;
 pub use gguf_dequant::{

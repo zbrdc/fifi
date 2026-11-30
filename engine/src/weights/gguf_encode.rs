@@ -10,7 +10,7 @@ const Q8_0_BYTES: usize = 34;
 
 /// The float types a dense role may carry in a file and the encoder reads.
 pub fn is_plain_float(ty: GgufType) -> bool {
-    matches!(ty, GgufType::F32 | GgufType::F16 | GgufType::Bf16)
+    ty.is_plain_float()
 }
 
 /// Bytes of the Q8_0 form of `values` float values.

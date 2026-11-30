@@ -236,8 +236,8 @@ fn quantize_activation_column(ty: GgufType, x: &[f32]) -> Vec<f32> {
         GgufType::F16 => x.iter().map(|&v| f16_roundtrip(v)).collect(),
         _ => x.to_vec(),
     };
-    match ty {
-        GgufType::Q2K | GgufType::Q3K | GgufType::Q4K | GgufType::Q5K | GgufType::Q6K => {
+    match ty.vec_dot_quant() {
+        Some(crate::weights::VecDotQuant::Q8K) => {
             assert_eq!(x.len() % 256, 0, "Q8_K needs whole 256 blocks");
             let qkk = 256; // Q8_K block size
             for blk in out.chunks_exact_mut(qkk) {
@@ -260,7 +260,7 @@ fn quantize_activation_column(ty: GgufType, x: &[f32]) -> Vec<f32> {
                 }
             }
         }
-        GgufType::Q40 | GgufType::Q41 | GgufType::Q50 | GgufType::Q51 | GgufType::Q80 => {
+        Some(crate::weights::VecDotQuant::Q80) => {
             assert_eq!(x.len() % 32, 0, "Q8_0 needs whole 32 blocks");
             let qk8 = 32; // Q8_0 block size
             for blk in out.chunks_exact_mut(qk8) {

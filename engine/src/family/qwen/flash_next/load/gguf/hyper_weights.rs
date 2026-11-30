@@ -55,10 +55,7 @@ impl<'a> Staging<'a> {
         };
         if entry.dims != dims
             || entry.convention != expected_convention
-            || !matches!(
-                entry.ty,
-                GgufType::F32 | GgufType::F16 | GgufType::Bf16 | GgufType::Q80
-            )
+            || !(entry.ty.is_plain_float() || entry.ty == GgufType::Q80)
             || (centered && entry.ty == GgufType::Q80)
         {
             return Err(bad());
