@@ -3656,6 +3656,124 @@ mod tests {
         assert_eq!(store.snapshots().count(), 0);
     }
 
+    /// A budgeted Tip of `incoming` bytes for the prompt `[1, 2, 3, 4]`: its snapshot holds
+    /// `incoming` bytes.
+    fn save_tip(store: &mut PrefixStore<u64, u8>, limit: u64, incoming: u64) -> bool {
+        let mut row = DecodeSession::default();
+        row.prefill(&mut Fake::new(), &[1, 2, 3, 4], LIMIT).unwrap();
+        row.save_prefix_budgeted(
+            store,
+            &[1, 2, 3, 4],
+            1,
+            3,
+            SaveKind::Tip,
+            SnapshotBudget {
+                limit,
+                incoming,
+                size: &|bytes| *bytes,
+            },
+            || Ok(incoming),
+        )
+        .unwrap()
+    }
+
+    /// A store of six entries whose snapshots are plain byte counts.
+    fn byte_store(roots: usize) -> PrefixStore<u64, u8> {
+        PrefixStore::with_limits(StoreLimits { roots, entries: 6 })
+    }
+
+    #[test]
+    fn a_budgeted_tip_never_retires_another_conversations_tip_for_its_bytes() {
+        const MB: u64 = 1024 * 1024;
+        let mut store = byte_store(0);
+        let p_other: Vec<u32> = (20..=30).collect();
+        store
+            .save(&p_other, 0, 1, SaveKind::Tip, &mut || Ok(219 * MB))
+            .unwrap();
+
+        // The Xavier figures: 233 MB fit the 400 MB budget only if the 219 MB Tip goes.
+        assert!(!save_tip(&mut store, 400 * MB, 233 * MB));
+        assert_eq!(store.keys(), vec![(11, false)]);
+        let totals = store.save_side_totals();
+        assert_eq!((totals.save_refusals, totals.room_removals), (1, 0));
+        // The other conversation restores its warm Tip whole.
+        let mut repeat = Vec::from(p_other.as_slice());
+        repeat.push(99);
+        let mut other = DecodeSession::default();
+        assert_eq!(
+            other
+                .restore_prefix(&mut store, &repeat, 1, |_| Ok(()))
+                .unwrap(),
+            p_other.len()
+        );
+    }
+
+    #[test]
+    fn a_budgeted_tip_never_retires_a_recently_saved_longer_entry_for_its_bytes() {
+        let mut store = byte_store(0).with_recent_longer_protection();
+        for (key, bytes) in [(&[8][..], 10_u64), (&[9, 10, 11, 12, 13, 14][..], 60)] {
+            store
+                .save(key, 0, 1, SaveKind::Periodic, &mut || Ok(bytes))
+                .unwrap();
+        }
+
+        // Saved within the previous request, the longer entry is protected: the 10 bytes of the
+        // other one cannot fund 50 beside its 60.
+        store.begin_request();
+        assert!(!save_tip(&mut store, 60, 50));
+        assert_eq!(store.keys(), vec![(1, false), (6, false)]);
+        // Two requests later it is unprotected: both entries go.
+        store.begin_request();
+        assert!(save_tip(&mut store, 60, 50));
+        assert_eq!(store.keys(), vec![(4, false)]);
+        assert_eq!(store.save_side_totals().room_removals, 2);
+    }
+
+    #[test]
+    fn a_budgeted_tip_refuses_before_any_removal_across_several_entries() {
+        let mut store = byte_store(0);
+        for (key, kind, bytes) in [
+            (&[11, 12, 13][..], SaveKind::Tip, 60_u64),
+            (&[8][..], SaveKind::Periodic, 20),
+            (&[9][..], SaveKind::Periodic, 30),
+            (&[10][..], SaveKind::Periodic, 40),
+        ] {
+            store.save(key, 0, 1, kind, &mut || Ok(bytes)).unwrap();
+        }
+
+        // The Tip is never a candidate, and the three checkpoints cannot fund 100 beside its
+        // 60: refused before any removal.
+        assert!(!save_tip(&mut store, 150, 100));
+        assert_eq!(
+            store.keys(),
+            vec![(3, false), (1, false), (1, false), (1, false)]
+        );
+        let totals = store.save_side_totals();
+        assert_eq!((totals.save_refusals, totals.room_removals), (1, 0));
+        // 45 fits beside the Tip and the youngest checkpoint once the oldest two go.
+        assert!(save_tip(&mut store, 150, 45));
+        assert_eq!(store.keys(), vec![(3, false), (1, false), (4, false)]);
+        assert_eq!(store.save_side_totals().room_removals, 2);
+    }
+
+    #[test]
+    fn a_budgeted_tip_never_spends_a_root_for_its_bytes() {
+        let mut store = byte_store(1);
+        for (key, kind, bytes) in [
+            (&[7][..], SaveKind::Root, 100_u64),
+            (&[8][..], SaveKind::Periodic, 10),
+        ] {
+            store.save(key, 0, 1, kind, &mut || Ok(bytes)).unwrap();
+        }
+
+        // The root alone overflows the budget: the checkpoint is not spent for a save that
+        // cannot fit beside it.
+        assert!(!save_tip(&mut store, 100, 50));
+        assert_eq!(store.keys(), vec![(1, true), (1, false)]);
+        let totals = store.save_side_totals();
+        assert_eq!((totals.save_refusals, totals.room_removals), (1, 0));
+    }
+
     #[test]
     fn denied_block_periodic_and_root_replacements_keep_both_conversations() {
         for kind in [SaveKind::Block, SaveKind::Periodic, SaveKind::Root] {
