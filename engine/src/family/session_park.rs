@@ -564,6 +564,24 @@ pub(crate) fn auto_park_qualified_geometry(
         && head_dim == 256
 }
 
+/// Default `FIFI_HONEYCOMB_SESSION_PARK` mode when unset.
+///
+/// Auto session parking is qualified on Ampere+ (`sm_80`+) discrete CUDA devices
+/// (e.g. RTX 3090 `sm_86`). Pre-Ampere / unified-memory Jetson Xavier (`sm_72`)
+/// stays default-off so `CardHost::save_prefix`'s live host-budget reclamation
+/// protects the OS memory floor; explicit `FIFI_HONEYCOMB_SESSION_PARK=auto|1`
+/// remains available on all devices.
+pub(crate) fn auto_park_default_mode(
+    geometry_qualified: bool,
+    is_ampere_or_newer: bool,
+) -> SessionParkMode {
+    if geometry_qualified && is_ampere_or_newer {
+        SessionParkMode::Auto
+    } else {
+        DEFAULT_ENV_PARK_MODE
+    }
+}
+
 impl SessionParkConfig {
     pub(crate) fn effective_mode(&self) -> SessionParkMode {
         self.park_mode.unwrap_or(if self.session_park {
@@ -3288,15 +3306,14 @@ impl SessionParkStore {
         spec: &StepPlanSpec,
         q8_kv: bool,
     ) -> Result<Option<Self>, EngError> {
-        let default_mode = if auto_park_qualified_geometry(
-            spec.family,
-            (spec.delta_slots, spec.attend_slots),
-            (spec.heads_q, spec.heads_kv, spec.head_dim),
-        ) {
-            SessionParkMode::Auto
-        } else {
-            DEFAULT_ENV_PARK_MODE
-        };
+        let default_mode = auto_park_default_mode(
+            auto_park_qualified_geometry(
+                spec.family,
+                (spec.delta_slots, spec.attend_slots),
+                (spec.heads_q, spec.heads_kv, spec.head_dim),
+            ),
+            ctx.is_ampere().unwrap_or(false),
+        );
         let cfg = SessionParkConfig::from_env_with_default(default_mode)?;
         if !cfg.any_armed() {
             return Ok(None);
@@ -3331,7 +3348,8 @@ impl SessionParkStore {
         theta: f32,
         identity: &PrefixIdentity,
     ) -> Result<Option<Self>, EngError> {
-        let cfg = SessionParkConfig::from_env_with_default(SessionParkMode::Auto)?;
+        let default_mode = auto_park_default_mode(true, ctx.is_ampere().unwrap_or(false));
+        let cfg = SessionParkConfig::from_env_with_default(default_mode)?;
         if !cfg.any_armed() {
             return Ok(None);
         }
@@ -5175,6 +5193,24 @@ mod tests {
             (30, 10),
             (16, 4, 256)
         ));
+        assert_eq!(auto_park_default_mode(true, true), SessionParkMode::Auto);
+        assert_eq!(auto_park_default_mode(true, false), SessionParkMode::Off);
+        assert_eq!(auto_park_default_mode(false, true), SessionParkMode::Off);
+
+        let pre_ampere_default = SessionParkConfig::from_raw_with_default(
+            auto_park_default_mode(true, false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("pre-ampere default");
+        assert_eq!(pre_ampere_default.effective_mode(), SessionParkMode::Off);
+        assert!(!pre_ampere_default.any_armed());
 
         let auto_default = SessionParkConfig::from_raw_with_default(
             SessionParkMode::Auto,

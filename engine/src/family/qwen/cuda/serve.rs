@@ -581,14 +581,37 @@ impl ExecutorOps for CardHost {
         )?;
         let fed = self.stepper.fed();
         let path = self.step().prefix_path();
+        let bytes = self.step().snapshot_bytes(fed)?;
         let mut slot = std::mem::take(&mut self.prefix);
-        let admit = || {
-            let bytes = self.step().snapshot_bytes(fed)?;
-            Ok(crate::family::step::keep::admit(bytes).is_ok())
+        let held_bytes: u64 = slot.snapshots().map(StateSnapshot::payload_bytes).sum();
+        let (live_budget, live_spare) =
+            crate::family::host_store::live_snapshot_budget("a kept step state", held_bytes);
+        let budget = crate::family::session::SnapshotBudget {
+            limit: live_budget,
+            incoming: bytes as u64,
+            size: &StateSnapshot::payload_bytes,
         };
-        let saved = st.save_prefix_if(&mut slot, key, path, fed, kind, Some(&admit), || {
+        let mut logged_refusal = false;
+        let saved = st.save_prefix_budgeted(&mut slot, key, path, fed, kind, budget, || {
+            if let Err(err) = crate::family::step::keep::admit(bytes) {
+                logged_refusal = true;
+                eprintln!(
+                    "qwen cuda: prefix save skipped ({fed} positions, {bytes} B): {}",
+                    err.describe()
+                );
+                return Err(err);
+            }
             self.step().export_snapshot(fed)
         });
+        if matches!(saved, Ok(false))
+            && !logged_refusal
+            && let Some(spare) = live_spare
+            && (bytes as u64) > live_budget
+        {
+            eprintln!(
+                "qwen cuda: prefix save skipped ({fed} positions, {bytes} B): live budget {live_budget} B ({held_bytes} B held + {spare} B spare)"
+            );
+        }
         self.prefix = slot;
         if matches!(saved, Ok(true)) {
             self.spill_after_save();

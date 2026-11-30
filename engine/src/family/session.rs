@@ -1039,10 +1039,9 @@ pub(crate) struct SnapshotBudget<'a, S> {
 enum TipReserve {
     /// The budget refused the save; nothing changed.
     Refused,
-    /// The restored ancestor was retired to fit the new tip.
-    SpentAncestor,
-    /// Another entry was retired for the slot or the bytes.
-    SpentOther,
+    /// Retired `room` entries (intermediate checkpoints or a slot victim) and optionally the
+    /// restored Tip ancestor to fit the new tip.
+    Spent { ancestor: bool, room: u64 },
     /// Nothing needed retiring.
     Kept,
 }
@@ -1498,10 +1497,9 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
                             if self.drop_restored_ancestor(key) {
                                 self.restored_replaces += 1;
                             }
-                            match tip_reserve {
-                                Some(TipReserve::SpentAncestor) => self.restored_replaces += 1,
-                                Some(TipReserve::SpentOther) => self.room_removals += 1,
-                                _ => {}
+                            if let Some(TipReserve::Spent { ancestor, room }) = tip_reserve {
+                                self.restored_replaces += u64::from(ancestor);
+                                self.room_removals += room;
                             }
                         }
                     }
@@ -1543,11 +1541,8 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     /// report shows a `room_removals` rise with no new entry, and its next restore is a
     /// cold prefill.
     fn account_failed_tip_reserve(&mut self, tip_reserve: Option<TipReserve>) {
-        match tip_reserve {
-            Some(TipReserve::SpentAncestor) | Some(TipReserve::SpentOther) => {
-                self.room_removals += 1;
-            }
-            _ => {}
+        if let Some(TipReserve::Spent { ancestor, room }) = tip_reserve {
+            self.room_removals += u64::from(ancestor) + room;
         }
     }
 
@@ -1720,17 +1715,23 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     }
 
     /// Choose space for a budgeted tip without evicting a warm conversation on a byte refusal.
-    /// May retire one entry — the restored ancestor (an extension under a one-snapshot budget
-    /// gives up the old tip before the new one is secured) or, when a slot is needed, a
-    /// victim — but takes no counter: `save_charged` counts a replacement only after the
-    /// read-back succeeded, and counts the retire as a plain drop when it failed.
+    /// Plans removals atomically before mutating `self.lru`:
+    /// 1. When a slot is required, retires the restored Tip ancestor or an unprotected LRU victim.
+    /// 2. When the byte budget is tight, reclaims the restored Tip ancestor, same-lineage shorter
+    ///    `Block`/`Periodic` checkpoints superseded by `key`, and other unprotected
+    ///    `Block`/`Periodic` checkpoints — never evicting another conversation's warm `Tip` on a
+    ///    pure byte refusal.
+    ///
+    /// Counters are deferred: `save_charged` counts replacements only after read-back succeeds,
+    /// and converts every spent entry into `room_removals` when read-back fails.
     fn reserve_tip(&mut self, key: &[u32], budget: &SnapshotBudget<'_, S>) -> TipReserve {
         let ancestor = self.restored_tip_ancestor(key);
+        let ancestor_id = ancestor.map(|pos| self.lru[pos].id);
         // A same-key entry here has another path (duplicate uses already returned), so
         // the normal path replacement will free its slot before the snapshot.
         let needs_slot = self.lru.len() >= self.limits.entries
             && !self.lru.iter().any(|stored| stored.saved.key == key);
-        let victim = if needs_slot {
+        let primary_victim = if needs_slot {
             // The ancestor is spent first even without protect_recent_longer: spending the
             // superseded tip is the only choice that can never evict a warm conversation to
             // fit an over-budget tip (an unprotected entry is the fallback when there is no
@@ -1738,30 +1739,80 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
             let Some(pos) = ancestor.or_else(|| self.first_unprotected(key.len())) else {
                 return TipReserve::Refused;
             };
-            Some(pos)
+            Some(self.lru[pos].id)
         } else {
-            ancestor
+            ancestor_id
         };
-        let victim_id = victim.map(|pos| self.lru[pos].id);
-        let survivors = self
-            .roots
-            .iter()
-            .chain(&self.lru)
-            .filter(|stored| Some(stored.id) != victim_id && stored.saved.key != key)
-            .map(|stored| &stored.saved.state);
-        let Some(remaining) = budget.remaining_after(survivors) else {
-            return TipReserve::Refused;
+
+        let mut planned: Vec<u64> = Vec::new();
+        let fits_with = |planned: &[u64]| -> bool {
+            let survivors = self
+                .roots
+                .iter()
+                .chain(&self.lru)
+                .filter(|stored| !planned.contains(&stored.id) && stored.saved.key != key)
+                .map(|stored| &stored.saved.state);
+            budget.remaining_after(survivors).is_some()
         };
-        if let Some(pos) = victim
-            && (needs_slot || (budget.size)(&self.lru[pos].saved.state) > remaining)
+
+        if needs_slot
+            && let Some(id) = primary_victim
         {
-            self.lru.remove(pos);
-            if Some(pos) == ancestor {
-                return TipReserve::SpentAncestor;
-            }
-            return TipReserve::SpentOther;
+            planned.push(id);
         }
-        TipReserve::Kept
+        if !fits_with(&planned) {
+            if let Some(id) = primary_victim
+                && !planned.contains(&id)
+            {
+                planned.push(id);
+            }
+            // Same-lineage shorter Block/Periodic checkpoints superseded by this Tip go first.
+            if !fits_with(&planned) {
+                for stored in &self.lru {
+                    if planned.contains(&stored.id) || stored.saved.key == key {
+                        continue;
+                    }
+                    if matches!(stored.kind, SaveKind::Block | SaveKind::Periodic)
+                        && stored.saved.key.len() < key.len()
+                        && key.starts_with(&stored.saved.key)
+                    {
+                        planned.push(stored.id);
+                        if fits_with(&planned) {
+                            break;
+                        }
+                    }
+                }
+            }
+            // Any remaining unprotected Block/Periodic checkpoints go oldest first.
+            if !fits_with(&planned) {
+                for stored in &self.lru {
+                    if planned.contains(&stored.id) || stored.saved.key == key {
+                        continue;
+                    }
+                    if matches!(stored.kind, SaveKind::Block | SaveKind::Periodic)
+                        && !self.protects_longer(stored, key.len())
+                    {
+                        planned.push(stored.id);
+                        if fits_with(&planned) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !fits_with(&planned) {
+            return TipReserve::Refused;
+        }
+        if planned.is_empty() {
+            return TipReserve::Kept;
+        }
+        let spent_ancestor = ancestor_id.is_some_and(|id| planned.contains(&id));
+        let room = planned.len() as u64 - u64::from(spent_ancestor);
+        self.lru.retain(|stored| !planned.contains(&stored.id));
+        TipReserve::Spent {
+            ancestor: spent_ancestor,
+            room,
+        }
     }
 
     /// The restore candidates for `prompt` under `path`: every stored entry whose path equals
@@ -3420,6 +3471,172 @@ mod tests {
             row.restore_prefix(&mut store, &a, 1, |_| Ok(())).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn budgeted_tip_reclaims_periodic_checkpoint_before_live_admission_check() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // Reproduces the Xavier SM72 16K scenario:
+        // - Live spare above OS floor is 181 MB while a 219 MB periodic/block checkpoint sits in
+        //   the store (total reclaimable host budget = 219 + 181 = 400 MB).
+        // - Incoming 16K Tip requires 233 MB (> 181 MB immediate spare, <= 400 MB after reclaim).
+        const MB: u64 = 1024 * 1024;
+        let spare = Rc::new(Cell::new(181 * MB));
+        struct Tracked {
+            bytes: u64,
+            spare: Rc<Cell<u64>>,
+        }
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.spare.set(self.spare.get() + self.bytes);
+            }
+        }
+
+        let mut store = PrefixStore::with_limits(StoreLimits {
+            roots: 2,
+            entries: 6,
+        });
+        let p_12k: Vec<u32> = (1..=12).collect();
+        let p_16k: Vec<u32> = (1..=16).collect();
+        // Seed the 219 MB Block checkpoint (as saved at 12K during a cold 16K prefill).
+        store
+            .save(&p_12k, 12, 1, SaveKind::Block, &mut || {
+                Ok(Tracked {
+                    bytes: 219 * MB,
+                    spare: Rc::clone(&spare),
+                })
+            })
+            .unwrap();
+        assert_eq!(spare.get(), 181 * MB);
+
+        let mut row = DecodeSession::default();
+        row.prefill(&mut Fake::new(), &p_16k, LIMIT).unwrap();
+        let held_bytes: u64 = store.snapshots().map(|s| s.bytes).sum();
+        let live_budget = held_bytes + spare.get();
+        assert_eq!(live_budget, 400 * MB);
+
+        let size = |s: &Tracked| s.bytes;
+        let saved = row
+            .save_prefix_budgeted(
+                &mut store,
+                &p_16k,
+                1,
+                p_16k.len() - 1,
+                SaveKind::Tip,
+                SnapshotBudget {
+                    limit: live_budget,
+                    incoming: 233 * MB,
+                    size: &size,
+                },
+                || {
+                    // Live OS reserve admission runs AFTER PrefixStore reclaims the 219 MB Block:
+                    if 233 * MB > spare.get() {
+                        return Err(EngError::MemoryPlan("below OS reserve floor".into()));
+                    }
+                    spare.set(spare.get() - 233 * MB);
+                    Ok(Tracked {
+                        bytes: 233 * MB,
+                        spare: Rc::clone(&spare),
+                    })
+                },
+            )
+            .unwrap();
+
+        assert!(saved, "16K Tip must succeed after reclaiming 219 MB Block");
+        assert_eq!(spare.get(), (400 - 233) * MB);
+        assert_eq!(store.save_side_totals().room_removals, 1);
+        // Repeated 16K prompt now restores the saved Tip instead of cold prefill.
+        let mut repeat = Vec::from(p_16k.as_slice());
+        repeat.push(99);
+        let mut repeat_row = DecodeSession::default();
+        assert_eq!(
+            repeat_row
+                .restore_prefix(&mut store, &repeat, 1, |_| Ok(()))
+                .unwrap(),
+            p_16k.len()
+        );
+    }
+
+    #[test]
+    fn budgeted_tip_refuses_cleanly_when_reclaimable_memory_is_still_insufficient() {
+        const MB: u64 = 1024 * 1024;
+        let mut store = PrefixStore::with_limits(StoreLimits {
+            roots: 2,
+            entries: 6,
+        });
+        let p_4k: Vec<u32> = (1..=4).collect();
+        let p_16k: Vec<u32> = (1..=16).collect();
+        // Only 40 MB held + 181 MB live spare = 221 MB < 233 MB incoming: genuinely unrecoverable.
+        store
+            .save(&p_4k, 4, 1, SaveKind::Periodic, &mut || Ok(40 * MB))
+            .unwrap();
+
+        let mut row = DecodeSession::default();
+        row.prefill(&mut Fake::new(), &p_16k, LIMIT).unwrap();
+        let size = |s: &u64| *s;
+        let saved = row
+            .save_prefix_budgeted(
+                &mut store,
+                &p_16k,
+                1,
+                p_16k.len() - 1,
+                SaveKind::Tip,
+                SnapshotBudget {
+                    limit: (40 + 181) * MB,
+                    incoming: 233 * MB,
+                    size: &size,
+                },
+                || panic!("unrecoverable shortage must refuse before snapshot export"),
+            )
+            .unwrap();
+
+        assert!(!saved);
+        assert_eq!(store.save_side_totals().save_refusals, 1);
+        assert_eq!(store.save_side_totals().room_removals, 0);
+        // Existing 40 MB periodic checkpoint was NOT needlessly evicted on refusal.
+        assert_eq!(store.snapshots().count(), 1);
+    }
+
+    #[test]
+    fn budgeted_tip_handles_live_memory_drop_inside_admission_without_breaching_floor() {
+        const MB: u64 = 1024 * 1024;
+        let mut store = PrefixStore::with_limits(StoreLimits {
+            roots: 2,
+            entries: 6,
+        });
+        let p_12k: Vec<u32> = (1..=12).collect();
+        let p_16k: Vec<u32> = (1..=16).collect();
+        store
+            .save(&p_12k, 12, 1, SaveKind::Block, &mut || Ok(219 * MB))
+            .unwrap();
+
+        let mut row = DecodeSession::default();
+        row.prefill(&mut Fake::new(), &p_16k, LIMIT).unwrap();
+        let size = |s: &u64| *s;
+        // Budget initially looked sufficient (400 >= 233), so Block@12k is reclaimed, then another
+        // process grabs RAM and live `keep::admit` refuses with `EngError::MemoryPlan`.
+        let saved = row
+            .save_prefix_budgeted(
+                &mut store,
+                &p_16k,
+                1,
+                p_16k.len() - 1,
+                SaveKind::Tip,
+                SnapshotBudget {
+                    limit: 400 * MB,
+                    incoming: 233 * MB,
+                    size: &size,
+                },
+                || Err(EngError::MemoryPlan("concurrent host memory drop".into())),
+            )
+            .unwrap();
+
+        assert!(!saved);
+        assert_eq!(store.save_side_totals().save_refusals, 1);
+        assert_eq!(store.save_side_totals().room_removals, 1);
+        assert_eq!(store.snapshots().count(), 0);
     }
 
     #[test]
