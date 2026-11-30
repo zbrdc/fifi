@@ -10,7 +10,7 @@ pub(in crate::family) mod host_cpu;
 #[cfg(test)]
 mod host_defaults_tests;
 mod host_load;
-pub(crate) mod host_plan;
+pub(crate) use crate::family::mem::unified as host_plan;
 #[cfg(test)]
 mod host_real;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]

@@ -6,6 +6,20 @@
 /// Host-side chunk admission and DeltaNet retirement planning for MLX.
 pub(crate) mod mlx;
 
+/// Score-capped chunk workspace and expert-pair sorting for resident MLX MoE prefill.
+#[allow(
+    dead_code,
+    reason = "the MLX resident family drivers consume this under native-mlx; host builds run unit tests"
+)]
+pub(crate) mod mlx_resident;
+
+/// Wave-staged expert union, positioned-read coalescing, and page-set chunk workspace for streamed MLX MoE prefill.
+#[allow(
+    dead_code,
+    reason = "the MLX streamed-expert family drivers consume this under native-mlx; host builds run unit tests"
+)]
+pub(crate) mod mlx_waves;
+
 // Host (non-CUDA) builds have no production consumer yet: the promoting family's CUDA driver
 // re-exports these under native-cuda, and the second consumer imports them ungated later.
 #[allow(

@@ -1,6 +1,7 @@
 //! Flint metadata, pinned startup, and the initial MLX execution path.
 
-pub(crate) mod chunk_plan;
+#[allow(unused_imports)]
+pub(crate) use crate::family::prefill::mlx as chunk_plan;
 mod config;
 // Staged CUDA pieces of the GGUF path (the FFN frame, the K/V layout): tests run them; no
 // serving start calls them yet.
@@ -71,105 +72,6 @@ pub(crate) fn prefix_reuse_env(value: std::result::Result<String, std::env::VarE
     match value {
         Err(_) => false,
         Ok(value) => crate::env_switch::env_allows_value(Some(&value)),
-    }
-}
-
-/// The fixed OS floor subtracted from physical memory when deriving the
-/// The derived retention cap: the memory budget of the start (`MacMemory::budget`, the one rule
-/// every MLX family plans from) minus the loaded-weights charge. `None` when the memory is
-/// unknown - callers must treat that as NO cap derivable (fail closed), never as "no limit".
-#[cfg(any(
-    test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-))]
-pub(in crate::family::flint) fn derived_retention_cap(
-    memory: Option<crate::family::mem::MacMemory>,
-    weights: u64,
-) -> Option<u64> {
-    memory.map(|memory| memory.budget().saturating_sub(weights))
-}
-
-/// Retention admission: the worst case a save commits is the new entry's
-/// charge, the transient overlap with the entry it displaces, and the
-/// copy-on-write the continuing session needs on the shared planes (the
-/// full retained-plane bytes again). All three must fit the cap BEFORE the
-/// store is touched.
-#[cfg(any(
-    test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-))]
-pub(in crate::family::flint) fn retention_admitted(
-    new_charge: u64,
-    retained: u64,
-    cap: u64,
-) -> bool {
-    new_charge.saturating_mul(2).saturating_add(retained) <= cap
-}
-
-/// FIFI_FLINT_PREFIX_BUDGET_BYTES, parsed STRICTLY: a set-but-unparsable OR
-/// non-UTF-8 value is an Err naming it — fail closed at startup — never a
-/// silent "no cap". Absent -> `Ok(None)`: the cap is derived.
-#[cfg(any(
-    test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-))]
-pub(in crate::family::flint) fn retention_cap_from_env(
-    raw: Option<&std::ffi::OsStr>,
-) -> Result<Option<u64>, String> {
-    match raw {
-        None => Ok(None),
-        Some(text) => {
-            let text = text.to_str().ok_or_else(|| {
-                "FIFI_FLINT_PREFIX_BUDGET_BYTES is set but not UTF-8 text".to_string()
-            })?;
-            text.parse::<u64>().map(Some).map_err(|_| {
-                format!(
-                    "FIFI_FLINT_PREFIX_BUDGET_BYTES is set but not a plain byte count: {text:?}"
-                )
-            })
-        }
-    }
-}
-
-/// The cap `open` admits saves against (the derivation must be CONDITIONAL
-/// on the reuse opt-in, or default-OFF serving gains two new startup
-/// failures - a sysctl probe and a strict env parse). Opt-in
-/// OFF -> `Ok(0)`: no probe, no parse, and every save is refused (none can
-/// run on the serving path anyway). Opt-in ON -> the strict env value or
-/// the derived headroom. The cap covers THIS engine only: other engines in
-/// the same process share the headroom but not this budget.
-#[cfg(any(
-    test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-))]
-pub(in crate::family::flint) fn retention_cap_for(
-    opt_in: bool,
-    env_raw: Option<&std::ffi::OsStr>,
-    memory: impl FnOnce() -> Option<crate::family::mem::MacMemory>,
-    weights: impl FnOnce() -> Result<u64, String>,
-) -> Result<u64, String> {
-    if !opt_in {
-        return Ok(0);
-    }
-    match retention_cap_from_env(env_raw)? {
-        // A zero budget would arm a store that refuses EVERY save while
-        // prefill still splits - a silent misconfiguration, so reject it
-        // at startup naming the var.
-        Some(0) => Err(
-            "FIFI_FLINT_PREFIX_BUDGET_BYTES=0 would refuse every save while prefill still splits; unset it to derive a cap or set a positive byte count"
-                .to_string(),
-        ),
-        Some(cap) => Ok(cap),
-        None => {
-            let memory = memory()
-                .ok_or_else(|| "physical memory unknown (sysctl hw.memsize failed)".to_string())?;
-            let weights = weights()?;
-            derived_retention_cap(Some(memory), weights)
-                .filter(|cap| *cap > 0)
-                .ok_or_else(|| {
-                    "derived retention cap is zero (the memory budget <= the weights)".to_string()
-                })
-        }
     }
 }
 

@@ -29,7 +29,8 @@ pub(crate) fn preflight_rows_entry() -> Option<crate::family::plan_rows::RowsSou
 mod mlx;
 mod moe;
 mod ple;
-mod prefill_plan;
+#[allow(unused_imports)]
+pub(in crate::family::qwen::flash_next) use crate::family::prefill::mlx_waves as prefill_plan;
 mod qsa;
 #[cfg(any(
     test,

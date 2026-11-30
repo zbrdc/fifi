@@ -1,39 +1,37 @@
-//! Portable chunk planning of the Q36 prefill.
+//! Portable chunk and expert-pair planning for resident MLX prefill.
 //!
-//! The pair plan sorts the (token, choice) pairs of a chunk by expert. The chunk MoE gathers its
-//! rows in that order and restores the token-major order with the inverse permutation. The ranges
-//! split a prompt into chunks and a DeltaNet layer into sub-chunks. Nothing here calls the native
-//! adapter, so the tests run on Linux.
+//! Sorts `(token, choice)` pairs by expert for `gather_qmm_sorted`, computes the inverse
+//! permutation back to token-major order, bounds DeltaNet sub-chunk retirement, and prices the
+//! score-capped chunk workspace. Pure functions with no native MLX calls.
 
-use super::kv_plan::SCORE_BUDGET_BYTES;
-use crate::family::prefill::mlx;
-use crate::{EngError, family::route::Routed};
-use mlx::PREFILL_RETIRE_CAP;
+use crate::{
+    EngError,
+    family::{
+        mem::mlx_kv_plan::SCORE_BUDGET_BYTES,
+        prefill::mlx::{self, PREFILL_RETIRE_CAP},
+        route::Routed,
+    },
+};
 #[cfg(test)]
 use mlx::RETIRE_CAP_BASE;
 
-/// The pairs of one chunk in expert order. Pair `p = t * top_k + j` is choice `j` of token `t`.
-/// All four vectors have one entry per pair.
+/// Pairs of one chunk in expert order (`p = t * top_k + j`).
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct PairPlan {
-    /// The expert of each sorted pair, ascending.
-    pub(super) experts: Vec<u32>,
-    pub(super) tokens: Vec<u32>,
-    pub(super) gates: Vec<f32>,
-    /// For each pair `p` in token-major order, its position in the sorted lists. Taking the sorted
-    /// rows at these positions restores token-major order.
-    pub(super) inverse: Vec<u32>,
+pub(crate) struct PairPlan {
+    /// Expert of each sorted pair, ascending.
+    pub(crate) experts: Vec<u32>,
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) gates: Vec<f32>,
+    /// Position in the sorted lists for each token-major pair `p`.
+    pub(crate) inverse: Vec<u32>,
 }
 
 fn bad(message: &str) -> EngError {
     EngError::BadRequest(format!("q36 prefill plan: {message}"))
 }
 
-/// Sorts the pairs of `rows` by expert. Pairs of one expert keep their token-major order.
-///
-/// `rows` holds one `Routed` per token with exactly `top_k` choices. An expert at or above
-/// `experts`, a different choice count, or an empty chunk returns `BadRequest`.
-pub(super) fn pair_plan(
+/// Sorts the pairs of `rows` by expert while preserving token-major tie order.
+pub(crate) fn pair_plan(
     rows: &[Routed],
     top_k: usize,
     experts: usize,
@@ -54,7 +52,6 @@ pub(super) fn pair_plan(
             pairs.push((pairs.len(), expert, token, gate));
         }
     }
-    // The sort is stable, so the pairs of one expert keep their token-major order.
     pairs.sort_by_key(|pair| pair.1);
     let mut plan = PairPlan {
         experts: Vec::with_capacity(pairs.len()),
@@ -76,10 +73,8 @@ pub(super) fn pair_plan(
     Ok(plan)
 }
 
-/// Proves on the host the order that `gather_qmm_sorted` requires: `experts` must be
-/// non-decreasing. An inversion returns `BadRequest`; an empty slice passes. The caller is the
-/// chunk MoE, which checks its pair plan before the import.
-pub(super) fn require_sorted_experts(experts: &[u32]) -> Result<(), EngError> {
+/// Verifies that `experts` is non-decreasing as required by `gather_qmm_sorted`.
+pub(crate) fn require_sorted_experts(experts: &[u32]) -> Result<(), EngError> {
     if experts.is_sorted() {
         Ok(())
     } else {
@@ -89,9 +84,8 @@ pub(super) fn require_sorted_experts(experts: &[u32]) -> Result<(), EngError> {
     }
 }
 
-/// Retired bytes of one chunk token in one DeltaNet layer: `3 * VH * KD * VD * 4` (F32 state).
-/// A zero dimension or an overflow returns `BadRequest`.
-pub(super) fn delta_retire_per_token(
+/// Retired bytes of one chunk token in one DeltaNet layer (`3 * VH * KD * VD * 4`).
+pub(crate) fn delta_retire_per_token(
     value_heads: u32,
     key_dim: u32,
     value_dim: u32,
@@ -100,51 +94,28 @@ pub(super) fn delta_retire_per_token(
         .ok_or_else(|| bad("delta retire bytes are zero or overflow"))
 }
 
-/// Tokens per DeltaNet sub-chunk: `floor((cap - 64 MiB) / per_token)`, at least 1 and at most
-/// `rows`. The layer state is evaluated between sub-chunks, so the retired bytes of one layer stay
-/// near `cap`. `rows` and `per_token` must be positive.
-pub(super) fn delta_subchunk(rows: u32, cap: u64, per_token: u64) -> Result<u32, EngError> {
+/// Tokens per DeltaNet sub-chunk: `floor((cap - 64 MiB) / per_token)` clamped to `1..=rows`.
+pub(crate) fn delta_subchunk(rows: u32, cap: u64, per_token: u64) -> Result<u32, EngError> {
     mlx::delta_subchunk(rows, cap, per_token)
         .ok_or_else(|| bad("a sub-chunk needs positive rows and bytes per token"))
 }
 
-/// Activation bytes per chunk token outside the attention scores, a planning value [A]: the mixer
-/// projections, the 8 routed pairs of each token (about 0.4 MB [D]), and the shared expert. The
-/// real-checkpoint prefill test reports the workspace against the allocator peak of a real run.
 const PLAN_PER_TOKEN: u64 = 1 << 20;
-
-/// Attention score copies that live at once for each chunk token: the scores and their softmax.
 const SCORE_COPIES: u64 = 2;
-
-/// Chunk bytes that do not depend on the chunk size, a planning value [A]. The retire cap comes on top.
 const PLAN_FIXED: u64 = 100_000_000;
 
-/// The admission cost of a prefill chunk (the shared admission rule without the page sets: every
-/// Q36 expert is resident). The workspace of `rows` rows is
-/// `rows * activation_per_token + min(rows * score_per_token, score_cap) + fixed`.
-///
-/// The attention scores of a chunk grow with the chunk and with the context, but the prefill cuts
-/// a chunk at great depth into parts whose score matrix stays within `SCORE_BUDGET_BYTES`
-/// (`kv_plan::depth_ranges`), so the score term never passes `SCORE_COPIES` times that budget.
+/// Admission cost of a resident-expert MLX prefill chunk with depth-capped attention scores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ChunkCost {
-    /// Bytes for each chunk token if the score rows are not capped: the planning activations and
-    /// the score rows at the context limit. A report prints it.
-    pub(super) per_token: u64,
-    /// Bytes for each chunk token outside the attention scores.
-    pub(super) activation_per_token: u64,
-    /// Bytes of the score rows for each chunk token at the context limit.
-    pub(super) score_per_token: u64,
-    /// The most bytes the score term takes, whatever the chunk size.
-    pub(super) score_cap: u64,
-    /// Bytes that do not depend on the chunk size, including the retire cap of a chunk.
-    pub(super) fixed: u64,
+pub(crate) struct ChunkCost {
+    pub(crate) per_token: u64,
+    pub(crate) activation_per_token: u64,
+    pub(crate) score_per_token: u64,
+    pub(crate) score_cap: u64,
+    pub(crate) fixed: u64,
 }
 
 impl ChunkCost {
-    /// The cost on a model with `heads_q` query heads and a context of `positions` positions. A
-    /// score row covers every position, so the plan holds for the longest context.
-    pub(super) fn new(heads_q: u64, positions: u32) -> Result<Self, EngError> {
+    pub(crate) fn new(heads_q: u64, positions: u32) -> Result<Self, EngError> {
         let overflow = || EngError::MemoryPlan("q36 prefill cost overflows u64".into());
         let scores = SCORE_COPIES
             .checked_mul(heads_q)
@@ -164,7 +135,7 @@ impl ChunkCost {
         })
     }
 
-    pub(super) fn workspace(&self, rows: u32) -> Result<u64, EngError> {
+    pub(crate) fn workspace(&self, rows: u32) -> Result<u64, EngError> {
         let overflow = || EngError::MemoryPlan("q36 prefill workspace overflows u64".into());
         let rows = u64::from(rows);
         let activations = rows
@@ -181,20 +152,15 @@ impl ChunkCost {
     }
 }
 
-/// The terms that one admission charged, in bytes. `Display` gives one `name=bytes` line per term
-/// and ends with `remaining_bytes`, so a report can print it unchanged.
+/// Terms charged by one resident MLX prefill admission, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PrefillTerms {
-    /// The engine memory budget.
     pub(crate) budget: u64,
-    /// The resident weights of the executor.
     pub(crate) weights: u64,
-    /// The session state, the MLX cache limit, and the pressure margin, as the caller summed them.
     pub(crate) session_reserve: u64,
 }
 
 impl PrefillTerms {
-    /// The bytes left for a chunk: the budget minus the weights and the reserve, never below zero.
     pub(crate) fn remaining(&self) -> u64 {
         self.budget
             .saturating_sub(self.weights)
@@ -211,18 +177,15 @@ impl std::fmt::Display for PrefillTerms {
     }
 }
 
-/// The result of one admission: the chunk size and the terms that were charged for it.
+/// Result of one resident MLX prefill admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PrefillPlan {
-    /// The chunk size, or `None` when no size above one token fits and the prefill runs one-token steps.
     pub(crate) chunk: Option<u32>,
     pub(crate) terms: PrefillTerms,
 }
 
-/// The largest candidate of at most `max_rows` rows whose workspace fits `remaining`, or `None`
-/// when only the one-token path fits. `max_rows` is the largest worker piece: a call never feeds
-/// more rows than that, so a larger chunk would not run. A `max_rows` of zero returns `BadRequest`.
-pub(super) fn admitted_chunk(
+/// Largest candidate chunk of at most `max_rows` rows whose workspace fits `remaining`.
+pub(crate) fn admitted_chunk(
     cost: &ChunkCost,
     remaining: u64,
     max_rows: u32,
@@ -244,11 +207,6 @@ mod tests {
         }
     }
 
-    /// Three tokens, top 2, four experts. Pairs in token-major order:
-    /// p0 (2, t0, .6), p1 (0, t0, .4), p2 (1, t1, .5), p3 (2, t1, .5), p4 (0, t2, .7), p5 (1, t2, .3).
-    /// By expert, ties in token-major order: expert 0 holds p1 and p4, expert 1 holds p2 and p5,
-    /// expert 2 holds p0 and p3. The sorted order is p1 p4 p2 p5 p0 p3, so p0 sits at position 4,
-    /// p1 at 0, p2 at 2, p3 at 5, p4 at 1, and p5 at 3.
     #[test]
     fn pairs_sort_by_expert_and_ties_keep_token_order() {
         let rows = [
@@ -263,9 +221,6 @@ mod tests {
         assert_eq!(plan.inverse, [4, 0, 2, 5, 1, 3]);
     }
 
-    /// 64 tokens, top 8 of 256 experts from a fixed congruential sequence with repeats across
-    /// tokens. The sorted experts ascend, the tokens ascend inside each expert, and the inverse
-    /// restores the token-major experts and gates.
     #[test]
     fn the_inverse_restores_token_major_order_at_real_sizes() {
         let mut seed = 12_345u32;
@@ -307,9 +262,6 @@ mod tests {
         }
     }
 
-    /// The order check of the sorted prefill gather, next to the plan that must satisfy it: a
-    /// sorted slice passes, the empty slice passes, and one inversion is a bad request that
-    /// names the moe prefill.
     #[test]
     fn the_order_check_passes_sorted_and_empty_and_fails_one_inversion() {
         assert!(
@@ -328,9 +280,6 @@ mod tests {
         );
     }
 
-    /// Two tokens of top-2 routes over four experts. In token-major order the pairs hold the
-    /// experts [2, 1, 0, 3]; the plan that `chunk` imports must present them as [0, 1, 2, 3],
-    /// the order that `gather_qmm_sorted` requires.
     #[test]
     fn the_imported_pair_plan_satisfies_the_order_check() {
         let rows = [routed(&[(2, 0.6), (1, 0.4)]), routed(&[(0, 0.7), (3, 0.3)])];
@@ -373,8 +322,6 @@ mod tests {
         }
     }
 
-    /// Real dimensions: 3 states of 32 * 128 * 128 * 4 B = 6,291,456 B per token. The room above the
-    /// 64 MiB base under the 512 MiB cap is 469,762,048 B, which holds 74 tokens (74.67 floored).
     #[test]
     fn the_delta_sub_chunk_follows_the_retire_room() {
         assert_eq!(delta_retire_per_token(32, 128, 128).unwrap(), 6_291_456);
@@ -399,12 +346,6 @@ mod tests {
         assert!(delta_retire_per_token(u32::MAX, u32::MAX, u32::MAX).is_err());
     }
 
-    /// The real shape (16 query heads) at the shipped limit of 32,768 positions and at 262,144:
-    /// the score rows are 4,194,304 and 33,554,432 bytes per token. By hand, with 1 MiB of
-    /// activations per token and `fixed` = 100,000,000 + 536,870,912 = 636,870,912:
-    /// 256 rows at 32,768 take 268,435,456 + 1,073,741,824 + 636,870,912 = 1,979,048,192, and
-    /// the score term sits exactly at its cap of 2 * 512 MiB; at 262,144 the uncapped term
-    /// would be 8,589,934,592, and the cap holds the workspace at the same 1,979,048,192.
     #[test]
     fn the_score_term_of_a_chunk_is_capped_at_the_depth_budget() {
         let shipped = ChunkCost::new(16, 32_768).unwrap();
@@ -415,20 +356,14 @@ mod tests {
         assert_eq!(deep.fixed, 636_870_912);
         assert_eq!(shipped.workspace(256).unwrap(), 1_979_048_192);
         assert_eq!(deep.workspace(256).unwrap(), 1_979_048_192);
-        // 64 rows at 262,144 positions: the cap binds (2,147,483,648 uncapped).
         assert_eq!(deep.workspace(64).unwrap(), 1_777_721_600);
-        // 16 rows: below the cap (536,870,912), so the term is linear.
         assert_eq!(deep.workspace(16).unwrap(), 1_190_519_040);
-        // The shipped plan is unchanged: at 32,768 positions the cap is where 256 rows end.
         assert_eq!(
             shipped.workspace(256).unwrap(),
             256 * shipped.per_token + shipped.fixed
         );
     }
 
-    /// With the cap, a 262,144-position limit admits 256 rows when 1,979,048,192 bytes remain,
-    /// and 128 rows (1,844,830,464 bytes) with one byte less. Before the cap the 256-row
-    /// workspace was 9.5 GB and the same remainder admitted 32 rows at best.
     #[test]
     fn a_deep_context_limit_still_admits_a_full_chunk() {
         let deep = ChunkCost::new(16, 262_144).unwrap();

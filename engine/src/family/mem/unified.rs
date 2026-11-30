@@ -490,6 +490,35 @@ pub(crate) fn shortfall_text(
 }
 
 pub(crate) use self::ExpertBytes as ExpertFacts;
+pub(crate) use self::MacHostFacts as HostFacts;
+
+/// One value of the startup line: its name, its number, and where the number came from.
+pub(crate) struct NoteValue {
+    pub(crate) key: &'static str,
+    pub(crate) value: String,
+    pub(crate) source: String,
+}
+
+/// The one startup line for `label`: the host facts, then each value with its source.
+pub(crate) fn startup_line_for(label: &str, facts: MacHostFacts, values: &[NoteValue]) -> String {
+    let defaults = facts.defaults();
+    let list = values
+        .iter()
+        .map(|item| format!("{}={} ({})", item.key, item.value, item.source))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{label}: host defaults: unified memory {}, model {}, OS floor {}; {list}",
+        gib(facts.memory_bytes),
+        gib(facts.model_bytes),
+        gib(defaults.os_floor_bytes),
+    )
+}
+
+/// Qwen3.6 startup line shorthand over [`startup_line_for`].
+pub(crate) fn startup_line(facts: MacHostFacts, values: &[NoteValue]) -> String {
+    startup_line_for("q36", facts, values)
+}
 
 impl MacHostFacts {
     /// The facts of a start that streams its routed experts: the model keeps everything except
@@ -505,6 +534,152 @@ impl MacHostFacts {
 /// Reads the routed expert bytes of the checkpoint under `model_dir`.
 pub(crate) fn expert_facts(model_dir: &Path) -> Option<ExpertFacts> {
     expert_bytes_in(model_dir)
+}
+
+#[cfg(test)]
+mod host_defaults_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn facts(memory_gib: u64) -> HostFacts {
+        HostFacts {
+            memory_bytes: memory_gib * GIB,
+            metal_bytes: None,
+            ceiling_bytes: None,
+            model_bytes: 20_402_000_000,
+        }
+    }
+
+    #[test]
+    fn the_36_gib_host_reproduces_the_shipped_profile() {
+        let defaults = facts(36).defaults();
+        assert_eq!(defaults.cache_limit_bytes, 4_294_967_296);
+        assert_eq!(defaults.prefill_budget_bytes, 32_212_254_720);
+        assert_eq!(defaults.os_floor_bytes, 6 * GIB);
+    }
+
+    #[test]
+    fn other_hosts_scale_with_memory() {
+        let sixty_four = facts(64).defaults();
+        assert_eq!(sixty_four.cache_limit_bytes, 7 * GIB);
+        assert_eq!(
+            sixty_four.os_floor_bytes,
+            (64 * GIB / 6).div_ceil(MIB) * MIB
+        );
+        assert_eq!(
+            sixty_four.prefill_budget_bytes,
+            64 * GIB - sixty_four.os_floor_bytes
+        );
+        let big = facts(128).defaults();
+        assert_eq!(big.cache_limit_bytes, 8 * GIB, "held at the upper bound");
+        assert_eq!(big.prefill_budget_bytes, 128 * GIB - big.os_floor_bytes);
+        let small = facts(16).defaults();
+        assert_eq!(small.cache_limit_bytes, GIB);
+        assert_eq!(small.os_floor_bytes, 4 * GIB, "the floor is at least 4 GiB");
+        assert_eq!(small.prefill_budget_bytes, 12 * GIB);
+    }
+
+    #[test]
+    fn shortfall_names_the_numbers_and_only_fires_when_short() {
+        let host = facts(16);
+        let budget = host.defaults().prefill_budget_bytes;
+        let text = shortfall_text(host, budget, 5 * GIB, 262_144).expect("16 GiB is short");
+        assert!(text.contains("16.0 GiB of unified memory"), "{text}");
+        assert!(
+            text.contains("12.0 GiB after the 4.0 GiB OS floor"),
+            "{text}"
+        );
+        assert!(text.contains("the model needs 19.0 GiB"), "{text}");
+        assert!(text.contains("short by 12.0 GiB"), "{text}");
+        assert!(text.contains("context 262144"), "{text}");
+        let roomy = facts(36);
+        assert!(
+            shortfall_text(
+                roomy,
+                roomy.defaults().prefill_budget_bytes,
+                8_286_699_520,
+                262_144
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn the_largest_context_is_a_whole_step_that_fits() {
+        let host = facts(36);
+        let budget = host.defaults().prefill_budget_bytes;
+        let fixed = 5 * GIB;
+        let per_position = 10_880;
+        let context = largest_context(host, budget, per_position, fixed).expect("fits");
+        assert_eq!(context % 1024, 0);
+        let reserve = |positions: u32| per_position * u64::from(positions) + fixed;
+        assert!(host.model_bytes + reserve(context) <= budget);
+        assert!(host.model_bytes + reserve(context + 1024) > budget);
+        assert_eq!(largest_context(host, budget, per_position, budget), None);
+        let tight = budget - host.model_bytes - fixed;
+        assert_eq!(
+            largest_context(host, budget, tight / 4095, fixed),
+            None,
+            "4,095 positions are below the floor"
+        );
+        assert_eq!(
+            largest_context(host, budget, tight / 4096, fixed),
+            Some(4096)
+        );
+        assert_eq!(largest_context(host, budget, 0, fixed), None);
+    }
+
+    #[test]
+    fn the_line_names_each_value_and_its_source() {
+        let line = startup_line(
+            facts(36),
+            &[
+                NoteValue {
+                    key: "cache_limit_bytes",
+                    value: "4294967296".into(),
+                    source: "derived: memory / 9".into(),
+                },
+                NoteValue {
+                    key: "compile",
+                    value: "true".into(),
+                    source: "set".into(),
+                },
+            ],
+        );
+        assert_eq!(
+            line,
+            "q36: host defaults: unified memory 36.0 GiB, model 19.0 GiB, OS floor 6.0 GiB; \
+             cache_limit_bytes=4294967296 (derived: memory / 9), compile=true (set)"
+        );
+    }
+
+    #[test]
+    fn a_directory_without_shards_gives_no_facts() {
+        let dir = std::env::temp_dir().join(format!("host-plan-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(shard_bytes(&dir), None);
+        std::fs::write(dir.join("a.safetensors"), [0u8; 10]).unwrap();
+        std::fs::write(dir.join("b.safetensors"), [0u8; 5]).unwrap();
+        std::fs::write(dir.join("c.json"), [0u8; 100]).unwrap();
+        assert_eq!(shard_bytes(&dir), Some(15));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_staged_start_keeps_everything_but_the_experts_and_one_stage() {
+        let host = facts(16);
+        let experts = ExpertFacts {
+            total_bytes: 18_119_393_280,
+            stage_bytes: 452_984_832,
+        };
+        let staged = host.staged(experts);
+        assert_eq!(staged.memory_bytes, host.memory_bytes);
+        assert_eq!(
+            staged.model_bytes,
+            20_402_000_000 - 18_119_393_280 + 452_984_832
+        );
+    }
 }
 
 #[cfg(test)]

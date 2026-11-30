@@ -299,7 +299,10 @@ fn mac(memory_gib: u64) -> crate::family::mem::MacMemory {
 
 #[test]
 fn flint_prefix_retention_cap_math_admits_and_fails_closed() {
-    use super::{derived_retention_cap, retention_admitted, retention_cap_from_env};
+    use crate::family::mlx_budget::{
+        derived_retention_cap, retention_admitted, retention_cap_from_env,
+    };
+    const VAR: &str = "FIFI_FLINT_PREFIX_BUDGET_BYTES";
     // Derivation: the memory budget - weights, saturating; unknown
     // memory is None and must NEVER read as "no cap".
     let budget_64 = mac(64).budget();
@@ -330,19 +333,19 @@ fn flint_prefix_retention_cap_math_admits_and_fails_closed() {
     assert!(!retention_admitted((1 << 30) + 1, 0, 2 << 30));
 
     use std::ffi::OsStr;
-    assert_eq!(retention_cap_from_env(None), Ok(None));
+    assert_eq!(retention_cap_from_env(VAR, None), Ok(None));
     assert_eq!(
-        retention_cap_from_env(Some(OsStr::new("4096"))),
+        retention_cap_from_env(VAR, Some(OsStr::new("4096"))),
         Ok(Some(4096))
     );
-    assert!(retention_cap_from_env(Some(OsStr::new("1G"))).is_err());
-    assert!(retention_cap_from_env(Some(OsStr::new("1e9"))).is_err());
-    assert!(retention_cap_from_env(Some(OsStr::new("-1"))).is_err());
+    assert!(retention_cap_from_env(VAR, Some(OsStr::new("1G"))).is_err());
+    assert!(retention_cap_from_env(VAR, Some(OsStr::new("1e9"))).is_err());
+    assert!(retention_cap_from_env(VAR, Some(OsStr::new("-1"))).is_err());
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
         let non_utf8 = OsStr::from_bytes(b"\xff\xfe");
-        assert!(retention_cap_from_env(Some(non_utf8)).is_err());
+        assert!(retention_cap_from_env(VAR, Some(non_utf8)).is_err());
     }
 }
 
@@ -351,12 +354,14 @@ fn flint_prefix_retention_cap_math_admits_and_fails_closed() {
 /// env, no PATH, and no physical-memory probe.
 #[test]
 fn flint_prefix_cap_is_inert_when_the_opt_in_is_off() {
-    use super::retention_cap_for;
+    use crate::family::mlx_budget::retention_cap_for;
+    const VAR: &str = "FIFI_FLINT_PREFIX_BUDGET_BYTES";
     // Proves the probes NEVER EXECUTE when the opt-in is off (lazy by
     // construction: FnOnce closures, not merely branched around).
     let probed = std::cell::Cell::new(false);
     assert_eq!(
         retention_cap_for(
+            VAR,
             false,
             Some(std::ffi::OsStr::new("garbage-1G")),
             || {
@@ -376,6 +381,7 @@ fn flint_prefix_cap_is_inert_when_the_opt_in_is_off() {
     );
     assert_eq!(
         retention_cap_for(
+            VAR,
             true,
             Some(std::ffi::OsStr::new("4096")),
             || None,
@@ -385,6 +391,7 @@ fn flint_prefix_cap_is_inert_when_the_opt_in_is_off() {
     );
     assert!(
         retention_cap_for(
+            VAR,
             true,
             Some(std::ffi::OsStr::new("1G")),
             || None,
@@ -394,17 +401,23 @@ fn flint_prefix_cap_is_inert_when_the_opt_in_is_off() {
     );
     // An explicit zero budget would refuse every save while prefill still
     // splits: rejected at startup, naming the var.
-    let zero = retention_cap_for(true, Some(std::ffi::OsStr::new("0")), || None, || Ok(0));
+    let zero = retention_cap_for(
+        VAR,
+        true,
+        Some(std::ffi::OsStr::new("0")),
+        || None,
+        || Ok(0),
+    );
     let Err(text) = zero else {
         panic!("an explicit zero budget must be a startup error");
     };
     assert!(text.contains("FIFI_FLINT_PREFIX_BUDGET_BYTES"), "{text}");
     assert_eq!(
-        retention_cap_for(true, None, || Some(mac(64)), || Ok(4 << 30)),
+        retention_cap_for(VAR, true, None, || Some(mac(64)), || Ok(4 << 30)),
         Ok(mac(64).budget() - (4 << 30))
     );
-    assert!(retention_cap_for(true, None, || None, || Ok(0)).is_err());
-    assert!(retention_cap_for(true, None, || Some(mac(8)), || Ok(8 << 30)).is_err());
+    assert!(retention_cap_for(VAR, true, None, || None, || Ok(0)).is_err());
+    assert!(retention_cap_for(VAR, true, None, || Some(mac(8)), || Ok(8 << 30)).is_err());
 }
 
 /// The native-CUDA arm of the same coverage: the env

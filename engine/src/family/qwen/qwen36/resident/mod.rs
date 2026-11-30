@@ -4,7 +4,8 @@
 //! engine thread. The embedding table stays in the checkpoint, and the token start reads one row
 //! per token. The portable parts (`layout`, `tiny`) run on Linux. The graph builders need the Mac GPU.
 
-mod chunk_plan;
+#[allow(unused_imports)]
+use crate::family::prefill::mlx_resident as chunk_plan;
 mod kv_plan;
 mod layout;
 

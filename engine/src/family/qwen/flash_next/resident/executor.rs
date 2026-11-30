@@ -269,42 +269,21 @@ fn session_reserve(
     prefix_budget: Option<u64>,
     state_overlap: u64,
 ) -> Result<(u64, u64)> {
-    let overflow = || EngError::MemoryPlan("Flash-Next prefill session reserve overflows".into());
-    let prefix = if let Some(limits) = prefix_limits {
-        let slots = limits
-            .roots
-            .checked_add(limits.entries)
-            .and_then(|slots| u64::try_from(slots).ok())
-            .ok_or_else(overflow)?;
-        let full = state.checked_mul(slots).ok_or_else(overflow)?;
-        prefix_budget.map_or(full, |budget| budget.min(full))
-    } else {
-        0
-    };
-    let reserve = state
-        .checked_add(prefix)
-        .and_then(|n| n.checked_add(state_overlap))
-        .and_then(|n| n.checked_add(cache_limit))
-        .and_then(|n| n.checked_add(PRESSURE_MARGIN))
-        .ok_or_else(overflow)?;
-    Ok((reserve, prefix))
+    crate::family::mlx_budget::mlx_session_reserve(
+        "Flash-Next",
+        state,
+        cache_limit,
+        prefix_limits,
+        prefix_budget,
+        state_overlap,
+    )
 }
 
 fn prefix_budget_bytes(value: Option<&std::ffi::OsStr>) -> Result<Option<u64>> {
-    value
-        .map(|value| {
-            value
-                .to_str()
-                .and_then(|text| text.parse::<u64>().ok())
-                .filter(|&bytes| bytes > 0)
-                .ok_or_else(|| {
-                    EngError::BadRequest(
-                        "FIFI_FLASH_NEXT_MLX_PREFIX_BUDGET_BYTES must be a positive byte count"
-                            .into(),
-                    )
-                })
-        })
-        .transpose()
+    crate::family::mlx_budget::parse_positive_byte_budget(
+        "FIFI_FLASH_NEXT_MLX_PREFIX_BUDGET_BYTES",
+        value,
+    )
 }
 
 fn prefill_wave_cap(value: Option<&std::ffi::OsStr>) -> Result<u32> {

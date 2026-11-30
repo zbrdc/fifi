@@ -167,7 +167,8 @@ impl FlintExecutor {
         // a cap failure costs nothing. Opt-in OFF admits a cap of 0: every
         // save refused. The probes are CLOSURES so the opt-in gate is not
         // merely branched around but never executed when OFF.
-        let retention_cap = super::retention_cap_for(
+        let retention_cap = crate::family::mlx_budget::retention_cap_for(
+            "FIFI_FLINT_PREFIX_BUDGET_BYTES",
             super::prefix_reuse_opt_in(),
             std::env::var_os("FIFI_FLINT_PREFIX_BUDGET_BYTES").as_deref(),
             crate::family::mem::mac_memory,
@@ -871,7 +872,11 @@ impl ExecutorOps for FlintExecutor {
             .snapshots()
             .map(|snapshot| snapshot.charged_bytes())
             .sum();
-        if !super::retention_admitted(charge, retained, self.prefix_retention_cap) {
+        if !crate::family::mlx_budget::retention_admitted(
+            charge,
+            retained,
+            self.prefix_retention_cap,
+        ) {
             self.prefix_budget_refusals += 1;
             eprintln!(
                 "flint prefix save refused: charge {charge} + retained {retained} exceeds the retention cap {}",

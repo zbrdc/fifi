@@ -263,6 +263,139 @@ pub(crate) fn auto_budget_is_explicit() -> bool {
     std::env::var_os(AUTO_BUDGET).is_some()
 }
 
+/// Derived prefix-retention cap: `MacMemory::budget` minus loaded weights (`None` when host memory
+/// is unknown — callers must fail closed).
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn derived_retention_cap(memory: Option<MacMemory>, weights: u64) -> Option<u64> {
+    memory.map(|memory| memory.budget().saturating_sub(weights))
+}
+
+/// Prefix-save retention admission: `2 * new_charge + retained <= cap` (entry + COW + live overlap).
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn retention_admitted(new_charge: u64, retained: u64, cap: u64) -> bool {
+    new_charge.saturating_mul(2).saturating_add(retained) <= cap
+}
+
+/// Strict plain-byte-count parser for `var_name`: absent -> `Ok(None)`, malformed/non-UTF-8 -> `Err`.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn retention_cap_from_env(
+    var_name: &str,
+    raw: Option<&std::ffi::OsStr>,
+) -> Result<Option<u64>, String> {
+    match raw {
+        None => Ok(None),
+        Some(text) => {
+            let text = text
+                .to_str()
+                .ok_or_else(|| format!("{var_name} is set but not UTF-8 text"))?;
+            text.parse::<u64>()
+                .map(Some)
+                .map_err(|_| format!("{var_name} is set but not a plain byte count: {text:?}"))
+        }
+    }
+}
+
+/// Startup prefix-retention cap resolver gated on `opt_in` (lazy probes so `opt_in == false`
+/// executes neither `memory` nor `weights`).
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn retention_cap_for(
+    var_name: &str,
+    opt_in: bool,
+    env_raw: Option<&std::ffi::OsStr>,
+    memory: impl FnOnce() -> Option<MacMemory>,
+    weights: impl FnOnce() -> Result<u64, String>,
+) -> Result<u64, String> {
+    if !opt_in {
+        return Ok(0);
+    }
+    match retention_cap_from_env(var_name, env_raw)? {
+        Some(0) => Err(format!(
+            "{var_name}=0 would refuse every save while prefill still splits; unset it to derive a cap or set a positive byte count"
+        )),
+        Some(cap) => Ok(cap),
+        None => {
+            let memory = memory()
+                .ok_or_else(|| "physical memory unknown (sysctl hw.memsize failed)".to_string())?;
+            let weights = weights()?;
+            derived_retention_cap(Some(memory), weights)
+                .filter(|cap| *cap > 0)
+                .ok_or_else(|| {
+                    "derived retention cap is zero (the memory budget <= the weights)".to_string()
+                })
+        }
+    }
+}
+
+/// MLX session reserve `(reserve_bytes, prefix_bytes)` summing session state, retained prefix
+/// store slots (capped by `prefix_budget`), replacement state overlap, MLX allocator cache limit,
+/// and [`PRESSURE_MARGIN`].
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn mlx_session_reserve(
+    label: &str,
+    state: u64,
+    cache_limit: u64,
+    prefix_limits: Option<crate::family::session::StoreLimits>,
+    prefix_budget: Option<u64>,
+    state_overlap: u64,
+) -> Result<(u64, u64), EngError> {
+    let overflow = || EngError::MemoryPlan(format!("{label} prefill session reserve overflows"));
+    let prefix = if let Some(limits) = prefix_limits {
+        let slots = limits
+            .roots
+            .checked_add(limits.entries)
+            .and_then(|slots| u64::try_from(slots).ok())
+            .ok_or_else(overflow)?;
+        let full = state.checked_mul(slots).ok_or_else(overflow)?;
+        prefix_budget.map_or(full, |budget| budget.min(full))
+    } else {
+        0
+    };
+    let reserve = state
+        .checked_add(prefix)
+        .and_then(|n| n.checked_add(state_overlap))
+        .and_then(|n| n.checked_add(cache_limit))
+        .and_then(|n| n.checked_add(PRESSURE_MARGIN))
+        .ok_or_else(overflow)?;
+    Ok((reserve, prefix))
+}
+
+/// Parses an optional positive byte-count environment variable (`BadRequest` on zero, non-UTF-8, or overflow).
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn parse_positive_byte_budget(
+    var_name: &str,
+    value: Option<&std::ffi::OsStr>,
+) -> Result<Option<u64>, EngError> {
+    value
+        .map(|value| {
+            value
+                .to_str()
+                .and_then(|text| text.parse::<u64>().ok())
+                .filter(|&bytes| bytes > 0)
+                .ok_or_else(|| {
+                    EngError::BadRequest(format!("{var_name} must be a positive byte count"))
+                })
+        })
+        .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +454,37 @@ mod tests {
         assert_eq!(larger.bytes(), device.bytes());
         for invalid in ["", "0", "-1", "4.5", "17592186044416"] {
             assert!(parse_ceiling(OsStr::new(invalid)).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn mlx_session_reserve_and_positive_byte_budget_handle_limits_and_invalid_inputs() {
+        let limits = crate::family::session::StoreLimits {
+            roots: 1,
+            entries: 2,
+            periodic_every: None,
+        };
+        let (reserve, prefix) =
+            mlx_session_reserve("Fixture", 100, 50, Some(limits), None, 25).unwrap();
+        assert_eq!(prefix, 300);
+        assert_eq!(reserve, 100 + 300 + 25 + 50 + PRESSURE_MARGIN);
+        let (capped, capped_prefix) =
+            mlx_session_reserve("Fixture", 100, 50, Some(limits), Some(120), 0).unwrap();
+        assert_eq!(capped_prefix, 120);
+        assert_eq!(capped, 100 + 120 + 50 + PRESSURE_MARGIN);
+
+        assert_eq!(
+            parse_positive_byte_budget("FIFI_TEST_BUDGET", None).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_positive_byte_budget("FIFI_TEST_BUDGET", Some(OsStr::new("4096"))).unwrap(),
+            Some(4096)
+        );
+        for invalid in ["", "0", "-1", "1G"] {
+            assert!(
+                parse_positive_byte_budget("FIFI_TEST_BUDGET", Some(OsStr::new(invalid))).is_err()
+            );
         }
     }
 }
