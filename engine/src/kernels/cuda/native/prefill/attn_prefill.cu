@@ -1535,7 +1535,7 @@ D512Arm q8_d256_arm(int device) {
     return arm;
 }
 
-/* Opt-in FlashAttention-2 warp-row-partitioned Q8 D256 GQA-8 part kernel. Unset and all values
+/* Opt-in FlashAttention-2 warp-row-partitioned Q8 D256 GQA=8 part kernel. Unset and all values
  * other than exactly "1" keep attn_prefill_part_q8_dsplit_k. Read once per process. */
 bool q8_d256_fa2_enabled() {
     static const bool enabled =

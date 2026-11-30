@@ -838,7 +838,7 @@ impl CpuForward {
 }
 
 impl VisitState {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "native-cuda"))]
     pub(super) fn bitwise_eq(&self, other: &Self) -> Result<(), String> {
         let eq_slice = |label: &str, a: &[f32], b: &[f32]| -> Result<(), String> {
             if a.len() != b.len() {

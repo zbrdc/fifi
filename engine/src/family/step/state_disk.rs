@@ -210,7 +210,7 @@ pub(crate) fn load_identity(
 /// bounds, why it is on, and the checkpoint, tokenizer and template digests its entries are named
 /// by. `session_park::open_card_disk` opens the tier from it.
 #[cfg_attr(
-    not(feature = "native-cuda"),
+    all(not(feature = "native-cuda"), not(test)),
     expect(dead_code, reason = "constructed by CUDA pooled-card starts and tests")
 )]
 pub(crate) struct DiskPlan {
@@ -224,7 +224,7 @@ impl DiskPlan {
     /// otherwise its directory and origin with the digests `identity` names the load's entries by
     /// (asked for only when the tier is on).
     #[cfg_attr(
-        not(feature = "native-cuda"),
+        all(not(feature = "native-cuda"), not(test)),
         expect(dead_code, reason = "called by CUDA pooled-card starts and tests")
     )]
     pub(crate) fn of(

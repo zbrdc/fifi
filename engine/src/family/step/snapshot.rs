@@ -610,7 +610,7 @@ impl StateSnapshot {
 
     /// Absolute position of the first stored row for each attention visit.
     #[cfg_attr(
-        not(test),
+        not(all(test, feature = "native-cuda")),
         expect(dead_code, reason = "window metadata accessor for restore and tests")
     )]
     pub(crate) fn first_stored_rows(&self) -> &[usize] {
@@ -619,7 +619,7 @@ impl StateSnapshot {
 
     /// Absolute position of the first stored row for attention visit `slot`.
     #[cfg_attr(
-        not(test),
+        not(all(test, feature = "native-cuda")),
         expect(dead_code, reason = "window metadata accessor for restore and tests")
     )]
     pub(crate) fn first_stored_row(&self, slot: usize) -> Option<usize> {
