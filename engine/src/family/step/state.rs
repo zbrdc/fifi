@@ -1851,6 +1851,11 @@ mod tests {
     #[cfg(feature = "native-cuda")]
     #[test]
     fn grow_cuda_preserves_q8_and_f16_planes_and_delta_state() {
+        if !crate::kernels::cuda::device_present(
+            "grow_cuda_preserves_q8_and_f16_planes_and_delta_state",
+        ) {
+            return;
+        }
         let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
         let stream = ctx.stream().expect("stream");
         let (kv_heads, head_dim) = (2usize, 64usize);
@@ -1955,6 +1960,11 @@ mod tests {
     #[cfg(feature = "native-cuda")]
     #[test]
     fn snapshot_cuda_roundtrips_q8_and_f16_across_different_capacities() {
+        if !crate::kernels::cuda::device_present(
+            "snapshot_cuda_roundtrips_q8_and_f16_across_different_capacities",
+        ) {
+            return;
+        }
         let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
         let stream = ctx.stream().expect("stream");
         let (kv_heads, head_dim) = (2usize, 64usize);

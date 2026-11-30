@@ -331,18 +331,27 @@ fn c2_staging_preserves_store_and_reporting_is_read_only() {
         !stage.contains("self.prefix.set_shadow_enabled("),
         "{stage}"
     );
+    // The staging body lives in stage_pinned_save; the wrapper only borrows the slot and pool.
+    let staging = pinned(section_of(
+        include_str!("../../../decode_step/prefix.rs"),
+        "decode_step/prefix.rs",
+        "fn stage_pinned_save(",
+    ));
     assert!(
-        stage.contains("ifkind==SaveKind::Tip{self.prefix.take_tip_if(key,&path,"),
-        "{stage}"
+        staging.contains("ifkind==SaveKind::Tip{prefix.take_tip_if(key,&path,"),
+        "{staging}"
     );
     assert!(
-        stage.contains("pool.can_recycle(&self.stream,&self.state,saved)"),
-        "{stage}"
+        staging.contains("pool.can_recycle(stream,state,saved)"),
+        "{staging}"
     );
     assert!(
-        stage.contains("pool.begin(self.context,&self.stream,&self.state,recycled)"),
-        "{stage}"
+        staging.contains("pool.begin(context,stream,state,recycled)"),
+        "{staging}"
     );
+    // Staging borrows the slot: it must not replace it or flip its shadow flag.
+    assert!(!staging.contains("*prefix="), "{staging}");
+    assert!(!staging.contains("prefix.set_shadow_enabled("), "{staging}");
     let report = pinned(section_of(
         include_str!("executor.rs"),
         "executor.rs",

@@ -151,14 +151,15 @@ fn the_cuda_step_reports_the_admitted_pinned_store_limits() {
         )
     );
     let admission = pinned(section_of(
-        include_str!("prefix_runtime.rs"),
-        "prefix_runtime.rs",
-        "fn enable_pinned_prefix_with(",
+        include_str!("../../../decode_step/prefix.rs"),
+        "decode_step/prefix.rs",
+        "fn admit_pinned_pool(",
     ));
     assert!(
         admission.contains(concat!(
             "letretained=pool.retained_entries();",
-            "self.prefix=PrefixSlot::with_limits(StoreLimits{roots:0,entries:retained,})",
+            "*prefix=PrefixSlot::with_limits(StoreLimits{roots:0,entries:retained,})",
+            ".with_recent_longer_protection().with_blocks_per_lineage();",
         )),
         "{admission}"
     );
