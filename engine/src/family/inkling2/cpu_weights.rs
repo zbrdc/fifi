@@ -187,12 +187,24 @@ impl Weights {
         dead_code,
         reason = "staged Metal path for Inkling 2 Mini qualification"
     )]
-    pub(super) fn enable_metal(&mut self) -> Result<(), EngError> {
+    pub(super) fn enable_metal_with_rings(
+        &mut self,
+        shapes: &[crate::kernels::metal::RelativeAttentionShape],
+    ) -> Result<(), EngError> {
         let Self::Native(w) = self else {
             return Err(bad("Metal safetensors path requires native Inkling shard"));
         };
-        w.metal = Some(MetalProj::open(w.mapping.as_ref())?);
+        let metal = MetalProj::open(w.mapping.as_ref())?;
+        if !shapes.is_empty() {
+            metal.init_relative_rings(shapes)?;
+        }
+        w.metal = Some(metal);
         Ok(())
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn has_metal(&self) -> bool {
+        self.metal_ref().is_some()
     }
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]

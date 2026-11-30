@@ -663,7 +663,267 @@ impl CpuForward {
         reason = "staged Metal path for Inkling 2 Mini qualification"
     )]
     pub(crate) fn enable_metal(&mut self) -> Result<(), EngError> {
-        self.weights.enable_metal()
+        let all_hd128 = self
+            .visits
+            .iter()
+            .all(|v| self.heads(v.attention).width == crate::kernels::metal::RELATIVE_HEAD_DIM);
+        let shapes: Vec<_> = if all_hd128 {
+            self.visits
+                .iter()
+                .map(|v| {
+                    let heads = self.heads(v.attention);
+                    crate::kernels::metal::RelativeAttentionShape {
+                        query_heads: heads.query,
+                        kv_heads: heads.kv,
+                        relative_dims: self.math.d_rel,
+                        relative_extent: self.math.rel_extent,
+                        capacity: self.kv_capacity(v.attention),
+                        format: crate::kernels::metal::RelativeKvFormat::F16,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.weights.enable_metal_with_rings(&shapes)
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn has_metal(&self) -> bool {
+        self.weights.has_metal()
+    }
+
+    /// Visit-major grouped Metal prefill: processes prompt tokens in chunks of up to 64 rows,
+    /// batching BF16 projections (`dense_gemm`), causal resident Metal relative attention +
+    /// `wo_ud`, cross-pass controllers, router, and MoE experts (`fp_quant_moe`) into one
+    /// `MetalFrame` per stage per visit.
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn prefill_metal_grouped(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        const CHUNK: usize = 64;
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if self.failed {
+            return Err(bad(
+                "a previous CPU forward failed and invalidated the sequence state",
+            ));
+        }
+        if self.position.saturating_add(tokens.len()) > self.context
+            || tokens
+                .iter()
+                .any(|&id| u64::from(id) >= self.spec.unpadded_vocab_size)
+        {
+            return Err(bad("token or sequence is outside the Inkling text limits"));
+        }
+        if !self.taps.is_empty() {
+            return tokens.iter().try_for_each(|&t| self.token(t, false).map(|_| ()));
+        }
+
+        self.window = None;
+        self.failed = true;
+        let mut state = std::mem::take(&mut self.state);
+        let core_start = self.spec.core.core_start;
+        let core_end = self.spec.core.core_end;
+        let num_passes = self.spec.core.num_passes;
+        let width = core_end - core_start;
+        let suffix = core_start + num_passes * width;
+
+        for chunk in tokens.chunks(CHUNK) {
+            let mut streams: Vec<Stream> = chunk
+                .iter()
+                .map(|&id| self.embed(id))
+                .collect::<Result<_, _>>()?;
+            for &visit in &self.visits[..core_start] {
+                self.metal_visit_grouped(visit, &mut state[visit.state_slot], &mut streams, None)?;
+            }
+            let preludes: Vec<Stream> = streams.clone();
+            let mut banks: Option<Vec<MessageBank>> = None;
+            for pass in 0..num_passes {
+                let start = core_start + pass * width;
+                if pass > 0 {
+                    let next_banks: Vec<MessageBank> = streams
+                        .iter_mut()
+                        .zip(&preludes)
+                        .map(|(stream, prelude)| MessageBank {
+                            first_block: prelude.block_count() + 1,
+                            stream: std::mem::replace(stream, prelude.clone()),
+                        })
+                        .collect();
+                    banks = Some(next_banks);
+                }
+                for &visit in &self.visits[start..start + width] {
+                    self.metal_visit_grouped(
+                        visit,
+                        &mut state[visit.state_slot],
+                        &mut streams,
+                        banks.as_deref(),
+                    )?;
+                }
+            }
+            for &visit in &self.visits[suffix..] {
+                self.metal_visit_grouped(visit, &mut state[visit.state_slot], &mut streams, None)?;
+            }
+            self.position += chunk.len();
+        }
+
+        self.state = state;
+        self.failed = false;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn metal_visit_grouped(
+        &self,
+        visit: LayerVisit,
+        state: &mut VisitState,
+        streams: &mut [Stream],
+        banks: Option<&[MessageBank]>,
+    ) -> Result<(), EngError> {
+        let m = streams.len();
+        let physical = visit.weight_layer;
+        let layer = format!("model.llm.layers.{physical}");
+        let local = visit.attention == Attention::Local;
+        let Some((metal, meta, bytes)) = self.weights.metal_ref().filter(|_| {
+            crate::family::step::inkling_metal::batch_enabled()
+        }) else {
+            for (t, stream) in streams.iter_mut().enumerate() {
+                self.layer(visit, state, stream, banks.map(|b| &b[t]), false)?;
+            }
+            return Ok(());
+        };
+
+        // 1. Attention inputs + cross-pass controllers (multi-row BF16 GEMM in 1 MetalFrame).
+        let mut attn_inputs: Vec<[Vec<f32>; 3]> = Vec::with_capacity(m);
+        if let Some(banks) = banks {
+            let mut raw_in: Vec<[Vec<f32>; 3]> = Vec::with_capacity(m);
+            let mut ctrls: Vec<[ControlInput; 3]> = Vec::with_capacity(m);
+            for (stream, bank) in streams.iter().zip(banks) {
+                let row_in: [Vec<f32>; 3] = [
+                    self.attention_input(visit, stream, 0)?,
+                    self.attention_input(visit, stream, 1)?,
+                    self.attention_input(visit, stream, 2)?,
+                ];
+                let row_ctrl: [ControlInput; 3] = [
+                    self.control_input(&row_in[0], bank, physical, Role::Query)?,
+                    self.control_input(&row_in[1], bank, physical, Role::Key)?,
+                    self.control_input(&row_in[2], bank, physical, Role::Value)?,
+                ];
+                raw_in.push(row_in);
+                ctrls.push(row_ctrl);
+            }
+            let names = ATTENTION_ROLES.map(|(role, _)| control_names(&layer, role));
+            let refs = names.each_ref().map(|t| t.each_ref().map(String::as_str));
+            let gate_refs: Vec<[&[f32]; 3]> = ctrls
+                .iter()
+                .map(|c| [c[0].gate.as_slice(), c[1].gate.as_slice(), c[2].gate.as_slice()])
+                .collect();
+            let shape = [self.spec.core.gate_rank as usize, self.hidden()];
+            let projs = metal
+                .controllers_batch_multi(meta, bytes, refs, &gate_refs, shape)?
+                .ok_or_else(|| bad("Metal grouped attention controllers unavailable"))?;
+            for ((mut inp, ctrl), proj) in raw_in.into_iter().zip(ctrls).zip(projs) {
+                for (i, (c, p)) in ctrl.into_iter().zip(proj).enumerate() {
+                    apply_control(&mut inp[i], c.message, p);
+                    self.norm_attention_input(&mut inp[i], &layer, local, i)?;
+                }
+                attn_inputs.push(inp);
+            }
+        } else {
+            for stream in streams.iter() {
+                let mut row_in = [Vec::new(), Vec::new(), Vec::new()];
+                for i in 0..3 {
+                    if local && i > 0 {
+                        row_in[i] = row_in[0].clone();
+                        continue;
+                    }
+                    let mut x = self.attention_input(visit, stream, i)?;
+                    self.norm_attention_input(&mut x, &layer, local, i)?;
+                    row_in[i] = x;
+                }
+                attn_inputs.push(row_in);
+            }
+        }
+
+        // 2. Attention Q/K/V/rel/sink/gate/sconv projections (multi-row BF16 GEMM in 1 MetalFrame).
+        let projs = self
+            .prefill_metal_attention_projections(&layer, visit.attention, &attn_inputs)?
+            .ok_or_else(|| bad("Metal grouped attention projections unavailable"))?;
+
+        // 3. Causal resident Metal relative attention + multi-row wo_ud + output sconv.
+        let attn_outs = self.attention_metal_batch(&layer, visit, state, projs)?;
+
+        // 4. Attention residual -> MLP inputs + cross-pass MLP controller (multi-row).
+        let mlp_query = self.weights.vec(
+            &format!("model.llm.attn_res.mlp_queries.{physical}"),
+            self.hidden(),
+        )?;
+        let mut mlp_inputs: Vec<Vec<f32>> = streams
+            .iter_mut()
+            .zip(attn_outs)
+            .map(|(stream, attn)| {
+                self.mlp_residual_after_attention(physical, stream, &mlp_query, attn)
+            })
+            .collect();
+        if let Some(banks) = banks {
+            let ctrls: Vec<ControlInput> = mlp_inputs
+                .iter()
+                .zip(banks)
+                .map(|(inp, bank)| self.control_input(inp, bank, physical, Role::Mlp))
+                .collect::<Result<_, _>>()?;
+            let names = control_names(&layer, Role::Mlp);
+            let refs = names.each_ref().map(String::as_str);
+            let gate_refs: Vec<&[f32]> = ctrls.iter().map(|c| c.gate.as_slice()).collect();
+            let shape = [self.spec.core.gate_rank as usize, self.hidden()];
+            let projs = metal
+                .controller_multi(meta, bytes, refs, &gate_refs, shape)?
+                .ok_or_else(|| bad("Metal grouped MLP controller unavailable"))?;
+            for ((inp, c), p) in mlp_inputs.iter_mut().zip(ctrls).zip(projs) {
+                apply_control(inp, c.message, p);
+            }
+        }
+        let mlp_norm_name = format!("{layer}.mlp_norm.weight");
+        for inp in &mut mlp_inputs {
+            self.norm(inp, &mlp_norm_name)?;
+        }
+
+        // 5. Router (multi-row BF16 GEMM) + MoE experts (all m tokens in 1 MetalFrame).
+        let prefix = format!("{layer}.mlp");
+        let experts = self.spec.n_routed_experts as usize;
+        let mlp_refs: Vec<&[f32]> = mlp_inputs.iter().map(Vec::as_slice).collect();
+        let router_logits = metal
+            .project_bf16_multi(meta, bytes, &format!("{prefix}.gate.weight"), experts, &mlp_refs)?
+            .ok_or_else(|| bad("Metal grouped router projection unavailable"))?;
+        let bias = self.weights.vec(&format!("{prefix}.gate.bias"), experts)?;
+        let routes: Vec<MoeRoute> = router_logits
+            .into_iter()
+            .map(|scores| self.moe_route_from_logits(physical, scores, &bias))
+            .collect::<Result<_, _>>()?;
+        let selected_refs: Vec<&[usize]> = routes.iter().map(|r| r.selected.as_slice()).collect();
+        let gate_up = format!("{prefix}.experts.w13_weight");
+        let down = format!("{prefix}.experts.w2_weight");
+        let mlp_outs = match metal.batched_experts_multi(
+            meta,
+            bytes,
+            [&gate_up, &down],
+            &mlp_refs,
+            &selected_refs,
+            self.hidden(),
+            [self.math.mlp_gate_softcap, self.math.mlp_up_softcap],
+            |t, id| routes[t].weight(id, self.math.route_scale),
+        )? {
+            Some(outs) => outs,
+            None => mlp_inputs
+                .iter()
+                .zip(&routes)
+                .map(|(inp, route)| self.moe_with_route(physical, &prefix, inp, route))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+
+        // 6. Causal MLP sconv + stream update in token order.
+        for (stream, mlp) in streams.iter_mut().zip(mlp_outs) {
+            self.finish_layer(&layer, state, stream, mlp)?;
+        }
+        Ok(())
     }
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]

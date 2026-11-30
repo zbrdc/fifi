@@ -116,10 +116,10 @@ impl AttentionUndo {
 }
 
 #[derive(Clone, Copy)]
-struct Heads {
-    query: usize,
-    kv: usize,
-    width: usize,
+pub(super) struct Heads {
+    pub(super) query: usize,
+    pub(super) kv: usize,
+    pub(super) width: usize,
 }
 
 impl Heads {
@@ -324,6 +324,37 @@ impl CpuForward {
         } else {
             None
         };
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Some((metal, meta, bytes)) = self.weights.metal_ref()
+            && metal.has_relative_rings()
+        {
+            let _span = self.phase_span(Work::DeviceAttention);
+            let table_name = format!("{attn}.rel_logits_proj.proj");
+            let table = self
+                .weights
+                .vec(&table_name, self.math.d_rel * self.math.rel_extent)?;
+            if let Some(out) = metal.relative_attention_step(
+                meta,
+                bytes,
+                visit.state_slot,
+                state.position,
+                &table_name,
+                &table,
+                &output_name,
+                self.hidden(),
+                crate::family::step::inkling_metal::RelativeAttnInput {
+                    q: &prepared.q,
+                    k: &prepared.k,
+                    v: &prepared.v,
+                    relative: &prepared.relative,
+                    sinks: &prepared.sinks,
+                    gates: &prepared.gates,
+                },
+            )? {
+                state.advance_metal_position();
+                return self.finish_attention(layer, state, &output_name, out, true);
+            }
+        }
         #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
         let device_output = None;
         let PreparedAttention {
@@ -708,7 +739,96 @@ impl CpuForward {
         self.heads(Attention::Local).q_channels()
     }
 
-    fn heads(&self, attention: Attention) -> Heads {
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn prefill_metal_attention_projections(
+        &self,
+        layer: &str,
+        attention: Attention,
+        inputs: &[[Vec<f32>; 3]],
+    ) -> Result<Option<Vec<AttentionProjection>>, EngError> {
+        let Some((metal, meta, bytes)) = self.weights.metal_ref() else {
+            return Ok(None);
+        };
+        let refs: Vec<[&[f32]; 3]> = inputs
+            .iter()
+            .map(|input| input.each_ref().map(Vec::as_slice))
+            .collect();
+        self.attention_requests(layer, attention, |calls| {
+            let reqs = calls.map(|c| c.map(|p| (p.input, p.name, p.rows)));
+            metal.attention_projections_multi(meta, bytes, &refs, reqs)
+        })
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn attention_metal_batch(
+        &self,
+        layer: &str,
+        visit: LayerVisit,
+        state: &mut VisitState,
+        projections: Vec<AttentionProjection>,
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        let Some((metal, meta, bytes)) = self.weights.metal_ref() else {
+            return projections
+                .into_iter()
+                .map(|p| self.attention(layer, visit, state, p))
+                .collect();
+        };
+        if !metal.has_relative_rings() {
+            return projections
+                .into_iter()
+                .map(|p| self.attention(layer, visit, state, p))
+                .collect();
+        }
+        let heads = self.heads(visit.attention);
+        let prefix = format!("{layer}.attn");
+        let output_name = format!("{prefix}.wo_ud.weight");
+        let table_name = format!("{prefix}.rel_logits_proj.proj");
+        let table = self
+            .weights
+            .vec(&table_name, self.math.d_rel * self.math.rel_extent)?;
+        let first_pos = state.position;
+        let prepared: Vec<PreparedAttention> = projections
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let scale = self.math.query_scale(visit.attention, first_pos + i);
+                self.prepare_attention(&prefix, heads, state, p, scale)
+            })
+            .collect::<Result<_, _>>()?;
+        let rows: Vec<crate::family::step::inkling_metal::RelativeAttnInput<'_>> = prepared
+            .iter()
+            .map(|p| crate::family::step::inkling_metal::RelativeAttnInput {
+                q: &p.q,
+                k: &p.k,
+                v: &p.v,
+                relative: &p.relative,
+                sinks: &p.sinks,
+                gates: &p.gates,
+            })
+            .collect();
+        let Some(raw_outs) = metal.relative_attention_prefill_batch(
+            meta,
+            bytes,
+            visit.state_slot,
+            first_pos,
+            &table_name,
+            &table,
+            &output_name,
+            self.hidden(),
+            &rows,
+        )?
+        else {
+            return Err(super::bad("Metal relative attention batch unavailable"));
+        };
+        let mut outputs = Vec::with_capacity(raw_outs.len());
+        for raw in raw_outs {
+            state.advance_metal_position();
+            outputs.push(self.finish_attention(layer, state, &output_name, raw, true)?);
+        }
+        Ok(outputs)
+    }
+
+    pub(super) fn heads(&self, attention: Attention) -> Heads {
         let spec = &self.spec;
         let (query, kv, width) = match attention {
             Attention::Local => (
@@ -1317,6 +1437,11 @@ impl VisitState {
             attn,
             mlp: undo.mlp,
         };
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn advance_metal_position(&mut self) {
+        self.position += 1;
     }
 
     fn push(&mut self, key: Vec<f32>, value: Vec<f32>, length: usize) {

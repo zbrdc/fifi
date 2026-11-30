@@ -678,7 +678,7 @@ pub(crate) fn start_inkling2_mini_entry(
     let vocab_size = bundle.vocab_size();
     let root = model_dir.to_path_buf();
 
-    let engine = spawn_engine_noted(1, ready_note, move |stages| {
+    let engine = spawn_engine_noted(64, ready_note, move |stages| {
         stages.begin("opening Inkling 2 Mini Metal weights");
         let t0 = Instant::now();
         let mut forward = CpuForward::open(&root, context as usize)?;

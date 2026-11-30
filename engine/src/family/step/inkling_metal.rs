@@ -14,7 +14,8 @@ use std::sync::OnceLock;
 use crate::EngError;
 use crate::kernels::metal::{
     DenseDtype, DenseGemvCall, DenseGemvShape, DeviceBuffer, FP_QUANT_MAX_MOE_EXPERTS,
-    FpQuantMatvecCall, FpQuantMode, FpQuantMoeCall, FpQuantMoeSlot, MetalContext,
+    FpQuantMatvecCall, FpQuantMode, FpQuantMoeCall, FpQuantMoeSlot, GEMM_MAX_M, MetalContext,
+    RelativeAttentionCall, RelativeAttentionShape,
 };
 use crate::weights::nemotron_shards::NemotronShardReader;
 
@@ -73,7 +74,25 @@ pub(crate) struct FpQuantExpertItem {
     pub(crate) route_weight: f32,
 }
 
-/// Zero-copy Metal projection accelerator over an already-mapped safetensors shard.
+/// Prepared inputs for one token of Metal resident relative attention.
+pub(crate) struct RelativeAttnInput<'a> {
+    pub(crate) q: &'a [f32],
+    pub(crate) k: &'a [f32],
+    pub(crate) v: &'a [f32],
+    pub(crate) relative: &'a [f32],
+    pub(crate) sinks: &'a [f32],
+    pub(crate) gates: &'a [f32],
+}
+
+/// Persistent Metal KV ring buffers for one Inkling visit slot.
+struct RelativeRing {
+    shape: RelativeAttentionShape,
+    k_cache: DeviceBuffer,
+    v_cache: DeviceBuffer,
+}
+
+/// Zero-copy Metal projection and resident-attention accelerator over an already-mapped
+/// safetensors shard.
 pub(crate) struct MetalSafetensorsProjection {
     ctx: MetalContext,
     pages: DeviceBuffer,
@@ -83,12 +102,18 @@ pub(crate) struct MetalSafetensorsProjection {
     bf16_cache: RefCell<HashMap<(String, usize, usize), Option<usize>>>,
     /// Cached 3D MoE expert stack descriptors `name -> MoeStackMeta`.
     moe_cache: RefCell<HashMap<String, MoeStackMeta>>,
+    /// Persistent Metal KV rings for resident relative attention (one per visit slot).
+    rel_rings: RefCell<Vec<RelativeRing>>,
+    /// Cached per-layer relative bias tables `[d_rel][rel_extent]` on Metal.
+    rel_tables: RefCell<HashMap<String, DeviceBuffer>>,
     /// Reusable host byte staging buffer for `write_x` / batch uploads.
     scratch_bytes: RefCell<Vec<u8>>,
     x_buf: RefCell<DeviceBuffer>,
     y_buf: RefCell<DeviceBuffer>,
     mid_buf: RefCell<DeviceBuffer>,
     acc_buf: RefCell<DeviceBuffer>,
+    attn_pos_buf: RefCell<DeviceBuffer>,
+    attn_status_buf: RefCell<DeviceBuffer>,
     file_len: usize,
 }
 
@@ -109,17 +134,23 @@ impl MetalSafetensorsProjection {
         let y_buf = ctx.allocate(INITIAL_Y_FLOATS * 4)?;
         let mid_buf = ctx.allocate(INITIAL_MID_FLOATS * 4)?;
         let acc_buf = ctx.allocate(INITIAL_MID_FLOATS * 4)?;
+        let attn_pos_buf = ctx.allocate(256 * 4)?;
+        let attn_status_buf = ctx.upload(&0i32.to_le_bytes())?;
         Ok(Self {
             ctx,
             pages,
             copies: RefCell::new(HashMap::new()),
             bf16_cache: RefCell::new(HashMap::new()),
             moe_cache: RefCell::new(HashMap::new()),
+            rel_rings: RefCell::new(Vec::new()),
+            rel_tables: RefCell::new(HashMap::new()),
             scratch_bytes: RefCell::new(Vec::with_capacity(INITIAL_X_FLOATS * 4)),
             x_buf: RefCell::new(x_buf),
             y_buf: RefCell::new(y_buf),
             mid_buf: RefCell::new(mid_buf),
             acc_buf: RefCell::new(acc_buf),
+            attn_pos_buf: RefCell::new(attn_pos_buf),
+            attn_status_buf: RefCell::new(attn_status_buf),
             file_len: mapped_bytes.len(),
         })
     }
@@ -1062,38 +1093,45 @@ impl MetalSafetensorsProjection {
                     "invalid Inkling expert shapes for {gate_up}/{down}"
                 )));
             }
+            let mut slots = Vec::with_capacity(selected.len());
+            let mut max_id = 0usize;
+            for &id in selected {
+                if id >= w13.n_experts {
+                    return Err(EngError::BadRequest(format!(
+                        "expert {id} escapes {gate_up}"
+                    )));
+                }
+                max_id = max_id.max(id);
+                slots.push(FpQuantMoeSlot {
+                    expert_id: id as u32,
+                    w13_outer: w13.outer_scales[id],
+                    w2_outer: w2.outer_scales[id],
+                    route_weight: weight_of(id),
+                });
+            }
+            let eff_experts = max_id + 1;
+            let c13_stride = w13.code_bytes_total / w13.n_experts;
+            let s13_stride = w13.scale_bytes_total / w13.n_experts;
+            let c2_stride = w2.code_bytes_total / w2.n_experts;
+            let s2_stride = w2.scale_bytes_total / w2.n_experts;
             let c13_base = w13.codes_abs & !3usize;
             let c13_off = w13.codes_abs & 3usize;
-            let c13_span = (c13_off + w13.code_bytes_total).next_multiple_of(4);
+            let c13_span = (c13_off + eff_experts * c13_stride).next_multiple_of(4);
             let s13_base = w13.scales_abs & !3usize;
             let s13_off = w13.scales_abs & 3usize;
-            let s13_span = (s13_off + w13.scale_bytes_total).next_multiple_of(4);
+            let s13_span = (s13_off + eff_experts * s13_stride).next_multiple_of(4);
             let c2_base = w2.codes_abs & !3usize;
             let c2_off = w2.codes_abs & 3usize;
-            let c2_span = (c2_off + w2.code_bytes_total).next_multiple_of(4);
+            let c2_span = (c2_off + eff_experts * c2_stride).next_multiple_of(4);
             let s2_base = w2.scales_abs & !3usize;
             let s2_off = w2.scales_abs & 3usize;
-            let s2_span = (s2_off + w2.scale_bytes_total).next_multiple_of(4);
+            let s2_span = (s2_off + eff_experts * s2_stride).next_multiple_of(4);
             let pb = self.pages.bytes();
             if c13_base + c13_span <= pb
                 && s13_base + s13_span <= pb
                 && c2_base + c2_span <= pb
                 && s2_base + s2_span <= pb
             {
-                let mut slots = Vec::with_capacity(selected.len());
-                for &id in selected {
-                    if id >= w13.n_experts {
-                        return Err(EngError::BadRequest(format!(
-                            "expert {id} escapes {gate_up}"
-                        )));
-                    }
-                    slots.push(FpQuantMoeSlot {
-                        expert_id: id as u32,
-                        w13_outer: w13.outer_scales[id],
-                        w2_outer: w2.outer_scales[id],
-                        route_weight: weight_of(id),
-                    });
-                }
                 let n_used = slots.len();
                 let n_pairs = w2.cols;
                 self.ensure_scratch(input.len(), n_used * hidden)?;
@@ -1116,7 +1154,7 @@ impl MetalSafetensorsProjection {
                     w2_codes_off: c2_off,
                     w2_scales: self.pages.range(s2_base, s2_span)?,
                     w2_scales_off: s2_off,
-                    n_experts: w13.n_experts,
+                    n_experts: eff_experts,
                     n_pairs,
                     hidden,
                     caps,
@@ -1171,6 +1209,836 @@ impl MetalSafetensorsProjection {
         self.project_moe_experts(file_bytes, input, hidden, caps, &items)
             .map(Some)
     }
+
+    /// Allocates persistent Metal F16 KV rings for every Inkling visit slot.
+    pub(crate) fn init_relative_rings(
+        &self,
+        shapes: &[RelativeAttentionShape],
+    ) -> Result<(), EngError> {
+        let mut rings = Vec::with_capacity(shapes.len());
+        for &shape in shapes {
+            let Some(bytes) = shape.region_bytes() else {
+                return Err(EngError::BadRequest(format!(
+                    "invalid Metal relative attention shape: {shape:?}"
+                )));
+            };
+            let k_cache = self.ctx.allocate(bytes[1])?;
+            let v_cache = self.ctx.allocate(bytes[2])?;
+            rings.push(RelativeRing {
+                shape,
+                k_cache,
+                v_cache,
+            });
+        }
+        *self.rel_rings.borrow_mut() = rings;
+        Ok(())
+    }
+
+    pub(crate) fn has_relative_rings(&self) -> bool {
+        !self.rel_rings.borrow().is_empty()
+    }
+
+    fn ensure_rel_table(&self, name: &str, values: &[f32]) -> Result<(), EngError> {
+        if self.rel_tables.borrow().contains_key(name) {
+            return Ok(());
+        }
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for &v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let buf = self.ctx.upload(&bytes)?;
+        self.rel_tables.borrow_mut().insert(name.to_owned(), buf);
+        Ok(())
+    }
+
+    fn ensure_pos_buf(&self, count: usize) -> Result<(), EngError> {
+        let need = count.max(1) * 4;
+        if self.attn_pos_buf.borrow().bytes() < need {
+            *self.attn_pos_buf.borrow_mut() = self.ctx.allocate(need)?;
+        }
+        Ok(())
+    }
+
+    /// Runs causal resident Metal relative attention for `rows.len()` consecutive tokens starting
+    /// at `first_pos` and chains the `wo_name` BF16 output projection in ONE `MetalFrame`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn relative_attention_prefill_batch(
+        &self,
+        metadata: &NemotronShardReader,
+        file_bytes: &[u8],
+        visit_slot: usize,
+        first_pos: usize,
+        table_name: &str,
+        table_f32: &[f32],
+        wo_name: &str,
+        hidden: usize,
+        rows: &[RelativeAttnInput<'_>],
+    ) -> Result<Option<Vec<Vec<f32>>>, EngError> {
+        let m = rows.len();
+        if m == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let shape = {
+            let rings = self.rel_rings.borrow();
+            let Some(ring) = rings.get(visit_slot) else {
+                return Ok(None);
+            };
+            ring.shape
+        };
+        let q_ch = shape.query_heads * crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let kv_ch = shape.kv_heads * crate::kernels::metal::RELATIVE_HEAD_DIM;
+        let rel_len = shape.query_heads * shape.relative_dims;
+        let sinks_len = shape.query_heads;
+        let Some(wo_abs) = self.cached_bf16_start(metadata, wo_name, hidden, q_ch)? else {
+            return Ok(None);
+        };
+        let wo_bytes = hidden * q_ch * 2;
+        self.ensure_bf16_copy(file_bytes, wo_abs, wo_bytes)?;
+        self.ensure_rel_table(table_name, table_f32)?;
+
+        let row_floats = q_ch + kv_ch + kv_ch + rel_len + sinks_len + q_ch;
+        self.ensure_scratch(m * row_floats, m * hidden)?;
+        self.ensure_aux(m * q_ch, 1)?;
+        self.ensure_pos_buf(m)?;
+
+        {
+            let mut in_bytes = self.scratch_bytes.borrow_mut();
+            in_bytes.clear();
+            in_bytes.reserve(m * row_floats * 4);
+            for r in rows {
+                debug_assert_eq!(r.q.len(), q_ch);
+                debug_assert_eq!(r.k.len(), kv_ch);
+                debug_assert_eq!(r.v.len(), kv_ch);
+                debug_assert_eq!(r.relative.len(), rel_len);
+                debug_assert_eq!(r.sinks.len(), sinks_len);
+                debug_assert_eq!(r.gates.len(), q_ch);
+                for slice in [r.q, r.k, r.v, r.relative, r.sinks, r.gates] {
+                    for &v in slice {
+                        in_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            self.x_buf.borrow().write(0, &in_bytes)?;
+        }
+        {
+            let mut pos_bytes = Vec::with_capacity(m * 4);
+            for t in 0..m {
+                let p = i32::try_from(first_pos + t)
+                    .map_err(|_| EngError::BadRequest("position overflows i32".to_owned()))?;
+                pos_bytes.extend_from_slice(&p.to_le_bytes());
+            }
+            self.attn_pos_buf.borrow().write(0, &pos_bytes)?;
+            self.attn_status_buf.borrow().write(0, &0i32.to_le_bytes())?;
+        }
+
+        let rings = self.rel_rings.borrow();
+        let ring = &rings[visit_slot];
+        let tables = self.rel_tables.borrow();
+        let table_buf = tables.get(table_name).expect("cached rel table");
+        let x_buf = self.x_buf.borrow();
+        let mid_buf = self.mid_buf.borrow();
+        let y_buf = self.y_buf.borrow();
+        let pos_buf = self.attn_pos_buf.borrow();
+        let status_buf = self.attn_status_buf.borrow();
+        let copies = self.copies.borrow();
+
+        let mut frame = self.ctx.frame();
+        for t in 0..m {
+            let base = t * row_floats;
+            let o_q = base;
+            let o_k = o_q + q_ch;
+            let o_v = o_k + kv_ch;
+            let o_rel = o_v + kv_ch;
+            let o_sinks = o_rel + rel_len;
+            let o_gates = o_sinks + sinks_len;
+            frame.relative_attention(RelativeAttentionCall {
+                shape,
+                out: mid_buf.range(t * q_ch * 4, q_ch * 4)?,
+                k_cache: ring.k_cache.range(0, ring.k_cache.bytes())?,
+                v_cache: ring.v_cache.range(0, ring.v_cache.bytes())?,
+                status: status_buf.range(0, 4)?,
+                q: x_buf.range(o_q * 4, q_ch * 4)?,
+                k: x_buf.range(o_k * 4, kv_ch * 4)?,
+                v: x_buf.range(o_v * 4, kv_ch * 4)?,
+                relative: x_buf.range(o_rel * 4, rel_len * 4)?,
+                table: table_buf.range(0, table_buf.bytes())?,
+                sinks: x_buf.range(o_sinks * 4, sinks_len * 4)?,
+                gates: x_buf.range(o_gates * 4, q_ch * 4)?,
+                pos: pos_buf.range(t * 4, 4)?,
+            })?;
+        }
+        let w_range = if wo_abs.is_multiple_of(4) && wo_abs + wo_bytes <= self.pages.bytes() {
+            self.pages.range(wo_abs, wo_bytes)?
+        } else {
+            copies
+                .get(&(wo_abs, wo_bytes))
+                .expect("cached BF16 copy")
+                .range(0, wo_bytes)?
+        };
+        encode_bf16_tiled(&mut frame, w_range, &mid_buf, 0, &y_buf, 0, m, hidden, q_ch)?;
+        frame.drain()?;
+
+        let status_raw = status_buf.read(0, 4)?;
+        let status = i32::from_le_bytes([status_raw[0], status_raw[1], status_raw[2], status_raw[3]]);
+        drop(copies);
+        drop(status_buf);
+        drop(pos_buf);
+        drop(y_buf);
+        drop(mid_buf);
+        drop(x_buf);
+        drop(tables);
+        drop(rings);
+        if status != 0 {
+            return Err(EngError::Backend {
+                operation: "inkling_metal_relative_attention",
+                message: format!("non-finite or invalid step state (status={status:#x})"),
+            });
+        }
+        let all_y = self.read_y(m * hidden)?;
+        Ok(Some(
+            all_y.chunks_exact(hidden).map(|c| c.to_vec()).collect(),
+        ))
+    }
+
+    /// Runs one single-token decode step of resident Metal relative attention + chained `wo_ud`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn relative_attention_step(
+        &self,
+        metadata: &NemotronShardReader,
+        file_bytes: &[u8],
+        visit_slot: usize,
+        pos: usize,
+        table_name: &str,
+        table_f32: &[f32],
+        wo_name: &str,
+        hidden: usize,
+        row: RelativeAttnInput<'_>,
+    ) -> Result<Option<Vec<f32>>, EngError> {
+        let Some(mut out) = self.relative_attention_prefill_batch(
+            metadata,
+            file_bytes,
+            visit_slot,
+            pos,
+            table_name,
+            table_f32,
+            wo_name,
+            hidden,
+            &[row],
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(out.pop())
+    }
+
+    /// Runs one BF16 projection across `inputs.len()` rows using tiled `dense_gemm` in 1 frame.
+    pub(crate) fn project_bf16_multi(
+        &self,
+        metadata: &NemotronShardReader,
+        file_bytes: &[u8],
+        name: &str,
+        rows: usize,
+        inputs: &[&[f32]],
+    ) -> Result<Option<Vec<Vec<f32>>>, EngError> {
+        let m = inputs.len();
+        if m == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let cols = inputs[0].len();
+        let Some(abs_start) = self.cached_bf16_start(metadata, name, rows, cols)? else {
+            return Ok(None);
+        };
+        let w_bytes = rows * cols * 2;
+        self.ensure_bf16_copy(file_bytes, abs_start, w_bytes)?;
+        self.ensure_scratch(m * cols, m * rows)?;
+        {
+            let mut x_bytes = self.scratch_bytes.borrow_mut();
+            x_bytes.clear();
+            x_bytes.reserve(m * cols * 4);
+            for inp in inputs {
+                for &v in *inp {
+                    x_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            self.x_buf.borrow().write(0, &x_bytes)?;
+        }
+        let x_buf = self.x_buf.borrow();
+        let y_buf = self.y_buf.borrow();
+        let copies = self.copies.borrow();
+        let w_range = if abs_start.is_multiple_of(4) && abs_start + w_bytes <= self.pages.bytes() {
+            self.pages.range(abs_start, w_bytes)?
+        } else {
+            copies
+                .get(&(abs_start, w_bytes))
+                .expect("cached BF16 copy")
+                .range(0, w_bytes)?
+        };
+        let mut frame = self.ctx.frame();
+        encode_bf16_tiled(&mut frame, w_range, &x_buf, 0, &y_buf, 0, m, rows, cols)?;
+        frame.drain()?;
+        drop(copies);
+        drop(x_buf);
+        drop(y_buf);
+        let all_y = self.read_y(m * rows)?;
+        Ok(Some(all_y.chunks_exact(rows).map(|c| c.to_vec()).collect()))
+    }
+
+    /// Runs 3 cross-pass controllers (`Query`, `Key`, `Value`) across `m` tokens in 1 `MetalFrame`.
+    pub(crate) fn controllers_batch_multi(
+        &self,
+        metadata: &NemotronShardReader,
+        file_bytes: &[u8],
+        names: [[&str; 3]; 3],
+        inputs: &[[&[f32]; 3]],
+        [rank, hidden]: [usize; 2],
+    ) -> Result<Option<Vec<[[Vec<f32>; 2]; 3]>>, EngError> {
+        let m = inputs.len();
+        if m == 0 || !batch_enabled() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut abs = [[0usize; 3]; 3];
+        let mut in_offs = [0usize; 3];
+        let mut x_lens = [0usize; 3];
+        let mut x_floats = 0usize;
+        for c in 0..3 {
+            let x_len = inputs[0][c].len();
+            x_lens[c] = x_len;
+            in_offs[c] = x_floats;
+            x_floats += (m * x_len).next_multiple_of(4);
+            let (Some(d), Some(g), Some(f)) = (
+                self.cached_bf16_start(metadata, names[c][0], rank, x_len)?,
+                self.cached_bf16_start(metadata, names[c][1], hidden, rank)?,
+                self.cached_bf16_start(metadata, names[c][2], hidden, rank)?,
+            ) else {
+                return Ok(None);
+            };
+            self.ensure_bf16_copy(file_bytes, d, rank * x_len * 2)?;
+            self.ensure_bf16_copy(file_bytes, g, hidden * rank * 2)?;
+            self.ensure_bf16_copy(file_bytes, f, hidden * rank * 2)?;
+            abs[c] = [d, g, f];
+        }
+        let mid_stride = (m * rank).next_multiple_of(4);
+        let out_stride = m * hidden;
+        self.ensure_scratch(x_floats, 6 * out_stride)?;
+        self.ensure_aux(3 * mid_stride, 1)?;
+        {
+            let mut x_bytes = self.scratch_bytes.borrow_mut();
+            x_bytes.clear();
+            x_bytes.resize(x_floats * 4, 0);
+            for c in 0..3 {
+                let mut cursor = in_offs[c] * 4;
+                for row in inputs {
+                    for &v in row[c] {
+                        x_bytes[cursor..cursor + 4].copy_from_slice(&v.to_le_bytes());
+                        cursor += 4;
+                    }
+                }
+            }
+            self.x_buf.borrow().write(0, &x_bytes)?;
+        }
+
+        let x_buf = self.x_buf.borrow();
+        let y_buf = self.y_buf.borrow();
+        let mid_buf = self.mid_buf.borrow();
+        let copies = self.copies.borrow();
+        let mut frame = self.ctx.frame();
+        let range_of = |a: usize, bytes: usize| {
+            if a.is_multiple_of(4) && a + bytes <= self.pages.bytes() {
+                self.pages.range(a, bytes)
+            } else {
+                copies
+                    .get(&(a, bytes))
+                    .expect("cached BF16 copy")
+                    .range(0, bytes)
+            }
+        };
+        for c in 0..3 {
+            let x_len = x_lens[c];
+            let [d_abs, g_abs, f_abs] = abs[c];
+            encode_bf16_tiled(
+                &mut frame,
+                range_of(d_abs, rank * x_len * 2)?,
+                &x_buf,
+                in_offs[c],
+                &mid_buf,
+                c * mid_stride,
+                m,
+                rank,
+                x_len,
+            )?;
+            encode_bf16_tiled(
+                &mut frame,
+                range_of(g_abs, hidden * rank * 2)?,
+                &mid_buf,
+                c * mid_stride,
+                &y_buf,
+                (2 * c) * out_stride,
+                m,
+                hidden,
+                rank,
+            )?;
+            encode_bf16_tiled(
+                &mut frame,
+                range_of(f_abs, hidden * rank * 2)?,
+                &mid_buf,
+                c * mid_stride,
+                &y_buf,
+                (2 * c + 1) * out_stride,
+                m,
+                hidden,
+                rank,
+            )?;
+        }
+        frame.drain()?;
+        drop(copies);
+        drop(mid_buf);
+        drop(x_buf);
+        drop(y_buf);
+
+        let all_y = self.read_y(6 * out_stride)?;
+        let mut results = Vec::with_capacity(m);
+        for t in 0..m {
+            let row = std::array::from_fn(|c| {
+                let g0 = (2 * c) * out_stride + t * hidden;
+                let f0 = (2 * c + 1) * out_stride + t * hidden;
+                [all_y[g0..g0 + hidden].to_vec(), all_y[f0..f0 + hidden].to_vec()]
+            });
+            results.push(row);
+        }
+        Ok(Some(results))
+    }
+
+    /// Runs 1 cross-pass controller (`down` -> `gain`, `forget`) across `m` tokens in 1 frame.
+    pub(crate) fn controller_multi(
+        &self,
+        metadata: &NemotronShardReader,
+        file_bytes: &[u8],
+        [down, gain, forget]: [&str; 3],
+        inputs: &[&[f32]],
+        [rank, hidden]: [usize; 2],
+    ) -> Result<Option<Vec<[Vec<f32>; 2]>>, EngError> {
+        let m = inputs.len();
+        if m == 0 || !batch_enabled() {
+            return Ok(Some(Vec::new()));
+        }
+        let x_len = inputs[0].len();
+        let (Some(d_abs), Some(g_abs), Some(f_abs)) = (
+            self.cached_bf16_start(metadata, down, rank, x_len)?,
+            self.cached_bf16_start(metadata, gain, hidden, rank)?,
+            self.cached_bf16_start(metadata, forget, hidden, rank)?,
+        ) else {
+            return Ok(None);
+        };
+        self.ensure_bf16_copy(file_bytes, d_abs, rank * x_len * 2)?;
+        self.ensure_bf16_copy(file_bytes, g_abs, hidden * rank * 2)?;
+        self.ensure_bf16_copy(file_bytes, f_abs, hidden * rank * 2)?;
+        let out_stride = m * hidden;
+        self.ensure_scratch(m * x_len, 2 * out_stride)?;
+        self.ensure_aux(m * rank, 1)?;
+        {
+            let mut x_bytes = self.scratch_bytes.borrow_mut();
+            x_bytes.clear();
+            x_bytes.reserve(m * x_len * 4);
+            for inp in inputs {
+                for &v in *inp {
+                    x_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            self.x_buf.borrow().write(0, &x_bytes)?;
+        }
+
+        let x_buf = self.x_buf.borrow();
+        let y_buf = self.y_buf.borrow();
+        let mid_buf = self.mid_buf.borrow();
+        let copies = self.copies.borrow();
+        let mut frame = self.ctx.frame();
+        let range_of = |a: usize, bytes: usize| {
+            if a.is_multiple_of(4) && a + bytes <= self.pages.bytes() {
+                self.pages.range(a, bytes)
+            } else {
+                copies
+                    .get(&(a, bytes))
+                    .expect("cached BF16 copy")
+                    .range(0, bytes)
+            }
+        };
+        encode_bf16_tiled(
+            &mut frame,
+            range_of(d_abs, rank * x_len * 2)?,
+            &x_buf,
+            0,
+            &mid_buf,
+            0,
+            m,
+            rank,
+            x_len,
+        )?;
+        encode_bf16_tiled(
+            &mut frame,
+            range_of(g_abs, hidden * rank * 2)?,
+            &mid_buf,
+            0,
+            &y_buf,
+            0,
+            m,
+            hidden,
+            rank,
+        )?;
+        encode_bf16_tiled(
+            &mut frame,
+            range_of(f_abs, hidden * rank * 2)?,
+            &mid_buf,
+            0,
+            &y_buf,
+            out_stride,
+            m,
+            hidden,
+            rank,
+        )?;
+        frame.drain()?;
+        drop(copies);
+        drop(mid_buf);
+        drop(x_buf);
+        drop(y_buf);
+
+        let all_y = self.read_y(2 * out_stride)?;
+        let mut out = Vec::with_capacity(m);
+        for t in 0..m {
+            let g0 = t * hidden;
+            let f0 = out_stride + t * hidden;
+            out.push([all_y[g0..g0 + hidden].to_vec(), all_y[f0..f0 + hidden].to_vec()]);
+        }
+        Ok(Some(out))
+    }
+
+    /// Runs up to `N` BF16 attention projections across `m` tokens in 1 `MetalFrame`.
+    pub(crate) fn attention_projections_multi<const N: usize>(
+        &self,
+        metadata: &NemotronShardReader,
+        file_bytes: &[u8],
+        inputs: &[[&[f32]; 3]],
+        requests: [Option<(usize, &str, usize)>; N],
+    ) -> Result<Option<Vec<[Vec<f32>; N]>>, EngError> {
+        let m = inputs.len();
+        if m == 0 || !batch_enabled() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut in_offs = [0usize; 3];
+        let mut x_floats = 0usize;
+        for c in 0..3 {
+            in_offs[c] = x_floats;
+            x_floats += (m * inputs[0][c].len()).next_multiple_of(4);
+        }
+        let mut items: [Option<Bf16BatchItem>; N] = [None; N];
+        let mut out_offs = [0usize; N];
+        let mut y_floats = 0usize;
+        for (i, req) in requests.into_iter().enumerate() {
+            let Some((input_idx, name, rows)) = req else {
+                continue;
+            };
+            let cols = inputs[0][input_idx].len();
+            let Some(abs_start) = self.cached_bf16_start(metadata, name, rows, cols)? else {
+                return Ok(None);
+            };
+            self.ensure_bf16_copy(file_bytes, abs_start, rows * cols * 2)?;
+            items[i] = Some(Bf16BatchItem {
+                input_idx,
+                abs_start,
+                rows,
+                cols,
+            });
+            out_offs[i] = y_floats;
+            y_floats += m * rows;
+        }
+        if y_floats == 0 {
+            return Ok(Some(vec![std::array::from_fn(|_| Vec::new()); m]));
+        }
+        self.ensure_scratch(x_floats, y_floats)?;
+        {
+            let mut x_bytes = self.scratch_bytes.borrow_mut();
+            x_bytes.clear();
+            x_bytes.resize(x_floats * 4, 0);
+            for c in 0..3 {
+                let mut cursor = in_offs[c] * 4;
+                for row in inputs {
+                    for &v in row[c] {
+                        x_bytes[cursor..cursor + 4].copy_from_slice(&v.to_le_bytes());
+                        cursor += 4;
+                    }
+                }
+            }
+            self.x_buf.borrow().write(0, &x_bytes)?;
+        }
+
+        let x_buf = self.x_buf.borrow();
+        let y_buf = self.y_buf.borrow();
+        let copies = self.copies.borrow();
+        let mut frame = self.ctx.frame();
+        for (i, item) in items.iter().enumerate() {
+            let Some(it) = item else {
+                continue;
+            };
+            let w_bytes = it.rows * it.cols * 2;
+            let w_range = if it.abs_start.is_multiple_of(4) && it.abs_start + w_bytes <= self.pages.bytes() {
+                self.pages.range(it.abs_start, w_bytes)?
+            } else {
+                copies
+                    .get(&(it.abs_start, w_bytes))
+                    .expect("cached BF16 copy")
+                    .range(0, w_bytes)?
+            };
+            encode_bf16_tiled(
+                &mut frame,
+                w_range,
+                &x_buf,
+                in_offs[it.input_idx],
+                &y_buf,
+                out_offs[i],
+                m,
+                it.rows,
+                it.cols,
+            )?;
+        }
+        frame.drain()?;
+        drop(copies);
+        drop(x_buf);
+        drop(y_buf);
+
+        let all_y = self.read_y(y_floats)?;
+        let mut results = Vec::with_capacity(m);
+        for t in 0..m {
+            let row = std::array::from_fn(|i| match items[i] {
+                Some(it) => {
+                    let s = out_offs[i] + t * it.rows;
+                    all_y[s..s + it.rows].to_vec()
+                }
+                None => Vec::new(),
+            });
+            results.push(row);
+        }
+        Ok(Some(results))
+    }
+
+    /// Runs fused `fp_quant_moe` across `m` tokens in ONE `MetalFrame` (eliminating `m - 1` syncs).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn batched_experts_multi(
+        &self,
+        metadata: &NemotronShardReader,
+        file_bytes: &[u8],
+        [gate_up, down]: [&str; 2],
+        inputs: &[&[f32]],
+        routes: &[&[usize]],
+        hidden: usize,
+        caps: [f32; 2],
+        weight_of: impl Fn(usize, usize) -> f32,
+    ) -> Result<Option<Vec<Vec<f32>>>, EngError> {
+        let m = inputs.len();
+        if m == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if !batch_enabled() || !fused_moe_enabled() {
+            return Ok(None);
+        }
+        let max_used = routes.iter().map(|r| r.len()).max().unwrap_or(0);
+        if max_used == 0 {
+            return Ok(Some(vec![vec![0.0; hidden]; m]));
+        }
+        if max_used > FP_QUANT_MAX_MOE_EXPERTS {
+            return Ok(None);
+        }
+        let w13 = self.cached_moe_stack(metadata, file_bytes, gate_up)?;
+        let w2 = self.cached_moe_stack(metadata, file_bytes, down)?;
+        if inputs[0].len() != w13.cols
+            || w13.rows != 2 * w2.cols
+            || w2.rows != hidden
+            || w13.n_experts != w2.n_experts
+        {
+            return Err(EngError::BadRequest(format!(
+                "invalid Inkling expert shapes for {gate_up}/{down}"
+            )));
+        }
+        let c13_stride = w13.code_bytes_total / w13.n_experts;
+        let s13_stride = w13.scale_bytes_total / w13.n_experts;
+        let c2_stride = w2.code_bytes_total / w2.n_experts;
+        let s2_stride = w2.scale_bytes_total / w2.n_experts;
+        let c13_base = w13.codes_abs & !3usize;
+        let c13_off = w13.codes_abs & 3usize;
+        let s13_base = w13.scales_abs & !3usize;
+        let s13_off = w13.scales_abs & 3usize;
+        let c2_base = w2.codes_abs & !3usize;
+        let c2_off = w2.codes_abs & 3usize;
+        let s2_base = w2.scales_abs & !3usize;
+        let s2_off = w2.scales_abs & 3usize;
+        let pb = self.pages.bytes();
+        // Largest expert count whose 4 weight/scale stacks all sit within the zero-copy pages.
+        let fits_experts = |n_exp: usize| -> bool {
+            let c13_span = (c13_off + n_exp * c13_stride).next_multiple_of(4);
+            let s13_span = (s13_off + n_exp * s13_stride).next_multiple_of(4);
+            let c2_span = (c2_off + n_exp * c2_stride).next_multiple_of(4);
+            let s2_span = (s2_off + n_exp * s2_stride).next_multiple_of(4);
+            c13_base + c13_span <= pb
+                && s13_base + s13_span <= pb
+                && c2_base + c2_span <= pb
+                && s2_base + s2_span <= pb
+        };
+
+        let n_pairs = w2.cols;
+        let mut all_slots: Vec<Vec<FpQuantMoeSlot>> = Vec::with_capacity(m);
+        let mut fused_mask: Vec<bool> = Vec::with_capacity(m);
+        let mut max_fused_experts = 0usize;
+        for (t, sel) in routes.iter().enumerate() {
+            let mut slots = Vec::with_capacity(sel.len());
+            let mut row_max_id = 0usize;
+            for &id in *sel {
+                if id >= w13.n_experts {
+                    return Err(EngError::BadRequest(format!(
+                        "expert {id} escapes {gate_up}"
+                    )));
+                }
+                row_max_id = row_max_id.max(id);
+                slots.push(FpQuantMoeSlot {
+                    expert_id: id as u32,
+                    w13_outer: w13.outer_scales[id],
+                    w2_outer: w2.outer_scales[id],
+                    route_weight: weight_of(t, id),
+                });
+            }
+            let can_fuse = !slots.is_empty() && fits_experts(row_max_id + 1);
+            if can_fuse {
+                max_fused_experts = max_fused_experts.max(row_max_id + 1);
+            }
+            fused_mask.push(can_fuse);
+            all_slots.push(slots);
+        }
+
+        let mut results: Vec<Vec<f32>> = vec![vec![0.0; hidden]; m];
+        if max_fused_experts > 0 {
+            let c13_span = (c13_off + max_fused_experts * c13_stride).next_multiple_of(4);
+            let s13_span = (s13_off + max_fused_experts * s13_stride).next_multiple_of(4);
+            let c2_span = (c2_off + max_fused_experts * c2_stride).next_multiple_of(4);
+            let s2_span = (s2_off + max_fused_experts * s2_stride).next_multiple_of(4);
+
+            self.ensure_scratch(m * hidden, max_used * hidden)?;
+            self.ensure_aux(max_used * n_pairs, m * hidden)?;
+            {
+                let mut x_bytes = self.scratch_bytes.borrow_mut();
+                x_bytes.clear();
+                x_bytes.reserve(m * hidden * 4);
+                for inp in inputs {
+                    for &v in *inp {
+                        x_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                self.x_buf.borrow().write(0, &x_bytes)?;
+            }
+
+            let x_buf = self.x_buf.borrow();
+            let y_buf = self.y_buf.borrow();
+            let mid_buf = self.mid_buf.borrow();
+            let acc_buf = self.acc_buf.borrow();
+            let mut frame = self.ctx.frame();
+            for (t, slots) in all_slots.iter().enumerate() {
+                if !fused_mask[t] {
+                    continue;
+                }
+                let n_used = slots.len();
+                frame.fp_quant_moe(FpQuantMoeCall {
+                    w13_mode: w13.mode,
+                    w13_codes: self.pages.range(c13_base, c13_span)?,
+                    w13_codes_off: c13_off,
+                    w13_scales: self.pages.range(s13_base, s13_span)?,
+                    w13_scales_off: s13_off,
+                    w2_mode: w2.mode,
+                    w2_codes: self.pages.range(c2_base, c2_span)?,
+                    w2_codes_off: c2_off,
+                    w2_scales: self.pages.range(s2_base, s2_span)?,
+                    w2_scales_off: s2_off,
+                    n_experts: max_fused_experts,
+                    n_pairs,
+                    hidden,
+                    caps,
+                    slots,
+                    x: x_buf.range(t * hidden * 4, hidden * 4)?,
+                    mid: mid_buf.range(0, n_used * n_pairs * 4)?,
+                    y_slots: y_buf.range(0, n_used * hidden * 4)?,
+                    out: acc_buf.range(t * hidden * 4, hidden * 4)?,
+                })?;
+            }
+            frame.drain()?;
+            let raw = acc_buf.read(0, m * hidden * 4)?;
+            drop(acc_buf);
+            drop(mid_buf);
+            drop(x_buf);
+            drop(y_buf);
+
+            let all_out: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            for t in 0..m {
+                if fused_mask[t] {
+                    results[t] = all_out[t * hidden..(t + 1) * hidden].to_vec();
+                }
+            }
+        }
+        // Any token that routed to an expert cut by the final partial page (e.g. expert 127 on
+        // the last safetensors tensor) runs on Metal via the cached-copy per-expert fallback.
+        for t in 0..m {
+            if !all_slots[t].is_empty() && !fused_mask[t] {
+                let Some(out) = self.batched_experts(
+                    metadata,
+                    file_bytes,
+                    [gate_up, down],
+                    routes[t],
+                    inputs[t],
+                    hidden,
+                    caps,
+                    |id| weight_of(t, id),
+                )?
+                else {
+                    return Ok(None);
+                };
+                results[t] = out;
+            }
+        }
+        Ok(Some(results))
+    }
+}
+
+/// Encodes a multi-row BF16 projection using tiled `frame.dense_gemm` (`2..=16` rows per tile)
+/// and `frame.dense_gemv` for single-row tails.
+#[allow(clippy::too_many_arguments)]
+fn encode_bf16_tiled<'a>(
+    frame: &mut crate::kernels::metal::Frame,
+    w: crate::kernels::metal::DeviceRange<'a>,
+    x_buf: &'a DeviceBuffer,
+    x_base_floats: usize,
+    y_buf: &'a DeviceBuffer,
+    y_base_floats: usize,
+    m: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<(), EngError> {
+    let mut done = 0usize;
+    while done < m {
+        let take = (m - done).min(GEMM_MAX_M);
+        let call = DenseGemvCall {
+            shape: DenseGemvShape::packed(take, rows, cols),
+            dtype: DenseDtype::Bf16,
+            w,
+            x: x_buf.range((x_base_floats + done * cols) * 4, take * cols * 4)?,
+            y: y_buf.range((y_base_floats + done * rows) * 4, take * rows * 4)?,
+        };
+        if take >= 2 {
+            frame.dense_gemm(call)?;
+        } else {
+            frame.dense_gemv(call)?;
+        }
+        done += take;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

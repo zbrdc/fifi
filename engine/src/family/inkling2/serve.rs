@@ -384,7 +384,16 @@ impl TokenStepper for CpuForward {
             } else {
                 tokens.iter().try_for_each(|&t| self.feed(t))
             }
-            #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            if tokens.len() > 1 && self.has_metal() {
+                self.prefill_metal_grouped(tokens)
+            } else {
+                tokens.iter().try_for_each(|&t| self.feed(t))
+            }
+            #[cfg(not(any(
+                all(feature = "native-cuda", target_os = "linux"),
+                all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+            )))]
             tokens.iter().try_for_each(|&t| self.feed(t))
         };
         if let Some(step) = step {
