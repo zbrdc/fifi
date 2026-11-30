@@ -17,10 +17,18 @@ pub(crate) const METAL_Q36_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 /// Maximum context limit admitted by the Qwen3.6 native Metal serving launcher.
 pub(crate) const METAL_Q36_MAX_CONTEXT_LIMIT: u32 = 262_144;
 
-/// Default prefill chunk size (amortizes Qwen3.6's 256-expert logical weight reuse for +12.2%
-/// 4K prefill throughput and -9.8% GPU / -10.9% total mJ/tok vs 256 at +64 MiB scratch while
-/// keeping mid-prefill cancellation recovery at ~0.69s).
-pub(crate) const METAL_Q36_DEFAULT_PREFILL_CHUNK: usize = 512;
+/// Preferred automatic prefill chunk size for qualified contexts (`<= 262_144`).
+/// Qualified on M4 Max Qwen3.6 live HTTP serving (192/192 greedy parity, 1,146–1,218 tok/s 4K
+/// prefill, -2.4% prefill energy, -218 ms queued short-request TTFT, 0.436s mid-prefill abort
+/// recovery, 12.92/12.99/13.00 ms decode ITL p50/p95/p99).
+pub(crate) const METAL_Q36_AUTO_CHUNK_PREFERRED: usize = 1024;
+
+/// Compact automatic prefill chunk size selected above [`METAL_Q36_COMPACT_CHUNK_CONTEXT_THRESHOLD`]
+/// to conserve ~151 MiB of Metal scratch when long-context KV caches tighten wired headroom.
+pub(crate) const METAL_Q36_AUTO_CHUNK_COMPACT: usize = 512;
+
+/// Context-limit threshold above which automatic chunk selection steps down from 1024 to 512.
+pub(crate) const METAL_Q36_COMPACT_CHUNK_CONTEXT_THRESHOLD: u32 = 262_144;
 
 /// Maximum prefill chunk size admitted by the native Metal serving launcher.
 pub(crate) const METAL_MAX_PREFILL_CHUNK: usize = 1024;
@@ -40,27 +48,45 @@ pub(crate) fn parse_opt_in_flag(name: &str, raw: Option<&str>) -> Result<bool, E
     }
 }
 
-/// Parses an optional `FIFI_METAL_PREFILL_CHUNK` override (`1..=METAL_MAX_PREFILL_CHUNK`).
+/// Selects the automatic Metal prefill chunk size from `context_limit`: prefers `1024` for
+/// qualified contexts up to `262_144`, steps down to `512` above `262_144` to preserve wired
+/// memory headroom, and clamps to `context_limit` for tiny contexts.
+pub(crate) fn auto_metal_prefill_chunk(context_limit: u32) -> usize {
+    let preferred = if context_limit > METAL_Q36_COMPACT_CHUNK_CONTEXT_THRESHOLD {
+        METAL_Q36_AUTO_CHUNK_COMPACT
+    } else {
+        METAL_Q36_AUTO_CHUNK_PREFERRED
+    };
+    preferred.min((context_limit as usize).max(1))
+}
+
+/// Resolves the Metal prefill chunk size from an explicit `FIFI_METAL_PREFILL_CHUNK` env override,
+/// an explicit config value, or [`auto_metal_prefill_chunk`] when neither is set.
 pub(crate) fn resolve_metal_prefill_chunk(
     env_override: Option<&str>,
     config_chunk: Option<u32>,
-) -> Result<usize, EngError> {
-    let chunk = match env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => raw.parse::<usize>().map_err(|_| {
-            EngError::BadRequest(format!(
-                "engine config: FIFI_METAL_PREFILL_CHUNK must be an integer between 1 and {METAL_MAX_PREFILL_CHUNK}, got {raw:?}"
-            ))
-        })?,
-        None => config_chunk
-            .map(|v| (v as usize).min(METAL_MAX_PREFILL_CHUNK))
-            .unwrap_or(METAL_Q36_DEFAULT_PREFILL_CHUNK),
+    context_limit: u32,
+) -> Result<(usize, &'static str), EngError> {
+    let (chunk, source) = match env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let parsed = raw.parse::<usize>().map_err(|_| {
+                EngError::BadRequest(format!(
+                    "engine config: FIFI_METAL_PREFILL_CHUNK must be an integer between 1 and {METAL_MAX_PREFILL_CHUNK}, got {raw:?}"
+                ))
+            })?;
+            (parsed, "env")
+        }
+        None => match config_chunk {
+            Some(v) => ((v as usize).min(METAL_MAX_PREFILL_CHUNK), "config"),
+            None => (auto_metal_prefill_chunk(context_limit), "auto"),
+        },
     };
     if chunk == 0 || chunk > METAL_MAX_PREFILL_CHUNK {
         return Err(EngError::BadRequest(format!(
             "engine config: Metal prefill chunk must be between 1 and {METAL_MAX_PREFILL_CHUNK}, got {chunk}"
         )));
     }
-    Ok(chunk)
+    Ok((chunk, source))
 }
 
 /// Returns `true` when `FIFI_Q36_METAL=1` opts into native Metal serving for `spec`.
@@ -147,8 +173,11 @@ pub(crate) fn start_qwen36_entry(
         )));
     }
     let env_chunk = std::env::var("FIFI_METAL_PREFILL_CHUNK").ok();
-    let max_chunk =
-        resolve_metal_prefill_chunk(env_chunk.as_deref(), options.and_then(|o| o.prefill_chunk))?;
+    let (max_chunk, chunk_source) = resolve_metal_prefill_chunk(
+        env_chunk.as_deref(),
+        options.and_then(|o| o.prefill_chunk),
+        context_limit,
+    )?;
 
     let bundle = if tokenizer_dir.as_os_str().is_empty() {
         crate::tokenizer::gguf::bundle_from_lone_gguf_for(&gguf_path, crate::family::QWEN_PROTOCOL)?
@@ -194,7 +223,7 @@ pub(crate) fn start_qwen36_entry(
         runner.reset()?;
         let load_s = t0.elapsed().as_secs_f64();
         eprintln!(
-            "q36 metal: loaded {} in {load_s:.2}s (context_limit={context_limit}, prefill_chunk={max_chunk}, metal_live_mib={:.1}, buffers={})",
+            "q36 metal: loaded {} in {load_s:.2}s (context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}, buffers={})",
             gguf_for_worker.display(),
             runner.live_bytes() as f64 / (1024.0 * 1024.0),
             runner.live_buffers(),
@@ -235,27 +264,41 @@ mod tests {
     #[test]
     fn metal_prefill_chunk_resolution_defaults_and_bounds() {
         assert_eq!(
-            resolve_metal_prefill_chunk(None, None).expect("default"),
-            METAL_Q36_DEFAULT_PREFILL_CHUNK
+            resolve_metal_prefill_chunk(None, None, METAL_Q36_DEFAULT_CONTEXT_LIMIT)
+                .expect("auto 32k"),
+            (METAL_Q36_AUTO_CHUNK_PREFERRED, "auto")
         );
         assert_eq!(
-            resolve_metal_prefill_chunk(None, Some(128)).expect("config"),
-            128
+            resolve_metal_prefill_chunk(None, None, 262_144).expect("auto 256k"),
+            (METAL_Q36_AUTO_CHUNK_PREFERRED, "auto")
         );
         assert_eq!(
-            resolve_metal_prefill_chunk(None, Some(2048)).expect("clamped config"),
-            METAL_MAX_PREFILL_CHUNK
+            resolve_metal_prefill_chunk(None, None, 524_288).expect("auto 512k"),
+            (METAL_Q36_AUTO_CHUNK_COMPACT, "auto")
         );
         assert_eq!(
-            resolve_metal_prefill_chunk(Some("32"), Some(128)).expect("env override"),
-            32
+            resolve_metal_prefill_chunk(None, None, 256).expect("auto tiny context"),
+            (256, "auto")
         );
         assert_eq!(
-            resolve_metal_prefill_chunk(Some("512"), None).expect("env 512"),
-            512
+            resolve_metal_prefill_chunk(None, Some(128), 32_768).expect("config"),
+            (128, "config")
         );
-        assert!(resolve_metal_prefill_chunk(Some("0"), None).is_err());
-        assert!(resolve_metal_prefill_chunk(Some("1025"), None).is_err());
-        assert!(resolve_metal_prefill_chunk(Some("abc"), None).is_err());
+        assert_eq!(
+            resolve_metal_prefill_chunk(None, Some(2048), 32_768).expect("clamped config"),
+            (METAL_MAX_PREFILL_CHUNK, "config")
+        );
+        assert_eq!(
+            resolve_metal_prefill_chunk(Some("32"), Some(128), 32_768).expect("env override"),
+            (32, "env")
+        );
+        assert_eq!(
+            resolve_metal_prefill_chunk(Some("512"), None, 32_768).expect("env 512"),
+            (512, "env")
+        );
+        assert!(resolve_metal_prefill_chunk(None, Some(0), 32_768).is_err());
+        assert!(resolve_metal_prefill_chunk(Some("0"), None, 32_768).is_err());
+        assert!(resolve_metal_prefill_chunk(Some("1025"), None, 32_768).is_err());
+        assert!(resolve_metal_prefill_chunk(Some("abc"), None, 32_768).is_err());
     }
 }
