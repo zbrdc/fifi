@@ -59,6 +59,39 @@ pub(crate) fn check_metal_working_set_admission(
     Ok(())
 }
 
+/// Computes the host byte budget available for kept prefix running states on Metal, bounded by the
+/// device's `recommendedMaxWorkingSetSize` headroom beyond already-resident weights, KV caches,
+/// and [`crate::family::mem::DEVICE`]'s `admission_margin`.
+pub(crate) fn metal_prefix_reuse_budget(
+    working_set_bytes: usize,
+    live_bytes: usize,
+) -> Option<u64> {
+    if working_set_bytes == 0 {
+        return crate::family::mem::host_store_budget(live_bytes as u64);
+    }
+    let margin = crate::family::mem::DEVICE.admission_margin as usize;
+    let headroom = working_set_bytes
+        .saturating_sub(live_bytes)
+        .saturating_sub(margin);
+    Some(headroom as u64)
+}
+
+/// Host admission check for one kept Metal running-state snapshot.
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+fn admit_metal_kept(bytes: usize) -> Result<(), EngError> {
+    const WHAT: &str = "a kept step state";
+    match crate::family::mem::HostFacts::read(WHAT, WHAT) {
+        Ok(facts) => facts.admit_payload(bytes as u64, WHAT),
+        Err(error) => {
+            eprintln!(
+                "{WHAT}: host facts unavailable ({}); proceeding without the check",
+                error.describe()
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Preferred automatic prefill chunk size for qualified contexts (`<= 262_144`).
 /// Qualified on M4 Max Qwen3.6 live HTTP serving (192/192 greedy parity, 1,146–1,218 tok/s 4K
 /// prefill, -2.4% prefill energy, -218 ms queued short-request TTFT, 0.436s mid-prefill abort
@@ -186,6 +219,7 @@ pub(crate) fn start_qwen36_entry(
     model_dir: &Path,
     tokenizer_dir: &Path,
     options: Option<&crate::family::qwen::qwen36::settings::Q36Options>,
+    prefix_reuse: bool,
     spec: crate::family::FamilySpec,
     ready_note: crate::sched::worker::ReadyNote,
 ) -> Result<
@@ -199,7 +233,7 @@ pub(crate) fn start_qwen36_entry(
     use crate::family::executor::SerialDecode;
     use crate::family::qwen::flash_next::factory::StartedEngine;
     use crate::family::qwen::qwen36::settings::{
-        Backend, Q36Env, Q36Options, Q36Settings, tokenizer_pin,
+        Backend, Q36Env, Q36Options, Q36Settings, plain_prefix_limits_of, tokenizer_pin,
     };
     use crate::family::session::DecodeSession;
     use crate::sched::worker::spawn_engine_noted;
@@ -247,7 +281,7 @@ pub(crate) fn start_qwen36_entry(
     if effective_opts.cache_limit_bytes.is_none() {
         effective_opts.cache_limit_bytes = Some(1);
     }
-    let settings = Q36Settings::new_for_family(
+    let mut settings = Q36Settings::new_for_family(
         &gguf_path,
         tokenizer_dir,
         Some(&effective_opts),
@@ -255,6 +289,11 @@ pub(crate) fn start_qwen36_entry(
         Backend::Mlx,
         spec,
     )?;
+    settings.prefix_reuse = prefix_reuse;
+    let reuse_limits = plain_prefix_limits_of(
+        prefix_reuse,
+        options.and_then(|o| o.prefix_store_entries),
+    );
 
     let cache_rows = (context_limit as usize).saturating_add(1);
     let gguf_for_worker = gguf_path.clone();
@@ -272,17 +311,31 @@ pub(crate) fn start_qwen36_entry(
         runner.reset()?;
         let load_s = t0.elapsed().as_secs_f64();
         let yarn_factor = yarn_override.map_or(1.0, |ov| ov.factor);
-        eprintln!(
-            "q36 metal: loaded {} in {load_s:.2}s (context_limit={context_limit}, yarn_factor={yarn_factor:.2}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}, buffers={})",
-            gguf_for_worker.display(),
-            runner.live_bytes() as f64 / (1024.0 * 1024.0),
-            runner.live_buffers(),
-        );
-        let exec = SerialDecode::new(
+        let live_bytes = runner.live_bytes();
+        let working_set = runner.recommended_max_working_set_size().unwrap_or(0);
+        let kept_mib = runner.kept_bytes() as f64 / (1024.0 * 1024.0);
+        let mut exec = SerialDecode::new(
             MetalTokenStepper::new(runner),
             eos,
             sampler_vocab,
             context_limit as usize,
+        );
+        let prefix_note = match reuse_limits {
+            Some(limits) => {
+                let budget = metal_prefix_reuse_budget(working_set, live_bytes);
+                let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
+                exec = exec.with_reuse_limits(max_chunk, budget, admit_metal_kept, limits);
+                format!(
+                    ", prefix_reuse=true (entries={}, kept_mib={kept_mib:.1}, budget_mib={budget_mib:.1})",
+                    limits.entries
+                )
+            }
+            None => ", prefix_reuse=false".to_owned(),
+        };
+        eprintln!(
+            "q36 metal: loaded {} in {load_s:.2}s (context_limit={context_limit}, yarn_factor={yarn_factor:.2}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+            gguf_for_worker.display(),
+            live_bytes as f64 / (1024.0 * 1024.0),
         );
         Ok((exec, DecodeSession::default()))
     })?;
@@ -404,6 +457,29 @@ mod tests {
         assert!(
             matches!(err, EngError::MemoryPlan(ref msg) if msg.contains("recommendedMaxWorkingSetSize")),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn metal_prefix_reuse_budget_reflects_remaining_working_set_headroom() {
+        let m4_max_31gib = 31usize << 30;
+        let margin = crate::family::mem::DEVICE.admission_margin as usize;
+        // 32K live (~20.8 GiB) leaves ~9.95 GiB for kept DeltaNet states.
+        let live_32k = 21_300usize << 20;
+        let b_32k = metal_prefix_reuse_budget(m4_max_31gib, live_32k).expect("32k budget");
+        assert_eq!(b_32k as usize, m4_max_31gib - live_32k - margin);
+        assert!(b_32k > 8u64 << 30);
+
+        // 512K live (~29.93 GiB) still leaves ~836 MiB (> 126 MiB for 2 kept Qwen3.6 states).
+        let live_512k = 30_650usize << 20;
+        let b_512k = metal_prefix_reuse_budget(m4_max_31gib, live_512k).expect("512k budget");
+        assert_eq!(b_512k as usize, m4_max_31gib - live_512k - margin);
+        assert!(b_512k > 500u64 << 20);
+
+        // Saturated working set clamps cleanly to 0 without underflow.
+        assert_eq!(
+            metal_prefix_reuse_budget(m4_max_31gib, m4_max_31gib),
+            Some(0)
         );
     }
 }

@@ -220,6 +220,7 @@ fn start_engine_with(
             model_dir,
             tokenizer_dir,
             options,
+            prefix_reuse,
             spec,
             ready_note,
         );

@@ -179,6 +179,24 @@ impl<B> State<B> {
             .try_for_each(|buffer| D::zero_buffer(buffer, stream))
     }
 
+    /// Queues zeros for the carried running state alone, leaving position-addressed KV cache
+    /// planes intact so a later request can restore a kept prefix.
+    #[cfg_attr(
+        not(all(
+            feature = "native-metal",
+            target_os = "macos",
+            target_arch = "aarch64"
+        )),
+        allow(dead_code, reason = "called by native Metal warm prefix restoration")
+    )]
+    pub(crate) fn reset_running_on<D: Device<Buffer = B>>(
+        &self,
+        stream: &D::Stream,
+    ) -> Result<(), EngError> {
+        self.running()
+            .try_for_each(|buffer| D::zero_buffer(buffer, stream))
+    }
+
     /// The ring and the record of delta-rule slot `slot`, sized by `layer`, on device `D`.
     pub(crate) fn delta_for<D: Device<Buffer = B>>(
         &self,

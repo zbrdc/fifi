@@ -22,7 +22,7 @@ use super::walk;
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::qwen::recipe as qwen_recipe;
-use crate::family::session::TokenStepper;
+use crate::family::session::{Kept, TokenStepper};
 use crate::family::yarn_policy::{self, YarnPolicy};
 use crate::kernels::metal::{
     DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalWeights, WeightMap,
@@ -602,10 +602,82 @@ impl MetalStepRunner {
         self.ctx.live_buffers()
     }
 
+    pub(crate) fn recommended_max_working_set_size(&self) -> Result<usize, EngError> {
+        self.ctx.recommended_max_working_set_size()
+    }
+
     /// Resets every carried DeltaNet ring/record and KV cache plane on the GPU.
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
         self.state.reset(&self.frame)?;
         self.frame.drain()?;
+        self.attn_status.write(0, &0u32.to_le_bytes())?;
+        if let Some((_, scratch)) = &self.moe {
+            scratch.status.write(0, &0u32.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Resets only the carried recurrent running state (DeltaNet rings and records) and status
+    /// words, leaving position-addressed KV cache planes intact for prompt prefix reuse.
+    pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
+        self.state.reset_running_on::<Metal>(&self.frame)?;
+        self.frame.drain()?;
+        self.attn_status.write(0, &0u32.to_le_bytes())?;
+        if let Some((_, scratch)) = &self.moe {
+            scratch.status.write(0, &0u32.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Byte size of one kept recurrent running-state snapshot (`0` for pure-attention models).
+    pub(crate) fn kept_bytes(&self) -> u64 {
+        self.state
+            .running()
+            .map(|buffer| buffer.bytes() as u64)
+            .sum()
+    }
+
+    /// Captures the carried recurrent running state after `rows` committed positions while leaving
+    /// position-addressed KV cache planes resident on Metal.
+    pub(crate) fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+        if rows > self.cache_rows {
+            return Err(EngError::BadRequest(format!(
+                "{}: kept row count {rows} exceeds cache capacity {}",
+                self.family, self.cache_rows
+            )));
+        }
+        let mut parts = Vec::new();
+        for buffer in self.state.running() {
+            parts.push(buffer.read(0, buffer.bytes())?);
+        }
+        Ok(Kept { rows, parts })
+    }
+
+    /// Restores a kept recurrent running state onto Metal. Rejects mismatched depth or shape
+    /// before mutating any buffer; zeroes running state if a write fails mid-way.
+    pub(crate) fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        if kept.rows > self.cache_rows {
+            return Err(EngError::BadRequest(format!(
+                "{}: kept step state at {} rows exceeds cache capacity {}",
+                self.family, kept.rows, self.cache_rows
+            )));
+        }
+        let sizes = self.state.running().map(MetalBuffer::bytes);
+        if !sizes.eq(kept.parts.iter().map(Vec::len)) {
+            return Err(EngError::BadRequest(format!(
+                "{}: kept step state has another shape than the runner",
+                self.family
+            )));
+        }
+        let write_res = self
+            .state
+            .running()
+            .zip(&kept.parts)
+            .try_for_each(|(buffer, part)| buffer.write(0, part));
+        if write_res.is_err() {
+            let _ = self.reset_running();
+            return write_res;
+        }
         self.attn_status.write(0, &0u32.to_le_bytes())?;
         if let Some((_, scratch)) = &self.moe {
             scratch.status.write(0, &0u32.to_le_bytes())?;
@@ -879,11 +951,31 @@ impl Model<Metal> for MetalStepRunner {
 pub(crate) struct MetalTokenStepper {
     runner: MetalStepRunner,
     fed: usize,
+    /// Counts sequences that started at position 0 and full clears after a failure.
+    generation: u64,
+    /// A step failed since the last full clear: what the KV planes hold is unknown.
+    failed: bool,
 }
 
 impl MetalTokenStepper {
     pub(crate) fn new(runner: MetalStepRunner) -> Self {
-        Self { runner, fed: 0 }
+        Self {
+            runner,
+            fed: 0,
+            generation: 0,
+            failed: false,
+        }
+    }
+
+    fn begin(&mut self) {
+        if self.fed == 0 {
+            self.generation += 1;
+        }
+    }
+
+    fn checked<T>(&mut self, result: Result<T, EngError>) -> Result<T, EngError> {
+        self.failed |= result.is_err();
+        result
     }
 }
 
@@ -891,19 +983,21 @@ impl TokenStepper for MetalTokenStepper {
     const OPERATION: &'static str = "metal step";
 
     fn feed(&mut self, token: u32) -> Result<(), EngError> {
-        self.runner.feed_tokens(&[token], self.fed)?;
-        self.fed += 1;
-        Ok(())
+        self.feed_rows(&[token])
     }
 
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
-        self.runner.feed_tokens(tokens, self.fed)?;
+        self.begin();
+        let res = self.runner.feed_tokens(tokens, self.fed);
+        self.checked(res)?;
         self.fed += tokens.len();
         Ok(())
     }
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
-        let out = self.runner.decode_logits(token, self.fed)?;
+        self.begin();
+        let res = self.runner.decode_logits(token, self.fed);
+        let out = self.checked(res)?;
         self.fed += 1;
         Ok(out)
     }
@@ -913,9 +1007,43 @@ impl TokenStepper for MetalTokenStepper {
     }
 
     fn reset(&mut self) -> Result<(), EngError> {
-        self.runner.reset()?;
+        if self.failed {
+            self.runner.reset()?;
+            self.generation += 1;
+            self.failed = false;
+        } else {
+            let cleared = self.runner.reset_running();
+            self.checked(cleared)?;
+        }
         self.fed = 0;
         Ok(())
+    }
+
+    fn kept_bytes(&self) -> Option<u64> {
+        Some(self.runner.kept_bytes())
+    }
+
+    fn keep(&mut self) -> Result<Kept, EngError> {
+        let kept = self.runner.keep(self.fed);
+        if !matches!(kept, Err(EngError::MemoryPlan(_))) {
+            return self.checked(kept);
+        }
+        kept
+    }
+
+    fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        let put = self.runner.put_back(kept);
+        if !matches!(put, Err(EngError::MemoryPlan(_))) {
+            self.checked(put)?;
+        } else {
+            put?;
+        }
+        self.fed = kept.rows;
+        Ok(())
+    }
+
+    fn kept_generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -1623,6 +1751,100 @@ mod tests {
         assert!(
             max_diff <= 5e-4,
             "mellum prefill+decode vs sequential decode max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn metal_token_stepper_warm_restore_matches_cold_and_enforces_generation() {
+        use crate::family::executor::{ExecutorOps, SerialDecode};
+        use crate::family::session::{DecodeSession, SaveKind};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-qwen-reuse.gguf");
+        write_synthetic_qwen35moe_gguf(&path);
+
+        let runner = MetalStepRunner::open_gguf_qwen(&path, 16, 4).expect("open_gguf_qwen");
+        let vocab = runner.vocab();
+        let mut stepper = MetalTokenStepper::new(runner);
+        assert!(stepper.kept_bytes().expect("kept_bytes") > 0);
+        assert_eq!(stepper.kept_generation(), 0);
+
+        // Cold reference: feed [1, 2, 3, 4], then [5, 6], then decode logits at token 7.
+        let prefix = [1u32, 2, 3, 4];
+        let suffix = [5u32, 6];
+        let query = 7u32;
+        stepper.feed_rows(&prefix).expect("cold prefix");
+        assert_eq!(stepper.kept_generation(), 1);
+        let kept = stepper.keep().expect("keep at pos 4");
+        assert_eq!(kept.rows, 4);
+        assert_eq!(kept.bytes(), stepper.kept_bytes().unwrap());
+
+        stepper.feed_rows(&suffix).expect("cold suffix");
+        let cold_logits = stepper.logits(query).expect("cold logits");
+        assert_eq!(stepper.fed(), 7);
+        assert_eq!(stepper.kept_generation(), 1);
+
+        // Soft reset preserves KV cache and generation; put_back restores DeltaNet at pos 4.
+        stepper.reset().expect("soft reset");
+        assert_eq!(stepper.fed(), 0);
+        assert_eq!(stepper.kept_generation(), 1, "soft reset keeps generation");
+
+        stepper.put_back(&kept).expect("put_back at pos 4");
+        assert_eq!(stepper.fed(), 4);
+        // Diverge after pos 4 first to prove suffix rows are cleanly overwritten on restore.
+        stepper.feed_rows(&[31, 32, 33]).expect("divergent tail");
+        stepper.reset().expect("reset after divergent tail");
+        assert_eq!(stepper.kept_generation(), 1);
+        stepper.put_back(&kept).expect("second put_back");
+        assert_eq!(stepper.fed(), 4);
+        stepper.feed_rows(&suffix).expect("warm suffix");
+        let warm_logits = stepper.logits(query).expect("warm logits");
+        assert_eq!(
+            warm_logits, cold_logits,
+            "warm restore + suffix must match uninterrupted cold logits bit-for-bit"
+        );
+
+        // Shape and depth refusals fail before mutating stepper state.
+        let mut bad_depth = Kept {
+            rows: 99,
+            parts: kept.parts.clone(),
+        };
+        assert!(stepper.put_back(&bad_depth).is_err());
+        bad_depth.rows = 4;
+        bad_depth.parts[0].pop();
+        assert!(stepper.put_back(&bad_depth).is_err());
+        // Failure latches a full reset + generation bump on next reset.
+        stepper.reset().expect("full reset after error");
+        assert_eq!(stepper.kept_generation(), 2);
+
+        // End-to-end SerialDecode::with_reuse save + restore round-trip on Metal.
+        let mut exec = SerialDecode::new(stepper, vec![], vocab, 15).with_reuse(
+            4,
+            Some(64 << 20),
+            |_| Ok(()),
+        );
+        let mut session = DecodeSession::default();
+        exec.prefill(&mut session, &prefix).expect("prefill prefix");
+        assert!(
+            exec.save_prefix(&session, &prefix, SaveKind::Tip)
+                .expect("save prefix"),
+            "lattice-aligned prefix saves on Metal"
+        );
+        exec.reset(&mut session).expect("session reset");
+        let restored = exec
+            .restore_prefix_under(&mut session, &[1, 2, 3, 4, 5, 6, 7], 7)
+            .expect("restore prefix");
+        assert_eq!(restored, 4, "restores 4-token prefix from Metal state");
+        // Overwriting pos 0 with a different prompt bumps generation and invalidates old prefix.
+        exec.reset(&mut session).expect("reset before unrelated");
+        exec.prefill(&mut session, &[9, 10, 11, 12])
+            .expect("unrelated prompt");
+        exec.reset(&mut session).expect("reset after unrelated");
+        assert_eq!(
+            exec.restore_prefix_under(&mut session, &[1, 2, 3, 4, 5, 6, 7], 7)
+                .expect("restore after overwrite"),
+            0,
+            "overwriting pos 0 invalidates prior kept generation"
         );
     }
 
