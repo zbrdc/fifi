@@ -37,7 +37,8 @@ fn paged_resource_admission_charges_state_arena_and_one_partial_owner() {
     let state = PagedStatePlan::new(&d, &o, usize::MAX).unwrap();
     let scratch = KernelScratch::for_dims(&d, 1, o.kv_mode).unwrap();
     let arena = StepPlan::new_paged(&d, &o, &scratch).unwrap();
-    let partial = attn_q8_part_bytes(1, d.shape.attn.heads_kv, d.shape.attn.head_dim, 64).unwrap();
+    // The paged partial owner is charged at the stride-128 size, as the planner charges it.
+    let partial = attn_q8_part_bytes(1, d.shape.attn.heads_kv, d.shape.attn.head_dim, 128).unwrap();
     let expected = state.device_bytes().unwrap() + arena.arena_bytes() + partial;
     let planned = PagedResourcesPlan::new(d, &inventory(), &o, usize::MAX).unwrap();
     assert_eq!(planned.device_bytes().unwrap(), expected);
@@ -57,7 +58,7 @@ fn paged_partial_allocation_size_is_checked_without_a_context() {
     };
     assert_eq!(
         PagedQ8Scratch::allocation_bytes(&shape, 256).unwrap(),
-        attn_q8_part_bytes(1, shape.n_kv_head, shape.head_dim, 64).unwrap(),
+        attn_q8_part_bytes(1, shape.n_kv_head, shape.head_dim, 128).unwrap(),
     );
     assert!(PagedQ8Scratch::allocation_bytes(&AttnQ8Shape { m: 2, ..shape }, 256).is_err());
     assert!(PagedQ8Scratch::allocation_bytes(&shape, 1).is_err());

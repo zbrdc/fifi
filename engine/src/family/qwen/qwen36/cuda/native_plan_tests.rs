@@ -38,9 +38,10 @@ fn options(layout: WeightLayout) -> StepOptions {
 fn host_read_volume_pins_the_current_two_slot_reload_policy() {
     use super::paging_plan::PagingPlan;
 
+    // group_cells: ceil(capacity / 128 splits), rounded up to 256 positions.
     for (capacity, cells, read_8k, read_32k) in [
-        (33280, 768, 100_270_080, 367_656_960),
-        (131072, 2048, 111_411_200, 378_798_080),
+        (33280, 512, 94_699_520, 362_086_400),
+        (131072, 1024, 100_270_080, 367_656_960),
     ] {
         let p = PagingPlan::new(&dims(), capacity).expect("production paging geometry");
         assert_eq!((p.full_layers, p.kv_heads, p.head_dim), (10, 2, 256));

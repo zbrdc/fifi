@@ -251,24 +251,25 @@ fn a_one_card_plan_is_the_single_device_native_plan_plus_the_gathered_rows() {
         let mut want = describe(&native_plan(&d, kv_mode));
         if kv_mode == KvMode::Fp16 {
             // The single-device Fp16 plan has no gathered rows; the card plan adds them at the
-            // exact Int8G32 handoff lifetime. The expected order is the single-device Int8G32
-            // list, whose own KRows/VRows sit where list_mixers adds them.
+            // exact Int8G32 handoff lifetime, where list_mixers adds them in the Int8G32 list.
+            // Each KV mode sizes its own AttnPart, so only the rows come from that list.
             let kv8 = describe(&native_plan(&d, KvMode::Int8G32));
             assert_eq!(want.len() + 2, kv8.len(), "{kv_mode:?}");
-            let mut at = 0;
-            for expected in &kv8 {
-                if matches!(expected.0, Slot::KRows | Slot::VRows) {
-                    assert_eq!(
-                        (expected.2, expected.3),
-                        (Phase::AttnPrep as usize, Phase::Kv8Append as usize)
-                    );
-                    assert_eq!(expected.1, kv_width * 4, "{kv_mode:?}: full-row gather");
-                } else {
-                    assert_eq!(&want[at], expected, "{kv_mode:?}");
-                    at += 1;
-                }
+            let rows_at: Vec<usize> = kv8
+                .iter()
+                .enumerate()
+                .filter_map(|(at, t)| matches!(t.0, Slot::KRows | Slot::VRows).then_some(at))
+                .collect();
+            assert_eq!(rows_at.len(), 2, "{kv_mode:?}");
+            for at in rows_at {
+                let row = kv8[at];
+                assert_eq!(
+                    (row.2, row.3),
+                    (Phase::AttnPrep as usize, Phase::Kv8Append as usize)
+                );
+                assert_eq!(row.1, kv_width * 4, "{kv_mode:?}: full-row gather");
+                want.insert(at, row);
             }
-            want = kv8;
         }
         let got = describe(&card_plan(&d, 1, 0, kv_mode));
         assert_eq!(got, want, "{kv_mode:?}: one card must change nothing else");
