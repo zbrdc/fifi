@@ -47,13 +47,21 @@ use crate::family::decode_step::state_layout::{KvPool, StateLayout};
 #[cfg(feature = "native-cuda")]
 use crate::family::session::PrefixIdentity;
 #[cfg(feature = "native-cuda")]
+use crate::family::step::chunk_identity::gguf_model_and_tokenizer_digests;
+#[cfg(feature = "native-cuda")]
 use crate::family::step::dormant_exec::StepPlanSpec;
+#[cfg(feature = "native-cuda")]
+use crate::family::step::layout::PositionEncoding;
 #[cfg(feature = "native-cuda")]
 use crate::family::step::state::State;
 #[cfg(feature = "native-cuda")]
 use crate::family::step_dims::KvMode;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceStream, PinnedBuf};
+#[cfg(feature = "native-cuda")]
+use crate::tokenizer::TokenizerIdentity;
+#[cfg(feature = "native-cuda")]
+use crate::weights::GgufHeader;
 
 pub(crate) const BLOCK_TOKENS: usize = 128;
 pub(crate) const DEFAULT_ANCHOR_MAX_ENTRIES: usize = 8;
@@ -2178,6 +2186,7 @@ pub(crate) struct SessionParkStore {
     heads_kv: usize,
     head_dim: usize,
     q8_kv: bool,
+    single_plane: bool,
     full_block_bytes: usize,
     ram: ParkStore,
     block_tier: HashMap<ChunkId, BlockTier>,
@@ -2213,9 +2222,39 @@ impl SessionParkStore {
         head_dim: usize,
         q8_kv: bool,
     ) -> Result<Self, EngError> {
+        Self::new_host_with_planes(
+            config,
+            namespace,
+            park_identity,
+            attend_slots,
+            delta_slots,
+            heads_kv,
+            head_dim,
+            q8_kv,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_host_with_planes(
+        config: SessionParkConfig,
+        namespace: CausalChunkNamespace,
+        park_identity: ParkIdentity,
+        attend_slots: usize,
+        delta_slots: usize,
+        heads_kv: usize,
+        head_dim: usize,
+        q8_kv: bool,
+        single_plane: bool,
+    ) -> Result<Self, EngError> {
         config.validate()?;
-        let full_block_bytes =
-            Self::compute_block_bytes(config.block_tokens, heads_kv, head_dim, q8_kv)?;
+        let full_block_bytes = Self::compute_block_bytes(
+            config.block_tokens,
+            heads_kv,
+            head_dim,
+            q8_kv,
+            single_plane,
+        )?;
         let nvme = match &config.nvme_dir {
             Some(dir) if config.any_armed() => Some(FreelistSpillStore::open(
                 dir,
@@ -2242,6 +2281,7 @@ impl SessionParkStore {
             heads_kv,
             head_dim,
             q8_kv,
+            single_plane,
             full_block_bytes,
             ram: ParkStore::new(ram_budget),
             block_tier: HashMap::new(),
@@ -2274,7 +2314,8 @@ impl SessionParkStore {
         head_dim: usize,
         q8_kv: bool,
     ) -> Result<Self, EngError> {
-        let mut store = Self::new_host(
+        Self::new_cuda_with_planes(
+            ctx,
             config,
             namespace,
             park_identity,
@@ -2283,7 +2324,48 @@ impl SessionParkStore {
             heads_kv,
             head_dim,
             q8_kv,
-        )?;
+            false,
+        )
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_cuda_with_planes(
+        ctx: &CudaContext,
+        config: SessionParkConfig,
+        namespace: CausalChunkNamespace,
+        park_identity: ParkIdentity,
+        attend_slots: usize,
+        delta_slots: usize,
+        heads_kv: usize,
+        head_dim: usize,
+        q8_kv: bool,
+        single_plane: bool,
+    ) -> Result<Self, EngError> {
+        let mut store = if single_plane {
+            Self::new_host_with_planes(
+                config,
+                namespace,
+                park_identity,
+                attend_slots,
+                delta_slots,
+                heads_kv,
+                head_dim,
+                q8_kv,
+                true,
+            )?
+        } else {
+            Self::new_host(
+                config,
+                namespace,
+                park_identity,
+                attend_slots,
+                delta_slots,
+                heads_kv,
+                head_dim,
+                q8_kv,
+            )?
+        };
         if store.config.any_armed() {
             store.staging = Some(PingPongStaging::new(ctx, store.config.staging_slot_bytes)?);
             store.copy_stream = ctx.stream().ok();
@@ -2292,11 +2374,12 @@ impl SessionParkStore {
         Ok(store)
     }
 
-    fn compute_block_bytes(
+    pub(crate) fn compute_block_bytes(
         block_tokens: usize,
         heads_kv: usize,
         head_dim: usize,
         q8_kv: bool,
+        single_plane: bool,
     ) -> Result<usize, EngError> {
         if heads_kv == 0 || head_dim == 0 {
             return Ok(0);
@@ -2310,15 +2393,30 @@ impl SessionParkStore {
                 heads_kv: heads_kv as u64,
                 head_dim: head_dim as u64,
             };
-            let layout = BlockPlaneLayout::symmetric(fmt, shape, block_tokens, block_tokens)?;
+            let layout = if single_plane {
+                BlockPlaneLayout::single_plane(fmt, shape, block_tokens, block_tokens)?
+            } else {
+                BlockPlaneLayout::symmetric(fmt, shape, block_tokens, block_tokens)?
+            };
             layout.block_payload_bytes(block_tokens)
         } else {
+            let plane_bytes_per_elem = if single_plane { 2 } else { 4 }; // K(f16) vs K(f16)+V(f16)
             block_tokens
                 .checked_mul(heads_kv)
                 .and_then(|n| n.checked_mul(head_dim))
-                .and_then(|n| n.checked_mul(4)) // K(f16) + V(f16)
+                .and_then(|n| n.checked_mul(plane_bytes_per_elem))
                 .ok_or_else(|| bad_request("F16 block byte size overflows usize"))
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_single_plane(&self) -> bool {
+        self.single_plane
+    }
+
+    #[cfg(test)]
+    pub(crate) fn full_block_bytes(&self) -> usize {
+        self.full_block_bytes
     }
 
     pub(crate) fn session_parking_armed(&self) -> bool {
@@ -2380,6 +2478,24 @@ impl SessionParkStore {
     #[cfg(test)]
     pub(crate) fn ram_used_bytes(&self) -> u64 {
         self.ram.used_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chunk_refcount_len(&self) -> usize {
+        self.chunk_refcount.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nvme_slot_count(&self) -> usize {
+        self.nvme.as_ref().map_or(0, |nv| nv.slots.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_all_anchors_for_test(&mut self) {
+        while !self.anchors.is_empty() {
+            self.evict_anchor_at(0);
+        }
+        self.sync_tier_gauges();
     }
 
     fn park_key_for(&self, chunk_id: &ChunkId) -> ParkKey {
@@ -3169,18 +3285,30 @@ fn q8_block_layout(
     capacity: usize,
     block_tokens: usize,
 ) -> Result<BlockPlaneLayout, EngError> {
-    BlockPlaneLayout::symmetric(
-        KvFormat::Int8 {
-            group: 32,
-            scale_bytes: 2,
-        },
-        KvRowShape {
-            heads_kv: heads_kv as u64,
-            head_dim: head_dim as u64,
-        },
-        capacity,
-        block_tokens,
-    )
+    q8_block_layout_with_planes(heads_kv, head_dim, capacity, block_tokens, false)
+}
+
+#[cfg(feature = "native-cuda")]
+fn q8_block_layout_with_planes(
+    heads_kv: usize,
+    head_dim: usize,
+    capacity: usize,
+    block_tokens: usize,
+    single_plane: bool,
+) -> Result<BlockPlaneLayout, EngError> {
+    let fmt = KvFormat::Int8 {
+        group: 32,
+        scale_bytes: 2,
+    };
+    let shape = KvRowShape {
+        heads_kv: heads_kv as u64,
+        head_dim: head_dim as u64,
+    };
+    if single_plane {
+        BlockPlaneLayout::single_plane(fmt, shape, capacity, block_tokens)
+    } else {
+        BlockPlaneLayout::symmetric(fmt, shape, capacity, block_tokens)
+    }
 }
 
 #[cfg(feature = "native-cuda")]
@@ -3300,6 +3428,53 @@ fn write_f16_span_chunked(
 }
 
 #[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn read_f16_single_span_chunked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    k_buf: (&DeviceBuffer, usize),
+    start_row: usize,
+    rows: usize,
+    row_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>, EngError> {
+    if rows == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let plane_len = rows * row_bytes;
+    let mut out = host_zeroed(plane_len)?;
+    let off = start_row * row_bytes;
+    if !staging.read_into_chunked(ctx, stream, k_buf.0, k_buf.1 + off, &mut out, cancel)? {
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn write_f16_single_span_chunked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    k_buf: (&DeviceBuffer, usize),
+    start_row: usize,
+    rows: usize,
+    row_bytes: usize,
+    payload: &[u8],
+) -> Result<(), EngError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let plane_len = rows * row_bytes;
+    if payload.len() != plane_len {
+        return Err(bad_request("single-plane F16 span payload length mismatch"));
+    }
+    let off = start_row * row_bytes;
+    staging.write_device_chunked(ctx, stream, k_buf.0, k_buf.1 + off, payload)
+}
+
+#[cfg(feature = "native-cuda")]
 impl SessionParkStore {
     pub(crate) fn from_loop_step_env(
         ctx: &CudaContext,
@@ -3339,6 +3514,106 @@ impl SessionParkStore {
             spec.head_dim,
             q8_kv,
         )
+    }
+
+    /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] when explicitly opted into via
+    /// environment variables (strictly default-off: [`DEFAULT_ENV_PARK_MODE`] = `Off`).
+    pub(crate) fn from_step_state_env(
+        ctx: &CudaContext,
+        state: &State,
+        header: &GgufHeader,
+        text_identity: &TokenizerIdentity,
+        position_encoding: &PositionEncoding,
+    ) -> Result<Option<Self>, EngError> {
+        let cfg = SessionParkConfig::from_env_with_default(DEFAULT_ENV_PARK_MODE)?;
+        if !cfg.any_armed() {
+            return Ok(None);
+        }
+        Self::from_step_state_config(ctx, state, header, text_identity, position_encoding, cfg)
+            .map(Some)
+    }
+
+    /// Constructs a [`SessionParkStore`] validated against `state`'s uniform single-plane MLA or
+    /// symmetric two-plane attention visits and recurrent slot count.
+    pub(crate) fn from_step_state_config(
+        ctx: &CudaContext,
+        state: &State,
+        header: &GgufHeader,
+        text_identity: &TokenizerIdentity,
+        position_encoding: &PositionEncoding,
+        cfg: SessionParkConfig,
+    ) -> Result<Self, EngError> {
+        let attend_slots = state.attention_slots();
+        let delta_slots = state.recurrent_slots();
+        let (single_plane, heads_kv, head_dim, q8_kv) = if attend_slots == 0 {
+            (false, 0, 0, false)
+        } else {
+            let first = state.visit_spec(0)?;
+            if first.sliding.is_some() {
+                return Err(bad_request(
+                    "SessionParkStore requires non-sliding attention visits",
+                ));
+            }
+            for slot in 1..attend_slots {
+                let cur = state.visit_spec(slot)?;
+                if cur.sliding.is_some()
+                    || cur.row_shape != first.row_shape
+                    || cur.k_format != first.k_format
+                    || cur.v_format != first.v_format
+                {
+                    return Err(bad_request(format!(
+                        "SessionParkStore requires uniform non-sliding attention visits across 0..{attend_slots}"
+                    )));
+                }
+            }
+            let single = first.v_format.is_none();
+            if !single && first.v_format != Some(first.k_format) {
+                return Err(bad_request(
+                    "SessionParkStore requires symmetric K/V formats on two-plane visits",
+                ));
+            }
+            let q8 = match first.k_format {
+                KvFormat::F16 => false,
+                KvFormat::Int8 {
+                    group: 32,
+                    scale_bytes: 2,
+                } => true,
+                other => {
+                    return Err(bad_request(format!(
+                        "unsupported SessionParkStore KV format {other:?}"
+                    )));
+                }
+            };
+            let hkv = usize::try_from(first.row_shape.heads_kv)
+                .map_err(|_| bad_request("heads_kv overflows usize"))?;
+            let hd = usize::try_from(first.row_shape.head_dim)
+                .map_err(|_| bad_request("head_dim overflows usize"))?;
+            (single, hkv, hd, q8)
+        };
+        let instance_id = NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let (ns, ident) = namespace_for_step_state(
+            header,
+            text_identity,
+            position_encoding,
+            (attend_slots, delta_slots, heads_kv, head_dim),
+            (q8_kv, single_plane),
+            cfg.block_tokens,
+            instance_id,
+        );
+        let mut store = Self::new_cuda_with_planes(
+            ctx,
+            cfg,
+            ns,
+            ident,
+            attend_slots,
+            delta_slots,
+            heads_kv,
+            head_dim,
+            q8_kv,
+            single_plane,
+        )?;
+        store.instance_id = instance_id;
+        Ok(store)
     }
 
     pub(crate) fn from_qwen36_env(
@@ -3430,17 +3705,27 @@ impl SessionParkStore {
                 state.rows()
             )));
         }
+        if state.attention_slots() != self.attend_slots {
+            let _ = self.telemetry.take_save_hint();
+            return Err(bad_request(format!(
+                "loop step anchor attention slot mismatch: state has {}, store expects {}",
+                state.attention_slots(),
+                self.attend_slots
+            )));
+        }
         let capacity = state.rows();
         let full_blocks = fed / self.config.block_tokens;
         let tail_rows = fed % self.config.block_tokens;
-        let (hkv, hd, q8) = (self.heads_kv, self.head_dim, self.q8_kv);
+        let (hkv, hd, q8, single_plane) =
+            (self.heads_kv, self.head_dim, self.q8_kv, self.single_plane);
         let attend_slots = self.attend_slots;
         let block_tokens = self.config.block_tokens;
         let layout = if q8 {
             Some(
-                q8_block_layout(hkv, hd, capacity, block_tokens).inspect_err(|_| {
-                    let _ = self.telemetry.take_save_hint();
-                })?,
+                q8_block_layout_with_planes(hkv, hd, capacity, block_tokens, single_plane)
+                    .inspect_err(|_| {
+                        let _ = self.telemetry.take_save_hint();
+                    })?,
             )
         } else {
             None
@@ -3474,39 +3759,71 @@ impl SessionParkStore {
             |b, slot| {
                 let spec = state.visit_spec(slot)?;
                 let k = state.key_buffer(slot)?;
-                let v = state
-                    .value_buffer(slot)?
-                    .ok_or_else(|| bad_request("missing attention value plane"))?;
+                let v_opt = state.value_buffer(slot)?;
                 let mut stg = staging.borrow_mut();
-                if let Some(layout) = &layout {
-                    let planes = [
-                        (k, 0),
-                        (k, spec.k_scales_offset),
-                        (v, 0),
-                        (v, spec.v_scales_offset),
-                    ];
-                    read_q8_slices_chunked(
-                        ctx,
-                        d2h_stream,
-                        &mut stg,
-                        layout,
-                        &planes,
-                        b,
-                        block_tokens,
-                        cancel,
-                    )
-                } else {
-                    read_f16_span_chunked(
-                        ctx,
-                        d2h_stream,
-                        &mut stg,
-                        (k, 0),
-                        (v, 0),
-                        b * block_tokens,
-                        block_tokens,
-                        row_bytes,
-                        cancel,
-                    )
+                match (single_plane, v_opt) {
+                    (true, None) => {
+                        if let Some(layout) = &layout {
+                            let planes = [(k, 0), (k, spec.k_scales_offset)];
+                            read_q8_slices_chunked(
+                                ctx,
+                                d2h_stream,
+                                &mut stg,
+                                layout,
+                                &planes,
+                                b,
+                                block_tokens,
+                                cancel,
+                            )
+                        } else {
+                            read_f16_single_span_chunked(
+                                ctx,
+                                d2h_stream,
+                                &mut stg,
+                                (k, 0),
+                                b * block_tokens,
+                                block_tokens,
+                                row_bytes,
+                                cancel,
+                            )
+                        }
+                    }
+                    (false, Some(v)) => {
+                        if let Some(layout) = &layout {
+                            let planes = [
+                                (k, 0),
+                                (k, spec.k_scales_offset),
+                                (v, 0),
+                                (v, spec.v_scales_offset),
+                            ];
+                            read_q8_slices_chunked(
+                                ctx,
+                                d2h_stream,
+                                &mut stg,
+                                layout,
+                                &planes,
+                                b,
+                                block_tokens,
+                                cancel,
+                            )
+                        } else {
+                            read_f16_span_chunked(
+                                ctx,
+                                d2h_stream,
+                                &mut stg,
+                                (k, 0),
+                                (v, 0),
+                                b * block_tokens,
+                                block_tokens,
+                                row_bytes,
+                                cancel,
+                            )
+                        }
+                    }
+                    (true, Some(_)) => Err(bad_request(
+                        "unexpected attention value plane on single-plane park store",
+                    )),
+                    (false, None) => Err(bad_request("missing attention value plane")),
                 }
             },
             || {
@@ -3516,37 +3833,72 @@ impl SessionParkStore {
                     for slot in 0..attend_slots {
                         let spec = state.visit_spec(slot)?;
                         let k = state.key_buffer(slot)?;
-                        let v = state
-                            .value_buffer(slot)?
-                            .ok_or_else(|| bad_request("missing attention value plane"))?;
-                        let bytes = if let Some(layout) = &layout {
-                            read_q8_slices_chunked(
-                                ctx,
-                                d2h_stream,
-                                &mut stg,
-                                layout,
-                                &[
-                                    (k, 0),
-                                    (k, spec.k_scales_offset),
-                                    (v, 0),
-                                    (v, spec.v_scales_offset),
-                                ],
-                                tail_start_block,
-                                tail_rows,
-                                cancel,
-                            )?
-                        } else {
-                            read_f16_span_chunked(
-                                ctx,
-                                d2h_stream,
-                                &mut stg,
-                                (k, 0),
-                                (v, 0),
-                                tail_start_block * block_tokens,
-                                tail_rows,
-                                row_bytes,
-                                cancel,
-                            )?
+                        let v_opt = state.value_buffer(slot)?;
+                        let bytes = match (single_plane, v_opt) {
+                            (true, None) => {
+                                if let Some(layout) = &layout {
+                                    read_q8_slices_chunked(
+                                        ctx,
+                                        d2h_stream,
+                                        &mut stg,
+                                        layout,
+                                        &[(k, 0), (k, spec.k_scales_offset)],
+                                        tail_start_block,
+                                        tail_rows,
+                                        cancel,
+                                    )?
+                                } else {
+                                    read_f16_single_span_chunked(
+                                        ctx,
+                                        d2h_stream,
+                                        &mut stg,
+                                        (k, 0),
+                                        tail_start_block * block_tokens,
+                                        tail_rows,
+                                        row_bytes,
+                                        cancel,
+                                    )?
+                                }
+                            }
+                            (false, Some(v)) => {
+                                if let Some(layout) = &layout {
+                                    read_q8_slices_chunked(
+                                        ctx,
+                                        d2h_stream,
+                                        &mut stg,
+                                        layout,
+                                        &[
+                                            (k, 0),
+                                            (k, spec.k_scales_offset),
+                                            (v, 0),
+                                            (v, spec.v_scales_offset),
+                                        ],
+                                        tail_start_block,
+                                        tail_rows,
+                                        cancel,
+                                    )?
+                                } else {
+                                    read_f16_span_chunked(
+                                        ctx,
+                                        d2h_stream,
+                                        &mut stg,
+                                        (k, 0),
+                                        (v, 0),
+                                        tail_start_block * block_tokens,
+                                        tail_rows,
+                                        row_bytes,
+                                        cancel,
+                                    )?
+                                }
+                            }
+                            (true, Some(_)) => {
+                                return Err(bad_request(
+                                    "unexpected attention value plane on single-plane park store",
+                                ));
+                            }
+                            (false, None) => {
+                                return Err(bad_request("missing attention value plane"));
+                            }
                         };
                         let Some(bytes) = bytes else {
                             return Ok(None);
@@ -3610,15 +3962,25 @@ impl SessionParkStore {
             self.record_restore_miss();
             return Ok(0);
         }
+        if state.attention_slots() != self.attend_slots {
+            let _ = self.telemetry.take_restore_skip_blocks();
+            return Err(bad_request(format!(
+                "loop step anchor attention slot mismatch: state has {}, store expects {}",
+                state.attention_slots(),
+                self.attend_slots
+            )));
+        }
         let capacity = state.rows();
-        let (hkv, hd, q8) = (self.heads_kv, self.head_dim, self.q8_kv);
+        let (hkv, hd, q8, single_plane) =
+            (self.heads_kv, self.head_dim, self.q8_kv, self.single_plane);
         let attend_slots = self.attend_slots;
         let block_tokens = self.config.block_tokens;
         let layout = if q8 {
             Some(
-                q8_block_layout(hkv, hd, capacity, block_tokens).inspect_err(|_| {
-                    let _ = self.telemetry.take_restore_skip_blocks();
-                })?,
+                q8_block_layout_with_planes(hkv, hd, capacity, block_tokens, single_plane)
+                    .inspect_err(|_| {
+                        let _ = self.telemetry.take_restore_skip_blocks();
+                    })?,
             )
         } else {
             None
@@ -3634,6 +3996,22 @@ impl SessionParkStore {
             let fed = anchor.key.len() - 1;
             if fed > capacity {
                 return Err(bad_request("anchor exceeds session capacity"));
+            }
+            if anchor.tail_rows > 0 && anchor.tail_kv.len() != attend_slots {
+                return Err(EngError::Checkpoint(
+                    "LoopStep tail_kv slot count mismatch".into(),
+                ));
+            }
+            for slot in 0..attend_slots {
+                match (single_plane, state.value_buffer(slot)?) {
+                    (true, None) | (false, Some(_)) => {}
+                    (true, Some(_)) => {
+                        return Err(bad_request(
+                            "unexpected attention value plane on single-plane park store",
+                        ));
+                    }
+                    (false, None) => return Err(bad_request("missing attention value plane")),
+                }
             }
             if let Some((ring, record)) = state.delta_buffers_opt()
                 && (anchor.gdn.buffers.len() != 2
@@ -3655,8 +4033,8 @@ impl SessionParkStore {
                 zero_loop_step_kv_from_row(
                     stream,
                     state,
-                    attend_slots,
                     layout.as_ref(),
+                    single_plane,
                     row_bytes,
                     skip_blocks * block_tokens,
                     capacity,
@@ -3676,47 +4054,32 @@ impl SessionParkStore {
                     let slot = idx % attend_slots;
                     let spec = state.visit_spec(slot)?;
                     let k = state.key_buffer(slot)?;
-                    let v = state
-                        .value_buffer(slot)?
-                        .ok_or_else(|| bad_request("missing attention value plane"))?;
                     let copy_began = Instant::now();
-                    if let Some(layout) = &layout {
-                        write_q8_slices_chunked(
-                            ctx,
-                            stream,
-                            &mut staging,
-                            layout,
-                            &[
+                    if single_plane {
+                        if let Some(layout) = &layout {
+                            write_q8_slices_chunked(
+                                ctx,
+                                stream,
+                                &mut staging,
+                                layout,
+                                &[(k, 0), (k, spec.k_scales_offset)],
+                                b,
+                                block_tokens,
+                                bytes,
+                            )?;
+                        } else {
+                            write_f16_single_span_chunked(
+                                ctx,
+                                stream,
+                                &mut staging,
                                 (k, 0),
-                                (k, spec.k_scales_offset),
-                                (v, 0),
-                                (v, spec.v_scales_offset),
-                            ],
-                            b,
-                            block_tokens,
-                            bytes,
-                        )?;
+                                b * block_tokens,
+                                block_tokens,
+                                row_bytes,
+                                bytes,
+                            )?;
+                        }
                     } else {
-                        write_f16_span_chunked(
-                            ctx,
-                            stream,
-                            &mut staging,
-                            (k, 0),
-                            (v, 0),
-                            b * block_tokens,
-                            block_tokens,
-                            row_bytes,
-                            bytes,
-                        )?;
-                    }
-                    let copy_ns =
-                        u64::try_from(copy_began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    timings.push((*tier, bytes.len() as u64, read_ns.saturating_add(copy_ns)));
-                }
-                if anchor.tail_rows > 0 {
-                    for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
-                        let spec = state.visit_spec(slot)?;
-                        let k = state.key_buffer(slot)?;
                         let v = state
                             .value_buffer(slot)?
                             .ok_or_else(|| bad_request("missing attention value plane"))?;
@@ -3732,9 +4095,9 @@ impl SessionParkStore {
                                     (v, 0),
                                     (v, spec.v_scales_offset),
                                 ],
-                                anchor.full_blocks,
-                                anchor.tail_rows,
-                                tail_bytes,
+                                b,
+                                block_tokens,
+                                bytes,
                             )?;
                         } else {
                             write_f16_span_chunked(
@@ -3743,11 +4106,78 @@ impl SessionParkStore {
                                 &mut staging,
                                 (k, 0),
                                 (v, 0),
-                                anchor.full_blocks * block_tokens,
-                                anchor.tail_rows,
+                                b * block_tokens,
+                                block_tokens,
                                 row_bytes,
-                                tail_bytes,
+                                bytes,
                             )?;
+                        }
+                    }
+                    let copy_ns =
+                        u64::try_from(copy_began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    timings.push((*tier, bytes.len() as u64, read_ns.saturating_add(copy_ns)));
+                }
+                if anchor.tail_rows > 0 {
+                    for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
+                        let spec = state.visit_spec(slot)?;
+                        let k = state.key_buffer(slot)?;
+                        if single_plane {
+                            if let Some(layout) = &layout {
+                                write_q8_slices_chunked(
+                                    ctx,
+                                    stream,
+                                    &mut staging,
+                                    layout,
+                                    &[(k, 0), (k, spec.k_scales_offset)],
+                                    anchor.full_blocks,
+                                    anchor.tail_rows,
+                                    tail_bytes,
+                                )?;
+                            } else {
+                                write_f16_single_span_chunked(
+                                    ctx,
+                                    stream,
+                                    &mut staging,
+                                    (k, 0),
+                                    anchor.full_blocks * block_tokens,
+                                    anchor.tail_rows,
+                                    row_bytes,
+                                    tail_bytes,
+                                )?;
+                            }
+                        } else {
+                            let v = state
+                                .value_buffer(slot)?
+                                .ok_or_else(|| bad_request("missing attention value plane"))?;
+                            if let Some(layout) = &layout {
+                                write_q8_slices_chunked(
+                                    ctx,
+                                    stream,
+                                    &mut staging,
+                                    layout,
+                                    &[
+                                        (k, 0),
+                                        (k, spec.k_scales_offset),
+                                        (v, 0),
+                                        (v, spec.v_scales_offset),
+                                    ],
+                                    anchor.full_blocks,
+                                    anchor.tail_rows,
+                                    tail_bytes,
+                                )?;
+                            } else {
+                                write_f16_span_chunked(
+                                    ctx,
+                                    stream,
+                                    &mut staging,
+                                    (k, 0),
+                                    (v, 0),
+                                    anchor.full_blocks * block_tokens,
+                                    anchor.tail_rows,
+                                    row_bytes,
+                                    tail_bytes,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -4103,8 +4533,8 @@ impl SessionParkStore {
 fn zero_loop_step_kv_from_row(
     stream: &DeviceStream,
     state: &State,
-    attend_slots: usize,
     layout: Option<&BlockPlaneLayout>,
+    single_plane: bool,
     row_bytes: usize,
     start_row: usize,
     capacity: usize,
@@ -4112,42 +4542,174 @@ fn zero_loop_step_kv_from_row(
     if start_row >= capacity {
         return Ok(());
     }
+    let attend_slots = state.attention_slots();
     let rows_rem = capacity - start_row;
     for slot in 0..attend_slots {
         let spec = state.visit_spec(slot)?;
         let k = state.key_buffer(slot)?;
-        let v = state
-            .value_buffer(slot)?
-            .ok_or_else(|| bad_request("missing attention value plane"))?;
-        if let Some(layout) = layout {
-            let planes = [
-                (k, 0),
-                (k, spec.k_scales_offset),
-                (v, 0),
-                (v, spec.v_scales_offset),
-            ];
-            let n_kv_head = layout.n_kv_head();
-            for (plane_idx, plane) in layout.planes().iter().enumerate() {
-                let (buf, base) = planes[plane_idx];
-                let len = rows_rem * plane.cell_bytes;
-                if len == 0 {
-                    continue;
-                }
-                for head_idx in 0..n_kv_head {
-                    let off = base + (head_idx * capacity + start_row) * plane.cell_bytes;
-                    buf.zero_at(stream, off, len)?;
+        let v_opt = state.value_buffer(slot)?;
+        match (single_plane, v_opt) {
+            (true, None) => {
+                if let Some(layout) = layout {
+                    let planes = [(k, 0), (k, spec.k_scales_offset)];
+                    let n_kv_head = layout.n_kv_head();
+                    for (plane_idx, plane) in layout.planes().iter().enumerate() {
+                        let (buf, base) = planes[plane_idx];
+                        let len = rows_rem * plane.cell_bytes;
+                        if len == 0 {
+                            continue;
+                        }
+                        for head_idx in 0..n_kv_head {
+                            let off = base + (head_idx * capacity + start_row) * plane.cell_bytes;
+                            buf.zero_at(stream, off, len)?;
+                        }
+                    }
+                } else {
+                    let off = start_row * row_bytes;
+                    let len = rows_rem * row_bytes;
+                    if len > 0 {
+                        k.zero_at(stream, off, len)?;
+                    }
                 }
             }
-        } else {
-            let off = start_row * row_bytes;
-            let len = rows_rem * row_bytes;
-            if len > 0 {
-                k.zero_at(stream, off, len)?;
-                v.zero_at(stream, off, len)?;
+            (false, Some(v)) => {
+                if let Some(layout) = layout {
+                    let planes = [
+                        (k, 0),
+                        (k, spec.k_scales_offset),
+                        (v, 0),
+                        (v, spec.v_scales_offset),
+                    ];
+                    let n_kv_head = layout.n_kv_head();
+                    for (plane_idx, plane) in layout.planes().iter().enumerate() {
+                        let (buf, base) = planes[plane_idx];
+                        let len = rows_rem * plane.cell_bytes;
+                        if len == 0 {
+                            continue;
+                        }
+                        for head_idx in 0..n_kv_head {
+                            let off = base + (head_idx * capacity + start_row) * plane.cell_bytes;
+                            buf.zero_at(stream, off, len)?;
+                        }
+                    }
+                } else {
+                    let off = start_row * row_bytes;
+                    let len = rows_rem * row_bytes;
+                    if len > 0 {
+                        k.zero_at(stream, off, len)?;
+                        v.zero_at(stream, off, len)?;
+                    }
+                }
             }
+            (true, Some(_)) => {
+                return Err(bad_request(
+                    "unexpected attention value plane on single-plane park store",
+                ));
+            }
+            (false, None) => return Err(bad_request("missing attention value plane")),
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+fn namespace_for_step_state(
+    header: &GgufHeader,
+    text_identity: &TokenizerIdentity,
+    position_encoding: &PositionEncoding,
+    geometry: (usize, usize, usize, usize),
+    flags: (bool, bool),
+    block_tokens: usize,
+    instance_id: u64,
+) -> (CausalChunkNamespace, ParkIdentity) {
+    let (attend_slots, delta_slots, heads_kv, head_dim) = geometry;
+    let (q8_kv, single_plane) = flags;
+    let fmt = if q8_kv {
+        KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        }
+    } else {
+        KvFormat::F16
+    };
+    let (rot_dims, rope_sections, freq_base, rope_factor, original_context) =
+        match *position_encoding {
+            PositionEncoding::Rotary {
+                rot_dims,
+                freq_base_bits,
+                scaling_factor_bits,
+                original_context,
+                sections,
+                local_freq_base_bits,
+            } => (
+                rot_dims,
+                [
+                    sections[0] as usize,
+                    sections[1] as usize,
+                    sections[2] as usize,
+                    local_freq_base_bits.unwrap_or(0) as usize,
+                ],
+                f32::from_bits(freq_base_bits),
+                f32::from_bits(scaling_factor_bits),
+                original_context,
+            ),
+            PositionEncoding::Relative => (0, [1, 0, 0, 0], -1.0, 1.0, 0),
+            PositionEncoding::None => (0, [0; 4], 0.0, 1.0, 0),
+        };
+    let rope_spec = RopeAndLayoutSpec {
+        k_format: fmt,
+        v_format: fmt,
+        heads_kv,
+        head_dim,
+        block_tokens,
+        attend_slots,
+        delta_slots,
+        rot_dims,
+        rope_sections,
+        freq_base,
+        rope_factor,
+        original_context,
+    };
+    let layout_digest = rope_spec.digest_optional_v(!single_plane);
+    let (model_digest, gguf_tok_digest) = gguf_model_and_tokenizer_digests(header);
+    let mut tok_h = Sha256::new();
+    tok_h.update(b"fifi-step-state-tok-v1");
+    tok_h.update(gguf_tok_digest);
+    tok_h.update(text_identity.tokenizer_json);
+    tok_h.update(text_identity.tokenizer_config_json);
+    let tokenizer_digest: [u8; 32] = tok_h.finalize().into();
+
+    let mut tmpl_h = Sha256::new();
+    tmpl_h.update(b"fifi-step-state-tmpl-v1");
+    tmpl_h.update(text_identity.chat_template_jinja);
+    tmpl_h.update(text_identity.generation_config_json);
+    let adapter_digest: [u8; 32] = tmpl_h.finalize().into();
+
+    let mut scope_h = Sha256::new();
+    scope_h.update(b"fifi-step-state-tenant-v1");
+    scope_h.update(instance_id.to_le_bytes());
+    let tenant_scope: [u8; 32] = scope_h.finalize().into();
+
+    let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+        model_digest,
+        tokenizer_digest,
+        adapter_digest,
+        rope_and_layout_digest: layout_digest,
+        tenant_scope,
+    });
+    let ident = ParkIdentity {
+        model: model_digest,
+        template: tokenizer_digest,
+        cache_config: layout_digest,
+        format: PARK_FORMAT_VERSION,
+        profile: if q8_kv {
+            ParkProfile::Q8
+        } else {
+            ParkProfile::F16
+        },
+        images: Vec::new(),
+    };
+    (ns, ident)
 }
 
 #[cfg(feature = "native-cuda")]
@@ -5425,6 +5987,189 @@ mod tests {
         assert_eq!(cold_restored, key.len());
     }
 
+    #[test]
+    fn raon_single_plane_mla_byte_accounting_rollback_cancel_no_orphans_and_default_off() {
+        // 1. Raon parking remains strictly default-off.
+        assert!(!auto_park_qualified_geometry(
+            "raon1",
+            (18, 7),
+            (16, 1, 576)
+        ));
+        let default_cfg =
+            SessionParkConfig::from_raw(None, None, None, None, None, None, None, None)
+                .expect("default off");
+        assert!(!default_cfg.any_armed());
+
+        // 2. Exact byte accounting for 128-token single-plane MLA blocks vs two-plane K+V.
+        assert_eq!(
+            SessionParkStore::compute_block_bytes(128, 1, 576, false, true).unwrap(),
+            147_456
+        );
+        assert_eq!(
+            SessionParkStore::compute_block_bytes(128, 1, 576, false, false).unwrap(),
+            294_912
+        );
+        assert_eq!(
+            SessionParkStore::compute_block_bytes(128, 1, 576, true, true).unwrap(),
+            78_336
+        );
+        assert_eq!(
+            SessionParkStore::compute_block_bytes(128, 1, 576, true, false).unwrap(),
+            156_672
+        );
+
+        // 3. Single-plane F16 host + NVMe roundtrip, transactional rollback, cancel, and 0 orphans.
+        let model = [7u8; 32];
+        let tok = [8u8; 32];
+        let layout = RopeAndLayoutSpec {
+            k_format: KvFormat::F16,
+            v_format: KvFormat::F16,
+            heads_kv: 1,
+            head_dim: 576,
+            block_tokens: 128,
+            attend_slots: 7,
+            delta_slots: 18,
+            rot_dims: 64,
+            rope_sections: [0; 4],
+            freq_base: 10_000.0,
+            rope_factor: 1.0,
+            original_context: 0,
+        }
+        .digest_single_plane();
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: model,
+            tokenizer_digest: tok,
+            adapter_digest: [9u8; 32],
+            rope_and_layout_digest: layout,
+            tenant_scope: [10u8; 32],
+        });
+        let ident = ParkIdentity {
+            model,
+            template: tok,
+            cache_config: layout,
+            format: PARK_FORMAT_VERSION,
+            profile: ParkProfile::F16,
+            images: Vec::new(),
+        };
+        let spill_dir = temp_nvme_dir("raon-single-plane");
+        let blk_bytes = 147_456usize;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Eager),
+            semantic_anchors: true,
+            max_entries: 4,
+            gdn_budget_bytes: 8 * 1024 * 1024,
+            park_budget_bytes: 4 * (blk_bytes as u64 + 512),
+            nvme_dir: Some(spill_dir.clone()),
+            nvme_max_bytes: Some(16 * 1024 * 1024),
+            ..SessionParkConfig::default()
+        };
+        let mut store =
+            SessionParkStore::new_host_with_planes(cfg, ns, ident, 7, 18, 1, 576, false, true)
+                .unwrap();
+        assert!(store.is_single_plane());
+        assert_eq!(store.full_block_bytes(), blk_bytes);
+
+        let key1: Vec<u32> = (1..=261).collect(); // 260 committed (2 full blocks + 4 tail rows) + 1 pending
+        let cancel = AtomicBool::new(false);
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &key1,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |b, slot| Ok(Some(vec![
+                        ((b * 17 + slot * 3 + 1) & 0xFF) as u8;
+                        blk_bytes
+                    ])),
+                    || Ok(Some((
+                        (0..7).map(|s| vec![(s + 0x20) as u8; 4 * 1_152]).collect(),
+                        GdnSnapshot {
+                            buffers: vec![vec![0x33; 2048], vec![0x44; 4096]],
+                        },
+                    ))),
+                )
+                .unwrap()
+        );
+        assert_eq!(store.chunk_refcount_len(), 14);
+        assert!(store.nvme_slot_count() >= 10);
+
+        // Transactional rollback on NVMe spill failure leaves existing anchor & refcounts intact.
+        store.nvme_mut().unwrap().set_inject_write_failure(true);
+        let key_fail: Vec<u32> = (10_000..=10_260).collect();
+        let err = store.save_anchor_with_blocks(
+            &key_fail,
+            AnchorKind::TurnPreThink,
+            &cancel,
+            |b, slot| Ok(Some(vec![((b + slot + 99) & 0xFF) as u8; blk_bytes])),
+            || {
+                Ok(Some((
+                    vec![vec![0x11; 4 * 1_152]; 7],
+                    GdnSnapshot {
+                        buffers: vec![vec![0x55; 2048], vec![0x66; 4096]],
+                    },
+                )))
+            },
+        );
+        assert!(err.is_err(), "injected NVMe failure must abort save");
+        store.nvme_mut().unwrap().set_inject_write_failure(false);
+        assert_eq!(store.anchors().len(), 1);
+        assert_eq!(store.chunk_refcount_len(), 14);
+
+        // Mid-transfer AtomicBool cancellation rolls back partial block inserts with 0 leaks.
+        let mid_cancel = AtomicBool::new(false);
+        let reads = Cell::new(0usize);
+        let key_cancel: Vec<u32> = (20_000..=20_260).collect();
+        let saved_cancel = store
+            .save_anchor_with_blocks(
+                &key_cancel,
+                AnchorKind::TurnPreThink,
+                &mid_cancel,
+                |b, slot| {
+                    let n = reads.get() + 1;
+                    reads.set(n);
+                    if n == 3 {
+                        mid_cancel.store(true, Ordering::SeqCst);
+                    }
+                    Ok(Some(vec![((b + slot + 5) & 0xFF) as u8; blk_bytes]))
+                },
+                || Ok(None),
+            )
+            .unwrap();
+        assert!(!saved_cancel);
+        assert_eq!(store.anchors().len(), 1);
+        assert_eq!(store.chunk_refcount_len(), 14);
+
+        // Cold NVMe promotion restores all 14 blocks bit-for-bit.
+        let mut probe = key1.clone();
+        probe.push(99_999);
+        let restored = store
+            .restore_longest_prefix(&probe, probe.len() - 1, |anchor, loaded| {
+                assert_eq!(anchor.full_blocks, 2);
+                assert_eq!(anchor.tail_rows, 4);
+                assert_eq!(loaded.len(), 14);
+                for (idx, (_, bytes, _)) in loaded.iter().enumerate() {
+                    let b = idx / 7;
+                    let slot = idx % 7;
+                    assert_eq!(bytes.len(), blk_bytes);
+                    assert!(
+                        bytes
+                            .iter()
+                            .all(|&x| x == ((b * 17 + slot * 3 + 1) & 0xFF) as u8)
+                    );
+                }
+                Ok(vec![(BlockTier::Nvme, (10 * blk_bytes) as u64, 1_000)])
+            })
+            .unwrap();
+        assert_eq!(restored, key1.len());
+
+        // Anchor eviction drops all chunk_refcounts to 0 with zero orphaned pinned objects.
+        store.clear_all_anchors_for_test();
+        assert_eq!(store.anchors().len(), 0);
+        assert_eq!(store.chunk_refcount_len(), 0);
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
     #[cfg(feature = "native-cuda")]
     #[test]
     fn cuda_loop_step_defer_blocks_warm_skip_and_materialize_roundtrip() {
@@ -5701,5 +6446,495 @@ mod tests {
                 "cold restore V mismatch slot {slot}"
             );
         }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_single_plane_mla_f16_and_q8_nvme_spill_cancel_and_two_plane_regression() {
+        use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, StepStateLayout};
+        use crate::family::step::scratch::OnDevice;
+        use crate::kernels::cuda::device_present;
+
+        const NAME: &str =
+            "cuda_single_plane_mla_f16_and_q8_nvme_spill_cancel_and_two_plane_regression";
+        if !device_present(NAME) {
+            return;
+        }
+        let ctx = CudaContext::new().unwrap();
+        let stream = ctx.stream().unwrap();
+        let rows = 512usize;
+        let mla_slots = 7usize;
+        let delta_slots = 18usize;
+        let mla_dim = 576usize;
+        let fed = 260usize; // 2 full 128-token MLA blocks + 4 tail rows
+
+        // Exercise both single-plane F16 (`[7][512][576]`) and single-plane Q8 (`Int8G32`).
+        for q8 in [false, true] {
+            let fmt = if q8 { KV_INT8_G32 } else { KvFormat::F16 };
+            let mla_spec = AttentionSpec::single_plane(
+                fmt,
+                KvRowShape {
+                    heads_kv: 1,
+                    head_dim: mla_dim as u64,
+                },
+                None,
+            );
+            let mut builder = StepStateLayout::builder(rows).recurrent(delta_slots, 384, 512);
+            for _ in 0..mla_slots {
+                builder = builder.push_attention(mla_spec);
+            }
+            let state_layout = builder.finalize().unwrap();
+            let state = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+            assert_eq!(state.attention_slots(), mla_slots);
+            assert_eq!(state.recurrent_slots(), delta_slots);
+            assert!(state.value_buffer(0).unwrap().is_none());
+
+            let blk_bytes =
+                SessionParkStore::compute_block_bytes(128, 1, mla_dim, q8, true).unwrap();
+            assert_eq!(blk_bytes, if q8 { 78_336 } else { 147_456 });
+
+            let rope_digest = RopeAndLayoutSpec {
+                k_format: fmt,
+                v_format: fmt,
+                heads_kv: 1,
+                head_dim: mla_dim,
+                block_tokens: 128,
+                attend_slots: mla_slots,
+                delta_slots,
+                rot_dims: 64,
+                rope_sections: [0; 4],
+                freq_base: 10_000.0,
+                rope_factor: 1.0,
+                original_context: 0,
+            }
+            .digest_single_plane();
+            let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+                model_digest: [0x11; 32],
+                tokenizer_digest: [0x22; 32],
+                adapter_digest: [0x33; 32],
+                rope_and_layout_digest: rope_digest,
+                tenant_scope: [if q8 { 2 } else { 1 }; 32],
+            });
+            let ident = ParkIdentity {
+                model: [0x11; 32],
+                template: [0x22; 32],
+                cache_config: rope_digest,
+                format: PARK_FORMAT_VERSION,
+                profile: if q8 {
+                    ParkProfile::Q8
+                } else {
+                    ParkProfile::F16
+                },
+                images: Vec::new(),
+            };
+            let spill_dir = temp_nvme_dir(if q8 { "cuda-mla-q8" } else { "cuda-mla-f16" });
+            let cfg = SessionParkConfig {
+                session_park: true,
+                park_mode: Some(SessionParkMode::Auto),
+                semantic_anchors: true,
+                max_entries: 8,
+                gdn_budget_bytes: 16 * 1024 * 1024,
+                park_budget_bytes: 4 * (blk_bytes as u64 + 512),
+                nvme_dir: Some(spill_dir.clone()),
+                nvme_max_bytes: Some(32 * 1024 * 1024),
+                ..SessionParkConfig::default()
+            };
+            let mut store = SessionParkStore::new_cuda_with_planes(
+                &ctx,
+                cfg.clone(),
+                ns,
+                ident.clone(),
+                mla_slots,
+                delta_slots,
+                1,
+                mla_dim,
+                q8,
+                true,
+            )
+            .unwrap();
+            // Mismatched two-plane store must fail closed on single-plane State!
+            let mut wrong_store = SessionParkStore::new_cuda_with_planes(
+                &ctx,
+                cfg,
+                ns,
+                ident,
+                mla_slots,
+                delta_slots,
+                1,
+                mla_dim,
+                q8,
+                false,
+            )
+            .unwrap();
+
+            let tel = Arc::clone(store.telemetry_arc());
+            let cancel = AtomicBool::new(false);
+            let mut rw = PingPongStaging::new(&ctx, 64 * 1024).unwrap();
+            let plane_bytes = state.key_buffer(0).unwrap().bytes();
+            let so = state.visit_spec(0).unwrap().k_scales_offset;
+            let scale_row = (mla_dim / 32) * 2; // 36 B
+
+            let mut expected_k = Vec::with_capacity(mla_slots);
+            for slot in 0..mla_slots {
+                let mut kb = vec![0u8; plane_bytes];
+                for r in 0..fed {
+                    if q8 {
+                        let doff = r * mla_dim;
+                        let soff = so + r * scale_row;
+                        kb[doff..doff + mla_dim].fill(((slot * 29 + r + 1) & 0xFF) as u8);
+                        kb[soff..soff + scale_row].fill(((slot * 7 + r + 3) & 0xFF) as u8);
+                    } else {
+                        let off = r * mla_dim * 2;
+                        kb[off..off + mla_dim * 2].fill(((slot * 31 + r + 5) & 0xFF) as u8);
+                    }
+                }
+                rw.write_device_chunked(&ctx, &stream, state.key_buffer(slot).unwrap(), 0, &kb)
+                    .unwrap();
+                expected_k.push(kb);
+            }
+            let (ring_buf, rec_buf) = state.delta_buffers_opt().unwrap();
+            let expected_ring: Vec<u8> = (0..ring_buf.bytes())
+                .map(|i| ((i * 5 + 3) & 0xFF) as u8)
+                .collect();
+            let expected_rec: Vec<u8> = (0..rec_buf.bytes())
+                .map(|i| ((i * 13 + 7) & 0xFF) as u8)
+                .collect();
+            rw.write_device_chunked(&ctx, &stream, ring_buf, 0, &expected_ring)
+                .unwrap();
+            rw.write_device_chunked(&ctx, &stream, rec_buf, 0, &expected_rec)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            let key: Vec<u32> = (1..=(fed as u32 + 1)).collect();
+            assert!(
+                wrong_store
+                    .save_loop_step_anchor(
+                        &ctx,
+                        &stream,
+                        &state,
+                        &key,
+                        AnchorKind::PostDecode,
+                        &cancel
+                    )
+                    .is_err(),
+                "two-plane store must reject single-plane MLA state"
+            );
+
+            // Pre-cancelled save returns Ok(false) cleanly without consuming staging/streams.
+            let pre_cancel = AtomicBool::new(true);
+            assert!(
+                !store
+                    .save_loop_step_anchor(
+                        &ctx,
+                        &stream,
+                        &state,
+                        &key,
+                        AnchorKind::PostDecode,
+                        &pre_cancel
+                    )
+                    .unwrap()
+            );
+
+            // 1. DeferBlocks + warm skip restore (exercises zero_loop_step_kv_from_row on single plane).
+            tel.set_save_hint(SaveHint::DeferBlocks { slot_id: 9 });
+            assert!(
+                store
+                    .save_loop_step_anchor(
+                        &ctx,
+                        &stream,
+                        &state,
+                        &key,
+                        AnchorKind::TurnPreThink,
+                        &cancel
+                    )
+                    .unwrap()
+            );
+            for (slot, exp_k) in expected_k.iter().enumerate() {
+                let mut dirty = exp_k.clone();
+                for r in 256..rows {
+                    if q8 {
+                        dirty[r * mla_dim..(r + 1) * mla_dim].fill(0xEE);
+                        dirty[so + r * scale_row..so + (r + 1) * scale_row].fill(0xCC);
+                    } else {
+                        dirty[r * mla_dim * 2..(r + 1) * mla_dim * 2].fill(0xEE);
+                    }
+                }
+                rw.write_device_chunked(&ctx, &stream, state.key_buffer(slot).unwrap(), 0, &dirty)
+                    .unwrap();
+            }
+            let mut probe = key.clone();
+            probe.push(77_777);
+            tel.set_restore_skip_blocks(Some(2));
+            let warm_n = store
+                .restore_loop_step_anchor(&ctx, &stream, &state, &probe, probe.len() - 1)
+                .unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(warm_n, key.len());
+            for (slot, exp_k) in expected_k.iter().enumerate() {
+                let got = rw
+                    .read_device_chunked(
+                        &ctx,
+                        &stream,
+                        state.key_buffer(slot).unwrap(),
+                        0,
+                        plane_bytes,
+                        &cancel,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&got, exp_k, "q8={q8} warm skip slot {slot}");
+            }
+
+            // 2. MaterializeBlocksOnly + second save forcing Samsung 990 PRO NVMe spill + cold promote!
+            tel.set_save_hint(SaveHint::MaterializeBlocksOnly {
+                slot_id: 9,
+                max_blocks: 2,
+            });
+            assert!(
+                store
+                    .save_loop_step_anchor(
+                        &ctx,
+                        &stream,
+                        &state,
+                        &key,
+                        AnchorKind::TurnPreThink,
+                        &cancel
+                    )
+                    .unwrap()
+            );
+            assert_eq!(tel.snapshot().block_writes_total, 14);
+            assert!(tel.snapshot().parked_blocks_nvme >= 10);
+
+            let cold_state = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+            let cold_n = store
+                .restore_loop_step_anchor(&ctx, &stream, &cold_state, &probe, probe.len() - 1)
+                .unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(cold_n, key.len());
+            assert!(tel.snapshot().restore_count_nvme >= 10);
+            for (slot, exp_k) in expected_k.iter().enumerate() {
+                let got = rw
+                    .read_device_chunked(
+                        &ctx,
+                        &stream,
+                        cold_state.key_buffer(slot).unwrap(),
+                        0,
+                        plane_bytes,
+                        &cancel,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&got, exp_k, "q8={q8} cold NVMe promote slot {slot}");
+            }
+            let (c_ring, c_rec) = cold_state.delta_buffers_opt().unwrap();
+            assert_eq!(
+                rw.read_device_chunked(&ctx, &stream, c_ring, 0, expected_ring.len(), &cancel)
+                    .unwrap()
+                    .unwrap(),
+                expected_ring
+            );
+            assert_eq!(
+                rw.read_device_chunked(&ctx, &stream, c_rec, 0, expected_rec.len(), &cancel)
+                    .unwrap()
+                    .unwrap(),
+                expected_rec
+            );
+
+            store.clear_all_anchors_for_test();
+            assert_eq!(store.chunk_refcount_len(), 0);
+            let _ = std::fs::remove_dir_all(&spill_dir);
+        }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    #[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+    fn cuda_raon1_real_model_single_plane_nvme_cold_promote_exact_continuation() {
+        use crate::family::raon::raon1::cuda::{HeadRows, Raon1Device};
+        use crate::kernels::cuda::device_present;
+        use crate::tokenizer::TokenizerIdentity;
+
+        let path = PathBuf::from(
+            std::env::var("RAON_Q4_KM").expect("RAON_Q4_KM names the Raon-1 Q4_K_M file"),
+        );
+        assert!(
+            device_present(
+                "cuda_raon1_real_model_single_plane_nvme_cold_promote_exact_continuation"
+            ),
+            "needs a CUDA device"
+        );
+        let mut device = Raon1Device::load(&path, Some(2048), &mut |_| {}).expect("load Raon-1");
+        let text_ident = TokenizerIdentity {
+            tokenizer_json: [0x11; 32],
+            tokenizer_config_json: [0x22; 32],
+            chat_template_jinja: [0x33; 32],
+            generation_config_json: [0x44; 32],
+        };
+        // Verify default-off for Raon-1 when FIFI_HONEYCOMB_SESSION_PARK is unset.
+        {
+            let io = device.shortlist_io();
+            let (state, _) = device.step_state();
+            let env_store = SessionParkStore::from_step_state_env(
+                io.ctx,
+                state,
+                device.weights_header(),
+                &text_ident,
+                &device.position_encoding(),
+            )
+            .expect("from_step_state_env");
+            assert!(
+                env_store.is_none(),
+                "Raon SessionParkStore must default off"
+            );
+        }
+
+        // Build deterministic 261-token key (260 committed = 2x128 MLA blocks + 4 tail rows + 1 pending)
+        // plus 16 continuation tokens and 8 greedy decode steps.
+        let base_vocab = [
+            166_863u32, 54_935, 7_821, 44, 11_456, 189_096, 257_706, 142_907, 189_286, 9_305,
+            39_154, 166_294,
+        ];
+        let full_prompt: Vec<u32> = (0..277)
+            .map(|i| base_vocab[(i * 7 + i / 12) % base_vocab.len()])
+            .collect();
+        let anchor_key = &full_prompt[..261]; // 260 fed + token[260] pending
+        let suffix_with_pending = &full_prompt[260..]; // 17 tokens starting at pos 260
+
+        let argmax = |row: &[f32]| -> u32 {
+            row.iter()
+                .enumerate()
+                .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+                .map(|(i, _)| i as u32)
+                .unwrap()
+        };
+
+        // 1. Uninterrupted reference execution on Raon1Device.
+        device.reset().expect("reset ref");
+        device
+            .feed(&anchor_key[..260], 0, HeadRows::None)
+            .expect("ref prefix 260");
+        let mut ref_logits = device
+            .feed(suffix_with_pending, 260, HeadRows::Last)
+            .expect("ref suffix");
+        let mut ref_greedy = Vec::with_capacity(8);
+        for pos in (full_prompt.len()..).take(8) {
+            let next = argmax(ref_logits.last().unwrap());
+            ref_greedy.push(next);
+            let mut step_out = device
+                .feed(&[next], pos, HeadRows::Last)
+                .expect("ref decode");
+            ref_logits.append(&mut step_out);
+        }
+
+        // 2. Prefix run -> single-plane SessionParkStore save -> Samsung 990 PRO NVMe spill ->
+        //    full device.reset() -> cold NVMe promotion -> continuation + greedy decode!
+        let spill_dir = temp_nvme_dir("raon1-real-q4km-r2");
+        let blk_bytes = 147_456u64;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Eager),
+            semantic_anchors: true,
+            max_entries: 4,
+            gdn_budget_bytes: 256 * 1024 * 1024,
+            // Hold at most 4 blocks in HostRam so >= 10 of the 14 MLA blocks spill to NVMe!
+            park_budget_bytes: 4 * (blk_bytes + 512),
+            nvme_dir: Some(spill_dir.clone()),
+            nvme_max_bytes: Some(64 * 1024 * 1024),
+            ..SessionParkConfig::default()
+        };
+        device.reset().expect("reset before park");
+        device
+            .feed(&anchor_key[..260], 0, HeadRows::None)
+            .expect("park prefix 260");
+
+        let mut store = {
+            let io = device.shortlist_io();
+            let (state, stream) = device.step_state();
+            let mut s = SessionParkStore::from_step_state_config(
+                io.ctx,
+                state,
+                device.weights_header(),
+                &text_ident,
+                &device.position_encoding(),
+                cfg,
+            )
+            .expect("from_step_state_config");
+            assert!(s.is_single_plane());
+            assert_eq!(s.full_block_bytes(), 147_456);
+            let cancel = AtomicBool::new(false);
+            assert!(
+                s.save_loop_step_anchor(
+                    io.ctx,
+                    stream,
+                    state,
+                    anchor_key,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                )
+                .expect("save raon1 anchor")
+            );
+            s
+        };
+        let snap_after_save = store.telemetry_arc().snapshot();
+        assert_eq!(snap_after_save.block_writes_total, 14);
+        assert!(
+            snap_after_save.parked_blocks_nvme >= 10,
+            "expected >= 10 single-plane MLA blocks spilled to NVMe, got {snap_after_save:?}"
+        );
+
+        // Wipe all 7 MLA planes + 18 DeltaNet rings/records to zero before cold NVMe promote!
+        device.reset().expect("wipe device before cold promote");
+        {
+            let io = device.shortlist_io();
+            let (state, stream) = device.step_state();
+            let restored = store
+                .restore_loop_step_anchor(
+                    io.ctx,
+                    stream,
+                    state,
+                    &full_prompt,
+                    full_prompt.len() - 1,
+                )
+                .expect("cold restore raon1 anchor");
+            assert_eq!(restored, anchor_key.len());
+        }
+        device.clear_cursor();
+        let snap_after_restore = store.telemetry_arc().snapshot();
+        assert!(snap_after_restore.restore_count_nvme >= 10);
+        assert_eq!(
+            store.prefix_report().tier.source,
+            crate::sched::job::PrefixSource::Disk
+        );
+
+        let mut got_logits = device
+            .feed(suffix_with_pending, 260, HeadRows::Last)
+            .expect("restored suffix");
+        let mut got_greedy = Vec::with_capacity(8);
+        for got_pos in (full_prompt.len()..).take(8) {
+            let next = argmax(got_logits.last().unwrap());
+            got_greedy.push(next);
+            let mut step_out = device
+                .feed(&[next], got_pos, HeadRows::Last)
+                .expect("restored decode");
+            got_logits.append(&mut step_out);
+        }
+
+        assert_eq!(
+            got_greedy, ref_greedy,
+            "greedy continuation after cold NVMe single-plane MLA promote must match exactly"
+        );
+        assert_eq!(got_logits.len(), ref_logits.len());
+        for (step_idx, (got_row, ref_row)) in got_logits.iter().zip(&ref_logits).enumerate() {
+            let got_bits: Vec<u32> = got_row.iter().map(|v| v.to_bits()).collect();
+            let ref_bits: Vec<u32> = ref_row.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                got_bits, ref_bits,
+                "logits bit mismatch at continuation step {step_idx}"
+            );
+        }
+
+        store.clear_all_anchors_for_test();
+        assert_eq!(store.chunk_refcount_len(), 0);
+        let _ = std::fs::remove_dir_all(&spill_dir);
     }
 }

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "native-cuda")]
-use super::chunk_identity::encode_kv_format_tag;
+use super::chunk_identity::{encode_kv_format_tag, encode_optional_kv_format_tag};
 use super::peer_tier::PeerTierConfig;
 #[cfg(feature = "native-cuda")]
 use super::peer_tier::{PeerKvTier, PeerTierTelemetry, SpilledPeerBlock};
@@ -184,12 +184,13 @@ pub(crate) struct BlockSlice {
 
 /// KV-format-agnostic byte layout of block-partitioned KV planes `[n_kv_head][capacity][cell_bytes]`.
 ///
-/// Covers 2 planes (`[KCodes, VCodes]` for float formats), 3 planes (asymmetric float + quantized),
+/// Covers single-plane latent caches (`[KCodes]` for float or `[KCodes, KScales]` for quantized),
+/// 2 planes (`[KCodes, VCodes]` for float formats), 3 planes (asymmetric float + quantized),
 /// or 4 planes (`[KCodes, KScales, VCodes, VScales]` for quantized formats).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlockPlaneLayout {
     k_format: KvFormat,
-    v_format: KvFormat,
+    v_format: Option<KvFormat>,
     shape: KvRowShape,
     capacity: usize,
     block_tokens: usize,
@@ -248,6 +249,27 @@ impl BlockPlaneLayout {
         capacity: usize,
         block_tokens: usize,
     ) -> Result<Self, EngError> {
+        Self::from_formats(k_format, Some(v_format), shape, capacity, block_tokens)
+    }
+
+    /// Builds a validated single-plane layout (`value_buffer == None`, e.g. MLA latent cache).
+    pub(crate) fn single_plane(
+        k_format: KvFormat,
+        shape: KvRowShape,
+        capacity: usize,
+        block_tokens: usize,
+    ) -> Result<Self, EngError> {
+        Self::from_formats(k_format, None, shape, capacity, block_tokens)
+    }
+
+    /// Builds a validated layout for `k_format` and optional `v_format`.
+    pub(crate) fn from_formats(
+        k_format: KvFormat,
+        v_format: Option<KvFormat>,
+        shape: KvRowShape,
+        capacity: usize,
+        block_tokens: usize,
+    ) -> Result<Self, EngError> {
         let n_kv_head =
             usize::try_from(shape.heads_kv).map_err(|_| bad_request("heads_kv overflows usize"))?;
         let head_dim =
@@ -264,9 +286,11 @@ impl BlockPlaneLayout {
         }
 
         let (k_code_cell, k_scale_cell) = plane_cell_bytes(k_format, shape, n_kv_head)?;
-        let (v_code_cell, v_scale_cell) = plane_cell_bytes(v_format, shape, n_kv_head)?;
+        let v_cells = v_format
+            .map(|vf| plane_cell_bytes(vf, shape, n_kv_head))
+            .transpose()?;
 
-        let mut planes = Vec::with_capacity(4);
+        let mut planes = Vec::with_capacity(if v_cells.is_some() { 4 } else { 2 });
         push_plane(
             &mut planes,
             PlaneRole::KCodes,
@@ -283,21 +307,23 @@ impl BlockPlaneLayout {
                 capacity,
             )?;
         }
-        push_plane(
-            &mut planes,
-            PlaneRole::VCodes,
-            v_code_cell,
-            n_kv_head,
-            capacity,
-        )?;
-        if v_scale_cell > 0 {
+        if let Some((v_code_cell, v_scale_cell)) = v_cells {
             push_plane(
                 &mut planes,
-                PlaneRole::VScales,
-                v_scale_cell,
+                PlaneRole::VCodes,
+                v_code_cell,
                 n_kv_head,
                 capacity,
             )?;
+            if v_scale_cell > 0 {
+                push_plane(
+                    &mut planes,
+                    PlaneRole::VScales,
+                    v_scale_cell,
+                    n_kv_head,
+                    capacity,
+                )?;
+            }
         }
 
         Ok(Self {
@@ -324,7 +350,7 @@ impl BlockPlaneLayout {
         self.k_format
     }
 
-    pub(crate) fn v_format(&self) -> KvFormat {
+    pub(crate) fn v_format(&self) -> Option<KvFormat> {
         self.v_format
     }
 
@@ -349,7 +375,7 @@ impl BlockPlaneLayout {
         if capacity == self.capacity {
             return Ok(self.clone());
         }
-        Self::new(
+        Self::from_formats(
             self.k_format,
             self.v_format,
             self.shape,
@@ -1536,9 +1562,10 @@ impl DormantRecallStage {
             return Ok(());
         }
         self.drain_pinned_if_pending()?;
-        let next = self.sessions.remove(&session_id).ok_or_else(|| {
-            bad_request(format!("unknown dormant stage session_id {session_id}"))
-        })?;
+        let next = self
+            .sessions
+            .remove(&session_id)
+            .ok_or_else(|| bad_request(format!("unknown dormant stage session_id {session_id}")))?;
         let prev = SessionStageState {
             tracker: std::mem::replace(&mut self.tracker, next.tracker),
             parked: std::mem::replace(&mut self.parked, next.parked),
@@ -2825,15 +2852,17 @@ fn verify_payload_digest(payload: &ParkedPayload) -> Result<(), EngError> {
 }
 
 #[cfg(feature = "native-cuda")]
-fn profile_for(k_format: KvFormat, v_format: KvFormat) -> ParkProfile {
+fn profile_for(k_format: KvFormat, v_format: Option<KvFormat>) -> ParkProfile {
     match (k_format, v_format) {
-        (
+        (KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32, None)
+        | (
             KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32,
-            KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32,
+            Some(KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32),
         ) => ParkProfile::F16,
-        (
+        (KvFormat::Int8 { .. } | KvFormat::Int4 { .. } | KvFormat::Affine8 { .. }, None)
+        | (
             KvFormat::Int8 { .. } | KvFormat::Int4 { .. } | KvFormat::Affine8 { .. },
-            KvFormat::Int8 { .. } | KvFormat::Int4 { .. } | KvFormat::Affine8 { .. },
+            Some(KvFormat::Int8 { .. } | KvFormat::Int4 { .. } | KvFormat::Affine8 { .. }),
         ) => ParkProfile::Q8,
         _ => ParkProfile::AsymmetricQ8KF16,
     }
@@ -2857,7 +2886,7 @@ fn block_park_key(
 
     let mut cfg_hasher = Sha256::new();
     cfg_hasher.update(encode_kv_format_tag(layout.k_format()));
-    cfg_hasher.update(encode_kv_format_tag(layout.v_format()));
+    cfg_hasher.update(encode_optional_kv_format_tag(layout.v_format()));
     cfg_hasher.update(layout.shape().heads_kv.to_le_bytes());
     cfg_hasher.update(layout.shape().head_dim.to_le_bytes());
     cfg_hasher.update((layout.capacity() as u64).to_le_bytes());
@@ -2946,6 +2975,54 @@ mod tests {
         assert_eq!(asym_q8_q4.num_planes(), 4);
         assert_eq!(asym_q8_q4.token_bytes(), 832);
         assert_eq!(asym_q8_q4.block_payload_bytes(128).unwrap(), 106_496);
+
+        let raon_mla_shape = KvRowShape {
+            heads_kv: 1,
+            head_dim: 576,
+        };
+        let mla_f16 =
+            BlockPlaneLayout::single_plane(KvFormat::F16, raon_mla_shape, 4096, 128).unwrap();
+        assert_eq!(mla_f16.v_format(), None);
+        assert_eq!(mla_f16.num_planes(), 1);
+        assert_eq!(mla_f16.token_bytes(), 1_152);
+        assert_eq!(mla_f16.block_payload_bytes(128).unwrap(), 147_456);
+        assert_eq!(mla_f16.with_capacity(8192).unwrap().v_format(), None);
+
+        let mla_q8 = BlockPlaneLayout::single_plane(int8_g32, raon_mla_shape, 4096, 128).unwrap();
+        assert_eq!(mla_q8.v_format(), None);
+        assert_eq!(mla_q8.num_planes(), 2);
+        assert_eq!(mla_q8.token_bytes(), 612);
+        assert_eq!(mla_q8.block_payload_bytes(128).unwrap(), 78_336);
+        let mla_q8_slices = mla_q8.slice_ranges(2, 128).unwrap();
+        assert_eq!(mla_q8_slices.len(), 2);
+        assert_eq!(
+            mla_q8_slices[0],
+            BlockSlice {
+                plane_idx: 0,
+                head_idx: 0,
+                byte_offset: 256 * 576,
+                byte_len: 128 * 576,
+            }
+        );
+        assert_eq!(
+            mla_q8_slices[1],
+            BlockSlice {
+                plane_idx: 1,
+                head_idx: 0,
+                byte_offset: 256 * 36,
+                byte_len: 128 * 36,
+            }
+        );
+        let codes: Vec<u8> = (0..(128 * 576)).map(|i| (i & 0xFF) as u8).collect();
+        let scales: Vec<u8> = (0..(128 * 36))
+            .map(|i| ((i * 3 + 1) & 0xFF) as u8)
+            .collect();
+        let packed = mla_q8.pack_block_slices(128, &[&codes, &scales]).unwrap();
+        assert_eq!(packed.len(), 78_336);
+        let unpacked = mla_q8.unpack_block_slices(128, &packed).unwrap();
+        assert_eq!(unpacked.len(), 2);
+        assert_eq!(unpacked[0], (0, 0, codes.as_slice()));
+        assert_eq!(unpacked[1], (1, 0, scales.as_slice()));
 
         let slices = q8.slice_ranges(8, 128).unwrap();
         assert_eq!(slices.len(), 8);
@@ -5245,7 +5322,12 @@ mod cuda_tests {
         };
         let fill_block = |bufs: &[DeviceBuffer], block_idx: usize, seed: u8| -> Vec<Vec<u8>> {
             let mut expected = Vec::new();
-            for (idx, s) in layout.slice_ranges(block_idx, 128).unwrap().iter().enumerate() {
+            for (idx, s) in layout
+                .slice_ranges(block_idx, 128)
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
                 let data: Vec<u8> = (0..s.byte_len)
                     .map(|i| seed.wrapping_add(((i + idx * 17) % 251) as u8))
                     .collect();
@@ -5272,11 +5354,31 @@ mod cuda_tests {
         let exp_s0 = fill_block(&bufs_s0, 1, 0x57);
         stage.tracker_mut().seed_hot(256);
         stage
-            .demote_block_at(&ctx, &compute_stream, &planes_s0, 512, 0, 0, 128, shared_cid, true)
+            .demote_block_at(
+                &ctx,
+                &compute_stream,
+                &planes_s0,
+                512,
+                0,
+                0,
+                128,
+                shared_cid,
+                true,
+            )
             .unwrap();
         stage.tracker_mut().mark_capped(0, shared_cid);
         stage
-            .demote_block_at(&ctx, &compute_stream, &planes_s0, 512, 1, 1, 128, s0_cid, true)
+            .demote_block_at(
+                &ctx,
+                &compute_stream,
+                &planes_s0,
+                512,
+                1,
+                1,
+                128,
+                s0_cid,
+                true,
+            )
             .unwrap();
         stage.tracker_mut().mark_capped(1, s0_cid);
 
@@ -5287,14 +5389,37 @@ mod cuda_tests {
         let exp_s1 = fill_block(&bufs_s1, 1, 0x99);
         stage.tracker_mut().seed_hot(256);
         stage
-            .demote_block_at(&ctx, &compute_stream, &planes_s1, 512, 0, 0, 128, shared_cid, true)
+            .demote_block_at(
+                &ctx,
+                &compute_stream,
+                &planes_s1,
+                512,
+                0,
+                0,
+                128,
+                shared_cid,
+                true,
+            )
             .unwrap();
         stage.tracker_mut().mark_capped(0, shared_cid);
         stage
-            .demote_block_at(&ctx, &compute_stream, &planes_s1, 512, 1, 1, 128, s1_cid, true)
+            .demote_block_at(
+                &ctx,
+                &compute_stream,
+                &planes_s1,
+                512,
+                1,
+                1,
+                128,
+                s1_cid,
+                true,
+            )
             .unwrap();
         stage.tracker_mut().mark_capped(1, s1_cid);
-        assert!(stage.nvme_write_bytes() > 0, "cross-session RAM eviction must spill to NVMe");
+        assert!(
+            stage.nvme_write_bytes() > 0,
+            "cross-session RAM eviction must spill to NVMe"
+        );
 
         // Recall Session 1's private block 1 and verify bitwise parity.
         let plan_s1 = RecallPlan {
@@ -5306,11 +5431,25 @@ mod cuda_tests {
             capped_blocks: 1,
         };
         stage
-            .execute_plan_at(&ctx, &compute_stream, &planes_s1, 512, 256, &plan_s1, |b| b, |b| b, true, true)
+            .execute_plan_at(
+                &ctx,
+                &compute_stream,
+                &planes_s1,
+                512,
+                256,
+                &plan_s1,
+                |b| b,
+                |b| b,
+                true,
+                true,
+            )
             .unwrap();
         for (idx, s) in layout.slice_ranges(1, 128).unwrap().iter().enumerate() {
             let mut got = vec![0u8; s.byte_len];
-            planes_s1[s.plane_idx].0.read_at(&compute_stream, s.byte_offset, &mut got).unwrap();
+            planes_s1[s.plane_idx]
+                .0
+                .read_at(&compute_stream, s.byte_offset, &mut got)
+                .unwrap();
             assert_eq!(got, exp_s1[idx], "session 1 block 1 mismatch");
         }
 
@@ -5328,18 +5467,44 @@ mod cuda_tests {
             capped_blocks: 0,
         };
         stage
-            .execute_plan_at(&ctx, &compute_stream, &planes_s0, 512, 256, &plan_s0, |b| b, |b| b, true, true)
+            .execute_plan_at(
+                &ctx,
+                &compute_stream,
+                &planes_s0,
+                512,
+                256,
+                &plan_s0,
+                |b| b,
+                |b| b,
+                true,
+                true,
+            )
             .unwrap();
         for (idx, s) in layout.slice_ranges(0, 128).unwrap().iter().enumerate() {
             let mut got = vec![0u8; s.byte_len];
-            planes_s0[s.plane_idx].0.read_at(&compute_stream, s.byte_offset, &mut got).unwrap();
-            assert_eq!(got, exp_shared[idx], "session 0 shared prefix block 0 corrupted after session 1 drop");
+            planes_s0[s.plane_idx]
+                .0
+                .read_at(&compute_stream, s.byte_offset, &mut got)
+                .unwrap();
+            assert_eq!(
+                got, exp_shared[idx],
+                "session 0 shared prefix block 0 corrupted after session 1 drop"
+            );
         }
         for (idx, s) in layout.slice_ranges(1, 128).unwrap().iter().enumerate() {
             let mut got = vec![0u8; s.byte_len];
-            planes_s0[s.plane_idx].0.read_at(&compute_stream, s.byte_offset, &mut got).unwrap();
-            assert_eq!(got, exp_s0[idx], "session 0 private block 1 clobbered by session 1 NVMe spill");
+            planes_s0[s.plane_idx]
+                .0
+                .read_at(&compute_stream, s.byte_offset, &mut got)
+                .unwrap();
+            assert_eq!(
+                got, exp_s0[idx],
+                "session 0 private block 1 clobbered by session 1 NVMe spill"
+            );
         }
-        assert!(stage.nvme_read_bytes() > 0, "session 0 recall must read cascaded blocks from NVMe");
+        assert!(
+            stage.nvme_read_bytes() > 0,
+            "session 0 recall must read cascaded blocks from NVMe"
+        );
     }
 }

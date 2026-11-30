@@ -35,6 +35,14 @@ pub(crate) struct VisitStateSpec {
 pub(crate) struct State<B = DefaultBuffer> {
     rows: usize,
     #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(
+            dead_code,
+            reason = "recurrent slot count used by CUDA session parking"
+        )
+    )]
+    recurrent_slots: usize,
+    #[cfg_attr(
         not(feature = "native-cuda"),
         expect(dead_code, reason = "recurrent kind metadata used by CUDA snapshots")
     )]
@@ -110,6 +118,7 @@ impl<B> State<B> {
 
         Ok(Self {
             rows: layout.rows(),
+            recurrent_slots: rec.slots,
             recurrent_kind,
             position_encoding: layout.position_encoding().cloned(),
             visit_meta,
@@ -123,6 +132,24 @@ impl<B> State<B> {
     /// The number of sequence positions the carried state supports.
     pub(crate) fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Number of recurrent mixer slots carried by this state.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(dead_code, reason = "slot count accessor used on CUDA and tests")
+    )]
+    pub(crate) fn recurrent_slots(&self) -> usize {
+        self.recurrent_slots
+    }
+
+    /// Number of attention visit slots carried by this state.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(dead_code, reason = "slot count accessor used on CUDA and tests")
+    )]
+    pub(crate) fn attention_slots(&self) -> usize {
+        self.visit_meta.len()
     }
 
     /// Per-visit metadata for attention slot `slot`.
@@ -188,11 +215,7 @@ impl<B> State<B> {
     /// Queues zeros for the carried running state alone, leaving position-addressed KV cache
     /// planes intact so a later request can restore a kept prefix.
     #[cfg_attr(
-        not(all(
-            feature = "native-metal",
-            target_os = "macos",
-            target_arch = "aarch64"
-        )),
+        not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
         allow(dead_code, reason = "called by native Metal warm prefix restoration")
     )]
     pub(crate) fn reset_running_on<D: Device<Buffer = B>>(
@@ -1236,23 +1259,25 @@ impl State {
     #[cfg(feature = "native-cuda")]
     fn span_buffer(&self, target: SpanTarget) -> Result<&DefaultBuffer, EngError> {
         match target {
-            SpanTarget::Ring => self
-                .ring
-                .as_ref()
-                .ok_or_else(|| EngError::BadRequest("step state restore: missing ring buffer".into())),
+            SpanTarget::Ring => self.ring.as_ref().ok_or_else(|| {
+                EngError::BadRequest("step state restore: missing ring buffer".into())
+            }),
             SpanTarget::Record => self.record.as_ref().ok_or_else(|| {
                 EngError::BadRequest("step state restore: missing record buffer".into())
             }),
             SpanTarget::Key(visit) => self.keys.get(visit).ok_or_else(|| {
                 EngError::BadRequest(format!("step state restore: missing key plane {visit}"))
             }),
-            SpanTarget::Value(visit) => self
-                .values
-                .get(visit)
-                .and_then(|v| v.as_ref())
-                .ok_or_else(|| {
-                    EngError::BadRequest(format!("step state restore: missing value plane {visit}"))
-                }),
+            SpanTarget::Value(visit) => {
+                self.values
+                    .get(visit)
+                    .and_then(|v| v.as_ref())
+                    .ok_or_else(|| {
+                        EngError::BadRequest(format!(
+                            "step state restore: missing value plane {visit}"
+                        ))
+                    })
+            }
         }
     }
 }
@@ -2361,7 +2386,13 @@ mod tests {
                 .step(&aborted, &ctx, &copy_stream, &mut stage, 1, false)
                 .expect("step 1");
             assert!(!done_early, "single 4 KiB chunk should not finish snapshot");
-            imp2.abort(&aborted, &copy_stream, &compute_stream, &handoff, &mut stage);
+            imp2.abort(
+                &aborted,
+                &copy_stream,
+                &compute_stream,
+                &handoff,
+                &mut stage,
+            );
             assert!(!stage.slots[0].is_pending());
             assert!(!stage.slots[1].is_pending());
             let after_abort = aborted
@@ -2533,10 +2564,18 @@ mod tests {
 
             let (ring_buf, rec_buf) = state.delta_buffers().expect("delta");
             ring_buf
-                .write_at_enqueue(&stream, 0, &seeded_bytes(ring_buf.bytes(), case.base_seed + 1))
+                .write_at_enqueue(
+                    &stream,
+                    0,
+                    &seeded_bytes(ring_buf.bytes(), case.base_seed + 1),
+                )
                 .expect("write ring");
             rec_buf
-                .write_at_enqueue(&stream, 0, &seeded_bytes(rec_buf.bytes(), case.base_seed + 2))
+                .write_at_enqueue(
+                    &stream,
+                    0,
+                    &seeded_bytes(rec_buf.bytes(), case.base_seed + 2),
+                )
                 .expect("write rec");
             for (visit, &has_v) in case.visits_have_v.iter().enumerate() {
                 let k_buf = state.key_buffer(visit).expect("k_buf");

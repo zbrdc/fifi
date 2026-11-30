@@ -169,6 +169,13 @@ pub(crate) fn encode_kv_format_tag(fmt: KvFormat) -> [u8; 9] {
     out
 }
 
+pub(crate) fn encode_optional_kv_format_tag(fmt: Option<KvFormat>) -> [u8; 9] {
+    match fmt {
+        Some(f) => encode_kv_format_tag(f),
+        None => [0u8; 9],
+    }
+}
+
 /// Geometry and RoPE parameters hashed into `rope_and_layout_digest`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RopeAndLayoutSpec {
@@ -188,10 +195,21 @@ pub(crate) struct RopeAndLayoutSpec {
 
 impl RopeAndLayoutSpec {
     pub(crate) fn digest(&self) -> [u8; 32] {
+        self.digest_optional_v(true)
+    }
+
+    /// Computes a domain-separated layout digest for single-plane attention (`value_buffer == None`).
+    pub(crate) fn digest_single_plane(&self) -> [u8; 32] {
+        self.digest_optional_v(false)
+    }
+
+    pub(crate) fn digest_optional_v(&self, include_v: bool) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(ROPE_LAYOUT_DOMAIN);
         h.update(encode_kv_format_tag(self.k_format));
-        h.update(encode_kv_format_tag(self.v_format));
+        h.update(encode_optional_kv_format_tag(
+            include_v.then_some(self.v_format),
+        ));
         h.update((self.heads_kv as u64).to_le_bytes());
         h.update((self.head_dim as u64).to_le_bytes());
         h.update((self.block_tokens as u64).to_le_bytes());
@@ -798,5 +816,28 @@ mod tests {
             ),
             gdn_zero_basis()
         );
+    }
+
+    #[test]
+    fn single_plane_rope_layout_digest_is_domain_separated_from_two_plane() {
+        assert_eq!(encode_optional_kv_format_tag(None), [0u8; 9]);
+        assert_ne!(encode_optional_kv_format_tag(Some(KvFormat::F16)), [0u8; 9]);
+        let spec = RopeAndLayoutSpec {
+            k_format: KvFormat::F16,
+            v_format: KvFormat::F16,
+            heads_kv: 1,
+            head_dim: 576,
+            block_tokens: 128,
+            attend_slots: 7,
+            delta_slots: 18,
+            rot_dims: 64,
+            rope_sections: [0; 4],
+            freq_base: 10_000.0,
+            rope_factor: 1.0,
+            original_context: 0,
+        };
+        assert_eq!(spec.digest(), spec.digest_optional_v(true));
+        assert_eq!(spec.digest_single_plane(), spec.digest_optional_v(false));
+        assert_ne!(spec.digest(), spec.digest_single_plane());
     }
 }

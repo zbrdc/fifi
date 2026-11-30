@@ -31,6 +31,7 @@ use crate::{
             DecodeSession, Kept, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper,
             check_prompt, shadow_block_lcp_enabled,
         },
+        session_park::{AnchorKind, SessionParkStore, SessionParkTelemetry, merge_park_catalog},
     },
     sched::{
         job::{DormantReport, PrefixReport, PrefixTier},
@@ -129,6 +130,7 @@ pub(crate) struct PooledStepHost<D: PooledDeviceStep> {
     prefix_lookup: PrefixReport,
     shape: SnapshotShape,
     disk: Option<HostStoreDisk>,
+    park: Option<SessionParkStore>,
     prefix_tier: PrefixTier,
     active_h2d: Option<AsyncSnapshotImport>,
 }
@@ -288,28 +290,35 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
     }
 
     fn prefix_catalog(&self) -> Vec<PrefixCatalogEntry> {
-        if !self.has_prefix() {
-            return Vec::new();
-        }
-        let mut entries = self
-            .prefix
-            .catalog_for_path_with_bytes(&(), |snap| (None, snap.payload_bytes()));
-        if let Some(disk) = &self.disk {
-            let max_positions = self.stepper.device().ceiling_cells();
-            for (key, bytes) in disk.verified_catalog_entries(max_positions) {
-                if entries.iter().any(|ram| ram.key.as_ref() == key.as_ref()) {
-                    continue;
+        let mut entries = if self.has_prefix() {
+            let mut out = self
+                .prefix
+                .catalog_for_path_with_bytes(&(), |snap| (None, snap.payload_bytes()));
+            if let Some(disk) = &self.disk {
+                let max_positions = self.stepper.device().ceiling_cells();
+                for (key, bytes) in disk.verified_catalog_entries(max_positions) {
+                    if out.iter().any(|ram| ram.key.as_ref() == key.as_ref()) {
+                        continue;
+                    }
+                    let nvme_ms = disk.estimate_read_ms(bytes);
+                    out.push(PrefixCatalogEntry {
+                        key,
+                        pinned: false,
+                        restore_ms_hint: Some(nvme_ms),
+                        restore_bytes: bytes,
+                    });
                 }
-                let nvme_ms = disk.estimate_read_ms(bytes);
-                entries.push(PrefixCatalogEntry {
-                    key,
-                    pinned: false,
-                    restore_ms_hint: Some(nvme_ms),
-                    restore_bytes: bytes,
-                });
             }
-        }
+            out
+        } else {
+            Vec::new()
+        };
+        merge_park_catalog(&mut entries, self.park.as_ref());
         entries
+    }
+
+    fn has_disk_tier(&self) -> bool {
+        self.disk.is_some()
     }
 
     fn save_prefix(
@@ -486,6 +495,81 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.prefix.longest_candidate_len(prompt, &()).unwrap_or(0)
     }
 
+    fn session_parking_armed(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(SessionParkStore::session_parking_armed)
+    }
+
+    fn semantic_anchors_armed(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(SessionParkStore::semantic_anchors_armed)
+    }
+
+    fn peek_semantic_anchor_len(&self, prompt: &[u32], limit: usize) -> usize {
+        self.park
+            .as_ref()
+            .map_or(0, |p| p.longest_match_len(prompt, limit))
+    }
+
+    fn save_semantic_anchor(
+        &mut self,
+        _st: &DecodeSession,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        self.require_healthy(
+            D::OPERATION,
+            "cannot save semantic anchor on failed pooled session",
+        )?;
+        let Some(park) = self.park.as_mut() else {
+            return Ok(false);
+        };
+        if self.stepper.fed() + 1 != key.len() {
+            return Ok(false);
+        }
+        let dev = self.stepper.device();
+        let (Some((state, stream)), Some(io)) = (dev.step_state(), dev.shortlist_io()) else {
+            return Ok(false);
+        };
+        park.save_loop_step_anchor(io.ctx, stream, state, key, kind, cancel)
+    }
+
+    fn restore_semantic_anchor(
+        &mut self,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        let Some(park) = self.park.as_mut() else {
+            return Ok(0);
+        };
+        let restore_res = {
+            let dev = self.stepper.device();
+            match (dev.step_state(), dev.shortlist_io()) {
+                (Some((state, stream)), Some(io)) => {
+                    park.restore_loop_step_anchor(io.ctx, stream, state, prompt, limit)
+                }
+                _ => Ok(0),
+            }
+        };
+        let n = restore_res.inspect_err(|_| {
+            let _ = self.stepper.reset();
+        })?;
+        if n > 0 {
+            self.stepper.device_mut().after_state_import();
+            self.stepper.set_restored_pos(n - 1);
+            st.apply_restored_prefix(&prompt[..n]);
+        }
+        Ok(n)
+    }
+
+    fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
+        self.park.as_ref().map(SessionParkStore::telemetry_arc)
+    }
+
     fn begin_part_h2d_restore(
         &mut self,
         part: &mut Self::Part,
@@ -606,6 +690,16 @@ pub(crate) fn pooled_reuse_gguf_disk<D: PooledDeviceStep>(
     } else {
         None
     };
+    let park = match (device.step_state(), device.shortlist_io()) {
+        (Some((state, _)), Some(io)) => SessionParkStore::from_step_state_env(
+            io.ctx,
+            state,
+            header,
+            text_identity,
+            position_encoding,
+        )?,
+        _ => None,
+    };
     let mut host = PooledStepHost {
         stepper: DeviceStepper::over(device),
         eos: Arc::from(eos),
@@ -615,6 +709,7 @@ pub(crate) fn pooled_reuse_gguf_disk<D: PooledDeviceStep>(
         prefix_lookup: PrefixReport::default(),
         shape,
         disk,
+        park,
         prefix_tier: PrefixTier::default(),
         active_h2d: None,
     };
