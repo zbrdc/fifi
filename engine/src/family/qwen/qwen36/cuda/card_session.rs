@@ -1199,6 +1199,13 @@ impl ExecutorOps for Q36CudaStep {
             Self::Cards(session) => session.background_drain(),
         }
     }
+
+    fn has_disk_tier(&self) -> bool {
+        match self {
+            Self::Single(step) => step.has_disk_tier(),
+            Self::Cards(session) => session.has_disk_tier(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -786,6 +786,12 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         }
     }
 
+    fn has_disk_tier(&self) -> bool {
+        self.reuse
+            .as_ref()
+            .is_some_and(|reuse| reuse.disk_tier.is_some())
+    }
+
     fn prefix_limits(&self) -> StoreLimits {
         match &self.reuse {
             Some(reuse) => reuse.limits,
@@ -1231,6 +1237,12 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         }
     }
 
+    fn has_disk_tier(&self) -> bool {
+        self.reuse
+            .as_ref()
+            .is_some_and(|reuse| reuse.disk_tier.is_some())
+    }
+
     fn prefix_limits(&self) -> StoreLimits {
         match &self.reuse {
             Some(reuse) => reuse.limits,
@@ -1541,6 +1553,13 @@ where
         match self {
             Self::Plain(a) => a.background_drain(),
             Self::Spec(b) => b.background_drain(),
+        }
+    }
+
+    fn has_disk_tier(&self) -> bool {
+        match self {
+            Self::Plain(a) => a.has_disk_tier(),
+            Self::Spec(b) => b.has_disk_tier(),
         }
     }
 

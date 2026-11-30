@@ -1872,6 +1872,10 @@ impl ExecutorOps for Q36Executor {
         self.drain_disk();
     }
 
+    fn has_disk_tier(&self) -> bool {
+        self.disk.is_some()
+    }
+
     /// Evicts ONE LRU entry of the engine's store per the incremental denial order of the radix
     /// compression: dead tips first (they never match the next turn), then redundant single-chain
     /// interior anchors, then anchor leaves, then branch points (a shared header), oldest within

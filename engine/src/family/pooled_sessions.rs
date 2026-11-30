@@ -1920,7 +1920,10 @@ impl<E: PartHost> PooledSessions<E> {
                     0,
                 );
             }
-            if legacy_len == 0 && ExecutorOps::prefix_report(&self.step).is_none() {
+            if legacy_len == 0
+                && !ExecutorOps::has_disk_tier(&self.step)
+                && ExecutorOps::prefix_report(&self.step).is_none()
+            {
                 self.last_restore_semantic = true;
                 return Ok(0);
             }
@@ -2423,16 +2426,19 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         key: &[u32],
         kind: SaveKind,
     ) -> Result<bool> {
-        // The entry is exported from the part the step runs, so the session's part must be it.
-        // The store takes a cache of any size of the same form, so a session below the whole
-        // context saves too.
-        let resident = self
-            .resident
-            .as_ref()
-            .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot));
-        if !resident {
+        // The entry is exported from the part the step runs. Deferred save points (flushed on a
+        // later tick after sibling sessions decoded) activate `st.slot` first so durable saves are
+        // never silently dropped just because another session ran in between.
+        let has_state = self.single
+            || self
+                .resident
+                .as_ref()
+                .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot))
+            || st.slot.inner.borrow().part.is_some();
+        if !has_state {
             return Ok(false);
         }
+        self.activate(&st.slot)?;
         ExecutorOps::save_prefix(&mut self.step, &st.core, key, kind)
     }
 
@@ -2855,13 +2861,14 @@ mod tests {
         free_bytes: Option<u64>,
         parking_armed: bool,
         anchoring_armed: bool,
+        disk_tier: bool,
+        disk_entries: Vec<Vec<u32>>,
         fail_anchor_plan: bool,
         anchors: Vec<(Vec<u32>, AnchorKind)>,
         telemetry: Option<Arc<SessionParkTelemetry>>,
         evict_max_cells: usize,
         evicted_cells: usize,
         evict_trained_ceiling: Option<usize>,
-        disk_tier: bool,
         async_h2d_report: Option<crate::sched::job::PrefixReport>,
     }
 
@@ -2885,13 +2892,14 @@ mod tests {
                 free_bytes: None,
                 parking_armed: false,
                 anchoring_armed: false,
+                disk_tier: false,
+                disk_entries: Vec::new(),
                 fail_anchor_plan: false,
                 anchors: Vec::new(),
                 telemetry: None,
                 evict_max_cells: 0,
                 evicted_cells: 0,
                 evict_trained_ceiling: None,
-                disk_tier: false,
                 async_h2d_report: None,
             }
         }
@@ -2964,24 +2972,38 @@ mod tests {
 
         fn boundary(&mut self, _st: &mut DecodeSession) {}
 
+        fn has_disk_tier(&self) -> bool {
+            self.disk_tier
+        }
+
         fn save_prefix(
             &mut self,
             _st: &DecodeSession,
-            _key: &[u32],
+            key: &[u32],
             _kind: crate::family::session::SaveKind,
         ) -> Result<bool> {
             self.staged = true;
             self.saved.push(self.running.cells);
+            if self.disk_tier {
+                self.disk_entries.push(key.to_vec());
+            }
             Ok(true)
         }
 
         fn restore_prefix(&mut self, _st: &mut DecodeSession, prompt: &[u32]) -> Result<usize> {
             self.restored.push(self.running.cells);
+            if self.disk_tier {
+                let limit = prompt.len().saturating_sub(1);
+                let best = self
+                    .disk_entries
+                    .iter()
+                    .filter(|k| !k.is_empty() && k.len() <= limit && prompt.starts_with(k))
+                    .map(Vec::len)
+                    .max()
+                    .unwrap_or(0);
+                return Ok(best);
+            }
             Ok(prompt.len() - 1)
-        }
-
-        fn has_disk_tier(&self) -> bool {
-            self.disk_tier
         }
 
         fn prefix_report(&self) -> Option<crate::sched::job::PrefixReport> {
@@ -5101,5 +5123,127 @@ mod tests {
         assert_eq!(report.tier.disk_bytes, 109_427_200);
         assert_eq!(report.tier.disk_ms, 156);
         assert_eq!(report.hit, crate::sched::job::PrefixHit::Tip);
+    }
+
+    #[test]
+    fn auto_parking_with_disk_tier_uses_ram_anchor_then_falls_back_to_disk_then_cold() {
+        let mut fake = Fake::new(false);
+        fake.parking_armed = true;
+        fake.anchoring_armed = true;
+        fake.disk_tier = true;
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            ..Default::default()
+        });
+        fake.telemetry = Some(Arc::clone(&tel));
+        let (mut engine, mut s1) =
+            PooledSessions::new(fake, DecodeSession::default(), 2, false).expect("engine");
+        assert!(engine.session_parking_armed());
+        assert!(engine.semantic_anchors_armed());
+        assert!(engine.has_disk_tier());
+
+        // Turn 1: prefill 6 tokens, save BOTH durable prefix (NVMe) and RAM semantic anchor.
+        let p1 = vec![10u32, 11, 12, 13, 14, 15];
+        let save_key = &p1[..5];
+        engine
+            .reset_for_request(&mut s1, p1.len(), Some(4), true)
+            .expect("reset s1");
+        engine.prefill(&mut s1, &p1).expect("prefill s1");
+        assert!(
+            engine
+                .save_prefix(&s1, save_key, SaveKind::Tip)
+                .expect("durable save"),
+            "Auto parking with disk tier must allow durable save_prefix"
+        );
+        assert!(
+            engine
+                .save_semantic_anchor(&s1, save_key, AnchorKind::TurnPreThink, &AtomicBool::new(false))
+                .expect("semantic anchor"),
+            "Auto parking with disk tier must also keep semantic anchor saves operational"
+        );
+        assert_eq!(engine.step.disk_entries.len(), 1);
+        assert_eq!(engine.step.anchors.len(), 1);
+
+        // Turn 2 (RAM anchor hit): matching prompt restores from RAM anchor without hitting disk.
+        let restored_before = engine.step.restored.len();
+        let mut s2 = engine.new_session().expect("s2");
+        let p2 = vec![10u32, 11, 12, 13, 14, 20];
+        engine
+            .reset_for_request(&mut s2, p2.len(), Some(4), true)
+            .expect("reset s2");
+        let hit_ram = engine
+            .restore_prefix_under(&mut s2, &p2, save_key.len())
+            .expect("ram hit");
+        assert_eq!(hit_ram, save_key.len(), "RAM anchor hit must restore prefix");
+        assert_eq!(
+            engine.step.restored.len(),
+            restored_before,
+            "RAM anchor hit must not fall through to disk restore"
+        );
+
+        // Turn 3 (cold restart: RAM anchors cleared, NVMe disk entry remains): falls back to disk!
+        engine.step.anchors.clear();
+        let mut s3 = engine.new_session().expect("s3");
+        engine
+            .reset_for_request(&mut s3, p2.len(), Some(4), true)
+            .expect("reset s3");
+        let hit_disk = engine
+            .restore_prefix_under(&mut s3, &p2, save_key.len())
+            .expect("disk fallback");
+        assert_eq!(
+            hit_disk,
+            save_key.len(),
+            "RAM anchor miss with disk tier must fall back to NVMe disk restore"
+        );
+        assert_eq!(
+            engine.step.restored.len(),
+            restored_before + 1,
+            "disk fallback must invoke ExecutorOps::restore_prefix"
+        );
+
+        // Turn 4 (both RAM anchor miss and NVMe disk miss): falls back cleanly to cold prefill (0).
+        let unmatched = vec![99u32, 98, 97, 96, 95, 94];
+        engine
+            .reset_for_request(&mut s3, unmatched.len(), Some(4), true)
+            .expect("reset unmatched");
+        let cold = engine
+            .restore_prefix_under(&mut s3, &unmatched, 5)
+            .expect("cold fallback");
+        assert_eq!(cold, 0, "miss in both RAM and disk must fall back to cold prefill");
+    }
+
+    #[test]
+    fn deferred_save_prefix_activates_non_resident_session_instead_of_dropping() {
+        let mut fake = Fake::new(false);
+        fake.disk_tier = true;
+        let (mut engine, mut a) =
+            PooledSessions::new(fake, DecodeSession::default(), 2, false).expect("engine");
+        let mut b = engine.new_session().expect("b");
+
+        // Session B prefills to a save point (resident = B).
+        let prompt_b = vec![1u32, 2, 3, 4];
+        engine
+            .reset_for_request(&mut b, prompt_b.len(), Some(4), true)
+            .expect("reset b");
+        engine.prefill(&mut b, &prompt_b).expect("prefill b");
+
+        // Session A decodes on the same tick, swapping B out of `resident` (resident = A).
+        let prompt_a = vec![5u32, 6, 7];
+        engine
+            .reset_for_request(&mut a, prompt_a.len(), Some(4), false)
+            .expect("reset a");
+        engine.prefill(&mut a, &prompt_a).expect("prefill a");
+        let mut ga = generation(1);
+        let _ = engine.decode(&mut a, &mut ga).expect("decode a");
+
+        // Next tick flushes Session B's deferred save point: must activate B and persist!
+        assert!(
+            engine
+                .save_prefix(&b, &prompt_b[..3], SaveKind::Tip)
+                .expect("deferred save b"),
+            "deferred save_prefix on non-resident session B must activate B and save"
+        );
+        assert_eq!(engine.step.disk_entries, vec![vec![1u32, 2, 3]]);
     }
 }

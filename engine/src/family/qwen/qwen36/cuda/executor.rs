@@ -239,6 +239,10 @@ impl ExecutorOps for QwenResidentStep<'_> {
         self.drain_disk();
     }
 
+    fn has_disk_tier(&self) -> bool {
+        crate::family::kv_disk::DiskOwner::disk_ref(self).is_some()
+    }
+
     /// No transient routing or draft state exists: the step keeps nothing between turns.
     fn boundary(&mut self, _st: &mut DecodeSession) {}
 
@@ -272,6 +276,7 @@ impl ExecutorOps for QwenResidentStep<'_> {
         );
         self.prefix = slot;
         if matches!(saved, Ok(true)) {
+            self.spill_after_save();
             self.log_prefix("saved", began);
         }
         saved

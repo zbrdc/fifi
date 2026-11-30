@@ -550,6 +550,10 @@ mod device {
             self.drain_disk();
         }
 
+        fn has_disk_tier(&self) -> bool {
+            self.disk.is_some()
+        }
+
         fn start_async_disk_promote(
             &mut self,
             prompt: &[u32],
