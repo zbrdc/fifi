@@ -372,6 +372,11 @@ pub(crate) trait ExecutorOps {
     fn background_pending(&self) -> bool {
         false
     }
+    /// Optional deadline until deferred idle background work (such as long-idle session parking)
+    /// becomes ready when no immediate background step is pending yet.
+    fn next_background_wait(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// Advances the background work by one bounded step. The worker calls it between jobs, never
     /// during one.
     fn background_step(&mut self) {}
@@ -1172,6 +1177,13 @@ where
         match self {
             Self::Plain(a) => a.background_pending(),
             Self::Spec(b) => b.background_pending(),
+        }
+    }
+
+    fn next_background_wait(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::Plain(a) => a.next_background_wait(),
+            Self::Spec(b) => b.next_background_wait(),
         }
     }
 

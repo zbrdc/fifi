@@ -1227,17 +1227,23 @@ fn work_loop<E: ExecutorOps>(
                                 // An executor with background work (a disk write-behind) wakes between
                                 // jobs to advance it, as in the single-session worker.
                                 let background = executor.background_pending();
-                                let wait = match (pool.idle_trim, background) {
+                                let base_wait = match (pool.idle_trim, background) {
                                     (Some(trim), true) => Some(trim.min(super::BACKGROUND_POLL)),
                                     (Some(trim), false) => Some(trim),
                                     (None, true) => Some(super::BACKGROUND_POLL),
                                     (None, false) => None,
                                 };
+                                let wait = match (base_wait, executor.next_background_wait()) {
+                                    (Some(a), Some(b)) => Some(a.min(b)),
+                                    (Some(a), None) => Some(a),
+                                    (None, Some(b)) => Some(b),
+                                    (None, None) => None,
+                                };
                                 match wait {
                                     Some(wait) => match jobs.recv_timeout(wait) {
                                         Ok(message) => Some(message),
                                         Err(RecvTimeoutError::Timeout) => {
-                                            if background {
+                                            if background || executor.background_pending() {
                                                 executor.background_step();
                                                 if !executor.background_pending() {
                                                     sync_prefix_catalog(shared, executor);
@@ -1414,8 +1420,10 @@ fn work_loop<E: ExecutorOps>(
                                 Ok(()) => {
                                     shared.admission.record_admitted();
                                     drop(ticket);
-                                    reserve
-                                        .reconcile_after_restore(slot.job.prompt.len(), slot.cursor);
+                                    reserve.reconcile_after_restore(
+                                        slot.job.prompt.len(),
+                                        slot.cursor,
+                                    );
                                     slot.reserve = reserve;
                                     slots.push(slot);
                                     if had_ready_decoders

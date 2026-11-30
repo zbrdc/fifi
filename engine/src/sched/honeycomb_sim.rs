@@ -475,6 +475,27 @@ pub enum PeerRetentionPolicy {
     PredictiveWarmCache,
 }
 
+/// Pressure-aware hysteresis and idle-timeout thresholds governing physical session parking.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PressureHysteresisConfig {
+    /// Lower `CellPool` utilization threshold (`0.0..high_watermark`) clearing pressure mode.
+    pub low_watermark: f64,
+    /// Upper `CellPool` utilization threshold (`low_watermark..=1.0`) entering pressure mode.
+    pub high_watermark: f64,
+    /// Maximum duration (ms) an idle session stays resident in VRAM without pressure.
+    pub idle_timeout_ms: f64,
+}
+
+impl Default for PressureHysteresisConfig {
+    fn default() -> Self {
+        Self {
+            low_watermark: 0.70,
+            high_watermark: 0.85,
+            idle_timeout_ms: 15_000.0,
+        }
+    }
+}
+
 /// Canonical 11-arm identifier (5 competitive reference baselines + 6 Honeycomb arms).
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -548,6 +569,7 @@ impl PolicyArm {
                 gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
                 session_parking_enabled: false,
                 monolithic_prefix_store: false,
+                pressure_hysteresis: None,
             },
             PolicyArm::RefPreemptRecomputeOnly => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -569,6 +591,7 @@ impl PolicyArm {
                 gdn_anchor_budget_bytes: 0,
                 session_parking_enabled: false,
                 monolithic_prefix_store: false,
+                pressure_hysteresis: None,
             },
             PolicyArm::RefJunctionPinnedLru => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -590,6 +613,7 @@ impl PolicyArm {
                 gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
                 session_parking_enabled: true,
                 monolithic_prefix_store: false,
+                pressure_hysteresis: None,
             },
             PolicyArm::RefStateCostGdsfF16 => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -611,6 +635,7 @@ impl PolicyArm {
                 gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
                 session_parking_enabled: true,
                 monolithic_prefix_store: false,
+                pressure_hysteresis: None,
             },
             PolicyArm::RefStateCostGdsfQ8 => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -632,6 +657,7 @@ impl PolicyArm {
                 gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
                 session_parking_enabled: true,
                 monolithic_prefix_store: false,
+                pressure_hysteresis: None,
             },
             PolicyArm::ArmA_ExistingLru => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -653,6 +679,7 @@ impl PolicyArm {
                 gdn_anchor_budget_bytes: 0,
                 session_parking_enabled: false,
                 monolithic_prefix_store: true,
+                pressure_hysteresis: None,
             },
             PolicyArm::ArmB_GdnCostEviction => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -674,6 +701,7 @@ impl PolicyArm {
                 gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
                 session_parking_enabled: true,
                 monolithic_prefix_store: false,
+                pressure_hysteresis: None,
             },
             PolicyArm::ArmC_CostPlusPrefetch => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -697,6 +725,7 @@ impl PolicyArm {
                 gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
                 session_parking_enabled: true,
                 monolithic_prefix_store: false,
+                pressure_hysteresis: None,
             },
             PolicyArm::ArmD_CostPlusTierScheduling => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -721,6 +750,7 @@ impl PolicyArm {
                 gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
                 session_parking_enabled: true,
                 monolithic_prefix_store: false,
+                pressure_hysteresis: None,
             },
             PolicyArm::ArmE_CombinedEngineOnly => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -747,6 +777,7 @@ impl PolicyArm {
                 gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
                 session_parking_enabled: true,
                 monolithic_prefix_store: false,
+                pressure_hysteresis: None,
             },
             PolicyArm::ArmF_CombinedWithAgentHints => HoneycombPolicy {
                 name: self.as_str().to_string(),
@@ -773,6 +804,7 @@ impl PolicyArm {
                 gdn_anchor_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_BYTES,
                 session_parking_enabled: true,
                 monolithic_prefix_store: false,
+                pressure_hysteresis: None,
             },
         }
     }
@@ -800,6 +832,8 @@ pub struct HoneycombPolicy {
     pub gdn_anchor_budget_bytes: u64,
     pub session_parking_enabled: bool,
     pub monolithic_prefix_store: bool,
+    #[serde(default)]
+    pub pressure_hysteresis: Option<PressureHysteresisConfig>,
 }
 
 impl HoneycombPolicy {
@@ -1803,6 +1837,7 @@ enum SimEventKind {
     HintEmit(usize),
     HintPrefetchTrigger(usize),
     CausalPrefetchTrigger { session_id: usize, epoch: u64 },
+    IdleSlotTimeout { last_used_ns: u64 },
     FirstTokenComplete(usize),
     BatchedDecodeComplete,
 }
@@ -1861,6 +1896,7 @@ struct IdleSlot {
     cells_leased: usize,
     last_used_ns: u64,
     pinned_keys: Vec<BlockKey>,
+    all_keys: Vec<(usize, BlockKey, bool)>,
 }
 
 struct BlockDesc {
@@ -2001,6 +2037,7 @@ struct Simulator<'a> {
     cell_pool_used_cells: usize,
     active_slots: Vec<ActiveSlot>,
     idle_slots: Vec<IdleSlot>,
+    under_pressure: bool,
     decode_tick_scheduled: bool,
 
     // Shared link, compute, & NVML power clocks.
@@ -2341,6 +2378,7 @@ impl<'a> Simulator<'a> {
             cell_pool_used_cells: 0,
             active_slots: Vec::new(),
             idle_slots: Vec::new(),
+            under_pressure: false,
             decode_tick_scheduled: false,
             gpu_compute_busy_until_ns: 0,
             last_gpu_active_end_ns: 0,
@@ -3479,6 +3517,9 @@ impl<'a> Simulator<'a> {
                 SimEventKind::CausalPrefetchTrigger { session_id, epoch } => {
                     self.handle_causal_prefetch_trigger(session_id, epoch);
                 }
+                SimEventKind::IdleSlotTimeout { last_used_ns } => {
+                    self.handle_idle_slot_timeout(last_used_ns);
+                }
                 SimEventKind::FirstTokenComplete(req_id) => {
                     self.handle_first_token_complete(req_id);
                 }
@@ -4099,7 +4140,64 @@ impl<'a> Simulator<'a> {
         self.last_gpu_active_end_ns = self.last_gpu_active_end_ns.max(end_ns);
     }
 
+    fn park_dirty_slot_keys(&mut self, all_keys: &[(usize, BlockKey, bool)], async_copy: bool) {
+        if !self.policy.ram_offload_enabled {
+            return;
+        }
+        for &(_, key, newly_generated) in all_keys {
+            let Some(meta) = self.blocks.get(&key).cloned() else {
+                continue;
+            };
+            if !newly_generated && meta.clean_in_ram {
+                continue;
+            }
+            let bytes_needed = if self.ram_blocks.contains(&key) {
+                0
+            } else {
+                meta.bytes
+            };
+            if self.evict_tier_for_bytes(StorageTier::HostRam, bytes_needed) {
+                if !meta.clean_in_ram || newly_generated {
+                    let bytes = meta.bytes;
+                    self.pcie_bytes_transferred += bytes;
+                    if !async_copy {
+                        let dur_ns = self.transfer_duration_ns(
+                            StorageTier::PrimaryGpu,
+                            StorageTier::HostRam,
+                            1,
+                            bytes,
+                        );
+                        let start = self.pcie_busy_until_ns.max(self.now_ns);
+                        self.pcie_busy_until_ns = start + dur_ns;
+                    }
+                    self.insert_into_tier_accounting(key, StorageTier::HostRam, bytes);
+                }
+                let tier_now = self.fastest_resident_tier(&key);
+                if let Some(m) = self.blocks.get_mut(&key) {
+                    m.clean_in_ram = self.ram_blocks.contains(&key);
+                    m.dirty = false;
+                    m.tier = tier_now;
+                }
+            }
+        }
+    }
+
+    fn update_pressure_state(&mut self, hyst: PressureHysteresisConfig) -> bool {
+        let cap = self.effective_cell_pool_cap().max(1) as f64;
+        let util = self.cell_pool_used_cells as f64 / cap;
+        if util >= hyst.high_watermark {
+            self.under_pressure = true;
+        } else if util <= hyst.low_watermark {
+            self.under_pressure = false;
+        }
+        self.under_pressure
+    }
+
     fn release_idle_slot(&mut self, slot: IdleSlot) {
+        if self.policy.session_parking_enabled && !slot.all_keys.is_empty() {
+            self.park_dirty_slot_keys(&slot.all_keys, self.policy.pressure_hysteresis.is_some());
+            self.reclaimed_cells_total += slot.cells_leased as u64;
+        }
         self.cell_pool_used_cells = self.cell_pool_used_cells.saturating_sub(slot.cells_leased);
         for key in slot.pinned_keys {
             if let Some(m) = self.blocks.get_mut(&key) {
@@ -4107,6 +4205,22 @@ impl<'a> Simulator<'a> {
                 m.last_access_ns = self.now_ns;
             }
         }
+    }
+
+    fn handle_idle_slot_timeout(&mut self, last_used_ns: u64) {
+        let mut idx = 0;
+        while idx < self.idle_slots.len() {
+            if self.idle_slots[idx].last_used_ns == last_used_ns {
+                let slot = self.idle_slots.swap_remove(idx);
+                self.release_idle_slot(slot);
+            } else {
+                idx += 1;
+            }
+        }
+        if let Some(hyst) = self.policy.pressure_hysteresis {
+            self.update_pressure_state(hyst);
+        }
+        self.dispatch_gpu_work();
     }
 
     fn evict_one_idle_slot_lru(&mut self) -> bool {
@@ -4125,42 +4239,71 @@ impl<'a> Simulator<'a> {
         true
     }
 
-    /// Implements `Pool::take` for `monolithic_prefix_store`: reuses the retained idle slot
-    /// (preferring an exact `(scope, prefix_seed, branch_id)` match) and resizes it without
-    /// charging a deferred allocation failure unless active + idle cells genuinely overflow `cap`.
+    /// Implements `Pool::take` for `monolithic_prefix_store` and pressure-gated `idle_slots`:
+    /// reuses a matching retained idle slot in O(1) when present, and reclaims oldest idle slots
+    /// on demand when `cell_pool_free()` or `high_watermark` requires room.
     fn try_lease_cells_for_admission(&mut self, req: &SimRequest) -> Option<(usize, usize)> {
         let cap = self.effective_cell_pool_cap();
         let initial = self.hw.initial_session_cells.min(cap);
         let needed = req.total_tokens().min(cap).max(initial);
         let target = grow_target(initial, needed, cap);
 
-        if self.policy.monolithic_prefix_store && !self.idle_slots.is_empty() {
+        if (self.policy.monolithic_prefix_store || self.policy.pressure_hysteresis.is_some())
+            && !self.idle_slots.is_empty()
+        {
             let eff_scope = self.effective_scope(req.scope);
             let match_pos = self.idle_slots.iter().position(|s| {
                 s.effective_scope == eff_scope
                     && s.prefix_seed == req.prefix_seed
                     && s.branch_id == req.branch_id
             });
-            let pop_pos = match_pos.unwrap_or(0);
-            let idle_cells = self.idle_slots[pop_pos].cells_leased;
-            if self.cell_pool_free() + idle_cells >= needed {
-                let reused = self.idle_slots.swap_remove(pop_pos);
-                let idle_match_pos = if match_pos.is_some() {
-                    reused.tokens_held.min(req.prefix_tokens)
-                } else {
-                    0
-                };
-                self.release_idle_slot(reused);
-                let lease = if self.cell_pool_free() >= target {
-                    target
-                } else {
-                    needed
-                };
-                self.cell_pool_used_cells += lease;
-                return Some((lease, idle_match_pos));
+            if match_pos.is_some() || self.policy.monolithic_prefix_store {
+                let pop_pos = match_pos.unwrap_or(0);
+                let idle_cells = self.idle_slots[pop_pos].cells_leased;
+                if self.cell_pool_free() + idle_cells >= needed {
+                    let mut reused = self.idle_slots.swap_remove(pop_pos);
+                    let idle_match_pos = if match_pos.is_some() {
+                        reused.all_keys.clear();
+                        reused.tokens_held.min(req.prefix_tokens)
+                    } else {
+                        0
+                    };
+                    self.release_idle_slot(reused);
+                    let lease = if self.cell_pool_free() >= target {
+                        target
+                    } else {
+                        needed
+                    };
+                    self.cell_pool_used_cells += lease;
+                    if let Some(hyst) = self.policy.pressure_hysteresis
+                        && self.update_pressure_state(hyst)
+                    {
+                        while !self.idle_slots.is_empty() && self.update_pressure_state(hyst) {
+                            self.evict_one_idle_slot_lru();
+                        }
+                    }
+                    return Some((lease, idle_match_pos));
+                }
+                if self.policy.monolithic_prefix_store {
+                    self.deferred_alloc_failures += 1;
+                    return None;
+                }
             }
-            self.deferred_alloc_failures += 1;
-            return None;
+        }
+
+        if let Some(hyst) = self.policy.pressure_hysteresis {
+            let projected_util = (self.cell_pool_used_cells + target) as f64 / cap.max(1) as f64;
+            if projected_util >= hyst.high_watermark {
+                self.under_pressure = true;
+                while !self.idle_slots.is_empty()
+                    && ((self.cell_pool_used_cells + target) as f64 / cap.max(1) as f64
+                        > hyst.low_watermark
+                        || self.cell_pool_free() < target)
+                {
+                    self.evict_one_idle_slot_lru();
+                }
+                self.update_pressure_state(hyst);
+            }
         }
 
         if self.cell_pool_free() >= target {
@@ -5053,46 +5196,7 @@ impl<'a> Simulator<'a> {
         let total_blocks = req.total_tokens() / self.hw.block_tokens;
 
         if self.policy.session_parking_enabled {
-            // Immediate Honeycomb session parking: park ONLY newly-written/dirty blocks
-            // into HostRam (evicting cold RAM entries to NVMe when full), save Semantic GDN Anchors,
-            // and return 100% of CellLease cells to CellPool.
-            if self.policy.ram_offload_enabled {
-                for &(_, key, newly_generated) in &slot.all_keys {
-                    let Some(meta) = self.blocks.get(&key).cloned() else {
-                        continue;
-                    };
-                    if !newly_generated && meta.clean_in_ram {
-                        continue;
-                    }
-                    let bytes_needed = if self.ram_blocks.contains(&key) {
-                        0
-                    } else {
-                        meta.bytes
-                    };
-                    if self.evict_tier_for_bytes(StorageTier::HostRam, bytes_needed) {
-                        if !meta.clean_in_ram || newly_generated {
-                            let bytes = meta.bytes;
-                            self.pcie_bytes_transferred += bytes;
-                            let dur_ns = self.transfer_duration_ns(
-                                StorageTier::PrimaryGpu,
-                                StorageTier::HostRam,
-                                1,
-                                bytes,
-                            );
-                            let start = self.pcie_busy_until_ns.max(self.now_ns);
-                            self.pcie_busy_until_ns = start + dur_ns;
-                            self.insert_into_tier_accounting(key, StorageTier::HostRam, bytes);
-                        }
-                        let tier_now = self.fastest_resident_tier(&key);
-                        if let Some(m) = self.blocks.get_mut(&key) {
-                            m.clean_in_ram = self.ram_blocks.contains(&key);
-                            m.dirty = false;
-                            m.tier = tier_now;
-                        }
-                    }
-                }
-            }
-
+            let async_saves = self.policy.pressure_hysteresis.is_some();
             if self.policy.ram_offload_enabled && self.policy.gdn_anchor_budget_bytes > 0 {
                 if let Some((pos, key)) = slot.shared_root_key {
                     self.insert_anchor_in_tier(
@@ -5151,14 +5255,54 @@ impl<'a> Simulator<'a> {
                 }
             }
 
-            for key in slot.pinned_keys {
-                if let Some(m) = self.blocks.get_mut(&key) {
-                    m.active_pins = m.active_pins.saturating_sub(1);
-                    m.last_access_ns = self.now_ns;
+            if let Some(hyst) = self.policy.pressure_hysteresis {
+                let pressured = self.update_pressure_state(hyst);
+                if !pressured {
+                    let stamp = self.now_ns;
+                    self.idle_slots.push(IdleSlot {
+                        effective_scope: slot.effective_scope,
+                        prefix_seed: slot.prefix_seed,
+                        branch_id: slot.branch_id,
+                        tokens_held: req.total_tokens(),
+                        cells_leased: slot.cells_leased,
+                        last_used_ns: stamp,
+                        pinned_keys: slot.pinned_keys,
+                        all_keys: slot.all_keys,
+                    });
+                    let timeout_ns = (hyst.idle_timeout_ms.max(1.0) * 1e6) as u64;
+                    self.push_event(
+                        stamp + timeout_ns,
+                        SimEventKind::IdleSlotTimeout {
+                            last_used_ns: stamp,
+                        },
+                    );
+                } else {
+                    self.park_dirty_slot_keys(&slot.all_keys, async_saves);
+                    for key in slot.pinned_keys {
+                        if let Some(m) = self.blocks.get_mut(&key) {
+                            m.active_pins = m.active_pins.saturating_sub(1);
+                            m.last_access_ns = self.now_ns;
+                        }
+                    }
+                    self.cell_pool_used_cells =
+                        self.cell_pool_used_cells.saturating_sub(slot.cells_leased);
+                    self.reclaimed_cells_total += slot.cells_leased as u64;
+                    while !self.idle_slots.is_empty() && self.update_pressure_state(hyst) {
+                        self.evict_one_idle_slot_lru();
+                    }
                 }
+            } else {
+                self.park_dirty_slot_keys(&slot.all_keys, false);
+                for key in slot.pinned_keys {
+                    if let Some(m) = self.blocks.get_mut(&key) {
+                        m.active_pins = m.active_pins.saturating_sub(1);
+                        m.last_access_ns = self.now_ns;
+                    }
+                }
+                self.cell_pool_used_cells =
+                    self.cell_pool_used_cells.saturating_sub(slot.cells_leased);
+                self.reclaimed_cells_total += slot.cells_leased as u64;
             }
-            self.cell_pool_used_cells = self.cell_pool_used_cells.saturating_sub(slot.cells_leased);
-            self.reclaimed_cells_total += slot.cells_leased as u64;
         } else if self.policy.monolithic_prefix_store {
             // Baseline `ArmA`: saves `SaveKind::Root` (up to 2) + full monolithic RAM snapshot
             // and retains at most 1 idle slot in `Pool::free` (`idle_trim: None`), immediately
@@ -5190,6 +5334,7 @@ impl<'a> Simulator<'a> {
                     cells_leased: slot.cells_leased,
                     last_used_ns: self.now_ns,
                     pinned_keys: slot.pinned_keys,
+                    all_keys: Vec::new(),
                 });
             } else {
                 for key in slot.pinned_keys {
@@ -6660,5 +6805,77 @@ mod tests {
         assert_eq!(sim3.cell_pool_used_cells, 0);
         let m3 = sim3.finish_metrics();
         assert_eq!(m3.completed_requests, m3.total_requests);
+    }
+
+    #[test]
+    fn calibrate_pressure_hysteresis_thresholds() {
+        let hw = HardwareProfile::single_gpu_3090();
+        let seed = 2026_1129;
+        let w1 = WorkloadTrace::generate(WorkloadId::W1_MultiUserChat, seed);
+        let w2 = WorkloadTrace::generate(WorkloadId::W2_CodingAgents, seed);
+        let w3 = WorkloadTrace::generate(WorkloadId::W3_MemoryPressure, seed);
+        let w4 = WorkloadTrace::generate(WorkloadId::W4_Adversarial, seed);
+
+        let arm_a = PolicyArm::ArmA_ExistingLru.policy();
+        let eager = PolicyArm::ArmE_CombinedEngineOnly.policy();
+        let base_w1_a = run_simulation(&hw, &arm_a, &w1).unwrap();
+        let base_w1_eager = run_simulation(&hw, &eager, &w1).unwrap();
+        let base_w3_eager = run_simulation(&hw, &eager, &w3).unwrap();
+
+        let candidates = [
+            (0.50, 0.75, 10_000.0),
+            (0.65, 0.80, 15_000.0),
+            (0.70, 0.85, 15_000.0),
+            (0.80, 0.92, 30_000.0),
+        ];
+
+        println!(
+            "=== Hysteresis Sweep vs ArmA (W1 P50={:.2}ms PCIe={:.2}GiB) & Eager (W1 P50={:.2}ms PCIe={:.2}GiB, W3 P50={:.2}ms goodput={:.2}) ===",
+            base_w1_a.ttft_p50_ms,
+            base_w1_a.pcie_bytes_transferred as f64 / (1024.0 * MIB as f64),
+            base_w1_eager.ttft_p50_ms,
+            base_w1_eager.pcie_bytes_transferred as f64 / (1024.0 * MIB as f64),
+            base_w3_eager.ttft_p50_ms,
+            base_w3_eager.slo_goodput_rps,
+        );
+
+        for (low, high, idle_ms) in candidates {
+            let mut pol = eager.clone();
+            pol.pressure_hysteresis = Some(PressureHysteresisConfig {
+                low_watermark: low,
+                high_watermark: high,
+                idle_timeout_ms: idle_ms,
+            });
+            let m1 = run_simulation(&hw, &pol, &w1).unwrap();
+            let m2 = run_simulation(&hw, &pol, &w2).unwrap();
+            let m3 = run_simulation(&hw, &pol, &w3).unwrap();
+            let m4 = run_simulation(&hw, &pol, &w4).unwrap();
+            println!(
+                "  wm=({:.2},{:.2}) idle={:.0}ms | W1: P50={:.2}ms PCIe={:.2}GiB J/tok={:.4} | W2: P50={:.2}ms PCIe={:.2}GiB J/tok={:.4} | W3: P50={:.2}ms goodput={:.2} J/timely={:.4} | W4: P50={:.2}ms goodput={:.2}",
+                low,
+                high,
+                idle_ms,
+                m1.ttft_p50_ms,
+                m1.pcie_bytes_transferred as f64 / (1024.0 * MIB as f64),
+                m1.joules_per_completed_tok,
+                m2.ttft_p50_ms,
+                m2.pcie_bytes_transferred as f64 / (1024.0 * MIB as f64),
+                m2.joules_per_completed_tok,
+                m3.ttft_p50_ms,
+                m3.slo_goodput_rps,
+                m3.joules_per_timely_tok,
+                m4.ttft_p50_ms,
+                m4.slo_goodput_rps,
+            );
+            if (low - 0.70).abs() < 1e-9 && (high - 0.85).abs() < 1e-9 {
+                // Under W1 capacity-safe chat, pressure-gated retention cuts PCIe traffic vs eager
+                // parking and avoids ArmA's recall faults while preserving W3 memory-pressure goodput.
+                assert!(m1.pcie_bytes_transferred <= base_w1_eager.pcie_bytes_transferred);
+                assert!(m1.ttft_p50_ms <= base_w1_eager.ttft_p50_ms);
+                assert_eq!(m3.rejected_requests, 0);
+                assert!(m3.slo_goodput_rps >= 0.50);
+                assert_eq!(m4.cross_tenant_hits, 0);
+            }
+        }
     }
 }

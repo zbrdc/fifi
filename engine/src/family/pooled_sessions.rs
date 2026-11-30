@@ -29,7 +29,10 @@ use crate::{
         executor::{BatchPolicy, ExecutorOps, GenerationState},
         sampler::Sampler,
         session::{DecodeSession, Limits, SaveKind, StoreLimits, TokenStepper},
-        session_park::{AnchorKind, ParkReason, SessionParkTelemetry},
+        session_park::{
+            AnchorKind, BLOCK_TOKENS, ParkReason, PressureGate, SaveHint, SessionParkMode,
+            SessionParkTelemetry,
+        },
         window::WindowRows,
     },
     sched::job::PrefixReport,
@@ -39,6 +42,7 @@ use std::{
     cell::RefCell,
     rc::{Rc, Weak},
     sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, EngError>;
@@ -50,9 +54,21 @@ struct SeqSlot<P> {
 }
 
 struct SlotInner<P> {
+    part_id: u64,
     part: Option<P>,
     lease: CellLease,
     idle: bool,
+    pending_target_cells: Option<usize>,
+    valid_prefix: Arc<[u32]>,
+}
+
+struct WarmIdleEntry<P> {
+    part_id: u64,
+    part: P,
+    lease: CellLease,
+    exact_history: Option<Arc<[u32]>>,
+    valid_prefix: Arc<[u32]>,
+    idle_since: Instant,
 }
 
 /// What a resident step gives the sessions executor: the part of it that one sequence owns, and
@@ -218,6 +234,9 @@ pub(crate) struct PooledSessions<E: PartHost> {
     /// The small part the step runs while no session does. It is `Some` only while a session's
     /// part runs in the step, and then it waits here.
     idle: Option<E::Part>,
+    /// Warm VRAM-resident idle parts retained below `high_watermark_pct` in `Auto` mode.
+    /// Declared before `step` so any retained parts (and their captured CUDA graphs) drop first.
+    warm_idle: Vec<WarmIdleEntry<E::Part>>,
     /// The session whose part the step runs now; `None` when the idle part runs.
     resident: Option<Rc<SeqSlot<E::Part>>>,
     pool: Arc<CellPool>,
@@ -237,6 +256,9 @@ pub(crate) struct PooledSessions<E: PartHost> {
     eos: Arc<[u32]>,
     sampler_vocab: usize,
     idle_slots: Vec<Weak<SeqSlot<E::Part>>>,
+    live_slots: Vec<Weak<SeqSlot<E::Part>>>,
+    pressure_gate: PressureGate,
+    idle_timeout: Duration,
     park_telemetry: Arc<SessionParkTelemetry>,
     last_restore_semantic: bool,
     step: E,
@@ -274,15 +296,21 @@ impl<E: PartHost> PooledSessions<E> {
         park_telemetry.set_armed(
             PartHost::session_parking_armed(&step) || PartHost::semantic_anchors_armed(&step),
         );
+        let pol = park_telemetry.policy();
+        let pressure_gate = PressureGate::new(pol.low_watermark_pct, pol.high_watermark_pct);
+        let idle_timeout = Duration::from_millis(pol.idle_timeout_ms);
         if single {
             // The step's own planes are the session's; the lease still follows the tokens it
             // has, and grows with them.
             let lease = pool.lease_for(INITIAL_CELLS.min(ceiling), ceiling)?;
             let slot = Rc::new(SeqSlot {
                 inner: RefCell::new(SlotInner {
+                    part_id: next_serial(),
                     part: None,
                     lease,
                     idle: false,
+                    pending_target_cells: None,
+                    valid_prefix: Arc::from([]),
                 }),
             });
             eprintln!(
@@ -293,6 +321,7 @@ impl<E: PartHost> PooledSessions<E> {
             );
             let this = Self {
                 idle: None,
+                warm_idle: Vec::new(),
                 resident: Some(Rc::clone(&slot)),
                 pool,
                 ceiling,
@@ -303,6 +332,9 @@ impl<E: PartHost> PooledSessions<E> {
                 eos: step.eos_ids(),
                 sampler_vocab: step.sampler_vocab(),
                 idle_slots: Vec::new(),
+                live_slots: vec![Rc::downgrade(&slot)],
+                pressure_gate,
+                idle_timeout,
                 park_telemetry,
                 last_restore_semantic: false,
                 step,
@@ -325,9 +357,12 @@ impl<E: PartHost> PooledSessions<E> {
         let part = step.new_part(initial)?;
         let slot = Rc::new(SeqSlot {
             inner: RefCell::new(SlotInner {
+                part_id: next_serial(),
                 part: Some(part),
                 lease,
                 idle: false,
+                pending_target_cells: None,
+                valid_prefix: Arc::from([]),
             }),
         });
         eprintln!(
@@ -340,6 +375,7 @@ impl<E: PartHost> PooledSessions<E> {
         );
         let mut this = Self {
             idle: None,
+            warm_idle: Vec::new(),
             resident: None,
             pool,
             ceiling,
@@ -350,6 +386,9 @@ impl<E: PartHost> PooledSessions<E> {
             eos: step.eos_ids(),
             sampler_vocab: step.sampler_vocab(),
             idle_slots: Vec::new(),
+            live_slots: vec![Rc::downgrade(&slot)],
+            pressure_gate,
+            idle_timeout,
             park_telemetry,
             last_restore_semantic: false,
             step,
@@ -405,6 +444,18 @@ impl<E: PartHost> PooledSessions<E> {
     /// trims idle sessions) leaves it here, so one call at each entry covers them all.
     fn reclaim(&mut self) {
         if self.orphaned() {
+            if !self.single
+                && PartHost::semantic_anchors_armed(&self.step)
+                && let Some(res) = &self.resident
+            {
+                let (part_id, valid_prefix) = {
+                    let inner = res.inner.borrow();
+                    (inner.part_id, Arc::clone(&inner.valid_prefix))
+                };
+                if self.park_telemetry.max_vram_owned_blocks(part_id).is_some() {
+                    let _ = self.materialize_resident_part(part_id, &valid_prefix, 0);
+                }
+            }
             // A save the dropped session staged that cannot finish is lost with it; its planes
             // and cells go back all the same. Discard it, do not publish: the entry would
             // name a session nothing can restore.
@@ -448,7 +499,11 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn resize_inner(&mut self, session: &mut PooledSession<E::Part>, cells: usize) -> Result<()> {
-        session.slot.inner.borrow_mut().idle = false;
+        {
+            let mut inner = session.slot.inner.borrow_mut();
+            inner.idle = false;
+            inner.pending_target_cells = None;
+        }
         if self.single {
             // The planes are the step's own: only the cells the session is leased follow the
             // request.
@@ -459,7 +514,14 @@ impl<E: PartHost> PooledSessions<E> {
                 .lease
                 .resize_for(cells, self.ceiling);
         }
-        self.reclaim_idle_for_pressure()?;
+        let held_lease = session.slot.inner.borrow().lease.cells();
+        let needed_more = cells.saturating_sub(held_lease);
+        let needed_bytes = if cells > held_lease {
+            self.step.part_bytes_at(cells)
+        } else {
+            0
+        };
+        self.reclaim_idle_for_demand(needed_more, needed_bytes)?;
         let resident = self
             .resident
             .as_ref()
@@ -472,6 +534,7 @@ impl<E: PartHost> PooledSessions<E> {
         if session.slot.inner.borrow().lease.cells() == cells && held == Some(cells) {
             return Ok(());
         }
+        self.materialize_slot_if_needed(&session.slot, 0)?;
         self.deactivate()?;
         let small = INITIAL_CELLS.min(self.ceiling);
         session
@@ -483,7 +546,10 @@ impl<E: PartHost> PooledSessions<E> {
         drop(session.slot.inner.borrow_mut().part.take());
         match self.step.new_part(cells) {
             Ok(part) => {
-                session.slot.inner.borrow_mut().part = Some(part);
+                let mut inner = session.slot.inner.borrow_mut();
+                inner.part_id = next_serial();
+                inner.part = Some(part);
+                inner.valid_prefix = Arc::from([]);
                 Ok(())
             }
             Err(error) => {
@@ -491,6 +557,8 @@ impl<E: PartHost> PooledSessions<E> {
                 // and its lease follows them.
                 let mut inner = session.slot.inner.borrow_mut();
                 inner.lease.resize(small);
+                inner.part_id = next_serial();
+                inner.valid_prefix = Arc::from([]);
                 inner.part = self.step.new_part(small).ok();
                 if inner.part.is_none() {
                     inner.lease.resize(0);
@@ -517,11 +585,13 @@ impl<E: PartHost> PooledSessions<E> {
         positions: usize,
     ) -> Result<()> {
         session.slot.inner.borrow_mut().idle = false;
-        self.reclaim_idle_for_pressure()?;
         let held = self.held_cells(session);
         if positions <= held {
             return Ok(());
         }
+        let needed_more = positions.saturating_sub(held);
+        let needed_bytes = self.step.part_bytes_at(positions);
+        self.reclaim_idle_for_demand(needed_more, needed_bytes)?;
         let who = session.serial;
         let cells = fund_growth(
             &mut session.slot.inner.borrow_mut().lease,
@@ -535,6 +605,15 @@ impl<E: PartHost> PooledSessions<E> {
             return Ok(());
         }
         // The old planes stay until the copy ends: the card must hold both.
+        if let Some(free) = self.step.free_device_bytes()
+            && free < self.step.part_bytes_at(cells)
+            && !self.warm_idle.is_empty()
+            && let Err(err @ EngError::Backend { .. }) =
+                self.reclaim_idle_for_demand(0, self.step.part_bytes_at(cells))
+        {
+            session.slot.inner.borrow_mut().lease.resize(held);
+            return Err(err);
+        }
         let cells = fit_planes(
             &mut session.slot.inner.borrow_mut().lease,
             who,
@@ -623,12 +702,47 @@ impl<E: PartHost> PooledSessions<E> {
         self.step.free_device_bytes()
     }
 
+    fn effective_park_mode(&self) -> SessionParkMode {
+        if !PartHost::session_parking_armed(&self.step) {
+            return SessionParkMode::Off;
+        }
+        self.park_telemetry
+            .policy()
+            .mode
+            .unwrap_or(SessionParkMode::Eager)
+    }
+
+    fn is_vram_short(&self, extra_bytes: u64) -> bool {
+        let min_room = self
+            .step
+            .part_bytes_at(INITIAL_CELLS.min(self.ceiling))
+            .saturating_mul(2)
+            .saturating_add(extra_bytes);
+        self.free_device_bytes().is_some_and(|free| free < min_room)
+    }
+
+    fn refresh_pressure_gate(&mut self, extra_cells: usize, extra_bytes: u64) -> bool {
+        let allocated = self
+            .pool
+            .total()
+            .saturating_sub(self.pool.free())
+            .saturating_add(extra_cells);
+        let vram_short = self.is_vram_short(extra_bytes);
+        self.pressure_gate
+            .update(allocated, self.pool.total(), vram_short)
+    }
+
     fn reclaimable_idle_slots(&self) -> (usize, u64) {
         if self.single || !PartHost::session_parking_armed(&self.step) {
             return (0, 0);
         }
         let mut cells = 0usize;
         let mut bytes = 0u64;
+        for entry in &self.warm_idle {
+            let slot_cells = entry.lease.cells();
+            cells = cells.saturating_add(slot_cells);
+            bytes = bytes.saturating_add(self.step.part_bytes_at(slot_cells));
+        }
         for weak in &self.idle_slots {
             if let Some(slot) = weak.upgrade() {
                 let inner = slot.inner.borrow();
@@ -660,6 +774,22 @@ impl<E: PartHost> PooledSessions<E> {
         }
     }
 
+    fn track_live_slot(&mut self, slot: &Rc<SeqSlot<E::Part>>) {
+        let mut already = false;
+        self.live_slots.retain(|weak| {
+            let Some(live) = weak.upgrade() else {
+                return false;
+            };
+            if Rc::ptr_eq(&live, slot) {
+                already = true;
+            }
+            true
+        });
+        if !already {
+            self.live_slots.push(Rc::downgrade(slot));
+        }
+    }
+
     fn sync_allocated_cells(&self) {
         self.park_telemetry
             .set_allocated_cells(self.pool.total().saturating_sub(self.pool.free()));
@@ -672,6 +802,192 @@ impl<E: PartHost> PooledSessions<E> {
         result
     }
 
+    /// Exports any deferred VRAM-backed KV blocks owned by the currently resident `part_id` into
+    /// `SessionParkStore` before the part is reset, rewound below `min_unpreserved_block`, or
+    /// reclaimed.
+    fn materialize_resident_part(
+        &mut self,
+        part_id: u64,
+        valid_prefix: &[u32],
+        min_unpreserved_block: usize,
+    ) -> Result<()> {
+        if !PartHost::semantic_anchors_armed(&self.step) {
+            return Ok(());
+        }
+        let Some(max_blocks) = self.park_telemetry.max_vram_owned_blocks(part_id) else {
+            return Ok(());
+        };
+        if min_unpreserved_block >= max_blocks || max_blocks == 0 {
+            return Ok(());
+        }
+        let needed_tokens = max_blocks * BLOCK_TOKENS;
+        if valid_prefix.len() < needed_tokens {
+            return Ok(());
+        }
+        let fed = TokenStepper::fed(&self.step);
+        if fed < needed_tokens {
+            return Ok(());
+        }
+        let mut padded: Vec<u32>;
+        let key_slice: &[u32] = if valid_prefix.len() > fed {
+            &valid_prefix[..fed + 1]
+        } else {
+            padded = Vec::with_capacity(fed + 1);
+            padded.extend_from_slice(valid_prefix);
+            padded.resize(fed + 1, 0);
+            &padded
+        };
+        self.park_telemetry
+            .set_save_hint(SaveHint::MaterializeBlocksOnly {
+                slot_id: part_id,
+                max_blocks,
+            });
+        let res = PartHost::save_semantic_anchor(
+            &mut self.step,
+            &DecodeSession::default(),
+            key_slice,
+            AnchorKind::TurnPreThink,
+            &AtomicBool::new(false),
+        );
+        let _ = self.park_telemetry.take_save_hint();
+        res.map(|_| ())
+    }
+
+    fn materialize_slot_if_needed(
+        &mut self,
+        slot: &Rc<SeqSlot<E::Part>>,
+        min_unpreserved_block: usize,
+    ) -> Result<()> {
+        if self.single || !PartHost::semantic_anchors_armed(&self.step) {
+            return Ok(());
+        }
+        let is_res = self
+            .resident
+            .as_ref()
+            .is_some_and(|resident| Rc::ptr_eq(resident, slot));
+        let (part_id, valid_prefix, has_part) = {
+            let inner = slot.inner.borrow();
+            (
+                inner.part_id,
+                Arc::clone(&inner.valid_prefix),
+                is_res || inner.part.is_some(),
+            )
+        };
+        if !has_part
+            || self
+                .park_telemetry
+                .max_vram_owned_blocks(part_id)
+                .is_none_or(|m| min_unpreserved_block >= m)
+        {
+            return Ok(());
+        }
+        self.activate(slot)?;
+        self.materialize_resident_part(part_id, &valid_prefix, min_unpreserved_block)
+    }
+
+    fn materialize_warm_entry_in_place(&mut self, warm_idx: usize) -> Result<()> {
+        if warm_idx >= self.warm_idle.len() {
+            return Ok(());
+        }
+        let (part_id, valid_prefix) = (
+            self.warm_idle[warm_idx].part_id,
+            Arc::clone(&self.warm_idle[warm_idx].valid_prefix),
+        );
+        if self.park_telemetry.max_vram_owned_blocks(part_id).is_none() {
+            return Ok(());
+        }
+        self.deactivate()?;
+        self.step.swap_part(&mut self.warm_idle[warm_idx].part);
+        let res = self.materialize_resident_part(part_id, &valid_prefix, 0);
+        self.step.swap_part(&mut self.warm_idle[warm_idx].part);
+        res
+    }
+
+    fn materialize_owner_anywhere(&mut self, owner_part_id: u64) -> Result<()> {
+        if let Some(widx) = self
+            .warm_idle
+            .iter()
+            .position(|e| e.part_id == owner_part_id)
+        {
+            return self.materialize_warm_entry_in_place(widx);
+        }
+        if let Some(res) = self.resident.clone()
+            && res.inner.borrow().part_id == owner_part_id
+        {
+            return self.materialize_slot_if_needed(&res, 0);
+        }
+        let mut found = None;
+        self.live_slots.retain(|weak| {
+            let Some(slot) = weak.upgrade() else {
+                return false;
+            };
+            if found.is_none() && slot.inner.borrow().part_id == owner_part_id {
+                found = Some(Rc::clone(&slot));
+            }
+            true
+        });
+        if let Some(slot) = found {
+            return self.materialize_slot_if_needed(&slot, 0);
+        }
+        Ok(())
+    }
+
+    fn evict_one_warm_idle(&mut self, idx: usize, reason: ParkReason) -> Result<bool> {
+        if idx >= self.warm_idle.len() {
+            return Ok(false);
+        }
+        let mut entry = self.warm_idle.remove(idx);
+        self.deactivate()?;
+        self.step.swap_part(&mut entry.part);
+        let save_res = (|| -> Result<()> {
+            if PartHost::semantic_anchors_armed(&self.step) {
+                let post_res = if let Some(hist) = &entry.exact_history
+                    && hist.len() >= 2
+                {
+                    self.park_telemetry.set_save_hint(SaveHint::Full);
+                    let r = PartHost::save_semantic_anchor(
+                        &mut self.step,
+                        &DecodeSession::default(),
+                        hist,
+                        AnchorKind::PostDecode,
+                        &AtomicBool::new(false),
+                    )
+                    .map(|_| ());
+                    let _ = self.park_telemetry.take_save_hint();
+                    r
+                } else {
+                    Ok(())
+                };
+                if let Err(err @ EngError::Backend { .. }) = post_res {
+                    return Err(err);
+                }
+                let mat_res = self.materialize_resident_part(entry.part_id, &entry.valid_prefix, 0);
+                if let Err(err @ EngError::Backend { .. }) = mat_res {
+                    return Err(err);
+                }
+                post_res?;
+                mat_res?;
+            }
+            Ok(())
+        })();
+        self.step.swap_part(&mut entry.part);
+        let began = Instant::now();
+        let sync_res = self.step.sync_for_reclaim();
+        let cells = entry.lease.cells();
+        let vram_freed = self.step.part_bytes_at(cells);
+        drop(entry.part);
+        drop(entry.lease);
+        let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.park_telemetry.record_park(reason, vram_freed, cells);
+        self.park_telemetry.record_reclaim_duration(ns);
+        self.sync_allocated_cells();
+        sync_res?;
+        if let Err(err @ EngError::Backend { .. }) = save_res {
+            return Err(err);
+        }
+        Ok(true)
+    }
+
     fn reclaim_slot_resources(
         &mut self,
         slot: &Rc<SeqSlot<E::Part>>,
@@ -679,6 +995,9 @@ impl<E: PartHost> PooledSessions<E> {
     ) -> Result<bool> {
         if self.single || !PartHost::session_parking_armed(&self.step) {
             return Ok(false);
+        }
+        if let Err(err @ EngError::Backend { .. }) = self.materialize_slot_if_needed(slot, 0) {
+            return Err(err);
         }
         let began = std::time::Instant::now();
         if self
@@ -702,6 +1021,8 @@ impl<E: PartHost> PooledSessions<E> {
             let mut inner = slot.inner.borrow_mut();
             inner.lease.resize(0);
             inner.idle = true;
+            inner.pending_target_cells = None;
+            inner.valid_prefix = Arc::from([]);
             inner.part.take()
         };
         let vram_freed = if dropped_part.is_some() {
@@ -718,7 +1039,7 @@ impl<E: PartHost> PooledSessions<E> {
         Ok(true)
     }
 
-    fn reclaim_idle_for_pressure(&mut self) -> Result<()> {
+    fn reclaim_idle_for_demand(&mut self, needed_cells: usize, needed_bytes: u64) -> Result<()> {
         if self.single || !PartHost::session_parking_armed(&self.step) {
             return Ok(());
         }
@@ -735,6 +1056,29 @@ impl<E: PartHost> PooledSessions<E> {
         });
         for slot in live_idle {
             self.reclaim_slot_resources(&slot, ParkReason::MemoryPressure)?;
+        }
+        if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
+            let under_pressure = self.refresh_pressure_gate(needed_cells, needed_bytes);
+            while !self.warm_idle.is_empty() {
+                let free_cells_short = self.pool.free() < needed_cells;
+                let free_vram_short = self
+                    .free_device_bytes()
+                    .is_some_and(|free| free < needed_bytes);
+                let gate_reclaim = under_pressure
+                    && self.pressure_gate.should_continue_reclaim(
+                        self.pool
+                            .total()
+                            .saturating_sub(self.pool.free())
+                            .saturating_add(needed_cells),
+                        self.pool.total(),
+                        self.is_vram_short(needed_bytes),
+                    );
+                if !free_cells_short && !free_vram_short && !gate_reclaim {
+                    break;
+                }
+                self.evict_one_warm_idle(0, ParkReason::MemoryPressure)?;
+            }
+            let _ = self.refresh_pressure_gate(0, 0);
         }
         Ok(())
     }
@@ -759,7 +1103,25 @@ impl<E: PartHost> PooledSessions<E> {
             return Ok(false);
         }
         self.activate(&st.slot)?;
-        PartHost::save_semantic_anchor(&mut self.step, &st.core, key, kind, cancel)
+        let part_id = {
+            let mut inner = st.slot.inner.borrow_mut();
+            if key.len() >= inner.valid_prefix.len() {
+                inner.valid_prefix = Arc::from(key);
+            }
+            inner.part_id
+        };
+        if self.effective_park_mode() == SessionParkMode::Auto && !self.single {
+            let under_pressure = self.refresh_pressure_gate(0, 0);
+            if !under_pressure && matches!(kind, AnchorKind::TurnPreThink) {
+                self.park_telemetry
+                    .set_save_hint(SaveHint::DeferBlocks { slot_id: part_id });
+            } else {
+                self.park_telemetry.set_save_hint(SaveHint::Full);
+            }
+        }
+        let res = PartHost::save_semantic_anchor(&mut self.step, &st.core, key, kind, cancel);
+        let _ = self.park_telemetry.take_save_hint();
+        res
     }
 
     fn park_idle_session_impl(
@@ -768,10 +1130,14 @@ impl<E: PartHost> PooledSessions<E> {
         reason: ParkReason,
         cancel: &AtomicBool,
     ) -> Result<bool> {
-        let parking = PartHost::session_parking_armed(&self.step);
+        let mode = self.effective_park_mode();
+        let parking = mode.is_armed();
         let anchoring = PartHost::semantic_anchors_armed(&self.step);
         if !parking && !anchoring {
             return Ok(false);
+        }
+        if mode == SessionParkMode::Auto && !self.single {
+            return self.park_idle_session_auto(st, reason, cancel);
         }
         let mut changed = false;
         let save_res = if matches!(reason, ParkReason::IdleTurnEnd)
@@ -787,6 +1153,7 @@ impl<E: PartHost> PooledSessions<E> {
                 || st.slot.inner.borrow().part.is_some();
             if has_state {
                 self.activate(&st.slot)?;
+                self.park_telemetry.set_save_hint(SaveHint::Full);
                 PartHost::save_semantic_anchor(
                     &mut self.step,
                     &st.core,
@@ -800,6 +1167,7 @@ impl<E: PartHost> PooledSessions<E> {
         } else {
             Ok(false)
         };
+        let _ = self.park_telemetry.take_save_hint();
         if !matches!(&save_res, Err(EngError::Backend { .. }))
             && self.reclaim_slot_resources(&st.slot, reason)?
         {
@@ -812,34 +1180,289 @@ impl<E: PartHost> PooledSessions<E> {
         }
     }
 
+    fn park_idle_session_auto(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        reason: ParkReason,
+        cancel: &AtomicBool,
+    ) -> Result<bool> {
+        match reason {
+            ParkReason::SeedIdle => Ok(false),
+            ParkReason::Cancelled => self.reclaim_slot_resources(&st.slot, ParkReason::Cancelled),
+            ParkReason::IdleTurnEnd | ParkReason::MemoryPressure => {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return self.reclaim_slot_resources(&st.slot, ParkReason::Cancelled);
+                }
+                let under_pressure = self.refresh_pressure_gate(0, 0)
+                    || matches!(reason, ParkReason::MemoryPressure);
+                if under_pressure {
+                    while !self.warm_idle.is_empty()
+                        && self.pressure_gate.should_continue_reclaim(
+                            self.pool.total().saturating_sub(self.pool.free()),
+                            self.pool.total(),
+                            self.is_vram_short(0),
+                        )
+                    {
+                        self.evict_one_warm_idle(0, ParkReason::MemoryPressure)?;
+                    }
+                    let still_over = matches!(reason, ParkReason::MemoryPressure)
+                        || self.pressure_gate.should_continue_reclaim(
+                            self.pool.total().saturating_sub(self.pool.free()),
+                            self.pool.total(),
+                            self.is_vram_short(0),
+                        );
+                    let _ = self.refresh_pressure_gate(0, 0);
+                    if still_over {
+                        let save_res = if PartHost::semantic_anchors_armed(&self.step)
+                            && st.core.history().len() >= 2
+                        {
+                            let has_state = self
+                                .resident
+                                .as_ref()
+                                .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot))
+                                || st.slot.inner.borrow().part.is_some();
+                            if has_state {
+                                self.activate(&st.slot)?;
+                                self.park_telemetry.set_save_hint(SaveHint::Full);
+                                let r = PartHost::save_semantic_anchor(
+                                    &mut self.step,
+                                    &st.core,
+                                    st.core.history(),
+                                    AnchorKind::PostDecode,
+                                    cancel,
+                                );
+                                let _ = self.park_telemetry.take_save_hint();
+                                r
+                            } else {
+                                Ok(false)
+                            }
+                        } else {
+                            Ok(false)
+                        };
+                        let mut changed = false;
+                        if !matches!(&save_res, Err(EngError::Backend { .. }))
+                            && self.reclaim_slot_resources(&st.slot, reason)?
+                        {
+                            changed = true;
+                        }
+                        return match save_res {
+                            Ok(saved) => Ok(changed || saved),
+                            Err(err) => Err(err),
+                        };
+                    }
+                }
+                self.stash_slot_warm_idle(st)
+            }
+        }
+    }
+
+    fn stash_slot_warm_idle(&mut self, st: &mut PooledSession<E::Part>) -> Result<bool> {
+        self.deactivate_if_resident(st)?;
+        let zero_lease = self.pool.lease(0).expect("zero-cell lease");
+        let extracted = {
+            let mut inner = st.slot.inner.borrow_mut();
+            inner.pending_target_cells = None;
+            let Some(part) = inner.part.take() else {
+                inner.idle = true;
+                return Ok(false);
+            };
+            let lease = std::mem::replace(&mut inner.lease, zero_lease);
+            inner.idle = true;
+            let part_id = inner.part_id;
+            let prev_valid = std::mem::replace(&mut inner.valid_prefix, Arc::from([]));
+            (part_id, part, lease, prev_valid)
+        };
+        let (part_id, part, lease, prev_valid) = extracted;
+        let hist = st.core.history();
+        let part_fed = E::part_fed(&part);
+        let exact_history =
+            (hist.len() >= 2 && part_fed + 1 == hist.len()).then(|| Arc::<[u32]>::from(hist));
+        let valid_prefix = if hist.len() >= prev_valid.len() {
+            Arc::<[u32]>::from(hist)
+        } else {
+            prev_valid
+        };
+        self.warm_idle.push(WarmIdleEntry {
+            part_id,
+            part,
+            lease,
+            exact_history,
+            valid_prefix,
+            idle_since: Instant::now(),
+        });
+        self.sync_allocated_cells();
+        Ok(true)
+    }
+
+    fn adopt_warm_entry(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        entry: WarmIdleEntry<E::Part>,
+        pending_target: Option<usize>,
+    ) -> Result<()> {
+        self.materialize_slot_if_needed(&st.slot, 0)?;
+        self.deactivate_if_resident(st)?;
+        {
+            let mut inner = st.slot.inner.borrow_mut();
+            drop(inner.part.take());
+            inner.lease.resize(0);
+            inner.part_id = entry.part_id;
+            inner.part = Some(entry.part);
+            inner.lease = entry.lease;
+            inner.idle = false;
+            inner.pending_target_cells = None;
+            inner.valid_prefix = entry.valid_prefix;
+        }
+        if let Some(target) = pending_target
+            && st.slot.inner.borrow().lease.cells() < target
+        {
+            self.make_room(st, target)?;
+        }
+        self.sync_allocated_cells();
+        Ok(())
+    }
+
+    fn ensure_sized_if_pending(&mut self, st: &mut PooledSession<E::Part>) -> Result<()> {
+        let Some(target) = st.slot.inner.borrow_mut().pending_target_cells.take() else {
+            return Ok(());
+        };
+        self.resize(st, target)?;
+        self.reset(st)
+    }
+
     fn restore_prefix_with_limit(
         &mut self,
         st: &mut PooledSession<E::Part>,
         prompt: &[u32],
         tip_limit: Option<usize>,
     ) -> Result<usize> {
-        self.activate(&st.slot)?;
         let limit = prompt
             .len()
             .saturating_sub(1)
             .min(tip_limit.unwrap_or(usize::MAX));
+        let pending_target = st.slot.inner.borrow_mut().pending_target_cells.take();
+
+        if self.effective_park_mode() == SessionParkMode::Auto
+            && !self.single
+            && !self.warm_idle.is_empty()
+            && limit > 0
+        {
+            let legacy_len = self.step.prefix_store_match_len(prompt).min(limit);
+            let best_anchor = PartHost::semantic_anchors_armed(&self.step)
+                .then(|| self.park_telemetry.best_anchor_meta(prompt, limit))
+                .flatten();
+            let sem_len = best_anchor.as_ref().map_or(0, |a| a.key.len());
+
+            let best_exact = self
+                .warm_idle
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    let h = e.exact_history.as_deref()?;
+                    (h.len() <= limit && prompt.starts_with(h)).then_some((i, h.len()))
+                })
+                .max_by_key(|&(_, len)| len);
+
+            if let Some((exact_idx, exact_len)) = best_exact
+                && exact_len >= sem_len
+                && exact_len >= legacy_len
+            {
+                let entry = self.warm_idle.remove(exact_idx);
+                let hist = entry.exact_history.clone().expect("checked");
+                self.adopt_warm_entry(st, entry, pending_target)?;
+                self.activate(&st.slot)?;
+                st.core.apply_restored_prefix(&hist);
+                self.park_telemetry
+                    .record_warm_device_hit(AnchorKind::PostDecode);
+                self.last_restore_semantic = true;
+                return Ok(hist.len());
+            }
+
+            if sem_len > 0
+                && sem_len >= legacy_len
+                && let Some(anchor) = &best_anchor
+            {
+                let blk_prefix_len = anchor.full_blocks * BLOCK_TOKENS;
+                let warm_match = self
+                    .warm_idle
+                    .iter()
+                    .position(|e| Some(e.part_id) == anchor.vram_owner_slot)
+                    .or_else(|| {
+                        (blk_prefix_len > 0).then(|| {
+                            self.warm_idle.iter().position(|e| {
+                                e.valid_prefix.len() >= blk_prefix_len
+                                    && e.valid_prefix[..blk_prefix_len]
+                                        == anchor.key[..blk_prefix_len]
+                            })
+                        })?
+                    });
+                if let Some(widx) = warm_match {
+                    let entry = self.warm_idle.remove(widx);
+                    let entry_part_id = entry.part_id;
+                    let entry_valid_prefix = Arc::clone(&entry.valid_prefix);
+                    self.adopt_warm_entry(st, entry, pending_target)?;
+                    self.activate(&st.slot)?;
+                    self.materialize_resident_part(
+                        entry_part_id,
+                        &entry_valid_prefix,
+                        anchor.full_blocks,
+                    )?;
+                    self.park_telemetry
+                        .set_restore_skip_blocks(Some(anchor.full_blocks));
+                    let semantic_n = self
+                        .step
+                        .restore_semantic_anchor(&mut st.core, prompt, limit)
+                        .inspect_err(|_| {
+                            let _ = self.park_telemetry.take_restore_skip_blocks();
+                        })?;
+                    let _ = self.park_telemetry.take_restore_skip_blocks();
+                    if semantic_n > 0 {
+                        st.slot.inner.borrow_mut().valid_prefix = Arc::from(&prompt[..semantic_n]);
+                    }
+                    self.last_restore_semantic = true;
+                    return Ok(semantic_n);
+                }
+            }
+        }
+
+        if let Some(target) = pending_target {
+            self.resize(st, target)?;
+            self.reset(st)?;
+        }
+
+        self.activate(&st.slot)?;
         if PartHost::semantic_anchors_armed(&self.step) {
             let legacy_len = if limit > 0 {
                 self.step.prefix_store_match_len(prompt).min(limit)
             } else {
                 0
             };
-            let sem_len = if limit > 0 {
-                self.step.peek_semantic_anchor_len(prompt, limit)
-            } else {
-                0
-            };
+            let best_anchor = (limit > 0)
+                .then(|| self.park_telemetry.best_anchor_meta(prompt, limit))
+                .flatten();
+            let sem_len = best_anchor
+                .as_ref()
+                .map(|a| a.key.len())
+                .unwrap_or_else(|| {
+                    if limit > 0 {
+                        self.step.peek_semantic_anchor_len(prompt, limit)
+                    } else {
+                        0
+                    }
+                });
             if (sem_len > 0 && sem_len >= legacy_len)
                 || (legacy_len == 0 && PartHost::session_parking_armed(&self.step))
             {
+                if let Some(owner_id) = best_anchor.as_ref().and_then(|a| a.vram_owner_slot) {
+                    self.materialize_owner_anywhere(owner_id)?;
+                    self.activate(&st.slot)?;
+                }
                 let semantic_n = self
                     .step
                     .restore_semantic_anchor(&mut st.core, prompt, limit)?;
+                if semantic_n > 0 {
+                    st.slot.inner.borrow_mut().valid_prefix = Arc::from(&prompt[..semantic_n]);
+                }
                 if semantic_n > 0 || PartHost::session_parking_armed(&self.step) {
                     self.last_restore_semantic = true;
                     return Ok(semantic_n);
@@ -868,7 +1491,9 @@ impl<E: PartHost> PooledSessions<E> {
 
     fn new_session_inner(&mut self) -> Result<PooledSession<E::Part>> {
         self.reclaim();
-        self.reclaim_idle_for_pressure()?;
+        let cells = INITIAL_CELLS.min(self.ceiling);
+        let min_vram = self.step.part_bytes_at(cells).saturating_mul(2);
+        self.reclaim_idle_for_demand(cells, min_vram)?;
         if self.single {
             // The step runs one session: a dropped one hands its planes to the next.
             if self.resident.is_some() {
@@ -882,11 +1507,15 @@ impl<E: PartHost> PooledSessions<E> {
                 .lease_for(INITIAL_CELLS.min(self.ceiling), self.ceiling)?;
             let slot = Rc::new(SeqSlot {
                 inner: RefCell::new(SlotInner {
+                    part_id: next_serial(),
                     part: None,
                     lease,
                     idle: false,
+                    pending_target_cells: None,
+                    valid_prefix: Arc::from([]),
                 }),
             });
+            self.track_live_slot(&slot);
             self.resident = Some(Rc::clone(&slot));
             return Ok(PooledSession {
                 core: DecodeSession::default(),
@@ -894,7 +1523,6 @@ impl<E: PartHost> PooledSessions<E> {
                 serial: next_serial(),
             });
         }
-        let cells = INITIAL_CELLS.min(self.ceiling);
         let lease = match self.pool.lease_for(cells, self.ceiling) {
             Ok(lease) => lease,
             Err(error) => {
@@ -917,12 +1545,16 @@ impl<E: PartHost> PooledSessions<E> {
             serial: next_serial(),
             slot: Rc::new(SeqSlot {
                 inner: RefCell::new(SlotInner {
+                    part_id: next_serial(),
                     part: Some(part),
                     lease,
                     idle: false,
+                    pending_target_cells: None,
+                    valid_prefix: Arc::from([]),
                 }),
             }),
         };
+        self.track_live_slot(&session.slot);
         // The free VRAM with this many sessions live: one reading when the count is a new most.
         let live = Arc::strong_count(&self.pool).saturating_sub(1);
         let step = &self.step;
@@ -933,6 +1565,14 @@ impl<E: PartHost> PooledSessions<E> {
             eprintln!("{}: {line}", E::LABEL);
         }
         Ok(session)
+    }
+
+    fn has_expired_warm_idle(&self, now: Instant) -> bool {
+        self.effective_park_mode() == SessionParkMode::Auto
+            && self
+                .warm_idle
+                .iter()
+                .any(|e| now.saturating_duration_since(e.idle_since) >= self.idle_timeout)
     }
 
     #[cfg(test)]
@@ -1003,7 +1643,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     }
 
     fn reset(&mut self, st: &mut PooledSession<E::Part>) -> Result<()> {
+        st.slot.inner.borrow_mut().pending_target_cells = None;
+        self.materialize_slot_if_needed(&st.slot, 0)?;
         self.activate(&st.slot)?;
+        st.slot.inner.borrow_mut().valid_prefix = Arc::from([]);
         ExecutorOps::reset(&mut self.step, &mut st.core)
     }
 
@@ -1017,14 +1660,23 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         st: &mut PooledSession<E::Part>,
         prompt_tokens: usize,
         completion_limit: Option<u32>,
-        _has_prefix_boundary: bool,
+        has_prefix_boundary: bool,
     ) -> Result<()> {
         self.last_restore_semantic = PartHost::session_parking_armed(&self.step);
         self.reclaim();
         st.slot.inner.borrow_mut().idle = false;
-        self.reclaim_idle_for_pressure()?;
+        if self.effective_park_mode() != SessionParkMode::Auto {
+            self.reclaim_idle_for_demand(0, 0)?;
+        }
+        let warm_cells: usize = self.warm_idle.iter().map(|e| e.lease.cells()).sum();
         let room = CellRoom {
-            reachable: st.slot.inner.borrow().lease.reachable(),
+            reachable: st
+                .slot
+                .inner
+                .borrow()
+                .lease
+                .reachable()
+                .saturating_add(warm_cells),
             ceiling: self.ceiling,
             share: INITIAL_CELLS,
         };
@@ -1033,11 +1685,21 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             completion: Some(admission_room(completion_limit)),
         };
         let cells = self.map_alloc_err(session_cells_or_queue(request, room))?;
+        if self.effective_park_mode() == SessionParkMode::Auto
+            && !self.single
+            && !self.warm_idle.is_empty()
+            && has_prefix_boundary
+        {
+            st.core = DecodeSession::default();
+            st.slot.inner.borrow_mut().pending_target_cells = Some(cells);
+            return Ok(());
+        }
         self.resize(st, cells)?;
         self.reset(st)
     }
 
     fn prefill(&mut self, st: &mut PooledSession<E::Part>, toks: &[u32]) -> Result<()> {
+        self.ensure_sized_if_pending(st)?;
         // A prompt that leaves no room to generate is refused with the structured error the
         // server answers with; only then does the session ask the pool for room: one more cell
         // than its tokens.
@@ -1057,6 +1719,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         st: &mut PooledSession<E::Part>,
         generation: &mut GenerationState,
     ) -> Result<DecodeBatch> {
+        self.ensure_sized_if_pending(st)?;
         // The pending token takes the position after the ones fed: one more cell than it has.
         self.make_room(st, st.core.history().len())?;
         self.activate(&st.slot)?;
@@ -1090,6 +1753,9 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 "a decode window needs equal nonempty slices within max_seqs".into(),
             ));
         }
+        for s in sessions.iter_mut() {
+            self.ensure_sized_if_pending(s)?;
+        }
         if self.step.batched() {
             return crate::family::window::decode_window(self, sessions, generations);
         }
@@ -1109,11 +1775,43 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     }
 
     fn background_pending(&self) -> bool {
-        ExecutorOps::background_pending(&self.step)
+        ExecutorOps::background_pending(&self.step) || self.has_expired_warm_idle(Instant::now())
+    }
+
+    fn next_background_wait(&self) -> Option<Duration> {
+        let step_wait = ExecutorOps::next_background_wait(&self.step);
+        let warm_wait = if self.effective_park_mode() == SessionParkMode::Auto {
+            let now = Instant::now();
+            self.warm_idle
+                .iter()
+                .map(|e| {
+                    self.idle_timeout
+                        .saturating_sub(now.saturating_duration_since(e.idle_since))
+                })
+                .min()
+        } else {
+            None
+        };
+        match (step_wait, warm_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn background_step(&mut self) {
         ExecutorOps::background_step(&mut self.step);
+        if self.effective_park_mode() == SessionParkMode::Auto {
+            let now = Instant::now();
+            if let Some(idx) = self
+                .warm_idle
+                .iter()
+                .position(|e| now.saturating_duration_since(e.idle_since) >= self.idle_timeout)
+            {
+                let _ = self.evict_one_warm_idle(idx, ParkReason::IdleTurnEnd);
+            }
+        }
     }
 
     fn background_drain(&mut self) {
@@ -1215,18 +1913,35 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         if self.single {
             return Ok(None);
         }
-        // Keep semantic anchors on the synchronous path when armed and matching longer.
+        // Keep semantic anchors and warm-VRAM entries on the synchronous path when matching longer.
         let limit = prompt
             .len()
             .saturating_sub(1)
             .min(tip.unwrap_or(usize::MAX));
-        if PartHost::semantic_anchors_armed(&self.step) && limit > 0 {
+        if limit > 0 {
             let legacy_len = self.step.prefix_store_match_len(prompt).min(limit);
-            let sem_len = self.step.peek_semantic_anchor_len(prompt, limit);
-            if sem_len > 0 && sem_len >= legacy_len {
-                return Ok(None);
+            if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
+                let warm_exact = self
+                    .warm_idle
+                    .iter()
+                    .filter_map(|e| {
+                        let h = e.exact_history.as_deref()?;
+                        (h.len() <= limit && prompt.starts_with(h)).then_some(h.len())
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if warm_exact > 0 && warm_exact >= legacy_len {
+                    return Ok(None);
+                }
+            }
+            if PartHost::semantic_anchors_armed(&self.step) {
+                let sem_len = self.step.peek_semantic_anchor_len(prompt, limit);
+                if sem_len > 0 && sem_len >= legacy_len {
+                    return Ok(None);
+                }
             }
         }
+        self.ensure_sized_if_pending(st)?;
         // Move `st`'s part out of `self.step` into `st.slot` so `copy_stream` writes exclusively
         // to `st`'s inactive device buffers while active sessions keep decoding on `compute_stream`.
         self.deactivate()?;
@@ -1300,6 +2015,7 @@ impl<E: PartHost> Drop for PooledSessions<E> {
         // Every part leaves the step through its slot before the step's own drop synchronizes.
         let _ = self.deactivate();
         self.force_deactivate();
+        self.warm_idle.clear();
     }
 }
 
@@ -1759,16 +2475,50 @@ mod tests {
             kind: AnchorKind,
             cancel: &AtomicBool,
         ) -> Result<bool> {
+            let hint = self
+                .telemetry
+                .as_ref()
+                .map(|t| t.take_save_hint())
+                .unwrap_or_default();
             if self.fail_anchor_plan {
                 return Err(EngError::MemoryPlan("simulated park storage full".into()));
             }
             if cancel.load(std::sync::atomic::Ordering::Relaxed) || key.len() < 2 {
                 return Ok(false);
             }
+            if let SaveHint::MaterializeBlocksOnly { .. } = hint {
+                if let Some(tel) = &self.telemetry {
+                    let meta = self
+                        .anchors
+                        .iter()
+                        .map(|(k, _)| crate::family::session_park::AnchorSlotMeta {
+                            key: Arc::from(k.as_slice()),
+                            full_blocks: (k.len() - 1) / BLOCK_TOKENS,
+                            vram_owner_slot: None,
+                        })
+                        .collect();
+                    tel.set_anchor_meta(meta);
+                }
+                return Ok(true);
+            }
+            let owner = match (hint, kind) {
+                (SaveHint::DeferBlocks { slot_id }, AnchorKind::TurnPreThink) => Some(slot_id),
+                _ => None,
+            };
             self.anchors.retain(|(existing, _)| existing != key);
             self.anchors.push((key.to_vec(), kind));
             if let Some(tel) = &self.telemetry {
                 tel.set_anchor_gauges(self.anchors.len() as u64, (key.len() * 64) as u64);
+                let meta = self
+                    .anchors
+                    .iter()
+                    .map(|(k, _)| crate::family::session_park::AnchorSlotMeta {
+                        key: Arc::from(k.as_slice()),
+                        full_blocks: (k.len() - 1) / BLOCK_TOKENS,
+                        vram_owner_slot: if k.as_slice() == key { owner } else { None },
+                    })
+                    .collect();
+                tel.set_anchor_meta(meta);
             }
             Ok(true)
         }
@@ -2681,6 +3431,155 @@ mod tests {
         assert!(tel.snapshot().live_allocated_cells > 0);
         engine.deactivate().expect("deactivate");
         drop(s1);
+        assert_eq!(tel.snapshot().live_allocated_cells, 0);
+    }
+
+    #[test]
+    fn auto_mode_retains_warm_vram_below_watermark_and_reclaims_on_pressure_timeout_and_cancel() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut step = Fake::new(false);
+        step.parking_armed = true;
+        step.anchoring_armed = true;
+        step.telemetry = Some(Arc::clone(&tel));
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        let cancel = AtomicBool::new(false);
+
+        // 1. SeedIdle in Auto mode keeps initial part warm without tearing down GPU buffers.
+        assert_eq!(tel.snapshot().park_seed_idle, 0);
+        assert!(engine.session_has_part(&s1));
+
+        // 2. Turn 1 (< 70% utilization): prefill 260 tokens, save TurnPreThink, decode 2, IdleTurnEnd.
+        let mut t1_prompt: Vec<u32> = (0..260).map(|i| (i % 7) + 1).collect();
+        engine
+            .reset_for_request(&mut s1, t1_prompt.len() + 16, Some(4), true)
+            .expect("reset1");
+        engine.prefill(&mut s1, &t1_prompt).expect("prefill1");
+        assert!(
+            engine
+                .save_semantic_anchor(&s1, &t1_prompt, AnchorKind::TurnPreThink, &cancel)
+                .expect("save pre_think")
+        );
+        let mut g1 = generation(2);
+        let b1 = engine.decode(&mut s1, &mut g1).expect("decode1");
+        assert!(!b1.tokens.is_empty());
+        let full_hist = engine.history(&s1).to_vec();
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("auto park warm");
+        // Slot stays warm in `warm_idle` with 0 reclaimed cells and 0 PostDecode D2H saves!
+        assert_eq!(engine.warm_idle.len(), 1);
+        assert_eq!(tel.snapshot().reclaimed_cells_total, 0);
+        assert!(
+            !engine
+                .step
+                .anchors
+                .iter()
+                .any(|(_, k)| *k == AnchorKind::PostDecode)
+        );
+
+        // 3. Exact prefix continuation adopts warm VRAM slot in O(1) (`PrefixSource::Device`).
+        let mut exact_cont = full_hist.clone();
+        exact_cont.extend_from_slice(&[3, 4]);
+        engine
+            .reset_for_request(&mut s1, exact_cont.len() + 8, Some(4), true)
+            .expect("reset exact");
+        let r_exact = engine
+            .restore_prefix_under(&mut s1, &exact_cont, exact_cont.len() - 1)
+            .expect("restore exact");
+        assert_eq!(r_exact, full_hist.len());
+        assert_eq!(engine.warm_idle.len(), 0);
+        assert_eq!(
+            engine.prefix_report().expect("report").tier.source,
+            crate::sched::job::PrefixSource::Device
+        );
+        engine
+            .prefill(&mut s1, &exact_cont[r_exact..])
+            .expect("prefill exact tail");
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("stash again");
+        assert_eq!(engine.warm_idle.len(), 1);
+
+        // 4. <think>-stripped continuation rewinds to `t1_prompt` while reusing the warm part!
+        t1_prompt.extend_from_slice(&[5, 6, 7]);
+        engine
+            .reset_for_request(&mut s1, t1_prompt.len() + 8, Some(4), true)
+            .expect("reset strip");
+        let r_strip = engine
+            .restore_prefix_under(&mut s1, &t1_prompt, t1_prompt.len() - 1)
+            .expect("restore strip");
+        assert_eq!(r_strip, 260);
+        assert_eq!(engine.warm_idle.len(), 0);
+        engine
+            .prefill(&mut s1, &t1_prompt[r_strip..])
+            .expect("prefill strip");
+
+        // 5. High-utilization request (>= 85% of POOL = 110 Ki cells) triggers pressure eviction
+        // of warm_idle down to <= 70%, materializing PostDecode into cold store first!
+        engine
+            .reset_for_request(&mut s1, 50_000, Some(4), false)
+            .expect("grow s1 to ~51K");
+        engine
+            .prefill(&mut s1, &[1, 2, 3, 4])
+            .expect("prefill big1");
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("stash ~51K (<85%)");
+        assert_eq!(engine.warm_idle.len(), 1);
+        assert_eq!(tel.snapshot().reclaimed_cells_total, 0);
+
+        let mut s2 = engine.new_session().expect("s2");
+        engine
+            .reset_for_request(&mut s2, 50_000, Some(4), false)
+            .expect("s2 pushes total > 85% -> evicts s1 warm_idle");
+        assert_eq!(engine.warm_idle.len(), 0);
+        assert!(tel.snapshot().park_memory_pressure >= 1);
+        assert!(tel.snapshot().reclaimed_cells_total >= 50_000);
+        assert!(
+            engine
+                .step
+                .anchors
+                .iter()
+                .any(|(_, k)| *k == AnchorKind::PostDecode),
+            "pressure eviction must materialize PostDecode anchor before dropping warm part"
+        );
+
+        // 6. Idle timeout expiration via `background_step()` parks and reclaims expired warm slot.
+        engine.prefill(&mut s2, &[2, 3, 4]).expect("prefill s2");
+        // Shrink s2 below 70% first so IdleTurnEnd stashes it warm.
+        engine
+            .reset_for_request(&mut s2, 64, Some(4), false)
+            .expect("shrink s2");
+        engine.prefill(&mut s2, &[2, 3, 4]).expect("prefill small");
+        engine
+            .park_idle_session(&mut s2, ParkReason::IdleTurnEnd, &cancel)
+            .expect("stash s2 warm");
+        assert_eq!(engine.warm_idle.len(), 1);
+        assert!(ExecutorOps::next_background_wait(&engine).is_some());
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(ExecutorOps::background_pending(&engine));
+        ExecutorOps::background_step(&mut engine);
+        assert_eq!(engine.warm_idle.len(), 0);
+        assert_eq!(tel.snapshot().park_idle_turn_end, 1);
+
+        // 7. Mid-stream cancellation in Auto mode leaves 0 stranded cells.
+        engine
+            .reset_for_request(&mut s2, 128, Some(4), false)
+            .expect("reset cancel");
+        engine.prefill(&mut s2, &[1, 2, 3]).expect("prefill cancel");
+        let c_flag = AtomicBool::new(true);
+        engine
+            .park_idle_session(&mut s2, ParkReason::Cancelled, &c_flag)
+            .expect("cancel reclaim");
+        assert_eq!(engine.warm_idle.len(), 0);
+        assert_eq!(tel.snapshot().park_cancelled, 1);
         assert_eq!(tel.snapshot().live_allocated_cells, 0);
     }
 }

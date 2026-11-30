@@ -22,7 +22,9 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+#[cfg(unix)]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
@@ -58,7 +60,15 @@ pub(crate) const DEFAULT_ANCHOR_MAX_ENTRIES: usize = 8;
 pub(crate) const DEFAULT_GDN_ANCHOR_BUDGET_MIB: u64 = 512;
 pub(crate) const DEFAULT_PARK_BUDGET_MIB: u64 = 2048;
 pub(crate) const DEFAULT_STAGING_SLOT_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const DEFAULT_LOW_WATERMARK_PCT: u8 = 70;
+pub(crate) const DEFAULT_HIGH_WATERMARK_PCT: u8 = 85;
+pub(crate) const DEFAULT_IDLE_TIMEOUT_MS: u64 = 15_000;
+pub(crate) const DEFAULT_MAX_ANCHORS_PER_LINEAGE: usize = 3;
+const DEFAULT_ENV_PARK_MODE: SessionParkMode = SessionParkMode::Off;
 const MAX_STAGING_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RECYCLED_GDN_BUFFERS: usize = 8;
+#[cfg(unix)]
+const SPILL_WRITER_QUEUE_CAP: usize = 256;
 
 const DEFAULT_PEER_BPS: f64 = 20.0e9;
 const DEFAULT_HOST_RAM_BPS: f64 = 18.0e9;
@@ -345,12 +355,166 @@ pub(crate) enum AnchorKind {
     Fork,
 }
 
+/// Operating mode for Honeycomb session parking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SessionParkMode {
+    #[default]
+    Off,
+    /// Retains recently active sessions warm in VRAM below `high_watermark_pct`, reclaiming
+    /// oldest idle sessions down to `<= low_watermark_pct` on memory pressure, allocation demand,
+    /// or `idle_timeout_ms`.
+    Auto,
+    /// Eagerly parks and reclaims every idle session immediately at turn end.
+    Eager,
+}
+
+impl SessionParkMode {
+    pub(crate) const fn is_armed(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+fn parse_session_park_mode(
+    name: &str,
+    raw: Option<&str>,
+    default: SessionParkMode,
+) -> Result<SessionParkMode, EngError> {
+    let Some(v) = raw else {
+        return Ok(default);
+    };
+    let trimmed = v.trim();
+    if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Ok(SessionParkMode::Off)
+    } else if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("pressure") {
+        Ok(SessionParkMode::Auto)
+    } else if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("eager")
+    {
+        Ok(SessionParkMode::Eager)
+    } else {
+        Err(bad_request(format!("invalid {name}={v:?}")))
+    }
+}
+
+/// Sticky watermark hysteresis controller for pressure-aware session parking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PressureGate {
+    low_wm_pct: u8,
+    high_wm_pct: u8,
+    under_pressure: bool,
+}
+
+impl Default for PressureGate {
+    fn default() -> Self {
+        Self::new(DEFAULT_LOW_WATERMARK_PCT, DEFAULT_HIGH_WATERMARK_PCT)
+    }
+}
+
+impl PressureGate {
+    pub(crate) const fn new(low_wm_pct: u8, high_wm_pct: u8) -> Self {
+        Self {
+            low_wm_pct,
+            high_wm_pct,
+            under_pressure: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn under_pressure(&self) -> bool {
+        self.under_pressure
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        allocated_cells: usize,
+        total_cells: usize,
+        vram_short: bool,
+    ) -> bool {
+        if total_cells == 0 {
+            self.under_pressure = vram_short;
+            return self.under_pressure;
+        }
+        let util_bps = (allocated_cells as u128 * 10_000) / (total_cells as u128);
+        if vram_short || util_bps >= u128::from(self.high_wm_pct) * 100 {
+            self.under_pressure = true;
+        } else if util_bps <= u128::from(self.low_wm_pct) * 100 {
+            self.under_pressure = false;
+        }
+        self.under_pressure
+    }
+
+    pub(crate) fn should_continue_reclaim(
+        &self,
+        allocated_cells: usize,
+        total_cells: usize,
+        vram_short: bool,
+    ) -> bool {
+        if vram_short {
+            return true;
+        }
+        if total_cells == 0 {
+            return false;
+        }
+        let util_bps = (allocated_cells as u128 * 10_000) / (total_cells as u128);
+        util_bps > u128::from(self.low_wm_pct) * 100
+    }
+}
+
+/// Runtime policy snapshot shared between [`SessionParkStore`] and [`PooledSessions`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionParkPolicy {
+    pub(crate) mode: Option<SessionParkMode>,
+    pub(crate) low_watermark_pct: u8,
+    pub(crate) high_watermark_pct: u8,
+    pub(crate) idle_timeout_ms: u64,
+}
+
+impl Default for SessionParkPolicy {
+    fn default() -> Self {
+        Self {
+            mode: None,
+            low_watermark_pct: DEFAULT_LOW_WATERMARK_PCT,
+            high_watermark_pct: DEFAULT_HIGH_WATERMARK_PCT,
+            idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
+        }
+    }
+}
+
+/// Single-thread coordination hint passed from `PooledSessions` into `SessionParkStore` on save.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SaveHint {
+    #[default]
+    Full,
+    DeferBlocks {
+        slot_id: u64,
+    },
+    MaterializeBlocksOnly {
+        slot_id: u64,
+        max_blocks: usize,
+    },
+}
+
+/// Lightweight anchor metadata exposed to `PooledSessions` for warm-VRAM slot matching.
+#[derive(Clone, Debug)]
+pub(crate) struct AnchorSlotMeta {
+    pub(crate) key: Arc<[u32]>,
+    pub(crate) full_blocks: usize,
+    pub(crate) vram_owner_slot: Option<u64>,
+}
+
 /// Configuration for idle-session parking and budgeted semantic GDN anchors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SessionParkConfig {
     pub(crate) session_park: bool,
+    pub(crate) park_mode: Option<SessionParkMode>,
     pub(crate) semantic_anchors: bool,
     pub(crate) max_entries: usize,
+    pub(crate) max_anchors_per_lineage: usize,
     pub(crate) gdn_budget_bytes: u64,
     pub(crate) park_budget_bytes: u64,
     pub(crate) nvme_dir: Option<PathBuf>,
@@ -358,14 +522,19 @@ pub(crate) struct SessionParkConfig {
     pub(crate) peer: Option<PeerTierConfig>,
     pub(crate) block_tokens: usize,
     pub(crate) staging_slot_bytes: usize,
+    pub(crate) low_watermark_pct: u8,
+    pub(crate) high_watermark_pct: u8,
+    pub(crate) idle_timeout_ms: u64,
 }
 
 impl Default for SessionParkConfig {
     fn default() -> Self {
         Self {
             session_park: false,
+            park_mode: None,
             semantic_anchors: false,
             max_entries: DEFAULT_ANCHOR_MAX_ENTRIES,
+            max_anchors_per_lineage: DEFAULT_MAX_ANCHORS_PER_LINEAGE,
             gdn_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_MIB * 1024 * 1024,
             park_budget_bytes: DEFAULT_PARK_BUDGET_MIB * 1024 * 1024,
             nvme_dir: None,
@@ -373,11 +542,31 @@ impl Default for SessionParkConfig {
             peer: None,
             block_tokens: BLOCK_TOKENS,
             staging_slot_bytes: DEFAULT_STAGING_SLOT_BYTES,
+            low_watermark_pct: DEFAULT_LOW_WATERMARK_PCT,
+            high_watermark_pct: DEFAULT_HIGH_WATERMARK_PCT,
+            idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
         }
     }
 }
 
 impl SessionParkConfig {
+    pub(crate) fn effective_mode(&self) -> SessionParkMode {
+        self.park_mode.unwrap_or(if self.session_park {
+            SessionParkMode::Eager
+        } else {
+            SessionParkMode::Off
+        })
+    }
+
+    pub(crate) fn policy(&self) -> SessionParkPolicy {
+        SessionParkPolicy {
+            mode: Some(self.effective_mode()),
+            low_watermark_pct: self.low_watermark_pct,
+            high_watermark_pct: self.high_watermark_pct,
+            idle_timeout_ms: self.idle_timeout_ms,
+        }
+    }
+
     pub(crate) fn from_env() -> Result<Self, EngError> {
         let park_raw = parse_env_opt("FIFI_HONEYCOMB_SESSION_PARK")?;
         let anchors_raw = parse_env_opt("FIFI_SEMANTIC_GDN_ANCHORS")?;
@@ -386,8 +575,12 @@ impl SessionParkConfig {
         let park_mib_raw = parse_env_opt("FIFI_HONEYCOMB_PARK_BUDGET_MIB")?;
         let nvme_dir_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let nvme_max_mib_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_MAX_MIB")?;
+        let low_wm_raw = parse_env_opt("FIFI_HONEYCOMB_LOW_WM_PCT")?;
+        let high_wm_raw = parse_env_opt("FIFI_HONEYCOMB_HIGH_WM_PCT")?;
+        let idle_ms_raw = parse_env_opt("FIFI_HONEYCOMB_IDLE_TIMEOUT_MS")?;
+        let lineage_raw = parse_env_opt("FIFI_GDN_ANCHOR_MAX_PER_LINEAGE")?;
         let peer = PeerTierConfig::from_env()?;
-        Self::from_raw(
+        let mut cfg = Self::from_raw(
             park_raw.as_deref(),
             anchors_raw.as_deref(),
             max_entries_raw.as_deref(),
@@ -396,7 +589,33 @@ impl SessionParkConfig {
             nvme_dir_raw.as_deref(),
             nvme_max_mib_raw.as_deref(),
             peer,
-        )
+        )?;
+        if let Some(raw) = low_wm_raw.as_deref() {
+            cfg.low_watermark_pct = raw.trim().parse::<u8>().map_err(|e| {
+                bad_request(format!("invalid FIFI_HONEYCOMB_LOW_WM_PCT={raw:?}: {e}"))
+            })?;
+        }
+        if let Some(raw) = high_wm_raw.as_deref() {
+            cfg.high_watermark_pct = raw.trim().parse::<u8>().map_err(|e| {
+                bad_request(format!("invalid FIFI_HONEYCOMB_HIGH_WM_PCT={raw:?}: {e}"))
+            })?;
+        }
+        if let Some(raw) = idle_ms_raw.as_deref() {
+            cfg.idle_timeout_ms = raw.trim().parse::<u64>().map_err(|e| {
+                bad_request(format!(
+                    "invalid FIFI_HONEYCOMB_IDLE_TIMEOUT_MS={raw:?}: {e}"
+                ))
+            })?;
+        }
+        if let Some(raw) = lineage_raw.as_deref() {
+            cfg.max_anchors_per_lineage = raw.trim().parse::<usize>().map_err(|e| {
+                bad_request(format!(
+                    "invalid FIFI_GDN_ANCHOR_MAX_PER_LINEAGE={raw:?}: {e}"
+                ))
+            })?;
+        }
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -410,7 +629,12 @@ impl SessionParkConfig {
         nvme_max_mib_raw: Option<&str>,
         peer: Option<PeerTierConfig>,
     ) -> Result<Self, EngError> {
-        let session_park = parse_bool_str("FIFI_HONEYCOMB_SESSION_PARK", session_park_raw, false)?;
+        let mode = parse_session_park_mode(
+            "FIFI_HONEYCOMB_SESSION_PARK",
+            session_park_raw,
+            DEFAULT_ENV_PARK_MODE,
+        )?;
+        let session_park = mode.is_armed();
         let semantic_flag =
             parse_bool_str("FIFI_SEMANTIC_GDN_ANCHORS", semantic_anchors_raw, false)?;
         let semantic_anchors = session_park || semantic_flag;
@@ -461,8 +685,10 @@ impl SessionParkConfig {
 
         let cfg = Self {
             session_park,
+            park_mode: Some(mode),
             semantic_anchors,
             max_entries,
+            max_anchors_per_lineage: DEFAULT_MAX_ANCHORS_PER_LINEAGE,
             gdn_budget_bytes,
             park_budget_bytes,
             nvme_dir,
@@ -470,13 +696,16 @@ impl SessionParkConfig {
             peer,
             block_tokens: BLOCK_TOKENS,
             staging_slot_bytes: DEFAULT_STAGING_SLOT_BYTES,
+            low_watermark_pct: DEFAULT_LOW_WATERMARK_PCT,
+            high_watermark_pct: DEFAULT_HIGH_WATERMARK_PCT,
+            idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
         };
         cfg.validate()?;
         Ok(cfg)
     }
 
     pub(crate) fn any_armed(&self) -> bool {
-        self.session_park || self.semantic_anchors
+        self.effective_mode().is_armed() || self.semantic_anchors
     }
 
     pub(crate) fn validate(&self) -> Result<(), EngError> {
@@ -494,12 +723,26 @@ impl SessionParkConfig {
                 self.staging_slot_bytes
             )));
         }
+        if self.low_watermark_pct == 0
+            || self.low_watermark_pct >= self.high_watermark_pct
+            || self.high_watermark_pct > 100
+        {
+            return Err(bad_request(format!(
+                "invalid pressure watermarks low={}%, high={}% (require 0 < low < high <= 100)",
+                self.low_watermark_pct, self.high_watermark_pct
+            )));
+        }
         if !self.any_armed() {
             return Ok(());
         }
         if self.max_entries == 0 {
             return Err(bad_request(
                 "FIFI_GDN_ANCHOR_MAX_ENTRIES must be >= 1 when armed",
+            ));
+        }
+        if self.max_anchors_per_lineage == 0 {
+            return Err(bad_request(
+                "FIFI_GDN_ANCHOR_MAX_PER_LINEAGE must be >= 1 when armed",
             ));
         }
         if self.gdn_budget_bytes == 0 {
@@ -567,6 +810,10 @@ pub(crate) struct SessionParkTelemetry {
     nvme_written_bytes: AtomicU64,
     nvme_evicted_entries: AtomicU64,
     cell_pool: OnceLock<Arc<crate::family::cell_pool::CellPool>>,
+    policy: Mutex<SessionParkPolicy>,
+    save_hint: Mutex<SaveHint>,
+    restore_skip_blocks: Mutex<Option<usize>>,
+    anchor_meta: Mutex<Vec<AnchorSlotMeta>>,
 }
 
 impl SessionParkTelemetry {
@@ -576,6 +823,72 @@ impl SessionParkTelemetry {
 
     pub(crate) fn set_armed(&self, armed: bool) {
         self.armed.store(armed, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_policy(&self, policy: SessionParkPolicy) {
+        *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = policy;
+    }
+
+    pub(crate) fn policy(&self) -> SessionParkPolicy {
+        *self.policy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set_save_hint(&self, hint: SaveHint) {
+        *self.save_hint.lock().unwrap_or_else(|e| e.into_inner()) = hint;
+    }
+
+    pub(crate) fn take_save_hint(&self) -> SaveHint {
+        std::mem::take(&mut *self.save_hint.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn set_restore_skip_blocks(&self, skip_blocks: Option<usize>) {
+        *self
+            .restore_skip_blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = skip_blocks;
+    }
+
+    pub(crate) fn take_restore_skip_blocks(&self) -> Option<usize> {
+        self.restore_skip_blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub(crate) fn set_anchor_meta(&self, meta: Vec<AnchorSlotMeta>) {
+        *self.anchor_meta.lock().unwrap_or_else(|e| e.into_inner()) = meta;
+    }
+
+    pub(crate) fn best_anchor_meta(&self, prompt: &[u32], limit: usize) -> Option<AnchorSlotMeta> {
+        if prompt.len() < 2 {
+            return None;
+        }
+        let max_len = limit.min(prompt.len() - 1);
+        let guard = self.anchor_meta.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter(|a| a.key.len() <= max_len && prompt.starts_with(&a.key))
+            .max_by_key(|a| a.key.len())
+            .cloned()
+    }
+
+    pub(crate) fn max_vram_owned_blocks(&self, slot_id: u64) -> Option<usize> {
+        let guard = self.anchor_meta.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter(|a| a.vram_owner_slot == Some(slot_id))
+            .map(|a| a.full_blocks)
+            .max()
+    }
+
+    pub(crate) fn record_warm_device_hit(&self, kind: AnchorKind) {
+        let hit = match kind {
+            AnchorKind::Root => crate::sched::job::PrefixHit::Root,
+            AnchorKind::Fork => crate::sched::job::PrefixHit::Block,
+            AnchorKind::TurnPreThink | AnchorKind::PostDecode => crate::sched::job::PrefixHit::Tip,
+        };
+        self.set_last_restore(hit, crate::sched::job::PrefixSource::Device, 0, 0);
+        self.record_anchor_hit(kind);
     }
 
     pub(crate) fn record_park(&self, reason: ParkReason, vram_freed: u64, cells_freed: usize) {
@@ -944,11 +1257,44 @@ impl TierThroughputEstimator {
 struct SpillSlotMeta {
     slot_idx: usize,
     len: usize,
-    digest: [u8; 32],
+    op_seq: u64,
+    digest: Option<[u8; 32]>,
+}
+
+#[cfg(unix)]
+struct SpillJob {
+    op_seq: u64,
+    offset: u64,
+    bytes: Arc<Vec<u8>>,
+}
+
+#[cfg(unix)]
+enum SpillMsg {
+    Write(SpillJob),
+    Flush(mpsc::SyncSender<()>),
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct SpillShared {
+    inflight: HashMap<u64, Arc<Vec<u8>>>,
+    completed_digests: HashMap<u64, [u8; 32]>,
+    failed_ops: HashMap<u64, String>,
+    write_err: Option<String>,
 }
 
 #[cfg(unix)]
 static PARK_SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_os = "linux")]
+fn try_set_nocow(path: &Path) {
+    let _ = std::process::Command::new("chattr")
+        .arg("+C")
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
 
 #[cfg(unix)]
 fn write_exact_at(file: &File, mut offset: u64, mut bytes: &[u8]) -> std::io::Result<()> {
@@ -982,18 +1328,58 @@ fn read_exact_at(file: &File, mut offset: u64, mut bytes: &mut [u8]) -> std::io:
     Ok(())
 }
 
+#[cfg(unix)]
+fn run_spill_writer(
+    worker_file: File,
+    rx: mpsc::Receiver<SpillMsg>,
+    shared: Arc<Mutex<SpillShared>>,
+) {
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            SpillMsg::Write(job) => {
+                let digest: [u8; 32] = Sha256::digest(job.bytes.as_slice()).into();
+                let res = write_exact_at(&worker_file, job.offset, job.bytes.as_slice());
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.inflight.remove(&job.op_seq);
+                match res {
+                    Ok(()) => {
+                        guard.completed_digests.insert(job.op_seq, digest);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        guard.failed_ops.insert(job.op_seq, msg.clone());
+                        if guard.write_err.is_none() {
+                            guard.write_err = Some(msg);
+                        }
+                    }
+                }
+            }
+            SpillMsg::Flush(ack) => {
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
 /// Bounded reusable freelist NVMe spill file for cold 128-token KV blocks with SHA-256 verification.
 pub(crate) struct FreelistSpillStore {
     #[cfg(unix)]
     file: File,
     #[cfg(unix)]
     path: PathBuf,
+    #[cfg(unix)]
+    writer_tx: Option<mpsc::SyncSender<SpillMsg>>,
+    #[cfg(unix)]
+    writer_join: Option<std::thread::JoinHandle<()>>,
+    #[cfg(unix)]
+    shared: Arc<Mutex<SpillShared>>,
     #[cfg(not(unix))]
     mem_slots: Vec<Vec<u8>>,
     slot_stride_bytes: usize,
     max_slots: Option<usize>,
     free_slots: Vec<usize>,
     high_water_slots: usize,
+    next_op_seq: u64,
     slots: HashMap<ChunkId, SpillSlotMeta>,
     lru: VecDeque<ChunkId>,
     written_entries: u32,
@@ -1026,7 +1412,7 @@ impl FreelistSpillStore {
             }
         };
         #[cfg(unix)]
-        let (file, path) = {
+        let (file, path, writer_tx, writer_join, shared) = {
             crate::storage_guard::require_local(dir, "session park NVMe spill directory")?;
             std::fs::create_dir_all(dir).map_err(|e| {
                 EngError::Checkpoint(format!(
@@ -1049,7 +1435,28 @@ impl FreelistSpillStore {
                         path.display()
                     ))
                 })?;
-            (file, path)
+            #[cfg(target_os = "linux")]
+            try_set_nocow(&path);
+            let worker_file = file.try_clone().map_err(|e| {
+                let _ = std::fs::remove_file(&path);
+                EngError::Checkpoint(format!(
+                    "session_park: failed to clone NVMe spill fd {}: {e}",
+                    path.display()
+                ))
+            })?;
+            let (tx, rx) = mpsc::sync_channel::<SpillMsg>(SPILL_WRITER_QUEUE_CAP);
+            let shared = Arc::new(Mutex::new(SpillShared::default()));
+            let shared_bg = Arc::clone(&shared);
+            let handle = std::thread::Builder::new()
+                .name("fifi-spill-wr".to_owned())
+                .spawn(move || run_spill_writer(worker_file, rx, shared_bg))
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&path);
+                    EngError::Checkpoint(format!(
+                        "session_park: failed to spawn NVMe spill writer: {e}"
+                    ))
+                })?;
+            (file, path, Some(tx), Some(handle), shared)
         };
         #[cfg(not(unix))]
         let _ = dir;
@@ -1058,12 +1465,19 @@ impl FreelistSpillStore {
             file,
             #[cfg(unix)]
             path,
+            #[cfg(unix)]
+            writer_tx,
+            #[cfg(unix)]
+            writer_join,
+            #[cfg(unix)]
+            shared,
             #[cfg(not(unix))]
             mem_slots: Vec::new(),
             slot_stride_bytes,
             max_slots,
             free_slots: Vec::new(),
             high_water_slots: 0,
+            next_op_seq: 1,
             slots: HashMap::new(),
             lru: VecDeque::new(),
             written_entries: 0,
@@ -1072,6 +1486,36 @@ impl FreelistSpillStore {
             #[cfg(test)]
             inject_write_failure: false,
         })
+    }
+
+    pub(crate) fn flush(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(tx) = &self.writer_tx {
+                let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+                if tx.send(SpillMsg::Flush(ack_tx)).is_ok() {
+                    let _ = ack_rx.recv();
+                }
+            }
+            self.drain_completed_digests();
+        }
+    }
+
+    #[cfg(unix)]
+    fn drain_completed_digests(&mut self) {
+        let completed: Vec<(u64, [u8; 32])> = {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.completed_digests.drain().collect()
+        };
+        if completed.is_empty() {
+            return;
+        }
+        let map: HashMap<u64, [u8; 32]> = completed.into_iter().collect();
+        for meta in self.slots.values_mut() {
+            if let Some(&d) = map.get(&meta.op_seq) {
+                meta.digest = Some(d);
+            }
+        }
     }
 
     pub(crate) fn contains(&self, chunk_id: &ChunkId) -> bool {
@@ -1117,6 +1561,7 @@ impl FreelistSpillStore {
 
     fn compact_if_empty(&mut self) {
         if self.slots.is_empty() {
+            self.flush();
             self.high_water_slots = 0;
             self.free_slots.clear();
             #[cfg(unix)]
@@ -1126,22 +1571,20 @@ impl FreelistSpillStore {
         }
     }
 
-    pub(crate) fn write_block(
+    pub(crate) fn enqueue_spill(
         &mut self,
         chunk_id: ChunkId,
-        bytes: &[u8],
-        digest: [u8; 32],
+        bytes: Vec<u8>,
     ) -> Result<(), EngError> {
-        if bytes.len() > self.slot_stride_bytes {
+        let byte_len = bytes.len();
+        if byte_len > self.slot_stride_bytes {
             return Err(bad_request(format!(
-                "NVMe spill block ({} B) exceeds slot_stride_bytes ({})",
-                bytes.len(),
+                "NVMe spill block ({byte_len} B) exceeds slot_stride_bytes ({})",
                 self.slot_stride_bytes
             )));
         }
         if let Some(existing) = self.slots.get(&chunk_id)
-            && existing.len == bytes.len()
-            && existing.digest == digest
+            && existing.len == byte_len
         {
             self.touch(&chunk_id);
             return Ok(());
@@ -1154,36 +1597,79 @@ impl FreelistSpillStore {
                 "session_park: injected NVMe spill write failure".to_owned(),
             ));
         }
+        let op_seq = self.next_op_seq;
+        self.next_op_seq = self.next_op_seq.wrapping_add(1);
         #[cfg(unix)]
-        {
-            let offset = (slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
-            if let Err(e) = write_exact_at(&self.file, offset, bytes) {
+        let digest_opt = {
+            let prev_err = self
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .write_err
+                .take();
+            if let Some(err) = prev_err {
                 self.release_slot_alloc(slot_idx, from_free);
                 return Err(EngError::Checkpoint(format!(
-                    "session_park: NVMe spill write failed: {e}"
+                    "session_park: NVMe spill write failed: {err}"
                 )));
             }
-        }
+            let offset = (slot_idx as u64).saturating_mul(self.slot_stride_bytes as u64);
+            let arc_bytes = Arc::new(bytes);
+            {
+                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.inflight.insert(op_seq, Arc::clone(&arc_bytes));
+            }
+            let sent = self.writer_tx.as_ref().is_some_and(|tx| {
+                tx.send(SpillMsg::Write(SpillJob {
+                    op_seq,
+                    offset,
+                    bytes: arc_bytes,
+                }))
+                .is_ok()
+            });
+            if !sent {
+                self.shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .inflight
+                    .remove(&op_seq);
+                self.release_slot_alloc(slot_idx, from_free);
+                return Err(EngError::Checkpoint(
+                    "session_park: NVMe spill writer channel closed".to_owned(),
+                ));
+            }
+            None
+        };
         #[cfg(not(unix))]
-        {
+        let digest_opt = {
+            let d: [u8; 32] = Sha256::digest(&bytes).into();
             if slot_idx >= self.mem_slots.len() {
                 self.mem_slots
                     .resize_with(slot_idx + 1, || vec![0u8; self.slot_stride_bytes]);
             }
-            self.mem_slots[slot_idx][..bytes.len()].copy_from_slice(bytes);
-        }
+            self.mem_slots[slot_idx][..byte_len].copy_from_slice(&bytes);
+            Some(d)
+        };
         if let Some(old) = self.slots.insert(
             chunk_id,
             SpillSlotMeta {
                 slot_idx,
-                len: bytes.len(),
-                digest,
+                len: byte_len,
+                op_seq,
+                digest: digest_opt,
             },
         ) {
+            #[cfg(unix)]
+            {
+                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.inflight.remove(&old.op_seq);
+                guard.completed_digests.remove(&old.op_seq);
+                guard.failed_ops.remove(&old.op_seq);
+            }
             self.free_slots.push(old.slot_idx);
         }
         self.written_entries = self.written_entries.saturating_add(1);
-        self.written_bytes = self.written_bytes.saturating_add(bytes.len() as u64);
+        self.written_bytes = self.written_bytes.saturating_add(byte_len as u64);
         self.touch(&chunk_id);
         Ok(())
     }
@@ -1192,9 +1678,47 @@ impl FreelistSpillStore {
         &mut self,
         chunk_id: &ChunkId,
     ) -> Result<Option<Vec<u8>>, EngError> {
+        #[cfg(unix)]
+        self.drain_completed_digests();
         let Some(meta) = self.slots.get(chunk_id).copied() else {
             return Ok(None);
         };
+        #[cfg(unix)]
+        let expected_digest = {
+            let inflight_hit = {
+                let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.inflight.get(&meta.op_seq).cloned()
+            };
+            if let Some(arc_bytes) = inflight_hit {
+                self.touch(chunk_id);
+                return Ok(Some((*arc_bytes).clone()));
+            }
+            match meta.digest {
+                Some(d) => d,
+                None => {
+                    self.flush();
+                    let refreshed = self.slots.get(chunk_id).and_then(|m| m.digest);
+                    let Some(d) = refreshed else {
+                        let err = {
+                            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                            guard
+                                .failed_ops
+                                .remove(&meta.op_seq)
+                                .or_else(|| guard.write_err.take())
+                        }
+                        .unwrap_or_else(|| "missing background spill digest".to_owned());
+                        self.remove(chunk_id);
+                        return Err(EngError::Checkpoint(format!(
+                            "session_park: NVMe spill write failed: {err}"
+                        )));
+                    };
+                    d
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let expected_digest = meta.digest.unwrap_or_default();
+
         let mut buf = vec![0u8; meta.len];
         #[cfg(unix)]
         {
@@ -1208,7 +1732,7 @@ impl FreelistSpillStore {
             buf.copy_from_slice(&self.mem_slots[meta.slot_idx][..meta.len]);
         }
         let actual: [u8; 32] = Sha256::digest(&buf).into();
-        if actual != meta.digest {
+        if actual != expected_digest {
             self.remove(chunk_id);
             return Err(EngError::Checkpoint(
                 "session_park: NVMe spill block failed sha256 verification".to_owned(),
@@ -1222,6 +1746,13 @@ impl FreelistSpillStore {
         let Some(meta) = self.slots.remove(chunk_id) else {
             return false;
         };
+        #[cfg(unix)]
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.inflight.remove(&meta.op_seq);
+            guard.completed_digests.remove(&meta.op_seq);
+            guard.failed_ops.remove(&meta.op_seq);
+        }
         if let Some(pos) = self.lru.iter().position(|id| id == chunk_id) {
             self.lru.remove(pos);
         }
@@ -1237,6 +1768,13 @@ impl FreelistSpillStore {
         let pos = self.lru.iter().position(|id| !is_pinned(id))?;
         let victim = self.lru.remove(pos)?;
         if let Some(meta) = self.slots.remove(&victim) {
+            #[cfg(unix)]
+            {
+                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.inflight.remove(&meta.op_seq);
+                guard.completed_digests.remove(&meta.op_seq);
+                guard.failed_ops.remove(&meta.op_seq);
+            }
             self.evicted_entries = self.evicted_entries.saturating_add(1);
             self.free_slots.push(meta.slot_idx);
             self.compact_if_empty();
@@ -1246,6 +1784,7 @@ impl FreelistSpillStore {
 
     #[cfg(test)]
     pub(crate) fn corrupt_slot_for_test(&mut self, chunk_id: &ChunkId) -> bool {
+        self.flush();
         let Some(&meta) = self.slots.get(chunk_id) else {
             return false;
         };
@@ -1275,6 +1814,10 @@ impl FreelistSpillStore {
 #[cfg(unix)]
 impl Drop for FreelistSpillStore {
     fn drop(&mut self) {
+        drop(self.writer_tx.take());
+        if let Some(handle) = self.writer_join.take() {
+            let _ = handle.join();
+        }
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -1305,6 +1848,7 @@ pub(crate) struct SemanticGdnAnchor {
     pub(crate) tail_kv: Vec<Vec<u8>>,
     pub(crate) gdn: GdnSnapshot,
     pub(crate) last_used_seq: u64,
+    pub(crate) vram_owner_slot: Option<u64>,
 }
 
 impl SemanticGdnAnchor {
@@ -1426,6 +1970,7 @@ impl PingPongStaging {
 
     /// Reads `bytes` starting at `offset` from `buf` into a newly allocated host `Vec<u8>` via
     /// the bounded `<= 4 MiB` ping-pong pinned staging pair. Returns `Ok(None)` if `cancel` fires.
+    #[cfg(test)]
     pub(crate) fn read_device_chunked(
         &mut self,
         ctx: &CudaContext,
@@ -1463,9 +2008,13 @@ impl PingPongStaging {
         while cursor < total || pending[0].is_some() || pending[1].is_some() {
             let slot_idx = self.next;
             self.next = 1 - self.next;
-            if let Some((dst_off, len)) = pending[slot_idx].take() {
-                self.slots[slot_idx].wait(&self.events[slot_idx])?;
-                self.slots[slot_idx].read(0, &mut dst[dst_off..dst_off + len])?;
+            if let Some((dst_off, len)) = pending[slot_idx].take()
+                && let Err(e) = self.slots[slot_idx]
+                    .wait(&self.events[slot_idx])
+                    .and_then(|()| self.slots[slot_idx].read(0, &mut dst[dst_off..dst_off + len]))
+            {
+                let _ = self.drain_all(stream);
+                return Err(e);
             }
             if cancel.load(Ordering::SeqCst) {
                 let _ = self.drain_all(stream);
@@ -1529,11 +2078,33 @@ impl PingPongStaging {
 struct SaveTransaction {
     ram_snap: crate::family::parking::ParkStoreSnapshot,
     prev_block_tier: HashMap<ChunkId, BlockTier>,
-    prev_digests: HashMap<ChunkId, [u8; 32]>,
     prev_refcount: HashMap<ChunkId, usize>,
     spilled_to_nvme: Vec<ChunkId>,
     nvme_evicted: Vec<ChunkId>,
     temp_pinned: Vec<ChunkId>,
+}
+
+fn same_conversation_chain(a: &[u32], b: &[u32]) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+#[cfg(any(feature = "native-cuda", test))]
+fn take_recycled_buf(pool: &mut Vec<Vec<u8>>, len: usize) -> Result<Vec<u8>, EngError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if let Some(pos) = pool.iter().position(|b| b.len() == len) {
+        return Ok(pool.swap_remove(pos));
+    }
+    host_zeroed(len)
+}
+
+fn recycle_gdn_snapshot(pool: &mut Vec<Vec<u8>>, gdn: GdnSnapshot) {
+    for buf in gdn.buffers {
+        if !buf.is_empty() && pool.len() < MAX_RECYCLED_GDN_BUFFERS {
+            pool.push(buf);
+        }
+    }
 }
 
 /// Session-pool-independent block-deduplicated KV and semantic GDN anchor store.
@@ -1550,11 +2121,15 @@ pub(crate) struct SessionParkStore {
     full_block_bytes: usize,
     ram: ParkStore,
     block_tier: HashMap<ChunkId, BlockTier>,
-    chunk_digests: HashMap<ChunkId, [u8; 32]>,
     chunk_refcount: HashMap<ChunkId, usize>,
     nvme: Option<FreelistSpillStore>,
     #[cfg(feature = "native-cuda")]
     staging: Option<PingPongStaging>,
+    #[cfg(feature = "native-cuda")]
+    copy_stream: Option<DeviceStream>,
+    #[cfg(feature = "native-cuda")]
+    copy_fence: Option<DeviceEvent>,
+    gdn_buf_pool: Vec<Vec<u8>>,
     anchors: Vec<SemanticGdnAnchor>,
     anchor_seq: u64,
     throughput: TierThroughputEstimator,
@@ -1591,6 +2166,7 @@ impl SessionParkStore {
         };
         let telemetry = Arc::new(SessionParkTelemetry::default());
         telemetry.set_armed(config.any_armed());
+        telemetry.set_policy(config.policy());
         let ram_budget = if config.any_armed() {
             config.park_budget_bytes
         } else {
@@ -1609,11 +2185,15 @@ impl SessionParkStore {
             full_block_bytes,
             ram: ParkStore::new(ram_budget),
             block_tier: HashMap::new(),
-            chunk_digests: HashMap::new(),
             chunk_refcount: HashMap::new(),
             nvme,
             #[cfg(feature = "native-cuda")]
             staging: None,
+            #[cfg(feature = "native-cuda")]
+            copy_stream: None,
+            #[cfg(feature = "native-cuda")]
+            copy_fence: None,
+            gdn_buf_pool: Vec::new(),
             anchors: Vec::new(),
             anchor_seq: 0,
             throughput: TierThroughputEstimator::default(),
@@ -1646,6 +2226,8 @@ impl SessionParkStore {
         )?;
         if store.config.any_armed() {
             store.staging = Some(PingPongStaging::new(ctx, store.config.staging_slot_bytes)?);
+            store.copy_stream = ctx.stream().ok();
+            store.copy_fence = ctx.event().ok();
         }
         Ok(store)
     }
@@ -1680,7 +2262,7 @@ impl SessionParkStore {
     }
 
     pub(crate) fn session_parking_armed(&self) -> bool {
-        self.config.session_park
+        self.config.effective_mode().is_armed()
     }
 
     pub(crate) fn semantic_anchors_armed(&self) -> bool {
@@ -1768,6 +2350,16 @@ impl SessionParkStore {
         });
         self.telemetry
             .set_storage_gauges(self.ram.used_bytes(), we, wb, ev);
+        let meta = self
+            .anchors
+            .iter()
+            .map(|a| AnchorSlotMeta {
+                key: Arc::clone(&a.key),
+                full_blocks: a.full_blocks,
+                vram_owner_slot: a.vram_owner_slot,
+            })
+            .collect();
+        self.telemetry.set_anchor_meta(meta);
     }
 
     fn touch_block(&mut self, chunk_id: &ChunkId) {
@@ -1792,7 +2384,6 @@ impl SessionParkStore {
         SaveTransaction {
             ram_snap: self.ram.snapshot(),
             prev_block_tier: self.block_tier.clone(),
-            prev_digests: self.chunk_digests.clone(),
             prev_refcount: self.chunk_refcount.clone(),
             spilled_to_nvme: Vec::new(),
             nvme_evicted: Vec::new(),
@@ -1845,7 +2436,6 @@ impl SessionParkStore {
         chunk_id: ChunkId,
         bytes: Vec<u8>,
     ) -> Result<(), EngError> {
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
         let key = self.park_key_for(&chunk_id);
         let payload = ParkedPayload {
             state: Vec::new(),
@@ -1858,9 +2448,9 @@ impl SessionParkStore {
                 self.ram.budget_bytes()
             )));
         }
-        // `tx` holds `tx.ram_snap` from `begin_tx()`, and the caller rolls back both `self.ram`
-        // and every NVMe spill recorded in `tx.spilled_to_nvme` on any `Err`, avoiding an O(N)
-        // per-block store snapshot inside the multi-thousand-block save loop.
+        // In-process `HostRam` payloads live in immutable `Arc<ParkedPayload>` allocations;
+        // SHA-256 hashing and `pwrite` execute off-thread in `FreelistSpillStore` only when cold
+        // blocks spill from `HostRam` to NVMe.
         let clean_shadow = !self.is_chunk_pinned(&chunk_id);
         let evicted = match self
             .ram
@@ -1886,23 +2476,15 @@ impl SessionParkStore {
             };
             let ev_pinned = self.is_chunk_pinned(&ev_cid);
             if let Some(nvme) = &mut self.nvme {
-                let ev_digest = self
-                    .chunk_digests
-                    .get(&ev_cid)
-                    .copied()
-                    .unwrap_or_else(|| Sha256::digest(&ev_payload.kv_rows).into());
-                let res = nvme.write_block(ev_cid, &ev_payload.kv_rows, ev_digest);
-                let res = match res {
+                let spill_bytes = ev_payload.kv_rows;
+                let res = match nvme.enqueue_spill(ev_cid, spill_bytes.clone()) {
                     Err(EngError::MemoryPlan(_)) => {
                         let refcounts = &self.chunk_refcount;
                         while let Some(dropped_nvme) =
                             nvme.pop_lru_unpinned(|id| refcounts.get(id).copied().unwrap_or(0) > 0)
                         {
                             nvme_dropped.push(dropped_nvme);
-                            if nvme
-                                .write_block(ev_cid, &ev_payload.kv_rows, ev_digest)
-                                .is_ok()
-                            {
+                            if nvme.enqueue_spill(ev_cid, spill_bytes.clone()).is_ok() {
                                 break;
                             }
                         }
@@ -1941,11 +2523,9 @@ impl SessionParkStore {
         }
         for dropped in nvme_dropped.iter().chain(ram_dropped.iter()) {
             self.block_tier.remove(dropped);
-            self.chunk_digests.remove(dropped);
         }
         tx.spilled_to_nvme.extend(spilled_to_nvme);
         tx.nvme_evicted.extend(nvme_dropped);
-        self.chunk_digests.insert(chunk_id, digest);
         self.block_tier.insert(chunk_id, BlockTier::HostRam);
         Ok(())
     }
@@ -1954,9 +2534,20 @@ impl SessionParkStore {
         let evicted = self.anchors.remove(index);
         self.telemetry.inc_anchors_evicted(1);
         self.release_anchor_chunks(&evicted.block_chunks);
+        recycle_gdn_snapshot(&mut self.gdn_buf_pool, evicted.gdn);
     }
 
-    fn pick_anchor_victim(&self, new_kind: AnchorKind) -> Option<usize> {
+    fn non_root_chain_count(&self, key: &[u32], incoming_key: Option<&[u32]>) -> usize {
+        let existing = self
+            .anchors
+            .iter()
+            .filter(|a| a.kind != AnchorKind::Root && same_conversation_chain(&a.key, key))
+            .count();
+        let extra = usize::from(incoming_key.is_some_and(|inc| same_conversation_chain(inc, key)));
+        existing + extra
+    }
+
+    fn pick_anchor_victim(&self, incoming_key: Option<&[u32]>) -> Option<usize> {
         let oldest_of = |pred: &dyn Fn(&SemanticGdnAnchor) -> bool| -> Option<usize> {
             self.anchors
                 .iter()
@@ -1965,17 +2556,47 @@ impl SessionParkStore {
                 .min_by_key(|(_, a)| a.last_used_seq)
                 .map(|(i, _)| i)
         };
-        let _ = new_kind;
+        let lineage_cap = self.config.max_anchors_per_lineage;
         oldest_of(&|a| a.kind == AnchorKind::PostDecode)
+            .or_else(|| {
+                // First evict from conversation chains exceeding `max_anchors_per_lineage`.
+                oldest_of(&|a| {
+                    matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::Fork)
+                        && self.non_root_chain_count(&a.key, incoming_key) > lineage_cap
+                })
+            })
+            .or_else(|| {
+                // Next evict from chains holding multiple non-Root anchors so sibling users keep
+                // at least one TurnPreThink anchor under multi-client contention.
+                oldest_of(&|a| {
+                    matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::Fork)
+                        && self.non_root_chain_count(&a.key, incoming_key) > 1
+                })
+            })
             .or_else(|| {
                 oldest_of(&|a| matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::Fork))
             })
             .or_else(|| oldest_of(&|a| a.kind == AnchorKind::Root))
     }
 
+    fn clear_satisfied_vram_owners(&mut self) {
+        let block_tier = &self.block_tier;
+        for anchor in &mut self.anchors {
+            if anchor.vram_owner_slot.is_some()
+                && anchor
+                    .block_chunks
+                    .iter()
+                    .all(|cid| block_tier.contains_key(cid))
+            {
+                anchor.vram_owner_slot = None;
+            }
+        }
+    }
+
     fn commit_anchor(&mut self, mut anchor: SemanticGdnAnchor) -> Result<bool, EngError> {
         let new_bytes = anchor.gdn_plus_tail_bytes();
         if new_bytes > self.config.gdn_budget_bytes {
+            recycle_gdn_snapshot(&mut self.gdn_buf_pool, anchor.gdn);
             return Ok(false);
         }
         self.anchor_seq = self.anchor_seq.wrapping_add(1);
@@ -1991,6 +2612,7 @@ impl SessionParkStore {
             }
             let old = self.anchors.remove(pos);
             self.release_anchor_chunks(&old.block_chunks);
+            recycle_gdn_snapshot(&mut self.gdn_buf_pool, old.gdn);
         }
 
         if anchor.kind == AnchorKind::PostDecode {
@@ -2006,10 +2628,12 @@ impl SessionParkStore {
             }
         }
 
+        let inc_non_root = (anchor.kind != AnchorKind::Root).then_some(anchor.key.as_ref());
         while self.anchors.len() >= self.config.max_entries
             || self.total_gdn_bytes().saturating_add(new_bytes) > self.config.gdn_budget_bytes
         {
-            let Some(victim) = self.pick_anchor_victim(anchor.kind) else {
+            let Some(victim) = self.pick_anchor_victim(inc_non_root) else {
+                recycle_gdn_snapshot(&mut self.gdn_buf_pool, anchor.gdn);
                 return Ok(false);
             };
             self.evict_anchor_at(victim);
@@ -2017,6 +2641,7 @@ impl SessionParkStore {
 
         self.pin_anchor_chunks(&anchor.block_chunks);
         self.anchors.push(anchor);
+        self.clear_satisfied_vram_owners();
         self.sync_tier_gauges();
         Ok(true)
     }
@@ -2028,6 +2653,19 @@ impl SessionParkStore {
         key: &[u32],
         kind: AnchorKind,
         cancel: &AtomicBool,
+        read_block: impl FnMut(usize, usize) -> Result<Option<Vec<u8>>, EngError>,
+        read_tail_and_gdn: impl FnMut() -> Result<Option<(Vec<Vec<u8>>, GdnSnapshot)>, EngError>,
+    ) -> Result<bool, EngError> {
+        let hint = self.telemetry.take_save_hint();
+        self.save_anchor_with_hint(key, kind, cancel, hint, read_block, read_tail_and_gdn)
+    }
+
+    fn save_anchor_with_hint(
+        &mut self,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+        hint: SaveHint,
         mut read_block: impl FnMut(usize, usize) -> Result<Option<Vec<u8>>, EngError>,
         mut read_tail_and_gdn: impl FnMut() -> Result<Option<(Vec<Vec<u8>>, GdnSnapshot)>, EngError>,
     ) -> Result<bool, EngError> {
@@ -2037,19 +2675,31 @@ impl SessionParkStore {
         let fed = key.len() - 1;
         let full_blocks = fed / self.config.block_tokens;
         let tail_rows = fed % self.config.block_tokens;
+
+        // Shared Root and Fork anchors always export missing blocks immediately so concurrent
+        // branching sessions can clone from HostRam/NVMe without touching the parent's VRAM slot.
+        let effective_hint = match (hint, kind) {
+            (SaveHint::DeferBlocks { .. }, AnchorKind::Root | AnchorKind::Fork) => SaveHint::Full,
+            (h, _) => h,
+        };
+        let export_blocks = match effective_hint {
+            SaveHint::MaterializeBlocksOnly { max_blocks, .. } => max_blocks.min(full_blocks),
+            SaveHint::Full | SaveHint::DeferBlocks { .. } => full_blocks,
+        };
         let block_chunks = compute_block_chunks(
             self.namespace,
             self.config.block_tokens,
             self.attend_slots,
             self.delta_slots,
-            &key[..fed],
+            &key[..export_blocks * self.config.block_tokens],
         )?;
 
         let mut tx = self.begin_tx();
         let mut reused = 0u64;
         let mut written = 0u64;
+        let mut deferred_owner: Option<u64> = None;
 
-        for b in 0..full_blocks {
+        for b in 0..export_blocks {
             for layer_slot in 0..self.attend_slots {
                 if cancel.load(Ordering::SeqCst) {
                     self.rollback_save(tx);
@@ -2060,6 +2710,10 @@ impl SessionParkStore {
                     self.touch_block(&cid);
                     self.temp_pin(&mut tx, cid);
                     reused += 1;
+                    continue;
+                }
+                if let SaveHint::DeferBlocks { slot_id } = effective_hint {
+                    deferred_owner = Some(slot_id);
                     continue;
                 }
                 let bytes = match read_block(b, layer_slot) {
@@ -2075,16 +2729,18 @@ impl SessionParkStore {
                 };
                 if let Err(err) = self.insert_ram_block_in_tx(&mut tx, cid, bytes) {
                     self.rollback_save(tx);
+                    let inc_non_root = (kind != AnchorKind::Root).then_some(key);
                     if self.nvme.is_none()
                         && matches!(err, EngError::MemoryPlan(_))
                         && !self.anchors.is_empty()
-                        && let Some(victim) = self.pick_anchor_victim(kind)
+                        && let Some(victim) = self.pick_anchor_victim(inc_non_root)
                     {
                         self.evict_anchor_at(victim);
-                        return self.save_anchor_with_blocks(
+                        return self.save_anchor_with_hint(
                             key,
                             kind,
                             cancel,
+                            effective_hint,
                             read_block,
                             read_tail_and_gdn,
                         );
@@ -2094,6 +2750,24 @@ impl SessionParkStore {
                 self.temp_pin(&mut tx, cid);
                 written += 1;
             }
+        }
+
+        if let SaveHint::MaterializeBlocksOnly { slot_id, .. } = effective_hint {
+            for anchor in &mut self.anchors {
+                if anchor.vram_owner_slot == Some(slot_id)
+                    && anchor
+                        .block_chunks
+                        .iter()
+                        .all(|cid| self.block_tier.contains_key(cid))
+                {
+                    anchor.vram_owner_slot = None;
+                }
+            }
+            self.release_anchor_chunks(&tx.temp_pinned);
+            self.telemetry.record_dedup_reused(reused);
+            self.telemetry.record_block_writes(written);
+            self.sync_tier_gauges();
+            return Ok(true);
         }
 
         let (tail_kv, gdn) = match read_tail_and_gdn() {
@@ -2108,6 +2782,7 @@ impl SessionParkStore {
             }
         };
         if cancel.load(Ordering::SeqCst) {
+            recycle_gdn_snapshot(&mut self.gdn_buf_pool, gdn);
             self.rollback_save(tx);
             return Ok(false);
         }
@@ -2121,6 +2796,7 @@ impl SessionParkStore {
             tail_kv,
             gdn,
             last_used_seq: 0,
+            vram_owner_slot: deferred_owner,
         };
         match self.commit_anchor(anchor) {
             Ok(true) => {}
@@ -2148,25 +2824,30 @@ impl SessionParkStore {
             }
         }
         self.block_tier = tx.prev_block_tier;
-        self.chunk_digests = tx.prev_digests;
         self.chunk_refcount = tx.prev_refcount;
         for dropped in &tx.nvme_evicted {
             if self.block_tier.get(dropped) == Some(&BlockTier::Nvme) {
                 self.block_tier.remove(dropped);
-                self.chunk_digests.remove(dropped);
             }
         }
         self.sync_tier_gauges();
     }
 
     /// Reads and verifies all blocks for `anchor` from their current tiers BEFORE mutating device
-    /// memory. Returns `Err` if any block is missing or fails SHA-256 verification.
+    /// memory. Blocks in `0..skip_blocks` that are already valid in the target VRAM slot emit an
+    /// empty placeholder `Vec::new()` so device apply skips rewriting them.
     fn load_verified_blocks(
         &mut self,
         anchor: &SemanticGdnAnchor,
+        skip_blocks: usize,
     ) -> Result<Vec<LoadedBlock>, EngError> {
         let mut out = Vec::with_capacity(anchor.block_chunks.len());
-        for &cid in &anchor.block_chunks {
+        let skip_chunks = skip_blocks.min(anchor.full_blocks) * self.attend_slots;
+        for (idx, &cid) in anchor.block_chunks.iter().enumerate() {
+            if idx < skip_chunks {
+                out.push((BlockTier::Peer, Vec::new(), 0));
+                continue;
+            }
             let tier = self.block_tier.get(&cid).copied().ok_or_else(|| {
                 EngError::Checkpoint("session_park: anchor block missing from tier index".into())
             })?;
@@ -2177,14 +2858,6 @@ impl SessionParkStore {
                     let payload = self.ram.restore_exact(&key).ok_or_else(|| {
                         EngError::Checkpoint("session_park: HostRam block missing".into())
                     })?;
-                    if let Some(&expected) = self.chunk_digests.get(&cid) {
-                        let actual: [u8; 32] = Sha256::digest(&payload.kv_rows).into();
-                        if actual != expected {
-                            return Err(EngError::Checkpoint(
-                                "session_park: HostRam block sha256 mismatch".into(),
-                            ));
-                        }
-                    }
                     payload.kv_rows.clone()
                 }
                 BlockTier::Nvme => {
@@ -2212,11 +2885,13 @@ impl SessionParkStore {
         prompt: &[u32],
         limit: usize,
     ) -> Result<Option<AnchorRestorePlan>, EngError> {
+        let skip_blocks = self.telemetry.take_restore_skip_blocks().unwrap_or(0);
         if !self.config.semantic_anchors || prompt.len() < 2 {
             self.record_restore_miss();
             return Ok(None);
         }
         let max_len = limit.min(prompt.len() - 1);
+        let mut allow_skip = skip_blocks;
         loop {
             let mut best: Option<(usize, usize)> = None;
             for (idx, anchor) in self.anchors.iter().enumerate() {
@@ -2232,9 +2907,10 @@ impl SessionParkStore {
                 return Ok(None);
             };
             let anchor_snapshot = self.anchors[idx].clone();
-            match self.load_verified_blocks(&anchor_snapshot) {
+            match self.load_verified_blocks(&anchor_snapshot, allow_skip) {
                 Ok(blocks) => return Ok(Some((idx, anchor_snapshot, blocks))),
                 Err(_) => {
+                    allow_skip = 0;
                     self.evict_anchor_at(idx);
                     self.sync_tier_gauges();
                 }
@@ -2266,6 +2942,7 @@ impl SessionParkStore {
         if let Some(slot) = self.anchors.get_mut(idx) {
             slot.last_used_seq = self.anchor_seq;
         }
+        let vram_only = anchor.full_blocks > 0 && timings.is_empty();
         let mut nvme_bytes = 0u64;
         let mut nvme_ns = 0u64;
         for (tier, bytes, ns) in timings {
@@ -2283,6 +2960,8 @@ impl SessionParkStore {
         };
         let source = if nvme_bytes > 0 {
             crate::sched::job::PrefixSource::Disk
+        } else if vram_only {
+            crate::sched::job::PrefixSource::Device
         } else {
             crate::sched::job::PrefixSource::Pinned
         };
@@ -2671,10 +3350,12 @@ impl SessionParkStore {
         cancel: &AtomicBool,
     ) -> Result<bool, EngError> {
         if !self.config.semantic_anchors || key.len() < 2 || cancel.load(Ordering::SeqCst) {
+            let _ = self.telemetry.take_save_hint();
             return Ok(false);
         }
         let fed = key.len() - 1;
         if fed > state.rows() {
+            let _ = self.telemetry.take_save_hint();
             return Err(bad_request(format!(
                 "loop step anchor fed {fed} exceeds state capacity {}",
                 state.rows()
@@ -2686,16 +3367,34 @@ impl SessionParkStore {
         let (hkv, hd, q8) = (self.heads_kv, self.head_dim, self.q8_kv);
         let attend_slots = self.attend_slots;
         let block_tokens = self.config.block_tokens;
-        let staging = std::cell::RefCell::new(
-            self.staging
-                .take()
-                .ok_or_else(|| bad_request("ping-pong staging uninitialized"))?,
-        );
         let layout = if q8 {
-            Some(q8_block_layout(hkv, hd, capacity, block_tokens)?)
+            Some(
+                q8_block_layout(hkv, hd, capacity, block_tokens).inspect_err(|_| {
+                    let _ = self.telemetry.take_save_hint();
+                })?,
+            )
         } else {
             None
         };
+        let staging = std::cell::RefCell::new(self.staging.take().ok_or_else(|| {
+            let _ = self.telemetry.take_save_hint();
+            bad_request("ping-pong staging uninitialized")
+        })?);
+        let copy_stream = self.copy_stream.take();
+        let copy_fence = self.copy_fence.take();
+        let d2h_stream = if let (Some(cs), Some(fence)) = (&copy_stream, &copy_fence) {
+            if let Err(err) = stream.record(fence).and_then(|()| cs.wait(fence)) {
+                self.staging = Some(staging.into_inner());
+                self.copy_stream = copy_stream;
+                self.copy_fence = copy_fence;
+                let _ = self.telemetry.take_save_hint();
+                return Err(err);
+            }
+            cs
+        } else {
+            stream
+        };
+        let buf_pool = std::cell::RefCell::new(std::mem::take(&mut self.gdn_buf_pool));
         let row_bytes = hkv * hd * 2;
         let tail_start_block = full_blocks;
 
@@ -2719,7 +3418,7 @@ impl SessionParkStore {
                     ];
                     read_q8_slices_chunked(
                         ctx,
-                        stream,
+                        d2h_stream,
                         &mut stg,
                         layout,
                         &planes,
@@ -2730,7 +3429,7 @@ impl SessionParkStore {
                 } else {
                     read_f16_span_chunked(
                         ctx,
-                        stream,
+                        d2h_stream,
                         &mut stg,
                         (k, 0),
                         (v, 0),
@@ -2754,7 +3453,7 @@ impl SessionParkStore {
                         let bytes = if let Some(layout) = &layout {
                             read_q8_slices_chunked(
                                 ctx,
-                                stream,
+                                d2h_stream,
                                 &mut stg,
                                 layout,
                                 &[
@@ -2770,7 +3469,7 @@ impl SessionParkStore {
                         } else {
                             read_f16_span_chunked(
                                 ctx,
-                                stream,
+                                d2h_stream,
                                 &mut stg,
                                 (k, 0),
                                 (v, 0),
@@ -2788,23 +3487,42 @@ impl SessionParkStore {
                 }
                 let mut buffers = Vec::new();
                 if let Some((ring, record)) = state.delta_buffers_opt() {
-                    let Some(ring_bytes) =
-                        stg.read_device_chunked(ctx, stream, ring, 0, ring.bytes(), cancel)?
-                    else {
+                    let mut ring_bytes =
+                        take_recycled_buf(&mut buf_pool.borrow_mut(), ring.bytes())?;
+                    if !stg.read_into_chunked(ctx, d2h_stream, ring, 0, &mut ring_bytes, cancel)? {
+                        recycle_gdn_snapshot(
+                            &mut buf_pool.borrow_mut(),
+                            GdnSnapshot {
+                                buffers: vec![ring_bytes],
+                            },
+                        );
                         return Ok(None);
-                    };
-                    let Some(rec_bytes) =
-                        stg.read_device_chunked(ctx, stream, record, 0, record.bytes(), cancel)?
-                    else {
+                    }
+                    let mut rec_bytes =
+                        take_recycled_buf(&mut buf_pool.borrow_mut(), record.bytes())?;
+                    if !stg.read_into_chunked(ctx, d2h_stream, record, 0, &mut rec_bytes, cancel)? {
+                        recycle_gdn_snapshot(
+                            &mut buf_pool.borrow_mut(),
+                            GdnSnapshot {
+                                buffers: vec![ring_bytes, rec_bytes],
+                            },
+                        );
                         return Ok(None);
-                    };
+                    }
                     buffers.push(ring_bytes);
                     buffers.push(rec_bytes);
                 }
                 Ok(Some((tail_kv, GdnSnapshot { buffers })))
             },
         );
+        for buf in buf_pool.into_inner() {
+            if self.gdn_buf_pool.len() < MAX_RECYCLED_GDN_BUFFERS {
+                self.gdn_buf_pool.push(buf);
+            }
+        }
         self.staging = Some(staging.into_inner());
+        self.copy_stream = copy_stream;
+        self.copy_fence = copy_fence;
         res
     }
 
@@ -2819,6 +3537,7 @@ impl SessionParkStore {
         limit: usize,
     ) -> Result<usize, EngError> {
         if !self.config.semantic_anchors || prompt.len() < 2 {
+            let _ = self.telemetry.take_restore_skip_blocks();
             self.record_restore_miss();
             return Ok(0);
         }
@@ -2826,16 +3545,21 @@ impl SessionParkStore {
         let (hkv, hd, q8) = (self.heads_kv, self.head_dim, self.q8_kv);
         let attend_slots = self.attend_slots;
         let block_tokens = self.config.block_tokens;
-        let mut staging = self
-            .staging
-            .take()
-            .ok_or_else(|| bad_request("ping-pong staging uninitialized"))?;
         let layout = if q8 {
-            Some(q8_block_layout(hkv, hd, capacity, block_tokens)?)
+            Some(
+                q8_block_layout(hkv, hd, capacity, block_tokens).inspect_err(|_| {
+                    let _ = self.telemetry.take_restore_skip_blocks();
+                })?,
+            )
         } else {
             None
         };
+        let mut staging = self.staging.take().ok_or_else(|| {
+            let _ = self.telemetry.take_restore_skip_blocks();
+            bad_request("ping-pong staging uninitialized")
+        })?;
         let row_bytes = hkv * hd * 2;
+        let full_block_bytes = self.full_block_bytes;
 
         let res = self.restore_longest_prefix(prompt, limit.min(capacity), |anchor, loaded| {
             let fed = anchor.key.len() - 1;
@@ -2851,8 +3575,24 @@ impl SessionParkStore {
                     "LoopStep GDN snapshot buffer length mismatch".into(),
                 ));
             }
-            let h2d_began = Instant::now();
-            state.reset(stream)?;
+            let skip_blocks = if attend_slots > 0 && full_block_bytes > 0 {
+                loaded.iter().take_while(|(_, b, _)| b.is_empty()).count() / attend_slots
+            } else {
+                0
+            };
+            if skip_blocks == 0 {
+                state.reset(stream)?;
+            } else {
+                zero_loop_step_kv_from_row(
+                    stream,
+                    state,
+                    attend_slots,
+                    layout.as_ref(),
+                    row_bytes,
+                    skip_blocks * block_tokens,
+                    capacity,
+                )?;
+            }
             let apply_res = (|| -> Result<Vec<(BlockTier, u64, u64)>, EngError> {
                 if let Some((ring, record)) = state.delta_buffers_opt() {
                     staging.write_device_chunked(ctx, stream, ring, 0, &anchor.gdn.buffers[0])?;
@@ -2860,6 +3600,9 @@ impl SessionParkStore {
                 }
                 let mut timings = Vec::with_capacity(loaded.len());
                 for (idx, (tier, bytes, read_ns)) in loaded.iter().enumerate() {
+                    if bytes.is_empty() && full_block_bytes > 0 {
+                        continue;
+                    }
                     let b = idx / attend_slots;
                     let slot = idx % attend_slots;
                     let spec = state.visit_spec(slot)?;
@@ -2940,7 +3683,6 @@ impl SessionParkStore {
                     }
                 }
                 stream.synchronize()?;
-                let _ = h2d_began;
                 Ok(timings)
             })();
             if apply_res.is_err() {
@@ -2967,9 +3709,11 @@ impl SessionParkStore {
         cancel: &AtomicBool,
     ) -> Result<bool, EngError> {
         if !self.config.semantic_anchors || key.len() < 2 || cancel.load(Ordering::SeqCst) {
+            let _ = self.telemetry.take_save_hint();
             return Ok(false);
         }
         if fed + 1 != key.len() || fed > layout.kv.capacity {
+            let _ = self.telemetry.take_save_hint();
             return Err(bad_request("qwen36 anchor position mismatch"));
         }
         let block_tokens = self.config.block_tokens;
@@ -2991,6 +3735,21 @@ impl SessionParkStore {
                 .take()
                 .ok_or_else(|| bad_request("ping-pong staging uninitialized"))?,
         );
+        let copy_stream = self.copy_stream.take();
+        let copy_fence = self.copy_fence.take();
+        let d2h_stream = if let (Some(cs), Some(fence)) = (&copy_stream, &copy_fence) {
+            if let Err(err) = stream.record(fence).and_then(|()| cs.wait(fence)) {
+                self.staging = Some(staging.into_inner());
+                self.copy_stream = copy_stream;
+                self.copy_fence = copy_fence;
+                let _ = self.telemetry.take_save_hint();
+                return Err(err);
+            }
+            cs
+        } else {
+            stream
+        };
+        let buf_pool = std::cell::RefCell::new(std::mem::take(&mut self.gdn_buf_pool));
         let row_bytes = self.heads_kv * self.head_dim * 2;
         let attend_slots = layout.kv.layers;
         let pool = layout.delta;
@@ -3011,7 +3770,7 @@ impl SessionParkStore {
                     ];
                     read_q8_slices_chunked(
                         ctx,
-                        stream,
+                        d2h_stream,
                         &mut stg,
                         bl,
                         &refs,
@@ -3022,7 +3781,7 @@ impl SessionParkStore {
                 } else {
                     read_f16_span_chunked(
                         ctx,
-                        stream,
+                        d2h_stream,
                         &mut stg,
                         (kv_buf, planes[0]),
                         (kv_buf, planes[1]),
@@ -3048,7 +3807,7 @@ impl SessionParkStore {
                             ];
                             read_q8_slices_chunked(
                                 ctx,
-                                stream,
+                                d2h_stream,
                                 &mut stg,
                                 bl,
                                 &refs,
@@ -3059,7 +3818,7 @@ impl SessionParkStore {
                         } else {
                             read_f16_span_chunked(
                                 ctx,
-                                stream,
+                                d2h_stream,
                                 &mut stg,
                                 (kv_buf, planes[0]),
                                 (kv_buf, planes[1]),
@@ -3077,35 +3836,49 @@ impl SessionParkStore {
                 }
                 let mut buffers = Vec::with_capacity(pool.layers * 2);
                 for ordinal in 0..pool.layers {
-                    let Some(rec) = stg.read_device_chunked(
+                    let mut rec =
+                        take_recycled_buf(&mut buf_pool.borrow_mut(), pool.rec_values * 4)?;
+                    if !stg.read_into_chunked(
                         ctx,
-                        stream,
+                        d2h_stream,
                         delta_buf,
                         pool.rec_offset(0, ordinal)?,
-                        pool.rec_values * 4,
+                        &mut rec,
                         cancel,
-                    )?
-                    else {
+                    )? {
+                        buffers.push(rec);
+                        recycle_gdn_snapshot(&mut buf_pool.borrow_mut(), GdnSnapshot { buffers });
                         return Ok(None);
-                    };
-                    let Some(conv) = stg.read_device_chunked(
+                    }
+                    let mut conv =
+                        take_recycled_buf(&mut buf_pool.borrow_mut(), pool.conv_values * 4)?;
+                    if !stg.read_into_chunked(
                         ctx,
-                        stream,
+                        d2h_stream,
                         delta_buf,
                         pool.conv_offset(0, ordinal)?,
-                        pool.conv_values * 4,
+                        &mut conv,
                         cancel,
-                    )?
-                    else {
+                    )? {
+                        buffers.push(rec);
+                        buffers.push(conv);
+                        recycle_gdn_snapshot(&mut buf_pool.borrow_mut(), GdnSnapshot { buffers });
                         return Ok(None);
-                    };
+                    }
                     buffers.push(rec);
                     buffers.push(conv);
                 }
                 Ok(Some((tail_kv, GdnSnapshot { buffers })))
             },
         );
+        for buf in buf_pool.into_inner() {
+            if self.gdn_buf_pool.len() < MAX_RECYCLED_GDN_BUFFERS {
+                self.gdn_buf_pool.push(buf);
+            }
+        }
         self.staging = Some(staging.into_inner());
+        self.copy_stream = copy_stream;
+        self.copy_fence = copy_fence;
         res
     }
 
@@ -3174,6 +3947,9 @@ impl SessionParkStore {
             }
             let mut timings = Vec::with_capacity(loaded.len());
             for (idx, (tier, bytes, read_ns)) in loaded.iter().enumerate() {
+                if bytes.is_empty() && self.full_block_bytes > 0 {
+                    continue;
+                }
                 let b = idx / attend_slots;
                 let ordinal = idx % attend_slots;
                 let planes = qwen36_plane_offsets(&layout.kv, ordinal)?;
@@ -3252,6 +4028,57 @@ impl SessionParkStore {
         self.staging = Some(staging);
         apply_res
     }
+}
+
+#[cfg(feature = "native-cuda")]
+fn zero_loop_step_kv_from_row(
+    stream: &DeviceStream,
+    state: &State,
+    attend_slots: usize,
+    layout: Option<&BlockPlaneLayout>,
+    row_bytes: usize,
+    start_row: usize,
+    capacity: usize,
+) -> Result<(), EngError> {
+    if start_row >= capacity {
+        return Ok(());
+    }
+    let rows_rem = capacity - start_row;
+    for slot in 0..attend_slots {
+        let spec = state.visit_spec(slot)?;
+        let k = state.key_buffer(slot)?;
+        let v = state
+            .value_buffer(slot)?
+            .ok_or_else(|| bad_request("missing attention value plane"))?;
+        if let Some(layout) = layout {
+            let planes = [
+                (k, 0),
+                (k, spec.k_scales_offset),
+                (v, 0),
+                (v, spec.v_scales_offset),
+            ];
+            let n_kv_head = layout.n_kv_head();
+            for (plane_idx, plane) in layout.planes().iter().enumerate() {
+                let (buf, base) = planes[plane_idx];
+                let len = rows_rem * plane.cell_bytes;
+                if len == 0 {
+                    continue;
+                }
+                for head_idx in 0..n_kv_head {
+                    let off = base + (head_idx * capacity + start_row) * plane.cell_bytes;
+                    buf.zero_at(stream, off, len)?;
+                }
+            }
+        } else {
+            let off = start_row * row_bytes;
+            let len = rows_rem * row_bytes;
+            if len > 0 {
+                k.zero_at(stream, off, len)?;
+                v.zero_at(stream, off, len)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "native-cuda")]
@@ -4244,5 +5071,496 @@ mod tests {
         assert_eq!(r2.tier.disk_ms, 2);
         assert!(r2.tier.disk_written_entries >= 1);
         assert!(r2.tier.disk_written_bytes >= blk_bytes as u64);
+    }
+
+    #[test]
+    fn parse_mode_and_pressure_gate_sticky_hysteresis_hold() {
+        let off =
+            SessionParkConfig::from_raw(None, None, None, None, None, None, None, None).unwrap();
+        assert_eq!(off.effective_mode(), SessionParkMode::Off);
+        assert!(!off.any_armed());
+
+        let auto =
+            SessionParkConfig::from_raw(Some("auto"), None, None, None, None, None, None, None)
+                .unwrap();
+        assert_eq!(auto.effective_mode(), SessionParkMode::Auto);
+        assert!(auto.session_park);
+        assert!(auto.semantic_anchors);
+
+        let eager =
+            SessionParkConfig::from_raw(Some("eager"), None, None, None, None, None, None, None)
+                .unwrap();
+        assert_eq!(eager.effective_mode(), SessionParkMode::Eager);
+
+        let mut gate = PressureGate::new(70, 85);
+        assert!(!gate.update(69, 100, false));
+        // Between 70% and 84%, hysteresis stays false when rising from below.
+        assert!(!gate.update(80, 100, false));
+        assert!(!gate.update(84, 100, false));
+        // Crossing 85% flips under_pressure = true.
+        assert!(gate.update(85, 100, false));
+        assert!(gate.under_pressure());
+        // Between 71% and 84%, hysteresis stays true while draining down to <= 70%.
+        assert!(gate.update(75, 100, false));
+        assert!(gate.should_continue_reclaim(71, 100, false));
+        assert!(!gate.should_continue_reclaim(70, 100, false));
+        assert!(!gate.update(70, 100, false));
+        assert!(!gate.under_pressure());
+        // VRAM floor shortfall forces pressure even at low cell utilization.
+        assert!(gate.update(10, 100, true));
+    }
+
+    #[test]
+    fn lineage_fairness_protects_sibling_users_from_noisy_client_eviction() {
+        let (ns, ident) = test_ns_and_ident();
+        let blk_bytes = 256usize;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            max_entries: 8,
+            max_anchors_per_lineage: 3,
+            gdn_budget_bytes: 64 * 1024,
+            park_budget_bytes: 64 * 1024,
+            block_tokens: 128,
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).unwrap();
+        let cancel = AtomicBool::new(false);
+        let shared_sys: Vec<u32> = (1..=128).collect();
+
+        // 8 distinct concurrent users sharing the same 128-token system prompt each save Turn 1.
+        for user in 0..8u32 {
+            let mut key = shared_sys.clone();
+            key.extend_from_slice(&[1000 + user, 2000 + user]);
+            assert!(
+                store
+                    .save_anchor_with_blocks(
+                        &key,
+                        AnchorKind::TurnPreThink,
+                        &cancel,
+                        |_, _| Ok(Some(vec![1u8; blk_bytes])),
+                        || Ok(Some((
+                            Vec::new(),
+                            GdnSnapshot {
+                                buffers: vec![vec![user as u8; 64]]
+                            }
+                        ))),
+                    )
+                    .unwrap()
+            );
+        }
+        assert_eq!(store.anchors().len(), 8);
+
+        // User 0 runs 5 rapid follow-up turns; sibling users 1..8 must all keep their TurnPreThink!
+        let mut u0_prompt = shared_sys.clone();
+        u0_prompt.extend_from_slice(&[1000, 2000]);
+        for step in 1..=5u32 {
+            u0_prompt.push(9000 + step);
+            assert!(
+                store
+                    .save_anchor_with_blocks(
+                        &u0_prompt,
+                        AnchorKind::TurnPreThink,
+                        &cancel,
+                        |_, _| Ok(Some(vec![1u8; blk_bytes])),
+                        || Ok(Some((
+                            Vec::new(),
+                            GdnSnapshot {
+                                buffers: vec![vec![0xAA; 64]]
+                            }
+                        ))),
+                    )
+                    .unwrap()
+            );
+        }
+        assert_eq!(store.anchors().len(), 8);
+        for user in 1..8u32 {
+            let mut probe = shared_sys.clone();
+            probe.extend_from_slice(&[1000 + user, 2000 + user, 5555]);
+            assert_eq!(
+                store.longest_match_len(&probe, probe.len() - 1),
+                shared_sys.len() + 2,
+                "sibling user {user} anchor was unfairly evicted by noisy user 0"
+            );
+        }
+    }
+
+    #[test]
+    fn defer_blocks_and_materialize_before_eviction_roundtrip_cleanly() {
+        let (ns, ident) = test_ns_and_ident();
+        let blk_bytes = 256usize;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            max_entries: 4,
+            gdn_budget_bytes: 8192,
+            park_budget_bytes: 64 * 1024,
+            block_tokens: 128,
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).unwrap();
+        let tel = Arc::clone(store.telemetry_arc());
+        let cancel = AtomicBool::new(false);
+
+        // Save TurnPreThink with DeferBlocks on slot 77: zero KV block D2H reads!
+        let key: Vec<u32> = (1..=260).collect(); // 2 full blocks + 3 tail rows + 1 pending
+        let block_d2h = Cell::new(0usize);
+        tel.set_save_hint(SaveHint::DeferBlocks { slot_id: 77 });
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &key,
+                    AnchorKind::TurnPreThink,
+                    &cancel,
+                    |_, _| {
+                        block_d2h.set(block_d2h.get() + 1);
+                        Ok(Some(vec![0x42; blk_bytes]))
+                    },
+                    || Ok(Some((
+                        vec![vec![0x99; 16]],
+                        GdnSnapshot {
+                            buffers: vec![vec![0x77; 128]]
+                        }
+                    ))),
+                )
+                .unwrap()
+        );
+        assert_eq!(block_d2h.get(), 0, "DeferBlocks must skip block D2H");
+        assert_eq!(tel.max_vram_owned_blocks(77), Some(2));
+
+        // Warm <think>-strip restore skipping 2 VRAM-valid blocks succeeds with 0 RAM block reads!
+        let mut probe = key.clone();
+        probe.push(999);
+        tel.set_restore_skip_blocks(Some(2));
+        let restored = store
+            .restore_longest_prefix(&probe, probe.len() - 1, |a, loaded| {
+                assert_eq!(a.full_blocks, 2);
+                assert!(loaded.iter().all(|(_, b, _)| b.is_empty()));
+                Ok(Vec::new())
+            })
+            .unwrap();
+        assert_eq!(restored, key.len());
+        assert_eq!(
+            store.prefix_report().tier.source,
+            crate::sched::job::PrefixSource::Device
+        );
+
+        // MaterializeBlocksOnly exports the 2 deferred blocks before slot 77 is evicted, with 0 GDN reads!
+        let gdn_d2h = Cell::new(0usize);
+        tel.set_save_hint(SaveHint::MaterializeBlocksOnly {
+            slot_id: 77,
+            max_blocks: 2,
+        });
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &key,
+                    AnchorKind::TurnPreThink,
+                    &cancel,
+                    |b, _| {
+                        block_d2h.set(block_d2h.get() + 1);
+                        Ok(Some(vec![(b + 10) as u8; blk_bytes]))
+                    },
+                    || {
+                        gdn_d2h.set(gdn_d2h.get() + 1);
+                        Ok(None)
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(block_d2h.get(), 2);
+        assert_eq!(gdn_d2h.get(), 0);
+        assert_eq!(tel.max_vram_owned_blocks(77), None);
+
+        // Cold restore into a new session now loads both materialized blocks from HostRam!
+        let cold_restored = store
+            .restore_longest_prefix(&probe, probe.len() - 1, |_, loaded| {
+                assert_eq!(loaded.len(), 2);
+                assert_eq!(loaded[0].1, vec![10u8; blk_bytes]);
+                assert_eq!(loaded[1].1, vec![11u8; blk_bytes]);
+                Ok(vec![(BlockTier::HostRam, (blk_bytes * 2) as u64, 500)])
+            })
+            .unwrap();
+        assert_eq!(cold_restored, key.len());
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_loop_step_defer_blocks_warm_skip_and_materialize_roundtrip() {
+        use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
+        use crate::family::step::scratch::OnDevice;
+        use crate::kernels::cuda::device_present;
+
+        const NAME: &str = "cuda_loop_step_defer_blocks_warm_skip_and_materialize_roundtrip";
+        if !device_present(NAME) {
+            return;
+        }
+        let ctx = CudaContext::new().unwrap();
+        let stream = ctx.stream().unwrap();
+        let rows = 512usize;
+        let hkv = 2usize;
+        let hd = 256usize;
+        let attend_slots = 2usize;
+        let state_layout = StepStateLayout::builder(rows)
+            .recurrent(2, 128, 256)
+            .attention_uniform(
+                attend_slots,
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: hkv as u64,
+                    head_dim: hd as u64,
+                },
+                None,
+            )
+            .finalize()
+            .unwrap();
+        let spec = StepPlanSpec::from_parts(
+            "session_park_auto_devtest",
+            [2, 128, 256, attend_slots],
+            [8, hkv, hd],
+            true,
+            (64, [16, 16, 16, 16], 10_000.0, 1.0, 4096),
+        );
+        let spill_dir = tempfile::tempdir().unwrap();
+        let blk_bytes = hkv * 128 * (hd + 16) * 2;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 16 * 1024 * 1024,
+            // Tight RAM budget so materialized + second anchor spills cold blocks via SpillWriter!
+            park_budget_bytes: 2 * (blk_bytes as u64 + 512),
+            nvme_dir: Some(spill_dir.path().to_path_buf()),
+            nvme_max_bytes: Some(16 * 1024 * 1024),
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg).unwrap();
+        let tel = Arc::clone(store.telemetry_arc());
+        let cancel = AtomicBool::new(false);
+        let mut rw = PingPongStaging::new(&ctx, 64 * 1024).unwrap();
+
+        let state = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+        let plane = state.key_buffer(0).unwrap().bytes();
+        let fed = 260usize; // 2 full 128-token blocks + 4 tail rows
+        let so = state.visit_spec(0).unwrap().k_scales_offset;
+        let scale_bytes_per_row = (hd / 32) * 2;
+
+        // Populate rows 0..260 across both Q8 head-major planes and both GDN delta buffers.
+        let mut expected_k = Vec::new();
+        let mut expected_v = Vec::new();
+        for slot in 0..attend_slots {
+            let mut kb = vec![0u8; plane];
+            let mut vb = vec![0u8; plane];
+            for head in 0..hkv {
+                for r in 0..fed {
+                    let doff = (head * rows + r) * hd;
+                    let soff = so + (head * rows + r) * scale_bytes_per_row;
+                    kb[doff..doff + hd].fill(((slot * 37 + head * 13 + r + 1) & 0xFF) as u8);
+                    vb[doff..doff + hd].fill(((slot * 53 + head * 19 + r + 3) & 0xFF) as u8);
+                    kb[soff..soff + scale_bytes_per_row].fill(((r + head + 7) & 0xFF) as u8);
+                    vb[soff..soff + scale_bytes_per_row].fill(((r + head + 11) & 0xFF) as u8);
+                }
+            }
+            rw.write_device_chunked(&ctx, &stream, state.key_buffer(slot).unwrap(), 0, &kb)
+                .unwrap();
+            rw.write_device_chunked(
+                &ctx,
+                &stream,
+                state.value_buffer(slot).unwrap().unwrap(),
+                0,
+                &vb,
+            )
+            .unwrap();
+            expected_k.push(kb);
+            expected_v.push(vb);
+        }
+        let (ring_buf, rec_buf) = state.delta_buffers_opt().unwrap();
+        let expected_ring: Vec<u8> = (0..ring_buf.bytes())
+            .map(|i| ((i * 7 + 5) & 0xFF) as u8)
+            .collect();
+        let expected_rec: Vec<u8> = (0..rec_buf.bytes())
+            .map(|i| ((i * 11 + 9) & 0xFF) as u8)
+            .collect();
+        rw.write_device_chunked(&ctx, &stream, ring_buf, 0, &expected_ring)
+            .unwrap();
+        rw.write_device_chunked(&ctx, &stream, rec_buf, 0, &expected_rec)
+            .unwrap();
+        stream.synchronize().unwrap();
+
+        // 1. Save TurnPreThink with DeferBlocks: 0 KV block writes, copy_stream + gdn_buf_pool active.
+        let key: Vec<u32> = (1..=(fed as u32 + 1)).collect();
+        tel.set_save_hint(SaveHint::DeferBlocks { slot_id: 42 });
+        assert!(
+            store
+                .save_loop_step_anchor(
+                    &ctx,
+                    &stream,
+                    &state,
+                    &key,
+                    AnchorKind::TurnPreThink,
+                    &cancel
+                )
+                .unwrap()
+        );
+        assert_eq!(tel.snapshot().block_writes_total, 0);
+        assert_eq!(tel.max_vram_owned_blocks(42), Some(2));
+
+        // 2. Clobber rows 256..512 (simulating <think> decode) and clobber GDN buffers, leaving blocks 0..2 intact.
+        for slot in 0..attend_slots {
+            let mut dirty_k = expected_k[slot].clone();
+            let mut dirty_v = expected_v[slot].clone();
+            for head in 0..hkv {
+                for r in 256..rows {
+                    let doff = (head * rows + r) * hd;
+                    let soff = so + (head * rows + r) * scale_bytes_per_row;
+                    dirty_k[doff..doff + hd].fill(0xEE);
+                    dirty_v[doff..doff + hd].fill(0xDD);
+                    dirty_k[soff..soff + scale_bytes_per_row].fill(0xCC);
+                    dirty_v[soff..soff + scale_bytes_per_row].fill(0xBB);
+                }
+            }
+            rw.write_device_chunked(&ctx, &stream, state.key_buffer(slot).unwrap(), 0, &dirty_k)
+                .unwrap();
+            rw.write_device_chunked(
+                &ctx,
+                &stream,
+                state.value_buffer(slot).unwrap().unwrap(),
+                0,
+                &dirty_v,
+            )
+            .unwrap();
+        }
+        rw.write_device_chunked(&ctx, &stream, ring_buf, 0, &vec![0xAA; expected_ring.len()])
+            .unwrap();
+        rw.write_device_chunked(&ctx, &stream, rec_buf, 0, &vec![0x99; expected_rec.len()])
+            .unwrap();
+
+        // 3. Warm restore with skip_blocks = 2: zeroes rows >= 256 and restores tail 256..260 + GDN!
+        let mut probe = key.clone();
+        probe.push(9999);
+        tel.set_restore_skip_blocks(Some(2));
+        let restored = store
+            .restore_loop_step_anchor(&ctx, &stream, &state, &probe, probe.len() - 1)
+            .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(restored, key.len());
+        assert_eq!(
+            store.prefix_report().tier.source,
+            crate::sched::job::PrefixSource::Device
+        );
+        for slot in 0..attend_slots {
+            let got_k = rw
+                .read_device_chunked(
+                    &ctx,
+                    &stream,
+                    state.key_buffer(slot).unwrap(),
+                    0,
+                    plane,
+                    &cancel,
+                )
+                .unwrap()
+                .unwrap();
+            let got_v = rw
+                .read_device_chunked(
+                    &ctx,
+                    &stream,
+                    state.value_buffer(slot).unwrap().unwrap(),
+                    0,
+                    plane,
+                    &cancel,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(got_k, expected_k[slot], "warm skip K mismatch slot {slot}");
+            assert_eq!(got_v, expected_v[slot], "warm skip V mismatch slot {slot}");
+        }
+        let got_ring = rw
+            .read_device_chunked(&ctx, &stream, ring_buf, 0, expected_ring.len(), &cancel)
+            .unwrap()
+            .unwrap();
+        let got_rec = rw
+            .read_device_chunked(&ctx, &stream, rec_buf, 0, expected_rec.len(), &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_ring, expected_ring);
+        assert_eq!(got_rec, expected_rec);
+
+        // 4. MaterializeBlocksOnly before eviction, spill older blocks via async SpillWriter, and cold-restore!
+        tel.set_save_hint(SaveHint::MaterializeBlocksOnly {
+            slot_id: 42,
+            max_blocks: 2,
+        });
+        assert!(
+            store
+                .save_loop_step_anchor(
+                    &ctx,
+                    &stream,
+                    &state,
+                    &key,
+                    AnchorKind::TurnPreThink,
+                    &cancel
+                )
+                .unwrap()
+        );
+        assert_eq!(tel.max_vram_owned_blocks(42), None);
+        assert_eq!(tel.snapshot().block_writes_total, 4);
+
+        let other_key: Vec<u32> = (5000..=(5000 + fed as u32)).collect();
+        assert!(
+            store
+                .save_loop_step_anchor(
+                    &ctx,
+                    &stream,
+                    &state,
+                    &other_key,
+                    AnchorKind::PostDecode,
+                    &cancel
+                )
+                .unwrap()
+        );
+        assert!(tel.snapshot().parked_blocks_nvme > 0);
+
+        let cold_state = State::from_layout(&OnDevice(&ctx), &state_layout).unwrap();
+        let cold_n = store
+            .restore_loop_step_anchor(&ctx, &stream, &cold_state, &probe, probe.len() - 1)
+            .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(cold_n, key.len());
+        assert!(tel.snapshot().restore_count_nvme > 0);
+        for slot in 0..attend_slots {
+            let got_k = rw
+                .read_device_chunked(
+                    &ctx,
+                    &stream,
+                    cold_state.key_buffer(slot).unwrap(),
+                    0,
+                    plane,
+                    &cancel,
+                )
+                .unwrap()
+                .unwrap();
+            let got_v = rw
+                .read_device_chunked(
+                    &ctx,
+                    &stream,
+                    cold_state.value_buffer(slot).unwrap().unwrap(),
+                    0,
+                    plane,
+                    &cancel,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                got_k, expected_k[slot],
+                "cold restore K mismatch slot {slot}"
+            );
+            assert_eq!(
+                got_v, expected_v[slot],
+                "cold restore V mismatch slot {slot}"
+            );
+        }
     }
 }
