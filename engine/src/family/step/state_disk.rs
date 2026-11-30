@@ -281,6 +281,7 @@ pub(crate) struct StepDiskTier {
     stats: StepDiskStats,
     last_tier: PrefixTier,
     last_durable_positions: Option<usize>,
+    max_enqueued_positions: Option<usize>,
     failed_before_drain: u64,
 }
 
@@ -329,6 +330,7 @@ impl StepDiskTier {
             stats: StepDiskStats::default(),
             last_tier: PrefixTier::default(),
             last_durable_positions: None,
+            max_enqueued_positions: None,
             failed_before_drain,
         }
     }
@@ -373,6 +375,10 @@ impl StepDiskTier {
         };
         self.disk.tier.enqueue(offer);
         self.stats.spills += 1;
+        self.max_enqueued_positions = Some(
+            self.max_enqueued_positions
+                .map_or(positions, |prev| prev.max(positions)),
+        );
         self.pump_background(PUMP_EMIT_BYTES);
         if self.disk.tier.cache.has_exact(key) {
             self.last_durable_positions = Some(
@@ -585,15 +591,20 @@ impl StepDiskTier {
 
     /// Drains pending background writes on graceful shutdown and reports explicit durability.
     pub(crate) fn drain_pending(&mut self) -> DrainOutcome {
+        self.drain_pending_with_bound(&drain_bound)
+    }
+
+    pub(crate) fn drain_pending_with_bound(
+        &mut self,
+        bound_of: &dyn Fn(u64, Option<f64>) -> std::time::Duration,
+    ) -> DrainOutcome {
         let shape = self.shape.clone();
         let family = StateFamily::<()>::new(&shape, self.longest).with_available(self.available);
         let failed_before = self.disk.tier.counters.failed;
-        self.disk.tier.drain(
-            Vec::new(),
-            0,
+        self.disk.tier.drain_pending_spills(
             &|positions| family.layout(positions),
             hurry_flag(),
-            &drain_bound,
+            bound_of,
         );
         let pending = self.disk.pending();
         let failed_now = self.disk.tier.counters.failed;
@@ -601,7 +612,14 @@ impl StepDiskTier {
             pending || failed_now > failed_before || failed_now > self.failed_before_drain;
         self.failed_before_drain = failed_now;
         if !pending && !failed_or_timed_out && self.disk.tier.cache.entry_count() > 0 {
-            self.last_durable_positions = self.last_durable_positions.or(Some(MIN_POSITIONS));
+            if let Some(deepest) = self.max_enqueued_positions {
+                self.last_durable_positions = Some(
+                    self.last_durable_positions
+                        .map_or(deepest, |prev| prev.max(deepest)),
+                );
+            } else {
+                self.last_durable_positions = self.last_durable_positions.or(Some(MIN_POSITIONS));
+            }
         }
         DrainOutcome {
             persisted: !pending && !failed_or_timed_out && self.disk.tier.cache.entry_count() > 0,
@@ -1152,7 +1170,7 @@ mod tests {
             let disk = open_with_load(dir.path(), &load).expect("open tier");
             let mut tier = StepDiskTier::new(disk, &layout, plan, Vec::new()).unwrap();
             assert!(tier.spill_snapshot(&k, SaveKind::Tip, snap));
-            let outcome = tier.drain_pending();
+            let outcome = tier.drain_pending_with_bound(&PATIENT);
             assert!(outcome.persisted);
             assert!(!outcome.pending);
             assert!(!outcome.failed_or_timed_out);
@@ -1548,5 +1566,54 @@ mod tests {
             disk2.verified_catalog_entries(1 << 20).is_empty(),
             "missing object must prevent advertising disk entry to SLO"
         );
+    }
+
+    #[test]
+    fn drain_pending_flushes_in_flight_periodic_and_block_spills() {
+        for kind in [SaveKind::Periodic, SaveKind::Block] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            // Choose a payload > PUMP_EMIT_BYTES (4 MiB) so spill_snapshot leaves the write
+            // mid-copy in DiskTier::copying when graceful shutdown begins.
+            let shape = shape(false);
+            let fed = 6_000usize;
+            assert!(
+                shape.bytes(fed).expect("shape bytes") > PUMP_EMIT_BYTES,
+                "test snapshot must exceed PUMP_EMIT_BYTES to stay in flight"
+            );
+            let snap = snapshot(&shape, fed, 42);
+            let expected_bytes = snap.buffer().to_vec();
+            let k = key(fed + 1, 9);
+            let plan = CheckpointPlan::new(1_024, 2, shape.has_recurrent(), None, 1)
+                .expect("checkpoint plan");
+
+            let disk = open(dir.path(), &shape, NUMERIC).expect("open disk");
+            let mut tier =
+                StepDiskTier::with_shape(disk, shape.clone(), fed + 1_024, plan, Vec::new());
+            assert!(tier.spill_snapshot(&k, kind, snap));
+            assert!(
+                tier.pending(),
+                "expected {kind:?} snapshot to remain in flight after initial PUMP_EMIT_BYTES"
+            );
+
+            let outcome = tier.drain_pending_with_bound(&PATIENT);
+            assert!(
+                outcome.persisted && !outcome.pending && !outcome.failed_or_timed_out,
+                "drain_pending must flush in-flight {kind:?} spill, got {outcome:?}"
+            );
+            assert_eq!(outcome.last_durable_positions, Some(fed));
+            assert!(tier.has_exact(&k));
+            drop(tier);
+
+            let reopened_disk = open(dir.path(), &shape, NUMERIC).expect("reopen disk");
+            let mut reopened =
+                StepDiskTier::with_shape(reopened_disk, shape, fed + 1_024, plan, Vec::new());
+            let prompt = longer(&k);
+            let (restored_len, restored_snap) = reopened
+                .promote_snapshot(&prompt, 0)
+                .expect("reopened tier must restore drained periodic/block snapshot");
+            assert_eq!(restored_len, k.len());
+            assert_eq!(restored_snap.fed(), fed);
+            assert_eq!(restored_snap.buffer(), expected_bytes.as_slice());
+        }
     }
 }

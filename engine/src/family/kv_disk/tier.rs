@@ -403,6 +403,41 @@ impl DiskTier {
             dropped += 1;
         }
         self.queued = tips;
+        self.drain_loop(shape_of, hurry, bound_of, dropped, left_in_memory);
+    }
+
+    /// Flushes every queued and in-flight spill (both tip and periodic/block checkpoints) within
+    /// `bound_of` on graceful shutdown. Used by single-session `StepDiskTier` executors whose
+    /// deepest lattice-aligned checkpoint may carry `Capture::Periodic`.
+    pub(crate) fn drain_pending_spills(
+        &mut self,
+        shape_of: &dyn Fn(usize) -> Result<SlabLayout, EngError>,
+        hurry: &AtomicBool,
+        bound_of: &dyn Fn(u64, Option<f64>) -> Duration,
+    ) {
+        let label = self.label;
+        if self.paused(Instant::now()) {
+            eprintln!(
+                "{label}: kv disk stop: writes are paused after repeated failures; {} unsaved entries stay in memory only",
+                self.queued.len() + usize::from(self.copying.is_some())
+            );
+            return;
+        }
+        for held in &mut self.queued {
+            held.reason = Reason::Stop;
+        }
+        self.drain_loop(shape_of, hurry, bound_of, 0, 0);
+    }
+
+    fn drain_loop(
+        &mut self,
+        shape_of: &dyn Fn(usize) -> Result<SlabLayout, EngError>,
+        hurry: &AtomicBool,
+        bound_of: &dyn Fn(u64, Option<f64>) -> Duration,
+        dropped: usize,
+        left_in_memory: usize,
+    ) {
+        let label = self.label;
         if !self.pending() {
             eprintln!(
                 "{label}: kv disk stop: no tip exists only in memory; to disk: {}",
