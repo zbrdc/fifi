@@ -51,6 +51,20 @@ Saved prefixes live in pinned host memory. The pool holds up to nine slots (eigh
 At 180,224 positions with the 8-bit cache, one slot takes about 2.03 GB, so nine slots take about 18.2 GB.
 The engine also needs 1 GiB of free host memory beyond the pool. When that runs short, it keeps fewer saved prefixes, down to none.
 
+### On NVIDIA Jetson / Tegra unified memory (`nvmap_page_pool`)
+
+On Jetson/Tegra systems (such as AGX Xavier 32 GB), GPU and CPU share unified physical RAM and the Tegra kernel keeps freed CUDA allocations inside `nvmap_page_pool` rather than returning them immediately to Linux `MemFree` or `MemAvailable`.
+
+- **Symptom:** After running heavy CUDA workloads or device test suites, `/proc/meminfo` can report depressed `MemAvailable` (for example, `5.95 GB` free on a 32 GB Xavier) even when no GPU processes are running. Because fifi's shared host memory planner admits prefix saves against `MemAvailable` minus the OS floor (`8.12 GB` on a 32 GB host), prefix saves may be skipped or refused even though gigabytes of reclaimable memory sit inside `nvmap_page_pool`.
+- **Diagnosis:** Compare `/proc/meminfo` (`MemAvailable`), `tegrastats`, and `/sys/kernel/nvmap/nvmap_page_pool/pool_size` (reported in 4 KiB pages; e.g. `991,701` pages = `3.78 GiB` hidden from `MemAvailable`):
+
+  ```bash
+  grep -E 'MemTotal|MemFree|MemAvailable|Buffers|Cached' /proc/meminfo
+  cat /sys/kernel/nvmap/nvmap_page_pool/pool_size
+  ```
+
+- **Operational recovery:** `nvmap_page_pool` registers a standard Linux kernel shrinker, so normal page-cache allocation pressure causes `kswapd` to reclaim pooled `nvmap` pages back into `MemAvailable` without rebooting or root privileges. Reading the model checkpoint or another large file through the page cache (for example, `dd if=<model.gguf> of=/dev/null bs=4M status=none`) drains `nvmap_page_pool` and restores normal `MemAvailable` headroom (on Xavier 32 GB, this reclaimed ~`3.8 GiB`, bringing `tegrastats` RAM from `5,063 MB` to `1,176 MB` and post-load `MemAvailable` to `8.73 GB`). Do not bypass the shared host memory floor; drain `nvmap_page_pool` instead before starting long-context serving after heavy CUDA test runs.
+
 ## Bolt
 
 Bolt keeps saved prefixes in host memory. A saved prefix copies one session's cache below its position. Four full-attention layers keep every position (8,704 bytes each), and twenty sliding layers keep their last 512 positions (10.6 MiB total). A 32,768-position prefix takes about 283 MiB, and a 4,000-token prefix takes about 46 MB. Restoring one writes it back into whichever session serves the next request.
