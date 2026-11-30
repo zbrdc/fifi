@@ -24,6 +24,7 @@ const SEAL_KERNEL: &str = "depth_attention_seal";
 const ADD_KERNEL: &str = "depth_attention_add";
 const NORM_KERNEL: &str = "depth_attention_norm";
 const COPY_KERNEL: &str = "depth_attention_copy";
+const CONTROL_NORM_KERNEL: &str = "depth_attention_control_norm";
 
 const THREADS: usize = 256;
 const F32: usize = size_of::<f32>();
@@ -144,6 +145,18 @@ pub(crate) struct MixStatesShape {
 pub(crate) struct NormCall<'a> {
     pub(crate) src: DeviceRange<'a>,
     pub(crate) dst: DeviceRange<'a>,
+    pub(crate) health: DeviceRange<'a>,
+}
+
+/// Fused cross-pass controller apply + RMS norm with `gamma`:
+/// `v = (x - tanh(forget) * x) + tanh(gain) * msg`, `out = rms_norm(v, eps) * gamma`.
+pub(crate) struct ControlNormCall<'a> {
+    pub(crate) x: DeviceRange<'a>,
+    pub(crate) msg: DeviceRange<'a>,
+    pub(crate) gain: DeviceRange<'a>,
+    pub(crate) forget: DeviceRange<'a>,
+    pub(crate) gamma: DeviceRange<'a>,
+    pub(crate) out: DeviceRange<'a>,
     pub(crate) health: DeviceRange<'a>,
 }
 
@@ -749,5 +762,56 @@ impl Frame {
         let kernel = shared.kernel(COPY_KERNEL, SOURCE)?;
         let grid_x = words.div_ceil(THREADS) * THREADS;
         self.encode(&kernel, &bound, &params, [grid_x, 1, 1], [THREADS, 1, 1], 1)
+    }
+
+    /// Encodes fused cross-pass controller apply + RMS norm with `gamma`.
+    pub(crate) fn depth_attention_control_norm(
+        &mut self,
+        call: ControlNormCall<'_>,
+        width: usize,
+        eps: f32,
+    ) -> Result<(), EngError> {
+        check_shape("control_norm", 0, 0, width, eps)?;
+        let shared = self.shared();
+        let row = width * F32;
+        check_exact(shared, "control_norm x", &call.x, row)?;
+        check_exact(shared, "control_norm msg", &call.msg, row)?;
+        check_exact(shared, "control_norm gain", &call.gain, row)?;
+        check_exact(shared, "control_norm forget", &call.forget, row)?;
+        check_exact(shared, "control_norm gamma", &call.gamma, row)?;
+        check_exact(shared, "control_norm out", &call.out, row)?;
+        check_exact(shared, "control_norm health", &call.health, F32)?;
+        check_apart("control_norm out", &call.out, "control_norm health", &call.health)?;
+        for (name, r) in [
+            ("x", &call.x),
+            ("msg", &call.msg),
+            ("gain", &call.gain),
+            ("forget", &call.forget),
+            ("gamma", &call.gamma),
+        ] {
+            check_apart("control_norm out", &call.out, name, r)?;
+            check_apart("control_norm health", &call.health, name, r)?;
+        }
+        let mut params = [0u8; 8];
+        params[0..4].copy_from_slice(&(width as u32).to_le_bytes());
+        params[4..8].copy_from_slice(&eps.to_le_bytes());
+        let bound = [
+            call.x.binding(),
+            call.msg.binding(),
+            call.gain.binding(),
+            call.forget.binding(),
+            call.gamma.binding(),
+            call.out.binding(),
+            call.health.binding(),
+        ];
+        let kernel = shared.kernel(CONTROL_NORM_KERNEL, SOURCE)?;
+        self.encode(
+            &kernel,
+            &bound,
+            &params,
+            [THREADS, 1, 1],
+            [THREADS, 1, 1],
+            1,
+        )
     }
 }

@@ -54,12 +54,15 @@ pub(crate) use resident::dense_gemv::{
     DenseDtype, DenseGemvBytes, DenseGemvCall, DenseGemvShape, dense_gemv_bytes,
 };
 pub(crate) use resident::depth_attention::{
-    AddCall as DepthAddCall, MAX_MIX_JOBS as DEPTH_MAX_MIX_JOBS, MixJob as DepthMixJob,
-    MixStatesCall as DepthMixStatesCall, MixStatesShape as DepthMixStatesShape,
-    SealCall as DepthSealCall, States as DepthStates, StreamShape as DepthStreamShape,
+    AddCall as DepthAddCall, ControlNormCall as DepthControlNormCall,
+    MAX_MIX_JOBS as DEPTH_MAX_MIX_JOBS, MixCall as DepthMixCall, MixJob as DepthMixJob,
+    MixShape as DepthMixShape, MixStatesCall as DepthMixStatesCall,
+    MixStatesShape as DepthMixStatesShape, NormCall as DepthNormCall, SealCall as DepthSealCall,
+    States as DepthStates, StreamShape as DepthStreamShape,
 };
 pub(crate) use resident::fp_quant_matvec::{
-    FP_QUANT_MAX_MOE_EXPERTS, FpQuantMatvecCall, FpQuantMode, FpQuantMoeCall, FpQuantMoeSlot,
+    FP_QUANT_MAX_MOE_EXPERTS, FpQuantMatvecCall, FpQuantMode, FpQuantMoeCall,
+    FpQuantMoeRoutedCall, FpQuantMoeSlot,
 };
 pub(crate) use resident::gdn_conv::{GdnConvCall, GdnConvShape};
 pub(crate) use resident::gdn_delta::{

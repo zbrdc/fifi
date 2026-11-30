@@ -1444,6 +1444,24 @@ impl VisitState {
         self.position += 1;
     }
 
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn metal_conv_tails(&self) -> [Vec<Vec<f32>>; 4] {
+        [
+            self.conv.k.0.iter().cloned().collect(),
+            self.conv.v.0.iter().cloned().collect(),
+            self.conv.attn.0.iter().cloned().collect(),
+            self.conv.mlp.0.iter().cloned().collect(),
+        ]
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn set_metal_conv_tails(&mut self, [k, v, attn, mlp]: [Vec<Vec<f32>>; 4]) {
+        self.conv.k.0 = k.into();
+        self.conv.v.0 = v.into();
+        self.conv.attn.0 = attn.into();
+        self.conv.mlp.0 = mlp.into();
+    }
+
     fn push(&mut self, key: Vec<f32>, value: Vec<f32>, length: usize) {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         debug_assert!(

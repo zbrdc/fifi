@@ -534,3 +534,59 @@ fn invalid_shapes_and_overlapping_ranges_refuse_before_dispatch() {
     ));
     assert_eq!(floats(&health.read("untouched health"))[0].to_bits(), 0);
 }
+
+#[test]
+fn depth_attention_control_norm_matches_cpu_reference() {
+    let rig = Rig::new();
+    let width = 320;
+    let eps = 1e-6f32;
+    let x_v: Vec<f32> = (0..width).map(|i| ((i as f32 * 0.13).sin()) * 1.4).collect();
+    let msg_v: Vec<f32> = (0..width).map(|i| ((i as f32 * 0.29).cos()) * 0.9).collect();
+    let gain_v: Vec<f32> = (0..width).map(|i| ((i as f32 * 0.07) - 0.5).sin()).collect();
+    let forget_v: Vec<f32> = (0..width).map(|i| ((i as f32 * 0.11) + 0.3).cos()).collect();
+    let gamma_v: Vec<f32> = (0..width).map(|i| 0.8 + 0.002 * (i as f32)).collect();
+
+    let mut controlled: Vec<f32> = (0..width)
+        .map(|i| (x_v[i] - forget_v[i].tanh() * x_v[i]) + gain_v[i].tanh() * msg_v[i])
+        .collect();
+    let ss: f32 = controlled.iter().map(|v| v * v).sum();
+    let scale = (ss / width as f32 + eps).sqrt().recip();
+    for (v, &g) in controlled.iter_mut().zip(&gamma_v) {
+        *v = *v * scale * g;
+    }
+
+    let x = Padded::new(&rig.ctx, &f32_bytes(&x_v), 4);
+    let msg = Padded::new(&rig.ctx, &f32_bytes(&msg_v), 4);
+    let gain = Padded::new(&rig.ctx, &f32_bytes(&gain_v), 4);
+    let forget = Padded::new(&rig.ctx, &f32_bytes(&forget_v), 4);
+    let gamma = Padded::new(&rig.ctx, &f32_bytes(&gamma_v), 4);
+    let out = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0; width]), 4);
+    let health = Padded::new(&rig.ctx, &f32_bytes(&[0.0]), 4);
+
+    let mut frame = rig.ctx.frame();
+    frame
+        .depth_attention_control_norm(
+            ControlNormCall {
+                x: x.all(),
+                msg: msg.all(),
+                gain: gain.all(),
+                forget: forget.all(),
+                gamma: gamma.all(),
+                out: out.all(),
+                health: health.all(),
+            },
+            width,
+            eps,
+        )
+        .expect("control_norm");
+    frame.drain().expect("drain");
+
+    let got = floats(&out.read("control_norm out"));
+    for (i, (&g, &w)) in got.iter().zip(&controlled).enumerate() {
+        assert!(
+            (g - w).abs() < 1e-5,
+            "control_norm[{i}]: got={g} want={w}"
+        );
+    }
+    assert_eq!(floats(&health.read("control_norm health"))[0].to_bits(), 0);
+}

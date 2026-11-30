@@ -64,6 +64,7 @@ static inline void prep_head(device float *q, device float *relative, const devi
                              const device float *q_scale, const device float *rel_scale,
                              const device float *taps_k, const device float *taps_v,
                              device float *past_k, device float *past_v, device uint *status,
+                             const device float *dyn_k, const device float *dyn_v, bool is_dynamic,
                              threadgroup float *squares, threadgroup float *scalars,
                              threadgroup bool *bad, constant PrepParams &p, uint d, uint block) {
   threadgroup float &head_scale = scalars[0];
@@ -91,14 +92,26 @@ static inline void prep_head(device float *q, device float *relative, const devi
     head -= p.queries;
     rms = head >= p.kv;
     const int plane = rms ? 1 : 0;
-    const uint at = uint(head - plane * p.kv) * kWidth + d;
+    const uint kv_head = uint(head - plane * p.kv);
+    const uint at = kv_head * kWidth + d;
     output = (rms ? v : k) + at;
     const float raw = (rms ? raw_v : raw_k)[at];
-    const device float *taps = (plane ? taps_v : taps_k) + at * kTaps;
     device float *past = plane ? past_v : past_k;
-    float conv = taps[kTaps - 1u] * raw;
-    for (int lag = 1; lag <= p.history; ++lag) {
-      conv = conv + taps[kTaps - 1u - uint(lag)] * past[uint(lag - 1) * kv_words + at];
+    float conv;
+    if (is_dynamic) {
+      const device float *stat = plane ? taps_v : taps_k;
+      const device float *dyn = (plane ? dyn_v : dyn_k) + kv_head * kTaps;
+      conv = (stat[at] + dyn[0]) * raw;
+      for (int lag = 1; lag <= p.history; ++lag) {
+        const float w = stat[uint(lag) * kv_words + at] + dyn[uint(lag)];
+        conv = conv + w * past[uint(lag - 1) * kv_words + at];
+      }
+    } else {
+      const device float *taps = (plane ? taps_v : taps_k) + at * kTaps;
+      conv = taps[kTaps - 1u] * raw;
+      for (int lag = 1; lag <= p.history; ++lag) {
+        conv = conv + taps[kTaps - 1u - uint(lag)] * past[uint(lag - 1) * kv_words + at];
+      }
     }
     for (int lag = min(p.history, int(kTaps) - 2); lag > 0; --lag) {
       past[uint(lag) * kv_words + at] = past[uint(lag - 1) * kv_words + at];
@@ -148,5 +161,31 @@ kernel void relative_prep(device float *q [[buffer(0)]], device float *relative 
   threadgroup float scalars[2];
   threadgroup bool bad[kWidth];
   prep_head(q, relative, raw_k, raw_v, k, v, sinks, gates, q_scale, rel_scale, taps_k, taps_v,
-            past_k, past_v, status, squares, scalars, bad, p, d, block);
+            past_k, past_v, status, taps_k, taps_v, false, squares, scalars, bad, p, d, block);
+}
+
+kernel void relative_prep_dynamic(device float *q [[buffer(0)]],
+                                  device float *relative [[buffer(1)]],
+                                  const device float *raw_k [[buffer(2)]],
+                                  const device float *raw_v [[buffer(3)]],
+                                  device float *k [[buffer(4)]], device float *v [[buffer(5)]],
+                                  const device float *sinks [[buffer(6)]],
+                                  const device float *gates [[buffer(7)]],
+                                  const device float *q_scale [[buffer(8)]],
+                                  const device float *rel_scale [[buffer(9)]],
+                                  const device float *taps_k [[buffer(10)]],
+                                  const device float *taps_v [[buffer(11)]],
+                                  device float *past_k [[buffer(12)]],
+                                  device float *past_v [[buffer(13)]],
+                                  device uint *status [[buffer(14)]],
+                                  const device float *dyn_k [[buffer(15)]],
+                                  const device float *dyn_v [[buffer(16)]],
+                                  constant PrepParams &p [[buffer(17)]],
+                                  uint d [[thread_index_in_threadgroup]],
+                                  uint block [[threadgroup_position_in_grid]]) {
+  threadgroup float squares[kWidth];
+  threadgroup float scalars[2];
+  threadgroup bool bad[kWidth];
+  prep_head(q, relative, raw_k, raw_v, k, v, sinks, gates, q_scale, rel_scale, taps_k, taps_v,
+            past_k, past_v, status, dyn_k, dyn_v, true, squares, scalars, bad, p, d, block);
 }

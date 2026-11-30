@@ -18,6 +18,9 @@ const KERNEL_WADD: &str = "fp_quant_weighted_add";
 const KERNEL_MOE_W13: &str = "fp_quant_moe_w13_swiglu";
 const KERNEL_MOE_W2: &str = "fp_quant_moe_w2";
 const KERNEL_MOE_REDUCE: &str = "fp_quant_moe_reduce";
+const KERNEL_MOE_W13_ROUTED: &str = "fp_quant_moe_w13_swiglu_routed";
+const KERNEL_MOE_W2_ROUTED: &str = "fp_quant_moe_w2_routed";
+const KERNEL_MOE_REDUCE_ROUTED: &str = "fp_quant_moe_reduce_routed";
 const ROWS_PER_THREADGROUP: usize = 8;
 const THREADGROUP_WIDTH: usize = 256;
 pub(crate) const FP_QUANT_MAX_MOE_EXPERTS: usize = 32;
@@ -83,6 +86,34 @@ pub(crate) struct FpQuantMoeCall<'b> {
     pub(crate) hidden: usize,
     pub(crate) caps: [f32; 2],
     pub(crate) slots: &'b [FpQuantMoeSlot],
+    pub(crate) x: DeviceRange<'b>,
+    pub(crate) mid: DeviceRange<'b>,
+    pub(crate) y_slots: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+}
+
+/// Device-routed MoE call consuming `ids` and `weights` directly from [`Frame::router_sigmoid`].
+#[derive(Clone, Copy)]
+pub(crate) struct FpQuantMoeRoutedCall<'b> {
+    pub(crate) w13_mode: FpQuantMode,
+    pub(crate) w13_codes: DeviceRange<'b>,
+    pub(crate) w13_codes_off: usize,
+    pub(crate) w13_scales: DeviceRange<'b>,
+    pub(crate) w13_scales_off: usize,
+    pub(crate) w2_mode: FpQuantMode,
+    pub(crate) w2_codes: DeviceRange<'b>,
+    pub(crate) w2_codes_off: usize,
+    pub(crate) w2_scales: DeviceRange<'b>,
+    pub(crate) w2_scales_off: usize,
+    pub(crate) n_experts: usize,
+    pub(crate) n_used: usize,
+    pub(crate) n_pairs: usize,
+    pub(crate) hidden: usize,
+    pub(crate) caps: [f32; 2],
+    pub(crate) ids: DeviceRange<'b>,
+    pub(crate) weights: DeviceRange<'b>,
+    pub(crate) w13_outer: DeviceRange<'b>,
+    pub(crate) w2_outer: DeviceRange<'b>,
     pub(crate) x: DeviceRange<'b>,
     pub(crate) mid: DeviceRange<'b>,
     pub(crate) y_slots: DeviceRange<'b>,
@@ -467,6 +498,203 @@ impl Frame {
             &k_red,
             &[call.y_slots.binding(), call.out.binding()],
             &w2_params,
+            [call.hidden.div_ceil(tg_red) * tg_red, 1, 1],
+            [tg_red, 1, 1],
+            1,
+        )
+    }
+
+    /// Encodes device-routed MoE (`w13+softcap_swiglu`, `w2`, `reduce`) reading `ids`/`weights`
+    /// directly from [`Frame::router_sigmoid`] without a host roundtrip.
+    pub(crate) fn fp_quant_moe_routed(
+        &mut self,
+        call: FpQuantMoeRoutedCall<'_>,
+    ) -> Result<(), EngError> {
+        let n_used = call.n_used;
+        if n_used == 0
+            || n_used > FP_QUANT_MAX_MOE_EXPERTS
+            || call.n_experts == 0
+            || call.n_pairs == 0
+            || call.hidden == 0
+            || !call.caps[0].is_finite()
+            || call.caps[0] <= 0.0
+            || !call.caps[1].is_finite()
+            || call.caps[1] <= 0.0
+        {
+            return Err(EngError::BadRequest(format!(
+                "invalid Metal fp_quant_moe_routed geometry: n_used={n_used} n_experts={} n_pairs={} hidden={}",
+                call.n_experts, call.n_pairs, call.hidden
+            )));
+        }
+        let Some((w13_cstride, w13_sstride)) =
+            call.w13_mode.byte_lengths(call.n_pairs * 2, call.hidden)
+        else {
+            return Err(EngError::BadRequest(
+                "invalid Metal fp_quant_moe_routed w13 geometry".to_owned(),
+            ));
+        };
+        let Some((w2_cstride, w2_sstride)) = call.w2_mode.byte_lengths(call.hidden, call.n_pairs)
+        else {
+            return Err(EngError::BadRequest(
+                "invalid Metal fp_quant_moe_routed w2 geometry".to_owned(),
+            ));
+        };
+        let shared = self.shared();
+        require_range(
+            shared,
+            "w13_codes",
+            &call.w13_codes,
+            call.w13_codes_off + w13_cstride * call.n_experts,
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "w13_scales",
+            &call.w13_scales,
+            call.w13_scales_off + w13_sstride * call.n_experts,
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "w2_codes",
+            &call.w2_codes,
+            call.w2_codes_off + w2_cstride * call.n_experts,
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "w2_scales",
+            &call.w2_scales,
+            call.w2_scales_off + w2_sstride * call.n_experts,
+            RANGE_ALIGN,
+        )?;
+        require_range(shared, "ids", &call.ids, n_used * 4, RANGE_ALIGN)?;
+        require_range(shared, "weights", &call.weights, n_used * 4, RANGE_ALIGN)?;
+        require_range(
+            shared,
+            "w13_outer",
+            &call.w13_outer,
+            call.n_experts * 4,
+            RANGE_ALIGN,
+        )?;
+        require_range(
+            shared,
+            "w2_outer",
+            &call.w2_outer,
+            call.n_experts * 4,
+            RANGE_ALIGN,
+        )?;
+        require_range(shared, "x", &call.x, call.hidden * 4, RANGE_ALIGN)?;
+        require_range(shared, "mid", &call.mid, n_used * call.n_pairs * 4, RANGE_ALIGN)?;
+        require_range(
+            shared,
+            "y_slots",
+            &call.y_slots,
+            n_used * call.hidden * 4,
+            RANGE_ALIGN,
+        )?;
+        require_range(shared, "out", &call.out, call.hidden * 4, RANGE_ALIGN)?;
+        if overlaps(&call.mid, &call.x)
+            || overlaps(&call.y_slots, &call.mid)
+            || overlaps(&call.out, &call.y_slots)
+        {
+            return Err(EngError::BadRequest(
+                "Metal fp_quant_moe_routed scratch/output buffers overlap".to_owned(),
+            ));
+        }
+
+        let pack_header = |mode: u32, coff: usize, soff: usize, cstr: usize, sstr: usize| {
+            let mut out = [0u8; 48];
+            let words = [
+                call.n_pairs as u32,
+                call.hidden as u32,
+                n_used as u32,
+                mode,
+                coff as u32,
+                soff as u32,
+                cstr as u32,
+                sstr as u32,
+                call.caps[0].to_bits(),
+                call.caps[1].to_bits(),
+                call.n_experts as u32,
+                0u32,
+            ];
+            for (i, w) in words.into_iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let w13_p = pack_header(
+            call.w13_mode.code(),
+            call.w13_codes_off,
+            call.w13_scales_off,
+            w13_cstride,
+            w13_sstride,
+        );
+        let w2_p = pack_header(
+            call.w2_mode.code(),
+            call.w2_codes_off,
+            call.w2_scales_off,
+            w2_cstride,
+            w2_sstride,
+        );
+        let k_w13 = shared.kernel(KERNEL_MOE_W13_ROUTED, SOURCE)?;
+        let k_w2 = shared.kernel(KERNEL_MOE_W2_ROUTED, SOURCE)?;
+        let k_red = shared.kernel(KERNEL_MOE_REDUCE_ROUTED, SOURCE)?;
+        self.encode(
+            &k_w13,
+            &[
+                call.w13_codes.binding(),
+                call.w13_scales.binding(),
+                call.x.binding(),
+                call.mid.binding(),
+                call.ids.binding(),
+                call.weights.binding(),
+                call.w13_outer.binding(),
+                call.w2_outer.binding(),
+            ],
+            &w13_p,
+            [
+                call.n_pairs.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP_WIDTH,
+                n_used,
+                1,
+            ],
+            [THREADGROUP_WIDTH, 1, 1],
+            1,
+        )?;
+        self.encode(
+            &k_w2,
+            &[
+                call.w2_codes.binding(),
+                call.w2_scales.binding(),
+                call.mid.binding(),
+                call.y_slots.binding(),
+                call.ids.binding(),
+                call.weights.binding(),
+                call.w13_outer.binding(),
+                call.w2_outer.binding(),
+            ],
+            &w2_p,
+            [
+                call.hidden.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP_WIDTH,
+                n_used,
+                1,
+            ],
+            [THREADGROUP_WIDTH, 1, 1],
+            1,
+        )?;
+        let tg_red = 256usize.min(call.hidden.next_multiple_of(32));
+        self.encode(
+            &k_red,
+            &[
+                call.y_slots.binding(),
+                call.out.binding(),
+                call.ids.binding(),
+                call.weights.binding(),
+                call.w13_outer.binding(),
+                call.w2_outer.binding(),
+            ],
+            &w2_p,
             [call.hidden.div_ceil(tg_red) * tg_red, 1, 1],
             [tg_red, 1, 1],
             1,
@@ -906,6 +1134,64 @@ mod tests {
                     g.to_bits(),
                     w.to_bits(),
                     "fused fp_quant_moe {mode:?} row {i}: got={g} ({:#x}) vs ref={w} ({:#x})",
+                    g.to_bits(),
+                    w.to_bits()
+                );
+            }
+
+            // Device-routed fp_quant_moe_routed must match bit-for-bit.
+            let mut ids_bytes = Vec::with_capacity(slots.len() * 4);
+            let mut wt_bytes = Vec::with_capacity(slots.len() * 4);
+            let mut w13_outer_tbl = vec![0.0f32; n_experts];
+            let mut w2_outer_tbl = vec![0.0f32; n_experts];
+            for s in &slots {
+                ids_bytes.extend_from_slice(&(s.expert_id as i32).to_le_bytes());
+                wt_bytes.extend_from_slice(&s.route_weight.to_le_bytes());
+                w13_outer_tbl[s.expert_id as usize] = s.w13_outer;
+                w2_outer_tbl[s.expert_id as usize] = s.w2_outer;
+            }
+            let ids_buf = ctx.upload(&ids_bytes).unwrap();
+            let wt_buf = ctx.upload(&wt_bytes).unwrap();
+            let w13_o_bytes: Vec<u8> = w13_outer_tbl.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let w2_o_bytes: Vec<u8> = w2_outer_tbl.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let w13_o_buf = ctx.upload(&w13_o_bytes).unwrap();
+            let w2_o_buf = ctx.upload(&w2_o_bytes).unwrap();
+            let routed_out = ctx.allocate(hidden * 4).unwrap();
+            let mut f_routed = ctx.frame();
+            f_routed
+                .fp_quant_moe_routed(FpQuantMoeRoutedCall {
+                    w13_mode: mode,
+                    w13_codes: w13_c.range(0, w13_c.bytes()).unwrap(),
+                    w13_codes_off: 3,
+                    w13_scales: w13_s.range(0, w13_s.bytes()).unwrap(),
+                    w13_scales_off: 1,
+                    w2_mode: mode,
+                    w2_codes: w2_c.range(0, w2_c.bytes()).unwrap(),
+                    w2_codes_off: 2,
+                    w2_scales: w2_s.range(0, w2_s.bytes()).unwrap(),
+                    w2_scales_off: 3,
+                    n_experts,
+                    n_used: slots.len(),
+                    n_pairs,
+                    hidden,
+                    caps,
+                    ids: ids_buf.range(0, slots.len() * 4).unwrap(),
+                    weights: wt_buf.range(0, slots.len() * 4).unwrap(),
+                    w13_outer: w13_o_buf.range(0, n_experts * 4).unwrap(),
+                    w2_outer: w2_o_buf.range(0, n_experts * 4).unwrap(),
+                    x: x_buf.range(0, hidden * 4).unwrap(),
+                    mid: fused_mid.range(0, slots.len() * n_pairs * 4).unwrap(),
+                    y_slots: fused_ys.range(0, slots.len() * hidden * 4).unwrap(),
+                    out: routed_out.range(0, hidden * 4).unwrap(),
+                })
+                .unwrap();
+            f_routed.drain().unwrap();
+            let got_routed = read_f32(&routed_out, hidden);
+            for (i, (&g, &w)) in got_routed.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "routed fp_quant_moe {mode:?} row {i}: got={g} ({:#x}) vs ref={w} ({:#x})",
                     g.to_bits(),
                     w.to_bits()
                 );

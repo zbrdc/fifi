@@ -41,6 +41,7 @@ mod tests;
 
 const SOURCE: &str = include_str!("../native/relative_prep.metal");
 const KERNEL: &str = "relative_prep";
+const DYNAMIC_KERNEL: &str = "relative_prep_dynamic";
 /// The channels of a head.
 pub(crate) const PREP_WIDTH: usize = 128;
 /// The taps of the key and value convolutions.
@@ -222,6 +223,50 @@ impl Frame {
         }
         // One threadgroup a head and plane, 128 threads each.
         let groups = 2 * (params.queries as usize + params.kv as usize);
+        let grid: Grid = [groups * THREADS, 1, 1];
+        self.encode(&function, &bound, &bytes, grid, [THREADS, 1, 1], 1)
+    }
+
+    /// Encodes one global-visit prep with static + dynamic K/V taps (`norm = 1 / sqrt(2*taps + 1)`).
+    pub(crate) fn relative_prep_dynamic(
+        &mut self,
+        call: PrepCall<'_>,
+        dyn_k: DeviceRange<'_>,
+        dyn_v: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        let mut plan = plan_prep(shared, &call)?;
+        let dyn_bytes = call.shape.kv * PREP_TAPS * VALUE_BYTES;
+        require_range(shared, "dynamic key taps", &dyn_k, dyn_bytes, RANGE_ALIGN)?;
+        require_range(shared, "dynamic value taps", &dyn_v, dyn_bytes, RANGE_ALIGN)?;
+        plan.params.norm = ((2 * PREP_TAPS + 1) as f32).sqrt().recip();
+        let function = shared.kernel(DYNAMIC_KERNEL, SOURCE)?;
+        let mut bound: Vec<Binding> = plan.ranges.into_iter().collect();
+        bound.push(dyn_k.binding());
+        bound.push(dyn_v.binding());
+        let PrepParams {
+            queries,
+            kv,
+            dims,
+            history,
+            qk_limit,
+            rel_limit,
+            eps,
+            position_scale,
+            norm,
+        } = plan.params;
+        let ints = [queries, kv, dims, history];
+        let floats = [qk_limit, rel_limit, eps, position_scale, norm];
+        let mut bytes = [0u8; 36];
+        for (slot, i) in ints.into_iter().enumerate() {
+            bytes[slot * VALUE_BYTES..slot * VALUE_BYTES + VALUE_BYTES]
+                .copy_from_slice(&i.to_le_bytes());
+        }
+        for (slot, f) in floats.into_iter().enumerate() {
+            let at = (slot + ints.len()) * VALUE_BYTES;
+            bytes[at..at + VALUE_BYTES].copy_from_slice(&f.to_le_bytes());
+        }
+        let groups = 2 * (queries as usize + kv as usize);
         let grid: Grid = [groups * THREADS, 1, 1];
         self.encode(&function, &bound, &bytes, grid, [THREADS, 1, 1], 1)
     }

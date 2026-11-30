@@ -552,8 +552,9 @@ impl CpuForward {
             (spec, config, Weights::Native(Box::new(weights)))
         };
         let gguf = matches!(&weights, Weights::Gguf(_));
-        let profile =
-            gguf && std::env::var("FIFI_INKLING_GGUF_PHASE_PROFILE").as_deref() == Ok("1");
+        let profile = (gguf
+            && std::env::var("FIFI_INKLING_GGUF_PHASE_PROFILE").as_deref() == Ok("1"))
+            || std::env::var("FIFI_INKLING_METAL_PHASE_PROFILE").as_deref() == Ok("1");
         let visits = spec.visits();
         let state = (0..visits.len()).map(|_| VisitState::default()).collect();
         Ok(Self {
@@ -737,6 +738,7 @@ impl CpuForward {
         if !self.taps.is_empty() {
             return tokens.iter().try_for_each(|&t| self.token(t, false).map(|_| ()));
         }
+        self.sync_metal_resident_convs_to_host()?;
 
         self.window = None;
         self.failed = true;
@@ -787,7 +789,104 @@ impl CpuForward {
 
         self.state = state;
         self.failed = false;
+        if let Some((metal, _, _)) = self.weights.metal_ref() {
+            metal.invalidate_resident_decode_convs();
+        }
         Ok(())
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn sync_metal_resident_convs_to_host(&mut self) -> Result<(), EngError> {
+        let Some((metal, _, _)) = self.weights.metal_ref() else {
+            return Ok(());
+        };
+        if !metal.resident_decode_convs_active() {
+            return Ok(());
+        }
+        if let Some(exported) = metal.export_resident_decode_convs(self.position)? {
+            for (slot, tails) in self.state.iter_mut().zip(exported) {
+                slot.set_metal_conv_tails(tails);
+            }
+        }
+        metal.invalidate_resident_decode_convs();
+        Ok(())
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn try_metal_resident_token(&mut self, id: u32) -> Result<Option<Vec<f32>>, EngError> {
+        use crate::family::step::inkling_metal_decode::{
+            InklingDecodeConfig, VisitConvTails, resident_decode_enabled,
+        };
+        if !resident_decode_enabled() || !self.taps.is_empty() {
+            return Ok(None);
+        }
+        let Some((metal, meta, bytes)) = self.weights.metal_ref() else {
+            return Ok(None);
+        };
+        if !metal.has_relative_rings() {
+            return Ok(None);
+        }
+        let embed_stream = self.embed(id)?;
+        let embed_row = embed_stream.into_current();
+        let owned_tails: Vec<[Vec<Vec<f32>>; 4]> = if metal.resident_decode_convs_active() {
+            Vec::new()
+        } else {
+            self.state.iter().map(|s| s.metal_conv_tails()).collect()
+        };
+        let tail_refs: Vec<VisitConvTails<'_>> = owned_tails
+            .iter()
+            .map(|t| VisitConvTails {
+                k: &t[0],
+                v: &t[1],
+                attn: &t[2],
+                mlp: &t[3],
+            })
+            .collect();
+        let heads = self.heads(Attention::Global);
+        let cfg = InklingDecodeConfig {
+            visits: &self.visits,
+            core_start: self.spec.core.core_start,
+            core_end: self.spec.core.core_end,
+            num_passes: self.spec.core.num_passes,
+            n_layers_per_attn_res_block: self.spec.n_layers_per_attn_res_block,
+            hidden: self.hidden(),
+            gate_rank: self.spec.core.gate_rank as usize,
+            q_heads: heads.query,
+            kv_heads: heads.kv,
+            d_rel: self.math.d_rel,
+            rel_extent: self.math.rel_extent,
+            n_routed_experts: self.spec.n_routed_experts as usize,
+            top_k: self.spec.num_experts_per_tok as usize,
+            vocab: self.spec.unpadded_vocab_size as usize,
+            rms_norm_eps: self.math.rms_norm_eps,
+            qk_l2_clip: self.math.qk_l2_clip_threshold,
+            rel_l2_clip: self.math.rel_l2_clip_threshold,
+            log_floor: self.math.log_scaling_n_floor as u32,
+            log_alpha: self.math.log_scaling_alpha,
+            mlp_caps: [self.math.mlp_gate_softcap, self.math.mlp_up_softcap],
+            route_scale: self.math.route_scale,
+            final_logit_softcap: self.math.final_logit_softcapping,
+        };
+        let weights = &self.weights;
+        let Some(logits) = metal.decode_token_resident(
+            meta,
+            bytes,
+            &cfg,
+            self.position,
+            &embed_row,
+            &tail_refs,
+            super::OUTPUT_HEAD,
+            |name, len| Ok(weights.vec(name, len)?.into_owned()),
+            |name, row, width| Ok(weights.row(name, row, width)?.into_owned()),
+        )?
+        else {
+            return Ok(None);
+        };
+        for slot in &mut self.state {
+            slot.advance_metal_position();
+        }
+        self.position += 1;
+        Ok(Some(logits))
     }
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -1146,6 +1245,10 @@ impl CpuForward {
         // A failed forward moved the invalidated state out of the sequence.
         self.state
             .resize_with(self.visits.len(), VisitState::default);
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Some((metal, _, _)) = self.weights.metal_ref() {
+            metal.invalidate_resident_decode_convs();
+        }
         self.position = 0;
         self.failed = false;
     }
@@ -1168,6 +1271,18 @@ impl CpuForward {
         if collect_logits && self.admit_resident_token()? {
             return self.commit_resident_token(id).map(Some);
         }
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if collect_logits {
+            self.window = None;
+            self.failed = true;
+            if let Some(logits) = self.try_metal_resident_token(id)? {
+                self.failed = false;
+                return Ok(Some(logits));
+            }
+            self.failed = false;
+        }
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        self.sync_metal_resident_convs_to_host()?;
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         self.release_prefill_pool_if_tight(false);
         // The host-orchestrated path below reads host rows; a chain token left them on the device.
@@ -1563,6 +1678,7 @@ impl CpuForward {
         let local = visit.attention == Attention::Local;
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
         if let (Some(bank), Some((metal, meta, bytes))) = (bank, self.weights.metal_ref()) {
+            let _span = self.phase_span(Work::Controller);
             let mut inputs: Vec<Vec<f32>> = (0..3)
                 .map(|i| self.attention_input(visit, stream, i))
                 .collect::<Result<_, _>>()?;

@@ -793,3 +793,89 @@ fn bad_arguments_are_refused_before_any_launch() {
     );
     assert_eq!(left.status, vec![u32::MAX; f.words()], "the status words");
 }
+
+#[test]
+fn relative_prep_dynamic_matches_cpu_reference() {
+    let rig = Rig::new();
+    let shape = PrepShape {
+        queries: 2,
+        kv: 2,
+        dims: 16,
+    };
+    let mut rng = Rng::new(0xd1a0_0001);
+    let f = Fixture::new(&mut rng, shape);
+    let math = PrepMath {
+        qk_limit: 4.0,
+        rel_limit: 1.0,
+        eps: 1e-6,
+        log: Some(LogScale {
+            floor: 4,
+            alpha: 0.2,
+        }),
+    };
+    let s = f.step(&mut rng);
+    let kv_words = shape.kv * PREP_WIDTH;
+    let dyn_k_v: Vec<f32> = (0..shape.kv * PREP_TAPS)
+        .map(|i| ((i as f32) * 0.17).sin() * 0.25)
+        .collect();
+    let dyn_v_v: Vec<f32> = (0..shape.kv * PREP_TAPS)
+        .map(|i| ((i as f32) * 0.23).cos() * 0.25)
+        .collect();
+    let up = Uploaded::new(&rig, &f, &s, 0);
+    let dyn_k_bytes: Vec<u8> = dyn_k_v.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let dyn_v_bytes: Vec<u8> = dyn_v_v.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let dyn_k_buf = Padded::new(&rig.ctx, &dyn_k_bytes, 4);
+    let dyn_v_buf = Padded::new(&rig.ctx, &dyn_v_bytes, 4);
+    let history = 2usize;
+    let pos = 10i32;
+
+    let mut frame = rig.ctx.frame();
+    frame
+        .relative_prep_dynamic(
+            up.call(shape, history, math, Some(pos)),
+            dyn_k_buf.all(),
+            dyn_v_buf.all(),
+        )
+        .expect("relative_prep_dynamic");
+    frame.drain().expect("drain");
+    let got = up.read();
+    assert!(got.status.iter().all(|&w| w == 0), "non-zero prep status");
+
+    // Reference dynamic K/V conv + clip/rmsnorm.
+    let norm = ((2 * PREP_TAPS + 1) as f32).sqrt().recip();
+    let mut want_k = vec![0.0f32; kv_words];
+    let mut want_v = vec![0.0f32; kv_words];
+    for h in 0..shape.kv {
+        for d in 0..PREP_WIDTH {
+            let at = h * PREP_WIDTH + d;
+            let mut ck = (f.key_taps[at] + dyn_k_v[h * PREP_TAPS]) * s.raw_k[at];
+            let mut cv = (f.value_taps[at] + dyn_v_v[h * PREP_TAPS]) * s.raw_v[at];
+            for lag in 1..=history {
+                ck += (f.key_taps[lag * kv_words + at] + dyn_k_v[h * PREP_TAPS + lag])
+                    * s.key_history[(lag - 1) * kv_words + at];
+                cv += (f.value_taps[lag * kv_words + at] + dyn_v_v[h * PREP_TAPS + lag])
+                    * s.value_history[(lag - 1) * kv_words + at];
+            }
+            want_k[at] = (ck + s.raw_k[at]) * norm;
+            want_v[at] = (cv + s.raw_v[at]) * norm;
+        }
+        let k_slice = &mut want_k[h * PREP_WIDTH..(h + 1) * PREP_WIDTH];
+        let k_ss: f32 = k_slice.iter().map(|v| v * v).sum();
+        let k_sc = (math.qk_limit / (k_ss.sqrt() + 1e-6)).min(1.0);
+        for v in k_slice.iter_mut() {
+            *v *= k_sc;
+        }
+        let v_slice = &mut want_v[h * PREP_WIDTH..(h + 1) * PREP_WIDTH];
+        let v_ss: f32 = v_slice.iter().map(|v| v * v).sum();
+        let v_sc = (v_ss / PREP_WIDTH as f32 + math.eps).sqrt().recip();
+        for v in v_slice.iter_mut() {
+            *v *= v_sc;
+        }
+    }
+    for (i, (&g, &w)) in got.k.iter().zip(&want_k).enumerate() {
+        assert!((g - w).abs() < 1e-5, "dynamic k[{i}]: got={g} want={w}");
+    }
+    for (i, (&g, &w)) in got.v.iter().zip(&want_v).enumerate() {
+        assert!((g - w).abs() < 1e-5, "dynamic v[{i}]: got={g} want={w}");
+    }
+}

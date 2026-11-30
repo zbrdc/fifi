@@ -276,3 +276,48 @@ kernel void depth_attention_copy(device const uint *src [[buffer(0)]],
   if (i >= p.words) return;
   dst[i] = src[i];
 }
+
+// Fused cross-pass controller apply + RMS norm with gamma:
+//   v[i] = (x[i] - tanh(forget[i]) * x[i]) + tanh(gain[i]) * msg[i]
+//   out[i] = v[i] * rsqrt(mean(v^2) + eps) * gamma[i]
+kernel void depth_attention_control_norm(device const float *x [[buffer(0)]],
+                                         device const float *msg [[buffer(1)]],
+                                         device const float *gain [[buffer(2)]],
+                                         device const float *forget [[buffer(3)]],
+                                         device const float *gamma [[buffer(4)]],
+                                         device float *out [[buffer(5)]],
+                                         device float *health [[buffer(6)]],
+                                         constant NormParams &p [[buffer(7)]],
+                                         uint t [[thread_index_in_threadgroup]]) {
+  threadgroup float scratch[kGroups];
+  threadgroup uint inv[kGroups];
+
+  int invalid = 0;
+  float sum = 0.0f;
+  for (uint i = t; i < p.width; i += kThreads) {
+    const float xv = x[i];
+    const float mv = msg[i];
+    const float gv = gain[i];
+    const float fv = forget[i];
+    const float v = (xv - precise::tanh(fv) * xv) + precise::tanh(gv) * mv;
+    out[i] = v;
+    invalid |= !isfinite(xv) || !isfinite(mv) || !isfinite(gv) || !isfinite(fv) || !isfinite(v);
+    sum += v * v;
+  }
+  const float warp_total = lane_sum(sum);
+  if ((t & 31u) == 0u) scratch[t >> 5u] = warp_total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float total = ((scratch[0] + scratch[1]) + (scratch[2] + scratch[3])) +
+                      ((scratch[4] + scratch[5]) + (scratch[6] + scratch[7]));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float scale = precise::rsqrt(precise::divide(total, float(p.width)) + p.eps);
+  invalid |= !isfinite(scale);
+  for (uint i = t; i < p.width; i += kThreads) {
+    const float gm = gamma[i];
+    const float value = out[i] * scale * gm;
+    out[i] = value;
+    invalid |= !isfinite(gm) || !isfinite(value);
+  }
+
+  report(health, inv, invalid, t);
+}

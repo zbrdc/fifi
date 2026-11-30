@@ -35,16 +35,16 @@ pub(crate) fn fused_moe_enabled() -> bool {
 
 /// Cached 3D safetensors expert weight stack descriptor (populated once per layer).
 #[derive(Clone)]
-struct MoeStackMeta {
-    mode: FpQuantMode,
-    n_experts: usize,
-    rows: usize,
-    cols: usize,
-    codes_abs: usize,
-    code_bytes_total: usize,
-    scales_abs: usize,
-    scale_bytes_total: usize,
-    outer_scales: Vec<f32>,
+pub(super) struct MoeStackMeta {
+    pub(super) mode: FpQuantMode,
+    pub(super) n_experts: usize,
+    pub(super) rows: usize,
+    pub(super) cols: usize,
+    pub(super) codes_abs: usize,
+    pub(super) code_bytes_total: usize,
+    pub(super) scales_abs: usize,
+    pub(super) scale_bytes_total: usize,
+    pub(super) outer_scales: Vec<f32>,
 }
 
 /// One BF16 projection in a batched `MetalFrame` dispatch.
@@ -85,35 +85,36 @@ pub(crate) struct RelativeAttnInput<'a> {
 }
 
 /// Persistent Metal KV ring buffers for one Inkling visit slot.
-struct RelativeRing {
-    shape: RelativeAttentionShape,
-    k_cache: DeviceBuffer,
-    v_cache: DeviceBuffer,
+pub(super) struct RelativeRing {
+    pub(super) shape: RelativeAttentionShape,
+    pub(super) k_cache: DeviceBuffer,
+    pub(super) v_cache: DeviceBuffer,
 }
 
 /// Zero-copy Metal projection and resident-attention accelerator over an already-mapped
 /// safetensors shard.
 pub(crate) struct MetalSafetensorsProjection {
-    ctx: MetalContext,
-    pages: DeviceBuffer,
+    pub(super) ctx: MetalContext,
+    pub(super) pages: DeviceBuffer,
     /// Fallback copies for tensors cut by the last partial page or misaligned BF16 offsets.
-    copies: RefCell<HashMap<(usize, usize), DeviceBuffer>>,
+    pub(super) copies: RefCell<HashMap<(usize, usize), DeviceBuffer>>,
     /// Cached BF16 matrix file offsets `(name, rows, cols) -> Option<abs_start>`.
-    bf16_cache: RefCell<HashMap<(String, usize, usize), Option<usize>>>,
+    pub(super) bf16_cache: RefCell<HashMap<(String, usize, usize), Option<usize>>>,
     /// Cached 3D MoE expert stack descriptors `name -> MoeStackMeta`.
-    moe_cache: RefCell<HashMap<String, MoeStackMeta>>,
+    pub(super) moe_cache: RefCell<HashMap<String, MoeStackMeta>>,
     /// Persistent Metal KV rings for resident relative attention (one per visit slot).
-    rel_rings: RefCell<Vec<RelativeRing>>,
+    pub(super) rel_rings: RefCell<Vec<RelativeRing>>,
     /// Cached per-layer relative bias tables `[d_rel][rel_extent]` on Metal.
-    rel_tables: RefCell<HashMap<String, DeviceBuffer>>,
+    pub(super) rel_tables: RefCell<HashMap<String, DeviceBuffer>>,
     /// Reusable host byte staging buffer for `write_x` / batch uploads.
     scratch_bytes: RefCell<Vec<u8>>,
     x_buf: RefCell<DeviceBuffer>,
     y_buf: RefCell<DeviceBuffer>,
     mid_buf: RefCell<DeviceBuffer>,
     acc_buf: RefCell<DeviceBuffer>,
-    attn_pos_buf: RefCell<DeviceBuffer>,
-    attn_status_buf: RefCell<DeviceBuffer>,
+    pub(super) attn_pos_buf: RefCell<DeviceBuffer>,
+    pub(super) attn_status_buf: RefCell<DeviceBuffer>,
+    pub(super) resident_decode: RefCell<Option<super::inkling_metal_decode::InklingResidentDecode>>,
     file_len: usize,
 }
 
@@ -151,6 +152,7 @@ impl MetalSafetensorsProjection {
             acc_buf: RefCell::new(acc_buf),
             attn_pos_buf: RefCell::new(attn_pos_buf),
             attn_status_buf: RefCell::new(attn_status_buf),
+            resident_decode: RefCell::new(None),
             file_len: mapped_bytes.len(),
         })
     }
@@ -355,7 +357,7 @@ impl MetalSafetensorsProjection {
         Ok(())
     }
 
-    fn ensure_bf16_copy(
+    pub(super) fn ensure_bf16_copy(
         &self,
         file_bytes: &[u8],
         abs_start: usize,
@@ -878,7 +880,7 @@ impl MetalSafetensorsProjection {
     }
 
     /// Cached version of [`Self::bf16_start`].
-    fn cached_bf16_start(
+    pub(super) fn cached_bf16_start(
         &self,
         metadata: &NemotronShardReader,
         name: &str,
@@ -894,7 +896,7 @@ impl MetalSafetensorsProjection {
         Ok(val)
     }
 
-    fn cached_moe_stack(
+    pub(super) fn cached_moe_stack(
         &self,
         metadata: &NemotronShardReader,
         file_bytes: &[u8],
@@ -1238,7 +1240,7 @@ impl MetalSafetensorsProjection {
         !self.rel_rings.borrow().is_empty()
     }
 
-    fn ensure_rel_table(&self, name: &str, values: &[f32]) -> Result<(), EngError> {
+    pub(super) fn ensure_rel_table(&self, name: &str, values: &[f32]) -> Result<(), EngError> {
         if self.rel_tables.borrow().contains_key(name) {
             return Ok(());
         }

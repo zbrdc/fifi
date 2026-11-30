@@ -120,6 +120,8 @@ pub(crate) mod head;
     reason = "staged Metal projection accelerator for safetensors families"
 )]
 pub(crate) mod inkling_metal;
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) mod inkling_metal_decode;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod keep;
 #[allow(
