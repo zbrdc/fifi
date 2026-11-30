@@ -73,6 +73,12 @@ pub(crate) fn serial_reuse_gguf_disk<D: DeviceStep>(
     } else {
         None
     };
+    if !prefix_reuse {
+        return Ok((
+            SerialDecode::new(DeviceStepper::over(device), eos, vocab, context),
+            DecodeSession::default(),
+        ));
+    }
     let (mut exec, session) = serial_reuse(DeviceStepper::over(device), eos, vocab, context, chunk);
     if let Some(tier) = tier {
         exec = exec.with_disk_tier(tier);
@@ -437,7 +443,7 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
     }
 
     fn export_snapshot(
-        &self,
+        &mut self,
     ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError> {
         self.device.export_snapshot(self.pos)
     }

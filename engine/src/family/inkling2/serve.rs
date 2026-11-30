@@ -5,23 +5,25 @@ use std::path::Path;
 
 use super::{
     TextBackend,
-    cpu_forward::{CpuForward, PrefixState},
+    cpu_forward::{CpuForward, ServeState},
     phase_profile::{Step, Work},
 };
 use crate::{
     EngError,
     family::{
         engine_announce as planned,
-        executor::{ExecutorOps, GenerationState},
+        executor::{EitherExecutor, SerialDecode, SpeculativeDecode},
         sampler::Sampler,
-        session::{
-            DecodeSession, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper, check_prompt,
-            sample_logits,
-        },
+        session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits},
         speculate::{driver::Speculator, dspark::DsparkDrafter},
+        step::{
+            layout::PositionEncoding,
+            snapshot::StateSnapshot,
+            state_disk::{admit_host_entry_for, open_serial_disk_tier},
+        },
     },
     sched::worker::{Engine, ReadyNote},
-    tokenizer::{DecodeBatch, TokenizerBundle},
+    tokenizer::TokenizerBundle,
     weights::dspark_gguf::DsparkGguf,
 };
 
@@ -95,7 +97,7 @@ pub(crate) fn start_engine(
                 grouped_verify_requested,
                 device_only_kv,
             )?;
-            let prefix = PrefixStore::with_limits(settings.prefix_limits());
+            let limits = settings.prefix_limits();
             forward.validate_tokenizer(vocab_size, &eos)?;
             let mut forward = match backend {
                 TextBackend::Cpu => forward,
@@ -159,7 +161,10 @@ pub(crate) fn start_engine(
                     })
                 );
             }
-            let disk_tier = if settings.kv_cache.is_some() {
+            let snapshot_shape = forward.snapshot_spec().shape()?;
+            let disk_requested = settings.kv_cache.is_some()
+                || std::env::var("FIFI_INKLING_KV_DISK").as_deref() == Ok("1");
+            let disk_tier = if disk_requested && !device_only_kv {
                 if speculator.is_some()
                     && std::env::var("FIFI_INKLING_DSPARK_DISK").as_deref() != Ok("1")
                 {
@@ -168,26 +173,31 @@ pub(crate) fn start_engine(
                     );
                     None
                 } else {
-                    let shape = forward.snapshot_spec().shape()?;
+                    let fallback_kv = crate::family::kv_disk::KvCacheSettings {
+                        enabled: Some(true),
+                        dir: None,
+                        quota_bytes: None,
+                    };
+                    let kv_cfg = settings.kv_cache.as_ref().or(Some(&fallback_kv));
                     let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
                     let numeric_path = forward.disk_numeric_path(backend, draft_digest.as_deref());
                     let backend_tag = match backend {
                         TextBackend::Cpu => "cpu.reference",
                         TextBackend::Cuda => "cuda.single-card",
                     };
-                    crate::family::step::state_disk::open_serial_disk_tier(
+                    open_serial_disk_tier(
                         "inkling2",
                         "inkling2",
                         "inkling2.text",
                         backend_tag,
-                        settings.kv_cache.as_ref(),
+                        kv_cfg,
                         settings.prefix_reuse,
                         weights_hex,
                         &text_identity,
-                        &shape,
+                        &snapshot_shape,
                         context as usize,
-                        &crate::family::step::layout::PositionEncoding::Relative,
-                        prefill_rows,
+                        &PositionEncoding::Relative,
+                        1,
                         numeric_path,
                         false,
                     )?
@@ -195,17 +205,43 @@ pub(crate) fn start_engine(
             } else {
                 None
             };
-            Ok((
-                TextExecutor {
-                    forward,
-                    eos,
-                    prefix,
-                    prefill_rows,
-                    speculator,
-                    disk_tier,
-                },
-                DecodeSession::default(),
-            ))
+            forward.serve = Some(ServeState {
+                snapshot_shape,
+                prefill_rows,
+                generation: 0,
+            });
+            let reuse_on = settings.prefix_reuse && !device_only_kv;
+            let admit = |b| admit_host_entry_for("an Inkling prefix state", "Inkling", b);
+            let executor = match speculator {
+                Some(spec) => {
+                    let mut ex = SpeculativeDecode::new(
+                        forward,
+                        spec,
+                        eos,
+                        vocab_size as usize,
+                        context as usize,
+                    );
+                    if reuse_on {
+                        ex = ex.with_reuse_limits(1, None, admit, limits);
+                        if let Some(tier) = disk_tier {
+                            ex = ex.with_disk_tier(tier);
+                        }
+                    }
+                    EitherExecutor::Spec(ex)
+                }
+                None => {
+                    let mut ex =
+                        SerialDecode::new(forward, eos, vocab_size as usize, context as usize);
+                    if reuse_on {
+                        ex = ex.with_reuse_limits(1, None, admit, limits);
+                        if let Some(tier) = disk_tier {
+                            ex = ex.with_disk_tier(tier);
+                        }
+                    }
+                    EitherExecutor::Plain(ex)
+                }
+            };
+            Ok((executor, DecodeSession::default()))
         },
     )?;
     Ok((engine, bundle, context_limit))
@@ -313,6 +349,20 @@ impl CpuForward {
         let _span = self.phase_span(Work::Sampling);
         sample_logits(Self::OPERATION, logits, sampler, sampler_vocab)
     }
+
+    fn finish_profile_step(&self, step: Step, tokens: usize) {
+        if let Some(profile) = &self.phase_profile {
+            profile.finish(step, self.position(), tokens);
+        }
+    }
+
+    fn report_profile(&mut self, completed: bool) {
+        if let Some(profile) = &mut self.phase_profile
+            && let Some(receipt) = profile.take_receipt(completed)
+        {
+            eprintln!("Inkling GGUF phases {receipt}");
+        }
+    }
 }
 
 impl TokenStepper for CpuForward {
@@ -323,18 +373,45 @@ impl TokenStepper for CpuForward {
     }
 
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
-        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if tokens.len() > 1 && self.supports_grouped_prefill() {
-            return self.prefill_grouped(tokens);
+        let step = self
+            .phase_profile
+            .as_ref()
+            .map(|p| p.begin_prefill(self.position()));
+        let res = {
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            if tokens.len() > 1 && self.supports_grouped_prefill() {
+                self.prefill_grouped(tokens)
+            } else {
+                tokens.iter().try_for_each(|&t| self.feed(t))
+            }
+            #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+            tokens.iter().try_for_each(|&t| self.feed(t))
+        };
+        if let Some(step) = step {
+            self.finish_profile_step(step, 0);
+            if res.is_err() {
+                self.report_profile(false);
+            }
         }
-        tokens.iter().try_for_each(|&token| self.feed(token))
+        res
     }
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
-        self.token(token, true)?.ok_or_else(|| EngError::Backend {
+        let step = self
+            .phase_profile
+            .as_ref()
+            .map(|p| p.begin_decode(self.position()));
+        let res = self.token(token, true)?.ok_or_else(|| EngError::Backend {
             operation: Self::OPERATION,
             message: "the output projection returned no logits".into(),
-        })
+        });
+        if let Some(step) = step {
+            self.finish_profile_step(step, usize::from(res.is_ok()));
+            if res.is_err() {
+                self.report_profile(false);
+            }
+        }
+        res
     }
 
     fn next_token(
@@ -344,11 +421,27 @@ impl TokenStepper for CpuForward {
         sampler_vocab: usize,
     ) -> Result<u32, EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if sampler.is_greedy()
-            && !sampler.capture_armed()
-            && let Some(next) = self.greedy_resident_token(token, sampler_vocab)?
-        {
-            return Ok(next);
+        if sampler.is_greedy() && !sampler.capture_armed() {
+            let step = self
+                .phase_profile
+                .as_ref()
+                .map(|p| p.begin_decode(self.position()));
+            match self.greedy_resident_token(token, sampler_vocab) {
+                Ok(Some(next)) => {
+                    if let Some(step) = step {
+                        self.finish_profile_step(step, 1);
+                    }
+                    return Ok(next);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if let Some(step) = step {
+                        self.finish_profile_step(step, 0);
+                        self.report_profile(false);
+                    }
+                    return Err(err);
+                }
+            }
         }
         let logits = self.logits(token)?;
         self.sample_target(&logits, sampler, sampler_vocab)
@@ -359,8 +452,107 @@ impl TokenStepper for CpuForward {
     }
 
     fn reset(&mut self) -> Result<(), EngError> {
+        let failed = self.is_failed();
+        self.report_profile(!failed);
+        if let Some(s) = &mut self.serve
+            && failed
+        {
+            s.generation += 1;
+        }
         Self::reset(self);
         Ok(())
+    }
+
+    fn keeps_full_state_in_ram(&self) -> bool {
+        true
+    }
+
+    fn kept_bytes(&self) -> Option<u64> {
+        self.serve
+            .as_ref()?
+            .snapshot_shape
+            .bytes(self.position())
+            .ok()
+            .map(|b| b as u64)
+    }
+
+    fn keep(&mut self) -> Result<Kept, EngError> {
+        let shape = self
+            .serve
+            .as_ref()
+            .ok_or_else(|| super::bad("prefix keep requires an armed Inkling serve state"))?
+            .snapshot_shape
+            .clone();
+        let state = self.snapshot()?;
+        let snap = self.snapshot_spec().pack_with_shape(&shape, &state, false)?;
+        Ok(snap.into_single_kept())
+    }
+
+    fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        let shape = self
+            .serve
+            .as_ref()
+            .ok_or_else(|| super::bad("prefix restore requires an armed Inkling serve state"))?
+            .snapshot_shape
+            .clone();
+        let [bytes] = kept.parts.as_slice() else {
+            return Err(EngError::Checkpoint(format!(
+                "Inkling prefix state expects 1 packed buffer, got {}",
+                kept.parts.len()
+            )));
+        };
+        let state = self.snapshot_spec().unpack_bytes(&shape, kept.rows, bytes)?;
+        self.restore(&state);
+        Ok(())
+    }
+
+    fn kept_generation(&self) -> u64 {
+        self.serve.as_ref().map_or(0, |s| s.generation)
+    }
+
+    fn supports_full_snapshot(&self) -> bool {
+        self.serve.is_some()
+    }
+
+    fn export_snapshot(&mut self) -> Result<Option<StateSnapshot>, EngError> {
+        let Some(shape) = self.serve.as_ref().map(|s| s.snapshot_shape.clone()) else {
+            return Ok(None);
+        };
+        let state = self.snapshot()?;
+        self.snapshot_spec()
+            .pack_with_shape(&shape, &state, true)
+            .map(Some)
+    }
+
+    fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<(), EngError> {
+        if self.serve.is_none() {
+            return Err(super::bad(
+                "snapshot import requires an armed Inkling serve state",
+            ));
+        }
+        let state = self.snapshot_spec().unpack(snap)?;
+        self.restore(&state);
+        Ok(())
+    }
+
+    fn stepper_prefill_piece(&self) -> Option<usize> {
+        self.serve.as_ref().map(|s| s.prefill_rows)
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn stepper_prefill_bank_report(&self) -> Option<crate::sched::job::PrefillBankReport> {
+        match &self.weights {
+            super::cpu_weights::Weights::Gguf(weights) => weights.prefill_bank_report(),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        match &self.weights {
+            super::cpu_weights::Weights::Gguf(weights) => weights.moe_heat_report(),
+            _ => None,
+        }
     }
 }
 
@@ -503,251 +695,5 @@ impl TextSettings {
         #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
         let _ = (&mut plan, capacity, grouped_verify_requested);
         Ok(plan)
-    }
-}
-
-struct TextExecutor {
-    prefix: PrefixStore<PrefixState, ()>,
-    forward: CpuForward,
-    eos: Vec<u32>,
-    prefill_rows: usize,
-    speculator: Option<Speculator<DsparkDrafter>>,
-    disk_tier: Option<crate::family::step::state_disk::StepDiskTier>,
-}
-
-impl TextExecutor {
-    fn finish_profile_step(&self, step: Step, tokens: usize) {
-        if let Some(profile) = &self.forward.phase_profile {
-            profile.finish(step, self.forward.position(), tokens);
-        }
-    }
-
-    fn report_profile(&mut self, completed: bool) {
-        if let Some(profile) = &mut self.forward.phase_profile
-            && let Some(receipt) = profile.take_receipt(completed)
-        {
-            eprintln!("Inkling GGUF phases {receipt}");
-        }
-    }
-
-    fn report_speculation(&mut self) {
-        if let Some(speculator) = &mut self.speculator
-            && speculator.stats.used()
-        {
-            eprintln!("inkling: {}", std::mem::take(&mut speculator.stats).line());
-        }
-    }
-}
-
-impl ExecutorOps for TextExecutor {
-    type Session = DecodeSession;
-
-    fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
-        check_prompt(prompt_tokens, self.forward.context)
-    }
-
-    fn history<'s>(&self, session: &'s Self::Session) -> &'s [u32] {
-        session.history()
-    }
-
-    fn reset(&mut self, session: &mut Self::Session) -> Result<(), EngError> {
-        self.report_profile(false);
-        session.reset(&mut self.forward)
-    }
-
-    fn prefill(&mut self, session: &mut Self::Session, tokens: &[u32]) -> Result<(), EngError> {
-        let step = self
-            .forward
-            .phase_profile
-            .as_ref()
-            .map(|profile| profile.begin_prefill(self.forward.position()));
-        let context = self.forward.context;
-        let result = session.prefill(&mut self.forward, tokens, context);
-        if let Some(step) = step {
-            self.finish_profile_step(step, 0);
-            if result.is_err() {
-                self.report_profile(false);
-            }
-        }
-        result
-    }
-
-    fn decode(
-        &mut self,
-        session: &mut Self::Session,
-        generation: &mut GenerationState,
-    ) -> Result<DecodeBatch, EngError> {
-        let limits = Limits {
-            eos: &self.eos,
-            sampler_vocab: self.forward.vocab_size() as usize,
-            context_limit: self.forward.context,
-        };
-        let step = self
-            .forward
-            .phase_profile
-            .as_ref()
-            .map(|profile| profile.begin_decode(self.forward.position()));
-        let batch = match &mut self.speculator {
-            Some(speculator) => speculator.decode(session, &mut self.forward, generation, &limits),
-            None => session.decode(&mut self.forward, generation, &limits),
-        };
-        if let Some(step) = step {
-            self.finish_profile_step(step, batch.as_ref().map_or(0, |batch| batch.tokens.len()));
-        }
-        if (self.speculator.is_some() || self.forward.phase_profile.is_some())
-            && (batch.as_ref().is_ok_and(|batch| batch.finish.is_some()) || batch.is_err())
-        {
-            self.report_speculation();
-            self.report_profile(batch.is_ok());
-        }
-        batch
-    }
-
-    fn boundary(&mut self, _session: &mut Self::Session) {
-        self.report_speculation();
-    }
-
-    fn prefill_piece(&self) -> Option<usize> {
-        Some(self.prefill_rows)
-    }
-
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    fn prefill_bank_report(&self) -> Option<crate::sched::job::PrefillBankReport> {
-        match &self.forward.weights {
-            super::cpu_weights::Weights::Gguf(weights) => weights.prefill_bank_report(),
-            _ => None,
-        }
-    }
-
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
-        match &self.forward.weights {
-            super::cpu_weights::Weights::Gguf(weights) => weights.moe_heat_report(),
-            _ => None,
-        }
-    }
-
-    fn after_emit(&mut self) -> Result<(), EngError> {
-        if let Some(disk_tier) = self.disk_tier.as_mut() {
-            disk_tier.pump_background(crate::family::kv_disk::PUMP_EMIT_BYTES);
-        }
-        Ok(())
-    }
-
-    fn background_pending(&self) -> bool {
-        self.disk_tier
-            .as_ref()
-            .is_some_and(crate::family::step::state_disk::StepDiskTier::pending)
-    }
-
-    fn background_step(&mut self) {
-        if let Some(disk_tier) = self.disk_tier.as_mut() {
-            disk_tier.pump_background(crate::family::kv_disk::PUMP_IDLE_BYTES);
-        }
-    }
-
-    fn background_drain(&mut self) {
-        if let Some(disk_tier) = self.disk_tier.as_mut() {
-            disk_tier.drain_pending();
-        }
-    }
-
-    fn prefix_limits(&self) -> StoreLimits {
-        self.prefix.limits()
-    }
-
-    fn save_prefix(
-        &mut self,
-        session: &Self::Session,
-        key: &[u32],
-        kind: SaveKind,
-    ) -> Result<bool, EngError> {
-        let saved = session.save_prefix(
-            &mut self.prefix,
-            key,
-            (),
-            self.forward.position(),
-            kind,
-            || self.forward.snapshot(),
-        )?;
-        if saved
-            && let Some(disk_tier) = self.disk_tier.as_mut()
-            && disk_tier.would_spill(key)
-            && let Some(state) = self.prefix.snapshot_for(key, &())
-        {
-            match self.forward.snapshot_spec().pack(state, true) {
-                Ok(snap) => {
-                    let _ = disk_tier.spill_snapshot(key, kind, snap);
-                }
-                Err(EngError::MemoryPlan(reason)) => {
-                    eprintln!("inkling2: kv disk spill skipped: {reason}");
-                }
-                Err(err) => {
-                    eprintln!("inkling2: kv disk spill pack failed: {err:?}");
-                }
-            }
-        }
-        Ok(saved)
-    }
-
-    fn restore_prefix(
-        &mut self,
-        session: &mut Self::Session,
-        prompt: &[u32],
-    ) -> Result<usize, EngError> {
-        let ram_best = self.prefix.longest_candidate_len(prompt, &()).unwrap_or(0);
-        if let Some(disk_tier) = self.disk_tier.as_mut()
-            && disk_tier.has_longer_candidate(prompt, ram_best)
-        {
-            // Free stale RAM entries before landing a large F32 snapshot from disk.
-            if ram_best == 0 {
-                while self.prefix.evict_lru_one(None) {}
-            }
-            if let Some((key_len, snap)) = disk_tier.promote_snapshot(prompt, ram_best) {
-                match self.forward.snapshot_spec().unpack(&snap) {
-                    Ok(state) => {
-                        drop(snap);
-                        self.forward.restore(&state);
-                        session.apply_restored_prefix(&prompt[..key_len]);
-                        return Ok(key_len);
-                    }
-                    Err(err) => {
-                        eprintln!("inkling2: kv disk restore unpack refused: {err:?}");
-                    }
-                }
-            }
-        }
-        let restored = session.restore_prefix(&mut self.prefix, prompt, (), |state| {
-            self.forward.restore(state);
-            Ok(())
-        })?;
-        if let Some(disk_tier) = self.disk_tier.as_mut() {
-            disk_tier.note_ram_restore(restored);
-        }
-        Ok(restored)
-    }
-
-    fn prefix_report(&self) -> Option<crate::sched::job::PrefixReport> {
-        let disk_tier = self.disk_tier.as_ref()?;
-        let tier = disk_tier.last_tier();
-        let hit = if tier.source == crate::sched::job::PrefixSource::Disk {
-            crate::sched::job::PrefixHit::Tip
-        } else {
-            match self.prefix.restored_kind() {
-                Some(SaveKind::Root) => crate::sched::job::PrefixHit::Root,
-                Some(SaveKind::Periodic) => crate::sched::job::PrefixHit::Periodic,
-                Some(SaveKind::Block) => crate::sched::job::PrefixHit::Block,
-                Some(SaveKind::Tip) => crate::sched::job::PrefixHit::Tip,
-                None => crate::sched::job::PrefixHit::Miss,
-            }
-        };
-        Some(crate::sched::job::PrefixReport {
-            entries: u32::try_from(self.prefix.entries_len() + self.prefix.roots_len())
-                .unwrap_or(u32::MAX),
-            bytes: self.prefix.snapshots().map(PrefixState::host_bytes).sum(),
-            hit,
-            tier,
-            ..crate::sched::job::PrefixReport::default()
-        })
     }
 }

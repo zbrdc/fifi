@@ -902,26 +902,6 @@ impl VisitState {
         self.position
     }
 
-    pub(super) fn host_bytes(&self) -> u64 {
-        let kv: usize = self
-            .keys
-            .iter()
-            .chain(&self.values)
-            .map(|r| r.len() * std::mem::size_of::<f32>())
-            .sum();
-        let conv: usize = [
-            &self.conv.k.0,
-            &self.conv.v.0,
-            &self.conv.attn.0,
-            &self.conv.mlp.0,
-        ]
-        .into_iter()
-        .flat_map(|rows| rows.iter())
-        .map(|r| r.len() * std::mem::size_of::<f32>())
-        .sum();
-        (kv + conv) as u64
-    }
-
     /// Appends this visit's four short causal convolution histories (`k`, `v`, `attn`, `mlp`) in
     /// newest-first lag order, zero-padded to `past` rows per plane.
     pub(super) fn append_convs_le(

@@ -657,6 +657,14 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
 
     fn boundary(&mut self, _st: &mut Self::Session) {}
 
+    fn prefill_piece(&self) -> Option<usize> {
+        self.step.stepper_prefill_piece()
+    }
+
+    fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
+        self.step.stepper_prefill_bank_report()
+    }
+
     fn background_pending(&self) -> bool {
         self.reuse
             .as_ref()
@@ -738,11 +746,15 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         Ok(saved)
     }
 
+    fn restore_prefix(&mut self, st: &mut Self::Session, prompt: &[u32]) -> Result<usize> {
+        self.restore_prefix_under(st, prompt, prompt.len())
+    }
+
     /// Puts back the longest kept state whose key the prompt begins with below `tip`, and
-    /// drops every longer one: the rest of the prompt is written over the rows those describe.
-    /// When a disk tier is attached and holds a strictly longer admissible checkpoint than RAM,
-    /// promotes it (full `StateSnapshot` when the stepper supports it, otherwise `Kept` with
-    /// checkpoint-aware evict-and-shorten) before restoring.
+    /// drops every longer one when KV rows share one device buffer: the rest of the prompt is
+    /// written over the rows those describe. When a disk tier is attached and holds a strictly
+    /// longer admissible checkpoint than RAM, promotes it (full `StateSnapshot` when the stepper
+    /// supports it, otherwise `Kept` with checkpoint-aware evict-and-shorten) before restoring.
     fn restore_prefix_under(
         &mut self,
         st: &mut Self::Session,
@@ -755,19 +767,59 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         reuse.on_lattice = true;
         let path = (self.step.kept_generation(), reuse.piece);
         reuse.store.retain_path(&path);
-        let below = &prompt[..tip.min(prompt.len())];
+        let below = if reuse.piece == 1 {
+            prompt
+        } else {
+            &prompt[..tip.min(prompt.len())]
+        };
         let ram_best = reuse.store.longest_candidate_len(below, &path).unwrap_or(0);
         if self.step.supports_full_snapshot()
             && let Some(disk_tier) = reuse.disk_tier.as_mut()
-            && let Some((key_len, snap)) = disk_tier.promote_snapshot(below, ram_best)
+            && let Some((key_len, snap)) =
+                disk_tier.promote_snapshot_aligned(below, ram_best, reuse.piece)
         {
             self.step.import_snapshot(&snap)?;
             st.apply_restored_prefix(&below[..key_len]);
-            reuse.store.drop_above(key_len);
+            let new_path = (self.step.kept_generation(), reuse.piece);
+            reuse.store.retain_path(&new_path);
+            if !self.step.keeps_full_state_in_ram() {
+                reuse.store.drop_above(key_len);
+            }
+            if let Some(&pending) = below[..key_len].last() {
+                let kept = if self.step.keeps_full_state_in_ram() {
+                    snap.into_single_kept()
+                } else {
+                    snap.recurrent_kept()
+                };
+                let incoming = kept.bytes();
+                let need = usize::try_from(incoming).unwrap_or(usize::MAX);
+                if incoming <= reuse.budget && (reuse.admit)(need).is_ok() {
+                    while reuse.store.snapshots().map(Kept::bytes).sum::<u64>() + incoming
+                        > reuse.budget
+                    {
+                        if !reuse.store.evict_lru_one(None) {
+                            break;
+                        }
+                    }
+                    if reuse.store.snapshots().map(Kept::bytes).sum::<u64>() + incoming
+                        <= reuse.budget
+                    {
+                        let _ = reuse.store.save_loaded(
+                            &below[..key_len],
+                            pending,
+                            new_path,
+                            SaveKind::Tip,
+                            kept,
+                        );
+                    }
+                }
+            }
             return Ok(key_len);
         }
         let mut promoted_from_disk = false;
-        if let Some(disk_tier) = reuse.disk_tier.as_mut() {
+        if !self.step.supports_full_snapshot()
+            && let Some(disk_tier) = reuse.disk_tier.as_mut()
+        {
             let admit = reuse.admit;
             promoted_from_disk = disk_tier.promote_prefix_budgeted(
                 &mut reuse.store,
@@ -783,7 +835,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         if !promoted_from_disk && let Some(disk_tier) = reuse.disk_tier.as_mut() {
             disk_tier.note_ram_restore(restored);
         }
-        if restored > 0 {
+        if restored > 0 && !self.step.keeps_full_state_in_ram() {
             reuse.store.drop_above(restored);
         }
         Ok(restored)
@@ -853,6 +905,7 @@ struct SpecReuse {
     limits: StoreLimits,
     store: PrefixStore<SpecKept, (u64, usize)>,
     on_lattice: bool,
+    disk_tier: Option<StepDiskTier>,
 }
 
 /// Runs one [`WindowModel`] through [`Speculator`], publishing the exact token stream a one-row
@@ -867,12 +920,9 @@ pub(crate) struct SpeculativeDecode<S, D> {
 }
 
 impl<S: WindowModel, D: Drafter> SpeculativeDecode<S, D> {
-    #[cfg_attr(
-        not(all(feature = "native-cuda", target_os = "linux")),
-        allow(
-            dead_code,
-            reason = "constructed by CUDA speculative serving and tests"
-        )
+    #[allow(
+        dead_code,
+        reason = "constructed by CPU and CUDA speculative serving and tests"
     )]
     pub(crate) fn new(
         model: S,
@@ -893,9 +943,9 @@ impl<S: WindowModel, D: Drafter> SpeculativeDecode<S, D> {
 
     /// Enables host prefix reuse (recurrent running state + trailing feature-tap window) on
     /// `piece`-aligned boundaries bounded by `budget`, `admit`, and `limits`.
-    #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        allow(dead_code, reason = "wired by CUDA speculative serving and tests")
+    #[allow(
+        dead_code,
+        reason = "wired by CPU and CUDA speculative serving and tests"
     )]
     pub(crate) fn with_reuse_limits(
         mut self,
@@ -912,7 +962,20 @@ impl<S: WindowModel, D: Drafter> SpeculativeDecode<S, D> {
                 limits,
                 store: PrefixStore::with_limits(limits),
                 on_lattice: true,
+                disk_tier: None,
             });
+        }
+        self
+    }
+
+    /// Attaches an opt-in persistent disk tier to a speculative executor whose prompt reuse is enabled.
+    #[allow(
+        dead_code,
+        reason = "wired by CPU and CUDA speculative serving and tests"
+    )]
+    pub(crate) fn with_disk_tier(mut self, tier: StepDiskTier) -> Self {
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.disk_tier = Some(tier);
         }
         self
     }
@@ -991,6 +1054,17 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         )
     }
 
+    fn after_emit(&mut self) -> Result<()> {
+        if let Some(disk_tier) = self
+            .reuse
+            .as_mut()
+            .and_then(|reuse| reuse.disk_tier.as_mut())
+        {
+            disk_tier.pump_background(PUMP_EMIT_BYTES);
+        }
+        Ok(())
+    }
+
     fn boundary(&mut self, _st: &mut Self::Session) {
         if self.speculator.stats.windows > 0 {
             let t = self.speculator.timing();
@@ -1001,6 +1075,41 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
                 t.mean_draft_ms(),
                 t.mean_verify_ms(),
             );
+        }
+    }
+
+    fn prefill_piece(&self) -> Option<usize> {
+        self.model.stepper_prefill_piece()
+    }
+
+    fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
+        self.model.stepper_prefill_bank_report()
+    }
+
+    fn background_pending(&self) -> bool {
+        self.reuse
+            .as_ref()
+            .and_then(|reuse| reuse.disk_tier.as_ref())
+            .is_some_and(StepDiskTier::pending)
+    }
+
+    fn background_step(&mut self) {
+        if let Some(disk_tier) = self
+            .reuse
+            .as_mut()
+            .and_then(|reuse| reuse.disk_tier.as_mut())
+        {
+            disk_tier.pump_background(PUMP_IDLE_BYTES);
+        }
+    }
+
+    fn background_drain(&mut self) {
+        if let Some(disk_tier) = self
+            .reuse
+            .as_mut()
+            .and_then(|reuse| reuse.disk_tier.as_mut())
+        {
+            disk_tier.drain_pending();
         }
     }
 
@@ -1030,7 +1139,7 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         let need = usize::try_from(incoming).unwrap_or(usize::MAX);
         let model = &mut self.model;
         let fed = model.fed();
-        st.save_prefix_budgeted(&mut reuse.store, key, path, fed, kind, budget, || {
+        let saved = st.save_prefix_budgeted(&mut reuse.store, key, path, fed, kind, budget, || {
             admit(need)?;
             let kept = model.keep()?;
             let taps = model.snapshot_taps();
@@ -1044,7 +1153,16 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
                 )));
             }
             Ok(SpecKept { kept, taps })
-        })
+        })?;
+        if saved
+            && let Some(disk_tier) = reuse.disk_tier.as_mut()
+            && disk_tier.would_spill(key)
+            && self.model.supports_full_snapshot()
+            && let Ok(Some(snap)) = self.model.export_snapshot()
+        {
+            let _ = disk_tier.spill_snapshot(key, kind, snap);
+        }
+        Ok(saved)
     }
 
     fn restore_prefix(&mut self, st: &mut Self::Session, prompt: &[u32]) -> Result<usize> {
@@ -1063,7 +1181,63 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         reuse.on_lattice = true;
         let path = (self.model.kept_generation(), reuse.piece);
         reuse.store.retain_path(&path);
-        let below = &prompt[..tip.min(prompt.len())];
+        let below = if reuse.piece == 1 {
+            prompt
+        } else {
+            &prompt[..tip.min(prompt.len())]
+        };
+        let ram_best = reuse.store.longest_candidate_len(below, &path).unwrap_or(0);
+        if self.model.supports_full_snapshot()
+            && let Some(disk_tier) = reuse.disk_tier.as_mut()
+            && let Some((key_len, snap)) =
+                disk_tier.promote_snapshot_aligned(below, ram_best, reuse.piece)
+        {
+            self.model.import_snapshot(&snap)?;
+            st.apply_restored_prefix(&below[..key_len]);
+            self.speculator.reset_acceptance();
+            let new_path = (self.model.kept_generation(), reuse.piece);
+            reuse.store.retain_path(&new_path);
+            if !self.model.keeps_full_state_in_ram() {
+                reuse.store.drop_above(key_len);
+            }
+            if let Some(&pending) = below[..key_len].last() {
+                let kept = if self.model.keeps_full_state_in_ram() {
+                    snap.into_single_kept()
+                } else {
+                    snap.recurrent_kept()
+                };
+                let taps = self.model.snapshot_taps();
+                let valid_taps = taps
+                    .as_ref()
+                    .is_none_or(|t| t.total_rows() == kept.rows);
+                if valid_taps {
+                    let entry = SpecKept { kept, taps };
+                    let incoming = entry.bytes();
+                    let need = usize::try_from(incoming).unwrap_or(usize::MAX);
+                    if incoming <= reuse.budget && (reuse.admit)(need).is_ok() {
+                        while reuse.store.snapshots().map(SpecKept::bytes).sum::<u64>() + incoming
+                            > reuse.budget
+                        {
+                            if !reuse.store.evict_lru_one(None) {
+                                break;
+                            }
+                        }
+                        if reuse.store.snapshots().map(SpecKept::bytes).sum::<u64>() + incoming
+                            <= reuse.budget
+                        {
+                            let _ = reuse.store.save_loaded(
+                                &below[..key_len],
+                                pending,
+                                new_path,
+                                SaveKind::Tip,
+                                entry,
+                            );
+                        }
+                    }
+                }
+            }
+            return Ok(key_len);
+        }
         let model = &mut self.model;
         let restored = st.restore_prefix(&mut reuse.store, below, path, |entry| {
             if let Some(ref taps) = entry.taps
@@ -1081,11 +1255,41 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
             }
             Ok(())
         })?;
+        if let Some(disk_tier) = reuse.disk_tier.as_mut() {
+            disk_tier.note_ram_restore(restored);
+        }
         if restored > 0 {
             self.speculator.reset_acceptance();
-            reuse.store.drop_above(restored);
+            if !self.model.keeps_full_state_in_ram() {
+                reuse.store.drop_above(restored);
+            }
         }
         Ok(restored)
+    }
+
+    fn prefix_report(&self) -> Option<PrefixReport> {
+        let reuse = self.reuse.as_ref()?;
+        let disk_tier = reuse.disk_tier.as_ref()?;
+        let tier = disk_tier.last_tier();
+        let hit = if tier.source == crate::sched::job::PrefixSource::Disk {
+            PrefixHit::Tip
+        } else {
+            match reuse.store.restored_kind() {
+                Some(SaveKind::Root) => PrefixHit::Root,
+                Some(SaveKind::Periodic) => PrefixHit::Periodic,
+                Some(SaveKind::Block) => PrefixHit::Block,
+                Some(SaveKind::Tip) => PrefixHit::Tip,
+                None => PrefixHit::Miss,
+            }
+        };
+        Some(PrefixReport {
+            entries: u32::try_from(reuse.store.entries_len() + reuse.store.roots_len())
+                .unwrap_or(u32::MAX),
+            bytes: reuse.store.snapshots().map(SpecKept::bytes).sum(),
+            hit,
+            tier,
+            ..PrefixReport::default()
+        })
     }
 
     fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
@@ -1095,16 +1299,21 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         let path = (self.model.kept_generation(), reuse.piece);
         reuse.store.catalog_for_path(&path, |_| None)
     }
+
+    fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
+        self.model.dormant_report()
+    }
+
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        self.model.moe_heat_report()
+    }
 }
 
 /// Dispatches between a default plain executor and an opt-in speculative executor without dynamic
 /// dispatch or touching the plain path's CUDA graph replay or prefix-reuse behavior.
-#[cfg_attr(
-    not(all(feature = "native-cuda", target_os = "linux")),
-    allow(
-        dead_code,
-        reason = "constructed by CUDA speculative serving and tests"
-    )
+#[allow(
+    dead_code,
+    reason = "constructed by CPU and CUDA serving and tests"
 )]
 pub(crate) enum EitherExecutor<A, B> {
     Plain(A),
@@ -1168,6 +1377,20 @@ where
         match self {
             Self::Plain(a) => a.boundary(st),
             Self::Spec(b) => b.boundary(st),
+        }
+    }
+
+    fn prefill_piece(&self) -> Option<usize> {
+        match self {
+            Self::Plain(a) => a.prefill_piece(),
+            Self::Spec(b) => b.prefill_piece(),
+        }
+    }
+
+    fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
+        match self {
+            Self::Plain(a) => a.prefill_bank_report(),
+            Self::Spec(b) => b.prefill_bank_report(),
         }
     }
 

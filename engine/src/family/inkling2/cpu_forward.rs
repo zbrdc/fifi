@@ -130,6 +130,7 @@ pub(crate) struct CpuForward {
     pub(super) weights: Weights,
     pub(super) context: usize,
     pub(super) phase_profile: Option<Box<PhaseProfile>>,
+    pub(super) serve: Option<ServeState>,
     visits: Vec<LayerVisit>,
     state: Vec<VisitState>,
     position: usize,
@@ -157,16 +158,10 @@ pub(super) struct PrefixState {
     features: Vec<Arc<[f32]>>,
 }
 
-impl PrefixState {
-    pub(super) fn host_bytes(&self) -> u64 {
-        let visits: u64 = self.visits.iter().map(VisitState::host_bytes).sum();
-        let features: u64 = self
-            .features
-            .iter()
-            .map(|row| (row.len() * std::mem::size_of::<f32>()) as u64)
-            .sum();
-        visits.saturating_add(features)
-    }
+pub(super) struct ServeState {
+    pub(super) snapshot_shape: crate::family::step::snapshot::SnapshotShape,
+    pub(super) prefill_rows: usize,
+    pub(super) generation: u64,
 }
 
 /// Geometry required to pack and unpack [`PrefixState`] into the shared versioned
@@ -257,8 +252,19 @@ impl InklingSnapshotSpec {
 
     /// Packs a materialized [`PrefixState`] into a canonical [`StateSnapshot`]. When
     /// `admit_host` is true, checks host memory room before allocating the staging buffer.
+    #[cfg(test)]
     pub(super) fn pack(
         &self,
+        state: &PrefixState,
+        admit_host: bool,
+    ) -> Result<crate::family::step::snapshot::StateSnapshot, EngError> {
+        let shape = self.shape()?;
+        self.pack_with_shape(&shape, state, admit_host)
+    }
+
+    pub(super) fn pack_with_shape(
+        &self,
+        shape: &crate::family::step::snapshot::SnapshotShape,
         state: &PrefixState,
         admit_host: bool,
     ) -> Result<crate::family::step::snapshot::StateSnapshot, EngError> {
@@ -282,7 +288,6 @@ impl InklingSnapshotSpec {
                 state.features.len()
             )));
         }
-        let shape = self.shape()?;
         let total = shape.bytes(state.position)?;
         if admit_host
             && let Some(room) = crate::family::mem::entry_room_bytes("inkling2")
@@ -337,7 +342,7 @@ impl InklingSnapshotSpec {
                 total
             )));
         }
-        StateSnapshot::from_parts(shape, state.position, buf)
+        StateSnapshot::from_parts(shape.clone(), state.position, buf)
     }
 
     /// Unpacks a verified [`StateSnapshot`] into a materialized host [`PrefixState`], failing
@@ -350,8 +355,15 @@ impl InklingSnapshotSpec {
         if snap.shape() != &expected_shape {
             return Err(bad("Inkling snapshot shape does not match active load"));
         }
-        let fed = snap.fed();
-        let data = snap.buffer();
+        self.unpack_bytes(&expected_shape, snap.fed(), snap.buffer())
+    }
+
+    pub(super) fn unpack_bytes(
+        &self,
+        expected_shape: &crate::family::step::snapshot::SnapshotShape,
+        fed: usize,
+        data: &[u8],
+    ) -> Result<PrefixState, EngError> {
         let expected_bytes = expected_shape.bytes(fed)?;
         if data.len() != expected_bytes {
             return Err(bad(format!(
@@ -531,6 +543,7 @@ impl CpuForward {
             weights,
             context,
             phase_profile: profile.then(Box::default),
+            serve: None,
             visits,
             state,
             position: 0,
@@ -717,7 +730,12 @@ impl CpuForward {
 
     pub(super) fn restore(&mut self, saved: &PrefixState) {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        self.invalidate_device_attention();
+        {
+            self.invalidate_device_attention();
+            if let Some(token) = self.resident_token.as_mut() {
+                token.clear_warm();
+            }
+        }
         // The saved host rows replace the sequence wholesale; device-only rows are dropped with
         // their cursors, so no visit stays resident.
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -735,6 +753,10 @@ impl CpuForward {
 
     pub(super) fn position(&self) -> usize {
         self.position
+    }
+
+    pub(super) fn is_failed(&self) -> bool {
+        self.failed
     }
 
     pub(super) fn snapshot_spec(&self) -> InklingSnapshotSpec {
@@ -828,6 +850,9 @@ impl CpuForward {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
             self.invalidate_device_attention();
+            if let Some(token) = self.resident_token.as_mut() {
+                token.clear_warm();
+            }
             self.release_prefill_pool_if_tight(true);
         }
         self.window = None;

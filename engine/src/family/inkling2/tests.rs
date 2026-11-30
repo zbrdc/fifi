@@ -119,3 +119,241 @@ fn text_backends_default_to_the_build_and_take_one_override() {
         assert!(TextBackend::select(false, true).is_err());
     }
 }
+
+#[test]
+fn dual_kv_budget_scales_cleanly_on_6gb_card_and_24gb_card() {
+    use crate::family::engine_announce::{DualKvShape, plan_dual_kv_context};
+
+    let spec = spec(&release_config()).unwrap();
+    let visits = spec.visits();
+    let g = visits
+        .iter()
+        .filter(|v| v.attention == Attention::Global)
+        .count() as u64;
+    let t = visits.len() as u64;
+    let shape_with_weights = |weight_bytes: u64| DualKvShape {
+        trained: spec.model_max_length,
+        default_ctx: super::DEFAULT_TEXT_CONTEXT,
+        global_visits: g,
+        local_visits: t - g,
+        total_visits: t,
+        kv_heads: spec.num_key_value_heads,
+        head_dim: spec.head_dim,
+        swa_kv_heads: spec.swa_num_key_value_heads,
+        swa_head_dim: spec.swa_head_dim,
+        window: u64::from(spec.sliding_window_size),
+        copies: 4, // 1 active + 1 root + 2 LRU entries
+        weight_bytes,
+    };
+
+    // 6 GiB laptop GPU + 14 GiB host RAM: streamed 7.5 GiB GGUF with ~3.5 GiB free host RAM after
+    // OS floor and mapped pages plans a bounded context (`~8K..16K`), while exhausted host RAM
+    // (`1.2 GiB` < 4-copy SWA reserve) clamps cleanly to the floor (`<= DEFAULT_TEXT_CONTEXT`).
+    let tight_6gb = plan_dual_kv_context(
+        super::FAMILY,
+        shape_with_weights(7_500 << 20),
+        Some(3_500 << 20),
+        Some(5_500 << 20),
+    );
+    assert!(
+        (2_048..=16_384).contains(&tight_6gb),
+        "expected bounded context on 6 GiB card / 14 GiB host, got {tight_6gb}"
+    );
+    let ram_floor_6gb = plan_dual_kv_context(
+        super::FAMILY,
+        shape_with_weights(17_000 << 20),
+        Some(1_200 << 20),
+        Some(5_500 << 20),
+    );
+    assert!(
+        ram_floor_6gb <= super::DEFAULT_TEXT_CONTEXT,
+        "tight host RAM on 6 GiB card must clamp to floor, got {ram_floor_6gb}"
+    );
+
+    // 24 GiB workstation GPU + 64 GiB host RAM with 7.5 GiB IQ1_M checkpoint admits >= 32K context.
+    let workstation_24gb = plan_dual_kv_context(
+        super::FAMILY,
+        shape_with_weights(7_500 << 20),
+        Some(48_000 << 20),
+        Some(23_500 << 20),
+    );
+    assert!(
+        workstation_24gb > tight_6gb && workstation_24gb >= 32_768,
+        "expected > {tight_6gb} and >= 32K context on 24 GiB card / 64 GiB host, got {workstation_24gb}"
+    );
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+mod cuda_restart_tests {
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    use crate::family::executor::GenerationState;
+    use crate::family::inkling2::{TextBackend, TextSettings, start_engine};
+    use crate::family::kv_disk::KvCacheSettings;
+    use crate::kernels::cuda::device_present;
+    use crate::sched::job::{Job, JobEvent, JobUsage, PrefixSource};
+    use crate::sched::worker::Engine;
+    use crate::tokenizer::{IncrementalDecoder, TokenizerBundle};
+
+    fn synthetic_ids(count: usize, seed: u64, vocab: usize) -> Vec<u32> {
+        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+        (0..count)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                128 + ((s >> 33) as usize % (vocab - 256)) as u32
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs INKLING_GGUF, INKLING_TOKENIZER_DIR, and a CUDA device; run with --ignored"]
+    fn inkling_cuda_nvme_restart_restores_exact_tokens_through_serial_decode() {
+        assert!(
+            device_present("inkling_cuda_nvme_restart_restores_exact_tokens_through_serial_decode"),
+            "needs a CUDA device"
+        );
+        let gguf = PathBuf::from(
+            std::env::var("INKLING_GGUF").expect("INKLING_GGUF names an Inkling 2 GGUF checkpoint"),
+        );
+        let tok_dir = PathBuf::from(
+            std::env::var("INKLING_TOKENIZER_DIR")
+                .expect("INKLING_TOKENIZER_DIR names the Inkling 2 tokenizer directory"),
+        );
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let kv_dir = cache_dir.path().join("kv");
+        let kv_settings = KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(kv_dir.clone()),
+            quota_bytes: Some(2 << 30),
+        };
+
+        let submit = |engine: &Engine,
+                      bundle: &TokenizerBundle,
+                      prompt: &[u32],
+                      boundary: Option<usize>|
+         -> (Vec<u32>, JobUsage, f64) {
+            let decoder = IncrementalDecoder::new(bundle.tokenizer());
+            let generation = GenerationState::new(decoder).with_max_tokens(10);
+            let (mut job, mut handle) = Job::new(prompt.to_vec(), generation).expect("job");
+            if let Some(mark) = boundary {
+                job = job.with_prefix_boundary(mark).expect("boundary");
+            }
+            let began = Instant::now();
+            engine.handle().try_submit(job).expect("submit");
+            let (mut tokens, mut usage, mut ttft) = (Vec::new(), None, None);
+            while let Some(event) = handle.events.blocking_recv() {
+                match event {
+                    JobEvent::Batch(batch) => {
+                        ttft.get_or_insert_with(|| began.elapsed().as_secs_f64());
+                        tokens.extend(batch.tokens);
+                    }
+                    JobEvent::Finished(done) => usage = Some(done),
+                    JobEvent::Error(err) => panic!("job error: {err:?}"),
+                    JobEvent::Overloaded { message, .. } => panic!("overloaded: {message}"),
+                    JobEvent::Started => {}
+                }
+            }
+            (tokens, usage.expect("finished"), ttft.expect("first token"))
+        };
+
+        let (engine0, bundle0, _) = start_engine(
+            TextBackend::Cuda,
+            &gguf,
+            &tok_dir,
+            TextSettings {
+                context: Some(2_048),
+                prefix_reuse: false,
+                kv_cache: None,
+            },
+            None,
+        )
+        .expect("start cold reference engine");
+        let vocab = bundle0.vocab_size() as usize;
+        let first = synthetic_ids(1_280, 7, vocab);
+        let tip = first.len() - 4;
+        let mut second = first[..tip].to_vec();
+        second.extend(synthetic_ids(96, 19, vocab));
+        let mut third = first[..tip].to_vec();
+        third.extend(synthetic_ids(80, 31, vocab));
+
+        let _ = submit(&engine0, &bundle0, &synthetic_ids(8, 99, vocab), None);
+        // Split cold reference prompts at `tip` so their grouped GEMM chunk boundaries match the
+        // `[0..tip]` + `[tip..]` chunking of the NVMe- and RAM-restored runs.
+        let (cold_second_tokens, cold_second_usage, cold_ttft) =
+            submit(&engine0, &bundle0, &second, Some(tip));
+        assert_eq!(cold_second_usage.reused_tokens, 0);
+        let (cold_third_tokens, cold_third_usage, _) =
+            submit(&engine0, &bundle0, &third, Some(tip));
+        assert_eq!(cold_third_usage.reused_tokens, 0);
+        drop(engine0.shutdown());
+
+        let (engine1, bundle1, _) = start_engine(
+            TextBackend::Cuda,
+            &gguf,
+            &tok_dir,
+            TextSettings {
+                context: Some(2_048),
+                prefix_reuse: true,
+                kv_cache: Some(kv_settings.clone()),
+            },
+            None,
+        )
+        .expect("start engine 1");
+        let (_, first_usage, _) = submit(&engine1, &bundle1, &first, Some(tip));
+        assert_eq!(first_usage.reused_tokens, 0);
+        drop(engine1.shutdown());
+
+        assert!(
+            kv_dir.join("objects").is_dir(),
+            "expected persisted step-state-v2 objects in {}",
+            kv_dir.display()
+        );
+
+        let (engine2, bundle2, _) = start_engine(
+            TextBackend::Cuda,
+            &gguf,
+            &tok_dir,
+            TextSettings {
+                context: Some(2_048),
+                prefix_reuse: true,
+                kv_cache: Some(kv_settings),
+            },
+            None,
+        )
+        .expect("start engine 2");
+        let (nvme_tokens, nvme_usage, nvme_ttft) =
+            submit(&engine2, &bundle2, &second, Some(tip));
+        assert_eq!(nvme_usage.reused_tokens, tip as u32);
+        let nvme_prefix = nvme_usage.prefix.expect("prefix report on NVMe restore");
+        assert_eq!(nvme_prefix.tier.source, PrefixSource::Disk);
+        assert!(nvme_prefix.tier.disk_bytes > 0);
+        assert_eq!(
+            nvme_tokens, cold_second_tokens,
+            "Inkling NVMe-restored decode tokens must match cold start bit-for-bit"
+        );
+
+        let (ram_tokens, ram_usage, ram_ttft) =
+            submit(&engine2, &bundle2, &third, Some(tip));
+        assert_eq!(ram_usage.reused_tokens, tip as u32);
+        let ram_prefix = ram_usage.prefix.expect("prefix report on warmed RAM");
+        assert_eq!(ram_prefix.tier.source, PrefixSource::Pinned);
+        assert_eq!(ram_prefix.tier.disk_bytes, 0);
+        assert_eq!(
+            ram_tokens, cold_third_tokens,
+            "Inkling warmed-RAM decode tokens must match cold start bit-for-bit"
+        );
+
+        eprintln!(
+            "inkling cuda nvme restart: reused={tip}/{} | cold_ttft={:.3}s nvme_ttft={:.3}s ({} B) ram_ttft={:.3}s",
+            second.len(),
+            cold_ttft,
+            nvme_ttft,
+            nvme_prefix.tier.disk_bytes,
+            ram_ttft,
+        );
+        drop(engine2.shutdown());
+    }
+}

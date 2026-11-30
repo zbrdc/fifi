@@ -486,6 +486,7 @@ impl SnapshotShape {
 /// position order starting at `first_stored_rows[visit]`), back to back in one buffer in the
 /// order [`SnapshotShape`] names. The buffer has a second owner while the disk tier's writer
 /// copies it out, so a spill reads it in place and a disk read becomes it whole.
+#[derive(Clone)]
 pub(crate) struct StateSnapshot {
     pub(crate) fed: usize,
     pub(crate) first_stored_rows: Vec<usize>,
@@ -594,6 +595,33 @@ impl StateSnapshot {
             rows: self.fed,
             parts,
         })
+    }
+
+    /// Extracts the `[ring, record]` running-state [`Kept`] prefix from this snapshot's buffer
+    /// (empty `parts` for pure-attention shapes), matching [`super::keep::keep`].
+    pub(crate) fn recurrent_kept(&self) -> Kept {
+        let mut parts = Vec::with_capacity(2);
+        let mut cursor = 0usize;
+        for bytes in [self.shape.ring, self.shape.record].into_iter().flatten() {
+            if bytes > 0 {
+                parts.push(self.data[cursor..cursor + bytes].to_vec());
+                cursor += bytes;
+            }
+        }
+        Kept {
+            rows: self.fed,
+            parts,
+        }
+    }
+
+    /// Converts this snapshot's full buffer into a single-part [`Kept`] without copying when
+    /// uniquely owned.
+    pub(crate) fn into_single_kept(self) -> Kept {
+        let data = Rc::try_unwrap(self.data).unwrap_or_else(|rc| (*rc).clone());
+        Kept {
+            rows: self.fed,
+            parts: vec![data],
+        }
     }
 
     /// Committed sequence positions stored in this snapshot.

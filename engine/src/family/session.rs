@@ -96,13 +96,19 @@ pub(crate) trait TokenStepper {
     fn kept_generation(&self) -> u64 {
         0
     }
+    /// Whether this stepper's RAM [`Kept`] entries carry complete self-contained sequence state
+    /// (including all attention KV rows), so restoring a shorter prefix never overwrites longer
+    /// snapshots stored in host RAM.
+    fn keeps_full_state_in_ram(&self) -> bool {
+        false
+    }
     /// Whether this stepper can export and import self-contained full [`StateSnapshot`]s
     /// (including all attention KV planes) that survive full process restarts.
     fn supports_full_snapshot(&self) -> bool {
         false
     }
     /// Exports a full self-contained [`StateSnapshot`] at `self.fed()` positions, when supported.
-    fn export_snapshot(&self) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
+    fn export_snapshot(&mut self) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
         Ok(None)
     }
     /// Restores a full self-contained [`StateSnapshot`] onto the device, advancing `self.fed()`.
@@ -113,6 +119,15 @@ pub(crate) trait TokenStepper {
         Err(EngError::BadRequest(
             "this stepper does not support full state snapshots".to_string(),
         ))
+    }
+    /// Preferred prompt chunk width when driven by [`crate::family::executor::SerialDecode`] or
+    /// [`crate::family::executor::SpeculativeDecode`].
+    fn stepper_prefill_piece(&self) -> Option<usize> {
+        None
+    }
+    /// Optional prefill expert-bank counter snapshot when driven by a shared executor.
+    fn stepper_prefill_bank_report(&self) -> Option<crate::sched::job::PrefillBankReport> {
+        None
     }
     /// Portable dormant KV recall telemetry snapshot when armed on this stepper (`None` when off).
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {

@@ -2146,3 +2146,155 @@ fn raon1_nvme_cross_restart_corrupt_fallback_and_ttft_qual() {
         eprintln!("wrote raon1 persistence report to {out_path}");
     }
 }
+
+/// Full served NVMe prefix persistence and cold-restart parity through `start_raon1_engine` +
+/// `StepDiskTier` (`step-state-v2`): Engine 1 spills a 2,048-token MLA + RDA state snapshot to
+/// disk and shuts down; Engine 2 starts cold on the same directory, promotes the snapshot from
+/// NVMe (`PrefixSource::Disk`) with bit-exact greedy decode parity against a cold run, and warms
+/// host RAM so a subsequent turn restores directly from memory (`PrefixSource::Pinned`).
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn a_restart_restores_raon_from_nvme_with_exact_bits_and_replays_decode() {
+    use std::time::Instant;
+
+    use super::serve::start_raon1_engine;
+    use crate::family::executor::GenerationState;
+    use crate::family::kv_disk::KvCacheSettings;
+    use crate::sched::job::{Job, JobEvent, JobUsage, PrefixSource};
+    use crate::sched::worker::Engine;
+    use crate::tokenizer::IncrementalDecoder;
+    use crate::tokenizer::gguf::bundle_from_lone_gguf;
+
+    const TAIL: usize = 4;
+    const DECODED: u32 = 12;
+
+    let path = model_path();
+    require_device("a_restart_restores_raon_from_nvme_with_exact_bits_and_replays_decode");
+    let cache_dir = tempfile::tempdir().expect("tempdir");
+    let kv_dir = cache_dir.path().join("kv");
+    let kv_settings = KvCacheSettings {
+        enabled: Some(true),
+        dir: Some(kv_dir.clone()),
+        quota_bytes: Some(2 << 30),
+    };
+    let bundle = bundle_from_lone_gguf(&path).expect("bundle");
+    let vocab = bundle.vocab_size() as usize;
+
+    let first = reuse_ids(2_600, 11, vocab);
+    let mut second = first[..2_300].to_vec();
+    second.extend(reuse_ids(300, 22, vocab));
+    let mut third = first[..2_048].to_vec();
+    third.extend(reuse_ids(320, 33, vocab));
+
+    let submit =
+        |engine: &Engine, prompt: &[u32], boundary: Option<usize>| -> (Vec<u32>, JobUsage, f64) {
+            let decoder = IncrementalDecoder::new(bundle.tokenizer());
+            let generation = GenerationState::new(decoder).with_max_tokens(DECODED);
+            let (mut job, mut handle) = Job::new(prompt.to_vec(), generation).expect("job");
+            if let Some(mark) = boundary {
+                job = job.with_prefix_boundary(mark).expect("boundary");
+            }
+            let began = Instant::now();
+            engine.handle().try_submit(job).expect("submit");
+            let (mut tokens, mut usage, mut ttft) = (Vec::new(), None, None);
+            while let Some(event) = handle.events.blocking_recv() {
+                match event {
+                    JobEvent::Batch(batch) => {
+                        ttft.get_or_insert_with(|| began.elapsed().as_secs_f64());
+                        tokens.extend(batch.tokens);
+                    }
+                    JobEvent::Finished(done) => usage = Some(done),
+                    JobEvent::Error(err) => panic!("job error: {err:?}"),
+                    JobEvent::Overloaded { message, .. } => panic!("overloaded: {message}"),
+                    JobEvent::Started => {}
+                }
+            }
+            (tokens, usage.expect("finished"), ttft.expect("first token"))
+        };
+
+    // Cold reference engine (`prefix_reuse = false`): run `second` and `third` with the same
+    // boundary marks used on `started2` so every prefill chunk matches the restored runs.
+    let started0 = start_raon1_engine(
+        &path,
+        Some(4_096),
+        bundle_from_lone_gguf(&path).expect("bundle 0"),
+        None,
+        false,
+        None,
+    )
+    .expect("start cold reference engine");
+    let _ = submit(&started0.engine, &reuse_ids(8, 99, vocab), None);
+    let (cold_second_tokens, cold_second_usage, cold_ttft) =
+        submit(&started0.engine, &second, Some(second.len() - TAIL));
+    assert_eq!(cold_second_usage.reused_tokens, 0);
+    assert_eq!(cold_second_tokens.len(), DECODED as usize);
+
+    let (cold_third_tokens, cold_third_usage, _) =
+        submit(&started0.engine, &third, Some(third.len() - TAIL));
+    assert_eq!(cold_third_usage.reused_tokens, 0);
+    drop(started0.engine.shutdown());
+
+    // Engine 1: run marked `first` to persist the 2,048-token Block checkpoint to NVMe on
+    // graceful shutdown.
+    let started1 = start_raon1_engine(
+        &path,
+        Some(4_096),
+        bundle_from_lone_gguf(&path).expect("bundle 1"),
+        Some(kv_settings.clone()),
+        true,
+        None,
+    )
+    .expect("start engine 1");
+    let (_, first_usage, _) = submit(&started1.engine, &first, Some(first.len() - TAIL));
+    assert_eq!(first_usage.reused_tokens, 0);
+    drop(started1.engine.shutdown());
+
+    assert!(
+        kv_dir.join("objects").is_dir(),
+        "expected persisted step-state-v2 objects in {}",
+        kv_dir.display()
+    );
+
+    // Engine 2: fresh cold start with empty RAM PrefixStore; Turn 1 restores 2,048 tokens from
+    // NVMe (`PrefixSource::Disk`), and Turn 2 hits warmed RAM (`PrefixSource::Pinned`).
+    let started2 = start_raon1_engine(
+        &path,
+        Some(4_096),
+        bundle_from_lone_gguf(&path).expect("bundle 2"),
+        Some(kv_settings),
+        true,
+        None,
+    )
+    .expect("start engine 2");
+    let (nvme_tokens, nvme_usage, nvme_ttft) =
+        submit(&started2.engine, &second, Some(second.len() - TAIL));
+    assert_eq!(nvme_usage.reused_tokens, 2_048, "NVMe restore reused count");
+    let nvme_prefix = nvme_usage.prefix.expect("prefix report on disk tier");
+    assert_eq!(nvme_prefix.tier.source, PrefixSource::Disk);
+    assert!(nvme_prefix.tier.disk_bytes > 0);
+    assert_eq!(
+        nvme_tokens, cold_second_tokens,
+        "NVMe-restored decode tokens must match cold start bit-for-bit"
+    );
+
+    let (ram_tokens, ram_usage, ram_ttft) =
+        submit(&started2.engine, &third, Some(third.len() - TAIL));
+    assert_eq!(ram_usage.reused_tokens, 2_048, "RAM warmup reused count");
+    let ram_prefix = ram_usage.prefix.expect("prefix report on warmed RAM");
+    assert_eq!(ram_prefix.tier.source, PrefixSource::Pinned);
+    assert_eq!(ram_prefix.tier.disk_bytes, 0);
+    assert_eq!(
+        ram_tokens, cold_third_tokens,
+        "warmed-RAM decode tokens must match cold start bit-for-bit"
+    );
+
+    eprintln!(
+        "raon nvme restart: reused=2048/{} | cold_ttft={:.3}s nvme_ttft={:.3}s ({} B) ram_ttft={:.3}s",
+        second.len(),
+        cold_ttft,
+        nvme_ttft,
+        nvme_prefix.tier.disk_bytes,
+        ram_ttft,
+    );
+    drop(started2.engine.shutdown());
+}

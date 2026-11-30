@@ -826,6 +826,10 @@ impl TokenWorkspace {
         self.warm.fill(false);
         Ok(())
     }
+
+    pub(in crate::family::inkling2::cpu_forward) fn clear_warm(&mut self) {
+        self.warm.fill(false);
+    }
 }
 
 #[cfg(test)]

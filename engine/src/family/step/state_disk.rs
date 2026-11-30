@@ -414,35 +414,73 @@ impl StepDiskTier {
 
     /// Promotes the longest verified full [`StateSnapshot`] from disk strictly longer than
     /// `ram_best_len` using [`HostStoreDisk::promote`] and [`StateFamily`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn promote_snapshot(
         &mut self,
         below: &[u32],
         ram_best_len: usize,
     ) -> Option<(usize, StateSnapshot)> {
+        self.promote_snapshot_aligned(below, ram_best_len, 1)
+    }
+
+    /// Promotes the longest `piece`-aligned verified full [`StateSnapshot`] from disk strictly
+    /// longer than `ram_best_len`, skipping off-lattice entries and shortening cleanly when tight
+    /// host RAM admission or corrupt manifests reject a longer candidate.
+    pub(crate) fn promote_snapshot_aligned(
+        &mut self,
+        below: &[u32],
+        ram_best_len: usize,
+        piece: usize,
+    ) -> Option<(usize, StateSnapshot)> {
         self.last_tier = PrefixTier::default();
-        let candidate = self.disk.tier.cache.lookup(below)?;
-        if candidate.key_len <= ram_best_len {
+        let candidates = self.disk.tier.cache.lookup_all(below);
+        if candidates.is_empty() {
             return None;
         }
-        let missed_before = self.disk.tier.counters.missed;
-        let mut temp: PrefixStore<StateSnapshot, ()> = PrefixStore::with_limits(StoreLimits {
-            roots: 0,
-            entries: 1,
-        });
-        let shape = self.shape.clone();
-        let mut family =
-            StateFamily::<()>::new(&shape, self.longest).with_available(self.available);
-        self.disk.promote(&mut family, &mut temp, &(), below);
-        let corrupt_delta = self.disk.tier.counters.missed.saturating_sub(missed_before);
-        let hit = self.disk.tier.hit;
-        self.last_tier = restore_tier(Some(&mut self.disk), hit.map_or(0, |h| h.key_len), None);
-        let hit = hit?;
-        let snap = temp.take_snapshot(&below[..hit.key_len], &())?;
-        self.stats.promotions += 1;
-        if corrupt_delta > 0 {
-            self.stats.corrupt_rejects += corrupt_delta;
+        let mut skipped_longer = false;
+        for candidate in candidates {
+            if candidate.key_len <= ram_best_len || candidate.key_len < 2 {
+                break;
+            }
+            if piece > 1 && !candidate.key_len.is_multiple_of(piece) {
+                skipped_longer = true;
+                continue;
+            }
+            let positions = candidate.key_len - 1;
+            if positions > self.longest {
+                skipped_longer = true;
+                continue;
+            }
+            let missed_before = self.disk.tier.counters.missed;
+            let mut temp: PrefixStore<StateSnapshot, ()> = PrefixStore::with_limits(StoreLimits {
+                roots: 0,
+                entries: 1,
+            });
+            let shape = self.shape.clone();
+            let mut family =
+                StateFamily::<()>::new(&shape, self.longest).with_available(self.available);
+            self.disk.tier.hit = None;
+            self.disk
+                .promote(&mut family, &mut temp, &(), &below[..candidate.key_len + 1]);
+            let corrupt_delta = self.disk.tier.counters.missed.saturating_sub(missed_before);
+            if corrupt_delta > 0 {
+                self.stats.corrupt_rejects += corrupt_delta;
+            }
+            if let Some(hit) = self.disk.tier.hit
+                && hit.key_len == candidate.key_len
+                && let Some(snap) = temp.take_snapshot(&below[..hit.key_len], &())
+            {
+                self.last_tier = restore_tier(Some(&mut self.disk), hit.key_len, None);
+                self.stats.promotions += 1;
+                if skipped_longer {
+                    self.stats.shortened_promotions += 1;
+                }
+                return Some((hit.key_len, snap));
+            }
+            skipped_longer = true;
         }
-        Some((hit.key_len, snap))
+        self.last_tier = restore_tier(Some(&mut self.disk), 0, None);
+        None
     }
 
     /// Promotes the longest admissible [`Kept`] checkpoint from disk strictly longer than what
@@ -588,7 +626,9 @@ impl StepDiskTier {
 
     /// Drains pending background writes on graceful shutdown and reports explicit durability.
     pub(crate) fn drain_pending(&mut self) -> DrainOutcome {
-        self.drain_pending_with_bound(&drain_bound)
+        self.drain_pending_with_bound(&|bytes, rate| {
+            drain_bound(bytes, rate).max(std::time::Duration::from_secs(60))
+        })
     }
 
     pub(crate) fn drain_pending_with_bound(
@@ -665,15 +705,6 @@ impl StepDiskTier {
     /// Most recent restore tier attribution (RAM vs disk hit, latency, miss/fail counts).
     pub(crate) fn last_tier(&self) -> PrefixTier {
         self.last_tier
-    }
-
-    /// Whether the disk index holds any candidate strictly longer than `ram_best_len` for `below`.
-    pub(crate) fn has_longer_candidate(&self, below: &[u32], ram_best_len: usize) -> bool {
-        self.disk
-            .tier
-            .cache
-            .lookup(below)
-            .is_some_and(|candidate| candidate.key_len > ram_best_len)
     }
 
     /// Updates [`Self::last_tier`] after a RAM restore when disk was not used.
@@ -778,6 +809,25 @@ pub(crate) fn open_serial_gguf_disk_tier(
         numeric_path,
         true,
     )
+}
+
+/// Portable host-memory admission check for one snapshot entry (`need` bytes) against the shared
+/// host store floor and cgroup headroom.
+pub(crate) fn admit_host_entry_for(
+    what: &'static str,
+    family_label: &'static str,
+    need: usize,
+) -> Result<(), EngError> {
+    let Some(room) = crate::family::mem::entry_room_bytes(family_label) else {
+        return Ok(());
+    };
+    if u64::try_from(need).unwrap_or(u64::MAX) <= room {
+        Ok(())
+    } else {
+        Err(EngError::MemoryPlan(format!(
+            "{family_label}: {what} needs {need} B, host room is {room} B"
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -1661,5 +1711,43 @@ mod tests {
             assert_eq!(restored_snap.fed(), fed);
             assert_eq!(restored_snap.buffer(), expected_bytes.as_slice());
         }
+    }
+
+    #[test]
+    fn promote_snapshot_filters_off_lattice_candidates_and_shortens_to_chunk_multiple() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shape = shape(false);
+        let plan = CheckpointPlan::new(1024, 2, true, None, 1).expect("plan");
+        let disk = open(dir.path(), &shape, NUMERIC).expect("open");
+        let mut tier = StepDiskTier::with_shape(disk, shape.clone(), 16_384, plan, Vec::new());
+
+        let prompt = key(3_400, 41);
+        let snap_2048 = snapshot(&shape, 2_047, 7);
+        let snap_2560 = snapshot(&shape, 2_559, 19);
+        assert!(tier.spill_snapshot(&prompt[..2_048], SaveKind::Block, snap_2048.clone()));
+        assert!(tier.spill_snapshot(&prompt[..2_560], SaveKind::Tip, snap_2560.clone()));
+        let outcome = tier.drain_pending_with_bound(&PATIENT);
+        assert!(outcome.persisted && !outcome.failed_or_timed_out);
+        drop(tier);
+
+        let disk2 = open(dir.path(), &shape, NUMERIC).expect("reopen");
+        let mut tier2 = StepDiskTier::with_shape(disk2, shape.clone(), 16_384, plan, Vec::new());
+        let (key_len, restored) = tier2
+            .promote_snapshot_aligned(&prompt[..3_000], 0, 1024)
+            .expect("aligned checkpoint promoted");
+        assert_eq!(key_len, 2_048);
+        assert_eq!(restored.buffer(), snap_2048.buffer());
+        assert_eq!(tier2.disk_stats().promotions, 1);
+        assert_eq!(tier2.disk_stats().shortened_promotions, 1);
+        assert_eq!(
+            tier2.last_tier().source,
+            crate::sched::job::PrefixSource::Disk
+        );
+
+        let (exact_len, exact_snap) = tier2
+            .promote_snapshot_aligned(&prompt[..3_000], 0, 1)
+            .expect("exact tip promoted under piece=1");
+        assert_eq!(exact_len, 2_560);
+        assert_eq!(exact_snap.buffer(), snap_2560.buffer());
     }
 }

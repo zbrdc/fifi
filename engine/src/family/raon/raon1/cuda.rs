@@ -1258,4 +1258,36 @@ mod tests {
         assert!(parse_max_context("524544").is_err());
         assert!(parse_max_context("abc").is_err());
     }
+
+    #[test]
+    fn context_budget_refuses_6gb_card_cleanly_and_admits_24gb_card() {
+        use crate::family::engine_announce::{ContextBudget, plan_context};
+
+        // Q4_K_M weights (~19 GiB) + MLA factors + chunk scratch + carried state + headroom.
+        let fixed_q4_km = (20_300u64) << 20;
+        let budget = |free: u64, requested: Option<usize>| ContextBudget {
+            free,
+            fixed: fixed_q4_km,
+            per_position: KV_BYTES_PER_POSITION,
+            trained: MAX_CONTEXT,
+            requested,
+            floor: MIN_CONTEXT,
+            align: 256,
+        };
+
+        // A 6 GiB laptop card cannot hold the 20 GiB resident Q4_K_M footprint and must refuse
+        // with a clean MemoryPlan error before any device allocation.
+        let err = plan_context("raon1", budget(6 << 30, None)).unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // A 24 GiB workstation card (~23.6 GiB free) admits the full 262,144-token trained context
+        // (7 * 576 * 2 = 8,064 B/pos -> ~2.02 GiB MLA cache).
+        let full = plan_context("raon1", budget(24_200 << 20, None)).unwrap();
+        assert_eq!(full, MAX_CONTEXT);
+
+        // Tight free VRAM above fixed + MIN_CONTEXT scales down to a 256-aligned ceiling.
+        let tight_free = fixed_q4_km + (6_000 * KV_BYTES_PER_POSITION);
+        let scaled = plan_context("raon1", budget(tight_free, None)).unwrap();
+        assert_eq!(scaled, 5_888);
+    }
 }
