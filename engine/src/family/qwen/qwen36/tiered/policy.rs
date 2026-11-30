@@ -22,33 +22,12 @@ impl StaticProfile {
     /// never waits on a fill. Ties go to the lowest expert id, so equal counts
     /// always build the same profile.
     pub fn from_counts(cfg: &TieredConfig, counts: &[Vec<u64>]) -> Result<Self, String> {
-        if counts.len() != cfg.layers {
-            return Err(format!(
-                "static profile: {} rows for {} layers",
-                counts.len(),
-                cfg.layers
-            ));
-        }
-        if cfg.experts > u16::MAX as usize + 1 {
-            return Err(format!(
-                "static profile: {} experts do not fit u16 ids",
-                cfg.experts
-            ));
-        }
-        let mut held = Vec::with_capacity(cfg.layers);
-        for (layer, row) in counts.iter().enumerate() {
-            if row.len() != cfg.experts {
-                return Err(format!(
-                    "static profile: layer {layer} has {} counts",
-                    row.len()
-                ));
-            }
-            let mut ids: Vec<u16> = (0..cfg.experts as u16).collect();
-            ids.sort_by(|&a, &b| row[b as usize].cmp(&row[a as usize]).then(a.cmp(&b)));
-            ids.truncate(cfg.bank_slots_per_layer);
-            ids.sort_unstable();
-            held.push(ids);
-        }
+        let held = crate::family::expert_bank::rank_hot_experts(
+            cfg.layers,
+            cfg.experts,
+            cfg.bank_slots_per_layer,
+            counts,
+        )?;
         Ok(Self { held })
     }
 

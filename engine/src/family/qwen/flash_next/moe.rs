@@ -394,7 +394,7 @@ mod tests {
     }
 }
 
-pub(in crate::family::qwen::flash_next) mod context_budget;
+pub(in crate::family::qwen::flash_next) use crate::family::mem::moe_context as context_budget;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod cuda_tests;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
@@ -416,6 +416,6 @@ mod residency_bench;
 pub(in crate::family::qwen::flash_next) mod slot_bank;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod tier_cuda_tests;
-pub(in crate::family::qwen::flash_next) mod tier_plan;
+pub(in crate::family::qwen::flash_next) use crate::family::mem::moe_context as tier_plan;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod trunk_cuda_tests;

@@ -1,0 +1,1103 @@
+//! Unified host-pinning, VRAM tier-splitting, context-budget, and load-plan arithmetic for
+//! hybrid/routed-expert models.
+//!
+//! Combines four pure host-arithmetic planners into one shared home:
+//! - [`HostTerms`], [`HostFrame`], and [`HostPinPlan`]: host RAM admission for pinned expert
+//!   stores, stream-bank scratch, and auxiliary table staging over [`HostMemory`].
+//! - [`TierShape`], [`TierInputs`], [`TierPlan`], [`SlotTable`], [`HotSet`], and [`RouteCounts`]:
+//!   per-layer VRAM/host/disk routed-expert slot planning and popularity-profile classification.
+//! - [`KvFormat`], [`KvGeometry`], [`ContextPlan`], and [`ContextBudget`]: context-dependent K/V +
+//!   optional pooled-indexer sizing and longest-fitting context bisection.
+//! - [`StreamedMoeLoadPlan`] and [`LoadPlan`]: pack/checkpoint load planner and [`PlanRows`]
+//!   decision renderer.
+
+use std::fmt;
+
+use crate::{
+    EngError,
+    expert_tier::{ExpertId, Placement, Residency},
+    family::{
+        admission_sketch::{
+            ADMISSION_UNCERTAINTY_BAND_BYTES, CONTEXT_SEARCH_STEP, FIXED_ADMISSION_MARGIN_BYTES,
+            PREFILL_PART_CHARGE_BYTES, PREFILL_SPARE_MIN_BYTES,
+        },
+        device_budget::KvPlan,
+        expert_bank::{
+            BankGeometry, HostMode,
+            bank_tier::{TierBudget, TierChoice, choose_tier},
+            plan_error, rank_hot_experts,
+        },
+        expert_placement::{ExpertPlacement, ExpertPlacementMode},
+        plan_decision::{PlanDecision, PlanFixity},
+        plan_rows::PlanRows,
+        tier_budget::{BudgetError, ExpertSize, VramBudget, VramPlan, plan_vram},
+        tiered_classify::{Classified, LengthMismatch, classify_reference},
+    },
+};
+
+pub(crate) use crate::family::mem::HostMemory;
+
+const GIB: u64 = 1 << 30;
+const MIB: u64 = 1 << 20;
+const GIB_F64: f64 = (1u64 << 30) as f64;
+
+/// Default host probe labels used by streamed expert-bank starts.
+pub(crate) const HOST_LABELS: (&str, &str) = ("Flash-Next expert bank", "Flash-Next");
+
+/// Host side of one plan: machine memory snapshot and process terms outside the pinned store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostFrame {
+    pub(crate) memory: HostMemory,
+    pub(crate) terms: HostTerms,
+}
+
+impl HostFrame {
+    pub(crate) fn new(memory: HostMemory, terms: HostTerms) -> Self {
+        Self { memory, terms }
+    }
+
+    pub(crate) fn with_default_terms(memory: HostMemory) -> Self {
+        Self::new(memory, HostTerms::DEFAULT)
+    }
+}
+
+/// Host memory terms besides the pinned expert store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostTerms {
+    pub(crate) engine_heap: u64,
+    pub(crate) margin: u64,
+    pub(crate) ngram_cache_min: u64,
+    pub(crate) ngram_staging_rows: u64,
+    pub(crate) stream_slot_metadata: u64,
+}
+
+/// Host bytes per n-gram row in flight: 160 decoded F32 values plus row id and sort key (656 B).
+pub(crate) const NGRAM_STAGING_BYTES_PER_ROW: u64 = 160 * 4 + 8 + 8;
+
+impl HostTerms {
+    pub(crate) const DEFAULT: Self = Self {
+        engine_heap: 3 * GIB,
+        margin: crate::family::mem::HOST_MARGIN_BYTES,
+        ngram_cache_min: 0,
+        ngram_staging_rows: 2 * 65_536,
+        stream_slot_metadata: MIB,
+    };
+
+    pub(crate) fn ngram_staging_bytes(&self) -> Option<u64> {
+        self.ngram_staging_rows
+            .checked_mul(NGRAM_STAGING_BYTES_PER_ROW)
+    }
+}
+
+/// Settled host allocation plan for an expert bank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostPinPlan {
+    pub(crate) mode: HostMode,
+    pub(crate) places_per_layer: usize,
+    pub(crate) store_bytes: u64,
+    pub(crate) scratch_bytes: u64,
+    pub(crate) ngram_staging_bytes: u64,
+    pub(crate) os_floor: u64,
+    pub(crate) process_bytes: u64,
+    pub(crate) page_cache_left: u64,
+}
+
+impl HostPinPlan {
+    pub(crate) fn expert_placement(
+        &self,
+        geometry: &BankGeometry,
+        tier: TierChoice,
+        disk_source_bytes: Option<u64>,
+    ) -> ExpertPlacement {
+        let mode = if geometry.slots == geometry.experts {
+            ExpertPlacementMode::Resident
+        } else if tier == TierChoice::Disk {
+            ExpertPlacementMode::DiskStreamed
+        } else {
+            ExpertPlacementMode::HostStreamed
+        };
+        ExpertPlacement {
+            mode,
+            vram_bytes: (geometry.layers as u64)
+                .checked_mul(geometry.slots as u64)
+                .and_then(|slots| slots.checked_mul(geometry.record_bytes as u64)),
+            ram_bytes: Some(self.store_bytes),
+            disk_bytes: if mode == ExpertPlacementMode::DiskStreamed {
+                disk_source_bytes
+            } else {
+                None
+            },
+            slots_per_layer: Some(geometry.slots),
+        }
+    }
+
+    pub(crate) fn new(
+        geometry: &BankGeometry,
+        mode: HostMode,
+        memory: &HostMemory,
+        terms: &HostTerms,
+    ) -> Result<Self, EngError> {
+        let overflow = || plan_error("the host byte counts overflow".into());
+        let places_per_layer = mode.places_per_layer(geometry);
+        let store_bytes = (geometry.layers as u64)
+            .checked_mul(places_per_layer as u64)
+            .and_then(|places| places.checked_mul(geometry.record_bytes as u64))
+            .ok_or_else(overflow)?;
+        let scratch_bytes = 2 * (geometry.record_bytes as u64 + terms.stream_slot_metadata);
+        let os_floor = memory.os_floor();
+        let ngram_staging_bytes = terms.ngram_staging_bytes().ok_or_else(overflow)?;
+        let process_bytes = store_bytes
+            .checked_add(scratch_bytes)
+            .and_then(|sum| sum.checked_add(ngram_staging_bytes))
+            .and_then(|sum| sum.checked_add(terms.engine_heap))
+            .and_then(|sum| sum.checked_add(terms.margin))
+            .ok_or_else(overflow)?;
+        let needed_now = process_bytes.checked_add(os_floor).ok_or_else(overflow)?;
+        if needed_now > memory.available {
+            return Err(plan_error(format!(
+                "{store_bytes} pinned store bytes, {scratch_bytes} stream scratch, \
+                 {ngram_staging_bytes} n-gram staging, {} heap and {} margin plus the {os_floor} \
+                 byte OS floor need {needed_now} bytes, {} are available",
+                terms.engine_heap, terms.margin, memory.available
+            )));
+        }
+        let page_cache_left = memory.available - needed_now;
+        if page_cache_left < terms.ngram_cache_min {
+            return Err(plan_error(format!(
+                "{page_cache_left} bytes of page cache are left of {} available; the n-gram \
+                 page-cache floor is {}",
+                memory.available, terms.ngram_cache_min
+            )));
+        }
+        Ok(Self {
+            mode,
+            places_per_layer,
+            store_bytes,
+            scratch_bytes,
+            ngram_staging_bytes,
+            os_floor,
+            process_bytes,
+            page_cache_left,
+        })
+    }
+
+    pub(crate) fn new_disk(
+        geometry: &BankGeometry,
+        memory: &HostMemory,
+        terms: &HostTerms,
+        ring_bytes: u64,
+    ) -> Result<Self, EngError> {
+        let overflow = || plan_error("the host byte counts overflow".into());
+        let scratch_bytes = 2 * (geometry.record_bytes as u64 + terms.stream_slot_metadata);
+        let os_floor = memory.os_floor();
+        let ngram_staging_bytes = terms.ngram_staging_bytes().ok_or_else(overflow)?;
+        let process_bytes = ring_bytes
+            .checked_add(scratch_bytes)
+            .and_then(|sum| sum.checked_add(ngram_staging_bytes))
+            .and_then(|sum| sum.checked_add(terms.engine_heap))
+            .and_then(|sum| sum.checked_add(terms.margin))
+            .ok_or_else(overflow)?;
+        let needed_now = process_bytes.checked_add(os_floor).ok_or_else(overflow)?;
+        if needed_now > memory.available {
+            return Err(plan_error(format!(
+                "{ring_bytes} staging-ring bytes, {scratch_bytes} stream scratch, \
+                 {ngram_staging_bytes} n-gram staging, {} heap and {} margin plus the {os_floor} \
+                 byte OS floor need {needed_now} bytes, {} are available",
+                terms.engine_heap, terms.margin, memory.available
+            )));
+        }
+        let page_cache_left = memory.available - needed_now;
+        if page_cache_left < terms.ngram_cache_min {
+            return Err(plan_error(format!(
+                "{page_cache_left} bytes of page cache are left of {} available; the n-gram \
+                 page-cache floor is {}",
+                memory.available, terms.ngram_cache_min
+            )));
+        }
+        Ok(Self {
+            mode: HostMode::Disk,
+            places_per_layer: 0,
+            store_bytes: 0,
+            scratch_bytes,
+            ngram_staging_bytes,
+            os_floor,
+            process_bytes,
+            page_cache_left,
+        })
+    }
+
+    pub(crate) fn choose_store_tier(
+        geometry: &BankGeometry,
+        memory: &HostMemory,
+        terms: &HostTerms,
+        ring_bytes: u64,
+    ) -> Result<TierChoice, EngError> {
+        let overflow = || plan_error("the host byte counts overflow".into());
+        let record = geometry.record_bytes as u64;
+        let slot = record
+            .checked_add(terms.stream_slot_metadata)
+            .ok_or_else(overflow)?;
+        let staging = terms.ngram_staging_bytes().ok_or_else(overflow)?;
+        let overhead_bytes = slot
+            .checked_mul(2)
+            .and_then(|scratch| scratch.checked_add(staging))
+            .and_then(|sum| sum.checked_add(terms.engine_heap))
+            .and_then(|sum| sum.checked_add(terms.margin))
+            .and_then(|sum| sum.checked_add(memory.os_floor()))
+            .ok_or_else(overflow)?;
+        choose_tier(&TierBudget {
+            record_bytes: record,
+            layers: geometry.layers,
+            experts: geometry.experts,
+            slots: geometry.slots,
+            max_spare_places: 1,
+            min_spare_places: 1,
+            overhead_bytes,
+            cache_floor: terms.ngram_cache_min,
+            ring_bytes,
+            available: memory.available,
+            card: None,
+        })
+        .map_err(
+            |ladder| match Self::new(geometry, HostMode::Exclusive, memory, terms) {
+                Err(refused) => EngError::MemoryPlan(format!(
+                    "{}; the host budget cannot carry the exclusive store either: {}",
+                    ladder.describe(),
+                    refused.describe()
+                )),
+                Ok(_) => ladder,
+            },
+        )
+    }
+
+    pub(crate) fn bank_mode_tier(
+        mode: Option<&str>,
+        geometry: &BankGeometry,
+        memory: &HostMemory,
+        terms: &HostTerms,
+        ring_bytes: u64,
+    ) -> Result<TierChoice, EngError> {
+        match mode {
+            None | Some("") | Some("auto") => {
+                Self::choose_store_tier(geometry, memory, terms, ring_bytes)
+            }
+            Some("inclusive") => Ok(TierChoice::Inclusive),
+            Some("exclusive") => Ok(TierChoice::Exclusive { spare_places: 1 }),
+            Some("disk") => Ok(TierChoice::Disk),
+            Some(other) => Err(EngError::BadRequest(format!(
+                "FIFI_FLASH_NEXT_BANK_MODE={other}: only auto, inclusive, exclusive and disk are \
+                 valid"
+            ))),
+        }
+    }
+}
+
+// ---- Routed-expert VRAM/host/disk tier plan --------------------------------
+
+fn refuse_tier(detail: String) -> EngError {
+    EngError::MemoryPlan(format!("Flash-Next expert tier: {detail}"))
+}
+
+fn budget_error(error: BudgetError) -> EngError {
+    refuse_tier(format!("{error:?}"))
+}
+
+/// Geometry of uniform-size routed experts across layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TierShape {
+    pub(crate) layers: usize,
+    pub(crate) experts: usize,
+    pub(crate) top_k: usize,
+    pub(crate) expert_bytes: u64,
+}
+
+impl TierShape {
+    pub(crate) fn from_pack(
+        layers: usize,
+        experts: usize,
+        top_k: usize,
+        total_expert_bytes: u64,
+    ) -> Result<Self, EngError> {
+        let count = (layers as u64)
+            .checked_mul(experts as u64)
+            .filter(|&count| count > 0)
+            .ok_or_else(|| refuse_tier("the layer and expert counts must be nonzero".into()))?;
+        if !total_expert_bytes.is_multiple_of(count) {
+            return Err(refuse_tier(format!(
+                "{total_expert_bytes} expert bytes do not divide over {layers} x {experts} experts"
+            )));
+        }
+        Ok(Self {
+            layers,
+            experts,
+            top_k,
+            expert_bytes: total_expert_bytes / count,
+        })
+    }
+
+    pub(crate) fn slot_cost(&self) -> u64 {
+        self.layers as u64 * self.expert_bytes
+    }
+}
+
+/// Pooled f32 indexer key bytes per position (`0` when `idx_dim == 0` and `ratio > 0`).
+pub(crate) fn indexer_key_bytes(idx_dim: u64, ratio: u64) -> Result<u64, EngError> {
+    if ratio == 0 || !(idx_dim * 4).is_multiple_of(ratio) {
+        return Err(refuse_tier(format!(
+            "the indexer key of {idx_dim} f32 values does not divide over {ratio} positions"
+        )));
+    }
+    Ok(idx_dim * 4 / ratio)
+}
+
+/// Raw element-size K/V + pooled indexer bytes per position across `qsa_layers` attention layers.
+pub(crate) fn position_bytes(
+    qsa_layers: u64,
+    heads_kv: u64,
+    head_dim: u64,
+    kv_elem_bytes: u64,
+    (idx_dim, ratio): (u64, u64),
+) -> Result<u64, EngError> {
+    let format = match kv_elem_bytes {
+        1 => crate::family::kv_format::KvFormat::Int8 {
+            group: 1,
+            scale_bytes: 0,
+        },
+        2 => crate::family::kv_format::KvFormat::F16,
+        4 => crate::family::kv_format::KvFormat::F32,
+        other => {
+            return Err(refuse_tier(format!(
+                "the K/V element size {other} bytes is neither 1, 2 nor 4"
+            )));
+        }
+    };
+    let kv =
+        format.layer_position_bytes(crate::family::kv_format::KvRowShape { heads_kv, head_dim })?;
+    indexer_key_bytes(idx_dim, ratio)?
+        .checked_add(kv)
+        .and_then(|per_position| per_position.checked_mul(qsa_layers))
+        .ok_or_else(|| refuse_tier("the bytes of one position overflow".into()))
+}
+
+/// Measured VRAM + host inputs to [`TierPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TierInputs {
+    pub(crate) shape: TierShape,
+    pub(crate) vram: VramBudget,
+    pub(crate) kv: KvPlan,
+    pub(crate) host: HostFrame,
+    pub(crate) ring_backing_bytes: u64,
+}
+
+impl TierInputs {
+    pub(crate) fn measured(
+        shape: TierShape,
+        (trunk_bytes, state_bytes): (u64, u64),
+        kv: KvPlan,
+        free_vram: u64,
+        host: HostFrame,
+        ring_backing_bytes: u64,
+    ) -> Self {
+        let runtime_overhead_floor = crate::family::mem::DEVICE.runtime_overhead_floor;
+        Self {
+            shape,
+            vram: VramBudget {
+                usable: free_vram,
+                non_expert: trunk_bytes.saturating_add(state_bytes),
+                state: PREFILL_PART_CHARGE_BYTES as u64,
+                arena: runtime_overhead_floor,
+                desktop_reserve: FIXED_ADMISSION_MARGIN_BYTES as u64
+                    + PREFILL_SPARE_MIN_BYTES as u64
+                    + ADMISSION_UNCERTAINTY_BAND_BYTES,
+            },
+            kv,
+            ring_backing_bytes,
+            host,
+        }
+    }
+
+    pub(crate) fn with_prefill_arena(mut self, bytes: u64) -> Result<Self, EngError> {
+        self.vram.arena = self
+            .vram
+            .arena
+            .checked_add(bytes)
+            .ok_or_else(|| refuse_tier("prefill arena bytes overflow".into()))?;
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cost_model_3090(
+        shape: TierShape,
+        (trunk_bytes, state_bytes): (u64, u64),
+        kv: KvPlan,
+        ring_backing_bytes: u64,
+    ) -> Self {
+        Self {
+            shape,
+            vram: VramBudget {
+                usable: 24 * GIB,
+                non_expert: trunk_bytes + state_bytes,
+                state: 64 * MIB,
+                arena: 512 * MIB,
+                desktop_reserve: 1400 * MIB,
+            },
+            kv,
+            ring_backing_bytes,
+            host: HostFrame::with_default_terms(HostMemory::from_pair(62 * GIB, 62 * GIB)),
+        }
+    }
+}
+
+/// Settled VRAM/host/disk routed-expert tier split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TierPlan {
+    shape: TierShape,
+    slots_per_layer: usize,
+    vram: VramPlan,
+    cold_bytes: u64,
+    host_spare: u64,
+    store_tier: TierChoice,
+}
+
+impl TierPlan {
+    pub(crate) fn new(inputs: &TierInputs) -> Result<Self, EngError> {
+        let shape = inputs.shape;
+        if shape.top_k == 0 || shape.top_k > shape.experts {
+            return Err(refuse_tier(format!(
+                "top_k {} is outside 1..={}",
+                shape.top_k, shape.experts
+            )));
+        }
+        let size = ExpertSize {
+            bytes: shape.expert_bytes,
+            layers: shape.layers,
+        };
+        let vram =
+            plan_vram(&inputs.vram, &inputs.kv, &size, shape.top_k, 0).map_err(budget_error)?;
+        let slots_per_layer = vram.bank_slots_per_layer.min(shape.experts);
+        let cold_bytes = (shape.experts - slots_per_layer) as u64 * shape.slot_cost();
+        let record_bytes = usize::try_from(shape.expert_bytes)
+            .map_err(|_| refuse_tier("the expert record does not fit usize".into()))?;
+        let geometry = BankGeometry {
+            layers: shape.layers,
+            experts: shape.experts,
+            top_k: shape.top_k,
+            slots: slots_per_layer,
+            record_bytes,
+        };
+        let HostFrame { memory, terms } = inputs.host;
+        let ring = inputs.ring_backing_bytes;
+        let outside = shape.experts - slots_per_layer;
+        let missed = |why: String| {
+            refuse_tier(format!(
+                "{outside} experts outside the {slots_per_layer} slots of each layer need \
+                 {cold_bytes} pinned host bytes, the host budget of {} bytes cannot carry them \
+                 beside the process and the OS floor: {why}",
+                memory.available
+            ))
+        };
+        let tier = HostPinPlan::choose_store_tier(&geometry, &memory, &terms, ring)
+            .map_err(|refused| missed(refused.describe()))?;
+        let (store_tier, host_spare, cold_bytes) = match tier {
+            TierChoice::Disk if ring == 0 => {
+                let pinned = HostPinPlan::new(&geometry, HostMode::Exclusive, &memory, &terms);
+                return Err(missed(match pinned {
+                    Err(refused) => refused.describe(),
+                    Ok(_) => "the ladder offered the disk tier without a ring".into(),
+                }));
+            }
+            TierChoice::Disk => {
+                let plan = HostPinPlan::new_disk(&geometry, &memory, &terms, ring)?;
+                (TierChoice::Disk, plan.page_cache_left, 0)
+            }
+            TierChoice::Inclusive => {
+                let plan = HostPinPlan::new(&geometry, HostMode::Inclusive, &memory, &terms)?;
+                (tier, plan.page_cache_left, cold_bytes)
+            }
+            TierChoice::Exclusive { .. } => {
+                let plan = HostPinPlan::new(&geometry, HostMode::Exclusive, &memory, &terms)?;
+                (tier, plan.page_cache_left, cold_bytes)
+            }
+            TierChoice::CardTiered { .. } | TierChoice::CardDisk { .. } => {
+                return Err(refuse_tier(
+                    "the host ladder answered a card tier to a plan that passed no card figures"
+                        .into(),
+                ));
+            }
+        };
+        Ok(Self {
+            shape,
+            slots_per_layer,
+            vram,
+            cold_bytes,
+            host_spare,
+            store_tier,
+        })
+    }
+
+    pub(crate) fn slots_per_layer(&self) -> usize {
+        self.slots_per_layer
+    }
+
+    pub(crate) fn bank_bytes(&self) -> u64 {
+        self.slots_per_layer as u64 * self.shape.slot_cost()
+    }
+
+    pub(crate) fn cold_bytes(&self) -> u64 {
+        self.cold_bytes
+    }
+
+    pub(crate) fn host_spare_bytes(&self) -> u64 {
+        self.host_spare
+    }
+
+    pub(crate) fn store_tier(&self) -> TierChoice {
+        self.store_tier
+    }
+
+    pub(crate) fn vram_left(&self) -> u64 {
+        self.vram.vram_left
+    }
+
+    pub(crate) fn shape(&self) -> TierShape {
+        self.shape
+    }
+
+    pub(crate) fn hot_set(&self, counts: &[Vec<u64>]) -> Result<HotSet, EngError> {
+        let shape = self.shape;
+        if shape.layers == 0 || shape.experts == 0 || self.slots_per_layer > shape.experts {
+            return Err(refuse_tier("invalid hot-set geometry".into()));
+        }
+        let held_by_layer =
+            rank_hot_experts(shape.layers, shape.experts, self.slots_per_layer, counts)
+                .map_err(refuse_tier)?;
+        let experts = u32::try_from(shape.experts)
+            .map_err(|_| refuse_tier("the expert count does not fit u32".into()))?;
+        let mut residency = Residency::default();
+        let mut rows = Vec::with_capacity(shape.layers);
+        for (layer, held) in held_by_layer.iter().enumerate() {
+            let mut row = vec![-1i32; shape.experts];
+            for (slot, &expert) in held.iter().enumerate() {
+                row[usize::from(expert)] = slot as i32;
+            }
+            for (expert, &slot) in row.iter().enumerate() {
+                let id = ExpertId {
+                    layer: layer as u32,
+                    expert: expert as u32,
+                };
+                let placement = if slot >= 0 {
+                    Placement::Gpu
+                } else {
+                    Placement::Cpu
+                };
+                residency.set_placement(id, experts, placement)?;
+            }
+            rows.push(row);
+        }
+        Ok(HotSet {
+            table: SlotTable {
+                slots: self.slots_per_layer,
+                rows,
+            },
+            residency,
+        })
+    }
+}
+
+/// Per-layer slot table (`slot` or `-1` per expert) read by the device classifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlotTable {
+    slots: usize,
+    rows: Vec<Vec<i32>>,
+}
+
+impl SlotTable {
+    pub(crate) fn slots(&self) -> usize {
+        self.slots
+    }
+
+    pub(crate) fn row(&self, layer: usize) -> &[i32] {
+        self.rows.get(layer).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn slot_of(&self, layer: usize, expert: usize) -> Option<usize> {
+        let slot = *self.rows.get(layer)?.get(expert)?;
+        usize::try_from(slot).ok()
+    }
+
+    pub(crate) fn classify(
+        &self,
+        layer: usize,
+        ids: &[i32],
+        weights: &[f32],
+    ) -> Result<Classified, LengthMismatch> {
+        classify_reference(self.row(layer), self.slots, ids, weights)
+    }
+}
+
+/// Slot table paired with [`Residency`] placement map.
+#[derive(Debug)]
+pub(crate) struct HotSet {
+    pub(crate) table: SlotTable,
+    pub(crate) residency: Residency,
+}
+
+/// Router pick counts per `(layer, expert)` for [`TierPlan::hot_set`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RouteCounts {
+    counts: Vec<Vec<u64>>,
+}
+
+impl RouteCounts {
+    pub(crate) fn new(layers: usize, experts: usize) -> Self {
+        Self {
+            counts: vec![vec![0; experts]; layers],
+        }
+    }
+
+    pub(crate) fn record(&mut self, layer: usize, picks: &[u32]) -> Result<(), EngError> {
+        let row = self
+            .counts
+            .get_mut(layer)
+            .ok_or_else(|| refuse_tier(format!("layer {layer} is outside the profile")))?;
+        for &expert in picks {
+            *row.get_mut(expert as usize).ok_or_else(|| {
+                refuse_tier(format!("expert {expert} is outside layer {layer}"))
+            })? += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn counts(&self) -> &[Vec<u64>] {
+        &self.counts
+    }
+}
+
+// ---- Context-dependent K/V + expert-slot budget ----------------------------
+
+/// Context search granule (1024 positions).
+pub(crate) const CONTEXT_GRANULE: u64 = CONTEXT_SEARCH_STEP as u64;
+
+fn refuse_context(label: &str, detail: String) -> EngError {
+    EngError::MemoryPlan(format!("{label}: {detail}"))
+}
+
+/// Device K/V storage format for hybrid/indexed attention layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KvFormat {
+    F16,
+    Int8,
+}
+
+impl KvFormat {
+    pub(crate) fn element_bytes(self) -> u64 {
+        match self {
+            Self::F16 => 2,
+            Self::Int8 => 1,
+        }
+    }
+
+    pub(crate) fn row_scale_bytes(self) -> u64 {
+        match self {
+            Self::F16 => 0,
+            Self::Int8 => 4,
+        }
+    }
+
+    pub(crate) fn has_kernels(self) -> bool {
+        matches!(self, Self::F16)
+    }
+}
+
+/// Attention + optional pooled-indexer K/V geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KvGeometry {
+    pub(crate) cached_layers: u64,
+    pub(crate) heads_kv: u64,
+    pub(crate) head_dim: u64,
+    pub(crate) idx_dim: u64,
+    pub(crate) ratio: u64,
+}
+
+fn shared_kv_format(
+    label: &str,
+    format: KvFormat,
+    head_dim: u64,
+) -> Result<crate::family::kv_format::KvFormat, EngError> {
+    Ok(match format {
+        KvFormat::F16 => crate::family::kv_format::KvFormat::F16,
+        KvFormat::Int8 => crate::family::kv_format::KvFormat::Int8 {
+            group: u32::try_from(head_dim).map_err(|_| {
+                refuse_context(
+                    label,
+                    "the K/V head dimension does not fit the shared format".into(),
+                )
+            })?,
+            scale_bytes: 4,
+        },
+    })
+}
+
+impl KvGeometry {
+    pub(crate) fn position_bytes(&self, format: KvFormat) -> Result<u64, EngError> {
+        self.position_bytes_labeled("Flash-Next context budget", format)
+    }
+
+    pub(crate) fn position_bytes_labeled(
+        &self,
+        label: &str,
+        format: KvFormat,
+    ) -> Result<u64, EngError> {
+        let kv = shared_kv_format(label, format, self.head_dim)?.layer_position_bytes(
+            crate::family::kv_format::KvRowShape {
+                heads_kv: self.heads_kv,
+                head_dim: self.head_dim,
+            },
+        )?;
+        self.cached_layers
+            .checked_mul(
+                kv.checked_add(indexer_key_bytes(self.idx_dim, self.ratio)?)
+                    .ok_or_else(|| {
+                        refuse_context(label, "the bytes of one position overflow".into())
+                    })?,
+            )
+            .ok_or_else(|| refuse_context(label, "the bytes of one position overflow".into()))
+    }
+}
+
+/// Settled context and expert placement plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContextPlan {
+    pub(crate) positions: u64,
+    pub(crate) format: KvFormat,
+    pub(crate) plan: TierPlan,
+}
+
+/// Context-parametrized routed-MoE memory planner.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ContextBudget {
+    label: &'static str,
+    base: TierInputs,
+    geometry: KvGeometry,
+}
+
+impl ContextBudget {
+    pub(crate) fn new(base: TierInputs, geometry: KvGeometry) -> Self {
+        Self::new_labeled("Flash-Next context budget", base, geometry)
+    }
+
+    pub(crate) fn new_labeled(label: &'static str, base: TierInputs, geometry: KvGeometry) -> Self {
+        Self {
+            label,
+            base,
+            geometry,
+        }
+    }
+
+    pub(crate) fn geometry(&self) -> KvGeometry {
+        self.geometry
+    }
+
+    pub(crate) fn plan_at(&self, positions: u64, format: KvFormat) -> Result<TierPlan, EngError> {
+        if positions == 0 {
+            return Err(refuse_context(
+                self.label,
+                "a context of zero positions".into(),
+            ));
+        }
+        let mut inputs = self.base;
+        inputs.kv = KvPlan {
+            positions,
+            bytes_per_position: self.geometry.position_bytes_labeled(self.label, format)?,
+        };
+        TierPlan::new(&inputs)
+    }
+
+    fn meets(&self, positions: u64, format: KvFormat, min_slots: usize) -> bool {
+        self.plan_at(positions, format)
+            .is_ok_and(|plan| plan.slots_per_layer() >= min_slots)
+    }
+
+    pub(crate) fn largest_context(
+        &self,
+        format: KvFormat,
+        min_slots: usize,
+        limit: u64,
+    ) -> Option<u64> {
+        let top = u32::try_from(limit / CONTEXT_GRANULE * CONTEXT_GRANULE).ok()?;
+        if top < CONTEXT_SEARCH_STEP {
+            return None;
+        }
+        crate::family::card_fit::longest_where(top, &|positions: u32| {
+            self.meets(u64::from(positions), format, min_slots)
+        })
+        .map(u64::from)
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        requested: u64,
+        format: KvFormat,
+        min_slots: usize,
+    ) -> Result<ContextPlan, EngError> {
+        if !format.has_kernels() {
+            return Err(refuse_context(
+                self.label,
+                format!("{format:?} K/V has no attention kernel yet; plan it with plan_at"),
+            ));
+        }
+        let shortfall = |detail: String| {
+            let longest = match self.largest_context(format, min_slots, requested) {
+                Some(positions) => {
+                    format!("the longest context with {min_slots} slots is {positions}")
+                }
+                None => format!("no context keeps {min_slots} slots"),
+            };
+            refuse_context(
+                self.label,
+                format!("{requested} positions {detail}; {longest}"),
+            )
+        };
+        let plan = self
+            .plan_at(requested, format)
+            .map_err(|error| shortfall(format!("are refused ({})", error.describe())))?;
+        if plan.slots_per_layer() < min_slots {
+            return Err(shortfall(format!(
+                "leave {} slots per layer",
+                plan.slots_per_layer()
+            )));
+        }
+        Ok(ContextPlan {
+            positions: requested,
+            format,
+            plan,
+        })
+    }
+
+    pub(crate) fn curve(
+        &self,
+        format: KvFormat,
+        contexts: &[u64],
+    ) -> Vec<(u64, Result<TierPlan, EngError>)> {
+        contexts
+            .iter()
+            .map(|&positions| (positions, self.plan_at(positions, format)))
+            .collect()
+    }
+}
+
+// ---- Streamed MoE Load Plan & PlanRows -------------------------------------
+
+/// Model-agnostic load planner joining trunk/recurrent/embedding/aux-table sizes with
+/// [`ContextBudget`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StreamedMoeLoadPlan {
+    pub(crate) label: &'static str,
+    pub(crate) shape: TierShape,
+    pub(crate) trunk_bytes: u64,
+    pub(crate) embedding_bytes: u64,
+    pub(crate) delta_state_bytes: u64,
+    pub(crate) ngram_bytes: u64,
+    budget: ContextBudget,
+}
+
+impl StreamedMoeLoadPlan {
+    pub(crate) fn from_geometry(
+        (label, budget_label): (&'static str, &'static str),
+        shape: TierShape,
+        geometry: KvGeometry,
+        (trunk_bytes, embedding_bytes, delta_state_bytes, ngram_bytes): (u64, u64, u64, u64),
+        mut card: TierInputs,
+    ) -> Result<Self, EngError> {
+        card.shape = shape;
+        card.vram.non_expert = trunk_bytes.checked_add(delta_state_bytes).ok_or_else(|| {
+            EngError::MemoryPlan(format!("{label} plan: the trunk and state bytes overflow"))
+        })?;
+        card.kv = KvPlan {
+            positions: 1,
+            bytes_per_position: 1,
+        };
+        Ok(Self {
+            label,
+            shape,
+            trunk_bytes,
+            embedding_bytes,
+            delta_state_bytes,
+            ngram_bytes,
+            budget: ContextBudget::new_labeled(budget_label, card, geometry),
+        })
+    }
+
+    pub(crate) fn budget(&self) -> &ContextBudget {
+        &self.budget
+    }
+
+    pub(crate) fn at_context(
+        &self,
+        requested: u64,
+        format: KvFormat,
+        min_slots: usize,
+    ) -> Result<LoadPlan, EngError> {
+        let context = self.budget.resolve(requested, format, min_slots)?;
+        let kv_bytes = requested
+            .checked_mul(
+                self.budget
+                    .geometry()
+                    .position_bytes_labeled(self.budget.label, format)?,
+            )
+            .ok_or_else(|| {
+                EngError::MemoryPlan(format!("{} plan: the K/V bytes overflow", self.label))
+            })?;
+        Ok(LoadPlan {
+            label: self.label,
+            context,
+            trunk_bytes: self.trunk_bytes,
+            embedding_bytes: self.embedding_bytes,
+            ngram_bytes: self.ngram_bytes,
+            kv_bytes,
+        })
+    }
+}
+
+/// Settled load plan with [`PlanRows`] decision table and log formatting.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoadPlan {
+    pub(crate) label: &'static str,
+    pub(crate) context: ContextPlan,
+    pub(crate) trunk_bytes: u64,
+    pub(crate) embedding_bytes: u64,
+    pub(crate) ngram_bytes: u64,
+    pub(crate) kv_bytes: u64,
+}
+
+impl PlanRows for LoadPlan {
+    fn plan_rows(&self) -> Vec<PlanDecision> {
+        let plan = &self.context.plan;
+        let row = |name: &str, chosen: String, fixed_at: PlanFixity| PlanDecision {
+            name: name.to_string(),
+            chosen,
+            alternatives: Vec::new(),
+            fixed_at,
+        };
+        vec![
+            row(
+                "context",
+                format!("{} positions", self.context.positions),
+                PlanFixity::Start,
+            ),
+            row(
+                "K/V",
+                format!(
+                    "{:?} {:.2} GiB",
+                    self.context.format,
+                    self.kv_bytes as f64 / GIB_F64
+                ),
+                PlanFixity::Start,
+            ),
+            row(
+                "trunk",
+                format!("{:.2} GiB on the device", self.trunk_bytes as f64 / GIB_F64),
+                PlanFixity::Load,
+            ),
+            row(
+                "expert placement",
+                format!(
+                    "{} of {} experts per layer in VRAM ({:.2} GiB), {:.2} GiB pinned in host RAM",
+                    plan.slots_per_layer(),
+                    plan.shape().experts,
+                    plan.bank_bytes() as f64 / GIB_F64,
+                    plan.cold_bytes() as f64 / GIB_F64
+                ),
+                PlanFixity::Load,
+            ),
+            row(
+                "embedding",
+                format!("{:.2} GiB host", self.embedding_bytes as f64 / GIB_F64),
+                PlanFixity::Load,
+            ),
+            row(
+                "n-gram table",
+                format!("{:.2} GiB local NVMe", self.ngram_bytes as f64 / GIB_F64),
+                PlanFixity::Load,
+            ),
+        ]
+    }
+}
+
+impl fmt::Display for LoadPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.label)?;
+        let mut first = true;
+        for row in self.plan_rows() {
+            if !first {
+                write!(f, "; ")?;
+            }
+            first = false;
+            write!(f, "{} {}", row.name, row.chosen)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    #[test]
+    fn expert_placement_uses_final_slots_and_the_serving_backing_store() {
+        let memory = HostMemory::with_floor(GIB, GIB, 0);
+        let terms = HostTerms {
+            engine_heap: 0,
+            margin: 0,
+            ..HostTerms::DEFAULT
+        };
+        let partial = BankGeometry::new(2, 8, 2, 3, 16).unwrap();
+        let full = BankGeometry {
+            slots: 8,
+            ..partial
+        };
+        let measured_disk_bytes = Some(192);
+
+        let inclusive = HostPinPlan::new(&partial, HostMode::Inclusive, &memory, &terms).unwrap();
+        let report =
+            inclusive.expert_placement(&partial, TierChoice::Inclusive, measured_disk_bytes);
+        assert_eq!(report.mode, ExpertPlacementMode::HostStreamed);
+        assert_eq!(report.vram_bytes, Some(96));
+        assert_eq!(report.ram_bytes, Some(256));
+        assert_eq!(report.disk_bytes, None);
+        assert_eq!(report.slots_per_layer, Some(3));
+
+        let exclusive = HostPinPlan::new(&partial, HostMode::Exclusive, &memory, &terms).unwrap();
+        let report =
+            exclusive.expert_placement(&partial, TierChoice::Exclusive { spare_places: 1 }, None);
+        assert_eq!(report.mode, ExpertPlacementMode::HostStreamed);
+        assert_eq!(report.ram_bytes, Some(192));
+
+        let disk = HostPinPlan::new_disk(&partial, &memory, &terms, 4096).unwrap();
+        let report = disk.expert_placement(&partial, TierChoice::Disk, measured_disk_bytes);
+        assert_eq!(report.mode, ExpertPlacementMode::DiskStreamed);
+        assert_eq!(report.ram_bytes, Some(0));
+        assert_eq!(report.disk_bytes, measured_disk_bytes);
+        assert_eq!(
+            serde_json::to_value(report).unwrap(),
+            serde_json::json!({"mode": "disk_streamed", "vram_bytes": 96, "ram_bytes": 0,
+                               "disk_bytes": 192, "slots_per_layer": 3})
+        );
+        let resident = disk.expert_placement(&full, TierChoice::Disk, measured_disk_bytes);
+        assert_eq!(resident.mode, ExpertPlacementMode::Resident);
+        assert_eq!(resident.vram_bytes, Some(256));
+        assert_eq!(resident.disk_bytes, None);
+        assert!(
+            serde_json::to_value(resident)
+                .unwrap()
+                .get("disk_bytes")
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+#[cfg(test)]
+mod budget_tests;

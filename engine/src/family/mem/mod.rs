@@ -26,6 +26,7 @@ pub(crate) mod layer_rung;
 pub(crate) mod moe_heat;
 #[cfg(test)]
 mod layer_rung_real_tests;
+pub(crate) mod moe_context;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod paging_plan;
 mod unified;

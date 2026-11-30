@@ -35,6 +35,45 @@ use crate::EngError;
 
 pub(crate) const NO_PLACE: u32 = u32::MAX;
 
+/// Ranks per layer the `slots_per_layer` experts (`0..experts`, fitting `u16`) with the highest
+/// counts in `counts[layer][expert]`, ties broken by lowest expert id, returning sorted `u16` slot
+/// holders per layer.
+pub(crate) fn rank_hot_experts(
+    layers: usize,
+    experts: usize,
+    slots_per_layer: usize,
+    counts: &[Vec<u64>],
+) -> Result<Vec<Vec<u16>>, String> {
+    if counts.len() != layers {
+        return Err(format!(
+            "static profile: {} rows for {} layers",
+            counts.len(),
+            layers
+        ));
+    }
+    if experts > u16::MAX as usize + 1 {
+        return Err(format!(
+            "static profile: {} experts do not fit u16 ids",
+            experts
+        ));
+    }
+    let mut held = Vec::with_capacity(layers);
+    for (layer, row) in counts.iter().enumerate() {
+        if row.len() != experts {
+            return Err(format!(
+                "static profile: layer {layer} has {} counts",
+                row.len()
+            ));
+        }
+        let mut ids: Vec<u16> = (0..experts as u16).collect();
+        ids.sort_by(|&a, &b| row[b as usize].cmp(&row[a as usize]).then(a.cmp(&b)));
+        ids.truncate(slots_per_layer);
+        ids.sort_unstable();
+        held.push(ids);
+    }
+    Ok(held)
+}
+
 pub(crate) fn plan_error(detail: String) -> EngError {
     EngError::MemoryPlan(format!("Flash-Next expert bank: {detail}"))
 }

@@ -5,8 +5,6 @@
 use super::*;
 use crate::family::expert_bank::bank_tier::{TierChoice, rung_ring_placeholder_bytes};
 use crate::family::mem::HostFacts;
-use crate::family::qwen::flash_next::host_plan::{HostFrame, HostMemory};
-use crate::family::qwen::flash_next::moe::tier_plan::TierShape;
 
 const MIB: u64 = 1 << 20;
 const EXPERT_BYTES: u64 = 1_881_600;

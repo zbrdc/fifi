@@ -1,63 +1,36 @@
-//! The memory plan of a full Flash-Next load: what the pack's own header walk and config say about
-//! the sizes, joined to the context-aware expert budget.
-//!
-//! WHAT: [`FlashLoadPlan::new`] takes the header-walk report (`PackReport`), the model config
-//! and the n-gram table length, and derives every number the load needs without reading a payload:
-//! the routed-expert shape, the trunk bytes on the device (everything but the experts and the
-//! embedding, which the host gathers), the DeltaNet state, the K/V geometry of the attention layers
-//! and the host-resident parts (embedding, n-gram table on local NVMe). [`FlashLoadPlan::at_context`]
-//! then settles a served context with [`ContextBudget`]: the expert slots per layer that fit next to
-//! its K/V, the experts that stay in pinned host RAM, and the line for the load log.
-//! WHY: the same plan runs on the sparse pack the tests use (its headers are complete) and on the
-//! full 79 GiB pack, so the step's load reads numbers from the pack instead of constants.
-//!
-//! Nothing here opens a file, allocates device memory or changes how any model loads.
-//! Pure host arithmetic.
+//! Flash-Next pack-shape adapter over shared [`StreamedMoeLoadPlan`](crate::family::mem::moe_context::StreamedMoeLoadPlan).
 
-// Staged: the Flash-Next CUDA loader is the first caller.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::fmt;
+use std::ops::Deref;
 
-use super::{
-    context_budget::{ContextBudget, ContextPlan, KvFormat, KvGeometry},
-    tier_plan::{TierInputs, TierShape},
-};
+pub(in super::super) use crate::family::mem::moe_context::LoadPlan;
 use crate::{
     EngError,
-    family::device_budget::KvPlan,
-    family::exl3_pack::PackReport,
-    family::plan_decision::{PlanDecision, PlanFixity},
-    family::plan_rows::PlanRows,
-    family::qwen::flash_next::{deltanet::DeltaState, load::model_shape, step::ModelShape},
+    family::{
+        exl3_pack::PackReport,
+        mem::moe_context::{KvFormat, KvGeometry, StreamedMoeLoadPlan, TierInputs, TierShape},
+        qwen::flash_next::{deltanet::DeltaState, load::model_shape, step::ModelShape},
+    },
 };
-
-const GIB: f64 = (1u64 << 30) as f64;
 
 fn refuse(detail: String) -> EngError {
     EngError::MemoryPlan(format!("Flash-Next load plan: {detail}"))
 }
 
-/// The sizes of one pack and the context-independent part of its memory plan.
+/// Thin Flash-Next pack/config constructor wrapper around [`StreamedMoeLoadPlan`].
 #[derive(Debug, Clone, Copy)]
-pub(in super::super) struct FlashLoadPlan {
-    pub(in super::super) shape: TierShape,
-    /// Device bytes of the trunk: attention, DeltaNet, router, shared experts, hyper-connections
-    /// and the head (the header walk's total less the routed experts and the embedding).
-    pub(in super::super) trunk_bytes: u64,
-    /// The token embedding, gathered on the host.
-    pub(super) embedding_bytes: u64,
-    /// The recurrent state and conv ring of every DeltaNet layer.
-    pub(in super::super) delta_state_bytes: u64,
-    /// The n-gram table, read from local NVMe.
-    pub(super) ngram_bytes: u64,
-    budget: ContextBudget,
+pub(in super::super) struct FlashLoadPlan(StreamedMoeLoadPlan);
+
+impl Deref for FlashLoadPlan {
+    type Target = StreamedMoeLoadPlan;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl FlashLoadPlan {
-    /// `card` carries the VRAM and host numbers (`TierInputs::measured` from the machine; the tests use
-    /// the cost-model fixture); its `shape`,
-    /// `vram.non_expert` and `kv` fields are replaced by what the pack says.
     pub(in super::super) fn new(
         report: &PackReport,
         model_config: &[u8],
@@ -67,8 +40,6 @@ impl FlashLoadPlan {
         let (model, kinds) = model_shape(model_config)?;
         let moe = model.moe;
         let shape = TierShape::from_pack(kinds.len(), moe.experts, moe.top_k, report.expert_bytes)?;
-        // Two bytes an element: the real pack stores the embedding in BF16. The walk accepts any half
-        // dtype or F32; an F32 table would make this figure, and so the trunk's, too small by half.
         let embedding_bytes = (model.vocab as u64)
             .checked_mul(moe.hidden as u64 * 2)
             .ok_or_else(|| refuse("the embedding size overflows".into()))?;
@@ -88,9 +59,6 @@ impl FlashLoadPlan {
         )
     }
 
-    /// The plan from sizes the caller measured: the expert shape, the device bytes of the trunk
-    /// and the host bytes of the embedding. [`Self::new`] takes them from a pack walk; a
-    /// checkpoint in another format (a GGUF) supplies its own.
     pub(in super::super) fn from_sizes(
         model: &ModelShape,
         kinds: &[bool],
@@ -111,137 +79,30 @@ impl FlashLoadPlan {
             idx_dim: u64::from(dims.idx_dim),
             ratio: u64::from(dims.ratio),
         };
-        let mut base = card;
-        base.shape = shape;
-        base.vram.non_expert = trunk_bytes
-            .checked_add(delta_state_bytes)
-            .ok_or_else(|| refuse("the trunk and state bytes overflow".into()))?;
-        base.kv = KvPlan {
-            positions: 1,
-            bytes_per_position: 1,
-        };
-        Ok(Self {
+        StreamedMoeLoadPlan::from_geometry(
+            ("Flash-Next load", "Flash-Next context budget"),
             shape,
-            trunk_bytes,
-            embedding_bytes,
-            delta_state_bytes,
-            ngram_bytes,
-            budget: ContextBudget::new(base, geometry),
-        })
+            geometry,
+            (trunk_bytes, embedding_bytes, delta_state_bytes, ngram_bytes),
+            card,
+        )
+        .map(Self)
     }
 
-    pub(super) fn budget(&self) -> &ContextBudget {
-        &self.budget
-    }
-
-    /// The plan for `requested` positions, or the refusal that names the longest context with
-    /// `min_slots`.
     pub(in super::super) fn at_context(
         &self,
         requested: u64,
         format: KvFormat,
         min_slots: usize,
     ) -> Result<LoadPlan, EngError> {
-        let context = self.budget.resolve(requested, format, min_slots)?;
-        Ok(LoadPlan {
-            context,
-            trunk_bytes: self.trunk_bytes,
-            embedding_bytes: self.embedding_bytes,
-            ngram_bytes: self.ngram_bytes,
-            kv_bytes: requested
-                .checked_mul(self.budget.geometry().position_bytes(format)?)
-                .ok_or_else(|| refuse("the K/V bytes overflow".into()))?,
-        })
+        self.0.at_context(requested, format, min_slots)
     }
 }
 
-/// A settled load: the context, its expert placement and the bytes of every part.
-#[derive(Debug, Clone, Copy)]
-pub(in super::super) struct LoadPlan {
-    pub(in super::super) context: ContextPlan,
-    pub(in super::super) trunk_bytes: u64,
-    pub(in super::super) embedding_bytes: u64,
-    pub(in super::super) ngram_bytes: u64,
-    pub(in super::super) kv_bytes: u64,
-}
+#[cfg(test)]
+use crate::family::{device_budget::KvPlan, plan_rows::PlanRows};
 
-impl PlanRows for LoadPlan {
-    /// Every number the load log line carries, one decision row each.
-    /// The alternatives stay empty: the planner refuses a context that
-    /// does not fit rather than weighing one, so no row records a choice
-    /// among options. Context and K/V are the requested configuration,
-    /// settled at engine start; the four size rows are settled at load,
-    /// from the pack walk and file sizes for the last three and from the
-    /// measured device budget for expert placement (the Qwen3.6 rows
-    /// settle its pack-walk sizes at load too).
-    fn plan_rows(&self) -> Vec<PlanDecision> {
-        let plan = &self.context.plan;
-        let row = |name: &str, chosen: String, fixed_at: PlanFixity| PlanDecision {
-            name: name.to_string(),
-            chosen,
-            alternatives: Vec::new(),
-            fixed_at,
-        };
-        vec![
-            row(
-                "context",
-                format!("{} positions", self.context.positions),
-                PlanFixity::Start,
-            ),
-            row(
-                "K/V",
-                format!(
-                    "{:?} {:.2} GiB",
-                    self.context.format,
-                    self.kv_bytes as f64 / GIB
-                ),
-                PlanFixity::Start,
-            ),
-            row(
-                "trunk",
-                format!("{:.2} GiB on the device", self.trunk_bytes as f64 / GIB),
-                PlanFixity::Load,
-            ),
-            row(
-                "expert placement",
-                format!(
-                    "{} of {} experts per layer in VRAM ({:.2} GiB), {:.2} GiB pinned in host RAM",
-                    plan.slots_per_layer(),
-                    plan.shape().experts,
-                    plan.bank_bytes() as f64 / GIB,
-                    plan.cold_bytes() as f64 / GIB
-                ),
-                PlanFixity::Load,
-            ),
-            row(
-                "embedding",
-                format!("{:.2} GiB host", self.embedding_bytes as f64 / GIB),
-                PlanFixity::Load,
-            ),
-            row(
-                "n-gram table",
-                format!("{:.2} GiB local NVMe", self.ngram_bytes as f64 / GIB),
-                PlanFixity::Load,
-            ),
-        ]
-    }
-}
-
-impl fmt::Display for LoadPlan {
-    /// The line for the load log: the decision rows, joined.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Flash-Next load: ")?;
-        let mut first = true;
-        for row in self.plan_rows() {
-            if !first {
-                write!(f, "; ")?;
-            }
-            first = false;
-            write!(f, "{} {}", row.name, row.chosen)?;
-        }
-        Ok(())
-    }
-}
-
+#[cfg(test)]
+mod kv_bytes_golden_tests;
 #[cfg(test)]
 mod tests;

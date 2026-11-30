@@ -4,7 +4,6 @@
 //! the classifier oracle at ten picks.
 
 use super::*;
-use crate::family::qwen::flash_next::host_plan::{HostMemory, HostTerms};
 
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
@@ -24,7 +23,7 @@ fn position(elem: u64) -> u64 {
     position_bytes(12, 2, 256, elem, (128, 4)).unwrap()
 }
 
-pub(in crate::family::qwen::flash_next) fn inputs(positions: u64, elem: u64) -> TierInputs {
+pub(crate) fn inputs(positions: u64, elem: u64) -> TierInputs {
     TierInputs::cost_model_3090(
         shape(),
         (TRUNK_BYTES, STATE_BYTES),
@@ -42,7 +41,7 @@ fn slots(positions: u64, elem: u64) -> usize {
         .slots_per_layer()
 }
 
-pub(in crate::family::qwen::flash_next) fn message(error: EngError) -> String {
+pub(crate) fn message(error: EngError) -> String {
     error.describe()
 }
 
