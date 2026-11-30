@@ -1226,14 +1226,28 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         path: &P,
         mut restore_ms: impl FnMut(&S) -> Option<f64>,
     ) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        self.catalog_for_path_with_bytes(path, |s| (restore_ms(s), 0))
+    }
+
+    /// Live catalog of entries matching `path`, supplying both optional per-entry tier
+    /// restoration latency hints (ms) and host-to-device payload byte sizes.
+    pub(crate) fn catalog_for_path_with_bytes(
+        &self,
+        path: &P,
+        mut describe: impl FnMut(&S) -> (Option<f64>, u64),
+    ) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
         self.roots
             .iter()
             .chain(&self.lru)
             .filter(|stored| &stored.saved.path == path)
-            .map(|stored| crate::sched::slo::PrefixCatalogEntry {
-                key: std::sync::Arc::from(stored.saved.key.as_slice()),
-                pinned: stored.kind == SaveKind::Root,
-                restore_ms_hint: restore_ms(&stored.saved.state),
+            .map(|stored| {
+                let (restore_ms_hint, restore_bytes) = describe(&stored.saved.state);
+                crate::sched::slo::PrefixCatalogEntry {
+                    key: std::sync::Arc::from(stored.saved.key.as_slice()),
+                    pinned: stored.kind == SaveKind::Root,
+                    restore_ms_hint,
+                    restore_bytes,
+                }
             })
             .collect()
     }

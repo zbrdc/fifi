@@ -665,6 +665,7 @@ impl ExecutorOps for WindowFake {
                 key: k.clone().into(),
                 pinned: *kind == crate::family::session_park::AnchorKind::Root,
                 restore_ms_hint: Some(4.5),
+                restore_bytes: 0,
             })
             .collect()
     }

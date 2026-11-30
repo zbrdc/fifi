@@ -265,7 +265,10 @@ pub(crate) struct HostStoreDisk {
     /// An operator's bound on the bytes of snapshots the host store holds, which replaces the
     /// family's own (`FIFI_KV_CACHE_HOST_BYTES`).
     pub(crate) host_bytes: Option<u64>,
-    /// Observed verified NVMe read throughput EWMA (bytes/ms), for tier-aware SLO admission.
+    /// Startup wall-promotion throughput prior (bytes/ms) derived from the O_DIRECT probe.
+    warmup_read_bytes_per_ms: f64,
+    /// Observed end-to-end NVMe promotion throughput EWMA (bytes/ms, including host landing
+    /// allocation + verified read), for tier-aware SLO admission.
     ewma_read_bytes_per_ms: Option<f64>,
     /// Active off-thread NVMe promotion, if any (bounded to 1 to prevent host RAM overcommit).
     async_promote: Option<AsyncPromoteJob>,
@@ -291,10 +294,13 @@ impl HostStoreDisk {
                         super::HOST_BYTES_ENV
                     );
                 }
+                let warmup_read_bytes_per_ms = ((cache.probe_rate() / 1_000.0) * 2.2)
+                    .clamp(600_000.0, 1_800_000.0);
                 Some(Self {
                     tier: DiskTier::new(label, cache, retained),
                     label,
                     host_bytes,
+                    warmup_read_bytes_per_ms,
                     ewma_read_bytes_per_ms: None,
                     async_promote: None,
                 })
@@ -318,12 +324,13 @@ impl HostStoreDisk {
         self.tier.cache.verified_catalog_entries(max_positions)
     }
 
-    /// Estimates verified NVMe read latency (ms) for an entry of `bytes` using observed read
-    /// throughput when calibrated or a conservative fallback (400 MB/s + 12 ms) beforehand.
+    /// Estimates end-to-end NVMe promotion latency (ms, including landing allocation and
+    /// verified read) for an entry of `bytes`, using observed wall throughput when calibrated
+    /// or the startup probe-seeded prior beforehand.
     pub(crate) fn estimate_read_ms(&self, bytes: u64) -> f64 {
         let rate = self
             .ewma_read_bytes_per_ms
-            .unwrap_or(WARMUP_DISK_READ_BYTES_PER_MS)
+            .unwrap_or(self.warmup_read_bytes_per_ms)
             .clamp(MIN_DISK_READ_BYTES_PER_MS, MAX_DISK_READ_BYTES_PER_MS);
         DISK_READ_BASE_OVERHEAD_MS + (bytes as f64) / rate
     }
@@ -561,13 +568,12 @@ impl HostStoreDisk {
                     bytes: stats.bytes,
                     ms: stats.ms,
                 });
+                let wall_ms = (began.elapsed().as_secs_f64() * 1000.0).max(stats.ms);
                 eprintln!(
                     "{label}: kv disk read {positions} positions, {} B, {:.1} ms (verified), {:.1} ms with the lookup",
-                    stats.bytes,
-                    stats.ms,
-                    began.elapsed().as_secs_f64() * 1000.0
+                    stats.bytes, stats.ms, wall_ms
                 );
-                self.record_read_sample(stats.bytes, stats.ms);
+                self.record_read_sample(stats.bytes, wall_ms);
             }
             Ok(false) => {
                 tier.counters.missed += 1;
@@ -743,13 +749,12 @@ impl HostStoreDisk {
                             bytes: stats.bytes,
                             ms: stats.ms,
                         });
+                        let wall_ms = (job.began.elapsed().as_secs_f64() * 1000.0).max(stats.ms);
                         eprintln!(
                             "{label}: kv disk async read {positions} positions, {} B, {:.1} ms (verified), {:.1} ms wall",
-                            stats.bytes,
-                            stats.ms,
-                            job.began.elapsed().as_secs_f64() * 1000.0
+                            stats.bytes, stats.ms, wall_ms
                         );
-                        self.record_read_sample(stats.bytes, stats.ms);
+                        self.record_read_sample(stats.bytes, wall_ms);
                         AsyncPromotePoll::Done(true)
                     }
                     Ok(false) => {

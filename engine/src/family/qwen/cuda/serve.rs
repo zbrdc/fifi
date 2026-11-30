@@ -523,25 +523,26 @@ impl ExecutorOps for CardHost {
 
     fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
         let mut out = if self.has_prefix() {
-            let mut entries = self
-                .prefix
-                .catalog_for_path(&self.stepper.device().step.prefix_path(), |_| None);
+            let mut entries = self.prefix.catalog_for_path_with_bytes(
+                &self.stepper.device().step.prefix_path(),
+                |snap| (None, snap.payload_bytes()),
+            );
             if let Some(disk) = &self.disk {
                 // Advertise only validated, namespace-matched disk entries that fit this load's
-                // session ceiling and are not already resident in host RAM, carrying an explicit
-                // NVMe + H2D restoration latency hint and unpinned eviction semantics.
-                const CONSERVATIVE_H2D_BYTES_PER_MS: f64 = 6_000_000.0;
+                // session ceiling and are not already resident in host RAM. `restore_ms_hint`
+                // carries calibrated wall NVMe+landing time; `restore_bytes` lets SloTracker add
+                // calibrated solo or concurrent-paced H2D transfer time at admission time.
                 let max_positions = self.stepper.device().step.ceiling_cells();
                 for (key, bytes) in disk.verified_catalog_entries(max_positions) {
                     if entries.iter().any(|ram| ram.key.as_ref() == key.as_ref()) {
                         continue;
                     }
                     let nvme_ms = disk.estimate_read_ms(bytes);
-                    let h2d_ms = (bytes as f64) / CONSERVATIVE_H2D_BYTES_PER_MS;
                     entries.push(crate::sched::slo::PrefixCatalogEntry {
                         key,
                         pinned: false,
-                        restore_ms_hint: Some(nvme_ms + h2d_ms),
+                        restore_ms_hint: Some(nvme_ms),
+                        restore_bytes: bytes,
                     });
                 }
             }

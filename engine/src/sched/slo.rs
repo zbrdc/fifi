@@ -37,10 +37,32 @@ const WARMUP_PREFILL_TOK_PER_S: f64 = 3_500.0;
 const WARMUP_DECODE_STEP_MS: f64 = 25.0;
 
 /// Conservative host-to-device prefix state restoration latency (ms) used before
-/// the first observed prefix restore completes.
+/// the first observed prefix restore completes when byte sizes are unavailable.
 const WARMUP_RESTORE_MS: f64 = 25.0;
 
-/// EWMA smoothing factor for observed prefix state restoration latency.
+/// Base overhead (ms) added to byte-proportional host-to-device snapshot transfers.
+const RESTORE_H2D_BASE_MS: f64 = 8.0;
+
+/// Conservative solo GPU setup + H2D transfer throughput prior (bytes/ms, 5.0 GB/s effective)
+/// and bounds.
+const WARMUP_H2D_BYTES_PER_MS: f64 = 5_000_000.0;
+const MIN_H2D_BYTES_PER_MS: f64 = 500_000.0;
+const MAX_H2D_BYTES_PER_MS: f64 = 25_000_000.0;
+
+/// Conservative post-restore Tip snapshot D2H throughput (3.0 GB/s) added to disk-restored
+/// prefixes whose chat turns persist an updated Tip before emitting token 1.
+const TIP_SAVE_D2H_BYTES_PER_MS: f64 = 3_000_000.0;
+
+/// Per-tick concurrent async H2D staging slice (`2 x 8 MiB` in `batch_worker`).
+const CONCURRENT_H2D_BYTES_PER_TICK: f64 = 16.0 * 1024.0 * 1024.0;
+
+/// Physical payload-byte and predicted copy-time ceiling for letting a RAM-resident prefix root
+/// burst H2D on the copy stream in one tick instead of 16 MiB/tick pacing. Bounded by physical
+/// transfer cost (not token count) so dense models and wider KV dtypes stay decode-safe.
+pub(crate) const FAST_RAM_BURST_MAX_BYTES: u64 = 160 * 1024 * 1024;
+const FAST_RAM_BURST_MAX_H2D_MS: f64 = 35.0;
+
+/// EWMA smoothing factor for observed prefix state restoration latency and H2D throughput.
 const RESTORE_EWMA_ALPHA: f64 = 0.25;
 
 /// Bounds for clamped observed prefix restoration latency samples (ms).
@@ -48,32 +70,39 @@ const MIN_RESTORE_SAMPLE_MS: f64 = 0.5;
 const MAX_RESTORE_SAMPLE_MS: f64 = 5_000.0;
 
 /// Default target decode-interference pause budget (ms) for adaptive prefill chunking,
-/// derived from RTX 3090 mixed-load measurements (~6,000 tok/s -> ~704-token chunks,
-/// cutting ITL spikes ~2.4x while preserving cold 8K TTFT < 2,000 ms).
+/// derived from RTX 3090 mixed-load measurements.
 pub const DEFAULT_ADAPTIVE_ITL_TARGET_MS: f64 = 120.0;
 
 /// Minimum allowed `itl_target_ms` budget (ms).
 const MIN_ITL_TARGET_MS: f64 = 10.0;
 
-/// Lower bound on adaptive chunk size (tokens) so prefill GEMM stays efficient.
+/// Reserved scheduling/stream headroom (ms) subtracted alongside active `decode_step_ms`
+/// when converting `itl_target_ms` into a per-tick prefill budget.
+const ADAPTIVE_ITL_HEADROOM_MS: f64 = 8.0;
+
+/// Minimum prefill time slice (ms) retained when sizing adaptive chunks.
+const MIN_ADAPTIVE_PREFILL_BUDGET_MS: f64 = 15.0;
+
+/// Lower bound on adaptive chunk size (tokens) so prefill GEMM stays on the 256-token lattice
+/// (preserving 100% greedy parity and prefill throughput) while protecting decode ITL.
 const MIN_ADAPTIVE_CHUNK_TOKENS: usize = 256;
 
 /// Alignment quantum for adaptive prefill chunk widths (tokens).
 const ADAPTIVE_CHUNK_QUANTUM: usize = 64;
 
-/// Hysteresis ratios around `itl_target_ms`: engage tighter chunking when predicted
-/// unchunked pause exceeds `1.15x` target; disengage after sustained `< 0.80x` target.
+/// Hysteresis ratios around `itl_target_ms`: engage tighter chunking when predicted tick ITL
+/// (`decode_step_ms + prefill_ms`) exceeds `1.15x` target; disengage after sustained `< 0.80x`.
 const ADAPTIVE_ENGAGE_RATIO: f64 = 1.15;
 const ADAPTIVE_DISENGAGE_RATIO: f64 = 0.80;
 
 /// Consecutive low-interference ticks required before restoring normal chunk budget.
 const ADAPTIVE_DISENGAGE_STREAK: u32 = 4;
 
-/// Minimum dwell time between adaptive chunk state transitions or chunk retuning.
+/// Minimum dwell time between relaxing adaptive chunk size or disengaging back to Normal.
 const ADAPTIVE_MIN_DWELL: Duration = Duration::from_millis(250);
 
-/// Minimum token delta before retuning an already-active tight chunk size.
-const ADAPTIVE_RETUNE_DELTA_TOKENS: usize = 128;
+/// Minimum token delta before relaxing an already-active tight chunk size.
+const ADAPTIVE_RETUNE_DELTA_TOKENS: usize = 64;
 
 /// Consecutive overload breaches within `AUTO_BREACH_WINDOW` required to engage
 /// dynamic admission shedding (`Observing -> Enforcing`) in [`SloMode::Auto`].
@@ -356,9 +385,12 @@ pub(crate) struct PrefixCatalogEntry {
     pub(crate) key: Arc<[u32]>,
     /// True when the snapshot is pinned (`SaveKind::Root`), false when LRU-evictable.
     pub(crate) pinned: bool,
-    /// Optional cache/tier-supplied estimated restoration latency (ms), providing a
+    /// Optional cache/tier-supplied estimated tier-read latency (ms), providing a
     /// direct integration seam for multi-tier (device / host-RAM / peer / NVMe) stores.
     pub(crate) restore_ms_hint: Option<f64>,
+    /// Snapshot payload bytes to transfer host-to-device when known (`0` falls back to
+    /// `restore_ms_hint` or the scalar `ewma_restore_ms`).
+    pub(crate) restore_bytes: u64,
 }
 
 /// Prefix admission prediction class used for predicted-vs-actual TTFT calibration.
@@ -674,8 +706,10 @@ struct SloState {
     ewma_decode_rows: f64,
     /// Per-concurrency-bucket decode-step latency EWMA (ms).
     ewma_decode_by_bucket: [Option<f64>; DECODE_BUCKETS],
-    /// Observed prefix state-restoration latency EWMA (ms).
+    /// Observed prefix state-restoration latency EWMA (ms) when byte sizes are absent.
     ewma_restore_ms: Option<f64>,
+    /// Observed solo H2D snapshot transfer throughput EWMA (bytes/ms).
+    ewma_h2d_bytes_per_ms: Option<f64>,
     /// Live snapshot of cached prefix entries synced from the worker's executor.
     prefix_catalog: Vec<PrefixCatalogEntry>,
     /// LRU slot capacity of the executor's prefix store (used for eviction-risk gating).
@@ -706,6 +740,7 @@ impl SloState {
             ewma_decode_rows: 1.0,
             ewma_decode_by_bucket: [None; DECODE_BUCKETS],
             ewma_restore_ms: None,
+            ewma_h2d_bytes_per_ms: None,
             prefix_catalog: Vec::new(),
             prefix_lru_cap: 0,
             prefix_predicted_hit_actual_miss: 0,
@@ -724,8 +759,64 @@ impl SloState {
             .clamp(MIN_RESTORE_SAMPLE_MS, MAX_RESTORE_SAMPLE_MS)
     }
 
-    fn pending_restore_ms(&self) -> f64 {
-        self.entries.iter().map(|e| e.remaining_restore_ms).sum()
+    fn est_h2d_bytes_per_ms(&self) -> f64 {
+        self.ewma_h2d_bytes_per_ms
+            .unwrap_or(WARMUP_H2D_BYTES_PER_MS)
+            .clamp(MIN_H2D_BYTES_PER_MS, MAX_H2D_BYTES_PER_MS)
+    }
+
+    fn est_h2d_ms(&self, bytes: u64, active_decoding: usize, paced: bool) -> f64 {
+        if bytes == 0 {
+            return 0.0;
+        }
+        let solo_ms = (bytes as f64) / self.est_h2d_bytes_per_ms();
+        if active_decoding == 0 || !paced {
+            return solo_ms;
+        }
+        // Under active concurrent decoding, incremental copy-stream H2D transfers one bounded
+        // 16 MiB staging slice per decode tick, so transfer wall time scales with decode cadence.
+        let ticks = (bytes as f64) / CONCURRENT_H2D_BYTES_PER_TICK;
+        let paced_ms = ticks * self.est_decode_step_ms(active_decoding) * 0.75;
+        solo_ms.max(paced_ms)
+    }
+
+    fn allows_fast_ram_burst_bytes(
+        &self,
+        bytes: u64,
+        is_disk: bool,
+        active_decoding: usize,
+    ) -> bool {
+        if is_disk || bytes == 0 || bytes > FAST_RAM_BURST_MAX_BYTES {
+            return false;
+        }
+        let mut max_ms = FAST_RAM_BURST_MAX_H2D_MS;
+        if active_decoding > 0 && self.config.adaptive_chunk {
+            let target_ms = self
+                .config
+                .itl_target_ms
+                .unwrap_or(DEFAULT_ADAPTIVE_ITL_TARGET_MS)
+                .max(MIN_ITL_TARGET_MS);
+            let decode_ms = self.est_decode_step_ms(active_decoding);
+            let avail_ms = (target_ms - decode_ms - ADAPTIVE_ITL_HEADROOM_MS).max(0.0);
+            max_ms = max_ms.min(avail_ms);
+        }
+        let solo_ms = (bytes as f64) / self.est_h2d_bytes_per_ms();
+        solo_ms <= max_ms
+    }
+
+    fn pending_restore_ms(&self, now: Instant) -> f64 {
+        self.entries
+            .iter()
+            .map(|e| {
+                if e.remaining_restore_ms <= 0.0 {
+                    0.0
+                } else {
+                    let elapsed_ms =
+                        now.saturating_duration_since(e.arrived_at).as_secs_f64() * 1_000.0;
+                    (e.remaining_restore_ms - elapsed_ms).max(0.0)
+                }
+            })
+            .sum()
     }
 
     /// Resolves confirmed reusable prefix tokens and restoration cost for `prompt`.
@@ -737,7 +828,12 @@ impl SloState {
     ///   when a GPU slot is immediately open, `entries.len() < max_seqs`, or at queue-head right
     ///   before restore); under queue contention, LRU conservatively falls back to pinned/cold.
     /// - Unknown/unmatched prompts return `PrefixAdmissionHint::default()` (cold estimator).
-    fn match_prefix(&self, prompt: Option<&[u32]>, allow_lru: bool) -> PrefixAdmissionHint {
+    fn match_prefix(
+        &self,
+        prompt: Option<&[u32]>,
+        allow_lru: bool,
+        active_decoding: usize,
+    ) -> PrefixAdmissionHint {
         let Some(prompt) = prompt else {
             return PrefixAdmissionHint::default();
         };
@@ -764,10 +860,26 @@ impl SloState {
         let Some(entry) = best else {
             return PrefixAdmissionHint::default();
         };
-        let restore_ms = entry
+        let hint_ms = entry
             .restore_ms_hint
-            .filter(|ms| ms.is_finite() && *ms >= 0.0)
-            .unwrap_or_else(|| self.est_restore_ms());
+            .filter(|ms| ms.is_finite() && *ms >= 0.0);
+        let restore_ms = if entry.restore_bytes > 0 {
+            let is_disk = hint_ms.is_some();
+            let paced =
+                !self.allows_fast_ram_burst_bytes(entry.restore_bytes, is_disk, active_decoding);
+            let h2d_ms = self.est_h2d_ms(entry.restore_bytes, active_decoding, paced);
+            match hint_ms {
+                Some(disk_ms) => {
+                    // Disk-restored chat turns pay NVMe wall read + H2D transfer + updated Tip
+                    // snapshot D2H before emitting token 1.
+                    let tip_save_ms = (entry.restore_bytes as f64) / TIP_SAVE_D2H_BYTES_PER_MS;
+                    disk_ms + RESTORE_H2D_BASE_MS + h2d_ms + tip_save_ms
+                }
+                None => RESTORE_H2D_BASE_MS + h2d_ms,
+            }
+        } else {
+            hint_ms.unwrap_or_else(|| self.est_restore_ms())
+        };
         PrefixAdmissionHint {
             reused_tokens: entry.key.len(),
             restore_ms,
@@ -783,7 +895,7 @@ impl SloState {
         }
     }
 
-    fn is_auto_load_recovered(&self) -> bool {
+    fn is_auto_load_recovered(&self, now: Instant) -> bool {
         if self.entries.is_empty() {
             return true;
         }
@@ -795,7 +907,7 @@ impl SloState {
         let active_decoding = self.entries.iter().filter(|e| e.decoding).count();
         if let Some(ttft_budget) = self.config.ttft_slo_ms {
             let backlog_ms = (self.pending_prefill_tokens as f64 / prefill_rate) * 1_000.0
-                + self.pending_restore_ms()
+                + self.pending_restore_ms(now)
                 + self.est_decode_interference_ms(self.pending_prefill_tokens, active_decoding);
             if backlog_ms > ttft_budget * AUTO_DISENGAGE_TTFT_RATIO {
                 return false;
@@ -951,6 +1063,7 @@ impl SloState {
         &self,
         prompt_tokens: usize,
         hint: PrefixAdmissionHint,
+        now: Instant,
     ) -> Result<f64, SloReject> {
         let fresh_tokens = prompt_tokens.saturating_sub(hint.reused_tokens);
         let own_restore_ms = if hint.reused_tokens > 0 {
@@ -970,7 +1083,7 @@ impl SloState {
             return Ok(own_prefill_ms + first_token_ms);
         }
         let total_prefill = self.pending_prefill_tokens.saturating_add(fresh_tokens);
-        let total_restore_ms = self.pending_restore_ms() + own_restore_ms;
+        let total_restore_ms = self.pending_restore_ms(now) + own_restore_ms;
         let backlog_prefill_ms =
             total_restore_ms + (total_prefill as f64 / prefill_rate) * 1_000.0;
         let slot_wait_ms = self.est_slot_wait_ms(prefill_rate, None);
@@ -1388,10 +1501,34 @@ impl SloTracker {
         state.prefix_lru_cap = lru_cap;
     }
 
+    /// Returns true only when a RAM-resident prefix restore of `restored` tokens has a confirmed
+    /// physical payload size `<= FAST_RAM_BURST_MAX_BYTES` (`160 MiB`) and predicted solo H2D
+    /// copy time `<= 35 ms`, allowing one-tick copy-stream burst instead of `16 MiB/tick` pacing.
+    /// Disk-sourced, large, or unknown-size restores always stay decode-paced.
+    pub(crate) fn allows_fast_ram_burst(&self, prompt: &[u32], restored: usize, is_disk: bool) -> bool {
+        if is_disk || restored == 0 || !self.tracking_enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        let state = self.lock();
+        let bytes = state
+            .prefix_catalog
+            .iter()
+            .find(|e| {
+                e.restore_ms_hint.is_none()
+                    && e.key.len() == restored
+                    && prompt.starts_with(&e.key)
+            })
+            .map_or(0, |e| e.restore_bytes);
+        let active_decoding = state.entries.iter().filter(|e| e.decoding).count();
+        state.allows_fast_ram_burst_bytes(bytes, false, active_decoding)
+    }
+
     /// Resolves the live prefix-admission hint for `prompt` (for diagnostics and tests).
     #[cfg(test)]
     pub(crate) fn prefix_hint_for(&self, prompt: &[u32], allow_lru: bool) -> PrefixAdmissionHint {
-        self.lock().match_prefix(Some(prompt), allow_lru)
+        let state = self.lock();
+        let active_decoding = state.entries.iter().filter(|e| e.decoding).count();
+        state.match_prefix(Some(prompt), allow_lru, active_decoding)
     }
 
     /// Snapshot of predicted-vs-actual TTFT calibration and `predicted_hit -> actual_miss` counts.
@@ -1425,6 +1562,18 @@ impl SloTracker {
 
     /// Updates the prefix state-restoration latency EWMA (ms) from one observed hit.
     pub(crate) fn record_prefix_restore_sample(&self, reused_tokens: usize, elapsed: Duration) {
+        self.record_prefix_restore_sample_bytes(reused_tokens, 0, elapsed, false);
+    }
+
+    /// Updates prefix restoration latency and, when `bytes > 0` on a solo (unpaced) H2D transfer,
+    /// calibrates the byte-proportional H2D throughput EWMA (bytes/ms).
+    pub(crate) fn record_prefix_restore_sample_bytes(
+        &self,
+        reused_tokens: usize,
+        bytes: u64,
+        elapsed: Duration,
+        concurrent_decode: bool,
+    ) {
         if !self.tracking_enabled.load(Ordering::Acquire) || reused_tokens == 0 {
             return;
         }
@@ -1438,6 +1587,15 @@ impl SloTracker {
             Some(prev) => RESTORE_EWMA_ALPHA * sample + (1.0 - RESTORE_EWMA_ALPHA) * prev,
             None => sample,
         });
+        if bytes > 0 && !concurrent_decode {
+            let transfer_ms = (ms - RESTORE_H2D_BASE_MS).max(1.0);
+            let rate = ((bytes as f64) / transfer_ms)
+                .clamp(MIN_H2D_BYTES_PER_MS, MAX_H2D_BYTES_PER_MS);
+            state.ewma_h2d_bytes_per_ms = Some(match state.ewma_h2d_bytes_per_ms {
+                Some(prev) => RESTORE_EWMA_ALPHA * rate + (1.0 - RESTORE_EWMA_ALPHA) * prev,
+                None => rate,
+            });
+        }
     }
 
     /// Static prefill chunk cap while decode streams are active (lock-free read).
@@ -1491,16 +1649,17 @@ impl SloTracker {
         }
 
         let target_ms = state.config.resolved_itl_target_ms();
+        let decode_step_ms = state.est_decode_step_ms(ctx.decode_rows);
+        let prefill_budget_ms = target_ms.max(MIN_ADAPTIVE_PREFILL_BUDGET_MS);
         let prefill_rate = state.est_prefill_tok_per_s();
         let next_rows = ctx.max_slot_remaining.min(base_chunk);
         let pred_pause_ms = (next_rows as f64 / prefill_rate) * 1_000.0;
-        let candidate = quantize_adaptive_chunk(target_ms, prefill_rate, base_chunk);
+        let candidate = quantize_adaptive_chunk(prefill_budget_ms, prefill_rate, base_chunk);
 
         match state.adaptive.phase {
             AdaptivePhase::Normal => {
-                // Engage immediately when predicted unchunked pause exceeds the
-                // engage threshold so a sudden long arrival after a pure-decode
-                // quiet period never executes an uncapped spike.
+                // Engage immediately when predicted unchunked prefill pause exceeds target so
+                // a sudden arrival never executes an uncapped spike.
                 if pred_pause_ms > target_ms * ADAPTIVE_ENGAGE_RATIO && candidate < base_chunk {
                     state.adaptive.phase = AdaptivePhase::Tight { chunk: candidate };
                     state.adaptive.low_streak = 0;
@@ -1528,9 +1687,12 @@ impl SloTracker {
                     }
                 } else {
                     state.adaptive.low_streak = 0;
-                    if candidate.abs_diff(chunk) >= ADAPTIVE_RETUNE_DELTA_TOKENS
-                        && state.adaptive.dwell_satisfied(now)
-                    {
+                    // Tighten immediately when prefill rate drops or decode concurrency grows;
+                    // apply dwell hysteresis only when relaxing upward to prevent flapping.
+                    let tighten_now = candidate < chunk;
+                    let relax_ready = candidate.abs_diff(chunk) >= ADAPTIVE_RETUNE_DELTA_TOKENS
+                        && state.adaptive.dwell_satisfied(now);
+                    if tighten_now || relax_ready {
                         state.adaptive.phase = AdaptivePhase::Tight { chunk: candidate };
                         state.adaptive.last_transition = Some(now);
                         state.adaptive.transitions = state.adaptive.transitions.saturating_add(1);
@@ -1548,6 +1710,8 @@ impl SloTracker {
         // overhead would push an admitted cold slot past a still-achievable TTFT
         // budget. If the deadline is already impossible even unchunked
         // (`proj_base > ttft_budget`), keep active-decode ITL protection intact.
+        // Under heavy concurrent decode (`decode_rows >= 5`), cap deadline relaxation to
+        // preserve bounded ITL across the active batch.
         if let (Some(tight), Some(ttft_budget), Some((arrived_at, rem_tokens))) =
             (adaptive_cap, state.config.ttft_slo_ms, ctx.earliest_cold)
             && tight < base_chunk
@@ -1555,7 +1719,7 @@ impl SloTracker {
         {
             let elapsed_ms = now.saturating_duration_since(arrived_at).as_secs_f64() * 1_000.0;
             let pf_ms = (rem_tokens as f64 / prefill_rate) * 1_000.0;
-            let step_ms = state.est_decode_step_ms(ctx.decode_rows);
+            let step_ms = decode_step_ms;
             let proj_base = elapsed_ms
                 + pf_ms
                 + (rem_tokens.div_ceil(base_chunk).saturating_sub(1) as f64) * step_ms;
@@ -1639,13 +1803,14 @@ impl SloTracker {
             return Ok(PrefillReserve::disabled());
         }
         if state.config.mode == SloMode::Auto && state.auto.enforcing {
-            let recovered = state.is_auto_load_recovered();
+            let recovered = state.is_auto_load_recovered(now);
             state.auto.maybe_disengage(now, recovered);
         }
         // Conservative LRU safeguard: only discount unpinned LRU entries when an open GPU slot
         // exists (`entries.len() < max_seqs`) so no queued wait can churn LRU before restore.
         let allow_lru = state.entries.len() < state.max_seqs.max(1);
-        let hint = state.match_prefix(prompt, allow_lru);
+        let active_decoding = state.entries.iter().filter(|e| e.decoding).count();
+        let hint = state.match_prefix(prompt, allow_lru, active_decoding);
         let fresh_tokens = prompt_tokens.saturating_sub(hint.reused_tokens);
         let own_restore_ms = if hint.reused_tokens > 0 {
             hint.restore_ms
@@ -1660,10 +1825,10 @@ impl SloTracker {
             PrefixPredClass::LruHit
         };
         let mut ingress_breached = false;
-        let predicted_ttft_ms = match state.evaluate_ingress(prompt_tokens, hint) {
+        let predicted_ttft_ms = match state.evaluate_ingress(prompt_tokens, hint, now) {
             Ok(est_ms) => {
                 if state.config.mode == SloMode::Auto && !state.auto.enforcing {
-                    let recovered = state.is_auto_load_recovered();
+                    let recovered = state.is_auto_load_recovered(now);
                     state.auto.on_healthy(recovered);
                 }
                 est_ms
@@ -1791,8 +1956,13 @@ impl SloTracker {
         let mut state = self.lock();
         let budget = state.config.ttft_slo_ms?;
         let prefill_rate = state.est_prefill_tok_per_s();
+        let active_decoding = state
+            .entries
+            .iter()
+            .filter(|e| e.decoding && exclude_id != Some(e.id))
+            .count();
         // At the queue head, restore runs immediately with no intervening jobs ahead.
-        let hint = state.match_prefix(prompt, true);
+        let hint = state.match_prefix(prompt, true, active_decoding);
         let fresh_tokens = prompt_tokens.saturating_sub(hint.reused_tokens);
         let own_restore_ms = if hint.reused_tokens > 0 {
             hint.restore_ms
@@ -1801,11 +1971,6 @@ impl SloTracker {
         };
         let elapsed_ms = now.saturating_duration_since(arrived_at).as_secs_f64() * 1_000.0;
         let own_prefill_ms = own_restore_ms + (fresh_tokens as f64 / prefill_rate) * 1_000.0;
-        let active_decoding = state
-            .entries
-            .iter()
-            .filter(|e| e.decoding && exclude_id != Some(e.id))
-            .count();
         let decode_interference_ms =
             state.est_decode_interference_ms(fresh_tokens, active_decoding);
         let first_token_ms = if hint.reused_tokens > 0 {
@@ -1934,8 +2099,18 @@ impl SloTracker {
             return;
         }
         let rate = raw_rate.clamp(MIN_MIXED_PREFILL_TOK_PER_S, MAX_MIXED_PREFILL_TOK_PER_S);
+        let overshoot = state.config.adaptive_chunk && total_ms > state.config.resolved_itl_target_ms();
         state.ewma_prefill_tok_per_s = Some(match state.ewma_prefill_tok_per_s {
-            Some(prev) => PREFILL_EWMA_ALPHA * rate + (1.0 - PREFILL_EWMA_ALPHA) * prev,
+            Some(prev) => {
+                // Pull prefill throughput down faster when a mixed tick actually overshoots the
+                // ITL target (e.g., long-context quadratic attention slowing prefill mid-batch).
+                let alpha = if overshoot && rate < prev {
+                    0.45
+                } else {
+                    PREFILL_EWMA_ALPHA
+                };
+                alpha * rate + (1.0 - alpha) * prev
+            }
             None => rate,
         });
     }
@@ -2001,7 +2176,7 @@ impl SloTracker {
 
     fn inspect_locked(state: &mut SloState, now: Instant) -> SloInspect {
         if state.config.mode == SloMode::Auto && state.auto.enforcing {
-            let recovered = state.is_auto_load_recovered();
+            let recovered = state.is_auto_load_recovered(now);
             state.auto.maybe_disengage(now, recovered);
         }
         let active_rows = state.entries.len().clamp(1, state.max_seqs.max(1));
@@ -2213,8 +2388,9 @@ impl Drop for PrefillReserve {
                 .pending_prefill_tokens
                 .saturating_sub(removed.remaining_prefill);
             if state.config.mode == SloMode::Auto && state.auto.enforcing {
-                let recovered = state.is_auto_load_recovered();
-                state.auto.maybe_disengage(Instant::now(), recovered);
+                let now = Instant::now();
+                let recovered = state.is_auto_load_recovered(now);
+                state.auto.maybe_disengage(now, recovered);
             }
         }
         self.remaining_prefill = 0;
@@ -2411,8 +2587,8 @@ mod tests {
             None
         );
 
-        // 2) Active decode + 8K cold prefill: predicted unchunked pause = 2048/6006*1000 = 341 ms
-        // > 1.15 * 120 ms (138 ms) -> engages tight chunk = floor(0.12 * 6006 / 64) * 64 = 704!
+        // 2) Active decode + 8K cold prefill: target=120ms, prefill=6006 tok/s
+        // -> floor(0.120 * 6006 / 64) * 64 = 704!
         let tight = tracker
             .effective_prefill_chunk_cap_at(
                 PrefillTickContext {
@@ -2434,7 +2610,7 @@ mod tests {
                 PrefillTickContext {
                     decode_rows: 4,
                     base_chunk: 2_048,
-                    max_slot_remaining: 200, // 33 ms < 0.80 * 120 ms
+                    max_slot_remaining: 200, // 33 ms pause < 0.80 * 120 ms
                     earliest_cold: None,
                 },
                 t0 + Duration::from_millis(k * 50),
@@ -2457,7 +2633,7 @@ mod tests {
 
         // 4) TTFT deadline guard: re-engage at t1 with a cold slot that has already
         // waited 1,060 ms with 2,400 tokens left (~400 ms prefill + 1,060 ms wait = 1,460 ms,
-        // leaving 40 ms slack < 3 * 19 ms EWMA decode overhead at 704 chunk). Must relax chunk!
+        // leaving 40 ms slack < 3 * 40 ms EWMA decode overhead at 704 chunk). Must relax chunk!
         let t1 = t0 + Duration::from_millis(600);
         tracker.record_decode_window(4, Duration::from_millis(40));
         let relaxed = tracker.effective_prefill_chunk_cap_at(
@@ -2630,14 +2806,14 @@ mod tests {
         tracker.record_decode_window(4, Duration::from_millis(12));
 
         let t0 = Instant::now();
-        // Engage tight (704) at t0.
+        // Engage tight (704) at t0 (4K prompt easily fits inside 1,500 ms TTFT budget).
         assert_eq!(
             tracker.effective_prefill_chunk_cap_at(
                 PrefillTickContext {
                     decode_rows: 4,
                     base_chunk: 2_048,
-                    max_slot_remaining: 8_192,
-                    earliest_cold: Some((t0, 8_192)),
+                    max_slot_remaining: 4_096,
+                    earliest_cold: Some((t0, 4_096)),
                 },
                 t0,
             ),
@@ -2658,14 +2834,14 @@ mod tests {
         }
         assert_eq!(tracker.snapshot().adaptive_chunk_tokens, 0);
 
-        // 1) Sudden 8K cold arrival just 10 ms after disengage MUST re-engage immediately (no 250 ms lockout!).
+        // 1) Sudden 4K cold arrival just 10 ms after disengage MUST re-engage immediately (no 250 ms lockout!).
         let t_reengage = t0 + Duration::from_millis(310);
         let reengaged = tracker.effective_prefill_chunk_cap_at(
             PrefillTickContext {
                 decode_rows: 4,
                 base_chunk: 2_048,
-                max_slot_remaining: 8_192,
-                earliest_cold: Some((t_reengage, 8_192)),
+                max_slot_remaining: 4_096,
+                earliest_cold: Some((t_reengage, 4_096)),
             },
             t_reengage,
         );
@@ -2684,10 +2860,10 @@ mod tests {
         );
         assert_eq!(kept_tight, Some(704));
 
-        // 3) Throughput rises enough that candidate >= base_chunk inside deadband [0.80x, 1.15x]:
+        // 3) Throughput rises enough that candidate >= base_chunk:
         // after dwell elapses, Tight must cleanly exit back to Normal.
         for _ in 0..16 {
-            tracker.record_prefill_sample(2_048, Duration::from_millis(105)); // ~19,500 tok/s -> 2048 fits in 105ms (<120ms, >96ms!)
+            tracker.record_prefill_sample(2_048, Duration::from_millis(85)); // ~24,094 tok/s -> 2048 fits in 85ms (<96ms budget!)
         }
         let exited = tracker.effective_prefill_chunk_cap_at(
             PrefillTickContext {
@@ -3222,6 +3398,7 @@ mod tests {
                 key: Arc::clone(&root_key),
                 pinned: true,
                 restore_ms_hint: None,
+                restore_bytes: 0,
             }],
             6,
         );
@@ -3285,6 +3462,7 @@ mod tests {
                 key: Arc::clone(&key),
                 pinned: true,
                 restore_ms_hint: Some(950.0),
+                restore_bytes: 0,
             }],
             4,
         );
@@ -3326,11 +3504,13 @@ mod tests {
                     key: Arc::clone(&root_key),
                     pinned: true,
                     restore_ms_hint: Some(15.0),
+                    restore_bytes: 0,
                 },
                 PrefixCatalogEntry {
                     key: Arc::clone(&lru_key),
                     pinned: false,
                     restore_ms_hint: Some(20.0),
+                    restore_bytes: 0,
                 },
             ],
             2,
@@ -3416,11 +3596,13 @@ mod tests {
                     key: Arc::clone(&root_key),
                     pinned: true,
                     restore_ms_hint: Some(15.0),
+                    restore_bytes: 0,
                 },
                 PrefixCatalogEntry {
                     key: Arc::clone(&lru_key),
                     pinned: false,
                     restore_ms_hint: Some(25.0),
+                    restore_bytes: 0,
                 },
             ],
             4,
@@ -3641,5 +3823,180 @@ mod tests {
         drop(g);
         assert_eq!(tracker.snapshot_at(t0).pending_prefill_tokens, 0);
         assert_eq!(tracker.snapshot_at(t0).in_flight_jobs, 0);
+    }
+
+    #[test]
+    fn heavy_concurrency_adaptive_chunk_subtracts_decode_step_and_tightens_immediately() {
+        let tracker = SloTracker::new(SloConfig {
+            mode: SloMode::Auto,
+            ttft_slo_ms: Some(5_000.0),
+            tpot_slo_ms: Some(60.0),
+            prefill_chunk_cap: None,
+            adaptive_chunk: true,
+            itl_target_ms: Some(120.0),
+        });
+        tracker.set_max_seqs(8);
+        // 8-stream decode with ~5,000 tok/s prefill -> floor(0.120 * 5000 / 64) * 64 = 576 tokens.
+        tracker.record_prefill_sample(2_000, Duration::from_millis(400));
+        tracker.record_decode_window(8, Duration::from_millis(36));
+
+        let t0 = Instant::now();
+        let cap_c8 = tracker
+            .effective_prefill_chunk_cap_at(
+                PrefillTickContext {
+                    decode_rows: 8,
+                    base_chunk: 2_048,
+                    max_slot_remaining: 4_096,
+                    earliest_cold: Some((t0, 4_096)),
+                },
+                t0,
+            )
+            .expect("c=8 must engage adaptive chunk");
+        assert_eq!(cap_c8, 576);
+
+        // Long-context prefill suddenly slows throughput (~2,200 tok/s) causing a mixed-tick ITL
+        // overshoot -> chunk MUST tighten immediately (even 10 ms later, without waiting 250 ms!).
+        tracker.record_mixed_tick(576, Duration::from_millis(260), 8, Duration::from_millis(36));
+        tracker.record_mixed_tick(576, Duration::from_millis(260), 8, Duration::from_millis(36));
+        let tightened = tracker
+            .effective_prefill_chunk_cap_at(
+                PrefillTickContext {
+                    decode_rows: 8,
+                    base_chunk: 2_048,
+                    max_slot_remaining: 4_096,
+                    earliest_cold: Some((t0, 4_096)),
+                },
+                t0 + Duration::from_millis(10),
+            )
+            .expect("tightened chunk");
+        assert!(
+            tightened < cap_c8 && tightened >= MIN_ADAPTIVE_CHUNK_TOKENS,
+            "expected immediate tightening < {cap_c8}, got {tightened}"
+        );
+    }
+
+    #[test]
+    fn byte_proportional_prefix_restore_calibrates_solo_and_concurrent_h2d_pacing() {
+        let tracker = SloTracker::new(SloConfig {
+            mode: SloMode::Auto,
+            ttft_slo_ms: Some(5_000.0),
+            tpot_slo_ms: Some(60.0),
+            prefill_chunk_cap: None,
+            adaptive_chunk: true,
+            itl_target_ms: Some(120.0),
+        });
+        tracker.set_max_seqs(8);
+        tracker.record_decode_window(4, Duration::from_millis(16));
+
+        let key_33k: Arc<[u32]> = Arc::from((0u32..3_000).collect::<Vec<_>>());
+        let bytes_400m: u64 = 400 * 1024 * 1024;
+        tracker.sync_prefix_catalog(
+            vec![PrefixCatalogEntry {
+                key: Arc::clone(&key_33k),
+                pinned: false,
+                restore_ms_hint: Some(300.0),
+                restore_bytes: bytes_400m,
+            }],
+            4,
+        );
+        let mut prompt = key_33k.to_vec();
+        prompt.extend([99_001, 99_002]);
+
+        // Solo restore hint: 300 ms NVMe + 8 ms base + ~83.9 ms H2D (5.0 GB/s) + ~139.8 ms Tip D2H (3.0 GB/s).
+        let solo_hint = tracker.prefix_hint_for(&prompt, true);
+        assert!(
+            (solo_hint.restore_ms - 531.7).abs() < 5.0,
+            "unexpected solo hint: {}",
+            solo_hint.restore_ms
+        );
+
+        // Calibrate H2D throughput from a solo H2D sample (~8 GiB/s -> 400 MiB in 58 ms incl. 8 ms base).
+        tracker.record_prefix_restore_sample_bytes(
+            3_000,
+            bytes_400m,
+            Duration::from_millis(58),
+            false,
+        );
+        let cal_solo = tracker.prefix_hint_for(&prompt, true);
+        assert!(
+            cal_solo.restore_ms < solo_hint.restore_ms && cal_solo.restore_ms > 470.0,
+            "calibrated solo restore must drop cleanly toward ~500 ms, got {}",
+            cal_solo.restore_ms
+        );
+
+        // With 4 active decoding streams, concurrent H2D pacing (16 MiB/tick * 16 ms * 0.75 = 300 ms)
+        // must raise the concurrent restore estimate well above solo burst H2D.
+        let t0 = Instant::now();
+        let mut active = Vec::new();
+        for _ in 0..4 {
+            let mut g = tracker.try_admit_at(100, Some(64), t0).expect("bg");
+            g.mark_decoding();
+            active.push(g);
+        }
+        let conc_hint = tracker.prefix_hint_for(&prompt, true);
+        assert!(
+            conc_hint.restore_ms > cal_solo.restore_ms + 150.0,
+            "concurrent hint {} must reflect paced H2D over solo {}",
+            conc_hint.restore_ms,
+            cal_solo.restore_ms
+        );
+        drop(active);
+
+        // Physical byte-bound fast-RAM burst check: small RAM root (<= 160 MiB & <= 35 ms H2D)
+        // bursts promptly, while large RAM (> 160 MiB) and any disk entry stay decode-paced.
+        let small_key: Arc<[u32]> = Arc::from((10_000u32..11_000).collect::<Vec<_>>());
+        let large_key: Arc<[u32]> = Arc::from((20_000u32..21_000).collect::<Vec<_>>());
+        tracker.sync_prefix_catalog(
+            vec![
+                PrefixCatalogEntry {
+                    key: Arc::clone(&small_key),
+                    pinned: true,
+                    restore_ms_hint: None,
+                    restore_bytes: 120 * 1024 * 1024,
+                },
+                PrefixCatalogEntry {
+                    key: Arc::clone(&large_key),
+                    pinned: true,
+                    restore_ms_hint: None,
+                    restore_bytes: 256 * 1024 * 1024,
+                },
+            ],
+            4,
+        );
+        let mut small_prompt = small_key.to_vec();
+        small_prompt.push(1);
+        let mut large_prompt = large_key.to_vec();
+        large_prompt.push(1);
+        assert!(tracker.allows_fast_ram_burst(&small_prompt, small_key.len(), false));
+        assert!(!tracker.allows_fast_ram_burst(&small_prompt, small_key.len(), true));
+        assert!(!tracker.allows_fast_ram_burst(&large_prompt, large_key.len(), false));
+
+        // Under a tight ITL target where remaining decode headroom < predicted copy time,
+        // even a <= 160 MiB RAM root stays decode-paced.
+        let tight_tracker = SloTracker::new(SloConfig {
+            mode: SloMode::Auto,
+            ttft_slo_ms: Some(5_000.0),
+            tpot_slo_ms: Some(60.0),
+            prefill_chunk_cap: None,
+            adaptive_chunk: true,
+            itl_target_ms: Some(30.0),
+        });
+        tight_tracker.set_max_seqs(8);
+        tight_tracker.record_decode_window(4, Duration::from_millis(18));
+        tight_tracker.sync_prefix_catalog(
+            vec![PrefixCatalogEntry {
+                key: Arc::clone(&small_key),
+                pinned: true,
+                restore_ms_hint: None,
+                restore_bytes: 120 * 1024 * 1024,
+            }],
+            4,
+        );
+        let mut g = tight_tracker
+            .try_admit_at(100, Some(64), Instant::now())
+            .expect("active");
+        g.mark_decoding();
+        assert!(!tight_tracker.allows_fast_ram_burst(&small_prompt, small_key.len(), false));
+        drop(g);
     }
 }

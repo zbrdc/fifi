@@ -34,6 +34,9 @@ struct Slot<S> {
     job: Job,
     cursor: usize,
     points: VecDeque<(usize, SaveKind)>,
+    /// Deferred prefix save point waiting for its own tick so synchronous D2H snapshot export
+    /// never stacks on top of a prefill piece while active decoders are waiting on ITL.
+    pending_save: Option<(usize, SaveKind)>,
     usage: JobUsage,
     ready: bool,
     finished: bool,
@@ -57,7 +60,9 @@ struct Slot<S> {
 
 impl<S> Slot<S> {
     fn can_start_decode(&self) -> bool {
-        self.cursor == self.job.prompt.len() && !self.job.generation.cancel.load(Ordering::SeqCst)
+        self.cursor == self.job.prompt.len()
+            && self.pending_save.is_none()
+            && !self.job.generation.cancel.load(Ordering::SeqCst)
     }
 }
 
@@ -405,23 +410,35 @@ fn remove_cancelled<E: ExecutorOps>(
 
 /// Finalizes a slot's boundary, save points, cursor, and usage after either synchronous or
 /// asynchronous prefix restoration completes.
+#[allow(clippy::too_many_arguments)]
 fn finish_slot_after_restore<E: ExecutorOps>(
     executor: &mut E,
     slot: &mut Slot<E::Session>,
     restored: usize,
     restore_elapsed: Duration,
+    h2d_only: bool,
+    concurrent_decode: bool,
     prefix: Option<crate::sched::job::PrefixReport>,
     prefill_chunk: usize,
     shared: &Shared,
 ) -> Result<(), EngError> {
-    if restored > 0
-        && prefix
+    if restored > 0 {
+        let is_disk = prefix
             .as_ref()
-            .is_none_or(|p| p.tier.source != crate::sched::job::PrefixSource::Disk)
-    {
-        shared
-            .slo
-            .record_prefix_restore_sample(restored, restore_elapsed);
+            .is_some_and(|p| p.tier.source == crate::sched::job::PrefixSource::Disk);
+        if h2d_only {
+            let bytes = prefix.as_ref().map_or(0, |p| p.tier.disk_bytes);
+            shared.slo.record_prefix_restore_sample_bytes(
+                restored,
+                bytes,
+                restore_elapsed,
+                concurrent_decode,
+            );
+        } else if !is_disk {
+            shared
+                .slo
+                .record_prefix_restore_sample(restored, restore_elapsed);
+        }
     }
     sync_prefix_catalog(shared, executor);
     if restored >= slot.job.prompt.len() {
@@ -456,6 +473,7 @@ fn finish_slot_after_restore<E: ExecutorOps>(
     // A restart re-feeds from the cursor, so the piece count keeps only the run that
     // served the prompt, never the aborted attempt's pieces (mirrors the single worker).
     slot.usage.prefill_pieces = PrefillPieces::default();
+    slot.pending_save = None;
     slot.cursor = restored;
     slot.ready = false;
     Ok(())
@@ -485,13 +503,13 @@ fn setup_slot_inner<E: ExecutorOps>(
     shared: &Shared,
     allow_async_h2d: bool,
 ) -> Result<Option<(usize, Instant)>, EngError> {
+    let restore_started = Instant::now();
     executor.reset_for_request(
         &mut slot.session,
         slot.job.prompt.len(),
         slot.job.generation.remaining_tokens(),
         slot.job.prefix_boundary.is_some(),
     )?;
-    let restore_started = Instant::now();
     if allow_async_h2d
         && slot.job.prefix_boundary.is_some()
         && let Some(restored) = executor.begin_async_h2d_restore(
@@ -519,6 +537,8 @@ fn setup_slot_inner<E: ExecutorOps>(
         slot,
         restored,
         restore_elapsed,
+        false,
+        false,
         prefix,
         prefill_chunk,
         shared,
@@ -563,6 +583,7 @@ fn build_slot<E: ExecutorOps>(
         job,
         cursor: 0,
         points: VecDeque::new(),
+        pending_save: None,
         usage: JobUsage {
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -700,11 +721,15 @@ fn piece_rows<E: ExecutorOps>(
 }
 
 /// Feeds one whole piece of the slot, respecting the executor's piece limit and save points.
+/// When `defer_save` is true (active decoders are running under adaptive ITL protection), a save
+/// point reached below `prompt.len()` is parked in `slot.pending_save` to run on the next tick
+/// instead of stacking a synchronous D2H snapshot export on top of this tick's prefill piece.
 fn prefill<E: ExecutorOps>(
     executor: &mut E,
     slot: &mut Slot<E::Session>,
     prefill_chunk: usize,
     shared: &Shared,
+    defer_save: bool,
 ) -> Result<(), EngError> {
     let rows = piece_rows(executor, slot, prefill_chunk)?;
     let end = slot.cursor + rows;
@@ -730,8 +755,13 @@ fn prefill<E: ExecutorOps>(
         refresh_report(executor, slot);
         return Ok(());
     }
-    if let Some((_, kind)) = slot.points.pop_front_if(|point| point.0 == end) {
-        let span_toks = span(&slot.job.prompt, 0, end)?;
+    if let Some((at, kind)) = slot.points.pop_front_if(|point| point.0 == end) {
+        if defer_save && at < slot.job.prompt.len() {
+            slot.pending_save = Some((at, kind));
+            refresh_report(executor, slot);
+            return Ok(());
+        }
+        let span_toks = span(&slot.job.prompt, 0, at)?;
         super::run_save_point(
             executor,
             &slot.session,
@@ -761,19 +791,21 @@ fn prefill<E: ExecutorOps>(
 }
 
 /// Feeds up to `pieces` whole pieces of one slot's prompt. It stops when they are fed, the prompt
-/// is whole, the slot is cancelled, or a piece feeds nothing.
+/// is whole, the slot is cancelled, a deferred save point is parked, or a piece feeds nothing.
 fn prefill_pieces<E: ExecutorOps>(
     executor: &mut E,
     slot: &mut Slot<E::Session>,
     prefill_chunk: usize,
     pieces: usize,
     shared: &Shared,
+    defer_save: bool,
 ) -> Result<(), EngError> {
     for _ in 0..pieces {
         let before = slot.cursor;
-        prefill(executor, slot, prefill_chunk, shared)?;
+        prefill(executor, slot, prefill_chunk, shared, defer_save)?;
         if slot.cursor == before
             || slot.cursor == slot.job.prompt.len()
+            || slot.pending_save.is_some()
             || slot.job.generation.cancel.load(Ordering::SeqCst)
         {
             break;
@@ -882,6 +914,7 @@ fn work_loop<E: ExecutorOps>(
         // 1. Advance any active incremental copy-stream H2D restore (bounded per-tick slice
         //    while decode streams are active; full blocking burst when solo so TTFT has zero
         //    regression).
+        let mut tick_admit_wall = Duration::ZERO;
         if let Some(mut h2d) = h2d_restoring.take() {
             if h2d.slot.job.generation.cancel.load(Ordering::SeqCst) {
                 executor.abort_async_h2d_restore(&mut h2d.slot.session);
@@ -897,6 +930,7 @@ fn work_loop<E: ExecutorOps>(
                 } else {
                     CONCURRENT_H2D_CHUNKS_PER_TICK
                 };
+                let step_t0 = Instant::now();
                 match executor.step_async_h2d_restore(&mut h2d.slot.session, max_chunks, solo) {
                     Ok(true) => {
                         let prefix = h2d.slot.usage.prefix.take();
@@ -906,11 +940,14 @@ fn work_loop<E: ExecutorOps>(
                             &mut h2d.slot,
                             h2d.restored,
                             elapsed,
+                            true,
+                            !solo,
                             prefix,
                             prefill_chunk,
                             shared,
                         ) {
                             Ok(()) => {
+                                tick_admit_wall += step_t0.elapsed();
                                 shared.admission.record_admitted();
                                 drop(h2d.ticket);
                                 h2d.reserve.reconcile_after_restore(
@@ -1133,9 +1170,16 @@ fn work_loop<E: ExecutorOps>(
         }
         // Bound queue polling as well as live sessions. A stream of cancelled submissions
         // must not starve the jobs already decoding.
+        let had_ready_decoders = slots.iter().any(|slot| slot.ready);
         for _ in 0..QUEUE_CAPACITY {
             let active_total = slots.len() + usize::from(h2d_restoring.is_some());
             if active_total >= max_seqs {
+                break;
+            }
+            // While decoders are active and an incremental copy-stream H2D restore is already in
+            // flight, wait for it to finish before admitting another GPU session instead of
+            // falling back to blocking synchronous restore_prefix on the decode thread.
+            if had_ready_decoders && h2d_restoring.is_some() {
                 break;
             }
             // Priority order:
@@ -1307,6 +1351,7 @@ fn work_loop<E: ExecutorOps>(
             let cancel = Arc::clone(&job.generation.cancel);
             let prompt_len = prompt_tokens(&job.prompt);
             let allow_async_h2d = h2d_restoring.is_none();
+            let admit_t0 = Instant::now();
             match admit(
                 executor,
                 &mut pool,
@@ -1316,6 +1361,7 @@ fn work_loop<E: ExecutorOps>(
                 allow_async_h2d,
             ) {
                 Ok(BuiltSlot::Ready(mut slot)) => {
+                    tick_admit_wall += admit_t0.elapsed();
                     shared.admission.record_admitted();
                     drop(ticket);
                     reserve.reconcile_after_restore(slot.job.prompt.len(), slot.cursor);
@@ -1327,16 +1373,31 @@ fn work_loop<E: ExecutorOps>(
                     restored,
                     restore_started,
                 }) => {
-                    // Kick off the first copy-stream slice right away (full burst if solo so
-                    // Phase B TTFT has zero extra latency; 2x8 MiB slice if streams are decoding).
+                    // Kick off the first copy-stream slice right away:
+                    // - full burst when solo (zero Phase B TTFT overhead) or when the matched
+                    //   RAM-resident snapshot fits within the physical byte/copy-time burst
+                    //   ceiling (`<= 160 MiB` and `<= 35 ms` predicted H2D), so small RAM roots
+                    //   never serialize c=8 Wave-0 bursts behind 16 MiB/tick pacing;
+                    // - bounded 2x8 MiB per-tick slice for disk-sourced or large RAM restores
+                    //   while other streams are actively decoding.
                     let solo = slots.is_empty();
-                    let max_chunks = if solo {
+                    let is_disk = slot
+                        .usage
+                        .prefix
+                        .as_ref()
+                        .is_some_and(|p| p.tier.source == crate::sched::job::PrefixSource::Disk);
+                    let burst = solo
+                        || shared
+                            .slo
+                            .allows_fast_ram_burst(&slot.job.prompt, restored, is_disk);
+                    let max_chunks = if burst {
                         usize::MAX
                     } else {
                         CONCURRENT_H2D_CHUNKS_PER_TICK
                     };
-                    match executor.step_async_h2d_restore(&mut slot.session, max_chunks, solo) {
+                    match executor.step_async_h2d_restore(&mut slot.session, max_chunks, burst) {
                         Ok(true) => {
+                            tick_admit_wall += admit_t0.elapsed();
                             let prefix = slot.usage.prefix.take();
                             let elapsed = restore_started.elapsed();
                             match finish_slot_after_restore(
@@ -1344,6 +1405,8 @@ fn work_loop<E: ExecutorOps>(
                                 &mut slot,
                                 restored,
                                 elapsed,
+                                true,
+                                !burst,
                                 prefix,
                                 prefill_chunk,
                                 shared,
@@ -1355,6 +1418,12 @@ fn work_loop<E: ExecutorOps>(
                                         .reconcile_after_restore(slot.job.prompt.len(), slot.cursor);
                                     slot.reserve = reserve;
                                     slots.push(slot);
+                                    if had_ready_decoders
+                                        && shared.slo.adaptive_enabled()
+                                        && tick_admit_wall >= Duration::from_millis(25)
+                                    {
+                                        break;
+                                    }
                                 }
                                 Err(error) => {
                                     if matches!(error, EngError::Backend { .. }) {
@@ -1535,12 +1604,105 @@ fn work_loop<E: ExecutorOps>(
             .unwrap_or(active_chunk)
             .min(active_chunk);
         let fifo_cold = decode_rows > 0 && chunk_cap.is_some();
-        let grants = if prompt_slots == 0 {
+        // Flush any deferred prefix save point on its own tick before feeding new prefill pieces.
+        // When active decoders are waiting (`decode_rows > 0`), running one deferred save (or a
+        // heavy admission/H2D tick >= 25 ms) without stacking a prefill piece keeps tick ITL
+        // bounded while preserving every exact save point.
+        let mut save_consumed_tick = decode_rows > 0
+            && shared.slo.adaptive_enabled()
+            && tick_admit_wall >= Duration::from_millis(25);
+        let mut save_idx = 0;
+        while save_idx < slots.len() && !save_consumed_tick {
+            if !slots[save_idx].ready && slots[save_idx].pending_save.is_some() {
+                if remove_cancelled(executor, &mut slots, save_idx, shared, &mut pool) {
+                    continue;
+                }
+                let (at, kind) = slots[save_idx].pending_save.take().expect("pending_save");
+                let called = Instant::now();
+                let save_res = span(&slots[save_idx].job.prompt, 0, at).and_then(|span_toks| {
+                    super::run_save_point(
+                        executor,
+                        &slots[save_idx].session,
+                        span_toks,
+                        kind,
+                        slots[save_idx].retried,
+                        &slots[save_idx].job.generation.cancel,
+                    )
+                });
+                tick.executor_call(called);
+                match save_res {
+                    Ok(_) => {
+                        sync_prefix_catalog(shared, executor);
+                        refresh_report(executor, &mut slots[save_idx]);
+                        if decode_rows > 0 {
+                            save_consumed_tick = true;
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        if matches!(error, EngError::Backend { .. }) {
+                            native_failed(shared, jobs, &error);
+                            return;
+                        }
+                        let slot = slots.remove(save_idx);
+                        send_terminal(&slot.job.events, JobEvent::Error(error));
+                        unregister(shared, &slot.job);
+                        park_and_give(
+                            executor,
+                            &mut pool,
+                            slot.session,
+                            ParkReason::Cancelled,
+                            &slot.job.generation.cancel,
+                        );
+                        continue;
+                    }
+                }
+            }
+            save_idx += 1;
+        }
+        let prompt_slots = slots.iter().filter(|s| !s.ready).count();
+        let defer_save = decode_rows > 0 && shared.slo.adaptive_enabled();
+        let grants = if prompt_slots == 0 || save_consumed_tick {
             Vec::new()
         } else if fifo_cold {
-            let total = (prompt_rows / piece.max(1)).max(1);
+            // Shortest-Remaining-Prefill-First (SRPT) with starvation protection: let short
+            // prefix-hit suffixes (e.g., 5-250 fresh tokens) finish immediately instead of
+            // sitting behind a 5K+ cold prompt for seconds, while aging out any older cold
+            // slot that has waited >= 2,000 ms so long cold prompts never starve.
+            let now = Instant::now();
+            let mut order: Vec<(usize, usize, Duration)> = slots
+                .iter()
+                .filter(|s| !s.ready)
+                .enumerate()
+                .map(|(cold_idx, s)| {
+                    (
+                        cold_idx,
+                        s.job.prompt.len().saturating_sub(s.cursor),
+                        now.saturating_duration_since(s.job.arrived_at),
+                    )
+                })
+                .collect();
+            let aged_starved = order
+                .iter()
+                .any(|&(_, _, age)| age >= Duration::from_millis(2_000));
+            if !aged_starved {
+                order.sort_by_key(|&(idx, rem, _)| (rem, idx));
+            }
             let mut g = vec![0usize; prompt_slots];
-            g[0] = total;
+            let mut budget_left = prompt_rows.max(1);
+            for (cold_idx, rem, _) in order {
+                if budget_left == 0 {
+                    break;
+                }
+                let need_pieces = rem.div_ceil(piece.max(1)).max(1);
+                let afford_pieces = (budget_left / piece.max(1)).max(usize::from(g.iter().all(|&x| x == 0)));
+                let give = need_pieces.min(afford_pieces);
+                if give > 0 {
+                    g[cold_idx] = give;
+                    let used_rows = rem.min(give * piece.max(1));
+                    budget_left = budget_left.saturating_sub(used_rows);
+                }
+            }
             g
         } else {
             piece_grants(
@@ -1556,7 +1718,7 @@ fn work_loop<E: ExecutorOps>(
             turn = turn.wrapping_add(1);
         }
         let mut index = 0;
-        while index < slots.len() {
+        while index < slots.len() && !save_consumed_tick {
             if !slots[index].ready {
                 // A shutdown is seen between pieces; a cancelled slot is seen before its own.
                 if shared.stop.load(Ordering::SeqCst) {
@@ -1573,8 +1735,14 @@ fn work_loop<E: ExecutorOps>(
                 }
                 let cursor = slots[index].cursor;
                 let called = Instant::now();
-                let result =
-                    prefill_pieces(executor, &mut slots[index], active_chunk, pieces, shared);
+                let result = prefill_pieces(
+                    executor,
+                    &mut slots[index],
+                    active_chunk,
+                    pieces,
+                    shared,
+                    defer_save,
+                );
                 let pf_elapsed = called.elapsed();
                 tick.executor_call(called);
                 if result.is_ok() {

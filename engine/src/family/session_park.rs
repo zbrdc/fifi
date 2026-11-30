@@ -2364,6 +2364,7 @@ pub(crate) fn merge_park_catalog(
                 key,
                 pinned,
                 restore_ms_hint: Some(ms),
+                restore_bytes: 0,
             });
         }
     }

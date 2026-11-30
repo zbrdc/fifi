@@ -785,6 +785,11 @@ impl KvDisk {
         self.shared.lock().quota
     }
 
+    /// Startup O_DIRECT probe throughput (bytes/sec) measured when this cache opened.
+    pub(crate) fn probe_rate(&self) -> f64 {
+        self.probe_rate
+    }
+
     /// Entries removed to stay inside the quota since open.
     pub(crate) fn evicted(&self) -> u64 {
         self.shared.lock().evicted
