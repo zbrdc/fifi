@@ -118,19 +118,11 @@ pub(crate) fn async_disk_promote_enabled() -> bool {
 pub(crate) enum AsyncDiskPromoteStart {
     /// No background disk read is needed (or async promotion is off); proceed synchronously.
     NotNeeded,
-    /// Another background disk read is already in flight; caller should wait and retry.
+    /// Concurrent reader cap reached, same prefix is already loading, or combined landing
+    /// memory exceeds host room; caller should wait and retry.
     Busy,
-    /// Background NVMe read + SHA-256 verification has started.
-    Started,
-}
-
-/// Outcome of polling an active asynchronous background NVMe promotion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AsyncDiskPromotePoll {
-    /// Background NVMe read + verification is still running.
-    Pending,
-    /// Finished (either promoted into host `PrefixStore` or fell back on miss/corrupt/cancel).
-    Ready,
+    /// Background NVMe read + SHA-256 verification has started under this opaque promotion ID.
+    Started(u64),
 }
 
 /// The calls the engine worker makes on an executor, in the worker's call order. `check_prompt`
@@ -392,11 +384,17 @@ pub(crate) trait ExecutorOps {
     ) -> AsyncDiskPromoteStart {
         AsyncDiskPromoteStart::NotNeeded
     }
-    /// Non-blocking poll of an in-flight asynchronous NVMe promotion.
-    fn poll_async_disk_promote(&mut self) -> AsyncDiskPromotePoll {
-        AsyncDiskPromotePoll::Ready
+    /// Non-blocking poll across all active asynchronous NVMe promotions, returning every
+    /// completed `(promote_id, promoted_ok)`.
+    fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
+        Vec::new()
     }
-    /// Cancels any in-flight asynchronous NVMe promotion cleanly without deleting valid entries.
+    /// Cancels one active asynchronous NVMe promotion by `promote_id`, leaving any other
+    /// concurrent promotion running cleanly.
+    fn cancel_async_disk_promote_id(&mut self, _id: u64) {
+        self.cancel_async_disk_promote();
+    }
+    /// Cancels all in-flight asynchronous NVMe promotions cleanly without deleting valid entries.
     fn cancel_async_disk_promote(&mut self) {}
     /// Starts an incremental copy-stream H2D prefix restore directly into `st`'s inactive device
     /// buffers, returning `Ok(Some(covered))` when an async H2D restore is active or `Ok(None)`

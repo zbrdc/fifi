@@ -1896,8 +1896,12 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::start_async_disk_promote(&mut self.step, prompt, tip, cancel)
     }
 
-    fn poll_async_disk_promote(&mut self) -> crate::family::executor::AsyncDiskPromotePoll {
-        ExecutorOps::poll_async_disk_promote(&mut self.step)
+    fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
+        ExecutorOps::poll_async_disk_promotes(&mut self.step)
+    }
+
+    fn cancel_async_disk_promote_id(&mut self, id: u64) {
+        ExecutorOps::cancel_async_disk_promote_id(&mut self.step, id);
     }
 
     fn cancel_async_disk_promote(&mut self) {

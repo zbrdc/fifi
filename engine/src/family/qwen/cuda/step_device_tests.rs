@@ -6133,7 +6133,7 @@ fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
 #[ignore = "requires SENSENOVA_GGUF and NVMe scratch directory on GPU"]
 fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
     use crate::family::kv_disk::{
-        AsyncPromotePoll, AsyncPromoteStart, HostStoreDisk, PUMP_IDLE_BYTES, Resolved, free_bytes,
+        AsyncPromoteStart, HostStoreDisk, PUMP_IDLE_BYTES, Resolved, free_bytes,
     };
     use crate::family::sampler::{Sampler, SamplingParams};
     use crate::family::session::{
@@ -6924,23 +6924,25 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         // 3B. Off-thread O_DIRECT NVMe promotion of Tip@ctx concurrent with Session A decode.
         let cancel = Arc::new(AtomicBool::new(false));
         let nvme_t0 = Instant::now();
-        let started = disk.begin_async_promote(
+        let AsyncPromoteStart::Started(promote_id) = disk.begin_async_promote(
             &family,
             &store,
             &path,
             &tip_followup,
             Arc::clone(&cancel),
-        );
-        assert_eq!(started, AsyncPromoteStart::Started);
+        ) else {
+            panic!("expected async NVMe promote of Tip@ctx to start");
+        };
         let mut nvme_read_itls = Vec::new();
         loop {
             step_sess_a(&mut card, &mut tok_a, &mut sampler_a, &mut nvme_read_itls);
-            match disk.poll_async_promote(&mut family, &mut store, &path) {
-                AsyncPromotePoll::Pending => {}
-                AsyncPromotePoll::Done(ok) => {
-                    assert!(ok, "async NVMe promote of Tip@ctx must succeed");
-                    break;
-                }
+            if let Some((_, ok)) = disk
+                .poll_async_promotes(&mut family, &mut store, &path)
+                .into_iter()
+                .find(|&(id, _)| id == promote_id)
+            {
+                assert!(ok, "async NVMe promote of Tip@ctx must succeed");
+                break;
             }
         }
         let tip_nvme_promote_ms = nvme_t0.elapsed().as_secs_f64() * 1000.0;

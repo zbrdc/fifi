@@ -640,6 +640,16 @@ impl LoopStep<'_> {
         snap: &StateSnapshot,
     ) -> Result<crate::family::step::state::AsyncSnapshotImport, EngError> {
         let imp = part.state.begin_cuda_snapshot_import_async(snap)?;
+        // Order copy_stream after any queued resize/reset (cuMemsetD8Async) on self.stream
+        // targeting `part.state` (GPU-side wait, zero host stall) to prevent a WAW hazard
+        // where a delayed compute-stream reset overwrites copy-stream H2D writes.
+        if let (Some(copy_stream), Some(handoff)) = (
+            self.copy_stream.borrow().as_ref(),
+            self.copy_handoff.borrow().as_ref(),
+        ) {
+            self.stream.record(handoff)?;
+            copy_stream.wait(handoff)?;
+        }
         self.snapshot_stage_busy.set(true);
         Ok(imp)
     }

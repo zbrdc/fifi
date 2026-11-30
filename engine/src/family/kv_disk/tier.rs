@@ -32,6 +32,62 @@ const QUEUE_DEPTH: usize = 2;
 const WRITE_FAILURES_BEFORE_PAUSE: u32 = 3;
 /// How long the tier stays away from the disk after those failures.
 const WRITE_PAUSE: Duration = Duration::from_secs(600);
+/// Rolling window for detecting disk-cache write/eviction thrashing.
+const THRASH_WINDOW: Duration = Duration::from_secs(60);
+/// Cooldown applied to background (`Watermark`/`Budget`) spills when eviction-storm thrashing fires.
+const THRASH_COOLDOWN: Duration = Duration::from_secs(30);
+/// Evictions within `THRASH_WINDOW` alongside `> quota / 2` written bytes that trigger cooldown.
+const THRASH_EVICTION_THRESHOLD: u64 = 4;
+/// Minimum write throughput (50 MiB/s) required to allow background `Periodic` spills; slower or
+/// severely throttled drives skip periodic intermediates and persist tips only.
+const SLOW_DISK_PERIODIC_FLOOR_BPS: f64 = 50.0 * 1024.0 * 1024.0;
+/// Minimum startup probe throughput (100 MiB/s) required to report a drive healthy for default-on.
+const HEALTHY_DEFAULT_PROBE_FLOOR_BPS: f64 = 100.0 * 1024.0 * 1024.0;
+
+#[derive(Default)]
+struct ThrashGuard {
+    /// Rolling `(when, written_bytes, evicted_entries)` samples for background spills.
+    events: std::collections::VecDeque<(Instant, u64, u64)>,
+    cooldown_until: Option<Instant>,
+}
+
+impl ThrashGuard {
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(at, _, _)) = self.events.front() {
+            if now.saturating_duration_since(at) > THRASH_WINDOW {
+                self.events.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn in_cooldown(&mut self, now: Instant) -> bool {
+        match self.cooldown_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.cooldown_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record(&mut self, now: Instant, written_bytes: u64, evicted: u64, quota: u64) -> bool {
+        self.prune(now);
+        self.events.push_back((now, written_bytes, evicted));
+        if quota == 0 || self.cooldown_until.is_some_and(|u| now < u) {
+            return false;
+        }
+        let total_evicted: u64 = self.events.iter().map(|e| e.2).sum();
+        let total_written: u64 = self.events.iter().map(|e| e.1).sum();
+        if total_evicted >= THRASH_EVICTION_THRESHOLD && total_written > quota / 2 {
+            self.cooldown_until = Some(now + THRASH_COOLDOWN);
+            return true;
+        }
+        false
+    }
+}
 
 /// Why an entry goes to disk. The disk is used only when pinned memory is short.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +178,9 @@ pub(crate) struct Counters {
     pub(crate) stop: Spilled,
     /// Spills dropped before they were written: their slot was needed by a save.
     pub(crate) dropped: u64,
+    /// Background spills skipped by anti-thrash guardrails (high quota, slow drive, high overlap,
+    /// or eviction-storm cooldown).
+    pub(crate) throttled: u64,
     pub(crate) saved: u64,
     pub(crate) skipped: u64,
     pub(crate) failed: u64,
@@ -143,11 +202,16 @@ pub(crate) struct DiskTier {
     /// The retained slots of the pinned pool, which set the watermark.
     pub(crate) retained: usize,
     pub(crate) hit: Option<Hit>,
+    /// Bounded queue of recent disk hits so concurrent promotions never clobber each other's
+    /// telemetry before their matching `restore_report` consumes them.
+    recent_hits: Vec<Hit>,
     pub(crate) counters: Counters,
     /// Writes that failed one after another since the last one that worked.
     failures: u32,
     /// While set and in the future, nothing is queued: the disk refused several writes in a row.
     paused_until: Option<Instant>,
+    /// Sliding-window anti-thrash guard for background spills.
+    thrash: ThrashGuard,
 }
 
 impl DiskTier {
@@ -161,10 +225,41 @@ impl DiskTier {
             inflight: Vec::new(),
             retained,
             hit: None,
+            recent_hits: Vec::new(),
             counters: Counters::default(),
             failures: 0,
             paused_until: None,
+            thrash: ThrashGuard::default(),
         }
+    }
+
+    pub(crate) fn record_hit(&mut self, hit: Hit) {
+        self.hit = Some(hit);
+        if self.recent_hits.len() >= 16 {
+            self.recent_hits.remove(0);
+        }
+        self.recent_hits.push(hit);
+    }
+
+    pub(crate) fn take_hit(&mut self, covered: usize) -> Option<Hit> {
+        if let Some(pos) = self.recent_hits.iter().position(|h| h.key_len == covered) {
+            let hit = self.recent_hits.remove(pos);
+            if self.hit.is_some_and(|h| h.key_len == covered) {
+                self.hit = self.recent_hits.last().copied();
+            }
+            return Some(hit);
+        }
+        self.hit.take().filter(|h| h.key_len == covered)
+    }
+
+    /// Whether this drive meets the healthy throughput and state thresholds for default-on
+    /// disk caching (probe rate >= 150 MiB/s, non-zero quota, not paused or thrash-throttled).
+    pub(crate) fn is_healthy_for_default_enable(&mut self) -> bool {
+        let now = Instant::now();
+        self.cache.quota_bytes() > 0
+            && self.cache.probe_rate() >= HEALTHY_DEFAULT_PROBE_FLOOR_BPS
+            && !self.paused(now)
+            && !self.thrash.in_cooldown(now)
     }
 
     /// Whether the tier is staying away from the disk at `now`. The pause ends by itself.
@@ -252,6 +347,15 @@ impl DiskTier {
                     };
                     spilled.entries += 1;
                     spilled.bytes += bytes;
+                    if why != Reason::Stop {
+                        let quota = self.cache.quota_bytes();
+                        if self.thrash.record(Instant::now(), bytes, 0, quota) {
+                            eprintln!(
+                                "{label}: kv disk anti-thrash: pausing background spills for {} s after heavy churn",
+                                THRASH_COOLDOWN.as_secs()
+                            );
+                        }
+                    }
                     eprintln!(
                         "{label}: kv disk saved {positions} positions, {bytes} B ({}), {ms:.1} ms; to disk so far: {}",
                         why.name(),
@@ -300,6 +404,15 @@ impl DiskTier {
                         self.inflight.push((job.id(), held.reason));
                         let evicted = self.cache.evicted() - evicted_before;
                         if evicted > 0 {
+                            if held.reason != Reason::Stop {
+                                let quota = self.cache.quota_bytes();
+                                if self.thrash.record(Instant::now(), 0, evicted, quota) {
+                                    eprintln!(
+                                        "{label}: kv disk anti-thrash: pausing background spills for {} s after eviction storm",
+                                        THRASH_COOLDOWN.as_secs()
+                                    );
+                                }
+                            }
                             eprintln!(
                                 "{label}: kv disk quota: {evicted} least recently used entries removed to make room for {} positions",
                                 held.positions
@@ -540,6 +653,52 @@ impl DiskTier {
             || self.cache.has_exact(key)
     }
 
+    /// Evaluates anti-thrash admission rules for background (`Watermark`/`Budget`) spills.
+    /// Graceful-stop (`Reason::Stop`) tip writes are never throttled.
+    fn should_throttle_background_spill(&mut self, offer: &Held, now: Instant) -> bool {
+        if offer.reason == Reason::Stop {
+            return false;
+        }
+        // 1. Eviction-storm cooldown brake.
+        if self.thrash.in_cooldown(now) {
+            return true;
+        }
+        if offer.capture != Capture::Tip {
+            // 2. Tip-first filter when disk quota is >= 75% utilized: never evict hot tips for
+            //    short-lived periodic intermediates.
+            let quota = self.cache.quota_bytes();
+            let used = self.cache.used_bytes();
+            if quota > 0 && used.saturating_mul(4) >= quota.saturating_mul(3) {
+                return true;
+            }
+            // 3. Slow/nearly-full drive filter: skip periodic spills below 100 MiB/s write rate.
+            if self.cache.write_rate().0 < SLOW_DISK_PERIODIC_FLOOR_BPS {
+                return true;
+            }
+            // 4. >= 90% prefix overlap deduplication: skip redundant periodic writes when an
+            //    already-persisted prefix covers at least 90% of this snapshot's tokens.
+            let covered = self.cache.longest_stored_prefix_len(&offer.key);
+            if covered > 0 && covered.saturating_mul(10) >= offer.key.len().saturating_mul(9) {
+                return true;
+            }
+        } else {
+            // 5. Multi-turn tiny-delta Tip deduplication on background spills (`Watermark`/`Budget`):
+            //    skip spilling a ~500 MiB Tip mid-conversation when an already-persisted prefix on
+            //    disk already covers >= 95% of the tokens and leaves fewer than 512 uncovered tokens
+            //    (re-prefilling < 512 tokens costs < 80 ms vs > 1 s and full-entry SSD wear).
+            //    Graceful stop (`Reason::Stop`) is never throttled and always persists the latest Tip.
+            let covered = self.cache.longest_stored_prefix_len(&offer.key);
+            let delta = offer.key.len().saturating_sub(covered);
+            if covered > 0
+                && delta < 512
+                && covered.saturating_mul(20) >= offer.key.len().saturating_mul(19)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Adds a spill behind the copy in progress. A waiting tip that the new tip extends is dead;
     /// a full queue drops its least valuable entry (a periodic one before a tip, oldest first),
     /// or the offer itself when it is a periodic entry and every waiter is a tip.
@@ -547,8 +706,13 @@ impl DiskTier {
         if self.has(&offer.key) {
             return;
         }
-        if self.paused(Instant::now()) {
+        let now = Instant::now();
+        if self.paused(now) {
             self.counters.skipped += 1;
+            return;
+        }
+        if self.should_throttle_background_spill(&offer, now) {
+            self.counters.throttled += 1;
             return;
         }
         if offer.capture == Capture::Tip {
@@ -687,7 +851,11 @@ pub(crate) fn restore_report(
         tier.disk_dropped = u32::try_from(counters.dropped).unwrap_or(u32::MAX);
         tier.disk_missed = u32::try_from(counters.missed).unwrap_or(u32::MAX);
         tier.disk_failed = u32::try_from(counters.failed).unwrap_or(u32::MAX);
-        hit = disk.hit.take();
+        hit = if covered > 0 {
+            disk.take_hit(covered)
+        } else {
+            None
+        };
     }
     if covered == 0 {
         return tier;

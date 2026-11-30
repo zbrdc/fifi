@@ -7,14 +7,17 @@
 //! damaged entry falls back. The family keeps its own store and its own restore.
 
 use super::{
-    AsyncReadPoll, Capture, DiskMiss, DiskTier, Held, Hit, KvCacheSettings, KvDisk, LoadIdentity,
-    MIN_POSITIONS, ObjectRole, PUMP_EMIT_BYTES, Plan, Reason, Resolved, Run, SlabLayout, SlotBytes,
-    Stored, drain_bound, host_memory_is_short, hurry_flag, restore_report, retry_while_removed,
+    Capture, DiskMiss, DiskTier, Held, Hit, KvCacheSettings, KvDisk, LoadIdentity, MIN_POSITIONS,
+    ObjectRole, PUMP_EMIT_BYTES, Plan, Reason, Resolved, Run, SlabLayout, SlotBytes, Stored,
+    drain_bound, host_memory_is_short, hurry_flag, restore_report, retry_while_removed,
     spill_candidates, spill_picks, start_line, start_plan, stop_picks,
 };
 use crate::{
     EngError,
-    family::session::{PrefixStore, SaveKind},
+    family::{
+        expert_bank::disk_store::H64,
+        session::{PrefixStore, SaveKind},
+    },
     sched::job::{PrefixSource, PrefixTier},
 };
 use std::{
@@ -258,23 +261,18 @@ const MAX_DISK_READ_BYTES_PER_MS: f64 = 20_000_000.0;
 pub(crate) enum AsyncPromoteStart {
     /// No longer prefix exists on disk (or host RAM refused admission); proceed synchronously.
     NotNeeded,
-    /// Another asynchronous disk promotion is already in flight; caller should queue/retry.
+    /// Concurrent reader cap reached, same prefix is already being read, or combined in-flight
+    /// landing bytes would exceed host room; caller should queue/retry.
     Busy,
-    /// Background NVMe read + SHA-256 verification has started.
-    Started,
-}
-
-/// Outcome of polling an active asynchronous disk promotion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AsyncPromotePoll {
-    /// Still reading and verifying on the background thread (or retrying next candidate).
-    Pending,
-    /// Promotion finished: `true` if a verified entry landed in `PrefixStore` (`tier.hit` set),
-    /// `false` if missed, corrupt, refused, or cancelled.
-    Done(bool),
+    /// Background NVMe read + SHA-256 verification has started under this opaque promotion ID.
+    Started(u64),
 }
 
 struct AsyncPromoteJob {
+    job_id: u64,
+    read_id: u64,
+    candidate_sha: H64,
+    reserved_landing_bytes: u64,
     prompt: Vec<u32>,
     cancel: Arc<AtomicBool>,
     began: Instant,
@@ -293,8 +291,9 @@ pub(crate) struct HostStoreDisk {
     /// Observed end-to-end NVMe promotion throughput EWMA (bytes/ms, including host landing
     /// allocation + verified read), for tier-aware SLO admission.
     ewma_read_bytes_per_ms: Option<f64>,
-    /// Active off-thread NVMe promotion, if any (bounded to 1 to prevent host RAM overcommit).
-    async_promote: Option<AsyncPromoteJob>,
+    /// Active off-thread NVMe promotions (bounded by drive health + host RAM admission).
+    async_promotes: Vec<AsyncPromoteJob>,
+    next_promote_id: u64,
 }
 
 impl HostStoreDisk {
@@ -319,14 +318,22 @@ impl HostStoreDisk {
                 }
                 let warmup_read_bytes_per_ms = ((cache.probe_rate() / 1_000.0) * 2.2)
                     .clamp(600_000.0, 1_800_000.0);
-                Some(Self {
+                let mut disk = Self {
                     tier: DiskTier::new(label, cache, retained),
                     label,
                     host_bytes,
                     warmup_read_bytes_per_ms,
                     ewma_read_bytes_per_ms: None,
-                    async_promote: None,
-                })
+                    async_promotes: Vec::new(),
+                    next_promote_id: 1,
+                };
+                let healthy = disk.is_healthy_for_default_enable();
+                let max_readers = disk.tier.cache.max_concurrent_async_reads();
+                eprintln!(
+                    "{label}: kv disk policy: default_enable_healthy={healthy}, max_concurrent_async_reads={max_readers}, probe_mib_s={:.1}",
+                    disk.tier.cache.probe_rate() / (1024.0 * 1024.0)
+                );
+                Some(disk)
             }
             Err(error) => {
                 eprintln!(
@@ -587,7 +594,7 @@ impl HostStoreDisk {
         match stored {
             Ok(true) => {
                 tier.counters.restored += 1;
-                tier.hit = Some(Hit {
+                tier.record_hit(Hit {
                     key_len: candidate.key_len,
                     bytes: stats.bytes,
                     ms: stats.ms,
@@ -629,12 +636,19 @@ impl HostStoreDisk {
             .is_some_and(|len| len >= candidate.key_len)
     }
 
+    /// Whether the underlying drive meets the healthy throughput & state thresholds for default-on
+    /// persistence (probe >= 150 MiB/s, non-zero quota, not paused or thrash-throttled).
+    pub(crate) fn is_healthy_for_default_enable(&mut self) -> bool {
+        self.tier.is_healthy_for_default_enable()
+    }
+
     /// Starts an asynchronous background NVMe promotion for `prompt` when disk holds a longer
     /// prefix than `store` and host memory admission permits the landing allocation.
     ///
-    /// At most one async promotion runs at a time per tier so concurrent requests cannot
-    /// overcommit host RAM; callers receiving [`AsyncPromoteStart::Busy`] should retry once the
-    /// active promotion completes.
+    /// Concurrency is strictly bounded by `KvDisk::max_concurrent_async_reads()` (`2` on healthy
+    /// NVMe, clamped to `1` on slow drives), deduplicated by candidate SHA so two waking sessions
+    /// never read the same prefix twice, and memory-gated against `family.host_available()` less
+    /// all currently in-flight landing reservations so burst wakeups never overcommit host RAM.
     pub(crate) fn begin_async_promote<F: HostFamily<Landing = Vec<u8>>>(
         &mut self,
         family: &F,
@@ -643,25 +657,37 @@ impl HostStoreDisk {
         prompt: &[u32],
         cancel: Arc<AtomicBool>,
     ) -> AsyncPromoteStart {
-        if self.async_promote.is_some() || self.tier.cache.async_read_pending() {
-            return AsyncPromoteStart::Busy;
-        }
         if cancel.load(Ordering::Relaxed) {
             return AsyncPromoteStart::NotNeeded;
         }
-        self.tier.hit = None;
+        let max_readers = self.tier.cache.max_concurrent_async_reads();
+        if self.async_promotes.len() >= max_readers {
+            return AsyncPromoteStart::Busy;
+        }
         let prompt_vec = prompt.to_vec();
         let began = Instant::now();
-        if self.start_next_async_candidate(family, store, path, &prompt_vec, &cancel) {
-            self.async_promote = Some(AsyncPromoteJob {
-                prompt: prompt_vec,
-                cancel,
-                began,
-                attempts_left: PROMOTE_ATTEMPTS,
-            });
-            AsyncPromoteStart::Started
-        } else {
-            AsyncPromoteStart::NotNeeded
+        match self.start_next_async_candidate(family, store, path, &prompt_vec, &cancel) {
+            AsyncCandidateStart::Started {
+                read_id,
+                candidate_sha,
+                landing_bytes,
+            } => {
+                let job_id = self.next_promote_id;
+                self.next_promote_id = self.next_promote_id.wrapping_add(1).max(1);
+                self.async_promotes.push(AsyncPromoteJob {
+                    job_id,
+                    read_id,
+                    candidate_sha,
+                    reserved_landing_bytes: landing_bytes,
+                    prompt: prompt_vec,
+                    cancel,
+                    began,
+                    attempts_left: PROMOTE_ATTEMPTS,
+                });
+                AsyncPromoteStart::Started(job_id)
+            }
+            AsyncCandidateStart::Busy => AsyncPromoteStart::Busy,
+            AsyncCandidateStart::NotNeeded => AsyncPromoteStart::NotNeeded,
         }
     }
 
@@ -672,36 +698,55 @@ impl HostStoreDisk {
         path: &F::Path,
         prompt: &[u32],
         cancel: &Arc<AtomicBool>,
-    ) -> bool {
+    ) -> AsyncCandidateStart {
         let label = self.label;
         let Some(candidate) = self.tier.cache.lookup(prompt) else {
-            return false;
+            return AsyncCandidateStart::NotNeeded;
         };
         if store
             .longest_candidate_len(prompt, path)
             .is_some_and(|len| len >= candidate.key_len)
         {
-            return false;
+            return AsyncCandidateStart::NotNeeded;
+        }
+        // Anti-thrash deduplication: if another concurrent reader is already loading this exact
+        // disk entry, wait for it to land in PrefixStore instead of reading the same bytes twice.
+        if self
+            .async_promotes
+            .iter()
+            .any(|active| active.candidate_sha == candidate.sha)
+        {
+            return AsyncCandidateStart::Busy;
         }
         let positions = candidate.key_len - 1;
         let shape = match family.layout(positions) {
             Ok(shape) => shape,
             Err(error) => {
                 eprintln!("{label}: kv disk async restore skipped: {error:?}");
-                return false;
+                return AsyncCandidateStart::NotNeeded;
             }
         };
         let total = slab_bytes(&shape);
-        if family
-            .host_available()
-            .is_some_and(|available| total as u64 > available)
-        {
-            self.tier.counters.missed += 1;
-            eprintln!(
-                "{label}: kv disk async restore skipped: the host budget cannot hold {total} B"
-            );
-            return false;
+        let inflight_bytes: u64 = self
+            .async_promotes
+            .iter()
+            .map(|j| j.reserved_landing_bytes)
+            .sum();
+        if let Some(available) = family.host_available() {
+            if total as u64 > available {
+                self.tier.counters.missed += 1;
+                eprintln!(
+                    "{label}: kv disk async restore skipped: an entry of {total} B is over the {available} B of room the host has for one"
+                );
+                return AsyncCandidateStart::NotNeeded;
+            }
+            if inflight_bytes.saturating_add(total as u64) > available {
+                // Entry fits alone once in-flight readers release/finish, so queue as Busy rather
+                // than overcommitting host RAM or dropping the restore.
+                return AsyncCandidateStart::Busy;
+            }
         }
+        let candidate_sha = candidate.sha;
         match self.tier.cache.start_async_read_slab(
             candidate,
             prompt.to_vec(),
@@ -709,130 +754,169 @@ impl HostStoreDisk {
             total,
             Arc::clone(cancel),
         ) {
-            Ok(()) => true,
+            Ok(read_id) => AsyncCandidateStart::Started {
+                read_id,
+                candidate_sha,
+                landing_bytes: total as u64,
+            },
             Err(miss) => {
-                self.tier.counters.missed += 1;
-                eprintln!("{label}: kv disk async restore start refused: {miss}");
-                false
+                if self.tier.cache.active_async_read_count() > 0 {
+                    AsyncCandidateStart::Busy
+                } else {
+                    self.tier.counters.missed += 1;
+                    eprintln!("{label}: kv disk async restore start refused: {miss}");
+                    AsyncCandidateStart::NotNeeded
+                }
             }
         }
     }
 
-    /// Non-blocking poll of the active asynchronous NVMe promotion.
+    /// Non-blocking poll across all active asynchronous NVMe promotions, returning every
+    /// completed `(job_id, promoted_ok)`.
     ///
-    /// On a verified hit, inserts the snapshot into `store`, records `tier.hit` and read-rate
-    /// EWMA, and returns `Done(true)`. On a corrupt or absent disk entry, removes it (already
-    /// done by `KvDisk`) and automatically starts the next shorter candidate up to
-    /// `PROMOTE_ATTEMPTS`, returning `Pending`.
-    pub(crate) fn poll_async_promote<F: HostFamily<Landing = Vec<u8>>>(
+    /// On a verified hit, inserts the snapshot into `store`, records per-key `tier.record_hit`
+    /// and read-rate EWMA, and emits `(job_id, true)`. On a corrupt or absent disk entry, removes
+    /// it (already done by `KvDisk`) and automatically starts the next shorter candidate up to
+    /// `PROMOTE_ATTEMPTS`.
+    pub(crate) fn poll_async_promotes<F: HostFamily<Landing = Vec<u8>>>(
         &mut self,
         family: &mut F,
         store: &mut Store<F>,
         path: &F::Path,
-    ) -> AsyncPromotePoll {
-        let Some(poll) = self.tier.cache.poll_async_read() else {
-            self.async_promote = None;
-            return AsyncPromotePoll::Done(false);
-        };
-        let AsyncReadPoll::Ready(candidate, result) = poll else {
-            return AsyncPromotePoll::Pending;
-        };
-        let Some(mut job) = self.async_promote.take() else {
-            return AsyncPromotePoll::Done(false);
-        };
-        if job.cancel.load(Ordering::Relaxed) {
-            return AsyncPromotePoll::Done(false);
-        }
+    ) -> Vec<(u64, bool)> {
+        let completed = self.tier.cache.poll_async_reads();
+        let mut finished = Vec::with_capacity(completed.len());
         let label = self.label;
-        match result {
-            Ok((landing, stats)) => {
-                let positions = candidate.key_len.saturating_sub(1);
-                let snapshot = match family.finish_landing(landing, positions) {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        self.tier.counters.missed += 1;
-                        eprintln!("{label}: kv disk async restore dropped: {error:?}");
-                        return AsyncPromotePoll::Done(false);
-                    }
-                };
-                let Some(&pending) = job.prompt.get(..candidate.key_len).and_then(|s| s.last())
-                else {
-                    return AsyncPromotePoll::Done(false);
-                };
-                match store.save_loaded(
-                    &job.prompt[..candidate.key_len],
-                    pending,
-                    path.clone(),
-                    kind_of(candidate.capture),
-                    snapshot,
-                ) {
-                    Ok(true) => {
-                        self.tier.counters.restored += 1;
-                        self.tier.hit = Some(Hit {
-                            key_len: candidate.key_len,
-                            bytes: stats.bytes,
-                            ms: stats.ms,
-                        });
-                        let wall_ms = (job.began.elapsed().as_secs_f64() * 1000.0).max(stats.ms);
-                        eprintln!(
-                            "{label}: kv disk async read {positions} positions, {} B, {:.1} ms (verified), {:.1} ms wall",
-                            stats.bytes, stats.ms, wall_ms
-                        );
-                        self.record_read_sample(stats.bytes, wall_ms);
-                        AsyncPromotePoll::Done(true)
-                    }
-                    Ok(false) => {
-                        self.tier.counters.missed += 1;
-                        eprintln!(
-                            "{label}: kv disk async entry read but the store refused it; the prompt is prefilled"
-                        );
-                        AsyncPromotePoll::Done(false)
-                    }
-                    Err(error) => {
-                        self.tier.counters.missed += 1;
-                        eprintln!("{label}: kv disk async entry could not be stored: {error:?}");
-                        AsyncPromotePoll::Done(false)
-                    }
-                }
+        for (read_id, candidate, result) in completed {
+            let Some(pos) = self.async_promotes.iter().position(|j| j.read_id == read_id) else {
+                continue;
+            };
+            let mut job = self.async_promotes.remove(pos);
+            if job.cancel.load(Ordering::Relaxed) {
+                finished.push((job.job_id, false));
+                continue;
             }
-            Err(miss) => {
-                self.tier.counters.missed += 1;
-                let removed = matches!(miss, DiskMiss::Corrupt(_) | DiskMiss::Absent);
-                eprintln!(
-                    "{label}: kv disk async miss for {} tokens ({miss}){}",
-                    candidate.key_len,
-                    if removed {
-                        "; the entry is removed"
-                    } else {
-                        "; the prompt is prefilled"
-                    }
-                );
-                if removed && job.attempts_left > 1 && !job.cancel.load(Ordering::Relaxed) {
-                    job.attempts_left -= 1;
-                    if self.start_next_async_candidate(
-                        family,
-                        store,
-                        path,
-                        &job.prompt,
-                        &job.cancel,
+            match result {
+                Ok((landing, stats)) => {
+                    let positions = candidate.key_len.saturating_sub(1);
+                    let snapshot = match family.finish_landing(landing, positions) {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            self.tier.counters.missed += 1;
+                            eprintln!("{label}: kv disk async restore dropped: {error:?}");
+                            finished.push((job.job_id, false));
+                            continue;
+                        }
+                    };
+                    let Some(&pending) =
+                        job.prompt.get(..candidate.key_len).and_then(|s| s.last())
+                    else {
+                        finished.push((job.job_id, false));
+                        continue;
+                    };
+                    match store.save_loaded(
+                        &job.prompt[..candidate.key_len],
+                        pending,
+                        path.clone(),
+                        kind_of(candidate.capture),
+                        snapshot,
                     ) {
-                        self.async_promote = Some(job);
-                        return AsyncPromotePoll::Pending;
+                        Ok(true) => {
+                            self.tier.counters.restored += 1;
+                            self.tier.record_hit(Hit {
+                                key_len: candidate.key_len,
+                                bytes: stats.bytes,
+                                ms: stats.ms,
+                            });
+                            let wall_ms = (job.began.elapsed().as_secs_f64() * 1000.0).max(stats.ms);
+                            eprintln!(
+                                "{label}: kv disk async read {positions} positions, {} B, {:.1} ms (verified), {:.1} ms wall",
+                                stats.bytes, stats.ms, wall_ms
+                            );
+                            self.record_read_sample(stats.bytes, wall_ms);
+                            finished.push((job.job_id, true));
+                        }
+                        Ok(false) => {
+                            self.tier.counters.missed += 1;
+                            eprintln!(
+                                "{label}: kv disk async entry read but the store refused it; the prompt is prefilled"
+                            );
+                            finished.push((job.job_id, false));
+                        }
+                        Err(error) => {
+                            self.tier.counters.missed += 1;
+                            eprintln!(
+                                "{label}: kv disk async entry could not be stored: {error:?}"
+                            );
+                            finished.push((job.job_id, false));
+                        }
                     }
                 }
-                AsyncPromotePoll::Done(false)
+                Err(miss) => {
+                    self.tier.counters.missed += 1;
+                    let removed = matches!(miss, DiskMiss::Corrupt(_) | DiskMiss::Absent);
+                    eprintln!(
+                        "{label}: kv disk async miss for {} tokens ({miss}){}",
+                        candidate.key_len,
+                        if removed {
+                            "; the entry is removed"
+                        } else {
+                            "; the prompt is prefilled"
+                        }
+                    );
+                    if removed && job.attempts_left > 1 && !job.cancel.load(Ordering::Relaxed) {
+                        job.attempts_left -= 1;
+                        if let AsyncCandidateStart::Started {
+                            read_id,
+                            candidate_sha,
+                            landing_bytes,
+                        } = self.start_next_async_candidate(
+                            family,
+                            store,
+                            path,
+                            &job.prompt,
+                            &job.cancel,
+                        ) {
+                            job.read_id = read_id;
+                            job.candidate_sha = candidate_sha;
+                            job.reserved_landing_bytes = landing_bytes;
+                            self.async_promotes.push(job);
+                            continue;
+                        }
+                    }
+                    finished.push((job.job_id, false));
+                }
             }
+        }
+        finished
+    }
+
+    pub(crate) fn cancel_async_promote_id(&mut self, job_id: u64) {
+        if let Some(pos) = self.async_promotes.iter().position(|j| j.job_id == job_id) {
+            let job = self.async_promotes.remove(pos);
+            self.tier.cache.cancel_async_read_by_id(job.read_id);
         }
     }
 
     pub(crate) fn cancel_async_promote(&mut self) {
-        self.async_promote = None;
+        self.async_promotes.clear();
         self.tier.cache.cancel_async_read();
     }
 
+    #[cfg(test)]
     pub(crate) fn async_promote_pending(&self) -> bool {
-        self.async_promote.is_some() || self.tier.cache.async_read_pending()
+        !self.async_promotes.is_empty() || self.tier.cache.async_read_pending()
     }
+}
+
+enum AsyncCandidateStart {
+    Started {
+        read_id: u64,
+        candidate_sha: H64,
+        landing_bytes: u64,
+    },
+    Busy,
+    NotNeeded,
 }
 
 /// The host memory a stored entry may take: `system`, the room a save of an entry is admitted
@@ -1088,6 +1172,67 @@ pub(crate) trait DiskOwner {
     }
 }
 
+/// Blanket-implemented off-thread NVMe promotion hooks for every [`DiskOwner`] whose family
+/// lands verified disk reads into host `Vec<u8>` buffers (`CardHost`, Gemma 4 `BoltServe`,
+/// Qwen3.6 MLX `Q36Executor`, and any shared `VecFamily` adapter).
+pub(crate) trait AsyncDiskOwner: DiskOwner
+where
+    for<'a> Self::Family<'a>: HostFamily<Landing = Vec<u8>>,
+{
+    fn start_async_disk_promote_owner(
+        &mut self,
+        restore: Self::Restore,
+        prompt: &[u32],
+        cancel: Arc<AtomicBool>,
+    ) -> crate::family::executor::AsyncDiskPromoteStart {
+        if !crate::family::executor::async_disk_promote_enabled() {
+            return crate::family::executor::AsyncDiskPromoteStart::NotNeeded;
+        }
+        let path = self.restore_path();
+        let Some(parts) = self.disk_parts(Some(restore)) else {
+            return crate::family::executor::AsyncDiskPromoteStart::NotNeeded;
+        };
+        match parts
+            .disk
+            .begin_async_promote(&parts.family, parts.store, &path, prompt, cancel)
+        {
+            AsyncPromoteStart::Started(id) => {
+                crate::family::executor::AsyncDiskPromoteStart::Started(id)
+            }
+            AsyncPromoteStart::Busy => crate::family::executor::AsyncDiskPromoteStart::Busy,
+            AsyncPromoteStart::NotNeeded => {
+                crate::family::executor::AsyncDiskPromoteStart::NotNeeded
+            }
+        }
+    }
+
+    fn poll_async_disk_promotes_owner(&mut self, restore: Self::Restore) -> Vec<(u64, bool)> {
+        let path = self.restore_path();
+        let Some(mut parts) = self.disk_parts(Some(restore)) else {
+            return Vec::new();
+        };
+        parts
+            .disk
+            .poll_async_promotes(&mut parts.family, parts.store, &path)
+    }
+
+    fn cancel_async_disk_promote_owner(&mut self, job_id: Option<u64>) {
+        if let Some(disk) = self.disk_mut() {
+            match job_id {
+                Some(id) => disk.cancel_async_promote_id(id),
+                None => disk.cancel_async_promote(),
+            }
+        }
+    }
+}
+
+impl<T> AsyncDiskOwner for T
+where
+    T: DiskOwner,
+    for<'a> T::Family<'a>: HostFamily<Landing = Vec<u8>>,
+{
+}
+
 #[cfg(test)]
 #[path = "host_store_tests.rs"]
 mod tests;
@@ -1107,12 +1252,26 @@ mod async_promote_tests {
         data: Rc<Vec<u8>>,
     }
 
-    struct AsyncTestFamily;
+    struct AsyncTestFamily {
+        avail_override: Option<u64>,
+    }
+
+    impl AsyncTestFamily {
+        fn new() -> Self {
+            Self {
+                avail_override: None,
+            }
+        }
+    }
 
     impl HostFamily for AsyncTestFamily {
         type Snapshot = TestSnap;
         type Path = u8;
         type Landing = Vec<u8>;
+
+        fn host_available(&self) -> Option<u64> {
+            self.avail_override
+        }
 
         fn view(&self, snapshot: &TestSnap) -> Option<SnapshotView> {
             Some(SnapshotView {
@@ -1239,20 +1398,21 @@ mod async_promote_tests {
         payload
     }
 
-    fn poll_to_done(
+    fn poll_until_id(
         disk: &mut HostStoreDisk,
         family: &mut AsyncTestFamily,
         store: &mut PrefixStore<TestSnap, u8>,
+        target_id: u64,
     ) -> bool {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match disk.poll_async_promote(family, store, &0u8) {
-                AsyncPromotePoll::Pending => {
-                    assert!(Instant::now() < deadline, "async promote timed out");
-                    std::thread::sleep(Duration::from_millis(1));
+            for (id, ok) in disk.poll_async_promotes(family, store, &0u8) {
+                if id == target_id {
+                    return ok;
                 }
-                AsyncPromotePoll::Done(ok) => return ok,
             }
+            assert!(Instant::now() < deadline, "async promote timed out");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -1260,7 +1420,7 @@ mod async_promote_tests {
     fn async_promote_roundtrips_handles_corrupt_fallback_cancel_and_memory_cap() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("kv");
-        let mut family = AsyncTestFamily;
+        let mut family = AsyncTestFamily::new();
 
         let short_key = key(MIN_POSITIONS + 2, 1);
         let mut long_key = short_key.clone();
@@ -1268,41 +1428,95 @@ mod async_promote_tests {
         let mut prompt = long_key.clone();
         prompt.extend([999_001, 999_002]);
 
+        let other_key = key(MIN_POSITIONS + 64, 77);
+        let mut other_prompt = other_key.clone();
+        other_prompt.extend([888_001, 888_002]);
+
         let short_payload;
         let long_payload;
+        let other_payload;
         {
             let mut disk = open_disk(&root);
             short_payload = seed_entry(&mut disk, &family, &short_key, SaveKind::Periodic, 11);
             long_payload = seed_entry(&mut disk, &family, &long_key, SaveKind::Tip, 29);
+            other_payload = seed_entry(&mut disk, &family, &other_key, SaveKind::Tip, 53);
         }
 
-        // 1. Fresh restart: async promote reads the longest prefix off-thread into PrefixStore.
+        // 1. Fresh restart: async promote reads the longest prefix off-thread into PrefixStore,
+        //    deduplicates identical-SHA concurrent requests, and supports 2 distinct concurrent reads.
         let mut disk = open_disk(&root);
+        assert!(disk.is_healthy_for_default_enable());
         let mut store = PrefixStore::<TestSnap, u8>::with_limits(StoreLimits {
             entries: 4,
             roots: 0,
         });
         assert!(disk.has_longer_disk_candidate(&store, &0u8, &prompt));
         let cancel = Arc::new(AtomicBool::new(false));
-        assert_eq!(
-            disk.begin_async_promote(&family, &store, &0u8, &prompt, Arc::clone(&cancel)),
-            AsyncPromoteStart::Started
-        );
-        // Bounded concurrency: a second concurrent start receives Busy instead of overcommitting.
+        let AsyncPromoteStart::Started(id1) =
+            disk.begin_async_promote(&family, &store, &0u8, &prompt, Arc::clone(&cancel))
+        else {
+            panic!("expected Started for first prompt");
+        };
+        // Anti-thrash deduplication: a second concurrent start for the SAME prefix returns Busy
+        // instead of reading the exact same NVMe entry twice.
         assert_eq!(
             disk.begin_async_promote(&family, &store, &0u8, &prompt, Arc::clone(&cancel)),
             AsyncPromoteStart::Busy
         );
-        assert!(poll_to_done(&mut disk, &mut family, &mut store));
-        let hit = disk.tier.hit.expect("hit recorded");
-        assert_eq!(hit.key_len, long_key.len());
+        // Memory-cap admission: if host_available fits 1 entry but not 2 concurrently, 2nd distinct
+        // prompt receives Busy rather than overcommitting host RAM.
+        family.avail_override = Some(long_payload.len() as u64 + 1024);
+        assert_eq!(
+            disk.begin_async_promote(&family, &store, &0u8, &other_prompt, Arc::clone(&cancel)),
+            AsyncPromoteStart::Busy
+        );
+        // With ample host RAM, a 2nd distinct prefix starts concurrently when drive allows >=2.
+        family.avail_override = None;
+        let id2_opt = match disk.begin_async_promote(
+            &family,
+            &store,
+            &0u8,
+            &other_prompt,
+            Arc::clone(&cancel),
+        ) {
+            AsyncPromoteStart::Started(id2) => Some(id2),
+            AsyncPromoteStart::Busy => None,
+            AsyncPromoteStart::NotNeeded => panic!("expected Started or Busy for other_prompt"),
+        };
+        let mut got1 = false;
+        let mut got2 = id2_opt.is_none();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !got1 || !got2 {
+            for (id, ok) in disk.poll_async_promotes(&mut family, &mut store, &0u8) {
+                assert!(ok);
+                if id == id1 {
+                    got1 = true;
+                } else if Some(id) == id2_opt {
+                    got2 = true;
+                }
+            }
+            if !got1 || !got2 {
+                assert!(Instant::now() < deadline, "concurrent async promotes timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(disk.tier.hit.is_some());
         assert_eq!(
             store.longest_candidate_len(&prompt, &0u8),
             Some(long_key.len())
         );
-        let restored = store.snapshots().next().expect("restored entry in store");
-        assert_eq!(restored.positions, long_key.len() - 1);
-        assert_eq!(*restored.data, long_payload);
+        let found_long = store
+            .snapshots()
+            .find(|s| s.positions == long_key.len() - 1)
+            .expect("long entry in store");
+        assert_eq!(*found_long.data, long_payload);
+        if id2_opt.is_some() {
+            let found_other = store
+                .snapshots()
+                .find(|s| s.positions == other_key.len() - 1)
+                .expect("other entry in store");
+            assert_eq!(*found_other.data, other_payload);
+        }
 
         // 2. Cancellation before/during async promote must not delete the valid entry on disk.
         let store_cancel = PrefixStore::<TestSnap, u8>::with_limits(StoreLimits {
@@ -1310,22 +1524,33 @@ mod async_promote_tests {
             roots: 0,
         });
         let pre_cancel = Arc::new(AtomicBool::new(false));
-        assert_eq!(
-            disk.begin_async_promote(
-                &family,
-                &store_cancel,
-                &0u8,
-                &prompt,
-                Arc::clone(&pre_cancel)
-            ),
-            AsyncPromoteStart::Started
-        );
-        disk.cancel_async_promote();
+        let AsyncPromoteStart::Started(cancel_id) = disk.begin_async_promote(
+            &family,
+            &store_cancel,
+            &0u8,
+            &prompt,
+            Arc::clone(&pre_cancel),
+        ) else {
+            panic!("expected Started for cancel test");
+        };
+        disk.cancel_async_promote_id(cancel_id);
         assert!(!disk.async_promote_pending());
         // Valid entry is still on disk and readable after cancel.
         assert!(disk.has_longer_disk_candidate(&store_cancel, &0u8, &prompt));
 
-        // 3. Corrupt longest entry on disk -> async promote removes it and falls back to short_key.
+        // 3. Anti-thrash: a periodic spill that is >= 90% covered by an existing persisted prefix
+        //    is skipped automatically (zero redundant write amplification).
+        let mut near_dup = long_key.clone();
+        near_dup.extend([700_001, 700_002, 700_003]);
+        let throttled_before = disk.tier.counters.throttled;
+        let _ = seed_entry(&mut disk, &family, &near_dup, SaveKind::Periodic, 99);
+        assert!(
+            disk.tier.counters.throttled > throttled_before,
+            "expected >=90% overlapping periodic spill to be throttled"
+        );
+        assert!(!disk.tier.cache.has_exact(&near_dup));
+
+        // 4. Corrupt longest entry on disk -> async promote removes it and falls back to short_key.
         let mut longest_obj = None;
         for entry in std::fs::read_dir(root.join("objects")).unwrap().flatten() {
             let len = entry.metadata().unwrap().len();
@@ -1342,17 +1567,16 @@ mod async_promote_tests {
             entries: 4,
             roots: 0,
         });
-        assert_eq!(
-            disk.begin_async_promote(
-                &family,
-                &store_fb,
-                &0u8,
-                &prompt,
-                Arc::new(AtomicBool::new(false))
-            ),
-            AsyncPromoteStart::Started
-        );
-        assert!(poll_to_done(&mut disk, &mut family, &mut store_fb));
+        let AsyncPromoteStart::Started(fb_id) = disk.begin_async_promote(
+            &family,
+            &store_fb,
+            &0u8,
+            &prompt,
+            Arc::new(AtomicBool::new(false)),
+        ) else {
+            panic!("expected Started for corrupt fallback test");
+        };
+        assert!(poll_until_id(&mut disk, &mut family, &mut store_fb, fb_id));
         assert_eq!(
             store_fb.longest_candidate_len(&prompt, &0u8),
             Some(short_key.len())

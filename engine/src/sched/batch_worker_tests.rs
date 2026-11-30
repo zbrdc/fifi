@@ -154,7 +154,9 @@ struct WindowFake {
     semantic_anchors_armed: bool,
     semantic_keys: Vec<(Vec<u32>, crate::family::session_park::AnchorKind)>,
     /// Simulated non-blocking disk promote poll ticks + H2D step ticks for overlap/cancel tests.
-    async_disk_polls_left: usize,
+    async_disk_jobs: Vec<(u64, usize)>,
+    async_disk_next_id: u64,
+    async_disk_max_readers: usize,
     async_disk_polls_per_job: usize,
     async_h2d_steps_left: usize,
     async_h2d_steps_per_job: usize,
@@ -209,7 +211,9 @@ impl WindowFake {
             session_park_armed: false,
             semantic_anchors_armed: false,
             semantic_keys: Vec::new(),
-            async_disk_polls_left: 0,
+            async_disk_jobs: Vec::new(),
+            async_disk_next_id: 1,
+            async_disk_max_readers: 1,
             async_disk_polls_per_job: 0,
             async_h2d_steps_left: 0,
             async_h2d_steps_per_job: 0,
@@ -297,27 +301,41 @@ impl ExecutorOps for WindowFake {
         if self.async_disk_polls_per_job == 0 || prompt.len() <= self.async_restore_cover {
             return crate::family::executor::AsyncDiskPromoteStart::NotNeeded;
         }
-        if self.async_disk_polls_left > 0 {
+        if self.async_disk_jobs.len() >= self.async_disk_max_readers.max(1) {
             return crate::family::executor::AsyncDiskPromoteStart::Busy;
         }
-        self.async_disk_polls_left = self.async_disk_polls_per_job;
+        let id = self.async_disk_next_id;
+        self.async_disk_next_id += 1;
+        self.async_disk_jobs.push((id, self.async_disk_polls_per_job));
         self.note("async_disk_start");
-        crate::family::executor::AsyncDiskPromoteStart::Started
+        crate::family::executor::AsyncDiskPromoteStart::Started(id)
     }
 
-    fn poll_async_disk_promote(&mut self) -> crate::family::executor::AsyncDiskPromotePoll {
+    fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
         self.note("async_disk_poll");
-        if self.async_disk_polls_left > 1 {
-            self.async_disk_polls_left -= 1;
-            crate::family::executor::AsyncDiskPromotePoll::Pending
-        } else {
-            self.async_disk_polls_left = 0;
-            crate::family::executor::AsyncDiskPromotePoll::Ready
+        let mut done = Vec::new();
+        let mut idx = 0;
+        while idx < self.async_disk_jobs.len() {
+            let (id, left) = &mut self.async_disk_jobs[idx];
+            if *left > 1 {
+                *left -= 1;
+                idx += 1;
+            } else {
+                let done_id = *id;
+                self.async_disk_jobs.remove(idx);
+                done.push((done_id, true));
+            }
         }
+        done
+    }
+
+    fn cancel_async_disk_promote_id(&mut self, id: u64) {
+        self.async_disk_jobs.retain(|(job_id, _)| *job_id != id);
+        self.note("async_disk_cancel_id");
     }
 
     fn cancel_async_disk_promote(&mut self) {
-        self.async_disk_polls_left = 0;
+        self.async_disk_jobs.clear();
         self.note("async_disk_cancel");
     }
 
@@ -4151,5 +4169,51 @@ fn async_disk_promote_and_h2d_overlap_active_decode_and_cancel_cleanly() {
     cand_events.cancel();
     let _ = collect(cand_events);
     assert_eq!(usage(&collect(bg2_events)).completion_tokens, 20);
+    assert_eq!(engine.shutdown().state, EngineState::Stopped);
+}
+
+#[test]
+fn bounded_concurrent_async_disk_promotes_overlap_and_cancel_individually() {
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 4;
+    fake.async_disk_max_readers = 2;
+    fake.async_disk_polls_per_job = 4;
+    fake.async_h2d_steps_per_job = 2;
+    fake.async_restore_cover = 6;
+    fake.window_delay = Some(Duration::from_millis(2));
+    let (engine, release) = start(fake);
+
+    // Active background stream + 2 distinct disk-backed wakeups submitted together.
+    let (bg, bg_events) = job(&[0], 40);
+    let (r1, r1_events) = job(&[1, 1, 1, 1, 1, 1, 9, 9], 3);
+    let r1 = r1.with_prefix_boundary(6).expect("boundary");
+    let (r2, r2_events) = job(&[2, 2, 2, 2, 2, 2, 8, 8], 3);
+    let r2 = r2.with_prefix_boundary(6).expect("boundary");
+    engine.handle().try_submit(bg).expect("bg");
+    engine.handle().try_submit(r1).expect("r1");
+    engine.handle().try_submit(r2).expect("r2");
+    release.send(()).expect("release");
+
+    assert_eq!(usage(&collect(r1_events)).reused_tokens, 6);
+    assert_eq!(usage(&collect(r2_events)).reused_tokens, 6);
+    assert_eq!(usage(&collect(bg_events)).completion_tokens, 40);
+
+    // Both async_disk_start calls must happen before the first async_h2d_begin (proving 2 readers
+    // ran concurrently rather than strictly serialized behind promoted_ready).
+    let calls = lock(&log).calls.clone();
+    let first_h2d = calls
+        .iter()
+        .position(|c| c == "async_h2d_begin")
+        .expect("async h2d begin");
+    let starts_before_h2d = calls[..first_h2d]
+        .iter()
+        .filter(|c| c.as_str() == "async_disk_start")
+        .count();
+    assert_eq!(
+        starts_before_h2d, 2,
+        "both concurrent disk readers must start before the first H2D begins: {calls:?}"
+    );
+
     assert_eq!(engine.shutdown().state, EngineState::Stopped);
 }

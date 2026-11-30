@@ -276,10 +276,11 @@ struct Waiting {
     retry_at: Instant,
 }
 
-/// A job whose NVMe prefix is being read and verified off-thread (or waiting for the single
+/// A job whose NVMe prefix is being read and verified off-thread (or waiting for a bounded
 /// background disk reader slot), keeping disk I/O off the active decode loop without holding GPU
 /// VRAM yet.
 struct DiskPromoting {
+    promote_id: u64,
     job: Job,
     ticket: QueueTicket,
     reserve: crate::sched::slo::PrefillReserve,
@@ -883,7 +884,7 @@ fn work_loop<E: ExecutorOps>(
     let mut pool = Pool::new(session, &shared.ticks, policy.idle_trim);
     let mut slots: Vec<Slot<E::Session>> = Vec::new();
     let mut waiting: Option<Waiting> = None;
-    let mut disk_promoting: Option<DiskPromoting> = None;
+    let mut disk_promoting: Vec<DiskPromoting> = Vec::new();
     let mut disk_wait_queue: VecDeque<DiskPromoting> = VecDeque::new();
     let mut promoted_ready: VecDeque<DiskPromoting> = VecDeque::new();
     let mut h2d_restoring: Option<H2dRestoring<E::Session>> = None;
@@ -901,7 +902,7 @@ fn work_loop<E: ExecutorOps>(
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
-        let async_in_flight = disk_promoting.is_some()
+        let async_in_flight = !disk_promoting.is_empty()
             || !disk_wait_queue.is_empty()
             || !promoted_ready.is_empty()
             || h2d_restoring.is_some();
@@ -987,33 +988,45 @@ fn work_loop<E: ExecutorOps>(
                 }
             }
         }
-        // 2. Poll any active off-thread NVMe promotion (non-blocking) and drain waiting disk
-        //    promotions into the single bounded background reader slot.
-        if let Some(dp) = disk_promoting.take() {
-            if dp.job.generation.cancel.load(Ordering::SeqCst) {
-                executor.cancel_async_disk_promote();
+        // 2. Poll all active off-thread NVMe promotions (non-blocking) and drain waiting disk
+        //    promotions into available bounded background reader slots.
+        let mut dp_idx = 0;
+        while dp_idx < disk_promoting.len() {
+            if disk_promoting[dp_idx]
+                .job
+                .generation
+                .cancel
+                .load(Ordering::SeqCst)
+            {
+                let dp = disk_promoting.remove(dp_idx);
+                executor.cancel_async_disk_promote_id(dp.promote_id);
                 unregister(shared, &dp.job);
                 cancel_unstarted(dp.job);
                 drop(dp.ticket);
                 drop(dp.reserve);
             } else {
-                match executor.poll_async_disk_promote() {
-                    crate::family::executor::AsyncDiskPromotePoll::Pending => {
-                        disk_promoting = Some(dp);
-                    }
-                    crate::family::executor::AsyncDiskPromotePoll::Ready => {
-                        sync_prefix_catalog(shared, executor);
+                dp_idx += 1;
+            }
+        }
+        if !disk_promoting.is_empty() {
+            let completed = executor.poll_async_disk_promotes();
+            if !completed.is_empty() {
+                sync_prefix_catalog(shared, executor);
+                for (done_id, _ok) in completed {
+                    if let Some(pos) = disk_promoting
+                        .iter()
+                        .position(|dp| dp.promote_id == done_id)
+                    {
+                        let dp = disk_promoting.remove(pos);
                         promoted_ready.push_back(dp);
                     }
                 }
             }
         }
-        // Hold starting the next queued disk read until promoted_ready has been admitted and
-        // consumed the completed tier hit telemetry for the previous restore.
-        while disk_promoting.is_none() && promoted_ready.is_empty() {
-            let Some(dp) = disk_wait_queue.pop_front() else {
-                break;
-            };
+        // Start queued promotions into any open bounded reader slot while skipping jobs whose
+        // prefix is already being read or whose client disconnected.
+        let mut kept_wait = VecDeque::with_capacity(disk_wait_queue.len());
+        while let Some(mut dp) = disk_wait_queue.pop_front() {
             if dp.job.generation.cancel.load(Ordering::SeqCst) {
                 unregister(shared, &dp.job);
                 cancel_unstarted(dp.job);
@@ -1026,28 +1039,16 @@ fn work_loop<E: ExecutorOps>(
                 dp.job.prefix_boundary,
                 Arc::clone(&dp.job.generation.cancel),
             ) {
-                crate::family::executor::AsyncDiskPromoteStart::Started => {
-                    disk_promoting = Some(dp);
+                crate::family::executor::AsyncDiskPromoteStart::Started(promote_id) => {
+                    dp.promote_id = promote_id;
+                    disk_promoting.push(dp);
                 }
                 crate::family::executor::AsyncDiskPromoteStart::Busy => {
-                    disk_wait_queue.push_front(dp);
-                    break;
+                    kept_wait.push_back(dp);
                 }
                 crate::family::executor::AsyncDiskPromoteStart::NotNeeded => {
                     promoted_ready.push_back(dp);
                 }
-            }
-        }
-        // Cancel any queued disk-waiting or promoted-ready jobs whose client disconnected.
-        let mut kept_wait = VecDeque::with_capacity(disk_wait_queue.len());
-        while let Some(dp) = disk_wait_queue.pop_front() {
-            if dp.job.generation.cancel.load(Ordering::SeqCst) {
-                unregister(shared, &dp.job);
-                cancel_unstarted(dp.job);
-                drop(dp.ticket);
-                drop(dp.reserve);
-            } else {
-                kept_wait.push_back(dp);
             }
         }
         disk_wait_queue = kept_wait;
@@ -1086,7 +1087,7 @@ fn work_loop<E: ExecutorOps>(
                 slots.len()
                     + usize::from(waiting.is_some())
                     + usize::from(h2d_restoring.is_some())
-                    + usize::from(disk_promoting.is_some())
+                    + disk_promoting.len()
                     + disk_wait_queue.len()
                     + promoted_ready.len(),
             );
@@ -1112,7 +1113,7 @@ fn work_loop<E: ExecutorOps>(
                     false,
                 ));
             }
-            if let Some(dp) = &disk_promoting {
+            for dp in &disk_promoting {
                 snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
                     dp.job.prompt.len(),
                     dp.job.generation.remaining_tokens(),
@@ -1150,10 +1151,10 @@ fn work_loop<E: ExecutorOps>(
                 {
                     h2d.reserve = r;
                 }
-                if let Some(dp) = &mut disk_promoting
-                    && let Some(r) = it.next()
-                {
-                    dp.reserve = r;
+                for dp in &mut disk_promoting {
+                    if let Some(r) = it.next() {
+                        dp.reserve = r;
+                    }
                 }
                 for dp in &mut disk_wait_queue {
                     if let Some(r) = it.next() {
@@ -1212,7 +1213,7 @@ fn work_loop<E: ExecutorOps>(
                             break;
                         }
                         None => {
-                            let has_async_pending = disk_promoting.is_some()
+                            let has_async_pending = !disk_promoting.is_empty()
                                 || !disk_wait_queue.is_empty()
                                 || !promoted_ready.is_empty()
                                 || h2d_restoring.is_some();
@@ -1325,16 +1326,17 @@ fn work_loop<E: ExecutorOps>(
                 send_data(&job.events, JobEvent::Started);
                 register(shared, &job);
             }
-            // Offload NVMe read + SHA-256 verification onto the background reader thread before
-            // touching GPU sessions or blocking active decode ticks.
+            // Offload NVMe read + SHA-256 verification onto the bounded background reader pool
+            // before touching GPU sessions or blocking active decode ticks.
             if !already_promoted && job.prefix_boundary.is_some() {
                 match executor.start_async_disk_promote(
                     &job.prompt,
                     job.prefix_boundary,
                     Arc::clone(&job.generation.cancel),
                 ) {
-                    crate::family::executor::AsyncDiskPromoteStart::Started => {
-                        disk_promoting = Some(DiskPromoting {
+                    crate::family::executor::AsyncDiskPromoteStart::Started(promote_id) => {
+                        disk_promoting.push(DiskPromoting {
+                            promote_id,
                             job,
                             ticket,
                             reserve,
@@ -1343,6 +1345,7 @@ fn work_loop<E: ExecutorOps>(
                     }
                     crate::family::executor::AsyncDiskPromoteStart::Busy => {
                         disk_wait_queue.push_back(DiskPromoting {
+                            promote_id: 0,
                             job,
                             ticket,
                             reserve,
@@ -2156,10 +2159,12 @@ fn work_loop<E: ExecutorOps>(
         cancelled(&mut h2d.slot);
         unregister(shared, &h2d.slot.job);
     }
-    if let Some(dp) = disk_promoting {
+    if !disk_promoting.is_empty() {
         executor.cancel_async_disk_promote();
-        unregister(shared, &dp.job);
-        cancel_unstarted(dp.job);
+        for dp in disk_promoting.drain(..) {
+            unregister(shared, &dp.job);
+            cancel_unstarted(dp.job);
+        }
     }
     for dp in disk_wait_queue.drain(..).chain(promoted_ready.drain(..)) {
         unregister(shared, &dp.job);

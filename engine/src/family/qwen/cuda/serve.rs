@@ -639,45 +639,26 @@ impl ExecutorOps for CardHost {
         _tip: Option<usize>,
         cancel: Arc<AtomicBool>,
     ) -> crate::family::executor::AsyncDiskPromoteStart {
-        use crate::family::executor::AsyncDiskPromoteStart;
-        use crate::family::kv_disk::AsyncPromoteStart;
-        if !crate::family::executor::async_disk_promote_enabled() || !self.has_prefix() {
-            return AsyncDiskPromoteStart::NotNeeded;
+        use crate::family::kv_disk::AsyncDiskOwner;
+        if !self.has_prefix() {
+            return crate::family::executor::AsyncDiskPromoteStart::NotNeeded;
         }
-        let path = self.restore_path();
-        let Some(parts) = self.disk_parts(Some(())) else {
-            return AsyncDiskPromoteStart::NotNeeded;
-        };
-        match parts
-            .disk
-            .begin_async_promote(&parts.family, parts.store, &path, prompt, cancel)
-        {
-            AsyncPromoteStart::NotNeeded => AsyncDiskPromoteStart::NotNeeded,
-            AsyncPromoteStart::Busy => AsyncDiskPromoteStart::Busy,
-            AsyncPromoteStart::Started => AsyncDiskPromoteStart::Started,
-        }
+        self.start_async_disk_promote_owner((), prompt, cancel)
     }
 
-    fn poll_async_disk_promote(&mut self) -> crate::family::executor::AsyncDiskPromotePoll {
-        use crate::family::executor::AsyncDiskPromotePoll;
-        use crate::family::kv_disk::AsyncPromotePoll;
-        let path = self.restore_path();
-        let Some(mut parts) = self.disk_parts(Some(())) else {
-            return AsyncDiskPromotePoll::Ready;
-        };
-        match parts
-            .disk
-            .poll_async_promote(&mut parts.family, parts.store, &path)
-        {
-            AsyncPromotePoll::Pending => AsyncDiskPromotePoll::Pending,
-            AsyncPromotePoll::Done(_) => AsyncDiskPromotePoll::Ready,
-        }
+    fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
+        use crate::family::kv_disk::AsyncDiskOwner;
+        self.poll_async_disk_promotes_owner(())
+    }
+
+    fn cancel_async_disk_promote_id(&mut self, id: u64) {
+        use crate::family::kv_disk::AsyncDiskOwner;
+        self.cancel_async_disk_promote_owner(Some(id));
     }
 
     fn cancel_async_disk_promote(&mut self) {
-        if let Some(disk) = self.disk.as_mut() {
-            disk.cancel_async_promote();
-        }
+        use crate::family::kv_disk::AsyncDiskOwner;
+        self.cancel_async_disk_promote_owner(None);
     }
 
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {

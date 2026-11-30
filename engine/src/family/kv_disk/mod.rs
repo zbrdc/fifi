@@ -36,10 +36,11 @@ pub(crate) use host_store::bounded_by_cap;
 pub(crate) use host_store::default_host_budget;
 #[cfg(test)]
 pub(crate) use host_store::object_per_part;
+#[cfg(test)]
+pub(crate) use host_store::AsyncPromoteStart;
 pub(crate) use host_store::{
-    AsyncPromotePoll, AsyncPromoteStart, DiskOwner, DiskParts, HostFamily, HostStoreDisk,
-    SnapshotView, VecFamily, held_of, place_in_vec, plan_tier, plan_tier_explicit, restore_tier,
-    vec_landing,
+    AsyncDiskOwner, DiskOwner, DiskParts, HostFamily, HostStoreDisk, SnapshotView, VecFamily,
+    held_of, place_in_vec, plan_tier, plan_tier_explicit, restore_tier, vec_landing,
 };
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use rows::{cut_rows, pad_rows};
@@ -322,8 +323,9 @@ struct State {
     clock: u64,
     /// Bytes promised to saves in flight.
     reserved: u64,
-    /// The entry a read is streaming; eviction skips it.
-    reading: Option<H64>,
+    /// Entries currently streamed by active sync/async reads (refcounted for K >= 2 readers);
+    /// eviction and stale-tip pruning skip every pinned SHA.
+    reading: std::collections::HashMap<[u8; 32], usize>,
     quota: u64,
     /// Entries removed to stay inside the quota since open.
     evicted: u64,
@@ -394,7 +396,7 @@ impl Shared {
                 .records
                 .iter()
                 .enumerate()
-                .filter(|(_, record)| Some(record.sha) != state.reading)
+                .filter(|(_, record)| !state.reading.contains_key(&record.sha.0))
                 .min_by_key(|(_, record)| record.last_use)
                 .map(|(at, _)| at);
             match victim {
@@ -450,21 +452,22 @@ pub(crate) struct IndexConsistencyReport {
     pub(crate) removed_orphan_objects: usize,
 }
 
-/// Outcome of polling an in-flight asynchronous NVMe read.
-pub(crate) enum AsyncReadPoll {
-    /// Still reading and verifying on the background reader thread.
-    Pending,
-    /// Finished (either verified payload + stats, or a typed `DiskMiss`).
-    Ready(Candidate, Result<(Vec<u8>, ReadStats), DiskMiss>),
-}
+/// Minimum startup O_DIRECT probe throughput (bytes/sec, 250 MiB/s) required to allow
+/// 2 concurrent background NVMe readers. Slower/nearly-full drives stay clamped to 1 reader
+/// so concurrent reads never thrash drive IOPS.
+pub(crate) const CONCURRENT_READ_RATE_FLOOR: f64 = 250.0 * 1024.0 * 1024.0;
+
+/// Optional override for maximum concurrent async NVMe readers (`1..=READ_WORKERS`).
+pub(crate) const ASYNC_DISK_MAX_READERS_VAR: &str = "FIFI_ASYNC_DISK_MAX_READERS";
 
 struct AsyncReadFinished {
-    rings: Vec<ODirectRing>,
+    ring: ODirectRing,
     candidate: Candidate,
     result: Result<(Vec<u8>, ReadStats), DiskMiss>,
 }
 
 struct ActiveAsyncRead {
+    read_id: u64,
     cancel: Arc<AtomicBool>,
     rx: Receiver<AsyncReadFinished>,
     handle: Option<JoinHandle<()>>,
@@ -476,9 +479,10 @@ pub(crate) struct KvDisk {
     commands: SyncSender<Command>,
     events: Receiver<WriteEvent>,
     writer: Option<JoinHandle<()>>,
-    /// One read ring per reader thread (temporarily moved into `async_read` while active).
+    /// One read ring per reader thread (checked out one-per-job into `async_reads` while active).
     rings: Vec<ODirectRing>,
-    async_read: Option<ActiveAsyncRead>,
+    async_reads: Vec<ActiveAsyncRead>,
+    next_read_id: u64,
     next_id: u64,
     /// Bytes and milliseconds of the most recent saves that completed, for the write rate.
     recent_saves: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>>,
@@ -722,7 +726,7 @@ impl KvDisk {
             records,
             clock,
             reserved: 0,
-            reading: None,
+            reading: std::collections::HashMap::new(),
             quota: quota_bytes,
             evicted: 0,
             pinned: std::collections::HashMap::new(),
@@ -769,7 +773,8 @@ impl KvDisk {
                 events,
                 writer: Some(writer),
                 rings,
-                async_read: None,
+                async_reads: Vec::new(),
+                next_read_id: 1,
                 next_id: 0,
                 recent_saves: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 saved_total: std::sync::atomic::AtomicU64::new(0),
@@ -791,6 +796,37 @@ impl KvDisk {
         self.probe_rate
     }
 
+    /// Maximum concurrent background NVMe readers permitted for this drive (`1` on slow/degraded
+    /// drives to prevent IOPS thrashing, `DEFAULT_CONCURRENT_ASYNC_READS` (2) on healthy NVMe,
+    /// or `1..=READ_WORKERS` when explicitly overridden via `FIFI_ASYNC_DISK_MAX_READERS`).
+    pub(crate) fn max_concurrent_async_reads(&self) -> usize {
+        if let Ok(raw) = std::env::var(ASYNC_DISK_MAX_READERS_VAR)
+            && let Ok(n) = raw.trim().parse::<usize>()
+        {
+            return n.clamp(1, READ_WORKERS);
+        }
+        if self.probe_rate >= CONCURRENT_READ_RATE_FLOOR {
+            DEFAULT_CONCURRENT_ASYNC_READS.min(READ_WORKERS)
+        } else {
+            1
+        }
+    }
+
+    /// Longest persisted key of this load that is a prefix of (or equal to) `key`.
+    pub(crate) fn longest_stored_prefix_len(&self, key: &[u32]) -> usize {
+        let state = self.shared.lock();
+        state
+            .records
+            .iter()
+            .filter(|record| {
+                record.namespace == self.shared.namespace
+                    && record.tokens.len() <= key.len()
+                    && key.starts_with(&record.tokens)
+            })
+            .map(|record| record.tokens.len())
+            .max()
+            .unwrap_or(0)
+    }
     /// Entries removed to stay inside the quota since open.
     pub(crate) fn evicted(&self) -> u64 {
         self.shared.lock().evicted
@@ -913,7 +949,7 @@ impl KvDisk {
         let mut report = IndexConsistencyReport::default();
         let mut stale = Vec::new();
         for (at, record) in state.records.iter().enumerate() {
-            if Some(record.sha) == state.reading {
+            if state.reading.contains_key(&record.sha.0) {
                 report.verified_entries += 1;
                 continue;
             }
@@ -973,7 +1009,8 @@ impl KvDisk {
 
     /// Starts an asynchronous background NVMe read + SHA-256 verification into a freshly allocated
     /// host `Vec<u8>` laid out by `shape`, keeping both page-faulting and disk I/O off the caller
-    /// thread. Returns `Err(DiskMiss::Refused)` if another async read is already in flight.
+    /// thread. Returns `Ok(read_id)` when started, or `Err(DiskMiss::Refused)` if the drive's
+    /// concurrent reader cap (`max_concurrent_async_reads()`) is full.
     pub(crate) fn start_async_read_slab(
         &mut self,
         candidate: Candidate,
@@ -981,18 +1018,23 @@ impl KvDisk {
         shape: SlabLayout,
         landing_len: usize,
         cancel: Arc<AtomicBool>,
-    ) -> Result<(), DiskMiss> {
-        if self.async_read.is_some() || self.rings.is_empty() {
+    ) -> Result<u64, DiskMiss> {
+        if self.async_reads.len() >= self.max_concurrent_async_reads() || self.rings.is_empty() {
             return Err(DiskMiss::Refused(
-                "an asynchronous kv disk read is already in flight".into(),
+                "concurrent asynchronous kv disk reader limit reached".into(),
             ));
         }
+        let Some(ring) = self.rings.pop() else {
+            return Err(DiskMiss::Refused("no read ring available".into()));
+        };
+        let read_id = self.next_read_id;
+        self.next_read_id = self.next_read_id.wrapping_add(1).max(1);
         let shared = Arc::clone(&self.shared);
-        let mut rings = std::mem::take(&mut self.rings);
+        let mut rings = vec![ring];
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::sync_channel(1);
         let handle = std::thread::Builder::new()
-            .name("kv-disk-reader".into())
+            .name(format!("kv-disk-reader-{read_id}"))
             .spawn(move || {
                 let result = (|| -> Result<(Vec<u8>, ReadStats), DiskMiss> {
                     if cancel_bg.load(Ordering::Relaxed) {
@@ -1026,97 +1068,127 @@ impl KvDisk {
                     )?;
                     Ok((landing, stats))
                 })();
-                let _ = tx.send(AsyncReadFinished {
-                    rings,
-                    candidate,
-                    result,
-                });
+                if let Some(ring) = rings.pop() {
+                    let _ = tx.send(AsyncReadFinished {
+                        ring,
+                        candidate,
+                        result,
+                    });
+                }
             })
             .map_err(|e| DiskMiss::Refused(format!("spawn kv-disk-reader: {e}")));
         match handle {
             Ok(handle) => {
-                self.async_read = Some(ActiveAsyncRead {
+                self.async_reads.push(ActiveAsyncRead {
+                    read_id,
                     cancel,
                     rx,
                     handle: Some(handle),
                 });
-                Ok(())
+                Ok(read_id)
             }
             Err(miss) => {
-                for _ in 0..READ_WORKERS {
-                    if let Ok(ring) = ODirectRing::new(
-                        NonZeroUsize::MIN,
-                        NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
-                        aligned_buffer(CHUNK_BYTES + SECTOR as usize),
-                    ) {
-                        self.rings.push(ring);
-                    }
+                if let Ok(ring) = ODirectRing::new(
+                    NonZeroUsize::MIN,
+                    NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
+                    aligned_buffer(CHUNK_BYTES + SECTOR as usize),
+                ) {
+                    self.rings.push(ring);
                 }
                 Err(miss)
             }
         }
     }
 
-    /// Non-blocking check on the active asynchronous NVMe read.
-    pub(crate) fn poll_async_read(&mut self) -> Option<AsyncReadPoll> {
-        let active = self.async_read.as_mut()?;
-        match active.rx.try_recv() {
-            Ok(done) => {
-                if let Some(mut active) = self.async_read.take()
-                    && let Some(handle) = active.handle.take()
-                {
-                    let _ = handle.join();
+    /// Non-blocking poll across all active asynchronous NVMe reads, returning every completed
+    /// `(read_id, candidate, result)` and reclaiming each thread's `ODirectRing`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn poll_async_reads(
+        &mut self,
+    ) -> Vec<(u64, Candidate, Result<(Vec<u8>, ReadStats), DiskMiss>)> {
+        let mut ready = Vec::new();
+        let mut idx = 0;
+        while idx < self.async_reads.len() {
+            match self.async_reads[idx].rx.try_recv() {
+                Ok(done) => {
+                    let mut active = self.async_reads.remove(idx);
+                    if let Some(handle) = active.handle.take() {
+                        let _ = handle.join();
+                    }
+                    self.rings.push(done.ring);
+                    ready.push((active.read_id, done.candidate, done.result));
                 }
-                self.rings = done.rings;
-                Some(AsyncReadPoll::Ready(done.candidate, done.result))
-            }
-            Err(mpsc::TryRecvError::Empty) => Some(AsyncReadPoll::Pending),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                if let Some(mut active) = self.async_read.take()
-                    && let Some(handle) = active.handle.take()
-                {
-                    let _ = handle.join();
+                Err(mpsc::TryRecvError::Empty) => {
+                    idx += 1;
                 }
-                for _ in self.rings.len()..READ_WORKERS {
-                    if let Ok(ring) = ODirectRing::new(
-                        NonZeroUsize::MIN,
-                        NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
-                        aligned_buffer(CHUNK_BYTES + SECTOR as usize),
-                    ) {
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let mut active = self.async_reads.remove(idx);
+                    if let Some(handle) = active.handle.take() {
+                        let _ = handle.join();
+                    }
+                    if self.rings.len() + self.async_reads.len() < READ_WORKERS
+                        && let Ok(ring) = ODirectRing::new(
+                            NonZeroUsize::MIN,
+                            NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
+                            aligned_buffer(CHUNK_BYTES + SECTOR as usize),
+                        )
+                    {
                         self.rings.push(ring);
                     }
+                    ready.push((
+                        active.read_id,
+                        Candidate {
+                            sha: H64([0u8; 32]),
+                            key_len: 0,
+                            capture: Capture::Periodic,
+                        },
+                        Err(DiskMiss::Refused(
+                            "kv-disk-reader thread exited unexpectedly".into(),
+                        )),
+                    ));
                 }
-                Some(AsyncReadPoll::Ready(
-                    Candidate {
-                        sha: H64([0u8; 32]),
-                        key_len: 0,
-                        capture: Capture::Periodic,
-                    },
-                    Err(DiskMiss::Refused(
-                        "kv-disk-reader thread exited unexpectedly".into(),
-                    )),
-                ))
             }
         }
+        ready
     }
 
+    pub(crate) fn active_async_read_count(&self) -> usize {
+        self.async_reads.len()
+    }
+
+    #[cfg(test)]
     pub(crate) fn async_read_pending(&self) -> bool {
-        self.async_read.is_some()
+        !self.async_reads.is_empty()
     }
 
-    /// Cancels any active asynchronous NVMe read, joins the background thread cleanly, and
-    /// reclaims its sector-aligned `ODirectRing` buffers without leaking memory or deleting valid
-    /// disk entries.
-    pub(crate) fn cancel_async_read(&mut self) {
-        let Some(mut active) = self.async_read.take() else {
+    /// Cancels one specific active asynchronous NVMe read by `read_id`, leaving any other
+    /// concurrent reader untouched.
+    pub(crate) fn cancel_async_read_by_id(&mut self, read_id: u64) {
+        let Some(pos) = self.async_reads.iter().position(|r| r.read_id == read_id) else {
             return;
         };
+        let mut active = self.async_reads.remove(pos);
         active.cancel.store(true, Ordering::SeqCst);
         if let Some(handle) = active.handle.take() {
             let _ = handle.join();
         }
         if let Ok(done) = active.rx.try_recv() {
-            self.rings = done.rings;
+            self.rings.push(done.ring);
+        }
+    }
+
+    /// Cancels all active asynchronous NVMe reads, joins their threads cleanly, and reclaims
+    /// every sector-aligned `ODirectRing` buffer without leaking memory or deleting valid entries.
+    pub(crate) fn cancel_async_read(&mut self) {
+        let active_list = std::mem::take(&mut self.async_reads);
+        for mut active in active_list {
+            active.cancel.store(true, Ordering::SeqCst);
+            if let Some(handle) = active.handle.take() {
+                let _ = handle.join();
+            }
+            if let Ok(done) = active.rx.try_recv() {
+                self.rings.push(done.ring);
+            }
         }
     }
 }
@@ -1133,11 +1205,17 @@ fn read_entry_into(
     let began = Instant::now();
     {
         let mut state = shared.lock();
-        state.reading = Some(candidate.sha);
+        *state.reading.entry(candidate.sha.0).or_insert(0) += 1;
     }
     let outcome = read_inner_on(shared, rings, candidate, prompt, object_bytes, cancel, sink);
     let mut state = shared.lock();
-    state.reading = None;
+    if let Some(count) = state.reading.get_mut(&candidate.sha.0) {
+        if *count <= 1 {
+            state.reading.remove(&candidate.sha.0);
+        } else {
+            *count -= 1;
+        }
+    }
     match &outcome {
         Ok(_) => {
             let stamp = state.tick();
@@ -1493,6 +1571,9 @@ impl Drop for KvDisk {
 }
 
 /// The reader threads that verify one entry's objects at once, each with its own ring.
+/// Default concurrent async NVMe readers on healthy NVMe drives (`>= CONCURRENT_READ_RATE_FLOOR`).
+const DEFAULT_CONCURRENT_ASYNC_READS: usize = 2;
+
 const READ_WORKERS: usize = 4;
 
 /// What a reader thread sends to the thread that owns the sink.
@@ -1716,7 +1797,7 @@ fn feed(
                     && record.capture == Capture::Tip
                     && record.tokens.len() < job.spec.tokens.len()
                     && job.spec.tokens.starts_with(&record.tokens)
-                    && Some(record.sha) != state.reading
+                    && !state.reading.contains_key(&record.sha.0)
             })
             .map(|(at, _)| at)
             .collect();

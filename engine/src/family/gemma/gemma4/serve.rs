@@ -542,10 +542,37 @@ mod device {
             self.pump_disk(PUMP_EMIT_BYTES);
         }
 
-        /// A graceful stop: writes the tips that exist only in host memory, within the tier's
-        /// bound.
+        /// A graceful stop: cancels any in-flight async promotion and writes the tips that exist
+        /// only in host memory, within the tier's bound.
         fn background_drain(&mut self) {
+            use crate::family::kv_disk::AsyncDiskOwner;
+            self.cancel_async_disk_promote_owner(None);
             self.drain_disk();
+        }
+
+        fn start_async_disk_promote(
+            &mut self,
+            prompt: &[u32],
+            _tip: Option<usize>,
+            cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> crate::family::executor::AsyncDiskPromoteStart {
+            use crate::family::kv_disk::AsyncDiskOwner;
+            self.start_async_disk_promote_owner((), prompt, cancel)
+        }
+
+        fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
+            use crate::family::kv_disk::AsyncDiskOwner;
+            self.poll_async_disk_promotes_owner(())
+        }
+
+        fn cancel_async_disk_promote_id(&mut self, id: u64) {
+            use crate::family::kv_disk::AsyncDiskOwner;
+            self.cancel_async_disk_promote_owner(Some(id));
+        }
+
+        fn cancel_async_disk_promote(&mut self) {
+            use crate::family::kv_disk::AsyncDiskOwner;
+            self.cancel_async_disk_promote_owner(None);
         }
     }
 

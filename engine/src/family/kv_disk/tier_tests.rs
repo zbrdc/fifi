@@ -443,3 +443,136 @@ fn the_drain_names_its_rate_and_where_it_came_from() {
     assert_eq!(source, crate::family::kv_disk::RateSource::Probe);
     assert!(rate > 0.0 && source.describe().contains("probe"));
 }
+
+#[test]
+fn anti_thrash_skips_high_overlap_spills_and_keeps_progress_and_stop_tips() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tier = tier(dir.path());
+    let base = key(10_000, 3);
+    tier.enqueue(held(base.clone(), Capture::Tip, Reason::Watermark, 1));
+    pump_until_idle(&mut tier);
+    assert_eq!(tier.counters.saved, 1);
+
+    // A periodic spill extending `base` by only 5% (95% overlap >= 90% threshold) is throttled.
+    let mut periodic_ext = base.clone();
+    periodic_ext.extend(key(500, 9));
+    tier.enqueue(held(periodic_ext, Capture::Periodic, Reason::Watermark, 2));
+    assert!(tier.queued.is_empty());
+    assert_eq!(tier.counters.throttled, 1);
+
+    // A tiny-delta multi-turn Tip (< 512 new tokens and >= 95% overlap) under background Budget
+    // spill is throttled to prevent per-turn write amplification.
+    let mut tip_tiny = base.clone();
+    tip_tiny.extend(key(128, 10));
+    tier.enqueue(held(tip_tiny.clone(), Capture::Tip, Reason::Budget, 3));
+    assert!(tier.queued.is_empty());
+    assert_eq!(tier.counters.throttled, 2);
+
+    // Graceful stop (`Reason::Stop`) is never throttled even for a tiny-delta Tip.
+    tier.enqueue(held(tip_tiny, Capture::Tip, Reason::Stop, 4));
+    assert_eq!(tier.queued.len(), 1);
+    pump_until_idle(&mut tier);
+    assert_eq!(tier.counters.saved, 2);
+
+    // A Tip with >= 512 new tokens of forward progress IS admitted under background spill.
+    let mut tip_progress = base.clone();
+    tip_progress.extend(key(600, 11));
+    tier.enqueue(held(tip_progress, Capture::Tip, Reason::Watermark, 5));
+    assert_eq!(tier.queued.len(), 1);
+    pump_until_idle(&mut tier);
+    assert_eq!(tier.counters.saved, 3);
+}
+
+#[test]
+fn anti_thrash_eviction_storm_triggers_cooldown_and_blocks_background_spills() {
+    let dir = tempfile::tempdir().unwrap();
+    // Tight quota (~64 KiB = room for ~1-2 entries of ~30 KiB each incl. manifest/envelopes)
+    // triggers evictions on every new distinct entry written after the first 1-2.
+    let (cache, _) = KvDisk::open(&dir.path().join("tight"), 64 * 1024, &load()).unwrap();
+    let mut tier = DiskTier::new("tight engine", cache, 2);
+    // Write up to 8 distinct entries -> causes >= 4 evictions and > quota/2 bytes written in < 60 s.
+    for seed in 1u32..=8 {
+        tier.enqueue(held(
+            key(1_100, seed * 17),
+            Capture::Tip,
+            Reason::Watermark,
+            seed as u8,
+        ));
+        pump_until_idle(&mut tier);
+        if tier.thrash.in_cooldown(Instant::now()) {
+            break;
+        }
+    }
+    assert!(
+        tier.thrash.in_cooldown(Instant::now()),
+        "repeated quota evictions must engage anti-thrash cooldown; evicted={}, saved={}",
+        tier.cache.evicted(),
+        tier.counters.saved
+    );
+    let throttled_before = tier.counters.throttled;
+    // Background Watermark spills are refused during cooldown.
+    tier.enqueue(held(key(1_100, 999), Capture::Tip, Reason::Watermark, 99));
+    assert!(tier.queued.is_empty());
+    assert_eq!(tier.counters.throttled, throttled_before + 1);
+    // While in cooldown, default-enable health reports false.
+    assert!(!tier.is_healthy_for_default_enable());
+}
+
+#[test]
+fn anti_thrash_high_quota_occupancy_drops_periodic_spills_only() {
+    let dir = tempfile::tempdir().unwrap();
+    // Measure exact committed on-disk footprint of one entry, then open a cache sized so 2 entries
+    // fit comfortably under the per-write reservation bound while occupying ~80% (>= 75% threshold).
+    let measure_dir = dir.path().join("measure");
+    let entry_bytes = {
+        let (cache, _) = KvDisk::open(&measure_dir, 1 << 20, &load()).unwrap();
+        let mut t = DiskTier::new("measure", cache, 2);
+        t.enqueue(held(key(1_100, 1), Capture::Tip, Reason::Watermark, 1));
+        pump_until_idle(&mut t);
+        t.cache.used_bytes()
+    };
+    assert!(entry_bytes > 0);
+    let tight_quota = entry_bytes * 2 + entry_bytes / 2;
+    let (cache, _) = KvDisk::open(&dir.path().join("full"), tight_quota, &load()).unwrap();
+    let mut tier = DiskTier::new("full engine", cache, 2);
+    tier.enqueue(held(key(1_100, 1), Capture::Tip, Reason::Watermark, 1));
+    pump_until_idle(&mut tier);
+    tier.enqueue(held(key(1_100, 11), Capture::Tip, Reason::Watermark, 11));
+    pump_until_idle(&mut tier);
+    assert!(
+        tier.cache.used_bytes() * 4 >= tier.cache.quota_bytes() * 3,
+        "used={} quota={}",
+        tier.cache.used_bytes(),
+        tier.cache.quota_bytes()
+    );
+
+    // Periodic background spill is throttled at >= 75% quota.
+    tier.enqueue(held(key(1_100, 2), Capture::Periodic, Reason::Watermark, 2));
+    assert!(tier.queued.is_empty());
+    assert_eq!(tier.counters.throttled, 1);
+
+    // Tip spill is still admitted.
+    tier.enqueue(held(key(1_100, 3), Capture::Tip, Reason::Watermark, 3));
+    assert_eq!(tier.queued.len(), 1);
+}
+
+#[test]
+fn recent_hits_preserve_distinct_concurrent_disk_restores() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tier = tier(dir.path());
+    tier.record_hit(Hit {
+        key_len: 33_000,
+        bytes: 100,
+        ms: 10.0,
+    });
+    tier.record_hit(Hit {
+        key_len: 66_000,
+        bytes: 200,
+        ms: 20.0,
+    });
+    let h1 = tier.take_hit(33_000).expect("33K hit preserved");
+    let h2 = tier.take_hit(66_000).expect("66K hit preserved");
+    assert_eq!(h1.bytes, 100);
+    assert_eq!(h2.bytes, 200);
+    assert!(tier.take_hit(33_000).is_none());
+}
