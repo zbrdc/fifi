@@ -513,6 +513,8 @@ fn attn_decode_gqa_geometries_head_dims_and_odd_tails_match_cpu() {
         (1, 16, 2, 256, 17, 32, true, false),
         (1, 12, 1, 64, 33, 16, false, true),
         (1, 12, 2, 128, 65, 32, true, true),
+        (1, 16, 2, 256, 257, 64, true, false),
+        (1, 16, 2, 256, 513, 128, true, false),
         (7, 16, 2, 256, 19, 1, true, false),
         (5, 12, 1, 128, 31, 4, false, true),
     ];

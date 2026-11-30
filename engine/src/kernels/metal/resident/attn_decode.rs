@@ -49,7 +49,7 @@ const MAX_TOKENS: usize = 65_535;
 const MAX_HEADS: usize = 256;
 const MAX_KV_HEADS: usize = 64;
 const MAX_ROWS: usize = (1 << 30) - 1;
-const MAX_SPLITS: usize = 64;
+const MAX_SPLITS: usize = 128;
 const MAX_GQA_GROUP: usize = 8;
 const SCALE_LIMIT: f32 = 1e30;
 

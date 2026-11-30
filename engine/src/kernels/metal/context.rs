@@ -216,6 +216,14 @@ impl MetalContext {
             .map_err(|_| terminal_failure(ALLOCATE_OPERATION))
     }
 
+    /// Recommended maximum GPU working-set size in bytes reported by the Metal device.
+    pub(crate) fn recommended_max_working_set_size(&self) -> Result<usize, EngError> {
+        ensure_usable(&TERMINAL)?;
+        let _guard = DispatchGuard::enter(&TERMINAL);
+        native::recommended_max_working_set_size(&self.shared.runtime)
+            .map_err(|_| terminal_failure(ALLOCATE_OPERATION))
+    }
+
     /// The first read of every page of `buffer`, the whole pages of a mapped file: one word
     /// every 4 KiB, one thread each, a waited launch. A dispatch that comes after it finds the
     /// pages mapped for the GPU. The GPU time of the pass in nanoseconds; `BadRequest` for a

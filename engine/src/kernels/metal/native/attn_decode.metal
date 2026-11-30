@@ -37,7 +37,7 @@ constant constexpr uint kQuietNaNBits = 0x7fc00000u;
 constant constexpr uint kMaxKvLen = 0x40000000u;
 constant constexpr uint kKeyTile = 16u;
 constant constexpr uint kMaxGqaGroup = 8u;
-constant constexpr uint kMaxSplits = 64u;
+constant constexpr uint kMaxSplits = 128u;
 
 static inline bool is_bad_kv_len(constant AttnDecodeParams &p, int kv_len_val) {
   return (kv_len_val < 1) || (uint(kv_len_val) >= kMaxKvLen)

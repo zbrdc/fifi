@@ -22,9 +22,8 @@ use super::walk;
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::qwen::recipe as qwen_recipe;
-use crate::family::qwen::sensenova::step::yarn_inv_freq;
 use crate::family::session::TokenStepper;
-use crate::family::yarn_policy::YarnPolicy;
+use crate::family::yarn_policy::{self, YarnPolicy};
 use crate::kernels::metal::{
     DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalWeights, WeightMap,
 };
@@ -101,7 +100,14 @@ impl MetalStepRunner {
         }
         let ctx = MetalContext::new()?;
         let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
-        let model = qwen_recipe::routed_experts(map.header())?;
+        let weights_bytes = ctx.live_bytes();
+        let scale_override = yarn_policy::env_scale_override()?;
+        let model = qwen_recipe::routed_experts_with_override(map.header(), scale_override)?;
+        let yarn = YarnPolicy::from_header_for_arch(
+            map.header(),
+            qwen_recipe::ROUTED_EXPERTS,
+            scale_override,
+        )?;
         let s = &model.shape;
         let (layers, slots) = qwen_recipe::layers(&model.visits, model.blocks);
         let weights = MetalWeights::from_map(map);
@@ -114,15 +120,16 @@ impl MetalStepRunner {
             conv_kernel: s.conv_kernel,
             conv_dim: s.conv_dim(),
         };
+        let row_splits = if cache_rows > 65_536 { 64 } else { 32 };
         let attn_dims = attend::Dims {
             heads: s.heads_q,
             kv_heads: s.heads_kv,
             head_dim: s.head_dim,
-            scale: (s.head_dim as f32).sqrt().recip(),
+            scale: yarn.attn_scale(s.head_dim),
             eps: s.eps,
             rot_dims: model.rope.dims,
             freq_base: model.rope.freq_base,
-            row_splits: 32,
+            row_splits,
         };
 
         let alloc = Zeroed(OnMetal(&ctx));
@@ -147,27 +154,6 @@ impl MetalStepRunner {
                 fixup: 4,
             },
         )?;
-        let mut state_layout = StepStateLayout::builder(cache_rows);
-        if slots.delta > 0 {
-            state_layout = state_layout.recurrent_with_kind(
-                RecurrentKind::DeltaNet,
-                slots.delta,
-                delta_dims.conv_dim * (delta_dims.conv_kernel - 1),
-                delta_dims.value_heads * delta_dims.key_dim * delta_dims.value_dim,
-            );
-        }
-        let state_layout = state_layout
-            .attention_uniform(
-                slots.attend,
-                KvFormat::F16,
-                KvRowShape {
-                    heads_kv: attn_dims.kv_heads as u64,
-                    head_dim: attn_dims.head_dim as u64,
-                },
-                None,
-            )
-            .finalize()?;
-        let state = State::from_layout(&alloc, &state_layout)?;
         let (moe, shared_ffn) = match model.experts {
             Some((experts, used)) => {
                 let dims = moe::Dims {
@@ -212,10 +198,62 @@ impl MetalStepRunner {
         };
         let attn_query = ctx.allocate(max_chunk * attn_dims.heads * attn_dims.head_dim * 4)?;
         let attn_part = ctx.allocate(attn_dims.row_part_bytes(max_chunk)?)?;
-        let inv_freq = ctx.upload(&f32_bytes(&yarn_inv_freq(&model.rope)))?;
+        let inv_freq = ctx.upload(&f32_bytes(&yarn.inv_freqs_f32()))?;
         let pos_buf = ctx.upload(&0i32.to_le_bytes())?;
         let kv_len_buf = ctx.upload(&1i32.to_le_bytes())?;
         let attn_status = ctx.upload(&0i32.to_le_bytes())?;
+
+        let scratch_bytes = ctx.live_bytes().saturating_sub(weights_bytes);
+        let kv_bytes = 2usize
+            .saturating_mul(slots.attend)
+            .saturating_mul(cache_rows)
+            .saturating_mul(attn_dims.kv_heads)
+            .saturating_mul(attn_dims.head_dim)
+            .saturating_mul(2);
+        let delta_bytes = slots
+            .delta
+            .saturating_mul(
+                delta_dims
+                    .conv_dim
+                    .saturating_mul(delta_dims.conv_kernel.saturating_sub(1))
+                    .saturating_add(
+                        delta_dims
+                            .value_heads
+                            .saturating_mul(delta_dims.key_dim)
+                            .saturating_mul(delta_dims.value_dim),
+                    ),
+            )
+            .saturating_mul(4);
+        super::metal_serve::check_metal_working_set_admission(
+            model.family,
+            weights_bytes,
+            kv_bytes,
+            delta_bytes.saturating_add(scratch_bytes),
+            cache_rows,
+            ctx.recommended_max_working_set_size()?,
+        )?;
+
+        let mut state_layout = StepStateLayout::builder(cache_rows);
+        if slots.delta > 0 {
+            state_layout = state_layout.recurrent_with_kind(
+                RecurrentKind::DeltaNet,
+                slots.delta,
+                delta_dims.conv_dim * (delta_dims.conv_kernel - 1),
+                delta_dims.value_heads * delta_dims.key_dim * delta_dims.value_dim,
+            );
+        }
+        let state_layout = state_layout
+            .attention_uniform(
+                slots.attend,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: attn_dims.kv_heads as u64,
+                    head_dim: attn_dims.head_dim as u64,
+                },
+                None,
+            )
+            .finalize()?;
+        let state = State::from_layout(&alloc, &state_layout)?;
 
         let frame = MetalFrame::new(ctx.frame());
         let runner = Self {
@@ -274,6 +312,7 @@ impl MetalStepRunner {
         }
         let ctx = MetalContext::new()?;
         let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
+        let weights_bytes = ctx.live_bytes();
         let header = map.header();
         let arch = "mellum";
         let reject = |what: String| EngError::Checkpoint(format!("{arch}: {what}"));
@@ -454,18 +493,6 @@ impl MetalStepRunner {
                 fixup: 4,
             },
         )?;
-        let state_layout = StepStateLayout::builder(cache_rows)
-            .attention_uniform(
-                block_count,
-                KvFormat::F16,
-                KvRowShape {
-                    heads_kv: heads_kv as u64,
-                    head_dim: head_dim as u64,
-                },
-                None,
-            )
-            .finalize()?;
-        let state = State::from_layout(&alloc, &state_layout)?;
         let moe_dims = moe::Dims {
             hidden,
             inner: expert_ff,
@@ -482,6 +509,35 @@ impl MetalStepRunner {
         let pos_buf = ctx.upload(&0i32.to_le_bytes())?;
         let kv_len_buf = ctx.upload(&1i32.to_le_bytes())?;
         let attn_status = ctx.upload(&0i32.to_le_bytes())?;
+
+        let scratch_bytes = ctx.live_bytes().saturating_sub(weights_bytes);
+        let kv_bytes = 2usize
+            .saturating_mul(block_count)
+            .saturating_mul(cache_rows)
+            .saturating_mul(heads_kv)
+            .saturating_mul(head_dim)
+            .saturating_mul(2);
+        super::metal_serve::check_metal_working_set_admission(
+            "mellum",
+            weights_bytes,
+            kv_bytes,
+            scratch_bytes,
+            cache_rows,
+            ctx.recommended_max_working_set_size()?,
+        )?;
+
+        let state_layout = StepStateLayout::builder(cache_rows)
+            .attention_uniform(
+                block_count,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: heads_kv as u64,
+                    head_dim: head_dim as u64,
+                },
+                None,
+            )
+            .finalize()?;
+        let state = State::from_layout(&alloc, &state_layout)?;
 
         let frame = MetalFrame::new(ctx.frame());
         let runner = Self {

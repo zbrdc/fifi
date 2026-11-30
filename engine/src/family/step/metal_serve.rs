@@ -5,6 +5,7 @@
 //! MLX serving remains the default fallback until live HTTP serving qualification completes.
 
 use crate::EngError;
+use crate::family::yarn_policy::{RopeScaleOverride, scaled_context_ceiling};
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use std::path::{Path, PathBuf};
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -14,8 +15,49 @@ use std::time::Instant;
 /// 32,768 positions of FP16 KV across Qwen3.6's 10 attention layers take ~640 MiB.
 pub(crate) const METAL_Q36_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 
-/// Maximum context limit admitted by the Qwen3.6 native Metal serving launcher.
+/// Native (unscaled) maximum context limit admitted by the Qwen3.6 native Metal serving launcher.
+/// Opt-in `FIFI_STEP_YARN_FACTOR` extends this ceiling up to `1_048_576` (524,288 at `2.0`).
 pub(crate) const METAL_Q36_MAX_CONTEXT_LIMIT: u32 = 262_144;
+
+/// Resolves the maximum admitted context limit for Qwen3.6 on native Metal, extending the native
+/// `262_144` ceiling when opt-in YaRN scaling (`FIFI_STEP_YARN_FACTOR`) is configured.
+pub(crate) fn resolve_metal_q36_max_context_limit(yarn_override: Option<RopeScaleOverride>) -> u32 {
+    scaled_context_ceiling(METAL_Q36_MAX_CONTEXT_LIMIT, yarn_override)
+}
+
+/// Validates that the estimated Metal working set (mapped weights + KV cache + recurrent/scratch
+/// buffers + [`crate::family::mem::DEVICE`]'s `admission_margin`) fits within the device's
+/// `recommendedMaxWorkingSetSize` before allocating multi-GiB KV caches.
+pub(crate) fn check_metal_working_set_admission(
+    family: &str,
+    weights_bytes: usize,
+    kv_bytes: usize,
+    state_and_scratch_bytes: usize,
+    cache_rows: usize,
+    working_set_bytes: usize,
+) -> Result<(), EngError> {
+    if working_set_bytes == 0 {
+        return Ok(());
+    }
+    let runtime_margin = crate::family::mem::DEVICE.admission_margin as usize;
+    let required = weights_bytes
+        .saturating_add(kv_bytes)
+        .saturating_add(state_and_scratch_bytes)
+        .saturating_add(runtime_margin);
+    if required > working_set_bytes {
+        let to_gib = |b: usize| b as f64 / (1024.0 * 1024.0 * 1024.0);
+        return Err(EngError::MemoryPlan(format!(
+            "{family} metal: requested cache_rows={cache_rows} requires {:.2} GiB (weights {:.2} GiB + KV {:.2} GiB + state/scratch {:.2} GiB + {:.2} GiB headroom), exceeding Metal recommendedMaxWorkingSetSize of {:.2} GiB; lower context_limit or use a host with more unified memory",
+            to_gib(required),
+            to_gib(weights_bytes),
+            to_gib(kv_bytes),
+            to_gib(state_and_scratch_bytes),
+            to_gib(runtime_margin),
+            to_gib(working_set_bytes),
+        )));
+    }
+    Ok(())
+}
 
 /// Preferred automatic prefill chunk size for qualified contexts (`<= 262_144`).
 /// Qualified on M4 Max Qwen3.6 live HTTP serving (192/192 greedy parity, 1,146–1,218 tok/s 4K
@@ -164,12 +206,19 @@ pub(crate) fn start_qwen36_entry(
     use crate::tokenizer::TokenizerBundle;
 
     let gguf_path = select_gguf_for_arch(model_dir, "qwen35moe", "Qwen3.6 Metal model")?;
+    let yarn_override = crate::family::yarn_policy::env_scale_override()?;
+    let max_context_limit = resolve_metal_q36_max_context_limit(yarn_override);
     let context_limit = options
         .and_then(|o| o.context_limit)
         .unwrap_or(METAL_Q36_DEFAULT_CONTEXT_LIMIT);
-    if !(2..=METAL_Q36_MAX_CONTEXT_LIMIT).contains(&context_limit) {
+    if !(2..=max_context_limit).contains(&context_limit) {
+        let hint = if context_limit > METAL_Q36_MAX_CONTEXT_LIMIT && yarn_override.is_none() {
+            "; set FIFI_STEP_YARN_FACTOR (e.g. 2.0 for 524288) to opt into YaRN context extension"
+        } else {
+            ""
+        };
         return Err(EngError::BadRequest(format!(
-            "engine config: context_limit must be between 2 and {METAL_Q36_MAX_CONTEXT_LIMIT}, found {context_limit}"
+            "engine config: context_limit must be between 2 and {max_context_limit}, found {context_limit}{hint}"
         )));
     }
     let env_chunk = std::env::var("FIFI_METAL_PREFILL_CHUNK").ok();
@@ -222,8 +271,9 @@ pub(crate) fn start_qwen36_entry(
         let _ = runner.decode_greedy(0, 0)?;
         runner.reset()?;
         let load_s = t0.elapsed().as_secs_f64();
+        let yarn_factor = yarn_override.map_or(1.0, |ov| ov.factor);
         eprintln!(
-            "q36 metal: loaded {} in {load_s:.2}s (context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}, buffers={})",
+            "q36 metal: loaded {} in {load_s:.2}s (context_limit={context_limit}, yarn_factor={yarn_factor:.2}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}, buffers={})",
             gguf_for_worker.display(),
             runner.live_bytes() as f64 / (1024.0 * 1024.0),
             runner.live_buffers(),
@@ -300,5 +350,60 @@ mod tests {
         assert!(resolve_metal_prefill_chunk(Some("0"), None, 32_768).is_err());
         assert!(resolve_metal_prefill_chunk(Some("1025"), None, 32_768).is_err());
         assert!(resolve_metal_prefill_chunk(Some("abc"), None, 32_768).is_err());
+    }
+
+    #[test]
+    fn metal_q36_context_ceiling_scales_with_opt_in_yarn() {
+        assert_eq!(resolve_metal_q36_max_context_limit(None), 262_144);
+        assert_eq!(
+            resolve_metal_q36_max_context_limit(Some(RopeScaleOverride::with_factor(2.0))),
+            524_288
+        );
+        assert_eq!(
+            resolve_metal_q36_max_context_limit(Some(RopeScaleOverride::with_factor(4.0))),
+            1_048_576
+        );
+    }
+
+    #[test]
+    fn metal_working_set_admission_admits_512k_and_refuses_1m_on_31gib_device() {
+        let m4_max_31gib = 31usize << 30;
+        let weights = 19_038usize << 20; // ~18.59 GiB Q4_K_M GGUF
+        let state_scratch = 800usize << 20; // ~0.78 GiB DeltaNet + chunk=512 scratch
+        let kv_256k = 10 * 2 * 262_145 * 2 * 256 * 2; // ~5.00 GiB
+        let kv_512k = 10 * 2 * 524_289 * 2 * 256 * 2; // ~10.00 GiB
+        let kv_1m = 10 * 2 * 1_048_577 * 2 * 256 * 2; // ~20.00 GiB
+
+        check_metal_working_set_admission(
+            "qwen",
+            weights,
+            kv_256k,
+            state_scratch,
+            262_145,
+            m4_max_31gib,
+        )
+        .expect("256K fits comfortably in 31 GiB working set");
+        check_metal_working_set_admission(
+            "qwen",
+            weights,
+            kv_512k,
+            state_scratch,
+            524_289,
+            m4_max_31gib,
+        )
+        .expect("512K fits in 31 GiB working set");
+        let err = check_metal_working_set_admission(
+            "qwen",
+            weights,
+            kv_1m,
+            state_scratch,
+            1_048_577,
+            m4_max_31gib,
+        )
+        .expect_err("1M exceeds 31 GiB working set");
+        assert!(
+            matches!(err, EngError::MemoryPlan(ref msg) if msg.contains("recommendedMaxWorkingSetSize")),
+            "unexpected error: {err:?}"
+        );
     }
 }

@@ -225,6 +225,18 @@ int inference_metal_max_buffer_length(void *runtime, size_t *out) noexcept {
     });
 }
 
+// Recommended maximum working-set size in bytes reported by Metal for this device.
+int inference_metal_recommended_max_working_set_size(void *runtime, size_t *out) noexcept {
+    return guarded("recommended_max_working_set_size", [&]() -> int {
+        id<MTLDevice> device = device_of(runtime);
+        if (device == nil || out == nullptr) {
+            return kStatusInvalid;
+        }
+        *out = static_cast<size_t>(device.recommendedMaxWorkingSetSize);
+        return kStatusOk;
+    });
+}
+
 // A buffer with no copy over storage the caller owns and keeps mapped for the buffer's life:
 // the pages of a mapped file. Metal wants an address at a page boundary and a length that is
 // a multiple of the page size: the length is cut down to one, so the bytes of the last partial

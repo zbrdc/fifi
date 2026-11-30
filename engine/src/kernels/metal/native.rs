@@ -105,6 +105,8 @@ unsafe extern "C" {
     fn bridge_buffer_new(runtime: *mut c_void, bytes: usize, out: *mut *mut c_void) -> c_int;
     #[link_name = "inference_metal_max_buffer_length"]
     fn bridge_max_buffer_length(runtime: *mut c_void, out: *mut usize) -> c_int;
+    #[link_name = "inference_metal_recommended_max_working_set_size"]
+    fn bridge_recommended_max_working_set_size(runtime: *mut c_void, out: *mut usize) -> c_int;
     #[link_name = "inference_metal_buffer_contents"]
     fn bridge_buffer_contents(buffer: *mut c_void) -> *mut u8;
     #[link_name = "inference_metal_buffer_wrap"]
@@ -227,6 +229,18 @@ pub(super) fn max_buffer_length(runtime: &RawRuntime) -> Result<usize, c_int> {
     // SAFETY: the pointer is a live runtime, the invariant of this module; the call raises no
     // exception and writes `out`.
     let status = unsafe { bridge_max_buffer_length(runtime.pointer, &mut out) };
+    if status != 0 {
+        return Err(status);
+    }
+    Ok(out)
+}
+
+/// Recommended maximum GPU working-set size in bytes reported by the Metal device.
+pub(super) fn recommended_max_working_set_size(runtime: &RawRuntime) -> Result<usize, c_int> {
+    let mut out = 0usize;
+    // SAFETY: the pointer is a live runtime, the invariant of this module; the call raises no
+    // exception and writes `out`.
+    let status = unsafe { bridge_recommended_max_working_set_size(runtime.pointer, &mut out) };
     if status != 0 {
         return Err(status);
     }

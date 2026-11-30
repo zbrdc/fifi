@@ -97,10 +97,10 @@ pub(crate) fn parse_scale_override(raw: &str) -> Result<Option<RopeScaleOverride
 /// Reads optional `FIFI_STEP_YARN_FACTOR` (default unset / off) for opt-in YaRN context
 /// extension across unified `family/step` models.
 #[cfg_attr(
-    not(feature = "native-cuda"),
+    not(any(feature = "native-cuda", feature = "native-metal")),
     allow(
         dead_code,
-        reason = "read by CUDA recipe and serve paths; parser is unit-tested on all targets"
+        reason = "read by CUDA/Metal recipe and serve paths; parser is unit-tested on all targets"
     )
 )]
 pub(crate) fn env_scale_override() -> Result<Option<RopeScaleOverride>, EngError> {
