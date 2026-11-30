@@ -255,12 +255,9 @@ pub(crate) struct StepDiskStats {
 /// persisted writes, unfinished pending writes, failures/timeouts, and the deepest durable
 /// checkpoint known on disk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "structured drain contract consumed by shutdown tests and residency orchestration"
-    )
+#[allow(
+    dead_code,
+    reason = "structured drain contract consumed by shutdown tests and residency orchestration"
 )]
 pub(crate) struct DrainOutcome {
     pub(crate) persisted: bool,
@@ -670,11 +667,72 @@ impl StepDiskTier {
         self.last_tier
     }
 
+    /// Whether the disk index holds any candidate strictly longer than `ram_best_len` for `below`.
+    pub(crate) fn has_longer_candidate(&self, below: &[u32], ram_best_len: usize) -> bool {
+        self.disk
+            .tier
+            .cache
+            .lookup(below)
+            .is_some_and(|candidate| candidate.key_len > ram_best_len)
+    }
+
     /// Updates [`Self::last_tier`] after a RAM restore when disk was not used.
     pub(crate) fn note_ram_restore(&mut self, restored_len: usize) {
         self.disk.tier.hit = None;
         self.last_tier = restore_tier(Some(&mut self.disk), restored_len, None);
     }
+}
+
+/// Plans and opens a portable [`StepDiskTier`] for any single-session family using the shared
+/// versioned [`StateFamily`] contract (`step-state-v2`). When `default_on` is false, the tier
+/// activates only when `kv_cache` is explicitly configured (or opted in via environment).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_serial_disk_tier(
+    label: &'static str,
+    family_dir: &'static str,
+    adapter: &'static str,
+    backend_tag: &'static str,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    prefix_reuse: bool,
+    weights_hex: String,
+    text_identity: &crate::tokenizer::TokenizerIdentity,
+    shape: &SnapshotShape,
+    longest: usize,
+    position_encoding: &PositionEncoding,
+    piece: usize,
+    numeric_path: String,
+    default_on: bool,
+) -> Result<Option<StepDiskTier>, EngError> {
+    if !prefix_reuse {
+        eprintln!("{label}: kv disk tier off: prefix reuse is off");
+        return Ok(None);
+    }
+    let planned = if default_on {
+        crate::family::kv_disk::plan_tier(kv_cache, family_dir, label)?
+    } else {
+        crate::family::kv_disk::plan_tier_explicit(kv_cache, family_dir, label)?
+    };
+    let Some((resolved, origin)) = planned else {
+        return Ok(None);
+    };
+    let identity = PrefixIdentity {
+        weights: weights_hex.into(),
+        tokenizer: crate::weights::sha256_hex(&text_identity.tokenizer_json).into(),
+        template: crate::weights::sha256_hex(&text_identity.chat_template_jinja).into(),
+    };
+    let plan = CheckpointPlan::new(piece.max(1), 2, shape.has_recurrent(), None, 1)?;
+    let contract = family_contract(adapter, backend_tag, shape, position_encoding, "chat");
+    let load = load_identity(&identity, shape, contract, numeric_path);
+    let Some(disk) = HostStoreDisk::open(label, &resolved, origin, &load, 4) else {
+        return Ok(None);
+    };
+    Ok(Some(StepDiskTier::with_shape(
+        disk,
+        shape.clone(),
+        longest,
+        plan,
+        Vec::new(),
+    )))
 }
 
 /// Plans and opens a [`StepDiskTier`] for any GGUF-backed single-session [`SerialDecode`] family
@@ -700,38 +758,26 @@ pub(crate) fn open_serial_gguf_disk_tier(
         eprintln!("{label}: kv disk tier off: prefix reuse is off");
         return Ok(None);
     }
-    let Some((resolved, origin)) = crate::family::kv_disk::plan_tier(kv_cache, family_dir, label)?
-    else {
-        return Ok(None);
-    };
     let weights_hex = crate::weights::sha256_hex(
         &crate::weights::gguf_identity_digest(header, gguf_path, None)
             .map_err(|error| EngError::Checkpoint(format!("{label} prefix identity: {error}")))?,
     );
-    let identity = PrefixIdentity {
-        weights: weights_hex.into(),
-        tokenizer: crate::weights::sha256_hex(&text_identity.tokenizer_json).into(),
-        template: crate::weights::sha256_hex(&text_identity.chat_template_jinja).into(),
-    };
-    let plan = CheckpointPlan::new(piece.max(1), 2, shape.has_recurrent(), None, 1)?;
-    let contract = family_contract(
+    open_serial_disk_tier(
+        label,
+        family_dir,
         adapter,
         "cuda.single-card",
+        kv_cache,
+        prefix_reuse,
+        weights_hex,
+        text_identity,
         shape,
-        position_encoding,
-        "chat",
-    );
-    let load = load_identity(&identity, shape, contract, numeric_path);
-    let Some(disk) = HostStoreDisk::open(label, &resolved, origin, &load, 4) else {
-        return Ok(None);
-    };
-    Ok(Some(StepDiskTier::with_shape(
-        disk,
-        shape.clone(),
         longest,
-        plan,
-        Vec::new(),
-    )))
+        position_encoding,
+        piece,
+        numeric_path,
+        true,
+    )
 }
 
 #[cfg(test)]

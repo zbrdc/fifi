@@ -38,7 +38,8 @@ pub(crate) use host_store::default_host_budget;
 pub(crate) use host_store::object_per_part;
 pub(crate) use host_store::{
     AsyncPromotePoll, AsyncPromoteStart, DiskOwner, DiskParts, HostFamily, HostStoreDisk,
-    SnapshotView, VecFamily, held_of, place_in_vec, plan_tier, restore_tier, vec_landing,
+    SnapshotView, VecFamily, held_of, place_in_vec, plan_tier, plan_tier_explicit, restore_tier,
+    vec_landing,
 };
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use rows::{cut_rows, pad_rows};
@@ -1288,7 +1289,6 @@ fn read_inner_on(
 }
 
 impl KvDisk {
-
     /// Starts a save, or says why it is not worth one. The entry's bytes are reserved against the
     /// quota first, evicting the least recently used entries to make room.
     pub(crate) fn begin_write(&mut self, spec: WriteSpec) -> Result<WriteJob, WriteSkip> {

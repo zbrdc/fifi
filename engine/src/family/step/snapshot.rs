@@ -115,7 +115,7 @@ pub(crate) fn check_snapshot_plane_format(
         ));
     }
     match format {
-        KvFormat::F16 => Ok(()),
+        KvFormat::F16 | KvFormat::F32 => Ok(()),
         KvFormat::Int8 {
             group: 32,
             scale_bytes: 2,
@@ -151,13 +151,6 @@ pub(crate) fn snapshot_plane_bytes(
 
 impl SnapshotShape {
     /// Derives a canonical [`SnapshotShape`] directly from a validated [`StepStateLayout`].
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "layout-derived snapshot shape constructor for host/disk tests and families"
-        )
-    )]
     pub(crate) fn from_layout(
         layout: &StepStateLayout,
         rollback_slack: usize,
@@ -641,8 +634,7 @@ impl StateSnapshot {
         Rc::clone(&self.data)
     }
 
-    /// The buffer, for the tests of the code that writes and reads it.
-    #[cfg(test)]
+    /// The packed canonical payload buffer.
     pub(crate) fn buffer(&self) -> &[u8] {
         &self.data
     }

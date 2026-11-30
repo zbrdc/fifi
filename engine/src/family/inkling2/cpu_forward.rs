@@ -125,9 +125,8 @@ pub(crate) struct CpuForward {
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     prefill_pool: std::cell::RefCell<prefill::PrefillPool>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    shared_embed: std::cell::RefCell<
-        Option<std::rc::Rc<crate::kernels::cuda::resident::embed::EmbedTable>>,
-    >,
+    shared_embed:
+        std::cell::RefCell<Option<std::rc::Rc<crate::kernels::cuda::resident::embed::EmbedTable>>>,
     pub(super) weights: Weights,
     pub(super) context: usize,
     pub(super) phase_profile: Option<Box<PhaseProfile>>,
@@ -156,6 +155,271 @@ pub(super) struct PrefixState {
     position: usize,
     visits: Vec<VisitState>,
     features: Vec<Arc<[f32]>>,
+}
+
+impl PrefixState {
+    pub(super) fn host_bytes(&self) -> u64 {
+        let visits: u64 = self.visits.iter().map(VisitState::host_bytes).sum();
+        let features: u64 = self
+            .features
+            .iter()
+            .map(|row| (row.len() * std::mem::size_of::<f32>()) as u64)
+            .sum();
+        visits.saturating_add(features)
+    }
+}
+
+/// Geometry required to pack and unpack [`PrefixState`] into the shared versioned
+/// [`crate::family::step::snapshot::StateSnapshot`] format (`step-state-v2`).
+pub(super) struct InklingSnapshotSpec {
+    visits: Vec<LayerVisit>,
+    context: usize,
+    past: usize,
+    hidden: usize,
+    swa_kv_heads: u64,
+    swa_head_dim: u64,
+    global_kv_heads: u64,
+    global_head_dim: u64,
+    window: usize,
+    taps: Vec<usize>,
+}
+
+impl InklingSnapshotSpec {
+    fn visit_dims(&self, attention: Attention) -> (u64, u64, usize) {
+        match attention {
+            Attention::Local => (
+                self.swa_kv_heads,
+                self.swa_head_dim,
+                (self.swa_kv_heads * self.swa_head_dim) as usize,
+            ),
+            Attention::Global => (
+                self.global_kv_heads,
+                self.global_head_dim,
+                (self.global_kv_heads * self.global_head_dim) as usize,
+            ),
+        }
+    }
+
+    fn visit_conv_bytes(&self, attention: Attention) -> Result<usize, EngError> {
+        let (_, _, kv_width) = self.visit_dims(attention);
+        let row_floats = kv_width
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(self.hidden.checked_mul(2)?))
+            .ok_or_else(|| bad("Inkling snapshot conv width overflow"))?;
+        self.past
+            .checked_mul(row_floats)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| bad("Inkling snapshot conv size overflow"))
+    }
+
+    pub(super) fn shape(&self) -> Result<crate::family::step::snapshot::SnapshotShape, EngError> {
+        use crate::family::kv_format::{KvFormat, KvRowShape};
+        use crate::family::step::layout::{
+            AttentionSpec, RecurrentKind, SlidingWindow, StepStateLayout,
+        };
+        use crate::family::step::snapshot::SnapshotShape;
+
+        let mut total_conv_bytes = 0usize;
+        for v in &self.visits {
+            let visit_bytes = self.visit_conv_bytes(v.attention)?;
+            total_conv_bytes = total_conv_bytes
+                .checked_add(visit_bytes)
+                .ok_or_else(|| bad("Inkling snapshot conv slab overflow"))?;
+        }
+        let mut builder = StepStateLayout::builder(self.context);
+        if total_conv_bytes > 0 {
+            builder = builder.recurrent_with_kind(RecurrentKind::Conv, 1, total_conv_bytes / 4, 0);
+        }
+        let sliding = SlidingWindow::new(self.window, 0, self.window)?;
+        for visit in &self.visits {
+            let (heads_kv, head_dim, _) = self.visit_dims(visit.attention);
+            let window = (visit.attention == Attention::Local).then_some(sliding);
+            builder = builder.push_attention(AttentionSpec::uniform(
+                KvFormat::F32,
+                KvRowShape { heads_kv, head_dim },
+                window,
+            ));
+        }
+        if !self.taps.is_empty() {
+            builder = builder.push_attention(AttentionSpec {
+                k_format: KvFormat::F32,
+                v_format: None,
+                row_shape: KvRowShape {
+                    heads_kv: self.taps.len() as u64,
+                    head_dim: self.hidden as u64,
+                },
+                sliding: None,
+            });
+        }
+        let layout = builder.finalize()?;
+        SnapshotShape::from_layout(&layout, 0)
+    }
+
+    /// Packs a materialized [`PrefixState`] into a canonical [`StateSnapshot`]. When
+    /// `admit_host` is true, checks host memory room before allocating the staging buffer.
+    pub(super) fn pack(
+        &self,
+        state: &PrefixState,
+        admit_host: bool,
+    ) -> Result<crate::family::step::snapshot::StateSnapshot, EngError> {
+        use crate::family::step::snapshot::StateSnapshot;
+
+        if state.visits.len() != self.visits.len() {
+            return Err(bad(format!(
+                "Inkling snapshot visit count {} != expected {}",
+                state.visits.len(),
+                self.visits.len()
+            )));
+        }
+        let expected_features = if self.taps.is_empty() {
+            0
+        } else {
+            state.position
+        };
+        if state.features.len() != expected_features {
+            return Err(bad(format!(
+                "Inkling snapshot DSpark feature count {} != expected {expected_features}",
+                state.features.len()
+            )));
+        }
+        let shape = self.shape()?;
+        let total = shape.bytes(state.position)?;
+        if admit_host
+            && let Some(room) = crate::family::mem::entry_room_bytes("inkling2")
+            && (total as u64) > room
+        {
+            return Err(EngError::MemoryPlan(format!(
+                "inkling2: snapshot staging ({total} B) exceeds host room ({room} B)"
+            )));
+        }
+        let mut buf = Vec::with_capacity(total);
+        // 1. Fixed convolution ring across all visits.
+        for (visit_spec, visit_state) in self.visits.iter().zip(&state.visits) {
+            if visit_state.position() != state.position {
+                return Err(bad(format!(
+                    "Inkling snapshot visit {} position {} != state position {}",
+                    visit_spec.state_slot,
+                    visit_state.position(),
+                    state.position
+                )));
+            }
+            let (_, _, kv_width) = self.visit_dims(visit_spec.attention);
+            visit_state.append_convs_le(self.past, kv_width, self.hidden, &mut buf)?;
+        }
+        // 2. Per-visit K then V planes in canonical logical order (oldest first).
+        for (visit_spec, visit_state) in self.visits.iter().zip(&state.visits) {
+            let (_, _, kv_width) = self.visit_dims(visit_spec.attention);
+            let rows = match visit_spec.attention {
+                Attention::Local => state.position.min(self.window),
+                Attention::Global => state.position,
+            };
+            visit_state.append_kv_planes_le(rows, kv_width, &mut buf)?;
+        }
+        // 3. Optional DSpark conditioning features (single plane, oldest first).
+        if !self.taps.is_empty() {
+            let feat_width = self.taps.len() * self.hidden;
+            for (pos, row) in state.features.iter().enumerate() {
+                if row.len() != feat_width {
+                    return Err(bad(format!(
+                        "Inkling snapshot feature[{pos}] width {} != expected {feat_width}",
+                        row.len()
+                    )));
+                }
+                for &val in row.iter() {
+                    buf.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+        }
+        if buf.len() != total {
+            return Err(bad(format!(
+                "Inkling snapshot packed {} B != shape {} B",
+                buf.len(),
+                total
+            )));
+        }
+        StateSnapshot::from_parts(shape, state.position, buf)
+    }
+
+    /// Unpacks a verified [`StateSnapshot`] into a materialized host [`PrefixState`], failing
+    /// closed on any shape, length, or DSpark-conditioning mismatch.
+    pub(super) fn unpack(
+        &self,
+        snap: &crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<PrefixState, EngError> {
+        let expected_shape = self.shape()?;
+        if snap.shape() != &expected_shape {
+            return Err(bad("Inkling snapshot shape does not match active load"));
+        }
+        let fed = snap.fed();
+        let data = snap.buffer();
+        let expected_bytes = expected_shape.bytes(fed)?;
+        if data.len() != expected_bytes {
+            return Err(bad(format!(
+                "Inkling snapshot buffer {} B != expected {expected_bytes} B",
+                data.len()
+            )));
+        }
+
+        let mut conv_spans = Vec::with_capacity(self.visits.len());
+        let mut cursor = 0usize;
+        for visit_spec in &self.visits {
+            let len = self.visit_conv_bytes(visit_spec.attention)?;
+            conv_spans.push((cursor, cursor + len));
+            cursor += len;
+        }
+
+        let mut visits = Vec::with_capacity(self.visits.len());
+        for (visit_spec, (conv_start, conv_end)) in self.visits.iter().zip(conv_spans) {
+            let (_, _, kv_width) = self.visit_dims(visit_spec.attention);
+            let rows = match visit_spec.attention {
+                Attention::Local => fed.min(self.window),
+                Attention::Global => fed,
+            };
+            let plane_bytes = rows * kv_width * 4;
+            let k_slice = &data[cursor..cursor + plane_bytes];
+            cursor += plane_bytes;
+            let v_slice = &data[cursor..cursor + plane_bytes];
+            cursor += plane_bytes;
+            visits.push(VisitState::from_snapshot_parts(
+                fed,
+                self.past,
+                kv_width,
+                self.hidden,
+                rows,
+                &data[conv_start..conv_end],
+                k_slice,
+                v_slice,
+            )?);
+        }
+
+        let mut features = Vec::new();
+        if !self.taps.is_empty() {
+            let feat_width = self.taps.len() * self.hidden;
+            let row_bytes = feat_width * 4;
+            let feat_bytes = fed * row_bytes;
+            let feat_slice = &data[cursor..cursor + feat_bytes];
+            cursor += feat_bytes;
+            features.reserve(fed);
+            for chunk in feat_slice.chunks_exact(row_bytes) {
+                let mut row = Vec::with_capacity(feat_width);
+                for &word in chunk.as_chunks::<4>().0 {
+                    row.push(f32::from_le_bytes(word));
+                }
+                features.push(Arc::from(row));
+            }
+        }
+        if cursor != data.len() {
+            return Err(bad(format!(
+                "Inkling snapshot trailing bytes: consumed {cursor} of {}",
+                data.len()
+            )));
+        }
+        Ok(PrefixState {
+            position: fed,
+            visits,
+            features,
+        })
+    }
 }
 
 struct ForwardRow {
@@ -323,7 +587,8 @@ impl CpuForward {
     pub(super) fn shared_embedding(
         &self,
         ctx: &crate::kernels::cuda::CudaContext,
-    ) -> Result<Option<std::rc::Rc<crate::kernels::cuda::resident::embed::EmbedTable>>, EngError> {
+    ) -> Result<Option<std::rc::Rc<crate::kernels::cuda::resident::embed::EmbedTable>>, EngError>
+    {
         if let Some(table) = self.shared_embed.borrow().as_ref() {
             return Ok(Some(std::rc::Rc::clone(table)));
         }
@@ -470,6 +735,93 @@ impl CpuForward {
 
     pub(super) fn position(&self) -> usize {
         self.position
+    }
+
+    pub(super) fn snapshot_spec(&self) -> InklingSnapshotSpec {
+        InklingSnapshotSpec {
+            visits: self.visits.clone(),
+            context: self.context,
+            past: self.math.sconv_kernel_size.saturating_sub(1),
+            hidden: self.hidden(),
+            swa_kv_heads: self.spec.swa_num_key_value_heads,
+            swa_head_dim: self.spec.swa_head_dim,
+            global_kv_heads: self.spec.num_key_value_heads,
+            global_head_dim: self.spec.head_dim,
+            window: self.spec.sliding_window_size as usize,
+            taps: self.taps.clone(),
+        }
+    }
+
+    pub(super) fn disk_numeric_path(
+        &self,
+        backend: super::TextBackend,
+        draft_digest: Option<&str>,
+    ) -> String {
+        let dspark = match draft_digest {
+            Some(digest) if !self.taps.is_empty() => {
+                format!("taps:{:?};draft:{digest}", self.taps)
+            }
+            _ => "off".to_owned(),
+        };
+        format!(
+            "inkling2 backend={} kv=f32 sconv={} log=({},0x{:08x}) clip=(0x{:08x},0x{:08x}) rel=({},{}) eps=0x{:08x} dspark={dspark}",
+            backend.name(),
+            self.math.sconv_kernel_size,
+            self.math.log_scaling_n_floor,
+            self.math.log_scaling_alpha.to_bits(),
+            self.math.qk_l2_clip_threshold.to_bits(),
+            self.math.rel_l2_clip_threshold.to_bits(),
+            self.math.d_rel,
+            self.math.rel_extent,
+            self.math.rms_norm_eps.to_bits(),
+        )
+    }
+
+    /// Computes a stable cryptographic identity digest for the loaded Inkling-2 checkpoint
+    /// (GGUF header + payload identity for GGUF files, or config + safetensors index + shard
+    /// lengths for native safetensors directories).
+    pub(super) fn weights_identity_digest(model_dir: &Path) -> Result<String, EngError> {
+        if let Some(gguf_path) = super::gguf_weights::gguf_path(model_dir)? {
+            let file = fs::File::open(&gguf_path)
+                .map_err(|error| bad(format!("open Inkling GGUF for identity: {error}")))?;
+            let len = file
+                .metadata()
+                .map_err(|error| bad(format!("stat Inkling GGUF: {error}")))?
+                .len();
+            let header = crate::weights::GgufHeader::parse(
+                &mut std::io::BufReader::new(file),
+                len,
+                128 << 20,
+            )?;
+            let digest = crate::weights::gguf_identity_digest(&header, &gguf_path, None)
+                .map_err(|error| bad(format!("Inkling GGUF identity: {error}")))?;
+            return Ok(crate::weights::sha256_hex(&digest));
+        }
+        let mut material = Vec::new();
+        for name in ["config.json", "model.safetensors.index.json"] {
+            let bytes = fs::read(model_dir.join(name))
+                .map_err(|error| bad(format!("read {name} for identity: {error}")))?;
+            material.extend_from_slice(name.as_bytes());
+            material.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            material.extend_from_slice(&bytes);
+        }
+        let mut shards: Vec<(String, u64)> = fs::read_dir(model_dir)
+            .map_err(|error| bad(format!("scan model directory for identity: {error}")))?
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.ends_with(".safetensors")
+                    .then(|| entry.metadata().ok().map(|m| (name, m.len())))
+                    .flatten()
+            })
+            .collect();
+        shards.sort();
+        for (name, len) in shards {
+            material.extend_from_slice(name.as_bytes());
+            material.extend_from_slice(&len.to_le_bytes());
+        }
+        let (digest, _) = crate::weights::sha256_stream(&mut std::io::Cursor::new(&material))?;
+        Ok(crate::weights::sha256_hex(&digest))
     }
 
     pub(super) fn reset(&mut self) {
@@ -1533,7 +1885,8 @@ fn logits_probe(prepare: impl FnOnce(&mut CpuForward)) {
 
 #[cfg(test)]
 mod query_scale_tests {
-    use super::{Attention, TextMath};
+    use super::{Attention, InklingSnapshotSpec, LayerVisit, PrefixState, TextMath, VisitState};
+    use std::sync::Arc;
 
     fn math() -> TextMath {
         serde_json::from_value(serde_json::json!({
@@ -1574,6 +1927,285 @@ mod query_scale_tests {
             assert!(
                 (got - want).abs() <= 1e-6,
                 "position {position}: {got} against {want}"
+            );
+        }
+    }
+
+    fn make_synthetic_prefix_state(
+        spec: &InklingSnapshotSpec,
+        fed: usize,
+        seed: u32,
+    ) -> PrefixState {
+        let mut x = seed as u64 + 0x9e37_79b9_7f4a_7c15;
+        let mut next_f32 = || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            f32::from_bits(((x >> 32) as u32 & 0x3fff_ffff) | 0x3e00_0000)
+        };
+        let mut visits = Vec::with_capacity(spec.visits.len());
+        for v in &spec.visits {
+            let (_, _, kv_width) = spec.visit_dims(v.attention);
+            let rows = match v.attention {
+                Attention::Local => fed.min(spec.window),
+                Attention::Global => fed,
+            };
+            let active_conv = fed.min(spec.past);
+            let mut conv_bytes = Vec::new();
+            for w in [kv_width, kv_width, spec.hidden, spec.hidden] {
+                for _ in 0..active_conv {
+                    for _ in 0..w {
+                        conv_bytes.extend_from_slice(&next_f32().to_le_bytes());
+                    }
+                }
+                if spec.past > active_conv {
+                    conv_bytes.resize(conv_bytes.len() + (spec.past - active_conv) * w * 4, 0);
+                }
+            }
+            let mut k_bytes = Vec::with_capacity(rows * kv_width * 4);
+            let mut v_bytes = Vec::with_capacity(rows * kv_width * 4);
+            for _ in 0..(rows * kv_width) {
+                k_bytes.extend_from_slice(&next_f32().to_le_bytes());
+                v_bytes.extend_from_slice(&next_f32().to_le_bytes());
+            }
+            visits.push(
+                VisitState::from_snapshot_parts(
+                    fed,
+                    spec.past,
+                    kv_width,
+                    spec.hidden,
+                    rows,
+                    &conv_bytes,
+                    &k_bytes,
+                    &v_bytes,
+                )
+                .expect("synthetic visit"),
+            );
+        }
+        let mut features = Vec::new();
+        if !spec.taps.is_empty() {
+            let feat_width = spec.taps.len() * spec.hidden;
+            for _ in 0..fed {
+                let row: Vec<f32> = (0..feat_width).map(|_| next_f32()).collect();
+                features.push(Arc::from(row));
+            }
+        }
+        PrefixState {
+            position: fed,
+            visits,
+            features,
+        }
+    }
+
+    fn synthetic_spec(taps: Vec<usize>) -> InklingSnapshotSpec {
+        InklingSnapshotSpec {
+            visits: vec![
+                LayerVisit {
+                    weight_layer: 0,
+                    state_slot: 0,
+                    attention: Attention::Local,
+                },
+                LayerVisit {
+                    weight_layer: 1,
+                    state_slot: 1,
+                    attention: Attention::Global,
+                },
+                LayerVisit {
+                    weight_layer: 2,
+                    state_slot: 2,
+                    attention: Attention::Local,
+                },
+            ],
+            context: 2_048,
+            past: 3,
+            hidden: 16,
+            swa_kv_heads: 2,
+            swa_head_dim: 8,
+            global_kv_heads: 4,
+            global_head_dim: 8,
+            window: 8,
+            taps,
+        }
+    }
+
+    #[test]
+    fn inkling_snapshot_roundtrips_local_global_convs_and_dspark_bit_exact() {
+        let plain_spec = synthetic_spec(Vec::new());
+        let dspark_spec = synthetic_spec(vec![0, 2]);
+        let dspark_other_taps = synthetic_spec(vec![0, 1, 2]);
+
+        for fed in [0usize, 2, 3, 8, 17] {
+            let plain = make_synthetic_prefix_state(&plain_spec, fed, 100 + fed as u32);
+            let snap = plain_spec.pack(&plain, false).expect("pack plain");
+            let restored = plain_spec.unpack(&snap).expect("unpack plain");
+            assert_eq!(restored.position, fed);
+            assert!(restored.features.is_empty());
+            for (slot, (a, b)) in plain.visits.iter().zip(&restored.visits).enumerate() {
+                a.bitwise_eq(b)
+                    .unwrap_or_else(|e| panic!("plain fed={fed} visit {slot}: {e}"));
+            }
+            // Refuses restoring non-DSpark snapshot into DSpark-enabled load.
+            assert!(
+                dspark_spec.unpack(&snap).is_err(),
+                "must refuse non-DSpark snapshot on DSpark load (fed={fed})"
+            );
+
+            let dspark = make_synthetic_prefix_state(&dspark_spec, fed, 200 + fed as u32);
+            let dsnap = dspark_spec.pack(&dspark, false).expect("pack dspark");
+            let drest = dspark_spec.unpack(&dsnap).expect("unpack dspark");
+            assert_eq!(drest.position, fed);
+            assert_eq!(drest.features.len(), fed);
+            for (slot, (a, b)) in dspark.visits.iter().zip(&drest.visits).enumerate() {
+                a.bitwise_eq(b)
+                    .unwrap_or_else(|e| panic!("dspark fed={fed} visit {slot}: {e}"));
+            }
+            for (pos, (fa, fb)) in dspark.features.iter().zip(&drest.features).enumerate() {
+                assert_eq!(
+                    fa.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    fb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "dspark fed={fed} feature[{pos}] mismatch"
+                );
+            }
+            // Refuses restoring DSpark snapshot into plain load or mismatched tap count.
+            assert!(plain_spec.unpack(&dsnap).is_err());
+            assert!(dspark_other_taps.unpack(&dsnap).is_err());
+        }
+    }
+
+    #[test]
+    fn inkling_step_disk_tier_persists_restarts_and_isolates_dspark_identity() {
+        use crate::family::kv_disk::KvCacheSettings;
+        use crate::family::session::SaveKind;
+        use crate::family::step::layout::PositionEncoding;
+        use crate::family::step::state_disk::open_serial_disk_tier;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kv_cfg = KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(dir.path().join("cache")),
+            quota_bytes: Some(1 << 28),
+        };
+        let text_id = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [2u8; 32],
+            chat_template_jinja: [3u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+        let spec = synthetic_spec(vec![0, 2]);
+        let shape = spec.shape().expect("shape");
+        let fed = 1_200usize;
+        let state = make_synthetic_prefix_state(&spec, fed, 77);
+        let snap = spec.pack(&state, false).expect("pack");
+        let key: Vec<u32> = (0..=(fed as u32)).map(|i| i.wrapping_mul(13) + 5).collect();
+        let mut prompt = key.clone();
+        prompt.extend_from_slice(&[99, 100, 101]);
+
+        // Explicit gate: None config stays off.
+        let none_tier = open_serial_disk_tier(
+            "inkling2",
+            "inkling2",
+            "inkling2.text",
+            "cpu.reference",
+            None,
+            true,
+            "weights-a".into(),
+            &text_id,
+            &shape,
+            spec.context,
+            &PositionEncoding::Relative,
+            512,
+            "inkling2 backend=cpu kv=f32 dspark=taps:[0, 2];draft:d1".into(),
+            false,
+        )
+        .expect("plan none");
+        assert!(
+            none_tier.is_none(),
+            "explicit gate must stay off without kv_cache"
+        );
+
+        // Open with explicit kv_cache, spill Periodic checkpoint, drain cleanly.
+        let mut tier = open_serial_disk_tier(
+            "inkling2",
+            "inkling2",
+            "inkling2.text",
+            "cpu.reference",
+            Some(&kv_cfg),
+            true,
+            "weights-a".into(),
+            &text_id,
+            &shape,
+            spec.context,
+            &PositionEncoding::Relative,
+            512,
+            "inkling2 backend=cpu kv=f32 dspark=taps:[0, 2];draft:d1".into(),
+            false,
+        )
+        .expect("open tier")
+        .expect("tier on");
+        assert!(tier.spill_snapshot(&key, SaveKind::Periodic, snap));
+        let outcome = tier.drain_pending_with_bound(&|_, _| Duration::from_secs(60));
+        assert!(outcome.persisted && !outcome.pending && !outcome.failed_or_timed_out);
+        assert_eq!(outcome.last_durable_positions, Some(fed));
+        drop(tier);
+
+        // Reopen with mismatched DSpark draft digest -> must NOT hit.
+        let mut wrong_draft = open_serial_disk_tier(
+            "inkling2",
+            "inkling2",
+            "inkling2.text",
+            "cpu.reference",
+            Some(&kv_cfg),
+            true,
+            "weights-a".into(),
+            &text_id,
+            &shape,
+            spec.context,
+            &PositionEncoding::Relative,
+            512,
+            "inkling2 backend=cpu kv=f32 dspark=taps:[0, 2];draft:d2".into(),
+            false,
+        )
+        .expect("open wrong draft")
+        .expect("tier on");
+        assert!(wrong_draft.promote_snapshot(&prompt, 0).is_none());
+        drop(wrong_draft);
+
+        // Reopen with matching identity -> bit-exact restore of visits + convs + DSpark features.
+        let mut reopened = open_serial_disk_tier(
+            "inkling2",
+            "inkling2",
+            "inkling2.text",
+            "cpu.reference",
+            Some(&kv_cfg),
+            true,
+            "weights-a".into(),
+            &text_id,
+            &shape,
+            spec.context,
+            &PositionEncoding::Relative,
+            512,
+            "inkling2 backend=cpu kv=f32 dspark=taps:[0, 2];draft:d1".into(),
+            false,
+        )
+        .expect("reopen")
+        .expect("tier on");
+        let (key_len, loaded_snap) = reopened
+            .promote_snapshot(&prompt, 0)
+            .expect("must promote saved Inkling snapshot");
+        assert_eq!(key_len, key.len());
+        let restored = spec.unpack(&loaded_snap).expect("unpack promoted");
+        assert_eq!(restored.position, fed);
+        assert_eq!(restored.features.len(), fed);
+        for (slot, (a, b)) in state.visits.iter().zip(&restored.visits).enumerate() {
+            a.bitwise_eq(b)
+                .unwrap_or_else(|e| panic!("reopened visit {slot}: {e}"));
+        }
+        for (pos, (fa, fb)) in state.features.iter().zip(&restored.features).enumerate() {
+            assert_eq!(
+                fa.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                fb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "reopened feature[{pos}] mismatch"
             );
         }
     }

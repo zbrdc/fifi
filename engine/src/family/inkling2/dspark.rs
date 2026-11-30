@@ -29,6 +29,19 @@ pub(crate) fn configured_draft(context: usize) -> Result<Option<InklingDraft>, E
     };
     let adaptive_drafts = std::env::var("FIFI_INKLING_DSPARK_ADAPTIVE_DRAFT").as_deref() == Ok("1");
     let model = DsparkGguf::open(Path::new(&path))?;
+    let draft_digest = {
+        let file = std::fs::File::open(Path::new(&path))
+            .map_err(|error| super::bad(format!("open DSpark draft for identity: {error}")))?;
+        let len = file
+            .metadata()
+            .map_err(|error| super::bad(format!("stat DSpark draft: {error}")))?
+            .len();
+        let header =
+            crate::weights::GgufHeader::parse(&mut std::io::BufReader::new(file), len, 128 << 20)?;
+        let digest = crate::weights::gguf_identity_digest(&header, Path::new(&path), None)
+            .map_err(|error| super::bad(format!("hash DSpark draft: {error}")))?;
+        crate::weights::sha256_hex(&digest)
+    };
     let config = model.config();
     let workspace_bytes = config.workspace_bytes(context)?;
     let (width, vocab, taps, max_drafts) = (
@@ -47,5 +60,6 @@ pub(crate) fn configured_draft(context: usize) -> Result<Option<InklingDraft>, E
         width,
         vocab,
         workspace_bytes,
+        draft_digest,
     }))
 }

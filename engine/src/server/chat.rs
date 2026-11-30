@@ -370,11 +370,22 @@ fn admit_for_tenant(
             buffer,
         ));
     }
+    let prompt_len = prompt.len();
     let generation = GenerationState::with_sampler(decoder, sampler).with_max_tokens(max_tokens);
     let (mut job, handle) =
         Job::new(prompt, generation).map_err(|error| failed(&mut log, error))?;
     job = job.with_arrived_at(arrived_at);
-    if let Some(boundary) = boundaries.tip {
+    // Inkling's publisher chat template emits no separate `add_generation_prompt` suffix; every
+    // message ends directly at `<|end_message|>`, so the prefix through `prompt_len - 1` is an
+    // exact append-only boundary while leaving the final token to produce logits.
+    let tip = boundaries.tip.or_else(|| {
+        (entry.prefix_reuse
+            && entry.handle.keeps_prefix_store()
+            && prompt_len >= 2
+            && entry.bundle.protocol().name == "inkling")
+            .then_some(prompt_len - 1)
+    });
+    if let Some(boundary) = tip {
         // The tokenizer returns a boundary inside the prompt, so a refusal here is a defect.
         job = job.with_prefix_boundary(boundary).map_err(|error| {
             failed(

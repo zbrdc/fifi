@@ -838,7 +838,7 @@ impl CpuForward {
 }
 
 impl VisitState {
-    #[cfg(all(test, feature = "native-cuda"))]
+    #[cfg(test)]
     pub(super) fn bitwise_eq(&self, other: &Self) -> Result<(), String> {
         let eq_slice = |label: &str, a: &[f32], b: &[f32]| -> Result<(), String> {
             if a.len() != b.len() {
@@ -872,7 +872,11 @@ impl VisitState {
             return Err(format!("position {} != {}", self.position, other.position));
         }
         if self.keys.len() != other.keys.len() {
-            return Err(format!("keys len {} != {}", self.keys.len(), other.keys.len()));
+            return Err(format!(
+                "keys len {} != {}",
+                self.keys.len(),
+                other.keys.len()
+            ));
         }
         for (r, (ka, kb)) in self.keys.iter().zip(&other.keys).enumerate() {
             eq_slice(&format!("keys[{r}]"), ka, kb)?;
@@ -896,6 +900,203 @@ impl VisitState {
 
     pub(super) fn position(&self) -> usize {
         self.position
+    }
+
+    pub(super) fn host_bytes(&self) -> u64 {
+        let kv: usize = self
+            .keys
+            .iter()
+            .chain(&self.values)
+            .map(|r| r.len() * std::mem::size_of::<f32>())
+            .sum();
+        let conv: usize = [
+            &self.conv.k.0,
+            &self.conv.v.0,
+            &self.conv.attn.0,
+            &self.conv.mlp.0,
+        ]
+        .into_iter()
+        .flat_map(|rows| rows.iter())
+        .map(|r| r.len() * std::mem::size_of::<f32>())
+        .sum();
+        (kv + conv) as u64
+    }
+
+    /// Appends this visit's four short causal convolution histories (`k`, `v`, `attn`, `mlp`) in
+    /// newest-first lag order, zero-padded to `past` rows per plane.
+    pub(super) fn append_convs_le(
+        &self,
+        past: usize,
+        kv_width: usize,
+        hidden: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if self.resident || self.ring_only {
+            return Err(super::bad(
+                "Inkling snapshot pack requires materialized host visit state",
+            ));
+        }
+        let expected_rows = self.position.min(past);
+        for (label, rows, width) in [
+            ("conv.k", &self.conv.k.0, kv_width),
+            ("conv.v", &self.conv.v.0, kv_width),
+            ("conv.attn", &self.conv.attn.0, hidden),
+            ("conv.mlp", &self.conv.mlp.0, hidden),
+        ] {
+            if rows.len() != expected_rows {
+                return Err(super::bad(format!(
+                    "Inkling snapshot {label} row count {} != expected {expected_rows}",
+                    rows.len()
+                )));
+            }
+            for row in rows {
+                if row.len() != width {
+                    return Err(super::bad(format!(
+                        "Inkling snapshot {label} width {} != expected {width}",
+                        row.len()
+                    )));
+                }
+                for &val in row {
+                    out.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+            if past > expected_rows {
+                out.resize(out.len() + (past - expected_rows) * width * 4, 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends this visit's K plane then V plane in canonical logical position order (oldest
+    /// first) as contiguous little-endian `f32` bytes.
+    pub(super) fn append_kv_planes_le(
+        &self,
+        expected_rows: usize,
+        kv_width: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if self.resident || self.ring_only {
+            return Err(super::bad(
+                "Inkling snapshot pack requires materialized host visit state",
+            ));
+        }
+        for (label, deque) in [("keys", &self.keys), ("values", &self.values)] {
+            if deque.len() != expected_rows {
+                return Err(super::bad(format!(
+                    "Inkling snapshot {label} row count {} != expected {expected_rows}",
+                    deque.len()
+                )));
+            }
+            for row in deque.iter().rev() {
+                if row.len() != kv_width {
+                    return Err(super::bad(format!(
+                        "Inkling snapshot {label} width {} != expected {kv_width}",
+                        row.len()
+                    )));
+                }
+                for &val in row.iter() {
+                    out.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconstructs a materialized host [`VisitState`] bit-identically from canonical snapshot
+    /// slices (`conv_bytes` newest-first padded to `past`; `key_bytes`/`value_bytes` oldest-first).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_snapshot_parts(
+        position: usize,
+        past: usize,
+        kv_width: usize,
+        hidden: usize,
+        expected_rows: usize,
+        conv_bytes: &[u8],
+        key_bytes: &[u8],
+        value_bytes: &[u8],
+    ) -> Result<Self, EngError> {
+        fn decode_rows(
+            bytes: &[u8],
+            rows: usize,
+            width: usize,
+            label: &str,
+        ) -> Result<Vec<Vec<f32>>, EngError> {
+            let row_bytes = width
+                .checked_mul(4)
+                .ok_or_else(|| super::bad("Inkling snapshot row size overflow"))?;
+            let need = rows
+                .checked_mul(row_bytes)
+                .ok_or_else(|| super::bad("Inkling snapshot plane size overflow"))?;
+            if bytes.len() != need {
+                return Err(super::bad(format!(
+                    "Inkling snapshot {label} bytes {} != expected {need}",
+                    bytes.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(rows);
+            for chunk in bytes.chunks_exact(row_bytes) {
+                let mut row = Vec::with_capacity(width);
+                for &word in chunk.as_chunks::<4>().0 {
+                    row.push(f32::from_le_bytes(word));
+                }
+                out.push(row);
+            }
+            Ok(out)
+        }
+
+        let conv_widths = [kv_width, kv_width, hidden, hidden];
+        let conv_need: usize = conv_widths
+            .iter()
+            .try_fold(0usize, |acc, &w| {
+                acc.checked_add(past.checked_mul(w)?.checked_mul(4)?)
+            })
+            .ok_or_else(|| super::bad("Inkling snapshot conv size overflow"))?;
+        if conv_bytes.len() != conv_need {
+            return Err(super::bad(format!(
+                "Inkling snapshot conv bytes {} != expected {conv_need}",
+                conv_bytes.len()
+            )));
+        }
+        let active_conv = position.min(past);
+        let mut cursor = 0usize;
+        let mut conv_planes = [
+            VecDeque::new(),
+            VecDeque::new(),
+            VecDeque::new(),
+            VecDeque::new(),
+        ];
+        for (slot, &w) in conv_widths.iter().enumerate() {
+            let span = past * w * 4;
+            let active_span = active_conv * w * 4;
+            let rows = decode_rows(
+                &conv_bytes[cursor..cursor + active_span],
+                active_conv,
+                w,
+                "conv",
+            )?;
+            conv_planes[slot] = rows.into_iter().collect();
+            cursor += span;
+        }
+        let [k, v, attn, mlp] = conv_planes;
+        let keys_oldest = decode_rows(key_bytes, expected_rows, kv_width, "keys")?;
+        let values_oldest = decode_rows(value_bytes, expected_rows, kv_width, "values")?;
+        Ok(Self {
+            keys: keys_oldest.into_iter().rev().map(Arc::new).collect(),
+            values: values_oldest.into_iter().rev().map(Arc::new).collect(),
+            position,
+            conv: VisitConvs {
+                k: CausalConv(k),
+                v: CausalConv(v),
+                attn: CausalConv(attn),
+                mlp: CausalConv(mlp),
+            },
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            resident: false,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            ring_only: false,
+        })
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]

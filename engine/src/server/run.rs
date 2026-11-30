@@ -913,6 +913,12 @@ fn start_inkling2(
     #[cfg(target_pointer_width = "64")]
     {
         let context = config.context_limit.or(inkling2::env_text_context()?);
+        let kv_cache = config
+            .kv_cache
+            .as_ref()
+            .map(crate::family::kv_disk::KvCacheOptions::checked)
+            .transpose()
+            .map_err(EngError::BadRequest)?;
         let (engine, bundle, context_limit) = inkling2::start_engine(
             backend,
             &config.model_dir,
@@ -920,6 +926,7 @@ fn start_inkling2(
             inkling2::TextSettings {
                 context,
                 prefix_reuse,
+                kv_cache,
             },
             ready_note,
         )?;

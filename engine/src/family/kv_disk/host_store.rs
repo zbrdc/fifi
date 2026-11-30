@@ -222,6 +222,29 @@ pub(crate) fn plan_tier(
     }
 }
 
+/// Like [`plan_tier`], but stays off unless `kv_cache` is explicitly configured (or opted in via
+/// environment), never auto-opening a default cache directory.
+pub(crate) fn plan_tier_explicit(
+    settings: Option<&KvCacheSettings>,
+    family_key: &'static str,
+    label: &str,
+) -> Result<Option<(Resolved, &'static str)>, EngError> {
+    let env = crate::family::kv_disk::KvEnv::from_process().for_family(family_key);
+    match crate::family::kv_disk::start_plan_with(
+        settings,
+        None,
+        &env,
+        false,
+        crate::family::kv_disk::free_bytes,
+    )? {
+        Plan::Off(reason) => {
+            eprintln!("{label}: kv disk tier off: {reason}");
+            Ok(None)
+        }
+        Plan::On { resolved, origin } => Ok(Some((resolved, origin))),
+    }
+}
+
 /// Conservative NVMe read throughput fallback (bytes/ms = 400 MB/s) before the first observed
 /// verified disk restore completes, plus fixed manifest/open/verification overhead (ms).
 const WARMUP_DISK_READ_BYTES_PER_MS: f64 = 400_000.0;
@@ -339,7 +362,8 @@ impl HostStoreDisk {
         if bytes == 0 || !ms.is_finite() || ms <= 0.0 {
             return;
         }
-        let sample = ((bytes as f64) / ms).clamp(MIN_DISK_READ_BYTES_PER_MS, MAX_DISK_READ_BYTES_PER_MS);
+        let sample =
+            ((bytes as f64) / ms).clamp(MIN_DISK_READ_BYTES_PER_MS, MAX_DISK_READ_BYTES_PER_MS);
         self.ewma_read_bytes_per_ms = Some(match self.ewma_read_bytes_per_ms {
             Some(prev) => DISK_READ_EWMA_ALPHA * sample + (1.0 - DISK_READ_EWMA_ALPHA) * prev,
             None => sample,
@@ -1333,7 +1357,10 @@ mod async_promote_tests {
             store_fb.longest_candidate_len(&prompt, &0u8),
             Some(short_key.len())
         );
-        let fb = store_fb.snapshots().next().expect("fallback entry in store");
+        let fb = store_fb
+            .snapshots()
+            .next()
+            .expect("fallback entry in store");
         assert_eq!(fb.positions, short_key.len() - 1);
         assert_eq!(*fb.data, short_payload);
     }

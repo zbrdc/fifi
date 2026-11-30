@@ -38,6 +38,7 @@ pub(crate) fn start_engine(
     )?;
     let vocab_size = bundle.vocab_size();
     let eos = bundle.eos_token_ids().to_vec();
+    let text_identity = *bundle.identity();
     let model_dir = model_dir.to_path_buf();
     let explicit_rows = if backend == TextBackend::Cuda {
         planned::env_positive_usize("FIFI_INKLING_CUDA_PREFILL_ROWS")?
@@ -108,6 +109,7 @@ pub(crate) fn start_engine(
                     "Inkling device-only KV requires CUDA resident attention".into(),
                 ));
             }
+            let draft_digest = draft.as_ref().map(|d| d.draft_digest.clone());
             let speculator = draft
                 .take()
                 .map(|draft| start_draft(draft, &mut forward))
@@ -157,6 +159,42 @@ pub(crate) fn start_engine(
                     })
                 );
             }
+            let disk_tier = if settings.kv_cache.is_some() {
+                if speculator.is_some()
+                    && std::env::var("FIFI_INKLING_DSPARK_DISK").as_deref() != Ok("1")
+                {
+                    eprintln!(
+                        "inkling2: kv disk tier off: DSpark-conditioned disk persistence requires qualification (set FIFI_INKLING_DSPARK_DISK=1 to test)"
+                    );
+                    None
+                } else {
+                    let shape = forward.snapshot_spec().shape()?;
+                    let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
+                    let numeric_path = forward.disk_numeric_path(backend, draft_digest.as_deref());
+                    let backend_tag = match backend {
+                        TextBackend::Cpu => "cpu.reference",
+                        TextBackend::Cuda => "cuda.single-card",
+                    };
+                    crate::family::step::state_disk::open_serial_disk_tier(
+                        "inkling2",
+                        "inkling2",
+                        "inkling2.text",
+                        backend_tag,
+                        settings.kv_cache.as_ref(),
+                        settings.prefix_reuse,
+                        weights_hex,
+                        &text_identity,
+                        &shape,
+                        context as usize,
+                        &crate::family::step::layout::PositionEncoding::Relative,
+                        prefill_rows,
+                        numeric_path,
+                        false,
+                    )?
+                }
+            } else {
+                None
+            };
             Ok((
                 TextExecutor {
                     forward,
@@ -164,6 +202,7 @@ pub(crate) fn start_engine(
                     prefix,
                     prefill_rows,
                     speculator,
+                    disk_tier,
                 },
                 DecodeSession::default(),
             ))
@@ -331,6 +370,7 @@ pub(crate) struct TextSettings {
     /// on the CPU reference backend).
     pub(crate) context: Option<u32>,
     pub(crate) prefix_reuse: bool,
+    pub(crate) kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
 }
 
 pub(crate) struct InklingDraft {
@@ -343,6 +383,7 @@ pub(crate) struct InklingDraft {
     pub(super) width: usize,
     pub(super) vocab: usize,
     pub(super) workspace_bytes: u64,
+    pub(super) draft_digest: String,
 }
 
 /// The longest context whose host state is small enough to start without a host memory plan.
@@ -471,6 +512,7 @@ struct TextExecutor {
     eos: Vec<u32>,
     prefill_rows: usize,
     speculator: Option<Speculator<DsparkDrafter>>,
+    disk_tier: Option<crate::family::step::state_disk::StepDiskTier>,
 }
 
 impl TextExecutor {
@@ -585,6 +627,31 @@ impl ExecutorOps for TextExecutor {
         }
     }
 
+    fn after_emit(&mut self) -> Result<(), EngError> {
+        if let Some(disk_tier) = self.disk_tier.as_mut() {
+            disk_tier.pump_background(crate::family::kv_disk::PUMP_EMIT_BYTES);
+        }
+        Ok(())
+    }
+
+    fn background_pending(&self) -> bool {
+        self.disk_tier
+            .as_ref()
+            .is_some_and(crate::family::step::state_disk::StepDiskTier::pending)
+    }
+
+    fn background_step(&mut self) {
+        if let Some(disk_tier) = self.disk_tier.as_mut() {
+            disk_tier.pump_background(crate::family::kv_disk::PUMP_IDLE_BYTES);
+        }
+    }
+
+    fn background_drain(&mut self) {
+        if let Some(disk_tier) = self.disk_tier.as_mut() {
+            disk_tier.drain_pending();
+        }
+    }
+
     fn prefix_limits(&self) -> StoreLimits {
         self.prefix.limits()
     }
@@ -595,14 +662,32 @@ impl ExecutorOps for TextExecutor {
         key: &[u32],
         kind: SaveKind,
     ) -> Result<bool, EngError> {
-        session.save_prefix(
+        let saved = session.save_prefix(
             &mut self.prefix,
             key,
             (),
             self.forward.position(),
             kind,
             || self.forward.snapshot(),
-        )
+        )?;
+        if saved
+            && let Some(disk_tier) = self.disk_tier.as_mut()
+            && disk_tier.would_spill(key)
+            && let Some(state) = self.prefix.snapshot_for(key, &())
+        {
+            match self.forward.snapshot_spec().pack(state, true) {
+                Ok(snap) => {
+                    let _ = disk_tier.spill_snapshot(key, kind, snap);
+                }
+                Err(EngError::MemoryPlan(reason)) => {
+                    eprintln!("inkling2: kv disk spill skipped: {reason}");
+                }
+                Err(err) => {
+                    eprintln!("inkling2: kv disk spill pack failed: {err:?}");
+                }
+            }
+        }
+        Ok(saved)
     }
 
     fn restore_prefix(
@@ -610,9 +695,59 @@ impl ExecutorOps for TextExecutor {
         session: &mut Self::Session,
         prompt: &[u32],
     ) -> Result<usize, EngError> {
-        session.restore_prefix(&mut self.prefix, prompt, (), |state| {
+        let ram_best = self.prefix.longest_candidate_len(prompt, &()).unwrap_or(0);
+        if let Some(disk_tier) = self.disk_tier.as_mut()
+            && disk_tier.has_longer_candidate(prompt, ram_best)
+        {
+            // Free stale RAM entries before landing a large F32 snapshot from disk.
+            if ram_best == 0 {
+                while self.prefix.evict_lru_one(None) {}
+            }
+            if let Some((key_len, snap)) = disk_tier.promote_snapshot(prompt, ram_best) {
+                match self.forward.snapshot_spec().unpack(&snap) {
+                    Ok(state) => {
+                        drop(snap);
+                        self.forward.restore(&state);
+                        session.apply_restored_prefix(&prompt[..key_len]);
+                        return Ok(key_len);
+                    }
+                    Err(err) => {
+                        eprintln!("inkling2: kv disk restore unpack refused: {err:?}");
+                    }
+                }
+            }
+        }
+        let restored = session.restore_prefix(&mut self.prefix, prompt, (), |state| {
             self.forward.restore(state);
             Ok(())
+        })?;
+        if let Some(disk_tier) = self.disk_tier.as_mut() {
+            disk_tier.note_ram_restore(restored);
+        }
+        Ok(restored)
+    }
+
+    fn prefix_report(&self) -> Option<crate::sched::job::PrefixReport> {
+        let disk_tier = self.disk_tier.as_ref()?;
+        let tier = disk_tier.last_tier();
+        let hit = if tier.source == crate::sched::job::PrefixSource::Disk {
+            crate::sched::job::PrefixHit::Tip
+        } else {
+            match self.prefix.restored_kind() {
+                Some(SaveKind::Root) => crate::sched::job::PrefixHit::Root,
+                Some(SaveKind::Periodic) => crate::sched::job::PrefixHit::Periodic,
+                Some(SaveKind::Block) => crate::sched::job::PrefixHit::Block,
+                Some(SaveKind::Tip) => crate::sched::job::PrefixHit::Tip,
+                None => crate::sched::job::PrefixHit::Miss,
+            }
+        };
+        Some(crate::sched::job::PrefixReport {
+            entries: u32::try_from(self.prefix.entries_len() + self.prefix.roots_len())
+                .unwrap_or(u32::MAX),
+            bytes: self.prefix.snapshots().map(PrefixState::host_bytes).sum(),
+            hit,
+            tier,
+            ..crate::sched::job::PrefixReport::default()
         })
     }
 }

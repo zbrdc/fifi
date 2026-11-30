@@ -42,13 +42,16 @@ pub(crate) enum RecurrentKind {
     /// State-space mixer (e.g. Mamba-2) with a short causal convolution ring (`"convolution"`)
     /// and state-space matrix (`"mamba"`).
     Mamba,
+    /// Convolution-only fixed state (e.g. per-visit short causal convolutions without a
+    /// recurrent state matrix).
+    Conv,
 }
 
 impl RecurrentKind {
     /// Disk manifest role tag for the convolution ring buffer.
     pub(crate) const fn ring_role_kind(self) -> &'static str {
         match self {
-            Self::DeltaNet | Self::Mamba => "convolution",
+            Self::DeltaNet | Self::Mamba | Self::Conv => "convolution",
         }
     }
 
@@ -57,6 +60,7 @@ impl RecurrentKind {
         match self {
             Self::DeltaNet => FIXED_STATE_KIND,
             Self::Mamba => "mamba",
+            Self::Conv => "convolution",
         }
     }
 
@@ -65,6 +69,7 @@ impl RecurrentKind {
         match self {
             Self::DeltaNet => "deltanet",
             Self::Mamba => "mamba",
+            Self::Conv => "conv",
         }
     }
 }

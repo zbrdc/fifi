@@ -1172,6 +1172,18 @@ impl<S, P> PrefixStore<S, P> {
             .map(|stored| &stored.saved.state)
     }
 
+    /// Looks up a stored snapshot by exact key and path across both pinned roots and LRU entries.
+    pub(crate) fn snapshot_for(&self, key: &[u32], path: &P) -> Option<&S>
+    where
+        P: PartialEq,
+    {
+        self.roots
+            .iter()
+            .chain(&self.lru)
+            .find(|stored| stored.saved.key.as_slice() == key && &stored.saved.path == path)
+            .map(|stored| &stored.saved.state)
+    }
+
     /// The prompt tokens shared with a stored key beyond the `restored` tokens: the longest common
     /// prefix length between `prompt` and ANY stored key, of any numeric path, minus `restored`,
     /// saturating at 0. The literal common prefix counts, not a full stored key: a conversation

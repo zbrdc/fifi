@@ -321,6 +321,8 @@ impl EngineConfig {
             ))
         } else if self.family == RAON1_FAMILY {
             Some((self.kv_cache.as_ref(), "raon1"))
+        } else if self.family == INKLING2_FAMILY {
+            Some((self.kv_cache.as_ref(), "inkling2"))
         } else {
             None
         }
@@ -452,7 +454,7 @@ impl Config {
                     continue;
                 }
                 options.kv_cache = Some(cache);
-            } else if engine.family == RAON1_FAMILY {
+            } else if engine.family == RAON1_FAMILY || engine.family == INKLING2_FAMILY {
                 if let Err(err) = cache.checked() {
                     errors.push(format!("engines[{index}].{err}"));
                     continue;
