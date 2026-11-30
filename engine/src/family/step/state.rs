@@ -5,7 +5,10 @@
 
 use super::attend::Cache;
 use super::delta::{Delta, DeltaState};
-use super::layout::{KV_INT8_G32, SlidingWindow, StepStateLayout, standalone_plane_layout};
+use super::layout::{
+    CheckpointPlan, KV_INT8_G32, PositionEncoding, RecurrentKind, SlidingWindow, StepStateLayout,
+    ring_cell_runs, standalone_plane_layout,
+};
 use super::rows::{DefaultBuffer, DefaultDevice, Device};
 use super::scratch::Alloc;
 use crate::EngError;
@@ -25,6 +28,19 @@ pub(crate) struct VisitStateSpec {
 
 pub(crate) struct State<B = DefaultBuffer> {
     rows: usize,
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        expect(dead_code, reason = "recurrent kind metadata used by CUDA snapshots")
+    )]
+    recurrent_kind: Option<RecurrentKind>,
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        expect(
+            dead_code,
+            reason = "position encoding metadata used by CUDA snapshots"
+        )
+    )]
+    position_encoding: Option<PositionEncoding>,
     visit_meta: Vec<VisitStateSpec>,
     ring: Option<B>,
     record: Option<B>,
@@ -45,6 +61,7 @@ impl<B> State<B> {
     ) -> Result<Self, EngError> {
         layout.verify_layout()?;
         let rec = layout.recurrent();
+        let recurrent_kind = (rec.slots > 0).then_some(rec.kind);
         let ring = if rec.slots == 0 {
             None
         } else {
@@ -81,6 +98,8 @@ impl<B> State<B> {
 
         Ok(Self {
             rows: layout.rows(),
+            recurrent_kind,
+            position_encoding: layout.position_encoding().cloned(),
             visit_meta,
             ring,
             record,
@@ -385,10 +404,36 @@ impl State<DefaultBuffer> {
     }
 
     /// The parts of a snapshot of this state, in the order its buffer holds them (see
-    /// [`SnapshotShape`]).
+    /// [`SnapshotShape`]), with zero rollback slack on windowed visits.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn snapshot_shape(&self) -> SnapshotShape {
+        self.snapshot_shape_for_slack(0)
+    }
+
+    /// Snapshot shape carrying `rollback_slack` extra positions per windowed visit for shortened
+    /// restores. Refuses `rollback_slack` exceeding any windowed visit's configured ring slack.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn snapshot_shape_with_slack(
+        &self,
+        rollback_slack: usize,
+    ) -> Result<SnapshotShape, EngError> {
+        for (slot, spec) in self.visit_meta.iter().enumerate() {
+            if let Some(sw) = spec.sliding
+                && rollback_slack > sw.slack
+            {
+                return Err(EngError::BadRequest(format!(
+                    "step state snapshot: visit {slot} rollback slack {rollback_slack} exceeds ring slack {}",
+                    sw.slack
+                )));
+            }
+        }
+        Ok(self.snapshot_shape_for_slack(rollback_slack))
+    }
+
+    #[cfg(feature = "native-cuda")]
+    fn snapshot_shape_for_slack(&self, rollback_slack: usize) -> SnapshotShape {
         SnapshotShape {
+            recurrent_kind: self.recurrent_kind,
             ring: self.ring.as_ref().map(|buffer| buffer.bytes()),
             record: self.record.as_ref().map(|buffer| buffer.bytes()),
             visits: self
@@ -398,16 +443,20 @@ impl State<DefaultBuffer> {
                     row_shape: spec.row_shape,
                     k_format: spec.k_format,
                     v_format: spec.v_format,
-                    sliding: spec.sliding,
+                    window: spec.sliding.map(|sw| WindowSnapshotSpec {
+                        window: sw.window,
+                        rollback_slack,
+                    }),
                 })
                 .collect(),
+            position_encoding: self.position_encoding.clone(),
         }
     }
 
     /// Refuses a snapshot of `fed` positions that this state cannot give: more positions than it
-    /// holds, unsupported KV formats, or internal metadata/buffer drift.
+    /// holds, unsupported KV formats, invalid sliding-window slack, or internal metadata drift.
     #[cfg(feature = "native-cuda")]
-    fn check_snapshot(&self, fed: usize) -> Result<(), EngError> {
+    fn check_snapshot(&self, fed: usize, rollback_slack: usize) -> Result<(), EngError> {
         if fed > self.rows {
             return Err(EngError::BadRequest(format!(
                 "step state snapshot: fed {fed} exceeds capacity {} rows",
@@ -451,7 +500,16 @@ impl State<DefaultBuffer> {
                     )));
                 }
             }
-            if fed > spec.physical_rows {
+            if let Some(sw) = spec.sliding {
+                sw.validate()?;
+                if spec.physical_rows != sw.ring_capacity {
+                    return Err(EngError::BadRequest(format!(
+                        "step state snapshot: visit {slot} physical rows {} != ring capacity {}",
+                        spec.physical_rows, sw.ring_capacity
+                    )));
+                }
+                let _ = sw.stored_range(fed, rollback_slack)?;
+            } else if fed > spec.physical_rows {
                 return Err(EngError::BadRequest(format!(
                     "step state snapshot: visit {slot} fed {fed} exceeds physical capacity {} rows",
                     spec.physical_rows
@@ -461,28 +519,175 @@ impl State<DefaultBuffer> {
         Ok(())
     }
 
-    /// Exact host byte size of a full CUDA state snapshot (delta-rule buffers plus the first
-    /// `fed` positions of every attention key/value plane).
+    /// Validates that `snap` can be restored into `self` at `target_fed` (`<= snap.fed`),
+    /// explicitly refusing any mismatch in recurrent kind, ring/record byte size, position
+    /// encoding, visit count, head geometry, KV format, window length, ring capacity, or
+    /// uncovered shortened restore.
+    #[cfg(feature = "native-cuda")]
+    fn validate_import(&self, snap: &StateSnapshot, target_fed: usize) -> Result<(), EngError> {
+        if target_fed > snap.fed {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: target fed {target_fed} exceeds snapshot fed {}",
+                snap.fed
+            )));
+        }
+        if target_fed > self.rows {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: target fed {target_fed} exceeds session capacity {} rows",
+                self.rows
+            )));
+        }
+        if snap.first_stored_rows.len() != snap.shape.visits.len() {
+            return Err(EngError::BadRequest(
+                "step state restore: snapshot first_stored_rows count does not match visits".into(),
+            ));
+        }
+        let has_recurrent = self.ring.is_some() || self.record.is_some();
+        if snap.shape.recurrent_kind != self.recurrent_kind
+            || snap.shape.ring != self.ring.as_ref().map(|b| b.bytes())
+            || snap.shape.record != self.record.as_ref().map(|b| b.bytes())
+        {
+            return Err(EngError::BadRequest(
+                "step state restore: recurrent state kind or size mismatch".into(),
+            ));
+        }
+        if snap.shape.position_encoding != self.position_encoding {
+            return Err(EngError::BadRequest(
+                "step state restore: position encoding mismatch".into(),
+            ));
+        }
+        if snap.shape.visits.len() != self.visit_meta.len() {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: attention visit count mismatch (snapshot {}, session {})",
+                snap.shape.visits.len(),
+                self.visit_meta.len()
+            )));
+        }
+        if target_fed < snap.fed && has_recurrent {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: recurrent state requires exact restore at {} (got {target_fed})",
+                snap.fed
+            )));
+        }
+        // Validate self buffers at `target_fed` (with rollback_slack=0 for basic buffer checks).
+        self.check_snapshot(target_fed, 0)?;
+
+        for (slot, ((snap_v, &first_row), dst_spec)) in snap
+            .shape
+            .visits
+            .iter()
+            .zip(&snap.first_stored_rows)
+            .zip(&self.visit_meta)
+            .enumerate()
+        {
+            let expected_first = snap_v.stored_range(snap.fed).start;
+            if first_row != expected_first {
+                return Err(EngError::BadRequest(format!(
+                    "step state restore: visit {slot} first_stored_row {first_row} != expected {expected_first}"
+                )));
+            }
+            if snap_v.row_shape != dst_spec.row_shape {
+                return Err(EngError::BadRequest(format!(
+                    "step state restore: visit {slot} head geometry mismatch (snapshot {:?}, session {:?})",
+                    snap_v.row_shape, dst_spec.row_shape
+                )));
+            }
+            if snap_v.k_format != dst_spec.k_format || snap_v.v_format != dst_spec.v_format {
+                return Err(EngError::BadRequest(format!(
+                    "step state restore: visit {slot} KV format mismatch"
+                )));
+            }
+            match (snap_v.window, dst_spec.sliding) {
+                (None, None) => {
+                    if !CheckpointPlan::can_shorten_restore(
+                        first_row,
+                        snap.fed,
+                        target_fed,
+                        None,
+                        has_recurrent,
+                    ) {
+                        return Err(EngError::BadRequest(format!(
+                            "step state restore: visit {slot} cannot shorten from {} to {target_fed}",
+                            snap.fed
+                        )));
+                    }
+                }
+                (Some(win_snap), Some(sw_dst)) => {
+                    if win_snap.window != sw_dst.window {
+                        return Err(EngError::BadRequest(format!(
+                            "step state restore: visit {slot} sliding window length mismatch (snapshot {}, session {})",
+                            win_snap.window, sw_dst.window
+                        )));
+                    }
+                    let stored_len = snap.fed.saturating_sub(first_row);
+                    if target_fed == snap.fed && stored_len > sw_dst.ring_capacity {
+                        return Err(EngError::BadRequest(format!(
+                            "step state restore: visit {slot} stored window rows {stored_len} exceed destination ring capacity {}",
+                            sw_dst.ring_capacity
+                        )));
+                    }
+                    if !CheckpointPlan::can_shorten_restore(
+                        first_row,
+                        snap.fed,
+                        target_fed,
+                        Some(sw_dst.window),
+                        has_recurrent,
+                    ) {
+                        return Err(EngError::BadRequest(format!(
+                            "step state restore: visit {slot} shortened restore to {target_fed} is not covered by stored rows {first_row}..{}",
+                            snap.fed
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(EngError::BadRequest(format!(
+                        "step state restore: visit {slot} sliding vs full attention mismatch"
+                    )));
+                }
+            }
+        }
+        let expected_bytes = snap.shape.bytes(snap.fed)?;
+        if snap.data.len() != expected_bytes {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: snapshot holds {} B, expected {expected_bytes} B",
+                snap.data.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Exact host byte size of a full CUDA state snapshot (delta-rule buffers plus the kept
+    /// positions of every attention key/value plane).
     #[cfg(feature = "native-cuda")]
     pub(crate) fn snapshot_bytes(&self, fed: usize) -> Result<usize, EngError> {
-        self.check_snapshot(fed)?;
+        self.check_snapshot(fed, 0)?;
         self.snapshot_shape().bytes(fed)
     }
 
-    /// Exports the delta-rule buffers and the first `fed` positions of every attention key/value
-    /// plane into a self-contained host [`StateSnapshot`], independent of `self.rows` so it can be
-    /// restored into any pooled session whose capacity is at least `fed`. Every part is read into
-    /// one allocation, in the order [`SnapshotShape`] names.
+    /// Exports the recurrent buffers and the kept positions of every attention key/value plane
+    /// into a self-contained host [`StateSnapshot`] (zero rollback slack on windowed visits).
     #[cfg(feature = "native-cuda")]
     pub(crate) fn export_cuda_snapshot(
         &self,
         stream: &crate::kernels::cuda::DeviceStream,
         fed: usize,
     ) -> Result<StateSnapshot, EngError> {
-        self.check_snapshot(fed)?;
-        let shape = self.snapshot_shape();
+        self.export_cuda_snapshot_with_slack(stream, fed, 0)
+    }
+
+    /// Exports a canonical [`StateSnapshot`] keeping `rollback_slack` extra positions per windowed
+    /// visit so later restores may shorten within that rollback slack.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn export_cuda_snapshot_with_slack(
+        &self,
+        stream: &crate::kernels::cuda::DeviceStream,
+        fed: usize,
+        rollback_slack: usize,
+    ) -> Result<StateSnapshot, EngError> {
+        self.check_snapshot(fed, rollback_slack)?;
+        let shape = self.snapshot_shape_with_slack(rollback_slack)?;
         let mut data = try_alloc_zeroed(shape.bytes(fed)?)?;
-        let spans = self.collect_snapshot_spans(fed)?;
+        let spans = self.collect_snapshot_spans(&shape, fed, fed)?;
         for span in &spans {
             span.buf.read_at(
                 stream,
@@ -493,36 +698,30 @@ impl State<DefaultBuffer> {
         StateSnapshot::from_parts(shape, fed, data)
     }
 
-    /// Restores a host [`StateSnapshot`] into this device state on `stream`. Checks the
-    /// snapshot's parts against this state's before enqueueing any device write, and zeroes the
-    /// state if a write fails mid-way so partial bytes cannot be observed.
+    /// Restores a host [`StateSnapshot`] into this device state on `stream` at `snap.fed()`.
+    /// Checks layout compatibility before enqueueing any device write, and zeroes the state if a
+    /// write fails mid-way so partial bytes cannot be observed.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn import_cuda_snapshot(
         &self,
         stream: &crate::kernels::cuda::DeviceStream,
         snap: &StateSnapshot,
     ) -> Result<(), EngError> {
-        if snap.fed > self.rows {
-            return Err(EngError::BadRequest(format!(
-                "step state restore: snapshot fed {} exceeds session capacity {} rows",
-                snap.fed, self.rows
-            )));
-        }
-        self.check_snapshot(snap.fed)?;
-        let expected_shape = self.snapshot_shape();
-        if snap.shape != expected_shape {
-            return Err(EngError::BadRequest(
-                "step state restore: the snapshot's parts do not match the session's".into(),
-            ));
-        }
-        let expected_bytes = expected_shape.bytes(snap.fed)?;
-        if snap.data.len() != expected_bytes {
-            return Err(EngError::BadRequest(format!(
-                "step state restore: snapshot holds {} B, expected {expected_bytes} B",
-                snap.data.len()
-            )));
-        }
-        let spans = self.collect_snapshot_spans(snap.fed)?;
+        self.import_cuda_snapshot_at(stream, snap, snap.fed)
+    }
+
+    /// Restores a host [`StateSnapshot`] at `target_fed` (`<= snap.fed()`), placing each windowed
+    /// visit's position `p` at cell `p % dst_ring_capacity`. Refuses shortened restores on
+    /// recurrent states or on windowed visits whose stored rows do not cover the shortened window.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn import_cuda_snapshot_at(
+        &self,
+        stream: &crate::kernels::cuda::DeviceStream,
+        snap: &StateSnapshot,
+        target_fed: usize,
+    ) -> Result<(), EngError> {
+        self.validate_import(snap, target_fed)?;
+        let spans = self.collect_snapshot_spans(&snap.shape, snap.fed, target_fed)?;
         let result = (|| -> Result<(), EngError> {
             for span in &spans {
                 span.buf.write_at_enqueue(
@@ -601,6 +800,24 @@ fn copy_plane_cuda(
     }
 }
 
+/// Canonical sliding-window policy carried inside [`VisitSnapshotShape`], independent of any
+/// session's runtime ring capacity so snapshots restore across different ring capacities.
+#[cfg(feature = "native-cuda")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowSnapshotSpec {
+    pub(crate) window: usize,
+    pub(crate) rollback_slack: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+impl WindowSnapshotSpec {
+    /// Logical position range `[first_stored_row, fed)` stored in a snapshot at `fed`.
+    pub(crate) fn stored_range(self, fed: usize) -> std::ops::Range<usize> {
+        let keep = self.window.saturating_add(self.rollback_slack);
+        fed.saturating_sub(keep)..fed
+    }
+}
+
 /// Per-visit geometry carried inside [`SnapshotShape`].
 #[cfg(feature = "native-cuda")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -608,33 +825,51 @@ pub(crate) struct VisitSnapshotShape {
     pub(crate) row_shape: KvRowShape,
     pub(crate) k_format: KvFormat,
     pub(crate) v_format: Option<KvFormat>,
-    pub(crate) sliding: Option<SlidingWindow>,
+    pub(crate) window: Option<WindowSnapshotSpec>,
 }
 
-/// What a [`StateSnapshot`] holds, in the order of its buffer: the delta-rule ring and the record
-/// (when the state carries them, each whole), then for every attention visit the stored positions
-/// of its key plane and, when the visit keeps one apart, of its value plane, each encoded in that
-/// visit's own [`KvRowShape`] and [`KvFormat`].
+#[cfg(feature = "native-cuda")]
+impl VisitSnapshotShape {
+    /// Logical position range stored by this visit in a snapshot at `fed`.
+    pub(crate) fn stored_range(self, fed: usize) -> std::ops::Range<usize> {
+        match self.window {
+            Some(win) => win.stored_range(fed),
+            None => 0..fed,
+        }
+    }
+}
+
+/// What a [`StateSnapshot`] holds, in the order of its buffer: the recurrent ring and record
+/// (when the state carries them, each whole, tagged by [`RecurrentKind`]), then for every
+/// attention visit the stored positions of its key plane and, when the visit keeps one apart, of
+/// its value plane, each encoded in that visit's own [`KvRowShape`], [`KvFormat`], and window
+/// policy.
 #[cfg(feature = "native-cuda")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SnapshotShape {
+    recurrent_kind: Option<RecurrentKind>,
     ring: Option<usize>,
     record: Option<usize>,
     visits: Vec<VisitSnapshotShape>,
+    position_encoding: Option<PositionEncoding>,
 }
 
 /// What one part of a [`StateSnapshot`]'s buffer holds.
 #[cfg(feature = "native-cuda")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PartKind {
-    /// The delta-rule convolution rings: the same size at any length.
+    /// The recurrent convolution rings: the same size at any length.
     Ring,
-    /// The delta-rule recurrent records: the same size at any length.
+    /// The recurrent state records: the same size at any length.
     Record,
-    /// One attention visit's keys of the stored positions.
+    /// One full-attention visit's keys of positions `0..fed`.
     Keys,
-    /// One attention visit's values of the stored positions.
+    /// One full-attention visit's values of positions `0..fed`.
     Values,
+    /// One sliding-window visit's keys of positions `first_stored_row..fed` in logical order.
+    WindowKeys,
+    /// One sliding-window visit's values of positions `first_stored_row..fed` in logical order.
+    WindowValues,
 }
 
 /// One part of a [`StateSnapshot`]'s buffer and its bytes.
@@ -679,6 +914,7 @@ impl SnapshotShape {
             head_dim: head_dim as u64,
         };
         Self {
+            recurrent_kind: (ring.is_some() || record.is_some()).then_some(RecurrentKind::DeltaNet),
             ring,
             record,
             visits: values
@@ -687,9 +923,10 @@ impl SnapshotShape {
                     row_shape,
                     k_format: fmt,
                     v_format: has_v.then_some(fmt),
-                    sliding: None,
+                    window: None,
                 })
                 .collect(),
+            position_encoding: None,
         }
     }
 
@@ -701,10 +938,34 @@ impl SnapshotShape {
         visits: Vec<VisitSnapshotShape>,
     ) -> Self {
         Self {
+            recurrent_kind: (ring.is_some() || record.is_some()).then_some(RecurrentKind::DeltaNet),
             ring,
             record,
             visits,
+            position_encoding: None,
         }
+    }
+
+    /// Disk manifest role tag for the convolution ring buffer.
+    pub(crate) fn ring_role_kind(&self) -> &'static str {
+        self.recurrent_kind
+            .unwrap_or(RecurrentKind::DeltaNet)
+            .ring_role_kind()
+    }
+
+    /// Disk manifest role tag for the recurrent state record buffer.
+    pub(crate) fn record_role_kind(&self) -> &'static str {
+        self.recurrent_kind
+            .unwrap_or(RecurrentKind::DeltaNet)
+            .record_role_kind()
+    }
+
+    /// Expected `first_stored_row` for every visit in a snapshot at `fed`.
+    pub(crate) fn expected_first_stored_rows(&self, fed: usize) -> Vec<usize> {
+        self.visits
+            .iter()
+            .map(|visit| visit.stored_range(fed).start)
+            .collect()
     }
 
     /// The parts of a snapshot of `fed` positions, in the order its buffer holds them.
@@ -717,15 +978,21 @@ impl SnapshotShape {
             }
         }
         for visit in &self.visits {
-            let k_bytes = snapshot_plane_bytes(fed, visit.row_shape, visit.k_format)?;
+            let stored_rows = visit.stored_range(fed).len();
+            let (k_kind, v_kind) = if visit.window.is_some() {
+                (PartKind::WindowKeys, PartKind::WindowValues)
+            } else {
+                (PartKind::Keys, PartKind::Values)
+            };
+            let k_bytes = snapshot_plane_bytes(stored_rows, visit.row_shape, visit.k_format)?;
             parts.push(SnapshotPart {
-                kind: PartKind::Keys,
+                kind: k_kind,
                 bytes: k_bytes,
             });
             if let Some(v_format) = visit.v_format {
-                let v_bytes = snapshot_plane_bytes(fed, visit.row_shape, v_format)?;
+                let v_bytes = snapshot_plane_bytes(stored_rows, visit.row_shape, v_format)?;
                 parts.push(SnapshotPart {
-                    kind: PartKind::Values,
+                    kind: v_kind,
                     bytes: v_bytes,
                 });
             }
@@ -744,11 +1011,16 @@ impl SnapshotShape {
     /// The shape in words, for the name of the entries a load keeps outside the process: two
     /// loads whose snapshots are laid out differently never share one.
     pub(crate) fn describe(&self) -> String {
-        if let Some(first) = self.visits.first() {
-            let uniform_supported = first.sliding.is_none()
+        if self.position_encoding.is_none()
+            && self
+                .recurrent_kind
+                .is_none_or(|kind| kind == RecurrentKind::DeltaNet)
+            && let Some(first) = self.visits.first()
+        {
+            let uniform_supported = first.window.is_none()
                 && (first.k_format == KvFormat::F16 || first.k_format == KV_INT8_G32)
                 && self.visits.iter().all(|v| {
-                    v.sliding.is_none()
+                    v.window.is_none()
                         && v.row_shape == first.row_shape
                         && v.k_format == first.k_format
                         && (v.v_format.is_none() || v.v_format == Some(first.k_format))
@@ -780,8 +1052,11 @@ impl SnapshotShape {
                     .v_format
                     .map(format_label)
                     .unwrap_or_else(|| "none".to_owned());
-                let sw = match v.sliding {
-                    Some(s) => format!("swa(w={},s={},cap={})", s.window, s.slack, s.ring_capacity),
+                let sw = match v.window {
+                    Some(w) if w.rollback_slack > 0 => {
+                        format!("swa(w={},rb={})", w.window, w.rollback_slack)
+                    }
+                    Some(w) => format!("swa(w={})", w.window),
                     None => "full".to_owned(),
                 };
                 format!(
@@ -790,8 +1065,16 @@ impl SnapshotShape {
                 )
             })
             .collect();
+        let rec_tag = match self.recurrent_kind {
+            Some(kind) if kind != RecurrentKind::DeltaNet => format!("kind={}; ", kind.label()),
+            _ => String::new(),
+        };
+        let pos_tag = match &self.position_encoding {
+            Some(enc) => format!("; pos={}", enc.describe()),
+            None => String::new(),
+        };
         format!(
-            "ring {:?} B; record {:?} B; visits [{}]",
+            "{rec_tag}ring {:?} B; record {:?} B; visits [{}]{pos_tag}",
             self.ring,
             self.record,
             visits.join(", ")
@@ -863,17 +1146,24 @@ struct SnapshotSpan<'a> {
 
 impl State {
     /// Collects the ordered `(device_buffer, dev_offset, host_offset, byte_len)` spans matching
-    /// [`SnapshotShape`]'s exact buffer layout so sync and staged export/import walk identical
-    /// byte ranges.
+    /// `shape`'s exact canonical buffer layout for `snap_fed` stored positions and `target_fed`
+    /// (`<= snap_fed`) active positions, so sync and staged export/import walk identical byte
+    /// ranges (including sliding-window ring wrap-around and different destination ring
+    /// capacities).
     #[cfg(feature = "native-cuda")]
-    fn collect_snapshot_spans(&self, fed: usize) -> Result<Vec<SnapshotSpan<'_>>, EngError> {
+    fn collect_owned_snapshot_spans(
+        &self,
+        shape: &SnapshotShape,
+        snap_fed: usize,
+        target_fed: usize,
+    ) -> Result<Vec<OwnedSnapshotSpan>, EngError> {
         let mut spans = Vec::new();
         let mut host_off = 0usize;
-        for buf in [&self.ring, &self.record].into_iter().flatten() {
+        if let Some(buf) = &self.ring {
             let len = buf.bytes();
             if len > 0 {
-                spans.push(SnapshotSpan {
-                    buf,
+                spans.push(OwnedSnapshotSpan {
+                    target: SpanTarget::Ring,
                     dev_off: 0,
                     host_off,
                     len,
@@ -881,29 +1171,77 @@ impl State {
                 host_off += len;
             }
         }
-        for (spec, (k_buf, v_buf)) in self
+        if let Some(buf) = &self.record {
+            let len = buf.bytes();
+            if len > 0 {
+                spans.push(OwnedSnapshotSpan {
+                    target: SpanTarget::Record,
+                    dev_off: 0,
+                    host_off,
+                    len,
+                });
+                host_off += len;
+            }
+        }
+        for (visit, ((spec, snap_v), (_, v_buf))) in self
             .visit_meta
             .iter()
+            .zip(&shape.visits)
             .zip(self.keys.iter().zip(&self.values))
+            .enumerate()
         {
+            let snap_range = snap_v.stored_range(snap_fed);
+            let snap_rows = snap_range.len();
+            let (copy_start, copy_rows, runs) = match spec.sliding {
+                Some(sw) => {
+                    let (start, len) = if target_fed == snap_fed {
+                        (snap_range.start, snap_rows)
+                    } else {
+                        let need_start = target_fed.saturating_sub(sw.window);
+                        (need_start, target_fed - need_start)
+                    };
+                    (start, len, ring_cell_runs(start, len, sw.ring_capacity))
+                }
+                None => {
+                    let runs = if target_fed == 0 {
+                        Vec::new()
+                    } else {
+                        vec![(0, target_fed)]
+                    };
+                    (0, target_fed, runs)
+                }
+            };
+            let src_row_skip = copy_start.checked_sub(snap_range.start).ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "step state snapshot: copy start {copy_start} precedes stored row {}",
+                    snap_range.start
+                ))
+            })?;
+            debug_assert!(src_row_skip + copy_rows <= snap_rows);
             push_plane_spans(
-                k_buf,
+                SpanTarget::Key(visit),
                 spec.physical_rows,
                 spec.k_scales_offset,
                 spec.row_shape,
                 spec.k_format,
-                fed,
+                snap_rows,
+                src_row_skip,
+                &runs,
                 &mut host_off,
                 &mut spans,
             )?;
-            if let (Some(vb), Some(vf)) = (v_buf, spec.v_format) {
+            if v_buf.is_some()
+                && let Some(vf) = spec.v_format
+            {
                 push_plane_spans(
-                    vb,
+                    SpanTarget::Value(visit),
                     spec.physical_rows,
                     spec.v_scales_offset,
                     spec.row_shape,
                     vf,
-                    fed,
+                    snap_rows,
+                    src_row_skip,
+                    &runs,
                     &mut host_off,
                     &mut spans,
                 )?;
@@ -912,9 +1250,28 @@ impl State {
         Ok(spans)
     }
 
+    #[cfg(feature = "native-cuda")]
+    fn collect_snapshot_spans(
+        &self,
+        shape: &SnapshotShape,
+        snap_fed: usize,
+        target_fed: usize,
+    ) -> Result<Vec<SnapshotSpan<'_>>, EngError> {
+        self.collect_owned_snapshot_spans(shape, snap_fed, target_fed)?
+            .into_iter()
+            .map(|span| {
+                Ok(SnapshotSpan {
+                    buf: self.span_buffer(span.target)?,
+                    dev_off: span.dev_off,
+                    host_off: span.host_off,
+                    len: span.len,
+                })
+            })
+            .collect()
+    }
+
     /// Exports this CUDA [`State`] into a host [`StateSnapshot`] using double-buffered page-locked
-    /// async D2H staging (`ctx.copy_to_pinned` + per-chunk [`DeviceEvent`]), eliminating per-slice
-    /// synchronous pageable readbacks while keeping pinned host RAM strictly bounded.
+    /// async D2H staging (zero rollback slack on windowed visits).
     #[cfg(feature = "native-cuda")]
     pub(crate) fn export_cuda_snapshot_staged(
         &self,
@@ -923,11 +1280,26 @@ impl State {
         stage: &mut SnapshotStage,
         fed: usize,
     ) -> Result<StateSnapshot, EngError> {
-        self.check_snapshot(fed)?;
-        let shape = self.snapshot_shape();
+        self.export_cuda_snapshot_staged_with_slack(ctx, stream, stage, fed, 0)
+    }
+
+    /// Exports this CUDA [`State`] into a host [`StateSnapshot`] using double-buffered page-locked
+    /// async D2H staging (`ctx.copy_to_pinned` + per-chunk [`DeviceEvent`]), preserving
+    /// `rollback_slack` extra positions per windowed visit.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn export_cuda_snapshot_staged_with_slack(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        stage: &mut SnapshotStage,
+        fed: usize,
+        rollback_slack: usize,
+    ) -> Result<StateSnapshot, EngError> {
+        self.check_snapshot(fed, rollback_slack)?;
+        let shape = self.snapshot_shape_with_slack(rollback_slack)?;
         let total_bytes = shape.bytes(fed)?;
         let mut data = try_alloc_zeroed(total_bytes)?;
-        let spans = self.collect_snapshot_spans(fed)?;
+        let spans = self.collect_snapshot_spans(&shape, fed, fed)?;
         if spans.is_empty() {
             return StateSnapshot::from_parts(shape, fed, data);
         }
@@ -986,9 +1358,8 @@ impl State {
         StateSnapshot::from_parts(shape, fed, data)
     }
 
-    /// Restores a host [`StateSnapshot`] into this CUDA [`State`] using double-buffered
-    /// page-locked async H2D staging (`ctx.copy_from_pinned` + per-chunk [`DeviceEvent`]),
-    /// pipelining host memcpy with PCIe DMA while resetting device state cleanly on error.
+    /// Restores a host [`StateSnapshot`] into this CUDA [`State`] at `snap.fed()` using
+    /// double-buffered page-locked async H2D staging.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn import_cuda_snapshot_staged(
         &self,
@@ -997,27 +1368,24 @@ impl State {
         stage: &mut SnapshotStage,
         snap: &StateSnapshot,
     ) -> Result<(), EngError> {
-        if snap.fed > self.rows {
-            return Err(EngError::BadRequest(format!(
-                "step state restore: snapshot fed {} exceeds session capacity {} rows",
-                snap.fed, self.rows
-            )));
-        }
-        self.check_snapshot(snap.fed)?;
-        let expected_shape = self.snapshot_shape();
-        if snap.shape != expected_shape {
-            return Err(EngError::BadRequest(
-                "step state restore: the snapshot's parts do not match the session's".into(),
-            ));
-        }
-        let expected_bytes = expected_shape.bytes(snap.fed)?;
-        if snap.data.len() != expected_bytes {
-            return Err(EngError::BadRequest(format!(
-                "step state restore: snapshot holds {} B, expected {expected_bytes} B",
-                snap.data.len()
-            )));
-        }
-        let spans = self.collect_snapshot_spans(snap.fed)?;
+        self.import_cuda_snapshot_staged_at(ctx, stream, stage, snap, snap.fed)
+    }
+
+    /// Restores a host [`StateSnapshot`] into this CUDA [`State`] at `target_fed` (`<= snap.fed()`)
+    /// using double-buffered page-locked async H2D staging (`ctx.copy_from_pinned` + per-chunk
+    /// [`DeviceEvent`]), pipelining host memcpy with PCIe DMA while resetting device state cleanly
+    /// on error.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn import_cuda_snapshot_staged_at(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        stage: &mut SnapshotStage,
+        snap: &StateSnapshot,
+        target_fed: usize,
+    ) -> Result<(), EngError> {
+        self.validate_import(snap, target_fed)?;
+        let spans = self.collect_snapshot_spans(&snap.shape, snap.fed, target_fed)?;
         if spans.is_empty() {
             return Ok(());
         }
@@ -1102,113 +1470,8 @@ impl State {
         &self,
         snap: &StateSnapshot,
     ) -> Result<AsyncSnapshotImport, EngError> {
-        if snap.fed > self.rows {
-            return Err(EngError::BadRequest(format!(
-                "step state restore: snapshot fed {} exceeds session capacity {} rows",
-                snap.fed, self.rows
-            )));
-        }
-        self.check_snapshot(snap.fed)?;
-        let expected_shape = self.snapshot_shape();
-        if snap.shape != expected_shape {
-            return Err(EngError::BadRequest(
-                "step state restore: the snapshot's parts do not match the session's".into(),
-            ));
-        }
-        let expected_bytes = expected_shape.bytes(snap.fed)?;
-        if snap.data.len() != expected_bytes {
-            return Err(EngError::BadRequest(format!(
-                "step state restore: snapshot holds {} B, expected {expected_bytes} B",
-                snap.data.len()
-            )));
-        }
-        let mut spans = Vec::new();
-        let mut host_off = 0usize;
-        if let Some(buf) = &self.ring {
-            let len = buf.bytes();
-            if len > 0 {
-                spans.push(OwnedSnapshotSpan {
-                    target: SpanTarget::Ring,
-                    dev_off: 0,
-                    host_off,
-                    len,
-                });
-                host_off += len;
-            }
-        }
-        if let Some(buf) = &self.record {
-            let len = buf.bytes();
-            if len > 0 {
-                spans.push(OwnedSnapshotSpan {
-                    target: SpanTarget::Record,
-                    dev_off: 0,
-                    host_off,
-                    len,
-                });
-                host_off += len;
-            }
-        }
-        let mut push_plane = |target: SpanTarget,
-                              physical_rows: usize,
-                              scales_offset: usize,
-                              row_shape: KvRowShape,
-                              format: KvFormat|
-         -> Result<(), EngError> {
-            let plane_len = snapshot_plane_bytes(snap.fed, row_shape, format)?;
-            if snap.fed == 0 {
-                return Ok(());
-            }
-            let kv_heads = row_shape.heads_kv as usize;
-            let head_dim = row_shape.head_dim as usize;
-            if format == KV_INT8_G32 {
-                let code_row = head_dim;
-                let code_len = snap.fed * code_row;
-                let codes_total = kv_heads * code_len;
-                let scale_row = (head_dim / 32) * size_of::<u16>();
-                let scale_len = snap.fed * scale_row;
-                for h in 0..kv_heads {
-                    spans.push(OwnedSnapshotSpan {
-                        target,
-                        dev_off: h * physical_rows * code_row,
-                        host_off: host_off + h * code_len,
-                        len: code_len,
-                    });
-                    spans.push(OwnedSnapshotSpan {
-                        target,
-                        dev_off: scales_offset + h * physical_rows * scale_row,
-                        host_off: host_off + codes_total + h * scale_len,
-                        len: scale_len,
-                    });
-                }
-            } else {
-                spans.push(OwnedSnapshotSpan {
-                    target,
-                    dev_off: 0,
-                    host_off,
-                    len: plane_len,
-                });
-            }
-            host_off += plane_len;
-            Ok(())
-        };
-        for (visit, spec) in self.visit_meta.iter().enumerate() {
-            push_plane(
-                SpanTarget::Key(visit),
-                spec.physical_rows,
-                spec.k_scales_offset,
-                spec.row_shape,
-                spec.k_format,
-            )?;
-            if let Some(vf) = spec.v_format {
-                push_plane(
-                    SpanTarget::Value(visit),
-                    spec.physical_rows,
-                    spec.v_scales_offset,
-                    spec.row_shape,
-                    vf,
-                )?;
-            }
-        }
+        self.validate_import(snap, snap.fed)?;
+        let spans = self.collect_owned_snapshot_spans(&snap.shape, snap.fed, snap.fed)?;
         Ok(AsyncSnapshotImport {
             data: std::rc::Rc::clone(&snap.data),
             fed: snap.fed,
@@ -1428,20 +1691,23 @@ impl AsyncSnapshotImport {
 
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
-fn push_plane_spans<'a>(
-    buf: &'a DefaultBuffer,
+fn push_plane_spans(
+    target: SpanTarget,
     physical_rows: usize,
     scales_offset: usize,
     row_shape: KvRowShape,
     format: KvFormat,
-    fed: usize,
+    snap_rows: usize,
+    src_row_skip: usize,
+    runs: &[(usize, usize)],
     host_off: &mut usize,
-    spans: &mut Vec<SnapshotSpan<'a>>,
+    spans: &mut Vec<OwnedSnapshotSpan>,
 ) -> Result<(), EngError> {
-    let plane_len = snapshot_plane_bytes(fed, row_shape, format)?;
-    if fed == 0 {
+    let plane_len = snapshot_plane_bytes(snap_rows, row_shape, format)?;
+    if snap_rows == 0 {
         return Ok(());
     }
+    let plane_host_off = *host_off;
     let kv_heads = row_shape.heads_kv as usize;
     let head_dim = row_shape.head_dim as usize;
     match format {
@@ -1450,32 +1716,49 @@ fn push_plane_spans<'a>(
             scale_bytes: 2,
         } => {
             let code_row = head_dim;
-            let code_len = fed * code_row;
-            let codes_total = kv_heads * code_len;
+            let codes_total = kv_heads * snap_rows * code_row;
             let scale_row = (head_dim / 32) * size_of::<u16>();
-            let scale_len = fed * scale_row;
             for h in 0..kv_heads {
-                spans.push(SnapshotSpan {
-                    buf,
-                    dev_off: h * physical_rows * code_row,
-                    host_off: *host_off + h * code_len,
-                    len: code_len,
-                });
-                spans.push(SnapshotSpan {
-                    buf,
-                    dev_off: scales_offset + h * physical_rows * scale_row,
-                    host_off: *host_off + codes_total + h * scale_len,
-                    len: scale_len,
-                });
+                let mut logical_off = src_row_skip;
+                for &(cell_start, run_rows) in runs {
+                    if run_rows == 0 {
+                        continue;
+                    }
+                    let code_len = run_rows * code_row;
+                    spans.push(OwnedSnapshotSpan {
+                        target,
+                        dev_off: (h * physical_rows + cell_start) * code_row,
+                        host_off: plane_host_off + (h * snap_rows + logical_off) * code_row,
+                        len: code_len,
+                    });
+                    let scale_len = run_rows * scale_row;
+                    spans.push(OwnedSnapshotSpan {
+                        target,
+                        dev_off: scales_offset + (h * physical_rows + cell_start) * scale_row,
+                        host_off: plane_host_off
+                            + codes_total
+                            + (h * snap_rows + logical_off) * scale_row,
+                        len: scale_len,
+                    });
+                    logical_off += run_rows;
+                }
             }
         }
         KvFormat::F16 => {
-            spans.push(SnapshotSpan {
-                buf,
-                dev_off: 0,
-                host_off: *host_off,
-                len: plane_len,
-            });
+            let row_bytes = kv_heads * head_dim * size_of::<u16>();
+            let mut logical_off = src_row_skip;
+            for &(cell_start, run_rows) in runs {
+                if run_rows == 0 {
+                    continue;
+                }
+                spans.push(OwnedSnapshotSpan {
+                    target,
+                    dev_off: cell_start * row_bytes,
+                    host_off: plane_host_off + logical_off * row_bytes,
+                    len: run_rows * row_bytes,
+                });
+                logical_off += run_rows;
+            }
         }
         other => {
             return Err(EngError::BadRequest(format!(
@@ -1487,13 +1770,15 @@ fn push_plane_spans<'a>(
     Ok(())
 }
 
-/// Self-contained host snapshot of a CUDA [`State`] at `fed` committed positions: the delta-rule
-/// buffers and the first `fed` positions of every attention key/value plane, back to back in one
-/// buffer in the order [`SnapshotShape`] names. The buffer has a second owner while the disk
-/// tier's writer copies it out, so a spill reads it in place and a disk read becomes it whole.
+/// Self-contained host snapshot of a CUDA [`State`] at `fed` committed positions: the recurrent
+/// buffers and the canonical kept positions of every attention key/value plane (in logical
+/// position order starting at `first_stored_rows[visit]`), back to back in one buffer in the
+/// order [`SnapshotShape`] names. The buffer has a second owner while the disk tier's writer
+/// copies it out, so a spill reads it in place and a disk read becomes it whole.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct StateSnapshot {
     fed: usize,
+    first_stored_rows: Vec<usize>,
     shape: SnapshotShape,
     data: std::rc::Rc<Vec<u8>>,
 }
@@ -1507,6 +1792,24 @@ impl StateSnapshot {
         fed: usize,
         data: Vec<u8>,
     ) -> Result<Self, EngError> {
+        let first_stored_rows = shape.expected_first_stored_rows(fed);
+        Self::from_parts_with_first_rows(shape, fed, first_stored_rows, data)
+    }
+
+    /// Constructs a validated snapshot with explicit per-visit `first_stored_rows` metadata,
+    /// refusing any discrepancy with `(shape, fed)` or `data.len()`.
+    pub(crate) fn from_parts_with_first_rows(
+        shape: SnapshotShape,
+        fed: usize,
+        first_stored_rows: Vec<usize>,
+        data: Vec<u8>,
+    ) -> Result<Self, EngError> {
+        let expected_first = shape.expected_first_stored_rows(fed);
+        if first_stored_rows != expected_first {
+            return Err(EngError::BadRequest(format!(
+                "step state snapshot: first_stored_rows {first_stored_rows:?} do not match expected {expected_first:?} for fed={fed}"
+            )));
+        }
         let want = shape.bytes(fed)?;
         if data.len() != want {
             return Err(EngError::BadRequest(format!(
@@ -1516,6 +1819,7 @@ impl StateSnapshot {
         }
         Ok(Self {
             fed,
+            first_stored_rows,
             shape,
             data: std::rc::Rc::new(data),
         })
@@ -1524,6 +1828,24 @@ impl StateSnapshot {
     /// Committed sequence positions stored in this snapshot.
     pub(crate) fn fed(&self) -> usize {
         self.fed
+    }
+
+    /// Absolute position of the first stored row for each attention visit.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "window metadata accessor for restore and tests")
+    )]
+    pub(crate) fn first_stored_rows(&self) -> &[usize] {
+        &self.first_stored_rows
+    }
+
+    /// Absolute position of the first stored row for attention visit `slot`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "window metadata accessor for restore and tests")
+    )]
+    pub(crate) fn first_stored_row(&self, slot: usize) -> Option<usize> {
+        self.first_stored_rows.get(slot).copied()
     }
 
     /// How the buffer is laid out.
@@ -1845,7 +2167,7 @@ mod tests {
                     },
                     k_format: KV_INT8_G32,
                     v_format: Some(KV_INT8_G32),
-                    sliding: None,
+                    window: None,
                 },
                 VisitSnapshotShape {
                     row_shape: KvRowShape {
@@ -1854,7 +2176,7 @@ mod tests {
                     },
                     k_format: KV_INT8_G32,
                     v_format: Some(KvFormat::F16),
-                    sliding: None,
+                    window: None,
                 },
                 VisitSnapshotShape {
                     row_shape: KvRowShape {
@@ -1863,7 +2185,7 @@ mod tests {
                     },
                     k_format: KvFormat::F16,
                     v_format: None,
-                    sliding: None,
+                    window: None,
                 },
             ],
         );
@@ -2828,5 +3150,768 @@ mod tests {
                 .import_cuda_snapshot_staged(&ctx, &stream, &mut stage, &staged)
                 .is_err()
         );
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn sliding_window_synthetic_all_cases_and_shortening() {
+        if !crate::kernels::cuda::device_present(
+            "sliding_window_synthetic_all_cases_and_shortening",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let mut stage = SnapshotStage::with_chunk_bytes(&ctx, 1_024).expect("stage");
+
+        let shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 64,
+        };
+        let pos_enc = PositionEncoding::rotary(64, 1e6, 1.0, 4_096, [0, 0, 0], Some(1e4));
+        let make_layout = |rows: usize,
+                           fmt: KvFormat,
+                           window: usize,
+                           slack: usize,
+                           ring_cap: usize,
+                           enc: PositionEncoding| {
+            let sw = SlidingWindow::new(window, slack, ring_cap).expect("sw");
+            StepStateLayout::builder(rows)
+                .push_attention(AttentionSpec::uniform(fmt, shape, None))
+                .push_attention(AttentionSpec::uniform(fmt, shape, Some(sw)))
+                .position_encoding(enc)
+                .finalize()
+                .expect("layout")
+        };
+
+        let tag_code = |pos: usize, head: usize, dim: usize, is_v: bool| -> u8 {
+            ((pos
+                .wrapping_mul(37)
+                .wrapping_add(head.wrapping_mul(13))
+                .wrapping_add(dim.wrapping_mul(7))
+                .wrapping_add(if is_v { 101 } else { 19 }))
+                & 0xff) as u8
+        };
+        let tag_scale = |pos: usize, head: usize, byte_idx: usize, is_v: bool| -> u8 {
+            ((pos
+                .wrapping_mul(53)
+                .wrapping_add(head.wrapping_mul(29))
+                .wrapping_add(byte_idx.wrapping_mul(11))
+                .wrapping_add(if is_v { 211 } else { 71 }))
+                & 0xff) as u8
+        };
+
+        let write_pos_ring = |buf: &mut [u8],
+                              phys_rows: usize,
+                              so: usize,
+                              fmt: KvFormat,
+                              pos: usize,
+                              cell: usize,
+                              is_v: bool| {
+            let (hkv, hd) = (shape.heads_kv as usize, shape.head_dim as usize);
+            match fmt {
+                KvFormat::F16 => {
+                    let row_b = hkv * hd * 2;
+                    for h in 0..hkv {
+                        for d in 0..hd {
+                            let off = cell * row_b + (h * hd + d) * 2;
+                            buf[off] = tag_code(pos, h, d, is_v);
+                            buf[off + 1] = tag_scale(pos, h, d, is_v);
+                        }
+                    }
+                }
+                KvFormat::Int8 { .. } => {
+                    let srow = (hd / 32) * 2;
+                    for h in 0..hkv {
+                        let c_off = (h * phys_rows + cell) * hd;
+                        for d in 0..hd {
+                            buf[c_off + d] = tag_code(pos, h, d, is_v);
+                        }
+                        let s_off = so + (h * phys_rows + cell) * srow;
+                        for b in 0..srow {
+                            buf[s_off + b] = tag_scale(pos, h, b, is_v);
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        };
+
+        let check_pos_ring = |buf: &[u8],
+                              phys_rows: usize,
+                              so: usize,
+                              fmt: KvFormat,
+                              pos: usize,
+                              cell: usize,
+                              is_v: bool| {
+            let (hkv, hd) = (shape.heads_kv as usize, shape.head_dim as usize);
+            match fmt {
+                KvFormat::F16 => {
+                    let row_b = hkv * hd * 2;
+                    for h in 0..hkv {
+                        for d in 0..hd {
+                            let off = cell * row_b + (h * hd + d) * 2;
+                            assert_eq!(
+                                buf[off],
+                                tag_code(pos, h, d, is_v),
+                                "f16 pos={pos} cell={cell}"
+                            );
+                            assert_eq!(
+                                buf[off + 1],
+                                tag_scale(pos, h, d, is_v),
+                                "f16 hi pos={pos} cell={cell}"
+                            );
+                        }
+                    }
+                }
+                KvFormat::Int8 { .. } => {
+                    let srow = (hd / 32) * 2;
+                    for h in 0..hkv {
+                        let c_off = (h * phys_rows + cell) * hd;
+                        for d in 0..hd {
+                            assert_eq!(
+                                buf[c_off + d],
+                                tag_code(pos, h, d, is_v),
+                                "q8 code pos={pos} cell={cell}"
+                            );
+                        }
+                        let s_off = so + (h * phys_rows + cell) * srow;
+                        for b in 0..srow {
+                            assert_eq!(
+                                buf[s_off + b],
+                                tag_scale(pos, h, b, is_v),
+                                "q8 scale pos={pos} cell={cell}"
+                            );
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        };
+
+        for fmt in [KV_INT8_G32, KvFormat::F16] {
+            let src_layout = make_layout(64, fmt, 8, 4, 12, pos_enc.clone());
+            let src = State::from_layout(
+                &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+                &src_layout,
+            )
+            .expect("alloc src");
+
+            // Populate logical positions 0..29 sequentially (wrapping cap=12 more than twice).
+            let full_spec = src.visit_spec(0).unwrap();
+            let swa_spec = src.visit_spec(1).unwrap();
+            for fed in [5usize, 8, 10, 29] {
+                let mut fk = vec![0u8; src.key_buffer(0).unwrap().bytes()];
+                let mut fv = vec![0u8; src.value_buffer(0).unwrap().unwrap().bytes()];
+                let mut sk = vec![0u8; src.key_buffer(1).unwrap().bytes()];
+                let mut sv = vec![0u8; src.value_buffer(1).unwrap().unwrap().bytes()];
+                for pos in 0..fed {
+                    write_pos_ring(
+                        &mut fk,
+                        full_spec.physical_rows,
+                        full_spec.k_scales_offset,
+                        fmt,
+                        pos,
+                        pos,
+                        false,
+                    );
+                    write_pos_ring(
+                        &mut fv,
+                        full_spec.physical_rows,
+                        full_spec.v_scales_offset,
+                        fmt,
+                        pos,
+                        pos,
+                        true,
+                    );
+                    let cell = pos % 12;
+                    write_pos_ring(
+                        &mut sk,
+                        swa_spec.physical_rows,
+                        swa_spec.k_scales_offset,
+                        fmt,
+                        pos,
+                        cell,
+                        false,
+                    );
+                    write_pos_ring(
+                        &mut sv,
+                        swa_spec.physical_rows,
+                        swa_spec.v_scales_offset,
+                        fmt,
+                        pos,
+                        cell,
+                        true,
+                    );
+                }
+                src.key_buffer(0)
+                    .unwrap()
+                    .write_at_enqueue(&stream, 0, &fk)
+                    .unwrap();
+                src.value_buffer(0)
+                    .unwrap()
+                    .unwrap()
+                    .write_at_enqueue(&stream, 0, &fv)
+                    .unwrap();
+                src.key_buffer(1)
+                    .unwrap()
+                    .write_at_enqueue(&stream, 0, &sk)
+                    .unwrap();
+                src.value_buffer(1)
+                    .unwrap()
+                    .unwrap()
+                    .write_at_enqueue(&stream, 0, &sv)
+                    .unwrap();
+                stream.synchronize().unwrap();
+
+                let sync = src.export_cuda_snapshot(&stream, fed).expect("sync export");
+                let staged = src
+                    .export_cuda_snapshot_staged(&ctx, &stream, &mut stage, fed)
+                    .expect("staged export");
+                assert_eq!(sync.buffer(), staged.buffer());
+                let want_first = fed.saturating_sub(8);
+                assert_eq!(sync.first_stored_rows(), &[0, want_first]);
+
+                // Restore into same ring capacity (12) and two different ring capacities (10, 17).
+                for dst_cap in [12usize, 10, 17] {
+                    let dst_layout = make_layout(64, fmt, 8, dst_cap - 8, dst_cap, pos_enc.clone());
+                    let dst = State::from_layout(
+                        &crate::family::step::scratch::Zeroed(
+                            crate::family::step::scratch::OnDevice(&ctx),
+                        ),
+                        &dst_layout,
+                    )
+                    .expect("alloc dst");
+                    dst.import_cuda_snapshot_staged(&ctx, &stream, &mut stage, &staged)
+                        .expect("import across ring cap");
+                    stream.synchronize().unwrap();
+
+                    // Verify every logical position in [want_first..fed) landed at p % dst_cap.
+                    let dst_swa = dst.visit_spec(1).unwrap();
+                    let mut got_k = vec![0u8; dst.key_buffer(1).unwrap().bytes()];
+                    let mut got_v = vec![0u8; dst.value_buffer(1).unwrap().unwrap().bytes()];
+                    ctx.download(dst.key_buffer(1).unwrap(), &mut got_k)
+                        .unwrap();
+                    ctx.download(dst.value_buffer(1).unwrap().unwrap(), &mut got_v)
+                        .unwrap();
+                    for pos in want_first..fed {
+                        let cell = pos % dst_cap;
+                        check_pos_ring(
+                            &got_k,
+                            dst_swa.physical_rows,
+                            dst_swa.k_scales_offset,
+                            fmt,
+                            pos,
+                            cell,
+                            false,
+                        );
+                        check_pos_ring(
+                            &got_v,
+                            dst_swa.physical_rows,
+                            dst_swa.v_scales_offset,
+                            fmt,
+                            pos,
+                            cell,
+                            true,
+                        );
+                    }
+                    // Re-exporting from different ring capacity must yield identical canonical bytes.
+                    let re = dst.export_cuda_snapshot(&stream, fed).expect("re-export");
+                    assert_eq!(
+                        re.buffer(),
+                        sync.buffer(),
+                        "canonical bytes differ for dst_cap={dst_cap}"
+                    );
+                }
+            }
+
+            // Test rollback slack + CheckpointPlan-admitted shortened restore at fed=29.
+            let snap_no_rb = src.export_cuda_snapshot(&stream, 29).unwrap();
+            let snap_rb3 = src.export_cuda_snapshot_with_slack(&stream, 29, 3).unwrap();
+            assert_eq!(snap_rb3.first_stored_rows(), &[0, 18]);
+
+            let dst_layout = make_layout(64, fmt, 8, 5, 13, pos_enc.clone());
+            let dst = State::from_layout(
+                &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+                &dst_layout,
+            )
+            .unwrap();
+            // Without rollback slack, shortening 29 -> 28 must be refused.
+            assert!(
+                dst.import_cuda_snapshot_at(&stream, &snap_no_rb, 28)
+                    .is_err()
+            );
+            // With rollback slack 3 (stored 18..29), shortening to 26 (needs 18..26) succeeds!
+            dst.import_cuda_snapshot_staged_at(&ctx, &stream, &mut stage, &snap_rb3, 26)
+                .expect("shortened restore covered by rollback slack");
+            stream.synchronize().unwrap();
+            let dst_swa = dst.visit_spec(1).unwrap();
+            let mut got_k = vec![0u8; dst.key_buffer(1).unwrap().bytes()];
+            ctx.download(dst.key_buffer(1).unwrap(), &mut got_k)
+                .unwrap();
+            for pos in 18..26 {
+                check_pos_ring(
+                    &got_k,
+                    dst_swa.physical_rows,
+                    dst_swa.k_scales_offset,
+                    fmt,
+                    pos,
+                    pos % 13,
+                    false,
+                );
+            }
+            // Shortening to 25 (needs 17..25, not covered by 18..29) must be refused!
+            assert!(dst.import_cuda_snapshot_at(&stream, &snap_rb3, 25).is_err());
+
+            // Explicit refusals for every incompatible layout dimension:
+            let wrong_window = State::from_layout(
+                &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+                &make_layout(64, fmt, 6, 4, 10, pos_enc.clone()),
+            )
+            .unwrap();
+            assert!(
+                wrong_window
+                    .import_cuda_snapshot(&stream, &snap_no_rb)
+                    .is_err()
+            );
+
+            let other_fmt = if fmt == KV_INT8_G32 {
+                KvFormat::F16
+            } else {
+                KV_INT8_G32
+            };
+            let wrong_fmt = State::from_layout(
+                &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+                &make_layout(64, other_fmt, 8, 4, 12, pos_enc.clone()),
+            )
+            .unwrap();
+            assert!(
+                wrong_fmt
+                    .import_cuda_snapshot(&stream, &snap_no_rb)
+                    .is_err()
+            );
+
+            let wrong_pos = State::from_layout(
+                &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+                &make_layout(64, fmt, 8, 4, 12, PositionEncoding::Relative),
+            )
+            .unwrap();
+            assert!(
+                wrong_pos
+                    .import_cuda_snapshot(&stream, &snap_no_rb)
+                    .is_err()
+            );
+        }
+
+        // Recurrent state kind mismatch (DeltaNet vs Mamba) and shortened restore on recurrent state
+        // must both be explicitly refused.
+        let delta_layout = StepStateLayout::builder(32)
+            .recurrent_with_kind(RecurrentKind::DeltaNet, 2, 16, 32)
+            .attention_uniform(1, KV_INT8_G32, shape, None)
+            .finalize()
+            .unwrap();
+        let mamba_layout = StepStateLayout::builder(32)
+            .recurrent_with_kind(RecurrentKind::Mamba, 2, 16, 32)
+            .attention_uniform(1, KV_INT8_G32, shape, None)
+            .finalize()
+            .unwrap();
+        let delta_state = State::from_layout(
+            &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+            &delta_layout,
+        )
+        .unwrap();
+        let mamba_state = State::from_layout(
+            &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+            &mamba_layout,
+        )
+        .unwrap();
+        let delta_snap = delta_state.export_cuda_snapshot(&stream, 10).unwrap();
+        assert!(
+            mamba_state
+                .import_cuda_snapshot(&stream, &delta_snap)
+                .is_err()
+        );
+        assert!(
+            delta_state
+                .import_cuda_snapshot_at(&stream, &delta_snap, 9)
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn sliding_window_bolt_e4b_geometry_all_cases() {
+        use crate::family::mem::hybrid_kv::spec_snapshot_kv8_bytes;
+        use crate::family::recipe::Recipe;
+        use crate::family::spec::NEMOTRON_BOLT_E4B;
+
+        if !crate::kernels::cuda::device_present("sliding_window_bolt_e4b_geometry_all_cases") {
+            return;
+        }
+        // Cross-check real checkpoint config.json when BOLT_MODEL_DIR is set.
+        if let Ok(dir) = std::env::var("BOLT_MODEL_DIR") {
+            let cfg_path = std::path::PathBuf::from(dir).join("config.json");
+            if cfg_path.exists() {
+                let raw = std::fs::read_to_string(&cfg_path).expect("read bolt config.json");
+                let v: serde_json::Value =
+                    serde_json::from_str(&raw).expect("parse bolt config.json");
+                let tc = v.get("text_config").unwrap_or(&v);
+                assert_eq!(
+                    tc["sliding_window"].as_u64(),
+                    Some(u64::from(NEMOTRON_BOLT_E4B.sliding_window))
+                );
+                assert_eq!(
+                    tc["head_dim"].as_u64(),
+                    Some(u64::from(NEMOTRON_BOLT_E4B.head_dim))
+                );
+                assert_eq!(
+                    tc["global_head_dim"].as_u64(),
+                    Some(u64::from(NEMOTRON_BOLT_E4B.global_head_dim))
+                );
+            }
+        }
+
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let mut stage = SnapshotStage::with_chunk_bytes(&ctx, 1 << 20).expect("stage");
+
+        let recipe = Recipe::from_spec(&NEMOTRON_BOLT_E4B).expect("bolt recipe");
+        // Two different ring capacities matching Bolt rows=8 (cap 519) vs rows=64 (cap 575).
+        let src_layout =
+            StepStateLayout::from_recipe(2_048, &recipe, &NEMOTRON_BOLT_E4B, KV_INT8_G32, 7)
+                .expect("bolt src layout");
+        let dst_layout =
+            StepStateLayout::from_recipe(2_048, &recipe, &NEMOTRON_BOLT_E4B, KV_INT8_G32, 63)
+                .expect("bolt dst layout");
+        assert_eq!(src_layout.attention()[0].physical_rows, 519);
+        assert_eq!(dst_layout.attention()[0].physical_rows, 575);
+
+        let src = State::from_layout(
+            &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+            &src_layout,
+        )
+        .expect("alloc bolt src");
+        let dst = State::from_layout(
+            &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+            &dst_layout,
+        )
+        .expect("alloc bolt dst");
+
+        // Seed all 24 physical Bolt layers (4 full head_dim=512 + 20 sliding window=512 head_dim=256).
+        for visit in 0..src_layout.attention().len() {
+            let k = src.key_buffer(visit).unwrap();
+            let v = src.value_buffer(visit).unwrap().unwrap();
+            let kb: Vec<u8> = (0..k.bytes())
+                .map(|i| ((i.wrapping_mul(13) ^ (visit * 41 + 3)) & 0xff) as u8)
+                .collect();
+            let vb: Vec<u8> = (0..v.bytes())
+                .map(|i| ((i.wrapping_mul(19) ^ (visit * 53 + 7)) & 0xff) as u8)
+                .collect();
+            k.write_at_enqueue(&stream, 0, &kb).unwrap();
+            v.write_at_enqueue(&stream, 0, &vb).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        for fed in [100usize, 512, 600, 1_200] {
+            let expected_bytes =
+                spec_snapshot_kv8_bytes(&NEMOTRON_BOLT_E4B, fed).expect("bolt budget") as usize;
+            assert_eq!(src.snapshot_bytes(fed).unwrap(), expected_bytes);
+            let sync = src
+                .export_cuda_snapshot(&stream, fed)
+                .expect("bolt sync export");
+            let staged = src
+                .export_cuda_snapshot_staged(&ctx, &stream, &mut stage, fed)
+                .expect("bolt staged export");
+            assert_eq!(sync.payload_bytes() as usize, expected_bytes);
+            assert_eq!(
+                sync.buffer(),
+                staged.buffer(),
+                "bolt sync != staged at fed={fed}"
+            );
+            assert_eq!(sync.first_stored_row(0), Some(fed.saturating_sub(512)));
+            assert_eq!(sync.first_stored_row(5), Some(0));
+
+            // Cross-ring-capacity restore (519 -> 575) and canonical re-export parity.
+            dst.import_cuda_snapshot_staged(&ctx, &stream, &mut stage, &staged)
+                .expect("bolt import into cap=575");
+            let re = dst
+                .export_cuda_snapshot(&stream, fed)
+                .expect("bolt re-export");
+            assert_eq!(
+                re.buffer(),
+                sync.buffer(),
+                "bolt cross-cap roundtrip mismatch at fed={fed}"
+            );
+        }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    #[ignore = "requires BOLT_Q8_FILE and a CUDA card; run with --ignored --nocapture --test-threads=1"]
+    fn sliding_window_bolt_e4b_32_token_logits_same_and_different_ring_capacity() {
+        use crate::family::cell_pool::CELL_GRANULE;
+        use crate::family::gemma::gemma4::resident::bolt::{Bolt, BoltSeq};
+        use crate::family::kv_ring::KvRing;
+        use crate::family::mem::hybrid_kv::spec_snapshot_kv8_bytes;
+        use crate::family::recipe::Recipe;
+        use crate::family::spec::NEMOTRON_BOLT_E4B;
+
+        let path = std::path::PathBuf::from(
+            std::env::var("BOLT_Q8_FILE").expect("BOLT_Q8_FILE must point to Bolt GGUF"),
+        );
+        assert!(
+            path.exists(),
+            "missing Bolt checkpoint at {}",
+            path.display()
+        );
+
+        let mut model =
+            crate::family::gemma::gemma4::resident::bolt::load(&path).expect("load Bolt E4B");
+        let recipe = Recipe::from_spec(&NEMOTRON_BOLT_E4B).expect("bolt recipe");
+        let cells = 2 * CELL_GRANULE;
+        let src_rows_slack = 7usize; // ring = 512 + 8 - 1 = 519
+        let dst_rows_slack = 63usize; // ring = 512 + 64 - 1 = 575
+        let src_ring = KvRing::sliding(
+            NEMOTRON_BOLT_E4B.sliding_window as usize,
+            src_rows_slack + 1,
+        );
+        let dst_ring = KvRing::sliding(
+            NEMOTRON_BOLT_E4B.sliding_window as usize,
+            dst_rows_slack + 1,
+        );
+
+        let src_layout = StepStateLayout::from_recipe(
+            cells,
+            &recipe,
+            &NEMOTRON_BOLT_E4B,
+            KV_INT8_G32,
+            src_rows_slack,
+        )
+        .expect("src layout");
+        let dst_layout = StepStateLayout::from_recipe(
+            cells,
+            &recipe,
+            &NEMOTRON_BOLT_E4B,
+            KV_INT8_G32,
+            dst_rows_slack,
+        )
+        .expect("dst layout");
+        let src_state = State::from_layout(
+            &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(
+                &model.ctx,
+            )),
+            &src_layout,
+        )
+        .expect("src state");
+        let same_state = State::from_layout(
+            &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(
+                &model.ctx,
+            )),
+            &src_layout,
+        )
+        .expect("same state");
+        let diff_state = State::from_layout(
+            &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(
+                &model.ctx,
+            )),
+            &dst_layout,
+        )
+        .expect("diff state");
+        let mut stage = SnapshotStage::new(&model.ctx).expect("stage");
+
+        let copy_bolt_to_state = |model: &Bolt, seq: &BoltSeq, st: &State| {
+            let mut slot = 0usize;
+            for kv in seq.kv.iter().flatten() {
+                let spec = st.visit_spec(slot).expect("spec");
+                let k = st.key_buffer(slot).expect("k");
+                let v = st.value_buffer(slot).expect("v").expect("has v");
+                model
+                    .ctx
+                    .copy_device(
+                        &model.stream,
+                        kv.k_codes.range(0, kv.k_codes.bytes()).unwrap(),
+                        k.range(0, kv.k_codes.bytes()).unwrap(),
+                    )
+                    .unwrap();
+                model
+                    .ctx
+                    .copy_device(
+                        &model.stream,
+                        kv.k_scales.range(0, kv.k_scales.bytes()).unwrap(),
+                        k.range(spec.k_scales_offset, kv.k_scales.bytes()).unwrap(),
+                    )
+                    .unwrap();
+                model
+                    .ctx
+                    .copy_device(
+                        &model.stream,
+                        kv.v_codes.range(0, kv.v_codes.bytes()).unwrap(),
+                        v.range(0, kv.v_codes.bytes()).unwrap(),
+                    )
+                    .unwrap();
+                model
+                    .ctx
+                    .copy_device(
+                        &model.stream,
+                        kv.v_scales.range(0, kv.v_scales.bytes()).unwrap(),
+                        v.range(spec.v_scales_offset, kv.v_scales.bytes()).unwrap(),
+                    )
+                    .unwrap();
+                slot += 1;
+            }
+            assert_eq!(slot, 24);
+        };
+
+        let copy_state_to_bolt = |model: &Bolt, st: &State, seq: &BoltSeq| {
+            let mut slot = 0usize;
+            for kv in seq.kv.iter().flatten() {
+                let spec = st.visit_spec(slot).expect("spec");
+                let k = st.key_buffer(slot).expect("k");
+                let v = st.value_buffer(slot).expect("v").expect("has v");
+                model
+                    .ctx
+                    .copy_device(
+                        &model.stream,
+                        k.range(0, kv.k_codes.bytes()).unwrap(),
+                        kv.k_codes.range(0, kv.k_codes.bytes()).unwrap(),
+                    )
+                    .unwrap();
+                model
+                    .ctx
+                    .copy_device(
+                        &model.stream,
+                        k.range(spec.k_scales_offset, kv.k_scales.bytes()).unwrap(),
+                        kv.k_scales.range(0, kv.k_scales.bytes()).unwrap(),
+                    )
+                    .unwrap();
+                model
+                    .ctx
+                    .copy_device(
+                        &model.stream,
+                        v.range(0, kv.v_codes.bytes()).unwrap(),
+                        kv.v_codes.range(0, kv.v_codes.bytes()).unwrap(),
+                    )
+                    .unwrap();
+                model
+                    .ctx
+                    .copy_device(
+                        &model.stream,
+                        v.range(spec.v_scales_offset, kv.v_scales.bytes()).unwrap(),
+                        kv.v_scales.range(0, kv.v_scales.bytes()).unwrap(),
+                    )
+                    .unwrap();
+                slot += 1;
+            }
+            assert_eq!(slot, 24);
+        };
+
+        let argmax = |logits: &[f32]| -> usize {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+
+        let total = 1_200usize;
+        let tokens: Vec<u32> = (0..total).map(|p| 2 + (p as u32 * 29) % 9_000).collect();
+
+        model.local_ring = src_ring;
+        let source = model.new_seq_cells(cells).expect("source");
+        let target_same = model.new_seq_cells(cells).expect("target_same");
+        model.local_ring = dst_ring;
+        let target_diff = model.new_seq_cells(cells).expect("target_diff");
+
+        let mut snapshots = Vec::new();
+        for pos in 0..total {
+            model
+                .prefill_batch(&source, &tokens[pos..=pos], pos, false)
+                .expect("feed source");
+            let fed = pos + 1;
+            if [100usize, 512, 600, 1_200].contains(&fed) {
+                copy_bolt_to_state(&model, &source, &src_state);
+                let sync = src_state
+                    .export_cuda_snapshot(&model.stream, fed)
+                    .expect("sync export");
+                let staged = src_state
+                    .export_cuda_snapshot_staged(&model.ctx, &model.stream, &mut stage, fed)
+                    .expect("staged export");
+                assert_eq!(sync.buffer(), staged.buffer());
+                assert_eq!(
+                    Some(sync.payload_bytes()),
+                    spec_snapshot_kv8_bytes(&NEMOTRON_BOLT_E4B, fed),
+                    "bolt snapshot bytes mismatch at fed={fed}"
+                );
+                snapshots.push((fed, staged));
+            }
+        }
+
+        let mut global_max_diff = 0.0f32;
+        for (fed, snap) in &snapshots {
+            model.local_ring = src_ring;
+            let probe = model.new_seq_cells(cells).expect("probe");
+            for pos in 0..*fed {
+                model
+                    .prefill_batch(&probe, &tokens[pos..=pos], pos, false)
+                    .expect("feed probe");
+            }
+            same_state
+                .import_cuda_snapshot_staged(&model.ctx, &model.stream, &mut stage, snap)
+                .expect("import same cap");
+            copy_state_to_bolt(&model, &same_state, &target_same);
+
+            diff_state
+                .import_cuda_snapshot_staged(&model.ctx, &model.stream, &mut stage, snap)
+                .expect("import diff cap");
+            copy_state_to_bolt(&model, &diff_state, &target_diff);
+            model.stream.synchronize().expect("sync copies");
+
+            let mut case_max_diff = 0.0f32;
+            let mut cur_tok = 5u32;
+            for step in 0..32usize {
+                model
+                    .decode(&probe, cur_tok, fed + step)
+                    .expect("probe decode");
+                let ref_logits = model.capped_logits().expect("probe logits");
+                let ref_bits: Vec<u32> = ref_logits.iter().map(|v| v.to_bits()).collect();
+                let ref_top = argmax(&ref_logits);
+
+                model
+                    .decode(&target_same, cur_tok, fed + step)
+                    .expect("same decode");
+                let same_logits = model.capped_logits().expect("same logits");
+                let same_bits: Vec<u32> = same_logits.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(
+                    same_bits, ref_bits,
+                    "same-capacity logits must be bit-identical at fed={fed} step={step}"
+                );
+
+                model
+                    .decode(&target_diff, cur_tok, fed + step)
+                    .expect("diff decode");
+                let diff_logits = model.capped_logits().expect("diff logits");
+                let diff_top = argmax(&diff_logits);
+                assert_eq!(
+                    diff_top, ref_top,
+                    "different-capacity greedy token differed at fed={fed} step={step}"
+                );
+                for (&a, &b) in ref_logits.iter().zip(&diff_logits) {
+                    let d = (a - b).abs();
+                    if d > case_max_diff {
+                        case_max_diff = d;
+                    }
+                }
+                cur_tok = ref_top as u32;
+            }
+            if case_max_diff > global_max_diff {
+                global_max_diff = case_max_diff;
+            }
+            println!(
+                "BOLT_WINDOW_32TOK fed={fed} first_row={} same_cap=519_BIT_EXACT diff_cap=575_GREEDY_EXACT max_logit_diff={case_max_diff:.6e}",
+                snap.first_stored_row(0).unwrap()
+            );
+        }
+        println!("BOLT_WINDOW_32TOK_OVERALL max_logit_diff={global_max_diff:.6e}");
     }
 }

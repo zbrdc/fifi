@@ -150,10 +150,14 @@ pub(crate) fn entry_layout(
         }]);
         layout.roles.push(match part.kind {
             PartKind::Ring => ObjectRole::FixedState {
-                kind: "convolution",
+                kind: shape.ring_role_kind(),
             },
-            PartKind::Record => ObjectRole::FixedState { kind: "deltanet" },
-            PartKind::Keys | PartKind::Values => ObjectRole::Pages,
+            PartKind::Record => ObjectRole::FixedState {
+                kind: shape.record_role_kind(),
+            },
+            PartKind::Keys | PartKind::Values | PartKind::WindowKeys | PartKind::WindowValues => {
+                ObjectRole::Pages
+            }
         });
     }
     Ok(layout)

@@ -68,13 +68,13 @@ impl Vector {
 }
 
 pub(crate) struct Kv {
-    k_codes: DeviceBuffer,
-    k_scales: DeviceBuffer,
-    v_codes: DeviceBuffer,
-    v_scales: DeviceBuffer,
+    pub(crate) k_codes: DeviceBuffer,
+    pub(crate) k_scales: DeviceBuffer,
+    pub(crate) v_codes: DeviceBuffer,
+    pub(crate) v_scales: DeviceBuffer,
     shape: Kv8Shape,
     /// The ring geometry the planes were built from, and the context their cells were counted for.
-    geometry: KvRing,
+    pub(crate) geometry: KvRing,
     context: usize,
 }
 

@@ -281,7 +281,7 @@ pub(crate) struct BoltSeq {
     /// The pool cells this session holds; they return when the session drops.
     lease: CellLease,
     /// One entry per layer; `Some` for the physical layers.
-    kv: Vec<Option<Kv>>,
+    pub(crate) kv: Vec<Option<Kv>>,
     /// The position of the first row of the step (`StepParams.pos`).
     pos: DeviceBuffer,
     /// The key count the first row attends over (`pos + 1`).
@@ -429,7 +429,7 @@ pub(crate) struct Bolt {
     /// The geometry of a sliding layer's cache: a ring of `local_window + rows - 1` cells. A test
     /// can set it linear, which keeps every position in the sliding layers' planes as the
     /// control the ring must equal bit for bit.
-    local_ring: KvRing,
+    pub(crate) local_ring: KvRing,
     /// The cells every session of this load draws from: what the card carries beside the weights.
     pool: Arc<CellPool>,
     /// The captured one-token decode body, armed by [`bolt_graph`]. Declared

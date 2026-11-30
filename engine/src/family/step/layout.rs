@@ -39,13 +39,16 @@ pub(crate) enum RecurrentKind {
     /// Gated DeltaNet with a short causal convolution ring (`"convolution"`) and per-head
     /// recurrent state matrix (`"deltanet"`).
     DeltaNet,
+    /// State-space mixer (e.g. Mamba-2) with a short causal convolution ring (`"convolution"`)
+    /// and state-space matrix (`"mamba"`).
+    Mamba,
 }
 
 impl RecurrentKind {
     /// Disk manifest role tag for the convolution ring buffer.
     pub(crate) const fn ring_role_kind(self) -> &'static str {
         match self {
-            Self::DeltaNet => "convolution",
+            Self::DeltaNet | Self::Mamba => "convolution",
         }
     }
 
@@ -53,6 +56,7 @@ impl RecurrentKind {
     pub(crate) const fn record_role_kind(self) -> &'static str {
         match self {
             Self::DeltaNet => FIXED_STATE_KIND,
+            Self::Mamba => "mamba",
         }
     }
 
@@ -60,6 +64,88 @@ impl RecurrentKind {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::DeltaNet => "deltanet",
+            Self::Mamba => "mamba",
+        }
+    }
+}
+
+/// Lineage-neutral description of how a model encodes token positions in cached attention planes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PositionEncoding {
+    /// Rotary position embeddings from position 0 (including partial rotary, YaRN scaling,
+    /// multi-axis sections, and optional per-visit local sliding RoPE base).
+    Rotary {
+        rot_dims: usize,
+        freq_base_bits: u32,
+        scaling_factor_bits: u32,
+        original_context: usize,
+        sections: [u32; 3],
+        local_freq_base_bits: Option<u32>,
+    },
+    /// Learned or relative positional attention (e.g. Inkling 2).
+    Relative,
+    /// No positional encoding inside cached KV planes (e.g. latent/recurrent-only).
+    None,
+}
+
+impl PositionEncoding {
+    /// Constructs a rotary position encoding descriptor from floating-point frequencies and scale.
+    pub(crate) fn rotary(
+        rot_dims: usize,
+        freq_base: f32,
+        scaling_factor: f32,
+        original_context: usize,
+        sections: [u32; 3],
+        local_freq_base: Option<f32>,
+    ) -> Self {
+        Self::Rotary {
+            rot_dims,
+            freq_base_bits: freq_base.to_bits(),
+            scaling_factor_bits: scaling_factor.to_bits(),
+            original_context,
+            sections,
+            local_freq_base_bits: local_freq_base.map(f32::to_bits),
+        }
+    }
+
+    /// Short contract label identifying the position-encoding policy.
+    pub(crate) const fn policy_name(&self) -> &'static str {
+        match self {
+            Self::Rotary {
+                local_freq_base_bits: Some(_),
+                ..
+            } => "dual-rope-from-zero",
+            Self::Rotary { .. } => "absolute-rope-from-zero",
+            Self::Relative => "relative-position-bias",
+            Self::None => "no-positional-kv",
+        }
+    }
+
+    /// Canonical text description suitable for disk load-identity namespaces.
+    pub(crate) fn describe(&self) -> String {
+        match *self {
+            Self::Rotary {
+                rot_dims,
+                freq_base_bits,
+                scaling_factor_bits,
+                original_context,
+                sections,
+                local_freq_base_bits,
+            } => {
+                let base = f32::from_bits(freq_base_bits);
+                let factor = f32::from_bits(scaling_factor_bits);
+                match local_freq_base_bits {
+                    Some(local_bits) => format!(
+                        "rope(dims={rot_dims},base={base},local_base={},scale={factor},orig={original_context},sections={sections:?})",
+                        f32::from_bits(local_bits)
+                    ),
+                    None => format!(
+                        "rope(dims={rot_dims},base={base},scale={factor},orig={original_context},sections={sections:?})"
+                    ),
+                }
+            }
+            Self::Relative => "relative".to_owned(),
+            Self::None => "none".to_owned(),
         }
     }
 }
@@ -207,22 +293,66 @@ impl SlidingWindow {
         Ok(())
     }
 
+    /// Logical position range `[first_stored_row, committed_rows)` kept by a canonical window
+    /// snapshot with `rollback_slack` additional rollback rows (`rollback_slack <= self.slack`).
+    pub(crate) fn stored_range(
+        self,
+        committed_rows: usize,
+        rollback_slack: usize,
+    ) -> Result<std::ops::Range<usize>, EngError> {
+        self.validate()?;
+        if rollback_slack > self.slack {
+            return Err(EngError::BadRequest(format!(
+                "step state layout: rollback slack {rollback_slack} exceeds sliding window slack {}",
+                self.slack
+            )));
+        }
+        let keep = checked_add(self.window, rollback_slack, "sliding window plus rollback")?;
+        let first = committed_rows.saturating_sub(keep);
+        Ok(first..committed_rows)
+    }
+
     /// Contiguous `(start_cell, row_count)` runs covering the kept positions at `committed_rows`
     /// in logical position order (0, 1, or 2 runs depending on wrap-around).
     pub(crate) fn cell_runs(self, committed_rows: usize) -> Vec<(usize, usize)> {
         let kept_start = committed_rows.saturating_sub(self.window);
         let kept_len = committed_rows - kept_start;
-        if kept_len == 0 {
-            return Vec::new();
-        }
-        let first_cell = kept_start % self.ring_capacity;
-        let head_rows = kept_len.min(self.ring_capacity - first_cell);
-        let mut runs = vec![(first_cell, head_rows)];
-        if head_rows < kept_len {
-            runs.push((0, kept_len - head_rows));
-        }
-        runs
+        ring_cell_runs(kept_start, kept_len, self.ring_capacity)
     }
+
+    /// Returns `(first_stored_row, runs)` covering `stored_range(committed_rows, rollback_slack)`
+    /// in logical position order.
+    pub(crate) fn cell_runs_with_slack(
+        self,
+        committed_rows: usize,
+        rollback_slack: usize,
+    ) -> Result<(usize, Vec<(usize, usize)>), EngError> {
+        let range = self.stored_range(committed_rows, rollback_slack)?;
+        Ok((
+            range.start,
+            ring_cell_runs(range.start, range.len(), self.ring_capacity),
+        ))
+    }
+}
+
+/// Maps logical positions `start_pos .. start_pos + len` into 0, 1, or 2 contiguous
+/// `(start_cell, row_count)` runs inside a circular ring of `ring_capacity` cells where position
+/// `p` lives at cell `p % ring_capacity`.
+pub(crate) fn ring_cell_runs(
+    start_pos: usize,
+    len: usize,
+    ring_capacity: usize,
+) -> Vec<(usize, usize)> {
+    if len == 0 || ring_capacity == 0 {
+        return Vec::new();
+    }
+    let first_cell = start_pos % ring_capacity;
+    let head_rows = len.min(ring_capacity - first_cell);
+    let mut runs = vec![(first_cell, head_rows)];
+    if head_rows < len {
+        runs.push((0, len - head_rows));
+    }
+    runs
 }
 
 /// Non-pageable recurrent state geometry (convolution rings and state records).
@@ -687,6 +817,7 @@ pub(crate) struct StepStateLayoutBuilder {
     align: usize,
     recurrent: Option<RecurrentSpec>,
     attention: Vec<AttentionSpec>,
+    position_encoding: Option<PositionEncoding>,
 }
 
 impl StepStateLayoutBuilder {
@@ -761,6 +892,13 @@ impl StepStateLayoutBuilder {
     /// Appends one attention visit specification.
     pub(crate) fn push_attention(mut self, spec: AttentionSpec) -> Self {
         self.attention.push(spec);
+        self
+    }
+
+    /// Binds a lineage-neutral [`PositionEncoding`] to this layout so snapshots refuse restores
+    /// across incompatible rotary or positional configurations.
+    pub(crate) fn position_encoding(mut self, encoding: PositionEncoding) -> Self {
+        self.position_encoding = Some(encoding);
         self
     }
 
@@ -923,6 +1061,7 @@ impl StepStateLayoutBuilder {
             align: self.align,
             recurrent,
             attention,
+            position_encoding: self.position_encoding,
             kv_exact_bytes: accumulated_kv_exact,
             kv_slab_bytes: accumulated_kv_slab,
             total_slab_bytes: cursor,
@@ -948,6 +1087,7 @@ pub(crate) struct StepStateLayout {
     align: usize,
     recurrent: RecurrentLayout,
     attention: Vec<AttentionVisitLayout>,
+    position_encoding: Option<PositionEncoding>,
     kv_exact_bytes: usize,
     kv_slab_bytes: usize,
     total_slab_bytes: usize,
@@ -962,6 +1102,7 @@ impl StepStateLayout {
             align: STATE_ALIGN,
             recurrent: None,
             attention: Vec::new(),
+            position_encoding: None,
         }
     }
 
@@ -1153,6 +1294,11 @@ impl StepStateLayout {
     /// Per-visit attention KV plane descriptors.
     pub(crate) fn attention(&self) -> &[AttentionVisitLayout] {
         &self.attention
+    }
+
+    /// Optional lineage-neutral position encoding bound to this layout.
+    pub(crate) fn position_encoding(&self) -> Option<&PositionEncoding> {
+        self.position_encoding.as_ref()
     }
 
     /// Exact recurrent payload bytes (rings + records, without alignment padding).
@@ -1439,7 +1585,7 @@ impl StepStateLayout {
             }
             objects.push(runs);
             roles.push(ObjectRole::FixedState {
-                kind: FIXED_STATE_KIND,
+                kind: self.recurrent.kind.record_role_kind(),
             });
         }
 
@@ -1682,6 +1828,51 @@ impl CheckpointPlan {
             }
         }
         Ok(ranges)
+    }
+
+    /// Whether a snapshot captured at `snap_fed` with its first stored row at `first_stored_row`
+    /// can restore a visit at `target_fed` (`<= snap_fed`).
+    ///
+    /// Recurrent state is strictly exact-restore-only (`target_fed == snap_fed`). A windowed visit
+    /// allows a shortened restore only when its stored range `[first_stored_row, snap_fed)` still
+    /// covers the entire shortened window `[target_fed.saturating_sub(window), target_fed)`.
+    pub(crate) fn can_shorten_restore(
+        first_stored_row: usize,
+        snap_fed: usize,
+        target_fed: usize,
+        window: Option<usize>,
+        has_recurrent: bool,
+    ) -> bool {
+        if target_fed > snap_fed {
+            return false;
+        }
+        if target_fed == snap_fed {
+            return true;
+        }
+        if has_recurrent {
+            return false;
+        }
+        match window {
+            None => first_stored_row == 0,
+            Some(w) => first_stored_row <= target_fed.saturating_sub(w),
+        }
+    }
+
+    /// Instance check matching [`Self::can_shorten_restore`] with this plan's `has_recurrent`.
+    pub(crate) fn allows_shortened_restore(
+        &self,
+        first_stored_row: usize,
+        snap_fed: usize,
+        target_fed: usize,
+        window: Option<usize>,
+    ) -> bool {
+        Self::can_shorten_restore(
+            first_stored_row,
+            snap_fed,
+            target_fed,
+            window,
+            self.has_recurrent,
+        )
     }
 }
 
@@ -2557,5 +2748,66 @@ mod tests {
             uniform.kv_exact_bytes() - hybrid.kv_exact_bytes(),
             20 * (32_768 - 576) * layer_pos
         );
+    }
+
+    #[test]
+    fn sliding_window_runs_rollback_slack_and_checkpoint_shortening() {
+        let sw = SlidingWindow::new(8, 4, 12).unwrap();
+        // Below window: exact partial window [0..5).
+        assert_eq!(sw.stored_range(5, 0).unwrap(), 0..5);
+        assert_eq!(sw.cell_runs(5), vec![(0, 5)]);
+        // Exactly at window: [0..8).
+        assert_eq!(sw.stored_range(8, 0).unwrap(), 0..8);
+        assert_eq!(sw.cell_runs(8), vec![(0, 8)]);
+        // Beyond window without wrap: [2..10).
+        assert_eq!(sw.stored_range(10, 0).unwrap(), 2..10);
+        assert_eq!(sw.cell_runs(10), vec![(2, 8)]);
+        // Multi-wrap: fed=29 -> [21..29), 21 % 12 = 9 -> [(9, 3), (0, 5)].
+        assert_eq!(sw.stored_range(29, 0).unwrap(), 21..29);
+        assert_eq!(sw.cell_runs(29), vec![(9, 3), (0, 5)]);
+        // Rollback slack=3 keeps 11 rows [18..29): 18 % 12 = 6 -> [(6, 6), (0, 5)].
+        let (first, runs) = sw.cell_runs_with_slack(29, 3).unwrap();
+        assert_eq!(first, 18);
+        assert_eq!(runs, vec![(6, 6), (0, 5)]);
+        // Rollback slack exceeding sliding.slack is refused.
+        assert!(sw.cell_runs_with_slack(29, 5).is_err());
+
+        // Shortened restore rules:
+        // Pure-attention windowed visit with no rollback slack refuses shortening past window.
+        let plan_attn = CheckpointPlan::new(128, 0, false, None, 12).unwrap();
+        assert!(plan_attn.allows_shortened_restore(21, 29, 29, Some(8)));
+        assert!(!plan_attn.allows_shortened_restore(21, 29, 28, Some(8)));
+        // With rollback slack=3 (first=18), shortening by up to 3 is covered (need_start=18).
+        assert!(plan_attn.allows_shortened_restore(18, 29, 26, Some(8)));
+        assert!(!plan_attn.allows_shortened_restore(18, 29, 25, Some(8)));
+        // Before window fills (first=0, fed=6), shortening to 4 is covered (need_start=0).
+        assert!(plan_attn.allows_shortened_restore(0, 6, 4, Some(8)));
+        // Recurrent models never shorten.
+        let plan_rec = CheckpointPlan::new(128, 4, true, Some(64), 1).unwrap();
+        assert!(plan_rec.allows_shortened_restore(0, 512, 512, None));
+        assert!(!plan_rec.allows_shortened_restore(0, 512, 511, None));
+    }
+
+    #[test]
+    fn recurrent_kind_and_position_encoding_tag_slab_and_describe() {
+        let mamba = StepStateLayout::builder(64)
+            .recurrent_with_kind(RecurrentKind::Mamba, 4, 32, 128)
+            .position_encoding(PositionEncoding::rotary(
+                64,
+                1e6,
+                1.0,
+                32_768,
+                [0, 0, 0],
+                Some(1e4),
+            ))
+            .finalize()
+            .unwrap();
+        let slab = mamba.slab_layout(16).unwrap();
+        assert_eq!(slab.roles, vec![ObjectRole::FixedState { kind: "mamba" }]);
+        assert_eq!(mamba.recurrent().kind.ring_role_kind(), "convolution");
+        assert_eq!(mamba.recurrent().kind.record_role_kind(), "mamba");
+        let enc = mamba.position_encoding().unwrap();
+        assert_eq!(enc.policy_name(), "dual-rope-from-zero");
+        assert!(enc.describe().contains("local_base=10000"));
     }
 }
