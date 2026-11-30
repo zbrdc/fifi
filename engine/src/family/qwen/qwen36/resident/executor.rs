@@ -4625,6 +4625,7 @@ mod tests {
                 JobEvent::Batch(batch) => tokens.extend(batch.tokens),
                 JobEvent::Finished(done) => usage = Some(done),
                 JobEvent::Error(error) => panic!("{error:?}"),
+                other @ JobEvent::Overloaded { .. } => panic!("{other:?}"),
             }
         }
         assert_eq!(*log.lock().unwrap(), vec![3, 4, 2], "chunk rows");
@@ -4739,6 +4740,7 @@ mod tests {
                 JobEvent::Batch(batch) => tokens += batch.tokens.len(),
                 JobEvent::Finished(_) => {}
                 JobEvent::Error(error) => panic!("{error:?}"),
+                other @ JobEvent::Overloaded { .. } => panic!("{other:?}"),
             }
         }
         assert_eq!(
@@ -5154,6 +5156,9 @@ mod tests {
                     JobEvent::Batch(batch) => tokens.extend(batch.tokens),
                     JobEvent::Finished(done) => usage = Some(done),
                     JobEvent::Error(error) => panic!("round {round}: {error:?}"),
+                    other @ JobEvent::Overloaded { .. } => {
+                        panic!("round {round}: {other:?}")
+                    }
                 }
             }
             assert_eq!(&tokens, want, "round {round}: tokens");
@@ -7055,6 +7060,9 @@ mod tests {
                     JobEvent::Batch(batch) => tokens.extend(batch.tokens),
                     JobEvent::Finished(done) => usage = Some(done),
                     JobEvent::Error(failure) => error = Some(format!("{failure:?}")),
+                    other @ JobEvent::Overloaded { .. } => {
+                        error = Some(format!("{other:?}"));
+                    }
                 }
             }
             assert_eq!(error, None, "round {round}: error");

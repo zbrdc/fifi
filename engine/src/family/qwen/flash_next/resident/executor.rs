@@ -2522,6 +2522,9 @@ mod tests {
                     JobEvent::Batch(batch) => tokens.extend(batch.tokens),
                     JobEvent::Finished(done) => usage = Some(done),
                     JobEvent::Error(failure) => error = Some(format!("{failure:?}")),
+                    other @ JobEvent::Overloaded { .. } => {
+                        error = Some(format!("{other:?}"));
+                    }
                 }
             }
             assert_eq!(error, None, "round {round}: error");
@@ -2965,6 +2968,9 @@ mod tests {
                     JobEvent::Batch(batch) => tokens.extend(batch.tokens),
                     JobEvent::Finished(done) => usage = Some(done),
                     JobEvent::Error(error) => panic!("round {round}: {error:?}"),
+                    other @ JobEvent::Overloaded { .. } => {
+                        panic!("round {round}: {other:?}")
+                    }
                 }
             }
             assert_eq!(&tokens, want, "round {round}: tokens");
