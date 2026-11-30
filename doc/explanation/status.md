@@ -1,25 +1,33 @@
 # Current status
 
 The project goal is 128K to 256K tokens of context for every model, with GGUF as the weight format on CUDA.
-All measurements below come from 20 Nov 2026 on `main`. Runs used greedy sampling, 256 generated tokens, fresh server boots, and three runs per prompt size (ranges list all three).
+RTX 3090 Qwen3.6, Bolt E4B, and M4 Max native Metal figures below reflect 29 Nov 2026 measurements on `main`.
+Flash-Next, Apple Silicon MLX, Flint, and AGX Xavier tables retain the 20 Nov 2026 baseline campaign (greedy sampling, 256 generated tokens, fresh server boots, three runs per prompt size; ranges list all three).
 
 - **Default arm**: server started with only engine and model files configured.
 - **Tuned arm**: shipped profile for that host with paths and listen address swapped.
 - **Units**: GB is 10^9 bytes. MiB and GiB are binary (2^20 and 2^30 bytes).
-- For reference-engine comparisons (`llama.cpp`, `MLX-LM`), see [Benchmarks](benchmarks.md).
+- For graphs, reference-engine comparisons (`llama.cpp`, `MLX-LM`), and energy measurements, see [Benchmarks](benchmarks.md).
 
-## Qwen3.6-35B-A3B, GGUF Q4_K_M, on an RTX 3090 (24 GB, CUDA)
+## Qwen3.6-35B-A3B, GGUF, on an RTX 3090 (24 GB, CUDA)
 
-Default arm (context 32,768, KV fp16, graph capture on, 20.69 GB resident weights, 3.63 GB free):
+As of 29 Nov 2026, Qwen3.6 CUDA defaults to the shared `LoopStep` path with `Int8G32` Q8 KV cache (`0953c0121`), Ampere Tensor Core codebook prefill (`a4fdf3076`), and qualified disk prefix persistence for disk-on configurations (`eb753b2b8`, async copy-stream H2D promotion in `b188fa2d0`).
 
-| Prompt tokens | Prefill ms | Decode tok/s | Conditions |
-| ---: | --- | --- | --- |
-| 510 | 144.5 / 145.4 / 146.1 | 165.28 / 164.95 / 164.71 | three fresh boots |
-| 4,010 | 691.6 / 687.3 / 688.2 | 159.51 / 159.32 / 160.10 | same |
-| 32,010 | 7,632.2 / 7,585.7 / 7,636.0 | 133.55 / 134.07 / 130.54 | same |
-| 128,010 | refused | refused | HTTP 409 `context_limit`: `"prompt is too long: 128010 tokens > 32767 maximum"` |
+29 Nov 2026 shared `LoopStep` scorecard (`8b2340333`, Q8 KV default, cold prefill, greedy, 8/8 multi-needle pass at every admitted depth):
 
-Tuned arm (`engine/config/qwen36-cuda-3090-kv8-prefix.json`: prefix reuse on, context 180,224, `kv_dtype` q8, capture on, 3.58 GB free):
+| Quant | Weights (GiB) | Max admitted ctx (Q8 KV) | Prefill 4K / 32K / 128K / 256K (tok/s) | Decode 4K / 32K (tok/s) | Conditions |
+| --- | ---: | ---: | --- | --- | --- |
+| `Q4_K_M` (default) | 19.02 | 237,778 | 6,146 / 5,054 / 2,960 / N/A | 168.2 / 154.9 | qualified checkpoint; 362 MiB VRAM headroom |
+| `UD-IQ4_XS` | 16.51 | 262,144 | 3,008 / 2,864 / 2,060 / 1,494 | 152.6 / 140.5 | 2,698 MiB VRAM headroom; 8/8 needles at 256K |
+| `Q3_K_M` | 15.61 | 262,144 | 1,739 / 1,730 / 1,383 / 1,106 | 131.2 / 111.0 | 3,097 MiB VRAM headroom; 8/8 needles at 256K |
+| `UD-IQ3_XXS` | 12.30 | 262,144 | 2,943 / 2,754 / 1,971 / 1,369 | 156.6 / 143.3 | 7,095 MiB VRAM headroom; 8/8 needles at 256K |
+
+- **256K decode sweep (29 Nov, `Q4_K_M`, Q8 KV)**: 170.95 tok/s at 32K, 158.71 tok/s at 64K, 137.34 tok/s at 128K, and 108.17 tok/s at 256K (23,763 MiB VRAM, exact needle pass).
+- **NVMe disk prefix restore (29 Nov)**: 33K cold 8.31 s to 0.82 s restore; 67K cold 20.31 s to 1.36 s restore (OS page cache evicted); 128K cold 47.2 s to 1.31 s restore (2.1 GB peak RSS), all with exact greedy parity.
+- **Memory caps (20 Nov baseline)**: 6, 8, 12, and 20 GiB container caps all serve (warm prefill 144–148 ms, decode ~174 tok/s).
+- **Small card refusal**: With 5,836 MiB VRAM free, startup refuses (`cuda admission: need 22153406976 bytes ..., device has 5805441024 free`). Weights do not spill to host RAM.
+
+Earlier 20 Nov 2026 baseline (`Q4_K_M`, tuned arm `engine/config/qwen36-cuda-3090-kv8-prefix.json`, context 180,224, `kv_dtype` q8, capture on):
 
 | Prompt tokens | Prefill ms | Decode tok/s | Conditions |
 | ---: | --- | --- | --- |
@@ -28,8 +36,15 @@ Tuned arm (`engine/config/qwen36-cuda-3090-kv8-prefix.json`: prefix reuse on, co
 | 32,010 | 8,697.6 / 9,073.4 / 9,116.9 | 136.23 / 131.83 / 129.37 | same |
 | 128,010 | 54,824.9 / 54,598.0 / 55,390.3 | 85.42 / 86.39 / 83.50 | ~2,330 tok/s prefill |
 
-- **Memory caps (default arm)**: 6, 8, 12, and 20 GiB container caps all serve (warm prefill 144–148 ms, decode ~174 tok/s).
-- **Small card refusal**: With 5,836 MiB VRAM free, startup refuses (`cuda admission: need 22153406976 bytes ..., device has 5805441024 free`). Weights do not spill to host RAM.
+## Nemotron Bolt E4B, GGUF, on an RTX 3090 (24 GB, CUDA)
+
+Measured 29 Nov 2026 (65,536 admitted context, 325 W steady-state cap):
+
+| Quant | Weights (GiB) | 4K prefill (tok/s) | 4K decode (tok/s) | 32K decode (tok/s) | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `Q4_K_pure` | 3.94 | 2,761 | 89.4 | 43.4 | 0.278 tok/J at 4K |
+| `Q4_K_M` | 4.91 | 2,455 (2,767 after `f38b6aaf6`) | 85.1 | 42.9 | +13.4% 4K / +10.7% 32K prefill with mixed-quant TC |
+| `Q8_0` | 7.40 | 2,696 | 73.8 | 40.1 | 0.229 tok/J at 4K |
 
 ## Qwen3.8 Flash-Next, EXL3 3.05 bpw, on an RTX 3090
 
@@ -44,16 +59,18 @@ Default arm (context 4,096, `FLASH_NEXT_ARTIFACT_MANIFEST` set):
 - **Prefix reuse**: A 3,216-token second turn reuses 2,895 tokens. TTFT drops from 44.0 s to 5.1 s (default) and from 39.6 s to 4.7 s (tuned).
 - **Memory caps (default arm)**: 6, 8, and 12 GiB refuse (EXL3 banks need 14.18 GiB). 20 GiB serves on the disk tier (ready in 20.1 s, warm decode 20.9–22.9 tok/s).
 
-## Qwen3.6-35B-A3B, MLX 4-bit, on Apple Silicon (36 GB)
+## Qwen3.6-35B-A3B on Apple Silicon (MLX 4-bit and opt-in native Metal)
 
-- **Default arm**: refused at startup (`cache_limit_bytes is missing and Q36_CACHE_LIMIT is not set`).
-- **Tuned arm** (`engine/config/qwen36-mac-studio-36gb.json`, peak RSS 16.8 GiB):
+- **Default MLX arm (36 GB, 20 Nov)**: refused at startup (`cache_limit_bytes is missing and Q36_CACHE_LIMIT is not set`).
+- **Tuned MLX arm (36 GB, 20 Nov)** (`engine/config/qwen36-mac-studio-36gb.json`, peak RSS 16.8 GiB):
 
 | Prompt tokens | Prefill ms (median) | Decode tok/s | Conditions |
 | ---: | ---: | --- | --- |
 | 526 | 479.5 (478.8 / 479.5 / 782.2) | 86.72 / 86.83 / 86.80 | first hit pays compile tracing |
 | 4,022 | 3,230.3 (3,224.7 / 3,230.3 / 3,234.3) | 78.59 / 78.67 / 78.68 | greedy, 256 tokens |
 | 32,028 | 34,539.3 (34,493.2 / 34,539.3 / 34,625.8) | 66.58 / 66.79 / 66.83 | same |
+
+- **Opt-in native Metal arm (`FIFI_Q36_METAL=1`, default-off, M4 Max, 29 Nov, `Q4_K_M` GGUF)**: 4K prefill 1,146 tok/s live / 1,218 tok/s burst at 39.44 mJ/tok (automatic 1,024-token chunks up to 262,144 context), 4K decode 77.7 tok/s with ITL P50/P95/P99 of 12.92/12.99/13.00 ms, CPU encode 0.46 ms/token, and 192/192 greedy parity (`1f6d70795`). See [Benchmarks](benchmarks.md#apple-silicon-native-metal-backend-gains-and-mlx-comparison).
 
 Dense Qwen3.8-27B had no MLX pack available on this host.
 

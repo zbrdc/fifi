@@ -36,6 +36,44 @@ Inkling 2 Mini ([Mac](doc/how-to/inkling.md),
 [CUDA or CPU](doc/how-to/inkling-loop.md)). The
 [model reference](doc/reference/models.md) covers the other families.
 
+## Performance
+
+Latest measurements (29 Nov 2026) on a single RTX 3090 (24 GB) with
+Qwen3.6-35B-A3B (`Q4_K_M` GGUF, default `Int8G32` Q8 KV cache):
+
+- **Cold prefill**: 6,146 tok/s at 4K, 5,054 tok/s at 32K, and 2,960 tok/s at
+  128K (+27% to +45% over 20 Nov Q8 KV; 1.2x to 1.45x faster than `llama.cpp`
+  in 28 Nov comparisons).
+- **Long-context decode**: 171.0 tok/s at 32K, 137.3 tok/s at 128K (+42.5% over
+  F16 KV), and 108.2 tok/s at 256K on one 24 GB card with 8/8 multi-needle
+  retrieval.
+- **NVMe prefix restore**: 0.82 s at 33K (vs 8.31 s cold), 1.36 s at 67K (vs
+  20.31 s cold), and 1.31 s at 128K (vs 47.2 s cold) with exact greedy parity.
+- **Apple Silicon (M4 Max, opt-in `FIFI_Q36_METAL=1`)**: pointer-keyed shader
+  caching cut CPU encode time 25x (11.46 ms to 0.46 ms/token), cut decode CPU
+  power 82% (3.21 W to 0.58 W), flattened 4K decode ITL P50/P99 to
+  12.92/13.00 ms (77.7 tok/s), and raised 4K prefill to 1,146 tok/s live
+  (1,218 tok/s burst) with automatic 1,024-token chunks.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/charts/rtx3090-qwen36-speed-dark.svg">
+    <img alt="Qwen3.6-35B-A3B RTX 3090 prefill and long-context decode performance" src="assets/charts/rtx3090-qwen36-speed-light.svg" width="880">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/charts/apple-silicon-metal-gains-dark.svg">
+    <img alt="Apple Silicon M4 Max native Metal prefill progression and shader-cache decode gains" src="assets/charts/apple-silicon-metal-gains-light.svg" width="880">
+  </picture>
+</p>
+
+See [benchmarks](doc/explanation/benchmarks.md) for the full 4-quantization
+scorecard, NVMe prefix restore and GPU energy charts, and reference-engine
+comparisons. See [current status](doc/explanation/status.md) for per-family
+qualification and known limits.
+
 ## Configuration
 
 fifi checks memory requirements before loading a model. Supported backends can
