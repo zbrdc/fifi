@@ -30,6 +30,8 @@ pub(crate) mod mlx_kv_plan;
 pub(crate) mod moe_context;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod paging_plan;
+pub(crate) mod streamed_admission;
+pub(crate) mod tp_placement;
 pub(crate) mod unified;
 
 // The Mac half of the facts: unified-memory fractions, Metal's working set and the expert bytes

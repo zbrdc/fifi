@@ -462,7 +462,6 @@ mod tests {
         let limits = crate::family::session::StoreLimits {
             roots: 1,
             entries: 2,
-            periodic_every: None,
         };
         let (reserve, prefix) =
             mlx_session_reserve("Fixture", 100, 50, Some(limits), None, 25).unwrap();
