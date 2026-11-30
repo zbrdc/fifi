@@ -1617,7 +1617,7 @@ impl Scratch {
 
     /// Single-stream deferred-status twin of [`Self::route_and_execute_device_only`]: reads
     /// pre-resolved `[bias, gate_scales, down_scales]` directly from `bias_scales` on device,
-    /// OR-s any fault into `status`, and performs zero host uploads or stream synchronizations.
+    /// combines any fault via bitwise OR into `status`, and performs zero host uploads or stream synchronizations.
     #[allow(clippy::too_many_arguments)]
     fn route_and_execute_device_only_deferred(
         &self,
