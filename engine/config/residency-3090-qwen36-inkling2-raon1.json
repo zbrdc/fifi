@@ -1,0 +1,50 @@
+{
+  "listen": "127.0.0.1:18791",
+  "api_key_env": "ENGINESRV_API_KEY",
+  "prefix_reuse": true,
+  "residency": {
+    "max_resident": 1,
+    "drain_timeout_secs": 120,
+    "load_timeout_secs": 300,
+    "vram_tolerance_mib": 256
+  },
+  "engines": [
+    {
+      "id": "qwen36",
+      "family": "qwen3_6_35b_a3b",
+      "model": "fifi-q36",
+      "model_dir": "/path/to/Qwen3.6-35B-A3B-GGUF",
+      "tokenizer_dir": "/path/to/Qwen3.6-35B-A3B-GGUF",
+      "qwen36": {
+        "context_limit": 32768,
+        "kv_cache": {
+          "dir": "/var/cache/fifi/kv",
+          "quota_bytes": 17179869184
+        }
+      }
+    },
+    {
+      "id": "inkling2",
+      "family": "inkling2_loop",
+      "model": "inkling2",
+      "model_dir": "/path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+      "tokenizer_dir": "/path/to/Inkling-2-Mini-tokenizer",
+      "context_limit": 8192,
+      "kv_cache": {
+        "dir": "/var/cache/fifi/kv",
+        "quota_bytes": 17179869184
+      }
+    },
+    {
+      "id": "raon1",
+      "family": "raon1",
+      "model": "raon1",
+      "model_dir": "/path/to/raon-1-mini-preview-Q4_K_M.gguf",
+      "context_limit": 16384,
+      "kv_cache": {
+        "dir": "/var/cache/fifi/kv",
+        "quota_bytes": 17179869184
+      }
+    }
+  ]
+}

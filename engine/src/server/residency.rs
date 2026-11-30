@@ -1493,4 +1493,17 @@ httpd.serve_forever()
 
         manager.stop_all();
     }
+
+    #[test]
+    fn shipped_three_family_residency_example_parses_cleanly() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config/residency-3090-qwen36-inkling2-raon1.json");
+        let cfg = Config::from_file(&path).expect("shipped three-family residency config");
+        let residency = cfg.residency.as_ref().expect("residency policy present");
+        assert_eq!(residency.max_resident, 1);
+        assert_eq!(cfg.prefix_reuse, Some(true));
+        let ids: Vec<&str> = cfg.engines.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["qwen36", "inkling2", "raon1"]);
+        assert_eq!(cfg.raw_engines.len(), 3);
+    }
 }

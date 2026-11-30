@@ -2547,7 +2547,12 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         let Some(part) = inner.part.as_mut() else {
             return Ok(None);
         };
-        PartHost::begin_part_h2d_restore(&mut self.step, part, &mut st.core, prompt)
+        let restored =
+            PartHost::begin_part_h2d_restore(&mut self.step, part, &mut st.core, prompt)?;
+        if restored.is_some() {
+            self.last_restore_semantic = false;
+        }
+        Ok(restored)
     }
 
     fn step_async_h2d_restore(
@@ -2856,6 +2861,8 @@ mod tests {
         evict_max_cells: usize,
         evicted_cells: usize,
         evict_trained_ceiling: Option<usize>,
+        disk_tier: bool,
+        async_h2d_report: Option<crate::sched::job::PrefixReport>,
     }
 
     impl Fake {
@@ -2884,6 +2891,8 @@ mod tests {
                 evict_max_cells: 0,
                 evicted_cells: 0,
                 evict_trained_ceiling: None,
+                disk_tier: false,
+                async_h2d_report: None,
             }
         }
 
@@ -2969,6 +2978,14 @@ mod tests {
         fn restore_prefix(&mut self, _st: &mut DecodeSession, prompt: &[u32]) -> Result<usize> {
             self.restored.push(self.running.cells);
             Ok(prompt.len() - 1)
+        }
+
+        fn has_disk_tier(&self) -> bool {
+            self.disk_tier
+        }
+
+        fn prefix_report(&self) -> Option<crate::sched::job::PrefixReport> {
+            self.async_h2d_report
         }
     }
 
@@ -3231,6 +3248,21 @@ mod tests {
 
         fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
             self.telemetry.as_ref()
+        }
+
+        fn begin_part_h2d_restore(
+            &mut self,
+            part: &mut FakePart,
+            st: &mut DecodeSession,
+            prompt: &[u32],
+        ) -> Result<Option<usize>> {
+            if self.async_h2d_report.is_none() || prompt.len() < 2 {
+                return Ok(None);
+            }
+            let covered = prompt.len() - 1;
+            part.fed = covered - 1;
+            st.apply_restored_prefix(&prompt[..covered]);
+            Ok(Some(covered))
         }
     }
 
@@ -5027,5 +5059,47 @@ mod tests {
             base_total,
             "CellPool total must return exactly to base_total after full restoration"
         );
+    }
+
+    #[test]
+    fn async_h2d_disk_restore_reports_disk_prefix_source_when_session_parking_is_armed() {
+        let mut fake = Fake::new(false);
+        fake.parking_armed = true;
+        fake.anchoring_armed = true;
+        fake.disk_tier = true;
+        fake.telemetry = Some(Arc::new(SessionParkTelemetry::default()));
+        fake.async_h2d_report = Some(crate::sched::job::PrefixReport {
+            entries: 1,
+            bytes: 109_427_200,
+            hit: crate::sched::job::PrefixHit::Tip,
+            uncached_shared: 0,
+            tier: crate::sched::job::PrefixTier {
+                source: crate::sched::job::PrefixSource::Disk,
+                disk_bytes: 109_427_200,
+                disk_ms: 156,
+                ..crate::sched::job::PrefixTier::default()
+            },
+            ..crate::sched::job::PrefixReport::default()
+        });
+
+        let (mut engine, mut session) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        let prompt = [10u32, 11, 12, 13, 14];
+        engine
+            .reset_for_request(&mut session, prompt.len(), Some(4), true)
+            .expect("reset");
+        let covered = engine
+            .begin_async_h2d_restore(&mut session, &prompt, Some(prompt.len() - 1))
+            .expect("async h2d restore")
+            .expect("disk restore starts async h2d");
+        assert_eq!(covered, prompt.len() - 1);
+
+        let report = engine
+            .prefix_report()
+            .expect("prefix report after async h2d disk restore");
+        assert_eq!(report.tier.source, crate::sched::job::PrefixSource::Disk);
+        assert_eq!(report.tier.disk_bytes, 109_427_200);
+        assert_eq!(report.tier.disk_ms, 156);
+        assert_eq!(report.hit, crate::sched::job::PrefixHit::Tip);
     }
 }

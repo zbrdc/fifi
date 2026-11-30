@@ -12,6 +12,7 @@ Example files live in [`engine/config`](../../engine/config/README.md).
 | `listen` | yes | | Loopback address and port, for example `127.0.0.1:18791` (`127.0.0.1` or `::1` only). Startup refuses port 8788. |
 | `api_key_env` | yes | | Name of the environment variable holding the API key. Startup fails if unset or empty. |
 | `prefix_reuse` | no | unset | Reuses finished conversation prefixes. Unset turns on for Flash-Next, Qwen3.6, and Bolt on CUDA, and for Qwen3.6 on Apple Silicon when host memory fits. Off elsewhere. `true` or `false` overrides all engines. See [How conversation reuse works](../explanation/prefix-reuse.md). |
+| `residency` | no | off | Opt-in single-GPU dynamic model residency. Swaps supervised worker processes on demand while persisting each model's prefixes on disk. See [`residency`](#residency) and [Share one GPU across multiple models](../how-to/single-gpu-residency.md). |
 | `web_dir` | no | | Path to built web frontend (`web/dist`). Serves `GET /` (`index.html`) and `GET /assets/...`. Requires `index.html`. |
 | `engines` | yes | | Array of engine objects to serve. |
 
@@ -92,7 +93,7 @@ MLX ignores `capture` and refuses `tiered`.
 
 ### Prefix cache on disk (CUDA)
 
-`kv_cache` persists saved prefixes to local disk for single-card Qwen3.6 GGUF and Bolt engines.
+`kv_cache` persists saved prefixes to local disk for single-card Qwen3.6 GGUF, Bolt, Inkling 2 Mini, and Raon-1 engines.
 You can also set `qwen36.kv_cache` or `gemma4.kv_cache`, but not both.
 
 ```json
@@ -163,6 +164,19 @@ Options for `qwen3_8_flash_next` (not checked end to end).
 | `context_limit` | 1 or more | Context limit in tokens. |
 | `cache_entries` | 1 or more, or omitted | Decoded expert tensors in host RAM. Omitting it auto-sizes to 85% of available host budget and trims the 12 GiB CUDA cache request to fit VRAM. |
 | `prefill_chunk` | 1 to `context_limit` | Prompt tokens per step. |
+
+## `residency`
+
+Opt-in single-GPU dynamic model-residency manager. Omitting `residency` leaves automatic model swapping off.
+See [Share one GPU across multiple models](../how-to/single-gpu-residency.md) for an end-to-end three-model example.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_resident` | `1` | Maximum concurrently loaded workers (currently `1` only). |
+| `initial_engine` | unset | Optional engine `id` to preload at coordinator startup; when unset, all engines start dormant until requested. |
+| `drain_timeout_secs` | `120` | Maximum seconds to wait for a graceful worker shutdown and disk-cache durability drain before escalating to `SIGKILL` (`1` to `600`). |
+| `load_timeout_secs` | `300` | Maximum seconds to wait for a newly spawned worker to report `/ready` (`5` to `1,800`). |
+| `vram_tolerance_mib` | `256` | Allowed post-unload VRAM delta above the startup baseline in MiB (`0` to `4,096`). |
 
 ## `fake`
 

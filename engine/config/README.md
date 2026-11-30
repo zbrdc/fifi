@@ -14,6 +14,8 @@ configuration file).
 | `qwen36-cuda-3090-kv8-prefix-131k.json` | RTX 3090, 24 GB | 131,072 | 8-bit | 18791 |
 | `qwen36-cuda-3090-kv8-prefix-262k.json` | RTX 3090, 24 GB, headless (under 744 MiB of VRAM in use) | 262,144 | 8-bit | 18791 |
 | `qwen36-rtx3090-24gb-fp16kv.json` | RTX 3090, 24 GB | 98,304 | 16-bit | 18795 |
+| `residency-3090-qwen36-inkling2-raon1.json` | RTX 3090, 24 GB (opt-in dynamic single-GPU rotation: Qwen3.6, Inkling 2 Mini, Raon-1) | 32,768 / 8,192 / 16,384 | shared NVMe disk cache | 18791 |
 
 - How to choose and run one: [Run Qwen3.6](../../doc/how-to/qwen36.md)
+- Single-GPU multi-model switching: [Share one GPU across multiple models](../../doc/how-to/single-gpu-residency.md)
 - Every key: [Configuration reference](../../doc/reference/configuration.md)
