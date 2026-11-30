@@ -364,6 +364,12 @@ impl crate::family::pooled_sessions::PartHost for QwenResidentStep<'static> {
             .unwrap_or(0)
     }
 
+    fn disk_match_len(&self, prompt: &[u32]) -> usize {
+        use crate::family::kv_disk::DiskOwner;
+        self.disk_ref()
+            .map_or(0, |d| d.longest_disk_candidate_len(prompt))
+    }
+
     fn session_park_telemetry(
         &self,
     ) -> Option<&std::sync::Arc<crate::family::session_park::SessionParkTelemetry>> {

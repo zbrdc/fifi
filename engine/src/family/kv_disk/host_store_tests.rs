@@ -740,3 +740,120 @@ fn a_save_at_the_watermark_spills_only_without_the_headroom_and_one_more_entry()
         );
     }
 }
+
+/// A failed durability drain (copy failure or skipped layout during graceful stop) must record
+/// `complete = false` and non-zero `unwritten` with zero persisted entries, never claiming that
+/// checkpoints were written to disk.
+#[test]
+fn failed_durability_drain_does_not_claim_completion_or_persistence() {
+    use crate::family::kv_disk::{HostFamily, SlabLayout, SlotBytes, SnapshotView};
+    use std::rc::Rc;
+
+    struct FailingSlot;
+    impl SlotBytes for FailingSlot {
+        fn read(&self, _at: usize, _out: &mut [u8]) -> Result<(), EngError> {
+            Err(EngError::Backend {
+                operation: "kv_disk_test",
+                message: "injected slot read failure during drain".to_owned(),
+            })
+        }
+    }
+
+    struct FailingReadFamily;
+    impl HostFamily for FailingReadFamily {
+        type Snapshot = Snap;
+        type Path = u8;
+        type Landing = Vec<u8>;
+
+        fn view(&self, snapshot: &Snap) -> Option<SnapshotView> {
+            Some(SnapshotView {
+                positions: snapshot.positions,
+                bytes: snapshot.data.len() as u64,
+                slot: Rc::new(FailingSlot),
+            })
+        }
+        fn layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
+            Fake.layout(positions)
+        }
+        fn begin_landing(
+            &mut self,
+            tier: &mut DiskTier,
+            positions: usize,
+            layout: &SlabLayout,
+        ) -> Result<Vec<u8>, EngError> {
+            Fake.begin_landing(tier, positions, layout)
+        }
+        fn place(&self, landing: &mut Vec<u8>, slab: usize, part: &[u8]) -> Result<(), EngError> {
+            Fake.place(landing, slab, part)
+        }
+        fn finish_landing(&mut self, landing: Vec<u8>, positions: usize) -> Result<Snap, EngError> {
+            Fake.finish_landing(landing, positions)
+        }
+    }
+
+    struct FailingLayoutFamily;
+    impl HostFamily for FailingLayoutFamily {
+        type Snapshot = Snap;
+        type Path = u8;
+        type Landing = Vec<u8>;
+
+        fn view(&self, snapshot: &Snap) -> Option<SnapshotView> {
+            Fake.view(snapshot)
+        }
+        fn layout(&self, _positions: usize) -> Result<SlabLayout, EngError> {
+            Err(EngError::BadRequest("injected layout refusal".to_owned()))
+        }
+        fn begin_landing(
+            &mut self,
+            tier: &mut DiskTier,
+            positions: usize,
+            layout: &SlabLayout,
+        ) -> Result<Vec<u8>, EngError> {
+            Fake.begin_landing(tier, positions, layout)
+        }
+        fn place(&self, landing: &mut Vec<u8>, slab: usize, part: &[u8]) -> Result<(), EngError> {
+            Fake.place(landing, slab, part)
+        }
+        fn finish_landing(&mut self, landing: Vec<u8>, positions: usize) -> Result<Snap, EngError> {
+            Fake.finish_landing(landing, positions)
+        }
+    }
+
+    // 1. Copy/write failure during drain must mark drain incomplete and report unwritten + failed.
+    let dir1 = tempfile::tempdir().unwrap();
+    let mut disk1 = open(dir1.path(), 2);
+    let mut store1 = store(2);
+    put(&mut store1, ENTRY, 11, SaveKind::Tip);
+    disk1.drain_within(&FailingReadFamily, &store1, &PATIENT);
+    let out1 = disk1.last_drain_outcome().expect("drain outcome recorded");
+    assert!(!out1.complete, "failed drain must not report complete=true: {out1:?}");
+    assert_eq!(out1.persisted_entries, 0, "no entries persisted on failure: {out1:?}");
+    assert_eq!(out1.disk_entries, 0, "disk cache must stay empty on failure: {out1:?}");
+    assert_eq!(out1.unwritten, 1, "failed tip must be counted as unwritten: {out1:?}");
+    assert_eq!(out1.failed, 1, "failed counter must record the error: {out1:?}");
+
+    // 2. Skipped layout during drain must likewise mark drain incomplete and unwritten.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut disk2 = open(dir2.path(), 2);
+    let mut store2 = store(2);
+    put(&mut store2, ENTRY, 12, SaveKind::Tip);
+    disk2.drain_within(&FailingLayoutFamily, &store2, &PATIENT);
+    let out2 = disk2.last_drain_outcome().expect("drain outcome recorded");
+    assert!(!out2.complete, "skipped drain must not report complete=true: {out2:?}");
+    assert_eq!(out2.persisted_entries, 0, "{out2:?}");
+    assert_eq!(out2.disk_entries, 0, "{out2:?}");
+    assert_eq!(out2.unwritten, 1, "skipped tip must be counted as unwritten: {out2:?}");
+
+    // 3. Control: healthy drain records complete=true, unwritten=0, persisted_entries=1.
+    let dir3 = tempfile::tempdir().unwrap();
+    let mut disk3 = open(dir3.path(), 2);
+    let mut store3 = store(2);
+    put(&mut store3, ENTRY, 13, SaveKind::Tip);
+    disk3.drain_within(&Fake, &store3, &PATIENT);
+    let out3 = disk3.last_drain_outcome().expect("drain outcome recorded");
+    assert!(out3.complete, "healthy drain must complete: {out3:?}");
+    assert_eq!(out3.persisted_entries, 1, "{out3:?}");
+    assert_eq!(out3.disk_entries, 1, "{out3:?}");
+    assert_eq!(out3.unwritten, 0, "{out3:?}");
+    assert_eq!(out3.failed, 0, "{out3:?}");
+}

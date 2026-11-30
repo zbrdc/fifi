@@ -51,7 +51,7 @@ pub(crate) use rows::{cut_rows, pad_rows};
 pub(crate) use slab::{DEFAULT_FRAME_ROWS, effective_frame_rows};
 pub(crate) use slab::{ObjectRole, Put, Run, SlabLayout};
 pub(crate) use tier::{
-    DRAIN_OUTCOME_PREFIX, DiskTier, Held, Hit, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES,
+    DRAIN_OUTCOME_PREFIX, DiskTier, DrainOutcome, Held, Hit, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES,
     PUMP_PREFILL_BYTES, Reason, SlotBytes, Stored, host_memory_is_short, restore_report,
     retry_while_removed, spill_picks, start_line, stop_picks,
 };

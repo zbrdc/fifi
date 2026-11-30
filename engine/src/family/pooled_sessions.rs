@@ -230,6 +230,12 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn prefix_store_match_len(&self, _prompt: &[u32]) -> usize {
         0
     }
+    /// Longest matching prompt prefix length (tokens) indexed on the durable disk tier, or `0`
+    /// when no disk tier is active or no matching prefix exists on disk. Pure in-memory index
+    /// lookup (zero disk I/O).
+    fn disk_match_len(&self, _prompt: &[u32]) -> usize {
+        0
+    }
     /// Shared atomic telemetry handle for session parking and semantic GDN anchors.
     fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
         None
@@ -1789,7 +1795,11 @@ impl<E: PartHost> PooledSessions<E> {
             && !self.warm_idle.is_empty()
             && limit > 0
         {
-            let legacy_len = self.step.prefix_store_match_len(prompt).min(limit);
+            let legacy_len = self
+                .step
+                .prefix_store_match_len(prompt)
+                .max(self.step.disk_match_len(prompt))
+                .min(limit);
             let best_anchor = PartHost::semantic_anchors_armed(&self.step)
                 .then(|| self.park_telemetry.best_anchor_meta(prompt, limit))
                 .flatten();
@@ -1875,7 +1885,10 @@ impl<E: PartHost> PooledSessions<E> {
         self.activate(&st.slot)?;
         if PartHost::semantic_anchors_armed(&self.step) {
             let legacy_len = if limit > 0 {
-                self.step.prefix_store_match_len(prompt).min(limit)
+                self.step
+                    .prefix_store_match_len(prompt)
+                    .max(self.step.disk_match_len(prompt))
+                    .min(limit)
             } else {
                 0
             };
@@ -1912,8 +1925,7 @@ impl<E: PartHost> PooledSessions<E> {
                     self.last_restore_semantic = true;
                     return Ok(semantic_n);
                 }
-            }
-            if sem_len == 0 {
+            } else if sem_len == 0 {
                 let _ = self.step.restore_semantic_anchor(
                     &mut st.core,
                     &prompt[..1.min(prompt.len())],
@@ -2457,6 +2469,19 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                     let mut s = sem;
                     s.entries = s.entries.saturating_add(l.entries);
                     s.bytes = s.bytes.saturating_add(l.bytes);
+                    if has_disk {
+                        s.tier.disk_written_entries = s
+                            .tier
+                            .disk_written_entries
+                            .saturating_add(l.tier.disk_written_entries);
+                        s.tier.disk_written_bytes = s
+                            .tier
+                            .disk_written_bytes
+                            .saturating_add(l.tier.disk_written_bytes);
+                        s.tier.disk_dropped = s.tier.disk_dropped.saturating_add(l.tier.disk_dropped);
+                        s.tier.disk_missed = s.tier.disk_missed.saturating_add(l.tier.disk_missed);
+                        s.tier.disk_failed = s.tier.disk_failed.saturating_add(l.tier.disk_failed);
+                    }
                     Some(s)
                 }
                 (false, Some(mut l)) => {
@@ -2493,6 +2518,44 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         tip: Option<usize>,
         cancel: Arc<AtomicBool>,
     ) -> crate::family::executor::AsyncDiskPromoteStart {
+        // Avoid unnecessary NVMe reads when a warm VRAM session or in-RAM semantic anchor
+        // already covers at least as much of `prompt` as the disk tier indexes.
+        let limit = prompt
+            .len()
+            .saturating_sub(1)
+            .min(tip.unwrap_or(usize::MAX));
+        if limit > 0 {
+            let warm_exact = if self.effective_park_mode() == SessionParkMode::Auto
+                && !self.single
+                && !self.warm_idle.is_empty()
+            {
+                self.warm_idle
+                    .iter()
+                    .filter_map(|e| {
+                        let h = e.exact_history.as_deref()?;
+                        (h.len() <= limit && prompt.starts_with(h)).then_some(h.len())
+                    })
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let sem_len = if PartHost::semantic_anchors_armed(&self.step) {
+                self.park_telemetry
+                    .best_anchor_meta(prompt, limit)
+                    .map(|a| a.key.len())
+                    .unwrap_or_else(|| self.step.peek_semantic_anchor_len(prompt, limit))
+            } else {
+                0
+            };
+            let warm_or_sem = warm_exact.max(sem_len);
+            if warm_or_sem > 0 {
+                let disk_len = self.step.disk_match_len(prompt).min(limit);
+                if warm_or_sem >= disk_len {
+                    return crate::family::executor::AsyncDiskPromoteStart::NotNeeded;
+                }
+            }
+        }
         ExecutorOps::start_async_disk_promote(&mut self.step, prompt, tip, cancel)
     }
 
@@ -2539,7 +2602,11 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 }
             }
             if PartHost::semantic_anchors_armed(&self.step) {
-                let sem_len = self.step.peek_semantic_anchor_len(prompt, limit);
+                let sem_len = self
+                    .park_telemetry
+                    .best_anchor_meta(prompt, limit)
+                    .map(|a| a.key.len())
+                    .unwrap_or_else(|| self.step.peek_semantic_anchor_len(prompt, limit));
                 if sem_len > 0 && sem_len >= legacy_len {
                     return Ok(None);
                 }
@@ -5245,5 +5312,428 @@ mod tests {
             "deferred save_prefix on non-resident session B must activate B and save"
         );
         assert_eq!(engine.step.disk_entries, vec![vec![1u32, 2, 3]]);
+    }
+
+    #[test]
+    fn honeycomb_auto_with_disk_tier_composes_warm_ram_and_nvme_restore_sources() {
+        use crate::family::executor::AsyncDiskPromoteStart;
+        use crate::family::session_park::{ParkReason, SessionParkPolicy};
+        use crate::sched::job::{PrefixHit, PrefixSource, PrefixTier};
+        use std::sync::atomic::AtomicBool;
+
+        struct AutoDiskHost {
+            running: FakePart,
+            has_disk: bool,
+            ram_store_len: usize,
+            disk_len: usize,
+            sem_len: usize,
+            disk_promote_calls: usize,
+            legacy_restore_calls: usize,
+            async_h2d_calls: usize,
+            last_leg_report: PrefixReport,
+            telemetry: Arc<SessionParkTelemetry>,
+        }
+
+        impl AutoDiskHost {
+            fn new(has_disk: bool) -> Self {
+                let telemetry = Arc::new(SessionParkTelemetry::default());
+                telemetry.set_policy(SessionParkPolicy {
+                    mode: Some(SessionParkMode::Auto),
+                    low_watermark_pct: 70,
+                    high_watermark_pct: 85,
+                    idle_timeout_ms: 60_000,
+                });
+                Self {
+                    running: FakePart {
+                        cells: POOL,
+                        fed: 0,
+                        graph_invalidations: 0,
+                    },
+                    has_disk,
+                    ram_store_len: 0,
+                    disk_len: 0,
+                    sem_len: 0,
+                    disk_promote_calls: 0,
+                    legacy_restore_calls: 0,
+                    async_h2d_calls: 0,
+                    last_leg_report: PrefixReport::default(),
+                    telemetry,
+                }
+            }
+        }
+
+        impl TokenStepper for AutoDiskHost {
+            const OPERATION: &'static str = "auto_disk_fake";
+            fn feed(&mut self, _token: u32) -> Result<()> {
+                self.running.fed += 1;
+                Ok(())
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
+                self.running.fed += 1;
+                let mut row = vec![0.0; VOCAB];
+                row[next_of(token) as usize] = 4.0;
+                Ok(row)
+            }
+            fn fed(&self) -> usize {
+                self.running.fed
+            }
+            fn reset(&mut self) -> Result<()> {
+                self.running.fed = 0;
+                Ok(())
+            }
+        }
+
+        impl ExecutorOps for AutoDiskHost {
+            type Session = DecodeSession;
+            fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
+                st.history()
+            }
+            fn reset(&mut self, st: &mut DecodeSession) -> Result<()> {
+                st.reset(self)
+            }
+            fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<()> {
+                let cells = self.running.cells;
+                st.prefill(self, toks, cells)
+            }
+            fn decode(
+                &mut self,
+                st: &mut DecodeSession,
+                generation: &mut GenerationState,
+            ) -> Result<DecodeBatch> {
+                let eos = [EOS];
+                let limits = Limits {
+                    eos: &eos,
+                    sampler_vocab: VOCAB,
+                    context_limit: self.running.cells,
+                };
+                st.decode(self, generation, &limits)
+            }
+            fn boundary(&mut self, _st: &mut DecodeSession) {}
+            fn has_disk_tier(&self) -> bool {
+                self.has_disk
+            }
+            fn prefix_limits(&self) -> StoreLimits {
+                StoreLimits {
+                    roots: 2,
+                    entries: 6,
+                }
+            }
+            fn prefix_report(&self) -> Option<PrefixReport> {
+                Some(self.last_leg_report)
+            }
+            fn start_async_disk_promote(
+                &mut self,
+                prompt: &[u32],
+                tip: Option<usize>,
+                _cancel: Arc<AtomicBool>,
+            ) -> AsyncDiskPromoteStart {
+                self.disk_promote_calls += 1;
+                let limit = prompt.len().saturating_sub(1).min(tip.unwrap_or(usize::MAX));
+                let cand = self.disk_len.min(limit);
+                if self.has_disk && cand > self.ram_store_len {
+                    AsyncDiskPromoteStart::Started(1)
+                } else {
+                    AsyncDiskPromoteStart::NotNeeded
+                }
+            }
+            fn restore_prefix(&mut self, st: &mut DecodeSession, prompt: &[u32]) -> Result<usize> {
+                self.legacy_restore_calls += 1;
+                let limit = prompt.len().saturating_sub(1);
+                let ram = self.ram_store_len.min(limit);
+                let disk = if self.has_disk {
+                    self.disk_len.min(limit)
+                } else {
+                    0
+                };
+                if disk > ram {
+                    self.running.fed = disk.saturating_sub(1);
+                    st.apply_restored_prefix(&prompt[..disk]);
+                    self.last_leg_report = PrefixReport {
+                        entries: 1,
+                        bytes: 4096,
+                        hit: PrefixHit::Tip,
+                        tier: PrefixTier {
+                            source: PrefixSource::Disk,
+                            disk_bytes: 4096,
+                            disk_ms: 7,
+                            disk_written_entries: 1,
+                            disk_written_bytes: 4096,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    Ok(disk)
+                } else if ram > 0 {
+                    self.running.fed = ram.saturating_sub(1);
+                    st.apply_restored_prefix(&prompt[..ram]);
+                    self.last_leg_report = PrefixReport {
+                        entries: 1,
+                        bytes: 4096,
+                        hit: PrefixHit::Tip,
+                        tier: PrefixTier {
+                            source: PrefixSource::Pinned,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    Ok(ram)
+                } else {
+                    self.last_leg_report = PrefixReport {
+                        hit: PrefixHit::Miss,
+                        tier: PrefixTier {
+                            source: PrefixSource::None,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    Ok(0)
+                }
+            }
+        }
+
+        impl PartHost for AutoDiskHost {
+            type Part = FakePart;
+            const LABEL: &'static str = "auto_disk_fake";
+            fn check_sessions(&self) -> Result<()> {
+                Ok(())
+            }
+            fn context_cells(&self) -> usize {
+                self.running.cells
+            }
+            fn ceiling_cells(&self) -> usize {
+                POOL
+            }
+            fn new_part(&mut self, cells: usize) -> Result<FakePart> {
+                Ok(FakePart {
+                    cells,
+                    fed: 0,
+                    graph_invalidations: 0,
+                })
+            }
+            fn swap_part(&mut self, part: &mut FakePart) {
+                std::mem::swap(&mut self.running, part);
+            }
+            fn grow_part(&mut self, part: &mut FakePart, cells: usize) -> Result<()> {
+                part.cells = cells;
+                Ok(())
+            }
+            fn part_cells(part: &FakePart) -> usize {
+                part.cells
+            }
+            fn part_fed(part: &FakePart) -> usize {
+                part.fed
+            }
+            fn part_bytes_at(&self, cells: usize) -> u64 {
+                cells as u64
+            }
+            fn free_device_bytes(&self) -> Option<u64> {
+                None
+            }
+            fn eos_ids(&self) -> Arc<[u32]> {
+                Arc::from([EOS])
+            }
+            fn sampler_vocab(&self) -> usize {
+                VOCAB
+            }
+            fn embedding_rows(&self) -> usize {
+                VOCAB
+            }
+            fn session_parking_armed(&self) -> bool {
+                true
+            }
+            fn semantic_anchors_armed(&self) -> bool {
+                true
+            }
+            fn prefix_store_match_len(&self, prompt: &[u32]) -> usize {
+                self.ram_store_len.min(prompt.len().saturating_sub(1))
+            }
+            fn disk_match_len(&self, prompt: &[u32]) -> usize {
+                if self.has_disk {
+                    self.disk_len.min(prompt.len().saturating_sub(1))
+                } else {
+                    0
+                }
+            }
+            fn peek_semantic_anchor_len(&self, prompt: &[u32], limit: usize) -> usize {
+                self.sem_len.min(limit).min(prompt.len().saturating_sub(1))
+            }
+            fn restore_semantic_anchor(
+                &mut self,
+                st: &mut DecodeSession,
+                prompt: &[u32],
+                limit: usize,
+            ) -> Result<usize> {
+                let n = self.sem_len.min(limit).min(prompt.len().saturating_sub(1));
+                if n > 0 {
+                    self.running.fed = n.saturating_sub(1);
+                    st.apply_restored_prefix(&prompt[..n]);
+                    self.telemetry
+                        .set_last_restore(PrefixHit::Tip, PrefixSource::Pinned, 0, 0);
+                } else {
+                    self.telemetry
+                        .set_last_restore(PrefixHit::Miss, PrefixSource::None, 0, 0);
+                }
+                Ok(n)
+            }
+            fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
+                Some(&self.telemetry)
+            }
+            fn begin_part_h2d_restore(
+                &mut self,
+                part: &mut FakePart,
+                st: &mut DecodeSession,
+                prompt: &[u32],
+            ) -> Result<Option<usize>> {
+                self.async_h2d_calls += 1;
+                let limit = prompt.len().saturating_sub(1);
+                let ram = self.ram_store_len.min(limit);
+                if ram == 0 {
+                    return Ok(None);
+                }
+                part.fed = ram.saturating_sub(1);
+                st.apply_restored_prefix(&prompt[..ram]);
+                self.last_leg_report = PrefixReport {
+                    entries: 1,
+                    bytes: 4096,
+                    hit: PrefixHit::Tip,
+                    tier: PrefixTier {
+                        source: PrefixSource::Disk,
+                        disk_bytes: 4096,
+                        disk_ms: 5,
+                        disk_written_entries: 1,
+                        disk_written_bytes: 4096,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                Ok(Some(ram))
+            }
+        }
+
+        let prompt: Vec<u32> = (1..=32).collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Empty RAM store + NVMe checkpoint exists -> sync fallback promotes & reports Disk.
+        let mut host = AutoDiskHost::new(true);
+        host.disk_len = 24;
+        let (mut engine, mut s1) =
+            PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
+        assert!(engine.has_disk_tier());
+        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset");
+        let n = engine.restore_prefix_under(&mut s1, &prompt, 24).expect("sync disk restore");
+        assert_eq!(n, 24);
+        assert_eq!(engine.step.legacy_restore_calls, 1);
+        let rep = engine.prefix_report().expect("report");
+        assert_eq!(rep.tier.source, PrefixSource::Disk);
+        assert_eq!(rep.tier.disk_bytes, 4096);
+
+        // 2. Empty RAM + async NVMe promote + async H2D restore -> must reset last_restore_semantic
+        //    so prefix_report() immediately attributes the restore to PrefixSource::Disk!
+        let mut host = AutoDiskHost::new(true);
+        host.disk_len = 24;
+        let (mut engine, mut s1) =
+            PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
+        let start = engine.start_async_disk_promote(&prompt, Some(24), Arc::clone(&cancel));
+        assert_eq!(start, AsyncDiskPromoteStart::Started(1));
+        assert_eq!(engine.step.disk_promote_calls, 1);
+        // Simulate completed background NVMe promotion into host PrefixStore:
+        engine.step.ram_store_len = 24;
+        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset");
+        let async_n = engine
+            .begin_async_h2d_restore(&mut s1, &prompt, Some(24))
+            .expect("begin async h2d");
+        assert_eq!(async_n, Some(24));
+        assert_eq!(engine.step.async_h2d_calls, 1);
+        let rep = engine.prefix_report().expect("report after async h2d");
+        assert_eq!(
+            rep.tier.source,
+            PrefixSource::Disk,
+            "async H2D restore of promoted disk entry must report PrefixSource::Disk"
+        );
+        assert_eq!(rep.tier.disk_bytes, 4096);
+
+        // 3. RAM semantic anchor hit (>= disk_len) -> NO unnecessary NVMe reads!
+        let mut host = AutoDiskHost::new(true);
+        host.disk_len = 24;
+        host.sem_len = 24;
+        let (mut engine, mut s1) =
+            PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
+        assert_eq!(
+            engine.start_async_disk_promote(&prompt, Some(24), Arc::clone(&cancel)),
+            AsyncDiskPromoteStart::NotNeeded,
+            "RAM semantic hit must bypass async NVMe promote"
+        );
+        assert_eq!(engine.step.disk_promote_calls, 0);
+        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset");
+        let n = engine.restore_prefix_under(&mut s1, &prompt, 24).expect("sem restore");
+        assert_eq!(n, 24);
+        assert_eq!(engine.step.legacy_restore_calls, 0, "must not touch disk tier on RAM hit");
+        let rep = engine.prefix_report().expect("report");
+        assert_eq!(rep.tier.source, PrefixSource::Pinned);
+        assert_eq!(rep.tier.disk_bytes, 0);
+
+        // 4. Warm VRAM idle hit (>= disk_len) -> restores from Device with ZERO NVMe reads!
+        let mut host = AutoDiskHost::new(true);
+        host.disk_len = 24;
+        let (mut engine, mut s1) =
+            PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
+        engine.reset_for_request(&mut s1, prompt.len(), Some(4), false).expect("reset");
+        engine.prefill(&mut s1, &prompt[..24]).expect("prefill");
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park warm idle");
+        assert_eq!(
+            engine.start_async_disk_promote(&prompt, Some(24), Arc::clone(&cancel)),
+            AsyncDiskPromoteStart::NotNeeded,
+            "warm VRAM idle hit must bypass async NVMe promote"
+        );
+        assert_eq!(engine.step.disk_promote_calls, 0);
+        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset 2");
+        let n = engine.restore_prefix_under(&mut s1, &prompt, 24).expect("warm restore");
+        assert_eq!(n, 24);
+        assert_eq!(engine.step.legacy_restore_calls, 0);
+        let rep = engine.prefix_report().expect("report");
+        assert_eq!(rep.tier.source, PrefixSource::Device);
+        assert_eq!(rep.tier.disk_bytes, 0);
+
+        // 5. Shorter RAM semantic anchor + longer NVMe checkpoint -> promotes & restores NVMe!
+        let mut host = AutoDiskHost::new(true);
+        host.sem_len = 8;
+        host.disk_len = 24;
+        let (mut engine, mut s1) =
+            PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
+        assert_eq!(
+            engine.start_async_disk_promote(&prompt, Some(24), Arc::clone(&cancel)),
+            AsyncDiskPromoteStart::Started(1),
+            "longer NVMe checkpoint must not be shadowed by shorter RAM anchor"
+        );
+        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset");
+        let n = engine.restore_prefix_under(&mut s1, &prompt, 24).expect("longer disk restore");
+        assert_eq!(n, 24);
+        assert_eq!(engine.step.legacy_restore_calls, 1);
+        assert_eq!(engine.prefix_report().expect("report").tier.source, PrefixSource::Disk);
+
+        // 6. Cold miss (empty RAM + empty NVMe) with Auto + disk enabled -> Ok(0), PrefixSource::None.
+        let host = AutoDiskHost::new(true);
+        let (mut engine, mut s1) =
+            PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
+        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset");
+        let n = engine.restore_prefix_under(&mut s1, &prompt, 24).expect("cold miss");
+        assert_eq!(n, 0);
+        assert_eq!(engine.prefix_report().expect("report").tier.source, PrefixSource::None);
+
+        // 7. Auto parking + disk disabled -> unchanged memory-only parking (no legacy restore).
+        let mut host = AutoDiskHost::new(false);
+        host.disk_len = 24; // ignored because has_disk == false
+        let (mut engine, mut s1) =
+            PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
+        assert!(!engine.has_disk_tier());
+        engine.reset_for_request(&mut s1, prompt.len(), Some(4), true).expect("reset");
+        let n = engine.restore_prefix_under(&mut s1, &prompt, 24).expect("mem-only miss");
+        assert_eq!(n, 0);
+        assert_eq!(
+            engine.step.legacy_restore_calls, 0,
+            "memory-only parking must not fall through to legacy restore when disk is disabled"
+        );
     }
 }

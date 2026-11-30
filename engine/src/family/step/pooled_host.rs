@@ -597,6 +597,12 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.prefix.longest_candidate_len(prompt, &()).unwrap_or(0)
     }
 
+    fn disk_match_len(&self, prompt: &[u32]) -> usize {
+        self.disk
+            .as_ref()
+            .map_or(0, |d| d.longest_disk_candidate_len(prompt))
+    }
+
     fn session_parking_armed(&self) -> bool {
         self.park
             .as_ref()

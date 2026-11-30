@@ -152,6 +152,7 @@ struct WindowFake {
     saved_keys: Option<Vec<Vec<u32>>>,
     session_park_armed: bool,
     semantic_anchors_armed: bool,
+    has_disk_tier: bool,
     semantic_keys: Vec<(Vec<u32>, crate::family::session_park::AnchorKind)>,
     /// Simulated non-blocking disk promote poll ticks + H2D step ticks for overlap/cancel tests.
     async_disk_jobs: Vec<(u64, usize)>,
@@ -210,6 +211,7 @@ impl WindowFake {
             saved_keys: None,
             session_park_armed: false,
             semantic_anchors_armed: false,
+            has_disk_tier: false,
             semantic_keys: Vec::new(),
             async_disk_jobs: Vec::new(),
             async_disk_next_id: 1,
@@ -642,6 +644,10 @@ impl ExecutorOps for WindowFake {
 
     fn semantic_anchors_armed(&self) -> bool {
         self.semantic_anchors_armed
+    }
+
+    fn has_disk_tier(&self) -> bool {
+        self.has_disk_tier
     }
 
     fn save_semantic_anchor(
@@ -4094,6 +4100,79 @@ fn session_parking_skips_legacy_save_prefix_and_anchors_pre_think_at_tip_boundar
             &tr.semantic_saves[3..],
             &[(12, AnchorKind::TurnPreThink), (13, AnchorKind::PostDecode),]
         );
+    }
+
+    engine.shutdown();
+}
+
+#[test]
+fn session_parking_with_disk_tier_preserves_both_parking_and_durable_prefix_saves() {
+    use crate::family::session::StoreLimits;
+    use crate::family::session_park::{AnchorKind, ParkReason};
+
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.script_tokens = 2_200;
+    fake.spacing = Some(8);
+    fake.session_park_armed = true;
+    fake.semantic_anchors_armed = true;
+    fake.has_disk_tier = false;
+    assert_eq!(
+        crate::sched::worker::effective_prefix_limits(&fake),
+        StoreLimits {
+            roots: 1,
+            entries: 1,
+        },
+        "memory-only parking keeps 1/1 limits"
+    );
+
+    fake.has_disk_tier = true;
+    assert_eq!(
+        crate::sched::worker::effective_prefix_limits(&fake),
+        StoreLimits {
+            roots: 1,
+            entries: 3,
+        },
+        "parking + disk tier preserves configured store limits"
+    );
+
+    let (engine, release) = start(fake);
+    release.send(()).expect("release");
+
+    // Bounded chat job: root=2048, tip=2064, prompt=2068.
+    let prompt: Vec<u32> = (1..=2_068).collect();
+    let (j1, h1) = job(&prompt, 2);
+    let j1 = j1
+        .with_prefix_boundary(2_064)
+        .expect("tip")
+        .with_root_boundary(2_048)
+        .expect("root");
+    engine.handle().try_submit(j1).expect("submit j1");
+    let ev1 = collect(h1);
+    assert_eq!(usage(&ev1).completion_tokens, 2);
+
+    {
+        let tr = lock(&log);
+        assert!(
+            tr.saves.iter().any(|&(len, kind)| len == 2_048 && kind == SaveKind::Root),
+            "durable save_prefix must save Root when disk tier is active: {:?}",
+            tr.saves
+        );
+        assert!(
+            tr.saves.iter().any(|&(len, kind)| len == 2_064 && kind == SaveKind::Tip),
+            "durable save_prefix must save Tip when disk tier is active: {:?}",
+            tr.saves
+        );
+        assert_eq!(
+            tr.semantic_saves,
+            vec![
+                (2_048, AnchorKind::Root),
+                (2_064, AnchorKind::TurnPreThink),
+                (2_070, AnchorKind::PostDecode),
+            ],
+            "semantic parking anchors must remain active alongside durable disk saves"
+        );
+        assert_eq!(tr.parks, vec![ParkReason::IdleTurnEnd]);
     }
 
     engine.shutdown();

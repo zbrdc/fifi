@@ -620,6 +620,21 @@ impl HostStoreDisk {
         false
     }
 
+    /// Pure in-memory check: longest prompt prefix (tokens) indexed on disk for this load, or `0`
+    /// when no matching prefix exists on disk (does no filesystem I/O).
+    pub(crate) fn longest_disk_candidate_len(&self, prompt: &[u32]) -> usize {
+        self.tier
+            .cache
+            .lookup(prompt)
+            .map_or(0, |candidate| candidate.key_len)
+    }
+
+    /// Outcome recorded by the latest graceful-stop drain, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn last_drain_outcome(&self) -> Option<super::DrainOutcome> {
+        self.tier.last_drain_outcome
+    }
+
     /// Pure in-memory check: whether disk currently indexes a strictly longer prefix of `prompt`
     /// than `store` holds for `path` (does no filesystem I/O).
     pub(crate) fn has_longer_disk_candidate<S, P: Eq>(

@@ -191,6 +191,22 @@ pub(crate) struct Counters {
     pub(crate) missed: u64,
 }
 
+/// Structured summary of the most recent graceful-stop durability drain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrainOutcome {
+    pub(crate) complete: bool,
+    pub(crate) persisted_entries: u64,
+    pub(crate) persisted_bytes: u64,
+    pub(crate) disk_entries: usize,
+    pub(crate) unwritten: usize,
+    pub(crate) dropped: usize,
+    pub(crate) paused: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) hurried: bool,
+    pub(crate) failed: u64,
+    pub(crate) elapsed_ms: u64,
+}
+
 pub(crate) struct DiskTier {
     /// What the family says its engine is called in the log lines (`q36 cuda`).
     label: &'static str,
@@ -215,6 +231,8 @@ pub(crate) struct DiskTier {
     paused_until: Option<Instant>,
     /// Sliding-window anti-thrash guard for background spills.
     thrash: ThrashGuard,
+    /// Outcome recorded by the latest graceful-stop drain, if any.
+    pub(crate) last_drain_outcome: Option<DrainOutcome>,
 }
 
 impl DiskTier {
@@ -233,6 +251,7 @@ impl DiskTier {
             failures: 0,
             paused_until: None,
             thrash: ThrashGuard::default(),
+            last_drain_outcome: None,
         }
     }
 
@@ -391,6 +410,7 @@ impl DiskTier {
                 let shape = match shape_of(held.positions) {
                     Ok(shape) => shape,
                     Err(error) => {
+                        self.counters.skipped += 1;
                         eprintln!("{label}: kv disk save skipped: {error:?}");
                         continue;
                     }
@@ -551,7 +571,7 @@ impl DiskTier {
 
     #[allow(clippy::too_many_arguments)]
     fn emit_drain_outcome(
-        &self,
+        &mut self,
         complete: bool,
         unwritten: usize,
         dropped_on_stop: usize,
@@ -565,6 +585,20 @@ impl DiskTier {
             + self.counters.stop.entries;
         let persisted_bytes =
             self.counters.watermark.bytes + self.counters.budget.bytes + self.counters.stop.bytes;
+        let disk_entries = self.cache.entry_count();
+        self.last_drain_outcome = Some(DrainOutcome {
+            complete,
+            persisted_entries,
+            persisted_bytes,
+            disk_entries,
+            unwritten,
+            dropped: dropped_on_stop,
+            paused,
+            timed_out,
+            hurried,
+            failed: self.counters.failed,
+            elapsed_ms,
+        });
         eprintln!(
             "{DRAIN_OUTCOME_PREFIX}{}",
             serde_json::json!({
@@ -572,7 +606,7 @@ impl DiskTier {
                 "complete": complete,
                 "persisted_entries": persisted_entries,
                 "persisted_bytes": persisted_bytes,
-                "disk_entries": self.cache.entry_count(),
+                "disk_entries": disk_entries,
                 "unwritten": unwritten,
                 "dropped": dropped_on_stop,
                 "paused": paused,
@@ -613,6 +647,9 @@ impl DiskTier {
             source.describe(),
             stop_timeout_note(bound)
         );
+        let failed_before = self.counters.failed;
+        let skipped_before = self.counters.skipped;
+        let dropped_before = self.counters.dropped;
         let began = Instant::now();
         let mut hurried = false;
         while self.pending() && began.elapsed() < bound {
@@ -623,12 +660,26 @@ impl DiskTier {
             self.pump(shape_of, PUMP_IDLE_BYTES);
             std::thread::sleep(Duration::from_millis(2));
         }
+        let failed_during = self.counters.failed.saturating_sub(failed_before);
+        let skipped_during = self.counters.skipped.saturating_sub(skipped_before);
+        let dropped_during = self.counters.dropped.saturating_sub(dropped_before);
+        let failed_unwritten =
+            usize::try_from(failed_during + skipped_during + dropped_during).unwrap_or(usize::MAX);
+        let paused = self.paused_until.is_some();
         let elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         if self.pending() {
-            if let Some(copying) = self.copying.take() {
+            let aborted_copying = if let Some(copying) = self.copying.take() {
                 self.cache.abort(&copying.job);
-            }
-            let unwritten = self.queued.len() + self.finishing;
+                true
+            } else {
+                false
+            };
+            let unwritten = self
+                .queued
+                .len()
+                .saturating_add(self.finishing)
+                .saturating_add(usize::from(aborted_copying))
+                .saturating_add(failed_unwritten);
             eprintln!(
                 "{label}: kv disk stop: gave up after {:.1} s ({}) with {} saves unwritten; to disk: {}",
                 began.elapsed().as_secs_f64(),
@@ -641,7 +692,22 @@ impl DiskTier {
                 self.counters.summary()
             );
             self.emit_drain_outcome(
-                false, unwritten, dropped, false, !hurried, hurried, elapsed_ms,
+                false, unwritten, dropped, paused, !hurried, hurried, elapsed_ms,
+            );
+        } else if failed_unwritten > 0 || paused {
+            eprintln!(
+                "{label}: kv disk stop: drain incomplete after {:.1} s ({failed_unwritten} saves not persisted); to disk: {}",
+                began.elapsed().as_secs_f64(),
+                self.counters.summary()
+            );
+            self.emit_drain_outcome(
+                false,
+                failed_unwritten,
+                dropped,
+                paused,
+                false,
+                false,
+                elapsed_ms,
             );
         } else {
             eprintln!(

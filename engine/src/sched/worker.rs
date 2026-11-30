@@ -1558,9 +1558,12 @@ fn sync_prefix_catalog<E: ExecutorOps>(shared: &Shared, executor: &E) {
 
 pub(super) fn effective_prefix_limits<E: ExecutorOps>(executor: &E) -> StoreLimits {
     let mut limits = executor.prefix_limits();
-    if executor.session_parking_armed() {
+    if executor.session_parking_armed() && !executor.has_disk_tier() {
         limits.roots = 1;
         limits.entries = 1;
+    } else if executor.session_parking_armed() {
+        limits.roots = limits.roots.max(1);
+        limits.entries = limits.entries.max(1);
     } else if executor.semantic_anchors_armed() && limits.roots == 0 {
         limits.roots = 1;
     }

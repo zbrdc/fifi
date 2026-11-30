@@ -917,6 +917,12 @@ impl PartHost for CardHost {
             .unwrap_or(0)
     }
 
+    fn disk_match_len(&self, prompt: &[u32]) -> usize {
+        self.disk
+            .as_ref()
+            .map_or(0, |d| d.longest_disk_candidate_len(prompt))
+    }
+
     fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
         self.park.as_ref().map(SessionParkStore::telemetry_arc)
     }
