@@ -1780,7 +1780,7 @@ impl SessionParkStore {
             BlockTier::Peer => {}
             BlockTier::HostRam => {
                 let key = self.park_key_for(chunk_id);
-                let _ = self.ram.restore(&key.tokens, &key.identity);
+                let _ = self.ram.touch_exact(&key);
             }
             BlockTier::Nvme => {
                 if let Some(nvme) = &mut self.nvme {
@@ -1841,12 +1841,11 @@ impl SessionParkStore {
         }
     }
 
-    fn insert_ram_block_transactional(
+    fn insert_ram_block_in_tx(
         &mut self,
+        tx: &mut SaveTransaction,
         chunk_id: ChunkId,
         bytes: Vec<u8>,
-        spilled_out: &mut Vec<ChunkId>,
-        dropped_out: &mut Vec<ChunkId>,
     ) -> Result<(), EngError> {
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
         let key = self.park_key_for(&chunk_id);
@@ -1861,7 +1860,9 @@ impl SessionParkStore {
                 self.ram.budget_bytes()
             )));
         }
-        let ram_snap = self.ram.snapshot();
+        // `tx` holds `tx.ram_snap` from `begin_tx()`, and the caller rolls back both `self.ram`
+        // and every NVMe spill recorded in `tx.spilled_to_nvme` on any `Err`, avoiding an O(N)
+        // per-block store snapshot inside the multi-thousand-block save loop.
         let clean_shadow = !self.is_chunk_pinned(&chunk_id);
         let evicted = match self
             .ram
@@ -1869,7 +1870,6 @@ impl SessionParkStore {
         {
             Ok(ev) => ev,
             Err(_) => {
-                self.ram.restore_snapshot(ram_snap);
                 return Err(EngError::MemoryPlan(
                     "session_park: Host RAM park store full of pinned blocks".to_owned(),
                 ));
@@ -1920,15 +1920,8 @@ impl SessionParkStore {
                 };
                 if let Err(err) = res {
                     if ev_pinned {
-                        for rolled in spilled_to_nvme {
-                            nvme.remove(&rolled);
-                        }
-                        self.ram.restore_snapshot(ram_snap);
-                        for dropped in &nvme_dropped {
-                            self.block_tier.remove(dropped);
-                            self.chunk_digests.remove(dropped);
-                        }
-                        dropped_out.extend(nvme_dropped);
+                        tx.spilled_to_nvme.extend(spilled_to_nvme);
+                        tx.nvme_evicted.extend(nvme_dropped);
                         return Err(err);
                     } else {
                         ram_dropped.push(ev_cid);
@@ -1938,7 +1931,6 @@ impl SessionParkStore {
                 }
             } else {
                 if ev_pinned {
-                    self.ram.restore_snapshot(ram_snap);
                     return Err(EngError::MemoryPlan(
                         "session_park: cannot evict pinned block without NVMe spill".to_owned(),
                     ));
@@ -1953,8 +1945,8 @@ impl SessionParkStore {
             self.block_tier.remove(dropped);
             self.chunk_digests.remove(dropped);
         }
-        spilled_out.extend(spilled_to_nvme);
-        dropped_out.extend(nvme_dropped);
+        tx.spilled_to_nvme.extend(spilled_to_nvme);
+        tx.nvme_evicted.extend(nvme_dropped);
         self.chunk_digests.insert(chunk_id, digest);
         self.block_tier.insert(chunk_id, BlockTier::HostRam);
         Ok(())
@@ -2072,16 +2064,18 @@ impl SessionParkStore {
                     reused += 1;
                     continue;
                 }
-                let Some(bytes) = read_block(b, layer_slot)? else {
-                    self.rollback_save(tx);
-                    return Ok(false);
+                let bytes = match read_block(b, layer_slot) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => {
+                        self.rollback_save(tx);
+                        return Ok(false);
+                    }
+                    Err(err) => {
+                        self.rollback_save(tx);
+                        return Err(err);
+                    }
                 };
-                if let Err(err) = self.insert_ram_block_transactional(
-                    cid,
-                    bytes,
-                    &mut tx.spilled_to_nvme,
-                    &mut tx.nvme_evicted,
-                ) {
+                if let Err(err) = self.insert_ram_block_in_tx(&mut tx, cid, bytes) {
                     self.rollback_save(tx);
                     if self.nvme.is_none()
                         && matches!(err, EngError::MemoryPlan(_))
@@ -2104,9 +2098,16 @@ impl SessionParkStore {
             }
         }
 
-        let Some((tail_kv, gdn)) = read_tail_and_gdn()? else {
-            self.rollback_save(tx);
-            return Ok(false);
+        let (tail_kv, gdn) = match read_tail_and_gdn() {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                self.rollback_save(tx);
+                return Ok(false);
+            }
+            Err(err) => {
+                self.rollback_save(tx);
+                return Err(err);
+            }
         };
         if cancel.load(Ordering::SeqCst) {
             self.rollback_save(tx);
@@ -2123,9 +2124,16 @@ impl SessionParkStore {
             gdn,
             last_used_seq: 0,
         };
-        if !self.commit_anchor(anchor)? {
-            self.rollback_save(tx);
-            return Ok(false);
+        match self.commit_anchor(anchor) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.rollback_save(tx);
+                return Ok(false);
+            }
+            Err(err) => {
+                self.rollback_save(tx);
+                return Err(err);
+            }
         }
         self.release_anchor_chunks(&tx.temp_pinned);
         self.telemetry.record_dedup_reused(reused);
@@ -2145,8 +2153,10 @@ impl SessionParkStore {
         self.chunk_digests = tx.prev_digests;
         self.chunk_refcount = tx.prev_refcount;
         for dropped in &tx.nvme_evicted {
-            self.block_tier.remove(dropped);
-            self.chunk_digests.remove(dropped);
+            if self.block_tier.get(dropped) == Some(&BlockTier::Nvme) {
+                self.block_tier.remove(dropped);
+                self.chunk_digests.remove(dropped);
+            }
         }
         self.sync_tier_gauges();
     }
@@ -2166,12 +2176,9 @@ impl SessionParkStore {
             let bytes = match tier {
                 BlockTier::HostRam => {
                     let key = self.park_key_for(&cid);
-                    let (_, payload) =
-                        self.ram
-                            .restore(&key.tokens, &key.identity)
-                            .ok_or_else(|| {
-                                EngError::Checkpoint("session_park: HostRam block missing".into())
-                            })?;
+                    let payload = self.ram.restore_exact(&key).ok_or_else(|| {
+                        EngError::Checkpoint("session_park: HostRam block missing".into())
+                    })?;
                     if let Some(&expected) = self.chunk_digests.get(&cid) {
                         let actual: [u8; 32] = Sha256::digest(&payload.kv_rows).into();
                         if actual != expected {
@@ -2180,7 +2187,7 @@ impl SessionParkStore {
                             ));
                         }
                     }
-                    payload.kv_rows
+                    payload.kv_rows.clone()
                 }
                 BlockTier::Nvme => {
                     let nvme = self.nvme.as_mut().ok_or_else(|| {
