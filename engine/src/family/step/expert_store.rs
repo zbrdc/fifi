@@ -996,7 +996,20 @@ impl CompactedExpertStore {
         let mut layers_changed = 0usize;
         let mut first_err: Option<EngError> = None;
 
-        for (&layer_idx, (evicts, restores)) in &by_layer {
+        // Migrate layers that free the most VRAM first so freed headroom expands `free_now`
+        // immediately and enables zero-PCIe fast D2D compaction on all subsequent layers.
+        let mut ordered_layers: Vec<(usize, Vec<usize>, Vec<usize>)> = by_layer
+            .into_iter()
+            .map(|(l, (ev, re))| (l, ev, re))
+            .collect();
+        ordered_layers.sort_by_key(|(l, ev, re)| {
+            let net_bytes = (ev.len() as i128 - re.len() as i128)
+                * i128::from(self.layers[*l].expert_bytes());
+            (std::cmp::Reverse(net_bytes), *l)
+        });
+
+        for (layer_idx, evicts, restores) in &ordered_layers {
+            let layer_idx = *layer_idx;
             let res = self.migrate_layer(ctx, stream, layer_idx, evicts, restores);
             match res {
                 Ok(()) => {

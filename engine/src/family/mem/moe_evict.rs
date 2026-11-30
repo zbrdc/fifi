@@ -861,15 +861,83 @@ impl MoeEvictController {
             }
         }
 
-        // Rank globally by ascending decode cost per reclaimed byte, then prefill cost per byte,
-        // then deterministic (layer, expert).
+        // Pack cold evictions into the fewest layers possible within each decode-cost tier so
+        // physical compaction touches ~1-6 layers instead of scattering 2 experts across all 40
+        // layers (which amplifies D2D/PCIe migration traffic and forces prefill staging on every
+        // layer). Hotter experts (tier 3) remain strictly ordered by global decode cost per byte.
+        let decode_tier = |d: f64| -> u8 {
+            if d == 0.0 {
+                0
+            } else if d <= 0.5 {
+                1
+            } else if d <= 2.0 {
+                2
+            } else {
+                3
+            }
+        };
+        let n_layers = self.geom.layers;
+        let mut tier_buckets: Vec<Vec<Vec<(f64, f64)>>> = vec![vec![Vec::new(); n_layers]; 3];
+        for &(layer, _, bytes, d, p) in &candidates {
+            let t = usize::from(decode_tier(d));
+            if t < 3 {
+                tier_buckets[t][layer].push((d / bytes as f64, p as f64 / bytes as f64));
+            }
+        }
+        let mut layer_tier_rank = vec![vec![usize::MAX; n_layers]; 3];
+        let dense_threshold = (max_per_layer / 2).max(1);
+        for (tier, ranks) in layer_tier_rank.iter_mut().enumerate() {
+            let mut per_layer_score: Vec<(usize, u8, u8, f64, f64, usize)> = Vec::new();
+            for (l, bucket) in tier_buckets[tier].iter_mut().enumerate() {
+                if bucket.is_empty() {
+                    continue;
+                }
+                bucket.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+                let cap = max_per_layer
+                    .saturating_sub(self.layer_evicted_count[l])
+                    .min(bucket.len())
+                    .max(1);
+                let avg_dec = if tier == 0 {
+                    0.0
+                } else {
+                    bucket[..cap].iter().map(|x| x.0).sum::<f64>() / cap as f64
+                };
+                let avg_pre = bucket[..cap].iter().map(|x| x.1).sum::<f64>() / cap as f64;
+                let already_compacted = if self.layer_evicted_count[l] > 0 { 0u8 } else { 1u8 };
+                let dense_packable = if cap >= dense_threshold { 0u8 } else { 1u8 };
+                per_layer_score.push((l, already_compacted, dense_packable, avg_dec, avg_pre, cap));
+            }
+            per_layer_score.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.total_cmp(&b.3))
+                    .then_with(|| a.4.total_cmp(&b.4))
+                    .then_with(|| b.5.cmp(&a.5))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            for (rank, (l, ..)) in per_layer_score.into_iter().enumerate() {
+                ranks[l] = rank;
+            }
+        }
+
         candidates.sort_by(|a, b| {
+            let ta = decode_tier(a.3);
+            let tb = decode_tier(b.3);
             let cost_a = a.3 / a.2 as f64;
             let cost_b = b.3 / b.2 as f64;
             let pre_a = a.4 as f64 / a.2 as f64;
             let pre_b = b.4 as f64 / b.2 as f64;
-            cost_a
-                .total_cmp(&cost_b)
+            ta.cmp(&tb)
+                .then_with(|| {
+                    if ta < 3 {
+                        layer_tier_rank[usize::from(ta)][a.0]
+                            .cmp(&layer_tier_rank[usize::from(tb)][b.0])
+                            .then_with(|| a.0.cmp(&b.0))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| cost_a.total_cmp(&cost_b))
                 .then_with(|| pre_a.total_cmp(&pre_b))
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.1.cmp(&b.1))
@@ -1484,5 +1552,63 @@ mod tests {
         assert_eq!(full.to_restore.len(), 8);
         assert_eq!(full.resulting_net_reclaimed_bytes, 0);
         assert_eq!(full.projected_decode_reload_us_per_tok, 0.0);
+    }
+
+    #[test]
+    fn layer_concentrated_packing_minimizes_compacted_layers_without_sacrificing_hot_experts() {
+        let geom = MoeHeatGeometry::with_default_granule(8, 32, 4, 2 << 20, 10_880);
+        let mut heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                staging_reserve_bytes: 0,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        let mut dec = vec![0u32; 8 * 32];
+        let mut pre = vec![0u32; 8 * 32];
+        for l in 0..8 {
+            dec[l * 32..l * 32 + 20].fill(100);
+            pre[l * 32..l * 32 + 20].fill(10_000);
+            let base_pre = match l {
+                3 => 1,
+                5 => 2,
+                _ => 50 + (l as u32) * 10,
+            };
+            for (offset, slot) in pre[l * 32 + 20..l * 32 + 32].iter_mut().enumerate() {
+                *slot = base_pre + offset as u32;
+            }
+        }
+        heat.ingest_epoch_deltas(&dec, &pre);
+
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            max_evict_pct: 25, // max 8 experts per layer
+            staging_reserve_bytes: 0,
+            min_epochs_before_evict: 1,
+            prefill_pcie_budget_bytes_per_k_tokens: 10 << 30,
+            ..MoeEvictConfig::default()
+        };
+        let ctrl = MoeEvictController::new(geom, cfg).expect("ctrl");
+        let plan = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 24 << 20,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan.to_evict.len(), 12);
+        let mut touched: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for m in &plan.to_evict {
+            touched.insert(m.layer);
+            assert!(m.expert >= 20, "must never evict hot decode expert {}", m.expert);
+        }
+        assert_eq!(
+            touched.len(),
+            2,
+            "12 zero-decode-heat experts with cap 8/layer must pack into exactly 2 layers, got {touched:?}"
+        );
+        assert!(touched.contains(&3) && touched.contains(&5));
     }
 }

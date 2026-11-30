@@ -310,6 +310,11 @@ pub(crate) struct PooledSessions<E: PartHost> {
     idle_timeout: Duration,
     park_telemetry: Arc<SessionParkTelemetry>,
     last_restore_semantic: bool,
+    /// Start of the current continuous calm interval (`live_cells <= 60%` of `base_pool_total`
+    /// while experts are evicted). Reset to `None` whenever utilization exceeds the calm
+    /// watermark or an eviction commits so restoration requires sustained calm, never thrashing.
+    moe_calm_since: std::cell::Cell<Option<Instant>>,
+    moe_restore_cooldown: Duration,
     step: E,
 }
 
@@ -390,6 +395,8 @@ impl<E: PartHost> PooledSessions<E> {
                 idle_timeout,
                 park_telemetry,
                 last_restore_semantic: false,
+                moe_calm_since: std::cell::Cell::new(None),
+                moe_restore_cooldown: Duration::from_secs(15),
                 step,
             };
             this.sync_allocated_cells();
@@ -446,6 +453,8 @@ impl<E: PartHost> PooledSessions<E> {
             idle_timeout,
             park_telemetry,
             last_restore_semantic: false,
+            moe_calm_since: std::cell::Cell::new(None),
+            moe_restore_cooldown: Duration::from_secs(15),
             step,
         };
         let mut seed = PooledSession {
@@ -517,7 +526,10 @@ impl<E: PartHost> PooledSessions<E> {
             self.step.discard_save();
             self.force_deactivate();
         }
-        self.maybe_restore_experts_on_slack();
+        // Only update the continuous calm dwell clock here; physical expert restoration runs
+        // asynchronously from `background_step()` so incoming request admission never stalls
+        // synchronously or restores experts right before another pressure wave allocates KV.
+        self.update_moe_calm_clock(Instant::now());
     }
 
     /// Drops recorded CUDA graphs on every inactive part owned by this executor before any
@@ -538,8 +550,45 @@ impl<E: PartHost> PooledSessions<E> {
         }
     }
 
-    fn maybe_restore_experts_on_slack(&mut self) {
+    #[cfg(test)]
+    fn set_moe_restore_cooldown(&mut self, cooldown: Duration) {
+        self.moe_restore_cooldown = cooldown;
+    }
+
+    fn moe_restore_calm_now(&self) -> bool {
         if self.single || !self.step.has_evicted_experts() {
+            return false;
+        }
+        let live_cells = self.pool.total().saturating_sub(self.pool.free());
+        live_cells.saturating_mul(100) <= self.base_pool_total.saturating_mul(60)
+    }
+
+    fn update_moe_calm_clock(&self, now: Instant) {
+        if self.moe_restore_calm_now() {
+            if self.moe_calm_since.get().is_none() {
+                self.moe_calm_since.set(Some(now));
+            }
+        } else {
+            self.moe_calm_since.set(None);
+        }
+    }
+
+    fn moe_restore_cooldown_remaining(&self, now: Instant) -> Option<Duration> {
+        self.update_moe_calm_clock(now);
+        let since = self.moe_calm_since.get()?;
+        Some(
+            self.moe_restore_cooldown
+                .saturating_sub(now.saturating_duration_since(since)),
+        )
+    }
+
+    fn maybe_restore_experts_on_slack(&mut self) {
+        let now = Instant::now();
+        self.update_moe_calm_clock(now);
+        let Some(since) = self.moe_calm_since.get() else {
+            return;
+        };
+        if now.saturating_duration_since(since) < self.moe_restore_cooldown {
             return;
         }
         let extra_total = self.pool.total().saturating_sub(self.base_pool_total);
@@ -581,6 +630,9 @@ impl<E: PartHost> PooledSessions<E> {
             }
         };
         if usable_slack == 0 || !self.step.would_restore_on_slack(usable_slack, false) {
+            // Back off by one cooldown interval so `background_pending()` never busy-spins when
+            // calm slack is temporarily insufficient or dwell hysteresis still holds.
+            self.moe_calm_since.set(Some(Instant::now()));
             return;
         }
         self.invalidate_all_graphs();
@@ -604,6 +656,11 @@ impl<E: PartHost> PooledSessions<E> {
                 eprintln!("{}: expert slack restore backend fault: {err:?}", E::LABEL);
             }
             Err(_) => {}
+        }
+        if self.step.has_evicted_experts() {
+            self.moe_calm_since.set(Some(Instant::now()));
+        } else {
+            self.moe_calm_since.set(None);
         }
     }
 
@@ -1022,6 +1079,7 @@ impl<E: PartHost> PooledSessions<E> {
     fn sync_allocated_cells(&self) {
         self.park_telemetry
             .set_allocated_cells(self.pool.total().saturating_sub(self.pool.free()));
+        self.update_moe_calm_clock(Instant::now());
     }
 
     fn map_alloc_err<T>(&self, result: Result<T>) -> Result<T> {
@@ -1411,9 +1469,12 @@ impl<E: PartHost> PooledSessions<E> {
             let deficit_bytes = cell_deficit_bytes.max(vram_deficit_bytes);
             if deficit_bytes > 0 && self.step.would_reclaim_for_demand(deficit_bytes, false) {
                 self.invalidate_all_graphs();
-                let ((unlocked_cells, _net_bytes), partial_err) = self
+                let ((unlocked_cells, net_bytes), partial_err) = self
                     .step
                     .reclaim_experts_for_demand(deficit_bytes, self.pool.free(), false)?;
+                if unlocked_cells > 0 || net_bytes > 0 {
+                    self.moe_calm_since.set(None);
+                }
                 if unlocked_cells > 0 {
                     self.pool.grow_total(unlocked_cells);
                     self.ceiling = self.pool.total().min(self.max_pool_ceiling);
@@ -2292,13 +2353,18 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
     }
 
     fn background_pending(&self) -> bool {
-        ExecutorOps::background_pending(&self.step) || self.has_expired_warm_idle(Instant::now())
+        let now = Instant::now();
+        ExecutorOps::background_pending(&self.step)
+            || self.has_expired_warm_idle(now)
+            || self
+                .moe_restore_cooldown_remaining(now)
+                .is_some_and(|rem| rem.is_zero())
     }
 
     fn next_background_wait(&self) -> Option<Duration> {
+        let now = Instant::now();
         let step_wait = ExecutorOps::next_background_wait(&self.step);
         let warm_wait = if self.effective_park_mode() == SessionParkMode::Auto {
-            let now = Instant::now();
             self.warm_idle
                 .iter()
                 .map(|e| {
@@ -2309,12 +2375,11 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         } else {
             None
         };
-        match (step_wait, warm_wait) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        let restore_wait = self.moe_restore_cooldown_remaining(now);
+        [step_wait, warm_wait, restore_wait]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn background_step(&mut self) {
@@ -4564,9 +4629,33 @@ mod tests {
             "both inactive and active session part graphs must be invalidated before bank mutation (s1={s1_inval}, s2={s2_inval})"
         );
 
-        // 3. Drop s3 (returning its cells) -> background slack restoration shrinks pool back to base!
+        // 3. Calm-watermark + continuous cooldown + backoff anti-spin checks:
+        // While s1+s2+s3 remain active (>60% of base_total), even ZERO cooldown must NOT restore!
+        engine.set_moe_restore_cooldown(Duration::ZERO);
+        ExecutorOps::background_step(&mut engine);
+        assert!(
+            engine.step.evicted_cells > 0,
+            "calm watermark (>60% live cells) must block restoration even with zero cooldown"
+        );
+        // Restore default 15s cooldown, then drop s3 (live drops below 60%): cooldown holds!
+        engine.set_moe_restore_cooldown(Duration::from_secs(15));
         drop(s3);
         engine.reclaim();
+        assert!(
+            !ExecutorOps::background_pending(&engine),
+            "within sustained-calm cooldown, background_pending must stay false"
+        );
+        assert!(
+            ExecutorOps::next_background_wait(&engine).is_some_and(|w| !w.is_zero()),
+            "next_background_wait must report remaining calm cooldown"
+        );
+        ExecutorOps::background_step(&mut engine);
+        assert!(
+            engine.step.evicted_cells > 0,
+            "anti-thrash cooldown must prevent immediate ping-pong restore right after eviction"
+        );
+        // Once sustained calm cooldown elapses, background slack restoration shrinks pool back to base!
+        engine.set_moe_restore_cooldown(Duration::ZERO);
         ExecutorOps::background_step(&mut engine);
         assert_eq!(
             engine.step.evicted_cells, 0,
@@ -4914,9 +5003,10 @@ mod tests {
             "pressure above base pool must evict >64 MiB and expand CellPool (rep={rep_evicted:?})"
         );
 
-        // Drop s2 so all extra cells are free -> slack restoration MUST reach 0 evicted experts
-        // and shrink CellPool back to `base_total` without stranding the last >64 MiB!
+        // Drop s2 so all extra cells are free -> once calm cooldown elapses, slack restoration
+        // MUST reach 0 evicted experts and shrink CellPool back to `base_total` without stranding!
         drop(s2);
+        engine.set_moe_restore_cooldown(Duration::ZERO);
         engine.reclaim();
         ExecutorOps::background_step(&mut engine);
         let rep_restored = engine.step.controller.report();
