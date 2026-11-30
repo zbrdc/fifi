@@ -59,6 +59,7 @@ crate::family::switch_table::switch_table! {
         PrefillDeviceBanked = "FIFI_INKLING_CUDA_PREFILL_DEVICE_BANKED", true;
         PrefillEventSync = "FIFI_INKLING_CUDA_PREFILL_EVENT_SYNC", true;
         PrefillUnifiedWalk = "FIFI_INKLING_CUDA_PREFILL_UNIFIED_WALK", true;
+        PrefillDeviceConv = "FIFI_INKLING_CUDA_PREFILL_DEVICE_CONV", true;
         PrefillResidentQuery = "FIFI_INKLING_CUDA_PREFILL_RESIDENT_QUERY", true;
         PrefillReuseExpertStage = "FIFI_INKLING_CUDA_PREFILL_REUSE_EXPERT_STAGE", true;
         PrefillRouterInputReuse = "FIFI_INKLING_CUDA_PREFILL_ROUTER_INPUT_REUSE", true;

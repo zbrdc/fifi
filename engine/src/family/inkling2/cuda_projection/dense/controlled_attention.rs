@@ -50,6 +50,7 @@ struct ControlledPlan<'a, const N: usize> {
     workspace: DeviceRange<'a>,
     health: DeviceRange<'a>,
     readback: DeviceRange<'a>,
+    host_out: Option<DeviceRange<'a>>,
     side: Option<DeviceRange<'a>>,
     host_widths: [usize; N],
 }
@@ -251,6 +252,77 @@ impl DenseStep {
         Ok(Some((host, side, deferred.is_some())))
     }
 
+    /// Deferred single-stream variant of [`Self::controlled_attention_device_batch_on`]: keeps
+    /// BOTH non-`keep` outputs (e.g. Global dynamic K/V conv taps) and `keep` sidecar rows on the
+    /// device and copies `plan.health` (`3 * count` floats) D2D into `health_dst`, with zero D2H
+    /// copy and zero host synchronization. Returns `(host_out_range, side_range)`.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub(in crate::family::inkling2::cuda_projection) fn controlled_attention_device_batch_deferred_on<
+        'a,
+        const N: usize,
+    >(
+        &'a self,
+        context: &CudaContext,
+        stream: &DeviceStream,
+        (rows, (first, count)): (&ControlledRows<'_>, (usize, usize)),
+        controllers: [ControllerWeights<'a>; 3],
+        weights: [Option<ResidentProjection<'a>>; N],
+        (eps, arithmetic, keep): (f32, Arithmetic, &[usize]),
+        health_dst: DeviceRange<'_>,
+    ) -> Result<Option<(Option<DeviceRange<'a>>, Option<DeviceRange<'a>>)>, EngError> {
+        let ControlledRows {
+            pairs,
+            gammas,
+            health,
+            rows: total,
+            hidden,
+            gate_eps,
+        } = *rows;
+        if count == 0
+            || first.checked_add(count).is_none_or(|end| end > total)
+            || pairs.bytes() != 3 * total * 2 * hidden * size_of::<f32>()
+            || health.bytes() != 3 * total * 2 * size_of::<f32>()
+            || health_dst.bytes() != 3 * count * size_of::<f32>()
+            || gammas
+                .iter()
+                .any(|g| g.bytes() != hidden * size_of::<f32>())
+        {
+            return Err(bad("invalid device CUDA controlled attention rows"));
+        }
+        let Some(plan) = self.controlled_plan([count, hidden], controllers, weights, keep)? else {
+            return Ok(None);
+        };
+        let m = count;
+        let words = size_of::<f32>();
+        let queued = (|| {
+            for (role, gamma) in gammas.iter().enumerate() {
+                let rows_at = role * total + first;
+                context.inkling_prepare_controller(
+                    stream,
+                    [
+                        pairs.slice(rows_at * 2 * hidden * words, m * 2 * hidden * words)?,
+                        *gamma,
+                        self.range(
+                            Slot::Output,
+                            plan.gates + role * m * 3 * hidden,
+                            m * 3 * hidden,
+                        )?,
+                        self.range(Slot::Output, role * m * 2 * hidden, m * 2 * hidden)?,
+                        health.slice(rows_at * 2 * words, m * 2 * words)?,
+                    ],
+                    ([hidden, m], gate_eps),
+                )?;
+            }
+            self.enqueue_controlled_on(context, stream, &plan, (eps, arithmetic))?;
+            context.copy_device(stream, plan.health, health_dst)
+        })();
+        if let Err(err) = queued {
+            let _ = stream.synchronize();
+            return Err(err);
+        }
+        Ok(Some((plan.host_out, plan.side)))
+    }
+
     #[allow(clippy::type_complexity)]
     fn controlled_attention_device_batch_impl<'a, const N: usize>(
         &'a self,
@@ -387,6 +459,9 @@ impl DenseStep {
         let ld_host: usize = host_widths.iter().sum();
         let ld_side: usize = side_widths.iter().sum();
         let side_at = out_at + m * ld_host;
+        let host_out = (ld_host != 0)
+            .then(|| range(out_at, m * ld_host))
+            .transpose()?;
         let side = (ld_side != 0)
             .then(|| range(side_at, m * ld_side))
             .transpose()?;
@@ -430,6 +505,7 @@ impl DenseStep {
             workspace,
             health,
             readback,
+            host_out,
             side,
             host_widths,
         }))

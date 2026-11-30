@@ -409,6 +409,58 @@ impl Visit<'_> {
         }
         Ok(())
     }
+
+    /// Deferred single-stream variant of [`Self::execute_device_on`]: copies the `3 * rows`
+    /// controller health words D2D into `health_dst` instead of queueing a per-visit pinned copy
+    /// and host verification.
+    pub(super) fn execute_device_deferred_on(
+        self,
+        forward: &CpuForward,
+        rows: usize,
+        deferred: DeferredRoute<'_>,
+        fill: impl FnOnce([DeviceRange<'_>; 2]) -> Result<(), EngError>,
+        destination: DeviceRange<'_>,
+        health_dst: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let Visit {
+            physical,
+            weights,
+            controller,
+            scratch,
+            router,
+            bias,
+            experts,
+            caps,
+            ..
+        } = self;
+        let control = forward.phase_span(Work::Controller);
+        fill(scratch.inputs(rows)?)?;
+        let activations = {
+            let _span = forward.phase_span(Work::MlpControlProject);
+            controller.run_written_deferred_on(
+                scratch,
+                deferred.stream,
+                rows,
+                (MIX_EPS, forward.math.rms_norm_eps),
+                health_dst,
+            )?
+        };
+        drop(control);
+        let route = Route {
+            physical,
+            weights,
+            router: &router,
+            bias: &bias,
+            experts: &experts,
+            caps,
+        };
+        if let Err(err) = route.dispatch_deferred(forward, rows, activations, destination, deferred)
+        {
+            let _ = deferred.stream.synchronize();
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 /// What routing and expert dispatch read of an admitted visit.

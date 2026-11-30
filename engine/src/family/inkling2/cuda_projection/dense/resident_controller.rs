@@ -257,6 +257,34 @@ impl ResidentController {
         Ok(())
     }
 
+    /// Deferred single-stream variant of [`Self::run_written_on`]: enqueues controller compute
+    /// on `stream` and copies the `3 * rows` health words device-to-device into `health_dst`,
+    /// avoiding any per-visit pinned transfer or host sync.
+    pub(in crate::family::inkling2::cuda_projection) fn run_written_deferred_on(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        weights: ControllerWeights<'_>,
+        rows: usize,
+        eps: (f32, f32),
+        health_dst: DeviceRange<'_>,
+    ) -> Result<DeviceRange<'_>, EngError> {
+        self.check(weights, rows, eps)?;
+        let h = self.plan.width;
+        let health = words(&self.output, rows * h, 3 * rows)?;
+        if health_dst.bytes() != health.bytes() {
+            return Err(bad("incorrect resident Inkling prefill controller health extent"));
+        }
+        if let Err(err) = self
+            .enqueue_on(ctx, stream, weights, rows, eps)
+            .and_then(|()| ctx.copy_device(stream, health, health_dst))
+        {
+            let _ = stream.synchronize();
+            return Err(err);
+        }
+        words(&self.output, 0, rows * h)
+    }
+
     /// [`Self::run`] of the `rows` pairs a device producer wrote into [`Self::inputs`]; the
     /// producer's stream must have finished them.
     pub(in crate::family::inkling2::cuda_projection) fn run_written(

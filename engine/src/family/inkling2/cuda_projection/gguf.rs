@@ -211,6 +211,17 @@ impl ResidentMlpController<'_> {
     ) -> Result<DeviceRange<'a>, EngError> {
         scratch.run_written_on(self.context, stream, self.weights, rows, eps)
     }
+
+    pub(in crate::family::inkling2) fn run_written_deferred_on<'a>(
+        &self,
+        scratch: &'a mut ResidentController,
+        stream: &DeviceStream,
+        rows: usize,
+        eps: (f32, f32),
+        health_dst: DeviceRange<'_>,
+    ) -> Result<DeviceRange<'a>, EngError> {
+        scratch.run_written_deferred_on(self.context, stream, self.weights, rows, eps, health_dst)
+    }
 }
 
 pub(in crate::family::inkling2) struct AttentionControllers<'a> {
@@ -396,6 +407,57 @@ impl AttentionControllers<'_> {
             } else {
                 consumed?;
             }
+        }
+        Ok(true)
+    }
+
+    /// Deferred single-stream [`Self::grouped_chained_device_tiles_on`]: keeps both non-`keep`
+    /// outputs and sidecar rows on the device and copies each tile's `3 * count` controller-norm
+    /// health words D2D into `health_dst`, with zero per-tile D2H copy or host synchronization.
+    #[allow(clippy::type_complexity)]
+    pub(in crate::family::inkling2) fn grouped_chained_device_tiles_deferred_on<const N: usize>(
+        &self,
+        stream: &DeviceStream,
+        rows: &ControlledRows<'_>,
+        requests: [Option<Projection<'_>>; N],
+        (eps, keep): (f32, &[usize]),
+        health_dst: DeviceRange<'_>,
+        mut consume: impl FnMut(
+            usize,
+            usize,
+            Option<DeviceRange<'_>>,
+            DeviceRange<'_>,
+        ) -> Result<(), EngError>,
+    ) -> Result<bool, EngError> {
+        if rows.hidden != self.shape[1] {
+            return Ok(false);
+        }
+        if health_dst.bytes() != 3 * rows.rows * size_of::<f32>() {
+            return Err(bad("incorrect CUDA controlled attention health extent"));
+        }
+        let Some((controllers, weights, step, capacity)) =
+            self.chained_admission(requests, rows.rows, keep)?
+        else {
+            return Ok(false);
+        };
+        let arithmetic = grouped_controller_arithmetic::select();
+        let words = size_of::<f32>();
+        for first in (0..rows.rows).step_by(capacity) {
+            let count = (rows.rows - first).min(capacity);
+            let tile_health = health_dst.slice(3 * first * words, 3 * count * words)?;
+            let (host_out, side) = step
+                .controlled_attention_device_batch_deferred_on(
+                    &self.cuda.context,
+                    stream,
+                    (rows, (first, count)),
+                    controllers,
+                    weights,
+                    (eps, arithmetic, keep),
+                    tile_health,
+                )?
+                .ok_or_else(|| bad("admitted CUDA controlled attention batch declined"))?;
+            let side = side.ok_or_else(|| bad("missing resident Inkling query tile"))?;
+            consume(first, count, host_out, side)?;
         }
         Ok(true)
     }

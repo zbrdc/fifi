@@ -88,6 +88,44 @@ pub(in crate::family::inkling2) struct QueryClip<'a> {
     pub log: Option<LogScale>,
 }
 
+/// Device-resident query clip parameters: `[q_scale | rel_scale]` already uploaded on device.
+#[derive(Clone, Copy)]
+pub(in crate::family::inkling2) struct DeviceQueryClip<'a> {
+    pub scales: DeviceRange<'a>,
+    pub limits: [f32; 2],
+    pub log: Option<LogScale>,
+}
+
+/// Device-resident K/V preparation inputs for a deferred single-stream attention sub-tile.
+#[derive(Clone, Copy)]
+pub(in crate::family::inkling2) struct DeviceKvPrep<'a> {
+    pub kv_heads: usize,
+    pub history_len: usize,
+    /// Right-aligned, oldest-first K then V raw history (`2 * 3 * kv_bytes`).
+    pub history: DeviceRange<'a>,
+    /// Pre-resolved static K then V conv weights (`2 * 4 * kv_bytes`).
+    pub weights: DeviceRange<'a>,
+    /// Per-row dynamic K then V tap projections for Global visits (`count * 2 * 4 * kv_heads * 4`).
+    pub coefficients: Option<DeviceRange<'a>>,
+    /// Scratch (`>= 2 * 2 * kv_bytes`) for non-overlapping history shift when `count < 3`.
+    pub shift_scratch: DeviceRange<'a>,
+    pub limit: f32,
+    pub eps: f32,
+}
+
+/// All device-resident inputs for one deferred single-stream attention sub-tile.
+pub(in crate::family::inkling2) struct DeferredAttnTile<'a> {
+    pub count: usize,
+    pub side: DeviceRange<'a>,
+    pub query: DeviceQueryClip<'a>,
+    pub kv: DeviceKvPrep<'a>,
+    pub history: History<'a>,
+    pub projection: &'a OutputProjection<'a>,
+    pub conv_weights: DeviceRange<'a>,
+    pub external_out: &'a DeviceBuffer,
+    pub sticky_status: DeviceRange<'a>,
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::family::inkling2) struct Sidecar<'a> {
     pub range: DeviceRange<'a>,
@@ -195,6 +233,29 @@ impl PrefillConv {
         read_convolved: bool,
         external_out: Option<&'a DeviceBuffer>,
     ) -> Result<ResidentOutput<'a>, EngError> {
+        let weights = self.weights.range(0, self.weights.bytes())?;
+        self.destination_with(count, read_convolved, weights, external_out)
+    }
+
+    fn destination_device<'a>(
+        &'a self,
+        count: usize,
+        external_weights: DeviceRange<'a>,
+        external_out: &'a DeviceBuffer,
+    ) -> Result<ResidentOutput<'a>, EngError> {
+        if external_weights.bytes() != PrepShape::TAPS * self.stride {
+            return Err(bad("incorrect external CUDA prefill convolution weights extent"));
+        }
+        self.destination_with(count, false, external_weights, Some(external_out))
+    }
+
+    fn destination_with<'a>(
+        &'a self,
+        count: usize,
+        read_convolved: bool,
+        weights: DeviceRange<'a>,
+        external_out: Option<&'a DeviceBuffer>,
+    ) -> Result<ResidentOutput<'a>, EngError> {
         if count == 0 || count > self.rows - self.written {
             return Err(bad("CUDA prefill convolution exceeds admitted rows"));
         }
@@ -209,7 +270,7 @@ impl PrefillConv {
                 planes: [
                     self.raw
                         .range(self.written * self.stride, Self::PAST * self.stride)?,
-                    self.weights.range(0, self.weights.bytes())?,
+                    weights,
                     convolved_buf
                         .range(self.written * self.stride, count * self.stride)?,
                 ],
@@ -480,19 +541,30 @@ impl Layout {
         side: Option<&Sidecar<'a>>,
         row: usize,
     ) -> Result<[DeviceRange<'a>; 6], EngError> {
-        let mut side_at = side.map_or(0, |s| s.range.offset()) + row * self.side_stride();
+        self.row_inputs_range(work, offsets, widths, side.map(|s| s.range), row)
+    }
+
+    fn row_inputs_range<'a>(
+        self,
+        work: &'a DeviceBuffer,
+        offsets: [usize; 8],
+        widths: [usize; 6],
+        side: Option<DeviceRange<'a>>,
+        row: usize,
+    ) -> Result<[DeviceRange<'a>; 6], EngError> {
+        let mut side_at = side.map_or(0, |s| s.offset()) + row * self.side_stride();
         let side_slots = self.side_slots();
         let mut next = |i: usize| {
             if side_slots[i] {
                 let side = side.ok_or_else(|| bad("missing CUDA attention sidecar"))?;
-                let relative_at = side_at - side.range.offset();
+                let relative_at = side_at - side.offset();
                 if relative_at
                     .checked_add(widths[i])
-                    .is_none_or(|end| end > side.range.bytes())
+                    .is_none_or(|end| end > side.bytes())
                 {
                     return Err(bad("incorrect CUDA attention sidecar extent"));
                 }
-                let range = side.range.buffer().range(side_at, widths[i]);
+                let range = side.buffer().range(side_at, widths[i]);
                 side_at += self.resident[i];
                 range
             } else {
@@ -612,6 +684,93 @@ impl ResidentAttention {
         }
     }
 
+    /// Pre-verifies and reserves two device-conv buffer sets (full `raw`, 4-byte placeholders for
+    /// external `convolved`, `weights`, and sticky `status`) in `self.conv_pool` within
+    /// `DEVICE_HEADROOM` before a deferred unified walk advances any causal state.
+    pub(in crate::family::inkling2) fn prewarm_prefill_conv_device(
+        &self,
+        context: &CudaContext,
+        shape: [usize; 2],
+    ) -> Result<bool, EngError> {
+        let [rows, width] = shape;
+        let Some([plane, past, _, _, _]) = (OutputConvShape {
+            rows,
+            width,
+            history: 0,
+        })
+        .words() else {
+            return Ok(false);
+        };
+        let sizes = [4 * (plane + past), 4, 4, 4];
+        let Some(first) = self
+            .conv_pool
+            .take_or_allocate(context, sizes, DEVICE_HEADROOM)?
+        else {
+            return Ok(false);
+        };
+        match self
+            .conv_pool
+            .take_or_allocate(context, sizes, DEVICE_HEADROOM)?
+        {
+            Some(second) => {
+                self.conv_pool.put(first);
+                self.conv_pool.put(second);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Admits a whole-visit convolution plane seeded device-to-device from `prior` (`3 * width`
+    /// floats, right-aligned oldest-first) with zero host upload. Filter weights, output plane,
+    /// and sticky status are supplied externally by the caller.
+    pub(in crate::family::inkling2) fn admit_prefill_conv_device(
+        &self,
+        context: &CudaContext,
+        shape: [usize; 2],
+        initial: usize,
+        prior: DeviceRange<'_>,
+    ) -> Result<Option<PrefillConv>, EngError> {
+        let [rows, width] = shape;
+        let Some([plane, past, _, _, _]) = (OutputConvShape {
+            rows,
+            width,
+            history: initial,
+        })
+        .words() else {
+            return Ok(None);
+        };
+        if prior.bytes() != 4 * past {
+            return Err(bad("invalid device CUDA prefill convolution history extent"));
+        }
+        let sizes = [4 * (plane + past), 4, 4, 4];
+        let Some([raw, convolved, kernel, status]) =
+            self.conv_pool
+                .take_or_allocate(context, sizes, DEVICE_HEADROOM)?
+        else {
+            return Ok(None);
+        };
+        // Recycled buffers may still have an in-flight D2D tail copy on `self.stream`; drain
+        // before dropping them if seeding fails.
+        if let Err(err) = raw
+            .range(0, 4 * past)
+            .and_then(|dst| context.copy_device(&self.stream, prior, dst))
+        {
+            let _ = self.stream.synchronize();
+            return Err(err);
+        }
+        Ok(Some(PrefillConv {
+            raw,
+            convolved,
+            weights: kernel,
+            status,
+            stride: 4 * width,
+            initial,
+            rows,
+            written: 0,
+        }))
+    }
+
     fn admit_prefill_conv_inner(
         &self,
         context: &CudaContext,
@@ -708,6 +867,312 @@ impl ResidentAttention {
         Ok(())
     }
 
+    /// Fully device-resident, zero-sync single-stream attention + output projection + output
+    /// convolution sub-tile: reads query scales, K/V weights, K/V history, and optional global
+    /// dynamic taps directly from device memory, updates `kv.history` device-to-device on
+    /// `self.stream`, writes convolved rows into `tile.external_out`, and ORs all error flags
+    /// into `tile.sticky_status`.
+    pub(in crate::family::inkling2) fn step_prefill_conv_deferred(
+        &self,
+        context: &CudaContext,
+        slot: usize,
+        tile_in: DeferredAttnTile<'_>,
+        conv: &mut PrefillConv,
+    ) -> Result<(), EngError> {
+        let visit = self.visits[slot];
+        let keep = projection_side(true, true);
+        let layout = Layout::new(visit.shape, Some(tile_in.projection.rows), keep)
+            .ok_or_else(|| bad("invalid CUDA relative attention batch layout"))?;
+        let count = tile_in.count;
+        let position = tile_in.history.position;
+        if count == 0
+            || count > layout.capacity(self.query_tiles)
+            || position
+                .checked_add(count - 1)
+                .is_none_or(|last| last > POS_MAX as usize)
+        {
+            return Err(bad("invalid CUDA relative attention batch extent"));
+        }
+        if count.checked_mul(layout.side_stride()) != Some(tile_in.side.bytes()) {
+            return Err(bad("incorrect CUDA attention sidecar extent"));
+        }
+        if tile_in.sticky_status.bytes() != 4 * count {
+            return Err(bad("incorrect CUDA attention sticky status extent"));
+        }
+        if tile_in.query.scales.bytes() != layout.scales {
+            return Err(bad("incorrect CUDA attention query scale extent"));
+        }
+        let kv = tile_in.kv;
+        let kv_bytes = layout.resident[1];
+        let kv_width = kv_bytes / size_of::<f32>();
+        let past_rows = PrepShape::TAPS - 1;
+        let [_, tap_words] = layout.kv_prep_words();
+        if !layout.raw_kv
+            || kv.kv_heads * PrepShape::WIDTH != kv_width
+            || kv.history_len > past_rows
+            || kv.history.bytes() != 2 * past_rows * kv_bytes
+            || kv.weights.bytes() != 2 * PrepShape::TAPS * kv_bytes
+            || kv
+                .coefficients
+                .is_some_and(|c| c.bytes() != count * 4 * tap_words)
+            || kv.shift_scratch.bytes() < 2 * (past_rows - 1) * kv_bytes
+        {
+            return Err(bad("incorrect device CUDA K/V preparation inputs"));
+        }
+        let tile = if self.query_tiles {
+            let tile = RelativeAttentionTile {
+                first: position,
+                count,
+                input_stride: layout.input,
+                query_stride: layout.side_stride(),
+                side_stride: layout.side_stride(),
+            };
+            tile.region_bytes_for(visit.shape, visit.kv_format)
+                .map(|bytes| (tile, bytes))
+        } else {
+            None
+        };
+        if tile.is_some() {
+            context.ensure_uncaptured("an Inkling attention prefill tile")?;
+            context.check_launch_stream(&self.stream)?;
+        }
+        let mut workspace = self.prefill.borrow_mut();
+        let work = workspace
+            .as_mut()
+            .ok_or_else(|| bad("CUDA relative attention batch lacks workspace"))?;
+        let destination =
+            conv.destination_device(count, tile_in.conv_weights, tile_in.external_out)?;
+        destination.validate(work, layout, count)?;
+        let empty = Row {
+            query: &[],
+            key: &[],
+            value: &[],
+            relative: &[],
+            sinks: &[],
+            gates: &[],
+        };
+        let mut offsets = Vec::with_capacity(count);
+        for i in 0..count {
+            let row = empty
+                .device_offsets(visit.shape, i * layout.input, layout.side_slots())?
+                .ok_or_else(|| bad("deferred CUDA attention tile requires device K/V rows"))?;
+            offsets.push(row);
+        }
+        let prep_at = count * layout.input;
+        let dynamic_taps_bytes = kv
+            .coefficients
+            .map_or(0, |c| kv.weights.bytes() + c.bytes());
+        let attention_at = (prep_at + dynamic_taps_bytes).next_multiple_of(PROJECTION_ALIGN);
+        let device = &work.device;
+        let score_row = |i: usize, bytes: [usize; 12]| {
+            let [out, _, _, status, q, k, v, rel, _, sinks, gates, pos] = bytes;
+            Ok::<_, EngError>(relative::ScoreRow {
+                rows: relative::Scored::from_order(layout.row_inputs_range(
+                    device,
+                    offsets[i],
+                    [q, k, v, rel, sinks, gates],
+                    Some(tile_in.side),
+                    i,
+                )?),
+                pos: device.range(offsets[i][6], pos)?,
+                status: tile_in.sticky_status.slice(4 * i, status)?,
+                out: device.range(attention_at + i * layout.attention, out)?,
+            })
+        };
+        self.invalidate_local_aux(slot);
+        let mut state = self.state.borrow_mut();
+        let cursor = state.next_position[slot].take();
+        self.restore_rows(
+            visit,
+            &tile_in.history,
+            cursor.filter(|&cursor| cursor == position),
+            &mut state.encoded,
+        )?;
+        let queued = (|| -> Result<(), EngError> {
+            let taps_range = match kv.coefficients {
+                Some(coeffs) => {
+                    context.copy_device(
+                        &self.stream,
+                        kv.weights,
+                        device.range(prep_at, kv.weights.bytes())?,
+                    )?;
+                    context.copy_device(
+                        &self.stream,
+                        coeffs,
+                        device.range(prep_at + kv.weights.bytes(), coeffs.bytes())?,
+                    )?;
+                    device.range(prep_at, dynamic_taps_bytes)?
+                }
+                None => kv.weights,
+            };
+            let query = Some(relative::QueryClipRows {
+                shape: visit.shape,
+                rows: count,
+                raw_kv_bytes: layout.resident[1] + layout.resident[2],
+                limits: tile_in.query.limits,
+                log: tile_in.query.log.map(|log| (log, position)),
+                side: tile_in.side,
+                scales: tile_in.query.scales,
+                status: tile_in.sticky_status,
+            });
+            let [k_at, v_at, pos_at] = [offsets[0][1], offsets[0][2], offsets[0][6]];
+            let kv_prep = Some(relative::KvPrepRows {
+                shape: KvPrepShape {
+                    rows: count,
+                    kv_heads: kv.kv_heads,
+                    history: kv.history_len,
+                    dynamic: kv.coefficients.is_some(),
+                    raw_stride: layout.side_stride() / 4,
+                    raw: [layout.resident[0] / 4, (layout.resident[0] + kv_bytes) / 4],
+                    out_stride: layout.input / 4,
+                    out: [k_at / 4, v_at / 4],
+                    positions: Some((pos_at / 4, position)),
+                    limit: kv.limit,
+                    eps: kv.eps,
+                },
+                raw: tile_in.side,
+                history: kv.history,
+                taps: taps_range,
+                out: device.range(0, count * layout.input)?,
+                status: tile_in.sticky_status,
+            });
+            relative::prep_rows(
+                context,
+                &self.stream,
+                relative::PrepRows { query, kv: kv_prep },
+            )?;
+            // Update the visit's device-resident K/V history in place on this stream after
+            // `relative_prep_rows` has read it and before the next projection tile reuses `side`.
+            let stride = layout.side_stride();
+            let k_off = layout.resident[0];
+            let v_off = k_off + kv_bytes;
+            if count >= past_rows {
+                for j in 0..past_rows {
+                    let r = count - past_rows + j;
+                    context.copy_device(
+                        &self.stream,
+                        tile_in.side.slice(r * stride + k_off, kv_bytes)?,
+                        kv.history.slice(j * kv_bytes, kv_bytes)?,
+                    )?;
+                    context.copy_device(
+                        &self.stream,
+                        tile_in.side.slice(r * stride + v_off, kv_bytes)?,
+                        kv.history.slice((past_rows + j) * kv_bytes, kv_bytes)?,
+                    )?;
+                }
+            } else {
+                let keep_rows = past_rows - count;
+                let keep_bytes = keep_rows * kv_bytes;
+                let k_scratch = kv.shift_scratch.slice(0, keep_bytes)?;
+                let v_scratch = kv.shift_scratch.slice(keep_bytes, keep_bytes)?;
+                context.copy_device(
+                    &self.stream,
+                    kv.history.slice(count * kv_bytes, keep_bytes)?,
+                    k_scratch,
+                )?;
+                context.copy_device(
+                    &self.stream,
+                    k_scratch,
+                    kv.history.slice(0, keep_bytes)?,
+                )?;
+                context.copy_device(
+                    &self.stream,
+                    kv.history.slice((past_rows + count) * kv_bytes, keep_bytes)?,
+                    v_scratch,
+                )?;
+                context.copy_device(
+                    &self.stream,
+                    v_scratch,
+                    kv.history.slice(past_rows * kv_bytes, keep_bytes)?,
+                )?;
+                for j in 0..count {
+                    context.copy_device(
+                        &self.stream,
+                        tile_in.side.slice(j * stride + k_off, kv_bytes)?,
+                        kv.history.slice((keep_rows + j) * kv_bytes, kv_bytes)?,
+                    )?;
+                    context.copy_device(
+                        &self.stream,
+                        tile_in.side.slice(j * stride + v_off, kv_bytes)?,
+                        kv.history
+                            .slice((past_rows + keep_rows + j) * kv_bytes, kv_bytes)?,
+                    )?;
+                }
+            }
+            let scored = match tile {
+                Some((tile, bytes)) => relative::ScoredRows::Tile {
+                    tile,
+                    row: Box::new(score_row(0, bytes)?),
+                },
+                None => {
+                    let bytes = visit.shape.region_bytes_for(visit.kv_format).unwrap();
+                    let calls = (0..count)
+                        .map(|i| score_row(i, bytes))
+                        .collect::<Result<_, _>>()?;
+                    relative::ScoredRows::PerRow(calls)
+                }
+            };
+            let rings = visit.rings(&self.arena, None)?;
+            relative::attend_rows(
+                context,
+                &self.stream,
+                relative::AttendRows { rings, scored },
+            )?;
+            q8_row_reuse::project_prompt(
+                context,
+                &self.stream,
+                &self.tensor_core,
+                &[DenseGemvCall {
+                    shape: DenseGemvShape::packed(
+                        count,
+                        tile_in.projection.rows,
+                        layout.attention / 4,
+                    ),
+                    dtype: tile_in.projection.dtype,
+                    w: tile_in.projection.weight,
+                    x: device.range(attention_at, count * layout.attention)?,
+                    y: destination.raw,
+                }],
+                q8_row_reuse::Exact::Output,
+            )?;
+            let convolution = destination
+                .convolution
+                .expect("prefill convolution destination");
+            let [past, weight, output] = convolution.planes;
+            conv::rows(
+                context,
+                &self.stream,
+                conv::Variant::Residual,
+                OutputConvShape {
+                    rows: count,
+                    width: layout.output / 4,
+                    history: convolution.history,
+                },
+                conv::Rows::from_planes([
+                    destination.raw,
+                    past,
+                    weight,
+                    output,
+                    tile_in.sticky_status,
+                ]),
+            )?;
+            Ok(())
+        })();
+        if let Err(err) = queued {
+            let _ = self.stream.synchronize();
+            return Err(err);
+        }
+        state.next_position[slot] = Some(position + count);
+        conv.written += count;
+        if tile.is_some() {
+            static TILED: std::sync::Once = std::sync::Once::new();
+            TILED.call_once(|| eprintln!("Inkling CUDA used relative attention query tiles"));
+        }
+        static USED: std::sync::Once = std::sync::Once::new();
+        USED.call_once(|| eprintln!("Inkling CUDA used batched relative attention"));
+        Ok(())
+    }
+
     /// Queues the expert output convolution on the attention stream and records `conv_done`
     /// without synchronizing the host. The caller must check `conv`'s status before publishing
     /// dependent state via [`Self::finish_prefill_conv_tails_checked`].
@@ -731,6 +1196,97 @@ impl ResidentAttention {
         external_out: &DeviceBuffer,
     ) -> Result<(), EngError> {
         self.enqueue_prefill_expert_conv_inner(context, conv, Some(external_out))
+    }
+
+    /// Deferred single-stream expert convolution: reads `conv_weights` from device constants,
+    /// writes directly into `external_out`, and ORs row errors into chunk-level `sticky_status`
+    /// with zero per-visit zeroing or sync.
+    pub(in crate::family::inkling2) fn enqueue_prefill_expert_conv_deferred(
+        &self,
+        context: &CudaContext,
+        conv: &mut PrefillConv,
+        conv_weights: DeviceRange<'_>,
+        external_out: &DeviceBuffer,
+        sticky_status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        if sticky_status.bytes() != conv.rows * 4 {
+            return Err(bad("incorrect CUDA expert convolution sticky status extent"));
+        }
+        let destination = conv.destination_device(conv.rows, conv_weights, external_out)?;
+        let convolution = destination
+            .convolution
+            .expect("prefill convolution destination");
+        let [past, weight, output] = convolution.planes;
+        conv::rows(
+            context,
+            &self.stream,
+            conv::Variant::Residual,
+            OutputConvShape {
+                rows: conv.rows,
+                width: conv.stride / 4,
+                history: convolution.history,
+            },
+            conv::Rows::from_planes([destination.raw, past, weight, output, sticky_status]),
+        )?;
+        conv.written = conv.rows;
+        Ok(())
+    }
+
+    /// Deferred single-stream twin of [`Self::finish_prefill_conv_tails_on_stream`]: copies both
+    /// visits' updated 3-row raw tails device-to-device into `attn_dst` and `mlp_dst` on
+    /// `self.stream` and returns both buffer sets to `self.conv_pool` with zero host sync.
+    /// Safe only when every subsequent consumer runs on `self.stream` and chunk completion or
+    /// error synchronizes `self.stream` before returning.
+    pub(in crate::family::inkling2) fn finish_prefill_conv_tails_deferred(
+        &self,
+        context: &CudaContext,
+        attn_conv: PrefillConv,
+        mlp_conv: PrefillConv,
+        attn_dst: DeviceRange<'_>,
+        mlp_dst: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let queued = (|| -> Result<(), EngError> {
+            if attn_conv.written != attn_conv.rows || mlp_conv.written != mlp_conv.rows {
+                return Err(bad("incomplete CUDA prefill convolution visit"));
+            }
+            let attn_bytes = PrefillConv::PAST * attn_conv.stride;
+            let mlp_bytes = PrefillConv::PAST * mlp_conv.stride;
+            if attn_dst.bytes() != attn_bytes || mlp_dst.bytes() != mlp_bytes {
+                return Err(bad("incorrect device CUDA prefill convolution tail destination"));
+            }
+            // `raw[0..PAST]` held the right-aligned oldest-first initial history; slicing
+            // `raw[written..written + PAST]` always yields the exact updated right-aligned tail.
+            let attn_tail = attn_conv
+                .raw
+                .range(attn_conv.written * attn_conv.stride, attn_bytes)?;
+            let mlp_tail = mlp_conv
+                .raw
+                .range(mlp_conv.written * mlp_conv.stride, mlp_bytes)?;
+            context.copy_device(&self.stream, attn_tail, attn_dst)?;
+            context.copy_device(&self.stream, mlp_tail, mlp_dst)?;
+            Ok(())
+        })();
+        match queued {
+            Ok(()) => {
+                self.conv_pool.put([
+                    attn_conv.raw,
+                    attn_conv.convolved,
+                    attn_conv.weights,
+                    attn_conv.status,
+                ]);
+                self.conv_pool.put([
+                    mlp_conv.raw,
+                    mlp_conv.convolved,
+                    mlp_conv.weights,
+                    mlp_conv.status,
+                ]);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.stream.synchronize();
+                Err(err)
+            }
+        }
     }
 
     fn enqueue_prefill_expert_conv_inner(

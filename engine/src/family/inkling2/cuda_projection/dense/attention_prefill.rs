@@ -160,6 +160,33 @@ impl PrefillProjection<'_> {
         Ok((host, side))
     }
 
+    /// Single-stream device-only projection tile: keeps BOTH non-`keep` outputs (e.g. Global
+    /// dynamic K/V short-conv tap projections) and `keep` sidecar rows on the device on `stream`
+    /// with zero D2H copy and zero host synchronization. Returns `(non_keep_range, side_range)`.
+    #[allow(clippy::type_complexity)]
+    pub(in crate::family::inkling2) fn tile_device_all_on(
+        &self,
+        stream: &DeviceStream,
+        x: DeviceRange<'_>,
+        (rows, widths): (usize, [usize; 3]),
+        keep: &[usize],
+    ) -> Result<(Option<DeviceRange<'_>>, DeviceRange<'_>), EngError> {
+        let layout = Layout::with_widths(widths, self.weights, keep);
+        let (host_out, side) = self.step.project_group_tile_device_only(
+            self.context,
+            stream,
+            x,
+            rows,
+            self.weights,
+            &layout,
+            self.scratch,
+        )?;
+        Ok((
+            host_out,
+            side.ok_or_else(|| bad("missing Inkling attention sidecar"))?,
+        ))
+    }
+
     #[allow(clippy::type_complexity)]
     fn tile_from(
         &self,
@@ -459,6 +486,83 @@ impl DenseStep {
         // Either the stream was fenced on the host, left queued on the caller's unified stream,
         // or `sidecar_ready` was recorded behind the projection for cross-stream wait.
         Ok((values, side, ready_event))
+    }
+
+    /// Single-stream device-only twin of [`Self::project_group_tile`]: enqueues all projections
+    /// on `stream` with zero D2H readback and zero host synchronization, returning `(host_out, side)`.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn project_group_tile_device_only<'a, const N: usize>(
+        &'a self,
+        context: &CudaContext,
+        stream: &DeviceStream,
+        x: DeviceRange<'_>,
+        m: usize,
+        weights: [Option<ResidentProjection<'_>>; N],
+        layout: &Layout<N>,
+        scratch: Option<&'a DeviceBuffer>,
+    ) -> Result<(Option<DeviceRange<'a>>, Option<DeviceRange<'a>>), EngError> {
+        let ld_x: usize = layout.input.iter().sum();
+        if m == 0
+            || Some(x.bytes()) != m.checked_mul(ld_x * 4)
+            || weights
+                .iter()
+                .flatten()
+                .any(|p| layout.input.get(p.input) != Some(&p.weight.shape[1]))
+        {
+            return Err(bad("batched CUDA attention projection input shape differs"));
+        }
+        let ld_host: usize = layout.host.iter().sum();
+        let ld_side: usize = layout.side.iter().sum();
+        let side_at = m * ld_host;
+        let range = |offset, len| match scratch {
+            Some(buffer) => buffer.range(float_bytes(offset)?, float_bytes(len)?),
+            None => self.range(Slot::Output, offset, len),
+        };
+        let output = (ld_host > 0)
+            .then(|| range(0, m * ld_host))
+            .transpose()?;
+        let side = (ld_side > 0)
+            .then(|| range(side_at, m * ld_side))
+            .transpose()?;
+        let mut calls = Vec::with_capacity(N);
+        for (i, p) in weights
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.map(|p| (i, p)))
+        {
+            let [rows, cols] = p.weight.shape;
+            let (base, widths, ld_y) = if layout.side[i] > 0 {
+                (side_at, &layout.side, ld_side)
+            } else {
+                (0, &layout.host, ld_host)
+            };
+            let output_offset = base + widths[..i].iter().sum::<usize>();
+            let shape = DenseGemvShape {
+                m,
+                rows,
+                cols,
+                ld_x,
+                ld_y,
+            };
+            let need = dense_gemv_bytes(shape, p.dtype)?;
+            let input_offset: usize = layout.input[..p.input].iter().sum();
+            calls.push(DenseGemvCall {
+                shape,
+                dtype: p.dtype,
+                w: p.weight.codes.range(0, need.w)?,
+                x: x.slice(float_bytes(input_offset)?, need.x)?,
+                y: range(output_offset, need.y / size_of::<f32>())?,
+            });
+        }
+        let stage = Some(if layout.side.iter().any(|&n| n > 0) {
+            "qkv_sidecar"
+        } else {
+            "qkv"
+        });
+        finish_borrowed(stream, || {
+            self.project_prompt_group_on(context, stream, &calls, stage)
+        })?;
+        Ok((output, side))
     }
 }
 

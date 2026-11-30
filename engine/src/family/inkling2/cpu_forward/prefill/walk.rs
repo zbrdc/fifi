@@ -7,6 +7,7 @@
 //! `cudaEventRecord` / `cudaStreamWaitEvent` edges and zero per-visit MoE host syncs.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 
 use super::super::{
     ATTENTION_ROLES, MIX_EPS,
@@ -18,6 +19,7 @@ use super::{
     prefill_projection_batch_enabled, resident_mlp,
 };
 use crate::family::inkling2::{
+    cpu_attention::DeferredTile,
     cuda_projection::{
         DEVICE_HEADROOM,
         gguf::{
@@ -48,17 +50,32 @@ use crate::kernels::cuda::{
     resident::{
         depth_attention::{MAX_BLOCKS, MAX_STATES},
         embed::EMBED_MAX_TOKENS,
+        relative_prep::PrepShape,
     },
 };
 
 const WORD: usize = size_of::<f32>();
+const CONV_PAST: usize = PrepShape::TAPS - 1;
+
+#[derive(Clone, Copy)]
+struct LayerAttnConst {
+    scales_off: usize,
+    scales_bytes: usize,
+    kv_weights_off: usize,
+    kv_weights_bytes: usize,
+    attn_sconv_off: usize,
+    mlp_sconv_off: usize,
+}
 
 /// Pre-resolved constant slab uploaded once per pooled [`UnifiedPrefill`]:
-/// `[layers * 12 * width]` visit constants, `[width]` `embed_norm.weight`, and
-/// `[layers * 3 * experts]` MoE `[router_bias, gate_scales, down_scales]` (~2.58 MiB total).
+/// `[layers * 12 * width]` visit constants, `[width]` `embed_norm.weight`,
+/// `[layers * 3 * experts]` MoE `[router_bias, gate_scales, down_scales]`, and (when
+/// `PrefillDeviceConv` is on) per-layer `[q_scale | rel_scale]`, `[k_sconv | v_sconv]`,
+/// `attn_sconv.weight`, and `mlp_sconv.weight`.
 struct UnifiedConstants {
     buf: DeviceBuffer,
     host_bias: Vec<Vec<f32>>,
+    attn: Option<Vec<LayerAttnConst>>,
     layers: usize,
     width: usize,
     experts: usize,
@@ -69,6 +86,7 @@ impl UnifiedConstants {
         forward: &CpuForward,
         weights: &GgufTextWeights,
         context: &CudaContext,
+        include_attn: bool,
     ) -> Result<Self, EngError> {
         let width = forward.hidden();
         let layers = forward.spec.stored_layers();
@@ -76,8 +94,8 @@ impl UnifiedConstants {
         let visit_words = layers * CONSTANTS * width;
         let embed_norm_off = visit_words;
         let moe_off = embed_norm_off + width;
-        let total_words = moe_off + layers * 3 * experts;
-        let mut words = vec![0.0f32; total_words];
+        let base_words = moe_off + layers * 3 * experts;
+        let mut words = vec![0.0f32; base_words];
         let mut host_bias = Vec::with_capacity(layers);
         let core = &forward.spec.core;
         for physical in 0..layers {
@@ -106,10 +124,76 @@ impl UnifiedConstants {
             .weights
             .vec("model.llm.embed_norm.weight", width)?;
         words[embed_norm_off..][..width].copy_from_slice(&embed_norm);
+        let attn = if include_attn {
+            let taps = PrepShape::TAPS;
+            let mut entries = Vec::with_capacity(layers);
+            for physical in 0..layers {
+                let layer = format!("model.llm.layers.{physical}");
+                let attn_prefix = format!("{layer}.attn");
+                let local = forward.spec.local_layer_ids.binary_search(&physical).is_ok();
+                let kind = if local {
+                    Attention::Local
+                } else {
+                    Attention::Global
+                };
+                let (q_heads, kv_heads, head_dim) = forward.attention_head_dims(kind);
+                let q_ch = q_heads * head_dim;
+                let rel_w = q_heads * forward.math.d_rel;
+                let kv_ch = kv_heads * head_dim;
+
+                let scales_off = words.len() * WORD;
+                let q_scale = forward
+                    .weights
+                    .vec(&format!("{attn_prefix}.q_l2_clip.scale"), q_ch)?;
+                let rel_scale = forward
+                    .weights
+                    .vec(&format!("{attn_prefix}.rel_l2_clip.scale"), rel_w)?;
+                words.extend_from_slice(&q_scale);
+                words.extend_from_slice(&rel_scale);
+                let scales_bytes = (q_ch + rel_w) * WORD;
+
+                let kv_weights_off = words.len() * WORD;
+                let kv_suffix = if local { "weight" } else { "static_w" };
+                let k_w = forward
+                    .weights
+                    .vec(&format!("{attn_prefix}.k_sconv.{kv_suffix}"), taps * kv_ch)?;
+                let v_w = forward
+                    .weights
+                    .vec(&format!("{attn_prefix}.v_sconv.{kv_suffix}"), taps * kv_ch)?;
+                words.extend_from_slice(&k_w);
+                words.extend_from_slice(&v_w);
+                let kv_weights_bytes = 2 * taps * kv_ch * WORD;
+
+                let attn_sconv_off = words.len() * WORD;
+                let attn_w = forward
+                    .weights
+                    .vec(&format!("{layer}.attn_sconv.weight"), taps * width)?;
+                words.extend_from_slice(&attn_w);
+
+                let mlp_sconv_off = words.len() * WORD;
+                let mlp_w = forward
+                    .weights
+                    .vec(&format!("{layer}.mlp_sconv.weight"), taps * width)?;
+                words.extend_from_slice(&mlp_w);
+
+                entries.push(LayerAttnConst {
+                    scales_off,
+                    scales_bytes,
+                    kv_weights_off,
+                    kv_weights_bytes,
+                    attn_sconv_off,
+                    mlp_sconv_off,
+                });
+            }
+            Some(entries)
+        } else {
+            None
+        };
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
         Ok(Self {
             buf: context.upload(&bytes)?,
             host_bias,
+            attn,
             layers,
             width,
             experts,
@@ -130,13 +214,272 @@ impl UnifiedConstants {
         let off = ((self.layers * CONSTANTS + 1) * self.width + physical * 3 * self.experts) * WORD;
         self.buf.range(off, 3 * self.experts * WORD)
     }
+
+    fn attn_entry(&self, physical: usize) -> Result<LayerAttnConst, EngError> {
+        self.attn
+            .as_ref()
+            .and_then(|v| v.get(physical))
+            .copied()
+            .ok_or_else(|| bad("unified constants missing pre-resolved attention weights"))
+    }
+
+    fn query_scales(&self, physical: usize) -> Result<DeviceRange<'_>, EngError> {
+        let e = self.attn_entry(physical)?;
+        self.buf.range(e.scales_off, e.scales_bytes)
+    }
+
+    fn kv_weights(&self, physical: usize) -> Result<DeviceRange<'_>, EngError> {
+        let e = self.attn_entry(physical)?;
+        self.buf.range(e.kv_weights_off, e.kv_weights_bytes)
+    }
+
+    fn attn_sconv(&self, physical: usize) -> Result<DeviceRange<'_>, EngError> {
+        let e = self.attn_entry(physical)?;
+        self.buf.range(e.attn_sconv_off, PrepShape::TAPS * self.width * WORD)
+    }
+
+    fn mlp_sconv(&self, physical: usize) -> Result<DeviceRange<'_>, EngError> {
+        let e = self.attn_entry(physical)?;
+        self.buf.range(e.mlp_sconv_off, PrepShape::TAPS * self.width * WORD)
+    }
 }
 
-/// Banked attention-controller pairs and gate health receipt buffers.
+#[derive(Clone, Copy)]
+struct ConvSlotLayout {
+    kv_off: usize,
+    kv_bytes: usize,
+    attn_off: usize,
+    mlp_off: usize,
+}
+
+/// Device-resident convolution history slab (~3.66 MiB) + sticky attention/conv status +
+/// chunk-level banked controller health + one coalesced pinned H2D/D2H transfer buffer.
+///
+/// The slab holds the chunk's working copy of all visits' four short-convolution histories
+/// (`k`, `v`, `attn`, `mlp`, each 3 rows right-aligned oldest-first). Host `VisitState` is
+/// untouched until chunk-end status and finiteness validation passes, giving atomic chunk-commit.
+struct DeviceConvWorkspace {
+    slab: DeviceBuffer,
+    slots: Vec<ConvSlotLayout>,
+    shift_scratch: DeviceBuffer,
+    attn_status: DeviceBuffer,
+    chunk_health: Option<DeviceBuffer>,
+    banked_index: Vec<Option<usize>>,
+    banked_visits: usize,
+    width: usize,
+    transfer: RefCell<PinnedBuf>,
+}
+
+impl DeviceConvWorkspace {
+    fn allocate(
+        forward: &CpuForward,
+        context: &CudaContext,
+        layout: &[recipe::Visit],
+        rows: usize,
+    ) -> Result<Self, EngError> {
+        let width = forward.hidden();
+        let width_bytes = width * WORD;
+        let visits = forward.visits.len();
+        let mut slots = Vec::with_capacity(visits);
+        let mut off = 0usize;
+        let mut max_kv_bytes = 0usize;
+        for visit in &forward.visits {
+            let (_, kv_heads, head_dim) = forward.attention_head_dims(visit.attention);
+            let kv_bytes = kv_heads * head_dim * WORD;
+            max_kv_bytes = max_kv_bytes.max(kv_bytes);
+            let kv_off = off;
+            off += 2 * CONV_PAST * kv_bytes;
+            let attn_off = off;
+            off += CONV_PAST * width_bytes;
+            let mlp_off = off;
+            off += CONV_PAST * width_bytes;
+            slots.push(ConvSlotLayout {
+                kv_off,
+                kv_bytes,
+                attn_off,
+                mlp_off,
+            });
+        }
+        let slab_bytes = off.max(WORD);
+        let mut banked_index = vec![None; visits];
+        let mut banked_visits = 0usize;
+        for (i, v) in layout.iter().enumerate() {
+            if v.3.is_some() {
+                banked_index[i] = Some(banked_visits);
+                banked_visits += 1;
+            }
+        }
+        let ctrl_health_bytes = banked_visits * 12 * rows * WORD;
+        let slab = context.allocate(slab_bytes)?;
+        let shift_scratch = context.allocate((2 * (CONV_PAST - 1) * max_kv_bytes).max(WORD))?;
+        let attn_status = context.allocate(rows * WORD)?;
+        let chunk_health = (ctrl_health_bytes > 0)
+            .then(|| context.allocate(ctrl_health_bytes))
+            .transpose()?;
+        let readback_bytes = WORD + visits * WORD + rows * WORD + ctrl_health_bytes + slab_bytes;
+        let transfer = RefCell::new(context.pinned_buf(readback_bytes)?);
+        Ok(Self {
+            slab,
+            slots,
+            shift_scratch,
+            attn_status,
+            chunk_health,
+            banked_index,
+            banked_visits,
+            width,
+            transfer,
+        })
+    }
+
+    fn kv(&self, slot: usize) -> Result<DeviceRange<'_>, EngError> {
+        let s = self.slots[slot];
+        self.slab.range(s.kv_off, 2 * CONV_PAST * s.kv_bytes)
+    }
+
+    fn attn(&self, slot: usize) -> Result<DeviceRange<'_>, EngError> {
+        let s = self.slots[slot];
+        self.slab.range(s.attn_off, CONV_PAST * self.width * WORD)
+    }
+
+    fn mlp(&self, slot: usize) -> Result<DeviceRange<'_>, EngError> {
+        let s = self.slots[slot];
+        self.slab.range(s.mlp_off, CONV_PAST * self.width * WORD)
+    }
+
+    fn pack_host_histories(
+        &self,
+        states: &[VisitState],
+        dst: &mut [u8],
+    ) -> Result<[Vec<usize>; 3], EngError> {
+        let visits = self.slots.len();
+        if states.len() != visits || dst.len() != self.slab.bytes() {
+            return Err(bad("device conv slab state count or extent mismatch"));
+        }
+        dst.fill(0);
+        let width_bytes = self.width * WORD;
+        let mut kv_lens = Vec::with_capacity(visits);
+        let mut attn_lens = Vec::with_capacity(visits);
+        let mut mlp_lens = Vec::with_capacity(visits);
+        let write_plane = |buf: &mut [u8],
+                           plane: &VecDeque<Vec<f32>>,
+                           row_bytes: usize|
+         -> Result<(), EngError> {
+            let len = plane.len();
+            if len > CONV_PAST || plane.iter().any(|r| r.len() * WORD != row_bytes) {
+                return Err(bad("invalid host convolution history geometry"));
+            }
+            let start = (CONV_PAST - len) * row_bytes;
+            for (i, row) in plane.iter().rev().enumerate() {
+                let dst_row = &mut buf[start + i * row_bytes..][..row_bytes];
+                for (out, &val) in dst_row.as_chunks_mut::<WORD>().0.iter_mut().zip(row) {
+                    *out = val.to_ne_bytes();
+                }
+            }
+            Ok(())
+        };
+        for (slot, (state, layout)) in states.iter().zip(&self.slots).enumerate() {
+            let [k, v, attn, mlp] = state.conv_histories_raw();
+            if k.len() != v.len() {
+                return Err(bad(format!(
+                    "mismatched K/V convolution history length on slot {slot}"
+                )));
+            }
+            write_plane(
+                &mut dst[layout.kv_off..][..CONV_PAST * layout.kv_bytes],
+                k,
+                layout.kv_bytes,
+            )?;
+            write_plane(
+                &mut dst[layout.kv_off + CONV_PAST * layout.kv_bytes..][..CONV_PAST * layout.kv_bytes],
+                v,
+                layout.kv_bytes,
+            )?;
+            write_plane(
+                &mut dst[layout.attn_off..][..CONV_PAST * width_bytes],
+                attn,
+                width_bytes,
+            )?;
+            write_plane(
+                &mut dst[layout.mlp_off..][..CONV_PAST * width_bytes],
+                mlp,
+                width_bytes,
+            )?;
+            kv_lens.push(k.len());
+            attn_lens.push(attn.len());
+            mlp_lens.push(mlp.len());
+        }
+        Ok([kv_lens, attn_lens, mlp_lens])
+    }
+
+    fn unpack_host_histories(
+        &self,
+        src: &[u8],
+        [kv_lens, attn_lens, mlp_lens]: [&[usize]; 3],
+    ) -> Result<Vec<[VecDeque<Vec<f32>>; 4]>, EngError> {
+        let visits = self.slots.len();
+        if src.len() != self.slab.bytes()
+            || kv_lens.len() != visits
+            || attn_lens.len() != visits
+            || mlp_lens.len() != visits
+        {
+            return Err(bad("device conv slab readback extent mismatch"));
+        }
+        let width_bytes = self.width * WORD;
+        let read_plane =
+            |buf: &[u8], len: usize, row_bytes: usize| -> Result<VecDeque<Vec<f32>>, EngError> {
+                if len > CONV_PAST {
+                    return Err(bad("invalid device convolution history count"));
+                }
+                let start = (CONV_PAST - len) * row_bytes;
+                let mut rows = VecDeque::with_capacity(len);
+                // Stored right-aligned oldest-first; push_front yields newest-first VecDeque.
+                for i in 0..len {
+                    let slice = &buf[start + i * row_bytes..][..row_bytes];
+                    let row: Vec<f32> = slice
+                        .as_chunks::<WORD>()
+                        .0
+                        .iter()
+                        .map(|w| f32::from_ne_bytes(*w))
+                        .collect();
+                    if !row.iter().all(|x| x.is_finite()) {
+                        return Err(bad("non-finite CUDA prefill convolution history"));
+                    }
+                    rows.push_front(row);
+                }
+                Ok(rows)
+            };
+        let mut out = Vec::with_capacity(visits);
+        for (slot, layout) in self.slots.iter().enumerate() {
+            let k = read_plane(
+                &src[layout.kv_off..][..CONV_PAST * layout.kv_bytes],
+                kv_lens[slot],
+                layout.kv_bytes,
+            )?;
+            let v = read_plane(
+                &src[layout.kv_off + CONV_PAST * layout.kv_bytes..][..CONV_PAST * layout.kv_bytes],
+                kv_lens[slot],
+                layout.kv_bytes,
+            )?;
+            let attn = read_plane(
+                &src[layout.attn_off..][..CONV_PAST * width_bytes],
+                attn_lens[slot],
+                width_bytes,
+            )?;
+            let mlp = read_plane(
+                &src[layout.mlp_off..][..CONV_PAST * width_bytes],
+                mlp_lens[slot],
+                width_bytes,
+            )?;
+            out.push([k, v, attn, mlp]);
+        }
+        Ok(out)
+    }
+}
+
+/// Banked attention-controller pairs and (for U3a non-deferred mode) per-visit gate health receipt.
 struct UnifiedControls {
     pairs: DeviceBuffer,
-    health: DeviceBuffer,
-    health_pinned: RefCell<PinnedBuf>,
+    per_visit_health: Option<(DeviceBuffer, RefCell<PinnedBuf>)>,
 }
 
 /// Pooled single-stream Inkling CUDA prefill workspace driven by [`Walk`].
@@ -158,6 +501,7 @@ pub(super) struct UnifiedPrefill {
     controls: Option<UnifiedControls>,
     constants: UnifiedConstants,
     expert_status: DeviceBuffer,
+    device_conv: Option<DeviceConvWorkspace>,
     tail: Tail,
     cap_rows: usize,
     capacity: usize,
@@ -166,11 +510,19 @@ pub(super) struct UnifiedPrefill {
 }
 
 impl UnifiedPrefill {
-    fn can_fit(&self, rows: usize, width: usize, capacity: usize, visits: usize) -> bool {
+    fn can_fit(
+        &self,
+        rows: usize,
+        width: usize,
+        capacity: usize,
+        visits: usize,
+        device_conv: bool,
+    ) -> bool {
         self.cap_rows >= rows
             && self.width == width
             && self.capacity == capacity
             && self.visits == visits
+            && self.device_conv.is_some() == device_conv
             && self.tail.chunk_capacity() >= rows
     }
 
@@ -180,6 +532,7 @@ impl UnifiedPrefill {
         context: &CudaContext,
         rows: usize,
         capacity: usize,
+        device_conv_enabled: bool,
     ) -> Result<Option<Self>, EngError> {
         let width = forward.hidden();
         let vocab = forward.spec.vocab_size as usize;
@@ -227,17 +580,28 @@ impl UnifiedPrefill {
             let mlp = context.allocate(rows * width * WORD)?;
             let controls = if has_banked {
                 let need_pairs = 3 * rows * 2 * width * WORD;
-                let need_health = 3 * rows * 2 * WORD;
+                let per_visit_health = if device_conv_enabled {
+                    None
+                } else {
+                    let need_health = 3 * rows * 2 * WORD;
+                    Some((
+                        context.allocate(need_health)?,
+                        RefCell::new(context.pinned_buf(need_health)?),
+                    ))
+                };
                 Some(UnifiedControls {
                     pairs: context.allocate(need_pairs)?,
-                    health: context.allocate(need_health)?,
-                    health_pinned: RefCell::new(context.pinned_buf(need_health)?),
+                    per_visit_health,
                 })
             } else {
                 None
             };
-            let constants = UnifiedConstants::upload(forward, weights, context)?;
+            let constants =
+                UnifiedConstants::upload(forward, weights, context, device_conv_enabled)?;
             let expert_status = context.allocate(visits.max(1) * WORD)?;
+            let device_conv = device_conv_enabled
+                .then(|| DeviceConvWorkspace::allocate(forward, context, &layout, rows))
+                .transpose()?;
             let tail = Tail::from_shared_chunks(context, embed, vocab, rows)?;
             if (context.memory_info()?.free as u64) < DEVICE_HEADROOM {
                 return Err(EngError::MemoryPlan(
@@ -262,6 +626,7 @@ impl UnifiedPrefill {
                 controls,
                 constants,
                 expert_status,
+                device_conv,
                 tail,
                 cap_rows: rows,
                 capacity,
@@ -364,6 +729,8 @@ struct PrefillStep<'a> {
     states: RefCell<&'a mut [VisitState]>,
     resident_mlp: RefCell<&'a mut resident_mlp::Workspace>,
     pending: RefCell<PendingVisit>,
+    /// Working per-slot history lengths `[kv, attn, mlp]` for U3b `device_conv` mode.
+    hist_lens: RefCell<[Vec<usize>; 3]>,
     #[cfg(test)]
     observer: Option<RefCell<&'a mut WalkObserver>>,
 }
@@ -373,13 +740,18 @@ impl PrefillStep<'_> {
         self.attention.stream()
     }
 
-    /// Drains the unified stream and clears every pending pinned transfer before local buffers
-    /// (such as any in-flight [`PrefillConv`]) are dropped on error.
+    /// Drains the unified stream, clears every pending pinned transfer, drops any in-flight
+    /// [`PrefillConv`] buffers, and invalidates device attention cursors on error.
     fn drain_on_error(&self) {
         let stream = self.stream();
         let _ = stream.synchronize();
-        if let Some(controls) = &self.ws.controls {
-            let _ = controls.health_pinned.borrow_mut().complete(stream);
+        if let Some(controls) = &self.ws.controls
+            && let Some((_, pinned)) = &controls.per_visit_health
+        {
+            let _ = pinned.borrow_mut().complete(stream);
+        }
+        if let Some(dc) = &self.ws.device_conv {
+            let _ = dc.transfer.borrow_mut().complete(stream);
         }
         self.resident_mlp.borrow_mut().complete_on(stream);
         // Drop any held PrefillConv buffers only after the stream is idle.
@@ -388,18 +760,121 @@ impl PrefillStep<'_> {
         pending.mlp_conv = None;
         pending.banked_attn_health = false;
         pending.banked_mlp_health = false;
+        self.attention.invalidate();
     }
 
     fn verify_banked_attn_health(&self, rows: usize) -> Result<(), EngError> {
         let Some(controls) = &self.ws.controls else {
             return Err(bad("unified walk missing attention controller health buffer"));
         };
-        let mut pinned = controls.health_pinned.borrow_mut();
+        let Some((_, pinned)) = &controls.per_visit_health else {
+            return Err(bad("unified walk missing per-visit attention controller health"));
+        };
+        let mut pinned = pinned.borrow_mut();
         pinned.complete(self.stream())?;
         let mut words = vec![0.0f32; 3 * rows * 2];
         pinned.read_f32(0, &mut words)?;
         if words.iter().any(|&w| w != 0.0) {
             return Err(bad("non-finite Inkling device controller gate"));
+        }
+        Ok(())
+    }
+
+    fn finish_and_commit_chunk(&self, n: usize) -> Result<(), EngError> {
+        let Some(dc) = &self.ws.device_conv else {
+            return self.check_chunk_statuses();
+        };
+        let stream = self.stream();
+        let visits = self.ws.visits;
+        let depth_off = 0usize;
+        let expert_off = WORD;
+        let attn_off = expert_off + visits * WORD;
+        let ctrl_off = attn_off + n * WORD;
+        let ctrl_bytes = if dc.chunk_health.is_some() {
+            dc.banked_visits * 12 * n * WORD
+        } else {
+            0
+        };
+        let slab_off = ctrl_off + ctrl_bytes;
+        let slab_bytes = dc.slab.bytes();
+        let mut transfer = dc.transfer.borrow_mut();
+        let queued = (|| -> Result<(), EngError> {
+            self.ctx
+                .copy_to_pinned(stream, self.ws.health.range(0, WORD)?, &mut transfer, depth_off)?;
+            self.ctx.copy_to_pinned(
+                stream,
+                self.ws.expert_status.range(0, visits * WORD)?,
+                &mut transfer,
+                expert_off,
+            )?;
+            self.ctx.copy_to_pinned(
+                stream,
+                dc.attn_status.range(0, n * WORD)?,
+                &mut transfer,
+                attn_off,
+            )?;
+            if let Some(chunk_health) = &dc.chunk_health {
+                self.ctx.copy_to_pinned(
+                    stream,
+                    chunk_health.range(0, ctrl_bytes)?,
+                    &mut transfer,
+                    ctrl_off,
+                )?;
+            }
+            self.ctx.copy_to_pinned(
+                stream,
+                dc.slab.range(0, slab_bytes)?,
+                &mut transfer,
+                slab_off,
+            )?;
+            Ok(())
+        })();
+        // Exactly ONE stream synchronization for the entire chunk.
+        transfer.synchronize_after_enqueue(stream, queued)?;
+
+        let mut depth_word = [0u8; WORD];
+        transfer.read(depth_off, &mut depth_word)?;
+        if f32::from_ne_bytes(depth_word).to_bits() != 0 {
+            return Err(bad("non-finite Inkling unified walk depth stream"));
+        }
+        let mut expert_bytes = vec![0u8; visits * WORD];
+        transfer.read(expert_off, &mut expert_bytes)?;
+        for (visit, chunk) in expert_bytes.as_chunks::<WORD>().0.iter().enumerate() {
+            if u32::from_ne_bytes(*chunk) != 0 {
+                return Err(bad(format!(
+                    "CUDA device-only expert prefill met a nonfinite value or invalid route on visit {visit}"
+                )));
+            }
+        }
+        let mut attn_bytes = vec![0u8; n * WORD];
+        transfer.read(attn_off, &mut attn_bytes)?;
+        if attn_bytes
+            .as_chunks::<WORD>()
+            .0
+            .iter()
+            .any(|chunk| u32::from_ne_bytes(*chunk) != 0)
+        {
+            return Err(bad("invalid CUDA relative attention or convolution batch state"));
+        }
+        if ctrl_bytes > 0 {
+            let mut ctrl_words = vec![0.0f32; ctrl_bytes / WORD];
+            transfer.read_f32(ctrl_off, &mut ctrl_words)?;
+            if ctrl_words.iter().any(|&w| w != 0.0) {
+                return Err(bad("non-finite Inkling device controller gate or norm"));
+            }
+        }
+        let mut slab_raw = vec![0u8; slab_bytes];
+        transfer.read(slab_off, &mut slab_raw)?;
+        drop(transfer);
+
+        let lens = self.hist_lens.borrow();
+        let committed = dc.unpack_host_histories(&slab_raw, [&lens[0], &lens[1], &lens[2]])?;
+        drop(lens);
+        // Atomic chunk-commit: host VisitState is mutated only after every status and tail check passed.
+        let mut states = self.states.borrow_mut();
+        for (slot, histories) in committed.into_iter().enumerate() {
+            states[slot].set_conv_histories(histories);
+            states[slot].advance_ring(n);
         }
         Ok(())
     }
@@ -486,6 +961,27 @@ impl Model for PrefillStep<'_> {
         self.ws
             .expert_status
             .zero_at(stream, 0, self.ws.visits * WORD)?;
+        if let Some(dc) = &self.ws.device_conv {
+            dc.attn_status.zero_at(stream, 0, n * WORD)?;
+            if let Some(chunk_health) = &dc.chunk_health {
+                chunk_health.zero_at(stream, 0, dc.banked_visits * 12 * n * WORD)?;
+            }
+            let states = self.states.borrow();
+            let mut transfer = dc.transfer.borrow_mut();
+            let mut lens = None;
+            transfer.fill(dc.slab.bytes(), |dst| {
+                lens = Some(dc.pack_host_histories(&states, dst)?);
+                Ok(())
+            })?;
+            *self.hist_lens.borrow_mut() =
+                lens.ok_or_else(|| bad("failed to pack device conv histories"))?;
+            self.ctx.copy_from_pinned(
+                stream,
+                &mut transfer,
+                0,
+                dc.slab.range(0, dc.slab.bytes())?,
+            )?;
+        }
         let raw_rows = self.ws.mlp.range(0, n * width * WORD)?;
         self.ws
             .tail
@@ -513,6 +1009,214 @@ impl Model for PrefillStep<'_> {
         let eps = self.f.math.rms_norm_eps;
         let stream = self.stream();
         let depth = self.ws.depth_site_view();
+        if let Some(dc) = &self.ws.device_conv {
+            let bridge = self
+                .f
+                .prefill_bridge_device(&layer, v)?
+                .ok_or_else(|| bad("unified walk lost deferred prefill attention bridge"))?;
+            let initial_attn = self.hist_lens.borrow()[1][slot];
+            let mut attn_conv = self
+                .attention
+                .admit_prefill_conv_device(self.ctx, [n, width], initial_attn, dc.attn(slot)?)?
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("unified walk attention conv out of memory".into())
+                })?;
+            let mut conv_guard = StreamDrain::new(stream);
+            let keep = bridge.keep();
+            let query_scales = self.ws.constants.query_scales(physical)?;
+            let kv_weights = self.ws.constants.kv_weights(physical)?;
+            let conv_weights = self.ws.constants.attn_sconv(physical)?;
+            let kv_history = dc.kv(slot)?;
+            let shift_scratch = dc.shift_scratch.range(0, dc.shift_scratch.bytes())?;
+            let sticky_status = dc.attn_status.range(0, n * WORD)?;
+            let states = self.states.borrow();
+            let mut kv_hist_len = self.hist_lens.borrow()[0][slot];
+            if let Some((bank_blocks, first_block)) = bank {
+                let controls = self
+                    .ws
+                    .controls
+                    .as_ref()
+                    .ok_or_else(|| bad("unified walk missing banked controller scratch"))?;
+                let b = dc.banked_index[visit]
+                    .ok_or_else(|| bad("unified walk missing banked visit index"))?;
+                let chunk_health = dc
+                    .chunk_health
+                    .as_ref()
+                    .ok_or_else(|| bad("unified walk missing chunk controller health slab"))?;
+                let control_span = self.f.phase_span(Work::Controller);
+                let prepare_span = self.f.phase_span(Work::AttentionControlPrepare);
+                let pair_words = 2 * width;
+                let plane_words = n * pair_words;
+                let mixed = |role: usize, side: usize| {
+                    let at = (role * plane_words + side * width) * WORD;
+                    controls
+                        .pairs
+                        .range(at, ((n - 1) * pair_words + width) * WORD)
+                };
+                for role in 0..3 {
+                    let source = if local { 0 } else { role };
+                    depth.mix(
+                        self.ctx,
+                        stream,
+                        Mix {
+                            query: (physical > 0)
+                                .then(|| self.ws.constants.visit_row(physical, source))
+                                .transpose()?,
+                            norm: None,
+                            first_block: 0,
+                            out: mixed(role, 0)?,
+                            stride: pair_words,
+                        },
+                        (plane, blocks),
+                        n,
+                    )?;
+                    depth.mix(
+                        self.ctx,
+                        stream,
+                        Mix {
+                            query: Some(self.ws.constants.visit_row(physical, 8 + role)?),
+                            norm: None,
+                            first_block,
+                            out: mixed(role, 1)?,
+                            stride: pair_words,
+                        },
+                        (plane ^ 1, bank_blocks),
+                        n,
+                    )?;
+                }
+                drop(prepare_span);
+                let gamma = |role: usize| {
+                    self.ws
+                        .constants
+                        .visit_row(physical, 3 + if local { 0 } else { role })
+                };
+                let base_words = b * 12 * n;
+                let gate_health = chunk_health.range(base_words * WORD, 6 * n * WORD)?;
+                let norm_health = chunk_health.range((base_words + 6 * n) * WORD, 3 * n * WORD)?;
+                let control = ControlledRows {
+                    pairs: controls.pairs.range(0, 3 * plane_words * WORD)?,
+                    gammas: [gamma(0)?, gamma(1)?, gamma(2)?],
+                    health: gate_health,
+                    rows: n,
+                    hidden: width,
+                    gate_eps: MIX_EPS,
+                };
+                let names = ATTENTION_ROLES.map(|(role, _)| control_names(&layer, role));
+                let shape = [self.f.spec.core.gate_rank as usize, width];
+                let controllers = self
+                    .weights
+                    .attention_controllers(name_refs(&names), shape, n)?
+                    .ok_or_else(|| bad("unified walk lost banked attention controllers"))?;
+                let ran = self.f.attention_requests(&layer, v.attention, |calls| {
+                    controllers.grouped_chained_device_tiles_deferred_on(
+                        stream,
+                        &control,
+                        calls,
+                        (eps, keep),
+                        norm_health,
+                        |first, count, coeffs, side| {
+                            bridge.consume_deferred_tile(
+                                self.f,
+                                &states[slot],
+                                &mut kv_hist_len,
+                                DeferredTile {
+                                    tile_first: first,
+                                    count,
+                                    coeffs,
+                                    side,
+                                    query_scales,
+                                    kv_history,
+                                    kv_weights,
+                                    shift_scratch,
+                                    conv_weights,
+                                    external_out: &self.ws.core.mix_out,
+                                    sticky_status,
+                                },
+                                &mut attn_conv,
+                            )
+                        },
+                    )
+                })?;
+                drop(control_span);
+                if !ran {
+                    return Err(bad("unified walk banked attention controller declined mid-chunk"));
+                }
+            } else {
+                let row_words = 3 * width;
+                for role in 0..3 {
+                    let source = if local { 0 } else { role };
+                    depth.mix(
+                        self.ctx,
+                        stream,
+                        Mix {
+                            query: (physical > 0)
+                                .then(|| self.ws.constants.visit_row(physical, source))
+                                .transpose()?,
+                            norm: Some((self.ws.constants.visit_row(physical, 3 + source)?, eps)),
+                            first_block: 0,
+                            out: self.ws.inputs.range(
+                                role * width * WORD,
+                                ((n - 1) * row_words + width) * WORD,
+                            )?,
+                            stride: row_words,
+                        },
+                        (plane, blocks),
+                        n,
+                    )?;
+                }
+                let widths = [width; 3];
+                let projector = self
+                    .f
+                    .attention_requests(&layer, v.attention, |calls| {
+                        self.weights.prefill_projection(widths, calls)
+                    })?
+                    .ok_or_else(|| bad("unified walk lost unbanked attention projector"))?;
+                let projected = projector.capacity_for(widths, keep)?;
+                if bridge.tile_capacity().min(projected) < 2 {
+                    return Err(bad("unified walk attention tile capacity under 2"));
+                }
+                let mut first = 0;
+                while first < n {
+                    let count = projection_rows(
+                        n - first,
+                        projected,
+                        Switch::PrefillTensorCoreProjections.on(),
+                    );
+                    let x = self
+                        .ws
+                        .inputs
+                        .range(first * row_words * WORD, count * row_words * WORD)?;
+                    let (coeffs, side) =
+                        projector.tile_device_all_on(stream, x, (count, widths), keep)?;
+                    bridge.consume_deferred_tile(
+                        self.f,
+                        &states[slot],
+                        &mut kv_hist_len,
+                        DeferredTile {
+                            tile_first: first,
+                            count,
+                            coeffs,
+                            side,
+                            query_scales,
+                            kv_history,
+                            kv_weights,
+                            shift_scratch,
+                            conv_weights,
+                            external_out: &self.ws.core.mix_out,
+                            sticky_status,
+                        },
+                        &mut attn_conv,
+                    )?;
+                    first += count;
+                }
+            }
+            self.hist_lens.borrow_mut()[0][slot] = kv_hist_len;
+            let mut pending = self.pending.borrow_mut();
+            conv_guard.disarm();
+            pending.attn_conv = Some(attn_conv);
+            pending.banked_attn_health = false;
+            return Ok(());
+        }
         let bridge = self
             .f
             .prefill_bridge(&layer, v, true)?
@@ -529,6 +1233,10 @@ impl Model for PrefillStep<'_> {
                 .controls
                 .as_ref()
                 .ok_or_else(|| bad("unified walk missing banked controller scratch"))?;
+            let (per_visit_health, per_visit_pinned) = controls
+                .per_visit_health
+                .as_ref()
+                .ok_or_else(|| bad("unified walk missing per-visit controller health buffer"))?;
             let control_span = self.f.phase_span(Work::Controller);
             let prepare_span = self.f.phase_span(Work::AttentionControlPrepare);
             let pair_words = 2 * width;
@@ -579,7 +1287,7 @@ impl Model for PrefillStep<'_> {
             let control = ControlledRows {
                 pairs: controls.pairs.range(0, 3 * plane_words * WORD)?,
                 gammas: [gamma(0)?, gamma(1)?, gamma(2)?],
-                health: controls.health.range(0, 3 * n * 2 * WORD)?,
+                health: per_visit_health.range(0, 3 * n * 2 * WORD)?,
                 rows: n,
                 hidden: width,
                 gate_eps: MIX_EPS,
@@ -614,8 +1322,8 @@ impl Model for PrefillStep<'_> {
             if !ran {
                 return Err(bad("unified walk banked attention controller declined mid-chunk"));
             }
-            let health_range = controls.health.range(0, 3 * n * 2 * WORD)?;
-            let mut pinned = controls.health_pinned.borrow_mut();
+            let health_range = per_visit_health.range(0, 3 * n * 2 * WORD)?;
+            let mut pinned = per_visit_pinned.borrow_mut();
             self.ctx
                 .copy_to_pinned(stream, health_range, &mut pinned, 0)?;
             let mut pending = self.pending.borrow_mut();
@@ -701,7 +1409,14 @@ impl Model for PrefillStep<'_> {
         let eps = self.f.math.rms_norm_eps;
         let stream = self.stream();
         let depth = self.ws.depth_site_view();
-        let mut mlp_conv = {
+        let mut mlp_conv = if let Some(dc) = &self.ws.device_conv {
+            let initial_mlp = self.hist_lens.borrow()[2][slot];
+            self.attention
+                .admit_prefill_conv_device(self.ctx, [n, width], initial_mlp, dc.mlp(slot)?)?
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("unified walk expert conv out of memory".into())
+                })?
+        } else {
             let states = self.states.borrow();
             self.f
                 .admit_prompt_mlp_conv_external(&states[slot], &layer, n)?
@@ -728,52 +1443,63 @@ impl Model for PrefillStep<'_> {
                 )?
                 .ok_or_else(|| bad("unified walk lost banked resident MLP"))?;
             let pair_words = 2 * width;
-            mlp.execute_device_on(
-                self.f,
-                n,
-                deferred,
-                |[pairs, gamma]| {
-                    let half = |side: usize| {
-                        pairs.slice(
-                            side * width * WORD,
-                            ((n - 1) * pair_words + width) * WORD,
-                        )
-                    };
-                    depth.mix(
-                        self.ctx,
-                        stream,
-                        Mix {
-                            query: Some(self.ws.constants.visit_row(physical, 6)?),
-                            norm: None,
-                            first_block: 0,
-                            out: half(0)?,
-                            stride: pair_words,
-                        },
-                        (plane, blocks),
-                        n,
-                    )?;
-                    depth.mix(
-                        self.ctx,
-                        stream,
-                        Mix {
-                            query: Some(self.ws.constants.visit_row(physical, 11)?),
-                            norm: None,
-                            first_block,
-                            out: half(1)?,
-                            stride: pair_words,
-                        },
-                        (plane ^ 1, bank_blocks),
-                        n,
-                    )?;
-                    self.ctx.copy_device(
-                        stream,
-                        self.ws.constants.visit_row(physical, 7)?,
-                        gamma,
+            let fill = |[pairs, gamma]: [DeviceRange<'_>; 2]| {
+                let half = |side: usize| {
+                    pairs.slice(
+                        side * width * WORD,
+                        ((n - 1) * pair_words + width) * WORD,
                     )
-                },
-                destination,
-            )?;
-            self.pending.borrow_mut().banked_mlp_health = true;
+                };
+                depth.mix(
+                    self.ctx,
+                    stream,
+                    Mix {
+                        query: Some(self.ws.constants.visit_row(physical, 6)?),
+                        norm: None,
+                        first_block: 0,
+                        out: half(0)?,
+                        stride: pair_words,
+                    },
+                    (plane, blocks),
+                    n,
+                )?;
+                depth.mix(
+                    self.ctx,
+                    stream,
+                    Mix {
+                        query: Some(self.ws.constants.visit_row(physical, 11)?),
+                        norm: None,
+                        first_block,
+                        out: half(1)?,
+                        stride: pair_words,
+                    },
+                    (plane ^ 1, bank_blocks),
+                    n,
+                )?;
+                self.ctx
+                    .copy_device(stream, self.ws.constants.visit_row(physical, 7)?, gamma)
+            };
+            if let Some(dc) = &self.ws.device_conv {
+                let b = dc.banked_index[visit]
+                    .ok_or_else(|| bad("unified walk missing banked visit index"))?;
+                let chunk_health = dc
+                    .chunk_health
+                    .as_ref()
+                    .ok_or_else(|| bad("unified walk missing chunk controller health slab"))?;
+                let mlp_health = chunk_health.range((b * 12 * n + 9 * n) * WORD, 3 * n * WORD)?;
+                mlp.execute_device_deferred_on(
+                    self.f,
+                    n,
+                    deferred,
+                    fill,
+                    destination,
+                    mlp_health,
+                )?;
+                self.pending.borrow_mut().banked_mlp_health = false;
+            } else {
+                mlp.execute_device_on(self.f, n, deferred, fill, destination)?;
+                self.pending.borrow_mut().banked_mlp_health = true;
+            }
         } else {
             let activations = self.ws.mlp.range(0, n * width * WORD)?;
             depth.mix(
@@ -805,11 +1531,21 @@ impl Model for PrefillStep<'_> {
             route.dispatch_deferred(self.f, n, activations, destination, deferred)?;
             self.pending.borrow_mut().banked_mlp_health = false;
         }
-        self.attention.enqueue_prefill_expert_conv_into(
-            self.ctx,
-            &mut mlp_conv,
-            &self.ws.core.forward_out,
-        )?;
+        if let Some(dc) = &self.ws.device_conv {
+            self.attention.enqueue_prefill_expert_conv_deferred(
+                self.ctx,
+                &mut mlp_conv,
+                self.ws.constants.mlp_sconv(physical)?,
+                &self.ws.core.forward_out,
+                dc.attn_status.range(0, n * WORD)?,
+            )?;
+        } else {
+            self.attention.enqueue_prefill_expert_conv_into(
+                self.ctx,
+                &mut mlp_conv,
+                &self.ws.core.forward_out,
+            )?;
+        }
         conv_guard.disarm();
         self.pending.borrow_mut().mlp_conv = Some(mlp_conv);
         Ok(())
@@ -825,6 +1561,13 @@ impl Model for PrefillStep<'_> {
         if half != Half::Forward || stage != Stage::Apply {
             return Ok(());
         }
+        let slot = self.f.visits[visit].state_slot;
+        let rows = self.tokens.len();
+        let deferred_dsts = if let Some(dc) = &self.ws.device_conv {
+            Some((dc.attn(slot)?, dc.mlp(slot)?))
+        } else {
+            None
+        };
         let (attn_conv, mlp_conv, check_attn_health, check_mlp_health) = {
             let mut pending = self.pending.borrow_mut();
             let attn = pending
@@ -839,8 +1582,19 @@ impl Model for PrefillStep<'_> {
             let mlp_health = std::mem::replace(&mut pending.banked_mlp_health, false);
             (attn, mlp, attn_health, mlp_health)
         };
-        let slot = self.f.visits[visit].state_slot;
-        let rows = self.tokens.len();
+        if let Some((attn_dst, mlp_dst)) = deferred_dsts {
+            self.attention.finish_prefill_conv_tails_deferred(
+                self.ctx,
+                attn_conv,
+                mlp_conv,
+                attn_dst,
+                mlp_dst,
+            )?;
+            let mut lens = self.hist_lens.borrow_mut();
+            lens[1][slot] = (lens[1][slot] + rows).min(CONV_PAST);
+            lens[2][slot] = (lens[2][slot] + rows).min(CONV_PAST);
+            return Ok(());
+        }
         let mut states = self.states.borrow_mut();
         self.f
             .publish_visit_conv_tails_on_stream(&mut states[slot], attn_conv, mlp_conv)?;
@@ -863,6 +1617,7 @@ fn can_admit_all_visits(
     weights: &GgufTextWeights,
     resident_mlp: &mut resident_mlp::Workspace,
     rows: usize,
+    require_device_kv: bool,
 ) -> Result<bool, EngError> {
     let width = forward.hidden();
     let experts = forward.spec.n_routed_experts as usize;
@@ -882,7 +1637,7 @@ fn can_admit_all_visits(
         let Some(bridge) = forward.prefill_bridge(&layer, visit, true)? else {
             return Ok(false);
         };
-        if bridge.tile_capacity() < 2 {
+        if bridge.tile_capacity() < 2 || (require_device_kv && !bridge.kv_enabled()) {
             return Ok(false);
         }
         if banked {
@@ -1014,11 +1769,21 @@ fn run_unified_chunk_inner(
     let width = forward.hidden();
     let visits = forward.visits.len();
     let gate_rank = forward.spec.core.gate_rank as usize;
-    // Drop any undersized pooled workspace BEFORE `can_admit_all_visits` so old buffers never
-    // coexist in VRAM while expert or MLP controller workspaces grow.
+    let device_conv = Switch::PrefillDeviceConv.on()
+        && Switch::PrefillKvPrep.on()
+        && states.len() == visits
+        && forward
+            .visits
+            .iter()
+            .enumerate()
+            .all(|(i, v)| v.state_slot == i)
+        && forward.attention_head_dims(Attention::Local).2 == PrepShape::WIDTH
+        && forward.attention_head_dims(Attention::Global).2 == PrepShape::WIDTH;
+    // Drop any undersized or mode-mismatched pooled workspace BEFORE `can_admit_all_visits` so
+    // old buffers never coexist in VRAM while expert or MLP controller workspaces grow.
     if pooled
         .as_ref()
-        .is_some_and(|existing| !existing.can_fit(rows, width, capacity, visits))
+        .is_some_and(|existing| !existing.can_fit(rows, width, capacity, visits, device_conv))
     {
         *pooled = None;
     }
@@ -1030,23 +1795,37 @@ fn run_unified_chunk_inner(
     // validated on initial allocation — skip repeating the 48-visit / 3072-expert pre-flight scan.
     let already_admitted =
         pooled.is_some() && (!has_banked || resident_mlp.fits([rows, width, gate_rank]));
-    if !already_admitted && !can_admit_all_visits(forward, weights, resident_mlp, rows)? {
+    if !already_admitted
+        && !can_admit_all_visits(forward, weights, resident_mlp, rows, device_conv)?
+    {
         return Ok(false);
     }
     let ws = match pooled.take() {
         Some(existing) => existing,
         None => {
-            let Some(fresh) = UnifiedPrefill::allocate(forward, weights, context, rows, capacity)?
+            let Some(fresh) = UnifiedPrefill::allocate(
+                forward,
+                weights,
+                context,
+                rows,
+                capacity,
+                device_conv,
+            )?
             else {
                 return Ok(false);
             };
             fresh
         }
     };
-    // Pre-reserve both external-output convolution buffer sets before advancing any causal state
-    // so tight VRAM (e.g. 512K or a short tail chunk missing exact-size conv pool reuse) declines
-    // cleanly instead of failing mid-chunk.
-    if !attention.prewarm_prefill_conv_external(context, [rows, width])? {
+    // Pre-reserve both convolution buffer sets before advancing any causal state so tight VRAM
+    // (e.g. 512K or a short tail chunk missing exact-size conv pool reuse) declines cleanly
+    // instead of failing mid-chunk.
+    let prewarmed = if device_conv {
+        attention.prewarm_prefill_conv_device(context, [rows, width])?
+    } else {
+        attention.prewarm_prefill_conv_external(context, [rows, width])?
+    };
+    if !prewarmed {
         drop(ws);
         return Ok(false);
     }
@@ -1063,11 +1842,12 @@ fn run_unified_chunk_inner(
             states: RefCell::new(states),
             resident_mlp: RefCell::new(resident_mlp),
             pending: RefCell::new(PendingVisit::empty()),
+            hist_lens: RefCell::new([Vec::new(), Vec::new(), Vec::new()]),
             #[cfg(test)]
             observer: observer.map(RefCell::new),
         };
         let ran = walk::visits(&mut Walk(&step), rows, forward.position, |_, _| Ok(()))
-            .and_then(|()| step.check_chunk_statuses());
+            .and_then(|()| step.finish_and_commit_chunk(rows));
         if ran.is_err() {
             step.drain_on_error();
         }
@@ -1096,6 +1876,14 @@ fn run_unified_chunk_inner(
     *pooled = Some(ws);
     static USED: std::sync::Once = std::sync::Once::new();
     USED.call_once(|| eprintln!("Inkling CUDA ran grouped prefill on the unified Walk"));
+    if device_conv {
+        static USED_DEV_CONV: std::sync::Once = std::sync::Once::new();
+        USED_DEV_CONV.call_once(|| {
+            eprintln!(
+                "Inkling CUDA kept unified Walk prefill convolution histories and statuses device-resident"
+            )
+        });
+    }
     Ok(true)
 }
 
@@ -1350,12 +2138,90 @@ mod tests {
     }
 
     #[test]
+    fn device_conv_slab_pack_unpack_roundtrip_and_nonfinite_rejection() {
+        let Ok(ctx) = CudaContext::new() else {
+            return;
+        };
+        let kv_ch = 4usize;
+        let width = 6usize;
+        let kv_bytes = kv_ch * WORD;
+        let width_bytes = width * WORD;
+        let slot_bytes = 2 * CONV_PAST * kv_bytes + 2 * CONV_PAST * width_bytes;
+        let slots = vec![
+            ConvSlotLayout {
+                kv_off: 0,
+                kv_bytes,
+                attn_off: 2 * CONV_PAST * kv_bytes,
+                mlp_off: 2 * CONV_PAST * kv_bytes + CONV_PAST * width_bytes,
+            },
+            ConvSlotLayout {
+                kv_off: slot_bytes,
+                kv_bytes,
+                attn_off: slot_bytes + 2 * CONV_PAST * kv_bytes,
+                mlp_off: slot_bytes + 2 * CONV_PAST * kv_bytes + CONV_PAST * width_bytes,
+            },
+        ];
+        let slab_bytes = 2 * slot_bytes;
+        let dc = DeviceConvWorkspace {
+            slab: ctx.allocate(slab_bytes).unwrap(),
+            slots,
+            shift_scratch: ctx.allocate(2 * (CONV_PAST - 1) * kv_bytes).unwrap(),
+            attn_status: ctx.allocate(4 * WORD).unwrap(),
+            chunk_health: None,
+            banked_index: vec![None; 2],
+            banked_visits: 0,
+            width,
+            transfer: RefCell::new(ctx.pinned_buf(slab_bytes).unwrap()),
+        };
+        let mk = |rows: &[f32], len: usize| -> VecDeque<Vec<f32>> {
+            rows.iter()
+                .map(|&v| (0..len).map(|i| v + i as f32 * 0.25).collect())
+                .collect()
+        };
+        let mut states = vec![VisitState::default(), VisitState::default()];
+        states[0].set_conv_histories([
+            mk(&[10.0], kv_ch),
+            mk(&[20.0], kv_ch),
+            mk(&[], width),
+            mk(&[30.0, 31.0], width),
+        ]);
+        states[1].set_conv_histories([
+            mk(&[1.0, 2.0, 3.0], kv_ch),
+            mk(&[4.0, 5.0, 6.0], kv_ch),
+            mk(&[7.0], width),
+            mk(&[8.0, 9.0, 10.0], width),
+        ]);
+        let mut buf = vec![0u8; slab_bytes];
+        let lens = dc.pack_host_histories(&states, &mut buf).unwrap();
+        assert_eq!(lens[0], vec![1, 3]);
+        assert_eq!(lens[1], vec![0, 1]);
+        assert_eq!(lens[2], vec![2, 3]);
+        let unpacked = dc
+            .unpack_host_histories(&buf, [&lens[0], &lens[1], &lens[2]])
+            .unwrap();
+        for (slot, want) in states.iter().enumerate() {
+            let [wk, wv, wa, wm] = want.conv_histories_raw();
+            assert_eq!(&unpacked[slot][0], wk, "slot {slot} k");
+            assert_eq!(&unpacked[slot][1], wv, "slot {slot} v");
+            assert_eq!(&unpacked[slot][2], wa, "slot {slot} attn");
+            assert_eq!(&unpacked[slot][3], wm, "slot {slot} mlp");
+        }
+        // Inject a NaN into slot 1's newest mlp row -> unpack must reject before any commit.
+        let nan_off = dc.slots[1].mlp_off + (CONV_PAST - 1) * width_bytes;
+        buf[nan_off..nan_off + WORD].copy_from_slice(&f32::NAN.to_ne_bytes());
+        assert!(
+            dc.unpack_host_histories(&buf, [&lens[0], &lens[1], &lens[2]])
+                .is_err()
+        );
+    }
+
+    #[test]
     #[ignore = "requires leased CUDA and fully resident Inkling Mini GGUF"]
     fn unified_walk_matches_legacy_intermediate_states_and_chunks() {
         let path = std::env::var_os("FIFI_INKLING_MODEL_DIR").expect("set FIFI_INKLING_MODEL_DIR");
-        // Test n=1 prefix, small multi-row chunks (5, 17), a full 2048-row chunk, and a
-        // non-aligned final chunk (137) followed by 4 decode tokens (total = 2212 tokens).
-        let chunk_sizes = [1usize, 5, 17, 2048, 137];
+        // Test n=1 prefix, n=2 (< CONV_PAST K/V history shift), small multi-row chunks (5, 17),
+        // a full 2048-row chunk, and a non-aligned final chunk (137) followed by 4 decode tokens.
+        let chunk_sizes = [1usize, 2, 5, 17, 2048, 137];
         let total_prefill: usize = chunk_sizes.iter().sum();
         let decode_steps = 4usize;
         let context = total_prefill + decode_steps + 16;
@@ -1448,7 +2314,8 @@ mod tests {
             "prefill-to-decode transition did not stay on whole_resident_decode"
         );
         eprintln!(
-            "U3a intermediate-state equivalence PASS: chunks={chunk_sizes:?} visits=48 bitwise_eq=100% decode_chained={chained}/{decode_steps}"
+            "Unified Walk intermediate-state equivalence PASS: device_conv={} chunks={chunk_sizes:?} visits=48 bitwise_eq=100% decode_chained={chained}/{decode_steps}",
+            Switch::PrefillDeviceConv.on()
         );
     }
 
@@ -1544,7 +2411,10 @@ mod tests {
                     .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "{label}: recovered decode logits differed from clean reference"
             );
-            eprintln!("U3a rollback gate PASS: {label}");
+            eprintln!(
+                "Unified Walk rollback gate PASS: device_conv={} {label}",
+                Switch::PrefillDeviceConv.on()
+            );
         }
     }
 }

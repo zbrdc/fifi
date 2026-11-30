@@ -516,6 +516,28 @@ impl CpuForward {
         visit: LayerVisit,
         resident_query: bool,
     ) -> Result<Option<PrefillBridge<'_>>, EngError> {
+        self.prefill_bridge_inner(layer, visit, resident_query, resident_query)
+    }
+
+    /// Like [`Self::prefill_bridge`] with resident queries enabled, but skips reading host query
+    /// scales because the caller supplies them from a pre-uploaded device constants slab.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn prefill_bridge_device(
+        &self,
+        layer: &str,
+        visit: LayerVisit,
+    ) -> Result<Option<PrefillBridge<'_>>, EngError> {
+        self.prefill_bridge_inner(layer, visit, true, false)
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn prefill_bridge_inner(
+        &self,
+        layer: &str,
+        visit: LayerVisit,
+        resident_query: bool,
+        load_scales: bool,
+    ) -> Result<Option<PrefillBridge<'_>>, EngError> {
         let Weights::Gguf(weights) = &self.weights else {
             return Ok(None);
         };
@@ -544,7 +566,7 @@ impl CpuForward {
         if capacity < 2 {
             return Ok(None);
         }
-        let scales = resident_query
+        let scales = load_scales
             .then(|| self.prefill_query_scales(&prefix, heads))
             .transpose()?;
         Ok(Some(PrefillBridge {
@@ -559,8 +581,16 @@ impl CpuForward {
             capacity,
             stride,
             scales,
+            resident_query,
             kv,
         }))
+    }
+
+    /// Returns `(query_heads, kv_heads, head_dim)` for `attention`.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn attention_head_dims(&self, attention: Attention) -> (usize, usize, usize) {
+        let h = self.heads(attention);
+        (h.query, h.kv, h.width)
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -869,6 +899,33 @@ impl VisitState {
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn conv_histories_raw(&self) -> [&VecDeque<Vec<f32>>; 4] {
+        [
+            &self.conv.k.0,
+            &self.conv.v.0,
+            &self.conv.attn.0,
+            &self.conv.mlp.0,
+        ]
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn set_conv_histories(&mut self, [k, v, attn, mlp]: [VecDeque<Vec<f32>>; 4]) {
+        self.conv.k.0 = k;
+        self.conv.v.0 = v;
+        self.conv.attn.0 = attn;
+        self.conv.mlp.0 = mlp;
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn kv_history(&self, position: usize) -> attention::History<'_> {
+        attention::History {
+            position,
+            keys: &self.keys,
+            values: &self.values,
+        }
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn is_resident(&self) -> bool {
         self.resident
     }
@@ -1112,6 +1169,7 @@ pub(super) struct PrefillBridge<'a> {
     capacity: usize,
     stride: usize,
     scales: Option<[std::borrow::Cow<'a, [f32]>; 2]>,
+    resident_query: bool,
     kv: bool,
 }
 
@@ -1244,10 +1302,108 @@ impl CpuForward {
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(super) struct DeferredTile<'a> {
+    pub(super) tile_first: usize,
+    pub(super) count: usize,
+    pub(super) coeffs: Option<crate::kernels::cuda::DeviceRange<'a>>,
+    pub(super) side: crate::kernels::cuda::DeviceRange<'a>,
+    pub(super) query_scales: crate::kernels::cuda::DeviceRange<'a>,
+    pub(super) kv_history: crate::kernels::cuda::DeviceRange<'a>,
+    pub(super) kv_weights: crate::kernels::cuda::DeviceRange<'a>,
+    pub(super) shift_scratch: crate::kernels::cuda::DeviceRange<'a>,
+    pub(super) conv_weights: crate::kernels::cuda::DeviceRange<'a>,
+    pub(super) external_out: &'a crate::kernels::cuda::DeviceBuffer,
+    pub(super) sticky_status: crate::kernels::cuda::DeviceRange<'a>,
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 impl PrefillBridge<'_> {
     /// The projection outputs this bridge keeps on the device.
     pub(super) fn keep(&self) -> &'static [usize] {
-        attention::prefill::projection_side(self.scales.is_some(), self.kv)
+        attention::prefill::projection_side(self.resident_query, self.kv)
+    }
+
+    pub(super) fn kv_enabled(&self) -> bool {
+        self.kv
+    }
+
+    /// Consumes a device-resident attention projection tile across attention sub-tiles with zero
+    /// host readback and zero host synchronization. Does not mutate `state`; the caller commits
+    /// `state` atomically at chunk end after verifying sticky chunk statuses.
+    pub(super) fn consume_deferred_tile(
+        &self,
+        forward: &CpuForward,
+        state: &VisitState,
+        kv_hist_len: &mut usize,
+        tile: DeferredTile<'_>,
+        conv: &mut attention::prefill::PrefillConv,
+    ) -> Result<(), EngError> {
+        if !self.kv || !self.resident_query {
+            return Err(super::bad(
+                "deferred Inkling attention tile requires device K/V preparation and resident queries",
+            ));
+        }
+        if tile.count.checked_mul(self.stride) != Some(tile.side.bytes()) {
+            return Err(super::bad(
+                "incorrect Inkling device prefill projection tile extent",
+            ));
+        }
+        let dynamic = tile.coeffs.is_some();
+        if dynamic != (self.visit.attention == Attention::Global) {
+            return Err(super::bad(
+                "Inkling K/V preparation taps disagree with the visit's attention",
+            ));
+        }
+        let coeff_stride = 2 * PrepShape::TAPS * self.heads.kv * size_of::<f32>();
+        let query = attention::prefill::DeviceQueryClip {
+            scales: tile.query_scales,
+            limits: [
+                forward.math.qk_l2_clip_threshold,
+                forward.math.rel_l2_clip_threshold,
+            ],
+            log: forward.math.log_scale(self.visit.attention),
+        };
+        let _span = forward.phase_span(Work::DeviceAttention);
+        for sub_first in (0..tile.count).step_by(self.capacity) {
+            let sub_count = (tile.count - sub_first).min(self.capacity);
+            let sub_side = tile
+                .side
+                .slice(sub_first * self.stride, sub_count * self.stride)?;
+            let sub_coeffs = tile
+                .coeffs
+                .map(|c| c.slice(sub_first * coeff_stride, sub_count * coeff_stride))
+                .transpose()?;
+            let row_idx = tile.tile_first + sub_first;
+            let sub_status = tile.sticky_status.slice(row_idx * 4, sub_count * 4)?;
+            let pos = state.position() + row_idx;
+            self.device.step_prefill_conv_deferred(
+                self.context,
+                self.visit.state_slot,
+                attention::prefill::DeferredAttnTile {
+                    count: sub_count,
+                    side: sub_side,
+                    query,
+                    kv: attention::prefill::DeviceKvPrep {
+                        kv_heads: self.heads.kv,
+                        history_len: *kv_hist_len,
+                        history: tile.kv_history,
+                        weights: tile.kv_weights,
+                        coefficients: sub_coeffs,
+                        shift_scratch: tile.shift_scratch,
+                        limit: forward.math.qk_l2_clip_threshold,
+                        eps: forward.math.rms_norm_eps,
+                    },
+                    history: state.kv_history(pos),
+                    projection: &self.projection,
+                    conv_weights: tile.conv_weights,
+                    external_out: tile.external_out,
+                    sticky_status: sub_status,
+                },
+                conv,
+            )?;
+            *kv_hist_len = (*kv_hist_len + sub_count).min(PrepShape::TAPS - 1);
+        }
+        Ok(())
     }
 
     /// The most rows one attention tile takes.
