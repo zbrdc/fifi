@@ -7,7 +7,7 @@
 use super::{DqMmidCall, GroupedWeight, grouped_dq_serves};
 use crate::EngError;
 use crate::kernels::cuda::prefill::gemm_q::{
-    GemmQIds, GemmQMmidCall, GemmQQuantizeGatherCall, GemmQType, K_GRID, K_MAX,
+    GemmQIds, GemmQMmidCall, GemmQQuantizeGatherCall, GemmQType,
 };
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream, NativeWeight};
@@ -86,7 +86,7 @@ fn gemm_q_serves_weight(ctx: &CudaContext, weight: &NativeWeight) -> bool {
     let Some(ty) = GemmQType::of(quant) else {
         return false;
     };
-    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) {
+    if !ty.prefill_k_valid(k) {
         return false;
     }
     let n = weight.n_rows() / weight.experts().unwrap_or(1);

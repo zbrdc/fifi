@@ -23,6 +23,17 @@ enum class WeightType {
     NVFP4,
 };
 
+template <WeightType WTYPE>
+__host__ __device__ __forceinline__ int typed_k_iters(int k) {
+    if constexpr (WTYPE == WeightType::NVFP4) {
+        return k >> 7;
+    } else if constexpr (WTYPE == WeightType::Q8_0 || WTYPE == WeightType::Q5_0) {
+        return (k + 255) >> 8;
+    } else {
+        return k >> 8;
+    }
+}
+
 __device__ __forceinline__ int swiz_word_idx(int row, int widx) {
     return (((widx >> 2) ^ (row & 7)) << 2) | (widx & 3);
 }
@@ -66,6 +77,38 @@ __device__ __forceinline__ void issue_w_q8_0_k256(
     }
 }
 
+template <int BM>
+__device__ __forceinline__ void issue_w_q8_0_k256_k64(
+        uint8_t *dst_w, const uint8_t * __restrict__ w,
+        int kb, int tile_m, int rows, int n_k64_total, int tx) {
+    constexpr int ROW_WORDS = 68;  /* 272 B / 4 B */
+    constexpr int K64_WORDS = 17;  /*  68 B / 4 B */
+    constexpr int TOTAL_W   = BM * ROW_WORDS;
+    constexpr int STEPS     = (TOTAL_W + 255) / 256;
+    const uint32_t w_row_bytes = static_cast<uint32_t>(n_k64_total) * 68u;
+    const uint32_t k_off       = static_cast<uint32_t>(kb) * 272u;
+    const int rem_k64          = n_k64_total - kb * 4;
+    const int valid_words      = (rem_k64 < 4) ? (rem_k64 * K64_WORDS) : ROW_WORDS;
+
+    int r = tx / ROW_WORDS;
+    int q = tx - r * ROW_WORDS;
+    #pragma unroll
+    for (int s = 0; s < STEPS; ++s) {
+        const int idx = s * 256 + tx;
+        if (TOTAL_W % 256 == 0 || idx < TOTAL_W) {
+            const int grow = tile_m + r;
+            const bool valid = (grow < rows) && (q < valid_words);
+            const uint8_t *src = valid
+                ? (w + static_cast<size_t>(grow) * w_row_bytes + k_off + q * 4)
+                : w;
+            cp_async_ca_4(dst_w + r * 272 + q * 4, src, valid);
+            r += 3;
+            q += 52;
+            if (q >= ROW_WORDS) { q -= ROW_WORDS; r += 1; }
+        }
+    }
+}
+
 template <int BM, bool W_EVICT_FIRST = false>
 __device__ __forceinline__ void issue_w_q5_0_k256(
         uint8_t *dst_w, const uint8_t * __restrict__ w,
@@ -101,6 +144,38 @@ __device__ __forceinline__ void issue_w_q5_0_k256(
     }
 }
 
+template <int BM>
+__device__ __forceinline__ void issue_w_q5_0_k256_k64(
+        uint8_t *dst_w, const uint8_t * __restrict__ w,
+        int kb, int tile_m, int rows, int n_k64_total, int tx) {
+    constexpr int ROW_WORDS = 44;  /* 176 B / 4 B */
+    constexpr int K64_WORDS = 11;  /*  44 B / 4 B */
+    constexpr int TOTAL_W   = BM * ROW_WORDS;
+    constexpr int STEPS     = (TOTAL_W + 255) / 256;
+    const uint32_t w_row_bytes = static_cast<uint32_t>(n_k64_total) * 44u;
+    const uint32_t k_off       = static_cast<uint32_t>(kb) * 176u;
+    const int rem_k64          = n_k64_total - kb * 4;
+    const int valid_words      = (rem_k64 < 4) ? (rem_k64 * K64_WORDS) : ROW_WORDS;
+
+    int r = tx / ROW_WORDS;
+    int q = tx - r * ROW_WORDS;
+    #pragma unroll
+    for (int s = 0; s < STEPS; ++s) {
+        const int idx = s * 256 + tx;
+        if (TOTAL_W % 256 == 0 || idx < TOTAL_W) {
+            const int grow = tile_m + r;
+            const bool valid = (grow < rows) && (q < valid_words);
+            const uint8_t *src = valid
+                ? (w + static_cast<size_t>(grow) * w_row_bytes + k_off + q * 4)
+                : w;
+            cp_async_ca_4(dst_w + r * 176 + q * 4, src, valid);
+            r += 5;
+            q += 36;
+            if (q >= ROW_WORDS) { q -= ROW_WORDS; r += 1; }
+        }
+    }
+}
+
 /* ============================================================================
  * Software-pipelined, CTA-level NVFP4 K=128 unpacker
  * ============================================================================ */
@@ -110,9 +185,9 @@ __device__ __forceinline__ void prefetch_w_nvfp4(
         uint32_t &d4_reg,
         uint2 qs_reg[BM == 128 ? 4 : 2],
         const uint8_t * __restrict__ w,
-        int kb256, int half, int tile_m, int rows, int n_k256_total, int tx) {
-    const uint32_t row_bytes = static_cast<uint32_t>(n_k256_total) * 144u;
-    const uint32_t k_off     = static_cast<uint32_t>(kb256) * 144u + static_cast<uint32_t>(half) * 72u;
+        int kh128, int tile_m, int rows, int n_k128_total, int tx) {
+    const uint32_t row_bytes = static_cast<uint32_t>(n_k128_total) * 72u;
+    const uint32_t k_off     = static_cast<uint32_t>(kh128) * 72u;
     const int max_row = rows - 1;
 
     if constexpr (BM == 128) {
@@ -467,7 +542,7 @@ __device__ __forceinline__ void process_typed_tile(
         const int * __restrict__ ids_dst,
         int *s_dst_col,
         int rows, int col_end, int x_cols, int x_cols_pad, int ld,
-        int n_k256_total,
+        int k_total,
         int tile_m, int tile_n,
         int kb_start, int kb_end) {
     constexpr int WM = BM / WARPS_M;
@@ -510,8 +585,18 @@ __device__ __forceinline__ void process_typed_tile(
     }
 
     if constexpr (WTYPE == WeightType::Q8_0) {
+        const int n_k256_total = k_total >> 8;
+        const int n_k64_total  = k_total >> 6;
+        const bool k_aligned256 = (n_k64_total & 3) == 0;
+        auto issue_w_q8 = [&](uint8_t *dst_w, int kb) {
+            if (k_aligned256) {
+                issue_w_q8_0_k256<BM, W_EVICT_FIRST>(dst_w, w, kb, tile_m, rows, n_k256_total, tx);
+            } else {
+                issue_w_q8_0_k256_k64<BM>(dst_w, w, kb, tile_m, rows, n_k64_total, tx);
+            }
+        };
         if constexpr (BN <= 32) {
-            issue_w_q8_0_k256<BM, W_EVICT_FIRST>(sw_ptr(0), w, kb_start, tile_m, rows, n_k256_total, tx);
+            issue_w_q8(sw_ptr(0), kb_start);
             issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kb_start * 2, tile_n, col_end, x_cols, x_cols_pad, tx);
             cp_async_commit();
             cp_async_wait<0>();
@@ -576,19 +661,26 @@ __device__ __forceinline__ void process_typed_tile(
                 const int w_cur = (kb - kb_start) & 1;
                 const int w_nxt = w_cur ^ 1;
                 const bool has_next = (kb + 1) < kb_end;
+                const bool has_hi = (kb * 4 + 2) < n_k64_total;
                 const uint8_t *sw = sw_ptr(w_cur);
 
-                issue_x_k128<BN, false, GROUPED>(sxq_ptr(1), sxd_ptr(1), nullptr, x_qs, x_ds, kb * 2 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
-                cp_async_commit();
-                if (has_next) {
-                    issue_w_q8_0_k256<BM, W_EVICT_FIRST>(sw_ptr(w_nxt), w, kb + 1, tile_m, rows, n_k256_total, tx);
+                if (has_hi) {
+                    issue_x_k128<BN, false, GROUPED>(sxq_ptr(1), sxd_ptr(1), nullptr, x_qs, x_ds, kb * 2 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
                     cp_async_commit();
+                    if (has_next) {
+                        issue_w_q8(sw_ptr(w_nxt), kb + 1);
+                        cp_async_commit();
+                    }
                 }
 
                 #pragma unroll 1
                 for (int gp = 0; gp < 2; ++gp) {
                     run_q8_sub128(sw, sxq_ptr(0), sxd_ptr(0), gp * 2 + 0, gp * 2 + 0, std::true_type{});
                     run_q8_sub128(sw, sxq_ptr(0), sxd_ptr(0), gp * 2 + 1, gp * 2 + 1, std::false_type{});
+                }
+
+                if (!has_hi) {
+                    break;
                 }
 
                 if (has_next) cp_async_wait<1>(); else cp_async_wait<0>();
@@ -611,7 +703,7 @@ __device__ __forceinline__ void process_typed_tile(
                 }
             }
         } else {
-            issue_w_q8_0_k256<BM, W_EVICT_FIRST>(sw_ptr(0), w, kb_start, tile_m, rows, n_k256_total, tx);
+            issue_w_q8(sw_ptr(0), kb_start);
             issue_x_k64<BN, GROUPED>(sxq_ptr(0), sxd_ptr(0), x_qs, x_ds, kb_start * 4, tile_n, col_end, x_cols, x_cols_pad, tx);
             cp_async_commit();
             cp_async_wait<0>();
@@ -676,51 +768,79 @@ __device__ __forceinline__ void process_typed_tile(
                 const int w_cur = (kb - kb_start) & 1;
                 const int w_nxt = w_cur ^ 1;
                 const bool has_next = (kb + 1) < kb_end;
+                const bool has_hi = (kb * 4 + 2) < n_k64_total;
                 const uint8_t *sw = sw_ptr(w_cur);
 
-                issue_x_k64<BN, GROUPED>(sxq_ptr(1), sxd_ptr(1), x_qs, x_ds, kb * 4 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
-                cp_async_commit();
-                if (has_next) {
-                    issue_w_q8_0_k256<BM, W_EVICT_FIRST>(sw_ptr(w_nxt), w, kb + 1, tile_m, rows, n_k256_total, tx);
+                if (has_hi) {
+                    issue_x_k64<BN, GROUPED>(sxq_ptr(1), sxd_ptr(1), x_qs, x_ds, kb * 4 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
                     cp_async_commit();
-                }
+                    if (has_next) {
+                        issue_w_q8(sw_ptr(w_nxt), kb + 1);
+                        cp_async_commit();
+                    }
 
-                run_q8_sub(sw, sxq_ptr(0), sxd_ptr(0), 0, 0, std::true_type{});
-                run_q8_sub(sw, sxq_ptr(0), sxd_ptr(0), 1, 1, std::false_type{});
+                    run_q8_sub(sw, sxq_ptr(0), sxd_ptr(0), 0, 0, std::true_type{});
+                    run_q8_sub(sw, sxq_ptr(0), sxd_ptr(0), 1, 1, std::false_type{});
 
-                if (has_next) cp_async_wait<1>(); else cp_async_wait<0>();
-                __syncthreads();
-
-                #pragma unroll 1
-                for (int q = 1; q < 3; ++q) {
-                    const int x_cur = q & 1;
-                    const int x_nxt = x_cur ^ 1;
-                    issue_x_k64<BN, GROUPED>(sxq_ptr(x_nxt), sxd_ptr(x_nxt), x_qs, x_ds, kb * 4 + q + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
-                    cp_async_commit();
-
-                    run_q8_sub(sw, sxq_ptr(x_cur), sxd_ptr(x_cur), q * 2 + 0, 0, std::true_type{});
-                    run_q8_sub(sw, sxq_ptr(x_cur), sxd_ptr(x_cur), q * 2 + 1, 1, std::false_type{});
-
-                    cp_async_wait<0>();
+                    if (has_next) cp_async_wait<1>(); else cp_async_wait<0>();
                     __syncthreads();
-                }
 
-                if (has_next) {
-                    issue_x_k64<BN, GROUPED>(sxq_ptr(0), sxd_ptr(0), x_qs, x_ds, (kb + 1) * 4, tile_n, col_end, x_cols, x_cols_pad, tx);
-                    cp_async_commit();
-                }
+                    #pragma unroll 1
+                    for (int q = 1; q < 3; ++q) {
+                        const int x_cur = q & 1;
+                        const int x_nxt = x_cur ^ 1;
+                        issue_x_k64<BN, GROUPED>(sxq_ptr(x_nxt), sxd_ptr(x_nxt), x_qs, x_ds, kb * 4 + q + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
+                        cp_async_commit();
 
-                run_q8_sub(sw, sxq_ptr(1), sxd_ptr(1), 6, 0, std::true_type{});
-                run_q8_sub(sw, sxq_ptr(1), sxd_ptr(1), 7, 1, std::false_type{});
+                        run_q8_sub(sw, sxq_ptr(x_cur), sxd_ptr(x_cur), q * 2 + 0, 0, std::true_type{});
+                        run_q8_sub(sw, sxq_ptr(x_cur), sxd_ptr(x_cur), q * 2 + 1, 1, std::false_type{});
 
-                if (has_next) {
-                    cp_async_wait<0>();
-                    __syncthreads();
+                        cp_async_wait<0>();
+                        __syncthreads();
+                    }
+
+                    if (has_next) {
+                        issue_x_k64<BN, GROUPED>(sxq_ptr(0), sxd_ptr(0), x_qs, x_ds, (kb + 1) * 4, tile_n, col_end, x_cols, x_cols_pad, tx);
+                        cp_async_commit();
+                    }
+
+                    run_q8_sub(sw, sxq_ptr(1), sxd_ptr(1), 6, 0, std::true_type{});
+                    run_q8_sub(sw, sxq_ptr(1), sxd_ptr(1), 7, 1, std::false_type{});
+
+                    if (has_next) {
+                        cp_async_wait<0>();
+                        __syncthreads();
+                    }
+                } else {
+                    const bool has_q1 = (kb * 4 + 1) < n_k64_total;
+                    if (has_q1) {
+                        issue_x_k64<BN, GROUPED>(sxq_ptr(1), sxd_ptr(1), x_qs, x_ds, kb * 4 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
+                        cp_async_commit();
+                    }
+                    run_q8_sub(sw, sxq_ptr(0), sxd_ptr(0), 0, 0, std::true_type{});
+                    run_q8_sub(sw, sxq_ptr(0), sxd_ptr(0), 1, 1, std::false_type{});
+                    if (has_q1) {
+                        cp_async_wait<0>();
+                        __syncthreads();
+                        run_q8_sub(sw, sxq_ptr(1), sxd_ptr(1), 2, 0, std::true_type{});
+                        run_q8_sub(sw, sxq_ptr(1), sxd_ptr(1), 3, 1, std::false_type{});
+                    }
+                    break;
                 }
             }
         }
     } else if constexpr (WTYPE == WeightType::Q5_0) {
-        issue_w_q5_0_k256<BM, W_EVICT_FIRST>(sw_ptr(0), w, kb_start, tile_m, rows, n_k256_total, tx);
+        const int n_k256_total = k_total >> 8;
+        const int n_k64_total  = k_total >> 6;
+        const bool k_aligned256 = (n_k64_total & 3) == 0;
+        auto issue_w_q5 = [&](uint8_t *dst_w, int kb) {
+            if (k_aligned256) {
+                issue_w_q5_0_k256<BM, W_EVICT_FIRST>(dst_w, w, kb, tile_m, rows, n_k256_total, tx);
+            } else {
+                issue_w_q5_0_k256_k64<BM>(dst_w, w, kb, tile_m, rows, n_k64_total, tx);
+            }
+        };
+        issue_w_q5(sw_ptr(0), kb_start);
         issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kb_start * 2, tile_n, col_end, x_cols, x_cols_pad, tx);
         cp_async_commit();
         cp_async_wait<0>();
@@ -785,19 +905,26 @@ __device__ __forceinline__ void process_typed_tile(
             const int w_cur = (kb - kb_start) & 1;
             const int w_nxt = w_cur ^ 1;
             const bool has_next = (kb + 1) < kb_end;
+            const bool has_hi = (kb * 4 + 2) < n_k64_total;
             const uint8_t *sw = sw_ptr(w_cur);
 
-            issue_x_k128<BN, false, GROUPED>(sxq_ptr(1), sxd_ptr(1), nullptr, x_qs, x_ds, kb * 2 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
-            cp_async_commit();
-            if (has_next) {
-                issue_w_q5_0_k256<BM, W_EVICT_FIRST>(sw_ptr(w_nxt), w, kb + 1, tile_m, rows, n_k256_total, tx);
+            if (has_hi) {
+                issue_x_k128<BN, false, GROUPED>(sxq_ptr(1), sxd_ptr(1), nullptr, x_qs, x_ds, kb * 2 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
                 cp_async_commit();
+                if (has_next) {
+                    issue_w_q5(sw_ptr(w_nxt), kb + 1);
+                    cp_async_commit();
+                }
             }
 
             #pragma unroll 1
             for (int gp = 0; gp < 2; ++gp) {
                 run_q5_sub(sw, sxq_ptr(0), sxd_ptr(0), gp * 2 + 0, gp * 2 + 0, std::true_type{});
                 run_q5_sub(sw, sxq_ptr(0), sxd_ptr(0), gp * 2 + 1, gp * 2 + 1, std::false_type{});
+            }
+
+            if (!has_hi) {
+                break;
             }
 
             if (has_next) cp_async_wait<1>(); else cp_async_wait<0>();
@@ -882,51 +1009,42 @@ __device__ __forceinline__ void process_typed_tile(
         };
 
         if constexpr (WTYPE == WeightType::NVFP4) {
+            const int n_k128_total = k_total >> 7;
             uint32_t d4_reg;
             uint2 qs_reg[BM == 128 ? 4 : 2];
-            issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kb_start * 2, tile_n, col_end, x_cols, x_cols_pad, tx);
+            issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kb_start, tile_n, col_end, x_cols, x_cols_pad, tx);
             cp_async_commit();
-            prefetch_w_nvfp4<BM>(d4_reg, qs_reg, w, kb_start, 0, tile_m, rows, n_k256_total, tx);
+            prefetch_w_nvfp4<BM>(d4_reg, qs_reg, w, kb_start, tile_m, rows, n_k128_total, tx);
             store_w_nvfp4<BM>(reinterpret_cast<uint32_t *>(sw_ptr(0)),
                               reinterpret_cast<float *>(sw_ptr(0) + BM * 128),
                               d4_reg, qs_reg, tx);
             cp_async_wait<0>();
             __syncthreads();
 
-            for (int kb = kb_start; kb < kb_end; ++kb) {
-                const bool has_next = (kb + 1) < kb_end;
-
-                issue_x_k128<BN, false, GROUPED>(sxq_ptr(1), sxd_ptr(1), nullptr, x_qs, x_ds, kb * 2 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
-                cp_async_commit();
-                prefetch_w_nvfp4<BM>(d4_reg, qs_reg, w, kb, 1, tile_m, rows, n_k256_total, tx);
-
-                run_k16_scaled_half(sw_ptr(0), reinterpret_cast<const float *>(sw_ptr(0) + BM * 128),
-                                    sxq_ptr(0), sxd_ptr(0));
-
-                store_w_nvfp4<BM>(reinterpret_cast<uint32_t *>(sw_ptr(1)),
-                                  reinterpret_cast<float *>(sw_ptr(1) + BM * 128),
-                                  d4_reg, qs_reg, tx);
-                cp_async_wait<0>();
-                __syncthreads();
+            for (int kh = kb_start; kh < kb_end; ++kh) {
+                const int cur = (kh - kb_start) & 1;
+                const int nxt = cur ^ 1;
+                const bool has_next = (kh + 1) < kb_end;
 
                 if (has_next) {
-                    issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, (kb + 1) * 2, tile_n, col_end, x_cols, x_cols_pad, tx);
+                    issue_x_k128<BN, false, GROUPED>(sxq_ptr(nxt), sxd_ptr(nxt), nullptr, x_qs, x_ds, kh + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
                     cp_async_commit();
-                    prefetch_w_nvfp4<BM>(d4_reg, qs_reg, w, kb + 1, 0, tile_m, rows, n_k256_total, tx);
+                    prefetch_w_nvfp4<BM>(d4_reg, qs_reg, w, kh + 1, tile_m, rows, n_k128_total, tx);
                 }
 
-                run_k16_scaled_half(sw_ptr(1), reinterpret_cast<const float *>(sw_ptr(1) + BM * 128),
-                                    sxq_ptr(1), sxd_ptr(1));
+                run_k16_scaled_half(sw_ptr(cur), reinterpret_cast<const float *>(sw_ptr(cur) + BM * 128),
+                                    sxq_ptr(cur), sxd_ptr(cur));
 
                 if (has_next) {
-                    store_w_nvfp4<BM>(reinterpret_cast<uint32_t *>(sw_ptr(0)),
-                                      reinterpret_cast<float *>(sw_ptr(0) + BM * 128),
+                    store_w_nvfp4<BM>(reinterpret_cast<uint32_t *>(sw_ptr(nxt)),
+                                      reinterpret_cast<float *>(sw_ptr(nxt) + BM * 128),
                                       d4_reg, qs_reg, tx);
                     cp_async_wait<0>();
                     __syncthreads();
                 }
             }
         } else {
+            const int n_k256_total = k_total >> 8;
             constexpr int RAW_BUFS    = (BN <= 32) ? 2 : 1;
             constexpr int RAW_STAGE   = BM * 224;
             constexpr int UNPACK_BASE = RAW_BUFS * RAW_STAGE;
@@ -1044,10 +1162,10 @@ gemm_q_type_dp_kernel(
         int split_k) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
-    const int n_k256 = k >> 8;
+    const int n_k_iters = typed_k_iters<WTYPE>(k);
     const int z = static_cast<int>(blockIdx.z);
-    const int kb_start = (n_k256 * z) / split_k;
-    const int kb_end = (n_k256 * (z + 1)) / split_k;
+    const int kb_start = (n_k_iters * z) / split_k;
+    const int kb_end = (n_k_iters * (z + 1)) / split_k;
     if (kb_start >= kb_end) return;
 
     float *out_base = (split_k == 1)
@@ -1063,7 +1181,7 @@ gemm_q_type_dp_kernel(
         tiles_m, tiles_n, tm, tn);
     process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, false, false, W_EVICT_FIRST>(
         smem, w, x_qs, x_ds, out_base, nullptr, nullptr, 0u, nullptr, ys, nullptr, nullptr,
-        rows, m, m, m_pad, out_ld, n_k256,
+        rows, m, m, m_pad, out_ld, k,
         tm * BM, tn * BN,
         kb_start, kb_end);
 #else
@@ -1089,7 +1207,7 @@ gemm_q_type_streamk_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     __shared__ uint32_t sk_st[12];
-    const uint32_t n_k256 = static_cast<uint32_t>(k >> 8);
+    const uint32_t n_k256 = static_cast<uint32_t>(typed_k_iters<WTYPE>(k));
     if (threadIdx.x == 0u) {
         const uint32_t iter_start = sk_iter_at(static_cast<int>(blockIdx.x), sk_q, sk_r);
         const uint32_t iter_end   = sk_iter_at(static_cast<int>(blockIdx.x) + 1, sk_q, sk_r);
@@ -1179,7 +1297,7 @@ gemm_q_type_streamk_kernel(
         const int tn = static_cast<int>(packed_tile >> 23);
         process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, true, false, W_EVICT_FIRST>(
             smem, w, x_qs, x_ds, dst, fixup_buf, sk_flags, sk_epoch, sk_st, y_scale, nullptr, nullptr,
-            rows, m, m, m_pad, ld, static_cast<int>(n_k256),
+            rows, m, m, m_pad, ld, k,
             tm * BM, tn * BN,
             static_cast<int>(sk_st[9]), static_cast<int>(sk_st[10]));
     }
@@ -1280,7 +1398,7 @@ inline cudaError_t launch_typed_streamk(const uint8_t *w, const int8_t *x_qs, co
     const int tiles_n = static_cast<int>(ceil_div_i64(m, BN));
     const uint32_t total_iters = static_cast<uint32_t>(tiles_m) *
                                  static_cast<uint32_t>(tiles_n) *
-                                 static_cast<uint32_t>(k >> 8);
+                                 static_cast<uint32_t>(typed_k_iters<WTYPE>(k));
     const uint32_t sk_q = total_iters / static_cast<uint32_t>(n_blocks);
     const uint32_t sk_r = total_iters % static_cast<uint32_t>(n_blocks);
     gemm_q_type_streamk_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>
@@ -1346,7 +1464,7 @@ inline cudaError_t launch_typed_single_tile_streamk(
 template <WeightType WTYPE>
 inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, int device,
                                               size_t *out_bytes) {
-    const int n_k256 = k >> 8;
+    const int n_k256 = typed_k_iters<WTYPE>(k);
     const int64_t nsm64 = static_cast<int64_t>(nsm);
     *out_bytes = 0u;
     if (m <= 16) {
@@ -1436,7 +1554,7 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
                                       const float *y_scale, int rows, int k, int m, int ld,
                                       int nsm, int device, cudaStream_t stream) {
     const uint8_t *wb = reinterpret_cast<const uint8_t *>(w);
-    const int n_k256 = k >> 8;
+    const int n_k256 = typed_k_iters<WTYPE>(k);
     const int64_t nsm64 = static_cast<int64_t>(nsm);
 
     if (m <= 16) {
@@ -1555,11 +1673,11 @@ gemm_q_type_mmid_kernel(
     if (grp[0] < 0) return;
 
     const uint8_t *w_expert = w + static_cast<size_t>(grp[0]) * expert_stride;
-    const int n_k256 = k >> 8;
+    const int n_k_iters = typed_k_iters<WTYPE>(k);
     process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, false, true>(
         smem, w_expert, x_qs, x_ds, dst, nullptr, nullptr, 0u, nullptr, y_scale, ids_dst, s_dst_col,
-        rows, grp[2], total_cols, total_cols_pad, ld, n_k256,
-        tm * BM, grp[1], 0, n_k256);
+        rows, grp[2], total_cols, total_cols_pad, ld, k,
+        tm * BM, grp[1], 0, n_k_iters);
 #else
     (void)w; (void)x_qs; (void)x_ds; (void)ids_dst; (void)expert_bounds;
     (void)dst; (void)y_scale; (void)expert_stride; (void)rows; (void)k;

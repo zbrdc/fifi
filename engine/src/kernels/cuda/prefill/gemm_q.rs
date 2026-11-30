@@ -29,8 +29,10 @@ use crate::kernels::cuda::native::prefill::gemm_q::{
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::{NativeBlocks, NativeWeight};
 
-/// Minimum reduction dimension and required multiple for universal Q8_1 activations and `K=128` types.
-pub(crate) const K_ACT_GRID: usize = 128;
+/// Minimum reduction dimension and required multiple for universal Q8_1 activations and `K=64` types.
+pub(crate) const K_ACT_GRID: usize = 64;
+/// Minimum reduction dimension and required multiple for `K=128` weight types (`NVFP4`, `IQ4_NL`, `Q2_0`).
+pub(crate) const K_GRID_128: usize = 128;
 /// Minimum reduction dimension and required multiple for `K=256` weight types.
 pub(crate) const K_GRID: usize = 256;
 /// Maximum reduction dimension (`MAX_DIM`).
@@ -138,18 +140,24 @@ impl GemmQType {
         })
     }
 
-    /// Minimum reduction dimension and required multiple for this weight format (`128` for
-    /// `IQ4_NL`/`Q2_0`, `256` for all other formats).
+    /// Minimum reduction dimension and required multiple for this weight format (`64` for
+    /// `Q5_0`/`Q8_0`, `128` for `NVFP4`/`IQ4_NL`/`Q2_0`, `256` for all other formats).
     pub(crate) fn k_grid(self) -> usize {
         match self {
-            Self::Iq4Nl | Self::Q20 => K_ACT_GRID,
+            Self::Q50 | Self::Q80 => K_ACT_GRID,
+            Self::Nvfp4 | Self::Iq4Nl | Self::Q20 => K_GRID_128,
             _ => K_GRID,
         }
     }
 
-    /// Whether `k` lies on this weight format's valid reduction grid (`k_grid..=K_MAX`).
-    pub(crate) fn k_valid(self, k: usize) -> bool {
-        let g = self.k_grid();
+    /// Whether `k` is enabled for model prefill dispatch on this weight format.
+    /// When `FIFI_CUDA_GEMM_Q_SUB256=1` is unset, `Q5_0`, `Q8_0`, and `NVFP4` keep the legacy
+    /// `K=256` gate so default serving stays unchanged until qualified.
+    pub(crate) fn prefill_k_valid(self, k: usize) -> bool {
+        let g = match self {
+            Self::Q50 | Self::Q80 | Self::Nvfp4 if !sub256_prefill_enabled() => K_GRID,
+            _ => self.k_grid(),
+        };
         (g..=K_MAX).contains(&k) && k.is_multiple_of(g)
     }
 
@@ -236,6 +244,12 @@ pub(crate) fn codebook_prefill_enabled() -> bool {
     std::env::var_os("FIFI_CUDA_GEMM_Q_CODEBOOK").is_none_or(|v| v.to_str() != Some("0"))
 }
 
+/// Whether sub-256 reduction grids (`K=64` for `Q8_0`/`Q5_0` and `K=128` for `NVFP4`) take the
+/// `gemm_q` prefill path: default off until A/B qualified; `FIFI_CUDA_GEMM_Q_SUB256=1` opts in.
+pub(crate) fn sub256_prefill_enabled() -> bool {
+    std::env::var_os("FIFI_CUDA_GEMM_Q_SUB256").is_some_and(|v| v.to_str() == Some("1"))
+}
+
 fn rule(tag: &str, detail: &str) -> EngError {
     EngError::BadRequest(format!("gemm_q: {tag}: {detail}"))
 }
@@ -248,14 +262,18 @@ fn pad16(v: usize) -> Option<usize> {
     v.checked_add(15).map(|x| x & !15)
 }
 
+fn pad128(v: usize) -> Option<usize> {
+    v.checked_add(127).map(|x| x & !127)
+}
+
 fn align256(v: usize) -> Option<usize> {
     v.checked_add(255).map(|x| x & !255)
 }
 
 /// Exact packed Q8_1 activation buffer size in bytes for `(k, m)`.
 ///
-/// Layout: `[0 .. k * m)` holds `int8_t x_qs`, followed by
-/// `(k / 128) * 8 * pad16(m) * 4` bytes of FP32 `x_ds` (`d` and `s`).
+/// Layout: `[0 .. pad128(k) * m)` holds `int8_t x_qs`, followed by
+/// `(pad128(k) / 128) * 8 * pad16(m) * 4` bytes of FP32 `x_ds` (`d` and `s`).
 pub(crate) fn gemm_q_act_bytes(k: usize, m: usize) -> Result<usize, EngError> {
     if !(K_ACT_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_ACT_GRID) {
         return Err(rule(
@@ -267,10 +285,11 @@ pub(crate) fn gemm_q_act_bytes(k: usize, m: usize) -> Result<usize, EngError> {
         return Err(rule("M", &format!("m is {m}, outside 1..={M_MAX}")));
     }
     let m_pad = pad16(m).ok_or_else(|| rule("size overflow", "m_pad overflows"))?;
-    let qs = k
+    let k_pad = pad128(k).ok_or_else(|| rule("size overflow", "k_pad overflows"))?;
+    let qs = k_pad
         .checked_mul(m)
         .ok_or_else(|| rule("size overflow", "x_qs bytes overflow"))?;
-    let ds = (k / 128)
+    let ds = (k_pad / 128)
         .checked_mul(8)
         .and_then(|v| v.checked_mul(m_pad))
         .and_then(|v| v.checked_mul(4))
@@ -474,7 +493,7 @@ pub(crate) fn dense_gemm_q_serves(ctx: &CudaContext, weight: &NativeWeight) -> b
     let Some(ty) = GemmQType::of(quant) else {
         return false;
     };
-    if !(K_GRID..=K_MAX).contains(&k) || !k.is_multiple_of(K_GRID) {
+    if !ty.prefill_k_valid(k) {
         return false;
     }
     ty.weight_bytes(weight.n_rows(), k)
@@ -708,10 +727,11 @@ pub(crate) fn gemm_q_grouped_act_bytes(k: usize, total_cols: usize) -> Result<us
         ));
     }
     let cols_pad = pad16(total_cols).ok_or_else(|| rule("size overflow", "cols_pad overflows"))?;
-    let qs = k
+    let k_pad = pad128(k).ok_or_else(|| rule("size overflow", "k_pad overflows"))?;
+    let qs = k_pad
         .checked_mul(total_cols)
         .ok_or_else(|| rule("size overflow", "x_qs bytes overflow"))?;
-    let ds = (k / 128)
+    let ds = (k_pad / 128)
         .checked_mul(8)
         .and_then(|v| v.checked_mul(cols_pad))
         .and_then(|v| v.checked_mul(4))

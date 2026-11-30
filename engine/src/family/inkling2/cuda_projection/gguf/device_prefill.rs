@@ -1009,7 +1009,7 @@ fn gemm_q_weight(
         DenseDtype::GgufNvfp4 => GemmQType::Nvfp4,
         _ => return None,
     };
-    if !ty.k_valid(k) || !n.is_multiple_of(4) {
+    if !ty.prefill_k_valid(k) || !n.is_multiple_of(4) {
         return None;
     }
     let stride_bytes = ty.weight_bytes(n, k)?;

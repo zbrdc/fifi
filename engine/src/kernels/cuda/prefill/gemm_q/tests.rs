@@ -96,7 +96,7 @@ fn gemm_q_type_of_maps_supported_quant_types() {
 
 #[test]
 fn gemm_q_act_and_fixup_bytes_match_c_oracle() {
-    for k in [128usize, 256, 384, 512, 1152, 2048, 4096, 32_768] {
+    for k in [64usize, 128, 192, 256, 384, 512, 576, 1088, 1152, 2048, 4096, 32_768] {
         for m in [1usize, 15, 16, 17, 64, 133, 512, 4096] {
             let rust_bytes = gemm_q_act_bytes(k, m).expect("valid act_bytes");
             let c_bytes = gemm_q_act_bytes_c(k as i32, m as i32);
@@ -106,9 +106,9 @@ fn gemm_q_act_and_fixup_bytes_match_c_oracle() {
     }
     for (k, m) in [
         (0, 16),
-        (64, 16),
-        (192, 16),
-        (32_896, 16),
+        (32, 16),
+        (96, 16),
+        (32_832, 16),
         (256, 0),
         (256, 4097),
     ] {
@@ -132,8 +132,10 @@ fn gemm_q_quantize_rules_accept_valid_and_refuse_invalid() {
     assert_eq!((ok.k, ok.row_stride, ok.m), (2048, 2064, 133));
     let ok128 = check_quantize_rules(1152, 1152, 16).expect("valid k=1152 quantize");
     assert_eq!((ok128.k, ok128.row_stride, ok128.m), (1152, 1152, 16));
+    let ok64 = check_quantize_rules(1088, 1088, 16).expect("valid k=1088 quantize");
+    assert_eq!((ok64.k, ok64.row_stride, ok64.m), (1088, 1088, 16));
 
-    for k in [0usize, 64, 192, K_MAX + K_ACT_GRID] {
+    for k in [0usize, 32, 96, K_MAX + K_ACT_GRID] {
         let text = q_refusal(check_quantize_rules(k, 2048, 16));
         assert!(text.contains("gemm_q: K"), "k={k}: {text}");
     }
@@ -176,9 +178,27 @@ fn gemm_q_dense_rules_and_needs_pin_every_guard() {
             (ggml, 4096, 131, 67, 200, 13)
         );
     }
-    for ty in [GemmQType::Iq4Nl, GemmQType::Q20] {
+    for ty in [GemmQType::Iq4Nl, GemmQType::Q20, GemmQType::Nvfp4] {
+        assert!(check_dense_rules(ty, 1152, 64, 16, 64, 0, ty == GemmQType::Nvfp4).is_ok());
+        assert!(
+            d_refusal(check_dense_rules(
+                ty,
+                192,
+                64,
+                16,
+                64,
+                0,
+                ty == GemmQType::Nvfp4
+            ))
+            .contains("gemm_q: K")
+        );
+    }
+    for ty in [GemmQType::Q80, GemmQType::Q50] {
+        assert!(check_dense_rules(ty, 64, 64, 16, 64, 0, false).is_ok());
+        assert!(check_dense_rules(ty, 576, 64, 16, 64, 0, false).is_ok());
+        assert!(check_dense_rules(ty, 1088, 64, 16, 64, 0, false).is_ok());
         assert!(check_dense_rules(ty, 1152, 64, 16, 64, 0, false).is_ok());
-        assert!(d_refusal(check_dense_rules(ty, 192, 64, 16, 64, 0, false)).contains("gemm_q: K"));
+        assert!(d_refusal(check_dense_rules(ty, 96, 64, 16, 64, 0, false)).contains("gemm_q: K"));
     }
     assert!(
         d_refusal(check_dense_rules(
@@ -316,6 +336,21 @@ fn make_codebook_weights(ty: GemmQType, n: usize, k: usize, seed: u64) -> Vec<u8
     out
 }
 
+fn make_q80_weights(n: usize, k: usize, seed: u64) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let blocks = n * (k / 32);
+    let mut out = Vec::with_capacity(blocks * 34);
+    for _ in 0..blocks {
+        // Positive normal FP16 scale in ~[0.0156, 0.125] (bit patterns 0x2400..=0x3000).
+        let d_bits: u16 = 0x2400 + (rng.below(0x0c01) as u16);
+        out.extend_from_slice(&d_bits.to_le_bytes());
+        for _ in 0..32 {
+            out.push((rng.next_u64() & 0xff) as u8);
+        }
+    }
+    out
+}
+
 fn make_q50_weights(n: usize, k: usize, seed: u64) -> Vec<u8> {
     let mut rng = Rng::new(seed);
     let blocks = n * (k / 32);
@@ -349,6 +384,7 @@ fn make_nvfp4_weights(n: usize, k: usize, seed: u64) -> Vec<u8> {
 
 fn make_weights(ty: GemmQType, n: usize, k: usize, seed: u64) -> Vec<u8> {
     match ty {
+        GemmQType::Q80 => make_q80_weights(n, k, seed),
         GemmQType::Q50 => make_q50_weights(n, k, seed),
         GemmQType::Nvfp4 => make_nvfp4_weights(n, k, seed),
         GemmQType::Iq2Xxs
@@ -856,7 +892,7 @@ fn gemm_q_dense_weight_evict_first_matches_rollback_bitwise() {
 
 #[test]
 fn gemm_q_grouped_act_bytes_match_c_oracle() {
-    for k in [128usize, 256, 384, 512, 1152, 2048, 4096, 32_768] {
+    for k in [64usize, 128, 192, 256, 384, 512, 576, 1088, 1152, 2048, 4096, 32_768] {
         for total_cols in [1usize, 15, 16, 133, 4096, 16_384, GROUPED_COLS_MAX] {
             let rust_bytes = gemm_q_grouped_act_bytes(k, total_cols).expect("valid grouped act");
             let c_bytes = gemm_q_grouped_act_bytes_c(k as i32, total_cols as i32);
@@ -866,9 +902,9 @@ fn gemm_q_grouped_act_bytes_match_c_oracle() {
     }
     for (k, tc) in [
         (0, 16),
-        (64, 16),
-        (192, 16),
-        (32_896, 16),
+        (32, 16),
+        (96, 16),
+        (32_832, 16),
         (256, 0),
         (256, GROUPED_COLS_MAX + 1),
     ] {
@@ -955,10 +991,11 @@ fn gemm_q_mmid_rules_and_needs_pin_every_guard() {
     assert!(
         format!(
             "{:?}",
-            check_quantize_gather_rules(192, 512, 64, 1, 64).unwrap_err()
+            check_quantize_gather_rules(96, 512, 64, 1, 64).unwrap_err()
         )
         .contains("gemm_q: K")
     );
+    assert!(check_quantize_gather_rules(1088, 1088, 64, 1, 64).is_ok());
     assert!(check_quantize_gather_rules(1152, 1152, 64, 1, 64).is_ok());
     assert!(
         format!(
@@ -1782,5 +1819,287 @@ fn gemm_q_k128_types_match_fp64_reference_at_k1152() {
         );
         let err = energy_nmse(&got, &want);
         assert!(err < 5e-4, "k=1152 mmid {ty:?}: NMSE {err:.3e} >= 5e-4");
+    }
+}
+
+#[test]
+fn gemm_q_sub256_q80_q50_nvfp4_dense_and_mmid_match_fp64() {
+    let Some((ctx, stream, fixup, fixup_bytes, _nsm)) =
+        open_ampere("gemm_q_sub256_q80_q50_nvfp4_dense_and_mmid_match_fp64")
+    else {
+        return;
+    };
+    let poison_fixup = vec![POISON; fixup_bytes];
+
+    struct DenseCase {
+        ty: GemmQType,
+        k: usize,
+        n: usize,
+        m: usize,
+        row_stride: usize,
+        ld: usize,
+        col_off: usize,
+        use_yscale: bool,
+    }
+    let dc = |ty, k, n, m, row_stride, ld, col_off, use_yscale| DenseCase {
+        ty,
+        k,
+        n,
+        m,
+        row_stride,
+        ld,
+        col_off,
+        use_yscale,
+    };
+
+    // Dense coverage across BN=16, BN=32, BN=64, BN=128 / StreamK with odd n, m, ld, col_off.
+    let dense_cases = [
+        dc(GemmQType::Q80, 64, 71, 13, 68, 79, 3, false),
+        dc(GemmQType::Q80, 192, 131, 32, 196, 135, 2, false),
+        dc(GemmQType::Q80, 576, 259, 64, 580, 267, 5, false),
+        dc(GemmQType::Q80, 1088, 387, 131, 1092, 395, 4, false),
+        dc(GemmQType::Q80, 1152, 128, 97, 1152, 128, 0, false),
+        dc(GemmQType::Q50, 64, 67, 15, 68, 73, 2, false),
+        dc(GemmQType::Q50, 192, 133, 48, 196, 141, 3, false),
+        dc(GemmQType::Q50, 1088, 259, 131, 1088, 265, 3, false),
+        dc(GemmQType::Nvfp4, 128, 71, 13, 132, 79, 3, true),
+        dc(GemmQType::Nvfp4, 384, 131, 48, 388, 139, 4, false),
+        dc(GemmQType::Nvfp4, 1152, 259, 131, 1156, 267, 5, true),
+    ];
+
+    for (ci, case) in dense_cases.iter().enumerate() {
+        let DenseCase {
+            ty,
+            k,
+            n,
+            m,
+            row_stride,
+            ld,
+            col_off,
+            use_yscale,
+        } = *case;
+        let x = make_activations(m, k, row_stride, 0x6100_0001 + ci as u64);
+        let x_buf = testkit::upload_f32(&ctx, &x);
+        let y_need = gemm_q_act_bytes(k, m).expect("sub256 act_bytes");
+        let y_buf = testkit::upload_filled(&ctx, POISON, y_need + CANARY);
+        ctx.gemm_q_quantize(
+            &stream,
+            GemmQQuantizeCall {
+                k,
+                row_stride,
+                m,
+                x: x_buf.range(0, x_buf.bytes()).expect("x"),
+                y: y_buf.range(0, y_need).expect("y"),
+            },
+        )
+        .unwrap_or_else(|e| panic!("sub256 dense quantize {ty:?} k={k}: {e:?}"));
+
+        let y_scale_host: Vec<f32> = (0..m).map(|j| 0.3 + 0.01 * (j % 13) as f32).collect();
+        let y_scale_buf = testkit::upload_f32(&ctx, &y_scale_host);
+        let ys_opt = (ty == GemmQType::Nvfp4 && use_yscale)
+            .then(|| y_scale_buf.range(0, m * 4).expect("ys"));
+
+        let w_host = make_weights(ty, n, k, 0x6200_0001 + ci as u64 * 23);
+        let w_buf = testkit::upload_bytes(&ctx, &w_host);
+        let dst_total = m * ld * 4;
+        let dst_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+        fixup
+            .write_at(&stream, 0, &poison_fixup)
+            .expect("poison fixup");
+
+        ctx.gemm_q_dense(
+            &stream,
+            GemmQDenseCall {
+                ty,
+                k,
+                n,
+                m,
+                ld,
+                col_off,
+                w: w_buf.range(0, w_host.len()).expect("w"),
+                y: y_buf.range(0, y_need).expect("y"),
+                dst: dst_buf.range(0, dst_total).expect("dst"),
+                fixup: fixup.range(0, fixup_bytes).expect("fixup"),
+                y_scale: ys_opt,
+            },
+        )
+        .unwrap_or_else(|e| panic!("sub256 dense {ty:?} k={k} m={m}: {e:?}"));
+        stream.synchronize().expect("sync");
+
+        let dst_bytes = testkit::read_bytes(&ctx, &dst_buf, dst_total + CANARY);
+        assert!(
+            dst_bytes[dst_total..].iter().all(|&b| b == POISON),
+            "sub256 dense {ty:?} k={k}: dst canary corrupted"
+        );
+        let dst_f32 = testkit::floats(&dst_bytes[..dst_total]);
+        let mut got = Vec::with_capacity(m * n);
+        for j in 0..m {
+            for i in 0..ld {
+                let v = dst_f32[j * ld + i];
+                if (col_off..col_off + n).contains(&i) {
+                    assert!(v.is_finite(), "sub256 dense {ty:?} k={k}: non-finite");
+                    got.push(f64::from(v));
+                } else {
+                    assert_eq!(v.to_bits(), 0xffff_ffff);
+                }
+            }
+        }
+        let want = reference_fp64(
+            ty,
+            &w_host,
+            &x,
+            row_stride,
+            n,
+            k,
+            m,
+            (ty == GemmQType::Nvfp4 && use_yscale).then_some(&y_scale_host[..]),
+        );
+        let err = energy_nmse(&got, &want);
+        assert!(
+            err < 5e-4,
+            "sub256 dense {ty:?} k={k} m={m}: NMSE {err:.3e} >= 5e-4"
+        );
+    }
+
+    // Grouped mmid coverage for exact Raon-1 (k=1088) and Inkling-2-Mini (k=1152) + edge k=64/128/192.
+    let mmid_cases: &[(GemmQType, usize, usize, usize, usize, usize)] = &[
+        (GemmQType::Q80, 64, 71, 6, 37, 2),
+        (GemmQType::Q80, 192, 131, 6, 80, 2),
+        (GemmQType::Q80, 1088, 131, 8, 96, 4),
+        (GemmQType::Q50, 64, 67, 6, 37, 2),
+        (GemmQType::Q50, 1088, 131, 8, 96, 4),
+        (GemmQType::Nvfp4, 128, 71, 6, 40, 2),
+        (GemmQType::Nvfp4, 1152, 131, 8, 128, 4),
+        (GemmQType::Q80, 1152, 131, 8, 128, 4),
+    ];
+
+    for (ci, &(ty, k, n, n_experts, m, top_k)) in mmid_cases.iter().enumerate() {
+        let shape = GemmQIdsShape {
+            n_experts,
+            m,
+            top_k,
+        };
+        let tc = shape.total_cols();
+        let col_off = 3usize;
+        let ld = n + 9;
+        let row_stride = k + 4;
+        let mut state = 0x6300_0001u64 + ci as u64;
+        let mut ids_host = vec![0i32; tc];
+        for tok in 0..m {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let base = ((state >> 32) as usize) % n_experts;
+            for s in 0..top_k {
+                ids_host[tok * top_k + s] = ((base + s) % n_experts) as i32;
+            }
+        }
+        let ids_buf = testkit::upload_bytes(
+            &ctx,
+            &ids_host
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let ids_g_buf = ctx.allocate(tc * 4).expect("ids_g");
+        let ids_src1_buf = ctx.allocate(tc * 4).expect("ids_src1");
+        let ids_dst_buf = ctx.allocate(tc * 4).expect("ids_dst");
+        let bounds_buf = ctx.allocate((n_experts + 1) * 4).expect("bounds");
+        let built = ctx
+            .gemm_q_build_ids(
+                &stream,
+                GemmQBuildIdsCall {
+                    shape,
+                    ids: ids_buf.range(0, tc * 4).expect("ids"),
+                    ids_g: ids_g_buf.range(0, tc * 4).expect("ids_g"),
+                    ids_src1: ids_src1_buf.range(0, tc * 4).expect("ids_src1"),
+                    ids_dst: ids_dst_buf.range(0, tc * 4).expect("ids_dst"),
+                    expert_bounds: bounds_buf.range(0, (n_experts + 1) * 4).expect("bounds"),
+                    status: None,
+                },
+            )
+            .expect("sub256 build_ids");
+
+        let x = make_activations(tc, k, row_stride, 0x6400_0001 + ci as u64);
+        let x_buf = testkit::upload_f32(&ctx, &x);
+        let y_need = gemm_q_grouped_act_bytes(k, tc).expect("sub256 grouped act");
+        let y_buf = testkit::upload_filled(&ctx, POISON, y_need + CANARY);
+        ctx.gemm_q_quantize_gather(
+            &stream,
+            &built,
+            GemmQQuantizeGatherCall {
+                k,
+                row_stride,
+                x_div: 1,
+                src_rows: tc,
+                x: x_buf.range(0, x_buf.bytes()).expect("x"),
+                y: y_buf.range(0, y_need).expect("y"),
+            },
+        )
+        .unwrap_or_else(|e| panic!("sub256 quantize_gather {ty:?} k={k}: {e:?}"));
+
+        let one_e = ty.weight_bytes(n, k).expect("one expert");
+        let expert_stride = one_e.next_multiple_of(16) + 32;
+        let mut w_stack = vec![0u8; (n_experts - 1) * expert_stride + one_e];
+        for e in 0..n_experts {
+            let w_e = make_weights(ty, n, k, 0x6500_0001 + ci as u64 * 101 + e as u64 * 17);
+            let off = e * expert_stride;
+            w_stack[off..off + one_e].copy_from_slice(&w_e);
+        }
+        let w_buf = testkit::upload_bytes(&ctx, &w_stack);
+        let dst_total = tc * ld * 4;
+        let dst_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+        ctx.gemm_q_mmid(
+            &stream,
+            &built,
+            GemmQMmidCall {
+                ty,
+                k,
+                n,
+                expert_stride,
+                ld,
+                col_off,
+                w: w_buf.range(0, w_stack.len()).expect("w"),
+                y: y_buf.range(0, y_need).expect("y"),
+                dst: dst_buf.range(0, dst_total).expect("dst"),
+                y_scale: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("sub256 mmid {ty:?} k={k}: {e:?}"));
+        stream.synchronize().expect("sync");
+
+        let dst_bytes = testkit::read_bytes(&ctx, &dst_buf, dst_total + CANARY);
+        assert!(dst_bytes[dst_total..].iter().all(|&b| b == POISON));
+        let dst_f32 = testkit::floats(&dst_bytes[..dst_total]);
+        let mut got = Vec::with_capacity(tc * n);
+        for slot in 0..tc {
+            for i in 0..ld {
+                let v = dst_f32[slot * ld + i];
+                if (col_off..col_off + n).contains(&i) {
+                    assert!(v.is_finite(), "sub256 mmid {ty:?} k={k}: non-finite");
+                    got.push(f64::from(v));
+                } else {
+                    assert_eq!(v.to_bits(), 0xffff_ffff);
+                }
+            }
+        }
+        let want = reference_mmid_fp64(
+            ty,
+            &w_stack,
+            expert_stride,
+            &x,
+            row_stride,
+            1,
+            &ids_host,
+            n,
+            k,
+            n_experts,
+            None,
+        );
+        let err = energy_nmse(&got, &want);
+        assert!(
+            err < 5e-4,
+            "sub256 mmid {ty:?} k={k} m={m}: NMSE {err:.3e} >= 5e-4"
+        );
     }
 }

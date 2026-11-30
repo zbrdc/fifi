@@ -298,6 +298,10 @@ __host__ __device__ __forceinline__ int pad16(int v) {
     return (v + 15) & ~15;
 }
 
+__host__ __device__ __forceinline__ int pad128(int v) {
+    return (v + 127) & ~127;
+}
+
 __host__ __device__ __forceinline__ size_t align256(size_t v) {
     return (v + 255u) & ~static_cast<size_t>(255u);
 }
@@ -438,8 +442,9 @@ __global__ void quantize_q8_1_kernel(
         float * __restrict__ x_ds,
         int k, int row_stride, int m, int m_pad) {
     const int col = static_cast<int>(blockIdx.x);
+    const int k_pad = pad128(k);
     const int k_base = static_cast<int>(blockIdx.y) * 512 + static_cast<int>(threadIdx.x) * 4;
-    if (k_base >= k) return;
+    if (k_base >= k_pad) return;
 
     const int k128 = k_base >> 7;
     const int in128 = k_base & 127;
@@ -454,8 +459,10 @@ __global__ void quantize_q8_1_kernel(
         return;
     }
 
-    const float4 v = *reinterpret_cast<const float4 *>(
-        x + static_cast<size_t>(col) * static_cast<size_t>(row_stride) + k_base);
+    const float4 v = (k_base < k)
+        ? *reinterpret_cast<const float4 *>(
+              x + static_cast<size_t>(col) * static_cast<size_t>(row_stride) + k_base)
+        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     quantize_q8_1_store_4(v, x_qs, x_ds, k128, in128, col, m, m_pad);
 }
 
@@ -468,10 +475,11 @@ inline cudaError_t launch_quantize_q8_1(const float *x, void *y, int k, int row_
         return err;
     }
     const int m_pad = pad16(m);
-    const size_t qs_bytes = static_cast<size_t>(k) * static_cast<size_t>(m);
+    const int k_pad = pad128(k);
+    const size_t qs_bytes = static_cast<size_t>(k_pad) * static_cast<size_t>(m);
     int8_t *x_qs = reinterpret_cast<int8_t *>(y);
     float *x_ds = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(y) + qs_bytes);
-    const dim3 grid(static_cast<unsigned>(m_pad), static_cast<unsigned>((k + 511) / 512), 1u);
+    const dim3 grid(static_cast<unsigned>(m_pad), static_cast<unsigned>((k_pad + 511) / 512), 1u);
     const dim3 block(128u, 1u, 1u);
     quantize_q8_1_kernel<<<grid, block, 0, stream>>>(x, x_qs, x_ds, k, row_stride, m, m_pad);
     return cudaGetLastError();

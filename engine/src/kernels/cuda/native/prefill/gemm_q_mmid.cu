@@ -16,7 +16,8 @@
 
 namespace {
 
-constexpr int kKActGrid = 128;
+constexpr int kKActGrid = 64;
+constexpr int kKGrid128 = 128;
 constexpr int kKGrid = 256;
 constexpr int kKMax = 32768;
 constexpr int kColsMax = INFERENCE_CUDA_GEMM_Q_MAX_TOKENS * INFERENCE_CUDA_GEMM_Q_MAX_TOP_K;
@@ -33,21 +34,21 @@ struct WeightSpec {
 
 WeightSpec weight_spec(int type) {
     switch (type) {
-    case INFERENCE_CUDA_TYPE_Q5_0:  return {32, 22, kKGrid, 0u};
-    case INFERENCE_CUDA_TYPE_Q8_0:  return {32, 34, kKGrid, 0u};
+    case INFERENCE_CUDA_TYPE_Q5_0:  return {32, 22, kKActGrid, 0u};
+    case INFERENCE_CUDA_TYPE_Q8_0:  return {32, 34, kKActGrid, 0u};
     case INFERENCE_CUDA_TYPE_Q4_K:  return {256, 144, kKGrid, 0u};
     case INFERENCE_CUDA_TYPE_Q6_K:  return {256, 210, kKGrid, 0u};
-    case INFERENCE_CUDA_TYPE_NVFP4: return {64, 36, kKGrid, 0u};
+    case INFERENCE_CUDA_TYPE_NVFP4: return {64, 36, kKGrid128, 0u};
     case gguf::kIq2Xxs:             return {256, gguf::Iq2Xxs::kBlockBytes, kKGrid, 4u * gguf::Iq2Xxs::kHostTabWords};
     case gguf::kIq2Xs:              return {256, gguf::Iq2Xs::kBlockBytes, kKGrid, 4u * gguf::Iq2Xs::kHostTabWords};
     case gguf::kIq3Xxs:             return {256, gguf::Iq3Xxs::kBlockBytes, kKGrid, 4u * gguf::Iq3Xxs::kHostTabWords};
     case gguf::kIq1S:               return {256, gguf::Iq1S::kBlockBytes, kKGrid, 4u * gguf::Iq1S::kHostTabWords};
-    case gguf::kIq4Nl:              return {32, gguf::Iq4Nl::kBlockBytes, kKActGrid, 4u * gguf::Iq4Nl::kHostTabWords};
+    case gguf::kIq4Nl:              return {32, gguf::Iq4Nl::kBlockBytes, kKGrid128, 4u * gguf::Iq4Nl::kHostTabWords};
     case gguf::kIq3S:               return {256, gguf::Iq3S::kBlockBytes, kKGrid, 4u * gguf::Iq3S::kHostTabWords};
     case gguf::kIq2S:               return {256, gguf::Iq2S::kBlockBytes, kKGrid, 4u * gguf::Iq2S::kHostTabWords};
     case gguf::kIq4Xs:              return {256, gguf::Iq4Xs::kBlockBytes, kKGrid, 4u * gguf::Iq4Xs::kHostTabWords};
     case gguf::kIq1M:               return {256, gguf::Iq1M::kBlockBytes, kKGrid, 4u * gguf::Iq1M::kHostTabWords};
-    case gguf::kQ2_0:               return {64, gguf::Q2_0::kBlockBytes, kKActGrid, 4u * gguf::Q2_0::kHostTabWords};
+    case gguf::kQ2_0:               return {64, gguf::Q2_0::kBlockBytes, kKGrid128, 4u * gguf::Q2_0::kHostTabWords};
     default:                        return {0, 0, 0, 0u};
     }
 }
@@ -63,8 +64,9 @@ bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
 }
 
 size_t grouped_act_bytes_unchecked(int k, int total_cols) {
-    const size_t qs_bytes = static_cast<size_t>(k) * static_cast<size_t>(total_cols);
-    const size_t ds_bytes = static_cast<size_t>(k / 128) * 8u *
+    const int k_pad = gemm_q_ampere::pad128(k);
+    const size_t qs_bytes = static_cast<size_t>(k_pad) * static_cast<size_t>(total_cols);
+    const size_t ds_bytes = static_cast<size_t>(k_pad / 128) * 8u *
                             static_cast<size_t>(gemm_q_ampere::pad16(total_cols)) * sizeof(float);
     return qs_bytes + ds_bytes;
 }
@@ -171,8 +173,9 @@ __global__ void gemm_q_quantize_gather_kernel(
         int k, int row_stride, int total_cols, int total_cols_pad,
         int x_div, int src_rows) {
     const int col = static_cast<int>(blockIdx.x);
+    const int k_pad = gemm_q_ampere::pad128(k);
     const int k_base = static_cast<int>(blockIdx.y) * 512 + static_cast<int>(threadIdx.x) * 4;
-    if (k_base >= k) return;
+    if (k_base >= k_pad) return;
 
     const int k128 = k_base >> 7;
     const int in128 = k_base & 127;
@@ -192,8 +195,10 @@ __global__ void gemm_q_quantize_gather_kernel(
     const int src_row = slot / x_div;
     if (src_row >= src_rows) return;
 
-    const float4 v = *reinterpret_cast<const float4 *>(
-        x + static_cast<size_t>(src_row) * static_cast<size_t>(row_stride) + k_base);
+    const float4 v = (k_base < k)
+        ? *reinterpret_cast<const float4 *>(
+              x + static_cast<size_t>(src_row) * static_cast<size_t>(row_stride) + k_base)
+        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     gemm_q_ampere::quantize_q8_1_store_4(v, x_qs, x_ds, k128, in128, col, total_cols, total_cols_pad);
 }
 
@@ -416,11 +421,12 @@ extern "C" int inference_cuda_gemm_q_quantize_gather(
         }
         if (failure.ok()) {
             const int cols_pad = gemm_q_ampere::pad16(args->total_cols);
-            const size_t qs_bytes = static_cast<size_t>(args->k) * static_cast<size_t>(args->total_cols);
+            const int k_pad = gemm_q_ampere::pad128(args->k);
+            const size_t qs_bytes = static_cast<size_t>(k_pad) * static_cast<size_t>(args->total_cols);
             int8_t *x_qs = reinterpret_cast<int8_t *>(args->y);
             float *x_ds = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(args->y) + qs_bytes);
             const dim3 grid(static_cast<unsigned>(cols_pad),
-                            static_cast<unsigned>((args->k + 511) / 512), 1u);
+                            static_cast<unsigned>((k_pad + 511) / 512), 1u);
             gemm_q_quantize_gather_kernel<<<grid, 128u, 0, static_cast<cudaStream_t>(stream)>>>(
                 reinterpret_cast<const float *>(args->x), args->ids_dst, x_qs, x_ds,
                 args->k, args->row_stride, args->total_cols, cols_pad, args->x_div, args->src_rows);
@@ -448,7 +454,8 @@ extern "C" int inference_cuda_gemm_q_mmid(const inference_cuda_gemm_q_mmid_args 
             failure.record(cudaErrorNotSupported, INFERENCE_CUDA_STAGE_LAUNCH);
         }
         if (failure.ok()) {
-            const size_t qs_bytes = static_cast<size_t>(args->k) * static_cast<size_t>(args->total_cols);
+            const size_t qs_bytes = static_cast<size_t>(gemm_q_ampere::pad128(args->k)) *
+                                    static_cast<size_t>(args->total_cols);
             const int8_t *x_qs = reinterpret_cast<const int8_t *>(args->y);
             const float *x_ds = reinterpret_cast<const float *>(
                 reinterpret_cast<const uint8_t *>(args->y) + qs_bytes);
