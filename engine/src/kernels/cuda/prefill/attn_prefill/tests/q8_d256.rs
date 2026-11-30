@@ -626,17 +626,160 @@ fn q8_d256_g8_matches_f64_and_staged_fp16_dsplit() {
                     max_ulp = max_ulp.max(ulp);
                 }
             }
-            assert_eq!(
-                max_ulp, 0,
-                "{}: direct Q8 dsplit differs from kv8_dequant + F16 dsplit (max_ulp={max_ulp}, max_abs={max_abs:.6e})",
-                case.name
-            );
+            let fa2_opt_in = std::env::var("FIFI_CUDA_ATTN_PREFILL_Q8_FA2").as_deref() == Ok("1");
+            if fa2_opt_in {
+                let fa2_bound = 1e-5 * got.max_v;
+                assert!(
+                    max_abs <= fa2_bound,
+                    "{}: FA2 Q8 differs from staged F16 dsplit beyond fp32 associativity bound (max_ulp={max_ulp}, max_abs={max_abs:.6e} > {fa2_bound:.6e})",
+                    case.name
+                );
+            } else {
+                assert_eq!(
+                    max_ulp, 0,
+                    "{}: direct Q8 dsplit differs from kv8_dequant + F16 dsplit (max_ulp={max_ulp}, max_abs={max_abs:.6e})",
+                    case.name
+                );
+            }
             eprintln!(
-                "Q8_D256_PARITY {} supported=true max_f64={max_f64:.3e} staged_max_ulp={max_ulp} staged_max_abs={max_abs:.3e}",
+                "Q8_D256_PARITY {} supported=true fa2={fa2_opt_in} max_f64={max_f64:.3e} staged_max_ulp={max_ulp} staged_max_abs={max_abs:.3e}",
                 case.name
             );
         }
     }
+}
+
+#[test]
+fn q8_d256_g8_extreme_scores_and_odd_tiles_match_f64() {
+    if !testkit::device_present("q8_d256_g8_extreme_scores_and_odd_tiles_match_f64") {
+        return;
+    }
+    // Exercises odd/partial q_tiles (m=33 -> 5 tiles = 2 full pairs + 1 lone tile), split
+    // boundaries where tile0 and tile1 have different active split counts, and large-magnitude Q
+    // scores that saturate/underflow softmax and hit the m_run == m_new fast path repeatedly.
+    let capacity = 160usize;
+    let m = 33usize;
+    let p0 = 0usize;
+    let cache = build_q8_cache_for(Q8_KV_HEADS, capacity, 0xFA20_0033);
+    let mut rng = Rng::new(0xFA20_7777);
+    let q_len = m * Q8_HEADS * Q8_DIM;
+    let q_vals: Vec<f32> = (0..q_len).map(|_| (rng.normal() * 3.5) as f32).collect();
+
+    let ctx = CudaContext::new().expect("ctx");
+    let stream = ctx.stream().expect("stream");
+    let q_buf = ctx.upload(&le(&q_vals)).expect("q");
+    let kc = ctx.upload(&cache.codes[0]).expect("kc");
+    let vc = ctx.upload(&cache.codes[1]).expect("vc");
+    let ks = ctx.upload(&le16(&cache.scales[0])).expect("ks");
+    let vs = ctx.upload(&le16(&cache.scales[1])).expect("vs");
+    let views = [
+        kv8_plane_view(
+            kc.range(0, kc.bytes()).unwrap(),
+            ks.range(0, ks.bytes()).unwrap(),
+            capacity,
+            Q8_DIM,
+        ),
+        kv8_plane_view(
+            vc.range(0, vc.bytes()).unwrap(),
+            vs.range(0, vs.bytes()).unwrap(),
+            capacity,
+            Q8_DIM,
+        ),
+    ];
+    let split = CpfAttnSplit {
+        max_splits: 4,
+        min_keys: 32,
+    };
+    let part_bytes = cpf_attn_part_bytes(
+        CpfAttnGeometry {
+            m,
+            n_head: Q8_HEADS,
+            n_kv_head: Q8_KV_HEADS,
+            head_dim: Q8_DIM,
+        },
+        CpfAttnPlan {
+            q_tile: CPF_ATTN_Q_TILE,
+            max_splits: split.max_splits,
+            min_keys: split.min_keys,
+        },
+    )
+    .expect("part_bytes");
+    let part = ctx.upload(&vec![PART_FILL; part_bytes]).expect("part");
+    let out = ctx.upload(&vec![OUT_FILL; q_len * 4]).expect("out");
+    let status = ctx.upload(&0i32.to_le_bytes()).expect("status");
+
+    ctx.attn_prefill(
+        &stream,
+        AttnPrefillCall {
+            storage: views[0].layout.storage,
+            kv_views: Some(views),
+            shape: AttnPrefillShape {
+                m,
+                n_head: Q8_HEADS,
+                n_kv_head: Q8_KV_HEADS,
+                head_dim: Q8_DIM,
+                cache_rows: capacity,
+                ld: 0,
+                p0: p0 as i64,
+            },
+            span: CpfAttnSpan::FULL,
+            split,
+            q_tile: CPF_ATTN_Q_TILE,
+            scale: SCALE,
+            q: q_buf.range(0, q_buf.bytes()).unwrap(),
+            proj: None,
+            sinks: None,
+            k_cache: views[0].payload,
+            v_cache: views[1].payload,
+            part: part.range(0, part_bytes).unwrap(),
+            out: out.range(0, out.bytes()).unwrap(),
+            status: Some(status.range(0, 4).unwrap()),
+        },
+    )
+    .expect("launch");
+    stream.synchronize().expect("sync");
+    let status_val = i32::from_le_bytes(testkit::read_bytes(&ctx, &status, 4).try_into().unwrap());
+    assert_eq!(status_val, 0);
+    let got: Vec<f32> = testkit::read_bytes(&ctx, &out, out.bytes())
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
+    assert!(
+        got.iter().all(|v| v.is_finite()),
+        "extreme-score FA2/dsplit output must remain finite"
+    );
+
+    let q_f64: Vec<f64> = q_vals
+        .iter()
+        .map(|&v| f64::from(f16_to_f32(f16_bits(v))))
+        .collect();
+    let expected = sdpa_f64(
+        &q_f64,
+        &cache.values[0],
+        &cache.values[1],
+        m,
+        Q8_HEADS,
+        capacity,
+        Q8_DIM,
+        Q8_HEADS / Q8_KV_HEADS,
+        f64::from(SCALE),
+        p0 as u32,
+        0,
+        None,
+        None,
+    );
+    let max_f64 = got
+        .iter()
+        .zip(&expected)
+        .map(|(&a, &r)| (f64::from(a) - r).abs())
+        .fold(0.0f64, f64::max);
+    let bound = 1.5e-2 * cache.max_v;
+    assert!(
+        max_f64 <= bound,
+        "extreme-score odd-tile max_f64={max_f64:.6e} > {bound:.6e}"
+    );
 }
 
 #[test]

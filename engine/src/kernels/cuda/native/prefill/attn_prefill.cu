@@ -1535,6 +1535,38 @@ D512Arm q8_d256_arm(int device) {
     return arm;
 }
 
+/* Opt-in FlashAttention-2 warp-row-partitioned Q8 D256 GQA-8 part kernel. Unset and all values
+ * other than exactly "1" keep attn_prefill_part_q8_dsplit_k. Read once per process. */
+bool q8_d256_fa2_enabled() {
+    static const bool enabled =
+        attn_prefill_plan::adaptive_enabled(std::getenv("FIFI_CUDA_ATTN_PREFILL_Q8_FA2"));
+    return enabled;
+}
+
+D512Arm q8_d256_fa2_arm(int device) {
+    static std::mutex arms_mutex;
+    static std::map<int, D512Arm> arms;
+    std::lock_guard<std::mutex> lock(arms_mutex);
+    const auto it = arms.find(device);
+    if (it != arms.end()) return it->second;
+    D512Arm arm = {false, cudaSuccess};
+    int limit = 0, device_threads = 0;
+    arm.err = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (arm.err == cudaSuccess)
+        arm.err = cudaDeviceGetAttribute(&device_threads, cudaDevAttrMaxThreadsPerBlock, device);
+    cudaFuncAttributes attr = {};
+    if (arm.err == cudaSuccess) arm.err = cudaFuncGetAttributes(&attr, attn_prefill_part_q8_fa2_k);
+    if (arm.err != cudaSuccess) return arm;
+    arm.ok = attn_prefill_plan::q8_fa2_available(
+        attr.ptxVersion, limit > 0 ? size_t(limit) : 0, attr.sharedSizeBytes, kSmemBytes,
+        attr.localSizeBytes, device_threads, attr.maxThreadsPerBlock);
+    if (arm.ok)
+        arm.err = cudaFuncSetAttribute(attn_prefill_part_q8_fa2_k,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
+    if (arm.err == cudaSuccess) arms.emplace(device, arm);
+    return arm;
+}
+
 /* Direct Q8 tensor-core path for head_dim 256, GQA 4 or 8 on sm_80+ with 96 KB opt-in smem; falls
  * back transparently to the scalar Q8 kernel on older architectures or smaller smem opt-in limits. */
 template <int kG = kGroup>
@@ -1556,11 +1588,32 @@ static Failure enqueue_q8_d256_dsplit(const Args &k, inference_cuda_attn_kv_pair
         const int q_tiles = (k.m + kQTile - 1) / kQTile;
         const bool fast_f16 = views.k.q8_signed == 1 && views.v.q8_signed == 1 &&
                               views.k.scale_dtype == 0 && views.v.scale_dtype == 0;
-        const auto part = fast_f16 ? attn_prefill_part_q8_dsplit_k<true, kG>
-                                   : attn_prefill_part_q8_dsplit_k<false, kG>;
-        part<<<dim3(q_tiles, k.n_kv_head, k.mode == 1 ? 1 : k.max_splits),
-               kThreadsD, kSmemBytes, (cudaStream_t)stream>>>(k, views);
-        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        bool launched_fa2 = false;
+        if constexpr (kG == kGroup) {
+            if (q8_d256_fa2_enabled() && fast_f16 && k.mode == 0 && k.ring == 0 && k.window == 0) {
+                const D512Arm fa2 = q8_d256_fa2_arm(device);
+                if (fa2.err != cudaSuccess) {
+                    failure.record(fa2.err, INFERENCE_CUDA_STAGE_LAUNCH);
+                    if (cudaPeekAtLastError() == fa2.err) (void)cudaGetLastError();
+                    return failure;
+                }
+                if (fa2.ok) {
+                    const int q_pairs = (q_tiles + 1) / 2;
+                    attn_prefill_part_q8_fa2_k<<<dim3(q_pairs, k.n_kv_head, k.max_splits),
+                                                 kFa2Threads, kSmemBytes, (cudaStream_t)stream>>>(
+                        k, views);
+                    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+                    launched_fa2 = true;
+                }
+            }
+        }
+        if (!launched_fa2) {
+            const auto part = fast_f16 ? attn_prefill_part_q8_dsplit_k<true, kG>
+                                       : attn_prefill_part_q8_dsplit_k<false, kG>;
+            part<<<dim3(q_tiles, k.n_kv_head, k.mode == 1 ? 1 : k.max_splits), kThreadsD,
+                   kSmemBytes, (cudaStream_t)stream>>>(k, views);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        }
     }
     if (failure.ok() && k.mode != 1) {
         attn_prefill_combine_k<kHeadDim, kG><<<dim3(k.n_head, k.m), kHeadDim, 0,

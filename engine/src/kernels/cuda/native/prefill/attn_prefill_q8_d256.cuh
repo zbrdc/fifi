@@ -381,6 +381,354 @@ __global__ void __launch_bounds__(kThreadsD, 1)
             make_float2(o[j][2], o[j][3]);
     }
 #else
+    (void)a;
+    (void)views;
+    __trap();
+#endif
+}
+
+/* FlashAttention-2 warp-row-partitioned Q8 part kernel for head_dim 256, GQA 8 (sm_80+, opt-in via
+ * FIFI_CUDA_ATTN_PREFILL_Q8_FA2=1). Eliminates the head_dim quarter split: 8 warps (256 threads)
+ * own 16 query tokens x 8 heads = 128 rows (two consecutive kQTile=8 partial cells, writing the
+ * exact same partial layout as attn_prefill_part_q8_dsplit_k so combine_k and launch_plan are
+ * unchanged). Each warp owns 16 rows x all 256 head dims, so S, online softmax, and P stay 100%
+ * in registers with zero bar_row_group barriers and zero exchange smem traffic.
+ *
+ * Shared memory layout (96 KB = kSmemBytes, identical opt-in cap):
+ *   [0 .. 64 KB):  Q tile (128 rows x 256 fp16, XOR-swizzled)
+ *   [64 .. 80 KB): K stage (32 keys x 256 fp16, XOR-swizzled)
+ *   [80 .. 96 KB): V stage (32 keys x 256 fp16, XOR-swizzled)
+ * Disjoint K and V stages let V(tile n) load and dequantize during Q*K^T(tile n), and K(tile n+1)
+ * load and dequantize during P*V(tile n), overlapping both global loads and Q8 dequant ALU with
+ * 64-MMA Tensor Core bursts while cutting K/V global bandwidth and Q8 dequant work in half. */
+constexpr int kFa2Threads = 256;
+constexpr int kFa2QBytes = 2 * kRows * kHeadDim * 2;  // 128 x 256 fp16 = 64 KB
+static_assert(kFa2QBytes + 2 * kPlaneBytes == kSmemBytes, "FA2 Q8 shared memory");
+
+struct Q8Fa2RawPlane {
+    uint2 codes[4];
+    unsigned short scales[4];
+};
+
+__device__ inline void q8_fa2_load_plane(const inference_cuda_attn_kv_view &view, int kvh, int base,
+                                         int loop_end, int loop_max_p, Q8Fa2RawPlane &r) {
+    const int j0 = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2;
+    const unsigned char *p = (const unsigned char *)view.payload +
+                             (size_t)kvh * view.payload_head_stride_bytes + 8 * lane;
+    const unsigned char *sp = (const unsigned char *)view.scales +
+                              (size_t)kvh * view.scale_head_stride_bytes +
+                              (size_t)group * view.scale_group_stride_bytes;
+    if (base + kTile <= loop_end && base + kTile - 1 <= loop_max_p) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const size_t row = (size_t)(base + j0 + 8 * t);
+            r.codes[t] = *reinterpret_cast<const uint2 *>(p + row * view.payload_time_stride_bytes);
+            r.scales[t] = *reinterpret_cast<const unsigned short *>(
+                sp + row * view.scale_time_stride_bytes);
+        }
+        return;
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int key = base + j0 + 8 * t;
+        if (key >= loop_end || key > loop_max_p) {
+            r.codes[t] = make_uint2(0, 0);
+            r.scales[t] = 0;
+            continue;
+        }
+        const size_t row = (size_t)key;
+        r.codes[t] = *reinterpret_cast<const uint2 *>(p + row * view.payload_time_stride_bytes);
+        r.scales[t] =
+            *reinterpret_cast<const unsigned short *>(sp + row * view.scale_time_stride_bytes);
+    }
+}
+
+#if __CUDA_ARCH__ >= 800
+__device__ inline void q8_fa2_store_plane_step(const Q8Fa2RawPlane &r, unsigned char *plane_smem,
+                                               int t) {
+    const int j0 = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const unsigned off = swz<kHeadDim>(j0 + 8 * t, lane);
+    *reinterpret_cast<uint4 *>(plane_smem + off) = q8_dequant8_signed_f16(r.codes[t], r.scales[t]);
+}
+
+__device__ inline void q8_fa2_load_q_smem(const Args &a, int t0_base, int kvh,
+                                          unsigned char *q_smem) {
+    const int chunk = threadIdx.x & 31;
+    const int r0 = threadIdx.x >> 5;
+#pragma unroll
+    for (int step = 0; step < 16; ++step) {
+        const int r = r0 + 8 * step;
+        const int t = t0_base + (r >> 3);
+        const int hg = r & 7;
+        uint4 packed = make_uint4(0, 0, 0, 0);
+        if (t < a.m) {
+            const float *qp =
+                a.q + ((size_t)t * a.n_head + kvh * kGroup + hg) * kHeadDim + 8 * chunk;
+            const float4 v0 = *reinterpret_cast<const float4 *>(qp);
+            const float4 v1 = *reinterpret_cast<const float4 *>(qp + 4);
+            const __half2 h0 = __floats2half2_rn(v0.x, v0.y);
+            const __half2 h1 = __floats2half2_rn(v0.z, v0.w);
+            const __half2 h2 = __floats2half2_rn(v1.x, v1.y);
+            const __half2 h3 = __floats2half2_rn(v1.z, v1.w);
+            packed = make_uint4(*reinterpret_cast<const unsigned *>(&h0),
+                                *reinterpret_cast<const unsigned *>(&h1),
+                                *reinterpret_cast<const unsigned *>(&h2),
+                                *reinterpret_cast<const unsigned *>(&h3));
+        }
+        *reinterpret_cast<uint4 *>(q_smem + swz<kHeadDim>(r, chunk)) = packed;
+    }
+}
+#endif
+
+__global__ void __launch_bounds__(kFa2Threads, 1)
+    attn_prefill_part_q8_fa2_k(Args a, inference_cuda_attn_kv_pair views) {
+#if __CUDA_ARCH__ >= 800
+    if (!bounds_ok(a)) {
+        report_bound_violation(a);
+        return;
+    }
+    extern __shared__ __align__(16) unsigned char dsmem[];
+    const int q_tiles = (a.m + kQTile - 1) / kQTile;
+    const int q_pairs = (q_tiles + 1) / 2;
+    const int pair = q_pairs - 1 - (int)blockIdx.x;
+    const int tile0 = 2 * pair, tile1 = tile0 + 1;
+    const int kvh = blockIdx.y, s = blockIdx.z;
+
+    Block b0 = {}, b1 = {};
+    const bool act0 = block_of<kHeadDim, kGroup>(a, s, kvh, tile0, b0);
+    const bool act1 = (tile1 < q_tiles) && block_of<kHeadDim, kGroup>(a, s, kvh, tile1, b1);
+    if (!act0 && !act1) return;
+
+    const int loop_begin = act0 && act1 ? min(b0.k_begin, b1.k_begin)
+                                        : (act0 ? b0.k_begin : b1.k_begin);
+    const int loop_end = act0 && act1 ? max(b0.k_end, b1.k_end) : (act0 ? b0.k_end : b1.k_end);
+    const int loop_max_p = act1 ? b1.max_p : b0.max_p;
+
+    unsigned char *const q_smem = dsmem;
+    unsigned char *const k_smem = dsmem + kFa2QBytes;
+    unsigned char *const v_smem = k_smem + kPlaneBytes;
+    const unsigned q_smem_addr = smem_addr(q_smem);
+    const unsigned k_smem_addr = smem_addr(k_smem);
+    const unsigned v_smem_addr = smem_addr(v_smem);
+
+    q8_fa2_load_q_smem(a, tile0 * kQTile, kvh, q_smem);
+
+    Q8Fa2RawPlane raw_plane;
+    const bool has_tile = loop_begin < loop_end && loop_begin <= loop_max_p;
+    if (has_tile) {
+        q8_fa2_load_plane(views.k, kvh, loop_begin, loop_end, loop_max_p, raw_plane);
+#pragma unroll
+        for (int t = 0; t < 4; ++t) q8_fa2_store_plane_step(raw_plane, k_smem, t);
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int half_blk = warp >> 2, rg = warp & 3;
+    const bool my_act = half_blk == 0 ? act0 : act1;
+    const int mb_t0 = half_blk == 0 ? b0.t0 : b1.t0;
+    const int mb_k_begin = half_blk == 0 ? b0.k_begin : b1.k_begin;
+    const int mb_k_end = half_blk == 0 ? b0.k_end : b1.k_end;
+    float *const mb_stats = half_blk == 0 ? b0.stats : b1.stats;
+    float *const mb_accs = half_blk == 0 ? b0.accs : b1.accs;
+    const int p_row0 = a.p0 + mb_t0 + 2 * rg, p_row1 = p_row0 + 1;
+    const float score_scale = a.scale;
+
+    const int g = lane >> 2, c = (lane & 3) * 2;
+    const int mi = lane >> 3, rr = lane & 7;
+    const int q_row = 16 * warp + 8 * (mi & 1) + rr;
+    const int q_c_off = mi >> 1;
+    const int k_key = 8 * (mi >> 1) + rr, k_c_off = mi & 1;
+    const int v_key = 8 * (mi & 1) + rr, v_c_off = mi >> 1;
+
+    float o[32][4];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        o[j][0] = 0.f;
+        o[j][1] = 0.f;
+        o[j][2] = 0.f;
+        o[j][3] = 0.f;
+    }
+    float m_run[2] = {-INFINITY, -INFINITY}, l_run[2] = {0.f, 0.f};
+
+    for (int base = loop_begin; base < loop_end && base <= loop_max_p; base += kTile) {
+        /* Issue V(base) loads before Q*K^T; V_smem is free until the barrier below. */
+        q8_fa2_load_plane(views.v, kvh, base, loop_end, loop_max_p, raw_plane);
+
+        float sq[4][4];
+#pragma unroll
+        for (int nb = 0; nb < 4; ++nb) {
+            sq[nb][0] = 0.f;
+            sq[nb][1] = 0.f;
+            sq[nb][2] = 0.f;
+            sq[nb][3] = 0.f;
+        }
+#pragma unroll
+        for (int ks = 0; ks < 16; ++ks) {
+            unsigned qf[4];
+            ldsm_x4(q_smem_addr + swz<kHeadDim>(q_row, 2 * ks + q_c_off), qf);
+#pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                unsigned kb[4];
+                ldsm_x4(k_smem_addr + swz<kHeadDim>(16 * np + k_key, 2 * ks + k_c_off), kb);
+                mma_16816(sq[2 * np], qf, kb[0], kb[1]);
+                mma_16816(sq[2 * np + 1], qf, kb[2], kb[3]);
+            }
+            if (ks >= 8 && (ks & 1) == 0) {
+                q8_fa2_store_plane_step(raw_plane, v_smem, (ks - 8) >> 1);
+            }
+        }
+
+        const bool full = my_act && base >= mb_k_begin && base + kTile <= mb_k_end &&
+                          base + kTile - 1 <= a.p0 + mb_t0;
+        unsigned vis_mask = 0u;
+        float bm0 = -INFINITY, bm1 = -INFINITY;
+        if (full) {
+            vis_mask = 0xffffu;
+#pragma unroll
+            for (int nb = 0; nb < 4; ++nb) {
+                sq[nb][0] = __fmul_rn(sq[nb][0], score_scale);
+                sq[nb][1] = __fmul_rn(sq[nb][1], score_scale);
+                sq[nb][2] = __fmul_rn(sq[nb][2], score_scale);
+                sq[nb][3] = __fmul_rn(sq[nb][3], score_scale);
+                bm0 = fmaxf(bm0, fmaxf(sq[nb][0], sq[nb][1]));
+                bm1 = fmaxf(bm1, fmaxf(sq[nb][2], sq[nb][3]));
+            }
+        } else {
+#pragma unroll
+            for (int nb = 0; nb < 4; ++nb) {
+                const int key0 = base + 8 * nb + c;
+                const int key1 = key0 + 1;
+                const bool in0 = my_act && key0 >= mb_k_begin && key0 < mb_k_end;
+                const bool in1 = my_act && key1 >= mb_k_begin && key1 < mb_k_end;
+                const bool v0 = in0 && key0 <= p_row0;
+                const bool v1 = in1 && key1 <= p_row0;
+                const bool v2 = in0 && key0 <= p_row1;
+                const bool v3 = in1 && key1 <= p_row1;
+                vis_mask |= ((unsigned)v0 << (4 * nb)) | ((unsigned)v1 << (4 * nb + 1)) |
+                            ((unsigned)v2 << (4 * nb + 2)) | ((unsigned)v3 << (4 * nb + 3));
+                sq[nb][0] = v0 ? __fmul_rn(sq[nb][0], score_scale) : -INFINITY;
+                sq[nb][1] = v1 ? __fmul_rn(sq[nb][1], score_scale) : -INFINITY;
+                sq[nb][2] = v2 ? __fmul_rn(sq[nb][2], score_scale) : -INFINITY;
+                sq[nb][3] = v3 ? __fmul_rn(sq[nb][3], score_scale) : -INFINITY;
+                bm0 = fmaxf(bm0, fmaxf(sq[nb][0], sq[nb][1]));
+                bm1 = fmaxf(bm1, fmaxf(sq[nb][2], sq[nb][3]));
+            }
+        }
+#pragma unroll
+        for (int o2 = 1; o2 <= 2; o2 <<= 1) {
+            bm0 = fmaxf(bm0, __shfl_xor_sync(0xffffffffu, bm0, o2));
+            bm1 = fmaxf(bm1, __shfl_xor_sync(0xffffffffu, bm1, o2));
+        }
+
+        const float m_new0 = fmaxf(m_run[0], bm0);
+        const float m_new1 = fmaxf(m_run[1], bm1);
+        const float m_ref0 = m_new0 == -INFINITY ? 0.f : m_new0;
+        const float m_ref1 = m_new1 == -INFINITY ? 0.f : m_new1;
+
+        float ps0 = 0.f, ps1 = 0.f;
+        unsigned pa[2][4];
+#pragma unroll
+        for (int nb = 0; nb < 4; ++nb) {
+            const float p0 = exp_score_delta(sq[nb][0] - m_ref0);
+            const float p1 = exp_score_delta(sq[nb][1] - m_ref0);
+            const float p2 = exp_score_delta(sq[nb][2] - m_ref1);
+            const float p3 = exp_score_delta(sq[nb][3] - m_ref1);
+            if (full) {
+                ps0 += normalizer_weight(true, sq[nb][0], p0) +
+                       normalizer_weight(true, sq[nb][1], p1);
+                ps1 += normalizer_weight(true, sq[nb][2], p2) +
+                       normalizer_weight(true, sq[nb][3], p3);
+            } else {
+                ps0 += normalizer_weight((vis_mask >> (4 * nb)) & 1u, sq[nb][0], p0) +
+                       normalizer_weight((vis_mask >> (4 * nb + 1)) & 1u, sq[nb][1], p1);
+                ps1 += normalizer_weight((vis_mask >> (4 * nb + 2)) & 1u, sq[nb][2], p2) +
+                       normalizer_weight((vis_mask >> (4 * nb + 3)) & 1u, sq[nb][3], p3);
+            }
+            const __half2 h01 = __floats2half2_rn(p0, p1);
+            const __half2 h23 = __floats2half2_rn(p2, p3);
+            const int ks_p = nb >> 1;
+            const int hi_p = (nb & 1) << 1;
+            pa[ks_p][hi_p] = *reinterpret_cast<const unsigned *>(&h01);
+            pa[ks_p][hi_p + 1] = *reinterpret_cast<const unsigned *>(&h23);
+        }
+#pragma unroll
+        for (int o2 = 1; o2 <= 2; o2 <<= 1) {
+            ps0 += __shfl_xor_sync(0xffffffffu, ps0, o2);
+            ps1 += __shfl_xor_sync(0xffffffffu, ps1, o2);
+        }
+
+        const bool keep0 = (m_run[0] == m_new0) && (m_new0 != INFINITY);
+        const bool keep1 = (m_run[1] == m_new1) && (m_new1 != INFINITY);
+        const float corr0 = keep0 ? 1.f : exp_score_delta(m_run[0] - m_ref0);
+        const float corr1 = keep1 ? 1.f : exp_score_delta(m_run[1] - m_ref1);
+        l_run[0] = l_run[0] * corr0 + ps0;
+        l_run[1] = l_run[1] * corr1 + ps1;
+        m_run[0] = m_new0;
+        m_run[1] = m_new1;
+
+        if (__any_sync(0xffffffffu, !keep0)) {
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                o[j][0] *= corr0;
+                o[j][1] *= corr0;
+            }
+        }
+        if (__any_sync(0xffffffffu, !keep1)) {
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                o[j][2] *= corr1;
+                o[j][3] *= corr1;
+            }
+        }
+
+        /* V_smem(base) visible to all warps; K_smem(base) free for K(base + kTile). */
+        __syncthreads();
+
+        const int next = base + kTile;
+        const bool more = next < loop_end && next <= loop_max_p;
+        if (more) {
+            q8_fa2_load_plane(views.k, kvh, next, loop_end, loop_max_p, raw_plane);
+        }
+
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+            for (int jp = 0; jp < 16; ++jp) {
+                unsigned vb[4];
+                ldsm_x4_trans(v_smem_addr + swz<kHeadDim>(16 * ks + v_key, 2 * jp + v_c_off), vb);
+                mma_16816(o[2 * jp], pa[ks], vb[0], vb[1]);
+                mma_16816(o[2 * jp + 1], pa[ks], vb[2], vb[3]);
+                if (more && ks == 1 && (jp & 3) == 0) {
+                    q8_fa2_store_plane_step(raw_plane, k_smem, jp >> 2);
+                }
+            }
+        }
+
+        if (more) {
+            /* K_smem(next) visible to all warps; V_smem(base) free for V(next). */
+            __syncthreads();
+        }
+    }
+
+    if (!my_act) return;
+    const int r0 = 2 * rg * kGroup + g, r1 = r0 + kGroup;
+    if ((lane & 3) == 0) {
+        mb_stats[r0 * 2] = m_run[0];
+        mb_stats[r0 * 2 + 1] = l_run[0];
+        mb_stats[r1 * 2] = m_run[1];
+        mb_stats[r1 * 2 + 1] = l_run[1];
+    }
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int dim = 8 * j + c;
+        *reinterpret_cast<float2 *>(mb_accs + (size_t)r0 * kHeadDim + dim) =
+            make_float2(o[j][0], o[j][1]);
+        *reinterpret_cast<float2 *>(mb_accs + (size_t)r1 * kHeadDim + dim) =
+            make_float2(o[j][2], o[j][3]);
+    }
+#else
+    (void)a;
+    (void)views;
     __trap();
 #endif
 }
