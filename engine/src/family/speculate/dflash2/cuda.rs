@@ -184,7 +184,8 @@ impl Dflash2Cuda {
             let cols = dims[0] as usize;
             let rows = dims[1] as usize;
             let gguf_ty = tensor.ggml_type();
-            let quant = QuantType::from_gguf(gguf_ty).filter(|&q| gemm_q::dense_takes(q));
+            let quant = QuantType::from_gguf(gguf_ty)
+                .filter(|&q| q != QuantType::Q5K && gemm_q::dense_takes(q));
             let dtype = if gguf_ty == GgufType::F32 {
                 DenseDtype::F32
             } else {

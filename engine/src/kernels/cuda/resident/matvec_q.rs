@@ -118,7 +118,7 @@ impl QuantType {
     /// it reads the f32 activation rows directly, so no q8_1 quantize pass feeds the role and it
     /// imposes no q8_1 layout on a buffer it shares with vendored siblings.
     pub(crate) fn uses_dequantizing_gemm(self) -> bool {
-        matches!(self, Self::Q5K | Self::Q40 | Self::Q3K) || self.is_codebook()
+        matches!(self, Self::Q40 | Self::Q3K) || self.is_codebook()
     }
 
     /// True for the types whose routed-expert matvec runs the in-house window kernel

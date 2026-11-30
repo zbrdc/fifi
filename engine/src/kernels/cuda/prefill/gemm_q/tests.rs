@@ -44,6 +44,7 @@ fn gemm_q_type_of_maps_supported_quant_types() {
     assert_eq!(GemmQType::of(QuantType::Q50), Some(GemmQType::Q50));
     assert_eq!(GemmQType::of(QuantType::Q80), Some(GemmQType::Q80));
     assert_eq!(GemmQType::of(QuantType::Q4K), Some(GemmQType::Q4K));
+    assert_eq!(GemmQType::of(QuantType::Q5K), Some(GemmQType::Q5K));
     assert_eq!(GemmQType::of(QuantType::Q6K), Some(GemmQType::Q6K));
     assert_eq!(GemmQType::of(QuantType::Iq2Xxs), None);
     assert_eq!(GemmQType::of(QuantType::Iq3S), None);
@@ -90,13 +91,15 @@ fn gemm_q_type_of_maps_supported_quant_types() {
     );
     assert_eq!(GemmQType::of_codebook(QuantType::Q20), Some(GemmQType::Q20));
     assert_eq!(GemmQType::of_codebook(QuantType::Q4K), None);
-    assert_eq!(GemmQType::of(QuantType::Q5K), None);
+    assert_eq!(GemmQType::of_codebook(QuantType::Q5K), None);
     assert_eq!(GemmQType::of(QuantType::Q40), None);
 }
 
 #[test]
 fn gemm_q_act_and_fixup_bytes_match_c_oracle() {
-    for k in [64usize, 128, 192, 256, 384, 512, 576, 1088, 1152, 2048, 4096, 32_768] {
+    for k in [
+        64usize, 128, 192, 256, 384, 512, 576, 1088, 1152, 2048, 4096, 32_768,
+    ] {
         for m in [1usize, 15, 16, 17, 64, 133, 512, 4096] {
             let rust_bytes = gemm_q_act_bytes(k, m).expect("valid act_bytes");
             let c_bytes = gemm_q_act_bytes_c(k as i32, m as i32);
@@ -158,6 +161,7 @@ fn gemm_q_dense_rules_and_needs_pin_every_guard() {
         (GemmQType::Q50, 6),
         (GemmQType::Q80, 8),
         (GemmQType::Q4K, 12),
+        (GemmQType::Q5K, 13),
         (GemmQType::Q6K, 14),
         (GemmQType::Nvfp4, 40),
         (GemmQType::Iq2Xxs, 16),
@@ -292,6 +296,7 @@ fn gguf_of(ty: GemmQType) -> GgufType {
         GemmQType::Q50 => GgufType::Q50,
         GemmQType::Q80 => GgufType::Q80,
         GemmQType::Q4K => GgufType::Q4K,
+        GemmQType::Q5K => GgufType::Q5K,
         GemmQType::Q6K => GgufType::Q6K,
         GemmQType::Nvfp4 => GgufType::Nvfp4,
         GemmQType::Iq2Xxs => GgufType::Iq2Xxs,
@@ -386,6 +391,7 @@ fn make_weights(ty: GemmQType, n: usize, k: usize, seed: u64) -> Vec<u8> {
     match ty {
         GemmQType::Q80 => make_q80_weights(n, k, seed),
         GemmQType::Q50 => make_q50_weights(n, k, seed),
+        GemmQType::Q5K => make_q5k_edge_weights(n, k, seed),
         GemmQType::Nvfp4 => make_nvfp4_weights(n, k, seed),
         GemmQType::Iq2Xxs
         | GemmQType::Iq2Xs
@@ -892,7 +898,9 @@ fn gemm_q_dense_weight_evict_first_matches_rollback_bitwise() {
 
 #[test]
 fn gemm_q_grouped_act_bytes_match_c_oracle() {
-    for k in [64usize, 128, 192, 256, 384, 512, 576, 1088, 1152, 2048, 4096, 32_768] {
+    for k in [
+        64usize, 128, 192, 256, 384, 512, 576, 1088, 1152, 2048, 4096, 32_768,
+    ] {
         for total_cols in [1usize, 15, 16, 133, 4096, 16_384, GROUPED_COLS_MAX] {
             let rust_bytes = gemm_q_grouped_act_bytes(k, total_cols).expect("valid grouped act");
             let c_bytes = gemm_q_grouped_act_bytes_c(k as i32, total_cols as i32);
@@ -2124,4 +2132,253 @@ fn gemm_q_sub256_policy_enables_sm86_by_default_and_preserves_rollback() {
     assert!(!sub256_prefill_enabled_for((7, 5), None));
     assert!(!sub256_prefill_enabled_for((7, 5), Some("1")));
     assert!(!sub256_prefill_enabled_for((7, 5), Some("0")));
+}
+
+#[test]
+fn gemm_q_q5k_policy_defaults_on_and_preserves_rollback() {
+    use super::q5k_prefill_enabled_for;
+
+    assert!(q5k_prefill_enabled_for(None));
+    assert!(q5k_prefill_enabled_for(Some("")));
+    assert!(q5k_prefill_enabled_for(Some("1")));
+    assert!(!q5k_prefill_enabled_for(Some("0")));
+}
+
+fn pack_q5k_block(
+    d_bits: u16,
+    dmin_bits: u16,
+    sc: [u8; 8],
+    mn: [u8; 8],
+    qh: [u8; 32],
+    qs: [u8; 128],
+) -> [u8; 176] {
+    let mut blk = [0u8; 176];
+    blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+    blk[2..4].copy_from_slice(&dmin_bits.to_le_bytes());
+    for g in 0..4 {
+        blk[4 + g] = (sc[g] & 63) | ((sc[g + 4] >> 4) << 6);
+        blk[8 + g] = (mn[g] & 63) | ((mn[g + 4] >> 4) << 6);
+        blk[12 + g] = (sc[g + 4] & 15) | ((mn[g + 4] & 15) << 4);
+    }
+    blk[16..48].copy_from_slice(&qh);
+    blk[48..176].copy_from_slice(&qs);
+    blk
+}
+
+fn make_q5k_edge_weights(n: usize, k: usize, seed: u64) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let n_blk = k / 256;
+    let mut out = Vec::with_capacity(n * n_blk * 176);
+    let edge_vals: [u8; 8] = [0, 1, 15, 16, 31, 32, 47, 63];
+    for row in 0..n {
+        for b in 0..n_blk {
+            let pattern = (row + b) % 12;
+            let (d_bits, dmin_bits, sc, mn, qh, qs) = match pattern {
+                // Patterns 0..8 isolate each of the 8 high-bit planes with qs=0 and distinct scales.
+                p @ 0..=7 => {
+                    let mut sc = [0u8; 8];
+                    let mut mn = [0u8; 8];
+                    for g in 0..8 {
+                        sc[g] = edge_vals[(g + p) & 7];
+                        mn[g] = edge_vals[(7 - g + p) & 7];
+                    }
+                    let qh = [1u8 << p; 32];
+                    let qs = [0u8; 128];
+                    (0x2800u16, 0x2400u16, sc, mn, qh, qs)
+                }
+                // Pattern 8: d=0, dmin>0 (pure offset term through TF32 mA path).
+                8 => {
+                    let sc = [63; 8];
+                    let mn = edge_vals;
+                    let qh = [0xFFu8; 32];
+                    let qs = [0xAAu8; 128];
+                    (0x0000u16, 0x2C00u16, sc, mn, qh, qs)
+                }
+                // Pattern 9: d>0, dmin=0 (pure INT8 high-bit + low-nibble term).
+                9 => {
+                    let sc = edge_vals;
+                    let mn = [63; 8];
+                    let qh = [0x55u8; 32];
+                    let qs = [0xF0u8; 128];
+                    (0x2C00u16, 0x0000u16, sc, mn, qh, qs)
+                }
+                // Pattern 10: all 6-bit scales and mins at max 63, all 5-bit quants at 31.
+                10 => (
+                    0x2400u16,
+                    0x2400u16,
+                    [63; 8],
+                    [63; 8],
+                    [0xFF; 32],
+                    [0xFF; 128],
+                ),
+                // Pattern 11: pseudo-random full-range scales, mins, qh, and qs.
+                _ => {
+                    let d_bits = 0x2400u16 + (rng.below(0x0C01) as u16);
+                    let dmin_bits = 0x2400u16 + (rng.below(0x0C01) as u16);
+                    let mut sc = [0u8; 8];
+                    let mut mn = [0u8; 8];
+                    for g in 0..8 {
+                        sc[g] = (rng.next_u64() & 63) as u8;
+                        mn[g] = (rng.next_u64() & 63) as u8;
+                    }
+                    let mut qh = [0u8; 32];
+                    let mut qs = [0u8; 128];
+                    for byte in &mut qh {
+                        *byte = (rng.next_u64() & 0xFF) as u8;
+                    }
+                    for byte in &mut qs {
+                        *byte = (rng.next_u64() & 0xFF) as u8;
+                    }
+                    (d_bits, dmin_bits, sc, mn, qh, qs)
+                }
+            };
+            out.extend_from_slice(&pack_q5k_block(d_bits, dmin_bits, sc, mn, qh, qs));
+        }
+    }
+    out
+}
+
+#[test]
+fn gemm_q_q5k_scales_high_bits_tails_and_gemm_dq_parity() {
+    use crate::kernels::cuda::prefill::gemm_dq::GemmDqTypedCall;
+
+    let Some((ctx, stream, fixup, fixup_bytes, nsm)) =
+        open_ampere("gemm_q_q5k_scales_high_bits_tails_and_gemm_dq_parity")
+    else {
+        return;
+    };
+
+    // Covers single-row/col tail, BM=64/BN=32 tail, BM=64/BN=64 tail, non-divisible Split-K
+    // (k=2304 -> n_k256=9), Stream-K 128x128 (90.6 KiB opt-in SMEM, eff_pct < 90,
+    // total_iters >= 10*nsm), and DP 128x128 (eff_pct = 100 >= 90, total_iters >= 10*nsm).
+    let sk128_n = (nsm / 2 + 2) * 128 - 5;
+    let dp128_n = nsm * 128 - 3;
+    let cases: [(usize, usize, usize, usize, usize, usize); 6] = [
+        (256, 1, 1, 256, 5, 2),
+        (256, 65, 17, 272, 72, 3),
+        (512, 129, 65, 528, 136, 5),
+        (2304, 131, 13, 2320, 140, 3),
+        (2560, sk128_n, 131, 2560, sk128_n + 9, 5),
+        (1280, dp128_n, 131, 1280, dp128_n + 7, 3),
+    ];
+    let poison_fixup = vec![POISON; fixup_bytes];
+
+    for (ci, &(k, n, m, row_stride, ld, col_off)) in cases.iter().enumerate() {
+        let w_host = make_q5k_edge_weights(n, k, 0x5500_0001 + ci as u64);
+        let x_host = make_activations(m, k, row_stride, 0x5600_0001 + ci as u64);
+        let w_buf = testkit::upload_bytes(&ctx, &w_host);
+        let x_buf = testkit::upload_f32(&ctx, &x_host);
+
+        let y_need = gemm_q_act_bytes(k, m).expect("act bytes");
+        let y_buf = testkit::upload_filled(&ctx, POISON, y_need + CANARY);
+        ctx.gemm_q_quantize(
+            &stream,
+            GemmQQuantizeCall {
+                k,
+                row_stride,
+                m,
+                x: x_buf.range(0, x_buf.bytes()).expect("x range"),
+                y: y_buf.range(0, y_need).expect("y range"),
+            },
+        )
+        .expect("gemm_q_quantize");
+
+        let dst_total = m * ld * 4;
+        let dst_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+        fixup
+            .write_at(&stream, 0, &poison_fixup)
+            .expect("poison fixup");
+
+        ctx.gemm_q_dense(
+            &stream,
+            GemmQDenseCall {
+                ty: GemmQType::Q5K,
+                k,
+                n,
+                m,
+                ld,
+                col_off,
+                w: w_buf.range(0, w_host.len()).expect("w range"),
+                y: y_buf.range(0, y_need).expect("y range"),
+                dst: dst_buf.range(0, dst_total).expect("dst range"),
+                fixup: fixup.range(0, fixup_bytes).expect("fixup range"),
+                y_scale: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("Q5K edge case {ci} launch failed: {e:?}"));
+
+        // Run existing gemm_dq_kernel<Q5kDecoder> on the exact same weight and activations.
+        let dq_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+        let dq_y_span = ((m - 1) * ld + n) * 4;
+        ctx.gemm_dq(
+            &stream,
+            QuantType::Q5K,
+            GemmDqTypedCall {
+                w: w_buf.range(0, w_host.len()).expect("dq w"),
+                x: x_buf
+                    .range(0, ((m - 1) * row_stride + k) * 4)
+                    .expect("dq x"),
+                y: dq_buf.range(col_off * 4, dq_y_span).expect("dq y"),
+                k,
+                rows: n,
+                ncols: m,
+                x_col_stride: row_stride,
+                y_col_stride: ld,
+                x_f32: true,
+            },
+        )
+        .unwrap_or_else(|e| panic!("gemm_dq Q5K case {ci} failed: {e:?}"));
+        stream.synchronize().expect("sync");
+
+        let dst_bytes = testkit::read_bytes(&ctx, &dst_buf, dst_total + CANARY);
+        assert!(
+            dst_bytes[dst_total..].iter().all(|&b| b == POISON),
+            "Q5K case {ci}: dst canary corrupted"
+        );
+        let y_tail = testkit::read_bytes(&ctx, &y_buf, y_need + CANARY).split_off(y_need);
+        assert!(
+            y_tail.iter().all(|&b| b == POISON),
+            "Q5K case {ci}: y canary corrupted"
+        );
+        let fixup_tail =
+            testkit::read_bytes(&ctx, &fixup, fixup_bytes + CANARY).split_off(fixup_bytes);
+        assert!(
+            fixup_tail.iter().all(|&b| b == POISON),
+            "Q5K case {ci}: fixup canary corrupted"
+        );
+
+        let dst_f32 = testkit::floats(&dst_bytes[..dst_total]);
+        let dq_bytes = testkit::read_bytes(&ctx, &dq_buf, dst_total);
+        let dq_f32 = testkit::floats(&dq_bytes);
+        let mut got = Vec::with_capacity(m * n);
+        let mut got_dq = Vec::with_capacity(m * n);
+        for j in 0..m {
+            for i in 0..ld {
+                let v = dst_f32[j * ld + i];
+                if (col_off..col_off + n).contains(&i) {
+                    assert!(v.is_finite(), "Q5K case {ci}: non-finite dst[{j}][{i}]={v}");
+                    got.push(f64::from(v));
+                    got_dq.push(f64::from(dq_f32[j * ld + i]));
+                } else {
+                    assert_eq!(
+                        v.to_bits(),
+                        0xffff_ffff,
+                        "Q5K case {ci}: wrote outside slice at dst[{j}][{i}]"
+                    );
+                }
+            }
+        }
+
+        let want_fp64 = reference_fp64(GemmQType::Q5K, &w_host, &x_host, row_stride, n, k, m, None);
+        let err_fp64 = energy_nmse(&got, &want_fp64);
+        let err_vs_dq = energy_nmse(&got, &got_dq);
+        assert!(
+            err_fp64 < 5e-4,
+            "Q5K case {ci} (k={k}, n={n}, m={m}): FP64 NMSE {err_fp64:.3e} >= 5e-4"
+        );
+        assert!(
+            err_vs_dq < 5e-4,
+            "Q5K case {ci} (k={k}, n={n}, m={m}): gemm_dq parity NMSE {err_vs_dq:.3e} >= 5e-4"
+        );
+    }
 }

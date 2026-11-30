@@ -384,6 +384,7 @@ fn table_for(ty: GemmQType) -> (*const c_void, usize) {
         GemmQType::Q50
         | GemmQType::Q80
         | GemmQType::Q4K
+        | GemmQType::Q5K
         | GemmQType::Q6K
         | GemmQType::Nvfp4
         | GemmQType::Q20 => &[],

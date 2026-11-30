@@ -6,6 +6,7 @@
  *   - Q5_0  (6):  32 values / 22 bytes  (256 values = 176 bytes)
  *   - Q8_0  (8):  32 values / 34 bytes  (256 values = 272 bytes)
  *   - Q4_K  (12): 256 values / 144 bytes
+ *   - Q5_K  (13): 256 values / 176 bytes
  *   - Q6_K  (14): 256 values / 210 bytes
  *   - NVFP4 (40): 64 values / 36 bytes  (256 values = 144 bytes)
  *   - K=256 codebook types: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ1_S (19),
@@ -75,7 +76,7 @@ typedef struct inference_cuda_gemm_q_dense_args {
     const void *table;
     /* Byte length of host lookup table (0 for non-codebook types). */
     size_t table_bytes;
-    /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 14 (Q6_K), 40 (NVFP4),
+    /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 13 (Q5_K), 14 (Q6_K), 40 (NVFP4),
      * K=256 codebook types 16 (IQ2_XXS), 17 (IQ2_XS), 18 (IQ3_XXS), 19 (IQ1_S),
      * 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS), 29 (IQ1_M), or K=128 types 20 (IQ4_NL),
      * 42 (Q2_0). */
@@ -172,7 +173,7 @@ typedef struct inference_cuda_gemm_q_mmid_args {
     const void *table;
     /* Byte length of host lookup table (0 for non-codebook types). */
     size_t table_bytes;
-    /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 14 (Q6_K), 40 (NVFP4),
+    /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 13 (Q5_K), 14 (Q6_K), 40 (NVFP4),
      * K=256 codebook types 16 (IQ2_XXS), 17 (IQ2_XS), 18 (IQ3_XXS), 19 (IQ1_S),
      * 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS), 29 (IQ1_M), or K=128 types 20 (IQ4_NL),
      * 42 (Q2_0). */

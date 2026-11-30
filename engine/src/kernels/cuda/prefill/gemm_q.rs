@@ -2,10 +2,11 @@
 //! (`native/prefill/gemm_q.cu`): [`CudaContext::gemm_q_quantize`] and
 //! [`CudaContext::gemm_q_dense`].
 //!
-//! All supported weight formats (`Q5_0`, `Q8_0`, `Q4_K`, `Q6_K`, `NVFP4`, the `K=256` codebook
-//! types `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `IQ1_M`, and the
-//! `K=128` types `IQ4_NL`, `Q2_0`) read native GGUF block layouts directly without repacking and
-//! share ONE universal packed Q8_1 activation buffer produced by [`CudaContext::gemm_q_quantize`].
+//! All supported weight formats (`Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `NVFP4`, the `K=256`
+//! codebook types `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `IQ1_M`,
+//! and the `K=128` types `IQ4_NL`, `Q2_0`) read native GGUF block layouts directly without
+//! repacking and share ONE universal packed Q8_1 activation buffer produced by
+//! [`CudaContext::gemm_q_quantize`].
 //! Both launches allocate no device memory, hold no mutable global device state, and are safe
 //! under CUDA Graph capture.
 //!
@@ -64,6 +65,7 @@ pub(crate) enum GemmQType {
     Q50,
     Q80,
     Q4K,
+    Q5K,
     Q6K,
     Nvfp4,
     Iq2Xxs,
@@ -79,10 +81,11 @@ pub(crate) enum GemmQType {
 }
 
 impl GemmQType {
-    pub(crate) const ALL: [Self; 15] = [
+    pub(crate) const ALL: [Self; 16] = [
         Self::Q50,
         Self::Q80,
         Self::Q4K,
+        Self::Q5K,
         Self::Q6K,
         Self::Nvfp4,
         Self::Iq2Xxs,
@@ -107,6 +110,7 @@ impl GemmQType {
             QuantType::Q50 => Some(Self::Q50),
             QuantType::Q80 => Some(Self::Q80),
             QuantType::Q4K => Some(Self::Q4K),
+            QuantType::Q5K => Some(Self::Q5K),
             QuantType::Q6K => Some(Self::Q6K),
             _ => None,
         }
@@ -131,8 +135,12 @@ impl GemmQType {
     }
 
     /// Maps a [`QuantType`] onto its `gemm_q` prefill variant, including codebook formats by
-    /// default on Ampere+ (`FIFI_CUDA_GEMM_Q_CODEBOOK=0` rolls back to `gemm_dq`).
+    /// default on Ampere+ (`FIFI_CUDA_GEMM_Q_CODEBOOK=0` rolls back codebook types and
+    /// `FIFI_CUDA_GEMM_Q_Q5K=0` rolls back `Q5_K` to `gemm_dq`).
     pub(crate) fn of_prefill(ty: QuantType) -> Option<Self> {
+        if ty == QuantType::Q5K && !q5k_prefill_enabled() {
+            return None;
+        }
         Self::of(ty).or_else(|| {
             codebook_prefill_enabled()
                 .then(|| Self::of_codebook(ty))
@@ -168,6 +176,7 @@ impl GemmQType {
             Self::Q50 => 6,
             Self::Q80 => 8,
             Self::Q4K => 12,
+            Self::Q5K => 13,
             Self::Q6K => 14,
             Self::Nvfp4 => 40,
             Self::Iq2Xxs => 16,
@@ -188,6 +197,7 @@ impl GemmQType {
         match self {
             Self::Q50 | Self::Q80 | Self::Iq4Nl => 32,
             Self::Q4K
+            | Self::Q5K
             | Self::Q6K
             | Self::Iq2Xxs
             | Self::Iq2Xs
@@ -207,6 +217,7 @@ impl GemmQType {
             Self::Q50 => 22,
             Self::Q80 => 34,
             Self::Q4K => 144,
+            Self::Q5K => 176,
             Self::Q6K => 210,
             Self::Nvfp4 => 36,
             Self::Iq2Xxs => 66,
@@ -245,6 +256,18 @@ pub(crate) fn codebook_prefill_enabled() -> bool {
     std::env::var_os("FIFI_CUDA_GEMM_Q_CODEBOOK").is_none_or(|v| v.to_str() != Some("0"))
 }
 
+/// Policy for `Q5_K` prefill dispatch: default on Ampere+, `FIFI_CUDA_GEMM_Q_Q5K=0` rolls back.
+pub(crate) fn q5k_prefill_enabled_for(env: Option<&str>) -> bool {
+    env != Some("0")
+}
+
+/// Whether `Q5_K` takes the Ampere INT8 `gemm_q` prefill path: default on Ampere+, and
+/// `FIFI_CUDA_GEMM_Q_Q5K=0` rolls back to `gemm_dq`.
+pub(crate) fn q5k_prefill_enabled() -> bool {
+    let env = std::env::var_os("FIFI_CUDA_GEMM_Q_Q5K");
+    q5k_prefill_enabled_for(env.as_deref().and_then(|v| v.to_str()))
+}
+
 /// Policy for sub-256 reduction grids (`K=64` for `Q8_0`/`Q5_0` and `K=128` for `NVFP4`):
 /// - `FIFI_CUDA_GEMM_Q_SUB256=0` rolls back to the legacy `K=256` gate on every card.
 /// - `FIFI_CUDA_GEMM_Q_SUB256=1` opts in on any Ampere+ card (`sm_80+`).
@@ -264,7 +287,10 @@ pub(crate) fn sub256_prefill_enabled(ctx: &CudaContext) -> bool {
         return false;
     };
     let env = std::env::var_os("FIFI_CUDA_GEMM_Q_SUB256");
-    sub256_prefill_enabled_for(attrs.compute_capability, env.as_deref().and_then(|v| v.to_str()))
+    sub256_prefill_enabled_for(
+        attrs.compute_capability,
+        env.as_deref().and_then(|v| v.to_str()),
+    )
 }
 
 fn rule(tag: &str, detail: &str) -> EngError {
@@ -510,6 +536,9 @@ pub(crate) fn dense_gemm_q_serves(ctx: &CudaContext, weight: &NativeWeight) -> b
     let Some(ty) = GemmQType::of(quant) else {
         return false;
     };
+    if ty == GemmQType::Q5K && !q5k_prefill_enabled() {
+        return false;
+    }
     if !ty.prefill_k_valid(ctx, k) {
         return false;
     }

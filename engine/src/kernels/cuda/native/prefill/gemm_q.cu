@@ -35,6 +35,7 @@ WeightSpec weight_spec(int type) {
     case INFERENCE_CUDA_TYPE_Q5_0:  return {32, 22, kKActGrid, 0u};
     case INFERENCE_CUDA_TYPE_Q8_0:  return {32, 34, kKActGrid, 0u};
     case INFERENCE_CUDA_TYPE_Q4_K:  return {256, 144, kKGrid, 0u};
+    case INFERENCE_CUDA_TYPE_Q5_K:  return {256, 176, kKGrid, 0u};
     case INFERENCE_CUDA_TYPE_Q6_K:  return {256, 210, kKGrid, 0u};
     case INFERENCE_CUDA_TYPE_NVFP4: return {64, 36, kKGrid128, 0u};
     case gguf::kIq2Xxs:             return {256, gguf::Iq2Xxs::kBlockBytes, kKGrid, 4u * gguf::Iq2Xxs::kHostTabWords};
@@ -246,6 +247,7 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
             cudaError_t req_err = cudaSuccess;
             switch (args->type) {
             case INFERENCE_CUDA_TYPE_Q4_K:
+            case INFERENCE_CUDA_TYPE_Q5_K:
                 required = gemm_q_ampere::q4k_required_fixup_bytes(args->n, args->k, args->m, dev.nsm);
                 break;
             case INFERENCE_CUDA_TYPE_Q8_0:
@@ -298,7 +300,12 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
 
             switch (args->type) {
             case INFERENCE_CUDA_TYPE_Q4_K:
-                err = gemm_q_ampere::launch_q4k_dense(
+                err = gemm_q_ampere::launch_q4k_dense<false>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    args->n, args->k, args->m, args->ld, dev.nsm, dev.device, s);
+                break;
+            case INFERENCE_CUDA_TYPE_Q5_K:
+                err = gemm_q_ampere::launch_q4k_dense<true>(
                     args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
                     args->n, args->k, args->m, args->ld, dev.nsm, dev.device, s);
                 break;

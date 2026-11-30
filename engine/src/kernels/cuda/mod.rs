@@ -150,9 +150,10 @@ static BLOCKING_SYNC_CONFIGURED_DEVICES: AtomicU64 = AtomicU64::new(0);
 /// that computes otherwise never reads one.
 pub(crate) fn numeric_switches() -> String {
     format!(
-        "exact transcendentals {}; rounded q8_1 sums {}; decode dq roles [{}]",
+        "exact transcendentals {}; rounded q8_1 sums {}; prefill q5k gemm_q {}; decode dq roles [{}]",
         native::resident::exact_transcendentals(),
         native::resident::rounded_q8_1(),
+        prefill::gemm_q::q5k_prefill_enabled(),
         resident::matvec_dq::decode_dq_roles().join(","),
     )
 }

@@ -252,6 +252,7 @@ fn the_plane_gemm_serves_mixed_gemm_q_and_gemm_dq_types() {
     let cases = [
         (QuantType::Q80, GgufType::Q80, 0usize, x0_range),
         (QuantType::Q5K, GgufType::Q5K, 0usize, x0_range),
+        (QuantType::Q40, GgufType::Q40, 0usize, x0_range),
         (QuantType::Iq3Xxs, GgufType::Iq3Xxs, 1usize, x1_range),
         (QuantType::Iq4Xs, GgufType::Iq4Xs, 1usize, x1_range),
         (QuantType::Q4K, GgufType::Q4K, 1usize, x1_range),

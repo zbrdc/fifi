@@ -86,6 +86,9 @@ fn gemm_q_serves_weight(ctx: &CudaContext, weight: &NativeWeight) -> bool {
     let Some(ty) = GemmQType::of(quant) else {
         return false;
     };
+    if ty == GemmQType::Q5K && !crate::kernels::cuda::prefill::gemm_q::q5k_prefill_enabled() {
+        return false;
+    }
     if !ty.prefill_k_valid(ctx, k) {
         return false;
     }

@@ -1,19 +1,21 @@
 /*
- * In-house Ampere INT8 + TF32 Tensor Core Q4_K Prefill GEMM.
+ * In-house Ampere INT8 + TF32 Tensor Core Q4_K / Q5_K Prefill GEMM.
  *
- * Operates directly on native GGUF block_q4_K weights (144 B / 256 values) and
- * the universal Q8_1 activation layout produced by quantize_q8_1_kernel.
- * Supports both data-parallel (with optional Split-K) and in-kernel 1-hop
- * Stream-K schedules with zero static device state and zero register spills.
+ * Operates directly on native GGUF block_q4_K (144 B / 256 values) and
+ * block_q5_K (176 B / 256 values) weights and the universal Q8_1 activation
+ * layout produced by quantize_q8_1_kernel. Supports both data-parallel (with
+ * optional Split-K) and in-kernel 1-hop Stream-K schedules with zero static
+ * device state and zero register spills.
  */
 #pragma once
 
+#include <type_traits>
 #include "gemm_q_common.cuh"
 
 namespace gemm_q_ampere {
 
 template <int BM, int BN, int WARPS_M, int WARPS_N, bool TRAILING_SYNC, bool GROUPED = false,
-          bool W_EVICT_FIRST = false>
+          bool W_EVICT_FIRST = false, bool IS_Q5K = false>
 __device__ __forceinline__ void process_q4k_tile(
         uint8_t *smem,
         const uint8_t * __restrict__ w,
@@ -35,7 +37,9 @@ __device__ __forceinline__ void process_q4k_tile(
     constexpr int M_TILES = WM / 16;
     constexpr int N_TILES = WN / 8;
 
-    constexpr int W_STAGE_BYTES  = BM * 144;
+    constexpr int BLOCK_BYTES    = IS_Q5K ? 176 : 144;
+    constexpr int QS_OFF         = IS_Q5K ? 48 : 16;
+    constexpr int W_STAGE_BYTES  = BM * BLOCK_BYTES;
     constexpr int XQ_STAGE_BYTES = BN * 128;
     constexpr int XD_STRIDE      = BN;
     constexpr int XS_STRIDE      = BN + 8;
@@ -60,14 +64,17 @@ __device__ __forceinline__ void process_q4k_tile(
     const int warp_m = (warp_id / WARPS_N) * WM;
     const int warp_n = (warp_id % WARPS_N) * WN;
 
-    const uint32_t w_row_bytes = static_cast<uint32_t>(n_k256_total) * 144u;
+    const uint32_t w_row_bytes = static_cast<uint32_t>(n_k256_total) * static_cast<uint32_t>(BLOCK_BYTES);
 
     auto issue_w = [&](int kb, int buf) {
-        constexpr int TOTAL_W_Q = BM * 9;
+        constexpr int W_CHUNKS  = BLOCK_BYTES / 16;  /* 9 for Q4_K, 11 for Q5_K */
+        constexpr int TOTAL_W_Q = BM * W_CHUNKS;
         constexpr int W_STEPS   = (TOTAL_W_Q + 255) / 256;
+        constexpr int R_STEP    = 256 / W_CHUNKS;    /* 28 for Q4_K, 23 for Q5_K */
+        constexpr int Q_STEP    = 256 % W_CHUNKS;    /* 4 for Q4_K, 3 for Q5_K */
         uint8_t *dst_w = sw_ptr(buf);
-        int r = tx / 9;
-        int q = tx - r * 9;
+        int r = tx / W_CHUNKS;
+        int q = tx - r * W_CHUNKS;
         #pragma unroll
         for (int s = 0; s < W_STEPS; ++s) {
             if constexpr (BM == 128) {
@@ -78,17 +85,18 @@ __device__ __forceinline__ void process_q4k_tile(
                 const int grow = tile_m + r;
                 const bool valid = grow < rows;
                 const uint8_t *src = valid
-                    ? (w + static_cast<size_t>(grow) * w_row_bytes + static_cast<size_t>(kb) * 144u + q * 16)
+                    ? (w + static_cast<size_t>(grow) * w_row_bytes +
+                       static_cast<size_t>(kb) * static_cast<size_t>(BLOCK_BYTES) + q * 16)
                     : w;
                 if constexpr (W_EVICT_FIRST) {
-                    cp_async_cg_16_evict_first(dst_w + r * 144 + q * 16, src, valid,
+                    cp_async_cg_16_evict_first(dst_w + r * BLOCK_BYTES + q * 16, src, valid,
                                                l2_policy_evict_first());
                 } else {
-                    cp_async_cg_16(dst_w + r * 144 + q * 16, src, valid);
+                    cp_async_cg_16(dst_w + r * BLOCK_BYTES + q * 16, src, valid);
                 }
-                r += 28;
-                q += 4;
-                if (q >= 9) { q -= 9; r += 1; }
+                r += R_STEP;
+                q += Q_STEP;
+                if (q >= W_CHUNKS) { q -= W_CHUNKS; r += 1; }
             }
         }
     };
@@ -162,20 +170,26 @@ __device__ __forceinline__ void process_q4k_tile(
     auto compute_half_int8 = [&](const uint8_t *sw, const uint8_t *sxq, const float *sxd,
                                  const float d_r0[M_TILES], const float d_r1[M_TILES],
                                  const uint32_t sc_r0[M_TILES], const uint32_t sc_r1[M_TILES],
-                                 int chunk_base) {
+                                 auto chunk_base_tag) {
+        constexpr int CHUNK_BASE = decltype(chunk_base_tag)::value;
         #pragma unroll 1
         for (int ch_in_half = 0; ch_in_half < 2; ++ch_in_half) {
-            const int chunk = chunk_base + ch_in_half;
+            const int chunk = CHUNK_BASE + ch_in_half;
             const int g0 = ch_in_half * 2;
             const int g1 = g0 + 1;
 
             uint32_t rawA[M_TILES][4];
+            [[maybe_unused]] uint32_t qhA[M_TILES][4];
             #pragma unroll
             for (int mi = 0; mi < M_TILES; ++mi) {
                 const int r = warp_m + mi * 16 + (lane & 15);
                 const int h16 = (lane >> 4) & 1;
                 ldmatrix_x4(rawA[mi][0], rawA[mi][1], rawA[mi][2], rawA[mi][3],
-                            sw + r * 144 + 16 + chunk * 32 + h16 * 16);
+                            sw + r * BLOCK_BYTES + QS_OFF + chunk * 32 + h16 * 16);
+                if constexpr (IS_Q5K) {
+                    ldmatrix_x4(qhA[mi][0], qhA[mi][1], qhA[mi][2], qhA[mi][3],
+                                sw + r * BLOCK_BYTES + 16 + h16 * 16);
+                }
             }
 
             {
@@ -184,10 +198,25 @@ __device__ __forceinline__ void process_q4k_tile(
                 const int sh0 = 8 * g0;
                 #pragma unroll
                 for (int mi = 0; mi < M_TILES; ++mi) {
-                    a_lo[mi][0] = rawA[mi][0] & 0x0F0F0F0Fu;
-                    a_lo[mi][1] = rawA[mi][1] & 0x0F0F0F0Fu;
-                    a_lo[mi][2] = rawA[mi][2] & 0x0F0F0F0Fu;
-                    a_lo[mi][3] = rawA[mi][3] & 0x0F0F0F0Fu;
+                    if constexpr (IS_Q5K) {
+                        const int qh_sh0 = (CHUNK_BASE == 0) ? (4 - 2 * ch_in_half) : (2 * ch_in_half);
+                        if constexpr (CHUNK_BASE == 0) {
+                            a_lo[mi][0] = (rawA[mi][0] & 0x0F0F0F0Fu) | ((qhA[mi][0] << qh_sh0) & 0x10101010u);
+                            a_lo[mi][1] = (rawA[mi][1] & 0x0F0F0F0Fu) | ((qhA[mi][1] << qh_sh0) & 0x10101010u);
+                            a_lo[mi][2] = (rawA[mi][2] & 0x0F0F0F0Fu) | ((qhA[mi][2] << qh_sh0) & 0x10101010u);
+                            a_lo[mi][3] = (rawA[mi][3] & 0x0F0F0F0Fu) | ((qhA[mi][3] << qh_sh0) & 0x10101010u);
+                        } else {
+                            a_lo[mi][0] = (rawA[mi][0] & 0x0F0F0F0Fu) | ((qhA[mi][0] >> qh_sh0) & 0x10101010u);
+                            a_lo[mi][1] = (rawA[mi][1] & 0x0F0F0F0Fu) | ((qhA[mi][1] >> qh_sh0) & 0x10101010u);
+                            a_lo[mi][2] = (rawA[mi][2] & 0x0F0F0F0Fu) | ((qhA[mi][2] >> qh_sh0) & 0x10101010u);
+                            a_lo[mi][3] = (rawA[mi][3] & 0x0F0F0F0Fu) | ((qhA[mi][3] >> qh_sh0) & 0x10101010u);
+                        }
+                    } else {
+                        a_lo[mi][0] = rawA[mi][0] & 0x0F0F0F0Fu;
+                        a_lo[mi][1] = rawA[mi][1] & 0x0F0F0F0Fu;
+                        a_lo[mi][2] = rawA[mi][2] & 0x0F0F0F0Fu;
+                        a_lo[mi][3] = rawA[mi][3] & 0x0F0F0F0Fu;
+                    }
                     dA0[mi] = d_r0[mi] * static_cast<float>((sc_r0[mi] >> sh0) & 0xFFu);
                     dA1[mi] = d_r1[mi] * static_cast<float>((sc_r1[mi] >> sh0) & 0xFFu);
                 }
@@ -199,10 +228,25 @@ __device__ __forceinline__ void process_q4k_tile(
                 const int sh1 = 8 * g1;
                 #pragma unroll
                 for (int mi = 0; mi < M_TILES; ++mi) {
-                    rawA[mi][0] = (rawA[mi][0] >> 4) & 0x0F0F0F0Fu;
-                    rawA[mi][1] = (rawA[mi][1] >> 4) & 0x0F0F0F0Fu;
-                    rawA[mi][2] = (rawA[mi][2] >> 4) & 0x0F0F0F0Fu;
-                    rawA[mi][3] = (rawA[mi][3] >> 4) & 0x0F0F0F0Fu;
+                    if constexpr (IS_Q5K) {
+                        const int qh_sh1 = (CHUNK_BASE == 0) ? (3 - 2 * ch_in_half) : (1 + 2 * ch_in_half);
+                        if constexpr (CHUNK_BASE == 0) {
+                            rawA[mi][0] = ((rawA[mi][0] >> 4) & 0x0F0F0F0Fu) | ((qhA[mi][0] << qh_sh1) & 0x10101010u);
+                            rawA[mi][1] = ((rawA[mi][1] >> 4) & 0x0F0F0F0Fu) | ((qhA[mi][1] << qh_sh1) & 0x10101010u);
+                            rawA[mi][2] = ((rawA[mi][2] >> 4) & 0x0F0F0F0Fu) | ((qhA[mi][2] << qh_sh1) & 0x10101010u);
+                            rawA[mi][3] = ((rawA[mi][3] >> 4) & 0x0F0F0F0Fu) | ((qhA[mi][3] << qh_sh1) & 0x10101010u);
+                        } else {
+                            rawA[mi][0] = ((rawA[mi][0] >> 4) & 0x0F0F0F0Fu) | ((qhA[mi][0] >> qh_sh1) & 0x10101010u);
+                            rawA[mi][1] = ((rawA[mi][1] >> 4) & 0x0F0F0F0Fu) | ((qhA[mi][1] >> qh_sh1) & 0x10101010u);
+                            rawA[mi][2] = ((rawA[mi][2] >> 4) & 0x0F0F0F0Fu) | ((qhA[mi][2] >> qh_sh1) & 0x10101010u);
+                            rawA[mi][3] = ((rawA[mi][3] >> 4) & 0x0F0F0F0Fu) | ((qhA[mi][3] >> qh_sh1) & 0x10101010u);
+                        }
+                    } else {
+                        rawA[mi][0] = (rawA[mi][0] >> 4) & 0x0F0F0F0Fu;
+                        rawA[mi][1] = (rawA[mi][1] >> 4) & 0x0F0F0F0Fu;
+                        rawA[mi][2] = (rawA[mi][2] >> 4) & 0x0F0F0F0Fu;
+                        rawA[mi][3] = (rawA[mi][3] >> 4) & 0x0F0F0F0Fu;
+                    }
                     dA0[mi] = d_r0[mi] * static_cast<float>((sc_r0[mi] >> sh1) & 0xFFu);
                     dA1[mi] = d_r1[mi] * static_cast<float>((sc_r1[mi] >> sh1) & 0xFFu);
                 }
@@ -233,14 +277,15 @@ __device__ __forceinline__ void process_q4k_tile(
             #pragma unroll
             for (int mi = 0; mi < M_TILES; ++mi) {
                 const int r0 = warp_m + mi * 16 + group_id;
-                const uint2 h0 = *reinterpret_cast<const uint2 *>(sw + r0 * 144);
-                const uint2 h1 = *reinterpret_cast<const uint2 *>(sw + (r0 + 8) * 144);
+                const uint2 h0 = *reinterpret_cast<const uint2 *>(sw + r0 * BLOCK_BYTES);
+                const uint2 h1 = *reinterpret_cast<const uint2 *>(sw + (r0 + 8) * BLOCK_BYTES);
                 d_r0[mi] = __half2float(*reinterpret_cast<const __half *>(&h0.x));
                 d_r1[mi] = __half2float(*reinterpret_cast<const __half *>(&h1.x));
                 sc03_r0[mi] = h0.y & 0x3F3F3F3Fu;
                 sc03_r1[mi] = h1.y & 0x3F3F3F3Fu;
             }
-            compute_half_int8(sw, sxq_ptr(0), sxd_ptr(0), d_r0, d_r1, sc03_r0, sc03_r1, 0);
+            compute_half_int8(sw, sxq_ptr(0), sxd_ptr(0), d_r0, d_r1, sc03_r0, sc03_r1,
+                              std::integral_constant<int, 0>{});
         }
 
         if (has_next) {
@@ -264,8 +309,8 @@ __device__ __forceinline__ void process_q4k_tile(
             #pragma unroll
             for (int mi = 0; mi < M_TILES; ++mi) {
                 const int r0 = warp_m + mi * 16 + group_id;
-                const uint4 h0 = *reinterpret_cast<const uint4 *>(sw + r0 * 144);
-                const uint4 h1 = *reinterpret_cast<const uint4 *>(sw + (r0 + 8) * 144);
+                const uint4 h0 = *reinterpret_cast<const uint4 *>(sw + r0 * BLOCK_BYTES);
+                const uint4 h1 = *reinterpret_cast<const uint4 *>(sw + (r0 + 8) * BLOCK_BYTES);
                 const float2 dm0 = __half22float2(*reinterpret_cast<const __half2 *>(&h0.x));
                 const float2 dm1 = __half22float2(*reinterpret_cast<const __half2 *>(&h1.x));
                 d_r0[mi] = dm0.x;
@@ -302,7 +347,8 @@ __device__ __forceinline__ void process_q4k_tile(
                 }
             }
 
-            compute_half_int8(sw, sxq_ptr(1), sxd_ptr(1), d_r0, d_r1, sc47_r0, sc47_r1, 2);
+            compute_half_int8(sw, sxq_ptr(1), sxd_ptr(1), d_r0, d_r1, sc47_r0, sc47_r1,
+                              std::integral_constant<int, 2>{});
         }
 
         if (has_next) {
@@ -324,10 +370,11 @@ __device__ __forceinline__ void process_q4k_tile(
         ids_dst, s_dst_col, warp_m, warp_n, group_id, tid, tx, tile_m, tile_n, rows, col_end, ld);
 }
 
-template <int BM, int BN>
+template <int BM, int BN, bool IS_Q5K = false>
 constexpr size_t q4k_smem_bytes() {
+    constexpr size_t block_bytes = IS_Q5K ? 176u : 144u;
     constexpr size_t smem_main =
-        2u * BM * 144u +
+        2u * BM * block_bytes +
         2u * BN * 128u +
         2u * 4u * BN * sizeof(float) +
         4u * 4u * (BN + 8u) * sizeof(float);
@@ -336,7 +383,8 @@ constexpr size_t q4k_smem_bytes() {
 }
 
 #ifdef GEMM_Q_DEFINE_DENSE_HELPERS
-template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool W_EVICT_FIRST = false>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool W_EVICT_FIRST = false,
+          bool IS_Q5K = false>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 q4k_mma_dp_kernel(
         const uint8_t * __restrict__ w,
@@ -363,7 +411,7 @@ q4k_mma_dp_kernel(
     swizzle_tile_2d<4>(
         static_cast<int>(blockIdx.x) + static_cast<int>(blockIdx.y) * tiles_m,
         tiles_m, tiles_n, tm, tn);
-    process_q4k_tile<BM, BN, WARPS_M, WARPS_N, false, false, W_EVICT_FIRST>(
+    process_q4k_tile<BM, BN, WARPS_M, WARPS_N, false, false, W_EVICT_FIRST, IS_Q5K>(
         smem, w, x_qs, x_ds, out_base, nullptr, nullptr, 0u, nullptr, nullptr, nullptr,
         rows, m, m, m_pad, out_ld, n_k256,
         tm * BM, tn * BN,
@@ -374,7 +422,8 @@ q4k_mma_dp_kernel(
 #endif
 }
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool W_EVICT_FIRST = false>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool W_EVICT_FIRST = false,
+          bool IS_Q5K = false>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 q4k_mma_streamk_kernel(
         const uint8_t * __restrict__ w,
@@ -472,7 +521,7 @@ q4k_mma_streamk_kernel(
         const uint32_t t_cur = sk_st[8];
         const int tm = static_cast<int>(t_cur % static_cast<uint32_t>(tiles_m));
         const int tn = static_cast<int>(t_cur / static_cast<uint32_t>(tiles_m));
-        process_q4k_tile<BM, BN, WARPS_M, WARPS_N, true, false, W_EVICT_FIRST>(
+        process_q4k_tile<BM, BN, WARPS_M, WARPS_N, true, false, W_EVICT_FIRST, IS_Q5K>(
             smem, w, x_qs, x_ds, dst, fixup_buf, sk_flags, sk_epoch, sk_st, nullptr, nullptr,
             rows, m, m, m_pad, ld, static_cast<int>(n_k256),
             tm * BM, tn * BN,
@@ -485,7 +534,8 @@ q4k_mma_streamk_kernel(
 #endif
 }
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool W_EVICT_FIRST = false>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool W_EVICT_FIRST = false,
+          bool IS_Q5K = false>
 inline cudaError_t launch_q4k_dp(const uint8_t *w, const int8_t *x_qs, const float *x_ds,
                                  float *dst, void *scratch, size_t scratch_bytes,
                                  int rows, int k, int m, int ld, int split_k,
@@ -497,10 +547,10 @@ inline cudaError_t launch_q4k_dp(const uint8_t *w, const int8_t *x_qs, const flo
             return cudaErrorInvalidValue;
         }
     }
-    constexpr size_t smem = q4k_smem_bytes<BM, BN>();
+    constexpr size_t smem = q4k_smem_bytes<BM, BN, IS_Q5K>();
     static std::atomic<uint64_t> done_mask{0ULL};
     cudaError_t err = ensure_kernel_attrs(
-        q4k_mma_dp_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>,
+        q4k_mma_dp_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, IS_Q5K>,
         smem, device, done_mask);
     if (err != cudaSuccess) {
         return err;
@@ -510,7 +560,7 @@ inline cudaError_t launch_q4k_dp(const uint8_t *w, const int8_t *x_qs, const flo
                     static_cast<unsigned>(ceil_div_i64(m, BN)),
                     static_cast<unsigned>(split_k));
     float *target = (split_k == 1) ? dst : reinterpret_cast<float *>(scratch);
-    q4k_mma_dp_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>
+    q4k_mma_dp_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, IS_Q5K>
         <<<grid, 256u, smem, stream>>>(w, x_qs, x_ds, target, rows, k, m, m_pad, ld, split_k);
     err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -523,7 +573,8 @@ inline cudaError_t launch_q4k_dp(const uint8_t *w, const int8_t *x_qs, const flo
     return cudaSuccess;
 }
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool W_EVICT_FIRST = false>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool W_EVICT_FIRST = false,
+          bool IS_Q5K = false>
 inline cudaError_t launch_q4k_streamk(const uint8_t *w, const int8_t *x_qs, const float *x_ds,
                                       float *dst, void *fixup, size_t fixup_bytes,
                                       int rows, int k, int m, int ld,
@@ -535,13 +586,13 @@ inline cudaError_t launch_q4k_streamk(const uint8_t *w, const int8_t *x_qs, cons
     if (fixup == nullptr || fixup_bytes < flags_bytes + partials_bytes) {
         return cudaErrorInvalidValue;
     }
-    constexpr size_t smem = q4k_smem_bytes<BM, BN>();
+    constexpr size_t smem = q4k_smem_bytes<BM, BN, IS_Q5K>();
     static std::atomic<uint64_t> done_mask{0ULL};
     static std::atomic<int> active_cache[64];
     int max_active = 0;
     cudaError_t err = streamk_active_ctas_per_sm(
-        q4k_mma_streamk_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>, smem, device,
-        done_mask, active_cache, &max_active);
+        q4k_mma_streamk_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, IS_Q5K>,
+        smem, device, done_mask, active_cache, &max_active);
     if (err != cudaSuccess) {
         return err;
     }
@@ -559,7 +610,7 @@ inline cudaError_t launch_q4k_streamk(const uint8_t *w, const int8_t *x_qs, cons
                                  static_cast<uint32_t>(k >> 8);
     const uint32_t sk_q = total_iters / static_cast<uint32_t>(n_blocks);
     const uint32_t sk_r = total_iters % static_cast<uint32_t>(n_blocks);
-    q4k_mma_streamk_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>
+    q4k_mma_streamk_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST, IS_Q5K>
         <<<static_cast<unsigned>(n_blocks), 256u, smem, stream>>>(
             w, x_qs, x_ds, dst, fixup_partials, sk_flags, 1u,
             rows, k, m, m_pad, ld, tiles_m, sk_q, sk_r);
@@ -603,6 +654,7 @@ inline size_t q4k_required_fixup_bytes(int rows, int k, int m, int nsm) {
     }
 }
 
+template <bool IS_Q5K = false>
 inline cudaError_t launch_q4k_dense(const void *w, const int8_t *x_qs, const float *x_ds,
                                     float *dst, void *fixup, size_t fixup_bytes,
                                     int rows, int k, int m, int ld,
@@ -618,27 +670,27 @@ inline cudaError_t launch_q4k_dense(const void *w, const int8_t *x_qs, const flo
         const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
         return ef
-            ? launch_q4k_dp<BM, BN, 4, 2, 2, true>(
+            ? launch_q4k_dp<BM, BN, 4, 2, 2, true, IS_Q5K>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream)
-            : launch_q4k_dp<BM, BN, 4, 2, 2, false>(
+            : launch_q4k_dp<BM, BN, 4, 2, 2, false, IS_Q5K>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
     } else if (m <= 32) {
         constexpr int BM = 64, BN = 32;
         const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
         return ef
-            ? launch_q4k_dp<BM, BN, 4, 2, 2, true>(
+            ? launch_q4k_dp<BM, BN, 4, 2, 2, true, IS_Q5K>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream)
-            : launch_q4k_dp<BM, BN, 4, 2, 2, false>(
+            : launch_q4k_dp<BM, BN, 4, 2, 2, false, IS_Q5K>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
     } else if (m <= 64) {
         constexpr int BM = 64, BN = 64;
         const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
         return ef
-            ? launch_q4k_dp<BM, BN, 2, 4, 2, true>(
+            ? launch_q4k_dp<BM, BN, 2, 4, 2, true, IS_Q5K>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream)
-            : launch_q4k_dp<BM, BN, 2, 4, 2, false>(
+            : launch_q4k_dp<BM, BN, 2, 4, 2, false, IS_Q5K>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
     } else {
         constexpr int BM = 128, BN = 128;
@@ -649,7 +701,7 @@ inline cudaError_t launch_q4k_dense(const void *w, const int8_t *x_qs, const flo
         if (total_iters < 10LL * nsm64) {
             const int64_t ntiles64 = ceil_div_i64(rows, 64) * ceil_div_i64(m, 64);
             const int sk = choose_split_k(ntiles64, n_k256, nsm, 2);
-            return launch_q4k_dp<64, 64, 2, 4, 2>(
+            return launch_q4k_dp<64, 64, 2, 4, 2, false, IS_Q5K>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, sk, device, stream);
         } else {
             const int64_t waves = ceil_div_i64(ntiles, nsm64);
@@ -657,15 +709,15 @@ inline cudaError_t launch_q4k_dense(const void *w, const int8_t *x_qs, const flo
             const bool single_tile_ef = (tiles_n == 1) && ef;
             if (eff_pct >= 90LL) {
                 return single_tile_ef
-                    ? launch_q4k_dp<BM, BN, 4, 2, 1, true>(
+                    ? launch_q4k_dp<BM, BN, 4, 2, 1, true, IS_Q5K>(
                         wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, 1, device, stream)
-                    : launch_q4k_dp<BM, BN, 4, 2, 1, false>(
+                    : launch_q4k_dp<BM, BN, 4, 2, 1, false, IS_Q5K>(
                         wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, 1, device, stream);
             } else {
                 return single_tile_ef
-                    ? launch_q4k_streamk<BM, BN, 4, 2, 1, true>(
+                    ? launch_q4k_streamk<BM, BN, 4, 2, 1, true, IS_Q5K>(
                         wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, nsm, device, stream)
-                    : launch_q4k_streamk<BM, BN, 4, 2, 1, false>(
+                    : launch_q4k_streamk<BM, BN, 4, 2, 1, false, IS_Q5K>(
                         wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, nsm, device, stream);
             }
         }
@@ -674,7 +726,7 @@ inline cudaError_t launch_q4k_dense(const void *w, const int8_t *x_qs, const flo
 #endif  // GEMM_Q_DEFINE_DENSE_HELPERS
 
 #ifdef GEMM_Q_DEFINE_MMID_HELPERS
-template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool IS_Q5K = false>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 q4k_mma_mmid_kernel(
         const uint8_t * __restrict__ w,
@@ -698,7 +750,7 @@ q4k_mma_mmid_kernel(
 
     const uint8_t *w_expert = w + static_cast<size_t>(grp[0]) * expert_stride;
     const int n_k256 = k >> 8;
-    process_q4k_tile<BM, BN, WARPS_M, WARPS_N, false, true>(
+    process_q4k_tile<BM, BN, WARPS_M, WARPS_N, false, true, false, IS_Q5K>(
         smem, w_expert, x_qs, x_ds, dst, nullptr, nullptr, 0u, nullptr, ids_dst, s_dst_col,
         rows, grp[2], total_cols, total_cols_pad, ld, n_k256,
         tm * BM, grp[1], 0, n_k256);
@@ -709,16 +761,16 @@ q4k_mma_mmid_kernel(
 #endif
 }
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS, bool IS_Q5K = false>
 inline cudaError_t launch_q4k_mmid_tile(
         const uint8_t *w, const int8_t *x_qs, const float *x_ds,
         const int *ids_dst, const int *expert_bounds, float *dst,
         size_t expert_stride, int rows, int k, int n_experts, int total_cols, int ld,
         int device, cudaStream_t stream) {
-    constexpr size_t smem = q4k_smem_bytes<BM, BN>();
+    constexpr size_t smem = q4k_smem_bytes<BM, BN, IS_Q5K>();
     static std::atomic<uint64_t> done_mask{0ULL};
     cudaError_t err = ensure_kernel_attrs(
-        q4k_mma_mmid_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>, smem, device, done_mask);
+        q4k_mma_mmid_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, IS_Q5K>, smem, device, done_mask);
     if (err != cudaSuccess) {
         return err;
     }
@@ -727,13 +779,14 @@ inline cudaError_t launch_q4k_mmid_tile(
     const int64_t active_experts = (total_cols < n_experts) ? total_cols : n_experts;
     const int64_t max_col_tiles = ceil_div_i64(total_cols, BN) + active_experts;
     const int64_t total_blocks = tiles_m * max_col_tiles;
-    q4k_mma_mmid_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>
+    q4k_mma_mmid_kernel<BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, IS_Q5K>
         <<<static_cast<unsigned>(total_blocks), 256u, smem, stream>>>(
             w, x_qs, x_ds, ids_dst, expert_bounds, dst, expert_stride,
             rows, k, n_experts, total_cols, total_cols_pad, ld, static_cast<int>(tiles_m));
     return cudaGetLastError();
 }
 
+template <bool IS_Q5K = false>
 inline cudaError_t launch_q4k_mmid(
         const void *w, const int8_t *x_qs, const float *x_ds,
         const int *ids_dst, const int *expert_bounds, float *dst,
@@ -743,19 +796,19 @@ inline cudaError_t launch_q4k_mmid(
     const int64_t tc = static_cast<int64_t>(total_cols);
     const int64_t ne = static_cast<int64_t>(n_experts);
     if (m <= 16 || tc <= 16LL * ne) {
-        return launch_q4k_mmid_tile<64, 16, 4, 2, 2>(
+        return launch_q4k_mmid_tile<64, 16, 4, 2, 2, IS_Q5K>(
             wb, x_qs, x_ds, ids_dst, expert_bounds, dst, expert_stride,
             rows, k, n_experts, total_cols, ld, device, stream);
     } else if (m <= 32 || tc <= 32LL * ne) {
-        return launch_q4k_mmid_tile<64, 32, 4, 2, 2>(
+        return launch_q4k_mmid_tile<64, 32, 4, 2, 2, IS_Q5K>(
             wb, x_qs, x_ds, ids_dst, expert_bounds, dst, expert_stride,
             rows, k, n_experts, total_cols, ld, device, stream);
     } else if (m <= 64 || tc <= 96LL * ne) {
-        return launch_q4k_mmid_tile<64, 64, 2, 4, 2>(
+        return launch_q4k_mmid_tile<64, 64, 2, 4, 2, IS_Q5K>(
             wb, x_qs, x_ds, ids_dst, expert_bounds, dst, expert_stride,
             rows, k, n_experts, total_cols, ld, device, stream);
     } else {
-        return launch_q4k_mmid_tile<128, 128, 4, 2, 1>(
+        return launch_q4k_mmid_tile<128, 128, 4, 2, 1, IS_Q5K>(
             wb, x_qs, x_ds, ids_dst, expert_bounds, dst, expert_stride,
             rows, k, n_experts, total_cols, ld, device, stream);
     }
