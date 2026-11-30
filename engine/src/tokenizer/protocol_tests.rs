@@ -186,6 +186,7 @@ fn tokenizer_production_modules_are_model_agnostic_and_every_family_binds_a_prot
         "gemma4",
         "inkling2_mini",
         "inkling2_loop",
+        "mellum2_1",
         "fake",
     ] {
         assert!(

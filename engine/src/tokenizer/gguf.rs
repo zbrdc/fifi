@@ -205,8 +205,8 @@ const RAON_CJK: &str = "\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}";
 
 /// How a `tokenizer.ggml.pre` name splits text before the byte-level BPE merges.
 struct PreTokenizer {
-    /// The split regex; each match is one pre-token.
-    pattern: String,
+    /// Ordered split regex stages; each stage isolates its matches before the next runs.
+    patterns: Vec<String>,
     /// Whether text is NFC-normalized first when the file carries no `normalizer.nfc` key.
     nfc: bool,
     /// Whether a pre-token that is a whole vocabulary entry is emitted without merging.
@@ -224,37 +224,53 @@ struct PreTokenizer {
 ///   and whitespace runs; whole vocabulary entries are emitted without merging.
 /// - `raon`: CJK and kana runs apart, space-joined letter groups, digits in groups of three
 ///   counted from the right, punctuation runs, and whitespace runs.
+/// - `mellum2`: single-digit isolation followed by GPT-2 contractions, optional-space letters,
+///   digits, punctuation, and whitespace runs.
 fn pre_tokenizer(pre: &str) -> Option<PreTokenizer> {
-    let (pattern, nfc, ignore_merges) = match pre {
+    let (patterns, nfc, ignore_merges) = match pre {
         "raon" => {
             let letter = format!("(?:(?:(?![{RAON_CJK}])\\p{{L}})\\p{{M}}*)+");
             (
-                format!(
+                vec![format!(
                     " ?[{RAON_CJK}]+| ?{letter}(?: {letter})*|\\p{{N}}{{1,3}}(?=(?:\\p{{N}}{{3}})*(?!\\p{{N}}))| ?[^\\s\\p{{L}}\\p{{N}}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
-                ),
+                )],
                 false,
                 false,
             )
         }
         "qwen2" => (
-            "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
+            vec![
+                "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
+            ],
             true,
             false,
         ),
         "qwen35" => (
-            "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
+            vec![
+                "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
+            ],
             true,
             false,
         ),
         "pixtral" => (
-            "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
+            vec![
+                "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
+            ],
             false,
             true,
+        ),
+        "mellum2" => (
+            vec![
+                "\\p{N}".to_owned(),
+                "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+".to_owned(),
+            ],
+            false,
+            false,
         ),
         _ => return None,
     };
     Some(PreTokenizer {
-        pattern,
+        patterns,
         nfc,
         ignore_merges,
     })
@@ -502,11 +518,10 @@ impl GgufTokenizer {
     fn byte_level_json(&self) -> Result<serde_json::Value, EngError> {
         let pre = pre_tokenizer(&self.pre).ok_or_else(|| {
             reject(format!(
-                "tokenizer.ggml.pre {} has no known split pattern (known: raon, qwen2, qwen35, pixtral)",
+                "tokenizer.ggml.pre {} has no known split pattern (known: raon, qwen2, qwen35, pixtral, mellum2)",
                 self.pre
             ))
         })?;
-        let pattern = pre.pattern;
         let nfc = self.nfc.unwrap_or(pre.nfc);
         let (vocab, added) = self.vocabulary()?;
         let byte_level = serde_json::json!({
@@ -515,6 +530,19 @@ impl GgufTokenizer {
             "trim_offsets": false,
             "use_regex": false,
         });
+        let mut pretokenizers: Vec<serde_json::Value> = pre
+            .patterns
+            .into_iter()
+            .map(|pattern| {
+                serde_json::json!({
+                    "type": "Split",
+                    "pattern": {"Regex": pattern},
+                    "behavior": "Isolated",
+                    "invert": false,
+                })
+            })
+            .collect();
+        pretokenizers.push(byte_level.clone());
         Ok(serde_json::json!({
             "version": "1.0",
             "truncation": null,
@@ -523,15 +551,7 @@ impl GgufTokenizer {
             "normalizer": if nfc { serde_json::json!({"type": "NFC"}) } else { serde_json::Value::Null },
             "pre_tokenizer": {
                 "type": "Sequence",
-                "pretokenizers": [
-                    {
-                        "type": "Split",
-                        "pattern": {"Regex": pattern},
-                        "behavior": "Isolated",
-                        "invert": false,
-                    },
-                    byte_level,
-                ],
+                "pretokenizers": pretokenizers,
             },
             "post_processor": null,
             "decoder": byte_level,
@@ -1535,6 +1555,7 @@ pub(crate) mod tests {
             ("qwen2", true, false),
             ("qwen35", true, false),
             ("pixtral", false, true),
+            ("mellum2", false, false),
         ] {
             let path = tiny_file("gpt2", pre);
             let parts = GgufTokenizer::read(&path)

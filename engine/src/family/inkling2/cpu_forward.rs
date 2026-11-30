@@ -401,7 +401,7 @@ impl CpuForward {
         self.spec.unpadded_vocab_size as u32
     }
 
-    pub(super) fn validate_tokenizer(&self, vocab: u32, eos: &[u32]) -> Result<(), EngError> {
+    pub(crate) fn validate_tokenizer(&self, vocab: u32, eos: &[u32]) -> Result<(), EngError> {
         validate_tokenizer(self.vocab_size(), self.eos_token_id, vocab, eos)
     }
 

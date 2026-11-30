@@ -205,3 +205,40 @@ fn raon1_row_refuses_a_directory_without_a_raon1_gguf() {
         other => panic!("expected the lookup refusal, got Ok: {}", other.is_ok()),
     }
 }
+
+/// The `mellum2_1` row accepts `context_limit`, stays default-OFF behind `FIFI_MELLUM_METAL=1`,
+/// and refuses cleanly when Metal or the opt-in flag is absent.
+#[test]
+fn mellum2_1_row_accepts_context_limit_and_requires_metal_opt_in() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join("enginesrv.json");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"{{
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "engines": [
+                {{"id": "e1", "model_dir": "{}", "tokenizer_dir": "t",
+                 "family": "mellum2_1", "context_limit": 32768}}
+            ]
+        }}"#,
+            dir.path().display()
+        ),
+    )
+    .expect("write config");
+    let config = crate::server::config::Config::from_file(&config_path)
+        .expect("the gate accepts mellum2_1 with a context limit");
+    assert_eq!(config.engines[0].context_limit, Some(32768));
+    let entry = &config.engines[0];
+    let starter = family_starter(&entry.family).expect("mellum2_1 starter");
+    if std::env::var("FIFI_MELLUM_METAL").as_deref() != Ok("1") {
+        match starter(entry, false, None) {
+            Err(crate::EngError::BadRequest(message)) => assert!(
+                message.contains("FIFI_MELLUM_METAL=1"),
+                "expected FIFI_MELLUM_METAL=1 refusal, got {message}"
+            ),
+            other => panic!("expected BadRequest refusal, got Ok: {}", other.is_ok()),
+        }
+    }
+}

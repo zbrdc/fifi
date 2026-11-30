@@ -8,6 +8,7 @@ use crate::family::inkling2::FAMILY as INKLING2_FAMILY;
 use crate::family::inkling2_mini::FAMILY as INKLING_FAMILY;
 use crate::family::qwen::flash_next::{factory::FAMILY as FLASH_FAMILY, settings::FlashOptions};
 use crate::family::qwen::sensenova::{ARCHITECTURE as SENSENOVA_ARCH, FAMILY as SENSENOVA_FAMILY};
+use crate::family::step::metal_serve::MELLUM_FAMILY;
 use crate::family::{
     nemotron::nemotron35::factory::{FAMILY as NEMOTRON_FAMILY, NemotronOptions},
     qwen::qwen36::{
@@ -33,7 +34,7 @@ impl std::fmt::Display for StartupError {
 impl std::error::Error for StartupError {}
 
 /// The family names that this build recognizes, including staged backends.
-pub(crate) const FAMILIES: [&str; 11] = [
+pub(crate) const FAMILIES: [&str; 12] = [
     FAKE_FAMILY,
     FLASH_FAMILY,
     Q36_FAMILY,
@@ -45,6 +46,7 @@ pub(crate) const FAMILIES: [&str; 11] = [
     SENSENOVA_FAMILY,
     RAON1_FAMILY,
     INKLING2_FAMILY,
+    MELLUM_FAMILY,
 ];
 
 const FAKE_FAMILY: &str = super::fake::FAMILY;
@@ -74,6 +76,7 @@ pub(crate) fn gguf_architecture_note(architecture: &str) -> Option<&'static str>
         }
         "nemotron_h_moe" => "the Nemotron entry needs an options block: write a --config file",
         SENSENOVA_ARCH => "SenseNova CPU serving is experimental; pass --family sensenova",
+        "mellum" => "Mellum 2.1 Metal serving is opt-in; pass --family mellum2_1 with FIFI_MELLUM_METAL=1",
         "dflash" => "a draft model for speculative decoding, not a model to serve on its own",
         "clip" => {
             "a vision projector (mmproj), not a language model: name the model file beside it"
@@ -555,6 +558,7 @@ impl Config {
                         | INKLING2_FAMILY
                         | RAON1_FAMILY
                         | SENSENOVA_FAMILY
+                        | MELLUM_FAMILY
                 )
             {
                 errors.push(format!(

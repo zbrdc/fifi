@@ -25,6 +25,9 @@ pub(crate) fn check_gguf_backend() -> Result<(), EngError> {
 }
 
 pub(crate) fn check_backend() -> Result<(), EngError> {
+    if crate::family::step::metal_serve::inkling2_mini_metal_selected_from_env()? {
+        return crate::family::step::metal_serve::check_inkling2_mini_metal_backend();
+    }
     check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref())
 }
 
@@ -62,6 +65,16 @@ pub(crate) fn start_engine(
     context: Option<u32>,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
+    if crate::family::step::metal_serve::inkling2_mini_metal_selected_from_env()? {
+        crate::family::step::metal_serve::check_inkling2_mini_metal_backend()?;
+        let context = context_limit(context)?;
+        return crate::family::step::metal_serve::start_inkling2_mini_entry(
+            model_dir,
+            tokenizer_dir,
+            context,
+            ready_note,
+        );
+    }
     check_backend()?;
     let context = context_limit(context)?;
     launch(model_dir, tokenizer_dir, context, ready_note)

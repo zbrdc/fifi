@@ -36,7 +36,6 @@ mod serve;
 mod switches;
 
 #[cfg(all(
-    test,
     feature = "native-metal",
     target_os = "macos",
     target_arch = "aarch64"

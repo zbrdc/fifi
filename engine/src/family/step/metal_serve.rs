@@ -1,15 +1,29 @@
-//! Opt-in native Metal serving launchers over [`super::metal_runner::MetalStepRunner`] and the
-//! shared [`crate::family::executor::SerialDecode`] executor.
+//! Opt-in native Metal serving launchers over [`super::metal_runner::MetalStepRunner`],
+//! [`crate::family::inkling2::CpuForward`], and the shared [`crate::family::executor::SerialDecode`]
+//! executor.
 //!
-//! Strictly default-OFF behind per-family environment gates (`FIFI_Q36_METAL=1`) while existing
-//! MLX serving remains the default fallback until live HTTP serving qualification completes.
+//! Strictly default-OFF behind per-family environment gates (`FIFI_Q36_METAL=1`,
+//! `FIFI_MELLUM_METAL=1`, `FIFI_INKLING2_MINI_METAL=1`) while existing MLX serving remains the
+//! default fallback until live HTTP serving qualification completes.
 
 use crate::EngError;
 use crate::family::yarn_policy::{RopeScaleOverride, scaled_context_ceiling};
+use crate::sched::worker::{Engine, ReadyNote};
+use crate::tokenizer::TokenizerBundle;
+use std::path::Path;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use std::time::Instant;
+
+/// Registered family name for Mellum 2.1 native Metal serving.
+pub(crate) const MELLUM_FAMILY: &str = "mellum2_1";
+
+/// Default context limit when serving Mellum 2.1 via native Metal without an explicit config value.
+pub(crate) const METAL_MELLUM_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
+
+/// Maximum native context limit admitted by the Mellum 2.1 native Metal serving launcher.
+pub(crate) const METAL_MELLUM_MAX_CONTEXT_LIMIT: u32 = 131_072;
 
 /// Default context limit when serving Qwen3.6 via native Metal without an explicit config value.
 /// 32,768 positions of FP16 KV across Qwen3.6's 10 attention layers take ~640 MiB.
@@ -350,18 +364,250 @@ pub(crate) fn start_qwen36_entry(
     ))
 }
 
+/// Returns `true` when `FIFI_MELLUM_METAL=1` opts into native Metal serving for Mellum 2.1.
+/// Strictly default-OFF (`false`) when unset or `0`.
+pub(crate) fn mellum_metal_selected_from_env() -> Result<bool, EngError> {
+    let raw = std::env::var("FIFI_MELLUM_METAL").ok();
+    parse_opt_in_flag("FIFI_MELLUM_METAL", raw.as_deref())
+}
+
+/// Validates that Mellum 2.1 native Metal serving is available on this build and opted in via
+/// `FIFI_MELLUM_METAL=1`.
+pub(crate) fn check_mellum_backend() -> Result<(), EngError> {
+    let enabled = mellum_metal_selected_from_env()?;
+    check_mellum_backend_with(
+        cfg!(all(
+            feature = "native-metal",
+            target_os = "macos",
+            target_arch = "aarch64"
+        )),
+        enabled,
+    )
+}
+
+fn check_mellum_backend_with(native_metal: bool, enabled: bool) -> Result<(), EngError> {
+    if !native_metal {
+        return Err(EngError::BadRequest(
+            "mellum2_1 serving requires --features native-metal on Apple Silicon with FIFI_MELLUM_METAL=1".to_owned(),
+        ));
+    }
+    if !enabled {
+        return Err(EngError::BadRequest(
+            "mellum2_1 native Metal serving is opt-in and default-off; set FIFI_MELLUM_METAL=1 to enable".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `FIFI_INKLING2_MINI_METAL=1` opts into native Metal serving for Inkling 2
+/// Mini. Strictly default-OFF (`false`) when unset or `0`.
+pub(crate) fn inkling2_mini_metal_selected_from_env() -> Result<bool, EngError> {
+    let raw = std::env::var("FIFI_INKLING2_MINI_METAL").ok();
+    parse_opt_in_flag("FIFI_INKLING2_MINI_METAL", raw.as_deref())
+}
+
+/// Validates that this build supports opt-in native Metal serving for Inkling 2 Mini.
+pub(crate) fn check_inkling2_mini_metal_backend() -> Result<(), EngError> {
+    check_inkling2_mini_metal_backend_with(cfg!(all(
+        feature = "native-metal",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )))
+}
+
+fn check_inkling2_mini_metal_backend_with(native_metal: bool) -> Result<(), EngError> {
+    if !native_metal {
+        return Err(EngError::BadRequest(
+            "Inkling 2 Mini Metal serving (FIFI_INKLING2_MINI_METAL=1) requires --features native-metal on Apple Silicon".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Starts a Mellum 2.1 routed-expert GGUF engine on native Metal (`MetalStepRunner` + shared
+/// `SerialDecode` with optional warm prefix reuse).
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn start_mellum_entry(
+    model_dir: &Path,
+    tokenizer_dir: &Path,
+    context_limit: Option<u32>,
+    prefix_reuse: bool,
+    ready_note: ReadyNote,
+) -> Result<(Engine, TokenizerBundle, u32), EngError> {
+    use super::metal_runner::{MetalStepRunner, MetalTokenStepper};
+    use crate::family::executor::{KEPT_LIMITS, SerialDecode};
+    use crate::family::session::DecodeSession;
+    use crate::sched::worker::spawn_engine_noted;
+
+    check_mellum_backend()?;
+    let gguf_path = select_gguf_for_arch(model_dir, "mellum", "Mellum 2.1 Metal model")?;
+    let context_limit = context_limit.unwrap_or(METAL_MELLUM_DEFAULT_CONTEXT_LIMIT);
+    if !(2..=METAL_MELLUM_MAX_CONTEXT_LIMIT).contains(&context_limit) {
+        return Err(EngError::BadRequest(format!(
+            "engine config: mellum2_1 context_limit must be between 2 and {METAL_MELLUM_MAX_CONTEXT_LIMIT}, found {context_limit}"
+        )));
+    }
+    let env_chunk = std::env::var("FIFI_METAL_PREFILL_CHUNK").ok();
+    let (max_chunk, chunk_source) =
+        resolve_metal_prefill_chunk(env_chunk.as_deref(), None, context_limit)?;
+
+    // Mellum 2.1 GGUF carries its complete byte-level BPE tokenizer and ChatML/think/tool-call
+    // template in the header.
+    let _ = tokenizer_dir;
+    let bundle = crate::tokenizer::gguf::bundle_from_lone_gguf_for(
+        &gguf_path,
+        crate::family::MELLUM_PROTOCOL,
+    )?;
+    let eos = bundle.eos_token_ids().to_vec();
+    let sampler_vocab = usize::try_from(bundle.vocab_size())
+        .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".to_owned()))?;
+    let reuse_limits = prefix_reuse.then_some(KEPT_LIMITS);
+
+    let cache_rows = (context_limit as usize).saturating_add(1);
+    let gguf_for_worker = gguf_path.clone();
+    let engine = spawn_engine_noted(max_chunk, ready_note, move |stages| {
+        stages.begin("opening Mellum 2.1 Metal GGUF");
+        let t0 = Instant::now();
+        let mut runner = MetalStepRunner::open_gguf_mellum(&gguf_for_worker, cache_rows, max_chunk)?;
+        stages.begin("warming Metal pipelines");
+        let warm_n = max_chunk.min(8);
+        if warm_n > 1 {
+            runner.feed_tokens(&vec![0u32; warm_n], 0)?;
+            runner.reset()?;
+        }
+        let _ = runner.decode_greedy(0, 0)?;
+        runner.reset()?;
+        let load_s = t0.elapsed().as_secs_f64();
+        let live_bytes = runner.live_bytes();
+        let working_set = runner.recommended_max_working_set_size().unwrap_or(0);
+        let kept_mib = runner.kept_bytes() as f64 / (1024.0 * 1024.0);
+        let mut exec = SerialDecode::new(
+            MetalTokenStepper::new(runner),
+            eos,
+            sampler_vocab,
+            context_limit as usize,
+        );
+        let prefix_note = match reuse_limits {
+            Some(limits) => {
+                let budget = metal_prefix_reuse_budget(working_set, live_bytes);
+                let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
+                exec = exec.with_reuse_limits(max_chunk, budget, admit_metal_kept, limits);
+                format!(
+                    ", prefix_reuse=true (entries={}, kept_mib={kept_mib:.1}, budget_mib={budget_mib:.1})",
+                    limits.entries
+                )
+            }
+            None => ", prefix_reuse=false".to_owned(),
+        };
+        eprintln!(
+            "mellum2_1 metal: loaded {} in {load_s:.2}s (context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+            gguf_for_worker.display(),
+            live_bytes as f64 / (1024.0 * 1024.0),
+        );
+        Ok((exec, DecodeSession::default()))
+    })?;
+
+    Ok((engine, bundle, context_limit))
+}
+
+#[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
+pub(crate) fn start_mellum_entry(
+    _model_dir: &Path,
+    _tokenizer_dir: &Path,
+    _context_limit: Option<u32>,
+    _prefix_reuse: bool,
+    _ready_note: ReadyNote,
+) -> Result<(Engine, TokenizerBundle, u32), EngError> {
+    check_mellum_backend()?;
+    unreachable!("non-Metal mellum2_1 start is rejected by check_mellum_backend")
+}
+
+/// Starts an Inkling 2 Mini safetensors engine on native Metal (`CpuForward::enable_metal` +
+/// shared `SerialDecode`).
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn start_inkling2_mini_entry(
+    model_dir: &Path,
+    tokenizer_dir: &Path,
+    context: u32,
+    ready_note: ReadyNote,
+) -> Result<(Engine, TokenizerBundle, u32), EngError> {
+    use crate::family::executor::SerialDecode;
+    use crate::family::inkling2::CpuForward;
+    use crate::family::session::{DecodeSession, TokenStepper};
+    use crate::sched::worker::spawn_engine_noted;
+
+    check_inkling2_mini_metal_backend()?;
+    let bundle = crate::family::inkling2_mini::factory::load_tokenizer(tokenizer_dir)?;
+    let eos = bundle.eos_token_ids().to_vec();
+    let vocab_size = bundle.vocab_size();
+    let root = model_dir.to_path_buf();
+
+    let engine = spawn_engine_noted(1, ready_note, move |stages| {
+        stages.begin("opening Inkling 2 Mini Metal weights");
+        let t0 = Instant::now();
+        let mut forward = CpuForward::open(&root, context as usize)?;
+        forward.validate_tokenizer(vocab_size, &eos)?;
+        forward.enable_metal()?;
+        stages.begin("warming Metal pipelines");
+        let _ = forward.logits(0)?;
+        forward.reset()?;
+        let load_s = t0.elapsed().as_secs_f64();
+        let (live_bytes, live_buffers) = forward.metal_stats();
+        let sampler_vocab = forward.vocab_size() as usize;
+        eprintln!(
+            "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, metal_live_mib={:.1}, metal_buffers={live_buffers})",
+            root.display(),
+            live_bytes as f64 / (1024.0 * 1024.0),
+        );
+        Ok((
+            SerialDecode::new(forward, eos, sampler_vocab, context as usize),
+            DecodeSession::default(),
+        ))
+    })?;
+
+    Ok((engine, bundle, context))
+}
+
+#[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
+pub(crate) fn start_inkling2_mini_entry(
+    _model_dir: &Path,
+    _tokenizer_dir: &Path,
+    _context: u32,
+    _ready_note: ReadyNote,
+) -> Result<(Engine, TokenizerBundle, u32), EngError> {
+    check_inkling2_mini_metal_backend()?;
+    unreachable!("non-Metal inkling2_mini Metal start is rejected by check_inkling2_mini_metal_backend")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn opt_in_flag_defaults_off_and_rejects_invalid_values() {
-        assert!(!parse_opt_in_flag("FIFI_Q36_METAL", None).expect("none"));
-        assert!(!parse_opt_in_flag("FIFI_Q36_METAL", Some("")).expect("empty"));
-        assert!(!parse_opt_in_flag("FIFI_Q36_METAL", Some("0")).expect("zero"));
-        assert!(parse_opt_in_flag("FIFI_Q36_METAL", Some("1")).expect("one"));
-        assert!(parse_opt_in_flag("FIFI_Q36_METAL", Some("true")).is_err());
-        assert!(parse_opt_in_flag("FIFI_Q36_METAL", Some("2")).is_err());
+        for name in [
+            "FIFI_Q36_METAL",
+            "FIFI_MELLUM_METAL",
+            "FIFI_INKLING2_MINI_METAL",
+        ] {
+            assert!(!parse_opt_in_flag(name, None).expect("none"));
+            assert!(!parse_opt_in_flag(name, Some("")).expect("empty"));
+            assert!(!parse_opt_in_flag(name, Some("0")).expect("zero"));
+            assert!(parse_opt_in_flag(name, Some("1")).expect("one"));
+            assert!(parse_opt_in_flag(name, Some("true")).is_err());
+            assert!(parse_opt_in_flag(name, Some("2")).is_err());
+        }
+    }
+
+    #[test]
+    fn mellum_and_inkling_metal_backend_gates_require_metal_and_opt_in() {
+        assert!(check_mellum_backend_with(false, false).is_err());
+        assert!(check_mellum_backend_with(false, true).is_err());
+        assert!(check_mellum_backend_with(true, false).is_err());
+        assert!(check_mellum_backend_with(true, true).is_ok());
+
+        assert!(check_inkling2_mini_metal_backend_with(false).is_err());
+        assert!(check_inkling2_mini_metal_backend_with(true).is_ok());
     }
 
     #[test]

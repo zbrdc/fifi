@@ -221,6 +221,38 @@ pub const INKLING_MINI_PROTOCOL: ChatProtocol = inkling_protocol(false);
 /// Inkling 2 Loop (`inkling2_loop`: thinking default-off until qualified, explicit toggles/efforts active).
 pub const INKLING_LOOP_PROTOCOL: ChatProtocol = inkling_protocol(true);
 
+/// Mellum 2.1 (`mellum2_1`: ChatML `<think>`/`</think>` with model-emitted `<think>` when
+/// `enable_thinking` is on, empty `<think>\n\n</think>\n\n` when off, and JSON `<tool_call>`).
+pub const MELLUM_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "mellum",
+    thinking: ThinkingSchema::BooleanFlag { default_on: true },
+    framing: ReasoningFraming::Delimited {
+        open: "<think>",
+        close: "</think>",
+        generation_open_suffix: None,
+    },
+    calls: CallGrammar::JsonEnvelope {
+        open: "<tool_call>",
+        close: "</tool_call>",
+    },
+    history: HistoryPolicy {
+        developer_as_system: true,
+        escape_chatml: true,
+        strip_reasoning_unless_replay: true,
+        allow_tools: true,
+        openai_tool_call_shape: false,
+    },
+    preserved_markers: XML_THINK_TOKENS,
+    verification: LoadVerification {
+        enabled: true,
+        required_tokens: XML_THINK_TOKENS,
+        require_special_markers: false,
+        expected_generation_suffix: None,
+        thinking_on_marker: None,
+        thinking_off_marker: Some("<think>\n\n</think>\n\n"),
+    },
+};
+
 /// Resolves the authoritative [`ChatProtocol`] for any canonical `enginesrv` family identifier.
 pub fn protocol_for_family(family: &str) -> Option<ChatProtocol> {
     match family {
@@ -232,6 +264,7 @@ pub fn protocol_for_family(family: &str) -> Option<ChatProtocol> {
         "gemma4" => Some(GEMMA4_PROTOCOL),
         "inkling2_mini" => Some(INKLING_MINI_PROTOCOL),
         "inkling2_loop" => Some(INKLING_LOOP_PROTOCOL),
+        "mellum2_1" => Some(MELLUM_PROTOCOL),
         "fake" => Some(ChatProtocol::GENERIC),
         _ => None,
     }

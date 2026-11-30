@@ -618,6 +618,9 @@ fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
             &crate::capability::probe::CompiledBackends::of_this_build(),
         ),
         inkling2_mini::FAMILY => inkling2_mini::factory::check_backend(),
+        crate::family::step::metal_serve::MELLUM_FAMILY => {
+            crate::family::step::metal_serve::check_mellum_backend()
+        }
         _ => Ok(()),
     }
 }
@@ -936,6 +939,26 @@ fn start_inkling2(
     }
 }
 
+fn start_mellum(
+    config: &EngineConfig,
+    prefix_reuse: bool,
+    ready_note: ReadyNote,
+) -> Result<StartedEngine, EngError> {
+    let (engine, bundle, context_limit) = crate::family::step::metal_serve::start_mellum_entry(
+        &config.model_dir,
+        &config.tokenizer_dir,
+        config.context_limit,
+        prefix_reuse,
+        ready_note,
+    )?;
+    Ok(StartedEngine {
+        engine,
+        bundle: Arc::new(bundle),
+        context_limit,
+        effective: Vec::new(),
+    })
+}
+
 /// Starter dispatch for recognized families, not a list of usable backends.
 /// The config gate owns the unknown-family rejection text.
 // The third column: the starter builds a Metal-resident executor on a
@@ -952,6 +975,7 @@ const FAMILY_STARTERS: &[(&str, Starter, bool)] = &[
     (sensenova::FAMILY, start_sensenova, false),
     (raon1::serve::FAMILY, start_raon1, false),
     (crate::family::inkling2::FAMILY, start_inkling2, false),
+    (crate::family::step::metal_serve::MELLUM_FAMILY, start_mellum, false),
     (fake::FAMILY, start_fake, false),
 ];
 
