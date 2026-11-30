@@ -115,6 +115,20 @@ mod device {
             self.clear_cursor();
         }
 
+        fn export_snapshot(
+            &self,
+            rows: usize,
+        ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError> {
+            Raon1Device::export_snapshot(self, rows).map(Some)
+        }
+
+        fn import_snapshot(
+            &mut self,
+            snap: &crate::family::step::snapshot::StateSnapshot,
+        ) -> Result<(), EngError> {
+            Raon1Device::import_snapshot(self, snap)
+        }
+
         fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
             self.moe_heat_report()
         }

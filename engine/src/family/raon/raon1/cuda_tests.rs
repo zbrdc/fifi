@@ -1609,3 +1609,540 @@ fn device_sampled_requests_match_host_sampler_token_for_token() {
         );
     }
 }
+
+/// P1 Gates 1–3 for Raon-1 unified `State` (18 DeltaNet recurrent layers + 7 single-plane F16
+/// MLA latent planes) with pinned staged snapshots and graph-safe `grow_cells`:
+/// 1. Exact MLA (`8,064 B/pos`) + recurrent snapshot byte breakdown and bit-identical round-trip.
+/// 2. Bit-identical continuation logits bytes and 16/16 greedy tokens after full `reset()` +
+///    `fill_cache` poison + in-place `import_snapshot`.
+/// 3. CUDA Graph capture/replay preservation across in-place `import_snapshot` and rollback, plus
+///    explicit graph invalidation and bit-identical re-capture/replay across `grow_cells` buffer
+///    reallocation.
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn raon1_state_snapshot_equivalence_graph_replay_and_grow() {
+    use crate::family::step::snapshot::PartKind;
+
+    let path = model_path();
+    require_device("raon1_state_snapshot_equivalence_graph_replay_and_grow");
+    let mut device = Raon1Device::load(&path, Some(2048), &mut |_| {}).expect("device load");
+    let vocab = device.vocab();
+    assert!(
+        device.takes_tokens(),
+        "Raon-1 P1 gate expects resident embedding table for CUDA graph replay"
+    );
+
+    const PREFIX: usize = 1_200;
+    const CONT: usize = 96;
+    const STEPS: usize = 16;
+    let tokens = synthetic_tokens(PREFIX + CONT);
+    let prefix = &tokens[..PREFIX];
+    let cont = &tokens[PREFIX..PREFIX + CONT];
+
+    // Warm up both CUDA graphs (Replay::run runs step 1 eagerly, records + replays on step 2).
+    device.reset().expect("warmup reset");
+    device
+        .feed(&PROMPT[..PROMPT.len() - 1], 0, HeadRows::None)
+        .expect("warmup prefill");
+    device
+        .step_decode(*PROMPT.last().unwrap(), PROMPT.len() - 1)
+        .expect("warmup decode step 1");
+    device
+        .step_decode(*PROMPT.last().unwrap(), PROMPT.len())
+        .expect("warmup decode step 2 (capture)");
+    let _ = device
+        .decode_token(*PROMPT.last().unwrap(), PROMPT.len() + 1, vocab)
+        .expect("warmup tail step 1");
+    let _ = device
+        .decode_token(*PROMPT.last().unwrap(), PROMPT.len() + 2, vocab)
+        .expect("warmup tail step 2 (capture)");
+    assert!(device.decode_replayed(), "decode graph must be recorded");
+    assert!(device.token_step_replayed(), "tail graph must be recorded");
+
+    // 1. Live reference run: prefill 1,200 tokens -> export snapshot -> feed 96 cont -> 16 steps.
+    device.reset().expect("ref reset");
+    device
+        .feed(prefix, 0, HeadRows::None)
+        .expect("ref prefix feed");
+    let snap = device
+        .export_snapshot(PREFIX)
+        .expect("export Raon-1 snapshot");
+    let shape = device.snapshot_shape();
+    let mut kv_bytes = 0usize;
+    let mut rec_bytes = 0usize;
+    let mut key_planes = 0usize;
+    let mut val_planes = 0usize;
+    for part in shape.parts(PREFIX).expect("shape parts") {
+        match part.kind {
+            PartKind::Ring | PartKind::Record => rec_bytes += part.bytes,
+            PartKind::Keys | PartKind::WindowKeys => {
+                kv_bytes += part.bytes;
+                key_planes += 1;
+            }
+            PartKind::Values | PartKind::WindowValues => {
+                kv_bytes += part.bytes;
+                val_planes += 1;
+            }
+        }
+    }
+    assert_eq!(key_planes, 7, "Raon-1 must export 7 single-plane MLA caches");
+    assert_eq!(val_planes, 0, "MLA single-plane caches have no separate V plane");
+    assert_eq!(kv_bytes, PREFIX * 8_064, "exact MLA bytes (8,064 B/pos)");
+    assert_eq!(
+        snap.payload_bytes() as usize,
+        kv_bytes + rec_bytes,
+        "snapshot payload bytes must equal MLA + recurrent bytes"
+    );
+    assert_eq!(
+        device.snapshot_bytes(PREFIX).expect("snapshot_bytes"),
+        kv_bytes + rec_bytes
+    );
+
+    let capture_cont = |dev: &mut Raon1Device| -> (Vec<u8>, Vec<u32>, Vec<u8>) {
+        // Two step_decode calls (at cont - 2 and cont - 1) exercise both warmup + graph capture/replay
+        // of decode_replay even after grow_cells invalidation, followed by 15 decode_token steps.
+        dev.feed(&cont[..CONT - 2], PREFIX, HeadRows::None)
+            .expect("cont prefill");
+        dev.step_decode(cont[CONT - 2], PREFIX + CONT - 2)
+            .expect("cont step_decode 1");
+        dev.step_decode(cont[CONT - 1], PREFIX + CONT - 1)
+            .expect("cont boundary logits (step_decode 2)");
+        let boundary_logits = dev.last_logits_bytes().expect("boundary logits bytes");
+        let next0 = top_k(&read_rows(&boundary_logits, vocab)[0], 1)[0] as u32;
+        let mut out = Vec::with_capacity(STEPS);
+        out.push(next0);
+        let mut tok = next0;
+        for step_idx in 1..STEPS {
+            tok = dev
+                .decode_token(tok, PREFIX + CONT - 1 + step_idx, vocab)
+                .expect("greedy decode_token");
+            out.push(tok);
+        }
+        let final_logits = dev.last_logits_bytes().expect("final logits bytes");
+        (boundary_logits, out, final_logits)
+    };
+    let (golden_boundary, golden_tokens, golden_final) = capture_cont(&mut device);
+
+    // 2. Poison entire device state (reset + fill_cache) -> in-place import_snapshot -> verify
+    //    bit-identical re-export, preserved CUDA graphs, and bit-identical continuation logits.
+    device.reset().expect("wipe reset");
+    device
+        .fill_cache(0, [0xDE, 0xAD])
+        .expect("poison MLA cache before import");
+    device
+        .import_snapshot(&snap)
+        .expect("in-place import_snapshot");
+    assert!(
+        device.decode_replayed() && device.token_step_replayed(),
+        "in-place import_snapshot must preserve recorded CUDA graphs without re-capture"
+    );
+    let re_exported = device
+        .export_snapshot(PREFIX)
+        .expect("re-export after import");
+    assert_eq!(
+        re_exported.buffer(),
+        snap.buffer(),
+        "re-exported MLA + recurrent snapshot must be bit-identical after import"
+    );
+    let (restored_boundary, restored_tokens, restored_final) = capture_cont(&mut device);
+    assert_eq!(
+        restored_boundary, golden_boundary,
+        "boundary continuation logits diverged after import_snapshot"
+    );
+    assert_eq!(
+        restored_tokens, golden_tokens,
+        "16 greedy continuation tokens diverged after import_snapshot"
+    );
+    assert_eq!(
+        restored_final, golden_final,
+        "final continuation logits diverged after import_snapshot"
+    );
+
+    // 3. Rollback to snap -> grow_cells(2048 -> 4096) -> verify explicit graph invalidation,
+    //    bit-identical MLA + recurrent state after reallocation, and bit-identical re-captured
+    //    CUDA graph continuation.
+    device.reset().expect("pre-grow reset");
+    device
+        .import_snapshot(&snap)
+        .expect("rollback before grow_cells");
+    device
+        .grow_cells(4_096, PREFIX)
+        .expect("grow_cells 2048 -> 4096");
+    assert_eq!(device.cells(), 4_096);
+    assert!(
+        !device.decode_replayed() && !device.token_step_replayed(),
+        "grow_cells must invalidate recorded CUDA graphs before releasing old state buffers"
+    );
+    let grown_snap = device
+        .export_snapshot(PREFIX)
+        .expect("export after grow_cells");
+    assert_eq!(
+        grown_snap.buffer(),
+        snap.buffer(),
+        "MLA + recurrent state must remain bit-identical across grow_cells reallocation"
+    );
+    let (grown_boundary, grown_tokens, grown_final) = capture_cont(&mut device);
+    assert!(
+        device.decode_replayed() && device.token_step_replayed(),
+        "CUDA graphs must re-capture and replay cleanly after grow_cells"
+    );
+    assert_eq!(
+        grown_boundary, golden_boundary,
+        "boundary continuation logits diverged after grow_cells"
+    );
+    assert_eq!(
+        grown_tokens, golden_tokens,
+        "16 greedy continuation tokens diverged after grow_cells"
+    );
+    assert_eq!(
+        grown_final, golden_final,
+        "final continuation logits diverged after grow_cells"
+    );
+    eprintln!(
+        "raon1 P1 Gates 1-3 PASS: prefix={PREFIX} cont={CONT} steps={STEPS} | mla_kv={kv_bytes} B (7 planes) rec={rec_bytes} B | bit-exact restore, rollback, grow_cells (2048->4096), and CUDA graph replay verified"
+    );
+}
+
+/// P1 Gates 4–7 for Raon-1 cross-restart NVMe persistence through the production
+/// `serial_reuse_gguf_disk` (`SerialDecode` + `StepDiskTier` + `HostStoreDisk`) stack:
+/// 4. Cross-restart NVMe recovery (cold RAM + cold GPU) with bit-identical greedy continuation
+///    and preserved CUDA Graph replay.
+/// 5. Corrupted on-disk MLA object detection (CRC32C/SHA256) with automatic pruning and clean
+///    fallback to cold prefill matching golden output.
+/// 6. Clean directory/quota footprint and teardown.
+/// 7. Measured cross-restart restore TTFT vs cold prefill (configurable via
+///    `FIFI_RAON_PERSIST_CTX_TOKENS`, default 8,192).
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn raon1_nvme_cross_restart_corrupt_fallback_and_ttft_qual() {
+    use std::os::unix::fs::FileExt;
+    use std::path::Path;
+    use std::time::Instant;
+
+    use super::cuda::CHUNK;
+    use super::serve::FAMILY;
+    use crate::family::executor::{ExecutorOps, GenerationState};
+    use crate::family::kv_disk::{KvCacheSettings, free_bytes};
+    use crate::family::session::SaveKind;
+    use crate::family::step::stepper::serial_reuse_gguf_disk;
+    use crate::tokenizer::IncrementalDecoder;
+    use crate::tokenizer::gguf::bundle_from_gguf;
+
+    let path = model_path();
+    require_device("raon1_nvme_cross_restart_corrupt_fallback_and_ttft_qual");
+
+    let ctx_tokens: usize = std::env::var("FIFI_RAON_PERSIST_CTX_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8_192);
+    assert!(
+        ctx_tokens >= 2_048 && ctx_tokens.is_multiple_of(CHUNK),
+        "FIFI_RAON_PERSIST_CTX_TOKENS must be a multiple of CHUNK={CHUNK} >= 2048, got {ctx_tokens}"
+    );
+    const DELTA_TOKENS: usize = 128;
+    const GEN_TOKENS: u32 = 32;
+    let quota_bytes: u64 = 12u64 << 30;
+    let nvme_root: PathBuf = std::env::var_os("FIFI_RAON_PERSIST_NVME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "fifi-raon1-persist-{ctx_tokens}-{}",
+                std::process::id()
+            ))
+        });
+    if nvme_root.exists() {
+        std::fs::remove_dir_all(&nvme_root).expect("clean stale nvme_root");
+    }
+    let parent_probe = nvme_root.parent().unwrap_or_else(|| Path::new("/"));
+    std::fs::create_dir_all(parent_probe).expect("create parent dir");
+    let free_before = free_bytes(parent_probe).expect("statvfs free before");
+    let kv_settings = KvCacheSettings {
+        enabled: Some(true),
+        dir: Some(nvme_root.clone()),
+        quota_bytes: Some(quota_bytes),
+    };
+
+    let bundle = bundle_from_gguf(&path).expect("raon1 gguf tokenizer");
+    let tok = bundle.tokenizer();
+    let text_identity = *bundle.identity();
+    let eos = bundle.eos_token_ids().to_vec();
+    let vocab = usize::try_from(bundle.vocab_size()).expect("vocab usize");
+
+    // Deterministic prompt of `ctx_tokens + DELTA_TOKENS` tokens.
+    let all_tokens = synthetic_tokens(ctx_tokens + DELTA_TOKENS);
+    let save_key = &all_tokens[..ctx_tokens];
+    let cache_rows = (ctx_tokens + DELTA_TOKENS + GEN_TOKENS as usize + 256)
+        .next_multiple_of(256);
+
+    let open_exec = || {
+        let model = Raon1Device::load(&path, Some(cache_rows), &mut |_| {})
+            .expect("load Raon1Device");
+        let (cells, header, pos_enc) = (
+            model.cells(),
+            model.weights_header().clone(),
+            model.position_encoding(),
+        );
+        serial_reuse_gguf_disk(
+            model,
+            eos.clone(),
+            vocab,
+            cells,
+            CHUNK,
+            FAMILY,
+            "step.raon1",
+            Some(&kv_settings),
+            true,
+            &path,
+            &header,
+            &text_identity,
+            &pos_enc,
+            format!(
+                "raon1-cuda-f16-mla; {}",
+                crate::kernels::cuda::numeric_switches()
+            ),
+        )
+        .expect("serial_reuse_gguf_disk")
+    };
+
+    let walk_bytes = |dir: &Path| -> u64 {
+        fn rec(p: &Path, acc: &mut u64) {
+            let Ok(rd) = std::fs::read_dir(p) else { return };
+            for e in rd.flatten() {
+                let path = e.path();
+                if let Ok(m) = std::fs::symlink_metadata(&path) {
+                    if m.is_dir() {
+                        rec(&path, acc);
+                    } else if m.is_file() {
+                        *acc += m.len();
+                    }
+                }
+            }
+        }
+        let mut total = 0u64;
+        rec(dir, &mut total);
+        total
+    };
+
+    let run_decode = |exec: &mut crate::family::executor::SerialDecode<super::serve::RaonStep>,
+                      st: &mut crate::family::session::DecodeSession|
+     -> (f64, Vec<u32>) {
+        let mut gstate =
+            GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(GEN_TOKENS);
+        let mut out = Vec::with_capacity(GEN_TOKENS as usize);
+        let mut first_ms = 0.0f64;
+        loop {
+            let t0 = Instant::now();
+            let batch = exec.decode(st, &mut gstate).expect("decode");
+            if out.is_empty() {
+                first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            }
+            out.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        (first_ms, out)
+    };
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Cold prefill -> save lattice checkpoint -> drain to NVMe -> restart
+    // -------------------------------------------------------------------------
+    let (cold_prefill_ms, cold_ttft_ms, drain_ms, snap_bytes, disk_bytes, golden_tokens) = {
+        let (mut exec, mut st) = open_exec();
+        assert!(
+            exec.disk_tier_stats().is_some(),
+            "Raon-1 StepDiskTier must open on NVMe"
+        );
+        // Short warmup so CUDA graph is recorded before measuring cold TTFT.
+        exec.reset(&mut st).expect("warmup reset");
+        exec.prefill(&mut st, &PROMPT).expect("warmup prefill");
+        let _ = run_decode(&mut exec, &mut st);
+
+        exec.reset(&mut st).expect("cold reset");
+        let pf0 = Instant::now();
+        for chunk in save_key.chunks(CHUNK) {
+            exec.prefill(&mut st, chunk).expect("cold prefill chunk");
+        }
+        let cold_prefix_ms = pf0.elapsed().as_secs_f64() * 1000.0;
+        let snap_bytes = exec
+            .step()
+            .device()
+            .snapshot_bytes(ctx_tokens)
+            .expect("snapshot_bytes");
+        let saved = exec
+            .save_prefix(&st, save_key, SaveKind::Tip)
+            .expect("save_prefix Tip");
+        assert!(saved, "Raon-1 lattice save_prefix must succeed");
+
+        let d0 = Instant::now();
+        exec.background_drain();
+        let drain_ms = d0.elapsed().as_secs_f64() * 1000.0;
+
+        // Finish full prompt delta and capture golden greedy tokens.
+        exec.prefill(&mut st, &all_tokens[ctx_tokens..])
+            .expect("cold delta prefill");
+        let cold_prefill_ms = pf0.elapsed().as_secs_f64() * 1000.0 - drain_ms;
+        let (first_ms, golden_tokens) = run_decode(&mut exec, &mut st);
+        let cold_ttft_ms = cold_prefill_ms + first_ms;
+        let stats = exec.disk_tier_stats().expect("disk stats");
+        assert!(
+            stats.spills >= 1,
+            "expected >= 1 checkpoint spilled to NVMe, got {stats:?}"
+        );
+        let disk_bytes = walk_bytes(&nvme_root);
+        assert!(
+            disk_bytes <= quota_bytes,
+            "disk bytes {disk_bytes} exceeded quota {quota_bytes}"
+        );
+        eprintln!(
+            "Raon-1 Phase 1: ctx={ctx_tokens} cold_prefix={:.2}s cold_ttft={:.2}s | snap={:.2} MiB disk={:.2} MiB (amp={:.4}x) drain={:.1}ms",
+            cold_prefix_ms / 1000.0,
+            cold_ttft_ms / 1000.0,
+            snap_bytes as f64 / (1024.0 * 1024.0),
+            disk_bytes as f64 / (1024.0 * 1024.0),
+            disk_bytes as f64 / snap_bytes as f64,
+            drain_ms,
+        );
+        (
+            cold_prefill_ms,
+            cold_ttft_ms,
+            drain_ms,
+            snap_bytes,
+            disk_bytes,
+            golden_tokens,
+        )
+    };
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Full cold restart -> verified NVMe restore -> exact continuation
+    // -------------------------------------------------------------------------
+    let (restore_ms, delta_prefill_ms, restored_ttft_ms, graph_replayed) = {
+        let (mut exec, mut st) = open_exec();
+        exec.reset(&mut st).expect("restart reset");
+        let r0 = Instant::now();
+        let covered = exec
+            .restore_prefix_under(&mut st, &all_tokens, all_tokens.len())
+            .expect("cross-restart restore_prefix_under");
+        let restore_ms = r0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            covered, ctx_tokens,
+            "cross-restart NVMe restore must cover all {ctx_tokens} prefix tokens, got {covered}"
+        );
+        let dp0 = Instant::now();
+        exec.prefill(&mut st, &all_tokens[covered..])
+            .expect("delta prefill after restart");
+        let delta_prefill_ms = dp0.elapsed().as_secs_f64() * 1000.0;
+        let (first_ms, restored_tokens) = run_decode(&mut exec, &mut st);
+        let restored_ttft_ms = restore_ms + delta_prefill_ms + first_ms;
+        let graph_replayed = exec.step().device().token_step_replayed();
+        assert!(
+            graph_replayed,
+            "Raon-1 CUDA tail graph must replay after cross-restart NVMe restore"
+        );
+        assert_eq!(
+            restored_tokens, golden_tokens,
+            "Raon-1 cross-restart NVMe continuation diverged from golden"
+        );
+        let stats = exec.disk_tier_stats().expect("disk stats");
+        assert!(
+            stats.promotions >= 1,
+            "expected >= 1 NVMe promotion on restart, got {stats:?}"
+        );
+        (restore_ms, delta_prefill_ms, restored_ttft_ms, graph_replayed)
+    };
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Corrupt stored MLA object on disk -> verify CRC32C/SHA256 reject
+    //          + clean fallback to cold prefill matching golden tokens
+    // -------------------------------------------------------------------------
+    let objects_dir = nvme_root.join("objects");
+    let mut objects: Vec<(u64, PathBuf)> = std::fs::read_dir(&objects_dir)
+        .expect("list raon1 objects")
+        .flatten()
+        .map(|e| e.path())
+        .filter_map(|p| std::fs::metadata(&p).ok().map(|m| (m.len(), p)))
+        .collect();
+    objects.sort_by_key(|(len, _)| *len);
+    let (obj_len, victim) = objects.pop().expect("at least one stored Raon-1 object");
+    {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&victim)
+            .expect("open victim object");
+        let mut b = [0u8; 1];
+        f.read_exact_at(&mut b, obj_len / 2).expect("read byte");
+        b[0] ^= 0x40;
+        f.write_all_at(&b, obj_len / 2).expect("flip byte");
+        f.sync_all().expect("sync corrupt object");
+    }
+    {
+        let (mut exec, mut st) = open_exec();
+        exec.reset(&mut st).expect("corrupt-phase reset");
+        let covered = exec
+            .restore_prefix_under(&mut st, &all_tokens, all_tokens.len())
+            .expect("corrupt restore must fall back cleanly without error");
+        assert_eq!(
+            covered, 0,
+            "corrupted Raon-1 NVMe entry must be rejected (covered=0), got {covered}"
+        );
+        for chunk in all_tokens.chunks(CHUNK) {
+            exec.prefill(&mut st, chunk)
+                .expect("cold fallback prefill chunk");
+        }
+        let (_, fallback_tokens) = run_decode(&mut exec, &mut st);
+        assert_eq!(
+            fallback_tokens, golden_tokens,
+            "cold fallback after corrupted Raon-1 checkpoint diverged from golden"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 4: Clean teardown & report
+    // -------------------------------------------------------------------------
+    std::fs::remove_dir_all(&nvme_root).expect("remove nvme_root");
+    assert!(!nvme_root.exists());
+    let free_after = free_bytes(nvme_root.parent().unwrap_or_else(|| Path::new("/")))
+        .expect("statvfs free after");
+    let speedup = cold_ttft_ms / restored_ttft_ms.max(1e-6);
+    eprintln!(
+        "=== Raon-1 P1 Gates 4-7 PASS (ctx={ctx_tokens}) ===\n\
+         Cold TTFT: {:.2} s (prefill={:.2} s) | Restored TTFT: {:.3} s ({speedup:.2}x faster) [nvme+h2d={restore_ms:.1} ms + delta={delta_prefill_ms:.1} ms]\n\
+         Snap={:.2} MiB | Disk={:.2} MiB (amp={:.4}x) | Drain={drain_ms:.1} ms | Graph={graph_replayed} | Corrupt fallback=exact ({GEN_TOKENS}/{GEN_TOKENS})\n\
+         NVMe free: before={:.2} GiB after={:.2} GiB",
+        cold_ttft_ms / 1000.0,
+        cold_prefill_ms / 1000.0,
+        restored_ttft_ms / 1000.0,
+        snap_bytes as f64 / (1024.0 * 1024.0),
+        disk_bytes as f64 / (1024.0 * 1024.0),
+        disk_bytes as f64 / snap_bytes as f64,
+        free_before as f64 / (1024.0 * 1024.0 * 1024.0),
+        free_after as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    if let Ok(out_path) = std::env::var("FIFI_RAON_PERSIST_OUT") {
+        let report = serde_json::json!({
+            "family": "raon1",
+            "ctx_tokens": ctx_tokens,
+            "delta_tokens": DELTA_TOKENS,
+            "gen_tokens": GEN_TOKENS,
+            "snapshot_bytes": snap_bytes,
+            "disk_bytes": disk_bytes,
+            "write_amplification": disk_bytes as f64 / snap_bytes as f64,
+            "cold_prefill_ms": cold_prefill_ms,
+            "cold_ttft_ms": cold_ttft_ms,
+            "drain_ms": drain_ms,
+            "restore_nvme_and_h2d_ms": restore_ms,
+            "delta_prefill_ms": delta_prefill_ms,
+            "restored_ttft_ms": restored_ttft_ms,
+            "speedup_vs_cold": speedup,
+            "cuda_graph_replayed": graph_replayed,
+            "exact_restart_match": true,
+            "corrupt_rejected_and_cold_fallback_exact": true,
+            "nvme_free_before_bytes": free_before,
+            "nvme_free_after_bytes": free_after,
+        });
+        std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
+            .expect("write raon1 persistence report");
+        eprintln!("wrote raon1 persistence report to {out_path}");
+    }
+}

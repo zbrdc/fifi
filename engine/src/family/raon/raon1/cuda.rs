@@ -34,7 +34,8 @@ use crate::family::step::recipe::{Forward, Layer, Mixer, Model, Site, Stage as W
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::{Map, Rows, StepIo};
 use crate::family::step::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
-use crate::family::step::state::State;
+use crate::family::step::snapshot::{SnapshotShape, StateSnapshot};
+use crate::family::step::state::{SnapshotStage, State};
 use crate::family::step::stepper::ShortlistIo;
 use crate::family::step::tail::{Tail, f32_bytes, f32_values, read_logits_row};
 use crate::family::step::walk::{self, ChunkStep, Half};
@@ -273,6 +274,8 @@ pub(crate) struct Raon1Device {
     sc: Scratch,
     /// Delta-rule rings/records and `[mla layers]` single-plane `[cells][576]` f16 latent caches.
     state: State,
+    /// Lazily allocated 16 MiB double-buffered pinned host staging for snapshot export/import.
+    snapshot_stage: RefCell<Option<SnapshotStage>>,
     params: DeviceBuffer,
     tail: Option<Tail>,
     cells: usize,
@@ -452,6 +455,7 @@ impl Raon1Device {
             derived,
             sc,
             state,
+            snapshot_stage: RefCell::new(None),
             params,
             tail,
             cells,
@@ -526,6 +530,89 @@ impl Raon1Device {
     pub(crate) fn position_encoding(&self) -> PositionEncoding { PositionEncoding::rotary(self.hy.rope_dim, 10_000.0, 1.0, 0, [0, 0, 0], None) }
     pub(crate) fn step_state(&self) -> (&State, &DeviceStream) { (&self.state, &self.stream) }
     pub(crate) fn clear_cursor(&mut self) { self.sc.core.cur.set(0); }
+
+    /// Shape of a complete prefix snapshot (18 DeltaNet conv/record buffers + 7 single-plane F16
+    /// MLA latent caches).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn snapshot_shape(&self) -> SnapshotShape {
+        self.state.snapshot_shape()
+    }
+
+    /// Exact host byte size of a complete prefix snapshot at `fed` committed positions.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn snapshot_bytes(&self, fed: usize) -> Result<usize, EngError> {
+        self.state.snapshot_bytes(fed)
+    }
+
+    fn with_snapshot_stage<T>(
+        &self,
+        f: impl FnOnce(&mut SnapshotStage) -> Result<T, EngError>,
+    ) -> Option<Result<T, EngError>> {
+        let mut slot = self.snapshot_stage.borrow_mut();
+        if slot.is_none() {
+            match SnapshotStage::new(&self.ctx) {
+                Ok(stage) => *slot = Some(stage),
+                Err(_) => return None,
+            }
+        }
+        slot.as_mut().map(f)
+    }
+
+    /// Exports the 18 DeltaNet recurrent buffers and first `fed` positions of all 7 MLA latent
+    /// planes into a self-contained host [`StateSnapshot`], using bounded 16 MiB pinned staging
+    /// when available.
+    pub(crate) fn export_snapshot(&self, fed: usize) -> Result<StateSnapshot, EngError> {
+        if let Some(res) = self.with_snapshot_stage(|stage| {
+            self.state
+                .export_cuda_snapshot_staged(&self.ctx, &self.stream, stage, fed)
+        }) {
+            return res;
+        }
+        self.state.export_cuda_snapshot(&self.stream, fed)
+    }
+
+    /// Restores a complete host [`StateSnapshot`] (both DeltaNet recurrent state and all 7 MLA
+    /// latent planes) in place into `self.state`'s existing device buffers. Because device buffer
+    /// addresses do not change, recorded `decode_replay` and `tail_replay` CUDA graphs remain
+    /// valid and replay without re-capture.
+    pub(crate) fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<(), EngError> {
+        if let Some(res) = self.with_snapshot_stage(|stage| {
+            self.state
+                .import_cuda_snapshot_staged(&self.ctx, &self.stream, stage, snap)
+        }) {
+            res?;
+        } else {
+            self.state.import_cuda_snapshot(&self.stream, snap)?;
+        }
+        self.sc.core.cur.set(0);
+        Ok(())
+    }
+
+    /// Reallocates `self.state`'s 7 MLA latent planes to `new_cells` rows, preserving all 18
+    /// DeltaNet recurrent buffers and the first `fed` MLA positions. Destroys recorded CUDA graphs
+    /// before releasing the previous device buffers so no graph can reference freed addresses.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn grow_cells(&mut self, new_cells: usize, fed: usize) -> Result<(), EngError> {
+        if new_cells < fed || !(MIN_CONTEXT..=EXTENDED_MAX_CONTEXT).contains(&new_cells) {
+            return Err(EngError::BadRequest(format!(
+                "raon1: grow_cells target {new_cells} invalid for fed={fed} (allowed {MIN_CONTEXT}..={EXTENDED_MAX_CONTEXT})"
+            )));
+        }
+        self.stream.synchronize()?;
+        let layout = state_layout(self.spec, new_cells)?;
+        let grown = self
+            .state
+            .grow_cuda(&self.ctx, &self.stream, &layout, fed)?;
+        self.stream.synchronize()?;
+        // Invalidate recorded CUDA graphs before replacing `self.state` so old buffers are never
+        // freed while referenced by an executable graph.
+        self.decode_replay = Replay::default();
+        self.tail_replay = Replay::default();
+        self.state = grown;
+        self.cells = new_cells;
+        self.sc.core.cur.set(0);
+        Ok(())
+    }
 
     /// Fills every latent cache layer from row `from` on with the two bytes `word`, for the test
     /// that shows a step reads no cache row at or above its position.
