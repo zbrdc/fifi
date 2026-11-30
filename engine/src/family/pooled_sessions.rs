@@ -4955,6 +4955,8 @@ mod tests {
         heat.ingest_epoch_deltas(&dec, &[0u32; LAYERS * EXPERTS]);
 
         // Use real production defaults: `staging_reserve_bytes = 64 MiB`, `restore_headroom_ratio = 1.5`!
+        // Override `max_evicted_layers_pct = 100` for this synthetic 8-layer model (2 MiB/expert ->
+        // 32 MiB/layer evictable; 25% = 2 layers = 64 MiB gross would just equal the staging reserve).
         let cfg = MoeEvictConfig {
             enabled: true,
             staging_reserve_bytes: STAGING_RESERVE,
@@ -4963,6 +4965,7 @@ mod tests {
             min_evict_dwell_epochs: 0,
             min_resident_dwell_epochs: 0,
             max_evict_pct: 25,
+            max_evicted_layers_pct: 100,
             ..MoeEvictConfig::default()
         };
         let controller = MoeEvictController::new(geom, cfg).expect("controller");

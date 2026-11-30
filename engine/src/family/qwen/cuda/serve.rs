@@ -150,12 +150,13 @@ fn load_card_step(
             evict_cfg,
         )?;
         eprintln!(
-            "{} cuda: moe_evict armed (FIFI_MOE_EVICT=1, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%)",
+            "{} cuda: moe_evict armed (FIFI_MOE_EVICT=1, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%, max_layers_pct={}%)",
             model.family,
             store.routed_layer_count(),
             evict_cfg.decode_reload_budget_us_per_token,
             evict_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
             evict_cfg.max_evict_pct,
+            evict_cfg.max_evicted_layers_pct,
         );
         (loaded, Some(store))
     } else {

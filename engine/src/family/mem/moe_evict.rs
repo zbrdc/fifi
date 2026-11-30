@@ -26,13 +26,17 @@ const ENV_EVICT_ENABLE: &str = "FIFI_MOE_EVICT";
 const ENV_DECODE_BUDGET_US: &str = "FIFI_MOE_EVICT_DECODE_BUDGET_US";
 const ENV_PREFILL_BUDGET_MIB_PER_K: &str = "FIFI_MOE_EVICT_PREFILL_BUDGET_MIB_PER_K";
 const ENV_MAX_PCT: &str = "FIFI_MOE_EVICT_MAX_PCT";
+const ENV_MAX_LAYERS_PCT: &str = "FIFI_MOE_EVICT_MAX_LAYERS_PCT";
 
 /// Default decode reload latency budget (`150 us/token` = `0.15 ms/token`).
 pub(crate) const DEFAULT_DECODE_RELOAD_BUDGET_US_PER_TOKEN: f64 = 150.0;
-/// Default prefill PCIe reload budget (`512 MiB` per 1,000 prefill tokens).
-pub(crate) const DEFAULT_PREFILL_PCIE_BUDGET_BYTES_PER_K_TOKENS: u64 = 512 << 20;
+/// Default prefill PCIe reload budget (`192 MiB` per 1,000 prefill tokens, ~10 ms/1K @ 20 GB/s).
+pub(crate) const DEFAULT_PREFILL_PCIE_BUDGET_BYTES_PER_K_TOKENS: u64 = 192 << 20;
 /// Hard per-layer eviction cap (`25%` of experts in any single layer).
 pub(crate) const DEFAULT_MAX_EVICT_PCT: u8 = 25;
+/// Default maximum fraction of routed layers that may hold evicted experts (`25%`, min 2 layers),
+/// preventing wide prefill-staging scatter across untouched layers under memory pressure.
+pub(crate) const DEFAULT_MAX_EVICTED_LAYERS_PCT: u8 = 25;
 /// Hard upper bound accepted by configuration validation (`50%`).
 pub(crate) const HARD_MAX_EVICT_PCT: u8 = 50;
 /// Default minimum completed heat epochs before live eviction decisions fire.
@@ -70,6 +74,9 @@ pub(crate) struct MoeEvictConfig {
     pub(crate) prefill_pcie_budget_bytes_per_k_tokens: u64,
     /// Hard safety rail: maximum fraction of experts evicted in any single layer (`1..=50`).
     pub(crate) max_evict_pct: u8,
+    /// Maximum fraction of routed layers permitted to carry evicted experts (`1..=100`, floored at
+    /// 2 layers), bounding prefill staging fan-out across layers.
+    pub(crate) max_evicted_layers_pct: u8,
     /// Warmup epochs required before live eviction (bypassed only when `allow_cold_boot` is set).
     pub(crate) min_epochs_before_evict: u64,
     /// Hysteresis dwell epochs before an evicted expert is eligible for slack restoration.
@@ -93,6 +100,7 @@ impl Default for MoeEvictConfig {
             decode_reload_budget_us_per_token: DEFAULT_DECODE_RELOAD_BUDGET_US_PER_TOKEN,
             prefill_pcie_budget_bytes_per_k_tokens: DEFAULT_PREFILL_PCIE_BUDGET_BYTES_PER_K_TOKENS,
             max_evict_pct: DEFAULT_MAX_EVICT_PCT,
+            max_evicted_layers_pct: DEFAULT_MAX_EVICTED_LAYERS_PCT,
             min_epochs_before_evict: DEFAULT_MIN_EPOCHS_BEFORE_EVICT,
             min_evict_dwell_epochs: DEFAULT_MIN_EVICT_DWELL_EPOCHS,
             min_resident_dwell_epochs: DEFAULT_MIN_RESIDENT_DWELL_EPOCHS,
@@ -121,6 +129,7 @@ impl MoeEvictConfig {
             read(ENV_DECODE_BUDGET_US)?.as_deref(),
             read(ENV_PREFILL_BUDGET_MIB_PER_K)?.as_deref(),
             read(ENV_MAX_PCT)?.as_deref(),
+            read(ENV_MAX_LAYERS_PCT)?.as_deref(),
         )
     }
 
@@ -129,6 +138,7 @@ impl MoeEvictConfig {
         decode_budget_us: Option<&str>,
         prefill_budget_mib: Option<&str>,
         max_pct: Option<&str>,
+        max_layers_pct: Option<&str>,
     ) -> Result<Self, EngError> {
         let mut cfg = Self::default();
         if let Some(raw) = enable {
@@ -168,6 +178,13 @@ impl MoeEvictConfig {
                 .map_err(|_| bad_request(format!("{ENV_MAX_PCT}={raw:?} is not a u8")))?;
             cfg.max_evict_pct = pct;
         }
+        if let Some(raw) = max_layers_pct {
+            let pct: u8 = raw
+                .trim()
+                .parse()
+                .map_err(|_| bad_request(format!("{ENV_MAX_LAYERS_PCT}={raw:?} is not a u8")))?;
+            cfg.max_evicted_layers_pct = pct;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -185,6 +202,12 @@ impl MoeEvictConfig {
             return Err(bad_request(format!(
                 "max_evict_pct ({}) must be in 1..={HARD_MAX_EVICT_PCT}",
                 self.max_evict_pct
+            )));
+        }
+        if self.max_evicted_layers_pct == 0 || self.max_evicted_layers_pct > 100 {
+            return Err(bad_request(format!(
+                "max_evicted_layers_pct ({}) must be in 1..=100",
+                self.max_evicted_layers_pct
             )));
         }
         if !self.restore_headroom_ratio.is_finite() || self.restore_headroom_ratio < 1.0 {
@@ -395,18 +418,36 @@ impl MoeEvictController {
         self.gross_evicted_bytes > 0
     }
 
-    /// Maximum additional net VRAM bytes that could still be reclaimed under the per-layer cap.
+    /// Maximum additional net VRAM bytes that could still be reclaimed under both the per-layer
+    /// cap (`max_evict_pct`) and the layer-spread cap (`max_evicted_layers_pct`).
     pub(crate) fn potential_reclaimable_bytes(&self) -> u64 {
         if !self.cfg.enabled {
             return 0;
         }
         let max_per_layer = self.max_evict_per_layer();
-        let mut max_gross = 0u64;
+        let max_layers = self.max_evicted_layers();
+        let mut active_layers = 0usize;
+        let mut additional_gross = 0u64;
+        let mut untouched_layer_caps: Vec<u64> = Vec::new();
         for (layer, &bytes) in self.layer_expert_bytes.iter().enumerate() {
-            max_gross = max_gross.saturating_add(bytes.saturating_mul(max_per_layer as u64));
-            let _ = layer;
+            let count = self.layer_evicted_count[layer];
+            if count > 0 {
+                active_layers += 1;
+                let rem_experts = max_per_layer.saturating_sub(count);
+                additional_gross =
+                    additional_gross.saturating_add(bytes.saturating_mul(rem_experts as u64));
+            } else {
+                untouched_layer_caps.push(bytes.saturating_mul(max_per_layer as u64));
+            }
         }
-        let max_net = self.net_reclaimed_for(max_gross);
+        let rem_layers = max_layers.saturating_sub(active_layers);
+        if rem_layers > 0 && !untouched_layer_caps.is_empty() {
+            untouched_layer_caps.sort_unstable_by(|a, b| b.cmp(a));
+            for cap_bytes in untouched_layer_caps.into_iter().take(rem_layers) {
+                additional_gross = additional_gross.saturating_add(cap_bytes);
+            }
+        }
+        let max_net = self.net_reclaimed_for(self.gross_evicted_bytes.saturating_add(additional_gross));
         let cur_net = self.net_reclaimed_for(self.gross_evicted_bytes);
         max_net.saturating_sub(cur_net)
     }
@@ -465,6 +506,14 @@ impl MoeEvictController {
             (self.geom.experts_per_layer * usize::from(self.cfg.max_evict_pct)) / 100;
         let floor_cap = self.geom.experts_per_layer.saturating_sub(self.geom.top_k);
         pct_cap.min(floor_cap)
+    }
+
+    /// Maximum distinct routed layers permitted to hold evicted experts simultaneously.
+    /// Floored at 2 (clamped to `geom.layers`) so small multi-layer models/tests remain packable.
+    fn max_evicted_layers(&self) -> usize {
+        let pct_cap =
+            (self.geom.layers * usize::from(self.cfg.max_evicted_layers_pct)) / 100;
+        pct_cap.max(2).min(self.geom.layers)
     }
 
     fn pcie_bytes_per_us(&self) -> f64 {
@@ -869,7 +918,9 @@ impl MoeEvictController {
         // Pack cold evictions into the fewest layers possible within each decode-cost tier so
         // physical compaction touches ~1-6 layers instead of scattering 2 experts across all 40
         // layers (which amplifies D2D/PCIe migration traffic and forces prefill staging on every
-        // layer). Hotter experts (tier 3) remain strictly ordered by global decode cost per byte.
+        // layer). Hotter fallback experts (tier 3) pack into already-opened layers first
+        // (including layers freshly opened in tiers 0-2 of this same plan) before opening
+        // untouched layers up to `max_evicted_layers()`.
         let decode_tier = |d: f64| -> u8 {
             if d == 0.0 {
                 0
@@ -949,38 +1000,87 @@ impl MoeEvictController {
         });
 
         let mut layer_evicted = self.layer_evicted_count.clone();
+        let mut active_evicted_layers = layer_evicted.iter().filter(|&&c| c > 0).count();
+        let max_evicted_layers = self.max_evicted_layers();
         let mut to_evict = Vec::new();
         let mut gross_evict_bytes = 0u64;
         let mut next_dec_us = cur_dec_us;
         let mut next_pre_bytes = cur_pre_bytes;
         let enforce_prefill_budget = demand.prefill_active || heat.prefill_tokens() > 0;
 
-        for (layer, expert, bytes, d, p) in candidates {
-            if gross_evict_bytes >= target_gross_evict {
+        let mut try_pick =
+            |layer: usize, expert: usize, bytes: u64, d: f64, p: u64, require_open: bool| -> u8 {
+                // 0 = continue, 1 = target reached, 2 = untouched layer deferred (when require_open)
+                if gross_evict_bytes >= target_gross_evict {
+                    return 1;
+                }
+                if layer_evicted[layer] >= max_per_layer {
+                    return 0;
+                }
+                if layer_evicted[layer] == 0 {
+                    if require_open {
+                        return 2;
+                    }
+                    if active_evicted_layers >= max_evicted_layers {
+                        return 0;
+                    }
+                }
+                if next_dec_us + d > self.cfg.decode_reload_budget_us_per_token {
+                    return 0;
+                }
+                if enforce_prefill_budget
+                    && next_pre_bytes.saturating_add(p)
+                        > self.cfg.prefill_pcie_budget_bytes_per_k_tokens
+                {
+                    return 0;
+                }
+                if layer_evicted[layer] == 0 {
+                    active_evicted_layers += 1;
+                }
+                layer_evicted[layer] += 1;
+                gross_evict_bytes = gross_evict_bytes.saturating_add(bytes);
+                next_dec_us += d;
+                next_pre_bytes = next_pre_bytes.saturating_add(p);
+                to_evict.push(ExpertMigration {
+                    layer,
+                    expert,
+                    bytes,
+                    marginal_decode_us_per_tok_x1000: (d * 1_000.0).round() as u64,
+                });
+                u8::from(gross_evict_bytes >= target_gross_evict)
+            };
+
+        let tier3_start = candidates.partition_point(|c| decode_tier(c.3) < 3);
+        let mut done = false;
+        for &(layer, expert, bytes, d, p) in &candidates[..tier3_start] {
+            if try_pick(layer, expert, bytes, d, p, false) == 1 {
+                done = true;
                 break;
             }
-            if layer_evicted[layer] >= max_per_layer {
-                continue;
+        }
+        if !done {
+            // Pass 3a: fill remaining capacity in already-opened layers (including layers opened
+            // by tiers 0-2 in this same plan) before opening untouched layers.
+            let mut deferred_tier3 = Vec::new();
+            for &(layer, expert, bytes, d, p) in &candidates[tier3_start..] {
+                match try_pick(layer, expert, bytes, d, p, true) {
+                    1 => {
+                        done = true;
+                        break;
+                    }
+                    2 => deferred_tier3.push((layer, expert, bytes, d, p)),
+                    _ => {}
+                }
             }
-            if next_dec_us + d > self.cfg.decode_reload_budget_us_per_token {
-                continue;
+            // Pass 3b: only if already-opened layers cannot satisfy remaining demand, open fresh
+            // layers up to `max_evicted_layers`.
+            if !done {
+                for (layer, expert, bytes, d, p) in deferred_tier3 {
+                    if try_pick(layer, expert, bytes, d, p, false) == 1 {
+                        break;
+                    }
+                }
             }
-            if enforce_prefill_budget
-                && next_pre_bytes.saturating_add(p)
-                    > self.cfg.prefill_pcie_budget_bytes_per_k_tokens
-            {
-                continue;
-            }
-            layer_evicted[layer] += 1;
-            gross_evict_bytes = gross_evict_bytes.saturating_add(bytes);
-            next_dec_us += d;
-            next_pre_bytes = next_pre_bytes.saturating_add(p);
-            to_evict.push(ExpertMigration {
-                layer,
-                expert,
-                bytes,
-                marginal_decode_us_per_tok_x1000: (d * 1_000.0).round() as u64,
-            });
         }
 
         // If starting from 0 evicted and the cost-bounded selection doesn't even cover the staging
@@ -1497,12 +1597,30 @@ mod tests {
     #[test]
     fn partial_restore_never_leaves_net_negative_staging_and_env_parser_fails_closed() {
         // Env parsing validation
-        assert!(!MoeEvictConfig::parse_env(None, None, None, None).unwrap().enabled);
-        assert!(MoeEvictConfig::parse_env(Some("1"), Some("120"), Some("256"), Some("20")).unwrap().enabled);
-        assert!(MoeEvictConfig::parse_env(Some("maybe"), None, None, None).is_err());
-        assert!(MoeEvictConfig::parse_env(Some("1"), Some("-5"), None, None).is_err());
-        assert!(MoeEvictConfig::parse_env(Some("1"), None, Some("999999999999999"), None).is_err());
-        assert!(MoeEvictConfig::parse_env(Some("1"), None, None, Some("80")).is_err());
+        let def = MoeEvictConfig::parse_env(None, None, None, None, None).unwrap();
+        assert!(!def.enabled);
+        assert_eq!(def.prefill_pcie_budget_bytes_per_k_tokens, 192 << 20);
+        assert_eq!(def.max_evicted_layers_pct, 25);
+        let custom = MoeEvictConfig::parse_env(
+            Some("1"),
+            Some("120"),
+            Some("256"),
+            Some("20"),
+            Some("30"),
+        )
+        .unwrap();
+        assert!(custom.enabled);
+        assert_eq!(custom.max_evicted_layers_pct, 30);
+        assert!(MoeEvictConfig::parse_env(Some("maybe"), None, None, None, None).is_err());
+        assert!(MoeEvictConfig::parse_env(Some("1"), Some("-5"), None, None, None).is_err());
+        assert!(
+            MoeEvictConfig::parse_env(Some("1"), None, Some("999999999999999"), None, None)
+                .is_err()
+        );
+        assert!(MoeEvictConfig::parse_env(Some("1"), None, None, Some("80"), None).is_err());
+        assert!(MoeEvictConfig::parse_env(Some("1"), None, None, None, Some("0")).is_err());
+        assert!(MoeEvictConfig::parse_env(Some("1"), None, None, None, Some("101")).is_err());
+        assert!(MoeEvictConfig::parse_env(Some("1"), None, None, None, Some("abc")).is_err());
 
         // Partial restore guard: staging = 64 MB, expert = 10 MB, 8 evicted (gross 80 MB, net 16 MB).
         let geom = MoeHeatGeometry::with_default_granule(2, 16, 2, 10_000_000, 10_000);
@@ -1615,5 +1733,159 @@ mod tests {
             "12 zero-decode-heat experts with cap 8/layer must pack into exactly 2 layers, got {touched:?}"
         );
         assert!(touched.contains(&3) && touched.contains(&5));
+    }
+
+    #[test]
+    fn layer_spread_cap_and_tier3_packing_prevent_wide_scatter() {
+        // 16 layers x 32 experts; max_evicted_layers_pct=25 -> at most 4 distinct layers may ever
+        // hold evicted experts, even when Tier-3 fallback experts are available across all 16 layers.
+        let geom = MoeHeatGeometry::with_default_granule(16, 32, 4, 2 << 20, 10_880);
+        let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
+        let mut dec = vec![0u32; 16 * 32];
+        let mut pre = vec![0u32; 16 * 32];
+        for l in 0..16 {
+            // Experts 0..24 are Tier 3 (hot decode), 24..32 are colder on layers 0..4 and slightly
+            // hotter Tier 3 on layers 4..16.
+            for e in 0..24 {
+                dec[l * 32 + e] = 40;
+                pre[l * 32 + e] = 200;
+            }
+            for e in 24..32 {
+                // `dec = 10` yields ~5.0 us/tok (genuine Tier 3 > 2.0 us/tok), strictly cheaper
+                // than `e in 0..24` (`dec = 40`, ~20 us/tok), so single-plan Tier-3 spillover must
+                // pack hotter Tier-3 experts in freshly opened layers 0..4 ahead of untouched 4..16.
+                dec[l * 32 + e] = if l < 4 { 0 } else { 10 };
+                pre[l * 32 + e] = 10;
+            }
+        }
+        for _ in 0..6 {
+            heat.ingest_epoch_deltas(&dec, &pre);
+        }
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            decode_reload_budget_us_per_token: 50_000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 10 << 30,
+            max_evict_pct: 25,          // 8 experts/layer
+            max_evicted_layers_pct: 25, // 4 of 16 layers max
+            staging_reserve_bytes: 0,
+            ..MoeEvictConfig::default()
+        };
+        let mut ctrl = MoeEvictController::new(geom, cfg).expect("ctrl");
+
+        // Potential reclaimable bytes must be bounded by max_evicted_layers (4 * 8 * 2 MiB = 64 MiB),
+        // NOT all 16 layers (256 MiB).
+        assert_eq!(ctrl.potential_reclaimable_bytes(), 64 << 20);
+
+        // Request massive deficit covering all 16 layers -> must cap cleanly at 4 layers (32 experts).
+        let plan = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 256 << 20,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan.reason, EvictPlanReason::BudgetCapped);
+        assert_eq!(plan.to_evict.len(), 32);
+        let touched: std::collections::BTreeSet<usize> =
+            plan.to_evict.iter().map(|m| m.layer).collect();
+        assert_eq!(
+            touched.len(),
+            4,
+            "layer spread cap (25% of 16) must bound active evicted layers to 4, got {touched:?}"
+        );
+        ctrl.commit_plan(&plan);
+        assert_eq!(
+            ctrl.potential_reclaimable_bytes(),
+            0,
+            "saturated layer cap must report 0 potential_reclaimable_bytes"
+        );
+
+        // Single-plan Tier-3 packing: starting from 0 committed layers, if Tiers 0-2 open layers 0..4
+        // (8 experts/layer) and demand spills into Tier 3, Pass 3a must pack into layers 0..4 first
+        // even though committed `layer_evicted_count` was 0 at the start of `plan()`.
+        let cfg2 = MoeEvictConfig {
+            enabled: true,
+            decode_reload_budget_us_per_token: 50_000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 10 << 30,
+            max_evict_pct: 50,          // 16 experts/layer
+            max_evicted_layers_pct: 50, // 8 layers allowed, so staying in 0..4 proves Pass 3a packing
+            staging_reserve_bytes: 0,
+            ..MoeEvictConfig::default()
+        };
+        let mut ctrl2 = MoeEvictController::new(geom, cfg2).expect("ctrl2");
+        let single_plan = ctrl2.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 80 << 20, // 32 zero-heat (layers 0..4) + 8 Tier-3 experts
+                ..Default::default()
+            },
+        );
+        assert_eq!(single_plan.to_evict.len(), 40);
+        assert!(
+            single_plan.to_evict.iter().all(|m| m.layer < 4),
+            "single-plan Tier-3 spillover must pack into layers freshly opened in Tiers 0-2, got {:?}",
+            single_plan.to_evict
+        );
+        ctrl2.commit_plan(&single_plan);
+
+        // Boundary cases for max_evicted_layers(): 1-layer model clamps safely to 1; 4-layer model
+        // floors at 2; 100% allows all layers.
+        let geom1 = MoeHeatGeometry::with_default_granule(1, 16, 2, 2 << 20, 10_880);
+        let c1 = MoeEvictController::new(geom1, cfg).expect("c1");
+        assert_eq!(c1.max_evicted_layers(), 1);
+        let geom4 = MoeHeatGeometry::with_default_granule(4, 16, 2, 2 << 20, 10_880);
+        let c4 = MoeEvictController::new(
+            geom4,
+            MoeEvictConfig {
+                max_evicted_layers_pct: 1,
+                ..cfg
+            },
+        )
+        .expect("c4");
+        assert_eq!(c4.max_evicted_layers(), 2);
+
+        // Partial restore keeps active_evicted_layers at cap (blocking new layers); full restore of
+        // one layer frees a layer slot and reports additional potential_reclaimable_bytes again.
+        let mut ctrl3 = MoeEvictController::new(
+            geom,
+            MoeEvictConfig {
+                min_evict_dwell_epochs: 0,
+                min_resident_dwell_epochs: 0,
+                restore_headroom_ratio: 1.0,
+                ..cfg
+            },
+        )
+        .expect("ctrl3");
+        let p_fill = ctrl3.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 64 << 20,
+                ..Default::default()
+            },
+        );
+        ctrl3.commit_plan(&p_fill);
+        assert_eq!(ctrl3.potential_reclaimable_bytes(), 0);
+        // Restore just 1 expert (2 MiB slack) -> still 4 active layers, only 1 slot freed in that layer.
+        let p_part = ctrl3.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 0,
+                slack_bytes: 2 << 20,
+                ..Default::default()
+            },
+        );
+        assert_eq!(p_part.to_restore.len(), 1);
+        ctrl3.commit_plan(&p_part);
+        assert_eq!(ctrl3.potential_reclaimable_bytes(), 2 << 20);
+        // Full restore of all 32 experts frees all 4 layer slots -> back to full 64 MiB potential.
+        let p_all = ctrl3.plan(
+            &heat,
+            MemoryPressureDemand {
+                force_restore_all: true,
+                ..Default::default()
+            },
+        );
+        ctrl3.commit_plan(&p_all);
+        assert_eq!(ctrl3.potential_reclaimable_bytes(), 64 << 20);
     }
 }

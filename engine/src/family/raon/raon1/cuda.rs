@@ -139,6 +139,38 @@ fn planned_max_context() -> Result<usize, EngError> {
     parse_max_context(text)
 }
 
+/// Diagnostic opt-in for unranked cold-boot expert eviction solely to fit `token_embd.weight`
+/// for CUDA Graph replay (`FIFI_RAON_MOE_EVICT_COLD_BOOT_EMBED=1`, default off).
+/// Disabled by default because RTX 3090 qualification proved unranked cold-boot misses (+6 ms/tok)
+/// outweigh CUDA Graph savings (~1 ms/tok) before heat information is available.
+const ENV_RAON_COLD_BOOT_EMBED: &str = "FIFI_RAON_MOE_EVICT_COLD_BOOT_EMBED";
+
+fn parse_cold_boot_embed_env(raw: Option<&str>) -> Result<bool, EngError> {
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "off" | "no" => Ok(false),
+        "1" | "true" | "on" | "yes" => Ok(true),
+        other => Err(EngError::BadRequest(format!(
+            "{ENV_RAON_COLD_BOOT_EMBED}={other:?} is invalid (use 0 or 1)"
+        ))),
+    }
+}
+
+fn raon_cold_boot_embed_enabled() -> Result<bool, EngError> {
+    let raw = match std::env::var(ENV_RAON_COLD_BOOT_EMBED) {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(EngError::BadRequest(format!(
+                "{ENV_RAON_COLD_BOOT_EMBED} must be valid UTF-8"
+            )));
+        }
+    };
+    parse_cold_boot_embed_env(raw.as_deref())
+}
+
 /// The recipe entry of layer `layer`.
 fn layer_recipe(spec: Raon1Spec, hy: &Hyper, layer: usize) -> Layer {
     let latent = spec.mla_layers.contains(&layer);
@@ -410,6 +442,7 @@ impl Raon1Device {
             })
             .collect();
         let evict_cfg = MoeEvictConfig::from_env()?;
+        let cold_boot_embed = raon_cold_boot_embed_enabled()?;
         let layers: Vec<Layer> = (0..spec.layers)
             .map(|l| layer_recipe(spec, &hy, l))
             .collect();
@@ -501,11 +534,12 @@ impl Raon1Device {
                 evict_cfg,
             )?;
             eprintln!(
-                "raon1 cuda: moe_evict armed (FIFI_MOE_EVICT=1, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%)",
+                "raon1 cuda: moe_evict armed (FIFI_MOE_EVICT=1, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%, max_layers_pct={}%)",
                 store.routed_layer_count(),
                 evict_cfg.decode_reload_budget_us_per_token,
                 evict_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
                 evict_cfg.max_evict_pct,
+                evict_cfg.max_evicted_layers_pct,
             );
             Some(store)
         } else {
@@ -584,13 +618,24 @@ impl Raon1Device {
             CHUNK,
         )?;
         let mut cold_boot_reserved_bytes = 0u64;
-        // Slice 5c demand-driven startup fit: when `FIFI_MOE_EVICT=1` and `token_embd.weight`
-        // (356.8 MiB) did not fit above `embedding_table_reserve`, compact only enough cold-boot
-        // experts to reclaim the VRAM deficit and retry `Tail::open_chunks` so resident embeddings
-        // and captured CUDA Graph replay (`decode_replay` / `tail_replay`) unlock on 24 GiB GPUs.
-        // Pre-check that the plan can cover `deficit_bytes`; if `Tail::open_chunks` still does not
-        // fit, drop-and-reload roll back all cold-boot evictions cleanly from GGUF.
+        // Unranked cold-boot eviction solely to fit `token_embd.weight` (356.8 MiB) for CUDA Graph
+        // replay is disabled by default: RTX 3090 qualification proved unranked cold decode misses
+        // (+6 ms/tok) outweigh CUDA Graph savings (~1 ms/tok).
         if tail.is_none()
+            && !cold_boot_embed
+            && expert_store.is_some()
+            && model
+                .weights()
+                .header()
+                .tensor("token_embd.weight")
+                .is_some_and(|t| EmbedTable::gathers(t.ggml_type()))
+        {
+            eprintln!(
+                "raon1 cuda: moe_evict skipped unranked cold-boot eviction for token_embd.weight (CUDA Graph unlock alone regresses decode without heat; pooled={pooled})"
+            );
+        }
+        if tail.is_none()
+            && cold_boot_embed
             && let (Some(store), Some(heat)) = (expert_store.as_mut(), moe_heat.as_ref())
             && let Some(emb_tensor) = model.weights().header().tensor("token_embd.weight")
             && EmbedTable::gathers(emb_tensor.ggml_type())
@@ -2018,6 +2063,17 @@ mod tests {
         assert!(parse_max_context("2049").is_err());
         assert!(parse_max_context("524544").is_err());
         assert!(parse_max_context("abc").is_err());
+    }
+
+    #[test]
+    fn parse_cold_boot_embed_env_defaults_off_and_fails_closed() {
+        assert!(!parse_cold_boot_embed_env(None).unwrap());
+        assert!(!parse_cold_boot_embed_env(Some("")).unwrap());
+        assert!(!parse_cold_boot_embed_env(Some("0")).unwrap());
+        assert!(!parse_cold_boot_embed_env(Some("false")).unwrap());
+        assert!(parse_cold_boot_embed_env(Some("1")).unwrap());
+        assert!(parse_cold_boot_embed_env(Some("true")).unwrap());
+        assert!(parse_cold_boot_embed_env(Some("maybe")).is_err());
     }
 
     #[test]
