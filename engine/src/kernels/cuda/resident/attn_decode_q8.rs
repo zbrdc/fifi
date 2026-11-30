@@ -93,19 +93,37 @@ fn rule(tag: &str, detail: &str) -> EngError {
     EngError::BadRequest(format!("attn_decode_q8: {tag}: {detail}"))
 }
 
-/// Bytes of the `part` scratch: `m * n_kv_head * max_splits * 8 * (2 + head_dim) * 4` (the
-/// layout of the fp16 kernel).
+/// Bytes of the `part` scratch for an 8:1 GQA call:
+/// `m * n_kv_head * max_splits * 8 * (2 + head_dim) * 4` (the layout of the fp16 kernel).
 pub(crate) fn attn_q8_part_bytes(
     m: usize,
     n_kv_head: usize,
     head_dim: usize,
     max_splits: usize,
 ) -> Result<usize, EngError> {
+    attn_q8_part_bytes_for(
+        m,
+        n_kv_head
+            .checked_mul(GROUP)
+            .ok_or_else(|| rule("size overflow", "the part scratch size overflows"))?,
+        head_dim,
+        max_splits,
+    )
+}
+
+/// Bytes of the `part` scratch for any supported GQA geometry (`n_head` query heads = `G * n_kv_head`,
+/// `G` in `{4, 8}`): `m * n_head * max_splits * (2 + head_dim) * 4`.
+pub(crate) fn attn_q8_part_bytes_for(
+    m: usize,
+    n_head: usize,
+    head_dim: usize,
+    max_splits: usize,
+) -> Result<usize, EngError> {
     head_dim
         .checked_add(2)
-        .and_then(|row| row.checked_mul(GROUP * 4))
+        .and_then(|row| row.checked_mul(4))
         .and_then(|row| row.checked_mul(max_splits))
-        .and_then(|row| row.checked_mul(n_kv_head))
+        .and_then(|row| row.checked_mul(n_head))
         .and_then(|row| row.checked_mul(m))
         .ok_or_else(|| rule("size overflow", "the part scratch size overflows"))
 }
@@ -143,11 +161,12 @@ fn check_geometry(call: &AttnDecodeQ8Call<'_>) -> Result<(), EngError> {
         return Err(rule("tokens", &format!("m is {}, not 1 to 16", shape.m)));
     }
     let kv_heads = (1..=MAX_KV_HEADS).contains(&shape.n_kv_head);
-    if !kv_heads || shape.n_head != GROUP * shape.n_kv_head {
+    let group_ok = shape.n_head == GROUP * shape.n_kv_head || shape.n_head == 4 * shape.n_kv_head;
+    if !kv_heads || !group_ok {
         return Err(rule(
             "heads",
             &format!(
-                "n_head {} and n_kv_head {} are not 8 query heads per kv head, 1 to 64 kv heads",
+                "n_head {} and n_kv_head {} are not 4 or 8 query heads per kv head, 1 to 64 kv heads",
                 shape.n_head, shape.n_kv_head
             ),
         ));
@@ -244,7 +263,7 @@ fn needs(call: &AttnDecodeQ8Call<'_>) -> Result<Needs, EngError> {
         proj,
         codes: values,
         scales: product(&[groups, 2])?,
-        part: attn_q8_part_bytes(shape.m, shape.n_kv_head, shape.head_dim, split.max_splits)?,
+        part: attn_q8_part_bytes_for(shape.m, shape.n_head, shape.head_dim, split.max_splits)?,
         out: product(&[shape.m, heads, 4])?,
     })
 }

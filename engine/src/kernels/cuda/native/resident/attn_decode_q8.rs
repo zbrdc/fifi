@@ -264,9 +264,15 @@ fn product(factors: &[usize]) -> Result<usize, DeviceFailure> {
 fn needs(ints: &AttnQ8Ints, with_proj: bool) -> Result<Needs, DeviceFailure> {
     let (m, heads, kv_heads) = (size(ints.m)?, size(ints.n_head)?, size(ints.n_kv_head)?);
     let (dim, ld, cells) = (size(ints.head_dim)?, size(ints.ld)?, size(ints.cells)?);
-    // SAFETY: a pure function of its four integers; it reads no memory and needs no device.
-    let part_floats = unsafe {
-        attn_decode_q8_part_floats_raw(ints.m, ints.n_kv_head, ints.head_dim, ints.max_splits)
+    let part_floats = if heads == 8 * kv_heads {
+        // SAFETY: a pure function of its four integers; it reads no memory and needs no device.
+        unsafe {
+            attn_decode_q8_part_floats_raw(ints.m, ints.n_kv_head, ints.head_dim, ints.max_splits)
+        }
+    } else if heads == 4 * kv_heads {
+        product(&[m, heads, size(ints.max_splits)?, 2 + dim])?
+    } else {
+        return Err(invalid_argument());
     };
     let row_floats = product(&[heads, dim])?;
     let proj = if with_proj {

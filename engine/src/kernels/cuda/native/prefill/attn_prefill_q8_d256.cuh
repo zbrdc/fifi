@@ -162,7 +162,7 @@ __device__ inline void q8_d256_store_stage_f16(const Q8D256RawF16 &r, unsigned c
 }
 #endif
 
-template <bool FastSignedF16>
+template <bool FastSignedF16, int kG = kGroup>
 __global__ void __launch_bounds__(kThreadsD, 1)
     attn_prefill_part_q8_dsplit_k(Args a, inference_cuda_attn_kv_pair views) {
 #if __CUDA_ARCH__ >= 800
@@ -174,7 +174,7 @@ __global__ void __launch_bounds__(kThreadsD, 1)
     const int q_tiles = (a.m + kQTile - 1) / kQTile;
     const int tile = q_tiles - 1 - (int)blockIdx.x, kvh = blockIdx.y, s = blockIdx.z;
     Block b;
-    if (!block_of<kHeadDim, kGroup>(a, s, kvh, tile, b)) return;
+    if (!block_of<kHeadDim, kG>(a, s, kvh, tile, b)) return;
     const bool k_signed = views.k.q8_signed != 0, v_signed = views.v.q8_signed != 0;
     const unsigned stages = smem_addr(dsmem);
     float4 *const xch = reinterpret_cast<float4 *>(dsmem + 2 * kStageBytes);
@@ -183,7 +183,7 @@ __global__ void __launch_bounds__(kThreadsD, 1)
     const int rg = warp >> 2, dq = warp & 3;
     const int g = lane >> 2, c = (lane & 3) * 2;
     unsigned qf[4][4];
-    load_q_frags<kHeadDim, kGroup>(a, b, kvh, rg, dq, qf);
+    load_q_frags<kHeadDim, kG>(a, b, kvh, rg, dq, qf);
     const int p_row0 = a.p0 + b.t0 + 2 * rg, p_row1 = p_row0 + 1;
     const float score_scale = a.scale;
     const int mi = lane >> 3, rr = lane & 7;
@@ -362,7 +362,10 @@ __global__ void __launch_bounds__(kThreadsD, 1)
         }
     }
 
-    const int r0 = 2 * rg * kGroup + g, r1 = r0 + kGroup;
+    if constexpr (kG < kGroup) {
+        if (g >= kG) return;
+    }
+    const int r0 = 2 * rg * kG + g, r1 = r0 + kG;
     if (dq == 0 && (lane & 3) == 0) {
         b.stats[r0 * 2] = m_run[0];
         b.stats[r0 * 2 + 1] = l_run[0];

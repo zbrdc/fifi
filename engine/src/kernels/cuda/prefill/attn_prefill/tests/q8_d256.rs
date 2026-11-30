@@ -22,18 +22,18 @@ struct Q8Cache {
     max_v: f64,
 }
 
-fn build_q8_cache(capacity: usize, seed: u64) -> Q8Cache {
+fn build_q8_cache_for(n_kv_head: usize, capacity: usize, seed: u64) -> Q8Cache {
     let mut rng = Rng::new(seed);
-    let cells = Q8_KV_HEADS * capacity;
+    let cells = n_kv_head * capacity;
     let mut codes = [vec![0u8; cells * Q8_DIM], vec![0u8; cells * Q8_DIM]];
     let mut scales = [vec![0u16; cells * Q8_GROUPS], vec![0u16; cells * Q8_GROUPS]];
     let mut values = [
-        vec![0.0f64; capacity * Q8_KV_HEADS * Q8_DIM],
-        vec![0.0f64; capacity * Q8_KV_HEADS * Q8_DIM],
+        vec![0.0f64; capacity * n_kv_head * Q8_DIM],
+        vec![0.0f64; capacity * n_kv_head * Q8_DIM],
     ];
     for plane in 0..2 {
         let sd = if plane == 0 { 0.35 } else { 0.5 };
-        for h in 0..Q8_KV_HEADS {
+        for h in 0..n_kv_head {
             for row in 0..capacity {
                 let cell = h * capacity + row;
                 for g in 0..Q8_GROUPS {
@@ -47,7 +47,7 @@ fn build_q8_cache(capacity: usize, seed: u64) -> Q8Cache {
                         let d = g * 32 + i;
                         codes[plane][cell * Q8_DIM + d] = code as u8;
                         let dq = f16_to_f32(f16_bits(scale * f32::from(code)));
-                        values[plane][(row * Q8_KV_HEADS + h) * Q8_DIM + d] = f64::from(dq);
+                        values[plane][(row * n_kv_head + h) * Q8_DIM + d] = f64::from(dq);
                     }
                 }
             }
@@ -86,23 +86,32 @@ struct DirectCase {
 }
 
 fn run_direct_vs_staged(case: DirectCase) -> Result<DirectVsStaged, EngError> {
-    let cache = build_q8_cache(
+    run_direct_vs_staged_for(Q8_HEADS, Q8_KV_HEADS, case)
+}
+
+fn run_direct_vs_staged_for(
+    n_head: usize,
+    n_kv_head: usize,
+    case: DirectCase,
+) -> Result<DirectVsStaged, EngError> {
+    let cache = build_q8_cache_for(
+        n_kv_head,
         case.capacity,
-        0xD256_0001 ^ (case.p0 as u64 + case.m as u64),
+        0xD256_0001 ^ (case.p0 as u64 + case.m as u64) ^ ((n_kv_head as u64) << 16),
     );
-    let mut rng = Rng::new(0xD256_9999 ^ (case.m as u64));
-    let q_len = case.m * Q8_HEADS * Q8_DIM;
+    let mut rng = Rng::new(0xD256_9999 ^ (case.m as u64) ^ ((n_kv_head as u64) << 8));
+    let q_len = case.m * n_head * Q8_DIM;
     let q_vals: Vec<f32> = (0..q_len).map(|_| (rng.normal() * 0.4) as f32).collect();
-    let ld = Q8_HEADS * 2 * Q8_DIM;
+    let ld = n_head * 2 * Q8_DIM;
     let proj_vals: Vec<f32> = (0..case.m * ld)
         .map(|_| (rng.normal() * 0.7) as f32)
         .collect();
-    let sink_vals: Vec<f32> = (0..Q8_HEADS).map(|h| (h as f32 - 7.5) * 0.15).collect();
+    let sink_vals: Vec<f32> = (0..n_head).map(|h| (h as f32 - 7.5) * 0.15).collect();
 
     let shape = AttnPrefillShape {
         m: case.m,
-        n_head: Q8_HEADS,
-        n_kv_head: Q8_KV_HEADS,
+        n_head,
+        n_kv_head,
         head_dim: Q8_DIM,
         cache_rows: case.capacity,
         ld: if case.gate { ld } else { 0 },
@@ -115,8 +124,8 @@ fn run_direct_vs_staged(case: DirectCase) -> Result<DirectVsStaged, EngError> {
     let part_bytes = cpf_attn_part_bytes(
         CpfAttnGeometry {
             m: case.m,
-            n_head: Q8_HEADS,
-            n_kv_head: Q8_KV_HEADS,
+            n_head,
+            n_kv_head,
             head_dim: Q8_DIM,
         },
         CpfAttnPlan {
@@ -138,7 +147,7 @@ fn run_direct_vs_staged(case: DirectCase) -> Result<DirectVsStaged, EngError> {
         let v_codes = ctx.upload(&cache.codes[1])?;
         let k_scales = ctx.upload(&le16(&cache.scales[0]))?;
         let v_scales = ctx.upload(&le16(&cache.scales[1]))?;
-        let fp16_bytes = case.capacity * Q8_KV_HEADS * Q8_DIM * 2;
+        let fp16_bytes = case.capacity * n_kv_head * Q8_DIM * 2;
         let k_fp16 = ctx.allocate(fp16_bytes)?;
         let v_fp16 = ctx.allocate(fp16_bytes)?;
         let part_buf = ctx.upload(&vec![PART_FILL; part_bytes])?;
@@ -158,7 +167,7 @@ fn run_direct_vs_staged(case: DirectCase) -> Result<DirectVsStaged, EngError> {
                     shape: Kv8DequantShape {
                         capacity: case.capacity,
                         rows: case.capacity,
-                        n_kv_head: Q8_KV_HEADS,
+                        n_kv_head,
                         head_dim: Q8_DIM,
                     },
                     codes: codes.range(0, codes.bytes())?,
@@ -192,8 +201,8 @@ fn run_direct_vs_staged(case: DirectCase) -> Result<DirectVsStaged, EngError> {
             let seg_part_bytes = cpf_attn_part_bytes(
                 CpfAttnGeometry {
                     m: case.m,
-                    n_head: Q8_HEADS,
-                    n_kv_head: Q8_KV_HEADS,
+                    n_head,
+                    n_kv_head,
                     head_dim: Q8_DIM,
                 },
                 CpfAttnPlan {
@@ -204,8 +213,8 @@ fn run_direct_vs_staged(case: DirectCase) -> Result<DirectVsStaged, EngError> {
             )?;
             let seg_part = ctx.upload(&vec![PART_FILL; seg_part_bytes])?;
             let fp16_stage = [
-                ctx.allocate(stage_rows * Q8_KV_HEADS * Q8_DIM * 2)?,
-                ctx.allocate(stage_rows * Q8_KV_HEADS * Q8_DIM * 2)?,
+                ctx.allocate(stage_rows * n_kv_head * Q8_DIM * 2)?,
+                ctx.allocate(stage_rows * n_kv_head * Q8_DIM * 2)?,
             ];
             // Staged segmented FP16
             for index in (0..slots).rev() {
@@ -221,7 +230,7 @@ fn run_direct_vs_staged(case: DirectCase) -> Result<DirectVsStaged, EngError> {
                             shape: Kv8DequantShape {
                                 capacity: case.capacity,
                                 rows,
-                                n_kv_head: Q8_KV_HEADS,
+                                n_kv_head,
                                 head_dim: Q8_DIM,
                             },
                             codes: codes.range(0, codes.bytes())?,
@@ -467,10 +476,10 @@ fn run_direct_vs_staged(case: DirectCase) -> Result<DirectVsStaged, EngError> {
         &cache.values[0],
         &cache.values[1],
         case.m,
-        Q8_HEADS,
+        n_head,
         case.capacity,
         Q8_DIM,
-        Q8_HEADS / Q8_KV_HEADS,
+        n_head / n_kv_head,
         f64::from(SCALE),
         case.p0 as u32,
         case.span.ring as u32,
@@ -479,11 +488,11 @@ fn run_direct_vs_staged(case: DirectCase) -> Result<DirectVsStaged, EngError> {
     );
     if case.gate {
         for t in 0..case.m {
-            for h in 0..Q8_HEADS {
+            for h in 0..n_head {
                 for d in 0..Q8_DIM {
                     let g = f64::from(proj_vals[t * ld + h * 2 * Q8_DIM + Q8_DIM + d]);
                     let sig = 1.0 / (1.0 + (-g).exp());
-                    reference[(t * Q8_HEADS + h) * Q8_DIM + d] *= sig;
+                    reference[(t * n_head + h) * Q8_DIM + d] *= sig;
                 }
             }
         }
@@ -1132,4 +1141,259 @@ fn q8_d256_g8_direct_vs_staged_bench() {
             med_s / med_d
         );
     }
+}
+
+#[test]
+fn q8_d256_g4_matches_f64_staged_fp16_and_graph_replay() {
+    use crate::kernels::cuda::CapturePlan;
+
+    if !testkit::device_present("q8_d256_g4_matches_f64_staged_fp16_and_graph_replay") {
+        return;
+    }
+    const G4_HEADS: usize = 16;
+    const G4_KV_HEADS: usize = 4;
+    let cases = [
+        DirectCase {
+            name: "g4_p0_0_m1_plain",
+            m: 1,
+            p0: 0,
+            capacity: 64,
+            span: CpfAttnSpan::FULL,
+            max_splits: 1,
+            gate: false,
+            sinks: false,
+            segmented_stage: None,
+        },
+        DirectCase {
+            name: "g4_p0_0_m13_gated_s4",
+            m: 13,
+            p0: 0,
+            capacity: 128,
+            span: CpfAttnSpan::FULL,
+            max_splits: 4,
+            gate: true,
+            sinks: false,
+            segmented_stage: None,
+        },
+        DirectCase {
+            name: "g4_p0_47_m19_gated_sinks_s8",
+            m: 19,
+            p0: 47,
+            capacity: 128,
+            span: CpfAttnSpan::FULL,
+            max_splits: 8,
+            gate: true,
+            sinks: true,
+            segmented_stage: None,
+        },
+        DirectCase {
+            name: "g4_p0_513_m37_gated_s4",
+            m: 37,
+            p0: 513,
+            capacity: 600,
+            span: CpfAttnSpan::FULL,
+            max_splits: 4,
+            gate: true,
+            sinks: false,
+            segmented_stage: None,
+        },
+        DirectCase {
+            name: "g4_p0_4096_m17_gated_s8",
+            m: 17,
+            p0: 4096,
+            capacity: 4200,
+            span: CpfAttnSpan::FULL,
+            max_splits: 8,
+            gate: true,
+            sinks: false,
+            segmented_stage: None,
+        },
+        DirectCase {
+            name: "g4_window_29_linear",
+            m: 19,
+            p0: 71,
+            capacity: 128,
+            span: CpfAttnSpan {
+                window: 29,
+                ring: 0,
+            },
+            max_splits: 4,
+            gate: true,
+            sinks: true,
+            segmented_stage: None,
+        },
+        DirectCase {
+            name: "g4_window_29_ring_64",
+            m: 19,
+            p0: 100,
+            capacity: 64,
+            span: CpfAttnSpan {
+                window: 29,
+                ring: 64,
+            },
+            max_splits: 4,
+            gate: true,
+            sinks: false,
+            segmented_stage: None,
+        },
+        DirectCase {
+            name: "g4_segmented_m17_p0_34_stage13",
+            m: 17,
+            p0: 34,
+            capacity: 64,
+            span: CpfAttnSpan::FULL,
+            max_splits: 1,
+            gate: true,
+            sinks: true,
+            segmented_stage: Some(13),
+        },
+    ];
+    for case in cases {
+        let got = run_direct_vs_staged_for(G4_HEADS, G4_KV_HEADS, case).expect(case.name);
+        assert_eq!(got.status_direct, 0, "{}: direct status", case.name);
+        assert_eq!(got.status_staged, 0, "{}: staged status", case.name);
+        assert_eq!(got.direct.len(), got.reference.len());
+        let max_f64 = got
+            .direct
+            .iter()
+            .zip(&got.reference)
+            .map(|(&a, &r)| (f64::from(a) - r).abs())
+            .fold(0.0f64, f64::max);
+        let bound = 8e-3 * got.max_v;
+        assert!(
+            max_f64 <= bound,
+            "{}: f64 delta {max_f64:.6e} > {bound:.6e}",
+            case.name
+        );
+        if got.supported {
+            let mut max_ulp: u32 = 0;
+            let mut max_abs = 0.0f64;
+            for (&d, &s) in got.direct.iter().zip(&got.staged) {
+                let abs = (f64::from(d) - f64::from(s)).abs();
+                max_abs = max_abs.max(abs);
+                if d.to_bits() != s.to_bits() {
+                    let ulp = d.to_bits().abs_diff(s.to_bits());
+                    max_ulp = max_ulp.max(ulp);
+                }
+            }
+            assert_eq!(
+                max_ulp, 0,
+                "{}: direct Q8 g4 dsplit differs from kv8_dequant + F16 dsplit (max_ulp={max_ulp}, max_abs={max_abs:.6e})",
+                case.name
+            );
+            eprintln!(
+                "Q8_D256_G4_PARITY {} supported=true max_f64={max_f64:.3e} staged_max_ulp={max_ulp}",
+                case.name
+            );
+        }
+    }
+
+    // CUDA Graph capture + replay bit-exactness for direct Q8 group=4 prefill.
+    let m = 19usize;
+    let p0 = 64usize;
+    let capacity = 128usize;
+    let cache = build_q8_cache_for(G4_KV_HEADS, capacity, 0xD256_4444);
+    let mut rng = Rng::new(0xD256_7777);
+    let q_len = m * G4_HEADS * Q8_DIM;
+    let q_vals: Vec<f32> = (0..q_len).map(|_| (rng.normal() * 0.4) as f32).collect();
+    let ld = G4_HEADS * 2 * Q8_DIM;
+    let proj_vals: Vec<f32> = (0..m * ld).map(|_| (rng.normal() * 0.7) as f32).collect();
+    let shape = AttnPrefillShape {
+        m,
+        n_head: G4_HEADS,
+        n_kv_head: G4_KV_HEADS,
+        head_dim: Q8_DIM,
+        cache_rows: capacity,
+        ld,
+        p0: p0 as i64,
+    };
+    let split = CpfAttnSplit {
+        max_splits: 4,
+        min_keys: 32,
+    };
+    let part_bytes = cpf_attn_part_bytes(
+        CpfAttnGeometry {
+            m,
+            n_head: G4_HEADS,
+            n_kv_head: G4_KV_HEADS,
+            head_dim: Q8_DIM,
+        },
+        CpfAttnPlan {
+            q_tile: CPF_ATTN_Q_TILE,
+            max_splits: split.max_splits,
+            min_keys: split.min_keys,
+        },
+    )
+    .expect("part_bytes");
+    let ctx = CudaContext::new().expect("ctx");
+    let stream = ctx.stream().expect("stream");
+    let q_buf = ctx.upload(&le(&q_vals)).unwrap();
+    let proj_buf = ctx.upload(&le(&proj_vals)).unwrap();
+    let k_codes = ctx.upload(&cache.codes[0]).unwrap();
+    let v_codes = ctx.upload(&cache.codes[1]).unwrap();
+    let k_scales = ctx.upload(&le16(&cache.scales[0])).unwrap();
+    let v_scales = ctx.upload(&le16(&cache.scales[1])).unwrap();
+    let part_buf = ctx.upload(&vec![PART_FILL; part_bytes]).unwrap();
+    let out_buf = ctx.upload(&vec![OUT_FILL; q_len * 4]).unwrap();
+    let st_buf = ctx.upload(&0i32.to_le_bytes()).unwrap();
+    let views = [
+        kv8_plane_view(
+            k_codes.range(0, k_codes.bytes()).unwrap(),
+            k_scales.range(0, k_scales.bytes()).unwrap(),
+            capacity,
+            Q8_DIM,
+        ),
+        kv8_plane_view(
+            v_codes.range(0, v_codes.bytes()).unwrap(),
+            v_scales.range(0, v_scales.bytes()).unwrap(),
+            capacity,
+            Q8_DIM,
+        ),
+    ];
+    let run_once = || -> Result<(), EngError> {
+        ctx.attn_prefill(
+            &stream,
+            AttnPrefillCall {
+                storage: views[0].layout.storage,
+                kv_views: Some(views),
+                shape,
+                span: CpfAttnSpan::FULL,
+                split,
+                q_tile: CPF_ATTN_Q_TILE,
+                scale: SCALE,
+                q: q_buf.range(0, q_buf.bytes())?,
+                proj: Some(proj_buf.range(0, proj_buf.bytes())?),
+                sinks: None,
+                k_cache: views[0].payload,
+                v_cache: views[1].payload,
+                part: part_buf.range(0, part_bytes)?,
+                out: out_buf.range(0, out_buf.bytes())?,
+                status: Some(st_buf.range(0, 4)?),
+            },
+        )
+    };
+    run_once().expect("eager");
+    stream.synchronize().expect("sync eager");
+    let eager_bytes = testkit::read_bytes(&ctx, &out_buf, out_buf.bytes());
+
+    let (graph, ()) = ctx
+        .capture(
+            &stream,
+            CapturePlan {
+                pins: &[],
+                holds: Vec::new(),
+            },
+            run_once,
+        )
+        .expect("capture q8 d256 g4 prefill");
+    out_buf
+        .write_at(&stream, 0, &vec![OUT_FILL; q_len * 4])
+        .expect("poison out");
+    graph.launch(&stream).expect("replay");
+    stream.synchronize().expect("sync replay");
+    let replay_bytes = testkit::read_bytes(&ctx, &out_buf, out_buf.bytes());
+    assert_eq!(
+        eager_bytes, replay_bytes,
+        "q8_d256_g4 prefill CUDA Graph replay diverged from eager"
+    );
 }

@@ -55,7 +55,7 @@ use crate::kernels::cuda::resident::attn_decode_loop::{
 };
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::attn_decode_q8::{
-    AttnDecodeQ8Call, AttnQ8Shape, attn_q8_part_bytes,
+    AttnDecodeQ8Call, AttnQ8Shape, attn_q8_part_bytes_for,
 };
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::attn_prep::{
@@ -2221,7 +2221,7 @@ impl Device for Cuda {
                 status,
             } => {
                 if let Some(q8_cfg) = q8 {
-                    if hq != 8 * hkv {
+                    if hq != 8 * hkv && hq != 4 * hkv {
                         return Err(EngError::BadRequest(format!(
                             "{}: no one-row q8 attention for {hq} query heads per {hkv} kv heads",
                             io.family
@@ -2308,7 +2308,7 @@ impl Device for Cuda {
                             v_scales,
                             kv_len,
                             part: part
-                                .range(0, attn_q8_part_bytes(n, hkv, hd, dims.row_splits)?)?,
+                                .range(0, attn_q8_part_bytes_for(n, hq, hd, dims.row_splits)?)?,
                             out: attended,
                         },
                     );

@@ -818,9 +818,10 @@ impl StepDormantExecutor {
 
     pub(crate) fn new_session_guard(self: &Rc<Self>) -> Result<DormantSessionGuard, EngError> {
         let sid = self.next_session_id.get();
-        self.next_session_id.set(sid.checked_add(1).ok_or_else(|| {
-            bad_request("dormant session id counter exhausted")
-        })?);
+        self.next_session_id.set(
+            sid.checked_add(1)
+                .ok_or_else(|| bad_request("dormant session id counter exhausted"))?,
+        );
         let ns = self.prefix_chain.borrow().namespace();
         let chain = RollingPrefixChain::new(ns, self.config.block_tokens)?;
         {
@@ -866,7 +867,9 @@ impl StepDormantExecutor {
                     for prev in stages.iter_mut().take(idx) {
                         let _ = prev.switch_session(prev_sid);
                     }
-                    self.exec_sessions.borrow_mut().insert(session_id, next_exec);
+                    self.exec_sessions
+                        .borrow_mut()
+                        .insert(session_id, next_exec);
                     return Err(err);
                 }
             }
@@ -1396,9 +1399,9 @@ impl StepDormantExecutor {
         }
 
         if let Some(sparse) = &self.sparse {
-            let plane_idx = sparse
-                .plane_of(cache.slot)
-                .ok_or_else(|| bad_request(format!("attention slot {} out of range", cache.slot)))?;
+            let plane_idx = sparse.plane_of(cache.slot).ok_or_else(|| {
+                bad_request(format!("attention slot {} out of range", cache.slot))
+            })?;
             io.ctx.sparse_sketch(
                 io.stream,
                 SparseSketchShape {
@@ -1980,9 +1983,7 @@ impl StepDormantExecutor {
             sink,
             recent,
         };
-        let idx_range = sparse
-            .indices_range()?
-            .slice(0, topk_shape.index_bytes())?;
+        let idx_range = sparse.indices_range()?.slice(0, topk_shape.index_bytes())?;
         let cnt_range = sparse.counts_range()?;
         io.ctx.sparse_topk(
             io.stream,
@@ -3655,7 +3656,7 @@ pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngErr
     let dormant = DormantExecConfig::from_env()?;
     if dormant.is_some() && !q8 {
         return Err(EngError::BadRequest(
-            "FIFI_KV_DORMANT_RECALL=1 requires FIFI_STEP_KV_FORMAT=q8 and group=8, head_dim=256"
+            "FIFI_KV_DORMANT_RECALL=1 requires FIFI_STEP_KV_FORMAT=q8 and group in {4, 8}, head_dim=256"
                 .into(),
         ));
     }

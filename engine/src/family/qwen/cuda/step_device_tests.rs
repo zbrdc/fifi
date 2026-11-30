@@ -139,13 +139,14 @@ fn open_card<'a>(
     weights: &LoopWeights,
     cache_rows: usize,
 ) -> LoopStep<'a> {
-    LoopStep::open(
+    let model = super::step::looped(weights.shape(), weights.plan(), weights.rope());
+    LoopStep::open_model_with_kv(
         ctx.clone(),
         loaded,
-        weights.shape(),
-        weights.plan(),
-        weights.rope(),
+        &model,
+        weights.plan().routing(),
         cache_rows,
+        false,
     )
     .unwrap()
 }
@@ -4417,7 +4418,9 @@ fn loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup()
     use crate::kernels::cuda::QuantTensor;
     use crate::weights::GgufType;
 
-    if !device_present("loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup") {
+    if !device_present(
+        "loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup",
+    ) {
         return;
     }
 
@@ -4889,9 +4892,18 @@ fn loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup()
     assert!(!prod.compacted);
     assert!(prod.blocks_demoted > 0, "expected demotions: {prod:?}");
     assert!(prod.blocks_promoted > 0, "expected recalls: {prod:?}");
-    assert!(prod.peak_park_bytes > 0, "expected RAM park bytes: {prod:?}");
-    assert!(prod.nvme_write_bytes > 0, "expected NVMe spill writes: {prod:?}");
-    assert!(prod.nvme_read_bytes > 0, "expected NVMe recall reads: {prod:?}");
+    assert!(
+        prod.peak_park_bytes > 0,
+        "expected RAM park bytes: {prod:?}"
+    );
+    assert!(
+        prod.nvme_write_bytes > 0,
+        "expected NVMe spill writes: {prod:?}"
+    );
+    assert!(
+        prod.nvme_read_bytes > 0,
+        "expected NVMe recall reads: {prod:?}"
+    );
 }
 
 /// Multi-turn long-context coding benchmark for SenseNova-Loop-9B + DFlash2 with `PrefixStore`
@@ -4939,8 +4951,8 @@ fn sensenova_dflash2_multiturn_coding_bench() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(4)
         .clamp(2, 6);
-    let verify_cold_turn2 = std::env::var("FIFI_CODING_VERIFY_COLD_TURN2")
-        .map_or(true, |v| v != "0");
+    let verify_cold_turn2 =
+        std::env::var("FIFI_CODING_VERIFY_COLD_TURN2").map_or(true, |v| v != "0");
     let ctx_lengths: Vec<usize> = std::env::var("FIFI_CODING_CTX_LIST")
         .ok()
         .map(|s| {
@@ -5047,35 +5059,34 @@ fn sensenova_dflash2_multiturn_coding_bench() {
     const PIECE: usize = super::step::PREFILL_ROWS;
     // Prefills `prompt[start..]` in `PIECE`-sized chunks, returning `(delta_prefill_sec, save_prefix_ms)`
     // so initial D2H state export + tap snapshot cost is measured separately from prefill compute.
-    let prefill_with_saves =
-        |exec: &mut dyn ExecutorOps<Session = DecodeSession>,
-         st: &mut DecodeSession,
-         prompt: &[u32],
-         start: usize,
-         root_pos: usize|
-         -> (f64, f64) {
-            let mut pos = start;
-            let aligned_tip = (prompt.len() / PIECE) * PIECE;
-            let mut prefill_sec = 0.0f64;
-            let mut save_ms = 0.0f64;
-            while pos < prompt.len() {
-                let next = (pos + PIECE).min(prompt.len());
-                let tp = std::time::Instant::now();
-                exec.prefill(st, &prompt[pos..next]).expect("prefill piece");
-                prefill_sec += tp.elapsed().as_secs_f64();
-                pos = next;
-                if pos == root_pos && pos < prompt.len() {
-                    let ts = std::time::Instant::now();
-                    let _ = exec.save_prefix(st, &prompt[..pos], SaveKind::Root);
-                    save_ms += ts.elapsed().as_secs_f64() * 1000.0;
-                } else if pos == aligned_tip && pos.is_multiple_of(PIECE) {
-                    let ts = std::time::Instant::now();
-                    let _ = exec.save_prefix(st, &prompt[..pos], SaveKind::Tip);
-                    save_ms += ts.elapsed().as_secs_f64() * 1000.0;
-                }
+    let prefill_with_saves = |exec: &mut dyn ExecutorOps<Session = DecodeSession>,
+                              st: &mut DecodeSession,
+                              prompt: &[u32],
+                              start: usize,
+                              root_pos: usize|
+     -> (f64, f64) {
+        let mut pos = start;
+        let aligned_tip = (prompt.len() / PIECE) * PIECE;
+        let mut prefill_sec = 0.0f64;
+        let mut save_ms = 0.0f64;
+        while pos < prompt.len() {
+            let next = (pos + PIECE).min(prompt.len());
+            let tp = std::time::Instant::now();
+            exec.prefill(st, &prompt[pos..next]).expect("prefill piece");
+            prefill_sec += tp.elapsed().as_secs_f64();
+            pos = next;
+            if pos == root_pos && pos < prompt.len() {
+                let ts = std::time::Instant::now();
+                let _ = exec.save_prefix(st, &prompt[..pos], SaveKind::Root);
+                save_ms += ts.elapsed().as_secs_f64() * 1000.0;
+            } else if pos == aligned_tip && pos.is_multiple_of(PIECE) {
+                let ts = std::time::Instant::now();
+                let _ = exec.save_prefix(st, &prompt[..pos], SaveKind::Tip);
+                save_ms += ts.elapsed().as_secs_f64() * 1000.0;
             }
-            (prefill_sec, save_ms)
-        };
+        }
+        (prefill_sec, save_ms)
+    };
 
     let mut context_reports = Vec::new();
     for (ctx_idx, &ctx_len) in ctx_lengths.iter().enumerate() {
@@ -5090,14 +5101,13 @@ fn sensenova_dflash2_multiturn_coding_bench() {
         turn1_prompt.extend_from_slice(&turn1_suffix);
         assert_eq!(turn1_prompt.len(), aligned_ctx);
 
-        let max_total_tokens = aligned_ctx
-            + num_turns * (gen_tokens as usize + 128)
-            + 256;
+        let max_total_tokens = aligned_ctx + num_turns * (gen_tokens as usize + 128) + 256;
         let cache_rows = max_total_tokens;
         let root_pos = (4096usize.min(aligned_ctx / 2) / PIECE) * PIECE;
 
+        let q8_kv_active = LoopStep::default_q8_kv(&model);
         eprintln!(
-            "\n=== Multi-turn coding benchmark: ctx={aligned_ctx} turns={num_turns} gen={gen_tokens} cache_rows={cache_rows} ==="
+            "\n=== Multi-turn coding benchmark: ctx={aligned_ctx} turns={num_turns} gen={gen_tokens} cache_rows={cache_rows} q8_kv={q8_kv_active} ==="
         );
 
         // 1. Draft-off baseline with `SerialDecode` PrefixStore.
@@ -5269,9 +5279,8 @@ fn sensenova_dflash2_multiturn_coding_bench() {
             )
             .expect("open_dflash2_executor");
             assert_eq!(active_k, k);
-            let budget = crate::family::mem::host_store_budget(
-                crate::family::mem::process_resident_bytes(),
-            );
+            let budget =
+                crate::family::mem::host_store_budget(crate::family::mem::process_resident_bytes());
             let mut exec = exec.with_reuse_limits(
                 PIECE,
                 budget,
@@ -5539,6 +5548,7 @@ fn sensenova_dflash2_multiturn_coding_bench() {
         context_reports.push(serde_json::json!({
             "context_tokens": aligned_ctx,
             "cache_rows": cache_rows,
+            "q8_kv": q8_kv_active,
             "turns": num_turns,
             "gen_tokens": gen_tokens,
             "baseline_turns": baseline_turns_json,
@@ -5556,4 +5566,548 @@ fn sensenova_dflash2_multiturn_coding_bench() {
             .expect("write coding benchmark report");
         eprintln!("wrote multi-turn coding report to {out_path}");
     }
+}
+
+/// Frozen teacher-forced KL/NLL non-inferiority gate (`Int8G32` KV vs `F16` KV reference) on
+/// SenseNova-Loop-9B (GQA 4:1, head_dim 256) plus measured `256K` and `512K` KV/admission memory
+/// envelope report.
+#[test]
+#[ignore = "requires SENSENOVA_GGUF on GPU"]
+fn sensenova_q8_kv_quality_and_512k_envelope() {
+    use crate::family::mem::DEVICE;
+    use crate::family::session::TokenStepper;
+    use crate::family::step::attend::plane_bytes;
+    use crate::tokenizer::gguf::bundle_from_gguf;
+
+    let Some(target_path) = std::env::var_os("SENSENOVA_GGUF") else {
+        panic!("set SENSENOVA_GGUF to SenseNova-Loop-9B GGUF");
+    };
+    if !device_present("sensenova_q8_kv_quality_and_512k_envelope") {
+        panic!("CUDA device not present");
+    }
+
+    let prompt_tokens: usize = std::env::var("FIFI_Q8_KL_PROMPT_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2048);
+    let score_tokens: usize = std::env::var("FIFI_Q8_KL_SCORE_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256);
+
+    let ctx = Rc::new(CudaContext::new().expect("cuda context"));
+    let gguf = Arc::new(
+        GgufWeights::open_any_type(
+            std::path::Path::new(&target_path),
+            GgufLimits {
+                max_header_bytes: 32 << 20,
+                max_tensor_bytes: 8 << 30,
+            },
+            None,
+        )
+        .expect("open target gguf"),
+    );
+    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
+    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    let bundle = bundle_from_gguf(std::path::Path::new(&target_path)).expect("gguf tokenizer");
+    let tok = bundle.tokenizer();
+    let vocab = model.shape.vocab;
+
+    // 1. Measure F16 vs Int8G32 KV bytes/pos and actual 256K/512K memory envelope.
+    let s = &model.shape;
+    let (_, sl) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+    let f16_bytes_per_pos = 2 * sl.attend * plane_bytes(1, s.heads_kv, s.head_dim, false);
+    let q8_bytes_per_pos = 2 * sl.attend * plane_bytes(1, s.heads_kv, s.head_dim, true);
+    let info_weights = ctx.memory_info().expect("memory_info");
+    let weights_used_mib = (info_weights.total - info_weights.free) as f64 / (1024.0 * 1024.0);
+    let free_after_weights_mib = info_weights.free as f64 / (1024.0 * 1024.0);
+    let kv_256k_f16_mib = (262_144usize * f16_bytes_per_pos) as f64 / (1024.0 * 1024.0);
+    let kv_256k_q8_mib = (262_144usize * q8_bytes_per_pos) as f64 / (1024.0 * 1024.0);
+    let kv_512k_f16_mib = (524_288usize * f16_bytes_per_pos) as f64 / (1024.0 * 1024.0);
+    let kv_512k_q8_mib = (524_288usize * q8_bytes_per_pos) as f64 / (1024.0 * 1024.0);
+    let base_floor_mib = DEVICE
+        .runtime_overhead_floor
+        .max(DEVICE.embedding_table_reserve) as f64
+        / (1024.0 * 1024.0);
+    eprintln!(
+        "memory_envelope: attend_visits={} kv_heads={} head_dim={} | f16={} B/pos q8={} B/pos ({:.1}% KV reduction)",
+        sl.attend,
+        s.heads_kv,
+        s.head_dim,
+        f16_bytes_per_pos,
+        q8_bytes_per_pos,
+        (1.0 - q8_bytes_per_pos as f64 / f16_bytes_per_pos as f64) * 100.0,
+    );
+    eprintln!(
+        "memory_envelope: weights+base={weights_used_mib:.1} MiB free={free_after_weights_mib:.1} MiB floor={base_floor_mib:.1} MiB | 256K KV: f16={kv_256k_f16_mib:.1} MiB q8={kv_256k_q8_mib:.1} MiB | 512K KV: f16={kv_512k_f16_mib:.1} MiB q8={kv_512k_q8_mib:.1} MiB"
+    );
+
+    // 2. Teacher-forced KL(F16 || Int8G32) and delta-NLL on real repository source code.
+    let src_text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/family/executor.rs"
+    ))
+    .expect("read executor.rs");
+    let all_ids = tok.encode(&src_text).expect("encode executor.rs");
+    let total_need = prompt_tokens + score_tokens + 1;
+    assert!(
+        all_ids.len() >= total_need,
+        "corpus has {} tokens, need {total_need}",
+        all_ids.len()
+    );
+    let prefix = &all_ids[..prompt_tokens];
+    let eval_stream = &all_ids[prompt_tokens..prompt_tokens + score_tokens + 1];
+    let cache_rows = total_need + 64;
+
+    let collect_logits = |q8_kv: bool| -> Vec<Vec<f32>> {
+        let step = LoopStep::open_model_with_kv(
+            Rc::clone(&ctx),
+            loaded,
+            &model,
+            routing,
+            cache_rows,
+            q8_kv,
+        )
+        .expect("open step");
+        let mut card = CardStep::new(step, &gguf, &model).expect("card step");
+        card.reset().expect("reset");
+        card.feed_rows(prefix).expect("prefill prefix");
+        let mut out = Vec::with_capacity(score_tokens);
+        for &tok_id in &eval_stream[..score_tokens] {
+            let logits = card.logits(tok_id).expect("logits");
+            assert!(logits.len() >= vocab);
+            out.push(logits[..vocab].to_vec());
+        }
+        out
+    };
+
+    let f16_logits = collect_logits(false);
+    let q8_logits = collect_logits(true);
+
+    let log_softmax_f64 = |row: &[f32]| -> Vec<f64> {
+        let max_v = row
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, &v| m.max(f64::from(v)));
+        let sum_exp: f64 = row.iter().map(|&v| (f64::from(v) - max_v).exp()).sum();
+        let lse = max_v + sum_exp.ln();
+        row.iter().map(|&v| f64::from(v) - lse).collect()
+    };
+
+    let mut sum_kl = 0.0f64;
+    let mut max_kl = 0.0f64;
+    let mut sum_nll_f16 = 0.0f64;
+    let mut sum_nll_q8 = 0.0f64;
+    let mut top1_matches = 0usize;
+    for i in 0..score_tokens {
+        let target_tok = eval_stream[i + 1] as usize;
+        let lp_f16 = log_softmax_f64(&f16_logits[i]);
+        let lp_q8 = log_softmax_f64(&q8_logits[i]);
+        let mut kl = 0.0f64;
+        for v in 0..vocab {
+            let p = lp_f16[v].exp();
+            kl += p * (lp_f16[v] - lp_q8[v]);
+        }
+        kl = kl.max(0.0);
+        sum_kl += kl;
+        max_kl = max_kl.max(kl);
+        sum_nll_f16 += -lp_f16[target_tok];
+        sum_nll_q8 += -lp_q8[target_tok];
+        let arg_f16 = f16_logits[i]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(idx, _)| idx);
+        let arg_q8 = q8_logits[i]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(idx, _)| idx);
+        if arg_f16 == arg_q8 {
+            top1_matches += 1;
+        }
+    }
+    let mean_kl = sum_kl / score_tokens as f64;
+    let nll_f16 = sum_nll_f16 / score_tokens as f64;
+    let nll_q8 = sum_nll_q8 / score_tokens as f64;
+    let delta_nll = nll_q8 - nll_f16;
+    let top1_pct = 100.0 * top1_matches as f64 / score_tokens as f64;
+    eprintln!(
+        "q8_kv_quality_gate: prompt={prompt_tokens} scored={score_tokens} | mean_kl={mean_kl:.6} max_kl={max_kl:.6} | nll_f16={nll_f16:.5} nll_q8={nll_q8:.5} delta_nll={delta_nll:+.6} | top1_match={top1_matches}/{score_tokens} ({top1_pct:.2}%)"
+    );
+    assert!(
+        mean_kl <= 0.01,
+        "Int8G32 mean KL {mean_kl:.6} exceeded 0.01 non-inferiority gate"
+    );
+    assert!(
+        delta_nll.abs() <= 0.02,
+        "Int8G32 |delta_nll| {:.6} exceeded 0.02 non-inferiority gate",
+        delta_nll.abs()
+    );
+}
+
+#[test]
+fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
+    use super::step::LoopStep;
+    use crate::family::project::cuda::{CudaWeight, CudaWeights};
+    use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends};
+    use crate::family::qwen::sensenova::RopePlan;
+    use crate::family::qwen::sensenova::weights::LoopShape;
+    use crate::family::sampler::{Sampler, SamplingParams};
+    use crate::kernels::cuda::QuantTensor;
+    use crate::weights::GgufType;
+
+    if !device_present("loopstep_group4_q8_batched_window_parity_and_graph_replay") {
+        return;
+    }
+
+    const HIDDEN: usize = 256;
+    const FF: usize = 512;
+    const HQ: usize = 16;
+    const HKV: usize = 4;
+    const HD: usize = 256;
+    const VOCAB: usize = 256;
+    const CEILING_ROWS: usize = 512;
+
+    fn lcg_f32(state: &mut u64) -> f32 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((*state >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+    }
+
+    fn q8_0_weight(
+        ctx: &CudaContext,
+        name: &str,
+        rows: usize,
+        k: usize,
+        seed: u64,
+        scale: f32,
+    ) -> CudaWeight {
+        let blocks_per_row = k / 32;
+        let row_bytes = blocks_per_row * 34;
+        let source_len = rows * row_bytes;
+        let mut data = vec![0u8; source_len];
+        let mut rng = seed;
+        let scale_bits = half::f16::from_f32(scale).to_le_bytes();
+        for row in 0..rows {
+            for blk in 0..blocks_per_row {
+                let off = row * row_bytes + blk * 34;
+                data[off..off + 2].copy_from_slice(&scale_bits);
+                for j in 0..32 {
+                    let q = (lcg_f32(&mut rng) * 48.0).round().clamp(-64.0, 63.0) as i8;
+                    data[off + 2 + j] = q as u8;
+                }
+            }
+        }
+        let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+            dst.copy_from_slice(&data[at..at + dst.len()]);
+            Ok(())
+        };
+        let weight = ctx
+            .upload_native(
+                QuantTensor {
+                    name: "synth_g4",
+                    ty: GgufType::Q80,
+                    n_rows: rows,
+                    k,
+                    source_len,
+                },
+                1 << 20,
+                &mut read,
+            )
+            .unwrap();
+        CudaWeight::Native {
+            name: name.to_owned(),
+            weight,
+        }
+    }
+
+    fn raw_f32(ctx: &CudaContext, name: &str, vals: &[f32]) -> CudaWeight {
+        CudaWeight::Raw {
+            name: name.to_owned(),
+            ty: GgufType::F32,
+            buffer: ctx.upload(&le_f32(vals)).unwrap(),
+        }
+    }
+
+    let ctx = Rc::new(CudaContext::new().unwrap());
+    let shape = LoopShape {
+        hidden: HIDDEN,
+        feed_forward: FF,
+        heads_q: HQ,
+        heads_kv: HKV,
+        head_dim: HD,
+        delta_key_heads: 2,
+        delta_key_dim: 128,
+        delta_value_heads: 4,
+        delta_value_dim: 128,
+        conv_kernel: 4,
+        vocab: VOCAB,
+        context: CEILING_ROWS,
+        eps: 1e-6,
+    };
+    let visits: Vec<Visit> = every_nth_attends(4, 4);
+    let model = Model {
+        family: "sensenova",
+        shape,
+        visits,
+        blocks: Blocks {
+            split_delta_inputs: false,
+            experts: false,
+        },
+        experts: None,
+        rope: RopePlan {
+            dims: 64,
+            sections: [32, 0, 0, 0],
+            freq_base: 10_000.0,
+            factor: 1.0,
+            original_context: CEILING_ROWS,
+        },
+    };
+    let routing = super::step::Routing {
+        pre_scale: 1.0,
+        iterations: 1,
+        fixed_identity: false,
+    };
+
+    // Pin default-on allowlist and format-identity separation (Int8G32 vs F16).
+    assert!(LoopStep::default_q8_kv(&model));
+    let ones_h = vec![1.0_f32; HIDDEN];
+    let ones_hd = vec![1.0_f32; HD];
+    let ones_vd = vec![1.0_f32; shape.delta_value_dim];
+    let mut weights_vec = vec![
+        raw_f32(&ctx, "output_norm.weight", &ones_h),
+        q8_0_weight(&ctx, "output.weight", VOCAB, HIDDEN, 101, 0.01),
+    ];
+    for b in 0..4usize {
+        let stem = format!("blk.{b}");
+        weights_vec.push(raw_f32(&ctx, &format!("{stem}.attn_norm.weight"), &ones_h));
+        weights_vec.push(raw_f32(
+            &ctx,
+            &format!("{stem}.post_attention_norm.weight"),
+            &ones_h,
+        ));
+        weights_vec.push(q8_0_weight(
+            &ctx,
+            &format!("{stem}.ffn_gate.weight"),
+            FF,
+            HIDDEN,
+            200 + b as u64,
+            0.002,
+        ));
+        weights_vec.push(q8_0_weight(
+            &ctx,
+            &format!("{stem}.ffn_up.weight"),
+            FF,
+            HIDDEN,
+            300 + b as u64,
+            0.002,
+        ));
+        weights_vec.push(q8_0_weight(
+            &ctx,
+            &format!("{stem}.ffn_down.weight"),
+            HIDDEN,
+            FF,
+            400 + b as u64,
+            0.002,
+        ));
+        if b != 3 {
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_qkv_gate.weight"),
+                shape.qkvz_dim(),
+                HIDDEN,
+                500 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.ssm_beta_alpha.weight"),
+                2 * shape.delta_value_heads,
+                HIDDEN,
+                600 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.ssm_out.weight"),
+                HIDDEN,
+                shape.delta_inner(),
+                700 + b as u64,
+                0.002,
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.ssm_conv1d.weight"),
+                &vec![0.1_f32; shape.conv_dim() * shape.conv_kernel],
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.ssm_a"),
+                &vec![-0.2_f32; shape.delta_value_heads],
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.ssm_dt.bias"),
+                &vec![0.05_f32; shape.delta_value_heads],
+            ));
+            weights_vec.push(raw_f32(&ctx, &format!("{stem}.ssm_norm.weight"), &ones_vd));
+        } else {
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_q.weight"),
+                2 * HQ * HD,
+                HIDDEN,
+                801,
+                0.0015,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_k.weight"),
+                HKV * HD,
+                HIDDEN,
+                802,
+                0.0015,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_v.weight"),
+                HKV * HD,
+                HIDDEN,
+                803,
+                0.0015,
+            ));
+            weights_vec.push(q8_0_weight(
+                &ctx,
+                &format!("{stem}.attn_output.weight"),
+                HIDDEN,
+                HQ * HD,
+                804,
+                0.001,
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.attn_q_norm.weight"),
+                &ones_hd,
+            ));
+            weights_vec.push(raw_f32(
+                &ctx,
+                &format!("{stem}.attn_k_norm.weight"),
+                &ones_hd,
+            ));
+        }
+    }
+    let loaded = CudaWeights::from_weights(weights_vec).unwrap();
+
+    let mut batched = LoopStep::open_model(ctx.clone(), &loaded, &model, routing, CEILING_ROWS)
+        .expect("open default-on g4 Int8G32 step");
+    let f16_step =
+        LoopStep::open_model_with_kv(ctx.clone(), &loaded, &model, routing, CEILING_ROWS, false)
+            .expect("open explicit f16 step");
+    assert_eq!(batched.kv_format_label(), "int8-g32");
+    assert_eq!(f16_step.kv_format_label(), "f16");
+    assert_ne!(batched.prefix_path(), f16_step.prefix_path());
+    assert!(batched.numeric_path().starts_with("kv int8-g32"));
+    assert!(f16_step.numeric_path().starts_with("kv f16"));
+    assert!(batched.can_batch_window());
+    assert!(!f16_step.can_batch_window());
+    drop(f16_step);
+
+    let mut seq =
+        LoopStep::open_model_with_kv(ctx.clone(), &loaded, &model, routing, CEILING_ROWS, true)
+            .expect("open sequential reference g4 Int8G32 step");
+
+    let mut embed_table = vec![0.0_f32; VOCAB * HIDDEN];
+    let mut rng = 0xCAFE_4444_0001_u64;
+    for v in &mut embed_table {
+        *v = 0.25 * lcg_f32(&mut rng);
+    }
+    let gather = |toks: &[u32]| -> Vec<f32> {
+        let mut out = Vec::with_capacity(toks.len() * HIDDEN);
+        for &t in toks {
+            let base = (t as usize) * HIDDEN;
+            out.extend_from_slice(&embed_table[base..base + HIDDEN]);
+        }
+        out
+    };
+
+    // Three live concurrent sessions with distinct prompt lengths crossing 64-key tile boundaries.
+    let prompts: [Vec<u32>; 3] = [
+        (0..71u32).map(|i| (i * 7 + 3) % (VOCAB as u32)).collect(),
+        (0..135u32).map(|i| (i * 11 + 5) % (VOCAB as u32)).collect(),
+        (0..205u32)
+            .map(|i| (i * 19 + 13) % (VOCAB as u32))
+            .collect(),
+    ];
+    let mut parts_b = [
+        batched.new_part(256).unwrap(),
+        batched.new_part(256).unwrap(),
+        batched.new_part(256).unwrap(),
+    ];
+    let mut parts_s = [
+        seq.new_part(256).unwrap(),
+        seq.new_part(256).unwrap(),
+        seq.new_part(256).unwrap(),
+    ];
+    for i in 0..3 {
+        let emb = gather(&prompts[i]);
+        batched.swap_part(&mut parts_b[i]);
+        batched.prefill(&emb, 0).unwrap();
+        batched.swap_part(&mut parts_b[i]);
+        parts_b[i].fed = prompts[i].len();
+
+        seq.swap_part(&mut parts_s[i]);
+        seq.prefill(&emb, 0).unwrap();
+        seq.swap_part(&mut parts_s[i]);
+        parts_s[i].fed = prompts[i].len();
+    }
+    // Exercise dynamic grow_part on live Int8G32 group=4 sessions before batched decode.
+    batched.grow_part(&mut parts_b[1], CEILING_ROWS).unwrap();
+    batched.grow_part(&mut parts_b[2], CEILING_ROWS).unwrap();
+    seq.grow_part(&mut parts_s[1], CEILING_ROWS).unwrap();
+    seq.grow_part(&mut parts_s[2], CEILING_ROWS).unwrap();
+
+    // Run 8 decode steps comparing batched WindowWalk (`step_parts_drawn`) against sequential
+    // per-session decode with CUDA Graph capture + replay (`decode`).
+    let greedy = Sampler::new(SamplingParams::greedy(), 0);
+    let mut cur = [17u32, 42u32, 99u32];
+    for step_idx in 0..8usize {
+        let [p0, p1, p2] = &mut parts_b;
+        let drawn_b = batched
+            .step_parts_drawn(
+                &mut [p0, p1, p2],
+                &cur,
+                &[&greedy, &greedy, &greedy],
+                VOCAB,
+                |t| Ok(gather(t)),
+            )
+            .expect("batched g4 Int8G32 step_parts_drawn");
+
+        let mut drawn_s = Vec::with_capacity(3);
+        for i in 0..3 {
+            let emb = gather(&[cur[i]]);
+            let pos = parts_s[i].fed;
+            seq.swap_part(&mut parts_s[i]);
+            seq.decode(&emb, pos).expect("sequential g4 decode + graph");
+            let logits = drain_row(&ctx, &seq);
+            seq.swap_part(&mut parts_s[i]);
+            parts_s[i].fed = pos + 1;
+            let next_tok = logits[..VOCAB]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(idx, _)| idx as u32)
+                .unwrap();
+            drawn_s.push(next_tok);
+        }
+        assert_eq!(
+            drawn_b, drawn_s,
+            "g4 Int8G32 batched WindowWalk diverged from sequential graph decode at step {step_idx}"
+        );
+        cur = [drawn_b[0], drawn_b[1], drawn_b[2]];
+    }
+    eprintln!(
+        "loopstep_group4_q8_batched_window: 3 live sessions x 8 steps matched sequential graph decode bit-identically"
+    );
 }

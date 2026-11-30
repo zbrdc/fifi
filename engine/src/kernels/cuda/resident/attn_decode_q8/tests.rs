@@ -338,7 +338,7 @@ fn value(codes: &[i8], scales: &[u16], cell: usize, dim: usize, head: usize, spe
 
 fn reference(p: &Problem, t: usize, h: usize) -> Vec<f64> {
     let s = &p.spec;
-    let (d, kvh) = (s.head_dim, h / GROUP);
+    let (d, kvh) = (s.head_dim, h / (s.n_head / s.n_kv_head));
     let q = &p.q[(t * s.n_head + h) * d..][..d];
     let cells: Vec<usize> = s.visible(t).map(|pos| s.cell_of(pos)).collect();
     let dot = |cell: usize| -> f64 {
@@ -2695,5 +2695,322 @@ fn attn_decode_q8_peak_d256_matches_f64_across_edge_cases() {
     println!(
         "peak_d256_edge_cases: worst_f64_rel_err={worst:e} ({} cases)",
         results.len()
+    );
+}
+
+#[test]
+fn attn_decode_q8_group4_parity_boundaries_ring_and_graph_replay() {
+    use super::attn_q8_part_bytes_for;
+    use crate::kernels::cuda::CapturePlan;
+
+    if !testkit::device_present("attn_decode_q8_group4_parity_boundaries_ring_and_graph_replay") {
+        return;
+    }
+
+    let rig = Rig::new().expect("cuda rig");
+    let q8_split = AttnSplit {
+        max_splits: 64,
+        min_keys: 64,
+    };
+    let run_g4 = |p: &Problem| -> Result<Vec<f32>, EngError> {
+        let (ctx, s) = (&rig.ctx, &p.spec);
+        let part_len = attn_q8_part_bytes_for(s.m, s.n_head, s.head_dim, s.split.max_splits)?;
+        let out_len = s.m * s.n_head * s.head_dim * 4;
+        let q = upload_f32(ctx, &p.q)?;
+        let proj = s.gate.then(|| upload_f32(ctx, &p.proj)).transpose()?;
+        let k_codes = upload_bytes(ctx, &le_i8(&p.k_codes))?;
+        let k_scales = upload_bytes(ctx, &le16(&p.k_scales))?;
+        let v_codes = upload_bytes(ctx, &le_i8(&p.v_codes))?;
+        let v_scales = upload_bytes(ctx, &le16(&p.v_scales))?;
+        let kv_len = upload_bytes(ctx, &s.kv_len.to_le_bytes())?;
+        let part = upload_filled(ctx, 0xFF, part_len)?;
+        let out = upload_filled(ctx, 0xFF, out_len)?;
+        ctx.attn_decode_q8(
+            &rig.stream,
+            AttnDecodeQ8Call {
+                shape: s.shape(),
+                span: s.span(),
+                split: s.split,
+                scale: s.scale(),
+                q: q.range(0, q.bytes())?,
+                proj: proj.as_ref().map(|b| b.range(0, b.bytes())).transpose()?,
+                k_codes: k_codes.range(0, k_codes.bytes())?,
+                k_scales: k_scales.range(0, k_scales.bytes())?,
+                v_codes: v_codes.range(0, v_codes.bytes())?,
+                v_scales: v_scales.range(0, v_scales.bytes())?,
+                kv_len: kv_len.range(0, 4)?,
+                part: part.range(0, part_len)?,
+                out: out.range(0, out_len)?,
+            },
+        )?;
+        rig.stream.synchronize()?;
+        Ok(testkit::floats(&read_bytes(ctx, &out, out_len)?))
+    };
+
+    // 1. Head dims 128 and 256 across m=1..5, 7, tile boundaries (63/64/65), split boundaries
+    //    (4095/4096/4097), gate on/off, and ring-buffer wrap.
+    let cases = [
+        ("g4 d256 m1 kv1", 4, 16, 256, 1, 1, 64, 0, 0, true),
+        ("g4 d256 m1 kv64", 4, 16, 256, 1, 64, 128, 0, 0, true),
+        ("g4 d256 m2 kv63", 4, 16, 256, 2, 63, 128, 0, 0, true),
+        ("g4 d256 m3 kv64", 4, 16, 256, 3, 64, 128, 0, 0, true),
+        ("g4 d256 m4 kv65", 4, 16, 256, 4, 65, 128, 0, 0, true),
+        ("g4 d256 m5 kv255", 4, 16, 256, 5, 255, 320, 0, 0, false),
+        ("g4 d256 m7 kv191", 4, 16, 256, 7, 191, 256, 0, 0, true),
+        (
+            "g4 d256 m4 split 4095",
+            4,
+            16,
+            256,
+            4,
+            4095,
+            4200,
+            0,
+            0,
+            true,
+        ),
+        (
+            "g4 d256 m4 split 4096",
+            4,
+            16,
+            256,
+            4,
+            4096,
+            4200,
+            0,
+            0,
+            true,
+        ),
+        (
+            "g4 d256 m5 split 4096",
+            4,
+            16,
+            256,
+            5,
+            4096,
+            4200,
+            0,
+            0,
+            true,
+        ),
+        ("g4 d128 m1 kv65", 4, 16, 128, 1, 65, 128, 0, 0, true),
+        ("g4 d128 m4 kv255", 4, 16, 128, 4, 255, 320, 0, 0, true),
+        (
+            "g4 d128 m5 split 4096",
+            4,
+            16,
+            128,
+            5,
+            4096,
+            4200,
+            0,
+            0,
+            false,
+        ),
+        (
+            "g4 d256 ring wrap m4",
+            4,
+            16,
+            256,
+            4,
+            250,
+            128,
+            96,
+            128,
+            true,
+        ),
+        (
+            "g4 d128 ring wrap m3",
+            4,
+            16,
+            128,
+            3,
+            210,
+            128,
+            80,
+            128,
+            true,
+        ),
+    ];
+    let mut worst_all = 0.0f64;
+    for &(label, n_kv, n_h, hd, m, kv_len, cells, window, ring, gate) in &cases {
+        let spec = Spec {
+            m,
+            n_head: n_h,
+            n_kv_head: n_kv,
+            head_dim: hd,
+            cells,
+            kv_len,
+            window,
+            ring,
+            split: q8_split,
+            gate,
+            qsd: 0.7,
+        };
+        let p = problem(&spec, false);
+        let out = run_g4(&p).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let heads: Vec<usize> = (0..n_h).collect();
+        let (err, nf) = worst_error(&p, &out, &heads);
+        assert!(nf.is_none(), "{label}: non-finite output at {nf:?}");
+        assert!(err <= E3, "{label}: rel err {err:e} > E3 ({E3:e})");
+        worst_all = worst_all.max(err);
+    }
+
+    // 2. Exact bit-for-bit equality between multi-row m=4 and sequential m=1 across tile & split
+    //    boundaries (`kv_len = 64` and `kv_len = 4096`).
+    for &boundary_kv in &[64i32, 4096i32] {
+        let base_spec = Spec {
+            m: 4,
+            n_head: 16,
+            n_kv_head: 4,
+            head_dim: 256,
+            cells: boundary_kv as usize + 16,
+            kv_len: boundary_kv,
+            window: 0,
+            ring: 0,
+            split: q8_split,
+            gate: true,
+            qsd: 0.7,
+        };
+        let multi_p = problem(&base_spec, false);
+        let multi_out = run_g4(&multi_p).expect("multi m=4");
+        let row_elems = base_spec.n_head * base_spec.head_dim;
+        let ld = base_spec.ld();
+        for t in 0..4usize {
+            let single_p = Problem {
+                spec: Spec {
+                    m: 1,
+                    kv_len: boundary_kv + t as i32,
+                    ..base_spec.clone()
+                },
+                q: multi_p.q[t * row_elems..(t + 1) * row_elems].to_vec(),
+                proj: multi_p.proj[t * ld..(t + 1) * ld].to_vec(),
+                k_codes: multi_p.k_codes.clone(),
+                k_scales: multi_p.k_scales.clone(),
+                v_codes: multi_p.v_codes.clone(),
+                v_scales: multi_p.v_scales.clone(),
+            };
+            let solo_out = run_g4(&single_p).expect("solo m=1");
+            let multi_row = &multi_out[t * row_elems..(t + 1) * row_elems];
+            let m_bits: Vec<u32> = multi_row.iter().map(|v| v.to_bits()).collect();
+            let s_bits: Vec<u32> = solo_out.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                m_bits, s_bits,
+                "g4 m=4 row {t} diverged from m=1 at boundary kv_len={boundary_kv}"
+            );
+        }
+    }
+
+    // 3. Invalid kv_len (=0) writes NaN cleanly without latching CUDA errors.
+    {
+        let bad_spec = Spec {
+            m: 2,
+            n_head: 16,
+            n_kv_head: 4,
+            head_dim: 256,
+            cells: 64,
+            kv_len: 0,
+            window: 0,
+            ring: 0,
+            split: q8_split,
+            gate: true,
+            qsd: 0.7,
+        };
+        let bad_p = problem(&bad_spec, true);
+        let out = run_g4(&bad_p).expect("invalid kv_len launches cleanly");
+        assert!(out.iter().all(|v| v.is_nan()), "expected NaN for kv_len=0");
+    }
+
+    // 4. Bit-identical CUDA Graph capture + replay across m=1..=5 with dynamic kv_len update.
+    for m in 1..=5usize {
+        let s = Spec {
+            m,
+            n_head: 16,
+            n_kv_head: 4,
+            head_dim: 256,
+            cells: 512,
+            kv_len: 120,
+            window: 0,
+            ring: 0,
+            split: q8_split,
+            gate: true,
+            qsd: 0.7,
+        };
+        let p = problem(&s, true);
+        let ctx = &rig.ctx;
+        let part_len =
+            attn_q8_part_bytes_for(s.m, s.n_head, s.head_dim, s.split.max_splits).unwrap();
+        let out_len = s.m * s.n_head * s.head_dim * 4;
+        let q = upload_f32(ctx, &p.q).unwrap();
+        let proj = upload_f32(ctx, &p.proj).unwrap();
+        let k_codes = upload_bytes(ctx, &le_i8(&p.k_codes)).unwrap();
+        let k_scales = upload_bytes(ctx, &le16(&p.k_scales)).unwrap();
+        let v_codes = upload_bytes(ctx, &le_i8(&p.v_codes)).unwrap();
+        let v_scales = upload_bytes(ctx, &le16(&p.v_scales)).unwrap();
+        let kv_len = upload_bytes(ctx, &120i32.to_le_bytes()).unwrap();
+        let part = upload_filled(ctx, 0xFF, part_len).unwrap();
+        let out = upload_filled(ctx, 0xFF, out_len).unwrap();
+
+        let run_once = || -> Result<(), EngError> {
+            ctx.attn_decode_q8(
+                &rig.stream,
+                AttnDecodeQ8Call {
+                    shape: s.shape(),
+                    span: s.span(),
+                    split: s.split,
+                    scale: s.scale(),
+                    q: whole(&q)?,
+                    proj: Some(whole(&proj)?),
+                    k_codes: whole(&k_codes)?,
+                    k_scales: whole(&k_scales)?,
+                    v_codes: whole(&v_codes)?,
+                    v_scales: whole(&v_scales)?,
+                    kv_len: kv_len.range(0, 4)?,
+                    part: part.range(0, part_len)?,
+                    out: out.range(0, out_len)?,
+                },
+            )
+        };
+
+        let (graph, ()) = ctx
+            .capture(
+                &rig.stream,
+                CapturePlan {
+                    pins: &[],
+                    holds: Vec::new(),
+                },
+                run_once,
+            )
+            .expect("capture attn_decode_q8 g4");
+
+        // Replay at kv_len=120 and at updated kv_len=310, comparing bit-for-bit with eager.
+        for &klen in &[120i32, 310i32] {
+            kv_len
+                .write_at(&rig.stream, 0, &klen.to_le_bytes())
+                .expect("update kv_len");
+            out.write_at(&rig.stream, 0, &vec![0xFFu8; out_len])
+                .expect("poison out");
+            graph.launch(&rig.stream).expect("replay graph");
+            rig.stream.synchronize().expect("sync replay");
+            let graph_out = testkit::floats(&read_bytes(ctx, &out, out_len).unwrap());
+
+            out.write_at(&rig.stream, 0, &vec![0xFFu8; out_len])
+                .expect("poison out");
+            run_once().expect("eager call");
+            rig.stream.synchronize().expect("sync eager");
+            let eager_out = testkit::floats(&read_bytes(ctx, &out, out_len).unwrap());
+
+            let g_bits: Vec<u32> = graph_out.iter().map(|v| v.to_bits()).collect();
+            let e_bits: Vec<u32> = eager_out.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                g_bits, e_bits,
+                "g4 CUDA Graph replay mismatch for m={m} kv_len={klen}"
+            );
+        }
+    }
+
+    eprintln!(
+        "attn_decode_q8_group4: all {} cases + split-boundary bit-exactness + graph replay (m=1..5) passed (worst rel err={worst_all:e})",
+        cases.len()
     );
 }

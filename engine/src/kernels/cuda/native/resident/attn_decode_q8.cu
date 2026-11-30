@@ -161,6 +161,27 @@ __device__ inline float reduce8(const float (&a)[8], int lane, int &head) {
     return d;
 }
 
+// Reduces four per-lane partial sums (one per query head, G = 4) over the 32 lanes with 6 shuffles
+// in fixed order: lane l with (l & 7) == 0 holds the full sum of head
+// ((l >> 4) & 1) * 2 + ((l >> 3) & 1).
+__device__ inline float reduce4(const float (&a)[4], int lane, int &head) {
+    const unsigned full = 0xffffffffu;
+    const bool h16 = lane & 16, h8 = lane & 8;
+    float b[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float keep = h16 ? a[i + 2] : a[i], give = h16 ? a[i] : a[i + 2];
+        b[i] = keep + __shfl_xor_sync(full, give, 16);
+    }
+    const float keep = h8 ? b[1] : b[0], give = h8 ? b[0] : b[1];
+    float d = keep + __shfl_xor_sync(full, give, 8);
+    d += __shfl_xor_sync(full, d, 4);
+    d += __shfl_xor_sync(full, d, 2);
+    d += __shfl_xor_sync(full, d, 1);
+    head = (h16 ? 2 : 0) + (h8 ? 1 : 0);
+    return d;
+}
+
 template <int D, bool kMany = false>
 __global__ void __launch_bounds__(256) attn_q8_part_k(Args a) {
     constexpr int G = kGroup, NCH = D / 128;  // chunks of 4 dims per lane: 2 (D 256) or 1 (D 128)
@@ -1297,6 +1318,563 @@ __global__ void __launch_bounds__(D) attn_q8_combine_k(Args a) {
     *o = (A / L) * sig;
 }
 
+// Dedicated GQA group=4 split-KV Int8G32 kernels (leaves every group=8 kernel untouched).
+// Supports head_dim 128 and 256, linear and ring/window caches, single-sequence and many-rows.
+template <int D, bool kMany = false>
+__global__ void __launch_bounds__(256, 2) attn_q8_g4_part_k(Args a) {
+    constexpr int G = 4, NCH = D / 128;
+    static_assert(D == 128 || D == 256, "head_dim 128 or 256");
+    __shared__ float s_sc[G][kTile + 1];
+    __shared__ __align__(16) float s_p[kTile][G];
+    __shared__ float s_corr[G];
+    const int s = blockIdx.x, kvh = blockIdx.y, t = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const RowView rw = row_of<kMany>(a, t);
+    const int kv_len = rw.kv_len;
+    if (!kv_ok<kMany>(a, kv_len, rw.cells)) {
+        return;
+    }
+    const int n_keys = kMany ? kv_len : kv_len + t;
+    int first, count;
+    visible(a, n_keys, first, count);
+    int chunk, n_active;
+    split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
+    if (s >= n_active) {
+        return;
+    }
+    const int k_begin = s * chunk, k_end = min(count, k_begin + chunk);
+    const int groups = D / kQuant;
+    const size_t code_stride = (size_t)rw.cells * D;
+    const size_t scale_stride = (size_t)rw.cells * groups;
+    const bool own = tid < D;
+
+    float4 qv[G][2];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const float *qh = a.q + ((size_t)t * a.n_head + (size_t)kvh * G + g) * D;
+#pragma unroll
+        for (int c = 0; c < NCH; ++c) {
+            qv[g][c] = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
+            qv[g][c].x *= a.scale; qv[g][c].y *= a.scale;
+            qv[g][c].z *= a.scale; qv[g][c].w *= a.scale;
+        }
+    }
+    float acc[G] = {0.f, 0.f, 0.f, 0.f};
+    float m_run = -INFINITY, l_run = 0.f;
+
+    const signed char *vcol = rw.v_codes + (size_t)kvh * code_stride + tid;
+    const unsigned short *vrow =
+        rw.v_scales + (size_t)kvh * scale_stride + (tid / kQuant);
+
+    for (int base = k_begin; base < k_end; base += kTile) {
+        const int nvalid = min(kTile, k_end - base);
+#pragma unroll
+        for (int i = 0; i < kTile / 8; ++i) {
+            const int j = warp + 8 * i;
+            if (j < nvalid) {
+                const int cell_idx = cache_cell(a, first, base + j);
+                const signed char *kc =
+                    rw.k_codes + (size_t)kvh * code_stride + (size_t)cell_idx * D;
+                const unsigned short *ks =
+                    rw.k_scales + (size_t)kvh * scale_stride + (size_t)cell_idx * groups;
+                float kf[8];
+#pragma unroll
+                for (int c = 0; c < NCH; ++c) {
+                    const float sv = h2f(ks[4 * c + (lane >> 3)]);
+                    const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
+                    kf[4 * c] = sv * (float)(signed char)(word & 0xff);
+                    kf[4 * c + 1] = sv * (float)(signed char)((word >> 8) & 0xff);
+                    kf[4 * c + 2] = sv * (float)(signed char)((word >> 16) & 0xff);
+                    kf[4 * c + 3] = sv * (float)(signed char)((word >> 24) & 0xff);
+                }
+                float dots[G];
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    float p = qv[g][0].x * kf[0];
+                    p = fmaf(qv[g][0].y, kf[1], p);
+                    p = fmaf(qv[g][0].z, kf[2], p);
+                    p = fmaf(qv[g][0].w, kf[3], p);
+#pragma unroll
+                    for (int c = 1; c < NCH; ++c) {
+                        p = fmaf(qv[g][c].x, kf[4 * c], p);
+                        p = fmaf(qv[g][c].y, kf[4 * c + 1], p);
+                        p = fmaf(qv[g][c].z, kf[4 * c + 2], p);
+                        p = fmaf(qv[g][c].w, kf[4 * c + 3], p);
+                    }
+                    dots[g] = p;
+                }
+                int head;
+                const float sum = reduce4(dots, lane, head);
+                if ((lane & 7) == 0) {
+                    s_sc[head][j] = sum;
+                }
+            }
+        }
+        __syncthreads();
+        if (warp < G) {
+            float m_new = m_run;
+            for (int half = 0; half < kTile / 32; ++half) {
+                const int j = half * 32 + lane;
+                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
+                m_new = fmaxf(m_new, warp_max_a(sc));
+            }
+            const float corr = expf(m_run - m_new);
+            float psum = 0.f;
+            for (int half = 0; half < kTile / 32; ++half) {
+                const int j = half * 32 + lane;
+                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
+                const float p = j < nvalid ? expf(sc - m_new) : 0.f;
+                psum += p;
+                s_p[j][warp] = p;
+            }
+            l_run = l_run * corr + warp_sum_a(psum);
+            m_run = m_new;
+            if (lane == 0) {
+                s_corr[warp] = corr;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            acc[g] *= s_corr[g];
+        }
+#pragma unroll 1
+        for (int first_j = 0; first_j < kTile; first_j += 8) {
+            float values[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int j = first_j + i;
+                values[i] = 0.f;
+                if (own && j < nvalid) {
+                    const int row = cache_cell(a, first, base + j);
+                    values[i] = h2f(vrow[(size_t)row * groups]) *
+                                (float)vcol[(size_t)row * D];
+                }
+            }
+            if (own) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int j = first_j + i;
+                    const float v = values[i];
+                    const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
+                    acc[0] = fmaf(pa.x, v, acc[0]);
+                    acc[1] = fmaf(pa.y, v, acc[1]);
+                    acc[2] = fmaf(pa.z, v, acc[2]);
+                    acc[3] = fmaf(pa.w, v, acc[3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const size_t cell = ((size_t)t * a.n_kv_head + kvh) * a.max_splits + s;
+    const size_t n_cells = (size_t)a.m * a.n_kv_head * a.max_splits;
+    float *ml = a.part + cell * G * 2;
+    float *ac = a.part + n_cells * G * 2 + cell * G * D;
+    if (warp < G && lane == 0) {
+        ml[warp * 2] = m_run;
+        ml[warp * 2 + 1] = l_run;
+    }
+    if (own) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            ac[(size_t)g * D + tid] = acc[g];
+        }
+    }
+}
+
+// Multi-row shared-KV Int8G32 part kernel for GQA group=4 (linear full-history verification
+// windows m = 2..5). Loads each 64-key int8 K/V tile once from HBM and scores/accumulates all M
+// causal rows; falls back to per-token exact split_plan when kv_len crosses a chunk-size step so
+// outputs remain bit-identical to sequential m=1 execution across every split boundary.
+template <int D, int M>
+__global__ void __launch_bounds__(256, 2) attn_q8_g4_multi_part_k(Args a) {
+    constexpr int G = 4, NCH = D / 128;
+    static_assert(D == 128 || D == 256, "head_dim 128 or 256");
+    static_assert(M >= 2 && M <= 5, "multi-row M in 2..5");
+    __shared__ __align__(16) float s_q[M][G][D];
+    __shared__ float s_sc[G][kTile + 1];
+    __shared__ __align__(16) float s_p[M][kTile][G];
+    __shared__ float s_corr[M][G];
+    const int s = blockIdx.x, kvh = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int kv_len = *a.kv_len;
+    if (!kv_ok<false>(a, kv_len, a.cells)) {
+        return;
+    }
+    int chunk0, n_active0, chunk_last, n_active_last;
+    split_plan(kv_len, a.max_splits, a.min_keys, chunk0, n_active0);
+    split_plan(kv_len + M - 1, a.max_splits, a.min_keys, chunk_last, n_active_last);
+    const int groups = D / kQuant;
+    const size_t code_stride = (size_t)a.cells * D;
+    const size_t scale_stride = (size_t)a.cells * groups;
+    const bool own = tid < D;
+    const signed char *vcol = a.v_codes + (size_t)kvh * code_stride + tid;
+    const unsigned short *vrow =
+        a.v_scales + (size_t)kvh * scale_stride + (tid / kQuant);
+    const size_t n_cells = (size_t)a.m * a.n_kv_head * a.max_splits;
+
+    // Load pre-scaled queries for all M tokens into shared memory once.
+    if (own) {
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                const float *qh = a.q + ((size_t)t * a.n_head + (size_t)kvh * G + g) * D;
+                s_q[t][g][tid] = qh[tid] * a.scale;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (chunk0 != chunk_last) {
+        // Rare chunk-size transition boundary (<0.1% of positions): run each token with its exact
+        // m=1 split_plan so split-tree rounding matches sequential m=1 bit-for-bit.
+        for (int t = 0; t < M; ++t) {
+            int chunk_t, n_active_t;
+            split_plan(kv_len + t, a.max_splits, a.min_keys, chunk_t, n_active_t);
+            if (s >= n_active_t) {
+                continue;
+            }
+            const int k_begin = s * chunk_t;
+            const int k_end = min(kv_len + t, k_begin + chunk_t);
+            float acc[G] = {0.f, 0.f, 0.f, 0.f};
+            float m_run = -INFINITY, l_run = 0.f;
+            for (int base = k_begin; base < k_end; base += kTile) {
+                const int nvalid = min(kTile, k_end - base);
+#pragma unroll
+                for (int i = 0; i < kTile / 8; ++i) {
+                    const int j = warp + 8 * i;
+                    if (j < nvalid) {
+                        const int row = base + j;
+                        const signed char *kc =
+                            a.k_codes + (size_t)kvh * code_stride + (size_t)row * D;
+                        const unsigned short *ks =
+                            a.k_scales + (size_t)kvh * scale_stride + (size_t)row * groups;
+                        float kf[8];
+#pragma unroll
+                        for (int c = 0; c < NCH; ++c) {
+                            const float sv = h2f(ks[4 * c + (lane >> 3)]);
+                            const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
+                            kf[4 * c] = sv * (float)(signed char)(word & 0xff);
+                            kf[4 * c + 1] = sv * (float)(signed char)((word >> 8) & 0xff);
+                            kf[4 * c + 2] = sv * (float)(signed char)((word >> 16) & 0xff);
+                            kf[4 * c + 3] = sv * (float)(signed char)((word >> 24) & 0xff);
+                        }
+                        float dots[G];
+#pragma unroll
+                        for (int g = 0; g < G; ++g) {
+                            const float4 q0 =
+                                *reinterpret_cast<const float4 *>(&s_q[t][g][4 * lane]);
+                            float p = q0.x * kf[0];
+                            p = fmaf(q0.y, kf[1], p);
+                            p = fmaf(q0.z, kf[2], p);
+                            p = fmaf(q0.w, kf[3], p);
+#pragma unroll
+                            for (int c = 1; c < NCH; ++c) {
+                                const float4 qc = *reinterpret_cast<const float4 *>(
+                                    &s_q[t][g][128 * c + 4 * lane]);
+                                p = fmaf(qc.x, kf[4 * c], p);
+                                p = fmaf(qc.y, kf[4 * c + 1], p);
+                                p = fmaf(qc.z, kf[4 * c + 2], p);
+                                p = fmaf(qc.w, kf[4 * c + 3], p);
+                            }
+                            dots[g] = p;
+                        }
+                        int head;
+                        const float sum = reduce4(dots, lane, head);
+                        if ((lane & 7) == 0) {
+                            s_sc[head][j] = sum;
+                        }
+                    }
+                }
+                __syncthreads();
+                if (warp < G) {
+                    float m_new = m_run;
+                    for (int half = 0; half < kTile / 32; ++half) {
+                        const int j = half * 32 + lane;
+                        const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
+                        m_new = fmaxf(m_new, warp_max_a(sc));
+                    }
+                    const float corr = expf(m_run - m_new);
+                    float psum = 0.f;
+                    for (int half = 0; half < kTile / 32; ++half) {
+                        const int j = half * 32 + lane;
+                        const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
+                        const float p = j < nvalid ? expf(sc - m_new) : 0.f;
+                        psum += p;
+                        s_p[0][j][warp] = p;
+                    }
+                    l_run = l_run * corr + warp_sum_a(psum);
+                    m_run = m_new;
+                    if (lane == 0) {
+                        s_corr[0][warp] = corr;
+                    }
+                }
+                __syncthreads();
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    acc[g] *= s_corr[0][g];
+                }
+#pragma unroll 1
+                for (int first_j = 0; first_j < kTile; first_j += 8) {
+                    float values[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int j = first_j + i;
+                        values[i] = 0.f;
+                        if (own && j < nvalid) {
+                            const int row = base + j;
+                            values[i] = h2f(vrow[(size_t)row * groups]) *
+                                        (float)vcol[(size_t)row * D];
+                        }
+                    }
+                    if (own) {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const int j = first_j + i;
+                            const float v = values[i];
+                            const float4 pa = *reinterpret_cast<const float4 *>(&s_p[0][j][0]);
+                            acc[0] = fmaf(pa.x, v, acc[0]);
+                            acc[1] = fmaf(pa.y, v, acc[1]);
+                            acc[2] = fmaf(pa.z, v, acc[2]);
+                            acc[3] = fmaf(pa.w, v, acc[3]);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+            const size_t cell = ((size_t)t * a.n_kv_head + kvh) * a.max_splits + s;
+            float *ml = a.part + cell * G * 2;
+            float *ac = a.part + n_cells * G * 2 + cell * G * D;
+            if (warp < G && lane == 0) {
+                ml[warp * 2] = m_run;
+                ml[warp * 2 + 1] = l_run;
+            }
+            if (own) {
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    ac[(size_t)g * D + tid] = acc[g];
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    if (s >= n_active_last) {
+        return;
+    }
+    const int k_begin = s * chunk0;
+    const int k_end_max = min(kv_len + M - 1, k_begin + chunk0);
+    float acc[M][G];
+    float m_run[M], l_run[M];
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        m_run[t] = -INFINITY;
+        l_run[t] = 0.f;
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            acc[t][g] = 0.f;
+        }
+    }
+
+    for (int base = k_begin; base < k_end_max; base += kTile) {
+        const int nvalid_max = min(kTile, k_end_max - base);
+        // Load K once per tile key, score all M tokens against it, and update each token's softmax.
+        // We compute scores/softmax token-by-token? No: score all M tokens while kf[8] is live in
+        // registers, storing into s_p[t][j][head] temporarily as scores, then softmax in place!
+#pragma unroll
+        for (int i = 0; i < kTile / 8; ++i) {
+            const int j = warp + 8 * i;
+            if (j < nvalid_max) {
+                const int row = base + j;
+                const signed char *kc =
+                    a.k_codes + (size_t)kvh * code_stride + (size_t)row * D;
+                const unsigned short *ks =
+                    a.k_scales + (size_t)kvh * scale_stride + (size_t)row * groups;
+                float kf[8];
+#pragma unroll
+                for (int c = 0; c < NCH; ++c) {
+                    const float sv = h2f(ks[4 * c + (lane >> 3)]);
+                    const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
+                    kf[4 * c] = sv * (float)(signed char)(word & 0xff);
+                    kf[4 * c + 1] = sv * (float)(signed char)((word >> 8) & 0xff);
+                    kf[4 * c + 2] = sv * (float)(signed char)((word >> 16) & 0xff);
+                    kf[4 * c + 3] = sv * (float)(signed char)((word >> 24) & 0xff);
+                }
+#pragma unroll
+                for (int t = 0; t < M; ++t) {
+                    if (row < kv_len + t) {
+                        float dots[G];
+#pragma unroll
+                        for (int g = 0; g < G; ++g) {
+                            const float4 q0 =
+                                *reinterpret_cast<const float4 *>(&s_q[t][g][4 * lane]);
+                            float p = q0.x * kf[0];
+                            p = fmaf(q0.y, kf[1], p);
+                            p = fmaf(q0.z, kf[2], p);
+                            p = fmaf(q0.w, kf[3], p);
+#pragma unroll
+                            for (int c = 1; c < NCH; ++c) {
+                                const float4 qc = *reinterpret_cast<const float4 *>(
+                                    &s_q[t][g][128 * c + 4 * lane]);
+                                p = fmaf(qc.x, kf[4 * c], p);
+                                p = fmaf(qc.y, kf[4 * c + 1], p);
+                                p = fmaf(qc.z, kf[4 * c + 2], p);
+                                p = fmaf(qc.w, kf[4 * c + 3], p);
+                            }
+                            dots[g] = p;
+                        }
+                        int head;
+                        const float sum = reduce4(dots, lane, head);
+                        if ((lane & 7) == 0) {
+                            s_p[t][j][head] = sum;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        // Phase 2: online softmax in place for each token t (warps 0..3 own heads 0..3).
+        if (warp < G) {
+#pragma unroll
+            for (int t = 0; t < M; ++t) {
+                const int k_end_t = min(kv_len + t, k_begin + chunk0);
+                const int nvalid_t = max(0, min(kTile, k_end_t - base));
+                if (nvalid_t == 0) {
+                    if (lane == 0) {
+                        s_corr[t][warp] = 1.f;
+                    }
+                    for (int half = 0; half < kTile / 32; ++half) {
+                        s_p[t][half * 32 + lane][warp] = 0.f;
+                    }
+                    continue;
+                }
+                float m_new = m_run[t];
+                for (int half = 0; half < kTile / 32; ++half) {
+                    const int j = half * 32 + lane;
+                    const float sc = j < nvalid_t ? s_p[t][j][warp] : -INFINITY;
+                    m_new = fmaxf(m_new, warp_max_a(sc));
+                }
+                const float corr = expf(m_run[t] - m_new);
+                float psum = 0.f;
+                for (int half = 0; half < kTile / 32; ++half) {
+                    const int j = half * 32 + lane;
+                    const float sc = j < nvalid_t ? s_p[t][j][warp] : -INFINITY;
+                    const float p = j < nvalid_t ? expf(sc - m_new) : 0.f;
+                    psum += p;
+                    s_p[t][j][warp] = p;
+                }
+                l_run[t] = l_run[t] * corr + warp_sum_a(psum);
+                m_run[t] = m_new;
+                if (lane == 0) {
+                    s_corr[t][warp] = corr;
+                }
+            }
+        }
+        __syncthreads();
+        // Phase 3: load V ONCE per key in 8-key batches and accumulate across all M tokens.
+#pragma unroll
+        for (int t = 0; t < M; ++t) {
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                acc[t][g] *= s_corr[t][g];
+            }
+        }
+#pragma unroll 1
+        for (int first_j = 0; first_j < kTile; first_j += 8) {
+            float values[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int j = first_j + i;
+                values[i] = 0.f;
+                if (own && j < nvalid_max) {
+                    const int row = base + j;
+                    values[i] = h2f(vrow[(size_t)row * groups]) *
+                                (float)vcol[(size_t)row * D];
+                }
+            }
+            if (own) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int j = first_j + i;
+                    const float v = values[i];
+#pragma unroll
+                    for (int t = 0; t < M; ++t) {
+                        const float4 pa = *reinterpret_cast<const float4 *>(&s_p[t][j][0]);
+                        acc[t][0] = fmaf(pa.x, v, acc[t][0]);
+                        acc[t][1] = fmaf(pa.y, v, acc[t][1]);
+                        acc[t][2] = fmaf(pa.z, v, acc[t][2]);
+                        acc[t][3] = fmaf(pa.w, v, acc[t][3]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int t = 0; t < M; ++t) {
+        const int n_active_t = (kv_len + t + chunk0 - 1) / chunk0;
+        if (s >= n_active_t) {
+            continue;
+        }
+        const size_t cell = ((size_t)t * a.n_kv_head + kvh) * a.max_splits + s;
+        float *ml = a.part + cell * G * 2;
+        float *ac = a.part + n_cells * G * 2 + cell * G * D;
+        if (warp < G && lane == 0) {
+            ml[warp * 2] = m_run[t];
+            ml[warp * 2 + 1] = l_run[t];
+        }
+        if (own) {
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                ac[(size_t)g * D + tid] = acc[t][g];
+            }
+        }
+    }
+}
+
+template <int D, bool kMany = false>
+__global__ void __launch_bounds__(D) attn_q8_g4_combine_k(Args a) {
+    constexpr int G = 4;
+    __shared__ float s_w[kMaxSplits], s_l[kMaxSplits], s_red[D / 32];
+    const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    const int kvh = h / G, g = h % G;
+    float *o = a.out + ((size_t)t * a.n_head + h) * D + d;
+    const RowView rw = row_of<kMany>(a, t);
+    const int kv_len = rw.kv_len;
+    if (!kv_ok<kMany>(a, kv_len, rw.cells)) {
+        *o = __int_as_float(0x7fc00000);
+        return;
+    }
+    const int n_keys = kMany ? kv_len : kv_len + t;
+    int first, count;
+    visible(a, n_keys, first, count);
+    int chunk, n_active;
+    split_plan(count, a.max_splits, a.min_keys, chunk, n_active);
+    const size_t n_cells = (size_t)a.m * a.n_kv_head * a.max_splits;
+    const size_t cell0 = ((size_t)t * a.n_kv_head + kvh) * a.max_splits;
+    const float *ml = a.part + (cell0 * G + g) * 2;
+    const float *ac = a.part + n_cells * G * 2 + (cell0 * G + g) * D + d;
+    const size_t ml_step = (size_t)G * 2, ac_step = (size_t)G * D;
+    float M = inference::attn_split_max<D>(d, n_active, ml, ml_step, s_l, s_red);
+    if (a.sinks != nullptr) {
+        M = fmaxf(M, a.sinks[h]);
+    }
+    if (d < n_active) {
+        s_w[d] = expf(ml[d * ml_step] - M);
+    }
+    __syncthreads();
+    const float l_init = a.sinks == nullptr ? 0.f : expf(a.sinks[h] - M);
+    float L, A;
+    inference::attn_split_sum(n_active, l_init, s_w, s_l, ac, ac_step, L, A);
+    const float sig = a.proj == NULL
+                          ? 1.f
+                          : 1.f / (1.f + expf(-a.proj[(size_t)t * a.ld + (size_t)h * 2 * D + D + d]));
+    *o = (A / L) * sig;
+}
+
 bool aligned_to(const void *p, size_t n) { return ((uintptr_t)p % n) == 0; }
 
 bool valid(const inference_cuda_attn_decode_q8_args *a) {
@@ -1314,8 +1892,9 @@ bool valid(const inference_cuda_attn_decode_q8_args *a) {
                          (a->ring == 0 || (a->window > 0 && ring_fits &&
                                            (long long)a->ring >= (long long)a->window + a->m - 1));
     const bool scale_ok = a->scale > 0.f && a->scale < 1e30f;
+    const bool group_ok = a->n_head == a->n_kv_head * kGroup || a->n_head == a->n_kv_head * 4;
     return d_ok && gate_ok && ring_ok && a->m >= 1 && a->m <= kMaxM && a->n_kv_head >= 1 &&
-           a->n_kv_head <= 64 && a->n_head == a->n_kv_head * kGroup && a->cells >= 1 &&
+           a->n_kv_head <= 64 && group_ok && a->cells >= 1 &&
            a->max_splits >= 1 && a->max_splits <= kMaxSplits && a->min_keys >= kTile &&
            a->min_keys % kTile == 0 && a->min_keys <= (1 << 20) &&
            scale_ok && aligned_to(a->q, 16) && (a->proj == NULL || aligned_to(a->proj, 4)) &&
@@ -1504,6 +2083,33 @@ Failure enqueue(const Args &a, cudaStream_t s) {
     return failure;
 }
 
+template <int D, bool kMany = false>
+Failure enqueue_g4(const Args &a, cudaStream_t s) {
+    Failure failure;
+    if constexpr (!kMany) {
+        const bool multi_ok = a.ring == 0 && a.window == 0;
+        if (multi_ok && a.m == 2) {
+            attn_q8_g4_multi_part_k<D, 2><<<dim3(a.max_splits, a.n_kv_head), 256, 0, s>>>(a);
+        } else if (multi_ok && a.m == 3) {
+            attn_q8_g4_multi_part_k<D, 3><<<dim3(a.max_splits, a.n_kv_head), 256, 0, s>>>(a);
+        } else if (multi_ok && a.m == 4) {
+            attn_q8_g4_multi_part_k<D, 4><<<dim3(a.max_splits, a.n_kv_head), 256, 0, s>>>(a);
+        } else if (multi_ok && a.m == 5) {
+            attn_q8_g4_multi_part_k<D, 5><<<dim3(a.max_splits, a.n_kv_head), 256, 0, s>>>(a);
+        } else {
+            attn_q8_g4_part_k<D, false><<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
+        }
+    } else {
+        attn_q8_g4_part_k<D, true><<<dim3(a.max_splits, a.n_kv_head, a.m), 256, 0, s>>>(a);
+    }
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    if (failure.ok()) {
+        attn_q8_g4_combine_k<D, kMany><<<dim3(a.n_head, a.m), D, 0, s>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    return failure;
+}
+
 }  // namespace
 
 // Floats of `part` for the rule above (the layout of attn_decode); the Rust side pins the same
@@ -1540,7 +2146,10 @@ static int launch_decode(const inference_cuda_attn_decode_q8_args *in,
                         in->ring,
                         in->scale, sinks};
         const cudaStream_t s = (cudaStream_t)stream;
-        const Failure failure = in->head_dim == 128 ? enqueue<128>(a, s) : enqueue<256>(a, s);
+        const bool g4 = in->n_head == 4 * in->n_kv_head;
+        const Failure failure = g4
+            ? (in->head_dim == 128 ? enqueue_g4<128>(a, s) : enqueue_g4<256>(a, s))
+            : (in->head_dim == 128 ? enqueue<128>(a, s) : enqueue<256>(a, s));
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
@@ -1603,8 +2212,10 @@ extern "C" int inference_cuda_attn_decode_q8_multi_launch(
         a.scale = in->scale;
         a.rows = in->rows;
         const cudaStream_t s = (cudaStream_t)stream;
-        const Failure failure =
-            in->head_dim == 128 ? enqueue<128, true>(a, s) : enqueue<256, true>(a, s);
+        const bool g4 = in->n_head == 4 * in->n_kv_head;
+        const Failure failure = g4
+            ? (in->head_dim == 128 ? enqueue_g4<128, true>(a, s) : enqueue_g4<256, true>(a, s))
+            : (in->head_dim == 128 ? enqueue<128, true>(a, s) : enqueue<256, true>(a, s));
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {

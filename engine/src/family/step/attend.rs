@@ -253,9 +253,9 @@ impl<D: Device> Clone for Q8Attend<'_, D> {
 
 impl<D: Device> Copy for Q8Attend<'_, D> {}
 
-/// Pure geometry gate for `Int8G32` step attention: group 8 and head dimension 256.
+/// Pure geometry gate for `Int8G32` step attention: group 4 or 8 and head dimension 256.
 pub(crate) fn q8_kv_geometry_ok(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
-    kv_heads > 0 && heads == 8 * kv_heads && head_dim == 256
+    kv_heads > 0 && (heads == 8 * kv_heads || heads == 4 * kv_heads) && head_dim == 256
 }
 
 /// Parses an explicit `FIFI_STEP_KV_FORMAT` override: `Some(true)` for `q8`/`int8`/`1`/`on`/`true`,
@@ -293,7 +293,7 @@ fn resolve_step_q8_kv(
     env_override.unwrap_or(default_on) && q8_kv_geometry_ok(heads, kv_heads, head_dim)
 }
 
-/// Resolves `Int8G32` KV cache activation on compatible attention layers (`group = 8`,
+/// Resolves `Int8G32` KV cache activation on compatible attention layers (`group` in `{4, 8}`,
 /// `head_dim = 256`) using `FIFI_STEP_KV_FORMAT` when explicitly set, otherwise `default_on`.
 pub(crate) fn step_q8_kv_enabled_with_default(
     heads: usize,
@@ -539,7 +539,8 @@ mod tests {
     fn q8_layout_and_geometry_gate() {
         assert!(q8_kv_geometry_ok(16, 2, 256));
         assert!(q8_kv_geometry_ok(32, 4, 256));
-        assert!(!q8_kv_geometry_ok(16, 4, 256));
+        assert!(q8_kv_geometry_ok(16, 4, 256));
+        assert!(!q8_kv_geometry_ok(16, 8, 256));
         assert!(!q8_kv_geometry_ok(16, 2, 128));
         assert!(!q8_kv_geometry_ok(0, 0, 256));
 
@@ -564,11 +565,13 @@ mod tests {
         // Qualified Qwen3.6 default-on is active when unset, reversible via explicit f16.
         assert!(resolve_step_q8_kv(16, 2, 256, None, true));
         assert!(!resolve_step_q8_kv(16, 2, 256, Some(false), true));
-        // Unqualified families stay F16 by default unless explicitly opted in.
+        // Unqualified families (both 8:1 and newly supported 4:1) stay F16 by default unless opted in.
         assert!(!resolve_step_q8_kv(16, 2, 256, None, false));
         assert!(resolve_step_q8_kv(16, 2, 256, Some(true), false));
+        assert!(!resolve_step_q8_kv(16, 4, 256, None, false));
+        assert!(resolve_step_q8_kv(16, 4, 256, Some(true), false));
         // Incompatible geometry stays F16 regardless of default or override.
-        assert!(!resolve_step_q8_kv(16, 4, 256, Some(true), true));
+        assert!(!resolve_step_q8_kv(16, 8, 256, Some(true), true));
         assert!(!resolve_step_q8_kv(16, 2, 128, None, true));
     }
 

@@ -249,33 +249,37 @@ pub(crate) fn looped(shape: &LoopShape, plan: &LoopPlan, rope: &RopePlan) -> Mod
 }
 
 impl<'a> LoopStep<'a> {
-    /// Builds the executor of the looped model over a completed device load, as the device
-    /// tests open it. `cache_rows` is the session's attention cache depth; the GDN state and
-    /// the conv rings follow the shape.
-    #[cfg(test)]
-    pub(crate) fn open(
-        ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
-        shape: &LoopShape,
-        plan: &LoopPlan,
-        rope: &RopePlan,
-        cache_rows: usize,
-    ) -> Result<Self, EngError> {
-        let model = looped(shape, plan, rope);
-        Self::open_model(ctx, weights, &model, plan.routing(), cache_rows)
+    fn q8_kv_qualified(model: &Model) -> bool {
+        let s = &model.shape;
+        let qwen36 = model.family == "qwen"
+            && model.experts.is_some()
+            && s.heads_q == 16
+            && s.heads_kv == 2
+            && s.head_dim == 256;
+        let sensenova_gqa4 =
+            model.family == "sensenova" && s.heads_q == 16 && s.heads_kv == 4 && s.head_dim == 256;
+        qwen36 || sensenova_gqa4
+    }
+
+    pub(crate) fn kv_format_label(&self) -> &'static str {
+        if self.q8_kv { "int8-g32" } else { "f16" }
     }
 
     #[cfg(test)]
     pub(crate) fn default_q8_kv(model: &Model) -> bool {
         let s = &model.shape;
-        let qualified = model.family == "qwen" && model.experts.is_some();
-        attend::step_q8_kv_enabled_with_default(s.heads_q, s.heads_kv, s.head_dim, qualified)
+        attend::step_q8_kv_enabled_with_default(
+            s.heads_q,
+            s.heads_kv,
+            s.head_dim,
+            Self::q8_kv_qualified(model),
+        )
     }
 
     fn plan_spec(model: &Model) -> StepPlanSpec {
         let (s, r) = (&model.shape, &model.rope);
         let (_, sl) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
-        let q8 = model.family == "qwen" && model.experts.is_some();
+        let q8 = Self::q8_kv_qualified(model);
         let oc = r.original_context;
         let rp = (r.dims, r.sections, r.freq_base, r.factor, oc);
         let rec = s.delta_value_heads * s.delta_key_dim * s.delta_value_dim;
@@ -283,8 +287,13 @@ impl<'a> LoopStep<'a> {
         StepPlanSpec::from_parts(model.family, a, [s.heads_q, s.heads_kv, s.head_dim], q8, rp)
     }
 
-    pub(crate) fn configure_dormant_identity(&mut self, h: &crate::weights::GgufHeader, card: bool) -> Result<(), EngError> {
-        self.spec.sync_gguf_identity(self.dormant.as_deref(), h, card)
+    pub(crate) fn configure_dormant_identity(
+        &mut self,
+        h: &crate::weights::GgufHeader,
+        card: bool,
+    ) -> Result<(), EngError> {
+        self.spec
+            .sync_gguf_identity(self.dormant.as_deref(), h, card)
     }
 
     /// The device bytes each cached position of `model` takes: the key and value planes of its
@@ -522,11 +531,15 @@ impl<'a> LoopStep<'a> {
     }
 
     pub(crate) fn note_dormant_tokens(&mut self, p0: usize, toks: &[u32]) -> Result<(), EngError> {
-        self.dormant.as_ref().map_or(Ok(()), |d| d.note_tokens(&self.ctx, &self.stream, &mut self.state, p0, toks))
+        self.dormant.as_ref().map_or(Ok(()), |d| {
+            d.note_tokens(&self.ctx, &self.stream, &mut self.state, p0, toks)
+        })
     }
 
     fn record_tok(&mut self, pos: usize, tok: Option<u32>, row: &[f32]) -> Result<(), EngError> {
-        self.dormant.as_ref().map_or(Ok(()), |d| d.record_decode_token(&self.ctx, &self.stream, &mut self.state, pos, tok, row))
+        self.dormant.as_ref().map_or(Ok(()), |d| {
+            d.record_decode_token(&self.ctx, &self.stream, &mut self.state, pos, tok, row)
+        })
     }
 
     /// The parity rig's twin: also snapshots the residual row after every visit.

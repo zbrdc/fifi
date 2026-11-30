@@ -217,6 +217,9 @@ pub(crate) fn start_with_sessions(
                 &mut guard,
             )?;
             let rows = step.cache_rows();
+            let kv_fmt = step.kv_format_label();
+            let gqa_group = model.shape.heads_q / model.shape.heads_kv.max(1);
+            let head_dim = model.shape.head_dim;
             let park = step.open_session_park()?;
             let card = CardStep::new(step, &gguf, &model)?;
             let batched = card.device().step.can_batch_window();
@@ -241,7 +244,7 @@ pub(crate) fn start_with_sessions(
                 PooledSessions::new(host, DecodeSession::default(), seqs, allow_single)?;
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
             eprintln!(
-                "{} cuda: ready in {:.1} s; pooled card step (up to {seqs} sessions, batched_window={batched}, prefix_store={}/{}) serves {rows} positions",
+                "{} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}; pooled card step (up to {seqs} sessions, batched_window={batched}, prefix_store={}/{}) serves {rows} positions",
                 model.family,
                 began.elapsed().as_secs_f64(),
                 prefix_limits.roots,
@@ -261,6 +264,9 @@ pub(crate) fn start_with_sessions(
             &mut guard,
         )?;
         let rows = step.cache_rows();
+        let kv_fmt = step.kv_format_label();
+        let gqa_group = model.shape.heads_q / model.shape.heads_kv.max(1);
+        let head_dim = model.shape.head_dim;
         if disk.is_some() {
             eprintln!(
                 "{TIER_LABEL}: kv disk tier off: the single-session card step keeps its prompt states in host memory only"
@@ -304,7 +310,7 @@ pub(crate) fn start_with_sessions(
             };
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
             eprintln!(
-                "{} cuda: ready in {:.1} s; DFlash2 opt-in (k={active_k}, adaptive={}, tap={:?}{prefix_line}) serves {rows} positions",
+                "{} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}; DFlash2 opt-in (k={active_k}, adaptive={}, tap={:?}{prefix_line}) serves {rows} positions",
                 model.family,
                 began.elapsed().as_secs_f64(),
                 opts.adaptive,
@@ -334,7 +340,7 @@ pub(crate) fn start_with_sessions(
             ),
         };
         eprintln!(
-            "{} cuda: ready in {:.1} s; the card step ({prefix_line}) serves {rows} positions",
+            "{} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}; the card step ({prefix_line}) serves {rows} positions",
             model.family,
             began.elapsed().as_secs_f64()
         );

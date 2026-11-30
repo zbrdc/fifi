@@ -619,9 +619,9 @@ fn decode_multi_launch(
     let out_need = q_need;
     let part_need = call
         .n
-        .checked_mul(n_kv_head)
+        .checked_mul(n_head)
         .and_then(|v| v.checked_mul(call.split[0]))
-        .and_then(|v| v.checked_mul(8 * (2 + call.head_dim) * f))
+        .and_then(|v| v.checked_mul((2 + call.head_dim) * f))
         .ok_or_else(invalid_argument)?;
     let proj_need = call
         .n

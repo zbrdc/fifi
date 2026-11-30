@@ -32,7 +32,9 @@ use crate::family::step::state::{SnapshotShape, StateSnapshot};
 use crate::family::step::walk::{self, Half, Visits};
 use crate::kernels::cuda::resident::add_rmsnorm_q8::AddNormQ8Call;
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
-use crate::kernels::cuda::resident::attn_decode_q8::{AttnQ8Shape, GROUP, attn_q8_part_bytes};
+use crate::kernels::cuda::resident::attn_decode_q8::{
+    AttnQ8Shape, GROUP, attn_q8_part_bytes, attn_q8_part_bytes_for,
+};
 use crate::kernels::cuda::resident::attn_prep::{HEAD_DIM, RopeParams};
 use crate::kernels::cuda::resident::gdn_conv::ConvShape;
 use crate::kernels::cuda::resident::gdn_delta::{DeltaShape, DeltaWeights};
@@ -121,12 +123,7 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
         })
     }
 
-    fn mix_delta_multi(
-        &self,
-        names: &DeltaNames,
-        slot: usize,
-        n: usize,
-    ) -> Result<(), EngError> {
+    fn mix_delta_multi(&self, names: &DeltaNames, slot: usize, n: usize) -> Result<(), EngError> {
         let step = self.0;
         let io = step.io(false);
         let resolved = names.resolve(&io.map(), step.delta_dims)?;
@@ -157,9 +154,14 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
             col_off += CudaDev::weight_rows(weight);
         }
         let conv_out = bytes_range(&core.conv_out, n * conv_dim * F32)?;
-        let conv_w = resolved.conv.slice(0, conv_dim * resolved.conv_kernel * F32)?;
+        let conv_w = resolved
+            .conv
+            .slice(0, conv_dim * resolved.conv_kernel * F32)?;
         let conv_states = self.1.conv.get(slot).ok_or_else(|| {
-            EngError::BadRequest(format!("{}: missing conv table for slot {slot}", step.family))
+            EngError::BadRequest(format!(
+                "{}: missing conv table for slot {slot}",
+                step.family
+            ))
         })?;
         step.ctx.gdn_conv_multi(
             &step.stream,
@@ -177,7 +179,10 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
         )?;
         let read_f32 = bytes_range(&core.read, n * read_floats * F32)?;
         let rec_states = self.1.rec.get(slot).ok_or_else(|| {
-            EngError::BadRequest(format!("{}: missing rec table for slot {slot}", step.family))
+            EngError::BadRequest(format!(
+                "{}: missing rec table for slot {slot}",
+                step.family
+            ))
         })?;
         let fused = conv_dim + read_floats;
         step.ctx.gdn_delta_multi(
@@ -224,7 +229,10 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
         let resolved = attend::resolve(&io.map(), stem, step.attn_dims)?;
         let core = &step.rows.core;
         let (hq, hkv, hd) = (resolved.heads, resolved.kv_heads, resolved.head_dim);
-        let (q_rows, kv_rows) = (CudaDev::weight_rows(resolved.q), CudaDev::weight_rows(resolved.k));
+        let (q_rows, kv_rows) = (
+            CudaDev::weight_rows(resolved.q),
+            CudaDev::weight_rows(resolved.k),
+        );
         let (ld, width) = (q_rows + 2 * kv_rows, hq * hd);
         let proj = bytes_range(&core.proj, n * ld * F32)?;
         for (role, weight, col_off) in [
@@ -291,7 +299,11 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
             max_splits: resolved.row_splits,
             min_keys: AttnSplit::Q8.min_keys,
         };
-        let part_bytes = attn_q8_part_bytes(n, hkv, hd, split.max_splits)?;
+        let part_bytes = if step.q8_kv {
+            attn_q8_part_bytes_for(n, hq, hd, split.max_splits)?
+        } else {
+            attn_q8_part_bytes(n, hkv, hd, split.max_splits)?
+        };
         let attended_buf = step.rows.attn_out();
         let attended_f32 = bytes_range(attended_buf, n * width * F32)?;
         let call = DecodeMultiCall {
@@ -459,7 +471,10 @@ impl LoopStep<'_> {
                 .as_ref()
                 .map_or(0, DormantSessionGuard::session_id);
             let res = d.select_session(sid);
-            debug_assert!(res.is_ok(), "swap_part select_session({sid}) failed: {res:?}");
+            debug_assert!(
+                res.is_ok(),
+                "swap_part select_session({sid}) failed: {res:?}"
+            );
         }
     }
 
@@ -737,46 +752,66 @@ impl LoopStep<'_> {
             self.state.import_cuda_snapshot(&self.stream, snap)?;
         }
         if let Some(d) = &self.dormant {
-            d.note_imported_snapshot(
-                &self.ctx,
-                &self.stream,
-                &mut self.state,
-                tokens,
-                snap.fed(),
-            )?;
+            d.note_imported_snapshot(&self.ctx, &self.stream, &mut self.state, tokens, snap.fed())?;
             self.forget_records();
         }
         self.rows.core.cur.set(0);
         Ok(())
     }
 
-    pub(crate) fn open_session_park(&self) -> Result<Option<crate::family::session_park::SessionParkStore>, EngError> {
-        crate::family::session_park::SessionParkStore::from_loop_step_env(&self.ctx, &self.spec, self.q8_kv)
+    pub(crate) fn open_session_park(
+        &self,
+    ) -> Result<Option<crate::family::session_park::SessionParkStore>, EngError> {
+        crate::family::session_park::SessionParkStore::from_loop_step_env(
+            &self.ctx, &self.spec, self.q8_kv,
+        )
     }
 
-    pub(crate) fn sync_for_reclaim(&self) -> Result<(), EngError> { self.stream.synchronize() }
+    pub(crate) fn sync_for_reclaim(&self) -> Result<(), EngError> {
+        self.stream.synchronize()
+    }
 
-    pub(crate) fn park_save_anchor(&self, park: &mut crate::family::session_park::SessionParkStore, key: &[u32], kind: crate::family::session_park::AnchorKind, cancel: &std::sync::atomic::AtomicBool) -> Result<bool, EngError> {
-        if self.dormant.is_some() { return Ok(false); }
+    pub(crate) fn park_save_anchor(
+        &self,
+        park: &mut crate::family::session_park::SessionParkStore,
+        key: &[u32],
+        kind: crate::family::session_park::AnchorKind,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EngError> {
+        if self.dormant.is_some() {
+            return Ok(false);
+        }
         park.save_loop_step_anchor(&self.ctx, &self.stream, &self.state, key, kind, cancel)
     }
 
-    pub(crate) fn park_restore_anchor(&mut self, park: &mut crate::family::session_park::SessionParkStore, prompt: &[u32], limit: usize) -> Result<usize, EngError> {
-        if self.dormant.is_some() { return Ok(0); }
-        let n = park.restore_loop_step_anchor(&self.ctx, &self.stream, &self.state, prompt, limit)?;
-        if n > 0 { self.rows.core.cur.set(0); }
+    pub(crate) fn park_restore_anchor(
+        &mut self,
+        park: &mut crate::family::session_park::SessionParkStore,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize, EngError> {
+        if self.dormant.is_some() {
+            return Ok(0);
+        }
+        let n =
+            park.restore_loop_step_anchor(&self.ctx, &self.stream, &self.state, prompt, limit)?;
+        if n > 0 {
+            self.rows.core.cur.set(0);
+        }
         Ok(n)
     }
 
     /// Whether this step can run batched multi-sequence decode windows (up to 16 rows in one trunk
     /// pass). Opt out with `FIFI_STEP_BATCHED_WINDOW=0`.
     pub(crate) fn can_batch_window(&self) -> bool {
+        let gqa_ok = self.attn_dims.heads == self.attn_dims.kv_heads * GROUP
+            || (self.q8_kv && self.attn_dims.heads == self.attn_dims.kv_heads * 4);
         self.batched_window
             && self.check_sessions().is_ok()
             && !self.dq
             && !self.exact_chunks
             && self.attn_dims.head_dim == HEAD_DIM
-            && self.attn_dims.heads == self.attn_dims.kv_heads * GROUP
+            && gqa_ok
             && (self.spec.delta_slots == 0
                 || (self.delta_dims.key_dim == 128 && self.delta_dims.value_dim == 128))
     }
@@ -985,7 +1020,10 @@ impl LoopStep<'_> {
         let (k_buf, v_buf) = if let Some((k, v)) = &self.rows.kv_q8 {
             (k, v)
         } else {
-            let (k, v) = self.window_kv_scratch.as_ref().expect("allocated in caller");
+            let (k, v) = self
+                .window_kv_scratch
+                .as_ref()
+                .expect("allocated in caller");
             (k, v)
         };
         let tables = LoopWindowTables {
@@ -1040,7 +1078,8 @@ impl LoopStep<'_> {
         let mut fault = 0i32;
         for part in parts.iter() {
             let mut word = [0u8; 4];
-            part.params.read_at(&self.stream, OFFSET_STATUS, &mut word)?;
+            part.params
+                .read_at(&self.stream, OFFSET_STATUS, &mut word)?;
             let status = i32::from_le_bytes(word);
             if status != 0 && fault == 0 {
                 fault = status;

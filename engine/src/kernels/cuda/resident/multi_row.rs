@@ -41,7 +41,9 @@ use crate::kernels::cuda::native::resident::multi_row::{
 };
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
 use crate::kernels::cuda::resident::attn_decode_gemma::{AttnDecodeGemmaSplit, admit_gemma_heads};
-use crate::kernels::cuda::resident::attn_decode_q8::{AttnQ8Shape, GROUP, attn_q8_part_bytes};
+use crate::kernels::cuda::resident::attn_decode_q8::{
+    AttnQ8Shape, GROUP, attn_q8_part_bytes, attn_q8_part_bytes_for,
+};
 use crate::kernels::cuda::resident::attn_prep::{HEAD_DIM, RopeParams, check_rope};
 use crate::kernels::cuda::resident::gdn_conv::ConvShape;
 use crate::kernels::cuda::resident::gdn_delta::{
@@ -760,7 +762,9 @@ impl CudaContext {
         same_rows("decode", shape.m, n)?;
         // Each row's planes hold its own cells; the call's `shape.cells` is not read.
         let cells = call.rows.min_cells();
-        let shape_ok = shape.n_head == shape.n_kv_head * GROUP
+        let group_ok =
+            shape.n_head == shape.n_kv_head * GROUP || shape.n_head == shape.n_kv_head * 4;
+        let shape_ok = group_ok
             && (1..=64).contains(&shape.n_kv_head)
             && (shape.head_dim == 128 || shape.head_dim == 256)
             && (1..(1 << 30)).contains(&cells)
@@ -787,7 +791,7 @@ impl CudaContext {
         require_fit("q", &call.q, n * width * f, 16)?;
         require_fit("out", &call.out, n * width * f, 4)?;
         let part_bytes =
-            attn_q8_part_bytes(n, shape.n_kv_head, shape.head_dim, call.split.max_splits)?;
+            attn_q8_part_bytes_for(n, shape.n_head, shape.head_dim, call.split.max_splits)?;
         require_fit("part", &call.part, part_bytes, 16)?;
         let plane = Kv8Shape::linear(
             n,
