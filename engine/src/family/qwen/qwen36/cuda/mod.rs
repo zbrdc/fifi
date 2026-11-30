@@ -101,7 +101,7 @@ mod paging_decode_guard_tests;
 mod paging_decode_tests;
 #[cfg(test)]
 mod paging_pipeline_tests;
-mod paging_plan;
+use crate::family::mem::paging_plan;
 #[cfg(test)]
 mod paging_plan_tests;
 #[cfg(test)]

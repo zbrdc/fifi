@@ -130,6 +130,229 @@ impl AdmissionSketch {
     }
 }
 
+/// The full-stage tier bound: the maximum rows one default stage carries and the boundary above
+/// which [`fixed_staging_rows`] shrinks to the 32K tail.
+pub(crate) const FULL_STAGE_TIER_ROWS: usize = 131_072;
+
+/// Staged KV8 rows a context of `context_limit` positions pins at boot: the whole context below
+/// [`FULL_STAGE_TIER_ROWS`], the 32K tail above it.
+pub(crate) fn fixed_staging_rows(context_limit: usize) -> usize {
+    if context_limit <= FULL_STAGE_TIER_ROWS {
+        context_limit
+    } else {
+        32_768
+    }
+}
+
+/// Runtime overhead floor added to paper CUDA admission estimates for chunk/decode arenas, eager
+/// workspace, and CUDA context overhead beyond a fresh probe.
+pub(crate) const RUNTIME_OVERHEAD_FLOOR_BYTES: u64 =
+    crate::family::mem::DEVICE.runtime_overhead_floor;
+
+/// Composes [`AdmissionSketch`] from exact state terms and [`DEVICE`](crate::family::mem::DEVICE)
+/// policy margins.
+pub(crate) fn admission_demand(
+    kv_bytes: u64,
+    fixed_state_bytes: u64,
+    prefix_tip_bytes: u64,
+    staging_bytes: u64,
+) -> AdmissionSketch {
+    AdmissionSketch {
+        state_bytes: kv_bytes
+            .checked_add(fixed_state_bytes)
+            .and_then(|sum| sum.checked_add(prefix_tip_bytes))
+            .unwrap_or(u64::MAX),
+        staging_bytes,
+        part_charge_bytes: PREFILL_PART_CHARGE_BYTES as u64,
+        spare_min_bytes: PREFILL_SPARE_MIN_BYTES as u64,
+        margin_bytes: FIXED_ADMISSION_MARGIN_BYTES as u64,
+        overhead_floor_bytes: RUNTIME_OVERHEAD_FLOOR_BYTES,
+    }
+}
+
+/// Builds a paper CUDA admission demand closure over `spec` given `per_position` KV bytes,
+/// `fixed_state_bytes` (counted both for live state and the device-tip prefix copy), and whether
+/// staged KV8 rows apply (`staged_kv8`).
+#[allow(
+    clippy::type_complexity,
+    reason = "returns (per_position, state_bytes, demand_closure) together"
+)]
+pub(crate) fn spec_demand_model(
+    spec: &crate::family::spec::FamilySpec,
+    per_position: u64,
+    fixed_state_bytes: u64,
+    staged_kv8: bool,
+) -> (
+    u64,
+    u64,
+    impl Fn(u32) -> Result<AdmissionSketch, EngError> + use<'_>,
+) {
+    let staging_at = move |context: u32| -> Result<u64, EngError> {
+        if !staged_kv8 {
+            return Ok(0);
+        }
+        let rows = fixed_staging_rows(usize::try_from(context).unwrap_or(usize::MAX));
+        u64::try_from(kv8_staging_bytes(
+            rows,
+            spec.heads_kv as usize,
+            spec.head_dim as usize,
+        )?)
+        .map_err(|_| EngError::MemoryPlan("staging bytes exceed u64".to_string()))
+    };
+    let demand_at = move |context: u32| -> Result<AdmissionSketch, EngError> {
+        let kv_bytes = per_position
+            .checked_mul(u64::from(context))
+            .ok_or_else(|| {
+                EngError::MemoryPlan("preflight KV estimate overflows u64".to_string())
+            })?;
+        Ok(admission_demand(
+            kv_bytes,
+            fixed_state_bytes,
+            fixed_state_bytes,
+            staging_at(context)?,
+        ))
+    };
+    (per_position, fixed_state_bytes, demand_at)
+}
+
+/// Whether `context` leaves at least [`ADMISSION_UNCERTAINTY_BAND_BYTES`] of slack against `free`.
+pub(crate) fn admits_cuda(
+    free: u64,
+    weights: u64,
+    cuda_demand_at: &dyn Fn(u32) -> Result<AdmissionSketch, EngError>,
+    context: u32,
+) -> bool {
+    let Ok(demand) = cuda_demand_at(context) else {
+        return false;
+    };
+    let Ok(charges) = demand.total_after_weights() else {
+        return false;
+    };
+    i128::from(free) - i128::from(weights) - i128::from(charges)
+        >= i128::from(ADMISSION_UNCERTAINTY_BAND_BYTES)
+}
+
+/// Largest multiple of 1024 below `requested` whose paper demand leaves at least the uncertainty
+/// band of slack against `free`.
+pub(crate) fn largest_fitting_cuda(
+    free: u64,
+    weights: u64,
+    cuda_demand_at: &dyn Fn(u32) -> Result<AdmissionSketch, EngError>,
+    requested: u32,
+) -> Option<u32> {
+    let fits = |context: u32| admits_cuda(free, weights, cuda_demand_at, context);
+    largest_fitting_context(requested, &fits)
+}
+
+/// Configured context's [`BandVerdict`] and largest fitting proposal when worth searching.
+pub(crate) fn cuda_verdict_and_proposal(
+    free: u64,
+    weights: u64,
+    demand_at: &dyn Fn(u32) -> Result<AdmissionSketch, EngError>,
+    per_position: u64,
+    context_limit: u32,
+) -> Result<(BandVerdict, Option<u32>), EngError> {
+    let charges = demand_at(context_limit)?.total_after_weights()?;
+    let slack = i128::from(free) - i128::from(weights) - i128::from(charges);
+    let verdict = band_verdict(slack, i128::from(ADMISSION_UNCERTAINTY_BAND_BYTES));
+    let largest = if proposal_needed(per_position, verdict) {
+        largest_fitting_cuda(free, weights, demand_at, context_limit)
+    } else {
+        None
+    };
+    Ok((verdict, largest))
+}
+
+/// Default context up to which an exact/fp16 cache is kept over a compact int8 cache.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) const FP16_SUFFICIENT_CONTEXT: u32 = 131_072;
+
+/// Generic two-form CUDA card-fit request (`primary` exact form vs `compact` quantized form).
+#[derive(Clone, Copy)]
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) struct TwoFormFitAsk<K> {
+    pub(crate) free: u64,
+    pub(crate) weights: u64,
+    pub(crate) compact_usable: bool,
+    pub(crate) kv: Option<K>,
+    pub(crate) context: Option<u32>,
+}
+
+/// Selects the cache form (`primary` or `compact`) and context a CUDA card carries, gated by
+/// `load_need` (floor under the paper sketch) and `prefill_admits` (arena feasibility).
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "two cache forms with their demand closures, ceiling, and admission predicates"
+)]
+pub(crate) fn choose_two_form_card_fit<K: Copy + PartialEq>(
+    (primary_form, primary_demand): (K, &dyn Fn(u32) -> Result<AdmissionSketch, EngError>),
+    (compact_form, compact_demand): (K, &dyn Fn(u32) -> Result<AdmissionSketch, EngError>),
+    ask: TwoFormFitAsk<K>,
+    (max_ctx, sufficient_default): (u32, u32),
+    load_need: &dyn Fn(K, u32) -> Option<u64>,
+    prefill_admits: &dyn Fn(K, u32) -> Result<bool, EngError>,
+) -> Result<Option<crate::family::card_fit::CardFit<K>>, EngError> {
+    use crate::family::card_fit::{CacheForm, CardBytes, ContextLimits, plan_card_fit};
+
+    let failure: std::cell::RefCell<Option<EngError>> = std::cell::RefCell::new(None);
+    let admits = |form: K, context: u32| match prefill_admits(form, context) {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            failure.borrow_mut().get_or_insert(error);
+            false
+        }
+    };
+    let primary = |context: u32| {
+        if !admits(primary_form, context) {
+            return None;
+        }
+        let sketch = primary_demand(context).ok()?.total_after_weights().ok()?;
+        Some(sketch.max(load_need(primary_form, context)?))
+    };
+    let compact = |context: u32| {
+        if !admits(compact_form, context) {
+            return None;
+        }
+        let sketch = compact_demand(context).ok()?.total_after_weights().ok()?;
+        Some(sketch.max(load_need(compact_form, context)?))
+    };
+    let candidates = [
+        CacheForm {
+            form: primary_form,
+            charge: &primary,
+        },
+        CacheForm {
+            form: compact_form,
+            charge: &compact,
+        },
+    ];
+    let named: Vec<CacheForm<'_, K>> = candidates
+        .into_iter()
+        .filter(|candidate| ask.kv.is_none_or(|fixed| fixed == candidate.form))
+        .filter(|candidate| {
+            candidate.form != compact_form || ask.compact_usable || ask.kv == Some(compact_form)
+        })
+        .collect();
+    let fit = plan_card_fit(
+        CardBytes {
+            free: ask.free,
+            weights: ask.weights,
+            band: ADMISSION_UNCERTAINTY_BAND_BYTES,
+            arena: 0,
+        },
+        &named,
+        ContextLimits {
+            ceiling: ask.context.unwrap_or(max_ctx),
+            sufficient: ask.context.unwrap_or(sufficient_default),
+        },
+    );
+    match failure.into_inner() {
+        Some(error) => Err(error),
+        None => Ok(fit),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BandVerdict, band_verdict, proposal_needed};
@@ -252,5 +475,79 @@ mod tests {
         });
         assert_eq!(found, Some(262_144 - step));
         assert!(!asked.borrow().contains(&262_144));
+    }
+
+    #[test]
+    fn admission_demand_golden_cells() {
+        let sketch = admission_demand(1 << 20, 2 << 20, 3 << 20, 4 << 20);
+        assert_eq!(sketch.state_bytes, 6 << 20);
+        assert_eq!(sketch.staging_bytes, 4 << 20);
+        assert_eq!(sketch.part_charge_bytes, PREFILL_PART_CHARGE_BYTES as u64);
+        assert_eq!(sketch.spare_min_bytes, PREFILL_SPARE_MIN_BYTES as u64);
+        assert_eq!(sketch.margin_bytes, FIXED_ADMISSION_MARGIN_BYTES as u64);
+        assert_eq!(sketch.overhead_floor_bytes, RUNTIME_OVERHEAD_FLOOR_BYTES);
+        let total = sketch.total_after_weights().expect("fits u64");
+        assert_eq!(
+            total,
+            (6u64 << 20)
+                + (4u64 << 20)
+                + PREFILL_PART_CHARGE_BYTES as u64
+                + PREFILL_SPARE_MIN_BYTES as u64
+                + FIXED_ADMISSION_MARGIN_BYTES as u64
+                + RUNTIME_OVERHEAD_FLOOR_BYTES
+        );
+        let huge = admission_demand(u64::MAX, u64::MAX, u64::MAX, 0);
+        assert_eq!(huge.state_bytes, u64::MAX);
+        assert!(huge.total_after_weights().is_err());
+    }
+
+    #[test]
+    fn largest_fitting_cuda_golden_grid() {
+        const MIB: u64 = 1 << 20;
+        let demand =
+            |context: u32| Ok(admission_demand((u64::from(context) / 1024) * MIB, 0, 0, 0));
+        let band = ADMISSION_UNCERTAINTY_BAND_BYTES;
+        let fixed = 768 * MIB + band;
+        let at = |steps: u64| fixed + steps * MIB;
+        let grid: [(u64, u32, Option<u32>); 8] = [
+            (at(96), 100_000, Some(98_304)),
+            (at(97) - 1, 100_000, Some(98_304)),
+            (at(97), 100_000, Some(98_304)),
+            (at(99), 100_000, Some(98_304)),
+            (at(128), 131_072, Some(130_048)),
+            (at(128), 262_144, Some(131_072)),
+            (at(0) - 1, 2048, None),
+            (at(1), 1024, None),
+        ];
+        for (free, requested, expected) in grid {
+            assert_eq!(
+                largest_fitting_cuda(free, 0, &demand, requested),
+                expected,
+                "free={free} requested={requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn largest_fitting_search_is_none_when_nothing_fits() {
+        let demand = |context: u32| Ok(admission_demand(u64::from(context) * 1024, 0, 0, 0));
+        let free = RUNTIME_OVERHEAD_FLOOR_BYTES
+            + FIXED_ADMISSION_MARGIN_BYTES as u64
+            + PREFILL_SPARE_MIN_BYTES as u64
+            + PREFILL_PART_CHARGE_BYTES as u64
+            + ADMISSION_UNCERTAINTY_BAND_BYTES
+            + 10 * 1024 * 1024;
+        let got = largest_fitting_cuda(free, 0, &demand, 1_048_576);
+        assert!(got.is_some_and(|c| c % 1024 == 0 && (9_000..=10_240).contains(&c)));
+        let got = largest_fitting_cuda(free, free + 1, &demand, 1_048_576);
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn staging_rows_follow_the_tier_rule() {
+        assert_eq!(fixed_staging_rows(32_768), 32_768);
+        assert_eq!(fixed_staging_rows(131_072), 131_072);
+        assert_eq!(fixed_staging_rows(131_073), 32_768);
+        assert_eq!(fixed_staging_rows(262_144), 32_768);
     }
 }

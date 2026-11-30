@@ -327,7 +327,7 @@ pub(super) fn attach_tiered_parts(
     let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
     // The banks leave the loader's headroom and the parts of the sessions beside them, by the
     // same rule the card-short planner used to size the slots.
-    let sessions_reserve = super::super::card_short::tiered_session_reserve(
+    let sessions_reserve = crate::family::mem::card_short::tiered_session_reserve(
         step.seq_bytes_at(
             step.seq_cells()
                 .min(crate::family::cell_pool::INITIAL_CELLS),

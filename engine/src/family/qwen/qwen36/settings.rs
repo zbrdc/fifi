@@ -1777,6 +1777,126 @@ pub(crate) fn tokenizer_pin_for_spec(spec: &FamilySpec) -> Result<TokenizerPin, 
 #[cfg(test)]
 mod kv_bytes_golden_tests;
 
+/// Maximum native context ceiling of Qwen3.6 on CUDA/MLX before YaRN scaling.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) const MODEL_MAX_CONTEXT: u32 = MLX_DEFAULT_CONTEXT_LIMIT;
+
+/// Card-chosen cache form and context on CUDA.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) type CudaFit = crate::family::card_fit::CardFit<KvDtype>;
+
+/// Qwen3.6 two-form card-fit request (`KvDtype::F32` fp16 control vs `KvDtype::Q8` int8).
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) type CudaFitAsk = crate::family::admission_sketch::TwoFormFitAsk<KvDtype>;
+
+/// KV bytes per context position on the CUDA arm (`Fp16` control for `F32`/`Bf16`, `Int8G32` for `Q8`).
+pub(crate) fn cuda_kv_per_position(
+    spec: &crate::family::spec::FamilySpec,
+    kv: KvDtype,
+) -> Result<u64, EngError> {
+    match kv {
+        KvDtype::Q8 => cache_growth_per_position(spec, KvDtype::Q8, Activation::Bf16),
+        KvDtype::F32 | KvDtype::Bf16 => {
+            cache_growth_per_position(spec, KvDtype::F32, Activation::Bf16).map(|bytes| bytes / 2)
+        }
+    }
+}
+
+/// Paper CUDA demand model with the `cache_growth_per_position(spec, kv, activation)` rate.
+#[allow(clippy::type_complexity, reason = "delegates to spec_demand_model")]
+pub(crate) fn cuda_demand_model(
+    spec: &crate::family::spec::FamilySpec,
+    kv: KvDtype,
+    activation: Activation,
+) -> Result<
+    (
+        u64,
+        u64,
+        impl Fn(u32) -> Result<crate::family::admission_sketch::AdmissionSketch, EngError> + use<'_>,
+    ),
+    EngError,
+> {
+    let per_position = cache_growth_per_position(spec, kv, activation)?;
+    let state = delta_state_bytes(spec)?;
+    Ok(crate::family::admission_sketch::spec_demand_model(
+        spec,
+        per_position,
+        state,
+        kv == KvDtype::Q8,
+    ))
+}
+
+/// Paper CUDA demand model with the exact CUDA cache rate ([`cuda_kv_per_position`]).
+#[allow(clippy::type_complexity, reason = "delegates to spec_demand_model")]
+pub(crate) fn card_demand_model(
+    spec: &crate::family::spec::FamilySpec,
+    kv: KvDtype,
+) -> Result<
+    (
+        u64,
+        u64,
+        impl Fn(u32) -> Result<crate::family::admission_sketch::AdmissionSketch, EngError> + use<'_>,
+    ),
+    EngError,
+> {
+    let per_position = cuda_kv_per_position(spec, kv)?;
+    let state = delta_state_bytes(spec)?;
+    Ok(crate::family::admission_sketch::spec_demand_model(
+        spec,
+        per_position,
+        state,
+        kv == KvDtype::Q8,
+    ))
+}
+
+/// Chooses the CUDA cache form and context via shared [`choose_two_form_card_fit`](crate::family::admission_sketch::choose_two_form_card_fit).
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) fn choose_cuda_fit(
+    spec: &crate::family::spec::FamilySpec,
+    ask: CudaFitAsk,
+    load_need: &dyn Fn(KvDtype, u32) -> Option<u64>,
+    prefill_admits: &dyn Fn(KvDtype, u32) -> Result<bool, EngError>,
+) -> Result<Option<CudaFit>, EngError> {
+    let (_, _, fp16_demand) = card_demand_model(spec, KvDtype::F32)?;
+    let (_, _, int8_demand) = card_demand_model(spec, KvDtype::Q8)?;
+    let max_ctx = crate::family::yarn_policy::scaled_context_ceiling(
+        MODEL_MAX_CONTEXT,
+        crate::family::yarn_policy::env_scale_override()?,
+    );
+    crate::family::admission_sketch::choose_two_form_card_fit(
+        (KvDtype::F32, &fp16_demand),
+        (KvDtype::Q8, &int8_demand),
+        ask,
+        (
+            max_ctx,
+            crate::family::admission_sketch::FP16_SUFFICIENT_CONTEXT,
+        ),
+        load_need,
+        prefill_admits,
+    )
+}
+
+impl Q36Settings {
+    /// Whether the config leaves the single-card lower-rung tiered choice to the engine.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn card_short_automatic(&self, device_first: bool) -> bool {
+        self.cuda_devices == [0]
+            && self.tiered.is_none()
+            && self.kv_offload_host_bytes.is_none()
+            && !device_first
+    }
+
+    /// Settings of the automatic card-short tiered variant (`"slots": "auto"`, `capture: false`).
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn tiered_variant(&self) -> Self {
+        Self {
+            tiered: Some(TieredSettings::AUTO),
+            capture: false,
+            ..self.clone()
+        }
+    }
+}
+
 /// The FIFI_Q36_MLX_DISK_EXPERTS override of where the routed experts live on the Mac.
 /// Automatic (unset) streams them from disk when the resident model does not fit; `1` says the
 /// same explicitly; `0` keeps them resident and refuses a start that does not fit.
@@ -4054,5 +4174,125 @@ mod speculation_arming {
         let (setting, reason) = DiskExperts::of(Some(OsStr::new("true")));
         assert_eq!(setting, DiskExperts::Auto);
         assert_eq!(reason.as_deref(), Some("\"true\" is not 0 or 1"));
+    }
+
+    #[test]
+    fn cuda_cache_rates_and_two_form_fit_follow_shared_sketch() {
+        use super::{
+            CudaFit, CudaFitAsk, KvDtype, MODEL_MAX_CONTEXT, card_demand_model, choose_cuda_fit,
+            cuda_kv_per_position,
+        };
+        use crate::family::QWEN3_6_35B_A3B;
+        use crate::family::admission_sketch::{ADMISSION_UNCERTAINTY_BAND_BYTES, admits_cuda};
+
+        assert_eq!(
+            cuda_kv_per_position(&QWEN3_6_35B_A3B, KvDtype::F32).unwrap(),
+            20_480
+        );
+        assert_eq!(
+            cuda_kv_per_position(&QWEN3_6_35B_A3B, KvDtype::Q8).unwrap(),
+            10_880
+        );
+
+        const WEIGHTS: u64 = 20_408_576_512;
+        let free_for = |kv: KvDtype, context: u32| {
+            let (_, _, demand_at) = card_demand_model(&QWEN3_6_35B_A3B, kv).unwrap();
+            weights_plus(
+                WEIGHTS,
+                demand_at(context).unwrap().total_after_weights().unwrap(),
+                ADMISSION_UNCERTAINTY_BAND_BYTES,
+            )
+        };
+        fn weights_plus(w: u64, d: u64, b: u64) -> u64 {
+            w + d + b
+        }
+
+        let roomy = free_for(KvDtype::F32, MODEL_MAX_CONTEXT);
+        assert_eq!(
+            choose_cuda_fit(
+                &QWEN3_6_35B_A3B,
+                CudaFitAsk {
+                    free: roomy,
+                    weights: WEIGHTS,
+                    compact_usable: true,
+                    kv: None,
+                    context: None,
+                },
+                &|_, _| Some(0),
+                &|_, _| Ok(true),
+            )
+            .unwrap(),
+            Some(CudaFit {
+                form: KvDtype::F32,
+                context: MODEL_MAX_CONTEXT,
+            })
+        );
+
+        let mid = free_for(KvDtype::F32, 100_352);
+        let fit = choose_cuda_fit(
+            &QWEN3_6_35B_A3B,
+            CudaFitAsk {
+                free: mid,
+                weights: WEIGHTS,
+                compact_usable: true,
+                kv: None,
+                context: None,
+            },
+            &|_, _| Some(0),
+            &|_, _| Ok(true),
+        )
+        .unwrap()
+        .expect("fits");
+        assert_eq!(fit.form, KvDtype::Q8);
+        let (_, _, q8_demand) = card_demand_model(&QWEN3_6_35B_A3B, KvDtype::Q8).unwrap();
+        assert!(admits_cuda(mid, WEIGHTS, &q8_demand, fit.context));
+
+        let no_compact = choose_cuda_fit(
+            &QWEN3_6_35B_A3B,
+            CudaFitAsk {
+                free: mid,
+                weights: WEIGHTS,
+                compact_usable: false,
+                kv: None,
+                context: None,
+            },
+            &|_, _| Some(0),
+            &|_, _| Ok(true),
+        )
+        .unwrap()
+        .expect("fits");
+        assert_eq!(
+            (no_compact.form, no_compact.context),
+            (KvDtype::F32, 100_352)
+        );
+    }
+
+    #[test]
+    fn card_short_automatic_and_tiered_variant_preserve_explicit_settings() {
+        use super::{Backend, Q36Env, Q36Options, Q36Settings, TieredSettings};
+        let cfg = |body: &str| {
+            let opts: Q36Options = serde_json::from_str(body).unwrap();
+            Q36Settings::new(
+                std::path::Path::new("/m"),
+                std::path::Path::new("/t"),
+                Some(&opts),
+                &Q36Env::default(),
+                Backend::Cuda,
+            )
+            .unwrap()
+        };
+        let base = cfg("{}");
+        assert!(base.card_short_automatic(false));
+        assert!(!base.card_short_automatic(true));
+        assert!(!cfg(r#"{"capture":false,"tiered":{"slots":40}}"#).card_short_automatic(false));
+        assert!(
+            !cfg(r#"{"capture":false,"kv_dtype":"q8","kv_offload_host_bytes":4294967296}"#)
+                .card_short_automatic(false)
+        );
+        let named = cfg(r#"{"context_limit":65536}"#);
+        let tiered = named.tiered_variant();
+        assert_eq!(tiered.context_limit, 65_536);
+        assert_eq!(tiered.tiered, Some(TieredSettings::AUTO));
+        assert!(!tiered.capture);
     }
 }

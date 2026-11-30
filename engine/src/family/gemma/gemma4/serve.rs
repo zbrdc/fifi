@@ -107,10 +107,11 @@ mod tests {
 mod device {
     use std::path::Path;
 
-    use super::super::budget;
     use super::super::config::MaxSeqs;
     use super::super::kv_tier::{self, BoltFamily, TIER_LABEL};
     use super::super::resident::bolt::{self, Bolt, BoltSeq, BoltSnapshot, VOCAB};
+    use crate::family::mem::hybrid_kv;
+    use crate::family::spec::NEMOTRON_BOLT_E4B;
     use crate::{
         EngError,
         family::{
@@ -281,7 +282,7 @@ mod device {
         /// Bolt's batching is measured: idle prompts take whole pieces, and a pooled session that
         /// idles for the default interval is released.
         fn batch_policy(&self) -> crate::family::executor::BatchPolicy {
-            budget::bolt_batch_policy()
+            hybrid_kv::window_batch_policy()
         }
 
         /// Whether the device has room for one more session's planes and the headroom. A probe
@@ -290,14 +291,15 @@ mod device {
             if self.model.pool().free() < INITIAL_CELLS {
                 return false;
             }
-            let Some(cost) = budget::bolt_seq_cost(self.model.rows) else {
+            let Some(cost) = hybrid_kv::spec_hybrid_seq_cost(&NEMOTRON_BOLT_E4B, self.model.rows)
+            else {
                 return true;
             };
             let per_session = cost
                 .per_position
                 .saturating_mul(INITIAL_CELLS as u64)
                 .saturating_add(cost.fixed)
-                .saturating_add(budget::BOLT_HEADROOM_BYTES);
+                .saturating_add(crate::family::mem::DEVICE.bolt_headroom);
             self.model
                 .ctx
                 .memory_info()
@@ -686,20 +688,15 @@ mod device {
         let free = u64::try_from(model.ctx.memory_info()?.free).unwrap_or(u64::MAX);
         let inputs = SeqInputs {
             free,
-            headroom: budget::BOLT_HEADROOM_BYTES,
-            cost: budget::bolt_seq_cost(model.rows)
+            headroom: crate::family::mem::DEVICE.bolt_headroom,
+            cost: hybrid_kv::spec_hybrid_seq_cost(&NEMOTRON_BOLT_E4B, model.rows)
                 .ok_or_else(|| EngError::MemoryPlan("the Bolt sequence cost overflows".into()))?,
             context: INITIAL_CELLS as u64,
-            row_cap: budget::BOLT_WINDOW_SEQS,
-            ceiling: budget::BOLT_WINDOW_SEQS.min((model.pool().total() / INITIAL_CELLS).max(1)),
+            row_cap: hybrid_kv::WINDOW_MAX_SEQS_8,
+            ceiling: hybrid_kv::WINDOW_MAX_SEQS_8
+                .min((model.pool().total() / INITIAL_CELLS).max(1)),
         };
-        plan_seqs(
-            inputs,
-            match seqs {
-                MaxSeqs::Count(count) => Some(count),
-                MaxSeqs::Auto => None,
-            },
-        )
+        plan_seqs(inputs, seqs.explicit())
     }
 
     /// The prefix store the start gives the executor, and the plan behind it. It holds host copies
@@ -714,8 +711,13 @@ mod device {
         cells: usize,
     ) -> (PrefixStore<BoltSnapshot, PrefixIdentity>, HostStorePlan) {
         // The full-attention layers keep every position; the sliding layers keep their last window.
-        let entry_bytes = largest_entry_bytes(budget::bolt_kv_bytes_per_position(), cells as u64)
-            .saturating_add(budget::bolt_window_snapshot_bytes().unwrap_or(u64::MAX));
+        let entry_bytes = largest_entry_bytes(
+            hybrid_kv::spec_full_kv8_bytes_per_position(&NEMOTRON_BOLT_E4B),
+            cells as u64,
+        )
+        .saturating_add(
+            hybrid_kv::spec_window_snapshot_kv8_bytes(&NEMOTRON_BOLT_E4B).unwrap_or(u64::MAX),
+        );
         let plan = HostStorePlan::for_start(prefix_reuse, entry_bytes, budget, sessions);
         (PrefixStore::with_limits(plan.limits(0)), plan)
     }
@@ -755,100 +757,108 @@ mod device {
         // weights are uploaded; the server's request bound needs the figure before the engine is
         // ready.
         let (announce, resolved) = std::sync::mpsc::sync_channel::<Announcement<usize>>(1);
-        let engine = spawn_engine_noted(budget::BOLT_PREFILL_LADDER[0], ready_note, move |_| {
-            let loaded = bolt::load_choosing(&files, seqs, &|cells| {
-                let _ = announce.try_send(Ok(cells));
-            });
-            announce_failure(&loaded, Some(&announce));
-            let mut model = loaded?;
-            let first = model.new_seq_cells(INITIAL_CELLS)?;
-            let ask = budget::session_ask(seqs, model.graph_mode.active());
-            if let Some(note) = &ask.note {
-                eprintln!("gemma4 bolt: {note}");
-            }
-            let plan = plan_sessions(&model, ask.seqs)?;
-            eprintln!("gemma4 bolt: {}", plan.describe());
-            if plan.seqs == 1 && prompt_rows.is_some() {
-                eprintln!(
-                    "gemma4 bolt: prompt_rows has no effect with one session: it sets how many prompt rows are fed per tick while several sessions share the model"
+        let engine = spawn_engine_noted(
+            hybrid_kv::WINDOW_PREFILL_LADDER_64_TO_8[0],
+            ready_note,
+            move |_| {
+                let loaded = bolt::load_choosing(&files, seqs, &|cells| {
+                    let _ = announce.try_send(Ok(cells));
+                });
+                announce_failure(&loaded, Some(&announce));
+                let mut model = loaded?;
+                let first = model.new_seq_cells(INITIAL_CELLS)?;
+                let ask = hybrid_kv::resolve_decode_graph_sessions(
+                    "FIFI_BOLT_DECODE_GRAPH=1",
+                    seqs.explicit(),
+                    model.graph_mode.active(),
                 );
-            }
-            if plan.seqs > 1 {
-                model.reserve_window(plan.seqs)?;
-                model.use_decode_graph(false);
-                eprintln!(
-                    "gemma4 bolt: {} sessions share the model, so the decode graph is off",
-                    plan.seqs
+                if let Some(note) = &ask.note {
+                    eprintln!("gemma4 bolt: {note}");
+                }
+                let plan = plan_sessions(&model, MaxSeqs::from_explicit(ask.explicit_seqs))?;
+                eprintln!("gemma4 bolt: {}", plan.describe());
+                if plan.seqs == 1 && prompt_rows.is_some() {
+                    eprintln!(
+                        "gemma4 bolt: prompt_rows has no effect with one session: it sets how many prompt rows are fed per tick while several sessions share the model"
+                    );
+                }
+                if plan.seqs > 1 {
+                    model.reserve_window(plan.seqs)?;
+                    model.use_decode_graph(false);
+                    eprintln!(
+                        "gemma4 bolt: {} sessions share the model, so the decode graph is off",
+                        plan.seqs
+                    );
+                }
+                // What names this load to an entry kept outside the process: the checkpoint, the
+                // pinned tokenizer and template, the layout of a snapshot and the numeric path.
+                let load = kv_tier::load_identity(
+                    &model.weights_identity,
+                    &text_identity,
+                    // Taken twice the window in: a layout that keeps the whole prefix and one that keeps
+                    // the window differ here, so an entry of the old layout is not read as the new one.
+                    &model.snapshot_layer_bytes(
+                        2 * crate::family::spec::NEMOTRON_BOLT_E4B.sliding_window as usize,
+                    ),
+                    bolt::attn_split_wanted()?.then(|| model.attn_splits()),
                 );
-            }
-            // What names this load to an entry kept outside the process: the checkpoint, the
-            // pinned tokenizer and template, the layout of a snapshot and the numeric path.
-            let load = kv_tier::load_identity(
-                &model.weights_identity,
-                &text_identity,
-                // Taken twice the window in: a layout that keeps the whole prefix and one that keeps
-                // the window differ here, so an entry of the old layout is not read as the new one.
-                &model.snapshot_layer_bytes(
-                    2 * crate::family::spec::NEMOTRON_BOLT_E4B.sliding_window as usize,
-                ),
-                bolt::attn_split_wanted()?.then(|| model.attn_splits()),
-            );
-            let identity = PrefixIdentity {
-                weights: load.weights.as_str().into(),
-                tokenizer: load.tokenizer.as_str().into(),
-                template: load.template.as_str().into(),
-            };
-            let (prefix, store) = prefix_store(
-                prefix_reuse,
-                || kv_cache::default_host_budget(crate::family::mem::process_resident_bytes()),
-                plan.seqs,
-                model.cells(),
-            );
-            eprintln!("gemma4 bolt: {}", store.describe());
-            let disk = tier_plan.as_ref().and_then(|(resolved, origin)| {
-                HostStoreDisk::open(TIER_LABEL, resolved, origin, &load, store.entries.max(1))
-            });
-            let model_pool = model.pool().total();
-            let mut serve = BoltServe {
-                prompt_rows: prompt_rows.unwrap_or(model.rows),
-                model,
-                eos: eos.clone(),
-                prefix,
-                identity,
-                max_seqs: plan.seqs,
-                share: even_share(model_pool, plan.seqs),
-                marks: crate::family::mem::fill::FreeMarks::default(),
-                prefix_hit: PrefixHit::Miss,
-                prefix_uncached: 0,
-                prefix_shadow: None,
-                disk,
-                prefix_tier: PrefixTier::default(),
-            };
-            serve.log_host_budget();
-            if plan.seqs > 1 {
-                eprintln!(
-                    "gemma4 bolt: one pool of {model_pool} cells, {} each when {} sessions are live; a session holds the cells of its tokens and grows as it decodes",
-                    serve.share, plan.seqs
+                let identity = PrefixIdentity {
+                    weights: load.weights.as_str().into(),
+                    tokenizer: load.tokenizer.as_str().into(),
+                    template: load.template.as_str().into(),
+                };
+                let (prefix, store) = prefix_store(
+                    prefix_reuse,
+                    || kv_cache::default_host_budget(crate::family::mem::process_resident_bytes()),
+                    plan.seqs,
+                    model.cells(),
                 );
-                eprintln!(
-                    "gemma4 bolt: {} prompt rows per tick while sessions share the model ({})",
-                    serve.prompt_rows,
-                    if prompt_rows.is_some() {
-                        "set"
-                    } else {
-                        "automatic"
-                    }
-                );
-            }
-            Ok((
-                serve,
-                BoltSession {
-                    core: DecodeSession::default(),
-                    pos: 0,
-                    seq: first,
-                },
-            ))
-        })?;
+                eprintln!("gemma4 bolt: {}", store.describe());
+                let disk = tier_plan.as_ref().and_then(|(resolved, origin)| {
+                    HostStoreDisk::open(TIER_LABEL, resolved, origin, &load, store.entries.max(1))
+                });
+                let model_pool = model.pool().total();
+                let mut serve = BoltServe {
+                    prompt_rows: prompt_rows.unwrap_or(model.rows),
+                    model,
+                    eos: eos.clone(),
+                    prefix,
+                    identity,
+                    max_seqs: plan.seqs,
+                    share: even_share(model_pool, plan.seqs),
+                    marks: crate::family::mem::fill::FreeMarks::default(),
+                    prefix_hit: PrefixHit::Miss,
+                    prefix_uncached: 0,
+                    prefix_shadow: None,
+                    disk,
+                    prefix_tier: PrefixTier::default(),
+                };
+                serve.log_host_budget();
+                if plan.seqs > 1 {
+                    eprintln!(
+                        "gemma4 bolt: one pool of {model_pool} cells, {} each when {} sessions are live; a session holds the cells of its tokens and grows as it decodes",
+                        serve.share, plan.seqs
+                    );
+                    eprintln!(
+                        "gemma4 bolt: {} prompt rows per tick while sessions share the model ({})",
+                        serve.prompt_rows,
+                        if prompt_rows.is_some() {
+                            "set"
+                        } else {
+                            "automatic"
+                        }
+                    );
+                }
+                Ok((
+                    serve,
+                    BoltSession {
+                        core: DecodeSession::default(),
+                        pos: 0,
+                        seq: first,
+                    },
+                ))
+            },
+        )?;
         let cells = await_announced(&resolved, "Bolt", || engine.handle().failure())?;
         Ok(StartedEngine {
             engine,
@@ -884,8 +894,13 @@ mod device {
             }
             // A budget that funds two entries bounds a larger engine. The per-entry cost is
             // the store's own: the full-attention positions plus one window snapshot.
-            let per_entry = largest_entry_bytes(budget::bolt_kv_bytes_per_position(), 32_768u64)
-                .saturating_add(budget::bolt_window_snapshot_bytes().unwrap_or(u64::MAX));
+            let per_entry = largest_entry_bytes(
+                hybrid_kv::spec_full_kv8_bytes_per_position(&NEMOTRON_BOLT_E4B),
+                32_768u64,
+            )
+            .saturating_add(
+                hybrid_kv::spec_window_snapshot_kv8_bytes(&NEMOTRON_BOLT_E4B).unwrap_or(u64::MAX),
+            );
             let two = || Some(2 * per_entry);
             assert_eq!(prefix_store(true, two, 8, 32_768).0.limits().entries, 2);
             // A budget under one entry keeps the store planned, with its saves waiting on the

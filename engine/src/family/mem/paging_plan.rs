@@ -1,7 +1,9 @@
+//! Shared paged-Q8 KV host/device residency planner over [`StepDims`] and [`KvPool`].
+
 use std::mem::size_of;
 
-use super::dims::StepDims;
 use crate::family::decode_step::state_layout::KvPool;
+use crate::family::step_dims::StepDims;
 use crate::{
     EngError,
     family::AttentionKind,
@@ -11,35 +13,35 @@ use crate::{
 const PAGE_POSITIONS: usize = 256;
 
 #[derive(Clone)]
-pub(super) struct PagingPlan {
-    pub(super) capacity: usize,
-    pub(super) full_layers: usize,
-    pub(super) kv_heads: usize,
-    pub(super) head_dim: usize,
-    pub(super) group_cells: usize,
-    pub(super) groups: usize,
-    pub(super) group: KvPool,
-    pub(super) slot_bytes: usize,
-    pub(super) backing_bytes: usize,
-    pub(super) device_bytes: usize,
-    pub(super) pinned_bytes: usize,
+pub(crate) struct PagingPlan {
+    pub(crate) capacity: usize,
+    pub(crate) full_layers: usize,
+    pub(crate) kv_heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) group_cells: usize,
+    pub(crate) groups: usize,
+    pub(crate) group: KvPool,
+    pub(crate) slot_bytes: usize,
+    pub(crate) backing_bytes: usize,
+    pub(crate) device_bytes: usize,
+    pub(crate) pinned_bytes: usize,
 }
 
 /// Complete KV groups that fit after fixed resources and VRAM headroom.
-pub(super) struct DeviceResidencyPlan {
-    pub(super) device_groups: usize,
-    pub(super) device_rows: usize,
-    pub(super) device_bytes: usize,
-    pub(super) host_payload_bytes: usize,
+pub(crate) struct DeviceResidencyPlan {
+    pub(crate) device_groups: usize,
+    pub(crate) device_rows: usize,
+    pub(crate) device_bytes: usize,
+    pub(crate) host_payload_bytes: usize,
 }
 
-pub(super) fn sized(bytes: Option<usize>) -> Result<usize, EngError> {
+pub(crate) fn sized(bytes: Option<usize>) -> Result<usize, EngError> {
     bytes.ok_or_else(|| EngError::MemoryPlan("paged KV allocation size overflows".to_owned()))
 }
 
 impl PagingPlan {
     /// The cache-only budget excludes fixed resources and the existing VRAM headroom.
-    pub(super) fn device_residency(
+    pub(crate) fn device_residency(
         &self,
         available_bytes: usize,
     ) -> Result<DeviceResidencyPlan, EngError> {
@@ -54,7 +56,7 @@ impl PagingPlan {
         })
     }
 
-    pub(super) fn new(dims: &StepDims, capacity: usize) -> Result<Self, EngError> {
+    pub(crate) fn new(dims: &StepDims, capacity: usize) -> Result<Self, EngError> {
         if capacity == 0 {
             return Err(EngError::BadRequest(
                 "paged KV needs a positive context capacity".to_owned(),

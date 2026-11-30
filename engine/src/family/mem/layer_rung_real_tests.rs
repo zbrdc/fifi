@@ -4,8 +4,8 @@
 //! ignored by default because the files exist on the development host alone.
 
 use super::HostMemory;
+use super::card_short::{CardFigures, CardVerdict, decide_for};
 use super::layer_rung::{Home, Placement, RungBudget, RungModel, place};
-use crate::family::qwen::qwen36::card_short::{CardFigures, CardVerdict, decide};
 use crate::weights::{GgufHeader, MetaValue};
 use std::{fs::File, io::BufReader, path::PathBuf};
 
@@ -189,7 +189,10 @@ fn before_refuses(m: &Loaded, card_free: u64, host_budget: u64) -> bool {
         experts: m.experts,
         top_k: m.top_k.max(1),
     };
-    matches!(decide(&figures, host_budget), CardVerdict::Refused { .. })
+    matches!(
+        decide_for("q36 cuda", &figures, host_budget),
+        CardVerdict::Refused { .. }
+    )
 }
 
 #[test]

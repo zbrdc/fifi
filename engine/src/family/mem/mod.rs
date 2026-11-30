@@ -13,17 +13,21 @@
 // The facts are read by the CUDA-build starts; the host build compiles them without a reader.
 #![allow(dead_code, reason = "the CUDA-build starts read the facts")]
 
+pub(crate) mod card_short;
 mod device;
 pub(crate) mod elastic_arena;
 pub(crate) mod fill;
 // The host facts exist on every target: `/proc` and the cgroup tree on Linux, the unified memory
 // of `unified` on a Mac.
 mod host;
+pub(crate) mod hybrid_kv;
 pub(crate) mod kv_expert_arbitrage;
 pub(crate) mod layer_rung;
 pub(crate) mod moe_heat;
 #[cfg(test)]
 mod layer_rung_real_tests;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) mod paging_plan;
 mod unified;
 
 // The Mac half of the facts: unified-memory fractions, Metal's working set and the expert bytes

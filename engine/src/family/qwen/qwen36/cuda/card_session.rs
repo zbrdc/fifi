@@ -192,7 +192,7 @@ impl CardSession {
             a.rotary_dim,
             a.head_dim,
             f64::from(a.theta),
-            super::super::admission_sketch::MODEL_MAX_CONTEXT as usize,
+            super::super::settings::MODEL_MAX_CONTEXT as usize,
         )?;
         for (card, &weights_card_of) in weights.iter().enumerate() {
             // The mixer views of every layer at this card's geometry.

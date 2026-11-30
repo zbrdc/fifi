@@ -361,7 +361,7 @@ impl PagedResourcesPlan {
             a.rotary_dim,
             a.head_dim,
             f64::from(a.theta),
-            super::super::admission_sketch::MODEL_MAX_CONTEXT as usize,
+            super::super::settings::MODEL_MAX_CONTEXT as usize,
         )?;
         let mut geometry = MixerGeometry::new(&dims)?;
         geometry.apply_yarn(yarn.as_ref());
@@ -431,7 +431,7 @@ impl StepResources {
             a.rotary_dim,
             a.head_dim,
             f64::from(a.theta),
-            super::super::admission_sketch::MODEL_MAX_CONTEXT as usize,
+            super::super::settings::MODEL_MAX_CONTEXT as usize,
         )?;
         let mut geometry = MixerGeometry::new(&dims)?;
         geometry.apply_yarn(yarn.as_ref());

@@ -24,6 +24,33 @@ impl Default for MaxSeqs {
     }
 }
 
+impl MaxSeqs {
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "only the CUDA starter reads explicit session counts"
+        )
+    )]
+    pub(crate) fn explicit(self) -> Option<usize> {
+        match self {
+            Self::Count(count) => Some(count),
+            Self::Auto => None,
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(dead_code, reason = "only the CUDA starter resolves session counts")
+    )]
+    pub(crate) fn from_explicit(explicit: Option<usize>) -> Self {
+        match explicit {
+            Some(count) => Self::Count(count),
+            None => Self::Auto,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RawMaxSeqs {
@@ -96,8 +123,8 @@ impl TryFrom<RawPromptRows> for PromptRows {
     type Error = String;
 
     fn try_from(raw: RawPromptRows) -> Result<Self, String> {
-        let piece =
-            super::budget::BOLT_PREFILL_LADDER[super::budget::BOLT_PREFILL_LADDER.len() - 1] as u64;
+        use crate::family::mem::hybrid_kv::WINDOW_PREFILL_LADDER_64_TO_8;
+        let piece = WINDOW_PREFILL_LADDER_64_TO_8[WINDOW_PREFILL_LADDER_64_TO_8.len() - 1] as u64;
         match raw {
             RawPromptRows::Rows(rows) if rows < piece => Err(format!(
                 "prompt_rows {rows} is below one planned piece of {piece} rows: the engine feeds at least a whole piece per tick, so the share is {piece} to 4096"

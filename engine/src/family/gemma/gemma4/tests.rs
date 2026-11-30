@@ -1545,3 +1545,48 @@ fn a_lone_bolt_gguf_passes_the_dispatch_gate_with_no_side_files() {
         "gemma4.block_count",
     );
 }
+
+#[test]
+#[cfg(feature = "native-cuda")]
+fn the_allocation_geometry_matches_the_budget_derivation() {
+    use crate::family::gemma::gemma4::resident::bolt::{
+        Bolt, GLOBAL_HEAD, KV_HEADS, LOCAL_HEAD, PHYSICAL_LAYERS,
+    };
+    use crate::family::mem::hybrid_kv;
+    let spec = NEMOTRON_BOLT_E4B;
+    assert_eq!(KV_HEADS as u32, spec.heads_kv);
+    assert_eq!(LOCAL_HEAD as u32, spec.head_dim);
+    assert_eq!(GLOBAL_HEAD as u32, spec.full_head_dim());
+    assert_eq!(PHYSICAL_LAYERS as u32, spec.first_shared_layer());
+    let (mut grows, mut rings) = (0u64, 0u64);
+    for layer in 0..PHYSICAL_LAYERS {
+        let global = layer % 6 == 5;
+        let head = if global { GLOBAL_HEAD } else { LOCAL_HEAD } as u64;
+        let codes = 2 * KV_HEADS as u64 * head;
+        let scales = 2 * KV_HEADS as u64 * (head / 32) * 2;
+        if global {
+            grows += codes + scales;
+        } else {
+            rings += (codes + scales)
+                * hybrid_kv::spec_ring_cells(&NEMOTRON_BOLT_E4B, 8).expect("cells") as u64;
+        }
+    }
+    assert_eq!(
+        Some(grows),
+        hybrid_kv::spec_full_kv8_bytes_per_position(&NEMOTRON_BOLT_E4B)
+    );
+    assert_eq!(
+        Some(rings),
+        hybrid_kv::spec_ring_kv8_bytes(&NEMOTRON_BOLT_E4B, 8)
+    );
+    assert_eq!(hybrid_kv::WINDOW_MAX_SEQS_8, Bolt::WINDOW_ROWS);
+    assert_eq!(
+        hybrid_kv::WINDOW_PREFILL_LADDER_64_TO_8.last(),
+        Some(&hybrid_kv::WINDOW_MAX_SEQS_8)
+    );
+    assert!(
+        hybrid_kv::WINDOW_PREFILL_LADDER_64_TO_8
+            .windows(2)
+            .all(|pair| pair[0] > pair[1])
+    );
+}

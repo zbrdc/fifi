@@ -318,7 +318,7 @@ pub(super) fn build_card_chunk_with_stage_rows(
         a.rotary_dim,
         a.head_dim,
         f64::from(a.theta),
-        super::super::admission_sketch::MODEL_MAX_CONTEXT as usize,
+        super::super::settings::MODEL_MAX_CONTEXT as usize,
     )?;
     let mut out = Vec::with_capacity(cards);
     for card in 0..cards {

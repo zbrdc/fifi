@@ -1,4 +1,3 @@
-mod budget;
 mod config;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod executor;

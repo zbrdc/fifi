@@ -10,11 +10,9 @@
 //! process is refused.
 use crate::family::exl3::layer_table::LayerTable;
 
-use super::super::admission_sketch::{CudaFitAsk, choose_cuda_fit};
-use super::super::card_short::{self, CardFigures, CardShort, CardVerdict};
 use super::super::settings::{
-    DEFAULT_CUDA_PREFILL_CHUNK, KvDtype, NO_BUDGET_PIECE, Q36Settings, check_cuda_serves,
-    tokenizer_pin,
+    AUTO_MAX_SEQS, CudaFit, CudaFitAsk, DEFAULT_CUDA_PREFILL_CHUNK, KvDtype, NO_BUDGET_PIECE,
+    Q36Settings, check_cuda_serves, choose_cuda_fit, tokenizer_pin,
 };
 use super::{
     card_load::{ModelWeights, checkpoint_card_loads},
@@ -38,6 +36,7 @@ use super::{
 use crate::family::decode_step::shard::ShardTable;
 use crate::family::decode_step::state_layout::{KvPool, StateLayout};
 use crate::family::engine_announce::{Announcement, announce_failure, await_announced};
+use crate::family::mem::card_short::{CardFigures, CardShort, CardVerdict, decide_for};
 use crate::family::step::route::{self, Backends, Persistence as DiskPersistence};
 use crate::{
     EngError,
@@ -1503,8 +1502,7 @@ fn lower_rung(
     model: &GgufModel,
     on_demand: bool,
 ) -> Result<Option<(Q36Settings, StartupPlan, CardShort)>, EngError> {
-    if plan.paged.is_some() || !card_short::automatic(settings, plan.device_first_native.is_some())
-    {
+    if plan.paged.is_some() || !settings.card_short_automatic(plan.device_first_native.is_some()) {
         return Ok(None);
     }
     let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B)?;
@@ -1545,14 +1543,14 @@ fn lower_rung(
         experts: dims.shape.moe.experts,
         top_k: dims.shape.moe.top_k,
     };
-    match card_short::decide(&figures, facts.host.budget()) {
+    match decide_for("q36 cuda", &figures, facts.host.budget()) {
         CardVerdict::Fits => Ok(None),
         CardVerdict::Refused { line } => {
             eprintln!("{line}");
             Ok(None)
         }
         CardVerdict::Short(short) => {
-            let variant = card_short::tiered_variant(settings);
+            let variant = settings.tiered_variant();
             let modes = runtime_modes(&variant)?;
             let mut variant_plan =
                 StartupPlan::new(&variant, plan.verify, plan.allow_unpinned, modes)?;
@@ -1790,7 +1788,7 @@ fn planned_sessions(settings: &Q36Settings) -> usize {
     let target = if settings.max_seqs_set {
         settings.max_seqs
     } else {
-        card_short::TIERED_SESSION_TARGET
+        AUTO_MAX_SEQS
     };
     target.min((settings.context_limit / initial_cells(settings.context_limit).max(1)) as usize)
 }
@@ -1854,7 +1852,7 @@ pub(crate) struct DeviceReading {
 struct CardChoice {
     variant: Q36Settings,
     plan: StartupPlan,
-    fit: super::super::admission_sketch::CudaFit,
+    fit: CudaFit,
     free: u64,
 }
 
@@ -1871,7 +1869,7 @@ fn card_choice(
     if !(settings.kv_auto || settings.context_auto)
         || plan.paged.is_some()
         || plan.device_first_native.is_some()
-        || !card_short::automatic(settings, false)
+        || !settings.card_short_automatic(false)
     {
         return Ok(None);
     }
@@ -1884,7 +1882,7 @@ fn card_choice(
     let ask = CudaFitAsk {
         free,
         weights,
-        int8_usable: int8_cache_usable(),
+        compact_usable: int8_cache_usable(),
         kv: (!settings.kv_auto).then_some(settings.kv),
         context: (!settings.context_auto).then_some(settings.context_limit),
     };

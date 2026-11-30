@@ -634,10 +634,9 @@ mod card_tests {
     #[test]
     #[ignore = "reads the real GGUF headers under $HOME/models and $HOME/.ollama"]
     fn the_default_fit_keeps_a_prefill_arena_for_every_local_qwen36_gguf() {
-        use crate::family::qwen::qwen36::admission_sketch::{
-            CudaFitAsk, choose_cuda_fit, cuda_kv_per_position,
+        use crate::family::qwen::qwen36::settings::{
+            CudaFitAsk, KvDtype, choose_cuda_fit, cuda_kv_per_position,
         };
-        use crate::family::qwen::qwen36::settings::KvDtype;
         use crate::weights::{GgufHeader, MetaValue};
         use std::{fs::File, io::BufReader, io::Read, path::PathBuf};
         let inv = Inventory::for_spec(&QWEN3_6_35B_A3B).expect("inventory");
@@ -733,7 +732,7 @@ mod card_tests {
                         CudaFitAsk {
                             free,
                             weights,
-                            int8_usable: true,
+                            compact_usable: true,
                             kv: None,
                             context: None,
                         },

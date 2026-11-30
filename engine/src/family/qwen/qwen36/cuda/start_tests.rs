@@ -599,7 +599,7 @@ fn start_refuses_capture_with_tiered() {
 
 #[test]
 fn the_card_plan_charges_the_cache_rates_the_pool_lays_out() {
-    use crate::family::qwen::qwen36::admission_sketch::cuda_kv_per_position;
+    use crate::family::qwen::qwen36::settings::cuda_kv_per_position;
     let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).unwrap();
     let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, ROTARY_DIM).unwrap();
     let dims = StepDims::new(&shape, &inventory).unwrap();

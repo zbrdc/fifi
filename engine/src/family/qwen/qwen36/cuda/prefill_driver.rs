@@ -240,7 +240,7 @@ pub(super) fn fixed_chunk_rows(capacity: usize, cap: usize) -> usize {
 }
 
 pub(super) fn fixed_staging_rows(capacity: usize) -> usize {
-    crate::family::qwen::qwen36::admission_sketch::fixed_staging_rows(capacity)
+    crate::family::admission_sketch::fixed_staging_rows(capacity)
 }
 
 pub(super) fn admit_fixed_direct(
@@ -306,7 +306,7 @@ pub(super) fn admit_fixed(
 /// this tier; retuning the candidate means retuning the tier deliberately.
 /// Canonical value and rule live in `admission_sketch`, shared with preflight.
 pub(super) const FULL_STAGE_TIER_ROWS: usize =
-    crate::family::qwen::qwen36::admission_sketch::FULL_STAGE_TIER_ROWS;
+    crate::family::admission_sketch::FULL_STAGE_TIER_ROWS;
 
 /// The wide candidate applies only where it is actually wider than today's stage.
 pub(super) fn wide_stage_candidate(capacity: usize, wide_flag: bool) -> bool {

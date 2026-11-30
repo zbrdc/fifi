@@ -1699,8 +1699,10 @@ fn estimate_q36(
     backend: crate::family::qwen::qwen36::settings::Backend,
     facts: &HardwareFacts,
 ) -> Result<Estimate, crate::EngError> {
-    use crate::family::admission_sketch::ADMISSION_UNCERTAINTY_BAND_BYTES;
-    use crate::family::qwen::qwen36::admission_sketch as sketch;
+    use crate::family::admission_sketch::{
+        ADMISSION_UNCERTAINTY_BAND_BYTES, cuda_verdict_and_proposal,
+    };
+    use crate::family::qwen::qwen36::settings as sketch;
     use crate::family::qwen::qwen36::settings::Backend;
 
     // The one CUDA demand model: the same builder the family's preflight
@@ -1760,7 +1762,7 @@ fn estimate_q36(
                 // The verdict and the proposal are the one shared call the
                 // preflight rows also make; the receipt above is the estimate's
                 // own composition of the same demand's terms.
-                let (verdict, largest_fitting) = sketch::cuda_verdict_and_proposal(
+                let (verdict, largest_fitting) = cuda_verdict_and_proposal(
                     *free,
                     weights,
                     &cuda_demand_at,

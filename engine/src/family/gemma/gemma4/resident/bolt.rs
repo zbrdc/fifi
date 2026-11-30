@@ -486,13 +486,19 @@ pub(crate) fn bolt_demand(
     wide_prefill: bool,
     prefill_rows: usize,
 ) -> Result<crate::kernels::cuda::plan::Demand, EngError> {
-    let kv = super::super::budget::bolt_kv_plan(cells as u64)
+    use crate::family::mem::hybrid_kv;
+    let kv = hybrid_kv::spec_full_kv_plan(&NEMOTRON_BOLT_E4B, cells as u64)
         .ok_or_else(|| EngError::MemoryPlan("the Bolt KV budget overflows".into()))?;
     // The first session: the full-attention layers' cells and every sliding layer's ring.
     let kv_bytes = kv
         .positions
         .checked_mul(kv.bytes_per_position)
-        .and_then(|bytes| bytes.checked_add(super::super::budget::bolt_ring_bytes(prefill_rows)?))
+        .and_then(|bytes| {
+            bytes.checked_add(hybrid_kv::spec_ring_kv8_bytes(
+                &NEMOTRON_BOLT_E4B,
+                prefill_rows,
+            )?)
+        })
         .ok_or_else(|| EngError::MemoryPlan("the Bolt KV cache charge overflows".into()))?;
     let scratch = scratch_bytes(attn_splits, wide_prefill, prefill_rows)
         .ok_or_else(|| EngError::MemoryPlan("the Bolt scratch charge overflows".into()))?;
@@ -500,7 +506,7 @@ pub(crate) fn bolt_demand(
         tensors: weights_bytes,
         kv_cache: kv_bytes,
         work: scratch,
-        headroom: super::super::budget::BOLT_HEADROOM_BYTES,
+        headroom: crate::family::mem::DEVICE.bolt_headroom,
     })
 }
 
@@ -510,18 +516,22 @@ type Planned = (usize, usize, usize, crate::kernels::cuda::plan::Demand);
 /// The working set shared by every session and the first session's sliding rings, which are
 /// charged with it: the rings do not grow with the context, so they are not part of the pool.
 fn shared_bytes(splits: Option<usize>, wide: bool, rows: usize) -> Option<u64> {
-    scratch_bytes(splits, wide, rows)?.checked_add(super::super::budget::bolt_ring_bytes(rows)?)
+    scratch_bytes(splits, wide, rows)?.checked_add(
+        crate::family::mem::hybrid_kv::spec_ring_kv8_bytes(&NEMOTRON_BOLT_E4B, rows)?,
+    )
 }
 
 /// The byte figures of Bolt's per-session cell sizing, planned by the shared card-fit rule.
 fn cell_figures(splits: Option<usize>, wide: bool, rows: usize) -> Result<CellFigures, EngError> {
+    use crate::family::mem::hybrid_kv;
     CellFigures::checked(
-        super::super::budget::bolt_kv_bytes_per_position(),
+        hybrid_kv::spec_full_kv8_bytes_per_position(&NEMOTRON_BOLT_E4B),
         shared_bytes(splits, wide, rows),
         (
-            super::super::budget::BOLT_HEADROOM_BYTES,
-            super::super::budget::BOLT_SEQ_FIXED_BYTES
-                .saturating_add(super::super::budget::bolt_ring_bytes(rows).unwrap_or(u64::MAX)),
+            crate::family::mem::DEVICE.bolt_headroom,
+            hybrid_kv::window_seq_fixed_bytes(NEMOTRON_BOLT_E4B.vocab).saturating_add(
+                hybrid_kv::spec_ring_kv8_bytes(&NEMOTRON_BOLT_E4B, rows).unwrap_or(u64::MAX),
+            ),
         ),
     )
     .ok_or_else(|| EngError::MemoryPlan("the Bolt cell figures overflow".into()))
@@ -600,7 +610,10 @@ pub(crate) fn load_choosing(
         let rows = cell_figures(split, wide, Bolt::WINDOW_ROWS)?.prefill_rows(
             free,
             file.bytes,
-            (super::super::budget::BOLT_PREFILL_LADDER, FALLBACK_CELLS),
+            (
+                crate::family::mem::hybrid_kv::WINDOW_PREFILL_LADDER_64_TO_8,
+                FALLBACK_CELLS,
+            ),
             &|rows| shared_bytes(split, wide, rows),
             "FIFI_BOLT_PREFILL_ROWS",
         );
@@ -872,7 +885,9 @@ pub(crate) fn load_choosing(
     let pool = cell_figures(split, wide, rows)?.held_pool(pool, held, sessions);
     // The memory receipt: a report, never a reason to fail a good start.
     let receipt = ctx.memory_info().map(|info| {
-        let per_position = super::super::budget::bolt_kv_bytes_per_position().unwrap_or(0);
+        let per_position =
+            crate::family::mem::hybrid_kv::spec_full_kv8_bytes_per_position(&NEMOTRON_BOLT_E4B)
+                .unwrap_or(0);
         let cells = u64::try_from(pool).unwrap_or(0);
         crate::family::mem::fill::TierReceipt::dense_only(
             (
@@ -1035,8 +1050,9 @@ impl Bolt {
         let who = seq.id;
         let cells = fund_growth(&mut seq.lease, who, held, positions, self.cells)?;
         // The old planes stay until the copy ends: the card must hold both.
-        let per_position = crate::family::gemma::gemma4::budget::bolt_seq_cost(self.rows)
-            .map_or(0, |cost| cost.per_position);
+        let per_position =
+            crate::family::mem::hybrid_kv::spec_hybrid_seq_cost(&NEMOTRON_BOLT_E4B, self.rows)
+                .map_or(0, |cost| cost.per_position);
         let cells = fit_planes(
             &mut seq.lease,
             who,
@@ -3200,9 +3216,12 @@ mod tests {
         let plan = plan_seqs(
             SeqInputs {
                 free,
-                headroom: crate::family::gemma::gemma4::budget::BOLT_HEADROOM_BYTES,
-                cost: crate::family::gemma::gemma4::budget::bolt_seq_cost(model.rows)
-                    .expect("cost"),
+                headroom: crate::family::mem::DEVICE.bolt_headroom,
+                cost: crate::family::mem::hybrid_kv::spec_hybrid_seq_cost(
+                    &NEMOTRON_BOLT_E4B,
+                    model.rows,
+                )
+                .expect("cost"),
                 context: initial as u64,
                 row_cap: Bolt::WINDOW_ROWS,
                 ceiling: Bolt::WINDOW_ROWS,
@@ -3441,7 +3460,7 @@ mod tests {
             // The budget's closed form is the same number: every full-attention position and one
             // window of the sliding layers.
             assert_eq!(
-                crate::family::gemma::gemma4::budget::bolt_snapshot_bytes(*fed),
+                crate::family::mem::hybrid_kv::spec_snapshot_kv8_bytes(&NEMOTRON_BOLT_E4B, *fed),
                 Some(snapshot.bytes() as u64),
                 "budget at {fed}"
             );
@@ -3868,7 +3887,7 @@ mod tests {
         let n = prompt.len();
         // The planned rows (the shipped cap), 33 and 3 (partial final batches) and 1.
         for width in [
-            crate::family::gemma::gemma4::budget::BOLT_PREFILL_LADDER[0],
+            crate::family::mem::hybrid_kv::WINDOW_PREFILL_LADDER_64_TO_8[0],
             33,
             Bolt::WINDOW_ROWS,
             3,
