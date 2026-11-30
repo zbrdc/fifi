@@ -36,8 +36,8 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::prefill::attn_prefill::{
-    AttnKvRaw, AttnPrefillLaunch, AttnPrefillRaw, attn_prefill_d512_supported, attn_prefill_launch,
-    attn_prefill_q8_d256_supported,
+    AttnKvRaw, AttnPrefillLaunch, AttnPrefillRaw, attn_prefill_d512_supported,
+    attn_prefill_f16_group4_supported, attn_prefill_launch, attn_prefill_q8_d256_supported,
 };
 use crate::kernels::cuda::resident::attn_prep::{HEAD_DIM, MAX_ROWS, MAX_TOKENS};
 use crate::tensor::Dtype;
@@ -815,7 +815,8 @@ fn check_shape_mode(
     }
     let n_kv_head = shape.n_kv_head;
     // The fp16 linear path is compiled for groups 1 and 8 at both head sizes, and for group 4
-    // at 256 only: the 128-wide entry has no group-4 instantiation.
+    // at 256 only: the 128-wide entry has no group-4 instantiation. The launch method refuses
+    // group 4 where the device's arm is the SIMT kernel.
     if !(1..=MAX_KV_HEADS).contains(&n_kv_head)
         || !(1..=MAX_TOKENS).contains(&shape.n_head)
         || !shape.n_head.is_multiple_of(n_kv_head)
@@ -1407,6 +1408,19 @@ impl CudaContext {
         })
     }
 
+    /// Whether the device of this context runs the F16 head_dim 256 kernels at a group of 4 (16
+    /// query heads over 4 kv heads): the launch refuses a group of 4 where the arm is the SIMT
+    /// kernel, which was validated for group 8 only.
+    pub(crate) fn attn_prefill_f16_group4_supported(&self) -> Result<bool, EngError> {
+        let _dispatch = self.enter()?;
+        attn_prefill_f16_group4_supported().map_err(|status| {
+            crate::kernels::cuda::diagnostic_backend_error(
+                "attn_prefill F16 head_dim 256 group 4 device query",
+                status,
+            )
+        })
+    }
+
     fn attn_prefill_enqueue(
         &self,
         stream: &DeviceStream,
@@ -1446,6 +1460,20 @@ impl CudaContext {
             check_segment_shape(&call.shape, call.q_tile, &call.split, call.storage)?
         };
         ints.ld = if call.proj.is_some() { ints.ld } else { 0 };
+        // The native launch refuses group 4 at 256 where the arm is the SIMT kernel, which was
+        // validated for group 8 only. A native rejection latches the backend, so the call is
+        // refused here as a rule, before any launch.
+        if matches!(call.storage, AttnKvStorage::F16)
+            && call.shape.head_dim == HEAD_DIM
+            && call.shape.n_head == 4 * call.shape.n_kv_head
+            && !self.attn_prefill_f16_group4_supported()?
+        {
+            return Err(rule(
+                "group",
+                "4 query heads per kv head at head_dim 256 on F16 planes needs the dsplit kernel \
+                 (sm_80 PTX or newer); this device's arm is the SIMT kernel",
+            ));
+        }
         check_span_split(&call)?;
         if full && call.shape.head_dim == CPF_ATTN_WIDE_HEAD_DIM && !wide_split_check_skipped() {
             check_wide_split(&call)?;

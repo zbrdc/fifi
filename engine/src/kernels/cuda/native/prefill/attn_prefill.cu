@@ -1091,8 +1091,8 @@ Failure enqueue_typed(const Args &k, void *stream) {
         failure.record(arm.err, INFERENCE_CUDA_STAGE_LAUNCH);
         if (!failure.ok() && cudaPeekAtLastError() == arm.err)
             (void)cudaGetLastError();  // consume the duplicate of the reported arm failure
-        /* The SIMT kernel lays its rows out as 8 head lanes per token; only the dsplit kernel
-         * reads kGroup, so a group of 4 is refused on a device that cannot fit dsplit. */
+        /* The SIMT arm lays its rows out as 8 head lanes per token and was validated for group 8
+         * only, so a group of 4 is refused where that arm is the selected one. */
         if (failure.ok() && kGroup == 4 && !arm.dsplit)
             failure.record(cudaErrorInvalidConfiguration, INFERENCE_CUDA_STAGE_LAUNCH);
         if (failure.ok()) {
@@ -1822,6 +1822,28 @@ extern "C" int inference_cuda_attn_prefill_q8_d256_supported(int *out_supported)
             const D512Arm arm = q8_d256_arm<kGroup>(device);
             err = arm.err;
             if (err == cudaSuccess) *out_supported = arm.ok ? 1 : 0;
+        }
+        (void)cudaGetLastError();
+        return (int)err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+/* Whether the calling thread's current device serves the F16 head_dim 256 kernels at a group of
+ * 4 (16 query heads over 4 kv heads): enqueue_typed refuses group 4 where the arm is the SIMT
+ * kernel (PTX below sm_80, the Xavier), which was validated for group 8 only. Launches nothing;
+ * the answer is the one enqueue_typed<256, 4> acts on. */
+extern "C" int inference_cuda_attn_prefill_f16_group4_supported(int *out_supported) {
+    try {
+        if (out_supported == NULL) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        *out_supported = 0;
+        int device = -1;
+        cudaError_t err = cudaGetDevice(&device);
+        if (err == cudaSuccess) {
+            const PartArm arm = arm_part_for_device<256, 4>(device);
+            err = arm.err;
+            if (err == cudaSuccess) *out_supported = arm.dsplit ? 1 : 0;
         }
         (void)cudaGetLastError();
         return (int)err;

@@ -181,6 +181,11 @@ int inference_cuda_attn_prefill_d512_supported(int *out_supported);
  * opt-in of at least 96 KB), else 0. Launches nothing; unsupported devices keep the scalar Q8
  * fallback inside attn_prefill_launch. */
 int inference_cuda_attn_prefill_q8_d256_supported(int *out_supported);
+/* Writes 1 to *out_supported when the calling thread's current device runs the F16 head_dim 256
+ * kernels at a group of 4 (16 query heads over 4 kv heads). attn_prefill_launch refuses a group
+ * of 4 where the arm is the SIMT kernel (PTX below sm_80), which was validated for group 8 only.
+ * Launches nothing. */
+int inference_cuda_attn_prefill_f16_group4_supported(int *out_supported);
 int inference_cuda_attn_prefill_launch(const inference_cuda_attn_prefill_args *args,
                                        void *stream, int *out_stage);
 
