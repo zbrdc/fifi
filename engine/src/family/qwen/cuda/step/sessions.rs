@@ -1030,7 +1030,10 @@ impl LoopStep<'_> {
 
         self.rows.core.cur.set(0);
         self.rows.core.resid[0].write_at_enqueue(&self.stream, 0, &le_f32(embeds))?;
-        walk::visits(&mut WindowWalk(self, &tables), m, 0, |_, _| Ok(()))?;
+        {
+            let _guard = self.decode_heat_guard();
+            walk::visits(&mut WindowWalk(self, &tables), m, 0, |_, _| Ok(()))?;
+        }
 
         let final_resid = &self.rows.core.resid[self.rows.core.cur.get()];
         let norm_w = self.output_norm.range(0, h * F32)?;

@@ -22,15 +22,18 @@
 //! returns without synchronizing (the caller drains via [`LoopStep::stream`]), so the same
 //! list is what a later capture slice replays.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::EngError;
+use crate::family::mem::moe_heat::{
+    MoeHeatConfig, MoeHeatGeometry, MoeHeatReport, MoeHeatTracker,
+};
 use crate::family::project::cuda::CudaWeights;
 use crate::family::session::Kept;
-use crate::family::step::recipe::Layer;
+use crate::family::step::recipe::{Forward, Layer};
 #[cfg(test)]
-use crate::family::step::recipe::{Forward, Mixer};
+use crate::family::step::recipe::Mixer;
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::Map;
 use crate::family::step::spec_host::VerifySpecState;
@@ -142,6 +145,13 @@ pub(crate) struct LoopStep<'a> {
     dormant: Option<Rc<StepDormantExecutor>>,
     /// RAII session handle for whichever sequence is currently loaded in `self.state`.
     active_dormant_session: Option<DormantSessionGuard>,
+    /// Opt-in routed-MoE working-set heat and shadow eviction observer (`FIFI_MOE_HEAT_TELEMETRY=1`).
+    moe_heat: Option<RefCell<MoeHeatTracker>>,
+    /// Maps trunk visit index -> dense routed-layer index `[0..routed_layers)` for `moe_heat`.
+    visit_to_routed: Vec<Option<usize>>,
+    /// True while inside single-sequence or batched-window decode so `moe_heat` separates decode
+    /// from prefill heat cleanly.
+    moe_heat_is_decode: Cell<bool>,
     /// The projections' route: the f32 decode matvec over f32 rows, or the matvec over q8_1.
     dq: bool,
     /// The same choice for chunks of several rows.
@@ -164,6 +174,13 @@ pub(crate) struct Routing {
     pub(crate) pre_scale: f32,
     pub(crate) iterations: usize,
     pub(crate) fixed_identity: bool,
+}
+
+pub(super) struct DecodeHeatGuard<'b>(&'b Cell<bool>);
+impl Drop for DecodeHeatGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 fn native<'a>(
@@ -405,6 +422,53 @@ impl<'a> LoopStep<'a> {
             open_step_state_and_dormant(&ctx, &spec, dg, cache_rows, q8_kv, dormant_cfg)?;
         let dormant = dormant.map(Rc::new);
         let active_dormant_session = dormant.as_ref().map(StepDormantExecutor::root_session_guard);
+        let mut visit_to_routed = Vec::with_capacity(layers.len());
+        let mut routed_count = 0usize;
+        let mut total_routed_bytes = 0u64;
+        for layer in &layers {
+            if let Forward::Routed(names) = &layer.forward {
+                visit_to_routed.push(Some(routed_count));
+                routed_count += 1;
+                for name in &names.stacks {
+                    total_routed_bytes = total_routed_bytes
+                        .saturating_add(native(weights, family, name)?.bytes() as u64);
+                }
+            } else {
+                visit_to_routed.push(None);
+            }
+        }
+        // Skip the `cache_rows == 1` VRAM probe inside `open_planned` so telemetry initializes
+        // and logs once for the served step.
+        let moe_heat = match (MoeHeatConfig::from_env()?, &moe) {
+            (Some(heat_cfg), Some((moe_dims, _))) if routed_count > 0 && cache_rows > 1 => {
+                let total_experts = (routed_count as u64)
+                    .saturating_mul(moe_dims.experts as u64)
+                    .max(1);
+                let expert_bytes = (total_routed_bytes / total_experts).max(1);
+                let plane_cell_bytes = attend::plane_bytes(2, spec.heads_kv, spec.head_dim, q8_kv)
+                    .saturating_sub(attend::plane_bytes(1, spec.heads_kv, spec.head_dim, q8_kv));
+                let kv_bytes_per_cell = (spec.attend_slots as u64)
+                    .saturating_mul(2)
+                    .saturating_mul(plane_cell_bytes as u64)
+                    .max(1);
+                let geom = MoeHeatGeometry::with_default_granule(
+                    routed_count,
+                    moe_dims.experts,
+                    moe_dims.used,
+                    expert_bytes,
+                    kv_bytes_per_cell,
+                );
+                eprintln!(
+                    "{family} cuda: moe heat telemetry ON (layers={routed_count}, experts={}, top_k={}, mean_expert_bytes={expert_bytes}, kv_bytes_per_cell={kv_bytes_per_cell}, staging_reserve={} B, pcie={:.1} GB/s)",
+                    moe_dims.experts,
+                    moe_dims.used,
+                    heat_cfg.staging_reserve_bytes,
+                    heat_cfg.pcie_gb_s
+                );
+                Some(RefCell::new(MoeHeatTracker::new(geom, heat_cfg)?))
+            }
+            _ => None,
+        };
         Ok(Self {
             stream: ctx.stream()?,
             layers,
@@ -441,6 +505,9 @@ impl<'a> LoopStep<'a> {
             pinned_stage_enabled: sessions::step_pinned_stage_from_env(),
             dormant,
             active_dormant_session,
+            moe_heat,
+            visit_to_routed,
+            moe_heat_is_decode: Cell::new(false),
             dq: decode_dq(),
             exact_chunks: prefill::exact_gemm(),
             ctx,
@@ -473,16 +540,22 @@ impl<'a> LoopStep<'a> {
         self.decode_inner(embed_row, pos, Some(trace))
     }
 
+    pub(super) fn decode_heat_guard(&self) -> DecodeHeatGuard<'_> {
+        self.moe_heat_is_decode.set(true);
+        DecodeHeatGuard(&self.moe_heat_is_decode)
+    }
+
     fn exec_decode_step(
         &mut self,
         pos: usize,
         use_tail: bool,
         mut body: impl FnMut(&Self) -> Result<(), EngError>,
     ) -> Result<(), EngError> {
-        let use_graph = self
-            .dormant
-            .as_ref()
-            .is_none_or(|d| d.can_capture_graph(pos));
+        let use_graph = self.moe_heat.is_none()
+            && self
+                .dormant
+                .as_ref()
+                .is_none_or(|d| d.can_capture_graph(pos));
         if use_graph {
             let slot = if use_tail {
                 &mut self.tail_replay
@@ -502,6 +575,7 @@ impl<'a> LoopStep<'a> {
             self.rows.core.cur.set(left?);
         } else {
             self.forget_records();
+            let _guard = self.decode_heat_guard();
             body(self)?;
         }
         if let Some(d) = &self.dormant {
@@ -694,6 +768,10 @@ impl<'a> LoopStep<'a> {
         self.dormant
             .as_ref()
             .map(|d| d.production_report(&self.state))
+    }
+
+    pub(crate) fn moe_heat_report(&self) -> Option<MoeHeatReport> {
+        self.moe_heat.as_ref().map(|h| h.borrow().report())
     }
 
     #[cfg(test)]

@@ -676,6 +676,10 @@ impl ExecutorOps for CardHost {
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         self.stepper.device().step.dormant_production_report()
     }
+
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        self.stepper.device().step.moe_heat_report()
+    }
 }
 
 impl PartHost for CardHost {
@@ -967,6 +971,9 @@ impl DeviceStep for CardDevice {
     }
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         self.step.dormant_production_report()
+    }
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        self.step.moe_heat_report()
     }
     fwd_field!(step =>
         fn decode_token(&mut self, token: u32, pos: usize, sampler_vocab: usize) -> Result<u32, EngError>;

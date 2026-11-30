@@ -755,6 +755,7 @@ fn prefill<E: ExecutorOps>(
             sync_prefix_catalog(shared, executor);
         }
         slot.usage.prefill_bank = slot.prefill_bank.take().map(Box::new);
+        shared.update_moe_heat(executor.moe_heat_report());
     }
     Ok(())
 }
@@ -1838,6 +1839,7 @@ fn work_loop<E: ExecutorOps>(
             }
             let snap = executor.dormant_report();
             shared.update_dormant(snap);
+            shared.update_moe_heat(executor.moe_heat_report());
             snap
         } else {
             None

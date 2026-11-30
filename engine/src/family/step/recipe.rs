@@ -411,6 +411,10 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn enter(&self, _visit: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
         Ok(())
     }
+    /// Observes routed MoE expert picks immediately after `moe::forward_on` (default no-op).
+    fn observe_routed(&self, _visit: usize, _n: usize) -> Result<(), EngError> {
+        Ok(())
+    }
     /// The widths of the delta-rule layers and the rows of the per-channel rule.
     fn delta(&self) -> Result<(delta::Dims, Option<ChannelRows<'_, D>>), EngError> {
         unsupported(self.family(), "a delta-rule layer")
@@ -747,6 +751,7 @@ impl<M: Model> Visits for Walk<'_, M> {
                     let (dims, scratch, shared) = m.routed_opt(n)?;
                     let (x, out) = (core.normed_rows(), &core.forward_out);
                     moe::forward_on(&io, names, dims, scratch, shared, x, n, out)?;
+                    m.observe_routed(visit, n)?;
                 }
                 Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
             },
@@ -911,6 +916,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     let (dims, scratch, shared) = m.routed_opt(n)?;
                     let (x, out) = (core.normed_rows_for::<D>(), &core.forward_out);
                     moe::forward_on(&io, names, dims, scratch, shared, x, n, out)?;
+                    m.observe_routed(visit, n)?;
                 }
                 Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
             },

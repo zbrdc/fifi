@@ -336,6 +336,10 @@ pub(crate) trait ExecutorOps {
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         None
     }
+    /// Opt-in routed-MoE working-set heat and shadow eviction snapshot (`None` when off).
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        None
+    }
     /// Evicts ONE of the engine's evictable prefix entries per the incremental denial order: dead
     /// tips first, then redundant single-chain interior anchors, then anchor leaves, then branch
     /// points (a shared header), oldest first within each tier; `protect` (the denied job's
@@ -771,6 +775,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         self.step.dormant_report()
     }
+
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        self.step.moe_heat_report()
+    }
 }
 
 /// Kept running state plus an optional trailing target-feature tap window for speculative prefix
@@ -1178,6 +1186,13 @@ where
         match self {
             Self::Plain(a) => a.dormant_report(),
             Self::Spec(b) => b.dormant_report(),
+        }
+    }
+
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        match self {
+            Self::Plain(a) => a.moe_heat_report(),
+            Self::Spec(b) => b.moe_heat_report(),
         }
     }
 

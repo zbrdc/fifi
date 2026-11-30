@@ -1124,6 +1124,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::dormant_report(&self.step)
     }
 
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        ExecutorOps::moe_heat_report(&self.step)
+    }
+
     fn save_prefix(
         &mut self,
         st: &PooledSession<E::Part>,

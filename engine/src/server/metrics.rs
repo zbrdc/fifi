@@ -350,6 +350,7 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
     );
 
     render_dormant_metrics(&mut out, &rows);
+    render_moe_heat_metrics(&mut out, &rows);
     if rows.iter().any(|r| {
         r.snapshot
             .session_park
@@ -547,6 +548,218 @@ fn render_dormant_metrics(out: &mut String, rows: &[EngineRow]) {
             |d| d.peer.bytes_spilled,
         );
     }
+}
+
+fn render_moe_heat_metrics(out: &mut String, rows: &[EngineRow]) {
+    let armed: Vec<&EngineRow> = rows
+        .iter()
+        .filter(|r| r.snapshot.moe_heat.is_some())
+        .collect();
+    if armed.is_empty() {
+        return;
+    }
+    let write_u64 = |out: &mut String,
+                     name: &str,
+                     help: &str,
+                     kind: &str,
+                     value: fn(&crate::family::mem::moe_heat::MoeHeatReport) -> u64| {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        for r in &armed {
+            let h = r.snapshot.moe_heat.as_ref().expect("filtered");
+            let id = escape_label(&r.id);
+            let model = escape_label(&r.model);
+            let _ = writeln!(out, "{name}{{engine=\"{id}\",model=\"{model}\"}} {}", value(h));
+        }
+    };
+    let write_pct = |out: &mut String,
+                     name: &str,
+                     help: &str,
+                     bps: fn(&crate::family::mem::moe_heat::MoeHeatReport) -> u64| {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} gauge");
+        for r in &armed {
+            let h = r.snapshot.moe_heat.as_ref().expect("filtered");
+            let id = escape_label(&r.id);
+            let model = escape_label(&r.model);
+            let _ = writeln!(
+                out,
+                "{name}{{engine=\"{id}\",model=\"{model}\"}} {:.2}",
+                bps(h) as f64 / 100.0
+            );
+        }
+    };
+    let write_frac_u64 =
+        |out: &mut String,
+         name: &str,
+         help: &str,
+         kind: &str,
+         value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> u64| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} {kind}");
+            for r in &armed {
+                let h = r.snapshot.moe_heat.as_ref().expect("filtered");
+                let id = escape_label(&r.id);
+                let model = escape_label(&r.model);
+                for f in &h.fractions {
+                    let _ = writeln!(
+                        out,
+                        "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {}",
+                        f.evict_pct,
+                        value(f)
+                    );
+                }
+            }
+        };
+    let write_frac_f64 =
+        |out: &mut String,
+         name: &str,
+         help: &str,
+         value: fn(&crate::family::mem::moe_heat::MoeShadowFractionReport) -> f64| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            for r in &armed {
+                let h = r.snapshot.moe_heat.as_ref().expect("filtered");
+                let id = escape_label(&r.id);
+                let model = escape_label(&r.model);
+                for f in &h.fractions {
+                    let _ = writeln!(
+                        out,
+                        "{name}{{engine=\"{id}\",model=\"{model}\",evict_pct=\"{}\"}} {:.4}",
+                        f.evict_pct,
+                        value(f)
+                    );
+                }
+            }
+        };
+
+    write_u64(
+        out,
+        "fifi_moe_heat_decode_tokens_total",
+        "Total generated decode tokens observed by routed-MoE heat telemetry.",
+        "counter",
+        |h| h.decode_tokens,
+    );
+    write_u64(
+        out,
+        "fifi_moe_heat_prefill_tokens_total",
+        "Total prompt prefill tokens observed by routed-MoE heat telemetry.",
+        "counter",
+        |h| h.prefill_tokens,
+    );
+    write_u64(
+        out,
+        "fifi_moe_heat_decode_lookups_total",
+        "Total routed expert lookups across all layers during decode.",
+        "counter",
+        |h| h.decode_lookups,
+    );
+    write_u64(
+        out,
+        "fifi_moe_heat_prefill_lookups_total",
+        "Total routed expert lookups across all layers during prefill.",
+        "counter",
+        |h| h.prefill_lookups,
+    );
+    write_u64(
+        out,
+        "fifi_moe_heat_expert_bytes",
+        "Device weight bytes per single routed expert (gate + up + down).",
+        "gauge",
+        |h| h.expert_bytes,
+    );
+    write_u64(
+        out,
+        "fifi_moe_heat_staging_reserve_bytes",
+        "Staging and metadata reserve bytes deducted from gross evicted expert bytes.",
+        "gauge",
+        |h| h.staging_reserve_bytes,
+    );
+    write_u64(
+        out,
+        "fifi_moe_heat_kv_bytes_per_cell",
+        "Device KV cache bytes per cell for net extra KV cell calculations.",
+        "gauge",
+        |h| h.kv_bytes_per_cell,
+    );
+    write_pct(
+        out,
+        "fifi_moe_heat_unique_decode_experts_pct",
+        "Percent of total routed experts touched during decode.",
+        |h| h.unique_decode_experts_bps,
+    );
+    write_pct(
+        out,
+        "fifi_moe_heat_unique_prefill_experts_pct",
+        "Percent of total routed experts touched during prefill.",
+        |h| h.unique_prefill_experts_bps,
+    );
+    write_pct(
+        out,
+        "fifi_moe_heat_unique_total_experts_pct",
+        "Percent of total routed experts touched across decode or prefill.",
+        |h| h.unique_total_experts_bps,
+    );
+    write_frac_u64(
+        out,
+        "fifi_moe_heat_gross_evicted_bytes",
+        "Gross VRAM weight bytes evicted at evict_pct before staging reserve deduction.",
+        "gauge",
+        |f| f.gross_evicted_bytes,
+    );
+    write_frac_u64(
+        out,
+        "fifi_moe_heat_net_reclaimable_bytes",
+        "Net VRAM bytes reclaimable at evict_pct after staging reserve deduction.",
+        "gauge",
+        |f| f.net_reclaimable_bytes,
+    );
+    write_frac_u64(
+        out,
+        "fifi_moe_heat_net_extra_kv_cells",
+        "Net additional granule-aligned GPU KV cells gained at evict_pct.",
+        "gauge",
+        |f| f.net_extra_kv_cells,
+    );
+    write_frac_u64(
+        out,
+        "fifi_moe_heat_decode_misses_total",
+        "Cumulative batch-deduplicated demand-reload misses during decode at evict_pct.",
+        "counter",
+        |f| f.decode_misses,
+    );
+    write_frac_u64(
+        out,
+        "fifi_moe_heat_prefill_misses_total",
+        "Cumulative batch-deduplicated demand-reload misses during prefill at evict_pct.",
+        "counter",
+        |f| f.prefill_misses,
+    );
+    write_frac_u64(
+        out,
+        "fifi_moe_heat_decode_miss_bytes_total",
+        "Cumulative PCIe expert weight bytes required for decode reloads at evict_pct.",
+        "counter",
+        |f| f.decode_miss_bytes,
+    );
+    write_frac_f64(
+        out,
+        "fifi_moe_heat_decode_hit_rate_pct",
+        "Decode-hot expert retention rate (percent of decode lookups hitting shadow VRAM).",
+        |f| f.decode_hit_rate_bps as f64 / 100.0,
+    );
+    write_frac_f64(
+        out,
+        "fifi_moe_heat_decode_misses_per_token",
+        "Mean demand-reloaded cold-expert misses per generated decode token at evict_pct.",
+        |f| f.decode_misses_per_k_tokens as f64 / 1_000.0,
+    );
+    write_frac_f64(
+        out,
+        "fifi_moe_heat_est_reload_ms_per_token",
+        "Projected PCIe expert reload milliseconds per generated token at evict_pct.",
+        |f| f.est_decode_reload_us_per_token as f64 / 1_000.0,
+    );
 }
 
 fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
@@ -1291,6 +1504,7 @@ mod tests {
             admission: Default::default(),
             slo: Default::default(),
             dormant: None,
+            moe_heat: None,
             session_park: None,
         };
         let mut out = String::new();
@@ -1569,6 +1783,7 @@ mod tests {
                 admission: Default::default(),
                 slo: Default::default(),
                 dormant: None,
+                moe_heat: None,
                 session_park: None,
             },
         };
@@ -1603,6 +1818,55 @@ mod tests {
             "fifi_gdn_anchors_live{engine=\"e1\",model=\"qwen36\"} 3",
             "fifi_gdn_anchors_bytes{engine=\"e1\",model=\"qwen36\"} 12288",
             "fifi_gdn_anchor_hits_total{engine=\"e1\",model=\"qwen36\",kind=\"turn_pre_think\"} 1",
+        ] {
+            assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn moe_heat_metrics_render_only_when_armed_with_evict_pct_labels() {
+        use crate::family::mem::moe_heat::{MoeHeatConfig, MoeHeatGeometry, MoeHeatTracker};
+        use crate::sched::worker::EngineMetricsSnapshot;
+
+        let mut row = EngineRow {
+            id: "e1".into(),
+            model: "qwen36".into(),
+            snapshot: EngineMetricsSnapshot {
+                state: EngineState::Ready,
+                live: 0,
+                queued: 0,
+                ticks: Default::default(),
+                admission: Default::default(),
+                slo: Default::default(),
+                dormant: None,
+                moe_heat: None,
+                session_park: None,
+            },
+        };
+        let mut out = String::new();
+        render_moe_heat_metrics(&mut out, std::slice::from_ref(&row));
+        assert!(out.is_empty(), "unarmed engine emits no moe_heat metrics");
+
+        let geom = MoeHeatGeometry::with_default_granule(2, 20, 2, 1_000_000, 10_000);
+        let cfg = MoeHeatConfig {
+            staging_reserve_bytes: 0,
+            ..MoeHeatConfig::default()
+        };
+        let mut tracker = MoeHeatTracker::new(geom, cfg).expect("tracker");
+        tracker.observe_layer(0, false, 1, &[0, 19]);
+        tracker.observe_layer(1, false, 1, &[0, 19]);
+        row.snapshot.moe_heat = Some(tracker.report());
+
+        render_moe_heat_metrics(&mut out, &[row]);
+        for expected in [
+            "fifi_moe_heat_decode_tokens_total{engine=\"e1\",model=\"qwen36\"} 1",
+            "fifi_moe_heat_unique_decode_experts_pct{engine=\"e1\",model=\"qwen36\"} 10.00",
+            "fifi_moe_heat_gross_evicted_bytes{engine=\"e1\",model=\"qwen36\",evict_pct=\"5\"} 2000000",
+            "fifi_moe_heat_net_reclaimable_bytes{engine=\"e1\",model=\"qwen36\",evict_pct=\"5\"} 2000000",
+            "fifi_moe_heat_decode_misses_total{engine=\"e1\",model=\"qwen36\",evict_pct=\"20\"} 2",
+            "fifi_moe_heat_decode_hit_rate_pct{engine=\"e1\",model=\"qwen36\",evict_pct=\"20\"} 50.0000",
+            "fifi_moe_heat_decode_misses_per_token{engine=\"e1\",model=\"qwen36\",evict_pct=\"20\"} 2.0000",
+            "fifi_moe_heat_est_reload_ms_per_token{engine=\"e1\",model=\"qwen36\",evict_pct=\"20\"} 0.1250",
         ] {
             assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
         }

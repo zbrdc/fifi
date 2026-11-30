@@ -21,6 +21,7 @@ pub(crate) mod fill;
 mod host;
 pub(crate) mod kv_expert_arbitrage;
 pub(crate) mod layer_rung;
+pub(crate) mod moe_heat;
 #[cfg(test)]
 mod layer_rung_real_tests;
 mod unified;

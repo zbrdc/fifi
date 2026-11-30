@@ -100,6 +100,10 @@ pub(crate) trait TokenStepper {
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         None
     }
+    /// Opt-in routed-MoE working-set heat and shadow eviction report (`None` when off).
+    fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+        None
+    }
 }
 
 /// The part of a model state that cannot be cut back to an earlier position, after `rows`
