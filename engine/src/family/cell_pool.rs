@@ -13,10 +13,7 @@
 )]
 
 use crate::EngError;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 /// The step a session's cells are rounded up to.
 pub(crate) const CELL_GRANULE: usize = 1024;
@@ -133,27 +130,64 @@ fn check_cells(cells: usize, ceiling: usize) -> Result<(), EngError> {
 /// The cells a request must be able to generate into, at least, before it is admitted.
 const MIN_COMPLETION_CELLS: usize = 256;
 
+#[derive(Clone, Copy, Debug)]
+struct PoolState {
+    total: usize,
+    used: usize,
+}
+
 /// The cells of one executor, shared by its sessions.
 pub(crate) struct CellPool {
-    total: usize,
-    used: AtomicUsize,
+    state: Mutex<PoolState>,
 }
 
 impl CellPool {
     pub(crate) fn new(total: usize) -> Arc<Self> {
         Arc::new(Self {
-            total,
-            used: AtomicUsize::new(0),
+            state: Mutex::new(PoolState { total, used: 0 }),
         })
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn total(&self) -> usize {
-        self.total
+        self.lock().total
+    }
+
+    #[allow(dead_code, reason = "Stage 5 physical expert/KV arbitration")]
+    pub(crate) fn used(&self) -> usize {
+        self.lock().used
     }
 
     /// The cells no session holds.
     pub(crate) fn free(&self) -> usize {
-        self.total.saturating_sub(self.used.load(Ordering::Acquire))
+        let s = self.lock();
+        s.total.saturating_sub(s.used)
+    }
+
+    /// Expands pool capacity by `extra_cells` (e.g. after reclaiming cold-expert VRAM) and returns
+    /// the new total capacity.
+    #[allow(dead_code, reason = "Stage 5 physical expert/KV arbitration")]
+    pub(crate) fn grow_total(&self, extra_cells: usize) -> usize {
+        let mut s = self.lock();
+        s.total = s.total.saturating_add(extra_cells);
+        s.total
+    }
+
+    /// Contracts pool capacity by up to `reclaim_cells` without ever dropping below currently
+    /// leased `used` cells (e.g. before restoring evicted experts to VRAM). Returns the actual
+    /// number of cells reclaimed from the pool.
+    #[allow(dead_code, reason = "Stage 5 physical expert/KV arbitration")]
+    pub(crate) fn shrink_total(&self, reclaim_cells: usize) -> usize {
+        let mut s = self.lock();
+        let free = s.total.saturating_sub(s.used);
+        let taken = reclaim_cells.min(free);
+        s.total -= taken;
+        taken
     }
 
     /// A lease of `cells` for a session of at most `ceiling`: a memory-plan error when the pool
@@ -174,22 +208,13 @@ impl CellPool {
 
     /// Takes `cells` for a new session, or `None` when the pool holds fewer free.
     pub(crate) fn lease(self: &Arc<Self>, cells: usize) -> Option<CellLease> {
-        let mut used = self.used.load(Ordering::Acquire);
-        loop {
-            let next = used.checked_add(cells).filter(|&next| next <= self.total)?;
-            match self
-                .used
-                .compare_exchange(used, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    return Some(CellLease {
-                        pool: Arc::clone(self),
-                        cells,
-                    });
-                }
-                Err(seen) => used = seen,
-            }
-        }
+        let mut s = self.lock();
+        let next = s.used.checked_add(cells).filter(|&next| next <= s.total)?;
+        s.used = next;
+        Some(CellLease {
+            pool: Arc::clone(self),
+            cells,
+        })
     }
 }
 
@@ -225,40 +250,26 @@ impl CellLease {
 
     /// Changes the lease to `cells`; `false` and no change when the pool cannot fund the growth.
     pub(crate) fn resize(&mut self, cells: usize) -> bool {
+        let mut s = self.pool.lock();
         if cells <= self.cells {
-            self.pool
-                .used
-                .fetch_sub(self.cells - cells, Ordering::AcqRel);
+            s.used = s.used.saturating_sub(self.cells - cells);
             self.cells = cells;
             return true;
         }
         let growth = cells - self.cells;
-        let mut used = self.pool.used.load(Ordering::Acquire);
-        loop {
-            let Some(next) = used
-                .checked_add(growth)
-                .filter(|&next| next <= self.pool.total)
-            else {
-                return false;
-            };
-            match self
-                .pool
-                .used
-                .compare_exchange(used, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    self.cells = cells;
-                    return true;
-                }
-                Err(seen) => used = seen,
-            }
-        }
+        let Some(next) = s.used.checked_add(growth).filter(|&next| next <= s.total) else {
+            return false;
+        };
+        s.used = next;
+        self.cells = cells;
+        true
     }
 }
 
 impl Drop for CellLease {
     fn drop(&mut self) {
-        self.pool.used.fetch_sub(self.cells, Ordering::AcqRel);
+        let mut s = self.pool.lock();
+        s.used = s.used.saturating_sub(self.cells);
     }
 }
 
@@ -381,6 +392,35 @@ mod tests {
         assert_eq!(first.reachable(), 10_000);
         drop(first);
         assert_eq!(pool.free(), 10_000);
+    }
+
+    #[test]
+    fn pool_grows_and_shrinks_without_dropping_below_used_cells() {
+        let pool = CellPool::new(4_096);
+        let a = pool.lease(3_072).expect("lease a");
+        assert_eq!(pool.total(), 4_096);
+        assert_eq!(pool.used(), 3_072);
+        assert_eq!(pool.free(), 1_024);
+
+        // Grow total capacity after reclaiming cold-expert VRAM.
+        assert_eq!(pool.grow_total(4_096), 8_192);
+        assert_eq!(pool.free(), 5_120);
+        let b = pool.lease(4_096).expect("lease b fits after grow");
+        assert_eq!(pool.used(), 7_168);
+        assert_eq!(pool.free(), 1_024);
+
+        // Shrinking more than free clamps to free and never violates used <= total.
+        assert_eq!(pool.shrink_total(4_096), 1_024);
+        assert_eq!(pool.total(), 7_168);
+        assert_eq!(pool.free(), 0);
+        assert!(pool.lease(1).is_none());
+
+        drop(b);
+        assert_eq!(pool.shrink_total(4_096), 4_096);
+        assert_eq!(pool.total(), 3_072);
+        assert_eq!(pool.free(), 0);
+        drop(a);
+        assert_eq!(pool.free(), 3_072);
     }
 
     #[test]

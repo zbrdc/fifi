@@ -27,6 +27,7 @@ pub(crate) mod layer_rung;
 mod layer_rung_real_tests;
 pub(crate) mod mlx_kv_plan;
 pub(crate) mod moe_context;
+pub(crate) mod moe_evict;
 pub(crate) mod moe_heat;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod paging_plan;

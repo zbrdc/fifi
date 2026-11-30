@@ -508,6 +508,52 @@ impl MoeHeatEpochTracker {
         })
     }
 
+    pub(crate) fn geometry(&self) -> MoeHeatGeometry {
+        self.geom
+    }
+
+    pub(crate) fn config(&self) -> MoeHeatConfig {
+        self.cfg
+    }
+
+    pub(crate) fn epochs_ingested(&self) -> u64 {
+        self.epochs_ingested
+    }
+
+    pub(crate) fn decode_tokens(&self) -> u64 {
+        self.geom
+            .normalized_tokens(self.decode_lookups, &self.layer_decode_tokens)
+    }
+
+    pub(crate) fn prefill_tokens(&self) -> u64 {
+        self.geom
+            .normalized_tokens(self.prefill_lookups, &self.layer_prefill_tokens)
+    }
+
+    pub(crate) fn decode_counts(&self) -> &[u64] {
+        &self.decode_counts
+    }
+
+    pub(crate) fn prefill_counts(&self) -> &[u64] {
+        &self.prefill_counts
+    }
+
+    pub(crate) fn decode_ema(&self) -> &[f32] {
+        &self.decode_ema
+    }
+
+    pub(crate) fn prefill_ema(&self) -> &[f32] {
+        &self.prefill_ema
+    }
+
+    pub(crate) fn layer_decode_tokens(&self) -> &[u64] {
+        &self.layer_decode_tokens
+    }
+
+    pub(crate) fn layer_prefill_tokens(&self) -> &[u64] {
+        &self.layer_prefill_tokens
+    }
+
     /// Strict decode-dominant coldness ordering over epoch-level recency EMA and counts.
     pub(crate) fn is_colder(&self, base: usize, a: usize, b: usize) -> bool {
         is_colder_slices(

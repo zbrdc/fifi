@@ -1,0 +1,1410 @@
+//! Shared cost-bounded, phase-aware physical expert eviction controller (`family::mem`).
+//!
+//! Consumes epoch-aggregated routed-MoE heat from [`MoeHeatEpochTracker`] and live memory
+//! pressure demands across every MoE family (Qwen3.6, Raon-1, Inkling-2) without assuming a fixed
+//! eviction percentage across architectures.
+//!
+//! Design invariants:
+//! 1. **Demand-driven**: when `deficit_bytes == 0`, never evicts additional experts; when slack
+//!    VRAM exceeds the hysteresis deadband, restores hottest evicted experts back into VRAM.
+//! 2. **Cost-bounded, not percentage-bounded**: bounds cumulative projected decode reload latency
+//!    (`us/token`, default `150 us/tok` = `0.15 ms/tok`) using actual per-layer expert byte sizes
+//!    and EWMA-calibrated physical PCIe reload throughput, plus a hard safety cap per layer.
+//! 3. **Separate prefill protection & hysteresis**: independently models batch-deduplicated prefill
+//!    PCIe traffic per 1,000 prefill tokens, protects prefill-hot experts when long-context
+//!    prefill is active, and enforces minimum resident/evicted dwell epochs against oscillation.
+//! 4. **No visit-multiplicity double-counting**: looped architectures (e.g. Inkling-2's 48 visits
+//!    over 24 physical layers) already accumulate every routed visit in `decode_counts` and
+//!    `prefill_counts`; long-run rates divide by normalized true tokens directly, and per-visit
+//!    EMAs are converted to per-token rates using the empirical layer visit multiplicity
+//!    `layer_tokens[L] / normalized_tokens` without multiplying already-accumulated counts again.
+
+use crate::EngError;
+use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
+
+const ENV_EVICT_ENABLE: &str = "FIFI_MOE_EVICT";
+const ENV_DECODE_BUDGET_US: &str = "FIFI_MOE_EVICT_DECODE_BUDGET_US";
+const ENV_PREFILL_BUDGET_MIB_PER_K: &str = "FIFI_MOE_EVICT_PREFILL_BUDGET_MIB_PER_K";
+const ENV_MAX_PCT: &str = "FIFI_MOE_EVICT_MAX_PCT";
+
+/// Default decode reload latency budget (`150 us/token` = `0.15 ms/token`).
+pub(crate) const DEFAULT_DECODE_RELOAD_BUDGET_US_PER_TOKEN: f64 = 150.0;
+/// Default prefill PCIe reload budget (`512 MiB` per 1,000 prefill tokens).
+pub(crate) const DEFAULT_PREFILL_PCIE_BUDGET_BYTES_PER_K_TOKENS: u64 = 512 << 20;
+/// Hard per-layer eviction cap (`25%` of experts in any single layer).
+pub(crate) const DEFAULT_MAX_EVICT_PCT: u8 = 25;
+/// Hard upper bound accepted by configuration validation (`50%`).
+pub(crate) const HARD_MAX_EVICT_PCT: u8 = 50;
+/// Default minimum completed heat epochs before live eviction decisions fire.
+pub(crate) const DEFAULT_MIN_EPOCHS_BEFORE_EVICT: u64 = 4;
+/// Default minimum epochs an expert stays evicted before normal hysteresis restoration.
+pub(crate) const DEFAULT_MIN_EVICT_DWELL_EPOCHS: u64 = 4;
+/// Default minimum epochs a restored expert stays resident before re-eviction.
+pub(crate) const DEFAULT_MIN_RESIDENT_DWELL_EPOCHS: u64 = 4;
+/// Default slack headroom multiplier required to restore an evicted expert (`1.5x`).
+pub(crate) const DEFAULT_RESTORE_HEADROOM_RATIO: f64 = 1.5;
+/// Default EWMA smoothing factor for physical PCIe bandwidth calibration.
+pub(crate) const DEFAULT_PCIE_EWMA_ALPHA: f64 = 0.2;
+/// Minimum clamped PCIe bandwidth (`0.5 GB/s` = `500 B/us`) against pathological timer jitter.
+const MIN_OBSERVED_PCIE_GB_S: f64 = 0.5;
+/// Maximum clamped PCIe bandwidth (`128.0 GB/s` = `128_000 B/us`) against sub-us clock skew.
+const MAX_OBSERVED_PCIE_GB_S: f64 = 128.0;
+
+fn bad_request(msg: impl Into<String>) -> EngError {
+    EngError::BadRequest(format!("moe_evict: {}", msg.into()))
+}
+
+/// Configuration for [`MoeEvictController`]. Default-off until qualified.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MoeEvictConfig {
+    /// Master opt-in switch (`FIFI_MOE_EVICT=1` enables; `0` or unset disables).
+    pub(crate) enabled: bool,
+    /// Maximum cumulative projected decode reload latency (`us/token`) allowed for the evicted set.
+    pub(crate) decode_reload_budget_us_per_token: f64,
+    /// Maximum cumulative projected prefill PCIe reload bytes per 1,000 prefill tokens.
+    pub(crate) prefill_pcie_budget_bytes_per_k_tokens: u64,
+    /// Hard safety rail: maximum fraction of experts evicted in any single layer (`1..=50`).
+    pub(crate) max_evict_pct: u8,
+    /// Warmup epochs required before live eviction (bypassed only when `allow_cold_boot` is set).
+    pub(crate) min_epochs_before_evict: u64,
+    /// Hysteresis dwell epochs before an evicted expert is eligible for slack restoration.
+    pub(crate) min_evict_dwell_epochs: u64,
+    /// Hysteresis dwell epochs before a newly restored expert may be re-evicted.
+    pub(crate) min_resident_dwell_epochs: u64,
+    /// Required slack multiple (`>= 1.0`) of an expert's bytes before restoring it on idle slack.
+    pub(crate) restore_headroom_ratio: f64,
+    /// Staging/bounce buffer VRAM reserved whenever at least one expert is evicted.
+    pub(crate) staging_reserve_bytes: u64,
+    /// Initial nominal PCIe H2D bandwidth (`GB/s`) before physical reload calibration samples land.
+    pub(crate) nominal_pcie_gb_s: f64,
+    /// EWMA weight `(0.0, 1.0]` applied to observed physical reload throughput samples.
+    pub(crate) pcie_ewma_alpha: f64,
+}
+
+impl Default for MoeEvictConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            decode_reload_budget_us_per_token: DEFAULT_DECODE_RELOAD_BUDGET_US_PER_TOKEN,
+            prefill_pcie_budget_bytes_per_k_tokens: DEFAULT_PREFILL_PCIE_BUDGET_BYTES_PER_K_TOKENS,
+            max_evict_pct: DEFAULT_MAX_EVICT_PCT,
+            min_epochs_before_evict: DEFAULT_MIN_EPOCHS_BEFORE_EVICT,
+            min_evict_dwell_epochs: DEFAULT_MIN_EVICT_DWELL_EPOCHS,
+            min_resident_dwell_epochs: DEFAULT_MIN_RESIDENT_DWELL_EPOCHS,
+            restore_headroom_ratio: DEFAULT_RESTORE_HEADROOM_RATIO,
+            staging_reserve_bytes: 64 << 20,
+            nominal_pcie_gb_s: 16.0,
+            pcie_ewma_alpha: DEFAULT_PCIE_EWMA_ALPHA,
+        }
+    }
+}
+
+impl MoeEvictConfig {
+    /// Parses configuration from environment variables (`FIFI_MOE_EVICT` defaults to off).
+    pub(crate) fn from_env() -> Result<Self, EngError> {
+        let read = |name: &str| -> Result<Option<String>, EngError> {
+            match std::env::var(name) {
+                Ok(v) => Ok(Some(v)),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    Err(bad_request(format!("{name} is not valid UTF-8")))
+                }
+            }
+        };
+        Self::parse_env(
+            read(ENV_EVICT_ENABLE)?.as_deref(),
+            read(ENV_DECODE_BUDGET_US)?.as_deref(),
+            read(ENV_PREFILL_BUDGET_MIB_PER_K)?.as_deref(),
+            read(ENV_MAX_PCT)?.as_deref(),
+        )
+    }
+
+    pub(crate) fn parse_env(
+        enable: Option<&str>,
+        decode_budget_us: Option<&str>,
+        prefill_budget_mib: Option<&str>,
+        max_pct: Option<&str>,
+    ) -> Result<Self, EngError> {
+        let mut cfg = Self::default();
+        if let Some(raw) = enable {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            cfg.enabled = match trimmed.as_str() {
+                "" | "0" | "false" | "off" | "no" => false,
+                "1" | "true" | "on" | "yes" => true,
+                other => {
+                    return Err(bad_request(format!(
+                        "{ENV_EVICT_ENABLE}={other:?} is invalid (use 0 or 1)"
+                    )));
+                }
+            };
+        }
+        if let Some(raw) = decode_budget_us {
+            let v: f64 = raw.trim().parse().map_err(|_| {
+                bad_request(format!("{ENV_DECODE_BUDGET_US}={raw:?} is not a float"))
+            })?;
+            cfg.decode_reload_budget_us_per_token = v;
+        }
+        if let Some(raw) = prefill_budget_mib {
+            let mib: u64 = raw.trim().parse().map_err(|_| {
+                bad_request(format!(
+                    "{ENV_PREFILL_BUDGET_MIB_PER_K}={raw:?} is not an integer"
+                ))
+            })?;
+            cfg.prefill_pcie_budget_bytes_per_k_tokens = mib.checked_mul(1 << 20).ok_or_else(|| {
+                bad_request(format!(
+                    "{ENV_PREFILL_BUDGET_MIB_PER_K}={raw:?} overflows bytes"
+                ))
+            })?;
+        }
+        if let Some(raw) = max_pct {
+            let pct: u8 = raw
+                .trim()
+                .parse()
+                .map_err(|_| bad_request(format!("{ENV_MAX_PCT}={raw:?} is not a u8")))?;
+            cfg.max_evict_pct = pct;
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), EngError> {
+        if !self.decode_reload_budget_us_per_token.is_finite()
+            || self.decode_reload_budget_us_per_token < 0.0
+        {
+            return Err(bad_request(format!(
+                "decode_reload_budget_us_per_token ({}) must be finite and >= 0",
+                self.decode_reload_budget_us_per_token
+            )));
+        }
+        if self.max_evict_pct == 0 || self.max_evict_pct > HARD_MAX_EVICT_PCT {
+            return Err(bad_request(format!(
+                "max_evict_pct ({}) must be in 1..={HARD_MAX_EVICT_PCT}",
+                self.max_evict_pct
+            )));
+        }
+        if !self.restore_headroom_ratio.is_finite() || self.restore_headroom_ratio < 1.0 {
+            return Err(bad_request(format!(
+                "restore_headroom_ratio ({}) must be finite and >= 1.0",
+                self.restore_headroom_ratio
+            )));
+        }
+        if !self.nominal_pcie_gb_s.is_finite()
+            || !(MIN_OBSERVED_PCIE_GB_S..=MAX_OBSERVED_PCIE_GB_S).contains(&self.nominal_pcie_gb_s)
+        {
+            return Err(bad_request(format!(
+                "nominal_pcie_gb_s ({}) must be in [{MIN_OBSERVED_PCIE_GB_S}, {MAX_OBSERVED_PCIE_GB_S}]",
+                self.nominal_pcie_gb_s
+            )));
+        }
+        if !self.pcie_ewma_alpha.is_finite() || !(0.0 < self.pcie_ewma_alpha && self.pcie_ewma_alpha <= 1.0) {
+            return Err(bad_request(format!(
+                "pcie_ewma_alpha ({}) must be in (0.0, 1.0]",
+                self.pcie_ewma_alpha
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Live memory-pressure input handed to [`MoeEvictController::plan`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MemoryPressureDemand {
+    /// Additional VRAM bytes required right now (KV pool expansion, admission shortage, or
+    /// startup reserve fit). Zero means no eviction pressure: evict nothing.
+    pub(crate) deficit_bytes: u64,
+    /// Free VRAM slack above the headroom floor, available to restore evicted experts when
+    /// `deficit_bytes == 0`.
+    pub(crate) slack_bytes: u64,
+    /// True when long-context prefill is active in the current scheduling window.
+    pub(crate) prefill_active: bool,
+    /// Representative prefill chunk size in tokens for batch-deduplicated prefill cost modeling.
+    pub(crate) prefill_chunk_tokens: usize,
+    /// Permits deterministic cold-boot eviction before `min_epochs_before_evict` (e.g. startup
+    /// reservation to fit `token_embd.weight` on Raon-1 before the first token runs).
+    pub(crate) allow_cold_boot: bool,
+    /// Emergency / rollback trigger: restore every evicted expert immediately.
+    pub(crate) force_restore_all: bool,
+}
+
+/// Reason attached to an [`EvictPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EvictPlanReason {
+    /// Controller is disabled (`FIFI_MOE_EVICT` off) and no experts are evicted.
+    Disabled,
+    /// No memory pressure and no eligible restoration.
+    NoPressure,
+    /// Waiting for `min_epochs_before_evict` heat epochs before evicting live experts.
+    WarmupHold,
+    /// Pressure-triggered eviction bounded by decode/prefill cost budgets and per-layer caps.
+    PressureEvict,
+    /// Budget or per-layer cap reached before satisfying the entire deficit.
+    BudgetCapped,
+    /// Slack-triggered hysteresis restoration of hottest evicted experts.
+    SlackRestore,
+    /// Prefill-active emergency restoration of prefill-hot evicted experts.
+    PrefillRestore,
+    /// Full rollback restoration (controller disabled or `force_restore_all`).
+    ForceRestoreAll,
+}
+
+/// A single expert migration delta (`evict` or `restore`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExpertMigration {
+    pub(crate) layer: usize,
+    pub(crate) expert: usize,
+    pub(crate) bytes: u64,
+    pub(crate) marginal_decode_us_per_tok_x1000: u64,
+}
+
+/// Transactional migration plan emitted by [`MoeEvictController::plan`].
+///
+/// The controller does not mutate its residency table until [`MoeEvictController::commit_plan`]
+/// is called after the device migration succeeds.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EvictPlan {
+    pub(crate) reason: EvictPlanReason,
+    pub(crate) epoch: u64,
+    pub(crate) to_evict: Vec<ExpertMigration>,
+    pub(crate) to_restore: Vec<ExpertMigration>,
+    /// Gross VRAM bytes freed by `to_evict` (before staging reserve deduction).
+    pub(crate) gross_evict_bytes: u64,
+    /// Gross VRAM bytes consumed by `to_restore`.
+    pub(crate) restore_bytes: u64,
+    /// Net cumulative VRAM reclaimed after applying this plan (deducting `staging_reserve_bytes`
+    /// whenever the resulting evicted set is non-empty).
+    pub(crate) resulting_net_reclaimed_bytes: u64,
+    /// Projected cumulative decode reload latency (`us/token`) after applying this plan.
+    pub(crate) projected_decode_reload_us_per_tok: f64,
+    /// Projected cumulative prefill PCIe reload bytes per 1K prefill tokens after applying this plan.
+    pub(crate) projected_prefill_bytes_per_k_tok: u64,
+}
+
+impl EvictPlan {
+    pub(crate) fn is_noop(&self) -> bool {
+        self.to_evict.is_empty() && self.to_restore.is_empty()
+    }
+}
+
+/// Portable status snapshot suitable for `/metrics` and qualification reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MoeEvictReport {
+    pub(crate) enabled: bool,
+    pub(crate) total_experts: u64,
+    pub(crate) evicted_experts: u64,
+    pub(crate) gross_evicted_bytes: u64,
+    pub(crate) net_reclaimed_bytes: u64,
+    pub(crate) net_extra_kv_cells: u64,
+    pub(crate) projected_decode_reload_us_per_tok: f64,
+    pub(crate) projected_prefill_bytes_per_k_tok: u64,
+    pub(crate) observed_pcie_gb_s: f64,
+    pub(crate) evictions_committed_total: u64,
+    pub(crate) restorations_committed_total: u64,
+    pub(crate) physical_reloads_total: u64,
+    pub(crate) physical_reload_bytes_total: u64,
+    pub(crate) physical_reload_us_total: u64,
+}
+
+/// Shared cost-bounded, phase-aware physical expert eviction controller.
+#[derive(Clone, Debug)]
+pub(crate) struct MoeEvictController {
+    geom: MoeHeatGeometry,
+    cfg: MoeEvictConfig,
+    /// Exact per-layer byte footprint of one expert (supports mixed-quant models).
+    layer_expert_bytes: Vec<u64>,
+    /// Live residency bitmap (`true` = physically evicted from VRAM).
+    evicted: Vec<bool>,
+    /// Per-layer count of currently evicted experts.
+    layer_evicted_count: Vec<usize>,
+    /// Epoch index of the last residency transition for each expert (`None` if never migrated).
+    last_transition_epoch: Vec<Option<u64>>,
+    /// Current EWMA-calibrated PCIe bandwidth (`GB/s` == `1_000 B/us`).
+    observed_pcie_gb_s: f64,
+    gross_evicted_bytes: u64,
+    projected_decode_reload_us_per_tok: f64,
+    projected_prefill_bytes_per_k_tok: u64,
+    evictions_committed_total: u64,
+    restorations_committed_total: u64,
+    physical_reloads_total: u64,
+    physical_reload_bytes_total: u64,
+    physical_reload_us_total: u64,
+}
+
+impl MoeEvictController {
+    /// Constructs a controller with uniform per-expert byte size (`geom.expert_bytes`).
+    pub(crate) fn new(geom: MoeHeatGeometry, cfg: MoeEvictConfig) -> Result<Self, EngError> {
+        geom.validate()?;
+        let layer_bytes = vec![geom.expert_bytes; geom.layers];
+        Self::with_layer_bytes(geom, cfg, layer_bytes)
+    }
+
+    /// Constructs a controller with exact per-layer expert byte sizes (for mixed-quant models such
+    /// as Raon-1's Q5_0/Q8_0 or Inkling-2's Q4_K_XL stacks).
+    pub(crate) fn with_layer_bytes(
+        geom: MoeHeatGeometry,
+        cfg: MoeEvictConfig,
+        layer_expert_bytes: Vec<u64>,
+    ) -> Result<Self, EngError> {
+        geom.validate()?;
+        cfg.validate()?;
+        if layer_expert_bytes.len() != geom.layers {
+            return Err(bad_request(format!(
+                "layer_expert_bytes len ({}) != layers ({})",
+                layer_expert_bytes.len(),
+                geom.layers
+            )));
+        }
+        if layer_expert_bytes.contains(&0) {
+            return Err(bad_request("layer_expert_bytes entries must all be nonzero"));
+        }
+        let total = geom.total_experts()?;
+        Ok(Self {
+            geom,
+            cfg,
+            layer_expert_bytes,
+            evicted: vec![false; total],
+            layer_evicted_count: vec![0; geom.layers],
+            last_transition_epoch: vec![None; total],
+            observed_pcie_gb_s: cfg.nominal_pcie_gb_s,
+            gross_evicted_bytes: 0,
+            projected_decode_reload_us_per_tok: 0.0,
+            projected_prefill_bytes_per_k_tok: 0,
+            evictions_committed_total: 0,
+            restorations_committed_total: 0,
+            physical_reloads_total: 0,
+            physical_reload_bytes_total: 0,
+            physical_reload_us_total: 0,
+        })
+    }
+
+    pub(crate) fn config(&self) -> MoeEvictConfig {
+        self.cfg
+    }
+
+    pub(crate) fn is_evicted(&self, layer: usize, expert: usize) -> bool {
+        if layer >= self.geom.layers || expert >= self.geom.experts_per_layer {
+            return false;
+        }
+        self.evicted[layer * self.geom.experts_per_layer + expert]
+    }
+
+    pub(crate) fn layer_resident_count(&self, layer: usize) -> usize {
+        self.geom
+            .experts_per_layer
+            .saturating_sub(self.layer_evicted_count.get(layer).copied().unwrap_or(0))
+    }
+
+    pub(crate) fn layer_keep_mask(&self, layer: usize) -> Vec<bool> {
+        if layer >= self.geom.layers {
+            return Vec::new();
+        }
+        let e = self.geom.experts_per_layer;
+        let base = layer * e;
+        self.evicted[base..base + e].iter().map(|&ev| !ev).collect()
+    }
+
+    /// Maximum experts permitted to be evicted from any single layer (hard safety cap + never
+    /// leaving fewer than `top_k` resident experts).
+    fn max_evict_per_layer(&self) -> usize {
+        let pct_cap =
+            (self.geom.experts_per_layer * usize::from(self.cfg.max_evict_pct)) / 100;
+        let floor_cap = self.geom.experts_per_layer.saturating_sub(self.geom.top_k);
+        pct_cap.min(floor_cap)
+    }
+
+    fn pcie_bytes_per_us(&self) -> f64 {
+        self.observed_pcie_gb_s * 1_000.0
+    }
+
+    /// Feeds one observed physical PCIe cold-expert reload back into the controller's EWMA
+    /// bandwidth estimator so reload cost projections self-calibrate to real hardware.
+    pub(crate) fn record_physical_reload(&mut self, bytes: u64, elapsed_us: u64) {
+        self.physical_reloads_total = self.physical_reloads_total.saturating_add(1);
+        self.physical_reload_bytes_total = self.physical_reload_bytes_total.saturating_add(bytes);
+        self.physical_reload_us_total = self.physical_reload_us_total.saturating_add(elapsed_us);
+        if bytes == 0 || elapsed_us == 0 {
+            return;
+        }
+        let sample_gb_s = (bytes as f64 / (elapsed_us as f64 * 1_000.0))
+            .clamp(MIN_OBSERVED_PCIE_GB_S, MAX_OBSERVED_PCIE_GB_S);
+        let old_gb_s = self.observed_pcie_gb_s;
+        let a = self.cfg.pcie_ewma_alpha;
+        self.observed_pcie_gb_s = (1.0 - a) * old_gb_s + a * sample_gb_s;
+        if self.gross_evicted_bytes > 0 && self.observed_pcie_gb_s > 0.0 {
+            self.projected_decode_reload_us_per_tok *= old_gb_s / self.observed_pcie_gb_s;
+        }
+    }
+
+    /// Computes expected decode reloads per generated token and batch-deduplicated prefill reload
+    /// bytes per 1,000 prefill tokens for physical expert `(layer, expert)`.
+    ///
+    /// Uses recorded visit counts directly without double-counting visit multiplicity:
+    /// - `decode_counts[flat] / decode_tokens` already accumulates all visits (e.g. 3x on Inkling2
+    ///   core layers) divided by true normalized decode tokens.
+    /// - `decode_ema[flat]` is stored per-visit inside `MoeHeatEpochTracker`, so converting its
+    ///   steady-state scale `(1 - decay)` to per-token multiplies by the empirical layer visit
+    ///   multiplicity `layer_decode_tokens[layer] / decode_tokens`.
+    fn expert_costs(
+        &self,
+        heat: &MoeHeatEpochTracker,
+        layer: usize,
+        expert: usize,
+        prefill_chunk_tokens: usize,
+    ) -> (f64, u64) {
+        let flat = layer * self.geom.experts_per_layer + expert;
+        let bytes = self.layer_expert_bytes[layer] as f64;
+        let reload_us = bytes / self.pcie_bytes_per_us();
+        let one_minus_decay = f64::from((1.0 - heat.config().epoch_ema_decay).max(1e-4));
+
+        // 1. Decode marginal reload latency (us/token).
+        let dec_tokens = heat.decode_tokens();
+        let decode_us_per_tok = if dec_tokens > 0 {
+            let rate_long = heat.decode_counts()[flat] as f64 / dec_tokens as f64;
+            let layer_mult =
+                (heat.layer_decode_tokens()[layer] as f64 / dec_tokens as f64).max(1.0);
+            let rate_ema = f64::from(heat.decode_ema()[flat]) * one_minus_decay * layer_mult;
+            rate_long.max(rate_ema) * reload_us
+        } else {
+            0.0
+        };
+
+        // 2. Batch-deduplicated prefill PCIe bytes per 1,000 prefill tokens.
+        let pre_tokens = heat.prefill_tokens();
+        let prefill_bytes_per_k = if pre_tokens > 0 {
+            let chunk = prefill_chunk_tokens.max(1) as f64;
+            let layer_pre = heat.layer_prefill_tokens()[layer].max(1) as f64;
+            let p_visit_long = (heat.prefill_counts()[flat] as f64 / layer_pre).clamp(0.0, 1.0);
+            let p_visit_ema =
+                (f64::from(heat.prefill_ema()[flat]) * one_minus_decay).clamp(0.0, 1.0);
+            let p_visit = p_visit_long.max(p_visit_ema);
+            let chunk_hit_prob = 1.0 - (1.0 - p_visit).powf(chunk);
+            let layer_mult = (layer_pre / pre_tokens as f64).max(1.0);
+            let chunks_per_k = 1_000.0 / chunk;
+            (chunk_hit_prob * layer_mult * chunks_per_k * bytes).round() as u64
+        } else {
+            0
+        };
+
+        (decode_us_per_tok, prefill_bytes_per_k)
+    }
+
+    fn net_reclaimed_for(&self, gross_bytes: u64) -> u64 {
+        if gross_bytes == 0 {
+            0
+        } else {
+            gross_bytes.saturating_sub(self.cfg.staging_reserve_bytes)
+        }
+    }
+
+    fn current_evicted_totals(
+        &self,
+        heat: &MoeHeatEpochTracker,
+        prefill_chunk_tokens: usize,
+    ) -> (f64, u64) {
+        let mut dec_us = 0.0f64;
+        let mut pre_bytes = 0u64;
+        let e = self.geom.experts_per_layer;
+        for layer in 0..self.geom.layers {
+            for expert in 0..e {
+                if self.evicted[layer * e + expert] {
+                    let (d, p) = self.expert_costs(heat, layer, expert, prefill_chunk_tokens);
+                    dec_us += d;
+                    pre_bytes = pre_bytes.saturating_add(p);
+                }
+            }
+        }
+        (dec_us, pre_bytes)
+    }
+
+    /// Computes a transactional eviction/restoration plan from current heat and memory demand.
+    /// Does not mutate residency until [`Self::commit_plan`] is called.
+    pub(crate) fn plan(
+        &self,
+        heat: &MoeHeatEpochTracker,
+        demand: MemoryPressureDemand,
+    ) -> EvictPlan {
+        let epoch = heat.epochs_ingested();
+        let heat_geom = heat.geometry();
+        debug_assert_eq!(heat_geom.layers, self.geom.layers);
+        debug_assert_eq!(heat_geom.experts_per_layer, self.geom.experts_per_layer);
+        if heat_geom.layers != self.geom.layers
+            || heat_geom.experts_per_layer != self.geom.experts_per_layer
+        {
+            return EvictPlan {
+                reason: EvictPlanReason::NoPressure,
+                epoch,
+                to_evict: Vec::new(),
+                to_restore: Vec::new(),
+                gross_evict_bytes: 0,
+                restore_bytes: 0,
+                resulting_net_reclaimed_bytes: self.net_reclaimed_for(self.gross_evicted_bytes),
+                projected_decode_reload_us_per_tok: self.projected_decode_reload_us_per_tok,
+                projected_prefill_bytes_per_k_tok: self.projected_prefill_bytes_per_k_tok,
+            };
+        }
+        let chunk = if demand.prefill_chunk_tokens > 0 {
+            demand.prefill_chunk_tokens
+        } else {
+            512
+        };
+        let (cur_dec_us, cur_pre_bytes) = self.current_evicted_totals(heat, chunk);
+
+        // 1. Rollback / disabled: restore everything currently evicted (hottest first).
+        if demand.force_restore_all || !self.cfg.enabled {
+            let mut to_restore = Vec::new();
+            let mut restore_bytes = 0u64;
+            let e = self.geom.experts_per_layer;
+            for layer in 0..self.geom.layers {
+                let bytes = self.layer_expert_bytes[layer];
+                for expert in 0..e {
+                    if self.evicted[layer * e + expert] {
+                        let (d, _) = self.expert_costs(heat, layer, expert, chunk);
+                        to_restore.push(ExpertMigration {
+                            layer,
+                            expert,
+                            bytes,
+                            marginal_decode_us_per_tok_x1000: (d * 1_000.0).round() as u64,
+                        });
+                        restore_bytes = restore_bytes.saturating_add(bytes);
+                    }
+                }
+            }
+            to_restore.sort_by(|a, b| {
+                b.marginal_decode_us_per_tok_x1000
+                    .cmp(&a.marginal_decode_us_per_tok_x1000)
+                    .then_with(|| a.layer.cmp(&b.layer))
+                    .then_with(|| a.expert.cmp(&b.expert))
+            });
+            let reason = if to_restore.is_empty() && !self.cfg.enabled {
+                EvictPlanReason::Disabled
+            } else {
+                EvictPlanReason::ForceRestoreAll
+            };
+            return EvictPlan {
+                reason,
+                epoch,
+                to_evict: Vec::new(),
+                to_restore,
+                gross_evict_bytes: 0,
+                restore_bytes,
+                resulting_net_reclaimed_bytes: 0,
+                projected_decode_reload_us_per_tok: 0.0,
+                projected_prefill_bytes_per_k_tok: 0,
+            };
+        }
+
+        // 2. Demand-driven idle / restoration path: deficit == 0 => NEVER evict anything new.
+        if demand.deficit_bytes == 0 {
+            if self.gross_evicted_bytes == 0 || demand.slack_bytes == 0 {
+                return EvictPlan {
+                    reason: EvictPlanReason::NoPressure,
+                    epoch,
+                    to_evict: Vec::new(),
+                    to_restore: Vec::new(),
+                    gross_evict_bytes: 0,
+                    restore_bytes: 0,
+                    resulting_net_reclaimed_bytes: self.net_reclaimed_for(self.gross_evicted_bytes),
+                    projected_decode_reload_us_per_tok: cur_dec_us,
+                    projected_prefill_bytes_per_k_tok: cur_pre_bytes,
+                };
+            }
+            let e = self.geom.experts_per_layer;
+            // Collect all currently evicted experts (hottest first) so prefill-budget restoration
+            // can re-check budget per step and full-restore fallback has the complete set.
+            let mut candidates: Vec<(usize, usize, u64, f64, u64, bool)> = Vec::new();
+            let initially_prefill_over = demand.prefill_active
+                && cur_pre_bytes > self.cfg.prefill_pcie_budget_bytes_per_k_tokens;
+            for layer in 0..self.geom.layers {
+                let bytes = self.layer_expert_bytes[layer];
+                for expert in 0..e {
+                    let flat = layer * e + expert;
+                    if !self.evicted[flat] {
+                        continue;
+                    }
+                    let dwell_ok = self.last_transition_epoch[flat].is_none_or(|t| {
+                        epoch.saturating_sub(t) >= self.cfg.min_evict_dwell_epochs
+                    });
+                    let (d, p) = self.expert_costs(heat, layer, expert, chunk);
+                    candidates.push((layer, expert, bytes, d, p, dwell_ok));
+                }
+            }
+            if initially_prefill_over {
+                // Prioritize restoring prefill-hottest experts first when prefill thrash exceeds budget.
+                candidates.sort_by(|a, b| {
+                    b.4.cmp(&a.4)
+                        .then_with(|| b.3.total_cmp(&a.3))
+                        .then_with(|| a.0.cmp(&b.0))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+            } else {
+                candidates.sort_by(|a, b| {
+                    b.3.total_cmp(&a.3)
+                        .then_with(|| b.4.cmp(&a.4))
+                        .then_with(|| a.0.cmp(&b.0))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+            }
+
+            let mut to_restore: Vec<(ExpertMigration, usize, f64, u64)> = Vec::new();
+            let mut remaining_slack = demand.slack_bytes;
+            let mut restore_bytes = 0u64;
+            let mut running_pre_bytes = cur_pre_bytes;
+            let mut used_prefill_override = false;
+            for (layer, expert, bytes, d, p, dwell_ok) in &candidates {
+                let still_prefill_over = demand.prefill_active
+                    && running_pre_bytes > self.cfg.prefill_pcie_budget_bytes_per_k_tokens
+                    && *p > 0;
+                if !dwell_ok && !still_prefill_over {
+                    continue;
+                }
+                let required_slack = if still_prefill_over {
+                    *bytes
+                } else {
+                    (*bytes as f64 * self.cfg.restore_headroom_ratio).ceil() as u64
+                };
+                if remaining_slack < required_slack {
+                    continue;
+                }
+                if still_prefill_over {
+                    used_prefill_override = true;
+                }
+                remaining_slack = remaining_slack.saturating_sub(*bytes);
+                restore_bytes = restore_bytes.saturating_add(*bytes);
+                running_pre_bytes = running_pre_bytes.saturating_sub(*p);
+                to_restore.push((
+                    ExpertMigration {
+                        layer: *layer,
+                        expert: *expert,
+                        bytes: *bytes,
+                        marginal_decode_us_per_tok_x1000: (*d * 1_000.0).round() as u64,
+                    },
+                    *layer * e + *expert,
+                    *d,
+                    *p,
+                ));
+            }
+
+            // Never leave 0 < next_gross <= staging_reserve_bytes (net-negative VRAM with staging
+            // still pinned). Either finish restoring all remaining evicted experts to reach
+            // next_gross == 0 when slack covers them, or unwind partial restores above the reserve.
+            let mut next_gross = self.gross_evicted_bytes.saturating_sub(restore_bytes);
+            if next_gross > 0 && next_gross <= self.cfg.staging_reserve_bytes {
+                if demand.slack_bytes >= self.gross_evicted_bytes {
+                    let mut chosen = vec![false; self.evicted.len()];
+                    for (_, flat, _, _) in &to_restore {
+                        chosen[*flat] = true;
+                    }
+                    for (layer, expert, bytes, d, p, _) in &candidates {
+                        let flat = *layer * e + *expert;
+                        if !chosen[flat] {
+                            chosen[flat] = true;
+                            restore_bytes = restore_bytes.saturating_add(*bytes);
+                            to_restore.push((
+                                ExpertMigration {
+                                    layer: *layer,
+                                    expert: *expert,
+                                    bytes: *bytes,
+                                    marginal_decode_us_per_tok_x1000: (*d * 1_000.0).round() as u64,
+                                },
+                                flat,
+                                *d,
+                                *p,
+                            ));
+                        }
+                    }
+                    next_gross = 0;
+                } else {
+                    while next_gross > 0 && next_gross <= self.cfg.staging_reserve_bytes {
+                        let Some((popped, _, _, _)) = to_restore.pop() else {
+                            break;
+                        };
+                        restore_bytes = restore_bytes.saturating_sub(popped.bytes);
+                        next_gross = self.gross_evicted_bytes.saturating_sub(restore_bytes);
+                    }
+                }
+            }
+
+            // Recompute projected costs directly from remaining evicted experts (zero float drift).
+            let (next_dec_us, next_pre_bytes) = if next_gross == 0 {
+                (0.0, 0)
+            } else {
+                let mut restoring = vec![false; self.evicted.len()];
+                for (_, flat, _, _) in &to_restore {
+                    restoring[*flat] = true;
+                }
+                let mut dec_sum = 0.0f64;
+                let mut pre_sum = 0u64;
+                for (layer, expert, _, d, p, _) in &candidates {
+                    if !restoring[*layer * e + *expert] {
+                        dec_sum += *d;
+                        pre_sum = pre_sum.saturating_add(*p);
+                    }
+                }
+                (dec_sum, pre_sum)
+            };
+            let migrations: Vec<ExpertMigration> =
+                to_restore.into_iter().map(|(m, _, _, _)| m).collect();
+            let reason = if migrations.is_empty() {
+                EvictPlanReason::NoPressure
+            } else if used_prefill_override {
+                EvictPlanReason::PrefillRestore
+            } else {
+                EvictPlanReason::SlackRestore
+            };
+            return EvictPlan {
+                reason,
+                epoch,
+                to_evict: Vec::new(),
+                to_restore: migrations,
+                gross_evict_bytes: 0,
+                restore_bytes,
+                resulting_net_reclaimed_bytes: self.net_reclaimed_for(next_gross),
+                projected_decode_reload_us_per_tok: next_dec_us,
+                projected_prefill_bytes_per_k_tok: next_pre_bytes,
+            };
+        }
+
+        // 3. Pressure-triggered eviction path (`deficit_bytes > 0`).
+        if epoch < self.cfg.min_epochs_before_evict && !demand.allow_cold_boot {
+            return EvictPlan {
+                reason: EvictPlanReason::WarmupHold,
+                epoch,
+                to_evict: Vec::new(),
+                to_restore: Vec::new(),
+                gross_evict_bytes: 0,
+                restore_bytes: 0,
+                resulting_net_reclaimed_bytes: self.net_reclaimed_for(self.gross_evicted_bytes),
+                projected_decode_reload_us_per_tok: cur_dec_us,
+                projected_prefill_bytes_per_k_tok: cur_pre_bytes,
+            };
+        }
+
+        // Size gross eviction against net reclaimed VRAM so incremental eviction delivers at least
+        // `deficit_bytes` of net VRAM above `staging_reserve_bytes`.
+        let current_net = self.net_reclaimed_for(self.gross_evicted_bytes);
+        let desired_gross = current_net
+            .saturating_add(demand.deficit_bytes)
+            .saturating_add(self.cfg.staging_reserve_bytes);
+        let target_gross_evict = desired_gross.saturating_sub(self.gross_evicted_bytes);
+
+        let max_per_layer = self.max_evict_per_layer();
+        let e = self.geom.experts_per_layer;
+        let mut candidates: Vec<(usize, usize, u64, f64, u64)> = Vec::new();
+        for layer in 0..self.geom.layers {
+            if self.layer_evicted_count[layer] >= max_per_layer {
+                continue;
+            }
+            let bytes = self.layer_expert_bytes[layer];
+            for expert in 0..e {
+                let flat = layer * e + expert;
+                if self.evicted[flat] {
+                    continue;
+                }
+                if !demand.allow_cold_boot
+                    && let Some(prev_epoch) = self.last_transition_epoch[flat]
+                    && epoch.saturating_sub(prev_epoch) < self.cfg.min_resident_dwell_epochs
+                {
+                    continue;
+                }
+                let (d, p) = self.expert_costs(heat, layer, expert, chunk);
+                candidates.push((layer, expert, bytes, d, p));
+            }
+        }
+
+        // Rank globally by ascending decode cost per reclaimed byte, then prefill cost per byte,
+        // then deterministic (layer, expert).
+        candidates.sort_by(|a, b| {
+            let cost_a = a.3 / a.2 as f64;
+            let cost_b = b.3 / b.2 as f64;
+            let pre_a = a.4 as f64 / a.2 as f64;
+            let pre_b = b.4 as f64 / b.2 as f64;
+            cost_a
+                .total_cmp(&cost_b)
+                .then_with(|| pre_a.total_cmp(&pre_b))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        let mut layer_evicted = self.layer_evicted_count.clone();
+        let mut to_evict = Vec::new();
+        let mut gross_evict_bytes = 0u64;
+        let mut next_dec_us = cur_dec_us;
+        let mut next_pre_bytes = cur_pre_bytes;
+        let enforce_prefill_budget = demand.prefill_active || heat.prefill_tokens() > 0;
+
+        for (layer, expert, bytes, d, p) in candidates {
+            if gross_evict_bytes >= target_gross_evict {
+                break;
+            }
+            if layer_evicted[layer] >= max_per_layer {
+                continue;
+            }
+            if next_dec_us + d > self.cfg.decode_reload_budget_us_per_token {
+                continue;
+            }
+            if enforce_prefill_budget
+                && next_pre_bytes.saturating_add(p)
+                    > self.cfg.prefill_pcie_budget_bytes_per_k_tokens
+            {
+                continue;
+            }
+            layer_evicted[layer] += 1;
+            gross_evict_bytes = gross_evict_bytes.saturating_add(bytes);
+            next_dec_us += d;
+            next_pre_bytes = next_pre_bytes.saturating_add(p);
+            to_evict.push(ExpertMigration {
+                layer,
+                expert,
+                bytes,
+                marginal_decode_us_per_tok_x1000: (d * 1_000.0).round() as u64,
+            });
+        }
+
+        // If starting from 0 evicted and the cost-bounded selection doesn't even cover the staging
+        // reserve, evicting would produce 0 net reclaimed VRAM — decline cleanly.
+        if self.gross_evicted_bytes == 0 && gross_evict_bytes <= self.cfg.staging_reserve_bytes {
+            return EvictPlan {
+                reason: EvictPlanReason::BudgetCapped,
+                epoch,
+                to_evict: Vec::new(),
+                to_restore: Vec::new(),
+                gross_evict_bytes: 0,
+                restore_bytes: 0,
+                resulting_net_reclaimed_bytes: 0,
+                projected_decode_reload_us_per_tok: cur_dec_us,
+                projected_prefill_bytes_per_k_tok: cur_pre_bytes,
+            };
+        }
+
+        let next_gross = self.gross_evicted_bytes.saturating_add(gross_evict_bytes);
+        let reason = if gross_evict_bytes >= target_gross_evict {
+            EvictPlanReason::PressureEvict
+        } else {
+            EvictPlanReason::BudgetCapped
+        };
+        EvictPlan {
+            reason,
+            epoch,
+            to_evict,
+            to_restore: Vec::new(),
+            gross_evict_bytes,
+            restore_bytes: 0,
+            resulting_net_reclaimed_bytes: self.net_reclaimed_for(next_gross),
+            projected_decode_reload_us_per_tok: next_dec_us,
+            projected_prefill_bytes_per_k_tok: next_pre_bytes,
+        }
+    }
+
+    /// Commits a previously planned migration after the physical GPU migration succeeded.
+    pub(crate) fn commit_plan(&mut self, plan: &EvictPlan) {
+        let e = self.geom.experts_per_layer;
+        for m in &plan.to_evict {
+            if m.layer >= self.geom.layers || m.expert >= e {
+                continue;
+            }
+            let flat = m.layer * e + m.expert;
+            if !self.evicted[flat] {
+                self.evicted[flat] = true;
+                self.layer_evicted_count[m.layer] += 1;
+                self.last_transition_epoch[flat] = Some(plan.epoch);
+                self.gross_evicted_bytes = self
+                    .gross_evicted_bytes
+                    .saturating_add(self.layer_expert_bytes[m.layer]);
+                self.evictions_committed_total = self.evictions_committed_total.saturating_add(1);
+            }
+        }
+        for m in &plan.to_restore {
+            if m.layer >= self.geom.layers || m.expert >= e {
+                continue;
+            }
+            let flat = m.layer * e + m.expert;
+            if self.evicted[flat] {
+                self.evicted[flat] = false;
+                self.layer_evicted_count[m.layer] =
+                    self.layer_evicted_count[m.layer].saturating_sub(1);
+                self.last_transition_epoch[flat] = Some(plan.epoch);
+                self.gross_evicted_bytes = self
+                    .gross_evicted_bytes
+                    .saturating_sub(self.layer_expert_bytes[m.layer]);
+                self.restorations_committed_total =
+                    self.restorations_committed_total.saturating_add(1);
+            }
+        }
+        if self.gross_evicted_bytes == 0 {
+            self.projected_decode_reload_us_per_tok = 0.0;
+            self.projected_prefill_bytes_per_k_tok = 0;
+        } else {
+            self.projected_decode_reload_us_per_tok = plan.projected_decode_reload_us_per_tok;
+            self.projected_prefill_bytes_per_k_tok = plan.projected_prefill_bytes_per_k_tok;
+        }
+    }
+
+    /// Returns a portable telemetry snapshot of current physical eviction state.
+    pub(crate) fn report(&self) -> MoeEvictReport {
+        let evicted_experts: u64 = self.layer_evicted_count.iter().map(|&c| c as u64).sum();
+        let net_reclaimed_bytes = self.net_reclaimed_for(self.gross_evicted_bytes);
+        let raw_cells = net_reclaimed_bytes / self.geom.kv_bytes_per_cell.max(1);
+        let net_extra_kv_cells = (raw_cells / self.geom.cell_granule) * self.geom.cell_granule;
+        MoeEvictReport {
+            enabled: self.cfg.enabled,
+            total_experts: (self.geom.layers as u64)
+                .saturating_mul(self.geom.experts_per_layer as u64),
+            evicted_experts,
+            gross_evicted_bytes: self.gross_evicted_bytes,
+            net_reclaimed_bytes,
+            net_extra_kv_cells,
+            projected_decode_reload_us_per_tok: self.projected_decode_reload_us_per_tok,
+            projected_prefill_bytes_per_k_tok: self.projected_prefill_bytes_per_k_tok,
+            observed_pcie_gb_s: self.observed_pcie_gb_s,
+            evictions_committed_total: self.evictions_committed_total,
+            restorations_committed_total: self.restorations_committed_total,
+            physical_reloads_total: self.physical_reloads_total,
+            physical_reload_bytes_total: self.physical_reload_bytes_total,
+            physical_reload_us_total: self.physical_reload_us_total,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::family::mem::moe_heat::{MoeHeatConfig, MoeHeatMode};
+
+    fn heat_cfg() -> MoeHeatConfig {
+        MoeHeatConfig {
+            mode: MoeHeatMode::Gpu,
+            staging_reserve_bytes: 0,
+            pcie_gb_s: 16.0,
+            ..MoeHeatConfig::default()
+        }
+    }
+
+    fn enabled_cfg() -> MoeEvictConfig {
+        MoeEvictConfig {
+            enabled: true,
+            staging_reserve_bytes: 0,
+            ..MoeEvictConfig::default()
+        }
+    }
+
+    #[test]
+    fn demand_driven_zero_deficit_never_evicts_and_disabled_never_evicts() {
+        let geom = MoeHeatGeometry::with_default_granule(4, 32, 4, 2_000_000, 10_000);
+        let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
+        let mut dec = vec![0u32; 4 * 32];
+        for l in 0..4 {
+            for e in 0..4 {
+                dec[l * 32 + e] = 16;
+            }
+        }
+        for _ in 0..6 {
+            heat.ingest_epoch_deltas(&dec, &[0u32; 4 * 32]);
+        }
+
+        // Disabled by default -> never evicts even under deficit.
+        let off = MoeEvictController::new(geom, MoeEvictConfig::default()).expect("off");
+        let p_off = off.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 100_000_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(p_off.reason, EvictPlanReason::Disabled);
+        assert!(p_off.is_noop());
+
+        // Enabled, zero deficit -> demand-driven: evict nothing.
+        let on = MoeEvictController::new(geom, enabled_cfg()).expect("on");
+        let p_idle = on.plan(&heat, MemoryPressureDemand::default());
+        assert_eq!(p_idle.reason, EvictPlanReason::NoPressure);
+        assert!(p_idle.is_noop());
+    }
+
+    #[test]
+    fn cost_bounded_budget_adapts_ceiling_across_qwen_raon_and_looped_inkling() {
+        // Build identical per-visit skew (20% tail experts hit at low uniform rate) across:
+        //  - Qwen-like:   4 layers x 64 experts, 1.77 MB/expert, 1x visits
+        //  - Raon-like:   4 layers x 64 experts, 5.57 MB/expert, 1x visits
+        //  - Inkling-like:4 layers x 64 experts, 5.14 MB/expert, core layers 1..3 visited 3x/tok (8 visits/tok)
+        let run_case = |expert_bytes: u64, visits_per_tok: usize, looped: bool| -> (usize, f64, usize, usize) {
+            let layers = 4usize;
+            let experts = 64usize;
+            let top_k = 4usize;
+            let geom = MoeHeatGeometry::with_default_granule(
+                layers,
+                experts,
+                top_k,
+                expert_bytes,
+                10_000,
+            )
+            .with_routed_visits_per_token(visits_per_tok);
+            let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
+            let mut dec = vec![0u32; layers * experts];
+            for l in 0..layers {
+                let mult = if looped && (l == 1 || l == 2) { 3 } else { 1 };
+                // Hot experts 0..48 take bulk of traffic; tail experts 48..64 get 1 hit per 16 tokens per visit.
+                for e in 0..48 {
+                    dec[l * experts + e] = (4 * mult) as u32;
+                }
+                for e in 48..64 {
+                    dec[l * experts + e] = mult as u32;
+                }
+            }
+            for _ in 0..6 {
+                heat.ingest_epoch_deltas(&dec, &vec![0u32; layers * experts]);
+            }
+            let cfg = MoeEvictConfig {
+                enabled: true,
+                decode_reload_budget_us_per_token: 150.0,
+                max_evict_pct: 25,
+                staging_reserve_bytes: 0,
+                ..MoeEvictConfig::default()
+            };
+            let mut ctrl = MoeEvictController::new(geom, cfg).expect("ctrl");
+            let plan = ctrl.plan(
+                &heat,
+                MemoryPressureDemand {
+                    deficit_bytes: u64::MAX / 4,
+                    ..Default::default()
+                },
+            );
+            ctrl.commit_plan(&plan);
+            let prelude_epilogue = ctrl.layer_evicted_count[0] + ctrl.layer_evicted_count[3];
+            let core = ctrl.layer_evicted_count[1] + ctrl.layer_evicted_count[2];
+            (
+                plan.to_evict.len(),
+                plan.projected_decode_reload_us_per_tok,
+                prelude_epilogue,
+                core,
+            )
+        };
+
+        let (q_ev, q_us, _, _) = run_case(1_769_472, 4, false);
+        let (r_ev, r_us, _, _) = run_case(5_570_560, 4, false);
+        let (i_ev, i_us, i_outer, i_core) = run_case(5_142_528, 8, true);
+
+        // Same 150 us/tok budget evicts strictly more experts on lighter Qwen than heavier Raon,
+        // and strictly protects 3x-looped Inkling core layers ahead of 1x outer layers.
+        assert!(q_us <= 150.0 && r_us <= 150.0 && i_us <= 150.0);
+        assert!(
+            q_ev > r_ev,
+            "Qwen ({q_ev}) should safely evict more experts than 3.15x heavier Raon ({r_ev})"
+        );
+        assert!(
+            i_outer > i_core,
+            "Looped Inkling should evict 1x outer layers ({i_outer}) before 3x core layers ({i_core}); total={i_ev}"
+        );
+    }
+
+    #[test]
+    fn looped_visit_counts_are_not_double_counted() {
+        // Core layer 1 visited 3x/token, expert 0 hit once per token (i.e. 1 of 3 visits).
+        // At 16 GB/s (16_000 B/us) and 1_600_000 B/expert (100 us/reload):
+        // True reload cost of evicting expert (1, 0) is 1.0 hits/tok * 100 us = 100 us/tok (NOT 300 us/tok!).
+        let geom = MoeHeatGeometry::with_default_granule(2, 16, 2, 1_600_000, 10_000)
+            .with_routed_visits_per_token(4); // layer 0: 1x, layer 1: 3x
+        let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
+        let mut dec = vec![0u32; 32];
+        // 10 tokens per epoch: layer 0 gets 20 lookups, layer 1 gets 60 lookups (total 80 -> 10 true tokens).
+        dec[1] = 10;
+        dec[2] = 10;
+        // Layer 1 expert 0 gets exactly 10 hits (1.0/token); experts 1,2 split remaining 50 hits.
+        dec[16] = 10;
+        dec[17] = 25;
+        dec[18] = 25;
+        for _ in 0..20 {
+            heat.ingest_epoch_deltas(&dec, &[0u32; 32]);
+        }
+        assert_eq!(heat.decode_tokens(), 200);
+        let ctrl = MoeEvictController::new(geom, enabled_cfg()).expect("ctrl");
+        let (cost_us, _) = ctrl.expert_costs(&heat, 1, 0, 512);
+        assert!(
+            (cost_us - 100.0).abs() < 1.0,
+            "expected ~100 us/tok (no double-counting), got {cost_us}"
+        );
+    }
+
+    #[test]
+    fn prefill_protection_hysteresis_and_physical_pcie_calibration() {
+        let geom = MoeHeatGeometry::with_default_granule(2, 32, 4, 4_000_000, 10_000);
+        let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
+        let mut dec = vec![0u32; 64];
+        let mut pre = vec![0u32; 64];
+        for l in 0..2 {
+            // Decode touches 0..4 heavily; prefill touches 0..32 uniformly (like Inkling/Qwen 99% prefill).
+            for e in 0..4 {
+                dec[l * 32 + e] = 16;
+            }
+            for e in 0..32 {
+                pre[l * 32 + e] = 64;
+            }
+        }
+        for _ in 0..6 {
+            heat.ingest_epoch_deltas(&dec, &pre);
+        }
+
+        // Prefill budget = 16 MiB / 1K prefill tokens caps eviction even though decode cost is 0!
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            prefill_pcie_budget_bytes_per_k_tokens: 16_000_000,
+            staging_reserve_bytes: 0,
+            min_evict_dwell_epochs: 3,
+            min_resident_dwell_epochs: 3,
+            restore_headroom_ratio: 1.5,
+            ..MoeEvictConfig::default()
+        };
+        let mut ctrl = MoeEvictController::new(geom, cfg).expect("ctrl");
+        let p_ev = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 64_000_000,
+                prefill_active: true,
+                prefill_chunk_tokens: 512,
+                ..Default::default()
+            },
+        );
+        assert_eq!(p_ev.reason, EvictPlanReason::BudgetCapped);
+        // Each 4 MB expert hit every 512-tok chunk costs ~8 MB / 1K prefill tokens -> at most 2 fit in 16 MB!
+        assert_eq!(p_ev.to_evict.len(), 2);
+        ctrl.commit_plan(&p_ev);
+
+        // Immediately checking with slack on the SAME epoch -> dwell hysteresis blocks restoration!
+        let p_hold = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 0,
+                slack_bytes: 100_000_000,
+                prefill_active: false,
+                prefill_chunk_tokens: 512,
+                ..Default::default()
+            },
+        );
+        assert_eq!(p_hold.reason, EvictPlanReason::NoPressure);
+        assert!(p_hold.to_restore.is_empty());
+
+        // Advance 3 epochs -> dwell satisfied, slack >= 1.5x bytes restores evicted experts.
+        for _ in 0..3 {
+            heat.ingest_epoch_deltas(&dec, &[0u32; 64]);
+        }
+        let p_rest = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 0,
+                slack_bytes: 100_000_000,
+                prefill_active: false,
+                prefill_chunk_tokens: 512,
+                ..Default::default()
+            },
+        );
+        assert_eq!(p_rest.reason, EvictPlanReason::SlackRestore);
+        assert_eq!(p_rest.to_restore.len(), 2);
+        ctrl.commit_plan(&p_rest);
+        assert_eq!(ctrl.report().evicted_experts, 0);
+
+        // Physical PCIe latency calibration slows observed_pcie_gb_s when real reloads take longer.
+        let before = ctrl.report().observed_pcie_gb_s;
+        for _ in 0..5 {
+            // 4 MB taking 1000 us = 4.0 GB/s (4x slower than nominal 16 GB/s)
+            ctrl.record_physical_reload(4_000_000, 1_000);
+        }
+        let after = ctrl.report().observed_pcie_gb_s;
+        assert!(
+            after < before * 0.6,
+            "observed PCIe should calibrate downward: before={before} after={after}"
+        );
+        assert_eq!(ctrl.report().physical_reloads_total, 5);
+    }
+
+    #[test]
+    fn staging_reserve_prevents_net_negative_eviction_and_force_restore_rolls_back() {
+        let geom = MoeHeatGeometry::with_default_granule(2, 16, 2, 10_000_000, 10_000);
+        let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            staging_reserve_bytes: 64_000_000,
+            max_evict_pct: 25, // max 4/layer * 2 layers = 80 MB gross > 64 MB staging
+            ..MoeEvictConfig::default()
+        };
+        let mut ctrl = MoeEvictController::new(geom, cfg).expect("ctrl");
+
+        // Warmup blocks live eviction when allow_cold_boot=false.
+        let p_warm = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 10_000_000,
+                allow_cold_boot: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(p_warm.reason, EvictPlanReason::WarmupHold);
+
+        // Cold-boot allowed (e.g. Raon startup fit) evicts enough to cover deficit + staging reserve.
+        let p_boot = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 10_000_000,
+                allow_cold_boot: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(p_boot.reason, EvictPlanReason::PressureEvict);
+        assert_eq!(p_boot.gross_evict_bytes, 80_000_000);
+        assert_eq!(p_boot.resulting_net_reclaimed_bytes, 16_000_000);
+        ctrl.commit_plan(&p_boot);
+
+        // Emergency force_restore_all rolls back every expert immediately regardless of dwell.
+        let _ = &mut heat;
+        let p_back = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                force_restore_all: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(p_back.reason, EvictPlanReason::ForceRestoreAll);
+        assert_eq!(p_back.to_restore.len(), 8);
+        ctrl.commit_plan(&p_back);
+        assert_eq!(ctrl.report().evicted_experts, 0);
+        assert_eq!(ctrl.report().gross_evicted_bytes, 0);
+        assert_eq!(ctrl.report().projected_decode_reload_us_per_tok, 0.0);
+    }
+
+    #[test]
+    fn commit_plan_ignores_out_of_range_and_duplicate_migrations_and_rescales_pcie() {
+        let geom = MoeHeatGeometry::with_default_granule(2, 16, 2, 10_000_000, 10_000);
+        let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
+        let mut dec = vec![0u32; 32];
+        dec[0] = 8;
+        dec[1] = 8;
+        dec[16] = 8;
+        dec[17] = 8;
+        for _ in 0..6 {
+            heat.ingest_epoch_deltas(&dec, &[0u32; 32]);
+        }
+
+        let mut ctrl = MoeEvictController::new(
+            geom,
+            MoeEvictConfig {
+                enabled: true,
+                staging_reserve_bytes: 0,
+                ..MoeEvictConfig::default()
+            },
+        )
+        .expect("ctrl");
+
+        // Synthetic plan with out-of-range expert (layer=0, expert=16 would have aliased layer=1, expert=0),
+        // huge layer (would have overflowed), bogus byte count, and duplicate valid entry.
+        let bad_plan = EvictPlan {
+            reason: EvictPlanReason::PressureEvict,
+            epoch: 6,
+            to_evict: vec![
+                ExpertMigration {
+                    layer: 0,
+                    expert: 16,
+                    bytes: 999,
+                    marginal_decode_us_per_tok_x1000: 0,
+                },
+                ExpertMigration {
+                    layer: usize::MAX,
+                    expert: 0,
+                    bytes: 999,
+                    marginal_decode_us_per_tok_x1000: 0,
+                },
+                ExpertMigration {
+                    layer: 0,
+                    expert: 5,
+                    bytes: 123, // ignored in favor of canonical layer_expert_bytes
+                    marginal_decode_us_per_tok_x1000: 0,
+                },
+                ExpertMigration {
+                    layer: 0,
+                    expert: 5,
+                    bytes: 123, // duplicate
+                    marginal_decode_us_per_tok_x1000: 0,
+                },
+            ],
+            to_restore: Vec::new(),
+            gross_evict_bytes: 10_000_000,
+            restore_bytes: 0,
+            resulting_net_reclaimed_bytes: 10_000_000,
+            projected_decode_reload_us_per_tok: 40.0,
+            projected_prefill_bytes_per_k_tok: 0,
+        };
+        ctrl.commit_plan(&bad_plan);
+        assert_eq!(ctrl.layer_resident_count(0), 15);
+        assert_eq!(ctrl.layer_resident_count(1), 16);
+        assert!(!ctrl.is_evicted(1, 0));
+        assert!(ctrl.is_evicted(0, 5));
+        assert_eq!(ctrl.report().gross_evicted_bytes, 10_000_000);
+        assert_eq!(ctrl.report().evictions_committed_total, 1);
+
+        // Rescaling projected reload latency immediately on record_physical_reload.
+        let before_us = ctrl.report().projected_decode_reload_us_per_tok;
+        ctrl.record_physical_reload(8_000_000, 1_000); // 8 GB/s vs nominal 16 GB/s
+        assert!(ctrl.report().projected_decode_reload_us_per_tok > before_us);
+    }
+
+    #[test]
+    fn partial_restore_never_leaves_net_negative_staging_and_env_parser_fails_closed() {
+        // Env parsing validation
+        assert!(!MoeEvictConfig::parse_env(None, None, None, None).unwrap().enabled);
+        assert!(MoeEvictConfig::parse_env(Some("1"), Some("120"), Some("256"), Some("20")).unwrap().enabled);
+        assert!(MoeEvictConfig::parse_env(Some("maybe"), None, None, None).is_err());
+        assert!(MoeEvictConfig::parse_env(Some("1"), Some("-5"), None, None).is_err());
+        assert!(MoeEvictConfig::parse_env(Some("1"), None, Some("999999999999999"), None).is_err());
+        assert!(MoeEvictConfig::parse_env(Some("1"), None, None, Some("80")).is_err());
+
+        // Partial restore guard: staging = 64 MB, expert = 10 MB, 8 evicted (gross 80 MB, net 16 MB).
+        let geom = MoeHeatGeometry::with_default_granule(2, 16, 2, 10_000_000, 10_000);
+        let mut heat = MoeHeatEpochTracker::new(geom, heat_cfg()).expect("heat");
+        let dec = vec![1u32; 32];
+        for _ in 0..6 {
+            heat.ingest_epoch_deltas(&dec, &[0u32; 32]);
+        }
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            staging_reserve_bytes: 64_000_000,
+            max_evict_pct: 25,
+            min_evict_dwell_epochs: 1,
+            restore_headroom_ratio: 1.5,
+            decode_reload_budget_us_per_token: 50_000.0,
+            ..MoeEvictConfig::default()
+        };
+        let mut ctrl = MoeEvictController::new(geom, cfg).expect("ctrl");
+        let ev = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 16_000_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ev.gross_evict_bytes, 80_000_000);
+        ctrl.commit_plan(&ev);
+
+        heat.ingest_epoch_deltas(&dec, &[0u32; 32]);
+        // 30 MB slack would naively restore 2 experts -> gross 60 MB <= 64 MB staging (net-negative!).
+        // Guard must unwind to at most 1 restored (gross 70 MB > 64 MB staging -> net 6 MB > 0).
+        let partial = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 0,
+                slack_bytes: 30_000_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(partial.to_restore.len(), 1);
+        assert_eq!(partial.resulting_net_reclaimed_bytes, 6_000_000);
+
+        // 80 MB slack restores ALL 8 experts cleanly to gross = 0, projected = 0.0 (zero float drift).
+        let full = ctrl.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 0,
+                slack_bytes: 80_000_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(full.to_restore.len(), 8);
+        assert_eq!(full.resulting_net_reclaimed_bytes, 0);
+        assert_eq!(full.projected_decode_reload_us_per_tok, 0.0);
+    }
+}
