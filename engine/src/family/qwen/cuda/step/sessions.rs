@@ -406,9 +406,9 @@ impl LoopStep<'_> {
             ));
         }
         for layer in &self.layers {
-            if !matches!(layer.site, Site::Plain) {
+            if !matches!(layer.site, Site::Plain | Site::Routed { .. }) {
                 return Err(EngError::BadRequest(
-                    "engine config: max_seqs above 1 requires plain residual sites".into(),
+                    "engine config: max_seqs above 1 requires plain or routed residual sites".into(),
                 ));
             }
             match &layer.mixer {
@@ -808,6 +808,7 @@ impl LoopStep<'_> {
             || (self.q8_kv && self.attn_dims.heads == self.attn_dims.kv_heads * 4);
         self.batched_window
             && self.check_sessions().is_ok()
+            && self.layers.iter().all(|l| matches!(l.site, Site::Plain))
             && !self.dq
             && !self.exact_chunks
             && self.attn_dims.head_dim == HEAD_DIM

@@ -950,6 +950,18 @@ impl CardStep {
     pub(crate) fn token_step_replayed(&self) -> bool {
         self.device().step.token_step_replayed()
     }
+
+    /// Underlying [`LoopStep`] for CUDA device tests exercising snapshot/part APIs directly.
+    #[cfg(test)]
+    pub(crate) fn loop_step(&self) -> &LoopStep<'static> {
+        &self.device().step
+    }
+
+    /// Mutable underlying [`LoopStep`] for CUDA device tests exercising snapshot/part APIs directly.
+    #[cfg(test)]
+    pub(crate) fn loop_step_mut(&mut self) -> &mut LoopStep<'static> {
+        &mut self.device_mut().step
+    }
 }
 
 impl DeviceStep for CardDevice {

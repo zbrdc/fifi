@@ -6111,3 +6111,1158 @@ fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
         "loopstep_group4_q8_batched_window: 3 live sessions x 8 steps matched sequential graph decode bit-identically"
     );
 }
+
+/// Cross-restart NVMe prefix persistence, fault injection, branch rewind, and concurrent active
+/// decode ITL qualification for default-on `Int8G32` group=4 SenseNova (default 256K context).
+///
+/// Exercises ONE cold prefill (`ctx` tokens, default 262,144), persists `Root@4096` (via budget
+/// spill) and `Tip@ctx` (via graceful stop drain) to `HostStoreDisk` (`O_DIRECT` uncached I/O),
+/// records exact KV vs recurrent payload sizes and on-disk write amplification, tears down the
+/// entire engine, injects an interrupted staging write, a truncated manifest, and a bit-flipped
+/// branch checkpoint (`Corrupt@4160`), reopens cold, and verifies:
+/// 1. Interrupted/truncated artifacts are rejected on reopen while valid roots/tips remain intact.
+/// 2. Concurrent Session A active decode ITL P50/P95/P99/max across baseline, off-thread `O_DIRECT`
+///    NVMe promotion (`begin_async_promote` / `poll_async_promote`), and incremental copy-stream
+///    H2D restore (`begin_part_h2d_restore` / `step_part_h2d_restore` at production cadence).
+/// 3. Complete cross-restart restored TTFT (solo and concurrent) vs cold prefill, with 64/64
+///    bit-identical greedy tokens for `Tip@ctx`.
+/// 4. Read-time CRC32C/SHA256 rejection of `Corrupt@4160` with automatic fallback to `Root@4096`,
+///    branch restored TTFT, and 64/64 bit-identical greedy tokens.
+/// 5. Bounded disk quota enforcement and clean space reclamation on teardown.
+#[test]
+#[ignore = "requires SENSENOVA_GGUF and NVMe scratch directory on GPU"]
+fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
+    use crate::family::kv_disk::{
+        AsyncPromotePoll, AsyncPromoteStart, HostStoreDisk, PUMP_IDLE_BYTES, Resolved, free_bytes,
+    };
+    use crate::family::sampler::{Sampler, SamplingParams};
+    use crate::family::session::{
+        PrefixIdentity, PrefixStore, SaveKind, StoreLimits, TokenStepper,
+    };
+    use crate::family::session_park::open_card_disk;
+    use crate::family::step::snapshot::PartKind;
+    use crate::family::step::state::StateSnapshot;
+    use crate::family::step::state_disk::StateFamily;
+    use crate::tokenizer::gguf::bundle_from_gguf;
+    use std::collections::HashSet;
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let Some(target_path) = std::env::var_os("SENSENOVA_GGUF") else {
+        panic!("set SENSENOVA_GGUF to SenseNova-Loop-9B GGUF");
+    };
+    if !device_present("sensenova_256k_prefix_persistence_restart_and_itl_bench") {
+        panic!("CUDA device not present");
+    }
+
+    const ROOT_POS: usize = 4_096;
+    const CORRUPT_DELTA: usize = 64;
+    const CORRUPT_POS: usize = ROOT_POS + CORRUPT_DELTA;
+    const BRANCH_DELTA: usize = 128;
+    const TIP_DELTA: usize = 165;
+    const GEN_TOKENS: usize = 64;
+    const SESS_A_ROWS: usize = 4_096;
+    const SESS_A_PROMPT_LEN: usize = 1_024;
+    const SESS_A_WARMUP_TOKENS: usize = 8;
+    const SESS_A_BASELINE_TOKENS: usize = 64;
+    const CONCURRENT_H2D_CHUNKS_PER_TICK: usize = 2;
+
+    let ctx_tokens: usize = std::env::var("FIFI_PERSIST_CTX_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(262_144);
+    assert!(
+        ctx_tokens >= 8_192,
+        "FIFI_PERSIST_CTX_TOKENS must be >= 8192, got {ctx_tokens}"
+    );
+    let quota_gib: u64 = std::env::var("FIFI_PERSIST_QUOTA_GIB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(24);
+    let quota_bytes: u64 = quota_gib << 30;
+    let nvme_dir: PathBuf = std::env::var_os("FIFI_PERSIST_NVME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "fifi-persist-{ctx_tokens}-{}",
+                std::process::id()
+            ))
+        });
+
+    if nvme_dir.exists() {
+        std::fs::remove_dir_all(&nvme_dir).expect("clean stale FIFI_PERSIST_NVME_DIR");
+    }
+    let parent_probe = nvme_dir.parent().unwrap_or_else(|| Path::new("/"));
+    std::fs::create_dir_all(parent_probe).expect("create parent dir");
+    let nvme_free_before = free_bytes(parent_probe).expect("statvfs free_bytes before");
+    let min_required_free = quota_bytes.saturating_add(4u64 << 30);
+    assert!(
+        nvme_free_before >= min_required_free,
+        "insufficient NVMe free space at {}: have {:.2} GiB, require >= {:.2} GiB (quota {quota_gib} GiB + 4 GiB headroom)",
+        parent_probe.display(),
+        nvme_free_before as f64 / (1024.0 * 1024.0 * 1024.0),
+        min_required_free as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+
+    let epoch_ms = || -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    };
+    let percentile = |samples: &[f64], p: f64| -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let idx =
+            ((p * (sorted.len().saturating_sub(1)) as f64).round() as usize).min(sorted.len() - 1);
+        sorted[idx]
+    };
+    let itl_summary = |samples: &[f64]| -> serde_json::Value {
+        let max_v = samples.iter().copied().fold(0.0_f64, f64::max);
+        let mean_v = if samples.is_empty() {
+            0.0
+        } else {
+            samples.iter().sum::<f64>() / samples.len() as f64
+        };
+        serde_json::json!({
+            "count": samples.len(),
+            "mean_ms": mean_v,
+            "p50_ms": percentile(samples, 0.50),
+            "p95_ms": percentile(samples, 0.95),
+            "p99_ms": percentile(samples, 0.99),
+            "max_ms": max_v,
+        })
+    };
+    let walk_dir_stats = |root: &Path| -> (u64, u64, u64, u64, u64) {
+        fn recurse(
+            base: &Path,
+            cur: &Path,
+            entries: &mut u64,
+            objects: &mut u64,
+            other: &mut u64,
+            alloc_bytes: &mut u64,
+        ) {
+            let Ok(rd) = std::fs::read_dir(cur) else {
+                return;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    recurse(base, &p, entries, objects, other, alloc_bytes);
+                } else if meta.is_file() {
+                    let len = meta.len();
+                    *alloc_bytes += meta.blocks() * 512;
+                    let rel = p.strip_prefix(base).unwrap_or(&p);
+                    let first = rel.components().next().and_then(|c| c.as_os_str().to_str());
+                    match first {
+                        Some("entries") => *entries += len,
+                        Some("objects") => *objects += len,
+                        _ => *other += len,
+                    }
+                }
+            }
+        }
+        let (mut entries, mut objects, mut other, mut alloc_bytes) = (0, 0, 0, 0);
+        recurse(
+            root,
+            root,
+            &mut entries,
+            &mut objects,
+            &mut other,
+            &mut alloc_bytes,
+        );
+        (
+            entries + objects + other,
+            entries,
+            objects,
+            other,
+            alloc_bytes,
+        )
+    };
+    let snapshot_breakdown = |shape: &crate::family::step::state::SnapshotShape,
+                              fed: usize|
+     -> (u64, u64, u64) {
+        let mut kv_bytes = 0u64;
+        let mut recurrent_bytes = 0u64;
+        for part in shape.parts(fed).expect("shape parts") {
+            let b = part.bytes as u64;
+            match part.kind {
+                PartKind::Ring | PartKind::Record => recurrent_bytes += b,
+                PartKind::Keys
+                | PartKind::Values
+                | PartKind::WindowKeys
+                | PartKind::WindowValues => kv_bytes += b,
+            }
+        }
+        (kv_bytes + recurrent_bytes, kv_bytes, recurrent_bytes)
+    };
+    let pump_until_idle = |disk: &mut HostStoreDisk,
+                           family: &StateFamily<'_, super::step::LoopPrefixPath>| {
+        let began = Instant::now();
+        while disk.pending() {
+            disk.pump_with(family, PUMP_IDLE_BYTES);
+            assert!(
+                began.elapsed().as_secs() < 600,
+                "kv disk writer stalled during spill pump"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let read_rss_mib = || -> f64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|l| {
+                    l.strip_prefix("VmRSS:")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|num| num.parse::<f64>().ok())
+                })
+            })
+            .map_or(0.0, |kib| kib / 1024.0)
+    };
+    let vram_mib = |ctx: &CudaContext| -> (f64, f64) {
+        let info = ctx.memory_info().expect("memory_info");
+        (
+            (info.total - info.free) as f64 / (1024.0 * 1024.0),
+            info.free as f64 / (1024.0 * 1024.0),
+        )
+    };
+    let decode_greedy_n = |card: &mut CardStep,
+                           first_tok: u32,
+                           n: usize,
+                           vocab: usize|
+     -> (f64, Vec<u32>) {
+        let mut sampler = Sampler::new(SamplingParams::greedy(), 0);
+        let mut out = Vec::with_capacity(n);
+        let t0 = Instant::now();
+        let mut next = card
+            .next_token(first_tok, &mut sampler, vocab)
+            .expect("first decode token");
+        let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        out.push(next);
+        for _ in 1..n {
+            next = card
+                .next_token(next, &mut sampler, vocab)
+                .expect("greedy decode token");
+            out.push(next);
+        }
+        (first_ms, out)
+    };
+
+    let ctx = Rc::new(CudaContext::new().expect("cuda context"));
+    let gguf = Arc::new(
+        GgufWeights::open_any_type(
+            Path::new(&target_path),
+            GgufLimits {
+                max_header_bytes: 32 << 20,
+                max_tensor_bytes: 8 << 30,
+            },
+            None,
+        )
+        .expect("open target gguf"),
+    );
+    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
+    assert!(
+        LoopStep::default_q8_kv(&model),
+        "SenseNova must select default-on Int8G32 group=4 path"
+    );
+    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+    let bundle = bundle_from_gguf(Path::new(&target_path)).expect("gguf tokenizer");
+    let tok = bundle.tokenizer();
+    let vocab = model.shape.vocab;
+    let cache_rows = ctx_tokens + 1_024;
+
+    let build_tokens = |target_len: usize, seed_offset: usize, suffix: &str| -> Vec<u32> {
+        let templates = [
+            "Module {i}: Tiered prefix cache shard {t} verifies {sz} KiB aligned blocks with CRC32C and SHA256 across {n} direct IO rings while keeping tail latency under {lat} ms.\n",
+            "Module {i}: Copy stream uploader {t} pipelines {n} double-buffered pinned slabs of {sz} MiB into inactive KV planes without stalling compute graph replay above {lat} us.\n",
+            "Module {i}: Branch checkpoint root {t} pins {sz} token repository context across {n} concurrent coding turns and bounds disk quota usage under {lat} GiB.\n",
+            "Module {i}: Quantized GQA group four state {t} stores {sz} head channels with per-32 half scales across {n} attention visits while holding peak VRAM near {lat} GiB.\n",
+        ];
+        let suffix_ids = tok.encode(suffix).expect("encode suffix");
+        let need_prefix = target_len.saturating_sub(suffix_ids.len());
+        let mut out = Vec::with_capacity(need_prefix + 256);
+        let mut idx = seed_offset + 1;
+        while out.len() < need_prefix {
+            let mut batch = String::with_capacity(8192);
+            for _ in 0..32 {
+                let tpl = templates[idx % templates.len()];
+                let line = tpl
+                    .replace("{i}", &idx.to_string())
+                    .replace("{t}", &((idx % 7) + 1).to_string())
+                    .replace("{n}", &((idx % 16) + 2).to_string())
+                    .replace("{sz}", &(((idx * 13) % 512) + 16).to_string())
+                    .replace("{lat}", &(((idx * 7) % 45) + 5).to_string());
+                batch.push_str(&line);
+                idx += 1;
+            }
+            out.extend_from_slice(&tok.encode(&batch).expect("encode corpus chunk"));
+        }
+        out.truncate(need_prefix);
+        out.extend_from_slice(&suffix_ids);
+        assert_eq!(out.len(), target_len);
+        out
+    };
+
+    let base_prompt = build_tokens(
+        ctx_tokens,
+        0,
+        "\nSummary of repository state prior to turn follow-up:\n",
+    );
+    let tip_delta_tokens = build_tokens(
+        TIP_DELTA,
+        500_000,
+        "\nTurn 2 task: explain the exact rollback guarantee after cross-restart NVMe restoration:\n",
+    );
+    let branch_delta_tokens = build_tokens(
+        BRANCH_DELTA,
+        700_000,
+        "\nBranch task: compare copy-stream H2D overlap against synchronous prefix restore:\n",
+    );
+    let sess_a_prompt = build_tokens(
+        SESS_A_PROMPT_LEN,
+        900_000,
+        "\nSession A continuous coding answer:\n",
+    );
+
+    let mut tip_followup = Vec::with_capacity(ctx_tokens + TIP_DELTA);
+    tip_followup.extend_from_slice(&base_prompt);
+    tip_followup.extend_from_slice(&tip_delta_tokens);
+    let tip_key = tip_followup[..ctx_tokens + 1].to_vec();
+
+    // Branch shares `root_key = base_prompt[..ROOT_POS + 1]` (pos 0..4096 committed + pending token
+    // at index 4096), then diverges into `branch_delta_tokens`.
+    let root_key = base_prompt[..ROOT_POS + 1].to_vec();
+    let mut branch_prompt = Vec::with_capacity(ROOT_POS + 1 + BRANCH_DELTA);
+    branch_prompt.extend_from_slice(&root_key);
+    branch_prompt.extend_from_slice(&branch_delta_tokens);
+    let corrupt_branch_key = branch_prompt[..CORRUPT_POS + 1].to_vec();
+    assert_ne!(
+        branch_prompt[ROOT_POS + 1],
+        base_prompt[ROOT_POS + 1],
+        "branch prompt must diverge immediately after root boundary"
+    );
+
+    let identity = PrefixIdentity {
+        weights: Arc::from(format!("sensenova-loop-9b-persist-{ctx_tokens}")),
+        tokenizer: "sensenova-gguf-tok-v1".into(),
+        template: "sensenova-chat-v1".into(),
+    };
+    let store_limits = StoreLimits {
+        roots: 2,
+        entries: 4,
+    };
+    const PATIENT: fn(u64, Option<f64>) -> Duration = |_, _| Duration::from_secs(600);
+
+    let open_disk_for = |step: &LoopStep<'static>, host_bytes: Option<u64>| -> HostStoreDisk {
+        let resolved = Resolved {
+            dir: nvme_dir.clone(),
+            quota_bytes,
+            host_bytes,
+        };
+        let rope = &model.rope;
+        let position_encoding = crate::family::step::layout::PositionEncoding::rotary(
+            rope.dims,
+            rope.freq_base,
+            rope.factor,
+            rope.original_context,
+            [
+                rope.sections[0] as u32,
+                rope.sections[1] as u32,
+                rope.sections[2] as u32,
+            ],
+            None,
+        );
+        open_card_disk(
+            store_limits,
+            &identity,
+            step.dormant_recall(),
+            &step.snapshot_shape(),
+            &resolved,
+            "persist-bench",
+            &step.numeric_path(),
+            step.can_batch_window(),
+            &position_encoding,
+        )
+        .expect("open_card_disk on NVMe")
+    };
+
+    eprintln!(
+        "\n=== Lane 1 NVMe persistence + restart + concurrent ITL: ctx={ctx_tokens} quota={quota_gib} GiB dir={} free={:.2} GiB ===",
+        nvme_dir.display(),
+        nvme_free_before as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Single cold prefill, persist Root@4096 + Tip@ctx, capture goldens
+    // -------------------------------------------------------------------------
+    let p1_t0 = epoch_ms();
+    let (
+        root_total_bytes,
+        root_kv_bytes,
+        root_recurrent_bytes,
+        tip_total_bytes,
+        tip_kv_bytes,
+        tip_recurrent_bytes,
+        cold_prefill_ms,
+        root_export_ms,
+        root_nvme_write_ms,
+        tip_export_ms,
+        tip_nvme_drain_ms,
+        clean_disk_total_bytes,
+        clean_disk_entries_bytes,
+        clean_disk_objects_bytes,
+        clean_disk_other_bytes,
+        clean_disk_alloc_bytes,
+        write_amplification,
+        post_corrupt_disk_bytes,
+        valid_objects,
+        golden_tip_tokens,
+        golden_branch_tokens,
+        p1_peak_vram_mib,
+        p1_peak_rss_mib,
+    ) = {
+        let step = LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
+            .expect("open Phase 1 LoopStep");
+        assert_eq!(step.kv_format_label(), "int8-g32");
+        let mut card = CardStep::new(step, &gguf, &model).expect("Phase 1 CardStep");
+        assert!(card.picks_on_device());
+        let shape = card.loop_step().snapshot_shape();
+        let path = card.loop_step().prefix_path();
+        let family = StateFamily::new(&shape, cache_rows);
+        // Set host_bytes = Some(1) in Phase 1 so `spill_over_budget` writes Root@4096 to NVMe
+        // through the exact production budget-spill path while `drain_within` writes Tip@ctx.
+        let mut disk = open_disk_for(card.loop_step(), Some(1));
+        let mut store: PrefixStore<StateSnapshot, super::step::LoopPrefixPath> =
+            PrefixStore::with_limits(store_limits);
+
+        // 1A. Cold prefill first 4096 tokens -> export & persist Root@4096.
+        let pf0 = Instant::now();
+        card.feed_rows(&base_prompt[..ROOT_POS])
+            .expect("cold prefill root");
+        let root_prefill_ms = pf0.elapsed().as_secs_f64() * 1000.0;
+
+        let exp_r0 = Instant::now();
+        let snap_root = card
+            .loop_step()
+            .export_snapshot(ROOT_POS)
+            .expect("export Root@4096");
+        let root_export_ms = exp_r0.elapsed().as_secs_f64() * 1000.0;
+        let (root_total_bytes, root_kv_bytes, root_recurrent_bytes) =
+            snapshot_breakdown(&shape, ROOT_POS);
+        assert_eq!(snap_root.payload_bytes(), root_total_bytes);
+
+        let saved_root = store
+            .save_loaded(
+                &root_key,
+                *root_key.last().unwrap(),
+                path,
+                SaveKind::Root,
+                snap_root,
+            )
+            .expect("store Root@4096");
+        assert!(saved_root);
+        let w_r0 = Instant::now();
+        disk.spill_over_budget(&family, &store);
+        pump_until_idle(&mut disk, &family);
+        let root_nvme_write_ms = w_r0.elapsed().as_secs_f64() * 1000.0;
+        assert!(disk.tier.cache.has_exact(&root_key));
+
+        // 1B. Continue SINGLE cold prefill for remaining tokens 4096..ctx -> export Tip@ctx.
+        let pf1 = Instant::now();
+        card.feed_rows(&base_prompt[ROOT_POS..])
+            .expect("cold prefill tail");
+        let tail_prefill_ms = pf1.elapsed().as_secs_f64() * 1000.0;
+        let cold_prefill_ms = root_prefill_ms + tail_prefill_ms;
+
+        let exp_t0 = Instant::now();
+        let snap_tip = card
+            .loop_step()
+            .export_snapshot(ctx_tokens)
+            .expect("export Tip@ctx");
+        let tip_export_ms = exp_t0.elapsed().as_secs_f64() * 1000.0;
+        let (tip_total_bytes, tip_kv_bytes, tip_recurrent_bytes) =
+            snapshot_breakdown(&shape, ctx_tokens);
+        assert_eq!(snap_tip.payload_bytes(), tip_total_bytes);
+
+        // Capture golden Tip@ctx follow-up greedy output directly on the live GPU state.
+        card.feed_rows(&tip_followup[ctx_tokens..tip_followup.len() - 1])
+            .expect("golden tip delta");
+        let (_, golden_tip_tokens) = decode_greedy_n(
+            &mut card,
+            *tip_followup.last().unwrap(),
+            GEN_TOKENS,
+            vocab,
+        );
+
+        let saved_tip = store
+            .save_loaded(
+                &tip_key,
+                *tip_key.last().unwrap(),
+                path,
+                SaveKind::Tip,
+                snap_tip,
+            )
+            .expect("store Tip@ctx");
+        assert!(saved_tip);
+        let w_t0 = Instant::now();
+        disk.drain_within(&family, &store, &PATIENT);
+        let tip_nvme_drain_ms = w_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(disk.tier.cache.has_exact(&tip_key));
+
+        // Record exact clean disk usage & write amplification (Root@4096 + Tip@ctx only).
+        let (
+            clean_disk_total_bytes,
+            clean_disk_entries_bytes,
+            clean_disk_objects_bytes,
+            clean_disk_other_bytes,
+            clean_disk_alloc_bytes,
+        ) = walk_dir_stats(&nvme_dir);
+        let logical_payload_sum = root_total_bytes + tip_total_bytes;
+        let write_amplification = clean_disk_total_bytes as f64 / logical_payload_sum as f64;
+        assert!(
+            clean_disk_total_bytes <= quota_bytes,
+            "clean disk bytes {clean_disk_total_bytes} exceeded quota {quota_bytes}"
+        );
+
+        let valid_objects: HashSet<PathBuf> = std::fs::read_dir(nvme_dir.join("objects"))
+            .expect("read valid objects")
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+
+        // 1C. Restore Root@4096 from RAM, capture golden branch output with a single contiguous
+        //     delta prefill (matching Phase 4's exact chunking), then export Corrupt@4160.
+        let root_snap = store
+            .snapshots()
+            .find(|s| s.fed() == ROOT_POS)
+            .expect("root snapshot in RAM");
+        card.loop_step_mut()
+            .import_snapshot(root_snap, Some(&base_prompt[..ROOT_POS]))
+            .expect("import root for golden branch");
+        card.set_restored_pos(ROOT_POS);
+        card.feed_rows(&branch_prompt[ROOT_POS..branch_prompt.len() - 1])
+            .expect("feed golden branch delta");
+        let (_, golden_branch_tokens) = decode_greedy_n(
+            &mut card,
+            *branch_prompt.last().unwrap(),
+            GEN_TOKENS,
+            vocab,
+        );
+
+        card.loop_step_mut()
+            .import_snapshot(root_snap, Some(&base_prompt[..ROOT_POS]))
+            .expect("re-import root for Corrupt@4160");
+        card.set_restored_pos(ROOT_POS);
+        card.feed_rows(&branch_prompt[ROOT_POS..CORRUPT_POS])
+            .expect("feed branch prefix to 4160");
+        let snap_corrupt = card
+            .loop_step()
+            .export_snapshot(CORRUPT_POS)
+            .expect("export Corrupt@4160");
+
+        let mut corrupt_store: PrefixStore<StateSnapshot, super::step::LoopPrefixPath> =
+            PrefixStore::with_limits(store_limits);
+        assert!(
+            corrupt_store
+                .save_loaded(
+                    &corrupt_branch_key,
+                    *corrupt_branch_key.last().unwrap(),
+                    path,
+                    SaveKind::Tip,
+                    snap_corrupt,
+                )
+                .expect("store Corrupt@4160")
+        );
+        disk.drain_within(&family, &corrupt_store, &PATIENT);
+        assert!(disk.tier.cache.has_exact(&corrupt_branch_key));
+
+        let (post_corrupt_disk_bytes, _, _, _, _) = walk_dir_stats(&nvme_dir);
+        assert!(
+            post_corrupt_disk_bytes <= quota_bytes,
+            "post-corrupt disk bytes {post_corrupt_disk_bytes} exceeded quota {quota_bytes}"
+        );
+        let (p1_vram, _) = vram_mib(&ctx);
+        let p1_rss = read_rss_mib();
+        eprintln!(
+            "Phase 1 complete: cold_prefill={:.2}s | Root@4096={:.2} MiB (kv={:.2} rec={:.2}) export={:.1}ms nvme={:.1}ms | Tip@{ctx_tokens}={:.2} MiB (kv={:.2} rec={:.2}) export={:.1}ms nvme={:.1}ms ({:.1} MiB/s) | disk={:.2} MiB (amp={:.4}x) | vram={p1_vram:.1} MiB rss={p1_rss:.1} MiB",
+            cold_prefill_ms / 1000.0,
+            root_total_bytes as f64 / (1024.0 * 1024.0),
+            root_kv_bytes as f64 / (1024.0 * 1024.0),
+            root_recurrent_bytes as f64 / (1024.0 * 1024.0),
+            root_export_ms,
+            root_nvme_write_ms,
+            tip_total_bytes as f64 / (1024.0 * 1024.0),
+            tip_kv_bytes as f64 / (1024.0 * 1024.0),
+            tip_recurrent_bytes as f64 / (1024.0 * 1024.0),
+            tip_export_ms,
+            tip_nvme_drain_ms,
+            (tip_total_bytes as f64 / (1024.0 * 1024.0)) / (tip_nvme_drain_ms / 1000.0).max(1e-6),
+            clean_disk_total_bytes as f64 / (1024.0 * 1024.0),
+            write_amplification,
+        );
+        // Full engine teardown happens when this scope exits.
+        (
+            root_total_bytes,
+            root_kv_bytes,
+            root_recurrent_bytes,
+            tip_total_bytes,
+            tip_kv_bytes,
+            tip_recurrent_bytes,
+            cold_prefill_ms,
+            root_export_ms,
+            root_nvme_write_ms,
+            tip_export_ms,
+            tip_nvme_drain_ms,
+            clean_disk_total_bytes,
+            clean_disk_entries_bytes,
+            clean_disk_objects_bytes,
+            clean_disk_other_bytes,
+            clean_disk_alloc_bytes,
+            write_amplification,
+            post_corrupt_disk_bytes,
+            valid_objects,
+            golden_tip_tokens,
+            golden_branch_tokens,
+            p1_vram,
+            p1_rss,
+        )
+    };
+    let p1_t1 = epoch_ms();
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Inject interrupted write + truncated manifest + bit-flipped object
+    // -------------------------------------------------------------------------
+    let torn_staging = nvme_dir.join("staging").join("interrupted-write.0.part");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&torn_staging)
+            .expect("create torn staging file");
+        f.write_all(&vec![0xA5u8; 65_536])
+            .expect("write torn staging");
+        f.sync_all().expect("sync torn staging");
+    }
+    let trunc_manifest = nvme_dir
+        .join("entries")
+        .join("00000000000000000000000000000000000000000000000000000000deadbeef.json");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&trunc_manifest)
+            .expect("create truncated manifest");
+        f.write_all(b"{\"format\":\"fifi-kv-manifest\",\"truncated\":")
+            .expect("write truncated manifest");
+        f.sync_all().expect("sync truncated manifest");
+    }
+    let mut corrupt_candidates: Vec<(u64, PathBuf)> = std::fs::read_dir(nvme_dir.join("objects"))
+        .expect("list objects")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !valid_objects.contains(p))
+        .filter_map(|p| std::fs::metadata(&p).ok().map(|m| (m.len(), p)))
+        .collect();
+    corrupt_candidates.sort_by_key(|(len, _)| *len);
+    let (corrupt_obj_len, corrupt_obj_path) = corrupt_candidates
+        .pop()
+        .expect("Corrupt@4160 must have at least one unique object file");
+    {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&corrupt_obj_path)
+            .expect("open corrupt object for in-place bit flip");
+        let off = corrupt_obj_len / 2;
+        let mut byte = [0u8; 1];
+        f.read_exact_at(&mut byte, off).expect("read target byte");
+        byte[0] ^= 0x40;
+        f.write_all_at(&byte, off).expect("flip target byte");
+        f.sync_all().expect("sync flipped object");
+    }
+    eprintln!(
+        "Phase 2 fault injection ready: torn_staging=64 KiB, truncated_manifest=deadbeef.json, flipped_object={} ({} B)",
+        corrupt_obj_path.file_name().unwrap().to_string_lossy(),
+        corrupt_obj_len
+    );
+
+    // -------------------------------------------------------------------------
+    // Phase 3 & 4: Full cold restart, concurrent ITL measurement, exact Tip & Root
+    // -------------------------------------------------------------------------
+    let p3_t0 = epoch_ms();
+    let (
+        reopen_catalog_count,
+        baseline_itls,
+        nvme_read_itls,
+        h2d_copy_itls,
+        tip_nvme_promote_ms,
+        tip_nvme_verified_bytes,
+        tip_nvme_read_mib_s,
+        tip_concurrent_h2d_ms,
+        tip_concurrent_h2d_gib_s,
+        tip_solo_h2d_ms,
+        tip_solo_h2d_gib_s,
+        tip_delta_ttft_ms,
+        solo_restored_ttft_ms,
+        concurrent_restored_ttft_ms,
+        overlap_peak_vram_mib,
+        overlap_peak_rss_mib,
+        sess_a_graph_replayed,
+        branch_nvme_promote_ms,
+        branch_h2d_ms,
+        branch_delta_ttft_ms,
+        branch_restored_ttft_ms,
+        corrupt_missed_count,
+        post_fallback_catalog_count,
+    ) = {
+        let step = LoopStep::open_model(Rc::clone(&ctx), loaded, &model, routing, cache_rows)
+            .expect("reopen Phase 3 LoopStep");
+        assert_eq!(step.kv_format_label(), "int8-g32");
+        let mut card = CardStep::new(step, &gguf, &model).expect("reopen Phase 3 CardStep");
+        let shape = card.loop_step().snapshot_shape();
+        let path = card.loop_step().prefix_path();
+        let mut family = StateFamily::new(&shape, cache_rows);
+        let mut disk = open_disk_for(card.loop_step(), None);
+        let mut store: PrefixStore<StateSnapshot, super::step::LoopPrefixPath> =
+            PrefixStore::with_limits(store_limits);
+
+        // Verify interrupted write + truncated manifest were swept cleanly on reopen.
+        let staging_left = std::fs::read_dir(nvme_dir.join("staging"))
+            .expect("read staging after reopen")
+            .count();
+        assert_eq!(
+            staging_left, 0,
+            "reopen must sweep interrupted staging file"
+        );
+        assert!(
+            !trunc_manifest.exists(),
+            "reopen must drop truncated manifest"
+        );
+        let catalog = disk.verified_catalog_entries(cache_rows);
+        let reopen_catalog_count = catalog.len();
+        assert_eq!(
+            reopen_catalog_count, 3,
+            "expected Root@4096, Tip@ctx, and size-intact Corrupt@4160 in catalog after reopen"
+        );
+        assert!(
+            catalog.iter().any(|(k, _)| k.as_ref() == root_key.as_slice()),
+            "Root@4096 missing from catalog after reopen"
+        );
+        assert!(
+            catalog.iter().any(|(k, _)| k.as_ref() == tip_key.as_slice()),
+            "Tip@ctx missing from catalog after reopen"
+        );
+
+        // Move the 256K KV slot into inactive `part_b` and activate a 4K slot for Session A.
+        let mut part_b = card
+            .loop_step()
+            .new_part(SESS_A_ROWS)
+            .expect("alloc 4K Session A part");
+        card.loop_step_mut().swap_part(&mut part_b);
+        assert_eq!(part_b.cells(), cache_rows);
+        assert_eq!(card.loop_step().cache_rows(), SESS_A_ROWS);
+
+        // Prefill Session A + warm up CUDA graph.
+        card.reset().expect("reset Session A");
+        card.feed_rows(&sess_a_prompt[..sess_a_prompt.len() - 1])
+            .expect("prefill Session A");
+        let mut sampler_a = Sampler::new(SamplingParams::greedy(), 0);
+        let mut tok_a = card
+            .next_token(*sess_a_prompt.last().unwrap(), &mut sampler_a, vocab)
+            .expect("Session A first token");
+        for _ in 1..SESS_A_WARMUP_TOKENS {
+            tok_a = card
+                .next_token(tok_a, &mut sampler_a, vocab)
+                .expect("Session A warmup token");
+        }
+        let sess_a_graph_replayed = card.token_step_replayed();
+        assert!(
+            sess_a_graph_replayed,
+            "Session A must replay CUDA graph during ITL measurement"
+        );
+
+        let step_sess_a = |card: &mut CardStep,
+                               tok_a: &mut u32,
+                               sampler_a: &mut Sampler,
+                               samples: &mut Vec<f64>| {
+            if card.fed() + 8 >= SESS_A_ROWS {
+                card.reset().expect("reset Session A on wrap");
+                card.feed_rows(&sess_a_prompt[..sess_a_prompt.len() - 1])
+                    .expect("reprefill Session A");
+                *tok_a = card
+                    .next_token(*sess_a_prompt.last().unwrap(), sampler_a, vocab)
+                    .expect("Session A wrap token");
+            }
+            let t0 = Instant::now();
+            *tok_a = card
+                .next_token(*tok_a, sampler_a, vocab)
+                .expect("Session A decode token");
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        };
+
+        // 3A. Baseline Session A decode ITL (64 tokens, no background NVMe or H2D).
+        let mut baseline_itls = Vec::with_capacity(SESS_A_BASELINE_TOKENS);
+        for _ in 0..SESS_A_BASELINE_TOKENS {
+            step_sess_a(&mut card, &mut tok_a, &mut sampler_a, &mut baseline_itls);
+        }
+
+        // 3B. Off-thread O_DIRECT NVMe promotion of Tip@ctx concurrent with Session A decode.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let nvme_t0 = Instant::now();
+        let started = disk.begin_async_promote(
+            &family,
+            &store,
+            &path,
+            &tip_followup,
+            Arc::clone(&cancel),
+        );
+        assert_eq!(started, AsyncPromoteStart::Started);
+        let mut nvme_read_itls = Vec::new();
+        loop {
+            step_sess_a(&mut card, &mut tok_a, &mut sampler_a, &mut nvme_read_itls);
+            match disk.poll_async_promote(&mut family, &mut store, &path) {
+                AsyncPromotePoll::Pending => {}
+                AsyncPromotePoll::Done(ok) => {
+                    assert!(ok, "async NVMe promote of Tip@ctx must succeed");
+                    break;
+                }
+            }
+        }
+        let tip_nvme_promote_ms = nvme_t0.elapsed().as_secs_f64() * 1000.0;
+        let hit = disk
+            .tier
+            .hit
+            .take()
+            .expect("disk tier hit recorded for Tip@ctx");
+        let tip_nvme_verified_bytes = hit.bytes;
+        assert_eq!(tip_nvme_verified_bytes, tip_total_bytes);
+        let tip_nvme_read_mib_s = (tip_nvme_verified_bytes as f64 / (1024.0 * 1024.0))
+            / (hit.ms / 1000.0).max(1e-6);
+
+        // 3C. Incremental copy-stream H2D restore (2 x 8 MiB/tick) concurrent with Session A.
+        assert!(
+            card.loop_step()
+                .ensure_async_h2d_ready()
+                .expect("ensure_async_h2d_ready"),
+            "pinned copy-stream async H2D stage must be ready"
+        );
+        let saved_tip = store
+            .snapshots()
+            .find(|s| s.fed() == ctx_tokens)
+            .expect("promoted Tip@ctx snapshot in RAM");
+        let h2d_t0 = Instant::now();
+        let mut imp = card
+            .loop_step()
+            .begin_part_h2d_restore(&part_b, saved_tip)
+            .expect("begin_part_h2d_restore");
+        let mut h2d_copy_itls = Vec::new();
+        loop {
+            step_sess_a(&mut card, &mut tok_a, &mut sampler_a, &mut h2d_copy_itls);
+            if card
+                .loop_step()
+                .step_part_h2d_restore(&mut part_b, &mut imp, CONCURRENT_H2D_CHUNKS_PER_TICK, false)
+                .expect("step_part_h2d_restore concurrent")
+            {
+                break;
+            }
+        }
+        let tip_concurrent_h2d_ms = h2d_t0.elapsed().as_secs_f64() * 1000.0;
+        let tip_concurrent_h2d_gib_s = (tip_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+            / (tip_concurrent_h2d_ms / 1000.0).max(1e-6);
+        let (overlap_peak_vram_mib, _) = vram_mib(&ctx);
+        let overlap_peak_rss_mib = read_rss_mib();
+
+        // 3D. Measure solo blocking copy-stream H2D (zero extra NVMe reads) for solo TTFT.
+        let solo_t0 = Instant::now();
+        let mut imp_solo = card
+            .loop_step()
+            .begin_part_h2d_restore(&part_b, saved_tip)
+            .expect("begin solo H2D restore");
+        assert!(
+            card.loop_step()
+                .step_part_h2d_restore(&mut part_b, &mut imp_solo, usize::MAX, true)
+                .expect("step solo H2D restore")
+        );
+        card.loop_step()
+            .sync_for_reclaim()
+            .expect("sync solo H2D handoff");
+        let tip_solo_h2d_ms = solo_t0.elapsed().as_secs_f64() * 1000.0;
+        let tip_solo_h2d_gib_s = (tip_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+            / (tip_solo_h2d_ms / 1000.0).max(1e-6);
+
+        // 3E. Activate restored 256K part, feed 165-token delta, verify 64/64 exact parity.
+        card.loop_step_mut().swap_part(&mut part_b);
+        drop(part_b);
+        card.set_restored_pos(ctx_tokens);
+        let d_t0 = Instant::now();
+        card.feed_rows(&tip_followup[ctx_tokens..tip_followup.len() - 1])
+            .expect("restored tip delta prefill");
+        let tip_delta_prefill_ms = d_t0.elapsed().as_secs_f64() * 1000.0;
+        let (tip_first_tok_ms, restored_tip_tokens) = decode_greedy_n(
+            &mut card,
+            *tip_followup.last().unwrap(),
+            GEN_TOKENS,
+            vocab,
+        );
+        assert_eq!(
+            restored_tip_tokens, golden_tip_tokens,
+            "cross-restart Tip@{ctx_tokens} greedy tokens diverged from golden"
+        );
+        let tip_delta_ttft_ms = tip_delta_prefill_ms + tip_first_tok_ms;
+        let solo_restored_ttft_ms = tip_nvme_promote_ms + tip_solo_h2d_ms + tip_delta_ttft_ms;
+        let concurrent_restored_ttft_ms =
+            tip_nvme_promote_ms + tip_concurrent_h2d_ms + tip_delta_ttft_ms;
+
+        // ---------------------------------------------------------------------
+        // Phase 4: Corrupt@4160 CRC32C/SHA256 rejection -> automatic Root@4096 fallback
+        // ---------------------------------------------------------------------
+        let br_nvme_t0 = Instant::now();
+        disk.promote(&mut family, &mut store, &path, &branch_prompt);
+        let branch_nvme_promote_ms = br_nvme_t0.elapsed().as_secs_f64() * 1000.0;
+        let corrupt_missed_count = disk.tier.counters.missed;
+        assert_eq!(
+            corrupt_missed_count, 1,
+            "Corrupt@4160 must fail CRC32C/SHA256 verification and be counted as a miss"
+        );
+        assert_eq!(
+            disk.tier.counters.restored, 2,
+            "expected 2 verified NVMe restores (Tip@ctx + fallback Root@4096)"
+        );
+        let post_fallback_catalog_count = disk.verified_catalog_entries(cache_rows).len();
+        assert_eq!(
+            post_fallback_catalog_count, 2,
+            "pruning Corrupt@4160 must leave exactly Root@4096 and Tip@ctx intact"
+        );
+
+        let saved_root = store
+            .snapshots()
+            .find(|s| s.fed() == ROOT_POS)
+            .expect("fallback Root@4096 snapshot promoted into RAM");
+        let br_h2d_t0 = Instant::now();
+        card.loop_step_mut()
+            .import_snapshot(saved_root, Some(&branch_prompt[..ROOT_POS]))
+            .expect("import Root@4096 from NVMe fallback");
+        card.loop_step()
+            .sync_for_reclaim()
+            .expect("sync Root@4096 import");
+        let branch_h2d_ms = br_h2d_t0.elapsed().as_secs_f64() * 1000.0;
+        card.set_restored_pos(ROOT_POS);
+
+        let br_d0 = Instant::now();
+        card.feed_rows(&branch_prompt[ROOT_POS..branch_prompt.len() - 1])
+            .expect("branch delta prefill after Root@4096 fallback");
+        let branch_delta_prefill_ms = br_d0.elapsed().as_secs_f64() * 1000.0;
+        let (branch_first_tok_ms, restored_branch_tokens) = decode_greedy_n(
+            &mut card,
+            *branch_prompt.last().unwrap(),
+            GEN_TOKENS,
+            vocab,
+        );
+        assert_eq!(
+            restored_branch_tokens, golden_branch_tokens,
+            "cross-restart Root@4096 branch greedy tokens diverged from golden"
+        );
+        let branch_delta_ttft_ms = branch_delta_prefill_ms + branch_first_tok_ms;
+        let branch_restored_ttft_ms =
+            branch_nvme_promote_ms + branch_h2d_ms + branch_delta_ttft_ms;
+
+        (
+            reopen_catalog_count,
+            baseline_itls,
+            nvme_read_itls,
+            h2d_copy_itls,
+            tip_nvme_promote_ms,
+            tip_nvme_verified_bytes,
+            tip_nvme_read_mib_s,
+            tip_concurrent_h2d_ms,
+            tip_concurrent_h2d_gib_s,
+            tip_solo_h2d_ms,
+            tip_solo_h2d_gib_s,
+            tip_delta_ttft_ms,
+            solo_restored_ttft_ms,
+            concurrent_restored_ttft_ms,
+            overlap_peak_vram_mib,
+            overlap_peak_rss_mib,
+            sess_a_graph_replayed,
+            branch_nvme_promote_ms,
+            branch_h2d_ms,
+            branch_delta_ttft_ms,
+            branch_restored_ttft_ms,
+            corrupt_missed_count,
+            post_fallback_catalog_count,
+        )
+    };
+    let p3_t1 = epoch_ms();
+
+    // -------------------------------------------------------------------------
+    // Phase 5: Clean removal & NVMe space reclamation verification
+    // -------------------------------------------------------------------------
+    let (pre_cleanup_disk_bytes, _, _, _, _) = walk_dir_stats(&nvme_dir);
+    assert!(
+        pre_cleanup_disk_bytes <= quota_bytes,
+        "pre-cleanup disk bytes {pre_cleanup_disk_bytes} exceeded quota {quota_bytes}"
+    );
+    std::fs::remove_dir_all(&nvme_dir).expect("clean NVMe persistence bench dir");
+    assert!(!nvme_dir.exists(), "NVMe bench dir must be removed");
+    let nvme_free_after = free_bytes(parent_probe).expect("statvfs free_bytes after");
+
+    let speedup_solo = cold_prefill_ms / solo_restored_ttft_ms.max(1e-6);
+    let speedup_concurrent = cold_prefill_ms / concurrent_restored_ttft_ms.max(1e-6);
+    let base_sum = itl_summary(&baseline_itls);
+    let nvme_sum = itl_summary(&nvme_read_itls);
+    let h2d_sum = itl_summary(&h2d_copy_itls);
+
+    eprintln!(
+        "\n=== Lane 1 Results (ctx={ctx_tokens}) ===\n\
+         Cold prefill: {:.2} s | Solo cross-restart TTFT: {:.2} s ({speedup_solo:.1}x faster) [nvme={:.1} ms ({tip_nvme_read_mib_s:.1} MiB/s) + solo_h2d={:.1} ms ({tip_solo_h2d_gib_s:.2} GiB/s) + delta={:.1} ms]\n\
+         Concurrent cross-restart TTFT: {:.2} s ({speedup_concurrent:.1}x faster) [nvme={:.1} ms + conc_h2d={:.1} ms ({tip_concurrent_h2d_gib_s:.2} GiB/s) + delta={:.1} ms]\n\
+         Session A ITL (ms) [graph={sess_a_graph_replayed}]:\n\
+           baseline (n={}): p50={:.2} p95={:.2} p99={:.2} max={:.2}\n\
+           nvme_read (n={}): p50={:.2} p95={:.2} p99={:.2} max={:.2}\n\
+           h2d_copy (n={}): p50={:.2} p95={:.2} p99={:.2} max={:.2}\n\
+         Fault injection: staging swept=true, trunc manifest dropped=true, Corrupt@4160 missed={corrupt_missed_count}, fallback Root@4096 TTFT={branch_restored_ttft_ms:.1} ms (nvme={branch_nvme_promote_ms:.1} + h2d={branch_h2d_ms:.1} + delta={branch_delta_ttft_ms:.1}), 64/64 exact\n\
+         Disk quota: clean={:.2} MiB (amp={write_amplification:.4}x) <= {quota_gib} GiB | free before={:.2} GiB after={:.2} GiB",
+        cold_prefill_ms / 1000.0,
+        solo_restored_ttft_ms / 1000.0,
+        tip_nvme_promote_ms,
+        tip_solo_h2d_ms,
+        tip_delta_ttft_ms,
+        concurrent_restored_ttft_ms / 1000.0,
+        tip_nvme_promote_ms,
+        tip_concurrent_h2d_ms,
+        tip_delta_ttft_ms,
+        baseline_itls.len(),
+        percentile(&baseline_itls, 0.50),
+        percentile(&baseline_itls, 0.95),
+        percentile(&baseline_itls, 0.99),
+        baseline_itls.iter().copied().fold(0.0_f64, f64::max),
+        nvme_read_itls.len(),
+        percentile(&nvme_read_itls, 0.50),
+        percentile(&nvme_read_itls, 0.95),
+        percentile(&nvme_read_itls, 0.99),
+        nvme_read_itls.iter().copied().fold(0.0_f64, f64::max),
+        h2d_copy_itls.len(),
+        percentile(&h2d_copy_itls, 0.50),
+        percentile(&h2d_copy_itls, 0.95),
+        percentile(&h2d_copy_itls, 0.99),
+        h2d_copy_itls.iter().copied().fold(0.0_f64, f64::max),
+        clean_disk_total_bytes as f64 / (1024.0 * 1024.0),
+        nvme_free_before as f64 / (1024.0 * 1024.0 * 1024.0),
+        nvme_free_after as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+
+    let report = serde_json::json!({
+        "ctx_tokens": ctx_tokens,
+        "kv_format": "int8-g32",
+        "gqa_group": model.shape.heads_q / model.shape.heads_kv.max(1),
+        "quota_gib": quota_gib,
+        "quota_bytes": quota_bytes,
+        "nvme_free_before_bytes": nvme_free_before,
+        "nvme_free_after_bytes": nvme_free_after,
+        "phase1_t0_ms": p1_t0,
+        "phase1_t1_ms": p1_t1,
+        "phase3_t0_ms": p3_t0,
+        "phase3_t1_ms": p3_t1,
+        "cold_prefill_ms": cold_prefill_ms,
+        "checkpoints": {
+            "root_4096": {
+                "positions": ROOT_POS,
+                "total_bytes": root_total_bytes,
+                "kv_bytes": root_kv_bytes,
+                "recurrent_bytes": root_recurrent_bytes,
+                "export_ms": root_export_ms,
+                "nvme_write_ms": root_nvme_write_ms,
+            },
+            "tip_ctx": {
+                "positions": ctx_tokens,
+                "total_bytes": tip_total_bytes,
+                "kv_bytes": tip_kv_bytes,
+                "recurrent_bytes": tip_recurrent_bytes,
+                "export_ms": tip_export_ms,
+                "nvme_drain_ms": tip_nvme_drain_ms,
+                "nvme_write_mib_s": (tip_total_bytes as f64 / (1024.0 * 1024.0)) / (tip_nvme_drain_ms / 1000.0).max(1e-6),
+            },
+        },
+        "disk_footprint": {
+            "clean_total_bytes": clean_disk_total_bytes,
+            "clean_entries_bytes": clean_disk_entries_bytes,
+            "clean_objects_bytes": clean_disk_objects_bytes,
+            "clean_other_bytes": clean_disk_other_bytes,
+            "clean_alloc_blocks_bytes": clean_disk_alloc_bytes,
+            "logical_payload_sum_bytes": root_total_bytes + tip_total_bytes,
+            "write_amplification": write_amplification,
+            "post_corrupt_total_bytes": post_corrupt_disk_bytes,
+            "pre_cleanup_total_bytes": pre_cleanup_disk_bytes,
+            "within_quota": clean_disk_total_bytes <= quota_bytes && post_corrupt_disk_bytes <= quota_bytes,
+        },
+        "fault_injection": {
+            "torn_staging_swept": true,
+            "truncated_manifest_dropped": true,
+            "reopen_catalog_count": reopen_catalog_count,
+            "corrupt_4160_missed_count": corrupt_missed_count,
+            "post_fallback_catalog_count": post_fallback_catalog_count,
+        },
+        "cross_restart_tip": {
+            "nvme_promote_ms": tip_nvme_promote_ms,
+            "nvme_verified_bytes": tip_nvme_verified_bytes,
+            "nvme_read_mib_s": tip_nvme_read_mib_s,
+            "concurrent_h2d_chunks_per_tick": CONCURRENT_H2D_CHUNKS_PER_TICK,
+            "concurrent_h2d_ms": tip_concurrent_h2d_ms,
+            "concurrent_h2d_gib_s": tip_concurrent_h2d_gib_s,
+            "solo_h2d_ms": tip_solo_h2d_ms,
+            "solo_h2d_gib_s": tip_solo_h2d_gib_s,
+            "delta_tokens": TIP_DELTA,
+            "delta_ttft_ms": tip_delta_ttft_ms,
+            "solo_restored_ttft_ms": solo_restored_ttft_ms,
+            "concurrent_restored_ttft_ms": concurrent_restored_ttft_ms,
+            "speedup_solo_vs_cold": speedup_solo,
+            "speedup_concurrent_vs_cold": speedup_concurrent,
+            "exact_tokens": GEN_TOKENS,
+            "exact_match": true,
+        },
+        "cross_restart_branch_fallback": {
+            "root_positions": ROOT_POS,
+            "branch_delta_tokens": BRANCH_DELTA,
+            "nvme_promote_ms": branch_nvme_promote_ms,
+            "h2d_ms": branch_h2d_ms,
+            "delta_ttft_ms": branch_delta_ttft_ms,
+            "restored_ttft_ms": branch_restored_ttft_ms,
+            "exact_tokens": GEN_TOKENS,
+            "exact_match": true,
+        },
+        "concurrent_session_a_itl": {
+            "session_a_rows": SESS_A_ROWS,
+            "session_a_prompt_len": SESS_A_PROMPT_LEN,
+            "cuda_graph_replayed": sess_a_graph_replayed,
+            "baseline": base_sum,
+            "during_nvme_read": nvme_sum,
+            "during_h2d_copy": h2d_sum,
+        },
+        "memory": {
+            "phase1_peak_vram_mib": p1_peak_vram_mib,
+            "phase1_peak_rss_mib": p1_peak_rss_mib,
+            "overlap_peak_vram_mib": overlap_peak_vram_mib,
+            "overlap_peak_rss_mib": overlap_peak_rss_mib,
+        },
+    });
+    if let Ok(out_path) = std::env::var("FIFI_PERSIST_OUT") {
+        std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
+            .expect("write persistence report");
+        eprintln!("wrote persistence report to {out_path}");
+    }
+}
