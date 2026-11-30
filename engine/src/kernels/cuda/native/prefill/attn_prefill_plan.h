@@ -94,10 +94,29 @@ constexpr bool q8_fa2_available(int ptx, size_t optin_limit, size_t static_bytes
            fits(optin_limit, static_bytes, dynamic_bytes);
 }
 
+/* Policy for the Q8 D256 GQA=8 FA2 part kernel:
+ *   "0" -> explicit rollback to dsplit on every card
+ *   "1" -> explicit opt-in on any card whose runtime attributes pass q8_fa2_available
+ *   unset / other -> enabled automatically on qualified sm_86 hardware; other compute
+ *   capabilities keep dsplit until qualified on hardware. */
+constexpr bool q8_fa2_selected(const char *value, int cc_major, int cc_minor) {
+    if (value && value[0] == '0' && value[1] == '\0') return false;
+    if (value && value[0] == '1' && value[1] == '\0') return true;
+    return cc_major == 8 && cc_minor == 6;
+}
+
 static_assert(q8_fa2_available(86, 101376, 0, 98304, 0, 1024, 256), "q8 fa2 on the 3090");
 static_assert(!q8_fa2_available(86, 101376, 0, 98304, 96, 1024, 256), "q8 fa2 refuses local frame");
 static_assert(!q8_fa2_available(75, 65536, 0, 98304, 0, 1024, 256), "q8 fa2 below sm_80 falls back");
 static_assert(!q8_fa2_available(86, 98303, 0, 98304, 0, 1024, 256), "q8 fa2 below 96 KB opt-in");
+static_assert(q8_fa2_selected(nullptr, 8, 6), "q8 fa2 default on qualified sm_86");
+static_assert(!q8_fa2_selected("0", 8, 6), "q8 fa2 explicit rollback on sm_86");
+static_assert(q8_fa2_selected("1", 8, 6), "q8 fa2 explicit opt-in on sm_86");
+static_assert(!q8_fa2_selected(nullptr, 8, 9), "q8 fa2 stays opt-in on unqualified sm_89");
+static_assert(q8_fa2_selected("1", 8, 9), "q8 fa2 explicit opt-in on sm_89");
+static_assert(!q8_fa2_selected("0", 8, 9), "q8 fa2 rollback on sm_89");
+static_assert(!q8_fa2_selected(nullptr, 8, 0), "q8 fa2 stays opt-in on unqualified sm_80");
+static_assert(!q8_fa2_selected(nullptr, 7, 5), "q8 fa2 stays off by default on sm_75");
 
 }  // namespace attn_prefill_plan
 #endif

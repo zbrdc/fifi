@@ -935,7 +935,9 @@ impl GgufCuda {
                 .then(|| self.resident.whole_layer(layer))
                 .flatten();
             let tc = std::array::from_fn(|stage| {
-                whole.and_then(|stacks| gemm_q_weight(dtypes[stage], shapes[stage], stacks[stage]))
+                whole.and_then(|stacks| {
+                    gemm_q_weight(&self.context, dtypes[stage], shapes[stage], stacks[stage])
+                })
             });
             fn experts<T>(weights: &[Option<GroupedWeight<'_, T>>; 2]) -> usize {
                 weights
@@ -999,17 +1001,18 @@ fn grouped_weight(
 /// The stack of one stage on grouped `gemm_q_mmid`: a supported type (NVFP4 included; its
 /// per-expert global scale is a slot scale, applied after the product like every other type's),
 /// `k` on the type's reduction grid, and whole 16-byte-aligned expert matrices.
-fn gemm_q_weight(
+fn gemm_q_weight<'a>(
+    ctx: &CudaContext,
     dtype: DenseDtype,
     [n, k]: [usize; 2],
-    base: DeviceRange<'_>,
-) -> Option<GroupedWeight<'_>> {
+    base: DeviceRange<'a>,
+) -> Option<GroupedWeight<'a>> {
     let ty = match dtype {
         DenseDtype::PackedGguf(kind) => GemmQType::of_prefill(QuantType::from_gguf(kind)?)?,
         DenseDtype::GgufNvfp4 => GemmQType::Nvfp4,
         _ => return None,
     };
-    if !ty.prefill_k_valid(k) || !n.is_multiple_of(4) {
+    if !ty.prefill_k_valid(ctx, k) || !n.is_multiple_of(4) {
         return None;
     }
     let stride_bytes = ty.weight_bytes(n, k)?;

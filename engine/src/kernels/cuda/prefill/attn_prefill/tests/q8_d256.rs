@@ -626,8 +626,21 @@ fn q8_d256_g8_matches_f64_and_staged_fp16_dsplit() {
                     max_ulp = max_ulp.max(ulp);
                 }
             }
-            let fa2_opt_in = std::env::var("FIFI_CUDA_ATTN_PREFILL_Q8_FA2").as_deref() == Ok("1");
-            if fa2_opt_in {
+            let cc = CudaContext::new()
+                .and_then(|c| c.device_attributes())
+                .map(|a| a.compute_capability)
+                .unwrap_or((0, 0));
+            let fa2_selected = match std::env::var("FIFI_CUDA_ATTN_PREFILL_Q8_FA2").ok().as_deref()
+            {
+                Some("0") => false,
+                Some("1") => true,
+                _ => cc == (8, 6),
+            };
+            let fa2_active = fa2_selected
+                && case.span.window == 0
+                && case.span.ring == 0
+                && case.segmented_stage.is_none();
+            if fa2_active {
                 let fa2_bound = 1e-5 * got.max_v;
                 assert!(
                     max_abs <= fa2_bound,
@@ -642,7 +655,7 @@ fn q8_d256_g8_matches_f64_and_staged_fp16_dsplit() {
                 );
             }
             eprintln!(
-                "Q8_D256_PARITY {} supported=true fa2={fa2_opt_in} max_f64={max_f64:.3e} staged_max_ulp={max_ulp} staged_max_abs={max_abs:.3e}",
+                "Q8_D256_PARITY {} supported=true fa2={fa2_active} max_f64={max_f64:.3e} staged_max_ulp={max_ulp} staged_max_abs={max_abs:.3e}",
                 case.name
             );
         }

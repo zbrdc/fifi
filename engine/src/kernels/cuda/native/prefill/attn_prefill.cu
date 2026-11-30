@@ -1535,14 +1535,10 @@ D512Arm q8_d256_arm(int device) {
     return arm;
 }
 
-/* Opt-in FlashAttention-2 warp-row-partitioned Q8 D256 GQA=8 part kernel. Unset and all values
- * other than exactly "1" keep attn_prefill_part_q8_dsplit_k. Read once per process. */
-bool q8_d256_fa2_enabled() {
-    static const bool enabled =
-        attn_prefill_plan::adaptive_enabled(std::getenv("FIFI_CUDA_ATTN_PREFILL_Q8_FA2"));
-    return enabled;
-}
-
+/* FlashAttention-2 warp-row-partitioned Q8 D256 GQA=8 part kernel: enabled by default on
+ * qualified sm_86 hardware; FIFI_CUDA_ATTN_PREFILL_Q8_FA2=0 rolls back to dsplit everywhere
+ * and =1 opts in on any other device whose runtime attributes pass q8_fa2_available. Cached per
+ * device once per process. */
 D512Arm q8_d256_fa2_arm(int device) {
     static std::mutex arms_mutex;
     static std::map<int, D512Arm> arms;
@@ -1550,6 +1546,16 @@ D512Arm q8_d256_fa2_arm(int device) {
     const auto it = arms.find(device);
     if (it != arms.end()) return it->second;
     D512Arm arm = {false, cudaSuccess};
+    int cc_major = 0, cc_minor = 0;
+    arm.err = cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device);
+    if (arm.err == cudaSuccess)
+        arm.err = cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device);
+    if (arm.err != cudaSuccess) return arm;
+    if (!attn_prefill_plan::q8_fa2_selected(std::getenv("FIFI_CUDA_ATTN_PREFILL_Q8_FA2"),
+                                            cc_major, cc_minor)) {
+        arms.emplace(device, arm);
+        return arm;
+    }
     int limit = 0, device_threads = 0;
     arm.err = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
     if (arm.err == cudaSuccess)
@@ -1590,7 +1596,7 @@ static Failure enqueue_q8_d256_dsplit(const Args &k, inference_cuda_attn_kv_pair
                               views.k.scale_dtype == 0 && views.v.scale_dtype == 0;
         bool launched_fa2 = false;
         if constexpr (kG == kGroup) {
-            if (q8_d256_fa2_enabled() && fast_f16 && k.mode == 0 && k.ring == 0 && k.window == 0) {
+            if (fast_f16 && k.mode == 0 && k.ring == 0 && k.window == 0) {
                 const D512Arm fa2 = q8_d256_fa2_arm(device);
                 if (fa2.err != cudaSuccess) {
                     failure.record(fa2.err, INFERENCE_CUDA_STAGE_LAUNCH);

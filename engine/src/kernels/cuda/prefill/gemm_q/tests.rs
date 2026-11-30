@@ -2103,3 +2103,25 @@ fn gemm_q_sub256_q80_q50_nvfp4_dense_and_mmid_match_fp64() {
         );
     }
 }
+
+#[test]
+fn gemm_q_sub256_policy_enables_sm86_by_default_and_preserves_rollback() {
+    use super::sub256_prefill_enabled_for;
+
+    assert!(sub256_prefill_enabled_for((8, 6), None));
+    assert!(sub256_prefill_enabled_for((8, 6), Some("")));
+    assert!(sub256_prefill_enabled_for((8, 6), Some("1")));
+    assert!(!sub256_prefill_enabled_for((8, 6), Some("0")));
+
+    assert!(!sub256_prefill_enabled_for((8, 9), None));
+    assert!(sub256_prefill_enabled_for((8, 9), Some("1")));
+    assert!(!sub256_prefill_enabled_for((8, 9), Some("0")));
+
+    assert!(!sub256_prefill_enabled_for((8, 0), None));
+    assert!(sub256_prefill_enabled_for((8, 0), Some("1")));
+    assert!(!sub256_prefill_enabled_for((8, 0), Some("0")));
+
+    assert!(!sub256_prefill_enabled_for((7, 5), None));
+    assert!(!sub256_prefill_enabled_for((7, 5), Some("1")));
+    assert!(!sub256_prefill_enabled_for((7, 5), Some("0")));
+}

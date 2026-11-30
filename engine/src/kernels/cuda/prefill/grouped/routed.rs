@@ -86,7 +86,7 @@ fn gemm_q_serves_weight(ctx: &CudaContext, weight: &NativeWeight) -> bool {
     let Some(ty) = GemmQType::of(quant) else {
         return false;
     };
-    if !ty.prefill_k_valid(k) {
+    if !ty.prefill_k_valid(ctx, k) {
         return false;
     }
     let n = weight.n_rows() / weight.experts().unwrap_or(1);

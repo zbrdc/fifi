@@ -150,12 +150,13 @@ impl GemmQType {
         }
     }
 
-    /// Whether `k` is enabled for model prefill dispatch on this weight format.
-    /// When `FIFI_CUDA_GEMM_Q_SUB256=1` is unset, `Q5_0`, `Q8_0`, and `NVFP4` keep the legacy
-    /// `K=256` gate so default serving stays unchanged until qualified.
-    pub(crate) fn prefill_k_valid(self, k: usize) -> bool {
+    /// Whether `k` is enabled for model prefill dispatch on this weight format and device.
+    /// Qualified `sm_86` cards enable sub-256 `Q5_0`/`Q8_0` (`K=64`) and `NVFP4` (`K=128`) by
+    /// default (`FIFI_CUDA_GEMM_Q_SUB256=0` rolls back); other Ampere+ cards keep the legacy
+    /// `K=256` gate unless `FIFI_CUDA_GEMM_Q_SUB256=1` is set.
+    pub(crate) fn prefill_k_valid(self, ctx: &CudaContext, k: usize) -> bool {
         let g = match self {
-            Self::Q50 | Self::Q80 | Self::Nvfp4 if !sub256_prefill_enabled() => K_GRID,
+            Self::Q50 | Self::Q80 | Self::Nvfp4 if !sub256_prefill_enabled(ctx) => K_GRID,
             _ => self.k_grid(),
         };
         (g..=K_MAX).contains(&k) && k.is_multiple_of(g)
@@ -244,10 +245,26 @@ pub(crate) fn codebook_prefill_enabled() -> bool {
     std::env::var_os("FIFI_CUDA_GEMM_Q_CODEBOOK").is_none_or(|v| v.to_str() != Some("0"))
 }
 
-/// Whether sub-256 reduction grids (`K=64` for `Q8_0`/`Q5_0` and `K=128` for `NVFP4`) take the
-/// `gemm_q` prefill path: default off until A/B qualified; `FIFI_CUDA_GEMM_Q_SUB256=1` opts in.
-pub(crate) fn sub256_prefill_enabled() -> bool {
-    std::env::var_os("FIFI_CUDA_GEMM_Q_SUB256").is_some_and(|v| v.to_str() == Some("1"))
+/// Policy for sub-256 reduction grids (`K=64` for `Q8_0`/`Q5_0` and `K=128` for `NVFP4`):
+/// - `FIFI_CUDA_GEMM_Q_SUB256=0` rolls back to the legacy `K=256` gate on every card.
+/// - `FIFI_CUDA_GEMM_Q_SUB256=1` opts in on any Ampere+ card (`sm_80+`).
+/// - Unset enables automatically on qualified `sm_86` hardware; other architectures stay on the
+///   legacy `K=256` gate until qualified on hardware.
+pub(crate) fn sub256_prefill_enabled_for(cc: (u32, u32), env: Option<&str>) -> bool {
+    match env {
+        Some("0") => false,
+        Some("1") => cc >= MIN_AMPERE_CC,
+        _ => cc == (8, 6),
+    }
+}
+
+/// Whether sub-256 reduction grids take the `gemm_q` prefill path on `ctx`.
+pub(crate) fn sub256_prefill_enabled(ctx: &CudaContext) -> bool {
+    let Ok(attrs) = ctx.device_attributes_cached() else {
+        return false;
+    };
+    let env = std::env::var_os("FIFI_CUDA_GEMM_Q_SUB256");
+    sub256_prefill_enabled_for(attrs.compute_capability, env.as_deref().and_then(|v| v.to_str()))
 }
 
 fn rule(tag: &str, detail: &str) -> EngError {
@@ -493,7 +510,7 @@ pub(crate) fn dense_gemm_q_serves(ctx: &CudaContext, weight: &NativeWeight) -> b
     let Some(ty) = GemmQType::of(quant) else {
         return false;
     };
-    if !ty.prefill_k_valid(k) {
+    if !ty.prefill_k_valid(ctx, k) {
         return false;
     }
     ty.weight_bytes(weight.n_rows(), k)
