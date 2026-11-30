@@ -336,7 +336,7 @@ fn the_prefix_resume_matches_a_fresh_prefill() {
         ring_rows: 32,
     };
     let driver = build_driver(&|_| {}, &pack, &wanted, actual_vocab, 16, None).expect("driver");
-    let (mut executor, mut session) = FlashCudaExecutor::new(
+    let (mut executor, mut session) = FlashCudaExecutor::open(
         driver,
         CudaRules {
             eos: Arc::from(vec![]),
@@ -519,7 +519,7 @@ fn the_suffix_turn_resumed_from_the_block_matches_a_fresh_prefill() {
         ring_rows: 32,
     };
     let driver = build_driver(&|_| {}, &pack, &wanted, actual_vocab, 16, None).expect("driver");
-    let (mut executor, mut session) = FlashCudaExecutor::new(
+    let (mut executor, mut session) = FlashCudaExecutor::open(
         driver,
         CudaRules {
             eos: Arc::from(vec![]),
@@ -661,7 +661,7 @@ fn the_extension_turn_after_an_off_lattice_tip_restore_matches_a_fresh_prefill()
         ring_rows: 32,
     };
     let driver = build_driver(&|_| {}, &pack, &wanted, actual_vocab, 16, None).expect("driver");
-    let (mut executor, mut session) = FlashCudaExecutor::new(
+    let (mut executor, mut session) = FlashCudaExecutor::open(
         driver,
         CudaRules {
             eos: Arc::from(vec![]),
@@ -847,7 +847,7 @@ fn the_mid_block_resume_over_a_block_budget_matches_a_fresh_prefill() {
         ring_rows: 32,
     };
     let driver = build_driver(&|_| {}, &pack, &wanted, actual_vocab, 16, None).expect("driver");
-    let (mut executor, mut session) = FlashCudaExecutor::new(
+    let (mut executor, mut session) = FlashCudaExecutor::open(
         driver,
         CudaRules {
             eos: Arc::from(vec![]),

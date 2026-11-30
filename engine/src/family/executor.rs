@@ -506,6 +506,7 @@ pub(crate) struct SerialDecode<S> {
     eos: Vec<u32>,
     sampler_vocab: usize,
     context_limit: usize,
+    expert_placement: Option<super::expert_placement::ExpertPlacement>,
     reuse: Option<Reuse>,
 }
 
@@ -524,6 +525,8 @@ struct Reuse {
     disk_tier: Option<StepDiskTier>,
     /// The store's limits, reported to the worker by [`ExecutorOps::prefix_limits`].
     limits: StoreLimits,
+    /// Optional explicit rolling block spacing override (`None` delegates to trait default).
+    block_spacing: Option<usize>,
 }
 
 /// The host admission of one kept state: a `MemoryPlan` refusal skips the save.
@@ -543,8 +546,18 @@ impl<S: TokenStepper> SerialDecode<S> {
             eos,
             sampler_vocab,
             context_limit,
+            expert_placement: None,
             reuse: None,
         }
+    }
+
+    #[allow(dead_code, reason = "wired by specialist MoE executors")]
+    pub(crate) fn with_expert_placement(
+        mut self,
+        placement: super::expert_placement::ExpertPlacement,
+    ) -> Self {
+        self.expert_placement = Some(placement);
+        self
     }
 
     /// Turns prompt reuse on for a model that keeps its state. `piece` is the prompt piece of
@@ -573,8 +586,37 @@ impl<S: TokenStepper> SerialDecode<S> {
                 on_lattice: true,
                 disk_tier: None,
                 limits,
+                block_spacing: None,
             });
         }
+        self
+    }
+
+    /// Enables recent-longer block protection on the underlying [`PrefixStore`] so a Tip save on a
+    /// turn that restored an earlier Tip preserves a rolling Block ancestor beside it.
+    #[allow(dead_code, reason = "wired by rolling-block resume executors and tests")]
+    pub(crate) fn with_recent_longer_protection(mut self) -> Self {
+        if let Some(reuse) = self.reuse.as_mut() {
+            let store = std::mem::replace(&mut reuse.store, PrefixStore::with_limits(reuse.limits));
+            reuse.store = store.with_recent_longer_protection();
+        }
+        self
+    }
+
+    /// Overrides the rolling block spacing reported by [`ExecutorOps::prefix_block_spacing`] when
+    /// prompt reuse is armed.
+    #[allow(dead_code, reason = "wired by rolling-block resume executors and tests")]
+    pub(crate) fn with_block_spacing(mut self, spacing: usize) -> Self {
+        if let Some(reuse) = self.reuse.as_mut() {
+            reuse.block_spacing = Some(spacing);
+        }
+        self
+    }
+
+    /// Disarms prompt reuse on an existing executor, restoring mainline unarmed trait defaults.
+    #[allow(dead_code, reason = "used by unarmed specialist starts and tests")]
+    pub(crate) fn without_reuse(mut self) -> Self {
+        self.reuse = None;
         self
     }
 
@@ -605,14 +647,28 @@ impl<S: TokenStepper> SerialDecode<S> {
             .and_then(|reuse| reuse.disk_tier.as_mut())
     }
 
-    #[cfg(test)]
+    #[allow(dead_code, reason = "accessed by executor tests and specialist wrappers")]
+    pub(crate) fn context_limit(&self) -> usize {
+        self.context_limit
+    }
+
+    #[allow(dead_code, reason = "accessed by executor tests and specialist wrappers")]
     pub(crate) fn step(&self) -> &S {
         &self.step
+    }
+
+    #[allow(dead_code, reason = "accessed by executor tests and specialist wrappers")]
+    pub(crate) fn step_mut(&mut self) -> &mut S {
+        &mut self.step
     }
 }
 
 impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     type Session = DecodeSession;
+
+    fn expert_placement(&self) -> Option<&super::expert_placement::ExpertPlacement> {
+        self.expert_placement.as_ref()
+    }
 
     fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
         session::check_prompt(prompt_tokens, self.context_limit)
@@ -636,11 +692,18 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
 
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
         let start = st.history().len();
+        let fed_before = self.step.fed();
+        let began = std::time::Instant::now();
         st.prefill(&mut self.step, toks, self.context_limit)?;
+        let elapsed_ms = began.elapsed().as_secs_f64() * 1_000.0;
+        let fed_rows = self.step.fed().saturating_sub(fed_before);
         if let Some(reuse) = self.reuse.as_mut() {
             let end = st.history().len();
             if !start.is_multiple_of(reuse.piece) || !end.is_multiple_of(reuse.piece) {
                 reuse.on_lattice = false;
+            }
+            if let Some(disk_tier) = reuse.disk_tier.as_mut() {
+                disk_tier.record_prefill_sample(fed_rows, elapsed_ms);
             }
         }
         Ok(())
@@ -651,7 +714,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         st: &mut Self::Session,
         generation: &mut GenerationState,
     ) -> Result<DecodeBatch> {
-        st.decode(
+        let batch = st.decode(
             &mut self.step,
             generation,
             &Limits {
@@ -659,7 +722,16 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
                 sampler_vocab: self.sampler_vocab,
                 context_limit: self.context_limit,
             },
-        )
+        );
+        match &batch {
+            Ok(b) => match b.finish {
+                Some(crate::tokenizer::DecodeFinish::Cancelled) => self.step.on_turn_end(true),
+                Some(_) => self.step.on_turn_end(false),
+                None => {}
+            },
+            Err(_) => self.step.on_turn_end(true),
+        }
+        batch
     }
 
     fn after_emit(&mut self) -> Result<()> {
@@ -714,6 +786,14 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         match &self.reuse {
             Some(reuse) => reuse.limits,
             None => StoreLimits::default(),
+        }
+    }
+
+    fn prefix_block_spacing(&self) -> Option<usize> {
+        if let Some(spacing) = self.reuse.as_ref().and_then(|r| r.block_spacing) {
+            Some(spacing)
+        } else {
+            crate::family::session::prefix_block_spacing()
         }
     }
 
@@ -791,12 +871,16 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             &prompt[..tip.min(prompt.len())]
         };
         let ram_best = reuse.store.longest_candidate_len(below, &path).unwrap_or(0);
+        let restore_began = std::time::Instant::now();
         if self.step.supports_full_snapshot()
             && let Some(disk_tier) = reuse.disk_tier.as_mut()
             && let Some((key_len, snap)) =
-                disk_tier.promote_snapshot_aligned(below, ram_best, reuse.piece)
+                disk_tier.promote_snapshot_for_prompt(below, prompt.len(), ram_best, reuse.piece)
         {
+            let snap_bytes = snap.payload_bytes();
             self.step.import_snapshot(&snap)?;
+            let restore_ms = restore_began.elapsed().as_secs_f64() * 1_000.0;
+            disk_tier.record_restore_sample(snap_bytes, restore_ms);
             st.apply_restored_prefix(&below[..key_len]);
             let new_path = (self.step.kept_generation(), reuse.piece);
             reuse.store.retain_path(&new_path);
@@ -842,6 +926,7 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             promoted_from_disk = disk_tier.promote_prefix_budgeted(
                 &mut reuse.store,
                 below,
+                prompt.len(),
                 path,
                 Some(reuse.budget),
                 admit,
@@ -1045,11 +1130,18 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
 
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<()> {
         let start = st.history().len();
+        let fed_before = self.model.fed();
+        let began = std::time::Instant::now();
         st.prefill(&mut self.model, toks, self.context_limit)?;
+        let elapsed_ms = began.elapsed().as_secs_f64() * 1_000.0;
+        let fed_rows = self.model.fed().saturating_sub(fed_before);
         if let Some(reuse) = self.reuse.as_mut() {
             let end = st.history().len();
             if !start.is_multiple_of(reuse.piece) || !end.is_multiple_of(reuse.piece) {
                 reuse.on_lattice = false;
+            }
+            if let Some(disk_tier) = reuse.disk_tier.as_mut() {
+                disk_tier.record_prefill_sample(fed_rows, elapsed_ms);
             }
         }
         Ok(())
@@ -1206,12 +1298,16 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
             &prompt[..tip.min(prompt.len())]
         };
         let ram_best = reuse.store.longest_candidate_len(below, &path).unwrap_or(0);
+        let restore_began = std::time::Instant::now();
         if self.model.supports_full_snapshot()
             && let Some(disk_tier) = reuse.disk_tier.as_mut()
             && let Some((key_len, snap)) =
-                disk_tier.promote_snapshot_aligned(below, ram_best, reuse.piece)
+                disk_tier.promote_snapshot_for_prompt(below, prompt.len(), ram_best, reuse.piece)
         {
+            let snap_bytes = snap.payload_bytes();
             self.model.import_snapshot(&snap)?;
+            let restore_ms = restore_began.elapsed().as_secs_f64() * 1_000.0;
+            disk_tier.record_restore_sample(snap_bytes, restore_ms);
             st.apply_restored_prefix(&below[..key_len]);
             self.speculator.reset_acceptance();
             let new_path = (self.model.kept_generation(), reuse.piece);
@@ -2476,6 +2572,7 @@ mod tests {
                 spills: 1,
                 promotions: 0,
                 shortened_promotions: 0,
+                cost_skipped_promotions: 0,
                 corrupt_rejects: 0,
             })
         );
@@ -2514,6 +2611,7 @@ mod tests {
                 spills: 1,
                 promotions: 1,
                 shortened_promotions: 0,
+                cost_skipped_promotions: 0,
                 corrupt_rejects: 0,
             })
         );
@@ -2625,6 +2723,7 @@ mod tests {
                 spills: 0,
                 promotions: 1,
                 shortened_promotions: 1,
+                cost_skipped_promotions: 0,
                 corrupt_rejects: 0,
             })
         );

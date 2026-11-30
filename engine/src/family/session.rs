@@ -137,6 +137,9 @@ pub(crate) trait TokenStepper {
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         None
     }
+    /// Called once when a decode turn finishes (`aborted = false`) or ends by cancellation/error
+    /// (`aborted = true`) so steppers with per-turn diagnostics can emit or discard open counters.
+    fn on_turn_end(&mut self, _aborted: bool) {}
 }
 
 /// The part of a model state that cannot be cut back to an earlier position, after `rows`

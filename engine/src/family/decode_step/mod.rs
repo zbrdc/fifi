@@ -28,6 +28,11 @@ pub(crate) enum ChunkVerdict {
     NoArena,
 }
 
+#[allow(
+    dead_code,
+    reason = "shared specialist arena state accessed by CUDA steps and host driver/executor tests"
+)]
+pub(crate) mod arena_state;
 pub(crate) mod draw;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(

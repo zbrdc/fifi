@@ -62,3 +62,75 @@ fn the_state_and_step_arenas_allocate_at_32k_and_free_cleanly() {
         .expect("state arena again");
     assert_eq!(again.bytes(), state_plan.arena_bytes());
 }
+
+#[test]
+#[ignore = "needs a GPU (< 64 MiB)"]
+fn arena_state_plan_exports_and_imports_canonical_snapshot_over_poisoned_arena() {
+    use crate::family::{
+        AttentionKind,
+        decode_step::arena_state::{ArenaStatePlan, WORDS_BYTES},
+        kv_format::{KvFormat as SharedKvFormat, KvRowShape},
+        step::layout::{AttentionSpec, POISON_BYTE, QsaIndexerSpec, StepStateLayout},
+    };
+
+    assert!(
+        device_present("ArenaStatePlan canonical snapshot round-trip"),
+        "a GPU is required"
+    );
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let indexer = QsaIndexerSpec::new(4, 128).expect("indexer");
+    let qsa = AttentionSpec::uniform(
+        SharedKvFormat::F16,
+        KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        },
+        None,
+    )
+    .with_indexer(indexer);
+    let layout = StepStateLayout::builder(128)
+        .recurrent(2, 3 * 512, 4 * 128 * 128)
+        .extra_fixed_bytes(4_096)
+        .push_attention(qsa)
+        .push_attention(qsa)
+        .finalize()
+        .expect("layout");
+    let layers = [
+        AttentionKind::DeltaNet,
+        AttentionKind::Qsa,
+        AttentionKind::DeltaNet,
+        AttentionKind::Qsa,
+    ];
+    let plan = ArenaStatePlan::from_layout(layout, &layers).expect("arena plan");
+
+    let src = ctx.arena(&plan.arena_tensors()).expect("src arena");
+    let dst = ctx.arena(&plan.arena_tensors()).expect("dst arena");
+
+    // Populate `src` with distinct non-zero bytes per slot and poison-fill `dst` with 0xA5.
+    for (idx, &(slot, bytes)) in plan.slots().iter().enumerate() {
+        let pattern: Vec<u8> = (0..bytes)
+            .map(|at| ((at * 17 + idx * 31 + 7) & 0xFF) as u8)
+            .collect();
+        plan.write_slot(&src, &stream, slot, &pattern)
+            .expect("write src slot");
+    }
+    let poison = vec![POISON_BYTE; dst.bytes()];
+    dst.buffer()
+        .write_at(&stream, 0, &poison)
+        .expect("poison dst");
+
+    // Export at non-multiple-of-ratio position count `fed = 97` (`cap_blocks = 25`), import into
+    // poisoned `dst`, and verify bit-identical re-export plus zeroed `Words`.
+    let snap = plan.export_snapshot(&src, &stream, 97).expect("export");
+    let restored_fed = plan.import_snapshot(&dst, &stream, &snap).expect("import");
+    assert_eq!(restored_fed, 97);
+    let reexported = plan
+        .export_snapshot(&dst, &stream, 97)
+        .expect("re-export after import");
+    assert_eq!(reexported.buffer(), snap.buffer());
+    let words = plan
+        .read_slot(&dst, &stream, StateSlot::Words)
+        .expect("read words");
+    assert_eq!(words, vec![0u8; WORDS_BYTES]);
+}

@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 #[cfg(test)]
 use super::layout::KV_INT8_G32;
-use super::layout::{PositionEncoding, RecurrentKind, StepStateLayout};
+use super::layout::{PositionEncoding, QsaIndexerSpec, RecurrentKind, StepStateLayout};
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::session::Kept;
@@ -40,6 +40,7 @@ pub(crate) struct VisitSnapshotShape {
     pub(crate) k_format: KvFormat,
     pub(crate) v_format: Option<KvFormat>,
     pub(crate) window: Option<WindowSnapshotSpec>,
+    pub(crate) indexer: Option<QsaIndexerSpec>,
 }
 
 impl VisitSnapshotShape {
@@ -53,15 +54,16 @@ impl VisitSnapshotShape {
 }
 
 /// What a [`StateSnapshot`] holds, in the order of its buffer: the recurrent ring and record
-/// (when the state carries them, each whole, tagged by [`RecurrentKind`]), then for every
-/// attention visit the stored positions of its key plane and, when the visit keeps one apart, of
-/// its value plane, each encoded in that visit's own [`KvRowShape`], [`KvFormat`], and window
-/// policy.
+/// (when the state carries them, each whole, tagged by [`RecurrentKind`]), optional auxiliary
+/// fixed rings (such as QSA open-block raw rings and PLE conv ring), then for every attention
+/// visit the stored positions of its key plane, optional value plane, and optional pooled QSA
+/// indexer keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SnapshotShape {
     pub(crate) recurrent_kind: Option<RecurrentKind>,
     pub(crate) ring: Option<usize>,
     pub(crate) record: Option<usize>,
+    pub(crate) extra_fixed: Option<usize>,
     pub(crate) visits: Vec<VisitSnapshotShape>,
     pub(crate) position_encoding: Option<PositionEncoding>,
 }
@@ -73,10 +75,14 @@ pub(crate) enum PartKind {
     Ring,
     /// The recurrent state records: the same size at any length.
     Record,
+    /// Auxiliary non-position fixed rings (QSA raw-key rings, PLE conv ring).
+    ExtraFixed,
     /// One full-attention visit's keys of positions `0..fed`.
     Keys,
     /// One full-attention visit's values of positions `0..fed`.
     Values,
+    /// One sparse-attention visit's pooled indexer keys covering `0..fed` (`ceil(fed / ratio)`).
+    IndexKeys,
     /// One sliding-window visit's keys of positions `first_stored_row..fed` in logical order.
     WindowKeys,
     /// One sliding-window visit's values of positions `first_stored_row..fed` in logical order.
@@ -166,11 +172,20 @@ impl SnapshotShape {
         } else {
             (None, None, None)
         };
+        let extra_bytes = layout
+            .extra_fixed()
+            .bytes
+            .checked_add(layout.qsa_raw_rings_bytes())
+            .ok_or_else(|| EngError::MemoryPlan("step state snapshot extra fixed overflows".into()))?;
+        let extra_fixed = (extra_bytes > 0).then_some(extra_bytes);
         let mut visits = Vec::with_capacity(layout.attention().len());
         for (slot, visit) in layout.attention().iter().enumerate() {
             check_snapshot_plane_format(visit.k_format, visit.row_shape)?;
             if let Some(vf) = visit.v_format {
                 check_snapshot_plane_format(vf, visit.row_shape)?;
+            }
+            if let Some(idx) = visit.indexer {
+                idx.validate()?;
             }
             let window = match visit.sliding {
                 Some(sw) => {
@@ -192,12 +207,14 @@ impl SnapshotShape {
                 k_format: visit.k_format,
                 v_format: visit.v_format,
                 window,
+                indexer: visit.indexer,
             });
         }
         Ok(Self {
             recurrent_kind,
             ring,
             record,
+            extra_fixed,
             visits,
             position_encoding: layout.position_encoding().cloned(),
         })
@@ -222,6 +239,7 @@ impl SnapshotShape {
             recurrent_kind: (ring.is_some() || record.is_some()).then_some(RecurrentKind::DeltaNet),
             ring,
             record,
+            extra_fixed: None,
             visits: values
                 .into_iter()
                 .map(|has_v| VisitSnapshotShape {
@@ -229,6 +247,7 @@ impl SnapshotShape {
                     k_format: fmt,
                     v_format: has_v.then_some(fmt),
                     window: None,
+                    indexer: None,
                 })
                 .collect(),
             position_encoding: None,
@@ -246,6 +265,7 @@ impl SnapshotShape {
             recurrent_kind: (ring.is_some() || record.is_some()).then_some(RecurrentKind::DeltaNet),
             ring,
             record,
+            extra_fixed: None,
             visits,
             position_encoding: None,
         }
@@ -271,9 +291,9 @@ impl SnapshotShape {
         self
     }
 
-    /// Whether this shape carries any non-pageable recurrent state.
+    /// Whether this shape carries any non-pageable recurrent or auxiliary fixed state.
     pub(crate) fn has_recurrent(&self) -> bool {
-        self.ring.is_some() || self.record.is_some()
+        self.ring.is_some() || self.record.is_some() || self.extra_fixed.is_some()
     }
 
     /// Whether any attention visit uses a sliding window.
@@ -322,8 +342,12 @@ impl SnapshotShape {
 
     /// The parts of a snapshot of `fed` positions, in the order its buffer holds them.
     pub(crate) fn parts(&self, fed: usize) -> Result<Vec<SnapshotPart>, EngError> {
-        let mut parts = Vec::with_capacity(2 + 2 * self.visits.len());
-        let fixed = [(PartKind::Ring, self.ring), (PartKind::Record, self.record)];
+        let mut parts = Vec::with_capacity(3 + 3 * self.visits.len());
+        let fixed = [
+            (PartKind::Ring, self.ring),
+            (PartKind::Record, self.record),
+            (PartKind::ExtraFixed, self.extra_fixed),
+        ];
         for (kind, bytes) in fixed {
             if let Some(bytes) = bytes {
                 parts.push(SnapshotPart { kind, bytes });
@@ -348,6 +372,13 @@ impl SnapshotShape {
                     bytes: v_bytes,
                 });
             }
+            if let Some(indexer) = visit.indexer {
+                let idx_bytes = indexer.index_key_bytes(stored_rows)?;
+                parts.push(SnapshotPart {
+                    kind: PartKind::IndexKeys,
+                    bytes: idx_bytes,
+                });
+            }
         }
         Ok(parts)
     }
@@ -364,15 +395,19 @@ impl SnapshotShape {
     /// mixer kind, fixed buffer sizes, every attention visit's geometry, K/V formats and sliding
     /// window policy, and the position encoding.
     pub(crate) fn describe_canonical(&self) -> String {
+        let extra = match self.extra_fixed {
+            Some(bytes) => format!("; extra {bytes} B"),
+            None => String::new(),
+        };
         let rec = match self.recurrent_kind {
             Some(kind) => format!(
-                "kind={}; ring {:?} B; record {:?} B",
+                "kind={}; ring {:?} B; record {:?} B{extra}",
                 kind.label(),
                 self.ring,
                 self.record
             ),
             None => format!(
-                "kind=none; ring {:?} B; record {:?} B",
+                "kind=none; ring {:?} B; record {:?} B{extra}",
                 self.ring, self.record
             ),
         };
@@ -393,8 +428,12 @@ impl SnapshotShape {
                     Some(w) => format!("swa(w={})", w.window),
                     None => "full".to_owned(),
                 };
+                let qsa = match v.indexer {
+                    Some(q) => format!(",qsa(r={},d={})", q.ratio, q.idx_dim),
+                    None => String::new(),
+                };
                 format!(
-                    "{idx}:{}x{}(k={k},v={vf},{sw})",
+                    "{idx}:{}x{}(k={k},v={vf},{sw}{qsa})",
                     v.row_shape.heads_kv, v.row_shape.head_dim
                 )
             })
@@ -411,15 +450,18 @@ impl SnapshotShape {
     #[cfg(test)]
     pub(crate) fn describe(&self) -> String {
         if self.position_encoding.is_none()
+            && self.extra_fixed.is_none()
             && self
                 .recurrent_kind
                 .is_none_or(|kind| kind == RecurrentKind::DeltaNet)
             && let Some(first) = self.visits.first()
         {
             let uniform_supported = first.window.is_none()
+                && first.indexer.is_none()
                 && (first.k_format == KvFormat::F16 || first.k_format == KV_INT8_G32)
                 && self.visits.iter().all(|v| {
                     v.window.is_none()
+                        && v.indexer.is_none()
                         && v.row_shape == first.row_shape
                         && v.k_format == first.k_format
                         && (v.v_format.is_none() || v.v_format == Some(first.k_format))
@@ -458,8 +500,12 @@ impl SnapshotShape {
                     Some(w) => format!("swa(w={})", w.window),
                     None => "full".to_owned(),
                 };
+                let qsa = match v.indexer {
+                    Some(q) => format!(",qsa(r={},d={})", q.ratio, q.idx_dim),
+                    None => String::new(),
+                };
                 format!(
-                    "{idx}:{}x{}(k={k},v={vf},{sw})",
+                    "{idx}:{}x{}(k={k},v={vf},{sw}{qsa})",
                     v.row_shape.heads_kv, v.row_shape.head_dim
                 )
             })
@@ -468,12 +514,16 @@ impl SnapshotShape {
             Some(kind) if kind != RecurrentKind::DeltaNet => format!("kind={}; ", kind.label()),
             _ => String::new(),
         };
+        let extra_tag = match self.extra_fixed {
+            Some(bytes) => format!("; extra {bytes} B"),
+            None => String::new(),
+        };
         let pos_tag = match &self.position_encoding {
             Some(enc) => format!("; pos={}", enc.describe()),
             None => String::new(),
         };
         format!(
-            "{rec_tag}ring {:?} B; record {:?} B; visits [{}]{pos_tag}",
+            "{rec_tag}ring {:?} B; record {:?} B{extra_tag}; visits [{}]{pos_tag}",
             self.ring,
             self.record,
             visits.join(", ")
@@ -597,12 +647,15 @@ impl StateSnapshot {
         })
     }
 
-    /// Extracts the `[ring, record]` running-state [`Kept`] prefix from this snapshot's buffer
-    /// (empty `parts` for pure-attention shapes), matching [`super::keep::keep`].
+    /// Extracts the `[ring, record, extra_fixed]` running-state [`Kept`] prefix from this
+    /// snapshot's buffer (empty `parts` for pure-attention shapes), matching [`super::keep::keep`].
     pub(crate) fn recurrent_kept(&self) -> Kept {
-        let mut parts = Vec::with_capacity(2);
+        let mut parts = Vec::with_capacity(3);
         let mut cursor = 0usize;
-        for bytes in [self.shape.ring, self.shape.record].into_iter().flatten() {
+        for bytes in [self.shape.ring, self.shape.record, self.shape.extra_fixed]
+            .into_iter()
+            .flatten()
+        {
             if bytes > 0 {
                 parts.push(self.data[cursor..cursor + bytes].to_vec());
                 cursor += bytes;

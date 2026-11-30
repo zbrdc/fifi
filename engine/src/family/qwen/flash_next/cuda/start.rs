@@ -460,7 +460,7 @@ fn make(
     );
     announce_failure(&driver, announce.as_ref());
     let (driver, placement) = driver?;
-    let (executor, session) = FlashCudaExecutor::new(driver, rules, identity)?;
+    let (executor, session) = FlashCudaExecutor::open(driver, rules, identity)?;
     Ok((executor.with_expert_placement(placement), session))
 }
 

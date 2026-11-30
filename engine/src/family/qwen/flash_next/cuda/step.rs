@@ -517,68 +517,29 @@ impl<'a> FlashStep<'a> {
     /// [`StatePlan::is_position_state`] for why a fresh sequence never observes them).
     pub(super) fn reset(&self) -> Result<(), EngError> {
         self.prefill_window.set(false);
-        let zeros = vec![0u8; 1 << 24];
-        let ranges: Vec<(usize, usize)> = if crate::family::qwen::flash_next::cuda::resume::on() {
-            self.state_plan
-                .slots()
-                .iter()
-                .filter(|&&(slot, _)| !StatePlan::is_position_state(slot))
-                .filter_map(|&(slot, _)| self.state_plan.placement(slot))
-                .collect()
-        } else {
-            vec![(0, self.state.bytes())]
-        };
-        for (start, bytes) in ranges {
-            let mut at = start;
-            let end = start
-                .checked_add(bytes)
-                .ok_or_else(|| refuse("state arena offset overflows".into()))?;
-            while at < end {
-                let len = zeros.len().min(end - at);
-                self.state
-                    .buffer()
-                    .write_at(&self.stream, at, &zeros[..len])?;
-                at += len;
-            }
-        }
+        self.state_plan.reset_arena(
+            &self.state,
+            &self.stream,
+            crate::family::qwen::flash_next::cuda::resume::on(),
+        )?;
         self.poisoned.set(false);
         Ok(())
     }
 
     /// Reads `slot` of the persistent state back as raw little-endian bytes, behind the queued
-    /// work. The prefix-resume snapshot is built from these.
+    /// work.
     pub(super) fn read_state_bytes(&self, slot: StateSlot) -> Result<Vec<u8>, EngError> {
-        let range = self.state_slot(slot)?;
-        let (_, bytes) = self
-            .state_plan
-            .placement(slot)
-            .ok_or_else(|| refuse(format!("the state has no slot {slot:?}")))?;
-        let mut out = vec![0u8; bytes];
-        range
-            .buffer()
-            .read_at(&self.stream, range.offset(), &mut out)?;
-        Ok(out)
+        self.state_plan.read_slot(&self.state, &self.stream, slot)
     }
 
     /// Writes `slot` of the persistent state from raw bytes, ordered before the next launch.
-    /// A prefix restore installs its snapshot through these.
     pub(super) fn write_state_bytes(
         &mut self,
         slot: StateSlot,
         bytes: &[u8],
     ) -> Result<(), EngError> {
-        let range = self.state_slot(slot)?;
-        let (_, want) = self
-            .state_plan
-            .placement(slot)
-            .ok_or_else(|| refuse(format!("the state has no slot {slot:?}")))?;
-        if bytes.len() != want {
-            return Err(refuse(format!(
-                "the state slot {slot:?} holds {want} bytes, not {}",
-                bytes.len()
-            )));
-        }
-        range.buffer().write_at(&self.stream, range.offset(), bytes)
+        self.state_plan
+            .write_slot(&self.state, &self.stream, slot, bytes)
     }
 
     /// Refuses while the step is poisoned.
@@ -615,11 +576,7 @@ impl<'a> FlashStep<'a> {
 
     /// The tensor of `slot` in the state arena.
     pub(super) fn state_slot(&self, slot: StateSlot) -> Result<DeviceRange<'_>, EngError> {
-        let index = self
-            .state_plan
-            .index(slot)
-            .ok_or_else(|| refuse(format!("the state has no slot {slot:?}")))?;
-        self.state.tensor(index)
+        self.state_plan.tensor_range(&self.state, slot)
     }
 
     /// The `StepParams` block in the words tensor, and one of its words.
@@ -652,26 +609,14 @@ impl<'a> FlashStep<'a> {
         Ok(self.slot(slot)?.offset())
     }
 
-    /// Reads every copied slot of the persistent state (see [`StatePlan::is_position_state"])
-    /// as raw bytes, behind the queued work: the prefix-resume snapshot.
+    /// Reads every copied slot of the persistent state as raw bytes, behind the queued work.
     pub(super) fn read_fixed_state(&self) -> Result<Vec<(StateSlot, Vec<u8>)>, EngError> {
-        self.state_plan
-            .slots()
-            .iter()
-            .filter(|&&(slot, _)| !StatePlan::is_position_state(slot))
-            .map(|&(slot, _)| Ok((slot, self.read_state_bytes(slot)?)))
-            .collect()
+        self.state_plan.read_fixed_state(&self.state, &self.stream)
     }
 
-    /// The bytes [`Self::read_fixed_state`] will produce, without reading them: the host charge
-    /// of one snapshot's fixed part.
+    /// The bytes [`Self::read_fixed_state`] will produce, without reading them.
     pub(super) fn fixed_state_bytes(&self) -> u64 {
-        self.state_plan
-            .slots()
-            .iter()
-            .filter(|&&(slot, _)| !StatePlan::is_position_state(slot))
-            .map(|&(_, bytes)| bytes as u64)
-            .sum()
+        self.state_plan.fixed_state_bytes()
     }
 
     /// Installs a snapshot's copied slots, ordered before the next launch.
@@ -679,10 +624,8 @@ impl<'a> FlashStep<'a> {
         &mut self,
         parts: &[(StateSlot, Vec<u8>)],
     ) -> Result<(), EngError> {
-        for (slot, bytes) in parts {
-            self.write_state_bytes(*slot, bytes)?;
-        }
-        Ok(())
+        self.state_plan
+            .write_fixed_state(&self.state, &self.stream, parts)
     }
 
     // ------------------------------------------------------------------ weights

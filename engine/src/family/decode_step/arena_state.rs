@@ -1,0 +1,627 @@
+//! Shared specialist arena state layout and stream-ordered device I/O projected from canonical
+//! [`StepStateLayout`].
+//!
+//! Specialist single-allocation CUDA steps (such as QSA + DeltaNet + PLE hybrids) describe their
+//! recurrent, sparse-attention, and auxiliary ring geometry once through [`StepStateLayout`], and
+//! [`ArenaStatePlan`] packs the resulting slots end-to-end into a `CudaContext::arena` allocation
+//! with checked tensor views, fixed-state boundary read/write, and canonical [`StateSnapshot`]
+//! export/import (`step-state-v2`).
+
+use crate::EngError;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use crate::family::{
+    AttentionKind,
+    graph_state::book::StateBook,
+    step::{
+        layout::StepStateLayout,
+        snapshot::{SnapshotShape, StateSnapshot},
+    },
+};
+use crate::family::{
+    kv_format::KvFormat,
+    state_words::{STATE_ALIGN, Word},
+};
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use crate::kernels::cuda::{
+    ArenaPlan, ArenaTensor, DeviceArena, DeviceRange, DeviceStream, plan_arena,
+    resident::step_params::POS_MAX,
+};
+
+/// The words block: one 256-byte aligned slot per persistent control word.
+pub(crate) const WORDS_BYTES: usize = Word::PrefillStatus.offset() + STATE_ALIGN;
+pub(crate) const WORD_STEP_PARAMS: usize = Word::StepParams.offset();
+pub(crate) const WORD_RESULT_PAIR: usize = Word::ResultPair.offset();
+pub(crate) const WORD_PREFILL_STATUS: usize = Word::PrefillStatus.offset();
+
+const _: () = assert!(WORDS_BYTES == 768);
+
+pub(crate) use crate::family::step::layout::ArenaStateSlot;
+
+/// Element storage width for sparse-attention K/V planes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QsaCacheStorage {
+    /// Standard fp16 storage (`attn_prep` -> `qsa_attn`).
+    F16,
+    /// Unrounded f32 storage (`attn_prep` -> `qsa_attn_exact`).
+    F32,
+}
+
+impl QsaCacheStorage {
+    /// Bytes per stored K or V element.
+    pub(crate) const fn element_bytes(self) -> usize {
+        match self {
+            Self::F16 => 2,
+            Self::F32 => 4,
+        }
+    }
+
+    /// Canonical [`KvFormat`] corresponding to this storage mode.
+    pub(crate) const fn kv_format(self) -> KvFormat {
+        match self {
+            Self::F16 => KvFormat::F16,
+            Self::F32 => KvFormat::F32,
+        }
+    }
+}
+
+/// Fixed and context-dependent byte accounting of an [`ArenaStatePlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArenaStateBytes {
+    pub(crate) positions: usize,
+    /// Indexer key blocks per QSA layer (`ceil(positions / ratio)`).
+    pub(crate) cap_blocks: usize,
+    /// Recurrent state and conv ring bytes across all DeltaNet layers.
+    pub(crate) delta_state_bytes: usize,
+    /// QSA raw-key rings, auxiliary PLE ring, and persistent words block.
+    pub(crate) other_fixed_bytes: usize,
+    /// K and V planes across all QSA layers.
+    pub(crate) kv_bytes: usize,
+    /// Pooled indexer keys across all QSA layers.
+    pub(crate) index_key_bytes: usize,
+    /// K/V plus pooled indexer bytes per logical position.
+    pub(crate) bytes_per_position: usize,
+    /// Total aligned arena allocation bytes.
+    pub(crate) arena_bytes: usize,
+}
+
+impl ArenaStateBytes {
+    /// Fixed session bytes independent of sequence length.
+    pub(crate) const fn fixed_bytes(&self) -> usize {
+        self.delta_state_bytes + self.other_fixed_bytes
+    }
+
+    /// Sequence-dependent session bytes (`kv_bytes + index_key_bytes`).
+    pub(crate) const fn context_bytes(&self) -> usize {
+        self.kv_bytes + self.index_key_bytes
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "used by native-cuda ArenaStatePlan and host tests"
+)]
+fn overflow() -> EngError {
+    EngError::MemoryPlan("arena state plan: a size overflows".to_owned())
+}
+
+#[allow(
+    dead_code,
+    reason = "used by native-cuda ArenaStatePlan and host tests"
+)]
+fn refuse(detail: String) -> EngError {
+    EngError::BadRequest(format!("arena state plan: {detail}"))
+}
+
+/// Validated specialist arena state plan backed by canonical [`StepStateLayout`].
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArenaStatePlan {
+    layout: StepStateLayout,
+    layers: Vec<AttentionKind>,
+    slots: Vec<(ArenaStateSlot, usize)>,
+    arena: ArenaPlan,
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+impl ArenaStatePlan {
+    /// Projects a validated [`StepStateLayout`] and per-layer mixer list onto a single
+    /// non-aliasing `DeviceArena` plan.
+    pub(crate) fn from_layout(
+        layout: StepStateLayout,
+        layers: &[AttentionKind],
+    ) -> Result<Self, EngError> {
+        layout.verify_layout()?;
+        let positions = layout.rows();
+        if positions == 0 || positions > POS_MAX as usize {
+            return Err(refuse(format!(
+                "a context of {positions} positions is outside 1..={POS_MAX}"
+            )));
+        }
+        let rec = layout.recurrent();
+        let attn = layout.attention();
+        let mut slots = Vec::with_capacity(rec.slots * 2 + attn.len() * 4 + 2);
+        let mut delta_idx = 0usize;
+        let mut attn_idx = 0usize;
+
+        for (layer, kind) in layers.iter().enumerate() {
+            match kind {
+                AttentionKind::DeltaNet => {
+                    if delta_idx >= rec.slots {
+                        return Err(refuse(format!(
+                            "layer {layer} exceeds {} recurrent slots in layout",
+                            rec.slots
+                        )));
+                    }
+                    slots.push((ArenaStateSlot::DeltaRec(layer), rec.record_slot_bytes));
+                    slots.push((ArenaStateSlot::DeltaConv(layer), rec.ring_slot_bytes));
+                    delta_idx += 1;
+                }
+                AttentionKind::Qsa => {
+                    let visit = attn.get(attn_idx).ok_or_else(|| {
+                        refuse(format!(
+                            "layer {layer} exceeds {} attention visits in layout",
+                            attn.len()
+                        ))
+                    })?;
+                    if visit.indexer.is_none() {
+                        return Err(refuse(format!(
+                            "QSA layer {layer} visit {attn_idx} lacks QsaIndexerSpec in layout"
+                        )));
+                    }
+                    slots.push((ArenaStateSlot::QsaK(layer), visit.k_plane_bytes));
+                    slots.push((ArenaStateSlot::QsaV(layer), visit.v_plane_bytes));
+                    slots.push((ArenaStateSlot::QsaIndexKeys(layer), visit.index_key_bytes));
+                    slots.push((ArenaStateSlot::QsaRawRing(layer), visit.raw_ring_bytes));
+                    attn_idx += 1;
+                }
+                AttentionKind::Full | AttentionKind::Sliding => {
+                    return Err(refuse(format!(
+                        "layer {layer} uses dense attention ({kind:?}), unsupported in QSA arena plan"
+                    )));
+                }
+            }
+        }
+        if delta_idx != rec.slots || attn_idx != attn.len() {
+            return Err(refuse(format!(
+                "layer count mismatch: consumed {delta_idx}/{} recurrent and {attn_idx}/{} attention visits",
+                rec.slots,
+                attn.len()
+            )));
+        }
+        if layout.extra_fixed().bytes > 0 {
+            slots.push((ArenaStateSlot::PleRing, layout.extra_fixed().bytes));
+        }
+        slots.push((ArenaStateSlot::Words, WORDS_BYTES));
+        let arena = plan_arena(&Self::arena_tensors_of(&slots))?;
+        Ok(Self {
+            layout,
+            layers: layers.to_vec(),
+            slots,
+            arena,
+        })
+    }
+
+    fn arena_tensors_of(slots: &[(ArenaStateSlot, usize)]) -> Vec<ArenaTensor> {
+        slots
+            .iter()
+            .map(|&(_, bytes)| ArenaTensor {
+                bytes,
+                first: 0,
+                last: 0,
+            })
+            .collect()
+    }
+
+    /// Canonical [`StepStateLayout`] backing this arena plan.
+    pub(crate) fn layout(&self) -> &StepStateLayout {
+        &self.layout
+    }
+
+    /// Canonical [`SnapshotShape`] (`step-state-v2`) derived from [`Self::layout`].
+    pub(crate) fn snapshot_shape(&self) -> Result<SnapshotShape, EngError> {
+        SnapshotShape::from_layout(&self.layout, 0)
+    }
+
+    /// Tensor descriptors for `CudaContext::arena`, in slot order.
+    pub(crate) fn arena_tensors(&self) -> Vec<ArenaTensor> {
+        Self::arena_tensors_of(&self.slots)
+    }
+
+    pub(crate) fn positions(&self) -> usize {
+        self.layout.rows()
+    }
+
+    pub(crate) fn slots(&self) -> &[(ArenaStateSlot, usize)] {
+        &self.slots
+    }
+
+    pub(crate) fn index(&self, slot: ArenaStateSlot) -> Option<usize> {
+        self.slots.iter().position(|&(found, _)| found == slot)
+    }
+
+    pub(crate) const fn is_position_state(slot: ArenaStateSlot) -> bool {
+        slot.is_position_state()
+    }
+
+    pub(crate) fn placement(&self, slot: ArenaStateSlot) -> Option<(usize, usize)> {
+        let index = self.index(slot)?;
+        Some((self.arena.offsets[index], self.slots[index].1))
+    }
+
+    pub(crate) fn arena_bytes(&self) -> usize {
+        self.arena.total
+    }
+
+    /// Bookkeeping book starting `Poisoned` until the first reset.
+    pub(in crate::family) fn new_book(&self, owner: u64) -> StateBook {
+        StateBook::new(self.positions(), owner)
+    }
+
+    /// Component byte breakdown derived from the planned slots and canonical layout.
+    pub(crate) fn bytes(&self) -> Result<ArenaStateBytes, EngError> {
+        let (mut delta, mut other, mut kv, mut keys) = (0usize, 0usize, 0usize, 0usize);
+        for &(slot, bytes) in &self.slots {
+            let part = match slot {
+                ArenaStateSlot::DeltaRec(_) | ArenaStateSlot::DeltaConv(_) => &mut delta,
+                ArenaStateSlot::QsaK(_) | ArenaStateSlot::QsaV(_) => &mut kv,
+                ArenaStateSlot::QsaIndexKeys(_) => &mut keys,
+                ArenaStateSlot::QsaRawRing(_) | ArenaStateSlot::PleRing | ArenaStateSlot::Words => {
+                    &mut other
+                }
+            };
+            *part = part.checked_add(bytes).ok_or_else(overflow)?;
+        }
+        let cap_blocks = self
+            .layout
+            .attention()
+            .first()
+            .and_then(|v| v.indexer)
+            .map_or(0, |idx| idx.cap_blocks(self.positions()));
+        let per_position =
+            usize::try_from(self.layout.kv_bytes_per_position()?).map_err(|_| overflow())?;
+        Ok(ArenaStateBytes {
+            positions: self.positions(),
+            cap_blocks,
+            delta_state_bytes: delta,
+            other_fixed_bytes: other,
+            kv_bytes: kv,
+            index_key_bytes: keys,
+            bytes_per_position: per_position,
+            arena_bytes: self.arena.total,
+        })
+    }
+
+    /// Checked view of `slot` inside `arena`.
+    pub(crate) fn tensor_range<'a>(
+        &self,
+        arena: &'a DeviceArena,
+        slot: ArenaStateSlot,
+    ) -> Result<DeviceRange<'a>, EngError> {
+        let index = self
+            .index(slot)
+            .ok_or_else(|| refuse(format!("the state has no slot {slot:?}")))?;
+        arena.tensor(index)
+    }
+
+    /// Reads `slot` back as raw little-endian bytes behind queued work on `stream`.
+    pub(crate) fn read_slot(
+        &self,
+        arena: &DeviceArena,
+        stream: &DeviceStream,
+        slot: ArenaStateSlot,
+    ) -> Result<Vec<u8>, EngError> {
+        let range = self.tensor_range(arena, slot)?;
+        let (_, bytes) = self
+            .placement(slot)
+            .ok_or_else(|| refuse(format!("the state has no slot {slot:?}")))?;
+        let mut out = vec![0u8; bytes];
+        range.buffer().read_at(stream, range.offset(), &mut out)?;
+        Ok(out)
+    }
+
+    /// Writes `slot` from raw little-endian bytes on `stream`, verifying exact byte length.
+    pub(crate) fn write_slot(
+        &self,
+        arena: &DeviceArena,
+        stream: &DeviceStream,
+        slot: ArenaStateSlot,
+        bytes: &[u8],
+    ) -> Result<(), EngError> {
+        let range = self.tensor_range(arena, slot)?;
+        let (_, want) = self
+            .placement(slot)
+            .ok_or_else(|| refuse(format!("the state has no slot {slot:?}")))?;
+        if bytes.len() != want {
+            return Err(refuse(format!(
+                "the state slot {slot:?} holds {want} bytes, not {}",
+                bytes.len()
+            )));
+        }
+        range.buffer().write_at(stream, range.offset(), bytes)
+    }
+
+    /// Total host byte charge of [`Self::read_fixed_state`].
+    pub(crate) fn fixed_state_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .filter(|&&(slot, _)| !slot.is_position_state())
+            .map(|&(_, bytes)| bytes as u64)
+            .sum()
+    }
+
+    /// Reads every non-position fixed slot from `arena` on `stream`.
+    pub(crate) fn read_fixed_state(
+        &self,
+        arena: &DeviceArena,
+        stream: &DeviceStream,
+    ) -> Result<Vec<(ArenaStateSlot, Vec<u8>)>, EngError> {
+        self.slots
+            .iter()
+            .filter(|&&(slot, _)| !slot.is_position_state())
+            .map(|&(slot, _)| Ok((slot, self.read_slot(arena, stream, slot)?)))
+            .collect()
+    }
+
+    /// Installs non-position fixed slots into `arena` on `stream`.
+    pub(crate) fn write_fixed_state(
+        &self,
+        arena: &DeviceArena,
+        stream: &DeviceStream,
+        parts: &[(ArenaStateSlot, Vec<u8>)],
+    ) -> Result<(), EngError> {
+        for (slot, bytes) in parts {
+            self.write_slot(arena, stream, *slot, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Zeroes either only non-position fixed slots (`fixed_only = true`, leaving position planes in
+    /// place under the valid length) or the entire arena (`fixed_only = false`) in 16 MiB chunks.
+    pub(crate) fn reset_arena(
+        &self,
+        arena: &DeviceArena,
+        stream: &DeviceStream,
+        fixed_only: bool,
+    ) -> Result<(), EngError> {
+        let zeros = vec![0u8; 1 << 24];
+        let ranges: Vec<(usize, usize)> = if fixed_only {
+            self.slots
+                .iter()
+                .filter(|&&(slot, _)| !slot.is_position_state())
+                .filter_map(|&(slot, _)| self.placement(slot))
+                .collect()
+        } else {
+            vec![(0, arena.bytes())]
+        };
+        for (start, bytes) in ranges {
+            let mut at = start;
+            let end = start.checked_add(bytes).ok_or_else(overflow)?;
+            while at < end {
+                let len = zeros.len().min(end - at);
+                arena.buffer().write_at(stream, at, &zeros[..len])?;
+                at += len;
+            }
+        }
+        Ok(())
+    }
+
+    /// Exports a canonical [`StateSnapshot`] (`step-state-v2`) at `fed` committed positions from
+    /// `arena` on `stream`.
+    pub(crate) fn export_snapshot(
+        &self,
+        arena: &DeviceArena,
+        stream: &DeviceStream,
+        fed: usize,
+    ) -> Result<StateSnapshot, EngError> {
+        if fed > self.positions() {
+            return Err(refuse(format!(
+                "snapshot fed {fed} exceeds capacity {}",
+                self.positions()
+            )));
+        }
+        let shape = self.snapshot_shape()?;
+        let total = shape.bytes(fed)?;
+        let mut buf = vec![0u8; total];
+        let mut cursor = 0usize;
+
+        // 1. DeltaConv rings in layer order (`PartKind::Ring`).
+        for (layer, kind) in self.layers.iter().enumerate() {
+            if *kind == AttentionKind::DeltaNet {
+                let range = self.tensor_range(arena, ArenaStateSlot::DeltaConv(layer))?;
+                let bytes = range.bytes();
+                range
+                    .buffer()
+                    .read_at(stream, range.offset(), &mut buf[cursor..cursor + bytes])?;
+                cursor += bytes;
+            }
+        }
+        // 2. DeltaRec records in layer order (`PartKind::Record`).
+        for (layer, kind) in self.layers.iter().enumerate() {
+            if *kind == AttentionKind::DeltaNet {
+                let range = self.tensor_range(arena, ArenaStateSlot::DeltaRec(layer))?;
+                let bytes = range.bytes();
+                range
+                    .buffer()
+                    .read_at(stream, range.offset(), &mut buf[cursor..cursor + bytes])?;
+                cursor += bytes;
+            }
+        }
+        // 3. Auxiliary fixed rings: QSA raw-key rings in layer order, then PleRing (`PartKind::ExtraFixed`).
+        for (layer, kind) in self.layers.iter().enumerate() {
+            if *kind == AttentionKind::Qsa {
+                let range = self.tensor_range(arena, ArenaStateSlot::QsaRawRing(layer))?;
+                let bytes = range.bytes();
+                range
+                    .buffer()
+                    .read_at(stream, range.offset(), &mut buf[cursor..cursor + bytes])?;
+                cursor += bytes;
+            }
+        }
+        if self.layout.extra_fixed().bytes > 0 {
+            let range = self.tensor_range(arena, ArenaStateSlot::PleRing)?;
+            let bytes = range.bytes();
+            range
+                .buffer()
+                .read_at(stream, range.offset(), &mut buf[cursor..cursor + bytes])?;
+            cursor += bytes;
+        }
+        // 4. QSA position planes (`0..fed`) and pooled indexer keys (`0..ceil(fed / ratio)`).
+        let mut attn_idx = 0usize;
+        for (layer, kind) in self.layers.iter().enumerate() {
+            if *kind == AttentionKind::Qsa {
+                let visit = &self.layout.attention()[attn_idx];
+                attn_idx += 1;
+                let k_bytes = fed
+                    .checked_mul(visit.k_payload_bytes_per_row)
+                    .ok_or_else(overflow)?;
+                if k_bytes > 0 {
+                    let range = self.tensor_range(arena, ArenaStateSlot::QsaK(layer))?;
+                    range.buffer().read_at(
+                        stream,
+                        range.offset(),
+                        &mut buf[cursor..cursor + k_bytes],
+                    )?;
+                    cursor += k_bytes;
+                }
+                let v_bytes = fed
+                    .checked_mul(visit.v_payload_bytes_per_row)
+                    .ok_or_else(overflow)?;
+                if v_bytes > 0 {
+                    let range = self.tensor_range(arena, ArenaStateSlot::QsaV(layer))?;
+                    range.buffer().read_at(
+                        stream,
+                        range.offset(),
+                        &mut buf[cursor..cursor + v_bytes],
+                    )?;
+                    cursor += v_bytes;
+                }
+                let idx_bytes = visit
+                    .indexer
+                    .ok_or_else(|| refuse("missing QSA indexer".into()))?
+                    .index_key_bytes(fed)?;
+                if idx_bytes > 0 {
+                    let range = self.tensor_range(arena, ArenaStateSlot::QsaIndexKeys(layer))?;
+                    range.buffer().read_at(
+                        stream,
+                        range.offset(),
+                        &mut buf[cursor..cursor + idx_bytes],
+                    )?;
+                    cursor += idx_bytes;
+                }
+            }
+        }
+        debug_assert_eq!(cursor, total);
+        StateSnapshot::from_parts(shape, fed, buf)
+    }
+
+    /// Imports a canonical [`StateSnapshot`] (`step-state-v2`) into `arena` on `stream` and zeroes
+    /// `Words`, returning the restored position count (`snap.fed()`).
+    pub(crate) fn import_snapshot(
+        &self,
+        arena: &DeviceArena,
+        stream: &DeviceStream,
+        snap: &StateSnapshot,
+    ) -> Result<usize, EngError> {
+        let expected_shape = self.snapshot_shape()?;
+        if snap.shape() != &expected_shape {
+            return Err(refuse(
+                "snapshot shape does not match arena state layout".to_owned(),
+            ));
+        }
+        let fed = snap.fed();
+        if fed > self.positions() {
+            return Err(refuse(format!(
+                "snapshot fed {fed} exceeds capacity {}",
+                self.positions()
+            )));
+        }
+        let data = snap.buffer();
+        let mut cursor = 0usize;
+
+        for (layer, kind) in self.layers.iter().enumerate() {
+            if *kind == AttentionKind::DeltaNet {
+                let range = self.tensor_range(arena, ArenaStateSlot::DeltaConv(layer))?;
+                let bytes = range.bytes();
+                range
+                    .buffer()
+                    .write_at(stream, range.offset(), &data[cursor..cursor + bytes])?;
+                cursor += bytes;
+            }
+        }
+        for (layer, kind) in self.layers.iter().enumerate() {
+            if *kind == AttentionKind::DeltaNet {
+                let range = self.tensor_range(arena, ArenaStateSlot::DeltaRec(layer))?;
+                let bytes = range.bytes();
+                range
+                    .buffer()
+                    .write_at(stream, range.offset(), &data[cursor..cursor + bytes])?;
+                cursor += bytes;
+            }
+        }
+        for (layer, kind) in self.layers.iter().enumerate() {
+            if *kind == AttentionKind::Qsa {
+                let range = self.tensor_range(arena, ArenaStateSlot::QsaRawRing(layer))?;
+                let bytes = range.bytes();
+                range
+                    .buffer()
+                    .write_at(stream, range.offset(), &data[cursor..cursor + bytes])?;
+                cursor += bytes;
+            }
+        }
+        if self.layout.extra_fixed().bytes > 0 {
+            let range = self.tensor_range(arena, ArenaStateSlot::PleRing)?;
+            let bytes = range.bytes();
+            range
+                .buffer()
+                .write_at(stream, range.offset(), &data[cursor..cursor + bytes])?;
+            cursor += bytes;
+        }
+        let mut attn_idx = 0usize;
+        for (layer, kind) in self.layers.iter().enumerate() {
+            if *kind == AttentionKind::Qsa {
+                let visit = &self.layout.attention()[attn_idx];
+                attn_idx += 1;
+                let k_bytes = fed
+                    .checked_mul(visit.k_payload_bytes_per_row)
+                    .ok_or_else(overflow)?;
+                if k_bytes > 0 {
+                    let range = self.tensor_range(arena, ArenaStateSlot::QsaK(layer))?;
+                    range.buffer().write_at(
+                        stream,
+                        range.offset(),
+                        &data[cursor..cursor + k_bytes],
+                    )?;
+                    cursor += k_bytes;
+                }
+                let v_bytes = fed
+                    .checked_mul(visit.v_payload_bytes_per_row)
+                    .ok_or_else(overflow)?;
+                if v_bytes > 0 {
+                    let range = self.tensor_range(arena, ArenaStateSlot::QsaV(layer))?;
+                    range.buffer().write_at(
+                        stream,
+                        range.offset(),
+                        &data[cursor..cursor + v_bytes],
+                    )?;
+                    cursor += v_bytes;
+                }
+                let idx_bytes = visit
+                    .indexer
+                    .ok_or_else(|| refuse("missing QSA indexer".into()))?
+                    .index_key_bytes(fed)?;
+                if idx_bytes > 0 {
+                    let range = self.tensor_range(arena, ArenaStateSlot::QsaIndexKeys(layer))?;
+                    range.buffer().write_at(
+                        stream,
+                        range.offset(),
+                        &data[cursor..cursor + idx_bytes],
+                    )?;
+                    cursor += idx_bytes;
+                }
+            }
+        }
+        debug_assert_eq!(cursor, data.len());
+        self.write_slot(arena, stream, ArenaStateSlot::Words, &[0u8; WORDS_BYTES])?;
+        Ok(fed)
+    }
+}

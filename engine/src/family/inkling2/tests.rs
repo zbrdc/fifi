@@ -183,6 +183,151 @@ fn dual_kv_budget_scales_cleanly_on_6gb_card_and_24gb_card() {
     );
 }
 
+#[test]
+fn inkling_latency_aware_restore_selects_cold_on_short_prompt_and_nvme_on_long_context() {
+    use crate::family::kv_disk::KvCacheSettings;
+    use crate::family::session::SaveKind;
+    use crate::family::step::layout::PositionEncoding;
+    use crate::family::step::snapshot::StateSnapshot;
+    use crate::family::step::state_disk::open_serial_disk_tier;
+
+    // 1. Exact full-scale Inkling-2 48-visit geometry (40 SWA 1024-window + 8 global + 48 causal
+    //    convs): verify the measured short-context 422,936,576 B snapshot size and confirm the
+    //    shared cost model skips NVMe restore at 1,372 tokens (2.82 s > 0.68 s cold) while
+    //    selecting NVMe restore once context crosses break-even (36,000 tokens: 17.64 s < 17.88 s
+    //    even at linear prefill speed, and 9.31 s < 14.89 s at 16,384 tokens under 1.1 tok/ms).
+    let full_spec = spec(&release_config()).unwrap();
+    let full_shape =
+        super::cpu_forward::InklingSnapshotSpec::from_text_spec_for_test(&full_spec, 65_536, 4)
+            .shape()
+            .unwrap();
+    assert_eq!(full_shape.bytes(1_275).unwrap(), 422_936_576);
+
+    let dir = tempfile::tempdir().unwrap();
+    let text_id = crate::tokenizer::TokenizerIdentity {
+        tokenizer_json: [5u8; 32],
+        tokenizer_config_json: [6u8; 32],
+        chat_template_jinja: [7u8; 32],
+        generation_config_json: [8u8; 32],
+    };
+    let kv_cfg = KvCacheSettings {
+        enabled: Some(true),
+        dir: Some(dir.path().join("full-kv")),
+        quota_bytes: Some(4 << 30),
+    };
+    let mut full_tier = open_serial_disk_tier(
+        "inkling2",
+        "inkling2",
+        "inkling2.text",
+        "cuda.single-card",
+        Some(&kv_cfg),
+        true,
+        "inkling-weights".into(),
+        &text_id,
+        &full_shape,
+        65_536,
+        &PositionEncoding::Relative,
+        1,
+        "inkling2-cuda".into(),
+        false,
+    )
+    .unwrap()
+    .expect("explicit tier opens");
+
+    full_tier.record_prefill_sample(1_371, 681.0);
+    full_tier.record_restore_sample(422_936_576, 2_761.0);
+
+    let short_est = full_tier
+        .estimate_restore_cost(1_372, 0, 1_276)
+        .expect("short estimate");
+    assert!(
+        !short_est.favors_restore(),
+        "short-context Inkling NVMe restore must lose to cold prefill: {short_est:?}"
+    );
+    let long_est = full_tier
+        .estimate_restore_cost(36_000, 0, 35_840)
+        .expect("long estimate");
+    assert!(
+        long_est.favors_restore(),
+        "long-context Inkling NVMe restore must beat cold prefill once fixed SWA base amortizes: {long_est:?}"
+    );
+
+    // 2. End-to-end StepDiskTier spill + promote_snapshot_for_prompt on a scaled 48-visit Inkling
+    //    geometry: short request skips NVMe promotion while preserving the valid disk manifest, and
+    //    a longer-context request promotes the checkpoint cleanly.
+    let mut scaled_cfg = release_config();
+    scaled_cfg["text_config"]["hidden_size"] = json!(96);
+    scaled_cfg["text_config"]["num_attention_heads"] = json!(6);
+    scaled_cfg["text_config"]["num_key_value_heads"] = json!(2);
+    scaled_cfg["text_config"]["head_dim"] = json!(16);
+    scaled_cfg["text_config"]["swa_num_attention_heads"] = json!(6);
+    scaled_cfg["text_config"]["swa_num_key_value_heads"] = json!(2);
+    scaled_cfg["text_config"]["swa_head_dim"] = json!(16);
+    scaled_cfg["text_config"]["sliding_window_size"] = json!(64);
+    let scaled_spec = spec(&scaled_cfg).unwrap();
+    let scaled_shape =
+        super::cpu_forward::InklingSnapshotSpec::from_text_spec_for_test(&scaled_spec, 8_192, 4)
+            .shape()
+            .unwrap();
+    let scaled_kv_cfg = KvCacheSettings {
+        enabled: Some(true),
+        dir: Some(dir.path().join("scaled-kv")),
+        quota_bytes: Some(1 << 30),
+    };
+    let mut tier = open_serial_disk_tier(
+        "inkling2",
+        "inkling2",
+        "inkling2.text",
+        "cuda.single-card",
+        Some(&scaled_kv_cfg),
+        true,
+        "inkling-scaled".into(),
+        &text_id,
+        &scaled_shape,
+        8_192,
+        &PositionEncoding::Relative,
+        1,
+        "inkling2-cuda-scaled".into(),
+        false,
+    )
+    .unwrap()
+    .expect("scaled tier opens");
+
+    let short_prompt: Vec<u32> = (0..1_500).map(|i| (i * 13 + 3) as u32).collect();
+    let long_prompt: Vec<u32> = (0..5_000).map(|i| (i * 17 + 9) as u32).collect();
+    let short_bytes = scaled_shape.bytes(1_199).unwrap();
+    let long_bytes = scaled_shape.bytes(4_499).unwrap();
+    let short_snap =
+        StateSnapshot::from_parts(scaled_shape.clone(), 1_199, vec![0x5Au8; short_bytes]).unwrap();
+    let long_snap =
+        StateSnapshot::from_parts(scaled_shape.clone(), 4_499, vec![0xA5u8; long_bytes]).unwrap();
+    assert!(tier.spill_snapshot(&short_prompt[..1_200], SaveKind::Tip, short_snap));
+    assert!(tier.spill_snapshot(&long_prompt[..4_500], SaveKind::Tip, long_snap.clone()));
+    let drain = tier.drain_pending();
+    assert!(drain.persisted && !drain.failed_or_timed_out);
+
+    // Calibrate prefill (4.0 tok/ms) and restore (10,000 B/ms): on the 1,280-token prompt, fixed
+    // 40-visit SWA + conv overhead pushes T_restore + T_delta above T_cold, whereas at 4,600
+    // tokens only the 8 global visits grow and NVMe restoration beats cold prefill.
+    tier.record_prefill_sample(1_600, 400.0);
+    tier.record_restore_sample(1_000_000, 100.0);
+
+    assert!(
+        tier.promote_snapshot_for_prompt(&short_prompt[..1_280], 1_280, 0, 1)
+            .is_none(),
+        "short prompt must select cold prefill"
+    );
+    assert_eq!(tier.disk_stats().cost_skipped_promotions, 1);
+    assert!(tier.has_exact(&short_prompt[..1_200]));
+    assert!(tier.has_exact(&long_prompt[..4_500]));
+
+    let (restored_len, restored_snap) = tier
+        .promote_snapshot_for_prompt(&long_prompt[..4_600], 4_600, 0, 1)
+        .expect("long-context prompt must promote from NVMe");
+    assert_eq!(restored_len, 4_500);
+    assert_eq!(restored_snap.buffer(), long_snap.buffer());
+}
+
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod cuda_restart_tests {
     use std::path::PathBuf;

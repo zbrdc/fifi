@@ -412,7 +412,7 @@ pub(in crate::family::qwen::flash_next) fn start(
             ple_threads(),
             setup,
         )?;
-        FlashCudaExecutor::new(driver, rules, identity)
+        FlashCudaExecutor::open(driver, rules, identity)
     })?;
     Ok((engine, bundle, context))
 }

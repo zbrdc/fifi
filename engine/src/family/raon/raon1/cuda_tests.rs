@@ -1674,8 +1674,8 @@ fn raon1_state_snapshot_equivalence_graph_replay_and_grow() {
     let mut val_planes = 0usize;
     for part in shape.parts(PREFIX).expect("shape parts") {
         match part.kind {
-            PartKind::Ring | PartKind::Record => rec_bytes += part.bytes,
-            PartKind::Keys | PartKind::WindowKeys => {
+            PartKind::Ring | PartKind::Record | PartKind::ExtraFixed => rec_bytes += part.bytes,
+            PartKind::Keys | PartKind::IndexKeys | PartKind::WindowKeys => {
                 kv_bytes += part.bytes;
                 key_planes += 1;
             }

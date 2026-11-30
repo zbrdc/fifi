@@ -180,6 +180,26 @@ pub(super) struct InklingSnapshotSpec {
 }
 
 impl InklingSnapshotSpec {
+    #[cfg(test)]
+    pub(super) fn from_text_spec_for_test(
+        spec: &TextSpec,
+        context: usize,
+        sconv_kernel_size: usize,
+    ) -> Self {
+        Self {
+            visits: spec.visits(),
+            context,
+            past: sconv_kernel_size.saturating_sub(1),
+            hidden: spec.hidden_size as usize,
+            swa_kv_heads: spec.swa_num_key_value_heads,
+            swa_head_dim: spec.swa_head_dim,
+            global_kv_heads: spec.num_key_value_heads,
+            global_head_dim: spec.head_dim,
+            window: spec.sliding_window_size as usize,
+            taps: Vec::new(),
+        }
+    }
+
     fn visit_dims(&self, attention: Attention) -> (u64, u64, usize) {
         match attention {
             Attention::Local => (
@@ -236,15 +256,14 @@ impl InklingSnapshotSpec {
             ));
         }
         if !self.taps.is_empty() {
-            builder = builder.push_attention(AttentionSpec {
-                k_format: KvFormat::F32,
-                v_format: None,
-                row_shape: KvRowShape {
+            builder = builder.push_attention(AttentionSpec::single_plane(
+                KvFormat::F32,
+                KvRowShape {
                     heads_kv: self.taps.len() as u64,
                     head_dim: self.hidden as u64,
                 },
-                sliding: None,
-            });
+                None,
+            ));
         }
         let layout = builder.finalize()?;
         SnapshotShape::from_layout(&layout, 0)

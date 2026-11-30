@@ -38,26 +38,9 @@ use crate::{EngError, family::session::TokenStepper};
 
 type Result<T> = std::result::Result<T, EngError>;
 
-/// One persistent tensor of the state arena. The layer index is the model layer, not an ordinal
-/// among its kind. Defined here (not in `state`) so the resume seam below can name it in every
-/// cfg the driver builds under; `state` imports it for its plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in super::super) enum StateSlot {
-    /// Recurrent state of a DeltaNet layer.
-    DeltaRec(usize),
-    /// Conv ring of a DeltaNet layer.
-    DeltaConv(usize),
-    /// fp16 K cache of a QSA layer.
-    QsaK(usize),
-    /// fp16 V cache of a QSA layer.
-    QsaV(usize),
-    /// Pooled indexer keys of a QSA layer.
-    QsaIndexKeys(usize),
-    /// Raw-key ring of the open indexer block of a QSA layer.
-    QsaRawRing(usize),
-    PleRing,
-    Words,
-}
+/// Shared specialist arena state slot identifier (`step::layout::ArenaStateSlot`),
+/// re-exported here so host driver/executor tests and CUDA steps name the same slot enum.
+pub(in super::super) use crate::family::step::layout::ArenaStateSlot as StateSlot;
 
 /// The sizes the driver checks and splits the layers by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +203,7 @@ pub(super) trait StateIo {
 
 /// The resume seam of the drivers: what the executor's prefix store saves and restores. The
 /// position count comes from [`TokenStepper::fed`].
-pub(crate) trait ResumesState: StepperPositions {
+pub(in super::super) trait ResumesState: StepperPositions {
     fn save_resume(&self) -> Result<ResumeSnapshot>;
     fn restore_resume(&mut self, snapshot: &ResumeSnapshot) -> Result<()>;
     /// The arena generation the driver is in: one advance per fresh sequence. The executor

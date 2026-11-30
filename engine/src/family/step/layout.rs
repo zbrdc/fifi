@@ -454,6 +454,99 @@ impl RecurrentLayout {
     }
 }
 
+/// One persistent tensor slot inside a specialist session state arena. Layer indices name the
+/// model layer index (`0..num_layers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArenaStateSlot {
+    /// Recurrent state matrix of a DeltaNet layer.
+    DeltaRec(usize),
+    /// Causal convolution ring of a DeltaNet layer.
+    DeltaConv(usize),
+    /// Key cache plane of a sparse-attention (QSA) layer.
+    QsaK(usize),
+    /// Value cache plane of a sparse-attention (QSA) layer.
+    QsaV(usize),
+    /// Pooled block indexer keys of a sparse-attention (QSA) layer.
+    QsaIndexKeys(usize),
+    /// Open-block raw-key ring of a sparse-attention (QSA) layer.
+    QsaRawRing(usize),
+    /// Model-level auxiliary convolution ring (such as a PLE ring).
+    PleRing,
+    /// Persistent device control words (`StepParams`, `ResultPair`, `PrefillStatus`).
+    Words,
+}
+
+impl ArenaStateSlot {
+    /// Whether `self` holds position-indexed cache rows left in place under the valid length on
+    /// in-memory boundary resume (`QsaK`, `QsaV`, `QsaIndexKeys`).
+    pub(crate) const fn is_position_state(self) -> bool {
+        matches!(
+            self,
+            Self::QsaK(_) | Self::QsaV(_) | Self::QsaIndexKeys(_)
+        )
+    }
+}
+
+/// Sparse-attention block indexer key cache geometry (`f32 [cap_blocks][idx_dim]` plus an
+/// open-block raw-key ring `f32 [ratio][idx_dim]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QsaIndexerSpec {
+    /// Positions pooled into one indexer key block (must be >= 1).
+    pub(crate) ratio: u32,
+    /// f32 width of one pooled indexer key (must be >= 1).
+    pub(crate) idx_dim: u32,
+}
+
+impl QsaIndexerSpec {
+    /// Constructs and validates sparse-attention indexer geometry.
+    pub(crate) fn new(ratio: u32, idx_dim: u32) -> Result<Self, EngError> {
+        let spec = Self { ratio, idx_dim };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Validates that `ratio >= 1` and `idx_dim >= 1`.
+    pub(crate) fn validate(self) -> Result<(), EngError> {
+        if self.ratio == 0 || self.idx_dim == 0 {
+            return Err(EngError::BadRequest(
+                "step state layout: QSA indexer ratio and idx_dim must be at least 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Indexer key blocks covering `positions` positions (`ceil(positions / ratio)`).
+    pub(crate) fn cap_blocks(self, positions: usize) -> usize {
+        if positions == 0 || self.ratio == 0 {
+            0
+        } else {
+            positions.div_ceil(self.ratio as usize)
+        }
+    }
+
+    /// Bytes of the pooled indexer key cache `f32 [cap_blocks][idx_dim]` for `positions` rows.
+    pub(crate) fn index_key_bytes(self, positions: usize) -> Result<usize, EngError> {
+        self.validate()?;
+        let floats = checked_mul(
+            self.cap_blocks(positions),
+            self.idx_dim as usize,
+            "qsa index key floats",
+        )?;
+        checked_mul(floats, F32_BYTES, "qsa index key bytes")
+    }
+
+    /// Bytes of the open-block raw-key ring `f32 [ratio][idx_dim]`.
+    pub(crate) fn raw_ring_bytes(self) -> Result<usize, EngError> {
+        self.validate()?;
+        let floats = checked_mul(
+            self.ratio as usize,
+            self.idx_dim as usize,
+            "qsa raw ring floats",
+        )?;
+        checked_mul(floats, F32_BYTES, "qsa raw ring bytes")
+    }
+}
+
 /// Geometry of one attention visit's KV planes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AttentionSpec {
@@ -462,6 +555,8 @@ pub(crate) struct AttentionSpec {
     pub(crate) v_format: Option<KvFormat>,
     pub(crate) row_shape: KvRowShape,
     pub(crate) sliding: Option<SlidingWindow>,
+    /// Optional sparse-attention pooled indexer keys and open-block raw-key ring (e.g. QSA).
+    pub(crate) indexer: Option<QsaIndexerSpec>,
 }
 
 impl AttentionSpec {
@@ -476,6 +571,7 @@ impl AttentionSpec {
             v_format: Some(format),
             row_shape,
             sliding,
+            indexer: None,
         }
     }
 
@@ -487,10 +583,11 @@ impl AttentionSpec {
         sliding: Option<SlidingWindow>,
     ) -> Self {
         Self {
-            k_format,
+            k_format: format_copy(k_format),
             v_format: Some(v_format),
             row_shape,
             sliding,
+            indexer: None,
         }
     }
 
@@ -505,8 +602,20 @@ impl AttentionSpec {
             v_format: None,
             row_shape,
             sliding,
+            indexer: None,
         }
     }
+
+    /// Attaches sparse-attention pooled indexer geometry to this attention visit.
+    pub(crate) const fn with_indexer(mut self, indexer: QsaIndexerSpec) -> Self {
+        self.indexer = Some(indexer);
+        self
+    }
+}
+
+#[inline]
+const fn format_copy(fmt: KvFormat) -> KvFormat {
+    fmt
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -615,7 +724,7 @@ impl PlaneMetrics {
     }
 }
 
-/// Resolved byte layout of one attention visit's K and V planes.
+/// Resolved byte layout of one attention visit's K and V planes (plus optional QSA indexer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AttentionVisitLayout {
     pub(crate) k_format: KvFormat,
@@ -623,6 +732,7 @@ pub(crate) struct AttentionVisitLayout {
     pub(crate) v_format: Option<KvFormat>,
     pub(crate) row_shape: KvRowShape,
     pub(crate) sliding: Option<SlidingWindow>,
+    pub(crate) indexer: Option<QsaIndexerSpec>,
     /// Physical rows allocated in each plane (`ring_capacity` for sliding visits, else `rows`).
     pub(crate) physical_rows: usize,
     pub(crate) k_payload_bytes_per_row: usize,
@@ -637,14 +747,19 @@ pub(crate) struct AttentionVisitLayout {
     pub(crate) v_plane_scales_offset: usize,
     /// Byte size of one standalone V plane buffer (0 when single-plane).
     pub(crate) v_plane_bytes: usize,
+    /// Byte size of pooled indexer keys for `physical_rows` (0 when `indexer` is `None`).
+    pub(crate) index_key_bytes: usize,
+    /// Fixed byte size of the open-block raw-key ring (0 when `indexer` is `None`).
+    pub(crate) raw_ring_bytes: usize,
     /// Regions inside the unified state slab.
     pub(crate) k_codes: ByteSpan,
     pub(crate) k_scales: ByteSpan,
     pub(crate) v_codes: ByteSpan,
     pub(crate) v_scales: ByteSpan,
-    /// Exact payload + scale bytes across K (and V when present).
+    pub(crate) index_keys: ByteSpan,
+    /// Exact payload + scale + indexer-key bytes across this visit's position planes.
     pub(crate) exact_layer_bytes: usize,
-    /// Alignment-rounded footprint of K and V in the unified slab.
+    /// Alignment-rounded footprint of K, V, and indexer keys in the unified slab.
     pub(crate) slab_layer_bytes: usize,
 }
 
@@ -810,6 +925,15 @@ impl AttentionVisitLayout {
                 },
             )?;
         }
+        if let Some(indexer) = self.indexer {
+            let idx_bytes = indexer.index_key_bytes(committed_rows)?;
+            if idx_bytes > 0 {
+                runs.push(Run {
+                    slab: self.index_keys.offset,
+                    bytes: idx_bytes,
+                });
+            }
+        }
         Ok(runs)
     }
 }
@@ -821,6 +945,7 @@ pub(crate) struct StepStateLayoutBuilder {
     batch_slots: usize,
     align: usize,
     recurrent: Option<RecurrentSpec>,
+    extra_fixed_bytes: usize,
     attention: Vec<AttentionSpec>,
     position_encoding: Option<PositionEncoding>,
 }
@@ -907,6 +1032,13 @@ impl StepStateLayoutBuilder {
         self
     }
 
+    /// Declares model-level fixed non-position state bytes (such as a PLE convolution ring)
+    /// carried alongside per-layer recurrent state.
+    pub(crate) fn extra_fixed_bytes(mut self, bytes: usize) -> Self {
+        self.extra_fixed_bytes = bytes;
+        self
+    }
+
     /// Validates geometry, 32-bit index bounds and sliding-window slack, accumulates slab offsets,
     /// and verifies accumulated offsets against independently precomputed totals.
     pub(crate) fn finalize(self) -> Result<StepStateLayout, EngError> {
@@ -983,14 +1115,28 @@ impl StepStateLayoutBuilder {
             _ => RecurrentLayout::empty(),
         };
         let accumulated_recurrent_slab = cursor;
+        let _ = checked_mul(
+            self.batch_slots,
+            self.extra_fixed_bytes,
+            "extra fixed state bytes",
+        )?;
+        let extra_fixed = ByteSpan::new(cursor, self.extra_fixed_bytes, self.align)?;
+        cursor = extra_fixed.aligned_end()?;
 
         let mut attention = Vec::with_capacity(self.attention.len());
         let mut accumulated_kv_exact = 0usize;
         let mut accumulated_kv_slab = 0usize;
+        let mut qsa_raw_rings_bytes = 0usize;
 
         for spec in &self.attention {
             if let Some(sliding) = spec.sliding {
                 sliding.validate()?;
+            }
+            if spec.sliding.is_some() && spec.indexer.is_some() {
+                return Err(EngError::BadRequest(
+                    "step state layout: sliding-window attention cannot carry a QSA block indexer"
+                        .to_owned(),
+                ));
             }
             let physical_rows = spec.sliding.map_or(self.rows, |s| s.ring_capacity);
             let k_metrics = PlaneMetrics::compute(
@@ -1012,6 +1158,16 @@ impl StepStateLayoutBuilder {
                 )?,
                 None => PlaneMetrics::empty(),
             };
+            let (index_key_bytes, raw_ring_bytes) = match spec.indexer {
+                Some(indexer) => {
+                    let keys = indexer.index_key_bytes(physical_rows)?;
+                    let raw = indexer.raw_ring_bytes()?;
+                    let _ = checked_mul(self.batch_slots, keys, "qsa standalone index keys")?;
+                    let _ = checked_mul(self.batch_slots, raw, "qsa standalone raw ring")?;
+                    (keys, raw)
+                }
+                None => (0, 0),
+            };
 
             let k_codes = ByteSpan::new(cursor, k_metrics.codes_bytes, self.align)?;
             cursor = k_codes.aligned_end()?;
@@ -1021,27 +1177,43 @@ impl StepStateLayoutBuilder {
             cursor = v_codes.aligned_end()?;
             let v_scales = ByteSpan::new(cursor, v_metrics.scales_bytes, self.align)?;
             cursor = v_scales.aligned_end()?;
+            let index_keys = ByteSpan::new(cursor, index_key_bytes, self.align)?;
+            cursor = index_keys.aligned_end()?;
 
             let exact_layer_bytes = checked_add(
-                k_metrics.exact_bytes,
-                v_metrics.exact_bytes,
-                "layer exact kv bytes",
+                checked_add(
+                    k_metrics.exact_bytes,
+                    v_metrics.exact_bytes,
+                    "layer exact kv bytes",
+                )?,
+                index_key_bytes,
+                "layer exact kv + index key bytes",
             )?;
             let slab_layer_bytes = checked_add(
-                k_metrics.slab_bytes,
-                v_metrics.slab_bytes,
-                "layer slab bytes",
+                checked_add(
+                    k_metrics.slab_bytes,
+                    v_metrics.slab_bytes,
+                    "layer slab bytes",
+                )?,
+                index_keys.aligned_bytes,
+                "layer slab + index key bytes",
             )?;
             accumulated_kv_exact =
                 checked_add(accumulated_kv_exact, exact_layer_bytes, "total kv exact")?;
             accumulated_kv_slab =
                 checked_add(accumulated_kv_slab, slab_layer_bytes, "total kv slab")?;
+            qsa_raw_rings_bytes = checked_add(
+                qsa_raw_rings_bytes,
+                raw_ring_bytes,
+                "total qsa raw rings bytes",
+            )?;
 
             attention.push(AttentionVisitLayout {
                 k_format: spec.k_format,
                 v_format: spec.v_format,
                 row_shape: spec.row_shape,
                 sliding: spec.sliding,
+                indexer: spec.indexer,
                 physical_rows,
                 k_payload_bytes_per_row: k_metrics.payload_bytes_per_row,
                 k_scale_bytes_per_row: k_metrics.scale_bytes_per_row,
@@ -1051,10 +1223,13 @@ impl StepStateLayoutBuilder {
                 v_scale_bytes_per_row: v_metrics.scale_bytes_per_row,
                 v_plane_scales_offset: v_metrics.plane_scales_offset,
                 v_plane_bytes: v_metrics.plane_bytes,
+                index_key_bytes,
+                raw_ring_bytes,
                 k_codes,
                 k_scales,
                 v_codes,
                 v_scales,
+                index_keys,
                 exact_layer_bytes,
                 slab_layer_bytes,
             });
@@ -1065,6 +1240,8 @@ impl StepStateLayoutBuilder {
             batch_slots: self.batch_slots,
             align: self.align,
             recurrent,
+            extra_fixed,
+            qsa_raw_rings_bytes,
             attention,
             position_encoding: self.position_encoding,
             kv_exact_bytes: accumulated_kv_exact,
@@ -1091,6 +1268,8 @@ pub(crate) struct StepStateLayout {
     batch_slots: usize,
     align: usize,
     recurrent: RecurrentLayout,
+    extra_fixed: ByteSpan,
+    qsa_raw_rings_bytes: usize,
     attention: Vec<AttentionVisitLayout>,
     position_encoding: Option<PositionEncoding>,
     kv_exact_bytes: usize,
@@ -1106,6 +1285,7 @@ impl StepStateLayout {
             batch_slots: 1,
             align: STATE_ALIGN,
             recurrent: None,
+            extra_fixed_bytes: 0,
             attention: Vec::new(),
             position_encoding: None,
         }
@@ -1257,12 +1437,17 @@ impl StepStateLayout {
     }
 
     /// Total device bytes allocated by standalone buffers (`State::from_layout`): recurrent rings
-    /// and records plus every attention visit's standalone K (and optional V) plane.
+    /// and records, extra fixed state, QSA raw rings, plus every attention visit's standalone K,
+    /// optional V, and optional QSA indexer key plane.
     pub(crate) fn standalone_bytes(&self) -> Result<u64, EngError> {
-        let mut total = self.recurrent.total_bytes as u64;
+        let mut total = (self.recurrent.total_bytes as u64)
+            .checked_add(self.extra_fixed.bytes as u64)
+            .and_then(|v| v.checked_add(self.qsa_raw_rings_bytes as u64))
+            .ok_or_else(|| mem_overflow("standalone state bytes"))?;
         for visit in &self.attention {
             let layer_bytes = (visit.k_plane_bytes as u64)
                 .checked_add(visit.v_plane_bytes as u64)
+                .and_then(|v| v.checked_add(visit.index_key_bytes as u64))
                 .ok_or_else(|| mem_overflow("standalone state bytes"))?;
             total = total
                 .checked_add(layer_bytes)
@@ -1286,14 +1471,24 @@ impl StepStateLayout {
         self.batch_slots
     }
 
-    /// Whether the model carries non-pageable recurrent state.
+    /// Whether the model carries non-pageable recurrent or auxiliary fixed state.
     pub(crate) fn has_recurrent(&self) -> bool {
-        self.recurrent.slots > 0
+        self.recurrent.slots > 0 || self.extra_fixed.bytes > 0 || self.qsa_raw_rings_bytes > 0
     }
 
     /// Recurrent state slab descriptor.
     pub(crate) fn recurrent(&self) -> &RecurrentLayout {
         &self.recurrent
+    }
+
+    /// Model-level auxiliary fixed state span (such as a PLE convolution ring).
+    pub(crate) fn extra_fixed(&self) -> ByteSpan {
+        self.extra_fixed
+    }
+
+    /// Sum of fixed open-block raw-key ring bytes across all QSA visits.
+    pub(crate) fn qsa_raw_rings_bytes(&self) -> usize {
+        self.qsa_raw_rings_bytes
     }
 
     /// Per-visit attention KV plane descriptors.
@@ -1331,7 +1526,7 @@ impl StepStateLayout {
         self.total_slab_bytes
     }
 
-    /// Exact KV bytes per logical position across all attention visits.
+    /// Exact KV (plus pooled QSA indexer key) bytes per logical position across all visits.
     pub(crate) fn kv_bytes_per_position(&self) -> Result<u64, EngError> {
         let mut total = 0u64;
         for visit in &self.attention {
@@ -1340,8 +1535,25 @@ impl StepStateLayout {
                 Some(vf) => vf.plane_position_bytes(visit.row_shape)?,
                 None => 0,
             };
+            let idx_bytes = match visit.indexer {
+                Some(idx) => {
+                    idx.validate()?;
+                    let key_bytes = (idx.idx_dim as u64)
+                        .checked_mul(F32_BYTES as u64)
+                        .ok_or_else(|| mem_overflow("qsa index key bytes"))?;
+                    if !key_bytes.is_multiple_of(idx.ratio as u64) {
+                        return Err(EngError::BadRequest(format!(
+                            "step state layout: QSA key bytes {key_bytes} do not divide by ratio {}",
+                            idx.ratio
+                        )));
+                    }
+                    key_bytes / (idx.ratio as u64)
+                }
+                None => 0,
+            };
             let per_layer = k_bytes
                 .checked_add(v_bytes)
+                .and_then(|v| v.checked_add(idx_bytes))
                 .ok_or_else(|| mem_overflow("kv bytes per position"))?;
             total = total
                 .checked_add(per_layer)
@@ -1435,12 +1647,27 @@ impl StepStateLayout {
             )));
         }
 
+        let expected_extra_aligned = align_up(self.extra_fixed.bytes, self.align)?;
+        if self.extra_fixed.offset != cursor || self.extra_fixed.aligned_bytes != expected_extra_aligned
+        {
+            return Err(EngError::MemoryPlan(
+                "step state layout: extra_fixed span drifted from expected bounds".to_owned(),
+            ));
+        }
+        cursor = self.extra_fixed.aligned_end()?;
+
         // Independent KV precomputation across all visits.
         let mut expected_kv_exact = 0usize;
         let mut expected_kv_slab = 0usize;
+        let mut expected_qsa_raw_rings = 0usize;
         for (idx, visit) in self.attention.iter().enumerate() {
             if let Some(sliding) = visit.sliding {
                 sliding.validate()?;
+                if visit.indexer.is_some() {
+                    return Err(EngError::BadRequest(format!(
+                        "step state layout: sliding visit {idx} cannot carry a QSA block indexer"
+                    )));
+                }
                 if visit.physical_rows != sliding.ring_capacity {
                     return Err(EngError::MemoryPlan(format!(
                         "step state layout: sliding visit {idx} rows {} != ring capacity {}",
@@ -1473,6 +1700,14 @@ impl StepStateLayout {
                 )?,
                 None => PlaneMetrics::empty(),
             };
+            let (expected_idx_bytes, expected_raw_bytes) = match visit.indexer {
+                Some(indexer) => (
+                    indexer.index_key_bytes(visit.physical_rows)?,
+                    indexer.raw_ring_bytes()?,
+                ),
+                None => (0, 0),
+            };
+            let expected_idx_aligned = align_up(expected_idx_bytes, self.align)?;
 
             if visit.k_payload_bytes_per_row != k_metrics.payload_bytes_per_row
                 || visit.k_scale_bytes_per_row != k_metrics.scale_bytes_per_row
@@ -1482,6 +1717,8 @@ impl StepStateLayout {
                 || visit.v_scale_bytes_per_row != v_metrics.scale_bytes_per_row
                 || visit.v_plane_scales_offset != v_metrics.plane_scales_offset
                 || visit.v_plane_bytes != v_metrics.plane_bytes
+                || visit.index_key_bytes != expected_idx_bytes
+                || visit.raw_ring_bytes != expected_raw_bytes
             {
                 return Err(EngError::MemoryPlan(format!(
                     "step state layout: visit {idx} per-plane metrics drifted from specs"
@@ -1489,14 +1726,22 @@ impl StepStateLayout {
             }
 
             let layer_exact = checked_add(
-                k_metrics.exact_bytes,
-                v_metrics.exact_bytes,
-                "verify layer exact",
+                checked_add(
+                    k_metrics.exact_bytes,
+                    v_metrics.exact_bytes,
+                    "verify layer exact",
+                )?,
+                expected_idx_bytes,
+                "verify layer exact + idx",
             )?;
             let layer_slab = checked_add(
-                k_metrics.slab_bytes,
-                v_metrics.slab_bytes,
-                "verify layer slab",
+                checked_add(
+                    k_metrics.slab_bytes,
+                    v_metrics.slab_bytes,
+                    "verify layer slab",
+                )?,
+                expected_idx_aligned,
+                "verify layer slab + idx",
             )?;
 
             for (span, expected_bytes, expected_aligned, name) in [
@@ -1524,6 +1769,12 @@ impl StepStateLayout {
                     v_metrics.scales_aligned,
                     "v_scales",
                 ),
+                (
+                    visit.index_keys,
+                    expected_idx_bytes,
+                    expected_idx_aligned,
+                    "index_keys",
+                ),
             ] {
                 if span.offset != cursor
                     || span.bytes != expected_bytes
@@ -1544,11 +1795,22 @@ impl StepStateLayout {
             }
             expected_kv_exact = checked_add(expected_kv_exact, layer_exact, "verify kv exact")?;
             expected_kv_slab = checked_add(expected_kv_slab, layer_slab, "verify kv slab")?;
+            expected_qsa_raw_rings = checked_add(
+                expected_qsa_raw_rings,
+                expected_raw_bytes,
+                "verify qsa raw rings",
+            )?;
         }
 
-        let expected_total = checked_add(expected_rec_slab, expected_kv_slab, "verify total slab")?;
+        let expected_fixed_slab = checked_add(
+            expected_rec_slab,
+            expected_extra_aligned,
+            "verify fixed slab",
+        )?;
+        let expected_total = checked_add(expected_fixed_slab, expected_kv_slab, "verify total slab")?;
         if self.kv_exact_bytes != expected_kv_exact
             || self.kv_slab_bytes != expected_kv_slab
+            || self.qsa_raw_rings_bytes != expected_qsa_raw_rings
             || self.total_slab_bytes != expected_total
             || cursor != expected_total
         {
@@ -1561,8 +1823,9 @@ impl StepStateLayout {
     }
 
     /// Converts `committed_rows` of this layout into a [`SlabLayout`] for `kv_disk::DiskTier`:
-    /// object 0 is `ObjectRole::FixedState` for recurrent buffers (when present), followed by one
-    /// `ObjectRole::Pages` object per attention visit covering its K and V byte spans.
+    /// object 0 is `ObjectRole::FixedState` for recurrent and auxiliary fixed buffers (when
+    /// present), followed by one `ObjectRole::Pages` object per attention visit covering its K, V,
+    /// and optional QSA indexer key byte spans.
     pub(crate) fn slab_layout(&self, committed_rows: usize) -> Result<SlabLayout, EngError> {
         if committed_rows > self.rows {
             return Err(EngError::ContextLimit(format!(
@@ -1570,11 +1833,12 @@ impl StepStateLayout {
                 self.rows
             )));
         }
-        let capacity = usize::from(self.has_recurrent()) + self.attention.len();
+        let has_fixed_slab = self.recurrent.slots > 0 || self.extra_fixed.bytes > 0;
+        let capacity = usize::from(has_fixed_slab) + self.attention.len();
         let mut objects = Vec::with_capacity(capacity);
         let mut roles = Vec::with_capacity(capacity);
 
-        if self.has_recurrent() {
+        if has_fixed_slab {
             let mut runs = Vec::new();
             if self.recurrent.rings.bytes > 0 {
                 runs.push(Run {
@@ -1586,6 +1850,12 @@ impl StepStateLayout {
                 runs.push(Run {
                     slab: self.recurrent.records.offset,
                     bytes: self.recurrent.records.bytes,
+                });
+            }
+            if self.extra_fixed.bytes > 0 {
+                runs.push(Run {
+                    slab: self.extra_fixed.offset,
+                    bytes: self.extra_fixed.bytes,
                 });
             }
             objects.push(runs);
@@ -2814,5 +3084,43 @@ mod tests {
         let enc = mamba.position_encoding().unwrap();
         assert_eq!(enc.policy_name(), "dual-rope-from-zero");
         assert!(enc.describe().contains("local_base=10000"));
+    }
+
+    #[test]
+    fn qsa_indexer_and_extra_fixed_layout_matches_flash_next_32k_geometry() {
+        let indexer = QsaIndexerSpec::new(4, 128).unwrap();
+        assert_eq!(indexer.cap_blocks(4_097), 1_025);
+        assert_eq!(indexer.index_key_bytes(4_097).unwrap(), 1_025 * 128 * 4);
+        assert_eq!(indexer.raw_ring_bytes().unwrap(), 4 * 128 * 4);
+
+        let qsa_spec = AttentionSpec::uniform(
+            KvFormat::F16,
+            KvRowShape {
+                heads_kv: 2,
+                head_dim: 256,
+            },
+            None,
+        )
+        .with_indexer(indexer);
+
+        let mut builder = StepStateLayout::builder(32_768)
+            .recurrent(36, 3 * 10_240, 48 * 128 * 128)
+            .extra_fixed_bytes(368_640);
+        for _ in 0..12 {
+            builder = builder.push_attention(qsa_spec);
+        }
+        let layout = builder.finalize().unwrap();
+        assert_eq!(layout.recurrent_exact_bytes(), 117_669_888);
+        assert_eq!(layout.extra_fixed().bytes, 368_640);
+        assert_eq!(layout.qsa_raw_rings_bytes(), 12 * 2_048);
+        assert_eq!(layout.kv_bytes_per_position().unwrap(), 26_112);
+        assert_eq!(layout.kv_exact_bytes(), 32_768 * 26_112);
+
+        let shape = super::super::snapshot::SnapshotShape::from_layout(&layout, 0).unwrap();
+        // Snapshot at 4,097 positions rounds QSA indexer blocks up to 1,025 per QSA visit.
+        let expected_at_4097 = 117_669_888
+            + (368_640 + 12 * 2_048)
+            + 12 * (2 * 4_097 * 2 * 256 * 2 + 1_025 * 128 * 4);
+        assert_eq!(shape.bytes(4_097).unwrap(), expected_at_4097);
     }
 }

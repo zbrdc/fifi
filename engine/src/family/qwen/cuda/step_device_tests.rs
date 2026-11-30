@@ -6294,9 +6294,10 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         for part in shape.parts(fed).expect("shape parts") {
             let b = part.bytes as u64;
             match part.kind {
-                PartKind::Ring | PartKind::Record => recurrent_bytes += b,
+                PartKind::Ring | PartKind::Record | PartKind::ExtraFixed => recurrent_bytes += b,
                 PartKind::Keys
                 | PartKind::Values
+                | PartKind::IndexKeys
                 | PartKind::WindowKeys
                 | PartKind::WindowValues => kv_bytes += b,
             }

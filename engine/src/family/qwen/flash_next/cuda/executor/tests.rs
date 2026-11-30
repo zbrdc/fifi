@@ -22,7 +22,7 @@ type Executor = FlashCudaExecutor<TokenDriver<FakeDevice, FakeFeeds>>;
 
 fn build(eos: &[u32]) -> (Executor, DecodeSession) {
     let driver = TokenDriver::new(FakeDevice::default(), FakeFeeds::default(), shape()).unwrap();
-    FlashCudaExecutor::new(
+    FlashCudaExecutor::open(
         driver,
         CudaRules {
             eos: Arc::from(eos),
@@ -44,7 +44,7 @@ fn a_job_prefills_all_but_the_last_token_and_decodes_greedily_in_the_vocabulary(
     executor.reset(&mut session).unwrap();
     executor.prefill(&mut session, &[1, 2, 3]).unwrap();
     assert_eq!(
-        executor.driver.fed(),
+        executor.stepper_ref().fed(),
         2,
         "the last prompt token stays pending"
     );
@@ -57,7 +57,7 @@ fn a_job_prefills_all_but_the_last_token_and_decodes_greedily_in_the_vocabulary(
     // The fake head grows with the id: the draw is the last id inside the sampler vocabulary.
     let last = u32::try_from(SAMPLER_VOCAB - 1).unwrap();
     assert_eq!(tokens, [last, last]);
-    assert_eq!(executor.driver.fed(), 4);
+    assert_eq!(executor.stepper_ref().fed(), 4);
     assert_eq!(executor.history(&session), [1, 2, 3, last, last]);
 }
 
@@ -79,7 +79,7 @@ fn a_prompt_at_the_context_limit_is_refused_before_any_step() {
         executor.check_prompt(POSITIONS),
         Err(EngError::PromptTooLong { .. })
     ));
-    assert_eq!(executor.driver.fed(), 0);
+    assert_eq!(executor.stepper_ref().fed(), 0);
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn reset_starts_a_new_job_from_position_zero() {
     let (mut executor, mut session) = build(&[]);
     executor.prefill(&mut session, &[1, 2, 3]).unwrap();
     executor.reset(&mut session).unwrap();
-    assert_eq!(executor.driver.fed(), 0);
+    assert_eq!(executor.stepper_ref().fed(), 0);
     assert!(executor.history(&session).is_empty());
     assert_eq!(executor.prefix_limits().roots, 0);
 }
@@ -99,7 +99,7 @@ fn a_zero_sampler_vocabulary_is_refused() {
         eos: Arc::from([]),
         sampler_vocab: 0,
     };
-    assert!(FlashCudaExecutor::new(driver, rules, Default::default()).is_err());
+    assert!(FlashCudaExecutor::open(driver, rules, Default::default()).is_err());
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn the_trait_answers_mainline_with_the_executor_pinned_unarmed() {
         eos: Arc::from([]),
         sampler_vocab: SAMPLER_VOCAB,
     };
-    let (executor, _session) = FlashCudaExecutor::new(driver, rules, Default::default()).unwrap();
+    let (executor, _session) = FlashCudaExecutor::open(driver, rules, Default::default()).unwrap();
     let executor = executor.with_armed_for_tests(false);
 
     assert_eq!(
@@ -170,7 +170,7 @@ fn the_resume_switch_saves_and_restores_the_boundary() {
     // Turn 1: prefill A, save the tip (with real fixed-state bytes), then decode past it.
     executor.reset(&mut session).unwrap();
     executor.prefill(&mut session, &[1, 2, 3]).unwrap();
-    executor.driver.device_mut().fixed = vec![7, 7, 9];
+    executor.stepper().device_mut().fixed = vec![7, 7, 9];
     let saved = executor
         .save_prefix(&session, &[1, 2, 3], SaveKind::Tip)
         .unwrap();
@@ -178,8 +178,8 @@ fn the_resume_switch_saves_and_restores_the_boundary() {
     for _ in 0..2 {
         executor.decode(&mut session, &mut generation(2)).unwrap();
     }
-    assert_eq!(executor.driver.fed(), 4, "decode moved past the boundary");
-    executor.driver.device_mut().fixed = vec![1]; // the arena's fixed image moved on
+    assert_eq!(executor.stepper_ref().fed(), 4, "decode moved past the boundary");
+    executor.stepper().device_mut().fixed = vec![1]; // the arena's fixed image moved on
     // Turn 2: a new job whose prompt has the boundary as a prefix.
     executor.reset(&mut session).unwrap();
     let reused = executor
@@ -187,16 +187,16 @@ fn the_resume_switch_saves_and_restores_the_boundary() {
         .unwrap();
     assert_eq!(reused, 3, "the boundary is reused as a prefix");
     assert_eq!(
-        executor.driver.device().fixed,
+        executor.stepper_ref().device().fixed,
         vec![7, 7, 9],
         "the saved fixed-state bytes round-trip"
     );
-    assert_eq!(executor.driver.fed(), 2, "the driver sits at the boundary");
-    let log = executor.driver.device().log.clone();
+    assert_eq!(executor.stepper_ref().fed(), 2, "the driver sits at the boundary");
+    let log = executor.stepper_ref().device().log.clone();
     assert_eq!(log.last().unwrap(), "state_write");
     // The session holds the boundary's pending token, so the tail prefill continues it.
     executor.prefill(&mut session, &[4]).unwrap();
-    assert_eq!(executor.driver.fed(), 3, "only the tail feeds");
+    assert_eq!(executor.stepper_ref().fed(), 3, "only the tail feeds");
     assert_eq!(executor.history(&session), [1, 2, 3, 4]);
     // A prompt without the saved prefix reuses nothing.
     executor.reset(&mut session).unwrap();
@@ -229,7 +229,7 @@ fn a_fresh_prefill_between_the_save_and_the_restore_refuses_the_entry() {
     // Request D: A's prefix still matches the key, but the arena generation moved on — the
     // entry is refused before any state is written and D falls back to a full prefill.
     executor.reset(&mut session).unwrap();
-    let log_len = executor.driver.device().log.len();
+    let log_len = executor.stepper_ref().device().log.len();
     assert_eq!(
         executor
             .restore_prefix(&mut session, &[1, 2, 3, 4])
@@ -238,7 +238,7 @@ fn a_fresh_prefill_between_the_save_and_the_restore_refuses_the_entry() {
         "rows a fresh sequence overwrote are never reused"
     );
     assert_eq!(
-        executor.driver.device().log.len(),
+        executor.stepper_ref().device().log.len(),
         log_len,
         "a refused restore writes no state"
     );
@@ -293,7 +293,7 @@ fn two_prompts_over_the_same_boundary_both_reuse_it() {
     );
     executor.prefill(&mut session, &[5]).unwrap();
     assert_eq!(executor.history(&session), [1, 2, 3, 5]);
-    assert_eq!(executor.driver.fed(), 3, "only the tail feeds");
+    assert_eq!(executor.stepper_ref().fed(), 3, "only the tail feeds");
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn a_failed_fresh_prefill_attempt_still_invalidates_the_entry() {
     // Request C: a fresh job whose first device call fails — the attempt may still have queued
     // writes at position 0, so the generation must advance at the ATTEMPT, not the success.
     executor.reset(&mut session).unwrap();
-    executor.driver.device_mut().fail = Some("begin");
+    executor.stepper().device_mut().fail = Some("begin");
     assert!(executor.prefill(&mut session, &[4, 5]).is_err());
     // Request D: the entry is refused.
     executor.reset(&mut session).unwrap();
@@ -334,13 +334,13 @@ fn a_mid_turn_suffix_restores_the_rolling_block_below_the_tip_key() {
     executor.reset(&mut session).unwrap();
     let a: Vec<u32> = [1, 2, 3, 4, 5].to_vec();
     executor.prefill(&mut session, &a[..3]).unwrap();
-    executor.driver.device_mut().fixed = vec![7, 7]; // the block entry's bytes
+    executor.stepper().device_mut().fixed = vec![7, 7]; // the block entry's bytes
     assert!(
         executor
             .save_prefix(&session, &a[..3], SaveKind::Block)
             .unwrap()
     );
-    executor.driver.device_mut().fixed = vec![9]; // the tip entry's bytes
+    executor.stepper().device_mut().fixed = vec![9]; // the tip entry's bytes
     executor.prefill(&mut session, &a[3..]).unwrap();
     assert!(executor.save_prefix(&session, &a, SaveKind::Tip).unwrap());
     // The suffix: the first three tokens shared, the boundary tail re-rendered.
@@ -354,14 +354,14 @@ fn a_mid_turn_suffix_restores_the_rolling_block_below_the_tip_key() {
         "the re-rendered tail refuses the tip key, the block key still prefixes"
     );
     assert_eq!(
-        executor.driver.device().fixed,
+        executor.stepper_ref().device().fixed,
         vec![7, 7],
         "the block entry's bytes are restored, not the tip's"
     );
     // The session re-holds the block's pending token, so the tail prefill continues it.
     executor.prefill(&mut session, &c[3..]).unwrap();
     assert_eq!(executor.history(&session), c);
-    assert_eq!(executor.driver.fed(), 4, "only the tail feeds");
+    assert_eq!(executor.stepper_ref().fed(), 4, "only the tail feeds");
     // The suffix job completed: the rows above the block are the suffix's now. A later
     // request with the original tip's key as a prefix must not restore the tip — the block
     // restored from dropped it, so it serves again.
@@ -383,13 +383,13 @@ fn a_cancelled_suffix_never_leaves_the_stale_tip() {
     executor.reset(&mut session).unwrap();
     let a: Vec<u32> = [1, 2, 3, 4, 5].to_vec();
     executor.prefill(&mut session, &a[..3]).unwrap();
-    executor.driver.device_mut().fixed = vec![7, 7];
+    executor.stepper().device_mut().fixed = vec![7, 7];
     assert!(
         executor
             .save_prefix(&session, &a[..3], SaveKind::Block)
             .unwrap()
     );
-    executor.driver.device_mut().fixed = vec![9];
+    executor.stepper().device_mut().fixed = vec![9];
     executor.prefill(&mut session, &a[3..]).unwrap();
     assert!(executor.save_prefix(&session, &a, SaveKind::Tip).unwrap());
     // Request A plus a suffix: the re-rendered tail refuses the tip, the block restores —
@@ -411,7 +411,7 @@ fn a_cancelled_suffix_never_leaves_the_stale_tip() {
         "the stale tip is dropped at the block restore"
     );
     assert_eq!(
-        executor.driver.device().fixed,
+        executor.stepper_ref().device().fixed,
         vec![7, 7],
         "the block's bytes serve the turn"
     );
@@ -433,7 +433,7 @@ fn a_denied_save_leaves_the_next_turn_a_correct_full_prefill() {
     // Request A: a one-byte host budget refuses the save before any read-back — no entry.
     executor.reset(&mut session).unwrap();
     executor.prefill(&mut session, &[1, 2, 3]).unwrap();
-    executor.driver.device_mut().fixed = vec![7, 7]; // two bytes — over the budget
+    executor.stepper().device_mut().fixed = vec![7, 7]; // two bytes — over the budget
     assert!(
         !executor
             .save_prefix(&session, &[1, 2, 3], SaveKind::Tip)
@@ -482,7 +482,7 @@ fn byte_limited_tip_advances_only_when_its_replacement_fits() {
     let prompt = [1, 2, 3, 4, 5];
     executor.reset(&mut session).unwrap();
     executor.prefill(&mut session, &prompt[..2]).unwrap();
-    executor.driver.device_mut().fixed = vec![7, 7];
+    executor.stepper().device_mut().fixed = vec![7, 7];
     assert!(
         executor
             .save_prefix(&session, &prompt[..2], SaveKind::Tip)
@@ -495,7 +495,7 @@ fn byte_limited_tip_advances_only_when_its_replacement_fits() {
         2
     );
     executor.prefill(&mut session, &prompt[2..3]).unwrap();
-    executor.driver.device_mut().fixed = vec![8, 8, 8];
+    executor.stepper().device_mut().fixed = vec![8, 8, 8];
     assert!(
         !executor
             .save_prefix(&session, &prompt[..3], SaveKind::Tip)
@@ -507,9 +507,9 @@ fn byte_limited_tip_advances_only_when_its_replacement_fits() {
         executor.restore_prefix(&mut session, &prompt[..4]).unwrap(),
         2
     );
-    assert_eq!(executor.driver.device().fixed, [7, 7]);
+    assert_eq!(executor.stepper_ref().device().fixed, [7, 7]);
     executor.prefill(&mut session, &prompt[2..4]).unwrap();
-    executor.driver.device_mut().fixed = vec![9, 9];
+    executor.stepper().device_mut().fixed = vec![9, 9];
     assert!(
         executor
             .save_prefix(&session, &prompt[..4], SaveKind::Tip)
@@ -519,7 +519,7 @@ fn byte_limited_tip_advances_only_when_its_replacement_fits() {
 
     executor.reset(&mut session).unwrap();
     assert_eq!(executor.restore_prefix(&mut session, &prompt).unwrap(), 4);
-    assert_eq!(executor.driver.device().fixed, [9, 9]);
+    assert_eq!(executor.stepper_ref().device().fixed, [9, 9]);
     executor.prefill(&mut session, &prompt[4..]).unwrap();
     let (mut cold, mut cold_session) = build(&[]);
     cold.reset(&mut cold_session).unwrap();

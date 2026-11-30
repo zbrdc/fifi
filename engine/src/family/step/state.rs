@@ -66,6 +66,12 @@ impl<B> State<B> {
         layout: &StepStateLayout,
     ) -> Result<Self, EngError> {
         layout.verify_layout()?;
+        if layout.extra_fixed().bytes > 0 || layout.qsa_raw_rings_bytes() > 0 {
+            return Err(EngError::BadRequest(
+                "standalone step::State does not allocate QSA indexer or auxiliary fixed rings"
+                    .to_owned(),
+            ));
+        }
         let rec = layout.recurrent();
         let recurrent_kind = (rec.slots > 0).then_some(rec.kind);
         let ring = if rec.slots == 0 {
@@ -460,6 +466,7 @@ impl State<DefaultBuffer> {
             recurrent_kind: self.recurrent_kind,
             ring: self.ring.as_ref().map(|buffer| buffer.bytes()),
             record: self.record.as_ref().map(|buffer| buffer.bytes()),
+            extra_fixed: None,
             visits: self
                 .visit_meta
                 .iter()
@@ -471,6 +478,7 @@ impl State<DefaultBuffer> {
                         window: sw.window,
                         rollback_slack,
                     }),
+                    indexer: None,
                 })
                 .collect(),
             position_encoding: self.position_encoding.clone(),
@@ -1767,6 +1775,7 @@ mod tests {
                     k_format: KV_INT8_G32,
                     v_format: Some(KV_INT8_G32),
                     window: None,
+                    indexer: None,
                 },
                 VisitSnapshotShape {
                     row_shape: KvRowShape {
@@ -1776,6 +1785,7 @@ mod tests {
                     k_format: KV_INT8_G32,
                     v_format: Some(KvFormat::F16),
                     window: None,
+                    indexer: None,
                 },
                 VisitSnapshotShape {
                     row_shape: KvRowShape {
@@ -1785,6 +1795,7 @@ mod tests {
                     k_format: KvFormat::F16,
                     v_format: None,
                     window: None,
+                    indexer: None,
                 },
             ],
         );

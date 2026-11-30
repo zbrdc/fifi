@@ -179,9 +179,14 @@ pub(crate) fn entry_layout(
             PartKind::Record => ObjectRole::FixedState {
                 kind: shape.record_role_kind(),
             },
-            PartKind::Keys | PartKind::Values | PartKind::WindowKeys | PartKind::WindowValues => {
-                ObjectRole::Pages
-            }
+            PartKind::ExtraFixed => ObjectRole::FixedState {
+                kind: "auxiliary_ring",
+            },
+            PartKind::Keys
+            | PartKind::Values
+            | PartKind::IndexKeys
+            | PartKind::WindowKeys
+            | PartKind::WindowValues => ObjectRole::Pages,
         });
     }
     Ok(layout)
@@ -248,7 +253,53 @@ pub(crate) struct StepDiskStats {
     pub(crate) spills: u64,
     pub(crate) promotions: u64,
     pub(crate) shortened_promotions: u64,
+    pub(crate) cost_skipped_promotions: u64,
     pub(crate) corrupt_rejects: u64,
+}
+
+/// Opt-out switch for latency-aware NVMe restore admission (`T_restore + T_delta <= T_cold`).
+/// Default ON; set `FIFI_KV_DISK_COST_GATE=0`/`false`/`off`/`no` to force unconditional disk hits.
+pub(crate) const KV_DISK_COST_GATE_VAR: &str = "FIFI_KV_DISK_COST_GATE";
+
+pub(crate) fn cost_gate_enabled() -> bool {
+    match std::env::var(KV_DISK_COST_GATE_VAR).ok().as_deref() {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        None => true,
+    }
+}
+
+/// Minimum prefill rows required before recording a throughput sample into the prefill EWMA so
+/// tiny 1-token suffix boundaries do not distort chunked prefill rate estimates.
+pub(crate) const MIN_PREFILL_CALIBRATION_ROWS: usize = 16;
+const COST_EWMA_ALPHA: f64 = 0.30;
+const RESTORE_BASE_OVERHEAD_MS: f64 = 12.0;
+const MIN_PREFILL_TOKS_PER_MS: f64 = 0.01;
+const MAX_PREFILL_TOKS_PER_MS: f64 = 1_000.0;
+const MIN_RESTORE_BYTES_PER_MS: f64 = 10_000.0;
+const MAX_RESTORE_BYTES_PER_MS: f64 = 20_000_000.0;
+
+/// Model-agnostic latency comparison between restoring a disk checkpoint (`T_restore + T_delta`)
+/// and recomputing from the best in-memory baseline (`T_cold`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RestoreCostEstimate {
+    pub(crate) restore_ms: f64,
+    pub(crate) delta_prefill_ms: f64,
+    pub(crate) cold_prefill_ms: f64,
+}
+
+impl RestoreCostEstimate {
+    /// Estimated total prefill-completion latency when restoring the disk checkpoint.
+    pub(crate) fn total_restored_ms(self) -> f64 {
+        self.restore_ms + self.delta_prefill_ms
+    }
+
+    /// True when restoring from disk plus delta prefill is faster than or equal to recomputation.
+    pub(crate) fn favors_restore(self) -> bool {
+        self.total_restored_ms() <= self.cold_prefill_ms
+    }
 }
 
 /// Structured durability result returned by [`StepDiskTier::drain_pending`], distinguishing
@@ -280,6 +331,8 @@ pub(crate) struct StepDiskTier {
     last_durable_positions: Option<usize>,
     max_enqueued_positions: Option<usize>,
     failed_before_drain: u64,
+    ewma_prefill_toks_per_ms: Option<f64>,
+    ewma_restore_bytes_per_ms: Option<f64>,
 }
 
 impl StepDiskTier {
@@ -329,7 +382,67 @@ impl StepDiskTier {
             last_durable_positions: None,
             max_enqueued_positions: None,
             failed_before_drain,
+            ewma_prefill_toks_per_ms: None,
+            ewma_restore_bytes_per_ms: None,
         }
+    }
+
+    /// Records an observed prefill throughput sample (`rows` tokens fed in `ms` milliseconds).
+    /// Sub-millisecond synthetic samples (such as zero-weight test fakes) are ignored.
+    pub(crate) fn record_prefill_sample(&mut self, rows: usize, ms: f64) {
+        if rows < MIN_PREFILL_CALIBRATION_ROWS || !ms.is_finite() || ms < 1.0 {
+            return;
+        }
+        let sample = ((rows as f64) / ms).clamp(MIN_PREFILL_TOKS_PER_MS, MAX_PREFILL_TOKS_PER_MS);
+        self.ewma_prefill_toks_per_ms = Some(match self.ewma_prefill_toks_per_ms {
+            Some(prev) => COST_EWMA_ALPHA * sample + (1.0 - COST_EWMA_ALPHA) * prev,
+            None => sample,
+        });
+    }
+
+    /// Records an observed end-to-end disk restore sample (`bytes` payload restored + imported in
+    /// `ms` milliseconds).
+    pub(crate) fn record_restore_sample(&mut self, bytes: u64, ms: f64) {
+        if bytes == 0 || !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        let sample =
+            ((bytes as f64) / ms).clamp(MIN_RESTORE_BYTES_PER_MS, MAX_RESTORE_BYTES_PER_MS);
+        self.ewma_restore_bytes_per_ms = Some(match self.ewma_restore_bytes_per_ms {
+            Some(prev) => COST_EWMA_ALPHA * sample + (1.0 - COST_EWMA_ALPHA) * prev,
+            None => sample,
+        });
+    }
+
+    /// Estimates `T_restore + T_delta_prefill` vs `T_cold_prefill` once both prefill token
+    /// throughput and end-to-end restore byte throughput have been measured.
+    pub(crate) fn estimate_restore_cost(
+        &self,
+        total_prompt_tokens: usize,
+        ram_best_len: usize,
+        candidate_key_len: usize,
+    ) -> Option<RestoreCostEstimate> {
+        let prefill_rate = self.ewma_prefill_toks_per_ms?;
+        let restore_rate = self.ewma_restore_bytes_per_ms?;
+        if candidate_key_len < 2 || total_prompt_tokens < candidate_key_len {
+            return None;
+        }
+        let positions = candidate_key_len - 1;
+        let snapshot_bytes = self.shape.bytes(positions).ok()? as u64;
+        let restore_ms = RESTORE_BASE_OVERHEAD_MS + (snapshot_bytes as f64) / restore_rate;
+        let total_rows = total_prompt_tokens.saturating_sub(1);
+        let baseline_rows = if ram_best_len >= 2 {
+            ram_best_len - 1
+        } else {
+            0
+        };
+        let delta_rows = total_rows.saturating_sub(positions);
+        let cold_rows = total_rows.saturating_sub(baseline_rows);
+        Some(RestoreCostEstimate {
+            restore_ms,
+            delta_prefill_ms: (delta_rows as f64) / prefill_rate,
+            cold_prefill_ms: (cold_rows as f64) / prefill_rate,
+        })
     }
 
     fn family(&self) -> StateFamily<'_, ()> {
@@ -432,13 +545,30 @@ impl StepDiskTier {
         ram_best_len: usize,
         piece: usize,
     ) -> Option<(usize, StateSnapshot)> {
+        self.promote_snapshot_for_prompt(below, below.len(), ram_best_len, piece)
+    }
+
+    /// Promotes the fastest admissible `piece`-aligned verified full [`StateSnapshot`] from disk
+    /// strictly longer than `ram_best_len`. When prefill throughput has been calibrated and the
+    /// cost gate is enabled, skips candidates whose `T_restore + T_delta_prefill` exceeds
+    /// recomputation (`T_cold_prefill`) without removing their valid manifests from disk.
+    pub(crate) fn promote_snapshot_for_prompt(
+        &mut self,
+        below: &[u32],
+        total_prompt_tokens: usize,
+        ram_best_len: usize,
+        piece: usize,
+    ) -> Option<(usize, StateSnapshot)> {
         self.last_tier = PrefixTier::default();
         let candidates = self.disk.tier.cache.lookup_all(below);
         if candidates.is_empty() {
             return None;
         }
+        let check_cost = cost_gate_enabled() && self.ewma_prefill_toks_per_ms.is_some();
         let mut skipped_longer = false;
-        for candidate in candidates {
+        let mut skipped_by_cost = false;
+        let mut eligible = Vec::new();
+        for (idx, candidate) in candidates.into_iter().enumerate() {
             if candidate.key_len <= ram_best_len || candidate.key_len < 2 {
                 break;
             }
@@ -450,6 +580,40 @@ impl StepDiskTier {
             if positions > self.longest {
                 skipped_longer = true;
                 continue;
+            }
+            if check_cost {
+                let prompt_tokens = total_prompt_tokens.max(below.len());
+                if let Some(cost) =
+                    self.estimate_restore_cost(prompt_tokens, ram_best_len, candidate.key_len)
+                {
+                    if !cost.favors_restore() {
+                        skipped_by_cost = true;
+                        continue;
+                    }
+                    eligible.push((idx, candidate, Some(cost.total_restored_ms())));
+                    continue;
+                }
+            }
+            eligible.push((idx, candidate, None));
+        }
+        if eligible.is_empty() {
+            if skipped_by_cost {
+                self.stats.cost_skipped_promotions += 1;
+            }
+            self.last_tier = restore_tier(Some(&mut self.disk), 0, None);
+            return None;
+        }
+        // When cost estimates are available, prefer the candidate with the lowest total estimated
+        // completion time (`T_restore + T_delta_prefill`), breaking ties by longest `key_len`.
+        if check_cost {
+            eligible.sort_by(|a, b| match (a.2, b.2) {
+                (Some(ca), Some(cb)) => ca.total_cmp(&cb).then_with(|| b.1.key_len.cmp(&a.1.key_len)),
+                _ => a.0.cmp(&b.0),
+            });
+        }
+        for (orig_idx, candidate, _) in eligible {
+            if orig_idx > 0 {
+                skipped_longer = true;
             }
             let missed_before = self.disk.tier.counters.missed;
             let mut temp: PrefixStore<StateSnapshot, ()> = PrefixStore::with_limits(StoreLimits {
@@ -490,6 +654,7 @@ impl StepDiskTier {
         &mut self,
         store: &mut PrefixStore<Kept, P>,
         below: &[u32],
+        total_prompt_tokens: usize,
         path: P,
         ram_budget: Option<u64>,
         admit: fn(usize) -> Result<(), EngError>,
@@ -501,11 +666,22 @@ impl StepDiskTier {
         if candidates.is_empty() {
             return false;
         }
+        let check_cost = cost_gate_enabled() && self.ewma_prefill_toks_per_ms.is_some();
+        let prompt_tokens = total_prompt_tokens.max(below.len());
+        let mut skipped_by_cost = false;
         let mut tried_longer = false;
 
         for candidate in candidates {
             if candidate.key_len <= ram_best || candidate.key_len < 2 {
                 break;
+            }
+            if check_cost
+                && let Some(cost) =
+                    self.estimate_restore_cost(prompt_tokens, ram_best, candidate.key_len)
+                && !cost.favors_restore()
+            {
+                skipped_by_cost = true;
+                continue;
             }
             let positions = candidate.key_len - 1;
             let _ = self.plan;
@@ -604,9 +780,13 @@ impl StepDiskTier {
                 if tried_longer {
                     self.stats.shortened_promotions += 1;
                 }
-                let _ = began;
+                let elapsed_ms = began.elapsed().as_secs_f64() * 1_000.0;
+                self.record_restore_sample(stats.bytes, elapsed_ms);
                 return true;
             }
+        }
+        if skipped_by_cost {
+            self.stats.cost_skipped_promotions += 1;
         }
         self.last_tier = restore_tier(Some(&mut self.disk), 0, None);
         false
@@ -762,8 +942,10 @@ pub(crate) fn open_host_store_disk(
     ))
 }
 
-/// Plans and opens a [`HostStoreDisk`] for any GGUF-backed CUDA family using the shared
-/// `step-state-v2` load identity.
+/// Plans and opens an opt-in [`HostStoreDisk`] for any GGUF-backed CUDA family using the shared
+/// `step-state-v2` load identity. Requires an explicit `kv_cache` configuration or environment
+/// opt-in (`FIFI_KV_CACHE=1` / `FIFI_KV_CACHE_DIR`); enabling in-memory `prefix_reuse` alone never
+/// opens a default cache directory or writes conversation-derived state to disk.
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_gguf_host_store_disk(
@@ -801,7 +983,7 @@ pub(crate) fn open_gguf_host_store_disk(
         position_encoding,
         numeric_path,
         slots,
-        true,
+        false,
     )
 }
 
@@ -853,8 +1035,11 @@ pub(crate) fn open_serial_disk_tier(
     )))
 }
 
-/// Plans and opens a [`StepDiskTier`] for any GGUF-backed single-session [`SerialDecode`] family
-/// using the shared versioned [`StateFamily`] contract (`step-state-v2`).
+/// Plans and opens an opt-in [`StepDiskTier`] for any GGUF-backed single-session [`SerialDecode`]
+/// family using the shared versioned [`StateFamily`] contract (`step-state-v2`). Requires an
+/// explicit `kv_cache` configuration or environment opt-in (`FIFI_KV_CACHE=1` / `FIFI_KV_CACHE_DIR`);
+/// enabling in-memory `prefix_reuse` alone never opens a default cache directory or writes
+/// conversation-derived state to disk.
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_serial_gguf_disk_tier(
@@ -872,30 +1057,31 @@ pub(crate) fn open_serial_gguf_disk_tier(
     piece: usize,
     numeric_path: String,
 ) -> Result<Option<StepDiskTier>, EngError> {
-    if !prefix_reuse {
-        eprintln!("{label}: kv disk tier off: prefix reuse is off");
-        return Ok(None);
-    }
-    let weights_hex = crate::weights::sha256_hex(
-        &crate::weights::gguf_identity_digest(header, gguf_path, None)
-            .map_err(|error| EngError::Checkpoint(format!("{label} prefix identity: {error}")))?,
-    );
-    open_serial_disk_tier(
+    let Some(disk) = open_gguf_host_store_disk(
         label,
         family_dir,
         adapter,
-        "cuda.single-card",
         kv_cache,
         prefix_reuse,
-        weights_hex,
+        gguf_path,
+        header,
         text_identity,
         shape,
-        longest,
         position_encoding,
-        piece,
         numeric_path,
-        true,
-    )
+        4,
+    )?
+    else {
+        return Ok(None);
+    };
+    let plan = CheckpointPlan::new(piece.max(1), 2, shape.has_recurrent(), None, 1)?;
+    Ok(Some(StepDiskTier::with_shape(
+        disk,
+        shape.clone(),
+        longest,
+        plan,
+        Vec::new(),
+    )))
 }
 
 /// Portable host-memory admission check for one snapshot entry (`need` bytes) against the shared
@@ -1123,6 +1309,7 @@ mod tests {
                         window: 512,
                         rollback_slack: 0,
                     }),
+                    indexer: None,
                 },
                 VisitSnapshotShape {
                     row_shape: KvRowShape {
@@ -1132,6 +1319,7 @@ mod tests {
                     k_format: KV_INT8_G32,
                     v_format: Some(KV_INT8_G32),
                     window: None,
+                    indexer: None,
                 },
             ],
         )
@@ -1226,6 +1414,7 @@ mod tests {
                     window: 512,
                     rollback_slack: 0,
                 }),
+                indexer: None,
             }],
         )
         .with_recurrent_kind(RecurrentKind::DeltaNet)
@@ -1836,5 +2025,138 @@ mod tests {
             .expect("exact tip promoted under piece=1");
         assert_eq!(exact_len, 2_560);
         assert_eq!(exact_snap.buffer(), snap_2560.buffer());
+    }
+
+    #[test]
+    fn raon1_serial_disk_tier_stays_off_without_explicit_storage_opt_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shape = shape(false);
+        let text_id = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [2u8; 32],
+            chat_template_jinja: [3u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+        // With `prefix_reuse = true` and `kv_cache = None`, `default_on = false` must NOT create
+        // a cache directory or open disk persistence.
+        let unconfigured = open_serial_disk_tier(
+            "raon1",
+            "raon1",
+            "step.raon1",
+            "cuda.single-card",
+            None,
+            true,
+            "weights-raon".into(),
+            &text_id,
+            &shape,
+            16_384,
+            &PositionEncoding::None,
+            1024,
+            "raon1-cuda-f16-mla".into(),
+            false,
+        )
+        .expect("plan none");
+        assert!(
+            unconfigured.is_none(),
+            "in-memory prefix_reuse alone must not enable NVMe persistence"
+        );
+
+        let kv_dir = dir.path().join("raon-kv");
+        let explicit_cfg = crate::family::kv_disk::KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(kv_dir.clone()),
+            quota_bytes: Some(1 << 30),
+        };
+        let configured = open_serial_disk_tier(
+            "raon1",
+            "raon1",
+            "step.raon1",
+            "cuda.single-card",
+            Some(&explicit_cfg),
+            true,
+            "weights-raon".into(),
+            &text_id,
+            &shape,
+            16_384,
+            &PositionEncoding::None,
+            1024,
+            "raon1-cuda-f16-mla".into(),
+            false,
+        )
+        .expect("plan explicit");
+        assert!(configured.is_some(), "explicit kv_cache must enable tier");
+        assert!(kv_dir.is_dir());
+    }
+
+    #[test]
+    fn latency_aware_restore_gate_skips_slow_short_restore_and_promotes_long_context() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Sliding-window hybrid geometry: large fixed ring/record base + modest per-position KV,
+        // mirroring families where short-context snapshot restoration exceeds cold prefill time.
+        let layout = StepStateLayout::builder(32_768)
+            .recurrent(16, 8_192, 65_536) // ~4.72 MiB fixed recurrent state
+            .push_attention(AttentionSpec::uniform(
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            ))
+            .finalize()
+            .expect("layout");
+        let shape = SnapshotShape::from_layout(&layout, 0).expect("shape");
+        let plan = CheckpointPlan::new(1, 2, true, None, 1).expect("plan");
+        let disk = open(dir.path(), &shape, NUMERIC).expect("open");
+        let mut tier = StepDiskTier::with_shape(disk, shape.clone(), 32_768, plan, Vec::new());
+
+        let short_prompt = key(2_000, 77);
+        let long_prompt = key(18_000, 88);
+        let short_snap = snapshot(&shape, 1_275, 11);
+        let long_snap = snapshot(&shape, 16_383, 22);
+        assert!(tier.spill_snapshot(&short_prompt[..1_276], SaveKind::Tip, short_snap));
+        assert!(tier.spill_snapshot(&long_prompt[..16_384], SaveKind::Tip, long_snap.clone()));
+        let outcome = tier.drain_pending_with_bound(&PATIENT);
+        assert!(outcome.persisted && !outcome.failed_or_timed_out);
+
+        // Calibrate fast prefill (8.0 tok/ms) and slow restore (30,000 B/ms):
+        // - Short prompt (1,372 tokens, 1,276 cached -> ~5.37 MiB):
+        //   T_restore (~191 ms) + T_delta (12 ms) = 203 ms > T_cold (171.4 ms) -> skip to cold!
+        // - Long prompt (17,000 tokens, 16,384 cached -> ~13.11 MiB):
+        //   T_restore (~449 ms) + T_delta (77 ms) = 526 ms <= T_cold (2,125 ms) -> promote NVMe!
+        tier.record_prefill_sample(1_600, 200.0);
+        tier.record_restore_sample(3_000_000, 100.0);
+
+        let short_cost = tier
+        .estimate_restore_cost(1_372, 0, 1_276)
+            .expect("short cost");
+        assert!(
+            !short_cost.favors_restore(),
+            "short restore must lose to cold prefill: {short_cost:?}"
+        );
+        assert!(
+            tier.promote_snapshot_for_prompt(&short_prompt[..1_372], 1_372, 0, 1)
+                .is_none(),
+            "cost gate must select cold prefill on short request"
+        );
+        assert_eq!(tier.disk_stats().cost_skipped_promotions, 1);
+        assert_eq!(tier.disk_stats().promotions, 0);
+        // Valid disk checkpoints must remain intact after a cost skip.
+        assert!(tier.has_exact(&short_prompt[..1_276]));
+        assert!(tier.has_exact(&long_prompt[..16_384]));
+
+        let long_cost = tier
+            .estimate_restore_cost(17_000, 0, 16_384)
+            .expect("long cost");
+        assert!(
+            long_cost.favors_restore(),
+            "long restore must beat cold prefill: {long_cost:?}"
+        );
+        let (restored_len, restored_snap) = tier
+            .promote_snapshot_for_prompt(&long_prompt[..17_000], 17_000, 0, 1)
+            .expect("cost gate must promote long-context checkpoint");
+        assert_eq!(restored_len, 16_384);
+        assert_eq!(restored_snap.buffer(), long_snap.buffer());
+        assert_eq!(tier.disk_stats().promotions, 1);
     }
 }
