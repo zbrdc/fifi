@@ -1,13 +1,13 @@
 use std::{cell::Cell, mem::size_of};
 
 mod backing;
-pub(super) mod device_first;
+pub(crate) mod device_first;
 mod state_copy;
 use backing::Backing;
-pub(super) use state_copy::HostCharge;
+pub(crate) use state_copy::HostCharge;
 
-use super::{dims::StepDims, paging_plan::PagingPlan};
-use crate::family::decode_step::state_layout::Plane;
+use super::state_layout::Plane;
+use crate::family::{mem::paging_plan::PagingPlan, step_dims::StepDims};
 use crate::{
     EngError,
     kernels::cuda::resident::{
@@ -19,10 +19,10 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PageId {
+pub(crate) struct PageId {
     /// Full-attention ordinal, not the original transformer block index.
-    pub(super) full_layer: usize,
-    pub(super) group: usize,
+    pub(crate) full_layer: usize,
+    pub(crate) group: usize,
 }
 
 struct TransferSlot {
@@ -46,7 +46,7 @@ impl TransferSlot {
 }
 
 /// A slot's byte count is not an aligned stride for packing the slots together.
-pub(super) struct PagedKv {
+pub(crate) struct PagedKv {
     slots: [TransferSlot; 2],
     backing: Backing,
     plan: PagingPlan,
@@ -58,7 +58,7 @@ pub(super) struct PagedKv {
 }
 
 impl PagedKv {
-    pub(super) fn allocate(
+    pub(crate) fn allocate(
         context: &CudaContext,
         dims: &StepDims,
         capacity: usize,
@@ -83,12 +83,12 @@ impl PagedKv {
         Ok((count, fixed))
     }
 
-    pub(super) fn minimum_host_bytes(plan: &PagingPlan) -> Result<usize, EngError> {
+    pub(crate) fn minimum_host_bytes(plan: &PagingPlan) -> Result<usize, EngError> {
         let (count, fixed) = Self::backing_shape(plan)?;
         Backing::minimum_bytes(count, plan.group.total, fixed)
     }
 
-    pub(super) fn allocate_planned(
+    pub(crate) fn allocate_planned(
         context: &CudaContext,
         plan: &PagingPlan,
         host_limit_bytes: usize,
@@ -114,7 +114,7 @@ impl PagedKv {
     }
 
     /// Eviction needs a separate consumer-completion/writeback proof.
-    pub(super) fn load(
+    pub(crate) fn load(
         &mut self,
         context: &CudaContext,
         stream: &DeviceStream,
@@ -169,7 +169,7 @@ impl PagedKv {
     }
 
     /// Consumers must run on the owning stream, or be joined into it before this call.
-    pub(super) fn writeback(
+    pub(crate) fn writeback(
         &mut self,
         context: &CudaContext,
         stream: &DeviceStream,
@@ -212,7 +212,7 @@ impl PagedKv {
     }
 
     /// Exposes a potentially writable view; internal attention uses a clean private view.
-    pub(super) fn resident(&self, slot: usize) -> Result<DeviceRange<'_>, EngError> {
+    pub(crate) fn resident(&self, slot: usize) -> Result<DeviceRange<'_>, EngError> {
         let slot = self
             .slots
             .get(slot)
@@ -224,13 +224,13 @@ impl PagedKv {
     }
 
     /// Requested physical KV device bytes, frozen for this owner's lifetime.
-    pub(super) fn device_bytes(&self) -> usize {
+    pub(crate) fn device_bytes(&self) -> usize {
         self.plan.device_bytes
     }
 
     /// Drains the owning stream and retires pending pin use before forgetting cached pages.
     /// Reset keeps stale backing; committed visibility restarts at zero in StateBook.
-    pub(super) fn invalidate(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
+    pub(crate) fn invalidate(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
         self.ensure_stream(stream)?;
         for slot in &mut self.slots {
             slot.pinned.synchronize(stream)?;
@@ -242,22 +242,22 @@ impl PagedKv {
     }
 
     /// Host backing actually held by this owner, excluding the two pinned slots.
-    pub(super) fn backing_bytes(&self) -> usize {
+    pub(crate) fn backing_bytes(&self) -> usize {
         self.plan.backing_bytes
     }
 }
 
 /// A decode row with an expected host position and authoritative device StepParams.
-pub(super) struct PageToken<'a> {
-    pub(super) page: PageId,
-    pub(super) position: usize,
-    pub(super) params: DeviceRange<'a>,
-    pub(super) k: DeviceRange<'a>,
-    pub(super) v: DeviceRange<'a>,
+pub(crate) struct PageToken<'a> {
+    pub(crate) page: PageId,
+    pub(crate) position: usize,
+    pub(crate) params: DeviceRange<'a>,
+    pub(crate) k: DeviceRange<'a>,
+    pub(crate) v: DeviceRange<'a>,
 }
 
 impl PagedKv {
-    pub(super) fn append_decode(
+    pub(crate) fn append_decode(
         &mut self,
         context: &CudaContext,
         stream: &DeviceStream,
@@ -311,17 +311,17 @@ impl PagedKv {
 
 /// A real prefill chunk whose global rows stay within one loaded page.
 /// Decode's device control-word entry is a separate integration seam.
-pub(super) struct PageChunk<'a> {
-    pub(super) page: PageId,
-    pub(super) position: usize,
-    pub(super) rows: usize,
-    pub(super) k: DeviceRange<'a>,
-    pub(super) v: DeviceRange<'a>,
+pub(crate) struct PageChunk<'a> {
+    pub(crate) page: PageId,
+    pub(crate) position: usize,
+    pub(crate) rows: usize,
+    pub(crate) k: DeviceRange<'a>,
+    pub(crate) v: DeviceRange<'a>,
 }
 
 impl PagedKv {
     /// Quantizes post-norm/post-RoPE rows through the existing native chunk producer.
-    pub(super) fn append_chunk(
+    pub(crate) fn append_chunk(
         &mut self,
         context: &CudaContext,
         stream: &DeviceStream,
@@ -395,18 +395,18 @@ impl PagedKv {
 }
 
 /// `visible_keys` is a positive global count.
-pub(super) struct PageAttention<'a> {
-    pub(super) full_layer: usize,
-    pub(super) visible_keys: usize,
-    pub(super) scale: f32,
-    pub(super) q: DeviceRange<'a>,
-    pub(super) proj: Option<DeviceRange<'a>>,
-    pub(super) out: DeviceRange<'a>,
+pub(crate) struct PageAttention<'a> {
+    pub(crate) full_layer: usize,
+    pub(crate) visible_keys: usize,
+    pub(crate) scale: f32,
+    pub(crate) q: DeviceRange<'a>,
+    pub(crate) proj: Option<DeviceRange<'a>>,
+    pub(crate) out: DeviceRange<'a>,
 }
 
 impl PagedKv {
     /// Owns the whole store-bound page iteration; no caller-supplied page can enter.
-    pub(super) fn attend(
+    pub(crate) fn attend(
         &mut self,
         context: &CudaContext,
         stream: &DeviceStream,
@@ -463,7 +463,7 @@ impl PagedKv {
 
 /// Immutable committed page range; clones share its charged metadata and allocation holds.
 #[derive(Clone)]
-pub(super) struct PageSnapshot {
+pub(crate) struct PageSnapshot {
     pages: backing::Snapshot,
     geometry: [usize; 5],
     visible_positions: usize,
@@ -480,7 +480,7 @@ impl PagedKv {
         ]
     }
 
-    pub(super) fn snapshot(
+    pub(crate) fn snapshot(
         &mut self,
         context: &CudaContext,
         stream: &DeviceStream,
@@ -513,7 +513,7 @@ impl PagedKv {
         })
     }
 
-    pub(super) fn check_restore(
+    pub(crate) fn check_restore(
         &self,
         stream: &DeviceStream,
         snapshot: &PageSnapshot,
@@ -530,7 +530,7 @@ impl PagedKv {
         Ok(())
     }
 
-    pub(super) fn restore(
+    pub(crate) fn restore(
         &mut self,
         stream: &DeviceStream,
         snapshot: &PageSnapshot,
@@ -542,7 +542,7 @@ impl PagedKv {
         Ok(())
     }
 
-    pub(super) fn owned_host_bytes(&self) -> usize {
+    pub(crate) fn owned_host_bytes(&self) -> usize {
         self.backing.owned_bytes()
     }
 }
@@ -551,15 +551,21 @@ impl PagedKv {
 mod owner_layout_tests {
     use super::{Backing, PagedKv};
     use crate::family::{
+        QWEN3_6_35B_A3B,
+        decode_step::state::PagedStatePlan,
+        gguf_model::Inventory,
+        host_shape::HostShape,
+        mem::paging_plan::PagingPlan,
         project::cuda::WeightLayout,
-        qwen::qwen36::cuda::{
-            common_tests::dims,
-            dims::{KvMode, StepOptions},
-            paging_plan::PagingPlan,
-            state::PagedStatePlan,
-        },
+        step_dims::{KvMode, StepDims, StepOptions},
     };
     use std::{cell::RefCell, mem::size_of};
+
+    fn dims() -> StepDims {
+        let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, 64).expect("shape");
+        let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).expect("inventory");
+        StepDims::new(&shape, &inventory).expect("dims")
+    }
 
     #[test]
     fn host_quota_includes_the_boxed_refcell_owner() {

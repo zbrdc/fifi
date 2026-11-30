@@ -20,15 +20,17 @@ use crate::family::graph_state::book::{Admitted, CommitRefusal, Health, StateBoo
 use std::{cell::RefCell, rc::Rc};
 
 use super::{
-    dims::{KvMode, StepDims, StepOptions},
-    paging_plan::PagingPlan,
     paging_store::{
         PagedKv,
         device_first::{DeviceCachePlan, DeviceFirstKv},
     },
+    state_layout::{DeltaPool, Plane, StateLayout},
 };
-use crate::family::decode_step::state_layout::{DeltaPool, Plane, StateLayout};
-use crate::family::state_words::Word;
+use crate::family::{
+    mem::paging_plan::PagingPlan,
+    state_words::Word,
+    step_dims::{KvMode, StepDims, StepOptions},
+};
 use crate::{
     EngError,
     family::{AttentionKind, project::cuda::WeightLayout},
@@ -40,11 +42,13 @@ use crate::{
     },
 };
 
-pub(super) mod device_tip;
-pub(super) mod export;
-pub(super) mod grow;
-pub(super) mod pinned;
-pub(super) mod prefix;
+pub(crate) mod device_tip;
+pub(crate) mod export;
+#[cfg(test)]
+mod export_tests;
+pub(crate) mod grow;
+pub(crate) mod pinned;
+pub(crate) mod prefix;
 
 #[cfg(all(test, feature = "native-cuda"))]
 mod grow_tests;
@@ -105,12 +109,25 @@ impl StateIdentity {
         Self::with_kv_heads(dims, kv_mode, dims.shape.attn.heads_kv)
     }
 
+    pub(crate) fn new_tagged(layout_tag: &'static str, dims: &StepDims, kv_mode: KvMode) -> Self {
+        Self::with_kv_heads_tagged(layout_tag, dims, kv_mode, dims.shape.attn.heads_kv)
+    }
+
     /// The sliced form: a state of `kv_heads` K/V heads per plane never
     /// identifies with a full-replica layout (or a different slice).
     pub(crate) fn with_kv_heads(dims: &StepDims, kv_mode: KvMode, kv_heads: usize) -> Self {
+        Self::with_kv_heads_tagged(LAYOUT_TAG, dims, kv_mode, kv_heads)
+    }
+
+    pub(crate) fn with_kv_heads_tagged(
+        layout_tag: &'static str,
+        dims: &StepDims,
+        kv_mode: KvMode,
+        kv_heads: usize,
+    ) -> Self {
         let (d, a) = (&dims.shape.delta, &dims.shape.attn);
         Self {
-            layout: LAYOUT_TAG,
+            layout: layout_tag,
             kv_mode,
             delta_layers: dims.layers_of(AttentionKind::DeltaNet),
             attn_layers: dims.layers_of(AttentionKind::Full),
@@ -135,7 +152,7 @@ pub(crate) struct PagedStatePlan {
 }
 
 impl PagedStatePlan {
-    pub(super) fn check_options(options: &StepOptions) -> Result<(), EngError> {
+    pub(crate) fn check_options(options: &StepOptions) -> Result<(), EngError> {
         if options.kv_mode != KvMode::Int8G32
             || options.layout != WeightLayout::Native
             || options.tiered.is_some()
@@ -148,7 +165,7 @@ impl PagedStatePlan {
         Ok(())
     }
 
-    pub(super) fn new_cached(
+    pub(crate) fn new_cached(
         dims: &StepDims,
         options: &StepOptions,
         cache: DeviceCachePlan,
@@ -172,10 +189,10 @@ impl PagedStatePlan {
         Ok(plan)
     }
 
-    pub(super) fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.layout.kv.capacity
     }
-    pub(super) fn cache_rows(&self) -> Option<usize> {
+    pub(crate) fn cache_rows(&self) -> Option<usize> {
         self.cache.as_ref().map(DeviceCachePlan::rows)
     }
 
@@ -209,7 +226,7 @@ impl PagedStatePlan {
         Ok(plan)
     }
 
-    pub(super) fn page_cells(&self) -> usize {
+    pub(crate) fn page_cells(&self) -> usize {
         self.paging.group_cells
     }
 
@@ -278,6 +295,17 @@ impl ResidentState {
         options: &StepOptions,
         kv_heads: usize,
     ) -> Result<Self, EngError> {
+        Self::allocate_with_kv_heads_tagged(LAYOUT_TAG, context, stream, dims, options, kv_heads)
+    }
+
+    pub(crate) fn allocate_with_kv_heads_tagged(
+        layout_tag: &'static str,
+        context: &CudaContext,
+        stream: &DeviceStream,
+        dims: &StepDims,
+        options: &StepOptions,
+        kv_heads: usize,
+    ) -> Result<Self, EngError> {
         let layout = StateLayout::new_with_kv_heads(dims, options, kv_heads)?;
         if layout.delta.total == 0 || layout.kv.total == 0 {
             return Err(EngError::Checkpoint(
@@ -293,7 +321,12 @@ impl ResidentState {
             delta,
             words,
             layout,
-            identity: StateIdentity::with_kv_heads(dims, options.kv_mode, kv_heads),
+            identity: StateIdentity::with_kv_heads_tagged(
+                layout_tag,
+                dims,
+                options.kv_mode,
+                kv_heads,
+            ),
             instance: Rc::new(()),
             book,
             resident_tip: None,
@@ -319,14 +352,14 @@ impl ResidentState {
         }
     }
 
-    pub(super) fn cached_store(&self) -> Option<&RefCell<DeviceFirstKv>> {
+    pub(crate) fn cached_store(&self) -> Option<&RefCell<DeviceFirstKv>> {
         match &self.kv {
             KvStorage::Cached { store, .. } => Some(store),
             _ => None,
         }
     }
 
-    pub(super) fn paged_store(&self) -> Result<&RefCell<PagedKv>, EngError> {
+    pub(crate) fn paged_store(&self) -> Result<&RefCell<PagedKv>, EngError> {
         match &self.kv {
             KvStorage::Paged { store, .. } => Ok(store),
             KvStorage::Resident(_) | KvStorage::Cached { .. } => Err(EngError::BadRequest(
@@ -578,7 +611,7 @@ impl ResidentState {
 
     /// The book guard of the chunk body: the owning stream and an open prefill chunk; `check_block`
     /// requires `Valid` and refuses every chunk.
-    pub(super) fn check_chunk(&self, stream: &DeviceStream) -> Result<(), EngError> {
+    pub(crate) fn check_chunk(&self, stream: &DeviceStream) -> Result<(), EngError> {
         self.book.begin_prefill_word(stream.id(), "run_chunk")
     }
 

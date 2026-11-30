@@ -1,13 +1,19 @@
 use super::*;
 use crate::family::{
+    QWEN3_6_35B_A3B,
+    decode_step::state::pinned::PrefixPinPool,
+    gguf_model::Inventory,
+    host_shape::HostShape,
     project::cuda::WeightLayout,
-    qwen::qwen36::cuda::{
-        common_tests,
-        dims::{KvMode, StepOptions},
-        state::pinned::PrefixPinPool,
-    },
+    step_dims::{KvMode, StepDims, StepOptions},
 };
 use crate::kernels::cuda::resident::step_params::StepParams;
+
+fn test_dims() -> StepDims {
+    let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, 64).expect("shape");
+    let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).expect("inventory");
+    StepDims::new(&shape, &inventory).expect("dims")
+}
 
 fn delta_equals(state: &ResidentState, stream: &DeviceStream, bytes: usize, value: u8) {
     let mut got = vec![0; bytes];
@@ -46,8 +52,7 @@ fn device_tip_survives_reset_and_overwrite_forces_host_fallback() {
             tiered: None,
             layout: WeightLayout::Native,
         };
-        let mut state =
-            ResidentState::allocate(&ctx, &stream, &common_tests::dims(), &options).unwrap();
+        let mut state = ResidentState::allocate(&ctx, &stream, &test_dims(), &options).unwrap();
         let mut pool = PrefixPinPool::new(&ctx, state.layout, 2).unwrap();
         let mut tip = DeviceTip::new(&ctx, &stream, &state).unwrap();
         state

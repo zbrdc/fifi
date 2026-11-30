@@ -42,14 +42,14 @@ pub(crate) struct ExportedState {
 }
 
 /// Exclusive access keeps the validated stream, destination and snapshot paired until the copy.
-pub(in crate::family::qwen::qwen36::cuda) struct PreparedImport<'a> {
+pub(crate) struct PreparedImport<'a> {
     state: &'a mut ResidentState,
     stream: &'a DeviceStream,
     snapshot: &'a ExportedState,
 }
 
 impl PreparedImport<'_> {
-    pub(in crate::family::qwen::qwen36::cuda) fn apply(self) -> Result<(), EngError> {
+    pub(crate) fn apply(self) -> Result<(), EngError> {
         self.state.import_validated(self.stream, self.snapshot)
     }
 }
@@ -206,7 +206,7 @@ impl ResidentState {
         self.prepare_import(stream, exported)?.apply()
     }
 
-    pub(in crate::family::qwen::qwen36::cuda) fn prepare_import<'a>(
+    pub(crate) fn prepare_import<'a>(
         &'a mut self,
         stream: &'a DeviceStream,
         exported: &'a ExportedState,

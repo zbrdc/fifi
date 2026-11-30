@@ -1,10 +1,10 @@
 //! A real sticky fault must poison import without publishing or freeing native owners.
-use super::super::paged_prefix_tests::{options, pages, seeded_state, snapshot_budget};
-use super::PrefixState;
-use crate::family::graph_state::book::Health;
-use crate::family::qwen::qwen36::cuda::{
-    common_tests::dims, paging_cow_tests::write_loaded, paging_store::PageId,
+use super::super::paged_prefix_tests::{
+    dims, options, pages, seeded_state, snapshot_budget, write_loaded,
 };
+use super::PrefixState;
+use crate::family::decode_step::paging_store::PageId;
+use crate::family::graph_state::book::Health;
 use crate::{
     EngError,
     kernels::cuda::{
@@ -14,12 +14,11 @@ use crate::{
 
 mod terminal;
 
-const CHILD: &str =
-    "family::qwen::qwen36::cuda::state::prefix::fault_tests::prefix_import_fault_child";
+const CHILD: &str = "family::decode_step::state::prefix::fault_tests::prefix_import_fault_child";
 const READ_CHILD: &str =
-    "family::qwen::qwen36::cuda::state::prefix::fault_tests::state_copy_read_fault_child";
+    "family::decode_step::state::prefix::fault_tests::state_copy_read_fault_child";
 const WRITE_CHILD: &str =
-    "family::qwen::qwen36::cuda::state::prefix::fault_tests::state_copy_write_fault_child";
+    "family::decode_step::state::prefix::fault_tests::state_copy_write_fault_child";
 
 #[test]
 fn state_copy_read_fault_does_not_publish_host_data_in_child() {

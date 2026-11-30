@@ -5,20 +5,20 @@ use crate::{
     kernels::cuda::{CudaContext, DeviceRange, DeviceStream},
 };
 
-pub(in super::super) struct HostCharge(backing::Charge);
+pub(crate) struct HostCharge(backing::Charge);
 
 impl HostCharge {
-    pub(in super::super) fn grow(&mut self, bytes: usize) -> Result<(), EngError> {
+    pub(crate) fn grow(&mut self, bytes: usize) -> Result<(), EngError> {
         self.0.grow(bytes)
     }
 }
 
 impl PageSnapshot {
-    pub(in super::super) fn charge_host(&self, bytes: usize) -> Result<HostCharge, EngError> {
+    pub(crate) fn charge_host(&self, bytes: usize) -> Result<HostCharge, EngError> {
         self.pages.charge(bytes).map(HostCharge)
     }
 
-    pub(in super::super) fn tokens(&self) -> usize {
+    pub(crate) fn tokens(&self) -> usize {
         self.visible_positions
     }
 }
@@ -40,7 +40,7 @@ impl PagedKv {
         Ok(())
     }
 
-    pub(in super::super) fn read_state(
+    pub(crate) fn read_state(
         &mut self,
         context: &CudaContext,
         stream: &DeviceStream,
@@ -65,7 +65,7 @@ impl PagedKv {
         Ok(())
     }
 
-    pub(in super::super) fn write_state(
+    pub(crate) fn write_state(
         &mut self,
         context: &CudaContext,
         stream: &DeviceStream,

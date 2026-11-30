@@ -1,13 +1,14 @@
 //! Standalone allocation must report an actual poisoned context before host admission.
+use super::dims;
 use crate::{
     EngError,
-    family::qwen::qwen36::cuda::{common_tests::dims, paging_store::PagedKv},
+    family::decode_step::paging_store::PagedKv,
     kernels::cuda::{
         CudaContext, assert_cuda_fault_child_finishes, device_present, test_inject_unmapped_fault,
     },
 };
 
-const CHILD: &str = "family::qwen::qwen36::cuda::state::prefix::fault_tests::terminal::paged_allocation_terminal_fault_child";
+const CHILD: &str = "family::decode_step::state::prefix::fault_tests::terminal::paged_allocation_terminal_fault_child";
 
 #[test]
 fn paged_allocation_reports_terminal_before_host_admission_in_child() {

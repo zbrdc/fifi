@@ -34,8 +34,8 @@
 
 use crate::EngError;
 use crate::family::decode_step::shard::ShardTable;
+use crate::family::decode_step::state::ResidentState;
 use crate::family::qwen::qwen36::cuda::dims::{StepDims, StepOptions};
-use crate::family::qwen::qwen36::cuda::state::ResidentState;
 use crate::family::qwen::qwen36::cuda::step_plan::{KernelScratch, StepPlan};
 use crate::kernels::cuda::peer_ring::{PeerRing, RingMode};
 use std::cell::Cell;

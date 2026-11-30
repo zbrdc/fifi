@@ -3,20 +3,105 @@ use crate::family::graph_state::book::Health;
 use std::cell::RefMut;
 
 use super::super::{
-    common_tests::dims,
-    dims::{KvMode, StepDims, StepOptions},
-    paging_cow_tests::{read_page, write_page},
-    paging_plan::PagingPlan,
-    paging_store::PagedKv,
+    paging_store::{PageId, PagedKv},
+    state_layout::StateLayout,
 };
 use super::{KvStorage, ResidentState};
-use crate::family::decode_step::state_layout::StateLayout;
-use crate::family::state_words::Word;
+use crate::family::{
+    QWEN3_6_35B_A3B,
+    gguf_model::Inventory,
+    host_shape::HostShape,
+    mem::paging_plan::PagingPlan,
+    project::cuda::WeightLayout,
+    state_words::Word,
+    step_dims::{KvMode, StepDims, StepOptions},
+};
 use crate::{
     EngError,
-    family::project::cuda::WeightLayout,
     kernels::cuda::{CudaContext, DeviceStream, device_present, resident::step_params::StepParams},
 };
+
+pub(super) fn dims() -> StepDims {
+    let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, 64).expect("shape");
+    let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).expect("inventory");
+    StepDims::new(&shape, &inventory).expect("dims")
+}
+
+pub(super) fn write_page(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    store: &mut PagedKv,
+    value: u8,
+) -> Result<Vec<u8>, EngError> {
+    store.load(
+        ctx,
+        stream,
+        0,
+        PageId {
+            full_layer: 0,
+            group: 0,
+        },
+    )?;
+    let bytes = write_loaded(ctx, stream, store, value)?;
+    store.writeback(ctx, stream, 0)?;
+    Ok(bytes)
+}
+
+pub(super) fn write_loaded(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    store: &PagedKv,
+    value: u8,
+) -> Result<Vec<u8>, EngError> {
+    let range = store.resident(0)?;
+    let payload_bytes = range.bytes() - size_of::<i32>();
+    let mut bytes = vec![value; range.bytes()];
+    bytes[payload_bytes..].copy_from_slice(&0_i32.to_le_bytes());
+    let mut pin = ctx.pinned_buf(bytes.len())?;
+    let event = ctx.event()?;
+    pin.write(0, &bytes)?;
+    ctx.copy_from_pinned(stream, &mut pin, 0, range)?;
+    stream.record(&event)?;
+    pin.wait(&event)?;
+    bytes.truncate(payload_bytes);
+    Ok(bytes)
+}
+
+pub(super) fn read_page(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    store: &mut PagedKv,
+) -> Result<Vec<u8>, EngError> {
+    store.load(
+        ctx,
+        stream,
+        0,
+        PageId {
+            full_layer: 0,
+            group: 0,
+        },
+    )?;
+    let bytes = read_loaded(ctx, stream, store)?;
+    store.writeback(ctx, stream, 0)?;
+    Ok(bytes)
+}
+
+pub(super) fn read_loaded(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    store: &PagedKv,
+) -> Result<Vec<u8>, EngError> {
+    let range = store.resident(0)?;
+    let mut pin = ctx.pinned_buf(range.bytes())?;
+    let event = ctx.event()?;
+    ctx.copy_to_pinned(stream, range, &mut pin, 0)?;
+    stream.record(&event)?;
+    pin.wait(&event)?;
+    let mut bytes = vec![0; range.bytes()];
+    pin.read(0, &mut bytes)?;
+    bytes.truncate(bytes.len() - size_of::<i32>());
+    Ok(bytes)
+}
 
 pub(super) fn pages(state: &ResidentState) -> Result<RefMut<'_, PagedKv>, EngError> {
     match &state.kv {

@@ -8,7 +8,6 @@
 //! so the disk tier adds no second restore code. Every failure here is a logged miss.
 use super::super::{
     prefix::{CudaPrefillPath, CudaSavedPrefix, entry_bytes},
-    prefix_shape::entry_slab,
     state::{
         LAYOUT_TAG, ResidentState,
         pinned::{PinnedLanding, PrefixPinPool},
@@ -18,7 +17,7 @@ use super::QwenResidentStep;
 use crate::{
     EngError,
     family::{
-        decode_step::state_layout::StateLayout,
+        decode_step::state_layout::{StateLayout, entry_slab},
         kv_disk::{
             DiskOwner, DiskParts, DiskTier, FamilyContract, HostFamily, HostStoreDisk,
             LoadIdentity, PUMP_EMIT_BYTES, PUMP_IDLE_BYTES, PUMP_PREFILL_BYTES, Resolved,

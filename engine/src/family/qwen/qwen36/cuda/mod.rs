@@ -42,8 +42,6 @@ mod dims;
 mod executor;
 #[cfg(test)]
 mod executor_tests;
-#[cfg(test)]
-mod export_tests;
 pub mod gate;
 #[cfg(test)]
 mod geometry_tests;
@@ -106,7 +104,6 @@ use crate::family::mem::paging_plan;
 mod paging_plan_tests;
 #[cfg(test)]
 mod paging_state_tests;
-mod paging_store;
 #[cfg(test)]
 mod paging_store_tests;
 mod pinned;
@@ -126,12 +123,8 @@ mod prefill_plan_tests;
 mod prefill_step_device_tests;
 #[cfg(test)]
 mod prefill_tests;
-mod prefix;
 #[cfg(test)]
 mod prefix_device_tests;
-mod prefix_shape;
-#[cfg(test)]
-mod prefix_tests;
 #[cfg(test)]
 mod r5_fmt;
 mod resources;
@@ -141,7 +134,7 @@ mod resources_tests;
 mod routed_device_tests;
 #[cfg(test)]
 mod router_tests;
-use crate::family::decode_step::{readback, run_report, verdict};
+use crate::family::decode_step::{paging_store, prefix, readback, run_report, state, verdict};
 #[cfg(test)]
 mod peer_payload_tests;
 mod rules;
@@ -165,7 +158,6 @@ mod start_health_tests;
 mod start_pins;
 #[cfg(test)]
 mod start_tests;
-mod state;
 mod step;
 mod step_ops;
 #[cfg(test)]

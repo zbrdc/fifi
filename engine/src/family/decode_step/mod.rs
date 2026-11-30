@@ -35,6 +35,12 @@ pub(crate) mod draw;
     reason = "accessors that only the Flash-Next step and the tests reach until the shared resident step replaces both steppers"
 )]
 pub(crate) mod mixer_geometry;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(in crate::family) mod paging_store;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(in crate::family) mod prefix;
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod prefix_tests;
 pub(crate) mod readback;
 #[cfg(test)]
 mod readback_tests;
@@ -48,9 +54,11 @@ pub(crate) mod run_report_tests;
 )]
 pub(crate) mod shard;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(in crate::family) mod state;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(
     dead_code,
-    reason = "accessors that only the Flash-Next step and the tests reach until the shared resident step replaces both steppers"
+    reason = "accessors that only the specialist CUDA steps and tests reach"
 )]
 pub(crate) mod state_layout;
 pub(crate) mod verdict;

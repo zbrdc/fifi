@@ -465,14 +465,20 @@ impl PrefixPinPool {
 mod tests {
     use super::*;
     use crate::family::{
+        QWEN3_6_35B_A3B,
+        decode_step::prefix::CudaPrefillPath,
+        gguf_model::Inventory,
+        host_shape::HostShape,
         project::cuda::WeightLayout,
-        qwen::qwen36::cuda::{
-            common_tests,
-            dims::{KvMode, StepOptions},
-            prefix::CudaPrefillPath,
-        },
         session::{DecodeSession, PrefixSlot, SaveKind, StoreLimits, TokenStepper},
+        step_dims::{KvMode, StepDims, StepOptions},
     };
+
+    fn test_dims() -> StepDims {
+        let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, 64).expect("shape");
+        let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).expect("inventory");
+        StepDims::new(&shape, &inventory).expect("dims")
+    }
 
     #[test]
     #[ignore = "requires native CUDA; run explicitly under the GPU lease"]
@@ -497,8 +503,7 @@ mod tests {
                     tiered: None,
                     layout: WeightLayout::Native,
                 };
-                let mut state =
-                    ResidentState::allocate(&ctx, &stream, &common_tests::dims(), &options)?;
+                let mut state = ResidentState::allocate(&ctx, &stream, &test_dims(), &options)?;
                 let mut pool = PrefixPinPool::new(&ctx, state.layout, 2)?;
                 let mut snapshots = Vec::new();
                 for (tokens, byte) in [(4, 7u8), (8, 29u8)] {
@@ -614,8 +619,7 @@ mod tests {
                     tiered: None,
                     layout: WeightLayout::Native,
                 };
-                let mut state =
-                    ResidentState::allocate(&ctx, &stream, &common_tests::dims(), &options)?;
+                let mut state = ResidentState::allocate(&ctx, &stream, &test_dims(), &options)?;
                 let mut pool = PrefixPinPool::new(&ctx, state.layout, 2)?;
                 let mut slot = PrefixSlot::with_limits(StoreLimits {
                     roots: 0,
@@ -791,8 +795,7 @@ mod tests {
                         tiered: None,
                         layout: WeightLayout::Native,
                     };
-                    let mut state =
-                        ResidentState::allocate(&ctx, &stream, &common_tests::dims(), &options)?;
+                    let mut state = ResidentState::allocate(&ctx, &stream, &test_dims(), &options)?;
                     let mut pool = PrefixPinPool::new(&ctx, state.layout, 2)?;
                     let mut store = PrefixSlot::with_limits(StoreLimits {
                         roots: 0,
@@ -838,12 +841,8 @@ mod tests {
                         pool.generations[first_slot] += 1;
                     }
                     let other = if case == "other-source" {
-                        let mut foreign = ResidentState::allocate(
-                            &ctx,
-                            &stream,
-                            &common_tests::dims(),
-                            &options,
-                        )?;
+                        let mut foreign =
+                            ResidentState::allocate(&ctx, &stream, &test_dims(), &options)?;
                         foreign.book.finish_overwrite(4);
                         assert!(
                             !pool.can_recycle(&stream, &foreign, store.snapshots().next().unwrap()),
@@ -1113,8 +1112,7 @@ mod tests {
                     tiered: None,
                     layout: WeightLayout::Native,
                 };
-                let state =
-                    ResidentState::allocate(&ctx, &stream, &common_tests::dims(), &options)?;
+                let state = ResidentState::allocate(&ctx, &stream, &test_dims(), &options)?;
                 for retained in [0, MAX_RETAINED + 1] {
                     require(
                         matches!(
@@ -1228,8 +1226,8 @@ mod tests {
                 tiered: None,
                 layout: WeightLayout::Native,
             };
-            let mut state = ResidentState::allocate(&ctx, &stream, &common_tests::dims(), &options)
-                .expect("state");
+            let mut state =
+                ResidentState::allocate(&ctx, &stream, &test_dims(), &options).expect("state");
             let mut pool = PrefixPinPool::new(&ctx, state.layout, 2).expect("pool");
             let original = vec![17u8; pool.delta_bytes];
             state.delta.write_at(&stream, 0, &original).expect("delta");
@@ -1325,9 +1323,9 @@ mod tests {
     #[ignore = "requires native CUDA; run explicitly under the GPU lease"]
     fn a_pinned_entry_survives_the_disk_cache_byte_exact_in_both_kv_formats() {
         use crate::family::{
+            decode_step::state_layout::entry_slab,
             expert_bank::disk_store::DiskMiss,
             kv_disk::{Capture, FamilyContract, KvDisk, LoadIdentity, Push, WriteSpec},
-            qwen::qwen36::cuda::prefix_shape::entry_slab,
         };
         let ctx = CudaContext::new().expect("native CUDA context");
         let stream = ctx.stream().expect("stream");
@@ -1347,8 +1345,8 @@ mod tests {
                 tiered: None,
                 layout: WeightLayout::Native,
             };
-            let mut state = ResidentState::allocate(&ctx, &stream, &common_tests::dims(), &options)
-                .expect("state");
+            let mut state =
+                ResidentState::allocate(&ctx, &stream, &test_dims(), &options).expect("state");
             let mut pool = PrefixPinPool::new(&ctx, state.layout, 2).expect("pool");
             let kv_len = state.resident_kv().unwrap().bytes();
             let delta_len = pool.delta_bytes;

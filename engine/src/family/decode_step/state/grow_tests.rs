@@ -3,13 +3,13 @@
 //! (the DeltaNet state and every layer's cache prefix) of the state before and after growth, for
 //! both cache forms, and that the grown state takes a further import and growth.
 
-use super::super::dims::{KvMode, StepDims, StepOptions};
 use super::ResidentState;
 use super::export::{DeltaExport, ExportedState, KvExport, plane_sizes};
 use crate::EngError;
 use crate::family::decode_step::state_layout::{Plane, StateLayout};
+use crate::family::host_shape::HostShape;
 use crate::family::project::cuda::WeightLayout;
-use crate::family::qwen::qwen36::host::HostShape;
+use crate::family::step_dims::{KvMode, StepDims, StepOptions};
 use crate::family::{QWEN3_6_35B_A3B, gguf_model::Inventory};
 use crate::kernels::cuda::{CudaContext, device_present};
 

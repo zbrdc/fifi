@@ -499,8 +499,7 @@ impl CardSession {
     #[cfg(test)]
     pub(super) fn export_states_for_test(
         &self,
-    ) -> Result<Vec<crate::family::qwen::qwen36::cuda::state::export::ExportedState>, EngError>
-    {
+    ) -> Result<Vec<crate::family::decode_step::state::export::ExportedState>, EngError> {
         self.sequence
             .states
             .iter()

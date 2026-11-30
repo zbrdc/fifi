@@ -1,17 +1,14 @@
 //! Prefix admission and validation must refuse before state mutation or native enqueue.
-use super::super::{
-    common_tests::dims,
-    dims::KvMode,
-    paging_cow_tests::{read_loaded, write_loaded},
-    paging_store::PageId,
-};
+use super::super::paging_store::PageId;
 use super::{
     ResidentState,
     paged_prefix_tests::{
-        delta_matches, fill_delta, options, pages, seeded_state, snapshot_budget,
+        delta_matches, dims, fill_delta, options, pages, read_loaded, seeded_state,
+        snapshot_budget, write_loaded,
     },
 };
 use crate::family::graph_state::book::Health;
+use crate::family::step_dims::KvMode;
 use crate::{
     EngError,
     kernels::cuda::{CapturePlan, CudaContext, device_present},

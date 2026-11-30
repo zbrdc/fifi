@@ -6,9 +6,9 @@
 //! head, and the DeltaNet state, from the old planes into the new ones on the owning stream. The
 //! old state is released when the caller replaces it, after the copies, which the free orders.
 
-use super::super::dims::{StepDims, StepOptions};
 use super::{ResidentState, export::IMPORT_REWRITES_WORDS};
 use crate::family::graph_state::book::Health;
+use crate::family::step_dims::{StepDims, StepOptions};
 use crate::{
     EngError,
     kernels::cuda::{CudaContext, DeviceStream},
@@ -39,7 +39,14 @@ impl ResidentState {
             )));
         }
         let old_kv = self.resident_kv()?;
-        let mut grown = Self::allocate(ctx, stream, dims, options)?;
+        let mut grown = Self::allocate_with_kv_heads_tagged(
+            self.identity.layout,
+            ctx,
+            stream,
+            dims,
+            options,
+            self.layout.kv.kv_heads,
+        )?;
         if !grown.layout.same_form(&self.layout) {
             return Err(EngError::BadRequest(
                 "a grown state must keep the cache form".to_owned(),

@@ -12,13 +12,13 @@
 //! below never unwind through a live backend.
 use crate::family::graph_state::book::Health;
 
-use super::super::dims::{KvMode, StepDims, StepOptions};
 use super::ResidentState;
 use crate::EngError;
 use crate::family::decode_step::state_layout::{DeltaPool, KvPool, Plane, StateLayout};
+use crate::family::host_shape::HostShape;
 use crate::family::project::cuda::WeightLayout;
-use crate::family::qwen::qwen36::host::HostShape;
 use crate::family::state_words::Word;
+use crate::family::step_dims::{KvMode, StepDims, StepOptions};
 use crate::family::{QWEN3_6_35B_A3B, gguf_model::Inventory};
 use crate::kernels::cuda::device_present;
 use crate::kernels::cuda::{CudaContext, DeviceStream};

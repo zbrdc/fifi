@@ -26,6 +26,7 @@
 //! word and pair before accepting the token.
 
 use crate::EngError;
+use crate::family::decode_step::state::{ResidentState, StepField};
 use crate::family::exl3::launch::RouteBufs;
 use crate::family::qwen::qwen36::cuda::card_block::{run_card_block, run_card_moe_block};
 use crate::family::qwen::qwen36::cuda::card_router_trace::RouterTrace;
@@ -35,7 +36,6 @@ use crate::family::qwen::qwen36::cuda::mixer_ops::CardOp;
 use crate::family::qwen::qwen36::cuda::moe::{
     CardMoeOp, ExpertBufs, MoeBuffers, MoeLayerWeights, Packs, moe_sequence_card,
 };
-use crate::family::qwen::qwen36::cuda::state::{ResidentState, StepField};
 use crate::family::qwen::qwen36::cuda::step_ops::{final_resid, resid_in, resid_out};
 use crate::family::qwen::qwen36::cuda::step_plan::Slot;
 use crate::family::state_words::Word;

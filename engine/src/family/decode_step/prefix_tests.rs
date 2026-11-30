@@ -1,14 +1,14 @@
 //! CPU tests of the pure prefix helpers: the pinned host-byte charge of an entry in both KV
 //! modes and its refusal on an absurd count. The device round trips are `prefix_device_tests.rs`.
-use super::super::host::HostShape;
-use super::dims::{KvMode, StepDims, StepOptions};
 use super::prefix::{CheckpointPayload, CudaSavedPrefix, entry_bytes};
 use super::state::{
     StateIdentity,
     export::{DeltaExport, ExportedState, KvExport, plane_sizes},
 };
 use crate::family::decode_step::state_layout::StateLayout;
+use crate::family::host_shape::HostShape;
 use crate::family::project::cuda::WeightLayout;
+use crate::family::step_dims::{KvMode, StepDims, StepOptions};
 use crate::family::{QWEN3_6_35B_A3B, gguf_model::Inventory};
 
 fn dims() -> StepDims {
@@ -166,4 +166,126 @@ fn the_save_decision_admits_at_the_boundary_and_skips_with_a_line() {
     // A shortfall skips; the boundary admits.
     assert!(!admit_or_log(10, 9));
     assert!(admit_or_log(10, 10));
+}
+
+#[test]
+fn second_tiered_entry_requires_its_full_key_and_payload_and_host_headroom() {
+    use super::prefix::{HOST_HEADROOM, second_tiered_entry_refusal};
+    let capacity = 128;
+    let payload = 1024;
+    let entry = payload + (capacity + 1) * size_of::<u32>();
+    let available = 2 * entry + HOST_HEADROOM;
+    let fits = |budget: usize, free: Option<usize>| {
+        second_tiered_entry_refusal(payload, capacity, budget, free).is_none()
+    };
+    assert!(fits(entry, Some(available)));
+    assert_eq!(
+        second_tiered_entry_refusal(payload, capacity, entry - 1, Some(available)),
+        Some("the extra budget is below the entry size")
+    );
+    assert_eq!(
+        second_tiered_entry_refusal(payload, capacity, entry, Some(available - 1)),
+        Some("available host memory is below two entries plus headroom")
+    );
+    assert_eq!(
+        second_tiered_entry_refusal(payload, capacity, entry, None),
+        Some("available host memory is below two entries plus headroom")
+    );
+    assert_eq!(
+        second_tiered_entry_refusal(0, capacity, entry, Some(available)),
+        Some("the checkpoint payload is zero")
+    );
+    assert!(!fits(entry - 1, Some(available)));
+    assert!(!fits(entry, Some(available - 1)));
+    assert!(!fits(entry, None));
+    for (bytes, tokens) in [
+        (0, 1),
+        (usize::MAX, 1),
+        (usize::MAX / 2, 1),
+        (1, usize::MAX),
+    ] {
+        assert!(second_tiered_entry_refusal(bytes, tokens, usize::MAX, Some(usize::MAX)).is_some());
+    }
+}
+
+#[test]
+fn pin_admission_and_default_pin_bytes_honor_staging_headroom_and_cap() {
+    use super::prefix::{HOST_HEADROOM, byte_limit, default_pin_bytes, planned_entries};
+    use super::state::pinned::{MAX_RETAINED, PrefixPinPool};
+    use crate::EngError;
+    use std::ffi::OsStr;
+
+    let size = 1024;
+    let limit = 3 * size;
+    for available in [HOST_HEADROOM + 2 * size, HOST_HEADROOM + limit - 1] {
+        assert_eq!(planned_entries(size, limit, Some(available)), 1);
+    }
+    assert_eq!(
+        planned_entries(size, limit, Some(HOST_HEADROOM + 2 * size - 1)),
+        0
+    );
+
+    let full = (MAX_RETAINED + 1) * size;
+    for (available, expected) in [
+        (None, 0),
+        (Some(0), 0),
+        (Some(2 * size), size),
+        (Some(2 * full), full),
+        (Some(usize::MAX), full),
+    ] {
+        assert_eq!(default_pin_bytes(size, available), expected);
+    }
+    assert_eq!(default_pin_bytes(0, Some(usize::MAX)), 0);
+
+    const GIB: usize = 1 << 30;
+    let served = 736_952_320;
+    let host = Some(50 * GIB);
+    assert_eq!(
+        planned_entries(served, default_pin_bytes(served, host), host),
+        MAX_RETAINED
+    );
+    assert_eq!(
+        planned_entries(5 * GIB, default_pin_bytes(5 * GIB, host), host),
+        4
+    );
+
+    let d = dims();
+    let mut saw_padding = false;
+    for mode in [KvMode::Fp16, KvMode::Int8G32] {
+        for slots in [1, 3] {
+            let opts = StepOptions {
+                kv_mode: mode,
+                context_tokens: 17,
+                delta_slots: slots,
+                forked_experts: false,
+                tiered: None,
+                layout: WeightLayout::Native,
+            };
+            let layout = StateLayout::new(&d, &opts).unwrap();
+            let bytes = PrefixPinPool::checkpoint_bytes(&layout).unwrap();
+            assert_eq!(bytes, layout.delta.total / slots + layout.kv.total);
+            let payload = entry_bytes(&layout, 17).unwrap();
+            assert!(bytes >= payload);
+            saw_padding |= bytes > payload;
+            let mut invalid = layout;
+            invalid.delta.slots = 0;
+            assert!(PrefixPinPool::checkpoint_bytes(&invalid).is_err());
+            invalid.delta.slots = 1;
+            invalid.delta.total = usize::MAX;
+            assert!(matches!(
+                PrefixPinPool::checkpoint_bytes(&invalid),
+                Err(EngError::MemoryPlan(_))
+            ));
+        }
+    }
+    assert!(saw_padding);
+
+    assert_eq!(byte_limit("PIN_BYTES_TEST", None), Ok(None));
+    assert_eq!(
+        byte_limit("PIN_BYTES_TEST", Some(OsStr::new(" 1024 "))),
+        Ok(Some(1024))
+    );
+    for value in ["", "-1", "1KiB", "garbage"] {
+        assert!(byte_limit("PIN_BYTES_TEST", Some(OsStr::new(value))).is_err());
+    }
 }

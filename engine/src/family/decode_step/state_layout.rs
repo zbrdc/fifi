@@ -55,15 +55,15 @@
 //!
 //! Sizing is per component, and the DeltaNet pool is indexed by slot.
 
+use crate::family::kv_disk::{ObjectRole, Run, SlabLayout};
+use crate::family::state_words::{STATE_ALIGN, Word};
+use crate::family::step::layout::{FIXED_STATE_KIND, StepStateLayout};
 use crate::family::step_dims::{KvMode, StepDims, StepOptions};
 use crate::{
     EngError,
     family::{AttentionKind, kv_format::KvRowShape},
 };
 
-/// Offsets inside a state pool are multiples of this many bytes (the `cudaMalloc` alignment, as
-/// in the arena planner). The shared words contract owns the constant.
-use crate::family::state_words::STATE_ALIGN;
 /// Values per fp16 scale in the `Int8G32` format.
 pub(crate) const KV8_GROUP: usize = 32;
 const HALF: usize = 2;
@@ -103,23 +103,42 @@ pub(crate) struct DeltaPool {
 
 impl DeltaPool {
     pub(crate) fn new(dims: &StepDims, slots: usize) -> Result<Self, EngError> {
+        if slots == 0 {
+            return Err(EngError::BadRequest(
+                "state layout: zero DeltaNet slots".to_owned(),
+            ));
+        }
         let d = &dims.shape.delta;
         let layers = dims.layers_of(AttentionKind::DeltaNet);
         let rec_values = mul(mul(d.value_heads, d.key_dim)?, d.value_dim)?;
         let conv_values = mul(d.conv_kernel - 1, d.conv_dim())?;
-        let rec_region = aligned(mul(rec_values, size_of::<f32>())?)?;
-        let conv_region = aligned(mul(conv_values, size_of::<f32>())?)?;
+        // Validate canonical recurrent geometry and 32-bit CUDA index bounds through StepStateLayout.
+        let canonical = StepStateLayout::builder(1)
+            .align(STATE_ALIGN)
+            .batch_slots(slots)
+            .recurrent(layers, conv_values, rec_values)
+            .finalize()?;
+        let rec = canonical.recurrent();
+        let rec_region = aligned(rec.record_slot_bytes)?;
+        let conv_region = aligned(rec.ring_slot_bytes)?;
         let layer_stride = add(rec_region, conv_region)?;
-        let total = mul(mul(layer_stride, layers)?, slots)?;
+        let total = mul(mul(layer_stride, rec.slots)?, slots)?;
         Ok(Self {
             slots,
-            layers,
-            rec_values,
-            conv_values,
+            layers: rec.slots,
+            rec_values: rec.record_floats,
+            conv_values: rec.ring_floats,
             rec_region,
             layer_stride,
             total,
         })
+    }
+
+    /// Bytes of one DeltaNet slot across all recurrent layers.
+    pub(crate) fn slot_bytes(&self) -> Result<usize, EngError> {
+        self.total
+            .checked_div(self.slots)
+            .ok_or_else(|| EngError::BadRequest("state layout: zero DeltaNet slots".to_owned()))
     }
 
     fn base(&self, slot: usize, ordinal: usize) -> Result<usize, EngError> {
@@ -158,6 +177,9 @@ pub(crate) struct CopyRange {
 }
 
 /// The KV pool: `[attention layer][K | K scales | V | V scales]`, sized for `capacity` positions.
+///
+/// Projected directly from canonical [`StepStateLayout`] uniform attention visits so specialist
+/// CUDA pools and `family::step` share a single KV geometry and `SlabLayout` persistence authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KvPool {
     pub(crate) mode: KvMode,
@@ -179,6 +201,22 @@ impl KvPool {
             && self.layers == other.layers
             && self.kv_heads == other.kv_heads
             && self.head_dim == other.head_dim
+    }
+
+    /// Canonical [`StepStateLayout`] describing this KV pool's attention visits.
+    pub(crate) fn canonical_kv_layout(&self) -> Result<StepStateLayout, EngError> {
+        StepStateLayout::builder(self.capacity)
+            .align(STATE_ALIGN)
+            .attention_uniform(
+                self.layers,
+                self.mode.format(),
+                KvRowShape {
+                    heads_kv: self.kv_heads as u64,
+                    head_dim: self.head_dim as u64,
+                },
+                None,
+            )
+            .finalize()
     }
 
     pub(crate) fn new(dims: &StepDims, mode: KvMode, capacity: usize) -> Result<Self, EngError> {
@@ -206,22 +244,52 @@ impl KvPool {
                 a.heads_kv
             )));
         }
-        let values = mul(mul(capacity, kv_heads)?, a.head_dim)?;
-        let (plane, scale) = match mode {
-            KvMode::Fp16 => (mul(values, HALF)?, 0),
-            KvMode::Int8G32 => {
-                if !a.head_dim.is_multiple_of(KV8_GROUP) {
-                    return Err(EngError::Checkpoint(format!(
-                        "state layout: head_dim {} is not a multiple of {KV8_GROUP}",
-                        a.head_dim
-                    )));
-                }
-                (values, mul(values / KV8_GROUP, HALF)?)
-            }
-        };
-        let (plane_bytes, scale_bytes) = (aligned(plane)?, aligned(scale)?);
-        let layer_stride = mul(add(plane_bytes, scale_bytes)?, 2)?;
+        if mode == KvMode::Int8G32 && !a.head_dim.is_multiple_of(KV8_GROUP) {
+            return Err(EngError::Checkpoint(format!(
+                "state layout: head_dim {} is not a multiple of {KV8_GROUP}",
+                a.head_dim
+            )));
+        }
         let layers = dims.layers_of(AttentionKind::Full);
+        let row_shape = KvRowShape {
+            heads_kv: kv_heads as u64,
+            head_dim: a.head_dim as u64,
+        };
+        let (plane_bytes, scale_bytes, layer_stride, total) = if capacity <= i32::MAX as usize {
+            let canonical = StepStateLayout::builder(capacity)
+                .align(STATE_ALIGN)
+                .attention_uniform(1.max(layers), mode.format(), row_shape, None)
+                .finalize()?;
+            let visit = &canonical.attention()[0];
+            let total = if layers == 0 {
+                0
+            } else {
+                canonical.kv_slab_bytes()
+            };
+            (
+                visit.k_codes.aligned_bytes,
+                visit.k_scales.aligned_bytes,
+                visit.slab_layer_bytes,
+                total,
+            )
+        } else {
+            // Preserve 64-bit demand computation for `u32::MAX` admission probes while still
+            // taking per-row payload/scale widths from canonical StepStateLayout.
+            let unit = StepStateLayout::builder(1)
+                .align(STATE_ALIGN)
+                .attention_uniform(1, mode.format(), row_shape, None)
+                .finalize()?;
+            let visit = &unit.attention()[0];
+            let plane_bytes = aligned(mul(capacity, visit.k_payload_bytes_per_row)?)?;
+            let scale_bytes = aligned(mul(capacity, visit.k_scale_bytes_per_row)?)?;
+            let layer_stride = mul(add(plane_bytes, scale_bytes)?, 2)?;
+            (
+                plane_bytes,
+                scale_bytes,
+                layer_stride,
+                mul(layer_stride, layers)?,
+            )
+        };
         Ok(Self {
             mode,
             capacity,
@@ -231,7 +299,7 @@ impl KvPool {
             plane_bytes,
             scale_bytes,
             layer_stride,
-            total: mul(layer_stride, layers)?,
+            total,
         })
     }
 
@@ -252,16 +320,19 @@ impl KvPool {
     /// KV bytes for one position over all attention layers (exact, not rounded to the alignment).
     pub(crate) fn bytes_per_token(dims: &StepDims, mode: KvMode) -> Result<usize, EngError> {
         let a = &dims.shape.attn;
-        // The per-layer K/V bytes are the shared arithmetic; the layer count is this
-        // family's geometry. One behavior change beyond any caller: the shared form
-        // refuses a head_dim that is not a multiple of the group, where the old divide
-        // truncated silently.
-        let per_layer = usize::try_from(mode.format().layer_position_bytes(KvRowShape {
-            heads_kv: a.heads_kv as u64,
-            head_dim: a.head_dim as u64,
-        })?)
-        .map_err(|_| overflow())?;
-        mul(per_layer, dims.layers_of(AttentionKind::Full))
+        let canonical = StepStateLayout::builder(1)
+            .align(STATE_ALIGN)
+            .attention_uniform(
+                dims.layers_of(AttentionKind::Full),
+                mode.format(),
+                KvRowShape {
+                    heads_kv: a.heads_kv as u64,
+                    head_dim: a.head_dim as u64,
+                },
+                None,
+            )
+            .finalize()?;
+        usize::try_from(canonical.kv_bytes_per_position()?).map_err(|_| overflow())
     }
 
     fn plane_start(&self, ordinal: usize, plane: Plane) -> Result<usize, EngError> {
@@ -381,11 +452,77 @@ impl StateLayout {
         self.delta == other.delta && self.words == other.words && self.kv.same_form(&other.kv)
     }
 
+    /// Canonical [`StepStateLayout`] describing this specialist state's recurrent and attention
+    /// geometry under `family::step::layout`.
+    pub(crate) fn canonical_step_layout(&self) -> Result<StepStateLayout, EngError> {
+        let mut builder = StepStateLayout::builder(self.kv.capacity)
+            .align(STATE_ALIGN)
+            .batch_slots(self.delta.slots);
+        if self.delta.layers > 0 {
+            builder = builder.recurrent(
+                self.delta.layers,
+                self.delta.conv_values,
+                self.delta.rec_values,
+            );
+        }
+        builder
+            .attention_uniform(
+                self.kv.layers,
+                self.kv.mode.format(),
+                KvRowShape {
+                    heads_kv: self.kv.kv_heads as u64,
+                    head_dim: self.kv.head_dim as u64,
+                },
+                None,
+            )
+            .finalize()
+    }
+
     /// Device bytes of the pools and the words, the state term of the admission sum. The decode
     /// arena (`StepPlan::arena_bytes`), the workspace (`Admission`) and a prefill arena are
     /// separate terms.
     pub(crate) fn bytes(&self) -> Result<usize, EngError> {
         add(add(self.delta.total, self.kv.total)?, self.words.total)
+    }
+
+    /// Persistence [`SlabLayout`] of `positions` committed rows in a pinned specialist slab
+    /// (`[slot 0 of DeltaPool | KvPool]`).
+    ///
+    /// Object 0 is [`ObjectRole::FixedState`] (`"deltanet"`), followed by one [`ObjectRole::Pages`]
+    /// object per attention layer derived directly from canonical [`StepStateLayout::slab_layout`]
+    /// so object byte lengths are independent of the process KV capacity.
+    pub(crate) fn entry_slab(&self, positions: usize) -> Result<SlabLayout, EngError> {
+        let delta_bytes = self
+            .delta
+            .total
+            .checked_div(self.delta.slots)
+            .ok_or_else(|| EngError::BadRequest("kv disk: zero DeltaNet slots".into()))?;
+        if positions > self.kv.capacity {
+            return Err(EngError::BadRequest(format!(
+                "state layout: {positions} positions exceed the capacity {}",
+                self.kv.capacity
+            )));
+        }
+        let kv_slab = self.kv.canonical_kv_layout()?.slab_layout(positions)?;
+        let mut objects = Vec::with_capacity(1 + kv_slab.objects.len());
+        let mut roles = Vec::with_capacity(1 + kv_slab.roles.len());
+        objects.push(vec![Run {
+            slab: 0,
+            bytes: delta_bytes,
+        }]);
+        roles.push(ObjectRole::FixedState {
+            kind: FIXED_STATE_KIND,
+        });
+        for (mut runs, role) in kv_slab.objects.into_iter().zip(kv_slab.roles) {
+            for run in &mut runs {
+                run.slab = delta_bytes
+                    .checked_add(run.slab)
+                    .ok_or_else(|| EngError::BadRequest("kv disk: offset overflows".into()))?;
+            }
+            objects.push(runs);
+            roles.push(role);
+        }
+        Ok(SlabLayout { objects, roles })
     }
 
     pub(crate) fn new(dims: &StepDims, options: &StepOptions) -> Result<Self, EngError> {
@@ -413,4 +550,134 @@ impl StateLayout {
     }
 }
 
-use crate::family::state_words::Word;
+/// Free-function alias for [`StateLayout::entry_slab`].
+pub(crate) fn entry_slab(layout: &StateLayout, positions: usize) -> Result<SlabLayout, EngError> {
+    layout.entry_slab(positions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::family::{
+        QWEN3_6_35B_A3B, gguf_model::Inventory, host_shape::HostShape, project::cuda::WeightLayout,
+    };
+
+    fn real_dims() -> StepDims {
+        let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, 64).expect("real shape");
+        let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).expect("inventory");
+        StepDims::new(&shape, &inventory).expect("dims")
+    }
+
+    fn opts(mode: KvMode, context_tokens: usize, delta_slots: usize) -> StepOptions {
+        StepOptions {
+            kv_mode: mode,
+            context_tokens,
+            delta_slots,
+            forked_experts: false,
+            tiered: None,
+            layout: WeightLayout::Native,
+        }
+    }
+
+    #[test]
+    fn specialist_kv_pool_matches_canonical_step_state_layout_across_modes_and_slices() {
+        let dims = real_dims();
+        for mode in [KvMode::Fp16, KvMode::Int8G32] {
+            for capacity in [17usize, 1_001, 16_384] {
+                for heads in [1usize, dims.shape.attn.heads_kv] {
+                    let layout =
+                        StateLayout::new_with_kv_heads(&dims, &opts(mode, capacity, 2), heads)
+                            .unwrap();
+                    let canonical_kv = layout.kv.canonical_kv_layout().unwrap();
+                    let canonical_full = layout.canonical_step_layout().unwrap();
+                    assert_eq!(canonical_full.rows(), capacity);
+                    assert_eq!(canonical_full.batch_slots(), 2);
+                    assert_eq!(canonical_full.recurrent().slots, layout.delta.layers);
+                    assert_eq!(
+                        canonical_full.recurrent().ring_floats,
+                        layout.delta.conv_values
+                    );
+                    assert_eq!(
+                        canonical_full.recurrent().record_floats,
+                        layout.delta.rec_values
+                    );
+                    assert_eq!(canonical_kv.kv_slab_bytes(), layout.kv.total);
+                    assert_eq!(canonical_full.kv_slab_bytes(), layout.kv.total);
+
+                    for (layer, visit) in canonical_kv.attention().iter().enumerate() {
+                        assert_eq!(visit.slab_layer_bytes, layout.kv.layer_stride());
+                        assert_eq!(
+                            layout.kv.plane_extent(layer, Plane::K).unwrap(),
+                            (visit.k_codes.offset, visit.k_codes.aligned_bytes)
+                        );
+                        assert_eq!(
+                            layout.kv.plane_extent(layer, Plane::KScales).unwrap(),
+                            (visit.k_scales.offset, visit.k_scales.aligned_bytes)
+                        );
+                        assert_eq!(
+                            layout.kv.plane_extent(layer, Plane::V).unwrap(),
+                            (visit.v_codes.offset, visit.v_codes.aligned_bytes)
+                        );
+                        assert_eq!(
+                            layout.kv.plane_extent(layer, Plane::VScales).unwrap(),
+                            (visit.v_scales.offset, visit.v_scales.aligned_bytes)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entry_slab_is_capacity_independent_and_matches_prefix_ranges() {
+        let dims = real_dims();
+        for mode in [KvMode::Fp16, KvMode::Int8G32] {
+            let mut sizes = Vec::new();
+            for capacity in [2_048usize, 4_096] {
+                let layout = StateLayout::new(&dims, &opts(mode, capacity, 1)).unwrap();
+                let shape = entry_slab(&layout, 1_500).unwrap();
+                let delta_bytes = layout.delta.slot_bytes().unwrap();
+                let slab = delta_bytes + layout.kv.total;
+                let mut runs = shape.flat();
+                runs.sort_by_key(|run| run.slab);
+                for pair in runs.windows(2) {
+                    assert!(
+                        pair[0].slab + pair[0].bytes <= pair[1].slab,
+                        "{mode:?} overlap"
+                    );
+                }
+                let last = runs.last().unwrap();
+                assert!(last.slab + last.bytes <= slab, "{mode:?} escapes the slab");
+                assert_eq!(shape.objects.len(), 1 + layout.kv.layers);
+                assert_eq!(
+                    shape.roles[0],
+                    ObjectRole::FixedState {
+                        kind: FIXED_STATE_KIND
+                    }
+                );
+                assert!(shape.roles[1..].iter().all(|&r| r == ObjectRole::Pages));
+                for layer in 0..layout.kv.layers {
+                    let expected: Vec<(usize, usize)> = layout
+                        .kv
+                        .prefix_ranges(layer, 1_500)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|r| r.bytes > 0)
+                        .map(|r| (delta_bytes + r.device_offset, r.bytes))
+                        .collect();
+                    let actual: Vec<(usize, usize)> = shape.objects[1 + layer]
+                        .iter()
+                        .map(|r| (r.slab, r.bytes))
+                        .collect();
+                    assert_eq!(actual, expected, "{mode:?} layer {layer} runs drifted");
+                }
+                sizes.push(shape.object_bytes());
+            }
+            assert_eq!(
+                sizes[0], sizes[1],
+                "{mode:?}: objects depend on the capacity"
+            );
+            assert!(sizes[0].iter().all(|&bytes| bytes > 0));
+        }
+    }
+}

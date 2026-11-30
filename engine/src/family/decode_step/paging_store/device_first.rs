@@ -1,11 +1,11 @@
 //! Budgeted native KV caching and immutable host spill for eager sessions.
 
-use super::super::{
-    dims::{KvMode, StepDims},
-    paging_plan::{PagingPlan, sized},
-};
 use super::{PageAttention, PageId, PageToken, TransferSlot, backing::SpillBacking};
-use crate::family::decode_step::state_layout::{KvPool, Plane};
+use crate::family::{
+    decode_step::state_layout::{KvPool, Plane},
+    mem::paging_plan::{PagingPlan, sized},
+    step_dims::{KvMode, StepDims},
+};
 use crate::{
     EngError,
     kernels::cuda::{
@@ -24,7 +24,7 @@ use crate::{
 use std::{cell::RefCell, mem::size_of};
 
 #[derive(Clone)]
-pub(in super::super) struct DeviceCachePlan {
+pub(crate) struct DeviceCachePlan {
     paging: PagingPlan,
     pool: KvPool,
     cached_groups: usize,
@@ -33,7 +33,7 @@ pub(in super::super) struct DeviceCachePlan {
 
 impl DeviceCachePlan {
     /// The device budget excludes fixed state, staging, attention scratch and headroom.
-    pub(in super::super) fn new(
+    pub(crate) fn new(
         dims: &StepDims,
         capacity: usize,
         device_budget: usize,
@@ -67,18 +67,14 @@ impl DeviceCachePlan {
         Ok(plan)
     }
 
-    pub(in super::super) fn rows(&self) -> usize {
+    pub(crate) fn rows(&self) -> usize {
         self.pool.capacity
     }
-    pub(in super::super) fn host_limit(&self) -> usize {
+    pub(crate) fn host_limit(&self) -> usize {
         self.host_limit
     }
 
-    pub(in super::super) fn check_geometry(
-        &self,
-        dims: &StepDims,
-        capacity: usize,
-    ) -> Result<(), EngError> {
+    pub(crate) fn check_geometry(&self, dims: &StepDims, capacity: usize) -> Result<(), EngError> {
         if capacity != self.paging.capacity
             || self.pool != KvPool::new(dims, KvMode::Int8G32, self.pool.capacity)?
         {
@@ -113,18 +109,18 @@ impl DeviceCachePlan {
         )?))
     }
 
-    pub(in super::super) fn device_bytes(&self) -> Result<usize, EngError> {
+    pub(crate) fn device_bytes(&self) -> Result<usize, EngError> {
         sized(self.pool.total.checked_add(self.paging.device_bytes))
     }
 }
 
-pub(in super::super) struct CachedAttention<'a> {
-    pub(in super::super) page: PageAttention<'a>,
-    pub(in super::super) kv_len: crate::kernels::cuda::DeviceRange<'a>,
+pub(crate) struct CachedAttention<'a> {
+    pub(crate) page: PageAttention<'a>,
+    pub(crate) kv_len: crate::kernels::cuda::DeviceRange<'a>,
 }
 
 /// Budgeted ring cache with immutable host spill and one ordered stream.
-pub(in super::super) struct DeviceFirstKv {
+pub(crate) struct DeviceFirstKv {
     cache: DeviceBuffer,
     slots: [TransferSlot; 2],
     backing: SpillBacking,
@@ -134,7 +130,7 @@ pub(in super::super) struct DeviceFirstKv {
 }
 
 impl DeviceFirstKv {
-    pub(in super::super) fn allocate(
+    pub(crate) fn allocate(
         context: &CudaContext,
         stream: &DeviceStream,
         plan: &DeviceCachePlan,
@@ -268,7 +264,7 @@ impl DeviceFirstKv {
         self.backing.publish(index, replacement)
     }
 
-    pub(in super::super) fn append(
+    pub(crate) fn append(
         &mut self,
         context: &CudaContext,
         stream: &DeviceStream,
@@ -351,7 +347,7 @@ impl DeviceFirstKv {
         })
     }
 
-    pub(in super::super) fn attend(
+    pub(crate) fn attend(
         &mut self,
         context: &CudaContext,
         stream: &DeviceStream,
@@ -462,7 +458,7 @@ impl DeviceFirstKv {
         Ok(())
     }
 
-    pub(in super::super) fn reset(
+    pub(crate) fn reset(
         &mut self,
         context: &CudaContext,
         stream: &DeviceStream,
@@ -471,7 +467,7 @@ impl DeviceFirstKv {
         self.invalidate(stream)
     }
 
-    pub(in super::super) fn invalidate(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
+    pub(crate) fn invalidate(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
         if stream.id() != self.stream_id {
             return Err(EngError::BadRequest(
                 "device cache belongs to another stream".into(),
@@ -490,18 +486,20 @@ impl DeviceFirstKv {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family::decode_step::state_layout::{KvPool, Plane};
-    use crate::family::qwen::qwen36::cuda::{
-        common_tests::dims,
-        native_device_rig::device_present,
-        paging_pipeline_tests::{floats, inputs, plane, read, upload},
-        paging_plan::PagingPlan,
-        paging_store::{PageId, PageToken, PagedKv},
+    use crate::family::{
+        QWEN3_6_35B_A3B,
+        decode_step::{
+            paging_store::{PageId, PageToken, PagedKv},
+            state_layout::{KvPool, Plane},
+        },
+        gguf_model::Inventory,
+        host_shape::HostShape,
+        mem::paging_plan::PagingPlan,
     };
     use crate::{
         EngError,
         kernels::cuda::{
-            CudaContext,
+            CudaContext, DeviceBuffer, DeviceRange, DeviceStream, device_present,
             resident::{
                 kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape},
                 step_params::{STEP_PARAMS_BYTES, StepParams},
@@ -510,6 +508,73 @@ mod tests {
     };
 
     const ROWS: usize = 1280;
+    const KV: usize = 2;
+    const D: usize = 256;
+
+    fn dims() -> StepDims {
+        let shape = HostShape::from_spec(&QWEN3_6_35B_A3B, 64).expect("shape");
+        let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).expect("inventory");
+        StepDims::new(&shape, &inventory).expect("dims")
+    }
+
+    fn upload(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        bytes: &[u8],
+    ) -> Result<DeviceBuffer, EngError> {
+        let device = ctx.allocate(bytes.len())?;
+        let mut pinned = ctx.pinned_buf(bytes.len())?;
+        let event = ctx.event()?;
+        pinned.write(0, bytes)?;
+        ctx.copy_from_pinned(stream, &mut pinned, 0, device.range(0, bytes.len())?)?;
+        stream.record(&event)?;
+        pinned.wait(&event)?;
+        Ok(device)
+    }
+
+    fn read(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        range: DeviceRange<'_>,
+    ) -> Result<Vec<u8>, EngError> {
+        let mut pinned = ctx.pinned_buf(range.bytes())?;
+        let event = ctx.event()?;
+        ctx.copy_to_pinned(stream, range, &mut pinned, 0)?;
+        stream.record(&event)?;
+        pinned.wait(&event)?;
+        let mut bytes = vec![0; range.bytes()];
+        pinned.read(0, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn floats(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn inputs(rows: usize) -> (Vec<f32>, Vec<f32>) {
+        let k = (0..rows * KV * D)
+            .map(|i| {
+                let (t, h, d) = (i / (KV * D), i / D % KV, i % D);
+                ((t * 7 + h * 11 + d) % 61) as f32 / 16.0 - 30.0 / 16.0
+            })
+            .collect();
+        let v = (0..rows * KV * D)
+            .map(|i| {
+                let (t, h, d) = (i / (KV * D), i / D % KV, i % D);
+                ((t * 13 + h * 17 + d * 3) % 83) as f32 / 32.0 - 41.0 / 32.0
+            })
+            .collect();
+        (k, v)
+    }
+
+    fn plane<'a>(
+        buffer: &'a DeviceBuffer,
+        pool: &KvPool,
+        p: Plane,
+    ) -> Result<DeviceRange<'a>, EngError> {
+        let (offset, bytes) = pool.plane_extent(0, p)?;
+        buffer.range(offset, bytes)
+    }
 
     #[test]
     fn cache_plan_bounds_device_groups_and_includes_spill_ownership() {
