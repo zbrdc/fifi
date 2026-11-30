@@ -1391,6 +1391,17 @@ fn q8_d256_g4_matches_f64_staged_fp16_and_graph_replay() {
             segmented_stage: Some(13),
         },
     ];
+    // The staged side runs the F16 kernels at group 4, which needs the dsplit arm; where the
+    // arm is the SIMT kernel the launch refuses that group by rule. The skip asks the same
+    // device query the rule asks. The direct path's f64 check shares this test, so it skips too.
+    let f16_group4 = CudaContext::new()
+        .expect("context")
+        .attn_prefill_f16_group4_supported()
+        .expect("the group 4 device query");
+    if !f16_group4 {
+        println!("SKIPPED q8_d256_g4_matches_f64_staged_fp16_and_graph_replay: SIMT arm");
+        return;
+    }
     for case in cases {
         let got = run_direct_vs_staged_for(G4_HEADS, G4_KV_HEADS, case).expect(case.name);
         assert_eq!(got.status_direct, 0, "{}: direct status", case.name);
