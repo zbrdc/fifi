@@ -21,6 +21,7 @@ static SPEC: FamilySpec = FamilySpec {
     heads_kv: 2,
     head_dim: 32,
     global_head_dim: 0,
+    global_heads_kv: 0,
     rope_theta: 10000.0,
     rms_norm_eps: 1e-6,
     model_types: &["test_model"],

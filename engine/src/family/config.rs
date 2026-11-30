@@ -56,6 +56,9 @@ impl FamilySpec {
         let heads_q = fields.expect_u32("num_attention_heads", self.heads_q)?;
         fields.expect_u32("num_hidden_layers", self.layers)?;
         fields.expect_u32("num_key_value_heads", self.heads_kv)?;
+        if self.global_heads_kv != 0 {
+            fields.expect_u32("num_global_key_value_heads", self.global_heads_kv)?;
+        }
         fields.expect_u32("vocab_size", self.vocab)?;
         if let Some(dense) = self.feed_forward {
             fields.expect_u32("intermediate_size", dense.intermediate)?;
@@ -637,6 +640,41 @@ mod tests {
             QWEN3_8_27B_DENSE
                 .check_config(config.to_string().as_bytes())
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_declared_global_key_value_head_count_is_checked() {
+        // The official Google config agrees with this rule but is refused further down
+        // `check_dimensions` (`num_experts: null`, Gemma rope fields instead of
+        // `rope_parameters`), so the dimensions here come from the spec.
+        let spec = crate::family::spec::GEMMA4_31B_IT;
+        let dense = spec.feed_forward.expect("a dense family");
+        let dimensions = |global_heads_kv: u32| {
+            json!({
+                "hidden_size": spec.hidden,
+                "num_attention_heads": spec.heads_q,
+                "num_hidden_layers": spec.layers,
+                "num_key_value_heads": spec.heads_kv,
+                "num_global_key_value_heads": global_heads_kv,
+                "vocab_size": spec.vocab,
+                "intermediate_size": dense.intermediate,
+                "max_position_embeddings": dense.context_limit,
+                "head_dim": spec.head_dim,
+                "rope_parameters": { "rope_theta": spec.rope_theta },
+            })
+        };
+        let check = |config: &Value| {
+            spec.check_dimensions(&Fields {
+                family: spec.name,
+                object: config,
+            })
+        };
+        check(&dimensions(spec.global_heads_kv)).expect("the declared head count");
+        let error = check(&dimensions(1)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("num_global_key_value_heads"),
+            "{error:?}"
         );
     }
 

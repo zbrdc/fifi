@@ -18,6 +18,7 @@ pub(in crate::family::gguf_model) const TWO_LAYER_SPEC: FamilySpec = FamilySpec 
     heads_kv: 2,
     head_dim: 128,
     global_head_dim: 0,
+    global_heads_kv: 0,
     vocab: 24,
     experts: 16,
     top_k: 2,

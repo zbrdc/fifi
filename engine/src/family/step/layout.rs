@@ -1300,8 +1300,9 @@ impl StepStateLayout {
     ///
     /// Maps every `DeltaNet` visit to a recurrent slot (derived from `spec.linear`) and every
     /// physical attention visit (`Full` or `Sliding`, excluding trailing `kv_shared_layers` that
-    /// alias earlier physical caches) to its own [`AttentionSpec`] with per-visit head width,
-    /// KV format, and sliding window.
+    /// alias earlier physical caches) to its own [`AttentionSpec`] with per-visit KV head count
+    /// and head width (the full layers take `global_heads_kv` and `global_head_dim`), KV
+    /// format, and sliding window.
     pub(crate) fn from_recipe(
         rows: usize,
         recipe: &Recipe,
@@ -1326,14 +1327,14 @@ impl StepStateLayout {
                         continue;
                     }
                     let is_sliding = visit.mixer == AttentionKind::Sliding;
-                    let head_dim = if !is_sliding && spec.global_head_dim > 0 {
-                        u64::from(spec.global_head_dim)
+                    let (kv_heads, head_dim) = if is_sliding {
+                        (spec.heads_kv, spec.head_dim)
                     } else {
-                        u64::from(spec.head_dim)
+                        (spec.full_heads_kv(), spec.full_head_dim())
                     };
                     let row_shape = KvRowShape {
-                        heads_kv: u64::from(spec.heads_kv),
-                        head_dim,
+                        heads_kv: u64::from(kv_heads),
+                        head_dim: u64::from(head_dim),
                     };
                     let sliding = if is_sliding {
                         let window = spec.sliding_window as usize;
@@ -2438,6 +2439,34 @@ mod tests {
                         head_dim: 512
                     }
                 );
+                assert_eq!(visit.physical_rows, 4_096);
+            }
+        }
+    }
+
+    #[test]
+    fn from_recipe_gives_the_full_layers_their_own_kv_heads() {
+        use crate::family::spec::GEMMA4_31B_IT;
+
+        let recipe = Recipe::from_spec(&GEMMA4_31B_IT).unwrap();
+        let layout =
+            StepStateLayout::from_recipe(4_096, &recipe, &GEMMA4_31B_IT, KvFormat::F16, 64)
+                .unwrap();
+        assert!(!layout.has_recurrent());
+        assert_eq!(layout.attention().len(), 60);
+        let full = layout
+            .attention()
+            .iter()
+            .filter(|visit| visit.sliding.is_none())
+            .count();
+        assert_eq!(full, 10);
+        for visit in layout.attention() {
+            let head_dim = if visit.sliding.is_none() { 512 } else { 256 };
+            let heads_kv = if visit.sliding.is_none() { 4 } else { 16 };
+            assert_eq!(visit.row_shape, KvRowShape { heads_kv, head_dim });
+            if let Some(window) = &visit.sliding {
+                assert_eq!(window.window, 1_024);
+            } else {
                 assert_eq!(visit.physical_rows, 4_096);
             }
         }

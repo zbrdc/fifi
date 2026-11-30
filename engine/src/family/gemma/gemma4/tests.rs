@@ -1,6 +1,8 @@
 use super::{check_bolt_config, check_humanizer_config, open_bolt_q8, open_humanizer_q8};
 use crate::family::spec::NEMOTRON_BOLT_E4B;
 
+mod google31b;
+
 const HUMANIZER_CONFIG: &[u8] = include_bytes!("../../../../testdata/gemma4/humanizer-config.json");
 const BOLT_CONFIG: &[u8] = include_bytes!("../../../../testdata/gemma4/bolt-config.json");
 

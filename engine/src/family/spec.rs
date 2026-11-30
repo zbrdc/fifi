@@ -130,6 +130,8 @@ pub struct FamilySpec {
     pub head_dim: u32,
     /// Head dimension of `AttentionKind::Full` layers. Zero selects `head_dim`.
     pub global_head_dim: u32,
+    /// Key/value head count of `AttentionKind::Full` layers. Zero selects `heads_kv`.
+    pub global_heads_kv: u32,
     pub rope_theta: f32,
     pub rms_norm_eps: f32,
     /// Accepted `model_type` values of the configuration, at the root and in `text_config`.
@@ -185,6 +187,16 @@ impl FamilySpec {
             self.global_head_dim
         } else {
             self.head_dim
+        }
+    }
+
+    /// The key/value head count of a `Full` layer: `global_heads_kv` when non-zero,
+    /// otherwise `heads_kv`. The single resolver of the zero-selects-heads_kv rule.
+    pub fn full_heads_kv(&self) -> u32 {
+        if self.global_heads_kv != 0 {
+            self.global_heads_kv
+        } else {
+            self.heads_kv
         }
     }
 
@@ -271,6 +283,7 @@ pub const QWEN3_6_35B_A3B: FamilySpec = FamilySpec {
     heads_kv: 2,
     head_dim: 256,
     global_head_dim: 0,
+    global_heads_kv: 0,
     rope_theta: 10_000_000.0,
     rms_norm_eps: 1e-6,
     model_types: &["qwen3_5_moe", "qwen3_5_moe_text"],
@@ -324,6 +337,7 @@ pub const QWEN3_8_27B_DENSE: FamilySpec = FamilySpec {
     heads_kv: 4,
     head_dim: 256,
     global_head_dim: 0,
+    global_heads_kv: 0,
     rope_theta: 10_000_000.0,
     rms_norm_eps: 1e-6,
     model_types: &["qwen3_5", "qwen3_5_text"],
@@ -421,6 +435,7 @@ pub const QWEN3_8_FLASH_NEXT: FamilySpec = FamilySpec {
     heads_kv: 2,
     head_dim: 256,
     global_head_dim: 0,
+    global_heads_kv: 0,
     rope_theta: 10_000_000.0,
     rms_norm_eps: 1e-6,
     model_types: &["qwen4_exp", "qwen4_exp_text"],
@@ -455,8 +470,8 @@ pub fn qwen3_8_flash_next() -> FamilySpec {
     QWEN3_8_FLASH_NEXT
 }
 
-const fn bolt_e4b_attention() -> [AttentionKind; 42] {
-    let mut kinds = [AttentionKind::Sliding; 42];
+const fn gemma4_attention<const N: usize>() -> [AttentionKind; N] {
+    let mut kinds = [AttentionKind::Sliding; N];
     let mut index = 5;
     while index < kinds.len() {
         kinds[index] = AttentionKind::Full;
@@ -465,7 +480,8 @@ const fn bolt_e4b_attention() -> [AttentionKind; 42] {
     kinds
 }
 
-const NEMOTRON_BOLT_E4B_LAYERS: [AttentionKind; 42] = bolt_e4b_attention();
+const NEMOTRON_BOLT_E4B_LAYERS: [AttentionKind; 42] = gemma4_attention::<42>();
+const GEMMA4_31B_IT_LAYERS: [AttentionKind; 60] = gemma4_attention::<60>();
 
 /// A chat template that a spec names for a weights file whose header carries none, found by the
 /// file's `general.architecture`. A family adds a row here, not code: the GGUF tokenizer reader
@@ -517,6 +533,7 @@ pub const NEMOTRON_BOLT_E4B: FamilySpec = FamilySpec {
     heads_kv: 2,
     head_dim: 256,
     global_head_dim: 512,
+    global_heads_kv: 0,
     rope_theta: 10_000.0,
     rms_norm_eps: 1e-6,
     model_types: &["gemma4", "gemma4_text"],
@@ -538,6 +555,44 @@ pub const NEMOTRON_BOLT_E4B: FamilySpec = FamilySpec {
     layers_attention: &NEMOTRON_BOLT_E4B_LAYERS,
     sliding_window: 512,
     kv_shared_layers: 18,
+    linear: None,
+    hyper: None,
+};
+
+/// Google's Gemma 4 31B-it text stack. The fifty sliding layers have sixteen KV
+/// heads of width 256 (`heads_kv`, `head_dim`); the ten full layers have four KV
+/// heads of width 512 (`global_heads_kv`, `global_head_dim`). The planner and the
+/// admission formulas read both geometries through `full_heads_kv` and
+/// `full_head_dim`.
+pub const GEMMA4_31B_IT: FamilySpec = FamilySpec {
+    name: "gemma4_31b_it",
+    layers: 60,
+    hidden: 5376,
+    heads_q: 32,
+    heads_kv: 16,
+    head_dim: 256,
+    global_head_dim: 512,
+    global_heads_kv: 4,
+    rope_theta: 10_000.0,
+    rms_norm_eps: 1e-6,
+    model_types: &["gemma4", "gemma4_text"],
+    vocab: 262_144,
+    feed_forward: Some(DenseMlp {
+        intermediate: 21_504,
+        context_limit: 262_144,
+    }),
+    experts: 0,
+    top_k: 0,
+    moe_inter: 0,
+    shared_inter: 0,
+    quant_bits: 0,
+    quant_group: 0,
+    act: Act::GeluApprox,
+    router: Router::SoftmaxTopK { renorm: true },
+    mtp: false,
+    layers_attention: &GEMMA4_31B_IT_LAYERS,
+    sliding_window: 1024,
+    kv_shared_layers: 0,
     linear: None,
     hyper: None,
 };
@@ -667,6 +722,7 @@ mod tests {
             heads_kv: 1,
             head_dim: 4,
             global_head_dim: 0,
+            global_heads_kv: 0,
             rope_theta: 10_000.0,
             rms_norm_eps: 1e-6,
             model_types: &["shared_test"],
@@ -793,6 +849,34 @@ mod tests {
         let inherited = shared_test_spec(&SHARED_SOURCE_LAYERS, 64, 0);
         assert_eq!(inherited.global_head_dim, 0);
         assert_eq!(inherited.full_head_dim(), inherited.head_dim);
+    }
+
+    #[test]
+    fn full_heads_kv_resolves_the_zero_selects_rule() {
+        assert_eq!(GEMMA4_31B_IT.full_heads_kv(), 4);
+        assert_eq!(GEMMA4_31B_IT.heads_kv, 16);
+        assert_eq!(
+            NEMOTRON_BOLT_E4B.full_heads_kv(),
+            NEMOTRON_BOLT_E4B.heads_kv
+        );
+        let inherited = shared_test_spec(&SHARED_SOURCE_LAYERS, 64, 0);
+        assert_eq!(inherited.global_heads_kv, 0);
+        assert_eq!(inherited.full_heads_kv(), inherited.heads_kv);
+    }
+
+    #[test]
+    fn a_global_geometry_needs_a_full_attention_layer() {
+        let mut spec = shared_test_spec(&[AttentionKind::Sliding], 64, 0);
+        TierAssignment::from_keys(&[], &spec).expect("a sliding-only family is valid");
+        spec.global_head_dim = 512;
+        assert!(TierAssignment::from_keys(&[], &spec).is_err());
+        spec.global_head_dim = 0;
+        spec.global_heads_kv = 2;
+        let error = TierAssignment::from_keys(&[], &spec).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("global key/value head count"),
+            "{error:?}"
+        );
     }
 
     #[test]

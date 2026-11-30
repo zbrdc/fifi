@@ -196,6 +196,12 @@ pub(crate) fn validate_family(spec: &FamilySpec) -> Result<(), EngError> {
             spec.name
         )));
     }
+    if spec.global_heads_kv != 0 && !spec.layers_attention.contains(&AttentionKind::Full) {
+        return Err(EngError::Checkpoint(format!(
+            "family {} declares a global key/value head count without a full-attention layer",
+            spec.name
+        )));
+    }
     for layer in spec.first_shared_layer()..spec.layers {
         let kind = spec.layers_attention[layer as usize];
         if !matches!(kind, AttentionKind::Full | AttentionKind::Sliding) {
@@ -390,6 +396,7 @@ mod tests {
         heads_kv: 2,
         head_dim: 32,
         global_head_dim: 0,
+        global_heads_kv: 0,
         rope_theta: 10000.0,
         rms_norm_eps: 1e-6,
         model_types: &["test_model"],
@@ -671,6 +678,7 @@ mod tests {
             heads_kv: 2,
             head_dim: 32,
             global_head_dim: 0,
+            global_heads_kv: 0,
             rope_theta: 10000.0,
             rms_norm_eps: 1e-6,
             model_types: &["test_model"],

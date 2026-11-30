@@ -1,9 +1,8 @@
-//! Checked openers for the Gemma 4 Q8_0 GGUF checkpoints.
+//! Checked openers for single-file Gemma 4 GGUF checkpoints.
 //!
-//! open_humanizer_q8 and open_bolt_q8 each open one single-file GGUF through
-//! the shared reader, check the gemma4 architecture, the scalar metadata, the
-//! per-layer attention arrays, and the exact tensor inventory. They never map
-//! the file and claim no execution.
+//! They check the architecture, scalar metadata, per-layer attention arrays,
+//! and exact tensor inventory through the shared reader. They never map the file
+//! and claim no execution.
 
 use std::path::Path;
 
@@ -40,6 +39,24 @@ const GLOBAL_KV_HEADS: u64 = 1;
 const GLOBAL_HEAD: u64 = 512;
 const GGUF_I32: u32 = 5;
 const GGUF_BOOL: u32 = 7;
+const GOOGLE_LAYERS: usize = 60;
+const GOOGLE_LOCAL_KV_HEADS: u64 = 16;
+const GOOGLE_GLOBAL_KV_HEADS: u64 = 4;
+const GOOGLE_INT_SCALARS: [(&str, u64); 13] = [
+    ("gemma4.block_count", GOOGLE_LAYERS as u64),
+    ("gemma4.context_length", 262_144),
+    ("gemma4.embedding_length", 5376),
+    ("gemma4.feed_forward_length", 21_504),
+    ("gemma4.attention.head_count", 32),
+    ("gemma4.attention.key_length", GLOBAL_HEAD),
+    ("gemma4.attention.key_length_swa", LOCAL_HEAD),
+    ("gemma4.attention.value_length", GLOBAL_HEAD),
+    ("gemma4.attention.value_length_swa", LOCAL_HEAD),
+    ("gemma4.attention.shared_kv_layers", 0),
+    ("gemma4.embedding_length_per_layer_input", 0),
+    ("gemma4.rope.dimension_count", 512),
+    ("gemma4.rope.dimension_count_swa", 256),
+];
 const HUMANIZER_INT_SCALARS: [(&str, u64); 11] = [
     ("gemma4.block_count", LAYERS as u64),
     ("gemma4.embedding_length", HIDDEN),
@@ -111,6 +128,49 @@ pub(crate) fn open_humanizer_weights(path: &Path) -> Result<HumanizerFile, EngEr
     Ok(HumanizerFile { weights, window })
 }
 
+/// Opens a single-file 31B-it GGUF and checks the text-stack geometry and inventory.
+/// This opener does not start a resident engine or consume vision input.
+pub fn open_google_31b_gguf(path: &Path) -> Result<(), EngError> {
+    open_google_31b_weights(path).map(|_| ())
+}
+
+pub(crate) fn open_google_31b_weights(path: &Path) -> Result<GgufWeights, EngError> {
+    let weights = GgufWeights::open(path, BOLT_LIMITS, None)?;
+    weights.require_single_file("the Gemma 4 31B engine")?;
+    let header = weights.header();
+    check_architecture(header)?;
+    check_int_scalars(header, &GOOGLE_INT_SCALARS)?;
+    check_float_scalars(header)?;
+    check_bool_scalar(header, "tokenizer.ggml.add_bos_token", true)?;
+    let window = read_window(header, 1024)?;
+    if window != 1024 {
+        return Err(reject(format!(
+            "metadata key gemma4.attention.sliding_window is {window}, expected 1024"
+        )));
+    }
+    let kv = read_i32_array(
+        &weights,
+        header,
+        "gemma4.attention.head_count_kv",
+        GOOGLE_LAYERS,
+        GGUF_I32,
+    )?;
+    let pattern = read_bool_array(
+        &weights,
+        header,
+        "gemma4.attention.sliding_window_pattern",
+        GOOGLE_LAYERS,
+        GGUF_BOOL,
+    )?;
+    check_layer_pattern_for(&kv, &pattern, GOOGLE_LOCAL_KV_HEADS, GOOGLE_GLOBAL_KV_HEADS)?;
+    check_inventory(
+        header,
+        GOOGLE_LAYERS,
+        expected_inventory_for(&kv, GOOGLE_GEOMETRY),
+    )?;
+    Ok(weights)
+}
+
 /// The sliding window of the header: present, positive and at most `most`.
 fn read_window(header: &crate::weights::GgufHeader, most: u64) -> Result<usize, EngError> {
     let key = "gemma4.attention.sliding_window";
@@ -151,18 +211,57 @@ pub(super) struct Expected {
     pub(super) dims: Vec<u64>,
 }
 
-/// Builds the exact 667-tensor inventory driven by the checked KV-head array.
+#[derive(Clone, Copy)]
+struct TextGeometry {
+    hidden: u64,
+    feed_forward: u64,
+    query_heads: u64,
+    local_kv_heads: u64,
+}
+
+const HUMANIZER_GEOMETRY: TextGeometry = TextGeometry {
+    hidden: HIDDEN,
+    feed_forward: FEED_FORWARD,
+    query_heads: QUERY_HEADS,
+    local_kv_heads: LOCAL_KV_HEADS,
+};
+const GOOGLE_GEOMETRY: TextGeometry = TextGeometry {
+    hidden: 5376,
+    feed_forward: 21_504,
+    query_heads: 32,
+    local_kv_heads: GOOGLE_LOCAL_KV_HEADS,
+};
+
+/// Builds the exact 667-tensor Humanizer inventory driven by its checked KV-head array.
 pub(super) fn expected_inventory(kv: &[i32]) -> Vec<Expected> {
-    let mut expected = Vec::with_capacity(667);
+    expected_inventory_for(kv, HUMANIZER_GEOMETRY)
+}
+
+#[cfg(test)]
+pub(super) fn google_31b_inventory() -> Vec<Expected> {
+    let kv: Vec<_> = (0..GOOGLE_LAYERS)
+        .map(|layer| {
+            if layer % 6 == 5 {
+                GOOGLE_GLOBAL_KV_HEADS as i32
+            } else {
+                GOOGLE_LOCAL_KV_HEADS as i32
+            }
+        })
+        .collect();
+    expected_inventory_for(&kv, GOOGLE_GEOMETRY)
+}
+
+fn expected_inventory_for(kv: &[i32], shape: TextGeometry) -> Vec<Expected> {
+    let mut expected = Vec::with_capacity(kv.len() * 14 + 3);
     expected.push(Expected {
         name: "token_embd.weight".to_owned(),
         ty: Stored::Matrix,
-        dims: vec![HIDDEN, VOCAB],
+        dims: vec![shape.hidden, VOCAB],
     });
     expected.push(Expected {
         name: "output_norm.weight".to_owned(),
         ty: Stored::Exact(GgufType::F32),
-        dims: vec![HIDDEN],
+        dims: vec![shape.hidden],
     });
     expected.push(Expected {
         name: "rope_freqs.weight".to_owned(),
@@ -170,13 +269,9 @@ pub(super) fn expected_inventory(kv: &[i32]) -> Vec<Expected> {
         dims: vec![256],
     });
     for (layer, &heads) in kv.iter().enumerate() {
-        let local = heads == LOCAL_KV_HEADS as i32;
+        let local = heads == shape.local_kv_heads as i32;
         let head = if local { LOCAL_HEAD } else { GLOBAL_HEAD };
-        let kv_heads = if local {
-            LOCAL_KV_HEADS
-        } else {
-            GLOBAL_KV_HEADS
-        };
+        let kv_heads = heads as u64;
         let base = format!("blk.{layer}.");
         let norm = |suffix: &str, width: u64| Expected {
             name: format!("{base}{suffix}"),
@@ -188,24 +283,38 @@ pub(super) fn expected_inventory(kv: &[i32]) -> Vec<Expected> {
             ty: Stored::Matrix,
             dims: vec![rows, cols],
         };
-        expected.push(norm("attn_norm.weight", HIDDEN));
-        expected.push(matrix("attn_q.weight", HIDDEN, QUERY_HEADS * head));
+        expected.push(norm("attn_norm.weight", shape.hidden));
+        expected.push(matrix(
+            "attn_q.weight",
+            shape.hidden,
+            shape.query_heads * head,
+        ));
         expected.push(norm("attn_q_norm.weight", head));
-        expected.push(matrix("attn_k.weight", HIDDEN, kv_heads * head));
+        expected.push(matrix("attn_k.weight", shape.hidden, kv_heads * head));
         expected.push(norm("attn_k_norm.weight", head));
         if local {
-            expected.push(matrix("attn_v.weight", HIDDEN, kv_heads * head));
+            expected.push(matrix("attn_v.weight", shape.hidden, kv_heads * head));
         }
-        expected.push(matrix("attn_output.weight", QUERY_HEADS * head, HIDDEN));
-        expected.push(norm("post_attention_norm.weight", HIDDEN));
-        expected.push(norm("ffn_norm.weight", HIDDEN));
-        expected.push(matrix("ffn_gate.weight", HIDDEN, FEED_FORWARD));
-        expected.push(matrix("ffn_up.weight", HIDDEN, FEED_FORWARD));
-        expected.push(matrix("ffn_down.weight", FEED_FORWARD, HIDDEN));
-        expected.push(norm("post_ffw_norm.weight", HIDDEN));
+        expected.push(matrix(
+            "attn_output.weight",
+            shape.query_heads * head,
+            shape.hidden,
+        ));
+        expected.push(norm("post_attention_norm.weight", shape.hidden));
+        expected.push(norm("ffn_norm.weight", shape.hidden));
+        expected.push(matrix("ffn_gate.weight", shape.hidden, shape.feed_forward));
+        expected.push(matrix("ffn_up.weight", shape.hidden, shape.feed_forward));
+        expected.push(matrix("ffn_down.weight", shape.feed_forward, shape.hidden));
+        expected.push(norm("post_ffw_norm.weight", shape.hidden));
         expected.push(norm("layer_output_scale.weight", 1));
     }
-    debug_assert_eq!(expected.len(), 667);
+    debug_assert_eq!(
+        expected.len(),
+        3 + kv.len() * 14
+            - kv.iter()
+                .filter(|&&v| v != shape.local_kv_heads as i32)
+                .count()
+    );
     expected
 }
 
@@ -279,12 +388,21 @@ fn check_inventory(
 
 /// Checks the five-local, one-full pattern against both per-layer arrays.
 fn check_layer_pattern(kv: &[i32], pattern: &[u8]) -> Result<(), EngError> {
+    check_layer_pattern_for(kv, pattern, LOCAL_KV_HEADS, GLOBAL_KV_HEADS)
+}
+
+fn check_layer_pattern_for(
+    kv: &[i32],
+    pattern: &[u8],
+    local_kv: u64,
+    global_kv: u64,
+) -> Result<(), EngError> {
     for (layer, (kv_heads, sliding)) in kv.iter().zip(pattern).enumerate() {
         let local = layer % 6 != 5;
         let want_kv = if local {
-            LOCAL_KV_HEADS as i32
+            local_kv as i32
         } else {
-            GLOBAL_KV_HEADS as i32
+            global_kv as i32
         };
         let want_pattern = u8::from(local);
         if *kv_heads != want_kv {

@@ -17,8 +17,8 @@ pub(crate) mod tests;
 pub(crate) const FAMILY: &str = "gemma4";
 
 pub(crate) use config::Gemma4Options;
-pub use config::{check_bolt_config, check_humanizer_config};
+pub use config::{check_bolt_config, check_google_31b_config, check_humanizer_config};
 pub(crate) use gguf::open_bolt_weights;
 #[cfg(feature = "native-cuda")]
 pub(crate) use gguf::{HumanizerFile, open_humanizer_weights};
-pub use gguf::{open_bolt_q8, open_humanizer_q8};
+pub use gguf::{open_bolt_q8, open_google_31b_gguf, open_humanizer_q8};

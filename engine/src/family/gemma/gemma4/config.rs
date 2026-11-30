@@ -369,6 +369,98 @@ pub fn check_bolt_config(json: &[u8]) -> Result<(), EngError> {
     Ok(())
 }
 
+/// Checks the published google/gemma-4-31B-it text geometry and math. The
+/// image encoder is present in the checkpoint but is not part of this text stack.
+pub fn check_google_31b_config(json: &[u8]) -> Result<(), EngError> {
+    let root = serde_json::from_slice::<UniqueValue>(json)
+        .map_err(|error| EngError::Checkpoint(format!("configuration JSON: {error}")))?
+        .0;
+    if !root.is_object() {
+        return Err(EngError::Checkpoint(
+            "configuration must be a JSON object".into(),
+        ));
+    }
+    expect_string(&root, "model_type", "model_type", "gemma4")?;
+    expect_architecture(&root, BOLT_ARCHITECTURE)?;
+    expect_bool(&root, "tie_word_embeddings", "tie_word_embeddings", true)?;
+    let text = required(&root, "text_config")?;
+    if !text.is_object() {
+        return Err(EngError::Checkpoint(
+            "configuration text_config must be a JSON object".into(),
+        ));
+    }
+    expect_string(text, "model_type", "text_config.model_type", "gemma4_text")?;
+    expect_bool(
+        text,
+        "tie_word_embeddings",
+        "text_config.tie_word_embeddings",
+        true,
+    )?;
+    expect_bool(
+        text,
+        "attention_k_eq_v",
+        "text_config.attention_k_eq_v",
+        true,
+    )?;
+    expect_bool(
+        text,
+        "enable_moe_block",
+        "text_config.enable_moe_block",
+        false,
+    )?;
+    expect_bool(text, "attention_bias", "text_config.attention_bias", false)?;
+    expect_bool(text, "use_cache", "text_config.use_cache", true)?;
+    expect_bool(
+        text,
+        "use_double_wide_mlp",
+        "text_config.use_double_wide_mlp",
+        false,
+    )?;
+    expect_string(
+        text,
+        "use_bidirectional_attention",
+        "text_config.use_bidirectional_attention",
+        "vision",
+    )?;
+    expect_string(
+        text,
+        "hidden_activation",
+        "text_config.hidden_activation",
+        "gelu_pytorch_tanh",
+    )?;
+    for name in ["num_experts", "top_k_experts", "expert_intermediate_size"] {
+        expect_null(text, name)?;
+    }
+    expect_f64(text, "rms_norm_eps", "text_config.rms_norm_eps", 1e-6)?;
+    expect_f64(
+        text,
+        "final_logit_softcapping",
+        "text_config.final_logit_softcapping",
+        30.0,
+    )?;
+    check_layer_types(text, 60)?;
+    check_rope_parameters(text)?;
+    for (field, expected) in [
+        ("hidden_size", 5376),
+        ("intermediate_size", 21_504),
+        ("num_hidden_layers", 60),
+        ("num_attention_heads", 32),
+        ("num_key_value_heads", 16),
+        ("num_global_key_value_heads", 4),
+        ("head_dim", 256),
+        ("global_head_dim", 512),
+        ("num_kv_shared_layers", 0),
+        ("hidden_size_per_layer_input", 0),
+        ("vocab_size", 262_144),
+        ("vocab_size_per_layer_input", 262_144),
+    ] {
+        expect_u32(text, field, expected)?;
+    }
+    expect_u32(text, "sliding_window", 1024)?;
+    expect_u32(text, "max_position_embeddings", 262_144)?;
+    Ok(())
+}
+
 fn expect_architecture(root: &Value, architecture: &str) -> Result<(), EngError> {
     let name = "architectures";
     let value = required(root, name)?;

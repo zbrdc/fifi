@@ -31,6 +31,18 @@ fn layer_head(spec: &FamilySpec, kind: AttentionKind) -> u32 {
     }
 }
 
+fn layer_kv_heads(spec: &FamilySpec, kind: AttentionKind) -> u32 {
+    match kind {
+        AttentionKind::Full => spec.full_heads_kv(),
+        _ => spec.heads_kv,
+    }
+}
+
+/// KV8 bytes of one layer of `kind`, for that kind's KV head count and head width.
+fn layer_kv8_bytes(spec: &FamilySpec, kind: AttentionKind) -> Option<u64> {
+    kv8_layer_bytes(layer_kv_heads(spec, kind), layer_head(spec, kind))
+}
+
 /// Linear KV8 cache bytes of one context position across `spec`'s physical full-attention layers.
 /// Sliding layers keep fixed-size per-session rings ([`spec_ring_kv8_bytes`]) and trailing shared
 /// layers attend into existing physical planes at zero additional cache cost.
@@ -38,7 +50,7 @@ pub(crate) fn spec_full_kv8_bytes_per_position(spec: &FamilySpec) -> Option<u64>
     let mut total = 0u64;
     for &kind in physical_kinds(spec) {
         if kind == AttentionKind::Full {
-            total = total.checked_add(kv8_layer_bytes(spec.heads_kv, layer_head(spec, kind))?)?;
+            total = total.checked_add(layer_kv8_bytes(spec, kind)?)?;
         }
     }
     Some(total)
@@ -55,9 +67,7 @@ pub(crate) fn spec_ring_kv8_bytes(spec: &FamilySpec, rows: usize) -> Option<u64>
     let mut total = 0u64;
     for &kind in physical_kinds(spec) {
         if kind != AttentionKind::Full {
-            total = total.checked_add(
-                cells.checked_mul(kv8_layer_bytes(spec.heads_kv, layer_head(spec, kind))?)?,
-            )?;
+            total = total.checked_add(cells.checked_mul(layer_kv8_bytes(spec, kind)?)?)?;
         }
     }
     Some(total)
@@ -75,9 +85,7 @@ pub(crate) fn spec_snapshot_kv8_bytes(spec: &FamilySpec, fed: usize) -> Option<u
         } else {
             kept
         };
-        total = total.checked_add(
-            positions.checked_mul(kv8_layer_bytes(spec.heads_kv, layer_head(spec, kind))?)?,
-        )?;
+        total = total.checked_add(positions.checked_mul(layer_kv8_bytes(spec, kind)?)?)?;
     }
     Some(total)
 }
@@ -89,8 +97,7 @@ pub(crate) fn spec_window_snapshot_kv8_bytes(spec: &FamilySpec) -> Option<u64> {
     for &kind in physical_kinds(spec) {
         if kind != AttentionKind::Full {
             total = total.checked_add(
-                u64::from(spec.sliding_window)
-                    .checked_mul(kv8_layer_bytes(spec.heads_kv, layer_head(spec, kind))?)?,
+                u64::from(spec.sliding_window).checked_mul(layer_kv8_bytes(spec, kind)?)?,
             )?;
         }
     }
@@ -303,6 +310,19 @@ mod tests {
         assert_eq!(kv8_layer_bytes(2, 512), Some(2176));
         assert_eq!(kv8_layer_bytes(8, 256), Some(4352));
         assert_eq!(kv8_layer_bytes(1, 512), Some(1088));
+    }
+
+    #[test]
+    fn the_full_layers_charge_their_own_kv_heads() {
+        // Ten full layers of four heads at 512; the fifty sliding layers keep sixteen at 256.
+        let spec = crate::family::spec::GEMMA4_31B_IT;
+        assert_eq!(spec_full_kv8_bytes_per_position(&spec), Some(10 * 4_352));
+        assert_eq!(
+            spec_full_kv8_bytes_per_position(&NEMOTRON_BOLT_E4B),
+            Some(8_704)
+        );
+        let cells = u64::try_from(spec_ring_cells(&spec, 1).unwrap()).unwrap();
+        assert_eq!(spec_ring_kv8_bytes(&spec, 1), Some(cells * 50 * 8_704));
     }
 
     #[test]

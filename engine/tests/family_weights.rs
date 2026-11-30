@@ -103,6 +103,7 @@ const TINY: FamilySpec = FamilySpec {
     mtp: false,
     layers_attention: &TINY_LAYERS,
     global_head_dim: 0,
+    global_heads_kv: 0,
     sliding_window: 0,
     kv_shared_layers: 0,
     // Key width 128 and value width 256 reproduce the fixture rows: 512 fused, 256 gate, 64 heads.
@@ -681,6 +682,7 @@ const RATIO: FamilySpec = FamilySpec {
     mtp: false,
     layers_attention: &RATIO_LAYERS,
     global_head_dim: 0,
+    global_heads_kv: 0,
     sliding_window: 0,
     kv_shared_layers: 0,
     linear: Some(RATIO_LINEAR),

@@ -32,6 +32,7 @@ const fn model(
         heads_kv,
         head_dim,
         global_head_dim: 0,
+        global_heads_kv: 0,
         rope_theta: 10_000.0,
         rms_norm_eps: 1e-6,
         model_types: &["qwen3_5_moe", "qwen3_5_moe_text"],

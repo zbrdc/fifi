@@ -422,6 +422,7 @@ mod tests {
             heads_kv: 2,
             head_dim: 16,
             global_head_dim: 0,
+            global_heads_kv: 0,
             layers_attention: &[AttentionKind::Full],
             sliding_window: 0,
             kv_shared_layers: 0,
