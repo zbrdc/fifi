@@ -2030,14 +2030,47 @@ inline cudaError_t launch_typed_mmid_tile(
         rows, k, n_experts, total_cols, ld, device, stream);
 }
 
-/* Opt-in 128x64 (2 CTAs/SM) cp.async.cg.16 raw-staged NVFP4 MMID path for
- * large MoE prefill chunks (mean > 64 tokens/expert). Stays default-off until
- * qualified across targets; enable with FIFI_CUDA_NVFP4_MMID_FAST=1. */
-inline bool nvfp4_mmid_fast_enabled() {
-    static const bool enabled = []() {
-        const char *env = std::getenv("FIFI_CUDA_NVFP4_MMID_FAST");
-        return env != nullptr && std::strcmp(env, "1") == 0;
-    }();
+/* Policy for the 128x64 (2 CTAs/SM) cp.async.cg.16 raw-staged NVFP4 MMID path
+ * on large MoE prefill chunks (mean > 64 tokens/expert):
+ *   "0" -> explicit rollback to legacy 128x128/64x64 on every card
+ *   "1" -> explicit opt-in on any Ampere+ card
+ *   unset / other -> enabled by default on qualified sm_86 hardware; other
+ *   compute capabilities keep legacy dispatch until qualified on hardware. */
+constexpr bool nvfp4_mmid_fast_selected(const char *value, int cc_major, int cc_minor) {
+    if (value != nullptr && value[0] == '0' && value[1] == '\0') return false;
+    if (value != nullptr && value[0] == '1' && value[1] == '\0') return true;
+    return cc_major == 8 && cc_minor == 6;
+}
+
+static_assert(nvfp4_mmid_fast_selected(nullptr, 8, 6), "nvfp4 mmid fast default on qualified sm_86");
+static_assert(nvfp4_mmid_fast_selected("", 8, 6), "nvfp4 mmid fast empty keeps sm_86 default");
+static_assert(!nvfp4_mmid_fast_selected("0", 8, 6), "nvfp4 mmid fast explicit rollback on sm_86");
+static_assert(nvfp4_mmid_fast_selected("1", 8, 6), "nvfp4 mmid fast explicit opt-in on sm_86");
+static_assert(!nvfp4_mmid_fast_selected(nullptr, 8, 9), "nvfp4 mmid fast stays opt-in on sm_89");
+static_assert(nvfp4_mmid_fast_selected("1", 8, 9), "nvfp4 mmid fast explicit opt-in on sm_89");
+static_assert(!nvfp4_mmid_fast_selected("0", 8, 9), "nvfp4 mmid fast rollback on sm_89");
+static_assert(!nvfp4_mmid_fast_selected(nullptr, 8, 0), "nvfp4 mmid fast stays opt-in on sm_80");
+static_assert(!nvfp4_mmid_fast_selected(nullptr, 7, 5), "nvfp4 mmid fast stays off on sm_75");
+
+inline bool nvfp4_mmid_fast_enabled(int device) {
+    static std::atomic<int> cached[64]{};
+    const bool trackable = (device >= 0 && device < 64);
+    if (trackable) {
+        const int state = cached[device].load(std::memory_order_acquire);
+        if (state != 0) {
+            return state == 2;
+        }
+    }
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+        return false;
+    }
+    const bool enabled = nvfp4_mmid_fast_selected(std::getenv("FIFI_CUDA_NVFP4_MMID_FAST"),
+                                                  major, minor);
+    if (trackable) {
+        cached[device].store(enabled ? 2 : 1, std::memory_order_release);
+    }
     return enabled;
 }
 
@@ -2051,7 +2084,7 @@ inline cudaError_t launch_typed_mmid(
     const int64_t tc = static_cast<int64_t>(total_cols);
     const int64_t ne = static_cast<int64_t>(n_experts);
     if constexpr (WTYPE == WeightType::NVFP4) {
-        if (nvfp4_mmid_fast_enabled() && m > 64 && tc > 64LL * ne) {
+        if (nvfp4_mmid_fast_enabled(device) && m > 64 && tc > 64LL * ne) {
             return launch_typed_mmid_tile<WTYPE, 128, 64, 4, 2, 2, true>(
                 wb, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
                 rows, k, n_experts, total_cols, ld, device, stream);
