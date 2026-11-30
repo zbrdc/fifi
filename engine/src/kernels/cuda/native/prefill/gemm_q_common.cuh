@@ -236,10 +236,8 @@ __device__ __forceinline__ float load_half_b2(const void *ptr) {
 /* Zero-LUT E2M1 nibble decoder: 4 nibbles in low-4 bits of each byte -> 4 exact signed int8 (2x E2M1). */
 __device__ __forceinline__ uint32_t e2m1_nibbles_to_s8x4(uint32_t nib) {
     const uint32_t m = nib & 0x07070707u;
-    const uint32_t sel = (m & 0x7u)
-                       | ((m >> 4) & 0x70u)
-                       | ((m >> 8) & 0x700u)
-                       | ((m >> 12) & 0x7000u);
+    const uint32_t t = m | (m >> 4);
+    const uint32_t sel = __byte_perm(t, 0u, 0x4420u);
     const uint32_t mag = __byte_perm(0x03020100u, 0x0C080604u, sel);
     const uint32_t sgn = (nib & 0x08080808u) >> 3;
     const uint32_t mask = sgn * 0xFFu;
@@ -328,7 +326,7 @@ inline cudaError_t ensure_kernel_attrs(KernelFn kernel, size_t smem_bytes, int d
     if (err != cudaSuccess) {
         return err;
     }
-    if (smem_bytes > 48u * 1024u) {
+    if (smem_bytes > 44u * 1024u) {
         err = cudaFuncSetAttribute(
             kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -794,45 +792,77 @@ __device__ __forceinline__ void store_epilogue(
 
     const bool dst_vec4_ok =
         ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) && ((ld & 3) == 0);
-    #pragma unroll
-    for (int s = 0; s < F4_STEPS; ++s) {
-        const int idx = s * 256 + tx;
-        if (TOTAL_F4 % 256 == 0 || idx < TOTAL_F4) {
-            const int col_in = idx / (BM / 4);
-            const int row_in = (idx % (BM / 4)) * 4;
-            const int gcol = tile_n + col_in;
-            const int grow = tile_m + row_in;
-            int out_col = gcol;
-            bool col_valid = gcol < col_end;
-            if constexpr (SCATTER_DST) {
-                out_col = s_dst_col[col_in];
-                col_valid = out_col >= 0;
-            }
-            if (col_valid) {
-                float ys = 1.0f;
-                if constexpr (HAS_Y_SCALE) {
-                    if (y_scale != nullptr) {
-                        ys = y_scale[out_col];
-                    }
+    if (dst_vec4_ok && tile_m + BM <= rows) {
+        #pragma unroll
+        for (int s = 0; s < F4_STEPS; ++s) {
+            const int idx = s * 256 + tx;
+            if (TOTAL_F4 % 256 == 0 || idx < TOTAL_F4) {
+                const int col_in = idx / (BM / 4);
+                const int row_in = (idx % (BM / 4)) * 4;
+                const int gcol = tile_n + col_in;
+                const int grow = tile_m + row_in;
+                int out_col = gcol;
+                bool col_valid = gcol < col_end;
+                if constexpr (SCATTER_DST) {
+                    out_col = s_dst_col[col_in];
+                    col_valid = out_col >= 0;
                 }
-                const size_t dst_off = static_cast<size_t>(out_col) * static_cast<size_t>(ld) + grow;
-                if (dst_vec4_ok && grow + 3 < rows) {
+                if (col_valid) {
                     float4 v = *reinterpret_cast<const float4 *>(s_out + col_in * BM + row_in);
                     if constexpr (HAS_Y_SCALE) {
                         if (y_scale != nullptr) {
+                            const float ys = y_scale[out_col];
                             v.x *= ys; v.y *= ys; v.z *= ys; v.w *= ys;
                         }
                     }
+                    const size_t dst_off =
+                        static_cast<size_t>(out_col) * static_cast<size_t>(ld) + grow;
                     *reinterpret_cast<float4 *>(dst + dst_off) = v;
-                } else {
-                    #pragma unroll
-                    for (int t = 0; t < 4; ++t) {
-                        if (grow + t < rows) {
-                            float val = s_out[col_in * BM + row_in + t];
-                            if constexpr (HAS_Y_SCALE) {
-                                if (y_scale != nullptr) val *= ys;
+                }
+            }
+        }
+    } else {
+        #pragma unroll 1
+        for (int s = 0; s < F4_STEPS; ++s) {
+            const int idx = s * 256 + tx;
+            if (TOTAL_F4 % 256 == 0 || idx < TOTAL_F4) {
+                const int col_in = idx / (BM / 4);
+                const int row_in = (idx % (BM / 4)) * 4;
+                const int gcol = tile_n + col_in;
+                const int grow = tile_m + row_in;
+                int out_col = gcol;
+                bool col_valid = gcol < col_end;
+                if constexpr (SCATTER_DST) {
+                    out_col = s_dst_col[col_in];
+                    col_valid = out_col >= 0;
+                }
+                if (col_valid) {
+                    float ys = 1.0f;
+                    if constexpr (HAS_Y_SCALE) {
+                        if (y_scale != nullptr) {
+                            ys = y_scale[out_col];
+                        }
+                    }
+                    const size_t dst_off =
+                        static_cast<size_t>(out_col) * static_cast<size_t>(ld) + grow;
+                    if (dst_vec4_ok && grow + 3 < rows) {
+                        float4 v = *reinterpret_cast<const float4 *>(s_out + col_in * BM + row_in);
+                        if constexpr (HAS_Y_SCALE) {
+                            if (y_scale != nullptr) {
+                                v.x *= ys; v.y *= ys; v.z *= ys; v.w *= ys;
                             }
-                            dst[dst_off + t] = val;
+                        }
+                        *reinterpret_cast<float4 *>(dst + dst_off) = v;
+                    } else {
+                        #pragma unroll
+                        for (int t = 0; t < 4; ++t) {
+                            if (grow + t < rows) {
+                                float val = s_out[col_in * BM + row_in + t];
+                                if constexpr (HAS_Y_SCALE) {
+                                    if (y_scale != nullptr) val *= ys;
+                                }
+                                dst[dst_off + t] = val;
+                            }
                         }
                     }
                 }

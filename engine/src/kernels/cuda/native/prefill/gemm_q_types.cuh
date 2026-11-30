@@ -330,6 +330,103 @@ __device__ __forceinline__ void store_w_nvfp4(
     }
 }
 
+/* Aligned-down 16-byte cp.async.cg raw loader + SMEM unpacker for NVFP4 K=128 (72 B / row).
+ * Each row's K=128 block is 8-byte aligned (align_off in {0, 8}), so 5 x 16 B = 80 B covers it
+ * with coalesced L1-bypass copies and zero live prefetch registers across the MMA loop. */
+template <int BM>
+__device__ __forceinline__ void issue_w_nvfp4_raw(
+        uint8_t *s_raw,
+        const uint8_t * __restrict__ w,
+        int kh128, int tile_m, int rows, int n_k128_total, int tx) {
+    constexpr int CHUNKS = 5;
+    constexpr int RAW_ROW = 80;
+    constexpr int TOTAL_Q = BM * CHUNKS;
+    constexpr int STEPS = (TOTAL_Q + 255) / 256;
+    const size_t row_bytes = static_cast<size_t>(n_k128_total) * 72u;
+    const size_t k_off     = static_cast<size_t>(kh128) * 72u;
+    const int max_row = rows - 1;
+    const bool safe_bulk = (tile_m + BM < rows) || (kh128 + 1 < n_k128_total);
+
+    int r = tx / CHUNKS;
+    int c = tx - r * CHUNKS;
+    if (safe_bulk) {
+        #pragma unroll 1
+        for (int s = 0; s < STEPS; ++s) {
+            const int idx = s * 256 + tx;
+            if (TOTAL_Q % 256 == 0 || idx < TOTAL_Q) {
+                const int grow = min(tile_m + r, max_row);
+                const uint8_t *bptr = w + static_cast<size_t>(grow) * row_bytes + k_off;
+                const uint32_t align_off =
+                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(bptr) & 15u);
+                cp_async_cg_16(s_raw + r * RAW_ROW + c * 16, (bptr - align_off) + c * 16, true);
+            }
+            r += 51;
+            c += 1;
+            if (c >= CHUNKS) { c -= CHUNKS; r += 1; }
+        }
+    } else {
+        #pragma unroll 1
+        for (int s = 0; s < STEPS; ++s) {
+            const int idx = s * 256 + tx;
+            if (TOTAL_Q % 256 == 0 || idx < TOTAL_Q) {
+                const int grow = min(tile_m + r, max_row);
+                const uint8_t *bptr = w + static_cast<size_t>(grow) * row_bytes + k_off;
+                const uint32_t align_off =
+                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(bptr) & 15u);
+                const uint8_t *src = (bptr - align_off) + c * 16;
+                uint8_t *dst = s_raw + r * RAW_ROW + c * 16;
+                if (c < 4 || grow < max_row || align_off != 0u) {
+                    cp_async_cg_16(dst, src, true);
+                } else {
+                    cp_async_ca_4(dst + 0, src + 0, true);
+                    cp_async_ca_4(dst + 4, src + 4, true);
+                }
+            }
+            r += 51;
+            c += 1;
+            if (c >= CHUNKS) { c -= CHUNKS; r += 1; }
+        }
+    }
+}
+
+template <int BM>
+__device__ __forceinline__ void unpack_w_nvfp4_raw(
+        uint32_t *s_wq_u32,
+        float *s_wsc,
+        const uint8_t *s_raw,
+        uint32_t w_align,
+        int kh128, int tile_m, int rows, int n_k128_total, int tx) {
+    static_assert(BM == 128, "unpack_w_nvfp4_raw expects BM == 128 (2 blocks/row across 256 threads)");
+    const int max_row = rows - 1;
+    const uint32_t n_k128_u = static_cast<uint32_t>(n_k128_total);
+    const uint32_t kh_u = static_cast<uint32_t>(kh128);
+    const int r = tx >> 1;
+    const int blk = tx & 1;
+    const int grow = min(tile_m + r, max_row);
+    const uint32_t align_off =
+        (w_align + ((static_cast<uint32_t>(grow) * n_k128_u + kh_u) & 1u) * 8u) & 15u;
+    const uint32_t *bptr =
+        reinterpret_cast<const uint32_t *>(s_raw + r * 80 + align_off + blk * 36);
+    const uint32_t d4_reg = bptr[0];
+    const int swiz_row = r & 7;
+    float sc[4];
+    #pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+        const uint32_t q0 = bptr[1 + 2 * sub + 0];
+        const uint32_t q1 = bptr[1 + 2 * sub + 1];
+        uint4 packed;
+        packed.x = e2m1_nibbles_to_s8x4(q0 & 0x0F0F0F0Fu);
+        packed.y = e2m1_nibbles_to_s8x4(q1 & 0x0F0F0F0Fu);
+        packed.z = e2m1_nibbles_to_s8x4((q0 >> 4) & 0x0F0F0F0Fu);
+        packed.w = e2m1_nibbles_to_s8x4((q1 >> 4) & 0x0F0F0F0Fu);
+        const int ch = (blk * 4 + sub) ^ swiz_row;
+        *reinterpret_cast<uint4 *>(s_wq_u32 + r * 32 + ch * 4) = packed;
+        sc[sub] = ue4m3_to_fp32_half(static_cast<uint8_t>((d4_reg >> (sub * 8)) & 0xFFu));
+    }
+    *reinterpret_cast<float4 *>(s_wsc + r * 8 + blk * 4) =
+        make_float4(sc[0], sc[1], sc[2], sc[3]);
+}
+
 /* ============================================================================
  * Zero-shuffle, zero-bank-conflict in-register SMEM decoders (Q8_0, Q5_0)
  * ============================================================================ */
@@ -546,11 +643,13 @@ __host__ __device__ constexpr int w_stage_bytes(int BM) {
     }
 }
 
-template <WeightType WTYPE, bool SUB256_K = false>
+template <WeightType WTYPE, bool SUB256_K = false, bool NVFP4_RAW_PIPE = false>
 __host__ __device__ constexpr int w_total_bytes(int BM, int BN) {
     if constexpr (WTYPE == WeightType::Q6_K) {
         const int raw_bufs = (BN <= 32) ? 2 : 1;
         return raw_bufs * (BM * 224) + BM * 160;
+    } else if constexpr (WTYPE == WeightType::NVFP4 && NVFP4_RAW_PIPE) {
+        return BM * 80 + BM * 160;
     } else {
         return 2 * w_stage_bytes<WTYPE, SUB256_K>(BM);
     }
@@ -574,10 +673,10 @@ __host__ __device__ constexpr int xd_stage_bytes(int BN) {
     }
 }
 
-template <WeightType WTYPE, int BM, int BN, bool SUB256_K = false>
+template <WeightType WTYPE, int BM, int BN, bool SUB256_K = false, bool NVFP4_RAW_PIPE = false>
 __host__ __device__ constexpr size_t type_smem_bytes() {
     constexpr size_t smem_main =
-        static_cast<size_t>(w_total_bytes<WTYPE, SUB256_K>(BM, BN)) +
+        static_cast<size_t>(w_total_bytes<WTYPE, SUB256_K, NVFP4_RAW_PIPE>(BM, BN)) +
         2u * static_cast<size_t>(xq_stage_bytes<WTYPE>(BN)) +
         2u * static_cast<size_t>(xd_stage_bytes<WTYPE>(BN));
     constexpr size_t smem_epi = static_cast<size_t>(BM) * static_cast<size_t>(BN) * sizeof(float);
@@ -589,7 +688,8 @@ __host__ __device__ constexpr size_t type_smem_bytes() {
  * ============================================================================ */
 
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, bool TRAILING_SYNC,
-          bool GROUPED = false, bool W_EVICT_FIRST = false, bool SUB256_K = false>
+          bool GROUPED = false, bool W_EVICT_FIRST = false, bool SUB256_K = false,
+          bool NVFP4_RAW_PIPE = false>
 __device__ __forceinline__ void process_typed_tile(
         uint8_t *smem,
         const uint8_t * __restrict__ w,
@@ -614,7 +714,7 @@ __device__ __forceinline__ void process_typed_tile(
     constexpr int N_GRP   = (N_TILES >= 8) ? 4 : N_TILES;
 
     constexpr int W_STAGE_BYTES  = w_stage_bytes<WTYPE, SUB256_K>(BM);
-    constexpr int W_TOTAL_BYTES  = w_total_bytes<WTYPE, SUB256_K>(BM, BN);
+    constexpr int W_TOTAL_BYTES  = w_total_bytes<WTYPE, SUB256_K, NVFP4_RAW_PIPE>(BM, BN);
     constexpr int XQ_STAGE_BYTES = xq_stage_bytes<WTYPE>(BN);
     constexpr int XD_STAGE_BYTES = xd_stage_bytes<WTYPE>(BN);
 
@@ -1117,37 +1217,79 @@ __device__ __forceinline__ void process_typed_tile(
 
         if constexpr (WTYPE == WeightType::NVFP4) {
             const int n_k128_total = k_total >> 7;
-            uint32_t d4_reg;
-            uint2 qs_reg[BM == 128 ? 4 : 2];
-            issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kb_start, tile_n, col_end, x_cols, x_cols_pad, tx);
-            cp_async_commit();
-            prefetch_w_nvfp4<BM>(d4_reg, qs_reg, w, kb_start, tile_m, rows, n_k128_total, tx);
-            store_w_nvfp4<BM>(reinterpret_cast<uint32_t *>(sw_ptr(0)),
-                              reinterpret_cast<float *>(sw_ptr(0) + BM * 128),
-                              d4_reg, qs_reg, tx);
-            cp_async_wait<0>();
-            __syncthreads();
+            if constexpr (NVFP4_RAW_PIPE) {
+                uint8_t *s_raw = smem;
+                uint8_t *swq   = smem + BM * 80;
+                float   *swsc  = reinterpret_cast<float *>(smem + BM * 80 + BM * 128);
+                const uint32_t w_align = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(w) & 15u);
 
-            for (int kh = kb_start; kh < kb_end; ++kh) {
-                const int cur = (kh - kb_start) & 1;
-                const int nxt = cur ^ 1;
-                const bool has_next = (kh + 1) < kb_end;
+                issue_w_nvfp4_raw<BM>(s_raw, w, kb_start, tile_m, rows, n_k128_total, tx);
+                issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds,
+                                                 kb_start, tile_n, col_end, x_cols, x_cols_pad, tx);
+                cp_async_commit();
+                cp_async_wait<0>();
+                __syncthreads();
+                unpack_w_nvfp4_raw<BM>(reinterpret_cast<uint32_t *>(swq), swsc, s_raw, w_align,
+                                       kb_start, tile_m, rows, n_k128_total, tx);
+                __syncthreads();
 
-                if (has_next) {
-                    issue_x_k128<BN, false, GROUPED>(sxq_ptr(nxt), sxd_ptr(nxt), nullptr, x_qs, x_ds, kh + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
-                    cp_async_commit();
-                    prefetch_w_nvfp4<BM>(d4_reg, qs_reg, w, kh + 1, tile_m, rows, n_k128_total, tx);
+                #pragma unroll 1
+                for (int kh = kb_start; kh < kb_end; ++kh) {
+                    const int cur = (kh - kb_start) & 1;
+                    const int nxt = cur ^ 1;
+                    const bool has_next = (kh + 1) < kb_end;
+
+                    if (has_next) {
+                        issue_w_nvfp4_raw<BM>(s_raw, w, kh + 1, tile_m, rows, n_k128_total, tx);
+                        issue_x_k128<BN, false, GROUPED>(sxq_ptr(nxt), sxd_ptr(nxt), nullptr,
+                                                         x_qs, x_ds, kh + 1, tile_n, col_end,
+                                                         x_cols, x_cols_pad, tx);
+                        cp_async_commit();
+                    }
+
+                    run_k16_scaled_half(swq, swsc, sxq_ptr(cur), sxd_ptr(cur));
+
+                    if (has_next) {
+                        cp_async_wait<0>();
+                        __syncthreads();
+                        unpack_w_nvfp4_raw<BM>(reinterpret_cast<uint32_t *>(swq), swsc, s_raw,
+                                               w_align, kh + 1, tile_m, rows, n_k128_total, tx);
+                        __syncthreads();
+                    }
                 }
+            } else {
+                uint32_t d4_reg;
+                uint2 qs_reg[BM == 128 ? 4 : 2];
+                issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kb_start, tile_n, col_end, x_cols, x_cols_pad, tx);
+                cp_async_commit();
+                prefetch_w_nvfp4<BM>(d4_reg, qs_reg, w, kb_start, tile_m, rows, n_k128_total, tx);
+                store_w_nvfp4<BM>(reinterpret_cast<uint32_t *>(sw_ptr(0)),
+                                  reinterpret_cast<float *>(sw_ptr(0) + BM * 128),
+                                  d4_reg, qs_reg, tx);
+                cp_async_wait<0>();
+                __syncthreads();
 
-                run_k16_scaled_half(sw_ptr(cur), reinterpret_cast<const float *>(sw_ptr(cur) + BM * 128),
-                                    sxq_ptr(cur), sxd_ptr(cur));
+                for (int kh = kb_start; kh < kb_end; ++kh) {
+                    const int cur = (kh - kb_start) & 1;
+                    const int nxt = cur ^ 1;
+                    const bool has_next = (kh + 1) < kb_end;
 
-                if (has_next) {
-                    store_w_nvfp4<BM>(reinterpret_cast<uint32_t *>(sw_ptr(nxt)),
-                                      reinterpret_cast<float *>(sw_ptr(nxt) + BM * 128),
-                                      d4_reg, qs_reg, tx);
-                    cp_async_wait<0>();
-                    __syncthreads();
+                    if (has_next) {
+                        issue_x_k128<BN, false, GROUPED>(sxq_ptr(nxt), sxd_ptr(nxt), nullptr, x_qs, x_ds, kh + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
+                        cp_async_commit();
+                        prefetch_w_nvfp4<BM>(d4_reg, qs_reg, w, kh + 1, tile_m, rows, n_k128_total, tx);
+                    }
+
+                    run_k16_scaled_half(sw_ptr(cur), reinterpret_cast<const float *>(sw_ptr(cur) + BM * 128),
+                                        sxq_ptr(cur), sxd_ptr(cur));
+
+                    if (has_next) {
+                        store_w_nvfp4<BM>(reinterpret_cast<uint32_t *>(sw_ptr(nxt)),
+                                          reinterpret_cast<float *>(sw_ptr(nxt) + BM * 128),
+                                          d4_reg, qs_reg, tx);
+                        cp_async_wait<0>();
+                        __syncthreads();
+                    }
                 }
             }
         } else {
@@ -1802,7 +1944,7 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
 
 #ifdef GEMM_Q_DEFINE_MMID_HELPERS
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
-          bool SUB256_K = false>
+          bool SUB256_K = false, bool NVFP4_RAW_PIPE = false>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 gemm_q_type_mmid_kernel(
         const uint8_t * __restrict__ w,
@@ -1827,7 +1969,8 @@ gemm_q_type_mmid_kernel(
 
     const uint8_t *w_expert = w + static_cast<size_t>(grp[0]) * expert_stride;
     const int n_k_iters = typed_k_iters<WTYPE>(k);
-    process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, false, true, false, SUB256_K>(
+    process_typed_tile<WTYPE, BM, BN, WARPS_M, WARPS_N, false, true, false, SUB256_K,
+                       NVFP4_RAW_PIPE>(
         smem, w_expert, x_qs, x_ds, dst, nullptr, nullptr, 0u, nullptr, y_scale, ids_dst, s_dst_col,
         rows, grp[2], total_cols, total_cols_pad, ld, k,
         tm * BM, grp[1], 0, n_k_iters);
@@ -1839,16 +1982,17 @@ gemm_q_type_mmid_kernel(
 }
 
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
-          bool SUB256_K = false>
+          bool SUB256_K = false, bool NVFP4_RAW_PIPE = false>
 inline cudaError_t launch_typed_mmid_tile_impl(
         const uint8_t *w, const int8_t *x_qs, const float *x_ds,
         const int *ids_dst, const int *expert_bounds, float *dst, const float *y_scale,
         size_t expert_stride, int rows, int k, int n_experts, int total_cols, int ld,
         int device, cudaStream_t stream) {
-    constexpr size_t smem = type_smem_bytes<WTYPE, BM, BN, SUB256_K>();
+    constexpr size_t smem = type_smem_bytes<WTYPE, BM, BN, SUB256_K, NVFP4_RAW_PIPE>();
     static std::atomic<uint64_t> done_mask{0ULL};
     cudaError_t err = ensure_kernel_attrs(
-        gemm_q_type_mmid_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, SUB256_K>,
+        gemm_q_type_mmid_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, SUB256_K,
+                                NVFP4_RAW_PIPE>,
         smem, device, done_mask);
     if (err != cudaSuccess) {
         return err;
@@ -1858,14 +2002,15 @@ inline cudaError_t launch_typed_mmid_tile_impl(
     const int64_t active_experts = (total_cols < n_experts) ? total_cols : n_experts;
     const int64_t max_col_tiles = ceil_div_i64(total_cols, BN) + active_experts;
     const int64_t total_blocks = tiles_m * max_col_tiles;
-    gemm_q_type_mmid_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, SUB256_K>
+    gemm_q_type_mmid_kernel<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, SUB256_K, NVFP4_RAW_PIPE>
         <<<static_cast<unsigned>(total_blocks), 256u, smem, stream>>>(
             w, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
             rows, k, n_experts, total_cols, total_cols_pad, ld, static_cast<int>(tiles_m));
     return cudaGetLastError();
 }
 
-template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
+          bool NVFP4_RAW_PIPE = false>
 inline cudaError_t launch_typed_mmid_tile(
         const uint8_t *w, const int8_t *x_qs, const float *x_ds,
         const int *ids_dst, const int *expert_bounds, float *dst, const float *y_scale,
@@ -1873,14 +2018,27 @@ inline cudaError_t launch_typed_mmid_tile(
         int device, cudaStream_t stream) {
     if constexpr (typed_supports_sub256_k<WTYPE>()) {
         if ((k & 255) != 0) {
-            return launch_typed_mmid_tile_impl<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, true>(
+            return launch_typed_mmid_tile_impl<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, true,
+                                               NVFP4_RAW_PIPE>(
                 w, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
                 rows, k, n_experts, total_cols, ld, device, stream);
         }
     }
-    return launch_typed_mmid_tile_impl<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, false>(
+    return launch_typed_mmid_tile_impl<WTYPE, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, false,
+                                       NVFP4_RAW_PIPE>(
         w, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
         rows, k, n_experts, total_cols, ld, device, stream);
+}
+
+/* Opt-in 128x64 (2 CTAs/SM) cp.async.cg.16 raw-staged NVFP4 MMID path for
+ * large MoE prefill chunks (mean > 64 tokens/expert). Stays default-off until
+ * qualified across targets; enable with FIFI_CUDA_NVFP4_MMID_FAST=1. */
+inline bool nvfp4_mmid_fast_enabled() {
+    static const bool enabled = []() {
+        const char *env = std::getenv("FIFI_CUDA_NVFP4_MMID_FAST");
+        return env != nullptr && std::strcmp(env, "1") == 0;
+    }();
+    return enabled;
 }
 
 template <WeightType WTYPE>
@@ -1892,6 +2050,13 @@ inline cudaError_t launch_typed_mmid(
     const uint8_t *wb = reinterpret_cast<const uint8_t *>(w);
     const int64_t tc = static_cast<int64_t>(total_cols);
     const int64_t ne = static_cast<int64_t>(n_experts);
+    if constexpr (WTYPE == WeightType::NVFP4) {
+        if (nvfp4_mmid_fast_enabled() && m > 64 && tc > 64LL * ne) {
+            return launch_typed_mmid_tile<WTYPE, 128, 64, 4, 2, 2, true>(
+                wb, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,
+                rows, k, n_experts, total_cols, ld, device, stream);
+        }
+    }
     if (m <= 16 || tc <= 16LL * ne) {
         return launch_typed_mmid_tile<WTYPE, 64, 16, 4, 2, 2>(
             wb, x_qs, x_ds, ids_dst, expert_bounds, dst, y_scale, expert_stride,

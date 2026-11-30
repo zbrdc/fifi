@@ -2113,6 +2113,193 @@ fn gemm_q_sub256_q80_q50_nvfp4_dense_and_mmid_match_fp64() {
 }
 
 #[test]
+fn gemm_q_nvfp4_mmid_large_chunk_and_tail_match_fp64() {
+    let Some((ctx, stream, _fixup, _fixup_bytes, _nsm)) =
+        open_ampere("gemm_q_nvfp4_mmid_large_chunk_and_tail_match_fp64")
+    else {
+        return;
+    };
+
+    // Exercises the large-chunk NVFP4 MMID path (m > 64, total_cols > 64 * n_experts)
+    // across single-block k=128, odd-k128 k=384, and Inkling down-proj k=1152, covering
+    // both aligned vector epilogue (col_off=0, n%128==0) and unaligned row-tail epilogue
+    // with and without per-column y_scale.
+    struct Nvfp4MmidCase {
+        k: usize,
+        n: usize,
+        n_experts: usize,
+        m: usize,
+        top_k: usize,
+        col_off: usize,
+        ld: usize,
+        use_yscale: bool,
+    }
+    let cases = [
+        Nvfp4MmidCase {
+            k: 128,
+            n: 256,
+            n_experts: 4,
+            m: 132,
+            top_k: 4,
+            col_off: 0,
+            ld: 256,
+            use_yscale: false,
+        },
+        Nvfp4MmidCase {
+            k: 384,
+            n: 259,
+            n_experts: 4,
+            m: 140,
+            top_k: 4,
+            col_off: 4,
+            ld: 268,
+            use_yscale: true,
+        },
+        Nvfp4MmidCase {
+            k: 1152,
+            n: 256,
+            n_experts: 4,
+            m: 128,
+            top_k: 4,
+            col_off: 0,
+            ld: 256,
+            use_yscale: true,
+        },
+    ];
+
+    for (ci, case) in cases.iter().enumerate() {
+        let Nvfp4MmidCase {
+            k,
+            n,
+            n_experts,
+            m,
+            top_k,
+            col_off,
+            ld,
+            use_yscale,
+        } = *case;
+        let shape = GemmQIdsShape {
+            n_experts,
+            m,
+            top_k,
+        };
+        let tc = shape.total_cols();
+        let row_stride = k + 4;
+        let raw_ids = make_skewed_router_ids(shape, 0x7100_0001 + ci as u64);
+        let (guarded_ids, _, _, _, _) = host_guard_and_sort(shape, &raw_ids);
+        let ids_buf = testkit::upload_bytes(&ctx, &le_i32(&raw_ids));
+        let ids_g_buf = ctx.allocate(tc * 4).expect("ids_g");
+        let ids_src1_buf = ctx.allocate(tc * 4).expect("ids_src1");
+        let ids_dst_buf = ctx.allocate(tc * 4).expect("ids_dst");
+        let bounds_buf = ctx.allocate((n_experts + 1) * 4).expect("bounds");
+        let built = ctx
+            .gemm_q_build_ids(
+                &stream,
+                GemmQBuildIdsCall {
+                    shape,
+                    ids: ids_buf.range(0, tc * 4).expect("ids"),
+                    ids_g: ids_g_buf.range(0, tc * 4).expect("ids_g"),
+                    ids_src1: ids_src1_buf.range(0, tc * 4).expect("ids_src1"),
+                    ids_dst: ids_dst_buf.range(0, tc * 4).expect("ids_dst"),
+                    expert_bounds: bounds_buf.range(0, (n_experts + 1) * 4).expect("bounds"),
+                    status: None,
+                },
+            )
+            .expect("nvfp4 large build_ids");
+
+        let x = make_activations(tc, k, row_stride, 0x7200_0001 + ci as u64);
+        let x_buf = testkit::upload_f32(&ctx, &x);
+        let y_need = gemm_q_grouped_act_bytes(k, tc).expect("nvfp4 large grouped act");
+        let y_buf = testkit::upload_filled(&ctx, POISON, y_need + CANARY);
+        ctx.gemm_q_quantize_gather(
+            &stream,
+            &built,
+            GemmQQuantizeGatherCall {
+                k,
+                row_stride,
+                x_div: 1,
+                src_rows: tc,
+                x: x_buf.range(0, x_buf.bytes()).expect("x"),
+                y: y_buf.range(0, y_need).expect("y"),
+            },
+        )
+        .expect("nvfp4 large quantize_gather");
+
+        let y_scale_host: Vec<f32> = (0..tc).map(|j| 0.25 + 0.015 * (j % 17) as f32).collect();
+        let y_scale_buf = testkit::upload_f32(&ctx, &y_scale_host);
+        let ys_opt = use_yscale.then(|| y_scale_buf.range(0, tc * 4).expect("ys"));
+
+        let ty = GemmQType::Nvfp4;
+        let one_e = ty.weight_bytes(n, k).expect("one expert");
+        let expert_stride = one_e.next_multiple_of(16);
+        let mut w_stack = vec![0u8; (n_experts - 1) * expert_stride + one_e];
+        for e in 0..n_experts {
+            let w_e = make_weights(ty, n, k, 0x7300_0001 + ci as u64 * 97 + e as u64 * 29);
+            let off = e * expert_stride;
+            w_stack[off..off + one_e].copy_from_slice(&w_e);
+        }
+        let w_buf = testkit::upload_bytes(&ctx, &w_stack);
+        let dst_total = tc * ld * 4;
+        let dst_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+        ctx.gemm_q_mmid(
+            &stream,
+            &built,
+            GemmQMmidCall {
+                ty,
+                k,
+                n,
+                expert_stride,
+                ld,
+                col_off,
+                w: w_buf.range(0, w_stack.len()).expect("w"),
+                y: y_buf.range(0, y_need).expect("y"),
+                dst: dst_buf.range(0, dst_total).expect("dst"),
+                y_scale: ys_opt,
+            },
+        )
+        .unwrap_or_else(|e| panic!("nvfp4 large mmid k={k} n={n}: {e:?}"));
+        stream.synchronize().expect("sync");
+
+        let dst_bytes = testkit::read_bytes(&ctx, &dst_buf, dst_total + CANARY);
+        assert!(
+            dst_bytes[dst_total..].iter().all(|&b| b == POISON),
+            "nvfp4 large mmid k={k} n={n}: dst canary corrupted"
+        );
+        let dst_f32 = testkit::floats(&dst_bytes[..dst_total]);
+        let mut got = Vec::with_capacity(tc * n);
+        for slot in 0..tc {
+            for i in 0..ld {
+                let v = dst_f32[slot * ld + i];
+                if (col_off..col_off + n).contains(&i) {
+                    assert!(v.is_finite(), "nvfp4 large mmid k={k} n={n}: non-finite");
+                    got.push(f64::from(v));
+                } else {
+                    assert_eq!(v.to_bits(), 0xffff_ffff);
+                }
+            }
+        }
+        let want = reference_mmid_fp64(
+            ty,
+            &w_stack,
+            expert_stride,
+            &x,
+            row_stride,
+            1,
+            &guarded_ids,
+            n,
+            k,
+            n_experts,
+            use_yscale.then_some(&y_scale_host[..]),
+        );
+        let err = energy_nmse(&got, &want);
+        assert!(
+            err < 5e-4,
+            "nvfp4 large mmid k={k} n={n} ys={use_yscale}: NMSE {err:.3e} >= 5e-4"
+        );
+    }
+}
+
+#[test]
 fn gemm_q_sub256_policy_enables_sm86_by_default_and_preserves_rollback() {
     use super::sub256_prefill_enabled_for;
 
