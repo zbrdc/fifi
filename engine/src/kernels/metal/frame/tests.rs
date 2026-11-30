@@ -406,3 +406,35 @@ fn repeated_command_buffers_preserve_dependent_order_under_persistent_encoder() 
         assert_eq!(rig.values(), vec![expected; VALUES], "iter={iter}");
     }
 }
+
+#[test]
+fn kernel_cache_reuses_compiled_shader_by_source_pointer_and_length() {
+    const ALT_SOURCE: &str = "#include <metal_stdlib>\nusing namespace metal;\nkernel void affine_step(device float *x [[buffer(0)]], constant float &by [[buffer(1)]],\n                                uint i [[thread_position_in_grid]]) {\n  x[i] = x[i] + by;\n}\n";
+    let rig = Rig::new();
+    let first = rig.ctx.kernel(NAME, SOURCE).expect("first compile");
+    let second = rig.ctx.kernel(NAME, SOURCE).expect("cached lookup");
+    assert!(
+        Rc::ptr_eq(&first, &second),
+        "repeated lookups of the same static source must reuse the cached kernel"
+    );
+
+    let alt = rig.ctx.kernel(NAME, ALT_SOURCE).expect("alt compile");
+    assert!(
+        !Rc::ptr_eq(&first, &alt),
+        "distinct static sources with the same kernel name must not collide"
+    );
+
+    rig.launch(1.0);
+    assert_eq!(rig.values(), vec![1.0f32; VALUES]);
+    rig.ctx
+        .launch_repeated(
+            &alt,
+            &[rig.binding()],
+            &3.0f32.to_le_bytes(),
+            GRID,
+            GROUP,
+            1,
+        )
+        .expect("alt launch");
+    assert_eq!(rig.values(), vec![4.0f32; VALUES]);
+}

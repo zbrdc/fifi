@@ -18,7 +18,7 @@
 
 use std::{
     cell::{RefCell, RefMut},
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::c_void,
     rc::Rc,
     sync::{Mutex, OnceLock},
@@ -139,7 +139,7 @@ fn metal_profile_record(name: &str, grid: Grid, tg: Grid, repeats: usize, gpu_ns
 struct Open {
     command: RawCommand,
     dispatches: usize,
-    bound: Vec<*mut c_void>,
+    bound: HashSet<*mut c_void>,
 }
 
 pub(crate) struct Frame {
@@ -247,7 +247,7 @@ impl Frame {
                 threadgroup_bytes,
             )
             .map_err(launch_failure)?;
-            let bound: Vec<*mut c_void> = bindings.iter().map(|b| b.pointer).collect();
+            let bound: HashSet<*mut c_void> = bindings.iter().map(|b| b.pointer).collect();
             self.shared.commit_ahead(cmd, bound)?;
             self.shared.wait_all()?;
             let ns = self.shared.take_settled();
@@ -306,7 +306,7 @@ impl Frame {
             self.open = Some(Open {
                 command,
                 dispatches: 0,
-                bound: Vec::new(),
+                bound: HashSet::with_capacity(64),
             });
         }
         Ok(self.open.as_mut().expect("opened above"))
@@ -322,9 +322,7 @@ impl Frame {
         let full = {
             let open = self.open.as_mut().expect("an open command buffer");
             for pointer in pointers {
-                if !open.bound.contains(&pointer) {
-                    open.bound.push(pointer);
-                }
+                open.bound.insert(pointer);
             }
             open.dispatches += count;
             open.dispatches >= self.per_buffer

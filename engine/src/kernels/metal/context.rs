@@ -20,7 +20,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{CString, c_int, c_void},
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
@@ -58,14 +58,18 @@ pub(crate) struct MetalContext {
     lease: Rc<Lease>,
 }
 
+/// Cache key for a compiled Metal shader: `(kernel_name, source_ptr, source_len)` over `&'static str`.
+type KernelKey = (&'static str, usize, usize);
+
 /// What a context and its buffers keep alive together: the runtime, the accounting and the
 /// compiled shaders.
 pub(super) struct Shared {
     runtime: RawRuntime,
     live_bytes: AtomicUsize,
     live_buffers: AtomicUsize,
-    /// The compiled shaders, by name and source.
-    kernels: RefCell<HashMap<(&'static str, &'static str), Rc<RawKernel>>>,
+    /// The compiled shaders, keyed by kernel name and `&'static str` source `(ptr, len)` to avoid
+    /// hashing and comparing multi-100 KiB MSL sources on every dispatch.
+    kernels: RefCell<HashMap<KernelKey, Rc<RawKernel>>>,
     /// The non-finite weight flag of the dense matvec, made at first use.
     flag: RefCell<Option<RawBuffer>>,
     /// The partials of the relative-attention step, made at first use.
@@ -84,7 +88,7 @@ pub(super) struct Shared {
 /// it binds, each once.
 struct InFlight {
     command: RawCommand,
-    bound: Vec<*mut c_void>,
+    bound: HashSet<*mut c_void>,
 }
 
 pub(crate) struct DeviceBuffer {
@@ -366,7 +370,7 @@ impl Shared {
         source: &'static str,
     ) -> Result<Rc<RawKernel>, EngError> {
         ensure_usable(&TERMINAL)?;
-        let key = (name, source);
+        let key = (name, source.as_ptr() as usize, source.len());
         if let Some(kernel) = self.kernels.borrow().get(&key) {
             return Ok(Rc::clone(kernel));
         }
@@ -416,7 +420,7 @@ impl Shared {
     pub(super) fn commit_ahead(
         &self,
         command: RawCommand,
-        bound: Vec<*mut c_void>,
+        bound: HashSet<*mut c_void>,
     ) -> Result<(), EngError> {
         ensure_usable(&TERMINAL)?;
         let _guard = DispatchGuard::enter(&TERMINAL);
