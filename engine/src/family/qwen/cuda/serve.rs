@@ -676,10 +676,16 @@ impl ExecutorOps for CardHost {
         if matches!(saved, Ok(false))
             && !logged_refusal
             && let Some(spare) = live_spare
-            && (bytes as u64) > live_budget
         {
+            // The store refused before the guard ran. Above the whole budget the snapshot alone
+            // is too large; below it the entries the store may retire cannot make room.
+            let why = if (bytes as u64) > live_budget {
+                ""
+            } else {
+                "; the entries it may retire cannot make room"
+            };
             eprintln!(
-                "qwen cuda: prefix save skipped ({fed} positions, {bytes} B): live budget {live_budget} B ({held_bytes} B held + {spare} B spare)"
+                "qwen cuda: prefix save skipped ({fed} positions, {bytes} B): live budget {live_budget} B ({held_bytes} B held + {spare} B spare){why}"
             );
         }
         self.prefix = slot;
