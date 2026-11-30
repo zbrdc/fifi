@@ -22,12 +22,14 @@ use super::{RAON_1_MINI_PREVIEW, Raon1Model, Raon1Spec, open_raon_1_mini_preview
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::DEVICE;
+use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
 use crate::family::project::cuda::{
     BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, Reserve, WeightLayout, served_admission,
 };
 use crate::family::session::Kept;
 use crate::family::step::attend::{Scoring, latent};
 use crate::family::step::layout::{AttentionSpec, PositionEncoding, StepStateLayout};
+use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
 use crate::family::step::recipe::{Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk};
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::{Map, Rows, StepIo};
@@ -282,6 +284,12 @@ pub(crate) struct Raon1Device {
     exact: Cell<bool>,
     /// True only while recording or running a graph-captured 1-row step reading `StepParams`.
     step_pos: Cell<bool>,
+    /// Opt-in routed-MoE working-set heat observer (`FIFI_MOE_HEAT_TELEMETRY=exact|gpu|compare`).
+    moe_heat: Option<StepMoeHeat>,
+    /// Maps layer index -> dense routed-layer index `[0..routed_layers)` for `moe_heat`.
+    visit_to_routed: Vec<Option<usize>>,
+    /// True while inside single-token decode so `moe_heat` separates decode from prefill heat.
+    moe_heat_is_decode: Cell<bool>,
 }
 
 /// One named stage of a traced feed.
@@ -403,6 +411,22 @@ impl Raon1Device {
             derived: Some(&derived),
         };
         layers.iter().try_for_each(|l| l.check(&map, DELTA, None))?;
+        let (visit_to_routed, routed_count, expert_bytes) =
+            routed_visit_map_and_expert_bytes(&layers, EXPERTS, |name| {
+                Ok(map.native(name)?.bytes() as u64)
+            })?;
+        let moe_heat = if routed_count > 0 {
+            let geom = MoeHeatGeometry::with_default_granule(
+                routed_count,
+                EXPERTS,
+                USED,
+                expert_bytes,
+                KV_BYTES_PER_POSITION,
+            );
+            StepMoeHeat::from_env(&ctx, "raon1", geom)?
+        } else {
+            None
+        };
         let sc = scratch(&OnDevice(&ctx), vocab, fixup)?;
         let state = State::from_layout(&Zeroed(OnDevice(&ctx)), &state_layout(spec, cells)?)?;
         let params = ctx.allocate(STEP_PARAMS_BYTES)?;
@@ -436,6 +460,9 @@ impl Raon1Device {
             rows: Cell::new(0),
             exact: Cell::new(false),
             step_pos: Cell::new(false),
+            moe_heat,
+            visit_to_routed,
+            moe_heat_is_decode: Cell::new(false),
         })
     }
 
@@ -446,6 +473,16 @@ impl Raon1Device {
 
     pub(crate) fn vocab(&self) -> usize {
         self.vocab
+    }
+
+    pub(crate) fn moe_heat_report(&self) -> Option<MoeHeatReport> {
+        self.moe_heat.as_ref().map(StepMoeHeat::report)
+    }
+
+    fn finish_moe_heat_step(&self, is_prefill: bool) -> Result<(), EngError> {
+        self.moe_heat
+            .as_ref()
+            .map_or(Ok(()), |h| h.on_step_end(&self.ctx, &self.stream, is_prefill))
     }
 
     /// Starts a new sequence: clears the delta-rule state, the convolution history and the latent
@@ -550,7 +587,9 @@ impl Raon1Device {
                 self.vocab,
             )?]);
         }
-        crate::family::step::walk::feed(self, tokens, pos0, head)
+        let out = crate::family::step::walk::feed(self, tokens, pos0, head)?;
+        self.finish_moe_heat_step(true)?;
+        Ok(out)
     }
 
     /// Whether a greedy token can be picked on the device without returning logits to the host.
@@ -617,18 +656,39 @@ impl Raon1Device {
         {
             (self.tail_replay, self.tail_vocab) = (Replay::default(), vocab);
         }
-        let mut replay = match pick_vocab {
-            Some(_) => std::mem::take(&mut self.tail_replay),
-            None => std::mem::take(&mut self.decode_replay),
-        };
-        let left = replay.run(&self.ctx, &self.stream, || {
-            self.run_step_graph(self.tail.as_ref().expect("checked"), pick_vocab)
-        });
-        match pick_vocab {
-            Some(_) => self.tail_replay = replay,
-            None => self.decode_replay = replay,
+        let disables_graph = self
+            .moe_heat
+            .as_ref()
+            .is_some_and(StepMoeHeat::disables_graph);
+        if disables_graph {
+            self.decode_replay = Replay::default();
+            self.tail_replay = Replay::default();
+            let prev = self.moe_heat_is_decode.replace(true);
+            let left = self.run_step_graph(self.tail.as_ref().expect("checked"), pick_vocab);
+            self.moe_heat_is_decode.set(prev);
+            self.sc.core.cur.set(left?);
+        } else {
+            let mut replay = match pick_vocab {
+                Some(_) => std::mem::take(&mut self.tail_replay),
+                None => std::mem::take(&mut self.decode_replay),
+            };
+            let was_recorded = replay.recorded();
+            let prev = self.moe_heat_is_decode.replace(true);
+            let left = replay.run(&self.ctx, &self.stream, || {
+                self.run_step_graph(self.tail.as_ref().expect("checked"), pick_vocab)
+            });
+            self.moe_heat_is_decode.set(prev);
+            let now_recorded = replay.recorded();
+            match pick_vocab {
+                Some(_) => self.tail_replay = replay,
+                None => self.decode_replay = replay,
+            }
+            self.sc.core.cur.set(left?);
+            if let Some(h) = &self.moe_heat {
+                h.record_graph_step(!was_recorded && now_recorded, was_recorded && now_recorded);
+            }
         }
-        self.sc.core.cur.set(left?);
+        self.finish_moe_heat_step(false)?;
         Ok(())
     }
 
@@ -639,8 +699,12 @@ impl Raon1Device {
         if self.tail.is_some() && !self.exact.get() && self.trace.borrow().is_none() {
             return self.run_replayed(token, pos, None);
         }
-        self.chunk(&[token], pos)?;
-        self.queue_head(0)
+        let prev = self.moe_heat_is_decode.replace(true);
+        let res = self.chunk(&[token], pos);
+        self.moe_heat_is_decode.set(prev);
+        res?;
+        self.queue_head(0)?;
+        self.finish_moe_heat_step(false)
     }
 
     /// Device buffers for logits readback and host-equal shortlist sampling.
@@ -928,6 +992,24 @@ impl Model for Raon1Device {
         let act = Rows::both(&sc.q8_ffn, &sc.act_ffn);
         let shared = sc.ffn_scratch(n, MOE_INTER, act)?;
         Ok(((MOE, self.situ_join()), &sc.moe, shared))
+    }
+
+    fn observe_routed(&self, visit: usize, n: usize) -> Result<(), EngError> {
+        let Some(heat) = &self.moe_heat else {
+            return Ok(());
+        };
+        let Some(routed_idx) = self.visit_to_routed.get(visit).copied().flatten() else {
+            return Ok(());
+        };
+        heat.observe_ids(
+            &self.ctx,
+            &self.stream,
+            routed_idx,
+            !self.moe_heat_is_decode.get(),
+            n,
+            USED,
+            &self.sc.moe.ids,
+        )
     }
 
     fn mixed_site(&self) -> Result<site::Mixed<'_>, EngError> {

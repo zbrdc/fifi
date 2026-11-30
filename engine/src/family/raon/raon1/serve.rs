@@ -100,9 +100,24 @@ mod device {
             self.keep(rows)
         }
 
-        fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> { self.put_back(kept) }
-        fn step_state(&self) -> Option<(&crate::family::step::state::State, &crate::kernels::cuda::DeviceStream)> { Some(self.step_state()) }
-        fn after_state_import(&mut self) { self.clear_cursor(); }
+        fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+            self.put_back(kept)
+        }
+
+        fn step_state(
+            &self,
+        ) -> Option<(&crate::family::step::state::State, &crate::kernels::cuda::DeviceStream)>
+        {
+            Some(self.step_state())
+        }
+
+        fn after_state_import(&mut self) {
+            self.clear_cursor();
+        }
+
+        fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
+            self.moe_heat_report()
+        }
     }
 
     /// The engine thread loads the model and announces the context it planned once validated.

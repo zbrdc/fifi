@@ -14,13 +14,15 @@
 //!   paired with [`DeviceEvent`]s are polled non-blockingly via [`PinnedBuf::try_wait`] in strict
 //!   FIFO submission order.
 
+use std::cell::RefCell;
 use std::time::Instant;
 
 use crate::EngError;
 use crate::family::mem::moe_heat::{
-    MoeHeatConfig, MoeHeatEpochTracker, MoeHeatGeometry, MoeHeatGpuStats, MoeHeatReport,
-    MonotonicCounterDiffer,
+    MoeHeatConfig, MoeHeatEpochTracker, MoeHeatGeometry, MoeHeatGpuStats, MoeHeatMode,
+    MoeHeatReport, MoeHeatTracker, MonotonicCounterDiffer,
 };
+use crate::family::step::recipe::{Forward, Layer};
 use crate::kernels::cuda::resident::moe_heat_tally::{
     MAX_MOE_HEAT_TALLY_EXPERTS, MoeHeatTallyCall,
 };
@@ -287,6 +289,155 @@ impl GpuMoeHeatObserver {
         stream.synchronize()?;
         let _ = self.harvest_ready()?;
         Ok(self.report())
+    }
+}
+
+/// Maps trunk visit indices to dense routed-layer indices `[0..routed_count)` and computes the
+/// mean weight bytes per routed expert across all `Forward::Routed` visits (accurate for
+/// mixed-quant models).
+pub(crate) fn routed_visit_map_and_expert_bytes(
+    layers: &[Layer],
+    experts_per_layer: usize,
+    mut stack_bytes: impl FnMut(&str) -> Result<u64, EngError>,
+) -> Result<(Vec<Option<usize>>, usize, u64), EngError> {
+    let mut visit_to_routed = Vec::with_capacity(layers.len());
+    let mut routed_count = 0usize;
+    let mut total_routed_bytes = 0u64;
+    for layer in layers {
+        if let Forward::Routed(names) = &layer.forward {
+            visit_to_routed.push(Some(routed_count));
+            routed_count += 1;
+            for stack in &names.stacks {
+                total_routed_bytes = total_routed_bytes.saturating_add(stack_bytes(stack)?);
+            }
+        } else {
+            visit_to_routed.push(None);
+        }
+    }
+    let total_experts = (routed_count as u64)
+        .saturating_mul(experts_per_layer as u64)
+        .max(1);
+    let mean_expert_bytes = (total_routed_bytes / total_experts).max(1);
+    Ok((visit_to_routed, routed_count, mean_expert_bytes))
+}
+
+/// Shared CUDA step-level MoE heat observer unifying `exact`, `gpu`, and `compare` modes across
+/// every routed-MoE family running on `family::step::recipe::Walk`.
+pub(crate) enum StepMoeHeat {
+    Host(Box<RefCell<MoeHeatTracker>>),
+    Gpu(Box<RefCell<GpuMoeHeatObserver>>),
+}
+
+impl StepMoeHeat {
+    /// Initializes an observer from `FIFI_MOE_HEAT_TELEMETRY` if armed.
+    pub(crate) fn from_env(
+        ctx: &CudaContext,
+        family: &str,
+        geom: MoeHeatGeometry,
+    ) -> Result<Option<Self>, EngError> {
+        let Some(cfg) = MoeHeatConfig::from_env()? else {
+            return Ok(None);
+        };
+        eprintln!(
+            "{family} cuda: moe heat telemetry ON (mode={:?}, layers={}, experts={}, top_k={}, mean_expert_bytes={}, kv_bytes_per_cell={}, staging_reserve={} B, pcie={:.1} GB/s, epoch_steps={})",
+            cfg.mode,
+            geom.layers,
+            geom.experts_per_layer,
+            geom.top_k,
+            geom.expert_bytes,
+            geom.kv_bytes_per_cell,
+            cfg.staging_reserve_bytes,
+            cfg.pcie_gb_s,
+            cfg.epoch_steps
+        );
+        let observer = match cfg.mode {
+            MoeHeatMode::Gpu => {
+                Self::Gpu(Box::new(RefCell::new(GpuMoeHeatObserver::new(ctx, geom, cfg)?)))
+            }
+            MoeHeatMode::Exact | MoeHeatMode::Compare => {
+                Self::Host(Box::new(RefCell::new(MoeHeatTracker::new(geom, cfg)?)))
+            }
+        };
+        Ok(Some(observer))
+    }
+
+    /// True when host-side per-step observation requires disabling CUDA Graph capture.
+    pub(crate) fn disables_graph(&self) -> bool {
+        matches!(self, Self::Host(_))
+    }
+
+    /// Records one routed layer pass from device expert IDs (`i32[n_tokens * top_k]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_ids(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        routed_idx: usize,
+        is_prefill: bool,
+        n_tokens: usize,
+        top_k: usize,
+        ids_buf: &DeviceBuffer,
+    ) -> Result<(), EngError> {
+        let Some(count) = n_tokens.checked_mul(top_k) else {
+            return Ok(());
+        };
+        let byte_len = count.saturating_mul(size_of::<i32>());
+        if byte_len == 0 || byte_len > ids_buf.bytes() {
+            return Ok(());
+        }
+        match self {
+            Self::Gpu(obs) => obs.borrow().tally_layer(
+                ctx,
+                stream,
+                routed_idx,
+                is_prefill,
+                ids_buf.range(0, byte_len)?,
+                count,
+            ),
+            Self::Host(tracker) => {
+                let mut raw = vec![0u8; byte_len];
+                stream.synchronize()?;
+                ctx.download(ids_buf, &mut raw)?;
+                let ids: Vec<i32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| i32::from_le_bytes(*c))
+                    .collect();
+                tracker
+                    .borrow_mut()
+                    .observe_layer(routed_idx, is_prefill, n_tokens, &ids);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn record_graph_step(&self, captured: bool, replayed: bool) {
+        if let Self::Gpu(obs) = self {
+            obs.borrow_mut().record_graph_step(captured, replayed);
+        }
+    }
+
+    pub(crate) fn on_step_end(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        is_prefill: bool,
+    ) -> Result<(), EngError> {
+        match self {
+            Self::Gpu(obs) => obs.borrow_mut().on_step_end(ctx, stream, is_prefill),
+            Self::Host(tracker) => {
+                tracker.borrow_mut().on_step_end(is_prefill);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn report(&self) -> MoeHeatReport {
+        match self {
+            Self::Host(tracker) => tracker.borrow().report(),
+            Self::Gpu(obs) => obs.borrow_mut().report(),
+        }
     }
 }
 

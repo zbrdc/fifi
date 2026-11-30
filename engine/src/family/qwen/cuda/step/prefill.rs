@@ -317,39 +317,15 @@ impl Model for LoopStep<'_> {
         let Some(routed_idx) = self.visit_to_routed.get(visit).copied().flatten() else {
             return Ok(());
         };
-        let Some(count) = n.checked_mul(dims.used) else {
-            return Ok(());
-        };
-        let byte_len = count.saturating_mul(size_of::<i32>());
-        if byte_len == 0 || byte_len > sc.ids.bytes() {
-            return Ok(());
-        }
-        let is_prefill = !self.moe_heat_is_decode.get();
-        match heat {
-            StepMoeHeat::Gpu(obs) => obs.borrow().tally_layer(
-                &self.ctx,
-                &self.stream,
-                routed_idx,
-                is_prefill,
-                sc.ids.range(0, byte_len)?,
-                count,
-            ),
-            StepMoeHeat::Host(tracker) => {
-                let mut raw = vec![0u8; byte_len];
-                self.stream.synchronize()?;
-                self.ctx.download(&sc.ids, &mut raw)?;
-                let ids: Vec<i32> = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| i32::from_le_bytes(*c))
-                    .collect();
-                tracker
-                    .borrow_mut()
-                    .observe_layer(routed_idx, is_prefill, n, &ids);
-                Ok(())
-            }
-        }
+        heat.observe_ids(
+            &self.ctx,
+            &self.stream,
+            routed_idx,
+            !self.moe_heat_is_decode.get(),
+            n,
+            dims.used,
+            &sc.ids,
+        )
     }
 
     fn delta(&self) -> Result<(delta::Dims, Option<delta::ChannelRows<'_>>), EngError> {
