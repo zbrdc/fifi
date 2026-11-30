@@ -232,6 +232,7 @@ pub(crate) fn start_with_sessions(
                 disk: None,
                 prefix_tier: PrefixTier::default(),
                 park,
+                active_h2d: None,
             };
             if let Some(plan) = &disk {
                 host.open_disk(plan, &model.rope);
@@ -353,6 +354,7 @@ struct CardHost {
     disk: Option<HostStoreDisk>,
     prefix_tier: PrefixTier,
     park: Option<SessionParkStore>,
+    active_h2d: Option<crate::family::step::state::AsyncSnapshotImport>,
 }
 
 macro_rules! fwd_field {
@@ -616,9 +618,59 @@ impl ExecutorOps for CardHost {
         self.pump_disk(PUMP_EMIT_BYTES);
     }
 
-    /// A graceful stop: writes the tips that exist only in host memory, within the tier's bound.
+    /// A graceful stop: writes the tips that exist only in memory, within the tier's bound.
     fn background_drain(&mut self) {
+        if let Some(disk) = self.disk.as_mut() {
+            disk.cancel_async_promote();
+        }
         self.drain_disk();
+    }
+
+    fn start_async_disk_promote(
+        &mut self,
+        prompt: &[u32],
+        _tip: Option<usize>,
+        cancel: Arc<AtomicBool>,
+    ) -> crate::family::executor::AsyncDiskPromoteStart {
+        use crate::family::executor::AsyncDiskPromoteStart;
+        use crate::family::kv_disk::AsyncPromoteStart;
+        if !crate::family::executor::async_disk_promote_enabled() || !self.has_prefix() {
+            return AsyncDiskPromoteStart::NotNeeded;
+        }
+        let path = self.restore_path();
+        let Some(parts) = self.disk_parts(Some(())) else {
+            return AsyncDiskPromoteStart::NotNeeded;
+        };
+        match parts
+            .disk
+            .begin_async_promote(&parts.family, parts.store, &path, prompt, cancel)
+        {
+            AsyncPromoteStart::NotNeeded => AsyncDiskPromoteStart::NotNeeded,
+            AsyncPromoteStart::Busy => AsyncDiskPromoteStart::Busy,
+            AsyncPromoteStart::Started => AsyncDiskPromoteStart::Started,
+        }
+    }
+
+    fn poll_async_disk_promote(&mut self) -> crate::family::executor::AsyncDiskPromotePoll {
+        use crate::family::executor::AsyncDiskPromotePoll;
+        use crate::family::kv_disk::AsyncPromotePoll;
+        let path = self.restore_path();
+        let Some(mut parts) = self.disk_parts(Some(())) else {
+            return AsyncDiskPromotePoll::Ready;
+        };
+        match parts
+            .disk
+            .poll_async_promote(&mut parts.family, parts.store, &path)
+        {
+            AsyncPromotePoll::Pending => AsyncDiskPromotePoll::Pending,
+            AsyncPromotePoll::Done(_) => AsyncDiskPromotePoll::Ready,
+        }
+    }
+
+    fn cancel_async_disk_promote(&mut self) {
+        if let Some(disk) = self.disk.as_mut() {
+            disk.cancel_async_promote();
+        }
     }
 
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
@@ -750,6 +802,80 @@ impl PartHost for CardHost {
 
     fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
         self.park.as_ref().map(SessionParkStore::telemetry_arc)
+    }
+
+    fn begin_part_h2d_restore(
+        &mut self,
+        part: &mut LoopPart,
+        st: &mut DecodeSession,
+        prompt: &[u32],
+    ) -> Result<Option<usize>, EngError> {
+        if !crate::family::executor::async_disk_promote_enabled()
+            || !self.has_prefix()
+            || self.active_h2d.is_some()
+        {
+            return Ok(None);
+        }
+        if !self.stepper.device().step.ensure_async_h2d_ready()? {
+            return Ok(None);
+        }
+        self.prefix.set_shadow_enabled(shadow_block_lcp_enabled());
+        let path = self.step().prefix_path();
+        let mut slot = std::mem::take(&mut self.prefix);
+        let mut started: Option<crate::family::step::state::AsyncSnapshotImport> = None;
+        let covered = st.restore_prefix(&mut slot, prompt, path, |saved| {
+            let imp = self
+                .stepper
+                .device()
+                .step
+                .begin_part_h2d_restore(part, saved)?;
+            started = Some(imp);
+            Ok(())
+        });
+        self.prefix = slot;
+        let covered = covered?;
+        self.prefix_lookup = prefix_lookup(&self.prefix, prompt, covered);
+        if self.disk.is_some() {
+            self.prefix_tier = self.restore_tier_of(covered, None);
+        }
+        if covered > 0
+            && let Some(imp) = started
+        {
+            self.active_h2d = Some(imp);
+            Ok(Some(covered))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn step_part_h2d_restore(
+        &mut self,
+        part: &mut LoopPart,
+        max_chunks: usize,
+        blocking: bool,
+    ) -> Result<bool, EngError> {
+        let Some(mut imp) = self.active_h2d.take() else {
+            return Ok(true);
+        };
+        let done = self
+            .stepper
+            .device()
+            .step
+            .step_part_h2d_restore(part, &mut imp, max_chunks, blocking)?;
+        if !done {
+            self.active_h2d = Some(imp);
+        }
+        Ok(done)
+    }
+
+    fn abort_part_h2d_restore(&mut self, part: &mut LoopPart, st: &mut DecodeSession) {
+        if let Some(mut imp) = self.active_h2d.take() {
+            self.stepper
+                .device()
+                .step
+                .abort_part_h2d_restore(part, &mut imp);
+        }
+        *st = DecodeSession::default();
     }
 }
 

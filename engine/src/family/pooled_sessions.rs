@@ -173,6 +173,28 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn session_park_telemetry(&self) -> Option<&Arc<SessionParkTelemetry>> {
         None
     }
+    /// Starts an incremental copy-stream H2D prefix restore directly into an inactive `part`
+    /// while other sequences continue decoding on the compute stream. Returns `Ok(None)` to fall
+    /// back to synchronous `restore_prefix_under`.
+    fn begin_part_h2d_restore(
+        &mut self,
+        _part: &mut Self::Part,
+        _st: &mut DecodeSession,
+        _prompt: &[u32],
+    ) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    /// Advances an active copy-stream H2D restore on an inactive `part`.
+    fn step_part_h2d_restore(
+        &mut self,
+        _part: &mut Self::Part,
+        _max_chunks: usize,
+        _blocking: bool,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+    /// Cancels an active copy-stream H2D restore on an inactive `part`, resetting device state.
+    fn abort_part_h2d_restore(&mut self, _part: &mut Self::Part, _st: &mut DecodeSession) {}
 }
 
 /// One session of a [`PooledSessions`] engine.
@@ -1161,6 +1183,77 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         tip: usize,
     ) -> Result<usize> {
         self.restore_prefix_with_limit(st, prompt, Some(tip))
+    }
+
+    fn start_async_disk_promote(
+        &mut self,
+        prompt: &[u32],
+        tip: Option<usize>,
+        cancel: Arc<AtomicBool>,
+    ) -> crate::family::executor::AsyncDiskPromoteStart {
+        ExecutorOps::start_async_disk_promote(&mut self.step, prompt, tip, cancel)
+    }
+
+    fn poll_async_disk_promote(&mut self) -> crate::family::executor::AsyncDiskPromotePoll {
+        ExecutorOps::poll_async_disk_promote(&mut self.step)
+    }
+
+    fn cancel_async_disk_promote(&mut self) {
+        ExecutorOps::cancel_async_disk_promote(&mut self.step);
+    }
+
+    fn begin_async_h2d_restore(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        prompt: &[u32],
+        tip: Option<usize>,
+    ) -> Result<Option<usize>> {
+        if self.single {
+            return Ok(None);
+        }
+        // Keep semantic anchors on the synchronous path when armed and matching longer.
+        let limit = prompt
+            .len()
+            .saturating_sub(1)
+            .min(tip.unwrap_or(usize::MAX));
+        if PartHost::semantic_anchors_armed(&self.step) && limit > 0 {
+            let legacy_len = self.step.prefix_store_match_len(prompt).min(limit);
+            let sem_len = self.step.peek_semantic_anchor_len(prompt, limit);
+            if sem_len > 0 && sem_len >= legacy_len {
+                return Ok(None);
+            }
+        }
+        // Move `st`'s part out of `self.step` into `st.slot` so `copy_stream` writes exclusively
+        // to `st`'s inactive device buffers while active sessions keep decoding on `compute_stream`.
+        self.deactivate()?;
+        let mut inner = st.slot.inner.borrow_mut();
+        let Some(part) = inner.part.as_mut() else {
+            return Ok(None);
+        };
+        PartHost::begin_part_h2d_restore(&mut self.step, part, &mut st.core, prompt)
+    }
+
+    fn step_async_h2d_restore(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        max_chunks: usize,
+        blocking: bool,
+    ) -> Result<bool> {
+        let mut inner = st.slot.inner.borrow_mut();
+        let Some(part) = inner.part.as_mut() else {
+            return Err(EngError::Backend {
+                operation: "pooled_sessions_async_h2d",
+                message: "the restoring session's sequence part is missing".to_owned(),
+            });
+        };
+        PartHost::step_part_h2d_restore(&mut self.step, part, max_chunks, blocking)
+    }
+
+    fn abort_async_h2d_restore(&mut self, st: &mut PooledSession<E::Part>) {
+        let mut inner = st.slot.inner.borrow_mut();
+        if let Some(part) = inner.part.as_mut() {
+            PartHost::abort_part_h2d_restore(&mut self.step, part, &mut st.core);
+        }
     }
 
     fn session_parking_armed(&self) -> bool {

@@ -254,6 +254,19 @@ impl PinnedBuf {
         Ok(())
     }
 
+    /// Non-blocking completion check: releases the pinned buffer and returns `Ok(true)` once
+    /// `event` (covering the buffer's pending transfer) has completed; returns `Ok(false)` while
+    /// the transfer is still in flight.
+    pub(crate) fn try_wait(&mut self, event: &DeviceEvent) -> Result<bool, EngError> {
+        self.check_event(event)?;
+        if event.query()? {
+            self.pending = None;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Validates every outstanding transfer before one fence releases the whole group.
     pub(crate) fn wait_all(buffers: &mut [&mut Self], event: &DeviceEvent) -> Result<(), EngError> {
         ensure_usable(&TERMINAL)?;

@@ -153,6 +153,12 @@ struct WindowFake {
     session_park_armed: bool,
     semantic_anchors_armed: bool,
     semantic_keys: Vec<(Vec<u32>, crate::family::session_park::AnchorKind)>,
+    /// Simulated non-blocking disk promote poll ticks + H2D step ticks for overlap/cancel tests.
+    async_disk_polls_left: usize,
+    async_disk_polls_per_job: usize,
+    async_h2d_steps_left: usize,
+    async_h2d_steps_per_job: usize,
+    async_restore_cover: usize,
 }
 
 impl WindowFake {
@@ -203,6 +209,11 @@ impl WindowFake {
             session_park_armed: false,
             semantic_anchors_armed: false,
             semantic_keys: Vec::new(),
+            async_disk_polls_left: 0,
+            async_disk_polls_per_job: 0,
+            async_h2d_steps_left: 0,
+            async_h2d_steps_per_job: 0,
+            async_restore_cover: 0,
         }
     }
 
@@ -275,6 +286,77 @@ impl ExecutorOps for WindowFake {
 
     fn background_drain(&mut self) {
         self.background_drained.store(true, Ordering::SeqCst);
+    }
+
+    fn start_async_disk_promote(
+        &mut self,
+        prompt: &[u32],
+        _tip: Option<usize>,
+        _cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> crate::family::executor::AsyncDiskPromoteStart {
+        if self.async_disk_polls_per_job == 0 || prompt.len() <= self.async_restore_cover {
+            return crate::family::executor::AsyncDiskPromoteStart::NotNeeded;
+        }
+        if self.async_disk_polls_left > 0 {
+            return crate::family::executor::AsyncDiskPromoteStart::Busy;
+        }
+        self.async_disk_polls_left = self.async_disk_polls_per_job;
+        self.note("async_disk_start");
+        crate::family::executor::AsyncDiskPromoteStart::Started
+    }
+
+    fn poll_async_disk_promote(&mut self) -> crate::family::executor::AsyncDiskPromotePoll {
+        self.note("async_disk_poll");
+        if self.async_disk_polls_left > 1 {
+            self.async_disk_polls_left -= 1;
+            crate::family::executor::AsyncDiskPromotePoll::Pending
+        } else {
+            self.async_disk_polls_left = 0;
+            crate::family::executor::AsyncDiskPromotePoll::Ready
+        }
+    }
+
+    fn cancel_async_disk_promote(&mut self) {
+        self.async_disk_polls_left = 0;
+        self.note("async_disk_cancel");
+    }
+
+    fn begin_async_h2d_restore(
+        &mut self,
+        row: &mut Row,
+        prompt: &[u32],
+        _tip: Option<usize>,
+    ) -> Result<Option<usize>, EngError> {
+        if self.async_h2d_steps_per_job == 0 || prompt.len() <= self.async_restore_cover {
+            return Ok(None);
+        }
+        row.fake
+            .prefill(&mut row.state, &prompt[..self.async_restore_cover])?;
+        self.async_h2d_steps_left = self.async_h2d_steps_per_job;
+        self.report.tier.source = crate::sched::job::PrefixSource::Disk;
+        self.note("async_h2d_begin");
+        Ok(Some(self.async_restore_cover))
+    }
+
+    fn step_async_h2d_restore(
+        &mut self,
+        _row: &mut Row,
+        _max_chunks: usize,
+        blocking: bool,
+    ) -> Result<bool, EngError> {
+        self.note("async_h2d_step");
+        if blocking || self.async_h2d_steps_left <= 1 {
+            self.async_h2d_steps_left = 0;
+            Ok(true)
+        } else {
+            self.async_h2d_steps_left -= 1;
+            Ok(false)
+        }
+    }
+
+    fn abort_async_h2d_restore(&mut self, _row: &mut Row) {
+        self.async_h2d_steps_left = 0;
+        self.note("async_h2d_abort");
     }
 
     fn batch_policy(&self) -> crate::family::executor::BatchPolicy {
@@ -3995,4 +4077,78 @@ fn session_parking_skips_legacy_save_prefix_and_anchors_pre_think_at_tip_boundar
     }
 
     engine.shutdown();
+}
+
+#[test]
+fn async_disk_promote_and_h2d_overlap_active_decode_and_cancel_cleanly() {
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.max = 3;
+    fake.async_disk_polls_per_job = 4;
+    fake.async_h2d_steps_per_job = 4;
+    fake.async_restore_cover = 6;
+    fake.window_delay = Some(Duration::from_millis(2));
+    let (engine, release) = start(fake);
+
+    // 1. Active decoding stream starts alongside a returning disk-backed session.
+    let (bg, bg_events) = job(&[0], 30);
+    let (ret, ret_events) = job(&[1, 1, 1, 1, 1, 1, 2, 2], 4);
+    let ret = ret.with_prefix_boundary(6).expect("boundary");
+    engine.handle().try_submit(bg).expect("bg");
+    engine.handle().try_submit(ret).expect("ret");
+    release.send(()).expect("release");
+
+    let ret_collected = collect(ret_events);
+    let ret_usage = usage(&ret_collected);
+    assert_eq!(ret_usage.reused_tokens, 6);
+    assert_eq!(ret_usage.completion_tokens, 4);
+    assert_eq!(
+        ret_usage.prefix.as_ref().map(|p| p.tier.source),
+        Some(crate::sched::job::PrefixSource::Disk)
+    );
+    let bg_collected = collect(bg_events);
+    assert_eq!(usage(&bg_collected).completion_tokens, 30);
+
+    // Verify decode windows ran interleaved with async disk polling and async H2D steps.
+    let calls = lock(&log).calls.clone();
+    let first_poll = calls
+        .iter()
+        .position(|c| c == "async_disk_poll")
+        .expect("async disk poll");
+    let first_h2d = calls
+        .iter()
+        .position(|c| c == "async_h2d_begin")
+        .expect("async h2d begin");
+    let windows_during_disk = calls[first_poll..first_h2d]
+        .iter()
+        .filter(|c| c.as_str() == "window")
+        .count();
+    assert!(
+        windows_during_disk >= 2,
+        "active decode windows must continue while async NVMe promote runs: {calls:?}"
+    );
+    let last_h2d = calls
+        .iter()
+        .rposition(|c| c == "async_h2d_step")
+        .expect("async h2d step");
+    let windows_during_h2d = calls[first_h2d..=last_h2d]
+        .iter()
+        .filter(|c| c.as_str() == "window")
+        .count();
+    assert!(
+        windows_during_h2d >= 2,
+        "active decode windows must continue while async copy-stream H2D runs: {calls:?}"
+    );
+
+    // 2. Submitting a disk-backed job and cancelling during active decode cleanly cancels it
+    //    without stalling or corrupting the active stream.
+    let (bg2, bg2_events) = job(&[0], 20);
+    let (cand, cand_events) = job(&[2, 2, 2, 2, 2, 2, 1, 1], 4);
+    let cand = cand.with_prefix_boundary(6).expect("boundary");
+    engine.handle().try_submit(bg2).expect("bg2");
+    engine.handle().try_submit(cand).expect("cand");
+    cand_events.cancel();
+    let _ = collect(cand_events);
+    assert_eq!(usage(&collect(bg2_events)).completion_tokens, 20);
+    assert_eq!(engine.shutdown().state, EngineState::Stopped);
 }

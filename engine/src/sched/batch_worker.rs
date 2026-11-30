@@ -271,6 +271,33 @@ struct Waiting {
     retry_at: Instant,
 }
 
+/// A job whose NVMe prefix is being read and verified off-thread (or waiting for the single
+/// background disk reader slot), keeping disk I/O off the active decode loop without holding GPU
+/// VRAM yet.
+struct DiskPromoting {
+    job: Job,
+    ticket: QueueTicket,
+    reserve: crate::sched::slo::PrefillReserve,
+}
+
+/// A job whose promoted prefix snapshot is streaming H2D into its inactive device buffers on a
+/// dedicated CUDA copy stream in bounded per-tick slices while other sessions keep decoding.
+struct H2dRestoring<S> {
+    slot: Slot<S>,
+    ticket: QueueTicket,
+    reserve: crate::sched::slo::PrefillReserve,
+    restored: usize,
+    restore_started: Instant,
+}
+
+/// How many 8 MiB pinned staging chunks one concurrent-decode tick submits to the copy stream
+/// while other streams are actively decoding (`2 * 8 MiB = 16 MiB` ≈ `< 1.5 ms` CPU work).
+const CONCURRENT_H2D_CHUNKS_PER_TICK: usize = 2;
+
+/// Short idle poll interval when no slot is decoding yet but an off-thread disk promotion or
+/// async H2D transfer is in flight, keeping solo TTFT within `<= 1 ms` of completion.
+const ASYNC_RESTORE_IDLE_POLL: Duration = Duration::from_millis(1);
+
 fn register(shared: &Shared, job: &Job) {
     lock(&shared.active).push(ActiveJob {
         cancel: Arc::clone(&job.generation.cancel),
@@ -376,33 +403,17 @@ fn remove_cancelled<E: ExecutorOps>(
     true
 }
 
-/// Rebuilds a slot's prefill state from a reset session: restore, boundary, save points,
-/// cursor, and usage. A prefill piece that was denied leaves the session partially fed -
-/// the pending token taken, earlier split parts published - so the eviction restart must
-/// rebuild the slot the way `admit` built it, never re-feed the failed piece.
-fn setup_slot<E: ExecutorOps>(
+/// Finalizes a slot's boundary, save points, cursor, and usage after either synchronous or
+/// asynchronous prefix restoration completes.
+fn finish_slot_after_restore<E: ExecutorOps>(
     executor: &mut E,
     slot: &mut Slot<E::Session>,
+    restored: usize,
+    restore_elapsed: Duration,
+    prefix: Option<crate::sched::job::PrefixReport>,
     prefill_chunk: usize,
     shared: &Shared,
 ) -> Result<(), EngError> {
-    executor.reset_for_request(
-        &mut slot.session,
-        slot.job.prompt.len(),
-        slot.job.generation.remaining_tokens(),
-        slot.job.prefix_boundary.is_some(),
-    )?;
-    let restore_started = Instant::now();
-    let restored = if let Some(tip) = slot.job.prefix_boundary {
-        executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, tip)?
-    } else if executor.semantic_anchors_armed() {
-        executor.restore_prefix(&mut slot.session, &slot.job.prompt)?
-    } else {
-        0
-    };
-    let restore_elapsed = restore_started.elapsed();
-    // Restore reporting belongs to this job. Another slot can reset or restore next.
-    let prefix = executor.prefix_report();
     if restored > 0
         && prefix
             .as_ref()
@@ -450,6 +461,80 @@ fn setup_slot<E: ExecutorOps>(
     Ok(())
 }
 
+/// Rebuilds a slot's prefill state from a reset session: restore, boundary, save points,
+/// cursor, and usage. A prefill piece that was denied leaves the session partially fed -
+/// the pending token taken, earlier split parts published - so the eviction restart must
+/// rebuild the slot the way `admit` built it, never re-feed the failed piece.
+fn setup_slot<E: ExecutorOps>(
+    executor: &mut E,
+    slot: &mut Slot<E::Session>,
+    prefill_chunk: usize,
+    shared: &Shared,
+) -> Result<(), EngError> {
+    let _ = setup_slot_inner(executor, slot, prefill_chunk, shared, false)?;
+    Ok(())
+}
+
+/// Returns `Ok(Some((restored, started)))` when an incremental copy-stream H2D restore has been
+/// started on `slot.session` (and `slot.usage.prefix` already holds the captured restore report),
+/// or `Ok(None)` when synchronous setup has completed.
+fn setup_slot_inner<E: ExecutorOps>(
+    executor: &mut E,
+    slot: &mut Slot<E::Session>,
+    prefill_chunk: usize,
+    shared: &Shared,
+    allow_async_h2d: bool,
+) -> Result<Option<(usize, Instant)>, EngError> {
+    executor.reset_for_request(
+        &mut slot.session,
+        slot.job.prompt.len(),
+        slot.job.generation.remaining_tokens(),
+        slot.job.prefix_boundary.is_some(),
+    )?;
+    let restore_started = Instant::now();
+    if allow_async_h2d
+        && slot.job.prefix_boundary.is_some()
+        && let Some(restored) = executor.begin_async_h2d_restore(
+            &mut slot.session,
+            &slot.job.prompt,
+            slot.job.prefix_boundary,
+        )?
+    {
+        // Capture this request's restore report immediately before other slots overwrite it.
+        slot.usage.prefix = executor.prefix_report();
+        return Ok(Some((restored, restore_started)));
+    }
+    let restored = if let Some(tip) = slot.job.prefix_boundary {
+        executor.restore_prefix_under(&mut slot.session, &slot.job.prompt, tip)?
+    } else if executor.semantic_anchors_armed() {
+        executor.restore_prefix(&mut slot.session, &slot.job.prompt)?
+    } else {
+        0
+    };
+    let restore_elapsed = restore_started.elapsed();
+    // Restore reporting belongs to this job. Another slot can reset or restore next.
+    let prefix = executor.prefix_report();
+    finish_slot_after_restore(
+        executor,
+        slot,
+        restored,
+        restore_elapsed,
+        prefix,
+        prefill_chunk,
+        shared,
+    )?;
+    Ok(None)
+}
+
+enum BuiltSlot<S> {
+    Ready(Slot<S>),
+    AsyncH2d {
+        slot: Slot<S>,
+        restored: usize,
+        restore_started: Instant,
+    },
+}
+
 /// Builds a slot for `job`, returning the job on every error so the caller can retry or
 /// report it.
 fn build_slot<E: ExecutorOps>(
@@ -458,7 +543,8 @@ fn build_slot<E: ExecutorOps>(
     job: Job,
     prefill_chunk: usize,
     shared: &Shared,
-) -> Result<Slot<E::Session>, (EngError, Box<Job>)> {
+    allow_async_h2d: bool,
+) -> Result<BuiltSlot<E::Session>, (EngError, Box<Job>)> {
     if let Err(error) = executor.check_prompt(job.prompt.len()) {
         return Err((error, Box::new(job)));
     }
@@ -496,8 +582,13 @@ fn build_slot<E: ExecutorOps>(
         exhausted_restart: false,
         reserve: crate::sched::slo::PrefillReserve::disabled(),
     };
-    match setup_slot(executor, &mut slot, prefill_chunk, shared) {
-        Ok(()) => Ok(slot),
+    match setup_slot_inner(executor, &mut slot, prefill_chunk, shared, allow_async_h2d) {
+        Ok(None) => Ok(BuiltSlot::Ready(slot)),
+        Ok(Some((restored, restore_started))) => Ok(BuiltSlot::AsyncH2d {
+            slot,
+            restored,
+            restore_started,
+        }),
         Err(error) => {
             // A session whose reset or restore failed is not trusted again: it is dropped, and
             // the pool allocates a fresh one when it is next empty.
@@ -513,9 +604,10 @@ fn admit<E: ExecutorOps>(
     mut job: Job,
     prefill_chunk: usize,
     shared: &Shared,
-) -> Result<Slot<E::Session>, (EngError, Box<Job>)> {
-    match build_slot(executor, pool, job, prefill_chunk, shared) {
-        Ok(slot) => Ok(slot),
+    allow_async_h2d: bool,
+) -> Result<BuiltSlot<E::Session>, (EngError, Box<Job>)> {
+    match build_slot(executor, pool, job, prefill_chunk, shared, allow_async_h2d) {
+        Ok(built) => Ok(built),
         Err((EngError::MemoryPlan(message), job_back))
             if !executor.eviction_frees_session_memory() =>
         {
@@ -523,23 +615,6 @@ fn admit<E: ExecutorOps>(
             Err((EngError::MemoryPlan(message), job_back))
         }
         Err((EngError::MemoryPlan(message), job_back)) => {
-            // The eviction restart for admission itself, incrementally: `new_session`
-            // charges fixed state and the restore charges its entry before any prefill
-            // runs, so cached entries can block the admission of any session at all. Evict
-            // ONE entry at a time - a dead tip first, oldest first, this prompt's own
-            // restore candidate last - and rebuild after each, so a denial with a one-entry
-            // deficit costs one anchor, not every live lineage. This admission path is NOT
-            // ceiling-sized: no session exists yet to measure a ceiling from, and
-            // `new_session`'s charge arithmetic bounds each rebuild tightly, so the
-            // one-entry-per-rebuild loop here is the sized form for this path. When the
-            // last entry is gone and the build still denies, the refusal is not about this
-            // prompt - no session survives to measure a ceiling from - so the memory-plan
-            // refusal stands as-is. The denial belongs to no live session, so the eviction
-            // protects the entry THIS prompt would restore next - never the store-global
-            // last-restore marker, which names ANOTHER conversation in an interleaved
-            // batch.
-            // Terminal when nothing can be freed: an empty store cannot admit a rebuild
-            // either, so the refusal stands as-is instead of one dead `build_slot`.
             if !evict_for_retry(
                 executor,
                 None,
@@ -550,18 +625,29 @@ fn admit<E: ExecutorOps>(
             }
             sync_prefix_catalog(shared, executor);
             job = *job_back;
-            let mut retried = build_slot(executor, pool, job, prefill_chunk, shared);
+            let mut retried = build_slot(executor, pool, job, prefill_chunk, shared, false);
             loop {
                 match retried {
-                    Ok(slot) => {
-                        // The admission retry spent this request's first eviction: mark it
-                        // retried, so the slot - like every retried slot - saves nothing.
-                        // It MAY still evict incrementally on a later denial: the first
-                        // denial freed one entry, and the next may need only one more.
-                        return Ok(Slot {
+                    Ok(BuiltSlot::Ready(slot)) => {
+                        return Ok(BuiltSlot::Ready(Slot {
                             retried: true,
                             points: VecDeque::new(),
                             ..slot
+                        }));
+                    }
+                    Ok(BuiltSlot::AsyncH2d {
+                        slot,
+                        restored,
+                        restore_started,
+                    }) => {
+                        return Ok(BuiltSlot::AsyncH2d {
+                            slot: Slot {
+                                retried: true,
+                                points: VecDeque::new(),
+                                ..slot
+                            },
+                            restored,
+                            restore_started,
                         });
                     }
                     Err((EngError::MemoryPlan(message), back)) => {
@@ -569,7 +655,7 @@ fn admit<E: ExecutorOps>(
                             return Err((EngError::MemoryPlan(message), back));
                         }
                         sync_prefix_catalog(shared, executor);
-                        retried = build_slot(executor, pool, *back, prefill_chunk, shared);
+                        retried = build_slot(executor, pool, *back, prefill_chunk, shared, false);
                     }
                     Err(failed) => return Err(failed),
                 }
@@ -764,6 +850,10 @@ fn work_loop<E: ExecutorOps>(
     let mut pool = Pool::new(session, &shared.ticks, policy.idle_trim);
     let mut slots: Vec<Slot<E::Session>> = Vec::new();
     let mut waiting: Option<Waiting> = None;
+    let mut disk_promoting: Option<DiskPromoting> = None;
+    let mut disk_wait_queue: VecDeque<DiskPromoting> = VecDeque::new();
+    let mut promoted_ready: VecDeque<DiskPromoting> = VecDeque::new();
+    let mut h2d_restoring: Option<H2dRestoring<E::Session>> = None;
     // The cold slot that is dealt the first piece of the tick; it moves on every tick that has a
     // cold slot, so slots take turns when the budget buys fewer pieces than there are slots.
     let mut turn = 0usize;
@@ -778,9 +868,163 @@ fn work_loop<E: ExecutorOps>(
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
+        let async_in_flight = disk_promoting.is_some()
+            || !disk_wait_queue.is_empty()
+            || !promoted_ready.is_empty()
+            || h2d_restoring.is_some();
         // Pooled sessions that have idled for the trim interval go, even while other streams
         // run; an idle engine keeps one.
-        pool.trim(Instant::now(), usize::from(slots.is_empty()));
+        pool.trim(
+            Instant::now(),
+            usize::from(slots.is_empty() && !async_in_flight),
+        );
+        // 1. Advance any active incremental copy-stream H2D restore (bounded per-tick slice
+        //    while decode streams are active; full blocking burst when solo so TTFT has zero
+        //    regression).
+        if let Some(mut h2d) = h2d_restoring.take() {
+            if h2d.slot.job.generation.cancel.load(Ordering::SeqCst) {
+                executor.abort_async_h2d_restore(&mut h2d.slot.session);
+                cancelled(&mut h2d.slot);
+                unregister(shared, &h2d.slot.job);
+                pool.give(h2d.slot.session);
+                drop(h2d.ticket);
+                drop(h2d.reserve);
+            } else {
+                let solo = slots.is_empty();
+                let max_chunks = if solo {
+                    usize::MAX
+                } else {
+                    CONCURRENT_H2D_CHUNKS_PER_TICK
+                };
+                match executor.step_async_h2d_restore(&mut h2d.slot.session, max_chunks, solo) {
+                    Ok(true) => {
+                        let prefix = h2d.slot.usage.prefix.take();
+                        let elapsed = h2d.restore_started.elapsed();
+                        match finish_slot_after_restore(
+                            executor,
+                            &mut h2d.slot,
+                            h2d.restored,
+                            elapsed,
+                            prefix,
+                            prefill_chunk,
+                            shared,
+                        ) {
+                            Ok(()) => {
+                                shared.admission.record_admitted();
+                                drop(h2d.ticket);
+                                h2d.reserve.reconcile_after_restore(
+                                    h2d.slot.job.prompt.len(),
+                                    h2d.slot.cursor,
+                                );
+                                h2d.slot.reserve = h2d.reserve;
+                                slots.push(h2d.slot);
+                            }
+                            Err(error) => {
+                                if matches!(error, EngError::Backend { .. }) {
+                                    native_failed(shared, jobs, &error);
+                                    return;
+                                }
+                                send_terminal(&h2d.slot.job.events, JobEvent::Error(error));
+                                unregister(shared, &h2d.slot.job);
+                                drop(h2d.slot.session);
+                                drop(h2d.ticket);
+                                drop(h2d.reserve);
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        h2d_restoring = Some(h2d);
+                    }
+                    Err(error) => {
+                        if matches!(error, EngError::Backend { .. }) {
+                            native_failed(shared, jobs, &error);
+                            return;
+                        }
+                        send_terminal(&h2d.slot.job.events, JobEvent::Error(error));
+                        unregister(shared, &h2d.slot.job);
+                        drop(h2d.slot.session);
+                        drop(h2d.ticket);
+                        drop(h2d.reserve);
+                    }
+                }
+            }
+        }
+        // 2. Poll any active off-thread NVMe promotion (non-blocking) and drain waiting disk
+        //    promotions into the single bounded background reader slot.
+        if let Some(dp) = disk_promoting.take() {
+            if dp.job.generation.cancel.load(Ordering::SeqCst) {
+                executor.cancel_async_disk_promote();
+                unregister(shared, &dp.job);
+                cancel_unstarted(dp.job);
+                drop(dp.ticket);
+                drop(dp.reserve);
+            } else {
+                match executor.poll_async_disk_promote() {
+                    crate::family::executor::AsyncDiskPromotePoll::Pending => {
+                        disk_promoting = Some(dp);
+                    }
+                    crate::family::executor::AsyncDiskPromotePoll::Ready => {
+                        sync_prefix_catalog(shared, executor);
+                        promoted_ready.push_back(dp);
+                    }
+                }
+            }
+        }
+        // Hold starting the next queued disk read until promoted_ready has been admitted and
+        // consumed the completed tier hit telemetry for the previous restore.
+        while disk_promoting.is_none() && promoted_ready.is_empty() {
+            let Some(dp) = disk_wait_queue.pop_front() else {
+                break;
+            };
+            if dp.job.generation.cancel.load(Ordering::SeqCst) {
+                unregister(shared, &dp.job);
+                cancel_unstarted(dp.job);
+                drop(dp.ticket);
+                drop(dp.reserve);
+                continue;
+            }
+            match executor.start_async_disk_promote(
+                &dp.job.prompt,
+                dp.job.prefix_boundary,
+                Arc::clone(&dp.job.generation.cancel),
+            ) {
+                crate::family::executor::AsyncDiskPromoteStart::Started => {
+                    disk_promoting = Some(dp);
+                }
+                crate::family::executor::AsyncDiskPromoteStart::Busy => {
+                    disk_wait_queue.push_front(dp);
+                    break;
+                }
+                crate::family::executor::AsyncDiskPromoteStart::NotNeeded => {
+                    promoted_ready.push_back(dp);
+                }
+            }
+        }
+        // Cancel any queued disk-waiting or promoted-ready jobs whose client disconnected.
+        let mut kept_wait = VecDeque::with_capacity(disk_wait_queue.len());
+        while let Some(dp) = disk_wait_queue.pop_front() {
+            if dp.job.generation.cancel.load(Ordering::SeqCst) {
+                unregister(shared, &dp.job);
+                cancel_unstarted(dp.job);
+                drop(dp.ticket);
+                drop(dp.reserve);
+            } else {
+                kept_wait.push_back(dp);
+            }
+        }
+        disk_wait_queue = kept_wait;
+        let mut kept_ready = VecDeque::with_capacity(promoted_ready.len());
+        while let Some(dp) = promoted_ready.pop_front() {
+            if dp.job.generation.cancel.load(Ordering::SeqCst) {
+                unregister(shared, &dp.job);
+                cancel_unstarted(dp.job);
+                drop(dp.ticket);
+                drop(dp.reserve);
+            } else {
+                kept_ready.push_back(dp);
+            }
+        }
+        promoted_ready = kept_ready;
         // Background work (a disk write-behind) advances by one bounded step per tick while
         // streams run; with none running the idle wait below drives it.
         if !slots.is_empty() && executor.background_pending() {
@@ -797,10 +1041,17 @@ fn work_loop<E: ExecutorOps>(
             cancel_unstarted(held.job);
         }
         // If a live SLO config change was staged while jobs were active, build a
-        // consistent snapshot of every live slot and waiting job and swap in fresh
+        // consistent snapshot of every live slot and waiting/restoring job and swap in fresh
         // generation-bound reservations before polling new jobs or enforcing deadlines.
         if shared.slo.has_pending_config() {
-            let mut snaps = Vec::with_capacity(slots.len() + usize::from(waiting.is_some()));
+            let mut snaps = Vec::with_capacity(
+                slots.len()
+                    + usize::from(waiting.is_some())
+                    + usize::from(h2d_restoring.is_some())
+                    + usize::from(disk_promoting.is_some())
+                    + disk_wait_queue.len()
+                    + promoted_ready.len(),
+            );
             for slot in &slots {
                 let rem = slot.job.prompt.len().saturating_sub(slot.cursor);
                 snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
@@ -816,6 +1067,34 @@ fn work_loop<E: ExecutorOps>(
                     false,
                 ));
             }
+            if let Some(h2d) = &h2d_restoring {
+                snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
+                    h2d.slot.job.prompt.len().saturating_sub(h2d.restored),
+                    h2d.slot.job.generation.remaining_tokens(),
+                    false,
+                ));
+            }
+            if let Some(dp) = &disk_promoting {
+                snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
+                    dp.job.prompt.len(),
+                    dp.job.generation.remaining_tokens(),
+                    false,
+                ));
+            }
+            for dp in &disk_wait_queue {
+                snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
+                    dp.job.prompt.len(),
+                    dp.job.generation.remaining_tokens(),
+                    false,
+                ));
+            }
+            for dp in &promoted_ready {
+                snaps.push(crate::sched::slo::LiveJobSnapshot::from_job_state(
+                    dp.job.prompt.len(),
+                    dp.job.generation.remaining_tokens(),
+                    false,
+                ));
+            }
             if let Some(mut reserves) = shared.slo.apply_pending_config(&snaps) {
                 let mut it = reserves.drain(..);
                 for slot in &mut slots {
@@ -828,90 +1107,129 @@ fn work_loop<E: ExecutorOps>(
                 {
                     held.reserve = r;
                 }
+                if let Some(h2d) = &mut h2d_restoring
+                    && let Some(r) = it.next()
+                {
+                    h2d.reserve = r;
+                }
+                if let Some(dp) = &mut disk_promoting
+                    && let Some(r) = it.next()
+                {
+                    dp.reserve = r;
+                }
+                for dp in &mut disk_wait_queue {
+                    if let Some(r) = it.next() {
+                        dp.reserve = r;
+                    }
+                }
+                for dp in &mut promoted_ready {
+                    if let Some(r) = it.next() {
+                        dp.reserve = r;
+                    }
+                }
             }
             sync_prefix_catalog(shared, executor);
         }
         // Bound queue polling as well as live sessions. A stream of cancelled submissions
         // must not starve the jobs already decoding.
         for _ in 0..QUEUE_CAPACITY {
-            if slots.len() == max_seqs {
+            let active_total = slots.len() + usize::from(h2d_restoring.is_some());
+            if active_total >= max_seqs {
                 break;
             }
-            // A job that capacity refused waits at the head of the line, ahead of the queue. It
-            // asks again when a slot has freed since its refusal and once a second otherwise.
-            let (job, ticket, mut reserve, fresh) = match waiting.take() {
-                // A slot has freed since the refusal: its session is in the pool, or its memory is back.
-                Some(held) if slots.len() < held.live => {
-                    (held.job, held.ticket, held.reserve, false)
-                }
-                // The timed retry asks the executor first: an allocation that cannot fit would
-                // stall the live streams for nothing.
-                Some(held)
-                    if Instant::now() >= held.retry_at
-                        && (!pool.free.is_empty() || executor.can_admit_session()) =>
-                {
-                    (held.job, held.ticket, held.reserve, false)
-                }
-                Some(mut held) => {
-                    if Instant::now() >= held.retry_at {
-                        held.retry_at = Instant::now() + WAIT_RETRY;
-                    }
-                    waiting = Some(held);
-                    break;
-                }
-                None => {
-                    let message = if slots.is_empty() {
-                        shared.set_state(EngineState::Ready);
-                        // An executor with background work (a disk write-behind) wakes between
-                        // jobs to advance it, as in the single-session worker.
-                        let background = executor.background_pending();
-                        let wait = match (pool.idle_trim, background) {
-                            (Some(trim), true) => Some(trim.min(super::BACKGROUND_POLL)),
-                            (Some(trim), false) => Some(trim),
-                            (None, true) => Some(super::BACKGROUND_POLL),
-                            (None, false) => None,
-                        };
-                        match wait {
-                            Some(wait) => match jobs.recv_timeout(wait) {
-                                Ok(message) => Some(message),
-                                Err(RecvTimeoutError::Timeout) => {
-                                    if background {
-                                        executor.background_step();
-                                        if !executor.background_pending() {
-                                            sync_prefix_catalog(shared, executor);
-                                        }
-                                    }
-                                    pool.trim(Instant::now(), 1);
-                                    continue;
-                                }
-                                Err(RecvTimeoutError::Disconnected) => None,
-                            },
-                            None => jobs.recv().ok(),
+            // Priority order:
+            //   1. A promoted-from-disk job ready to enter H2D/admit (when H2D slot is free).
+            //   2. A capacity-deferred waiting job.
+            //   3. A fresh incoming job from `jobs`.
+            let (job, ticket, mut reserve, fresh, already_promoted) =
+                if h2d_restoring.is_none() && !promoted_ready.is_empty() {
+                    let dp = promoted_ready.pop_front().expect("non-empty");
+                    (dp.job, dp.ticket, dp.reserve, false, true)
+                } else {
+                    match waiting.take() {
+                        // A slot has freed since the refusal: its session is in the pool, or its memory is back.
+                        Some(held) if slots.len() < held.live => {
+                            (held.job, held.ticket, held.reserve, false, false)
                         }
-                    } else {
-                        jobs.try_recv().ok()
-                    };
-                    let Some(message) = message else {
-                        if slots.is_empty() {
-                            if let Some(line) = shared.slo.prefix_calibration_line() {
-                                eprintln!("{line}");
+                        // The timed retry asks the executor first: an allocation that cannot fit would
+                        // stall the live streams for nothing.
+                        Some(held)
+                            if Instant::now() >= held.retry_at
+                                && (!pool.free.is_empty() || executor.can_admit_session()) =>
+                        {
+                            (held.job, held.ticket, held.reserve, false, false)
+                        }
+                        Some(mut held) => {
+                            if Instant::now() >= held.retry_at {
+                                held.retry_at = Instant::now() + WAIT_RETRY;
                             }
-                            shared.set_state(EngineState::Stopped);
-                            return;
-                        }
-                        break;
-                    };
-                    let (job, ticket, reserve) = match message {
-                        Message::Job(job, ticket, reserve) => (job, ticket, reserve),
-                        Message::ReconcileSlo => break,
-                        Message::Stop => {
-                            shared.stop.store(true, Ordering::SeqCst);
+                            waiting = Some(held);
                             break;
                         }
-                    };
-                    (job, ticket, reserve, true)
-                }
-            };
+                        None => {
+                            let has_async_pending = disk_promoting.is_some()
+                                || !disk_wait_queue.is_empty()
+                                || !promoted_ready.is_empty()
+                                || h2d_restoring.is_some();
+                            let message = if slots.is_empty() && has_async_pending {
+                                match jobs.recv_timeout(ASYNC_RESTORE_IDLE_POLL) {
+                                    Ok(message) => Some(message),
+                                    Err(RecvTimeoutError::Timeout) => break,
+                                    Err(RecvTimeoutError::Disconnected) => None,
+                                }
+                            } else if slots.is_empty() {
+                                shared.set_state(EngineState::Ready);
+                                // An executor with background work (a disk write-behind) wakes between
+                                // jobs to advance it, as in the single-session worker.
+                                let background = executor.background_pending();
+                                let wait = match (pool.idle_trim, background) {
+                                    (Some(trim), true) => Some(trim.min(super::BACKGROUND_POLL)),
+                                    (Some(trim), false) => Some(trim),
+                                    (None, true) => Some(super::BACKGROUND_POLL),
+                                    (None, false) => None,
+                                };
+                                match wait {
+                                    Some(wait) => match jobs.recv_timeout(wait) {
+                                        Ok(message) => Some(message),
+                                        Err(RecvTimeoutError::Timeout) => {
+                                            if background {
+                                                executor.background_step();
+                                                if !executor.background_pending() {
+                                                    sync_prefix_catalog(shared, executor);
+                                                }
+                                            }
+                                            pool.trim(Instant::now(), 1);
+                                            continue;
+                                        }
+                                        Err(RecvTimeoutError::Disconnected) => None,
+                                    },
+                                    None => jobs.recv().ok(),
+                                }
+                            } else {
+                                jobs.try_recv().ok()
+                            };
+                            let Some(message) = message else {
+                                if slots.is_empty() && !has_async_pending {
+                                    if let Some(line) = shared.slo.prefix_calibration_line() {
+                                        eprintln!("{line}");
+                                    }
+                                    shared.set_state(EngineState::Stopped);
+                                    return;
+                                }
+                                break;
+                            };
+                            let (job, ticket, reserve) = match message {
+                                Message::Job(job, ticket, reserve) => (job, ticket, reserve),
+                                Message::ReconcileSlo => break,
+                                Message::Stop => {
+                                    shared.stop.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+                            };
+                            (job, ticket, reserve, true, false)
+                        }
+                    }
+                };
             if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
                 if !fresh {
                     unregister(shared, &job);
@@ -956,17 +1274,122 @@ fn work_loop<E: ExecutorOps>(
                 send_data(&job.events, JobEvent::Started);
                 register(shared, &job);
             }
+            // Offload NVMe read + SHA-256 verification onto the background reader thread before
+            // touching GPU sessions or blocking active decode ticks.
+            if !already_promoted && job.prefix_boundary.is_some() {
+                match executor.start_async_disk_promote(
+                    &job.prompt,
+                    job.prefix_boundary,
+                    Arc::clone(&job.generation.cancel),
+                ) {
+                    crate::family::executor::AsyncDiskPromoteStart::Started => {
+                        disk_promoting = Some(DiskPromoting {
+                            job,
+                            ticket,
+                            reserve,
+                        });
+                        continue;
+                    }
+                    crate::family::executor::AsyncDiskPromoteStart::Busy => {
+                        disk_wait_queue.push_back(DiskPromoting {
+                            job,
+                            ticket,
+                            reserve,
+                        });
+                        continue;
+                    }
+                    crate::family::executor::AsyncDiskPromoteStart::NotNeeded => {}
+                }
+            }
             // Keep portable handles registered even if session allocation or restore panics.
             let events = job.events.clone();
             let cancel = Arc::clone(&job.generation.cancel);
             let prompt_len = prompt_tokens(&job.prompt);
-            match admit(executor, &mut pool, job, prefill_chunk, shared) {
-                Ok(mut slot) => {
+            let allow_async_h2d = h2d_restoring.is_none();
+            match admit(
+                executor,
+                &mut pool,
+                job,
+                prefill_chunk,
+                shared,
+                allow_async_h2d,
+            ) {
+                Ok(BuiltSlot::Ready(mut slot)) => {
                     shared.admission.record_admitted();
                     drop(ticket);
                     reserve.reconcile_after_restore(slot.job.prompt.len(), slot.cursor);
                     slot.reserve = reserve;
                     slots.push(slot);
+                }
+                Ok(BuiltSlot::AsyncH2d {
+                    mut slot,
+                    restored,
+                    restore_started,
+                }) => {
+                    // Kick off the first copy-stream slice right away (full burst if solo so
+                    // Phase B TTFT has zero extra latency; 2x8 MiB slice if streams are decoding).
+                    let solo = slots.is_empty();
+                    let max_chunks = if solo {
+                        usize::MAX
+                    } else {
+                        CONCURRENT_H2D_CHUNKS_PER_TICK
+                    };
+                    match executor.step_async_h2d_restore(&mut slot.session, max_chunks, solo) {
+                        Ok(true) => {
+                            let prefix = slot.usage.prefix.take();
+                            let elapsed = restore_started.elapsed();
+                            match finish_slot_after_restore(
+                                executor,
+                                &mut slot,
+                                restored,
+                                elapsed,
+                                prefix,
+                                prefill_chunk,
+                                shared,
+                            ) {
+                                Ok(()) => {
+                                    shared.admission.record_admitted();
+                                    drop(ticket);
+                                    reserve
+                                        .reconcile_after_restore(slot.job.prompt.len(), slot.cursor);
+                                    slot.reserve = reserve;
+                                    slots.push(slot);
+                                }
+                                Err(error) => {
+                                    if matches!(error, EngError::Backend { .. }) {
+                                        native_failed(shared, jobs, &error);
+                                        return;
+                                    }
+                                    send_terminal(&events, JobEvent::Error(error));
+                                    unregister(shared, &slot.job);
+                                    drop(slot.session);
+                                    drop(ticket);
+                                    drop(reserve);
+                                }
+                            }
+                        }
+                        Ok(false) => {
+                            h2d_restoring = Some(H2dRestoring {
+                                slot,
+                                ticket,
+                                reserve,
+                                restored,
+                                restore_started,
+                            });
+                            break;
+                        }
+                        Err(error) => {
+                            if matches!(error, EngError::Backend { .. }) {
+                                native_failed(shared, jobs, &error);
+                                return;
+                            }
+                            send_terminal(&events, JobEvent::Error(error));
+                            unregister(shared, &slot.job);
+                            drop(slot.session);
+                            drop(ticket);
+                            drop(reserve);
+                        }
+                    }
                 }
                 Err((error, job_back)) => {
                     if matches!(error, EngError::Backend { .. }) {
@@ -1549,7 +1972,21 @@ fn work_loop<E: ExecutorOps>(
             pool.give(slot.session);
         }
     }
-    // Shutdown needs no further executor calls.
+    // Shutdown cancels any in-flight async promotion / H2D restore cleanly before draining.
+    if let Some(mut h2d) = h2d_restoring {
+        executor.abort_async_h2d_restore(&mut h2d.slot.session);
+        cancelled(&mut h2d.slot);
+        unregister(shared, &h2d.slot.job);
+    }
+    if let Some(dp) = disk_promoting {
+        executor.cancel_async_disk_promote();
+        unregister(shared, &dp.job);
+        cancel_unstarted(dp.job);
+    }
+    for dp in disk_wait_queue.drain(..).chain(promoted_ready.drain(..)) {
+        unregister(shared, &dp.job);
+        cancel_unstarted(dp.job);
+    }
     if let Some(held) = waiting {
         unregister(shared, &held.job);
         cancel_unstarted(held.job);

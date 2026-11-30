@@ -42,7 +42,9 @@ use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 use crate::kernels::cuda::resident::step_params::{
     OFFSET_KV_LEN, OFFSET_POS, OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams, ensure_rows,
 };
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight};
+use crate::kernels::cuda::{
+    CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, NativeWeight,
+};
 
 use crate::family::qwen::recipe::{Blocks, Model};
 use crate::family::qwen::sensenova::step::yarn_inv_freq;
@@ -127,6 +129,13 @@ pub(crate) struct LoopStep<'a> {
     /// Reusable bounded double-buffered pinned host stage (16 MiB total) for async snapshot DMA
     /// (lazily allocated on first prefix save/restore unless `FIFI_STEP_PINNED_STAGE=0`).
     snapshot_stage: std::cell::RefCell<Option<crate::family::step::state::SnapshotStage>>,
+    /// Dedicated CUDA copy stream + handoff event for non-blocking incremental H2D restores
+    /// (lazily created when async disk restoration runs so decode-only paths stay single-stream).
+    copy_stream: std::cell::RefCell<Option<DeviceStream>>,
+    copy_handoff: std::cell::RefCell<Option<DeviceEvent>>,
+    /// True while an incremental copy-stream H2D restore holds `snapshot_stage`, preventing
+    /// concurrent saves from aliasing its pinned slots.
+    snapshot_stage_busy: std::cell::Cell<bool>,
     /// Whether pinned async staging is enabled (`FIFI_STEP_PINNED_STAGE`, default ON).
     pinned_stage_enabled: bool,
     /// Opt-in dormant KV block recall executor (`FIFI_KV_DORMANT_RECALL=1`).
@@ -426,6 +435,9 @@ impl<'a> LoopStep<'a> {
             window: None,
             window_kv_scratch: None,
             snapshot_stage: std::cell::RefCell::new(None),
+            copy_stream: std::cell::RefCell::new(None),
+            copy_handoff: std::cell::RefCell::new(None),
+            snapshot_stage_busy: std::cell::Cell::new(false),
             pinned_stage_enabled: sessions::step_pinned_stage_from_env(),
             dormant,
             active_dormant_session,

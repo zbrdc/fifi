@@ -99,6 +99,40 @@ pub(crate) enum PrefillPairOutcome {
     Cancelled,
 }
 
+/// Opt-out switch for non-blocking asynchronous NVMe promotion + copy-stream H2D restoration
+/// (default ON; set `FIFI_ASYNC_DISK_PROMOTE=0`/`false`/`off`/`no` for synchronous rollback/A-B).
+pub(crate) const ASYNC_DISK_PROMOTE_VAR: &str = "FIFI_ASYNC_DISK_PROMOTE";
+
+pub(crate) fn async_disk_promote_enabled() -> bool {
+    match std::env::var(ASYNC_DISK_PROMOTE_VAR).ok().as_deref() {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        None => true,
+    }
+}
+
+/// Outcome of attempting to start an asynchronous background NVMe promotion for a prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AsyncDiskPromoteStart {
+    /// No background disk read is needed (or async promotion is off); proceed synchronously.
+    NotNeeded,
+    /// Another background disk read is already in flight; caller should wait and retry.
+    Busy,
+    /// Background NVMe read + SHA-256 verification has started.
+    Started,
+}
+
+/// Outcome of polling an active asynchronous background NVMe promotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AsyncDiskPromotePoll {
+    /// Background NVMe read + verification is still running.
+    Pending,
+    /// Finished (either promoted into host `PrefixStore` or fell back on miss/corrupt/cancel).
+    Ready,
+}
+
 /// The calls the engine worker makes on an executor, in the worker's call order. `check_prompt`
 /// comes first: the worker asks it at the start of every job, before it resets a session or
 /// feeds a token, so a prompt that cannot fit is refused before any engine work.
@@ -339,6 +373,46 @@ pub(crate) trait ExecutorOps {
     fn background_step(&mut self) {}
     /// Finishes the background work before the engine thread ends, within a bound.
     fn background_drain(&mut self) {}
+    /// Starts an off-thread NVMe read + verification into the host `PrefixStore` when disk holds
+    /// a longer prefix of `prompt` than RAM, keeping disk I/O off the active decode worker.
+    fn start_async_disk_promote(
+        &mut self,
+        _prompt: &[u32],
+        _tip: Option<usize>,
+        _cancel: std::sync::Arc<AtomicBool>,
+    ) -> AsyncDiskPromoteStart {
+        AsyncDiskPromoteStart::NotNeeded
+    }
+    /// Non-blocking poll of an in-flight asynchronous NVMe promotion.
+    fn poll_async_disk_promote(&mut self) -> AsyncDiskPromotePoll {
+        AsyncDiskPromotePoll::Ready
+    }
+    /// Cancels any in-flight asynchronous NVMe promotion cleanly without deleting valid entries.
+    fn cancel_async_disk_promote(&mut self) {}
+    /// Starts an incremental copy-stream H2D prefix restore directly into `st`'s inactive device
+    /// buffers, returning `Ok(Some(covered))` when an async H2D restore is active or `Ok(None)`
+    /// to fall back to synchronous [`Self::restore_prefix_under`].
+    fn begin_async_h2d_restore(
+        &mut self,
+        _st: &mut Self::Session,
+        _prompt: &[u32],
+        _tip: Option<usize>,
+    ) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    /// Advances an active copy-stream H2D restore by up to `max_chunks` pinned staging chunks.
+    /// Returns `Ok(true)` once the transfer has finished and been fenced onto the compute stream.
+    fn step_async_h2d_restore(
+        &mut self,
+        _st: &mut Self::Session,
+        _max_chunks: usize,
+        _blocking: bool,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+    /// Cancels an active copy-stream H2D restore, draining pending pinned chunks and resetting
+    /// `st`'s device state so no partial restore can be observed.
+    fn abort_async_h2d_restore(&mut self, _st: &mut Self::Session) {}
     /// Whether idle-session parking with physical VRAM and lease reclamation is armed.
     fn session_parking_armed(&self) -> bool {
         false

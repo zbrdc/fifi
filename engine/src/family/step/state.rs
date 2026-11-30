@@ -1009,6 +1009,320 @@ impl State {
         }
         result
     }
+
+    /// Starts an incremental, non-blocking H2D snapshot import into this CUDA [`State`],
+    /// intended to run on a dedicated copy stream across decode ticks with [`SnapshotStage`].
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn begin_cuda_snapshot_import_async(
+        &self,
+        kv_heads: usize,
+        head_dim: usize,
+        q8_kv: bool,
+        snap: &StateSnapshot,
+    ) -> Result<AsyncSnapshotImport, EngError> {
+        if snap.fed > self.rows {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: snapshot fed {} exceeds session capacity {} rows",
+                snap.fed, self.rows
+            )));
+        }
+        self.check_snapshot(head_dim, q8_kv, snap.fed)?;
+        let expected_shape = self.snapshot_shape(kv_heads, head_dim, q8_kv);
+        if snap.shape != expected_shape {
+            return Err(EngError::BadRequest(
+                "step state restore: the snapshot's parts do not match the session's".into(),
+            ));
+        }
+        let expected_bytes = expected_shape.bytes(snap.fed)?;
+        if snap.data.len() != expected_bytes {
+            return Err(EngError::BadRequest(format!(
+                "step state restore: snapshot holds {} B, expected {expected_bytes} B",
+                snap.data.len()
+            )));
+        }
+        let mut spans = Vec::new();
+        let mut host_off = 0usize;
+        if let Some(buf) = &self.ring {
+            let len = buf.bytes();
+            if len > 0 {
+                spans.push(OwnedSnapshotSpan {
+                    target: SpanTarget::Ring,
+                    dev_off: 0,
+                    host_off,
+                    len,
+                });
+                host_off += len;
+            }
+        }
+        if let Some(buf) = &self.record {
+            let len = buf.bytes();
+            if len > 0 {
+                spans.push(OwnedSnapshotSpan {
+                    target: SpanTarget::Record,
+                    dev_off: 0,
+                    host_off,
+                    len,
+                });
+                host_off += len;
+            }
+        }
+        let plane_len = snapshot_plane_bytes(snap.fed, kv_heads, head_dim, q8_kv)?;
+        let mut push_plane = |target: SpanTarget| {
+            if snap.fed == 0 {
+                return;
+            }
+            if q8_kv {
+                let code_row = head_dim;
+                let code_len = snap.fed * code_row;
+                let codes_total = kv_heads * code_len;
+                let so = super::attend::plane_scales_offset(self.rows, kv_heads, head_dim);
+                let scale_row = (head_dim / 32) * size_of::<u16>();
+                let scale_len = snap.fed * scale_row;
+                for h in 0..kv_heads {
+                    spans.push(OwnedSnapshotSpan {
+                        target,
+                        dev_off: h * self.rows * code_row,
+                        host_off: host_off + h * code_len,
+                        len: code_len,
+                    });
+                    spans.push(OwnedSnapshotSpan {
+                        target,
+                        dev_off: so + h * self.rows * scale_row,
+                        host_off: host_off + codes_total + h * scale_len,
+                        len: scale_len,
+                    });
+                }
+            } else {
+                spans.push(OwnedSnapshotSpan {
+                    target,
+                    dev_off: 0,
+                    host_off,
+                    len: plane_len,
+                });
+            }
+            host_off += plane_len;
+        };
+        for (visit, (_, v)) in self.keys.iter().zip(&self.values).enumerate() {
+            push_plane(SpanTarget::Key(visit));
+            if v.is_some() {
+                push_plane(SpanTarget::Value(visit));
+            }
+        }
+        Ok(AsyncSnapshotImport {
+            data: std::rc::Rc::clone(&snap.data),
+            fed: snap.fed,
+            spans,
+            span_idx: 0,
+            span_pos: 0,
+            in_flight: [false; 2],
+            cur: 0,
+        })
+    }
+
+    #[cfg(feature = "native-cuda")]
+    fn span_buffer(&self, target: SpanTarget) -> Result<&DefaultBuffer, EngError> {
+        match target {
+            SpanTarget::Ring => self
+                .ring
+                .as_ref()
+                .ok_or_else(|| EngError::BadRequest("step state restore: missing ring buffer".into())),
+            SpanTarget::Record => self.record.as_ref().ok_or_else(|| {
+                EngError::BadRequest("step state restore: missing record buffer".into())
+            }),
+            SpanTarget::Key(visit) => self.keys.get(visit).ok_or_else(|| {
+                EngError::BadRequest(format!("step state restore: missing key plane {visit}"))
+            }),
+            SpanTarget::Value(visit) => self
+                .values
+                .get(visit)
+                .and_then(|v| v.as_ref())
+                .ok_or_else(|| {
+                    EngError::BadRequest(format!("step state restore: missing value plane {visit}"))
+                }),
+        }
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy)]
+enum SpanTarget {
+    Ring,
+    Record,
+    Key(usize),
+    Value(usize),
+}
+
+#[cfg(feature = "native-cuda")]
+struct OwnedSnapshotSpan {
+    target: SpanTarget,
+    dev_off: usize,
+    host_off: usize,
+    len: usize,
+}
+
+/// Incremental, stream-ordered H2D upload of a [`StateSnapshot`] using [`SnapshotStage`].
+///
+/// Advances in bounded `max_chunks` slices on a dedicated CUDA copy stream so active decode
+/// streams on the compute stream proceed without blocking; records a [`DeviceEvent`] handoff
+/// on completion and cleanly drains/resets on abort or error.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct AsyncSnapshotImport {
+    data: std::rc::Rc<Vec<u8>>,
+    fed: usize,
+    spans: Vec<OwnedSnapshotSpan>,
+    span_idx: usize,
+    span_pos: usize,
+    in_flight: [bool; 2],
+    cur: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+impl AsyncSnapshotImport {
+    pub(crate) fn fed(&self) -> usize {
+        self.fed
+    }
+
+    /// Advances the H2D upload by at most `max_chunks` pinned staging chunks on `copy_stream`.
+    ///
+    /// - When `blocking` is `false` (active concurrent decode): polls completion non-blockingly
+    ///   with `PinnedBuf::try_wait` and submits only into already-free slots, never blocking the
+    ///   host thread on DMA.
+    /// - When `blocking` is `true` (solo uncontended restore): pumps all remaining chunks
+    ///   back-to-back on `copy_stream` to completion without inter-tick latency.
+    ///
+    /// Returns `Ok(true)` once every span has been copied and both staging slots are released;
+    /// callers must then fence the compute stream behind `copy_stream` via a [`DeviceEvent`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step(
+        &mut self,
+        state: &State,
+        ctx: &crate::kernels::cuda::CudaContext,
+        copy_stream: &crate::kernels::cuda::DeviceStream,
+        stage: &mut SnapshotStage,
+        max_chunks: usize,
+        blocking: bool,
+    ) -> Result<bool, EngError> {
+        let res = (|| -> Result<bool, EngError> {
+            // 1. Reclaim any completed staging slots non-blockingly first.
+            for slot_idx in 0..2 {
+                if self.in_flight[slot_idx]
+                    && stage.slots[slot_idx].try_wait(&stage.done[slot_idx])?
+                {
+                    self.in_flight[slot_idx] = false;
+                }
+            }
+
+            let chunk_cap = stage.chunk_bytes;
+            let host_bytes: &[u8] = &self.data;
+            let mut submitted = 0usize;
+
+            while self.span_idx < self.spans.len() && submitted < max_chunks {
+                // Pick a free slot, or wait if in blocking mode.
+                let slot_idx = if !self.in_flight[self.cur] {
+                    self.cur
+                } else if !self.in_flight[self.cur ^ 1] {
+                    self.cur ^= 1;
+                    self.cur
+                } else if blocking {
+                    stage.slots[self.cur].wait(&stage.done[self.cur])?;
+                    self.in_flight[self.cur] = false;
+                    self.cur
+                } else {
+                    break;
+                };
+
+                let mut batch: Vec<(SpanTarget, usize, usize, usize)> = Vec::new();
+                let mut batch_bytes = 0usize;
+                while self.span_idx < self.spans.len() && batch_bytes < chunk_cap {
+                    let span = &self.spans[self.span_idx];
+                    let take = (span.len - self.span_pos).min(chunk_cap - batch_bytes);
+                    batch.push((
+                        span.target,
+                        span.dev_off + self.span_pos,
+                        span.host_off + self.span_pos,
+                        take,
+                    ));
+                    batch_bytes += take;
+                    self.span_pos += take;
+                    if self.span_pos >= span.len {
+                        self.span_idx += 1;
+                        self.span_pos = 0;
+                    }
+                }
+                if batch.is_empty() {
+                    break;
+                }
+
+                stage.slots[slot_idx].fill(batch_bytes, |dst| {
+                    let mut off = 0usize;
+                    for &(_, _, h_off, len) in &batch {
+                        dst[off..off + len].copy_from_slice(&host_bytes[h_off..h_off + len]);
+                        off += len;
+                    }
+                    Ok(())
+                })?;
+                let mut off = 0usize;
+                for &(target, dev_off, _, len) in &batch {
+                    let buf = state.span_buffer(target)?;
+                    let range = buf.range(dev_off, len)?;
+                    ctx.copy_from_pinned(copy_stream, &mut stage.slots[slot_idx], off, range)?;
+                    off += len;
+                }
+                copy_stream.record(&stage.done[slot_idx])?;
+                self.in_flight[slot_idx] = true;
+                self.cur = slot_idx ^ 1;
+                submitted += 1;
+            }
+
+            if self.span_idx >= self.spans.len() {
+                if blocking {
+                    for slot_idx in 0..2 {
+                        if self.in_flight[slot_idx] {
+                            stage.slots[slot_idx].wait(&stage.done[slot_idx])?;
+                            self.in_flight[slot_idx] = false;
+                        }
+                    }
+                } else {
+                    for slot_idx in 0..2 {
+                        if self.in_flight[slot_idx]
+                            && stage.slots[slot_idx].try_wait(&stage.done[slot_idx])?
+                        {
+                            self.in_flight[slot_idx] = false;
+                        }
+                    }
+                }
+            }
+
+            Ok(self.span_idx >= self.spans.len() && !self.in_flight[0] && !self.in_flight[1])
+        })();
+
+        if res.is_err() {
+            stage.drain_on_error(copy_stream);
+            self.in_flight = [false; 2];
+        }
+        res
+    }
+
+    /// Cancels an in-flight import safely: waits for any at-most-2 pending pinned chunks to finish
+    /// on `copy_stream`, fences `compute_stream` behind `copy_stream`, and resets `state` so no
+    /// partially written KV/DeltaNet data can be observed.
+    pub(crate) fn abort(
+        &mut self,
+        state: &State,
+        copy_stream: &crate::kernels::cuda::DeviceStream,
+        compute_stream: &crate::kernels::cuda::DeviceStream,
+        handoff: &crate::kernels::cuda::DeviceEvent,
+        stage: &mut SnapshotStage,
+    ) {
+        stage.drain_on_error(copy_stream);
+        self.in_flight = [false; 2];
+        if copy_stream.record(handoff).is_ok() {
+            let _ = compute_stream.wait(handoff);
+        } else {
+            let _ = copy_stream.synchronize();
+        }
+        let _ = state.reset_on::<super::rows::Cuda>(compute_stream);
+    }
 }
 
 /// Self-contained host snapshot of a CUDA [`State`] at `fed` committed positions: the delta-rule
@@ -1797,6 +2111,137 @@ mod tests {
             );
             assert!(!stage.slots[0].is_pending());
             assert!(!stage.slots[1].is_pending());
+        }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn snapshot_cuda_async_copy_stream_import_roundtrips_and_aborts_cleanly() {
+        if !crate::kernels::cuda::device_present(
+            "snapshot_cuda_async_copy_stream_import_roundtrips_and_aborts_cleanly",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("cuda ctx");
+        let compute_stream = ctx.stream().expect("compute stream");
+        let copy_stream = ctx.stream().expect("copy stream");
+        let handoff = ctx.event().expect("handoff event");
+        // Small 4 KiB chunk size forces many incremental non-blocking copy-stream ticks.
+        let mut stage = SnapshotStage::with_chunk_bytes(&ctx, 4_096).expect("stage");
+
+        let kv_heads = 2usize;
+        let head_dim = 64usize;
+        let rows = 16usize;
+        let fed = 11usize;
+
+        for q8_kv in [true, false] {
+            let plane = crate::family::step::attend::plane_bytes(rows, kv_heads, head_dim, q8_kv);
+            let slots = Slots {
+                delta: 2,
+                ring: 128,
+                record: 2_048,
+                attend: 2,
+                plane,
+                rows,
+            };
+            let src = State::new(
+                &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+                slots,
+            )
+            .expect("alloc src");
+            let (ring_buf, rec_buf) = src.delta_buffers().expect("delta");
+            let ring_bytes: Vec<u8> = (0..ring_buf.bytes())
+                .map(|i| ((i * 37 + 5) & 0xff) as u8)
+                .collect();
+            let rec_bytes: Vec<u8> = (0..rec_buf.bytes())
+                .map(|i| ((i * 59 + 13) & 0xff) as u8)
+                .collect();
+            ring_buf
+                .write_at_enqueue(&compute_stream, 0, &ring_bytes)
+                .expect("write ring");
+            rec_buf
+                .write_at_enqueue(&compute_stream, 0, &rec_bytes)
+                .expect("write rec");
+            for visit in 0..2 {
+                let k_src: Vec<u8> = (0..plane)
+                    .map(|i| ((i * 19 + visit * 23 + 7) & 0xff) as u8)
+                    .collect();
+                let v_src: Vec<u8> = (0..plane)
+                    .map(|i| ((i * 41 + visit * 29 + 11) & 0xff) as u8)
+                    .collect();
+                let cache = src.cache(visit).expect("cache");
+                cache
+                    .k
+                    .write_at_enqueue(&compute_stream, 0, &k_src)
+                    .expect("write k");
+                cache
+                    .v
+                    .write_at_enqueue(&compute_stream, 0, &v_src)
+                    .expect("write v");
+            }
+            let snap = src
+                .export_cuda_snapshot(&compute_stream, kv_heads, head_dim, q8_kv, fed)
+                .expect("export ref");
+
+            // 1. Incremental non-blocking copy_stream upload (max 1 chunk per tick) + event handoff.
+            let dst = State::new(
+                &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+                slots,
+            )
+            .expect("alloc dst");
+            let mut imp = dst
+                .begin_cuda_snapshot_import_async(kv_heads, head_dim, q8_kv, &snap)
+                .expect("begin async import");
+            let mut ticks = 0usize;
+            loop {
+                let done = imp
+                    .step(&dst, &ctx, &copy_stream, &mut stage, 1, false)
+                    .expect("step");
+                ticks += 1;
+                if done {
+                    break;
+                }
+                std::thread::yield_now();
+                assert!(ticks < 10_000, "async import did not finish");
+            }
+            assert!(ticks > 2, "expected multi-tick incremental upload");
+            copy_stream.record(&handoff).expect("record handoff");
+            compute_stream.wait(&handoff).expect("compute wait handoff");
+
+            let got = dst
+                .export_cuda_snapshot(&compute_stream, kv_heads, head_dim, q8_kv, fed)
+                .expect("re-export");
+            assert_eq!(
+                got.buffer(),
+                snap.buffer(),
+                "async copy-stream import must be bit-exact (q8_kv={q8_kv})"
+            );
+            assert!(!stage.slots[0].is_pending());
+            assert!(!stage.slots[1].is_pending());
+
+            // 2. Mid-transfer cancellation/abort must leave stage idle and state zeroed.
+            let aborted = State::new(
+                &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(&ctx)),
+                slots,
+            )
+            .expect("alloc aborted");
+            let mut imp2 = aborted
+                .begin_cuda_snapshot_import_async(kv_heads, head_dim, q8_kv, &snap)
+                .expect("begin async import 2");
+            let done_early = imp2
+                .step(&aborted, &ctx, &copy_stream, &mut stage, 1, false)
+                .expect("step 1");
+            assert!(!done_early, "single 4 KiB chunk should not finish snapshot");
+            imp2.abort(&aborted, &copy_stream, &compute_stream, &handoff, &mut stage);
+            assert!(!stage.slots[0].is_pending());
+            assert!(!stage.slots[1].is_pending());
+            let after_abort = aborted
+                .export_cuda_snapshot(&compute_stream, kv_heads, head_dim, q8_kv, fed)
+                .expect("export aborted");
+            assert!(
+                after_abort.buffer().iter().all(|&b| b == 0),
+                "aborted state must be fully reset to zero (q8_kv={q8_kv})"
+            );
         }
     }
 }

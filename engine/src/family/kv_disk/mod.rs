@@ -38,7 +38,8 @@ pub(crate) use host_store::default_host_budget;
 #[cfg(test)]
 pub(crate) use host_store::object_per_part;
 pub(crate) use host_store::{
-    DiskOwner, DiskParts, HostFamily, HostStoreDisk, SnapshotView, VecFamily, plan_tier,
+    AsyncPromotePoll, AsyncPromoteStart, DiskOwner, DiskParts, HostFamily, HostStoreDisk,
+    SnapshotView, VecFamily, plan_tier,
 };
 #[cfg(feature = "native-cuda")]
 pub(crate) use host_store::{place_in_vec, vec_landing};
@@ -451,14 +452,35 @@ pub(crate) struct IndexConsistencyReport {
     pub(crate) removed_orphan_objects: usize,
 }
 
+/// Outcome of polling an in-flight asynchronous NVMe read.
+pub(crate) enum AsyncReadPoll {
+    /// Still reading and verifying on the background reader thread.
+    Pending,
+    /// Finished (either verified payload + stats, or a typed `DiskMiss`).
+    Ready(Candidate, Result<(Vec<u8>, ReadStats), DiskMiss>),
+}
+
+struct AsyncReadFinished {
+    rings: Vec<ODirectRing>,
+    candidate: Candidate,
+    result: Result<(Vec<u8>, ReadStats), DiskMiss>,
+}
+
+struct ActiveAsyncRead {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<AsyncReadFinished>,
+    handle: Option<JoinHandle<()>>,
+}
+
 /// The cache of one directory.
 pub(crate) struct KvDisk {
     shared: Arc<Shared>,
     commands: SyncSender<Command>,
     events: Receiver<WriteEvent>,
     writer: Option<JoinHandle<()>>,
-    /// One read ring per reader thread.
+    /// One read ring per reader thread (temporarily moved into `async_read` while active).
     rings: Vec<ODirectRing>,
+    async_read: Option<ActiveAsyncRead>,
     next_id: u64,
     /// Bytes and milliseconds of the most recent saves that completed, for the write rate.
     recent_saves: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>>,
@@ -749,6 +771,7 @@ impl KvDisk {
                 events,
                 writer: Some(writer),
                 rings,
+                async_read: None,
                 next_id: 0,
                 recent_saves: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 saved_total: std::sync::atomic::AtomicU64::new(0),
@@ -933,154 +956,336 @@ impl KvDisk {
         object_bytes: &[u64],
         sink: &mut ObjectSink<'_>,
     ) -> Result<ReadStats, DiskMiss> {
-        let began = Instant::now();
-        {
-            let mut state = self.shared.lock();
-            state.reading = Some(candidate.sha);
-        }
-        let outcome = self.read_inner(candidate, prompt, object_bytes, sink);
-        let mut state = self.shared.lock();
-        state.reading = None;
-        match &outcome {
-            Ok(_) => {
-                let stamp = state.tick();
-                if let Some(record) = state
-                    .records
-                    .iter_mut()
-                    .find(|record| record.sha == candidate.sha)
-                {
-                    record.last_use = stamp;
-                }
-                drop(state);
-                self.shared.root.touch_entry(&candidate.sha);
-            }
-            Err(DiskMiss::Corrupt(_) | DiskMiss::Absent) => {
-                if let Some(at) = state
-                    .records
-                    .iter()
-                    .position(|record| record.sha == candidate.sha)
-                {
-                    self.shared.remove_record(&mut state, at);
-                }
-            }
-            Err(_) => {}
-        }
-        outcome.map(|bytes| ReadStats {
-            bytes,
-            ms: began.elapsed().as_secs_f64() * 1000.0,
-        })
+        self.cancel_async_read();
+        read_entry_into(
+            &self.shared,
+            &mut self.rings,
+            candidate,
+            prompt,
+            object_bytes,
+            None,
+            sink,
+        )
     }
 
-    fn read_inner(
+    /// Starts an asynchronous background NVMe read + SHA-256 verification into a freshly allocated
+    /// host `Vec<u8>` laid out by `shape`, keeping both page-faulting and disk I/O off the caller
+    /// thread. Returns `Err(DiskMiss::Refused)` if another async read is already in flight.
+    pub(crate) fn start_async_read_slab(
         &mut self,
-        candidate: &Candidate,
-        prompt: &[u32],
-        object_bytes: &[u64],
-        sink: &mut ObjectSink<'_>,
-    ) -> Result<u64, DiskMiss> {
-        let manifest = self.shared.root.read_entry(&candidate.sha)?;
-        if manifest.namespace.0 != self.shared.namespace {
-            return Err(DiskMiss::Incompatible(
-                "the entry belongs to another load".into(),
+        candidate: Candidate,
+        prompt: Vec<u32>,
+        shape: SlabLayout,
+        landing_len: usize,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(), DiskMiss> {
+        if self.async_read.is_some() || self.rings.is_empty() {
+            return Err(DiskMiss::Refused(
+                "an asynchronous kv disk read is already in flight".into(),
             ));
         }
-        let key_len = candidate.key_len;
-        if prompt.len() <= key_len || !manifest.tokens_equal(&prompt[..key_len]) {
-            return Err(DiskMiss::Corrupt(
-                "the stored tokens are not a prefix of the prompt".into(),
-            ));
-        }
-        let deps = &manifest.dependencies;
-        let dep_index: std::collections::HashMap<[u8; 32], usize> = deps
-            .iter()
-            .enumerate()
-            .map(|(idx, dep)| (dep.id.0, idx))
-            .collect();
-        let mut logical: Vec<(usize, u64, u64)> =
-            Vec::with_capacity(manifest.fixed_state.len() + manifest.page_versions.len());
-        for fs in &manifest.fixed_state {
-            let Some(&idx) = dep_index.get(&fs.dep.0) else {
-                return Err(DiskMiss::Corrupt(
-                    "fixed state references a missing dependency".into(),
-                ));
-            };
-            logical.push((idx, fs.byte_offset, fs.byte_length));
-        }
-        for pv in &manifest.page_versions {
-            let Some(&idx) = dep_index.get(&pv.dep.0) else {
-                return Err(DiskMiss::Corrupt(
-                    "page version references a missing dependency".into(),
-                ));
-            };
-            logical.push((idx, pv.byte_offset, pv.byte_length));
-        }
-        if logical.len() != object_bytes.len()
-            || logical
-                .iter()
-                .zip(object_bytes)
-                .any(|(&(_, _, byte_length), &bytes)| byte_length != bytes)
-        {
-            return Err(DiskMiss::Incompatible(
-                "the entry's objects differ from this layout".into(),
-            ));
-        }
-        let mut targets_by_dep: Vec<Vec<(usize, u64, u64)>> = vec![Vec::new(); deps.len()];
-        for (obj_idx, &(dep_idx, byte_offset, byte_length)) in logical.iter().enumerate() {
-            targets_by_dep[dep_idx].push((obj_idx, byte_offset, byte_length));
-        }
-        let workers = self.rings.len().min(deps.len());
-        let next = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
-        let (tx, rx) = mpsc::sync_channel::<Piece>(2 * READ_WORKERS + 4);
-        let root = &self.shared.root;
-        let mut failure: Option<DiskMiss> = None;
-        std::thread::scope(|scope| {
-            for ring in self.rings.iter_mut().take(workers) {
-                let tx = tx.clone();
-                let (next, stop) = (&next, &stop);
-                scope.spawn(move || read_objects(root, deps, ring, next, stop, &tx));
+        let shared = Arc::clone(&self.shared);
+        let mut rings = std::mem::take(&mut self.rings);
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = std::thread::Builder::new()
+            .name("kv-disk-reader".into())
+            .spawn(move || {
+                let result = (|| -> Result<(Vec<u8>, ReadStats), DiskMiss> {
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        return Err(DiskMiss::Refused("the read was cancelled".into()));
+                    }
+                    let mut landing = Vec::new();
+                    landing.try_reserve_exact(landing_len).map_err(|_| {
+                        DiskMiss::Refused(format!(
+                            "kv disk async read: {landing_len} B do not fit in host memory"
+                        ))
+                    })?;
+                    landing.resize(landing_len, 0u8);
+                    let object_bytes = shape.object_bytes();
+                    let stats = read_entry_into(
+                        &shared,
+                        &mut rings,
+                        &candidate,
+                        &prompt,
+                        &object_bytes,
+                        Some(&cancel_bg),
+                        &mut |object, offset, bytes| {
+                            if cancel_bg.load(Ordering::Relaxed) {
+                                return Err(DiskMiss::Refused("the read was cancelled".into()));
+                            }
+                            shape
+                                .scatter(object, offset, bytes, &mut |slab, part| {
+                                    host_store::place_in_vec(&mut landing, slab, part)
+                                })
+                                .map_err(|error| DiskMiss::Refused(format!("{error:?}")))
+                        },
+                    )?;
+                    Ok((landing, stats))
+                })();
+                let _ = tx.send(AsyncReadFinished {
+                    rings,
+                    candidate,
+                    result,
+                });
+            })
+            .map_err(|e| DiskMiss::Refused(format!("spawn kv-disk-reader: {e}")));
+        match handle {
+            Ok(handle) => {
+                self.async_read = Some(ActiveAsyncRead {
+                    cancel,
+                    rx,
+                    handle: Some(handle),
+                });
+                Ok(())
             }
-            drop(tx);
-            // The sink runs on this thread, in the order chunks arrive: out of order across
-            // objects, in order within one. Each unique dependency chunk fans out to every
-            // logical object referencing that dependency.
-            for piece in rx {
-                match piece {
-                    Piece::Chunk(dep_idx, dep_offset, bytes) => {
-                        if failure.is_none() {
-                            let chunk_end = dep_offset + bytes.len() as u64;
-                            for &(obj_idx, byte_offset, byte_length) in &targets_by_dep[dep_idx] {
-                                let obj_end = byte_offset + byte_length;
-                                let start = dep_offset.max(byte_offset);
-                                let end = chunk_end.min(obj_end);
-                                if start < end {
-                                    let slice_start = (start - dep_offset) as usize;
-                                    let slice_end = (end - dep_offset) as usize;
-                                    let obj_offset = start - byte_offset;
-                                    if let Err(miss) =
-                                        sink(obj_idx, obj_offset, &bytes[slice_start..slice_end])
-                                    {
-                                        failure = Some(miss);
-                                        stop.store(true, Ordering::Relaxed);
-                                        break;
-                                    }
+            Err(miss) => {
+                for _ in 0..READ_WORKERS {
+                    if let Ok(ring) = ODirectRing::new(
+                        NonZeroUsize::MIN,
+                        NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
+                        aligned_buffer(CHUNK_BYTES + SECTOR as usize),
+                    ) {
+                        self.rings.push(ring);
+                    }
+                }
+                Err(miss)
+            }
+        }
+    }
+
+    /// Non-blocking check on the active asynchronous NVMe read.
+    pub(crate) fn poll_async_read(&mut self) -> Option<AsyncReadPoll> {
+        let active = self.async_read.as_mut()?;
+        match active.rx.try_recv() {
+            Ok(done) => {
+                if let Some(mut active) = self.async_read.take()
+                    && let Some(handle) = active.handle.take()
+                {
+                    let _ = handle.join();
+                }
+                self.rings = done.rings;
+                Some(AsyncReadPoll::Ready(done.candidate, done.result))
+            }
+            Err(mpsc::TryRecvError::Empty) => Some(AsyncReadPoll::Pending),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(mut active) = self.async_read.take()
+                    && let Some(handle) = active.handle.take()
+                {
+                    let _ = handle.join();
+                }
+                for _ in self.rings.len()..READ_WORKERS {
+                    if let Ok(ring) = ODirectRing::new(
+                        NonZeroUsize::MIN,
+                        NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
+                        aligned_buffer(CHUNK_BYTES + SECTOR as usize),
+                    ) {
+                        self.rings.push(ring);
+                    }
+                }
+                Some(AsyncReadPoll::Ready(
+                    Candidate {
+                        sha: H64([0u8; 32]),
+                        key_len: 0,
+                        capture: Capture::Periodic,
+                    },
+                    Err(DiskMiss::Refused(
+                        "kv-disk-reader thread exited unexpectedly".into(),
+                    )),
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn async_read_pending(&self) -> bool {
+        self.async_read.is_some()
+    }
+
+    /// Cancels any active asynchronous NVMe read, joins the background thread cleanly, and
+    /// reclaims its sector-aligned `ODirectRing` buffers without leaking memory or deleting valid
+    /// disk entries.
+    pub(crate) fn cancel_async_read(&mut self) {
+        let Some(mut active) = self.async_read.take() else {
+            return;
+        };
+        active.cancel.store(true, Ordering::SeqCst);
+        if let Some(handle) = active.handle.take() {
+            let _ = handle.join();
+        }
+        if let Ok(done) = active.rx.try_recv() {
+            self.rings = done.rings;
+        }
+    }
+}
+
+fn read_entry_into(
+    shared: &Shared,
+    rings: &mut [ODirectRing],
+    candidate: &Candidate,
+    prompt: &[u32],
+    object_bytes: &[u64],
+    cancel: Option<&AtomicBool>,
+    sink: &mut ObjectSink<'_>,
+) -> Result<ReadStats, DiskMiss> {
+    let began = Instant::now();
+    {
+        let mut state = shared.lock();
+        state.reading = Some(candidate.sha);
+    }
+    let outcome = read_inner_on(shared, rings, candidate, prompt, object_bytes, cancel, sink);
+    let mut state = shared.lock();
+    state.reading = None;
+    match &outcome {
+        Ok(_) => {
+            let stamp = state.tick();
+            if let Some(record) = state
+                .records
+                .iter_mut()
+                .find(|record| record.sha == candidate.sha)
+            {
+                record.last_use = stamp;
+            }
+            drop(state);
+            shared.root.touch_entry(&candidate.sha);
+        }
+        Err(DiskMiss::Corrupt(_) | DiskMiss::Absent) => {
+            if let Some(at) = state
+                .records
+                .iter()
+                .position(|record| record.sha == candidate.sha)
+            {
+                shared.remove_record(&mut state, at);
+            }
+        }
+        Err(_) => {}
+    }
+    outcome.map(|bytes| ReadStats {
+        bytes,
+        ms: began.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+fn read_inner_on(
+    shared: &Shared,
+    rings: &mut [ODirectRing],
+    candidate: &Candidate,
+    prompt: &[u32],
+    object_bytes: &[u64],
+    cancel: Option<&AtomicBool>,
+    sink: &mut ObjectSink<'_>,
+) -> Result<u64, DiskMiss> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(DiskMiss::Refused("the read was cancelled".into()));
+    }
+    let manifest = shared.root.read_entry(&candidate.sha)?;
+    if manifest.namespace.0 != shared.namespace {
+        return Err(DiskMiss::Incompatible(
+            "the entry belongs to another load".into(),
+        ));
+    }
+    let key_len = candidate.key_len;
+    if prompt.len() <= key_len || !manifest.tokens_equal(&prompt[..key_len]) {
+        return Err(DiskMiss::Corrupt(
+            "the stored tokens are not a prefix of the prompt".into(),
+        ));
+    }
+    let deps = &manifest.dependencies;
+    let dep_index: std::collections::HashMap<[u8; 32], usize> = deps
+        .iter()
+        .enumerate()
+        .map(|(idx, dep)| (dep.id.0, idx))
+        .collect();
+    let mut logical: Vec<(usize, u64, u64)> =
+        Vec::with_capacity(manifest.fixed_state.len() + manifest.page_versions.len());
+    for fs in &manifest.fixed_state {
+        let Some(&idx) = dep_index.get(&fs.dep.0) else {
+            return Err(DiskMiss::Corrupt(
+                "fixed state references a missing dependency".into(),
+            ));
+        };
+        logical.push((idx, fs.byte_offset, fs.byte_length));
+    }
+    for pv in &manifest.page_versions {
+        let Some(&idx) = dep_index.get(&pv.dep.0) else {
+            return Err(DiskMiss::Corrupt(
+                "page version references a missing dependency".into(),
+            ));
+        };
+        logical.push((idx, pv.byte_offset, pv.byte_length));
+    }
+    if logical.len() != object_bytes.len()
+        || logical
+            .iter()
+            .zip(object_bytes)
+            .any(|(&(_, _, byte_length), &bytes)| byte_length != bytes)
+    {
+        return Err(DiskMiss::Incompatible(
+            "the entry's objects differ from this layout".into(),
+        ));
+    }
+    let mut targets_by_dep: Vec<Vec<(usize, u64, u64)>> = vec![Vec::new(); deps.len()];
+    for (obj_idx, &(dep_idx, byte_offset, byte_length)) in logical.iter().enumerate() {
+        targets_by_dep[dep_idx].push((obj_idx, byte_offset, byte_length));
+    }
+    let workers = rings.len().min(deps.len());
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let (tx, rx) = mpsc::sync_channel::<Piece>(2 * READ_WORKERS + 4);
+    let root = &shared.root;
+    let mut failure: Option<DiskMiss> = None;
+    std::thread::scope(|scope| {
+        for ring in rings.iter_mut().take(workers) {
+            let tx = tx.clone();
+            let (next, stop) = (&next, &stop);
+            scope.spawn(move || read_objects(root, deps, ring, next, stop, cancel, &tx));
+        }
+        drop(tx);
+        for piece in rx {
+            match piece {
+                Piece::Chunk(dep_idx, dep_offset, bytes) => {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        failure.get_or_insert_with(|| {
+                            DiskMiss::Refused("the read was cancelled".into())
+                        });
+                        stop.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    if failure.is_none() {
+                        let chunk_end = dep_offset + bytes.len() as u64;
+                        for &(obj_idx, byte_offset, byte_length) in &targets_by_dep[dep_idx] {
+                            let obj_end = byte_offset + byte_length;
+                            let start = dep_offset.max(byte_offset);
+                            let end = chunk_end.min(obj_end);
+                            if start < end {
+                                let slice_start = (start - dep_offset) as usize;
+                                let slice_end = (end - dep_offset) as usize;
+                                let obj_offset = start - byte_offset;
+                                if let Err(miss) =
+                                    sink(obj_idx, obj_offset, &bytes[slice_start..slice_end])
+                                {
+                                    failure = Some(miss);
+                                    stop.store(true, Ordering::Relaxed);
+                                    break;
                                 }
                             }
                         }
                     }
-                    Piece::Done(_, Err(miss)) => {
-                        failure.get_or_insert(miss);
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                    Piece::Done(_, Ok(())) => {}
                 }
+                Piece::Done(_, Err(miss)) => {
+                    failure.get_or_insert(miss);
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Piece::Done(_, Ok(())) => {}
             }
-        });
-        match failure {
-            Some(miss) => Err(miss),
-            None => Ok(deps.iter().map(|dep| dep.file_bytes).sum()),
         }
+    });
+    match failure {
+        Some(miss) => Err(miss),
+        None => Ok(deps.iter().map(|dep| dep.file_bytes).sum()),
     }
+}
+
+impl KvDisk {
 
     /// Starts a save, or says why it is not worth one. The entry's bytes are reserved against the
     /// quota first, evicting the least recently used entries to make room.
@@ -1270,6 +1475,7 @@ impl KvDisk {
 
 impl Drop for KvDisk {
     fn drop(&mut self) {
+        self.cancel_async_read();
         let _ = self.commands.send(Command::Stop);
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
@@ -1294,18 +1500,22 @@ enum Piece {
 }
 
 /// Reads objects `next` hands out, one at a time, verifying each against its manifest entry and
-/// sending its chunks on. Stops at once when `stop` is set.
+/// sending its chunks on. Stops at once when `stop` or `cancel` is set.
 fn read_objects(
     root: &DiskRoot,
     deps: &[disk_store::Dependency],
     ring: &mut ODirectRing,
     next: &AtomicUsize,
     stop: &AtomicBool,
+    cancel: Option<&AtomicBool>,
     tx: &SyncSender<Piece>,
 ) {
     loop {
         let index = next.fetch_add(1, Ordering::Relaxed);
-        if index >= deps.len() || stop.load(Ordering::Relaxed) {
+        if index >= deps.len()
+            || stop.load(Ordering::Relaxed)
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
             return;
         }
         let outcome = match ring.acquire() {
@@ -1317,7 +1527,9 @@ fn read_objects(
                     ring,
                     slot,
                     &mut |offset, bytes| {
-                        if stop.load(Ordering::Relaxed) {
+                        if stop.load(Ordering::Relaxed)
+                            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                        {
                             return Err(DiskMiss::Refused("the read was stopped".into()));
                         }
                         tx.send(Piece::Chunk(index, offset, bytes.to_vec()))

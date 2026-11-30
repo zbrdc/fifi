@@ -565,12 +565,13 @@ impl LoopStep<'_> {
     }
 
     /// Lazily initializes the bounded 16 MiB pinned staging buffer when enabled; falls back to
-    /// pageable transfers if pinned host allocation fails under tight host memory.
+    /// pageable transfers if pinned host allocation fails under tight host memory or if an
+    /// incremental copy-stream H2D restore currently owns the stage.
     fn with_snapshot_stage<T>(
         &self,
         f: impl FnOnce(&mut crate::family::step::state::SnapshotStage) -> Result<T, EngError>,
     ) -> Option<Result<T, EngError>> {
-        if !self.pinned_stage_enabled {
+        if !self.pinned_stage_enabled || self.snapshot_stage_busy.get() {
             return None;
         }
         let mut slot = self.snapshot_stage.borrow_mut();
@@ -581,6 +582,122 @@ impl LoopStep<'_> {
             }
         }
         slot.as_mut().map(f)
+    }
+
+    /// Lazily ensures the bounded 16 MiB pinned stage, dedicated copy stream, and handoff event
+    /// are ready for an incremental copy-stream H2D restore on an inactive [`LoopPart`].
+    /// Returns `Ok(false)` when pinned staging is disabled, busy, unavailable, or dormant KV
+    /// recall is active (caller falls back cleanly to synchronous `import_snapshot`).
+    pub(crate) fn ensure_async_h2d_ready(&self) -> Result<bool, EngError> {
+        if !self.pinned_stage_enabled
+            || self.snapshot_stage_busy.get()
+            || self.dormant.is_some()
+        {
+            return Ok(false);
+        }
+        {
+            let mut stage_slot = self.snapshot_stage.borrow_mut();
+            if stage_slot.is_none() {
+                match crate::family::step::state::SnapshotStage::new(&self.ctx) {
+                    Ok(stage) => *stage_slot = Some(stage),
+                    Err(_) => return Ok(false),
+                }
+            }
+        }
+        {
+            let mut cs = self.copy_stream.borrow_mut();
+            if cs.is_none() {
+                *cs = Some(self.ctx.stream()?);
+            }
+        }
+        {
+            let mut ev = self.copy_handoff.borrow_mut();
+            if ev.is_none() {
+                *ev = Some(self.ctx.event()?);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Starts an incremental copy-stream H2D restore of `snap` directly into an inactive
+    /// [`LoopPart`]'s device state while active sequences continue decoding on `self.stream`.
+    /// Callers must call [`Self::ensure_async_h2d_ready`] first.
+    pub(crate) fn begin_part_h2d_restore(
+        &self,
+        part: &LoopPart,
+        snap: &StateSnapshot,
+    ) -> Result<crate::family::step::state::AsyncSnapshotImport, EngError> {
+        let imp = part.state.begin_cuda_snapshot_import_async(
+            self.spec.heads_kv,
+            self.spec.head_dim,
+            self.q8_kv,
+            snap,
+        )?;
+        self.snapshot_stage_busy.set(true);
+        Ok(imp)
+    }
+
+    /// Advances an active copy-stream H2D restore on an inactive [`LoopPart`] by at most
+    /// `max_chunks` pinned chunks. On completion (`Ok(true)`), records a [`DeviceEvent`] on
+    /// `copy_stream`, fences `self.stream` behind it (GPU-side, zero host stall), publishes
+    /// `part.fed`, and releases the shared staging buffer.
+    pub(crate) fn step_part_h2d_restore(
+        &self,
+        part: &mut LoopPart,
+        imp: &mut crate::family::step::state::AsyncSnapshotImport,
+        max_chunks: usize,
+        blocking: bool,
+    ) -> Result<bool, EngError> {
+        let cs_ref = self.copy_stream.borrow();
+        let ev_ref = self.copy_handoff.borrow();
+        let mut stage_ref = self.snapshot_stage.borrow_mut();
+        let (Some(copy_stream), Some(handoff), Some(stage)) =
+            (cs_ref.as_ref(), ev_ref.as_ref(), stage_ref.as_mut())
+        else {
+            self.snapshot_stage_busy.set(false);
+            return Err(EngError::BadRequest(
+                "async H2D restore stepped without initialized copy stream or stage".into(),
+            ));
+        };
+        let done = match imp.step(&part.state, &self.ctx, copy_stream, stage, max_chunks, blocking)
+        {
+            Ok(done) => done,
+            Err(err) => {
+                imp.abort(&part.state, copy_stream, &self.stream, handoff, stage);
+                part.fed = 0;
+                part.failed = false;
+                self.snapshot_stage_busy.set(false);
+                return Err(err);
+            }
+        };
+        if done {
+            copy_stream.record(handoff)?;
+            self.stream.wait(handoff)?;
+            part.fed = imp.fed();
+            part.failed = false;
+            self.snapshot_stage_busy.set(false);
+        }
+        Ok(done)
+    }
+
+    /// Cancels an active copy-stream H2D restore on an inactive [`LoopPart`], draining pending
+    /// pinned transfers, fencing `self.stream`, resetting `part.state`, and releasing the stage.
+    pub(crate) fn abort_part_h2d_restore(
+        &self,
+        part: &mut LoopPart,
+        imp: &mut crate::family::step::state::AsyncSnapshotImport,
+    ) {
+        let cs_ref = self.copy_stream.borrow();
+        let ev_ref = self.copy_handoff.borrow();
+        let mut stage_ref = self.snapshot_stage.borrow_mut();
+        if let (Some(copy_stream), Some(handoff), Some(stage)) =
+            (cs_ref.as_ref(), ev_ref.as_ref(), stage_ref.as_mut())
+        {
+            imp.abort(&part.state, copy_stream, &self.stream, handoff, stage);
+        }
+        part.fed = 0;
+        part.failed = false;
+        self.snapshot_stage_busy.set(false);
     }
 
     /// Exports the active sequence's delta-rule buffers and first `fed` KV positions into a
