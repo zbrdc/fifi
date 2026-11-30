@@ -355,6 +355,7 @@ pub(crate) enum StepMoeHeat {
 
 impl StepMoeHeat {
     /// Initializes an observer from `FIFI_MOE_HEAT_TELEMETRY` if armed.
+    #[allow(dead_code)]
     pub(crate) fn from_env(
         ctx: &CudaContext,
         family: &str,

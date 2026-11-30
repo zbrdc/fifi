@@ -83,6 +83,12 @@ impl Residency {
         }
     }
 
+    /// Marks every expert of `layer` as non-resident (`Placement::Nvme`) after the caller frees
+    /// its device buffers.
+    pub fn evict_layer(&mut self, layer: u32) {
+        self.layers.remove(&layer);
+    }
+
     pub fn coverage(&self, layer: u32, picks: &[u32]) -> Coverage {
         let resident = |expert: u32| self.placement(ExpertId { layer, expert }) == Placement::Gpu;
         let hot = picks.iter().filter(|&&expert| resident(expert)).count();
@@ -195,5 +201,11 @@ mod tests {
         assert!(residency.has_cold(7) && residency.has_cold(9));
         assert_eq!(residency.full_layers(), vec![4]);
         assert_eq!(residency.resident_experts(), 6);
+
+        residency.evict_layer(4);
+        assert!(residency.has_cold(4));
+        assert!(residency.full_layers().is_empty());
+        assert_eq!(residency.placement(ExpertId { layer: 4, expert: 0 }), Placement::Nvme);
+        assert_eq!(residency.resident_experts(), 2);
     }
 }

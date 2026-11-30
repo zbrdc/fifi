@@ -296,11 +296,58 @@ impl Plan {
         Ok(cache_at)
     }
 
+    /// Minimum free device bytes required to admit the smallest eligible KV format of this plan
+    /// (matching [`select_kv_format`] plus a small alignment margin).
+    pub(super) fn min_required_free_bytes(&self, charge_reserve: bool) -> Result<u64, EngError> {
+        let align_projected_input = self.projected_rows.is_some() && Switch::DecodeSplit.on();
+        let requested = kv_dtype_override()?;
+        let candidates: &[RelativeKvFormat] = match &requested {
+            Some(fmt) => std::slice::from_ref(fmt),
+            None => &[
+                RelativeKvFormat::F32,
+                RelativeKvFormat::F16,
+                RelativeKvFormat::Int8,
+            ],
+        };
+        let mut smallest = u64::MAX;
+        for &fmt in candidates {
+            let b = self.arena_bytes_for(fmt, align_projected_input)? as u64;
+            smallest = smallest.min(b);
+        }
+        if smallest == u64::MAX {
+            return Ok(0);
+        }
+        let primary_headroom = state_headroom(if charge_reserve { smallest } else { 0 });
+        let primary = smallest
+            .saturating_add(primary_headroom)
+            .max(VRAM_HEADROOM_BYTES);
+        let fallback = if !charge_reserve {
+            let fb_headroom = state_headroom(smallest).max(LONG_CONTEXT_WORKSPACE_FLOOR);
+            smallest
+                .saturating_add(fb_headroom)
+                .max(LONG_CONTEXT_WORKSPACE_FLOOR)
+        } else {
+            primary
+        };
+        Ok(primary.min(fallback).saturating_add(32 << 20))
+    }
+
+    #[cfg(test)]
     pub(super) fn load(
-        mut self,
+        self,
         context: &CudaContext,
         charge_reserve: bool,
     ) -> Result<Option<ResidentAttention>, EngError> {
+        Ok(self.try_load(context, charge_reserve)?.ok())
+    }
+
+    /// Like [`Self::load`], returning `Err(self)` when VRAM is insufficient so callers with
+    /// opt-in physical MoE eviction can reclaim cold expert layers and retry cleanly.
+    pub(super) fn try_load(
+        mut self,
+        context: &CudaContext,
+        charge_reserve: bool,
+    ) -> Result<Result<ResidentAttention, Self>, EngError> {
         if self.visits.is_empty() {
             return Err(bad("CUDA attention requires at least one visit"));
         }
@@ -333,7 +380,7 @@ impl Plan {
             eprintln!(
                 "Inkling CUDA relative attention not admitted: needs {smallest} bytes, {spare} available"
             );
-            return Ok(None);
+            return Ok(Err(self));
         };
         let scratch_at = self.apply_kv_format(chosen_format)?;
         let proposed_credit = if credit_reserve { bytes as u64 } else { 0 };
@@ -348,7 +395,7 @@ impl Plan {
             eprintln!(
                 "Inkling CUDA relative attention not admitted after device allocation rounding"
             );
-            return Ok(None);
+            return Ok(Err(self));
         }
         let stream = context.stream()?;
         arena.write_at(&stream, 0, &self.tables)?;
@@ -357,7 +404,7 @@ impl Plan {
             let free = context.memory_info()?.free as u64;
             if free < projection_headroom {
                 eprintln!("Inkling CUDA relative attention not admitted after staging setup");
-                return Ok(None);
+                return Ok(Err(self));
             }
             eprintln!(
                 "Inkling CUDA relative attention reserve: before {before}, allocated {device_bytes}, credited {credit}, free {free}, projection floor {projection_headroom} bytes"
@@ -375,7 +422,7 @@ impl Plan {
                 .next_multiple_of(16);
             (at, self.split_bytes)
         });
-        Ok(Some(ResidentAttention {
+        Ok(Ok(ResidentAttention {
             visits: self.visits,
             arena,
             scratch_at,

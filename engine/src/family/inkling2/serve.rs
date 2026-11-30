@@ -563,6 +563,14 @@ impl TokenStepper for CpuForward {
             _ => None,
         }
     }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        match &self.weights {
+            super::cpu_weights::Weights::Gguf(weights) => weights.moe_evict_report(),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct TextSettings {

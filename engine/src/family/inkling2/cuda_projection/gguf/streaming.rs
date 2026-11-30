@@ -48,6 +48,7 @@ struct StreamTransfers {
     hits: usize,
     uploads: usize,
     bytes: u64,
+    dma_us: u64,
 }
 
 struct ExpertMatrices<'a> {
@@ -160,10 +161,14 @@ impl GgufCuda {
             .ok_or_else(|| bad("no GGUF stream banks"))?
             .borrow_mut();
         let (bank, _) = banks.slots_mut();
+        let mut dma_us = 0u64;
         let lease = if misses.is_empty() {
             None
         } else {
-            bank.stage_demand(&self.context, source, &misses)?
+            let started = std::time::Instant::now();
+            let staged = bank.stage_demand(&self.context, source, &misses)?;
+            dma_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            staged
         };
         let stream = lease.as_ref().map(CudaBankLease::stream);
         let matrices = gather_matrices(&ids, &slots, cache.as_deref(), lease.as_ref())?;
@@ -172,6 +177,7 @@ impl GgufCuda {
             hits: ids.len() - misses.len(),
             uploads: misses.len(),
             bytes: lease.as_ref().map_or(0, |bank| bank.bytes() as u64),
+            dma_us,
         };
         if let Some(lease) = lease {
             if let Some(c) = cache.as_deref_mut() {
@@ -179,6 +185,9 @@ impl GgufCuda {
             } else {
                 lease.finish()?;
             }
+        }
+        if transfers.bytes > 0 {
+            self.record_moe_evict_reload(transfers.bytes, transfers.dma_us.max(1));
         }
         if let Some(c) = cache {
             c.record(layer, ids.len(), transfers.hits);
@@ -211,6 +220,9 @@ impl GgufCuda {
                 combine(id.expert as usize, &out);
                 Ok(())
             })?;
+        if transfers.bytes > 0 {
+            self.record_moe_evict_reload(transfers.bytes, transfers.dma_us.max(1));
+        }
         if let Some(c) = cache {
             c.record(layer, route.ids.len(), transfers.hits);
         }
@@ -287,6 +299,9 @@ impl GgufCuda {
             }
             Ok(())
         })?;
+        if transfers.bytes > 0 {
+            self.record_moe_evict_reload(transfers.bytes, transfers.dma_us.max(1));
+        }
         self.record_transfer(&transfers, groups.values().map(Vec::len));
         Ok(Some(rows))
     }
@@ -339,12 +354,22 @@ impl GgufCuda {
             let a = if slots[0].is_some() {
                 None
             } else {
-                first.stage_demand(&self.context, source, &pair[..1])?
+                let started = std::time::Instant::now();
+                let staged = first.stage_demand(&self.context, source, &pair[..1])?;
+                transfers.dma_us = transfers.dma_us.saturating_add(
+                    started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                );
+                staged
             };
             let b = if slots[1].is_some() || pair.len() == 1 {
                 None
             } else {
-                next.stage_demand(&self.context, source, &pair[1..])?
+                let started = std::time::Instant::now();
+                let staged = next.stage_demand(&self.context, source, &pair[1..])?;
+                transfers.dma_us = transfers.dma_us.saturating_add(
+                    started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                );
+                staged
             };
             for ((&id, lease), slot) in pair.iter().zip([a, b]).zip(slots) {
                 if let Some(lease) = lease {

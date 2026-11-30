@@ -71,7 +71,7 @@ impl ResidentExperts {
     pub(super) fn load_nvfp4(
         ctx: &CudaContext,
         experts: u32,
-        layers: Vec<ExpertLayer<'_>>,
+        layers: &[ExpertLayer<'_>],
         file: &MappedFile,
         direct: bool,
     ) -> Result<Self, EngError> {
@@ -121,7 +121,7 @@ impl ResidentExperts {
     pub(super) fn load_packed(
         ctx: &CudaContext,
         experts: u32,
-        layers: Vec<ExpertLayer<'_>>,
+        layers: &[ExpertLayer<'_>],
         file: &MappedFile,
         budget: PackedBudget,
     ) -> Result<Self, EngError> {
@@ -141,12 +141,12 @@ impl ResidentExperts {
         }
         let mut remaining = budget.total.saturating_sub(reserve);
         for layer in layers {
-            let bytes = layer_bytes(&layer);
+            let bytes = layer_bytes(layer);
             let free = ctx.memory_info()?.free as u64;
             if bytes > remaining || auto_fit_gpu_layers(free, reserve, bytes, 1) == 0 {
                 continue;
             }
-            let [gate, down] = layer.parts;
+            let [gate, down] = &layer.parts;
             let w13 = ctx.allocate(gate.bytes.len())?;
             let w2 = ctx.allocate(down.bytes.len())?;
             if (ctx.memory_info()?.free as u64) < VRAM_HEADROOM_BYTES + reserve {
@@ -155,8 +155,8 @@ impl ResidentExperts {
             for (bank, part) in [(&w13, gate.bytes), (&w2, down.bytes)] {
                 ctx.upload_at(bank, 0, part)?;
             }
-            file.drop_cache(gate.file_range)?;
-            file.drop_cache(down.file_range)?;
+            file.drop_cache(gate.file_range.clone())?;
+            file.drop_cache(down.file_range.clone())?;
             residency.banks.insert(
                 layer.layer,
                 [Some(Bank::Original(w13)), Some(Bank::Original(w2))],
@@ -170,6 +170,65 @@ impl ResidentExperts {
             remaining -= bytes;
         }
         Ok(residency)
+    }
+
+    /// Physically frees both packed expert stacks of `layer` and marks all of its experts
+    /// non-resident (`Placement::Nvme`), returning the exact device bytes freed.
+    pub(super) fn evict_whole_layer(&mut self, layer: u32) -> u64 {
+        self.whole.remove(&layer);
+        self.placement.evict_layer(layer);
+        let Some(parts) = self.banks.remove(&layer) else {
+            return 0;
+        };
+        parts
+            .into_iter()
+            .flatten()
+            .map(|bank| match bank {
+                Bank::Original(raw) => raw.bytes() as u64,
+                Bank::Converted(p) => (p.codes.bytes() + p.scales.bytes()) as u64,
+            })
+            .sum()
+    }
+
+    /// Re-uploads both packed expert stacks of `layer` directly from the mapped file (used for
+    /// startup rollback if a cold-eviction unlock attempt still could not fit its target).
+    pub(super) fn reload_whole_layer(
+        &mut self,
+        ctx: &CudaContext,
+        experts: u32,
+        layer: &ExpertLayer<'_>,
+        file: &MappedFile,
+    ) -> Result<(), EngError> {
+        let [gate, down] = &layer.parts;
+        let w13 = ctx.allocate(gate.bytes.len())?;
+        let w2 = ctx.allocate(down.bytes.len())?;
+        ctx.upload_at(&w13, 0, gate.bytes)?;
+        ctx.upload_at(&w2, 0, down.bytes)?;
+        file.drop_cache(gate.file_range.clone())?;
+        file.drop_cache(down.file_range.clone())?;
+        self.banks.insert(
+            layer.layer,
+            [Some(Bank::Original(w13)), Some(Bank::Original(w2))],
+        );
+        self.whole.insert(layer.layer);
+        for expert in 0..experts {
+            self.placement.mark_expert(layer.layer, expert, experts);
+        }
+        Ok(())
+    }
+
+    /// Device bytes currently held by `layer`'s resident expert stacks (`0` if not resident).
+    pub(super) fn layer_vram_bytes(&self, layer: u32) -> u64 {
+        self.banks
+            .get(&layer)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|bank| match bank {
+                Bank::Original(raw) => raw.bytes() as u64,
+                Bank::Converted(p) => (p.codes.bytes() + p.scales.bytes()) as u64,
+            })
+            .sum()
     }
 
     /// The two original stacks of `layer`.
@@ -245,7 +304,7 @@ fn layer_bytes(layer: &ExpertLayer<'_>) -> u64 {
 
 struct Source<'a> {
     direct: bool,
-    layers: Vec<ExpertLayer<'a>>,
+    layers: &'a [ExpertLayer<'a>],
     file: &'a MappedFile,
     experts: u32,
 }

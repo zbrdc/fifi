@@ -478,6 +478,7 @@ impl Workspace {
                 stream: &self.stream,
                 context,
             };
+            cuda.fence_moe_heat_stream(&self.stream)?;
             visit.enqueue(cuda, position)?;
             let hidden = self.plan.shape.widths.hidden;
             for span in [

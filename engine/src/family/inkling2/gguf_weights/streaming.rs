@@ -293,6 +293,12 @@ impl GgufTextWeights {
         self.cuda.as_ref()?.moe_heat_report()
     }
 
+    pub(in crate::family::inkling2) fn moe_evict_report(
+        &self,
+    ) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        self.cuda.as_ref()?.moe_evict_report()
+    }
+
     pub(in crate::family::inkling2) fn batched_experts(
         &self,
         names: [&str; 2],

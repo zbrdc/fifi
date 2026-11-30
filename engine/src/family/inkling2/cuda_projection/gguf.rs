@@ -14,6 +14,10 @@ use crate::{
     expert_tier::{ExpertId, ExpertPayloadSource, Placement, VRAM_HEADROOM_BYTES},
     family::{
         mapped_file::MappedFile,
+        mem::moe_evict::{
+            EvictPlan, EvictPlanReason, ExpertMigration, MoeEvictConfig, MoeEvictController,
+            MoeEvictReport,
+        },
         mem::moe_heat::{MoeHeatGeometry, MoeHeatReport},
         step::moe_heat_gpu::StepMoeHeat,
     },
@@ -84,6 +88,7 @@ pub(in crate::family::inkling2) struct GgufCuda {
     cache: RefCell<BTreeMap<u32, cache::LayerCache>>,
     prefill_report: Option<RefCell<PrefillBankReport>>,
     moe_heat: Option<StepMoeHeat>,
+    moe_evict: Option<RefCell<MoeEvictController>>,
     stream_banks: Option<RefCell<crate::expert_tier::CudaStreamBanks>>,
     expert_codes: DeviceBuffer,
     expert_scales: DeviceBuffer,
@@ -692,6 +697,18 @@ impl GgufCuda {
         self.moe_heat.as_ref().map(StepMoeHeat::report)
     }
 
+    pub(in crate::family::inkling2) fn moe_evict_report(&self) -> Option<MoeEvictReport> {
+        self.moe_evict
+            .as_ref()
+            .map(|ctrl| ctrl.borrow().report())
+    }
+
+    pub(super) fn record_moe_evict_reload(&self, bytes: u64, elapsed_us: u64) {
+        if let Some(ctrl) = self.moe_evict.as_ref() {
+            ctrl.borrow_mut().record_physical_reload(bytes, elapsed_us);
+        }
+    }
+
     pub(in crate::family::inkling2) fn resident_attention(
         &self,
     ) -> Option<(&CudaContext, &attention::ResidentAttention)> {
@@ -853,16 +870,32 @@ impl GgufCuda {
         if !full_expert_fit {
             upload_optional_projections(&context, &optional, &mut dense, VRAM_HEADROOM_BYTES)?;
         }
+        let evict_cfg = MoeEvictConfig::from_env()?;
+        let routed_layers = spec.stored_layers();
+        let mut layer_expert_bytes = vec![0u64; routed_layers];
+        for layer in &layers {
+            let idx = layer.layer as usize;
+            if idx < routed_layers && experts > 0 {
+                let bytes: u64 = layer.parts.iter().map(|p| p.bytes.len() as u64).sum();
+                layer_expert_bytes[idx] = (bytes / u64::from(experts)).max(1);
+            }
+        }
+        let mut layer_visit_counts = vec![0usize; routed_layers];
+        for visit in spec.visits() {
+            if visit.weight_layer < routed_layers {
+                layer_visit_counts[visit.weight_layer] += 1;
+            }
+        }
         let total_file_expert_bytes: u64 = layers
             .iter()
             .flat_map(|layer| layer.parts.iter())
             .map(|part| part.bytes.len() as u64)
             .sum();
-        let resident = if packed {
+        let mut resident = if packed {
             ResidentExperts::load_packed(
                 &context,
                 experts,
-                layers,
+                &layers,
                 file,
                 PackedBudget {
                     total: budget,
@@ -870,12 +903,107 @@ impl GgufCuda {
                 },
             )?
         } else {
-            ResidentExperts::load_nvfp4(&context, experts, layers, file, direct)?
+            ResidentExperts::load_nvfp4(&context, experts, &layers, file, direct)?
         };
+        let mut evicted_layers: Vec<u32> = Vec::new();
         let resident_attention = match resident_attention {
             Some(plan) if resident.placement().full_layers().len() == spec.stored_layers() => {
                 let charge_reserve = Switch::ResidentAttentionReserve.on();
-                plan.load(&context, charge_reserve)?
+                match plan.try_load(&context, charge_reserve)? {
+                    Ok(attn) => Some(attn),
+                    Err(plan) if evict_cfg.enabled && packed && stream_banks.is_some() => {
+                        let free_before = context.memory_info()?.free as u64;
+                        let required = plan.min_required_free_bytes(charge_reserve)?;
+                        let deficit_bytes = required.saturating_sub(free_before).max(1);
+                        let whole_layers = resident.placement().full_layers();
+                        let layer_vram: Vec<u64> = (0..routed_layers)
+                            .map(|l| resident.layer_vram_bytes(l as u32))
+                            .collect();
+                        if let Some(chosen) = select_whole_layers_for_deficit(
+                            &whole_layers,
+                            &layer_vram,
+                            &layer_visit_counts,
+                            evict_cfg.max_evict_pct,
+                            deficit_bytes,
+                        ) && !chosen.is_empty()
+                        {
+                            let mut freed_bytes = 0u64;
+                            for &l in &chosen {
+                                freed_bytes =
+                                    freed_bytes.saturating_add(resident.evict_whole_layer(l));
+                            }
+                            match plan.try_load(&context, charge_reserve)? {
+                                Ok(attn) => {
+                                    // Upgrade stream_banks for fast batched streamed experts on
+                                    // the evicted layers when VRAM headroom admits.
+                                    if batch_experts
+                                        && !batch_streamed
+                                        && Switch::BatchStreamedExperts.on()
+                                        && let (Some(banks), Some(original)) =
+                                            (&mut stream_banks, stream_plan)
+                                    {
+                                        let gplan = streaming::group_plan(
+                                            &layers,
+                                            experts as usize,
+                                            spec.num_experts_per_tok as usize,
+                                            original,
+                                        )?;
+                                        let free_after_attn = (context.memory_info()?.free as u64)
+                                            .saturating_sub(VRAM_HEADROOM_BYTES);
+                                        if gplan.bank_bytes() <= free_after_attn {
+                                            banks.replace_first(&context, gplan)?;
+                                            stream_bytes =
+                                                original.bank_bytes() + gplan.bank_bytes();
+                                            batch_streamed = true;
+                                        }
+                                    }
+                                    let free_after = context.memory_info()?.free as u64;
+                                    let chosen_visits: Vec<usize> = chosen
+                                        .iter()
+                                        .map(|&l| {
+                                            layer_visit_counts
+                                                .get(l as usize)
+                                                .copied()
+                                                .unwrap_or(0)
+                                        })
+                                        .collect();
+                                    eprintln!(
+                                        "Inkling cuda: moe_evict evicted {} experts across {} layers ({chosen:?}, visits={chosen_visits:?}, freed {:.1} MiB) to unlock ResidentAttention (free {:.1} -> {:.1} MiB)",
+                                        chosen.len() * experts as usize,
+                                        chosen.len(),
+                                        freed_bytes as f64 / (1024.0 * 1024.0),
+                                        free_before as f64 / (1024.0 * 1024.0),
+                                        free_after as f64 / (1024.0 * 1024.0),
+                                    );
+                                    evicted_layers = chosen;
+                                    Some(attn)
+                                }
+                                Err(_plan) => {
+                                    // Uncompensated eviction: reload dropped layers directly from
+                                    // the mapped file so zero experts remain evicted on failure.
+                                    for &l in &chosen {
+                                        if let Some(layer_ref) =
+                                            layers.iter().find(|entry| entry.layer == l)
+                                        {
+                                            resident.reload_whole_layer(
+                                                &context, experts, layer_ref, file,
+                                            )?;
+                                        }
+                                    }
+                                    eprintln!(
+                                        "Inkling cuda: moe_evict could not unlock ResidentAttention (free_before={:.1} MiB, need={:.1} MiB); rolled back cleanly",
+                                        free_before as f64 / (1024.0 * 1024.0),
+                                        required as f64 / (1024.0 * 1024.0),
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_plan) => None,
+                }
             }
             Some(_) => {
                 eprintln!("Inkling CUDA relative attention requires resident expert weights");
@@ -883,6 +1011,7 @@ impl GgufCuda {
             }
             None => None,
         };
+        let all_experts_resident = resident.placement().full_layers().len() == spec.stored_layers();
         // Admit optional dense projections after persistent state and resident experts.
         if full_expert_fit {
             let headroom = resident_attention.as_ref().map_or(
@@ -986,6 +1115,7 @@ impl GgufCuda {
         // Do not change prefill/host placement to qualify decode. The extra
         // matrices, if admitted, belong exclusively to the token chain.
         let token_controllers = if full_expert_fit
+            && all_experts_resident
             && group_projections
             && resident_attention.is_some()
             && Switch::ResidentToken.on()
@@ -999,8 +1129,7 @@ impl GgufCuda {
         } else {
             Projections::new()
         };
-        let moe_heat = {
-            let routed_layers = spec.stored_layers();
+        let (moe_heat, moe_evict) = {
             let routed_visits = spec.visits().len();
             let experts_per_layer = spec.n_routed_experts as usize;
             let top_k = spec.num_experts_per_tok as usize;
@@ -1040,7 +1169,82 @@ impl GgufCuda {
                 kv_bytes_per_cell,
             )
             .with_routed_visits_per_token(routed_visits);
-            StepMoeHeat::from_env(&context, "inkling2", geom)?
+            let heat = StepMoeHeat::from_env_or_gpu(&context, "inkling2", geom, evict_cfg.enabled)?;
+            let evict = if evict_cfg.enabled && routed_layers > 0 {
+                let per_layer: Vec<u64> = layer_expert_bytes
+                    .iter()
+                    .map(|&b| if b > 0 { b } else { mean_expert_bytes })
+                    .collect();
+                let mut ctrl = MoeEvictController::with_layer_bytes(geom, evict_cfg, per_layer)?;
+                if !evicted_layers.is_empty() {
+                    let mut migrations =
+                        Vec::with_capacity(evicted_layers.len() * experts_per_layer);
+                    let mut gross = 0u64;
+                    let mut projected_decode_bytes_per_tok = 0u64;
+                    let mut projected_prefill_bytes_per_k_tok = 0u64;
+                    let nominal_bytes_per_us = (evict_cfg.nominal_pcie_gb_s * 1_000.0).max(1.0);
+                    for &l in &evicted_layers {
+                        let li = l as usize;
+                        let eb = layer_expert_bytes
+                            .get(li)
+                            .copied()
+                            .filter(|&b| b > 0)
+                            .unwrap_or(mean_expert_bytes);
+                        let visits = layer_visit_counts
+                            .get(li)
+                            .copied()
+                            .unwrap_or(1)
+                            .max(1) as u64;
+                        let layer_decode_bytes = visits
+                            .saturating_mul(top_k as u64)
+                            .saturating_mul(eb);
+                        projected_decode_bytes_per_tok =
+                            projected_decode_bytes_per_tok.saturating_add(layer_decode_bytes);
+                        let layer_bytes = eb.saturating_mul(experts_per_layer as u64);
+                        projected_prefill_bytes_per_k_tok = projected_prefill_bytes_per_k_tok
+                            .saturating_add(visits.saturating_mul(layer_bytes));
+                        let per_expert_us_x1000 = ((layer_decode_bytes as f64
+                            / (experts_per_layer.max(1) as f64 * nominal_bytes_per_us))
+                            * 1_000.0)
+                            .round()
+                            .max(0.0) as u64;
+                        for e in 0..experts_per_layer {
+                            migrations.push(ExpertMigration {
+                                layer: li,
+                                expert: e,
+                                bytes: eb,
+                                marginal_decode_us_per_tok_x1000: per_expert_us_x1000,
+                            });
+                            gross = gross.saturating_add(eb);
+                        }
+                    }
+                    let projected_decode_reload_us_per_tok =
+                        projected_decode_bytes_per_tok as f64 / nominal_bytes_per_us;
+                    let plan = EvictPlan {
+                        reason: EvictPlanReason::PressureEvict,
+                        epoch: 0,
+                        gross_evict_bytes: gross,
+                        restore_bytes: 0,
+                        to_evict: migrations,
+                        to_restore: Vec::new(),
+                        resulting_net_reclaimed_bytes: gross
+                            .saturating_sub(evict_cfg.staging_reserve_bytes),
+                        projected_decode_reload_us_per_tok,
+                        projected_prefill_bytes_per_k_tok,
+                    };
+                    ctrl.commit_plan(&plan);
+                }
+                eprintln!(
+                    "inkling2 cuda: moe_evict armed (FIFI_MOE_EVICT=1, layers={routed_layers}, visits={routed_visits}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%)",
+                    evict_cfg.decode_reload_budget_us_per_token,
+                    evict_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
+                    evict_cfg.max_evict_pct,
+                );
+                Some(RefCell::new(ctrl))
+            } else {
+                None
+            };
+            (heat, evict)
         };
         Ok(Self {
             step,
@@ -1085,6 +1289,7 @@ impl GgufCuda {
             cache: RefCell::default(),
             prefill_report: profile.then(RefCell::default),
             moe_heat,
+            moe_evict,
             stream_banks: stream_banks.map(RefCell::new),
             expert_codes,
             expert_scales,
@@ -1757,4 +1962,88 @@ pub(in crate::family::inkling2) fn can_repack(bytes: &[u8]) -> bool {
     let (blocks, tail) = bytes.as_chunks::<36>();
     // The GGUF unsigned scale 0xff has no E4M3FN representation.
     tail.is_empty() && blocks.iter().all(|b| !b[..4].contains(&0xff))
+}
+
+/// Selects the minimum set of whole resident expert layers needed to satisfy `deficit_bytes`
+/// under `max_evict_pct`, prioritizing single-visit outer layers over multi-visit looped core
+/// layers (and larger VRAM layers first within the same visit count). Returns `None` if the
+/// safety cap cannot cover `deficit_bytes` so uncompensated evictions are never attempted.
+fn select_whole_layers_for_deficit(
+    whole_layers: &[u32],
+    layer_vram: &[u64],
+    visit_counts: &[usize],
+    max_evict_pct: u8,
+    deficit_bytes: u64,
+) -> Option<Vec<u32>> {
+    if deficit_bytes == 0 {
+        return Some(Vec::new());
+    }
+    let total_layers = layer_vram.len();
+    let max_layers = (total_layers * usize::from(max_evict_pct)) / 100;
+    if max_layers == 0 {
+        return None;
+    }
+    let mut ranked: Vec<(u32, usize, u64)> = whole_layers
+        .iter()
+        .copied()
+        .filter_map(|l| {
+            let idx = l as usize;
+            let bytes = layer_vram.get(idx).copied().unwrap_or(0);
+            if bytes == 0 {
+                return None;
+            }
+            let visits = visit_counts.get(idx).copied().unwrap_or(1).max(1);
+            Some((l, visits, bytes))
+        })
+        .collect();
+    ranked.sort_by_key(|&(l, visits, bytes)| (visits, std::cmp::Reverse(bytes), l));
+    let mut chosen = Vec::new();
+    let mut reclaimed = 0u64;
+    for (l, _visits, bytes) in ranked.into_iter().take(max_layers) {
+        chosen.push(l);
+        reclaimed = reclaimed.saturating_add(bytes);
+        if reclaimed >= deficit_bytes {
+            return Some(chosen);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod moe_evict_tests {
+    use super::select_whole_layers_for_deficit;
+
+    #[test]
+    fn outer_single_visit_layers_are_evicted_before_looped_core_layers() {
+        // 24 physical layers: outer 0..6 and 18..24 visited 1x, core 6..18 visited 3x (48 visits).
+        let whole: Vec<u32> = (0..24).collect();
+        let mut visits = vec![1usize; 24];
+        for v in &mut visits[6..18] {
+            *v = 3;
+        }
+        let mut bytes = vec![600_000_000u64; 24];
+        // Make outer layer 23 and 0 slightly larger than the rest so tie-breaking prefers them.
+        bytes[23] = 700_000_000;
+        bytes[0] = 680_000_000;
+        // Core layer 10 is huge (900 MB) but visited 3x -> must NOT be chosen over 1x outer layers!
+        bytes[10] = 900_000_000;
+
+        // Zero deficit -> empty selection.
+        assert_eq!(
+            select_whole_layers_for_deficit(&whole, &bytes, &visits, 25, 0),
+            Some(Vec::new())
+        );
+
+        // 1.3 GB deficit -> picks outer 23 (700 MB) + outer 0 (680 MB) = 1.38 GB; zero core layers!
+        let picked =
+            select_whole_layers_for_deficit(&whole, &bytes, &visits, 25, 1_300_000_000).unwrap();
+        assert_eq!(picked, vec![23, 0]);
+        assert!(picked.iter().all(|&l| visits[l as usize] == 1));
+
+        // Uncoverable deficit under 25% cap (max 6 layers <= 3.78 GB) -> refuses cleanly (`None`).
+        assert_eq!(
+            select_whole_layers_for_deficit(&whole, &bytes, &visits, 25, 5_000_000_000),
+            None
+        );
+    }
 }
