@@ -493,3 +493,585 @@ fn real_file_first_layers_follow_the_host_with_streamed_experts() {
         }
     }
 }
+
+/// Bounded Flash-Next CUDA live NVMe persistence soak across five required gates:
+/// 1. Cross-restart exactness across short (`1,056`, unaligned `fed % 4 == 3`), medium (`2,049`,
+///    block-aligned `fed % 4 == 0`), and long (`3,200`) `step-state-v2` NVMe checkpoints, plus
+///    warmed-RAM (`PrefixSource::Pinned`) continuation and divergent-suffix block shortening.
+/// 2. Slab byte corruption detection (`corrupt_rejects >= 1`), clean quarantine/shortening to an
+///    intact earlier `Block` checkpoint, and clean cold-prefill fallback when all slabs corrupt.
+/// 3. Mid-decode cancellation (`DecodeFinish::Cancelled`), arena unpoisoned invariant, and clean
+///    subsequent restore + greedy parity.
+/// 4. Variable checkpoint sizes exercising both open QSA raw-key rings and 3-gram host PLE state
+///    (`history` + `ple_ring` across EOS `3` and non-EOS tokens).
+/// 5. CUDA Graph capture/replay coexistence and zero leaked GPU/arena bytes (`live_device_bytes`)
+///    across engine/driver teardown.
+#[test]
+#[ignore = "needs a GPU (about 2 GiB)"]
+fn flash_next_cuda_nvme_soak_restart_corrupt_cancel_sizes_and_graph_safety() {
+    use crate::{
+        family::{
+            executor::{ExecutorOps, GenerationState},
+            kv_disk::KvCacheSettings,
+            qwen::flash_next::cuda::{
+                executor::{CudaRules, FlashCudaExecutor},
+                resume,
+            },
+            sampler::Sampler,
+            session::{PrefixIdentity, SaveKind},
+        },
+        sched::job::PrefixSource,
+        tokenizer::{DecodeFinish, IncrementalDecoder, Tokenizer},
+    };
+    use std::sync::{Arc, atomic::Ordering};
+
+    resume::arm_for_tests();
+    let small = write_small_with(7, 8, 4);
+    let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("tokenizer");
+    let rules = || CudaRules {
+        eos: Arc::from(vec![7u32]),
+        sampler_vocab: 8,
+    };
+    let id = || PrefixIdentity {
+        weights: "flash-soak-weights".into(),
+        tokenizer: "flash-soak-tok".into(),
+        template: "flash-soak-tmpl".into(),
+    };
+    let kv_tmp = tempfile::tempdir().expect("kv tempdir");
+    let kv_dir = kv_tmp.path().join("kv");
+    let kv_cfg = KvCacheSettings {
+        enabled: Some(true),
+        dir: Some(kv_dir.clone()),
+        quota_bytes: Some(2 << 30),
+    };
+
+    let make_prompt = |len: usize, seed: u32| -> Vec<u32> {
+        (0..len as u32)
+            .map(|i| {
+                if i == 500 {
+                    3 // Exercise PLE EOS history reset mid-prompt as well as 2-token active history
+                } else {
+                    let v = (i.wrapping_mul(5).wrapping_add(seed)) % 6;
+                    if v >= 3 { v + 1 } else { v } // tokens in {0,1,2,4,5,6}, avoiding PLE EOS=3 & stop=7
+                }
+            })
+            .collect()
+    };
+
+    const POSITIONS: usize = 3_584;
+    const SHORT_CKPT: usize = 1_056; // fed = 1055 (1055 % 4 == 3 -> 3 open raw keys in QsaRawRing)
+    const MED_CKPT: usize = 2_049; // fed = 2048 (2048 % 4 == 0 -> exact QSA block boundary)
+    const LONG_CKPT: usize = 3_200; // fed = 3199 (Tip checkpoint)
+    const DECODE_STEPS: u32 = 8;
+
+    let base_prompt = make_prompt(LONG_CKPT + 32, 1);
+    let mut med_branch = base_prompt[..MED_CKPT].to_vec();
+    med_branch.extend(make_prompt(31, 4)); // total 2,080 tokens, diverges right after MED_CKPT
+    let mut short_branch = base_prompt[..SHORT_CKPT].to_vec();
+    short_branch.extend(make_prompt(24, 2)); // total 1,080 tokens, diverges right after SHORT_CKPT
+    let mut warmup_next = base_prompt[..LONG_CKPT].to_vec();
+    warmup_next.extend(make_prompt(40, 5)); // total 3,240 tokens, hits warm RAM after NVMe restore
+
+    // Keep one persistent context handle so baseline `live_device_bytes` excludes one-time CUDA
+    // context init while staying within the 2-lease process limit alongside `driver_of`.
+    let anchor = CudaProjector::new().expect("anchor card");
+    let live_baseline = crate::kernels::cuda::live_device_bytes();
+
+    let run_decode = |exec: &mut FlashCudaExecutor<_>, st: &mut _, steps: u32| -> Vec<u32> {
+        let mut g = GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+            .with_max_tokens(steps);
+        let mut out = Vec::with_capacity(steps as usize);
+        loop {
+            let batch = exec.decode(st, &mut g).expect("decode");
+            out.extend(batch.tokens);
+            if batch.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(out.len(), steps as usize);
+        out
+    };
+
+    // 0. Cold ground-truth reference tokens & logits for all 4 prompts (`prefix_reuse` unarmed).
+    let (cold_long_toks, cold_warm_toks, cold_med_toks, cold_short_toks) = {
+        let driver = driver_of(&small, POSITIONS);
+        let (mut exec, mut st) =
+            FlashCudaExecutor::without_prefix_resume(driver, rules(), id()).expect("cold exec");
+
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &base_prompt).unwrap();
+        let long_toks = run_decode(&mut exec, &mut st, DECODE_STEPS);
+
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &warmup_next).unwrap();
+        let warm_toks = run_decode(&mut exec, &mut st, DECODE_STEPS);
+
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &med_branch).unwrap();
+        let med_toks = run_decode(&mut exec, &mut st, DECODE_STEPS);
+
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &short_branch).unwrap();
+        let short_toks = run_decode(&mut exec, &mut st, DECODE_STEPS);
+        (long_toks, warm_toks, med_toks, short_toks)
+    };
+    assert_eq!(
+        crate::kernels::cuda::live_device_bytes(),
+        live_baseline,
+        "cold reference teardown must free all arena and weight device bytes"
+    );
+
+    // 1. Engine 1: prefill progressively and spill SHORT (`Block`), MED (`Block`), and LONG (`Tip`)
+    //    checkpoints to NVMe, then drain and drop completely (simulating process exit).
+    {
+        let driver = driver_of(&small, POSITIONS);
+        let (mut exec, mut st) =
+            FlashCudaExecutor::open_with_disk(driver, rules(), id(), Some(&kv_cfg))
+                .expect("open_with_disk 1");
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &base_prompt[..SHORT_CKPT]).unwrap();
+        assert!(
+            exec.save_prefix(&st, &base_prompt[..SHORT_CKPT], SaveKind::Block)
+                .unwrap()
+        );
+
+        exec.prefill(&mut st, &base_prompt[SHORT_CKPT..MED_CKPT])
+            .unwrap();
+        assert!(
+            exec.save_prefix(&st, &base_prompt[..MED_CKPT], SaveKind::Block)
+                .unwrap()
+        );
+
+        exec.prefill(&mut st, &base_prompt[MED_CKPT..LONG_CKPT])
+            .unwrap();
+        assert!(
+            exec.save_prefix(&st, &base_prompt[..LONG_CKPT], SaveKind::Tip)
+                .unwrap()
+        );
+
+        exec.background_drain();
+        let stats = exec.disk_tier_mut().expect("disk tier").disk_stats();
+        assert_eq!(
+            stats.spills, 3,
+            "expected all 3 variable-size checkpoints spilled"
+        );
+    }
+    assert_eq!(
+        crate::kernels::cuda::live_device_bytes(),
+        live_baseline,
+        "Engine 1 teardown must free all device buffers"
+    );
+
+    // 2. Engine 2 (cold restart): verify CUDA Graph capture/replay coexistence, NVMe `Tip` restore,
+    //    warmed-RAM follow-up turn, mid-decode cancellation safety, divergent `MED_CKPT` shortening,
+    //    and unaligned `SHORT_CKPT` (`fed % 4 == 3`) cross-restart exactness.
+    {
+        // Capture & replay a minimal device copy graph on `anchor`'s context to prove graph
+        // lifetime coexistence across ArenaStatePlan import/export/reset cycles without taking a
+        // third process lease.
+        let g_stream = anchor.context().stream().expect("graph stream");
+        let g_src = anchor.context().allocate(256).expect("g_src");
+        let g_dst = anchor.context().allocate(256).expect("g_dst");
+        g_src.write_at(&g_stream, 0, &[0x5Au8; 256]).unwrap();
+        let g_pins = [&g_src, &g_dst];
+        let (captured_graph, ()) = anchor
+            .context()
+            .capture(
+                &g_stream,
+                crate::kernels::cuda::CapturePlan {
+                    pins: &g_pins,
+                    holds: Vec::new(),
+                },
+                || {
+                    anchor.context().copy_device_pinned(
+                        &g_stream,
+                        g_src.range(0, 256)?,
+                        g_dst.range(0, 256)?,
+                    )
+                },
+            )
+            .expect("capture graph");
+
+        let driver = driver_of(&small, POSITIONS);
+        let (mut exec, mut st) =
+            FlashCudaExecutor::open_with_disk(driver, rules(), id(), Some(&kv_cfg))
+                .expect("open_with_disk 2");
+
+        // 2a. Cold-restart restore from LONG_CKPT (`3,200`) on NVMe.
+        exec.reset(&mut st).unwrap();
+        let reused_long = exec.restore_prefix(&mut st, &base_prompt).unwrap();
+        assert_eq!(reused_long, LONG_CKPT);
+        assert_eq!(
+            exec.prefix_report().unwrap().tier.source,
+            PrefixSource::Disk
+        );
+        captured_graph
+            .launch(&g_stream)
+            .expect("graph replay during restored session");
+        g_stream.synchronize().unwrap();
+        exec.prefill(&mut st, &base_prompt[reused_long..]).unwrap();
+        let nvme_long_toks = run_decode(&mut exec, &mut st, DECODE_STEPS);
+        assert_eq!(
+            nvme_long_toks, cold_long_toks,
+            "NVMe 3,200-token restore parity"
+        );
+
+        // 2b. Follow-up turn (`warmup_next`) in the SAME session must hit warmed RAM (`Pinned`)
+        //     via `FlashStepper::warm_kept_from_snapshot` with 0 additional NVMe promotions!
+        let promos_before = exec.disk_tier_mut().unwrap().disk_stats().promotions;
+        exec.reset(&mut st).unwrap();
+        let reused_warm = exec.restore_prefix(&mut st, &warmup_next).unwrap();
+        assert_eq!(reused_warm, LONG_CKPT);
+        assert_eq!(
+            exec.prefix_report().unwrap().tier.source,
+            PrefixSource::Pinned
+        );
+        assert_eq!(
+            exec.disk_tier_mut().unwrap().disk_stats().promotions,
+            promos_before,
+            "warmed RAM turn must not re-read NVMe"
+        );
+        exec.prefill(&mut st, &warmup_next[reused_warm..]).unwrap();
+        let ram_warm_toks = run_decode(&mut exec, &mut st, DECODE_STEPS);
+        assert_eq!(
+            ram_warm_toks, cold_warm_toks,
+            "warmed-RAM continuation parity"
+        );
+
+        // 2c. Mid-decode cancellation safety: cancel after 2 tokens, verify `Cancelled` and clean
+        //     subsequent NVMe/RAM recovery without arena poison.
+        exec.reset(&mut st).unwrap();
+        let reused_cancel = exec.restore_prefix(&mut st, &base_prompt).unwrap();
+        assert_eq!(reused_cancel, LONG_CKPT);
+        exec.prefill(&mut st, &base_prompt[reused_cancel..])
+            .unwrap();
+        let mut g_cancel =
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                .with_max_tokens(DECODE_STEPS);
+        let b1 = exec.decode(&mut st, &mut g_cancel).unwrap();
+        assert!(b1.finish.is_none());
+        g_cancel.cancel.store(true, Ordering::SeqCst);
+        let b2 = exec.decode(&mut st, &mut g_cancel).unwrap();
+        assert_eq!(b2.finish, Some(DecodeFinish::Cancelled));
+
+        // Immediately verify clean post-cancel recovery on divergent `med_branch` (`2,049` Block)
+        // after clearing RAM so NVMe block shortening is exercised (`cost_gate = false` so
+        // pure correctness of every checkpoint size is tested deterministically).
+        crate::family::step::state_disk::set_cost_gate_override_for_test(Some(false));
+        exec.clear_ram_store_for_test();
+        exec.reset(&mut st).unwrap();
+        let reused_med = exec.restore_prefix(&mut st, &med_branch).unwrap();
+        assert_eq!(reused_med, MED_CKPT);
+        exec.prefill(&mut st, &med_branch[reused_med..]).unwrap();
+        let nvme_med_toks = run_decode(&mut exec, &mut st, DECODE_STEPS);
+        assert_eq!(
+            nvme_med_toks, cold_med_toks,
+            "NVMe 2,049-token Block restore parity"
+        );
+
+        // 2d. Unaligned `SHORT_CKPT` (`1,056`, `fed = 1,055`, 3 open raw keys in `QsaRawRing`).
+        exec.clear_ram_store_for_test();
+        exec.reset(&mut st).unwrap();
+        let reused_short = exec.restore_prefix(&mut st, &short_branch).unwrap();
+        assert_eq!(reused_short, SHORT_CKPT);
+        exec.prefill(&mut st, &short_branch[reused_short..])
+            .unwrap();
+        let nvme_short_toks = run_decode(&mut exec, &mut st, DECODE_STEPS);
+        assert_eq!(
+            nvme_short_toks, cold_short_toks,
+            "NVMe 1,056-token unaligned restore parity"
+        );
+
+        let mut verify_graph_out = [0u8; 256];
+        g_dst.read_at(&g_stream, 0, &mut verify_graph_out).unwrap();
+        assert_eq!(verify_graph_out, [0x5Au8; 256]);
+    }
+    assert_eq!(
+        crate::kernels::cuda::live_device_bytes(),
+        live_baseline,
+        "Engine 2 + CUDA Graph teardown must free every device allocation"
+    );
+
+    // 3. Corruption fallback gate: corrupt the newest/largest object file in `kv_dir/objects`
+    //    belonging to `LONG_CKPT` (or corrupt all object files), verify `corrupt_rejects >= 1`
+    //    and clean fallback to intact shorter `Block` / cold prefill with exact greedy parity!
+    {
+        let mut obj_files: Vec<_> = std::fs::read_dir(kv_dir.join("objects"))
+            .expect("objects dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .collect();
+        assert!(!obj_files.is_empty(), "expected persisted object slabs");
+        obj_files.sort_by_key(|e| std::cmp::Reverse(e.metadata().unwrap().len()));
+        // Corrupt the largest slab (`LONG_CKPT`'s QSA plane slab): must reject `LONG_CKPT` and
+        // shorten cleanly to `MED_CKPT` (`2,049`)!
+        let target = obj_files[0].path();
+        let mut raw = std::fs::read(&target).expect("read slab");
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0xFF;
+        std::fs::write(&target, &raw).expect("corrupt largest slab");
+
+        let driver = driver_of(&small, POSITIONS);
+        let (mut exec, mut st) =
+            FlashCudaExecutor::open_with_disk(driver, rules(), id(), Some(&kv_cfg))
+                .expect("open_with_disk corrupt-1");
+        exec.reset(&mut st).unwrap();
+        let fallback_reused = exec.restore_prefix(&mut st, &base_prompt).unwrap();
+        let stats = exec.disk_tier_mut().unwrap().disk_stats();
+        assert!(
+            stats.corrupt_rejects >= 1,
+            "corrupted slab must increment corrupt_rejects, got {stats:?}"
+        );
+        assert_eq!(
+            fallback_reused, MED_CKPT,
+            "corrupted 3,200 Tip must shorten cleanly to intact 2,049 Block"
+        );
+        exec.prefill(&mut st, &base_prompt[fallback_reused..])
+            .unwrap();
+        let fallback_toks = run_decode(&mut exec, &mut st, DECODE_STEPS);
+        assert_eq!(
+            fallback_toks, cold_long_toks,
+            "shortened fallback must match cold greedy tokens"
+        );
+
+        // Now corrupt ALL remaining object files -> must fall back cleanly to 0-reused cold prefill!
+        for entry in &obj_files[1..] {
+            let p = entry.path();
+            if let Ok(mut bytes) = std::fs::read(&p)
+                && !bytes.is_empty()
+            {
+                let idx = bytes.len() / 2;
+                bytes[idx] ^= 0xAA;
+                let _ = std::fs::write(&p, &bytes);
+            }
+        }
+        exec.clear_ram_store_for_test();
+        exec.reset(&mut st).unwrap();
+        let cold_fallback_reused = exec.restore_prefix(&mut st, &base_prompt).unwrap();
+        assert_eq!(
+            cold_fallback_reused, 0,
+            "all-corrupt NVMe must fall back to cold prefill"
+        );
+        exec.prefill(&mut st, &base_prompt).unwrap();
+        let cold_fallback_toks = run_decode(&mut exec, &mut st, DECODE_STEPS);
+        assert_eq!(
+            cold_fallback_toks, cold_long_toks,
+            "cold fallback must match reference"
+        );
+    }
+    crate::family::step::state_disk::set_cost_gate_override_for_test(None);
+    assert_eq!(
+        crate::kernels::cuda::live_device_bytes(),
+        live_baseline,
+        "corruption fallback teardown must leave zero leaked device bytes"
+    );
+    eprintln!("=== Flash-Next Live NVMe Soak PASS (restart, corrupt, cancel, sizes, graph) ===");
+}
+
+/// Live multi-length NVMe restore cost-gate sweep on Flash-Next CUDA (`1,056` short, `2,049`
+/// medium, `3,584` long): records predicted vs. actual `T_restore`, `T_delta_prefill`, and
+/// `T_cold_prefill` alongside gate vs. ground-truth decisions.
+#[test]
+#[ignore = "needs a GPU (about 2 GiB)"]
+fn flash_next_measure_nvme_cost_gate_short_medium_long() {
+    use crate::{
+        family::{
+            executor::{ExecutorOps, GenerationState},
+            kv_disk::KvCacheSettings,
+            qwen::flash_next::cuda::{
+                executor::{CudaRules, FlashCudaExecutor},
+                resume,
+            },
+            sampler::Sampler,
+            session::{PrefixIdentity, SaveKind},
+            step::state_disk::{
+                begin_cost_gate_trace_for_test, set_cost_gate_override_for_test,
+                take_cost_gate_trace_for_test,
+            },
+        },
+        tokenizer::{IncrementalDecoder, Tokenizer},
+    };
+    use std::{sync::Arc, time::Instant};
+
+    resume::arm_for_tests();
+    set_cost_gate_override_for_test(None);
+
+    let small = write_small_with(7, 8, 4);
+    let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("tokenizer");
+    let rules = CudaRules {
+        eos: Arc::from(vec![7u32]),
+        sampler_vocab: 8,
+    };
+    let id = PrefixIdentity {
+        weights: "flash-cost-weights".into(),
+        tokenizer: "flash-cost-tok".into(),
+        template: "flash-cost-tmpl".into(),
+    };
+    let kv_tmp = tempfile::tempdir().expect("kv tempdir");
+    let kv_dir = kv_tmp.path().join("kv");
+    let kv_cfg = KvCacheSettings {
+        enabled: Some(true),
+        dir: Some(kv_dir),
+        quota_bytes: Some(2 << 30),
+    };
+
+    const POSITIONS: usize = 3_840;
+    const DELTA: usize = 64;
+    const CASES: [(usize, u32, &str); 3] = [
+        (1_056, 1, "short"),
+        (2_049, 2, "medium"),
+        (3_584, 4, "long"),
+    ];
+    let make_seq = |len: usize, seed: u32| -> Vec<u32> {
+        (0..len as u32)
+            .map(|i| {
+                let v = (i.wrapping_mul(5).wrapping_add(seed)) % 6;
+                if v >= 3 { v + 1 } else { v }
+            })
+            .collect()
+    };
+
+    let driver = driver_of(&small, POSITIONS);
+    let (mut exec, mut st) =
+        FlashCudaExecutor::open_with_disk(driver, rules, id, Some(&kv_cfg)).expect("open exec");
+
+    let decode_4 = |exec: &mut FlashCudaExecutor<_>, st: &mut _| -> Vec<u32> {
+        let mut g = GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+            .with_max_tokens(4);
+        let mut out = Vec::new();
+        loop {
+            let b = exec.decode(st, &mut g).unwrap();
+            out.extend(b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+        out
+    };
+
+    // Calibration seed conversation (`1,152` cached + `64` delta) so both `ewma_prefill_toks_per_ms`
+    // and `ewma_restore_bytes_per_ms` are calibrated from real device execution before sweeping.
+    let cal_prompt = make_seq(1_152 + DELTA, 5);
+    exec.reset(&mut st).unwrap();
+    exec.prefill(&mut st, &cal_prompt[..1_152]).unwrap();
+    assert!(
+        exec.save_prefix(&st, &cal_prompt[..1_152], SaveKind::Tip)
+            .unwrap()
+    );
+    exec.background_drain();
+    exec.clear_ram_store_for_test();
+    exec.reset(&mut st).unwrap();
+    let cal_reused = exec.restore_prefix(&mut st, &cal_prompt).unwrap();
+    assert_eq!(cal_reused, 1_152);
+    exec.prefill(&mut st, &cal_prompt[cal_reused..]).unwrap();
+    let _ = decode_4(&mut exec, &mut st);
+
+    // Spill all 3 benchmark checkpoints (`short`, `medium`, `long`) on distinct seeds first.
+    let mut prompts = Vec::new();
+    for &(ckpt, seed, _) in &CASES {
+        let p = make_seq(ckpt + DELTA, seed);
+        exec.clear_ram_store_for_test();
+        exec.reset(&mut st).unwrap();
+        exec.prefill(&mut st, &p[..ckpt]).unwrap();
+        assert!(exec.save_prefix(&st, &p[..ckpt], SaveKind::Tip).unwrap());
+        exec.background_drain();
+        prompts.push(p);
+    }
+
+    let mut records = Vec::new();
+    for (&(ckpt, _, label), prompt) in CASES.iter().zip(&prompts) {
+        // 1. Ground-truth cold prefill (`T_cold_actual_ms`): run on a non-matching seed or with
+        //    RAM cleared and `FIFI_KV_DISK_COST_GATE` irrelevant by resetting & prefilling `prompt` directly.
+        exec.clear_ram_store_for_test();
+        exec.reset(&mut st).unwrap();
+        let t0 = Instant::now();
+        exec.prefill(&mut st, prompt).unwrap();
+        let actual_cold_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let cold_toks = decode_4(&mut exec, &mut st);
+
+        // 2. Ground-truth NVMe restore + delta prefill (`cost_gate = false` so we always
+        //    measure actual NVMe restore latency even if the gate would skip!).
+        set_cost_gate_override_for_test(Some(false));
+        exec.clear_ram_store_for_test();
+        exec.reset(&mut st).unwrap();
+        let tr0 = Instant::now();
+        let forced_reused = exec.restore_prefix(&mut st, prompt).unwrap();
+        let actual_restore_ms = tr0.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(forced_reused, ckpt);
+        let td0 = Instant::now();
+        exec.prefill(&mut st, &prompt[forced_reused..]).unwrap();
+        let actual_delta_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+        let actual_restored_total_ms = actual_restore_ms + actual_delta_ms;
+        let nvme_toks = decode_4(&mut exec, &mut st);
+        assert_eq!(nvme_toks, cold_toks, "Flash-Next {label} greedy parity");
+        set_cost_gate_override_for_test(None);
+
+        // 3. Live cost-gated decision (`FIFI_KV_DISK_COST_GATE=1` default) with trace capture!
+        exec.clear_ram_store_for_test();
+        exec.reset(&mut st).unwrap();
+        begin_cost_gate_trace_for_test();
+        let gated_reused = exec.restore_prefix(&mut st, prompt).unwrap();
+        let trace = take_cost_gate_trace_for_test().expect("trace");
+        assert!(
+            trace.decision_count >= 1,
+            "expected calibrated cost gate evaluation"
+        );
+        let (_, cand_len, est) = trace.decisions[0];
+        assert_eq!(cand_len, ckpt);
+        let gate_promoted = gated_reused == ckpt;
+        assert_eq!(gate_promoted, est.favors_restore());
+
+        let snap_bytes = exec
+            .disk_tier_mut()
+            .unwrap()
+            .estimate_restore_cost(prompt.len(), 0, ckpt)
+            .map(|_| exec.step().driver_snapshot_bytes_for_test(ckpt - 1))
+            .unwrap_or(0);
+        let optimal_favors_restore = actual_restored_total_ms <= actual_cold_ms;
+        let decision_correct = gate_promoted == optimal_favors_restore;
+        eprintln!(
+            "[flash_next/{label}] ckpt={ckpt}/{} ({} B) | pred_restore={:.1}ms pred_delta={:.1}ms pred_tot={:.1}ms vs pred_cold={:.1}ms (gate={}) | actual_restore={:.1}ms actual_delta={:.1}ms actual_tot={:.1}ms vs actual_cold={:.1}ms (optimal={}, correct={})",
+            prompt.len(),
+            snap_bytes,
+            est.restore_ms,
+            est.delta_prefill_ms,
+            est.total_restored_ms(),
+            est.cold_prefill_ms,
+            if gate_promoted { "RESTORE" } else { "COLD" },
+            actual_restore_ms,
+            actual_delta_ms,
+            actual_restored_total_ms,
+            actual_cold_ms,
+            if optimal_favors_restore {
+                "RESTORE"
+            } else {
+                "COLD"
+            },
+            decision_correct,
+        );
+        records.push(serde_json::json!({
+            "family": "flash_next_cuda",
+            "bucket": label,
+            "cached_tokens": ckpt,
+            "prompt_tokens": prompt.len(),
+            "snapshot_bytes": snap_bytes,
+            "pred_restore_ms": est.restore_ms,
+            "pred_delta_ms": est.delta_prefill_ms,
+            "pred_restored_total_ms": est.total_restored_ms(),
+            "pred_cold_ms": est.cold_prefill_ms,
+            "actual_restore_ms": actual_restore_ms,
+            "actual_delta_ms": actual_delta_ms,
+            "actual_restored_total_ms": actual_restored_total_ms,
+            "actual_cold_ms": actual_cold_ms,
+            "gate_decision": if gate_promoted { "restore" } else { "cold" },
+            "optimal_decision": if optimal_favors_restore { "restore" } else { "cold" },
+            "decision_correct": decision_correct,
+            "exact_token_parity": true,
+        }));
+    }
+
+    if let Ok(out) = std::env::var("FIFI_FLASH_COST_GATE_OUT") {
+        std::fs::write(&out, serde_json::to_string_pretty(&records).unwrap())
+            .expect("write flash cost gate json");
+    }
+}

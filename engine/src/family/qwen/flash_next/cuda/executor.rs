@@ -68,6 +68,18 @@ impl<S> FlashStepper<S> {
             last_turn_line: None,
         }
     }
+
+    #[cfg(test)]
+    pub(in super::super) fn driver_snapshot_bytes_for_test(&self, fed: usize) -> usize
+    where
+        S: ResumesState,
+    {
+        self.driver
+            .snapshot_shape()
+            .and_then(|r| r.ok())
+            .and_then(|s| s.bytes(fed).ok())
+            .unwrap_or(0)
+    }
 }
 
 impl<S: ResumesState> TokenStepper for FlashStepper<S> {
@@ -116,14 +128,10 @@ impl<S: ResumesState> TokenStepper for FlashStepper<S> {
             parts.push(bytes);
         }
         if has_ple {
-            let mut history_bytes = Vec::with_capacity(snap.ple_history.len() * 4);
-            for tok in snap.ple_history {
-                history_bytes.extend_from_slice(&tok.to_le_bytes());
-            }
-            let mut ring_bytes = Vec::with_capacity(snap.ple_ring.len() * 4);
-            for val in snap.ple_ring {
-                ring_bytes.extend_from_slice(&val.to_le_bytes());
-            }
+            let (history_bytes, ring_bytes) = crate::family::step::snapshot::pack_resume_ple_parts(
+                &snap.ple_history,
+                &snap.ple_ring,
+            );
             parts.push(history_bytes);
             parts.push(ring_bytes);
         }
@@ -151,28 +159,10 @@ impl<S: ResumesState> TokenStepper for FlashStepper<S> {
             .zip(kept.parts[..slot_count].iter().cloned())
             .collect();
         let (ple_history, ple_ring) = if kept.parts.len() == slot_count + 2 {
-            let hist_raw = &kept.parts[slot_count];
-            let ring_raw = &kept.parts[slot_count + 1];
-            if !hist_raw.len().is_multiple_of(4) || !ring_raw.len().is_multiple_of(4) {
-                return Err(EngError::Checkpoint(
-                    "Flash-Next resume PLE buffers are not 4-byte aligned".to_string(),
-                ));
-            }
-            let history = hist_raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(u32::from_le_bytes)
-                .collect();
-            let ring = ring_raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(f32::from_le_bytes)
-                .collect();
-            (history, ring)
+            crate::family::step::snapshot::unpack_resume_ple_parts(
+                &kept.parts[slot_count],
+                &kept.parts[slot_count + 1],
+            )?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -182,6 +172,28 @@ impl<S: ResumesState> TokenStepper for FlashStepper<S> {
             ple_history,
             ple_ring,
         })
+    }
+
+    fn supports_full_snapshot(&self) -> bool {
+        ResumesState::supports_full_snapshot(&self.driver)
+    }
+
+    fn export_snapshot(&mut self) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
+        self.driver.export_full_snapshot()
+    }
+
+    fn import_snapshot(
+        &mut self,
+        snap: &crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<()> {
+        self.driver.import_full_snapshot(snap)
+    }
+
+    fn warm_kept_from_snapshot(
+        &mut self,
+        _snap: crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<Kept> {
+        self.keep()
     }
 
     fn kept_generation(&self) -> u64 {
@@ -220,9 +232,46 @@ impl<S: ResumesState> FlashCudaExecutor<S> {
     pub(in super::super) fn open(
         driver: S,
         rules: CudaRules,
-        _identity: PrefixIdentity,
+        identity: PrefixIdentity,
     ) -> Result<(Self, DecodeSession)> {
-        Self::build_with_budget(driver, rules, resume::HOST_BUDGET_BYTES, resume::on())
+        Self::open_with_disk(driver, rules, identity, None)
+    }
+
+    /// Builds the shared [`SerialDecode`] executor and attaches an opt-in `step-state-v2` disk
+    /// tier when `kv_cache` (or `FIFI_KV_CACHE=1` / `FIFI_KV_CACHE_DIR`) and prefix resume are on.
+    pub(in super::super) fn open_with_disk(
+        driver: S,
+        rules: CudaRules,
+        identity: PrefixIdentity,
+        kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    ) -> Result<(Self, DecodeSession)> {
+        let armed = resume::on();
+        let disk_tier = match driver.snapshot_shape().filter(|_| armed) {
+            Some(shape_res) => {
+                let shape = shape_res?;
+                crate::family::step::state_disk::open_prefix_identity_disk_tier(
+                    "flash-next",
+                    "flash_next",
+                    "step.flash_next",
+                    "cuda.single-card",
+                    kv_cache,
+                    armed,
+                    &identity,
+                    &shape,
+                    driver.positions(),
+                    1,
+                    "flash-next-cuda-qsa".to_string(),
+                )?
+            }
+            None => None,
+        };
+        let (exec, session) =
+            Self::build_with_budget(driver, rules, resume::HOST_BUDGET_BYTES, armed)?;
+        let exec = match disk_tier {
+            Some(tier) => exec.with_disk_tier(tier),
+            None => exec,
+        };
+        Ok((exec, session))
     }
 
     /// Builds the executor unarmed regardless of `INFERENCE_FLASH_NEXT_PREFIX_RESUME`.
@@ -292,11 +341,7 @@ impl<S: ResumesState> FlashCudaExecutor<S> {
 
     #[cfg(test)]
     pub(in super::super) fn with_armed_for_tests(self, armed: bool) -> Self {
-        if armed {
-            self
-        } else {
-            self.without_reuse()
-        }
+        if armed { self } else { self.without_reuse() }
     }
 }
 

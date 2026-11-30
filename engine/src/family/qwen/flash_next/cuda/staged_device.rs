@@ -127,4 +127,32 @@ impl StateIo for GgufCardDevice<'_> {
     fn write_fixed_state(&mut self, parts: &[(StateSlot, Vec<u8>)]) -> Result<(), EngError> {
         self.step.step_mut().write_fixed_state(parts)
     }
+
+    fn device_snapshot_shape(
+        &self,
+        tail_bytes: usize,
+    ) -> Option<Result<crate::family::step::snapshot::SnapshotShape, EngError>> {
+        Some(self.step.step().snapshot_shape_with_tail(tail_bytes))
+    }
+
+    fn export_device_snapshot(
+        &self,
+        fed: usize,
+        tail: &[u8],
+    ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError> {
+        self.step
+            .step()
+            .export_snapshot_with_tail(fed, tail)
+            .map(Some)
+    }
+
+    fn import_device_snapshot<'s>(
+        &mut self,
+        snap: &'s crate::family::step::snapshot::StateSnapshot,
+        tail_bytes: usize,
+    ) -> Result<(usize, &'s [u8]), EngError> {
+        self.step
+            .step_mut()
+            .import_snapshot_with_tail(snap, tail_bytes)
+    }
 }

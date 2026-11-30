@@ -179,9 +179,7 @@ pub(crate) fn entry_layout(
             PartKind::Record => ObjectRole::FixedState {
                 kind: shape.record_role_kind(),
             },
-            PartKind::ExtraFixed => ObjectRole::FixedState {
-                kind: "auxiliary_ring",
-            },
+            PartKind::ExtraFixed => ObjectRole::FixedState { kind: "adapter" },
             PartKind::Keys
             | PartKind::Values
             | PartKind::IndexKeys
@@ -261,7 +259,28 @@ pub(crate) struct StepDiskStats {
 /// Default ON; set `FIFI_KV_DISK_COST_GATE=0`/`false`/`off`/`no` to force unconditional disk hits.
 pub(crate) const KV_DISK_COST_GATE_VAR: &str = "FIFI_KV_DISK_COST_GATE";
 
+#[cfg(test)]
+#[allow(dead_code)]
+static COST_GATE_TEST_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_cost_gate_override_for_test(enabled: Option<bool>) {
+    let raw = match enabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    COST_GATE_TEST_OVERRIDE.store(raw, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub(crate) fn cost_gate_enabled() -> bool {
+    #[cfg(test)]
+    match COST_GATE_TEST_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     match std::env::var(KV_DISK_COST_GATE_VAR).ok().as_deref() {
         Some(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
@@ -274,6 +293,10 @@ pub(crate) fn cost_gate_enabled() -> bool {
 /// Minimum prefill rows required before recording a throughput sample into the prefill EWMA so
 /// tiny 1-token suffix boundaries do not distort chunked prefill rate estimates.
 pub(crate) const MIN_PREFILL_CALIBRATION_ROWS: usize = 16;
+/// Row threshold separating weight-bandwidth-bound conversational deltas (`< 512` rows) from
+/// compute-amortized bulk prefill chunks (`>= 512` rows), preventing small MoE delta samples from
+/// overestimating multi-thousand-token cold prefill latency.
+pub(crate) const BULK_PREFILL_ROWS: usize = 512;
 const COST_EWMA_ALPHA: f64 = 0.30;
 const RESTORE_BASE_OVERHEAD_MS: f64 = 12.0;
 const MIN_PREFILL_TOKS_PER_MS: f64 = 0.01;
@@ -331,7 +354,8 @@ pub(crate) struct StepDiskTier {
     last_durable_positions: Option<usize>,
     max_enqueued_positions: Option<usize>,
     failed_before_drain: u64,
-    ewma_prefill_toks_per_ms: Option<f64>,
+    ewma_small_prefill_toks_per_ms: Option<f64>,
+    ewma_bulk_prefill_toks_per_ms: Option<f64>,
     ewma_restore_bytes_per_ms: Option<f64>,
 }
 
@@ -382,22 +406,46 @@ impl StepDiskTier {
             last_durable_positions: None,
             max_enqueued_positions: None,
             failed_before_drain,
-            ewma_prefill_toks_per_ms: None,
+            ewma_small_prefill_toks_per_ms: None,
+            ewma_bulk_prefill_toks_per_ms: None,
             ewma_restore_bytes_per_ms: None,
         }
     }
 
-    /// Records an observed prefill throughput sample (`rows` tokens fed in `ms` milliseconds).
-    /// Sub-millisecond synthetic samples (such as zero-weight test fakes) are ignored.
+    fn has_prefill_calibration(&self) -> bool {
+        self.ewma_bulk_prefill_toks_per_ms.is_some()
+            || self.ewma_small_prefill_toks_per_ms.is_some()
+    }
+
+    fn rate_for_rows(&self, rows: usize) -> Option<f64> {
+        if rows >= BULK_PREFILL_ROWS {
+            self.ewma_bulk_prefill_toks_per_ms
+                .or(self.ewma_small_prefill_toks_per_ms)
+        } else {
+            self.ewma_small_prefill_toks_per_ms
+                .or(self.ewma_bulk_prefill_toks_per_ms)
+        }
+    }
+
+    /// Records an observed prefill throughput sample (`rows` tokens fed in `ms` milliseconds) into
+    /// either the bulk (`>= 512` rows) or small-delta (`16..512` rows) EWMA. Sub-millisecond
+    /// synthetic samples (such as zero-weight test fakes) are ignored.
     pub(crate) fn record_prefill_sample(&mut self, rows: usize, ms: f64) {
         if rows < MIN_PREFILL_CALIBRATION_ROWS || !ms.is_finite() || ms < 1.0 {
             return;
         }
         let sample = ((rows as f64) / ms).clamp(MIN_PREFILL_TOKS_PER_MS, MAX_PREFILL_TOKS_PER_MS);
-        self.ewma_prefill_toks_per_ms = Some(match self.ewma_prefill_toks_per_ms {
+        let slot = if rows >= BULK_PREFILL_ROWS {
+            &mut self.ewma_bulk_prefill_toks_per_ms
+        } else {
+            &mut self.ewma_small_prefill_toks_per_ms
+        };
+        *slot = Some(match *slot {
             Some(prev) => COST_EWMA_ALPHA * sample + (1.0 - COST_EWMA_ALPHA) * prev,
             None => sample,
         });
+        #[cfg(test)]
+        push_prefill_sample_for_test(rows, ms);
     }
 
     /// Records an observed end-to-end disk restore sample (`bytes` payload restored + imported in
@@ -412,17 +460,22 @@ impl StepDiskTier {
             Some(prev) => COST_EWMA_ALPHA * sample + (1.0 - COST_EWMA_ALPHA) * prev,
             None => sample,
         });
+        #[cfg(test)]
+        push_restore_sample_for_test(bytes, ms);
     }
 
-    /// Estimates `T_restore + T_delta_prefill` vs `T_cold_prefill` once both prefill token
-    /// throughput and end-to-end restore byte throughput have been measured.
+    /// Estimates `T_restore + T_delta_prefill` vs `T_cold_prefill` once restore byte throughput
+    /// and the applicable prefill throughput regime have been measured.
+    ///
+    /// Both arms execute `delta_rows` at the delta regime rate; cold recomputation replaces
+    /// `T_restore` with `bypassed_rows / bulk_rate` (requiring a bulk sample whenever
+    /// `bypassed_rows >= BULK_PREFILL_ROWS` so weight-bound MoE deltas never inflate `T_cold`).
     pub(crate) fn estimate_restore_cost(
         &self,
         total_prompt_tokens: usize,
         ram_best_len: usize,
         candidate_key_len: usize,
     ) -> Option<RestoreCostEstimate> {
-        let prefill_rate = self.ewma_prefill_toks_per_ms?;
         let restore_rate = self.ewma_restore_bytes_per_ms?;
         if candidate_key_len < 2 || total_prompt_tokens < candidate_key_len {
             return None;
@@ -436,12 +489,20 @@ impl StepDiskTier {
         } else {
             0
         };
+        let bypassed_rows = positions.saturating_sub(baseline_rows);
+        let bypassed_rate = if bypassed_rows >= BULK_PREFILL_ROWS {
+            self.ewma_bulk_prefill_toks_per_ms?
+        } else {
+            self.rate_for_rows(bypassed_rows)?
+        };
         let delta_rows = total_rows.saturating_sub(positions);
-        let cold_rows = total_rows.saturating_sub(baseline_rows);
+        let delta_rate = self.rate_for_rows(delta_rows)?;
+        let delta_prefill_ms = (delta_rows as f64) / delta_rate;
+        let cold_prefill_ms = (bypassed_rows as f64) / bypassed_rate + delta_prefill_ms;
         Some(RestoreCostEstimate {
             restore_ms,
-            delta_prefill_ms: (delta_rows as f64) / prefill_rate,
-            cold_prefill_ms: (cold_rows as f64) / prefill_rate,
+            delta_prefill_ms,
+            cold_prefill_ms,
         })
     }
 
@@ -564,7 +625,7 @@ impl StepDiskTier {
         if candidates.is_empty() {
             return None;
         }
-        let check_cost = cost_gate_enabled() && self.ewma_prefill_toks_per_ms.is_some();
+        let check_cost = cost_gate_enabled() && self.has_prefill_calibration();
         let mut skipped_longer = false;
         let mut skipped_by_cost = false;
         let mut eligible = Vec::new();
@@ -586,6 +647,8 @@ impl StepDiskTier {
                 if let Some(cost) =
                     self.estimate_restore_cost(prompt_tokens, ram_best_len, candidate.key_len)
                 {
+                    #[cfg(test)]
+                    push_cost_decision_for_test(prompt_tokens, candidate.key_len, cost);
                     if !cost.favors_restore() {
                         skipped_by_cost = true;
                         continue;
@@ -607,7 +670,9 @@ impl StepDiskTier {
         // completion time (`T_restore + T_delta_prefill`), breaking ties by longest `key_len`.
         if check_cost {
             eligible.sort_by(|a, b| match (a.2, b.2) {
-                (Some(ca), Some(cb)) => ca.total_cmp(&cb).then_with(|| b.1.key_len.cmp(&a.1.key_len)),
+                (Some(ca), Some(cb)) => ca
+                    .total_cmp(&cb)
+                    .then_with(|| b.1.key_len.cmp(&a.1.key_len)),
                 _ => a.0.cmp(&b.0),
             });
         }
@@ -666,7 +731,7 @@ impl StepDiskTier {
         if candidates.is_empty() {
             return false;
         }
-        let check_cost = cost_gate_enabled() && self.ewma_prefill_toks_per_ms.is_some();
+        let check_cost = cost_gate_enabled() && self.has_prefill_calibration();
         let prompt_tokens = total_prompt_tokens.max(below.len());
         let mut skipped_by_cost = false;
         let mut tried_longer = false;
@@ -1035,6 +1100,53 @@ pub(crate) fn open_serial_disk_tier(
     )))
 }
 
+/// Plans and opens an opt-in [`StepDiskTier`] from a [`PrefixIdentity`] and [`SnapshotShape`].
+/// Stays off unless `kv_cache` or `FIFI_KV_CACHE=1` / `FIFI_KV_CACHE_DIR` is explicitly configured.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_prefix_identity_disk_tier(
+    label: &'static str,
+    family_dir: &'static str,
+    adapter: &'static str,
+    backend_tag: &'static str,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    prefix_reuse: bool,
+    identity: &PrefixIdentity,
+    shape: &SnapshotShape,
+    longest: usize,
+    piece: usize,
+    numeric_path: String,
+) -> Result<Option<StepDiskTier>, EngError> {
+    use sha2::{Digest, Sha256};
+    let digest32 = |s: &str| -> [u8; 32] { Sha256::digest(s.as_bytes()).into() };
+    let text_id = crate::tokenizer::TokenizerIdentity {
+        tokenizer_json: digest32(&identity.tokenizer),
+        tokenizer_config_json: [0u8; 32],
+        chat_template_jinja: digest32(&identity.template),
+        generation_config_json: [0u8; 32],
+    };
+    let pos_enc = shape
+        .position_encoding
+        .clone()
+        .unwrap_or(PositionEncoding::None);
+    open_serial_disk_tier(
+        label,
+        family_dir,
+        adapter,
+        backend_tag,
+        kv_cache,
+        prefix_reuse,
+        identity.weights.to_string(),
+        &text_id,
+        shape,
+        longest,
+        &pos_enc,
+        piece,
+        numeric_path,
+        false,
+    )
+}
+
 /// Plans and opens an opt-in [`StepDiskTier`] for any GGUF-backed single-session [`SerialDecode`]
 /// family using the shared versioned [`StateFamily`] contract (`step-state-v2`). Requires an
 /// explicit `kv_cache` configuration or environment opt-in (`FIFI_KV_CACHE=1` / `FIFI_KV_CACHE_DIR`);
@@ -1100,6 +1212,85 @@ pub(crate) fn admit_host_entry_for(
         Err(EngError::MemoryPlan(format!(
             "{family_label}: {what} needs {need} B, host room is {room} B"
         )))
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct CostGateTrace {
+    pub(crate) decisions: [(usize, usize, RestoreCostEstimate); 8],
+    pub(crate) decision_count: usize,
+    pub(crate) last_restore: Option<(u64, f64)>,
+    pub(crate) prefill_ms_sum: f64,
+    pub(crate) prefill_rows_sum: usize,
+}
+
+#[cfg(test)]
+static TRACE_COST_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TRACE_COST_STATE: std::sync::Mutex<Option<CostGateTrace>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn begin_cost_gate_trace_for_test() {
+    let empty = CostGateTrace {
+        decisions: [(
+            0,
+            0,
+            RestoreCostEstimate {
+                restore_ms: 0.0,
+                delta_prefill_ms: 0.0,
+                cold_prefill_ms: 0.0,
+            },
+        ); 8],
+        decision_count: 0,
+        last_restore: None,
+        prefill_ms_sum: 0.0,
+        prefill_rows_sum: 0,
+    };
+    *TRACE_COST_STATE.lock().unwrap() = Some(empty);
+    TRACE_COST_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn take_cost_gate_trace_for_test() -> Option<CostGateTrace> {
+    TRACE_COST_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    TRACE_COST_STATE.lock().unwrap().take()
+}
+
+#[cfg(test)]
+fn push_cost_decision_for_test(prompt: usize, key_len: usize, est: RestoreCostEstimate) {
+    if !TRACE_COST_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if let Some(tr) = TRACE_COST_STATE.lock().unwrap().as_mut()
+        && tr.decision_count < tr.decisions.len()
+    {
+        tr.decisions[tr.decision_count] = (prompt, key_len, est);
+        tr.decision_count += 1;
+    }
+}
+
+#[cfg(test)]
+fn push_restore_sample_for_test(bytes: u64, ms: f64) {
+    if !TRACE_COST_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if let Some(tr) = TRACE_COST_STATE.lock().unwrap().as_mut() {
+        tr.last_restore = Some((bytes, ms));
+    }
+}
+
+#[cfg(test)]
+fn push_prefill_sample_for_test(rows: usize, ms: f64) {
+    if !TRACE_COST_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if let Some(tr) = TRACE_COST_STATE.lock().unwrap().as_mut() {
+        tr.prefill_rows_sum += rows;
+        tr.prefill_ms_sum += ms;
     }
 }
 
@@ -2128,7 +2319,7 @@ mod tests {
         tier.record_restore_sample(3_000_000, 100.0);
 
         let short_cost = tier
-        .estimate_restore_cost(1_372, 0, 1_276)
+            .estimate_restore_cost(1_372, 0, 1_276)
             .expect("short cost");
         assert!(
             !short_cost.favors_restore(),
@@ -2158,5 +2349,84 @@ mod tests {
         assert_eq!(restored_len, 16_384);
         assert_eq!(restored_snap.buffer(), long_snap.buffer());
         assert_eq!(tier.disk_stats().promotions, 1);
+
+        // Two-regime check: recording a slow weight-bound MoE delta (`96` rows in `192 ms` =
+        // `0.5 tok/ms`) must update `delta_prefill_ms` without contaminating `bypassed_rows / bulk_rate`!
+        tier.record_prefill_sample(96, 192.0);
+        let short_moe = tier
+            .estimate_restore_cost(1_372, 0, 1_276)
+            .expect("moe cost");
+        assert!(
+            !short_moe.favors_restore(),
+            "slow MoE delta must not inflate bypassed cold prefill: {short_moe:?}"
+        );
+    }
+
+    #[test]
+    fn flash_next_prefix_identity_disk_tier_stays_off_without_opt_in_and_ple_tail_roundtrips() {
+        use crate::family::step::snapshot::{
+            host_ple_tail_bytes, pack_host_ple_tail, unpack_host_ple_tail,
+        };
+        for hist in [&[][..], &[42u32][..], &[17u32, 99u32][..]] {
+            let ring = vec![0.25f32, -1.5, 3.75, 0.0];
+            let packed = pack_host_ple_tail(hist, &ring).expect("pack ple tail");
+            assert_eq!(packed.len(), host_ple_tail_bytes(ring.len()).unwrap());
+            let (got_h, got_r) = unpack_host_ple_tail(&packed, ring.len()).expect("unpack");
+            assert_eq!(got_h, hist);
+            assert_eq!(got_r, ring);
+        }
+        assert!(pack_host_ple_tail(&[1, 2, 3], &[0.0]).is_err());
+        let mut bad_nan = pack_host_ple_tail(&[1], &[0.0, 1.0]).unwrap();
+        let len = bad_nan.len();
+        bad_nan[len - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(unpack_host_ple_tail(&bad_nan, 2).is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shape = shape(false)
+            .with_extra_fixed_tail(host_ple_tail_bytes(8).unwrap())
+            .expect("shape with tail");
+        let id = PrefixIdentity {
+            weights: "flash-weights".into(),
+            tokenizer: "flash-tok".into(),
+            template: "flash-tmpl".into(),
+        };
+        let off = open_prefix_identity_disk_tier(
+            "flash-next",
+            "flash_next",
+            "step.flash_next",
+            "cuda.single-card",
+            None,
+            true,
+            &id,
+            &shape,
+            4_096,
+            1,
+            "flash-next-cuda-qsa".into(),
+        )
+        .expect("plan off");
+        assert!(off.is_none());
+
+        let kv_dir = dir.path().join("flash-kv");
+        let cfg = crate::family::kv_disk::KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(kv_dir.clone()),
+            quota_bytes: Some(1 << 30),
+        };
+        let on = open_prefix_identity_disk_tier(
+            "flash-next",
+            "flash_next",
+            "step.flash_next",
+            "cuda.single-card",
+            Some(&cfg),
+            true,
+            &id,
+            &shape,
+            4_096,
+            1,
+            "flash-next-cuda-qsa".into(),
+        )
+        .expect("plan on");
+        assert!(on.is_some());
+        assert!(kv_dir.is_dir());
     }
 }

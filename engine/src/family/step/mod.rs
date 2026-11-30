@@ -114,6 +114,11 @@ pub(crate) mod ffn;
     allow(dead_code, reason = "staged step seam for Metal families")
 )]
 pub(crate) mod head;
+#[allow(
+    dead_code,
+    reason = "portable host recurrent and KV state backing adopted across CPU and hybrid families"
+)]
+pub(crate) mod host_state;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 #[allow(
     dead_code,
@@ -224,7 +229,10 @@ pub(crate) mod scratch;
 pub(crate) mod site;
 #[cfg_attr(
     not(any(test, feature = "native-cuda")),
-    allow(dead_code, reason = "portable snapshot types used by CUDA families and host tests")
+    allow(
+        dead_code,
+        reason = "portable snapshot types used by CUDA families and host tests"
+    )
 )]
 pub(crate) mod snapshot;
 #[allow(
@@ -245,7 +253,10 @@ pub(crate) mod spec_host;
 pub(crate) mod state;
 #[cfg_attr(
     not(any(test, feature = "native-cuda")),
-    allow(dead_code, reason = "portable versioned step disk adapter used by CUDA families and host tests")
+    allow(
+        dead_code,
+        reason = "portable versioned step disk adapter used by CUDA families and host tests"
+    )
 )]
 pub(crate) mod state_disk;
 #[cfg(feature = "native-cuda")]

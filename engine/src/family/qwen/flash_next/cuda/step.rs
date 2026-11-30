@@ -628,6 +628,38 @@ impl<'a> FlashStep<'a> {
             .write_fixed_state(&self.state, &self.stream, parts)
     }
 
+    pub(super) fn snapshot_shape_with_tail(
+        &self,
+        tail_bytes: usize,
+    ) -> Result<crate::family::step::snapshot::SnapshotShape, EngError> {
+        self.state_plan.snapshot_shape_with_tail(tail_bytes)
+    }
+
+    pub(super) fn export_snapshot_with_tail(
+        &self,
+        fed: usize,
+        tail: &[u8],
+    ) -> Result<crate::family::step::snapshot::StateSnapshot, EngError> {
+        self.state_plan
+            .export_snapshot_with_tail(&self.state, &self.stream, fed, tail)
+    }
+
+    pub(super) fn import_snapshot_with_tail<'s>(
+        &mut self,
+        snap: &'s crate::family::step::snapshot::StateSnapshot,
+        tail_bytes: usize,
+    ) -> Result<(usize, &'s [u8]), EngError> {
+        let out = self.state_plan.import_snapshot_with_tail(
+            &self.state,
+            &self.stream,
+            snap,
+            tail_bytes,
+        )?;
+        self.prefill_window.set(false);
+        self.poisoned.set(false);
+        Ok(out)
+    }
+
     // ------------------------------------------------------------------ weights
 
     pub(super) fn exl3(&self, prefix: &str) -> Result<&Exl3Weight, EngError> {

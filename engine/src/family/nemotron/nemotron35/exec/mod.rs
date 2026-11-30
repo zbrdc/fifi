@@ -280,6 +280,38 @@ impl NemotronExecSpec {
             product(2, product(self.mamba.groups, self.mamba.state_size)?)?,
         )
     }
+
+    /// Projects this execution geometry onto the canonical [`StepStateLayout`] (`PositionEncoding::None`,
+    /// `RecurrentKind::Mamba` slots + uniform F32 attention KV planes).
+    pub(crate) fn canonical_state_layout(
+        &self,
+        cap: u32,
+    ) -> Result<crate::family::step::layout::StepStateLayout, EngError> {
+        if cap == 0 || cap > self.geometry.max_position_embeddings {
+            return Err(invalid(
+                "context capacity must be positive and within model context",
+            ));
+        }
+        let (m, g) = (self.mamba, self.geometry);
+        let count = |want| self.blocks.iter().filter(|&&k| k == want).count();
+        let ring = product(self.conv_dim()?, m.conv_kernel)? as usize;
+        let rec = product(product(m.heads, m.head_dim)?, m.state_size)? as usize;
+        let (m_slots, a_visits) = (
+            count(NemotronBlockKind::Mamba),
+            count(NemotronBlockKind::Attention),
+        );
+        let (h_kv, h_dim) = (u64::from(g.num_key_value_heads), u64::from(g.head_dim));
+        crate::family::step::host_state::mamba_f32_layout(
+            cap as usize,
+            m_slots,
+            ring,
+            rec,
+            a_visits,
+            h_kv,
+            h_dim,
+        )
+        .map_err(|e| invalid(&format!("{e:?}")))
+    }
 }
 
 fn invalid(message: &str) -> EngError {

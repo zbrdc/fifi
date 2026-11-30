@@ -538,31 +538,58 @@ fn hc_post_apply(
     out
 }
 
-/// Causal conv1d over a zeroed 3-tap state prefix, then SiLU: the fork's
-/// `build_rda_conv` for one q/k/v third. `x` is `[d_inner, nt]`.
+/// Causal conv1d over a `(conv_kernel - 1)`-tap state prefix, then SiLU: the fork's
+/// `build_rda_conv` for one q/k/v third. `x` is `[d_inner, nt]`; when `hist` is `Some`,
+/// reads and updates the channel-major `[d_inner, conv_kernel - 1]` ring in place.
 fn rda_conv(
     model: &Raon1Model,
+    spec: Raon1Spec,
     layer: usize,
     third: &str,
     x: &[f32],
     din: usize,
+    mut hist: Option<&mut [f32]>,
 ) -> Result<Vec<f32>, EngError> {
     let nt = x.len() / din;
+    let k = spec.conv_kernel as usize;
+    let hlen = k.saturating_sub(1);
     let w = model.read_f32(&format!("blk.{layer}.ssm_conv1d_{third}.weight"))?;
     let mut y = vec![0.0f32; x.len()];
     for c in 0..din {
-        // Weight layout [conv_kernel, 1, d_inner]: tap j of channel c at c*4 + j.
-        let taps = [w[c * 4], w[c * 4 + 1], w[c * 4 + 2], w[c * 4 + 3]];
+        let ch_hist = hist
+            .as_deref_mut()
+            .map(|buf| &mut buf[c * hlen..(c + 1) * hlen]);
         for t in 0..nt {
             let tap = |back: usize| -> f32 {
-                if t < back {
-                    0.0
-                } else {
+                if back == 0 {
+                    x[c + t * din]
+                } else if t >= back {
                     x[c + (t - back) * din]
+                } else {
+                    ch_hist
+                        .as_deref()
+                        .map_or(0.0, |ring| ring[hlen - (back - t)])
                 }
             };
-            let acc = taps[0] * tap(3) + taps[1] * tap(2) + taps[2] * tap(1) + taps[3] * tap(0);
+            let mut acc = w[c * k] * tap(k - 1);
+            for j in 1..k {
+                acc += w[c * k + j] * tap(k - 1 - j);
+            }
             y[c + t * din] = silu(acc);
+        }
+        if let Some(ring) = ch_hist
+            && hlen > 0
+        {
+            if nt >= hlen {
+                for i in 0..hlen {
+                    ring[i] = x[c + (nt - hlen + i) * din];
+                }
+            } else {
+                ring.copy_within(nt..hlen, 0);
+                for i in 0..nt {
+                    ring[hlen - nt + i] = x[c + i * din];
+                }
+            }
         }
     }
     Ok(y)
@@ -576,6 +603,7 @@ fn rda_layer(
     hy: &Hyper,
     cur: &[f32],
     layer: usize,
+    mut state_slot: Option<(&mut [f32], &mut [f32])>,
     emit: &mut dyn FnMut(&str, &[f32]),
 ) -> Result<Vec<f32>, EngError> {
     let h = spec.hidden as usize;
@@ -583,6 +611,7 @@ fn rda_layer(
     let hd = spec.head_dim as usize;
     let din = heads * hd;
     let nt = cur.len() / h;
+    let third_floats = din * (spec.conv_kernel as usize).saturating_sub(1);
 
     let w = |name: &str| model.read_f32(&format!("blk.{layer}.{name}"));
     let xq = fork_mm(
@@ -609,9 +638,22 @@ fn rda_layer(
         din,
         nt,
     )?;
-    let mut qc = rda_conv(model, layer, "q", &xq, din)?;
-    let mut kc = rda_conv(model, layer, "k", &xk, din)?;
-    let vc = rda_conv(model, layer, "v", &xv, din)?;
+    let (mut qc, mut kc, vc) = match state_slot.as_mut() {
+        Some((ring, _)) => {
+            let (rq, rest) = ring.split_at_mut(third_floats);
+            let (rk, rv) = rest.split_at_mut(third_floats);
+            (
+                rda_conv(model, spec, layer, "q", &xq, din, Some(rq))?,
+                rda_conv(model, spec, layer, "k", &xk, din, Some(rk))?,
+                rda_conv(model, spec, layer, "v", &xv, din, Some(rv))?,
+            )
+        }
+        None => (
+            rda_conv(model, spec, layer, "q", &xq, din, None)?,
+            rda_conv(model, spec, layer, "k", &xk, din, None)?,
+            rda_conv(model, spec, layer, "v", &xv, din, None)?,
+        ),
+    };
     emit(&format!("rda_q_conv-{layer}"), &qc);
     emit(&format!("rda_k_conv-{layer}"), &kc);
     emit(&format!("rda_v_conv-{layer}"), &vc);
@@ -690,9 +732,17 @@ fn rda_layer(
     // would see too.
     let qs = 1.0 / (hd as f32).sqrt();
     let mut out = vec![0.0f32; din * nt];
+    let mut scratch_record = Vec::new();
+    let record_buf: &mut [f32] = match state_slot {
+        Some((_, rec)) => rec,
+        None => {
+            scratch_record.resize(heads * hd * hd, 0.0);
+            scratch_record.as_mut_slice()
+        }
+    };
     for head in 0..heads {
         // s[u + w*hd] = S[u][w]: u is the k-dim index, w the v-dim index.
-        let mut s = vec![0.0f32; hd * hd];
+        let s = &mut record_buf[head * hd * hd..(head + 1) * hd * hd];
         let mut dvec = vec![0.0f32; hd];
         for t in 0..nt {
             for u in 0..hd {
@@ -747,12 +797,14 @@ fn rda_layer(
 }
 
 /// The absorbed MLA layer: NoPE concat, latent attention, output gate.
+#[allow(clippy::too_many_arguments)]
 fn mla_layer(
     model: &Raon1Model,
     spec: Raon1Spec,
     hy: &Hyper,
     cur: &[f32],
     layer: usize,
+    mla_cache: Option<(usize, &mut [f32])>,
     emit: &mut dyn FnMut(&str, &[f32]),
 ) -> Result<Vec<f32>, EngError> {
     let h = spec.hidden as usize;
@@ -760,6 +812,7 @@ fn mla_layer(
     let nt = cur.len() / h;
     let rank = spec.kv_latent as usize;
     let nr = hy.rope_dim;
+    let kvw = rank + nr;
     let nk = spec.key_mla as usize;
     let nn = nk - nr;
     let qw = spec.q_lora as usize;
@@ -792,15 +845,28 @@ fn mla_layer(
         &format!("blk.{layer}.attn_kv_a_mqa.weight"),
         cur,
         h,
-        rank + nr,
+        kvw,
         nt,
     )?;
     let mut latent = vec![0.0f32; rank * nt];
     for t in 0..nt {
-        latent[t * rank..(t + 1) * rank]
-            .copy_from_slice(&kv[t * (rank + nr)..t * (rank + nr) + rank]);
+        latent[t * rank..(t + 1) * rank].copy_from_slice(&kv[t * kvw..t * kvw + rank]);
     }
     let latent = rms_norm_scaled(&latent, &w("attn_kv_a_norm.weight")?, rank, hy.latent_eps);
+
+    let mut local_plane = Vec::new();
+    let (base_pos, plane): (usize, &mut [f32]) = match mla_cache {
+        Some((pos, buf)) => (pos, buf),
+        None => {
+            local_plane.resize(nt * kvw, 0.0);
+            (0, local_plane.as_mut_slice())
+        }
+    };
+    for t in 0..nt {
+        let dst = &mut plane[(base_pos + t) * kvw..(base_pos + t + 1) * kvw];
+        dst[..rank].copy_from_slice(&latent[t * rank..(t + 1) * rank]);
+        dst[rank..].copy_from_slice(&kv[t * kvw + rank..(t + 1) * kvw]);
+    }
 
     let wk_b = w("attn_k_b.weight")?;
     let wv_b = w("attn_v_b.weight")?;
@@ -811,6 +877,7 @@ fn mla_layer(
     let mut out = vec![0.0f32; heads * vh * nt];
     for head in 0..heads {
         for t in 0..nt {
+            let pos = base_pos + t;
             // Absorbed key: q_nope through the per-head wk_b [nn, rank].
             let mut qk = vec![0.0f32; rank];
             for c in 0..rank {
@@ -825,19 +892,19 @@ fn mla_layer(
             // latent mix accumulate in f64 like the dot products above (the
             // fork accumulates f32, which is fine at 42 tokens but not a
             // whole-context oracle).
-            let mut probs = vec![0.0f32; t + 1];
+            let mut probs = vec![0.0f32; pos + 1];
             let mut maxv = f32::NEG_INFINITY;
-            for tk in 0..=t {
+            for (tk, pslot) in probs.iter_mut().enumerate() {
+                let row = &plane[tk * kvw..(tk + 1) * kvw];
                 let mut acc = 0.0f64;
                 for d in 0..rank {
-                    acc += latent[d + tk * rank] as f64 * qk[d] as f64;
+                    acc += row[d] as f64 * qk[d] as f64;
                 }
                 for d in 0..nr {
-                    acc += kv[rank + d + tk * (rank + nr)] as f64
-                        * q[nn + d + head * nk + t * heads * nk] as f64;
+                    acc += row[rank + d] as f64 * q[nn + d + head * nk + t * heads * nk] as f64;
                 }
-                probs[tk] = (acc as f32) * scale;
-                maxv = maxv.max(probs[tk]);
+                *pslot = (acc as f32) * scale;
+                maxv = maxv.max(*pslot);
             }
             let mut sum = 0.0f64;
             for p in probs.iter_mut() {
@@ -846,10 +913,11 @@ fn mla_layer(
             }
             // Absorbed order: mix the latents, then project through wv_b.
             let mut mix = vec![0.0f64; rank];
-            for tk in 0..=t {
-                let p = probs[tk] as f64 / sum;
+            for (tk, &prob) in probs.iter().enumerate() {
+                let p = prob as f64 / sum;
+                let row = &plane[tk * kvw..tk * kvw + rank];
                 for c in 0..rank {
-                    mix[c] += p * latent[c + tk * rank] as f64;
+                    mix[c] += p * row[c] as f64;
                 }
             }
             for v in 0..vh {
@@ -1092,6 +1160,7 @@ fn dense_ffn(
 
 /// One layer's attention half: mHC site, norm, RDA-or-MLA mixer, mHC fold.
 /// Returns the half's output residual (`hc_attn_out-{layer}` layout).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attn_half(
     model: &Raon1Model,
@@ -1101,15 +1170,46 @@ pub(crate) fn attn_half(
     layer: usize,
     emit: &mut dyn FnMut(&str, &[f32]),
 ) -> Result<Vec<f32>, EngError> {
+    attn_half_state(model, spec, hy, inp, layer, None, 0, emit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attn_half_state(
+    model: &Raon1Model,
+    spec: Raon1Spec,
+    hy: &Hyper,
+    inp: &[f32],
+    layer: usize,
+    state: Option<&mut crate::family::step::host_state::HostStepState>,
+    slot_or_visit: usize,
+    emit: &mut dyn FnMut(&str, &[f32]),
+) -> Result<Vec<f32>, EngError> {
     let h = spec.hidden as usize;
     let attn = hc_site(model, spec, hy, inp, layer, "attn", emit)?;
     let norm_w = model.read_f32(&format!("blk.{layer}.attn_norm.weight"))?;
     let mut cur = rms_norm_scaled(&attn.branch, &norm_w, h, hy.norm_eps);
     emit(&format!("attn_norm-{layer}"), &cur);
     cur = if spec.mla_layers.contains(&layer) {
-        mla_layer(model, spec, hy, &cur, layer, emit)?
+        let cache = match state {
+            Some(st) => {
+                let pos = st.fed();
+                let plane = st
+                    .visit_keys_mut(slot_or_visit)
+                    .ok_or_else(|| reject("missing MLA single-plane cache slot"))?;
+                Some((pos, plane))
+            }
+            None => None,
+        };
+        mla_layer(model, spec, hy, &cur, layer, cache, emit)?
     } else {
-        rda_layer(model, spec, hy, &cur, layer, emit)?
+        let slot = match state {
+            Some(st) => Some(
+                st.recurrent_slot_mut(slot_or_visit)
+                    .ok_or_else(|| reject("missing RDA recurrent state slot"))?,
+            ),
+            None => None,
+        };
+        rda_layer(model, spec, hy, &cur, layer, slot, emit)?
     };
     emit(&format!("hc_post-{layer}"), &attn.post);
     emit(&format!("hc_comb-{layer}"), &attn.comb);
@@ -1180,6 +1280,41 @@ pub(crate) fn head(
     Ok(logits)
 }
 
+/// Projects `spec` onto the canonical [`crate::family::step::layout::StepStateLayout`] for Raon-1
+/// CPU execution (`PositionEncoding::None`, `RecurrentKind::DeltaNet` RDA slots + single-plane F32
+/// MLA latent caches).
+#[cfg(test)]
+pub(crate) fn canonical_cpu_state_layout(
+    spec: Raon1Spec,
+    capacity: usize,
+) -> Result<crate::family::step::layout::StepStateLayout, EngError> {
+    let din = (spec.heads * spec.head_dim) as usize;
+    let ring_floats = 3 * din * (spec.conv_kernel as usize).saturating_sub(1);
+    let record_floats = (spec.heads * spec.head_dim * spec.head_dim) as usize;
+    let rda_slots = (0..spec.layers)
+        .filter(|l| !spec.mla_layers.contains(l))
+        .count();
+    crate::family::step::host_state::deltanet_single_plane_f32_layout(
+        capacity,
+        rda_slots,
+        ring_floats,
+        record_floats,
+        spec.mla_layers.len(),
+        spec.kv_a_width,
+    )
+}
+
+/// Incremental CPU forward pass backed by [`crate::family::step::host_state::HostStepState`].
+#[cfg(test)]
+pub(crate) fn forward_with_state(
+    model: &Raon1Model,
+    state: &mut crate::family::step::host_state::HostStepState,
+    tokens: &[u32],
+    emit: &mut dyn FnMut(&str, &[f32]),
+) -> Result<Vec<f32>, EngError> {
+    forward_inner(model, Some(state), tokens, emit)
+}
+
 /// The full forward pass, emitting every named graph stage in fork graph
 /// order. `emit(name, data)` receives ggml-layout F32 contents.
 pub fn forward(
@@ -1187,6 +1322,16 @@ pub fn forward(
     tokens: &[u32],
     emit: &mut dyn FnMut(&str, &[f32]),
 ) -> Result<(), EngError> {
+    let _ = forward_inner(model, None, tokens, emit)?;
+    Ok(())
+}
+
+fn forward_inner(
+    model: &Raon1Model,
+    state: Option<&mut crate::family::step::host_state::HostStepState>,
+    tokens: &[u32],
+    emit: &mut dyn FnMut(&str, &[f32]),
+) -> Result<Vec<f32>, EngError> {
     let spec = model.spec();
     if tokens.is_empty() {
         return Err(reject("a forward pass needs at least one token"));
@@ -1201,6 +1346,20 @@ pub fn forward(
     let h = spec.hidden as usize;
     let hc = hy.streams;
     let nt = tokens.len();
+
+    let mut staged = match state.as_deref() {
+        Some(st) => {
+            if st.fed().saturating_add(nt) > st.capacity() {
+                return Err(EngError::ContextLimit(format!(
+                    "raon1 reference: advancing {} by {nt} exceeds capacity {}",
+                    st.fed(),
+                    st.capacity()
+                )));
+            }
+            Some(st.clone())
+        }
+        None => None,
+    };
 
     // Embedding, repeated into all hc streams.
     let embd_w = model.read_f32("token_embd.weight")?;
@@ -1218,10 +1377,24 @@ pub fn forward(
         }
     }
 
+    let (mut rda_idx, mut mla_idx) = (0usize, 0usize);
     for layer in 0..spec.layers {
-        inp = attn_half(model, spec, &hy, &inp, layer, emit)?;
+        let slot = if spec.mla_layers.contains(&layer) {
+            let idx = mla_idx;
+            mla_idx += 1;
+            idx
+        } else {
+            let idx = rda_idx;
+            rda_idx += 1;
+            idx
+        };
+        inp = attn_half_state(model, spec, &hy, &inp, layer, staged.as_mut(), slot, emit)?;
         inp = ffn_half(model, spec, &hy, &inp, layer, emit, None)?;
     }
-    head(model, spec, &hy, &inp, nt, emit)?;
-    Ok(())
+    let logits = head(model, spec, &hy, &inp, nt, emit)?;
+    if let (Some(dst), Some(mut next)) = (state, staged) {
+        next.advance(nt)?;
+        *dst = next;
+    }
+    Ok(logits)
 }

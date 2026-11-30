@@ -268,12 +268,6 @@ fn top_two(logits: &[f32]) -> Option<TopTwo> {
     })
 }
 
-/// One attention block's incremental key/value caches (mutable rows).
-struct AttentionCache {
-    keys: Vec<f32>,
-    values: Vec<f32>,
-}
-
 /// Token-by-token Nemotron execution. Each successful step publishes one complete session state.
 /// Block math and state remain on the host; the selected projector runs matrix projections.
 /// Dense weights are retained once fetched for the stack lifetime; experts are fetched through
@@ -286,10 +280,10 @@ pub struct NemotronStack<S> {
     source: S,
     pristine: NemotronState,
     working: Option<NemotronState>,
-    /// Incremental K/V caches, one pair per attention block, written one row
-    /// per token (stack-owned: rows at or below the live position are always
-    /// freshly written by the current session before any read).
-    attention_caches: Vec<AttentionCache>,
+    /// Canonical [`crate::family::step::host_state::HostStepState`] backing the stack's
+    /// incremental attention K/V planes and `step-state-v2` snapshot serialization.
+    kv_state: crate::family::step::host_state::HostStepState,
+    attn_visit_of_block: Vec<Option<usize>>,
     dense: HashMap<String, Tensor>,
     /// Names that went FP8/BF16 device-resident: dense_weight caches a
     /// dummy (not the decoded F32) for these; linear_by_name handles compute.
@@ -367,39 +361,30 @@ impl<S: WeightSource> NemotronStack<S> {
         state: NemotronState,
         projector: StackProjector,
     ) -> Result<Self, EngError> {
-        let g = spec.geometry;
-        let kv_width = (g.num_key_value_heads * g.head_dim) as usize;
-        let rows = state.capacity as usize;
-        let mut caches = Vec::new();
-        caches
-            .try_reserve_exact(spec.blocks.len())
-            .map_err(|_| invalid("cannot allocate attention caches"))?;
-        for kind in &spec.blocks {
-            let cache = if matches!(kind, super::super::NemotronBlockKind::Attention) {
-                let mut keys = Vec::new();
-                keys.try_reserve_exact(rows * kv_width)
-                    .map_err(|_| invalid("cannot allocate attention key cache"))?;
-                keys.resize(rows * kv_width, 0.0);
-                let mut values = Vec::new();
-                values
-                    .try_reserve_exact(rows * kv_width)
-                    .map_err(|_| invalid("cannot allocate attention value cache"))?;
-                values.resize(rows * kv_width, 0.0);
-                AttentionCache { keys, values }
-            } else {
-                AttentionCache {
-                    keys: Vec::new(),
-                    values: Vec::new(),
+        let layout = spec.canonical_state_layout(state.capacity)?;
+        let kv_state = crate::family::step::host_state::HostStepState::new(layout)
+            .map_err(|e| invalid(&format!("{e:?}")))?;
+        let mut next_visit = 0usize;
+        let attn_visit_of_block = spec
+            .blocks
+            .iter()
+            .map(|kind| {
+                if matches!(kind, super::super::NemotronBlockKind::Attention) {
+                    let v = next_visit;
+                    next_visit += 1;
+                    Some(v)
+                } else {
+                    None
                 }
-            };
-            caches.push(cache);
-        }
+            })
+            .collect();
         Ok(Self {
             spec,
             source,
             pristine: state,
             working: None,
-            attention_caches: caches,
+            kv_state,
+            attn_visit_of_block,
             dense: HashMap::new(),
             resident_loaded: std::collections::HashSet::new(),
             trusted_experts: HashSet::new(),
@@ -788,8 +773,20 @@ impl<S: WeightSource> NemotronStack<S> {
                 // cached prefix — bit-identical to the per-token path.
                 let values = read(hidden, &[rows, g.hidden_size])?;
                 let mut outputs = Vec::with_capacity(values.len());
+                let visit = self
+                    .attn_visit_of_block
+                    .get(block)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| invalid("missing attention visit slot"))?;
                 for (row_offset, row) in values.chunks_exact(g.hidden_size as usize).enumerate() {
-                    let cache = &mut self.attention_caches[block];
+                    let (cache_keys, Some(cache_values)) = self
+                        .kv_state
+                        .visit_kv_mut(visit)
+                        .ok_or_else(|| invalid("missing attention KV planes"))?
+                    else {
+                        return Err(invalid("Nemotron attention visit lacks value plane"));
+                    };
                     let output = attention_block_step_with_projector(
                         &norm,
                         row,
@@ -797,8 +794,8 @@ impl<S: WeightSource> NemotronStack<S> {
                         &k,
                         &v,
                         &o,
-                        &mut cache.keys,
-                        &mut cache.values,
+                        cache_keys,
+                        cache_values,
                         position as usize + row_offset,
                         g.num_attention_heads,
                         g.num_key_value_heads,
@@ -881,10 +878,35 @@ impl<S: WeightSource> NemotronStack<S> {
     /// for non-attention blocks (their cache is empty by construction).
     #[doc(hidden)]
     pub fn attention_keys(&self, block: usize) -> Option<&[f32]> {
-        self.attention_caches
-            .get(block)
-            .filter(|cache| !cache.keys.is_empty())
-            .map(|c| c.keys.as_slice())
+        let visit = (*self.attn_visit_of_block.get(block)?)?;
+        self.kv_state.visit_keys(visit)
+    }
+
+    /// Exports the live Mamba recurrent tensors and attention K/V planes as a canonical
+    /// `step-state-v2` [`crate::family::step::snapshot::StateSnapshot`].
+    #[cfg(test)]
+    pub(crate) fn export_state_snapshot(
+        &mut self,
+    ) -> Result<crate::family::step::snapshot::StateSnapshot, EngError> {
+        let active = self.working.as_ref().unwrap_or(&self.pristine);
+        active.sync_mamba_into(&mut self.kv_state)?;
+        self.kv_state.export_snapshot()
+    }
+
+    /// Imports a canonical `step-state-v2` [`crate::family::step::snapshot::StateSnapshot`] into
+    /// both the stack's attention K/V planes and its live [`NemotronState`].
+    #[cfg(test)]
+    pub(crate) fn import_state_snapshot(
+        &mut self,
+        snap: &crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<(), EngError> {
+        self.kv_state.import_snapshot(snap)?;
+        let mut restored = self.pristine.clone();
+        restored.load_mamba_from(&self.kv_state)?;
+        self.working = (restored.position > 0).then_some(restored);
+        self.logits = None;
+        self.next_id = None;
+        Ok(())
     }
 
     fn dense_weight(&mut self, name: &str, shape: &[u32]) -> Result<Tensor, EngError> {
@@ -1622,6 +1644,155 @@ mod expert_trust_tests {
             .expert_weight(0, ExpertIndex::Routed(2), ExpertProjection::Up)
             .expect_err("a new key must be validated");
         assert!(matches!(error, EngError::Checkpoint(_)), "{error:?}");
+    }
+
+    #[test]
+    fn hybrid_mamba_attention_snapshot_roundtrip_matches_continuous_execution() {
+        struct HybridSource;
+        impl WeightSource for HybridSource {
+            fn dense(&mut self, name: &str) -> Result<Tensor, EngError> {
+                match name {
+                    "language_model.backbone.embeddings.weight" => {
+                        let mut v = vec![0.0; 24];
+                        v[0] = 3.0;
+                        v[9] = 4.0;
+                        v[18] = -2.0;
+                        Ok(f32_tensor(&[3, 8], &v))
+                    }
+                    "language_model.backbone.norm_f.weight"
+                    | "language_model.backbone.layers.0.norm.weight"
+                    | "language_model.backbone.layers.1.norm.weight"
+                    | "language_model.backbone.layers.0.mixer.norm.weight" => {
+                        Ok(f32_tensor(&[8], &[1.0; 8]))
+                    }
+                    "language_model.lm_head.weight" => {
+                        let mut h = vec![0.0; 24];
+                        h[0] = 1.0;
+                        h[9] = 1.5;
+                        h[18] = -0.5;
+                        Ok(f32_tensor(&[3, 8], &h))
+                    }
+                    "language_model.backbone.layers.0.mixer.in_proj.weight" => {
+                        let mut m = vec![0.0; 20 * 8];
+                        for r in 0..20 {
+                            m[r * 8 + (r % 8)] = 0.25;
+                        }
+                        Ok(f32_tensor(&[20, 8], &m))
+                    }
+                    "language_model.backbone.layers.0.mixer.out_proj.weight"
+                    | "language_model.backbone.layers.1.mixer.q_proj.weight"
+                    | "language_model.backbone.layers.1.mixer.o_proj.weight" => {
+                        let mut m = vec![0.0; 64];
+                        for i in 0..8 {
+                            m[i * 8 + i] = 0.5;
+                        }
+                        Ok(f32_tensor(&[8, 8], &m))
+                    }
+                    "language_model.backbone.layers.0.mixer.conv1d.weight" => {
+                        Ok(f32_tensor(&[10, 1, 2], &[0.5, 0.75].repeat(10)))
+                    }
+                    "language_model.backbone.layers.0.mixer.conv1d.bias" => {
+                        Ok(f32_tensor(&[10], &[0.0; 10]))
+                    }
+                    "language_model.backbone.layers.0.mixer.dt_bias"
+                    | "language_model.backbone.layers.0.mixer.A_log"
+                    | "language_model.backbone.layers.0.mixer.D" => {
+                        Ok(f32_tensor(&[2], &[0.1, -0.2]))
+                    }
+                    "language_model.backbone.layers.1.mixer.k_proj.weight"
+                    | "language_model.backbone.layers.1.mixer.v_proj.weight" => {
+                        let mut m = vec![0.0; 32];
+                        for i in 0..4 {
+                            m[i * 8 + i] = 0.75;
+                        }
+                        Ok(f32_tensor(&[4, 8], &m))
+                    }
+                    other => Err(EngError::Checkpoint(format!("unexpected weight {other}"))),
+                }
+            }
+            fn expert(
+                &mut self,
+                _layer: u32,
+                _index: ExpertIndex,
+                _projection: ExpertProjection,
+            ) -> Result<Tensor, EngError> {
+                Err(EngError::Checkpoint("no MoE block".into()))
+            }
+        }
+
+        let spec = NemotronExecSpec::new(
+            NemotronGeometry {
+                hidden_size: 8,
+                vocab_size: 3,
+                num_attention_heads: 2,
+                num_key_value_heads: 1,
+                head_dim: 4,
+                max_position_embeddings: 16,
+                layer_norm_epsilon: 1e-5,
+            },
+            NemotronMambaGeometry {
+                groups: 1,
+                state_size: 1,
+                conv_kernel: 2,
+                heads: 2,
+                head_dim: 4,
+                expand: 1,
+                inner_size: 8,
+                chunk_size: 1,
+            },
+            NemotronMoeGeometry {
+                intermediate_size: 1,
+                moe_intermediate_size: 1,
+                latent_size: 2,
+                shared_expert_intermediate_size: 1,
+                routed_experts: 4,
+                shared_experts: 1,
+                experts_per_token: 1,
+                n_group: 1,
+                n_groups: 1,
+                topk_group: 1,
+                norm_topk_prob: true,
+                routed_scaling_factor: 1.0,
+            },
+            vec![NemotronBlockKind::Mamba, NemotronBlockKind::Attention],
+        )
+        .unwrap();
+
+        let mut continuous = NemotronStack::new(
+            spec.clone(),
+            HybridSource,
+            NemotronState::new(&spec, 8).unwrap(),
+        )
+        .unwrap();
+        continuous.prefill(&[0, 1]).unwrap();
+        let snap = continuous.export_state_snapshot().expect("export snapshot");
+        assert_eq!(snap.fed(), 2);
+        assert_eq!(snap.shape().record_role_kind(), "mamba");
+        let cont_pick = continuous.step(2).unwrap();
+        let cont_logits = continuous.logits().unwrap().to_vec();
+
+        let mut resumed = NemotronStack::new(
+            spec.clone(),
+            HybridSource,
+            NemotronState::new(&spec, 8).unwrap(),
+        )
+        .unwrap();
+        resumed
+            .import_state_snapshot(&snap)
+            .expect("import snapshot");
+        assert_eq!(resumed.state().position(), 2);
+        let res_pick = resumed.step(2).unwrap();
+        assert_eq!(res_pick, cont_pick);
+        assert_eq!(resumed.logits().unwrap(), cont_logits.as_slice());
+        assert_eq!(resumed.attention_keys(1), continuous.attention_keys(1));
+        assert_eq!(
+            resumed.state().mamba_state(0).unwrap().0.host_bytes(),
+            continuous.state().mamba_state(0).unwrap().0.host_bytes()
+        );
+        assert_eq!(
+            resumed.state().mamba_state(0).unwrap().1.host_bytes(),
+            continuous.state().mamba_state(0).unwrap().1.host_bytes()
+        );
     }
 }
 

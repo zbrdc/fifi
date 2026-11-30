@@ -1409,3 +1409,84 @@ fn the_dense_ffn_gate_element_pins_the_quantized_dot() {
         gate[at]
     );
 }
+
+#[test]
+fn stateful_cpu_reference_and_snapshot_roundtrip_match_full_forward_bit_for_bit() {
+    use crate::family::step::host_state::HostStepState;
+
+    fn kv_f32(key: &str, value: f32) -> Vec<u8> {
+        let mut out = string(key);
+        out.extend_from_slice(&6u32.to_le_bytes()); // f32
+        out.extend_from_slice(&value.to_le_bytes());
+        out
+    }
+    fn kv_bool(key: &str, value: bool) -> Vec<u8> {
+        let mut out = string(key);
+        out.extend_from_slice(&7u32.to_le_bytes()); // bool
+        out.push(u8::from(value));
+        out
+    }
+
+    let mut spec = tiny_spec();
+    spec.heads = 8;
+    spec.v_head = 64;
+    spec.key_mla = 128;
+    spec.k_head = 64;
+    let mut kvs = metadata(spec, "raon1");
+    kvs.extend([
+        kv_u32("raon1.expert_gating_func", 2),
+        kv_f32("raon1.expert_weights_scale", 1.0),
+        kv_u32(
+            "raon1.rope.dimension_count",
+            (spec.kv_a_width - spec.kv_latent) as u32,
+        ),
+        kv_f32("raon1.attention.layer_norm_rms_epsilon", 1e-5),
+        kv_f32("raon1.attention.latent_norm_rms_epsilon", 1e-5),
+        kv_f32("raon1.hyper_connection.epsilon", 1e-5),
+        kv_f32("raon1.hyper_connection.magnitude", 1.0),
+        kv_f32("raon1.activation.situ_beta", 1.0),
+        kv_f32("raon1.activation.situ_linear_beta", 1.0),
+        kv_bool("raon1.expert_weights_norm", true),
+        kv_f32("raon1.kda.gate_lower_bound", -5.0),
+    ]);
+    let path = temp_path("stateful-ref");
+    std::fs::write(&path, gguf_file(&kvs, &file_tensors(spec))).unwrap();
+    let model = open_with_spec(&path, None, spec).expect("open tiny raon1");
+    let _ = std::fs::remove_file(&path);
+
+    let seq = [1u32, 7, 13, 29, 41, 53];
+    let mut full_logits = Vec::new();
+    reference::forward(&model, &seq, &mut |name, data| {
+        if name == "result_output" {
+            full_logits = data.to_vec();
+        }
+    })
+    .expect("full forward");
+    assert_eq!(full_logits.len(), spec.vocab as usize);
+
+    let layout = reference::canonical_cpu_state_layout(spec, 16).expect("cpu layout");
+    assert_eq!(layout.recurrent().slots, 2);
+    assert_eq!(layout.attention().len(), 1);
+    assert!(layout.attention()[0].is_single_plane());
+
+    // Feed [0..3], export a canonical `step-state-v2` snapshot, import into a fresh HostStepState,
+    // then feed [3..5] and [5..6]: final logits must match full-sequence `forward` bit-for-bit!
+    let mut st1 = HostStepState::new(layout.clone()).expect("st1");
+    let _ = reference::forward_with_state(&model, &mut st1, &seq[..3], &mut |_, _| {})
+        .expect("chunk 1");
+    assert_eq!(st1.fed(), 3);
+    let snap = st1.export_snapshot().expect("export snapshot");
+    assert_eq!(snap.shape().record_role_kind(), "deltanet");
+
+    let mut st2 = HostStepState::new(layout).expect("st2");
+    st2.import_snapshot(&snap).expect("import snapshot");
+    let _ = reference::forward_with_state(&model, &mut st2, &seq[3..5], &mut |_, _| {})
+        .expect("chunk 2");
+    let resumed_logits = reference::forward_with_state(&model, &mut st2, &seq[5..], &mut |_, _| {})
+        .expect("chunk 3");
+    assert_eq!(st2.fed(), seq.len());
+    assert_eq!(
+        resumed_logits, full_logits,
+        "stateful snapshot-resumed CPU Raon-1 must be bit-identical"
+    );
+}

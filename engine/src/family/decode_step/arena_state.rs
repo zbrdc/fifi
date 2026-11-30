@@ -112,6 +112,12 @@ fn refuse(detail: String) -> EngError {
     EngError::BadRequest(format!("arena state plan: {detail}"))
 }
 
+#[allow(unused_imports)]
+pub(crate) use crate::family::step::snapshot::{
+    HOST_PLE_HEADER_BYTES, HOST_PLE_MAX_HISTORY, host_ple_tail_bytes, pack_host_ple_tail,
+    pack_resume_ple_parts, unpack_host_ple_tail, unpack_resume_ple_parts,
+};
+
 /// Validated specialist arena state plan backed by canonical [`StepStateLayout`].
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +226,15 @@ impl ArenaStatePlan {
     /// Canonical [`SnapshotShape`] (`step-state-v2`) derived from [`Self::layout`].
     pub(crate) fn snapshot_shape(&self) -> Result<SnapshotShape, EngError> {
         SnapshotShape::from_layout(&self.layout, 0)
+    }
+
+    /// Canonical [`SnapshotShape`] (`step-state-v2`) extended with `tail_bytes` of host-carried
+    /// fixed state (such as Flash-Next's host PLE history and ring mirror).
+    pub(crate) fn snapshot_shape_with_tail(
+        &self,
+        tail_bytes: usize,
+    ) -> Result<SnapshotShape, EngError> {
+        self.snapshot_shape()?.with_extra_fixed_tail(tail_bytes)
     }
 
     /// Tensor descriptors for `CudaContext::arena`, in slot order.
@@ -413,13 +428,25 @@ impl ArenaStatePlan {
         stream: &DeviceStream,
         fed: usize,
     ) -> Result<StateSnapshot, EngError> {
+        self.export_snapshot_with_tail(arena, stream, fed, &[])
+    }
+
+    /// Exports a canonical [`StateSnapshot`] (`step-state-v2`) at `fed` committed positions from
+    /// `arena` on `stream`, appending `tail` at the end of `PartKind::ExtraFixed`.
+    pub(crate) fn export_snapshot_with_tail(
+        &self,
+        arena: &DeviceArena,
+        stream: &DeviceStream,
+        fed: usize,
+        tail: &[u8],
+    ) -> Result<StateSnapshot, EngError> {
         if fed > self.positions() {
             return Err(refuse(format!(
                 "snapshot fed {fed} exceeds capacity {}",
                 self.positions()
             )));
         }
-        let shape = self.snapshot_shape()?;
+        let shape = self.snapshot_shape_with_tail(tail.len())?;
         let total = shape.bytes(fed)?;
         let mut buf = vec![0u8; total];
         let mut cursor = 0usize;
@@ -446,7 +473,7 @@ impl ArenaStatePlan {
                 cursor += bytes;
             }
         }
-        // 3. Auxiliary fixed rings: QSA raw-key rings in layer order, then PleRing (`PartKind::ExtraFixed`).
+        // 3. Auxiliary fixed rings: QSA raw-key rings in layer order, device PleRing, then host tail (`PartKind::ExtraFixed`).
         for (layer, kind) in self.layers.iter().enumerate() {
             if *kind == AttentionKind::Qsa {
                 let range = self.tensor_range(arena, ArenaStateSlot::QsaRawRing(layer))?;
@@ -464,6 +491,10 @@ impl ArenaStatePlan {
                 .buffer()
                 .read_at(stream, range.offset(), &mut buf[cursor..cursor + bytes])?;
             cursor += bytes;
+        }
+        if !tail.is_empty() {
+            buf[cursor..cursor + tail.len()].copy_from_slice(tail);
+            cursor += tail.len();
         }
         // 4. QSA position planes (`0..fed`) and pooled indexer keys (`0..ceil(fed / ratio)`).
         let mut attn_idx = 0usize;
@@ -522,7 +553,20 @@ impl ArenaStatePlan {
         stream: &DeviceStream,
         snap: &StateSnapshot,
     ) -> Result<usize, EngError> {
-        let expected_shape = self.snapshot_shape()?;
+        self.import_snapshot_with_tail(arena, stream, snap, 0)
+            .map(|(fed, _)| fed)
+    }
+
+    /// Imports a canonical [`StateSnapshot`] (`step-state-v2`) carrying `tail_bytes` of host fixed
+    /// state into `arena` on `stream` and zeroes `Words`, returning `(snap.fed(), host_tail)`.
+    pub(crate) fn import_snapshot_with_tail<'a>(
+        &self,
+        arena: &DeviceArena,
+        stream: &DeviceStream,
+        snap: &'a StateSnapshot,
+        tail_bytes: usize,
+    ) -> Result<(usize, &'a [u8]), EngError> {
+        let expected_shape = self.snapshot_shape_with_tail(tail_bytes)?;
         if snap.shape() != &expected_shape {
             return Err(refuse(
                 "snapshot shape does not match arena state layout".to_owned(),
@@ -576,6 +620,8 @@ impl ArenaStatePlan {
                 .write_at(stream, range.offset(), &data[cursor..cursor + bytes])?;
             cursor += bytes;
         }
+        let tail = &data[cursor..cursor + tail_bytes];
+        cursor += tail_bytes;
         let mut attn_idx = 0usize;
         for (layer, kind) in self.layers.iter().enumerate() {
             if *kind == AttentionKind::Qsa {
@@ -622,6 +668,6 @@ impl ArenaStatePlan {
         }
         debug_assert_eq!(cursor, data.len());
         self.write_slot(arena, stream, ArenaStateSlot::Words, &[0u8; WORDS_BYTES])?;
-        Ok(fed)
+        Ok((fed, tail))
     }
 }

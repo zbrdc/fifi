@@ -176,7 +176,9 @@ impl SnapshotShape {
             .extra_fixed()
             .bytes
             .checked_add(layout.qsa_raw_rings_bytes())
-            .ok_or_else(|| EngError::MemoryPlan("step state snapshot extra fixed overflows".into()))?;
+            .ok_or_else(|| {
+                EngError::MemoryPlan("step state snapshot extra fixed overflows".into())
+            })?;
         let extra_fixed = (extra_bytes > 0).then_some(extra_bytes);
         let mut visits = Vec::with_capacity(layout.attention().len());
         for (slot, visit) in layout.attention().iter().enumerate() {
@@ -289,6 +291,22 @@ impl SnapshotShape {
     pub(crate) fn with_position_encoding(mut self, encoding: PositionEncoding) -> Self {
         self.position_encoding = Some(encoding);
         self
+    }
+
+    /// Appends `tail_bytes` of host-carried fixed state (such as Flash-Next's host PLE history and
+    /// ring mirror) onto [`Self::extra_fixed`].
+    pub(crate) fn with_extra_fixed_tail(mut self, tail_bytes: usize) -> Result<Self, EngError> {
+        if tail_bytes > 0 {
+            let next = self
+                .extra_fixed
+                .unwrap_or(0)
+                .checked_add(tail_bytes)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("step state snapshot extra fixed tail overflows".into())
+                })?;
+            self.extra_fixed = Some(next);
+        }
+        Ok(self)
     }
 
     /// Whether this shape carries any non-pageable recurrent or auxiliary fixed state.
@@ -719,4 +737,121 @@ impl StateSnapshot {
     pub(crate) fn buffer(&self) -> &[u8] {
         &self.data
     }
+}
+
+/// Maximum token history length carried by a 3-gram host PLE state (`ngram - 1`).
+pub(crate) const HOST_PLE_MAX_HISTORY: usize = 2;
+
+/// Fixed 12-byte header (`[len_u32_le, tok0_u32_le, tok1_u32_le]`) prepended before the host PLE
+/// `f32` ring mirror inside [`SnapshotShape::extra_fixed`].
+pub(crate) const HOST_PLE_HEADER_BYTES: usize = (1 + HOST_PLE_MAX_HISTORY) * 4;
+
+/// Fixed byte length of a serialized host PLE `(history, ring)` trailer for `ring_len` `f32`s.
+pub(crate) fn host_ple_tail_bytes(ring_len: usize) -> Result<usize, EngError> {
+    ring_len
+        .checked_mul(4)
+        .and_then(|b| b.checked_add(HOST_PLE_HEADER_BYTES))
+        .ok_or_else(|| EngError::MemoryPlan("host PLE snapshot trailer overflows".to_owned()))
+}
+
+/// Packs a host PLE `(history, ring)` pair into a fixed-length little-endian trailer.
+pub(crate) fn pack_host_ple_tail(history: &[u32], ring: &[f32]) -> Result<Vec<u8>, EngError> {
+    if history.len() > HOST_PLE_MAX_HISTORY {
+        return Err(EngError::Checkpoint(format!(
+            "host PLE history length {} exceeds maximum {}",
+            history.len(),
+            HOST_PLE_MAX_HISTORY
+        )));
+    }
+    let total = host_ple_tail_bytes(ring.len())?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&(history.len() as u32).to_le_bytes());
+    for idx in 0..HOST_PLE_MAX_HISTORY {
+        let tok = history.get(idx).copied().unwrap_or(0);
+        out.extend_from_slice(&tok.to_le_bytes());
+    }
+    for &val in ring {
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), total);
+    Ok(out)
+}
+
+/// Unpacks a host PLE `(history, ring)` trailer produced by [`pack_host_ple_tail`], rejecting
+/// malformed lengths, out-of-range history counts, or non-finite ring values fail-closed.
+pub(crate) fn unpack_host_ple_tail(
+    bytes: &[u8],
+    expected_ring_len: usize,
+) -> Result<(Vec<u32>, Vec<f32>), EngError> {
+    let want = host_ple_tail_bytes(expected_ring_len)?;
+    if bytes.len() != want {
+        return Err(EngError::Checkpoint(format!(
+            "host PLE snapshot trailer holds {} B, expected {want} B",
+            bytes.len()
+        )));
+    }
+    let words = bytes.as_chunks::<4>().0;
+    let hist_len = u32::from_le_bytes(words[0]) as usize;
+    if hist_len > HOST_PLE_MAX_HISTORY {
+        return Err(EngError::Checkpoint(format!(
+            "host PLE snapshot history length {hist_len} exceeds {HOST_PLE_MAX_HISTORY}"
+        )));
+    }
+    let history: Vec<u32> = words[1..1 + hist_len]
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
+    let mut ring = Vec::with_capacity(expected_ring_len);
+    for raw in &words[1 + HOST_PLE_MAX_HISTORY..] {
+        let val = f32::from_le_bytes(*raw);
+        if !val.is_finite() {
+            return Err(EngError::Checkpoint(
+                "host PLE snapshot ring contains non-finite f32".to_owned(),
+            ));
+        }
+        ring.push(val);
+    }
+    Ok((history, ring))
+}
+
+/// Encodes in-memory `(history, ring)` PLE slices into raw little-endian `(Vec<u8>, Vec<u8>)`
+/// parts with zero header overhead (`Kept::bytes() == ResumeSnapshot::host_bytes()`).
+pub(crate) fn pack_resume_ple_parts(history: &[u32], ring: &[f32]) -> (Vec<u8>, Vec<u8>) {
+    let mut hist_bytes = Vec::with_capacity(history.len() * 4);
+    for &tok in history {
+        hist_bytes.extend_from_slice(&tok.to_le_bytes());
+    }
+    let mut ring_bytes = Vec::with_capacity(ring.len() * 4);
+    for &val in ring {
+        ring_bytes.extend_from_slice(&val.to_le_bytes());
+    }
+    (hist_bytes, ring_bytes)
+}
+
+/// Decodes in-memory `(history, ring)` PLE parts encoded by [`pack_resume_ple_parts`].
+pub(crate) fn unpack_resume_ple_parts(
+    hist_raw: &[u8],
+    ring_raw: &[u8],
+) -> Result<(Vec<u32>, Vec<f32>), EngError> {
+    if !hist_raw.len().is_multiple_of(4) || !ring_raw.len().is_multiple_of(4) {
+        return Err(EngError::Checkpoint(
+            "Flash-Next resume PLE buffers are not 4-byte aligned".to_string(),
+        ));
+    }
+    let history = hist_raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
+    let ring = ring_raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect();
+    Ok((history, ring))
 }

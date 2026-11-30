@@ -179,6 +179,7 @@ impl Drop for BuildGuard {
 /// state stays `Loading` until the executor exists.
 pub(in super::super) fn start(
     settings: &FlashSettings,
+    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     let cuda = settings.cuda.as_ref().ok_or_else(|| {
@@ -219,6 +220,7 @@ pub(in super::super) fn start(
             announce,
             rules,
             identity,
+            kv_cache.as_ref(),
             prefill_chunk as u32,
             guard,
         )
@@ -446,6 +448,7 @@ fn make(
     announce: Option<std::sync::mpsc::SyncSender<Announcement<u32>>>,
     rules: CudaRules,
     identity: PrefixIdentity,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
     prefill_chunk: u32,
     guard: BuildGuard,
 ) -> Result<(FlashCudaExecutor<StepDriver>, DecodeSession), EngError> {
@@ -460,7 +463,7 @@ fn make(
     );
     announce_failure(&driver, announce.as_ref());
     let (driver, placement) = driver?;
-    let (executor, session) = FlashCudaExecutor::open(driver, rules, identity)?;
+    let (executor, session) = FlashCudaExecutor::open_with_disk(driver, rules, identity, kv_cache)?;
     Ok((executor.with_expert_placement(placement), session))
 }
 
@@ -1473,6 +1476,34 @@ impl ResumesState for StepDriver {
         match self {
             Self::Token(driver) => driver.restore_resume(snapshot),
             Self::Chunk(driver) => driver.restore_resume(snapshot),
+        }
+    }
+
+    fn snapshot_shape(
+        &self,
+    ) -> Option<Result<crate::family::step::snapshot::SnapshotShape, EngError>> {
+        match self {
+            Self::Token(driver) => driver.snapshot_shape(),
+            Self::Chunk(driver) => driver.snapshot_shape(),
+        }
+    }
+
+    fn export_full_snapshot(
+        &self,
+    ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError> {
+        match self {
+            Self::Token(driver) => driver.export_full_snapshot(),
+            Self::Chunk(driver) => driver.export_full_snapshot(),
+        }
+    }
+
+    fn import_full_snapshot(
+        &mut self,
+        snap: &crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<(), EngError> {
+        match self {
+            Self::Token(driver) => driver.import_full_snapshot(snap),
+            Self::Chunk(driver) => driver.import_full_snapshot(snap),
         }
     }
 }

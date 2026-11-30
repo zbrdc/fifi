@@ -297,6 +297,36 @@ impl StateIo for GgufDevice {
     fn write_fixed_state(&mut self, parts: &[(StateSlot, Vec<u8>)]) -> Result<(), EngError> {
         self.owner.step_mut().step.write_fixed_state(parts)
     }
+
+    fn device_snapshot_shape(
+        &self,
+        tail_bytes: usize,
+    ) -> Option<Result<crate::family::step::snapshot::SnapshotShape, EngError>> {
+        Some(self.owner.step().step.snapshot_shape_with_tail(tail_bytes))
+    }
+
+    fn export_device_snapshot(
+        &self,
+        fed: usize,
+        tail: &[u8],
+    ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError> {
+        self.owner
+            .step()
+            .step
+            .export_snapshot_with_tail(fed, tail)
+            .map(Some)
+    }
+
+    fn import_device_snapshot<'s>(
+        &mut self,
+        snap: &'s crate::family::step::snapshot::StateSnapshot,
+        tail_bytes: usize,
+    ) -> Result<(usize, &'s [u8]), EngError> {
+        self.owner
+            .step_mut()
+            .step
+            .import_snapshot_with_tail(snap, tail_bytes)
+    }
 }
 
 /// The residual stream after each layer of the tokens a test runs, for the device-against-host

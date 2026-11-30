@@ -53,43 +53,12 @@ impl NemotronState {
         })
     }
 
-    /// Estimates the tensor storage allocated by `new` without allocating state tensors.
+    /// Estimates the tensor storage allocated by `new` without allocating state tensors, backed by
+    /// the canonical [`crate::family::step::layout::StepStateLayout`].
     pub fn planned_bytes(spec: &NemotronExecSpec, context_capacity: u32) -> Result<u64, EngError> {
-        if context_capacity == 0 || context_capacity > spec.geometry.max_position_embeddings {
-            return Err(invalid(
-                "context capacity must be positive and within model context",
-            ));
-        }
-        let m = spec.mamba;
-        let g = spec.geometry;
-        let mut bytes = 0u64;
-        // Check the entire session extent before allocating any of its tensors.
-        for kind in &spec.blocks {
-            let shapes = match kind {
-                // Mamba stores the full convolution window, unlike DeltaNet's kernel-1 ring.
-                NemotronBlockKind::Mamba => vec![
-                    vec![spec.conv_dim()?, m.conv_kernel],
-                    vec![m.heads, m.head_dim, m.state_size],
-                ],
-                // Incremental KV: the projected key/value caches
-                // (2 x [capacity, kv_width]) are allocated by the stack, not
-                // the state; the session budget still accounts for them.
-                NemotronBlockKind::Attention => vec![
-                    vec![context_capacity, g.num_key_value_heads * g.head_dim],
-                    vec![context_capacity, g.num_key_value_heads * g.head_dim],
-                ],
-                NemotronBlockKind::Moe => vec![],
-            };
-            for shape in shapes {
-                bytes = bytes
-                    .checked_add(byte_len(&shape)? as u64)
-                    .ok_or_else(|| invalid("state bytes overflow"))?;
-            }
-        }
-        if bytes > isize::MAX as u64 {
-            return Err(invalid("session allocation exceeds host limits"));
-        }
-        Ok(bytes)
+        spec.canonical_state_layout(context_capacity)?
+            .standalone_bytes()
+            .map_err(|e| invalid(&format!("{e:?}")))
     }
 
     pub fn position(&self) -> u32 {
@@ -110,6 +79,62 @@ impl NemotronState {
             _ => None,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn sync_mamba_into(
+        &self,
+        host: &mut crate::family::step::host_state::HostStepState,
+    ) -> Result<(), EngError> {
+        let mut slot = 0usize;
+        for block in &self.blocks {
+            if let BlockState::Mamba { conv, ssm } = block {
+                let (ring, rec) = host
+                    .recurrent_slot_mut(slot)
+                    .ok_or_else(|| invalid("missing Mamba recurrent slot"))?;
+                copy_tensor_f32(conv, ring)?;
+                copy_tensor_f32(ssm, rec)?;
+                slot += 1;
+            }
+        }
+        host.set_fed(self.position as usize)
+            .map_err(|e| invalid(&format!("{e:?}")))
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_mamba_from(
+        &mut self,
+        host: &crate::family::step::host_state::HostStepState,
+    ) -> Result<(), EngError> {
+        let m = self.spec.mamba;
+        let conv_dim = self.spec.conv_dim()?;
+        let mut slot = 0usize;
+        for block in &mut self.blocks {
+            if let BlockState::Mamba { conv, ssm } = block {
+                let (ring, rec) = host
+                    .recurrent_slot(slot)
+                    .ok_or_else(|| invalid("missing Mamba recurrent slot"))?;
+                *conv = super::tensor(&[conv_dim, m.conv_kernel], ring)?;
+                *ssm = super::tensor(&[m.heads, m.head_dim, m.state_size], rec)?;
+                slot += 1;
+            }
+        }
+        self.position = u32::try_from(host.fed()).map_err(|_| invalid("position overflow"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn copy_tensor_f32(tensor: &Tensor, dst: &mut [f32]) -> Result<(), EngError> {
+    let bytes = tensor
+        .host_bytes()
+        .ok_or_else(|| invalid("Mamba state tensor is not host-backed"))?;
+    if bytes.len() != dst.len() * 4 {
+        return Err(invalid("Mamba state tensor byte count mismatch"));
+    }
+    for (slot, chunk) in dst.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *slot = f32::from_le_bytes(*chunk);
+    }
+    Ok(())
 }
 
 fn zeros(shape: &[u32]) -> Result<Tensor, EngError> {

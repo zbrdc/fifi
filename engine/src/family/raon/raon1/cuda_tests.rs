@@ -1685,8 +1685,14 @@ fn raon1_state_snapshot_equivalence_graph_replay_and_grow() {
             }
         }
     }
-    assert_eq!(key_planes, 7, "Raon-1 must export 7 single-plane MLA caches");
-    assert_eq!(val_planes, 0, "MLA single-plane caches have no separate V plane");
+    assert_eq!(
+        key_planes, 7,
+        "Raon-1 must export 7 single-plane MLA caches"
+    );
+    assert_eq!(
+        val_planes, 0,
+        "MLA single-plane caches have no separate V plane"
+    );
     assert_eq!(kv_bytes, PREFIX * 8_064, "exact MLA bytes (8,064 B/pos)");
     assert_eq!(
         snap.payload_bytes() as usize,
@@ -1871,12 +1877,11 @@ fn raon1_nvme_cross_restart_corrupt_fallback_and_ttft_qual() {
     // Deterministic prompt of `ctx_tokens + DELTA_TOKENS` tokens.
     let all_tokens = synthetic_tokens(ctx_tokens + DELTA_TOKENS);
     let save_key = &all_tokens[..ctx_tokens];
-    let cache_rows = (ctx_tokens + DELTA_TOKENS + GEN_TOKENS as usize + 256)
-        .next_multiple_of(256);
+    let cache_rows = (ctx_tokens + DELTA_TOKENS + GEN_TOKENS as usize + 256).next_multiple_of(256);
 
     let open_exec = || {
-        let model = Raon1Device::load(&path, Some(cache_rows), &mut |_| {})
-            .expect("load Raon1Device");
+        let model =
+            Raon1Device::load(&path, Some(cache_rows), &mut |_| {}).expect("load Raon1Device");
         let (cells, header, pos_enc) = (
             model.cells(),
             model.weights_header().clone(),
@@ -2048,7 +2053,12 @@ fn raon1_nvme_cross_restart_corrupt_fallback_and_ttft_qual() {
             stats.promotions >= 1,
             "expected >= 1 NVMe promotion on restart, got {stats:?}"
         );
-        (restore_ms, delta_prefill_ms, restored_ttft_ms, graph_replayed)
+        (
+            restore_ms,
+            delta_prefill_ms,
+            restored_ttft_ms,
+            graph_replayed,
+        )
     };
 
     // -------------------------------------------------------------------------
@@ -2552,8 +2562,8 @@ fn raon1_pooled_concurrent_nvme_restore_and_itl_qual() {
     let prompt_a = reuse_ids(PROMPT_A_LEN, 777, vocab);
 
     // Reserve pool ceiling large enough for Session A (1,024 cells) + Session B (ctx + delta + gen).
-    let serial_cells = (ctx_tokens + DELTA_TOKENS + GEN_B_TOKENS as usize + 256)
-        .next_multiple_of(256);
+    let serial_cells =
+        (ctx_tokens + DELTA_TOKENS + GEN_B_TOKENS as usize + 256).next_multiple_of(256);
     let pooled_ceiling = (ctx_tokens + 4_096).next_multiple_of(1_024);
 
     let pct = |samples: &[f64], p: f64| -> f64 {
@@ -2676,7 +2686,9 @@ fn raon1_pooled_concurrent_nvme_restore_and_itl_qual() {
     let mut golden_a = Vec::with_capacity(BASELINE_ITL_TOKENS as usize);
     for idx in 0..BASELINE_ITL_TOKENS {
         let t0 = Instant::now();
-        let batch = exec.decode(&mut st_a, &mut ga_base).expect("baseline dec A");
+        let batch = exec
+            .decode(&mut st_a, &mut ga_base)
+            .expect("baseline dec A");
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         // Skip first 2 warmup steps (step 1 eager, step 2 graph capture) when measuring steady ITL.
         if idx >= 2 {
@@ -2726,7 +2738,9 @@ fn raon1_pooled_concurrent_nvme_restore_and_itl_qual() {
     while !promoted {
         if !a_finished && concurrent_a_tokens.len() < CONCURRENT_A_MAX_TOKENS as usize {
             let t0 = Instant::now();
-            let batch = exec.decode(&mut st_a, &mut ga_conc).expect("nvme-overlap dec A");
+            let batch = exec
+                .decode(&mut st_a, &mut ga_conc)
+                .expect("nvme-overlap dec A");
             nvme_read_itls.push(t0.elapsed().as_secs_f64() * 1000.0);
             concurrent_a_tokens.extend(batch.tokens);
             if batch.finish.is_some() {
@@ -2763,7 +2777,9 @@ fn raon1_pooled_concurrent_nvme_restore_and_itl_qual() {
             .expect("step_async_h2d_restore B");
         if !a_finished && concurrent_a_tokens.len() < CONCURRENT_A_MAX_TOKENS as usize {
             let t0 = Instant::now();
-            let batch = exec.decode(&mut st_a, &mut ga_conc).expect("h2d-overlap dec A");
+            let batch = exec
+                .decode(&mut st_a, &mut ga_conc)
+                .expect("h2d-overlap dec A");
             h2d_itls.push(t0.elapsed().as_secs_f64() * 1000.0);
             concurrent_a_tokens.extend(batch.tokens);
             if batch.finish.is_some() {
@@ -2832,7 +2848,9 @@ fn raon1_pooled_concurrent_nvme_restore_and_itl_qual() {
     // Verify Session A still decodes cleanly after C's aborted H2D restore.
     if !a_finished && concurrent_a_tokens.len() < BASELINE_ITL_TOKENS as usize {
         while concurrent_a_tokens.len() < BASELINE_ITL_TOKENS as usize {
-            let batch = exec.decode(&mut st_a, &mut ga_conc).expect("post-abort dec A");
+            let batch = exec
+                .decode(&mut st_a, &mut ga_conc)
+                .expect("post-abort dec A");
             concurrent_a_tokens.extend(batch.tokens);
             if batch.finish.is_some() {
                 break;
@@ -3052,7 +3070,10 @@ fn raon1_pooled_bounded_vram_pressure_and_admission_qual() {
             !exec.can_admit_session(),
             "can_admit_session must report false when 4096/4096 cells are leased"
         );
-        let err = exec.new_session().err().expect("3rd session must be refused");
+        let err = exec
+            .new_session()
+            .err()
+            .expect("3rd session must be refused");
         assert!(
             matches!(err, EngError::MemoryPlan(_)),
             "expected MemoryPlan refusal under full pool, got {err:?}"
@@ -3064,7 +3085,10 @@ fn raon1_pooled_bounded_vram_pressure_and_admission_qual() {
             let batch = exec.decode(&mut s1, &mut gb).expect("finish B");
             out_b.extend(batch.tokens);
         }
-        assert_eq!(out_b, golden_b, "Session B diverged under tight pool pressure");
+        assert_eq!(
+            out_b, golden_b,
+            "Session B diverged under tight pool pressure"
+        );
         exec.park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &AtomicBool::new(false))
             .expect("park idle B (Off-mode idle reclaim)");
 
@@ -3098,7 +3122,10 @@ fn raon1_pooled_bounded_vram_pressure_and_admission_qual() {
             out_a, golden_a,
             "active Session A diverged across refused admission and idle reclaim of B"
         );
-        assert_eq!(out_c, golden_c, "reclaimed Session C diverged from solo golden");
+        assert_eq!(
+            out_c, golden_c,
+            "reclaimed Session C diverged from solo golden"
+        );
 
         // Drop B and C, cancel/reset A, and prove full 4,096-cell baseline capacity recovered!
         drop(s2);
@@ -3128,11 +3155,14 @@ fn raon1_pooled_bounded_vram_pressure_and_admission_qual() {
     // Over-ceiling prompt (4,097 > 4,096) must be refused BEFORE streaming any token.
     {
         let over = reuse_ids(TIGHT_CEILING + 1, 900, vocab);
-        let generation =
-            GenerationState::new(IncrementalDecoder::new(started.bundle.tokenizer()))
-                .with_max_tokens(4);
+        let generation = GenerationState::new(IncrementalDecoder::new(started.bundle.tokenizer()))
+            .with_max_tokens(4);
         let (job, mut handle) = Job::new(over, generation).expect("over job");
-        started.engine.handle().try_submit(job).expect("submit over");
+        started
+            .engine
+            .handle()
+            .try_submit(job)
+            .expect("submit over");
         let mut saw_batch = false;
         let mut saw_refusal = false;
         while let Some(ev) = handle.events.blocking_recv() {
@@ -3150,7 +3180,10 @@ fn raon1_pooled_bounded_vram_pressure_and_admission_qual() {
             }
         }
         assert!(!saw_batch, "over-ceiling prompt must never stream tokens");
-        assert!(saw_refusal, "over-ceiling prompt must be refused pre-stream");
+        assert!(
+            saw_refusal,
+            "over-ceiling prompt must be refused pre-stream"
+        );
     }
 
     // Submit 3 competing 1,400-token jobs simultaneously onto the 4,096-cell pooled engine:
@@ -3279,8 +3312,8 @@ fn raon1_pooled_repeated_256k_restore_cancel_reuse_stress() {
     let save_key_b = &prompt_b[..ctx_tokens];
     let prompt_a = reuse_ids(PROMPT_A_LEN, 888, vocab);
 
-    let serial_cells = (ctx_tokens + DELTA_TOKENS + GEN_B_TOKENS as usize + 256)
-        .next_multiple_of(256);
+    let serial_cells =
+        (ctx_tokens + DELTA_TOKENS + GEN_B_TOKENS as usize + 256).next_multiple_of(256);
     let pooled_ceiling = (ctx_tokens + 4_096).next_multiple_of(1_024);
 
     let rss_mib = || -> f64 {
@@ -3659,7 +3692,9 @@ fn raon1_pooled_repeated_256k_restore_cancel_reuse_stress() {
     }
 
     // Assert bounded VRAM drift between cycle 1 and final cycle (<= 64 MiB tolerance for driver).
-    let first_vram = cycle_reports[0]["free_vram_after_mib"].as_u64().unwrap_or(0);
+    let first_vram = cycle_reports[0]["free_vram_after_mib"]
+        .as_u64()
+        .unwrap_or(0);
     let last_vram = cycle_reports[cycles - 1]["free_vram_after_mib"]
         .as_u64()
         .unwrap_or(0);
@@ -3682,7 +3717,9 @@ fn raon1_pooled_repeated_256k_restore_cancel_reuse_stress() {
         snap_bytes as f64 / (1024.0 * 1024.0),
         pct(&baseline_itls, 0.99),
         baseline_itls.len(),
-        cycle_reports[cycles - 1]["rss_after_mib"].as_f64().unwrap_or(0.0),
+        cycle_reports[cycles - 1]["rss_after_mib"]
+            .as_f64()
+            .unwrap_or(0.0),
         free_before as f64 / (1024.0 * 1024.0 * 1024.0),
         free_after as f64 / (1024.0 * 1024.0 * 1024.0),
     );
@@ -3706,5 +3743,222 @@ fn raon1_pooled_repeated_256k_restore_cancel_reuse_stress() {
         std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap())
             .expect("write raon1 stress report");
         eprintln!("wrote raon1 stress report to {out_path}");
+    }
+}
+
+/// Live multi-length NVMe restore cost-gate sweep on Raon-1 (`raon-1-mini-preview-Q4_K_M.gguf`)
+/// across short (`2,048` cached / `2,304` prompt), medium (`4,096` cached / `4,352` prompt), and
+/// long (`8,192` cached / `8,448` prompt) prefixes: records predicted vs. actual `T_restore`,
+/// `T_delta_prefill`, and `T_cold_prefill` alongside gate vs. ground-truth decisions.
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn raon1_measure_nvme_cost_gate_short_medium_long() {
+    use super::cuda::{CHUNK, Raon1Device};
+    use super::serve::FAMILY;
+    use crate::family::executor::{ExecutorOps, GenerationState, SerialDecode};
+    use crate::family::kv_disk::KvCacheSettings;
+    use crate::family::session::{DecodeSession, SaveKind};
+    use crate::family::step::state_disk::{
+        begin_cost_gate_trace_for_test, set_cost_gate_override_for_test,
+        take_cost_gate_trace_for_test,
+    };
+    use crate::family::step::stepper::{DeviceStepper, serial_reuse_gguf_disk};
+    use crate::tokenizer::IncrementalDecoder;
+    use crate::tokenizer::gguf::bundle_from_gguf;
+    use std::time::Instant;
+
+    let path = model_path();
+    require_device("raon1_measure_nvme_cost_gate_short_medium_long");
+    set_cost_gate_override_for_test(None);
+
+    let bundle = bundle_from_gguf(&path).expect("raon1 gguf bundle");
+    let tok = bundle.tokenizer();
+    let text_id = *bundle.identity();
+    let eos = bundle.eos_token_ids().to_vec();
+    let vocab = bundle.vocab_size() as usize;
+
+    let kv_tmp = tempfile::tempdir().expect("kv tempdir");
+    let kv_dir = kv_tmp.path().join("kv");
+    let kv_cfg = KvCacheSettings {
+        enabled: Some(true),
+        dir: Some(kv_dir),
+        quota_bytes: Some(4 << 30),
+    };
+
+    const CONTEXT: usize = 9_216;
+    const DELTA: usize = 256;
+    const CASES: [(usize, u32, &str); 3] = [
+        (2_048, 101, "short"),
+        (4_096, 202, "medium"),
+        (8_192, 303, "long"),
+    ];
+
+    let model = Raon1Device::load(&path, Some(CONTEXT), &mut |_| {}).expect("load Raon1Device");
+    let (cells, header, pos_enc) = (
+        model.cells(),
+        model.weights_header().clone(),
+        model.position_encoding(),
+    );
+    let shape = model.step_state().0.snapshot_shape();
+    let (mut exec, mut st) = serial_reuse_gguf_disk(
+        model,
+        eos,
+        vocab,
+        cells,
+        CHUNK,
+        FAMILY,
+        "step.raon1",
+        Some(&kv_cfg),
+        true,
+        &path,
+        &header,
+        &text_id,
+        &pos_enc,
+        format!(
+            "raon1-cuda-f16-mla; {}",
+            crate::kernels::cuda::numeric_switches()
+        ),
+    )
+    .expect("serial_reuse_gguf_disk");
+
+    let feed_chunked = |exec: &mut SerialDecode<DeviceStepper<Raon1Device>>,
+                        st: &mut DecodeSession,
+                        slice: &[u32]| {
+        for chunk in slice.chunks(CHUNK) {
+            exec.prefill(st, chunk).expect("prefill chunk");
+        }
+    };
+    let decode_4 =
+        |exec: &mut SerialDecode<DeviceStepper<Raon1Device>>, st: &mut DecodeSession| -> Vec<u32> {
+            let mut g = GenerationState::new(IncrementalDecoder::new(tok)).with_max_tokens(4);
+            let mut out = Vec::new();
+            loop {
+                let b = exec.decode(st, &mut g).expect("decode");
+                out.extend(b.tokens);
+                if b.finish.is_some() {
+                    break;
+                }
+            }
+            out
+        };
+
+    // Warmup + calibrate `StepDiskTier` (`2,048` cached + `256` delta on seed `909`).
+    let cal = reuse_ids(2_048 + DELTA, 909, vocab);
+    exec.reset(&mut st).unwrap();
+    feed_chunked(&mut exec, &mut st, &cal[..2_048]);
+    assert!(
+        exec.save_prefix(&st, &cal[..2_048], SaveKind::Block)
+            .unwrap()
+    );
+    exec.background_drain();
+    exec.clear_ram_store_for_test();
+    exec.reset(&mut st).unwrap();
+    let cal_reused = exec.restore_prefix(&mut st, &cal).unwrap();
+    assert_eq!(cal_reused, 2_048);
+    feed_chunked(&mut exec, &mut st, &cal[cal_reused..]);
+    let _ = decode_4(&mut exec, &mut st);
+
+    // Spill all 3 checkpoints (`short`, `medium`, `long`) onto NVMe.
+    let mut prompts = Vec::new();
+    for &(ckpt, seed, _) in &CASES {
+        let p = reuse_ids(ckpt + DELTA, seed, vocab);
+        exec.clear_ram_store_for_test();
+        exec.reset(&mut st).unwrap();
+        feed_chunked(&mut exec, &mut st, &p[..ckpt]);
+        assert!(exec.save_prefix(&st, &p[..ckpt], SaveKind::Block).unwrap());
+        exec.background_drain();
+        prompts.push(p);
+    }
+
+    let mut records = Vec::new();
+    for (&(ckpt, _, label), prompt) in CASES.iter().zip(&prompts) {
+        let snap_bytes = shape.bytes(ckpt - 1).expect("snap bytes");
+
+        // 1. Ground-truth cold prefill (`[0..ckpt]` in `CHUNK` pieces + `[ckpt..]` so chunk splits match).
+        exec.clear_ram_store_for_test();
+        exec.reset(&mut st).unwrap();
+        let tc0 = Instant::now();
+        feed_chunked(&mut exec, &mut st, &prompt[..ckpt]);
+        feed_chunked(&mut exec, &mut st, &prompt[ckpt..]);
+        let actual_cold_ms = tc0.elapsed().as_secs_f64() * 1_000.0;
+        let cold_toks = decode_4(&mut exec, &mut st);
+
+        // 2. Ground-truth NVMe restore + delta prefill (`cost_gate = false`).
+        set_cost_gate_override_for_test(Some(false));
+        exec.clear_ram_store_for_test();
+        exec.reset(&mut st).unwrap();
+        let tr0 = Instant::now();
+        let forced_reused = exec.restore_prefix(&mut st, prompt).unwrap();
+        let actual_restore_ms = tr0.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(forced_reused, ckpt);
+        let td0 = Instant::now();
+        feed_chunked(&mut exec, &mut st, &prompt[forced_reused..]);
+        let actual_delta_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+        let actual_restored_total_ms = actual_restore_ms + actual_delta_ms;
+        let nvme_toks = decode_4(&mut exec, &mut st);
+        assert_eq!(nvme_toks, cold_toks, "Raon-1 {label} greedy parity");
+        set_cost_gate_override_for_test(None);
+
+        // 3. Live cost-gated run (`FIFI_KV_DISK_COST_GATE=1` default) with trace capture!
+        exec.clear_ram_store_for_test();
+        exec.reset(&mut st).unwrap();
+        begin_cost_gate_trace_for_test();
+        let gated_reused = exec.restore_prefix(&mut st, prompt).unwrap();
+        let trace = take_cost_gate_trace_for_test().expect("trace");
+        assert!(
+            trace.decision_count >= 1,
+            "expected calibrated cost gate evaluation"
+        );
+        let (_, cand_len, est) = trace.decisions[0];
+        assert_eq!(cand_len, ckpt);
+        let gate_promoted = gated_reused == ckpt;
+        assert_eq!(gate_promoted, est.favors_restore());
+        let optimal_favors_restore = actual_restored_total_ms <= actual_cold_ms;
+        let decision_correct = gate_promoted == optimal_favors_restore;
+
+        eprintln!(
+            "[raon1/{label}] ckpt={ckpt}/{} ({} B) | pred_restore={:.1}ms pred_delta={:.1}ms pred_tot={:.1}ms vs pred_cold={:.1}ms (gate={}) | actual_restore={:.1}ms actual_delta={:.1}ms actual_tot={:.1}ms vs actual_cold={:.1}ms (optimal={}, correct={})",
+            prompt.len(),
+            snap_bytes,
+            est.restore_ms,
+            est.delta_prefill_ms,
+            est.total_restored_ms(),
+            est.cold_prefill_ms,
+            if gate_promoted { "RESTORE" } else { "COLD" },
+            actual_restore_ms,
+            actual_delta_ms,
+            actual_restored_total_ms,
+            actual_cold_ms,
+            if optimal_favors_restore {
+                "RESTORE"
+            } else {
+                "COLD"
+            },
+            decision_correct,
+        );
+        records.push(serde_json::json!({
+            "family": "raon1_cuda",
+            "bucket": label,
+            "cached_tokens": ckpt,
+            "prompt_tokens": prompt.len(),
+            "snapshot_bytes": snap_bytes,
+            "pred_restore_ms": est.restore_ms,
+            "pred_delta_ms": est.delta_prefill_ms,
+            "pred_restored_total_ms": est.total_restored_ms(),
+            "pred_cold_ms": est.cold_prefill_ms,
+            "actual_restore_ms": actual_restore_ms,
+            "actual_delta_ms": actual_delta_ms,
+            "actual_restored_total_ms": actual_restored_total_ms,
+            "actual_cold_ms": actual_cold_ms,
+            "gate_decision": if gate_promoted { "restore" } else { "cold" },
+            "optimal_decision": if optimal_favors_restore { "restore" } else { "cold" },
+            "decision_correct": decision_correct,
+            "exact_token_parity": true,
+        }));
+    }
+
+    if let Ok(out) = std::env::var("FIFI_RAON_COST_GATE_OUT") {
+        std::fs::write(&out, serde_json::to_string_pretty(&records).unwrap())
+            .expect("write raon cost gate json");
     }
 }

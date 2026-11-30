@@ -189,8 +189,8 @@ impl ResumeSnapshot {
     }
 }
 
-/// Fixed-state device IO for a driver's device: the seam a [`ResumesState`] driver reads and
-/// installs its snapshot through.
+/// Fixed-state and canonical snapshot device IO for a driver's device: the seam a [`ResumesState`]
+/// driver reads and installs its boundary or full [`StateSnapshot`] through.
 pub(super) trait StateIo {
     /// Reads every copied slot, behind the queued work.
     fn read_fixed_state(&self) -> Result<Vec<(StateSlot, Vec<u8>)>>;
@@ -199,6 +199,75 @@ pub(super) trait StateIo {
     fn fixed_state_bytes(&self) -> u64;
     /// Installs every copied slot, ordered before the next launch.
     fn write_fixed_state(&mut self, parts: &[(StateSlot, Vec<u8>)]) -> Result<()>;
+    /// Canonical `step-state-v2` shape when this device backs full-arena persistence.
+    fn device_snapshot_shape(
+        &self,
+        _tail_bytes: usize,
+    ) -> Option<Result<crate::family::step::snapshot::SnapshotShape>> {
+        None
+    }
+    /// Exports a canonical [`StateSnapshot`] at `fed` with `tail` appended to `ExtraFixed`.
+    fn export_device_snapshot(
+        &self,
+        _fed: usize,
+        _tail: &[u8],
+    ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
+        Ok(None)
+    }
+    /// Imports a canonical [`StateSnapshot`] carrying `tail_bytes` of host fixed state.
+    fn import_device_snapshot<'s>(
+        &mut self,
+        _snap: &'s crate::family::step::snapshot::StateSnapshot,
+        _tail_bytes: usize,
+    ) -> Result<(usize, &'s [u8])> {
+        Err(EngError::BadRequest(
+            "this device does not support full state snapshots".to_string(),
+        ))
+    }
+}
+
+pub(super) fn driver_snapshot_shape<D: StateIo, F: TokenFeeds>(
+    device: &D,
+    feeds: &F,
+) -> Option<Result<crate::family::step::snapshot::SnapshotShape>> {
+    let tail_bytes = match feeds.ple_state() {
+        Some((_, ring)) => match crate::family::step::snapshot::host_ple_tail_bytes(ring.len()) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        },
+        None => 0,
+    };
+    device.device_snapshot_shape(tail_bytes)
+}
+
+pub(super) fn export_driver_snapshot<D: StateIo, F: TokenFeeds>(
+    device: &D,
+    feeds: &F,
+    pos: usize,
+) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
+    let tail = match feeds.ple_state() {
+        Some((history, ring)) => crate::family::step::snapshot::pack_host_ple_tail(history, ring)?,
+        None => Vec::new(),
+    };
+    device.export_device_snapshot(pos, &tail)
+}
+
+pub(super) fn import_driver_snapshot<D: StateIo, F: TokenFeeds>(
+    device: &mut D,
+    feeds: &mut F,
+    snap: &crate::family::step::snapshot::StateSnapshot,
+) -> Result<usize> {
+    let ring_len = feeds.ple_state().map(|(_, ring)| ring.len());
+    let tail_bytes = match ring_len {
+        Some(len) => crate::family::step::snapshot::host_ple_tail_bytes(len)?,
+        None => 0,
+    };
+    let (fed, tail) = device.import_device_snapshot(snap, tail_bytes)?;
+    if let Some(len) = ring_len {
+        let (history, ring) = crate::family::step::snapshot::unpack_host_ple_tail(tail, len)?;
+        feeds.ple_resume(&history, &ring)?;
+    }
+    Ok(fed)
 }
 
 /// The resume seam of the drivers: what the executor's prefix store saves and restores. The
@@ -206,6 +275,23 @@ pub(super) trait StateIo {
 pub(in super::super) trait ResumesState: StepperPositions {
     fn save_resume(&self) -> Result<ResumeSnapshot>;
     fn restore_resume(&mut self, snapshot: &ResumeSnapshot) -> Result<()>;
+    fn snapshot_shape(&self) -> Option<Result<crate::family::step::snapshot::SnapshotShape>> {
+        None
+    }
+    fn supports_full_snapshot(&self) -> bool {
+        self.snapshot_shape().is_some_and(|r| r.is_ok())
+    }
+    fn export_full_snapshot(&self) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
+        Ok(None)
+    }
+    fn import_full_snapshot(
+        &mut self,
+        _snap: &crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<()> {
+        Err(EngError::BadRequest(
+            "this driver does not support full state snapshots".to_string(),
+        ))
+    }
     /// The arena generation the driver is in: one advance per fresh sequence. The executor
     /// stamps it into the prefix store's path, so a restore at any other generation never
     /// matches the entry — the rows it left in place may have been overwritten meanwhile.
@@ -535,6 +621,25 @@ impl<D: TokenDevice + StateIo, F: TokenFeeds> ResumesState for TokenDriver<D, F>
         let history = (ple_history.len() as u64) * std::mem::size_of::<u32>() as u64;
         let ring = (ple_ring.len() as u64) * std::mem::size_of::<f32>() as u64;
         self.device.fixed_state_bytes() + history + ring
+    }
+
+    fn snapshot_shape(&self) -> Option<Result<crate::family::step::snapshot::SnapshotShape>> {
+        driver_snapshot_shape(&self.device, &self.feeds)
+    }
+
+    fn export_full_snapshot(&self) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
+        export_driver_snapshot(&self.device, &self.feeds, self.pos)
+    }
+
+    fn import_full_snapshot(
+        &mut self,
+        snap: &crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<()> {
+        let fed = import_driver_snapshot(&mut self.device, &mut self.feeds, snap)?;
+        self.generation += 1;
+        self.pos = fed;
+        self.poisoned = false;
+        Ok(())
     }
 }
 

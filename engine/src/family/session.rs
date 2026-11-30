@@ -120,6 +120,18 @@ pub(crate) trait TokenStepper {
             "this stepper does not support full state snapshots".to_string(),
         ))
     }
+    /// Builds the in-memory [`Kept`] entry used to warm `PrefixStore` immediately after
+    /// [`Self::import_snapshot`] succeeds.
+    fn warm_kept_from_snapshot(
+        &mut self,
+        snap: crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<Kept> {
+        if self.keeps_full_state_in_ram() {
+            Ok(snap.into_single_kept())
+        } else {
+            Ok(snap.recurrent_kept())
+        }
+    }
     /// Preferred prompt chunk width when driven by [`crate::family::executor::SerialDecode`] or
     /// [`crate::family::executor::SpeculativeDecode`].
     fn stepper_prefill_piece(&self) -> Option<usize> {
@@ -1762,9 +1774,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
             budget.remaining_after(survivors).is_some()
         };
 
-        if needs_slot
-            && let Some(id) = primary_victim
-        {
+        if needs_slot && let Some(id) = primary_victim {
             planned.push(id);
         }
         if !fits_with(&planned) {

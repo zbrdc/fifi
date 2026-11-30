@@ -727,11 +727,18 @@ fn start_flash(
     use crate::family::qwen::flash_next::settings::{FlashEnv, FlashOptions};
 
     let env = FlashEnv::capture();
-    let (started, settings) = factory::start_engine_resolved(
+    let kv_cache = config
+        .kv_cache
+        .as_ref()
+        .map(crate::family::kv_disk::KvCacheOptions::checked)
+        .transpose()
+        .map_err(EngError::BadRequest)?;
+    let (started, settings) = factory::start_engine_resolved_with_kv(
         &config.model_dir,
         &config.tokenizer_dir,
         config.flash_next.as_ref(),
         &env,
+        kv_cache,
         prefix_reuse,
         ready_note,
     )?;

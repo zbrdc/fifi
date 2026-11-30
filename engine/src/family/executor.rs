@@ -598,7 +598,10 @@ impl<S: TokenStepper> SerialDecode<S> {
 
     /// Enables recent-longer block protection on the underlying [`PrefixStore`] so a Tip save on a
     /// turn that restored an earlier Tip preserves a rolling Block ancestor beside it.
-    #[allow(dead_code, reason = "wired by rolling-block resume executors and tests")]
+    #[allow(
+        dead_code,
+        reason = "wired by rolling-block resume executors and tests"
+    )]
     pub(crate) fn with_recent_longer_protection(mut self) -> Self {
         if let Some(reuse) = self.reuse.as_mut() {
             let store = std::mem::replace(&mut reuse.store, PrefixStore::with_limits(reuse.limits));
@@ -609,7 +612,10 @@ impl<S: TokenStepper> SerialDecode<S> {
 
     /// Overrides the rolling block spacing reported by [`ExecutorOps::prefix_block_spacing`] when
     /// prompt reuse is armed.
-    #[allow(dead_code, reason = "wired by rolling-block resume executors and tests")]
+    #[allow(
+        dead_code,
+        reason = "wired by rolling-block resume executors and tests"
+    )]
     pub(crate) fn with_block_spacing(mut self, spacing: usize) -> Self {
         if let Some(reuse) = self.reuse.as_mut() {
             reuse.block_spacing = Some(spacing);
@@ -651,19 +657,40 @@ impl<S: TokenStepper> SerialDecode<S> {
             .and_then(|reuse| reuse.disk_tier.as_mut())
     }
 
-    #[allow(dead_code, reason = "accessed by executor tests and specialist wrappers")]
+    #[allow(
+        dead_code,
+        reason = "accessed by executor tests and specialist wrappers"
+    )]
     pub(crate) fn context_limit(&self) -> usize {
         self.context_limit
     }
 
-    #[allow(dead_code, reason = "accessed by executor tests and specialist wrappers")]
+    #[allow(
+        dead_code,
+        reason = "accessed by executor tests and specialist wrappers"
+    )]
     pub(crate) fn step(&self) -> &S {
         &self.step
     }
 
-    #[allow(dead_code, reason = "accessed by executor tests and specialist wrappers")]
+    #[allow(
+        dead_code,
+        reason = "accessed by executor tests and specialist wrappers"
+    )]
     pub(crate) fn step_mut(&mut self) -> &mut S {
         &mut self.step
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn clear_ram_store_for_test(&mut self) {
+        if let Some(reuse) = self.reuse.as_mut() {
+            let mut fresh = PrefixStore::with_limits(reuse.limits);
+            if reuse.block_spacing.is_some() {
+                fresh = fresh.with_recent_longer_protection();
+            }
+            reuse.store = fresh;
+        }
     }
 }
 
@@ -897,12 +924,9 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             if !self.step.keeps_full_state_in_ram() {
                 reuse.store.drop_above(key_len);
             }
-            if let Some(&pending) = below[..key_len].last() {
-                let kept = if self.step.keeps_full_state_in_ram() {
-                    snap.into_single_kept()
-                } else {
-                    snap.recurrent_kept()
-                };
+            if let Some(&pending) = below[..key_len].last()
+                && let Ok(kept) = self.step.warm_kept_from_snapshot(snap)
+            {
                 let incoming = kept.bytes();
                 let need = usize::try_from(incoming).unwrap_or(usize::MAX);
                 if incoming <= reuse.budget && (reuse.admit)(need).is_ok() {
@@ -1335,12 +1359,9 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
             if !self.model.keeps_full_state_in_ram() {
                 reuse.store.drop_above(key_len);
             }
-            if let Some(&pending) = below[..key_len].last() {
-                let kept = if self.model.keeps_full_state_in_ram() {
-                    snap.into_single_kept()
-                } else {
-                    snap.recurrent_kept()
-                };
+            if let Some(&pending) = below[..key_len].last()
+                && let Ok(kept) = self.model.warm_kept_from_snapshot(snap)
+            {
                 let taps = self.model.snapshot_taps();
                 let valid_taps = taps.as_ref().is_none_or(|t| t.total_rows() == kept.rows);
                 if valid_taps {

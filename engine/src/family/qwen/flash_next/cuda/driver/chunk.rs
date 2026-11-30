@@ -739,6 +739,26 @@ impl<D: ChunkDevice + super::StateIo, F: TokenFeeds> super::ResumesState for Chu
         self.shared_window = false;
         Ok(())
     }
+
+    fn snapshot_shape(&self) -> Option<Result<crate::family::step::snapshot::SnapshotShape>> {
+        super::driver_snapshot_shape(&self.device, &self.feeds)
+    }
+
+    fn export_full_snapshot(&self) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
+        super::export_driver_snapshot(&self.device, &self.feeds, self.pos)
+    }
+
+    fn import_full_snapshot(
+        &mut self,
+        snap: &crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<()> {
+        let fed = super::import_driver_snapshot(&mut self.device, &mut self.feeds, snap)?;
+        self.generation += 1;
+        self.pos = fed;
+        self.poisoned = false;
+        self.shared_window = false;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

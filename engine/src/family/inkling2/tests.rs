@@ -469,8 +469,7 @@ mod cuda_restart_tests {
             None,
         )
         .expect("start engine 2");
-        let (nvme_tokens, nvme_usage, nvme_ttft) =
-            submit(&engine2, &bundle2, &second, Some(tip));
+        let (nvme_tokens, nvme_usage, nvme_ttft) = submit(&engine2, &bundle2, &second, Some(tip));
         assert_eq!(nvme_usage.reused_tokens, tip as u32);
         let nvme_prefix = nvme_usage.prefix.expect("prefix report on NVMe restore");
         assert_eq!(nvme_prefix.tier.source, PrefixSource::Disk);
@@ -480,8 +479,7 @@ mod cuda_restart_tests {
             "Inkling NVMe-restored decode tokens must match cold start bit-for-bit"
         );
 
-        let (ram_tokens, ram_usage, ram_ttft) =
-            submit(&engine2, &bundle2, &third, Some(tip));
+        let (ram_tokens, ram_usage, ram_ttft) = submit(&engine2, &bundle2, &third, Some(tip));
         assert_eq!(ram_usage.reused_tokens, tip as u32);
         let ram_prefix = ram_usage.prefix.expect("prefix report on warmed RAM");
         assert_eq!(ram_prefix.tier.source, PrefixSource::Pinned);
@@ -500,5 +498,313 @@ mod cuda_restart_tests {
             ram_ttft,
         );
         drop(engine2.shutdown());
+    }
+
+    /// Live multi-length NVMe restore cost-gate sweep on Inkling 2 CUDA
+    /// (`Inkling-2-Mini-UD-IQ1_M.gguf`) across short (`1,088` cached / `1,184` prompt), medium
+    /// (`3,072` cached / `3,168` prompt), and long (`6,144` cached / `6,240` prompt) prefixes:
+    /// records both uncalibrated cold-boot behavior and calibrated predicted vs. actual
+    /// `T_restore`, `T_delta_prefill`, and `T_cold_prefill` alongside gate vs. ground-truth
+    /// decisions.
+    #[test]
+    #[ignore = "needs INKLING_GGUF, INKLING_TOKENIZER_DIR, and a CUDA device; run with --ignored"]
+    fn inkling_measure_nvme_cost_gate_short_medium_long() {
+        use crate::family::step::state_disk::{
+            begin_cost_gate_trace_for_test, set_cost_gate_override_for_test,
+            take_cost_gate_trace_for_test,
+        };
+
+        assert!(
+            device_present("inkling_measure_nvme_cost_gate_short_medium_long"),
+            "needs a CUDA device"
+        );
+        set_cost_gate_override_for_test(None);
+
+        let gguf = PathBuf::from(
+            std::env::var("INKLING_GGUF").expect("INKLING_GGUF names an Inkling 2 GGUF checkpoint"),
+        );
+        let tok_dir = PathBuf::from(
+            std::env::var("INKLING_TOKENIZER_DIR")
+                .expect("INKLING_TOKENIZER_DIR names the Inkling 2 tokenizer directory"),
+        );
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let kv_dir = cache_dir.path().join("kv");
+        let kv_settings = KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(kv_dir),
+            quota_bytes: Some(8 << 30),
+        };
+
+        const CONTEXT: u32 = 8_192;
+        const DELTA: usize = 96;
+        const CASES: [(usize, u64, &str); 3] = [
+            (1_088, 101, "short"),
+            (3_072, 202, "medium"),
+            (6_144, 303, "long"),
+        ];
+
+        let submit = |engine: &Engine,
+                      bundle: &TokenizerBundle,
+                      prompt: &[u32],
+                      boundary: Option<usize>|
+         -> (Vec<u32>, JobUsage, f64) {
+            let decoder = IncrementalDecoder::new(bundle.tokenizer());
+            let generation = GenerationState::new(decoder).with_max_tokens(4);
+            let (mut job, mut handle) = Job::new(prompt.to_vec(), generation).expect("job");
+            if let Some(mark) = boundary {
+                job = job.with_prefix_boundary(mark).expect("boundary");
+            }
+            let began = Instant::now();
+            engine.handle().try_submit(job).expect("submit");
+            let (mut tokens, mut usage, mut ttft) = (Vec::new(), None, None);
+            while let Some(event) = handle.events.blocking_recv() {
+                match event {
+                    JobEvent::Batch(batch) => {
+                        ttft.get_or_insert_with(|| began.elapsed().as_secs_f64() * 1_000.0);
+                        tokens.extend(batch.tokens);
+                    }
+                    JobEvent::Finished(done) => usage = Some(done),
+                    JobEvent::Error(err) => panic!("job error: {err:?}"),
+                    JobEvent::Overloaded { message, .. } => panic!("overloaded: {message}"),
+                    JobEvent::Started => {}
+                }
+            }
+            (tokens, usage.expect("finished"), ttft.expect("first token"))
+        };
+
+        // 1. Engine 1: measure ground-truth cold prefill (`reused_tokens == 0`) across all 3
+        //    prompts using `CostGateTrace::prefill_ms_sum` for exact pure prefill timing, then shut down.
+        let (cold_results, vocab, cal_spill, case_spills, case_prompts) = {
+            let cold_kv_tmp = tempfile::tempdir().expect("cold kv tmp");
+            let (engine0, bundle0, _) = start_engine(
+                TextBackend::Cuda,
+                &gguf,
+                &tok_dir,
+                TextSettings {
+                    context: Some(CONTEXT),
+                    prefix_reuse: true,
+                    kv_cache: Some(KvCacheSettings {
+                        enabled: Some(true),
+                        dir: Some(cold_kv_tmp.path().join("cold-kv")),
+                        quota_bytes: Some(1 << 30),
+                    }),
+                },
+                None,
+            )
+            .expect("start cold inkling engine");
+            let vocab = bundle0.vocab_size() as usize;
+            let _ = submit(&engine0, &bundle0, &synthetic_ids(32, 99, vocab), None);
+
+            let cal_spill = synthetic_ids(1_088 + 16, 909, vocab);
+            let mut case_spills = Vec::new();
+            let mut case_prompts = Vec::new();
+            let mut cold_results = Vec::new();
+            for &(ckpt, seed, _) in &CASES {
+                let spill_p = synthetic_ids(ckpt + 16, seed, vocab);
+                let mut eval_p = spill_p[..ckpt].to_vec();
+                eval_p.extend(synthetic_ids(DELTA, seed + 50, vocab));
+                begin_cost_gate_trace_for_test();
+                // Split at `Some(ckpt)` on an empty store (`reused_tokens == 0`, distinct seeds) so
+                // cold prefill uses identical chunk boundaries to the restored runs.
+                let (toks, usage, ttft_ms) = submit(&engine0, &bundle0, &eval_p, Some(ckpt));
+                let tr = take_cost_gate_trace_for_test().expect("cold trace");
+                assert_eq!(usage.reused_tokens, 0);
+                cold_results.push((toks, tr.prefill_ms_sum, ttft_ms));
+                case_spills.push(spill_p);
+                case_prompts.push(eval_p);
+            }
+            drop(engine0.shutdown());
+            (cold_results, vocab, cal_spill, case_spills, case_prompts)
+        };
+
+        // 2. Engine 2a/2b: spill calibration seed + all 3 benchmark seeds (`short`, `medium`,
+        //    `long`) in two 2-entry passes (staying under `PrefixStore`'s 3-entry watermark so
+        //    graceful shutdown persists all 4 entries durably to NVMe).
+        for batch in [
+            vec![
+                (&cal_spill[..], 1_088usize),
+                (&case_spills[0][..], CASES[0].0),
+            ],
+            vec![
+                (&case_spills[1][..], CASES[1].0),
+                (&case_spills[2][..], CASES[2].0),
+            ],
+        ] {
+            let (engine1, bundle1, _) = start_engine(
+                TextBackend::Cuda,
+                &gguf,
+                &tok_dir,
+                TextSettings {
+                    context: Some(CONTEXT),
+                    prefix_reuse: true,
+                    kv_cache: Some(kv_settings.clone()),
+                },
+                None,
+            )
+            .expect("start spill inkling engine");
+            for (spill_p, ckpt) in batch {
+                let _ = submit(&engine1, &bundle1, spill_p, Some(ckpt));
+            }
+            drop(engine1.shutdown());
+        }
+
+        // 3. Engine 3 (`cost_gate = false`): measure ground-truth NVMe restore + delta
+        //    prefill across all 3 checkpoints on a cold-RAM restart!
+        let forced_nvme_results = {
+            set_cost_gate_override_for_test(Some(false));
+            let (engine2, bundle2, _) = start_engine(
+                TextBackend::Cuda,
+                &gguf,
+                &tok_dir,
+                TextSettings {
+                    context: Some(CONTEXT),
+                    prefix_reuse: true,
+                    kv_cache: Some(kv_settings.clone()),
+                },
+                None,
+            )
+            .expect("start forced-nvme inkling engine");
+            let _ = submit(&engine2, &bundle2, &synthetic_ids(32, 88, vocab), None);
+
+            let mut out = Vec::new();
+            for ((&(ckpt, _, label), eval_p), (cold_toks, _, _)) in
+                CASES.iter().zip(&case_prompts).zip(&cold_results)
+            {
+                begin_cost_gate_trace_for_test();
+                let (nvme_toks, usage, ttft_ms) = submit(&engine2, &bundle2, eval_p, Some(ckpt));
+                let tr = take_cost_gate_trace_for_test().expect("forced trace");
+                assert_eq!(usage.reused_tokens, ckpt as u32);
+                assert_eq!(&nvme_toks, cold_toks, "Inkling {label} NVMe parity");
+                let (snap_bytes, actual_restore_ms) = tr.last_restore.expect("restore sample");
+                let actual_delta_ms = tr.prefill_ms_sum;
+                out.push((snap_bytes, actual_restore_ms, actual_delta_ms, ttft_ms));
+            }
+            drop(engine2.shutdown());
+            set_cost_gate_override_for_test(None);
+            out
+        };
+
+        // 4. Engine 4 (`FIFI_KV_DISK_COST_GATE=1` default):
+        //    First run the uncalibrated `cal` request (`1,088` cached + `96` delta) to record cold-boot
+        //    calibration behavior, then evaluate `short`, `medium`, and `long` through the live
+        //    calibrated cost gate!
+        let mut records = Vec::new();
+        {
+            let (engine3, bundle3, _) = start_engine(
+                TextBackend::Cuda,
+                &gguf,
+                &tok_dir,
+                TextSettings {
+                    context: Some(CONTEXT),
+                    prefix_reuse: true,
+                    kv_cache: Some(kv_settings),
+                },
+                None,
+            )
+            .expect("start gated inkling engine");
+
+            let mut cal_eval = cal_spill[..1_088].to_vec();
+            cal_eval.extend(synthetic_ids(DELTA, 959, vocab));
+            begin_cost_gate_trace_for_test();
+            let (_, cal_usage, cal_ttft_ms) = submit(&engine3, &bundle3, &cal_eval, Some(1_088));
+            let cal_tr = take_cost_gate_trace_for_test().expect("cal trace");
+            eprintln!(
+                "[inkling2/cold_boot_calibration] reused={} decisions={} restore_sample={:?} delta_ms={:.1} ttft_ms={:.1}",
+                cal_usage.reused_tokens,
+                cal_tr.decision_count,
+                cal_tr.last_restore,
+                cal_tr.prefill_ms_sum,
+                cal_ttft_ms,
+            );
+            records.push(serde_json::json!({
+                "family": "inkling2_cuda",
+                "bucket": "cold_boot_uncalibrated",
+                "cached_tokens": 1_088,
+                "prompt_tokens": cal_eval.len(),
+                "reused_tokens": cal_usage.reused_tokens,
+                "decision_count": cal_tr.decision_count,
+                "actual_restore_ms": cal_tr.last_restore.map(|(_, ms)| ms),
+                "actual_delta_ms": cal_tr.prefill_ms_sum,
+                "ttft_ms": cal_ttft_ms,
+            }));
+            // Feed one uncached bulk prompt (`1,088 >= 512` rows) so `StepDiskTier`'s bulk
+            // prefill EWMA is calibrated alongside the restore + small-delta EWMAs from `cal_eval`.
+            let _ = submit(&engine3, &bundle3, &synthetic_ids(1_088, 707, vocab), None);
+
+            for (idx, (&(ckpt, _, label), eval_p)) in CASES.iter().zip(&case_prompts).enumerate() {
+                let (ref cold_toks, actual_cold_ms, cold_ttft_ms) = cold_results[idx];
+                let (snap_bytes, actual_restore_ms, actual_delta_ms, forced_nvme_ttft_ms) =
+                    forced_nvme_results[idx];
+                let actual_restored_total_ms = actual_restore_ms + actual_delta_ms;
+
+                begin_cost_gate_trace_for_test();
+                let (gated_toks, gated_usage, gated_ttft_ms) =
+                    submit(&engine3, &bundle3, eval_p, Some(ckpt));
+                let tr = take_cost_gate_trace_for_test().expect("gated trace");
+                assert!(
+                    tr.decision_count >= 1,
+                    "expected calibrated cost gate evaluation on {label}"
+                );
+                let (_, cand_len, est) = tr.decisions[0];
+                assert_eq!(cand_len, ckpt);
+                let gate_promoted = gated_usage.reused_tokens == ckpt as u32;
+                assert_eq!(gate_promoted, est.favors_restore());
+                assert_eq!(&gated_toks, cold_toks, "Inkling {label} gated parity");
+
+                let optimal_favors_restore = actual_restored_total_ms <= actual_cold_ms;
+                let decision_correct = gate_promoted == optimal_favors_restore;
+                eprintln!(
+                    "[inkling2/{label}] ckpt={ckpt}/{} ({} B) | pred_restore={:.1}ms pred_delta={:.1}ms pred_tot={:.1}ms vs pred_cold={:.1}ms (gate={}) | actual_restore={:.1}ms actual_delta={:.1}ms actual_tot={:.1}ms vs actual_cold={:.1}ms (optimal={}, correct={}) | ttft: cold={:.1}ms forced_nvme={:.1}ms gated={:.1}ms",
+                    eval_p.len(),
+                    snap_bytes,
+                    est.restore_ms,
+                    est.delta_prefill_ms,
+                    est.total_restored_ms(),
+                    est.cold_prefill_ms,
+                    if gate_promoted { "RESTORE" } else { "COLD" },
+                    actual_restore_ms,
+                    actual_delta_ms,
+                    actual_restored_total_ms,
+                    actual_cold_ms,
+                    if optimal_favors_restore {
+                        "RESTORE"
+                    } else {
+                        "COLD"
+                    },
+                    decision_correct,
+                    cold_ttft_ms,
+                    forced_nvme_ttft_ms,
+                    gated_ttft_ms,
+                );
+                records.push(serde_json::json!({
+                    "family": "inkling2_cuda",
+                    "bucket": label,
+                    "cached_tokens": ckpt,
+                    "prompt_tokens": eval_p.len(),
+                    "snapshot_bytes": snap_bytes,
+                    "pred_restore_ms": est.restore_ms,
+                    "pred_delta_ms": est.delta_prefill_ms,
+                    "pred_restored_total_ms": est.total_restored_ms(),
+                    "pred_cold_ms": est.cold_prefill_ms,
+                    "actual_restore_ms": actual_restore_ms,
+                    "actual_delta_ms": actual_delta_ms,
+                    "actual_restored_total_ms": actual_restored_total_ms,
+                    "actual_cold_ms": actual_cold_ms,
+                    "cold_ttft_ms": cold_ttft_ms,
+                    "forced_nvme_ttft_ms": forced_nvme_ttft_ms,
+                    "gated_ttft_ms": gated_ttft_ms,
+                    "gate_decision": if gate_promoted { "restore" } else { "cold" },
+                    "optimal_decision": if optimal_favors_restore { "restore" } else { "cold" },
+                    "decision_correct": decision_correct,
+                    "exact_token_parity": true,
+                }));
+            }
+            drop(engine3.shutdown());
+        }
+
+        if let Ok(out) = std::env::var("FIFI_INKLING_COST_GATE_OUT") {
+            std::fs::write(&out, serde_json::to_string_pretty(&records).unwrap())
+                .expect("write inkling cost gate json");
+        }
     }
 }
