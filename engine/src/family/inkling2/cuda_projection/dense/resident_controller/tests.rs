@@ -206,7 +206,7 @@ fn device_written_path_keeps_health_sized_pinned_transfer_and_host_path_grows_on
     let project = upload(&ctx, &producer, [h, rank], |_, _| 0.0);
     let weights = [&down, &project, &project].map(|w| (w, DenseDtype::F32));
 
-    // Device-written path (`run_written`) must keep the small health-only pinned transfer.
+    // Device-written single-stream path (`run_written_on`) keeps the health-only pinned transfer.
     let [pairs_dst, gamma_dst] = scratch.inputs(rows).unwrap();
     let pairs_src = upload(&ctx, &producer, [rows, 2 * h], |_, _| 1.0);
     let gamma_src = upload(&ctx, &producer, [1, h], |_, _| 1.0);
@@ -222,10 +222,14 @@ fn device_written_path_keeps_health_sized_pinned_transfer_and_host_path_grows_on
         gamma_dst,
     )
     .unwrap();
+    let out = scratch
+        .run_written_on(&ctx, &producer, weights, rows, EPS)
+        .unwrap();
     producer.synchronize().unwrap();
-    let written_out = scratch.run_written(&ctx, weights, rows, EPS).unwrap();
+    let written_out = read(&ctx, out);
+    scratch.verify_health_on(&producer, rows).unwrap();
     assert!(
-        read(&ctx, written_out)
+        written_out
             .iter()
             .all(|&v| (v - 1.0 / (1.0 + EPS.1).sqrt()).abs() < 1e-6)
     );
@@ -247,83 +251,106 @@ fn device_written_path_keeps_health_sized_pinned_transfer_and_host_path_grows_on
 }
 
 #[test]
-fn async_event_handoff_matches_sync_detects_nonfinite_and_drops_safely() {
-    if !device_present("wide Inkling MLP controller async event handoff") {
+fn single_stream_and_deferred_health_match_host_and_detect_nonfinite() {
+    if !device_present("wide Inkling MLP controller single-stream and deferred health") {
         return;
     }
     let ctx = CudaContext::new().unwrap();
-    let producer = ctx.stream().unwrap();
-    let consumer = ctx.stream().unwrap();
-    let input_ready = ctx.event().unwrap();
+    let stream = ctx.stream().unwrap();
     let shape @ [rows, h, rank] = [16, 64, 4];
     let mut scratch = ResidentController::allocate(&ctx, shape).unwrap().unwrap();
-    let down = upload(&ctx, &producer, [rank, 2 * h], |i, j| {
+    let down = upload(&ctx, &stream, [rank, 2 * h], |i, j| {
         if j == i * 7 { 0.25 } else { 0.0 }
     });
-    let gain = upload(&ctx, &producer, [h, rank], |i, j| {
+    let gain = upload(&ctx, &stream, [h, rank], |i, j| {
         if j == i % rank { 0.3 } else { 0.0 }
     });
-    let forget = upload(&ctx, &producer, [h, rank], |i, j| {
+    let forget = upload(&ctx, &stream, [h, rank], |i, j| {
         if j == (i + 1) % rank { -0.4 } else { 0.0 }
     });
     let weights = [&down, &gain, &forget].map(|w| (w, DenseDtype::F32));
 
-    let pairs_src = upload(&ctx, &producer, [rows, 2 * h], |r, c| {
+    let pairs_src = upload(&ctx, &stream, [rows, 2 * h], |r, c| {
         ((r * 11 + c * 3) % 53) as f32 * 0.03 - 0.7
     });
-    let gamma_src = upload(&ctx, &producer, [1, h], |_, c| 0.8 + (c % 13) as f32 * 0.02);
+    let gamma_src = upload(&ctx, &stream, [1, h], |_, c| 0.8 + (c % 13) as f32 * 0.02);
 
-    // 1. Synchronous baseline via `run_written`.
+    // 1. Single-stream U3a path (`run_written_on` + `verify_health_on`).
     let [pairs_dst, gamma_dst] = scratch.inputs(rows).unwrap();
     ctx.copy_device(
-        &producer,
+        &stream,
         pairs_src.codes.range(0, pairs_src.codes.bytes()).unwrap(),
         pairs_dst,
     )
     .unwrap();
     ctx.copy_device(
-        &producer,
+        &stream,
         gamma_src.codes.range(0, gamma_src.codes.bytes()).unwrap(),
         gamma_dst,
     )
     .unwrap();
-    producer.synchronize().unwrap();
-    let sync_out = read(&ctx, scratch.run_written(&ctx, weights, rows, EPS).unwrap());
-
-    // 2. Event-chained async run (`producer -> scratch -> consumer`), zero host sync in between.
-    let [pairs_dst, gamma_dst] = scratch.inputs(rows).unwrap();
-    ctx.copy_device(
-        &producer,
-        pairs_src.codes.range(0, pairs_src.codes.bytes()).unwrap(),
-        pairs_dst,
-    )
-    .unwrap();
-    ctx.copy_device(
-        &producer,
-        gamma_src.codes.range(0, gamma_src.codes.bytes()).unwrap(),
-        gamma_dst,
-    )
-    .unwrap();
-    producer.record(&input_ready).unwrap();
-    scratch.wait_event(&input_ready).unwrap();
-    let async_out = {
-        let (out, compute_done) = scratch.run_written_async(&ctx, weights, rows, EPS).unwrap();
-        consumer.wait(compute_done).unwrap();
+    let on_out = {
+        let out = scratch
+            .run_written_on(&ctx, &stream, weights, rows, EPS)
+            .unwrap();
         let mut host = ctx.pinned_buf(out.bytes()).unwrap();
-        ctx.copy_to_pinned(&consumer, out, &mut host, 0).unwrap();
-        host.synchronize(&consumer).unwrap();
+        ctx.copy_to_pinned(&stream, out, &mut host, 0).unwrap();
+        host.synchronize(&stream).unwrap();
         let mut values = vec![0.0; out.bytes() / WORD];
         host.read_f32(0, &mut values).unwrap();
         values
     };
-    scratch.verify_health(rows).unwrap();
+    scratch.verify_health_on(&stream, rows).unwrap();
+
+    // 2. Single-stream U3b deferred health path (`run_written_deferred_on`).
+    let health_buf = ctx.allocate(3 * rows * WORD).unwrap();
+    let [pairs_dst, gamma_dst] = scratch.inputs(rows).unwrap();
+    ctx.copy_device(
+        &stream,
+        pairs_src.codes.range(0, pairs_src.codes.bytes()).unwrap(),
+        pairs_dst,
+    )
+    .unwrap();
+    ctx.copy_device(
+        &stream,
+        gamma_src.codes.range(0, gamma_src.codes.bytes()).unwrap(),
+        gamma_dst,
+    )
+    .unwrap();
+    let deferred_out = {
+        let out = scratch
+            .run_written_deferred_on(
+                &ctx,
+                &stream,
+                weights,
+                rows,
+                EPS,
+                health_buf.range(0, health_buf.bytes()).unwrap(),
+            )
+            .unwrap();
+        let mut host = ctx.pinned_buf(out.bytes()).unwrap();
+        ctx.copy_to_pinned(&stream, out, &mut host, 0).unwrap();
+        host.synchronize(&stream).unwrap();
+        let mut values = vec![0.0; out.bytes() / WORD];
+        host.read_f32(0, &mut values).unwrap();
+        values
+    };
+    let mut health_bytes = vec![0u8; health_buf.bytes()];
+    health_buf.read_at(&stream, 0, &mut health_bytes).unwrap();
+    assert!(
+        health_bytes
+            .as_chunks::<WORD>()
+            .0
+            .iter()
+            .all(|w| f32::from_ne_bytes(*w) == 0.0)
+    );
     assert_eq!(
-        async_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        sync_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        deferred_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        on_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
 
-    // 3. Deferred health catches non-finite gate input and leaves workspace reusable.
-    let bad_pairs = upload(&ctx, &producer, [rows, 2 * h], |r, c| {
+    // 3. Non-finite gate input is caught on both U3a (`verify_health_on`) and U3b (`health_buf`).
+    let bad_pairs = upload(&ctx, &stream, [rows, 2 * h], |r, c| {
         if r == rows - 1 && c == h {
             2.0e19
         } else {
@@ -332,44 +359,54 @@ fn async_event_handoff_matches_sync_detects_nonfinite_and_drops_safely() {
     });
     let [pairs_dst, gamma_dst] = scratch.inputs(rows).unwrap();
     ctx.copy_device(
-        &producer,
+        &stream,
         bad_pairs.codes.range(0, bad_pairs.codes.bytes()).unwrap(),
         pairs_dst,
     )
     .unwrap();
     ctx.copy_device(
-        &producer,
+        &stream,
         gamma_src.codes.range(0, gamma_src.codes.bytes()).unwrap(),
         gamma_dst,
     )
     .unwrap();
-    producer.record(&input_ready).unwrap();
-    scratch.wait_event(&input_ready).unwrap();
-    {
-        let (_out, compute_done) = scratch.run_written_async(&ctx, weights, rows, EPS).unwrap();
-        consumer.wait(compute_done).unwrap();
-    }
+    let _ = scratch
+        .run_written_on(&ctx, &stream, weights, rows, EPS)
+        .unwrap();
     assert!(matches!(
-        scratch.verify_health(rows),
+        scratch.verify_health_on(&stream, rows),
         Err(EngError::Checkpoint(msg)) if msg == "Inkling 2 Mini: non-finite resident Inkling prefill controller"
     ));
 
-    // 4. Dropping `ResidentController` with async work still in flight drains cleanly.
     let [pairs_dst, gamma_dst] = scratch.inputs(rows).unwrap();
     ctx.copy_device(
-        &producer,
-        pairs_src.codes.range(0, pairs_src.codes.bytes()).unwrap(),
+        &stream,
+        bad_pairs.codes.range(0, bad_pairs.codes.bytes()).unwrap(),
         pairs_dst,
     )
     .unwrap();
     ctx.copy_device(
-        &producer,
+        &stream,
         gamma_src.codes.range(0, gamma_src.codes.bytes()).unwrap(),
         gamma_dst,
     )
     .unwrap();
-    producer.record(&input_ready).unwrap();
-    scratch.wait_event(&input_ready).unwrap();
-    let _ = scratch.run_written_async(&ctx, weights, rows, EPS).unwrap();
-    drop(scratch);
+    let _ = scratch
+        .run_written_deferred_on(
+            &ctx,
+            &stream,
+            weights,
+            rows,
+            EPS,
+            health_buf.range(0, health_buf.bytes()).unwrap(),
+        )
+        .unwrap();
+    health_buf.read_at(&stream, 0, &mut health_bytes).unwrap();
+    assert!(
+        health_bytes
+            .as_chunks::<WORD>()
+            .0
+            .iter()
+            .any(|w| f32::from_ne_bytes(*w) != 0.0)
+    );
 }

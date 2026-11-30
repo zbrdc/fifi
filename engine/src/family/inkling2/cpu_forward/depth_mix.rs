@@ -27,7 +27,7 @@ impl Stream {
     }
 
     /// A stream from its current row and its sealed rows, already normalized, oldest first.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
     pub(super) fn from_parts(current: Vec<f32>, sealed: Vec<Vec<f32>>) -> Self {
         Self {
             current,

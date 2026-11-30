@@ -1,7 +1,8 @@
 //! Keep a banked prefill MLP's normalized rows on device until expert dispatch. The rows route
 //! on the device when it routes prompt rows, else on the host from their logits.
 //! `Visit::execute` mixes the messages on the host and uploads the pairs;
-//! `Visit::execute_device` reads pairs the device prompt streams wrote.
+//! `Visit::execute_device_on` / `Visit::execute_device_deferred_on` run directly on the unified
+//! single stream.
 
 use crate::family::inkling2::switches::Switch;
 use std::{borrow::Cow, sync::Once};
@@ -17,7 +18,7 @@ use crate::{
         },
         phase_profile::Work,
     },
-    kernels::cuda::{DeviceEvent, DeviceStream},
+    kernels::cuda::DeviceStream,
 };
 
 pub(super) fn enabled() -> bool {
@@ -284,85 +285,10 @@ impl Visit<'_> {
         Ok(outputs)
     }
 
-    /// [`Self::execute`] of `rows` rows whose [input, message] pairs and gamma row `fill`
-    /// writes on the device into the ranges it is given. When `wait_event` is `Some(event)`,
-    /// `fill` records `event` behind the producer writes instead of host-synchronizing, and this
-    /// method chains the controller and expert streams via GPU events and verifies the controller
-    /// health receipt before returning. The expert output goes to `destination`.
-    pub(super) fn execute_device(
-        self,
-        forward: &CpuForward,
-        rows: usize,
-        wait_event: Option<&DeviceEvent>,
-        fill: impl FnOnce([DeviceRange<'_>; 2]) -> Result<(), EngError>,
-        destination: DeviceRange<'_>,
-    ) -> Result<(), EngError> {
-        let Visit {
-            physical,
-            weights,
-            controller,
-            scratch,
-            router,
-            bias,
-            experts,
-            caps,
-            ..
-        } = self;
-        let control = forward.phase_span(Work::Controller);
-        fill(scratch.inputs(rows)?)?;
-        if let Some(input_ready) = wait_event {
-            scratch.wait_event(input_ready)?;
-            let dispatched = {
-                let (activations, ready) = {
-                    let _span = forward.phase_span(Work::MlpControlProject);
-                    controller.run_written_async(
-                        scratch,
-                        rows,
-                        (MIX_EPS, forward.math.rms_norm_eps),
-                    )?
-                };
-                drop(control);
-                let route = Route {
-                    physical,
-                    weights,
-                    router: &router,
-                    bias: &bias,
-                    experts: &experts,
-                    caps,
-                };
-                route.dispatch_after(forward, rows, activations, Some(destination), Some(ready))
-            };
-            match dispatched {
-                Ok(_) => scratch.verify_health(rows)?,
-                Err(err) => {
-                    let _ = scratch.synchronize();
-                    return Err(err);
-                }
-            }
-            return Ok(());
-        }
-        let activations = {
-            let _span = forward.phase_span(Work::MlpControlProject);
-            controller.run_written(scratch, rows, (MIX_EPS, forward.math.rms_norm_eps))?
-        };
-        drop(control);
-        let route = Route {
-            physical,
-            weights,
-            router: &router,
-            bias: &bias,
-            experts: &experts,
-            caps,
-        };
-        route.dispatch(forward, rows, activations, Some(destination))?;
-        Ok(())
-    }
-
-    /// Single-stream twin of [`Self::execute_device`]: runs `fill`, the MLP controller, and
-    /// deferred device-only routing/experts directly on `deferred.stream` with zero cross-stream
-    /// events or mid-visit stream synchronizations. Caller must call
-    /// [`Workspace::verify_health_on`] (or [`Workspace::synchronize_on`] on error) before reusing
-    /// the workspace.
+    /// Single-stream MLP controller and deferred device-only routing/experts executing directly on
+    /// `deferred.stream` with zero cross-stream events or mid-visit stream synchronizations.
+    /// Caller must call [`Workspace::verify_health_on`] (or [`Workspace::complete_on`] on error)
+    /// before reusing the workspace.
     pub(super) fn execute_device_on(
         self,
         forward: &CpuForward,
@@ -483,19 +409,6 @@ impl Route<'_> {
         activations: DeviceRange<'_>,
         destination: Option<DeviceRange<'_>>,
     ) -> Result<Vec<Vec<f32>>, EngError> {
-        self.dispatch_after(forward, rows, activations, destination, None)
-    }
-
-    /// [`Self::dispatch`] ordered behind `wait_event` on the device expert stream (or host-fenced
-    /// before falling back to host routing).
-    pub(super) fn dispatch_after(
-        &self,
-        forward: &CpuForward,
-        rows: usize,
-        activations: DeviceRange<'_>,
-        destination: Option<DeviceRange<'_>>,
-        wait_event: Option<&DeviceEvent>,
-    ) -> Result<Vec<Vec<f32>>, EngError> {
         let rank = forward.spec.num_experts_per_tok as usize;
         let record_routes = self.weights.observes_experts()
             || std::env::var("FIFI_INKLING_DEBUG_PREFILL_ROUTES").as_deref() == Ok("1");
@@ -512,7 +425,6 @@ impl Route<'_> {
                         rank,
                         hidden: forward.hidden(),
                         activations,
-                        wait_event,
                         deferred: None,
                         record_routes,
                     },
@@ -531,12 +443,7 @@ impl Route<'_> {
                 }
                 routed.outputs
             }
-            None => {
-                if let Some(event) = wait_event {
-                    event.synchronize()?;
-                }
-                self.dispatch_host_routes(forward, rows, activations, destination)?
-            }
+            None => self.dispatch_host_routes(forward, rows, activations, destination)?,
         };
         if outputs.len() != if destination.is_some() { 0 } else { rows } {
             return Err(bad("incorrect Inkling resident MLP output rows"));
@@ -569,7 +476,6 @@ impl Route<'_> {
                         rank,
                         hidden: forward.hidden(),
                         activations,
-                        wait_event: None,
                         deferred: Some(deferred),
                         record_routes,
                     },

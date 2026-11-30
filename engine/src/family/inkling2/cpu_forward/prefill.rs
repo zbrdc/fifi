@@ -20,8 +20,6 @@ use crate::{
     },
 };
 
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-mod device_visit;
 mod resident_mlp;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod walk;
@@ -66,7 +64,6 @@ impl PromptRow<'_> {
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[derive(Default)]
 pub(super) struct PrefillPool {
-    prompt: Option<device_visit::DevicePrompt>,
     unified: Option<walk::UnifiedPrefill>,
     resident_mlp: Option<crate::family::inkling2::cuda_projection::gguf::ResidentController>,
     idle_checked: bool,
@@ -75,14 +72,13 @@ pub(super) struct PrefillPool {
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 impl PrefillPool {
     pub(super) fn clear(&mut self) {
-        self.prompt = None;
         self.unified = None;
         self.resident_mlp = None;
         self.idle_checked = false;
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.prompt.is_none() && self.unified.is_none() && self.resident_mlp.is_none()
+        self.unified.is_none() && self.resident_mlp.is_none()
     }
 }
 
@@ -95,178 +91,6 @@ const PREFILL_POOL_IDLE_FREE_FLOOR: u64 = 2 * 1024 * 1024 * 1024;
 /// Minimum free VRAM required to retain pooled workspaces between consecutive chunks of a prompt.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 const PREFILL_POOL_CHUNK_FREE_FLOOR: u64 = 256 * 1024 * 1024;
-
-/// The device prompt streams of a grouped prefill: open from the first visit through the core
-/// passes and the coda, written back to the host rows when a visit or a pass start declines.
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-struct DeviceRun {
-    prompt: Option<device_visit::DevicePrompt>,
-    pooled: Option<device_visit::DevicePrompt>,
-    enabled: bool,
-}
-
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-impl DeviceRun {
-    fn new(enabled: bool, pooled: Option<device_visit::DevicePrompt>) -> Self {
-        Self {
-            prompt: None,
-            pooled: if enabled { pooled } else { None },
-            enabled,
-        }
-    }
-
-    /// The prompt's end: writes the device streams into the rows when the caller reads them
-    /// (`keep`), else only checks them. Returns the prompt workspace for pooling when `retain`
-    /// is true, otherwise drops it.
-    fn finish<'a>(
-        &mut self,
-        forward: &'a CpuForward,
-        rows: &mut Vec<PromptRow<'a>>,
-        keep: bool,
-        retain: bool,
-    ) -> Result<Option<device_visit::DevicePrompt>, EngError> {
-        if keep {
-            let prompt = self.prompt.take();
-            if let Some(mut prompt) = prompt {
-                prompt.materialize(rows, &forward.taps, forward.hidden())?;
-                if retain {
-                    prompt.park_passes();
-                    return Ok(Some(prompt));
-                }
-            }
-            return Ok(None);
-        }
-        if let Some(mut prompt) = self.prompt.take() {
-            prompt.check()?;
-            rows.clear();
-            if retain {
-                prompt.park_passes();
-                return Ok(Some(prompt));
-            }
-            return Ok(None);
-        }
-        rows.clear();
-        Ok(None)
-    }
-
-    /// Writes the device streams into the rows; `close` also drops them.
-    fn materialize<'a>(
-        &mut self,
-        forward: &'a CpuForward,
-        rows: &mut Vec<PromptRow<'a>>,
-        close: bool,
-    ) -> Result<(), EngError> {
-        if let Some(prompt) = &self.prompt {
-            prompt.materialize(rows, &forward.taps, forward.hidden())?;
-        }
-        if close {
-            self.prompt = None;
-            self.pooled = None;
-        }
-        Ok(())
-    }
-
-    /// A core pass starts (`Some(pass)`) or the coda does (`None`): true when the device streams
-    /// made the change. Otherwise the rows hold the host streams, and the host makes it. A pass
-    /// after the first hands over to the host here when its banked visits cannot run on the
-    /// device (`banked` false), before the device copies the bank.
-    fn boundary<'a>(
-        &mut self,
-        forward: &'a CpuForward,
-        weights: &GgufTextWeights,
-        rows: &mut Vec<PromptRow<'a>>,
-        (pass, banked): (Option<usize>, bool),
-    ) -> Result<bool, EngError> {
-        let Some(prompt) = self.prompt.as_mut() else {
-            return Ok(false);
-        };
-        let Some(pass) = pass else {
-            prompt.end_passes()?;
-            return Ok(true);
-        };
-        if (pass == 0 || banked)
-            && let Some((context, _)) = weights.resident_attention()
-            && prompt.begin_pass(context, pass)?
-        {
-            return Ok(true);
-        }
-        self.materialize(forward, rows, true)?;
-        self.enabled = false;
-        Ok(false)
-    }
-
-    /// Runs visit `index` on the device streams; false leaves it, and the rows' host streams,
-    /// to the host path. A decline ends the device run for this prompt.
-    #[allow(clippy::too_many_arguments)]
-    fn visit<'a>(
-        &mut self,
-        forward: &'a CpuForward,
-        visit: LayerVisit,
-        state: &mut VisitState,
-        tokens: &[u32],
-        rows: &mut Vec<PromptRow<'a>>,
-        weights: &GgufTextWeights,
-        index: usize,
-        mlp: Option<&mut resident_mlp::Workspace>,
-    ) -> Result<bool, EngError> {
-        if !self.enabled {
-            return Ok(false);
-        }
-        if self.prompt.is_none() {
-            let blocks = rows.first().map_or(0, |row| row.stream.block_count());
-            let peak = peak_blocks(forward, index, blocks);
-            if rows.is_empty() && index == 0 {
-                self.prompt = device_visit::DevicePrompt::open_or_reuse_tokens(
-                    &mut self.pooled,
-                    forward,
-                    weights,
-                    tokens,
-                    peak,
-                )?;
-                if self.prompt.is_none() {
-                    *rows = forward.embed_prompt_rows(tokens, false)?;
-                }
-            }
-            if self.prompt.is_none() {
-                self.prompt = device_visit::DevicePrompt::open_or_reuse(
-                    &mut self.pooled,
-                    forward,
-                    weights,
-                    rows,
-                    peak,
-                )?;
-            }
-        }
-        let Some(prompt) = self.prompt.as_mut() else {
-            self.pooled = None;
-            self.enabled = false;
-            return Ok(false);
-        };
-        let physical = visit.weight_layer;
-        let layer = format!("model.llm.layers.{physical}");
-        let prefix = format!("{layer}.mlp");
-        let ran = if prompt.banked() {
-            match mlp {
-                Some(mlp) => forward.device_banked_visit(
-                    visit,
-                    state,
-                    prompt,
-                    weights,
-                    (&layer, &prefix, mlp),
-                )?,
-                None => false,
-            }
-        } else {
-            forward.device_prompt_visit(visit, state, prompt, weights, (&layer, &prefix))?
-        };
-        if ran {
-            return Ok(true);
-        }
-        self.materialize(forward, rows, true)?;
-        self.enabled = false;
-        Ok(false)
-    }
-}
 
 /// The most sealed blocks a state holds over the visits from `index`, starting from `blocks`.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -508,18 +332,6 @@ impl CpuForward {
             let rows = tokens.len() + self.math.sconv_kernel_size.saturating_sub(1);
             context.raise_alloc_cache(4 * rows * self.hidden(), 16 * rows * self.hidden())
         });
-        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        let defer_host_embed = !verify
-            && !self.draft_window_enabled()
-            && self.taps.is_empty()
-            && Switch::PrefillDeviceEmbed.on();
-        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-        let defer_host_embed = false;
-        let mut rows = if defer_host_embed {
-            Vec::new()
-        } else {
-            self.embed_prompt_rows(tokens, verify)?
-        };
         let core = &self.spec.core;
         let width = core.core_end - core.core_start;
         let end = core.core_start + width * core.num_passes;
@@ -540,8 +352,6 @@ impl CpuForward {
             .then(resident_mlp::Workspace::default);
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if !verify && Switch::PrefillUnifiedWalk.on() {
-            // Never let legacy DevicePrompt and UnifiedPrefill coexist in VRAM.
-            pooled.prompt = None;
             if let Some(mlp) = resident_mlp.as_mut()
                 && walk::run_unified_chunk(
                     &mut pooled.unified,
@@ -568,58 +378,25 @@ impl CpuForward {
                 }
                 return Ok(Vec::new());
             }
-        }
-        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        {
-            // Drop any unused UnifiedPrefill before falling back to legacy DevicePrompt.
+            // Drop any unused UnifiedPrefill before falling back to host prompt_visit.
             pooled.unified = None;
         }
-        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        let mut device = DeviceRun::new(
-            !verify && !self.draft_window_enabled(),
-            pooled.prompt.take(),
-        );
-        for (index, &visit) in self.visits.iter().enumerate() {
+        let mut rows = self.embed_prompt_rows(tokens, verify)?;
+        for visit in &self.visits {
+            let visit = *visit;
             let slot = visit.state_slot;
             let pass_start = (core.core_start..end).contains(&slot)
                 && (slot - core.core_start).is_multiple_of(width);
             let pass = pass_start.then(|| (slot - core.core_start) / width);
-            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-            let on_device = (pass_start || slot == end)
-                && device.boundary(
-                    self,
-                    weights,
-                    &mut rows,
-                    (
-                        pass,
-                        device_visit::banked_enabled() && resident_mlp.is_some(),
-                    ),
-                )?;
-            #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-            let on_device = false;
-            // The device streams made the pass or coda change already when they are open.
-            if let Some(pass) = pass.filter(|_| !on_device) {
+            if let Some(pass) = pass {
                 for row in &mut rows {
                     row.begin_pass(pass)?;
                 }
-            } else if slot == end && !on_device {
+            } else if slot == end {
                 for row in &mut rows {
                     row.bank = None;
                     row.prelude = None;
                 }
-            }
-            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-            if device.visit(
-                self,
-                visit,
-                &mut state[slot],
-                tokens,
-                &mut rows,
-                weights,
-                index,
-                resident_mlp.as_mut(),
-            )? {
-                continue;
             }
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             self.materialize_ring(slot, &mut state[slot])?;
@@ -631,7 +408,6 @@ impl CpuForward {
                 (verify, resident_mlp.as_mut()),
             )?;
         }
-        // A plain prefill reads its rows only for taps; verify reads every row.
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
             let retain_ok = pool_enabled
@@ -639,21 +415,17 @@ impl CpuForward {
                     .resident_attention()
                     .and_then(|(context, _)| context.memory_info().ok())
                     .is_some_and(|info| info.free as u64 >= PREFILL_POOL_CHUNK_FREE_FLOOR);
-            let prompt = device.finish(
-                self,
-                &mut rows,
-                verify || !self.taps.is_empty(),
-                retain_ok,
-            )?;
             if let Some((_, attn)) = weights.resident_attention() {
                 weights.on_moe_heat_step_end(attn.stream(), true)?;
             }
             if retain_ok {
                 let mut pool = self.prefill_pool.borrow_mut();
-                pool.prompt = prompt;
                 pool.resident_mlp = resident_mlp.and_then(resident_mlp::Workspace::into_pooled);
                 pool.idle_checked = false;
             }
+        }
+        if !verify && self.taps.is_empty() {
+            rows.clear();
         }
         Ok(rows)
     }

@@ -1237,39 +1237,7 @@ impl CpuForward {
         Ok(rows)
     }
 
-    /// Publishes the raw tail of a plane whose convolved rows the caller already consumed.
-    pub(super) fn publish_prompt_mlp_tail(
-        &self,
-        state: &mut VisitState,
-        conv: attention::prefill::PrefillConv,
-    ) -> Result<(), EngError> {
-        state.conv.mlp.0 = self.prompt_conv_device()?.1.prefill_conv_tail(conv)?;
-        Ok(())
-    }
-
-    /// Checks the expert convolution status and publishes both the attention and MLP raw tails
-    /// in one pinned-buffer drain behind `wait_event`.
-    pub(super) fn publish_visit_conv_tails_checked(
-        &self,
-        state: &mut VisitState,
-        attn_conv: attention::prefill::PrefillConv,
-        mlp_conv: attention::prefill::PrefillConv,
-        wait_event: &crate::kernels::cuda::DeviceEvent,
-    ) -> Result<(), EngError> {
-        let (context, device) = self.prompt_conv_device()?;
-        let (attn_tail, mlp_tail) =
-            device.finish_prefill_conv_tails_checked(context, attn_conv, mlp_conv, wait_event)?;
-        state.conv.attn.0 = attn_tail;
-        state.conv.mlp.0 = mlp_tail;
-        static USED: std::sync::Once = std::sync::Once::new();
-        USED.call_once(|| {
-            eprintln!("Inkling CUDA used prefill output convolution and published only raw tail")
-        });
-        Ok(())
-    }
-
-    /// Single-stream twin of [`Self::publish_visit_conv_tails_checked`]: drains the unified
-    /// attention stream once with no cross-stream wait event.
+    /// Drains the unified attention stream once and publishes both visits' raw convolution tails.
     pub(super) fn publish_visit_conv_tails_on_stream(
         &self,
         state: &mut VisitState,
@@ -1494,14 +1462,6 @@ impl PrefillBridge<'_> {
             read_rows,
             prepared: std::cell::Cell::new(None),
         })
-    }
-
-    /// Orders subsequent work on the attention stream behind `event`.
-    pub(super) fn wait_event(
-        &self,
-        event: &crate::kernels::cuda::DeviceEvent,
-    ) -> Result<(), EngError> {
-        self.device.wait_event(event)
     }
 
     pub(super) fn publish_conv_tail(

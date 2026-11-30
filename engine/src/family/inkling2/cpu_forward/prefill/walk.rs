@@ -11,19 +11,18 @@ use std::collections::VecDeque;
 
 use super::super::{
     ATTENTION_ROLES, MIX_EPS,
-    controller_batch::name_refs,
+    controller_batch::{controller_batch_enabled, multirow_controllers_enabled, name_refs},
 };
-use super::device_visit::{CONSTANTS, banked_enabled, projection_rows};
 use super::{
-    Attention, CpuForward, EngError, GgufTextWeights, VisitState, bad, control_names,
-    prefill_projection_batch_enabled, resident_mlp,
+    Attention, CpuForward, EngError, GgufTextWeights, Role, VisitState, attention_norm_name, bad,
+    control_names, prefill_projection_batch_enabled, resident_mlp,
 };
 use crate::family::inkling2::{
     cpu_attention::DeferredTile,
     cuda_projection::{
         DEVICE_HEADROOM,
         gguf::{
-            ControlledRows, DeferredRoute,
+            ControlledRows, DeferredRoute, PROMPT_TILES,
             attention::{
                 ResidentAttention,
                 prefill::{self, PrefillConv},
@@ -47,6 +46,7 @@ use crate::family::step::{
 };
 use crate::kernels::cuda::{
     CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
+    prefill::gemm_q::M_MAX,
     resident::{
         depth_attention::{MAX_BLOCKS, MAX_STATES},
         embed::EMBED_MAX_TOKENS,
@@ -56,6 +56,74 @@ use crate::kernels::cuda::{
 
 const WORD: usize = size_of::<f32>();
 const CONV_PAST: usize = PrepShape::TAPS - 1;
+/// Constant rows per visit: three attention queries (0..3) and norms (3..6), the MLP query (6)
+/// and norm (7); banked visits add the three attention control queries (8..11) and the MLP
+/// control query (11).
+const CONSTANTS: usize = 12;
+
+/// Rows of the next projection launch, of `left` rows and a stage of `capacity`: the
+/// tensor-core GEMM takes all it can hold, the exact kernels a whole prompt tile or what is left.
+/// Each row's outputs do not depend on the count.
+fn projection_rows(left: usize, capacity: usize, tensor_core: bool) -> usize {
+    let rows = left.min(capacity);
+    if tensor_core {
+        return rows.min(M_MAX);
+    }
+    PROMPT_TILES
+        .into_iter()
+        .find(|&tile| rows >= tile)
+        .unwrap_or(rows)
+}
+
+impl CpuForward {
+    fn fill_visit_constants(
+        &self,
+        words: &mut [f32],
+        physical: usize,
+        layer: &str,
+        local: bool,
+        banked: bool,
+    ) -> Result<(), EngError> {
+        let width = self.hidden();
+        let roles = if local { 1 } else { 3 };
+        let mut put = |index: usize, values: &[f32]| {
+            words[index * width..][..width].copy_from_slice(values);
+        };
+        if let Some(query) = physical.checked_sub(1) {
+            for role in 0..roles {
+                let name = format!("model.llm.attn_res.attn_queries.{query}");
+                put(role, &self.weights.row(&name, role, width)?);
+            }
+        }
+        for role in 0..roles {
+            put(
+                3 + role,
+                &self
+                    .weights
+                    .vec(&attention_norm_name(layer, local, role), width)?,
+            );
+        }
+        put(
+            6,
+            &self
+                .weights
+                .vec(&format!("model.llm.attn_res.mlp_queries.{physical}"), width)?,
+        );
+        put(
+            7,
+            &self
+                .weights
+                .vec(&format!("{layer}.mlp_norm.weight"), width)?,
+        );
+        if banked {
+            let roles = [Role::Query, Role::Key, Role::Value, Role::Mlp];
+            for (index, role) in (8..).zip(roles) {
+                put(index, &self.control_query(physical, role)?);
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 struct LayerAttnConst {
@@ -1702,7 +1770,7 @@ fn can_admit_all_visits(
 /// Runs a full grouped prefill chunk through the shared single-stream [`Walk`], reusing
 /// `pooled` when it fits. Returns `Ok(true)` when the chunk completed on the unified walk,
 /// `Ok(false)` before modifying any state when the chunk declines and should fall back to the
-/// legacy path, or `Err(...)` if a runtime fault occurred after state began advancing.
+/// host prefill path, or `Err(...)` if a runtime fault occurred after state began advancing.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_unified_chunk(
     pooled: &mut Option<UnifiedPrefill>,
@@ -1724,6 +1792,8 @@ pub(super) fn run_unified_chunk(
         tokens,
         resident_mlp,
         #[cfg(test)]
+        None,
+        #[cfg(test)]
         observer,
     )
 }
@@ -1736,24 +1806,27 @@ fn run_unified_chunk_inner(
     states: &mut [VisitState],
     tokens: &[u32],
     resident_mlp: &mut resident_mlp::Workspace,
+    #[cfg(test)] device_conv_override: Option<bool>,
     #[cfg(test)] observer: Option<&mut WalkObserver>,
 ) -> Result<bool, EngError> {
     let rows = tokens.len();
-    if !Switch::PrefillDevicePrompt.on()
-        || !Switch::PrefillDeviceEmbed.on()
+    if !Switch::PrefillDeviceEmbed.on()
         || !Switch::PrefillDeviceOnlyExperts.on()
         || !Switch::PrefillOutputConv.on()
         || !Switch::PrefillResidentExpertConv.on()
+        || !Switch::GroupedChainAttention.on()
+        || !controller_batch_enabled()
+        || !multirow_controllers_enabled()
         || !prefill::enabled()
         || !prefill_projection_batch_enabled()
         || !prefill::resident_query_enabled()
-        || !banked_enabled()
         || !resident_mlp::enabled()
         || forward.draft_window_enabled()
         || !forward.taps.is_empty()
         || forward.math.sconv_kernel_size != 4
         || weights.observes_experts()
         || std::env::var("FIFI_INKLING_DEBUG_PREFILL_ROUTES").as_deref() == Ok("1")
+        || std::env::var("FIFI_INKLING_DEBUG_CHAIN_COMPARE").as_deref() == Ok("1")
         || !(2..=MAX_STATES.min(EMBED_MAX_TOKENS)).contains(&rows)
     {
         return Ok(false);
@@ -1769,7 +1842,12 @@ fn run_unified_chunk_inner(
     let width = forward.hidden();
     let visits = forward.visits.len();
     let gate_rank = forward.spec.core.gate_rank as usize;
-    let device_conv = Switch::PrefillDeviceConv.on()
+    #[cfg(test)]
+    let device_conv_switch =
+        device_conv_override.unwrap_or_else(|| Switch::PrefillDeviceConv.on());
+    #[cfg(not(test))]
+    let device_conv_switch = Switch::PrefillDeviceConv.on();
+    let device_conv = device_conv_switch
         && Switch::PrefillKvPrep.on()
         && states.len() == visits
         && forward
@@ -1965,7 +2043,7 @@ mod tests {
     }
 
     #[test]
-    fn unified_walk_recipe_matches_device_prompt_blocks_and_planes() {
+    fn unified_walk_recipe_blocks_and_planes() {
         let spec: crate::family::inkling2::TextSpec = serde_json::from_value(serde_json::json!({
             "model_type": "inkling2",
             "model_max_length": 4096,
@@ -2053,9 +2131,31 @@ mod tests {
         assert_eq!(out[0].to_bits(), (-7.5f32).to_bits());
     }
 
-    /// Runs a chunk through the legacy 5-stream `DevicePrompt` path and returns its chunk-end
-    /// materialized depth streams (for direct bitwise comparison against [`UnifiedPrefill`]).
-    fn run_legacy_chunk_with_streams(
+    #[test]
+    fn exact_projections_take_whole_visit_tiles() {
+        let runs = |mut left: usize, capacity, tensor_core| {
+            let mut runs = Vec::new();
+            while left > 0 {
+                let rows = projection_rows(left, capacity, tensor_core);
+                runs.push(rows);
+                left -= rows;
+            }
+            runs
+        };
+        assert_eq!(runs(1024, 1024, false), [512, 512]);
+        assert_eq!(runs(512, 1024, false), [512]);
+        assert_eq!(runs(511, 1024, false), [256, 128, 64, 63]);
+        assert_eq!(runs(512, 100, false), [64; 8]);
+        assert_eq!(runs(30, 1024, false), [30]);
+        assert_eq!(runs(512, 1024, true), [512]);
+        assert_eq!(runs(512, 300, true), [300, 212]);
+        assert_eq!(runs(2048, 2048, true), [2048]);
+        assert_eq!(runs(5000, 5000, true), [M_MAX, 5000 - M_MAX]);
+    }
+
+    /// Runs a chunk through the host `prompt_visit` recovery path (used when `PrefillUnifiedWalk`
+    /// is disabled or declines admission), returning the chunk-end depth streams.
+    fn run_host_fallback_chunk(
         model: &mut CpuForward,
         tokens: &[u32],
     ) -> Result<Vec<Stream>, EngError> {
@@ -2066,36 +2166,35 @@ mod tests {
         let Weights::Gguf(weights) = &model.weights else {
             return Err(bad("expected GGUF weights"));
         };
-        let mut rows = Vec::new();
+        let mut rows = model.embed_prompt_rows(tokens, false)?;
         let core = &model.spec.core;
         let width = core.core_end - core.core_start;
         let end = core.core_start + width * core.num_passes;
-        let mut resident_mlp = resident_mlp::Workspace::default();
-        let mut device = super::super::DeviceRun::new(true, None);
-        for (index, &visit) in model.visits.iter().enumerate() {
+        let mut resident_mlp = resident_mlp::enabled().then(resident_mlp::Workspace::default);
+        for &visit in &model.visits {
             let slot = visit.state_slot;
             let pass_start = (core.core_start..end).contains(&slot)
                 && (slot - core.core_start).is_multiple_of(width);
             let pass = pass_start.then(|| (slot - core.core_start) / width);
-            let on_device = (pass_start || slot == end)
-                && device.boundary(model, weights, &mut rows, (pass, banked_enabled()))?;
-            assert!(
-                !(pass_start || slot == end) || on_device,
-                "legacy DevicePrompt declined boundary at visit {index}"
-            );
-            let ran = device.visit(
-                model,
+            if let Some(pass) = pass {
+                for row in &mut rows {
+                    row.begin_pass(pass)?;
+                }
+            } else if slot == end {
+                for row in &mut rows {
+                    row.bank = None;
+                    row.prelude = None;
+                }
+            }
+            model.materialize_ring(slot, &mut state[slot])?;
+            model.prompt_visit(
                 visit,
                 &mut state[slot],
-                tokens,
                 &mut rows,
                 weights,
-                index,
-                Some(&mut resident_mlp),
+                (false, resident_mlp.as_mut()),
             )?;
-            assert!(ran, "legacy DevicePrompt declined visit {index}");
         }
-        let _ = device.finish(model, &mut rows, true, false)?;
         let streams = rows.into_iter().map(|r| r.stream).collect();
         model.state = state;
         model.position += tokens.len();
@@ -2104,12 +2203,14 @@ mod tests {
     }
 
     /// Runs a chunk explicitly through [`run_unified_chunk_inner`], returning the final depth
-    /// states and per-visit snapshots if requested.
+    /// states and optionally overriding `PrefillDeviceConv` (`Some(true)` = U3b,
+    /// `Some(false)` = U3a).
     fn run_unified_chunk_with_streams(
         model: &mut CpuForward,
         pooled: &mut Option<UnifiedPrefill>,
         mlp_ws: &mut resident_mlp::Workspace,
         tokens: &[u32],
+        device_conv_override: Option<bool>,
         fail_at: Option<(usize, Half, Stage)>,
     ) -> Result<Vec<Stream>, EngError> {
         model.materialize_token_rows()?;
@@ -2131,6 +2232,7 @@ mod tests {
             &mut state,
             tokens,
             mlp_ws,
+            device_conv_override,
             Some(&mut observer),
         )?;
         assert!(ran, "unified Walk declined chunk of {rows} rows");
@@ -2220,7 +2322,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires leased CUDA and fully resident Inkling Mini GGUF"]
-    fn unified_walk_matches_legacy_intermediate_states_and_chunks() {
+    fn unified_walk_device_conv_matches_u3a_intermediate_states_and_chunks() {
         let path = std::env::var_os("FIFI_INKLING_MODEL_DIR").expect("set FIFI_INKLING_MODEL_DIR");
         // Test n=1 prefix, n=2 (< CONV_PAST K/V history shift), small multi-row chunks (5, 17),
         // a full 2048-row chunk, and a non-aligned final chunk (137) followed by 4 decode tokens.
@@ -2229,56 +2331,83 @@ mod tests {
         let decode_steps = 4usize;
         let context = total_prefill + decode_steps + 16;
 
-        let mut legacy = CpuForward::open(std::path::Path::new(&path), context).unwrap();
-        legacy.enable_cuda(0).unwrap();
-        let vocab = legacy.spec.unpadded_vocab_size as u32;
+        let mut u3a = CpuForward::open(std::path::Path::new(&path), context).unwrap();
+        u3a.enable_cuda(0).unwrap();
+        let vocab = u3a.spec.unpadded_vocab_size as u32;
         let tokens: Vec<u32> = (0..total_prefill + decode_steps)
             .map(|i| 1 + ((i as u32).wrapping_mul(2654435761) % (vocab - 2)))
             .collect();
 
-        // Run legacy first and save chunk-boundary snapshots + final depth states + decode logits,
-        // then drop legacy before opening unified so both models never coexist in 24 GiB VRAM.
-        let mut legacy_snapshots = Vec::new();
-        let mut legacy_streams = Vec::new();
+        // Run U3a (DEVICE_CONV=0) first and save chunk-boundary snapshots + final depth states +
+        // decode logits, then drop U3a before opening U3b so two models never coexist in 24 GiB VRAM.
+        let mut u3a_snapshots = Vec::new();
+        let mut u3a_streams = Vec::new();
+        let mut u3a_pooled = None;
+        let mut u3a_mlp_ws = resident_mlp::Workspace::default();
         let mut pos = 0usize;
         for &size in &chunk_sizes {
             let chunk = &tokens[pos..pos + size];
             if size == 1 {
-                legacy.token(chunk[0], false).unwrap();
-                legacy_streams.push(Vec::new());
+                u3a.token(chunk[0], false).unwrap();
+                u3a_streams.push(Vec::new());
             } else {
-                legacy_streams.push(run_legacy_chunk_with_streams(&mut legacy, chunk).unwrap());
+                u3a_streams.push(
+                    run_unified_chunk_with_streams(
+                        &mut u3a,
+                        &mut u3a_pooled,
+                        &mut u3a_mlp_ws,
+                        chunk,
+                        Some(false),
+                        None,
+                    )
+                    .unwrap(),
+                );
             }
-            legacy_snapshots.push(legacy.snapshot().unwrap());
+            u3a_snapshots.push(u3a.snapshot().unwrap());
             pos += size;
         }
-        let mut legacy_logits = Vec::new();
+        drop(u3a_pooled);
+        drop(u3a_mlp_ws);
+        let mut u3a_logits = Vec::new();
+        let mut u3a_chained = 0usize;
         for &tok in &tokens[total_prefill..total_prefill + decode_steps] {
-            legacy_logits.push(legacy.token(tok, true).unwrap().unwrap());
+            u3a_logits.push(u3a.token(tok, true).unwrap().unwrap());
+            u3a_chained += usize::from(u3a.resident_token.is_some());
         }
-        drop(legacy);
+        assert_eq!(
+            u3a_chained, decode_steps,
+            "U3a (DEVICE_CONV=0) prefill-to-decode transition did not stay on whole_resident_decode"
+        );
+        drop(u3a);
 
-        let mut unified = CpuForward::open(std::path::Path::new(&path), context).unwrap();
-        unified.enable_cuda(0).unwrap();
-        let mut pooled = None;
-        let mut mlp_ws = resident_mlp::Workspace::default();
+        // Run U3b (DEVICE_CONV=1) across the identical sequence and verify 100% bitwise equality.
+        let mut u3b = CpuForward::open(std::path::Path::new(&path), context).unwrap();
+        u3b.enable_cuda(0).unwrap();
+        let mut u3b_pooled = None;
+        let mut u3b_mlp_ws = resident_mlp::Workspace::default();
         pos = 0;
         for (ci, &size) in chunk_sizes.iter().enumerate() {
             let chunk = &tokens[pos..pos + size];
             if size == 1 {
-                unified.token(chunk[0], false).unwrap();
+                u3b.token(chunk[0], false).unwrap();
             } else {
-                let streams =
-                    run_unified_chunk_with_streams(&mut unified, &mut pooled, &mut mlp_ws, chunk, None)
-                        .unwrap();
+                let streams = run_unified_chunk_with_streams(
+                    &mut u3b,
+                    &mut u3b_pooled,
+                    &mut u3b_mlp_ws,
+                    chunk,
+                    Some(true),
+                    None,
+                )
+                .unwrap();
                 assert_streams_bitwise_eq(
                     &format!("chunk {ci} (size={size}) depth states"),
                     &streams,
-                    &legacy_streams[ci],
+                    &u3a_streams[ci],
                 );
             }
-            let snap = unified.snapshot().unwrap();
-            let expected = &legacy_snapshots[ci];
+            let snap = u3b.snapshot().unwrap();
+            let expected = &u3a_snapshots[ci];
             assert_eq!(snap.position, expected.position, "chunk {ci} position");
             assert_eq!(snap.visits.len(), expected.visits.len());
             for (v, (actual, want)) in snap.visits.iter().zip(&expected.visits).enumerate() {
@@ -2289,19 +2418,19 @@ mod tests {
             pos += size;
         }
         // Release prefill pool before decode so TokenWorkspace opens cleanly (matching serve path).
-        drop(pooled);
-        drop(mlp_ws);
-        let mut chained = 0usize;
+        drop(u3b_pooled);
+        drop(u3b_mlp_ws);
+        let mut u3b_chained = 0usize;
         for (step, &tok) in tokens[total_prefill..total_prefill + decode_steps]
             .iter()
             .enumerate()
         {
-            let logits = unified.token(tok, true).unwrap().unwrap();
-            chained += usize::from(unified.resident_token.is_some());
-            assert_eq!(logits.len(), legacy_logits[step].len());
+            let logits = u3b.token(tok, true).unwrap().unwrap();
+            u3b_chained += usize::from(u3b.resident_token.is_some());
+            assert_eq!(logits.len(), u3a_logits[step].len());
             if let Some((i, (a, b))) = logits
                 .iter()
-                .zip(&legacy_logits[step])
+                .zip(&u3a_logits[step])
                 .enumerate()
                 .find(|(_, (a, b))| a.to_bits() != b.to_bits())
             {
@@ -2313,12 +2442,85 @@ mod tests {
             }
         }
         assert_eq!(
-            chained, decode_steps,
-            "prefill-to-decode transition did not stay on whole_resident_decode"
+            u3b_chained, decode_steps,
+            "U3b (DEVICE_CONV=1) prefill-to-decode transition did not stay on whole_resident_decode"
+        );
+
+        // Verify the host `prompt_visit` fallback path (PrefillUnifiedWalk=0 / decline) still runs
+        // cleanly and matches U3b's top-1 prediction on a short chunk + decode transition.
+        u3b.reset();
+        let short = &tokens[..8];
+        let mut short_pooled = None;
+        let mut short_mlp_ws = resident_mlp::Workspace::default();
+        run_unified_chunk_with_streams(
+            &mut u3b,
+            &mut short_pooled,
+            &mut short_mlp_ws,
+            short,
+            Some(true),
+            None,
+        )
+        .unwrap();
+        drop(short_pooled);
+        drop(short_mlp_ws);
+        let u3b_short_logits = u3b.token(tokens[8], true).unwrap().unwrap();
+
+        u3b.reset();
+        let host_streams = run_host_fallback_chunk(&mut u3b, short).unwrap();
+        let host_stream_len = host_streams.len();
+        let host_short_logits = u3b.token(tokens[8], true).unwrap().unwrap();
+        let host_chained = u3b.resident_token.is_some();
+        // Drop the CUDA model before final assertions so a failed assert cannot drop live CUDA
+        // owners while unwinding and latch TERMINAL for subsequent tests in this binary.
+        drop(u3b);
+        assert_eq!(host_stream_len, short.len());
+        assert!(
+            host_chained,
+            "host fallback prefill-to-decode transition did not stay on whole_resident_decode"
+        );
+        assert!(
+            host_short_logits.iter().all(|x| x.is_finite()),
+            "host fallback produced non-finite logits"
+        );
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .unwrap()
+                .0
+        };
+        let max_diff = u3b_short_logits
+            .iter()
+            .zip(&host_short_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let dot: f64 = u3b_short_logits
+            .iter()
+            .zip(&host_short_logits)
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        let norm_a: f64 = u3b_short_logits
+            .iter()
+            .map(|&a| f64::from(a) * f64::from(a))
+            .sum::<f64>()
+            .sqrt();
+        let norm_b: f64 = host_short_logits
+            .iter()
+            .map(|&b| f64::from(b) * f64::from(b))
+            .sum::<f64>()
+            .sqrt();
+        let cosine = dot / (norm_a * norm_b);
+        assert_eq!(
+            argmax(&host_short_logits),
+            argmax(&u3b_short_logits),
+            "host fallback argmax differed from U3b (max_diff={max_diff}, cosine={cosine:.6})"
+        );
+        assert!(
+            cosine > 0.999 && max_diff < 1.0,
+            "host fallback logits diverged from U3b: max_diff={max_diff}, cosine={cosine:.6}"
         );
         eprintln!(
-            "Unified Walk intermediate-state equivalence PASS: device_conv={} chunks={chunk_sizes:?} visits=48 bitwise_eq=100% decode_chained={chained}/{decode_steps}",
-            Switch::PrefillDeviceConv.on()
+            "Unified Walk U3b vs U3a equivalence PASS: chunks={chunk_sizes:?} visits=48 bitwise_eq=100% u3a_chained={u3a_chained}/{decode_steps} u3b_chained={u3b_chained}/{decode_steps} host_fallback_max_diff={max_diff:.6} host_fallback_cosine={cosine:.6}"
         );
     }
 
@@ -2333,91 +2535,116 @@ mod tests {
             .map(|i| 1 + ((i as u32).wrapping_mul(2654435761) % (vocab - 2)))
             .collect();
 
-        // Establish a committed prefix and warm TokenWorkspace CUDA Graphs with a decode token.
-        let mut pooled = None;
-        let mut mlp_ws = resident_mlp::Workspace::default();
-        run_unified_chunk_with_streams(&mut model, &mut pooled, &mut mlp_ws, &tokens[..8], None)
-            .unwrap();
-        let _ = model.token(tokens[8], true).unwrap().unwrap();
-        assert!(
-            model.resident_token.is_some(),
-            "TokenWorkspace CUDA graph must be warmed before fault injection"
-        );
-        let prefix = model.snapshot().unwrap();
-        assert_eq!(prefix.position, 9);
-
-        // Clean reference continuation after `prefix`.
-        run_unified_chunk_with_streams(&mut model, &mut pooled, &mut mlp_ws, &tokens[9..25], None)
-            .unwrap();
-        let ref_snap = model.snapshot().unwrap();
-        let ref_logits = model.token(tokens[25], true).unwrap().unwrap();
-
-        // Inject cancellation faults mid-attention, mid-MoE (banked pass 1), and at chunk end.
+        // Inject cancellation faults mid-attention, mid-MoE (banked pass 1), and at chunk end
+        // under both U3b (device_conv=true) and U3a rollback (device_conv=false).
         let faults = [
             ("mid_attention_unbanked", (10, Half::Mixer, Stage::Apply)),
             ("mid_moe_banked_pass1", (25, Half::Forward, Stage::Branch)),
             ("chunk_boundary_coda", (47, Half::Forward, Stage::Apply)),
         ];
-        for (label, fault) in faults {
-            model.restore(&prefix);
-            assert_eq!(model.position(), prefix.position);
-            assert!(!model.failed);
-            let err = run_unified_chunk_with_streams(
+        for device_conv in [true, false] {
+            model.reset();
+            let mut pooled = None;
+            let mut mlp_ws = resident_mlp::Workspace::default();
+            // Establish a committed prefix and warm TokenWorkspace CUDA Graphs with a decode token.
+            run_unified_chunk_with_streams(
                 &mut model,
                 &mut pooled,
                 &mut mlp_ws,
-                &tokens[9..25],
-                Some(fault),
-            );
-            assert!(err.is_err(), "{label}: expected injected fault");
-            // Failed chunk must not publish partial state or advance position.
-            assert!(model.failed, "{label}: failed flag must be latched");
-            assert_eq!(
-                model.position(),
-                prefix.position,
-                "{label}: position must not advance"
-            );
-            // Subsequent forward must be refused until restore/reset.
+                &tokens[..8],
+                Some(device_conv),
+                None,
+            )
+            .unwrap();
+            let _ = model.token(tokens[8], true).unwrap().unwrap();
             assert!(
-                model.token(tokens[9], true).is_err(),
-                "{label}: failed sequence must refuse decode"
+                model.resident_token.is_some(),
+                "device_conv={device_conv}: TokenWorkspace CUDA graph must be warmed before fault injection"
             );
-            // Restore invalidates partial device K/V ring state and refreshes CUDA Graphs.
-            model.restore(&prefix);
-            assert!(!model.failed);
-            assert_eq!(model.position(), prefix.position);
-            // Retry the exact same chunk and decode continuation -> bitwise identical to reference!
+            let prefix = model.snapshot().unwrap();
+            assert_eq!(prefix.position, 9);
+
+            // Clean reference continuation after `prefix`.
             run_unified_chunk_with_streams(
                 &mut model,
                 &mut pooled,
                 &mut mlp_ws,
                 &tokens[9..25],
+                Some(device_conv),
                 None,
             )
             .unwrap();
-            let recovered_snap = model.snapshot().unwrap();
-            for (v, (actual, want)) in recovered_snap
-                .visits
-                .iter()
-                .zip(&ref_snap.visits)
-                .enumerate()
-            {
-                actual.bitwise_eq(want).unwrap_or_else(|e| {
-                    panic!("{label}: recovered visit {v} state mismatch: {e}")
-                });
-            }
-            let recovered_logits = model.token(tokens[25], true).unwrap().unwrap();
-            assert!(
-                recovered_logits
+            let ref_snap = model.snapshot().unwrap();
+            let ref_logits = model.token(tokens[25], true).unwrap().unwrap();
+
+            for (label, fault) in faults {
+                model.restore(&prefix);
+                assert_eq!(model.position(), prefix.position);
+                assert!(!model.failed);
+                let err = run_unified_chunk_with_streams(
+                    &mut model,
+                    &mut pooled,
+                    &mut mlp_ws,
+                    &tokens[9..25],
+                    Some(device_conv),
+                    Some(fault),
+                );
+                assert!(
+                    err.is_err(),
+                    "device_conv={device_conv} {label}: expected injected fault"
+                );
+                // Failed chunk must not publish partial state or advance position.
+                assert!(
+                    model.failed,
+                    "device_conv={device_conv} {label}: failed flag must be latched"
+                );
+                assert_eq!(
+                    model.position(),
+                    prefix.position,
+                    "device_conv={device_conv} {label}: position must not advance"
+                );
+                // Subsequent forward must be refused until restore/reset.
+                assert!(
+                    model.token(tokens[9], true).is_err(),
+                    "device_conv={device_conv} {label}: failed sequence must refuse decode"
+                );
+                // Restore invalidates partial device K/V ring state and refreshes CUDA Graphs.
+                model.restore(&prefix);
+                assert!(!model.failed);
+                assert_eq!(model.position(), prefix.position);
+                // Retry the exact same chunk and decode continuation -> bitwise identical to reference!
+                run_unified_chunk_with_streams(
+                    &mut model,
+                    &mut pooled,
+                    &mut mlp_ws,
+                    &tokens[9..25],
+                    Some(device_conv),
+                    None,
+                )
+                .unwrap();
+                let recovered_snap = model.snapshot().unwrap();
+                for (v, (actual, want)) in recovered_snap
+                    .visits
                     .iter()
-                    .zip(&ref_logits)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "{label}: recovered decode logits differed from clean reference"
-            );
-            eprintln!(
-                "Unified Walk rollback gate PASS: device_conv={} {label}",
-                Switch::PrefillDeviceConv.on()
-            );
+                    .zip(&ref_snap.visits)
+                    .enumerate()
+                {
+                    actual.bitwise_eq(want).unwrap_or_else(|e| {
+                        panic!("device_conv={device_conv} {label}: recovered visit {v} state mismatch: {e}")
+                    });
+                }
+                let recovered_logits = model.token(tokens[25], true).unwrap().unwrap();
+                assert!(
+                    recovered_logits
+                        .iter()
+                        .zip(&ref_logits)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "device_conv={device_conv} {label}: recovered decode logits differed from clean reference"
+                );
+                eprintln!(
+                    "Unified Walk rollback gate PASS: device_conv={device_conv} {label}"
+                );
+            }
         }
     }
 }

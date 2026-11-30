@@ -200,6 +200,7 @@ impl PrefillConv {
 
     /// Borrows only complete, status-validated convolved rows. The caller must
     /// finish consuming the plane before publishing the raw history tail.
+    #[cfg(test)]
     pub(in crate::family::inkling2) fn convolved_plane(&self) -> Result<DeviceRange<'_>, EngError> {
         if self.written != self.rows {
             return Err(bad("incomplete CUDA prefill convolution visit"));
@@ -1173,29 +1174,39 @@ impl ResidentAttention {
         Ok(())
     }
 
-    /// Queues the expert output convolution on the attention stream and records `conv_done`
-    /// without synchronizing the host. The caller must check `conv`'s status before publishing
-    /// dependent state via [`Self::finish_prefill_conv_tails_checked`].
-    pub(in crate::family::inkling2) fn enqueue_prefill_expert_conv(
-        &self,
-        context: &CudaContext,
-        conv: &mut PrefillConv,
-    ) -> Result<&DeviceEvent, EngError> {
-        self.enqueue_prefill_expert_conv_inner(context, conv, None)?;
-        self.stream.record(&self.conv_done)?;
-        Ok(&self.conv_done)
-    }
-
-    /// Single-stream twin of [`Self::enqueue_prefill_expert_conv`]: writes the convolved expert
-    /// rows directly into `external_out` (e.g. `Core::forward_out`) on `self.stream` with no
-    /// cross-stream event record.
+    /// Single-stream expert output convolution writing directly into `external_out` (e.g.
+    /// `Core::forward_out`) on `self.stream` with no cross-stream event record.
     pub(in crate::family::inkling2) fn enqueue_prefill_expert_conv_into(
         &self,
         context: &CudaContext,
         conv: &mut PrefillConv,
         external_out: &DeviceBuffer,
     ) -> Result<(), EngError> {
-        self.enqueue_prefill_expert_conv_inner(context, conv, Some(external_out))
+        let status = conv.status.range(0, conv.status.bytes())?;
+        let destination = conv.destination_into(conv.rows, false, Some(external_out))?;
+        let convolution = destination
+            .convolution
+            .expect("prefill convolution destination");
+        let [past, weight, output] = convolution.planes;
+        if status.bytes() != conv.rows * 4 {
+            return Err(bad("incorrect CUDA expert convolution status extent"));
+        }
+        status
+            .buffer()
+            .zero_at(&self.stream, status.offset(), status.bytes())?;
+        conv::rows(
+            context,
+            &self.stream,
+            conv::Variant::Residual,
+            OutputConvShape {
+                rows: conv.rows,
+                width: conv.stride / 4,
+                history: convolution.history,
+            },
+            conv::Rows::from_planes([destination.raw, past, weight, output, status]),
+        )?;
+        conv.written = conv.rows;
+        Ok(())
     }
 
     /// Deferred single-stream expert convolution: reads `conv_weights` from device constants,
@@ -1289,73 +1300,14 @@ impl ResidentAttention {
         }
     }
 
-    fn enqueue_prefill_expert_conv_inner(
-        &self,
-        context: &CudaContext,
-        conv: &mut PrefillConv,
-        external_out: Option<&DeviceBuffer>,
-    ) -> Result<(), EngError> {
-        let status = conv.status.range(0, conv.status.bytes())?;
-        let destination = conv.destination_into(conv.rows, false, external_out)?;
-        let convolution = destination
-            .convolution
-            .expect("prefill convolution destination");
-        let [past, weight, output] = convolution.planes;
-        if status.bytes() != conv.rows * 4 {
-            return Err(bad("incorrect CUDA expert convolution status extent"));
-        }
-        status
-            .buffer()
-            .zero_at(&self.stream, status.offset(), status.bytes())?;
-        conv::rows(
-            context,
-            &self.stream,
-            conv::Variant::Residual,
-            OutputConvShape {
-                rows: conv.rows,
-                width: conv.stride / 4,
-                history: convolution.history,
-            },
-            conv::Rows::from_planes([destination.raw, past, weight, output, status]),
-        )?;
-        conv.written = conv.rows;
-        Ok(())
-    }
-
-    /// Reads the expert convolution's status and both visits' raw convolution history tails in
-    /// one pinned-buffer drain behind `wait_event` (which must prove every other stream has
-    /// finished reading both `attn_conv` and `mlp_conv`), then returns both buffer sets to the
-    /// pool.
-    #[allow(clippy::type_complexity)]
-    pub(in crate::family::inkling2) fn finish_prefill_conv_tails_checked(
-        &self,
-        context: &CudaContext,
-        attn_conv: PrefillConv,
-        mlp_conv: PrefillConv,
-        wait_event: &DeviceEvent,
-    ) -> Result<(VecDeque<Vec<f32>>, VecDeque<Vec<f32>>), EngError> {
-        self.finish_prefill_conv_tails_inner(context, attn_conv, mlp_conv, Some(wait_event))
-    }
-
-    /// Single-stream twin of [`Self::finish_prefill_conv_tails_checked`]: every consumer ran on
-    /// `self.stream`, so no cross-stream `wait_event` is needed before draining and recycling.
+    /// Single-stream drain of expert convolution status and both visits' raw convolution history
+    /// tails on `self.stream`, then returns both buffer sets to `self.conv_pool`.
     #[allow(clippy::type_complexity)]
     pub(in crate::family::inkling2) fn finish_prefill_conv_tails_on_stream(
         &self,
         context: &CudaContext,
         attn_conv: PrefillConv,
         mlp_conv: PrefillConv,
-    ) -> Result<(VecDeque<Vec<f32>>, VecDeque<Vec<f32>>), EngError> {
-        self.finish_prefill_conv_tails_inner(context, attn_conv, mlp_conv, None)
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn finish_prefill_conv_tails_inner(
-        &self,
-        context: &CudaContext,
-        attn_conv: PrefillConv,
-        mlp_conv: PrefillConv,
-        wait_event: Option<&DeviceEvent>,
     ) -> Result<(VecDeque<Vec<f32>>, VecDeque<Vec<f32>>), EngError> {
         let check_and_drain = || -> Result<(VecDeque<Vec<f32>>, VecDeque<Vec<f32>>), EngError> {
             if attn_conv.written != attn_conv.rows || mlp_conv.written != mlp_conv.rows {
@@ -1396,9 +1348,6 @@ impl ResidentAttention {
                     &mut work.transfer,
                     status_bytes + attn_bytes,
                 )?;
-                if let Some(wait_event) = wait_event {
-                    self.stream.wait(wait_event)?;
-                }
                 Ok(())
             })();
             work.transfer
@@ -1445,13 +1394,7 @@ impl ResidentAttention {
                 Ok(tails)
             }
             Err(err) => {
-                // Ensure the producer stream has finished reading both convolved planes before
-                // `attn_conv` and `mlp_conv` are dropped on error.
-                if let Some(wait_event) = wait_event {
-                    let _ = wait_event.synchronize();
-                } else {
-                    let _ = self.stream.synchronize();
-                }
+                let _ = self.stream.synchronize();
                 Err(err)
             }
         }

@@ -14,7 +14,7 @@ use crate::{
     expert_tier::{ExpertId, ExpertPayloadSource},
     family::{inkling2::cpu_forward::ROUTE_NORMALIZATION_FLOOR, step::moe_heat_gpu::StepMoeHeat},
     kernels::cuda::{
-        CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
+        CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
         prefill::{
             gemm_q::{
                 GemmQBuildIdsCall, GemmQIds, GemmQIdsOut, GemmQIdsShape, GemmQMmidCall,
@@ -379,7 +379,6 @@ pub(in crate::family::inkling2) struct DeferredRoute<'a> {
 
 /// Prompt rows that route on the device: `activations` holds the normalized rows, `router`
 /// names the layer's F32 router, and `bias` and `scale` are its expert bias and route scale.
-/// When `wait_event` is set, the expert stream waits on it once before reading `activations`.
 /// When `deferred` is set and the device-only path applies with a device destination, routing
 /// and experts execute directly on `deferred.stream` with zero host upload or sync.
 pub(in crate::family::inkling2) struct DeviceRoute<'a> {
@@ -389,7 +388,6 @@ pub(in crate::family::inkling2) struct DeviceRoute<'a> {
     pub(in crate::family::inkling2) rank: usize,
     pub(in crate::family::inkling2) hidden: usize,
     pub(in crate::family::inkling2) activations: DeviceRange<'a>,
-    pub(in crate::family::inkling2) wait_event: Option<&'a DeviceEvent>,
     pub(in crate::family::inkling2) deferred: Option<DeferredRoute<'a>>,
     pub(in crate::family::inkling2) record_routes: bool,
 }
@@ -782,13 +780,11 @@ impl GgufCuda {
         };
         let mut counts = [DenseGemvGroupCounts::default(); 2];
         let mut grouped_slots = [0; 2];
-        if deferred.is_none() {
-            if let Some(d) = route.deferred {
-                // Caller produced `activations` on `d.stream`, but fallback runs on `scratch.stream`.
-                d.stream.synchronize()?;
-            } else if let Some(event) = route.wait_event {
-                scratch.stream.wait(event)?;
-            }
+        if deferred.is_none()
+            && let Some(d) = route.deferred
+        {
+            // Caller produced `activations` on `d.stream`, but fallback runs on `scratch.stream`.
+            d.stream.synchronize()?;
         }
         for first in (0..rows).step_by(window) {
             let count = (rows - first).min(window);

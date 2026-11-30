@@ -54,10 +54,7 @@ crate::family::switch_table::switch_table! {
         PrefillRebuildGates = "FIFI_INKLING_CUDA_PREFILL_REBUILD_GATES", true;
         PrefillResidentExpertConv = "FIFI_INKLING_CUDA_PREFILL_RESIDENT_EXPERT_CONV", true;
         PrefillKvPrep = "FIFI_INKLING_CUDA_PREFILL_KV_PREP", true;
-        PrefillDevicePrompt = "FIFI_INKLING_CUDA_PREFILL_DEVICE_PROMPT", true;
         PrefillDeviceEmbed = "FIFI_INKLING_CUDA_PREFILL_DEVICE_EMBED", true;
-        PrefillDeviceBanked = "FIFI_INKLING_CUDA_PREFILL_DEVICE_BANKED", true;
-        PrefillEventSync = "FIFI_INKLING_CUDA_PREFILL_EVENT_SYNC", true;
         PrefillUnifiedWalk = "FIFI_INKLING_CUDA_PREFILL_UNIFIED_WALK", true;
         PrefillDeviceConv = "FIFI_INKLING_CUDA_PREFILL_DEVICE_CONV", true;
         PrefillResidentQuery = "FIFI_INKLING_CUDA_PREFILL_RESIDENT_QUERY", true;
@@ -104,6 +101,18 @@ mod tests {
     fn the_diagnostic_paths_are_off_by_default() {
         for switch in [Switch::Profile, Switch::PrefillQ8RowReuseReport] {
             assert!(!TABLE[switch as usize].2, "{switch:?}");
+        }
+    }
+
+    #[test]
+    fn retired_five_stream_prefill_switches_are_removed() {
+        let names: Vec<_> = TABLE.iter().map(|row| row.1).collect();
+        for retired in [
+            "FIFI_INKLING_CUDA_PREFILL_DEVICE_PROMPT",
+            "FIFI_INKLING_CUDA_PREFILL_DEVICE_BANKED",
+            "FIFI_INKLING_CUDA_PREFILL_EVENT_SYNC",
+        ] {
+            assert!(!names.contains(&retired), "retired switch still present: {retired}");
         }
     }
 }

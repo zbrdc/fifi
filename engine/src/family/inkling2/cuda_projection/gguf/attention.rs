@@ -16,7 +16,7 @@ use crate::{
         resident_history::upload_rows,
     },
     kernels::cuda::{
-        CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
+        CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
         resident::{
             dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape},
             relative_attention::{
@@ -138,7 +138,6 @@ pub(in crate::family::inkling2) struct ResidentAttention {
     projection_headroom: u64,
     reserve_credit: u64,
     stream: DeviceStream,
-    conv_done: DeviceEvent,
     query_tiles: bool,
     state: RefCell<Runtime>,
     prefill: RefCell<Option<prefill::Workspace>>,
@@ -352,7 +351,6 @@ impl Plan {
             return Ok(None);
         }
         let stream = context.stream()?;
-        let conv_done = context.event()?;
         arena.write_at(&stream, 0, &self.tables)?;
         let transfer = context.pinned_buf(self.scratch_bytes)?;
         if credit_reserve {
@@ -388,7 +386,6 @@ impl Plan {
             projection_headroom,
             reserve_credit: credit,
             stream,
-            conv_done,
             query_tiles: self.projected_rows.is_some() && prefill::query_tiles_enabled(context),
             prefill: RefCell::default(),
             conv_pool: SetPool::new(prefill::CONV_POOL),
@@ -474,13 +471,6 @@ impl ResidentAttention {
 
     pub(super) fn projected_rows(&self) -> Option<usize> {
         self.projected_rows
-    }
-
-    pub(in crate::family::inkling2) fn wait_event(
-        &self,
-        event: &DeviceEvent,
-    ) -> Result<(), EngError> {
-        self.stream.wait(event)
     }
 
     pub(in crate::family::inkling2) fn stream(&self) -> &DeviceStream {
@@ -1532,7 +1522,6 @@ mod tests {
             projection_headroom: 0,
             reserve_credit: 0,
             stream,
-            conv_done: ctx.event().unwrap(),
             query_tiles: false,
             prefill: RefCell::default(),
             conv_pool: SetPool::new(prefill::CONV_POOL),

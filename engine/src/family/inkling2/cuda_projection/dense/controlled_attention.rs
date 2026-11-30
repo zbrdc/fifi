@@ -7,7 +7,7 @@ use super::{
 use crate::{
     EngError,
     kernels::cuda::{
-        CudaContext, DeviceEvent, DeviceRange, DeviceStream,
+        CudaContext, DeviceRange, DeviceStream,
         resident::inkling_controller::Arithmetic,
     },
 };
@@ -192,39 +192,9 @@ impl DenseStep {
         Ok(Some(plan.tile(values)))
     }
 
-    /// [`Self::controlled_attention_batch`] of rows `first..first + count` of device planes:
-    /// the tile's gates and raw triples are prepared on the device from each role's
-    /// [input, message] pairs and norm weight, with no host rows. When `event_sync` is true and
-    /// no host projection columns are read back (`readback` holds only the `3 * count` health
-    /// words), records `sidecar_ready` behind the async health copy and returns it so attention
-    /// can start immediately on its own stream; the caller must then call
-    /// [`Self::finish_device_health`] (or [`Self::drain_transfer`] on error).
-    #[allow(clippy::type_complexity)]
-    pub(in crate::family::inkling2::cuda_projection) fn controlled_attention_device_batch<
-        'a,
-        const N: usize,
-    >(
-        &'a self,
-        context: &CudaContext,
-        (rows, (first, count)): (&ControlledRows<'_>, (usize, usize)),
-        controllers: [ControllerWeights<'a>; 3],
-        weights: [Option<ResidentProjection<'a>>; N],
-        (eps, arithmetic, keep, event_sync): (f32, Arithmetic, &[usize], bool),
-    ) -> Result<Option<(Vec<[Vec<f32>; N]>, Option<DeviceRange<'a>>, Option<&'a DeviceEvent>)>, EngError>
-    {
-        self.controlled_attention_device_batch_impl(
-            context,
-            None,
-            (rows, (first, count)),
-            controllers,
-            weights,
-            (eps, arithmetic, keep, event_sync),
-        )
-    }
-
-    /// Single-stream [`Self::controlled_attention_device_batch`] executing directly on `stream`:
-    /// when `host_widths` are all zero, skips recording `sidecar_ready` and defers health check to
-    /// [`Self::finish_device_health_on`]. Returns `(host, side, deferred_health)`.
+    /// Single-stream device-controlled attention batch executing directly on `stream`:
+    /// when `host_widths` are all zero, defers health check to [`Self::finish_device_health_on`].
+    /// Returns `(host, side, deferred_health)`.
     #[allow(clippy::type_complexity)]
     pub(in crate::family::inkling2::cuda_projection) fn controlled_attention_device_batch_on<
         'a,
@@ -238,18 +208,65 @@ impl DenseStep {
         weights: [Option<ResidentProjection<'a>>; N],
         (eps, arithmetic, keep): (f32, Arithmetic, &[usize]),
     ) -> Result<Option<(Vec<[Vec<f32>; N]>, Option<DeviceRange<'a>>, bool)>, EngError> {
-        let Some((host, side, deferred)) = self.controlled_attention_device_batch_impl(
-            context,
-            Some(stream),
-            (rows, (first, count)),
-            controllers,
-            weights,
-            (eps, arithmetic, keep, false),
-        )?
-        else {
+        let ControlledRows {
+            pairs,
+            gammas,
+            health,
+            rows: total,
+            hidden,
+            gate_eps,
+        } = *rows;
+        if count == 0
+            || first.checked_add(count).is_none_or(|end| end > total)
+            || pairs.bytes() != 3 * total * 2 * hidden * size_of::<f32>()
+            || health.bytes() != 3 * total * 2 * size_of::<f32>()
+            || gammas
+                .iter()
+                .any(|g| g.bytes() != hidden * size_of::<f32>())
+        {
+            return Err(bad("invalid device CUDA controlled attention rows"));
+        }
+        let Some(plan) = self.controlled_plan([count, hidden], controllers, weights, keep)? else {
             return Ok(None);
         };
-        Ok(Some((host, side, deferred.is_some())))
+        let m = count;
+        let words = size_of::<f32>();
+        let enqueue = || {
+            for (role, gamma) in gammas.iter().enumerate() {
+                let rows_at = role * total + first;
+                context.inkling_prepare_controller(
+                    stream,
+                    [
+                        pairs.slice(rows_at * 2 * hidden * words, m * 2 * hidden * words)?,
+                        *gamma,
+                        self.range(
+                            Slot::Output,
+                            plan.gates + role * m * 3 * hidden,
+                            m * 3 * hidden,
+                        )?,
+                        self.range(Slot::Output, role * m * 2 * hidden, m * 2 * hidden)?,
+                        health.slice(rows_at * 2 * words, m * 2 * words)?,
+                    ],
+                    ([hidden, m], gate_eps),
+                )?;
+            }
+            self.enqueue_controlled_on(context, stream, &plan, (eps, arithmetic))
+        };
+        if plan.host_widths.iter().all(|&w| w == 0) {
+            let mut transfer = self.transfer.borrow_mut();
+            let queued = enqueue()
+                .and_then(|()| context.copy_to_pinned(stream, plan.readback, &mut transfer, 0));
+            if let Err(err) = queued {
+                transfer.synchronize_after_enqueue(stream, Err(err))?;
+            }
+            let empty_host = (0..m)
+                .map(|_| std::array::from_fn(|_| Vec::new()))
+                .collect();
+            return Ok(Some((empty_host, plan.side, true)));
+        }
+        let values = self.run_device_rows(context, stream, plan.readback, enqueue)?;
+        let (host, side) = plan.tile(values);
+        Ok(Some((host, side, false)))
     }
 
     /// Deferred single-stream variant of [`Self::controlled_attention_device_batch_on`]: keeps
@@ -321,86 +338,6 @@ impl DenseStep {
             return Err(err);
         }
         Ok(Some((plan.host_out, plan.side)))
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn controlled_attention_device_batch_impl<'a, const N: usize>(
-        &'a self,
-        context: &CudaContext,
-        caller_stream: Option<&DeviceStream>,
-        (rows, (first, count)): (&ControlledRows<'_>, (usize, usize)),
-        controllers: [ControllerWeights<'a>; 3],
-        weights: [Option<ResidentProjection<'a>>; N],
-        (eps, arithmetic, keep, event_sync): (f32, Arithmetic, &[usize], bool),
-    ) -> Result<Option<(Vec<[Vec<f32>; N]>, Option<DeviceRange<'a>>, Option<&'a DeviceEvent>)>, EngError>
-    {
-        let ControlledRows {
-            pairs,
-            gammas,
-            health,
-            rows: total,
-            hidden,
-            gate_eps,
-        } = *rows;
-        if count == 0
-            || first.checked_add(count).is_none_or(|end| end > total)
-            || pairs.bytes() != 3 * total * 2 * hidden * size_of::<f32>()
-            || health.bytes() != 3 * total * 2 * size_of::<f32>()
-            || gammas
-                .iter()
-                .any(|g| g.bytes() != hidden * size_of::<f32>())
-        {
-            return Err(bad("invalid device CUDA controlled attention rows"));
-        }
-        let Some(plan) = self.controlled_plan([count, hidden], controllers, weights, keep)? else {
-            return Ok(None);
-        };
-        let stream = caller_stream.unwrap_or(&self.stream);
-        let m = count;
-        let words = size_of::<f32>();
-        let enqueue = || {
-            for (role, gamma) in gammas.iter().enumerate() {
-                let rows_at = role * total + first;
-                context.inkling_prepare_controller(
-                    stream,
-                    [
-                        pairs.slice(rows_at * 2 * hidden * words, m * 2 * hidden * words)?,
-                        *gamma,
-                        self.range(
-                            Slot::Output,
-                            plan.gates + role * m * 3 * hidden,
-                            m * 3 * hidden,
-                        )?,
-                        self.range(Slot::Output, role * m * 2 * hidden, m * 2 * hidden)?,
-                        health.slice(rows_at * 2 * words, m * 2 * words)?,
-                    ],
-                    ([hidden, m], gate_eps),
-                )?;
-            }
-            self.enqueue_controlled_on(context, stream, &plan, (eps, arithmetic))
-        };
-        if (caller_stream.is_some() || event_sync) && plan.host_widths.iter().all(|&w| w == 0) {
-            let mut transfer = self.transfer.borrow_mut();
-            let queued = enqueue()
-                .and_then(|()| context.copy_to_pinned(stream, plan.readback, &mut transfer, 0))
-                .and_then(|()| {
-                    if caller_stream.is_some() {
-                        Ok(())
-                    } else {
-                        stream.record(&self.sidecar_ready)
-                    }
-                });
-            if let Err(err) = queued {
-                transfer.synchronize_after_enqueue(stream, Err(err))?;
-            }
-            let empty_host = (0..m)
-                .map(|_| std::array::from_fn(|_| Vec::new()))
-                .collect();
-            return Ok(Some((empty_host, plan.side, Some(&self.sidecar_ready))));
-        }
-        let values = self.run_device_rows(context, stream, plan.readback, enqueue)?;
-        let (host, side) = plan.tile(values);
-        Ok(Some((host, side, None)))
     }
 
     /// The arena layout and launches of one controlled attention tile of `m` rows, or none
