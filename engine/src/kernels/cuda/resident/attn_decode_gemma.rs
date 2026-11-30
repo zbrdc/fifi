@@ -15,7 +15,7 @@
 //! synchronizes.
 //!
 //! Every refusal is a BadRequest and happens before any native call: the backend is
-//! usable; m is in 1..=64; query heads 16 with kv heads 1 or 8, or 8 with 2;
+//! usable; m is in 1..=64; query/kv heads (16,1), (16,8), (8,2), (32,16), or (32,4);
 //! head_dim is 256 or
 //! 512; cells is positive; the scale is finite below 1e30 in magnitude; every range
 //! holds its bytes at 4-byte alignment; out overlaps none of q, the K code plane or
@@ -62,13 +62,16 @@ pub(crate) struct AttnDecodeGemmaCall<'b> {
 }
 
 /// The query/kv head shapes the Gemma attention and RoPE kernels admit: 16 query
-/// heads with 1 or 8 kv heads (the Humanizer local/global layers), or 8 with 2
-/// (the Bolt layers). Pure geometry checked before any native call, so the
+/// heads with 1 or 8 kv heads (the Humanizer local/global layers), 8 with 2
+/// (the Bolt layers), or 32 with 16 or 4 (31B local/global). Pure geometry checked before any native call, so the
 /// admission is testable on the host.
 pub(crate) fn admit_gemma_heads(n_q_head: usize, n_kv_head: usize) -> Result<(), EngError> {
-    if !matches!((n_q_head, n_kv_head), (16, 1) | (16, 8) | (8, 2)) {
+    if !matches!(
+        (n_q_head, n_kv_head),
+        (16, 1) | (16, 8) | (8, 2) | (32, 16) | (32, 4)
+    ) {
         return Err(EngError::BadRequest(format!(
-            "the gemma kernels need query heads 16 with kv heads 1 or 8, or 8 with 2, \
+            "the gemma kernels need (q,kv) heads (16,1), (16,8), (8,2), (32,16), or (32,4), \
              got {n_q_head} and {n_kv_head}"
         )));
     }

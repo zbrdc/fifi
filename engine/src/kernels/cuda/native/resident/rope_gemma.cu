@@ -66,7 +66,8 @@ extern "C" int inference_cuda_rope_gemma_launch(const inference_cuda_rope_gemma_
         if (args->rows_q < 1 || args->rows_q > 64 || args->rows_k < 1 || args->rows_k > 64)
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         if (!(args->n_q_head == 16 && (args->n_kv_head == 1 || args->n_kv_head == 8))
-            && !(args->n_q_head == 8 && args->n_kv_head == 2))
+            && !(args->n_q_head == 8 && args->n_kv_head == 2)
+            && !(args->n_q_head == 32 && (args->n_kv_head == 16 || args->n_kv_head == 4)))
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         if (args->head_dim != 256 && args->head_dim != 512)
             return INFERENCE_CUDA_INVALID_ARGUMENT;

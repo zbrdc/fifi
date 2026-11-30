@@ -5,9 +5,8 @@ use crate::kernels::cuda::{CudaContext, testkit};
 
 #[test]
 fn gemma_head_shapes_are_admitted_and_refused() {
-    // The Bolt (8,2) shape and the Humanizer (16,1)/(16,8) shapes are admitted;
-    // their neighbours are refused before any native call.
-    for (q, kv) in [(16, 1), (16, 8), (8, 2)] {
+    // Bolt, Humanizer, and 31B local/global geometry; neighbouring shapes are refused.
+    for (q, kv) in [(16, 1), (16, 8), (8, 2), (32, 16), (32, 4)] {
         assert!(
             admit_gemma_heads(q, kv).is_ok(),
             "({q},{kv}) must be admitted"
@@ -22,12 +21,86 @@ fn gemma_head_shapes_are_admitted_and_refused() {
         (2, 8),
         (0, 0),
         (32, 8),
+        (32, 1),
+        (32, 2),
+        (32, 32),
+        (16, 16),
     ] {
         let error = admit_gemma_heads(q, kv).expect_err("neighbour must be refused");
         assert!(
             matches!(error, crate::EngError::BadRequest(_)),
             "({q},{kv}): {error:?}"
         );
+    }
+}
+
+/// One visible key makes the output equal to its V code; each KV head has a
+/// distinct value, checking both 31B GQA mappings on device (including the last head).
+#[test]
+fn thirty_one_b_head_mapping_on_device() {
+    if !testkit::device_present("attn_decode_gemma 31B head mapping") {
+        return;
+    }
+    for (kv_heads, dim) in [(16usize, 256usize), (4, 512)] {
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let q_bytes = 32 * dim * 4;
+        let plane_bytes = kv_heads * dim;
+        let scale_bytes = kv_heads * dim / 32 * 2;
+        let q = testkit::upload_filled(&ctx, 0, q_bytes);
+        let codes = testkit::upload_filled(&ctx, 0, plane_bytes);
+        let values: Vec<u8> = (0..kv_heads)
+            .flat_map(|head| std::iter::repeat_n((head + 1) as u8, dim))
+            .collect();
+        let v = testkit::upload_bytes(&ctx, &values);
+        let scales = testkit::upload_bytes(
+            &ctx,
+            &half::f16::from_f32(1.0)
+                .to_bits()
+                .to_le_bytes()
+                .repeat(scale_bytes / 2),
+        );
+        let len = testkit::upload_bytes(&ctx, &1i32.to_le_bytes());
+        for split in [false, true] {
+            let out = testkit::upload_filled(&ctx, 0xff, q_bytes);
+            let part = testkit::upload_filled(&ctx, 0, 32 * (2 + dim) * 4);
+            ctx.attn_decode_gemma(
+                &stream,
+                AttnDecodeGemmaCall {
+                    out: out.range(0, q_bytes).expect("out"),
+                    status: None,
+                    q: q.range(0, q_bytes).expect("q"),
+                    k_codes: codes.range(0, plane_bytes).expect("codes"),
+                    k_scales: scales.range(0, scale_bytes).expect("scales"),
+                    v_codes: v.range(0, plane_bytes).expect("values"),
+                    v_scales: scales.range(0, scale_bytes).expect("scales"),
+                    kv_len: len.range(0, 4).expect("len"),
+                    m: 1,
+                    n_q_head: 32,
+                    n_kv_head: kv_heads,
+                    head_dim: dim,
+                    cells: 1,
+                    window: 0,
+                    ring: 0,
+                    scale: 1.0,
+                    split: split.then(|| AttnDecodeGemmaSplit {
+                        part: part.range(0, 32 * (2 + dim) * 4).expect("part"),
+                        max_splits: 1,
+                        min_keys: 8,
+                    }),
+                },
+            )
+            .expect("attention");
+            stream.synchronize().expect("completion");
+            let got = testkit::floats(&testkit::read_bytes(&ctx, &out, q_bytes));
+            for h in 0..32 {
+                let expected = (h * kv_heads / 32 + 1) as f32;
+                assert!(
+                    got[h * dim..(h + 1) * dim].iter().all(|&v| v == expected),
+                    "kv_heads={kv_heads} split={split} q_head={h}"
+                );
+            }
+        }
     }
 }
 

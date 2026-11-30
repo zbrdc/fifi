@@ -8,7 +8,7 @@
 //! it is queued. It allocates nothing, copies nothing and never synchronizes.
 //!
 //! Every refusal is a BadRequest and happens before any native call: the backend is
-//! usable, rows are in 1..=64, query heads 16 with kv heads 1 or 8, or 8 with 2,
+//! usable, rows are in 1..=64, query/kv heads (16,1), (16,8), (8,2), (32,16), or (32,4),
 //! head_dim matches
 //! the mode (256 local, 512 global), the ranges hold their rows at 4-byte alignment,
 //! and q shares no byte with k. A refused call changes nothing.

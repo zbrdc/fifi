@@ -5,8 +5,15 @@ use crate::kernels::cuda::{CudaContext, testkit};
 #[test]
 fn rope_head_dim_modes_are_admitted_and_refused() {
     // 256 local and 512 global are admitted; mismatched pairs are refused before
-    // any native call. The (8,2) head shape is shared with the attention kernel
-    // and host-tested there via admit_gemma_heads.
+    // any native call. RoPE shares the head-shape guard with attention.
+    for (q, kv, dim, global) in [(32, 16, 256, false), (32, 4, 512, true)] {
+        assert!(super::super::attn_decode_gemma::admit_gemma_heads(q, kv).is_ok());
+        assert!(admit_rope_head_dim(dim, global).is_ok());
+    }
+    assert!(matches!(
+        super::super::attn_decode_gemma::admit_gemma_heads(32, 8),
+        Err(crate::EngError::BadRequest(_))
+    ));
     assert!(admit_rope_head_dim(256, false).is_ok());
     assert!(admit_rope_head_dim(512, true).is_ok());
     for (dim, global) in [
@@ -67,6 +74,51 @@ fn matches_the_frozen_reference_at_position_8191() {
         stream.synchronize().expect("completion");
         let expected = fixture[dim * 4..].as_chunks::<8>().0;
         for (name, buffer, heads) in [("q", &q, 16), ("k", &k, kv_heads)] {
+            let actual = testkit::floats(&testkit::read_bytes(&ctx, buffer, dim * heads * 4));
+            for (index, value) in actual.iter().enumerate() {
+                let reference = f64::from_le_bytes(expected[index % dim]);
+                assert!(
+                    (f64::from(*value) - reference).abs() <= 2e-6 + 2e-5 * reference.abs(),
+                    "{name} dim={dim} element={index}: {value} versus {reference}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn thirty_one_b_rotates_every_q_and_k_head() {
+    if !testkit::device_present("rope_gemma 31B head coverage") {
+        return;
+    }
+    for (fixture, dim, global, kv_heads) in
+        [(LOCAL, 256usize, false, 16usize), (GLOBAL, 512, true, 4)]
+    {
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let single = &fixture[..dim * 4];
+        let q = testkit::upload_bytes(&ctx, &single.repeat(32));
+        let k = testkit::upload_bytes(&ctx, &single.repeat(kv_heads));
+        let pos = testkit::upload_bytes(&ctx, &8191i32.to_le_bytes());
+        ctx.rope_gemma(
+            &stream,
+            RopeGemmaCall {
+                q: q.range(0, q.bytes()).expect("q"),
+                k: k.range(0, k.bytes()).expect("k"),
+                pos: pos.range(0, 4).expect("pos"),
+                factors: None,
+                rows_q: 1,
+                rows_k: 1,
+                n_q_head: 32,
+                n_kv_head: kv_heads,
+                head_dim: dim,
+                global_mode: global,
+            },
+        )
+        .expect("rotation");
+        stream.synchronize().expect("completion");
+        let expected = fixture[dim * 4..].as_chunks::<8>().0;
+        for (name, buffer, heads) in [("q", &q, 32), ("k", &k, kv_heads)] {
             let actual = testkit::floats(&testkit::read_bytes(&ctx, buffer, dim * heads * 4));
             for (index, value) in actual.iter().enumerate() {
                 let reference = f64::from_le_bytes(expected[index % dim]);
