@@ -218,6 +218,7 @@ For supported user-facing variables, see [Environment variables](environment.md)
 | `FIFI_INKLING_CUDA_PREFILL_DEVICE_CONV` | on | Keeps all four short-convolution histories (`k`, `v`, `attn`, `mlp`) and attention/controller statuses device-resident across the unified `Walk` chunk with a single chunk-end sync; `0` rolls back to the qualified U3a single-stream unified `Walk` with per-visit host convolution tail readbacks. |
 | `FIFI_CUDA_GEMM_Q_CODEBOOK` | on | `0` rolls back codebook/2-bit prefill quant formats (`IQ1`/`IQ2`/`IQ3`/`IQ4`/`Q2_0`) from Ampere INT8 `gemm_q` to `gemm_dq`. |
 | `FIFI_CUDA_GEMM_FP_TC` | on | `0` rolls back `F32`/`BF16`/`F16` prefill projections (`m >= 16`) from Ampere TF32 Tensor Core GEMM to SIMT FP32 `dense_gemv`. |
+| `FIFI_CUDA_MLA_UNABSORBED_FAST` | on | `0` rolls back unabsorbed MLA prefill (`mla_kv_expand` and `mla_attn_unabsorbed`) from pipelined 128×128 expand and 2-stage `ex2.approx` attention to the legacy 64×64 expand and single-buffered IEEE `expf` kernels. Read once per process. |
 | `FIFI_INKLING_CUDA_PREFILL_WEIGHT_WINDOW` | `64` | Prefill weight window size on CUDA. |
 | `FIFI_INKLING_CUDA_PREFILL_ROUTER_INPUT_REUSE` | on | `0` disables gathering resident expert inputs from batched router input. |
 | `FIFI_INKLING_CUDA_PREFILL_Q8_ROW_REUSE` | on | `0` disables paired F32 activation rows for resident Q8_0 attention (SM75+). |

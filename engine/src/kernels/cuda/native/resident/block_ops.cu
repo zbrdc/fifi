@@ -671,6 +671,32 @@ int probe_sm80(Kernel kernel, int *out_stage, int *err_out) {
     return arm[device];
 }
 
+/* Same as probe_sm80, additionally requesting maximum shared-memory carveout once per device
+ * so 32-40 KiB static-SMEM kernels achieve 2 CTAs/SM on sm_86/sm_89 (100 KiB SMEM/SM). */
+template <typename Kernel>
+int probe_sm80_max_smem(Kernel kernel, int *out_stage, int *err_out) {
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 16) device = 0;
+    static int arm[16] = {};
+    if (arm[device] == 0) {
+        Failure failure;
+        cudaFuncAttributes attr = {};
+        failure.record(cudaFuncGetAttributes(&attr, kernel), INFERENCE_CUDA_STAGE_LAUNCH);
+        if (failure.ok() && attr.ptxVersion >= 80) {
+            (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
+            (void)cudaGetLastError();
+        }
+        report_stage(out_stage, failure.stage);
+        if (!failure.ok()) {
+            *err_out = (int)failure.err;
+            return 0;
+        }
+        arm[device] = attr.ptxVersion >= 80 ? 1 : 2;
+    }
+    return arm[device];
+}
+
 }  // namespace
 
 extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_ops_args *args,
@@ -997,10 +1023,11 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
         }
         case INFERENCE_CUDA_BLOCK_OP_MLA_KV_EXPAND: {
             const long long k_len = i[0], heads = i[1], rank = i[2], rope = i[3];
-            const long long d_out = i[4], k_base = i[5], transpose_w = i[6];
+            const long long d_out = i[4], k_base = i[5], transpose_w = i[6], fast_mode = i[7];
             if (k_len < 1 || k_len > 65536 || heads < 1 || heads > 256 || rank != kMlaRank ||
                 rope != kMlaRope || d_out != kUnabNope || k_base < 0 ||
-                k_base > 0x7fffffffLL - k_len || (transpose_w != 0 && transpose_w != 1))
+                k_base > 0x7fffffffLL - k_len || (transpose_w != 0 && transpose_w != 1) ||
+                (fast_mode != 0 && fast_mode != 1))
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             slots.use(0, (k_base + k_len) * (rank + rope) * 2, false);
             slots.use(1, heads * rank * d_out * 4, false);
@@ -1008,20 +1035,40 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
             if (!slots.valid() || !aligned(p[0], 16) || !aligned(p[1], 16) || !aligned(p[2], 16))
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             int err = 0;
-            const int arm = probe_sm80(mla_kv_expand_kernel<true>, out_stage, &err);
+            const int arm =
+                fast_mode == 1
+                    ? (transpose_w
+                           ? probe_sm80_max_smem(mla_kv_expand_fast_kernel<true>, out_stage, &err)
+                           : probe_sm80_max_smem(mla_kv_expand_fast_kernel<false>, out_stage, &err))
+                    : probe_sm80(mla_kv_expand_kernel<true>, out_stage, &err);
             if (arm == 0) return err;
             if (arm == 1) {
-                const dim3 grid((unsigned)(d_out / kUnabExpBn),
-                                (unsigned)((k_len + kUnabExpBm - 1) / kUnabExpBm),
-                                (unsigned)heads);
-                if (transpose_w) {
-                    mla_kv_expand_kernel<true><<<grid, 256, 0, s>>>(
-                        (const __half *)p[0], (const float *)p[1], (__half *)p[2], (int)k_len,
-                        (int)k_base);
+                if (fast_mode == 1) {
+                    const dim3 grid(1u,
+                                    (unsigned)((k_len + kUnabExpFastBm - 1) / kUnabExpFastBm),
+                                    (unsigned)heads);
+                    if (transpose_w) {
+                        mla_kv_expand_fast_kernel<true><<<grid, 256, 0, s>>>(
+                            (const __half *)p[0], (const float *)p[1], (__half *)p[2], (int)k_len,
+                            (int)k_base);
+                    } else {
+                        mla_kv_expand_fast_kernel<false><<<grid, 256, 0, s>>>(
+                            (const __half *)p[0], (const float *)p[1], (__half *)p[2], (int)k_len,
+                            (int)k_base);
+                    }
                 } else {
-                    mla_kv_expand_kernel<false><<<grid, 256, 0, s>>>(
-                        (const __half *)p[0], (const float *)p[1], (__half *)p[2], (int)k_len,
-                        (int)k_base);
+                    const dim3 grid((unsigned)(d_out / kUnabExpBn),
+                                    (unsigned)((k_len + kUnabExpBm - 1) / kUnabExpBm),
+                                    (unsigned)heads);
+                    if (transpose_w) {
+                        mla_kv_expand_kernel<true><<<grid, 256, 0, s>>>(
+                            (const __half *)p[0], (const float *)p[1], (__half *)p[2], (int)k_len,
+                            (int)k_base);
+                    } else {
+                        mla_kv_expand_kernel<false><<<grid, 256, 0, s>>>(
+                            (const __half *)p[0], (const float *)p[1], (__half *)p[2], (int)k_len,
+                            (int)k_base);
+                    }
                 }
             } else {
                 mla_kv_expand_fallback_kernel<<<dim3((unsigned)k_len, (unsigned)heads), kUnabNope,
@@ -1034,10 +1081,12 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
         case INFERENCE_CUDA_BLOCK_OP_MLA_ATTN_UNABSORBED: {
             const long long n = i[0], heads = i[1], nope = i[2], rope = i[3], rank = i[4];
             const long long v_dim = i[5], pos0 = i[6], k_base = i[7], k_len = i[8];
+            const long long fast_mode = i[9];
             if (n < 1 || n > 65536 || heads < 1 || heads > 256 || nope != kUnabNope ||
                 rope != kUnabRope || rank != kMlaRank || v_dim != kUnabV || pos0 < 0 ||
                 pos0 > 0x7fffffffLL - n - kUnabBr || k_base < 0 ||
-                k_base > 0x7fffffffLL - k_len || k_len < 1 || k_len > 65536 || k_base >= pos0 + n)
+                k_base > 0x7fffffffLL - k_len || k_len < 1 || k_len > 65536 ||
+                k_base >= pos0 + n || (fast_mode != 0 && fast_mode != 1))
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             slots.use(0, n * heads * (nope + rope) * 4, false);
             slots.use(1, heads * k_len * nope * 2, false);
@@ -1049,15 +1098,26 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
                 !aligned(p[3], 16) || !aligned(p[4], 8) || !aligned(p[5], 8))
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             int err = 0;
-            const int arm = probe_sm80(mla_attn_unabsorbed_tile_kernel, out_stage, &err);
+            const int arm =
+                (fast_mode == 1 && f[0] >= 0.f)
+                    ? probe_sm80_max_smem(mla_attn_unabsorbed_fast_kernel, out_stage, &err)
+                    : probe_sm80(mla_attn_unabsorbed_tile_kernel, out_stage, &err);
             if (arm == 0) return err;
             if (arm == 1) {
                 const unsigned tiles_q = (unsigned)((n + kUnabBr - 1) / kUnabBr);
-                mla_attn_unabsorbed_tile_kernel<<<dim3(tiles_q, (unsigned)heads), kUnabThreads, 0,
-                                                  s>>>(
-                    (const float *)p[0], (const __half *)p[1], (const __half *)p[2],
-                    (const __half *)p[3], (float *)p[4], (float *)p[5], (int)n, (int)heads,
-                    (int)pos0, (int)k_base, (int)k_len, f[0]);
+                if (fast_mode == 1 && f[0] >= 0.f) {
+                    mla_attn_unabsorbed_fast_kernel<<<dim3(tiles_q, (unsigned)heads), kUnabThreads,
+                                                      0, s>>>(
+                        (const float *)p[0], (const __half *)p[1], (const __half *)p[2],
+                        (const __half *)p[3], (float *)p[4], (float *)p[5], (int)n, (int)heads,
+                        (int)pos0, (int)k_base, (int)k_len, f[0]);
+                } else {
+                    mla_attn_unabsorbed_tile_kernel<<<dim3(tiles_q, (unsigned)heads), kUnabThreads,
+                                                      0, s>>>(
+                        (const float *)p[0], (const __half *)p[1], (const __half *)p[2],
+                        (const __half *)p[3], (float *)p[4], (float *)p[5], (int)n, (int)heads,
+                        (int)pos0, (int)k_base, (int)k_len, f[0]);
+                }
             } else {
                 mla_attn_unabsorbed_fallback_kernel<<<dim3((unsigned)n, (unsigned)heads), kUnabV, 0,
                                                       s>>>(

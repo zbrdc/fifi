@@ -87,7 +87,8 @@ extern "C" {
  *             [cells][rank+rope] (16B aligned); p1 w f32 ([heads][rank][d_out] when transpose_w=1,
  *             [heads][d_out][rank] when transpose_w=0, 16B aligned); p2 out f16
  *             [heads][k_len][d_out] (W, 16B aligned). i0 k_len; i1 heads; i2 rank (512);
- *             i3 rope (64); i4 d_out (128); i5 k_base; i6 transpose_w (0 or 1).
+ *             i3 rope (64); i4 d_out (128); i5 k_base; i6 transpose_w (0 or 1);
+ *             i7 fast_mode (0 = legacy 64x64, 1 = pipelined 128x128).
  * 24 MLA_ATTN_UNABSORBED one key-tile pass of tiled unabsorbed FlashAttention (m16n8k16 on
  *             sm_80+, scalar fallback otherwise). Tiles must run contiguously starting at
  *             k_base = 0 with k_base < pos0 + n: k_base == 0 initializes out/ml, k_base > 0
@@ -97,7 +98,9 @@ extern "C" {
  *             for shared k_rope); p3 v f16 [heads][k_len][v_dim] (16B aligned); p4 out f32
  *             [n][heads][v_dim] (W, 8B aligned); p5 ml f32 [n][heads][2] (W, 8B aligned).
  *             i0 n; i1 heads; i2 nope (128); i3 rope (64); i4 rank (512); i5 v_dim (128);
- *             i6 pos0; i7 k_base; i8 k_len; f0 scale.
+ *             i6 pos0; i7 k_base; i8 k_len; i9 fast_mode (0 = legacy, 1 = 2-stage ex2.approx;
+ *             must remain constant across all tiles of a pass because ml stores log2-scaled
+ *             maxes when fast_mode=1); f0 scale.
  */
 enum {
     INFERENCE_CUDA_BLOCK_OP_HC_READ = 1,

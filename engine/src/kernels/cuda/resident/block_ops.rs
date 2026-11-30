@@ -20,6 +20,15 @@ use crate::kernels::cuda::native::resident::block_ops::{
 };
 use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 
+/// Selects the pipelined 128x128 expand and 2-stage `ex2.approx` unabsorbed MLA kernels on sm_80+.
+/// Default on; set `FIFI_CUDA_MLA_UNABSORBED_FAST=0` to roll back to the legacy kernels.
+fn mla_unabsorbed_fast_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("FIFI_CUDA_MLA_UNABSORBED_FAST").is_none_or(|v| v.to_str() != Some("0"))
+    })
+}
+
 /// Slots of the generic argument block, named in refusal text.
 const SLOT_NAMES: [&str; PTRS] = [
     "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11",
@@ -449,6 +458,35 @@ impl<'b> BlockOp<'b> {
         w: DeviceRange<'b>,
         out: DeviceRange<'b>,
     ) -> Result<Self, EngError> {
+        Self::mla_kv_expand_mode(
+            k_len,
+            heads,
+            rank,
+            rope,
+            d_out,
+            k_base,
+            transpose_w,
+            mla_unabsorbed_fast_enabled(),
+            cache,
+            w,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mla_kv_expand_mode(
+        k_len: usize,
+        heads: usize,
+        rank: usize,
+        rope: usize,
+        d_out: usize,
+        k_base: usize,
+        transpose_w: bool,
+        fast_mode: bool,
+        cache: DeviceRange<'b>,
+        w: DeviceRange<'b>,
+        out: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
         Ok(Self::new(
             23,
             &[
@@ -459,6 +497,7 @@ impl<'b> BlockOp<'b> {
                 d_out,
                 k_base,
                 usize::from(transpose_w),
+                usize::from(fast_mode),
             ],
             &[],
         )?
@@ -478,6 +517,29 @@ impl<'b> BlockOp<'b> {
         out: DeviceRange<'b>,
         ml: DeviceRange<'b>,
     ) -> Result<Self, EngError> {
+        Self::mla_attn_unabsorbed_mode(
+            shape,
+            v_dim,
+            (pos0, k_base, k_len),
+            scale,
+            mla_unabsorbed_fast_enabled(),
+            [qb, k_nope, cache, v],
+            out,
+            ml,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mla_attn_unabsorbed_mode(
+        shape: MlaShape,
+        v_dim: usize,
+        (pos0, k_base, k_len): (usize, usize, usize),
+        scale: f32,
+        fast_mode: bool,
+        [qb, k_nope, cache, v]: [DeviceRange<'b>; 4],
+        out: DeviceRange<'b>,
+        ml: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
         let MlaShape {
             n,
             heads,
@@ -487,7 +549,18 @@ impl<'b> BlockOp<'b> {
         } = shape;
         Ok(Self::new(
             24,
-            &[n, heads, nope, rope, rank, v_dim, pos0, k_base, k_len],
+            &[
+                n,
+                heads,
+                nope,
+                rope,
+                rank,
+                v_dim,
+                pos0,
+                k_base,
+                k_len,
+                usize::from(fast_mode),
+            ],
             &[scale],
         )?
         .read(0, qb, bytes(&[n, heads, nope + rope, 4])?)

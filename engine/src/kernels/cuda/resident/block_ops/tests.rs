@@ -1454,3 +1454,164 @@ fn the_unabsorbed_latent_expand_and_attention_match_the_absorbed_path() {
         "k_base >= pos0 + n should be refused"
     );
 }
+
+/// Pipelined 128x128 unabsorbed KV expand matches the legacy 64x64 kernel bit-for-bit across
+/// partial and multi-tile `k_len`, and 2-stage `ex2.approx` unabsorbed attention matches the
+/// legacy unabsorbed attention across 1-, 2-, and multi-stage key loops (and `scale == 0`).
+#[test]
+fn the_unabsorbed_latent_fast_kernels_match_legacy() {
+    let Some(r) = rig("block_ops mla unabsorbed fast") else {
+        return;
+    };
+    let (nope, rope, rank, v_dim) = (128usize, 64usize, 512usize, 128usize);
+    let row = rank + rope;
+    let scale = 1.0f32 / ((nope + rope) as f32).sqrt();
+
+    // 1. Bit-exact expand parity across partial (<128), exact (128), and multi-tile (>128) sizes.
+    let heads = 8usize;
+    let wk = r.up(&data(301, heads * rank * nope, 0.15));
+    let wv = r.up(&data(302, heads * v_dim * rank, 0.15));
+    let total_rows = 300usize;
+    let mut cache_bytes = f16_bytes(&data(303, total_rows * row, 0.4));
+    cache_bytes.extend(0x7E00u16.to_le_bytes().repeat(64 * row));
+    let cache = r.up_bytes(&cache_bytes);
+
+    for (k_base, k_len) in [(0usize, 1usize), (3, 17), (0, 64), (7, 128), (11, 129), (19, 257)] {
+        for (transpose_w, w) in [(true, &wk), (false, &wv)] {
+            let bytes = heads * k_len * nope * 2;
+            let out_legacy = r.up_bytes(&0x7E00u16.to_le_bytes().repeat(heads * k_len * nope));
+            let out_fast = r.up_bytes(&0x7E00u16.to_le_bytes().repeat(heads * k_len * nope));
+            r.run(
+                BlockOp::mla_kv_expand_mode(
+                    k_len,
+                    heads,
+                    rank,
+                    rope,
+                    nope,
+                    k_base,
+                    transpose_w,
+                    false,
+                    whole(&cache),
+                    whole(w),
+                    whole(&out_legacy),
+                )
+                .expect("legacy expand"),
+            );
+            r.run(
+                BlockOp::mla_kv_expand_mode(
+                    k_len,
+                    heads,
+                    rank,
+                    rope,
+                    nope,
+                    k_base,
+                    transpose_w,
+                    true,
+                    whole(&cache),
+                    whole(w),
+                    whole(&out_fast),
+                )
+                .expect("fast expand"),
+            );
+            let got_legacy = testkit::read_bytes(&r.ctx, &out_legacy, bytes);
+            let got_fast = testkit::read_bytes(&r.ctx, &out_fast, bytes);
+            assert_eq!(
+                got_fast, got_legacy,
+                "mla_kv_expand fast vs legacy must be bit-exact (transpose_w={transpose_w} k_base={k_base} k_len={k_len})"
+            );
+        }
+    }
+
+    // 2. End-to-end fast vs legacy unabsorbed attention (including k_len=1 and scale=0).
+    for (n, pos0, heads, tile_keys, q_scale, attn_scale) in [
+        (1usize, 0usize, 8usize, 1usize, 0.35f32, scale),
+        (17, 0, 8, 32, 0.35, 0.0),
+        (17, 0, 8, 32, 0.35, scale),
+        (64, 0, 8, 64, 0.8, scale),
+        (137, 275, 16, 160, 1.2, scale),
+    ] {
+        let total_keys = pos0 + n;
+        let cells = total_keys + 32;
+        let shape = MlaShape {
+            n,
+            heads,
+            nope,
+            rope,
+            rank,
+        };
+        let qb = r.up(&data(401 + n as u64, n * heads * (nope + rope), q_scale));
+        let wk = r.up(&data(402 + heads as u64, heads * rank * nope, 0.12));
+        let wv = r.up(&data(403 + heads as u64, heads * v_dim * rank, 0.12));
+        let mut cache_bytes = f16_bytes(&data(404 + pos0 as u64, total_keys * row, 0.4));
+        cache_bytes.extend(0x7E00u16.to_le_bytes().repeat((cells - total_keys) * row));
+        let cache = r.up_bytes(&cache_bytes);
+
+        let run_mode = |fast_mode: bool| -> Vec<f32> {
+            let k_buf = r.up_bytes(&0x7E00u16.to_le_bytes().repeat(heads * tile_keys * nope));
+            let v_buf = r.up_bytes(&0x7E00u16.to_le_bytes().repeat(heads * tile_keys * v_dim));
+            let out_unab = r.up(&vec![f32::NAN; n * heads * v_dim]);
+            let ml = r.up(&vec![f32::NAN; n * heads * 2]);
+            let mut k_base = 0;
+            while k_base < total_keys {
+                let k_len = tile_keys.min(total_keys - k_base);
+                let k_tile = k_buf.range(0, heads * k_len * nope * 2).expect("k_tile");
+                let v_tile = v_buf.range(0, heads * k_len * v_dim * 2).expect("v_tile");
+                r.run(
+                    BlockOp::mla_kv_expand_mode(
+                        k_len,
+                        heads,
+                        rank,
+                        rope,
+                        nope,
+                        k_base,
+                        true,
+                        fast_mode,
+                        whole(&cache),
+                        whole(&wk),
+                        k_tile,
+                    )
+                    .expect("expand k"),
+                );
+                r.run(
+                    BlockOp::mla_kv_expand_mode(
+                        k_len,
+                        heads,
+                        rank,
+                        rope,
+                        v_dim,
+                        k_base,
+                        false,
+                        fast_mode,
+                        whole(&cache),
+                        whole(&wv),
+                        v_tile,
+                    )
+                    .expect("expand v"),
+                );
+                r.run(
+                    BlockOp::mla_attn_unabsorbed_mode(
+                        shape,
+                        v_dim,
+                        (pos0, k_base, k_len),
+                        attn_scale,
+                        fast_mode,
+                        [whole(&qb), k_tile, whole(&cache), v_tile],
+                        whole(&out_unab),
+                        whole(&ml),
+                    )
+                    .expect("unabsorbed attn"),
+                );
+                k_base += k_len;
+            }
+            r.read(&out_unab, n * heads * v_dim)
+        };
+
+        let got_legacy = run_mode(false);
+        let got_fast = run_mode(true);
+        assert!(
+            got_fast.iter().all(|v| v.is_finite()),
+            "fast unabsorbed output finite (n={n} pos0={pos0})"
+        );
+        assert_close("mla_unabsorbed fast vs legacy", &got_fast, &got_legacy, 2e-3);
+    }
+}
