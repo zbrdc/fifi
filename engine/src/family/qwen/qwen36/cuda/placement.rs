@@ -3,13 +3,20 @@
 use super::card_load::ModelWeights;
 use super::dims::{KvMode, StepDims};
 use crate::EngError;
-use crate::family::decode_step::shard::{ShardLoad, ShardRuns, ShardTable, shard_loads};
+use crate::family::decode_step::shard::{
+    ATTN_Q_PER_KV_HEAD as SHARD_Q_GROUP, ShardLoad, ShardRuns, ShardTable,
+    VALUE_BLOCK as SHARD_VALUE_BLOCK, shard_loads,
+};
 use crate::family::decode_step::state_layout::{DeltaPool, KvPool};
 use crate::family::gguf_model::Role;
+use crate::family::mem::tp_placement::{ATTN_Q_PER_KV_HEAD, VALUE_BLOCK};
 pub(crate) use crate::family::mem::tp_placement::{
-    CardCommitment, DealDim, DeviceProfile, PlacementPolicy, PlacementReceipt, TpPlacementBackend,
-    TpRuns, plan_tp_placement, profiles_from_facts, tp_dims,
+    DealDim, DeviceProfile, PlacementPolicy, PlacementReceipt, TpPlacementBackend, TpRuns,
+    plan_tp_placement, profiles_from_facts, tp_dims,
 };
+
+const _: () = assert!(VALUE_BLOCK == SHARD_VALUE_BLOCK);
+const _: () = assert!(ATTN_Q_PER_KV_HEAD == SHARD_Q_GROUP);
 
 /// Model geometry, per-tensor checkpoint sizes, and observed device profiles at load.
 pub(crate) struct PlacementRequest<'a> {

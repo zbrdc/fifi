@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
+#[allow(unused_imports)]
 pub(super) use crate::family::mem::streamed_admission::ACTIVATION_WORKSPACE_BYTES;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) use crate::family::mem::streamed_admission::ChunkStreamPlan;
@@ -269,9 +270,10 @@ pub(super) fn host_available_bytes() -> Option<u64> {
 pub(super) mod cuda {
     use super::{LABEL, NemotronExecSpec, NemotronTextSpec, serving_plan};
     pub(crate) use crate::family::mem::streamed_admission::cuda::{
-        CudaAdmission, CudaPlanInput, CudaTransferLimits, DEVICE_WEIGHT_CACHE_REQUEST_BYTES,
-        admit_cuda_plan,
+        CudaAdmission, CudaTransferLimits,
     };
+    #[cfg(test)]
+    pub(crate) use crate::family::mem::streamed_admission::cuda::{CudaPlanInput, admit_cuda_plan};
     use crate::{
         EngError, family::mem::streamed_admission::cuda::admit_cuda_serving_payloads,
         memory::MemoryPolicy,
@@ -294,7 +296,7 @@ pub(super) mod cuda {
             cache_entries.unwrap_or(0),
         )?;
         admit_cuda_serving_payloads(
-            (LABEL, "nemotron35"),
+            LABEL,
             components,
             &payloads,
             cache_entries,

@@ -7,6 +7,7 @@ mod artifact;
 mod cuda;
 mod deltanet;
 pub(crate) mod factory;
+#[allow(unused_imports)]
 pub(in crate::family::qwen::flash_next) use crate::family::mem::moe_context as host_plan;
 mod hyper;
 mod load;

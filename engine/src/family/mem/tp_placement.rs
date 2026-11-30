@@ -10,8 +10,8 @@ use std::ops::Range;
 use crate::EngError;
 
 const MIB: u64 = 1024 * 1024;
-const ATTN_Q_PER_KV_HEAD: usize = 8;
-const VALUE_BLOCK: usize = 256;
+pub(crate) const ATTN_Q_PER_KV_HEAD: usize = 8;
+pub(crate) const VALUE_BLOCK: usize = 32;
 const NATIVE_ROWS_MULTIPLE: usize = 4;
 
 fn refuse(message: String) -> EngError {

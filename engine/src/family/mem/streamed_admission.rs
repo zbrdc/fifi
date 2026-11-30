@@ -555,8 +555,6 @@ pub(crate) mod cuda {
     /// Process-wide CUDA reservation ticket; ordinary `Drop` retains credit until proven cleanup.
     #[derive(Debug)]
     pub(crate) struct CudaAdmission {
-        label: &'static str,
-        log_prefix: &'static str,
         plan: CudaPlan,
         policy: MemoryPolicy,
         available_host: u64,
@@ -571,18 +569,11 @@ pub(crate) mod cuda {
         policy: MemoryPolicy,
         available_host: u64,
     ) -> Result<CudaAdmission, EngError> {
-        admit_cuda_plan_labeled(
-            DEFAULT_LABEL,
-            DEFAULT_LOG_PREFIX,
-            input,
-            policy,
-            available_host,
-        )
+        admit_cuda_plan_labeled(DEFAULT_LABEL, input, policy, available_host)
     }
 
     pub(crate) fn admit_cuda_plan_labeled(
-        label: &'static str,
-        log_prefix: &'static str,
+        label: &str,
         input: CudaPlanInput,
         policy: MemoryPolicy,
         available_host: u64,
@@ -612,8 +603,6 @@ pub(crate) mod cuda {
         }
         held.host = host;
         Ok(CudaAdmission {
-            label,
-            log_prefix,
             plan,
             policy,
             available_host,
@@ -646,7 +635,7 @@ pub(crate) mod cuda {
         }
 
         pub(crate) fn reserve_streaming(&mut self, plan: ChunkStreamPlan) -> Result<(), EngError> {
-            let label = self.label;
+            let label = DEFAULT_LABEL;
             if self.stream_plan.is_some() {
                 return Err(memory_error(label, "chunk streaming is already reserved"));
             }
@@ -715,7 +704,7 @@ pub(crate) mod cuda {
             integrated: bool,
             cache_budget: &mut u64,
         ) -> Result<Box<dyn FnOnce()>, EngError> {
-            let label = self.label;
+            let label = DEFAULT_LABEL;
             if memory.free > memory.total {
                 return Err(memory_error(
                     label,
@@ -793,8 +782,8 @@ pub(crate) mod cuda {
             *cache_budget = self.device_weight_cache_bytes();
             if self.resize_device_cache {
                 eprintln!(
-                    "{}: admitted {} bytes of CUDA weight cache with {free} free device bytes",
-                    self.log_prefix, *cache_budget
+                    "{DEFAULT_LOG_PREFIX}: admitted {} bytes of CUDA weight cache with {free} free device bytes",
+                    *cache_budget
                 );
             }
             Ok(Box::new(move || self.release_native_after_cleanup()))
@@ -826,7 +815,7 @@ pub(crate) mod cuda {
 
     /// Complete retained CUDA serving admission from scanned [`StreamedPayloads`].
     pub(crate) fn admit_cuda_serving_payloads(
-        (label, log_prefix): (&'static str, &'static str),
+        label: &str,
         components: ServingComponents,
         payloads: &StreamedPayloads,
         cache_entries: Option<usize>,
@@ -859,7 +848,7 @@ pub(crate) mod cuda {
             fit_loader_cache(label, &mut input, payloads, ceiling)?
         };
         Ok((
-            admit_cuda_plan_labeled(label, log_prefix, input, policy, available_host)?,
+            admit_cuda_plan_labeled(label, input, policy, available_host)?,
             entries,
         ))
     }

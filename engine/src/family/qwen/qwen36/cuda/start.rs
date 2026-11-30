@@ -2025,7 +2025,7 @@ fn replan_smaller(
         CudaFitAsk {
             free,
             weights,
-            int8_usable: true,
+            compact_usable: true,
             kv: Some(settings.kv),
             context: Some(settings.context_limit.saturating_sub(REPLAN_STEP)),
         },
