@@ -316,6 +316,8 @@ impl EngineConfig {
                     .and_then(|options| options.kv_cache.as_ref()),
                 "gemma4",
             ))
+        } else if self.family == RAON1_FAMILY {
+            Some((self.kv_cache.as_ref(), "raon1"))
         } else {
             None
         }
@@ -447,6 +449,12 @@ impl Config {
                     continue;
                 }
                 options.kv_cache = Some(cache);
+            } else if engine.family == RAON1_FAMILY {
+                if let Err(err) = cache.checked() {
+                    errors.push(format!("engines[{index}].{err}"));
+                    continue;
+                }
+                engine.kv_cache = Some(cache);
             } else if engine.family == FLINT_FAMILY {
                 errors.push(refuse("the flint family has no GGUF disk tier yet"));
             } else {

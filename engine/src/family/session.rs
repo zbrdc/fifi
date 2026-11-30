@@ -96,6 +96,24 @@ pub(crate) trait TokenStepper {
     fn kept_generation(&self) -> u64 {
         0
     }
+    /// Whether this stepper can export and import self-contained full [`StateSnapshot`]s
+    /// (including all attention KV planes) that survive full process restarts.
+    fn supports_full_snapshot(&self) -> bool {
+        false
+    }
+    /// Exports a full self-contained [`StateSnapshot`] at `self.fed()` positions, when supported.
+    fn export_snapshot(&self) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
+        Ok(None)
+    }
+    /// Restores a full self-contained [`StateSnapshot`] onto the device, advancing `self.fed()`.
+    fn import_snapshot(
+        &mut self,
+        _snap: &crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<()> {
+        Err(EngError::BadRequest(
+            "this stepper does not support full state snapshots".to_string(),
+        ))
+    }
     /// Portable dormant KV recall telemetry snapshot when armed on this stepper (`None` when off).
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         None
@@ -1218,6 +1236,15 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
                 restore_ms_hint: restore_ms(&stored.saved.state),
             })
             .collect()
+    }
+
+    /// Removes and returns the stored LRU snapshot matching `(key, path)`, if present.
+    pub(crate) fn take_snapshot(&mut self, key: &[u32], path: &P) -> Option<S> {
+        let index = self
+            .lru
+            .iter()
+            .position(|stored| stored.saved.path == *path && stored.saved.key == key)?;
+        Some(self.lru.remove(index).saved.state)
     }
 
     /// Transfers a replaceable Tip only after the executor proves exclusive live ownership.

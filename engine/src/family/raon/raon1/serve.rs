@@ -25,9 +25,11 @@ pub(crate) fn start_raon1_engine(
     model_path: &Path,
     context_limit: Option<u32>,
     bundle: TokenizerBundle,
+    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
+    prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    let _ = (model_path, context_limit, bundle, ready_note);
+    let _ = (model_path, context_limit, bundle, kv_cache, prefix_reuse, ready_note);
     Err(EngError::BadRequest(
         "engine config: Raon-1 serves on CUDA; build with --features native-cuda on Linux".into(),
     ))
@@ -44,10 +46,13 @@ mod device {
     use crate::family::engine_announce::spawn_planned_engine;
     use crate::family::raon::raon1::cuda::{CHUNK, HeadRows, Raon1Device};
     use crate::family::session::Kept;
-    use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo, serial_reuse};
+    #[cfg(test)]
+    use crate::family::step::stepper::DeviceStepper;
+    use crate::family::step::stepper::{DeviceStep, ShortlistIo, serial_reuse_gguf_disk};
 
     /// The served stepper of Raon-1: shared position/generation/failure tracking over
     /// [`Raon1Device`].
+    #[cfg(test)]
     pub(crate) type RaonStep = DeviceStepper<Raon1Device>;
 
     impl DeviceStep for Raon1Device {
@@ -95,9 +100,9 @@ mod device {
             self.keep(rows)
         }
 
-        fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
-            self.put_back(kept)
-        }
+        fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> { self.put_back(kept) }
+        fn step_state(&self) -> Option<(&crate::family::step::state::State, &crate::kernels::cuda::DeviceStream)> { Some(self.step_state()) }
+        fn after_state_import(&mut self) { self.clear_cursor(); }
     }
 
     /// The engine thread loads the model and announces the context it planned once validated.
@@ -105,6 +110,8 @@ mod device {
         model_path: &Path,
         context_limit: Option<u32>,
         bundle: TokenizerBundle,
+        kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
+        prefix_reuse: bool,
         ready_note: ReadyNote,
     ) -> Result<StartedEngine, EngError> {
         let (_, files) = crate::family::gguf_select::candidates(model_path)?;
@@ -112,6 +119,7 @@ mod device {
             .first()
             .map(|file| file.path.clone())
             .ok_or_else(|| EngError::Checkpoint("raon1 serve: no GGUF file found".into()))?;
+        let text_identity = *bundle.identity();
         let eos = bundle.eos_token_ids().to_vec();
         let vocab = usize::try_from(bundle.vocab_size()).map_err(|_| {
             EngError::Checkpoint("raon1 serve: the vocabulary exceeds usize".into())
@@ -130,20 +138,14 @@ mod device {
                         "raon1 serve: the tokenizer vocabulary exceeds the checkpoint's".into(),
                     ));
                 }
-                let cells = model.cells();
+                let (cells, header, pos_enc) = (model.cells(), model.weights_header().clone(), model.position_encoding());
                 announce(u32::try_from(cells).unwrap_or(u32::MAX));
-                Ok(serial_reuse(
-                    RaonStep::over(model),
-                    eos,
-                    vocab,
-                    cells,
-                    CHUNK,
-                ))
+                serial_reuse_gguf_disk(
+                    model, eos, vocab, cells, CHUNK, FAMILY, "step.raon1",
+                    kv_cache.as_ref(), prefix_reuse, &path, &header, &text_identity, &pos_enc,
+                    format!("raon1-cuda-f16-mla; {}", crate::kernels::cuda::numeric_switches()),
+                )
             })?;
-        Ok(StartedEngine {
-            engine,
-            bundle,
-            context_limit: context,
-        })
+        Ok(StartedEngine { engine, bundle, context_limit: context })
     }
 }

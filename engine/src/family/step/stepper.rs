@@ -34,6 +34,52 @@ pub(crate) fn serial_reuse<D: DeviceStep>(
     )
 }
 
+/// Like [`serial_reuse`], additionally attaching a shared versioned GGUF [`StepDiskTier`] when
+/// `prefix_reuse` and the disk plan are enabled and the device exposes [`DeviceStep::step_state`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serial_reuse_gguf_disk<D: DeviceStep>(
+    device: D,
+    eos: Vec<u32>,
+    vocab: usize,
+    context: usize,
+    chunk: usize,
+    family_dir: &'static str,
+    adapter: &'static str,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    prefix_reuse: bool,
+    gguf_path: &std::path::Path,
+    header: &crate::weights::GgufHeader,
+    text_identity: &crate::tokenizer::TokenizerIdentity,
+    position_encoding: &crate::family::step::layout::PositionEncoding,
+    numeric_path: String,
+) -> Result<(SerialDecode<DeviceStepper<D>>, DecodeSession), EngError> {
+    let tier = if let Some((state, _)) = device.step_state() {
+        let shape = state.snapshot_shape();
+        crate::family::step::state_disk::open_serial_gguf_disk_tier(
+            D::OPERATION,
+            family_dir,
+            adapter,
+            kv_cache,
+            prefix_reuse,
+            gguf_path,
+            header,
+            text_identity,
+            &shape,
+            context,
+            position_encoding,
+            chunk,
+            numeric_path,
+        )?
+    } else {
+        None
+    };
+    let (mut exec, session) = serial_reuse(DeviceStepper::over(device), eos, vocab, context, chunk);
+    if let Some(tier) = tier {
+        exec = exec.with_disk_tier(tier);
+    }
+    Ok((exec, session))
+}
+
 /// Like [`serial_reuse`], with the kept-state store bounded by `limits`.
 pub(crate) fn serial_reuse_limits<D: DeviceStep>(
     stepper: DeviceStepper<D>,
@@ -162,6 +208,46 @@ pub(crate) trait DeviceStep {
 
     /// Restores a previously kept running-state snapshot.
     fn put_back(&mut self, kept: &Kept) -> Result<(), EngError>;
+
+    /// Shared device [`State`] and execution [`DeviceStream`] when this device supports full
+    /// self-contained snapshot export/import for restart-safe disk persistence.
+    fn step_state(&self) -> Option<(&crate::family::step::state::State, &DeviceStream)> {
+        None
+    }
+
+    /// Post-import hook (e.g. resetting a residual cursor) run right after importing a snapshot.
+    fn after_state_import(&mut self) {}
+
+    /// Whether this device supports self-contained full [`StateSnapshot`] export/import.
+    fn supports_full_snapshot(&self) -> bool {
+        self.step_state().is_some()
+    }
+
+    /// Exports a full device [`StateSnapshot`] at `rows` committed positions.
+    fn export_snapshot(
+        &self,
+        rows: usize,
+    ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError> {
+        match self.step_state() {
+            Some((state, stream)) => state.export_cuda_snapshot(stream, rows).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Imports a full device [`StateSnapshot`] (including recurrent and attention planes).
+    fn import_snapshot(
+        &mut self,
+        snap: &crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<(), EngError> {
+        let Some((state, stream)) = self.step_state() else {
+            return Err(EngError::BadRequest(
+                "this device step does not support full state snapshots".into(),
+            ));
+        };
+        state.import_cuda_snapshot(stream, snap)?;
+        self.after_state_import();
+        Ok(())
+    }
 }
 
 /// Shared [`TokenStepper`] over any [`DeviceStep`].
@@ -344,6 +430,32 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn kept_generation(&self) -> u64 {
         self.generation
+    }
+
+    fn supports_full_snapshot(&self) -> bool {
+        self.device.supports_full_snapshot()
+    }
+
+    fn export_snapshot(
+        &self,
+    ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError> {
+        self.device.export_snapshot(self.pos)
+    }
+
+    fn import_snapshot(
+        &mut self,
+        snap: &crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<(), EngError> {
+        let res = self.device.import_snapshot(snap);
+        if !matches!(res, Err(EngError::MemoryPlan(_))) {
+            self.checked(res)?;
+        } else {
+            res?;
+        }
+        self.generation += 1;
+        self.pos = snap.fed();
+        self.failed = false;
+        Ok(())
     }
 
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {

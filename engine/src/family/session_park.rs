@@ -2380,7 +2380,7 @@ pub(crate) fn open_card_disk(
     origin: &'static str,
     step_numeric_path: &str,
     batched_window: bool,
-    rope: &crate::family::qwen::sensenova::RopePlan,
+    position_encoding: &crate::family::step::layout::PositionEncoding,
 ) -> Option<crate::family::kv_disk::HostStoreDisk> {
     let off = if limits.entries == 0 && limits.roots == 0 {
         Some("prefix reuse is off")
@@ -2398,13 +2398,21 @@ pub(crate) fn open_card_disk(
         );
         return None;
     }
+    let pos_desc = position_encoding.describe();
     let num = format!(
-        "card step: {step_numeric_path}; rope {rope:?}; batched window {batched_window}; prefill float gemm tf32 {}; prefill codebook gemm_q {}; {}",
+        "card step: {step_numeric_path}; pos {pos_desc}; batched window {batched_window}; prefill float gemm tf32 {}; prefill codebook gemm_q {}; {}",
         crate::kernels::cuda::resident::dense_gemv::fp_tc_enabled(),
         crate::kernels::cuda::prefill::gemm_q::codebook_prefill_enabled(),
         crate::kernels::cuda::numeric_switches(),
     );
-    let load = crate::family::step::state_disk::load_identity(identity, shape, num);
+    let contract = crate::family::step::state_disk::family_contract(
+        "step.card",
+        "cuda.single-card",
+        shape,
+        position_encoding,
+        "chat",
+    );
+    let load = crate::family::step::state_disk::load_identity(identity, shape, contract, num);
     crate::family::kv_disk::HostStoreDisk::open(
         crate::family::step::state_disk::TIER_LABEL,
         resolved,

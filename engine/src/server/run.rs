@@ -859,7 +859,7 @@ fn start_sensenova(
 /// hold a draft model, which is skipped); the tokenizer comes from the same file.
 fn start_raon1(
     config: &EngineConfig,
-    _prefix_reuse: bool,
+    prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
     let files = crate::family::gguf_select::of_architecture(&config.model_dir, RAON1_ARCHITECTURE)?;
@@ -878,7 +878,19 @@ fn start_raon1(
     }
     let file = &files[0].path;
     let bundle = crate::tokenizer::gguf::bundle_from_gguf_for(file, crate::family::RAON1_PROTOCOL)?;
-    let started = raon1::serve::start_raon1_engine(file, config.context_limit, bundle, ready_note)?;
+    let kv_cache = config
+        .kv_cache
+        .as_ref()
+        .map(|opts| opts.checked().map_err(EngError::BadRequest))
+        .transpose()?;
+    let started = raon1::serve::start_raon1_engine(
+        file,
+        config.context_limit,
+        bundle,
+        kv_cache,
+        prefix_reuse,
+        ready_note,
+    )?;
     Ok(StartedEngine {
         engine: started.engine,
         bundle: Arc::new(started.bundle),

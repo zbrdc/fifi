@@ -390,7 +390,7 @@ impl CardHost {
             plan.origin,
             &step.numeric_path(),
             step.can_batch_window(),
-            rope,
+            &crate::family::step::layout::PositionEncoding::rotary(rope.dims, rope.freq_base, rope.factor, rope.original_context, [rope.sections[0] as u32, rope.sections[1] as u32, rope.sections[2] as u32], None),
         );
         self.log_host_budget();
     }

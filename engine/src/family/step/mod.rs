@@ -216,6 +216,11 @@ pub(crate) mod scratch;
     allow(dead_code, reason = "staged step seam for Metal families")
 )]
 pub(crate) mod site;
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(dead_code, reason = "portable snapshot types used by CUDA families and host tests")
+)]
+pub(crate) mod snapshot;
 #[allow(
     dead_code,
     reason = "host builds compile and test the shared sparse geometry and basis; CUDA builds expose diagnostic receipts and counters for tests and incremental family adoption"
@@ -232,7 +237,10 @@ pub(crate) mod spec_host;
     allow(dead_code, reason = "staged step seam for Metal families")
 )]
 pub(crate) mod state;
-#[cfg(feature = "native-cuda")]
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(dead_code, reason = "portable versioned step disk adapter used by CUDA families and host tests")
+)]
 pub(crate) mod state_disk;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod stepper;

@@ -1,44 +1,68 @@
-//! The shared step's use of the on-disk prefix tier. A saved prefix of the card step is a host
-//! [`StateSnapshot`]: the delta-rule ring and record, then the first positions of every attention
-//! visit's key and value planes, back to back in one buffer. The family tells the shared
-//! host-store adapter ([`HostFamily`]) how an entry is cut into objects (one per part of the
-//! buffer: the ring and the record are fixed state, each plane is pages), lets the writer read a
-//! stored snapshot's buffer in place, and lands a verified read in one allocation that becomes the
-//! new snapshot's buffer. When to write, how long a stop may wait and how a damaged entry falls
-//! back are the tier's.
+//! The shared step's unified, versioned on-disk prefix tier.
+//!
+//! Every model family running on `family::step` persists and restores its saved prefixes through
+//! one [`HostFamily`] adapter ([`StateFamily`]) and one versioned layout contract
+//! (`step-state-v2` / `step.state-snapshot.v2`). A saved prefix is a host [`StateSnapshot`]:
+//! optional recurrent convolution rings and state records (tagged by `RecurrentKind`), followed by
+//! each attention visit's canonical stored key plane and optional value plane in that visit's own
+//! geometry, format, and sliding-window policy.
+//!
+//! [`StateFamily`] maps each non-empty snapshot part to one object (fixed state first, then one
+//! `Pages` object per full or sliding-window plane), streams stored snapshot buffers in place with
+//! zero packing copies, and lands verified reads in one allocation admitted by
+//! `mem::entry_room_bytes`. [`StepDiskTier`] wraps [`HostStoreDisk`] + [`StateFamily`] +
+//! [`CheckpointPlan`] for single-session `SerialDecode` executors (such as Raon-1) with both full
+//! `StateSnapshot` persistence (surviving process restarts) and `Kept` evict-and-shorten promotion.
 
-use std::{marker::PhantomData, rc::Rc};
+use std::{marker::PhantomData, rc::Rc, time::Instant};
 
-use super::state::{PartKind, SnapshotShape, StateSnapshot};
+use super::layout::{CheckpointPlan, PositionEncoding, StepStateLayout};
+use super::snapshot::{PartKind, SnapshotShape, StateSnapshot};
 use crate::{
     EngError,
     family::{
         kv_disk::{
-            DiskTier, FamilyContract, HostFamily, LoadIdentity, ObjectRole, Plan, Resolved, Run,
-            SlabLayout, SlotBytes, SnapshotView, place_in_vec, vec_landing,
+            Capture, DiskTier, FamilyContract, HostFamily, HostStoreDisk, IndexConsistencyReport,
+            LoadIdentity, MIN_POSITIONS, ObjectRole, PUMP_EMIT_BYTES, Plan, Reason, Resolved, Run,
+            SlabLayout, SlotBytes, SnapshotView, drain_bound, held_of, hurry_flag, place_in_vec,
+            restore_tier, vec_landing,
         },
-        session::PrefixIdentity,
+        session::{Kept, PrefixIdentity, PrefixStore, SaveKind, StoreLimits},
     },
+    sched::job::PrefixTier,
 };
 
 /// What the shared tier calls the card step in its log lines.
 pub(crate) const TIER_LABEL: &str = "card step";
 
-/// Names the layout of a snapshot's buffer: bump it when [`StateSnapshot`] stores its parts
-/// differently.
-const LAYOUT_TAG: &str = "card-step-state-v1";
+/// Names the versioned layout of a step snapshot's buffer: bump whenever [`StateSnapshot`] stores
+/// its parts, per-visit metadata, or canonical ordering differently. Entries written under earlier
+/// tags (such as `card-step-state-v1`) hash to a different namespace and fall back to cold prefill.
+pub(crate) const LAYOUT_TAG: &str = "step-state-v2";
 
-/// What a single-card load of the shared step fixes about the entries it writes.
-const CONTRACT: FamilyContract = FamilyContract {
-    adapter: "step.card",
-    backend: "cuda.single-card",
-    snapshot_schema: "step.state-snapshot.v1",
-    payload_abi: "delta-ring-record.kv-planes-by-visit.v1",
-    position_policy: "absolute-rope-from-zero",
-    render_mode: "chat",
-};
+/// Versioned snapshot schema carried inside [`FamilyContract::snapshot_schema`].
+pub(crate) const SNAPSHOT_SCHEMA: &str = "step.state-snapshot.v2";
 
-/// The card step as the host-store adapter sees it: the shape of its snapshots and the most
+/// Builds the dynamic [`FamilyContract`] for a load on the shared step, deriving `payload_abi`
+/// from `shape` and `position_policy` from `position_encoding`.
+pub(crate) fn family_contract(
+    adapter: &'static str,
+    backend: &'static str,
+    shape: &SnapshotShape,
+    position_encoding: &PositionEncoding,
+    render_mode: &'static str,
+) -> FamilyContract {
+    FamilyContract {
+        adapter,
+        backend,
+        snapshot_schema: SNAPSHOT_SCHEMA,
+        payload_abi: shape.payload_abi(),
+        position_policy: position_encoding.policy_name(),
+        render_mode,
+    }
+}
+
+/// The shared step as the host-store adapter sees it: the shape of its snapshots and the most
 /// positions a session of the load can reach (not what the part in the step holds now). `P` is
 /// the path its prefix store keeps entries under.
 pub(crate) struct StateFamily<'a, P> {
@@ -62,8 +86,7 @@ impl<'a, P> StateFamily<'a, P> {
     }
 
     /// The family on a host whose free memory `available` reports.
-    #[cfg(test)]
-    fn with_available(mut self, available: fn(&'static str) -> Option<u64>) -> Self {
+    pub(crate) fn with_available(mut self, available: fn(&'static str) -> Option<u64>) -> Self {
         self.available = available;
         self
     }
@@ -125,8 +148,9 @@ impl<P: PartialEq + Clone> HostFamily for StateFamily<'_, P> {
 }
 
 /// The layout of an entry of `positions`: one object per part of the snapshot's buffer, back to
-/// back in its order. The ring and the record are fixed state (the same size at any length), the
-/// planes are pages. A part of no bytes has no object.
+/// back in its order. The recurrent ring and record are fixed state tagged by their mixer kind
+/// (`convolution`, `deltanet`, `mamba`); full and sliding-window attention planes are pages. A
+/// part of no bytes has no object.
 pub(crate) fn entry_layout(
     shape: &SnapshotShape,
     positions: usize,
@@ -163,12 +187,13 @@ pub(crate) fn entry_layout(
     Ok(layout)
 }
 
-/// What names a card-step load to an entry kept outside the process: the checkpoint, the
-/// tokenizer and the template it was built under, the layout of a snapshot's buffer, and the
-/// numeric path (every choice the load resolved at start that changes the numbers it computes).
+/// What names a shared-step load to an entry kept outside the process: the checkpoint, the
+/// tokenizer and template digests, the dynamic [`FamilyContract`], the canonical per-visit
+/// layout description under [`LAYOUT_TAG`], and the numeric path.
 pub(crate) fn load_identity(
     identity: &PrefixIdentity,
     shape: &SnapshotShape,
+    family: FamilyContract,
     numeric_path: String,
 ) -> LoadIdentity {
     LoadIdentity {
@@ -176,14 +201,18 @@ pub(crate) fn load_identity(
         tokenizer: identity.tokenizer.to_string(),
         template: identity.template.to_string(),
         numeric_path,
-        family: CONTRACT,
-        layout: format!("{LAYOUT_TAG}; {}", shape.describe()),
+        family,
+        layout: format!("{LAYOUT_TAG}; {}", shape.describe_canonical()),
     }
 }
 
 /// What a pooled card start needs to keep its saved prefixes on disk: the tier's directory and
 /// bounds, why it is on, and the checkpoint, tokenizer and template digests its entries are named
 /// by. `session_park::open_card_disk` opens the tier from it.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    expect(dead_code, reason = "constructed by CUDA pooled-card starts and tests")
+)]
 pub(crate) struct DiskPlan {
     pub(crate) resolved: Resolved,
     pub(crate) origin: &'static str,
@@ -194,6 +223,10 @@ impl DiskPlan {
     /// The disk plan of a start whose tier `planned` resolved: none while the tier is off,
     /// otherwise its directory and origin with the digests `identity` names the load's entries by
     /// (asked for only when the tier is on).
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        expect(dead_code, reason = "called by CUDA pooled-card starts and tests")
+    )]
     pub(crate) fn of(
         planned: Plan,
         identity: impl FnOnce() -> Result<PrefixIdentity, EngError>,
@@ -209,11 +242,489 @@ impl DiskPlan {
     }
 }
 
+/// Telemetry counters tracked by [`StepDiskTier`] for executor tests and diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StepDiskStats {
+    pub(crate) spills: u64,
+    pub(crate) promotions: u64,
+    pub(crate) shortened_promotions: u64,
+    pub(crate) corrupt_rejects: u64,
+}
+
+/// Structured durability result returned by [`StepDiskTier::drain_pending`], distinguishing
+/// persisted writes, unfinished pending writes, failures/timeouts, and the deepest durable
+/// checkpoint known on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "structured drain contract consumed by shutdown tests and residency orchestration"
+    )
+)]
+pub(crate) struct DrainOutcome {
+    pub(crate) persisted: bool,
+    pub(crate) pending: bool,
+    pub(crate) failed_or_timed_out: bool,
+    pub(crate) last_durable_positions: Option<usize>,
+}
+
+/// Shared disk-tier controller for [`crate::family::executor::SerialDecode`] executors, built
+/// directly on [`HostStoreDisk`], [`StateFamily`], and [`CheckpointPlan`].
+pub(crate) struct StepDiskTier {
+    disk: HostStoreDisk,
+    shape: SnapshotShape,
+    longest: usize,
+    plan: CheckpointPlan,
+    part_lengths: Vec<usize>,
+    available: fn(&'static str) -> Option<u64>,
+    stats: StepDiskStats,
+    last_tier: PrefixTier,
+    last_durable_positions: Option<usize>,
+    failed_before_drain: u64,
+}
+
+impl StepDiskTier {
+    /// Builds a [`StepDiskTier`] directly from a validated [`StepStateLayout`] and its
+    /// [`CheckpointPlan`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "layout-driven StepDiskTier constructor for host/executor tests and families"
+        )
+    )]
+    pub(crate) fn new(
+        disk: HostStoreDisk,
+        layout: &StepStateLayout,
+        plan: CheckpointPlan,
+        part_lengths: Vec<usize>,
+    ) -> Result<Self, EngError> {
+        let shape = SnapshotShape::from_layout(layout, 0)?;
+        Ok(Self::with_shape(
+            disk,
+            shape,
+            layout.rows(),
+            plan,
+            part_lengths,
+        ))
+    }
+
+    /// Builds a [`StepDiskTier`] from an explicit [`SnapshotShape`] and context ceiling.
+    pub(crate) fn with_shape(
+        disk: HostStoreDisk,
+        shape: SnapshotShape,
+        longest: usize,
+        plan: CheckpointPlan,
+        part_lengths: Vec<usize>,
+    ) -> Self {
+        let failed_before_drain = disk.tier.counters.failed;
+        Self {
+            disk,
+            shape,
+            longest,
+            plan,
+            part_lengths,
+            available: crate::family::mem::entry_room_bytes,
+            stats: StepDiskStats::default(),
+            last_tier: PrefixTier::default(),
+            last_durable_positions: None,
+            failed_before_drain,
+        }
+    }
+
+    fn family(&self) -> StateFamily<'_, ()> {
+        StateFamily::new(&self.shape, self.longest).with_available(self.available)
+    }
+
+    /// Whether `key` is eligible to be spilled to disk (avoiding unnecessary GPU D2H exports
+    /// for short prefixes or keys already queued/present on disk).
+    pub(crate) fn would_spill(&self, key: &[u32]) -> bool {
+        if key.len() < 2 {
+            return false;
+        }
+        let positions = key.len() - 1;
+        positions >= MIN_POSITIONS && positions <= self.longest && !self.disk.tier.has(key)
+    }
+
+    /// Enqueues a full [`StateSnapshot`] for zero-copy background persistence when eligible.
+    pub(crate) fn spill_snapshot(
+        &mut self,
+        key: &[u32],
+        kind: SaveKind,
+        snapshot: StateSnapshot,
+    ) -> bool {
+        if key.len() < 2 {
+            return false;
+        }
+        let positions = key.len() - 1;
+        if positions < MIN_POSITIONS || positions > self.longest || snapshot.fed() != positions {
+            return false;
+        }
+        if self.disk.tier.has(key) {
+            return false;
+        }
+        let offer = {
+            let family = self.family();
+            let Some(offer) = held_of(&family, key, kind, &snapshot, Reason::Watermark) else {
+                return false;
+            };
+            offer
+        };
+        self.disk.tier.enqueue(offer);
+        self.stats.spills += 1;
+        self.pump_background(PUMP_EMIT_BYTES);
+        if self.disk.tier.cache.has_exact(key) {
+            self.last_durable_positions = Some(
+                self.last_durable_positions
+                    .map_or(positions, |prev| prev.max(positions)),
+            );
+        }
+        true
+    }
+
+    /// Packs a [`Kept`] snapshot according to this tier's [`SnapshotShape`] and enqueues it for
+    /// background persistence when eligible.
+    pub(crate) fn spill_if_eligible<P: PartialEq>(
+        &mut self,
+        _store: &PrefixStore<Kept, P>,
+        key: &[u32],
+        _path: P,
+        kind: SaveKind,
+        kept: &Kept,
+    ) -> bool {
+        if key.len() < 2 {
+            return false;
+        }
+        let positions = key.len() - 1;
+        if positions < MIN_POSITIONS || positions > self.longest || kept.rows != positions {
+            return false;
+        }
+        if self.disk.tier.has(key) {
+            return false;
+        }
+        let Ok(snapshot) = StateSnapshot::from_kept(self.shape.clone(), kept) else {
+            return false;
+        };
+        self.spill_snapshot(key, kind, snapshot)
+    }
+
+    /// Promotes the longest verified full [`StateSnapshot`] from disk strictly longer than
+    /// `ram_best_len` using [`HostStoreDisk::promote`] and [`StateFamily`].
+    pub(crate) fn promote_snapshot(
+        &mut self,
+        below: &[u32],
+        ram_best_len: usize,
+    ) -> Option<(usize, StateSnapshot)> {
+        self.last_tier = PrefixTier::default();
+        let candidate = self.disk.tier.cache.lookup(below)?;
+        if candidate.key_len <= ram_best_len {
+            return None;
+        }
+        let missed_before = self.disk.tier.counters.missed;
+        let mut temp: PrefixStore<StateSnapshot, ()> = PrefixStore::with_limits(StoreLimits {
+            roots: 0,
+            entries: 1,
+        });
+        let shape = self.shape.clone();
+        let mut family =
+            StateFamily::<()>::new(&shape, self.longest).with_available(self.available);
+        self.disk.promote(&mut family, &mut temp, &(), below);
+        let corrupt_delta = self.disk.tier.counters.missed.saturating_sub(missed_before);
+        let hit = self.disk.tier.hit;
+        self.last_tier = restore_tier(Some(&mut self.disk), hit.map_or(0, |h| h.key_len), None);
+        let hit = hit?;
+        let snap = temp.take_snapshot(&below[..hit.key_len], &())?;
+        self.stats.promotions += 1;
+        if corrupt_delta > 0 {
+            self.stats.corrupt_rejects += corrupt_delta;
+        }
+        Some((hit.key_len, snap))
+    }
+
+    /// Promotes the longest admissible [`Kept`] checkpoint from disk strictly longer than what
+    /// `store` already holds, evicting RAM entries and shortening to an earlier saved checkpoint
+    /// when tight RAM admission declines a longer candidate.
+    pub(crate) fn promote_prefix_budgeted<P: PartialEq + Clone>(
+        &mut self,
+        store: &mut PrefixStore<Kept, P>,
+        below: &[u32],
+        path: P,
+        ram_budget: Option<u64>,
+        admit: fn(usize) -> Result<(), EngError>,
+    ) -> bool {
+        self.last_tier = PrefixTier::default();
+        self.disk.tier.hit = None;
+        let ram_best = store.longest_candidate_len(below, &path).unwrap_or(0);
+        let candidates = self.disk.tier.cache.lookup_all(below);
+        if candidates.is_empty() {
+            return false;
+        }
+        let mut tried_longer = false;
+
+        for candidate in candidates {
+            if candidate.key_len <= ram_best || candidate.key_len < 2 {
+                break;
+            }
+            let positions = candidate.key_len - 1;
+            let _ = self.plan;
+            let Ok(bytes) = self.shape.bytes(positions) else {
+                continue;
+            };
+            let need_u64 = bytes as u64;
+            if let Some(limit) = ram_budget {
+                if need_u64 > limit {
+                    tried_longer = true;
+                    continue;
+                }
+                while store.snapshots().map(Kept::bytes).sum::<u64>() + need_u64 > limit {
+                    if !store.evict_lru_one(None) {
+                        break;
+                    }
+                }
+                if store.snapshots().map(Kept::bytes).sum::<u64>() + need_u64 > limit {
+                    tried_longer = true;
+                    continue;
+                }
+            }
+            if admit(bytes).is_err() {
+                // Evict cached RAM entries to free room before giving up on this candidate.
+                while admit(bytes).is_err() {
+                    if !store.evict_lru_one(None) {
+                        break;
+                    }
+                }
+                if admit(bytes).is_err() {
+                    tried_longer = true;
+                    continue;
+                }
+            }
+            let shape = self.shape.clone();
+            let mut family =
+                StateFamily::<()>::new(&shape, self.longest).with_available(self.available);
+            let Ok(slab_layout) = family.layout(positions) else {
+                continue;
+            };
+            let Ok(mut landing) =
+                family.begin_landing(&mut self.disk.tier, positions, &slab_layout)
+            else {
+                tried_longer = true;
+                continue;
+            };
+            let began = Instant::now();
+            let read_res =
+                self.disk
+                    .tier
+                    .read_into(&candidate, below, &slab_layout, &mut |slab, part| {
+                        place_in_vec(&mut landing, slab, part)
+                    });
+            let stats = match read_res {
+                Ok(stats) => stats,
+                Err(removed) => {
+                    if removed {
+                        self.stats.corrupt_rejects += 1;
+                    }
+                    continue;
+                }
+            };
+            let Ok(snap) = family.finish_landing(landing, positions) else {
+                self.disk.tier.counters.missed += 1;
+                continue;
+            };
+            let Ok(kept) = snap.into_kept_with_lengths(&self.part_lengths) else {
+                self.disk.tier.counters.missed += 1;
+                continue;
+            };
+            let Some(&pending) = below[..candidate.key_len].last() else {
+                continue;
+            };
+            let kind = match candidate.capture {
+                Capture::Tip => SaveKind::Tip,
+                Capture::Periodic => SaveKind::Periodic,
+            };
+            if matches!(
+                store.save_loaded(
+                    &below[..candidate.key_len],
+                    pending,
+                    path.clone(),
+                    kind,
+                    kept
+                ),
+                Ok(true)
+            ) {
+                self.disk.tier.counters.restored += 1;
+                self.disk.tier.hit = Some(crate::family::kv_disk::Hit {
+                    key_len: candidate.key_len,
+                    bytes: stats.bytes,
+                    ms: stats.ms,
+                });
+                self.last_tier = restore_tier(Some(&mut self.disk), candidate.key_len, None);
+                self.stats.promotions += 1;
+                if tried_longer {
+                    self.stats.shortened_promotions += 1;
+                }
+                let _ = began;
+                return true;
+            }
+        }
+        self.last_tier = restore_tier(Some(&mut self.disk), 0, None);
+        false
+    }
+
+    /// Pumps queued background disk writes up to `budget` bytes.
+    pub(crate) fn pump_background(&mut self, budget: usize) {
+        let shape = self.shape.clone();
+        let family = StateFamily::<()>::new(&shape, self.longest).with_available(self.available);
+        self.disk.pump_with(&family, budget);
+    }
+
+    /// Whether any background disk write is still queued or running.
+    pub(crate) fn pending(&self) -> bool {
+        self.disk.pending()
+    }
+
+    /// Drains pending background writes on graceful shutdown and reports explicit durability.
+    pub(crate) fn drain_pending(&mut self) -> DrainOutcome {
+        let shape = self.shape.clone();
+        let family = StateFamily::<()>::new(&shape, self.longest).with_available(self.available);
+        let failed_before = self.disk.tier.counters.failed;
+        self.disk.tier.drain(
+            Vec::new(),
+            0,
+            &|positions| family.layout(positions),
+            hurry_flag(),
+            &drain_bound,
+        );
+        let pending = self.disk.pending();
+        let failed_now = self.disk.tier.counters.failed;
+        let failed_or_timed_out =
+            pending || failed_now > failed_before || failed_now > self.failed_before_drain;
+        self.failed_before_drain = failed_now;
+        if !pending && !failed_or_timed_out && self.disk.tier.cache.entry_count() > 0 {
+            self.last_durable_positions = self.last_durable_positions.or(Some(MIN_POSITIONS));
+        }
+        DrainOutcome {
+            persisted: !pending && !failed_or_timed_out && self.disk.tier.cache.entry_count() > 0,
+            pending,
+            failed_or_timed_out,
+            last_durable_positions: self.last_durable_positions,
+        }
+    }
+
+    /// Verifies that every indexed disk manifest still has its underlying content-addressed
+    /// objects on disk, removing any stale manifests cleanly.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "startup index consistency check exercised by tests and startup hooks"
+        )
+    )]
+    pub(crate) fn verify_startup_index(&self) -> Result<IndexConsistencyReport, String> {
+        self.disk.tier.cache.verify_index_consistency()
+    }
+
+    /// Whether the disk index holds an entry for `key`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "diagnostic query for disk tier tests")
+    )]
+    pub(crate) fn has_exact(&self, key: &[u32]) -> bool {
+        self.disk.tier.cache.has_exact(key)
+    }
+
+    /// Number of valid manifests indexed on disk.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "diagnostic query for disk tier tests")
+    )]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.disk.tier.cache.entry_count()
+    }
+
+    /// Snapshot of this tier's spill/promotion/corrupt-rejection counters.
+    pub(crate) fn disk_stats(&self) -> StepDiskStats {
+        self.stats
+    }
+
+    /// Most recent restore tier attribution (RAM vs disk hit, latency, miss/fail counts).
+    pub(crate) fn last_tier(&self) -> PrefixTier {
+        self.last_tier
+    }
+
+    /// Updates [`Self::last_tier`] after a RAM restore when disk was not used.
+    pub(crate) fn note_ram_restore(&mut self, restored_len: usize) {
+        self.disk.tier.hit = None;
+        self.last_tier = restore_tier(Some(&mut self.disk), restored_len, None);
+    }
+}
+
+/// Plans and opens a [`StepDiskTier`] for any GGUF-backed single-session [`SerialDecode`] family
+/// using the shared versioned [`StateFamily`] contract (`step-state-v2`).
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_serial_gguf_disk_tier(
+    label: &'static str,
+    family_dir: &'static str,
+    adapter: &'static str,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    prefix_reuse: bool,
+    gguf_path: &std::path::Path,
+    header: &crate::weights::GgufHeader,
+    text_identity: &crate::tokenizer::TokenizerIdentity,
+    shape: &SnapshotShape,
+    longest: usize,
+    position_encoding: &PositionEncoding,
+    piece: usize,
+    numeric_path: String,
+) -> Result<Option<StepDiskTier>, EngError> {
+    if !prefix_reuse {
+        eprintln!("{label}: kv disk tier off: prefix reuse is off");
+        return Ok(None);
+    }
+    let Some((resolved, origin)) = crate::family::kv_disk::plan_tier(kv_cache, family_dir, label)?
+    else {
+        return Ok(None);
+    };
+    let weights_hex = crate::weights::sha256_hex(
+        &crate::weights::gguf_identity_digest(header, gguf_path, None)
+            .map_err(|error| EngError::Checkpoint(format!("{label} prefix identity: {error}")))?,
+    );
+    let identity = PrefixIdentity {
+        weights: weights_hex.into(),
+        tokenizer: crate::weights::sha256_hex(&text_identity.tokenizer_json).into(),
+        template: crate::weights::sha256_hex(&text_identity.chat_template_jinja).into(),
+    };
+    let plan = CheckpointPlan::new(piece.max(1), 2, shape.has_recurrent(), None, 1)?;
+    let contract = family_contract(
+        adapter,
+        "cuda.single-card",
+        shape,
+        position_encoding,
+        "chat",
+    );
+    let load = load_identity(&identity, shape, contract, numeric_path);
+    let Some(disk) = HostStoreDisk::open(label, &resolved, origin, &load, 4) else {
+        return Ok(None);
+    };
+    Ok(Some(StepDiskTier::with_shape(
+        disk,
+        shape.clone(),
+        longest,
+        plan,
+        Vec::new(),
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family::kv_disk::HostStoreDisk;
+    use crate::family::kv_format::{KvFormat, KvRowShape};
     use crate::family::session::{PrefixStore, SaveKind, StoreLimits};
+    use crate::family::step::layout::{
+        AttentionSpec, KV_INT8_G32, RecurrentKind, SlidingWindow, StepStateLayout,
+    };
+    use crate::family::step::snapshot::{VisitSnapshotShape, WindowSnapshotSpec};
     use std::{collections::HashSet, path::Path, rc::Weak, time::Duration};
 
     /// The path the tests' stores keep entries under.
@@ -235,6 +746,20 @@ mod tests {
     /// [`shape`] with other delta-rule buffers or cache form.
     fn shape_with(ring: Option<usize>, record: Option<usize>, q8_kv: bool) -> SnapshotShape {
         SnapshotShape::for_test(ring, record, vec![true, true, false], 2, 64, q8_kv)
+    }
+
+    fn test_position() -> PositionEncoding {
+        PositionEncoding::rotary(64, 1_000_000.0, 1.0, 32_768, [0, 0, 0], None)
+    }
+
+    fn test_contract(shape: &SnapshotShape) -> FamilyContract {
+        family_contract(
+            "step.card",
+            "cuda.single-card",
+            shape,
+            &test_position(),
+            "chat",
+        )
     }
 
     fn snapshot(shape: &SnapshotShape, fed: usize, seed: u8) -> StateSnapshot {
@@ -260,14 +785,20 @@ mod tests {
 
     const NUMERIC: &str = "card-step kv int8-g32; rope test";
 
-    fn open(dir: &Path, shape: &SnapshotShape, numeric: &str) -> Option<HostStoreDisk> {
+    fn open_with_load(dir: &Path, load: &LoadIdentity) -> Option<HostStoreDisk> {
         let resolved = Resolved {
             dir: dir.join("cache"),
             quota_bytes: 1 << 30,
             host_bytes: None,
         };
-        let load = load_identity(&identity(), shape, numeric.to_owned());
-        HostStoreDisk::open(TIER_LABEL, &resolved, "test", &load, 2)
+        let mut disk = HostStoreDisk::open(TIER_LABEL, &resolved, "test", load, 2)?;
+        disk.tier.cache.set_min_free(0);
+        Some(disk)
+    }
+
+    fn open(dir: &Path, shape: &SnapshotShape, numeric: &str) -> Option<HostStoreDisk> {
+        let load = load_identity(&identity(), shape, test_contract(shape), numeric.to_owned());
+        open_with_load(dir, &load)
     }
 
     fn store() -> Store {
@@ -368,10 +899,276 @@ mod tests {
             }
             assert_eq!(at, shape.bytes(fed).unwrap());
         }
-        // A state without delta-rule buffers has only planes.
+        // A state without recurrent buffers has only planes.
         let attention_only = SnapshotShape::for_test(None, None, vec![true], 2, 64, false);
         let layout = entry_layout(&attention_only, 2_000).unwrap();
         assert_eq!(layout.roles, vec![ObjectRole::Pages; 2]);
+    }
+
+    #[test]
+    fn mamba_and_sliding_window_entries_carry_explicit_roles_and_window_object_sizes() {
+        let mamba_shape = SnapshotShape::from_visits(
+            Some(2_048),
+            Some(16_384),
+            vec![
+                VisitSnapshotShape {
+                    row_shape: KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 256,
+                    },
+                    k_format: KV_INT8_G32,
+                    v_format: Some(KV_INT8_G32),
+                    window: Some(WindowSnapshotSpec {
+                        window: 512,
+                        rollback_slack: 0,
+                    }),
+                },
+                VisitSnapshotShape {
+                    row_shape: KvRowShape {
+                        heads_kv: 1,
+                        head_dim: 512,
+                    },
+                    k_format: KV_INT8_G32,
+                    v_format: Some(KV_INT8_G32),
+                    window: None,
+                },
+            ],
+        )
+        .with_recurrent_kind(RecurrentKind::Mamba);
+
+        let fed = 1_200usize;
+        let layout = entry_layout(&mamba_shape, fed).unwrap();
+        let win_plane = (512 * 2 * (256 + 16)) as u64;
+        let full_plane = (fed * (512 + 32)) as u64;
+        assert_eq!(
+            layout.object_bytes(),
+            vec![2_048, 16_384, win_plane, win_plane, full_plane, full_plane]
+        );
+        assert_eq!(
+            layout.roles,
+            vec![
+                ObjectRole::FixedState {
+                    kind: "convolution"
+                },
+                ObjectRole::FixedState { kind: "mamba" },
+                ObjectRole::Pages,
+                ObjectRole::Pages,
+                ObjectRole::Pages,
+                ObjectRole::Pages,
+            ]
+        );
+        assert_eq!(
+            mamba_shape.payload_abi(),
+            "recurrent.kv-planes-windowed-by-visit.v2"
+        );
+    }
+
+    #[test]
+    fn legacy_v1_entries_are_refused_and_fall_back_cold() {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = shape(true);
+        let fed = 1_500usize;
+
+        // Write an entry using the retired v1 contract and layout tag.
+        let v1_load = LoadIdentity {
+            weights: identity().weights.to_string(),
+            tokenizer: identity().tokenizer.to_string(),
+            template: identity().template.to_string(),
+            numeric_path: NUMERIC.to_owned(),
+            family: FamilyContract {
+                adapter: "step.card",
+                backend: "cuda.single-card",
+                snapshot_schema: "step.state-snapshot.v1",
+                payload_abi: "delta-ring-record.kv-planes-by-visit.v1",
+                position_policy: "absolute-rope-from-zero",
+                render_mode: "chat",
+            },
+            layout: format!("card-step-state-v1; {}", sh.describe()),
+        };
+        let tip = {
+            let family = StateFamily::<u8>::new(&sh, 1 << 20);
+            let mut disk = open_with_load(dir.path(), &v1_load).expect("open v1 cache");
+            let mut st = store();
+            let k = put(&mut st, &sh, fed, 11);
+            disk.drain_within(&family, &st, &PATIENT);
+            assert_eq!(disk.tier.cache.entry_count(), 1);
+            k
+        };
+
+        // Reopening under v2 must NOT match the v1 entry: 0 restores, clean cold fallback.
+        let mut family = StateFamily::<u8>::new(&sh, 1 << 20);
+        let mut v2_disk = open(dir.path(), &sh, NUMERIC).expect("open v2 cache");
+        let mut st = store();
+        v2_disk.promote(&mut family, &mut st, &0u8, &longer(&tip));
+        assert_eq!(v2_disk.tier.counters.restored, 0);
+        assert!(st.snapshots().next().is_none());
+    }
+
+    #[test]
+    fn foreign_window_head_dim_format_recurrent_kind_and_position_encoding_are_refused() {
+        let base_pos = PositionEncoding::rotary(64, 1_000_000.0, 1.0, 32_768, [0, 0, 0], None);
+        let dual_pos =
+            PositionEncoding::rotary(64, 1_000_000.0, 1.0, 32_768, [0, 0, 0], Some(10_000.0));
+        let rel_pos = PositionEncoding::Relative;
+
+        let base_shape = SnapshotShape::from_visits(
+            Some(4_096),
+            Some(8_192),
+            vec![VisitSnapshotShape {
+                row_shape: KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                k_format: KV_INT8_G32,
+                v_format: Some(KV_INT8_G32),
+                window: Some(WindowSnapshotSpec {
+                    window: 512,
+                    rollback_slack: 0,
+                }),
+            }],
+        )
+        .with_recurrent_kind(RecurrentKind::DeltaNet)
+        .with_position_encoding(base_pos.clone());
+
+        let base_load = load_identity(
+            &identity(),
+            &base_shape,
+            family_contract(
+                "step.card",
+                "cuda.single-card",
+                &base_shape,
+                &base_pos,
+                "chat",
+            ),
+            NUMERIC.to_owned(),
+        );
+
+        let diff_window = SnapshotShape::from_visits(
+            Some(4_096),
+            Some(8_192),
+            vec![VisitSnapshotShape {
+                window: Some(WindowSnapshotSpec {
+                    window: 1024,
+                    rollback_slack: 0,
+                }),
+                ..base_shape.visits[0]
+            }],
+        )
+        .with_recurrent_kind(RecurrentKind::DeltaNet)
+        .with_position_encoding(base_pos.clone());
+
+        let diff_head_dim = SnapshotShape::from_visits(
+            Some(4_096),
+            Some(8_192),
+            vec![VisitSnapshotShape {
+                row_shape: KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 128,
+                },
+                ..base_shape.visits[0]
+            }],
+        )
+        .with_recurrent_kind(RecurrentKind::DeltaNet)
+        .with_position_encoding(base_pos.clone());
+
+        let diff_format = SnapshotShape::from_visits(
+            Some(4_096),
+            Some(8_192),
+            vec![VisitSnapshotShape {
+                v_format: Some(KvFormat::F16),
+                ..base_shape.visits[0]
+            }],
+        )
+        .with_recurrent_kind(RecurrentKind::DeltaNet)
+        .with_position_encoding(base_pos.clone());
+
+        let diff_recurrent = base_shape.clone().with_recurrent_kind(RecurrentKind::Mamba);
+
+        let diff_pos_dual = base_shape.clone().with_position_encoding(dual_pos.clone());
+        let diff_pos_rel = base_shape.clone().with_position_encoding(rel_pos.clone());
+
+        for (label, foreign_shape, foreign_pos) in [
+            ("window", &diff_window, &base_pos),
+            ("head_dim", &diff_head_dim, &base_pos),
+            ("format", &diff_format, &base_pos),
+            ("recurrent_kind", &diff_recurrent, &base_pos),
+            ("dual_rope", &diff_pos_dual, &dual_pos),
+            ("relative_pos", &diff_pos_rel, &rel_pos),
+        ] {
+            let foreign_load = load_identity(
+                &identity(),
+                foreign_shape,
+                family_contract(
+                    "step.card",
+                    "cuda.single-card",
+                    foreign_shape,
+                    foreign_pos,
+                    "chat",
+                ),
+                NUMERIC.to_owned(),
+            );
+            assert_ne!(
+                base_load.namespace(),
+                foreign_load.namespace(),
+                "foreign {label} must hash to a distinct namespace"
+            );
+        }
+    }
+
+    #[test]
+    fn step_disk_tier_snapshot_spill_drain_outcome_and_restart_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StepStateLayout::builder(4_096)
+            .recurrent_with_kind(RecurrentKind::DeltaNet, 2, 64, 256)
+            .push_attention(AttentionSpec::single_plane(
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 1,
+                    head_dim: 128,
+                },
+                None,
+            ))
+            .push_attention(AttentionSpec::uniform(
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                Some(SlidingWindow::new(512, 0, 512).unwrap()),
+            ))
+            .position_encoding(test_position())
+            .finalize()
+            .unwrap();
+        let plan = CheckpointPlan::for_layout(&layout, 256, 2, None).unwrap();
+        let sh = SnapshotShape::from_layout(&layout, 0).unwrap();
+        let load = load_identity(&identity(), &sh, test_contract(&sh), NUMERIC.to_owned());
+
+        let fed = 1_279usize;
+        let k = key(fed + 1, 29);
+        let snap = snapshot(&sh, fed, 42);
+        let expected_bytes = snap.buffer().to_vec();
+
+        {
+            let disk = open_with_load(dir.path(), &load).expect("open tier");
+            let mut tier = StepDiskTier::new(disk, &layout, plan, Vec::new()).unwrap();
+            assert!(tier.spill_snapshot(&k, SaveKind::Tip, snap));
+            let outcome = tier.drain_pending();
+            assert!(outcome.persisted);
+            assert!(!outcome.pending);
+            assert!(!outcome.failed_or_timed_out);
+            assert!(tier.has_exact(&k));
+        }
+
+        // Reopen after restart and promote the full snapshot directly.
+        let disk2 = open_with_load(dir.path(), &load).expect("reopen tier");
+        let mut tier2 = StepDiskTier::new(disk2, &layout, plan, Vec::new()).unwrap();
+        let (restored_len, restored_snap) = tier2
+            .promote_snapshot(&longer(&k), 0)
+            .expect("restart must restore full snapshot");
+        assert_eq!(restored_len, k.len());
+        assert_eq!(restored_snap.fed(), fed);
+        assert_eq!(restored_snap.buffer(), expected_bytes.as_slice());
+        assert_eq!(tier2.disk_stats().promotions, 1);
     }
 
     #[test]
@@ -472,22 +1269,28 @@ mod tests {
 
     #[test]
     fn an_entry_of_another_cache_form_or_numeric_path_is_never_found() {
-        let q8 = load_identity(&identity(), &shape(true), NUMERIC.into());
-        let f16 = load_identity(&identity(), &shape(false), NUMERIC.into());
-        let other_rope = load_identity(&identity(), &shape(true), "card-step rope other".into());
+        let s_q8 = shape(true);
+        let s_f16 = shape(false);
+        let q8 = load_identity(&identity(), &s_q8, test_contract(&s_q8), NUMERIC.into());
+        let f16 = load_identity(&identity(), &s_f16, test_contract(&s_f16), NUMERIC.into());
+        let other_rope = load_identity(
+            &identity(),
+            &s_q8,
+            test_contract(&s_q8),
+            "card-step rope other".into(),
+        );
         assert!(q8.is_complete());
         assert_ne!(q8.namespace(), f16.namespace());
         assert_ne!(q8.namespace(), other_rope.namespace());
         // The same load after a restart names the same entries.
-        let again = load_identity(&identity(), &shape(true), NUMERIC.into());
+        let again = load_identity(&identity(), &s_q8, test_contract(&s_q8), NUMERIC.into());
         assert_eq!(q8.namespace(), again.namespace());
 
         // An int8 entry on disk is a miss for an f16 load of the same directory.
         let dir = tempfile::tempdir().unwrap();
-        let tip = written(dir.path(), &shape(true), 1_500, 4);
-        let f16_shape = shape(false);
-        let mut family = StateFamily::<u8>::new(&f16_shape, 1 << 20);
-        let mut disk = open(dir.path(), &f16_shape, NUMERIC).expect("the tier opens");
+        let tip = written(dir.path(), &s_q8, 1_500, 4);
+        let mut family = StateFamily::<u8>::new(&s_f16, 1 << 20);
+        let mut disk = open(dir.path(), &s_f16, NUMERIC).expect("the tier opens");
         let mut store = store();
         disk.promote(&mut family, &mut store, &0u8, &longer(&tip));
         assert_eq!(disk.tier.counters.restored, 0);
@@ -718,7 +1521,10 @@ mod tests {
 
         // Conservative estimate before first observed read, then updated after verified promote.
         let warmup_ms = disk.estimate_read_ms(expected_bytes);
-        assert!(warmup_ms > 12.0, "warmup estimate must include base overhead");
+        assert!(
+            warmup_ms > 12.0,
+            "warmup estimate must include base overhead"
+        );
         let mut family = StateFamily::<u8>::new(&shape, 1 << 20);
         let mut st = store();
         disk.promote(&mut family, &mut st, &0u8, &longer(&tip));

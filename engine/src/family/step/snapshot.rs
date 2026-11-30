@@ -1,0 +1,649 @@
+//! Portable per-visit host snapshot representation for `family::step`.
+//!
+//! [`SnapshotShape`] describes the canonical byte order of a [`StateSnapshot`]: optional
+//! recurrent convolution rings and state records (tagged by [`RecurrentKind`]), followed by each
+//! attention visit's stored key plane and optional value plane in that visit's own
+//! [`KvRowShape`], [`KvFormat`], and sliding-window policy.
+//!
+//! This module contains no CUDA or Metal types so host builds, disk-tier persistence, and device
+//! runners share one snapshot contract.
+
+use std::rc::Rc;
+
+#[cfg(test)]
+use super::layout::KV_INT8_G32;
+use super::layout::{PositionEncoding, RecurrentKind, StepStateLayout};
+use crate::EngError;
+use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::session::Kept;
+
+/// Canonical sliding-window policy carried inside [`VisitSnapshotShape`], independent of any
+/// session's runtime ring capacity so snapshots restore across different ring capacities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowSnapshotSpec {
+    pub(crate) window: usize,
+    pub(crate) rollback_slack: usize,
+}
+
+impl WindowSnapshotSpec {
+    /// Logical position range `[first_stored_row, fed)` stored in a snapshot at `fed`.
+    pub(crate) fn stored_range(self, fed: usize) -> std::ops::Range<usize> {
+        let keep = self.window.saturating_add(self.rollback_slack);
+        fed.saturating_sub(keep)..fed
+    }
+}
+
+/// Per-visit geometry carried inside [`SnapshotShape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VisitSnapshotShape {
+    pub(crate) row_shape: KvRowShape,
+    pub(crate) k_format: KvFormat,
+    pub(crate) v_format: Option<KvFormat>,
+    pub(crate) window: Option<WindowSnapshotSpec>,
+}
+
+impl VisitSnapshotShape {
+    /// Logical position range stored by this visit in a snapshot at `fed`.
+    pub(crate) fn stored_range(self, fed: usize) -> std::ops::Range<usize> {
+        match self.window {
+            Some(win) => win.stored_range(fed),
+            None => 0..fed,
+        }
+    }
+}
+
+/// What a [`StateSnapshot`] holds, in the order of its buffer: the recurrent ring and record
+/// (when the state carries them, each whole, tagged by [`RecurrentKind`]), then for every
+/// attention visit the stored positions of its key plane and, when the visit keeps one apart, of
+/// its value plane, each encoded in that visit's own [`KvRowShape`], [`KvFormat`], and window
+/// policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotShape {
+    pub(crate) recurrent_kind: Option<RecurrentKind>,
+    pub(crate) ring: Option<usize>,
+    pub(crate) record: Option<usize>,
+    pub(crate) visits: Vec<VisitSnapshotShape>,
+    pub(crate) position_encoding: Option<PositionEncoding>,
+}
+
+/// What one part of a [`StateSnapshot`]'s buffer holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartKind {
+    /// The recurrent convolution rings: the same size at any length.
+    Ring,
+    /// The recurrent state records: the same size at any length.
+    Record,
+    /// One full-attention visit's keys of positions `0..fed`.
+    Keys,
+    /// One full-attention visit's values of positions `0..fed`.
+    Values,
+    /// One sliding-window visit's keys of positions `first_stored_row..fed` in logical order.
+    WindowKeys,
+    /// One sliding-window visit's values of positions `first_stored_row..fed` in logical order.
+    WindowValues,
+}
+
+/// One part of a [`StateSnapshot`]'s buffer and its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SnapshotPart {
+    pub(crate) kind: PartKind,
+    pub(crate) bytes: usize,
+}
+
+pub(crate) fn format_label(format: KvFormat) -> String {
+    match format {
+        KvFormat::F16 => "f16".to_owned(),
+        KvFormat::Bf16 => "bf16".to_owned(),
+        KvFormat::F32 => "f32".to_owned(),
+        KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        } => "int8-g32".to_owned(),
+        KvFormat::Int8 { group, scale_bytes } => format!("int8-g{group}-s{scale_bytes}"),
+        KvFormat::Int4 { group, scale_bytes } => format!("int4-g{group}-s{scale_bytes}"),
+        KvFormat::Affine8 { group, param_bytes } => format!("affine8-g{group}-p{param_bytes}"),
+    }
+}
+
+pub(crate) fn check_snapshot_plane_format(
+    format: KvFormat,
+    row_shape: KvRowShape,
+) -> Result<(), EngError> {
+    if row_shape.heads_kv == 0 || row_shape.head_dim == 0 {
+        return Err(EngError::BadRequest(
+            "step state snapshot: zero kv heads or head_dim".into(),
+        ));
+    }
+    match format {
+        KvFormat::F16 => Ok(()),
+        KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        } => {
+            if !row_shape.head_dim.is_multiple_of(32) {
+                return Err(EngError::BadRequest(format!(
+                    "step state snapshot: q8 head_dim {} must be a multiple of 32",
+                    row_shape.head_dim
+                )));
+            }
+            Ok(())
+        }
+        other => Err(EngError::BadRequest(format!(
+            "step state snapshot: unsupported KV format {other:?}"
+        ))),
+    }
+}
+
+pub(crate) fn snapshot_plane_bytes(
+    rows: usize,
+    row_shape: KvRowShape,
+    format: KvFormat,
+) -> Result<usize, EngError> {
+    check_snapshot_plane_format(format, row_shape)?;
+    if rows == 0 {
+        return Ok(0);
+    }
+    let overflow = || EngError::MemoryPlan("step state snapshot plane size overflows".into());
+    let per_pos =
+        usize::try_from(format.plane_position_bytes(row_shape)?).map_err(|_| overflow())?;
+    rows.checked_mul(per_pos).ok_or_else(overflow)
+}
+
+impl SnapshotShape {
+    /// Derives a canonical [`SnapshotShape`] directly from a validated [`StepStateLayout`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "layout-derived snapshot shape constructor for host/disk tests and families"
+        )
+    )]
+    pub(crate) fn from_layout(
+        layout: &StepStateLayout,
+        rollback_slack: usize,
+    ) -> Result<Self, EngError> {
+        layout.verify_layout()?;
+        let rec = layout.recurrent();
+        let (recurrent_kind, ring, record) = if rec.slots > 0 {
+            (
+                Some(rec.kind),
+                (rec.rings.bytes > 0).then_some(rec.rings.bytes),
+                (rec.records.bytes > 0).then_some(rec.records.bytes),
+            )
+        } else {
+            (None, None, None)
+        };
+        let mut visits = Vec::with_capacity(layout.attention().len());
+        for (slot, visit) in layout.attention().iter().enumerate() {
+            check_snapshot_plane_format(visit.k_format, visit.row_shape)?;
+            if let Some(vf) = visit.v_format {
+                check_snapshot_plane_format(vf, visit.row_shape)?;
+            }
+            let window = match visit.sliding {
+                Some(sw) => {
+                    if rollback_slack > sw.slack {
+                        return Err(EngError::BadRequest(format!(
+                            "step state snapshot: visit {slot} rollback slack {rollback_slack} exceeds ring slack {}",
+                            sw.slack
+                        )));
+                    }
+                    Some(WindowSnapshotSpec {
+                        window: sw.window,
+                        rollback_slack,
+                    })
+                }
+                None => None,
+            };
+            visits.push(VisitSnapshotShape {
+                row_shape: visit.row_shape,
+                k_format: visit.k_format,
+                v_format: visit.v_format,
+                window,
+            });
+        }
+        Ok(Self {
+            recurrent_kind,
+            ring,
+            record,
+            visits,
+            position_encoding: layout.position_encoding().cloned(),
+        })
+    }
+
+    /// Uniform-visit constructor for tests of snapshot layout and disk persistence.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        ring: Option<usize>,
+        record: Option<usize>,
+        values: Vec<bool>,
+        kv_heads: usize,
+        head_dim: usize,
+        q8_kv: bool,
+    ) -> Self {
+        let fmt = if q8_kv { KV_INT8_G32 } else { KvFormat::F16 };
+        let row_shape = KvRowShape {
+            heads_kv: kv_heads as u64,
+            head_dim: head_dim as u64,
+        };
+        Self {
+            recurrent_kind: (ring.is_some() || record.is_some()).then_some(RecurrentKind::DeltaNet),
+            ring,
+            record,
+            visits: values
+                .into_iter()
+                .map(|has_v| VisitSnapshotShape {
+                    row_shape,
+                    k_format: fmt,
+                    v_format: has_v.then_some(fmt),
+                    window: None,
+                })
+                .collect(),
+            position_encoding: None,
+        }
+    }
+
+    /// Builds a shape directly from explicit per-visit descriptors.
+    #[cfg(test)]
+    pub(crate) fn from_visits(
+        ring: Option<usize>,
+        record: Option<usize>,
+        visits: Vec<VisitSnapshotShape>,
+    ) -> Self {
+        Self {
+            recurrent_kind: (ring.is_some() || record.is_some()).then_some(RecurrentKind::DeltaNet),
+            ring,
+            record,
+            visits,
+            position_encoding: None,
+        }
+    }
+
+    /// Returns a copy with explicit `kind` for recurrent state.
+    #[cfg(test)]
+    pub(crate) fn with_recurrent_kind(mut self, kind: RecurrentKind) -> Self {
+        self.recurrent_kind = Some(kind);
+        self
+    }
+
+    /// Returns a copy with explicit `position_encoding`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "explicit position encoding builder for tests and layout callers"
+        )
+    )]
+    pub(crate) fn with_position_encoding(mut self, encoding: PositionEncoding) -> Self {
+        self.position_encoding = Some(encoding);
+        self
+    }
+
+    /// Whether this shape carries any non-pageable recurrent state.
+    pub(crate) fn has_recurrent(&self) -> bool {
+        self.ring.is_some() || self.record.is_some()
+    }
+
+    /// Whether any attention visit uses a sliding window.
+    pub(crate) fn has_windowed(&self) -> bool {
+        self.visits.iter().any(|visit| visit.window.is_some())
+    }
+
+    /// Disk manifest role tag for the convolution ring buffer.
+    pub(crate) fn ring_role_kind(&self) -> &'static str {
+        self.recurrent_kind
+            .unwrap_or(RecurrentKind::DeltaNet)
+            .ring_role_kind()
+    }
+
+    /// Disk manifest role tag for the recurrent state record buffer.
+    pub(crate) fn record_role_kind(&self) -> &'static str {
+        self.recurrent_kind
+            .unwrap_or(RecurrentKind::DeltaNet)
+            .record_role_kind()
+    }
+
+    /// Dynamic payload ABI string for the versioned disk contract, derived from the shape's
+    /// recurrent and attention visit kinds.
+    pub(crate) fn payload_abi(&self) -> &'static str {
+        match (
+            self.has_recurrent(),
+            !self.visits.is_empty(),
+            self.has_windowed(),
+        ) {
+            (true, true, true) => "recurrent.kv-planes-windowed-by-visit.v2",
+            (true, true, false) => "recurrent.kv-planes-by-visit.v2",
+            (true, false, _) => "recurrent-only.v2",
+            (false, true, true) => "kv-planes-windowed-by-visit.v2",
+            (false, true, false) => "kv-planes-by-visit.v2",
+            (false, false, _) => "empty-step-state.v2",
+        }
+    }
+
+    /// Expected `first_stored_row` for every visit in a snapshot at `fed`.
+    pub(crate) fn expected_first_stored_rows(&self, fed: usize) -> Vec<usize> {
+        self.visits
+            .iter()
+            .map(|visit| visit.stored_range(fed).start)
+            .collect()
+    }
+
+    /// The parts of a snapshot of `fed` positions, in the order its buffer holds them.
+    pub(crate) fn parts(&self, fed: usize) -> Result<Vec<SnapshotPart>, EngError> {
+        let mut parts = Vec::with_capacity(2 + 2 * self.visits.len());
+        let fixed = [(PartKind::Ring, self.ring), (PartKind::Record, self.record)];
+        for (kind, bytes) in fixed {
+            if let Some(bytes) = bytes {
+                parts.push(SnapshotPart { kind, bytes });
+            }
+        }
+        for visit in &self.visits {
+            let stored_rows = visit.stored_range(fed).len();
+            let (k_kind, v_kind) = if visit.window.is_some() {
+                (PartKind::WindowKeys, PartKind::WindowValues)
+            } else {
+                (PartKind::Keys, PartKind::Values)
+            };
+            let k_bytes = snapshot_plane_bytes(stored_rows, visit.row_shape, visit.k_format)?;
+            parts.push(SnapshotPart {
+                kind: k_kind,
+                bytes: k_bytes,
+            });
+            if let Some(v_format) = visit.v_format {
+                let v_bytes = snapshot_plane_bytes(stored_rows, visit.row_shape, v_format)?;
+                parts.push(SnapshotPart {
+                    kind: v_kind,
+                    bytes: v_bytes,
+                });
+            }
+        }
+        Ok(parts)
+    }
+
+    /// The bytes of a snapshot of `fed` positions.
+    pub(crate) fn bytes(&self, fed: usize) -> Result<usize, EngError> {
+        self.parts(fed)?
+            .iter()
+            .try_fold(0usize, |total, part| total.checked_add(part.bytes))
+            .ok_or_else(|| EngError::MemoryPlan("step state snapshot size overflows".into()))
+    }
+
+    /// Full per-visit canonical description for versioned disk load identities: records recurrent
+    /// mixer kind, fixed buffer sizes, every attention visit's geometry, K/V formats and sliding
+    /// window policy, and the position encoding.
+    pub(crate) fn describe_canonical(&self) -> String {
+        let rec = match self.recurrent_kind {
+            Some(kind) => format!(
+                "kind={}; ring {:?} B; record {:?} B",
+                kind.label(),
+                self.ring,
+                self.record
+            ),
+            None => format!(
+                "kind=none; ring {:?} B; record {:?} B",
+                self.ring, self.record
+            ),
+        };
+        let visits: Vec<String> = self
+            .visits
+            .iter()
+            .enumerate()
+            .map(|(idx, v)| {
+                let k = format_label(v.k_format);
+                let vf = v
+                    .v_format
+                    .map(format_label)
+                    .unwrap_or_else(|| "none".to_owned());
+                let sw = match v.window {
+                    Some(w) if w.rollback_slack > 0 => {
+                        format!("swa(w={},rb={})", w.window, w.rollback_slack)
+                    }
+                    Some(w) => format!("swa(w={})", w.window),
+                    None => "full".to_owned(),
+                };
+                format!(
+                    "{idx}:{}x{}(k={k},v={vf},{sw})",
+                    v.row_shape.heads_kv, v.row_shape.head_dim
+                )
+            })
+            .collect();
+        let pos = match &self.position_encoding {
+            Some(enc) => enc.describe(),
+            None => "unspecified".to_owned(),
+        };
+        format!("{rec}; visits [{}]; pos={pos}", visits.join(", "))
+    }
+
+    /// Compact shape description preserving legacy uniform-visit text when all visits share one
+    /// non-sliding F16 or Int8G32 geometry with DeltaNet state and no explicit position encoding.
+    #[cfg(test)]
+    pub(crate) fn describe(&self) -> String {
+        if self.position_encoding.is_none()
+            && self
+                .recurrent_kind
+                .is_none_or(|kind| kind == RecurrentKind::DeltaNet)
+            && let Some(first) = self.visits.first()
+        {
+            let uniform_supported = first.window.is_none()
+                && (first.k_format == KvFormat::F16 || first.k_format == KV_INT8_G32)
+                && self.visits.iter().all(|v| {
+                    v.window.is_none()
+                        && v.row_shape == first.row_shape
+                        && v.k_format == first.k_format
+                        && (v.v_format.is_none() || v.v_format == Some(first.k_format))
+                });
+            if uniform_supported {
+                let visits: String = self
+                    .visits
+                    .iter()
+                    .map(|v| if v.v_format.is_some() { 'b' } else { 'k' })
+                    .collect();
+                let planes = if first.k_format == KV_INT8_G32 {
+                    "int8 codes of every head then f16 scales per 32 values"
+                } else {
+                    "f16 cell-major"
+                };
+                return format!(
+                    "ring {:?} B; record {:?} B; attention visits {visits} (b keys and values, k keys only); {} kv heads of {} values, {planes}",
+                    self.ring, self.record, first.row_shape.heads_kv, first.row_shape.head_dim
+                );
+            }
+        }
+        let visits: Vec<String> = self
+            .visits
+            .iter()
+            .enumerate()
+            .map(|(idx, v)| {
+                let k = format_label(v.k_format);
+                let vf = v
+                    .v_format
+                    .map(format_label)
+                    .unwrap_or_else(|| "none".to_owned());
+                let sw = match v.window {
+                    Some(w) if w.rollback_slack > 0 => {
+                        format!("swa(w={},rb={})", w.window, w.rollback_slack)
+                    }
+                    Some(w) => format!("swa(w={})", w.window),
+                    None => "full".to_owned(),
+                };
+                format!(
+                    "{idx}:{}x{}(k={k},v={vf},{sw})",
+                    v.row_shape.heads_kv, v.row_shape.head_dim
+                )
+            })
+            .collect();
+        let rec_tag = match self.recurrent_kind {
+            Some(kind) if kind != RecurrentKind::DeltaNet => format!("kind={}; ", kind.label()),
+            _ => String::new(),
+        };
+        let pos_tag = match &self.position_encoding {
+            Some(enc) => format!("; pos={}", enc.describe()),
+            None => String::new(),
+        };
+        format!(
+            "{rec_tag}ring {:?} B; record {:?} B; visits [{}]{pos_tag}",
+            self.ring,
+            self.record,
+            visits.join(", ")
+        )
+    }
+}
+
+/// Self-contained host snapshot of a step [`State`] at `fed` committed positions: the recurrent
+/// buffers and the canonical kept positions of every attention key/value plane (in logical
+/// position order starting at `first_stored_rows[visit]`), back to back in one buffer in the
+/// order [`SnapshotShape`] names. The buffer has a second owner while the disk tier's writer
+/// copies it out, so a spill reads it in place and a disk read becomes it whole.
+pub(crate) struct StateSnapshot {
+    pub(crate) fed: usize,
+    pub(crate) first_stored_rows: Vec<usize>,
+    pub(crate) shape: SnapshotShape,
+    pub(crate) data: Rc<Vec<u8>>,
+}
+
+impl StateSnapshot {
+    /// The snapshot of `fed` positions whose buffer is `data`, laid out as `shape` says; refuses
+    /// a buffer of another length.
+    pub(crate) fn from_parts(
+        shape: SnapshotShape,
+        fed: usize,
+        data: Vec<u8>,
+    ) -> Result<Self, EngError> {
+        let first_stored_rows = shape.expected_first_stored_rows(fed);
+        Self::from_parts_with_first_rows(shape, fed, first_stored_rows, data)
+    }
+
+    /// Constructs a validated snapshot with explicit per-visit `first_stored_rows` metadata,
+    /// refusing any discrepancy with `(shape, fed)` or `data.len()`.
+    pub(crate) fn from_parts_with_first_rows(
+        shape: SnapshotShape,
+        fed: usize,
+        first_stored_rows: Vec<usize>,
+        data: Vec<u8>,
+    ) -> Result<Self, EngError> {
+        let expected_first = shape.expected_first_stored_rows(fed);
+        if first_stored_rows != expected_first {
+            return Err(EngError::BadRequest(format!(
+                "step state snapshot: first_stored_rows {first_stored_rows:?} do not match expected {expected_first:?} for fed={fed}"
+            )));
+        }
+        let want = shape.bytes(fed)?;
+        if data.len() != want {
+            return Err(EngError::BadRequest(format!(
+                "step state snapshot: {fed} positions hold {want} B, not {}",
+                data.len()
+            )));
+        }
+        Ok(Self {
+            fed,
+            first_stored_rows,
+            shape,
+            data: Rc::new(data),
+        })
+    }
+
+    /// Packs a [`Kept`] snapshot's parts back-to-back into a validated [`StateSnapshot`] matching
+    /// `shape` at `kept.rows`.
+    pub(crate) fn from_kept(shape: SnapshotShape, kept: &Kept) -> Result<Self, EngError> {
+        let want = shape.bytes(kept.rows)?;
+        let total = kept.parts.iter().try_fold(0usize, |acc, part| {
+            acc.checked_add(part.len())
+                .ok_or_else(|| EngError::MemoryPlan("kept snapshot size overflows".into()))
+        })?;
+        if total != want {
+            return Err(EngError::Checkpoint(format!(
+                "step state snapshot: kept payload holds {total} B, expected {want} B for {} rows",
+                kept.rows
+            )));
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(total).map_err(|_| {
+            EngError::MemoryPlan(format!(
+                "the host cannot allocate {total} bytes for a prefix state snapshot"
+            ))
+        })?;
+        for part in &kept.parts {
+            data.extend_from_slice(part);
+        }
+        Self::from_parts(shape, kept.rows, data)
+    }
+
+    /// Splits this snapshot's buffer into a [`Kept`] according to `part_lengths` (or, when empty,
+    /// the non-empty part sizes of `self.shape.parts(self.fed)`).
+    pub(crate) fn into_kept_with_lengths(self, part_lengths: &[usize]) -> Result<Kept, EngError> {
+        let lengths: Vec<usize> = if part_lengths.is_empty() {
+            self.shape
+                .parts(self.fed)?
+                .into_iter()
+                .filter(|p| p.bytes > 0)
+                .map(|p| p.bytes)
+                .collect()
+        } else {
+            part_lengths.to_vec()
+        };
+        let expected = lengths.iter().try_fold(0usize, |acc, &len| {
+            acc.checked_add(len)
+                .ok_or_else(|| EngError::MemoryPlan("kept part lengths overflow".into()))
+        })?;
+        if expected != self.data.len() {
+            return Err(EngError::Checkpoint(format!(
+                "step state snapshot: kept part lengths sum to {expected} B, buffer holds {} B",
+                self.data.len()
+            )));
+        }
+        let mut parts = Vec::with_capacity(lengths.len());
+        let mut cursor = 0usize;
+        for len in lengths {
+            let end = cursor + len;
+            parts.push(self.data[cursor..end].to_vec());
+            cursor = end;
+        }
+        Ok(Kept {
+            rows: self.fed,
+            parts,
+        })
+    }
+
+    /// Committed sequence positions stored in this snapshot.
+    pub(crate) fn fed(&self) -> usize {
+        self.fed
+    }
+
+    /// Absolute position of the first stored row for each attention visit.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "window metadata accessor for restore and tests")
+    )]
+    pub(crate) fn first_stored_rows(&self) -> &[usize] {
+        &self.first_stored_rows
+    }
+
+    /// Absolute position of the first stored row for attention visit `slot`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "window metadata accessor for restore and tests")
+    )]
+    pub(crate) fn first_stored_row(&self, slot: usize) -> Option<usize> {
+        self.first_stored_rows.get(slot).copied()
+    }
+
+    /// How the buffer is laid out.
+    pub(crate) fn shape(&self) -> &SnapshotShape {
+        &self.shape
+    }
+
+    /// Total host payload bytes owned by this snapshot.
+    pub(crate) fn payload_bytes(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    /// A second owner of the buffer, for a writer that copies it out after the store lets go.
+    pub(crate) fn hold(&self) -> Rc<Vec<u8>> {
+        Rc::clone(&self.data)
+    }
+
+    /// The buffer, for the tests of the code that writes and reads it.
+    #[cfg(test)]
+    pub(crate) fn buffer(&self) -> &[u8] {
+        &self.data
+    }
+}

@@ -1,7 +1,6 @@
 //! The scripted test fake for the `ExecutorOps` seam lives in `crate::exec_fake`.
 
 use crate::EngError;
-use crate::family::kv_disk::step_adapter::{StepDiskStats, StepDiskTier};
 use crate::family::kv_disk::{PUMP_EMIT_BYTES, PUMP_IDLE_BYTES};
 use crate::family::sampler::Sampler;
 use crate::family::session::{
@@ -11,7 +10,8 @@ use crate::family::session::{
 use crate::family::session_park::{AnchorKind, ParkReason, SessionParkTelemetry};
 use crate::family::speculate::budget::DraftBudget;
 use crate::family::speculate::driver::{Drafter, Speculator, WindowModel};
-use crate::sched::job::{PrefillBankReport, PrefixReport};
+use crate::family::step::state_disk::{StepDiskStats, StepDiskTier};
+use crate::sched::job::{PrefillBankReport, PrefixHit, PrefixReport};
 use crate::tokenizer::{DecodeBatch, IncrementalDecoder};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -717,21 +717,29 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             })?;
         if saved
             && let Some(disk_tier) = reuse.disk_tier.as_mut()
-            && let Some(kept) = reuse
+            && disk_tier.would_spill(key)
+        {
+            if self.step.supports_full_snapshot() {
+                if let Ok(Some(snap)) = self.step.export_snapshot() {
+                    let _ = disk_tier.spill_snapshot(key, kind, snap);
+                }
+            } else if let Some(kept) = reuse
                 .store
                 .entries_lru()
                 .find(|(stored_key, _, _)| *stored_key == key)
                 .map(|(_, _, kept)| kept)
-        {
-            let _ = disk_tier.spill_if_eligible(&reuse.store, key, path, kind, kept);
+            {
+                let _ = disk_tier.spill_if_eligible(&reuse.store, key, path, kind, kept);
+            }
         }
         Ok(saved)
     }
 
     /// Puts back the longest kept state whose key the prompt begins with below `tip`, and
     /// drops every longer one: the rest of the prompt is written over the rows those describe.
-    /// When an opt-in disk tier is attached and holds a strictly longer admissible checkpoint
-    /// than RAM, promotes it (with checkpoint-aware evict-and-shorten) before restoring.
+    /// When a disk tier is attached and holds a strictly longer admissible checkpoint than RAM,
+    /// promotes it (full `StateSnapshot` when the stepper supports it, otherwise `Kept` with
+    /// checkpoint-aware evict-and-shorten) before restoring.
     fn restore_prefix_under(
         &mut self,
         st: &mut Self::Session,
@@ -745,23 +753,62 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         let path = (self.step.kept_generation(), reuse.piece);
         reuse.store.retain_path(&path);
         let below = &prompt[..tip.min(prompt.len())];
+        let ram_best = reuse.store.longest_candidate_len(below, &path).unwrap_or(0);
+        if self.step.supports_full_snapshot()
+            && let Some(disk_tier) = reuse.disk_tier.as_mut()
+            && let Some((key_len, snap)) = disk_tier.promote_snapshot(below, ram_best)
+        {
+            self.step.import_snapshot(&snap)?;
+            st.apply_restored_prefix(&below[..key_len]);
+            reuse.store.drop_above(key_len);
+            return Ok(key_len);
+        }
+        let mut promoted_from_disk = false;
         if let Some(disk_tier) = reuse.disk_tier.as_mut() {
             let admit = reuse.admit;
-            let _ = disk_tier.promote_prefix_budgeted(
+            promoted_from_disk = disk_tier.promote_prefix_budgeted(
                 &mut reuse.store,
                 below,
                 path,
-                reuse.budget,
+                Some(reuse.budget),
                 admit,
             );
         }
         let step = &mut self.step;
         let restored =
             st.restore_prefix(&mut reuse.store, below, path, |kept| step.put_back(kept))?;
+        if !promoted_from_disk && let Some(disk_tier) = reuse.disk_tier.as_mut() {
+            disk_tier.note_ram_restore(restored);
+        }
         if restored > 0 {
             reuse.store.drop_above(restored);
         }
         Ok(restored)
+    }
+
+    fn prefix_report(&self) -> Option<PrefixReport> {
+        let reuse = self.reuse.as_ref()?;
+        let disk_tier = reuse.disk_tier.as_ref()?;
+        let tier = disk_tier.last_tier();
+        let hit = if tier.source == crate::sched::job::PrefixSource::Disk {
+            PrefixHit::Tip
+        } else {
+            match reuse.store.restored_kind() {
+                Some(SaveKind::Root) => PrefixHit::Root,
+                Some(SaveKind::Periodic) => PrefixHit::Periodic,
+                Some(SaveKind::Block) => PrefixHit::Block,
+                Some(SaveKind::Tip) => PrefixHit::Tip,
+                None => PrefixHit::Miss,
+            }
+        };
+        Some(PrefixReport {
+            entries: u32::try_from(reuse.store.entries_len() + reuse.store.roots_len())
+                .unwrap_or(u32::MAX),
+            bytes: reuse.store.snapshots().map(Kept::bytes).sum(),
+            hit,
+            tier,
+            ..PrefixReport::default()
+        })
     }
 
     fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
@@ -1977,14 +2024,15 @@ mod tests {
 
         fn deterministic_kept(&self) -> Result<Kept, EngError> {
             let rows = self.tokens.len();
-            let shape = self.layout.slab_layout(rows)?;
+            let shape = crate::family::step::snapshot::SnapshotShape::from_layout(&self.layout, 0)?;
             let mut seed = rows as u64;
             for &tok in &self.tokens {
                 seed = mix(seed, u64::from(tok));
             }
-            let mut parts = Vec::with_capacity(shape.objects.len());
-            for (obj_idx, obj_len) in shape.object_bytes().into_iter().enumerate() {
-                let len = usize::try_from(obj_len).expect("usize object length");
+            let shape_parts = shape.parts(rows)?;
+            let mut parts = Vec::with_capacity(shape_parts.len());
+            for (obj_idx, sp) in shape_parts.into_iter().filter(|p| p.bytes > 0).enumerate() {
+                let len = sp.bytes;
                 let mut part = Vec::with_capacity(len);
                 let obj_seed = mix(seed, obj_idx as u64 + 1);
                 for byte_idx in 0..len {
@@ -2030,8 +2078,8 @@ mod tests {
             if self.tokens.is_empty() {
                 return Some(self.layout.recurrent_exact_bytes().max(1) as u64);
             }
-            let shape = self.layout.slab_layout(self.tokens.len()).ok()?;
-            let total = crate::family::kv_disk::step_adapter::exact_payload_bytes(&shape).ok()?;
+            let shape = crate::family::step::snapshot::SnapshotShape::from_layout(&self.layout, 0).ok()?;
+            let total = shape.bytes(self.tokens.len()).ok()?;
             Some(total as u64)
         }
 
@@ -2063,42 +2111,32 @@ mod tests {
         layout: &crate::family::step::layout::StepStateLayout,
         tag: &str,
         part_lengths: Vec<usize>,
-    ) -> crate::family::kv_disk::step_adapter::StepDiskTier {
-        use crate::family::kv_disk::step_adapter::{
-            StepDiskTier, StepHostFamily, StepPrefixPolicy,
-        };
-        use crate::family::kv_disk::{FamilyContract, HostStoreDisk, LoadIdentity, Resolved};
-        use crate::family::step::layout::CheckpointPlan;
+    ) -> crate::family::step::state_disk::StepDiskTier {
+        use crate::family::kv_disk::{HostStoreDisk, Resolved};
+        use crate::family::session::PrefixIdentity;
+        use crate::family::step::layout::{CheckpointPlan, PositionEncoding};
+        use crate::family::step::snapshot::SnapshotShape;
+        use crate::family::step::state_disk::{StepDiskTier, family_contract, load_identity};
 
         let resolved = Resolved {
             dir: dir.join("cache"),
             quota_bytes: 1 << 30,
             host_bytes: None,
         };
-        let identity = LoadIdentity {
-            weights: format!("weights-{tag}"),
-            tokenizer: format!("tok-{tag}"),
-            template: format!("tpl-{tag}"),
-            numeric_path: format!("step-{tag}"),
-            layout: format!("layout-{tag}"),
-            family: FamilyContract {
-                adapter: "step-host",
-                backend: "host",
-                snapshot_schema: "step.state.v1",
-                payload_abi: "step.payload.v1",
-                position_policy: "absolute",
-                render_mode: "chat",
-            },
+        let plan = CheckpointPlan::for_layout(layout, 256, 2, None).expect("checkpoint plan");
+        let shape = SnapshotShape::from_layout(layout, 0).expect("shape");
+        let pos = PositionEncoding::None;
+        let contract = family_contract("step.host", "host", &shape, &pos, "chat");
+        let prefix_id = PrefixIdentity {
+            weights: format!("weights-{tag}").into(),
+            tokenizer: format!("tok-{tag}").into(),
+            template: format!("tpl-{tag}").into(),
         };
+        let identity = load_identity(&prefix_id, &shape, contract, format!("step-{tag}"));
         let mut disk = HostStoreDisk::open("step-exec-test", &resolved, "test", &identity, 4)
             .expect("disk tier opens");
         disk.tier.cache.set_min_free(0);
-        let plan = CheckpointPlan::for_layout(layout, 256, 2, None).expect("checkpoint plan");
-        let family = StepHostFamily::new("step-exec-test", layout.clone())
-            .expect("step host family")
-            .with_checkpoint_plan(plan);
-        let policy = StepPrefixPolicy::new(plan);
-        StepDiskTier::new(disk, family, policy, part_lengths).expect("step disk tier")
+        StepDiskTier::new(disk, layout, plan, part_lengths).expect("step disk tier")
     }
 
     fn drain_via_after_emit<S: TokenStepper>(exec: &mut SerialDecode<S>) {
@@ -2141,7 +2179,7 @@ mod tests {
 
     #[test]
     fn serial_decode_with_disk_tier_spills_survives_ram_eviction_and_promotes_on_restore() {
-        use crate::family::kv_disk::step_adapter::StepDiskStats;
+        use crate::family::step::state_disk::StepDiskStats;
         use crate::family::kv_format::{KvFormat, KvRowShape};
         use crate::family::step::layout::StepStateLayout;
 
@@ -2229,7 +2267,7 @@ mod tests {
     #[test]
     fn serial_decode_disk_tier_shortens_checkpoint_under_tight_ram_admission_and_survives_restart()
     {
-        use crate::family::kv_disk::step_adapter::StepDiskStats;
+        use crate::family::step::state_disk::StepDiskStats;
         use crate::family::kv_format::{KvFormat, KvRowShape};
         use crate::family::step::layout::StepStateLayout;
         use std::sync::atomic::AtomicUsize;

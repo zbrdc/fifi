@@ -20,13 +20,14 @@ use std::path::Path;
 use super::reference::{Hyper, hyper};
 use super::{RAON_1_MINI_PREVIEW, Raon1Model, Raon1Spec, open_raon_1_mini_preview};
 use crate::EngError;
+use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::DEVICE;
 use crate::family::project::cuda::{
     BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, Reserve, WeightLayout, served_admission,
 };
 use crate::family::session::Kept;
 use crate::family::step::attend::{Scoring, latent};
-use crate::family::step::layout::StepStateLayout;
+use crate::family::step::layout::{AttentionSpec, PositionEncoding, StepStateLayout};
 use crate::family::step::recipe::{Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk};
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::{Map, Rows, StepIo};
@@ -268,10 +269,8 @@ pub(crate) struct Raon1Device {
     /// The joined taps of the `[q | k | v]` convolution of every delta-rule layer, by name.
     derived: CudaWeights,
     sc: Scratch,
-    /// The record and the convolution history of every delta-rule layer.
+    /// Delta-rule rings/records and `[mla layers]` single-plane `[cells][576]` f16 latent caches.
     state: State,
-    /// `[mla layers][cells][576]` f16 latent cache.
-    cache: DeviceBuffer,
     params: DeviceBuffer,
     tail: Option<Tail>,
     cells: usize,
@@ -406,9 +405,6 @@ impl Raon1Device {
         layers.iter().try_for_each(|l| l.check(&map, DELTA, None))?;
         let sc = scratch(&OnDevice(&ctx), vocab, fixup)?;
         let state = State::from_layout(&Zeroed(OnDevice(&ctx)), &state_layout(spec, cells)?)?;
-        let cache_bytes = spec.mla_layers.len() * cells * MLA_ROW * 2;
-        let cache = ctx.allocate(cache_bytes)?;
-        cache.zero_at(&stream, 0, cache_bytes)?;
         let params = ctx.allocate(STEP_PARAMS_BYTES)?;
         let tail = Tail::open_chunks(
             &ctx,
@@ -432,7 +428,6 @@ impl Raon1Device {
             derived,
             sc,
             state,
-            cache,
             params,
             tail,
             cells,
@@ -457,7 +452,6 @@ impl Raon1Device {
     /// cache, and resets the residual cursor.
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
         self.state.reset(&self.stream)?;
-        self.cache.zero_at(&self.stream, 0, self.cache.bytes())?;
         self.sc.core.cur.set(0);
         self.stream.synchronize()
     }
@@ -491,6 +485,11 @@ impl Raon1Device {
         Ok(())
     }
 
+    pub(crate) fn weights_header(&self) -> &crate::weights::GgufHeader { self.model.weights().header() }
+    pub(crate) fn position_encoding(&self) -> PositionEncoding { PositionEncoding::rotary(self.hy.rope_dim, 10_000.0, 1.0, 0, [0, 0, 0], None) }
+    pub(crate) fn step_state(&self) -> (&State, &DeviceStream) { (&self.state, &self.stream) }
+    pub(crate) fn clear_cursor(&mut self) { self.sc.core.cur.set(0); }
+
     /// Fills every latent cache layer from row `from` on with the two bytes `word`, for the test
     /// that shows a step reads no cache row at or above its position.
     #[cfg(test)]
@@ -499,11 +498,11 @@ impl Raon1Device {
             return Ok(());
         }
         let row_bytes = MLA_ROW * 2;
-        let layer_bytes = self.cells * row_bytes;
         let fill: Vec<u8> = word.repeat((self.cells - from) * MLA_ROW);
         for slot in 0..self.mla.len() {
-            self.cache
-                .write_at(&self.stream, slot * layer_bytes + from * row_bytes, &fill)?;
+            self.state
+                .key_buffer(slot)?
+                .write_at(&self.stream, from * row_bytes, &fill)?;
         }
         Ok(())
     }
@@ -904,7 +903,7 @@ impl Model for Raon1Device {
             out: &sc.core.mix_out,
             key_factor: StepIo::whole(&factors.wk_b)?,
             value_factor: StepIo::whole(&factors.wv_b)?,
-            cache: self.cache.range(slot * layer_cache, layer_cache)?,
+            cache: self.state.key_buffer(slot)?.range(0, layer_cache)?,
             cells: self.cells,
             step_pos: self
                 .step_pos
@@ -1010,9 +1009,10 @@ impl ChunkStep for Raon1Device {
 
 /// What the delta-rule layers carry, over a context of `cells` rows.
 fn state_layout(spec: Raon1Spec, cells: usize) -> Result<StepStateLayout, EngError> {
-    StepStateLayout::builder(cells)
-        .recurrent(spec.layers - spec.mla_layers.len(), 3 * CONV_TAPS * WIDTH, HEADS * HEAD_DIM * HEAD_DIM)
-        .finalize()
+    let mla = AttentionSpec::single_plane(KvFormat::F16, KvRowShape { heads_kv: 1, head_dim: MLA_ROW as u64 }, None);
+    let mut b = StepStateLayout::builder(cells).recurrent(spec.layers - spec.mla_layers.len(), 3 * CONV_TAPS * WIDTH, HEADS * HEAD_DIM * HEAD_DIM);
+    for _ in 0..spec.mla_layers.len() { b = b.push_attention(mla); }
+    b.finalize()
 }
 
 /// The bytes of the carried state and of the joined convolution taps.
