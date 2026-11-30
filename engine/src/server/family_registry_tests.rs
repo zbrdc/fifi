@@ -206,10 +206,10 @@ fn raon1_row_refuses_a_directory_without_a_raon1_gguf() {
     }
 }
 
-/// The `mellum2_1` row accepts `context_limit`, stays default-OFF behind `FIFI_MELLUM_METAL=1`,
-/// and refuses cleanly when Metal or the opt-in flag is absent.
+/// The `mellum2_1` row accepts `context_limit`, promotes to default-on only on qualified M4 Max
+/// through 32K context, and refuses cleanly above 32K or when Metal / opt-in is absent.
 #[test]
-fn mellum2_1_row_accepts_context_limit_and_requires_metal_opt_in() {
+fn mellum2_1_row_accepts_context_limit_and_enforces_metal_gate() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = dir.path().join("enginesrv.json");
     std::fs::write(
@@ -220,9 +220,12 @@ fn mellum2_1_row_accepts_context_limit_and_requires_metal_opt_in() {
             "api_key_env": "ENGINESRV_KEY",
             "engines": [
                 {{"id": "e1", "model_dir": "{}", "tokenizer_dir": "t",
-                 "family": "mellum2_1", "context_limit": 32768}}
+                 "family": "mellum2_1", "context_limit": 32768}},
+                {{"id": "e2", "model_dir": "{}", "tokenizer_dir": "t",
+                 "family": "mellum2_1", "context_limit": 65536}}
             ]
         }}"#,
+            dir.path().display(),
             dir.path().display()
         ),
     )
@@ -230,13 +233,14 @@ fn mellum2_1_row_accepts_context_limit_and_requires_metal_opt_in() {
     let config = crate::server::config::Config::from_file(&config_path)
         .expect("the gate accepts mellum2_1 with a context limit");
     assert_eq!(config.engines[0].context_limit, Some(32768));
-    let entry = &config.engines[0];
-    let starter = family_starter(&entry.family).expect("mellum2_1 starter");
+    assert_eq!(config.engines[1].context_limit, Some(65536));
+    let starter = family_starter(&config.engines[0].family).expect("mellum2_1 starter");
     if std::env::var("FIFI_MELLUM_METAL").as_deref() != Ok("1") {
-        match starter(entry, false, None) {
+        // Above 32K always requires explicit FIFI_MELLUM_METAL=1 even on qualified M4 Max.
+        match starter(&config.engines[1], false, None) {
             Err(crate::EngError::BadRequest(message)) => assert!(
                 message.contains("FIFI_MELLUM_METAL=1"),
-                "expected FIFI_MELLUM_METAL=1 refusal, got {message}"
+                "expected FIFI_MELLUM_METAL=1 refusal above 32K, got {message}"
             ),
             other => panic!("expected BadRequest refusal, got Ok: {}", other.is_ok()),
         }

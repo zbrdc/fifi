@@ -634,7 +634,7 @@ fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
         ),
         inkling2_mini::FAMILY => inkling2_mini::factory::check_backend(),
         crate::family::step::metal_serve::MELLUM_FAMILY => {
-            crate::family::step::metal_serve::check_mellum_backend()
+            crate::family::step::metal_serve::check_mellum_backend(config.context_limit).map(|_| ())
         }
         _ => Ok(()),
     }

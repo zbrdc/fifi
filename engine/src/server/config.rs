@@ -77,7 +77,7 @@ pub(crate) fn gguf_architecture_note(architecture: &str) -> Option<&'static str>
         "nemotron_h_moe" => "the Nemotron entry needs an options block: write a --config file",
         SENSENOVA_ARCH => "SenseNova CPU serving is experimental; pass --family sensenova",
         "mellum" => {
-            "Mellum 2.1 Metal serving is opt-in; pass --family mellum2_1 with FIFI_MELLUM_METAL=1"
+            "pass --family mellum2_1 (default-on on qualified M4 Max through 32,768 context, or set FIFI_MELLUM_METAL=1)"
         }
         "dflash" => "a draft model for speculative decoding, not a model to serve on its own",
         "clip" => {
