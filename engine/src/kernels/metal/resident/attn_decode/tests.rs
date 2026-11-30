@@ -718,6 +718,140 @@ fn attn_prefill_tiled_q16_and_q32_match_cpu_across_dims_tails_windows_and_sinks(
         }
     }
 
+    // Exercise the default D-split FlashAttention-2 prefill dispatch (`attn_decode_chunk` for m>=16)
+    // across d=128 and d=256 including linear, odd tails, sliding window, ring wrap, sinks, and gates.
+    let dsplit_cases = [
+        // (m, n_head, n_kv_head, head_dim, kv_len, window, ring, use_gate, use_sinks)
+        (17usize, 8usize, 2usize, 128usize, 19usize, 0usize, 0usize, false, true),
+        (25, 8, 2, 128, 41, 16, 48, false, true),
+        (33, 8, 2, 128, 65, 0, 0, true, false),
+        (16, 16, 2, 256, 1, 0, 0, true, false),
+        (31, 16, 2, 256, 33, 0, 0, true, true),
+        (65, 16, 2, 256, 65, 0, 0, true, false),
+        (27, 8, 2, 256, 45, 20, 48, true, true),
+    ];
+    for (ci, &(m, n_head, n_kv_head, head_dim, kv_len, window, ring, use_gate, use_sinks)) in
+        dsplit_cases.iter().enumerate()
+    {
+        let cache_rows = if ring > 0 { ring } else { kv_len + m + 4 };
+        let ld = if use_gate { n_head * 2 * head_dim } else { 0 };
+        let shape = AttnShape {
+            m,
+            n_head,
+            n_kv_head,
+            head_dim,
+            cache_rows,
+            ld,
+        };
+        let span = AttnSpan { window, ring };
+        let scale = (head_dim as f32).sqrt().recip();
+        let q: Vec<f32> = (0..m * n_head * head_dim)
+            .map(|i| (((i * (13 + ci * 2) + 3) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let proj: Vec<f32> = if use_gate {
+            (0..m * ld)
+                .map(|i| (((i * 19 + 5 + ci) % 27) as f32 - 13.0) * 0.06)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let k_raw: Vec<f32> = (0..cache_rows * n_kv_head * head_dim)
+            .map(|i| (((i * 23 + 7 + ci) % 25) as f32 - 12.0) * 0.05)
+            .collect();
+        let v_raw: Vec<f32> = (0..cache_rows * n_kv_head * head_dim)
+            .map(|i| (((i * 17 + 11 + ci) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let sinks: Vec<f32> = if use_sinks {
+            (0..n_head).map(|h| -0.5 + 0.12 * (h as f32)).collect()
+        } else {
+            Vec::new()
+        };
+
+        let q_buf = upload_f32s(&ctx, &q);
+        let proj_buf = use_gate.then(|| upload_f32s(&ctx, &proj));
+        let (k_buf, k_ref) = upload_f16s(&ctx, &k_raw);
+        let (v_buf, v_ref) = upload_f16s(&ctx, &v_raw);
+        let sinks_buf = use_sinks.then(|| upload_f32s(&ctx, &sinks));
+        let out_buf = ctx.allocate(q.len() * 4).unwrap();
+
+        let mut frame = ctx.frame();
+        frame
+            .attn_decode_chunk(AttnDecodeChunkCall {
+                shape,
+                span,
+                scale,
+                kv_len,
+                q: q_buf.range(0, q_buf.bytes()).unwrap(),
+                proj: proj_buf.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+                v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+                sinks: sinks_buf.as_ref().map(|b| b.range(0, b.bytes()).unwrap()),
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            })
+            .expect("attn_decode_chunk dsplit");
+        frame.drain().expect("drain dsplit");
+
+        let got = read_f32s(&out_buf, q.len());
+        let want = cpu_attn_decode(
+            shape,
+            span,
+            scale,
+            &q,
+            use_gate.then_some(proj.as_slice()),
+            &k_ref,
+            &v_ref,
+            kv_len,
+            use_sinks.then_some(sinks.as_slice()),
+        );
+        let mut max_diff = 0.0f32;
+        for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            let d = (g - w).abs();
+            if d > max_diff {
+                max_diff = d;
+            }
+            assert!(
+                d <= 5e-4,
+                "dsplit case={ci} (m={m} h={n_head} kh={n_kv_head} hd={head_dim} kv={kv_len} win={window} ring={ring}) idx={idx}: {g} vs {w} (diff={d})"
+            );
+        }
+        eprintln!("attn_prefill_dsplit case={ci} max_diff={max_diff:.2e}");
+    }
+
+    // Verify invalid device kv_len=0 writes quiet NaN through the D-split prefill path (d=128, d=256).
+    for &hd in &[128usize, 256usize] {
+        let shape = AttnShape {
+            m: 16,
+            n_head: 2,
+            n_kv_head: 1,
+            head_dim: hd,
+            cache_rows: 20,
+            ld: 0,
+        };
+        let q_buf = upload_f32s(&ctx, &vec![0.1f32; 16 * 2 * hd]);
+        let (k_buf, _) = upload_f16s(&ctx, &vec![0.1f32; 20 * hd]);
+        let (v_buf, _) = upload_f16s(&ctx, &vec![0.1f32; 20 * hd]);
+        let kv_buf = ctx.upload(&0i32.to_le_bytes()).unwrap();
+        let out_buf = ctx.allocate(q_buf.bytes()).unwrap();
+        ctx.attn_decode(AttnDecodeCall {
+            shape,
+            span: AttnSpan::FULL,
+            scale: (hd as f32).sqrt().recip(),
+            q: q_buf.range(0, q_buf.bytes()).unwrap(),
+            proj: None,
+            k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+            v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+            kv_len: kv_buf.range(0, 4).unwrap(),
+            sinks: None,
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        })
+        .expect("bad kv_len dsplit");
+        let got = read_f32s(&out_buf, 16 * 2 * hd);
+        assert!(
+            got.iter().all(|v| v.is_nan()),
+            "invalid kv_len=0 must fill quiet NaN for d={hd}"
+        );
+    }
+
     // Verify invalid device kv_len=0 writes quiet NaN through the tiled prefill path too (m=16).
     {
         let shape = AttnShape {

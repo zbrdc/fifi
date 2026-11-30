@@ -383,8 +383,14 @@ impl Frame {
 
     fn encode_attn_decode(&mut self, plan: DecodePlan) -> Result<(), EngError> {
         if plan.m >= 16 {
-            let bq = prefill_tile_bq(plan.m);
-            return self.encode_attn_prefill_tiled(plan, bq);
+            return match plan.head_dim {
+                128 => self.encode_attn_prefill_dsplit(plan, "attn_prefill_dsplit_q16_d128", 16),
+                256 => self.encode_attn_prefill_dsplit(plan, "attn_prefill_dsplit_q8_d256", 8),
+                _ => {
+                    let bq = prefill_tile_bq(plan.m);
+                    self.encode_attn_prefill_tiled(plan, bq)
+                }
+            };
         }
         let kernel = self.shared().kernel(KERNEL, SOURCE)?;
         let grid: Grid = [plan.gqa_grid_x(), plan.m, 1];
@@ -394,6 +400,26 @@ impl Frame {
             &plan.params.bytes(),
             grid,
             [plan.head_dim, 1, 1],
+            1,
+        )
+    }
+
+    fn encode_attn_prefill_dsplit(
+        &mut self,
+        plan: DecodePlan,
+        name: &'static str,
+        bq: usize,
+    ) -> Result<(), EngError> {
+        let kernel = self.shared().kernel(name, SOURCE)?;
+        let threads = 128usize;
+        let q_blocks = plan.m.div_ceil(bq);
+        let grid: Grid = [plan.n_head * threads, q_blocks, 1];
+        self.encode(
+            &kernel,
+            &plan.bindings,
+            &plan.params.bytes(),
+            grid,
+            [threads, 1, 1],
             1,
         )
     }
