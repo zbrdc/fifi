@@ -104,8 +104,29 @@ fn matvec(
 pub fn expert_forward_typed(
     shape: ExpertShape,
     quant: [GgufType; 3],
+    slices: [&[u8]; 3],
+    x: &[f32],
+    scratch: &mut Option<ExpertScratchAny>,
+    out: &mut [f32],
+) -> Result<(), ExpertCpuError> {
+    expert_forward_typed_with_activation(
+        shape,
+        quant,
+        slices,
+        x,
+        super::expert_cpu::ExpertActivation::Swiglu,
+        scratch,
+        out,
+    )
+}
+
+/// Like [`expert_forward_typed`], with a caller-supplied [`ExpertActivation`](super::expert_cpu::ExpertActivation).
+pub fn expert_forward_typed_with_activation(
+    shape: ExpertShape,
+    quant: [GgufType; 3],
     [gate, up, down]: [&[u8]; 3],
     x: &[f32],
+    activation: super::expert_cpu::ExpertActivation,
     scratch: &mut Option<ExpertScratchAny>,
     out: &mut [f32],
 ) -> Result<(), ExpertCpuError> {
@@ -115,7 +136,7 @@ pub fn expert_forward_typed(
         up: (quant[1], up),
         down: (quant[2], down),
     };
-    expert_forward_any(shape, &slices, x, scratch, out)
+    expert_forward_any_with_activation(shape, &slices, x, activation, scratch, out)
 }
 
 /// Runs one expert: `out = down(silu(gate(x)) * up(x))`. Every length implied by `shape` is checked
@@ -124,6 +145,25 @@ pub fn expert_forward_any(
     shape: ExpertShape,
     s: &AnyExpertSlices<'_>,
     x: &[f32],
+    scratch: &mut ExpertScratchAny,
+    out: &mut [f32],
+) -> Result<(), ExpertCpuError> {
+    expert_forward_any_with_activation(
+        shape,
+        s,
+        x,
+        super::expert_cpu::ExpertActivation::Swiglu,
+        scratch,
+        out,
+    )
+}
+
+/// Like [`expert_forward_any`], with a caller-supplied [`ExpertActivation`](super::expert_cpu::ExpertActivation).
+pub fn expert_forward_any_with_activation(
+    shape: ExpertShape,
+    s: &AnyExpertSlices<'_>,
+    x: &[f32],
+    activation: super::expert_cpu::ExpertActivation,
     scratch: &mut ExpertScratchAny,
     out: &mut [f32],
 ) -> Result<(), ExpertCpuError> {
@@ -167,8 +207,8 @@ pub fn expert_forward_any(
     let ExpertScratchAny { gate, up, act, row } = scratch;
     matvec(s.gate.0, s.gate.1, hidden, x, row, gate)?;
     matvec(s.up.0, s.up.1, hidden, x, row, up)?;
-    for ((a, g), u) in act.iter_mut().zip(gate.iter()).zip(up.iter()) {
-        *a = g / (1.0 + (-g).exp()) * u;
+    for ((a, &g), &u) in act.iter_mut().zip(gate.iter()).zip(up.iter()) {
+        *a = activation.apply(g, u);
     }
     matvec(s.down.0, s.down.1, inter, act, row, out)
 }
@@ -563,5 +603,76 @@ mod tests {
             [&iq3_xxs_block, &iq3_xxs_block, &iq4_xs_block],
             11,
         );
+    }
+
+    #[test]
+    fn situ_activation_matches_reference_formula_with_mixed_quants_and_non_256_inter() {
+        use crate::kernels::expert_cpu::ExpertActivation;
+        // Raon-1 geometry pattern: hidden multiple of 256, inter multiple of 32 (not 256!),
+        // down projection in Q8_0, and SiTU activation (beta=4.0, linear_beta=25.0).
+        let shape = ExpertShape {
+            hidden: 256,
+            inter: 96,
+        };
+        let types = [GgufType::Q5K, GgufType::Q5K, GgufType::Q80];
+        let mut rng = Lcg(0x5170_C0DE);
+        let gate = random_rows(&mut rng, types[0], shape.inter, shape.hidden);
+        let up = random_rows(&mut rng, types[1], shape.inter, shape.hidden);
+        let down = random_rows(&mut rng, types[2], shape.hidden, shape.inter);
+        let x: Vec<f32> = (0..shape.hidden).map(|_| rng.unit() * 2.0).collect();
+        let act = ExpertActivation::Situ {
+            beta: 4.0,
+            linear_beta: 25.0,
+        };
+        let mut got = vec![0.0; shape.hidden];
+        expert_forward_typed_with_activation(
+            shape,
+            types,
+            [&gate, &up, &down],
+            &x,
+            act,
+            &mut None,
+            &mut got,
+        )
+        .expect("situ kernel");
+
+        // Independent f64 reference using dequantize_into + SiTU formula.
+        let decode_mat = |ty: GgufType, bytes: &[u8], rows: usize, k: usize| -> Vec<Vec<f64>> {
+            let row_b = slice_bytes(ty, 1, k).expect("row_b");
+            let mut tmp = vec![0.0f32; k];
+            bytes
+                .chunks_exact(row_b)
+                .take(rows)
+                .map(|chunk| {
+                    dequantize_into(ty, chunk, &mut tmp).expect("dequant");
+                    tmp.iter().map(|&v| f64::from(v)).collect()
+                })
+                .collect()
+        };
+        let dot64 = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let x64: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+        let g_mat = decode_mat(types[0], &gate, shape.inter, shape.hidden);
+        let u_mat = decode_mat(types[1], &up, shape.inter, shape.hidden);
+        let d_mat = decode_mat(types[2], &down, shape.hidden, shape.inter);
+        let hidden_act: Vec<f64> = g_mat
+            .iter()
+            .zip(&u_mat)
+            .map(|(gr, ur)| {
+                let g = dot64(gr, &x64);
+                let u = dot64(ur, &x64);
+                let sig = 1.0 / (1.0 + (-g).exp());
+                let a = (g / 4.0).tanh() * 4.0 * sig;
+                let uq = (u / 25.0).tanh() * 25.0;
+                a * uq
+            })
+            .collect();
+        let want: Vec<f64> = d_mat.iter().map(|dr| dot64(dr, &hidden_act)).collect();
+        let scale = want.iter().fold(0f64, |m, v| m.max(v.abs())).max(1e-9);
+        for (a, b) in got.iter().zip(&want) {
+            assert!(
+                (f64::from(*a) - b).abs() <= 2e-4 * scale,
+                "situ mismatch: got={a} want={b}"
+            );
+        }
     }
 }

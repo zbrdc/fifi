@@ -65,6 +65,51 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn context_cells(&self) -> usize;
     /// Maximum cells a single session may grow to (also the total `CellPool` budget).
     fn ceiling_cells(&self) -> usize;
+    /// Upper bound on single-session ceiling when elastic MoE eviction grows the KV pool.
+    fn trained_ceiling_cells(&self) -> usize {
+        self.ceiling_cells()
+    }
+    /// Drops any recorded single-token CUDA graphs owned by an inactive `part`.
+    fn invalidate_part_graphs(_part: &mut Self::Part) {}
+    /// Potential additional `(kv_cells, vram_bytes)` reclaimable by physical MoE eviction.
+    fn moe_evict_reclaimable(&self) -> (usize, u64) {
+        (0, 0)
+    }
+    /// True when at least one routed MoE expert is currently physically evicted from VRAM.
+    fn has_evicted_experts(&self) -> bool {
+        false
+    }
+    /// Physical VRAM currently occupied by cold-staging banks (`0` when all layers are full).
+    fn moe_evict_staging_bytes(&self) -> u64 {
+        0
+    }
+    /// Pure pre-check returning `true` when demand-driven expert eviction has a non-empty plan.
+    fn would_reclaim_for_demand(&self, _deficit_bytes: u64, _prefill_active: bool) -> bool {
+        false
+    }
+    /// Pure pre-check returning `true` when slack restoration has a non-empty plan.
+    fn would_restore_on_slack(&self, _slack_bytes: u64, _prefill_active: bool) -> bool {
+        false
+    }
+    /// Runs cost-bounded physical expert eviction and returns
+    /// `((unlocked_kv_cells, net_bytes), partial_err)`.
+    fn reclaim_experts_for_demand(
+        &mut self,
+        _deficit_bytes: u64,
+        _pool_free_cells: usize,
+        _prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        Ok(((0, 0), None))
+    }
+    /// Runs hysteresis-guarded expert restoration on idle slack and returns
+    /// `((shrink_cells, restored_bytes), partial_err)`.
+    fn restore_experts_on_slack(
+        &mut self,
+        _slack_bytes: u64,
+        _prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        Ok(((0, 0), None))
+    }
     /// Embedding vocabulary size for prompt token bounds checks.
     fn vocab_rows(&self) -> usize;
     /// Allocates a freshly zeroed sequence part holding `cells` positions.
@@ -427,6 +472,10 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         self.stepper.device().moe_heat_report()
     }
+
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        self.stepper.device().moe_evict_report()
+    }
 }
 
 impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
@@ -443,6 +492,59 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
 
     fn ceiling_cells(&self) -> usize {
         self.stepper.device().ceiling_cells()
+    }
+
+    fn trained_ceiling_cells(&self) -> usize {
+        self.stepper.device().trained_ceiling_cells()
+    }
+
+    fn invalidate_part_graphs(part: &mut Self::Part) {
+        D::invalidate_part_graphs(part);
+    }
+
+    fn moe_evict_reclaimable(&self) -> (usize, u64) {
+        self.stepper.device().moe_evict_reclaimable()
+    }
+
+    fn has_evicted_experts(&self) -> bool {
+        self.stepper.device().has_evicted_experts()
+    }
+
+    fn moe_evict_staging_bytes(&self) -> u64 {
+        self.stepper.device().moe_evict_staging_bytes()
+    }
+
+    fn would_reclaim_for_demand(&self, deficit_bytes: u64, prefill_active: bool) -> bool {
+        self.stepper
+            .device()
+            .would_reclaim_for_demand(deficit_bytes, prefill_active)
+    }
+
+    fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
+        self.stepper
+            .device()
+            .would_restore_on_slack(slack_bytes, prefill_active)
+    }
+
+    fn reclaim_experts_for_demand(
+        &mut self,
+        deficit_bytes: u64,
+        pool_free_cells: usize,
+        prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        self.stepper
+            .device_mut()
+            .reclaim_experts_for_demand(deficit_bytes, pool_free_cells, prefill_active)
+    }
+
+    fn restore_experts_on_slack(
+        &mut self,
+        slack_bytes: u64,
+        prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        self.stepper
+            .device_mut()
+            .restore_experts_on_slack(slack_bytes, prefill_active)
     }
 
     fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError> {

@@ -234,11 +234,12 @@ impl GgufExpertIndex {
         Ok([gate.clone(), up.clone(), down.clone()])
     }
 
-    /// Validates and indexes `layers` layers. Every named tensor must exist, have a type in
-    /// `accepted` (any type when `None`) and three dimensions: gate (when named) and up `[hidden, inter, experts]`, down
-    /// `[inter, hidden, experts]` (GGUF order, the first the contiguous row length), a byte
-    /// length of `experts` slices, a range inside its shard's file (`shard_lens`, one length per
-    /// shard), and the tensors of a layer must be disjoint. All arithmetic is checked.
+    /// Validates and indexes `layers` layers (`0..layers`). Every named tensor must exist, have a
+    /// type in `accepted` (any type when `None`) and three dimensions: gate (when named) and up
+    /// `[hidden, inter, experts]`, down `[inter, hidden, experts]` (GGUF order, the first the
+    /// contiguous row length), a byte length of `experts` slices, a range inside its shard's file
+    /// (`shard_lens`, one length per shard), and the tensors of a layer must be disjoint. All
+    /// arithmetic is checked.
     pub fn new(
         header: &GgufHeader,
         shard_lens: &[u64],
@@ -248,6 +249,30 @@ impl GgufExpertIndex {
         (hidden, inter): (usize, usize),
         accepted: Option<&[GgufType]>,
     ) -> Result<Self, LocatorError> {
+        let layer_ids: Vec<usize> = (0..layers).collect();
+        Self::new_for_layers(
+            header,
+            shard_lens,
+            names,
+            &layer_ids,
+            experts,
+            (hidden, inter),
+            accepted,
+        )
+    }
+
+    /// Validates and indexes the explicit GGUF block indices in `layer_ids` (e.g. `1..=24` for a
+    /// model with one leading dense block), exposing them densely as `0..layer_ids.len()`.
+    pub fn new_for_layers(
+        header: &GgufHeader,
+        shard_lens: &[u64],
+        names: &ExpertTensorNames,
+        layer_ids: &[usize],
+        experts: usize,
+        (hidden, inter): (usize, usize),
+        accepted: Option<&[GgufType]>,
+    ) -> Result<Self, LocatorError> {
+        let layers = layer_ids.len();
         if layers == 0 || experts == 0 || hidden == 0 || inter == 0 {
             return Err(LocatorError::ShapeMismatch(format!(
                 "locator: layers {layers}, experts {experts} and the {hidden}x{inter} expert \
@@ -258,7 +283,7 @@ impl GgufExpertIndex {
         let side = [hidden, inter, experts64];
         let down = [inter, hidden, experts64];
         let mut out = Vec::with_capacity(layers);
-        for layer in 0..layers {
+        for &layer in layer_ids {
             let at = names.for_layer(layer);
             let stack = |name: &str, want: [u64; 3]| {
                 let tensor = header

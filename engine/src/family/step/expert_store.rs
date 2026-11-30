@@ -55,7 +55,7 @@ use crate::kernels::cuda::{
     CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, ExpertBank,
     ExpertBankGeometry, Mailbox, MailboxPort, NativeWeight, PinnedBuf, QuantTensor, TimingEvent,
 };
-use crate::kernels::expert_cpu::ExpertShape;
+use crate::kernels::expert_cpu::{ExpertActivation, ExpertShape};
 use crate::kernels::expert_cpu_q8k::DotBackend;
 use crate::weights::{ExpertTensorNames, GgufType, GgufWeights};
 
@@ -320,6 +320,14 @@ impl LayerEntry {
     fn is_compacted(&self) -> bool {
         matches!(self.residency, LayerResidency::Compacted { .. })
     }
+
+    fn resident_slots(&self) -> usize {
+        match &self.residency {
+            LayerResidency::Full(_) => self.n_experts,
+            LayerResidency::Compacted { bank, .. } => bank.slots_of(),
+            LayerResidency::Empty => 0,
+        }
+    }
 }
 
 /// Reusable scratch buffers for compacted-layer classification, route readback, and small-batch
@@ -396,6 +404,7 @@ pub(crate) struct CompactedExpertStore {
     cold_cap: usize,
     layers: Vec<LayerEntry>,
     dims: moe::Dims,
+    activation: ExpertActivation,
     max_rows: usize,
     scratch: EvictScratch,
     controller: RefCell<MoeEvictController>,
@@ -507,7 +516,38 @@ impl CompactedExpertStore {
         kv_bytes_per_cell: u64,
         cfg: MoeEvictConfig,
     ) -> Result<Self, EngError> {
+        Self::from_gguf_with_join(
+            ctx,
+            gguf,
+            gguf_path,
+            model_layers,
+            dims,
+            ffn::Join::Swiglu,
+            max_rows,
+            kv_bytes_per_cell,
+            cfg,
+        )
+    }
+
+    /// Like [`Self::from_gguf`], configuring the routed-expert gate/up activation join (e.g.
+    /// [`ffn::Join::Situ`] for Raon-1) so CPU mailbox cold misses match GPU execution.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_gguf_with_join(
+        ctx: &CudaContext,
+        gguf: Arc<GgufWeights>,
+        gguf_path: Option<&Path>,
+        model_layers: &[Layer],
+        dims: moe::Dims,
+        join: ffn::Join,
+        max_rows: usize,
+        kv_bytes_per_cell: u64,
+        cfg: MoeEvictConfig,
+    ) -> Result<Self, EngError> {
         cfg.validate()?;
+        let activation = match join {
+            ffn::Join::Swiglu => ExpertActivation::Swiglu,
+            ffn::Join::Situ { beta, linear_beta } => ExpertActivation::Situ { beta, linear_beta },
+        };
         let mut layers = Vec::new();
         let mut layer_expert_bytes = Vec::new();
         let mut widest_expert_bytes = 0u64;
@@ -616,6 +656,7 @@ impl CompactedExpertStore {
             cold_cap,
             layers,
             dims,
+            activation,
             max_rows,
             scratch,
             controller: RefCell::new(controller),
@@ -780,36 +821,49 @@ impl CompactedExpertStore {
     ) -> Result<(), EngError> {
         {
             let mut stages = self.cold_stages.borrow_mut();
+            let mut new_banks = Vec::new();
             for &quant in target_quants {
-                if !stages.iter().any(|s| s.quant == quant) {
+                if !stages.iter().any(|s| s.quant == quant)
+                    && !new_banks.iter().any(|s: &ColdStageBank| s.quant == quant)
+                {
                     let geom = ExpertBankGeometry {
                         hidden: self.dims.hidden,
                         inter: self.dims.inner,
                         top_k: self.dims.used,
                         quant,
                     };
-                    stages.push(ColdStageBank::new(ctx, geom, self.cold_cap)?);
+                    new_banks.push(ColdStageBank::new(ctx, geom, self.cold_cap)?);
                 }
             }
+            stages.extend(new_banks);
         }
-        let standard_names_match = self.layers.iter().enumerate().all(|(l, entry)| {
-            entry.names[0] == format!("blk.{l}.ffn_gate_exps.weight")
-                && entry.names[1] == format!("blk.{l}.ffn_up_exps.weight")
-                && entry.names[2] == format!("blk.{l}.ffn_down_exps.weight")
-        });
+        let standard_block_indices: Option<Vec<usize>> = self
+            .layers
+            .iter()
+            .map(|entry| {
+                let idx = entry.names[0]
+                    .strip_prefix("blk.")?
+                    .strip_suffix(".ffn_gate_exps.weight")?
+                    .parse::<usize>()
+                    .ok()?;
+                (entry.names[1] == format!("blk.{idx}.ffn_up_exps.weight")
+                    && entry.names[2] == format!("blk.{idx}.ffn_down_exps.weight"))
+                .then_some(idx)
+            })
+            .collect();
         if self.mailbox.is_none()
             && self.dims.used <= BASE_PICKS
-            && standard_names_match
+            && let Some(block_indices) = standard_block_indices
             && let Some(region) = self.region.as_ref()
         {
             let shape = ExpertShape {
                 hidden: self.dims.hidden,
                 inter: self.dims.inner,
             };
-            let locator = ExpertLocator::new(
+            let locator = ExpertLocator::new_for_layers(
                 self.gguf.header(),
                 &ExpertTensorNames::standard(),
-                self.layers.len(),
+                &block_indices,
                 self.dims.experts,
                 shape,
             );
@@ -817,10 +871,11 @@ impl CompactedExpertStore {
                 (Ok(locator), Ok(mailbox)) => {
                     let threads = std::thread::available_parallelism()
                         .map_or(4, |n| n.get().clamp(2, 8));
-                    let pool = CpuPool::with_kernel(
+                    let pool = CpuPool::with_kernel_and_activation(
                         threads,
                         shape,
                         ExpertKernel::Q8g(DotBackend::detect()),
+                        self.activation,
                     )
                     .map_err(|e| EngError::Backend {
                         operation: "moe_evict_pool",
@@ -1083,6 +1138,127 @@ impl CompactedExpertStore {
             },
             first_err,
         ))
+    }
+
+    /// Pure VRAM feasibility pre-check for a restore-only [`EvictPlan`]: returns `true` only if
+    /// `migrate_layer` can actually allocate the first restored layer without immediately failing
+    /// with `EngError::MemoryPlan`, preventing idle CUDA Graph invalidation thrash loops.
+    pub(crate) fn can_fit_restore_plan_vram(&self, ctx: &CudaContext, plan: &EvictPlan) -> bool {
+        if plan.is_noop() || !plan.to_evict.is_empty() || plan.to_restore.is_empty() {
+            return !plan.is_noop();
+        }
+        let Ok(info) = ctx.memory_info() else {
+            return false;
+        };
+        let before = self.controller.borrow().report();
+        let full_restore_plan = plan.restore_bytes >= before.gross_evicted_bytes;
+        let avail = (info.free as u64).saturating_add(if full_restore_plan {
+            self.staging_vram_bytes()
+        } else {
+            0
+        });
+        let mut by_layer: BTreeMap<usize, usize> = BTreeMap::new();
+        for m in &plan.to_restore {
+            if m.layer < self.layers.len() {
+                *by_layer.entry(m.layer).or_default() += 1;
+            }
+        }
+        // Match `apply_plan`'s ordering: smallest restore bytes (largest net bytes freed) first.
+        let Some((layer_idx, restore_count)) = by_layer.into_iter().min_by_key(|&(l, cnt)| {
+            (
+                (cnt as u64).saturating_mul(self.layers[l].expert_bytes()),
+                l,
+            )
+        }) else {
+            return false;
+        };
+        let entry = &self.layers[layer_idx];
+        let target_slots = entry
+            .resident_slots()
+            .saturating_add(restore_count)
+            .min(entry.n_experts);
+        let new_bytes = (target_slots as u64).saturating_mul(entry.expert_bytes());
+        avail >= new_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES)
+    }
+
+    /// Startup-only rollback after a cold-boot eviction fails to unlock its target (e.g.
+    /// `token_embd.weight` still did not fit). Drops compacted banks before re-uploading full
+    /// stacks directly from GGUF so rollback succeeds even when free VRAM is below dual-bank peak.
+    ///
+    /// CONTRACT: caller MUST only invoke at startup before any CUDA graphs or requests exist.
+    pub(crate) fn restore_all_from_gguf_for_startup_rollback(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        heat: &MoeHeatEpochTracker,
+    ) -> Result<(), EngError> {
+        stream.synchronize()?;
+        self.finish_decode_after_sync(stream)?;
+        self.cold_stages.borrow_mut().clear();
+        let mut rolled_back = Vec::new();
+        let mut first_err: Option<EngError> = None;
+        for layer_idx in 0..self.layers.len() {
+            if !self.layers[layer_idx].is_compacted() {
+                continue;
+            }
+            let e_bytes = self.layers[layer_idx].expert_bytes();
+            let evicted_in_layer: Vec<usize> = match &self.layers[layer_idx].residency {
+                LayerResidency::Compacted { expert_to_slot, .. } => expert_to_slot
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(e, &slot)| (slot < 0).then_some(e))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let names = self.layers[layer_idx].names.clone();
+            let n_experts = self.layers[layer_idx].n_experts;
+            let (hidden, inner) = (self.dims.hidden, self.dims.inner);
+            self.layers[layer_idx].residency = LayerResidency::Empty;
+            let uploaded = (|| -> Result<[NativeWeight; 3], EngError> {
+                let g = upload_full_stack(ctx, &self.gguf, &names[0], inner, hidden, n_experts)?;
+                let u = upload_full_stack(ctx, &self.gguf, &names[1], inner, hidden, n_experts)?;
+                let d = upload_full_stack(ctx, &self.gguf, &names[2], hidden, inner, n_experts)?;
+                Ok([g, u, d])
+            })();
+            match uploaded {
+                Ok(stacks) => {
+                    self.layers[layer_idx].residency = LayerResidency::Full(stacks);
+                    for expert in evicted_in_layer {
+                        rolled_back.push(crate::family::mem::moe_evict::ExpertMigration {
+                            layer: layer_idx,
+                            expert,
+                            bytes: e_bytes,
+                            marginal_decode_us_per_tok_x1000: 0,
+                        });
+                    }
+                }
+                Err(err) => {
+                    first_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if !rolled_back.is_empty() {
+            let sub_plan = EvictPlan {
+                reason: crate::family::mem::moe_evict::EvictPlanReason::ForceRestoreAll,
+                epoch: heat.epochs_ingested(),
+                gross_evict_bytes: 0,
+                restore_bytes: rolled_back.iter().map(|m| m.bytes).sum(),
+                to_evict: Vec::new(),
+                to_restore: rolled_back,
+                resulting_net_reclaimed_bytes: 0,
+                projected_decode_reload_us_per_tok: 0.0,
+                projected_prefill_bytes_per_k_tok: 0,
+            };
+            self.controller
+                .borrow_mut()
+                .commit_plan_with_heat(&sub_plan, heat, self.max_rows);
+        }
+        self.compacted_layers = self.layers.iter().filter(|l| l.is_compacted()).count();
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn migrate_layer(
@@ -2671,7 +2847,9 @@ mod tests {
         let product_q8 = alloc
             .zeroed(product_q8_bytes(hidden.max(inter), max_rows * top_k).expect("pq8"))
             .expect("product_q8");
-        let fixup = alloc.zeroed(4096).expect("fixup");
+        let fixup = alloc
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes"))
+            .expect("fixup");
         let shared_gu = alloc.floats(max_rows * 2 * inter).expect("shared_gu");
         let shared_act = alloc.floats(max_rows * inter).expect("shared_act");
         let shared_act_q8 = alloc.zeroed(q8(inter, max_rows)).expect("shared_act_q8");
@@ -2825,6 +3003,410 @@ mod tests {
         assert!(
             rep.physical_reload_bytes_total > 0,
             "n=4 and n=12 GPU staging must record real PCIe H2D reload bytes"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires admitted CUDA GPU; run via fifi-gpu-run with --ignored --test-threads=1"]
+    fn situ_mixed_quant_offset_compacted_forward_matches_full_resident_with_live_cold_misses() {
+        use crate::family::project::cuda::BorrowedLoader;
+        use crate::family::step::scratch::{Alloc, OnDevice};
+        use std::rc::Rc;
+
+        if !device_present(
+            "situ_mixed_quant_offset_compacted_forward_matches_full_resident_with_live_cold_misses",
+        ) {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "fifi_s5c_raon_situ_parity_{}.gguf",
+            std::process::id()
+        ));
+        // Mirror Raon-1's exact routed geometry pattern:
+        // - Leading dense block (`blk.0` absent from routed stacks; routed layer is `blk.1`)
+        // - Non-256 intermediate width (`inter = 128`, multiple of 32)
+        // - Mixed quantization (`gate = Q4_K`, `up = Q4_K`, `down = Q8_0`)
+        // - `Router::Sigmoid { bias }` + `ffn::Join::Situ { beta: 4.0, linear_beta: 25.0 }`
+        let (layers, n_experts, hidden, inter, top_k) = (1usize, 32usize, 512usize, 128usize, 6usize);
+        let situ_join = ffn::Join::Situ {
+            beta: 4.0,
+            linear_beta: 25.0,
+        };
+        let mut seed = 0x5C01_9A01u64;
+        let next_f32 = |s: &mut u64| -> f32 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let v = ((*s >> 40) as f32) / (1u32 << 24) as f32;
+            (v - 0.5) * 0.25
+        };
+        let random_q8_0 = |rows: usize, k: usize, s: &mut u64| -> Vec<u8> {
+            let vals: Vec<f32> = (0..rows * k).map(|_| next_f32(s)).collect();
+            crate::weights::encode_q8_0(&vals).expect("encode q8_0")
+        };
+
+        let mut entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        let g = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let u = random_q4k_weight(n_experts * inter, hidden, &mut seed);
+        let d = random_q8_0(n_experts * hidden, inter, &mut seed);
+        entries.push((
+            "blk.1.ffn_gate_exps.weight".into(),
+            vec![hidden as u64, inter as u64, n_experts as u64],
+            12, // Q4_K
+            g,
+        ));
+        entries.push((
+            "blk.1.ffn_up_exps.weight".into(),
+            vec![hidden as u64, inter as u64, n_experts as u64],
+            12, // Q4_K
+            u,
+        ));
+        entries.push((
+            "blk.1.ffn_down_exps.weight".into(),
+            vec![inter as u64, hidden as u64, n_experts as u64],
+            8, // Q8_0
+            d,
+        ));
+        // Router + bias engineered to strongly select hot (0, 1, 2, 3) AND cold (24, 25) experts!
+        let mut router_f32 = vec![0.0f32; n_experts * hidden];
+        for (e, w) in [
+            (0usize, 3.0f32),
+            (1, 2.8),
+            (2, 2.6),
+            (3, 2.4),
+            (24, 2.7),
+            (25, 2.5),
+        ] {
+            for j in 0..hidden {
+                router_f32[e * hidden + j] = w / (hidden as f32).sqrt();
+            }
+        }
+        entries.push((
+            "blk.1.ffn_gate_inp.weight".into(),
+            vec![hidden as u64, n_experts as u64],
+            0,
+            encode_f32s(&router_f32),
+        ));
+        let bias_f32 = vec![0.05f32; n_experts];
+        entries.push((
+            "blk.1.exp_probs_b.bias".into(),
+            vec![n_experts as u64],
+            0,
+            encode_f32s(&bias_f32),
+        ));
+        let sg = random_q4k_weight(inter, hidden, &mut seed);
+        let su = random_q4k_weight(inter, hidden, &mut seed);
+        let sd = random_q8_0(hidden, inter, &mut seed);
+        entries.push((
+            "blk.1.ffn_gate_shexp.weight".into(),
+            vec![hidden as u64, inter as u64],
+            12,
+            sg,
+        ));
+        entries.push((
+            "blk.1.ffn_up_shexp.weight".into(),
+            vec![hidden as u64, inter as u64],
+            12,
+            su,
+        ));
+        entries.push((
+            "blk.1.ffn_down_shexp.weight".into(),
+            vec![inter as u64, hidden as u64],
+            8,
+            sd,
+        ));
+
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut cursor = 0u64;
+        for (_, _, _, payload) in &entries {
+            offsets.push(cursor);
+            cursor = (cursor + payload.len() as u64).div_ceil(32) * 32;
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        for ((name, dims, ty, _), &off) in entries.iter().zip(&offsets) {
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &dim in dims {
+                out.extend_from_slice(&dim.to_le_bytes());
+            }
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        let data_start = out.len();
+        for ((_, _, _, payload), &off) in entries.iter().zip(&offsets) {
+            let at = data_start + off as usize;
+            if out.len() < at + payload.len() {
+                out.resize(at + payload.len(), 0);
+            }
+            out[at..at + payload.len()].copy_from_slice(payload);
+        }
+        std::fs::write(&tmp, out).expect("write raon situ gguf");
+
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
+        let ctx = Rc::new(CudaContext::new().expect("cuda ctx"));
+        let stream = ctx.stream().expect("stream");
+        let non_routed_names = vec![
+            "blk.1.ffn_gate_inp.weight".to_string(),
+            "blk.1.exp_probs_b.bias".to_string(),
+            "blk.1.ffn_gate_shexp.weight".to_string(),
+            "blk.1.ffn_up_shexp.weight".to_string(),
+            "blk.1.ffn_down_shexp.weight".to_string(),
+        ];
+        let dense_names = vec![
+            "blk.1.ffn_gate_shexp.weight".to_string(),
+            "blk.1.ffn_up_shexp.weight".to_string(),
+            "blk.1.ffn_down_shexp.weight".to_string(),
+        ];
+        let weights =
+            BorrowedLoader::load_native_dense(&ctx, &gguf, &non_routed_names, &dense_names)
+                .expect("load non-routed");
+        let make_moe_names = || Names {
+            router: "blk.1.ffn_gate_inp.weight".into(),
+            rule: moe::Router::Sigmoid {
+                bias: "blk.1.exp_probs_b.bias".into(),
+            },
+            stacks: [
+                "blk.1.ffn_gate_exps.weight".into(),
+                "blk.1.ffn_up_exps.weight".into(),
+                "blk.1.ffn_down_exps.weight".into(),
+            ],
+            shared: [
+                "blk.1.ffn_gate_shexp.weight".into(),
+                "blk.1.ffn_up_shexp.weight".into(),
+                "blk.1.ffn_down_shexp.weight".into(),
+            ],
+        };
+        let moe_names = make_moe_names();
+        let model_layers = vec![
+            // Leading dense layer (`blk.0`) skipped by CompactedExpertStore
+            Layer {
+                norms: [None, None],
+                site: crate::family::step::recipe::Site::Plain,
+                mixer: crate::family::step::recipe::Mixer::Attend {
+                    scoring: crate::family::step::attend::Scoring::Rotary {
+                        stem: "blk.0".into(),
+                    },
+                    slot: 0,
+                },
+                forward: Forward::Dense([
+                    "blk.0.ffn_gate.weight".into(),
+                    "blk.0.ffn_up.weight".into(),
+                    "blk.0.ffn_down.weight".into(),
+                ]),
+            },
+            // First routed layer at `blk.1` -> routed_idx = 0!
+            Layer {
+                norms: [None, None],
+                site: crate::family::step::recipe::Site::Plain,
+                mixer: crate::family::step::recipe::Mixer::Attend {
+                    scoring: crate::family::step::attend::Scoring::Rotary {
+                        stem: "blk.1".into(),
+                    },
+                    slot: 1,
+                },
+                forward: Forward::Routed(make_moe_names()),
+            },
+        ];
+        let dims = moe::Dims {
+            hidden,
+            inner: inter,
+            experts: n_experts,
+            used: top_k,
+            gated_shared: false,
+        };
+        let max_rows = 16usize;
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            decode_reload_budget_us_per_token: 2000.0,
+            prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
+            max_evict_pct: 50,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 0,
+            min_resident_dwell_epochs: 0,
+            staging_reserve_bytes: 2 << 20,
+            ..MoeEvictConfig::default()
+        };
+        let mut store = CompactedExpertStore::from_gguf_with_join(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(&tmp),
+            &model_layers,
+            dims,
+            situ_join,
+            max_rows,
+            8_064,
+            cfg,
+        )
+        .expect("store");
+        assert_eq!(store.routed_layer_count(), 1);
+
+        let alloc = OnDevice(&ctx);
+        let sc = moe::Scratch::new(&alloc, dims, max_rows).expect("moe scratch");
+        let product_q8 = alloc
+            .zeroed(product_q8_bytes(hidden.max(inter), max_rows * top_k).expect("pq8"))
+            .expect("product_q8");
+        let fixup = alloc
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes"))
+            .expect("fixup");
+        let shared_gu = alloc.floats(max_rows * 2 * inter).expect("shared_gu");
+        let shared_act = alloc.floats(max_rows * inter).expect("shared_act");
+        let shared_act_q8 = alloc.zeroed(q8(inter, max_rows)).expect("shared_act_q8");
+
+        let io = StepIo {
+            family: "test_raon_situ",
+            ctx: ctx.as_ref(),
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+
+        let run_case = |store: &CompactedExpertStore, n: usize, use_mailbox: bool| -> Vec<f32> {
+            let mut x_host = vec![0.0f32; n * hidden];
+            for r in 0..n {
+                for j in 0..hidden {
+                    x_host[r * hidden + j] = 0.05 + 0.002 * ((r * 13 + j * 7) % 17) as f32;
+                }
+            }
+            let x_f32 = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
+            let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
+            CudaDev::quantize_q8_1_rows(&io, x_f32.range(0, n * hidden * 4).unwrap(), &x_q8, hidden, n)
+                .expect("quantize x");
+            let out_buf = alloc.floats(n * hidden).expect("out");
+            let shared_sc = ffn::Scratch {
+                gate: Out {
+                    dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
+                    ld: 2 * inter,
+                    col_off: 0,
+                },
+                up: Out {
+                    dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
+                    ld: 2 * inter,
+                    col_off: inter,
+                },
+                act: Rows::both(&shared_act_q8, &shared_act),
+            };
+            if use_mailbox {
+                store.prepare_decode_step();
+            }
+            store
+                .forward_routed(
+                    &io,
+                    0,
+                    &moe_names,
+                    (dims, situ_join),
+                    &sc,
+                    Some(shared_sc),
+                    Rows::both(&x_q8, &x_f32),
+                    n,
+                    &out_buf,
+                    use_mailbox,
+                )
+                .expect("forward_routed");
+            stream.synchronize().expect("sync");
+            if use_mailbox {
+                store
+                    .finish_decode_after_sync(&stream)
+                    .expect("finish mailbox");
+            }
+            let mut raw = vec![0u8; n * hidden * 4];
+            out_buf.read_at(&stream, 0, &mut raw).expect("read out");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+
+        let ref_n1 = run_case(&store, 1, false);
+        let ref_n4 = run_case(&store, 4, false);
+        let ref_n12 = run_case(&store, 12, false);
+
+        // Cold-boot eviction (just like Raon-1 startup fit) keeping 0..16 hot and evicting 24, 25.
+        let geom = MoeHeatGeometry::with_default_granule(
+            layers,
+            n_experts,
+            top_k,
+            store.layers[0].expert_bytes(),
+            8_064,
+        );
+        let mut heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                staging_reserve_bytes: 0,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        let mut dec = vec![0u32; n_experts];
+        dec[..16].fill(100);
+        heat.ingest_epoch_deltas(&dec, &[0u32; 32]);
+        let plan = store.plan(
+            &heat,
+            MemoryPressureDemand {
+                deficit_bytes: 2 << 20,
+                ..Default::default()
+            },
+        );
+        let (mig, err) = store.apply_plan(&ctx, &stream, &heat, &plan).expect("evict");
+        assert!(err.is_none());
+        assert!(mig.evicted_delta >= 8);
+        assert!(store.any_compacted());
+        assert!(
+            store.mailbox.is_some(),
+            "offset blk.1 routed layer with Q4_K+Q8_0 and inter=128 must arm Mailbox"
+        );
+
+        let cmp_n1_mailbox = run_case(&store, 1, true);
+        let cmp_n4_staged = run_case(&store, 4, false);
+        let cmp_n12_grouped = run_case(&store, 12, false);
+
+        let max_rel_err = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(&x, &y)| (x - y).abs() / x.abs().max(y.abs()).max(1e-3))
+                .fold(0.0f32, f32::max)
+        };
+        let err_n1 = max_rel_err(&ref_n1, &cmp_n1_mailbox);
+        let err_n4 = max_rel_err(&ref_n4, &cmp_n4_staged);
+        let err_n12 = max_rel_err(&ref_n12, &cmp_n12_grouped);
+        assert!(
+            err_n1 < 2e-2,
+            "Raon SiTU n=1 Mailbox vs Full diverged: max_rel_err={err_n1}"
+        );
+        assert!(
+            err_n4 < 1e-4,
+            "Raon SiTU n=4 staged vs Full diverged: max_rel_err={err_n4}"
+        );
+        assert!(
+            err_n12 < 1e-4,
+            "Raon SiTU n=12 grouped vs Full diverged: max_rel_err={err_n12}"
+        );
+        let rep = store.report();
+        assert!(
+            rep.mailbox_decode_misses_total >= 1,
+            "Raon SiTU n=1 Mailbox must serve live cold misses"
+        );
+        assert!(
+            rep.physical_reload_bytes_total > 0,
+            "Raon SiTU n=4/n=12 GPU staging must record real PCIe H2D reload bytes"
         );
 
         let _ = std::fs::remove_file(&tmp);

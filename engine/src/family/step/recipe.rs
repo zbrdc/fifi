@@ -226,6 +226,7 @@ impl Layer {
 
     /// Resolves every tensor the layer names, so a missing one stops a load and not a step.
     #[cfg(feature = "native-cuda")]
+    #[allow(dead_code)]
     pub(crate) fn check(
         &self,
         map: &Map<'_>,

@@ -8,6 +8,7 @@
 //! path is not written yet, no CUDA load path exists, so no tile rules apply.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::{
     EngError,
@@ -403,7 +404,7 @@ impl Expected {
 /// An opened Raon-1-mini-preview GGUF file.
 #[derive(Debug)]
 pub struct Raon1Model {
-    weights: GgufWeights,
+    weights: Arc<GgufWeights>,
     spec: Raon1Spec,
     path: PathBuf,
 }
@@ -416,6 +417,11 @@ impl Raon1Model {
     #[cfg(feature = "native-cuda")]
     pub(crate) fn weights(&self) -> &GgufWeights {
         &self.weights
+    }
+
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn weights_arc(&self) -> Arc<GgufWeights> {
+        Arc::clone(&self.weights)
     }
 
     pub fn path(&self) -> &Path {
@@ -463,7 +469,7 @@ fn open_with_spec(
     check_metadata(weights.header(), spec)?;
     check_tensors(weights.header(), spec)?;
     Ok(Raon1Model {
-        weights,
+        weights: Arc::new(weights),
         spec,
         path: path.to_path_buf(),
     })

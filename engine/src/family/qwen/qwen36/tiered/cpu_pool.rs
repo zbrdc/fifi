@@ -24,14 +24,19 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::kernels::expert_cpu::{
-    ExpertCpuError, ExpertScratch, ExpertShape, ExpertSlices, Q4K_BLOCK_BYTES, Q4K_BLOCK_VALUES,
-    expert_forward,
+    ExpertActivation, ExpertCpuError, ExpertScratch, ExpertShape, ExpertSlices, Q4K_BLOCK_BYTES,
+    Q4K_BLOCK_VALUES, expert_forward_with_activation,
 };
-use crate::kernels::expert_cpu_any::{ExpertScratchAny, expert_forward_typed, expert_slice_bytes};
+use crate::kernels::expert_cpu_any::{
+    ExpertScratchAny, expert_forward_typed_with_activation, expert_slice_bytes,
+};
 use crate::kernels::expert_cpu_q8g::{
-    ExpertScratchQ8g, expert_act_half_q8g, expert_down_half_q8g, expert_forward_q8g,
+    ExpertScratchQ8g, expert_act_half_q8g_with_activation, expert_down_half_q8g,
+    expert_forward_q8g_with_activation,
 };
-use crate::kernels::expert_cpu_q8k::{DotBackend, ExpertScratchQ8k, expert_forward_q8k};
+use crate::kernels::expert_cpu_q8k::{
+    DotBackend, ExpertScratchQ8k, expert_forward_q8k_with_activation,
+};
 use crate::weights::GgufType;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,21 +95,25 @@ impl Worker {
         shape: ExpertShape,
         slices: &ExpertSlices<'_>,
         x: &[f32],
+        activation: ExpertActivation,
         out: &mut [f32],
     ) -> Result<(), ExpertCpuError> {
         match self {
-            Self::F32 { scratch } => expert_forward(shape, slices, x, scratch, out),
-            Self::Q8k { backend, scratch } => {
-                expert_forward_q8k(*backend, shape, slices, x, scratch, out)
+            Self::F32 { scratch } => {
+                expert_forward_with_activation(shape, slices, x, activation, scratch, out)
             }
-            Self::Q8g { backend, scratch } => {
-                expert_forward_q8g(*backend, shape, slices, x, scratch, out)
-            }
+            Self::Q8k { backend, scratch } => expert_forward_q8k_with_activation(
+                *backend, shape, slices, x, activation, scratch, out,
+            ),
+            Self::Q8g { backend, scratch } => expert_forward_q8g_with_activation(
+                *backend, shape, slices, x, activation, scratch, out,
+            ),
         }
     }
 
     /// The split side pass of one half: Q8_G only (the other kernels have no split
     /// entry; the pool refuses side runs for them before queueing).
+    #[allow(clippy::too_many_arguments)]
     fn compute_side(
         &self,
         shape: ExpertShape,
@@ -112,12 +121,18 @@ impl Worker {
         up: &[u8],
         down: &[u8],
         x: &[f32],
+        activation: ExpertActivation,
         rows: Range<usize>,
     ) -> Result<Vec<f32>, ExpertCpuError> {
         match self {
-            Self::Q8g { backend, .. } => {
-                expert_act_half_q8g(*backend, shape, &ExpertSlices { gate, up, down }, x, rows)
-            }
+            Self::Q8g { backend, .. } => expert_act_half_q8g_with_activation(
+                *backend,
+                shape,
+                &ExpertSlices { gate, up, down },
+                x,
+                activation,
+                rows,
+            ),
             _ => Err(ExpertCpuError::BadShape(
                 "the split side pass runs on the Q8_G kernel only".to_owned(),
             )),
@@ -357,7 +372,12 @@ fn wait_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
     }
 }
 
-fn worker_loop(shared: Arc<PoolInner>, shape: ExpertShape, mut worker: Worker) {
+fn worker_loop(
+    shared: Arc<PoolInner>,
+    shape: ExpertShape,
+    mut worker: Worker,
+    activation: ExpertActivation,
+) {
     // The decoding kernel's buffers, built on the first job that needs them.
     let mut any_scratch: Option<ExpertScratchAny> = None;
     loop {
@@ -401,14 +421,15 @@ fn worker_loop(shared: Arc<PoolInner>, shape: ExpertShape, mut worker: Worker) {
                 let mut out = vec![0.0f32; shape.hidden];
                 match catch_unwind(AssertUnwindSafe(|| {
                     if job.quant == [GgufType::Q4K; 3] {
-                        worker.compute(shape, &slices, &item.2, &mut out)
+                        worker.compute(shape, &slices, &item.2, activation, &mut out)
                     } else {
                         let raw = [slices.gate, slices.up, slices.down];
-                        expert_forward_typed(
+                        expert_forward_typed_with_activation(
                             shape,
                             job.quant,
                             raw,
                             &item.2,
+                            activation,
                             &mut any_scratch,
                             &mut out,
                         )
@@ -441,14 +462,15 @@ fn worker_loop(shared: Arc<PoolInner>, shape: ExpertShape, mut worker: Worker) {
                     let mut out = vec![0.0f32; shape.hidden];
                     match catch_unwind(AssertUnwindSafe(|| {
                         if job.quant == [GgufType::Q4K; 3] {
-                            worker.compute(shape, &slices, input, &mut out)
+                            worker.compute(shape, &slices, input, activation, &mut out)
                         } else {
                             let raw = [slices.gate, slices.up, slices.down];
-                            expert_forward_typed(
+                            expert_forward_typed_with_activation(
                                 shape,
                                 job.quant,
                                 raw,
                                 input,
+                                activation,
                                 &mut any_scratch,
                                 &mut out,
                             )
@@ -484,6 +506,7 @@ fn worker_loop(shared: Arc<PoolInner>, shape: ExpertShape, mut worker: Worker) {
                         &bytes[job.up.clone()],
                         &bytes[..0],
                         &x,
+                        activation,
                         job.rows.clone(),
                     )
                 })) {
@@ -550,7 +573,13 @@ impl CpuPool {
     /// `threads >= 1`; a shape the kernel refuses surfaces per run as
     /// [`PoolError::Expert`], not at construction.
     pub fn new(threads: usize, shape: ExpertShape) -> Result<CpuPool, PoolError> {
-        Self::build(threads, shape, ExpertKernel::F32, None)
+        Self::build(
+            threads,
+            shape,
+            ExpertKernel::F32,
+            ExpertActivation::Swiglu,
+            None,
+        )
     }
 
     /// The run contract is the [`CpuPool::new`] one, with `kernel` in place of
@@ -560,7 +589,17 @@ impl CpuPool {
         shape: ExpertShape,
         kernel: ExpertKernel,
     ) -> Result<CpuPool, PoolError> {
-        Self::build(threads, shape, kernel, None)
+        Self::build(threads, shape, kernel, ExpertActivation::Swiglu, None)
+    }
+
+    /// Like [`CpuPool::with_kernel`], selecting the gate/up [`ExpertActivation`].
+    pub fn with_kernel_and_activation(
+        threads: usize,
+        shape: ExpertShape,
+        kernel: ExpertKernel,
+        activation: ExpertActivation,
+    ) -> Result<CpuPool, PoolError> {
+        Self::build(threads, shape, kernel, activation, None)
     }
 
     pub fn threads(&self) -> usize {
@@ -579,6 +618,7 @@ impl CpuPool {
         threads: usize,
         shape: ExpertShape,
         kernel: ExpertKernel,
+        activation: ExpertActivation,
         gate: Option<Arc<(Mutex<bool>, Condvar)>>,
     ) -> Result<CpuPool, PoolError> {
         if threads == 0 {
@@ -596,8 +636,8 @@ impl CpuPool {
             let worker_shared = Arc::clone(&shared);
             let worker = Worker::new(kernel, shape);
             let spawned = std::thread::Builder::new()
-                .name(format!("qwen36-cpu-pool-{worker_at}"))
-                .spawn(move || worker_loop(worker_shared, shape, worker));
+                .name(format!("moe-cpu-pool-{worker_at}"))
+                .spawn(move || worker_loop(worker_shared, shape, worker, activation));
             match spawned {
                 Ok(handle) => handles.push(handle),
                 Err(_) => {
@@ -1204,8 +1244,14 @@ impl CpuPool {
         kernel: ExpertKernel,
     ) -> (CpuPool, Gate) {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let pool =
-            Self::build(threads, shape, kernel, Some(gate.clone())).expect("gated test pool");
+        let pool = Self::build(
+            threads,
+            shape,
+            kernel,
+            ExpertActivation::Swiglu,
+            Some(gate.clone()),
+        )
+        .expect("gated test pool");
         (pool, Gate { inner: gate })
     }
 }

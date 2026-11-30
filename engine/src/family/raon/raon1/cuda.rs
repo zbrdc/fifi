@@ -22,12 +22,14 @@ use super::{RAON_1_MINI_PREVIEW, Raon1Model, Raon1Spec, open_raon_1_mini_preview
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::DEVICE;
+use crate::family::mem::moe_evict::{MemoryPressureDemand, MoeEvictConfig, MoeEvictReport};
 use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
 use crate::family::project::cuda::{
     BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, Reserve, WeightLayout, served_admission,
 };
 use crate::family::session::Kept;
 use crate::family::step::attend::{Scoring, latent};
+use crate::family::step::expert_store::CompactedExpertStore;
 use crate::family::step::layout::{AttentionSpec, PositionEncoding, StepStateLayout};
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
 use crate::family::step::recipe::{Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk};
@@ -41,6 +43,7 @@ use crate::family::step::tail::{Tail, f32_bytes, f32_values, read_logits_row};
 use crate::family::step::walk::{self, ChunkStep, Half};
 use crate::family::step::{delta, ffn, head, keep, moe, site};
 use crate::kernels::cuda::resident::block_ops::{BlockOp, MLA_GROUP};
+use crate::kernels::cuda::resident::embed::EmbedTable;
 use crate::kernels::cuda::resident::step_params::{OFFSET_POS, STEP_PARAMS_BYTES, StepParams};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceStream};
 use crate::weights::GgufType;
@@ -264,6 +267,8 @@ pub(crate) struct Raon1Part {
     decode_replay: Replay<usize>,
     tail_replay: Replay<usize>,
     tail_vocab: usize,
+    /// Expert-store generation when this part's graphs were recorded.
+    graph_generation: u64,
     state: State,
     params: DeviceBuffer,
     cells: usize,
@@ -281,6 +286,12 @@ impl Raon1Part {
     pub(crate) fn fed(&self) -> usize {
         self.fed
     }
+
+    /// Drops recorded single-token CUDA graphs owned by this inactive sequence part.
+    pub(crate) fn invalidate_graphs(&mut self) {
+        self.decode_replay = Replay::default();
+        self.tail_replay = Replay::default();
+    }
 }
 
 pub(crate) struct Raon1Device {
@@ -288,6 +299,10 @@ pub(crate) struct Raon1Device {
     decode_replay: Replay<usize>,
     tail_replay: Replay<usize>,
     tail_vocab: usize,
+    /// Expert-store generation when the active part's graphs were recorded.
+    active_graph_generation: u64,
+    /// Monotonic generation bumped whenever `expert_store` compacts or restores any bank.
+    expert_generation: u64,
     ctx: CudaContext,
     stream: DeviceStream,
     /// Dedicated copy stream and handoff event for non-blocking background H2D snapshot restores.
@@ -313,6 +328,8 @@ pub(crate) struct Raon1Device {
     cells: usize,
     /// Maximum positions one sequence may grow to (equals `cells` in single-session mode).
     ceiling: usize,
+    /// Upper bound on single-session ceiling when elastic MoE eviction expands the KV pool.
+    trained_ceiling: usize,
     vocab: usize,
     trace: RefCell<Option<Vec<Stage>>>,
     /// Rows of the chunk being walked, for the trace.
@@ -323,7 +340,12 @@ pub(crate) struct Raon1Device {
     step_pos: Cell<bool>,
     /// Opt-in routed-MoE working-set heat observer (`FIFI_MOE_HEAT_TELEMETRY=exact|gpu|compare`).
     moe_heat: Option<StepMoeHeat>,
-    /// Maps layer index -> dense routed-layer index `[0..routed_layers)` for `moe_heat`.
+    /// Opt-in physical routed-MoE expert store & cost-bounded eviction controller (`FIFI_MOE_EVICT=1`).
+    expert_store: Option<CompactedExpertStore>,
+    /// Net VRAM bytes reserved by cold-boot eviction to keep `token_embd.weight` resident (excluded
+    /// from pooled slack restoration so idle cycles never erode startup headroom or thrash).
+    cold_boot_reserved_bytes: u64,
+    /// Maps layer index -> dense routed-layer index `[0..routed_layers)` for `moe_heat`/`expert_store`.
     visit_to_routed: Vec<Option<usize>>,
     /// True while inside single-token decode so `moe_heat` separates decode from prefill heat.
     moe_heat_is_decode: Cell<bool>,
@@ -387,6 +409,7 @@ impl Raon1Device {
                         .any(|conv| name.ends_with(&format!("{conv}.weight")))
             })
             .collect();
+        let evict_cfg = MoeEvictConfig::from_env()?;
         let layers: Vec<Layer> = (0..spec.layers)
             .map(|l| layer_recipe(spec, &hy, l))
             .collect();
@@ -420,15 +443,38 @@ impl Raon1Device {
             },
         )?;
         announce(cells);
+        let (load_names, routed_bytes) = if evict_cfg.enabled {
+            let mut routed_set = std::collections::HashSet::new();
+            let mut r_bytes = 0u64;
+            for layer in &layers {
+                if let Forward::Routed(r) = &layer.forward {
+                    for s in &r.stacks {
+                        if routed_set.insert(s.as_str())
+                            && let Some(t) = model.weights().header().tensor(s)
+                        {
+                            r_bytes = r_bytes.saturating_add(t.byte_len());
+                        }
+                    }
+                }
+            }
+            let filtered: Vec<&str> = name_refs
+                .iter()
+                .copied()
+                .filter(|n| !routed_set.contains(*n))
+                .collect();
+            (filtered, r_bytes)
+        } else {
+            (name_refs.clone(), 0u64)
+        };
         let reserve = Reserve {
             kv_cache: cells as u64 * KV_BYTES_PER_POSITION,
-            work: mla_factor_bytes + scratch_bytes + state_bytes(spec)?,
+            work: mla_factor_bytes + scratch_bytes + state_bytes(spec)? + routed_bytes,
             headroom: DEVICE.raon_headroom,
         };
         let loader = BorrowedLoader::new(&ctx)?;
         let weights = loader.load_sliced_dense(
             model.weights(),
-            &name_refs,
+            &load_names,
             &dense_refs,
             LoadOptions {
                 reserve,
@@ -438,6 +484,33 @@ impl Raon1Device {
             &[],
             0,
         )?;
+        let mut expert_store = if evict_cfg.enabled {
+            let situ_join = ffn::Join::Situ {
+                beta: hy.situ_beta,
+                linear_beta: hy.situ_linear_beta,
+            };
+            let store = CompactedExpertStore::from_gguf_with_join(
+                &ctx,
+                model.weights_arc(),
+                Some(path),
+                &layers,
+                MOE,
+                situ_join,
+                CHUNK,
+                KV_BYTES_PER_POSITION,
+                evict_cfg,
+            )?;
+            eprintln!(
+                "raon1 cuda: moe_evict armed (FIFI_MOE_EVICT=1, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%)",
+                store.routed_layer_count(),
+                evict_cfg.decode_reload_budget_us_per_token,
+                evict_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
+                evict_cfg.max_evict_pct,
+            );
+            Some(store)
+        } else {
+            None
+        };
         let mut mla = Vec::new();
         for &layer in spec.mla_layers {
             let upload = |name: &str| -> Result<DeviceBuffer, EngError> {
@@ -466,10 +539,19 @@ impl Raon1Device {
             weights: &weights,
             derived: Some(&derived),
         };
-        layers.iter().try_for_each(|l| l.check(&map, DELTA, None))?;
+        layers
+            .iter()
+            .try_for_each(|l| l.check_with_external_routed(&map, DELTA, None, expert_store.is_some()))?;
         let (visit_to_routed, routed_count, expert_bytes) =
             routed_visit_map_and_expert_bytes(&layers, EXPERTS, |name| {
-                Ok(map.native(name)?.bytes() as u64)
+                if expert_store.is_some() {
+                    let t = model.weights().header().tensor(name).ok_or_else(|| {
+                        EngError::Checkpoint(format!("raon1: missing routed stack {name}"))
+                    })?;
+                    Ok(t.byte_len())
+                } else {
+                    Ok(map.native(name)?.bytes() as u64)
+                }
             })?;
         let moe_heat = if routed_count > 0 {
             let geom = MoeHeatGeometry::with_default_granule(
@@ -479,7 +561,7 @@ impl Raon1Device {
                 expert_bytes,
                 KV_BYTES_PER_POSITION,
             );
-            StepMoeHeat::from_env(&ctx, "raon1", geom)?
+            StepMoeHeat::from_env_or_gpu(&ctx, "raon1", geom, expert_store.is_some())?
         } else {
             None
         };
@@ -494,17 +576,104 @@ impl Raon1Device {
             State::from_layout(&Zeroed(OnDevice(&ctx)), &state_layout(spec, initial_cells)?)?;
         let params = ctx.allocate(STEP_PARAMS_BYTES)?;
         params.write_at(&stream, 0, &[0u8; STEP_PARAMS_BYTES])?;
-        let tail = Tail::open_chunks(
+        let mut tail = Tail::open_chunks(
             &ctx,
             model.weights(),
             "token_embd.weight",
             (vocab, HIDDEN),
             CHUNK,
         )?;
+        let mut cold_boot_reserved_bytes = 0u64;
+        // Slice 5c demand-driven startup fit: when `FIFI_MOE_EVICT=1` and `token_embd.weight`
+        // (356.8 MiB) did not fit above `embedding_table_reserve`, compact only enough cold-boot
+        // experts to reclaim the VRAM deficit and retry `Tail::open_chunks` so resident embeddings
+        // and captured CUDA Graph replay (`decode_replay` / `tail_replay`) unlock on 24 GiB GPUs.
+        // Pre-check that the plan can cover `deficit_bytes`; if `Tail::open_chunks` still does not
+        // fit, drop-and-reload roll back all cold-boot evictions cleanly from GGUF.
+        if tail.is_none()
+            && let (Some(store), Some(heat)) = (expert_store.as_mut(), moe_heat.as_ref())
+            && let Some(emb_tensor) = model.weights().header().tensor("token_embd.weight")
+            && EmbedTable::gathers(emb_tensor.ggml_type())
+        {
+            let emb_bytes = emb_tensor.byte_len();
+            let free_before = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+            let need = emb_bytes
+                .saturating_add(DEVICE.embedding_table_reserve)
+                .saturating_add(32 << 20);
+            if free_before < need {
+                let deficit_bytes = need - free_before;
+                let boot_demand = MemoryPressureDemand {
+                    deficit_bytes,
+                    slack_bytes: 0,
+                    prefill_active: false,
+                    prefill_chunk_tokens: CHUNK,
+                    allow_cold_boot: true,
+                    force_restore_all: false,
+                };
+                if let Some(plan) = heat
+                    .with_epoch_tracker(|tracker| store.plan(tracker, boot_demand))
+                    .filter(|p| !p.is_noop() && p.resulting_net_reclaimed_bytes >= deficit_bytes)
+                {
+                    let applied = heat.with_epoch_tracker(|tracker| {
+                        store.apply_plan(&ctx, &stream, tracker, &plan)
+                    });
+                    if let Some(Ok((mig, _partial))) = applied
+                        && mig.evicted_delta > 0
+                    {
+                        tail = Tail::open_chunks(
+                            &ctx,
+                            model.weights(),
+                            "token_embd.weight",
+                            (vocab, HIDDEN),
+                            CHUNK,
+                        )?;
+                        if tail.is_some() {
+                            let rep = store.report();
+                            cold_boot_reserved_bytes = rep.net_reclaimed_bytes;
+                            let free_after = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+                            eprintln!(
+                                "raon1 cuda: moe_evict cold-boot unlocked resident token_embd.weight + CUDA Graph replay (evicted {}/{} across {} layers, net {:.1} MiB, free {:.1} -> {:.1} MiB)",
+                                rep.evicted_experts,
+                                rep.total_experts,
+                                mig.layers_changed,
+                                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                                free_before as f64 / (1024.0 * 1024.0),
+                                free_after as f64 / (1024.0 * 1024.0),
+                            );
+                        } else {
+                            // Uncompensated eviction: drop compacted banks and reload full stacks
+                            // directly from GGUF so rollback succeeds even under tight VRAM.
+                            let rb_res = heat.with_epoch_tracker(|tracker| {
+                                store.restore_all_from_gguf_for_startup_rollback(
+                                    &ctx, &stream, tracker,
+                                )
+                            });
+                            if let Some(Err(err)) = rb_res {
+                                return Err(err);
+                            }
+                            eprintln!(
+                                "raon1 cuda: moe_evict cold-boot could not fit token_embd.weight (free_before={:.1} MiB, need={:.1} MiB); rolled back cleanly",
+                                free_before as f64 / (1024.0 * 1024.0),
+                                need as f64 / (1024.0 * 1024.0),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let trained_ceiling = if expert_store.is_some() {
+            context_limit
+                .map_or(max_context, |req| req.min(max_context))
+                .max(ceiling)
+        } else {
+            ceiling
+        };
         Ok(Self {
             decode_replay: Replay::default(),
             tail_replay: Replay::default(),
             tail_vocab: 0,
+            active_graph_generation: 0,
+            expert_generation: 0,
             ctx,
             stream,
             copy_handoff: RefCell::new(None),
@@ -524,12 +693,15 @@ impl Raon1Device {
             tail,
             cells: initial_cells,
             ceiling,
+            trained_ceiling,
             vocab,
             trace: RefCell::new(None),
             rows: Cell::new(0),
             exact: Cell::new(false),
             step_pos: Cell::new(false),
             moe_heat,
+            expert_store,
+            cold_boot_reserved_bytes,
             visit_to_routed,
             moe_heat_is_decode: Cell::new(false),
         })
@@ -545,12 +717,258 @@ impl Raon1Device {
         self.ceiling
     }
 
+    /// Upper bound on single-session ceiling when elastic MoE eviction grows the KV pool.
+    pub(crate) fn trained_ceiling_cells(&self) -> usize {
+        self.trained_ceiling
+    }
+
     pub(crate) fn vocab(&self) -> usize {
         self.vocab
     }
 
     pub(crate) fn moe_heat_report(&self) -> Option<MoeHeatReport> {
         self.moe_heat.as_ref().map(StepMoeHeat::report)
+    }
+
+    pub(crate) fn moe_evict_report(&self) -> Option<MoeEvictReport> {
+        self.expert_store.as_ref().map(CompactedExpertStore::report)
+    }
+
+    pub(crate) fn moe_evict_reclaimable(&self) -> (usize, u64) {
+        self.expert_store
+            .as_ref()
+            .map_or((0, 0), CompactedExpertStore::potential_reclaimable)
+    }
+
+    pub(crate) fn has_evicted_experts(&self) -> bool {
+        self.expert_store
+            .as_ref()
+            .is_some_and(CompactedExpertStore::has_evicted)
+    }
+
+    pub(crate) fn moe_evict_staging_bytes(&self) -> u64 {
+        self.expert_store
+            .as_ref()
+            .map_or(0, CompactedExpertStore::staging_vram_bytes)
+    }
+
+    pub(crate) fn would_reclaim_for_demand(
+        &self,
+        deficit_bytes: u64,
+        prefill_active: bool,
+    ) -> bool {
+        if deficit_bytes == 0 {
+            return false;
+        }
+        let demand = MemoryPressureDemand {
+            deficit_bytes,
+            slack_bytes: 0,
+            prefill_active,
+            prefill_chunk_tokens: CHUNK,
+            allow_cold_boot: false,
+            force_restore_all: false,
+        };
+        let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
+            return false;
+        };
+        heat.with_epoch_tracker(|tracker| !store.plan(tracker, demand).is_noop())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn would_restore_on_slack(
+        &self,
+        slack_bytes: u64,
+        prefill_active: bool,
+    ) -> bool {
+        let usable = slack_bytes.saturating_sub(self.cold_boot_reserved_bytes);
+        if !self.has_evicted_experts() || usable == 0 {
+            return false;
+        }
+        let demand = MemoryPressureDemand {
+            deficit_bytes: 0,
+            slack_bytes: usable,
+            prefill_active,
+            prefill_chunk_tokens: CHUNK,
+            allow_cold_boot: false,
+            force_restore_all: false,
+        };
+        let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
+            return false;
+        };
+        heat.with_epoch_tracker(|tracker| {
+            let plan = store.plan(tracker, demand);
+            !plan.is_noop() && store.can_fit_restore_plan_vram(&self.ctx, &plan)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Drops recorded CUDA graphs on this device and advances `expert_generation` so every
+    /// inactive [`Raon1Part`] also drops stale graphs before replaying.
+    pub(crate) fn invalidate_expert_graphs(&mut self) {
+        self.decode_replay = Replay::default();
+        self.tail_replay = Replay::default();
+        self.expert_generation = self.expert_generation.wrapping_add(1);
+        self.active_graph_generation = self.expert_generation;
+    }
+
+    /// Runs cost-bounded, demand-driven physical expert eviction when `deficit_bytes > 0`.
+    pub(crate) fn reclaim_experts_for_demand(
+        &mut self,
+        deficit_bytes: u64,
+        pool_free_cells: usize,
+        prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        if deficit_bytes == 0 {
+            return Ok(((0, 0), None));
+        }
+        let demand = MemoryPressureDemand {
+            deficit_bytes,
+            slack_bytes: 0,
+            prefill_active,
+            prefill_chunk_tokens: CHUNK,
+            allow_cold_boot: false,
+            force_restore_all: false,
+        };
+        let plan = {
+            let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
+                return Ok(((0, 0), None));
+            };
+            heat.with_epoch_tracker(|tracker| store.plan(tracker, demand))
+        };
+        let Some(plan) = plan.filter(|p| !p.is_noop()) else {
+            return Ok(((0, 0), None));
+        };
+        self.invalidate_expert_graphs();
+        self.stream.synchronize()?;
+        let (Some(store), Some(heat)) = (&mut self.expert_store, &self.moe_heat) else {
+            return Ok(((0, 0), None));
+        };
+        store.record_graph_invalidation();
+        let Some(applied) = heat
+            .with_epoch_tracker(|tracker| store.apply_plan(&self.ctx, &self.stream, tracker, &plan))
+        else {
+            return Ok(((0, 0), None));
+        };
+        let (mig, partial_err) = applied?;
+        let raw_cells_delta = mig
+            .unlocked_cells_after
+            .saturating_sub(mig.unlocked_cells_before);
+        let net_delta = mig
+            .net_reclaimed_after
+            .saturating_sub(mig.net_reclaimed_before);
+        let kv_per_cell = store.kv_bytes_per_cell().max(1);
+        let floor = DEVICE.runtime_overhead_floor;
+        let pool_free_bytes = (pool_free_cells as u64).saturating_mul(kv_per_cell);
+        let vram_backed_cells = self
+            .ctx
+            .memory_info()
+            .ok()
+            .map(|info| {
+                let avail = (info.free as u64)
+                    .saturating_sub(floor)
+                    .saturating_sub(pool_free_bytes);
+                usize::try_from(avail / kv_per_cell).unwrap_or(usize::MAX)
+            })
+            .unwrap_or(raw_cells_delta);
+        let unlocked_delta = raw_cells_delta.min(vram_backed_cells);
+        if mig.evicted_delta > 0 {
+            let rep = store.report();
+            eprintln!(
+                "raon1 cuda: moe_evict evicted {} experts across {} layers (total {}/{}, net {:.1} MiB, +{unlocked_delta} KV cells, proj {:.3} ms/tok, pcie {:.1} GB/s)",
+                mig.evicted_delta,
+                mig.layers_changed,
+                rep.evicted_experts,
+                rep.total_experts,
+                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                rep.projected_decode_reload_us_per_tok / 1000.0,
+                rep.observed_pcie_gb_s,
+            );
+        }
+        Ok(((unlocked_delta, net_delta), partial_err))
+    }
+
+    /// Runs hysteresis-guarded restoration when idle KV slack returns.
+    pub(crate) fn restore_experts_on_slack(
+        &mut self,
+        slack_bytes: u64,
+        prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        let usable = slack_bytes.saturating_sub(self.cold_boot_reserved_bytes);
+        if !self.has_evicted_experts() || usable == 0 {
+            return Ok(((0, 0), None));
+        }
+        let demand = MemoryPressureDemand {
+            deficit_bytes: 0,
+            slack_bytes: usable,
+            prefill_active,
+            prefill_chunk_tokens: CHUNK,
+            allow_cold_boot: false,
+            force_restore_all: false,
+        };
+        let plan = {
+            let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
+                return Ok(((0, 0), None));
+            };
+            heat.with_epoch_tracker(|tracker| store.plan(tracker, demand))
+        };
+        let Some(plan) = plan.filter(|p| {
+            !p.is_noop()
+                && self
+                    .expert_store
+                    .as_ref()
+                    .is_some_and(|s| s.can_fit_restore_plan_vram(&self.ctx, p))
+        }) else {
+            return Ok(((0, 0), None));
+        };
+        self.invalidate_expert_graphs();
+        self.stream.synchronize()?;
+        let (Some(store), Some(heat)) = (&mut self.expert_store, &self.moe_heat) else {
+            return Ok(((0, 0), None));
+        };
+        store.record_graph_invalidation();
+        let Some(applied) = heat
+            .with_epoch_tracker(|tracker| store.apply_plan(&self.ctx, &self.stream, tracker, &plan))
+        else {
+            return Ok(((0, 0), None));
+        };
+        let (mig, partial_err) = applied?;
+        let shrink_cells = mig
+            .unlocked_cells_before
+            .saturating_sub(mig.unlocked_cells_after);
+        let restored_bytes = mig
+            .net_reclaimed_before
+            .saturating_sub(mig.net_reclaimed_after);
+        if mig.restored_delta > 0 {
+            let rep = store.report();
+            eprintln!(
+                "raon1 cuda: moe_evict restored {} experts across {} layers (remaining {}/{}, net {:.1} MiB, -{shrink_cells} KV cells)",
+                mig.restored_delta,
+                mig.layers_changed,
+                rep.evicted_experts,
+                rep.total_experts,
+                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+        Ok(((shrink_cells, restored_bytes), partial_err))
+    }
+
+    /// Disarms the cold-expert mailbox server and validates device-side tiered status after a
+    /// single-token decode step has completed on the device.
+    pub(crate) fn after_decode_sync(&self) -> Result<(), EngError> {
+        let Some(store) = &self.expert_store else {
+            return Ok(());
+        };
+        if store.is_mailbox_armed() {
+            let sync_res = self.stream.synchronize();
+            let finish_res = store.finish_decode_after_sync(&self.stream);
+            sync_res?;
+            return finish_res;
+        }
+        Ok(())
+    }
+
+    fn finish_moe_evict_mailbox_if_armed(&self) -> Result<(), EngError> {
+        self.after_decode_sync()
     }
 
     fn finish_moe_heat_step(&self, is_prefill: bool) -> Result<(), EngError> {
@@ -562,6 +980,7 @@ impl Raon1Device {
     /// Starts a new sequence: clears the delta-rule state, the convolution history and the latent
     /// cache, and resets the residual cursor.
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
+        self.finish_moe_evict_mailbox_if_armed()?;
         self.state.reset(&self.stream)?;
         self.sc.core.cur.set(0);
         self.stream.synchronize()
@@ -572,6 +991,7 @@ impl Raon1Device {
     /// or above its position, so the new sequence has the bits it has after [`Self::reset`], and a
     /// sequence that returns to a kept state finds its rows below that position.
     pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
+        self.finish_moe_evict_mailbox_if_armed()?;
         keep::reset_running(&self.state, &self.stream)?;
         self.sc.core.cur.set(0);
         Ok(())
@@ -655,10 +1075,10 @@ impl Raon1Device {
     /// Allocates a freshly zeroed [`Raon1Part`] holding `cells` MLA positions and all 18 DeltaNet
     /// recurrent states.
     pub(crate) fn new_part(&mut self, cells: usize) -> Result<Raon1Part, EngError> {
-        if cells == 0 || cells > self.ceiling {
+        let max_cells = self.trained_ceiling.max(self.ceiling);
+        if cells == 0 || cells > max_cells {
             return Err(EngError::BadRequest(format!(
-                "raon1: new_part cells={cells} outside 1..={}",
-                self.ceiling
+                "raon1: new_part cells={cells} outside 1..={max_cells}"
             )));
         }
         let state = State::from_layout(&Zeroed(OnDevice(&self.ctx)), &state_layout(self.spec, cells)?)?;
@@ -668,6 +1088,7 @@ impl Raon1Device {
             decode_replay: Replay::default(),
             tail_replay: Replay::default(),
             tail_vocab: 0,
+            graph_generation: self.expert_generation,
             state,
             params,
             cells,
@@ -682,9 +1103,15 @@ impl Raon1Device {
         std::mem::swap(&mut self.decode_replay, &mut part.decode_replay);
         std::mem::swap(&mut self.tail_replay, &mut part.tail_replay);
         std::mem::swap(&mut self.tail_vocab, &mut part.tail_vocab);
+        std::mem::swap(&mut self.active_graph_generation, &mut part.graph_generation);
         std::mem::swap(&mut self.state, &mut part.state);
         std::mem::swap(&mut self.params, &mut part.params);
         std::mem::swap(&mut self.cells, &mut part.cells);
+        if self.active_graph_generation != self.expert_generation {
+            self.decode_replay = Replay::default();
+            self.tail_replay = Replay::default();
+            self.active_graph_generation = self.expert_generation;
+        }
         self.sc.core.cur.set(0);
     }
 
@@ -692,10 +1119,11 @@ impl Raon1Device {
     /// all 18 DeltaNet recurrent buffers and the first `part.fed` MLA positions. Destroys recorded
     /// CUDA graphs before releasing the old buffers.
     pub(crate) fn grow_part(&mut self, part: &mut Raon1Part, new_cells: usize) -> Result<(), EngError> {
-        if new_cells < part.fed || new_cells == 0 || new_cells > self.ceiling {
+        let max_cells = self.trained_ceiling.max(self.ceiling);
+        if new_cells < part.fed || new_cells == 0 || new_cells > max_cells {
             return Err(EngError::BadRequest(format!(
-                "raon1: grow_part target {new_cells} invalid for fed={} (allowed 1..={})",
-                part.fed, self.ceiling
+                "raon1: grow_part target {new_cells} invalid for fed={} (allowed 1..={max_cells})",
+                part.fed
             )));
         }
         self.stream.synchronize()?;
@@ -707,6 +1135,7 @@ impl Raon1Device {
         // Destroy recorded graphs before releasing old device buffers.
         part.decode_replay = Replay::default();
         part.tail_replay = Replay::default();
+        part.graph_generation = self.expert_generation;
         part.state = grown;
         part.cells = new_cells;
         Ok(())
@@ -930,12 +1359,11 @@ impl Raon1Device {
         head: HeadRows,
     ) -> Result<Vec<Vec<f32>>, EngError> {
         if tokens.len() == 1 && head == HeadRows::Last {
-            self.step_decode(tokens[0], pos0)?;
-            return Ok(vec![read_logits_row(
-                &self.stream,
-                &self.sc.core.logits,
-                self.vocab,
-            )?]);
+            let res = self.step_decode(tokens[0], pos0).and_then(|()| {
+                read_logits_row(&self.stream, &self.sc.core.logits, self.vocab)
+            });
+            let post = self.after_decode_sync();
+            return res.and_then(|row| post.map(|()| vec![row]));
         }
         let out = crate::family::step::walk::feed(self, tokens, pos0, head)?;
         self.finish_moe_heat_step(true)?;
@@ -999,6 +1427,11 @@ impl Raon1Device {
         pos: usize,
         pick_vocab: Option<usize>,
     ) -> Result<(), EngError> {
+        if self.active_graph_generation != self.expert_generation {
+            self.decode_replay = Replay::default();
+            self.tail_replay = Replay::default();
+            self.active_graph_generation = self.expert_generation;
+        }
         let bytes = StepParams::new(token as i32, pos as i32)?.to_bytes();
         self.params.write_at_enqueue(&self.stream, 0, &bytes)?;
         if let Some(vocab) = pick_vocab
@@ -1006,17 +1439,24 @@ impl Raon1Device {
         {
             (self.tail_replay, self.tail_vocab) = (Replay::default(), vocab);
         }
+        if let Some(store) = &self.expert_store {
+            store.prepare_decode_step();
+        }
         let disables_graph = self
             .moe_heat
             .as_ref()
-            .is_some_and(StepMoeHeat::disables_graph);
-        if disables_graph {
+            .is_some_and(StepMoeHeat::disables_graph)
+            || self
+                .expert_store
+                .as_ref()
+                .is_some_and(CompactedExpertStore::disables_graph);
+        let run_res: Result<(), EngError> = if disables_graph {
             self.decode_replay = Replay::default();
             self.tail_replay = Replay::default();
             let prev = self.moe_heat_is_decode.replace(true);
             let left = self.run_step_graph(self.tail.as_ref().expect("checked"), pick_vocab);
             self.moe_heat_is_decode.set(prev);
-            self.sc.core.cur.set(left?);
+            left.map(|c| self.sc.core.cur.set(c))
         } else {
             let mut replay = match pick_vocab {
                 Some(_) => std::mem::take(&mut self.tail_replay),
@@ -1033,12 +1473,23 @@ impl Raon1Device {
                 Some(_) => self.tail_replay = replay,
                 None => self.decode_replay = replay,
             }
-            self.sc.core.cur.set(left?);
-            if let Some(h) = &self.moe_heat {
+            if left.is_ok()
+                && let Some(h) = &self.moe_heat
+            {
                 h.record_graph_step(!was_recorded && now_recorded, was_recorded && now_recorded);
             }
+            left.map(|c| self.sc.core.cur.set(c))
+        };
+        if let Err(err) = run_res {
+            let _ = self.stream.synchronize();
+            let _ = self.after_decode_sync();
+            return Err(err);
         }
-        self.finish_moe_heat_step(false)?;
+        if let Err(err) = self.finish_moe_heat_step(false) {
+            let _ = self.stream.synchronize();
+            let _ = self.after_decode_sync();
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1085,7 +1536,9 @@ impl Raon1Device {
             ));
         }
         self.run_replayed(token, pos, Some(sampler_vocab))?;
-        self.tail.as_ref().expect("checked").picked(&self.stream)
+        let picked = self.tail.as_ref().expect("checked").picked(&self.stream);
+        let post = self.after_decode_sync();
+        picked.and_then(|tok| post.map(|()| tok))
     }
 
     #[cfg(test)]
@@ -1166,6 +1619,14 @@ impl Raon1Device {
     }
 
     fn chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        if self
+            .expert_store
+            .as_ref()
+            .is_some_and(CompactedExpertStore::is_mailbox_armed)
+        {
+            self.stream.synchronize()?;
+            self.after_decode_sync()?;
+        }
         let n = tokens.len();
         if let Some(tail) = &self.tail {
             let resid = &self.sc.core.resid[0];
@@ -1342,6 +1803,43 @@ impl Model for Raon1Device {
         let act = Rows::both(&sc.q8_ffn, &sc.act_ffn);
         let shared = sc.ffn_scratch(n, MOE_INTER, act)?;
         Ok(((MOE, self.situ_join()), &sc.moe, shared))
+    }
+
+    fn forward_routed_external(
+        &self,
+        visit: usize,
+        names: &moe::Names,
+        n: usize,
+    ) -> Result<bool, EngError> {
+        let Some(store) = &self.expert_store else {
+            return Ok(false);
+        };
+        let Some(routed_idx) = self.visit_to_routed.get(visit).copied().flatten() else {
+            return Ok(false);
+        };
+        let (dims, sc, shared) = self.routed(n)?;
+        let io = self.io();
+        let x = self.sc.cur_rows();
+        let out = &self.sc.core.forward_out;
+        let allow_mailbox = n == 1
+            && self.tail.is_some()
+            && self.step_pos.get()
+            && self.moe_heat_is_decode.get()
+            && !self.exact.get()
+            && self.trace.borrow().is_none();
+        store.forward_routed(
+            &io,
+            routed_idx,
+            names,
+            dims,
+            sc,
+            Some(shared),
+            x,
+            n,
+            out,
+            allow_mailbox,
+        )?;
+        Ok(true)
     }
 
     fn observe_routed(&self, visit: usize, n: usize) -> Result<(), EngError> {

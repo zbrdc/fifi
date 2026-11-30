@@ -59,6 +59,20 @@ impl ExpertLocator {
         experts: usize,
         shape: ExpertShape,
     ) -> Result<ExpertLocator, LocatorError> {
+        let layer_ids: Vec<usize> = (0..layers).collect();
+        Self::new_for_layers(header, names, &layer_ids, experts, shape)
+    }
+
+    /// Validates and indexes the explicit GGUF block indices in `layer_ids` (e.g. `1..=24` for a
+    /// model with one leading dense block), exposing them densely as `0..layer_ids.len()`.
+    pub fn new_for_layers(
+        header: &GgufHeader,
+        names: &ExpertTensorNames,
+        layer_ids: &[usize],
+        experts: usize,
+        shape: ExpertShape,
+    ) -> Result<ExpertLocator, LocatorError> {
+        let layers = layer_ids.len();
         if layers == 0 || experts == 0 {
             return Err(LocatorError::ShapeMismatch(format!(
                 "locator: layers {layers} and experts {experts} must both be nonzero"
@@ -77,7 +91,7 @@ impl ExpertLocator {
         }
         // One file: the mapped region holds the whole file at its offsets, so a tensor in a
         // later shard of a split set cannot be addressed by absolute offset.
-        for layer in 0..layers {
+        for &layer in layer_ids {
             let at = names.for_layer(layer);
             for name in at.gate.iter().chain([&at.up, &at.down]) {
                 if let Some(shard) = header
@@ -95,11 +109,11 @@ impl ExpertLocator {
                 }
             }
         }
-        let index = GgufExpertIndex::new(
+        let index = GgufExpertIndex::new_for_layers(
             header,
             &[header.file_len()],
             names,
-            layers,
+            layer_ids,
             experts,
             (shape.hidden, shape.inter),
             None,
@@ -760,5 +774,61 @@ pub(crate) mod tests {
                     .into()
             }
         );
+    }
+
+    #[test]
+    fn new_for_layers_indexes_offset_routed_blocks() {
+        use crate::weights::GgufWeights;
+        use crate::weights::gguf_experts::test_support::{LIMITS, T, write};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("raon_offset.gguf");
+        let (hidden, inter, experts) = (256usize, 96usize, 4usize);
+        let q4k_per = inter * (hidden / 256) * 144;
+        let q80_per = hidden * (inter / 32) * 34;
+        let mut tensors = Vec::new();
+        for blk in [1usize, 2usize] {
+            tensors.push(T {
+                name: format!("blk.{blk}.ffn_gate_exps.weight"),
+                dims: vec![hidden as u64, inter as u64, experts as u64],
+                ty: GgufType::Q4K,
+                payload: vec![blk as u8; experts * q4k_per],
+            });
+            tensors.push(T {
+                name: format!("blk.{blk}.ffn_up_exps.weight"),
+                dims: vec![hidden as u64, inter as u64, experts as u64],
+                ty: GgufType::Q4K,
+                payload: vec![(blk + 10) as u8; experts * q4k_per],
+            });
+            tensors.push(T {
+                name: format!("blk.{blk}.ffn_down_exps.weight"),
+                dims: vec![inter as u64, hidden as u64, experts as u64],
+                ty: GgufType::Q80,
+                payload: vec![(blk + 20) as u8; experts * q80_per],
+            });
+        }
+        write(&path, &[], &tensors);
+        let weights = GgufWeights::open_any_type(&path, LIMITS, None).expect("open");
+        let loc = ExpertLocator::new_for_layers(
+            weights.header(),
+            &ExpertTensorNames::standard(),
+            &[1, 2],
+            experts,
+            ExpertShape { hidden, inter },
+        )
+        .expect("offset locator");
+        assert_eq!(loc.layers(), 2);
+        assert_eq!(loc.experts(), experts);
+        assert_eq!(
+            loc.quant(0).expect("q0"),
+            [GgufType::Q4K, GgufType::Q4K, GgufType::Q80]
+        );
+        assert_eq!(
+            loc.quant(1).expect("q1"),
+            [GgufType::Q4K, GgufType::Q4K, GgufType::Q80]
+        );
+        let r0 = loc.ranges(0, 2).expect("r0");
+        let r1 = loc.ranges(1, 2).expect("r1");
+        assert_ne!(r0.gate, r1.gate);
+        assert_eq!(r0.down.len(), q80_per);
     }
 }

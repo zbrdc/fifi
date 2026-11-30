@@ -248,6 +248,33 @@ impl ExpertScratch {
     }
 }
 
+/// Activation join applied between gate and up projections of a routed CPU expert.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExpertActivation {
+    /// `silu(gate) * up` (`gate / (1 + exp(-gate)) * up`).
+    Swiglu,
+    /// SiTU: `tanh(gate / beta) * beta * sigmoid(gate) * (lb > 0 ? tanh(up / lb) * lb : up)`.
+    Situ { beta: f32, linear_beta: f32 },
+}
+
+impl ExpertActivation {
+    #[inline]
+    pub fn apply(self, gate: f32, up: f32) -> f32 {
+        match self {
+            Self::Swiglu => gate / (1.0 + (-gate).exp()) * up,
+            Self::Situ { beta, linear_beta } => {
+                let act = (gate / beta).tanh() * beta * (1.0 / (1.0 + (-gate).exp()));
+                let upq = if linear_beta > 0.0 {
+                    (up / linear_beta).tanh() * linear_beta
+                } else {
+                    up
+                };
+                act * upq
+            }
+        }
+    }
+}
+
 /// Runs one expert: `out = down(silu(gate(x)) * up(x))`.
 ///
 /// Every length implied by `shape` (slices, `x`, `out`, scratch) is checked before any
@@ -257,6 +284,18 @@ pub fn expert_forward(
     shape: ExpertShape,
     s: &ExpertSlices<'_>,
     x: &[f32],
+    scratch: &mut ExpertScratch,
+    out: &mut [f32],
+) -> Result<(), ExpertCpuError> {
+    expert_forward_with_activation(shape, s, x, ExpertActivation::Swiglu, scratch, out)
+}
+
+/// Like [`expert_forward`], with a caller-supplied [`ExpertActivation`].
+pub fn expert_forward_with_activation(
+    shape: ExpertShape,
+    s: &ExpertSlices<'_>,
+    x: &[f32],
+    activation: ExpertActivation,
     scratch: &mut ExpertScratch,
     out: &mut [f32],
 ) -> Result<(), ExpertCpuError> {
@@ -304,8 +343,7 @@ pub fn expert_forward(
     matvec_rows(s.gate, hidden, x, &mut sums[..side_sums], gate);
     matvec_rows(s.up, hidden, x, &mut sums[..side_sums], up);
     for i in 0..inter {
-        let g = gate[i];
-        act[i] = g / (1.0 + (-g).exp()) * up[i];
+        act[i] = activation.apply(gate[i], up[i]);
     }
     let inter_sums = inter / Q4K_BLOCK_VALUES * 8;
     matvec_rows(s.down, inter, act, &mut sums[..inter_sums], out);

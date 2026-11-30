@@ -323,6 +323,27 @@ pub fn expert_forward_q8k(
     scratch: &mut ExpertScratchQ8k,
     out: &mut [f32],
 ) -> Result<(), ExpertCpuError> {
+    expert_forward_q8k_with_activation(
+        backend,
+        shape,
+        s,
+        x,
+        super::expert_cpu::ExpertActivation::Swiglu,
+        scratch,
+        out,
+    )
+}
+
+/// Like [`expert_forward_q8k`], with a caller-supplied [`ExpertActivation`](super::expert_cpu::ExpertActivation).
+pub fn expert_forward_q8k_with_activation(
+    backend: DotBackend,
+    shape: ExpertShape,
+    s: &ExpertSlices<'_>,
+    x: &[f32],
+    activation: super::expert_cpu::ExpertActivation,
+    scratch: &mut ExpertScratchQ8k,
+    out: &mut [f32],
+) -> Result<(), ExpertCpuError> {
     let ExpertShape { hidden, inter } = shape;
     if hidden == 0
         || inter == 0
@@ -380,8 +401,7 @@ pub fn expert_forward_q8k(
     matvec_rows(backend, s.gate, hidden, qx, gate);
     matvec_rows(backend, s.up, hidden, qx, up);
     for i in 0..inter {
-        let g = gate[i];
-        act[i] = g / (1.0 + (-g).exp()) * up[i];
+        act[i] = activation.apply(gate[i], up[i]);
     }
     quantize_q8k(act, qh)?;
     matvec_rows(backend, s.down, inter, qh, out);

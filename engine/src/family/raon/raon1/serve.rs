@@ -194,6 +194,14 @@ mod device {
         fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
             self.moe_heat_report()
         }
+
+        fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+            self.moe_evict_report()
+        }
+
+        fn after_decode_sync(&self) -> Result<(), EngError> {
+            self.after_decode_sync()
+        }
     }
 
     impl PooledDeviceStep for Raon1Device {
@@ -206,6 +214,51 @@ mod device {
 
         fn ceiling_cells(&self) -> usize {
             self.ceiling_cells()
+        }
+
+        fn trained_ceiling_cells(&self) -> usize {
+            self.trained_ceiling_cells()
+        }
+
+        fn invalidate_part_graphs(part: &mut Raon1Part) {
+            part.invalidate_graphs();
+        }
+
+        fn moe_evict_reclaimable(&self) -> (usize, u64) {
+            self.moe_evict_reclaimable()
+        }
+
+        fn has_evicted_experts(&self) -> bool {
+            self.has_evicted_experts()
+        }
+
+        fn moe_evict_staging_bytes(&self) -> u64 {
+            self.moe_evict_staging_bytes()
+        }
+
+        fn would_reclaim_for_demand(&self, deficit_bytes: u64, prefill_active: bool) -> bool {
+            self.would_reclaim_for_demand(deficit_bytes, prefill_active)
+        }
+
+        fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
+            self.would_restore_on_slack(slack_bytes, prefill_active)
+        }
+
+        fn reclaim_experts_for_demand(
+            &mut self,
+            deficit_bytes: u64,
+            pool_free_cells: usize,
+            prefill_active: bool,
+        ) -> Result<((usize, u64), Option<EngError>), EngError> {
+            self.reclaim_experts_for_demand(deficit_bytes, pool_free_cells, prefill_active)
+        }
+
+        fn restore_experts_on_slack(
+            &mut self,
+            slack_bytes: u64,
+            prefill_active: bool,
+        ) -> Result<((usize, u64), Option<EngError>), EngError> {
+            self.restore_experts_on_slack(slack_bytes, prefill_active)
         }
 
         fn vocab_rows(&self) -> usize {
