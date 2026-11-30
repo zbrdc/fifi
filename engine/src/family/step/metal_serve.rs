@@ -1,10 +1,12 @@
-//! Opt-in native Metal serving launchers over [`super::metal_runner::MetalStepRunner`],
+//! Native Metal serving launchers over [`super::metal_runner::MetalStepRunner`],
 //! [`crate::family::inkling2::CpuForward`], and the shared [`crate::family::executor::SerialDecode`]
 //! executor.
 //!
-//! Strictly default-OFF behind per-family environment gates (`FIFI_Q36_METAL=1`,
-//! `FIFI_MELLUM_METAL=1`, `FIFI_INKLING2_MINI_METAL=1`) while existing MLX serving remains the
-//! default fallback until live HTTP serving qualification completes.
+//! Qwen3.6-35B-A3B (`qwen3_6_35b_a3b`) GGUF workloads through 256K (`<= 262_144`) promote to
+//! native Metal by default on the qualified Apple M4 Max profile (`>= 28 GiB` Metal working set),
+//! with explicit MLX rollback via `FIFI_Q36_METAL=0`. 512K YaRN (`FIFI_STEP_YARN_FACTOR`), non-M4-Max
+//! Apple Silicon hardware, Mellum 2.1 (`FIFI_MELLUM_METAL=1`), and Inkling 2 Mini
+//! (`FIFI_INKLING2_MINI_METAL=1`) remain opt-in while MLX stays the default fallback.
 
 use crate::EngError;
 use crate::family::yarn_policy::{RopeScaleOverride, scaled_context_ceiling};
@@ -178,21 +180,153 @@ pub(crate) fn resolve_metal_prefill_chunk(
     Ok((chunk, source))
 }
 
-/// Returns `true` when `FIFI_Q36_METAL=1` opts into native Metal serving for `spec`.
-/// Strictly default-OFF (`false`) when unset or `0`.
-#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn q36_metal_selected_from_env(
-    spec: crate::family::FamilySpec,
-) -> Result<bool, EngError> {
-    let raw = std::env::var("FIFI_Q36_METAL").ok();
-    let enabled = parse_opt_in_flag("FIFI_Q36_METAL", raw.as_deref())?;
-    if enabled && spec.feed_forward.is_some() {
-        return Err(EngError::BadRequest(format!(
-            "engine config: FIFI_Q36_METAL=1 supports routed MoE Qwen3.6 only, not dense {}",
-            spec.name
-        )));
+/// Minimum Metal `recommendedMaxWorkingSetSize` (28 GiB) for the qualified 36 GiB+ M4 Max
+/// default-on Qwen3.6 profile (M4 Max 36 GiB reports 31.0 GiB).
+pub(crate) const METAL_Q36_DEFAULT_MIN_WORKING_SET_BYTES: usize = 28usize << 30;
+
+/// Backend selection outcome for a Qwen3.6 entry on Apple Silicon builds with `native-metal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Q36MetalSelection {
+    /// Explicit `FIFI_Q36_METAL=1` opt-in.
+    ExplicitOptIn,
+    /// Automatic default-on for qualified M4 Max GGUF configurations through 256K.
+    QualifiedM4MaxDefault,
+    /// Explicit `FIFI_Q36_METAL=0` rollback to MLX.
+    ExplicitRollback,
+    /// Retain MLX default because one or more qualified conditions were not met.
+    FallbackMlx(&'static str),
+}
+
+impl Q36MetalSelection {
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    fn label(self) -> &'static str {
+        match self {
+            Self::ExplicitOptIn => "explicit FIFI_Q36_METAL=1",
+            Self::QualifiedM4MaxDefault => {
+                "default-on [qualified M4 Max; set FIFI_Q36_METAL=0 to roll back to MLX]"
+            }
+            Self::ExplicitRollback => "rollback FIFI_Q36_METAL=0",
+            Self::FallbackMlx(why) => why,
+        }
     }
-    Ok(enabled)
+}
+
+/// Pure backend selection policy for Qwen3.6 on Apple Silicon with `native-metal`:
+/// - `FIFI_Q36_METAL=1`: force native Metal (routed MoE only).
+/// - `FIFI_Q36_METAL=0`: explicit rollback to MLX on all hardware and contexts.
+/// - Unset/empty: promote to native Metal only when the entry is routed MoE (`!is_dense`),
+///   carries `qwen35moe` GGUF weights, stays within the qualified native context ceiling
+///   (`<= 262_144` with no YaRN override), and runs on a qualified Apple M4 Max (`>= 28 GiB`
+///   Metal `recommendedMaxWorkingSetSize`). All other configurations retain MLX by default.
+pub(crate) fn resolve_q36_metal_selection(
+    env_flag: Option<&str>,
+    is_dense: bool,
+    family_name: &str,
+    has_gguf_qwen35moe: bool,
+    effective_context_limit: u32,
+    has_yarn_override: bool,
+    device_profile: Option<(&str, usize)>,
+) -> Result<Q36MetalSelection, EngError> {
+    match env_flag.map(str::trim) {
+        Some("1") => {
+            if is_dense {
+                return Err(EngError::BadRequest(format!(
+                    "engine config: FIFI_Q36_METAL=1 supports routed MoE Qwen3.6 only, not dense {family_name}"
+                )));
+            }
+            Ok(Q36MetalSelection::ExplicitOptIn)
+        }
+        Some("0") => Ok(Q36MetalSelection::ExplicitRollback),
+        None | Some("") => {
+            if is_dense {
+                return Ok(Q36MetalSelection::FallbackMlx("dense family"));
+            }
+            if effective_context_limit > METAL_Q36_MAX_CONTEXT_LIMIT || has_yarn_override {
+                return Ok(Q36MetalSelection::FallbackMlx(
+                    "context above 262,144 or YaRN override requires explicit FIFI_Q36_METAL=1",
+                ));
+            }
+            if !has_gguf_qwen35moe {
+                return Ok(Q36MetalSelection::FallbackMlx(
+                    "model has no qwen35moe GGUF weights",
+                ));
+            }
+            let Some((device_name, working_set_bytes)) = device_profile else {
+                return Ok(Q36MetalSelection::FallbackMlx("Metal device unavailable"));
+            };
+            if device_name.contains("M4 Max")
+                && working_set_bytes >= METAL_Q36_DEFAULT_MIN_WORKING_SET_BYTES
+            {
+                Ok(Q36MetalSelection::QualifiedM4MaxDefault)
+            } else {
+                Ok(Q36MetalSelection::FallbackMlx(
+                    "device outside qualified M4 Max >= 28 GiB profile",
+                ))
+            }
+        }
+        Some(other) => Err(EngError::BadRequest(format!(
+            "engine config: FIFI_Q36_METAL must be 0 or 1, got {other:?}"
+        ))),
+    }
+}
+
+/// Evaluates the Qwen3.6 native Metal selection policy for the live process and model path.
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn q36_metal_selection(
+    model_dir: &Path,
+    options: Option<&crate::family::qwen::qwen36::settings::Q36Options>,
+    spec: crate::family::FamilySpec,
+) -> Result<Q36MetalSelection, EngError> {
+    let raw = std::env::var("FIFI_Q36_METAL").ok();
+    let is_dense = spec.feed_forward.is_some();
+    // Fast-path explicit env overrides (`1`, `0`, or invalid value) without probing disk or Metal.
+    if let Some(trimmed) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_q36_metal_selection(Some(trimmed), is_dense, spec.name, false, 0, false, None);
+    }
+    if is_dense {
+        return Ok(Q36MetalSelection::FallbackMlx("dense family"));
+    }
+    let effective_context = options
+        .and_then(|o| o.context_limit)
+        .unwrap_or(METAL_Q36_DEFAULT_CONTEXT_LIMIT);
+    let has_yarn_override = crate::family::yarn_policy::env_scale_override()?.is_some();
+    if effective_context > METAL_Q36_MAX_CONTEXT_LIMIT || has_yarn_override {
+        return resolve_q36_metal_selection(
+            None,
+            false,
+            spec.name,
+            false,
+            effective_context,
+            has_yarn_override,
+            None,
+        );
+    }
+    let has_gguf = select_gguf_for_arch(model_dir, "qwen35moe", "Qwen3.6 Metal model").is_ok();
+    if !has_gguf {
+        return resolve_q36_metal_selection(
+            None,
+            false,
+            spec.name,
+            false,
+            effective_context,
+            false,
+            None,
+        );
+    }
+    let profile = crate::kernels::metal::MetalContext::new().ok().and_then(|ctx| {
+        let name = ctx.device_name().ok()?;
+        let working_set = ctx.recommended_max_working_set_size().ok()?;
+        Some((name, working_set))
+    });
+    resolve_q36_metal_selection(
+        None,
+        false,
+        spec.name,
+        true,
+        effective_context,
+        false,
+        profile.as_ref().map(|(n, w)| (n.as_str(), *w)),
+    )
 }
 
 /// Selects the GGUF file matching `expected_arch` from a direct file path or model directory.
@@ -235,6 +369,7 @@ pub(crate) fn start_qwen36_entry(
     options: Option<&crate::family::qwen::qwen36::settings::Q36Options>,
     prefix_reuse: bool,
     spec: crate::family::FamilySpec,
+    selection: Q36MetalSelection,
     ready_note: crate::sched::worker::ReadyNote,
 ) -> Result<
     (
@@ -347,8 +482,9 @@ pub(crate) fn start_qwen36_entry(
             None => ", prefix_reuse=false".to_owned(),
         };
         eprintln!(
-            "q36 metal: loaded {} in {load_s:.2}s (context_limit={context_limit}, yarn_factor={yarn_factor:.2}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+            "q36 metal: loaded {} in {load_s:.2}s (selection={}, context_limit={context_limit}, yarn_factor={yarn_factor:.2}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
             gguf_for_worker.display(),
+            selection.label(),
             live_bytes as f64 / (1024.0 * 1024.0),
         );
         Ok((exec, DecodeSession::default()))
@@ -727,5 +863,151 @@ mod tests {
             metal_prefix_reuse_budget(m4_max_31gib, m4_max_31gib),
             Some(0)
         );
+    }
+
+    #[test]
+    fn q36_metal_default_promotes_only_qualified_m4_max_through_256k_and_honors_mlx_rollback() {
+        let m4_max = Some(("Apple M4 Max", 31usize << 30));
+        let m4_mini = Some(("Apple M4", 12usize << 30));
+        let m3_max = Some(("Apple M3 Max", 36usize << 30));
+        let m4_max_low_mem = Some(("Apple M4 Max", 24usize << 30));
+
+        // Unset on qualified M4 Max + GGUF + <= 262,144 promotes to native Metal by default.
+        assert_eq!(
+            resolve_q36_metal_selection(
+                None,
+                false,
+                "qwen3_6_35b_a3b",
+                true,
+                32_768,
+                false,
+                m4_max,
+            )
+            .expect("default 32K"),
+            Q36MetalSelection::QualifiedM4MaxDefault
+        );
+        assert_eq!(
+            resolve_q36_metal_selection(
+                Some(""),
+                false,
+                "qwen3_6_35b_a3b",
+                true,
+                262_144,
+                false,
+                m4_max,
+            )
+            .expect("default 256K"),
+            Q36MetalSelection::QualifiedM4MaxDefault
+        );
+
+        // Explicit rollback `FIFI_Q36_METAL=0` always stays on MLX even on qualified M4 Max.
+        assert_eq!(
+            resolve_q36_metal_selection(
+                Some("0"),
+                false,
+                "qwen3_6_35b_a3b",
+                true,
+                32_768,
+                false,
+                m4_max,
+            )
+            .expect("rollback"),
+            Q36MetalSelection::ExplicitRollback
+        );
+
+        // Explicit opt-in `FIFI_Q36_METAL=1` forces Metal (even for 512K / non-M4-Max),
+        // while still rejecting dense Qwen3.8.
+        assert_eq!(
+            resolve_q36_metal_selection(
+                Some("1"),
+                false,
+                "qwen3_6_35b_a3b",
+                true,
+                524_288,
+                true,
+                m4_mini,
+            )
+            .expect("explicit opt-in"),
+            Q36MetalSelection::ExplicitOptIn
+        );
+        assert!(
+            resolve_q36_metal_selection(
+                Some("1"),
+                true,
+                "qwen3_8_27b_dense",
+                true,
+                32_768,
+                false,
+                m4_max,
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_q36_metal_selection(
+                Some("yes"),
+                false,
+                "qwen3_6_35b_a3b",
+                true,
+                32_768,
+                false,
+                m4_max,
+            )
+            .is_err()
+        );
+
+        // 512K / YaRN override remains explicit opt-in (falls back when unset).
+        assert!(matches!(
+            resolve_q36_metal_selection(
+                None,
+                false,
+                "qwen3_6_35b_a3b",
+                true,
+                524_288,
+                false,
+                m4_max,
+            )
+            .expect("512k unset"),
+            Q36MetalSelection::FallbackMlx(_)
+        ));
+        assert!(matches!(
+            resolve_q36_metal_selection(
+                None,
+                false,
+                "qwen3_6_35b_a3b",
+                true,
+                262_144,
+                true,
+                m4_max,
+            )
+            .expect("yarn unset"),
+            Q36MetalSelection::FallbackMlx(_)
+        ));
+
+        // Non-GGUF MLX checkpoints, dense Qwen3.8, and other Apple Silicon SKUs retain MLX default.
+        for (label, dense, has_gguf, dev) in [
+            ("mlx-only dir", false, false, m4_max),
+            ("dense qwen3.8", true, true, m4_max),
+            ("M4 mini", false, true, m4_mini),
+            ("M3 Max", false, true, m3_max),
+            ("M4 Max low working set", false, true, m4_max_low_mem),
+            ("no Metal device", false, true, None),
+        ] {
+            assert!(
+                matches!(
+                    resolve_q36_metal_selection(
+                        None,
+                        dense,
+                        "qwen3_6_35b_a3b",
+                        has_gguf,
+                        32_768,
+                        false,
+                        dev,
+                    )
+                    .expect(label),
+                    Q36MetalSelection::FallbackMlx(_)
+                ),
+                "expected MLX fallback for {label}"
+            );
+        }
     }
 }

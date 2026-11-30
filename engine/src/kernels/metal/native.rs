@@ -107,6 +107,13 @@ unsafe extern "C" {
     fn bridge_max_buffer_length(runtime: *mut c_void, out: *mut usize) -> c_int;
     #[link_name = "inference_metal_recommended_max_working_set_size"]
     fn bridge_recommended_max_working_set_size(runtime: *mut c_void, out: *mut usize) -> c_int;
+    #[link_name = "inference_metal_device_name"]
+    fn bridge_device_name(
+        runtime: *mut c_void,
+        buffer: *mut c_char,
+        capacity: usize,
+        out_len: *mut usize,
+    ) -> c_int;
     #[link_name = "inference_metal_buffer_contents"]
     fn bridge_buffer_contents(buffer: *mut c_void) -> *mut u8;
     #[link_name = "inference_metal_buffer_wrap"]
@@ -245,6 +252,26 @@ pub(super) fn recommended_max_working_set_size(runtime: &RawRuntime) -> Result<u
         return Err(status);
     }
     Ok(out)
+}
+
+/// Device name string reported by the Metal device (e.g. `"Apple M4 Max"`).
+pub(super) fn device_name(runtime: &RawRuntime) -> Result<String, c_int> {
+    let mut buf = [0u8; 256];
+    let mut len = 0usize;
+    // SAFETY: `runtime` is live and `buf` holds `buf.len()` writable bytes.
+    let status = unsafe {
+        bridge_device_name(
+            runtime.pointer,
+            buf.as_mut_ptr().cast::<c_char>(),
+            buf.len(),
+            &mut len,
+        )
+    };
+    if status != 0 {
+        return Err(status);
+    }
+    let len = len.min(buf.len());
+    Ok(String::from_utf8_lossy(&buf[..len]).into_owned())
 }
 
 /// A buffer with no copy over `storage`, which the caller keeps mapped and read-only until the

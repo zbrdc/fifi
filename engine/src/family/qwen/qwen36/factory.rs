@@ -215,15 +215,23 @@ fn start_engine_with(
     ready_note: ReadyNote,
 ) -> Result<(StartedEngine, Q36Settings), EngError> {
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    if crate::family::step::metal_serve::q36_metal_selected_from_env(spec)? {
-        return crate::family::step::metal_serve::start_qwen36_entry(
-            model_dir,
-            tokenizer_dir,
-            options,
-            prefix_reuse,
-            spec,
-            ready_note,
-        );
+    match crate::family::step::metal_serve::q36_metal_selection(model_dir, options, spec)? {
+        selection @ (crate::family::step::metal_serve::Q36MetalSelection::ExplicitOptIn
+        | crate::family::step::metal_serve::Q36MetalSelection::QualifiedM4MaxDefault) => {
+            return crate::family::step::metal_serve::start_qwen36_entry(
+                model_dir,
+                tokenizer_dir,
+                options,
+                prefix_reuse,
+                spec,
+                selection,
+                ready_note,
+            );
+        }
+        crate::family::step::metal_serve::Q36MetalSelection::ExplicitRollback => {
+            eprintln!("q36 metal: FIFI_Q36_METAL=0 explicit rollback; using MLX backend");
+        }
+        crate::family::step::metal_serve::Q36MetalSelection::FallbackMlx(_) => {}
     }
     let settings = settings_with_prefix_reuse(
         model_dir,

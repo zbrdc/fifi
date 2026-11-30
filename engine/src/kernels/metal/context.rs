@@ -224,6 +224,13 @@ impl MetalContext {
             .map_err(|_| terminal_failure(ALLOCATE_OPERATION))
     }
 
+    /// Device name reported by Metal (e.g. `"Apple M4 Max"`).
+    pub(crate) fn device_name(&self) -> Result<String, EngError> {
+        ensure_usable(&TERMINAL)?;
+        let _guard = DispatchGuard::enter(&TERMINAL);
+        native::device_name(&self.shared.runtime).map_err(|_| terminal_failure(ALLOCATE_OPERATION))
+    }
+
     /// The first read of every page of `buffer`, the whole pages of a mapped file: one word
     /// every 4 KiB, one thread each, a waited launch. A dispatch that comes after it finds the
     /// pages mapped for the GPU. The GPU time of the pass in nanoseconds; `BadRequest` for a

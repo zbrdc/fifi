@@ -237,6 +237,29 @@ int inference_metal_recommended_max_working_set_size(void *runtime, size_t *out)
     });
 }
 
+// Device name UTF-8 bytes reported by Metal (e.g. "Apple M4 Max"), truncated to `capacity - 1`
+// with a trailing NUL byte when `capacity > 0`. Writes the copied byte length to `*out_len`.
+int inference_metal_device_name(void *runtime, char *buffer, size_t capacity, size_t *out_len) noexcept {
+    return guarded("device_name", [&]() -> int {
+        id<MTLDevice> device = device_of(runtime);
+        if (device == nil || buffer == nullptr || capacity == 0 || out_len == nullptr) {
+            return kStatusInvalid;
+        }
+        const char *name = device.name ? device.name.UTF8String : "";
+        if (name == nullptr) {
+            name = "";
+        }
+        const size_t full = std::strlen(name);
+        const size_t copied = full < (capacity - 1) ? full : (capacity - 1);
+        if (copied > 0) {
+            std::memcpy(buffer, name, copied);
+        }
+        buffer[copied] = '\0';
+        *out_len = copied;
+        return kStatusOk;
+    });
+}
+
 // A buffer with no copy over storage the caller owns and keeps mapped for the buffer's life:
 // the pages of a mapped file. Metal wants an address at a page boundary and a length that is
 // a multiple of the page size: the length is cut down to one, so the bytes of the last partial
