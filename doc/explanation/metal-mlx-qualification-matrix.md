@@ -51,11 +51,11 @@ All long-context runs used Qwen3.6-35B-A3B Q4_K_M over live HTTP `/v1/chat/compl
 
 | Context | Prompt Tokens | Pre-FA2 TTFT (s) | Post-FA2 TTFT (s) | Speedup | Pre-FA2 → Post-FA2 Prefill (tok/s) | Post-FA2 Prefill Energy GPU / Total (mJ/tok) | Post-FA2 Decode (tok/s) | Post-FA2 ITL P50 / P95 / P99 (ms) | Peak `phys_footprint` (GiB) | Cold Needle |
 | --- | ---: | ---: | ---: | ---: | --- | --- | ---: | --- | ---: | --- |
-| 4K | 4,056 | 3.577 (`c1024`) | **3.100** | **1.15×** | 1,146.3 → **1,308.4** (+14.1%) | 35.98 / 38.71 | 76.72 | 13.05 / 13.15 / 13.17 | — | Exact (`TOPAZ-3141`) |
-| 32K | 32,631 | 50.50 | **34.26** | **1.47×** | 646.2 → **952.5** (+47.4%) | 49.62 / 53.86 (−11.4% total) | 65.17 | 15.37 / 15.46 / 15.47 | 6.252 (pre) | Exact (`AMBER-7419`) |
-| 128K | 130,507 | 536.63 | **283.81** | **1.89×** | 243.4 → **459.8** (+88.9%) | 102.15 / 122.44 (−12.7% total) | 39.27 | 27.09 / 27.18 / 27.21 | 6.264 (pre) | Exact (`COBALT-5823`) |
-| 250K | 248,188 | 1,802.78 | **905.04** | **1.99×** | 138.2 → **274.2** (+98.4%) | 160.02 / 199.61 (−15.9% total) | 23.62 | 42.40 / 84.35 / 85.29 | 11.238 (`512K` alloc) | Exact (`OBSIDIAN-4209`, ~100K back) |
-| **512K (YaRN 2×)** | **493,436** | — | **3,307.58** | — | **149.2** | **283.47 / 367.79** | **13.39** | **74.79 / 75.92 / 149.95** | **11.099** | **Exact (`EMERALD-8317`, ~197K back)** |
+| 4K | 4,056 | 3.577 (`c1024`) | **3.100** | **1.15×** | 1,146.3 → **1,308.4** (+14.1%) | 35.98 / 38.71 | 76.72 | 13.05 / 13.15 / 13.17 | — | Exact |
+| 32K | 32,631 | 50.50 | **34.26** | **1.47×** | 646.2 → **952.5** (+47.4%) | 49.62 / 53.86 (−11.4% total) | 65.17 | 15.37 / 15.46 / 15.47 | 6.252 (pre) | Exact |
+| 128K | 130,507 | 536.63 | **283.81** | **1.89×** | 243.4 → **459.8** (+88.9%) | 102.15 / 122.44 (−12.7% total) | 39.27 | 27.09 / 27.18 / 27.21 | 6.264 (pre) | Exact |
+| 250K | 248,188 | 1,802.78 | **905.04** | **1.99×** | 138.2 → **274.2** (+98.4%) | 160.02 / 199.61 (−15.9% total) | 23.62 | 42.40 / 84.35 / 85.29 | 11.238 (`512K` alloc) | Exact (~100K back) |
+| **512K (YaRN 2×)** | **493,436** | — | **3,307.58** | — | **149.2** | **283.47 / 367.79** | **13.39** | **74.79 / 75.92 / 149.95** | **11.099** | **Exact (~197K back)** |
 
 Notes on 512K observations:
 - At `493,436` tokens (`1.99×` the 250K prompt), cold TTFT scales `3.65×` (`905.04 s → 3,307.58 s`), and post-FA2 512K prefill (`149.2 tok/s`) is faster than pre-FA2 250K prefill (`138.2 tok/s`) at double the context depth.
@@ -68,9 +68,9 @@ Notes on 512K observations:
 
 | Context | Turn 1 Cold TTFT (s) | Turn 2 Warm TTFT (s) | TTFT Speedup | Reused / Total Prompt Tokens | Cold → Warm Prefill GPU Energy (mJ/tok) | Warm Decode (tok/s) | Warm Turn 2 Outcome |
 | --- | ---: | ---: | ---: | --- | --- | ---: | --- |
-| 4K (`context=65536`) | 3.735 | **0.339** | **11.02×** | 4,096 / 4,306 (95.1%) | — | 76.14 | Exact needle (`BERYL-4821`); 64/64 greedy match (`COLD1 == COLD2 == WARM1 == WARM2`) |
-| 32K (`context=65536`) | 52.81 | **1.100** | **47.97×** | 32,768 / 33,108 (99.0%) | — | 64.43 | Exact needle (`SAPPHIRE-6193`, ~22K back); Turn 3 `1.22 s` (`43.28×`) |
-| 250K (`context=524288`) | 905.04 | **18.037** | **50.2×** | 245,760 / 248,399 (98.9%) | 160.02 → **3.01** (**53.2×** lower) | 23.77 | Exact needle (`OBSIDIAN-4209`) |
+| 4K (`context=65536`) | 3.735 | **0.339** | **11.02×** | 4,096 / 4,306 (95.1%) | — | 76.14 | Exact needle; 64/64 greedy match (`COLD1 == COLD2 == WARM1 == WARM2`) |
+| 32K (`context=65536`) | 52.81 | **1.100** | **47.97×** | 32,768 / 33,108 (99.0%) | — | 64.43 | Exact needle (~22K back); Turn 3 `1.22 s` (`43.28×`) |
+| 250K (`context=524288`) | 905.04 | **18.037** | **50.2×** | 245,760 / 248,399 (98.9%) | 160.02 → **3.01** (**53.2×** lower) | 23.77 | Exact needle |
 | 512K (`context=524288`) | 3,307.58 | **28.200** | **117.3×** | 491,520 / 493,646 (99.6%) | 283.47 → **2.30** (**123.0×** lower) | 13.50 | Reused 491,520 tokens; hit `max_tokens=64` cap inside `<think>` before emitting codeword |
 
 Unrelated prompt invalidation at 32K (`"56"`, `"Tokyo"`) completed in `98.4–99.6 ms` at `77.8–78.0 tok/s` with clean generation-counter invalidation.
@@ -81,8 +81,8 @@ Both families were measured on the same M4 Max through `enginesrv` (`/v1/chat/co
 
 | Model / Family | Config | Load Time | `metal_live_mib` / Peak `phys_footprint` | Cold Prompt & TTFT | Prefill (tok/s) | Decode (tok/s) | ITL P50 / P95 / P99 (ms) | Prefill Energy GPU / Total (mJ/tok) | Warm T2 TTFT & Speedup | Determinism & Needle |
 | --- | --- | ---: | --- | --- | ---: | ---: | --- | --- | --- | --- |
-| **Mellum 2.1** (`mellum2_1`, `12B-A2.5B-Thinking-Q8_0.gguf`) | `ctx=32768`, `chunk=1024 [auto]`, `prefix_reuse=true` (`kept_mib=0.0`) | 5.29 s | `14,532.4 MiB` (14.19 GiB) / `2.695 GiB` | 4,056 tok, **2.450 s** | **1,655.7** | **106.18** (short: **114.76**) | 9.63 / 9.80 / 29.09 | **29.78 / 32.50** (49.3 W GPU, 0.17 W CPU) | **0.792 s** (**3.09×** faster; `8.72 mJ/tok` GPU, **3.42×** lower) | Greedy exact; cold & warm needle exact (`VERMILION-9472`) |
-| **Inkling 2 Mini** (`inkling2_mini`, safetensors) | `ctx=4096`, `prefill_rows=1` (Metal proj + CPU attn) | 8.04 s | `18,622.5 MiB` (18.19 GiB) / `0.448 GiB` | 505 tok, 38.469 s | 13.13 | 9.76 (short: 16.31) | 106.28 / 109.31 / 207.69 | 564.85 / 1,026.59 (7.4 W GPU, 2.8 W CPU) | N/A (`prefix_reuse` excluded) | Greedy exact (`17*23=391`); needle exact (`CITRINE-8204`) |
+| **Mellum 2.1** (`mellum2_1`, `12B-A2.5B-Thinking-Q8_0.gguf`) | `ctx=32768`, `chunk=1024 [auto]`, `prefix_reuse=true` (`kept_mib=0.0`) | 5.29 s | `14,532.4 MiB` (14.19 GiB) / `2.695 GiB` | 4,056 tok, **2.450 s** | **1,655.7** | **106.18** (short: **114.76**) | 9.63 / 9.80 / 29.09 | **29.78 / 32.50** (49.3 W GPU, 0.17 W CPU) | **0.792 s** (**3.09×** faster; `8.72 mJ/tok` GPU, **3.42×** lower) | Greedy exact; cold & warm needle exact |
+| **Inkling 2 Mini** (`inkling2_mini`, safetensors) | `ctx=4096`, `prefill_rows=1` (Metal proj + CPU attn) | 8.04 s | `18,622.5 MiB` (18.19 GiB) / `0.448 GiB` | 505 tok, 38.469 s | 13.13 | 9.76 (short: 16.31) | 106.28 / 109.31 / 207.69 | 564.85 / 1,026.59 (7.4 W GPU, 2.8 W CPU) | N/A (`prefix_reuse` excluded) | Greedy exact (`17*23=391`); needle exact |
 
 Notes:
 - Mellum 2.1 automatically benefits from the shared `attn_prefill_dsplit_q16_d128` kernel (`head_dim = 128`, SWA + YaRN full attention) and zero-byte warm prefix reuse (`kept_mib = 0.0`, since Mellum has no recurrent DeltaNet layers).
