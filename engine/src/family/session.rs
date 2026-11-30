@@ -137,6 +137,10 @@ pub(crate) trait TokenStepper {
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         None
     }
+    /// Opt-in physical routed-MoE expert eviction controller report (`None` when off).
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        None
+    }
     /// Called once when a decode turn finishes (`aborted = false`) or ends by cancellation/error
     /// (`aborted = true`) so steppers with per-turn diagnostics can emit or discard open counters.
     fn on_turn_end(&mut self, _aborted: bool) {}

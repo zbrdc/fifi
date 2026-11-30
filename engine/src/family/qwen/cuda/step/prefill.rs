@@ -131,6 +131,7 @@ impl LoopStep<'_> {
     /// chunk walks the 56 visits; the head runs on the last row, so `logits_row` is the next
     /// token's row, as after a decode step.
     pub(crate) fn prefill(&mut self, embed_rows: &[f32], p0: usize) -> Result<(), EngError> {
+        self.finish_moe_evict_mailbox_if_armed()?;
         let h = self.shape.hidden;
         if embed_rows.is_empty() || !embed_rows.len().is_multiple_of(h) {
             return Err(EngError::BadRequest(
@@ -308,6 +309,40 @@ impl Model for LoopStep<'_> {
                 .step_begin(&self.stream, bytes_range(&self.params, STEP_PARAMS_BYTES)?)?;
         }
         Ok(())
+    }
+
+    fn forward_routed_external(
+        &self,
+        visit: usize,
+        names: &moe::Names,
+        n: usize,
+    ) -> Result<bool, EngError> {
+        let Some(store) = &self.expert_store else {
+            return Ok(false);
+        };
+        let Some(routed_idx) = self.visit_to_routed.get(visit).copied().flatten() else {
+            return Ok(false);
+        };
+        let (dims, sc, shared) = self.routed(n)?;
+        let io = self.io(self.exact(n));
+        let x = self.rows.core.normed_rows();
+        let out = &self.rows.core.forward_out;
+        let allow_mailbox = n == 1
+            && self.moe_heat_is_decode.get()
+            && !self.verify_window_active.get();
+        store.forward_routed(
+            &io,
+            routed_idx,
+            names,
+            dims,
+            sc,
+            Some(shared),
+            x,
+            n,
+            out,
+            allow_mailbox,
+        )?;
+        Ok(true)
     }
 
     fn observe_routed(&self, visit: usize, n: usize) -> Result<(), EngError> {

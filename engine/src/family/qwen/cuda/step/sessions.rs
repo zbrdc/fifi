@@ -89,6 +89,7 @@ pub(crate) struct LoopPart {
     state: State,
     params: DeviceBuffer,
     dormant_session: Option<DormantSessionGuard>,
+    expert_generation: u64,
     cache_rows: usize,
     pub(crate) fed: usize,
     pub(crate) failed: bool,
@@ -103,6 +104,12 @@ impl LoopPart {
     /// Logical positions already fed into this sequence.
     pub(crate) fn fed(&self) -> usize {
         self.fed
+    }
+
+    /// Drops any recorded single-token CUDA graphs held by this sequence part.
+    pub(crate) fn invalidate_graphs(&mut self) {
+        self.replay = Replay::default();
+        self.tail_replay = Replay::default();
     }
 }
 
@@ -451,6 +458,7 @@ impl LoopStep<'_> {
             state,
             params,
             dormant_session,
+            expert_generation: self.expert_generation,
             cache_rows: cells,
             fed: 0,
             failed: false,
@@ -459,6 +467,10 @@ impl LoopStep<'_> {
 
     /// Exchanges the step's active sequence state and recorded graphs with `part` (zero device work).
     pub(crate) fn swap_part(&mut self, part: &mut LoopPart) {
+        if part.expert_generation != self.expert_generation {
+            part.invalidate_graphs();
+            part.expert_generation = self.expert_generation;
+        }
         std::mem::swap(&mut self.replay, &mut part.replay);
         std::mem::swap(&mut self.tail_replay, &mut part.tail_replay);
         std::mem::swap(&mut self.state, &mut part.state);
@@ -840,6 +852,7 @@ impl LoopStep<'_> {
     where
         F: FnMut(&[u32]) -> Result<Vec<f32>, EngError>,
     {
+        self.finish_moe_evict_mailbox_if_armed()?;
         let total = parts.len();
         if total < 2 || total != tokens.len() || total != samplers.len() {
             return Err(EngError::BadRequest(

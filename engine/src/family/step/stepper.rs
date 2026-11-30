@@ -145,13 +145,36 @@ pub(crate) trait DeviceStep {
         None
     }
 
+    /// Opt-in physical routed-MoE expert eviction controller snapshot (`None` when inactive).
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        None
+    }
+
+    /// Post-sync hook called after a single-token decode step has completed on the device (or
+    /// failed before sampling), allowing opt-in physical expert eviction to disarm its mailbox
+    /// server and check device-side tiered faults.
+    fn after_decode_sync(&self) -> Result<(), EngError> {
+        Ok(())
+    }
+
     /// Feeds one `token` at `pos` and returns the host logits row.
     fn logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
-        self.decode_to_logits(token, pos)?;
-        let io = self
-            .shortlist_io()
-            .ok_or_else(|| EngError::BadRequest("this device step has no logits buffer".into()))?;
-        read_logits_row(io.stream, io.logits, io.vocab)
+        let decoded = self.decode_to_logits(token, pos);
+        if decoded.is_err() {
+            let _ = self.after_decode_sync();
+        }
+        decoded?;
+        let Some(io) = self.shortlist_io() else {
+            let _ = self.after_decode_sync();
+            return Err(EngError::BadRequest(
+                "this device step has no logits buffer".into(),
+            ));
+        };
+        let res = read_logits_row(io.stream, io.logits, io.vocab);
+        let post = self.after_decode_sync();
+        let row = res?;
+        post?;
+        Ok(row)
     }
 
     /// Whether [`Self::decode_token`] is available for on-device greedy picks.
@@ -178,10 +201,14 @@ pub(crate) trait DeviceStep {
         sampler: &mut Sampler,
         sampler_vocab: usize,
     ) -> Result<u32, EngError> {
-        let io = self.shortlist_io().ok_or_else(|| {
-            EngError::BadRequest("this device step has no shortlist scratch".into())
-        })?;
+        let Some(io) = self.shortlist_io() else {
+            let _ = self.after_decode_sync();
+            return Err(EngError::BadRequest(
+                "this device step has no shortlist scratch".into(),
+            ));
+        };
         if sampler_vocab == 0 || sampler_vocab > io.vocab {
+            let _ = self.after_decode_sync();
             return Err(EngError::Backend {
                 operation: Self::OPERATION,
                 message: format!(
@@ -190,14 +217,18 @@ pub(crate) trait DeviceStep {
                 ),
             });
         }
-        sample_shortlist(
+        let res = sample_shortlist(
             io.ctx,
             io.stream,
             io.logits,
             io.scratch,
             sampler,
             sampler_vocab,
-        )
+        );
+        let post = self.after_decode_sync();
+        let picked = res?;
+        post?;
+        Ok(picked)
     }
 
     /// Full clear after a failed step: zeroes both running state and position-addressed cache.
@@ -375,6 +406,9 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         {
             self.begin();
             let decoded = self.device.decode_to_logits(token, self.pos);
+            if decoded.is_err() {
+                let _ = self.device.after_decode_sync();
+            }
             self.checked(decoded)?;
             self.pos += 1;
             let picked = self.device.sample_from_logits(sampler, sampler_vocab);
@@ -470,6 +504,10 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         self.device.moe_heat_report()
+    }
+
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        self.device.moe_evict_report()
     }
 }
 

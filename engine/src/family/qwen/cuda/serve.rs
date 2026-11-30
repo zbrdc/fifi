@@ -87,6 +87,31 @@ pub(crate) fn load_model(
     BorrowedLoader::load_native_dense(ctx, file, &tensors(&model_layers), &dense)
 }
 
+/// Like [`load_model`], omitting 3D routed expert stacks (`Forward::Routed::stacks`) when they are
+/// owned by a mutable [`crate::family::step::expert_store::CompactedExpertStore`] (`FIFI_MOE_EVICT=1`).
+fn load_model_without_routed(
+    ctx: &Rc<CudaContext>,
+    file: &GgufWeights,
+    model: &Model,
+) -> Result<CudaWeights, EngError> {
+    let (model_layers, _) = layers(&model.visits, model.blocks);
+    let dense = crate::family::step::recipe::dense_tensors(&model_layers, Some("output.weight"));
+    let routed_stacks: std::collections::HashSet<&str> = model_layers
+        .iter()
+        .filter_map(|layer| match &layer.forward {
+            crate::family::step::recipe::Forward::Routed(names) => Some(names.stacks.iter()),
+            _ => None,
+        })
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    let names: Vec<String> = tensors(&model_layers)
+        .into_iter()
+        .filter(|name| !routed_stacks.contains(name.as_str()))
+        .collect();
+    BorrowedLoader::load_native_dense(ctx, file, &names, &dense)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_card_step(
     file: &std::path::Path,
@@ -96,10 +121,46 @@ fn load_card_step(
     dflash2: bool,
     guard: &mut SingleEngineGuard,
 ) -> Result<(Rc<CudaContext>, Arc<GgufWeights>, Model, LoopStep<'static>), EngError> {
+    let evict_cfg = crate::family::mem::moe_evict::MoeEvictConfig::from_env()?;
     let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
     let gguf = Arc::new(GgufWeights::open_any_type(file, limits, None)?);
     let (model, routing) = model_of(&gguf)?;
-    let loaded = load_model(&ctx, &gguf, &model)?;
+    let (loaded, mut expert_store) = if evict_cfg.enabled
+        && !dflash2
+        && let Some((experts, used)) = model.experts
+    {
+        let loaded = load_model_without_routed(&ctx, &gguf, &model)?;
+        let (model_layers, _) = layers(&model.visits, model.blocks);
+        let moe_dims = crate::family::step::moe::Dims {
+            hidden: model.shape.hidden,
+            inner: model.shape.feed_forward,
+            experts,
+            used,
+            gated_shared: true,
+        };
+        let kv_per_cell = LoopStep::kv_bytes_per_cell_for(&model);
+        let store = crate::family::step::expert_store::CompactedExpertStore::from_gguf(
+            &ctx,
+            Arc::clone(&gguf),
+            Some(file),
+            &model_layers,
+            moe_dims,
+            PREFILL_ROWS,
+            kv_per_cell,
+            evict_cfg,
+        )?;
+        eprintln!(
+            "{} cuda: moe_evict armed (FIFI_MOE_EVICT=1, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%)",
+            model.family,
+            store.routed_layer_count(),
+            evict_cfg.decode_reload_budget_us_per_token,
+            evict_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
+            evict_cfg.max_evict_pct,
+        );
+        (loaded, Some(store))
+    } else {
+        (load_model(&ctx, &gguf, &model)?, None)
+    };
     guard.commit();
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
     let table = (!dflash2)
@@ -112,20 +173,28 @@ fn load_card_step(
         .runtime_overhead_floor
         .max(dev_mem.embedding_table_reserve)
         + if dflash2 { 2 << 30 } else { 0 };
-    let open = |res: u64| {
-        LoopStep::open_planned(
+    let trained = (effective_trained as usize).min(model.shape.context);
+    let mut step = match LoopStep::open_planned_with_experts(
+        Rc::clone(&ctx),
+        loaded,
+        &model,
+        routing,
+        trained,
+        requested,
+        base_free.saturating_add(table),
+        &mut expert_store,
+    ) {
+        Ok(step) => step,
+        Err(EngError::MemoryPlan(_)) if table > 0 => LoopStep::open_planned_with_experts(
             Rc::clone(&ctx),
             loaded,
             &model,
             routing,
-            (effective_trained as usize).min(model.shape.context),
+            trained,
             requested,
-            res,
-        )
-    };
-    let mut step = match open(base_free.saturating_add(table)) {
-        Ok(step) => step,
-        Err(EngError::MemoryPlan(_)) if table > 0 => open(dev_mem.runtime_overhead_floor)?,
+            dev_mem.runtime_overhead_floor,
+            &mut expert_store,
+        )?,
         Err(error) => return Err(error),
     };
     step.configure_dormant_identity(gguf.header(), true)?;
@@ -707,6 +776,10 @@ impl ExecutorOps for CardHost {
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         self.stepper.device().step.moe_heat_report()
     }
+
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        self.stepper.device().step.moe_evict_report()
+    }
 }
 
 impl PartHost for CardHost {
@@ -716,15 +789,27 @@ impl PartHost for CardHost {
         fn check_sessions(&self) -> Result<(), EngError> => check_sessions;
         fn context_cells(&self) -> usize => cache_rows;
         fn ceiling_cells(&self) -> usize => ceiling_cells;
+        fn trained_ceiling_cells(&self) -> usize => trained_ceiling_cells;
         fn part_bytes_at(&self, cells: usize) -> u64 => part_bytes_at;
         fn free_device_bytes(&self) -> Option<u64> => free_device_bytes;
         fn embedding_rows(&self) -> usize => vocab;
         fn batched(&self) -> bool => can_batch_window;
+        fn moe_evict_reclaimable(&self) -> (usize, u64) => moe_evict_reclaimable;
+        fn has_evicted_experts(&self) -> bool => has_evicted_experts;
+        fn moe_evict_staging_bytes(&self) -> u64 => moe_evict_staging_bytes;
+        fn would_reclaim_for_demand(&self, deficit_bytes: u64, prefill_active: bool) -> bool => would_reclaim_for_demand;
+        fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool => would_restore_on_slack;
     );
     fwd_field!(step_mut =>
         fn new_part(&mut self, cells: usize) -> Result<Self::Part, EngError> => new_part;
         fn sync_for_reclaim(&mut self) -> Result<(), EngError> => sync_for_reclaim;
+        fn reclaim_experts_for_demand(&mut self, deficit_bytes: u64, pool_free_cells: usize, prefill_active: bool) -> Result<((usize, u64), Option<EngError>), EngError> => reclaim_experts_for_demand;
+        fn restore_experts_on_slack(&mut self, slack_bytes: u64, prefill_active: bool) -> Result<((usize, u64), Option<EngError>), EngError> => restore_experts_on_slack;
     );
+
+    fn invalidate_part_graphs(part: &mut Self::Part) {
+        part.invalidate_graphs();
+    }
 
     fn swap_part(&mut self, part: &mut Self::Part) {
         self.stepper
@@ -1013,6 +1098,12 @@ impl DeviceStep for CardDevice {
     }
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         self.step.moe_heat_report()
+    }
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        self.step.moe_evict_report()
+    }
+    fn after_decode_sync(&self) -> Result<(), EngError> {
+        self.step.finish_moe_evict_mailbox_if_armed()
     }
     fwd_field!(step =>
         fn decode_token(&mut self, token: u32, pos: usize, sampler_vocab: usize) -> Result<u32, EngError>;

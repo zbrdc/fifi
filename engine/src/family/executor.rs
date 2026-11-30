@@ -342,6 +342,10 @@ pub(crate) trait ExecutorOps {
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         None
     }
+    /// Opt-in physical routed-MoE expert eviction controller snapshot (`None` when off).
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        None
+    }
     /// Evicts ONE of the engine's evictable prefix entries per the incremental denial order: dead
     /// tips first, then redundant single-chain interior anchors, then anchor leaves, then branch
     /// points (a shared header), oldest first within each tier; `protect` (the denied job's
@@ -984,6 +988,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         self.step.moe_heat_report()
     }
+
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        self.step.moe_evict_report()
+    }
 }
 
 /// Kept running state plus an optional trailing target-feature tap window for speculative prefix
@@ -1420,6 +1428,10 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         self.model.moe_heat_report()
     }
+
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        self.model.moe_evict_report()
+    }
 }
 
 /// Dispatches between a default plain executor and an opt-in speculative executor without dynamic
@@ -1583,6 +1595,13 @@ where
         match self {
             Self::Plain(a) => a.moe_heat_report(),
             Self::Spec(b) => b.moe_heat_report(),
+        }
+    }
+
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        match self {
+            Self::Plain(a) => a.moe_evict_report(),
+            Self::Spec(b) => b.moe_evict_report(),
         }
     }
 

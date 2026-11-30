@@ -37,11 +37,6 @@
 //! Dropping the [`Mailbox`] frees the mapping (after a device wait) only when no port is alive;
 //! otherwise the pages are leaked, because a server thread may still read them.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for the captured tiered decode step")
-)]
-
 use std::{array, marker::PhantomData, rc::Rc, sync::Arc, sync::atomic::Ordering};
 
 use super::graph::{ensure_closed, run_or_defer};
@@ -119,6 +114,7 @@ struct Shared {
 /// The device-mapped block, owned by a [`CudaContext`].
 pub(crate) struct Mailbox {
     shared: Option<Arc<Shared>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     layout: MailboxLayout,
     lease: Rc<Lease>,
     _thread_confined: PhantomData<*const ()>,
@@ -147,6 +143,7 @@ pub(crate) struct Request {
 
 impl Request {
     /// Miss `index` as `(expert id, router weight)`, `None` at or past `count`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn miss(&self, index: usize) -> Option<(i32, f32)> {
         if index >= (self.count as usize).min(MAX_TOP_K) {
             return None;
@@ -220,6 +217,7 @@ impl Mailbox {
         same_adapter(&ctx.lease, &self.lease, "mailbox")
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn layout(&self) -> MailboxLayout {
         self.layout
     }

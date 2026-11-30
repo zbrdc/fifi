@@ -232,6 +232,19 @@ impl Layer {
         delta: delta::Dims,
         attend: Option<attend::Dims>,
     ) -> Result<(), EngError> {
+        self.check_with_external_routed(map, delta, attend, false)
+    }
+
+    /// Like [`Self::check`], optionally skipping `Forward::Routed` stack validation in `CudaWeights`
+    /// when routed expert stacks are owned by an external [`crate::family::step::expert_store::CompactedExpertStore`].
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn check_with_external_routed(
+        &self,
+        map: &Map<'_>,
+        delta: delta::Dims,
+        attend: Option<attend::Dims>,
+        external_routed: bool,
+    ) -> Result<(), EngError> {
         let site_norms = !matches!(self.site, Site::Plain | Site::Routed { .. });
         if !site_norms && self.norms.iter().any(Option::is_none) {
             return Err(EngError::BadRequest(format!(
@@ -275,16 +288,17 @@ impl Layer {
                 if names.rule.has_shared() {
                     map.raw(names.rule.side())?;
                     names
-                        .stacks
+                        .shared
                         .iter()
-                        .chain(&names.shared)
-                        .try_for_each(|n| map.native(n).map(drop))
-                } else {
+                        .try_for_each(|n| map.native(n).map(drop))?;
+                }
+                if !external_routed {
                     names
                         .stacks
                         .iter()
-                        .try_for_each(|n| map.native(n).map(drop))
+                        .try_for_each(|n| map.native(n).map(drop))?;
                 }
+                Ok(())
             }
             Forward::StackedRouted => Ok(()),
         }
@@ -410,6 +424,16 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     /// [`Visits::enter`]).
     fn enter(&self, _visit: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
         Ok(())
+    }
+    /// Optional external routed-MoE executor (e.g. `CompactedExpertStore`). Returns `Ok(true)` if
+    /// executed externally, or `Ok(false)` to run the default `moe::forward_on` path.
+    fn forward_routed_external(
+        &self,
+        _visit: usize,
+        _names: &moe::Names,
+        _n: usize,
+    ) -> Result<bool, EngError> {
+        Ok(false)
     }
     /// Observes routed MoE expert picks immediately after `moe::forward_on` (default no-op).
     fn observe_routed(&self, _visit: usize, _n: usize) -> Result<(), EngError> {
@@ -757,9 +781,11 @@ impl<M: Model> Visits for Walk<'_, M> {
                     ffn::gated(&io, weights, join, x, n, scratch, &core.forward_out)?;
                 }
                 Forward::Routed(names) => {
-                    let (dims, scratch, shared) = m.routed_opt(n)?;
-                    let (x, out) = (core.normed_rows(), &core.forward_out);
-                    moe::forward_on(&io, names, dims, scratch, shared, x, n, out)?;
+                    if !m.forward_routed_external(visit, names, n)? {
+                        let (dims, scratch, shared) = m.routed_opt(n)?;
+                        let (x, out) = (core.normed_rows(), &core.forward_out);
+                        moe::forward_on(&io, names, dims, scratch, shared, x, n, out)?;
+                    }
                     m.observe_routed(visit, n)?;
                 }
                 Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
@@ -925,9 +951,11 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     ffn::gated(&io, weights, join, x, n, scratch, &core.forward_out)?;
                 }
                 Forward::Routed(names) => {
-                    let (dims, scratch, shared) = m.routed_opt(n)?;
-                    let (x, out) = (core.normed_rows_for::<D>(), &core.forward_out);
-                    moe::forward_on(&io, names, dims, scratch, shared, x, n, out)?;
+                    if !m.forward_routed_external(visit, names, n)? {
+                        let (dims, scratch, shared) = m.routed_opt(n)?;
+                        let (x, out) = (core.normed_rows_for::<D>(), &core.forward_out);
+                        moe::forward_on(&io, names, dims, scratch, shared, x, n, out)?;
+                    }
                     m.observe_routed(visit, n)?;
                 }
                 Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,

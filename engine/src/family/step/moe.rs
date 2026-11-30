@@ -27,7 +27,7 @@ use crate::kernels::cuda::resident::router::{
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
 /// Rows from which the experts run grouped on backends that support grouped execution.
-const GROUPED_FROM: usize = 9;
+pub(super) const GROUPED_FROM: usize = 9;
 
 #[cfg(feature = "native-cuda")]
 pub(super) fn product_q8_bytes(k: usize, cols: usize) -> Result<usize, EngError> {
@@ -141,20 +141,20 @@ impl<D: Device> Copy for ExpertInput<'_, D> {}
 /// The rows of a routed block, for chunks of up to `rows` token rows.
 pub(crate) struct Scratch<B = DefaultBuffer> {
     logits: B,
-    /// The shared expert's gate of every row and the zero rows its sum starts from, for a
-    /// router that gates it.
-    gated: Option<(B, B)>,
     pub(crate) status: B,
     /// The kept experts of every row, i32 `[rows][used]`, and their weights.
     pub(crate) ids: B,
-    weights: B,
+    pub(crate) weights: B,
     /// The `[gate | up]` rows of every kept expert.
     pub(super) gate_up: B,
     pub(super) act: B,
-    act_q8: B,
+    pub(super) act_q8: B,
     pub(super) down: B,
     /// The shared expert's output rows.
-    shared: B,
+    pub(super) shared: B,
+    /// The shared expert's gate of every row and the zero rows its sum starts from, for a
+    /// router that gates it.
+    pub(super) gated: Option<(B, B)>,
     #[cfg(feature = "native-cuda")]
     pub(super) routed_q8: B,
     #[cfg(feature = "native-cuda")]
@@ -549,6 +549,378 @@ pub(crate) fn forward_on<D: Device>(
         D::buffer_range(&sc.weights, 0, n * used * 4)?,
         gated.map(|(gate, _)| (gate, shared_rows)),
         D::buffer_range(out, 0, n * hidden * 4)?,
+    )
+}
+
+/// Runs only the CUDA router stage of a routed block into `sc.ids` and `sc.weights`, returning
+/// `(shared_gate, zero_base)` for [`Router::Softmax`] or `None` otherwise.
+#[cfg(feature = "native-cuda")]
+pub(super) fn run_router_cuda<'a>(
+    io: &StepIo<'a>,
+    names: &Names,
+    d: Dims,
+    sc: &'a Scratch,
+    x_f32: &crate::kernels::cuda::DeviceBuffer,
+    n: usize,
+) -> Result<Option<(DeviceRange<'a>, DeviceRange<'a>)>, EngError> {
+    use super::rows::Cuda as CudaDev;
+    let shape = RouteShape {
+        m: n,
+        hidden: d.hidden,
+        n_expert: d.experts,
+        top_k: d.used,
+    };
+    if names.rule.gates_shared() != d.gated_shared {
+        return Err(EngError::BadRequest(format!(
+            "{}: the routed block's widths and its router rule disagree on the shared expert's gate",
+            io.family
+        )));
+    }
+    let status = sc.status.range(0, sc.status.bytes())?;
+    let x_range = x_f32.range(0, n * d.hidden * 4)?;
+    let ids_range = sc.ids.range(0, n * d.used * 4)?;
+    let weights_range = sc.weights.range(0, n * d.used * 4)?;
+    match (&names.rule, &sc.gated) {
+        (Router::Sigmoid { bias }, _) => {
+            CudaDev::router_sigmoid(
+                io,
+                shape,
+                x_range,
+                io.raw(&names.router)?,
+                io.raw(bias)?,
+                sc.logits.range(0, n * d.experts * 4)?,
+                ids_range,
+                weights_range,
+                status,
+            )?;
+            Ok(None)
+        }
+        (Router::Softmax { shared_gate }, Some((gate, zero))) => {
+            let gate = gate.range(0, n * 4)?;
+            CudaDev::router_softmax(
+                io,
+                shape,
+                x_range,
+                io.raw(&names.router)?,
+                Some(io.raw(shared_gate)?),
+                sc.logits.range(0, n * (d.experts + 1) * 4)?,
+                ids_range,
+                weights_range,
+                Some(gate),
+                status,
+            )?;
+            Ok(Some((gate, zero.range(0, n * d.hidden * 4)?)))
+        }
+        (Router::Softmax { .. }, None) => Err(EngError::BadRequest(format!(
+            "{}: the routed block has no rows for the shared expert's gate",
+            io.family
+        ))),
+        (Router::SoftmaxOnly, _) => {
+            CudaDev::router_softmax(
+                io,
+                shape,
+                x_range,
+                io.raw(&names.router)?,
+                None,
+                sc.logits.range(0, n * (d.experts + 1) * 4)?,
+                ids_range,
+                weights_range,
+                None,
+                status,
+            )?;
+            Ok(None)
+        }
+    }
+}
+
+/// Runs only the shared expert stage of a routed block into `&sc.shared`.
+#[cfg(feature = "native-cuda")]
+pub(super) fn run_shared_cuda(
+    io: &StepIo<'_>,
+    names: &Names,
+    join: ffn::Join,
+    sc: &Scratch,
+    shared: Option<ffn::Scratch<'_>>,
+    x: Rows<'_>,
+    n: usize,
+) -> Result<(), EngError> {
+    if !names.rule.has_shared() {
+        return Ok(());
+    }
+    let Some(shared) = shared else {
+        return Err(EngError::BadRequest(format!(
+            "{}: the routed block requires shared expert scratch",
+            io.family
+        )));
+    };
+    let [shared_gate, shared_up, shared_down] = &names.shared;
+    ffn::gated(
+        io,
+        ffn::Weights::named(io, shared_gate, shared_up, shared_down)?,
+        join,
+        x,
+        n,
+        shared,
+        &sc.shared,
+    )
+}
+
+/// Whether `gate` and `up` native stacks support the fused in-house SwiGLU expert matvec.
+#[cfg(feature = "native-cuda")]
+pub(super) fn fused_swiglu_serves_weights(
+    gate: &crate::kernels::cuda::NativeWeight,
+    up: &crate::kernels::cuda::NativeWeight,
+) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled =
+        *ENABLED.get_or_init(|| std::env::var("FIFI_CUDA_FUSED_MOE_SWIGLU").as_deref() != Ok("0"));
+    enabled
+        && gate.quant() == up.quant()
+        && gate.k() == up.k()
+        && gate.n_rows() == up.n_rows()
+        && gate.buffer().bytes() == up.buffer().bytes()
+        && crate::kernels::cuda::resident::matvec_expert::ExpertKernel::of(up.quant())
+            == crate::kernels::cuda::resident::matvec_expert::ExpertKernel::InHouse
+}
+
+/// Runs an explicit `[gate, up, down]` native expert stack triple (either full `n_experts` or
+/// compacted `bank.slots_of()`) with caller-supplied `ids_buf` and `weights_buf`, then combines
+/// into `out`. Matches [`forward_on`] launch-for-launch.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_stacks_cuda(
+    io: &StepIo<'_>,
+    stacks: [&crate::kernels::cuda::NativeWeight; 3],
+    n_expert: usize,
+    (d, join): (Dims, ffn::Join),
+    sc: &Scratch,
+    ids_buf: &crate::kernels::cuda::DeviceBuffer,
+    weights_buf: &crate::kernels::cuda::DeviceBuffer,
+    gated: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
+    x: Rows<'_>,
+    n: usize,
+    out: &crate::kernels::cuda::DeviceBuffer,
+) -> Result<(), EngError> {
+    use super::experts::{self, Picks};
+    use super::rows::Cuda as CudaDev;
+    use crate::kernels::cuda::prefill::grouped::{routed_gemm, routed_serves};
+
+    let (hidden, inner, used) = (d.hidden, d.inner, d.used);
+    let Some(x_f32) = x.f32 else {
+        return Err(EngError::BadRequest(format!(
+            "{}: the router needs f32 rows",
+            io.family
+        )));
+    };
+    let [gate, up, down] = stacks;
+    let gu_row = used * 2 * inner * 4;
+    let stride = 2 * inner;
+    let grouped = |w: &crate::kernels::cuda::NativeWeight| {
+        !io.exact && n >= GROUPED_FROM && routed_serves(w)
+    };
+    let gate_up = grouped(gate) && grouped(up);
+    let down_grouped = grouped(down);
+    let ids = if gate_up || down_grouped {
+        Some(
+            Picks {
+                experts: n_expert,
+                used,
+                ids: ids_buf,
+                ids_g: &sc.ids_g,
+                ids_src1: &sc.ids_src1,
+                ids_dst: &sc.ids_dst,
+                expert_bounds: &sc.expert_bounds,
+            }
+            .ids(io, n)?,
+        )
+    } else {
+        None
+    };
+    let expert_f32 = io.exact;
+    let fused_swiglu = !gate_up
+        && !io.exact
+        && matches!(join, ffn::Join::Swiglu)
+        && !down_grouped
+        && n * used <= 64
+        && inner >= 32
+        && inner.is_multiple_of(32)
+        && fused_swiglu_serves_weights(gate, up);
+    if fused_swiglu {
+        let act_row = used * inner * 4;
+        let x_stride = q8(hidden, 1);
+        for t in 0..n {
+            let slot_ids = ids_buf.range(t * used * 4, used * 4)?;
+            let x_row = x.q8.range(t * x_stride, x_stride)?;
+            let act_out = sc.act.range(t * act_row, act_row)?;
+            CudaDev::matvec_expert_swiglu(
+                io,
+                gate,
+                up,
+                x_row,
+                slot_ids,
+                act_out,
+                ExpertStep {
+                    x_per_slot: false,
+                    y_slot_stride: inner,
+                    rows: inner,
+                    k: hidden,
+                    n_expert,
+                    n_used: used,
+                },
+            )?;
+        }
+        CudaDev::quantize_rows(
+            io,
+            sc.act.range(0, n * act_row)?,
+            sc.act_q8.range(0, q8(inner, n * used))?,
+            inner,
+            n * used,
+        )?;
+    } else {
+        if let Some(ids) = ids.as_ref().filter(|_| gate_up) {
+            let slots = n * used;
+            let q8_bytes = product_q8_bytes(hidden, slots)?;
+            let x_routed = experts::token_rows(
+                ids,
+                x_f32.range(0, n * hidden * 4)?,
+                hidden,
+                sc.routed_q8.range(0, q8_bytes)?,
+            );
+            let gu_bytes = n * gu_row;
+            routed_gemm(
+                io.ctx,
+                io.stream,
+                gate,
+                ids,
+                &x_routed,
+                stride,
+                sc.gate_up.range(0, gu_bytes)?,
+            )?;
+            routed_gemm(
+                io.ctx,
+                io.stream,
+                up,
+                ids,
+                &x_routed,
+                stride,
+                sc.gate_up.range(inner * 4, gu_bytes - inner * 4)?,
+            )?;
+        } else {
+            let gu_span = ((used - 1) * stride + inner) * 4;
+            let x_stride = q8(hidden, 1);
+            for t in 0..n {
+                let slot_ids = ids_buf.range(t * used * 4, used * 4)?;
+                let row = if expert_f32 {
+                    ExpertInput::F32(x_f32.range(t * hidden * 4, hidden * 4)?)
+                } else {
+                    ExpertInput::Q8(x.q8.range(t * x_stride, x_stride)?)
+                };
+                for (w, offset) in [(gate, 0), (up, inner * 4)] {
+                    let y = sc.gate_up.range(t * gu_row + offset, gu_span)?;
+                    CudaDev::matvec_expert(
+                        io,
+                        w,
+                        row,
+                        slot_ids,
+                        y,
+                        ExpertStep {
+                            x_per_slot: false,
+                            y_slot_stride: stride,
+                            rows: inner,
+                            k: hidden,
+                            n_expert,
+                            n_used: used,
+                        },
+                    )?;
+                }
+            }
+        }
+        let gu = sc.gate_up.range(0, n * gu_row)?;
+        let scratch = ffn::Scratch {
+            gate: Out {
+                dst: gu,
+                ld: stride,
+                col_off: 0,
+            },
+            up: Out {
+                dst: gu,
+                ld: stride,
+                col_off: inner,
+            },
+            act: if down_grouped || expert_f32 || matches!(join, ffn::Join::Swiglu) {
+                Rows::both(&sc.act_q8, &sc.act)
+            } else {
+                Rows::q8(&sc.act_q8)
+            },
+        };
+        ffn::joined(
+            io,
+            join,
+            (n * used, inner),
+            scratch,
+            !down_grouped && !expert_f32,
+        )?;
+    }
+    let e_stride = q8(inner, 1);
+    if let Some(ids) = ids.as_ref().filter(|_| down_grouped) {
+        let slots = n * used;
+        let q8_bytes = product_q8_bytes(inner, slots)?;
+        let x_routed = experts::slot_rows(
+            ids,
+            sc.act.range(0, slots * inner * 4)?,
+            inner,
+            sc.act_product_q8.range(0, q8_bytes)?,
+        );
+        routed_gemm(
+            io.ctx,
+            io.stream,
+            down,
+            ids,
+            &x_routed,
+            hidden,
+            sc.down.range(0, slots * hidden * 4)?,
+        )?;
+    } else {
+        for t in 0..n {
+            let input = if expert_f32 {
+                ExpertInput::F32(sc.act.range(t * used * inner * 4, used * inner * 4)?)
+            } else {
+                ExpertInput::Q8(sc.act_q8.range(t * used * e_stride, used * e_stride)?)
+            };
+            CudaDev::matvec_expert(
+                io,
+                down,
+                input,
+                ids_buf.range(t * used * 4, used * 4)?,
+                sc.down.range(t * used * hidden * 4, used * hidden * 4)?,
+                ExpertStep {
+                    x_per_slot: true,
+                    y_slot_stride: hidden,
+                    rows: hidden,
+                    k: inner,
+                    n_expert,
+                    n_used: used,
+                },
+            )?;
+        }
+    }
+    let shared_rows = sc.shared.range(0, n * hidden * 4)?;
+    CudaDev::moe_combine(
+        io,
+        CombineDims {
+            m: n,
+            n: hidden,
+            top_k: used,
+            ld_down: hidden,
+        },
+        match gated {
+            Some((_, zero)) => zero,
+            None => shared_rows,
+        },
+        sc.down.range(0, n * used * hidden * 4)?,
+        weights_buf.range(0, n * used * 4)?,
+        gated.map(|(gate, _)| (gate, shared_rows)),
+        out.range(0, n * hidden * 4)?,
     )
 }
 

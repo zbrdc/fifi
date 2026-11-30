@@ -18,11 +18,6 @@
 //! - The extern declaration, the `repr(C)` mirror and every raw pointer stay private to this file;
 //!   nothing is re-exported.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for the tiered decode step")
-)]
-
 use std::ffi::{c_int, c_void};
 use std::mem::offset_of;
 

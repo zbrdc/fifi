@@ -351,6 +351,7 @@ pub(crate) fn render_metrics(state: &AppState) -> String {
 
     render_dormant_metrics(&mut out, &rows);
     render_moe_heat_metrics(&mut out, &rows);
+    render_moe_evict_metrics(&mut out, &rows);
     if rows.iter().any(|r| {
         r.snapshot
             .session_park
@@ -1034,6 +1035,163 @@ fn render_moe_heat_metrics(out: &mut String, rows: &[EngineRow]) {
             |t| t.extra_prefill_pcie_bytes,
         );
     }
+}
+
+fn render_moe_evict_metrics(out: &mut String, rows: &[EngineRow]) {
+    let active: Vec<&EngineRow> = rows
+        .iter()
+        .filter(|r| r.snapshot.moe_evict.is_some())
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+
+    let write_u64 = |out: &mut String,
+                     name: &str,
+                     help: &str,
+                     kind: &str,
+                     value: fn(&crate::family::mem::moe_evict::MoeEvictReport) -> u64| {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        for r in &active {
+            let e = r.snapshot.moe_evict.as_ref().expect("filtered");
+            let _ = writeln!(
+                out,
+                "{name}{{engine=\"{}\",model=\"{}\"}} {}",
+                escape_label(&r.id),
+                escape_label(&r.model),
+                value(e)
+            );
+        }
+    };
+    let write_f64 = |out: &mut String,
+                     name: &str,
+                     help: &str,
+                     value: fn(&crate::family::mem::moe_evict::MoeEvictReport) -> f64| {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} gauge");
+        for r in &active {
+            let e = r.snapshot.moe_evict.as_ref().expect("filtered");
+            let _ = writeln!(
+                out,
+                "{name}{{engine=\"{}\",model=\"{}\"}} {:.4}",
+                escape_label(&r.id),
+                escape_label(&r.model),
+                value(e)
+            );
+        }
+    };
+
+    write_u64(
+        out,
+        "fifi_moe_evict_enabled",
+        "Whether physical cost-bounded MoE expert eviction is armed (1) or off (0).",
+        "gauge",
+        |e| u64::from(e.enabled),
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_total_experts",
+        "Total physical routed experts managed by the eviction store.",
+        "gauge",
+        |e| e.total_experts,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_evicted_experts",
+        "Number of routed experts currently physically evicted from VRAM.",
+        "gauge",
+        |e| e.evicted_experts,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_gross_evicted_bytes",
+        "Gross VRAM bytes of currently evicted routed experts.",
+        "gauge",
+        |e| e.gross_evicted_bytes,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_net_reclaimed_bytes",
+        "Net VRAM bytes reclaimed after deducting staging reserve.",
+        "gauge",
+        |e| e.net_reclaimed_bytes,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_net_extra_kv_cells",
+        "Additional KV cells unlocked by current physical expert eviction.",
+        "gauge",
+        |e| e.net_extra_kv_cells,
+    );
+    write_f64(
+        out,
+        "fifi_moe_evict_projected_decode_reload_us_per_tok",
+        "Projected cumulative decode cold-reload latency in microseconds per token.",
+        |e| e.projected_decode_reload_us_per_tok,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_projected_prefill_bytes_per_k_tok",
+        "Projected cumulative prefill PCIe reload bytes per 1,000 prefill tokens.",
+        "gauge",
+        |e| e.projected_prefill_bytes_per_k_tok,
+    );
+    write_f64(
+        out,
+        "fifi_moe_evict_observed_pcie_gb_s",
+        "EWMA-calibrated physical PCIe H2D reload bandwidth in GB/s.",
+        |e| e.observed_pcie_gb_s,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_evictions_committed_total",
+        "Total expert eviction transitions physically committed to device banks.",
+        "counter",
+        |e| e.evictions_committed_total,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_restorations_committed_total",
+        "Total expert restoration transitions physically committed back to device banks.",
+        "counter",
+        |e| e.restorations_committed_total,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_physical_reloads_total",
+        "Total physical cold-expert PCIe reload transfers executed.",
+        "counter",
+        |e| e.physical_reloads_total,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_physical_reload_bytes_total",
+        "Total bytes transferred over PCIe for cold-expert staging and restoration.",
+        "counter",
+        |e| e.physical_reload_bytes_total,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_physical_reload_us_total",
+        "Cumulative microseconds spent in physical cold-expert reloads.",
+        "counter",
+        |e| e.physical_reload_us_total,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_graph_invalidations_total",
+        "Total CUDA Graph invalidations triggered by physical bank migrations.",
+        "counter",
+        |e| e.graph_invalidations_total,
+    );
+    write_u64(
+        out,
+        "fifi_moe_evict_mailbox_decode_misses_total",
+        "Total single-token decode cold-expert layers served through the device mailbox.",
+        "counter",
+        |e| e.mailbox_decode_misses_total,
+    );
 }
 
 fn render_session_park_metrics(out: &mut String, rows: &[EngineRow]) {
@@ -1779,6 +1937,7 @@ mod tests {
             slo: Default::default(),
             dormant: None,
             moe_heat: None,
+            moe_evict: None,
             session_park: None,
         };
         let mut out = String::new();
@@ -2058,6 +2217,7 @@ mod tests {
                 slo: Default::default(),
                 dormant: None,
                 moe_heat: None,
+                moe_evict: None,
                 session_park: None,
             },
         };
@@ -2114,6 +2274,7 @@ mod tests {
                 slo: Default::default(),
                 dormant: None,
                 moe_heat: None,
+                moe_evict: None,
                 session_park: None,
             },
         };
@@ -2189,6 +2350,7 @@ mod tests {
                     graph_captures: 1,
                     graph_replays: 42,
                 }))),
+                moe_evict: None,
                 session_park: None,
             },
         };
@@ -2222,6 +2384,7 @@ mod tests {
                 slo: Default::default(),
                 dormant: None,
                 moe_heat: Some(cmp.report()),
+                moe_evict: None,
                 session_park: None,
             },
         };
@@ -2234,6 +2397,61 @@ mod tests {
             "fifi_moe_heat_epoch_extra_decode_pcie_bytes{engine=\"e1\",model=\"qwen36\",evict_pct=\"20\"}",
         ] {
             assert!(out_cmp.contains(expected), "missing `{expected}` in:\n{out_cmp}");
+        }
+    }
+
+    #[test]
+    fn moe_evict_metrics_render_only_when_armed() {
+        use crate::family::mem::moe_evict::MoeEvictReport;
+        let mut row = EngineRow {
+            id: "e1".into(),
+            model: "qwen36".into(),
+            snapshot: EngineMetricsSnapshot {
+                state: EngineState::Ready,
+                live: 0,
+                queued: 0,
+                ticks: Default::default(),
+                admission: Default::default(),
+                slo: Default::default(),
+                dormant: None,
+                moe_heat: None,
+                moe_evict: None,
+                session_park: None,
+            },
+        };
+        let mut out = String::new();
+        render_moe_evict_metrics(&mut out, std::slice::from_ref(&row));
+        assert!(out.is_empty(), "unarmed engine emits no moe_evict metrics");
+
+        row.snapshot.moe_evict = Some(MoeEvictReport {
+            enabled: true,
+            total_experts: 10240,
+            evicted_experts: 512,
+            gross_evicted_bytes: 905_969_664,
+            net_reclaimed_bytes: 838_860_800,
+            net_extra_kv_cells: 77_056,
+            projected_decode_reload_us_per_tok: 14.5,
+            projected_prefill_bytes_per_k_tok: 128_000_000,
+            observed_pcie_gb_s: 15.25,
+            evictions_committed_total: 512,
+            restorations_committed_total: 0,
+            physical_reloads_total: 12,
+            physical_reload_bytes_total: 21_233_664,
+            physical_reload_us_total: 1_450,
+            graph_invalidations_total: 1,
+            mailbox_decode_misses_total: 3,
+        });
+        render_moe_evict_metrics(&mut out, &[row]);
+        for expected in [
+            "fifi_moe_evict_enabled{engine=\"e1\",model=\"qwen36\"} 1",
+            "fifi_moe_evict_evicted_experts{engine=\"e1\",model=\"qwen36\"} 512",
+            "fifi_moe_evict_net_extra_kv_cells{engine=\"e1\",model=\"qwen36\"} 77056",
+            "fifi_moe_evict_projected_decode_reload_us_per_tok{engine=\"e1\",model=\"qwen36\"} 14.5000",
+            "fifi_moe_evict_observed_pcie_gb_s{engine=\"e1\",model=\"qwen36\"} 15.2500",
+            "fifi_moe_evict_graph_invalidations_total{engine=\"e1\",model=\"qwen36\"} 1",
+            "fifi_moe_evict_mailbox_decode_misses_total{engine=\"e1\",model=\"qwen36\"} 3",
+        ] {
+            assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
         }
     }
 }

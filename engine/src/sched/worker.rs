@@ -175,6 +175,7 @@ struct Shared {
     dormant: Mutex<Option<crate::sched::job::DormantReport>>,
     /// Opt-in routed-MoE working-set heat and shadow eviction snapshot (`None` when off).
     moe_heat: Mutex<Option<crate::family::mem::moe_heat::MoeHeatReport>>,
+    moe_evict: Mutex<Option<crate::family::mem::moe_evict::MoeEvictReport>>,
     /// Optional telemetry for idle-session parking and semantic GDN anchors.
     session_park: OnceLock<Arc<crate::family::session_park::SessionParkTelemetry>>,
     /// Whether `total_kv_cells` and `max_session_cells` have been published by the executor.
@@ -210,6 +211,7 @@ impl Shared {
             slo: crate::sched::slo::SloTracker::default(),
             dormant: Mutex::new(None),
             moe_heat: Mutex::new(None),
+            moe_evict: Mutex::new(None),
             session_park: OnceLock::new(),
             has_session_capacity: AtomicBool::new(false),
             total_kv_cells: AtomicUsize::new(0),
@@ -249,6 +251,15 @@ impl Shared {
     ) {
         if report.is_some() {
             *lock(&self.moe_heat) = report;
+        }
+    }
+
+    pub(super) fn update_moe_evict(
+        &self,
+        report: Option<crate::family::mem::moe_evict::MoeEvictReport>,
+    ) {
+        if report.is_some() {
+            *lock(&self.moe_evict) = report;
         }
     }
 
@@ -543,13 +554,14 @@ impl EngineHandle {
             slo: self.shared.slo.snapshot(),
             dormant: *lock(&self.shared.dormant),
             moe_heat: *lock(&self.shared.moe_heat),
+            moe_evict: *lock(&self.shared.moe_evict),
             session_park: self.shared.session_park.get().map(|tel| tel.snapshot()),
         }
     }
 }
 
 /// Per-engine metrics snapshot consumed by `GET /metrics`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct EngineMetricsSnapshot {
     pub(crate) state: EngineState,
     pub(crate) live: usize,
@@ -559,6 +571,7 @@ pub(crate) struct EngineMetricsSnapshot {
     pub(crate) slo: crate::sched::slo::SloSnapshot,
     pub(crate) dormant: Option<crate::sched::job::DormantReport>,
     pub(crate) moe_heat: Option<crate::family::mem::moe_heat::MoeHeatReport>,
+    pub(crate) moe_evict: Option<crate::family::mem::moe_evict::MoeEvictReport>,
     pub(crate) session_park: Option<crate::family::session_park::SessionParkSnapshot>,
 }
 
@@ -885,6 +898,7 @@ fn work<E, F>(
     }
     shared.update_dormant(executor.dormant_report());
     shared.update_moe_heat(executor.moe_heat_report());
+    shared.update_moe_evict(executor.moe_evict_report());
     if let Some(tel) = executor.session_park_telemetry_arc() {
         let _ = shared.session_park.set(tel);
     }
@@ -1462,6 +1476,7 @@ fn run_job<E: ExecutorOps>(
             let dormant = executor.dormant_report();
             shared.update_dormant(dormant);
             shared.update_moe_heat(executor.moe_heat_report());
+            shared.update_moe_evict(executor.moe_evict_report());
             if let Err(error) =
                 executor.park_idle_session(session, ParkReason::IdleTurnEnd, &generation.cancel)
                 && matches!(error, EngError::Backend { .. })

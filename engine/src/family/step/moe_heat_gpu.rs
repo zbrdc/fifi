@@ -360,8 +360,30 @@ impl StepMoeHeat {
         family: &str,
         geom: MoeHeatGeometry,
     ) -> Result<Option<Self>, EngError> {
-        let Some(cfg) = MoeHeatConfig::from_env()? else {
-            return Ok(None);
+        Self::from_env_or_gpu(ctx, family, geom, false)
+    }
+
+    /// Initializes the routed-MoE heat observer from `FIFI_MOE_HEAT_TELEMETRY`, or automatically
+    /// starts the non-blocking GPU counter observer when `force_gpu` is true (e.g. `FIFI_MOE_EVICT=1`).
+    pub(crate) fn from_env_or_gpu(
+        ctx: &CudaContext,
+        family: &str,
+        geom: MoeHeatGeometry,
+        force_gpu: bool,
+    ) -> Result<Option<Self>, EngError> {
+        let cfg = match MoeHeatConfig::from_env()? {
+            Some(cfg) if force_gpu && cfg.mode != MoeHeatMode::Gpu => {
+                return Err(EngError::BadRequest(
+                    "FIFI_MOE_EVICT=1 requires GPU heat telemetry (unset FIFI_MOE_HEAT_TELEMETRY or set FIFI_MOE_HEAT_TELEMETRY=gpu)"
+                        .to_owned(),
+                ));
+            }
+            Some(cfg) => cfg,
+            None if force_gpu => MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                ..MoeHeatConfig::default()
+            },
+            None => return Ok(None),
         };
         eprintln!(
             "{family} cuda: moe heat telemetry ON (mode={:?}, layers={}, visits={}, experts={}, top_k={}, mean_expert_bytes={}, kv_bytes_per_cell={}, staging_reserve={} B, pcie={:.1} GB/s, epoch_steps={})",
@@ -564,6 +586,22 @@ impl StepMoeHeat {
         match self {
             Self::Host(host_cell) => host_cell.borrow().tracker.report(),
             Self::Gpu(obs) => obs.borrow_mut().report(),
+        }
+    }
+
+    /// Drains any completed non-blocking epoch snapshots (or flushes pending counters if `sync_stream`
+    /// is provided) and invokes `f` with the live [`MoeHeatEpochTracker`] for eviction planning.
+    pub(crate) fn with_epoch_tracker<R>(
+        &self,
+        f: impl FnOnce(&MoeHeatEpochTracker) -> R,
+    ) -> Option<R> {
+        match self {
+            Self::Gpu(obs) => {
+                let mut guard = obs.borrow_mut();
+                let _ = guard.harvest_ready();
+                Some(f(&guard.epoch_tracker))
+            }
+            Self::Host(_) => None,
         }
     }
 }

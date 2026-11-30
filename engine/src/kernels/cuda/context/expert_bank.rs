@@ -226,6 +226,11 @@ impl ExpertBank {
         self.geometry.slice_bytes()
     }
 
+    /// Consumes the bank and returns its three owned `[gate, up, down]` native stacks.
+    pub(crate) fn into_stacks(self) -> [NativeWeight; 3] {
+        [self.gate, self.up, self.down]
+    }
+
     /// Queues the copy of one expert into `slot` (three copies, gate, up, down) behind the work
     /// queued on `stream` and returns without waiting for it. The slices must stay valid and
     /// unchanged until `stream` completes the copies when they are page-locked memory (a pageable

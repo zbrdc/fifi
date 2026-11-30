@@ -22,11 +22,6 @@
 //! construction (`Mailbox::answer_range`, `Mailbox::partial_range`), and the native entry and the
 //! C entry repeat every check on the addresses. A refused call changes nothing.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for the tiered decode step")
-)]
-
 use std::ffi::c_int;
 
 use crate::EngError;

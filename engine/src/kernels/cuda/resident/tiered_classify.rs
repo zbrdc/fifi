@@ -18,11 +18,6 @@
 //! when the launch is queued, the stream belongs to this context. The native entry and the C
 //! entry repeat the checks on the ranges. A refused call changes nothing.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for the tiered decode step")
-)]
-
 use std::ffi::c_int;
 
 use crate::EngError;
@@ -245,12 +240,10 @@ impl CudaContext {
     }
 }
 
-#[cfg(test)]
 impl CudaContext {
-    /// Test only: [`Self::tiered_classify`] with the request line and the row published into
+    /// [`Self::tiered_classify`] with the request line and the row published into
     /// `mailbox`, the mapped memory a CPU server polls. `call.mbox_req` and `call.mbox_row` are
-    /// checked as usual and then ignored. The tiered step that will publish into a mailbox does
-    /// not exist yet; the residency benchmark times the round trip through this entry.
+    /// checked as usual and then replaced by the mailbox's mapped device ranges.
     pub(crate) fn tiered_classify_to_mailbox<'b>(
         &self,
         stream: &DeviceStream,

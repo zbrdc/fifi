@@ -93,6 +93,8 @@ pub(crate) mod dormant_exec;
 )]
 pub(crate) mod dormant_stage;
 #[cfg(feature = "native-cuda")]
+pub(crate) mod expert_store;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod experts;
 #[cfg(any(
     feature = "native-cuda",

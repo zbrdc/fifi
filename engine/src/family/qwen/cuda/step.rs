@@ -26,7 +26,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::EngError;
+use crate::family::mem::moe_evict::{MemoryPressureDemand, MoeEvictReport};
 use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
+use crate::family::step::expert_store::CompactedExpertStore;
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
 use crate::family::project::cuda::CudaWeights;
 use crate::family::session::Kept;
@@ -120,6 +122,11 @@ pub(crate) struct LoopStep<'a> {
     spec: StepPlanSpec,
     cache_rows: usize,
     ceiling_cells: usize,
+    /// Upper bound for elastic KV pool growth (model trained context or explicit `--context-limit`).
+    trained_ceiling_cells: usize,
+    /// Monotonic generation bumped whenever `expert_store` reallocates or compacts any bank,
+    /// forcing stale graphs on inactive [`LoopPart`]s to invalidate on swap.
+    expert_generation: u64,
     /// Whether attention layers carry `Int8G32` KV caches (`FIFI_STEP_KV_FORMAT=q8`).
     q8_kv: bool,
     /// Whether batched multi-sequence decode windows are enabled (`FIFI_STEP_BATCHED_WINDOW`).
@@ -146,6 +153,9 @@ pub(crate) struct LoopStep<'a> {
     active_dormant_session: Option<DormantSessionGuard>,
     /// Opt-in routed-MoE working-set heat observer (`FIFI_MOE_HEAT_TELEMETRY=exact|gpu|compare`).
     moe_heat: Option<StepMoeHeat>,
+    /// Opt-in physical compacted-expert store (`FIFI_MOE_EVICT=1`). Declared after `replay`,
+    /// `tail_replay`, and `verify_spec` so all recorded graphs drop before expert banks.
+    expert_store: Option<CompactedExpertStore>,
     /// Maps trunk visit index -> dense routed-layer index `[0..routed_layers)` for `moe_heat`.
     visit_to_routed: Vec<Option<usize>>,
     /// True while inside single-sequence or batched-window decode so `moe_heat` separates decode
@@ -264,7 +274,6 @@ impl<'a> LoopStep<'a> {
         if self.q8_kv { "int8-g32" } else { "f16" }
     }
 
-    #[cfg(test)]
     pub(crate) fn default_q8_kv(model: &Model) -> bool {
         let s = &model.shape;
         attend::step_q8_kv_enabled_with_default(
@@ -273,6 +282,17 @@ impl<'a> LoopStep<'a> {
             s.head_dim,
             Self::q8_kv_qualified(model),
         )
+    }
+
+    pub(crate) fn kv_bytes_per_cell_for(model: &Model) -> u64 {
+        let spec = Self::plan_spec(model);
+        let q8 = Self::default_q8_kv(model);
+        let plane_cell_bytes = attend::plane_bytes(2, spec.heads_kv, spec.head_dim, q8)
+            .saturating_sub(attend::plane_bytes(1, spec.heads_kv, spec.head_dim, q8));
+        (spec.attend_slots as u64)
+            .saturating_mul(2)
+            .saturating_mul(plane_cell_bytes as u64)
+            .max(1)
     }
 
     fn plan_spec(model: &Model) -> StepPlanSpec {
@@ -304,6 +324,7 @@ impl<'a> LoopStep<'a> {
 
     /// The executor with the deepest cache the device admits, up to `trained` (or an explicit
     /// `requested` limit).
+    #[cfg(test)]
     pub(crate) fn open_planned(
         ctx: Rc<CudaContext>,
         weights: &'a CudaWeights,
@@ -313,13 +334,65 @@ impl<'a> LoopStep<'a> {
         requested: Option<usize>,
         keep_free: u64,
     ) -> Result<Self, EngError> {
+        let mut none_store = None;
+        Self::open_planned_with_experts(
+            ctx,
+            weights,
+            model,
+            routing,
+            trained,
+            requested,
+            keep_free,
+            &mut none_store,
+        )
+    }
+
+    /// Like [`Self::open_planned`], optionally attaching an already-loaded [`CompactedExpertStore`]
+    /// so `open_planned` probes free VRAM accurately with the store resident and moves it into the
+    /// final step on success.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_planned_with_experts(
+        ctx: Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        model: &Model,
+        routing: Routing,
+        trained: usize,
+        requested: Option<usize>,
+        keep_free: u64,
+        expert_store: &mut Option<CompactedExpertStore>,
+    ) -> Result<Self, EngError> {
+        let has_external_routed = expert_store.is_some();
+        let max_ceiling = requested.map_or(trained, |req| req.min(trained));
         let floor = requested.unwrap_or(trained).min(prefill::PREFILL_ROWS);
         let spec = Self::plan_spec(model);
         let (rows, q8, dormant) =
             plan_step_rows(&ctx, &spec, trained, requested, keep_free, floor, |q8| {
-                Self::open_model_with(Rc::clone(&ctx), weights, model, routing, 1, q8, None)
+                let mut probe_none = None;
+                Self::open_model_with(
+                    Rc::clone(&ctx),
+                    weights,
+                    model,
+                    routing,
+                    1,
+                    q8,
+                    None,
+                    &mut probe_none,
+                    has_external_routed,
+                    max_ceiling,
+                )
             })?;
-        Self::open_model_with(ctx, weights, model, routing, rows, q8, dormant)
+        Self::open_model_with(
+            ctx,
+            weights,
+            model,
+            routing,
+            rows,
+            q8,
+            dormant,
+            expert_store,
+            has_external_routed,
+            max_ceiling,
+        )
     }
 
     /// The positions the step's cache holds.
@@ -336,6 +409,7 @@ impl<'a> LoopStep<'a> {
         routing: Routing,
         cache_rows: usize,
     ) -> Result<Self, EngError> {
+        let mut none_store = None;
         Self::open_model_with(
             ctx,
             weights,
@@ -344,6 +418,9 @@ impl<'a> LoopStep<'a> {
             cache_rows,
             Self::default_q8_kv(model),
             DormantExecConfig::from_env()?,
+            &mut none_store,
+            false,
+            cache_rows,
         )
     }
 
@@ -363,7 +440,19 @@ impl<'a> LoopStep<'a> {
         } else {
             None
         };
-        Self::open_model_with(ctx, weights, model, routing, cache_rows, q8_kv, dormant)
+        let mut none_store = None;
+        Self::open_model_with(
+            ctx,
+            weights,
+            model,
+            routing,
+            cache_rows,
+            q8_kv,
+            dormant,
+            &mut none_store,
+            false,
+            cache_rows,
+        )
     }
 
     #[cfg(test)]
@@ -376,9 +465,22 @@ impl<'a> LoopStep<'a> {
         q8_kv: bool,
         dormant: Option<DormantExecConfig>,
     ) -> Result<Self, EngError> {
-        Self::open_model_with(ctx, weights, model, routing, cache_rows, q8_kv, dormant)
+        let mut none_store = None;
+        Self::open_model_with(
+            ctx,
+            weights,
+            model,
+            routing,
+            cache_rows,
+            q8_kv,
+            dormant,
+            &mut none_store,
+            false,
+            cache_rows,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_model_with(
         ctx: Rc<CudaContext>,
         weights: &'a CudaWeights,
@@ -387,6 +489,9 @@ impl<'a> LoopStep<'a> {
         cache_rows: usize,
         q8_kv: bool,
         dormant_cfg: Option<DormantExecConfig>,
+        expert_store: &mut Option<CompactedExpertStore>,
+        external_routed: bool,
+        trained_ceiling_cells: usize,
     ) -> Result<Self, EngError> {
         let (shape, rope, family) = (&model.shape, &model.rope, model.family);
         let h = shape.hidden;
@@ -420,9 +525,9 @@ impl<'a> LoopStep<'a> {
         let (layers, _) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
         let nr = prefill::PREFILL_ROWS;
         let moe = open_step_moe(&ctx, model.experts, h, shape.feed_forward, nr)?;
-        layers
-            .iter()
-            .try_for_each(|layer| layer.check(&map, dims, Some(attn_dims)))?;
+        layers.iter().try_for_each(|layer| {
+            layer.check_with_external_routed(&map, dims, Some(attn_dims), external_routed)
+        })?;
         let spec = Self::plan_spec(model);
         let (d, a, ff) = (dims, attn_dims, shape.feed_forward);
         let dg = [d.key_dim, d.value_dim, d.conv_kernel, h, ff, a.row_splits];
@@ -431,10 +536,26 @@ impl<'a> LoopStep<'a> {
         let dormant = dormant.map(Rc::new);
         let active_dormant_session = dormant.as_ref().map(StepDormantExecutor::root_session_guard);
         let experts_per_layer = moe.as_ref().map_or(1, |(d, _)| d.experts);
-        let (visit_to_routed, routed_count, expert_bytes) =
+        let (visit_to_routed, routed_count, expert_bytes) = if external_routed {
+            let mut map_v = Vec::with_capacity(layers.len());
+            let mut count = 0usize;
+            for layer in &layers {
+                if matches!(layer.forward, crate::family::step::recipe::Forward::Routed(_)) {
+                    map_v.push(Some(count));
+                    count += 1;
+                } else {
+                    map_v.push(None);
+                }
+            }
+            let e_bytes = expert_store
+                .as_ref()
+                .map_or(1, CompactedExpertStore::mean_expert_bytes);
+            (map_v, count, e_bytes)
+        } else {
             routed_visit_map_and_expert_bytes(&layers, experts_per_layer, |name| {
                 Ok(native(weights, family, name)?.bytes() as u64)
-            })?;
+            })?
+        };
         // Skip the `cache_rows == 1` VRAM probe inside `open_planned` so telemetry initializes
         // and logs once for the served step.
         let moe_heat = match &moe {
@@ -452,28 +573,37 @@ impl<'a> LoopStep<'a> {
                     expert_bytes,
                     kv_bytes_per_cell,
                 );
-                StepMoeHeat::from_env(&ctx, family, geom)?
+                StepMoeHeat::from_env_or_gpu(&ctx, family, geom, expert_store.is_some())?
             }
             _ => None,
         };
+        // Take `expert_store` ONLY after every fallible allocation above succeeded so callers
+        // (such as `serve.rs`'s `table > 0` fallback retry) retain it across `MemoryPlan` retries.
+        let stream = ctx.stream()?;
+        let head = native(weights, family, "output.weight")?;
+        let output_norm = side(weights, family, "output_norm.weight")?;
+        let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
+        let ones_router = ctx.upload(&le_f32(&vec![1.0; 2 * h]))?;
+        let inv_freq = ctx.upload(&le_f32(&yarn_inv_freq(rope)))?;
+        let rows = prefill::open_rows(&ctx, shape, ctx.sm_count() as usize, q8_kv)?;
         Ok(Self {
-            stream: ctx.stream()?,
+            stream,
             layers,
             delta_dims: dims,
             attn_dims,
-            head: native(weights, family, "output.weight")?,
-            output_norm: side(weights, family, "output_norm.weight")?,
+            head,
+            output_norm,
             state,
-            params: ctx.upload(&[0u8; STEP_PARAMS_BYTES])?,
-            ones_router: ctx.upload(&le_f32(&vec![1.0; 2 * h]))?,
-            inv_freq: ctx.upload(&le_f32(&yarn_inv_freq(rope)))?,
+            params,
+            ones_router,
+            inv_freq,
             replay: Replay::default(),
             tail: None,
             tail_replay: Replay::default(),
             tail_vocab: 0,
             verify_spec: None,
             verify_window_active: Cell::new(false),
-            rows: prefill::open_rows(&ctx, shape, ctx.sm_count() as usize, q8_kv)?,
+            rows,
             shape: *shape,
             family,
             routing,
@@ -481,6 +611,8 @@ impl<'a> LoopStep<'a> {
             spec,
             cache_rows,
             ceiling_cells: cache_rows,
+            trained_ceiling_cells: trained_ceiling_cells.max(cache_rows),
+            expert_generation: 0,
             q8_kv,
             batched_window: sessions::step_batched_window_from_env(),
             window: None,
@@ -493,6 +625,7 @@ impl<'a> LoopStep<'a> {
             dormant,
             active_dormant_session,
             moe_heat,
+            expert_store: expert_store.take(),
             visit_to_routed,
             moe_heat_is_decode: Cell::new(false),
             dq: decode_dq(),
@@ -537,7 +670,24 @@ impl<'a> LoopStep<'a> {
     }
 
     pub(super) fn moe_heat_disables_graph(&self) -> bool {
-        self.moe_heat.as_ref().is_some_and(StepMoeHeat::disables_graph)
+        self.moe_heat
+            .as_ref()
+            .is_some_and(StepMoeHeat::disables_graph)
+            || self
+                .expert_store
+                .as_ref()
+                .is_some_and(CompactedExpertStore::disables_graph)
+    }
+
+    pub(crate) fn finish_moe_evict_mailbox_if_armed(&self) -> Result<(), EngError> {
+        let Some(store) = &self.expert_store else {
+            return Ok(());
+        };
+        if store.is_mailbox_armed() {
+            self.stream.synchronize()?;
+            store.finish_decode_after_sync(&self.stream)?;
+        }
+        Ok(())
     }
 
     pub(super) fn finish_moe_heat_step(&self, is_prefill: bool) -> Result<(), EngError> {
@@ -552,6 +702,9 @@ impl<'a> LoopStep<'a> {
         use_tail: bool,
         mut body: impl FnMut(&Self) -> Result<(), EngError>,
     ) -> Result<(), EngError> {
+        if let Some(store) = &self.expert_store {
+            store.prepare_decode_step();
+        }
         let use_graph = !self.moe_heat_disables_graph()
             && self
                 .dormant
@@ -700,18 +853,33 @@ impl<'a> LoopStep<'a> {
             (self.tail_replay, self.tail_vocab) = (Replay::default(), vocab);
         }
         self.record_tok(pos, Some(token), &[])?;
-        self.exec_decode_step(pos, true, |s| {
+        let exec_res = self.exec_decode_step(pos, true, |s| {
             let tail = s.tail.as_ref().expect("checked tail");
             let row = s.rows.core.resid[0].range(0, h * 4)?;
             tail.gather(&s.ctx, &s.stream, &s.params, row)?;
             s.visits(1, pos, None)?;
             s.head(0, s.dq)?;
             tail.pick(&s.ctx, &s.stream, &s.rows.core.logits, vocab, &s.params)
-        })?;
-        self.tail
+        });
+        if exec_res.is_err() {
+            let _ = self.finish_moe_evict_mailbox_if_armed();
+            exec_res?;
+        }
+        let picked_res = self
+            .tail
             .as_ref()
             .expect("checked tail")
-            .picked(&self.stream)
+            .picked(&self.stream);
+        let post = match (&picked_res, &self.expert_store) {
+            (Ok(_), Some(store)) if store.is_mailbox_armed() => {
+                store.finish_decode_after_sync(&self.stream)
+            }
+            (Err(_), _) => self.finish_moe_evict_mailbox_if_armed(),
+            _ => Ok(()),
+        };
+        let picked = picked_res?;
+        post?;
+        Ok(picked)
     }
 
     /// Whether the last step from a token id replayed its recorded step.
@@ -784,6 +952,227 @@ impl<'a> LoopStep<'a> {
         self.moe_heat.as_ref().map(StepMoeHeat::report)
     }
 
+    pub(crate) fn moe_evict_report(&self) -> Option<MoeEvictReport> {
+        self.expert_store.as_ref().map(CompactedExpertStore::report)
+    }
+
+    pub(crate) fn trained_ceiling_cells(&self) -> usize {
+        self.trained_ceiling_cells
+    }
+
+    pub(crate) fn moe_evict_reclaimable(&self) -> (usize, u64) {
+        self.expert_store
+            .as_ref()
+            .map_or((0, 0), CompactedExpertStore::potential_reclaimable)
+    }
+
+    pub(crate) fn has_evicted_experts(&self) -> bool {
+        self.expert_store
+            .as_ref()
+            .is_some_and(CompactedExpertStore::has_evicted)
+    }
+
+    pub(crate) fn moe_evict_staging_bytes(&self) -> u64 {
+        self.expert_store
+            .as_ref()
+            .map_or(0, CompactedExpertStore::staging_vram_bytes)
+    }
+
+    pub(crate) fn would_reclaim_for_demand(
+        &self,
+        deficit_bytes: u64,
+        prefill_active: bool,
+    ) -> bool {
+        if deficit_bytes == 0 {
+            return false;
+        }
+        let demand = MemoryPressureDemand {
+            deficit_bytes,
+            slack_bytes: 0,
+            prefill_active,
+            prefill_chunk_tokens: PREFILL_ROWS,
+            allow_cold_boot: false,
+            force_restore_all: false,
+        };
+        let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
+            return false;
+        };
+        heat.with_epoch_tracker(|tracker| !store.plan(tracker, demand).is_noop())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn would_restore_on_slack(
+        &self,
+        slack_bytes: u64,
+        prefill_active: bool,
+    ) -> bool {
+        if !self.has_evicted_experts() || slack_bytes == 0 {
+            return false;
+        }
+        let demand = MemoryPressureDemand {
+            deficit_bytes: 0,
+            slack_bytes,
+            prefill_active,
+            prefill_chunk_tokens: PREFILL_ROWS,
+            allow_cold_boot: false,
+            force_restore_all: false,
+        };
+        let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
+            return false;
+        };
+        heat.with_epoch_tracker(|tracker| !store.plan(tracker, demand).is_noop())
+            .unwrap_or(false)
+    }
+
+    /// Drops recorded graphs on this step and advances the expert generation counter so every
+    /// inactive [`LoopPart`] also drops stale graphs before replaying.
+    pub(crate) fn invalidate_expert_graphs(&mut self) {
+        self.forget_records();
+        self.expert_generation = self.expert_generation.wrapping_add(1);
+    }
+
+    /// Runs cost-bounded, demand-driven physical expert eviction when `deficit_bytes > 0`.
+    /// Returns `((unlocked_kv_cells_delta, net_reclaimed_bytes_delta), partial_err)` so callers
+    /// ALWAYS reconcile `CellPool` against any layers committed before a partial failure.
+    pub(crate) fn reclaim_experts_for_demand(
+        &mut self,
+        deficit_bytes: u64,
+        pool_free_cells: usize,
+        prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        if deficit_bytes == 0 {
+            return Ok(((0, 0), None));
+        }
+        let demand = MemoryPressureDemand {
+            deficit_bytes,
+            slack_bytes: 0,
+            prefill_active,
+            prefill_chunk_tokens: PREFILL_ROWS,
+            allow_cold_boot: false,
+            force_restore_all: false,
+        };
+        let plan = {
+            let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
+                return Ok(((0, 0), None));
+            };
+            heat.with_epoch_tracker(|tracker| store.plan(tracker, demand))
+        };
+        let Some(plan) = plan.filter(|p| !p.is_noop()) else {
+            return Ok(((0, 0), None));
+        };
+        self.invalidate_expert_graphs();
+        self.stream.synchronize()?;
+        let (Some(store), Some(heat)) = (&mut self.expert_store, &self.moe_heat) else {
+            return Ok(((0, 0), None));
+        };
+        store.record_graph_invalidation();
+        let Some(applied) =
+            heat.with_epoch_tracker(|tracker| store.apply_plan(&self.ctx, &self.stream, tracker, &plan))
+        else {
+            return Ok(((0, 0), None));
+        };
+        let (mig, partial_err) = applied?;
+        let raw_cells_delta = mig
+            .unlocked_cells_after
+            .saturating_sub(mig.unlocked_cells_before);
+        let net_delta = mig
+            .net_reclaimed_after
+            .saturating_sub(mig.net_reclaimed_before);
+        // Clamp unlocked KV cells against actual free VRAM above the runtime reserve floor AND
+        // unallocated cells already promised in `CellPool`, so `CellPool` never double-counts
+        // free VRAM or promises cells that physical VRAM cannot allocate.
+        let kv_per_cell = store.kv_bytes_per_cell().max(1);
+        let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
+        let pool_free_bytes = (pool_free_cells as u64).saturating_mul(kv_per_cell);
+        let vram_backed_cells = self
+            .ctx
+            .memory_info()
+            .ok()
+            .map(|info| {
+                let avail = (info.free as u64)
+                    .saturating_sub(floor)
+                    .saturating_sub(pool_free_bytes);
+                usize::try_from(avail / kv_per_cell).unwrap_or(usize::MAX)
+            })
+            .unwrap_or(raw_cells_delta);
+        let unlocked_delta = raw_cells_delta.min(vram_backed_cells);
+        if mig.evicted_delta > 0 {
+            let rep = store.report();
+            eprintln!(
+                "{} cuda: moe_evict evicted {} experts across {} layers (total {}/{}, net {:.1} MiB, +{unlocked_delta} KV cells, proj {:.3} ms/tok, pcie {:.1} GB/s)",
+                self.family,
+                mig.evicted_delta,
+                mig.layers_changed,
+                rep.evicted_experts,
+                rep.total_experts,
+                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                rep.projected_decode_reload_us_per_tok / 1000.0,
+                rep.observed_pcie_gb_s,
+            );
+        }
+        Ok(((unlocked_delta, net_delta), partial_err))
+    }
+
+    /// Runs hysteresis-guarded restoration when idle KV slack returns. Returns
+    /// `((cells_to_shrink, restored_bytes), partial_err)`.
+    pub(crate) fn restore_experts_on_slack(
+        &mut self,
+        slack_bytes: u64,
+        prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>), EngError> {
+        if !self.has_evicted_experts() {
+            return Ok(((0, 0), None));
+        }
+        let demand = MemoryPressureDemand {
+            deficit_bytes: 0,
+            slack_bytes,
+            prefill_active,
+            prefill_chunk_tokens: PREFILL_ROWS,
+            allow_cold_boot: false,
+            force_restore_all: false,
+        };
+        let plan = {
+            let (Some(store), Some(heat)) = (&self.expert_store, &self.moe_heat) else {
+                return Ok(((0, 0), None));
+            };
+            heat.with_epoch_tracker(|tracker| store.plan(tracker, demand))
+        };
+        let Some(plan) = plan.filter(|p| !p.is_noop()) else {
+            return Ok(((0, 0), None));
+        };
+        self.invalidate_expert_graphs();
+        self.stream.synchronize()?;
+        let (Some(store), Some(heat)) = (&mut self.expert_store, &self.moe_heat) else {
+            return Ok(((0, 0), None));
+        };
+        store.record_graph_invalidation();
+        let Some(applied) =
+            heat.with_epoch_tracker(|tracker| store.apply_plan(&self.ctx, &self.stream, tracker, &plan))
+        else {
+            return Ok(((0, 0), None));
+        };
+        let (mig, partial_err) = applied?;
+        let shrink_cells = mig
+            .unlocked_cells_before
+            .saturating_sub(mig.unlocked_cells_after);
+        let restored_bytes = mig
+            .net_reclaimed_before
+            .saturating_sub(mig.net_reclaimed_after);
+        if mig.restored_delta > 0 {
+            let rep = store.report();
+            eprintln!(
+                "{} cuda: moe_evict restored {} experts across {} layers (remaining {}/{}, net {:.1} MiB, -{shrink_cells} KV cells)",
+                self.family,
+                mig.restored_delta,
+                mig.layers_changed,
+                rep.evicted_experts,
+                rep.total_experts,
+                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+        Ok(((shrink_cells, restored_bytes), partial_err))
+    }
+
     #[cfg(test)]
     pub(crate) fn dormant_report(&self) -> Option<DormantStepReport> {
         self.dormant.as_ref().map(|d| d.report(&self.state))
@@ -796,6 +1185,7 @@ impl<'a> LoopStep<'a> {
     /// overwrites every scratch row before its first read. The fills are enqueued on the step's
     /// stream, behind a step that is still in flight.
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
+        self.finish_moe_evict_mailbox_if_armed()?;
         if let Some(d) = &self.dormant {
             d.reset(&self.ctx, &self.stream, &mut self.state)?;
             self.forget_records();
@@ -810,6 +1200,7 @@ impl<'a> LoopStep<'a> {
     /// so the new sequence has the bits it has after [`Self::reset`], and a sequence that
     /// returns to a kept state finds its rows below that position.
     pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
+        self.finish_moe_evict_mailbox_if_armed()?;
         if let Some(d) = &self.dormant {
             d.reset_running()?;
             self.forget_records();

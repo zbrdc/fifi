@@ -302,6 +302,8 @@ pub(crate) struct MoeEvictReport {
     pub(crate) physical_reloads_total: u64,
     pub(crate) physical_reload_bytes_total: u64,
     pub(crate) physical_reload_us_total: u64,
+    pub(crate) graph_invalidations_total: u64,
+    pub(crate) mailbox_decode_misses_total: u64,
 }
 
 /// Shared cost-bounded, phase-aware physical expert eviction controller.
@@ -327,6 +329,8 @@ pub(crate) struct MoeEvictController {
     physical_reloads_total: u64,
     physical_reload_bytes_total: u64,
     physical_reload_us_total: u64,
+    graph_invalidations_total: u64,
+    mailbox_decode_misses_total: u64,
 }
 
 impl MoeEvictController {
@@ -373,7 +377,54 @@ impl MoeEvictController {
             physical_reloads_total: 0,
             physical_reload_bytes_total: 0,
             physical_reload_us_total: 0,
+            graph_invalidations_total: 0,
+            mailbox_decode_misses_total: 0,
         })
+    }
+
+    pub(crate) fn kv_bytes_per_cell(&self) -> u64 {
+        self.geom.kv_bytes_per_cell
+    }
+
+    pub(crate) fn has_evicted(&self) -> bool {
+        self.gross_evicted_bytes > 0
+    }
+
+    /// Maximum additional net VRAM bytes that could still be reclaimed under the per-layer cap.
+    pub(crate) fn potential_reclaimable_bytes(&self) -> u64 {
+        if !self.cfg.enabled {
+            return 0;
+        }
+        let max_per_layer = self.max_evict_per_layer();
+        let mut max_gross = 0u64;
+        for (layer, &bytes) in self.layer_expert_bytes.iter().enumerate() {
+            max_gross = max_gross.saturating_add(bytes.saturating_mul(max_per_layer as u64));
+            let _ = layer;
+        }
+        let max_net = self.net_reclaimed_for(max_gross);
+        let cur_net = self.net_reclaimed_for(self.gross_evicted_bytes);
+        max_net.saturating_sub(cur_net)
+    }
+
+    pub(crate) fn potential_extra_kv_cells(&self) -> usize {
+        let bytes = self.potential_reclaimable_bytes();
+        let raw = bytes / self.geom.kv_bytes_per_cell.max(1);
+        let granule = self.geom.cell_granule.max(1);
+        usize::try_from((raw / granule) * granule).unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn record_graph_invalidation(&mut self) {
+        self.graph_invalidations_total = self.graph_invalidations_total.saturating_add(1);
+    }
+
+    pub(crate) fn record_mailbox_decode_miss(&mut self, served_requests: u64, busy_us: u64) {
+        if served_requests == 0 {
+            return;
+        }
+        self.mailbox_decode_misses_total = self
+            .mailbox_decode_misses_total
+            .saturating_add(served_requests);
+        self.physical_reload_us_total = self.physical_reload_us_total.saturating_add(busy_us);
     }
 
     pub(crate) fn config(&self) -> MoeEvictConfig {
@@ -896,6 +947,26 @@ impl MoeEvictController {
 
     /// Commits a previously planned migration after the physical GPU migration succeeded.
     pub(crate) fn commit_plan(&mut self, plan: &EvictPlan) {
+        self.commit_plan_inner(plan, None, 512);
+    }
+
+    /// Commits a partial subset of migrations and recomputes live decode/prefill projections from
+    /// `heat` so partial-failure commits never store stale whole-plan projections.
+    pub(crate) fn commit_plan_with_heat(
+        &mut self,
+        plan: &EvictPlan,
+        heat: &MoeHeatEpochTracker,
+        prefill_chunk_tokens: usize,
+    ) {
+        self.commit_plan_inner(plan, Some(heat), prefill_chunk_tokens);
+    }
+
+    fn commit_plan_inner(
+        &mut self,
+        plan: &EvictPlan,
+        heat: Option<&MoeHeatEpochTracker>,
+        prefill_chunk_tokens: usize,
+    ) {
         let e = self.geom.experts_per_layer;
         for m in &plan.to_evict {
             if m.layer >= self.geom.layers || m.expert >= e {
@@ -932,6 +1003,11 @@ impl MoeEvictController {
         if self.gross_evicted_bytes == 0 {
             self.projected_decode_reload_us_per_tok = 0.0;
             self.projected_prefill_bytes_per_k_tok = 0;
+        } else if let Some(h) = heat {
+            let chunk = prefill_chunk_tokens.max(1);
+            let (dec_us, pre_bytes) = self.current_evicted_totals(h, chunk);
+            self.projected_decode_reload_us_per_tok = dec_us;
+            self.projected_prefill_bytes_per_k_tok = pre_bytes;
         } else {
             self.projected_decode_reload_us_per_tok = plan.projected_decode_reload_us_per_tok;
             self.projected_prefill_bytes_per_k_tok = plan.projected_prefill_bytes_per_k_tok;
@@ -960,6 +1036,8 @@ impl MoeEvictController {
             physical_reloads_total: self.physical_reloads_total,
             physical_reload_bytes_total: self.physical_reload_bytes_total,
             physical_reload_us_total: self.physical_reload_us_total,
+            graph_invalidations_total: self.graph_invalidations_total,
+            mailbox_decode_misses_total: self.mailbox_decode_misses_total,
         }
     }
 }

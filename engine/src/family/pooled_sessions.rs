@@ -94,6 +94,51 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn ceiling_cells(&self) -> usize {
         self.context_cells()
     }
+    /// Upper bound on single-session ceiling when elastic MoE eviction grows the KV pool.
+    fn trained_ceiling_cells(&self) -> usize {
+        self.ceiling_cells()
+    }
+    /// Drops any recorded single-token CUDA graphs owned by an inactive `part`.
+    fn invalidate_part_graphs(_part: &mut Self::Part) {}
+    /// Potential additional `(kv_cells, vram_bytes)` reclaimable by physical MoE eviction.
+    fn moe_evict_reclaimable(&self) -> (usize, u64) {
+        (0, 0)
+    }
+    /// True when at least one routed MoE expert is currently physically evicted from VRAM.
+    fn has_evicted_experts(&self) -> bool {
+        false
+    }
+    /// Physical VRAM currently occupied by cold-staging banks (`0` when all layers are full).
+    fn moe_evict_staging_bytes(&self) -> u64 {
+        0
+    }
+    /// Pure pre-check returning `true` when demand-driven expert eviction has a non-empty plan.
+    fn would_reclaim_for_demand(&self, _deficit_bytes: u64, _prefill_active: bool) -> bool {
+        false
+    }
+    /// Pure pre-check returning `true` when slack restoration has a non-empty plan.
+    fn would_restore_on_slack(&self, _slack_bytes: u64, _prefill_active: bool) -> bool {
+        false
+    }
+    /// Runs cost-bounded physical expert eviction and returns
+    /// `((unlocked_kv_cells, net_bytes), partial_err)`.
+    fn reclaim_experts_for_demand(
+        &mut self,
+        _deficit_bytes: u64,
+        _pool_free_cells: usize,
+        _prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>)> {
+        Ok(((0, 0), None))
+    }
+    /// Runs hysteresis-guarded expert restoration on idle slack and returns
+    /// `((shrink_cells, restored_bytes), partial_err)`.
+    fn restore_experts_on_slack(
+        &mut self,
+        _slack_bytes: u64,
+        _prefill_active: bool,
+    ) -> Result<((usize, u64), Option<EngError>)> {
+        Ok(((0, 0), None))
+    }
     /// A zeroed part holding `cells` positions.
     fn new_part(&mut self, cells: usize) -> Result<Self::Part>;
     /// Exchanges the part the step runs with `part`.
@@ -240,6 +285,10 @@ pub(crate) struct PooledSessions<E: PartHost> {
     /// The session whose part the step runs now; `None` when the idle part runs.
     resident: Option<Rc<SeqSlot<E::Part>>>,
     pool: Arc<CellPool>,
+    /// Initial pool total at engine startup (floor for shrinking back on expert restoration).
+    base_pool_total: usize,
+    /// Upper bound on single-session ceiling (model trained context or explicit `--context-limit`).
+    max_pool_ceiling: usize,
     /// The most cells one session holds: the context the card plan chose.
     ceiling: usize,
     max_seqs: usize,
@@ -285,9 +334,11 @@ impl<E: PartHost> PooledSessions<E> {
             step.check_sessions()?;
         }
         let ceiling = step.ceiling_cells();
+        let max_pool_ceiling = step.trained_ceiling_cells().max(ceiling);
         let initial = INITIAL_CELLS.min(ceiling);
         let max_seqs = max_seqs.min(ceiling / initial.max(1));
         let pool = CellPool::new(ceiling);
+        let base_pool_total = pool.total();
         let park_telemetry = step
             .session_park_telemetry()
             .map(Arc::clone)
@@ -324,6 +375,8 @@ impl<E: PartHost> PooledSessions<E> {
                 warm_idle: Vec::new(),
                 resident: Some(Rc::clone(&slot)),
                 pool,
+                base_pool_total,
+                max_pool_ceiling,
                 ceiling,
                 max_seqs: 1,
                 single: true,
@@ -378,6 +431,8 @@ impl<E: PartHost> PooledSessions<E> {
             warm_idle: Vec::new(),
             resident: None,
             pool,
+            base_pool_total,
+            max_pool_ceiling,
             ceiling,
             max_seqs,
             single: false,
@@ -461,6 +516,94 @@ impl<E: PartHost> PooledSessions<E> {
             // name a session nothing can restore.
             self.step.discard_save();
             self.force_deactivate();
+        }
+        self.maybe_restore_experts_on_slack();
+    }
+
+    /// Drops recorded CUDA graphs on every inactive part owned by this executor before any
+    /// physical expert bank compaction or restoration mutates weight device pointers.
+    fn invalidate_all_graphs(&mut self) {
+        if let Some(idle) = self.idle.as_mut() {
+            E::invalidate_part_graphs(idle);
+        }
+        for entry in &mut self.warm_idle {
+            E::invalidate_part_graphs(&mut entry.part);
+        }
+        for weak in self.live_slots.iter().chain(&self.idle_slots) {
+            if let Some(slot) = weak.upgrade()
+                && let Some(part) = slot.inner.borrow_mut().part.as_mut()
+            {
+                E::invalidate_part_graphs(part);
+            }
+        }
+    }
+
+    fn maybe_restore_experts_on_slack(&mut self) {
+        if self.single || !self.step.has_evicted_experts() {
+            return;
+        }
+        let extra_total = self.pool.total().saturating_sub(self.base_pool_total);
+        let safe_shrink_cells = extra_total.min(self.pool.free());
+        let all_extra_free = safe_shrink_cells == extra_total;
+        let shrink_slack_bytes = self
+            .step
+            .part_bytes_at(safe_shrink_cells)
+            .saturating_sub(self.step.part_bytes_at(0));
+        let pool_free_bytes = self
+            .step
+            .part_bytes_at(self.pool.free())
+            .saturating_sub(self.step.part_bytes_at(0));
+        let staging_bytes = self.step.moe_evict_staging_bytes();
+        let usable_slack = match self.free_device_bytes() {
+            Some(free) => {
+                let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
+                let base_free_bytes = pool_free_bytes.saturating_sub(shrink_slack_bytes);
+                if all_extra_free {
+                    // No active session holds any `extra_total` cells, so a full restore can
+                    // release `cold_stages` BEFORE migrating layers back to `Full`. Do not clamp
+                    // by `shrink_slack_bytes` (which excludes `staging_reserve_bytes` and
+                    // granule/VRAM-clamp remainders); `vram_slack` already deducts `floor`,
+                    // all unallocated `base_pool_total` cells, and all live allocated KV planes.
+                    free.saturating_add(staging_bytes)
+                        .saturating_sub(floor)
+                        .saturating_sub(base_free_bytes)
+                } else {
+                    shrink_slack_bytes
+                        .min(free.saturating_sub(floor).saturating_sub(base_free_bytes))
+                }
+            }
+            None => {
+                if all_extra_free {
+                    shrink_slack_bytes.saturating_add(staging_bytes)
+                } else {
+                    shrink_slack_bytes
+                }
+            }
+        };
+        if usable_slack == 0 || !self.step.would_restore_on_slack(usable_slack, false) {
+            return;
+        }
+        self.invalidate_all_graphs();
+        match self.step.restore_experts_on_slack(usable_slack, false) {
+            Ok(((shrink_cells, _), partial_err)) => {
+                if shrink_cells > 0 {
+                    let actual_shrink = shrink_cells
+                        .min(self.pool.free())
+                        .min(self.pool.total().saturating_sub(self.base_pool_total));
+                    if actual_shrink > 0 {
+                        let _ = self.pool.shrink_total(actual_shrink);
+                        self.ceiling = self.pool.total().min(self.max_pool_ceiling);
+                        self.sync_allocated_cells();
+                    }
+                }
+                if let Some(err @ EngError::Backend { .. }) = partial_err {
+                    eprintln!("{}: expert slack restore backend fault: {err:?}", E::LABEL);
+                }
+            }
+            Err(err @ EngError::Backend { .. }) => {
+                eprintln!("{}: expert slack restore backend fault: {err:?}", E::LABEL);
+            }
+            Err(_) => {}
         }
     }
 
@@ -661,7 +804,9 @@ impl<E: PartHost> PooledSessions<E> {
         // The old planes stay until the copy ends: the card must hold both.
         if let Some(free) = self.step.free_device_bytes()
             && free < self.step.part_bytes_at(cells)
-            && (!self.warm_idle.is_empty() || self.has_reclaimable_idle_slots())
+            && (!self.warm_idle.is_empty()
+                || self.has_reclaimable_idle_slots()
+                || self.step.moe_evict_reclaimable().1 > 0)
             && let Err(err @ EngError::Backend { .. }) =
                 self.reclaim_idle_for_demand(0, self.step.part_bytes_at(cells))
         {
@@ -1216,33 +1361,70 @@ impl<E: PartHost> PooledSessions<E> {
                 }
                 self.reclaim_unparked_idle_slot(&slot)?;
             }
-            return Ok(());
-        }
-        for slot in live_idle {
-            self.reclaim_slot_resources(&slot, ParkReason::MemoryPressure)?;
-        }
-        if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
-            let under_pressure = self.refresh_pressure_gate(needed_cells, needed_bytes);
-            while !self.warm_idle.is_empty() {
-                let free_cells_short = self.pool.free() < needed_cells;
-                let free_vram_short = self
-                    .free_device_bytes()
-                    .is_some_and(|free| free < needed_bytes);
-                let gate_reclaim = under_pressure
-                    && self.pressure_gate.should_continue_reclaim(
-                        self.pool
-                            .total()
-                            .saturating_sub(self.pool.free())
-                            .saturating_add(needed_cells),
-                        self.pool.total(),
-                        self.is_vram_short(needed_bytes),
-                    );
-                if !free_cells_short && !free_vram_short && !gate_reclaim {
-                    break;
-                }
-                self.evict_one_warm_idle(0, ParkReason::MemoryPressure)?;
+        } else {
+            for slot in live_idle {
+                self.reclaim_slot_resources(&slot, ParkReason::MemoryPressure)?;
             }
-            let _ = self.refresh_pressure_gate(0, 0);
+            if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
+                let under_pressure = self.refresh_pressure_gate(needed_cells, needed_bytes);
+                while !self.warm_idle.is_empty() {
+                    let free_cells_short = self.pool.free() < needed_cells;
+                    let free_vram_short = self
+                        .free_device_bytes()
+                        .is_some_and(|free| free < needed_bytes);
+                    let gate_reclaim = under_pressure
+                        && self.pressure_gate.should_continue_reclaim(
+                            self.pool
+                                .total()
+                                .saturating_sub(self.pool.free())
+                                .saturating_add(needed_cells),
+                            self.pool.total(),
+                            self.is_vram_short(needed_bytes),
+                        );
+                    if !free_cells_short && !free_vram_short && !gate_reclaim {
+                        break;
+                    }
+                    self.evict_one_warm_idle(0, ParkReason::MemoryPressure)?;
+                }
+                let _ = self.refresh_pressure_gate(0, 0);
+            }
+        }
+
+        // Demand-driven physical MoE eviction: fires ONLY when idle reclamation leaves a genuine
+        // cell or VRAM deficit (`deficit_bytes > 0`).
+        let free_cells_short = self.pool.free() < needed_cells;
+        let free_vram_now = self.free_device_bytes();
+        let free_vram_short = free_vram_now.is_some_and(|free| free < needed_bytes);
+        if (free_cells_short || free_vram_short) && self.step.moe_evict_reclaimable().1 > 0 {
+            // Round cell deficit up to `CELL_GRANULE` because both `CellPool` leases and
+            // `MoeEvictController::net_extra_kv_cells` quantize to `CELL_GRANULE` (1024 cells).
+            let raw_cell_deficit = needed_cells.saturating_sub(self.pool.free());
+            let cell_deficit = raw_cell_deficit
+                .div_ceil(crate::family::cell_pool::CELL_GRANULE)
+                .saturating_mul(crate::family::cell_pool::CELL_GRANULE);
+            let cell_deficit_bytes = self
+                .step
+                .part_bytes_at(cell_deficit)
+                .saturating_sub(self.step.part_bytes_at(0));
+            let vram_deficit_bytes =
+                free_vram_now.map_or(0, |free| needed_bytes.saturating_sub(free));
+            let deficit_bytes = cell_deficit_bytes.max(vram_deficit_bytes);
+            if deficit_bytes > 0 && self.step.would_reclaim_for_demand(deficit_bytes, false) {
+                self.invalidate_all_graphs();
+                let ((unlocked_cells, _net_bytes), partial_err) = self
+                    .step
+                    .reclaim_experts_for_demand(deficit_bytes, self.pool.free(), false)?;
+                if unlocked_cells > 0 {
+                    self.pool.grow_total(unlocked_cells);
+                    self.ceiling = self.pool.total().min(self.max_pool_ceiling);
+                    self.sync_allocated_cells();
+                }
+                if let Some(err) = partial_err
+                    && (matches!(err, EngError::Backend { .. }) || unlocked_cells == 0)
+                {
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
@@ -1866,12 +2048,45 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         // A dropped session's cells come back at the next admission.
         let initial = INITIAL_CELLS.min(self.ceiling);
         let (reclaim_cells, reclaim_vram) = self.reclaimable_idle_slots();
-        if self.pool.free().saturating_add(reclaim_cells) < initial && !self.orphaned() {
+        let base_cells_ok =
+            self.pool.free().saturating_add(reclaim_cells) >= initial || self.orphaned();
+        let per_session = self.step.part_bytes_at(initial);
+        let need_vram = per_session.saturating_mul(2);
+        let base_vram_ok = self
+            .free_device_bytes()
+            .is_none_or(|free| free.saturating_add(reclaim_vram) >= need_vram);
+        if base_cells_ok && base_vram_ok {
+            return true;
+        }
+        let (evict_cells, evict_vram) = self.step.moe_evict_reclaimable();
+        if evict_cells == 0 && evict_vram == 0 {
             return false;
         }
-        let per_session = self.step.part_bytes_at(initial);
-        self.free_device_bytes()
-            .is_none_or(|free| free.saturating_add(reclaim_vram) >= per_session.saturating_mul(2))
+        let cells_ok = self
+            .pool
+            .free()
+            .saturating_add(reclaim_cells)
+            .saturating_add(evict_cells)
+            >= initial
+            || self.orphaned();
+        let vram_ok = self.free_device_bytes().is_none_or(|free| {
+            free.saturating_add(reclaim_vram)
+                .saturating_add(evict_vram)
+                >= need_vram
+        });
+        if !cells_ok || !vram_ok {
+            return false;
+        }
+        let cell_deficit = initial.saturating_sub(self.pool.free().saturating_add(reclaim_cells));
+        let cell_deficit_bytes = self
+            .step
+            .part_bytes_at(cell_deficit)
+            .saturating_sub(self.step.part_bytes_at(0));
+        let vram_deficit_bytes = self.free_device_bytes().map_or(0, |free| {
+            need_vram.saturating_sub(free.saturating_add(reclaim_vram))
+        });
+        let deficit_bytes = cell_deficit_bytes.max(vram_deficit_bytes);
+        self.step.would_reclaim_for_demand(deficit_bytes, false)
     }
 
     /// Prefix entries live in host memory and the sessions on the device: dropping an entry does
@@ -1940,7 +2155,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         }
         let warm_cells: usize = self.warm_idle.iter().map(|e| e.lease.cells()).sum();
         let idle_cells = self.idle_slot_cells_excluding(&st.slot);
-        let room = CellRoom {
+        let mut room = CellRoom {
             reachable: st
                 .slot
                 .inner
@@ -1956,6 +2171,34 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             prompt: prompt_tokens,
             completion: Some(admission_room(completion_limit)),
         };
+        // If current reachable cells (or current ceiling) cannot fit the request and physical MoE
+        // eviction can unlock additional KV cells, run demand-driven eviction BEFORE
+        // `session_cells_or_queue` refuses the request.
+        let min_needed = request.prompt.saturating_add(1);
+        if !self.single
+            && (room.reachable < min_needed || room.ceiling < min_needed)
+            && self.step.moe_evict_reclaimable().0 > 0
+        {
+            let held = st.slot.inner.borrow().lease.cells();
+            let target = request
+                .prompt
+                .saturating_add(request.completion.map_or(1, |c| c as usize))
+                .min(self.max_pool_ceiling);
+            let need_more = target.saturating_sub(held);
+            let need_bytes = self.step.part_bytes_at(target);
+            self.reclaim_idle_for_demand(need_more, need_bytes)?;
+            let warm_cells_now: usize = self.warm_idle.iter().map(|e| e.lease.cells()).sum();
+            let idle_cells_now = self.idle_slot_cells_excluding(&st.slot);
+            room.reachable = st
+                .slot
+                .inner
+                .borrow()
+                .lease
+                .reachable()
+                .saturating_add(warm_cells_now)
+                .saturating_add(idle_cells_now);
+            room.ceiling = self.ceiling;
+        }
         let cells = self.map_alloc_err(session_cells_or_queue(request, room))?;
         if self.effective_park_mode() == SessionParkMode::Auto
             && !self.single
@@ -2086,6 +2329,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 let _ = self.evict_one_warm_idle(idx, ParkReason::IdleTurnEnd);
             }
         }
+        self.maybe_restore_experts_on_slack();
     }
 
     fn background_drain(&mut self) {
@@ -2102,6 +2346,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
 
     fn moe_heat_report(&self) -> Option<crate::family::mem::moe_heat::MoeHeatReport> {
         ExecutorOps::moe_heat_report(&self.step)
+    }
+
+    fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
+        ExecutorOps::moe_evict_report(&self.step)
     }
 
     fn save_prefix(
@@ -2511,6 +2759,7 @@ mod tests {
     struct FakePart {
         cells: usize,
         fed: usize,
+        graph_invalidations: usize,
     }
 
     /// A host with no device: the step runs one part, and a batched step draws `next_of`.
@@ -2539,6 +2788,9 @@ mod tests {
         fail_anchor_plan: bool,
         anchors: Vec<(Vec<u32>, AnchorKind)>,
         telemetry: Option<Arc<SessionParkTelemetry>>,
+        evict_max_cells: usize,
+        evicted_cells: usize,
+        evict_trained_ceiling: Option<usize>,
     }
 
     impl Fake {
@@ -2548,6 +2800,7 @@ mod tests {
                 running: FakePart {
                     cells: POOL,
                     fed: 0,
+                    graph_invalidations: 0,
                 },
                 batches: Vec::new(),
                 fail_save_on: None,
@@ -2563,6 +2816,9 @@ mod tests {
                 fail_anchor_plan: false,
                 anchors: Vec::new(),
                 telemetry: None,
+                evict_max_cells: 0,
+                evicted_cells: 0,
+                evict_trained_ceiling: None,
             }
         }
 
@@ -2668,8 +2924,65 @@ mod tests {
             self.running.cells
         }
 
+        fn trained_ceiling_cells(&self) -> usize {
+            self.evict_trained_ceiling.unwrap_or(self.running.cells)
+        }
+
+        fn invalidate_part_graphs(part: &mut FakePart) {
+            part.graph_invalidations += 1;
+        }
+
+        fn moe_evict_reclaimable(&self) -> (usize, u64) {
+            let rem = self.evict_max_cells.saturating_sub(self.evicted_cells);
+            (rem, rem as u64)
+        }
+
+        fn has_evicted_experts(&self) -> bool {
+            self.evicted_cells > 0
+        }
+
+        fn would_reclaim_for_demand(&self, deficit_bytes: u64, _prefill_active: bool) -> bool {
+            deficit_bytes > 0 && self.evicted_cells < self.evict_max_cells
+        }
+
+        fn would_restore_on_slack(&self, slack_bytes: u64, _prefill_active: bool) -> bool {
+            self.evicted_cells > 0 && slack_bytes >= 1024
+        }
+
+        fn reclaim_experts_for_demand(
+            &mut self,
+            deficit_bytes: u64,
+            _pool_free_cells: usize,
+            _prefill_active: bool,
+        ) -> Result<((usize, u64), Option<EngError>)> {
+            let avail = self.evict_max_cells.saturating_sub(self.evicted_cells);
+            let want = (deficit_bytes as usize).min(avail);
+            self.evicted_cells += want;
+            if want > 0 {
+                self.running.graph_invalidations += 1;
+            }
+            Ok(((want, want as u64), None))
+        }
+
+        fn restore_experts_on_slack(
+            &mut self,
+            slack_bytes: u64,
+            _prefill_active: bool,
+        ) -> Result<((usize, u64), Option<EngError>)> {
+            let give_back = (slack_bytes as usize).min(self.evicted_cells);
+            self.evicted_cells -= give_back;
+            if give_back > 0 {
+                self.running.graph_invalidations += 1;
+            }
+            Ok(((give_back, give_back as u64), None))
+        }
+
         fn new_part(&mut self, cells: usize) -> Result<FakePart> {
-            Ok(FakePart { cells, fed: 0 })
+            Ok(FakePart {
+                cells,
+                fed: 0,
+                graph_invalidations: 0,
+            })
         }
 
         fn swap_part(&mut self, part: &mut FakePart) {
@@ -4190,5 +4503,436 @@ mod tests {
             .expect("s2 cancel");
         assert_eq!(engine.session_lease_cells(&s2), 0);
         assert!(!engine.session_has_part(&s2));
+    }
+
+    #[test]
+    fn elastic_moe_eviction_grows_pool_invalidates_graphs_and_restores_on_slack() {
+        let mut step = Fake::new(false);
+        step.evict_max_cells = 32_768;
+        step.evict_trained_ceiling = Some(POOL + 32_768);
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        let base_total = engine.pool.total();
+        assert_eq!(base_total, POOL);
+        assert_eq!(engine.step.evicted_cells, 0);
+
+        // 1. Comfortable demand within base pool -> 0 experts evicted (strictly demand-driven).
+        engine
+            .reset_for_request(&mut s1, 40_000, Some(4), false)
+            .expect("s1 fits base");
+        let mut s2 = engine.new_session().expect("s2 admitted");
+        engine
+            .reset_for_request(&mut s2, 20_000, Some(4), false)
+            .expect("s2 fits base (s1 now inactive in live_slots, s2 resident in step)");
+        assert_eq!(engine.step.evicted_cells, 0);
+        assert_eq!(engine.pool.total(), base_total);
+
+        // 2. Concurrent s3 pushes total demand past base pool -> triggers expert eviction,
+        // invalidates BOTH inactive s1 (in live_slots) AND resident s2 (in step), and grows CellPool!
+        let mut s3 = engine.new_session().expect("s3 admitted");
+        engine
+            .reset_for_request(&mut s3, 70_000, Some(4), false)
+            .expect("s3 triggers elastic pool growth via expert eviction");
+        assert!(
+            engine.step.evicted_cells > 0,
+            "pressure above base pool must trigger physical expert eviction"
+        );
+        assert!(
+            engine.pool.total() > base_total,
+            "CellPool total must expand after expert eviction"
+        );
+        // Inactive s1 (in live_slots) AND formerly-resident s2 (swapped out when s3 activated)
+        // both had their captured graphs invalidated before bank compaction.
+        let s1_inval = s1
+            .slot
+            .inner
+            .borrow()
+            .part
+            .as_ref()
+            .expect("s1 inactive part")
+            .graph_invalidations;
+        let s2_inval = s2
+            .slot
+            .inner
+            .borrow()
+            .part
+            .as_ref()
+            .expect("s2 inactive part")
+            .graph_invalidations;
+        assert!(
+            s1_inval >= 1 && s2_inval >= 1,
+            "both inactive and active session part graphs must be invalidated before bank mutation (s1={s1_inval}, s2={s2_inval})"
+        );
+
+        // 3. Drop s3 (returning its cells) -> background slack restoration shrinks pool back to base!
+        drop(s3);
+        engine.reclaim();
+        ExecutorOps::background_step(&mut engine);
+        assert_eq!(
+            engine.step.evicted_cells, 0,
+            "slack restoration must restore evicted experts once burst finishes"
+        );
+        assert_eq!(
+            engine.pool.total(),
+            base_total,
+            "CellPool total must contract back to base after full restoration"
+        );
+    }
+
+    #[test]
+    fn elastic_moe_eviction_with_real_controller_and_staging_reserve_restores_to_zero() {
+        use crate::family::mem::moe_evict::{
+            MemoryPressureDemand, MoeEvictConfig, MoeEvictController,
+        };
+        use crate::family::mem::moe_heat::{MoeHeatConfig, MoeHeatEpochTracker, MoeHeatGeometry, MoeHeatMode};
+
+        const KV_PER_CELL: u64 = 10_880;
+        const STAGING_RESERVE: u64 = 64 << 20;
+        const LAYERS: usize = 8;
+        const EXPERTS: usize = 64;
+        const TOP_K: usize = 8;
+        const EXPERT_BYTES: u64 = 2 << 20; // 2 MiB/expert -> 1024 MiB total experts
+
+        struct RealControllerHost {
+            running: FakePart,
+            controller: MoeEvictController,
+            heat: MoeHeatEpochTracker,
+            live_parts_cells: Rc<std::cell::Cell<usize>>,
+            base_vram_free_at_zero_kv: u64,
+            trained_ceiling: usize,
+        }
+
+        impl RealControllerHost {
+            fn live_staging_bytes(&self) -> u64 {
+                if self.controller.has_evicted() {
+                    STAGING_RESERVE
+                } else {
+                    0
+                }
+            }
+        }
+
+        impl TokenStepper for RealControllerHost {
+            const OPERATION: &'static str = "real_evict_fake";
+            fn feed(&mut self, _token: u32) -> Result<()> {
+                self.running.fed += 1;
+                Ok(())
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
+                self.running.fed += 1;
+                let mut row = vec![0.0; VOCAB];
+                row[next_of(token) as usize] = 4.0;
+                Ok(row)
+            }
+            fn fed(&self) -> usize {
+                self.running.fed
+            }
+            fn reset(&mut self) -> Result<()> {
+                self.running.fed = 0;
+                Ok(())
+            }
+        }
+
+        impl ExecutorOps for RealControllerHost {
+            type Session = DecodeSession;
+            fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
+                st.history()
+            }
+            fn reset(&mut self, st: &mut DecodeSession) -> Result<()> {
+                st.reset(self)
+            }
+            fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<()> {
+                let cells = self.running.cells;
+                st.prefill(self, toks, cells)
+            }
+            fn decode(
+                &mut self,
+                st: &mut DecodeSession,
+                generation: &mut GenerationState,
+            ) -> Result<DecodeBatch> {
+                let limits = Limits {
+                    eos: &[EOS],
+                    sampler_vocab: VOCAB,
+                    context_limit: self.running.cells,
+                };
+                st.decode(self, generation, &limits)
+            }
+            fn boundary(&mut self, _st: &mut DecodeSession) {}
+            fn save_prefix(&mut self, _st: &DecodeSession, _key: &[u32], _kind: SaveKind) -> Result<bool> {
+                Ok(false)
+            }
+            fn restore_prefix(&mut self, _st: &mut DecodeSession, _prompt: &[u32]) -> Result<usize> {
+                Ok(0)
+            }
+        }
+
+        struct TrackedPart {
+            cells: usize,
+            fed: usize,
+            tracker: Rc<std::cell::Cell<usize>>,
+        }
+
+        impl TrackedPart {
+            fn new(cells: usize, tracker: Rc<std::cell::Cell<usize>>) -> Self {
+                tracker.set(tracker.get().saturating_add(cells));
+                Self {
+                    cells,
+                    fed: 0,
+                    tracker,
+                }
+            }
+        }
+
+        impl Drop for TrackedPart {
+            fn drop(&mut self) {
+                self.tracker.set(self.tracker.get().saturating_sub(self.cells));
+            }
+        }
+
+        impl PartHost for RealControllerHost {
+            type Part = TrackedPart;
+            const LABEL: &'static str = "real_evict_fake";
+
+            fn check_sessions(&self) -> Result<()> {
+                Ok(())
+            }
+            fn context_cells(&self) -> usize {
+                self.running.cells
+            }
+            fn trained_ceiling_cells(&self) -> usize {
+                self.trained_ceiling
+            }
+            fn moe_evict_reclaimable(&self) -> (usize, u64) {
+                (
+                    self.controller.potential_extra_kv_cells(),
+                    self.controller.potential_reclaimable_bytes(),
+                )
+            }
+            fn has_evicted_experts(&self) -> bool {
+                self.controller.has_evicted()
+            }
+            fn moe_evict_staging_bytes(&self) -> u64 {
+                self.live_staging_bytes()
+            }
+            fn would_reclaim_for_demand(&self, deficit_bytes: u64, prefill_active: bool) -> bool {
+                let plan = self.controller.plan(
+                    &self.heat,
+                    MemoryPressureDemand {
+                        deficit_bytes,
+                        prefill_active,
+                        ..Default::default()
+                    },
+                );
+                !plan.is_noop()
+            }
+            fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
+                let plan = self.controller.plan(
+                    &self.heat,
+                    MemoryPressureDemand {
+                        slack_bytes,
+                        prefill_active,
+                        ..Default::default()
+                    },
+                );
+                !plan.is_noop()
+            }
+            fn reclaim_experts_for_demand(
+                &mut self,
+                deficit_bytes: u64,
+                pool_free_cells: usize,
+                prefill_active: bool,
+            ) -> Result<((usize, u64), Option<EngError>)> {
+                let before = self.controller.report();
+                let plan = self.controller.plan(
+                    &self.heat,
+                    MemoryPressureDemand {
+                        deficit_bytes,
+                        prefill_active,
+                        ..Default::default()
+                    },
+                );
+                if plan.is_noop() {
+                    return Ok(((0, 0), None));
+                }
+                self.controller.commit_plan_with_heat(&plan, &self.heat, 512);
+                let after = self.controller.report();
+                let raw_delta = (after.net_extra_kv_cells as usize)
+                    .saturating_sub(before.net_extra_kv_cells as usize);
+                let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
+                let avail = self
+                    .free_device_bytes()
+                    .unwrap_or(0)
+                    .saturating_sub(floor)
+                    .saturating_sub((pool_free_cells as u64).saturating_mul(KV_PER_CELL));
+                let vram_backed = usize::try_from(avail / KV_PER_CELL).unwrap_or(usize::MAX);
+                let unlocked = raw_delta.min(vram_backed);
+                Ok((
+                    (unlocked, after.net_reclaimed_bytes.saturating_sub(before.net_reclaimed_bytes)),
+                    None,
+                ))
+            }
+            fn restore_experts_on_slack(
+                &mut self,
+                slack_bytes: u64,
+                prefill_active: bool,
+            ) -> Result<((usize, u64), Option<EngError>)> {
+                let before = self.controller.report();
+                let plan = self.controller.plan(
+                    &self.heat,
+                    MemoryPressureDemand {
+                        slack_bytes,
+                        prefill_active,
+                        ..Default::default()
+                    },
+                );
+                if plan.is_noop() {
+                    return Ok(((0, 0), None));
+                }
+                self.controller.commit_plan_with_heat(&plan, &self.heat, 512);
+                let after = self.controller.report();
+                let shrink = (before.net_extra_kv_cells as usize)
+                    .saturating_sub(after.net_extra_kv_cells as usize);
+                let restored = before
+                    .net_reclaimed_bytes
+                    .saturating_sub(after.net_reclaimed_bytes);
+                Ok(((shrink, restored), None))
+            }
+            fn new_part(&mut self, cells: usize) -> Result<TrackedPart> {
+                Ok(TrackedPart::new(cells, Rc::clone(&self.live_parts_cells)))
+            }
+            fn swap_part(&mut self, part: &mut TrackedPart) {
+                std::mem::swap(&mut self.running.cells, &mut part.cells);
+                std::mem::swap(&mut self.running.fed, &mut part.fed);
+            }
+            fn grow_part(&mut self, part: &mut TrackedPart, cells: usize) -> Result<()> {
+                let cur = self.live_parts_cells.get();
+                self.live_parts_cells
+                    .set(cur.saturating_sub(part.cells).saturating_add(cells));
+                part.cells = cells;
+                Ok(())
+            }
+            fn part_cells(part: &TrackedPart) -> usize {
+                part.cells
+            }
+            fn part_fed(part: &TrackedPart) -> usize {
+                part.fed
+            }
+            fn part_bytes_at(&self, cells: usize) -> u64 {
+                (cells as u64).saturating_mul(KV_PER_CELL)
+            }
+            fn free_device_bytes(&self) -> Option<u64> {
+                let allocated_kv = (self.live_parts_cells.get() as u64).saturating_mul(KV_PER_CELL);
+                let gross_evicted = self.controller.report().gross_evicted_bytes;
+                let staging = self.live_staging_bytes();
+                Some(
+                    self.base_vram_free_at_zero_kv
+                        .saturating_sub(allocated_kv)
+                        .saturating_add(gross_evicted)
+                        .saturating_sub(staging),
+                )
+            }
+            fn eos_ids(&self) -> Arc<[u32]> {
+                Arc::from([EOS])
+            }
+            fn sampler_vocab(&self) -> usize {
+                VOCAB
+            }
+            fn embedding_rows(&self) -> usize {
+                VOCAB
+            }
+        }
+
+        let geom = MoeHeatGeometry::with_default_granule(
+            LAYERS,
+            EXPERTS,
+            TOP_K,
+            EXPERT_BYTES,
+            KV_PER_CELL,
+        );
+        let mut heat = MoeHeatEpochTracker::new(
+            geom,
+            MoeHeatConfig {
+                mode: MoeHeatMode::Gpu,
+                staging_reserve_bytes: STAGING_RESERVE,
+                ..MoeHeatConfig::default()
+            },
+        )
+        .expect("heat");
+        // Make experts 0..16 hot and 16..64 cold across all 8 layers.
+        let mut dec = vec![0u32; LAYERS * EXPERTS];
+        for l in 0..LAYERS {
+            dec[l * EXPERTS..l * EXPERTS + 16].fill(100);
+        }
+        heat.ingest_epoch_deltas(&dec, &[0u32; LAYERS * EXPERTS]);
+
+        // Use real production defaults: `staging_reserve_bytes = 64 MiB`, `restore_headroom_ratio = 1.5`!
+        let cfg = MoeEvictConfig {
+            enabled: true,
+            staging_reserve_bytes: STAGING_RESERVE,
+            restore_headroom_ratio: 1.5,
+            min_epochs_before_evict: 1,
+            min_evict_dwell_epochs: 0,
+            min_resident_dwell_epochs: 0,
+            max_evict_pct: 25,
+            ..MoeEvictConfig::default()
+        };
+        let controller = MoeEvictController::new(geom, cfg).expect("controller");
+        // Exact tight-VRAM budget: `floor + (POOL + INITIAL_CELLS) * KV_PER_CELL` (base pool +
+        // the step's idle part, zero spare VRAM above base!).
+        let base_vram_free = crate::family::mem::DEVICE
+            .runtime_overhead_floor
+            .saturating_add(((POOL + INITIAL_CELLS) as u64).saturating_mul(KV_PER_CELL));
+        let host = RealControllerHost {
+            running: FakePart {
+                cells: POOL,
+                fed: 0,
+                graph_invalidations: 0,
+            },
+            controller,
+            heat,
+            live_parts_cells: Rc::new(std::cell::Cell::new(0)),
+            base_vram_free_at_zero_kv: base_vram_free,
+            trained_ceiling: POOL + 32_768,
+        };
+        let (mut engine, mut s1) =
+            PooledSessions::new(host, DecodeSession::default(), 4, false).expect("engine");
+        let base_total = engine.pool.total();
+
+        // Trigger demand-driven eviction with real 64 MiB staging reserve.
+        engine
+            .reset_for_request(&mut s1, 50_000, Some(4), false)
+            .expect("s1 fits base");
+        let mut s2 = engine.new_session().expect("s2");
+        engine
+            .reset_for_request(&mut s2, 70_000, Some(4), false)
+            .expect("s2 triggers real controller eviction");
+        let rep_evicted = engine.step.controller.report();
+        assert!(
+            rep_evicted.evicted_experts > 0
+                && rep_evicted.gross_evicted_bytes > STAGING_RESERVE
+                && engine.pool.total() > base_total,
+            "pressure above base pool must evict >64 MiB and expand CellPool (rep={rep_evicted:?})"
+        );
+
+        // Drop s2 so all extra cells are free -> slack restoration MUST reach 0 evicted experts
+        // and shrink CellPool back to `base_total` without stranding the last >64 MiB!
+        drop(s2);
+        engine.reclaim();
+        ExecutorOps::background_step(&mut engine);
+        let rep_restored = engine.step.controller.report();
+        assert_eq!(
+            rep_restored.evicted_experts, 0,
+            "all evicted experts must restore cleanly to Full (0 evicted) once burst ends; got {rep_restored:?}"
+        );
+        assert_eq!(
+            engine.step.live_staging_bytes(),
+            0,
+            "cold staging VRAM must be released once all layers are Full"
+        );
+        assert_eq!(
+            engine.pool.total(),
+            base_total,
+            "CellPool total must return exactly to base_total after full restoration"
+        );
     }
 }
