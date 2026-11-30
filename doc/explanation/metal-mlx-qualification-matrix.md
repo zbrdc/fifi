@@ -2,12 +2,12 @@
 
 This document consolidates the live HTTP serving (`enginesrv`) and out-of-band `IOReport` energy qualification measurements for the unified native Metal backend (`family/step` + shared `kernels/metal`) on Apple Silicon, compared against the existing MLX serving path.
 
-All native Metal serving opt-in switches (`FIFI_Q36_METAL`, `FIFI_MELLUM_METAL`, `FIFI_INKLING2_MINI_METAL`) remain **default-OFF** on `main` pending an explicit default-flip decision. MLX remains the default fallback on macOS builds.
+On `main`, **Qwen3.6-35B-A3B routed MoE GGUF** (`context_limit <= 262,144`) is **default-ON** (`44a27319d`) on the qualified Apple M4 Max profile (`MTLDevice.name` contains `"M4 Max"` and `recommendedMaxWorkingSetSize >= 28 GiB`), with explicit MLX rollback via `FIFI_Q36_METAL=0`. Qwen3.6 512K/YaRN, other Apple Silicon SKUs, MLX-only checkpoints, dense Qwen3.8, Mellum 2.1 (`FIFI_MELLUM_METAL=1`), and Inkling 2 Mini (`FIFI_INKLING2_MINI_METAL=1`) remain **default-OFF** (explicit opt-in) with MLX as the default fallback on macOS builds.
 
 ## Hardware, Build, and Measurement Method
 
 - **Host:** 32-GPU-core Apple M4 Max, 36 GiB unified memory (`MTLDevice.recommendedMaxWorkingSetSize = 31.0 GiB`, measured FP16/FP32 `simdgroup_multiply_accumulate` hardware roofline `12.76 TFLOP/s`), macOS 26.5.2.
-- **Architecture:** Shared `family/step` runner (`MetalStepRunner` + `MetalTokenStepper`) over shared `kernels/metal` (`attn_prefill_dsplit_q16_d128` for `d=128`, `attn_prefill_dsplit_q8_d256` for `d=256`, 64/128-split FlashDecoding, zero-copy `mmap` GGUF weights) and shared `SerialDecode` executor with optional warm prefix reuse. Inkling 2 Mini currently runs through `CpuForward::enable_metal` (Metal zero-copy projections + CPU attention/routing, `prefill_rows = 1`).
+- **Architecture:** Shared `family/step` runner (`MetalStepRunner` + `MetalTokenStepper`) over shared `kernels/metal` (`attn_prefill_dsplit_q16_d128` for `d=128`, `attn_prefill_dsplit_q8_d256` for `d=256`, 64/128-split FlashDecoding, zero-copy `mmap` GGUF weights) and shared `SerialDecode` executor with optional warm prefix reuse. Inkling 2 Mini uses `CpuForward::enable_metal` with 48 persistent Metal F16 relative-attention KV rings (`kernels/metal/resident/relative_attention`) and visit-major grouped Metal prefill (`prefill_metal_grouped`, `chunk = 64`).
 - **Telemetry:** Out-of-band `IOReport` GPU/CPU/DRAM/total energy integration and `proc_pid_rusage` (`phys_footprint`) sampled alongside live streaming SSE requests against `/v1/chat/completions` and `/v1/completions`.
 - **Memory Accounting Note:** Both `metal_live_mib` (all resident Metal buffers including zero-copy `mmap` weights, KV cache, and scratch) and `phys_footprint` (`proc_pid_rusage`, which excludes clean file-backed `mmap` pages) are reported separately.
 
@@ -17,10 +17,18 @@ Merged, measured, qualified, and enabled-by-default are tracked as separate stat
 
 | Family / Feature | Env Flag | Merged on `main` | Measured in Live Serve | Qualified | Enabled by Default |
 | --- | --- | --- | --- | --- | --- |
-| Qwen3.6-35B-A3B (`qwen3_6_35b_a3b`) — 4K–250K + warm restore + FA2 | `FIFI_Q36_METAL=1` | Yes (`5de6a87c8`, `1f6d70795`, `12a884c5d`, `4eba3a066`, `028286ce4`) | Yes (4K, 32K, 128K, 250K, concurrent, cancel) | Yes (M4 Max 36 GiB, Q4_K_M; broader SKU & quality suite pending) | No (default-OFF) |
-| Qwen3.6-35B-A3B — 512K YaRN (`factor=2.0`) | `FIFI_Q36_METAL=1`, `FIFI_STEP_YARN_FACTOR=2.0` | Yes (`12a884c5d`, `028286ce4`) | Yes (493K cold + 494K warm T2) | Partial (cold needle exact; warm T2 reused 99.6% but hit 64-tok cap mid-think; single-needle only) | No (default-OFF) |
-| Mellum 2.1 (`mellum2_1`, 12B-A2.5B-Thinking-Q8_0) | `FIFI_MELLUM_METAL=1` | Yes (`3a0fbda87`) | Yes (short, 4K cold, 4K warm T2) | Partial (4K cold/warm + greedy parity verified; long-context & concurrency pending) | No (default-OFF) |
-| Inkling 2 Mini (`inkling2_mini`, safetensors) | `FIFI_INKLING2_MINI_METAL=1` | Yes (`3a0fbda87`) | Yes (short, 505-tok cold) | No (functional parity & needle pass; hybrid single-row CPU-attention path too slow for default) | No (default-OFF) |
+| Qwen3.6-35B-A3B (`qwen3_6_35b_a3b`) — `<= 262,144` routed MoE GGUF | `FIFI_Q36_METAL` (`0` = MLX rollback) | Yes (`5de6a87c8`, `1f6d70795`, `12a884c5d`, `4eba3a066`, `028286ce4`, `44a27319d`) | Yes (4K, 32K, 128K, 250K, concurrent, cancel, rollback) | Yes (M4 Max `>= 28 GiB` working set, Q4_K_M; broader SKU & quality suite pending) | **Yes** (`44a27319d`, qualified M4 Max `<= 262,144` only; `FIFI_Q36_METAL=0` rolls back to MLX) |
+| Qwen3.6-35B-A3B — 512K YaRN (`factor=2.0`) | `FIFI_Q36_METAL=1`, `FIFI_STEP_YARN_FACTOR=2.0` | Yes (`12a884c5d`, `028286ce4`) | Yes (493K cold + 494K warm T2) | Partial (cold needle exact; warm T2 reused 99.6% but hit 64-tok cap mid-think; single-needle only) | No (default-OFF; explicit opt-in) |
+| Mellum 2.1 (`mellum2_1`, 12B-A2.5B-Thinking-Q8_0) | `FIFI_MELLUM_METAL=1` | Yes (`3a0fbda87`) | Yes (short, 4K cold/warm, concurrent burst, cancel, 32K cold/warm) | Yes (M4 Max 36 GiB: 4K + 32K cold/warm, concurrency, cancellation, greedy parity, needles) | No (default-OFF; awaiting explicit approval) |
+| Inkling 2 Mini (`inkling2_mini`, safetensors) | `FIFI_INKLING2_MINI_METAL=1` | Yes (`3a0fbda87`, `92b65ebef`) | Yes (short, ~500-tok, 2K cold, raw `/v1/completions`) | Partial (100% greedy & needle parity; `4.54×` prefill and `1.69×` decode speedup via Metal rings + grouped prefill; further decode tuning pending) | No (default-OFF) |
+
+### Default-On Verification (`44a27319d`, M4 Max)
+
+Live verification on M4 Max confirmed all four selection rules:
+- Unset `FIFI_Q36_METAL` on Qwen3.6 routed MoE GGUF at `context_limit = 32,768` auto-selected native Metal (`selection=default-on`, `0.34 s` warm load).
+- `FIFI_Q36_METAL=0` logged explicit rollback and entered the MLX backend.
+- Unset `FIFI_Q36_METAL` at `context_limit = 524,288` did not auto-promote to Metal.
+- MLX-only checkpoints stayed on MLX by default.
 
 ## Qwen3.6-35B-A3B: 4K Performance, Decode Tail, and Concurrency vs MLX
 
@@ -54,13 +62,19 @@ All long-context runs used Qwen3.6-35B-A3B Q4_K_M over live HTTP `/v1/chat/compl
 | 4K | 4,056 | 3.577 (`c1024`) | **3.100** | **1.15×** | 1,146.3 → **1,308.4** (+14.1%) | 35.98 / 38.71 | 76.72 | 13.05 / 13.15 / 13.17 | — | Exact |
 | 32K | 32,631 | 50.50 | **34.26** | **1.47×** | 646.2 → **952.5** (+47.4%) | 49.62 / 53.86 (−11.4% total) | 65.17 | 15.37 / 15.46 / 15.47 | 6.252 (pre) | Exact |
 | 128K | 130,507 | 536.63 | **283.81** | **1.89×** | 243.4 → **459.8** (+88.9%) | 102.15 / 122.44 (−12.7% total) | 39.27 | 27.09 / 27.18 / 27.21 | 6.264 (pre) | Exact |
-| 250K | 248,188 | 1,802.78 | **905.04** | **1.99×** | 138.2 → **274.2** (+98.4%) | 160.02 / 199.61 (−15.9% total) | 23.62 | 42.40 / 84.35 / 85.29 | 11.238 (`512K` alloc) | Exact (~100K back) |
-| **512K (YaRN 2×)** | **493,436** | — | **3,307.58** | — | **149.2** | **283.47 / 367.79** | **13.39** | **74.79 / 75.92 / 149.95** | **11.099** | **Exact (~197K back)** |
+| 250K | 248,188 | 1,802.78 | **905.04** | **1.99×** | 138.2 → **274.2** (+98.4%) | 160.02 / 199.61 (−15.9% total) | 23.62 | 42.40 / 84.35 / 85.29* | 11.238 (`512K` alloc) | Exact (~100K back) |
+| **512K (YaRN 2×)** | **493,436** | — | **3,307.58** | — | **149.2** | **283.47 / 367.79** | **13.39** | **74.79 / 75.92 / 149.95*** | **11.099** | **Exact (~197K back)** |
+
+### Root Cause of `2×`–`3×` SSE P99 Intervals on `/v1/chat/completions` (`*`)
+
+The exact `2×`–`3×` P99 SSE intervals observed on `/v1/chat/completions` at 250K (`85.29 ms` vs `42.40 ms` P50), 512K (`149.95 ms` vs `74.79 ms` P50), and Mellum 2.1 (`29.09 ms` vs `9.63 ms` P50) were isolated live on M4 Max (`max_tokens = 192`):
+- **Raw `/v1/completions`:** Emitted `192/192` non-empty SSE chunks with `14.39 / 14.51 / 15.13 ms` P50/P95/P99 and **zero** `2×` outliers.
+- **Chat `/v1/chat/completions`:** Emitted `170/192` non-empty SSE chunks; every `2.00×` and `3.00×` interval occurred when `StreamingParser::text()` (`engine/src/tokenizer/toolcall.rs`) intentionally buffered whitespace-only tokens (`"\n"`, `"  "`, `"   "`) in `self.held` until the next non-whitespace token arrived so trailing whitespace before `</think>` or `<tool_call>` can be stripped cleanly.
+- **Conclusion:** True per-token Metal GPU decode latency is flat (no GPU scheduling stall or working-set paging outlier). True token-level ITL should be measured on `/v1/completions` (where `sse_chunks == completion_tokens`) alongside `/v1/chat/completions`.
 
 Notes on 512K observations:
 - At `493,436` tokens (`1.99×` the 250K prompt), cold TTFT scales `3.65×` (`905.04 s → 3,307.58 s`), and post-FA2 512K prefill (`149.2 tok/s`) is faster than pre-FA2 250K prefill (`138.2 tok/s`) at double the context depth.
 - GPU utilization remained `99.7%` active (`42.29 W` GPU, `0.27 W` CPU, `54.87 W` total) throughout the 55-minute 512K cold prefill with stable `11.10 GiB` `phys_footprint` (`29.23 GiB` `metal_live_mib`) and zero swap pressure.
-- At `29.23 GiB / 31.0 GiB` (`94.3%` working-set occupancy), P50 (`42.40 ms` at 250K, `74.79 ms` at 512K) and 512K P95 (`75.92 ms`) tracked bandwidth linearly, while occasional `~2×` intervals appeared at P99 (`85.29 ms` at 250K, `149.95 ms` at 512K) during `192`-token streaming decode.
 
 ### Warm Prefix Restoration (`4eba3a066`, `prefix_reuse = true`)
 
@@ -75,29 +89,42 @@ Notes on 512K observations:
 
 Unrelated prompt invalidation at 32K (`"56"`, `"Tokyo"`) completed in `98.4–99.6 ms` at `77.8–78.0 tok/s` with clean generation-counter invalidation.
 
-## Unified Metal Serving: Mellum 2.1 and Inkling 2 Mini (`3a0fbda87`)
+## Unified Metal Serving: Mellum 2.1 (`3a0fbda87`)
 
-Both families were measured on the same M4 Max through `enginesrv` (`/v1/chat/completions`, `temperature = 0`) with out-of-band `IOReport` energy telemetry:
+Mellum 2.1 (`12B-A2.5B-Thinking-Q8_0.gguf`, `ctx = 32,768`, `chunk = 1024 [auto]`, `prefix_reuse = true`, `metal_live_mib = 14,532.4 MiB` / `14.19 GiB`, `kept_mib = 0.0`, `budget_mib = 16,955.6`) automatically reuses the shared `attn_prefill_dsplit_q16_d128` kernel (`head_dim = 128`, SWA + YaRN full attention) and zero-byte warm prefix reuse.
 
-| Model / Family | Config | Load Time | `metal_live_mib` / Peak `phys_footprint` | Cold Prompt & TTFT | Prefill (tok/s) | Decode (tok/s) | ITL P50 / P95 / P99 (ms) | Prefill Energy GPU / Total (mJ/tok) | Warm T2 TTFT & Speedup | Determinism & Needle |
-| --- | --- | ---: | --- | --- | ---: | ---: | --- | --- | --- | --- |
-| **Mellum 2.1** (`mellum2_1`, `12B-A2.5B-Thinking-Q8_0.gguf`) | `ctx=32768`, `chunk=1024 [auto]`, `prefix_reuse=true` (`kept_mib=0.0`) | 5.29 s | `14,532.4 MiB` (14.19 GiB) / `2.695 GiB` | 4,056 tok, **2.450 s** | **1,655.7** | **106.18** (short: **114.76**) | 9.63 / 9.80 / 29.09 | **29.78 / 32.50** (49.3 W GPU, 0.17 W CPU) | **0.792 s** (**3.09×** faster; `8.72 mJ/tok` GPU, **3.42×** lower) | Greedy exact; cold & warm needle exact |
-| **Inkling 2 Mini** (`inkling2_mini`, safetensors) | `ctx=4096`, `prefill_rows=1` (Metal proj + CPU attn) | 8.04 s | `18,622.5 MiB` (18.19 GiB) / `0.448 GiB` | 505 tok, 38.469 s | 13.13 | 9.76 (short: 16.31) | 106.28 / 109.31 / 207.69 | 564.85 / 1,026.59 (7.4 W GPU, 2.8 W CPU) | N/A (`prefix_reuse` excluded) | Greedy exact (`17*23=391`); needle exact |
+| Workload | Prompt Tokens | TTFT (s) | Prefill (tok/s) | Decode (tok/s) | ITL P50 / P95 / P99 (ms) | Prefill Energy GPU / Total (mJ/tok) | Peak `phys_footprint` (GiB) | Outcome |
+| --- | ---: | ---: | ---: | ---: | --- | --- | ---: | --- |
+| 4K cold chat (`/v1/chat/completions`) | 4,056 | **2.450** | **1,655.7** | **106.18** (short: **114.76**) | 9.63 / 9.80 / 29.09* | **29.78 / 32.50** (49.3 W GPU, 0.17 W CPU) | 2.695 | Greedy exact; cold needle exact |
+| 4K warm Turn 2 (`/v1/chat/completions`) | 4,264 | **0.792** (**3.09×**) | — | 106.2 | — | **8.72** GPU (**3.42×** lower) | 2.695 | Warm needle exact |
+| 4K raw (`/v1/completions`) | 4,016 | **2.372** | **1,692.9** | **103.48** | **9.63 / 9.81 / 9.87** (`0.24 ms` spread) | **29.25 / 31.89** (49.5 W GPU, 0.18 W CPU) | 2.690 | True token-level ITL flat |
+| **32K cold** (`/v1/chat/completions`) | **31,352** | **24.283** | **1,291.1** | **80.39** | 12.59 (P50) | **38.61 / 41.31** (49.8 W GPU, 0.19 W CPU) | 2.705 | Exact needle (~15K back) |
+| **32K warm Turn 2** (`/v1/chat/completions`) | **31,560** | **0.933** (**26.0×**) | — | **80.67** | 12.62 (P50) | **1.38 / 1.50** (**28.0×** lower GPU) | 2.454 | Exact needle |
 
-Notes:
-- Mellum 2.1 automatically benefits from the shared `attn_prefill_dsplit_q16_d128` kernel (`head_dim = 128`, SWA + YaRN full attention) and zero-byte warm prefix reuse (`kept_mib = 0.0`, since Mellum has no recurrent DeltaNet layers).
-- Inkling 2 Mini's native Metal path is functionally verified end-to-end over HTTP, but its `7.4 W` GPU / `13.1 tok/s` prefill profile confirms it is bottlenecked by single-row prefill and CPU attention/routing. It requires grouped prefill and resident Metal attention before competing with MLX.
+Mellum 2.1 concurrency and cancellation gates (all passed on M4 Max):
+- **Concurrent 3-request burst** (4K long + 2× queued short): `3.103 s` total, `1,707.0 tok/s` long prefill (`2.353 s` TTFT), concurrent decode ITL **`9.71 ms` P50 / `9.76 ms` P99**, `2.358–2.665 s` queued short TTFT, 100% greedy match on both short requests.
+- **Mid-prefill TCP abort:** **`40.7 ms`** recovery after abort, `/health = 200`, exact greedy output on follow-up.
+- **Mid-decode TCP abort:** **`39.4 ms`** recovery TTFT, `/health = 200`, exact greedy output on follow-up.
 
-## MLX Default-Flip Qualification Criteria
+## Unified Metal Serving: Inkling 2 Mini (`3a0fbda87` → `92b65ebef`)
 
-Before flipping any family from MLX to native Metal by default on supported Apple Silicon SKUs (keeping MLX as fallback):
+Commit `92b65ebef` replaced Inkling 2 Mini's single-row CPU attention path (`3a0fbda87`) with 48 persistent Metal F16 relative-attention KV rings (`kernels/metal/resident/relative_attention`, adding `305.8 MiB` to `metal_live_mib`: `18,622.5 → 18,928.3 MiB`, `129` Metal buffers) and visit-major grouped Metal prefill (`prefill_metal_grouped`, `chunk = 64`), batching BF16 controllers, attention projections, causal relative attention + `wo_ud`, router, and `fp_quant_moe` into single-frame dispatches.
+
+| Workload | Baseline (`3a0fbda87`, CPU attn, `prefill_rows=1`) | Accelerated (`92b65ebef`, Metal KV rings + `chunk=64`) | Improvement |
+| --- | --- | --- | --- |
+| Short chat (29 tok, `17*23`) | `3.10 tok/s` prefill (`9.36 s` TTFT), `16.31 tok/s` decode | **`34.85 tok/s` prefill (`0.832 s` TTFT)**, **`16.63 tok/s` decode** | Exact greedy match (`391`) |
+| ~500-tok cold needle | `505 tok`: `13.13 tok/s` prefill (`38.47 s` TTFT), `9.76 tok/s` decode, `564.85 / 1,026.59 mJ/tok` GPU/Total prefill, `661.64 / 1,367.52 mJ/tok` decode | `471 tok`: **`59.59 tok/s` prefill (`7.903 s` TTFT)**, **`16.52 tok/s` decode**, **`298.14 / 438.29 mJ/tok`** GPU/Total prefill, **`584.23 / 948.04 mJ/tok`** decode | **`4.54×` prefill**, **`1.69×` decode**, **`1.89×` lower GPU / `2.34×` lower total prefill energy**; exact needle |
+| 2K cold needle (`1,968 tok`) | *(CPU attention `O(N²)` collapse)* | **`59.15 tok/s` prefill (`33.27 s` TTFT)**, **`16.36 tok/s` decode** (`63.23 ms` ITL P50), `307.63 / 447.66 mJ/tok` GPU/Total prefill, `0.618 GiB` `phys_footprint` | **Flat throughput 512 → 2K**; exact needle |
+| Raw `/v1/completions` (64 tok) | — | **`15.85 tok/s`**, ITL **`63.20 / 63.69 / 63.86 ms`** (`0.66 ms` P50–P99 spread, `64/64` SSE chunks) | Flat token-level decode latency |
+
+## Default-Flip Policy and Remaining Qualification Criteria
 
 1. **Qwen3.6-35B-A3B (`FIFI_Q36_METAL`):**
-   - **Passed on M4 Max 36 GiB:** 4K prefill exceeds MLX (`111.6%`), decode ITL P99 (`13.00–13.17 ms`) beats MLX (`13.37 ms`), concurrent TTFT & cancellation recovery pass, greedy parity passes, warm prefix restoration delivers `11×–117×` speedups up to 512K, upfront `recommendedMaxWorkingSetSize` admission prevents 1M OOM, and cold needle retrieval passes at 4K, 32K, 128K, 250K, and 512K.
-   - **Remaining before default-flip:** Multi-SKU verification (e.g., 16–24 GiB M-series memory-admission and fallback behavior), broader multi-needle / long-context quality evaluation beyond single-needle probes (including 512K warm T2 with non-truncated `max_tokens`), and explicit approval from Dan.
+   - **Default-ON (`44a27319d`)** for routed MoE GGUF at `context_limit <= 262,144` on qualified M4 Max (`recommendedMaxWorkingSetSize >= 28 GiB`), with verified `FIFI_Q36_METAL=0` MLX rollback.
+   - **Remaining for broader rollout:** Multi-SKU verification (e.g., 16–24 GiB M-series memory-admission and fallback behavior) and broader multi-needle / non-truncated 512K warm Turn 2 quality evaluation before lifting the `<= 262,144` / M4 Max scope guard.
 2. **Mellum 2.1 (`FIFI_MELLUM_METAL`):**
-   - **Passed on M4 Max 36 GiB:** `MELLUM_PROTOCOL` load verification, `mellum2` two-stage GGUF pre-tokenizer, `1,655.7 tok/s` 4K prefill, `106–115 tok/s` decode, `3.09×` warm Turn 2 speedup, greedy parity, and needle accuracy.
-   - **Remaining before default-flip:** Concurrent serving, mid-prefill/mid-decode cancellation, 32K–128K long-context qualification, and explicit approval from Dan.
+   - **Qualified on M4 Max 36 GiB:** 4K (`1,692.9 tok/s` raw prefill, `103–115 tok/s` decode, `9.63 / 9.87 ms` P50/P99 raw ITL), 32K (`1,291.1 tok/s` cold, `0.933 s` / `26.0×` warm T2, `80.4 tok/s` decode), concurrent 3-request burst (`9.71 / 9.76 ms` ITL), mid-prefill (`40.7 ms`) and mid-decode (`39.4 ms`) cancellation recovery, greedy parity, and cold/warm needle accuracy.
+   - **Remaining before default-flip:** Explicit default-flip decision by Dan (and multi-SKU check if widening beyond M4 Max).
 3. **Inkling 2 Mini (`FIFI_INKLING2_MINI_METAL`):**
-   - **Passed on M4 Max 36 GiB:** Functional HTTP serving, greedy parity, and needle accuracy.
-   - **Blocked for default-flip:** Needs grouped Metal prefill and resident Metal attention on `family/step` (replacing the current single-row `CpuForward::enable_metal` hybrid path) to match or exceed MLX throughput and energy efficiency.
+   - **Improved (`92b65ebef`):** Resident Metal F16 KV rings + grouped Metal prefill (`chunk = 64`) achieved `4.54×` faster prefill (`59.6 tok/s`, flat to 2K), `1.69×` faster decode (`16.5 tok/s`, `0.66 ms` raw ITL spread), `2.34×` lower total prefill energy, and 100% greedy/needle parity.
+   - **Remaining before default-flip:** Further decode frame consolidation (chaining controller + attention + router stages to reduce per-visit CPU/GPU syncs), MLX head-to-head comparison, and concurrency/cancellation gates.
