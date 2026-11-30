@@ -167,10 +167,7 @@ impl<D: PooledDeviceStep> DiskOwner for PooledStepHost<D> {
         self.disk.as_mut()
     }
 
-    fn disk_parts(
-        &mut self,
-        _restore: Option<()>,
-    ) -> Option<DiskParts<'_, StateFamily<'_, ()>>> {
+    fn disk_parts(&mut self, _restore: Option<()>) -> Option<DiskParts<'_, StateFamily<'_, ()>>> {
         let longest = self.stepper.device().ceiling_cells();
         let disk = self.disk.as_mut()?;
         Some(DiskParts {
@@ -180,7 +177,7 @@ impl<D: PooledDeviceStep> DiskOwner for PooledStepHost<D> {
         })
     }
 
-    fn restore_path(&self) -> () {}
+    fn restore_path(&self) {}
 }
 
 impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
@@ -335,15 +332,12 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
             Ok(crate::family::step::keep::admit(bytes).is_ok())
         };
         let saved = st.save_prefix_if(&mut slot, key, (), fed, kind, Some(&admit), || {
-            self.stepper
-                .device()
-                .export_snapshot(fed)?
-                .ok_or_else(|| {
-                    EngError::BadRequest(format!(
-                        "{}: device returned no snapshot for prefix save",
-                        D::OPERATION
-                    ))
-                })
+            self.stepper.device().export_snapshot(fed)?.ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "{}: device returned no snapshot for prefix save",
+                    D::OPERATION
+                ))
+            })
         });
         self.prefix = slot;
         if matches!(saved, Ok(true)) {
@@ -558,6 +552,11 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
     }
 }
 
+pub(crate) type BuiltPooledStep<D> = (
+    PooledSessions<PooledStepHost<D>>,
+    PooledSession<<D as PooledDeviceStep>::Part>,
+);
+
 /// Builds a shared [`PooledSessions`] executor over a GGUF-backed [`PooledDeviceStep`],
 /// optionally attaching the shared `step-state-v2` NVMe disk tier (`HostStoreDisk`) with the exact
 /// same load identity as [`super::stepper::serial_reuse_gguf_disk`].
@@ -578,7 +577,7 @@ pub(crate) fn pooled_reuse_gguf_disk<D: PooledDeviceStep>(
     text_identity: &TokenizerIdentity,
     position_encoding: &PositionEncoding,
     numeric_path: String,
-) -> Result<(PooledSessions<PooledStepHost<D>>, PooledSession<D::Part>), EngError> {
+) -> Result<BuiltPooledStep<D>, EngError> {
     let shape = device.snapshot_shape();
     let prefix_limits = if prefix_reuse {
         POOLED_PREFIX_LIMITS

@@ -20,14 +20,19 @@ pub(crate) const FAMILY: &str = "raon1";
 
 /// Opt-in switch for multi-session [`PooledSessions`] serving on Raon-1 (default OFF until
 /// qualified; set `FIFI_RAON_POOLED_SESSIONS=1|true|on|yes` to enable).
+#[cfg(feature = "native-cuda")]
 pub(crate) const RAON_POOLED_SESSIONS_VAR: &str = "FIFI_RAON_POOLED_SESSIONS";
 
 /// Optional session ceiling when [`RAON_POOLED_SESSIONS_VAR`] is enabled (default 4, range 1..=16).
+#[cfg(any(test, feature = "native-cuda"))]
 pub(crate) const RAON_MAX_SEQS_VAR: &str = "FIFI_RAON_MAX_SEQS";
 
+#[cfg(any(test, feature = "native-cuda"))]
 const DEFAULT_POOLED_MAX_SEQS: usize = 4;
+#[cfg(any(test, feature = "native-cuda"))]
 const MAX_POOLED_SEQS: usize = 16;
 
+#[cfg(any(test, feature = "native-cuda"))]
 fn parse_pooled_flag(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| {
         matches!(
@@ -37,12 +42,15 @@ fn parse_pooled_flag(raw: Option<&str>) -> bool {
     })
 }
 
+#[cfg(any(test, feature = "native-cuda"))]
 fn parse_max_seqs(raw: Option<&str>) -> Result<usize, EngError> {
     let Some(text) = raw else {
         return Ok(DEFAULT_POOLED_MAX_SEQS);
     };
     let n = text.trim().parse::<usize>().map_err(|_| {
-        EngError::BadRequest(format!("{RAON_MAX_SEQS_VAR}={text:?} is not a valid integer"))
+        EngError::BadRequest(format!(
+            "{RAON_MAX_SEQS_VAR}={text:?} is not a valid integer"
+        ))
     })?;
     if !(1..=MAX_POOLED_SEQS).contains(&n) {
         return Err(EngError::BadRequest(format!(
@@ -71,7 +79,14 @@ pub(crate) fn start_raon1_engine(
     prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    let _ = (model_path, context_limit, bundle, kv_cache, prefix_reuse, ready_note);
+    let _ = (
+        model_path,
+        context_limit,
+        bundle,
+        kv_cache,
+        prefix_reuse,
+        ready_note,
+    );
     Err(EngError::BadRequest(
         "engine config: Raon-1 serves on CUDA; build with --features native-cuda on Linux".into(),
     ))
@@ -151,8 +166,10 @@ mod device {
 
         fn step_state(
             &self,
-        ) -> Option<(&crate::family::step::state::State, &crate::kernels::cuda::DeviceStream)>
-        {
+        ) -> Option<(
+            &crate::family::step::state::State,
+            &crate::kernels::cuda::DeviceStream,
+        )> {
             Some(self.step_state())
         }
 
@@ -301,8 +318,11 @@ mod device {
             EngError::Checkpoint("raon1 serve: the vocabulary exceeds usize".into())
         })?;
         let wanted = context_limit.map(|limit| limit as usize);
-        let (engine, context) =
-            spawn_planned_engine(CHUNK, ready_note, "raon1", move |_, announce| {
+        let (engine, context) = spawn_planned_engine(
+            CHUNK,
+            ready_note,
+            "raon1",
+            move |_, announce| {
                 let model = Raon1Device::load_pooled(&path, wanted, &mut |_| {})?;
                 validate_vocab(&model, &eos, vocab)?;
                 let (ceiling, header, pos_enc) = (
@@ -336,7 +356,8 @@ mod device {
                     "raon1 cuda: pooled sessions active (max_seqs={max_seqs}, ceiling={ceiling} cells, prefix_reuse={prefix_reuse})"
                 );
                 Ok((pooled, session))
-            })?;
+            },
+        )?;
         Ok(StartedEngine {
             engine,
             bundle,

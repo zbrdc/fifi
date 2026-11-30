@@ -1159,11 +1159,24 @@ mod tests {
         assert!(err.to_string().contains("max_resident must be 1"), "{err}");
     }
 
+    fn python3_available() -> bool {
+        Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
     /// Real child-process swap test: two mock workers stand in for Qwen3.6 and Inkling-2.
     /// Verifies exclusive residency, SIGTERM graceful drain + DrainOutcome inspection,
     /// VRAM baseline verification across 3 swaps (A -> B -> A -> B), and /v1/engines telemetry.
     #[tokio::test]
     async fn swaps_supervised_workers_with_drain_outcome_and_vram_verification() {
+        if !python3_available() {
+            eprintln!(
+                "SKIPPED swaps_supervised_workers_with_drain_outcome_and_vram_verification: no python3 in PATH"
+            );
+            return;
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         let vram_state = Arc::new(AtomicU64::new(1500));
         let drain_counter = Arc::new(AtomicUsize::new(0));
@@ -1349,6 +1362,12 @@ httpd.serve_forever()
     /// model coalesce into a single load.
     #[tokio::test]
     async fn reports_forced_kill_vram_drift_and_coalesces_concurrent_loads() {
+        if !python3_available() {
+            eprintln!(
+                "SKIPPED reports_forced_kill_vram_drift_and_coalesces_concurrent_loads: no python3 in PATH"
+            );
+            return;
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         let script = dir.path().join("mock-worker-stubborn.py");
         std::fs::write(
