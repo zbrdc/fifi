@@ -113,6 +113,15 @@ pub(crate) fn async_disk_promote_enabled() -> bool {
     }
 }
 
+/// Opt-in per-request prefix save/restore timing trace (`FIFI_PREFIX_RESTORE_TIMING=1`).
+/// Default off; emits one compact JSON line per save/restore splitting match vs state restore.
+pub(crate) fn prefix_restore_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("FIFI_PREFIX_RESTORE_TIMING").is_some_and(|v| v == "1")
+    })
+}
+
 /// Outcome of attempting to start an asynchronous background NVMe promotion for a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AsyncDiskPromoteStart {
@@ -864,6 +873,8 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         };
         let admit = reuse.admit;
         let need = usize::try_from(incoming).unwrap_or(usize::MAX);
+        let timing_on = prefix_restore_timing_enabled();
+        let save_t0 = timing_on.then(std::time::Instant::now);
         let step = &mut self.step;
         let fed = step.fed();
         let saved =
@@ -871,6 +882,16 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
                 admit(need)?;
                 step.keep()
             })?;
+        if saved && let Some(t0) = save_t0 {
+            eprintln!(
+                "serial_prefix_save {}",
+                serde_json::json!({
+                    "key_tokens": key.len(),
+                    "incoming_bytes": incoming,
+                    "total_us": t0.elapsed().as_micros() as u64,
+                })
+            );
+        }
         if saved
             && let Some(disk_tier) = reuse.disk_tier.as_mut()
             && disk_tier.would_spill(key)
@@ -976,9 +997,32 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
                 admit,
             );
         }
+        let timing_on = prefix_restore_timing_enabled();
+        let restore_t0 = timing_on.then(std::time::Instant::now);
+        let mut put_back_us: u64 = 0;
         let step = &mut self.step;
-        let restored =
-            st.restore_prefix(&mut reuse.store, below, path, |kept| step.put_back(kept))?;
+        let restored = st.restore_prefix(&mut reuse.store, below, path, |kept| {
+            let pb_t0 = timing_on.then(std::time::Instant::now);
+            let res = step.put_back(kept);
+            if let Some(t0) = pb_t0 {
+                put_back_us = put_back_us.saturating_add(t0.elapsed().as_micros() as u64);
+            }
+            res
+        })?;
+        if let Some(t0) = restore_t0 {
+            let total_us = t0.elapsed().as_micros() as u64;
+            let match_us = total_us.saturating_sub(put_back_us);
+            eprintln!(
+                "serial_prefix_restore {}",
+                serde_json::json!({
+                    "prompt_tokens": prompt.len(),
+                    "reused_tokens": restored,
+                    "match_us": match_us,
+                    "put_back_us": put_back_us,
+                    "total_us": total_us,
+                })
+            );
+        }
         if !promoted_from_disk && let Some(disk_tier) = reuse.disk_tier.as_mut() {
             disk_tier.note_ram_restore(restored);
         }

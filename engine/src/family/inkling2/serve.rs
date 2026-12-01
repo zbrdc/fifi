@@ -511,18 +511,40 @@ impl TokenStepper for CpuForward {
     }
 
     fn keep(&mut self) -> Result<Kept, EngError> {
+        let timing_on = crate::family::executor::prefix_restore_timing_enabled();
+        let t_all = timing_on.then(std::time::Instant::now);
         let shape = self
             .serve
             .as_ref()
             .ok_or_else(|| super::bad("prefix keep requires an armed Inkling serve state"))?
             .snapshot_shape
             .clone();
+        let t_read = timing_on.then(std::time::Instant::now);
         let state = self.snapshot()?;
+        let gpu_read_us = t_read.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let t_pack = timing_on.then(std::time::Instant::now);
         let snap = self.snapshot_spec().pack_with_shape(&shape, &state, false)?;
-        Ok(snap.into_single_kept())
+        let pack_us = t_pack.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let kept = snap.into_single_kept();
+        if let Some(t0) = t_all {
+            eprintln!(
+                "inkling_metal_prefix_io {}",
+                serde_json::json!({
+                    "op": "save",
+                    "rows": kept.rows,
+                    "packed_bytes": kept.bytes(),
+                    "gpu_read_us": gpu_read_us,
+                    "pack_us": pack_us,
+                    "total_us": t0.elapsed().as_micros() as u64,
+                })
+            );
+        }
+        Ok(kept)
     }
 
     fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        let timing_on = crate::family::executor::prefix_restore_timing_enabled();
+        let t_all = timing_on.then(std::time::Instant::now);
         let shape = self
             .serve
             .as_ref()
@@ -535,12 +557,44 @@ impl TokenStepper for CpuForward {
                 kept.parts.len()
             )));
         };
+        let t_unpack = timing_on.then(std::time::Instant::now);
         let state = self.snapshot_spec().unpack_bytes(&shape, kept.rows, bytes)?;
+        let unpack_us = t_unpack.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let t_write = timing_on.then(std::time::Instant::now);
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
         if self.has_metal() {
-            return self.restore_metal(&state);
+            self.restore_metal(&state)?;
+            if let Some(t0) = t_all {
+                let gpu_write_us = t_write.map_or(0, |t| t.elapsed().as_micros() as u64);
+                eprintln!(
+                    "inkling_metal_prefix_io {}",
+                    serde_json::json!({
+                        "op": "restore",
+                        "rows": kept.rows,
+                        "packed_bytes": bytes.len(),
+                        "unpack_us": unpack_us,
+                        "gpu_write_us": gpu_write_us,
+                        "total_us": t0.elapsed().as_micros() as u64,
+                    })
+                );
+            }
+            return Ok(());
         }
         self.restore(&state);
+        if let Some(t0) = t_all {
+            let gpu_write_us = t_write.map_or(0, |t| t.elapsed().as_micros() as u64);
+            eprintln!(
+                "inkling_metal_prefix_io {}",
+                serde_json::json!({
+                    "op": "restore",
+                    "rows": kept.rows,
+                    "packed_bytes": bytes.len(),
+                    "unpack_us": unpack_us,
+                    "gpu_write_us": gpu_write_us,
+                    "total_us": t0.elapsed().as_micros() as u64,
+                })
+            );
+        }
         Ok(())
     }
 
