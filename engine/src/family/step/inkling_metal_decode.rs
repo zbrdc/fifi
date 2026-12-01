@@ -27,6 +27,9 @@ const ROUTE_NORMALIZATION_FLOOR: f32 = 1.0 / 16384.0;
 const SCONV_TAPS: usize = RELATIVE_PREP_TAPS; // 4
 const SCONV_PAST: usize = SCONV_TAPS - 1; // 3
 
+/// Per-visit exported `[k, v, attn, mlp]` GPU convolution history tails.
+pub(crate) type ExportedVisitConvs = Vec<[Vec<Vec<f32>>; 4]>;
+
 pub(crate) fn resident_decode_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -278,11 +281,11 @@ impl InklingResidentDecode {
                 continue;
             }
             let key = (abs, len);
-            if !self.moe_copies.contains_key(&key) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.moe_copies.entry(key) {
                 let mut copy = file_bytes[abs..abs + len].to_vec();
                 copy.resize(copy.len().next_multiple_of(4), 0);
                 let buf = ctx.upload(&copy)?;
-                self.moe_copies.insert(key, buf);
+                entry.insert(buf);
             }
         }
         Ok(())
@@ -348,7 +351,7 @@ impl MetalSafetensorsProjection {
     pub(crate) fn export_resident_decode_convs(
         &self,
         pos: usize,
-    ) -> Result<Option<Vec<[Vec<Vec<f32>>; 4]>>, EngError> {
+    ) -> Result<Option<ExportedVisitConvs>, EngError> {
         let borrow = self.resident_decode.borrow();
         let Some(rd) = borrow.as_ref().filter(|r| r.conv_synced) else {
             return Ok(None);
@@ -448,7 +451,7 @@ impl MetalSafetensorsProjection {
             // Visit-level & physical-layer weights
             let roles = [("attn", 0usize), ("k", 1usize), ("v", 2usize)];
             let attn_norm_names = ["q_input_norm", "k_input_norm", "v_input_norm"];
-            let mut seen_phys = vec![false; 64];
+            let mut seen_phys = [false; 64];
             for &visit in cfg.visits {
                 let p = visit.weight_layer;
                 if seen_phys.get(p).copied().unwrap_or(false) {

@@ -409,10 +409,13 @@ pub(crate) mod tests {
         use serde_json::{Value, json};
         use tempfile::TempDir;
 
+        #[cfg(target_os = "linux")]
+        use super::super::LABEL;
         use super::super::{
-            ACTIVATION_WORKSPACE_BYTES, LABEL, admit_checkpoint, admit_serving,
-            checkpoint_payloads, serving_plan,
+            ACTIVATION_WORKSPACE_BYTES, admit_checkpoint, admit_serving, checkpoint_payloads,
+            serving_plan,
         };
+        #[cfg(target_os = "linux")]
         use crate::family::mem::streamed_admission::check_serving_memory;
         use crate::family::nemotron::nemotron35::loader::NemotronLoader;
         use crate::{

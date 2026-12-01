@@ -528,7 +528,6 @@ impl VecFamily for Defaulted {
 }
 
 /// The positions of the entries the admission tests write: 3000 KiB each.
-#[cfg(not(target_os = "macos"))]
 const ENTRY: usize = 1_024;
 
 /// `MemAvailable` of a 64 GiB host with room: 60 GiB, in KiB.

@@ -5,14 +5,14 @@
 
 use super::attend::Cache;
 use super::delta::{Delta, DeltaState};
-use super::layout::{
-    CheckpointPlan, PositionEncoding, RecurrentKind, SlidingWindow, StepStateLayout,
-    ring_cell_runs, standalone_plane_layout,
-};
+use super::layout::{PositionEncoding, RecurrentKind, SlidingWindow, StepStateLayout};
+#[cfg(feature = "native-cuda")]
+use super::layout::{CheckpointPlan, ring_cell_runs, standalone_plane_layout};
 use super::rows::{DefaultBuffer, DefaultDevice, Device};
 use super::scratch::Alloc;
-#[cfg(test)]
+#[cfg(all(test, feature = "native-cuda"))]
 use super::snapshot::{PartKind, SnapshotPart};
+#[cfg(feature = "native-cuda")]
 pub(crate) use super::snapshot::{
     SnapshotShape, StateSnapshot, VisitSnapshotShape, WindowSnapshotSpec,
     check_snapshot_plane_format, snapshot_plane_bytes,

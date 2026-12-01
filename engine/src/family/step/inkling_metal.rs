@@ -23,6 +23,9 @@ const INITIAL_X_FLOATS: usize = 16_384;
 const INITIAL_Y_FLOATS: usize = 204_800;
 const INITIAL_MID_FLOATS: usize = 32_768;
 
+/// Per-token `[Query, Key, Value]` cross-pass controller `(gate, bias)` outputs.
+pub(crate) type ControllerBatchOutputs = Vec<[[Vec<f32>; 2]; 3]>;
+
 pub(crate) fn batch_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("FIFI_METAL_INKLING_BATCH").as_deref() != Ok("0"))
@@ -1493,7 +1496,7 @@ impl MetalSafetensorsProjection {
         names: [[&str; 3]; 3],
         inputs: &[[&[f32]; 3]],
         [rank, hidden]: [usize; 2],
-    ) -> Result<Option<Vec<[[Vec<f32>; 2]; 3]>>, EngError> {
+    ) -> Result<Option<ControllerBatchOutputs>, EngError> {
         let m = inputs.len();
         if m == 0 || !batch_enabled() {
             return Ok(Some(Vec::new()));
