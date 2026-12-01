@@ -925,12 +925,61 @@ pub(crate) fn inkling2_mini_metal_selected_from_env() -> Result<bool, EngError> 
     parse_opt_in_flag("FIFI_INKLING2_MINI_METAL", raw.as_deref())
 }
 
-/// Returns `true` when `FIFI_INKLING2_MINI_METAL_PREFIX_REUSE=1` explicitly opts into warm
-/// prefix reuse (`SerialDecode::with_reuse_limits`) on Inkling 2 Mini native Metal. Strictly
-/// default-OFF (`false`) when unset or `0`.
-pub(crate) fn inkling2_mini_metal_prefix_reuse_opt_in() -> Result<bool, EngError> {
+/// Resolves whether Inkling 2 Mini native Metal warm prefix reuse is permitted when
+/// `prefix_reuse: true` is configured (Dan, 2026-12-01):
+/// - `use_metal == false`: disabled (`false`).
+/// - `FIFI_INKLING2_MINI_METAL_PREFIX_REUSE=0`: explicit rollback -> disabled (`false`).
+/// - `FIFI_INKLING2_MINI_METAL_PREFIX_REUSE=1`: explicit opt-in -> enabled (`true`).
+/// - Unset/empty: default-ON (`true`) ONLY within the qualified Apple M4 Max (`>= 28 GiB` working
+///   set) and `context_limit <= 32,768` envelope; disabled (`false`) outside that envelope.
+/// - Any other non-empty env value returns [`EngError::BadRequest`].
+pub(crate) fn resolve_inkling2_mini_metal_prefix_reuse(
+    use_metal: bool,
+    env_raw: Option<&str>,
+    effective_context: u32,
+    device_profile: Option<(&str, usize)>,
+) -> Result<bool, EngError> {
+    if !use_metal {
+        return Ok(false);
+    }
+    match env_raw.map(str::trim) {
+        Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        None | Some("") => {
+            let qualified_hw = device_profile
+                .is_some_and(|(name, ws)| is_qualified_m4_max_profile(name, ws));
+            Ok(qualified_hw && effective_context <= METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT)
+        }
+        Some(other) => Err(EngError::BadRequest(format!(
+            "engine config: FIFI_INKLING2_MINI_METAL_PREFIX_REUSE must be 0 or 1, got {other:?}"
+        ))),
+    }
+}
+
+/// Evaluates whether Inkling 2 Mini native Metal warm prefix reuse is permitted for `(model_dir,
+/// context_limit)` under the current Metal selection, hardware profile, and
+/// `FIFI_INKLING2_MINI_METAL_PREFIX_REUSE` override.
+pub(crate) fn inkling2_mini_metal_prefix_reuse_allowed(
+    model_dir: &Path,
+    context_limit: Option<u32>,
+) -> Result<bool, EngError> {
+    let selection = inkling2_mini_metal_selection(model_dir, context_limit)?;
+    if !selection.use_metal() {
+        return Ok(false);
+    }
     let raw = std::env::var("FIFI_INKLING2_MINI_METAL_PREFIX_REUSE").ok();
-    parse_opt_in_flag("FIFI_INKLING2_MINI_METAL_PREFIX_REUSE", raw.as_deref())
+    let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let effective_context = context_limit.unwrap_or(crate::family::inkling2_mini::DEFAULT_CONTEXT);
+    if trimmed.is_some() || effective_context > METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT {
+        return resolve_inkling2_mini_metal_prefix_reuse(true, trimmed, effective_context, None);
+    }
+    let profile = probe_metal_device_profile();
+    resolve_inkling2_mini_metal_prefix_reuse(
+        true,
+        None,
+        effective_context,
+        profile.as_ref().map(|(n, w)| (n.as_str(), *w)),
+    )
 }
 
 /// Validates that this build supports native Metal serving for Inkling 2 Mini.
@@ -1745,6 +1794,75 @@ mod tests {
         assert!(
             matches!(err_16g, EngError::MemoryPlan(_)),
             "expected MemoryPlan, got {err_16g:?}"
+        );
+    }
+
+    #[test]
+    fn inkling_metal_prefix_reuse_policy_table() {
+        let m4_max = Some(("Apple M4 Max", 31usize << 30));
+        let m4_max_small = Some(("Apple M4 Max", 24usize << 30));
+        let m3_max = Some(("Apple M3 Max", 36usize << 30));
+
+        // Qualified M4 Max + <= 32K + env unset/empty -> default-ON when prefix_reuse: true.
+        assert!(
+            resolve_inkling2_mini_metal_prefix_reuse(true, None, 32_768, m4_max).unwrap(),
+            "qualified M4 Max <= 32K defaults ON"
+        );
+        assert!(
+            resolve_inkling2_mini_metal_prefix_reuse(true, Some(""), 4_096, m4_max).unwrap(),
+            "empty env treated as unset -> default-ON inside qualified envelope"
+        );
+
+        // Explicit rollback (env=0) disables even inside qualified envelope.
+        assert!(
+            !resolve_inkling2_mini_metal_prefix_reuse(true, Some("0"), 32_768, m4_max).unwrap(),
+            "FIFI_INKLING2_MINI_METAL_PREFIX_REUSE=0 must disable"
+        );
+
+        // Explicit opt-in (env=1) enables whenever Metal is selected (including > 32K or other SKUs).
+        assert!(
+            resolve_inkling2_mini_metal_prefix_reuse(true, Some("1"), 65_536, m4_max).unwrap(),
+            "env=1 opts in above 32K"
+        );
+        assert!(
+            resolve_inkling2_mini_metal_prefix_reuse(true, Some("1"), 32_768, m3_max).unwrap(),
+            "env=1 opts in on non-M4-Max SKU"
+        );
+
+        // Outside qualified envelope (context > 32K, < 28 GiB working set, or other SKU) + unset -> disabled.
+        assert!(
+            !resolve_inkling2_mini_metal_prefix_reuse(true, None, 32_769, m4_max).unwrap(),
+            "above 32K context stays opt-in when env unset"
+        );
+        assert!(
+            !resolve_inkling2_mini_metal_prefix_reuse(true, None, 32_768, m4_max_small).unwrap(),
+            "working set < 28 GiB stays opt-in when env unset"
+        );
+        assert!(
+            !resolve_inkling2_mini_metal_prefix_reuse(true, None, 32_768, m3_max).unwrap(),
+            "non-M4-Max SKU stays opt-in when env unset"
+        );
+        assert!(
+            !resolve_inkling2_mini_metal_prefix_reuse(true, None, 32_768, None).unwrap(),
+            "missing Metal profile stays opt-in when env unset"
+        );
+
+        // Non-Metal backend (e.g., MLX fallback or non-Metal build) -> always disabled.
+        assert!(
+            !resolve_inkling2_mini_metal_prefix_reuse(false, None, 32_768, m4_max).unwrap(),
+            "non-Metal backend must not enable Metal prefix reuse"
+        );
+        assert!(
+            !resolve_inkling2_mini_metal_prefix_reuse(false, Some("1"), 32_768, m4_max).unwrap(),
+            "non-Metal backend stays disabled even with env=1"
+        );
+
+        // Invalid env value fails cleanly with BadRequest.
+        let err = resolve_inkling2_mini_metal_prefix_reuse(true, Some("yes"), 32_768, m4_max)
+            .expect_err("invalid env value must fail");
+        assert!(
+            matches!(err, EngError::BadRequest(ref msg) if msg.contains("FIFI_INKLING2_MINI_METAL_PREFIX_REUSE")),
+            "unexpected error: {err:?}"
         );
     }
 }

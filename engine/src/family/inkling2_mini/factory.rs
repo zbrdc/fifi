@@ -85,12 +85,7 @@ pub(crate) fn prefix_reuse_metal_enabled(
     model_dir: &Path,
     context: Option<u32>,
 ) -> Result<bool, EngError> {
-    if !crate::family::step::metal_serve::inkling2_mini_metal_selection(model_dir, context)?
-        .use_metal()
-    {
-        return Ok(false);
-    }
-    crate::family::step::metal_serve::inkling2_mini_metal_prefix_reuse_opt_in()
+    crate::family::step::metal_serve::inkling2_mini_metal_prefix_reuse_allowed(model_dir, context)
 }
 
 pub(crate) fn start_engine(

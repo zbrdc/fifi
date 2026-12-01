@@ -491,7 +491,7 @@ pub(crate) fn start_one(
     // then the family-aware decision covers the ready note, the starter
     // (whose Q36 session-cap rule reads the flag) and the entry.
     let flint_opt_in = config.family == flint::FAMILY && flint::prefix_reuse_entry_enabled();
-    let inkling_metal_opt_in = if config.family == inkling2_mini::FAMILY {
+    let inkling_metal_prefix_allowed = if config.family == inkling2_mini::FAMILY {
         inkling2_mini::factory::prefix_reuse_metal_enabled(&config.model_dir, config.context_limit)
             .map_err(|error| {
                 StartupError(format!(
@@ -503,8 +503,12 @@ pub(crate) fn start_one(
     } else {
         false
     };
-    let prefix_reuse =
-        entry_prefix_reuse_with(config, file_prefix_reuse, flint_opt_in, inkling_metal_opt_in);
+    let prefix_reuse = entry_prefix_reuse_with(
+        config,
+        file_prefix_reuse,
+        flint_opt_in,
+        inkling_metal_prefix_allowed,
+    );
     if file_prefix_reuse.is_none()
         && config.prefix_reuse.is_none()
         && config.family == q36_factory::FAMILY
@@ -1590,23 +1594,44 @@ mod tests {
     }
 
     #[test]
-    fn inkling_metal_prefix_reuse_needs_the_env_opt_in() {
-        let mini = &engine_of(crate::family::inkling2_mini::FAMILY, None);
+    fn inkling_metal_prefix_reuse_precedence_and_rollback() {
+        let mini_default = &engine_of(crate::family::inkling2_mini::FAMILY, None);
+        let mut mini_on = engine_of(crate::family::inkling2_mini::FAMILY, None);
+        mini_on.prefix_reuse = Some(true);
+        let mut mini_off = engine_of(crate::family::inkling2_mini::FAMILY, None);
+        mini_off.prefix_reuse = Some(false);
+
+        // Unqualified hardware/context or FIFI_INKLING2_MINI_METAL_PREFIX_REUSE=0 disables even with prefix_reuse: true.
         assert!(
-            !super::entry_prefix_reuse_with(mini, Some(true), false, false),
-            "Inkling stays off without the Metal prefix-reuse opt-in"
+            !super::entry_prefix_reuse_with(mini_default, Some(true), false, false),
+            "Inkling stays off when Metal prefix reuse is disallowed or rolled back"
         );
         assert!(
-            super::entry_prefix_reuse_with(mini, Some(true), false, true),
-            "explicit config + Metal opt-in arms Inkling prefix reuse"
+            !super::entry_prefix_reuse_with(&mini_on, Some(true), false, false),
+            "per-engine prefix_reuse: true still honors Metal rollback/envelope gate"
+        );
+        // Qualified M4 Max <= 32K (or explicit env=1) + prefix_reuse: true -> enabled.
+        assert!(
+            super::entry_prefix_reuse_with(mini_default, Some(true), false, true),
+            "file prefix_reuse: true + qualified Metal envelope arms Inkling prefix reuse"
         );
         assert!(
-            !super::entry_prefix_reuse_with(mini, Some(false), false, true),
-            "file off wins over opt-in"
+            super::entry_prefix_reuse_with(&mini_on, Some(false), false, true),
+            "per-engine prefix_reuse: true overrides file false when Metal prefix reuse is allowed"
+        );
+        // prefix_reuse: false (file or per-engine) always disables.
+        assert!(
+            !super::entry_prefix_reuse_with(mini_default, Some(false), false, true),
+            "file prefix_reuse: false disables Inkling prefix reuse"
         );
         assert!(
-            !super::entry_prefix_reuse_with(mini, None, false, true),
-            "unset config stays default-off even when opt-in is set"
+            !super::entry_prefix_reuse_with(&mini_off, Some(true), false, true),
+            "per-engine prefix_reuse: false overrides file true"
+        );
+        // Unset config key preserves default_prefix_reuse (OFF) even when Metal envelope is qualified.
+        assert!(
+            !super::entry_prefix_reuse_with(mini_default, None, false, true),
+            "unset prefix_reuse config stays default-off"
         );
     }
 
