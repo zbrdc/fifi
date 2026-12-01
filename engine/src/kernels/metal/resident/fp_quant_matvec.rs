@@ -128,31 +128,36 @@ pub(crate) struct FpQuantMoeRoutedCall<'b> {
 }
 
 /// One expert-major work tile of up to [`FP_QUANT_MOE_GROUP_TILE_M`] token assignments sharing a
-/// single `expert_id` (matching `struct FpQuantMoeGroup` in `fp_quant_matvec.metal`, 80 bytes).
+/// single `expert_id` and contiguous `mid`/`y_slots` range `pair_base..pair_base+count`
+/// (matching `struct FpQuantMoeGroup` in `fp_quant_matvec.metal`, 64 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FpQuantMoeGroup {
     pub(crate) expert_id: u32,
     pub(crate) count: u32,
+    pub(crate) pair_base: u32,
+    pub(crate) _pad0: u32,
     pub(crate) w13_outer: f32,
     pub(crate) w2_outer: f32,
+    pub(crate) _pad1: u32,
+    pub(crate) _pad2: u32,
     pub(crate) tok_idx: [u32; FP_QUANT_MOE_GROUP_TILE_M],
-    pub(crate) pair_idx: [u32; FP_QUANT_MOE_GROUP_TILE_M],
 }
 
-const _: () = assert!(std::mem::size_of::<FpQuantMoeGroup>() == 80);
+const _: () = assert!(std::mem::size_of::<FpQuantMoeGroup>() == 64);
 
 impl FpQuantMoeGroup {
     pub(crate) fn write_le_bytes(self, dst: &mut Vec<u8>) {
         dst.extend_from_slice(&self.expert_id.to_le_bytes());
         dst.extend_from_slice(&self.count.to_le_bytes());
+        dst.extend_from_slice(&self.pair_base.to_le_bytes());
+        dst.extend_from_slice(&self._pad0.to_le_bytes());
         dst.extend_from_slice(&self.w13_outer.to_bits().to_le_bytes());
         dst.extend_from_slice(&self.w2_outer.to_bits().to_le_bytes());
+        dst.extend_from_slice(&self._pad1.to_le_bytes());
+        dst.extend_from_slice(&self._pad2.to_le_bytes());
         for t in self.tok_idx {
             dst.extend_from_slice(&t.to_le_bytes());
-        }
-        for p in self.pair_idx {
-            dst.extend_from_slice(&p.to_le_bytes());
         }
     }
 }
@@ -1004,7 +1009,7 @@ impl Frame {
                 ],
                 &w2_p,
                 [
-                    call.hidden.div_ceil(ROWS_PER_THREADGROUP) * THREADGROUP_WIDTH,
+                    call.hidden.div_ceil(ROWS_PER_THREADGROUP * 2) * THREADGROUP_WIDTH,
                     call.n_groups,
                     1,
                 ],
@@ -1657,8 +1662,8 @@ mod tests {
             f_ref.drain().unwrap();
             let want = read_f32(&ref_out, n_tokens * hidden);
 
-            // Grouped: group active (t, s) pairs by expert_id into tiles of <= 8.
-            let mut by_expert: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_experts];
+            // Grouped: group active (t, s) pairs by expert_id into tiles of <= 8 with contiguous pair_base.
+            let mut by_expert: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); n_experts];
             let mut token_slots: Vec<FpQuantMoeTokenSlot> = vec![
                 FpQuantMoeTokenSlot {
                     pair_idx: FP_QUANT_MOE_INACTIVE_PAIR,
@@ -1666,42 +1671,43 @@ mod tests {
                 };
                 n_tokens * max_used
             ];
-            let mut next_pair = 0u32;
             for (t, slots) in per_tok_slots.iter().enumerate() {
                 for (s, slot) in slots.iter().enumerate() {
                     if slot.w13_outer == 0.0 || slot.w2_outer == 0.0 || slot.route_weight == 0.0 {
                         continue;
                     }
-                    let pidx = next_pair;
-                    next_pair += 1;
-                    by_expert[slot.expert_id as usize].push((t as u32, pidx));
-                    token_slots[t * max_used + s] = FpQuantMoeTokenSlot {
-                        pair_idx: pidx,
-                        route_weight: slot.route_weight,
-                    };
+                    by_expert[slot.expert_id as usize].push((t, s, slot.route_weight));
                 }
             }
-            let total_pairs = next_pair as usize;
+            let mut next_pair = 0u32;
             let mut groups = Vec::new();
             for (eid, pairs) in by_expert.iter().enumerate() {
                 for tile in pairs.chunks(FP_QUANT_MOE_GROUP_TILE_M) {
+                    let pair_base = next_pair;
                     let mut tok_idx = [0u32; FP_QUANT_MOE_GROUP_TILE_M];
-                    let mut pair_idx = [0u32; FP_QUANT_MOE_GROUP_TILE_M];
-                    for (j, &(t, p)) in tile.iter().enumerate() {
-                        tok_idx[j] = t;
-                        pair_idx[j] = p;
+                    for (j, &(t, s, rw)) in tile.iter().enumerate() {
+                        tok_idx[j] = t as u32;
+                        token_slots[t * max_used + s] = FpQuantMoeTokenSlot {
+                            pair_idx: next_pair,
+                            route_weight: rw,
+                        };
+                        next_pair += 1;
                     }
                     groups.push(FpQuantMoeGroup {
                         expert_id: eid as u32,
                         count: tile.len() as u32,
+                        pair_base,
+                        _pad0: 0,
                         w13_outer: w13_outer[eid],
                         w2_outer: w2_outer[eid],
+                        _pad1: 0,
+                        _pad2: 0,
                         tok_idx,
-                        pair_idx,
                     });
                 }
             }
-            let mut grp_bytes = Vec::with_capacity(groups.len() * 80);
+            let total_pairs = next_pair as usize;
+            let mut grp_bytes = Vec::with_capacity(groups.len() * std::mem::size_of::<FpQuantMoeGroup>());
             for g in &groups {
                 g.write_le_bytes(&mut grp_bytes);
             }

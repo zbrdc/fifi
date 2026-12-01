@@ -2054,10 +2054,11 @@ impl MetalSafetensorsProjection {
 
             if m >= 2 && grouped_moe_enabled() {
                 // Expert-grouped multi-row MoE: group active (token, slot) assignments by
-                // expert_id into tiles of up to FP_QUANT_MOE_GROUP_TILE_M (8) tokens so each
-                // active expert's quantized weight matrix is read once per tile while preserving
-                // exact per-token slot order in the reduction pass.
-                let mut by_expert: Vec<Vec<(u32, u32)>> = vec![Vec::new(); max_fused_experts];
+                // expert_id into tiles of up to FP_QUANT_MOE_GROUP_TILE_M (8) tokens with
+                // contiguous `pair_base..pair_base+count` storage in `mid`/`y_slots`, while
+                // preserving exact per-token slot order in the reduction pass.
+                let mut by_expert: Vec<Vec<(usize, usize, f32)>> =
+                    vec![Vec::new(); max_fused_experts];
                 let mut token_slots: Vec<FpQuantMoeTokenSlot> = vec![
                     FpQuantMoeTokenSlot {
                         pair_idx: FP_QUANT_MOE_INACTIVE_PAIR,
@@ -2065,7 +2066,6 @@ impl MetalSafetensorsProjection {
                     };
                     m * max_used
                 ];
-                let mut next_pair = 0u32;
                 for (t, slots) in all_slots.iter().enumerate() {
                     if !fused_mask[t] {
                         continue;
@@ -2077,16 +2077,10 @@ impl MetalSafetensorsProjection {
                         {
                             continue;
                         }
-                        let pidx = next_pair;
-                        next_pair += 1;
-                        by_expert[slot.expert_id as usize].push((t as u32, pidx));
-                        token_slots[t * max_used + s] = FpQuantMoeTokenSlot {
-                            pair_idx: pidx,
-                            route_weight: slot.route_weight,
-                        };
+                        by_expert[slot.expert_id as usize].push((t, s, slot.route_weight));
                     }
                 }
-                let total_pairs = next_pair as usize;
+                let mut next_pair = 0u32;
                 let mut unique_experts = 0usize;
                 let mut groups: Vec<FpQuantMoeGroup> = Vec::with_capacity(max_fused_experts);
                 for (eid, pairs) in by_expert.iter().enumerate() {
@@ -2095,22 +2089,30 @@ impl MetalSafetensorsProjection {
                     }
                     unique_experts += 1;
                     for tile in pairs.chunks(FP_QUANT_MOE_GROUP_TILE_M) {
+                        let pair_base = next_pair;
                         let mut tok_idx = [0u32; FP_QUANT_MOE_GROUP_TILE_M];
-                        let mut pair_idx = [0u32; FP_QUANT_MOE_GROUP_TILE_M];
-                        for (j, &(t, p)) in tile.iter().enumerate() {
-                            tok_idx[j] = t;
-                            pair_idx[j] = p;
+                        for (j, &(t, s, rw)) in tile.iter().enumerate() {
+                            tok_idx[j] = t as u32;
+                            token_slots[t * max_used + s] = FpQuantMoeTokenSlot {
+                                pair_idx: next_pair,
+                                route_weight: rw,
+                            };
+                            next_pair += 1;
                         }
                         groups.push(FpQuantMoeGroup {
                             expert_id: eid as u32,
                             count: tile.len() as u32,
+                            pair_base,
+                            _pad0: 0,
                             w13_outer: w13.outer_scales[eid],
                             w2_outer: w2.outer_scales[eid],
+                            _pad1: 0,
+                            _pad2: 0,
                             tok_idx,
-                            pair_idx,
                         });
                     }
                 }
+                let total_pairs = next_pair as usize;
                 grouped_moe_stats::record(total_pairs, unique_experts, groups.len());
 
                 let group_bytes = groups.len() * std::mem::size_of::<FpQuantMoeGroup>();
@@ -2175,7 +2177,10 @@ impl MetalSafetensorsProjection {
                     mid: mid_buf.range(0, total_pairs.max(1) * n_pairs * 4)?,
                     y_slots: y_buf.range(0, total_pairs.max(1) * hidden * 4)?,
                     out: acc_buf.range(0, m * hidden * 4)?,
-                    groups: grp_buf.range(0, group_bytes.max(80))?,
+                    groups: grp_buf.range(
+                        0,
+                        group_bytes.max(std::mem::size_of::<FpQuantMoeGroup>()),
+                    )?,
                     token_slots: ts_buf.range(0, slot_bytes)?,
                 })?;
                 frame.drain()?;

@@ -613,11 +613,14 @@ constant constexpr uint kMoeInactivePair = 0xffffffffu;
 
 struct FpQuantMoeGroup {
   uint expert_id;
-  uint count; // 1..=kMoeGroupTileM
+  uint count;     // 1..=kMoeGroupTileM
+  uint pair_base; // contiguous base index into mid / y_slots (pair_base..pair_base+count)
+  uint _pad0;
   float w13_outer;
   float w2_outer;
+  uint _pad1;
+  uint _pad2;
   uint tok_idx[kMoeGroupTileM];
-  uint pair_idx[kMoeGroupTileM];
 };
 
 struct FpQuantMoeTokenSlot {
@@ -655,19 +658,14 @@ static inline void nvfp4_load16(device const uchar *cp,
               kE2M1[c1.w & 0x0fu], kE2M1[c1.w >> 4u]);
 }
 
-static inline float nvfp4_dot16(float4 w0, float4 w1, float4 w2, float4 w3,
-                                device const float *xp) {
-  const float4 x0 = float4(*(device const packed_float4 *)(xp + 0u));
-  const float4 x1 = float4(*(device const packed_float4 *)(xp + 4u));
-  const float4 x2 = float4(*(device const packed_float4 *)(xp + 8u));
-  const float4 x3 = float4(*(device const packed_float4 *)(xp + 12u));
-  return (metal::dot(w0, x0) + metal::dot(w1, x1)) +
-         (metal::dot(w2, x2) + metal::dot(w3, x3));
+static inline float nvfp4_dot16_tg(float4 w0, float4 w1, float4 w2, float4 w3,
+                                   threadgroup const float4 *xp) {
+  return (metal::dot(w0, xp[0]) + metal::dot(w1, xp[1])) +
+         (metal::dot(w2, xp[2]) + metal::dot(w3, xp[3]));
 }
 
-static inline float mxfp8_acc4(float d, float w0, float w1, float w2, float w3,
-                               device const float *xp) {
-  const float4 xv = float4(*(device const packed_float4 *)(xp));
+static inline float mxfp8_acc4_tg(float d, float w0, float w1, float w2, float w3,
+                                  float4 xv) {
   d = fma(w0, xv.x, d);
   d = fma(w1, xv.y, d);
   d = fma(w2, xv.z, d);
@@ -698,7 +696,10 @@ static inline void finish_w2_slot(float acc, float w2_outer,
 }
 
 // Grid = (ceil(n_pairs / 8) * 256, n_groups, 1), TG = (256, 1, 1).
-// Register-resident NVFP4 grouped w13 + softcap SwiGLU (zero thread-local arrays/spills).
+// Threadgroup-staged NVFP4 grouped w13 + softcap SwiGLU:
+// Cooperatively stages 32 NVFP4 groups (512 floats) per token into 16 KB threadgroup SRAM
+// once per threadgroup (shared across 8 simdgroups x gate+up = 16 rows), eliminating redundant
+// L1/L2 activation reads while keeping exact scalar-register accumulation and contiguous mid writes.
 kernel void fp_quant_moe_w13_swiglu_grouped_nvfp4(device const uchar *codes_base [[buffer(0)]],
                                                   device const uchar *scales_base [[buffer(1)]],
                                                   device const float *x [[buffer(2)]],
@@ -708,145 +709,146 @@ kernel void fp_quant_moe_w13_swiglu_grouped_nvfp4(device const uchar *codes_base
                                                   uint lane [[thread_index_in_simdgroup]],
                                                   uint group [[simdgroup_index_in_threadgroup]],
                                                   uint2 gid [[threadgroup_position_in_grid]]) {
-  const uint pair = gid.x * kFpGroups + group;
   const uint gidx = gid.y;
-  if (pair >= p.n_pairs || gidx >= p.n_groups) return;
-  const FpQuantMoeGroup grp = groups[gidx];
+  if (gidx >= p.n_groups) return;
+  device const FpQuantMoeGroup &grp = groups[gidx];
   const uint count = min(grp.count, kMoeGroupTileM);
   if (count == 0u) return;
+
+  const uint pair = gid.x * kFpGroups + group;
+  const bool valid_row = (pair < p.n_pairs);
+  const uint tid = group * 32u + lane;
+  const uint half_tok = tid >> 7u;
+  const uint v4 = tid & 127u;
+  const uint lb = lane << 2u;
 
   const uint n_groups = p.hidden >> 4u;
   const size_t row_cbytes = size_t(p.hidden >> 1u);
   const uint row_g = 2u * pair;
+  const uint eid = grp.expert_id;
   device const uchar *codes_g = codes_base + size_t(p.codes_off) +
-                                size_t(grp.expert_id) * size_t(p.expert_code_stride) +
+                                size_t(eid) * size_t(p.expert_code_stride) +
                                 size_t(row_g) * row_cbytes;
   device const uchar *scales_g = scales_base + size_t(p.scales_off) +
-                                 size_t(grp.expert_id) * size_t(p.expert_scale_stride) +
+                                 size_t(eid) * size_t(p.expert_scale_stride) +
                                  size_t(row_g) * size_t(n_groups);
 
-  const uint h = p.hidden;
-  const uint o0 = grp.tok_idx[0] * h;
-  const uint o1 = (count > 1u) ? grp.tok_idx[1] * h : o0;
-  const uint o2 = (count > 2u) ? grp.tok_idx[2] * h : o0;
-  const uint o3 = (count > 3u) ? grp.tok_idx[3] * h : o0;
-  const uint o4 = (count > 4u) ? grp.tok_idx[4] * h : o0;
-  const uint o5 = (count > 5u) ? grp.tok_idx[5] * h : o0;
-  const uint o6 = (count > 6u) ? grp.tok_idx[6] * h : o0;
-  const uint o7 = (count > 7u) ? grp.tok_idx[7] * h : o0;
+  threadgroup float4 sx[kMoeGroupTileM][128];
 
   float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
   float g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
   float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
   float u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
 
-  if (count == 1u) {
-    device const float *x_tok = x + o0;
-    for (uint g = lane; g < n_groups; g += 32u) {
-      device const float *xp = x_tok + (g << 4u);
-      const float4 x0 = float4(*(device const packed_float4 *)(xp + 0u));
-      const float4 x1 = float4(*(device const packed_float4 *)(xp + 4u));
-      const float4 x2 = float4(*(device const packed_float4 *)(xp + 8u));
-      const float4 x3 = float4(*(device const packed_float4 *)(xp + 12u));
-      const size_t goff = size_t(g) * 8u;
-      float4 w0, w1, w2, w3;
-      {
-        const float sc = decode_e4m3(scales_g[g]);
-        nvfp4_load16(codes_g + goff, w0, w1, w2, w3);
-        g0 = fma(sc, (metal::dot(w0, x0) + metal::dot(w1, x1)) +
-                     (metal::dot(w2, x2) + metal::dot(w3, x3)), g0);
-      }
-      {
-        const float sc = decode_e4m3(scales_g[size_t(n_groups) + size_t(g)]);
-        nvfp4_load16(codes_g + row_cbytes + goff, w0, w1, w2, w3);
-        u0 = fma(sc, (metal::dot(w0, x0) + metal::dot(w1, x1)) +
-                     (metal::dot(w2, x2) + metal::dot(w3, x3)), u0);
+  for (uint g_base = 0u; g_base < n_groups; g_base += 32u) {
+    const uint valid_v4 = min(32u, n_groups - g_base) << 2u;
+    const uint x_base_f = g_base << 4u;
+    for (uint k = 0u; k < count; k += 2u) {
+      const uint kk = k + half_tok;
+      if (kk < count && v4 < valid_v4) {
+        device const float *src =
+            x + size_t(grp.tok_idx[kk]) * size_t(p.hidden) + size_t(x_base_f + (v4 << 2u));
+        sx[kk][v4] = float4(*(device const packed_float4 *)(src));
       }
     }
-  } else if (count == 2u) {
-    for (uint g = lane; g < n_groups; g += 32u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint g = g_base + lane;
+    if (valid_row && g < n_groups) {
       const size_t goff = size_t(g) * 8u;
-      const uint xb = g << 4u;
       float4 w0, w1, w2, w3;
-      {
-        const float sc = decode_e4m3(scales_g[g]);
-        nvfp4_load16(codes_g + goff, w0, w1, w2, w3);
-        g0 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o0 + xb), g0);
-        g1 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o1 + xb), g1);
-      }
-      {
-        const float sc = decode_e4m3(scales_g[size_t(n_groups) + size_t(g)]);
-        nvfp4_load16(codes_g + row_cbytes + goff, w0, w1, w2, w3);
-        u0 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o0 + xb), u0);
-        u1 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o1 + xb), u1);
+      if (count == 1u) {
+        const float4 x0 = sx[0][lb + 0u];
+        const float4 x1 = sx[0][lb + 1u];
+        const float4 x2 = sx[0][lb + 2u];
+        const float4 x3 = sx[0][lb + 3u];
+        {
+          const float sc = decode_e4m3(scales_g[g]);
+          nvfp4_load16(codes_g + goff, w0, w1, w2, w3);
+          g0 = fma(sc, (metal::dot(w0, x0) + metal::dot(w1, x1)) +
+                       (metal::dot(w2, x2) + metal::dot(w3, x3)), g0);
+        }
+        {
+          const float sc = decode_e4m3(scales_g[size_t(n_groups) + size_t(g)]);
+          nvfp4_load16(codes_g + row_cbytes + goff, w0, w1, w2, w3);
+          u0 = fma(sc, (metal::dot(w0, x0) + metal::dot(w1, x1)) +
+                       (metal::dot(w2, x2) + metal::dot(w3, x3)), u0);
+        }
+      } else if (count == 2u) {
+        {
+          const float sc = decode_e4m3(scales_g[g]);
+          nvfp4_load16(codes_g + goff, w0, w1, w2, w3);
+          g0 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[0][lb]), g0);
+          g1 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[1][lb]), g1);
+        }
+        {
+          const float sc = decode_e4m3(scales_g[size_t(n_groups) + size_t(g)]);
+          nvfp4_load16(codes_g + row_cbytes + goff, w0, w1, w2, w3);
+          u0 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[0][lb]), u0);
+          u1 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[1][lb]), u1);
+        }
+      } else if (count <= 4u) {
+        {
+          const float sc = decode_e4m3(scales_g[g]);
+          nvfp4_load16(codes_g + goff, w0, w1, w2, w3);
+          g0 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[0][lb]), g0);
+          g1 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[1][lb]), g1);
+          g2 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[2][lb]), g2);
+          if (count > 3u) g3 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[3][lb]), g3);
+        }
+        {
+          const float sc = decode_e4m3(scales_g[size_t(n_groups) + size_t(g)]);
+          nvfp4_load16(codes_g + row_cbytes + goff, w0, w1, w2, w3);
+          u0 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[0][lb]), u0);
+          u1 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[1][lb]), u1);
+          u2 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[2][lb]), u2);
+          if (count > 3u) u3 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[3][lb]), u3);
+        }
+      } else {
+        {
+          const float sc = decode_e4m3(scales_g[g]);
+          nvfp4_load16(codes_g + goff, w0, w1, w2, w3);
+          g0 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[0][lb]), g0);
+          g1 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[1][lb]), g1);
+          g2 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[2][lb]), g2);
+          g3 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[3][lb]), g3);
+          g4 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[4][lb]), g4);
+          if (count > 5u) g5 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[5][lb]), g5);
+          if (count > 6u) g6 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[6][lb]), g6);
+          if (count > 7u) g7 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[7][lb]), g7);
+        }
+        {
+          const float sc = decode_e4m3(scales_g[size_t(n_groups) + size_t(g)]);
+          nvfp4_load16(codes_g + row_cbytes + goff, w0, w1, w2, w3);
+          u0 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[0][lb]), u0);
+          u1 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[1][lb]), u1);
+          u2 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[2][lb]), u2);
+          u3 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[3][lb]), u3);
+          u4 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[4][lb]), u4);
+          if (count > 5u) u5 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[5][lb]), u5);
+          if (count > 6u) u6 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[6][lb]), u6);
+          if (count > 7u) u7 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[7][lb]), u7);
+        }
       }
     }
-  } else if (count <= 4u) {
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const size_t goff = size_t(g) * 8u;
-      const uint xb = g << 4u;
-      float4 w0, w1, w2, w3;
-      {
-        const float sc = decode_e4m3(scales_g[g]);
-        nvfp4_load16(codes_g + goff, w0, w1, w2, w3);
-        g0 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o0 + xb), g0);
-        g1 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o1 + xb), g1);
-        g2 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o2 + xb), g2);
-        g3 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o3 + xb), g3);
-      }
-      {
-        const float sc = decode_e4m3(scales_g[size_t(n_groups) + size_t(g)]);
-        nvfp4_load16(codes_g + row_cbytes + goff, w0, w1, w2, w3);
-        u0 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o0 + xb), u0);
-        u1 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o1 + xb), u1);
-        u2 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o2 + xb), u2);
-        u3 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o3 + xb), u3);
-      }
-    }
-  } else {
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const size_t goff = size_t(g) * 8u;
-      const uint xb = g << 4u;
-      float4 w0, w1, w2, w3;
-      {
-        const float sc = decode_e4m3(scales_g[g]);
-        nvfp4_load16(codes_g + goff, w0, w1, w2, w3);
-        g0 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o0 + xb), g0);
-        g1 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o1 + xb), g1);
-        g2 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o2 + xb), g2);
-        g3 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o3 + xb), g3);
-        g4 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o4 + xb), g4);
-        g5 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o5 + xb), g5);
-        g6 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o6 + xb), g6);
-        g7 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o7 + xb), g7);
-      }
-      {
-        const float sc = decode_e4m3(scales_g[size_t(n_groups) + size_t(g)]);
-        nvfp4_load16(codes_g + row_cbytes + goff, w0, w1, w2, w3);
-        u0 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o0 + xb), u0);
-        u1 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o1 + xb), u1);
-        u2 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o2 + xb), u2);
-        u3 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o3 + xb), u3);
-        u4 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o4 + xb), u4);
-        u5 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o5 + xb), u5);
-        u6 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o6 + xb), u6);
-        u7 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, x + o7 + xb), u7);
-      }
-    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  finish_w13_slot(g0, u0, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[0], p.n_pairs, pair, lane);
-  if (count > 1u) finish_w13_slot(g1, u1, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[1], p.n_pairs, pair, lane);
-  if (count > 2u) finish_w13_slot(g2, u2, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[2], p.n_pairs, pair, lane);
-  if (count > 3u) finish_w13_slot(g3, u3, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[3], p.n_pairs, pair, lane);
-  if (count > 4u) finish_w13_slot(g4, u4, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[4], p.n_pairs, pair, lane);
-  if (count > 5u) finish_w13_slot(g5, u5, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[5], p.n_pairs, pair, lane);
-  if (count > 6u) finish_w13_slot(g6, u6, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[6], p.n_pairs, pair, lane);
-  if (count > 7u) finish_w13_slot(g7, u7, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[7], p.n_pairs, pair, lane);
+  if (!valid_row) return;
+  const uint pb = grp.pair_base;
+  const float w13_outer = grp.w13_outer;
+  finish_w13_slot(g0, u0, w13_outer, p.gate_cap, p.up_cap, mid, pb + 0u, p.n_pairs, pair, lane);
+  if (count > 1u) finish_w13_slot(g1, u1, w13_outer, p.gate_cap, p.up_cap, mid, pb + 1u, p.n_pairs, pair, lane);
+  if (count > 2u) finish_w13_slot(g2, u2, w13_outer, p.gate_cap, p.up_cap, mid, pb + 2u, p.n_pairs, pair, lane);
+  if (count > 3u) finish_w13_slot(g3, u3, w13_outer, p.gate_cap, p.up_cap, mid, pb + 3u, p.n_pairs, pair, lane);
+  if (count > 4u) finish_w13_slot(g4, u4, w13_outer, p.gate_cap, p.up_cap, mid, pb + 4u, p.n_pairs, pair, lane);
+  if (count > 5u) finish_w13_slot(g5, u5, w13_outer, p.gate_cap, p.up_cap, mid, pb + 5u, p.n_pairs, pair, lane);
+  if (count > 6u) finish_w13_slot(g6, u6, w13_outer, p.gate_cap, p.up_cap, mid, pb + 6u, p.n_pairs, pair, lane);
+  if (count > 7u) finish_w13_slot(g7, u7, w13_outer, p.gate_cap, p.up_cap, mid, pb + 7u, p.n_pairs, pair, lane);
 }
 
 // Grid = (ceil(n_pairs / 8) * 256, n_groups, 1), TG = (256, 1, 1).
-// Register-resident MXFP8 grouped w13 + softcap SwiGLU (zero thread-local arrays/spills).
+// Threadgroup-staged MXFP8 grouped w13 + softcap SwiGLU (two 16-float halves per 32-float group).
 kernel void fp_quant_moe_w13_swiglu_grouped_mxfp8(device const uchar *codes_base [[buffer(0)]],
                                                   device const uchar *scales_base [[buffer(1)]],
                                                   device const float *x [[buffer(2)]],
@@ -856,202 +858,146 @@ kernel void fp_quant_moe_w13_swiglu_grouped_mxfp8(device const uchar *codes_base
                                                   uint lane [[thread_index_in_simdgroup]],
                                                   uint group [[simdgroup_index_in_threadgroup]],
                                                   uint2 gid [[threadgroup_position_in_grid]]) {
-  const uint pair = gid.x * kFpGroups + group;
   const uint gidx = gid.y;
-  if (pair >= p.n_pairs || gidx >= p.n_groups) return;
-  const FpQuantMoeGroup grp = groups[gidx];
+  if (gidx >= p.n_groups) return;
+  device const FpQuantMoeGroup &grp = groups[gidx];
   const uint count = min(grp.count, kMoeGroupTileM);
   if (count == 0u) return;
+
+  const uint pair = gid.x * kFpGroups + group;
+  const bool valid_row = (pair < p.n_pairs);
+  const uint tid = group * 32u + lane;
+  const uint half_tok = tid >> 7u;
+  const uint v4 = tid & 127u;
+  const uint v4_grp = v4 >> 2u;   // 0..31 group within tile
+  const uint v4_sub = v4 & 3u;    // 0..3 float4 within 16-float half
+  const uint lb = lane << 2u;
 
   const uint n_groups = p.hidden >> 5u;
   const size_t row_cbytes = size_t(p.hidden);
   const uint row_g = 2u * pair;
+  const uint eid = grp.expert_id;
   device const uchar *codes_g = codes_base + size_t(p.codes_off) +
-                                size_t(grp.expert_id) * size_t(p.expert_code_stride) +
+                                size_t(eid) * size_t(p.expert_code_stride) +
                                 size_t(row_g) * row_cbytes;
   device const uchar *scales_g = scales_base + size_t(p.scales_off) +
-                                 size_t(grp.expert_id) * size_t(p.expert_scale_stride) +
+                                 size_t(eid) * size_t(p.expert_scale_stride) +
                                  size_t(row_g) * size_t(n_groups);
 
-  const uint h = p.hidden;
-  const uint o0 = grp.tok_idx[0] * h;
-  const uint o1 = (count > 1u) ? grp.tok_idx[1] * h : o0;
-  const uint o2 = (count > 2u) ? grp.tok_idx[2] * h : o0;
-  const uint o3 = (count > 3u) ? grp.tok_idx[3] * h : o0;
-  const uint o4 = (count > 4u) ? grp.tok_idx[4] * h : o0;
-  const uint o5 = (count > 5u) ? grp.tok_idx[5] * h : o0;
-  const uint o6 = (count > 6u) ? grp.tok_idx[6] * h : o0;
-  const uint o7 = (count > 7u) ? grp.tok_idx[7] * h : o0;
+  threadgroup float4 sx[kMoeGroupTileM][128];
 
   float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
   float g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
   float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
   float u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
 
-  if (count == 1u) {
-    device const float *x_tok = x + o0;
-    for (uint g = lane; g < n_groups; g += 32u) {
+  for (uint g_base = 0u; g_base < n_groups; g_base += 32u) {
+    const uint valid_grps = min(32u, n_groups - g_base);
+    const uint g = g_base + lane;
+    float dg0 = 0.0f, dg1 = 0.0f, dg2 = 0.0f, dg3 = 0.0f;
+    float dg4 = 0.0f, dg5 = 0.0f, dg6 = 0.0f, dg7 = 0.0f;
+    float du0 = 0.0f, du1 = 0.0f, du2 = 0.0f, du3 = 0.0f;
+    float du4 = 0.0f, du5 = 0.0f, du6 = 0.0f, du7 = 0.0f;
+
+    for (uint h_idx = 0u; h_idx < 2u; ++h_idx) {
+      const uint half_off_f = h_idx << 4u;
+      for (uint k = 0u; k < count; k += 2u) {
+        const uint kk = k + half_tok;
+        if (kk < count && v4_grp < valid_grps) {
+          const uint x_f = ((g_base + v4_grp) << 5u) + half_off_f + (v4_sub << 2u);
+          device const float *src = x + size_t(grp.tok_idx[kk]) * size_t(p.hidden) + size_t(x_f);
+          sx[kk][v4] = float4(*(device const packed_float4 *)(src));
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (valid_row && g < n_groups) {
+        const size_t goff = size_t(g) * 32u + size_t(half_off_f);
+        for (uint step = 0u; step < 4u; ++step) {
+          const uint i = step << 2u;
+          const uchar4 cg = uchar4(*(device const packed_uchar4 *)(codes_g + goff + i));
+          const float wg0 = decode_e4m3(cg.x), wg1 = decode_e4m3(cg.y);
+          const float wg2 = decode_e4m3(cg.z), wg3 = decode_e4m3(cg.w);
+          const uchar4 cu = uchar4(*(device const packed_uchar4 *)(codes_g + row_cbytes + goff + i));
+          const float wu0 = decode_e4m3(cu.x), wu1 = decode_e4m3(cu.y);
+          const float wu2 = decode_e4m3(cu.z), wu3 = decode_e4m3(cu.w);
+          const uint sidx = lb + step;
+          {
+            const float4 xv = sx[0][sidx];
+            dg0 = mxfp8_acc4_tg(dg0, wg0, wg1, wg2, wg3, xv);
+            du0 = mxfp8_acc4_tg(du0, wu0, wu1, wu2, wu3, xv);
+          }
+          if (count > 1u) {
+            const float4 xv = sx[1][sidx];
+            dg1 = mxfp8_acc4_tg(dg1, wg0, wg1, wg2, wg3, xv);
+            du1 = mxfp8_acc4_tg(du1, wu0, wu1, wu2, wu3, xv);
+          }
+          if (count > 2u) {
+            const float4 xv = sx[2][sidx];
+            dg2 = mxfp8_acc4_tg(dg2, wg0, wg1, wg2, wg3, xv);
+            du2 = mxfp8_acc4_tg(du2, wu0, wu1, wu2, wu3, xv);
+          }
+          if (count > 3u) {
+            const float4 xv = sx[3][sidx];
+            dg3 = mxfp8_acc4_tg(dg3, wg0, wg1, wg2, wg3, xv);
+            du3 = mxfp8_acc4_tg(du3, wu0, wu1, wu2, wu3, xv);
+          }
+          if (count > 4u) {
+            const float4 xv = sx[4][sidx];
+            dg4 = mxfp8_acc4_tg(dg4, wg0, wg1, wg2, wg3, xv);
+            du4 = mxfp8_acc4_tg(du4, wu0, wu1, wu2, wu3, xv);
+          }
+          if (count > 5u) {
+            const float4 xv = sx[5][sidx];
+            dg5 = mxfp8_acc4_tg(dg5, wg0, wg1, wg2, wg3, xv);
+            du5 = mxfp8_acc4_tg(du5, wu0, wu1, wu2, wu3, xv);
+          }
+          if (count > 6u) {
+            const float4 xv = sx[6][sidx];
+            dg6 = mxfp8_acc4_tg(dg6, wg0, wg1, wg2, wg3, xv);
+            du6 = mxfp8_acc4_tg(du6, wu0, wu1, wu2, wu3, xv);
+          }
+          if (count > 7u) {
+            const float4 xv = sx[7][sidx];
+            dg7 = mxfp8_acc4_tg(dg7, wg0, wg1, wg2, wg3, xv);
+            du7 = mxfp8_acc4_tg(du7, wu0, wu1, wu2, wu3, xv);
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_row && g < n_groups) {
       const float sc_g = decode_e8m0(scales_g[g]);
       const float sc_u = decode_e8m0(scales_g[size_t(n_groups) + size_t(g)]);
-      const size_t goff = size_t(g) * 32u;
-      const uint x_off = g << 5u;
-      float dg = 0.0f;
-      float du = 0.0f;
-      for (uint i = 0u; i < 32u; i += 4u) {
-        const uchar4 cg = uchar4(*(device const packed_uchar4 *)(codes_g + goff + i));
-        const uchar4 cu = uchar4(*(device const packed_uchar4 *)(codes_g + row_cbytes + goff + i));
-        const float4 xv = float4(*(device const packed_float4 *)(x_tok + x_off + i));
-        dg = fma(decode_e4m3(cg.x), xv.x, dg);
-        dg = fma(decode_e4m3(cg.y), xv.y, dg);
-        dg = fma(decode_e4m3(cg.z), xv.z, dg);
-        dg = fma(decode_e4m3(cg.w), xv.w, dg);
-        du = fma(decode_e4m3(cu.x), xv.x, du);
-        du = fma(decode_e4m3(cu.y), xv.y, du);
-        du = fma(decode_e4m3(cu.z), xv.z, du);
-        du = fma(decode_e4m3(cu.w), xv.w, du);
-      }
-      g0 = fma(sc_g, dg, g0);
-      u0 = fma(sc_u, du, u0);
-    }
-  } else if (count == 2u) {
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const size_t goff = size_t(g) * 32u;
-      const uint x_off = g << 5u;
-      {
-        const float sc = decode_e8m0(scales_g[g]);
-        float d0 = 0.0f, d1 = 0.0f;
-        for (uint i = 0u; i < 32u; i += 4u) {
-          const uchar4 c = uchar4(*(device const packed_uchar4 *)(codes_g + goff + i));
-          const float w0 = decode_e4m3(c.x), w1 = decode_e4m3(c.y);
-          const float w2 = decode_e4m3(c.z), w3 = decode_e4m3(c.w);
-          const uint xi = x_off + i;
-          d0 = mxfp8_acc4(d0, w0, w1, w2, w3, x + o0 + xi);
-          d1 = mxfp8_acc4(d1, w0, w1, w2, w3, x + o1 + xi);
-        }
-        g0 = fma(sc, d0, g0);
-        g1 = fma(sc, d1, g1);
-      }
-      {
-        const float sc = decode_e8m0(scales_g[size_t(n_groups) + size_t(g)]);
-        float d0 = 0.0f, d1 = 0.0f;
-        for (uint i = 0u; i < 32u; i += 4u) {
-          const uchar4 c = uchar4(*(device const packed_uchar4 *)(codes_g + row_cbytes + goff + i));
-          const float w0 = decode_e4m3(c.x), w1 = decode_e4m3(c.y);
-          const float w2 = decode_e4m3(c.z), w3 = decode_e4m3(c.w);
-          const uint xi = x_off + i;
-          d0 = mxfp8_acc4(d0, w0, w1, w2, w3, x + o0 + xi);
-          d1 = mxfp8_acc4(d1, w0, w1, w2, w3, x + o1 + xi);
-        }
-        u0 = fma(sc, d0, u0);
-        u1 = fma(sc, d1, u1);
-      }
-    }
-  } else if (count <= 4u) {
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const size_t goff = size_t(g) * 32u;
-      const uint x_off = g << 5u;
-      {
-        const float sc = decode_e8m0(scales_g[g]);
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        for (uint i = 0u; i < 32u; i += 4u) {
-          const uchar4 c = uchar4(*(device const packed_uchar4 *)(codes_g + goff + i));
-          const float w0 = decode_e4m3(c.x), w1 = decode_e4m3(c.y);
-          const float w2 = decode_e4m3(c.z), w3 = decode_e4m3(c.w);
-          const uint xi = x_off + i;
-          d0 = mxfp8_acc4(d0, w0, w1, w2, w3, x + o0 + xi);
-          d1 = mxfp8_acc4(d1, w0, w1, w2, w3, x + o1 + xi);
-          d2 = mxfp8_acc4(d2, w0, w1, w2, w3, x + o2 + xi);
-          d3 = mxfp8_acc4(d3, w0, w1, w2, w3, x + o3 + xi);
-        }
-        g0 = fma(sc, d0, g0);
-        g1 = fma(sc, d1, g1);
-        g2 = fma(sc, d2, g2);
-        g3 = fma(sc, d3, g3);
-      }
-      {
-        const float sc = decode_e8m0(scales_g[size_t(n_groups) + size_t(g)]);
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        for (uint i = 0u; i < 32u; i += 4u) {
-          const uchar4 c = uchar4(*(device const packed_uchar4 *)(codes_g + row_cbytes + goff + i));
-          const float w0 = decode_e4m3(c.x), w1 = decode_e4m3(c.y);
-          const float w2 = decode_e4m3(c.z), w3 = decode_e4m3(c.w);
-          const uint xi = x_off + i;
-          d0 = mxfp8_acc4(d0, w0, w1, w2, w3, x + o0 + xi);
-          d1 = mxfp8_acc4(d1, w0, w1, w2, w3, x + o1 + xi);
-          d2 = mxfp8_acc4(d2, w0, w1, w2, w3, x + o2 + xi);
-          d3 = mxfp8_acc4(d3, w0, w1, w2, w3, x + o3 + xi);
-        }
-        u0 = fma(sc, d0, u0);
-        u1 = fma(sc, d1, u1);
-        u2 = fma(sc, d2, u2);
-        u3 = fma(sc, d3, u3);
-      }
-    }
-  } else {
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const size_t goff = size_t(g) * 32u;
-      const uint x_off = g << 5u;
-      {
-        const float sc = decode_e8m0(scales_g[g]);
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
-        for (uint i = 0u; i < 32u; i += 4u) {
-          const uchar4 c = uchar4(*(device const packed_uchar4 *)(codes_g + goff + i));
-          const float w0 = decode_e4m3(c.x), w1 = decode_e4m3(c.y);
-          const float w2 = decode_e4m3(c.z), w3 = decode_e4m3(c.w);
-          const uint xi = x_off + i;
-          d0 = mxfp8_acc4(d0, w0, w1, w2, w3, x + o0 + xi);
-          d1 = mxfp8_acc4(d1, w0, w1, w2, w3, x + o1 + xi);
-          d2 = mxfp8_acc4(d2, w0, w1, w2, w3, x + o2 + xi);
-          d3 = mxfp8_acc4(d3, w0, w1, w2, w3, x + o3 + xi);
-          d4 = mxfp8_acc4(d4, w0, w1, w2, w3, x + o4 + xi);
-          d5 = mxfp8_acc4(d5, w0, w1, w2, w3, x + o5 + xi);
-          d6 = mxfp8_acc4(d6, w0, w1, w2, w3, x + o6 + xi);
-          d7 = mxfp8_acc4(d7, w0, w1, w2, w3, x + o7 + xi);
-        }
-        g0 = fma(sc, d0, g0); g1 = fma(sc, d1, g1);
-        g2 = fma(sc, d2, g2); g3 = fma(sc, d3, g3);
-        g4 = fma(sc, d4, g4); g5 = fma(sc, d5, g5);
-        g6 = fma(sc, d6, g6); g7 = fma(sc, d7, g7);
-      }
-      {
-        const float sc = decode_e8m0(scales_g[size_t(n_groups) + size_t(g)]);
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
-        for (uint i = 0u; i < 32u; i += 4u) {
-          const uchar4 c = uchar4(*(device const packed_uchar4 *)(codes_g + row_cbytes + goff + i));
-          const float w0 = decode_e4m3(c.x), w1 = decode_e4m3(c.y);
-          const float w2 = decode_e4m3(c.z), w3 = decode_e4m3(c.w);
-          const uint xi = x_off + i;
-          d0 = mxfp8_acc4(d0, w0, w1, w2, w3, x + o0 + xi);
-          d1 = mxfp8_acc4(d1, w0, w1, w2, w3, x + o1 + xi);
-          d2 = mxfp8_acc4(d2, w0, w1, w2, w3, x + o2 + xi);
-          d3 = mxfp8_acc4(d3, w0, w1, w2, w3, x + o3 + xi);
-          d4 = mxfp8_acc4(d4, w0, w1, w2, w3, x + o4 + xi);
-          d5 = mxfp8_acc4(d5, w0, w1, w2, w3, x + o5 + xi);
-          d6 = mxfp8_acc4(d6, w0, w1, w2, w3, x + o6 + xi);
-          d7 = mxfp8_acc4(d7, w0, w1, w2, w3, x + o7 + xi);
-        }
-        u0 = fma(sc, d0, u0); u1 = fma(sc, d1, u1);
-        u2 = fma(sc, d2, u2); u3 = fma(sc, d3, u3);
-        u4 = fma(sc, d4, u4); u5 = fma(sc, d5, u5);
-        u6 = fma(sc, d6, u6); u7 = fma(sc, d7, u7);
-      }
+      g0 = fma(sc_g, dg0, g0); u0 = fma(sc_u, du0, u0);
+      if (count > 1u) { g1 = fma(sc_g, dg1, g1); u1 = fma(sc_u, du1, u1); }
+      if (count > 2u) { g2 = fma(sc_g, dg2, g2); u2 = fma(sc_u, du2, u2); }
+      if (count > 3u) { g3 = fma(sc_g, dg3, g3); u3 = fma(sc_u, du3, u3); }
+      if (count > 4u) { g4 = fma(sc_g, dg4, g4); u4 = fma(sc_u, du4, u4); }
+      if (count > 5u) { g5 = fma(sc_g, dg5, g5); u5 = fma(sc_u, du5, u5); }
+      if (count > 6u) { g6 = fma(sc_g, dg6, g6); u6 = fma(sc_u, du6, u6); }
+      if (count > 7u) { g7 = fma(sc_g, dg7, g7); u7 = fma(sc_u, du7, u7); }
     }
   }
 
-  finish_w13_slot(g0, u0, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[0], p.n_pairs, pair, lane);
-  if (count > 1u) finish_w13_slot(g1, u1, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[1], p.n_pairs, pair, lane);
-  if (count > 2u) finish_w13_slot(g2, u2, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[2], p.n_pairs, pair, lane);
-  if (count > 3u) finish_w13_slot(g3, u3, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[3], p.n_pairs, pair, lane);
-  if (count > 4u) finish_w13_slot(g4, u4, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[4], p.n_pairs, pair, lane);
-  if (count > 5u) finish_w13_slot(g5, u5, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[5], p.n_pairs, pair, lane);
-  if (count > 6u) finish_w13_slot(g6, u6, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[6], p.n_pairs, pair, lane);
-  if (count > 7u) finish_w13_slot(g7, u7, grp.w13_outer, p.gate_cap, p.up_cap, mid, grp.pair_idx[7], p.n_pairs, pair, lane);
+  if (!valid_row) return;
+  const uint pb = grp.pair_base;
+  const float w13_outer = grp.w13_outer;
+  finish_w13_slot(g0, u0, w13_outer, p.gate_cap, p.up_cap, mid, pb + 0u, p.n_pairs, pair, lane);
+  if (count > 1u) finish_w13_slot(g1, u1, w13_outer, p.gate_cap, p.up_cap, mid, pb + 1u, p.n_pairs, pair, lane);
+  if (count > 2u) finish_w13_slot(g2, u2, w13_outer, p.gate_cap, p.up_cap, mid, pb + 2u, p.n_pairs, pair, lane);
+  if (count > 3u) finish_w13_slot(g3, u3, w13_outer, p.gate_cap, p.up_cap, mid, pb + 3u, p.n_pairs, pair, lane);
+  if (count > 4u) finish_w13_slot(g4, u4, w13_outer, p.gate_cap, p.up_cap, mid, pb + 4u, p.n_pairs, pair, lane);
+  if (count > 5u) finish_w13_slot(g5, u5, w13_outer, p.gate_cap, p.up_cap, mid, pb + 5u, p.n_pairs, pair, lane);
+  if (count > 6u) finish_w13_slot(g6, u6, w13_outer, p.gate_cap, p.up_cap, mid, pb + 6u, p.n_pairs, pair, lane);
+  if (count > 7u) finish_w13_slot(g7, u7, w13_outer, p.gate_cap, p.up_cap, mid, pb + 7u, p.n_pairs, pair, lane);
 }
 
-// Grid = (ceil(hidden / 8) * 256, n_groups, 1), TG = (256, 1, 1).
-// Register-resident NVFP4 grouped w2 (zero thread-local arrays/spills).
+// Grid = (ceil(hidden / 16) * 256, n_groups, 1), TG = (256, 1, 1).
+// Threadgroup-staged 2-row-per-simdgroup (16 rows/TG) NVFP4 grouped w2:
+// Reads contiguous mid[pair_base..pair_base+count] once per 16 output rows into 16 KB TG SRAM,
+// cutting L1/L2 activation reads 16x and eliminating scattered mid/y_slots indexing.
 kernel void fp_quant_moe_w2_grouped_nvfp4(device const uchar *codes_base [[buffer(0)]],
                                           device const uchar *scales_base [[buffer(1)]],
                                           device const float *mid [[buffer(2)]],
@@ -1061,91 +1007,109 @@ kernel void fp_quant_moe_w2_grouped_nvfp4(device const uchar *codes_base [[buffe
                                           uint lane [[thread_index_in_simdgroup]],
                                           uint group [[simdgroup_index_in_threadgroup]],
                                           uint2 gid [[threadgroup_position_in_grid]]) {
-  const uint row = gid.x * kFpGroups + group;
   const uint gidx = gid.y;
-  if (row >= p.hidden || gidx >= p.n_groups) return;
-  const FpQuantMoeGroup grp = groups[gidx];
+  if (gidx >= p.n_groups) return;
+  device const FpQuantMoeGroup &grp = groups[gidx];
   const uint count = min(grp.count, kMoeGroupTileM);
   if (count == 0u) return;
 
-  const uint n_groups = p.n_pairs >> 4u;
-  device const uchar *codes = codes_base + size_t(p.codes_off) +
-                              size_t(grp.expert_id) * size_t(p.expert_code_stride) +
-                              size_t(row) * size_t(p.n_pairs >> 1u);
-  device const uchar *scales = scales_base + size_t(p.scales_off) +
-                               size_t(grp.expert_id) * size_t(p.expert_scale_stride) +
-                               size_t(row) * size_t(n_groups);
+  const uint row0 = (gid.x * kFpGroups + group) * 2u;
+  const uint row1 = row0 + 1u;
+  const bool valid0 = (row0 < p.hidden);
+  const bool valid1 = (row1 < p.hidden);
+  const uint tid = group * 32u + lane;
+  const uint half_tok = tid >> 7u;
+  const uint v4 = tid & 127u;
+  const uint lb = lane << 2u;
 
-  const uint np = p.n_pairs;
-  const uint o0 = grp.pair_idx[0] * np;
-  const uint o1 = (count > 1u) ? grp.pair_idx[1] * np : o0;
-  const uint o2 = (count > 2u) ? grp.pair_idx[2] * np : o0;
-  const uint o3 = (count > 3u) ? grp.pair_idx[3] * np : o0;
-  const uint o4 = (count > 4u) ? grp.pair_idx[4] * np : o0;
-  const uint o5 = (count > 5u) ? grp.pair_idx[5] * np : o0;
-  const uint o6 = (count > 6u) ? grp.pair_idx[6] * np : o0;
-  const uint o7 = (count > 7u) ? grp.pair_idx[7] * np : o0;
+  const uint n_groups = p.n_pairs >> 4u;
+  const size_t row_cbytes = size_t(p.n_pairs >> 1u);
+  const uint eid = grp.expert_id;
+  const uint pb = grp.pair_base;
+  device const uchar *codes0 = codes_base + size_t(p.codes_off) +
+                               size_t(eid) * size_t(p.expert_code_stride) +
+                               size_t(row0) * row_cbytes;
+  device const uchar *scales0 = scales_base + size_t(p.scales_off) +
+                                size_t(eid) * size_t(p.expert_scale_stride) +
+                                size_t(row0) * size_t(n_groups);
+
+  threadgroup float4 sx[kMoeGroupTileM][128];
 
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
   float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+  float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
 
-  if (count == 1u) {
-    device const float *m_tok = mid + o0;
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const float sc = decode_e4m3(scales[g]);
-      float4 w0, w1, w2, w3;
-      nvfp4_load16(codes + size_t(g) * 8u, w0, w1, w2, w3);
-      a0 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, m_tok + (g << 4u)), a0);
+  for (uint g_base = 0u; g_base < n_groups; g_base += 32u) {
+    const uint valid_v4 = min(32u, n_groups - g_base) << 2u;
+    const uint m_base_f = g_base << 4u;
+    for (uint k = 0u; k < count; k += 2u) {
+      const uint kk = k + half_tok;
+      if (kk < count && v4 < valid_v4) {
+        device const float *src =
+            mid + size_t(pb + kk) * size_t(p.n_pairs) + size_t(m_base_f + (v4 << 2u));
+        sx[kk][v4] = float4(*(device const packed_float4 *)(src));
+      }
     }
-  } else if (count == 2u) {
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const float sc = decode_e4m3(scales[g]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint g = g_base + lane;
+    if (g < n_groups) {
+      const size_t goff = size_t(g) * 8u;
       float4 w0, w1, w2, w3;
-      nvfp4_load16(codes + size_t(g) * 8u, w0, w1, w2, w3);
-      const uint mb = g << 4u;
-      a0 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o0 + mb), a0);
-      a1 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o1 + mb), a1);
+      if (valid0) {
+        const float sc = decode_e4m3(scales0[g]);
+        nvfp4_load16(codes0 + goff, w0, w1, w2, w3);
+        a0 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[0][lb]), a0);
+        if (count > 1u) a1 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[1][lb]), a1);
+        if (count > 2u) a2 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[2][lb]), a2);
+        if (count > 3u) a3 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[3][lb]), a3);
+        if (count > 4u) a4 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[4][lb]), a4);
+        if (count > 5u) a5 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[5][lb]), a5);
+        if (count > 6u) a6 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[6][lb]), a6);
+        if (count > 7u) a7 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[7][lb]), a7);
+      }
+      if (valid1) {
+        const float sc = decode_e4m3(scales0[size_t(n_groups) + size_t(g)]);
+        nvfp4_load16(codes0 + row_cbytes + goff, w0, w1, w2, w3);
+        b0 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[0][lb]), b0);
+        if (count > 1u) b1 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[1][lb]), b1);
+        if (count > 2u) b2 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[2][lb]), b2);
+        if (count > 3u) b3 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[3][lb]), b3);
+        if (count > 4u) b4 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[4][lb]), b4);
+        if (count > 5u) b5 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[5][lb]), b5);
+        if (count > 6u) b6 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[6][lb]), b6);
+        if (count > 7u) b7 = fma(sc, nvfp4_dot16_tg(w0, w1, w2, w3, &sx[7][lb]), b7);
+      }
     }
-  } else if (count <= 4u) {
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const float sc = decode_e4m3(scales[g]);
-      float4 w0, w1, w2, w3;
-      nvfp4_load16(codes + size_t(g) * 8u, w0, w1, w2, w3);
-      const uint mb = g << 4u;
-      a0 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o0 + mb), a0);
-      a1 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o1 + mb), a1);
-      a2 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o2 + mb), a2);
-      a3 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o3 + mb), a3);
-    }
-  } else {
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const float sc = decode_e4m3(scales[g]);
-      float4 w0, w1, w2, w3;
-      nvfp4_load16(codes + size_t(g) * 8u, w0, w1, w2, w3);
-      const uint mb = g << 4u;
-      a0 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o0 + mb), a0);
-      a1 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o1 + mb), a1);
-      a2 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o2 + mb), a2);
-      a3 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o3 + mb), a3);
-      a4 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o4 + mb), a4);
-      a5 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o5 + mb), a5);
-      a6 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o6 + mb), a6);
-      a7 = fma(sc, nvfp4_dot16(w0, w1, w2, w3, mid + o7 + mb), a7);
-    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  finish_w2_slot(a0, grp.w2_outer, y_slots, grp.pair_idx[0], p.hidden, row, lane);
-  if (count > 1u) finish_w2_slot(a1, grp.w2_outer, y_slots, grp.pair_idx[1], p.hidden, row, lane);
-  if (count > 2u) finish_w2_slot(a2, grp.w2_outer, y_slots, grp.pair_idx[2], p.hidden, row, lane);
-  if (count > 3u) finish_w2_slot(a3, grp.w2_outer, y_slots, grp.pair_idx[3], p.hidden, row, lane);
-  if (count > 4u) finish_w2_slot(a4, grp.w2_outer, y_slots, grp.pair_idx[4], p.hidden, row, lane);
-  if (count > 5u) finish_w2_slot(a5, grp.w2_outer, y_slots, grp.pair_idx[5], p.hidden, row, lane);
-  if (count > 6u) finish_w2_slot(a6, grp.w2_outer, y_slots, grp.pair_idx[6], p.hidden, row, lane);
-  if (count > 7u) finish_w2_slot(a7, grp.w2_outer, y_slots, grp.pair_idx[7], p.hidden, row, lane);
+  const float w2_outer = grp.w2_outer;
+  if (valid0) {
+    finish_w2_slot(a0, w2_outer, y_slots, pb + 0u, p.hidden, row0, lane);
+    if (count > 1u) finish_w2_slot(a1, w2_outer, y_slots, pb + 1u, p.hidden, row0, lane);
+    if (count > 2u) finish_w2_slot(a2, w2_outer, y_slots, pb + 2u, p.hidden, row0, lane);
+    if (count > 3u) finish_w2_slot(a3, w2_outer, y_slots, pb + 3u, p.hidden, row0, lane);
+    if (count > 4u) finish_w2_slot(a4, w2_outer, y_slots, pb + 4u, p.hidden, row0, lane);
+    if (count > 5u) finish_w2_slot(a5, w2_outer, y_slots, pb + 5u, p.hidden, row0, lane);
+    if (count > 6u) finish_w2_slot(a6, w2_outer, y_slots, pb + 6u, p.hidden, row0, lane);
+    if (count > 7u) finish_w2_slot(a7, w2_outer, y_slots, pb + 7u, p.hidden, row0, lane);
+  }
+  if (valid1) {
+    finish_w2_slot(b0, w2_outer, y_slots, pb + 0u, p.hidden, row1, lane);
+    if (count > 1u) finish_w2_slot(b1, w2_outer, y_slots, pb + 1u, p.hidden, row1, lane);
+    if (count > 2u) finish_w2_slot(b2, w2_outer, y_slots, pb + 2u, p.hidden, row1, lane);
+    if (count > 3u) finish_w2_slot(b3, w2_outer, y_slots, pb + 3u, p.hidden, row1, lane);
+    if (count > 4u) finish_w2_slot(b4, w2_outer, y_slots, pb + 4u, p.hidden, row1, lane);
+    if (count > 5u) finish_w2_slot(b5, w2_outer, y_slots, pb + 5u, p.hidden, row1, lane);
+    if (count > 6u) finish_w2_slot(b6, w2_outer, y_slots, pb + 6u, p.hidden, row1, lane);
+    if (count > 7u) finish_w2_slot(b7, w2_outer, y_slots, pb + 7u, p.hidden, row1, lane);
+  }
 }
 
-// Grid = (ceil(hidden / 8) * 256, n_groups, 1), TG = (256, 1, 1).
-// Register-resident MXFP8 grouped w2 (zero thread-local arrays/spills).
+// Grid = (ceil(hidden / 16) * 256, n_groups, 1), TG = (256, 1, 1).
+// Threadgroup-staged 2-row-per-simdgroup (16 rows/TG) MXFP8 grouped w2.
 kernel void fp_quant_moe_w2_grouped_mxfp8(device const uchar *codes_base [[buffer(0)]],
                                           device const uchar *scales_base [[buffer(1)]],
                                           device const float *mid [[buffer(2)]],
@@ -1155,122 +1119,148 @@ kernel void fp_quant_moe_w2_grouped_mxfp8(device const uchar *codes_base [[buffe
                                           uint lane [[thread_index_in_simdgroup]],
                                           uint group [[simdgroup_index_in_threadgroup]],
                                           uint2 gid [[threadgroup_position_in_grid]]) {
-  const uint row = gid.x * kFpGroups + group;
   const uint gidx = gid.y;
-  if (row >= p.hidden || gidx >= p.n_groups) return;
-  const FpQuantMoeGroup grp = groups[gidx];
+  if (gidx >= p.n_groups) return;
+  device const FpQuantMoeGroup &grp = groups[gidx];
   const uint count = min(grp.count, kMoeGroupTileM);
   if (count == 0u) return;
 
-  const uint n_groups = p.n_pairs >> 5u;
-  device const uchar *codes = codes_base + size_t(p.codes_off) +
-                              size_t(grp.expert_id) * size_t(p.expert_code_stride) +
-                              size_t(row) * size_t(p.n_pairs);
-  device const uchar *scales = scales_base + size_t(p.scales_off) +
-                               size_t(grp.expert_id) * size_t(p.expert_scale_stride) +
-                               size_t(row) * size_t(n_groups);
+  const uint row0 = (gid.x * kFpGroups + group) * 2u;
+  const uint row1 = row0 + 1u;
+  const bool valid0 = (row0 < p.hidden);
+  const bool valid1 = (row1 < p.hidden);
+  const uint tid = group * 32u + lane;
+  const uint half_tok = tid >> 7u;
+  const uint v4 = tid & 127u;
+  const uint v4_grp = v4 >> 2u;
+  const uint v4_sub = v4 & 3u;
+  const uint lb = lane << 2u;
 
-  const uint np = p.n_pairs;
-  const uint o0 = grp.pair_idx[0] * np;
-  const uint o1 = (count > 1u) ? grp.pair_idx[1] * np : o0;
-  const uint o2 = (count > 2u) ? grp.pair_idx[2] * np : o0;
-  const uint o3 = (count > 3u) ? grp.pair_idx[3] * np : o0;
-  const uint o4 = (count > 4u) ? grp.pair_idx[4] * np : o0;
-  const uint o5 = (count > 5u) ? grp.pair_idx[5] * np : o0;
-  const uint o6 = (count > 6u) ? grp.pair_idx[6] * np : o0;
-  const uint o7 = (count > 7u) ? grp.pair_idx[7] * np : o0;
+  const uint n_groups = p.n_pairs >> 5u;
+  const size_t row_cbytes = size_t(p.n_pairs);
+  const uint eid = grp.expert_id;
+  const uint pb = grp.pair_base;
+  device const uchar *codes0 = codes_base + size_t(p.codes_off) +
+                               size_t(eid) * size_t(p.expert_code_stride) +
+                               size_t(row0) * row_cbytes;
+  device const uchar *scales0 = scales_base + size_t(p.scales_off) +
+                                size_t(eid) * size_t(p.expert_scale_stride) +
+                                size_t(row0) * size_t(n_groups);
+
+  threadgroup float4 sx[kMoeGroupTileM][128];
 
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
   float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+  float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
 
-  if (count == 1u) {
-    device const float *m_tok = mid + o0;
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const float sc = decode_e8m0(scales[g]);
-      const size_t goff = size_t(g) * 32u;
-      const uint x_off = g << 5u;
-      float d0 = 0.0f;
-      for (uint i = 0u; i < 32u; i += 4u) {
-        const uchar4 c = uchar4(*(device const packed_uchar4 *)(codes + goff + i));
-        d0 = mxfp8_acc4(d0, decode_e4m3(c.x), decode_e4m3(c.y),
-                        decode_e4m3(c.z), decode_e4m3(c.w), m_tok + x_off + i);
+  for (uint g_base = 0u; g_base < n_groups; g_base += 32u) {
+    const uint valid_grps = min(32u, n_groups - g_base);
+    const uint g = g_base + lane;
+    float da0 = 0.0f, da1 = 0.0f, da2 = 0.0f, da3 = 0.0f;
+    float da4 = 0.0f, da5 = 0.0f, da6 = 0.0f, da7 = 0.0f;
+    float db0 = 0.0f, db1 = 0.0f, db2 = 0.0f, db3 = 0.0f;
+    float db4 = 0.0f, db5 = 0.0f, db6 = 0.0f, db7 = 0.0f;
+
+    for (uint h_idx = 0u; h_idx < 2u; ++h_idx) {
+      const uint half_off_f = h_idx << 4u;
+      for (uint k = 0u; k < count; k += 2u) {
+        const uint kk = k + half_tok;
+        if (kk < count && v4_grp < valid_grps) {
+          const uint m_f = ((g_base + v4_grp) << 5u) + half_off_f + (v4_sub << 2u);
+          device const float *src = mid + size_t(pb + kk) * size_t(p.n_pairs) + size_t(m_f);
+          sx[kk][v4] = float4(*(device const packed_float4 *)(src));
+        }
       }
-      a0 = fma(sc, d0, a0);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (g < n_groups) {
+        const size_t goff = size_t(g) * 32u + size_t(half_off_f);
+        if (valid0) {
+          for (uint step = 0u; step < 4u; ++step) {
+            const uint i = step << 2u;
+            const uchar4 c = uchar4(*(device const packed_uchar4 *)(codes0 + goff + i));
+            const float w0 = decode_e4m3(c.x), w1 = decode_e4m3(c.y);
+            const float w2 = decode_e4m3(c.z), w3 = decode_e4m3(c.w);
+            const uint sidx = lb + step;
+            da0 = mxfp8_acc4_tg(da0, w0, w1, w2, w3, sx[0][sidx]);
+            if (count > 1u) da1 = mxfp8_acc4_tg(da1, w0, w1, w2, w3, sx[1][sidx]);
+            if (count > 2u) da2 = mxfp8_acc4_tg(da2, w0, w1, w2, w3, sx[2][sidx]);
+            if (count > 3u) da3 = mxfp8_acc4_tg(da3, w0, w1, w2, w3, sx[3][sidx]);
+            if (count > 4u) da4 = mxfp8_acc4_tg(da4, w0, w1, w2, w3, sx[4][sidx]);
+            if (count > 5u) da5 = mxfp8_acc4_tg(da5, w0, w1, w2, w3, sx[5][sidx]);
+            if (count > 6u) da6 = mxfp8_acc4_tg(da6, w0, w1, w2, w3, sx[6][sidx]);
+            if (count > 7u) da7 = mxfp8_acc4_tg(da7, w0, w1, w2, w3, sx[7][sidx]);
+          }
+        }
+        if (valid1) {
+          for (uint step = 0u; step < 4u; ++step) {
+            const uint i = step << 2u;
+            const uchar4 c = uchar4(*(device const packed_uchar4 *)(codes0 + row_cbytes + goff + i));
+            const float w0 = decode_e4m3(c.x), w1 = decode_e4m3(c.y);
+            const float w2 = decode_e4m3(c.z), w3 = decode_e4m3(c.w);
+            const uint sidx = lb + step;
+            db0 = mxfp8_acc4_tg(db0, w0, w1, w2, w3, sx[0][sidx]);
+            if (count > 1u) db1 = mxfp8_acc4_tg(db1, w0, w1, w2, w3, sx[1][sidx]);
+            if (count > 2u) db2 = mxfp8_acc4_tg(db2, w0, w1, w2, w3, sx[2][sidx]);
+            if (count > 3u) db3 = mxfp8_acc4_tg(db3, w0, w1, w2, w3, sx[3][sidx]);
+            if (count > 4u) db4 = mxfp8_acc4_tg(db4, w0, w1, w2, w3, sx[4][sidx]);
+            if (count > 5u) db5 = mxfp8_acc4_tg(db5, w0, w1, w2, w3, sx[5][sidx]);
+            if (count > 6u) db6 = mxfp8_acc4_tg(db6, w0, w1, w2, w3, sx[6][sidx]);
+            if (count > 7u) db7 = mxfp8_acc4_tg(db7, w0, w1, w2, w3, sx[7][sidx]);
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-  } else if (count == 2u) {
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const float sc = decode_e8m0(scales[g]);
-      const size_t goff = size_t(g) * 32u;
-      const uint x_off = g << 5u;
-      float d0 = 0.0f, d1 = 0.0f;
-      for (uint i = 0u; i < 32u; i += 4u) {
-        const uchar4 c = uchar4(*(device const packed_uchar4 *)(codes + goff + i));
-        const float w0 = decode_e4m3(c.x), w1 = decode_e4m3(c.y);
-        const float w2 = decode_e4m3(c.z), w3 = decode_e4m3(c.w);
-        const uint xi = x_off + i;
-        d0 = mxfp8_acc4(d0, w0, w1, w2, w3, mid + o0 + xi);
-        d1 = mxfp8_acc4(d1, w0, w1, w2, w3, mid + o1 + xi);
+
+    if (g < n_groups) {
+      if (valid0) {
+        const float sc = decode_e8m0(scales0[g]);
+        a0 = fma(sc, da0, a0);
+        if (count > 1u) a1 = fma(sc, da1, a1);
+        if (count > 2u) a2 = fma(sc, da2, a2);
+        if (count > 3u) a3 = fma(sc, da3, a3);
+        if (count > 4u) a4 = fma(sc, da4, a4);
+        if (count > 5u) a5 = fma(sc, da5, a5);
+        if (count > 6u) a6 = fma(sc, da6, a6);
+        if (count > 7u) a7 = fma(sc, da7, a7);
       }
-      a0 = fma(sc, d0, a0);
-      a1 = fma(sc, d1, a1);
-    }
-  } else if (count <= 4u) {
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const float sc = decode_e8m0(scales[g]);
-      const size_t goff = size_t(g) * 32u;
-      const uint x_off = g << 5u;
-      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-      for (uint i = 0u; i < 32u; i += 4u) {
-        const uchar4 c = uchar4(*(device const packed_uchar4 *)(codes + goff + i));
-        const float w0 = decode_e4m3(c.x), w1 = decode_e4m3(c.y);
-        const float w2 = decode_e4m3(c.z), w3 = decode_e4m3(c.w);
-        const uint xi = x_off + i;
-        d0 = mxfp8_acc4(d0, w0, w1, w2, w3, mid + o0 + xi);
-        d1 = mxfp8_acc4(d1, w0, w1, w2, w3, mid + o1 + xi);
-        d2 = mxfp8_acc4(d2, w0, w1, w2, w3, mid + o2 + xi);
-        d3 = mxfp8_acc4(d3, w0, w1, w2, w3, mid + o3 + xi);
+      if (valid1) {
+        const float sc = decode_e8m0(scales0[size_t(n_groups) + size_t(g)]);
+        b0 = fma(sc, db0, b0);
+        if (count > 1u) b1 = fma(sc, db1, b1);
+        if (count > 2u) b2 = fma(sc, db2, b2);
+        if (count > 3u) b3 = fma(sc, db3, b3);
+        if (count > 4u) b4 = fma(sc, db4, b4);
+        if (count > 5u) b5 = fma(sc, db5, b5);
+        if (count > 6u) b6 = fma(sc, db6, b6);
+        if (count > 7u) b7 = fma(sc, db7, b7);
       }
-      a0 = fma(sc, d0, a0);
-      a1 = fma(sc, d1, a1);
-      a2 = fma(sc, d2, a2);
-      a3 = fma(sc, d3, a3);
-    }
-  } else {
-    for (uint g = lane; g < n_groups; g += 32u) {
-      const float sc = decode_e8m0(scales[g]);
-      const size_t goff = size_t(g) * 32u;
-      const uint x_off = g << 5u;
-      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-      float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
-      for (uint i = 0u; i < 32u; i += 4u) {
-        const uchar4 c = uchar4(*(device const packed_uchar4 *)(codes + goff + i));
-        const float w0 = decode_e4m3(c.x), w1 = decode_e4m3(c.y);
-        const float w2 = decode_e4m3(c.z), w3 = decode_e4m3(c.w);
-        const uint xi = x_off + i;
-        d0 = mxfp8_acc4(d0, w0, w1, w2, w3, mid + o0 + xi);
-        d1 = mxfp8_acc4(d1, w0, w1, w2, w3, mid + o1 + xi);
-        d2 = mxfp8_acc4(d2, w0, w1, w2, w3, mid + o2 + xi);
-        d3 = mxfp8_acc4(d3, w0, w1, w2, w3, mid + o3 + xi);
-        d4 = mxfp8_acc4(d4, w0, w1, w2, w3, mid + o4 + xi);
-        d5 = mxfp8_acc4(d5, w0, w1, w2, w3, mid + o5 + xi);
-        d6 = mxfp8_acc4(d6, w0, w1, w2, w3, mid + o6 + xi);
-        d7 = mxfp8_acc4(d7, w0, w1, w2, w3, mid + o7 + xi);
-      }
-      a0 = fma(sc, d0, a0); a1 = fma(sc, d1, a1);
-      a2 = fma(sc, d2, a2); a3 = fma(sc, d3, a3);
-      a4 = fma(sc, d4, a4); a5 = fma(sc, d5, a5);
-      a6 = fma(sc, d6, a6); a7 = fma(sc, d7, a7);
     }
   }
 
-  finish_w2_slot(a0, grp.w2_outer, y_slots, grp.pair_idx[0], p.hidden, row, lane);
-  if (count > 1u) finish_w2_slot(a1, grp.w2_outer, y_slots, grp.pair_idx[1], p.hidden, row, lane);
-  if (count > 2u) finish_w2_slot(a2, grp.w2_outer, y_slots, grp.pair_idx[2], p.hidden, row, lane);
-  if (count > 3u) finish_w2_slot(a3, grp.w2_outer, y_slots, grp.pair_idx[3], p.hidden, row, lane);
-  if (count > 4u) finish_w2_slot(a4, grp.w2_outer, y_slots, grp.pair_idx[4], p.hidden, row, lane);
-  if (count > 5u) finish_w2_slot(a5, grp.w2_outer, y_slots, grp.pair_idx[5], p.hidden, row, lane);
-  if (count > 6u) finish_w2_slot(a6, grp.w2_outer, y_slots, grp.pair_idx[6], p.hidden, row, lane);
-  if (count > 7u) finish_w2_slot(a7, grp.w2_outer, y_slots, grp.pair_idx[7], p.hidden, row, lane);
+  const float w2_outer = grp.w2_outer;
+  if (valid0) {
+    finish_w2_slot(a0, w2_outer, y_slots, pb + 0u, p.hidden, row0, lane);
+    if (count > 1u) finish_w2_slot(a1, w2_outer, y_slots, pb + 1u, p.hidden, row0, lane);
+    if (count > 2u) finish_w2_slot(a2, w2_outer, y_slots, pb + 2u, p.hidden, row0, lane);
+    if (count > 3u) finish_w2_slot(a3, w2_outer, y_slots, pb + 3u, p.hidden, row0, lane);
+    if (count > 4u) finish_w2_slot(a4, w2_outer, y_slots, pb + 4u, p.hidden, row0, lane);
+    if (count > 5u) finish_w2_slot(a5, w2_outer, y_slots, pb + 5u, p.hidden, row0, lane);
+    if (count > 6u) finish_w2_slot(a6, w2_outer, y_slots, pb + 6u, p.hidden, row0, lane);
+    if (count > 7u) finish_w2_slot(a7, w2_outer, y_slots, pb + 7u, p.hidden, row0, lane);
+  }
+  if (valid1) {
+    finish_w2_slot(b0, w2_outer, y_slots, pb + 0u, p.hidden, row1, lane);
+    if (count > 1u) finish_w2_slot(b1, w2_outer, y_slots, pb + 1u, p.hidden, row1, lane);
+    if (count > 2u) finish_w2_slot(b2, w2_outer, y_slots, pb + 2u, p.hidden, row1, lane);
+    if (count > 3u) finish_w2_slot(b3, w2_outer, y_slots, pb + 3u, p.hidden, row1, lane);
+    if (count > 4u) finish_w2_slot(b4, w2_outer, y_slots, pb + 4u, p.hidden, row1, lane);
+    if (count > 5u) finish_w2_slot(b5, w2_outer, y_slots, pb + 5u, p.hidden, row1, lane);
+    if (count > 6u) finish_w2_slot(b6, w2_outer, y_slots, pb + 6u, p.hidden, row1, lane);
+    if (count > 7u) finish_w2_slot(b7, w2_outer, y_slots, pb + 7u, p.hidden, row1, lane);
+  }
 }
 
 // Deterministic slot-ordered weighted reduction across all `n_tokens` in a single dispatch.
