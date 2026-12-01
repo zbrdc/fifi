@@ -2541,6 +2541,34 @@ impl SessionParkStore {
         self.sync_tier_gauges();
     }
 
+    /// Corrupts one NVMe-resident block owned by `key` at block index `>= min_block_idx`
+    /// so tests can inject a targeted digest mismatch without touching shallower Root blocks.
+    #[cfg(test)]
+    pub(crate) fn corrupt_nvme_block_of_anchor_for_test(
+        &mut self,
+        key: &[u32],
+        min_block_idx: usize,
+    ) -> bool {
+        let start_chunk = min_block_idx.saturating_mul(self.attend_slots);
+        let target_cid = self
+            .anchors
+            .iter()
+            .find(|a| a.key.as_ref() == key)
+            .and_then(|a| {
+                a.block_chunks
+                    .iter()
+                    .skip(start_chunk)
+                    .copied()
+                    .find(|cid| self.block_tier.get(cid) == Some(&BlockTier::Nvme))
+            });
+        let Some(cid) = target_cid else {
+            return false;
+        };
+        self.nvme
+            .as_mut()
+            .is_some_and(|nv| nv.corrupt_slot_for_test(&cid))
+    }
+
     fn park_key_for(&self, chunk_id: &ChunkId) -> ParkKey {
         ParkKey {
             identity: self.park_identity.clone(),
@@ -7385,6 +7413,283 @@ mod tests {
         );
 
         store.clear_all_anchors_for_test();
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[test]
+    fn r5_raon1_semantic_anchor_lifecycle_defer_materialize_lineage_and_root_protection() {
+        // 1. Verify opt-in env matrix for Raon step-state store:
+        //    default-off -> R4-only (auto) -> R5 (auto + FIFI_SEMANTIC_GDN_ANCHORS=1)
+        //    and anchors-only (off + FIFI_SEMANTIC_GDN_ANCHORS=1).
+        let r5_cfg = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Off, false),
+            Some("auto"),
+            Some("1"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(r5_cfg.session_park);
+        assert!(r5_cfg.semantic_anchors);
+        assert_eq!(r5_cfg.effective_mode(), SessionParkMode::Auto);
+        for kind in [
+            AnchorKind::Root,
+            AnchorKind::TurnPreThink,
+            AnchorKind::Fork,
+            AnchorKind::PostDecode,
+        ] {
+            assert!(
+                r5_cfg.accepts_anchor_kind(kind),
+                "R5 must accept {kind:?} when FIFI_SEMANTIC_GDN_ANCHORS=1"
+            );
+        }
+
+        let anchors_only = SessionParkConfig::from_raw_with_options(
+            (SessionParkMode::Off, false),
+            None,
+            Some("1"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!anchors_only.session_park);
+        assert!(anchors_only.semantic_anchors);
+        assert!(anchors_only.any_armed());
+        assert!(anchors_only.accepts_anchor_kind(AnchorKind::Root));
+        assert!(anchors_only.accepts_anchor_kind(AnchorKind::TurnPreThink));
+        assert!(anchors_only.accepts_anchor_kind(AnchorKind::Fork));
+        assert!(anchors_only.accepts_anchor_kind(AnchorKind::PostDecode));
+
+        // 2. Host single-plane Raon-1 geometry: 7 MLA slots (1x576 F16 = 147,456 B/block) +
+        //    18 DeltaNet recurrent slots, tight HostRAM cap so older blocks spill to NVMe.
+        let spill_dir = temp_nvme_dir("raon1-r5-host");
+        let blk_bytes = SessionParkStore::compute_block_bytes(128, 1, 576, false, true).unwrap();
+        assert_eq!(blk_bytes, 147_456);
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            max_entries: 6,
+            max_anchors_per_lineage: 2,
+            gdn_budget_bytes: 512 * 1024 * 1024,
+            // Hold at most 8 blocks in HostRAM so 4-block anchors spill older blocks to NVMe.
+            park_budget_bytes: 8 * (blk_bytes as u64 + 512),
+            nvme_dir: Some(spill_dir.clone()),
+            nvme_max_bytes: Some(128 * 1024 * 1024),
+            ..SessionParkConfig::default()
+        };
+        let rope_digest = RopeAndLayoutSpec {
+            k_format: KvFormat::F16,
+            v_format: KvFormat::F16,
+            heads_kv: 1,
+            head_dim: 576,
+            block_tokens: 128,
+            attend_slots: 7,
+            delta_slots: 18,
+            rot_dims: 64,
+            rope_sections: [0; 4],
+            freq_base: 10_000.0,
+            rope_factor: 1.0,
+            original_context: 0,
+        }
+        .digest_single_plane();
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [0x51; 32],
+            tokenizer_digest: [0x52; 32],
+            adapter_digest: [0x53; 32],
+            rope_and_layout_digest: rope_digest,
+            tenant_scope: [0x54; 32],
+        });
+        let ident = ParkIdentity {
+            model: [0x51; 32],
+            template: [0x52; 32],
+            cache_config: rope_digest,
+            format: PARK_FORMAT_VERSION,
+            profile: ParkProfile::F16,
+            images: Vec::new(),
+        };
+        let mut store =
+            SessionParkStore::new_host_with_planes(cfg, ns, ident, 7, 18, 1, 576, false, true)
+                .unwrap();
+        let tel = Arc::clone(store.telemetry_arc());
+        let cancel = AtomicBool::new(false);
+
+        let mk_block = |b: usize, slot: usize| -> Vec<u8> {
+            vec![((b * 13 + slot * 7 + 5) & 0xff) as u8; blk_bytes]
+        };
+        let mk_gdn = |tag: u8| -> GdnSnapshot {
+            GdnSnapshot {
+                buffers: vec![vec![tag; 4096], vec![tag.wrapping_add(1); 8192]],
+            }
+        };
+
+        // Save Root (257 tokens => 2 full blocks = 14 single-plane blocks). Even if DeferBlocks
+        // is hinted, Root must force SaveHint::Full and export all 14 blocks immediately.
+        let root: Vec<u32> = (0..257u32).map(|i| 100 + i).collect();
+        tel.set_save_hint(SaveHint::DeferBlocks { slot_id: 1 });
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &root,
+                    AnchorKind::Root,
+                    &cancel,
+                    |b, s| Ok(Some(mk_block(b, s))),
+                    || Ok(Some((Vec::new(), mk_gdn(1)))),
+                )
+                .unwrap()
+        );
+        assert_eq!(tel.max_vram_owned_blocks(1), None);
+        assert_eq!(tel.snapshot().block_writes_total, 14);
+
+        // Save TurnPreThink (513 tokens => 4 full blocks) with DeferBlocks on slot_id=1:
+        // blocks 0..2 dedup-reuse Root (14 reused), blocks 2..4 defer (0 written).
+        let mut tpt = root.clone();
+        tpt.extend((0..256u32).map(|i| 1_000 + i));
+        tel.set_save_hint(SaveHint::DeferBlocks { slot_id: 1 });
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &tpt,
+                    AnchorKind::TurnPreThink,
+                    &cancel,
+                    |b, s| Ok(Some(mk_block(b, s))),
+                    || Ok(Some((Vec::new(), mk_gdn(2)))),
+                )
+                .unwrap()
+        );
+        assert_eq!(tel.max_vram_owned_blocks(1), Some(4));
+        assert_eq!(tel.snapshot().block_writes_total, 14);
+        assert_eq!(tel.snapshot().block_dedup_reused_total, 14);
+
+        // Materialize deferred blocks 2..4 via MaterializeBlocksOnly before slot reclaim.
+        tel.set_save_hint(SaveHint::MaterializeBlocksOnly {
+            slot_id: 1,
+            max_blocks: 4,
+        });
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &tpt,
+                    AnchorKind::TurnPreThink,
+                    &cancel,
+                    |b, s| Ok(Some(mk_block(b, s))),
+                    || panic!("MaterializeBlocksOnly must not re-read tail/GDN"),
+                )
+                .unwrap()
+        );
+        assert_eq!(tel.max_vram_owned_blocks(1), None);
+        assert_eq!(tel.snapshot().block_writes_total, 28);
+        assert!(tel.snapshot().parked_blocks_nvme > 0);
+
+        // Save Fork (385 tokens => 3 full blocks) with DeferBlocks hinted: Fork forces Full,
+        // dedup-reusing Root blocks 0..2 and writing only block 2 (7 single-plane blocks).
+        let mut fork = root.clone();
+        fork.extend((0..128u32).map(|i| 2_000 + i));
+        tel.set_save_hint(SaveHint::DeferBlocks { slot_id: 2 });
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &fork,
+                    AnchorKind::Fork,
+                    &cancel,
+                    |b, s| Ok(Some(mk_block(b, s))),
+                    || Ok(Some((Vec::new(), mk_gdn(3)))),
+                )
+                .unwrap()
+        );
+        assert_eq!(tel.max_vram_owned_blocks(2), None);
+        assert_eq!(tel.snapshot().block_writes_total, 35);
+
+        // Force spill of tpt blocks 2..4 to NVMe by adding sibling turns that fill the 8-block RAM
+        // tier, then verify Root protection and lineage eviction under max_entries=6.
+        for turn in 0..4u32 {
+            let mut sib = root.clone();
+            sib.extend((0..256u32).map(|i| 5_000 + turn * 500 + i));
+            let kind = if turn == 0 {
+                AnchorKind::PostDecode
+            } else {
+                AnchorKind::TurnPreThink
+            };
+            assert!(
+                store
+                    .save_anchor_with_blocks(
+                        &sib,
+                        kind,
+                        &cancel,
+                        |b, s| Ok(Some(mk_block(b, s))),
+                        || Ok(Some((Vec::new(), mk_gdn(10 + turn as u8)))),
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(
+            store.anchors().iter().any(|a| a.kind == AnchorKind::Root),
+            "Root anchor must survive max_entries eviction pressure"
+        );
+        assert!(
+            !store
+                .anchors()
+                .iter()
+                .any(|a| a.kind == AnchorKind::PostDecode),
+            "PostDecode anchor must evict before Root/TurnPreThink/Fork under pressure"
+        );
+
+        // Re-save tpt and spill its non-Root blocks to NVMe, then corrupt one NVMe block at idx>=2:
+        // restore must reject the damaged TurnPreThink and fall back cleanly to intact Root.
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &tpt,
+                    AnchorKind::TurnPreThink,
+                    &cancel,
+                    |b, s| Ok(Some(mk_block(b, s))),
+                    || Ok(Some((Vec::new(), mk_gdn(2)))),
+                )
+                .unwrap()
+        );
+        let mut pusher = root.clone();
+        pusher.extend((0..256u32).map(|i| 9_000 + i));
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &pusher,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |b, s| Ok(Some(mk_block(b, s))),
+                    || Ok(Some((Vec::new(), mk_gdn(99)))),
+                )
+                .unwrap()
+        );
+        assert!(
+            store.corrupt_nvme_block_of_anchor_for_test(&tpt, 2),
+            "expected at least one tpt non-Root block on NVMe to corrupt"
+        );
+        let mut probe = tpt.clone();
+        probe.push(77_777);
+        let restored = store
+            .restore_longest_prefix(&probe, probe.len() - 1, |anchor, loaded| {
+                assert_eq!(anchor.kind, AnchorKind::Root);
+                assert_eq!(anchor.key.as_ref(), root.as_slice());
+                assert_eq!(loaded.len(), 14);
+                Ok(loaded
+                    .iter()
+                    .map(|(tier, b, ns)| (*tier, b.len() as u64, *ns))
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(restored, root.len());
+        assert_eq!(tel.snapshot().anchor_hits_root, 1);
+
+        store.clear_all_anchors_for_test();
+        assert_eq!(store.chunk_refcount_len(), 0);
         let _ = std::fs::remove_dir_all(&spill_dir);
     }
 }
