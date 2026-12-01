@@ -33,10 +33,12 @@ use crate::weights::{GgufExpertIndex, GgufHeader, GgufType, LocatorError};
 
 /// The expert kernel of the tier's CPU pool: the per-32 group grid of the device path, not llama.cpp's
 /// Q8_K. Gate (b) failed with Q8_K at 80 percent CPU-served picks (p95 0.686 against the bound 0.651) and
-/// passed with this grid (0.478). The choice is pinned by the pure test below and, on the device, by the
-/// rule-C bounds; [`tier_pool`] is where the load and those tests share it.
+/// passed with this grid (0.478). The quantization policy mirrors CUDA's active `block_q8_1` writer
+/// (`FIFI_CUDA_Q8_1_ROUNDED`: fp16-rounded scale + ties-to-even by default, legacy f32-scale on rollback).
+/// The choice is pinned by the pure test below and, on the device, by the rule-C bounds; [`tier_pool`]
+/// is where the load and those tests share it.
 fn tier_kernel() -> ExpertKernel {
-    ExpertKernel::Q8g(DotBackend::detect())
+    ExpertKernel::Q8g(DotBackend::detect(), crate::kernels::cuda::q8_quant_policy())
 }
 
 /// The CPU pool of the tier: `threads` workers running [`tier_kernel`] over experts of `shape`. The load and
@@ -492,8 +494,9 @@ mod tests {
 
     #[test]
     fn the_tier_kernel_is_the_per_32_group_grid_never_q8_k() {
+        let want_policy = crate::kernels::cuda::q8_quant_policy();
         assert!(
-            matches!(tier_kernel(), ExpertKernel::Q8g(_)),
+            matches!(tier_kernel(), ExpertKernel::Q8g(_, policy) if policy == want_policy),
             "{:?}",
             tier_kernel()
         );
@@ -503,7 +506,7 @@ mod tests {
         };
         let pool = tier_pool(2, shape).expect("a pool");
         assert!(
-            matches!(pool.kernel(), ExpertKernel::Q8g(_)),
+            matches!(pool.kernel(), ExpertKernel::Q8g(_, policy) if policy == want_policy),
             "{:?}",
             pool.kernel()
         );

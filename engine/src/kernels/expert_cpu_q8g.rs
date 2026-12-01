@@ -74,7 +74,31 @@ fn row_zeros(k: usize) -> Q8gRow {
     }
 }
 
+/// Activation quantization policy for the 32-value `Q8_G` grid.
+///
+/// - [`Q8QuantPolicy::LegacyFp32Scale`]: keeps `d = amax / 127.0` in `f32`, computes
+///   `inv = 127.0 / amax`, and rounds ties away from zero (`f32::round`). Used by standalone
+///   CPU callers and when CUDA rolls back with `FIFI_CUDA_Q8_1_ROUNDED=0`.
+/// - [`Q8QuantPolicy::RoundedFp16Scale`]: matches CUDA's `store_q8_1_block_rounded`
+///   (`FIFI_CUDA_Q8_1_ROUNDED=1`, default): rounds `d` to IEEE fp16 (`d = f16(amax / 127.0)`),
+///   zeros the group when `d == 0.0`, computes `id = 1.0 / d`, rounds ties to even, and clamps
+///   each code to `-127..=127`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Q8QuantPolicy {
+    #[default]
+    LegacyFp32Scale,
+    RoundedFp16Scale,
+}
+
 pub fn quantize_q8g(x: &[f32], out: &mut Q8gRow) -> Result<(), ExpertCpuError> {
+    quantize_q8g_with_policy(x, out, Q8QuantPolicy::LegacyFp32Scale)
+}
+
+pub fn quantize_q8g_with_policy(
+    x: &[f32],
+    out: &mut Q8gRow,
+    policy: Q8QuantPolicy,
+) -> Result<(), ExpertCpuError> {
     if x.is_empty() || !x.len().is_multiple_of(Q4K_BLOCK_VALUES) {
         return Err(ExpertCpuError::BadShape(format!(
             "x length {} is not a positive multiple of {}",
@@ -99,10 +123,12 @@ pub fn quantize_q8g(x: &[f32], out: &mut Q8gRow) -> Result<(), ExpertCpuError> {
         )));
     }
     static FAST_QUANT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *FAST_QUANT.get_or_init(fast_quant_default) {
-        fill_groups::<true>(x, out);
-    } else {
-        fill_groups::<false>(x, out);
+    let fast = *FAST_QUANT.get_or_init(fast_quant_default);
+    match (policy, fast) {
+        (Q8QuantPolicy::LegacyFp32Scale, true) => fill_groups::<true>(x, out),
+        (Q8QuantPolicy::LegacyFp32Scale, false) => fill_groups::<false>(x, out),
+        (Q8QuantPolicy::RoundedFp16Scale, true) => fill_groups_rounded::<true>(x, out),
+        (Q8QuantPolicy::RoundedFp16Scale, false) => fill_groups_rounded::<false>(x, out),
     }
     Ok(())
 }
@@ -113,6 +139,27 @@ fn round_quantized(scaled: f32) -> i8 {
     let whole = scaled as i32;
     let fraction = scaled - whole as f32;
     (whole + i32::from(fraction >= 0.5) - i32::from(fraction <= -0.5)).clamp(-127, 127) as i8
+}
+
+// Exact IEEE-754 ties-to-even rounding clamped to [-127, 127], matching CUDA `__float2int_rn`
+// followed by clamping in `store_q8_1_block_rounded`.
+#[inline]
+fn round_ties_even_clamped(scaled: f32) -> i8 {
+    if scaled >= 127.0 {
+        return 127;
+    }
+    if scaled <= -127.0 {
+        return -127;
+    }
+    let whole = scaled as i32;
+    let fraction = scaled - whole as f32;
+    let abs_fraction = fraction.abs();
+    let step = if abs_fraction > 0.5 || (abs_fraction == 0.5 && (whole & 1) != 0) {
+        if scaled >= 0.0 { 1 } else { -1 }
+    } else {
+        0
+    };
+    (whole + step) as i8
 }
 
 /// `FIFI_CPU_Q8G_FAST_QUANT` rolls the default back through the shared fail-safe switch
@@ -162,6 +209,49 @@ fn fill_groups<const FAST: bool>(x: &[f32], out: &mut Q8gRow) {
             for (q, &v) in qs.iter_mut().zip(xs) {
                 *q = (v * inv).round().clamp(-127.0, 127.0) as i8;
             }
+        }
+        out.s[g] = qs.iter().map(|&q| i32::from(q)).sum();
+    }
+}
+
+fn fill_groups_rounded<const FAST: bool>(x: &[f32], out: &mut Q8gRow) {
+    for (g, xs) in x.as_chunks::<GROUP>().0.iter().enumerate() {
+        let amax = if FAST {
+            let bits = xs
+                .iter()
+                .map(|v| v.to_bits() & 0x7fff_ffff)
+                .max()
+                .unwrap_or(0);
+            f32::from_bits(bits)
+        } else {
+            xs.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+        };
+        let qs = &mut out.q[g * GROUP..][..GROUP];
+        if amax == 0.0 {
+            out.d[g] = 0.0;
+            out.s[g] = 0;
+            qs.fill(0);
+            continue;
+        }
+        let d_f16 = half::f16::from_f32(amax / 127.0).to_f32();
+        if d_f16 == 0.0 {
+            // Underflow below the smallest fp16 subnormal matches CUDA `store_q8_1_block_rounded`:
+            // `d = 0.0`, `id = 0.0`, all `q = 0`, `s = 0`.
+            out.d[g] = 0.0;
+            out.s[g] = 0;
+            qs.fill(0);
+            continue;
+        }
+        let (d, inv) = if d_f16.is_finite() {
+            (d_f16, 1.0f32 / d_f16)
+        } else {
+            // Finite inputs with `amax / 127 >= 65520` overflow fp16; keep finite f32 scale so
+            // the CPU quantizer never produces Inf/NaN on finite input.
+            (amax / 127.0, 127.0 / amax)
+        };
+        out.d[g] = d;
+        for (q, &v) in qs.iter_mut().zip(xs) {
+            *q = round_ties_even_clamped(v * inv);
         }
         out.s[g] = qs.iter().map(|&q| i32::from(q)).sum();
     }
@@ -346,6 +436,30 @@ pub fn expert_forward_q8g_with_activation(
     scratch: &mut ExpertScratchQ8g,
     out: &mut [f32],
 ) -> Result<(), ExpertCpuError> {
+    expert_forward_q8g_with_activation_and_policy(
+        backend,
+        shape,
+        s,
+        x,
+        activation,
+        Q8QuantPolicy::LegacyFp32Scale,
+        scratch,
+        out,
+    )
+}
+
+/// Like [`expert_forward_q8g_with_activation`], with an explicit [`Q8QuantPolicy`].
+#[allow(clippy::too_many_arguments)]
+pub fn expert_forward_q8g_with_activation_and_policy(
+    backend: DotBackend,
+    shape: ExpertShape,
+    s: &ExpertSlices<'_>,
+    x: &[f32],
+    activation: super::expert_cpu::ExpertActivation,
+    policy: Q8QuantPolicy,
+    scratch: &mut ExpertScratchQ8g,
+    out: &mut [f32],
+) -> Result<(), ExpertCpuError> {
     let ExpertShape { hidden, inter } = shape;
     if hidden == 0
         || inter == 0
@@ -396,13 +510,13 @@ pub fn expert_forward_q8g_with_activation(
         qx,
         qh,
     } = scratch;
-    quantize_q8g(x, qx)?;
+    quantize_q8g_with_policy(x, qx, policy)?;
     matvec_rows(backend, s.gate, hidden, qx, gate);
     matvec_rows(backend, s.up, hidden, qx, up);
     for i in 0..inter {
         act[i] = activation.apply(gate[i], up[i]);
     }
-    quantize_q8g(act, qh)?;
+    quantize_q8g_with_policy(act, qh, policy)?;
     matvec_rows(backend, s.down, inter, qh, out);
     Ok(())
 }
@@ -439,6 +553,28 @@ pub fn expert_act_half_q8g_with_activation(
     activation: super::expert_cpu::ExpertActivation,
     rows: std::ops::Range<usize>,
 ) -> Result<Vec<f32>, ExpertCpuError> {
+    expert_act_half_q8g_with_activation_and_policy(
+        backend,
+        shape,
+        s,
+        x,
+        activation,
+        Q8QuantPolicy::LegacyFp32Scale,
+        rows,
+    )
+}
+
+/// Like [`expert_act_half_q8g_with_activation`], with an explicit [`Q8QuantPolicy`].
+#[allow(clippy::too_many_arguments)]
+pub fn expert_act_half_q8g_with_activation_and_policy(
+    backend: DotBackend,
+    shape: ExpertShape,
+    s: &ExpertSlices<'_>,
+    x: &[f32],
+    activation: super::expert_cpu::ExpertActivation,
+    policy: Q8QuantPolicy,
+    rows: std::ops::Range<usize>,
+) -> Result<Vec<f32>, ExpertCpuError> {
     let ExpertShape { hidden, inter } = shape;
     if hidden == 0
         || inter == 0
@@ -470,7 +606,7 @@ pub fn expert_act_half_q8g_with_activation(
     }
     let row_bytes = hidden / Q4K_BLOCK_VALUES * Q4K_BLOCK_BYTES;
     let mut qx = Q8gRow::zeros(hidden)?;
-    quantize_q8g(x, &mut qx)?;
+    quantize_q8g_with_policy(x, &mut qx, policy)?;
     let mut out = vec![0.0f32; rows.len()];
     let half = |w: &[u8], o: &mut [f32]| {
         for (o, row) in o
@@ -499,6 +635,28 @@ pub fn expert_down_q8g(
     qh: &mut Q8gRow,
     out: &mut [f32],
 ) -> Result<(), ExpertCpuError> {
+    expert_down_q8g_with_policy(
+        backend,
+        shape,
+        s,
+        act,
+        Q8QuantPolicy::LegacyFp32Scale,
+        qh,
+        out,
+    )
+}
+
+/// Like [`expert_down_q8g`], with an explicit [`Q8QuantPolicy`].
+#[allow(clippy::too_many_arguments)]
+pub fn expert_down_q8g_with_policy(
+    backend: DotBackend,
+    shape: ExpertShape,
+    s: &ExpertSlices<'_>,
+    act: &[f32],
+    policy: Q8QuantPolicy,
+    qh: &mut Q8gRow,
+    out: &mut [f32],
+) -> Result<(), ExpertCpuError> {
     let ExpertShape { hidden, inter } = shape;
     if hidden == 0
         || inter == 0
@@ -520,7 +678,7 @@ pub fn expert_down_q8g(
             return Err(ExpertCpuError::BadLength { what, got, want });
         }
     }
-    quantize_q8g(act, qh)?;
+    quantize_q8g_with_policy(act, qh, policy)?;
     matvec_rows(backend, s.down, inter, qh, out);
     Ok(())
 }
@@ -534,6 +692,25 @@ pub fn expert_down_half_q8g(
     shape: ExpertShape,
     s: &ExpertSlices<'_>,
     act: &[f32],
+    rows: std::ops::Range<usize>,
+) -> Result<Vec<f32>, ExpertCpuError> {
+    expert_down_half_q8g_with_policy(
+        backend,
+        shape,
+        s,
+        act,
+        Q8QuantPolicy::LegacyFp32Scale,
+        rows,
+    )
+}
+
+/// Like [`expert_down_half_q8g`], with an explicit [`Q8QuantPolicy`].
+pub fn expert_down_half_q8g_with_policy(
+    backend: DotBackend,
+    shape: ExpertShape,
+    s: &ExpertSlices<'_>,
+    act: &[f32],
+    policy: Q8QuantPolicy,
     rows: std::ops::Range<usize>,
 ) -> Result<Vec<f32>, ExpertCpuError> {
     let ExpertShape { hidden, inter } = shape;
@@ -560,7 +737,7 @@ pub fn expert_down_half_q8g(
         }
     }
     let mut qh = Q8gRow::zeros(inter)?;
-    quantize_q8g(act, &mut qh)?;
+    quantize_q8g_with_policy(act, &mut qh, policy)?;
     let row_bytes = inter / Q4K_BLOCK_VALUES * Q4K_BLOCK_BYTES;
     let mut out = vec![0.0f32; rows.len()];
     for (o, row) in out.iter_mut().zip(

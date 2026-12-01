@@ -1236,3 +1236,258 @@ fn split_halves_plus_down_match_the_whole_forward_bitwise() {
         );
     }
 }
+
+#[test]
+fn round_ties_even_clamped_matches_ieee_round_ties_even_everywhere() {
+    for n in -130i32..=130 {
+        let half = n as f32 + 0.5;
+        for x in [half.next_down(), half, half.next_up(), n as f32] {
+            let want = x.round_ties_even().clamp(-127.0, 127.0) as i8;
+            assert_eq!(round_ties_even_clamped(x), want, "x={x}");
+        }
+    }
+    for x in [
+        0.0f32,
+        -0.0,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        126.5,
+        -126.5,
+        127.0,
+        -127.0,
+        127.5,
+        -127.5,
+        190.5,
+        -190.5,
+        1e6,
+        -1e6,
+        f32::MAX,
+        -f32::MAX,
+    ] {
+        let want = x.round_ties_even().clamp(-127.0, 127.0) as i8;
+        assert_eq!(round_ties_even_clamped(x), want, "x={x}");
+    }
+}
+
+#[test]
+fn rounded_fp16_policy_pins_ties_subnormals_underflow_saturation_and_overflow() {
+    // 8 groups of 32 = 256 values covering every edge regime:
+    // g0: all zeros
+    // g1: exact half-integers under unit scale (d = 1.0): tests ties-to-even vs legacy ties-away
+    // g2: normal fp16 scale matching CUDA's fp16 rounding of d = amax / 127
+    // g3: fp16 subnormal scale (2^-24 <= d < 2^-14) with saturation at +-127
+    // g4: underflow below smallest fp16 subnormal (amax / 127 <= 2^-25) -> zeroed block
+    // g5: extreme finite overflow (f32::MAX) -> stays finite, never NaN/Inf
+    // g6: smallest nonzero fp16 subnormal boundary (amax / 127 == 2^-24)
+    // g7: random normal values
+    let mut x = vec![0.0f32; Q4K_BLOCK_VALUES];
+
+    // g1: amax = 127.0 -> d = 1.0 exactly, test exact half boundaries including 63.5, 97.5, -104.5
+    x[GROUP] = 127.0;
+    x[GROUP + 1] = 0.5;
+    x[GROUP + 2] = 1.5;
+    x[GROUP + 3] = -0.5;
+    x[GROUP + 4] = -1.5;
+    x[GROUP + 5] = 63.5;
+    x[GROUP + 6] = -63.5;
+    x[GROUP + 7] = 64.5;
+    x[GROUP + 8] = 97.5;
+    x[GROUP + 9] = -104.5;
+
+    // g2: non-power-of-two scale whose fp16 d differs slightly from f32 amax/127
+    let mut rng = Lcg(0x7125_0006);
+    for v in &mut x[2 * GROUP..3 * GROUP] {
+        *v = rng.between(-0.25, 0.25);
+    }
+
+    // g3: fp16 subnormal scale (amax = 1.4e-4 -> amax/127 ~ 1.1e-6 < 2^-14 = 6.1e-5)
+    for (i, v) in x[3 * GROUP..4 * GROUP].iter_mut().enumerate() {
+        *v = if i % 2 == 0 { 1.4e-4 } else { -1.4e-4 };
+    }
+
+    // g4: underflow below fp16 subnormal half-step (2^-25 = 2.98e-8, so amax = 1e-6 => amax/127 = 7.87e-9)
+    x[4 * GROUP..5 * GROUP].fill(1e-6);
+
+    // g5: extreme finite overflow (f32::MAX)
+    x[5 * GROUP] = f32::MAX;
+    x[5 * GROUP + 1] = -f32::MAX;
+    x[5 * GROUP + 2] = 0.5 * f32::MAX;
+
+    // g6: exact smallest positive fp16 subnormal (d = 2^-24, amax = 127 * 2^-24)
+    let sub_min = f32::from_bits(0x3380_0000); // 2^-24
+    x[6 * GROUP] = 127.0 * sub_min;
+    x[6 * GROUP + 1] = -127.0 * sub_min;
+    x[6 * GROUP + 2] = 3.5 * sub_min;
+    x[6 * GROUP + 3] = 2.5 * sub_min;
+
+    // g7: mixed normal distribution
+    for v in &mut x[7 * GROUP..8 * GROUP] {
+        *v = rng.between(-3.0, 3.0);
+    }
+
+    let mut rounded = Q8gRow::zeros(Q4K_BLOCK_VALUES).unwrap();
+    quantize_q8g_with_policy(&x, &mut rounded, Q8QuantPolicy::RoundedFp16Scale).unwrap();
+
+    // Verify fast vs reference fill_groups_rounded are bit-identical.
+    let mut fast_out = Q8gRow::zeros(Q4K_BLOCK_VALUES).unwrap();
+    let mut ref_out = Q8gRow::zeros(Q4K_BLOCK_VALUES).unwrap();
+    fill_groups_rounded::<true>(&x, &mut fast_out);
+    fill_groups_rounded::<false>(&x, &mut ref_out);
+    assert_eq!(
+        fast_out.d.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        ref_out.d.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(fast_out.q, ref_out.q);
+    assert_eq!(fast_out.s, ref_out.s);
+
+    // g0: zero group
+    assert_eq!((rounded.d[0].to_bits(), rounded.s[0]), (0.0f32.to_bits(), 0));
+    assert!(rounded.q[..GROUP].iter().all(|&q| q == 0));
+
+    // g1: exact ties-to-even (vs legacy ties-away)
+    assert_eq!(rounded.d[1], 1.0);
+    assert_eq!(rounded.q[GROUP], 127);
+    assert_eq!(rounded.q[GROUP + 1], 0); // 0.5 -> 0 (even)
+    assert_eq!(rounded.q[GROUP + 2], 2); // 1.5 -> 2 (even)
+    assert_eq!(rounded.q[GROUP + 3], 0); // -0.5 -> 0 (even)
+    assert_eq!(rounded.q[GROUP + 4], -2); // -1.5 -> -2 (even)
+    assert_eq!(rounded.q[GROUP + 5], 64); // 63.5 -> 64 (even)
+    assert_eq!(rounded.q[GROUP + 6], -64); // -63.5 -> -64 (even)
+    assert_eq!(rounded.q[GROUP + 7], 64); // 64.5 -> 64 (even)
+    assert_eq!(rounded.q[GROUP + 8], 98); // 97.5 -> 98 (even)
+    assert_eq!(rounded.q[GROUP + 9], -104); // -104.5 -> -104 (even)
+
+    // Verify pure-CPU `quantize_q8g` default remains on LegacyFp32Scale (ties-away).
+    let mut legacy = Q8gRow::zeros(Q4K_BLOCK_VALUES).unwrap();
+    quantize_q8g(&x, &mut legacy).unwrap();
+    assert_eq!(legacy.q[GROUP + 1], 1); // 0.5 -> 1 (away)
+    assert_eq!(legacy.q[GROUP + 7], 65); // 64.5 -> 65 (away)
+    assert_eq!(legacy.q[GROUP + 9], -105); // -104.5 -> -105 (away)
+
+    // g2: d is an exact fp16 value and matches GPU store_q8_1_block_rounded formula
+    let g2_amax = x[2 * GROUP..3 * GROUP]
+        .iter()
+        .fold(0.0f32, |m, v| m.max(v.abs()));
+    let want_d2 = half::f16::from_f32(g2_amax / 127.0).to_f32();
+    assert_eq!(rounded.d[2].to_bits(), want_d2.to_bits());
+    let id2 = 1.0f32 / want_d2;
+    for i in 0..GROUP {
+        let want_q = (x[2 * GROUP + i] * id2)
+            .round_ties_even()
+            .clamp(-127.0, 127.0) as i8;
+        assert_eq!(rounded.q[2 * GROUP + i], want_q);
+    }
+
+    // g3: subnormal fp16 scale stays nonzero and clamps to +-127
+    assert!(rounded.d[3] > 0.0 && rounded.d[3] < f32::from_bits(0x3880_0000));
+    assert!(rounded.q[3 * GROUP..4 * GROUP].iter().all(|&q| q.abs() == 127));
+
+    // g4: underflow below smallest fp16 subnormal zeroes the group
+    assert_eq!((rounded.d[4].to_bits(), rounded.s[4]), (0.0f32.to_bits(), 0));
+    assert!(rounded.q[4 * GROUP..5 * GROUP].iter().all(|&q| q == 0));
+
+    // g5: extreme finite overflow stays finite and produces saturated +-127 codes
+    assert!(rounded.d[5].is_finite() && rounded.d[5] > 0.0);
+    assert_eq!(rounded.q[5 * GROUP], 127);
+    assert_eq!(rounded.q[5 * GROUP + 1], -127);
+    assert_eq!(rounded.q[5 * GROUP + 2], 64); // 63.5 -> 64
+
+    // g6: exact smallest fp16 subnormal (2^-24)
+    assert_eq!(rounded.d[6], sub_min);
+    assert_eq!(rounded.q[6 * GROUP], 127);
+    assert_eq!(rounded.q[6 * GROUP + 1], -127);
+    assert_eq!(rounded.q[6 * GROUP + 2], 4); // 3.5 -> 4
+    assert_eq!(rounded.q[6 * GROUP + 3], 2); // 2.5 -> 2
+
+    // Exact sum consistency `s[g] == sum(q)` across every group
+    for g in 0..Q4K_BLOCK_VALUES / GROUP {
+        let sum: i32 = rounded.q[g * GROUP..][..GROUP]
+            .iter()
+            .map(|&q| i32::from(q))
+            .sum();
+        assert_eq!(rounded.s[g], sum, "group {g}");
+        assert!(rounded.d[g].is_finite(), "group {g} d finite");
+    }
+}
+
+#[test]
+fn rounded_fp16_expert_forward_matches_across_backends_and_split_halves() {
+    let mut rng = Lcg(0xA11A_C0DE);
+    let (g, u, d) = expert_bytes(&mut rng);
+    let slices = ExpertSlices {
+        gate: &g,
+        up: &u,
+        down: &d,
+    };
+    let x = random_x(&mut rng, SHAPE.hidden);
+    let mut scalar_out = vec![0.0f32; SHAPE.hidden];
+    let mut detect_out = vec![0.0f32; SHAPE.hidden];
+    let mut s1 = ExpertScratchQ8g::new(SHAPE);
+    let mut s2 = ExpertScratchQ8g::new(SHAPE);
+    expert_forward_q8g_with_activation_and_policy(
+        DotBackend::scalar(),
+        SHAPE,
+        &slices,
+        &x,
+        super::super::expert_cpu::ExpertActivation::Swiglu,
+        Q8QuantPolicy::RoundedFp16Scale,
+        &mut s1,
+        &mut scalar_out,
+    )
+    .unwrap();
+    expert_forward_q8g_with_activation_and_policy(
+        DotBackend::detect(),
+        SHAPE,
+        &slices,
+        &x,
+        super::super::expert_cpu::ExpertActivation::Swiglu,
+        Q8QuantPolicy::RoundedFp16Scale,
+        &mut s2,
+        &mut detect_out,
+    )
+    .unwrap();
+    assert_eq!(
+        scalar_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        detect_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    let mid = SHAPE.inter / 2;
+    let low = expert_act_half_q8g_with_activation_and_policy(
+        DotBackend::detect(),
+        SHAPE,
+        &slices,
+        &x,
+        super::super::expert_cpu::ExpertActivation::Swiglu,
+        Q8QuantPolicy::RoundedFp16Scale,
+        0..mid,
+    )
+    .unwrap();
+    let high = expert_act_half_q8g_with_activation_and_policy(
+        DotBackend::detect(),
+        SHAPE,
+        &slices,
+        &x,
+        super::super::expert_cpu::ExpertActivation::Swiglu,
+        Q8QuantPolicy::RoundedFp16Scale,
+        mid..SHAPE.inter,
+    )
+    .unwrap();
+    let mut act = low;
+    act.extend_from_slice(&high);
+    let mut qh = Q8gRow::zeros(SHAPE.inter).unwrap();
+    let mut split_out = vec![0.0f32; SHAPE.hidden];
+    expert_down_q8g_with_policy(
+        DotBackend::detect(),
+        SHAPE,
+        &slices,
+        &act,
+        Q8QuantPolicy::RoundedFp16Scale,
+        &mut qh,
+        &mut split_out,
+    )
+    .unwrap();
+    assert_eq!(
+        scalar_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        split_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+}

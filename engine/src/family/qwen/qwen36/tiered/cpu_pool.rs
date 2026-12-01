@@ -31,8 +31,8 @@ use crate::kernels::expert_cpu_any::{
     ExpertScratchAny, expert_forward_typed_with_activation, expert_slice_bytes,
 };
 use crate::kernels::expert_cpu_q8g::{
-    ExpertScratchQ8g, expert_act_half_q8g_with_activation, expert_down_half_q8g,
-    expert_forward_q8g_with_activation,
+    ExpertScratchQ8g, Q8QuantPolicy, expert_act_half_q8g_with_activation_and_policy,
+    expert_down_half_q8g_with_policy, expert_forward_q8g_with_activation_and_policy,
 };
 use crate::kernels::expert_cpu_q8k::{
     DotBackend, ExpertScratchQ8k, expert_forward_q8k_with_activation,
@@ -48,8 +48,10 @@ pub enum ExpertKernel {
     /// oracle's and failed the model-level accuracy gate at 80 percent CPU picks.
     Q8k(DotBackend),
     /// Activations on the 32-value group grid of the device path, integer dot; the backend
-    /// decides scalar or AVX2. The tier's kernel: it passed that gate where Q8_K failed.
-    Q8g(DotBackend),
+    /// decides scalar or AVX2, and [`Q8QuantPolicy`] selects legacy f32-scale rounding vs
+    /// CUDA's fp16-rounded scale (`store_q8_1_block_rounded`). The tier's kernel: it passed
+    /// that gate where Q8_K failed.
+    Q8g(DotBackend, Q8QuantPolicy),
 }
 
 /// One worker's whole kernel state: the scratch of exactly the kernel its pool
@@ -64,9 +66,11 @@ enum Worker {
         backend: DotBackend,
         scratch: ExpertScratchQ8k,
     },
-    /// The per-32 group integer kernel with its dot backend and its [`ExpertScratchQ8g`].
+    /// The per-32 group integer kernel with its dot backend, quantization policy, and
+    /// [`ExpertScratchQ8g`].
     Q8g {
         backend: DotBackend,
+        policy: Q8QuantPolicy,
         scratch: ExpertScratchQ8g,
     },
 }
@@ -81,8 +85,9 @@ impl Worker {
                 backend,
                 scratch: ExpertScratchQ8k::new(shape),
             },
-            ExpertKernel::Q8g(backend) => Self::Q8g {
+            ExpertKernel::Q8g(backend, policy) => Self::Q8g {
                 backend,
+                policy,
                 scratch: ExpertScratchQ8g::new(shape),
             },
         }
@@ -105,8 +110,12 @@ impl Worker {
             Self::Q8k { backend, scratch } => expert_forward_q8k_with_activation(
                 *backend, shape, slices, x, activation, scratch, out,
             ),
-            Self::Q8g { backend, scratch } => expert_forward_q8g_with_activation(
-                *backend, shape, slices, x, activation, scratch, out,
+            Self::Q8g {
+                backend,
+                policy,
+                scratch,
+            } => expert_forward_q8g_with_activation_and_policy(
+                *backend, shape, slices, x, activation, *policy, scratch, out,
             ),
         }
     }
@@ -125,12 +134,15 @@ impl Worker {
         rows: Range<usize>,
     ) -> Result<Vec<f32>, ExpertCpuError> {
         match self {
-            Self::Q8g { backend, .. } => expert_act_half_q8g_with_activation(
+            Self::Q8g {
+                backend, policy, ..
+            } => expert_act_half_q8g_with_activation_and_policy(
                 *backend,
                 shape,
                 &ExpertSlices { gate, up, down },
                 x,
                 activation,
+                *policy,
                 rows,
             ),
             _ => Err(ExpertCpuError::BadShape(
@@ -148,7 +160,9 @@ impl Worker {
         rows: Range<usize>,
     ) -> Result<Vec<f32>, ExpertCpuError> {
         match self {
-            Self::Q8g { backend, .. } => expert_down_half_q8g(
+            Self::Q8g {
+                backend, policy, ..
+            } => expert_down_half_q8g_with_policy(
                 *backend,
                 shape,
                 &ExpertSlices {
@@ -157,6 +171,7 @@ impl Worker {
                     down,
                 },
                 act,
+                *policy,
                 rows,
             ),
             _ => Err(ExpertCpuError::BadShape(
@@ -853,7 +868,7 @@ impl CpuPool {
         if jobs.is_empty() {
             return Ok(None);
         }
-        if !matches!(self.kernel, ExpertKernel::Q8g(_)) {
+        if !matches!(self.kernel, ExpertKernel::Q8g(_, _)) {
             return Err(PoolError::BadInput(format!(
                 "the split side pass needs the Q8_G kernel, the pool runs {:?}",
                 self.kernel
@@ -909,7 +924,7 @@ impl CpuPool {
         if jobs.is_empty() {
             return Ok(None);
         }
-        if !matches!(self.kernel, ExpertKernel::Q8g(_)) {
+        if !matches!(self.kernel, ExpertKernel::Q8g(_, _)) {
             return Err(PoolError::BadInput(format!(
                 "the split down pass needs the Q8_G kernel, the pool runs {:?}",
                 self.kernel
@@ -1263,7 +1278,9 @@ mod tests {
         ExpertCpuError, ExpertScratch, ExpertShape, ExpertSlices, Q4K_BLOCK_BYTES,
         Q4K_BLOCK_VALUES, expert_forward,
     };
-    use crate::kernels::expert_cpu_q8g::{ExpertScratchQ8g, expert_forward_q8g};
+    use crate::kernels::expert_cpu_q8g::{
+        ExpertScratchQ8g, Q8QuantPolicy, expert_forward_q8g_with_activation_and_policy,
+    };
     use crate::kernels::expert_cpu_q8k::{DotBackend, ExpertScratchQ8k, expert_forward_q8k};
     use crate::weights::GgufType;
     use std::sync::Arc;
@@ -1665,6 +1682,7 @@ mod tests {
     /// Serial reference for the per-32 kernel (the Q8_K twin is `serial_sum_q8k`).
     fn serial_sum_q8g(
         backend: DotBackend,
+        policy: Q8QuantPolicy,
         jobs: &[ExpertJob],
         order: &[usize],
         hidden: &[f32],
@@ -1680,7 +1698,17 @@ mod tests {
                 up: &bytes[job.up.clone()],
                 down: &bytes[job.down.clone()],
             };
-            expert_forward_q8g(backend, REAL, &slices, hidden, &mut scratch, &mut out).unwrap();
+            expert_forward_q8g_with_activation_and_policy(
+                backend,
+                REAL,
+                &slices,
+                hidden,
+                super::ExpertActivation::Swiglu,
+                policy,
+                &mut scratch,
+                &mut out,
+            )
+            .unwrap();
             sum.iter_mut()
                 .zip(&out)
                 .for_each(|(s, v)| *s += job.weight * v);
@@ -1692,19 +1720,24 @@ mod tests {
     fn q8g_pool_sum_is_independent_of_thread_count_and_backend() {
         // The per-32 kernels are bitwise equal across backends and the pool sums in job
         // order, so 1, 2, 3 and 8 threads with the scalar and the detected backend all give
-        // the bits of the serial scalar reference.
+        // the bits of the serial scalar reference under both quantization policies.
         let (region, hidden, weights) = setup(&mut Lcg(0x6E32_0C0A_1ED0_0009), 8, -0.5, 0.5);
         let jobs = jobs_over(&region, REAL, &weights);
         let order = [0, 1, 2, 3, 4, 5, 6, 7];
-        let want = serial_sum_q8g(DotBackend::scalar(), &jobs, &order, &hidden);
-        for backend in [DotBackend::scalar(), DotBackend::detect()] {
-            for threads in [1usize, 2, 3, 8] {
-                let kernel = ExpertKernel::Q8g(backend);
-                let pool = CpuPool::with_kernel(threads, REAL, kernel).unwrap();
-                assert_eq!(pool.kernel(), kernel);
-                let jobs = jobs_over(&region, REAL, &weights);
-                let got = pool.run_layer(jobs, &hidden, LONG).unwrap().unwrap();
-                assert_same_bits(&got, &want);
+        for policy in [
+            Q8QuantPolicy::LegacyFp32Scale,
+            Q8QuantPolicy::RoundedFp16Scale,
+        ] {
+            let want = serial_sum_q8g(DotBackend::scalar(), policy, &jobs, &order, &hidden);
+            for backend in [DotBackend::scalar(), DotBackend::detect()] {
+                for threads in [1usize, 2, 3, 8] {
+                    let kernel = ExpertKernel::Q8g(backend, policy);
+                    let pool = CpuPool::with_kernel(threads, REAL, kernel).unwrap();
+                    assert_eq!(pool.kernel(), kernel);
+                    let jobs = jobs_over(&region, REAL, &weights);
+                    let got = pool.run_layer(jobs, &hidden, LONG).unwrap().unwrap();
+                    assert_same_bits(&got, &want);
+                }
             }
         }
     }
@@ -1880,8 +1913,8 @@ mod tests {
     /// arithmetic on the same assembled act).
     #[test]
     fn side_layer_halves_plus_down_match_run_layer_bitwise() {
-        use super::{PendingSides, SideJob};
-        use crate::kernels::expert_cpu_q8g::{Q8gRow, expert_down_q8g};
+        use super::{DownJob, PendingSides, SideJob};
+        use crate::kernels::expert_cpu_q8g::{Q8gRow, expert_down_q8g_with_policy};
 
         let mut rng = Lcg(0x5B17C0DE);
         let shape = REAL;
@@ -1890,96 +1923,105 @@ mod tests {
         let hidden: Vec<f32> = (0..shape.hidden)
             .map(|_| rng.f32_between(-0.5, 0.5))
             .collect();
-        let pool = CpuPool::with_kernel(4, shape, ExpertKernel::Q8g(DotBackend::scalar())).unwrap();
+        for policy in [
+            Q8QuantPolicy::LegacyFp32Scale,
+            Q8QuantPolicy::RoundedFp16Scale,
+        ] {
+            let pool =
+                CpuPool::with_kernel(4, shape, ExpertKernel::Q8g(DotBackend::scalar(), policy))
+                    .unwrap();
 
-        let whole = pool
-            .run_layer(
-                jobs_over(&region, shape, &[0.25, 0.5, 0.125]),
-                &hidden,
-                LONG,
-            )
-            .unwrap()
-            .expect("three jobs");
+            let whole = pool
+                .run_layer(
+                    jobs_over(&region, shape, &[0.25, 0.5, 0.125]),
+                    &hidden,
+                    LONG,
+                )
+                .unwrap()
+                .expect("three jobs");
 
-        let side = slice_len(shape.inter, shape.hidden);
-        let mid = shape.inter / 2;
-        let mut sides = Vec::with_capacity(jobs.len() * 2);
-        for job in &jobs {
-            let half = |rows: std::ops::Range<usize>| SideJob {
-                region: job.region.clone(),
-                gate: job.gate.clone(),
-                up: job.up.clone(),
-                rows,
-            };
-            sides.push(half(0..mid));
-            sides.push(half(mid..shape.inter));
-        }
-        let pending: PendingSides = pool
-            .start_side_layer(sides, &hidden)
-            .unwrap()
-            .expect("six halves");
-        let halves = pending.finish(LONG).unwrap();
-
-        let backend = DotBackend::scalar();
-        let mut qh = Q8gRow::zeros(shape.inter).unwrap();
-        let mut split = vec![0.0f32; shape.hidden];
-        let mut out = vec![0.0f32; shape.hidden];
-        for (at, job) in jobs.iter().enumerate() {
-            let mut act = halves[2 * at].clone();
-            act.extend_from_slice(&halves[2 * at + 1]);
-            let bytes = job.region.bytes();
-            let down_only = ExpertSlices {
-                gate: &[],
-                up: &[],
-                down: &bytes[job.down.clone()],
-            };
-            expert_down_q8g(backend, shape, &down_only, &act, &mut qh, &mut out).unwrap();
-            for (s, &v) in split.iter_mut().zip(out.iter()) {
-                *s += job.weight * v;
+            let side = slice_len(shape.inter, shape.hidden);
+            let mid = shape.inter / 2;
+            let mut sides = Vec::with_capacity(jobs.len() * 2);
+            for job in &jobs {
+                let half = |rows: std::ops::Range<usize>| SideJob {
+                    region: job.region.clone(),
+                    gate: job.gate.clone(),
+                    up: job.up.clone(),
+                    rows,
+                };
+                sides.push(half(0..mid));
+                sides.push(half(mid..shape.inter));
             }
-        }
-        assert_eq!(
-            whole.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            split.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        );
-        let _ = side; // the slice length is the same `side` the side jobs validated against
+            let pending: PendingSides = pool
+                .start_side_layer(sides, &hidden)
+                .unwrap()
+                .expect("six halves");
+            let halves = pending.finish(LONG).unwrap();
 
-        // The SECOND round: the down halves as pool jobs, the caller only assembles —
-        // bit-identical again (each half computes the same rows as `expert_down_q8g`).
-        use super::DownJob;
-        let mid_h = shape.hidden / 2;
-        let mut split2 = vec![0.0f32; shape.hidden];
-        let mut downs = Vec::with_capacity(jobs.len() * 2);
-        for (at, job) in jobs.iter().enumerate() {
-            let mut act = halves[2 * at].clone();
-            act.extend_from_slice(&halves[2 * at + 1]);
-            let act: Arc<[f32]> = Arc::from(act);
-            let half = |rows: std::ops::Range<usize>| DownJob {
-                region: job.region.clone(),
-                down: job.down.clone(),
-                rows,
-                act: Arc::clone(&act),
-            };
-            downs.push(half(0..mid_h));
-            downs.push(half(mid_h..shape.hidden));
-        }
-        let out_halves = pool
-            .start_down_layer(downs)
-            .unwrap()
-            .expect("six down halves")
-            .finish(LONG)
-            .unwrap();
-        for (at, job) in jobs.iter().enumerate() {
-            let mut out = out_halves[2 * at].clone();
-            out.extend_from_slice(&out_halves[2 * at + 1]);
-            for (s, &v) in split2.iter_mut().zip(out.iter()) {
-                *s += job.weight * v;
+            let backend = DotBackend::scalar();
+            let mut qh = Q8gRow::zeros(shape.inter).unwrap();
+            let mut split = vec![0.0f32; shape.hidden];
+            let mut out = vec![0.0f32; shape.hidden];
+            for (at, job) in jobs.iter().enumerate() {
+                let mut act = halves[2 * at].clone();
+                act.extend_from_slice(&halves[2 * at + 1]);
+                let bytes = job.region.bytes();
+                let down_only = ExpertSlices {
+                    gate: &[],
+                    up: &[],
+                    down: &bytes[job.down.clone()],
+                };
+                expert_down_q8g_with_policy(
+                    backend, shape, &down_only, &act, policy, &mut qh, &mut out,
+                )
+                .unwrap();
+                for (s, &v) in split.iter_mut().zip(out.iter()) {
+                    *s += job.weight * v;
+                }
             }
+            assert_eq!(
+                whole.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                split.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            let _ = side; // the slice length is the same `side` the side jobs validated against
+
+            // The SECOND round: the down halves as pool jobs, the caller only assembles —
+            // bit-identical again (each half computes the same rows as `expert_down_q8g`).
+            let mid_h = shape.hidden / 2;
+            let mut split2 = vec![0.0f32; shape.hidden];
+            let mut downs = Vec::with_capacity(jobs.len() * 2);
+            for (at, job) in jobs.iter().enumerate() {
+                let mut act = halves[2 * at].clone();
+                act.extend_from_slice(&halves[2 * at + 1]);
+                let act: Arc<[f32]> = Arc::from(act);
+                let half = |rows: std::ops::Range<usize>| DownJob {
+                    region: job.region.clone(),
+                    down: job.down.clone(),
+                    rows,
+                    act: Arc::clone(&act),
+                };
+                downs.push(half(0..mid_h));
+                downs.push(half(mid_h..shape.hidden));
+            }
+            let out_halves = pool
+                .start_down_layer(downs)
+                .unwrap()
+                .expect("six down halves")
+                .finish(LONG)
+                .unwrap();
+            for (at, job) in jobs.iter().enumerate() {
+                let mut out = out_halves[2 * at].clone();
+                out.extend_from_slice(&out_halves[2 * at + 1]);
+                for (s, &v) in split2.iter_mut().zip(out.iter()) {
+                    *s += job.weight * v;
+                }
+            }
+            assert_eq!(
+                whole.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                split2.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
         }
-        assert_eq!(
-            whole.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            split2.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        );
     }
 
     /// A grouped job over a region slice: expert `j`'s [gate | up | down], serving

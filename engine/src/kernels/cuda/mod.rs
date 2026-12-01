@@ -148,6 +148,17 @@ static BLOCKING_SYNC_CONFIGURED_DEVICES: AtomicU64 = AtomicU64::new(0);
 /// computes, in words: the exact transcendental kernels, the rounded `q8_1` sums and the decode
 /// projections that skip `q8_1`. A state kept outside the process is named by them, so a process
 /// that computes otherwise never reads one.
+/// Shared CPU-side activation quantization policy matching CUDA's active `block_q8_1` writer:
+/// `RoundedFp16Scale` by default (`FIFI_CUDA_Q8_1_ROUNDED=1` / unset) and `LegacyFp32Scale`
+/// under rollback (`FIFI_CUDA_Q8_1_ROUNDED=0`).
+pub(crate) fn q8_quant_policy() -> crate::kernels::expert_cpu_q8g::Q8QuantPolicy {
+    if native::resident::rounded_q8_1() {
+        crate::kernels::expert_cpu_q8g::Q8QuantPolicy::RoundedFp16Scale
+    } else {
+        crate::kernels::expert_cpu_q8g::Q8QuantPolicy::LegacyFp32Scale
+    }
+}
+
 pub(crate) fn numeric_switches() -> String {
     format!(
         "exact transcendentals {}; rounded q8_1 sums {}; prefill q5k gemm_q {}; decode dq roles [{}]",

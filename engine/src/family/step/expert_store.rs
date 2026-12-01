@@ -877,7 +877,10 @@ impl CompactedExpertStore {
                     let pool = CpuPool::with_kernel_and_activation(
                         threads,
                         shape,
-                        ExpertKernel::Q8g(DotBackend::detect()),
+                        ExpertKernel::Q8g(
+                            DotBackend::detect(),
+                            crate::kernels::cuda::q8_quant_policy(),
+                        ),
                         self.activation,
                     )
                     .map_err(|e| EngError::Backend {

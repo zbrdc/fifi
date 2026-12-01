@@ -797,7 +797,7 @@ impl TieredHost {
             && max_jobs.is_none_or(|limit| jobs.len() <= limit)
             && !jobs.is_empty()
             && self.pool.threads() >= 2
-            && matches!(self.pool.kernel(), super::cpu_pool::ExpertKernel::Q8g(_))
+            && matches!(self.pool.kernel(), super::cpu_pool::ExpertKernel::Q8g(_, _))
             && jobs
                 .iter()
                 .all(|job| job.quant == [crate::weights::GgufType::Q4K; 3]);
@@ -1341,8 +1341,27 @@ mod tests {
     fn bounded_split_dispatch_preserves_weighted_outputs_and_fallbacks() {
         let mut f = fixture();
         for (threads, kernel) in [
-            (8, ExpertKernel::Q8g(DotBackend::detect())),
-            (1, ExpertKernel::Q8g(DotBackend::detect())),
+            (
+                8,
+                ExpertKernel::Q8g(
+                    DotBackend::detect(),
+                    crate::kernels::expert_cpu_q8g::Q8QuantPolicy::LegacyFp32Scale,
+                ),
+            ),
+            (
+                8,
+                ExpertKernel::Q8g(
+                    DotBackend::detect(),
+                    crate::kernels::expert_cpu_q8g::Q8QuantPolicy::RoundedFp16Scale,
+                ),
+            ),
+            (
+                1,
+                ExpertKernel::Q8g(
+                    DotBackend::detect(),
+                    crate::kernels::expert_cpu_q8g::Q8QuantPolicy::RoundedFp16Scale,
+                ),
+            ),
             (8, ExpertKernel::Q8k(DotBackend::scalar())),
         ] {
             f.host.pool = CpuPool::with_kernel(threads, SHAPE, kernel).unwrap();
@@ -1381,7 +1400,7 @@ mod tests {
                     let should_split = enabled
                         && count > 0
                         && threads >= 2
-                        && matches!(kernel, ExpertKernel::Q8g(_))
+                        && matches!(kernel, ExpertKernel::Q8g(_, _))
                         && limit.is_none_or(|max| count <= max);
                     assert_eq!(
                         matches!(pending, Some(LayerJobs::Split { .. })),
