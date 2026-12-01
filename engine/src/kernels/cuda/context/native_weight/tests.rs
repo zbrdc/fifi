@@ -460,3 +460,96 @@ fn a_native_weight_through_matvec_q_matches_the_reference() {
         );
     }
 }
+
+#[test]
+fn upload_ring_batch_pipelines_multiple_tensors_and_drains_on_finish_or_drop() {
+    const NAME: &str = "upload_ring_batch_pipelines_multiple_tensors_and_drains_on_finish_or_drop";
+    if !testkit::device_present(NAME) {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let mut rng = testkit::Rng::new(0x4241_5443);
+    let (k, n_rows) = (512, 16);
+    let row_bytes = k / 256 * 144;
+    let sources: Vec<Vec<u8>> = (0..4)
+        .map(|_| {
+            (0..n_rows * row_bytes)
+                .map(|_| (rng.next_u64() >> 24) as u8)
+                .collect()
+        })
+        .collect();
+    let tensor = QuantTensor {
+        name: "w_batch",
+        ty: GgufType::Q4K,
+        n_rows,
+        k,
+        source_len: n_rows * row_bytes,
+    };
+
+    // Normal batch + nested batch: bytes across all tensors land intact and the ring is drained
+    // once the outer batch finishes.
+    let mut weights = Vec::with_capacity(sources.len());
+    let outer = ctx.begin_upload_ring_batch();
+    assert!(ctx.upload_ring_batched.get());
+    {
+        let inner = ctx.begin_upload_ring_batch();
+        for src in &sources[..2] {
+            weights.push(
+                ctx.upload_native(tensor, 4 * row_bytes, &mut |at, buf| {
+                    buf.copy_from_slice(&src[at..at + buf.len()]);
+                    Ok(())
+                })
+                .expect("batched upload"),
+            );
+        }
+        inner.finish().expect("inner finish");
+        assert!(
+            ctx.upload_ring_batched.get(),
+            "inner finish must keep outer batch active"
+        );
+    }
+    for src in &sources[2..] {
+        weights.push(
+            ctx.upload_native(tensor, 4 * row_bytes, &mut |at, buf| {
+                buf.copy_from_slice(&src[at..at + buf.len()]);
+                Ok(())
+            })
+            .expect("batched upload"),
+        );
+    }
+    outer.finish().expect("outer finish");
+    assert!(!ctx.upload_ring_batched.get());
+    if let Some(ring) = ctx.upload_ring.borrow().as_ref() {
+        assert!(
+            ring.slots.iter().all(|s| !s.in_flight),
+            "ring must have no in-flight slots after batch finish"
+        );
+    }
+    for (i, (weight, src)) in weights.iter().zip(&sources).enumerate() {
+        let mut back = vec![0u8; src.len()];
+        ctx.download(weight.buffer(), &mut back).expect("download");
+        assert_eq!(&back, src, "batched tensor {i} byte mismatch");
+    }
+    drop(weights);
+
+    // Drop without finish (simulating early `?` exit) must clear the batched flag and drain.
+    let before = ctx.live_bytes();
+    {
+        let mut partial = Vec::new();
+        let _guard = ctx.begin_upload_ring_batch();
+        partial.push(
+            ctx.upload_native(tensor, 4 * row_bytes, &mut |at, buf| {
+                buf.copy_from_slice(&sources[0][at..at + buf.len()]);
+                Ok(())
+            })
+            .expect("partial upload"),
+        );
+        let err = ctx.upload_native(tensor, 4 * row_bytes, &mut |_, _| {
+            Err(EngError::BadRequest("simulated read error".to_owned()))
+        });
+        assert!(err.is_err());
+        // `_guard` drops before `partial`, draining any in-flight work before buffers free.
+    }
+    assert!(!ctx.upload_ring_batched.get());
+    assert_eq!(ctx.live_bytes(), before, "failed batch freed allocations");
+}

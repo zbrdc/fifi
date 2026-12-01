@@ -106,7 +106,75 @@ impl RowChunkPlan {
     }
 }
 
+/// Scopes a multi-tensor upload so `with_upload_ring` keeps copies pipelined across tensors and
+/// drains the upload ring once on [`Self::finish`] (or unconditionally on [`Drop`] if an error or
+/// unwind exits the scope early). Declare after the owning weight container so `Drop` drains
+/// before any uploaded [`DeviceBuffer`] is freed.
+#[must_use = "call finish() to surface ring drain errors before reading uploaded weights"]
+pub(crate) struct UploadRingBatch<'a> {
+    ctx: &'a CudaContext,
+    prev: bool,
+    finished: bool,
+}
+
+impl UploadRingBatch<'_> {
+    /// Drains any in-flight copies on the upload ring and ends the batch scope.
+    pub(crate) fn finish(mut self) -> Result<(), EngError> {
+        self.finished = true;
+        self.ctx.upload_ring_batched.set(self.prev);
+        if !self.prev {
+            self.ctx.drain_upload_ring()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for UploadRingBatch<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.ctx.upload_ring_batched.set(self.prev);
+            if !self.prev {
+                let _ = self.ctx.drain_upload_ring();
+            }
+        }
+    }
+}
+
 impl CudaContext {
+    /// Begins a batched upload scope that defers per-tensor upload-ring drains until
+    /// [`UploadRingBatch::finish`] (or drop).
+    pub(crate) fn begin_upload_ring_batch(&self) -> UploadRingBatch<'_> {
+        let prev = self.upload_ring_batched.replace(true);
+        UploadRingBatch {
+            ctx: self,
+            prev,
+            finished: false,
+        }
+    }
+
+    /// Waits for every in-flight copy currently queued on the upload ring, if one exists.
+    pub(crate) fn drain_upload_ring(&self) -> Result<(), EngError> {
+        let profile = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
+        let mut held = self.upload_ring.borrow_mut();
+        let Some(ring) = held.as_mut() else {
+            return Ok(());
+        };
+        if !ring.slots.iter().any(|s| s.in_flight) {
+            return Ok(());
+        }
+        let t_drain = profile.then(std::time::Instant::now);
+        let res = ring.drain();
+        if let Some(t_drain) = t_drain {
+            let mut p = self.native_upload_profile.get();
+            p.drains += 1;
+            p.drain_ns = p
+                .drain_ns
+                .saturating_add(t_drain.elapsed().as_nanos() as u64);
+            self.native_upload_profile.set(p);
+        }
+        res
+    }
+
     /// Upload immutable native blocks into host pages mapped to this device.
     /// The mapping remains private to the initializer until all reads succeed.
     pub(crate) fn upload_native_mapped(
@@ -195,16 +263,25 @@ impl CudaContext {
             return Ok(None);
         };
         let result = run(ring);
-        let t_drain = profile.then(std::time::Instant::now);
-        let drained = ring.drain();
-        if let Some(t_drain) = t_drain {
-            let mut p = self.native_upload_profile.get();
-            p.drains += 1;
-            p.drain_ns = p
-                .drain_ns
-                .saturating_add(t_drain.elapsed().as_nanos() as u64);
-            self.native_upload_profile.set(p);
-        }
+        // Always drain on error so a caller dropping a partially uploaded buffer never frees a
+        // destination with DMA in flight. On Ok inside an active UploadRingBatch, keep the ring
+        // pipelined across consecutive tensors until the batch drains once at the end.
+        let must_drain = result.is_err() || !self.upload_ring_batched.get();
+        let drained = if must_drain {
+            let t_drain = profile.then(std::time::Instant::now);
+            let d = ring.drain();
+            if let Some(t_drain) = t_drain {
+                let mut p = self.native_upload_profile.get();
+                p.drains += 1;
+                p.drain_ns = p
+                    .drain_ns
+                    .saturating_add(t_drain.elapsed().as_nanos() as u64);
+                self.native_upload_profile.set(p);
+            }
+            d
+        } else {
+            Ok(())
+        };
         result.and_then(|value| drained.map(|()| Some(value)))
     }
 

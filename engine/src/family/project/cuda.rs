@@ -1667,6 +1667,9 @@ fn transfer(
         index,
         times: LoadTimes::default(),
     };
+    // Declared AFTER `loaded` so any early `?` or unwind drains `ring.stream` BEFORE `loaded`
+    // drops any uploaded `DeviceBuffer`.
+    let upload_batch = knobs.context.begin_upload_ring_batch();
     let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
     if profile_on {
         knobs.context.native_upload_profile.set(Default::default());
@@ -1686,7 +1689,10 @@ fn transfer(
                 &policy,
                 knobs.oom_retries,
                 || upload_fused_inproj(knobs, weights, tensor, sibs, layout),
-                || recover_files(weights.files(), policy.retry_pause),
+                || {
+                    let _ = knobs.context.drain_upload_ring();
+                    recover_files(weights.files(), policy.retry_pause)
+                },
             )?;
             // The fused upload read every sibling's range, so every sibling's pages are
             // evictable exactly like the pushed tensor's own range (review F5).
@@ -1723,7 +1729,10 @@ fn transfer(
                         planned_tensor.encode,
                     )
                 },
-                || recover_files(weights.files(), policy.retry_pause),
+                || {
+                    let _ = knobs.context.drain_upload_ring();
+                    recover_files(weights.files(), policy.retry_pause)
+                },
             )?
         };
         loaded.weights.push(weight);
@@ -1736,6 +1745,7 @@ fn transfer(
             cuda::drop_page_cache(file, tensor.abs_offset(), tensor.byte_len())?;
         }
     }
+    upload_batch.finish()?;
     let upload_elapsed = upload_began.elapsed();
     if profile_on {
         let p = knobs.context.native_upload_profile.get();

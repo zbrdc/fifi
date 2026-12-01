@@ -182,6 +182,8 @@ pub(crate) struct CudaContext {
     pinned_stage: RefCell<Option<pinned_stage::Stage>>,
     /// The page-locked double buffer of the native weight upload, kept for the next tensor.
     upload_ring: RefCell<Option<native_weight::UploadRing>>,
+    /// When true, `with_upload_ring` defers draining until the enclosing batch finishes.
+    upload_ring_batched: Cell<bool>,
     /// Per-phase native upload timings accumulated when `FIFI_LOAD_PROFILE=1`.
     pub(crate) native_upload_profile: Cell<NativeUploadProfile>,
     /// Whether a call larger than the workspace may grow it.
@@ -477,6 +479,7 @@ impl CudaContext {
             #[cfg(test)]
             exl3_indexed_options: std::cell::Cell::new(None),
             pinned_stage_admission: None,
+            upload_ring_batched: Cell::new(false),
             native_upload_profile: Cell::new(NativeUploadProfile::default()),
         }
     }
