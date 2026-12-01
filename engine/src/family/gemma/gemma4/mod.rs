@@ -8,6 +8,10 @@ mod prompt;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod resident;
 pub(crate) mod serve;
+#[cfg(feature = "native-cuda")]
+pub(crate) mod step;
+#[cfg(all(test, feature = "native-cuda"))]
+mod step_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

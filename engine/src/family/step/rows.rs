@@ -82,6 +82,8 @@ use crate::kernels::cuda::resident::gdn_delta::{
     GDN_EPS as CUDA_GDN_EPS,
 };
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::gelu_ffn::{GeluFfnCall, GeluFfnQ8Call};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall as CudaExpertMatvecCall;
@@ -304,6 +306,16 @@ pub(crate) trait Device: Copy + 'static {
     ) -> Result<(), EngError>;
 
     fn swiglu_join(
+        io: &StepIo<'_, Self>,
+        n: usize,
+        width: usize,
+        scratch: ffn::Scratch<'_, Self>,
+        q8_rows: bool,
+    ) -> Result<(), EngError>;
+
+    /// Joins gate and up rows under `gelu_tanh(gate) * up`, the gate and up rows each in their
+    /// own packed buffer; `q8_rows` says whether a reader needs the q8_1 rows.
+    fn gelu_tanh_join(
         io: &StepIo<'_, Self>,
         n: usize,
         width: usize,
@@ -1390,6 +1402,70 @@ impl Device for Cuda {
                 y,
                 n: len,
                 flag: None,
+                fused: false,
+            },
+        )
+    }
+
+    fn gelu_tanh_join(
+        io: &StepIo<'_, Cuda>,
+        n: usize,
+        width: usize,
+        scratch: ffn::Scratch<'_, Cuda>,
+        q8_rows: bool,
+    ) -> Result<(), EngError> {
+        let act = scratch.act;
+        let (gate, up) = (scratch.gate, scratch.up);
+        // Packed rows both start at offset 0: only the buffer tells aliasing apart.
+        if (gate.ld, gate.col_off) != (width, 0)
+            || (up.ld, up.col_off) != (width, 0)
+            || std::ptr::eq(gate.dst.buffer(), up.dst.buffer())
+        {
+            return Err(EngError::BadRequest(format!(
+                "{}: the gelu gate and up rows need their own packed buffers",
+                io.family
+            )));
+        }
+        let act_f32 = || {
+            act.f32.ok_or_else(|| {
+                EngError::BadRequest(format!("{}: the gelu rows need f32 scratch", io.family))
+            })
+        };
+        if !q8_rows {
+            return io.ctx.gelu_ffn(
+                io.stream,
+                GeluFfnCall {
+                    out: act_f32()?.range(0, n * width * 4)?,
+                    gate: gate.dst,
+                    up: up.dst,
+                    m: n,
+                    n: width,
+                },
+            );
+        }
+        let act_q8 = act.q8.range(0, q8(width, n))?;
+        // gelu_ffn_q8 packs its q8_1 rows itself and takes at most 64 rows.
+        if n <= 64 {
+            return io.ctx.gelu_ffn_q8(
+                io.stream,
+                GeluFfnCall {
+                    out: act_q8,
+                    gate: gate.dst,
+                    up: up.dst,
+                    m: n,
+                    n: width,
+                },
+            );
+        }
+        io.ctx.gelu_ffn_quantized(
+            io.stream,
+            GeluFfnQ8Call {
+                mixed: act_f32()?.range(0, n * width * 4)?,
+                q8: act_q8,
+                gate: gate.dst,
+                up: up.dst,
+                m: n,
+                n: width,
                 fused: false,
             },
         )
@@ -2890,6 +2966,19 @@ impl Device for Metal {
             flag: None,
             fused: false,
         })
+    }
+
+    fn gelu_tanh_join(
+        io: &StepIo<'_, Metal>,
+        _n: usize,
+        _width: usize,
+        _scratch: ffn::Scratch<'_, Metal>,
+        _q8_rows: bool,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: the GELU-tanh join runs on CUDA only",
+            io.family
+        )))
     }
 
     fn swiglu_join(

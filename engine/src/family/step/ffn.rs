@@ -15,6 +15,8 @@ pub(crate) enum Join {
     Swiglu,
     /// The SiTU activation with its two slopes.
     Situ { beta: f32, linear_beta: f32 },
+    /// `gelu_tanh(gate) * up`. The gate and up rows sit in their own buffers.
+    GeluTanh,
 }
 
 pub(crate) struct Weights<'w, D: Device = DefaultDevice> {
@@ -109,5 +111,6 @@ pub(crate) fn joined<D: Device>(
     match join {
         Join::Swiglu => D::swiglu_join(io, n, width, scratch, q8_rows),
         Join::Situ { beta, linear_beta } => D::situ_join(io, n, width, beta, linear_beta, scratch),
+        Join::GeluTanh => D::gelu_tanh_join(io, n, width, scratch, q8_rows),
     }
 }

@@ -547,6 +547,9 @@ impl CompactedExpertStore {
         let activation = match join {
             ffn::Join::Swiglu => ExpertActivation::Swiglu,
             ffn::Join::Situ { beta, linear_beta } => ExpertActivation::Situ { beta, linear_beta },
+            ffn::Join::GeluTanh => {
+                return Err(EngError::BadRequest("the expert store has no GELU-tanh expert activation".to_owned()));
+            }
         };
         let mut layers = Vec::new();
         let mut layer_expert_bytes = Vec::new();

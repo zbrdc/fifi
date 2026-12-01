@@ -22,6 +22,8 @@ use super::site::MixWeights;
 use super::state::State;
 use super::walk::{Half, Visits};
 use crate::EngError;
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::row_scale::RowScaleCall;
 
 /// One visit of a model.
 pub(crate) struct Layer {
@@ -50,6 +52,12 @@ pub(crate) enum Site {
     /// each half.
     #[cfg(feature = "native-cuda")]
     Mixed { halves: [[String; 3]; 2] },
+    /// One stream whose branch rows are RMS-normed before they join it. `post` names the norm
+    /// weight of each half's branch rows and `scale` the layer's output scale, a raw tensor of
+    /// one value the model reads by name ([`Model::scalar`]). The feed-forward half scales its
+    /// rows and writes the other plane.
+    #[cfg(feature = "native-cuda")]
+    PostNorm { post: [String; 2], scale: String },
     /// Attention residuals over depth: one current row and an append-only list of sealed,
     /// RMS-normed block rows. Each half reads a softmax mix of the sealed rows and the normed
     /// current row under its learned query; a `None` query means that half reads the current
@@ -92,6 +100,16 @@ pub(crate) enum Scoring {
     /// Relative-position attention over K/V rings with learned distance bias, sinks, output
     /// gate and K/V/output short convolutions.
     Relative,
+    /// Full attention under per-head query and key norms and a model's own rotary rule: the
+    /// projections and the head norms of block `stem`, an optional divisor mask of the rotary
+    /// frequencies (`rope_table`). `shared_values`: the layer has no value projection and reads
+    /// its values off the raw key projection. [`Model::qknorm`] runs it.
+    #[cfg(feature = "native-cuda")]
+    QkNorm {
+        stem: String,
+        rope_table: Option<String>,
+        shared_values: bool,
+    },
 }
 
 impl Scoring {
@@ -103,6 +121,15 @@ impl Scoring {
             #[cfg(feature = "native-cuda")]
             Self::Latent(latent) => latent.tensors().into_iter().map(str::to_owned).collect(),
             Self::Relative => Vec::new(),
+            #[cfg(feature = "native-cuda")]
+            Self::QkNorm {
+                stem,
+                rope_table,
+                shared_values,
+                ..
+            } => attend::without_value(attend::tensors(stem), *shared_values)
+                .chain(rope_table.iter().cloned())
+                .collect(),
         }
     }
 
@@ -118,6 +145,12 @@ impl Scoring {
                 .map(str::to_owned)
                 .collect(),
             Self::Relative => Vec::new(),
+            #[cfg(feature = "native-cuda")]
+            Self::QkNorm {
+                stem,
+                shared_values,
+                ..
+            } => attend::without_value(attend::dense_tensors(stem), *shared_values).collect(),
         }
     }
 }
@@ -176,6 +209,11 @@ impl Layer {
             Site::Routed { routers, .. } => names.extend(routers.iter().flatten().cloned()),
             #[cfg(feature = "native-cuda")]
             Site::Mixed { halves } => names.extend(halves.iter().flatten().cloned()),
+            #[cfg(feature = "native-cuda")]
+            Site::PostNorm { post, scale } => {
+                names.extend(post.iter().cloned());
+                names.push(scale.clone());
+            }
             Site::DepthAttention { queries, .. } => {
                 names.extend(queries.iter().flatten().cloned());
             }
@@ -260,6 +298,7 @@ impl Layer {
             Site::Plain => Vec::new(),
             Site::Routed { routers, .. } => routers.iter().flatten().collect(),
             Site::Mixed { halves } => halves.iter().flatten().collect(),
+            Site::PostNorm { post, scale } => post.iter().chain(std::iter::once(scale)).collect(),
             Site::DepthAttention {
                 queries: [None, None],
                 seal: false,
@@ -470,6 +509,25 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn attend_window(&self, _slot: usize) -> Option<usize> {
         None
     }
+    /// The mixer of an attention layer scoring under per-head query and key norms ([`Scoring::QkNorm`]):
+    /// visit `visit` (slot `slot`) over `n` rows at `p0`, reading the rows its read left and
+    /// writing `core.mix_out`.
+    #[cfg(feature = "native-cuda")]
+    fn qknorm(&self, _visit: usize, _slot: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
+        unsupported(self.family(), "a query/key-normed attention layer")
+    }
+    /// The scale of the embedding rows, which the walk applies after [`Self::begin`] (1: none).
+    fn embed_scale(&self) -> f32 {
+        1.0
+    }
+    /// The one value of the raw tensor `name`.
+    #[cfg(feature = "native-cuda")]
+    fn scalar(&self, name: &str) -> Result<f32, EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: the model reads no scalar {name}",
+            self.family()
+        )))
+    }
     /// The widths and the rows of a low-rank attention visit over `n` rows, with the cache and
     /// the factors of slot `slot`.
     #[cfg(feature = "native-cuda")]
@@ -628,8 +686,26 @@ impl<M: Model> Visits for Walk<'_, M> {
     }
 
     fn begin(&mut self, n: usize) -> Result<(), EngError> {
-        self.0.core().cur.set(0);
-        self.0.begin(n)
+        let (core, scale) = (self.0.core(), self.0.embed_scale());
+        core.cur.set(0);
+        self.0.begin(n)?;
+        if scale == 1.0 {
+            return Ok(());
+        }
+        let io = self.0.io(false);
+        let h = self.0.hidden();
+        io.ctx.row_scale(
+            io.stream,
+            RowScaleCall {
+                out: core.resid[1].range(0, n * h * 4)?,
+                x: core.resid[0].range(0, n * h * 4)?,
+                scale,
+                m: n,
+                n: h,
+            },
+        )?;
+        core.cur.set(1);
+        Ok(())
     }
 
     /// The model's own entry runs first, so it still sees the states a rewind replaces (the
@@ -656,10 +732,15 @@ impl<M: Model> Visits for Walk<'_, M> {
         let (core, io, h) = (m.core(), m.io(false), m.hidden());
         let cur = &core.resid[core.cur.get()];
         let (x, delta) = match &layer.site {
-            Site::Plain => {
+            Site::Plain | Site::PostNorm { .. } => {
+                // A plain site adds the mixer rows at the feed-forward's apply; a post-norm
+                // site added them at the mixer's.
                 let branch = match half {
                     Half::Mixer => None,
-                    Half::Forward => Some(core.mix_out.range(0, n * h * 4)?),
+                    Half::Forward if matches!(layer.site, Site::Plain) => {
+                        Some(core.mix_out.range(0, n * h * 4)?)
+                    }
+                    Half::Forward => None,
                 };
                 (cur.range(0, n * h * 4)?, branch)
             }
@@ -771,6 +852,7 @@ impl<M: Model> Visits for Walk<'_, M> {
                         let (dims, rows) = m.latent(*slot, n)?;
                         attend::latent::mix(&io, names, dims, &rows, n, p0)?;
                     }
+                    attend::Scoring::QkNorm { .. } => m.qknorm(visit, *slot, n, p0)?,
                     attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
                 },
             },
@@ -797,7 +879,8 @@ impl<M: Model> Visits for Walk<'_, M> {
 
     /// A plain site adds the feed-forward rows into the other residual plane. A routed site
     /// merges each branch into both streams and ends on their mean. A mixed site writes the
-    /// other plane after each branch.
+    /// other plane after each branch. A post-norm site norms each branch before it adds it, and
+    /// scales the feed-forward's by the layer's output scale.
     fn apply(&mut self, visit: usize, half: Half, n: usize) -> Result<(), EngError> {
         let walk = DeviceWalk::new(self.0);
         let (m, layer) = (self.0, walk.layer(visit)?);
@@ -823,6 +906,38 @@ impl<M: Model> Visits for Walk<'_, M> {
             Site::Mixed { .. } => {
                 let mixed = m.mixed_site()?;
                 mixed.apply(&io, &core.resid[cur], &core.resid[next], branch, n)?;
+                core.cur.set(next);
+            }
+            Site::PostNorm { post, scale } => {
+                let len = n * h;
+                let normed = core.normed.range(0, len * 4)?;
+                let norm = Norm {
+                    d: h,
+                    eps: m.eps(),
+                    x: branch.range(0, len * 4)?,
+                    delta: None,
+                    weight: io.raw(&post[half as usize])?.slice(0, h * 4)?,
+                };
+                io.norm_f32(n, norm, normed, core.normed_q8.range(0, q8(h, n))?)?;
+                let x = core.resid[cur].range(0, len * 4)?;
+                let out = core.resid[next].range(0, len * 4)?;
+                if half == Half::Mixer {
+                    site::add(&io, out, x, normed, len)?;
+                } else {
+                    // The branch rows are spent: they take the sum the scale reads.
+                    let sum = branch.range(0, len * 4)?;
+                    site::add(&io, sum, x, normed, len)?;
+                    io.ctx.row_scale(
+                        io.stream,
+                        RowScaleCall {
+                            out,
+                            x: branch.range(0, len * 4)?,
+                            scale: m.scalar(scale)?,
+                            m: n,
+                            n: h,
+                        },
+                    )?;
+                }
                 core.cur.set(next);
             }
             Site::DepthAttention { seal, .. } => {

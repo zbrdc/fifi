@@ -1,0 +1,998 @@
+//! The gate of the Gemma 4 step: the 31B attention geometry over small widths, checked against
+//! a CPU reference of the official math (`GEMMA4_MATH.md`). The exact routes are held to the
+//! reference, single rows to chunks, the quantized routes to the reference, and a snapshot to
+//! the step it came from. The local ring wraps at row 65 of the 81.
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use super::FAMILY;
+use super::gguf::google_31b_inventory;
+use super::step::{Attention, CHUNK, Embedding, GemmaDeviceStep, GemmaStep, Geometry};
+use crate::EngError;
+use crate::family::project::cuda::{CudaWeight, CudaWeights};
+use crate::family::step::recipe::Layer;
+use crate::family::step::stepper::DeviceStep;
+use crate::family::step::tail::{f32_bytes, read_logits_row};
+use crate::kernels::cuda::{CudaContext, QuantTensor, device_present};
+use crate::weights::GgufType;
+
+const HIDDEN: usize = 256;
+const FFN: usize = 512;
+const VOCAB: usize = 256;
+const WINDOW: usize = 16;
+/// A local layer's ring holds `WINDOW + CHUNK - 1` = 79 cells; 128 leaves room on both sides.
+const CELLS: usize = 128;
+const EPS: f32 = 1e-6;
+const SOFTCAP: f32 = 30.0;
+/// Every matrix is Q8_0 with the block scale 1/256, which f16 holds exactly: a value is `q / 256`.
+const SCALE: f32 = 1.0 / 256.0;
+const GOOGLE_LAYERS: usize = 60;
+const GOOGLE_CELLS: usize = 262_144;
+
+fn local(heads: usize, kv_heads: usize, head_dim: usize, window: usize) -> Attention {
+    Attention {
+        heads,
+        kv_heads,
+        head_dim,
+        window: Some(window),
+    }
+}
+
+fn global(heads: usize, kv_heads: usize, head_dim: usize) -> Attention {
+    Attention {
+        heads,
+        kv_heads,
+        head_dim,
+        window: None,
+    }
+}
+
+/// The 31B attention geometry (32 query heads; 16 KV heads of 256 every sixth layer is not, 4 of
+/// 512 are) over widths that keep every projection on its primary kernel route.
+fn geometry() -> Geometry {
+    Geometry {
+        hidden: HIDDEN,
+        ffn: FFN,
+        vocab: VOCAB,
+        eps: EPS,
+        logit_softcap: Some(SOFTCAP),
+        layers: vec![local(32, 16, 256, WINDOW), global(32, 4, 512)],
+    }
+}
+
+fn google_31b() -> Geometry {
+    let layers = (0..GOOGLE_LAYERS)
+        .map(|layer| {
+            if layer % 6 == 5 {
+                global(32, 4, 512)
+            } else {
+                local(32, 16, 256, 1024)
+            }
+        })
+        .collect();
+    Geometry {
+        hidden: 5376,
+        ffn: 21_504,
+        vocab: 262_144,
+        eps: 1e-6,
+        logit_softcap: Some(30.0),
+        layers,
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % bound
+    }
+
+    fn unit(&mut self) -> f64 {
+        self.below(1 << 53) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// One Q8_0 matrix: `rows` outputs by `k` inputs, each value `SCALE` times -64..=63.
+#[derive(Clone)]
+struct Dense {
+    rows: usize,
+    k: usize,
+    quants: Vec<i8>,
+}
+
+impl Dense {
+    fn new(rng: &mut Rng, rows: usize, k: usize) -> Self {
+        let quants = (0..rows * k).map(|_| rng.below(128) as i8 - 64).collect();
+        Self { rows, k, quants }
+    }
+
+    fn value(&self, row: usize, col: usize) -> f64 {
+        f64::from(self.quants[row * self.k + col]) * f64::from(SCALE)
+    }
+
+    fn rows_f32(&self) -> Vec<f32> {
+        (0..self.rows * self.k)
+            .map(|i| self.value(i / self.k, i % self.k) as f32)
+            .collect()
+    }
+
+    /// The GGUF blocks of the row-major matrix: per 32 inputs the f16 block scale, then the quants.
+    fn bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.rows * self.k / 32 * 34);
+        for block in self.quants.chunks(32) {
+            bytes.extend_from_slice(&half::f16::from_f32(SCALE).to_le_bytes());
+            bytes.extend(block.iter().map(|q| *q as u8));
+        }
+        bytes
+    }
+}
+
+fn push_dense(
+    dense: &mut Vec<(String, Dense)>,
+    rng: &mut Rng,
+    name: String,
+    rows: usize,
+    k: usize,
+) {
+    dense.push((name, Dense::new(rng, rows, k)));
+}
+
+/// An F32 norm or scale: `gain` times 0.5..1.5.
+fn push_norm(
+    raw: &mut Vec<(String, Vec<f32>)>,
+    rng: &mut Rng,
+    name: String,
+    width: usize,
+    gain: f64,
+) {
+    let values = (0..width)
+        .map(|_| ((0.5 + rng.unit()) * gain) as f32)
+        .collect();
+    raw.push((name, values));
+}
+
+/// Every tensor the recipe names for `geometry()`.
+#[derive(Clone)]
+struct Fixture {
+    dense: Vec<(String, Dense)>,
+    raw: Vec<(String, Vec<f32>)>,
+}
+
+impl Fixture {
+    fn new(seed: u64) -> Self {
+        let mut rng = Rng::new(seed);
+        let mut fixture = Self {
+            dense: Vec::new(),
+            raw: Vec::new(),
+        };
+        for (layer, attn) in geometry().layers.iter().enumerate() {
+            let blk = format!("blk.{layer}.");
+            let (q, kv) = (attn.heads * attn.head_dim, attn.kv_heads * attn.head_dim);
+            push_norm(
+                &mut fixture.raw,
+                &mut rng,
+                blk.clone() + "attn_norm.weight",
+                HIDDEN,
+                1.0,
+            );
+            push_dense(
+                &mut fixture.dense,
+                &mut rng,
+                blk.clone() + "attn_q.weight",
+                q,
+                HIDDEN,
+            );
+            push_norm(
+                &mut fixture.raw,
+                &mut rng,
+                blk.clone() + "attn_q_norm.weight",
+                attn.head_dim,
+                0.125,
+            );
+            push_dense(
+                &mut fixture.dense,
+                &mut rng,
+                blk.clone() + "attn_k.weight",
+                kv,
+                HIDDEN,
+            );
+            push_norm(
+                &mut fixture.raw,
+                &mut rng,
+                blk.clone() + "attn_k_norm.weight",
+                attn.head_dim,
+                0.125,
+            );
+            if attn.window.is_some() {
+                push_dense(
+                    &mut fixture.dense,
+                    &mut rng,
+                    blk.clone() + "attn_v.weight",
+                    kv,
+                    HIDDEN,
+                );
+            }
+            push_dense(
+                &mut fixture.dense,
+                &mut rng,
+                blk.clone() + "attn_output.weight",
+                HIDDEN,
+                q,
+            );
+            push_norm(
+                &mut fixture.raw,
+                &mut rng,
+                blk.clone() + "post_attention_norm.weight",
+                HIDDEN,
+                1.0,
+            );
+            push_norm(
+                &mut fixture.raw,
+                &mut rng,
+                blk.clone() + "ffn_norm.weight",
+                HIDDEN,
+                1.0,
+            );
+            push_dense(
+                &mut fixture.dense,
+                &mut rng,
+                blk.clone() + "ffn_gate.weight",
+                FFN,
+                HIDDEN,
+            );
+            push_dense(
+                &mut fixture.dense,
+                &mut rng,
+                blk.clone() + "ffn_up.weight",
+                FFN,
+                HIDDEN,
+            );
+            push_dense(
+                &mut fixture.dense,
+                &mut rng,
+                blk.clone() + "ffn_down.weight",
+                HIDDEN,
+                FFN,
+            );
+            push_norm(
+                &mut fixture.raw,
+                &mut rng,
+                blk.clone() + "post_ffw_norm.weight",
+                HIDDEN,
+                1.0,
+            );
+            push_norm(
+                &mut fixture.raw,
+                &mut rng,
+                blk.clone() + "layer_output_scale.weight",
+                1,
+                1.0,
+            );
+        }
+        push_dense(
+            &mut fixture.dense,
+            &mut rng,
+            "token_embd.weight".to_owned(),
+            VOCAB,
+            HIDDEN,
+        );
+        push_norm(
+            &mut fixture.raw,
+            &mut rng,
+            "output_norm.weight".to_owned(),
+            HIDDEN,
+            1.0,
+        );
+        let table = (0..256).map(|i| if i < 64 { 1.0 } else { 1e30 }).collect();
+        fixture.raw.push(("rope_freqs.weight".to_owned(), table));
+        fixture
+    }
+
+    fn dense(&self, name: &str) -> &Dense {
+        &self
+            .dense
+            .iter()
+            .find(|(n, _)| n == name)
+            .expect("dense tensor")
+            .1
+    }
+
+    fn raw(&self, name: &str) -> &[f32] {
+        &self
+            .raw
+            .iter()
+            .find(|(n, _)| n == name)
+            .expect("raw tensor")
+            .1
+    }
+
+    fn weights(&self, ctx: &CudaContext) -> CudaWeights {
+        let mut weights: Vec<CudaWeight> = Vec::new();
+        for (name, dense) in &self.dense {
+            let bytes = dense.bytes();
+            let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+                dst.copy_from_slice(&bytes[at..at + dst.len()]);
+                Ok(())
+            };
+            let tensor = QuantTensor {
+                name,
+                ty: GgufType::Q80,
+                n_rows: dense.rows,
+                k: dense.k,
+                source_len: bytes.len(),
+            };
+            let weight = ctx
+                .upload_native(tensor, 1 << 20, &mut read)
+                .expect("upload a Q8_0 tensor");
+            weights.push(CudaWeight::Native {
+                name: name.clone(),
+                weight,
+            });
+        }
+        for (name, values) in &self.raw {
+            let buffer = ctx
+                .upload(&f32_bytes(values))
+                .expect("upload an F32 tensor");
+            weights.push(CudaWeight::Raw {
+                name: name.clone(),
+                ty: GgufType::F32,
+                buffer,
+            });
+        }
+        CudaWeights::from_weights(weights).expect("weight map")
+    }
+
+    /// The embedding table `token_embd.weight`, which is also the model's head.
+    fn table(&self) -> Table {
+        Table(self.dense("token_embd.weight").rows_f32())
+    }
+}
+
+struct Table(Vec<f32>);
+
+impl Embedding for Table {
+    fn vocab(&self) -> usize {
+        self.0.len() / HIDDEN
+    }
+
+    fn extend_rows(&self, tokens: &[u32], rows: &mut Vec<f32>) -> Result<(), EngError> {
+        for token in tokens {
+            let at = *token as usize * HIDDEN;
+            let row = self.0.get(at..at + HIDDEN).ok_or_else(|| {
+                EngError::BadRequest(format!("token {token} is outside the table"))
+            })?;
+            rows.extend_from_slice(row);
+        }
+        Ok(())
+    }
+}
+
+fn rmsnorm(x: &[f64], weight: Option<&[f32]>) -> Vec<f64> {
+    let mean = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
+    let scale = (mean + f64::from(EPS)).sqrt().recip();
+    x.iter()
+        .enumerate()
+        .map(|(i, v)| v * scale * weight.map_or(1.0, |w| f64::from(w[i])))
+        .collect()
+}
+
+fn matvec(w: &Dense, x: &[f64]) -> Vec<f64> {
+    (0..w.rows)
+        .map(|r| (0..w.k).map(|c| w.value(r, c) * x[c]).sum())
+        .collect()
+}
+
+/// RMS-norms every head of `d` values on its own.
+fn heads_norm(values: &[f64], weight: Option<&[f32]>, d: usize) -> Vec<f64> {
+    values
+        .chunks(d)
+        .flat_map(|head| rmsnorm(head, weight))
+        .collect()
+}
+
+/// The frequencies the rope table encodes: base 1e4 over a local head; base 1e6 over the first
+/// 64 pairs of a global head and none after.
+fn inv_freq(head_dim: usize, global: bool) -> Vec<f64> {
+    (0..head_dim / 2)
+        .map(|i| {
+            if global && i >= 64 {
+                return 0.0;
+            }
+            let base: f64 = if global { 1e6 } else { 1e4 };
+            base.powf(-(2.0 * i as f64) / head_dim as f64)
+        })
+        .collect()
+}
+
+fn rope(head: &mut [f64], pos: usize, inv: &[f64]) {
+    let half = head.len() / 2;
+    for i in 0..half {
+        let angle = pos as f64 * inv[i];
+        let (x1, x2) = (head[i], head[i + half]);
+        head[i] = x1 * angle.cos() - x2 * angle.sin();
+        head[i + half] = x2 * angle.cos() + x1 * angle.sin();
+    }
+}
+
+fn kv8(x: &[f64]) -> Vec<f64> {
+    x.chunks(32).flat_map(kv8_group).collect()
+}
+
+/// One int8 group of 32: the scale is the f16 nearest `amax / 127`, each value a code times it.
+fn kv8_group(group: &[f64]) -> Vec<f64> {
+    let amax = group.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let scale = f64::from(half::f16::from_f32((amax / 127.0) as f32).to_f32());
+    group
+        .iter()
+        .map(|v| {
+            if scale == 0.0 {
+                0.0
+            } else {
+                (v / scale).round_ties_even().clamp(-128.0, 127.0) * scale
+            }
+        })
+        .collect()
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn gelu_tanh(t: f64) -> f64 {
+    let inner = (2.0 / std::f64::consts::PI).sqrt() * (t + 0.044715 * t * t * t);
+    0.5 * t * (1.0 + inner.tanh())
+}
+
+/// Softmax attention of every query head over the stored positions its window leaves.
+fn attend(
+    q: &[f64],
+    keys: &[Vec<f64>],
+    values: &[Vec<f64>],
+    pos: usize,
+    attn: &Attention,
+) -> Vec<f64> {
+    let d = attn.head_dim;
+    let group = attn.heads / attn.kv_heads;
+    let first = attn.window.map_or(0, |w| pos.saturating_sub(w - 1));
+    let mut out = vec![0.0; attn.heads * d];
+    for hq in 0..attn.heads {
+        let hk = hq / group;
+        let qh = &q[hq * d..hq * d + d];
+        let scores: Vec<f64> = (first..=pos)
+            .map(|p| dot(qh, &keys[p][hk * d..hk * d + d]))
+            .collect();
+        let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+        let total: f64 = exps.iter().sum();
+        for (i, weight) in exps.iter().enumerate() {
+            let value = &values[first + i][hk * d..hk * d + d];
+            for j in 0..d {
+                out[hq * d + j] += weight / total * value[j];
+            }
+        }
+    }
+    out
+}
+
+/// The official math on the fixture's dequantized weights, in f64, with the cache behind the
+/// int8 planes.
+struct Reference {
+    fixture: Fixture,
+    layers: Vec<Attention>,
+    /// Per layer and position: the stored key and value rows of all KV heads.
+    keys: Vec<Vec<Vec<f64>>>,
+    values: Vec<Vec<Vec<f64>>>,
+    /// Per layer: the attention rows of the last fed row, every query head back to back.
+    attended: Vec<Vec<f64>>,
+    fed: usize,
+}
+
+impl Reference {
+    fn new(fixture: Fixture) -> Self {
+        let layers = geometry().layers;
+        let plane = |attn: &Attention| vec![vec![0.0; attn.kv_heads * attn.head_dim]; CELLS];
+        Self {
+            keys: layers.iter().map(plane).collect(),
+            values: layers.iter().map(plane).collect(),
+            attended: layers
+                .iter()
+                .map(|attn| vec![0.0; attn.heads * attn.head_dim])
+                .collect(),
+            fixture,
+            layers,
+            fed: 0,
+        }
+    }
+
+    /// Feeds embedding rows chunk by chunk; returns the residual of every row after every layer.
+    fn feed(&mut self, rows: &[f32]) -> Vec<Vec<f32>> {
+        let n = rows.len() / HIDDEN;
+        let embed = (HIDDEN as f64).sqrt();
+        let mut traces = vec![Vec::new(); self.layers.len()];
+        for t in 0..n {
+            let pos = self.fed + t;
+            let mut x: Vec<f64> = rows[t * HIDDEN..(t + 1) * HIDDEN]
+                .iter()
+                .map(|v| f64::from(*v) * embed)
+                .collect();
+            for (layer, trace) in traces.iter_mut().enumerate() {
+                x = self.layer(layer, x, pos);
+                trace.extend(x.iter().map(|v| *v as f32));
+            }
+        }
+        self.fed += n;
+        traces
+    }
+
+    fn logits(&self, residual: &[f32]) -> Vec<f32> {
+        let x: Vec<f64> = residual.iter().map(|v| f64::from(*v)).collect();
+        let h = rmsnorm(&x, Some(self.fixture.raw("output_norm.weight")));
+        matvec(self.fixture.dense("token_embd.weight"), &h)
+            .into_iter()
+            .map(|l| {
+                let l = l as f32;
+                SOFTCAP * (l / SOFTCAP).tanh()
+            })
+            .collect()
+    }
+
+    fn layer(&mut self, layer: usize, x: Vec<f64>, pos: usize) -> Vec<f64> {
+        let f = &self.fixture;
+        let attn = &self.layers[layer];
+        let blk = format!("blk.{layer}.");
+        let name = |suffix: &str| format!("{blk}{suffix}");
+        let d = attn.head_dim;
+        let xn = rmsnorm(&x, Some(f.raw(&name("attn_norm.weight"))));
+        let q = matvec(f.dense(&name("attn_q.weight")), &xn);
+        let k = matvec(f.dense(&name("attn_k.weight")), &xn);
+        let v = match attn.window {
+            Some(_) => matvec(f.dense(&name("attn_v.weight")), &xn),
+            None => k.clone(),
+        };
+        let mut qh = heads_norm(&q, Some(f.raw(&name("attn_q_norm.weight"))), d);
+        let mut kh = heads_norm(&k, Some(f.raw(&name("attn_k_norm.weight"))), d);
+        let vh = heads_norm(&v, None, d);
+        let inv = inv_freq(d, attn.window.is_none());
+        for hq in 0..attn.heads {
+            rope(&mut qh[hq * d..hq * d + d], pos, &inv);
+        }
+        for hk in 0..attn.kv_heads {
+            rope(&mut kh[hk * d..hk * d + d], pos, &inv);
+        }
+        self.keys[layer][pos] = kv8(&kh);
+        self.values[layer][pos] = kv8(&vh);
+        let attended = attend(&qh, &self.keys[layer], &self.values[layer], pos, attn);
+        self.attended[layer].clone_from(&attended);
+        let a = matvec(f.dense(&name("attn_output.weight")), &attended);
+        let post_a = rmsnorm(&a, Some(f.raw(&name("post_attention_norm.weight"))));
+        let x1: Vec<f64> = x.iter().zip(post_a).map(|(v, p)| v + p).collect();
+        let x2n = rmsnorm(&x1, Some(f.raw(&name("ffn_norm.weight"))));
+        let gate = matvec(f.dense(&name("ffn_gate.weight")), &x2n);
+        let up = matvec(f.dense(&name("ffn_up.weight")), &x2n);
+        let act: Vec<f64> = gate
+            .iter()
+            .zip(&up)
+            .map(|(g, u)| gelu_tanh(*g) * u)
+            .collect();
+        let ff = matvec(f.dense(&name("ffn_down.weight")), &act);
+        let post_ff = rmsnorm(&ff, Some(f.raw(&name("post_ffw_norm.weight"))));
+        let scale = f64::from(f.raw(&name("layer_output_scale.weight"))[0]);
+        x1.iter()
+            .zip(post_ff)
+            .map(|(v, p)| (v + p) * scale)
+            .collect()
+    }
+}
+
+fn tokens(count: usize) -> Vec<u32> {
+    let mut rng = Rng::new(99);
+    (0..count).map(|_| rng.below(VOCAB as u64) as u32).collect()
+}
+
+/// A fresh device step on the fixture, on the exact routes when `exact`.
+fn device(ctx: &Rc<CudaContext>, exact: bool) -> (GemmaDeviceStep<Table>, Fixture) {
+    let fixture = Fixture::new(7);
+    let step = GemmaStep::new(
+        FAMILY,
+        Rc::clone(ctx),
+        fixture.weights(ctx),
+        geometry(),
+        CELLS,
+    )
+    .expect("step");
+    step.set_exact(exact);
+    let device = GemmaDeviceStep::new(step, fixture.table()).expect("device step");
+    (device, fixture)
+}
+
+/// The reference run of `tokens` in `chunks`: its state and every layer's residual rows.
+fn reference(fixture: &Fixture, tokens: &[u32], chunks: &[usize]) -> (Reference, Vec<Vec<f32>>) {
+    let mut reference = Reference::new(fixture.clone());
+    let table = fixture.table();
+    let mut want = Vec::new();
+    let mut pos = 0;
+    for &n in chunks {
+        let mut rows = Vec::new();
+        table
+            .extend_rows(&tokens[pos..pos + n], &mut rows)
+            .expect("embedding rows");
+        want.extend(reference.feed(&rows));
+        pos += n;
+    }
+    (reference, want)
+}
+
+/// Feeds `tokens` in `chunks`; returns every layer's residual rows and the last row's logits.
+fn feed(
+    device: &mut GemmaDeviceStep<Table>,
+    tokens: &[u32],
+    chunks: &[usize],
+) -> (Vec<Vec<f32>>, Vec<f32>) {
+    let mut traces = Vec::new();
+    let mut pos = 0;
+    for &n in chunks {
+        device.step.trace_next(n);
+        device
+            .feed_rows(&tokens[pos..pos + n], pos)
+            .expect("feed a chunk");
+        traces.extend(device.step.take_trace().expect("the chunk's trace"));
+        pos += n;
+    }
+    device
+        .step
+        .head_row(chunks[chunks.len() - 1] - 1)
+        .expect("head");
+    (traces, logits(device))
+}
+
+fn logits(device: &GemmaDeviceStep<Table>) -> Vec<f32> {
+    let io = device.shortlist_io().expect("logits buffer");
+    read_logits_row(io.stream, io.logits, VOCAB).expect("logits")
+}
+
+/// The residual of the last row, the tail of the top layer's trace.
+fn last_residual(traces: &[Vec<f32>]) -> &[f32] {
+    let top = traces.last().expect("the top layer's trace");
+    &top[top.len() - HIDDEN..]
+}
+
+/// Fails when some `|actual - want|` is over `abs + rel * max|want|`; prints the largest gap.
+fn close(what: &str, actual: &[f32], want: &[f32], abs: f32, rel: f32) {
+    assert_eq!(actual.len(), want.len(), "{what}: length");
+    let top = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let gap = |a: f32, b: f32| {
+        let g = (f64::from(a) - f64::from(b)).abs();
+        if g.is_nan() { f64::INFINITY } else { g }
+    };
+    let (worst, at) = actual
+        .iter()
+        .zip(want)
+        .enumerate()
+        .map(|(i, (a, b))| (gap(*a, *b), i))
+        .fold(
+            (0.0f64, 0),
+            |best, here| if here.0 > best.0 { here } else { best },
+        );
+    let limit = f64::from(abs) + f64::from(rel) * f64::from(top);
+    println!(
+        "{what}: max gap {worst:e} at {at}; max |want| {:.3e}; limit {limit:e}",
+        f64::from(top)
+    );
+    assert!(
+        worst <= limit,
+        "{what}: gap {worst:e} at {at} exceeds the limit {limit:e}"
+    );
+}
+
+/// Prints each residual row's largest gap: row 0 attends to itself alone, so where the gaps
+/// start tells a window fault from a projection fault.
+fn row_profile(what: &str, actual: &[f32], want: &[f32], limit: f64) {
+    let rows: Vec<String> = actual
+        .chunks(HIDDEN)
+        .zip(want.chunks(HIDDEN))
+        .take(24)
+        .enumerate()
+        .map(|(r, (a, b))| {
+            let gap = a
+                .iter()
+                .zip(b)
+                .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+            format!("{r}:{gap:.2e}")
+        })
+        .collect();
+    println!("{what}: gap by row (limit {limit:.2e}): {}", rows.join(" "));
+}
+
+fn close_all(what: &str, actual: &[Vec<f32>], want: &[Vec<f32>], abs: f32, rel: f32) {
+    assert_eq!(actual.len(), want.len(), "{what}: trace count");
+    for (i, (a, b)) in actual.iter().zip(want).enumerate() {
+        let top = b.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let limit = f64::from(abs) + f64::from(rel) * f64::from(top);
+        row_profile(&format!("{what} [{i}]"), a, b, limit);
+        close(&format!("{what} [{i}]"), a, b, abs, rel);
+    }
+}
+
+fn context() -> Option<Rc<CudaContext>> {
+    if !device_present("the Gemma 4 step gate") {
+        println!("SKIPPED gemma4 step gate: no CUDA device");
+        return None;
+    }
+    Some(Rc::new(CudaContext::new().expect("CUDA context")))
+}
+
+#[test]
+fn recipe_names_exactly_the_pinned_31b_inventory() {
+    let mut inventory: BTreeSet<String> =
+        google_31b_inventory().into_iter().map(|t| t.name).collect();
+    // 50 local layers of 14 tensors, 10 global layers of 13, and three top-level tensors.
+    assert_eq!(inventory.len(), 50 * 14 + 10 * 13 + 3);
+    // The head is the tied embedding table: the file has no output tensor.
+    let top: BTreeSet<String> = inventory
+        .iter()
+        .filter(|n| !n.starts_with("blk."))
+        .cloned()
+        .collect();
+    let expected_top: BTreeSet<String> = [
+        "output_norm.weight",
+        "rope_freqs.weight",
+        "token_embd.weight",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(top, expected_top);
+    // The layers name neither the table (also the head) nor the final norm.
+    for own in ["token_embd.weight", "output_norm.weight"] {
+        assert!(inventory.remove(own), "{own}");
+    }
+    let named: Vec<String> = google_31b()
+        .recipe()
+        .iter()
+        .flat_map(Layer::tensors)
+        .collect();
+    let unique: BTreeSet<String> = named.iter().cloned().collect();
+    assert_eq!(unique, inventory);
+    // The only tensor more than one layer names is the rope table every global layer reads.
+    assert_eq!(named.len(), inventory.len() - 1 + GOOGLE_LAYERS / 6);
+    assert_eq!(
+        named.iter().filter(|n| *n == "rope_freqs.weight").count(),
+        GOOGLE_LAYERS / 6
+    );
+}
+
+#[test]
+fn the_31b_layout_gives_each_attention_kind_its_own_geometry() {
+    let geometry = google_31b();
+    let recipe = geometry.recipe();
+    let layout = geometry
+        .layout(&recipe, GOOGLE_CELLS)
+        .expect("the 31B layout");
+    let attention = layout.attention();
+    assert_eq!(attention.len(), GOOGLE_LAYERS);
+    for (layer, visit) in attention.iter().enumerate() {
+        let global_layer = layer % 6 == 5;
+        assert_eq!(visit.row_shape.heads_kv, if global_layer { 4 } else { 16 });
+        assert_eq!(
+            visit.row_shape.head_dim,
+            if global_layer { 512 } else { 256 }
+        );
+        let ring = visit.sliding.as_ref();
+        assert_eq!(ring.is_some(), !global_layer);
+        // A global layer keeps every cell of 4 heads of 512; a local layer only its ring of 16 of 256.
+        let cells = ring.map_or(GOOGLE_CELLS, |r| r.ring_capacity);
+        assert_eq!(
+            cells,
+            if global_layer {
+                GOOGLE_CELLS
+            } else {
+                1024 + CHUNK - 1
+            }
+        );
+        assert_eq!(visit.physical_rows, cells);
+        assert_eq!(
+            visit.k_payload_bytes_per_row,
+            visit.row_shape.heads_kv as usize * visit.row_shape.head_dim as usize
+        );
+        assert_eq!(
+            visit.k_scale_bytes_per_row,
+            visit.row_shape.heads_kv as usize * (visit.row_shape.head_dim as usize / 32) * 2
+        );
+    }
+    let plane_bytes =
+        |layer: usize| attention[layer].k_plane_bytes + attention[layer].v_plane_bytes;
+    // The ten global layers keep every cell and hold the bulk of the cache; the fifty local
+    // layers keep only their rings.
+    assert_eq!(plane_bytes(5), 2 * GOOGLE_CELLS * (2048 + 128));
+    assert_eq!(plane_bytes(0), 2 * (1024 + CHUNK - 1) * (4096 + 256));
+}
+
+#[test]
+fn the_gate_geometry_wraps_its_local_ring() {
+    let geometry = geometry();
+    let recipe = geometry.recipe();
+    let layout = geometry.layout(&recipe, CELLS).expect("the gate layout");
+    let attention = layout.attention();
+    assert_eq!(attention[0].physical_rows, WINDOW + CHUNK - 1);
+    assert_eq!(attention[1].physical_rows, CELLS);
+}
+
+#[test]
+fn chunks_match_the_reference_on_the_exact_routes() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let chunks = [64, 16, 1];
+    let tokens = tokens(81);
+    let (mut device, fixture) = device(&ctx, true);
+    let (reference, want) = reference(&fixture, &tokens, &chunks);
+    let (traces, got) = feed(&mut device, &tokens, &chunks);
+    close_all("exact residual", &traces, &want, 2e-2, 1e-3);
+    let want_logits = reference.logits(last_residual(&want));
+    close("exact logits", &got, &want_logits, 1e-2, 1e-3);
+}
+
+#[test]
+fn single_rows_match_the_chunks_on_the_exact_routes() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let tokens = tokens(81);
+    let (mut by_chunk, _) = device(&ctx, true);
+    let (chunk_traces, chunk_logits) = feed(&mut by_chunk, &tokens, &[64, 16, 1]);
+    let (mut by_row, _) = device(&ctx, true);
+    let (row_traces, row_logits) = feed(&mut by_row, &tokens, &vec![1; 81]);
+    // Chunk `c` of `n` rows, layer `l`: the single-row traces of its rows, in order.
+    let mut grouped = Vec::new();
+    let mut first = 0;
+    for n in [64, 16, 1] {
+        for layer in 0..2 {
+            let mut all = Vec::new();
+            for row in first..first + n {
+                all.extend_from_slice(&row_traces[row * 2 + layer]);
+            }
+            grouped.push(all);
+        }
+        first += n;
+    }
+    close_all("single-row residual", &grouped, &chunk_traces, 1e-2, 1e-3);
+    close("single-row logits", &row_logits, &chunk_logits, 1e-3, 1e-4);
+}
+
+#[test]
+fn quantized_routes_track_the_reference() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let chunks = [64, 16, 1];
+    let tokens = tokens(81);
+    let (mut device, fixture) = device(&ctx, false);
+    let (reference, want) = reference(&fixture, &tokens, &chunks);
+    let (traces, got) = feed(&mut device, &tokens, &chunks);
+    close_all("quantized residual", &traces, &want, 0.1, 1e-2);
+    let want_logits = reference.logits(last_residual(&want));
+    close("quantized logits", &got, &want_logits, 0.1, 2e-2);
+}
+
+#[test]
+fn a_snapshot_restores_into_a_fresh_step() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let tokens = tokens(82);
+    let (mut source, _) = device(&ctx, true);
+    feed(&mut source, &tokens[..81], &[64, 16, 1]);
+    let snapshot = source
+        .export_snapshot(81)
+        .expect("export")
+        .expect("a snapshot");
+    let (mut target, _) = device(&ctx, true);
+    target.import_snapshot(&snapshot).expect("import");
+    source
+        .decode_to_logits(tokens[81], 81)
+        .expect("decode on the source");
+    let source_logits = logits(&source);
+    target
+        .decode_to_logits(tokens[81], 81)
+        .expect("decode on the target");
+    close(
+        "restored logits",
+        &logits(&target),
+        &source_logits,
+        1e-4,
+        0.0,
+    );
+    // The cache must be what the snapshot carried: without it the same decode reads empty planes.
+    let (mut empty, _) = device(&ctx, true);
+    empty
+        .decode_to_logits(tokens[81], 81)
+        .expect("decode on an empty step");
+    assert!(
+        logits(&empty)
+            .iter()
+            .zip(&source_logits)
+            .any(|(a, b)| (a - b).abs() > 1e-2),
+        "the snapshot must carry the cache"
+    );
+}
+
+/// The largest `|actual - want|`; infinite on a NaN or a length mismatch.
+fn max_gap(actual: &[f32], want: &[f32]) -> f64 {
+    if actual.len() != want.len() {
+        return f64::INFINITY;
+    }
+    actual
+        .iter()
+        .zip(want)
+        .map(|(a, b)| {
+            let g = (f64::from(*a) - f64::from(*b)).abs();
+            if g.is_nan() { f64::INFINITY } else { g }
+        })
+        .fold(0.0, f64::max)
+}
+
+/// Chunks of 1, 2, 3 and 17 rows (17 crosses the decode-append and chunk-append split). Row 0
+/// attends to itself alone, so its attention rows are its value row, whatever the window: a gap
+/// there is a projection, norm or RoPE fault, and a gap that appears only in later rows is a
+/// mask or row-placement fault.
+#[test]
+fn short_chunks_match_the_reference() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let mut report = Vec::new();
+    for n in [1_usize, 2, 3, 17] {
+        let tokens = tokens(n);
+        let (mut device, fixture) = device(&ctx, true);
+        let (reference, want) = reference(&fixture, &tokens, &[n]);
+        let (traces, _) = feed(&mut device, &tokens, &[n]);
+        let top = reference.layers.last().expect("a top layer");
+        let width = top.heads * top.head_dim;
+        let rows = device
+            .step
+            .attended_rows(n * width)
+            .expect("attention rows");
+        let last = &rows[rows.len() - width..];
+        let attended: Vec<f32> = reference.attended[reference.layers.len() - 1]
+            .iter()
+            .map(|v| *v as f32)
+            .collect();
+        let attention = max_gap(last, &attended);
+        let residual = max_gap(&traces[0], &want[0]);
+        let attended_top = attended.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let residual_top = want[0].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        println!(
+            "chunk of {n}: status {}, top attention rows of the last row: max gap {attention:e}, \
+             layer 0 residual: max gap {residual:e}",
+            device.step.status_word().expect("status")
+        );
+        row_profile(&format!("chunk of {n}, layer 0"), &traces[0], &want[0], 0.0);
+        report.push((
+            format!("chunk of {n}: top attention rows of the last row"),
+            attention,
+            2e-2 + 2e-2 * f64::from(attended_top),
+        ));
+        report.push((
+            format!("chunk of {n}: layer 0 residual"),
+            residual,
+            2e-2 + 1e-3 * f64::from(residual_top),
+        ));
+    }
+    for (what, gap, limit) in &report {
+        println!("{what}: max gap {gap:e}, limit {limit:e}");
+    }
+    let failed: Vec<&str> = report
+        .iter()
+        .filter(|(_, gap, limit)| gap > limit)
+        .map(|(what, _, _)| what.as_str())
+        .collect();
+    assert!(failed.is_empty(), "over the limit: {failed:?}");
+}

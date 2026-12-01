@@ -31,11 +31,34 @@ impl Scoring {
     #[cfg(feature = "native-cuda")]
     pub(crate) fn check(&self, map: &Map<'_>, dims: Option<Dims>) -> Result<(), EngError> {
         match (self, dims) {
-            (Self::Rotary { stem }, Some(dims)) => resolve(map, stem, dims).map(|_| ()),
             (Self::Rotary { .. }, None) => Err(EngError::BadRequest(format!(
                 "{}: an attention layer needs the attention widths",
                 map.family
             ))),
+            (Self::Rotary { stem }, Some(dims)) => resolve(map, stem, dims).map(|_| ()),
+            // The widths differ per layer kind, so the layer resolves its tensors by name and
+            // its step checks them when it runs.
+            (
+                Self::QkNorm {
+                    stem,
+                    rope_table,
+                    shared_values,
+                    ..
+                },
+                _,
+            ) => {
+                for name in without_value(tensors(stem), *shared_values) {
+                    if name.ends_with("_norm.weight") {
+                        map.raw(&name)?;
+                    } else {
+                        map.native(&name)?;
+                    }
+                }
+                match rope_table {
+                    Some(table) => map.raw(table).map(drop),
+                    None => Ok(()),
+                }
+            }
             #[cfg(feature = "native-cuda")]
             (Self::Latent(names), _) => names.check(map),
             (Self::Relative, _) => Ok(()),
@@ -174,6 +197,15 @@ pub(crate) fn dense_tensors(stem: &str) -> impl Iterator<Item = String> + '_ {
     ["attn_q", "attn_k", "attn_v", "attn_output"]
         .into_iter()
         .map(move |name| format!("{stem}.{name}.weight"))
+}
+
+/// `names` without the value projection, for a layer that reads its values off the key
+/// projection (`shared_values`).
+pub(crate) fn without_value<'a>(
+    names: impl Iterator<Item = String> + 'a,
+    shared_values: bool,
+) -> impl Iterator<Item = String> + 'a {
+    names.filter(move |name| !(shared_values && name.ends_with(".attn_v.weight")))
 }
 
 /// The layer of block `stem` over the tensors of `map` on [`DefaultDevice`], under the names a
