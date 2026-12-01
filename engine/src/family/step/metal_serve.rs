@@ -119,6 +119,7 @@ fn admit_metal_kept(bytes: usize) -> Result<(), EngError> {
             Ok(())
         }
     }
+
 }
 
 /// Preferred automatic prefill chunk size for qualified contexts (`<= 262_144`).
@@ -194,8 +195,109 @@ pub(crate) fn resolve_metal_prefill_chunk(
 }
 
 /// Minimum Metal `recommendedMaxWorkingSetSize` (28 GiB) for the qualified 36 GiB+ M4 Max
-/// default-on Qwen3.6 profile (M4 Max 36 GiB reports 31.0 GiB).
-pub(crate) const METAL_Q36_DEFAULT_MIN_WORKING_SET_BYTES: usize = 28usize << 30;
+/// default-on native Metal profile across Qwen3.6, Mellum 2.1, and Inkling 2 Mini
+/// (M4 Max 36 GiB reports 31.0 GiB).
+pub(crate) const METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES: usize = 28usize << 30;
+
+/// Returns `true` when `(device_name, working_set_bytes)` matches the qualified Apple M4 Max
+/// (`>= 28 GiB` working set) default-on Metal profile shared across Qwen3.6, Mellum 2.1, and
+/// Inkling 2 Mini.
+pub(crate) fn is_qualified_m4_max_profile(device_name: &str, working_set_bytes: usize) -> bool {
+    device_name.contains("M4 Max")
+        && working_set_bytes >= METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES
+}
+
+/// Probes the active Metal device name and `recommendedMaxWorkingSetSize` on Apple Silicon
+/// `native-metal` builds, returning `None` on non-Metal builds or if Metal is unavailable.
+pub(crate) fn probe_metal_device_profile() -> Option<(String, usize)> {
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    {
+        crate::kernels::metal::MetalContext::new().ok().and_then(|ctx| {
+            let name = ctx.device_name().ok()?;
+            let working_set = ctx.recommended_max_working_set_size().ok()?;
+            Some((name, working_set))
+        })
+    }
+    #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
+    {
+        None
+    }
+}
+
+/// Estimates Inkling 2 Mini's resident Metal KV ring and scratch/decode bytes for
+/// [`check_metal_working_set_admission`]:
+/// - 40 local SWA visits capped at `min(context_limit, 1024)` rows of F16 K+V (`8 * 128 * 2 * 2` B/row)
+/// - 8 global visits at `context_limit` rows of F16 K+V (`8 * 128 * 2 * 2` B/row)
+/// - 256 MiB resident single-frame decode + grouped prefill scratch headroom (observed ~172 MiB).
+pub(crate) fn inkling2_mini_metal_working_set_estimate(context_limit: u32) -> (usize, usize) {
+    const LOCAL_VISITS: usize = 40;
+    const GLOBAL_VISITS: usize = 8;
+    const LOCAL_WINDOW: usize = 1024;
+    const F16_KV_ROW_BYTES: usize = 8 * 128 * 2 * 2;
+    const SCRATCH_AND_STATE_BYTES: usize = 256 << 20;
+
+    let ctx = context_limit as usize;
+    let local_rows = LOCAL_VISITS.saturating_mul(ctx.min(LOCAL_WINDOW));
+    let global_rows = GLOBAL_VISITS.saturating_mul(ctx);
+    let kv_bytes = local_rows
+        .saturating_add(global_rows)
+        .saturating_mul(F16_KV_ROW_BYTES);
+    (kv_bytes, SCRATCH_AND_STATE_BYTES)
+}
+
+/// Warms a [`super::metal_runner::MetalStepRunner`], wraps it in the shared
+/// [`crate::family::executor::SerialDecode`] executor, and arms shared prefix reuse bounded by
+/// [`metal_prefix_reuse_budget`] and [`admit_metal_kept`].
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+fn warm_and_build_metal_step_executor(
+    mut runner: super::metal_runner::MetalStepRunner,
+    eos: Vec<u32>,
+    sampler_vocab: usize,
+    context_limit: u32,
+    max_chunk: usize,
+    reuse_limits: Option<crate::family::session::StoreLimits>,
+) -> Result<
+    (
+        crate::family::executor::SerialDecode<super::metal_runner::MetalTokenStepper>,
+        usize,
+        String,
+    ),
+    EngError,
+> {
+    use super::metal_runner::MetalTokenStepper;
+    use crate::family::executor::SerialDecode;
+
+    let warm_n = max_chunk.min(8);
+    if warm_n > 1 {
+        runner.feed_tokens(&vec![0u32; warm_n], 0)?;
+        runner.reset()?;
+    }
+    let _ = runner.decode_greedy(0, 0)?;
+    runner.reset()?;
+
+    let live_bytes = runner.live_bytes();
+    let working_set = runner.recommended_max_working_set_size().unwrap_or(0);
+    let kept_mib = runner.kept_bytes() as f64 / (1024.0 * 1024.0);
+    let mut exec = SerialDecode::new(
+        MetalTokenStepper::new(runner),
+        eos,
+        sampler_vocab,
+        context_limit as usize,
+    );
+    let prefix_note = match reuse_limits {
+        Some(limits) => {
+            let budget = metal_prefix_reuse_budget(working_set, live_bytes);
+            let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
+            exec = exec.with_reuse_limits(max_chunk, budget, admit_metal_kept, limits);
+            format!(
+                ", prefix_reuse=true (entries={}, kept_mib={kept_mib:.1}, budget_mib={budget_mib:.1})",
+                limits.entries
+            )
+        }
+        None => ", prefix_reuse=false".to_owned(),
+    };
+    Ok((exec, live_bytes, prefix_note))
+}
 
 /// Backend selection outcome for a Qwen3.6 entry on Apple Silicon builds with `native-metal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +324,7 @@ impl Q36MetalSelection {
             Self::FallbackMlx(why) => why,
         }
     }
+
 }
 
 /// Pure backend selection policy for Qwen3.6 on Apple Silicon with `native-metal`:
@@ -267,9 +370,7 @@ pub(crate) fn resolve_q36_metal_selection(
             let Some((device_name, working_set_bytes)) = device_profile else {
                 return Ok(Q36MetalSelection::FallbackMlx("Metal device unavailable"));
             };
-            if device_name.contains("M4 Max")
-                && working_set_bytes >= METAL_Q36_DEFAULT_MIN_WORKING_SET_BYTES
-            {
+            if is_qualified_m4_max_profile(device_name, working_set_bytes) {
                 Ok(Q36MetalSelection::QualifiedM4MaxDefault)
             } else {
                 Ok(Q36MetalSelection::FallbackMlx(
@@ -326,11 +427,7 @@ pub(crate) fn q36_metal_selection(
             None,
         );
     }
-    let profile = crate::kernels::metal::MetalContext::new().ok().and_then(|ctx| {
-        let name = ctx.device_name().ok()?;
-        let working_set = ctx.recommended_max_working_set_size().ok()?;
-        Some((name, working_set))
-    });
+    let profile = probe_metal_device_profile();
     resolve_q36_metal_selection(
         None,
         false,
@@ -391,8 +488,7 @@ pub(crate) fn start_qwen36_entry(
     ),
     EngError,
 > {
-    use super::metal_runner::{MetalStepRunner, MetalTokenStepper};
-    use crate::family::executor::SerialDecode;
+    use super::metal_runner::MetalStepRunner;
     use crate::family::qwen::flash_next::factory::StartedEngine;
     use crate::family::qwen::qwen36::settings::{
         Backend, Q36Env, Q36Options, Q36Settings, plain_prefix_limits_of, tokenizer_pin,
@@ -462,38 +558,18 @@ pub(crate) fn start_qwen36_entry(
     let engine = spawn_engine_noted(max_chunk, ready_note, move |stages| {
         stages.begin("opening Qwen3.6 Metal GGUF");
         let t0 = Instant::now();
-        let mut runner = MetalStepRunner::open_gguf_qwen(&gguf_for_worker, cache_rows, max_chunk)?;
+        let runner = MetalStepRunner::open_gguf_qwen(&gguf_for_worker, cache_rows, max_chunk)?;
         stages.begin("warming Metal pipelines");
-        let warm_n = max_chunk.min(8);
-        if warm_n > 1 {
-            runner.feed_tokens(&vec![0u32; warm_n], 0)?;
-            runner.reset()?;
-        }
-        let _ = runner.decode_greedy(0, 0)?;
-        runner.reset()?;
-        let load_s = t0.elapsed().as_secs_f64();
-        let yarn_factor = yarn_override.map_or(1.0, |ov| ov.factor);
-        let live_bytes = runner.live_bytes();
-        let working_set = runner.recommended_max_working_set_size().unwrap_or(0);
-        let kept_mib = runner.kept_bytes() as f64 / (1024.0 * 1024.0);
-        let mut exec = SerialDecode::new(
-            MetalTokenStepper::new(runner),
+        let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
+            runner,
             eos,
             sampler_vocab,
-            context_limit as usize,
-        );
-        let prefix_note = match reuse_limits {
-            Some(limits) => {
-                let budget = metal_prefix_reuse_budget(working_set, live_bytes);
-                let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
-                exec = exec.with_reuse_limits(max_chunk, budget, admit_metal_kept, limits);
-                format!(
-                    ", prefix_reuse=true (entries={}, kept_mib={kept_mib:.1}, budget_mib={budget_mib:.1})",
-                    limits.entries
-                )
-            }
-            None => ", prefix_reuse=false".to_owned(),
-        };
+            context_limit,
+            max_chunk,
+            reuse_limits,
+        )?;
+        let load_s = t0.elapsed().as_secs_f64();
+        let yarn_factor = yarn_override.map_or(1.0, |ov| ov.factor);
         eprintln!(
             "q36 metal: loaded {} in {load_s:.2}s (selection={}, context_limit={context_limit}, yarn_factor={yarn_factor:.2}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
             gguf_for_worker.display(),
@@ -538,6 +614,7 @@ impl MellumMetalSelection {
             Self::RequiresOptIn(why) => why,
         }
     }
+
 }
 
 /// Pure backend selection policy for Mellum 2.1 (`mellum2_1`) native Metal serving:
@@ -571,9 +648,7 @@ pub(crate) fn resolve_mellum_metal_selection(
                     "mellum2_1 native Metal serving requires FIFI_MELLUM_METAL=1 (Metal device unavailable)",
                 ));
             };
-            if device_name.contains("M4 Max")
-                && working_set_bytes >= METAL_Q36_DEFAULT_MIN_WORKING_SET_BYTES
-            {
+            if is_qualified_m4_max_profile(device_name, working_set_bytes) {
                 Ok(MellumMetalSelection::QualifiedM4MaxDefault)
             } else {
                 Ok(MellumMetalSelection::RequiresOptIn(
@@ -624,14 +699,7 @@ pub(crate) fn check_mellum_backend(
             None,
         )?);
     }
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    let profile = crate::kernels::metal::MetalContext::new().ok().and_then(|ctx| {
-        let name = ctx.device_name().ok()?;
-        let working_set = ctx.recommended_max_working_set_size().ok()?;
-        Some((name, working_set))
-    });
-    #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
-    let profile: Option<(String, usize)> = None;
+    let profile = probe_metal_device_profile();
     let selection = resolve_mellum_metal_selection(
         native_metal,
         None,
@@ -671,6 +739,7 @@ impl InklingMetalSelection {
             Self::FallbackMlx(why) => why,
         }
     }
+
 }
 
 /// Verifies that `model_dir` holds a qualified Inkling 2 Mini safetensors checkpoint with the
@@ -786,9 +855,7 @@ pub(crate) fn resolve_inkling2_mini_metal_selection(
                     "Metal device unavailable",
                 ));
             };
-            if device_name.contains("M4 Max")
-                && working_set_bytes >= METAL_Q36_DEFAULT_MIN_WORKING_SET_BYTES
-            {
+            if is_qualified_m4_max_profile(device_name, working_set_bytes) {
                 Ok(InklingMetalSelection::QualifiedM4MaxDefault)
             } else {
                 Ok(InklingMetalSelection::FallbackMlx(
@@ -839,14 +906,7 @@ pub(crate) fn inkling2_mini_metal_selection(
             None,
         );
     }
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    let profile = crate::kernels::metal::MetalContext::new().ok().and_then(|ctx| {
-        let name = ctx.device_name().ok()?;
-        let working_set = ctx.recommended_max_working_set_size().ok()?;
-        Some((name, working_set))
-    });
-    #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
-    let profile: Option<(String, usize)> = None;
+    let profile = probe_metal_device_profile();
     resolve_inkling2_mini_metal_selection(
         native_metal,
         None,
@@ -891,8 +951,8 @@ pub(crate) fn start_mellum_entry(
     prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
-    use super::metal_runner::{MetalStepRunner, MetalTokenStepper};
-    use crate::family::executor::{KEPT_LIMITS, SerialDecode};
+    use super::metal_runner::MetalStepRunner;
+    use crate::family::executor::KEPT_LIMITS;
     use crate::family::session::DecodeSession;
     use crate::sched::worker::spawn_engine_noted;
 
@@ -926,37 +986,17 @@ pub(crate) fn start_mellum_entry(
     let engine = spawn_engine_noted(max_chunk, ready_note, move |stages| {
         stages.begin("opening Mellum 2.1 Metal GGUF");
         let t0 = Instant::now();
-        let mut runner = MetalStepRunner::open_gguf_mellum(&gguf_for_worker, cache_rows, max_chunk)?;
+        let runner = MetalStepRunner::open_gguf_mellum(&gguf_for_worker, cache_rows, max_chunk)?;
         stages.begin("warming Metal pipelines");
-        let warm_n = max_chunk.min(8);
-        if warm_n > 1 {
-            runner.feed_tokens(&vec![0u32; warm_n], 0)?;
-            runner.reset()?;
-        }
-        let _ = runner.decode_greedy(0, 0)?;
-        runner.reset()?;
-        let load_s = t0.elapsed().as_secs_f64();
-        let live_bytes = runner.live_bytes();
-        let working_set = runner.recommended_max_working_set_size().unwrap_or(0);
-        let kept_mib = runner.kept_bytes() as f64 / (1024.0 * 1024.0);
-        let mut exec = SerialDecode::new(
-            MetalTokenStepper::new(runner),
+        let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
+            runner,
             eos,
             sampler_vocab,
-            context_limit as usize,
-        );
-        let prefix_note = match reuse_limits {
-            Some(limits) => {
-                let budget = metal_prefix_reuse_budget(working_set, live_bytes);
-                let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
-                exec = exec.with_reuse_limits(max_chunk, budget, admit_metal_kept, limits);
-                format!(
-                    ", prefix_reuse=true (entries={}, kept_mib={kept_mib:.1}, budget_mib={budget_mib:.1})",
-                    limits.entries
-                )
-            }
-            None => ", prefix_reuse=false".to_owned(),
-        };
+            context_limit,
+            max_chunk,
+            reuse_limits,
+        )?;
+        let load_s = t0.elapsed().as_secs_f64();
         eprintln!(
             "mellum2_1 metal: loaded {} in {load_s:.2}s (selection={selection_label}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
             gguf_for_worker.display(),
@@ -996,6 +1036,21 @@ pub(crate) fn start_inkling2_mini_entry(
     use crate::sched::worker::spawn_engine_noted;
 
     check_inkling2_mini_metal_backend()?;
+    let weights_bytes = model_dir
+        .join("model-00001-of-00001.safetensors")
+        .metadata()
+        .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
+        .unwrap_or(0);
+    let (kv_bytes, scratch_bytes) = inkling2_mini_metal_working_set_estimate(context);
+    let working_set_bytes = probe_metal_device_profile().map_or(0, |(_, ws)| ws);
+    check_metal_working_set_admission(
+        "inkling2_mini",
+        weights_bytes,
+        kv_bytes,
+        scratch_bytes,
+        context as usize,
+        working_set_bytes,
+    )?;
     let bundle = crate::family::inkling2_mini::factory::load_tokenizer(tokenizer_dir)?;
     let eos = bundle.eos_token_ids().to_vec();
     let vocab_size = bundle.vocab_size();
@@ -1015,7 +1070,7 @@ pub(crate) fn start_inkling2_mini_entry(
         let (live_bytes, live_buffers) = forward.metal_stats();
         let sampler_vocab = forward.vocab_size() as usize;
         eprintln!(
-            "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, selection={selection_label}, metal_live_mib={:.1}, metal_buffers={live_buffers})",
+            "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, selection={selection_label}, metal_live_mib={:.1}, metal_buffers={live_buffers}, prefix_reuse=false)",
             root.display(),
             live_bytes as f64 / (1024.0 * 1024.0),
         );
@@ -1568,5 +1623,90 @@ mod tests {
                 "expected MLX fallback for {label}"
             );
         }
+    }
+
+    #[test]
+    fn shared_m4_max_profile_and_inkling_working_set_admission() {
+        assert!(is_qualified_m4_max_profile("Apple M4 Max", 31usize << 30));
+        assert!(is_qualified_m4_max_profile(
+            "Apple M4 Max",
+            METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES
+        ));
+        assert!(!is_qualified_m4_max_profile(
+            "Apple M4 Max",
+            METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES - 1
+        ));
+        assert!(!is_qualified_m4_max_profile("Apple M4 Pro", 36usize << 30));
+        assert!(!is_qualified_m4_max_profile("Apple M3 Max", 36usize << 30));
+
+        // Verify Inkling KV ring sizing matches 40 local (capped at 1024) + 8 global F16 visits.
+        let (kv_4k, scratch) = inkling2_mini_metal_working_set_estimate(4_096);
+        let (kv_32k, _) = inkling2_mini_metal_working_set_estimate(32_768);
+        assert_eq!(kv_4k, 288usize << 20);
+        assert_eq!(kv_32k, 1_184usize << 20);
+        assert_eq!(kv_32k - kv_4k, 896usize << 20);
+
+        let shard_bytes = 19_520_000_000usize; // ~18.18 GiB safetensors shard
+        let m4_max_ws = 31usize << 30;
+        let mac_16g_ws = 12usize << 30;
+
+        // 4K, 32K, and 256K fit within M4 Max 31 GiB working set; 512K and 16 GiB Mac refuse cleanly.
+        check_metal_working_set_admission(
+            "inkling2_mini",
+            shard_bytes,
+            kv_4k,
+            scratch,
+            4_096,
+            m4_max_ws,
+        )
+        .expect("4K fits M4 Max");
+        check_metal_working_set_admission(
+            "inkling2_mini",
+            shard_bytes,
+            kv_32k,
+            scratch,
+            32_768,
+            m4_max_ws,
+        )
+        .expect("32K fits M4 Max");
+        let (kv_256k, _) = inkling2_mini_metal_working_set_estimate(262_144);
+        check_metal_working_set_admission(
+            "inkling2_mini",
+            shard_bytes,
+            kv_256k,
+            scratch,
+            262_144,
+            m4_max_ws,
+        )
+        .expect("256K fits M4 Max");
+
+        let (kv_512k, _) = inkling2_mini_metal_working_set_estimate(524_288);
+        let err_512k = check_metal_working_set_admission(
+            "inkling2_mini",
+            shard_bytes,
+            kv_512k,
+            scratch,
+            524_288,
+            m4_max_ws,
+        )
+        .expect_err("512K exceeds M4 Max 31 GiB working set");
+        assert!(
+            matches!(err_512k, EngError::MemoryPlan(_)),
+            "expected MemoryPlan, got {err_512k:?}"
+        );
+
+        let err_16g = check_metal_working_set_admission(
+            "inkling2_mini",
+            shard_bytes,
+            kv_4k,
+            scratch,
+            4_096,
+            mac_16g_ws,
+        )
+        .expect_err("4K exceeds 16 GiB Mac working set");
+        assert!(
+            matches!(err_16g, EngError::MemoryPlan(_)),
+            "expected MemoryPlan, got {err_16g:?}"
+        );
     }
 }
