@@ -51,7 +51,7 @@ fn word_rows_zero_and_copy_only_their_rows() {
     let total = lengths.iter().map(|n| n + 1).sum::<usize>();
     let source = ctx.allocate(total * 4).unwrap();
     let target = ctx.allocate(total * 4).unwrap();
-    let bits = |i: usize| 0x7fc0_0001_u32.wrapping_add(i as u32 * 2_654_435_761);
+    let bits = |i: usize| 0x7fc0_0001_u32.wrapping_add((i as u32).wrapping_mul(2_654_435_761));
     fill(&source, &stream, &(0..total).map(bits).collect::<Vec<_>>());
     fill(&target, &stream, &vec![0xdead_beef; total]);
     let mut starts = Vec::new();

@@ -1618,6 +1618,9 @@ pub(super) fn quant_a(run: &ChunkRun<'_, '_>, ctx: &LayerCtx<'_, '_>) -> Result<
     // The gemm_q members share one universal q8_1 buffer; the representative is the first
     // of them, so a gemm_dq member (which reads the f32 rows) never quantizes.
     let members: &[Role] = match ctx.kind {
+        AttentionKind::DeltaNet if crate::family::project::cuda::gdn_fuse_inproj() => {
+            &[Role::AttnQkv]
+        }
         AttentionKind::DeltaNet => &[Role::AttnQkv, Role::AttnGate, Role::SsmBeta, Role::SsmAlpha],
         AttentionKind::Full => &[Role::AttnQ, Role::AttnK, Role::AttnV],
         AttentionKind::Qsa | AttentionKind::Sliding => {

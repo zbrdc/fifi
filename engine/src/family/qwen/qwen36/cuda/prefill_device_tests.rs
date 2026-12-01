@@ -2050,9 +2050,9 @@ fn chunk_constructors_refuse_through_their_checks() {
             Ok(_) => panic!("V1 refuses"),
         };
         let a = format!("{error:?}");
-        // Row a': the plain list over an arena planned from the swapped list. The lifetimes
-        // stay the plan's own (the widened rig tensors pack same-size swaps identically, so
-        // only the plain lifetimes make the swap move a slot to another range).
+        // Row a': the plain list over an arena planned from the swapped list. Swap Hidden with
+        // differently sized IdsTok so the mismatch holds at every SM count (on low-SM devices such
+        // as SM72 nsm=8, same-size Hidden and X can pack to identical offsets after swapping).
         let tensors = chunk_tensors(&rig.dims, 128, nsm)?;
         let mut swapped = tensors.clone();
         let at = |slot: super::prefill_plan::ChunkSlot| {
@@ -2061,11 +2061,11 @@ fn chunk_constructors_refuse_through_their_checks() {
                 .position(|(known, _)| *known == slot)
                 .expect("slot")
         };
-        let (hidden, x) = (
+        let (hidden, ids_tok) = (
             at(super::prefill_plan::ChunkSlot::Hidden),
-            at(super::prefill_plan::ChunkSlot::X),
+            at(super::prefill_plan::ChunkSlot::IdsTok),
         );
-        swapped.swap(hidden, x);
+        swapped.swap(hidden, ids_tok);
         let swapped_arena = rig
             .ctx
             .arena(&swapped.iter().map(|(_, t)| *t).collect::<Vec<_>>())?;
