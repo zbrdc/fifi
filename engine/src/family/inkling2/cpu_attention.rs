@@ -1444,6 +1444,11 @@ impl VisitState {
         self.position += 1;
     }
 
+    #[cfg(all(test, feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn set_metal_position_for_bench(&mut self, pos: usize) {
+        self.position = pos;
+    }
+
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     pub(super) fn metal_conv_tails(&self) -> [Vec<Vec<f32>>; 4] {
         [

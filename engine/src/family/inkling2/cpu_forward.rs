@@ -552,6 +552,58 @@ impl Role {
     }
 }
 
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) mod metal_prefill_stage_profile {
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Clone, Copy, Default, Debug)]
+    pub(crate) struct StageUs {
+        pub(crate) attn_ctrl_us: u64,
+        pub(crate) attn_proj_us: u64,
+        pub(crate) rel_attn_wo_us: u64,
+        pub(crate) mlp_ctrl_us: u64,
+        pub(crate) router_us: u64,
+        pub(crate) experts_us: u64,
+        pub(crate) finish_us: u64,
+        pub(crate) visits: u64,
+    }
+
+    static ACC: OnceLock<Mutex<StageUs>> = OnceLock::new();
+
+    pub(crate) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("FIFI_INKLING_PREFILL_STAGE_PROFILE").is_some_and(|v| v == "1")
+        })
+    }
+
+    pub(crate) fn reset() {
+        if let Ok(mut g) = ACC.get_or_init(|| Mutex::new(StageUs::default())).lock() {
+            *g = StageUs::default();
+        }
+    }
+
+    pub(crate) fn snapshot() -> StageUs {
+        ACC.get_or_init(|| Mutex::new(StageUs::default()))
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn record(s: StageUs) {
+        if let Ok(mut g) = ACC.get_or_init(|| Mutex::new(StageUs::default())).lock() {
+            g.attn_ctrl_us += s.attn_ctrl_us;
+            g.attn_proj_us += s.attn_proj_us;
+            g.rel_attn_wo_us += s.rel_attn_wo_us;
+            g.mlp_ctrl_us += s.mlp_ctrl_us;
+            g.router_us += s.router_us;
+            g.experts_us += s.experts_us;
+            g.finish_us += s.finish_us;
+            g.visits += 1;
+        }
+    }
+}
+
 impl CpuForward {
     /// Reads the model specification (and GGUF file length, when present) without allocating KV.
     pub(super) fn inspect_spec(directory: &Path) -> Result<(TextSpec, u64), EngError> {
@@ -928,6 +980,19 @@ impl CpuForward {
         streams: &mut [Stream],
         banks: Option<&[MessageBank]>,
     ) -> Result<(), EngError> {
+        let stage_prof = metal_prefill_stage_profile::enabled();
+        let mut st = metal_prefill_stage_profile::StageUs::default();
+        let mut t_stage = stage_prof.then(std::time::Instant::now);
+        let mark = |t: &mut Option<std::time::Instant>| -> u64 {
+            match t {
+                Some(prev) => {
+                    let us = prev.elapsed().as_micros() as u64;
+                    *prev = std::time::Instant::now();
+                    us
+                }
+                None => 0,
+            }
+        };
         let m = streams.len();
         let physical = visit.weight_layer;
         let layer = format!("model.llm.layers.{physical}");
@@ -992,14 +1057,17 @@ impl CpuForward {
                 attn_inputs.push(row_in);
             }
         }
+        st.attn_ctrl_us = mark(&mut t_stage);
 
         // 2. Attention Q/K/V/rel/sink/gate/sconv projections (multi-row BF16 GEMM in 1 MetalFrame).
         let projs = self
             .prefill_metal_attention_projections(&layer, visit.attention, &attn_inputs)?
             .ok_or_else(|| bad("Metal grouped attention projections unavailable"))?;
+        st.attn_proj_us = mark(&mut t_stage);
 
         // 3. Causal resident Metal relative attention + multi-row wo_ud + output sconv.
         let attn_outs = self.attention_metal_batch(&layer, visit, state, projs)?;
+        st.rel_attn_wo_us = mark(&mut t_stage);
 
         // 4. Attention residual -> MLP inputs + cross-pass MLP controller (multi-row).
         let mlp_query = self.weights.vec(
@@ -1034,6 +1102,7 @@ impl CpuForward {
         for inp in &mut mlp_inputs {
             self.norm(inp, &mlp_norm_name)?;
         }
+        st.mlp_ctrl_us = mark(&mut t_stage);
 
         // 5. Router (multi-row BF16 GEMM) + MoE experts (all m tokens in 1 MetalFrame).
         let prefix = format!("{layer}.mlp");
@@ -1047,6 +1116,7 @@ impl CpuForward {
             .into_iter()
             .map(|scores| self.moe_route_from_logits(physical, scores, &bias))
             .collect::<Result<_, _>>()?;
+        st.router_us = mark(&mut t_stage);
         let selected_refs: Vec<&[usize]> = routes.iter().map(|r| r.selected.as_slice()).collect();
         let gate_up = format!("{prefix}.experts.w13_weight");
         let down = format!("{prefix}.experts.w2_weight");
@@ -1067,11 +1137,56 @@ impl CpuForward {
                 .map(|(inp, route)| self.moe_with_route(physical, &prefix, inp, route))
                 .collect::<Result<Vec<_>, _>>()?,
         };
+        st.experts_us = mark(&mut t_stage);
 
         // 6. Causal MLP sconv + stream update in token order.
         for (stream, mlp) in streams.iter_mut().zip(mlp_outs) {
             self.finish_layer(&layer, state, stream, mlp)?;
         }
+        st.finish_us = mark(&mut t_stage);
+        if stage_prof {
+            metal_prefill_stage_profile::record(st);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn seed_metal_context_for_bench(&mut self, retained_pos: usize) -> Result<(), EngError> {
+        self.reset();
+        if retained_pos == 0 {
+            return Ok(());
+        }
+        let kv_width = self.heads(Attention::Global).kv * self.spec.head_dim as usize;
+        let swa_window = self.spec.sliding_window_size as usize;
+        if let Some((metal, _, _)) = self.weights.metal_ref()
+            && metal.has_relative_rings()
+        {
+            let local_rows = retained_pos.min(swa_window);
+            let global_rows = retained_pos.min(self.context);
+            let row = std::sync::Arc::new(vec![0.01f32; kv_width]);
+            let local_kv: std::collections::VecDeque<std::sync::Arc<Vec<f32>>> =
+                (0..local_rows).map(|_| std::sync::Arc::clone(&row)).collect();
+            let global_kv: std::collections::VecDeque<std::sync::Arc<Vec<f32>>> =
+                (0..global_rows).map(|_| std::sync::Arc::clone(&row)).collect();
+            for (slot, visit) in self.visits.iter().enumerate() {
+                if visit.attention == Attention::Local {
+                    metal.write_relative_ring_rows(slot, retained_pos, &local_kv, &local_kv)?;
+                } else {
+                    metal.write_relative_ring_rows(slot, retained_pos, &global_kv, &global_kv)?;
+                }
+            }
+            metal.invalidate_resident_decode_convs();
+        }
+        for slot in &mut self.state {
+            slot.set_metal_position_for_bench(retained_pos);
+        }
+        self.position = retained_pos;
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn bench_resident_token(&mut self, id: u32) -> Result<(), EngError> {
+        let _ = self.try_metal_resident_token(id)?;
         Ok(())
     }
 

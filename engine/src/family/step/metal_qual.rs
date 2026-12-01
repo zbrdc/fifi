@@ -1779,3 +1779,99 @@ fn metal_profile_hotspots() {
         metal_profile_dump("inkling_decode", decode_steps);
     }
 }
+
+/// Systematic Inkling 2 Mini short-suffix prefill investigation (1..512 tokens across 0/4K/16K/32K
+/// retained contexts), comparing `prefill_metal_grouped` (with 7-stage wall breakdown) against
+/// single-frame `bench_resident_token` and optional per-kernel `FIFI_METAL_PROFILE=1` hardware times.
+#[test]
+#[ignore = "requires local Inkling 2 Mini checkpoint on Apple Silicon"]
+fn inkling_short_suffix_profile() {
+    use crate::family::inkling2::CpuForward;
+    use crate::family::inkling2::metal_prefill_stage_profile as stp;
+    use crate::kernels::metal::{metal_profile_dump, metal_profile_enabled, metal_profile_reset};
+
+    let model_dir = default_inkling_dir();
+    let mut forward = CpuForward::open(&model_dir, 32_768).expect("open inkling 32K");
+    forward.enable_metal().expect("enable metal");
+
+    // Deterministic non-trivial token stream for suffix prefill sweeps.
+    let seed_ids: Vec<u32> = (0..512)
+        .map(|i| {
+            let base = [371u32, 151_451, 149_879, 151_194, 149_884, 1205, 8821, 4419];
+            base[i % base.len()] + ((i * 17) as u32 % 500)
+        })
+        .collect();
+
+    // Warm all pipelines (grouped prefill + single-frame resident decode).
+    forward.prefill_metal_grouped(&seed_ids[..64]).expect("warm grouped");
+    forward.bench_resident_token(seed_ids[64]).expect("warm resident");
+
+    if metal_profile_enabled() {
+        // Sweep 2: exact per-kernel GPU hardware breakdown for key cells.
+        for &retained in &[0usize, 30_720] {
+            for &m in &[1usize, 16, 43, 64] {
+                forward.seed_metal_context_for_bench(retained).expect("seed");
+                metal_profile_reset();
+                let t0 = Instant::now();
+                forward.prefill_metal_grouped(&seed_ids[..m]).expect("grouped");
+                let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+                println!("GPU_PROF_GROUPED ctx={retained} m={m} wall_ms={wall_ms:.2}");
+                metal_profile_dump(&format!("grouped_ctx{retained}_m{m}"), 1);
+            }
+            forward.seed_metal_context_for_bench(retained).expect("seed");
+            metal_profile_reset();
+            let t0 = Instant::now();
+            forward.bench_resident_token(seed_ids[0]).expect("resident");
+            let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+            println!("GPU_PROF_RESIDENT ctx={retained} m=1 wall_ms={wall_ms:.2}");
+            metal_profile_dump(&format!("resident_ctx{retained}_m1"), 1);
+        }
+        return;
+    }
+
+    // Sweep 1: true uninstrumented wall time + 7-stage wall breakdown across all 9 suffix lengths x 4 contexts.
+    let retained_ctxs = [0usize, 4_096, 16_384, 30_720];
+    let suffix_lens = [1usize, 4, 16, 32, 43, 64, 128, 256, 512];
+    let resident_lens = [1usize, 4, 16, 32, 43, 64];
+
+    println!("=== SWEEP 1A: prefill_metal_grouped (wall + 7-stage breakdown) ===");
+    for &retained in &retained_ctxs {
+        for &m in &suffix_lens {
+            forward.seed_metal_context_for_bench(retained).expect("seed");
+            stp::reset();
+            let t0 = Instant::now();
+            forward.prefill_metal_grouped(&seed_ids[..m]).expect("grouped");
+            let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let s = stp::snapshot();
+            let tok_s = (m as f64) / (wall_ms / 1e3);
+            println!(
+                "GROUPED ctx={retained:5} m={m:3} wall_ms={wall_ms:8.2} ms_per_tok={:6.2} tok_s={tok_s:6.2} | ctrl={:6.1} proj={:6.1} attn_wo={:7.1} mlp_ctrl={:5.1} router={:5.1} experts={:7.1} finish={:5.1}",
+                wall_ms / m as f64,
+                s.attn_ctrl_us as f64 / 1e3,
+                s.attn_proj_us as f64 / 1e3,
+                s.rel_attn_wo_us as f64 / 1e3,
+                s.mlp_ctrl_us as f64 / 1e3,
+                s.router_us as f64 / 1e3,
+                s.experts_us as f64 / 1e3,
+                s.finish_us as f64 / 1e3,
+            );
+        }
+    }
+
+    println!("=== SWEEP 1B: single-frame resident_token loop (1 MetalFrame/tok) ===");
+    for &retained in &retained_ctxs {
+        for &m in &resident_lens {
+            forward.seed_metal_context_for_bench(retained).expect("seed");
+            let t0 = Instant::now();
+            for &tok in &seed_ids[..m] {
+                forward.bench_resident_token(tok).expect("resident");
+            }
+            let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let tok_s = (m as f64) / (wall_ms / 1e3);
+            println!(
+                "RESIDENT ctx={retained:5} m={m:3} wall_ms={wall_ms:8.2} ms_per_tok={:6.2} tok_s={tok_s:6.2}",
+                wall_ms / m as f64,
+            );
+        }
+    }
+}
