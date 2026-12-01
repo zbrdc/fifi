@@ -185,6 +185,8 @@ pub(crate) struct FakeExecutor {
     deny_restore_once: bool,
     mlx_plan: Option<crate::family::mlx_report::MlxExecutionPlan>,
     pub(crate) expert_placement: Option<crate::family::expert_placement::ExpertPlacement>,
+    /// What `residency_degradation` answers; `None` is the planned path.
+    degradation: Option<String>,
 }
 
 impl FakeExecutor {
@@ -215,6 +217,7 @@ impl FakeExecutor {
             deny_restore_once: false,
             mlx_plan: None,
             expert_placement: None,
+            degradation: None,
         }
     }
 
@@ -269,6 +272,11 @@ impl FakeExecutor {
     pub(crate) fn with_prefix_limits(&mut self, roots: usize, entries: usize) {
         self.limits = StoreLimits { roots, entries };
         *lock_store(&self.prefix) = PrefixStore::with_limits(self.limits);
+    }
+
+    /// What the executor serves without, for `residency_degradation`.
+    pub(crate) fn with_degradation(&mut self, text: &str) {
+        self.degradation = Some(text.to_string());
     }
 
     /// Turns the shadow block-LCP observation on. Like `with_prefix_limits`, it runs before
@@ -466,6 +474,10 @@ impl ExecutorOps for FakeExecutor {
 
     fn prefix_limits(&self) -> StoreLimits {
         self.limits
+    }
+
+    fn residency_degradation(&self) -> Option<String> {
+        self.degradation.clone()
     }
 
     /// The test knob's spacing; the default reads the environment.

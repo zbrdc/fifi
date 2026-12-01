@@ -107,6 +107,7 @@ pub(crate) struct ManagedEngineRow {
     pub(crate) resident: bool,
     pub(crate) load_count: u64,
     pub(crate) error: Option<String>,
+    pub(crate) degradation: Option<String>,
 }
 
 /// Summary snapshot of the residency manager for `/v1/engines`.
@@ -138,6 +139,8 @@ struct LiveWorker {
     addr: String,
     key: String,
     context_limit: Option<u32>,
+    /// What the worker's engine said it serves without, once it reported ready.
+    degradation: Option<String>,
     child: Mutex<Option<Child>>,
     config_path: PathBuf,
     drain_outcome: Arc<Mutex<Option<DrainOutcomeRecord>>>,
@@ -453,6 +456,10 @@ impl ResidencyManager {
                     ),
                 };
                 ManagedEngineRow {
+                    degradation: match &slot.phase {
+                        SlotPhase::Resident(worker) => worker.degradation.clone(),
+                        _ => None,
+                    },
                     id: slot.spec.id.clone(),
                     model: slot.spec.model.clone(),
                     family: slot.spec.family.clone(),
@@ -986,6 +993,10 @@ fn spawn_and_wait_ready(
                         addr,
                         key,
                         context_limit,
+                        degradation: engine
+                            .get("degradation")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                         child: Mutex::new(Some(child)),
                         config_path,
                         drain_outcome,

@@ -261,6 +261,12 @@ pub(crate) trait ExecutorOps {
     fn expert_placement(&self) -> Option<&super::expert_placement::ExpertPlacement> {
         None
     }
+    /// What a ready executor serves without because device memory was short when it was
+    /// built, in its own words. `None` is the planned resident path. The worker publishes it
+    /// once, after the build, and `/v1/engines` carries a `Some` as the row's `degradation`.
+    fn residency_degradation(&self) -> Option<String> {
+        None
+    }
     /// The limits of this executor's prefix store: how many pinned roots and how many LRU entries
     /// it holds. The worker asks once per job and plans its save points with the answer: it emits a
     /// root point only when `roots > 0`, so a job with a root boundary behaves like a job without
@@ -699,6 +705,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
 
     fn expert_placement(&self) -> Option<&super::expert_placement::ExpertPlacement> {
         self.expert_placement.as_ref()
+    }
+
+    fn residency_degradation(&self) -> Option<String> {
+        self.step.residency_degradation()
     }
 
     fn check_prompt(&self, prompt_tokens: usize) -> Result<()> {
@@ -1153,6 +1163,10 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         st.history()
     }
 
+    fn residency_degradation(&self) -> Option<String> {
+        self.model.residency_degradation()
+    }
+
     fn reset(&mut self, st: &mut Self::Session) -> Result<()> {
         if let Some(reuse) = self.reuse.as_mut() {
             reuse.on_lattice = true;
@@ -1486,6 +1500,13 @@ where
         match self {
             Self::Plain(a) => a.check_prompt(prompt_tokens),
             Self::Spec(b) => b.check_prompt(prompt_tokens),
+        }
+    }
+
+    fn residency_degradation(&self) -> Option<String> {
+        match self {
+            Self::Plain(a) => a.residency_degradation(),
+            Self::Spec(b) => b.residency_degradation(),
         }
     }
 
@@ -2930,6 +2951,75 @@ mod tests {
             assert!(s.speculator().stats.windows > 0);
             assert!(s.speculator().stats.accepted > 0);
         }
+    }
+
+    /// A stepper that serves without a part of its plan and says so.
+    struct Degraded;
+
+    impl TokenStepper for Degraded {
+        const OPERATION: &'static str = "degraded";
+
+        fn feed(&mut self, _token: u32) -> Result<(), EngError> {
+            Ok(())
+        }
+
+        fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
+            Ok(vec![0.0; 4])
+        }
+
+        fn fed(&self) -> usize {
+            0
+        }
+
+        fn reset(&mut self) -> Result<(), EngError> {
+            Ok(())
+        }
+
+        fn residency_degradation(&self) -> Option<String> {
+            Some("5 of 72 projection groups stayed on the host".to_string())
+        }
+    }
+
+    impl crate::family::speculate::driver::WindowModel for Degraded {
+        fn run_window(&mut self, _inputs: &[u32]) -> Result<(), EngError> {
+            Ok(())
+        }
+
+        fn draw(
+            &mut self,
+            _row: usize,
+            _sampler: &mut Sampler,
+            _sampler_vocab: usize,
+        ) -> Result<u32, EngError> {
+            Ok(0)
+        }
+
+        fn commit_window(
+            &mut self,
+            _commit: &crate::family::speculate::window::Commit,
+        ) -> Result<(), EngError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn both_either_executor_arms_answer_the_steppers_residency_degradation() {
+        use super::{EitherExecutor, SpeculativeDecode};
+        use crate::family::speculate::driver::{RepeatDrafter, Speculator};
+
+        let text = "5 of 72 projection groups stayed on the host";
+        let plain = EitherExecutor::<_, SpeculativeDecode<Degraded, RepeatDrafter>>::Plain(
+            SerialDecode::new(Degraded, vec![], 4, 128),
+        );
+        let spec = EitherExecutor::<SerialDecode<Degraded>, _>::Spec(SpeculativeDecode::new(
+            Degraded,
+            Speculator::new(RepeatDrafter::new((2, 0), (4, 0)), 4),
+            vec![],
+            4,
+            128,
+        ));
+        assert_eq!(plain.residency_degradation().as_deref(), Some(text));
+        assert_eq!(spec.residency_degradation().as_deref(), Some(text));
     }
 
     #[test]

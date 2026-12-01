@@ -571,6 +571,20 @@ impl TokenStepper for CpuForward {
             _ => None,
         }
     }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn residency_degradation(&self) -> Option<String> {
+        let super::cpu_weights::Weights::Gguf(weights) = &self.weights else {
+            return None;
+        };
+        let left = weights.cuda()?.unresident_projections();
+        (left.groups > 0).then(|| {
+            format!(
+                "{} of {} projection groups stayed on the host; prefill stages them on every tile",
+                left.groups, left.of
+            )
+        })
+    }
 }
 
 pub(crate) struct TextSettings {

@@ -150,6 +150,9 @@ struct Shared {
     /// phases the family's own start code actually performs — no
     /// percentages, no invented sequence.
     load_stage: Mutex<Option<&'static str>>,
+    /// What the built executor serves without because device memory was short at load
+    /// (`ExecutorOps::residency_degradation`); `None` on the planned resident path.
+    degradation: Mutex<Option<String>>,
     mlx_execution: OnceLock<LoadedMlxExecution>,
     expert_placement: OnceLock<ExpertPlacement>,
     effective: OnceLock<Vec<crate::capability::effective::EffectiveSetting>>,
@@ -198,6 +201,7 @@ impl Shared {
             failure: Mutex::new(None),
             failure_reported: AtomicBool::new(false),
             load_stage: Mutex::new(None),
+            degradation: Mutex::new(None),
             mlx_execution: OnceLock::new(),
             expert_placement: OnceLock::new(),
             effective: OnceLock::new(),
@@ -378,6 +382,12 @@ impl EngineHandle {
             return None;
         }
         *lock(&self.shared.load_stage)
+    }
+
+    /// What the built executor serves without because device memory was short at load.
+    /// `None` while the engine loads or has failed, and on the planned resident path.
+    pub(crate) fn degradation(&self) -> Option<String> {
+        lock(&self.shared.degradation).clone()
     }
 
     #[cfg(any(test, feature = "native-cuda"))]
@@ -884,6 +894,7 @@ fn work<E, F>(
     shared
         .no_prefix_store
         .store(limits.roots == 0 && limits.entries == 0, Ordering::SeqCst);
+    *lock(&shared.degradation) = executor.residency_degradation();
     if let Some(plan) = executor.mlx_execution_plan() {
         let _ = shared.mlx_execution.set(LoadedMlxExecution {
             plan: plan.clone(),
@@ -2437,6 +2448,33 @@ mod tests {
                 handle.keeps_prefix_store(),
                 kept,
                 "roots {roots}, entries {entries}"
+            );
+            drop(handle);
+            engine.shutdown();
+        }
+    }
+
+    /// What a built executor serves without reaches the handle by the time the engine is
+    /// ready; an executor that reports nothing leaves the handle at `None`.
+    #[test]
+    fn the_handle_carries_what_the_executor_serves_without() {
+        for text in [Some("2 projection groups run from host memory"), None] {
+            let engine = spawn_engine::<FakeExecutor, _>(8, move |_| {
+                let mut executor = FakeExecutor::new(vec![], &[EOS], 100_000);
+                if let Some(text) = text {
+                    executor.with_degradation(text);
+                }
+                Ok((executor, <FakeExecutor as ExecutorOps>::Session::default()))
+            })
+            .expect("spawn engine");
+            let handle = engine.handle();
+            wait_until("the engine to become ready", || {
+                handle.state() == super::EngineState::Ready
+            });
+            assert_eq!(
+                handle.degradation(),
+                text.map(str::to_string),
+                "text {text:?}"
             );
             drop(handle);
             engine.shutdown();

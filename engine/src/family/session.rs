@@ -76,6 +76,12 @@ pub(crate) trait TokenStepper {
     fn kept_bytes(&self) -> Option<u64> {
         None
     }
+    /// What keeps this model from serving the way its load was planned, as one line for
+    /// `/v1/engines`, or `None` when nothing does. A model whose load left weights on the host
+    /// says so here.
+    fn residency_degradation(&self) -> Option<String> {
+        None
+    }
     /// Copies the running state after the `fed` positions.
     fn keep(&mut self) -> Result<Kept> {
         Err(EngError::BadRequest(

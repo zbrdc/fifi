@@ -1,7 +1,11 @@
 //! Project directly from mapped GGUF matrices. Cold experts reuse fixed staging buffers.
 
 use crate::family::inkling2::switches::Switch;
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use super::{
     DEVICE_HEADROOM, DensePlan, DenseStep, DenseUpload, Resident, bad,
@@ -64,6 +68,8 @@ pub(in crate::family::inkling2) struct GgufCuda {
     draft_head: Option<DraftHead>,
     dense: Projections,
     token_controllers: Projections,
+    /// The optional groups that no admission step placed on the device.
+    unresident: UnresidentProjections,
     packed_gguf: bool,
     group_projections: bool,
     group_attention: bool,
@@ -104,6 +110,20 @@ pub(in crate::family::inkling2) struct GgufDenseUpload<'a> {
 type Projections = BTreeMap<String, (Resident, DenseDtype)>;
 
 type ControllerOutput = Option<[Vec<f32>; 2]>;
+
+/// Optional projection groups that are not on the device. Every prefill tile stages such a
+/// group from the host, so an engine keeps the slow path for its whole life.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::family::inkling2) struct UnresidentProjections {
+    pub(in crate::family::inkling2) groups: usize,
+    pub(in crate::family::inkling2) of: usize,
+    bytes: u64,
+}
+
+/// How long the opt-in refusal waits for the memory a transient consumer took before it
+/// fails the load (`FIFI_INKLING_CUDA_REQUIRE_RESIDENT_PROJECTIONS`).
+const PROJECTION_GRACE: Duration = Duration::from_secs(5);
+const PROJECTION_POLL: Duration = Duration::from_millis(100);
 
 pub(in crate::family::inkling2) use super::dense::{
     ControlledAttentionInput, ControlledRows, PrefillProjection, ResidentController,
@@ -598,6 +618,12 @@ fn projection_group(name: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
+fn optional_groups<'a, 'm>(
+    matrices: &'a [GgufDenseUpload<'m>],
+) -> impl Iterator<Item = &'a [GgufDenseUpload<'m>]> + 'a {
+    matrices.chunk_by(|a, b| projection_group(a.matrix.name) == projection_group(b.matrix.name))
+}
+
 fn upload_optional_projections(
     context: &CudaContext,
     matrices: &[GgufDenseUpload<'_>],
@@ -605,16 +631,119 @@ fn upload_optional_projections(
     headroom: u64,
 ) -> Result<(), EngError> {
     // A controller needs all three matrices resident to use one upload and readback.
-    for group in
-        matrices.chunk_by(|a, b| projection_group(a.matrix.name) == projection_group(b.matrix.name))
-    {
-        let free = (context.memory_info()?.free as u64).saturating_sub(headroom);
-        if projection_bytes(group) > free {
-            continue;
+    for group in optional_groups(matrices) {
+        upload_group(context, group, dense, headroom)?;
+    }
+    wait_for_left_groups(context, matrices, dense, headroom)
+}
+
+/// Under the opt-in refusal, waits for the memory a transient consumer took and places the
+/// groups the first pass left. It runs before the admission steps that read `dense` and free
+/// memory to decide the prefill path: a wait at the end of the load recovers the groups and
+/// keeps the slow decisions.
+fn wait_for_left_groups(
+    context: &CudaContext,
+    optional: &[GgufDenseUpload<'_>],
+    dense: &mut Projections,
+    headroom: u64,
+) -> Result<(), EngError> {
+    if !Switch::RequireResidentProjections.on() {
+        return Ok(());
+    }
+    let (_, mut left) = left_groups(optional, |name| dense.contains_key(name));
+    let deadline = Instant::now() + PROJECTION_GRACE;
+    while !left.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(PROJECTION_POLL);
+        place_left_groups(context, &mut left, dense, headroom)?;
+    }
+    Ok(())
+}
+
+/// Uploads one group when free device memory covers it and leaves the headroom once it is
+/// resident. `false` leaves the group on the host.
+fn upload_group(
+    context: &CudaContext,
+    group: &[GgufDenseUpload<'_>],
+    dense: &mut Projections,
+    headroom: u64,
+) -> Result<bool, EngError> {
+    let free = (context.memory_info()?.free as u64).saturating_sub(headroom);
+    if projection_bytes(group) > free {
+        return Ok(false);
+    }
+    let uploaded = upload_projections(context, group)?;
+    if (context.memory_info()?.free as u64) < headroom {
+        return Ok(false);
+    }
+    dense.extend(uploaded);
+    Ok(true)
+}
+
+/// The optional groups with a matrix `placed` does not know, and how many optional groups
+/// there are.
+fn left_groups<'a, 'm>(
+    optional: &'a [GgufDenseUpload<'m>],
+    placed: impl Fn(&str) -> bool,
+) -> (usize, Vec<&'a [GgufDenseUpload<'m>]>) {
+    let mut of = 0;
+    let mut left = Vec::new();
+    for group in optional_groups(optional) {
+        of += 1;
+        if !group.iter().all(|item| placed(item.matrix.name)) {
+            left.push(group);
         }
-        let uploaded = upload_projections(context, group)?;
-        if context.memory_info()?.free as u64 >= headroom {
-            dense.extend(uploaded);
+    }
+    (of, left)
+}
+
+/// Accounts the optional groups that no admission step placed. Under the opt-in refusal it
+/// fails the load when any is left: nothing else would say that this engine stages its
+/// controllers on every prefill tile for its whole life.
+fn settle_projections(
+    optional: &[GgufDenseUpload<'_>],
+    dense: &Projections,
+) -> Result<UnresidentProjections, EngError> {
+    let (of, left) = left_groups(optional, |name| dense.contains_key(name));
+    let bytes: u64 = left.iter().map(|group| projection_bytes(group)).sum();
+    if !left.is_empty() && Switch::RequireResidentProjections.on() {
+        return Err(EngError::MemoryPlan(format!(
+            "{} of {} projection groups ({} B) are not on the device when the load \
+                 reaches them and {} s later: free device memory does not cover them, and \
+                 the engine would stage them on every prefill tile",
+            left.len(),
+            of,
+            bytes,
+            PROJECTION_GRACE.as_secs(),
+        )));
+    }
+    let unresident = UnresidentProjections {
+        groups: left.len(),
+        of,
+        bytes,
+    };
+    if unresident.groups > 0 {
+        eprintln!(
+            "Inkling CUDA left {} of {} projection groups ({} B) on the host: free device \
+             memory did not cover them at load, so prefill stages them",
+            unresident.groups, unresident.of, unresident.bytes
+        );
+    }
+    Ok(unresident)
+}
+
+/// One attempt at each group the load left on the host.
+fn place_left_groups(
+    context: &CudaContext,
+    left: &mut Vec<&[GgufDenseUpload<'_>]>,
+    dense: &mut Projections,
+    headroom: u64,
+) -> Result<(), EngError> {
+    let mut index = 0;
+    while index < left.len() {
+        if upload_group(context, left[index], dense, headroom)? {
+            left.swap_remove(index);
+        } else {
+            index += 1;
         }
     }
     Ok(())
@@ -654,6 +783,10 @@ pub(in crate::family::inkling2) struct ExpertView<'a> {
 impl GgufCuda {
     pub(in crate::family::inkling2) fn context(&self) -> &CudaContext {
         &self.context
+    }
+
+    pub(in crate::family::inkling2) fn unresident_projections(&self) -> UnresidentProjections {
+        self.unresident
     }
 
     pub(in crate::family::inkling2) fn moe_heat_disables_graph(&self) -> bool {
@@ -1246,12 +1379,14 @@ impl GgufCuda {
             };
             (heat, evict)
         };
+        let unresident = settle_projections(&optional, &dense)?;
         Ok(Self {
             step,
             token_controllers,
             controlled_attention_step,
             draft_head: None,
             dense,
+            unresident,
             packed_gguf: packed,
             group_projections,
             group_attention,
@@ -2045,5 +2180,48 @@ mod moe_evict_tests {
             select_whole_layers_for_deficit(&whole, &bytes, &visits, 25, 5_000_000_000),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod left_groups_tests {
+    use super::{DenseDtype, DenseUpload, GgufDenseUpload, left_groups};
+
+    fn upload(name: &'static str) -> GgufDenseUpload<'static> {
+        GgufDenseUpload {
+            matrix: DenseUpload {
+                name,
+                codes: &[],
+                shape: [1, 1],
+            },
+            dtype: DenseDtype::F32,
+        }
+    }
+
+    /// A group is every optional matrix with one stem (in the Mini checkpoint each F32 tensor is
+    /// its own group). A group counts as left when one of its matrices is not placed; a group
+    /// whose matrices are all placed does not.
+    #[test]
+    fn a_group_is_left_when_any_of_its_matrices_is_not_placed() {
+        let optional = [
+            upload("blk.0.attn_q_clip.weight"),
+            upload("blk.0.attn_k_conv.weight"),
+            upload("blk.0.attn_v_conv.weight"),
+        ];
+        let (of, left) = left_groups(&optional, |name| name != "blk.0.attn_k_conv.weight");
+        assert_eq!((of, left.len()), (3, 1));
+        assert_eq!(left[0][0].matrix.name, "blk.0.attn_k_conv.weight");
+        let (of, left) = left_groups(&optional, |_| true);
+        assert_eq!((of, left.len()), (3, 0));
+
+        // Two matrices of one stem are one group, left when either is not placed.
+        let pair = [
+            upload("blk.0.attn_norm.weight"),
+            upload("blk.0.attn_rel_bias.weight"),
+            upload("blk.0.attn_rel_bias.bias"),
+        ];
+        let (of, left) = left_groups(&pair, |name| name != "blk.0.attn_rel_bias.bias");
+        assert_eq!((of, left.len()), (2, 1));
+        assert_eq!(left[0].len(), 2);
     }
 }

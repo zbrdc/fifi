@@ -74,6 +74,8 @@ pub(crate) struct WorkerStatus {
     pub(crate) load_stage: Option<String>,
     pub(crate) error: Option<String>,
     pub(crate) context_limit: Option<u32>,
+    /// The executor's account of what it serves without, when it does.
+    pub(crate) degradation: Option<String>,
 }
 
 struct Worker {
@@ -333,6 +335,7 @@ impl WorkerSupervisor {
                 load_stage: None,
                 error: None,
                 context_limit: None,
+                degradation: None,
             }),
             config_path: Some(config_path),
         });
@@ -405,6 +408,7 @@ impl WorkerSupervisor {
                 load_stage: None,
                 error: None,
                 context_limit: None,
+                degradation: None,
             }),
             config_path: None,
         });
@@ -568,6 +572,7 @@ fn observe(url: &str, key: &str, worker: &Worker, tail: &Mutex<Vec<String>>) -> 
         .get("context_limit")
         .and_then(Value::as_u64)
         .map(|value| value as u32);
+    status.degradation = text("degradation").map(str::to_string);
     if status.state == "ready" {
         let mut model = worker.model.lock().unwrap_or_else(poison);
         if model.is_none() {
@@ -1101,6 +1106,7 @@ mod tests {
                 load_stage: None,
                 error: None,
                 context_limit: None,
+                degradation: None,
             }),
             config_path: Some(config_path.clone()),
         });

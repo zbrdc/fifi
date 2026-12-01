@@ -30,16 +30,22 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
         .entries()
         .iter()
         .map(|entry| {
+            let engine_state = entry.handle.state();
             let mut row = serde_json::json!({
                 "id": entry.id,
                 "model": entry.model,
                 "model_dir": entry.model_dir.display().to_string(),
-                "state": state_name(entry.handle.state()),
+                "state": state_name(engine_state),
                 "context_limit": entry.context_limit,
                 "runtime_added": state.owns_engine(&entry.id),
                 "memory_held_until_restart": entry.memory_held_until_restart(),
             });
             let cells = row.as_object_mut().expect("row is an object");
+            // Present only when the engine serves without something, like the stage and the
+            // failure below.
+            if let Some(detail) = entry.handle.degradation() {
+                cells.insert("degradation".into(), detail.into());
+            }
             // The stage and the failure are present only when there is
             // one, as on the models list: a refused start says why.
             if let Some(stage) = entry.handle.load_stage() {
@@ -75,6 +81,9 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
         if let Some(context) = worker.status.context_limit {
             cells.insert("context_limit".into(), context.into());
         }
+        if let Some(detail) = &worker.status.degradation {
+            cells.insert("degradation".into(), detail.clone().into());
+        }
         engines.push(row);
     }
     let mut response = serde_json::json!({ "engines": engines });
@@ -99,6 +108,9 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
             });
             if let Some(error) = item.error {
                 row["error"] = serde_json::json!({ "message": error });
+            }
+            if let Some(detail) = &item.degradation {
+                row["degradation"] = serde_json::json!(detail);
             }
             list.push(row);
         }

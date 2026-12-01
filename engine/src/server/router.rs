@@ -1413,6 +1413,29 @@ mod tests {
         );
     }
 
+    /// What a ready engine serves without is on its row, in the executor's words.
+    #[tokio::test]
+    async fn engines_list_carries_what_a_ready_engine_serves_without() {
+        let degraded = testkit::degraded_engine(
+            testkit::script("a"),
+            "2 projection groups run from host memory",
+        );
+        let entry = testkit::entry("e1", "model-a", &degraded, 4_096);
+        testkit::wait_for_state(&entry.handle, EngineState::Ready);
+        let state = Arc::new(AppState::new(testkit::API_KEY, vec![entry]));
+        let (status, _headers, body) = testkit::send(
+            &router(state),
+            testkit::get("/v1/engines", Some(testkit::API_KEY)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = testkit::json_of(&body);
+        assert_eq!(
+            body["engines"][0]["degradation"], "2 projection groups run from host memory",
+            "{body}"
+        );
+    }
+
     #[tokio::test]
     async fn every_runtime_route_refuses_a_request_without_the_token() {
         let (state, _engine) = one_engine_state();
@@ -1461,6 +1484,11 @@ mod tests {
         };
         assert_eq!(find("e1")["runtime_added"], false);
         assert_eq!(find("late")["runtime_added"], true);
+        assert!(
+            find("e1").get("degradation").is_none(),
+            "an engine that serves its whole plan says nothing: {}",
+            find("e1")
+        );
     }
 
     /// A derivation that names a family and starts nothing: the answers

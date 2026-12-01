@@ -99,6 +99,17 @@ pub(super) fn engine_with_prefix_limits(
     .expect("spawn engine")
 }
 
+/// An engine that reports `text` as what it serves without.
+pub(super) fn degraded_engine(script: Vec<Vec<u32>>, text: &str) -> Engine {
+    let text = text.to_string();
+    spawn_engine(512, move |_| {
+        let mut executor = FakeExecutor::new(script, &[EOS], 100_000);
+        executor.with_degradation(&text);
+        Ok((executor, Default::default()))
+    })
+    .expect("spawn engine")
+}
+
 pub(super) fn failing_engine() -> Engine {
     spawn_engine::<FakeExecutor, _>(512, |_| {
         Err(EngError::Checkpoint("fixture load failure".to_string()))

@@ -66,6 +66,7 @@ crate::family::switch_table::switch_table! {
         PrefillWorkspacePool = "FIFI_INKLING_CUDA_PREFILL_WORKSPACE_POOL", true;
         Profile = "FIFI_INKLING_CUDA_PROFILE", false;
         Q8Activations = "FIFI_INKLING_CUDA_Q8_ACTIVATIONS", false;
+        RequireResidentProjections = "FIFI_INKLING_CUDA_REQUIRE_RESIDENT_PROJECTIONS", false;
         ResidentAttention = "FIFI_INKLING_CUDA_RESIDENT_ATTENTION", true;
         ResidentAttentionReserve = "FIFI_INKLING_CUDA_RESIDENT_ATTENTION_RESERVE", false;
         ResidentControllers = "FIFI_INKLING_CUDA_RESIDENT_CONTROLLERS", true;
